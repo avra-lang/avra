@@ -10,7 +10,10 @@ export type EngineSampled = { question: string, by: string, micros: EngineCpuMic
 
 impl EngineSampled {
     /// The question as a person reads it.
-    fn family() -> string { self.question.split(":").last() ?? self.question }
+    fn family() -> string {
+        let query = self.question.split(":").last() ?? self.question
+        if self.question.starts_with(FINDING) && query != self.question { FINDING + query } else { query }
+    }
 
     /// This and `other`, the same fn under the same question.
     fn plus(other: EngineSampled) -> EngineSampled { self with { micros: self.micros + other.micros } }
@@ -21,6 +24,34 @@ impl EngineSampled {
 
 /// A fn under a question.
 type EngineSampledAt = { question: string, by: string }
+
+/// How often answers of the query `of` were asked for while a build was timed, each found held, checked or worked out.
+@Encoded
+export type EngineAsked = { of: string, times: int }
+
+impl EngineAsked {
+    /// The query as a person reads it.
+    fn family() -> string { self.of.split(":").last() ?? self.of }
+
+    /// This and `other`, the same query's.
+    fn plus(other: EngineAsked) -> EngineAsked { self with { times: self.times + other.times } }
+}
+
+/// What a timed build keeps of the looks at where it stands: what each fn took under each question, by the stacks read; the
+/// number its samples know each query by, worked or asked; how often it asked each, by that number, and how often the
+/// processes folded in did.
+export type EngineLooks = {
+    sampled: Cell<List<EngineSampled>> = Cell.new([]),
+    queries: Cell<Map<string, int>> = Cell.new({}),
+    asks: Cell<List<int>> = Cell.new([]),
+    asks_folded: Cell<List<EngineAsked>> = Cell.new([]),
+}
+
+/// What finding the answers of a query is looked at as: no question's work, and told apart from who asked.
+export const FINDING: string = "finding "
+
+/// What sets the number of finding a query's answers apart from the number of working them out.
+const FINDING_FROM: int = 1048576
 
 /// How often a timed build looks where it stands, in microseconds of processor time.
 const SAMPLE_US: int = 10000
@@ -34,40 +65,93 @@ export const NO_QUESTION: string = "no question"
 impl Engine {
     /// Where this process stands looked at from here on, nothing kept from before.
     fn sampled_from_here() {
-        self.sampled.set([])
+        self.looks.sampled.set([])
+        self.looks.asks.set([])
+        self.looks.asks_folded.set([])
         let _ = avra_engine_samples_begin(SAMPLE_US)
     }
 
     /// The query `query` worked from here on, where a build is timed: what was worked till now, for `sampled_back`.
     fn sampled_under(query: string) -> int {
         if !self.cpu_timed.get() { return 0 }
-        let known = self.sampled_queries.get().get(query)
-        let n = known ?? self.sampled_queries.get().length + 1
-        if known == null { self.sampled_queries.put(query, n) }
-        avra_engine_samples_under(n)
+        avra_engine_samples_under(self.sampled_number(query))
+    }
+
+    /// An answer of the query `query` looked for from here on, where a build is timed: the ask counted, and what was worked
+    /// till now, for `sampled_back`. What works it out, where nothing holds, is that question's own.
+    fn finding(query: string) -> int {
+        if !self.cpu_timed.get() { return 0 }
+        let n = self.sampled_number(query)
+        while self.looks.asks.get().length <= n { self.looks.asks.push(0) }
+        self.looks.asks.set_at(n, self.looks.asks.get()[n] + 1)
+        avra_engine_samples_under(n + FINDING_FROM)
+    }
+
+    /// The number the samples know the query `query` by.
+    fn sampled_number(query: string) -> int {
+        let known = self.looks.queries.get().get(query)
+        if known != null { return known! }
+        let n = self.looks.queries.get().length + 1
+        self.looks.queries.put(query, n)
+        n
+    }
+
+    /// How often each query's answers were asked for, here and in the processes folded in.
+    fn asked_here() -> List<EngineAsked> {
+        let queries = self.looks.queries.get().keys()
+        asked_summed(
+            self
+                .looks
+                .asks_folded
+                .get()
+                .concat(
+                    [EngineAsked { of: queries[n - 1], times: times } for n, times in self.looks.asks.get() if times > 0],
+                ),
+        )
     }
 
     /// What was worked before is worked again, whatever ended the question since.
     fn sampled_back(before: int) { if self.cpu_timed.get() { let _ = avra_engine_samples_under(before) } }
 
     /// What the processes this one folded in took of their own fns, counted with its own.
-    fn sampled_joined(rows: List<EngineSampled>) { self.sampled.set(sampled_summed(self.sampled.get().concat(rows))) }
+    fn sampled_joined(rows: List<EngineSampled>) { self.looks.sampled.set(sampled_summed(self.looks.sampled.get().concat(rows))) }
+
+    /// How often the processes this one folded in asked for answers, counted with its own.
+    fn asked_joined(rows: List<EngineAsked>) { self.looks.asks_folded.set(asked_summed(self.looks.asks_folded.get().concat(rows))) }
 
     /// The rows of what was looked at so far, those folded in among them; the looking goes on.
     fn sampled_here() -> List<EngineSampled> {
         let count = avra_engine_samples_ended()
-        let queries = self.sampled_queries.get().keys()
+        let queries = self.looks.queries.get().keys()
         self.sampled_joined(
             [EngineSampled {
-                question: queries.get(avra_engine_samples_question(at) - 1) ?? NO_QUESTION,
+                question: under_named(avra_engine_samples_question(at), queries),
                 by: fn_stood_in(at),
                 micros: avra_engine_samples_times(at) * SAMPLE_US,
             } for at in 0..count],
         )
         let _ = avra_engine_samples_begin(SAMPLE_US)
-        self.sampled.get()
+        self.looks.sampled.get()
     }
 }
+
+/// What the number `n` a sample was taken under says was done, `queries` in the order of their numbers.
+fn under_named(n: int, queries: List<string>) -> string {
+    if n > FINDING_FROM { return FINDING + (queries.get(n - FINDING_FROM - 1) ?? NO_QUESTION) }
+    queries.get(n - 1) ?? NO_QUESTION
+}
+
+/// The rows of `rows`, one a query, the most asked first.
+export fn asked_summed(rows: List<EngineAsked>) -> List<EngineAsked> {
+    mut by: Map<string, EngineAsked> = {}
+    for r in rows { by.set(r.of, by.get(r.of)?.plus(r) ?? r) }
+    by.values().sorted_by((a, b) -> a.times > b.times)
+}
+
+/// An answer of `query` looked for from here on in the engine in force, and that ended: what the fn made around a question asks.
+fn finding(query: string) -> int { in_force().finding(query) }
+
+fn found_out(before: int) { in_force().sampled_back(before) }
 
 /// The rows of `rows`, one a fn under a question, the most time first.
 export fn sampled_summed(rows: List<EngineSampled>) -> List<EngineSampled> {

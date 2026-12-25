@@ -233,6 +233,8 @@ export type EngineWorkDone = {
     moved: List<EngineMoved> = [],
     /// Under a timed build: what each fn that is no question took under each question, by the stacks read.
     sampled: List<EngineSampled> = [],
+    /// Under a timed build: how often each query's answers were asked for.
+    asked: List<EngineAsked> = [],
     /// Under a timed build: whose the places walked are, by query, told from one place in `WALKED_NOTED`.
     walked: List<EngineWalked> = [],
     /// Under a timed build: all that was written to the store, by the store's own count.
@@ -251,6 +253,15 @@ impl EngineWorkDone {
         self.work.fold(0, (n, w) -> n + w.micros) +
             self.steps.fold(0, (n, s) -> n + s.micros) +
             self.unfolded
+    }
+
+    /// What finding the answers of each query took, whoever asked, by its name after `FINDING`: it stands in the time of who did.
+    fn finding() -> Map<string, EngineCpuMicros> {
+        mut by: Map<string, EngineCpuMicros> = {}
+        for s in self.sampled {
+            if s.question.starts_with(FINDING) { by.set(s.question, (by.get(s.question) ?? 0) + s.micros) }
+        }
+        by
     }
 
     /// The questions worked out more than once over the same reads, the most time wasted first, at most `most`.
@@ -403,7 +414,7 @@ impl Engine {
         }
         if !self.cpu_timed.get() { return done }
         let folded = self.folded.get()
-        done with { unfolded: self.cpu_reaped() - folded.cpu + folded.unfolded, outside: self.cpu_own() - (done.named() - folded.named + folded.unfolded) + folded.outside, outside_folded: folded.outside, keyed: self.keyed_named(), cpu: self.cpu_own() + self.cpu_reaped(), waits: self.waits.get(), own_cpu: self.cpu_own(), builds: self.builds.get(), alone: self.alone.get().values().map(it.get()), gaps: self.gaps.get().concat([self.gap_now(whole)]), moved: self.moved_named(), sampled: self.sampled_here(), walked: walked_summed(self.walked.get().concat(self.walked_here())), wrote: self.wrote_here().since(self.wrote_from.get()).plus(folded.wrote) }
+        done with { unfolded: self.cpu_reaped() - folded.cpu + folded.unfolded, outside: self.cpu_own() - (done.named() - folded.named + folded.unfolded) + folded.outside, outside_folded: folded.outside, keyed: self.keyed_named(), cpu: self.cpu_own() + self.cpu_reaped(), waits: self.waits.get(), own_cpu: self.cpu_own(), builds: self.builds.get(), alone: self.alone.get().values().map(it.get()), gaps: self.gaps.get().concat([self.gap_now(whole)]), moved: self.moved_named(), sampled: self.sampled_here(), asked: self.asked_here(), walked: walked_summed(self.walked.get().concat(self.walked_here())), wrote: self.wrote_here().since(self.wrote_from.get()).plus(folded.wrote) }
     }
 
     /// Each question worked out, those worked out more than once, over more than one read, or among the heaviest named.
@@ -463,6 +474,7 @@ impl Engine {
         for k in done.keyed { self.keyed_counted(k) }
         for m in done.moved { self.moved_joined(m) }
         self.sampled_joined(done.sampled)
+        self.asked_joined(done.asked)
         self.walked.set(walked_summed(self.walked.get().concat(done.walked)))
         self.folded.set(self.folded.get().with_done(done))
         self.live_seen(done.live_octets)

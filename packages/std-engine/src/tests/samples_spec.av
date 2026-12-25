@@ -3,9 +3,11 @@
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
 use @std.engine.hash.{hash}
+use @std.engine.marks.{question}
 use @std.engine.ran.{code_print}
-use @std.engine.samples.{EngineSampled, sampled_summed}
+use @std.engine.samples.{EngineAsked, EngineSampled, asked_summed, sampled_summed}
 use @std.engine.store.{memory_store}
+use @std.engine.work.{EngineWorkDone}
 use @std.test.{same}
 
 /// Its rows, each a fn and its time, under its question.
@@ -93,5 +95,35 @@ spec "a program looked at as it runs" {
     then "a question asked inside is billed to itself, and what follows it to the one that asked" {
         let rows = sampled_of("outer")
         same("${busied(rows, "inner")}|${busied(rows, "outer")}", "|")
+    }
+}
+
+/// A question whose answer, once worked out, each later ask finds held.
+@question
+fn next(n: int) -> int { n + 1 }
+
+/// What an engine, timed where `timed`, says it did where `next` was asked `times` times of one number.
+fn asked_again(times: int, timed: bool) -> EngineWorkDone {
+    let e = Engine.opened(memory_store(), [])
+    if timed { e.timed_by_cpu() }
+    let _ = e.answering(() -> [next(1) for _i in 0..times].length)
+    e.work_here(0)
+}
+
+/// How often it says `next` was asked, how often worked out.
+fn told_of_next(done: EngineWorkDone) -> string {
+    "asked ${done.asked.find(it.family() == "next")?.times ?? 0} worked ${done.work.find(it.family() == "next")?.computed ?? 0}"
+}
+
+spec "the answers a timed build finds" {
+    then "each ask is counted, an answer held already found by it too" { same(told_of_next(asked_again(50, true)), "asked 50 worked 1") }
+    then "a build no one times counts none" { same(told_of_next(asked_again(50, false)), "asked 0 worked 1") }
+    then "what finding them took is told apart from working them out" {
+        let took = [micros for query, micros in asked_again(400000, true).finding() if query.ends_with("next")].sum()
+        took >= 50000
+    }
+    then "what two processes asked adds up, the most asked first" {
+        let rows = [EngineAsked { of: "a", times: 2 }, EngineAsked { of: "b", times: 3 }, EngineAsked { of: "a", times: 4 }]
+        same(asked_summed(rows).map("${it.of} ${it.times}").join("; "), "a 6; b 3")
     }
 }

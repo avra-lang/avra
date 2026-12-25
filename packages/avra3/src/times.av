@@ -15,7 +15,7 @@ use @std.engine.work.{
     WORKED_IN_PARENT,
 }
 use @std.engine.moved.{EngineMoved, FIRST_WORKED, came_to}
-use @std.engine.samples.{EngineSampled}
+use @std.engine.samples.{EngineAsked, EngineSampled, FINDING}
 use @std.engine.graph.{WALKED_NOTED}
 use @std.engine.walked.{EngineWalked}
 use @std.engine.wall.{EngineBuilt, EngineWaited, EngineWallState}
@@ -38,6 +38,7 @@ enum BuildRow {
     Moved(moved: EngineMoved)
     Alike(alike: EngineAlike)
     Sampled(sampled: EngineSampled)
+    Asked(asked: EngineAsked, micros: EngineCpuMicros)
     Walked(walked: EngineWalked)
     Unfolded(micros: EngineCpuMicros)
     Heaviest(keyed: EngineKeyed)
@@ -57,6 +58,7 @@ impl BuildRow {
             .Moved(m) -> "${seconds(m.micros)} ${share(m.micros, whole)} ${pad_left(tenths(m.same_micros, 1000000), 8)}  ${heavy_named(m.told())}",
             .Alike(a) -> "${seconds(a.wasted())} ${share(a.wasted(), whole)} ${count(a.asked)}  ${shortened(a.first.named ?? a.of)} | ${shortened(a.second?.named ?? a.of)}",
             .Sampled(s) -> "${seconds(s.micros)} ${share(s.micros, whole)}  ${s.by}  under ${s.family()}",
+            .Asked(a, m) -> "${seconds(m)} ${share(m, whole)} ${pad_left(thousands(a.times), 10)}  ${a.family()}",
             .Walked(w) -> "${thousands(w.told)} ${thousands(w.stood)} ${thousands(w.fell)} ${thousands(w.edges)} ${count(w.moved)} ${count(w.readers)}  ${w.family()}",
             .Unfolded(m) -> "${seconds(m)} ${share(m, whole)} ${count(1)}  child processes that ran no engine: tools, the C compiler, the linker",
             .Heaviest(k) -> "${seconds(k.micros)} ${share(k.micros, whole)} ${count(k.computed)} ${pad_left(workers_told(k.by), WORKERS_WIDTH)}  ${heavy_named(k.named ?? k.of)}",
@@ -98,6 +100,12 @@ impl BuildTimes {
             .filter(it.by != FIRST_WORKED && it.micros >= MOVED_SHOWN)
             .sorted_by((a, b) -> a.micros > b.micros)
             .take(MOVES_SHOWN)
+        let finding = done.finding()
+        let asked = done
+            .asked
+            .map((a) -> AskedCost { asked: a, micros: finding.get(FINDING + a.of) ?? 0 })
+            .sorted_by((a, b) -> a.micros > b.micros)
+            .take(ASKED_SHOWN)
         [heading("CPU s", "share", ["worked", "found", "again"], "query")]
             .concat(queries.take(QUERIES_SHOWN).map((w) -> BuildRow.Query(w).told(whole)))
             .concat(rest(queries.drop(QUERIES_SHOWN), whole))
@@ -115,6 +123,13 @@ impl BuildTimes {
             .concat(
                 if moved.is_empty() { ["   none"] } else { moved.map((m) -> BuildRow.Moved(m).told(whole)) },
             )
+            .concat(
+                [
+                    "",
+                    "${pad_left("CPU s", 9)} ${pad_left("share", 6)} ${pad_left("k asked", 10)}  query: what finding its answers took each time one was asked, held already, checked or worked out; it stands in the rows of who asked",
+                ],
+            )
+            .concat(asked.map((a) -> BuildRow.Asked(a.asked, a.micros).told(whole)))
             .concat(["", heading("CPU s", "share", ["runs"], "step")])
             .concat(steps.map((s) -> BuildRow.Step(s).told(whole)))
             .concat([BuildRow.Unfolded(done.unfolded).told(whole)])
@@ -319,6 +334,12 @@ fn rest(left: List<EngineWork>, whole: EngineCpuMicros) -> List<string> {
     let micros = left.fold(0, (n, w) -> n + w.micros)
     ["${seconds(micros)} ${share(micros, whole)} ${count(left.length)}  queries, the rest together"]
 }
+
+/// How many queries are shown by what finding their answers took.
+const ASKED_SHOWN: int = 24
+
+/// A query asked, and what finding its answers took.
+type AskedCost = { asked: EngineAsked, micros: EngineCpuMicros }
 
 /// How many queries take a row of their own.
 const QUERIES_SHOWN: int = 30

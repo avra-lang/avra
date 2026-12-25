@@ -4,7 +4,7 @@ use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use items.{AvraVoice}
-use layouts.{avra_element_type}
+use layouts.{avra_element, avra_element_type}
 use filling.{AvraLowering as FillingLowering}
 use fitted.mod.{AvraLowering as FittedLowering}
 use lowers.{
@@ -14,6 +14,7 @@ use lowers.{
     AvraRoom,
     lowering,
     not_one,
+    packs,
     rows,
     settling,
     unlisted,
@@ -23,16 +24,23 @@ use instance_owed.{AvraLowering as OwedLowering}
 use tasks_held.{task_overwritten}
 use walks.{walked}
 
-/// A list literal: the binary's own data where it is written out whole; else a box with room for its elements, each
-/// then lowered into it in order — packed where its element is one word. A comprehension's box is made by its first
-/// part (`roomed`).
+/// The name of the one empty list of boxes the binary holds.
+const EMPTY_LIST: string = "~empty_list"
+
+/// A list literal: the binary's own data where it is written out whole, `[]` the one empty list of its kind; else a box
+/// with room for its elements, each then lowered into it in order — packed where its element is one word. A
+/// comprehension's box is made by its first part (`roomed`).
 @lowering
 fn listed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let l? = cx.laid(e) else { return null }
-    let data = cx.laid_down(e, l)
-    if data != null { return data }
     let t = cx.type_of(e)
     let parts = cx.nodes(args[1])
+    if parts.is_empty() && cx.nodes(args[0]).is_empty() {
+        let elem? = avra_element(t, cx.laying) else { return cx.unlaid_at(e, t) }
+        return cx.empty_list(l, elem)
+    }
+    let data = cx.laid_down(e, l)
+    if data != null { return data }
     if !parts.is_empty() {
         let room = AvraRoom { at: e, list: t, made: list_cell() }
         (cx with { wanted: avra_element_type(t, cx.laying), comprehending: AvraComprehending { parts: parts, element: cx.nodes(args[0])[0], room: room } })
@@ -58,7 +66,7 @@ fn element_settled(
     cx.data_slot(n, want, boxes)
 }
 
-/// A list literal with an element, no comprehension and no spread: its box, each element's slot in order.
+/// A list literal of no comprehension and no spread: its box, each element's slot in order.
 @settling("listed")
 fn list_settled(
     cx: AvraLowering,
@@ -68,7 +76,7 @@ fn list_settled(
     boxes: Cell<List<StaticBox>>,
 ) -> Slot? {
     let elements = cx.nodes(args[0])
-    if elements.is_empty() || !cx.nodes(args[1]).is_empty() || !cx.typed_as(e, want) { return null }
+    if !cx.nodes(args[1]).is_empty() || !cx.typed_as(e, want) { return null }
     let elem? = avra_element_type(want, cx.laying) else { return null }
     let cells = [cx.data_slot(n, elem, boxes) for n in elements]
     if cells.any(it == null) { return null }
@@ -185,6 +193,13 @@ fn unpopped(l: string) -> AvraVoice {
 }
 
 export impl AvraLowering {
+    /// The empty list laid out `l` of elements laid out `elem`: the binary's own, one for lists of words and one for lists
+    /// of boxes, which the first write through any holder of it opens.
+    fn empty_list(l: Layout, elem: Layout) -> Reg {
+        if packs(elem) { return self.minted(l, (r) -> Ins.CallRt(r, "avra_array_empty_words", [])) }
+        self.laid_static(Static { name: EMPTY_LIST, boxes: [StaticBox.Slots([])] }, l)
+    }
+
     /// Node `e`'s value, of layout `l`, as the binary's own data where it is written out whole: the address of a
     /// static named by the body and the node; none for any other value.
     fn laid_down(e: int, l: Layout) -> Reg? {

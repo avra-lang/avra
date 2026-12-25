@@ -969,8 +969,7 @@ void avra_pool_cores(int64_t n) {
     (void)n;
 }
 
-// Settled at load, for the reason `rc_guard_init` gives: a lazy
-// getenv inside this carries into every allocation's fast path.
+// Settled at load, for the reason `rc_guard_init` gives: a lazy getenv here carries into every allocation's fast path.
 __attribute__((constructor))
 static void acc_settled(void) {
 #if AVRA_INSTRUMENTS
@@ -1915,17 +1914,13 @@ static void guard_kept(void* p, Header* h);
 static inline int64_t index_bytes(AvraMap* m);
 static void* box_clone(void* p);
 
-// DEBUG GUARD (AVRA_RC_GUARD=1): a box that reaches rc 0 is KEPT,
-// marked dead, so the next read of it traps at the site that used
-// it rather than somewhere later.
+// DEBUG GUARD (AVRA_RC_GUARD=1): a box that reaches rc 0 is KEPT, marked dead, so the next read of it traps at the site
+// that used it rather than somewhere later.
 #if AVRA_INSTRUMENTS
 int avra_rc_guard_on = 0;
 
-// THE GUARD IS READ ONCE, AT LOAD. Retain and release are the two
-// hottest functions in the compiler, and a lazy `if (g_guard < 0)`
-// inside them carries getenv's register pressure into the fast
-// path — clang then sets up a 64-byte frame before the increment.
-// Settling it here keeps that path a load, an add and a store.
+// THE GUARD IS READ ONCE, AT LOAD. Retain and release are the two hottest functions in the compiler, and a lazy
+// `if (g_guard < 0)` inside them carries getenv's register pressure into the fast path: a 64-byte frame before the increment.
 __attribute__((constructor))
 static void rc_guard_init(void) {
     avra_rc_guard_on = avra_set_rc_guard();
@@ -1935,9 +1930,16 @@ static void rc_guard_init(void) {
     if (nth) g_sample_nth = (int64_t)avra_number(nth, 10);
 }
 #else
-// The word a program's inlined leaves read (the compiler carries them built with instruments):
-// here it is always off.
+// The word a program's inlined leaves read (the compiler carries them built with instruments): here it is always off.
 const int avra_rc_guard_off __asm__(AVRA_LABEL(avra_rc_guard_on)) = 0;
+#endif
+#if !AVRA_INSTRUMENTS && !defined(__wasm32__)
+// An instrument asked of a program that carries none is told, and the program runs on; a page has no environment to ask by.
+__attribute__((constructor))
+static void uninstrumented_told(void) {
+    if (avra_set_rc_guard() || avra_set_mem_stats() || avra_set_alias_log() || avra_set_map_stats() || getenv(AVRA_SET_HASH_SEED))
+        avra_say("avra: this finished program carries none of the runtime's instruments: a development build has them\n");
+}
 #endif
 static void* g_chain[64];
 static int g_chain_len = 0;
@@ -3603,11 +3605,9 @@ static int is_shared(void* p) {
 // above), so `n` here is `a->len` — the field count for a record, the
 // element count for a list — never the header's `len`, which is the
 // WRAPPER struct's own fixed byte size (40, sizeof(AvraArray)) and
-// says nothing about what the box holds. The flag is read once, in a
-// constructor, so a shipping run pays no getenv; the log fn is its
-// own out-of-line, cold body so the two hot leaves below carry no
-// extra frame for it — only the clone branch they already pay for
-// gains one more call.
+// says nothing about what the box holds. The flag is read once, in a constructor; the log fn is its own
+// out-of-line, cold body so the two hot leaves below carry no extra frame for it — only the clone branch
+// they already pay for gains one more call.
 #if AVRA_INSTRUMENTS
 static int g_alias_log = 0;
 

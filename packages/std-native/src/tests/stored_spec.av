@@ -1,0 +1,63 @@
+// What is stored in a slot is counted once more only where something else holds it: the binary's own data is moved there
+// however often it is read, as a value that ends at the store is.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg, Static, StaticBox}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+
+/// The seat every shape has; the list stored into; the value stored.
+const SEAT: int = 0
+const INTO: int = 1
+const VALUE: int = 2
+
+/// The rows that store, in a fn that makes `VALUE` by `made`, stores `stored` in a list so often, and answers the list.
+fn rows(made: Ins, stored: int, often: int) -> string {
+    let b = Body {
+        name: "f",
+        gives: null,
+        ins: [
+            Ins.ScopeEnter(Level.Application),
+            Ins.CallRt(r(INTO), "avra_array_sized", []),
+            made,
+            ..[Ins.CallRtVoid("avra_array_push", [r(INTO), r(stored)]) for _i in 0..often],
+            Ins.ScopeExit(r(INTO)),
+            Ins.RetVal(r(INTO)),
+        ],
+        layouts: [LIST, LIST, LIST],
+        seats: [LIST],
+    }
+    let l = memory(
+        Lowered {
+            fns: [b],
+            entry: b with { name: "main", ins: [], layouts: [], seats: [] },
+            externs: [],
+            statics: [Static { name: "none", boxes: [StaticBox.Slots([])] }],
+        },
+    )
+    l.fns[0]
+        .ins
+        .flat_map(
+            (i) -> match i {
+                .CallRtVoid(callee, _) -> [callee.replace("avra_array_", "")],
+                .Retain(_) -> ["counted"],
+                rest -> [],
+            },
+        )
+        .join(", ")
+}
+
+spec "a value stored in a slot" {
+    then "is moved where it is the binary's own list, however often it is stored" {
+        same(rows(Ins.StaticAddr(r(VALUE), "none"), VALUE, 2), "push_moved, push_moved")
+    }
+    then "is moved where it is a constant text" { same(rows(Ins.ConstStr(r(VALUE), "text"), VALUE, 2), "push_moved, push_moved") }
+    then "is moved where it ends there" { same(rows(Ins.CallRt(r(VALUE), "avra_array_sized", []), VALUE, 1), "push_moved") }
+    then "is counted where it is read after" {
+        same(rows(Ins.CallRt(r(VALUE), "avra_array_sized", []), VALUE, 2), "push_owned, push_moved")
+    }
+    then "is counted where the caller holds it" { same(rows(Ins.StaticAddr(r(VALUE), "none"), SEAT, 1), "push_owned") }
+}

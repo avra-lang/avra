@@ -1,0 +1,94 @@
+// The runtime's instruments: a finished image carries none, whatever is asked of it, unless its manifest keeps them; an
+// image run between edits always does.
+use objects.{unit_at, unit_objects}
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use @std.engine.engine.{in_force}
+use @std.link.{LinkKind}
+use @std.test.{same}
+
+let _ = standing()
+
+/// A loop over an index: each read of the list is a leaf laid in line, that tests the guard's word where one may stand.
+const SUMMED: string = [
+    "fn summed(xs: List<int>) -> int {",
+    "    mut t = 0",
+    "    mut i = 0",
+    "    while i < xs.length {",
+    "        t = t + xs[i]",
+    "        i = i + 1",
+    "    }",
+    "    t",
+    "}",
+    "println(\"\${summed([n for n in 0..100])}\")",
+].join("\n")
+
+const ONE_LINE: string = "avra: this finished program carries none of the runtime's instruments: a development build has them"
+
+/// What the program prints and is told as an image of `kind`, its manifest's `rows` beside its name, `name` set for it.
+fn asked(kind: LinkKind, rows: string, name: string) -> string {
+    package_run(
+        {
+            "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n${rows}",
+            "src/main.av": SUMMED,
+        },
+        kind,
+        {name: "1"},
+        true,
+    )
+}
+
+/// What each instrument is asked for by.
+const SWITCHES: List<string> = [
+    "AVRA_RC_GUARD",
+    "AVRA_MEM_STATS",
+    "AVRA_ALIAS_LOG",
+    "AVRA_MAP_STATS",
+    "AVRA_HASH_SEED",
+]
+
+const KEPT: string = "[build]\ninstruments = true\n"
+
+spec "the runtime's instruments" {
+    then "a finished image has none: asked for any of them it says so in one line, and runs on" {
+        same(
+            [name for name in SWITCHES if asked(LinkKind.Release, "", name) != "4950 | ${ONE_LINE}"]
+                .join(" "),
+            "",
+        )
+    }
+    then "asked for none, it says nothing" { same(asked(LinkKind.Release, "", "OTHER"), "4950 | ") }
+    then "a manifest that keeps them has them in its finished image" {
+        let told = asked(LinkKind.Release, KEPT, "AVRA_MEM_STATS")
+        same("${told.starts_with("4950 | mem: ")} ${told.contains(ONE_LINE)}", "true false")
+    }
+    then "an image run between edits has them, whatever its manifest says" {
+        let told = asked(LinkKind.Development, "", "AVRA_MEM_STATS")
+        same("${told.starts_with("4950 | mem: ")} ${told.contains(ONE_LINE)}", "true false")
+    }
+}
+
+/// Whether an object of the program that stands alone names the guard's word, with the instruments and without.
+fn guard_named() -> string {
+    of_lib(
+        SUMMED.split("\n").take(9).join("\n").replace("fn summed", "export fn summed"),
+        "use lib.{summed}\nlet _n = summed([1, 2])\n",
+        (at) -> [true, false]
+            .map(
+                (kept) -> match unit_objects(
+                    at.map((a) -> unit_at("p", "src/main.av", a)),
+                    FINISHED with { instrumented: kept },
+                ) {
+                    .Ok(made) -> "${made.any((u) -> (in_force().blob(u!.object.blob()) ?? "".bytes()).index_of("avra_rc_guard_on".bytes(), 0) >= 0)}",
+                    .Err(_) -> "unmade",
+                },
+            )
+            .join(" "),
+    )
+}
+
+spec "objects — the guard's word" {
+    then "is read by a list's leaf laid in line where the image keeps its instruments, and by no code where it does not" {
+        same(guard_named(), "true false")
+    }
+}

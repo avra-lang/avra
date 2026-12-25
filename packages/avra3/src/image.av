@@ -72,6 +72,8 @@ type ImageParts = {
     hosted: List<string> = [],
     /// Whether code it reaches opens a question's level: that alone asks what ran.
     asks: bool,
+    /// Whether its finished image carries the runtime's instruments, as an image run between edits does.
+    instrumented: bool,
 }
 
 impl ImageParts {
@@ -79,7 +81,7 @@ impl ImageParts {
     fn objects(kind: LinkKind) -> ObjectKind {
         match kind {
             .Development -> ObjectKind.developed(),
-            .Release -> ObjectKind { image: kind, noted: self.asks },
+            .Release -> ObjectKind { image: kind, noted: self.asks, instrumented: self.instrumented },
         }
     }
 }
@@ -154,6 +156,7 @@ fn parts_made(package: string, entry: string) -> Result<ImageParts, ImageRefusal
         packages: r.packages(),
         hosted: me.hosted_body_names(entry),
         asks: r.hosted.contains(LEVEL_OPENED),
+        instrumented: me.instrumented(),
     }
 }
 
@@ -297,7 +300,7 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
     let homes = stopped(homes_parts(package, parts.entry, parts.homes, made))?
     let listed = stopped(homes_listed(package, parts.entry, parts.homes, made))?
     let chunks = if made.noted { stopped(chunks_parts(package, parts.entry, made))? } else { [] }
-    let linked = link_words(package, parts.packages, kind, parts.hosted)?
+    let linked = link_words(package, parts.packages, made, parts.hosted)?
     let libraries = [w for p in parts.packages for w in stopped(manifest_words(p))?]
     let _ = written(write_text("${out}.units", "${listed}${units_listed(units)}"))?
     .Ok(
@@ -410,15 +413,16 @@ fn library_held(path: string) -> EngineHash? {
 type LinkedWords = { words: List<string>, held: List<string> }
 
 /// What the program of `root`, standing in `packages`, links past its objects: the machine's memory pool,
-/// each package's C, then the runtime with the task stack an image of `kind` needs.
-fn link_words(root: string, packages: List<string>, kind: LinkKind, hosted: List<string>) -> Result<
+/// each package's C, then the runtime with the instruments and the task stack an image of `kind` needs.
+fn link_words(root: string, packages: List<string>, kind: ObjectKind, hosted: List<string>) -> Result<
     LinkedWords,
     ImageRefusal,
 > {
-    let twice = defined_twice(packages.flat_map(c_held).concat([runtime_c()]))
+    let twice = defined_twice(packages.flat_map(c_held).concat([runtime_c(kind.instrumented)]))
     if twice != null { fail ImageRefusal.Stopped(twice!.describe().message) }
-    let archives = [a for p in packages for a in archive(p)?].concat([runtime_archive()?])
-    let plain = pool_words(root).concat(stack_words(kind)).concat(host_kept_words(hosted))
+    let archives = [a for p in packages for a in archive(p)?]
+        .concat([runtime_archive(kind.instrumented)?])
+    let plain = pool_words(root).concat(stack_words(kind.image)).concat(host_kept_words(hosted))
     .Ok(
         LinkedWords {
             words: plain.concat(archives.map(it.path)),
@@ -441,9 +445,9 @@ const DEEP_STACK: string = "avra_task_stack_unoptimised"
 /// The runtime's name for its pool: nothing reaches it, so a link that does not name it carries none.
 const POOL: string = "avra_pool_linked"
 
-/// The runtime's C, archived as every program links it.
-fn runtime_archive() -> Result<CLibrary, ImageRefusal> {
-    match runtime_c().library(CLinkage.Linked) {
+/// The runtime's C, archived as a program links it, with its `instruments` or with none.
+fn runtime_archive(instruments: bool) -> Result<CLibrary, ImageRefusal> {
+    match runtime_c(instruments).library(CLinkage.Linked) {
         .Ok(lib) -> .Ok(lib),
         .Err(e) -> .Err(c_unbuilt("the runtime's C", e)),
     }
@@ -553,7 +557,9 @@ export fn recipe_units(package: string, entry: string) -> Result<List<CUnit>, st
     let parts = match image_parts(package, entry) { .Ok(p) -> p, .Err(why) -> { fail why.told() } }
     let packages = [match c_of(p) { .Ok(c) -> c, .Err(why) -> { fail why } } for p in parts.packages]
     let hot = if packages.any((c) -> c.way.defines.any(it.starts_with("${HOT_LEAVES}="))) { [hot_leaves_unit()?] } else { [] }
-    .Ok(hot.concat([u for c in packages.concat([runtime_c()]) for u in c.units()]))
+    .Ok(
+        hot.concat([u for c in packages.concat([runtime_c(parts.instrumented)]) for u in c.units()]),
+    )
 }
 
 /// The file of the runtime that holds its hot leaves.

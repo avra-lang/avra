@@ -230,6 +230,7 @@ fn memory_ins(
     let twins = twin_table(last, defs, next_barrier, layouts, ins, declines)
     let life = Lives {
         layouts: layouts,
+        immortal: immortal,
         ins: ins,
         last: last,
         defs: defs,
@@ -551,11 +552,9 @@ fn memory_ins(
     out
 }
 
-/// A managed LOAD is a BORROW: the cell holds one reference and
-/// the loaded register rides it. The borrow earns its own +1 only
-/// when it must OUTLIVE that reference — it is given UPWARD, or a
-/// use of it (or of a borrow taken from it) stands past a step
-/// that could change the cell, or past the close of a bracket open
+/// A managed LOAD is a BORROW: the cell holds one reference and the loaded register rides it. The borrow earns its own
+/// +1 only when it must OUTLIVE that reference — it is given UPWARD, or a use of it (or of a borrow taken from it)
+/// stands past a step that could change the cell, or past the close of a bracket open
 /// at the load. Conservative by construction: what the scan cannot
 /// read as safe owns.
 ///
@@ -1229,9 +1228,8 @@ fn managed_dst(layouts: List<Layout>, i: Ins) -> Reg? {
 /// managed becomes an owned +1 read — each by the registry's OWNED
 /// TWIN column. Lowering never chooses; ownership stays this
 /// pass's one concern, and no runtime name is spelled here.
-/// A store of a managed value takes its owned twin, which marks the cell as holding a box — so every box a value
-/// reaches is found by its marks, a literal's too — and retains it: a no-op for an IMMORTAL box, the binary's own
-/// data, which nothing ever frees.
+/// A store of a managed value takes a twin that marks the cell as holding a box, so every box a value reaches is found
+/// by its marks, a literal's too.
 fn owned_form(twins: List<bool>, layouts: List<Layout>, at: int, i: Ins) -> Ins {
     // a pre-filter — the caller's dispatch is exhaustive
     // over Ins; this rewrite touches only the runtime call shapes
@@ -1430,6 +1428,7 @@ impl Barriers {
 /// ONE BODY'S LIVES: where each register is defined and last read.
 type Lives = {
     layouts: List<Layout>,
+    immortal: List<bool>,
     ins: List<Ins>,
     last: List<int>,
     defs: List<int>,
@@ -1593,12 +1592,13 @@ impl Lives {
         Handover.Emptied(slot)
     }
 
-    /// The MOVING twin a slot write at `at` takes: its row has one, its
-    /// value is managed, dies there, and the innermost scope owns it.
+    /// The MOVING twin a slot write at `at` takes: its row has one, and its value is managed and moves there, or is the
+    /// binary's own data, which nothing counts.
     fn moved_into(open_scopes: Stack<Scope>, at: int) -> string? {
         let v? = stored_value(self.ins[at]) else { return null }
         let callee? = moving_callee(self.ins[at]) else { return null }
-        if !self.layouts[v.index].counted() || !self.moves(open_scopes, v, at) { return null }
+        if !self.layouts[v.index].counted() ||
+            !self.immortal[v.index] && !self.moves(open_scopes, v, at) { return null }
         rt_moving_twin(callee)
     }
 

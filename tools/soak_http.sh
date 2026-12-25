@@ -91,7 +91,7 @@ echo "  RSS (all server processes): ${warm:-?} KB after warm-up, ${last:-?} KB a
 if [ -n "${warm:-}" ] && [ -n "${last:-}" ] && [ "$last" -gt $((warm + warm / 4)) ]; then
     echo "  memory GREW past a quarter"; ok=1
 fi
-grep 'live .* bytes at exit' "$out/server.log" | sort | uniq -c | sed 's/^ */  at exit: /'
+grep 'live .* bytes at exit' "$out/server.log" | sort | uniq -c | sed 's/^ */  at exit: /' | grep . || { echo "  at exit: no core said what it holds"; ok=1; }
 
 echo "  descriptors: $fd_before before the load, $fd_after after it drained"
 [ "$fd_after" -le "$fd_before" ] || ok=1
