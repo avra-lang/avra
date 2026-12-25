@@ -3,10 +3,13 @@
 use @std.engine.encoding.{EngineBroken, EngineView, viewed}
 use @std.engine.hash.{EngineHash, EngineHashes, hash}
 use @std.engine.form.{kept_form}
+use @std.engine.placed.{machine_store_dir}
 use @std.engine.print.{own_print, unnamed_print}
 use @std.engine.wrote.{EngineWrote}
-use @std.io.{cleared, env, exists, this_process, write_bytes, write_text}
+use @std.io.{cleared, env, exists, text_at, this_process, write_bytes, write_text}
 use @std.path.{joined_path}
+use @std.text.{parse_int}
+use @std.time.{wall_secs}
 
 /// What keeps blobs by their hash.
 export trait EngineStore {
@@ -173,15 +176,9 @@ export const COPY_MOST: int = 268435456
 
 /// THE MACHINE'S STORE named `name`: one root every image that tells what each question ran shares, else the compiler's own print, whose
 /// binary reads only the answers it wrote, while the trunk's compiler and a lane's unchanged compiler stay warm across runs. It lies under
-/// `$AVRA_MACHINE_STORE_DIR/<name>/<print>`, and nowhere else: a run without one is refused, so no run fills a default
-/// cache nobody chose.
+/// `<name>/<print>` where the machine's store does (`machine_store_dir`).
 export fn machine_store(name: string) -> EnginePath {
-    // LICENSED input.asked: where the store lies, never what an answer holds
-    let placed? = env("AVRA_MACHINE_STORE_DIR") else {
-        avra_trap(no_machine_store())
-        return EnginePath("")
-    }
-    let at = store_under(placed, name)
+    let at = store_under(machine_store_dir(), name)
     marked_used(at.of)
     at
 }
@@ -211,7 +208,7 @@ export fn machine_root(placed: string, name: string, own: string?) -> EnginePath
 /// call in the process reads the answers it wrote.
 once fn unnamed_root() -> string { unnamed_print() }
 
-/// The file in a root marking it used now, as the runner's reaper reads a root's age.
+/// The file in a root that says when it was last used: in seconds of the wall clock, and by its own time.
 const USED: string = "used"
 
 /// The least time between two stamps of one root: far inside the reaper's window, far above a publish's.
@@ -222,12 +219,16 @@ extern fn avra_now_ns() -> int
 /// Each root this process opened, by when its stamp was last written.
 once fn used_roots() -> Cell<Map<string, int>> { Cell.new({}) }
 
-/// Writes `root`'s used stamp and files when. A stamp that could not be written lets the root be reaped as an old one,
+/// Writes `root`'s used stamp and files when, in this process too. A stamp that could not be written lets the root be reaped as an old one,
 /// which costs work and no answer.
 fn stamped(root: string) {
     used_roots().put(root, avra_now_ns())
-    let _ = write_text(joined_path(root, USED), "", makes_dirs: true) catch _ -> root
+    // LICENSED input.clock: when a root was last used, read only to let go of one nobody uses
+    let _ = write_text(joined_path(root, USED), "${wall_secs()}", makes_dirs: true) catch _ -> root
 }
+
+/// When the root at `root` was last used, as its stamp says; none where it says none.
+export fn used_at(root: string) -> int? { parse_int(text_at(joined_path(root, USED)) ?? "") }
 
 /// Marks `root` used now, once per open, so a root kept warm by a compiler is not taken for an old one.
 fn marked_used(root: string) { stamped(root) }
@@ -239,14 +240,6 @@ export fn refreshed_used(root: string) {
     if avra_now_ns() - last < RESTAMP_NS { return }
     stamped(root)
 }
-
-/// What is said where a run names no machine store: the one setting every run carries, the shared store or its own.
-fn no_machine_store() -> string {
-    let shared = joined_path(env("HOME") ?? ".", ".avra/shared-store")
-    "no machine store is set: name AVRA_MACHINE_STORE_DIR as the shared store (${shared}) or this job's own — the compiler no longer fills ~/.avra/cache"
-}
-
-extern fn avra_trap(message: string)
 
 /// A store held in this process alone: a blob it places is a file of this process's own, in a
 /// directory under `scratch` — the machine's temporary directory where absent — beside which it collects the directories

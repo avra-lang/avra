@@ -171,7 +171,7 @@ use features.annotations.voices.{unfilled, unhashable}
 use meta_value.{AvraLowering as MetaLowering, AvraMetaValue}
 use features.unions.apart.{AvraLowering as ApartLowering}
 use features.unions.lowers.{AvraLowering as UnionLowering}
-use features.generics.lowers.{AvraLowering as GenericsLowering}
+use features.generics.lowers.{AvraGenericFn as InstancedFn, AvraLowering as GenericsLowering}
 use features.generics.binders.{AvraBinders}
 use features.generics.reads.{AvraPackage as ReadsPackage}
 use impl_lookup.{AvraLayers as ImplLayers, AvraScheme as ImplScheme}
@@ -566,9 +566,7 @@ export fn avra_piece(
     }
     let units = cx.units.get().length
     let instances = wanted.instances.get().length
-    let _ = (cx with { filling: w.filling, param_names: w.param_names(), self_type: w.self_type, instance: w.symbol, instancing: w, impl_at: g.impl_at, impl_head: g.impl_head })
-        .resolved_by(over)
-        .lowered(g.at)
+    g.lowered_as(w, cx with { instancing: w }, over)
     AvraPiece {
         lowered: lowered_none([]) with { units: cx.units.get().drop(units) },
         wanted: wanted.instances.get().drop(instances),
@@ -809,9 +807,7 @@ fn instances_lowered(files: Map<int, AvraLowering>) {
         done.set(w.symbol, true)
         let g? = wanted.generics.get().get(w.name) else { continue }
         let home? = files.get(g.home) else { continue }
-        let _ = (home with { filling: w.filling, param_names: w.param_names(), self_type: w.self_type, instance: w.symbol, impl_at: g.impl_at, impl_head: g.impl_head })
-            .resolved_by(home.resolution_over(w))
-            .lowered(g.at)
+        g.lowered_as(w, home, home.resolution_over(w))
     }
 }
 
@@ -1377,11 +1373,11 @@ impl AvraLowering {
         }
     }
 
-    /// The type `t` as the fn being lowered writes it: each written name of its parameters a parameter, and `Self` the
-    /// receiver a trait default is lowered over.
+    /// The type `t` as the fn being lowered writes it: each written name of its parameters a parameter, and `Self`, where a
+    /// trait default is lowered over a receiver, one past them.
     fn paramed_type(t: SyntaxType) -> SyntaxType {
         let paramed = t.paramed(self.param_names, [])
-        if self.self_type == null { paramed } else { paramed.at_head(SELF_TYPE, self.self_type!) }
+        if self.self_type == null { paramed } else { paramed.at_head(SELF_TYPE, param_type(self.instancing?.names?.length ?? 0)) }
     }
 
     /// The type of the node `e` in the fn being lowered: each type parameter read as what its instance fills it with.
@@ -1447,12 +1443,13 @@ impl AvraLowering {
     /// an instance: the edges the program judges a recursion by.
     fn instance_called(name: AvraSymbol, fills: Map<int, SyntaxType>, symbol: AvraSymbol, at: int) {
         let w? = self.instancing else { return }
+        let own = if w.self_type == null { w.names } else { w.names.concat([SELF_TYPE.name()]) }
         let s = self.spanned(at)
         self.on_call.calls.push(
             AvraInstanceCall {
                 caller: w.name,
-                own: [i for i in 0..w.names.length],
-                own_names: w.names,
+                own: [i for i in 0..own.length],
+                own_names: own,
                 callee: name,
                 fills: fills,
                 symbol: symbol,
@@ -5991,8 +5988,9 @@ fn fills_from(args: List<SyntaxType>) -> Map<int, SyntaxType> {
     out
 }
 
-/// A generic fn as it is declared: its node, and the impl it stands in and that impl's type's name, where it is a method.
-export type AvraGenericFn = { at: int, impl_at: int?, impl_head: SyntaxHead?, home: int }
+/// A generic fn as it is declared: its node, the impl it stands in and that impl's type's name, where it is a method, and
+/// whether it is written with no body, so an instance of it is its seats' defaults alone.
+export type AvraGenericFn = { at: int, impl_at: int?, impl_head: SyntaxHead?, home: int, unbodied: bool = false }
 
 /// The program's fns lowered when a call wants them, by symbol, and each instance a call wanted, in the order wanted.
 export type AvraOnCall = {
@@ -6126,49 +6124,6 @@ export fn enclosing(t: SyntaxTree, n: int) -> List<int> {
         at = t.around(at!)
     }
     out
-}
-
-impl AvraLowering {
-    /// The instance of the trait `trait_head`'s default `name` over `own`, its `Self`, filled as the inherited member
-    /// `declared` fills its trait's own parameters over the call's seats `seats`: wanted, and called by its own symbol
-    /// wherever a type takes the default — a direct call and a `dyn` table alike.
-    fn default_instanced(
-        own: SyntaxType,
-        trait_head: SyntaxHead,
-        name: string,
-        declared: AvraTypeMember,
-        seats: List<SyntaxType>,
-    ) -> AvraSymbol {
-        let generic = self.placed(trait_head) with { member: name }
-        let matched = self.declared.instance_fills(
-            declared.scheme.ty,
-            declared.scheme.names.length,
-            made_type(FN, seats),
-        )
-        let fill = complete_fills(declared.scheme.names.length, matched)
-        let args = declared.filled.map((a) -> a.filled(fill))
-        let found = self.members_named(trait_head, name).first()
-        let names = if found == null { [] } else { found!.scheme.names }
-        let trait_count = self.declared.params_of(trait_head).length
-        let extra = if names.length > trait_count { names.length - trait_count } else { 0 }
-        let own_count = if declared.scheme.names.length > extra { declared.scheme.names.length - extra } else { 0 }
-        let filling = [if i < trait_count {
-            if i < args.length { args[i] } else { fill[i] }
-        } else {
-            fill[own_count + i - trait_count]
-        } for i in 0..names.length]
-        let symbol = generic with { args: [own], filled: args }
-        self.on_call.instances.push(
-            AvraInstanced {
-                name: generic,
-                symbol: symbol,
-                filling: filling,
-                names: names,
-                self_type: own,
-            },
-        )
-        symbol
-    }
 }
 
 impl AvraLowering {

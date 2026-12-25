@@ -14,7 +14,7 @@
 //! a suite's binary runs, has no binary of its own to start again. It
 //! prints what it saw and exits 1 when that is not what the laws owe.
 use @std.cli.{argv}
-use @std.io.{list_dir, make_dirs, remove}
+use @std.io.{cleared, make_dirs, remove}
 use @std.process.{Child, Command, Exit, Ready, cmd, exit, inherited, this_program}
 use @std.queue.{queue, worker, drain, Dead, Delivery, DrainError, HomeError}
 use @std.queue_store.durable.{db, stored}
@@ -57,6 +57,14 @@ fn wrote(q: string, d: Delivery<Job>) -> Result<int, string> {
 
 // ── The parts ──
 
+/// How many items a drain settled: one that failed is told, and settled none.
+fn settled(drained: Result<int, DrainError>) -> int {
+    drained catch e -> {
+        eprintln(e.describe().message)
+        0
+    }
+}
+
 /// Send `items` jobs, each under its own name.
 fn sending(path: string) -> Result<string, HomeError> {
     ctx db = open_logged(path)?
@@ -91,7 +99,7 @@ fn working(path: string) -> Result<string, HomeError> {
     let until = now_ms() + 20000
     while (count("SELECT count(*) FROM \"done\" WHERE \"q\" = 'jobs'") catch 0) < items &&
         now_ms() < until {
-        let _ = drain(crew)
+        let _ = settled(drain(crew))
         sleep(ms(5))
     }
     "worked"
@@ -121,7 +129,7 @@ fn holding(path: string, step: string) -> Result<string, HomeError> {
         let _ = q.home().take()?
         reached(step)
     }
-    let _ = drain(held)
+    let _ = settled(drain(held))
     reached(step)
     "never"
 }
@@ -227,11 +235,11 @@ fn played(words: List<string>) -> string {
         ["hold", path, step] -> told(holding(path, step)),
         _ -> {
             let dir = "/tmp/avra-queue-two/${stamp()}"
-            let _ = make_dirs(dir)
+            let _ = make_dirs(dir) catch e -> { return e.describe().message }
             let answer = told(witnessed("${dir}/queue.db"))
-            for name in list_dir(dir) catch [] { let _ = remove("${dir}/${name}") }
-            let _ = remove(dir)
-            let _ = remove("/tmp/avra-queue-two")
+            cleared(dir)
+            // it stays while another run has its folder there
+            let _ = remove("/tmp/avra-queue-two") catch _e -> { "" }
             answer
         },
     }

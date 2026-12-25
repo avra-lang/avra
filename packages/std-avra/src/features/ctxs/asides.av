@@ -10,10 +10,10 @@
 //! elsewhere is no call and is not seen, nor is an engine a file reaches with no import.
 //!
 //! COST: nothing for a file that imports nothing of the engine's but marks and traits; else the call sites of its
-//! definitions, one question a fn of the engine's they reach, and in a package that is no std one a walk from its
-//! questions.
+//! definitions, and one question a fn of the engine's they reach. In a package that is no std one, one question more for each
+//! fn its questions run, which rests on its own body and its callees' answers: an edit asks the fn it touched, and no more.
 use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{by_key, least, question}
+use @std.engine.marks.{least, question}
 use @std.engine.ran.{ENGINE}
 use @std.meta.{source}
 use declarations.{AvraRefusal}
@@ -47,7 +47,7 @@ fn engine_held(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
         ITSELF,
         c.item,
         engine_code_held(if c.caller == null { "the program" } else { called(c.caller!) }, r),
-    ) for c in p.engine_calls(file) for r in engine.engine_route(c.callee) if asked_through || c.caller != null && p.run_by_questions_at(c.caller!.spelled()) != null]
+    ) for c in p.engine_calls(file) for r in engine.engine_route(c.callee) if asked_through || c.caller != null && p.engine_entered().any(it.same(c.caller!))]
 }
 
 /// Whether the mark `m` makes a question of what it marks: one of the engine's own that answers declarations.
@@ -71,12 +71,13 @@ enum EngineCode {
     None
 }
 
-/// What the fn `r` is, by its own body alone.
+/// What the fn `r` is, by its own body alone: only the engine's own code is noted, whoever reads the engine in force.
 fn engine_code(r: AvraReach) -> EngineCode {
     let calls = body_calls_of(r, made: true)
     if calls.begins != null && of_engine(calls.begins!, PAUSE) { return EngineCode.Aside }
-    if r.symbol.member != null && of_engine(r.symbol, ENGINE_TYPE) ||
-        calls.contexts.any(home_engine(it)) { EngineCode.Noted } else { EngineCode.None }
+    if home_engine(r.symbol) &&
+        (r.symbol.member != null && of_engine(r.symbol, ENGINE_TYPE) ||
+            calls.contexts.any(home_engine(it))) { EngineCode.Noted } else { EngineCode.None }
 }
 
 /// Whether the engine's package declares what `s` names.
@@ -88,8 +89,20 @@ fn home_engine(s: AvraSymbol) -> bool {
 /// Whether `s` is of what the engine's package declares under the name `name`.
 fn of_engine(s: AvraSymbol, name: string) -> bool { home_engine(s) && s.head?.name() == name }
 
-/// The fns of the engine's own that the fn `r` reaches itself.
-fn engine_next(r: AvraReach) -> List<AvraReach> { body_calls_of(r, made: true).defined.filter(home_engine(it.symbol)) }
+/// The package that declares the fn `r`: the one reading its name, where nothing says.
+fn declared_by(r: AvraReach) -> string {
+    let home = if r.symbol.head == null { null } else { avra_home_of(r.symbol.head!) }
+    home?.package ?? r.symbol.package ?? r.package
+}
+
+/// The fns the fn `r` calls itself, of the engine's own and of the package that declares `r`.
+fn engine_next(r: AvraReach) -> List<AvraReach> {
+    let own = declared_by(r)
+    body_calls_of(r, made: true).defined.filter((c) -> [ENGINE, own].contains(declared_by(c)))
+}
+
+/// Whether the fn `r` holds code of the engine's, asked of the package that declares it.
+fn engine_holds(r: AvraReach) -> bool { AvraPackage { name: declared_by(r) }.holds_engine(r.symbol) }
 
 /// The name a call of `s` is written by.
 fn called(s: AvraSymbol) -> string { s.member ?? s.head?.name() ?? "" }
@@ -134,18 +147,22 @@ export impl AvraPackage {
             .distinct()
     }
 
-    /// Each fn of this package a question of it runs, itself or by another, by its name spelled.
-    @by_key
+    /// Each fn of this package that a question of it runs and that calls code of the engine's no pause leaves out.
     @question
-    fn run_by_questions() -> Map<string, bool> {
-        let start = [AvraReach { symbol: s, package: self.name } for f in self.sources() if !in_tests(f.path()) for s in self.questions_of(f)]
-        mut out: Map<string, bool> = {}
-        for r in walked_by(
-            start,
+    fn engine_entered() -> List<AvraSymbol> { self.sources().filter(!in_tests(it.path())).flat_map(self.entered_from).distinct() }
+
+    /// Those the questions of the file `file` run: a walk of the fns that hold such code alone, so of none where none does.
+    @question
+    fn entered_from(file: AvraSourceFile) -> List<AvraSymbol> {
+        walked_by(
+            [AvraReach { symbol: s, package: self.name } for s in self.questions_of(file)].filter(
+                engine_holds,
+            ),
             (r) -> r.key(),
-            (r) -> body_calls_of(r, made: true).defined.filter(it.package == self.name),
-        ) { out.set(r.symbol.spelled(), true) }
-        out
+            (r) -> engine_next(r).filter((c) -> declared_by(c) != ENGINE && engine_holds(c)),
+        )
+            .filter((r) -> engine_next(r).any((c) -> declared_by(c) == ENGINE && engine_holds(c)))
+            .map(it.symbol)
     }
 
     /// Each fn and method the file `file` marks as a question, by the name its body is declared by.
@@ -166,14 +183,15 @@ export impl AvraPackage {
             )
     }
 
-    /// Whether the fn `symbol` of this package is code of the engine's that is noted, or reaches some with no pause before it.
+    /// Whether the fn `symbol` of this package is code of the engine's that is noted, or reaches some with no pause before it,
+    /// itself or by fns of this package.
     @least
     fn holds_engine(symbol: AvraSymbol) -> bool {
         let r = AvraReach { symbol: symbol, package: self.name }
         match engine_code(r) {
             .Aside -> false,
             .Noted -> true,
-            .None -> engine_next(r).any((c) -> self.holds_engine(c.symbol)),
+            .None -> engine_next(r).any(engine_holds),
         }
     }
 
@@ -186,9 +204,7 @@ export impl AvraPackage {
         mut at = AvraReach { symbol: symbol, package: self.name }
         while engine_code(at) is .None {
             met.push(at.key())
-            let next? = engine_next(at).find(
-                (c) -> !met.contains(c.key()) && self.holds_engine(c.symbol),
-            ) else { return [route] }
+            let next? = engine_next(at).find((c) -> !met.contains(c.key()) && engine_holds(c)) else { return [route] }
             route.push(called(next.symbol))
             at = AvraReach { symbol: next.symbol, package: self.name }
         }

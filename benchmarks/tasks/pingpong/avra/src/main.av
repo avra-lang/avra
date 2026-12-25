@@ -4,7 +4,7 @@
 //! then the same rally over a pair of bells, bare (`pingpong_bell_ns`) and
 //! with a five-second `within` around each wait (`pingpong_bell_within_ns`).
 use @std.io.{env_or}
-use @std.net.{Bell, bell}
+use @std.net.{Bell, NetError, bell}
 use @std.text.{parse_int}
 use @std.time.{now_ns, secs}
 use @std.task.{Channel, open_channel}
@@ -46,10 +46,18 @@ fn held() -> Bell {
     match bell() { .Ok(b) -> b, .Err(_) -> Bell {} }
 }
 
+/// The rings `seen`: a wait that failed is told, so its time is never read as a rally's.
+fn rung(seen: Result<int, NetError>) -> int {
+    seen catch e -> {
+        eprintln(e.describe().message)
+        0
+    }
+}
+
 /// Answers every ring of `mine` with one of `theirs`, `n` times.
 fn bell_ponger(mine: Bell, theirs: Bell, n: int) -> int {
     for i in 0..n {
-        let _ = mine.waited_since(i, null)
+        let _ = rung(mine.waited_since(i, null))
         theirs.ring()
     }
     n
@@ -64,9 +72,14 @@ fn bell_rally(n: int, bounded: bool) -> int {
     for i in 0..n {
         ping.ring()
         if bounded {
-            let _ = within secs(5) { pong.waited_since(i, null) }
+            match within secs(5) { pong.waited_since(i, null) } {
+                .Ok(seen) -> {
+                    let _ = rung(seen)
+                },
+                .Err(_) -> eprintln("no ring came within 5 s: the time is not a rally's"),
+            }
         } else {
-            let _ = pong.waited_since(i, null)
+            let _ = rung(pong.waited_since(i, null))
         }
     }
     let spent = now_ns() - t0

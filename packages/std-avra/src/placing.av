@@ -18,6 +18,7 @@ use features.spread.voices.{spread_variant}
 use items.{AvraCause, AvraSymbol, AvraTypeMember, AvraVoice}
 use layouts.{avra_defaulted, avra_seat_writes_through, avra_seats, avra_unmarked, seat_word}
 use features.generics.lowers.{AvraLowering as GenericsLowering}
+use trait_defaults.{AvraLowering as TraitDefaultsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
 use lowers.{AvraLowering, AvraReceived, unread_member}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
@@ -160,11 +161,20 @@ export impl AvraLowering {
         if fit.any(it == null) { null } else { fit.map(it!) }
     }
 
-    /// The unit of the default of the seat `at`, past the receiver, of the member `m` called as `symbol`: filed under `symbol`
-    /// where its own `impl` writes it, else under the trait whose seats it wears.
-    fn seat_default(m: AvraTypeMember, symbol: AvraSymbol, at: int) -> AvraSymbol {
-        let t = m.seats_of
-        (if t == null || m.defaults.contains(at) { symbol } else { self.member_symbol(t!, m.name, null) }) with { defaulted: at }
+    /// The unit of the default of the seat `at`, past the receiver, of the member `m` the call at `e` reaches on `own` as
+    /// `symbol`, its receiver, its seats and its answer `read` as this body writes them: that fn's own where it writes the
+    /// default, else that of the fn the trait `t`, whose seats it wears, declares, over the same call.
+    fn seat_default(
+        e: int,
+        m: AvraTypeMember,
+        symbol: AvraSymbol,
+        own: SyntaxType,
+        read: List<SyntaxType>,
+        at: int,
+        t: SyntaxHead?,
+    ) -> AvraSymbol {
+        let its = t == null || m.default_of != null || m.defaults.contains(at)
+        (if its { symbol } else { self.default_instanced(e, own, t!, m.name, m, read) }) with { defaulted: at }
     }
 
     /// The default of the seat `seat`, named `name`, a call `e` leaves off, its unit `default` run there, and opened where the
@@ -219,13 +229,21 @@ export impl AvraLowering {
             r.given,
             xs,
             (placed) -> {
-                let symbol = if dispatched != null || !seats.any((s) -> avra_defaulted(s) != null) {
-                    named_as
-                } else {
-                    let written = if m.scheme.ty.open() { self.generic_method_written(m, r, placed, xs, seats) } else { m.scheme.ty }
-                    self.instanced_as(named_as, m.scheme, written, e, r.type)
+                let written = if m.scheme.ty.open() { self.generic_method_written(m, r, placed, xs, seats) } else { m.scheme.ty }
+                let symbol = if dispatched != null || !seats.any((s) -> avra_defaulted(s) != null) { named_as } else { self.instanced_as(named_as, m.scheme, written, e, r.type) }
+                AvraReach {
+                    symbol: symbol,
+                    defaults: (j) -> self.seat_default(
+                        e,
+                        m,
+                        symbol,
+                        r.type,
+                        written.args(),
+                        j,
+                        dispatched ?? m.seats_of,
+                    ),
+                    seats: seats,
                 }
-                AvraReach { symbol: symbol, defaults: (j) -> self.seat_default(m, symbol, j), seats: seats }
             },
         )
     }

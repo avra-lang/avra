@@ -11,18 +11,22 @@ use avra.{
     AvraStep,
     parse_avra_rule_id_assign,
     parse_avra_rule_id_binary,
+    parse_avra_rule_id_coalesced,
     parse_avra_rule_id_dotted,
     parse_avra_rule_id_postfix,
     parse_avra_rule_id_primary,
     parse_avra_rule_id_record,
+    parse_avra_rule_id_unary,
 }
+use features.sealed.types.{sealing}
 use features.sealed.voices.{sealed_elsewhere}
-use items.{AvraHome, avra_home_of}
+use grammar.valued.{ARITHMETIC}
+use items.{AvraHome}
 use called.{AvraTypedFile as CalledFile}
 use laws.{AvraFault, law}
 use members_known.{AvraLayers as KnownLayers}
 use paths.{postfix_written}
-use types.{AvraTypedFile, SEALED}
+use types.{AvraTypedFile}
 
 /// A node that makes or rewrites a value: where, the type it makes, and what it does to it, as the law says it.
 type AvraMaking = { at: int, ty: SyntaxHead?, how: string }
@@ -33,11 +37,7 @@ fn sealed_made(t: AvraTypedFile, e: int) -> List<AvraFault> { [AvraFault { at: m
 
 impl AvraTypedFile {
     /// The module that seals the type `h` against this file's; none where none does.
-    fn sealed_by(h: SyntaxHead) -> AvraHome? {
-        let own? = self.home else { return null }
-        let home? = avra_home_of(h) else { return null }
-        if same_module(home, own) || !self.seen.any(h, it.type_marks.has(SEALED)) { null } else { home }
-    }
+    fn sealed_by(h: SyntaxHead) -> AvraHome? { sealing(self.seen, self.home, h) }
 
     /// The values the node `e` makes or rewrites.
     fn makings(e: int) -> List<AvraMaking> {
@@ -53,7 +53,8 @@ impl AvraTypedFile {
                 rule == parse_avra_rule_id_dotted && !self.compared(e) -> [made(e, "builds one")]
             rule == parse_avra_rule_id_assign -> self.rewritten(AvraAssign { tree: tree, at: e })
             rule == parse_avra_rule_id_primary -> if literal(AvraPrimary { tree: tree, at: e }) &&
-                !self.compared(e) { [made(e, "fills it with a literal")] } else { [] }
+                !self.compared(e) &&
+                !self.worked_in(e) { [made(e, "fills it with a literal")] } else { [] }
             rule == parse_avra_rule_id_postfix -> self.stepped_makings(
                 AvraPostfix { tree: tree, at: e },
                 made,
@@ -90,10 +91,33 @@ impl AvraTypedFile {
 
     /// Whether the value of the node `e` is an operand of a comparison, which only reads it.
     fn compared(e: int) -> bool {
+        let up? = self.read_by(e) else { return false }
+        self.meant.tree.rule_of(up) == parse_avra_rule_id_binary
+    }
+
+    /// Whether the value of the node `e` is an operand of arithmetic that answers another type, which only reads it.
+    fn worked_in(e: int) -> bool {
+        let up? = self.read_by(e) else { return false }
+        self.works(up)
+    }
+
+    /// Whether the node `e` is arithmetic: a value worked out of its operands.
+    fn works(e: int) -> bool {
         let tree = self.meant.tree
-        let up? = tree.around(e) else { return false }
-        if tree.nodes_in(up).length == 1 { return self.compared(up) }
-        tree.rule_of(up) == parse_avra_rule_id_binary
+        let rule = tree.rule_of(e)
+        when {
+            rule == parse_avra_rule_id_coalesced -> tree.nodes_in(e).length == 2 &&
+                ARITHMETIC.contains(tree.operator_text(e))
+            rule == parse_avra_rule_id_unary -> tree.operator_text(e) == "-"
+            _ -> false
+        }
+    }
+
+    /// The nearest node above `e` that is more than `e` handed on, or arithmetic that answers what `e` is.
+    fn read_by(e: int) -> int? {
+        let up? = self.meant.tree.around(e) else { return null }
+        let same = if self.works(up) { self.typed.type_at(up).head() == self.typed.type_at(e).head() } else { self.meant.tree.nodes_in(up).length == 1 }
+        if same { self.read_by(up) } else { up }
     }
 }
 
@@ -109,6 +133,3 @@ fn literal(p: AvraPrimary) -> bool {
         p.braced()?.map() != null ||
         p.lambda() != null
 }
-
-/// Whether `a` and `b` are one module.
-fn same_module(a: AvraHome, b: AvraHome) -> bool { a.package == b.package && a.module() == b.module() }

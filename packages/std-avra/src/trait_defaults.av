@@ -1,0 +1,61 @@
+//! The default of a trait's fn, as a type that takes it calls it: an instance over the type, its `Self`.
+use @std.syntax.{FN, SyntaxHead, SyntaxType, made_type}
+use items.{AvraTypeMember, AvraSymbol}
+use layouts.{DYN_HEAD}
+use lowers.{AvraInstanced, AvraLowering, complete_fills}
+
+export impl AvraLowering {
+    /// The instance of the trait `trait_head`'s default `name` over `own`, its `Self`, filled as the inherited member
+    /// `declared` fills its trait's own parameters, and the fn's own as the call at `e` does, whose seats `seats` are as this
+    /// body writes them: wanted, and called by its own symbol wherever a type takes the default — a direct call and a `dyn`
+    /// table alike.
+    fn default_instanced(
+        e: int,
+        own: SyntaxType,
+        trait_head: SyntaxHead,
+        name: string,
+        declared: AvraTypeMember,
+        seats: List<SyntaxType>,
+    ) -> AvraSymbol {
+        let generic = self.placed(trait_head) with { member: name }
+        let count = declared.scheme.names.length
+        let filled = (read: fn(SyntaxType) -> SyntaxType) -> self.declared.instance_fills(
+            declared.scheme.ty,
+            count,
+            made_type(FN, seats.map(read)),
+        )
+        let matched = filled(self.instance_type)
+        let fill = complete_fills(count, matched)
+        let boxed = own.args().first()
+        let args = if own.head() == DYN_HEAD && boxed?.head() == trait_head { boxed!.args() } else { declared.filled.map((a) -> a.filled(fill)) }
+        let found = self.members_named(trait_head, name).first()
+        let names = if found == null { [] } else { found!.scheme.names }
+        let trait_count = self.declared.params_of(trait_head).length
+        let extra = if names.length > trait_count { names.length - trait_count } else { 0 }
+        let first = if count > extra { count - extra } else { 0 }
+        let filling = [if i < trait_count {
+            if i < args.length { args[i] } else { fill[i] }
+        } else {
+            fill[first + i - trait_count]
+        } for i in 0..names.length]
+        let symbol = generic with { args: [own, ..[t! for i in first..count for t in [matched.get(i)] if t != null]], filled: args }
+        let written = filled(self.paramed_type)
+        mut fills: Map<int, SyntaxType> = {}
+        for i in first..count {
+            let t? = written.get(i) else { continue }
+            fills.set(trait_count + i - first, t)
+        }
+        fills.set(names.length, self.paramed_type(seats[0]))
+        self.instance_called(generic, fills, symbol, e)
+        self.on_call.instances.push(
+            AvraInstanced {
+                name: generic,
+                symbol: symbol,
+                filling: filling,
+                names: names,
+                self_type: own,
+            },
+        )
+        symbol
+    }
+}

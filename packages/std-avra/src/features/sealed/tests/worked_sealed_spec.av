@@ -1,0 +1,151 @@
+// Arithmetic over a sealed type's value, on both sides of its module's wall, as a check and a build each say it: outside, it
+// answers the shape, which no seat of the type takes; inside, the type.
+use @std.test.{same}
+use tests.prelude_support.{checked_beside, prelude_built}
+
+const TYPES: string = "@sealed\nexport type Url = string\n@sealed\nexport type Count = int\n@sealed\nexport type Part = float\n"
+
+const MAKERS: string = "export fn url_of(s: string) -> Url { Url(s) }\nexport fn count_of(n: int) -> Count { Count(n) }\nexport fn part_of(p: float) -> Part { Part(p) }\n"
+
+/// What a check says of `main` beside the package of `lib`, a voice a line; `takes` where it says nothing.
+fn checked(main: string, lib: string) -> string {
+    let said = checked_beside(main, {"@m.names": lib}).map(it.voice.said)
+    if said.is_empty() { "takes" } else { said.join("\n") }
+}
+
+/// What a build says of it.
+fn built(main: string, lib: string) -> string {
+    let said = prelude_built(main, {"@m.names": lib}).refused.map(it.voice.said)
+    if said.is_empty() { "takes" } else { said.join("\n") }
+}
+
+/// Each of `lines` that a check or a build, reading it outside the module, says anything of but `want`.
+fn outside(lines: List<string>, want: string) -> string {
+    let head = "use @m.names.{Url, Count, Part, url_of, count_of, part_of}\n"
+    ["${l}: ${how} says ${s}" for l in lines for how, s in {
+        "check": checked("${head}${l}\n", "${TYPES}${MAKERS}"),
+        "build": built("${head}${l}\n", "${TYPES}${MAKERS}"),
+    } if s != want].join("\n")
+}
+
+/// Each of `lines` that a build, reading it in the module itself, says anything of.
+fn inside(lines: List<string>) -> string {
+    let main = "use @m.names.{Count, count_of}\nlet _: Count = count_of(1)\n"
+    ["${l}: ${s}" for l in lines for s in [built(main, "${TYPES}${MAKERS}${l}\n")] if s != "takes"]
+        .join("\n")
+}
+
+/// What is said where `have` stands and `want` is wanted.
+fn clash(have: string, want: string) -> string { "this is `${have}`, and `${want}` is wanted here — the two cannot be one" }
+
+/// What is said where a literal fills the sealed type `ty`.
+fn filled(ty: string) -> string { "`${ty}` is sealed — only `@m.names`, the module that declares it, builds or rewrites one, and this fills it with a literal" }
+
+spec "arithmetic over a sealed type's value, outside its module" {
+    then "answers the shape, for every operator" {
+        same(
+            outside(
+                [
+                    "let _: string = url_of(\"a\") + url_of(\"b\")",
+                    "let _: string = url_of(\"a\") + \"x\"",
+                    "let _: string = \"x\" + url_of(\"a\")",
+                    "let _: int = count_of(3) + 1",
+                    "let _: int = 1 + count_of(3)",
+                    "let _: int = count_of(3) + count_of(2)",
+                    "let _: int = count_of(3) - 1",
+                    "let _: int = count_of(3) * 2",
+                    "let _: int = count_of(3) / 2",
+                    "let _: int = count_of(3) % 2",
+                    "let _: int = -count_of(3)",
+                    "let _: float = part_of(1.5) * 2.0",
+                    "let _: float = -part_of(1.5)",
+                    "let _ = count_of(3) == -3",
+                    "let _ = 1 + 2 == count_of(3)",
+                    "let xs: List<Count> = [count_of(1)]\nlet _: List<int> = xs.map((x) -> x + 1)",
+                ],
+                "takes",
+            ),
+            "",
+        )
+    }
+    then "over a number is refused by a seat of the type, whichever the operator" {
+        same(
+            outside(
+                [
+                    "let _: Count = count_of(3) + 1",
+                    "let _: Count = count_of(3) - count_of(2)",
+                    "let _: Count = count_of(3) * 2",
+                    "let _: Count = count_of(3) / 2",
+                    "let _: Count = count_of(3) % 2",
+                    "let _: Count = -count_of(3)",
+                    "fn f(c: Count) -> Count { c + 1 }",
+                    "let _: List<Count> = [count_of(3) + 1]",
+                ],
+                clash("int", "Count"),
+            ),
+            "",
+        )
+    }
+    then "over a number is refused as an argument of the type" {
+        same(
+            outside(
+                ["fn f(_c: Count) { }\nf(count_of(3) + 1)"],
+                "`f` takes `Count` for `_c`, and this is `int`",
+            ),
+            "",
+        )
+    }
+    then "over a text is refused by a seat of the type" {
+        same(
+            outside(
+                [
+                    "let _: Url = url_of(\"a\") + url_of(\"b\")",
+                    "let _: Url = url_of(\"a\") + \"x\"",
+                    "let _: Url = \"x\" + url_of(\"a\")",
+                    "let _: Url = url_of(\"a\").substring(0, 1)",
+                ],
+                clash("string", "Url"),
+            ),
+            "",
+        )
+    }
+    then "over literals alone makes no sealed number" {
+        same(outside(["let _: Count = -3", "let _: List<Count> = [-3]"], filled("Count")), "")
+    }
+    then "over two literals makes no sealed number, each said" {
+        same(outside(["let _: Count = 1 + 2"], "${filled("Count")}\n${filled("Count")}"), "")
+    }
+    then "over literals alone makes no sealed text" {
+        same(outside(["let _: Url = \"a\" + \"b\""], "${filled("Url")}\n${filled("Url")}"), "")
+    }
+}
+
+spec "arithmetic over a sealed type's value, in its module" {
+    then "answers the type" {
+        same(
+            inside(
+                [
+                    "fn next(c: Count) -> Count { c + 1 }",
+                    "fn both(a: Count, b: Count) -> Count { a + b - 1 }",
+                    "fn less(c: Count) -> Count { -c * 2 / 3 % 4 }",
+                    "fn joined(a: Url, b: Url) -> Url { a + \"/\" + b }",
+                    "fn none() -> Count { -1 }",
+                    "fn halved(p: Part) -> Part { p / 2.0 }",
+                ],
+            ),
+            "",
+        )
+    }
+    then "answers a type nobody seals wherever it stands" {
+        same(
+            outside(
+                [
+                    "type Id = int\nfn next(a: Id, b: Id) -> Id { a + b + 1 }",
+                    "type Id = int\nlet _: Id = -5",
+                ],
+                "takes",
+            ),
+            "",
+        )
+    }
+}

@@ -683,9 +683,9 @@ impl SyntaxTree {
         solving.settled(typing.defaults)
         solving.named_joins = solving.names_awaited()
         // A default over arguments settles before a literal's, so a literal meets the seat its container learned.
-        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaulted() == null) }
+        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> !c.of_literals()) }
         solving.settled(typing.defaults)
-        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaulted() != null) }
+        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.of_literals()) }
         solving.settled(typing.defaults)
         solving.forcing = true
         solving.settled(typing.defaults)
@@ -900,6 +900,8 @@ type SyntaxSolving = {
     offered: List<int> = [],
     /// Whether each member read uncalled takes a method of its receiver, as last read: none kept for one that never did.
     taken: Map<int, bool> = {},
+    /// Each node worked out of literals alone, once the seat it stands in gave them its type.
+    taking_seat: Map<int, bool> = {},
 }
 
 /// A member a rule declares of the name its node binds implicitly: the name's type slot, the member's name and type.
@@ -991,7 +993,7 @@ impl SyntaxSolving {
             let met = if anew { self.sided(e, c.right) } else { rights }
             for r in met {
                 when {
-                    c.pass == SyntaxPass.Defaults -> self.default_given(e, l, r, defaults)
+                    c.pass == SyntaxPass.Defaults -> self.default_given(e, c, l, r, defaults)
                     c.mark == SyntaxMark.Shares -> self.shared(e, l, r, defaults)
                     c.mark == SyntaxMark.Matches -> self.joined(
                         e,
@@ -1016,6 +1018,7 @@ impl SyntaxSolving {
                     }
                     c.right.calls_member() && self.terms.head(l) == FN && self.terms.head(r) == FN -> self
                         .member_met(e, l, r, self.member_word(e, c.right))
+                    c.makes_itself() -> if !self.taking_seat.has(e) { self.joined(e, r, l) }
                     _ -> self.joined(e, l, r)
                 }
             }
@@ -1404,7 +1407,7 @@ impl SyntaxSolving {
 
     /// Each literal, the term its default types: the left of each default that holds, a list's over what it lists as a number's.
     mut fn literals_of() -> List<SyntaxLiteral> {
-        [SyntaxLiteral { slot: s, head: c.default_head() } for e in 0..self.tree.count() for c in self.holding[e] if c.pass == SyntaxPass.Defaults for s in self.sided(e, c.left)]
+        [SyntaxLiteral { slot: s, head: c.default_head() } for e in 0..self.tree.count() for c in self.holding[e] if c.pass == SyntaxPass.Defaults && !c.defaults_open() for s in self.sided(e, c.left)]
     }
 
     /// Whether `s` stands for a literal, its type still to be taken.
@@ -2116,35 +2119,6 @@ impl SyntaxSolving {
         if at.length != sides.length { return [self.applied(e, function, s) for s in sides] }
         let around = [self.slots[self.tree.around(n) ?? n] for n in at]
         [if self.terms.is_refused(around[i]) { around[i] } else { self.applied(at[i], function, s) } for i, s in sides]
-    }
-
-    /// What the type function `function` gives of the type slot `s` at `e`: the first row whose shape agrees with it, or
-    /// with the shape a named type stands for — made one with it, its other side read over the same variables; a value a
-    /// test found present is taken as it was written, where none takes it as found. Where none does, open — and said where
-    /// the facts know the type whole, or where it is a nullable no row takes, whose shape is the terms' own. A value not
-    /// yet known that several rows would take is chosen by none: a row is picked by the value, never the value by the
-    /// rows' order.
-    mut fn applied(e: int, function: string, s: int) -> int {
-        let rows = self.terms.facts.functions(function)
-        if self.terms.head(s) == null && rows.length > 1 { return self.terms.open() }
-        for t in [s, self.terms.seen(s, null)] {
-            for row in rows {
-                let vars: Cell<Map<string, int>> = Cell.new({})
-                let from = self.terms.instance(row.from.term(), vars)
-                if !self.terms.agrees(from, t) { continue }
-                let _ = self.terms.unified(from, t)
-                return self.terms.instance(row.to.term(), vars)
-            }
-        }
-        let written = self.as_declared(s)
-        if written != s { return self.applied(e, function, written) }
-        let head = self.terms.head(s)
-        if self.saying &&
-            head != null &&
-            !self.terms.is_refused(s) &&
-            (self.terms.facts.complete(head!) ||
-                head == NULLABLE && !rows.any(it.from.head() == NULLABLE)) { self.unfit.push(SyntaxUnfit { at: e, function: function, type: self.terms.voiced(s) }) }
-        self.terms.open()
     }
 
     /// The member named by the node `n` of the type slot `s` holds, its receiver seat made `s`: a property's answer, a

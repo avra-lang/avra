@@ -14,11 +14,22 @@ use items.{
     written_scheme,
 }
 use layouts.{avra_answer, avra_defaulted, avra_seat_writes, avra_seats}
-use avra.{AvraGeneric, AvraTarg}
+use avra.{AvraFn_, AvraGeneric, AvraTarg}
+use calls.{AvraResolution}
 use grammar.literal.{PINNED_ROLE}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
-use lowers.{AvraLowering, AvraReceived, AvraStepAt, played, seats_written, unread_member}
+use lowers.{
+    AvraGenericFn,
+    AvraInstanced,
+    AvraLowering,
+    AvraReceived,
+    AvraStepAt,
+    played,
+    seats_written,
+    unread_member,
+}
 use placing.{AvraLowering as PlacingLowering, AvraReach}
+use trait_defaults.{AvraLowering as TraitDefaultsLowering}
 use aliases.{AvraLayers as AliasLayers, unaliased}
 use voices.{static_unfilled}
 use package.{AvraPackage}
@@ -116,32 +127,28 @@ export impl AvraLowering {
     ) -> AvraReach {
         let seats = avra_seats(declared.scheme.ty).drop(1)
         let takes = self.method_seats(e, declared, r)
-        if declared.default_of != null {
-            let written = self.generic_method_written(declared, r, placed, xs, seats).args()
-            let instance = self.default_instanced(
-                r.type,
-                declared.default_of!,
-                name,
-                declared,
-                written,
-            )
-            return AvraReach {
-                symbol: instance,
-                defaults: (j) -> self.seat_default(declared, instance, j),
-                seats: takes,
-            }
-        }
-        let open = declared.scheme.ty.open()
-        let own = if r.given == null { null } else { self.member_seats(e, declared) }
+        let read = if r.given == null { null } else { self.member_written(e, declared) }
         let written = when {
-            !open -> made_type(FN, r.seats)
-            own != null -> made_type(FN, [r.seats[0]].concat(own!))
+            !declared.scheme.ty.open() -> made_type(FN, r.seats)
+            read != null -> made_type(FN, [r.seats[0]].concat(read!))
             _ -> self.generic_method_written(declared, r, placed, xs, seats)
         }
-        let instanced = self.instanced_as(symbol, declared.scheme, written, e, r.type)
+        let instanced = if declared.default_of == null {
+            self.instanced_as(symbol, declared.scheme, written, e, r.type)
+        } else {
+            self.default_instanced(e, r.type, declared.default_of!, name, declared, written.args())
+        }
         AvraReach {
             symbol: instanced,
-            defaults: (j) -> self.seat_default(declared, instanced, j),
+            defaults: (j) -> self.seat_default(
+                e,
+                declared,
+                instanced,
+                r.type,
+                written.args(),
+                j,
+                declared.seats_of,
+            ),
             seats: takes,
         }
     }
@@ -158,10 +165,12 @@ export impl AvraLowering {
         given: List<int>,
     ) -> Reg? {
         let m? = self.static_member(self.static_type(subject, symbol.head!), name, given) else { return self.refuse(e, unread_member(symbol.head, name)) }
-        let reached = self.static_standing(subject, symbol, m)
+        let own = self.static_own(m, subject, symbol.head!)
+        let read = [own].concat(self.member_written(e, m) ?? m.scheme.ty.args().drop(1))
+        let reached = self.static_standing(e, own, symbol, m, read)
         let reach = AvraReach {
             symbol: reached,
-            defaults: (j) -> self.seat_default(m, reached, j),
+            defaults: (j) -> self.seat_default(e, m, reached, own, read, j, m.seats_of),
             seats: self.static_seats(e, m, 1),
         }
         let taken? = self.member_taken(e, m, given, xs, (_placed) -> reach) else { return null }
@@ -175,18 +184,20 @@ export impl AvraLowering {
         )
     }
 
-    /// The fn the static `m`, reached as `symbol` off the type's name at `subject`, is: its own, or the default of the trait
-    /// that gives it.
-    fn static_standing(subject: int, symbol: AvraSymbol, m: AvraTypeMember) -> AvraSymbol {
-        when {
-            m.default_of == null -> symbol with { filled: m.filled, package: m.package ?? symbol.package }
-            self
-                .members_named(m.default_of!, m.name)
-                .any((d) -> d.on_type && self.static_generic(m.default_of!, d)) -> {
-                let own = self.static_own(m, subject, symbol.head!)
-                self.default_instanced(own, m.default_of!, m.name, m, own.args())
-            }
-            _ -> self.member_symbol(m.default_of!, m.name, null)
+    /// The fn the static `m`, reached at `e` as `symbol` on the type `own`, is: its own, or the default of the trait that gives
+    /// it, over `read`: `own`, its seats and its answer, as this body writes them.
+    fn static_standing(
+        e: int,
+        own: SyntaxType,
+        symbol: AvraSymbol,
+        m: AvraTypeMember,
+        read: List<SyntaxType>,
+    ) -> AvraSymbol {
+        let t? = m.default_of else { return symbol with { filled: m.filled, package: m.package ?? symbol.package } }
+        if self.members_named(t, m.name).any((d) -> d.on_type && self.static_generic(t, d)) {
+            self.default_instanced(e, own, t, m.name, m, read)
+        } else {
+            self.member_symbol(t, m.name, null)
         }
     }
 
@@ -392,4 +403,20 @@ fn static_scheme(scheme: AvraScheme, ty: SyntaxType, pinned: int, reads: List<in
     let named = ty.params()
     let kept = [i for i in 0..scheme.names.length if named.contains(i) || i < pinned && reads.contains(i)]
     scheme with { ty: ty.mapped_params((at) -> param_type(kept.index_of(at))), names: kept.map((i) -> scheme.names[i]) }
+}
+
+export impl AvraGenericFn {
+    /// It lowered as the instance `w` in the file `home` reads, each call's callee there as `calls` resolves it.
+    fn lowered_as(w: AvraInstanced, home: AvraLowering, calls: AvraResolution) {
+        let over = (home with { filling: w.filling, param_names: w.param_names(), self_type: w.self_type, instance: w.symbol, impl_at: self.impl_at, impl_head: self.impl_head })
+            .resolved_by(calls)
+        if self.unbodied {
+            over.defaults_filed(
+                w.symbol,
+                AvraFn_ { tree: home.file.meant.tree, at: self.at }.param().map(it.at),
+            )
+        } else {
+            let _ = over.lowered(self.at)
+        }
+    }
 }

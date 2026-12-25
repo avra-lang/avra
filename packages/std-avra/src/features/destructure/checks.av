@@ -1,6 +1,6 @@
 //! DESTRUCTURE'S TYPING CHECKS: a `let` binds what follows it, so a pattern that may miss leaves by an `else`.
 //!
-//! COST: one walk of the pattern of each `let` that takes a value apart and has no `else`; no type is read.
+//! COST: one walk of the pattern of each `let` that takes a value apart and has no `else`, the type of each record it takes read once.
 use avra.{AvraField_pattern, AvraLet_, AvraPattern, AvraRecord_pattern, parse_avra_rule_id_let_}
 use features.destructure.voices.{refutable_let}
 use laws.{AvraFault, law}
@@ -13,21 +13,27 @@ fn may_miss(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if l.trail() != null || l.block() != null { return [] }
     let held = l.record_pattern()
     if held == null && l.list_pattern() == null { return [] }
-    if held != null && record_takes_all(held!) { [] } else { [AvraFault { at: e, voice: refutable_let() }] }
+    let value? = l.expr() else { return [] }
+    if held != null && t.takes_all_of(held!, value.at) { [] } else { [AvraFault { at: e, voice: refutable_let() }] }
 }
 
-/// Whether the record pattern `r` takes every value of its type: each field it names does.
-fn record_takes_all(r: AvraRecord_pattern) -> bool { r.field_pattern().all(field_takes_all) }
+impl AvraTypedFile {
+    /// Whether the record pattern `r` takes every value of the node `at`: one never absent, each field it names taken whole.
+    fn takes_all_of(r: AvraRecord_pattern, at: int) -> bool {
+        !self.seen.laying().seen(self.typed.type_at(at)).nullable() &&
+            r.field_pattern().all(self.field_takes_all)
+    }
 
-/// Whether the field pattern `f` takes every value of its field: `..`, a bare name, or a pattern that does.
-fn field_takes_all(f: AvraField_pattern) -> bool {
-    let p? = f.pattern() else { return true }
-    pattern_takes_all(p)
-}
+    /// Whether the field pattern `f` takes every value of its field: `..`, a bare name, or a pattern that does.
+    fn field_takes_all(f: AvraField_pattern) -> bool {
+        let p? = f.pattern() else { return true }
+        self.pattern_takes_all(p)
+    }
 
-/// Whether the pattern `p` takes every value: `_`, a name bound as it stands, or a record pattern that does.
-fn pattern_takes_all(p: AvraPattern) -> bool {
-    if p.any() != null || p.bound() != null && p.present() == null { return true }
-    let r? = p.taken() else { return false }
-    record_takes_all(r)
+    /// Whether the pattern `p` takes every value: `_`, a name bound as it stands, or a record pattern that does.
+    fn pattern_takes_all(p: AvraPattern) -> bool {
+        if p.any() != null || p.bound() != null && p.present() == null { return true }
+        let r? = p.taken() else { return false }
+        self.takes_all_of(r, p.at)
+    }
 }

@@ -5,6 +5,7 @@ use @std.syntax.{SyntaxLowered}
 use avra.{parse_avra_rule_id_trail}
 use field_reads.{AvraLowering as FieldsLowering}
 use lowers.{AvraLowering, AvraScrutinee, lowering, not_one, unarmed}
+use type_reads.{AvraLowering as TypeReadsLowering}
 
 /// A record pattern: each field it names taken by its own pattern, asked only where the ones before it took theirs;
 /// once taken, each bound.
@@ -42,18 +43,23 @@ fn field_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 }
 
 /// `let <pattern> = e else { … }`: `e` lowered once and asked the pattern, the `else` run where it does not take it — it
-/// leaves, so what follows reads the names — then each name bound. With no `else`, the pattern takes every value.
+/// leaves, so what follows reads the names — then each name bound. A record pattern takes what an `e` that may be absent
+/// holds. With no `else`, the pattern takes every value.
 @lowering
 fn destructured(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let v? = cx.operand(e, args[1]) else { return null }
     let p? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let at? = cx.nodes(args[1]).first() else { return cx.refuse(e, not_one(0)) }
     let s = AvraScrutinee { value: v, binds: false }
     let otherwise = cx.nodes(args[2]).concat(cx.nodes(args[3]))
     if !otherwise.is_empty() {
-        let took = (cx with { scrutinee: s }).lowered(p) ?? cx.truth(false)
+        let asks = (c: AvraLowering, held: Reg) -> (c with { scrutinee: s with { value: held } })
+            .lowered(p)
+        let took = (if cx.read_type(p).nullable() { asks(cx, v) } else { cx.met_there(at, v, asks) }) ?? cx
+            .truth(false)
         cx.void_unless(took, (body) -> body.left_by(otherwise))
     }
-    let taken = cx with { scrutinee: s with { binds: true } }
+    let taken = cx with { scrutinee: s with { value: cx.held_in(v), binds: true } }
     let _ = taken.lowered(p)
     cx.names_kept(taken.taken_kept([p]))
     v

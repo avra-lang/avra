@@ -11,7 +11,7 @@ use @std.io.{env}
 use @std.syntax.{SyntaxHead}
 use @std.test.{same}
 use features.state.named.{AvraPackage as StatesPackage}
-use package.{AvraPart, AvraSources}
+use package.{AvraPackage, AvraPart, AvraSources}
 
 /// An edit of one file, and how many questions one may work out again to the answer they had in a package of eight files.
 type WorldEdit = { named: string, at_most: int, made: fn(string, int) -> string }
@@ -152,6 +152,31 @@ const GATHERED: List<string> = [
     "tool_named",
 ]
 
+/// What a world that drives the engine stands beside, by package: a mark that makes a question, and a fn that pauses no noting.
+const DRIVEN: Map<string, string> = {
+    "@std.meta": "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Declared = { made: int }\n\nimpl Declares for Declared {}\n",
+    "@std.engine": "use @std.meta.{Declared, Fn}\n\nexport type Engine = { held: int }\n\nexport ctx engine: Engine = Engine { held: 1 }\n\nexport fn question(_f: Fn) -> Declared { Declared { made: 0 } }\n\nexport fn loose() -> Engine { ctx.engine }\n",
+}
+
+/// A world of `files` chained files, and one that calls the engine outside its one question, which runs a fn of every file.
+fn driving(files: int) -> World {
+    let last = files - 1
+    let w = World.kept_in(
+        memory_store(),
+        [chained_file(i) for i in 0..files].concat(
+            [
+                "use @std.engine.{loose, question}\nuse m${last}.{f${last}}\nfn driven() -> int { loose().held }\n@question\nfn asked(n: int) -> int { f${last}(n) }\n",
+            ],
+        ),
+    )
+    ctx engine = w.engine
+    for name, text in DRIVEN {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    w
+}
+
 /// How many questions a row worked out to the answer they had, and how many reads those made.
 fn again_of(m: EngineMoved) -> int { m.same }
 fn reads_of_again(m: EngineMoved) -> int { m.same_reads }
@@ -196,9 +221,8 @@ fn walked(files: int, seed: int) -> List<Map<string, int>> {
     [w.edited(d / 7 % 4, EDITS[d % EDITS.length], n, again_of) for n, d in drawn(seed, 8)]
 }
 
-/// What the edit `e` of one file of a package of `files` reads, by query, to come to the answers it had.
-fn reads_again(files: int, e: WorldEdit) -> Map<string, int> {
-    let w = World.of(files)
+/// What the edit `e` of one file of the world `w` reads, by query, to come to the answers it had.
+fn reads_again(w: World, e: WorldEdit) -> Map<string, int> {
     let _ = w.judged()
     w.edited(1, e, 7, reads_of_again)
 }
@@ -332,7 +356,11 @@ spec "work is proportional to the change" {
         same(past.join("; "), "")
     }
     then "a question worked out to the answer it had reads no more in a package of three times the files, but what is owed" {
-        let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(4, e)], [reads_again(12, e)])]
+        let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(World.of(4), e)], [reads_again(World.of(12), e)])]
         same(past_owed(grew, READS_GROW), "")
+    }
+    then "nor does one in a package that drives the engine beside its questions" {
+        let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(driving(4), e)], [reads_again(driving(12), e)])]
+        same("${driving(4).judged()} ${past_owed(grew, READS_GROW)}", "0 ")
     }
 }

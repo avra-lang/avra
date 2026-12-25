@@ -101,6 +101,17 @@ impl SyntaxSide {
     }
 }
 
+impl SyntaxConstraint {
+    /// Whether it defaults to a type another part learns (`left ?= it`), which is no literal's own.
+    fn defaults_open() -> bool {
+        self.pass == SyntaxPass.Defaults &&
+            match self.right { .Itself -> true, .Term(t) -> t.head() == null, _ -> false }
+    }
+
+    /// Whether it says what literals alone are: held once every default over arguments has taught the seats they stand in.
+    fn of_literals() -> bool { self.defaulted() != null || self.defaults_open() }
+}
+
 impl SyntaxSolving {
     /// Whether constraint `c` at `e` can be held now: every member it reads names a receiver whose type is known, what a
     /// read reads is known — a read sees a named type's shape, so it waits for the name; a member read, once its receiver
@@ -223,9 +234,39 @@ impl SyntaxSolving {
     /// What a type function `s` applies is given, where one of its rows answers a nullable.
     fn told_absent(s: SyntaxSide) -> SyntaxSide? {
         match s {
-            .Applied(function, arg) -> if self.terms.facts.functions(function).any(it.from.head() == NULLABLE) { arg } else { null },
+            .Applied(function, arg) -> if self.terms.facts.functions(function, null).any(it.from.head() == NULLABLE) { arg } else { null },
             _ -> null,
         }
+    }
+
+    /// What the type function `function` gives of the type slot `s` at `e`: the first row whose shape agrees with it, or
+    /// with the shape a named type stands for — made one with it, its other side read over the same variables; a value a
+    /// test found present is taken as it was written, where none takes it as found. Where none does, open — and said where
+    /// the facts know the type whole, or where it is a nullable no row takes, whose shape is the terms' own. A value not
+    /// yet known that several rows would take is chosen by none: a row is picked by the value, never the value by the
+    /// rows' order.
+    mut fn applied(e: int, function: string, s: int) -> int {
+        let rows = self.terms.facts.functions(function, self.terms.head(s))
+        if rows.length == 1 && rows[0].gives_itself() { return s }
+        if self.terms.head(s) == null && rows.length > 1 { return self.terms.open() }
+        for t in [s, self.terms.seen(s, null)] {
+            for row in rows {
+                let vars: Cell<Map<string, int>> = Cell.new({})
+                let from = self.terms.instance(row.from.term(), vars)
+                if !self.terms.agrees(from, t) { continue }
+                let _ = self.terms.unified(from, t)
+                return self.terms.instance(row.to.term(), vars)
+            }
+        }
+        let written = self.as_declared(s)
+        if written != s { return self.applied(e, function, written) }
+        let head = self.terms.head(s)
+        if self.saying &&
+            head != null &&
+            !self.terms.is_refused(s) &&
+            (self.terms.facts.complete(head!) ||
+                head == NULLABLE && !rows.any(it.from.head() == NULLABLE)) { self.unfit.push(SyntaxUnfit { at: e, function: function, type: self.terms.voiced(s) }) }
+        self.terms.open()
     }
 
     /// Which of `waiting` are held as they stand, of the `able` ones: each but a fill into what a type function is still to
@@ -281,8 +322,21 @@ impl SyntaxSolving {
     /// Whether `l` is a literal fn met by a seat before its own type is said.
     fn unsaid(l: SyntaxLiteral) -> bool { !l.given.get() && self.terms.head(l.slot) == FN }
 
-    /// The default `given` of the literal `slot` at `e` given it, and the literal's own type said from here on.
-    mut fn default_given(e: int, slot: int, given: int, defaults: List<SyntaxHead>) {
+    /// The default `given` that `c` gives the literal `slot` at `e`, and the literal's own type said from here on. One to a
+    /// type another part learns (`left ?= it`) is given to what is still open alone, whose node is then of that type too.
+    mut fn default_given(
+        e: int,
+        c: SyntaxConstraint,
+        slot: int,
+        given: int,
+        defaults: List<SyntaxHead>,
+    ) {
+        if c.defaults_open() {
+            if self.terms.head(slot) != null { return }
+            self.joined(e, slot, given)
+            self.taking_seat.set(e, true)
+            return
+        }
         let own = self.literals.find(it.slot == slot)
         self.defaulted(e, slot, given, defaults)
         if own != null { own!.given.set(true) }

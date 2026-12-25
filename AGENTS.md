@@ -1776,9 +1776,8 @@ registry is the idiom engine's spec, written by dogfooding.
 - A STORE'S SEAT TAKES A TYPE ONLY THE STORE MAKES, never a `string`: a
   value of it is proof it came through the door. IT IS A PLAIN
   SEALED NAME: `@sealed type CacheKey = string`, made by one exported fn.
-  KNOWN HOLE, accepted until avra-8sb5.11.411 is fixed: `key + "x"` and
-  `key.substring(0, 2)` answer a `CacheKey` — read a name's text through
-  `.of` before working on it. A type is worth its seats where
+  What is worked out of a key (`key + "x"`, `key.substring(0, 2)`) is text,
+  and no `CacheKey`. A type is worth its seats where
   two things could be taken for each other or one could be made up; a path
   handed to `read_text` stays text.
 
@@ -1900,7 +1899,7 @@ Runtime facts, ours to ratify:
   (packages/wisp); `./wisp --compiler <avra> <command>` names the compiler
   that builds it.
 - A PRE-COMMIT HOOK refuses staged `.av` that is not canonical; the fix
-  it prints is `build/avra fmt --write <files>`. Never `--no-verify`.
+  it prints is `avra3 fmt --write <files>`. Never `--no-verify`.
 - HEAVY RUNS GO TO A GITHUB RUNNER, BY ONE COMMAND: `./wisp2 remote`,
   from any worktree. `run "<line>"` runs it over this worktree as it
   stands, uncommitted files included, with no commit and no push, and

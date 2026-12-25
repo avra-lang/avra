@@ -5,7 +5,8 @@ use avra.{AvraBlock, AvraFn_}
 use calls.{AvraCallSite}
 use instance_owed.{AvraLowering as OwedLowering}
 use items.{AvraVoice, avra_spelled}
-use lowers.{AvraLowering, AvraSiting, lowering, resolving}
+use lowers.{AvraGenericFn, AvraLowering, AvraSiting, lowering, resolving}
+use verbs.{AvraLowering as VerbsLowering}
 
 /// An `impl`'s sites, its methods' under its type's name.
 @resolving("methods")
@@ -15,13 +16,16 @@ fn methods_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSi
     cx.owned_by(e, args).sites_within(e, at)
 }
 
-/// A trait's sites: its `static fn`s', under its name.
+/// A trait's sites: its fns', and those of the seats' defaults of a fn it writes no body for, under its name.
 @resolving("statics")
 fn statics_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
     AvraCallSite,
 > {
     let inner = cx.owned_by(e, args)
     [c for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) for c in inner.sites_within(s, at)]
+        .concat(
+            [c for f in cx.seats_left_in(args[0]) if f.block() == null for c in inner.sites_of_body(f.at, f.word()!.written(), at)],
+        )
 }
 
 /// Every member of a type the language owns that is one runtime row.
@@ -39,13 +43,24 @@ fn methods(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     null
 }
 
-/// A trait: each `static fn` it declares, lowered under the trait's name; each default it writes, filed as a generic over
-/// the `Self` of each type that takes it; and every fn's seat defaults, filed under the trait's name, for a call to run.
+/// A trait: each `static fn` it declares, lowered under the trait's name; each default it writes, and each fn's seat
+/// defaults, filed as a generic over the `Self` of each type that takes it.
 @lowering
 fn statics(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let inner = cx.owned_by(e, args)
     for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) { let _ = inner.lowered(s) }
-    for f in inner.unfiled_in(args[0]) { inner.defaults_filed(inner.filing(f.word()!.written()), f.param().map(it.at)) }
+    for f in inner.seats_left_in(args[0]) {
+        cx.on_call.generics.put(
+            inner.declared_at(f.at, f.word()!.written()),
+            AvraGenericFn {
+                at: f.at,
+                impl_at: inner.impl_at,
+                impl_head: inner.impl_head,
+                home: cx.home,
+                unbodied: f.block() == null,
+            },
+        )
+    }
     null
 }
 
@@ -78,10 +93,9 @@ export impl AvraLowering {
         [s.at for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() if s.decl()?.fn_()?.statically() != null]
     }
 
-    /// The fns of the block `body` stands for that are no unit of their own: a trait's, whose seats' defaults are the
-    /// trait's, whatever type a call reaches.
-    fn unfiled_in(body: SyntaxLowered) -> List<AvraFn_> {
-        [f! for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() for f in [s.decl()?.fn_()] if f?.word() != null && (f!.block() == null || self.generic_member(f!.word()!.written()))]
+    /// The fns of the block `body` stands for that write a default for a seat: a trait's, which a type's own fn wears.
+    fn seats_left_in(body: SyntaxLowered) -> List<AvraFn_> {
+        [f! for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() for f in [s.decl()?.fn_()] if f?.word() != null && f!.param().any(it.expr() != null)]
     }
 
     /// The statements of the block `body` stands for that write a fn with a body that is no `static fn`: a trait's
