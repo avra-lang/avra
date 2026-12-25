@@ -1,6 +1,6 @@
 // The wisp2 shim builds one binary for one set of sources and one compiler in the machine's store: two worktrees with the same
 // build once and reuse that build, changed sources build anew, and the dylibs the build stands on go with it.
-use @std.test.{facts, must, same, write_file}
+use @std.test.{awaited, facts, must, same, write_file}
 use @std.io.{env, exists, make_dirs, read_text, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
@@ -79,8 +79,8 @@ fn mac(at: string, asking: string, listing: string = ONE_UP) {
     tool_tree("${at}/one", "fn main() {}\n", true, false)
 }
 
-/// What a runner answers: parts whose linking lays a client that says where it stands.
-const ANSWERS = "mkdir parts\ncat > parts/link.sh <<'L'\nprintf '#!/bin/sh\\necho \"$0\"\\n' > \"$3\"; chmod +x \"$3\"\nL\necho made > parts/made-by\ntar czf client-parts.tar.gz -C parts .\nls packages/wisp2/src > ../sent"
+/// What a runner answers: parts whose linking lays a client that says where it stands, and asks as the one before it did.
+const ANSWERS = "mkdir parts\ncat > parts/link.sh <<'L'\ncat > \"$3\" <<'C'\n#!/bin/sh\ncase $1 in remote|help) exec \"\${0%/*}/../old/wisp2\" \"$@\" ;; esac\necho \"$0\"\nC\nchmod +x \"$3\"\nL\necho made > parts/made-by\ntar czf client-parts.tar.gz -C parts .\nls packages/wisp2/src > ../sent"
 
 /// A command that never ends by itself, as no other run of this spec on the machine writes it, so what is counted is this one's alone.
 fn unending() -> string { "sleep 86400.${now_ns()}" }
@@ -298,6 +298,71 @@ spec "wisp2 shim" {
                 asks.ends_with(" sh tools/wisp2-client.sh parts arm64") &&
                 sh("cat ${at}/store/sent ${at}/store/wisp2-build/*/made-by") == "main.av\nmade\n" &&
                 builds_in("${at}/builds") == 0
+        }
+        then "goes on by the client it used last while the new one is made beside, once, and says so in one line" {
+            let at = "${bench}-beside"
+            mac(at, "${ANSWERS}\nsleep 2")
+            let old = runs_on_mac(at)
+            write_file("${at}/one/packages/wisp2/src/main.av", "fn main() { 1 }\n")
+            let first = runs_on_mac(at)
+            let second = runs_on_mac(at)
+            let _ = awaited(() -> !runs_on_mac(at).contains("used last"))
+            let new = runs_on_mac(at)
+            let asked = builds_in("${at}/asks")
+            let client = old.split("\n").find(it.starts_with("${at}/store/")) ?? "?"
+            facts(
+                {
+                    "the first goes on by the last: ${first}": first.contains("goes on by the client used last") &&
+                        first.contains(client) &&
+                        first.split("\n").length == 3,
+                    "so does the second: ${second}": second.contains(client),
+                    "then it has its own: ${new}": new.starts_with("${at}/store/") && !new.contains(client),
+                    "two were asked for in all: ${asked}": asked == 2,
+                },
+            )
+        }
+        then "waits for its own where it is a landing or a row, or is told to" {
+            let at = "${bench}-own"
+            let waited = (call: string) -> {
+                mac(at, ANSWERS)
+                let _ = runs_on_mac(at)
+                write_file("${at}/one/packages/wisp2/src/main.av", "fn main() { 1 }\n")
+                let said = sh(
+                    "cd ${at}/one && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store ${call} 2>&1",
+                )
+                said.contains("asked of a runner") && !said.contains("used last")
+            }
+            facts(
+                {
+                    "a landing": waited("./wisp2 land avra-1 --row"),
+                    "one told to": waited("WISP2_OWN=1 ./wisp2 remote list"),
+                },
+            )
+        }
+        then "has one made for sources that are to land, of them and not of the main checkout's, and waits for nothing" {
+            let at = "${bench}-ahead"
+            mac(at, "sleep 2\n${ANSWERS}")
+            let _ = runs_on_mac(at)
+            let _ = sh(
+                "cd ${at}/one && git worktree add -q -b lane ${at}/lane 2>&1; mkdir ${at}/lane/runtime; echo 'int a;' > ${at}/lane/runtime/a.c",
+            )
+            let said = sh(
+                "cd ${at}/lane && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store WISP2_OWN=beside ./wisp2 help 2>&1; ls -d ${at}/store/wisp2-build/*/made-by | wc -l",
+            ).trim()
+            let _ = awaited(
+                () -> sh("ls -d ${at}/store/wisp2-build/*/made-by | wc -l").trim() == "2",
+            )
+            let _ = sh("cp -R ${at}/lane/runtime ${at}/one/")
+            let landed = runs_on_mac(at)
+            facts(
+                {
+                    "it says nothing and waits for nothing: ${said}": said == "1",
+                    "the main checkout has it once they are its own: ${landed}": landed.starts_with("${at}/store/") &&
+                        !landed.contains("asked of a runner") &&
+                        !landed.contains("used last"),
+                    "two were asked for in all": builds_in("${at}/asks") == 2,
+                },
+            )
         }
         then "says so in one line where no runner made it, and leaves nothing half made" {
             let at = "${bench}-refused"

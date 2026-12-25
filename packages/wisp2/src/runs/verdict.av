@@ -31,7 +31,10 @@ const WHYS: List<string> = [
 ]
 
 /// Whether `line` says what stopped a run: by the word it begins with, or as a refusal after the place it names.
-fn says_why(line: string) -> bool { WHYS.any((w) -> line.starts_with(w)) || refuses(line) }
+fn says_why(line: string) -> bool { WHYS.any((w) -> line.starts_with(w)) && !line.contains(AT_WORK) || refuses(line) }
+
+/// What a line holds that says a compiler is at work, which stops nothing.
+const AT_WORK = " questions worked out here, now at "
 
 /// Whether `line` is a compiler's refusal, `<file>.av:<line>:<column>: <why>`, and no warning.
 fn refuses(line: string) -> bool {
@@ -167,12 +170,11 @@ export fn counted(runs: List<SpecRun>) -> string {
     "${runs.length} files: ${runs.map(it.verdict.passed()).sum()} passed, ${runs.map(it.verdict.failed()).sum()} failed, ${broke.length} did not run, ${elsewhere.length} not this host"
 }
 
+/// Whether `r` is not green.
+fn red(r: SpecRun) -> bool { match r.verdict { .Ran(f, _) -> f > 0, .Broke(_) -> true, .NotHost -> false } }
+
 /// The files of `runs` that are not green, each once.
-export fn red_files(runs: List<SpecRun>) -> List<string> {
-    runs
-        .filter(match it.verdict { .Ran(f, _) -> f > 0, .Broke(_) -> true, .NotHost -> false })
-        .map(it.file)
-}
+export fn red_files(runs: List<SpecRun>) -> List<string> { runs.filter(red(it)).map(it.file) }
 
 /// The status a test process answers: 0 only where its verdict holds and no file is not green; a failing test exits 1
 /// even where its verdict is that it is no worse than the trunk's.
@@ -187,10 +189,25 @@ fn leading(runs: List<SpecRun>) -> List<SpecRun> {
         !runs.take(i).any((o) -> o.verdict.refusal() == r.verdict.refusal())]
 }
 
-/// How many of `runs` the refusal of `r` stopped besides it, in words; none where it is alone.
+/// How many of `runs` the refusal of `r` stopped besides it.
+fn more_behind(r: SpecRun, runs: List<SpecRun>) -> int {
+    if r.verdict.refusal() == null { 0 } else { runs.filter((o) -> o.verdict.refusal() == r.verdict.refusal()).length - 1 }
+}
+
+/// The files of `runs` that are not green, for one line: those one refusal stopped are its first, how many more, and the refusal.
+export fn red_told(runs: List<SpecRun>) -> List<string> {
+    [red_word(r, more_behind(r, runs)) for r in leading(runs) if red(r)]
+}
+
+/// The file of `r` with what stopped it, where that is told, and how many `more` that stopped.
+fn red_word(r: SpecRun, more: int) -> string {
+    let why? = r.verdict.refusal() else { return r.file }
+    "${r.file}${if more == 0 { "" } else { " and ${more} more" }} did not run: ${why}"
+}
+
+/// Its words for a list of several lines; none where it is alone.
 fn behind(r: SpecRun, runs: List<SpecRun>) -> List<string> {
-    if r.verdict.refusal() == null { return [] }
-    let more = runs.filter((o) -> o.verdict.refusal() == r.verdict.refusal()).length - 1
+    let more = more_behind(r, runs)
     if more == 0 { [] } else { ["        ${more} more file(s) did not run, by the same refusal"] }
 }
 
@@ -208,9 +225,7 @@ export fn unlooked(runs: List<SpecRun>, why: string) -> string {
 export fn summed(runs: List<SpecRun>) -> Result<string, string> {
     let count = counted(runs)
     let elsewhere = runs.filter(it.verdict is .NotHost)
-    let red = runs.filter(
-        match it.verdict { .Ran(f, _) -> f > 0, .Broke(_) -> true, .NotHost -> false },
-    )
+    let red = runs.filter(red(it))
     if red.is_empty() {
         if runs.length > 0 && elsewhere.length == runs.length {
             return .Err("${count}\n    no file ran here: every file is not this host")

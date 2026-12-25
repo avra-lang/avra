@@ -10,6 +10,8 @@
 # reads those alone. A build is made under a lock and placed by one rename, so no other lane sees a half-made one. A tree with no wisp2 source or no store builds beside itself, as it always did.
 #
 # A MAC BUILDS NONE: the one it wants is asked of a runner and linked here (`tools/wisp2-client.sh`), but where WISP2_BUILD_HERE is 1.
+# NOBODY WAITS THERE FOR A NEW ONE BUT WHO IS JUDGED BY IT: the main checkout goes on by the client it used last while the new one is made
+# beside, once. A landing or a row waits for its own, as does who says WISP2_OWN=1; WISP2_OWN=beside has it made and waits for nothing.
 #
 # WHO JUDGES MAY MAKE IT BY ANOTHER COMPILER THAN THE TREE'S, WISP2_BY, and keep it, with all that compiler answers, in a store beside the one
 # it works on, WISP2_STORE: what is judged is then the only thing the judged store holds.
@@ -163,7 +165,9 @@ tool_print() (
 main=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 case $main in */.git) main=${main%/.git} ;; *) main= ;; esac
 if [ -n "$main" ] && [ "$main" != "$(pwd -P)" ] && [ "$main" != "$own" ] && [ -x "$main/wisp2" ]; then
-    mine=$(tool_print "$own") && [ "$mine" = "$(tool_print "$main")" ] && cd "$here" && exec "$main/wisp2" "$@"
+    # what is made beside is of the sources here: the main checkout's are the same once they land
+    case ${WISP2_OWN:-} in beside|making) mine= ;; *) mine=$(tool_print "$own") ;; esac
+    [ -n "$mine" ] && [ "$mine" = "$(tool_print "$main")" ] && cd "$here" && exec "$main/wisp2" "$@"
     cd "$own" || exit 2
 fi
 
@@ -181,13 +185,22 @@ cache=
 [ -z "$key" ] || cache="$store/wisp2-build/$key"
 
 # The client begun in the shell's place, from where it was called: how long its own asking waited for a runner is nothing to what it asks for.
-goes() { unset WISP2_ANSWERS_S WISP2_TAKEN_UP_S; cd "${from:-$own}" && exec "$@"; }
+goes() { unset WISP2_ANSWERS_S WISP2_TAKEN_UP_S WISP2_OWN; cd "${from:-$own}" && exec "$@"; }
 
-# The kept copy marked as used now, then whether it stands: marked first, so a clean-up that took it away is seen here.
+# The kept copy in the folder $1 marked as used now, then whether it stands: marked first, so a clean-up that took it away is seen here.
 kept() {
-    [ -n "$cache" ] || return 1
-    { printf 'used\n' > "$cache/used"; } 2>/dev/null
-    [ -x "$cache/wisp2" ]
+    [ -n "$1" ] || return 1
+    { printf 'used\n' > "$1/used"; } 2>/dev/null
+    [ -x "$1/wisp2" ]
+}
+
+# The key of the client the main checkout used last, written where it is another.
+last=
+[ -n "$main" ] && [ "$main" = "$(pwd -P)" ] && last_at=packages/wisp2/build/.client || last_at=
+[ -z "$last_at" ] || read -r last 2>/dev/null < "$last_at"
+used_now() {
+    [ -n "$last_at" ] && [ "$last" != "$key" ] || return 0
+    { mkdir -p "${last_at%/*}" && printf '%s\n' "$key" > "$last_at.$$" && mv "$last_at.$$" "$last_at"; } 2>/dev/null
 }
 
 # A built file laid in the folder $2. A dylib is named by its source, so one a kept copy holds is cloned from there and
@@ -205,7 +218,8 @@ laid() {
     cp -c -p "$1" "$2/" 2>/dev/null || cp -p "$1" "$2/" 2>/dev/null
 }
 
-if kept; then
+if kept "$cache"; then
+    used_now
     goes "$cache/wisp2" "$@"
 fi
 
@@ -224,21 +238,54 @@ no_compiler() {
 # Whether a client this machine wants is asked of a runner, never built here.
 asked_for() { [ "$(uname -s)" = Darwin ] && [ "${WISP2_BUILD_HERE:-}" != 1 ]; }
 
-# Take the key's turn, or wait for the lane that holds it to place the build.
+# Where a client made beside says what it does.
+said_at=$own/packages/wisp2/build/.client-said
+
+# The client these sources want made by a process of its own, which outlives this one and holds nothing of it.
+made_beside() {
+    WISP2_OWN=making WISP2_ANSWERS_S=60 WISP2_TAKEN_UP_S=600 perl -e 'use POSIX; exit if fork; setsid; exec @ARGV' sh "$own/wisp2" help </dev/null >/dev/null 2>&1
+}
+
+if [ -n "$cache" ] && asked_for; then
+    case ${WISP2_OWN:-}:${1:-} in
+        beside:*) made_beside; exit ;;
+        :land|1:*|making:*) ;;
+        *)
+            if [ -n "$last" ] && kept "$store/wisp2-build/$last"; then
+                made_beside
+                printf 'wisp2: goes on by the client used last, the new one being made beside: %s\n' "$said_at" >&2
+                goes "$store/wisp2-build/$last/wisp2" "$@"
+            fi ;;
+    esac
+fi
+
+# Take the key's turn, or wait for the lane that holds it to place the build. One made beside waits for no turn: another makes it.
+turn_s=900
+[ "${WISP2_OWN:-}" != making ] || turn_s=0
 locked=
 trap '[ -z "$locked" ] || turn_over "$locked"' EXIT
 if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ]; then
     mkdir -p "$store/wisp2-build" 2>/dev/null || cache=
 fi
 if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ]; then
-    turn_taken "$cache.lock" 900 "$cache/wisp2"
+    turn_taken "$cache.lock" "$turn_s" "$cache/wisp2"
     case $? in 0) locked=$cache.lock ;; 1) cache= ;; esac
+    if [ "$turn_s" = 0 ]; then
+        [ -n "$locked" ] || exit 0
+        { mkdir -p "${said_at%/*}" && exec >"$said_at" 2>&1; } || exit 1
+    fi
 fi
 if [ -n "$locked" ] && [ ! -x "$cache/wisp2" ]; then
     tmp="$store/wisp2-build/.tmp.$$"
     rm -rf "$tmp"
     if asked_for; then
+        of=$(sources_digest)
         mkdir -p "$tmp" && sh tools/wisp2-client.sh laid "$store" "$tmp" $(source_paths) || { status=$?; rm -rf "$tmp"; exit $status; }
+        if [ "$(sources_digest)" != "$of" ]; then
+            rm -rf "$tmp"
+            printf 'wisp2: the sources here were changed while their client was made: ask again\n' >&2
+            exit 75
+        fi
     else
         [ -n "$by" ] || no_compiler
         built || exit
@@ -254,7 +301,8 @@ if [ -n "$locked" ] && [ ! -x "$cache/wisp2" ]; then
 fi
 [ -z "$locked" ] || turn_over "$locked"
 locked=
-if kept; then
+if kept "$cache"; then
+    used_now
     goes "$cache/wisp2" "$@"
 fi
 [ -n "$by" ] || no_compiler

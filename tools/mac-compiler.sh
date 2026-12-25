@@ -75,11 +75,15 @@ PROGRAMS
 # The compiler's sources in the tree given, as one word.
 sources_in() (cd "$1" && git ls-files -s | sh tools/compiler-sources.sh filter-git . | git hash-object --stdin)
 
-# `tools/wisp2-client.sh` by the words given, begun again while no runner takes it up and no later landing has another compiler made.
+# `tools/wisp2-client.sh` by the words given, begun again while no runner takes it up, or the one that did has not the compiler yet, and no
+# later landing has another compiler made.
 asked() {
     till=$(($(date +%s) + ASKS_S))
     while :; do
-        sh tools/wisp2-client.sh "$@"
+        # a landing after this one that left the compiler as it is has it on the runners under its own commit
+        same=
+        [ "$(sources_in "$main")" != "$sources" ] || same=$(git -C "$main" rev-parse HEAD)
+        WISP2_SAME_AS=$same sh tools/wisp2-client.sh "$@"
         ended=$?
         [ "$ended" = 69 ] && [ "$(date +%s)" -lt "$till" ] || return "$ended"
         [ "$(sources_in "$main")" = "$sources" ] || { said "a later landing has its own made"; return "$ended"; }

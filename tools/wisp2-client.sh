@@ -5,11 +5,12 @@
 #   sh tools/wisp2-client.sh laid <store> <folder> <path ...>  # on the Mac, from a tree's root: the client of the sources at the
 #                                                              # paths, asked of a runner by the client used last, into the folder
 #   sh tools/wisp2-client.sh compiler <store> <folder> <commit> <path ...>  # the same for the compiler of the landed commit, as avra3
-#   sh tools/wisp2-client.sh parts <arch> [<commit>]           # on the runner: its objects and how they are linked; with a commit,
-#                                                              # those of the compiler, made by itself where its proof held
+#   sh tools/wisp2-client.sh parts <arch> [<commit> ...]       # on the runner: its objects and how they are linked; with a commit,
+#                                                              # those of the compiler, made by itself where its proof held, as it was
+#                                                              # left here for that commit or for one after it of the same sources
 #
 # IT ASKS UNDER A NAME OF ITS OWN: from one folder of the store that holds those sources and reads the tree's own commits, so the
-# asking waits for no run of the lane's, only for another client on its way.
+# asking waits for no run of the lane's, only for another of its kind on its way: a client never waits for a compiler.
 PARTS=client-parts.tar.gz TASK=avra-35ol.343.3
 # How many seconds the runners have to answer at all, and one of them to take the asking up, which may await the trunk's compiler. An asking
 # before this one has as long, and what it is made in.
@@ -17,6 +18,8 @@ ANSWERS_S=${WISP2_ANSWERS_S:-12} TAKEN_UP_S=${WISP2_TAKEN_UP_S:-150}
 TURN_S=$((TAKEN_UP_S + 750))
 # It ends by 75 where none was made, and by UNTAKEN where that is for want of a runner alone, so asking again later is worth it.
 UNTAKEN=69 ends=75
+# Where a runner keeps the compiler each landing left, by its commit, and how many seconds one may still be on its way there.
+trunks=/w/trunk LEFT_S=60
 
 refused() {
     if [ -n "$commit" ]; then printf 'no compiler was made for this Mac: %s\n' "$1" >&2; exit "$ends"; fi
@@ -42,20 +45,20 @@ asker() {
 }
 
 laid() { # <store> <folder> <path ...>
-    commit= named=wisp2 what='its client is'
+    commit= named=wisp2 what='its client is' from=wisp2-maker
     asked "$@"
     printf 'used\n' >"$2/used"
 }
 
 compiler() { # <store> <folder> <commit> <path ...>
-    store=$1 out=$2 commit=$3 named=avra3 what="the Mac's compiler is"
+    store=$1 out=$2 commit=$3 named=avra3 what="the Mac's compiler is" from=avra3-maker
     shift 3
     asked "$store" "$out" "$@"
 }
 
 # The program made, linked into the folder.
 asked() { # <store> <folder> <path ...>
-    store=$1 out=$2 maker=$1/wisp2-maker
+    store=$1 out=$2 maker=$1/$from
     shift 2
     ask=$(asker "$store")
     [ -n "$ask" ] || refused "none is kept here to ask a runner by"
@@ -69,7 +72,7 @@ asked() { # <store> <folder> <path ...>
     own=$maker/.git
     said_by "$ANSWERS_S" '' remote list >"$own/said" 2>&1
     grep -q 'GB memory' "$own/said" || { ends=$UNTAKEN; refused "no runner answers"; }
-    said_by "$TAKEN_UP_S" "$maker/build/remote/runs" remote run "$TASK" "sh tools/wisp2-client.sh parts $(uname -m)${commit:+ $commit}" >"$own/said" 2>&1 && [ -f "$maker/$PARTS" ] || refused "no runner made it ($(why_not))"
+    said_by "$TAKEN_UP_S" "$maker/build/remote/runs" remote run "$TASK" "sh tools/wisp2-client.sh parts $(uname -m)${commit:+ $commit ${WISP2_SAME_AS:-}}" >"$own/said" 2>&1 && [ -f "$maker/$PARTS" ] || { [ "$ended" != "$UNTAKEN" ] || ends=$UNTAKEN; refused "no runner made it ($(why_not))"; }
     mkdir "$own/parts" && tar xzf "$maker/$PARTS" -C "$own/parts" || refused "what the runner made could not be read"
     sh "$own/parts/link.sh" "$maker" "$own/parts" "$out/$named" >"$own/said" 2>&1 || refused "it did not link ($(last_of "$own/said"))"
     "$out/$named" help >/dev/null 2>&1 </dev/null || refused "the one made does not start"
@@ -124,25 +127,43 @@ sent() { # <path ...>
     tar cf - --exclude tests --exclude kept --exclude build $stand | tar xf - -C "$maker" && git -C "$maker" read-tree HEAD
 }
 
-parts() { # <arch> [<commit>]
+parts() { # <arch> [<commit> ...]
+    arch=$1
+    shift
     made=packages/wisp2
     by=$(command -v avra3) && by=$(realpath "$by") && to=$(mktemp -d) && mkdir "$to/text" "$to/parts" "$to/parts/objects" || exit 1
     export AVRA_STD="$PWD/packages"
     trunk=$(readlink -f /w/trunk/current)
-    if [ -n "${2:-}" ]; then made=packages/avra3; itself "$2" || exit 1; fi
+    if [ $# -gt 0 ]; then
+        trunk=$(left_for "$@") || { echo "this runner has not the compiler of $1 yet" >&2; exit "$UNTAKEN"; }
+        made=packages/avra3 by=$trunk/avra3
+        itself "$1" || exit 1
+    fi
     "$by" emit $made "$to/text" >"$to/said" 2>&1 || { cat "$to/said" >&2; exit 1; }
     clang=$(command -v clang || ls /usr/lib/llvm-*/bin/clang | tail -n 1)
-    ls "$to/text"/*.ll | xargs -P "$(nproc)" -I{} sh -c '"$1" -w -O2 -fPIC --target="$2-apple-macosx14.0" -x ir -c "$3" -o "$4/$(basename "$3" .ll).o"' _ "$clang" "$1" {} "$to/parts/objects" || exit 1
+    ls "$to/text"/*.ll | xargs -P "$(nproc)" -I{} sh -c '"$1" -w -O2 -fPIC --target="$2-apple-macosx14.0" -x ir -c "$3" -o "$4/$(basename "$3" .ll).o"' _ "$clang" "$arch" {} "$to/parts/objects" || exit 1
     "$by" c --json $made >"$to/c.json" && linking <"$to/c.json" >"$to/parts/link.sh" || exit 1
     cmp -s "$by" "$trunk/avra3" && trunk="the trunk's of ${trunk##*/}" || trunk="another than the trunk's"
     printf 'made by the avra3 %s, %s\n' "$(sha256sum <"$by" | cut -c1-64)" "$trunk" >"$to/parts/made-by"
     tar czf "$PARTS" -C "$to/parts" . && cat "$to/parts/made-by"
 }
 
-# Whether what builds here is the compiler a landing proved, and makes itself again, octet for octet, of these sources, the commit's: so it
-# is the one the commit's own proof came to, whichever landing left it here, and the text it writes of them is its own.
+# The folder of the compiler left here for the first of the commits that has one, waited for that long.
+left_for() { # <commit ...>
+    waited=0
+    while :; do
+        for c in "$@"; do
+            if [ -x "$trunks/$c/avra3" ]; then printf '%s\n' "$trunks/$c"; return; fi
+        done
+        [ "$waited" -lt "$LEFT_S" ] || return 1
+        waited=$((waited + 1))
+        sleep 1
+    done
+}
+
+# Whether the compiler a landing left makes itself again, octet for octet, of these sources, the commit's: so it is the one the commit's
+# own proof came to, whichever landing left it here, and the text it writes of them is its own.
 itself() { # <commit>
-    cmp -s "$by" "$trunk/avra3" || { echo "this runner builds by a compiler no landing left" >&2; return 1; }
     "$by" $made link=whole >"$to/said" 2>&1 || { cat "$to/said" >&2; return 1; }
     cmp -s "$by" $made/build/avra3 || { echo "the compiler of ${trunk##*/} does not make itself again of what $1 holds" >&2; return 1; }
 }
