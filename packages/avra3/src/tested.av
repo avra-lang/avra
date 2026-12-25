@@ -6,10 +6,11 @@ use @std.avra.features.annotations.refused.{refusal_told}
 use @std.avra.package.{AvraPackage}
 use @std.avra.tested.{AvraHeldTest}
 use @std.engine.engine.{in_force}
-use @std.engine.files.{file_text}
+use @std.engine.files.{EngineLocation, file_text}
 use @std.link.{LinkKind}
 use @std.meta.{source}
 use @std.path.{joined_path}
+use @std.process.at_once.{processes_at_once}
 use @std.process.{Command, Env, Exit, ProcessError, exit, inherited, minimal, this_program, tool}
 use @std.test.{
     COUNTS_GUARDED,
@@ -33,7 +34,7 @@ use @std.io.{env}
 use named.{named_at}
 use asked.{BuildAsked, LONE, build_asked, told_at}
 use work.{BUILT, COLLECT_ASIDE, absolute, over_store, times_for, work_kept}
-use image.{generators_owed_ahead, image, objects_owed_ahead}
+use image.{ImageRefusal, generators_owed_ahead, image, images_ahead, objects_owed_ahead}
 
 /// The package whose C tests link, and its name a `use` spells.
 const TESTS_C: string = "@std.test"
@@ -128,8 +129,8 @@ fn held_in(asked: BuildAsked, std: string, word: string) -> Result<TestsRun, str
 /// What the tests of `package` came to: how many cases failed, and how many passed.
 export type TestsRun = { package: string, failed: int, passed: int }
 
-/// Every test of `package` that goes by `word`, made and run: what they came to, every failure said on stdout. A package with
-/// no test going by `word` is refused.
+/// Every test of `package` that goes by `word`, all made and then all run: what they came to, every failure said on stdout in
+/// the listing's order. A package with no test going by `word` is refused.
 export fn tests_held(package: AvraPackage, word: string, std: string) -> Result<TestsRun, string> {
     let held = if package.name == LONE { package.own_tests() } else { package.tests() }
     let tests = held.filter(it.goes_by(word))
@@ -137,27 +138,100 @@ export fn tests_held(package: AvraPackage, word: string, std: string) -> Result<
     let _ = AvraPackage.lying_at(TESTS_C, joined_path(std, "std-test"))
     for p in tests.map(it.package).distinct_by(it.name) { p.place_reached(std) }
     in_force().kept_places_left()
-    mut failed = 0
-    mut passed = 0
-    for t in tests {
-        let one = run_one(t, std)
-        failed = failed + one.failed
-        passed = passed + one.passed
-        for line in one.loud { println(line) }
-        in_force().eased()
-    }
-    .Ok(TestsRun { package: package.name, failed: failed, passed: passed })
+    let failed = Cell.new(0)
+    let passed = Cell.new(0)
+    for theirs in tests.grouped_by(it.package.name).values() { made_ahead(theirs, std) }
+    let made = [test_made(t, std) for t in tests]
+    run_at_once(
+        made,
+        (one) -> {
+            failed.set(failed.get() + one.failed)
+            passed.set(passed.get() + one.passed)
+            for line in one.loud { println(line) }
+        },
+    )
+    .Ok(TestsRun { package: package.name, failed: failed.get(), passed: passed.get() })
 }
 
-/// What the test `t` came to, its package placed under `std`; one nobody runs fails, since unsaid it reads as one that held.
-fn run_one(t: AvraHeldTest, std: string) -> Tally {
-    match t.kind {
-        .Specs -> tally_of(t, std, (image: TestImage) -> spec_run(t.path, image)),
+/// The images of the tests `tests`, all of one package placed under `std`, made across the machine's cores: the longest first
+/// and by itself, since what it reaches most of the others reach too, then each of the rest whole on a core.
+fn made_ahead(tests: List<AvraHeldTest>, std: string) {
+    let package = tests[0].package
+    let root? = in_force().on_disk(package.file("")) else { return }
+    let entries = tests
+        .filter((t) -> !(t.kind is .Unrun) && !HostKind.elsewhere(joined_path(root, t.path)))
+        .map(it.path)
+        .distinct()
+        .sorted_by_key((path) -> 0 - (file_text(package.file(path)) ?? "").length)
+    if package.name == LONE || entries.length < 2 { return }
+    ctx generating = runner(told_at(root), std)
+    let _ = test_image(package.name, entries[0])
+    images_ahead(package.name, entries.drop(1), LinkKind.Development)
+}
+
+/// The image of `package`'s program that begins at `entry`, what it owes worked out across cores.
+fn test_image(package: string, entry: string) -> Result<EngineLocation, ImageRefusal> {
+    generators_owed_ahead(package, entry, LinkKind.Development)
+    objects_owed_ahead(package, entry, LinkKind.Development)
+    image(package, entry, LinkKind.Development)
+}
+
+/// A test as it is once its image is asked for: what it came to where there is nothing to run, else its run.
+enum TestMade {
+    Told(tally: Tally)
+    Owed(run: fn() -> Tally)
+}
+
+/// The test `t`, its package placed under `std`, made; one nobody runs fails, since unsaid it reads as one that held.
+fn test_made(t: AvraHeldTest, std: string) -> TestMade {
+    let made = match t.kind {
+        .Specs -> image_owed_by(t, std, (image: TestImage) -> spec_run(t.path, image)),
         .Program(proof) -> {
             let whole = proof with { leaks: leak_licensed(file_text(t.entry()) ?? "") }
-            tally_of(t, std, (image: TestImage) -> program_run(t.path, whole, image))
+            image_owed_by(t, std, (image: TestImage) -> program_run(t.path, whole, image))
         },
-        .Unrun -> failed_one(unrun(t.path)),
+        .Unrun -> TestMade.Told(failed_one(unrun(t.path))),
+    }
+    in_force().eased()
+    made
+}
+
+/// Each of `made` run, as many at once as the machine has processes for: a run waits on its child, so the others go on
+/// meanwhile. What each came to is `told` in their order, as soon as all before it are.
+fn run_at_once(made: List<TestMade>, told: fn(Tally)) {
+    let runs = TestRuns { made: made, told: told, came: Cell.new([null for _t in made]) }
+    let hands = [spawn runs.taken() for _h in 0..processes_at_once()]
+    for hand in hands { hand.await }
+}
+
+/// Tests being run: the `next` none has taken, what each `came` to, and how many of those are told.
+type TestRuns = {
+    made: List<TestMade>,
+    told: fn(Tally),
+    came: Cell<List<Tally?>>,
+    next: Cell<int> = Cell.new(0),
+    shown: Cell<int> = Cell.new(0),
+}
+
+impl TestRuns {
+    /// One test after another run, each the next none has taken.
+    fn taken() {
+        while self.next.get() < self.made.length {
+            let at = self.next.get()
+            self.next.set(at + 1)
+            let tally = match self.made[at] { .Told(tally) -> tally, .Owed(run) -> run() }
+            self.came.set_at(at, tally)
+            self.tell()
+        }
+    }
+
+    /// What is known told, up to the first that still runs.
+    fn tell() {
+        while self.shown.get() < self.made.length {
+            let tally? = self.came.get()[self.shown.get()] else { return }
+            self.shown.set(self.shown.get() + 1)
+            (self.told)(tally)
+        }
     }
 }
 
@@ -167,26 +241,25 @@ fn unrun(path: string) -> string {
     "${path}: nothing runs it, and it holds a statement: name it `*_spec.av`, or put its proof beside it (${proofs})"
 }
 
-/// The test `t` made, its package placed under `std`, and what `run` makes of its image.
-fn tally_of(t: AvraHeldTest, std: string, run: fn(TestImage) -> Tally) -> Tally {
+/// The test `t` made, its package placed under `std`: what `run` is to make of its image, or why there is none.
+fn image_owed_by(t: AvraHeldTest, std: string, run: fn(TestImage) -> Tally) -> TestMade {
     let root? = in_force().on_disk(t.package.file("")) else {
-        return failed_one("`${t.package.name}` stands nowhere")
+        return .Told(failed_one("`${t.package.name}` stands nowhere"))
     }
-    if HostKind.elsewhere(joined_path(root, t.path)) { return not_here(t.path) }
+    if HostKind.elsewhere(joined_path(root, t.path)) { return .Told(not_here(t.path)) }
     let program = if t.package.name == LONE { joined_path(root, t.path) } else { root }
     ctx generating = runner(told_at(program), std)
-    generators_owed_ahead(t.package.name, t.path, LinkKind.Development)
-    objects_owed_ahead(t.package.name, t.path, LinkKind.Development)
-    let at = match image(t.package.name, t.path, LinkKind.Development) {
+    let at = match test_image(t.package.name, t.path) {
         .Ok(location) -> location,
         .Err(why) -> {
             refusal_told(why.refused())
-            return failed_one(why.told())
+            return .Told(failed_one(why.told()))
         },
     }
-    let binary? = in_force().on_disk(at) else { return failed_one("no image stood for `${t.path}`") }
+    let binary? = in_force().on_disk(at) else { return .Told(failed_one("no image stood for `${t.path}`")) }
     let stand = TestStand { compiler: this_program().path, std: absolute(std) }
-    run(TestImage { binary: binary, root: root, stand: stand })
+    let image = TestImage { binary: binary, root: root, stand: stand }
+    .Owed(() -> run(image))
 }
 
 /// Why the test at `path` fails where its run gave no end of its own: it did not start, or was stopped at its limit.
