@@ -89,7 +89,7 @@ impl Engine {
             mut left = open
             while !left.is_empty() {
                 let taken = self.worked_across(left, lent + 1, room)
-                self.taken_over(left.take(taken), lent + 1)
+                self.read_back(left.take(taken), lent + 1)
                 left = left.drop(taken)
             }
         }
@@ -99,6 +99,23 @@ impl Engine {
     /// Whether this process works everything out itself: it is told to, or its store goes with it, and what a core kept there would be
     /// read by nobody.
     fn asks_alone() -> bool { self.sharing.alone.get() || self.store.identity() == null }
+
+    /// Each of `questions`, which the `cores` of the last wave just worked out, held here. What they made beneath them is taken as it stands: every
+    /// core is idle now, and a question that hands its reads to cores would run again to hand out what was just made.
+    fn read_back(questions: List<EngineAsk>, cores: int) {
+        let was = self.reading_back.get()
+        self.reading_back.set(true)
+        defer self.reading_back.set(was)
+        self.taken_over(questions, cores)
+    }
+
+    /// `body` run while a wave is read back, since what a core made of it does not hold here: it hands out what it reads as any
+    /// other does.
+    fn worked_anew<T>(body: fn() -> T) -> T {
+        self.reading_back.set(false)
+        defer self.reading_back.set(true)
+        body()
+    }
 
     /// Whether this process worked so long that a list of what else is owed is worth its cores. Once it did, it stays so.
     fn worth_cores() -> bool {
@@ -118,7 +135,7 @@ impl Engine {
     fn shares_now() -> bool {
         let was = ran_aside()
         defer ran_again(was)
-        self.cores_spare() > 1
+        !self.reading_back.get() && self.cores_spare() > 1
     }
 
     /// `shares_now` for one that goes from question to question: the machine is looked at once in `LOOK_EACH` worked out, and
@@ -243,6 +260,7 @@ impl Engine {
         if core < 0 { return questions.length }
         if core < cores {
             self.work_forked()
+            self.reading_back.set(false)
             self.step(CORE_SEGMENT, () -> self.store.forked())
             let held = memory_live()
             let unkept = self.store.unkept()
