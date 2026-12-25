@@ -9,7 +9,7 @@ use remote.spec_key.{HIDDEN_LISTED, SETTINGS_TOLD}
 /// A test as a hand runs it: the directory it runs in, from the tree's root, its line, the file it is told by, the compiler that
 /// judges it as a shell names it from the root, whether that is asked which store root it opens, whether it has the runner to
 /// itself, and the places of the tree it may read, its own package first (`remote/spec_key.av`): all of it where none is named.
-export type HandTest = { dir: string, line: string, file: string = "", by: string = "", asks_root: bool = false, alone: bool = false, found: string = "" }
+export type HandTest = { dir: string, line: string, file: string = "", by: string = "", asks_root: bool = false, alone: bool = false, found: string = "", past: bool = false }
 
 /// A test as a hand told it, by its place in the hand: the status it ended by, how long its compile and its run took, the
 /// compiler that judged it, the store root that compiler opens, and what it said, in base64.
@@ -34,6 +34,10 @@ export type HandTold = {
     /// 1 where it was judged with all its verdict is kept without hidden from it, 2 where it was red so and was judged again with
     /// nothing hidden, 0 where nothing was to be.
     apart: int = 0,
+    /// How long it had its place there in all, from its being begun to its telling, in milliseconds.
+    place_ms: int = 0,
+    /// How long it took where it was red so, in milliseconds.
+    tried_ms: int = 0,
     /// How what it said began where it was red so, in base64.
     missed: string = "",
     /// The folders its second run asked for among those that had been hidden, as `PAST_LISTED` says them.
@@ -55,6 +59,8 @@ impl HandTold {
     fn missing() -> string { (from_base64(self.missed) ?? "".bytes()).text_lossy() }
     /// How long it took in all.
     fn took_ms() -> int { self.compile_ms + self.run_ms }
+    /// How long it had its place there for none of what is told of it: what lies around its tries.
+    fn around_ms() -> int { self.place_ms - self.took_ms() - self.waited_ms - self.tried_ms }
 }
 
 /// The variable naming the file a test's line writes the time to as its compile ends, before what it made runs.
@@ -152,7 +158,9 @@ export fn hand_entry(at: int, test: HandTest, first: bool = false) -> string {
     let said = [test.by, test.dir, test.line, test.file, test.found]
         .map((w) -> "_${base64(w.bytes())}")
         .join(" ")
-    let flags = [test.alone, first, test.asks_root].map((f) -> if f { "1" } else { "0" }).join(" ")
+    let flags = [test.alone, first, test.asks_root, test.past]
+        .map((f) -> if f { "1" } else { "0" })
+        .join(" ")
     "${at} ${flags} ${said} .\n"
 }
 
@@ -217,7 +225,7 @@ const TOLD_SECS = 60
 /// is full each that ends badly is told so. A test told what it may read runs in a mount space of its own,
 /// where an empty place lies over all else its verdict is kept without (`verdicts_key`), and of the network it has itself alone. One that is
 /// red so is judged by a second run with nothing hidden, and told to have been, with the folders it asked for of what was (`read_past.av`);
-/// by a third with no trace where the trace itself may be what made it red.
+/// by a third with no trace where the trace itself may be what made it red. One known to read past its key begins with its second.
 /// What it is told crosses `sudo` in a file, since the C library takes some of it, TMPDIR for one, from whatever runs as another.
 export fn hand_line(width: int, secs: int, build_secs: int, told_secs: int = TOLD_SECS) -> string {
     let words = MEMORY_WORDS.map((w) -> "-e \"${w}\"").join(" ")
@@ -236,19 +244,22 @@ export fn hand_line(width: int, secs: int, build_secs: int, told_secs: int = TOL
         "}",
         "past() { ${PAST_LISTED}; }",
         "owned() { ${OWNED_ASKED}; }",
+        // the `at`th's next run is its second: nothing hidden, and traced where the runner has what traces
+        "again() { v=2; run=(\"\${bare[@]}\"); ! command -v strace > /dev/null || w=\"${TRACED} \$B/\$1.asked \"; }",
         "one() {",
-        "  local b e m s h= y= w= v=0 l=0 q o=0 n=\$5 bare=(timeout ${build_secs + secs + 2 * told_secs} sh -c \"\$3\"); local run=(\"\${bare[@]}\"); exec 7> \"\$B/gate\" 8> \"\$B/room\"",
+        "  local b e m s h= y= w= v=0 l=0 q o=0 j=0 g=\$(${SAID_MS}) n=\$5 bare=(timeout ${build_secs + secs + 2 * told_secs} sh -c \"\$3\"); local run=(\"\${bare[@]}\"); exec 7> \"\$B/gate\" 8> \"\$B/room\"",
         "  [ -z \"\$6\" ] || [ \"\$(uname)\" != Linux ] || { v=1; run=(sudo -n unshare -m -n bash -c 'mount -a -T \"\$1\" && ip link set lo up && cd \"\$2\" && shift 2 && exec \"\$@\"' apart \"\$6\" \"\$PWD/\$2\" setpriv --reuid \"\$(id -u)\" --regid \"\$(id -g)\" --init-groups env -i /bin/bash -c '. \"\$1\" && shift && exec \"\$@\"' told \"\$B/\$1.env\" \"\${bare[@]}\"); }",
+        "  [ \"\$v\$7\" != 11 ] || again \"\$1\"",
         "  while :; do",
         "    q=\$(${SAID_MS}); flock 7; if [ \$n = 0 ]; then flock -s 8; else flock 8; fi; flock -u 7; b=\$(${SAID_MS}); o=\$((o + b - q)); find \"\$B/\$1.made\" -delete 2>/dev/null",
         "    (cd \"\$2\" && { [ \$n = 0 ] || export AVRA_MEM_CEILING_MB=${ALONE_MB}; } && export ${HAND_MADE}=\"\$B/\$1.made\" ${HAND_BUILDS}=\"bash \$B/held ${build_secs}\" ${HAND_RUNS}=\"${untold()} \$([ -n \"\$w\" ] && echo \"\${w}timeout\" || echo \"bash \$B/held\") ${secs}\" && { ${SETTINGS_TOLD}; } > \"\$B/\$1.env\" && \"\${run[@]}\") > \"\$B/\$1.out\" 2> \"\$B/\$1.err\" < /dev/null 7>&- 8>&-; s=\$?; flock -u 8",
         "    ! grep -qF ${words} \"\$B/\$1.err\" || : > \"\$B/short\"",
-        "    if [ \$n = 0 ] && [ \$s != 0 ] && { grep -qF ${words} \"\$B/\$1.err\" || { [ \$s = 124 ] && [ -e \"\$B/short\" ]; }; }; then n=1; o=\$((o + \$(${SAID_MS}) - b)); elif [ \$s != 0 ] && [ \$v = 1 ]; then v=2; h=\$(cat \"\$B/\$1.err\" \"\$B/\$1.out\" | head -c 400 | base64 -w0); run=(\"\${bare[@]}\"); ! command -v strace > /dev/null || w=\"${TRACED} \$B/\$1.asked \"; elif [ \$s != 0 ] && [ -n \"\$w\" ] && owned \"\$B/\$1.asked\"; then w=; : > \"\$B/\$1.asked\"; else break; fi",
+        "    if [ \$n = 0 ] && [ \$s != 0 ] && { grep -qF ${words} \"\$B/\$1.err\" || { [ \$s = 124 ] && [ -e \"\$B/short\" ]; }; }; then n=1; o=\$((o + \$(${SAID_MS}) - b)); elif [ \$s != 0 ] && [ \$v = 1 ]; then j=\$((\$(${SAID_MS}) - b)); h=\$(cat \"\$B/\$1.err\" \"\$B/\$1.out\" | head -c 400 | base64 -w0); again \"\$1\"; elif [ \$s != 0 ] && [ -n \"\$w\" ] && owned \"\$B/\$1.asked\"; then w=; : > \"\$B/\$1.asked\"; else break; fi",
         "  done",
         "  [ ! -s \"\$B/\$1.asked\" ] || y=\$(past \"\$B/\$1.asked\" \"\$6\" \"\$PWD/\$2\" 2>/dev/null)",
         "  e=\$(${SAID_MS}); m=\$(cat \"\$B/\$1.made\" 2>/dev/null || echo \"\$e\"); [ \$s = 0 ] || ! full || l=1",
         "  [ \$s != 124 ] || [ -e \"\$B/\$1.made\" ] || [[ \$3 != *${HAND_BUILDS}* ]] || echo \"the compile took \$(((e - b) / 1000)) s, and may take ${build_secs}\" >> \"\$B/\$1.err\"",
-        "  { flock 6; printf '{\"at\":%s,\"status\":%s,\"compile_ms\":%s,\"run_ms\":%s,\"compiler\":\"%s\",\"root\":\"%s\",\"out\":\"%s\",\"err\":\"%s\",\"again\":%s,\"file\":\"%s\",\"full\":%s,\"apart\":%s,\"missed\":\"%s\",\"asked\":\"%s\",\"image\":\"%s\",\"llvm\":\"%s\",\"waited_ms\":%s}\\n' \"\$1\" \"\$s\" \$((m - b)) \$((e - m)) \"\$C\" \"\$R\" \"\$(base64 -w0 \"\$B/\$1.out\")\" \"\$(base64 -w0 \"\$B/\$1.err\")\" \$((n - \$5)) \"\$4\" \$l \$v \"\$h\" \"\$y\" \"\$I\" \"\$V\" \$o; } 6>> \"\$B/telling\"",
+        "  { flock 6; printf '{\"at\":%s,\"status\":%s,\"compile_ms\":%s,\"run_ms\":%s,\"compiler\":\"%s\",\"root\":\"%s\",\"out\":\"%s\",\"err\":\"%s\",\"again\":%s,\"file\":\"%s\",\"full\":%s,\"apart\":%s,\"missed\":\"%s\",\"asked\":\"%s\",\"image\":\"%s\",\"llvm\":\"%s\",\"waited_ms\":%s,\"tried_ms\":%s,\"place_ms\":%s}\\n' \"\$1\" \"\$s\" \$((m - b)) \$((e - m)) \"\$C\" \"\$R\" \"\$(base64 -w0 \"\$B/\$1.out\")\" \"\$(base64 -w0 \"\$B/\$1.err\")\" \$((n - \$5)) \"\$4\" \$l \$v \"\$h\" \"\$y\" \"\$I\" \"\$V\" \$o \$j \$((\$(${SAID_MS}) - g)); } 6>> \"\$B/telling\"",
         "}",
         "at_work() { jobs -rp | wc -l; }",
         TREE_STOPPED,
@@ -272,7 +283,7 @@ export fn hand_line(width: int, secs: int, build_secs: int, told_secs: int = TOL
         "  done",
         "}",
         "while next; do",
-        "  read -r at a s q k d x n h z <<< \"\$l\"; [ \"\$at\" != end ] || { E=1; continue; }",
+        "  read -r at a s q r k d x n h z <<< \"\$l\"; [ \"\$at\" != end ] || { E=1; continue; }",
         "  [ \"\$at\" != drop ] || { [ \"\$s\" != . ] || drop \"\$a\"; continue; }",
         "  [ \"\$at\" != asks ] || { [ \"\$s\" != . ] || asked \"\$a\"; continue; }",
         "  if [ \$o = 0 ]; then",
@@ -282,7 +293,7 @@ export fn hand_line(width: int, secs: int, build_secs: int, told_secs: int = TOL
         "  eval \"K=\\\"\$(un \"\$k\")\\\"\"; c=\$B/by\${K//\\//_}; [ -s \"\$c\" ] || by \$q > \"\$c\"; read -r C R < \"\$c\"",
         "  h=\$(un \"\$h\"); A=; [ -z \"\$h\" ] || apart \"\$h\"",
         "  [ \$s = 0 ] || f=\"\$f\$at \"",
-        "  one \"\$at\" \"\$(un \"\$d\")\" \"\$(un \"\$x\")\" \"\$(un \"\$n\")\" \"\$a\" \"\$A\" & P[\$at]=\$!",
+        "  one \"\$at\" \"\$(un \"\$d\")\" \"\$(un \"\$x\")\" \"\$(un \"\$n\")\" \"\$a\" \"\$A\" \"\$r\" & P[\$at]=\$!",
         "done",
         "wait; kill \$L 2>/dev/null; :",
     ].join("\n")
