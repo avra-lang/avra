@@ -1,6 +1,7 @@
 //! A STEP THROUGH `?.`: the member of what `a` holds, read or called where `a` is present — its arguments lowered only
-//! there — and absent where `a` is. A call that writes its receiver writes the place itself: found present first, asked
-//! for again once its arguments are read — one may have cleared it — then opened along its path.
+//! there — and absent where `a` is; where `a` is a `Result`, its ok value's member, and the fn left with its failure. A
+//! call that writes its receiver writes the place itself: found present first, asked for again once its
+//! arguments are read — one may have cleared it — then opened along its path.
 use callee_reads.{AvraLowering as CalleeLowering}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use @std.ir.{Layout, Reg}
@@ -22,7 +23,8 @@ use lowers.{
 }
 use paths.{AvraLowering as PathsLowering}
 use placing.{AvraLowering as PlacingLowering}
-use type_reads.{AvraLowering as TypeReadsLowering, asked_read, held_type}
+use stepped.{AvraLowering as SteppedLowering, asked_held}
+use type_reads.{AvraLowering as TypeReadsLowering}
 
 /// `a?.f(…)`: the method `f` called on what `a` holds where it is present — its arguments lowered only there — its
 /// answer widened, or as it is where it answers absence itself; absent where `a` is.
@@ -30,13 +32,13 @@ use type_reads.{AvraLowering as TypeReadsLowering, asked_read, held_type}
 fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
     let given = cx.call_given(e, args[1])
-    let owner = held_type(cx.read_type(at.node))
+    let owner = cx.asked_type(at.node)
     let name = cx.text(args[0])
     let whole = cx.call_answers_absence(e, owner, name, given)
-    let answer? = cx.asked_answer(e, whole) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let answer? = cx.asked_answer(e, at.node, whole) else { return cx.unlaid_at(e, cx.type_of(e)) }
     let path = cx.writing_back
     let quiet = cx with { writing_back: null }
-    let found? = quiet.found_asked(at, path) else { return null }
+    let found? = quiet.found_asked(e, at, path) else { return null }
     let l? = cx.laid(e) else { return null }
     let held? = avra_layout(answer, cx.laying) else { return cx.unlaid_at(e, answer) }
     let receiver? = avra_layout(owner, cx.laying) else { return cx.unlaid_at(e, owner) }
@@ -45,12 +47,12 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let seated = cx.received_seated(owner, head, name, given)
     let mine = if path == null { null } else { cx.receiver_hand(path!, receiver) }
     if !cx.exclusive(e, given, seated, mine) { return null }
-    let seats = [held_type(cx.shape_seen(cx.written_type(at.node)))]
+    let seats = [asked_held(cx.shape_seen(cx.written_type(at.node)))]
         .concat(given.map(cx.written_type))
-        .concat([cx.called_written(e)?.args()?.last() ?? asked_read(cx.written_type(e), whole) ?? answer])
+        .concat([cx.called_written(e)?.args()?.last() ?? cx.asked_read(cx.written_type(e), at.node, whole) ?? answer])
     let lent = cx.states_lent(given, seated.writes, path)
     let called = (inner: AvraLowering, me: Reg?, xs: List<AvraValue>) -> {
-        let present? = inner.asked_receiver(at, path, me, receiver) else { return inner.absent(l) }
+        let present? = inner.asked_receiver(e, at, path, me, receiver) else { return null }
         let v? = (inner with { lending: lent })
             .method_on(
                 e,
@@ -65,8 +67,8 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
                 name,
                 xs,
                 held,
-            ) else { return inner.absent(l) }
-        inner.fit(AvraValue { at: e, reg: v, own: answer }, inner.type_of(e))?.reg ?? inner.absent(l)
+            ) else { return null }
+        inner.fit(AvraValue { at: e, reg: v, own: answer }, inner.type_of(e))?.reg
     }
     cx
         .chosen(
@@ -74,13 +76,13 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             found.there,
             (inner) -> {
                 let still = inner with { writing_back: null }
-                let xs? = still.handed(given, seated.writes, seated.states) else { return inner.absent(l) }
+                let xs? = still.handed(given, seated.writes, seated.states) else { return null }
                 if path == null || given.is_empty() { return called(inner, found.v, xs) }
-                let again? = still.read_anew(path!.root).found_asked(at, path) else { return inner.absent(l) }
+                let again? = still.read_anew(path!.root).found_asked(e, at, path) else { return null }
                 inner
-                    .chosen(l, again.there, (last) -> called(last, null, xs), (last) -> last.absent(l))
+                    .chosen(l, again.there, (last) -> called(last, null, xs), (last) -> last.asked_gone(e, at.node, null, path, l))
             },
-            (inner) -> inner.absent(l),
+            (inner) -> inner.asked_gone(e, at.node, found.v, path, l),
         )
 }
 
@@ -88,27 +90,31 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 type AvraAskedFound = { there: Reg, v: Reg? }
 
 impl AvraLowering {
-    /// What the method a `?.` call at `e` reaches answers: as the call reads it, else what the call holds where the receiver is there.
-    fn asked_answer(e: int, whole: bool) -> SyntaxType? {
-        let own? = self.called_written(e)?.args()?.last() else { return asked_read(self.type_of(e), whole) }
+    /// What the method a `?.` call at `e`, taken on node `n`, reaches answers: as the call reads it, else what the call holds
+    /// where the receiver is there.
+    fn asked_answer(e: int, n: int, whole: bool) -> SyntaxType? {
+        let own? = self.called_written(e)?.args()?.last() else { return self.asked_read(self.type_of(e), n, whole) }
         self.instance_type(own)
     }
 
-    /// What the subject `at` of a `?.` call is found as: one the call writes along `path` only as being there.
-    fn found_asked(at: AvraSubject, path: AvraPrefix?) -> AvraAskedFound? {
+    /// What the subject `at` of the `?.` call `e` is found as: one the call writes along `path` only as being there.
+    fn found_asked(e: int, at: AvraSubject, path: AvraPrefix?) -> AvraAskedFound? {
         if path == null {
             let v? = self.subject_value(at) else { return null }
-            return AvraAskedFound { there: self.there(at.node, v), v: v }
+            let there? = self.asked_there(e, at.node, v) else { return null }
+            return AvraAskedFound { there: there, v: v }
         }
         let there? = self.there_at(path) else { return null }
         AvraAskedFound { there: there, v: null }
     }
 
-    /// The receiver a `?.` call hands, laid out `l`, where it was found present: what its value `v` holds, or — where the
+    /// The receiver the `?.` call `e` hands, laid out `l`, where it was found present: what its value `v` holds, or — where the
     /// call writes it along `path` — what stands at that place now, opened.
-    fn asked_receiver(at: AvraSubject, path: AvraPrefix?, v: Reg?, l: Layout) -> Reg? {
+    fn asked_receiver(e: int, at: AvraSubject, path: AvraPrefix?, v: Reg?, l: Layout) -> Reg? {
         if path != null { return self.place_read(AvraReceiverPlace { path: path!, writes: true }) }
-        self.present_as(at.node, v!, l)
+        if !self.holds_failure(at.node) { return self.present_as(at.node, v!, l) }
+        let held? = self.asked_out(e, at.node, v!) else { return null }
+        self.lying(at.node, held, l)
     }
 }
 
@@ -118,7 +124,7 @@ fn asked_method_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: Av
     AvraCallSite,
 > {
     let step? = at.step else { return cx.sites_within(e, at) }
-    let owner = held_type(cx.read_type(step.node))
+    let owner = cx.asked_type(step.node)
     if owner.head() == null { return cx.sites_within(e, at) }
     cx.site(e, cx.called_member(owner, cx.text(args[0]), cx.call_given(e, args[1])), at)
 }
@@ -128,22 +134,24 @@ fn asked_method_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: Av
 @lowering
 fn asked_property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
-    let owner = held_type(cx.read_type(at.node))
+    let owner = cx.asked_type(at.node)
     let name = cx.text(args[0])
     let method = cx.method_named(owner, name)
-    let read? = asked_read(cx.type_of(e), !method && cx.answers_absence(owner, name)) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let read? = cx.asked_read(cx.type_of(e), at.node, !method && cx.answers_absence(owner, name)) else { return cx.unlaid_at(e, cx.type_of(e)) }
     let me? = cx.subject_value(at) else { return null }
     let l? = cx.laid(e) else { return null }
     let held? = avra_layout(read, cx.laying) else { return cx.unlaid_at(e, read) }
+    let there? = cx.asked_there(e, at.node, me) else { return null }
     cx
         .chosen(
             l,
-            cx.there(at.node, me),
+            there,
             (inner) -> {
-                let v = if method { inner.method_valued(e, inner.held_in(me), owner, read, name) } else { inner.member_read(e, inner.held_in(me), owner, name, held) }
-                if v == null { inner.absent(l) } else { inner.holding(e, v!, l) ?? inner.absent(l) }
+                let mine? = inner.asked_out(e, at.node, me) else { return null }
+                let v? = if method { inner.method_valued(e, mine, owner, read, name) } else { inner.member_read(e, mine, owner, name, held) } else { return null }
+                inner.holding(e, v, l)
             },
-            (inner) -> inner.absent(l),
+            (inner) -> inner.asked_gone(e, at.node, me, null, l),
         )
 }
 
@@ -154,7 +162,7 @@ fn asked_property_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: 
 > {
     let step? = at.step else { return cx.sites_within(e, at) }
     let name = cx.text(args[0])
-    let owner = held_type(cx.read_type(step.node))
+    let owner = cx.asked_type(step.node)
     if owner.head() == null { return cx.sites_within(e, at) }
     if !cx.method_named(owner, name) { return cx.sites_within(e, at) }
     cx.site(e, cx.member_callee(owner, name), at)

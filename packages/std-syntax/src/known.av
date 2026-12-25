@@ -1,0 +1,223 @@
+//! WHAT IS KNOWN WHERE A TEST CAME OUT ONE WAY: the tests asked inside it that hold there, through the operations that
+//! join and turn truths; the nodes reached so — the part a rule runs by the test, an operation's right operand, what
+//! follows where the other part leaves; and the reads a test of presence finds present there. One walk answers all of
+//! them, so a name a test binds is seen exactly where a value it finds present reads as one.
+//!
+//! COST: one visit a node, and one of the test's own nodes for each part a node runs by it.
+use green.{SyntaxTree}
+use numbers.{is_token, is_trivia}
+use scoping.{SyntaxResolved, SyntaxScoping}
+
+/// A test whose outcome is known: the node that asks it, and whether it holds.
+export type SyntaxKnown = { at: int, holds: bool }
+
+/// A run of nodes, its first and its last, and the scope around it.
+export type SyntaxStretch = { scope: int, from: int, to: int }
+
+impl SyntaxStretch {
+    /// Each node of it.
+    fn nodes() -> List<int> { [e for e in self.from..self.to + 1] }
+}
+
+/// A place a value stands in: the definition its name reads, then each part read after it, as written.
+type SyntaxValuePlace = { definition: int, parts: List<string> }
+
+impl SyntaxValuePlace {
+    /// Whether it is `other` or holds it: one definition, its parts the first of `other`'s.
+    fn holds(other: SyntaxValuePlace) -> bool {
+        self.definition == other.definition && other.parts.take(self.parts.length) == self.parts
+    }
+}
+
+/// The reads a test finds present, and the first node of the region it holds over.
+export type SyntaxFound = { from: int, reads: List<int> }
+
+/// A place found present over a region, and the nodes of the region.
+type SyntaxHeld = { place: SyntaxValuePlace, region: List<int> }
+
+export impl SyntaxTree {
+    /// The reads each test finds present where they stand, with the first node of the region it holds over: in the part its
+    /// test reaches holding them so, and — where the other part leaves — in what follows the test in its scope; in an
+    /// operation's right operand, as its left holds them where the operation reads it; never past a write of what was tested.
+    fn found_present(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
+        SyntaxFound,
+    > {
+        if typing.tests.is_empty() { return [] }
+        mut defs: Map<int, int> = {}
+        for r in found { if r.definition >= 0 && !r.implicit { defs.set(r.reference.at, r.definition) } }
+        let scopes = self.enclosing(scoping.rules.scope)
+        [SyntaxFound { from: g.region.first() ?? n, reads: reads } for n in 0..self.count() for g in self.guards_at(n, typing, scopes, defs) for reads in [self.read_in(g, typing, defs)] if !reads.is_empty()]
+    }
+
+    /// Each place a test found present over a region, by a node `n` that runs a part of its own as the test comes out.
+    fn guards_at(n: int, typing: SyntaxTyping, scopes: List<int>, defs: Map<int, int>) -> List<
+        SyntaxHeld,
+    > {
+        [SyntaxHeld { place: place, region: region } for k in self.outcomes_at(n, typing) for places in [self.present_where(k, typing, defs)] if !places.is_empty() for region in [self.runs_where(n, k.holds, typing, scopes).flat_map(it.nodes())] for place in places]
+    }
+
+    /// Each outcome of a test the node `n` runs a part of its own by: a test its rule narrows by, as it holds and as it
+    /// fails, or its left operand, where it is an operation that reads its right only where the left holds, or only where
+    /// it fails.
+    fn outcomes_at(n: int, typing: SyntaxTyping) -> List<SyntaxKnown> {
+        let w = self.narrowing_at(typing, n)
+        if w != null { return [SyntaxKnown { at: t, holds: h } for p in w!.test for t in self.along(n, p) for h in [true, false]] }
+        let holds? = self.reads_right_where(n, typing) else { return [] }
+        [SyntaxKnown { at: self.nodes_in(n)[0], holds: holds }]
+    }
+
+    /// Whether the left of the operation `n` holds or fails where its right is read; none where its left decides nothing.
+    fn reads_right_where(n: int, typing: SyntaxTyping) -> bool? {
+        let role? = self.role_of(n, typing) else { return null }
+        if self.nodes_in(n).length != 2 { return null }
+        match role { .Both -> true, .Either -> false, .Present or .Absent or .Turned -> null }
+    }
+
+    /// What the operator of node `n` says of a test; none where it holds none that says any.
+    fn role_of(n: int, typing: SyntaxTyping) -> SyntaxPresence? {
+        let key? = self.operator_key(n) else { return null }
+        typing.tests.get(key)
+    }
+
+    /// The runs of nodes reached where the test `n` runs its parts by comes out `holds`: the part it runs so, and what
+    /// follows `n` in its scope where the other part leaves.
+    fn runs_where(n: int, holds: bool, typing: SyntaxTyping, scopes: List<int>) -> List<
+        SyntaxStretch,
+    > {
+        let w? = self.narrowing_at(typing, n) else { return [self.run_of(self.nodes_in(n)[1], scopes)] }
+        let held = [c for p in if holds { w.yes } else { w.no } for c in self.along(n, p)]
+        let other = [c for p in if holds { w.no } else { w.yes } for c in self.along(n, p)]
+        let own = held.map((h) -> self.run_of(h, scopes))
+        if other.is_empty() || !other.all((o) -> self.leaves(typing.leaving, o)) { return own }
+        let past = self.scope_past(n, scopes)
+        if past < 0 { own } else { own.concat([SyntaxStretch { scope: past, from: n + 1, to: past - 1 }]) }
+    }
+
+    /// Node `h` and every node it holds, as a run.
+    fn run_of(h: int, scopes: List<int>) -> SyntaxStretch { SyntaxStretch { scope: scopes[h], from: h - self.size(h) + 1, to: h } }
+
+    /// What is known of the tests asked inside the test `k` where it comes out as `k` says: each operand's where an
+    /// operation holds only where each does and it holds, or fails only where each does and it fails; the operand's, turned,
+    /// where one turns it; the operand's of a node that is its one; and else of itself.
+    fn known_where(k: SyntaxKnown, typing: SyntaxTyping) -> List<SyntaxKnown> {
+        let ops = self.nodes_in(k.at)
+        let role? = self.role_of(k.at, typing) else {
+            return if ops.length == 1 { self.known_where(k with { at: ops[0] }, typing) } else { [k] }
+        }
+        let each = (holds: bool) -> ops.flat_map(
+            (o) -> self.known_where(SyntaxKnown { at: o, holds: holds }, typing),
+        )
+        match role {
+            .Both -> if k.holds { each(true) } else { [] },
+            .Either -> if k.holds { [] } else { each(false) },
+            .Turned -> each(!k.holds),
+            .Present or .Absent -> [k],
+        }
+    }
+
+    /// The places found present where the test `k` comes out as `k` says.
+    fn present_where(k: SyntaxKnown, typing: SyntaxTyping, defs: Map<int, int>) -> List<
+        SyntaxValuePlace,
+    > {
+        self
+            .known_where(k, typing)
+            .filter_map(
+                (x) -> if self.finds_present(x, typing) { self.compared(self.nodes_in(x.at), typing, defs) } else { null },
+            )
+    }
+
+    /// Whether the test `k`, coming out so, finds present what it compares with the absence.
+    fn finds_present(k: SyntaxKnown, typing: SyntaxTyping) -> bool {
+        match self.role_of(k.at, typing) {
+            .Present -> k.holds,
+            .Absent -> !k.holds,
+            .Both or .Either or .Turned or null -> false,
+        }
+    }
+
+    /// The entries inside `p` that define a name, as `scoping` says.
+    fn defined_within(p: int, scoping: SyntaxScoping) -> List<int> { [n.at for e in self.subtree(p) for n in self.named(e, scoping.defines)] }
+
+    /// Node `h` and every node it holds.
+    fn subtree(h: int) -> List<int> { [e for e in h - self.size(h) + 1..h + 1] }
+
+    /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads and those a longer path
+    /// goes on from — before any write there of it or of what holds it, and never the one a test compares with the absence.
+    fn read_in(g: SyntaxHeld, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
+        let named = g.place.parts.is_empty()
+        let reads = g.region.filter(
+            (e) -> if named { defs.get(e) == g.place.definition } else { !self.passes_place(e, typing) && self.place_of(e, typing, defs) == g.place },
+        )
+        let asked = reads.filter(
+            (e) -> (named || !reads.any((o) -> o - self.size(o) < e && e < o)) &&
+                !self.tested_there(e, typing),
+        )
+        let further = self.reads_within(g.region, g.place, typing, defs)
+        self.before_writes(asked.concat(further), g.region, g.place, typing, defs)
+    }
+
+    /// Whether the operation at `n` holds only where each of its operands does — a conjunction, as its tier declares.
+    fn conjoins(n: int, typing: SyntaxTyping) -> bool {
+        let key? = self.operator_key(n) else { return false }
+        let role? = typing.tests.get(key) else { return false }
+        match role { .Both -> true, .Present or .Absent or .Either or .Turned -> false }
+    }
+
+    /// Whether the read at `e` is what a presence test compares with the absence, through nodes each its one operand: a
+    /// test asks the place itself, whatever an earlier one found.
+    fn tested_there(e: int, typing: SyntaxTyping) -> bool {
+        let p? = self.around(e) else { return false }
+        let ops = self.nodes_in(p)
+        let key = self.operator_key(p)
+        let role = if key == null { null } else { typing.tests.get(key!) }
+        if role != null {
+            return (role! is .Present || role! is .Absent) &&
+                ops.length == 2 &&
+                ops.any((o) -> self.absence_through(o, typing))
+        }
+        (self.significant(p).length == 1 || self.place_held(p, typing) == e) &&
+            self.tested_there(p, typing)
+    }
+
+    /// The nearest scope around `n` holding more past it than what holds `n`; -1 where none does.
+    fn scope_past(n: int, scopes: List<int>) -> int {
+        mut s = scopes[n]
+        while s >= 0 && (n + 1..s).all((e) -> e - self.size(e) < n) { s = scopes[s] }
+        s
+    }
+
+    /// What node `n`'s rule says a test it holds narrows; none where it says nothing.
+    fn narrowing_at(typing: SyntaxTyping, n: int) -> SyntaxNarrowing? {
+        let r? = self.rule_of(n) else { return null }
+        let said? = typing.narrowing.get(r) else { return null }
+        said
+    }
+
+    /// The place one of `ops` reads, where the other is the absence.
+    fn compared(ops: List<int>, typing: SyntaxTyping, defs: Map<int, int>) -> SyntaxValuePlace? {
+        let i? = [0, 1].find((k) -> ops.length == 2 && self.absence_through(ops[1 - k], typing)) else { return null }
+        self.place_of(ops[i], typing, defs)
+    }
+
+    /// The definition entry `o` reads, through entries each the one thing standing in the last; none where it is no
+    /// reference.
+    fn named_through(o: int, defs: Map<int, int>) -> int? {
+        let d = defs.get(o)
+        if d != null || is_token(self.kind(o)) { return d }
+        let held = self.significant(o)
+        if held.length == 1 { self.named_through(held[0], defs) } else { null }
+    }
+
+    /// What `o` holds that is no trivia: its nodes and its other tokens.
+    fn significant(o: int) -> List<int> {
+        self.children(o).filter((c) -> !is_trivia(self.kind(c)))
+    }
+
+    /// Whether `o` is the language's absence, through nodes each its one operand.
+    fn absence_through(o: int, typing: SyntaxTyping) -> bool {
+        let r? = self.rule_of(o) else { return false }
+        if (typing.absence.get(r) ?? []).any((p) -> self.reaches(o, p)) { return true }
+        let ops = self.nodes_in(o)
+        ops.length == 1 && self.absence_through(ops[0], typing)
+    }
+}

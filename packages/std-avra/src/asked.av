@@ -1,0 +1,139 @@
+//! THE NAMES AN `is` BINDS, LOWERED: each bound where its test is known to have held (`features.patterns.seen`), from the value
+//! that test met.
+//!
+//! A LOOP'S CONDITION LETS GO WHAT IT MADE before the turn it starts, so what its tests bind a turn reads from cells.
+//!
+//! COST: of a value, what binding it costs, and a cell only for a name read where the register that held it is out of reach.
+use @std.ir.{Ins, Reg}
+use @std.syntax.{SyntaxKnown, SyntaxLowered}
+use features.patterns.seen.{always_asked, pattern_asked, stands_in, tests_held}
+use items.{avra_typing}
+use lowers.{AvraAsked, AvraLowering}
+
+export impl AvraLowering {
+    /// Whether the value `e` asks `is` a pattern is one it takes — `args` the value and the pattern — each name of it a cell
+    /// is made for kept there where it is.
+    fn tested(e: int, args: List<SyntaxLowered>) -> Reg? {
+        let a? = self.ask(e, args) else { return null }
+        self.held_tests.put(e, a)
+        let kept = self.read_names(e).filter((d) -> self.name_cells.get().has(d))
+        if !kept.is_empty() {
+            self.void_when(
+                a.took,
+                (x) -> {
+                    let _ = x.bind_asked(a)
+                    for d in kept {
+                        let v? = x.bound.get().get(d) else { continue }
+                        x.ins.push(Ins.Store(x.name_cells.get().get(d)!, v))
+                    }
+                },
+            )
+        }
+        a.took
+    }
+
+    /// The names what `a` asks binds, bound: its test is known to hold here. Those that hold a value to keep are answered.
+    fn bind_asked(a: AvraAsked) -> List<int> {
+        let taken = self with { scrutinee: a.scrutinee }
+        taken.bind_taken(a.patterns)
+        taken.taken_kept(a.patterns)
+    }
+
+    /// The names the `is` at `e` binds that something reads.
+    fn read_names(e: int) -> List<int> {
+        let t = self.file.meant.tree
+        let p? = pattern_asked(t, e) else { return [] }
+        let reads = self.loans_of().reads
+        [d for d in p - t.size(p) + 1..p + 1 if reads.has(d)]
+    }
+
+    /// Whether what the `is` at `e` binds is read outside the node `around`.
+    fn read_outside(e: int, around: int) -> bool { self.read_names(e).any((d) -> self.name_read_outside(d, around)) }
+
+    /// Whether the name `d` is read outside the node `around`.
+    fn name_read_outside(d: int, around: int) -> bool {
+        let t = self.file.meant.tree
+        (self.loans_of().reads.get(d) ?? []).any((n) -> !stands_in(t, around, n))
+    }
+
+    /// A cell for each name a test inside the condition `c` binds that is read past `c` and may be asked only by its way
+    /// there, or whatever the way where `c` is a loop's, `turned`: made before `c` is asked, holding nothing yet. The names
+    /// given one are answered.
+    fn keep_names(c: int, turned: bool) -> List<int> {
+        let t = self.file.meant.tree
+        let held = tests_held(t, SyntaxKnown { at: c, holds: true }).concat(
+            tests_held(t, SyntaxKnown { at: c, holds: false }),
+        )
+        mut made: List<int> = []
+        for e in held.filter((e) -> (turned || !always_asked(t, c, e)) && self.read_outside(e, c)) {
+            for d in self.read_names(e).filter((d) -> !self.name_cells.get().has(d)) {
+                let l? = self.layout_of(d) else { continue }
+                let cell = self.minted(l, (r) -> Ins.Alloca(r))
+                self.ins.push(Ins.Store(cell, self.zero(l)))
+                self.name_cells.put(d, cell)
+                made.push(d)
+            }
+        }
+        made
+    }
+
+    /// What `body` answers, a part of the node `e` that asks the condition `c`, with a cell for each name `c` binds that wants
+    /// one. A value that ends by a body is let go by its cell as `body` is done, or as the block around `e` is where the name
+    /// is read past `e`; `body` is handed the names of the first. `turned` where `c` is a loop's.
+    fn celled(e: int, c: int, body: fn(List<int>) -> Reg?, turned: bool = false) -> Reg? {
+        let ending = self
+            .keep_names(c, turned)
+            .filter((d) -> self.laying.bears_ended(self.type_of(d)))
+        self.cells_kept(ending.filter((d) -> self.name_read_outside(d, e)))
+        let own = ending.filter((d) -> !self.name_read_outside(d, e))
+        if own.is_empty() { return body([]) }
+        self.framed(
+            false,
+            () -> {
+                self.cells_kept(own)
+                body(own)
+            },
+        )
+    }
+
+    /// The cells of the names `ds` emptied as the innermost frame ends.
+    fn cells_kept(ds: List<int>) {
+        for d in ds {
+            let cell? = self.name_cells.get().get(d) else { continue }
+            self.kept_to_end(cell, self.type_of(d), celled: true)
+        }
+    }
+
+    /// What `body` answers where the condition `c` came out `holds`: the names that says are bound, each kept while it runs.
+    fn known(c: int, holds: bool, body: fn(AvraLowering) -> Reg?) -> Reg? { self.names_held(self.bind_known(c, holds), body) }
+
+    /// The names bound that the condition `c` coming out `holds` says are: each from the value its test met, or from its
+    /// cell, where that test was asked only by the way to it, or by a loop's turn, `turned`. Those that hold a value to keep
+    /// are answered.
+    fn bind_known(c: int, holds: bool, turned: bool = false) -> List<int> {
+        let t = self.file.meant.tree
+        mut kept: List<int> = []
+        for e in tests_held(t, SyntaxKnown { at: c, holds: holds }) {
+            let a? = self.held_tests.get().get(e) else { continue }
+            if !turned && always_asked(t, c, e) {
+                for d in self.bind_asked(a) { kept.push(d) }
+                continue
+            }
+            for d in self.read_names(e) {
+                let cell? = self.name_cells.get().get(d) else { continue }
+                self.bound.put(d, self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell)))
+                kept.push(d)
+            }
+        }
+        kept
+    }
+
+    /// The names bound past the `if` `e`, whose condition `c` came out `holds` wherever `part`, what it runs else, is gone
+    /// past: `part` leaves on every path. Each is kept to the end of the block around `e`.
+    fn bind_past(e: int, c: int, holds: bool, part: SyntaxLowered) {
+        let t = self.file.meant.tree
+        let nodes = self.nodes(part)
+        if nodes.is_empty() || !nodes.all((n) -> t.leaves(avra_typing().leaving, n)) { return }
+        if tests_held(t, SyntaxKnown { at: c, holds: holds }).any((x) -> self.read_outside(x, e)) { self.names_kept(self.bind_known(c, holds)) }
+    }
+}

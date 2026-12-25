@@ -105,8 +105,8 @@ impl SyntaxSolving {
     /// Whether constraint `c` at `e` can be held now: every member it reads names a receiver whose type is known, what a
     /// read reads is known — a read sees a named type's shape, so it waits for the name; a member read, once its receiver
     /// is, answers even where it finds no member — and a fill's seat is known — and, where the seat was only assumed from
-    /// another arm, the fill's value too, so a join hears every arm's own type; a match waits while a fill into what it asks
-    /// of still does. What it waits for, where it cannot.
+    /// another arm, the fill's value too, so a join hears every arm's own type; what asks whether a value may be absent waits
+    /// while a fill into it still does. What it waits for, where it cannot.
     mut fn awaited(e: int, c: SyntaxConstraint) -> SyntaxWaiting {
         when {
             !self.weighed(e, c) || c.mark.reads() && !self.read_known(e, c.left) -> SyntaxWaiting
@@ -114,7 +114,7 @@ impl SyntaxSolving {
             c.mark == SyntaxMark.Shares && !self.known_whole(e, c.left) -> SyntaxWaiting.Seat
             c.mark == SyntaxMark.Fills && (!self.seat_known(e, c) || self.awaits_arm(e, c)) -> SyntaxWaiting
                 .Seat
-            c.mark == SyntaxMark.Matches && (self.still_filling(e, c) || self.judges_unsure(e, c)) -> SyntaxWaiting
+            self.awaits_absence(e, c) -> SyntaxWaiting
                 .Others
             _ -> SyntaxWaiting.Nothing
         }
@@ -207,10 +207,57 @@ impl SyntaxSolving {
                 .any((s) -> self.terms.head(s) != null && self.terms.is_assumed(s))
     }
 
-    /// Whether a fill or a flow still waits whose seat is what a match at `e` asks of: a join is judged once its last arm
+    /// Whether `c` at `e` asks if a value is absent that something may still widen.
+    mut fn awaits_absence(e: int, c: SyntaxConstraint) -> bool {
+        let side? = self.asked_absent(c) else { return false }
+        self.still_filling(e, side) || self.judges_unsure(e, side)
+    }
+
+    /// The side `c` asks may be absent: what a match matches, and what a type function is given that answers a nullable
+    /// by a row of its own; none where it asks it of neither.
+    fn asked_absent(c: SyntaxConstraint) -> SyntaxSide? {
+        match c.mark {
+            .Matches -> c.left,
+            .Is -> self.told_absent(c.left) ?? self.told_absent(c.right),
+            .Fills or .Reads or .Defaults or .Shares -> null,
+        }
+    }
+
+    /// What a type function `s` applies is given, where one of its rows answers a nullable.
+    fn told_absent(s: SyntaxSide) -> SyntaxSide? {
+        match s {
+            .Applied(function, arg) -> if self.terms.facts.functions(function).any(it.from.head() == NULLABLE) { arg } else { null },
+            _ -> null,
+        }
+    }
+
+    /// Which of `waiting` are held as they stand, of the `able` ones: each but a fill into what a type function is still to
+    /// answer, whose own arms say it before a value from beside does; every one where there is no other.
+    mut fn told_first(waiting: List<SyntaxPending>, able: List<int>) -> List<int> {
+        let asking = waiting.filter((p) -> p.constraint.mark == SyntaxMark.Is && self.asked_absent(p.constraint) != null)
+        if asking.is_empty() { return able }
+        let told = [s for p in asking for s in self.sided(p.at, p.constraint.right)]
+        let first = [i for i in able if !self.fills_one(waiting[i], told)]
+        if first.is_empty() { able } else { first }
+    }
+
+    /// Whether `p` is a fill whose seat is one of the types `told`, or a part of one.
+    mut fn fills_one(p: SyntaxPending, told: List<int>) -> bool {
+        if p.constraint.mark != SyntaxMark.Fills { return false }
+        let seats = self.sided(p.at, p.constraint.right).map((s) -> self.terms.root(s))
+        told.any((t) -> self.holds_one(t, seats))
+    }
+
+    /// The term `t` as written: what its definition declares where a test found it present, else itself.
+    fn as_declared(t: int) -> int {
+        let at = self.terms.root(t)
+        [d for k, d in self.declared if self.terms.root(k) == at].first() ?? t
+    }
+
+    /// Whether a fill or a flow still waits whose seat is what `side` at `e` stands for: a join is judged once its last arm
     /// is in, and the last of each join that filled it.
-    mut fn still_filling(e: int, c: SyntaxConstraint) -> bool {
-        let asked = self.fed_by(self.sided(e, c.left).map((s) -> self.terms.root(s)))
+    mut fn still_filling(e: int, side: SyntaxSide) -> bool {
+        let asked = self.fed_by(self.sided(e, side).map((s) -> self.terms.root(s)))
         if self.flows.any((f) -> self.holds_one(f.want, asked)) || self.answers_unsaid(asked) { return true }
         for p in self.pending {
             if p.constraint.mark != SyntaxMark.Fills { continue }
@@ -260,8 +307,8 @@ impl SyntaxSolving {
         met
     }
 
-    /// Whether a match at `e` asks of a type learned through an unknown.
-    mut fn judges_unsure(e: int, c: SyntaxConstraint) -> bool {
+    /// Whether `side` at `e` stands for a type learned through an unknown.
+    mut fn judges_unsure(e: int, side: SyntaxSide) -> bool {
         let unsure = self
             .unsure
             .filter(
@@ -274,7 +321,7 @@ impl SyntaxSolving {
                         ),
             )
             .map((u) -> self.terms.root(u.seat))
-        self.sided(e, c.left).any((s) -> unsure.contains(self.terms.root(s)))
+        self.sided(e, side).any((s) -> unsure.contains(self.terms.root(s)))
     }
 
     /// Each unknown a waiting constraint reads a member of given the type of the seat it fills, before any other unknown is

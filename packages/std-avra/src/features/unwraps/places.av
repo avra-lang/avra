@@ -1,37 +1,44 @@
-//! WHAT A NULLABLE HOLDS, AS A PLACE: `!` and `?.` are steps on the path a write goes along, so a write through one lands
-//! in the place itself, never in a value taken out of it.
+//! WHAT A NULLABLE OR A `Result` HOLDS, AS A PLACE: `!` and `?.` are steps on the path a write goes along, so a write
+//! through one lands in the place itself, never in a value taken out of it.
 use @std.ir.{Layout}
 use @std.syntax.{SyntaxType}
 use avra.{AvraStep}
 use features.unwraps.lowers.{AvraLowering as UnwrapsLowering}
-use layouts.{avra_layout}
+use layouts.{RESULT_HEAD, avra_layout}
 use lowers.{AvraLowering, AvraPlace, AvraPrefix, AvraStepTaken}
 use paths.{AvraLowering as PathsLowering, reaches_held, takes_held}
+use stepped.{AvraLowering as SteppedLowering, asked_held}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
 /// Where a pair keeps what it holds, past its flag.
 const PAIR_HELD: int = 1
 
+/// Where a `Result` keeps what it holds, past its tag.
+const TAG_HELD: int = 1
+
 export impl AvraLowering {
     /// The type of the place the step `s` is taken on, which stands as a `t`: what `t` holds where the step reaches into it.
-    fn stepped_from(t: SyntaxType, s: AvraStep) -> SyntaxType { if reaches_held(s) { held_type(self.shape_seen(t)) } else { t } }
+    fn stepped_from(t: SyntaxType, s: AvraStep) -> SyntaxType { if reaches_held(s) { asked_held(self.shape_seen(t)) } else { t } }
 
-    /// The place of what the nullable at `at` holds, its box opened there already where it rides one: asked for once more as
-    /// the write reaches it, trapping at `e` where it is gone; opened as a box of its own where `opening` and it is one. `at`
-    /// itself, where it is no nullable.
+    /// The place of what the nullable or the `Result` at `at` holds, its box opened there already where it rides one: asked
+    /// for once more as the write reaches it, trapping at `e` where it is gone, the fn left where it failed; opened as a box of
+    /// its own where `opening` and it is one. `at` itself, where it is neither.
     fn held_place(e: int, at: AvraPlace, opening: bool) -> AvraPlace? {
         let seen = self.shape_seen(at.t)
-        if !seen.nullable() { return at }
-        let held = held_type(seen)
+        let fails = seen.head() == RESULT_HEAD
+        if !fails && !seen.nullable() { return at }
+        let held = asked_held(seen)
         let l? = avra_layout(at.t, self.laying) else {
             let _ = self.unlaid_at(e, at.t)
             return null
         }
         let v = if l.pointer() { at.box } else { self.place_value(e, at, l) }
         if v == null { return null }
-        self.void_unless(self.present(v!, true), (cx) -> cx.trapped_at(e))
-        if l.pointer() { return AvraPlace { box: at.box, t: held } }
-        let inside = self.inside(at, l) with { t: held, stated: false }
+        let there? = if fails { self.ok_tagged(e, v!) } else { self.present(v!, true) } else { return null }
+        self.void_unless(there, (cx) -> { if fails { let _ = cx.handed_up(e, seen, v!) } else { cx.trapped_at(e) } })
+        if l.pointer() && !fails { return AvraPlace { box: at.box, t: held } }
+        let found = if fails { self.past_tag(at, l) } else { self.inside(at, l) }
+        let inside = found with { t: held, stated: false }
         let own? = avra_layout(held, self.laying) else {
             let _ = self.unlaid_at(e, held)
             return null
@@ -97,6 +104,16 @@ export impl AvraLowering {
 impl AvraLowering {
     /// Whether the step `t` takes out what a nullable holds and does nothing more.
     fn unwraps(t: AvraStepTaken) -> bool { takes_held(self.step_at(t.node)) }
+
+    /// Where the `Result` at `at`, laid out `l`, keeps its ok value: past the tag of its own box, opened there already, or of
+    /// the cells it rides.
+    fn past_tag(at: AvraPlace, l: Layout) -> AvraPlace {
+        when {
+            l.pointer() -> AvraPlace { box: at.box, at: TAG_HELD, t: at.t }
+            at.cell != null -> at with { parts: at.parts.concat([TAG_HELD]) }
+            _ -> at with { at: at.at + TAG_HELD, within: null }
+        }
+    }
 
     /// Where the nullable at `at`, laid out `l` and riding no box, keeps what it holds: past a pair's flag, or in the one cell
     /// that says both.

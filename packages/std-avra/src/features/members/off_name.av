@@ -5,7 +5,7 @@
 //! the name is a type's, the enum's other variants read only to name them in a refusal; one pass over its definition's
 //! references for each type parameter.
 use @std.engine.marks.{whole}
-use @std.syntax.{SyntaxHead}
+use @std.syntax.{SyntaxHead, head_named, made_type}
 use aliases.{AvraLayers as AliasLayers}
 use avra.{
     AvraDotted,
@@ -16,7 +16,7 @@ use avra.{
     parse_avra_rule_id_tparam,
 }
 use called.{AvraTypedFile as CalledTyped}
-use features.members.voices.{off_type, variant_absent, variant_bare}
+use features.members.voices.{member_absent, off_type, variant_absent, variant_bare}
 use items.{AvraVoice}
 use layouts.{LANGUAGE_TYPES}
 use members_known.{AvraLayers as KnownLayers}
@@ -62,7 +62,9 @@ impl AvraTypedFile {
         let name? = first.named()?.written() ?? (if first.typed() == null { null } else { "type" }) else { return [] }
         if in_mark(tree, p.at) || self.typed.absent.any(it.at == first.at) { return [] }
         let written = tree.text_of(p.primary()?.at ?? p.at)
-        let head = self.binders.placed_at(p.at, written) ?? self.seen.stands_for((self.head)(written))
+        let head = self.binders.placed_at(p.at, written) ?? self.seen.stands_for(
+            (self.head)(written),
+        )
         let after = p.step().get(1)
         let called = after != null && (after!.called() != null || !after!.trail().is_empty())
         let named = self.seen.members_of(head, name)
@@ -74,16 +76,36 @@ impl AvraTypedFile {
             self.seen.lays_enum(head) && (named.is_empty() || !called) -> [
                 AvraFault { at: first.at, voice: self.variant_missed(head, written, name) },
             ]
-            called -> [AvraFault { at: p.at, voice: unstatic(written, name) }]
-            _ -> [AvraFault { at: first.at, voice: off_type(written, name) }]
+            _ -> {
+                let missed = if named.is_empty() { self.member_missed(head, written, name, called) } else { null }
+                when {
+                    missed != null -> [AvraFault { at: first.at, voice: missed! }]
+                    called -> [AvraFault { at: p.at, voice: unstatic(written, name) }]
+                    _ -> [AvraFault { at: first.at, voice: off_type(written, name) }]
+                }
+            },
         }
+    }
+
+    /// Why `name`, which no declaration gives the type `head`, written `written`, is read off it by nothing: it has no such
+    /// member; none where a value of it reads that name through what it spreads or stands over.
+    @whole("a refusal lists every member it could have named")
+    fn member_missed(head: SyntaxHead, written: string, name: string, called: bool) -> AvraVoice? {
+        let t = made_type(head)
+        if self.seen.open_names(t, called: called).contains(name) { return null }
+        member_absent(written, name, self.seen.open_names(t, off_name: true))
     }
 
     /// Why `name` is read off the enum `head`, written `written`, by nothing: none of its variants is named so.
     @whole("a refusal lists what could have been named")
     fn variant_missed(head: SyntaxHead, written: string, name: string) -> AvraVoice { variant_absent(written, name, self.seen.variant_names(head)) }
 
-    /// Whether `head` may have members no declaration read here says: a generator's to add, or the language's own, which
-    /// only the prelude's files give.
-    fn untold(head: SyntaxHead) -> bool { self.seen.any(head, it.generated) || LANGUAGE_TYPES.has(head.plain() ?? "") }
+    /// Whether `head` may have members no declaration read here says: a generator's to add, or those of the language's own
+    /// type it is or stands over, where the prelude, which gives them, is not read: a text has its length wherever it is.
+    fn untold(head: SyntaxHead) -> bool {
+        if self.seen.any(head, it.generated) { return true }
+        let own? = self.seen.laying().seen(made_type(head)).head() else { return false }
+        LANGUAGE_TYPES.has(own.plain() ?? "") &&
+            self.seen.members_of(head_named("string"), "length").is_empty()
+    }
 }

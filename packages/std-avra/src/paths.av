@@ -3,7 +3,7 @@
 //! belongs to the place: `(h.at).y` reaches into it, as `h.at!.y` does.
 //!
 //! COST: one walk down the nodes a path is alone in, and one more for each pair of parentheses.
-use @std.ir.{Ins, Level, Reg}
+use @std.ir.{Ins, Layout, Level, Reg}
 use @std.syntax.{SyntaxTree, SyntaxType}
 use avra.{
     AvraPostfix,
@@ -17,6 +17,7 @@ use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverP
 use features.unwraps.places.{AvraLowering as UnwrapPlacesLowering}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use layouts.{avra_layout}
+use stepped.{AvraLowering as SteppedLowering}
 use lowers.{AvraLowering, AvraPlace, AvraPrefix}
 use type_reads.{AvraLowering as TypeReadsLowering}
 
@@ -166,7 +167,8 @@ export impl AvraLowering {
     fn there_at(p: AvraPrefix) -> Reg? {
         self.ins.push(Ins.ScopeEnter(Level.Application))
         let v? = self.place_read(AvraReceiverPlace { path: p }) else { return null }
-        let there = self.there(p.steps.last() ?? self.referred(p.root), v)
+        let at = p.steps.last() ?? self.referred(p.root)
+        let there? = self.asked_there(at, at, v) else { return null }
         self.ins.push(Ins.ScopeExit(there))
         there
     }
@@ -181,16 +183,18 @@ export impl AvraLowering {
         self with { path_reads: Cell.new(reads) }
     }
 
-    /// `a?.n = v`: `given` written at the `n` of what `a` holds, the path `p`, where `a` is present, and worked out only there.
+    /// `a?.n = v`: `given` written at the `n` of what `a` holds, the path `p`, where `a` is there, and worked out only there —
+    /// the fn left with the failure where `a` holds one.
     fn stored_where_there(e: int, p: AvraPlacePath, given: int) -> Reg? {
         let none: Map<int, Reg> = {}
         let walk = self with { path_reads: Cell.new(none) }
         let steps = p.nodes()
-        let before = AvraPrefix { root: p.root, steps: steps.take(steps.length - 1) }
+        let last = [i for i, s in p.steps if s.asked() != null].last() ?? 0
+        let before = AvraPrefix { root: p.root, steps: steps.take(last) }
         if !walk.indexes_read(before.steps) { return null }
         let there? = walk.there_at(before) else { return null }
         walk
-            .void_region(there, (cx) -> { cx.stored_if_still(e, before, steps, given) }, (_cx) -> {})
+            .void_region(there, (cx) -> { cx.stored_if_still(e, before, steps, given) }, (cx) -> { cx.left_failed(e, before) })
         null
     }
 
@@ -208,8 +212,14 @@ export impl AvraLowering {
                     let filled = if place == null { null } else { cx.as_written(v, place!.t) }
                     if filled != null { cx.wrote(e, place!, filled!) }
                 },
-                (_cx) -> {},
+                (cx) -> { cx.left_failed(e, before) },
             )
+    }
+
+    /// The fn left at `e` with the failure what stands at `p` holds; nothing where it is absent alone.
+    fn left_failed(e: int, p: AvraPrefix) {
+        let at = p.steps.last() ?? self.referred(p.root)
+        if self.holds_failure(at) { let _ = self.asked_gone(e, at, null, p, Layout.Void) }
     }
 
     /// `v` as the `t` a write through a `?.` lands it at: typing reads that place as what may be absent, so a value typed as the

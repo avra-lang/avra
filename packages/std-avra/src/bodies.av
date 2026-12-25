@@ -7,6 +7,7 @@ use avra.{AvraFn_, parse_avra_rule_id_const_, parse_avra_rule_id_ctx_, parse_avr
 use answered.{nothing}
 use feature.{ANSWERS_ROLE}
 use items.{avra_lowering}
+use layouts.{RESULT_HEAD}
 use lowers.{played}
 use names.{AVRA_SCOPING}
 use places_written.{AvraTypedFile as PlacesTyped}
@@ -19,6 +20,11 @@ export enum AvraBodyAnswer {
     Of(ty: SyntaxType)
     Unknown
     Nothing
+}
+
+export impl AvraBodyAnswer {
+    /// The type this names; none where it names none.
+    fn known() -> SyntaxType? { match self { .Of(t) -> t, .Unknown or .Nothing -> null } }
 }
 
 export impl AvraTypedFile {
@@ -36,12 +42,36 @@ export impl AvraTypedFile {
         null
     }
 
+    /// The nearest body around the node `e` that answers.
+    fn answerer(e: int) -> int? {
+        let tree = self.meant.tree
+        let l = avra_lowering()
+        self.holder(e, (n) -> played(tree, l, n, ANSWERS_ROLE))
+    }
+
+    /// What the nearest body around the node `e` fails with, as its answer writes it: nothing where it answers no
+    /// `Result`, or none stands there.
+    fn failing(e: int) -> AvraBodyAnswer {
+        match self.answering(e) {
+            .Of(answer) -> {
+                let seen = self.seen.laying().seen(answer)
+                when {
+                    seen.is_param() || seen.refused() -> AvraBodyAnswer.Unknown
+                    seen.head() != RESULT_HEAD -> AvraBodyAnswer.Nothing
+                    seen.args()[1].is_param() -> AvraBodyAnswer.Unknown
+                    _ -> AvraBodyAnswer.Of(seen.args()[1])
+                }
+            },
+            .Unknown -> AvraBodyAnswer.Unknown,
+            .Nothing -> AvraBodyAnswer.Nothing,
+        }
+    }
+
     /// What the nearest body around the node `e` answers — a fn's by the type it writes, a lambda's by the one its type
     /// settled, a task's by what the task answers.
     fn answering(e: int) -> AvraBodyAnswer {
         let tree = self.meant.tree
-        let l = avra_lowering()
-        let body? = self.holder(e, (n) -> played(tree, l, n, ANSWERS_ROLE)) else { return AvraBodyAnswer.Nothing }
+        let body? = self.answerer(e) else { return AvraBodyAnswer.Nothing }
         let made = self.typed.type_at(body)
         if made.head() == FN { return if made.args().last()!.is_param() { AvraBodyAnswer.Unknown } else { AvraBodyAnswer.Of(made.args().last()!) } }
         if made.head() == TASK { return AvraBodyAnswer.Of(made.args()[0]) }

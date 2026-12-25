@@ -115,6 +115,39 @@ spec "rounds — a program walked a file a round" {
     }
 }
 
+/// A program two files of which mark fns with a mark a third gathers in the closure, its entry last.
+const GATHERING: List<string> = [
+    "src/marks.av",
+    "export type Named = { name: string }\n\nexport fn step(_f: Named) {}\n\nexport type Stepping = { name: string, run: fn(int) -> int }\n\n@step\nfn one(n: int) -> int { n + 1 }\n\nexport collect steps: List<Stepping> = @step in closure as Stepping { name: it.name, run: it } by it.name\n",
+    "src/more.av",
+    "use marks.{step}\n\n@step\nfn two(n: int) -> int { n * 2 }\n\n@step\nfn three(n: int) -> int { n + 3 }\n\nfn four(n: int) -> int { n }\n",
+    "src/main.av",
+    "use marks.{steps}\n\nlet _ = steps.length\n",
+]
+
+/// How many definitions the program `GATHERING` is said to gather before its collect is lowered, and how many of them that
+/// collect asks once it is.
+fn gathered_shown() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let entry = listed_from(GATHERING).last()!
+    let site_of = (s: AvraSymbol) -> P.closure_site(parts_at(entry), s, null)
+    let gather = P.entry_calls(entry).piece.asks.filter_map(site_of).find(it.gathers)!
+    let linking = P.gathered_for(entry, gather.definer)!
+    let gathered = P
+        .sites_gathered(parts_at(entry), [gather], linking)
+        .map((s) -> definer_id(s.definer).of.spelled())
+    let asked = P
+        .piece_calls(gather.definer, gather.instance, linking)
+        .asks
+        .filter_map(site_of)
+        .map((s) -> definer_id(s.definer).of.spelled())
+    "${gathered.length}, asked ${[a for a in asked if gathered.contains(a)].length} of ${asked.length}"
+}
+
+spec "rounds — what a collect gathers in the closure" {
+    then "is known before it is lowered: each definition it asks" { same(gathered_shown(), "3, asked 3 of 3") }
+}
+
 /// A program of `n` files under one fn that calls each: how many rounds, sites and pieces are asked again once the first
 /// file's fn calls one more of them.
 fn round_asked(n: int) -> string {

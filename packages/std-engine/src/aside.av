@@ -1,0 +1,162 @@
+//! WHAT IS SET ASIDE, AND WHO RESTS ON IT. One owed under a question that will itself run again waits, for that run says whether
+//! it is asked still. What rests on it may not be trusted meanwhile. Nothing is noted up its readers, which may be the whole
+//! graph: whoever is asked looks down its own reads, past none that has its turn before every one set aside, and what it finds,
+//! "none" as well as "one", is known of all it looked at till another is set aside, one is taken back or a question is learned.
+
+/// The places set aside now, and what was found of others since that last changed: which rest on one, and which on none.
+export type EngineAsideBelow = {
+    now: EnginePlaces = EnginePlaces {},
+    over: EnginePlaces = EnginePlaces {},
+    clear: Cell<Map<int, bool>> = Cell.new({}),
+}
+
+impl EngineAsideBelow {
+    /// Nothing known of what rests on one set aside.
+    fn unknown() {
+        self.over.empty()
+        if !self.clear.get().is_empty() { self.clear.set({}) }
+    }
+
+    /// `place` set aside, or no longer so.
+    fn moved(place: int, aside: bool) {
+        if aside { let _ = self.now.put(place) } else { self.now.drop(place) }
+        self.unknown()
+    }
+
+    /// None set aside.
+    fn emptied() {
+        self.now.empty()
+        self.unknown()
+    }
+}
+
+impl EngineGraph {
+    /// The owed `place` left till what `under` asks is known.
+    fn set_aside(place: int, under: int) {
+        let owed = self.owed
+        owed.set_aside.set(owed.set_aside.get() + 1)
+        if !self.looked(1) { return }
+        let there = owed.aside.get().get(under)
+        if there == null { owed.aside.put(under, Cell.new([])) }
+        owed.aside_count.set(owed.aside_count.get() + 1)
+        owed.aside.get().get(under)!.push(EngineAside { place: place, turn: self.turn_of(place) })
+        owed.below.moved(place, true)
+        if self.turn_of(place) < owed.least_aside.get() { owed.least_aside.set(self.turn_of(place)) }
+    }
+
+    /// Each place set aside has its turn again, and waits for no other.
+    fn none_aside() { for under in self.owed.aside.get().keys() { self.owed_again(self.owed.aside_taken(under).map(it.place)) } }
+
+    /// Whether `place` may rest on one set aside: too much to look under, it may.
+    fn over_aside(place: int) -> bool {
+        let below = self.owed.below
+        if self.owed.least_aside.get() > self.turn_of(place) || below.clear.get().has(place) { return false }
+        if below.over.has(place) { return true }
+        let under = self.under_aside(place)
+        if !under.whole || under.owed.any((p) -> below.now.has(p)) {
+            let _ = below.over.put(place)
+            return true
+        }
+        // one set aside, asked of itself, says nothing for what reads it
+        for p in under.seen { if !below.now.has(p) { below.clear.put(p, true) } }
+        false
+    }
+
+    /// What is owed that `place` rests on, of a turn no earlier than any set aside; looked for as far as one place asked may.
+    fn under_aside(place: int) -> EngineUnder {
+        let owed = self.owed
+        self.owed_under(place, owed.least_aside.get(), owed.below.clear.get(), self.below_most())
+    }
+
+    /// How many reads are looked at under the place asked now: its share, and no fewer than for any other search.
+    fn below_most() -> int { [self.owed.own.most.get(), READS_MOST].max()! }
+
+    /// What is being worked out that `place` rests on, one of it. Looked for down from `place` and up from each of those, the side
+    /// that has cost less by turns, until they meet or one side has no more: a place read by all the program is no dearer than
+    /// what asks. Where it was the lower that ended, that is all `place` rests on from the least of them on.
+    fn under_open(place: int) -> EngineUnder {
+        let owed = self.owed
+        let turn = self.turn_of(place)
+        let least = owed.least_open.get().last() ?? MOST_TURN
+        if least > turn { return EngineUnder { owed: [], seen: [], whole: true } }
+        let begun = owed
+            .open
+            .get()
+            .filter((o) -> o >= 0 && o != place && self.answered(o) && self.turn_of(o) <= turn)
+        let above = side_of(begun)
+        let below = side_of([place])
+        // one on a cycle is not left to its reads
+        let most = if self.said_by_reads(place) { self.below_most() } else { MOST_TURN }
+        while above.goes_on() && below.goes_on() {
+            let down = below.next()
+            let up = above.next()
+            let downward = below.spent.get() + self.read_count(down) + 1
+            let upward = above.spent.get() + self.readers_laid(up) + 1
+            if owed.own.looks.get() > most { return EngineUnder { owed: [], seen: [], whole: false } }
+            let met = if downward <= upward { self.gone_down(down, below, above, least) } else { self.gone_up(up, above, below, turn) }
+            if owed.given_up.get() { return EngineUnder { owed: [], seen: [], whole: false } }
+            if met != null { return EngineUnder { owed: [met!], seen: [], whole: true } }
+        }
+        EngineUnder { owed: [], seen: if below.goes_on() { [] } else { below.met.get().keys() }, whole: true }
+    }
+
+    /// `below` gone on by what `place` read of a turn no earlier than `least`; the first of it that `above` met.
+    fn gone_down(place: int, below: EngineSide, above: EngineSide, least: int) -> int? {
+        let count = self.read_count(place)
+        below.gone(count + 1)
+        if !self.looked(count + 1) { return null }
+        for i in 0..count {
+            let r = self.read_at(place, i)
+            if above.met.get().has(r) { return r }
+            if self.turn_of(r) >= least && !self.owed.trusted.has(r) { below.met_one(r) }
+        }
+        null
+    }
+
+    /// `above` gone on by what reads `place` and has its turn no later than `turn`; the first of it that `below` met.
+    fn gone_up(place: int, above: EngineSide, below: EngineSide, turn: int) -> int? {
+        let readers = self.readers_of(place)
+        above.gone(readers.length + 1)
+        if !self.looked(readers.length + 1) { return null }
+        for r in readers {
+            if below.met.get().has(r) { return r }
+            if self.turn_of(r) <= turn { above.met_one(r) }
+        }
+        null
+    }
+
+    /// How many read `place` as the graph was laid, no list made. Those who came to since are not among them: each was looked at
+    /// as it was learned.
+    fn readers_laid(place: int) -> int {
+        if place >= self.laid_count() { return 0 }
+        self.laid!.reader_starts.at(place + 1) - self.laid!.reader_starts.at(place)
+    }
+}
+
+/// One side of a search between two: what it met, in order, how far it looked at that, and what this cost.
+type EngineSide = { met: Cell<Map<int, bool>>, open: Cell<List<int>>, at: Cell<int> = Cell.new(0), spent: Cell<int> = Cell.new(0) }
+
+/// A side that begins at `places`.
+fn side_of(places: List<int>) -> EngineSide {
+    let side = EngineSide { met: Cell.new({}), open: Cell.new([]) }
+    for p in places { side.met_one(p) }
+    side
+}
+
+impl EngineSide {
+    fn goes_on() -> bool { self.at.get() < self.open.get().length }
+
+    fn next() -> int { self.open.get()[self.at.get()] }
+
+    /// The next looked at, for `cost`.
+    fn gone(cost: int) {
+        self.at.set(self.at.get() + 1)
+        self.spent.set(self.spent.get() + cost)
+    }
+
+    fn met_one(place: int) {
+        if self.met.get().has(place) { return }
+        self.met.put(place, true)
+        self.open.push(place)
+    }
+}

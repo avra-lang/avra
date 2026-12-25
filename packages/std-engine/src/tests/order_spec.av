@@ -6,7 +6,6 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, EngineRead}
 use @std.engine.graph.{EngineGraph}
 use @std.engine.hash.{hash_of_words}
-use @std.engine.order.{EngineAside, EnginePending}
 use @std.engine.ran.{code_print}
 use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.test.{same}
@@ -420,20 +419,6 @@ spec "a question asked whether it stands" {
     then "is owed still to what rests on it" { same(asked_whether_each_stands(), "11, 12, stood: ") }
 }
 
-/// What waits for 1 where two wait for one another, by way of any.
-fn waits_in_a_ring() -> string {
-    let owed = EnginePending {}
-    owed.aside.put(1, Cell.new([EngineAside { place: 2, turn: 1 }]))
-    owed
-        .aside
-        .put(2, Cell.new([EngineAside { place: 1, turn: 1 }, EngineAside { place: 3, turn: 1 }]))
-    owed.with_aside(1).map("${it}").join(" ")
-}
-
-spec "what waits for what waits" {
-    then "is told once each, a ring of them too" { same(waits_in_a_ring(), "1 2 3") }
-}
-
 /// A graph of as many places as `reads`, each reading those named there, in that order.
 fn graph_reading(reads: List<List<int>>) -> EngineGraph {
     let graph = EngineGraph {}
@@ -442,7 +427,7 @@ fn graph_reading(reads: List<List<int>>) -> EngineGraph {
     graph
 }
 
-/// The place `i` of `graph`, reading `reads`, its turn ten after the one's before.
+/// The place `i` of `graph`, reading `reads`, its turn ten after the one's before; none trusted.
 fn placed_reading(graph: EngineGraph, i: int, reads: List<int>) {
     graph
         .answer_learned(
@@ -451,45 +436,108 @@ fn placed_reading(graph: EngineGraph, i: int, reads: List<int>) {
             [EngineRead { question: hash_of_words(r, 0), saw: hash_of_words(r, 1) } for r in reads],
         )
     graph.turns.put(i, (i + 1) * 10)
+    graph.owed.trusted.empty()
 }
 
-/// Up to which turn 3, which reads 0, is noted to rest on one set aside: 0 waits for 1, 1 for 2, and 2 is put later than 3.
-fn noted_over_one_put_later() -> int {
+/// `places` of `graph` owed, and each set aside under the one beside it.
+fn aside_under(graph: EngineGraph, places: List<List<int>>) {
+    for p in places {
+        graph.owed.put(p[0], graph.turn_of(p[0]))
+        graph.set_aside(p[0], p[1])
+    }
+}
+
+/// Whether 3, which reads 0, may rest on one set aside: 0 waits for 1, 1 for 2, and 2 is put later than 3.
+fn over_one_put_later() -> bool {
     let graph = graph_reading([[], [], [], [0]])
-    for i in 1..3 { graph.owed.aside.put(i, Cell.new([EngineAside { place: i - 1, turn: i * 10 }])) }
+    aside_under(graph, [[0, 1], [1, 2]])
     graph.owed.put(2, 30)
     graph.turns.put(2, 50)
     let _ = graph.next_owed(60)
-    graph.owed.over_aside.get().get(3) ?? 0
+    graph.over_aside(3)
 }
 
 spec "what waits for one that waits for one put later" {
-    then "waits as long, and what rests on it is trusted no sooner" { same("${noted_over_one_put_later()}", "50") }
+    then "waits as long, and what rests on it is trusted no sooner" { same("${over_one_put_later()}", "true") }
 }
 
-/// Whether 3 is noted to rest on 0 set aside, where it came to read 1, which reads 0, after 1 was noted so, and an input was
-/// edited since.
-fn noted_over_an_edit() -> bool {
+/// Whether 3 may rest on one set aside, 2 being so all the while: before any it reads is, once it came to read 1, which reads
+/// 0, as 0 is set aside, as it is so no longer, and as it is again.
+fn over_as_that_changes() -> string {
     let graph = graph_reading([[], [0], [], [], []])
-    for i in [0, 2] {
-        graph.owed.put(i, (i + 1) * 10)
-        graph.set_aside(i, 4)
-    }
-    graph.answered_for(0)
+    graph.owed.in_order.set(true)
+    aside_under(graph, [[2, 4], [0, 5]])
+    let before = graph.over_aside(3)
     placed_reading(graph, 3, [1])
-    graph.inputs_owed([hash_of_words(0, 0)])
-    graph.set_aside(0, 4)
-    graph.owed.over_aside.get().has(3)
+    let learned = graph.over_aside(3)
+    let _ = graph.owed.aside_taken(5)
+    let taken = graph.over_aside(3)
+    aside_under(graph, [[0, 5]])
+    "${before}, ${learned}, ${taken}, ${graph.over_aside(3)}"
 }
 
-spec "what came to rest on a place noted before an edit" {
-    then "is noted when that place rests on one set aside after it" { same("${noted_over_an_edit()}", "true") }
+spec "whether a place rests on one set aside" {
+    then "is found anew as it is learned again, and as one is set aside or taken back" { same(over_as_that_changes(), "false, true, false, true") }
+}
+
+/// How many looks it takes to set 1 aside, and to find that the last of a chain of three beside it rests on none and the first
+/// over it on one, where `count` places read 1.
+fn looks_with_readers(count: int) -> int {
+    let graph = graph_reading([[], [], [0], [2], [3], [1]].concat([[1] for _i in 0..count]))
+    graph.owed.looks.set(0)
+    graph.owed.put(1, 20)
+    graph.set_aside(1, 5 + count)
+    let found = "${graph.over_aside(4)}, ${graph.over_aside(5)}"
+    if found == "false, true" { graph.owed.looks.get() } else { -1 }
+}
+
+/// What `low` and one of `count` that read input 1 are found to rest on while that input is worked out, in a graph laid by the
+/// process before; and how many looks this takes.
+fn looks_while_open(count: int) -> string {
+    let holds = Cell.new([0, 0])
+    let store = memory_store()
+    let asked = definitions(holds)
+        .filter((d) -> d.query == "input")
+        .concat(
+            [
+                defined("side", (e, n) -> told(e, "input", 1) + n),
+                defined("low", (e, _n) -> told(e, "input", 0)),
+                defined("all", (e, _n) -> [told(e, "side", n) for n in 0..count].sum() + told(e, "low", 0)),
+            ],
+        )
+    let before = Engine.opened(store, asked)
+    before.by_the_order()
+    let _ = told(before, "all", 0)
+    before.kept_frontier("w")
+    let e = Engine.opened(store, asked)
+    e.by_the_order()
+    e.resumed("w")
+    let graph = e.graph.get()
+    graph.opened(graph.place_of(asking("input", 1).key)!)
+    graph.owed.looks.set(0)
+    let rests = [graph.under_open(graph.place_of(asking(q, 0).key)!) for q in ["low", "side"]]
+    "${rests.map("${it.whole} ${it.owed.length}").join(", ")}, ${graph.owed.looks.get()} looks"
+}
+
+/// How many looks it takes to ask of each of `count` places if it rests on the one set aside, each over the same chain of 100.
+fn looks_over_one_chain(count: int) -> int {
+    let chain = [if i < 2 { [0 for _n in 0..0] } else { [i - 1] } for i in 0..100]
+    let graph = graph_reading(chain.concat([[99] for _i in 0..count]))
+    graph.owed.looks.set(0)
+    graph.owed.put(0, 10)
+    graph.set_aside(0, 99 + count)
+    if (100..100 + count).any((p) -> graph.over_aside(p)) { -1 } else { graph.owed.looks.get() }
+}
+
+spec "one set aside" {
+    then "costs what is asked meanwhile, not all that rests on it" { same("${looks_with_readers(10)}, ${looks_with_readers(5000)}", "10, 10") }
+    then "or being worked out costs no more where more rest on it" { same("${looks_while_open(10)}; ${looks_while_open(5000)}", "true 0, true 1, 9 looks; true 0, true 1, 9 looks") }
+    then "is looked for under a place once, whoever reads that" { same("${looks_over_one_chain(1)}, ${looks_over_one_chain(50)}", "200, 298") }
 }
 
 /// Whether 2 is trusted still, which reads 1, which reads 0, and 0 stands no more; 1 was not asked for itself.
 fn trusted_over_a_fallen() -> bool {
     let graph = graph_reading([[], [0], [1]])
-    graph.owed.trusted.empty()
     let _ = graph.owed.trusted.put(2)
     graph.fallen_as_learned(0)
     graph.owed.trusted.has(2)
@@ -497,4 +545,17 @@ fn trusted_over_a_fallen() -> bool {
 
 spec "what was trusted over a question that stands no more" {
     then "is trusted no longer, though what it read was asked by none but it" { same("${trusted_over_a_fallen()}", "false") }
+}
+
+/// What 3, which read 0 and then 2, is to have asked before 2 is asked for the owed 1, which 2 reads: before 2 is brought right
+/// after 1, and 1 before all, and then.
+fn asked_before_one_brought_first() -> string {
+    let graph = graph_reading([[], [], [1], [0, 2]])
+    let before = graph.unsure_before(3, 2, 1)
+    let turn = graph.brought_first(2, 5, Cell.new(100))
+    "${before ?? -1}; turn ${turn}, ${graph.unsure_before(3, 2, 1) ?? -1}"
+}
+
+spec "one brought right after what it read" {
+    then "is asked by what reads it no sooner than what that read before it" { same(asked_before_one_brought_first(), "-1; turn 2, 0") }
 }

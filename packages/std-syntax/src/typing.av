@@ -188,8 +188,8 @@ export type SyntaxSpelling = { spells: SyntaxSpells, hops: Map<string, List<List
 type SyntaxWriting = { place: List<SyntaxPath>, when: List<SyntaxPath> }
 
 /// How an operator tests presence: it holds where a place compared with the absence is present, or absent; or it
-/// holds only where each operand does, or fails only where each does.
-enum SyntaxPresence { Present, Absent, Both, Either }
+/// holds only where each operand does, or fails only where each does; or it holds where its one operand fails.
+enum SyntaxPresence { Present, Absent, Both, Either, Turned }
 
 /// A tree typed: the terms, each node's term, the seat each value fills, and where a constraint could not hold.
 export type SyntaxTyped = {
@@ -305,10 +305,11 @@ impl SyntaxKinds {
         }
     }
 
-    /// Each operator of `rules`' folds that tests presence, keyed as its typing is, and how it tests.
+    /// Each operator of `rules` that tests presence, or joins or turns what tests do, keyed as its typing is, and how.
     fn presence_tests(rules: List<rule>) -> Map<SyntaxOperatorKey, SyntaxPresence> {
         mut out: Map<SyntaxOperatorKey, SyntaxPresence> = {}
         for r in rules {
+            for op in r.turns { out.set(self.operator_keyed(r, [op]), .Turned) }
             for t in r.shape.tiers() {
                 let key = (op: string) -> self.operator_keyed(r, [op])
                 for op in t.present { out.set(key(op), .Present) }
@@ -580,158 +581,6 @@ impl SyntaxTree {
         let n? = near else { return [] }
         if p.beside < 0 { n.before_of(e) } else { n.after_of(e) }
             .filter((x) -> self.rule_of(x) == self.rule_of(e))
-    }
-
-    /// The reads each test finds present where they stand, with the first node of the region it holds over: in the part its
-    /// test reaches holding them so, and — where the other part leaves — in what follows the test in its scope; in an
-    /// operation's right operand, as its left holds them where the operation reads it; never past a write of what was tested.
-    fn found_present(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
-        SyntaxFound,
-    > {
-        if typing.tests.is_empty() { return [] }
-        mut defs: Map<int, int> = {}
-        for r in found { if r.definition >= 0 && !r.implicit { defs.set(r.reference.at, r.definition) } }
-        let scopes = self.enclosing(scoping.rules.scope)
-        [SyntaxFound { from: g.region.first() ?? n, reads: reads } for n in 0..self.count() for g in self.guards_at(n, typing, scopes, defs) for reads in [self.read_in(g, typing, defs)] if !reads.is_empty()]
-    }
-
-    /// Each test node `n` holds over a region: a test its rule narrows by, or its left operand where it is an
-    /// operation that reads its right only where the left holds, or only where it fails.
-    fn guards_at(n: int, typing: SyntaxTyping, scopes: List<int>, defs: Map<int, int>) -> List<
-        SyntaxHeld,
-    > {
-        let w = self.narrowing_at(typing, n)
-        if w != null {
-            return [SyntaxHeld { test: test, region: self.region(n, w!, test.present, typing, scopes) } for p in w!.test for t in self.along(n, p) for test in self.tested(t, typing, defs)]
-        }
-        let key? = self.operator_key(n) else { return [] }
-        let role? = typing.tests.get(key) else { return [] }
-        let ops = self.nodes_in(n)
-        let holds? = match role { .Both -> true, .Either -> false, .Present or .Absent -> null } else {
-            return []
-        }
-        if ops.length != 2 { return [] }
-        [SyntaxHeld { test: t, region: self.subtree(ops[1]) } for t in self.tested(ops[0], typing, defs) if t.present == holds]
-    }
-
-    /// The nodes a test at `n`, narrowing by `w`, holds over where it holds as `present` says: the part it reaches so,
-    /// and what follows `n` in its scope where the other part leaves.
-    fn region(n: int, w: SyntaxNarrowing, present: bool, typing: SyntaxTyping, scopes: List<int>) -> List<
-        int,
-    > {
-        let held = [c for p in if present { w.yes } else { w.no } for c in self.along(n, p)]
-        let other = [c for p in if present { w.no } else { w.yes } for c in self.along(n, p)]
-        let follows = !other.is_empty() && other.all((o) -> self.leaves(typing.leaving, o))
-        [e for h in held for e in self.subtree(h)]
-            .concat([e for e in n + 1..self.rest_of(n, scopes) if follows])
-    }
-
-    /// Node `h` and every node it holds.
-    fn subtree(h: int) -> List<int> { [e for e in h - self.size(h) + 1..h + 1] }
-
-    /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads and those a longer path
-    /// goes on from — before any write there of it or of what holds it, and never the one a test compares with the absence.
-    fn read_in(g: SyntaxHeld, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
-        let named = g.test.place.parts.is_empty()
-        let reads = g
-            .region
-            .filter(
-                (e) -> if named { defs.get(e) == g.test.place.definition } else { !self.passes_place(e, typing) && self.place_of(e, typing, defs) == g.test.place },
-            )
-        let asked = reads
-            .filter(
-                (e) -> (named || !reads.any((o) -> o - self.size(o) < e && e < o)) &&
-                    !self.tested_there(e, typing),
-            )
-        let further = self.reads_within(g.region, g.test.place, typing, defs)
-        self.before_writes(asked.concat(further), g.region, g.test.place, typing, defs)
-    }
-
-    /// Whether the operation at `n` holds only where each of its operands does — a conjunction, as its tier declares.
-    fn conjoins(n: int, typing: SyntaxTyping) -> bool {
-        let key? = self.operator_key(n) else { return false }
-        let role? = typing.tests.get(key) else { return false }
-        match role { .Both -> true, .Present or .Absent or .Either -> false }
-    }
-
-    /// Whether the read at `e` is what a presence test compares with the absence, through nodes each its one operand: a
-    /// test asks the place itself, whatever an earlier one found.
-    fn tested_there(e: int, typing: SyntaxTyping) -> bool {
-        let p? = self.around(e) else { return false }
-        let ops = self.nodes_in(p)
-        let key = self.operator_key(p)
-        let role = if key == null { null } else { typing.tests.get(key!) }
-        if role != null {
-            return (role! is .Present || role! is .Absent) &&
-                ops.length == 2 &&
-                ops.any((o) -> self.absence_through(o, typing))
-        }
-        (self.significant(p).length == 1 || self.place_held(p, typing) == e) &&
-            self.tested_there(p, typing)
-    }
-
-    /// Where the scope that holds what follows `n` ends: the nearest scope around it holding more than what holds `n`;
-    /// none past `n` where none does.
-    fn rest_of(n: int, scopes: List<int>) -> int {
-        mut s = scopes[n]
-        while s >= 0 && (n + 1..s).all((e) -> e - self.size(e) < n) { s = scopes[s] }
-        if s < 0 { n + 1 } else { s }
-    }
-
-    /// What node `n`'s rule says a test it holds narrows; none where it says nothing.
-    fn narrowing_at(typing: SyntaxTyping, n: int) -> SyntaxNarrowing? {
-        let r? = self.rule_of(n) else { return null }
-        let said? = typing.narrowing.get(r) else { return null }
-        said
-    }
-
-    /// The places test node `t` compares with the absence, and whether each holds where present: through a node that
-    /// is its one operand, to an operation of a presence test — an operation that holds only where each operand does
-    /// holding each one's present places, one that fails only where each does each one's absent places.
-    fn tested(t: int, typing: SyntaxTyping, defs: Map<int, int>) -> List<SyntaxTest> {
-        let key? = self.operator_key(t) else { return [] }
-        let ops = self.nodes_in(t)
-        let role? = typing.tests.get(key) else {
-            return if ops.length == 1 { self.tested(ops[0], typing, defs) } else { [] }
-        }
-        if ops.length != 2 { return [] }
-        match role {
-            .Both -> [x for o in ops for x in self.tested(o, typing, defs) if x.present],
-            .Either -> [x for o in ops for x in self.tested(o, typing, defs) if !x.present],
-            .Present -> self.compared(ops, true, typing, defs),
-            .Absent -> self.compared(ops, false, typing, defs),
-        }
-    }
-
-    /// The place one of `ops` reads, where the other is the absence, holding where present as `present` says.
-    fn compared(ops: List<int>, present: bool, typing: SyntaxTyping, defs: Map<int, int>) -> List<
-        SyntaxTest,
-    > {
-        let i? = [0, 1].find((k) -> self.absence_through(ops[1 - k], typing)) else { return [] }
-        let place? = self.place_of(ops[i], typing, defs) else { return [] }
-        [SyntaxTest { place: place, present: present }]
-    }
-
-    /// The definition entry `o` reads, through entries each the one thing standing in the last; none where it is no
-    /// reference.
-    fn named_through(o: int, defs: Map<int, int>) -> int? {
-        let d = defs.get(o)
-        if d != null || is_token(self.kind(o)) { return d }
-        let held = self.significant(o)
-        if held.length == 1 { self.named_through(held[0], defs) } else { null }
-    }
-
-    /// What `o` holds that is no trivia: its nodes and its other tokens.
-    fn significant(o: int) -> List<int> {
-        self.children(o).filter((c) -> !is_trivia(self.kind(c)))
-    }
-
-    /// Whether `o` is the language's absence, through nodes each its one operand.
-    fn absence_through(o: int, typing: SyntaxTyping) -> bool {
-        let r? = self.rule_of(o) else { return false }
-        if (typing.absence.get(r) ?? []).any((p) -> self.reaches(o, p)) { return true }
-        let ops = self.nodes_in(o)
-        ops.length == 1 && self.absence_through(ops[0], typing)
     }
 
     /// This tree typed by `typing`, each reference read as its definition by `scoping`.
@@ -1074,25 +923,6 @@ type SyntaxUnsure = { seat: int, values: List<int>, borrowed: bool }
 /// What node `e` waits on: `have` to meet `want` once it is known.
 fn waiting(e: int, have: int, want: int) -> SyntaxLater { SyntaxLater { at: e, have: have, want: want } }
 
-/// A test of presence: the place it compares with the absence, and whether it holds where present.
-type SyntaxTest = { place: SyntaxValuePlace, present: bool }
-
-/// A place a value stands in: the definition its name reads, then each part read after it, as written.
-type SyntaxValuePlace = { definition: int, parts: List<string> }
-
-impl SyntaxValuePlace {
-    /// Whether it is `other` or holds it: one definition, its parts the first of `other`'s.
-    fn holds(other: SyntaxValuePlace) -> bool {
-        self.definition == other.definition && other.parts.take(self.parts.length) == self.parts
-    }
-}
-
-/// The reads a test finds present, and the first node of the region it holds over.
-export type SyntaxFound = { from: int, reads: List<int> }
-
-/// A test found to hold over a region: what it tests, and the nodes it holds over.
-type SyntaxHeld = { test: SyntaxTest, region: List<int> }
-
 impl SyntaxSolving {
     /// The node a parse's recovery built around its failure at entry `e` — the nearest rule's node holding it — made the
     /// type of a refused value: what recovery guessed is no writer's, so nothing that meets it is said; the parse said it.
@@ -1188,7 +1018,7 @@ impl SyntaxSolving {
                         self.judging = c.judged
                         self
                             .filled(
-                                if c.mark == SyntaxMark.Reads { e } else { at ?? e },
+                                if c.mark == SyntaxMark.Reads && !(c.right is .Applied) { e } else { at ?? e },
                                 if calls { self.taught(e, self.converting(at!, l), r) } else { l },
                                 self.taught_beside(e, c, r),
                                 c.mark == SyntaxMark.Reads,
@@ -1233,12 +1063,6 @@ impl SyntaxSolving {
 
     /// Whether `s` is an absence and nothing more: a nullable whose value is still to be learned — what `null` is.
     fn is_absence(s: int) -> bool { self.terms.head(s) == NULLABLE && self.terms.head(self.terms.arguments(s)[0]) == null }
-
-    /// The term `t` as written: what its definition declares where a test found it present, else itself.
-    fn as_declared(t: int) -> int {
-        let at = self.terms.root(t)
-        [d for k, d in self.declared if self.terms.root(k) == at].first() ?? t
-    }
 
     /// What `have` is where it is read as `want`: a named type as what it stands over, unless `want` is that name. A
     /// nullable is what it holds only where `asked`: a pattern asks whether its value is there, and a read of one that may be
@@ -2167,7 +1991,7 @@ impl SyntaxSolving {
                 continue
             }
             if !self.forcing { return }
-            let able = [i for i, p in waiting if self.forceable(p)]
+            let able = self.told_first(waiting, [i for i, p in waiting if self.forceable(p)])
             let valued = [i for i in able if self.value_known(waiting[i].at, waiting[i].constraint)]
             if valued.is_empty() && (self.read_seated() || self.narrowed_by((_n) -> true)) { continue }
             let patient = [i for i in able if !self.awaits_arm(waiting[i].at, waiting[i].constraint)]
@@ -2359,10 +2183,11 @@ impl SyntaxSolving {
     }
 
     /// What the type function `function` gives of the type slot `s` at `e`: the first row whose shape agrees with it, or
-    /// with the shape a named type stands for — made one with it, its other side read over the same variables; where
-    /// none does, open — and said where the facts know the type whole, or where it is a nullable no row takes, whose
-    /// shape is the terms' own. A value not yet known that several rows would take is chosen by none: a row is picked
-    /// by the value, never the value by the rows' order.
+    /// with the shape a named type stands for — made one with it, its other side read over the same variables; a value a
+    /// test found present is taken as it was written, where none takes it as found. Where none does, open — and said where
+    /// the facts know the type whole, or where it is a nullable no row takes, whose shape is the terms' own. A value not
+    /// yet known that several rows would take is chosen by none: a row is picked by the value, never the value by the
+    /// rows' order.
     mut fn applied(e: int, function: string, s: int) -> int {
         let rows = self.terms.facts.functions(function)
         if self.terms.head(s) == null && rows.length > 1 { return self.terms.open() }
@@ -2375,6 +2200,8 @@ impl SyntaxSolving {
                 return self.terms.instance(row.to.term(), vars)
             }
         }
+        let written = self.as_declared(s)
+        if written != s { return self.applied(e, function, written) }
         let head = self.terms.head(s)
         if self.saying &&
             head != null &&

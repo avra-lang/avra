@@ -1,14 +1,13 @@
-//! UNIONS' LOWERING: a member seated in a union box behind its type's tag, what one union holds, error-union widening
-//! and pattern matching, and the voice of a failure that does not fit the error union it is carried into.
+//! UNIONS' LOWERING: a member seated in a union box behind its type's tag, what one union holds, what a
+//! failure is where a body hands it on, and pattern matching.
 use @std.engine.hash.{hash}
 use @std.ir.{Ins, Layout, Operation, Reg}
 use @std.syntax.{SyntaxType, UNION}
-use layouts.{avra_layout, union_holds, union_members}
+use layouts.{avra_layout, union_members}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use nullables.{AvraLowering as NullablesLowering}
 use lowers.{AvraLowering, AvraScrutinee, unread_member}
-use items.{AvraVoice, avra_shown}
-use features.unions.voices.{UNION_UNJOINED}
+use items.{avra_shown}
 
 /// Whether a value of layout `l` is a union box: a member behind its type's tag.
 export fn union_box(l: Layout) -> bool {
@@ -25,11 +24,6 @@ fn placed_term(t: SyntaxType) -> string {
 /// The tag a union box holds for a member of type `t`: its declared identity's fingerprint, so two declarations of one
 /// name in different homes take different tags.
 export fn union_tag(t: SyntaxType) -> int { hash(placed_term(t).bytes()).low }
-
-/// A failure carried into a `Result` whose error union does not hold it.
-export fn unjoined(from: SyntaxType, into: SyntaxType) -> AvraVoice {
-    UNION_UNJOINED.said({"from": avra_shown(from), "into": avra_shown(into)})
-}
 
 export impl AvraLowering {
     /// What a value of the type `t` is read as where it is present.
@@ -103,41 +97,61 @@ export impl AvraLowering {
         self.boxed_record(e, l, [tag, v])
     }
 
-    /// The failure the `Result` `v` of type `t` carries, as the answer `answering`, laid out
-    /// `answer`: `v` itself where the two lay out alike and their failures agree, else its error made again as the
-    /// answer's own `Err` — narrowed out of a union box, or widened into one behind its member's tag.
+    /// The failure the `Result` `v` of the type `t` carries, as the answer `answering`, laid out `answer`: `v` itself where it
+    /// stands as one, else its error made again as the answer's own `Err`. What reaches here the answer's failure holds: the
+    /// laws of a `?` and of a `catch` refuse any other.
     fn union_failure_as(e: int, v: Reg, t: SyntaxType, answering: SyntaxType, answer: Layout) -> Reg? {
         let from? = t.args().get(1) else { return self.unlaid_at(e, t) }
         let into? = answering.args().get(1) else { return self.unlaid_at(e, answering) }
-        let agrees = union_holds(into, from)
-        let same_result = self.held_layout(v).same(answer)
-        let both_union = from.head() == UNION && into.head() == UNION
-        if same_result && (from == into || both_union && agrees) { return v }
-        if !agrees { return self.refuse(e, unjoined(from, into)) }
-        let from_laid? = avra_layout(from, self.laying) else { return self.unlaid_at(e, from) }
-        let error? = self.result_value(e, v, from_laid) else { return null }
-        // `agrees` proved every member of `from` is `into`, so no other member can stand behind the union box here.
-        if from.head() == UNION && into.head() != UNION {
-            let into_laid? = avra_layout(into, self.laying) else { return self.unlaid_at(e, into) }
-            let member? = self.gathered(e, error, 1, into_laid) else { return null }
-            return self.variant_of(e, answering, "Err", [AvraValue { at: e, reg: member, own: into }])
-        }
-        self.variant_of(e, answering, "Err", [AvraValue { at: e, reg: error, own: from }])
+        let held = self.failures_held(from, into)
+        if self.held_layout(v).same(answer) && self.stands_as(from, into, held) { return v }
+        let laid? = avra_layout(from, self.laying) else { return self.unlaid_at(e, from) }
+        let error? = self.result_value(e, v, laid) else { return null }
+        let made? = self.failure_seated(e, error, from, into) else { return null }
+        self.variant_of(e, answering, "Err", [AvraValue { at: e, reg: made, own: into }])
     }
 
-    /// The failure the `Result` `v` of type `t` carries that a `catch`'s arms left, as the answer `answering`, laid out
-    /// `answer`: typing held that the answer's failure holds what the arms left, so a union is narrowed to it — one
-    /// member as the plain error it is, behind no tag; any other carried as `union_failure_as` carries it.
-    fn union_left_as(e: int, v: Reg, t: SyntaxType, answering: SyntaxType, answer: Layout) -> Reg? {
-        let from? = t.args().get(1) else { return self.unlaid_at(e, t) }
-        let into? = answering.args().get(1) else { return self.unlaid_at(e, answering) }
-        if from.head() != UNION || union_holds(into, from) || !union_members(into).any((m) -> union_holds(from, m)) { return self.union_failure_as(e, v, t, answering, answer) }
-        let from_laid? = avra_layout(from, self.laying) else { return self.unlaid_at(e, from) }
-        let error? = self.result_value(e, v, from_laid) else { return null }
-        if into.head() == UNION { return self.variant_of(e, answering, "Err", [AvraValue { at: e, reg: error, own: into }]) }
-        let into_laid? = avra_layout(into, self.laying) else { return self.unlaid_at(e, into) }
-        let member? = self.gathered(e, error, 1, into_laid) else { return null }
-        self.variant_of(e, answering, "Err", [AvraValue { at: e, reg: member, own: into }])
+    /// The members of the failure `from`, itself where it is no union, that the failure `into` holds.
+    fn failures_held(from: SyntaxType, into: SyntaxType) -> List<SyntaxType> {
+        let all = self.laying.members_through(into)
+        union_members(self.shape_seen(from)).filter(
+            (m) -> self.laying.members_through(m).all((one) -> all.contains(one)),
+        )
+    }
+
+    /// Whether a value of `from`, one of its members `held`, is one of `into` as it stands: the two are one type, or each a
+    /// union, whose box tells the member by the tag both read.
+    fn stands_as(from: SyntaxType, into: SyntaxType, held: List<SyntaxType>) -> bool {
+        let own = self.shape_seen(from)
+        let seat = self.shape_seen(into)
+        if from == into || own == seat { return true }
+        let members = union_members(seat)
+        own.head() == UNION && seat.head() == UNION && held.all((m) -> members.contains(m))
+    }
+
+    /// `v`, a failure of the type `from`, as one of `into`, which holds it: as it stands, behind the tag of the member it is, or
+    /// taken out of its union box and seated as that member.
+    fn failure_seated(e: int, v: Reg, from: SyntaxType, into: SyntaxType) -> Reg? {
+        let held = self.failures_held(from, into)
+        if self.stands_as(from, into, held) { return v }
+        if self.shape_seen(from).head() != UNION || self.behind(into, from) != null { return self.fit(AvraValue { at: e, reg: v, own: from }, into)?.reg }
+        let l? = avra_layout(into, self.laying) else { return self.unlaid_at(e, into) }
+        let last? = held.last() else { return self.refuse(e, unread_member(UNION, avra_shown(into))) }
+        if held.length == 1 { return self.member_out(e, v, last, into) }
+        let tag? = self.tag_of(e, v) else { return null }
+        self.switched(
+            tag,
+            held.take(held.length - 1).map((m) -> union_tag(m)),
+            l,
+            (cx, i) -> cx.member_out(e, v, held[i], into),
+        )
+    }
+
+    /// The `member` the union box `v` holds, a failure, as one of `into`.
+    fn member_out(e: int, v: Reg, member: SyntaxType, into: SyntaxType) -> Reg? {
+        let laid? = avra_layout(member, self.laying) else { return self.unlaid_at(e, member) }
+        let one? = self.gathered(e, v, 1, laid) else { return null }
+        self.failure_seated(e, one, member, into)
     }
 
     /// A pattern `.M(p)` over the value of the union `t` `s` holds (spec 12.3, 12.6): `M` names one of its member types, and the value

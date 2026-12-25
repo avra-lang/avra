@@ -69,7 +69,6 @@ use avra.{
     AvraInstance,
 }
 use grammar.literal.{PINNED_ROLE}
-use grammar.valued.{ASKS_ROLE}
 use instance_owed.{owed_by_filling, said_at_calls}
 use names.{AVRA_SCOPING, names_broken, unbrought}
 use tabled.{uneven_rows}
@@ -176,6 +175,7 @@ use instance_owed.{AvraLowering as OwedLowering}
 use fields_given.{NAME_FIELD, record_fields}
 use type_names.{declares_type}
 use features.named_types.lowers.{AvraLowering as NamedTypesLowering}
+use stepped.{AvraLowering as SteppedLowering}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 use state_reads.{AvraLowering as StateReadsLowering}
 use features.lists.plans.{AvraLowering as PlansLowering}
@@ -318,6 +318,9 @@ export type AvraLowering = {
     lending: List<int> = [],
     /// Each seat lowered that its fn writes through — a `mut` parameter — by its definition's node.
     written_seats: Cell<Map<int, bool>>,
+    /// Each `is` asked, by its node, and the cell each name one binds is kept in, by its definition's node (asked.av).
+    held_tests: Cell<Map<int, AvraAsked>> = Cell.new({}),
+    name_cells: Cell<Map<int, Reg>> = Cell.new({}),
     /// Each binding whose lowering was reached, by its definition's node: one none of `bound`, `cells` and `shared` holds was
     /// refused there, and a read of it says nothing more.
     attempted: Cell<Map<int, bool>>,
@@ -2286,7 +2289,7 @@ impl AvraLowering {
         if !callee.runs() { return false }
         let at = before.last() ?? first
         let given = AvraStep { tree: self.file.meant.tree, at: t.node }.argument().map(it.at)
-        let owner = held_type(self.read_type(at))
+        let owner = if t.asked { self.asked_type(at) } else { held_type(self.read_type(at)) }
         let head = owner.head() ?? self.head(self.text_of(at))
         let writes = if t.member == null { avra_seat_writes(owner) } else { self.received_seated(owner, head, t.member!, given).writes }
         // an argument passed by its name may fill any seat
@@ -5299,9 +5302,6 @@ export type AvraArmWants = { type: SyntaxType, l: Layout, after: List<int>, othe
 /// A value asked `is` a pattern, lowered: what is matched, binding nothing, the patterns, and whether one takes it.
 export type AvraAsked = { scrutinee: AvraScrutinee, patterns: List<int>, took: Reg }
 
-/// A node asking `is` a pattern, and what its lowering reads.
-type AvraIsTest = { at: int, args: List<SyntaxLowered> }
-
 impl AvraLowering {
     /// The value the node `e` asks `is` the patterns, `args` holding both: matched, binding nothing.
     fn ask(e: int, args: List<SyntaxLowered>) -> AvraAsked? {
@@ -5313,23 +5313,6 @@ impl AvraLowering {
             patterns: patterns,
             took: (self with { scrutinee: s }).alternatives(patterns),
         }
-    }
-
-    /// The `is` the one node `a` holds asks, through the nodes that only pass a value on; none for any other.
-    fn asking(a: SyntaxLowered) -> AvraIsTest? {
-        let c? = self.nodes(a).first() else { return null }
-        self.asking_at(c)
-    }
-
-    /// The `is` the node `c` asks, through the nodes that only pass a value on; none for any other.
-    fn asking_at(c: int) -> AvraIsTest? {
-        let t = self.file.meant.tree
-        let call? = self.lowering_of(c) else {
-            let inner = t.children(c).filter((n) -> t.rule_of(n) != null)
-            return if inner.length == 1 { self.asking_at(inner[0]) } else { null }
-        }
-        let r? = t.rule_of(c) else { return null }
-        if self.lowering.plays.at(r).contains(ASKS_ROLE) { AvraIsTest { at: c, args: call.args } } else { null }
     }
 }
 
@@ -6243,7 +6226,7 @@ impl AvraLowering {
         }
         let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
         let part = self.minted(l, (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(part, self.part_along(whole, at.parts)))
+        self.ins.push(Ins.Store(part, self.part_read(whole, at.parts, l)))
         let child = self.minted(l, (r) -> Ins.CallRt(r, "avra_cell_unique", [part]))
         self.ins.push(Ins.Store(kept, self.rebuilt(whole, at.parts, child)))
         AvraPlace { box: child, t: at.t }
@@ -6350,8 +6333,7 @@ impl AvraLowering {
     /// Whether the step `s`, taken on the value the node `before` computes, calls a method that writes its receiver.
     fn writes_through(before: int, s: AvraStepTaken) -> bool {
         let member? = s.member else { return false }
-        let t = self.type_of(before)
-        let head? = self.member_head(if s.asked { held_type(self.shape_seen(t)) } else { t }) else { return false }
+        let head? = self.member_head(self.step_owner(before, s.asked)) else { return false }
         self.writes_receiver(head, member)
     }
 
@@ -6432,7 +6414,7 @@ impl AvraLowering {
     fn place_value(e: int, at: AvraPlace, l: Layout) -> Reg? {
         let kept? = at.cell else { return self.gathered_past(e, at.box!, at.base, at.at, l) }
         let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
-        self.taken_in(self.part_along(whole, at.parts), l)
+        self.part_read(whole, at.parts, l)
     }
 }
 

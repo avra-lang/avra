@@ -6,6 +6,7 @@ use @std.ir.{Ins, Level, Reg}
 use @std.meta.{source}
 use @std.syntax.{SyntaxLowered}
 use exits.{AvraFailure}
+use asked.{AvraLowering as AskedLowering}
 use items.{AvraCause, AvraVoice}
 use lowers.{AvraLowering, lowering, not_one, rows}
 use walks.{walked}
@@ -45,39 +46,31 @@ export impl AvraLowering {
 @lowering
 @rows("avra_tick_cold")
 fn loop(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
-    cx.loop_start()
-    let asked = if cx.nodes(args[0]).is_empty() { null } else { cx.asking(args[0]) }
-    let found = if asked == null {
-        null
-    } else {
-        let f? = cx.ask(asked!.at, asked!.args) else { return null }
-        f
-    }
-    let more? = (if cx.nodes(args[0]).is_empty() {
-        cx.truth(true)
-    } else if found != null {
-        found!.took
-    } else {
-        cx.operand(e, args[0])
-    }) else { return null }
-    cx.ins.push(Ins.LoopCond(more))
-    cx.ins.push(Ins.ScopeEnter(Level.Application))
-    let _ = cx
-        .framed(
+    let c? = cx.nodes(args[0]).first() else { return cx.turns(e, args, null, []) }
+    cx.celled(e, c, (own) -> cx.turns(e, args, c, own), turned: true)
+}
+
+export impl AvraLowering {
+    /// The turns of the loop `e`, over its condition `c` where it writes one: the names a turn's test binds bound anew in it, and
+    /// the cells of `own` emptied as it ends.
+    fn turns(e: int, args: List<SyntaxLowered>, c: int?, own: List<int>) -> Reg? {
+        self.loop_start()
+        let more? = (if c == null { self.truth(true) } else { self.operand(e, args[0]) }) else { return null }
+        self.ins.push(Ins.LoopCond(more))
+        self.ins.push(Ins.ScopeEnter(Level.Application))
+        let _ = self.framed(
             true,
             () -> {
-                if found != null {
-                    let taken = cx with { scrutinee: found!.scrutinee }
-                    taken.bind_taken(found!.patterns)
-                    cx.names_kept(taken.taken_kept(found!.patterns))
-                }
-                cx.nodes(args[1]).fold(null, (_last: Reg?, n) -> cx.lowered(n))
+                self.cells_kept(own)
+                if c != null { self.names_kept(self.bind_known(c!, true, turned: true)) }
+                self.nodes(args[1]).fold(null, (_last: Reg?, n) -> self.lowered(n))
             },
         )
-    cx.ins.push(Ins.ScopeExit(null))
-    cx.tick_check(e)
-    cx.loop_end()
-    null
+        self.ins.push(Ins.ScopeExit(null))
+        self.tick_check(e)
+        self.loop_end()
+        null
+    }
 }
 
 /// A `for`: a counter from where its source starts to where it ends, each turn binding its names — one names the

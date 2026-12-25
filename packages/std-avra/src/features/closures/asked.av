@@ -1,4 +1,5 @@
-//! A CLOSURE THAT MAY BE ABSENT, CALLED: `f?.(…)`, its arguments read only where it is there.
+//! A CLOSURE THAT MAY BE ABSENT, CALLED: `f?.(…)`, its arguments read only where it is there. Where a `Result` holds it,
+//! the failure is handed up.
 use @std.ir.{Reg}
 use @std.syntax.{SyntaxLowered}
 use calls.{AvraCallSite, AvraCallee, AvraResolved}
@@ -7,7 +8,8 @@ use layouts.{avra_answer, avra_layout, avra_seat_states, avra_seat_writes, avra_
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use lowers.{AvraLowering, AvraSeated, AvraSiting, lowering, resolving, unstepped}
 use placing.{AvraLowering as PlacingLowering}
-use type_reads.{AvraLowering as TypeReadsLowering, asked_read, held_type}
+use stepped.{AvraLowering as SteppedLowering}
+use type_reads.{AvraLowering as TypeReadsLowering}
 
 /// `f?.(…)`'s site: a closure a value holds.
 @resolving("asked_applied")
@@ -18,25 +20,27 @@ fn asked_applied_site(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: 
 }
 
 /// `f?.(…)`: the closure `f` holds called where it is present — its arguments lowered only there — its answer
-/// widened, or as it is where it answers absence itself; absent where `f` is.
+/// widened, or as it is where it answers absence itself; where `f` holds none, what `asked_gone` answers.
 @lowering
 fn asked_applied(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
     let given = cx.nodes(args[0])
-    let held_fn = cx.shape_seen(held_type(cx.read_type(at.node)))
+    let held_fn = cx.shape_seen(cx.asked_type(at.node))
     let whole = avra_answer(held_fn)?.nullable() ?? false
-    let answer? = avra_answer(held_fn) ?? asked_read(cx.type_of(e), whole) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let answer? = avra_answer(held_fn) ?? cx.asked_read(cx.type_of(e), at.node, whole) else { return cx.unlaid_at(e, cx.type_of(e)) }
     let writes = avra_seat_writes(held_fn)
     let states = avra_seat_states(held_fn)
     if !cx.exclusive(e, given, AvraSeated { names: [], writes: writes, states: states }) { return null }
     let me? = cx.subject_value(at) else { return null }
     let l? = cx.laid(e) else { return null }
     let held? = avra_layout(answer, cx.laying) else { return cx.unlaid_at(e, answer) }
+    let there? = cx.asked_there(e, at.node, me) else { return null }
     cx
         .chosen(
             l,
-            cx.there(at.node, me),
+            there,
             (inner) -> {
+                let me_held? = inner.asked_out(e, at.node, me) else { return null }
                 let bare = inner.handed(given, writes, states)
                 let xs = if bare == null { null } else { inner.seated_in_turn(e, avra_seats(held_fn), bare!, [i for i in 0..given.length]) }
                 let v = if xs == null {
@@ -48,12 +52,12 @@ fn asked_applied(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
                             xs!.xs,
                             writes,
                             held,
-                            (w) -> inner.applied(e, inner.held_in(me), xs!, w),
+                            (w) -> inner.applied(e, me_held, xs!, w),
                             (i) -> inner.handed_place(given[i]),
                         )
                 }
-                if v == null { inner.absent(l) } else { inner.fit(AvraValue { at: e, reg: v!, own: answer }, inner.type_of(e))?.reg ?? inner.absent(l) }
+                if v == null { null } else { inner.fit(AvraValue { at: e, reg: v!, own: answer }, inner.type_of(e))?.reg }
             },
-            (inner) -> inner.absent(l),
+            (inner) -> inner.asked_gone(e, at.node, me, null, l),
         )
 }

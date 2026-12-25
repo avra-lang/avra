@@ -2,17 +2,14 @@
 //! with it — a fn whose failure is written `_` gains it, and any other body that does not hold it is refused.
 //!
 //! COST: a scan of a file for each `catch` in a fn whose failure is written `_`; the arms of each `catch` that takes its failure by a pattern.
-use @std.syntax.{FN, SyntaxType, made_type, param_type, void_type}
+use @std.syntax.{SyntaxType, made_type, param_type}
 use avra.{AvraCatch_, AvraFn_, AvraTarg, parse_avra_rule_id_catch_, parse_avra_rule_id_fn_}
+use bodies.{AvraTypedFile as BodiesTyped}
 use coverage.{AvraTaking, AvraTypedFile as CoveredFile}
-use feature.{ANSWERS_ROLE}
 use features.failures.fill.{failure_type}
 use features.failures.voices.{left_unheld}
-use items.{avra_lowering}
 use laws.{AvraFault, law}
 use layouts.{RESULT_HEAD, union_members}
-use lowers.{enclosing, played}
-use tasks_held.{TASK}
 use types.{AvraTypedFile}
 
 /// The `catch` at `e` of `t`, leaving a failure the body around it does not fail with.
@@ -20,8 +17,12 @@ use types.{AvraTypedFile}
 fn left_to_none(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let left = t.left_by(e)
     if left.is_empty() { return [] }
-    let held? = t.failures_around(e) else { return [] }
-    let unheld = left.filter((m) -> !held.contains(m))
+    let laying = t.seen.laying()
+    let failing = t.failing(e)
+    if failing is .Unknown { return [] }
+    let into = failing.known()
+    let held = if into == null { [] } else { laying.members_through(into!) }
+    let unheld = left.filter((m) -> laying.members_through(m).any((one) -> !held.contains(one)))
     if unheld.is_empty() { [] } else { [AvraFault { at: e, voice: left_unheld(failure_type(unheld)) }] }
 }
 
@@ -39,7 +40,7 @@ export impl AvraTypedFile {
         mut out: Map<int, SyntaxType> = {}
         for e in 0..tree.count() {
             if tree.rule_of(e) != parse_avra_rule_id_catch_ { continue }
-            let body? = self.body_around(e) else { continue }
+            let body? = self.answerer(e) else { continue }
             let f = AvraFn_ { tree: tree, at: body }
             if tree.rule_of(body) != parse_avra_rule_id_fn_ || blank_failure(f) == null { continue }
             let left = self.left_by(e).filter(!it.open())
@@ -74,39 +75,5 @@ export impl AvraTypedFile {
         )
         if arms != null && union_members(laying.seen(failure)).length == 1 { return [] }
         self.arms_leave(e, failure, arms ?? [AvraTaking { patterns: [pattern!], guarded: false }])
-    }
-
-    /// The nearest body that answers around the node `e`.
-    fn body_around(e: int) -> int? {
-        let tree = self.meant.tree
-        enclosing(tree, e).find((n) -> played(tree, avra_lowering(), n, ANSWERS_ROLE))
-    }
-
-    /// What the fn `f` answers, as it is written: nothing where it writes none.
-    fn written_answer(f: AvraFn_) -> SyntaxType {
-        let ty? = f.ty() else { return void_type() }
-        self.typed.type_at(ty.at)
-    }
-
-    /// What the body around the node `e` fails with, each member of a union; nothing where it answers no `Result` or none
-    /// stands there, and none where its answer is not known.
-    fn failures_around(e: int) -> List<SyntaxType>? {
-        let body? = self.body_around(e) else { return [] }
-        let made = self.typed.type_at(body)
-        let tree = self.meant.tree
-        let answer = when {
-            made.head() == FN -> made.args().last()
-            made.head() == TASK -> made.args().first()
-            tree.rule_of(body) == parse_avra_rule_id_fn_ -> self
-                .written_answer(AvraFn_ { tree: tree, at: body })
-            _ -> null
-        }
-        if answer == null { return null }
-        let laying = self.seen.laying()
-        let seen = laying.seen(answer!)
-        if seen.is_param() || seen.refused() { return null }
-        if seen.head() != RESULT_HEAD { return [] }
-        let failure = seen.args()[1]
-        if failure.is_param() { null } else { [failure].concat(union_members(laying.seen(failure))) }
     }
 }

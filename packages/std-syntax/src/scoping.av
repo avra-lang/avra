@@ -123,20 +123,21 @@ impl SyntaxTree {
     /// shadowing one; -1 for none. A defining part that is a whole rule defines its own text and each name referred to
     /// inside it, in the part's own scope; nothing in a template counts but what its holes hold; and what a rule defining
     /// `after` defines is seen only past its node, unless a scope seen whole holds it.
-    fn resolved(s: SyntaxScoping) -> List<SyntaxResolved> { self.resolved_keeping(s, (_d, _r) -> true) }
+    fn resolved(s: SyntaxScoping) -> List<SyntaxResolved> { self.resolved_where(s, {}) }
 
-    /// `resolved`, of the definitions `keep` allows: asked of each definition's node and the node reading it.
-    fn resolved_keeping(s: SyntaxScoping, keep: fn(int, int) -> bool) -> List<SyntaxResolved> {
+    /// `resolved`, each definition whose entry `seen` holds seen through the runs it gives alone, never its scope.
+    fn resolved_where(s: SyntaxScoping, seen: Map<int, List<SyntaxStretch>>) -> List<SyntaxResolved> {
         let inner = self.enclosing(s.rules.scope)
         let opaque = self.quoted(s)
         let floor = self.floors_of(s)
         let parts = [SyntaxScoped {
             name: n.name,
-            scope: inner[n.at],
+            scope: run.scope,
             at: n.at,
-            from: self.seen_from(e, inner[n.at], s),
+            from: run.from - 1,
+            to: run.to,
             runtime: self.flagged(e, s.rules.runtime),
-        } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.defines)]
+        } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.defines) for run in seen.get(n.at) ?? [self.seen_through(e, inner[n.at], s)]]
             .concat(
                 [SyntaxScoped { name: n.name, scope: inner[e], at: n.at, declared: true } for e in 0..self.count() if !opaque[e] && !self.member_of(inner[e], inner, s) for n in self.named(e, s.names)],
             )
@@ -167,8 +168,8 @@ impl SyntaxTree {
                 .filter(
                     (c) -> self.holds(c.scope, n.at) &&
                         n.at > c.from &&
-                        !self.sealed(c, s) &&
-                        keep(c.at, n.at),
+                        (c.to < 0 || n.at <= c.to) &&
+                        !self.sealed(c, s),
                 ),
         ] for d in [self.innermost_of(seen.filter((c) -> !self.floored_from(c, n.at, floor)))]]
     }
@@ -330,6 +331,9 @@ impl SyntaxTree {
             .fold(-1, (last, x) -> if x > last { x } else { last })
     }
 
+    /// The run what `e` defines is seen through, in the scope `scope`: from past the node it is seen from, to the end of it.
+    fn seen_through(e: int, scope: int, s: SyntaxScoping) -> SyntaxStretch { SyntaxStretch { scope: scope, from: self.seen_from(e, scope, s) + 1, to: -1 } }
+
     /// Whether the scope `scope` holds `e`: the whole tree, where it is -1; else its run of the postorder.
     fn holds(scope: int, e: int) -> bool { scope < 0 || scope - self.size(scope) + 1 <= e && e <= scope }
 
@@ -348,13 +352,14 @@ fn right_bound_by(k: SyntaxKinds, rules: List<rule>) -> List<SyntaxBinding> {
     [SyntaxBinding { at: kind, names: t.binds_right } for r in rules for t in r.shape.tiers() if !t.binds_right.is_empty() for kind in k.of(t.names()) if kind >= 0]
 }
 
-/// A definition: its name, the scope it is seen through, the node that holds it, and the node only past which it is seen
-/// — -1 where it is seen through the whole scope.
+/// A definition: its name, the scope it is seen through, the node that holds it, the node only past which it is seen and
+/// the last it is seen by — each -1 where it is seen through the whole scope.
 type SyntaxScoped = {
     name: string,
     scope: int,
     at: int,
     from: int = -1,
+    to: int = -1,
     implicit: bool = false,
     declared: bool = false,
     runtime: bool = false,

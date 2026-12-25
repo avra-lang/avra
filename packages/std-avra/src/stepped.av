@@ -1,0 +1,95 @@
+//! WHAT A STEP FINDS WHERE IT IS TAKEN: `x?` and `x?.…` read what `x` holds where it is there, and where it is not leave the fn with
+//! the failure a `Result` holds, or answer the absence a nullable is. Every feature that takes such a step asks here.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{SyntaxType}
+use exits.{AvraFailure, AvraLowering as ExitsLowering}
+use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverPlace}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use items.{AvraVoice}
+use layouts.{RESULT_HEAD, avra_layout}
+use lowers.{AvraLowering, AvraPrefix}
+use type_reads.{AvraLowering as TypeReadsLowering, held_type}
+
+/// What a value of the type `t` holds for a `?.` step: a `Result`'s ok value, else what a nullable holds, else `t`.
+export fn asked_held(t: SyntaxType) -> SyntaxType { if t.head() == RESULT_HEAD { t.args().first() ?? t } else { held_type(t) } }
+
+fn untried() -> AvraVoice {
+    AvraVoice {
+        said: "`?` leaves the fn it stands in, and this value stands in none",
+        help: "answer a `Result` from the fn, or `match` the value here",
+    }
+}
+
+export impl AvraLowering {
+    /// Whether the value of node `n` is a `Result`, which may hold a failure.
+    fn holds_failure(n: int) -> bool { self.read_type(n).head() == RESULT_HEAD }
+
+    /// The fn left at `e` with what `v`, read as a `t`, lacks: the failure it holds, or its absence.
+    fn handed_up(e: int, t: SyntaxType, v: Reg) -> Reg? {
+        let answered? = self.answer else { return self.refuse(e, untried()) }
+        let answering = self.shape_seen(answered)
+        let answer? = avra_layout(answering, self.laying) else { return self.unlaid_at(e, self.type_of(e)) }
+        let failing = t.head() == RESULT_HEAD
+        let gone = if failing { self.failure_as(e, v, t, answering, answer) } else { self.absent(answer) }
+        self.left_with(gone ?? self.zero(answer), if failing { AvraFailure.Always } else { AvraFailure.Never })
+        null
+    }
+
+    /// The layout of the `i`th type the `Result` node `at` holds: its ok value's, then its failure's.
+    fn held_at(e: int, at: int, i: int) -> Layout? {
+        let t? = self.read_type(at).args().get(i) else {
+            let _ = self.unlaid_at(e, self.type_of(at))
+            return null
+        }
+        let l = avra_layout(t, self.laying)
+        if l == null { let _ = self.unlaid_at(e, t) }
+        l
+    }
+
+    /// The failure the `Result` `v` of the type `t` carries, as the fn's answer of the type `answering`, laid out
+    /// `answer`: `v` itself where the two lay out alike, else its error made again as the answer's own `Err` — there, in an
+    /// answer that is a nullable of one.
+    fn failure_as(e: int, v: Reg, t: SyntaxType, answering: SyntaxType, answer: Layout) -> Reg? {
+        let held = held_type(answering)
+        if held == answering { return self.union_failure_as(e, v, t, answering, answer) }
+        let laid? = avra_layout(held, self.laying) else { return self.unlaid_at(e, held) }
+        let failed? = self.union_failure_as(e, v, t, self.shape_seen(held), laid) else { return null }
+        self.laid_fit(AvraValue { at: e, reg: failed, own: held }, answering, answer)
+    }
+
+    /// The type a `?.` step taken on node `n` reads its member of.
+    fn asked_type(n: int) -> SyntaxType { asked_held(self.read_type(n)) }
+
+    /// What a `?.` step taken on node `n`, itself of the type `t`, reads where its subject is there: `t` where that is a
+    /// `Result`, whose failure leaves, or where what it reaches answers absence itself (`whole`), never widened twice;
+    /// else what `t` holds.
+    fn asked_read(t: SyntaxType, n: int, whole: bool) -> SyntaxType? { if whole || self.holds_failure(n) { t } else { t.args().first() } }
+
+    /// Whether `v`, node `n`'s value, is there for the `?.` step `e`: present, or a `Result` that did not fail.
+    fn asked_there(e: int, n: int, v: Reg) -> Reg? { if self.holds_failure(n) { self.ok_tagged(e, v) } else { self.there(n, v) } }
+
+    /// What `v`, node `n`'s value found there, holds for the `?.` step `e`.
+    fn asked_out(e: int, n: int, v: Reg) -> Reg? {
+        if !self.holds_failure(n) { return self.held_in(v) }
+        let l? = self.held_at(e, n, 0) else { return null }
+        self.result_value(e, v, l)
+    }
+
+    /// What the `?.` step `e`, laid out `l`, answers where node `n`'s value `v` — what stands at the path `at`, where it is
+    /// written — is not there: absence, or nothing, the fn left with the failure it holds.
+    fn asked_gone(e: int, n: int, v: Reg?, at: AvraPrefix?, l: Layout) -> Reg? {
+        if !self.holds_failure(n) { return self.absent(l) }
+        let failed? = v ?? (if at == null { null } else { self.place_read(AvraReceiverPlace { path: at! }) }) else { return null }
+        self.handed_up(e, self.read_type(n), failed)
+    }
+
+    /// The type a step taken on node `n` reads its member of: what it holds, where a `?.` `asked` for it.
+    fn step_owner(n: int, asked: bool) -> SyntaxType { if asked { asked_held(self.shape_seen(self.type_of(n))) } else { self.type_of(n) } }
+
+    /// The part of `v` the parts `parts` reach in turn, laid out `l`: an enum's one word is what its variant says it is.
+    fn part_read(v: Reg, parts: List<int>, l: Layout) -> Reg {
+        let i? = parts.last() else { return self.taken_in(v, l) }
+        let around = self.part_along(v, parts.take(parts.length - 1))
+        if self.held_layout(around) is .Tagged(_) { self.minted(l, (r) -> Ins.Extract(r, around, i)) } else { self.taken_in(self.part(around, i), l) }
+    }
+}

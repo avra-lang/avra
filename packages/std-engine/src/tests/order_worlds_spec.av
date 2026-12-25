@@ -15,8 +15,9 @@ type Spot = { i: int }
 @Encoded
 type Worth = { n: int }
 
-/// `count` questions, the first `inputs` of them inputs, and what the inputs hold now.
-type World = { count: int, inputs: int, seed: int, holds: Cell<List<int>> }
+/// `count` questions, the first `inputs` of them inputs, and what the inputs hold now. Where it is `wide` the last reads the
+/// one before it, which reads every other.
+type World = { count: int, inputs: int, seed: int, holds: Cell<List<int>>, wide: bool = false }
 
 /// A number made of both, never below nothing.
 fn stirred(a: int, b: int) -> int { ((a * 31 + b) % 1000003 * 48271 + 11) % 2147483647 }
@@ -34,6 +35,7 @@ impl World {
     /// answered where its number says so.
     fn worth(i: int, read: fn(int) -> int) -> int {
         if i < self.inputs { return self.holds.get()[i] }
+        if self.wide && i >= self.count - 2 { return self.wide_worth(i, read) }
         let own = stirred(self.seed, i)
         mut met = 0
         for n in 0..1 + own % 5 {
@@ -42,6 +44,15 @@ impl World {
             met = (met * 3 + read(i - 1 - r / 3 % below)) % 7
         }
         met % [1, 2, 3, 7][own / 15 % 4]
+    }
+
+    /// What one of the last two of a wide world answers: the lower reads an input, then all below it; the upper five of those
+    /// and the lower, before them or after.
+    fn wide_worth(i: int, read: fn(int) -> int) -> int {
+        let top = self.count - 2
+        let some = [stirred(self.seed, n) % top for n in 0..5]
+        let reads = if i == top { [r for r in 0..top] } else if self.seed % 2 == 0 { [top].concat(some) } else { some.concat([top]) }
+        reads.fold(0, (met, r) -> (met * 3 + read(r)) % 7)
     }
 
     /// What each question answers, by plain code.
@@ -86,12 +97,20 @@ type Built = { wrong: string?, aside: int, by_reads: int = 0, gave_up: bool = fa
 
 /// A world of `count` questions built `builds` times, up to `moves` inputs moved before each: some taken up by a process of its
 /// own, more in the one before, which is told what moved. Each place has `share` looks of its own.
-fn built(count: int, seed: int, builds: int, share: int = SHARE_LOOKS, moves: int = 3) -> Built {
+fn built(
+    count: int,
+    seed: int,
+    builds: int,
+    share: int = SHARE_LOOKS,
+    moves: int = 3,
+    wide: bool = false,
+) -> Built {
     let w = World {
         count: count,
         inputs: count / 6 + 1,
         seed: seed,
         holds: Cell.new([0 for _i in 0..count / 6 + 1]),
+        wide: wide,
     }
     let store = memory_store()
     mut e = Engine.opened(store, w.definitions())
@@ -142,8 +161,11 @@ fn built(count: int, seed: int, builds: int, share: int = SHARE_LOOKS, moves: in
         }
     }
     let owed = e.graph.get().owed
+    // and beside a build of the same inputs that finds nothing answered before
+    let fresh = Engine.opened(memory_store(), w.definitions())
+    let apart = (0..w.count).find((i) -> w.told(e, i) != w.told(fresh, i))
     Built {
-        wrong: null,
+        wrong: if apart == null { null } else { "seed ${seed}: question ${apart!} answers otherwise from nothing" },
         aside: aside + owed.set_aside.get(),
         by_reads: by_reads + owed.own.by_reads.get(),
         gave_up: owed.given_up.get(),
@@ -186,6 +208,26 @@ spec "worlds of questions built again and again, the order deciding what stands"
         same(
             judged([built(130, 50174, 20), built(130, 60200, 20)]),
             "2 right, places set aside: true",
+        )
+    }
+    then "where many are set aside under one that reads every other" {
+        same(
+            judged(
+                [built(60, seed, 20, SHARE_LOOKS, 8, true) for seed in 1..101]
+                    .concat([built(400, seed, 10, SHARE_LOOKS, 40, true) for seed in 1..7])
+                    .concat([built(60, seed, 20, 40, 8, true) for seed in 1..41]),
+            ),
+            "146 right, places set aside: true",
+        )
+    }
+    then "where one set aside is itself asked whether it rests on another" {
+        same(
+            judged(
+                [built(18, seed, 20, SHARE_LOOKS, 8) for seed in [394, 525, 780, 951]].concat(
+                    [built(60, 237, 20, SHARE_LOOKS, 8)],
+                ),
+            ),
+            "5 right, places set aside: true",
         )
     }
     then "where a place spends its share before what is owed is asked" {

@@ -1,13 +1,15 @@
 //! WHAT A PATTERN LOWERS TO: whether the value it stands before is one it takes, and the names it binds.
 use @std.ir.{Ins, Layout, Operation, Reg}
-use @std.syntax.{SyntaxLowered}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use asked.{AvraLowering as AskedLowering}
 use avra.{AvraPattern}
 use layouts.{avra_element}
 use lowers.{AvraLowering, AvraScrutinee, literal, lowering, not_one, unarmed, unindexed}
+use type_reads.{AvraLowering as TypeReadsLowering}
 
-/// A value asked `is` a pattern: whether the pattern takes it, binding nothing.
+/// A value asked `is` a pattern: whether the pattern takes it.
 @lowering
-fn tested(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.ask(e, args)?.took }
+fn is_asked(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.tested(e, args) }
 
 /// A name, perhaps ending in `?`: it takes every value, or a present one, and binds it — what it holds, for `?`.
 @lowering
@@ -53,11 +55,20 @@ fn absence_taken(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
 fn any_taken(cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { cx.truth(true) }
 
 /// A list pattern: the list holds as many elements as its patterns — at least as many where a `..` stands — and each
-/// pattern takes the element at its place, counted from the end after the `..`; a `..rest` binds the elements skipped.
+/// pattern takes the element at its place, counted from the end after the `..`; a `..rest` binds the elements skipped. A
+/// list that is absent is taken by none.
 @lowering
 fn list_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
-    let elem? = avra_element(cx.type_of(e), cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let t = cx.read_type(e)
+    let own = if t.nullable() { cx.shape_seen(t.args()[0]) } else { t }
+    if s.binds { return list_met(cx, e, args, s with { value: cx.held_in(s.value) }, own) }
+    cx.met_there(e, s.value, (c, v) -> list_met(c, e, args, s with { value: v }, own))
+}
+
+/// The list pattern at `e` over the list `s` holds, of the type `t`: whether it takes it, or its names bound.
+fn list_met(cx: AvraLowering, e: int, args: List<SyntaxLowered>, s: AvraScrutinee, t: SyntaxType) -> Reg? {
+    let elem? = avra_element(t, cx.laying) else { return cx.unlaid_at(e, t) }
     let patterns = cx.nodes(args[0])
     let spread = cx.nodes(args[1]).first()
     let lead = if spread == null { patterns.length } else { patterns.filter(it < spread!).length }
@@ -129,5 +140,6 @@ fn equal_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         .Boxed(.Bytes) if !numbered -> cx.octets_laid(e, literal(cx.text(args[0])).bytes()),
         rest -> cx.lowered_by(e, if numbered { "const_int" } else { "const_str" }, args),
     }) else { return null }
-    cx.compared(e, Operation.Eq, s.value, literal)
+    let same = (c: AvraLowering, v: Reg) -> c.compared(e, Operation.Eq, v, literal)
+    if numbered { cx.met_there(e, s.value, same) } else { same(cx, s.value) }
 }

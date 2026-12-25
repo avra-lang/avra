@@ -14,6 +14,7 @@ use @std.syntax.{
     unresolved_among,
 }
 use @std.text.{text_before}
+use features.patterns.seen.{held_elsewhere, seen_where_held}
 use avra.{AVRA, Avra, AvraAnnotation, parse_avra_rule_id_annotation, parsed}
 use features.annotations.marks.{mark_arg}
 use features.declarations.owned.{owned_declared}
@@ -32,86 +33,12 @@ use items.{
     voiced_at,
 }
 use layouts.{LANGUAGE_TYPES, RESULT, RESULT_HEAD, WIDTHS}
-use standing.{parents_of}
 
 /// How Avra's rules scope names, settled where the program is built.
 export const AVRA_SCOPING: SyntaxScoping = Avra.scoping()
 
-/// The references of `t` resolved, a name a pattern of an `is` test binds seen in its arm alone: its `if`'s `then`,
-/// its `while`'s body; nowhere else, and an `else` reads the name it read before.
-export fn avra_resolved(t: SyntaxTree) -> List<SyntaxResolved> {
-    let parents = parents_of(t)
-    let test = AVRA.rule_kind("test")
-    let pattern = AVRA.rule_kind("pattern")
-    let if_ = AVRA.rule_kind("if_")
-    let while_ = AVRA.rule_kind("while_")
-    let block = AVRA.rule_kind("block")
-    t
-        .resolved_keeping(
-            AVRA_SCOPING,
-            (d, r) -> is_test_binder(t, parents, d, test, pattern) == false ||
-                binding_arm(t, parents, d, if_, while_, block).any((arm) -> holds(t, arm, r)),
-        )
-}
-
-/// Whether node `n` stands inside the node `anc` of `t`.
-fn holds(t: SyntaxTree, anc: int, n: int) -> bool { anc >= n && n >= anc - t.size(anc) + 1 }
-
-/// Whether the definition `d` binds in a `pattern` under a `test` rule, its arm not held by the holder's scope.
-fn is_test_binder(t: SyntaxTree, parents: List<int>, d: int, test: int, pattern: int) -> bool {
-    mut saw = false
-    mut p = parents[d]
-    while p >= 0 {
-        let r? = t.rule_of(p) else {
-            p = parents[p]
-            continue
-        }
-        if r == test && test_asks(t, p, d, pattern) { return saw }
-        if r == pattern { saw = true }
-        p = parents[p]
-    }
-    false
-}
-
-/// Whether the `test` node `p` asks a `pattern` holding node `n`.
-fn test_asks(t: SyntaxTree, p: int, n: int, pattern: int) -> bool {
-    t.children(p).any((c) -> t.rule_of(c) == pattern && holds(t, c, n))
-}
-
-/// The node whose part a `test` binder's arm is: the `then` block of the `if_` its test asks, or the body block of a
-/// `while_`; none where the test asks no condition of one.
-fn binding_arm(t: SyntaxTree, parents: List<int>, d: int, if_: int, while_: int, block: int) -> List<
-    int,
-> {
-    let asked? = test_asking(t, parents, d) else { return [] }
-    mut p = parents[asked]
-    while p >= 0 {
-        let r? = t.rule_of(p) else {
-            p = parents[p]
-            continue
-        }
-        let kids = t.children(p).filter((c) -> t.rule_of(c) != null)
-        if r == if_ && kids.length >= 2 && holds(t, kids[0], asked) { return [kids[1]] }
-        if r == while_ {
-            let body = kids.find((c) -> t.rule_of(c) == block)
-            if body != null && kids.take(kids.length - 1).any((c) -> holds(t, c, asked)) { return [body!] }
-        }
-        p = parents[p]
-    }
-    []
-}
-
-/// The nearest `test` a pattern binding `d` stands in.
-fn test_asking(t: SyntaxTree, parents: List<int>, d: int) -> int? {
-    let test = AVRA.rule_kind("test")
-    let pattern = AVRA.rule_kind("pattern")
-    mut p = parents[d]
-    while p >= 0 {
-        if t.rule_of(p) == test && test_asks(t, p, d, pattern) { return p }
-        p = parents[p]
-    }
-    null
-}
+/// The references of `t` resolved, a name an `is` binds seen where its test is known to hold and nowhere else.
+export fn avra_resolved(t: SyntaxTree) -> List<SyntaxResolved> { t.resolved_where(AVRA_SCOPING, seen_where_held(t)) }
 
 /// The names of the types the language's own type `h` is given: none where it owns no such type.
 export fn language_params(h: SyntaxHead) -> List<string>? { if h == RESULT_HEAD { ["T", "E"] } else { LANGUAGE_TYPES.get(h.plain() ?? "")?.params } }
@@ -230,11 +157,19 @@ export fn names_broken(
     let tree = meant?.tree ?? t
     let found = resolved ?? avra_resolved(tree)
     let own = own_names(t)
+    let missing = unimplied(t, undefined_of(t, known, found, meant, own), implied)
+    let unheld = [n.heard(v!) for n in missing for v in [held_elsewhere(tree, n)] if v != null]
     AvraNamesBroken {
-        missing: unimplied(t, undefined_of(t, known, found, meant, own), implied),
+        missing: missing.filter((n) -> !unheld.any(it.span == n.span)),
         repeated: repeated_of(t, meant),
         floored: floored_of(t, known, found, meant, own),
-        past: [astray_of(tree, t, meant), passed_of(tree, t, meant), misplaced_items(t), owned_declared(t)],
+        past: [
+            unheld,
+            astray_of(tree, t, meant),
+            passed_of(tree, t, meant),
+            misplaced_items(t),
+            owned_declared(t),
+        ],
     }
 }
 

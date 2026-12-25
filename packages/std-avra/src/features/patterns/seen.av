@@ -1,0 +1,71 @@
+//! WHERE A NAME AN `is` BINDS IS SEEN: where that test is known to have held, and nowhere else — the right of an `&&` it
+//! stands left of, the body its `if` or its `while` runs by it, what follows an `if` that leaves where it did not. The
+//! tree's one walk of tests says where that is (`known_where`), to the names a file reads and to what is lowered alike.
+//!
+//! COST: of a tree that asks no `is` that binds, one read of each node's rule.
+use @std.syntax.{SyntaxKnown, SyntaxStretch, SyntaxTree}
+use avra.{AvraTest, parse_avra_rule_id_test}
+use features.patterns.voices.{PATTERNS_BOUND_WHERE_HELD}
+use items.{AvraSpan, AvraVoice, avra_typing}
+use names.{AVRA_SCOPING, AvraNamed}
+
+/// The pattern the node `n` of `t` asks `is`; none where it asks none.
+export fn pattern_asked(t: SyntaxTree, n: int) -> int? {
+    if t.rule_of(n) != parse_avra_rule_id_test { return null }
+    AvraTest { tree: t, at: n }.pattern()?.at
+}
+
+/// Where each name an `is` of `t` binds is seen, by the entry that defines it: the runs where its test is known to hold.
+export fn seen_where_held(t: SyntaxTree) -> Map<int, List<SyntaxStretch>> {
+    let tests = [n for n in 0..t.count() if pattern_asked(t, n) != null]
+    mut seen: Map<int, List<SyntaxStretch>> = {}
+    for n in tests { for d in t.defined_within(pattern_asked(t, n)!, AVRA_SCOPING) { seen.set(d, []) } }
+    if seen.is_empty() { return seen }
+    let typing = avra_typing()
+    let scopes = t.enclosing(AVRA_SCOPING.rules.scope)
+    for n in 0..t.count() {
+        for k in t.outcomes_at(n, typing) {
+            let held = tests_held(t, k).flat_map(
+                (x) -> t.defined_within(pattern_asked(t, x)!, AVRA_SCOPING),
+            )
+            if held.is_empty() { continue }
+            let runs = t.runs_where(n, k.holds, typing, scopes)
+            for d in held { seen.set(d, (seen.get(d) ?? []).concat(runs)) }
+        }
+    }
+    seen
+}
+
+/// What is said of the name `n`, which nothing in scope where it is read declares: an `is` binds it in the same block, and
+/// it is read where that test may not hold. None where none does.
+export fn held_elsewhere(t: SyntaxTree, n: AvraNamed) -> AvraVoice? {
+    let scopes = t.enclosing(AVRA_SCOPING.rules.scope)
+    let by = seen_where_held(t)
+        .keys()
+        .filter((d) -> t.text_of(d) == n.name)
+        .find((d) -> scope_around(t, scopes, d)?.holds(n.span) ?? true)
+    if by == null { null } else { PATTERNS_BOUND_WHERE_HELD.said({"name": n.name}) }
+}
+
+/// The span of the scope around the one the node `d` stands in; none where that is the whole of `t`.
+fn scope_around(t: SyntaxTree, scopes: List<int>, d: int) -> AvraSpan? {
+    let own = scopes[d]
+    let around = if own < 0 { own } else { scopes[own] }
+    let s? = if around < 0 { null } else { t.span_of(around) } else { return null }
+    AvraSpan { from: s.from, to: s.to }
+}
+
+/// The nodes asking an `is` that is known to hold where the test `k` comes out as `k` says.
+export fn tests_held(t: SyntaxTree, k: SyntaxKnown) -> List<int> {
+    [x.at for x in t.known_where(k, avra_typing()) if x.holds && pattern_asked(t, x.at) != null]
+}
+
+/// Whether node `n` of `t` stands inside the node `around`, or is it.
+export fn stands_in(t: SyntaxTree, around: int, n: int) -> bool { around - t.size(around) < n && n <= around }
+
+/// Whether the test `e` is asked wherever the condition `c` of `t` is: each operation between them asks it first.
+export fn always_asked(t: SyntaxTree, c: int, e: int) -> bool {
+    if c == e { return true }
+    let first? = t.nodes_in(c).first() else { return false }
+    stands_in(t, first, e) && always_asked(t, first, e)
+}

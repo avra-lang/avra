@@ -1,40 +1,31 @@
 //! WHAT AN `if` LOWERS TO: a region of two arms, as a value or as a statement.
 use @std.ir.{Layout, Reg}
 use @std.syntax.{SyntaxLowered}
-use lowers.{AvraAsked, AvraLowering, lowering}
+use asked.{AvraLowering as AskedLowering}
+use lowers.{AvraLowering, lowering, not_one}
 
 /// A branch: its condition, then a region whose first arm is `then` and whose other is `otherwise` or the `if` after
-/// its `else` — an arm absent, or a branch that answers nothing, answering nothing.
+/// its `else` — an arm absent, or a branch that answers nothing, answering nothing. What its tests bind is bound where
+/// they are known to hold.
 @lowering
 fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
-    let test? = cx.asking(args[0]) else {
-        let cond? = cx.operand(e, args[0]) else { return null }
-        return cx.branched(e, args, cond, null)
-    }
-    let asked? = cx.ask(test.at, test.args) else { return null }
-    cx.branched(e, args, asked.took, asked)
-}
-
-export impl AvraLowering {
-    /// The `if` `e` over the condition `cond`: its `then` where it holds, the names `asked`'s patterns bind bound there
-    /// first; else the arm after its `else`, an arm absent or a branch that answers nothing answering nothing.
-    fn branched(e: int, args: List<SyntaxLowered>, cond: Reg, asked: AvraAsked?) -> Reg? {
-        let other = if self.nodes(args[2]).is_empty() { args[3] } else { args[2] }
-        let l = if self.nodes(other).is_empty() { Layout.Void } else { self.answered_in(e) }
-        self
-            .chosen(
+    let c? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let other = if cx.nodes(args[2]).is_empty() { args[3] } else { args[2] }
+    let l = if cx.nodes(other).is_empty() { Layout.Void } else { cx.answered_in(e) }
+    let v = cx.celled(
+        e,
+        c,
+        (_own) -> {
+            let cond? = cx.operand(e, args[0]) else { return null }
+            cx.chosen(
                 l,
                 cond,
-                (x) -> {
-                    let then = (y: AvraLowering) -> y.arm(args[1], l, y.type_of(e))
-                    if asked == null {
-                        then(x)
-                    } else {
-                        (x with { scrutinee: asked!.scrutinee })
-                            .arm_held(asked!.patterns, (_y) -> then(x))
-                    }
-                },
-                (x) -> x.arm(other, l, x.type_of(e)),
+                (x) -> x.known(c, true, (y) -> y.arm(args[1], l, y.type_of(e))),
+                (x) -> x.known(c, false, (y) -> y.arm(other, l, y.type_of(e))),
             )
-    }
+        },
+    )
+    cx.bind_past(e, c, false, args[1])
+    cx.bind_past(e, c, true, other)
+    v
 }
