@@ -1,0 +1,123 @@
+//! A QUOTE'S HOLES: each hole a quote's template leaves, the seats it stands in, and the fill of `@std.meta` that makes a node of
+//! its value there. Typing's law of a hole and the lowering of a quote read one answer.
+//!
+//! COST: one walk of a quote's own nodes a hole.
+use @std.engine.encoding.{Encoded}
+use @std.syntax.{SyntaxHead, SyntaxLowering, SyntaxTree, SyntaxType}
+use features.quotes.voices.{seatless, unfilled}
+use items.{AvraVoice}
+use spelling.{avra_shown}
+
+/// A converter a quote's hole is filled through: the seat it stands in, as the mark spells it; the type of value it
+/// takes; the fn that makes the hole's node of it.
+@Encoded
+export type AvraHoleFill = { seat: string, takes: SyntaxType, head: SyntaxHead }
+
+/// The method a component answers its template by: the quote there is copied where an instance stands, never made code.
+export const EXPAND: string = "expand"
+
+/// The seat a hole written `\${..xs}` stands in: a run of nodes, whatever rule holds it.
+const RUN_SEAT: string = "HoleSeat.Run"
+
+/// The seat a hole stands in where a whole statement holds it alone.
+const STATEMENT_SEAT: string = "HoleSeat.Statement"
+
+/// The quotes of the tree `tree`, as `lowering` reads it, whose holes `fills` fill.
+export type AvraQuotes = { tree: SyntaxTree, lowering: SyntaxLowering, fills: List<AvraHoleFill> }
+
+export impl AvraQuotes {
+    /// The holes of the quote `e`, in the order written: each that stands in no other hole of it — a hole around the
+    /// quote itself, which a quote nested in a hole has, is outside it.
+    fn holes_in(e: int) -> List<int> {
+        let tree = self.tree
+        let from = e - tree.size(e) + 1
+        let outer = tree.enclosing(self.lowering.unquoted)
+        [n for n in from..e if tree.flagged(n, self.lowering.unquoted) && (outer[n] < from || outer[n] > e)]
+    }
+
+    /// The node of the value the hole `h` holds.
+    fn value_of(h: int) -> int { h - 2 }
+
+    /// The fill that makes a node of a `t` in the outermost seat the hole `h` stands in that takes one; none where none does.
+    fn filled_by(h: int, t: SyntaxType) -> AvraHoleFill? { self.seats_read(h).find_map((s) -> self.fills.find((f) -> f.seat == s && f.takes == t)) }
+
+    /// Why no fill makes a node of a `t` where the hole `h` stands, naming its outermost seat.
+    fn unfit(h: int, t: SyntaxType) -> AvraVoice {
+        let seats = self.seats_read(h)
+        let seat? = seats.first() else { return seatless(avra_shown(t)) }
+        unfilled(
+            seat,
+            avra_shown(t),
+            [avra_shown(f.takes) for f in self.fills if seats.contains(f.seat)],
+        )
+    }
+
+    /// The node the quote's text is cut at for the hole `h`: the hole, or the spread over it, whose `..` its run takes.
+    fn cut_at(h: int) -> int {
+        let top = self.covering_top(h)
+        if self.spread_over(top) { top + 1 } else { h }
+    }
+}
+
+impl AvraQuotes {
+    /// The seats the hole `h` stands in, a spread hole's its run's.
+    fn seats_read(h: int) -> List<string> { if self.spread(h) { self.spread_seats(h) } else { self.seats_of(h) } }
+
+    /// Whether the node after `top` spreads it and holds nothing else.
+    fn spread_over(top: int) -> bool {
+        top + 1 < self.tree.count() && self.tree.text_of(top + 1) == "..${self.tree.text_of(top)}"
+    }
+
+    /// The seats the run `h` stands in: a written run's statement seat where it stands whole — never an expression's — then
+    /// the one its spread plays (members, where a wrapper's are spliced), then a run.
+    fn spread_seats(h: int) -> List<string> {
+        let seats = self.fills.map(it.seat)
+        if self.written_run(h) {
+            return [RUN_SEAT].concat(self.seats_of(h).filter((s) -> s == STATEMENT_SEAT))
+        }
+        let played = self.played_at(self.cut_at(h), seats)
+        [s! for s in [played] if s != null].concat([RUN_SEAT])
+    }
+
+    /// Whether the hole `h` is a run: written `\${..xs}`, or spread as `..\${xs}` where nothing else stands beside it.
+    fn spread(h: int) -> bool {
+        let top = self.covering_top(h)
+        self.written_run(h) || self.spread_over(top)
+    }
+
+    /// Whether the hole `h` writes its run in the hole itself: `\${..xs}`.
+    fn written_run(h: int) -> bool { self.tree.text_of(h).starts_with("\${..") }
+
+    /// The seats the hole `h` stands in, outermost first: each the nodes spanning the hole alone play, in the order each
+    /// rule lists them — a hole that is a whole statement is an expression too — else those the nearest rule around it
+    /// plays.
+    fn seats_of(h: int) -> List<string> {
+        let seats = self.fills.map(it.seat)
+        let top = self.covering_top(h)
+        let whole = [s for i in 0..top - h + 1 for s in self.plays_at(top - i, seats)]
+        if !whole.is_empty() { return whole }
+        let seated = self.lowering.plays.having((p) -> p.any((r) -> seats.contains(r)))
+        let around = self.tree.enclosing(seated)[h]
+        if around < 0 { [] } else { self.plays_at(around, seats) }
+    }
+
+    /// The seat among `seats` the rule of node `n` plays first; none where it plays none, or `n` is a token.
+    fn played_at(n: int, seats: List<string>) -> string? { self.plays_at(n, seats).first() }
+
+    /// The seats among `seats` the rule of node `n` plays, in the order it lists them — a pattern is a name it binds,
+    /// then the code it stands for; none for a token.
+    fn plays_at(n: int, seats: List<string>) -> List<string> {
+        let r? = self.tree.rule_of(n) else { return [] }
+        self.lowering.plays.at(r).filter((p) -> seats.contains(p))
+    }
+
+    /// The outermost node around `n` spanning nothing else — `n` itself where none does. The nodes between are each the
+    /// next in postorder, one larger.
+    fn covering_top(n: int) -> int {
+        let tree = self.tree
+        mut top = n
+        // a postorder parent is the next node, one larger, where it holds nothing else
+        while top + 1 < tree.count() && tree.size(top + 1) == tree.size(top) + 1 { top = top + 1 }
+        top
+    }
+}

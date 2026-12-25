@@ -1,6 +1,7 @@
 //! A PAGE'S MODULE FROM ITS OBJECTS: clang links them for WebAssembly's machine as a reactor, which a page calls and never
 //! runs, and `wasm-opt` makes it small, since it travels. Both are found before anything is made for them, and a machine with
 //! no one of them is told which: what is shipped never depends on which machine left a step out.
+//! A module that runs tasks has a twin beside it, for a page that cannot suspend a stack.
 use @std.c.{BuildTarget, CWay}
 use @std.c.clang.{Clang}
 use @std.engine.engine.{engine, not_kept}
@@ -42,7 +43,7 @@ export fn module_linked(out: string, objects: string, words: List<string>, libra
             .concat(libraries)
             .concat(["-o", whole]),
     )?
-    let small = shrunk(tools.optimizer, whole, out)
+    let small = optimized(tools.optimizer, shrinking(whole, out), out)
     cleared(whole)
     small
 }
@@ -99,17 +100,42 @@ const NEWER_FEATURES: List<string> = ["bulk-memory-opt", "call-indirect-overlong
 /// since a module travels compressed, where a run of zeros costs less than the header that would cut it out.
 export fn shrinking(whole: string, out: string) -> List<List<string>> {
     let small = ["-Oz", "--reorder-functions", whole, "-o", out]
-    [FEATURES.concat(newer).map("--enable-${it}").concat(packed).concat(small) for packed in [["--skip-pass=memory-packing"], []] for newer in [NEWER_FEATURES, []]]
+    featured(["--skip-pass=memory-packing"].concat(small)).concat(featured(small))
 }
 
-/// The module `whole` made small at `out`, by the first way `optimizer` knows; refused in its own words where it knows none.
-fn shrunk(optimizer: Tool, whole: string, out: string) -> Result<string, string> {
+/// The optimizer's words that make of `module` its twin `out`, each way to ask it in turn: every fn a task may wait under
+/// unwinds its frames into memory where it waits, and winds them again as it goes on.
+export fn unwinding(module: string, out: string) -> List<List<string>> {
+    featured(
+        [
+            "--asyncify",
+            "--pass-arg=asyncify-imports@${HANDS_OVER.join(",")}",
+            "-Oz",
+            module,
+            "-o",
+            out,
+        ],
+    )
+}
+
+/// The two rows of its page through which a program that runs tasks hands its thread over (runtime/avra_fiber.c).
+@source
+const HANDS_OVER: List<string> = ["avra_host.switch", "avra_host.idle"]
+
+/// `words` told each set of features in turn, the newest optimizer's first.
+fn featured(words: List<string>) -> List<List<string>> { [FEATURES.concat(newer).map("--enable-${it}").concat(words) for newer in [NEWER_FEATURES, []]] }
+
+/// The module `out` made by the first of `ways` that `optimizer` knows; refused in its own words where it knows none.
+fn optimized(optimizer: Tool, ways: List<List<string>>, out: string) -> Result<string, string> {
     mut said = ""
-    for words in shrinking(whole, out) {
+    for words in ways {
         match ran(optimizer, words) { .Ok(_) -> { return .Ok(out) }, .Err(why) -> { said = why } }
     }
     fail "`${OPTIMIZER}` made no module of the one linked: ${said}"
 }
+
+/// The twin `out` of the module at `module`, for a page that cannot suspend a stack.
+export fn twin_made(module: string, out: string) -> Result<string, string> { optimized((module_tools()?).optimizer, unwinding(module, out), out) }
 
 /// The optimizer's name.
 const OPTIMIZER: string = "wasm-opt"

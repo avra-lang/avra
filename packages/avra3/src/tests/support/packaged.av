@@ -9,7 +9,7 @@ use @std.engine.marks.{definitions}
 use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.link.{LinkKind}
 use @std.path.{dir_of}
-use @std.process.{cmd, minimal, tool_at}
+use @std.process.{cmd, inherited, minimal, tool_at, tool_from_env}
 
 /// The one store every case works over: what they share is worked out once.
 once fn kept() -> EngineMemoryStore { memory_store() }
@@ -28,6 +28,29 @@ export fn package_run(
         .Err(why) -> why.split("\n").first() ?? "",
     }
 }
+
+/// What the page's module of the package `p` of the files `files` prints, run by node: `twin`, the one for a page that cannot
+/// suspend a stack; else its first complaint, or the first line of why it has no module.
+export fn page_run(files: Map<string, string>, twin: bool = false) -> string {
+    ctx engine = Engine.opened(kept(), definitions())
+    let at = package_image(files, LinkKind.Module) catch why -> { return why.split("\n").first() ?? "" }
+    let words = if twin { ["--asyncify", "${at.strip_suffix(".wasm") ?? at}.asyncify.wasm"] } else { [at] }
+    let node = cmd(
+        tool_from_env("NODE", "node") catch e -> { return e.describe().message },
+        NODE_WORDS.concat(words),
+    )
+    match (node with { env: inherited() }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { o.out.stdout.trim() } else { o.out.stderr.trim() },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// How node runs a module: under WASI, as `tools/wasm-node.mjs` starts one over `runtime/dom`.
+const NODE_WORDS: List<string> = [
+    "--no-warnings",
+    "--experimental-wasm-jspi",
+    "../../tools/wasm-node.mjs",
+]
 
 /// The first line of each refusal of the package `p` of the files `files` built as `kind`; none where it is built.
 export fn package_refusals(files: Map<string, string>, kind: LinkKind = LinkKind.Development) -> List<

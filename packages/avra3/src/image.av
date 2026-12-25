@@ -8,7 +8,7 @@ use @std.avra.features.manifest.holes.{HOT_LEAVES, environment, hole_empty, hole
 use @std.avra.features.manifest.kinds.{whole_hole}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.shape.{AvraManifestRead, PROGRAM_ENTRY}
-use @std.avra.package.{AvraPackage, AvraPart, parts_at}
+use @std.avra.package.{AvraPackage, parts_at}
 use @std.avra.reached.{AvraUnitAt}
 use @std.avra.walks.{walked}
 use @std.avra.code_hash.{RUNTIME, runtime_c}
@@ -90,6 +90,8 @@ type ImageParts = {
     hosted: List<string> = [],
     /// Whether code it reaches opens a question's level: that alone asks what ran.
     asks: bool,
+    /// Whether it links a scheduler: some code it reaches runs a task or waits.
+    waits: bool,
     /// Whether its finished image carries the runtime's instruments, as an image run between edits does.
     instrumented: bool,
 }
@@ -185,13 +187,13 @@ fn parts_made(package: string, entry: string, on: AvraHost?) -> Result<ImagePart
             "internal compiler error: `${package}` reaches what does not stand, and nothing says why",
         )
     }
-    if on != null && r.waits { fail ImageRefusal.Unfit(page_waits(package)) }
     ImageParts {
         entry: entry,
         homes: r.homes.map(it.home),
         packages: r.packages(),
         hosted: me.hosted_body_names(entry, on),
         asks: r.hosted.contains(LEVEL_OPENED),
+        waits: r.waits,
         instrumented: me.instrumented(),
     }
 }
@@ -248,23 +250,22 @@ fn written<T>(r: Result<T, IoError>) -> Result<T, ImageRefusal> {
 fn linked(package: string, entry: string, kind: LinkKind) -> Result<EngineLocation, ImageRefusal> {
     let _ = c_way(kind)?
     let _ = image_parts(package, entry, host_beside(kind))?
-    if parts_at(entry) == [AvraPart.Package] {
-        let said = consts_stopped(package, entry, kind)?
-        if !said.is_empty() { fail ImageRefusal.Refused(said.join("\n")) }
-    }
+    let said = consts_stopped(package, entry, kind)?
+    if !said.is_empty() { fail ImageRefusal.Refused(said.join("\n")) }
     let packages = () -> .Ok((image_parts(package, entry, host_beside(kind))?).packages)
-    let at = linked_by(entry, kind, packages, () -> image_ask(package, entry, kind))?
-    in_force().left(at)
-    .Ok(at)
+    let ask = linked_by(entry, kind, packages, () -> image_ask(package, entry, kind))?
+    in_force().left(ask.at)
+    if ask.twin != null { in_force().left(ask.twin!) }
+    .Ok(ask.at)
 }
 
-/// Where the image `asked` says of the program at `entry` stands, linked: `packages` are those it stands in, which a refusal reads.
+/// The image `asked` says of the program at `entry`, linked: `packages` are those it stands in, which a refusal reads.
 fn linked_by(
     entry: string,
     kind: LinkKind,
     packages: fn() -> Result<List<string>, ImageRefusal>,
     asked: fn() -> Result<LinkAsk, ImageRefusal>,
-) -> Result<EngineLocation, ImageRefusal> {
+) -> Result<LinkAsk, ImageRefusal> {
     let ask = asked()?
     // an object the store lost is let go with the answers that named it, so asked again the units are made again
     let _ = linked_image(ask) catch {
@@ -272,7 +273,7 @@ fn linked_by(
             fail ImageRefusal.Stopped(unlinkable(entry, packages()?, kind, said))
         }
     }
-    .Ok(ask.at)
+    .Ok(ask)
 }
 
 /// The path of the image of `kind` of `package`'s program that begins at `first` in place of its entry: linked beside its
@@ -360,6 +361,12 @@ fn standing_image(package: string, entry: string, kind: LinkKind) -> EngineLocat
     made_in(package).at(joined_path(BUILD, image_name(package, entry, kind)))
 }
 
+/// Where the twin of its page's module stands, by the name a page asks for one by (runtime/dom/tasks.js).
+fn twin_image(package: string, entry: string) -> EngineLocation {
+    let own = standing_image(package, entry, LinkKind.Module)
+    own with { path: "${own.path.strip_suffix(".wasm") ?? own.path}.asyncify.wasm" }
+}
+
 /// The place an image of `package`'s program is made in: the package itself, or what is a lone file's own.
 fn made_in(package: string) -> EnginePlace { EnginePlace.Package(if package == LONE { LONE_MADE } else { package }) }
 
@@ -408,6 +415,7 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
         LinkAsk {
             kind: kind,
             at: standing_image(package, entry, kind),
+            twin: if kind == LinkKind.Module && parts.waits { twin_image(package, entry) } else { null },
             units: units,
             parts: homes.concat(chunks),
             words: linked.words,
@@ -485,18 +493,13 @@ fn unlinkable(entry: string, packages: List<string>, kind: LinkKind, said: strin
     if told.is_empty() || told.any(it == null) { said } else { told.map(it!).join("\n") }
 }
 
-/// Why a page's program that runs tasks has no module: a page that cannot suspend a stack runs none of it.
-fn page_waits(package: string) -> string {
-    "`${package}` runs tasks, and no page's module with tasks is made yet: a page that cannot suspend a stack needs one of its own beside it, which is avra-35ol.58.13"
-}
-
 /// Whether the runtime's row `name` has no body in a page's module.
 fn bodiless(name: string) -> bool { rt_sigs().any(it.name == name && !it.wasm) }
 
 /// Why a page's program that calls the runtime's `rows` is not linked.
 fn rows_bodiless(rows: List<string>) -> string {
     let named = rows.map("`${it}`").join(", ")
-    "a page's module has no body for ${named}: a task, a core, a wait on a file and memory shared between processes are this machine's, and a page's program that runs tasks is avra-35ol.58.13"
+    "a page's module has no body for ${named}: a core, a wait on a file, a signal and memory shared between processes are this machine's"
 }
 
 /// What `say` first says of one of `packages`; none where it says nothing of any.

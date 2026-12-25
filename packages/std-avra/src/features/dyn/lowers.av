@@ -25,6 +25,9 @@ const TABLE_AT: int = 0
 /// Where a `dyn` box holds its value, from this cell on.
 const VALUE_AT: int = 1
 
+/// What a method table is held as: a record, laid at its size and never grown, so each code is one load away.
+const TABLE: Layout = Layout.Boxed(BoxKind.Record)
+
 /// Where a method table holds the code of the trait's first method.
 const METHODS_AT: int = 1
 
@@ -74,7 +77,7 @@ export impl AvraLowering {
         let trait_head? = of.head() else { return self.unlaid_at(e, into) }
         if self.instancing != null && self.declared.implemented(own, of) == false { return self.refuse(e, unimplemented(avra_shown(own), avra_shown(of))) }
         let methods? = self.method_table(e, own, of) else { return null }
-        let addr = self.laid_static(methods, Layout.Boxed(BoxKind.List))
+        let addr = self.laid_static(methods, TABLE)
         let placed = self.trait_placed(trait_head)
         let held = if placed && !self.held_layout(v).one_cell() {
             let boxed? = self.boxed_record(e, Layout.Boxed(BoxKind.List), [v]) else { return null }
@@ -82,9 +85,7 @@ export impl AvraLowering {
         } else {
             v
         }
-        let box? = self.boxed_record(e, Layout.Boxed(BoxKind.Dyn), [addr, held]) else { return null }
-        if placed { let _ = placed_boxed(self, box) }
-        box
+        if placed { placed_boxed(self, e, addr, held) } else { self.boxed_record(e, Layout.Boxed(BoxKind.Dyn), [addr, held]) }
     }
 
     /// Whether the trait `trait_head` wears `@placed`: a `dyn` box of it is drawn under the frame of contexts where it
@@ -174,7 +175,7 @@ export impl AvraLowering {
     }
 
     /// The method table the `dyn` box `box` holds.
-    fn table_of(e: int, box: Reg) -> Reg? { self.slot(e, box, TABLE_AT, Layout.Boxed(BoxKind.List)) }
+    fn table_of(e: int, box: Reg) -> Reg? { self.slot(e, box, TABLE_AT, TABLE) }
 
     /// The members `name` a call on a value of `t`, given the nodes `given`, may reach where one `dyn` argument's own type
     /// chooses among them as the program runs: several, none of whose seats takes what is given. The typing admits such a
@@ -244,10 +245,14 @@ export impl AvraLowering {
     }
 }
 
-/// A placed box carries the frame of the contexts where it stands: stamped at boxing, entered at each call.
-export fn placed_boxed(cx: AvraLowering, box: Reg) -> Reg? {
+/// The `dyn` box of a placed trait: the method table at `addr`, the value `held`, then the frame of the contexts where it
+/// is made, entered at each call. It is made with room for the three.
+fn placed_boxed(cx: AvraLowering, e: int, addr: Reg, held: Reg) -> Reg? {
+    let room = cx.word(VALUE_AT + cx.held_layout(held).cells() + 1)
+    let box = cx.minted(Layout.Boxed(BoxKind.Dyn), (r) -> Ins.CallRt(r, "avra_array_sized", [room]))
+    for v in [addr, held] { cx.laid_in(e, box, v) }
     let _ = cx.row_called("avra_ctx_frame_pushed", [box], Layout.Void)
-    null
+    box
 }
 
 /// Running `run`, the placed box `me` enters its frame and every exit takes it back with `avra_ctx_back`: an

@@ -16,9 +16,36 @@ impl Emit {
                 let seats = self.rt_args(callee, args)
                 self.define(self.answered_as(dst, self.present_at(seats[0], seats[1])))
             }
+            callee == "avra_slot_get" && self.sized_box(args[0]) -> {
+                let seats = self.rt_args(callee, args)
+                self.define(self.answered_as(dst, self.cell_near(seats[0], seats[1])))
+            }
+            callee == "avra_slot_get_owned" && self.sized_box(args[0]) -> {
+                let seats = self.rt_args(callee, args)
+                let held = avra_llvm_build_int_to_ptr(
+                    self.b,
+                    self.cell_near(seats[0], seats[1]),
+                    avra_llvm_pointer_type(self.lc),
+                    "held",
+                )
+                let _ = self.call("avra_rc_retain", [held])
+                self.define(held)
+            }
             _ -> { return false }
         }
         true
+    }
+
+    /// Whether the box `r` holds is made at its size and never grows, so its cells stand right behind its list's struct:
+    /// each maker of one lays it so (runtime/avra_runtime.c's `array_laid`, a framed box, data).
+    fn sized_box(r: Reg) -> bool { made_at_size(self.layouts[r.index]) }
+
+    /// The word in the cell `i` of `box`, a sized one: one load, its place known from the box's own.
+    fn cell_near(box: ptr, i: ptr) -> ptr {
+        let i64t = avra_llvm_int64_type(self.lc)
+        let p = avra_llvm_pointer_type(self.lc)
+        let cells = self.stepped_to(self.struct_of([i64t, i64t, p, p, p]), box, [self.word(1)])
+        avra_llvm_build_load(self.b, i64t, self.stepped_to(i64t, cells, [i]), "field")
     }
 
     /// Whether something stands in the cell `i` of `box`, one its reader has found or its type proves is there: a box that

@@ -135,6 +135,7 @@ use features.members.receivers.{AvraLowering as ReceiversLowering, AvraPathFrom,
 use paths.{AvraLowering as PathsLowering, reaches_held, takes_held}
 use features.components.lowers.{AvraLowering as ComponentsLowering, AvraNamedMember, loose_in}
 use features.components.default_reads.{AvraDefaultRead}
+use features.generics.read_over.{AvraLowering as ReadOverLowering, AvraReadOver}
 use voices.{UNLEARNED}
 use features.absence.voices.{NULLABLE_COMPARED, NULLABLE_MEMBER}
 use gate.{gate_refused, unread_of}
@@ -167,7 +168,8 @@ use layouts.{
     seat_word,
 }
 use features.annotations.marks.{AvraMarkArg, moved_aside, moved_key}
-use features.annotations.voices.{unfilled, unhashable}
+use features.annotations.voices.{unhashable}
+use features.quotes.voices.{quote_homeless}
 use meta_value.{AvraLowering as MetaLowering, AvraMetaValue}
 use features.unions.apart.{AvraLowering as ApartLowering}
 use features.unions.lowers.{AvraLowering as UnionLowering}
@@ -231,6 +233,7 @@ use standing.{written_at}
 use verbs.{verb_received}
 use package.{AvraPackage}
 use calls.{AvraCallSite, AvraCallee, AvraOn, AvraResolution, AvraResolved}
+use quote_holes.{AvraHoleFill, AvraQuotes}
 use readings.{AVRA_LOWERING, AVRA_TYPING}
 
 /// One body being lowered: its typed file, the grammar's lowerings, how its types lay out, and what it has emitted — each
@@ -285,6 +288,8 @@ export type AvraLowering = {
     /// Whether the fn a symbol names may keep the fn value its argument at a place holds past the call — `received`
     /// where the call hands the receiver first.
     seat_escapes: fn(AvraSymbol, int, bool, bool) -> bool = (_s, _at, _received, _on) -> true,
+    /// The seats the fn a symbol names is read over any type of their trait at; none where none is.
+    read_over: fn(AvraSymbol) -> AvraReadOver? = (_s) -> null,
     /// The text of the file an `embed` literal names beside the definition's file, or why none can be read.
     embed: fn(string) -> Result<string, AvraVoice> = (_rel) -> .Err(embed_unplaced()),
     /// The lookup static of a head marked `@plans(field)` for a field, as the file sees it; none where it declares none.
@@ -292,6 +297,8 @@ export type AvraLowering = {
     /// The nodes whose closures are laid in the frame: each a lambda, or an argument its pronoun makes one, handed to a
     /// seat its callee only calls.
     in_frame: List<int> = [],
+    /// The nodes whose values stay of their own type whatever seat they fill: what a callee read over that type takes.
+    as_own: List<int> = [],
     /// Each top-level const by the node of its name: the symbol of the unit that answers it.
     consts: Map<int, string>,
     /// The top-level bare instances of the entry file, by the node of their name: built where written.
@@ -621,6 +628,8 @@ export type AvraPieceSeen = {
     /// Whether the fn a symbol names may keep the fn value its argument at a place holds past the call — `received`
     /// where the call hands the receiver first.
     seat_escapes: fn(AvraSymbol, int, bool, bool) -> bool = (_s, _at, _received, _on) -> true,
+    /// The seats the fn a symbol names is read over any type of their trait at; none where none is.
+    read_over: fn(AvraSymbol) -> AvraReadOver? = (_s) -> null,
     /// The text of the file an `embed` literal names beside the definition's file, or why none can be read.
     embed: fn(string) -> Result<string, AvraVoice> = (_rel) -> .Err(embed_unplaced()),
     /// The lookup static of a head marked `@plans(field)` for a field, as the file sees it; none where it declares none.
@@ -631,11 +640,6 @@ export type AvraPieceSeen = {
     parks: fn(AvraSymbol) -> bool = (_s) -> true,
     waits: fn(AvraSymbol) -> bool = (_s) -> true,
 }
-
-/// A converter a quote's hole is filled through: the seat it stands in, as the mark spells it; the type of value it
-/// takes; the fn that makes the hole's node of it.
-@Encoded
-export type AvraHoleFill = { seat: string, takes: SyntaxType, head: SyntaxHead }
 
 /// A definition lowered: what it lowered to, and each instance its calls want.
 @Encoded
@@ -756,6 +760,7 @@ fn started_typed(
             package_fns: seen.package_fns,
             linked_fns: seen.linked_fns,
             seat_escapes: seen.seat_escapes,
+            read_over: seen.read_over,
             embed: seen.embed,
             plans: seen.plans,
             consts: consts_in(file.meant.tree),
@@ -1005,7 +1010,7 @@ impl AvraLowering {
     /// The type of the seat node `e` fills, in the instance being lowered; none where it fills none.
     fn seat_type(e: int) -> SyntaxType? {
         let seat? = self.file.types.seats[e] else { return null }
-        self.instance_type(seat)
+        if self.as_own.contains(e) { null } else { self.instance_type(seat) }
     }
 
     /// The register node `e` answers in, laid out as the seat it fills where it fills one — a `Ref` it
@@ -2018,25 +2023,6 @@ impl AvraLowering {
     /// The text node `n` spans.
     fn text_of(n: int) -> string { self.file.meant.tree.text_of(n) }
 
-    /// The arguments `given` to the fn node `callee` names, each lowered and laid out as the seat `at` places it at — an
-    /// argument a seat `writes` through handed its box opened, as `handed_in_turn` hands it; none where any answers
-    /// nothing.
-    fn seated_args(
-        callee: int,
-        given: List<int>,
-        at: List<int>,
-        writes: List<bool> = [],
-        states: List<bool> = [],
-    ) -> List<AvraValue>? {
-        let seats = avra_seats(self.read_type(callee))
-        self.handed_in_turn(
-            given,
-            [writes.get(j) ?? false for j in at],
-            [states.get(j) ?? false for j in at],
-            (i) -> self.seat_lowered_for(seats, at[i]),
-        )
-    }
-
     /// Each of the arguments `given` by its place among them: none (-1) for each where any is passed by its name.
     fn places(given: List<int>) -> List<int> {
         let named = given.any((a) -> self.argument_name(a) != null)
@@ -2657,13 +2643,13 @@ fn templated(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
     let whole = cx.type_of(e)
     let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
     let node? = avra_answer(cx.fields(whole)?.members?.first() ?? whole) else { return cx.unlaid_at(e, whole) }
-    let definer? = cx.quote_definer() else { return cx.refuse_built(e, homeless_quote()) }
-    let package? = definer.package else { return cx.refuse_built(e, homeless_quote()) }
+    let definer? = cx.quote_definer() else { return cx.refuse(e, quote_homeless()) }
+    let package? = definer.package else { return cx.refuse(e, quote_homeless()) }
     let span? = cx.spanned(e) else { return cx.refuse(e, unwritten_quote()) }
     let text = cx.file.source.text.substring(span.from, span.to)
     let opens = text.index_of("{") + 1
-    let holes = cx.holes_in(e)
-    let cuts = holes.map((h) -> cx.spanned(cx.cut_at(h)))
+    let holes = cx.quotes().holes_in(e)
+    let cuts = holes.map((h) -> cx.spanned(cx.quotes().cut_at(h)))
     if cuts.any(it == null) { return cx.refuse(e, unwritten_quote()) }
     let starts = [opens].concat(cuts.map(it!.to - span.from))
     let ends = cuts.map(it!.from - span.from).concat([text.length - 1])
@@ -3133,26 +3119,15 @@ impl AvraLowering {
         null
     }
 
-    /// The holes of the quote `e`, in the order written: each that stands in no other hole of it — a hole around the
-    /// quote itself, which a quote nested in a hole has, is outside it.
-    fn holes_in(e: int) -> List<int> {
-        let tree = self.file.meant.tree
-        let from = e - tree.size(e) + 1
-        let outer = tree.enclosing(self.lowering.unquoted)
-        [n for n in from..e if tree.flagged(n, self.lowering.unquoted) && (outer[n] < from || outer[n] > e)]
-    }
+    /// The quotes of this file.
+    fn quotes() -> AvraQuotes { AvraQuotes { tree: self.file.meant.tree, lowering: self.lowering, fills: self.fills } }
 
     /// The node the hole `h` makes of its value, through the fill `@std.meta` declares for the type of its value in the
     /// outermost seat it stands in that takes one; refused, naming the outermost, where none does.
     fn hole_filled(h: int, node: SyntaxType) -> Reg? {
-        let seats = if self.spread(h) { self.spread_seats(h) } else { self.seats_of(h) }
-        let at = h - 2
-        let t = self.type_of(at)
-        let f? = seats.find_map((s) -> self.fills.find((f) -> f.seat == s && f.takes == t)) else {
-            let seat? = seats.first() else { return self.refuse(h, seatless(avra_shown(t))) }
-            let takes = [avra_shown(f.takes) for f in self.fills if seats.contains(f.seat)]
-            return self.refuse(h, unfilled(seat, avra_shown(t), takes))
-        }
+        let quotes = self.quotes()
+        let at = quotes.value_of(h)
+        let f? = quotes.filled_by(h, self.type_of(at)) else { return self.refuse(h, quotes.unfit(h, self.type_of(at))) }
         let v? = self.lowered(at) else { return null }
         self.called(
             h,
@@ -3160,70 +3135,6 @@ impl AvraLowering {
             made_args([v]),
             avra_layout(node, self.laying) ?? Layout.Word,
         )
-    }
-
-    /// The node the quote's text is cut at for the hole `h`: the hole, or the spread over it, whose `..` its run takes.
-    fn cut_at(h: int) -> int {
-        let top = self.covering_top(h)
-        if self.spread_over(top) { top + 1 } else { h }
-    }
-
-    /// Whether the node after `top` spreads it and holds nothing else.
-    fn spread_over(top: int) -> bool {
-        top + 1 < self.file.meant.tree.count() && self.text_of(top + 1) == "..${self.text_of(top)}"
-    }
-
-    /// The seats the run `h` stands in: a written run's statement seat where it stands whole — never an expression's — then
-    /// the one its spread plays (members, where a wrapper's are spliced), then a run.
-    fn spread_seats(h: int) -> List<string> {
-        let seats = self.fills.map(it.seat)
-        if self.written_run(h) {
-            return [RUN_SEAT].concat(self.seats_of(h).filter((s) -> s == STATEMENT_SEAT))
-        }
-        let played = self.played_at(self.cut_at(h), seats)
-        [s! for s in [played] if s != null].concat([RUN_SEAT])
-    }
-
-    /// Whether the hole `h` is a run: written `\${..xs}`, or spread as `..\${xs}` where nothing else stands beside it.
-    fn spread(h: int) -> bool {
-        let top = self.covering_top(h)
-        self.written_run(h) || self.spread_over(top)
-    }
-
-    /// Whether the hole `h` writes its run in the hole itself: `\${..xs}`.
-    fn written_run(h: int) -> bool { self.text_of(h).starts_with("\${..") }
-
-    /// The seats the hole `h` stands in, outermost first: each the nodes spanning the hole alone play, in the order each
-    /// rule lists them — a hole that is a whole statement is an expression too — else those the nearest rule around it
-    /// plays.
-    fn seats_of(h: int) -> List<string> {
-        let seats = self.fills.map(it.seat)
-        let top = self.covering_top(h)
-        let whole = [s for i in 0..top - h + 1 for s in self.plays_at(top - i, seats)]
-        if !whole.is_empty() { return whole }
-        let seated = self.lowering.plays.having((p) -> p.any((r) -> seats.contains(r)))
-        let around = self.file.meant.tree.enclosing(seated)[h]
-        if around < 0 { [] } else { self.plays_at(around, seats) }
-    }
-
-    /// The seat among `seats` the rule of node `n` plays first; none where it plays none, or `n` is a token.
-    fn played_at(n: int, seats: List<string>) -> string? { self.plays_at(n, seats).first() }
-
-    /// The seats among `seats` the rule of node `n` plays, in the order it lists them — a pattern is a name it binds,
-    /// then the code it stands for; none for a token.
-    fn plays_at(n: int, seats: List<string>) -> List<string> {
-        let r? = self.file.meant.tree.rule_of(n) else { return [] }
-        self.lowering.plays.at(r).filter((p) -> seats.contains(p))
-    }
-
-    /// The outermost node around `n` spanning nothing else — `n` itself where none does. The nodes between are each the
-    /// next in postorder, one larger.
-    fn covering_top(n: int) -> int {
-        let tree = self.file.meant.tree
-        mut top = n
-        // a postorder parent is the next node, one larger, where it holds nothing else
-        while top + 1 < tree.count() && tree.size(top + 1) == tree.size(top) + 1 { top = top + 1 }
-        top
     }
 
     /// Whether the binding `d` is this body's own: a cell, a box or a value lowered here.
@@ -3972,9 +3883,16 @@ fn callee_called(
     if !cx.exclusive(e, given, seated_at(names ?? [], writes, states, placed)) { return null }
     if callee is .Closure && at.held == null && at.late == null && !cx.root_primed(at.node) { return null }
     let framing = cx.framed_args(callee, given, placed, false, writes.any(it))
-    let xs? = (cx with { in_frame: framing }).seated_args(at.node, given, placed, writes, states) else { return null }
-    let calling = cx with { lending: cx.states_lent(given, placed.map((j) -> writes.get(j) ?? false), null) }
     let seats = avra_seats(cx.read_type(at.node))
+    let over = cx.callee_over(at.node, callee, seats, given, placed)
+    let xs? = (cx with { in_frame: framing, as_own: over.kept }).seated_args(
+        over.seats,
+        given,
+        placed,
+        writes,
+        states,
+    ) else { return null }
+    let calling = cx with { lending: cx.states_lent(given, placed.map((j) -> writes.get(j) ?? false), null) }
     match callee {
         .Closure -> {
             let args? = cx.seated_in_turn(e, seats, xs, placed) else { return null }
@@ -3994,10 +3912,10 @@ fn callee_called(
         },
         .Defined(_) -> {
             let named = cx.text_of(at.node)
-            let symbol = cx.instanced(at.node, named)
+            let symbol = over.own ?? cx.instanced(at.node, named)
             let filled? = cx.seats_filled(
                 e,
-                seats,
+                over.seats,
                 names!,
                 (j) -> symbol with { defaulted: j },
                 given,
@@ -4009,7 +3927,7 @@ fn callee_called(
                 filled.xs,
                 writes,
                 l,
-                (w) -> cx.called(e, symbol, filled, w, written: named),
+                (w) -> cx.called(e, over.symbol ?? symbol, filled, w, written: named),
                 (j) -> cx.seat_place(given, placed, j),
             )
         },
@@ -5216,30 +5134,8 @@ fn unslotted() -> AvraVoice { AvraVoice { said: "defect: a value of more than on
 /// An element stands in a list.
 export fn unlisted() -> AvraVoice { AvraVoice { said: "an element is lowered into the list it stands in" } }
 
-/// What is said of a quote no declaration holds.
-fn homeless_quote() -> AvraVoice {
-    AvraVoice {
-        said: "a quote stands inside a declaration — the fn it is the answer of — so what it makes is said where it was written",
-        help: "move the quote into a fn that answers it",
-    }
-}
-
 /// What is said of a quote its declaration's text does not hold.
 fn unwritten_quote() -> AvraVoice { AvraVoice { said: "a quote stands nowhere in its declaration's text", cause: AvraCause.Defect } }
-
-/// A hole standing where `@std/meta` fills no seat.
-fn seatless(t: string) -> AvraVoice {
-    AvraVoice {
-        said: "a `\${…}` hole stands nowhere `@std/meta` fills, so its `${t}` has no node to become",
-        help: "write the hole where an expression, a name, a type or a statement stands",
-    }
-}
-
-/// The seat a hole written `\${..xs}` stands in: a run of nodes, whatever rule holds it.
-const RUN_SEAT: string = "HoleSeat.Run"
-
-/// The seat a hole stands in where a whole statement holds it alone.
-const STATEMENT_SEAT: string = "HoleSeat.Statement"
 
 /// What is said of a value written into a box that is more than one word.
 fn uncrossed(l: string) -> AvraVoice { AvraVoice { said: "a value laid out `${l}` is more than one word, and no box holds one yet" } }
@@ -5965,6 +5861,8 @@ export type AvraInstanced = {
     filling: List<SyntaxType>,
     names: List<string> = [],
     self_type: SyntaxType? = null,
+    /// The seats it is read over any type of a trait at, where its own text names no parameter (features/generics/read_over.av).
+    over: List<int> = [],
 }
 
 impl AvraInstanced {

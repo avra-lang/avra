@@ -1,7 +1,7 @@
 //! GENERICS' TYPING LAWS: a type parameter is its binder's alone — lowering reads a method's type parameters by name, so the
 //! impl's and its method's cannot share one — and one bounded by a trait is filled by a type that implements it. A place
 //! handed to a seat that writes it is of the seat's own type. A value made anew for its seat on each turn of a loop is said.
-use @std.syntax.{FN, SPREAD, SyntaxType}
+use @std.syntax.{FN, SyntaxType}
 use avra.{
     AvraArgument,
     AvraGeneric,
@@ -16,12 +16,13 @@ use avra.{
     parse_avra_rule_id_while_,
 }
 use called.{AvraTypedFile as CalledFile}
+use features.generics.crossings.{AvraTypedFile as CrossingFile, holds_others}
 use features.generics.voices.{arguments_past, bound_unmet, remade_each}
 use held_as.{AvraLayers as HeldLayers, AvraLaying as HeldLaying, avra_written_type}
 use impl_lookup.{AvraLayers, AvraScheme}
 use items.{AvraVoice, avra_shown}
 use laws.{AvraFault, law, warning}
-use layouts.{avra_defaulted, avra_seats, avra_unmarked}
+use layouts.{avra_seats}
 use looped.{turned_within}
 use member_reach.{own_places}
 use types.{AvraTypedFile}
@@ -52,47 +53,13 @@ fn written_apart(t: AvraTypedFile, e: int) -> List<AvraFault> {
 fn remade_each_turn(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
     let laying = t.seen.laying()
-    [AvraFault { at: c.at, voice: remade_each(avra_shown(c.own), avra_shown(c.seat)) } for n in e - tree.size(e) + 1..e for c in t.crossings(n) if laying.remade(c.own, c.seat) &&
+    [AvraFault { at: c.at, voice: remade_each(avra_shown(c.own), avra_shown(c.seat)) } for n in e - tree.size(e) + 1..e for c in t.crossings(n, holds_others) if !c.seat.open() &&
+        laying.remade(c.own, c.seat) &&
         laying.seen(c.own).head() != FN &&
         t.seen.held_as(c.own, c.seat) == true if turned_within(tree, c.at) == e]
 }
 
-/// A value of the type `own`, standing at the node `at`, that fills a seat of another type.
-type AvraCrossing = { at: int, own: SyntaxType, seat: SyntaxType }
-
 impl AvraTypedFile {
-    /// Each value the node `n` hands to a seat of another type, both known whole, that holds others: itself, where it fills
-    /// one, and each argument of the call it is, which its fn's seats take. The fn is read only where an argument holds any.
-    fn crossings(n: int) -> List<AvraCrossing> {
-        let seat = self.typed.seat_at(n)
-        let own = if seat == null { null } else { self.crossing_at(n, seat) }
-        let first = if own == null { [] } else { [own!] }
-        let callee? = self.callee_of(n) else { return first }
-        let given = AvraStep { tree: self.meant.tree, at: n }.argument()
-        let holding = [i for i, a in given for value in [a.expr()] if value != null && self.holds_others(value!.at)]
-        if holding.is_empty() { return first }
-        let seats = avra_seats(self.seen.laying().seen(self.typed.type_at(callee)))
-        first.concat(
-            [c! for i in holding for c in [
-                self.crossing_at(
-                    given[i].expr()!.at,
-                    seat_taken(seats.get(self.seat_given(n, callee, given[i], i))),
-                ),
-            ] if c != null],
-        )
-    }
-
-    /// Whether the value at `at` is of a type over others, so holds what a seat could lay out otherwise.
-    fn holds_others(at: int) -> bool { !self.typed.type_at(at).args().is_empty() }
-
-    /// The value at `at` filling `seat`; none where it fills none, holds no others, is of that very type, or either is
-    /// still open.
-    fn crossing_at(at: int, seat: SyntaxType?) -> AvraCrossing? {
-        let into? = seat else { return null }
-        let own = self.typed.type_at(at)
-        if own.args().is_empty() || own == into || own.open() || into.open() { null } else { AvraCrossing { at: at, own: own, seat: into } }
-    }
-
     /// The fault of the argument `a`, handed to `seat`; none where the seat writes it as it is, typing says
     /// it of the value alone, or it spreads a record, which fills no place.
     fn place_apart(a: AvraArgument, seat: SyntaxType?) -> AvraFault? {
@@ -105,13 +72,6 @@ impl AvraTypedFile {
         if self.seen.written_as(own, of) != false || self.seen.held_within(own, into) != null { return null }
         AvraFault { at: value.at, voice: self.seen.laying().written_said(own, into) }
     }
-}
-
-/// What the seat `s` takes of one argument: an item, where it takes the rest of them.
-fn seat_taken(s: SyntaxType?) -> SyntaxType? {
-    let t? = s else { return null }
-    let bare = avra_unmarked(t)
-    if bare.head() == SPREAD { bare.args()[0].args().first() } else { avra_defaulted(bare) ?? bare }
 }
 
 /// The name at `e` of `t`, read with more type arguments than what it resolves to takes.

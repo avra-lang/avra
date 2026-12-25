@@ -1,0 +1,71 @@
+//! THE SITE OF A TOOL: the package whose generators a tool runs. It is read as itself reads: its library, and the tests its
+//! generators reach.
+use @std.engine.marks.{question}
+use features.annotations.generated.{AvraPackage as GeneratedPackage}
+use features.manifest.package.{AvraPackage as ManifestPackage}
+use imports.{modules_of}
+use items.{AvraImport, AvraSourceFile}
+use module_names.{AvraPackage as ModuleNames}
+use package.{AvraPackage, AvraPart}
+use types.{module_dir}
+use walks.{walked}
+
+export impl AvraPackage {
+    /// Whether `p` is a site of this package: this one is a generator's tool, and its program imports `p`.
+    fn site(p: string) -> bool { self.as_site() && self.imports_package(p) }
+
+    /// Whether a written file of this package imports the package `p`: one answer a package, so one more import of
+    /// another, or of another name, moves nothing that asks it.
+    @question
+    fn imports_package(p: string) -> bool { self.listed().any((f) -> !self.imports_of(f, p).is_empty()) }
+
+    /// What this tool reads of its site `p`: the library, and the tests its generators reach where they reach any.
+    fn site_parts(p: string) -> List<AvraPart> {
+        let tests = self.site_reached(p)
+        [AvraPart.Package].concat(if tests.is_empty() { [] } else { [AvraPart.Reached(tests)] })
+    }
+
+    /// THE TESTS A TOOL'S GENERATORS REACH of its site `p`: each test file an import of this tool from `p` names — by its
+    /// own module, or by its directory's and a name it declares — then each file of the same directory declaring a name
+    /// one of those may write, closed over: a reachability closure over the directory's file graph, each file met once
+    /// (O(files + reads)), so an unrelated spec file, a program of its own, never joins and its names never meet the
+    /// generator's.
+    @question
+    fn site_reached(p: string) -> List<string> {
+        let site = AvraPackage { name: p }
+        let root = site.source_root()
+        let tests = site.written_in(AvraPart.Tests)
+        let imports = [i for f in self.listed() for i in self.imports_of(f, p)]
+        let seeds = [t.path() for t in tests if imports.any((i) -> site.imported_from(i, t, root))]
+        walked(seeds, (path) -> site.reached_beside(path, tests, root)).keys()
+    }
+
+    /// The imports the file `f` of this package makes of the package `p`: one answer a file, so an edit that moves none
+    /// asks no site again.
+    @question
+    fn imports_of(f: AvraSourceFile, p: string) -> List<AvraImport> {
+        [i! for face in self.head(f) for i in [face.import] if i != null && i!.package == p]
+    }
+
+    /// Whether the import `i` names the test file `t`: by the file's own module, or by its directory's and a name it
+    /// declares.
+    fn imported_from(i: AvraImport, t: AvraSourceFile, root: string) -> bool {
+        let modules = modules_of(t.path(), root)
+        let path = i.path.join(".")
+        path == modules[0] ||
+            modules.length > 1 &&
+                path == modules[1] &&
+                i.names.any((n) -> self.file_declared(t).contains(i.renamed.get(n) ?? n))
+    }
+
+    /// Each test file of `tests` beside the file at `path`, in its directory, declaring a name that file may write and
+    /// neither declares nor imports: such a name is its own, so a sibling's of that name is never what it reads.
+    fn reached_beside(path: string, tests: List<AvraSourceFile>, root: string) -> List<string> {
+        let file = AvraSourceFile.Written(path)
+        let own = self.own_names(file)
+        let writes = self.names_written(file).filter((n) -> !own.has(n))
+        [t.path() for t in tests if t.path() != path &&
+            module_dir(t.path(), root) == module_dir(path, root) &&
+            self.file_declared(t).any((n) -> writes.contains(n))]
+    }
+}

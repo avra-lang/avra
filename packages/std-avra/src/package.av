@@ -44,7 +44,7 @@ use generator.{AvraGenerator}
 use tabled.{tabled_at}
 use worded.{AvraMeantRules, REF, expanded_fill, expansion_key, grammar_read, worded_at}
 use @std.relation.engine.{list_cell}
-use @std.text.{LineStarts, cells, graphemes, line_starts, repeat}
+use @std.text.{LineStarts, line_starts}
 use features.ctxs.lowers.{context_named}
 use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use lowers.{
@@ -52,7 +52,6 @@ use lowers.{
     AvraBuiltSaid,
     AvraFrameRead,
     AvraFrameReads,
-    AvraHoleFill,
     AvraInstanceCall,
     AvraInstanced,
     AvraLowered,
@@ -100,7 +99,8 @@ use features.collected.laws.{AvraPackage as CollectedPackage}
 use features.annotations.laws.{AvraTaken, TAKEN}
 use features.annotations.told.{AvraPackage as ToldPackage}
 use features.annotations.composed.{AvraPackage as ComposedPackage}
-use features.ctxs.parks.{
+use tool_site.{AvraPackage as ToolSitePackage}
+use parks.{
     AvraBodyCalls,
     AvraPackage as ParksPackage,
     AvraReach,
@@ -117,6 +117,8 @@ use features.consts.package.{AvraPackage as ConstsPackage}
 use features.consts.unsettled.{AvraPackage as UnsettledPackage}
 use unwritten.{AvraPackage as UnwrittenPackage}
 use features.components.default_reads.{AvraPackage as DefaultReadsPackage}
+use features.generics.read_over.{AvraPackage as ReadOverPackage}
+use source_window.{columns, window}
 use features.components.slots.{AvraPackage as SlotsPackage}
 use features.components.{
     AvraComponentNames,
@@ -200,6 +202,7 @@ use layer_index.{
 use importing.{AvraPackage as ImportingPackage}
 use laid_reads.{AvraPackage as LaidPackage, laid_at_home}
 use layouts.{LIST, avra_defaulted, avra_seats}
+use quote_holes.{AvraHoleFill}
 use names.{AVRA_SCOPING, OWNED, avra_resolved, names_in, names_once}
 use names_apart.{AvraPackage as NamedPackage}
 use run_order.{in_file_order, in_run}
@@ -364,54 +367,7 @@ impl AvraPackage {
     /// library and the tests its generators reach — a tool is its site's — so another read by a tool's import where
     /// `tested`, and every other package's library, never its tests.
     fn parts_for(p: string, parts: List<AvraPart>, tested: bool = false) -> List<AvraPart> {
-        if p == self.name { parts } else if tested || self.sites().contains(p) { self.site_parts(p) } else { [AvraPart.Package] }
-    }
-
-    /// What this tool reads of its site `p`: the library, and the tests its generators reach.
-    fn site_parts(p: string) -> List<AvraPart> { [AvraPart.Package, AvraPart.Reached(self.site_reached(p))] }
-
-    /// THE TESTS A TOOL'S GENERATORS REACH of its site `p`: each test file an import of this tool from `p` names — by its
-    /// own module, or by its directory's and a name it declares — then each file of the same directory declaring a name
-    /// one of those may write, closed over: a reachability closure over the directory's file graph, each file met once
-    /// (O(files + reads)), so an unrelated spec file, a program of its own, never joins and its names never meet the
-    /// generator's.
-    @question
-    fn site_reached(p: string) -> List<string> {
-        let site = AvraPackage { name: p }
-        let root = site.source_root()
-        let tests = site.written_in(AvraPart.Tests)
-        let imports = [i for f in self.listed() for i in self.imports_of(f, p)]
-        let seeds = [t.path() for t in tests if imports.any((i) -> site.imported_from(i, t, root))]
-        walked(seeds, (path) -> site.reached_beside(path, tests, root)).keys()
-    }
-
-    /// The imports the file `f` of this package makes of the package `p`: one answer a file, so an edit that moves none
-    /// asks no site again.
-    @question
-    fn imports_of(f: AvraSourceFile, p: string) -> List<AvraImport> {
-        [i! for face in self.head(f) for i in [face.import] if i != null && i!.package == p]
-    }
-
-    /// Whether the import `i` names the test file `t`: by the file's own module, or by its directory's and a name it
-    /// declares.
-    fn imported_from(i: AvraImport, t: AvraSourceFile, root: string) -> bool {
-        let modules = modules_of(t.path(), root)
-        let path = i.path.join(".")
-        path == modules[0] ||
-            modules.length > 1 &&
-                path == modules[1] &&
-                i.names.any((n) -> self.file_declared(t).contains(i.renamed.get(n) ?? n))
-    }
-
-    /// Each test file of `tests` beside the file at `path`, in its directory, declaring a name that file may write and
-    /// neither declares nor imports: such a name is its own, so a sibling's of that name is never what it reads.
-    fn reached_beside(path: string, tests: List<AvraSourceFile>, root: string) -> List<string> {
-        let file = AvraSourceFile.Written(path)
-        let own = self.own_names(file)
-        let writes = self.names_written(file).filter((n) -> !own.has(n))
-        [t.path() for t in tests if t.path() != path &&
-            module_dir(t.path(), root) == module_dir(path, root) &&
-            self.file_declared(t).any((n) -> writes.contains(n))]
+        if p == self.name { parts } else if tested || self.site(p) { self.site_parts(p) } else { [AvraPart.Package] }
     }
 
     /// Places each package this one reaches where this run says it lies, nearest first: each it is read with (`placed_beside`),
@@ -931,11 +887,11 @@ impl AvraPackage {
     /// The names the items of the file `file` bring.
     fn own_brings(file: AvraSourceFile) -> List<string> { [n for f in self.faces(file) for n in f.brings] }
 
-    /// The item `f` as this package reads it: an import of a package whose sites this package runs generators for read
-    /// as those sites read it, private names and all — a tool is its site's.
+    /// The item `f` as this package reads it: a generator's tool reads an import as the package it names does, private
+    /// names and all — a tool is its site's.
     fn site_read(f: AvraFace) -> AvraFace {
         let i? = f.import else { return f }
-        if !self.sites().contains(i.package ?? "") { return f }
+        if i.package == null || !self.as_site() { return f }
         f with { import: i with { hygienic: true } }
     }
 
@@ -1332,7 +1288,7 @@ impl AvraPackage {
             at,
             i!,
             self.import_reader(() -> self.sources().contains(file), file, i!),
-            self.sites().contains(i!.package!),
+            self.as_site(),
         )]
     }
 
@@ -1345,7 +1301,7 @@ impl AvraPackage {
 
     /// The laws the import `i`, item `at` of file `f` of a package that imports this one, breaks, read by `reader`: a
     /// package a `use` names by one word, no such package, one placed under a name its manifest does not give it — but a
-    /// tool's site, read by the name its `[tool] sites` gives it — its tests, but by a tool of it, no such module
+    /// tool's site, read by a name of the tool's own — its tests, but by a tool of it, no such module
     /// of it, a name it does not declare or keeps private; none where what the module declares cannot be known — a head of
     /// a file of it does not parse, or a file generates. A hygienic import is the compiler's own, and may name the very
     /// package it stands in.
@@ -1752,7 +1708,7 @@ impl AvraPackage {
     @whole("a definition is its texts: one of them moved is another definition")
     fn definition_typed(file: AvraSourceFile, texts: List<string>) -> AvraDefinitionSaid {
         let types = self.typed_items(file, texts)
-        AvraDefinitionSaid { refused: types.said, warned: types.warned, astray: self.reaches_astray(file, texts) }
+        AvraDefinitionSaid { refused: types.said, warned: self.still_remade(file, texts, types.warned), astray: self.reaches_astray(file, texts) }
     }
 
     /// Each definition of the file `file`: each item that stands alone, an impl's each method one, then its statements
@@ -2017,6 +1973,7 @@ impl AvraPackage {
                 received,
                 on,
             ),
+            read_over: self.read_over,
             embed: (rel: string) -> self.embed_text(file, rel),
             plans: (h: SyntaxHead, f: string) -> self.plan_lookup(file, h, f),
             structural: structural,
@@ -2114,7 +2071,7 @@ impl AvraPackage {
         let owner = AvraPackage { name: p }
         if p == self.name {
             self.marked_in(mark, self.files_wearing_at(entry, mark) ?? [])
-        } else if self.sites().contains(p) {
+        } else if self.site(p) {
             owner.marked_in(mark, owner.files_in(self.site_parts(p)))
         } else {
             owner.library_marked(mark)
@@ -2136,7 +2093,7 @@ impl AvraPackage {
     fn linked_files(p: string, entry: string?) -> List<AvraSourceFile> {
         if p == self.name {
             self.program_files(entry)
-        } else if self.sites().contains(p) {
+        } else if self.site(p) {
             AvraPackage { name: p }.files_in(self.site_parts(p))
         } else {
             AvraPackage { name: p }.library()
@@ -2283,7 +2240,7 @@ impl AvraPackage {
             let a? = work.ask(symbol) else { continue }
             let d = a.ask.definer
             let owner = AvraPackage { name: d.package }
-            let made = owner.definition(d)
+            let made = owner.definition(d) with { texts: owner.instance_texts(d, a.instance) }
             let p = owner.linked_piece(
                 d,
                 a.instance,
@@ -3392,73 +3349,6 @@ export fn without(f: AvraFace, taken: fn(string) -> bool) -> AvraFace {
 fn local_word(i: AvraImport, original: string) -> string {
     for local, word in i.renamed { if word == original { return local } }
     original
-}
-
-/// How many columns a tab advances to.
-const TAB: int = 4
-
-/// How many terminal cells `s` takes drawn from column zero, each tab reaching the next stop of four.
-fn columns(s: string) -> int {
-    mut col = 0
-    for g in graphemes(s) {
-        if g == "\t" { col = col + TAB - col % TAB } else { col = col + cells(g) }
-    }
-    col
-}
-
-/// `s` with each tab drawn as spaces to the next stop of four.
-fn tabs_shown(s: string) -> string {
-    mut out = ""
-    mut col = 0
-    for g in graphemes(s) {
-        if g == "\t" {
-            let n = TAB - col % TAB
-            out = out + repeat(" ", n)
-            col = col + n
-        } else {
-            out = out + g
-            col = col + cells(g)
-        }
-    }
-    out
-}
-
-/// The lines `s` covers of `text`, numbered, with carets under the cells it covers on each; a span past the end stops
-/// at the end, and a span covering no cell marks one caret where it stands.
-fn window(text: string, lines: LineStarts, s: AvraSpan) -> string {
-    let from = if s.from < 0 { 0 } else if s.from > text.length { text.length } else { s.from }
-    let to = if s.to < from { from } else if s.to > text.length { text.length } else { s.to }
-    let first = lines.line_of(from)
-    let last = if to > from { lines.line_of(to - 1) } else { first }
-    let width = "${last + 1}".length
-    let gutter = repeat(" ", width)
-    let stop = last + 1
-    [window_line(text, lines, from, to, i, width, gutter) for i in first..stop].join("")
-}
-
-/// The line `i` of `text`, its number in a gutter `width` wide, and the carets under what `from`..`to` covers on it.
-fn window_line(
-    text: string,
-    lines: LineStarts,
-    from: int,
-    to: int,
-    i: int,
-    width: int,
-    gutter: string,
-) -> string {
-    let start = lines.starts[i]
-    let stop = if i + 1 < lines.starts.length { lines.starts[i + 1] - 1 } else { text.length }
-    let at = from - start
-    let left = if at < 0 { 0 } else if at > stop - start { stop - start } else { at }
-    let until = to - start
-    let right = if until < left { left } else if until > stop - start { stop - start } else { until }
-    let marks = if right > left {
-        columns(text.substring(start, start + right)) - columns(text.substring(start, start + left))
-    } else {
-        0
-    }
-    let number = "${i + 1}"
-    "\n ${gutter} |\n ${repeat(" ", width - number.length)}${number} | ${tabs_shown(text.substring(start, stop))}\n ${gutter} | ${repeat(" ", columns(text.substring(start, start + left)))}${repeat("^", if marks > 0 { marks } else { 1 })}"
 }
 
 /// The module whose generators made the companion `file`: none for a written file, or the companion of its formats.

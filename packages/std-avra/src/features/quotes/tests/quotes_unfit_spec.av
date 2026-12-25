@@ -1,0 +1,55 @@
+//! What `check` says of a quote and its holes, before any build.
+use @std.test.{same}
+use tests.prelude_support.{checked_beside}
+
+/// `@std.meta` as a hole fills: a template, code, and one converter per seat and type.
+const META: string = "export enum Node {\n    Template(file: string, at: int, parts: List<string>, fills: List<Node>)\n    Name(text: string)\n    Int(v: int)\n    Many(items: List<Node>)\n}\n\nexport type Code = { node: Node }\n\nexport enum HoleSeat {\n    Expression\n    Name\n    Type\n    Run\n    Statement\n    Members\n}\n\nexport fn fills(.._seats: List<HoleSeat>) {}\n\n@fills(HoleSeat.Expression)\nexport fn int_node(v: int) -> Node { Node.Int(v) }\n\n@fills(HoleSeat.Expression)\nexport fn code_node(c: Code) -> Node { c.node }\n\n@fills(HoleSeat.Name, HoleSeat.Type)\nexport fn name_node(t: string) -> Node { Node.Name(t) }\n\n@fills(HoleSeat.Run)\nexport fn code_nodes(xs: List<Code>) -> Node { Node.Many([x.node for x in xs]) }\n\n@fills(HoleSeat.Members)\nexport fn members_node(xs: List<Code>) -> Node { Node.Many([x.node for x in xs]) }\n"
+
+/// What `check` says of the program `main` beside it, each word once.
+fn said(main: string) -> string {
+    let found = checked_beside("use @std.meta.{Code}\n\n${main}", {"@std.meta": META})
+        .map(it.voice.said)
+        .distinct()
+    if found.is_empty() { "none" } else { found.join(" / ") }
+}
+
+spec "quotes — a quote and what holds it" {
+    then "one a statement of the file makes stands in no declaration" {
+        same(
+            said("let w = quote { 1 }\nlet _w = w\n"),
+            "a quote stands inside a declaration — the fn it is the answer of — so what it makes is said where it was written",
+        )
+    }
+    then "one a fn answers stands" { same(said("fn w() -> Code { quote { 1 } }\n"), "none") }
+    then "one a closure of a statement answers stands" { same(said("let w = () -> quote { 1 }\nlet _c = w()\n"), "none") }
+    then "one a hole of another holds stands" { same(said("fn w(c: Code) -> Code { quote { \${quote { \${c} }} } }\n"), "none") }
+}
+
+spec "quotes — a hole and what fills it" {
+    then "a list of numbers stands as no expression" {
+        same(
+            "${said("fn w(xs: List<int>) -> Code { quote { \${xs} + 1 } }\n").starts_with("a `\${…}` hole standing as `HoleSeat.Expression` takes no")}",
+            "true",
+        )
+    }
+    then "a bool a hole of a hole holds is said" {
+        same(
+            said("fn w(b: bool) -> Code { quote { \${quote { \${b} }} } }\n"),
+            "a `\${…}` hole standing as `HoleSeat.Expression` takes no `bool`",
+        )
+    }
+    then "a hole whose own value is refused is said once, by that" {
+        same(
+            "${said("fn w() -> Code { quote { \${missing} } }\n").contains("hole standing")}",
+            "false",
+        )
+    }
+    then "a number stands" { same(said("fn w(n: int) -> Code { quote { \${n} } }\n"), "none") }
+    then "what a type parameter fills is left to what fills it" { same(said("fn w<T>(x: T) -> Code { quote { \${x} } }\n"), "none") }
+    then "a quote a match compares by binds its holes" {
+        same(
+            "${said("fn w(c: Code) -> int {\n    match c { quote { f(\${_x}) } -> 1, _ -> 0 }\n}\n").contains("hole standing")}",
+            "false",
+        )
+    }
+}

@@ -1,0 +1,69 @@
+//! A BOX MADE AT ITS SIZE IS FILLED NO FURTHER. A record's box, an enum's, a closure's and a `dyn` value's are read where
+//! they stand, their cells right behind the list's struct (rows_emit.av). A push past a box's room moves its cells to a
+//! buffer of their own, so a body that lays more in one than it was made with is refused here, as a defect of the compiler.
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of, rt_sig_of}
+
+/// Whether a box laid out `l` is made at its size and never grows.
+fn made_at_size(l: Layout) -> bool {
+    match l {
+        .Boxed(kind) -> kind == BoxKind.Record ||
+            kind == BoxKind.Enum ||
+            kind == BoxKind.Closure ||
+            kind == BoxKind.Dyn,
+        rest -> false,
+    }
+}
+
+/// What is wrong with the fn `f` made of `b`: it fills a box past its room, or LLVM refuses it; null where it is sound.
+fn unsound(b: Body, f: ptr) -> string? {
+    if overfilled(b) { return miscompiled(b.name, OVERFILLED) }
+    if avra_llvm_verify_function(f) != 0 { return miscompiled(b.name, MALFORMED) }
+    null
+}
+
+/// Why a body that lays too much in a box is refused.
+const OVERFILLED: string = "fills a box past the room it is made with"
+
+/// Whether `b` lays a value in a box made at its size that has no room left for it, or that `b` did not make.
+export fn overfilled(b: Body) -> bool {
+    mut room: Map<int, int> = {}
+    for at, i in b.ins {
+        let made = room_of(b, at, i)
+        if made != null { room.set(dst_of(i)!.index, made!) }
+        let box? = pushed_on(b, i) else { continue }
+        let left = room.get(box.index) ?? 0
+        if left == 0 { return true }
+        room.set(box.index, left - 1)
+    }
+    false
+}
+
+/// The cells the box that `i`, at `at` in `b`, makes at its size has room for; null where it makes none.
+fn room_of(b: Body, at: int, i: Ins) -> int? {
+    match i {
+        .FrameBox(d, n) -> if made_at_size(b.layouts[d.index]) { n } else { null },
+        .CallRt(d, "avra_array_sized", args) -> if made_at_size(b.layouts[d.index]) { word_of(b, at, args[0]) } else { null },
+        rest -> null,
+    }
+}
+
+/// The word the constant `r` holds, made before `at` in `b`; none where it is no constant.
+fn word_of(b: Body, at: int, r: Reg) -> int {
+    for back in 1..at + 1 {
+        if b.ins[at - back] is .ConstInt(d, n) && d.index == r.index { return n }
+    }
+    0
+}
+
+/// The box made at its size that `i` lays one more cell in.
+fn pushed_on(b: Body, i: Ins) -> Reg? {
+    match i {
+        .CallRtVoid(row, args) -> {
+            let box? = args.first() else { return null }
+            if !made_at_size(b.layouts[box.index]) { return null }
+            let host? = rt_sig_of(row)?.host else { return null }
+            if host is .ArrayPush || host is .ArrayPushMaybe || host is .CtxFramePushed { box } else { null }
+        },
+        rest -> null,
+    }
+}

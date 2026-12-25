@@ -4,7 +4,7 @@
 use @std.test.{same}
 use lowers.{avra_lowered, avra_program}
 use types.{prelude_layer}
-use @std.ir.{Ins, Reg, Slot, StaticBox}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, StaticBox}
 
 /// Registers spelled, `, ` between.
 fn regs(xs: List<Reg>) -> string { xs.map("r${it.index}").join(", ") }
@@ -55,6 +55,28 @@ fn built(text: string) -> string {
         .join(" | ")
 }
 
+/// What each method table of the program `text` builds is held as, where a box is filled with one and where a call reads one.
+fn tables_held(text: string) -> string {
+    let l = avra_lowered(text)
+    let p = avra_program(l, l.units)
+    [kind for u in [p.entry].concat(p.units) for i in u.ins for kind in table_kind(i, u.layouts)]
+        .join(" ")
+}
+
+/// How the method table `i` makes or reads out of a box is held, of a body whose registers are laid `layouts`.
+fn table_kind(i: Ins, layouts: List<Layout>) -> List<string> {
+    let r? = match i {
+        .StaticAddr(d, s) -> if s.contains("~dyn<") { d } else { null },
+        .CallRt(d, "avra_slot_get", xs) -> if layouts[xs[0].index] == Layout.Boxed(BoxKind.Dyn) && layouts[d.index].pointer() { d } else { null },
+        rest -> null,
+    } else { return [] }
+    match layouts[r.index] {
+        .Boxed(.Record) -> ["Record"],
+        .Boxed(.List) -> ["List"],
+        rest -> ["?"],
+    }
+}
+
 const SHAPE: string = "trait Shape {\n    fn area() -> int\n    fn sides() -> int\n}\ntype Sq = { s: int }\nimpl Shape for Sq {\n    fn sides() -> int { 4 }\n    fn area() -> int { self.s * self.s }\n}\n"
 
 spec "a `dyn` value" {
@@ -64,6 +86,14 @@ spec "a `dyn` value" {
                 "${SHAPE}fn total(x: dyn Shape) -> int { x.area() + x.sides() }\nlet n = total(Sq { s: 3 })",
             ),
             ": r0 = 3; r1 = &Sq~dyn<Shape>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = total(r3) | total: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 1; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_slot_get(r0, r6); r8 = 2; r9 = rt avra_slot_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [tag, Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>]",
+        )
+    }
+    then "a method table is held as a record, never as a list, which may stand apart from its cells: one load reads its code" {
+        same(
+            tables_held(
+                "${SHAPE}fn area_of(x: dyn Shape) -> int { x.area() }\nlet n = area_of(Sq { s: 3 })",
+            ),
+            "Record Record",
         )
     }
     then "a field named as a trait method is read as no closure where the method is called through `dyn`" {

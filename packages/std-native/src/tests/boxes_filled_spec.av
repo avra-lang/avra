@@ -1,0 +1,69 @@
+// A box read where it stands is filled no further than the room it is made with.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.test.{same}
+use boxes_filled.{overfilled}
+use native.{Body}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+/// A body that makes a box of `kind` with room for `room` cells and lays `rows` in it, one after another.
+fn filled(room: int, rows: List<string>, kind: BoxKind = BoxKind.Dyn, framed: bool = false) -> Body {
+    let made = if framed { Ins.FrameBox(r(1), room) } else { Ins.CallRt(r(1), "avra_array_sized", [r(0)]) }
+    Body {
+        name: "f",
+        gives: null,
+        ins: [
+            Ins.ConstInt(r(0), room),
+            made,
+            ..rows.map((row) -> Ins.CallRtVoid(row, [r(1), r(0)])),
+            Ins.Ret(0),
+        ],
+        layouts: [Layout.Word, Layout.Boxed(kind)],
+        answer: Layout.Void,
+    }
+}
+
+const PUSH: string = "avra_array_push"
+const FRAME: string = "avra_ctx_frame_pushed"
+
+spec "a box made at its size" {
+    then "takes as many cells as it is made with, and no more" {
+        same(
+            "${overfilled(filled(2, [PUSH, PUSH]))} ${overfilled(filled(2, [PUSH, PUSH, PUSH]))}",
+            "false true",
+        )
+    }
+    then "counts the frame of contexts a placed value is handed" {
+        same(
+            "${overfilled(filled(2, [PUSH, PUSH, FRAME]))} ${overfilled(filled(3, [PUSH, PUSH, FRAME]))}",
+            "true false",
+        )
+    }
+    then "counts a value that may be absent" {
+        same("${overfilled(filled(1, [PUSH, "avra_array_push_maybe"]))}", "true")
+    }
+    then "is held to it in the frame of the fn that makes it" {
+        same(
+            "${overfilled(filled(1, [PUSH], framed: true))} ${overfilled(filled(1, [PUSH, PUSH], framed: true))}",
+            "false true",
+        )
+    }
+    then "is any of the four, and a list is none: it grows" {
+        let kinds = [BoxKind.Record, BoxKind.Enum, BoxKind.Closure, BoxKind.Dyn, BoxKind.List]
+        same(
+            ["${overfilled(filled(1, [PUSH, PUSH], k))}" for k in kinds].join(" "),
+            "true true true true false",
+        )
+    }
+    then "is filled only where it is made" {
+        let handed = Body {
+            name: "f",
+            gives: null,
+            ins: [Ins.CallRtVoid(PUSH, [r(0), r(1)]), Ins.Ret(0)],
+            layouts: [Layout.Boxed(BoxKind.Record), Layout.Word],
+            seats: [Layout.Boxed(BoxKind.Record), Layout.Word],
+            answer: Layout.Void,
+        }
+        same("${overfilled(handed)}", "true")
+    }
+}

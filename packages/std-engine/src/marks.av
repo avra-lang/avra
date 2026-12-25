@@ -3,7 +3,7 @@
 //! back. Beside it stands its definition, which `collect` gathers from the whole program, so a program declares
 //! nothing else: the engine knows every question before it is asked one.
 use @std.derive.{show_bool, show_bytes, show_float, show_int, show_text, shown_of}
-use @std.engine.encoding.{SavedShape, form_said, kinds_laid, shape, writer}
+use @std.engine.encoding.{SavedShape, form_said, kinds_laid, parts_of, shape, writer}
 use @std.meta.{
     Code,
     Declared,
@@ -46,6 +46,10 @@ export fn least(f: Fn) -> Declared {
 /// over all of it asks `<name>_whole(…)`, made where the question wears `@whole("why")` too.
 export fn by_key(_f: Fn) {}
 
+/// `@octets("why")`, beside `@question` or `@input`: octets it is asked with, or an input answers, are the value itself, a file's
+/// or a sample's, and no other value written.
+export fn octets(_f: Fn, _why: string) {}
+
 /// `@whole("why")`, beside `@question`: the map it answers is read whole, or the list it is asked by is one key, because
 /// the work is over all of it. Without it a question answers a map by `@by_key` and is asked by no list: the compiler
 /// refuses one that does otherwise.
@@ -61,6 +65,8 @@ export const KEY_ASKED: string = "_at"
 export const WHOLE_ASKED: string = "_whole"
 
 const WHOLE: string = "whole"
+
+const OCTETS: string = "octets"
 
 const BY_KEY: string = "by_key"
 
@@ -141,6 +147,8 @@ impl Remembered {
         let unsaved = [unsavable(self.f, s.label, s.kind) for s in self.seats(quote { self }).concat(kept) if shape(s.kind) == null]
             .concat([d for g in some(gathered) for d in self.union_unsaved(g)])
         if !unsaved.is_empty() { return nothing_made(unsaved) }
+        let blind = self.octets_told()
+        if !blind.is_empty() { return nothing_made(blind) }
         Declared {
             made: [
                 Directive {
@@ -553,9 +561,18 @@ impl Remembered {
     fn laying() -> Decls { quote { fn ${self.laid_name()}() -> int { laid_of(code_hash(${name(self.shaped_name())})) } } }
 
     /// The fn that code is of.
-    fn shaping() -> Decls {
-        let told = self.seats(quote { self }).concat(if self.input { [self.answer()] } else { [] })
-        quote { fn ${self.shaped_name()}() -> string { ${form_said(told.map(it.kind))} } }
+    fn shaping() -> Decls { quote { fn ${self.shaped_name()}() -> string { ${form_said(self.told().map(it.kind))} } } }
+
+    /// What the word of how it is laid out tells of.
+    fn told() -> List<Seat> { self.seats(quote { self }).concat(if self.input { [self.answer()] } else { [] }) }
+
+    /// A refusal for each value that word tells of which holds octets: it says that octets lie there, never what is written in
+    /// them, so a compiler that writes it otherwise would read a question of the one before it as its own.
+    fn octets_told() -> List<Diagnostic> {
+        if self.f.annotations.any(
+            (a) -> a.name == OCTETS && !["", "\"\""].contains(a.args.first() ?? ""),
+        ) { return [] }
+        [blind(self.f, s.label, at!) for s in self.told() for at in [octets_in(s.kind, "itself", Cell.new([]))] if at != null]
     }
 
     fn shaped_name() -> string { "${self.base_name()}_shaped" }
@@ -613,6 +630,26 @@ fn declared_keys(type_name: string, seen: List<string>) -> bool {
     if over != null { return keys_map(over!, seen) }
     t.fields.all(keys_map(it.kind, seen)) &&
         t.variants.all((v) -> v.fields.all(keys_map(it.kind, seen)))
+}
+
+/// Where a value of `kind`, which stands at `at`, holds octets, as a reader finds them; none where it holds none. A declared type
+/// in `seen` was looked through.
+fn octets_in(kind: Kind, at: string, seen: Cell<List<string>>) -> string? {
+    match kind {
+        .Bytes -> at,
+        .List(of) or .Opt(of) or .Cell(of) -> octets_in(of, at, seen),
+        .Map(a, b) or .Result(a, b) -> octets_in(a, at, seen) ?? octets_in(b, at, seen),
+        .Named(type_name, args) -> args.find_map(octets_in(it, at, seen)) ?? octets_within(type_name, seen),
+        .Int or .Float or .Bool or .Str or .Ptr or .Void or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> null,
+    }
+}
+
+/// Which part of the declared type `type_name` holds octets.
+fn octets_within(type_name: string, seen: Cell<List<string>>) -> string? {
+    if seen.get().contains(type_name) { return null }
+    seen.push(type_name)
+    let t? = type_named(type_name) else { return null }
+    parts_of(t).find_map(octets_in(it.kind, "`${it.label}` of `${type_name}`", seen))
 }
 
 /// How a map is laid out: its key and its value, and the kind of each.
@@ -714,6 +751,15 @@ fn least_value(kind: Kind) -> Code? {
         .Opt(_) -> quote { null },
         .Float or .Ptr or .Void or .Cell(_) or .Result(_, _) or .Named(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) or .Bytes -> null,
     }
+}
+
+fn blind(f: Fn, what: string, at: string) -> Diagnostic {
+    refuse_as_at(
+        "octets",
+        f.at,
+        "`${f.name}` is known by how what it is asked lies, and ${what} holds octets (${at}), which do not say what is written in them",
+        "give it the value they are written from; where octets are all it is, as a file's are, say so beside the mark: `@octets(\"why\")`",
+    )
 }
 
 fn keyless(f: Fn) -> Diagnostic {

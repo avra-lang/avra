@@ -8,6 +8,7 @@ use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.io.{make_dirs, real_path}
 use @std.syntax.{head_named}
 use @std.test.{all_of, case_dir, must, same}
+use tool_site.{AvraPackage as ToolSitePackage}
 use items.{AvraSymbol}
 use package.{AvraPackage, AvraSources, defining, reached_dir}
 
@@ -227,6 +228,14 @@ fn refused_with(text: string) -> string {
     APP.refused().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / ")
 }
 
+/// How many sites of a program's definitions are worked out where `app`'s program is `text`.
+fn tool_worked(text: string) -> int {
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), text)
+    let before = ctx.engine.worked().length
+    let _ = APP.program("src/main.av")
+    ctx.engine.worked().drop(before).filter(it.ends_with("closure_site")).length
+}
+
 /// What `@x.lib` is refused for with the file `path` holding `text`, its tests and those of its module `util` exporting a fn each.
 fn read_beside_tests(path: string, text: string) -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
@@ -393,15 +402,59 @@ spec "program — imports across packages" {
         ctx engine = Engine.opened(memory_store(), definitions())
         ctx.engine.buffered(
             EnginePlace.Package("app").at("avra.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nas_site = true\n",
         )
         same(refused_with("use @x.lib.{helper}\n"), "")
+    }
+    then "a generator naming a private fn of a package every tool imports is refused in its tool as in its own package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(
+            EnginePlace.Package("@std.meta").at("src/meta.av"),
+            "export fn told() -> int { 1 }\n\nfn hidden() -> int { 2 }\n",
+        )
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        ctx.engine.buffered(
+            EnginePlace.Package("@x.lib").at("src/lib.av"),
+            "use @std.meta.{hidden}\n\nexport fn gen() -> int { hidden() }\n",
+        )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        ctx.engine.buffered(
+            EnginePlace.Package("app").at("avra.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nas_site = true\n",
+        )
+        ctx.engine.buffered(
+            EnginePlace.Package("app").at("src/main.av"),
+            "use @std.meta.{told}\nuse @x.lib.{gen as g0}\n\nlet _ = told() + g0()\n",
+        )
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let own = LIB.refused().map(it.voice.said).join(" / ")
+        let tool = APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
+        same(
+            "${own} | ${tool}",
+            "`@std.meta` keeps `hidden` private | `hidden` is called, and nothing this program reads declares it",
+        )
+    }
+    then "a tool one site more is asked of finds each definition of the others where it was" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        for l in ["@x.lib", "@y.lib"] {
+            ctx.engine.buffered(EnginePlace.Package(l).at("src/lib.av"), LIB_TEXT)
+            AvraPackage { name: l }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        }
+        ctx.engine.buffered(
+            EnginePlace.Package("app").at("avra.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nas_site = true\n",
+        )
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let told = tool_worked("use @x.lib.{f}\n\nlet _ = f()\n")
+        let more = tool_worked("use @x.lib.{f}\nuse @y.lib.{f as g}\n\nlet _ = f() + g()\n")
+        let fewer = tool_worked("use @x.lib.{f}\n\nlet _ = f() + 1\n")
+        same("${told} / ${more} / ${fewer}", "2 / 2 / 0")
     }
     then "a tool reads its site's package's tests and places their names as the module does" {
         ctx engine = Engine.opened(memory_store(), definitions())
         ctx.engine.buffered(
             EnginePlace.Package("app").at("avra.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nas_site = true\n",
         )
         ctx.engine.buffered(
             EnginePlace.Package("@x.lib").at("src/lib.av"),
@@ -423,7 +476,7 @@ spec "program — imports across packages" {
         ctx engine = Engine.opened(memory_store(), definitions())
         ctx.engine.buffered(
             EnginePlace.Package("app").at("avra.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nas_site = true\n",
         )
         ctx.engine.buffered(
             EnginePlace.Package("@x.lib").at("src/lib.av"),
@@ -466,7 +519,7 @@ spec "program — imports across packages" {
         ctx engine = Engine.opened(memory_store(), definitions())
         ctx.engine.buffered(
             EnginePlace.Package("app").at("avra.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nas_site = true\n",
         )
         ctx.engine.buffered(
             EnginePlace.Package("@x.lib").at("src/tests/demo_spec.av"),
@@ -927,7 +980,7 @@ spec "program — what a package reaches moves beneath one that stands" {
         package_written("@w.app", ["@w.gens"], [])
         ctx.engine.buffered(
             EnginePlace.Package("@w.app").at("avra.toml"),
-            "[package]\nname = \"@w/app\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@w.gens\" = { path = \"/w/gens\" }\n\n[tool]\nsites = [\"@w/gens\"]\n",
+            "[package]\nname = \"@w/app\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@w.gens\" = { path = \"/w/gens\" }\n\n[tool]\nas_site = true\n",
         )
         ctx.engine.buffered(
             EnginePlace.Package("@w.app").at("src/m.av"),
