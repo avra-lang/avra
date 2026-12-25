@@ -1,0 +1,254 @@
+//! WHAT A CORE'S GRAPH GAINED, TAKEN OVER. A core begins with all its asker holds, so what it learned is told as what stands
+//! over columns is (`EngineOver`): the questions new to it, and each place it learned. The asker puts what the questions it
+//! handed out reach of that into its own graph, in the order it would have found it, and looks up no trace of it: the core
+//! checked each a moment ago, by the same code over the same store.
+//!
+//! WHAT THE ASKER ANSWERS FOR ITSELF IS ASKED OF IT (`asked_anew`): an input, an answer of one run alone, one on a cycle, one
+//! that wrote a row or read a relation. What rests on one that answers the asker otherwise is no core's to say, and is asked
+//! too. So is all of a core that saw an answer move, that the store refused a write, whose store goes with its process, so
+//! what it worked out nobody else reads, or that left nothing.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.drafts.{drafts_standing, drafts_swept}
+use @std.engine.encoding.{Encoded}
+use @std.engine.graph.{EngineNode, EngineOver}
+use @std.engine.hash.{EngineHash}
+use @std.io.{cleared, draft_name, read_bytes, this_process, write_bytes}
+use @std.path.{joined_path}
+use @std.time.{now_ns}
+
+/// What a core's graph gained over the `base` places it was forked with: which places of it the asker asks anew, and the blobs
+/// kept beside its answers.
+@Encoded
+type EngineGained = { base: int, over: EngineOver, asked_anew: List<int>, besides: List<EngineBeside> }
+
+/// Where a process stood as it was forked: how many places its graph had and how many it had learned, and how many writes its
+/// store was refused. `process` handed it what it works out, itself where no other forked it, and `mark` sets what its cores
+/// leave apart from what those of an earlier process of the same number left.
+type EngineForkedAt = { process: int, mark: int, places: int = 0, learned: int = 0, unkept: int = 0 }
+
+/// A process no other forked.
+fn unforked() -> EngineForkedAt { EngineForkedAt { process: this_process(), mark: now_ns() } }
+
+/// One core's gain as the asker takes it over: which node says what a place learned, and where the asker has each place that
+/// is settled, counted from 1, or `REFUSED`.
+type EngineTaking = {
+    gained: EngineGained,
+    nodes: EngineByPlace,
+    here: EngineByPlace,
+    anew: EnginePlaces,
+    besides: Map<EngineHash, List<EngineHash>>,
+}
+
+/// Where a question stands in one core's gain: the first that holds it.
+type EngineGainedAt = { of: EngineTaking, place: int }
+
+/// Where the asker has a place that answers it otherwise than it did the core.
+const REFUSED: int = 4294967295
+
+/// The step the asking process takes over what its cores learned in.
+const CORES_GAINED: string = "what the cores learned, taken over"
+
+/// `gained` with nothing of it taken over yet.
+fn taking(gained: EngineGained) -> EngineTaking {
+    let nodes = by_place(gained.base)
+    for i, n in gained.over.learned { nodes.put(n.place, i + 1) }
+    mut besides: Map<EngineHash, List<EngineHash>> = {}
+    for b in gained.besides { besides.set(b.key, b.kept) }
+    EngineTaking {
+        gained: gained,
+        nodes: nodes,
+        here: by_place(gained.base),
+        anew: placed(gained.asked_anew),
+        besides: besides,
+    }
+}
+
+impl EngineTaking {
+    /// What the core learned of `place`; none where it learned nothing.
+    fn node(place: int) -> EngineNode? {
+        let at = self.nodes.at(place)
+        if at == 0 { null } else { self.gained.over.learned[at - 1] }
+    }
+
+    /// The question at `place`, one of the core's.
+    fn key(graph: EngineGraph, place: int) -> EngineHash {
+        if place < self.gained.base { graph.key_at(place) } else { self.gained.over.fresh[place - self.gained.base] }
+    }
+
+    /// What `node` read, each as the core has it: as the columns say where it does not, and nothing where it is new to them.
+    fn reads(graph: EngineGraph, node: EngineNode) -> List<int> { node.reads ?? if node.place < graph.laid_count() { graph.laid_reads(node.place) } else { [] } }
+
+    /// Whether nothing is left to take over at `place`: it is settled, or the core learned nothing of it.
+    fn passed(place: int) -> bool { self.here.at(place) != 0 || self.nodes.at(place) == 0 }
+
+    /// `place` settled: the asker has it at `at`, or not at all.
+    fn settled(place: int, at: int?) { self.here.put(place, if at == null { REFUSED } else { at! + 1 }) }
+}
+
+impl Engine {
+    /// Where the graph stands as this process is forked, noted.
+    fn gain_begun() {
+        let graph = self.graph.get()
+        self.forked_at.set(
+            self.forked_at.get() with { places: graph.count(), learned: graph.learned.places.count.get(), unkept: self.store.unkept() },
+        )
+    }
+
+    /// Where the core whose work is left as `work` leaves what it gained.
+    fn gain_at(work: EngineHash) -> string {
+        let of = self.forked_at.get()
+        draft_name(
+            joined_path(drafts_standing(), "gained-${of.mark}-${work.spelled()}"),
+            of.process,
+            0,
+        )
+    }
+
+    /// What this core gained, left for its asker beside its work, `work`: nothing where the asker is to ask for all of it.
+    fn gain_left(work: EngineHash) {
+        let gained? = self.gained() else { return }
+        let _ = write_bytes(self.gain_at(work), gained.saved()) catch _ -> ""
+    }
+
+    /// What this process's graph gained since it was forked; none where an answer moved, or its asker reads none of them: the
+    /// store was refused one, or goes with this process.
+    fn gained() -> EngineGained? {
+        let from = self.forked_at.get()
+        let graph = self.graph.get()
+        if self.store.identity() == null ||
+            self.store.unkept() > from.unkept ||
+            !graph.answers_moved.get().is_empty() { return null }
+        let learned = [graph.node_of(k) for k in graph.learned.all(from.learned)]
+        EngineGained {
+            base: from.places,
+            over: EngineOver {
+                fresh: [graph.key_at(p) for p in from.places..graph.count()],
+                learned: learned,
+            },
+            asked_anew: [n.place for n in learned if !self.alike_anywhere(graph, n)],
+            besides: [EngineBeside { key: k, answer: n.answer, kept: kept! } for n in learned for k in [graph.key_at(n.place)] for kept in [self.beside.get().get(k)] if kept != null && !kept!.is_empty()],
+        }
+    }
+
+    /// Whether what `node` says answers any process over this store that runs this code, by its reads alone.
+    fn alike_anywhere(graph: EngineGraph, node: EngineNode) -> bool {
+        let key = graph.key_at(node.place)
+        node.sure &&
+            graph.stands(node.place) &&
+            !is_place_key(key) &&
+            (made_by_engine(node.answer) || self.beside.get().has(key)) &&
+            !self.stamped.get().has(key) &&
+            !(self.fleeting.get().get(key) ?? false) &&
+            !graph.reads_of(node.place).any((r) -> is_place_key(graph.key_at(r)))
+    }
+
+    /// `questions`, which `cores` cores of the last wave worked out, each held here: what they reach of what the cores gained
+    /// taken over, then each asked.
+    fn taken_over(questions: List<EngineAsk>, cores: int) {
+        self.step(CORES_GAINED, () -> self.gains_taken(questions, cores))
+        for q in questions { let _ = self.answer_of(q) }
+    }
+
+    /// What `questions` reach of what each core gained taken over, in the order they were asked.
+    fn gains_taken(questions: List<EngineAsk>, cores: int) {
+        let wave = self.waves.get() - 1
+        let takings = [taking(g!) for c in 0..cores for g in [self.gain_read(core_work(this_process(), wave, c))] if g != null]
+        if wave == 0 { drafts_swept() }
+        mut asked: Set<EngineHash> = Set.new()
+        for q in questions { asked.add(q.key) }
+        mut first: Map<EngineHash, EngineGainedAt> = {}
+        for t in takings {
+            for n in t.gained.over.learned {
+                let key = t.key(self.graph.get(), n.place)
+                if asked.has(key) && !first.has(key) { first.set(key, EngineGainedAt { of: t, place: n.place }) }
+            }
+        }
+        for q in questions {
+            let at? = first.get(q.key) else { continue }
+            self.reached_taken(at.of, at.place)
+        }
+    }
+
+    /// What the core whose work is left as `work` gained, its draft gone; none where it left none that reads back.
+    fn gain_read(work: EngineHash) -> EngineGained? {
+        let draft = self.gain_at(work)
+        // LICENSED input.tool_run: what a core of this process wrote this moment, checked against no trace
+        let octets = read_bytes(draft) catch _e -> { return null }
+        cleared(draft)
+        EngineGained.from_saved(octets)
+    }
+
+    /// `root` and all it reaches of `t` settled, each after what it read (`in_turn`). Those begun are a list, so a long chain of
+    /// reads takes no stack.
+    fn reached_taken(t: EngineTaking, root: int) {
+        if t.here.at(root) != 0 { return }
+        let graph = self.graph.get()
+        let open = Cell.new([root])
+        let looked = Cell.new([0])
+        while !open.get().is_empty() {
+            let last = open.get().length - 1
+            let node = t.node(open.get()[last])!
+            let reads = if t.anew.has(node.place) { [] } else { t.reads(graph, node) }
+            mut i = looked.get()[last]
+            while i < reads.length && t.passed(in_turn(reads, i)) { i = i + 1 }
+            if i < reads.length {
+                looked.set_at(last, i + 1)
+                open.push(in_turn(reads, i))
+                looked.push(0)
+                continue
+            }
+            t.settled(node.place, self.node_taken(t, graph, node, reads))
+            let _ = popped(open)
+            let _ = popped(looked)
+        }
+    }
+
+    /// Where `node` of `t`, all it reads settled, stands here: taken over where nothing here answered it and each read stands,
+    /// else asked; none where it answers otherwise.
+    fn node_taken(t: EngineTaking, graph: EngineGraph, node: EngineNode, reads: List<int>) -> int? {
+        let key = t.key(graph, node.place)
+        let known = graph.place_of(key)
+        if t.anew.has(node.place) ||
+            known != null && graph.answered(known!) ||
+            self.checked_now.get().has(key) ||
+            self.open_at(key) != null { return self.node_asked(graph, key, node.answer, known) }
+        mut places: List<int> = []
+        mut saw: List<EngineRead> = []
+        for r in reads {
+            let at? = self.read_settled(t, graph, r) else { return self.node_asked(graph, key, node.answer, known) }
+            places.push(at)
+            saw.push(EngineRead { question: graph.key_at(at), saw: graph.answered_at(at)! })
+        }
+        let place = graph.placed_at(key)
+        self.learned(key, node.answer, saw, places, true)
+        if made_by_engine(node.answer) { return place }
+        self.fleeting_told(key, false)
+        self.beside.put(key, t.besides.get(key) ?? [])
+        self.beside_told.put(key, true)
+        self.rows_learned(key, true)
+        self.stood.push(place)
+        place
+    }
+
+    /// Where the read `r` of `t` stands here, answering what the core saw: one it learned nothing of was held as it was forked.
+    fn read_settled(t: EngineTaking, graph: EngineGraph, r: int) -> int? {
+        let at = t.here.at(r)
+        if at != 0 { return if at == REFUSED { null } else { at - 1 } }
+        if r >= t.gained.base { return null }
+        if graph.stands_now(r) { return r }
+        let answer? = graph.answered_at(r) else { return null }
+        self.node_asked(graph, graph.key_at(r), answer, r)
+    }
+
+    /// Where the question known as `key`, at `known`, stands once it is asked as any read is; none where it does not answer
+    /// `answer`.
+    fn node_asked(graph: EngineGraph, key: EngineHash, answer: EngineHash, known: int?) -> int? {
+        if self.holds(EngineRead { question: key, saw: answer }, known) { graph.place_of(key) } else { null }
+    }
+}
+
+/// The `i`th of `reads` as a check looks at them: the last, which says what ran, then the others in the order they were read.
+fn in_turn(reads: List<int>, i: int) -> int { reads[if i == 0 { reads.length - 1 } else { i - 1 }] }
+
+/// Whether `answer` is of a question the engine asks itself, which no definition answers: a set of units run, a part of a map.
+fn made_by_engine(answer: EngineHash) -> bool { answer.of_ran() || answer.of_part() }

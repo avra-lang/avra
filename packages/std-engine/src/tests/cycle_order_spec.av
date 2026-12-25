@@ -1,0 +1,121 @@
+// What a cycle read is asked again in the order its questions asked it. `page` says what a page names and `reached` how many
+// pages a page comes to, itself on a cycle wherever pages name each other. A page no other names any more is asked by none:
+// it is told from what names it, and that is asked first, though the page it named was done with before it.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use @std.text.{text_before}
+
+@Encoded
+type PageNamed = { name: string }
+
+@Encoded
+type PageNames = { names: List<string> }
+
+@Encoded
+type PageBook = { pages: Map<string, List<string>> }
+
+@Encoded
+type PagesMet = { names: List<string> }
+
+fn page_ask(query: string, name: string) -> EngineAsk { EngineQuestion { query: query, arguments: PageNamed { name: name }.saved() }.keyed() }
+
+/// The pages of `book`, each asked by name noted in `asked`.
+fn page_definitions(book: Cell<Map<string, List<string>>>, asked: Cell<List<string>>) -> List<
+    EngineDefinition,
+> {
+    [
+        EngineDefinition {
+            query: "book",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> PageBook { pages: book.get() }.saved(),
+        },
+        EngineDefinition {
+            query: "page",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let name = PageNamed.from_saved(a)!.name
+                asked.push(name)
+                PageNames {
+                    names: PageBook.from_saved(e.asked(page_ask("book", "")))!.pages.get(name) ?? ["gone"],
+                }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "reached",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let names = PageNames.from_saved(
+                    e.asked(page_ask("page", PageNamed.from_saved(a)!.name)),
+                )!.names
+                PagesMet {
+                    names: names
+                        .concat(
+                            names.flat_map(
+                                (n) -> PagesMet.from_saved(e.asked(page_ask("reached", n)))!.names,
+                            ),
+                        )
+                        .distinct()
+                        .sorted_by(text_before),
+                }.saved()
+            },
+            cycle: (_e, _a) -> PagesMet { names: [] }.saved(),
+            fixpoint: true,
+        },
+    ]
+}
+
+/// What "a" comes to in `book` and then in `after`, and the pages asked the second time: in the same process, or in the next
+/// where `apart`, which takes up what the first kept.
+fn page_moved(book: Map<string, List<string>>, after: Map<string, List<string>>, apart: bool) -> string {
+    let store = memory_store()
+    let holds = Cell.new(book)
+    let asked: Cell<List<string>> = Cell.new([])
+    let first = Engine.opened(store, page_definitions(holds, asked))
+    first.by_the_order()
+    let was = met_from(first)
+    if apart { first.kept_frontier("w") }
+    holds.set(after)
+    asked.set([])
+    let e = if apart { Engine.opened(store, page_definitions(holds, asked)) } else { first }
+    if apart {
+        e.by_the_order()
+        e.resumed("w")
+    } else {
+        e.changed([page_ask("book", "").key])
+    }
+    let now = met_from(e)
+    "${was} | ${now} | ${asked.get().distinct().sorted_by(text_before).join("")}"
+}
+
+fn met_from(e: Engine) -> string { PagesMet.from_saved(e.asked(page_ask("reached", "a")))!.names.join("") }
+
+/// A page `d` that `c` named is gone, and `c` names `e` in its place. Each names `a`, so all are on one cycle.
+fn page_gone(apart: bool) -> string {
+    page_moved(
+        {"a": ["b", "c"], "b": ["a"], "c": ["d", "a"], "d": ["a"]},
+        {"a": ["b", "c"], "b": ["a"], "c": ["e", "a"], "e": ["a"]},
+        apart,
+    )
+}
+
+spec "what a cycle read, one of it gone" {
+    then "is not asked where two ask each other and the one asked first names the other no more" {
+        same(page_moved({"a": ["b"], "b": ["a"]}, {"a": ["c"], "c": []}, true), "ab | c | ac")
+    }
+    then "nor of the one a third names, in the same process" { same(page_gone(false), "abcd | abce | abce") }
+    then "nor in the next process, which takes up what the last kept" { same(page_gone(true), "abcd | abce | abce") }
+    then "and all of it asked where nothing went" {
+        let book = {"a": ["b", "c"], "b": ["a"], "c": ["d", "a"], "d": ["a"]}
+        same(
+            page_moved(book, {"a": ["b", "c"], "b": ["a"], "c": ["d", "a"], "d": ["b"]}, true),
+            "abcd | abcd | abcd",
+        )
+    }
+}

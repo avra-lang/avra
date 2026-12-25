@@ -1,0 +1,212 @@
+// What a core's graph gained, taken over by its asker: one wave of questions of every kind, its answers taken over in one
+// engine and each looked up in another, comes to one graph, one list of what stood and one of what was worked out here. The
+// first looks up those alone that the asker answers for itself, and what rests on them.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.drafts.{drafts_standing}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine}
+use @std.engine.ran.{code_print}
+use @std.engine.hash.{EngineHash}
+use @std.engine.rows.{Relation, fact}
+use @std.engine.store.{EnginePath, EngineStore, disk_store, memory_store}
+use @std.io.{list_dir, removed_tree, this_process, write_bytes}
+use @std.test.{must}
+use @std.time.{now_ms}
+
+@Encoded
+type Number = { n: int }
+
+@Relation
+type Noted = { @indexed of: string }
+
+/// What the world holds.
+once fn world() -> Cell<int> { Cell.new(3) }
+
+/// How many questions a wave hands out: ten of each kind.
+const HANDED: int = 80
+
+fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: n }.saved() }.keyed() }
+
+fn told(e: Engine, query: string, n: int) -> int { Number.from_saved(e.asked(asking(query, n)))!.n }
+
+fn defined(query: string, run: fn(Engine, int) -> int) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Number { n: run(e, Number.from_saved(a)!.n) }.saved(),
+    }
+}
+
+/// An input that holds what `now` says, stamped with it.
+fn held(query: string, now: fn() -> int) -> EngineDefinition {
+    defined(query, (_e, _n) -> now()) with { input: true, stamp: (_e, _a) -> now() }
+}
+
+/// One of eight kinds of question by `n`: over others alone, over what each process answers for itself, over the world, one that
+/// writes a row, one on a cycle, one that keeps a blob, one of this run alone, and one over a long chain.
+fn whole(e: Engine, n: int) -> int {
+    match n % 8 {
+        0 -> told(e, "piece", n) + told(e, "piece", 0),
+        1 -> told(e, "piece", 1) + told(e, "process", 0),
+        2 -> told(e, "over", 0) + n,
+        3 -> {
+            fact(Noted { of: "${n}" })
+            n
+        },
+        4 -> told(e, "ping", n),
+        5 -> {
+            let _ = e.kept("beside ${n}".bytes())
+            n
+        },
+        6 -> {
+            e.not_kept()
+            n
+        },
+        rest -> told(e, "chain", 300 + n),
+    }
+}
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        held("world", () -> world().get()),
+        held("process", () -> this_process()),
+        defined("piece", (_e, n) -> 2 * n),
+        defined("over", (e, _n) -> 10 * told(e, "world", 0)),
+        defined("chain", (e, n) -> if n == 0 { 0 } else { 1 + told(e, "chain", n - 1) }),
+        defined("ping", (e, n) -> n + told(e, "pong", n) * 0) with { cycle: (_e, a) -> a },
+        defined("pong", (e, n) -> n + told(e, "ping", n) * 0) with { cycle: (_e, a) -> a },
+        defined("whole", whole),
+    ]
+}
+
+/// What a question of each kind is to answer.
+fn right(n: int) -> int {
+    match n % 8 {
+        0 -> 2 * n,
+        1 -> 2 + this_process(),
+        2 -> 10 * world().get() + n,
+        7 -> 300 + n,
+        rest -> n,
+    }
+}
+
+/// What one wave left its asker: the engine, how many questions of each query it looked up by their traces as it read them back.
+type Read = { engine: Engine, looked_up: Map<string, int> }
+
+/// One wave over the store at `path`, `read` having read back what its cores worked out; its answers right.
+fn after(path: string, read: fn(Engine, List<EngineAsk>)) -> Read { after_over(disk_store(EnginePath(path)), read) }
+
+/// One wave over `store`, as `after` has one.
+fn after_over(store: dyn EngineStore, read: fn(Engine, List<EngineAsk>)) -> Read {
+    let e = Engine.opened(store, definitions())
+    ctx engine = e
+    let questions = [asking("whole", n) for n in 0..HANDED]
+    let _ = told(e, "piece", 0)
+    let taken = e.worked_across(questions, 4, 1 << 27)
+    let found: Cell<Map<string, int>> = Cell.new({})
+    e.on_event(
+        (event) -> {
+            if event is .Found(q) { found.put(q.question.query, (found.get().get(q.question.query) ?? 0) + 1) }
+        },
+    )
+    read(e, questions.take(taken))
+    let looked_up = found.get()
+    let wrong = [n for n in 0..HANDED if told(e, "whole", n) != right(n)]
+    if !wrong.is_empty() { println("WRONG: ${wrong.map("${it}").join(" ")}") }
+    Read { engine: e, looked_up: looked_up }
+}
+
+/// The question at `place` as it was asked: none where it is code that ran, or a cycle, each its own from one wave to another.
+fn named_at(e: Engine, place: int) -> string? {
+    let q? = e.question_known(e.graph.get().key_at(place)) else { return null }
+    if q.question.query.starts_with("@std/engine") { return null }
+    let n? = Number.from_saved(q.question.arguments)?.n else { return null }
+    "${q.question.query} ${n}"
+}
+
+/// The places `at` by name, in their order.
+fn names(e: Engine, at: List<int>) -> string { [n! for p in at for n in [named_at(e, p)] if n != null].join(", ") }
+
+/// What `r`'s engine came to hold and to do, by name.
+fn state(r: Read) -> Map<string, string> {
+    let e = r.engine
+    let graph = e.graph.get()
+    let over = graph.over((_k, _a) -> true)
+    let keys = (m: List<EngineHash>) -> names(
+        e,
+        [p! for k in m for p in [graph.place_of(k)] if p != null],
+    )
+    {
+        "graph": ["${name!} ${n.answer.spelled()} ${n.sure} ${n.changed_at} ${n.verified_at} of ${names(e, n.reads ?? [])}" for n in over.learned for name in [named_at(e, n.place)] if name != null]
+            .join("\n"),
+        "in doubt or gone": names(e, over.suspects.concat(over.gone)),
+        "stood": names(e, e.stood.get()),
+        "blobs beside": keys(e.beside.get().keys()) +
+            [kept.map(it.spelled()).join(" ") for _k, kept in e.beside.get()].join(""),
+        "blobs told anew": keys(e.beside_told.get().keys()),
+        "rows owed": keys(e.rows_owing.get().keys()),
+        "worked out here": e.worked().join(" "),
+    }
+}
+
+/// Each query `r` looked questions up of, and how many.
+fn looked_up(r: Read) -> string {
+    [q for q in r.looked_up.keys().filter(!it.starts_with("@std"))]
+        .map((q) -> "${r.looked_up.get(q)!} ${q}")
+        .join(", ")
+}
+
+/// How many answers `e` holds that its store does not, but for what no blob says: a set of units, a map's part, a relation
+/// with no rows.
+fn unstored(e: Engine) -> int {
+    let graph = e.graph.get()
+    [a for p in graph.held() for a in [graph.answered_at(p)!] if !a.of_ran() && !a.of_part() && a.high | a.low != 0 && !e.store.contains(a)]
+        .length
+}
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-gained-${this_process()}-${now_ms()}" }
+
+let taken = after("${run_base()}/taken", (e, questions) -> e.taken_over(questions, 4))
+let looked = after(
+    "${run_base()}/looked",
+    (e, questions) -> { for q in questions { let _ = e.answer_of(q) } },
+)
+let alike = state(looked)
+for name, held in state(taken) { println("${name}: ${if held == alike.get(name)! { "alike" } else { "NOT ALIKE" }}") }
+println("taken over, looked up: ${looked_up(taken)}")
+println("each looked up: ${looked_up(looked)}")
+println("worked out here: ${taken.engine.worked().distinct().join(" ")}")
+let broken = after(
+    "${run_base()}/broken",
+    (e, questions) -> {
+        let left = must(list_dir(drafts_standing())).filter(
+            it.starts_with("gained-${e.forked_at.get().mark}"),
+        )
+        for name in left { let _ = must(write_bytes("${drafts_standing()}/${name}", "no gain".bytes())) }
+        println("${left.length} cores left what they gained")
+        e.taken_over(questions, 4)
+    },
+)
+println(
+    "a gain that does not read back: ${if state(broken) == alike { "alike" } else { "NOT ALIKE" }}, looked up: ${looked_up(broken)}",
+)
+let _ = after_over(
+    memory_store(),
+    (e, questions) -> {
+        e.taken_over(questions, 4)
+        println(
+            "answers held and not in the store: ${unstored(looked.engine)} over a disk, ${unstored(e)} over a store that goes with its process",
+        )
+    },
+)
+world().set(5)
+let moved = after("${run_base()}/taken", (e, questions) -> e.taken_over(questions, 4))
+println(
+    "the world moved after the wave, looked up: ${looked_up(moved)}; worked out here: ${moved.engine.worked().distinct().join(" ")}",
+)
+println(
+    "left behind: ${must(list_dir(drafts_standing())).filter(it.starts_with("gained-${taken.engine.forked_at.get().mark}")).length}",
+)
+let _ = removed_tree(run_base())

@@ -10,6 +10,8 @@ use lowers.{AvraInstanced}
 use features.externs.hosts.{AvraPackage as HostsPackage}
 use package.{AvraAsk, AvraPackage, parts_at}
 use reached.{AvraReached, definer_id}
+use round_walk.{AvraClosure}
+use rounds.{AvraRoundFrom}
 
 /// Each definition the program at `entry` asks, by its identity, met one after another from the entry's on: a queue of
 /// symbols, each asked by itself.
@@ -179,6 +181,63 @@ spec "rounds — a call more in one fn" {
         same(
             "${round_asked(4)}\n${round_asked(16)}",
             "true reached 1, round_gone 1, closure_site 0, piece_calls 1\ntrue reached 1, round_gone 1, closure_site 0, piece_calls 1",
+        )
+    }
+}
+
+/// How many definitions the walk of the program at `entry` meets, and how many of them it hands on to be made ahead.
+fn handed_ahead(entry: string) -> string {
+    let handed = Cell.new(0)
+    let begun = P.entry_calls(entry).piece
+    let own = AvraRoundFrom {
+        home: P.in_package(source_at(entry)),
+        asks: begun.asks,
+        wanted: begun.wanted,
+        units: begun.units,
+        hosted: begun.hosted,
+    }
+    let w = P
+        .closure_walked(
+            AvraClosure {
+                own: P.round_begun(parts_at(entry), own),
+                parts: parts_at(entry),
+                gathering: (_gathers) -> null,
+                many: true,
+                ahead: (round) -> { handed.set(handed.get() + round.length) },
+            },
+        )
+        .ok()!
+    "${w.count() - 1} met, ${handed.get()} made ahead"
+}
+
+/// Two programs of one package, walked one after the other: `n` files under one fn that calls each, which both call, and a fn the
+/// second alone calls.
+fn handed_twice(n: int) -> string {
+    let hub = "${(0..n).map((i) -> "use m${i}.{f${i}}\n").join("")}\nexport fn hub() -> int { ${(0..n).map((i) -> "f${i}(1)").join(" + ")} }\n"
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(
+        [t for i in 0..n for t in ["src/m${i}.av", "export fn f${i}(x: int) -> int { x }\n"]]
+            .concat(
+                [
+                    "src/hub.av",
+                    hub,
+                    "src/alone.av",
+                    "export fn alone() -> int { 1 }\n",
+                    "src/a.av",
+                    "use hub.{hub}\n\nlet _ = hub()\n",
+                    "src/b.av",
+                    "use alone.{alone}\nuse hub.{hub}\n\nlet _ = hub() + alone()\n",
+                ],
+            ),
+    )
+    "${handed_ahead("src/a.av")}; ${handed_ahead("src/b.av")}"
+}
+
+spec "rounds — one program after another" {
+    then "a definition a program before it met is not made ahead again, and one it alone reaches is" {
+        same(
+            "${handed_twice(4)}\n${handed_twice(16)}",
+            "5 met, 5 made ahead; 6 met, 1 made ahead\n17 met, 17 made ahead; 18 met, 1 made ahead",
         )
     }
 }

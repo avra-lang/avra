@@ -19,6 +19,37 @@ type EngineCycle = { members: List<EngineMember> }
 @Encoded
 type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
 
+impl EngineCycle {
+    /// What its questions read outside it, in the order they ask it where the first of `from` is asked, and what each other
+    /// of `from` comes to after: one on the cycle asks all it reads where it is met first. A read of one the record
+    /// lacks is among them, for nothing says what that one read.
+    fn asked_from(from: List<EngineHash>) -> List<EngineRead> {
+        mut members: Map<EngineHash, EngineMember> = {}
+        for m in self.members { members.set(m.question, m) }
+        let asked: Cell<List<EngineRead>> = Cell.new([])
+        let met: Cell<Map<EngineHash, bool>> = Cell.new({})
+        for k in from { member_asked(k, members, met, asked) }
+        asked.get()
+    }
+
+    /// The question every other on it was first met under: its climb closed the cycle.
+    fn outermost() -> EngineHash { self.members.last()!.question }
+}
+
+/// What the question of `members` known as `key` comes to, put to `asked` in order; nothing where it was `met`.
+fn member_asked(
+    key: EngineHash,
+    members: Map<EngineHash, EngineMember>,
+    met: Cell<Map<EngineHash, bool>>,
+    asked: Cell<List<EngineRead>>,
+) {
+    if met.get().has(key) { return }
+    met.put(key, true)
+    for r in members.get(key)!.reads {
+        if r.saw == ON_CYCLE && members.has(r.question) { member_asked(r.question, members, met, asked) } else { asked.push(r) }
+    }
+}
+
 /// What a read of a question on the same cycle saw: nothing final.
 const ON_CYCLE: EngineHash = EngineHash { high: 0, low: 0 }
 
@@ -46,6 +77,18 @@ type EngineGroup = { since: int, rests: int, into: int? = null }
 type EngineClimbed = { key: EngineHash, reads: List<EngineRead>, moved: bool }
 
 impl Engine {
+    /// What a climb that never ended left, let go: with nothing worked out, no cycle is open.
+    fn climb_forgotten() {
+        if !self.climbers.get().is_empty() { self.climbers.set({}) }
+        if !self.climbed.get().is_empty() { self.climbed.set([]) }
+        if !self.heads.get().is_empty() { self.heads.set({}) }
+        if !self.carried.get().is_empty() { self.carried.set({}) }
+        if !self.groups.get().is_empty() {
+            self.groups.set([])
+            self.live.set([])
+        }
+    }
+
     /// The group of a question done with, its climb begun at the `since`th run, which rests on the frame `rests`: with it
     /// every climber of that climb resting further in, for what those rest on rests there too.
     fn grouped(since: int, rests: int) -> int {
@@ -103,6 +146,7 @@ impl Engine {
     /// further out is on another cycle, still open.
     fn cycle_closed(since: int, at: int) {
         let runs = self.climbed_since(since).filter((run) -> self.climbed_at(run, at))
+        let outermost = runs.last()!.key
         mut reads: Map<EngineHash, EngineFrame> = {}
         for run in runs {
             if !reads.has(run.key) { reads.set(run.key, EngineFrame { asking: null }) }
@@ -112,8 +156,11 @@ impl Engine {
         self.climb_ended(since, at)
         mut made: Map<EngineHash, EngineTrace> = {}
         for c in closing { made.set(c.question.key, c.run.trace(c.answer, [], c.micros)) }
+        let members = [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads]
         let cycle = EngineCycle {
-            members: [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads],
+            members: members
+                .filter(it.question != outermost)
+                .concat(members.filter(it.question == outermost)),
         }
         let blob = self.store.kept(cycle.saved())
         self.store.name(blob.turned(), blob)
@@ -128,10 +175,12 @@ impl Engine {
 
     /// `cycle`, kept as `blob`, held as standing, and each question on it answered by it. A CYCLE STANDS WHOLE OR IS SOLVED
     /// AGAIN WHOLE, as what stands reads only what stands (graph.av): the cycle is known to read what any of its questions read
-    /// outside it, and each of them, as each is known to read the cycle. One only an earlier turn met answers nothing: what it
-    /// read is the cycle's, and nothing stands on it.
+    /// outside it, as they asked it, and each of them, as each is known to read the cycle. One only an earlier turn met answers
+    /// nothing: what it read is the cycle's, and nothing stands on it.
     fn cycle_held(cycle: EngineCycle, blob: EngineHash) {
-        let outside = [r for m in cycle.members for r in m.reads if r.saw != ON_CYCLE]
+        let outside = cycle
+            .asked_from([cycle.outermost()].concat(cycle.members.map(it.question)))
+            .filter(it.saw != ON_CYCLE)
         let record = EngineLearned {
             key: blob.turned(),
             answer: blob,
@@ -165,15 +214,11 @@ impl Engine {
     fn cycle_stood(blob: EngineHash) -> EngineHash? {
         if self.moved(self.felled.get().get(blob)) { return null }
         let cycle? = self.cycle_kept(blob) else { return null }
-        mut members: Map<EngineHash, EngineMember> = {}
-        for m in cycle.members { members.set(m.question, m) }
+        let keys = cycle.members.map(it.question)
+        if keys.any((k) -> self.open_at(k) != null || !self.defines(k)) { return null }
         let asker = self.checking.get().last()
-        let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
-        if members.keys().any((k) -> self.open_at(k) != null) { return null }
-        if !self.while_checked(
-            blob.turned(),
-            () -> self.member_stands(first, blob, members, Cell.new({})),
-        ) { return null }
+        let first = if asker != null && keys.contains(asker!) { asker! } else { cycle.outermost() }
+        if !self.while_checked(blob.turned(), () -> self.asked_stands(blob, cycle.asked_from([first]))) { return null }
         if !self.apart(cycle) { return null }
         self.cycle_held(cycle, blob)
         for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
@@ -191,26 +236,13 @@ impl Engine {
         )
     }
 
-    /// Whether the question of `members`, those of the cycle kept as `blob`, known as `key` would read what it read, and
-    /// so each it read on the cycle, none in `met` looked at again.
-    fn member_stands(
-        key: EngineHash,
-        blob: EngineHash,
-        members: Map<EngineHash, EngineMember>,
-        met: Cell<Map<EngineHash, bool>>,
-    ) -> bool {
-        if met.get().has(key) { return true }
-        met.put(key, true)
-        let member? = members.get(key) else { return false }
-        if !self.defines(key) { return false }
-        for r in member.reads {
-            let stands = if r.saw == ON_CYCLE { self.member_stands(r.question, blob, members, met) } else { self.holds(r, self.graph.get().place_of(r.question)) }
-            if !stands {
-                if r.saw != ON_CYCLE && self.moved(r) { self.felled.put(blob, r) }
-                return false
-            }
-        }
-        true
+    /// Whether each of `asked`, what the cycle kept as `blob` read, answers what it saw, asked in turn until one does not.
+    fn asked_stands(blob: EngineHash, asked: List<EngineRead>) -> bool {
+        let fell? = asked.find(
+            (r) -> r.saw == ON_CYCLE || !self.holds(r, self.graph.get().place_of(r.question)),
+        ) else { return true }
+        if fell.saw != ON_CYCLE && self.moved(fell) { self.felled.put(blob, fell) }
+        false
     }
 
     /// Whether the question of `r` is known now, with nothing asked, to answer otherwise than `r` saw.

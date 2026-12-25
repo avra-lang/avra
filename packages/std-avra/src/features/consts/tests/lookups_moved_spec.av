@@ -1,0 +1,57 @@
+// A method moved to another file of its package, where whether a const reads a declaration rests on fns that call each other and
+// on the method among them: what the method said at its old place is asked no more.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use items.{AvraItemKind, AvraSourceFile}
+use package.{AvraDefiner, AvraPackage, AvraSources}
+use settle.{AvraPackage as SettlingPackage}
+
+/// A module that reads a declaration by a method, so words alone tell of no const that it reads none.
+const LOOK: string = "extern fn avra_type_named(name: string) -> ptr\n\nexport type Looked = { n: int }\n\nexport impl Looked {\n    fn looked() -> int {\n        let _ = avra_type_named(\"P\")\n        self.n\n    }\n}\n"
+
+/// The method that moves.
+const METHOD: string = "    fn down(n: int) -> int { if n < 1 { self.x } else { first(n - 1) } }\n"
+
+/// The file of the const and the fns that call each other, the blocks of the type holding `own`.
+fn const_file(own: string) -> string {
+    "export type P = { x: int }\n\nexport impl P {\n    fn kept() -> int { self.x }\n${own}}\n\nfn second(n: int) -> int { first(n) }\n\nexport fn first(n: int) -> int { if n < 1 { 1 } else { second(n - 1) + P { x: 1 }.down(n) } }\n\nconst C: int = first(3)\n"
+}
+
+/// The other file, its block of the type holding `own`.
+fn other_file(own: string) -> string {
+    "use c.{P, first}\n\nexport impl P {\n    fn other() -> int { self.x + 1 }\n${own}}\n"
+}
+
+/// Whether the const reads a declaration, the blocks holding the method as `in_const` says, asked by a new run over what `store` kept.
+fn asked(store: EngineMemoryStore, in_const: bool) -> bool {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.by_the_order()
+    ctx.engine.resumed("w")
+    let app = AvraPackage { name: "app" }
+    let written = (path: string, text: string) -> ctx.engine.buffered(
+        EnginePlace.Package("app").at(path),
+        text,
+    )
+    written("src/look/look.av", LOOK)
+    written("src/c.av", const_file(if in_const { METHOD } else { "" }))
+    written("src/other.av", other_file(if in_const { "" } else { METHOD }))
+    app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av", "src/other.av"] })
+    let file = AvraSourceFile.Written("src/c.av")
+    let of = [n for n in app.item_names(file) if n.declared.kind == AvraItemKind.Const].first()!
+    let said = app.looks_up(AvraDefiner { package: "app", file: file, item: of })
+    ctx.engine.kept_frontier("w")
+    said
+}
+
+spec "a method moved between two files of a package" {
+    then "is asked at its old place by nothing, nor when it is moved back" {
+        let store = memory_store()
+        same(
+            "${asked(store, true)} ${asked(store, false)} ${asked(store, true)}",
+            "false false false",
+        )
+    }
+}
