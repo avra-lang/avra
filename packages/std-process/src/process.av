@@ -1594,24 +1594,24 @@ impl Pipeline {
 
 // ── Many at once ────────────────────────────────────────────────
 
+/// An outcome slot not yet filled.
+const nothing_yet: Outcome? = null
+
 /// The commands run at most `limit` at a time — never unbounded by
 /// accident: a list of a thousand is not a fork bomb — and their
 /// outcomes in the list's order, unjudged. One past its deadline or its
-/// cap stops every sibling and fails the whole. `idle` hears each end
-/// that leaves one fewer running, none being left to start.
-export fn parallel(cs: List<Command>, limit: int, idle: fn() = () -> {}) -> Result<
-    List<Outcome>,
-    ProcessError,
-> {
+/// cap stops every sibling and fails the whole.
+export fn parallel(cs: List<Command>, limit: int) -> Result<List<Outcome>, ProcessError> {
     let width = if limit < 1 { 1 } else { limit }
     let began = host_ms()
-    mut outs: List<Outcome?> = [null for _c in cs]
+    mut outs: List<Outcome?> = [nothing_yet for c in cs]
     mut live: List<Stage> = []
     mut owners: List<int> = []
     mut next = 0
+    mut done = 0
     let begun: Cell<List<Stage>> = Cell.new([])
     errdefer abandoned(begun.get())
-    while next < cs.length || !live.is_empty() {
+    while done < cs.length {
         while live.length < width && next < cs.length {
             let s = launched(cs[next], 0 - 1)?
             begun.push(s)
@@ -1628,7 +1628,7 @@ export fn parallel(cs: List<Command>, limit: int, idle: fn() = () -> {}) -> Resu
             if overdue(t) || capped(t) { fail broken(cs[owners[i]], t) }
             if t.stopped {
                 outs.set(owners[i], collected(t, began))
-                if next == cs.length { idle() }
+                done = done + 1
             } else {
                 still.push(t)
                 still_owners.push(owners[i])
