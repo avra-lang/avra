@@ -1,0 +1,95 @@
+//! WHAT A CHECK OF THE COMPILER'S TREE COSTS AFTER EACH EDIT of a landing's table, held to the machine's book as a build is
+//! (`runs/ceiling.av`): what the owner asked of an edit is said of its check, on one core.
+//!
+//! OVER A COPY OF THE STORE, taken before any edit is built, and in one order: a build read twice for its clock leaves more in the
+//! store it writes, and each check after it would run another count.
+use @std.path.{joined_path}
+use measure.kept.{MeasureBook}
+use measure.limit.{MeasureJudged}
+use runs.ceiling.{ceilings_judged}
+use runs.counted.{counted_at, counted_into}
+use runs.edit.{WispEdit}
+use runs.unkept.{gone}
+
+/// How often an edit is made and checked, the least taken: a check now and then does work for the store that is no part of the edit.
+const CHECK_TURNS: int = 2
+
+/// How many times over an edit's text is put in for its first check: more than any build of it puts, so no store knows the text, and
+/// few enough that a number so made longer is still an `int`.
+const CHECKED_TIMES: int = 10
+
+/// The edits whose check is held: the one after a wide edit reads what builds left, and has no check here.
+const CHECK_PLACES: List<WispLandingPlace> = [p for p in LANDING_PLACES if p.edit != .AfterWide]
+
+impl WispLandingRun {
+    /// The after's checks held to `book`. The before checks too where one is past its ceiling, since what it is past as well is not
+    /// of this change.
+    fn checks(book: MeasureBook) -> Result<List<MeasureJudged>, string> {
+        let after = self.checks_by(.After, self.after)?
+        let alone = ceilings_judged(after, book, .CheckCeiling)
+        if alone.all(it.held()) { return .Ok(alone) }
+        let before = self.checks_by(.Before, self.before) catch why -> {
+            println("  the before does not check it: ${first_refusal(why)}")
+            []
+        }
+        .Ok(ceilings_judged(after.concat(before), book, .CheckCeiling))
+    }
+
+    /// The checks of `side`, which is `own`, where nothing changed and after each edit, over a copy of its store that is let go of.
+    fn checks_by(side: WispSide, own: WispLandingSide) -> Result<List<WispLanded>, string> {
+        let apart = own with { store: "${own.store}.checks" }
+        let _ = copied(own.store, apart.store)?
+        // the first reads what only a build asked, and is no edit's
+        let _ = self.checked(side, apart, .First)?
+        let still = [self.checked(side, apart, .Nothing)? for _n in 0..CHECK_TURNS]
+        let edited = [self.checked_after(side, apart, p, CHECKED_TIMES + turn)? for p in CHECK_PLACES for turn in 0..CHECK_TURNS]
+        gone(apart.store)?
+        let all = still.concat(edited)
+        .Ok(
+            [least_checked(all.filter(it.edit == e)) for e in [WispEdit.Nothing].concat(CHECK_PLACES.map(it.edit))],
+        )
+    }
+
+    /// The check after `place` was edited, its text put in `times` times; the edit is undone and checked again, unread.
+    fn checked_after(side: WispSide, own: WispLandingSide, place: WispLandingPlace, times: int) -> Result<
+        WispLanded,
+        string,
+    > {
+        let stood = own.text(place.file)?
+        if !stood.contains(place.after) { fail "${place.edit.word()}: ${place.file} holds no `${place.after}`" }
+        own.writes(place.file, place.edited(stood, times))?
+        let checked = self.checked(side, own, place.edit)?
+        own.writes(place.file, stood)?
+        let _ = self.checked(side, own, place.edit)?
+        .Ok(checked)
+    }
+
+    /// The compiler's tree checked by `own` after `edit`, and its store left at rest.
+    fn checked(side: WispSide, own: WispLandingSide, edit: WispEdit) -> Result<WispLanded, string> {
+        let asked = own.asked(["check", joined_path(own.at, "packages/avra3")])
+        let paced = if edit == .First { asked } else { on_one_core(asked) }
+        let counting = "${own.store}.count"
+        let ran = ended(
+            "the compiler, ${edit.word()}, by the ${side.word()}: it did not check",
+            if self.counts { counted_into(paced, counting)? } else { paced },
+        )?
+        let counted = if self.counts { counted_at(counting) } else { null }
+        let _ = left_at_rest(
+            "the store of the ${side.word()} was not left at rest",
+            own.asked([COLLECT]),
+        )?
+        .Ok(
+            WispLanded {
+                side: side,
+                edit: edit,
+                took: ran.took_ms,
+                peak: null,
+                done: null,
+                counted: counted,
+            },
+        )
+    }
+}
+
+/// The one of `turns` that ran the least of its own, or took the least where nothing was counted.
+fn least_checked(turns: List<WispLanded>) -> WispLanded { turns.sorted_by_key((b) -> b.counted?.own ?? b.took)[0] }

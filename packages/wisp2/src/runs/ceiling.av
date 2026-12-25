@@ -8,13 +8,15 @@
 //! THE CEILINGS STAND IN THE MACHINE'S BOOK (`measure/kept.av`), in the tree, so a landing brings its own. One rises beside the
 //! trunk's only by a `Cost:` line that names its row; an edit the book has none for refuses its row by name.
 //!
+//! A CHECK OF THE SAME TREE AFTER THE SAME EDIT HAS A CEILING OF ITS OWN (`runs/checked.av`), under a measure of its own.
+//!
 //! WHAT A LINE ACCEPTED IS THE CEILING FROM THEN ON: a landing's own files are not changed by what its table reads, so the lines on
 //! the trunk since its books were written stand over them (`ceilings_accepted`). Who asks for a table has git to read them by, and
 //! hands them to the run that makes it as `CEILINGS_SAID`.
 use @std.io.{env}
 use measure.kept.{MeasureBook, MeasureKept}
 use measure.limit.{MeasureJudged, MeasureLimit, times}
-use measure.reading.{MeasureOf, MeasureReading, MeasureSeat, tenths}
+use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, tenths}
 use runs.cost.{WispCost}
 use runs.edit.{WispEdit}
 use runs.landing.{LANDING_EDITS, WispLanded}
@@ -25,9 +27,16 @@ use runs.workload.{WispProgram}
 /// where nothing changed to within so many instructions more.
 const CEILING_LIMIT: MeasureLimit = .Kept(110, 100000000)
 
-/// What the owner would have a build after an edit take, and a test file nothing built before.
+/// The same of a check, which runs a tenth of what a build does and less: of its own instructions alone.
+const CHECK_LIMIT: MeasureLimit = .Kept(110, 10000000)
+
+/// The measures a book keeps a ceiling under.
+const CEILINGS: List<MeasureOf> = [.Ceiling, .CheckCeiling]
+
+/// What the owner would have a build after an edit take, a test file nothing built before, and a check after an edit.
 const BUILD_GOAL: WispMillis = 10000
 const TEST_GOAL: WispMillis = 1000
+const CHECK_GOAL: WispMillis = 100
 
 /// Where a run that makes a table is told what the trunk accepted since its books were written, in a book's own words.
 export const CEILINGS_SAID: string = "WISP2_CEILINGS"
@@ -36,45 +45,55 @@ export const CEILINGS_SAID: string = "WISP2_CEILINGS"
 export fn ceilings_accepted(costs: List<WispCost>) -> MeasureBook {
     MeasureBook {
         kept: [MeasureKept {
-            measure: MeasureOf.Ceiling.word(),
+            measure: of.word(),
             program: ceiling_program(e),
             after: e.word(),
             amount: c.most,
             why: c.why,
-        } for e in LANDING_EDITS for c in costs.filter(it.row == ceiling_row(e.word())).take(1)],
+        } for of in CEILINGS for e in LANDING_EDITS for c in costs.filter(it.row == ceiling_row(of.word(), e.word())).take(1)],
     }
 }
 
 /// What this run was told of them; nothing where it was told of none.
 export fn ceilings_told() -> Result<MeasureBook, string> { MeasureBook.told(env(CEILINGS_SAID) ?? "", CEILINGS_SAID) }
 
-/// How a line names the ceiling of the edit `after`.
-fn ceiling_row(after: string) -> string { "${MeasureOf.Ceiling.word()}, ${after}" }
+/// How a line names the ceiling `measure` of the edit `after`.
+fn ceiling_row(measure: string, after: string) -> string { "${measure}, ${after}" }
 
 /// What is built after `edit`, as the book and the screen call it.
 fn ceiling_program(edit: WispEdit) -> WispProgram { if edit == .NewTest { "one test file" } else { "the compiler" } }
 
-/// The after's build of each edit in `built` held to what `book` keeps of it. A machine that counts nothing refuses each by name.
-export fn ceilings_judged(built: List<WispLanded>, book: MeasureBook) -> List<MeasureJudged> {
-    [a.ceiling(book, built.find((b) -> b.side == .Before && b.edit == a.edit)) for a in built.filter(it.side == .After)]
+/// The after's build of each edit in `built`, or its check where `of` says so, held to what `book` keeps of it. A machine that
+/// counts nothing refuses each by name.
+export fn ceilings_judged(built: List<WispLanded>, book: MeasureBook, of: MeasureOf = .Ceiling) -> List<
+    MeasureJudged,
+> {
+    [a.ceiling(of, book, built.find((b) -> b.side == .Before && b.edit == a.edit)) for a in built.filter(it.side == .After)]
 }
 
 impl WispLanded {
-    /// What the owner would have it take.
-    fn goal() -> WispMillis { if self.edit == .NewTest { TEST_GOAL } else { BUILD_GOAL } }
+    /// What the owner would have it take, as `of` reads it.
+    fn goal(of: MeasureOf) -> WispMillis { if of == .CheckCeiling { CHECK_GOAL } else if self.edit == .NewTest { TEST_GOAL } else { BUILD_GOAL } }
+
+    /// What of its instructions `of` holds: a check is so short that the kernel's part of it differs by more than a landing may add.
+    fn held_of(of: MeasureOf) -> MeasureAmount? { if of == .CheckCeiling { self.counted?.own } else { self.counted?.ran } }
 
     /// The instructions it ran, held to what `book` keeps of them. Past it where `before`, the trunk's own of the same edit, is
     /// past it too and ran no less, it is told and not held: what is to land did not bring it.
-    fn ceiling(book: MeasureBook, before: WispLanded?) -> MeasureJudged {
-        let ran = self.counted?.ran
-        let reading = MeasureReading { seat: self.held_as(""), amount: ran ?? 0, idle: true }
+    fn ceiling(of: MeasureOf, book: MeasureBook, before: WispLanded?) -> MeasureJudged {
+        let ran = self.held_of(of)
+        let reading = MeasureReading { seat: self.held_as(of), amount: ran ?? 0, idle: true }
         let most = book.of(reading)
-        let row = MeasureJudged { reading: reading, limit: CEILING_LIMIT, by: most }
+        let row = MeasureJudged {
+            reading: reading,
+            limit: if of == .CheckCeiling { CHECK_LIMIT } else { CEILING_LIMIT },
+            by: most,
+        }
         if ran == null { return self.told_so(row, "this machine counted no instructions") }
         if most == null { return self.told_so(row, "the book of this machine keeps no ceiling for it") }
-        if !row.held() && ran! <= before?.counted?.ran ?? 0 {
+        if !row.held() && ran! <= before?.held_of(of) ?? 0 {
             return MeasureJudged {
-                reading: reading with { seat: self.held_as("past its ceiling on the trunk already; ") },
+                reading: reading with { seat: self.held_as(of, "past its ceiling on the trunk already; ") },
                 limit: MeasureLimit.Shown,
             }
         }
@@ -85,31 +104,40 @@ impl WispLanded {
     fn told_so(row: MeasureJudged, why: string) -> MeasureJudged { row with { unmatched: why } }
 
     /// Its seat, with `what` said before how far it stands from its goal and how many cores it kept busy.
-    fn held_as(what: string) -> MeasureSeat {
-        let goal = self.goal()
-        let far = if self.took <= goal { "within the goal of ${goal / 1000} s" } else { "${times(self.took * 100 / goal)} the goal of ${goal / 1000} s" }
+    fn held_as(of: MeasureOf, what: string = "") -> MeasureSeat {
+        let goal = self.goal(of)
+        let far = if self.took <= goal { "within the goal of ${goal_told(goal)}" } else { "${times(self.took * 100 / goal)} the goal of ${goal_told(goal)}" }
         let busy = if self.counted == null || self.took <= 0 { "" } else { ", ${tenths(self.counted!.cpu / (self.took * 100), 10)} cores busy" }
         MeasureSeat {
-            of: MeasureOf.Ceiling,
+            of: of,
             program: ceiling_program(self.edit),
             edit: self.edit,
-            what: "${what}${tenths(self.took, 1000)} s, ${far}${busy}",
+            what: "${what}${took_told(self.took)}, ${far}${busy}",
         }
     }
 }
+
+/// A goal as the owner says it.
+fn goal_told(goal: WispMillis) -> string { if goal < 1000 { "${goal} ms" } else { "${goal / 1000} s" } }
+
+/// What something took, to the millisecond where it is under a second.
+fn took_told(took: WispMillis) -> string { if took < 1000 { "${took} ms" } else { "${tenths(took, 1000)} s" } }
 
 /// What is said of each ceiling that stands higher in `after` than `before` keeps it, or that `after` keeps no more, but for those
 /// one of `costs` names: each is a target let go of with nobody saying so.
 export fn ceilings_raised(before: MeasureBook, after: MeasureBook, costs: List<WispCost>) -> List<
     string,
 > {
-    [told for was in before.kept.filter(it.measure == MeasureOf.Ceiling.word()) for told in was.let_go(after, costs)]
+    [told for was in before.kept.filter(is_ceiling) for told in was.let_go(after, costs)]
 }
+
+/// Whether `kept` is a ceiling.
+export fn is_ceiling(kept: MeasureKept) -> bool { CEILINGS.any((of) -> of.word() == kept.measure) }
 
 impl MeasureKept {
     /// What is said where `after` lets go of it.
     fn let_go(after: MeasureBook, costs: List<WispCost>) -> List<string> {
-        let row = ceiling_row(self.after)
+        let row = ceiling_row(self.measure, self.after)
         if costs.any(it.row == row) { return [] }
         let now? = after.kept.find(it.is_beside(self)) else { return ["${row}: its ceiling is gone from the book"] }
         if now.amount <= self.amount { return [] }

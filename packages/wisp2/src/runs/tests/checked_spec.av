@@ -1,0 +1,70 @@
+// The checks of a landing's table: which are made, in which order, and what they leave behind.
+use @std.io.{env, list_dir, make_dirs, removed_tree, text_at}
+use @std.path.{joined_path}
+use @std.test.{must, same, write_file}
+use commands.steps.{printed, run_of}
+use measure.kept.{MeasureBook}
+use runs.landing.{LANDING_PLACES, WispLandingRun, WispLandingSide}
+use runs.workload.{WispPath}
+
+/// A stand-in for a compiler: it says beside its store what it was asked, and how many of the files the edits are made in hold an edit.
+const STAND_IN: string = """#!/bin/sh
+[ "$1" = --collect ] && exit 0
+t=$(echo $2 | sed "s,/packages/avra3,,"); n=0; for f in $(cat $t/edited); do cmp -s $t/$f $t.stood/$f || n=$((n+1)); done
+echo $1 $n >>$AVRA_MACHINE_STORE_DIR.said; echo $n >$AVRA_MACHINE_STORE_DIR/left
+"""
+
+/// Where the two compilers of the bench `name` stand, each edited file laid for both as the edit wants it.
+fn bench(name: string) -> WispPath {
+    let at = joined_path(env("PWD") ?? ".", "build/checked-spec/${name}")
+    must(removed_tree(at))
+    for side in ["before", "after"] {
+        // a runner lays the store of a compiler it holds as a link
+        must(make_dirs(joined_path(at, "${side}.pooled")))
+        let _ = printed(
+            must(run_of("ln", ["-s", "${side}.pooled", joined_path(at, "${side}.store")])),
+        )
+        write_file(
+            joined_path(at, "${side}/edited"),
+            LANDING_PLACES.map(it.file).distinct().join("\n"),
+        )
+        for p in LANDING_PLACES {
+            for tree in [side, "${side}.stood"] { write_file(joined_path(at, "${tree}/${p.file}"), held_by(p.file)) }
+        }
+    }
+    write_file(joined_path(at, "by"), STAND_IN)
+    let _ = printed(must(run_of("chmod", ["+x", joined_path(at, "by")])))
+    at
+}
+
+/// All that the edits of `file` follow.
+fn held_by(file: WispPath) -> string { "${LANDING_PLACES.filter(it.file == file).map(it.after).distinct().join("\n")}\n" }
+
+/// What each side's compiler was asked in the bench `name`, and how many files were edited then.
+fn asked(name: string) -> List<string> {
+    let at = bench(name)
+    let side = (of: string) -> WispLandingSide {
+        compiler: joined_path(at, "by"),
+        at: joined_path(at, of),
+        store: joined_path(at, "${of}.store"),
+    }
+    let run = WispLandingRun { before: side("before"), after: side("after") }
+    if run.checks(MeasureBook { kept: [] }) is .Err(why) { return [why] }
+    [(text_at(joined_path(at, "${s}.store.checks.said")) ?? "nothing").trim().split("\n").join(", ") for s in ["after", "before"]]
+}
+
+spec "the checks of a landing's table" {
+    then "are one of all, two where nothing changed, and two of each edit, each undone and checked before the next" {
+        let edits = LANDING_PLACES.length - 1
+        let all = ["check 0", "check 0", "check 0"].concat(
+            [w for _n in 0..edits * 2 for w in ["check 1", "check 0"]],
+        )
+        same(asked("order").join("\n"), "${all.join(", ")}\n${all.join(", ")}")
+    }
+
+    then "leave the store they are read over as it stood" {
+        let _ = asked("apart")
+        let at = joined_path(env("PWD") ?? ".", "build/checked-spec/apart")
+        same(must(list_dir(joined_path(at, "after.pooled"))).join(" "), "")
+    }
+}
