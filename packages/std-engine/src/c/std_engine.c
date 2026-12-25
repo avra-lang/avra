@@ -38,6 +38,8 @@ typedef struct {
        beside is the kind of each of its slots. */
     Written* nodes;
     int64_t ncount, ncap;
+    /* Which of its slots are taken, so letting go of a few nodes costs those few and not the table. */
+    int64_t* taken;
     uint8_t* kinds;
     int64_t klen, kcap;
 } Writer;
@@ -126,6 +128,9 @@ static void grown(Writer* w) {
         while (nodes[j].what) j = (j + 1) & (cap - 1);
         nodes[j] = w->nodes[i];
     }
+    w->taken = realloc(w->taken, (size_t)(cap / 2) * sizeof(int64_t));
+    w->ncount = 0;
+    for (int64_t j = 0; j < cap; j++) if (nodes[j].what) w->taken[w->ncount++] = j;
     free(w->nodes);
     w->nodes = nodes;
     w->ncap = cap;
@@ -156,7 +161,7 @@ static void node_pushed(Writer* w, int64_t at, int64_t what, int64_t n) {
         w->len = at;
     } else {
         w->nodes[j] = (Written){ h, at, what, kinds_filed(w, n) };
-        w->ncount++;
+        w->taken[w->ncount++] = j;
     }
     w->sp -= n;
     pushed(w, NODE, w->nodes[j].at);
@@ -168,6 +173,7 @@ static void tables_gone(Writer* w) {
     free(w->kind);
     free(w->nodes);
     free(w->kinds);
+    free(w->taken);
     *w = (Writer){ .buf = w->buf, .len = w->len, .cap = w->cap };
 }
 
@@ -195,7 +201,7 @@ void avra_engine_writer_free(void* p) {
         writer_gone(w);
         return;
     }
-    if (w->ncount > 0) memset(w->nodes, 0, (size_t)w->ncap * sizeof(Written));
+    for (int64_t i = 0; i < w->ncount; i++) w->nodes[w->taken[i]].what = 0;
     w->len = w->sp = w->ncount = w->klen = 0;
     spare = w;
 }
