@@ -11,6 +11,7 @@ use avra.{
     parse_avra_rule_id_grouped,
     parse_avra_rule_id_led_head_written,
     parse_avra_rule_id_postfix,
+    parse_avra_rule_id_seated_head,
     parse_avra_rule_id_step,
 }
 use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverPlace}
@@ -76,6 +77,8 @@ export impl AvraPathReader {
     /// The path the node `n` is, down the nodes it is alone: a postfix's, a place's in parentheses, a step's up to it, or `n`
     /// itself with no step.
     fn path_in(n: int) -> AvraPlacePath {
+        let led = self.head_path(n)
+        if led != null { return led }
         let step = self.tree.rule_of(n) == parse_avra_rule_id_step
         let p? = postfix_in(self.tree, if step { self.tree.around(n) ?? n } else { n }) else { return self.path_along(n, []) }
         let steps = p.step()
@@ -84,6 +87,16 @@ export impl AvraPathReader {
                 p.primary()!.at,
                 if step { steps.take(steps.map(it.at).index_of(n) + 1) } else { steps },
             )
+    }
+
+    /// The path the head `n` of a component's instance writes before a block, a bare name's among them; none for a head that
+    /// is a value of its own, and for any other node.
+    fn head_path(n: int) -> AvraPlacePath? {
+        if self.tree.rule_of(n) != parse_avra_rule_id_led_head_written { return null }
+        let held = self.tree.nodes_in(n)
+        let steps = [AvraStep { tree: self.tree, at: s } for s in held if self.tree.rule_of(s) == parse_avra_rule_id_step]
+        let root? = held.first() else { return null }
+        if steps.is_empty() && self.tree.rule_of(root) != parse_avra_rule_id_seated_head { null } else { self.path_along(root, steps) }
     }
 
     /// The path to the node `n` as it is written.
@@ -133,10 +146,9 @@ export impl AvraLowering {
     /// The path the node `t` is: as it is written, or the head's of a headed component instance — none where such a head calls
     /// nothing.
     fn path_of(t: int) -> AvraPlacePath? {
-        if self.file.meant.tree.rule_of(t) != parse_avra_rule_id_led_head_written { return self.path_reader().path_in(t) }
-        let call? = self.lowering_of(t) else { return null }
-        let root? = self.nodes(call.args[0]).first() else { return null }
-        self.path_from(root, self.nodes(call.args[1]).concat(self.nodes(call.args[2])))
+        let head = self.file.meant.tree.rule_of(t) == parse_avra_rule_id_led_head_written
+        if head && self.lowering_of(t) == null { return null }
+        self.path_reader().path_in(t)
     }
 
     /// The path to what the node `t` reads: `path_of`'s, and past it a step into what a test found there, where one did.

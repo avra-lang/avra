@@ -4630,10 +4630,12 @@ int64_t avra_shape_key(const void* x) {
     return (int64_t)wide_mix(shape_hash((int64_t)(uintptr_t)x, 0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull), 0x94d049bb133111ebull);
 }
 
-static int64_t shape_ops_cells[2] = { (int64_t)(uintptr_t)shape_hash, (int64_t)(uintptr_t)shape_same };
+// A cell of a constant that holds a fn: its address, and zero in what of the cell an address does not fill.
+typedef struct { _Alignas(8) void* fn; uint32_t rest[(8 - sizeof(void*)) / 4]; } FnCell;
+static FnCell shape_ops_cells[2] = { { (void*)shape_hash }, { (void*)shape_same } };
 
 // The descriptor of a key read by its shape: what a composite-keyed map is made with when no type laid one out.
-static const AvraArray shape_ops = { 2, 2, shape_ops_cells, NULL, NULL };
+static const AvraArray shape_ops = { 2, 2, (int64_t*)shape_ops_cells, NULL, NULL };
 
 // `ops`, else the shape's own descriptor.
 static int64_t described(const void* ops) { return (int64_t)(uintptr_t)(ops ? ops : (const void*)&shape_ops); }

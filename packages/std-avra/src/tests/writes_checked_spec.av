@@ -267,3 +267,63 @@ spec "a seat" {
         )
     }
 }
+
+/// The refusal of a write to `path` through the input `input`, which no `mut` marks.
+fn input_plain(path: string, input: string) -> string {
+    "`${path}` is written, and the input `${input}` is not marked `mut`: a write reaches the caller only where `mut` says so"
+}
+
+/// What a check of `call` says, a call of `run`, whose fn takes a `seat`.
+fn run_said(seat: string, call: string) -> string {
+    said(
+        "type C = { n: int, xs: List<int> }\nfn add(mut c: C) { c.xs.push(1) }\nfn run(mut c: C, f: fn(${seat}) -> int) -> int { f(c) }\nmut c = C { n: 1, xs: [] }\nlet _ = ${call}\n",
+    )
+}
+
+/// A write through an input: as the name `x` writes it and what it is said to write, and the same through `it`.
+type Written = { named: string, at: string, pronoun: string, at_it: string }
+
+const WRITTEN: List<Written> = [
+    Written { named: "x.xs.push(7)", at: "x", pronoun: "it.xs.push(7)", at_it: "it" },
+    Written { named: "x.n = 2", at: "x.n", pronoun: "it.n = 2", at_it: "it.n" },
+    Written { named: "add(x)", at: "x", pronoun: "add(it)", at_it: "it" },
+]
+
+spec "a write through a lambda's input" {
+    then "nothing marks `mut` is refused, in a block, an arrow and an `it`, by a call, an assignment and a seat that writes" {
+        all_of(
+            WRITTEN.flat_map(
+                (w) -> [
+                    same(
+                        run_said("mut C", "run(c) { x ->\n    ${w.named}\n    x.n\n}"),
+                        input_plain(w.at, "x"),
+                    ),
+                    same(
+                        run_said("mut C", "run(c, (x) -> {\n    ${w.named}\n    x.n\n})"),
+                        input_plain(w.at, "x"),
+                    ),
+                    same(
+                        run_said("mut C", "run(c) {\n    ${w.pronoun}\n    it.n\n}"),
+                        input_plain(w.at_it, "it"),
+                    ),
+                ],
+            ),
+        )
+    }
+    then "marked `mut` lands" {
+        all_of(
+            [same(run_said("mut C", "run(c) { mut x ->\n    ${w.named}\n    x.n\n}"), "") for w in WRITTEN],
+        )
+    }
+    then "the fn type it fills does not write is a write to a binding nothing marks" {
+        same(run_said("C", "run(c) { x ->\n    x.n = 2\n    x.n\n}"), kept_whole("x.n"))
+    }
+    then "from a name of the module asks no input" {
+        same(
+            said(
+                "type C = { n: int }\nstate c: C = C { n: 1 }\nlet f = (n: int) -> {\n    c.n = n\n    n\n}\nlet _ = f(2)\n",
+            ),
+            "",
+        )
+    }
+}

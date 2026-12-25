@@ -1,10 +1,17 @@
-//! WHAT A FIELD'S DEFAULT READS of the instance it is made for: read off the declaration as written, so asking it of one
-//! field works out nothing of another.
+//! WHAT A DEFAULT IS READ AS: a field's of the instance it is made for, and a seat's of its fn, read off the declaration as
+//! written, so asking it of one field works out nothing of another.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.syntax.{SyntaxTree, SyntaxType}
-use avra.{AvraPostfix, parse_avra_rule_id_postfix, parse_avra_rule_id_self_}
+use avra.{
+    AvraFn_,
+    AvraPostfix,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_self_,
+}
 use items.{AvraSymbol, statements}
+use lowers.{enclosing}
 use package.{AvraPackage, defining}
 
 /// A read of the instance a default makes: the field it reads, and the `self` that reads it.
@@ -33,16 +40,32 @@ fn first_step(t: SyntaxTree, n: int) -> string? {
 export type AvraDefaultRead = { instance: bool = false, seat: SyntaxType? = null }
 
 export impl AvraPackage {
-    /// What a literal must know of the field default `symbol` names. A fact of the record as written, asked by a literal in
+    /// What a literal must know of the field default `symbol` names, or a call of the seat default it names. A fact of the record as written, asked by a literal in
     /// any file and answered once, so a seed that reads another seed of its record works out neither.
     @question
     fn default_read(symbol: AvraSymbol) -> AvraDefaultRead {
         let d? = defining(symbol.declaring() with { args: [] }, self.name).first() else { return AvraDefaultRead {} }
         let owner = AvraPackage { name: d.package }
         let read = owner.typed_file(d.file, owner.definition_texts(d))
-        let at? = default_of(read.meant.tree, symbol.field ?? "") else { return AvraDefaultRead {} }
-        AvraDefaultRead { instance: !instance_reads(read.meant.tree, at).is_empty(), seat: read.types.seats[at] }
+        let tree = read.meant.tree
+        if symbol.defaulted != null {
+            let given? = seat_given(tree, symbol) else { return AvraDefaultRead {} }
+            return AvraDefaultRead { seat: read.types.seats[given] }
+        }
+        let at? = default_of(tree, symbol.field ?? "") else { return AvraDefaultRead {} }
+        AvraDefaultRead { instance: !instance_reads(tree, at).is_empty(), seat: read.types.seats[at] }
     }
+}
+
+/// The default the fn of `t` the seat default `symbol` is of gives that seat: none where it gives none.
+fn seat_given(t: SyntaxTree, symbol: AvraSymbol) -> int? {
+    let name = symbol.member ?? symbol.head?.name()
+    let f? = (0..t.count()).find(
+        (n) -> t.rule_of(n) == parse_avra_rule_id_fn_ &&
+            AvraFn_ { tree: t, at: n }.word()?.written() == name &&
+            !enclosing(t, n).any((a) -> t.rule_of(a) == parse_avra_rule_id_fn_),
+    ) else { return null }
+    AvraFn_ { tree: t, at: f }.param().get(symbol.defaulted!)?.expr()?.at
 }
 
 /// The default the type `t` declares gives its field `name`, a component's head seat among them: none where it gives none.

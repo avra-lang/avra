@@ -1,8 +1,8 @@
-//! A FIELD LEFT TO ITS DEFAULT: the value the default is worked out as, filled into the field its instance has. What a
-//! record literal, an instance and a seed at need leave off comes through here, so a default is judged one way: by the
-//! type it says against the type the field has there.
+//! A FIELD OR A SEAT LEFT TO ITS DEFAULT: the value the default is worked out as, filled into the field its instance has, or
+//! the seat its call has. What a record literal, an instance, a seed at need and a call leave off comes through here, so a
+//! default is judged one way: by the type it says against the type the field or the seat has there.
 //!
-//! COST: a default of a record of no parameters is a call; one of an instance's asks its type once and fills it.
+//! COST: a default of a record or a fn of no parameters is a call; one of an instance's asks its type once and fills it.
 use @std.ir.{Reg}
 use @std.syntax.{SyntaxType, head_named, type_fills}
 use features.components.lowers.{AvraLowering as ComponentsLowering}
@@ -34,10 +34,45 @@ export impl AvraLowering {
     fn default_held(e: int, owner: SyntaxType, f: AvraLaidField, unit: AvraSymbol, xs: List<Reg>) -> Reg? {
         let t? = f.type_in(owner) else { return self.unlaid_at(e, f.member) }
         let own = self.default_type(f, unit) ?? t
-        if !type_fills(own, t, self.declared.facts((n) -> head_named(n))) { return self.refuse(e, self.default_apart(owner, f, own, t)) }
+        if self.fills(own, t) { self.default_filled(e, unit, xs, own, t) } else { self.refuse(e, self.default_apart(owner, f, own, t)) }
+    }
+
+    /// The default of the seat `name`, of the type `t`, of the fn the call at `e` reaches, its unit `unit` run there: worked out
+    /// as the type its fn's typing settled for it, then filling the seat's — refused at `e` where it is no value of the seat's
+    /// type in this call, which is given one there.
+    fn seat_default_held(e: int, name: string, unit: AvraSymbol, t: SyntaxType) -> Reg? {
+        let own = self.seat_default_type(unit) ?? t
+        if self.fills(own, t) {
+            self.default_filled(e, unit, [], own, t)
+        } else {
+            self.refuse(
+                e,
+                default_unfit(name, "of `${avra_shown(own)}`", "it is of `${avra_shown(t)}`"),
+            )
+        }
+    }
+
+    /// Whether a value of `own` fills a place of `t`.
+    fn fills(own: SyntaxType, t: SyntaxType) -> bool { type_fills(own, t, self.declared.facts((n) -> head_named(n))) }
+
+    /// What the default `unit` answers over `xs`, of the type `own`, as a place of `t` holds it.
+    fn default_filled(e: int, unit: AvraSymbol, xs: List<Reg>, own: SyntaxType, t: SyntaxType) -> Reg? {
         let l? = avra_layout(own, self.laying) else { return self.unlaid_at(e, own) }
         let v? = self.called(e, unit, made_args(xs), l) else { return null }
         if own == t { v } else { self.fit(AvraValue { at: e, reg: v, own: own }, t)?.reg }
+    }
+
+    /// The type the default `unit` of a seat is worked out as, in the instance of its fn this body reached last; none where its fn
+    /// takes no parameters, or the default says one of a trait's, so the seat's own type is it.
+    fn seat_default_type(unit: AvraSymbol) -> SyntaxType? {
+        if unit.args.is_empty() && !self.declared.any(unit.head!, it.trait) { return null }
+        let said? = (self.default_read)(unit).seat else { return null }
+        let named = self.declared.params_of(unit.head!)
+        if !said.heads().any((h) -> h is .Bound || named.contains(h.name())) { return said }
+        let called = unit.declaring()
+        let instance? = self.on_call.instances.get().find(it.symbol == called) else { return null }
+        (self with { filling: instance.filling, param_names: instance.param_names(), self_type: instance.self_type })
+            .instance_type(said)
     }
 
     /// The type the default of the field `f` is worked out as by `unit`, in the instance that is of; none where its record
