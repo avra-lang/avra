@@ -85,21 +85,21 @@ export fn put_anew_line(key: string, sum: string, tip: string) -> string {
     "export ${BUILD_CEILING}; ${laid} && ${at} && { ${put}; s=\$?; find \"\$p\" -delete; exit \$s; }"
 }
 
-/// `words` said to one after another of the runners `names`, by `says`, until one does as it is told: why the last did not, empty where
+/// `words` said to one after another of the runners `names`, by `says`, until one does as it is told: why each did not, empty where
 /// one did.
 export fn said_by(names: List<RemoteName>, says: fn(RemoteName) -> Result<string, string>) -> string {
-    mut why = "no runner stands"
+    let whys: Cell<List<string>> = Cell.new([])
     for name in names.take(WORD_ASKED) {
-        match says(name) { .Ok(_) -> { return "" }, .Err(said) -> { why = "${name.of}: ${said}" } }
+        match says(name) { .Ok(_) -> { return "" }, .Err(said) -> whys.push("${name.of}: ${said}") }
     }
-    why
+    if whys.get().is_empty() { "no runner stands" } else { whys.get().join("; ") }
 }
 
 /// How many runners a word is said to before it is given up.
 const WORD_ASKED = 4
 
-/// How long one may take to do it, in milliseconds.
-const WORD_WITHIN_MS = 20000
+/// How long one may take to do it, in milliseconds: a name given lets go of every pack no name tells of then, one after another.
+const WORD_WITHIN_MS = 60000
 
 /// A word for the pool, `words` of there.sh, said by a runner that stands: it gives no place for it and is sent no tree, so it is said while
 /// every runner is taken. Those a connection is open to are asked first.
@@ -496,9 +496,10 @@ const SEED_ENDS_MS = 120000
 
 /// What the proof of the commit `tip` left put as that commit's before it lands, so its landing has a word to say and no octet to send, and its
 /// table is made on any runner: what is said of that. It is asked as the lane the runner's next place is kept for.
-/// One that never lands is let go of with the pool's others, and nothing more of it is tried once `over` says why nobody wants it.
-export fn put_ahead(kept: LandKept, tip: WispCommit, over: fn() -> string) -> string {
-    let why = ahead_put(kept, tip, over)
+/// One that never lands is let go of with the pool's others, and nothing more of it is tried once `over` says why nobody wants it. What the pool was
+/// `asked` to take as a pack more, and did not, is not sent it again.
+export fn put_ahead(kept: LandKept, tip: WispCommit, over: fn() -> string, asked: bool = false) -> string {
+    let why = ahead_put(kept, tip, over, asked) ?? "another process puts it now"
     if why.is_empty() { "what its proof left is in the pool before it lands" } else { "!! WHAT ITS PROOF LEFT IS NOT IN THE POOL, so its landing puts it: ${why}" }
 }
 
@@ -522,15 +523,39 @@ export fn added_sent(kept: LandKept, tip: WispCommit, on: RemoteName) -> string 
     why
 }
 
-/// What was sent so told as `tip`'s, whose proof holds: why it could not be, empty where the pool holds it as that.
+/// What was sent so told as `tip`'s, whose proof holds: why it could not be, empty where the pool holds it as that, and its runners are anybody's then.
 export fn added_named(kept: LandKept, tip: WispCommit) -> string {
     let why = pool_word(["trunk-name", tip.of])
-    if why.is_empty() { kept.proves(tip) }
-    why
+    if !why.is_empty() { return why }
+    kept.proves(tip)
+    proof_let_go(kept)
+    ""
 }
 
-/// The same: why it is not, empty where the pool holds it as `tip`'s.
-fn ahead_put(kept: LandKept, tip: WispCommit, over: fn() -> string) -> string {
+/// The next place on the runners whose proof `kept` has anybody's again.
+export fn proof_let_go(kept: LandKept) {
+    let held? = kept.stored() else { return }
+    put_promised(kept, held, 0)
+}
+
+/// What the proof of `tip` came to put for whoever finds no runner that keeps it, or waited for where another puts it: why the pool does not hold
+/// it, empty where it does.
+export fn pooled_instead(kept: LandKept, tip: WispCommit) -> string {
+    let puts = (_held: LandStore) -> match ahead_put(kept, tip, () -> "", turn: .First) {
+        null -> .Ok(null),
+        why? -> if why.is_empty() { .Ok(why) } else { .Err(why) },
+    }
+    put_settled(() -> kept.put_of(tip), puts, () -> { sleep(secs(5)) }) catch why -> why
+}
+
+/// The same: why it is not, empty where the pool holds it as `tip`'s, and nothing where another puts it now.
+fn ahead_put(
+    kept: LandKept,
+    tip: WispCommit,
+    over: fn() -> string,
+    asked: bool = false,
+    turn: PutTurn = .Behind,
+) -> string? {
     if kept.proven() == tip { return "" }
     let held? = kept.stored() else { return "nobody wrote down where its proof left it" }
     let key = settled_key(tip.of) catch why -> { return why }
@@ -538,11 +563,19 @@ fn ahead_put(kept: LandKept, tip: WispCommit, over: fn() -> string) -> string {
     let _ = make_dirs(kept.own) catch { return "${kept.own} could not be made" }
     match lock_taken(kept.put_lock(), PUT_MOST_S) {
         .Taken -> {},
-        .Held -> { return "another process puts it now" },
+        .Held -> { return null },
         .Unable(why) -> { return why },
     }
-    let why = put_alone(main, put_tries(kept, held, key, tip, PROOF_ENDS_MS, .Behind), over)
-    if why.is_empty() { kept.proves(tip) }
+    let why = put_alone(
+        main,
+        put_tries(kept, held, key, tip, PROOF_ENDS_MS, turn, asked),
+        over,
+        turn,
+    )
+    if why.is_empty() {
+        kept.proves(tip)
+        proof_let_go(kept)
+    }
     lock_let_go(kept.put_lock())
     why
 }
@@ -593,6 +626,7 @@ export fn put_tried(tries: List<fn() -> string>, left: fn() -> string) -> string
 /// The ways what `kept` says was proven, as `held` and of the compiler `key`, comes to stand in the pool as `tip`'s, the soonest first: told so
 /// where the pool holds it as another commit's or its proof sent it ahead, by what one half of the proof added to the trunk's packs, or whole by the other's runner, each where
 /// that is free within `waits_ms`, or by any other, which a row's put takes only where one is free now: whoever waits holds up every other put.
+/// The first is left out where the pool was `asked` for it before.
 fn put_tries(
     kept: LandKept,
     held: LandStore,
@@ -600,18 +634,19 @@ fn put_tries(
     tip: WispCommit,
     waits_ms: int,
     turn: PutTurn,
+    asked: bool = false,
 ) -> List<fn() -> string> {
-    let there = [
-        () -> if held.added.is_empty() {
-            "nobody wrote down where what it added stands"
-        } else {
-            run_there(
-                RemoteName(held.added),
-                more_line(held.tip.of, tip.of),
-                .Left(MORE_DISK_MB),
-                SEED_ENDS_MS,
-            )
-        },
+    let more = () -> if held.added.is_empty() {
+        "nobody wrote down where what it added stands"
+    } else {
+        run_there(
+            RemoteName(held.added),
+            more_line(held.tip.of, tip.of),
+            .Left(MORE_DISK_MB),
+            SEED_ENDS_MS,
+        )
+    }
+    let whole = [
         () -> run_there(held.on, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms),
         () -> if held.sum.is_empty() {
             "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
@@ -625,6 +660,7 @@ fn put_tries(
             )
         },
     ]
+    let there = if asked { whole } else { [more, ..whole] }
     when {
         kept.proven() != null -> [() -> kept.named(tip), ..there]
         !held.ahead.is_empty() && !held.sum.is_empty() -> [

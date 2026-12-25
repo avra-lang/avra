@@ -18,10 +18,11 @@ use @std.io.{
     write_text,
 }
 use @std.path.{dir_of, joined_path}
-use @std.process.{Command, Outcome, cmd, exit_text, inherited, tool, tool_at}
+use @std.process.{Command, Outcome, ProcessError, cmd, exit_text, inherited, tool, tool_at}
 use @std.time.{Duration, ms, secs, sleep}
 use commands.steps.{git_said, printed, run_of, tree_root}
 use runs.edit.{WispEdit}
+use runs.own_memory.{held_watched}
 use runs.peak.{holder_told, peak_told}
 use runs.redundancy.{REDUNDANCY_FILE, WispRedundancy, redundant_in}
 use runs.unkept.{gone}
@@ -105,6 +106,8 @@ export type WispRun = {
     cleaned: WispCleaned?,
     undone: WispMadeProgram? = null,
     idle: bool = false,
+    /// The most one of its processes held of its own, in octets, where a compiler is put by and the system says it.
+    own: WispOctets? = null,
     /// What its compiler worked out again, a call site a row, where the compiler was built profiled.
     redundant: WispRedundancy = WispRedundancy {},
 }
@@ -379,9 +382,11 @@ impl WispWay {
     > {
         if self.store == .Aged { let _ = printed(run_of("sleep", [YOUNG])?)? }
         gone(self.at(REDUNDANCY_FILE))?
+        let own: Cell<int> = Cell.new(0)
         let built = ended(
             "${program}, ${edit.word()}: it did not build",
             self.building(package, store)?,
+            (c) -> if self.keeps == null { c.outcome() } else { held_watched(c, own) },
         )?
         let path = built.out.stdout.trim()
         let made = program_at(path)?
@@ -400,6 +405,7 @@ impl WispWay {
                 made: made,
                 done: work_in(package),
                 redundant: redundant,
+                own: if own.get() == 0 { null } else { own.get() },
                 cleaned: if self.store == .Machine { null } else { self.cleaned(package, store)? },
             },
         )
@@ -515,9 +521,13 @@ export fn left_at_rest(failure: string, asked: Command, apart: Duration = REST_A
     last
 }
 
-/// `asked` run to its end, which must be a good one; else `failure` and what it said.
-fn ended(failure: string, asked: Command) -> Result<Outcome, string> {
-    let o: Outcome = match asked.outcome() {
+/// `asked` run to its end by `runs`, which must be a good one; else `failure` and what it said.
+fn ended(
+    failure: string,
+    asked: Command,
+    runs: fn(Command) -> Result<Outcome, ProcessError> = (c) -> c.outcome(),
+) -> Result<Outcome, string> {
+    let o: Outcome = match runs(asked) {
         .Ok(o) -> o,
         .Err(e) -> { fail "${failure}: ${e.describe().message}" },
     }

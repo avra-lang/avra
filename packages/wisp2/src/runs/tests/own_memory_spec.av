@@ -1,0 +1,37 @@
+// What a program holds of its own is what it wrote, whichever of its processes did, and no page of a file it maps.
+use @std.io.{is_dir}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same}
+use runs.own_memory.{held_watched, own_octets}
+
+type Seen = { mb: int, said: string }
+
+/// What the shell line `line` was seen to hold of its own, in megabytes, and how it ended.
+fn seen(line: string) -> Seen {
+    let most: Cell<int> = Cell.new(0)
+    let ended = must(
+        held_watched(cmd(tool_at("bash", "/bin/bash"), ["-c", line]) with { cwd: case_dir() }, most),
+    )
+    Seen { mb: most.get() / 1048576, said: "${ended.out.stdout.trim()} ${ended.exit is .Clean}" }
+}
+
+spec "what a program holds of its own" {
+    then "is read of the system's words for a process, and of no others" {
+        same(
+            "${own_octets("Name:\tx\nVmHWM:\t  900 kB\nRssAnon:\t    12 kB\nRssFile:\t 800 kB\n") ?? -1} ${own_octets("Name:\tx\n") ?? -1}",
+            "12288 -1",
+        )
+    }
+    given "one whose child writes 200 MB" {
+        let one = seen("perl -e '\$n = 200 << 20; \$x = \"a\" x \$n; sleep 2'; echo done")
+        then "is what that child holds, where the system says it" { same("${if is_dir("/proc/self") { one.mb / 200 } else { 1 }}", "1") }
+        then "and it ends as it would unwatched" { same(one.said, "done true") }
+    }
+    given "one that reads a file of 200 MB it maps" {
+        // LICENSED waits_law: a program is looked at by the clock, so what is looked at stands for some looks
+        let mapped = "head -c 209715200 /dev/zero > f; perl -MConfig -e 'open(my \$f, \"<:mmap\", \"f\") or die; my \$n = 0; while (read(\$f, my \$b, 1 << 20)) { \$n += length \$b } sleep 1; print \$n >> 20'"
+        let one = seen(mapped)
+        then "leaves the file's pages out" { !is_dir("/proc/self") || one.mb < 60 }
+        then "though it read them all" { same(one.said, "200 true") }
+    }
+}

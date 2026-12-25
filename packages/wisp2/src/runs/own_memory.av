@@ -1,0 +1,45 @@
+//! WHAT A PROGRAM HOLDS OF ITS OWN: the pages it wrote, and none of a file it only maps, which the system takes back at will and which move
+//! by themselves from one run of the same work to the next. The system keeps no most of it, so it is looked at as the program runs.
+use @std.io.{list_dir, text_at}
+use @std.process.{Command, Outcome, ProcessError, Ready}
+use @std.text.{parse_int}
+use @std.time.{Duration, ms, now_ms, secs, sleep}
+
+/// How often it is looked at.
+const LOOKED: Duration = ms(200)
+
+/// The octets the process that `status` tells of, as the system words it, holds of its own; none where it says none.
+export fn own_octets(status: string) -> int? {
+    let line? = status.split("\n").find(it.starts_with("RssAnon:")) else { return null }
+    let kb? = parse_int(line.replace("RssAnon:", "").replace("kB", "").trim()) else { return null }
+    kb * 1024
+}
+
+/// The process `pid` and every one beneath it.
+fn with_children(pid: int) -> List<int> {
+    let threads = list_dir("/proc/${pid}/task") catch { return [pid] }
+    let kids = [n! for t in threads for w in (text_at("/proc/${pid}/task/${t}/children") ?? "").trim().split(" ") for n in [parse_int(w)] if n != null]
+    [pid].concat(kids.flat_map(with_children(it)))
+}
+
+/// What the one of `pid` and those beneath it that holds the most holds of its own now, in octets; 0 where the system does not say.
+fn own_now(pid: int) -> int { [own_octets(text_at("/proc/${p}/status") ?? "") ?? 0 for p in with_children(pid)].max() ?? 0 }
+
+/// `asked` run to its end, `most` then the most any one of its processes was seen to hold of its own.
+export fn held_watched(asked: Command, most: Cell<int>) -> Result<Outcome, ProcessError> {
+    let began = now_ms()
+    mut child = asked.start(Ready.Started, secs(10))?
+    let pid = child.pid()
+    let watching = spawn watched(pid, most)
+    let ended = child.wait(asked.timeout)
+    watching.cancel()
+    .Ok((ended?) with { took_ms: now_ms() - began })
+}
+
+/// `most` kept as the most seen of `pid`, until this is cancelled.
+fn watched(pid: int, most: Cell<int>) {
+    while true {
+        sleep(LOOKED)
+        most.set([most.get(), own_now(pid)].max()!)
+    }
+}
