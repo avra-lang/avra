@@ -30,10 +30,30 @@ export type RemoteJob = { id: RemoteRunId, runner: Runner, lane: RemoteLane, log
 /// The token of a place given up when its run ends.
 const GIVEN_UP: RemoteToken = "-"
 
-/// Where the runs' logs stand in a tree, and how many are kept: more than any package has tests, whose logs are read once all
-/// have run.
+/// Where the runs' logs stand in a tree.
 export const RUNS = "build/remote/runs"
-const RUNS_KEPT = 2000
+
+/// The newest runs whose words stay however old they are, how many stay at most, and how long one stays past the first and before it
+/// goes for the second, in hours: a suite's words are read once its last run ended.
+const RUNS_STAY = 50
+const RUNS_KEPT = 500
+const RUNS_OLD_H = 72
+const RUNS_READ_H = 2
+
+/// Those of the runs `names` whose words go at `now`. Each name ends in the machine's time as it began; one past `now` is of before the
+/// machine began anew.
+export fn runs_let_go(names: List<string>, now: int) -> List<string> {
+    let hours = (name: string) -> {
+        let age = now - (parse_int(name.split("-").last() ?? "") ?? 0)
+        if age < 0 { RUNS_OLD_H } else { age / 3600000000000 }
+    }
+    let past = names.sorted_by_key((n) -> hours(n)).drop(RUNS_STAY)
+    let most = RUNS_KEPT - RUNS_STAY
+    past
+        .take(most)
+        .filter(hours(it) >= RUNS_OLD_H)
+        .concat(past.drop(most).filter(hours(it) >= RUNS_READ_H))
+}
 
 /// How long a runner that fell silent is dialled before its runs are taken to be gone.
 const SILENT_FOR = 25
@@ -116,12 +136,7 @@ impl RemoteJob {
     /// A run of `lane`'s on `runner`, not yet begun.
     static fn on(runner: Runner, lane: RemoteLane) -> Result<RemoteJob, string> {
         let runs = joined_path(lane.root, RUNS)
-        let old = list_dir(runs) catch []
-        let excess = [old.length - RUNS_KEPT, 0].max()!
-        if excess > 0 {
-            let oldest = old.sorted_by_key((name) -> parse_int(name.split("-").last() ?? "") ?? 0)
-            for o in oldest.take(excess) { cleared(joined_path(runs, o)) }
-        }
+        for old in runs_let_go(list_dir(runs) catch [], now_ns()) { cleared(joined_path(runs, old)) }
         let id = RemoteRunId("${lane.id.of}-${now_ns()}")
         let log = joined_path(runs, id.of)
         if !kept_or_told(joined_path(log, "runner"), runner.name.of) { fail "${log} could not be made" }

@@ -1,0 +1,286 @@
+//! A COPY OF THE TREE GOES ONCE ITS WORK IS ON THE TRUNK: each worktree whose commit landed, that nobody touched for a day, no process
+//! uses and that holds nothing beside its commit but what a build makes, is taken away by git's own plain removal, which refuses a
+//! changed one, once the look before named it. Its branch stays, and the commit of one on no branch is kept by a ref first. Every other is
+//! left as it is and counted, by name where it holds what no commit has.
+use @std.io.{exists, text_at}
+use @std.path.{file_name, joined_path}
+use @std.time.{now_ns}
+use commands.land_folder.{free_mb}
+use commands.steps.{git_told_over, printed, run_of}
+use remote.trunk.{TRUNK}
+use runs.unkept.{added_or_told, kept_or_told}
+
+/// How long nobody touched a copy that goes, in minutes.
+const UNTOUCHED_MIN = 24 * 60
+
+/// How long one landing lets copies go, in seconds; the next goes on.
+const LOOK_S = 120
+
+/// The folders a build makes, whatever stands in them.
+const BUILT = ["build/", ".avra-cache/"]
+
+/// How many commits past the trunk are looked for on it, one by one: a copy with more is a lane at work.
+const LAID_MOST = 40
+
+/// Where what the last look came to stands, the copies it named for the next to let go, a line each, and one for each that ever went, from
+/// the main checkout's root.
+const SAID = "build/remote/copies.last"
+const NAMED = "build/remote/copies.next"
+const GONE = "build/remote/copies.gone"
+
+/// A worktree as git lists it: where it stands, its commit, the branch it is on, empty where none, and whether it was locked.
+export type TreeCopy = { at: string, head: string, branch: string, locked: bool }
+
+/// What a look at a copy came to.
+export enum CopyEnd {
+    Gone
+    Named
+    Apart
+    Unsaved
+    Used
+    Later
+    Unread(why: string)
+}
+
+impl CopyEnd {
+    /// What is said of as many copies as came to this.
+    fn word() -> string {
+        match self {
+            .Gone -> "went, their work on the trunk",
+            .Named -> "go at the next look, their work on the trunk",
+            .Apart -> "hold work the trunk has not",
+            .Unsaved -> "hold something no commit has",
+            .Used -> "are in use or were touched within a day",
+            .Later -> "wait for the next look",
+            .Unread(why) -> "could not be read (${why})",
+        }
+    }
+
+    /// Whether those that came to this are named: all but a lane's own work and what is in use.
+    fn is_named() -> bool {
+        match self {
+            .Gone or .Named or .Unsaved or .Unread(_) -> true,
+            .Apart or .Used or .Later -> false,
+        }
+    }
+}
+
+/// A copy and what the look at it came to.
+export type CopyLooked = { copy: TreeCopy, end: CopyEnd }
+
+/// Every worktree in `listed`, git's own list of them, but the first, which is the main checkout.
+export fn copies_in(listed: string) -> List<TreeCopy> {
+    [copy_of(block.split("\n")) for block in listed.trim().split("\n\n").drop(1)]
+}
+
+fn copy_of(lines: List<string>) -> TreeCopy {
+    TreeCopy {
+        at: word_after("worktree ", lines),
+        head: word_after("HEAD ", lines),
+        branch: word_after("branch ", lines),
+        locked: lines.any((l) -> l == "locked" || l.starts_with("locked ")),
+    }
+}
+
+/// What the line of `lines` that begins with `word` says after it; empty where none does.
+fn word_after(word: string, lines: List<string>) -> string {
+    let line? = lines.find(it.starts_with(word)) else { return "" }
+    line.substring(word.length, line.length)
+}
+
+/// Whether a copy of which git says `status`, ignored files among it, holds nothing but what a build makes.
+export fn holds_builds_alone(status: string) -> bool {
+    status
+        .split("\n")
+        .all(
+            (l) -> l.is_empty() ||
+                l.starts_with("!! ") && BUILT.any((b) -> l == "!! ${b}" || l.ends_with("/${b}")),
+        )
+}
+
+/// Each copy of the checkout at `tree` looked at: one that may go is gone where `named` holds its place, and those at or above a place in
+/// `used` stay.
+export fn copies_looked(tree: string, used: List<string>, named: List<string>) -> Result<
+    List<CopyLooked>,
+    string,
+> {
+    let copies = copies_in(
+        printed(run_of("git", ["-C", tree, "worktree", "list", "--porcelain"])?)?,
+    )
+    let landed = TrunkWork.of(tree, copies)?
+    let busy = used.concat(touched(copies)?)
+    let until = now_ns() + LOOK_S * 1000000000
+    .Ok(
+        [CopyLooked {
+            copy: c,
+            end: if now_ns() > until {
+                CopyEnd.Later
+            } else {
+                copy_ended(tree, c, landed, busy, named.contains(c.at)) catch why -> CopyEnd.Unread(
+                    why,
+                )
+            },
+        } for c in copies],
+    )
+}
+
+/// What is said of the copies `looked` at, after which `mb` more were free: how many came to what in the first line, and the names below.
+export fn looked_told(looked: List<CopyLooked>, mb: int) -> string {
+    let ends = [l.end for l in looked].distinct()
+    let of = (e: CopyEnd) -> [file_name(l.copy.at) for l in looked if l.end == e]
+    let counts = ["${of(e).length} ${e.word()}${if e == .Gone { ", and ${[mb, 0].max()!} MB came back" } else { "" }}" for e in ends]
+    [
+        "copies of the tree: ${if counts.is_empty() { "none" } else { counts.join("; ") }}",
+        ..["  ${e.word()}: ${of(e).join(", ")}" for e in ends if e.is_named()],
+    ].join("\n")
+}
+
+/// What the look at the copy `c` comes to, which is gone where nothing keeps it and the look before `named` it.
+fn copy_ended(tree: string, c: TreeCopy, landed: TrunkWork, busy: List<string>, named: bool) -> Result<
+    CopyEnd,
+    string,
+> {
+    if c.locked || busy.any((at) -> at == c.at || at.starts_with("${c.at}/")) { return .Ok(.Used) }
+    if !landed.holds(c.head)? { return .Ok(.Apart) }
+    let status = printed(
+        run_of("git", ["-C", c.at, "--no-optional-locks", "status", "--porcelain", "--ignored"])?,
+    )?
+    if !holds_builds_alone(status) { return .Ok(.Unsaved) }
+    if !named { return .Ok(.Named) }
+    if c.branch.is_empty() { let _ = head_kept(tree, c)? }
+    let _ = git_told_over(tree, ["worktree", "remove", c.at])?
+    let _ = added_or_told(joined_path(tree, GONE), "${c.at} ${c.head} ${c.branch}\n")
+    .Ok(.Gone)
+}
+
+/// The commit of the copy `c`, which is on no branch, kept by a ref, by its name.
+fn head_kept(tree: string, c: TreeCopy) -> Result<string, string> {
+    let ref = "refs/landed/${file_name(c.at)}-${c.head.substring(0, 10)}"
+    let _ = git_told_over(tree, ["update-ref", ref, c.head])?
+    if git_told_over(tree, ["rev-parse", "--verify", ref])? != c.head { fail "${ref} does not hold ${c.head}" }
+    .Ok(ref)
+}
+
+/// Where those of `copies` stand in which git, a run or a build wrote within the day.
+fn touched(copies: List<TreeCopy>) -> Result<List<string>, string> {
+    let looked = [at for c in copies for at in [git_home(c), joined_path(c.at, "build")] if exists(at)]
+    if looked.is_empty() { return .Ok([]) }
+    let found = lines_in(
+        printed(run_of("find", [..looked, "-maxdepth", "2", "-mmin", "-${UNTOUCHED_MIN}"])?)?,
+    )
+    .Ok(
+        [c.at for c in copies if found.any((f) -> stands_in(git_home(c), f) || stands_in(joined_path(c.at, "build"), f))],
+    )
+}
+
+/// Whether `path` is the folder `dir` or stands in it.
+fn stands_in(dir: string, path: string) -> bool { path == dir || path.starts_with("${dir}/") }
+
+/// Where git keeps the index and the head of the copy `c`.
+fn git_home(c: TreeCopy) -> string {
+    word_after("gitdir: ", (text_at(joined_path(c.at, ".git")) ?? "").trim().split("\n"))
+}
+
+/// What git says of a commit: its id, when it was written, by whom, and its first line. All but the id a commit laid again keeps.
+const COMMIT_LINE = "--format=%H %at %an %s"
+
+/// The commits of the trunk, and those copies stand on: `shas`, the trunk's; `laid`, the trunk's by what a commit laid again keeps;
+/// `tips`, the same of each copy's own.
+type TrunkWork = {
+    tree: string,
+    shas: Map<string, bool>,
+    laid: Map<string, string>,
+    tips: Map<string, string>,
+}
+
+impl TrunkWork {
+    static fn of(tree: string, copies: List<TreeCopy>) -> Result<TrunkWork, string> {
+        let work = TrunkWork { tree: tree, shas: {}, laid: {}, tips: {} }
+        let trunk = lines_in(git_told_over(tree, ["log", COMMIT_LINE, TRUNK])?)
+        let tips = lines_in(
+            git_told_over(
+                tree,
+                ["log", "--no-walk", COMMIT_LINE, TRUNK, ..copies.map(it.head).distinct()],
+            )?,
+        )
+        mut shas: Map<string, bool> = {}
+        mut laid: Map<string, string> = {}
+        mut own: Map<string, string> = {}
+        for l in trunk {
+            shas.set(id_of(l), true)
+            laid.set(kept_of_line(l), id_of(l))
+        }
+        for l in tips { own.set(id_of(l), kept_of_line(l)) }
+        .Ok(work with { shas: shas, laid: laid, tips: own })
+    }
+
+    /// Whether all that `head` holds past the trunk is there too: `head` itself, or each commit's change under another id.
+    fn holds(head: string) -> Result<bool, string> {
+        if self.shas.has(head) { return .Ok(true) }
+        let tip? = self.tips.get(head) else { fail "git says nothing of ${head}" }
+        if !self.laid.has(tip) { return .Ok(false) }
+        let past = lines_in(git_told_over(self.tree, ["log", COMMIT_LINE, "${TRUNK}..${head}"])?)
+        if past.length > LAID_MOST { return .Ok(false) }
+        for l in past {
+            let twin? = self.laid.get(kept_of_line(l)) else { return .Ok(false) }
+            let change = self.change_of(id_of(l))?
+            if change.is_empty() || change != self.change_of(twin)? { return .Ok(false) }
+        }
+        .Ok(true)
+    }
+
+    /// What the commit `id` changes, by git's own id of a change, wherever it stands; empty for one that changes nothing.
+    fn change_of(id: string) -> Result<string, string> {
+        let said = printed(
+            run_of(
+                "sh",
+                ["-c", "git -C \"\$0\" diff-tree -p \"\$1\" | git patch-id --stable", self.tree, id],
+            )?,
+        )?
+        .Ok(said.trim().split(" ").first() ?? "")
+    }
+}
+
+/// The lines of `said` that say anything.
+fn lines_in(said: string) -> List<string> { said.split("\n").filter(!it.is_empty()) }
+
+/// The two halves of a line git says of a commit.
+fn id_of(line: string) -> string { line.substring(0, 40) }
+
+fn kept_of_line(line: string) -> string { line.substring(41, line.length) }
+
+/// Where this user's processes stand, and what files they run.
+fn places_used() -> Result<List<string>, string> {
+    let said = printed(
+        run_of(
+            "sh",
+            ["-c", "PATH=\$PATH:/usr/sbin lsof -a -u \$(id -u) -d cwd,txt -Fn 2>/dev/null; true"],
+        )?,
+    )?
+    let at = [l.substring(1, l.length) for l in said.split("\n") if l.starts_with("n/")]
+    if at.is_empty() { fail "nobody says where this machine's processes stand" }
+    .Ok(at)
+}
+
+/// The copies of the checkout at `tree` looked at, and what came of it kept for the next look and the next landing.
+export fn copies_looked_at(tree: string) {
+    let said = copies_cleared(tree) catch why -> "!! NO COPY OF THE TREE WAS LOOKED AT: ${why}"
+    println("    ${said}")
+    let _ = kept_or_told(joined_path(tree, SAID), said)
+}
+
+/// Those the look before named let go, as far as nothing has kept them since, and the next named.
+fn copies_cleared(tree: string) -> Result<string, string> {
+    let named = lines_in(text_at(joined_path(tree, NAMED)) ?? "")
+    let before = free_mb(tree)?
+    let looked = copies_looked(tree, places_used()?, named)?
+    let next = [l.copy.at for l in looked if l.end == .Named || l.end == .Later && named.contains(l.copy.at)]
+    let _ = kept_or_told(joined_path(tree, NAMED), next.join("\n"))
+    .Ok(looked_told(looked, free_mb(tree)? - before))
+}
+
+/// What the last look at the copies of the checkout at `tree` came to, and where the names stand; empty where none was.
+export fn last_copies(tree: string) -> string {
+    let first? = lines_in(text_at(joined_path(tree, SAID)) ?? "").first() else { return "" }
+    "${first} (by name: ${SAID})"
+}

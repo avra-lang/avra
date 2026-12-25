@@ -1,7 +1,8 @@
 //! A PACKAGE'S TESTS: its files of specs and the programs a proof stands beside, and the compiler that judges them.
-use @std.io.{is_file, read_bytes, text_at}
+use @std.io.{cleared, is_file, read_bytes, text_at}
 use @std.path.{dir_of, joined_path, relative_path}
 use @std.test.{HostKind, PROOF_KINDS}
+use @std.time.{now_ns}
 use @std.toml.{parse_toml, toml_text}
 use commands.steps.{git_said}
 use remote.hand.{HAND_BUILDS, HAND_RUNS, HAND_TIMED, made_mark}
@@ -116,17 +117,19 @@ impl RemotePackage {
         self.tests_among(listed.split("\n"), root)
     }
 
-    /// Its tests in `commit`, whose sources stand in the tree at `root`, by what git lists of it there.
+    /// Its tests in `commit`, as a tree that holds the commit's sources runs them: read from its own files, laid under `root` for that alone.
     fn tests_at(commit: WispCommit, root: string) -> Result<List<RemoteTest>, string> {
         let listed = git_said(
             ["ls-tree", "-r", "--name-only", commit.of, "--", "${self.dir()}/src"],
         ) ?? ""
-        self
-            .tests_among(
-                listed.split("\n").filter((f) -> test_endings().any((e) -> f.ends_with(e))),
-                root,
-                commit.dir(),
-            )
+        let at = joined_path(root, "build/remote/beside-${now_ns()}")
+        defer cleared(at)
+        let _ = commit.files_at(at, [self.dir()])?
+        self.tests_among(
+            listed.split("\n").filter((f) -> test_endings().any((e) -> f.ends_with(e))),
+            at,
+            commit.dir(),
+        )
     }
 
     /// The tests the files of specs and the proofs `listed` make, the largest first, so none of the long ones is left to the
@@ -135,21 +138,20 @@ impl RemotePackage {
         List<RemoteTest>,
         string,
     > {
-        let at = if from.is_empty() { root } else { joined_path(root, from) }
         mut files: Map<string, bool> = {}
         for f in listed {
-            if !f.is_empty() && is_file(joined_path(at, f)) { files.set(program_of(f), true) }
+            if !f.is_empty() && is_file(joined_path(root, f)) { files.set(program_of(f), true) }
         }
         if files.is_empty() { fail "`${self.of}` has no test: name a package under packages/" }
         let sized = [RemoteSized {
             test: RemoteTest {
                 file: RemoteSpecFile(relative_path(self.dir(), f)),
-                home: home_of(at, f),
+                home: home_of(root, f),
                 from: from,
-                host: HostKind.beside(joined_path(at, f)),
-                size: (read_bytes(joined_path(at, f)) catch "".bytes()).length,
+                host: HostKind.beside(joined_path(root, f)),
+                size: (read_bytes(joined_path(root, f)) catch "".bytes()).length,
             },
-            size: (read_bytes(joined_path(at, f)) catch "".bytes()).length,
+            size: (read_bytes(joined_path(root, f)) catch "".bytes()).length,
         } for f in files.keys()]
         let none: List<RemoteSized> = []
         let largest = sized

@@ -1,0 +1,184 @@
+// A copy of the tree goes where its work is on the trunk and nothing else is in it; every other stays as it was.
+use @std.path.{file_name}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same}
+use commands.land_copies.{
+    CopyEnd,
+    CopyLooked,
+    TreeCopy,
+    copies_in,
+    copies_looked,
+    holds_builds_alone,
+    looked_told,
+}
+
+/// What the lines `lines` of a shell say in `at`; a line that fails ends them.
+fn shell(at: string, lines: List<string>) -> string {
+    let ended = must(
+        (cmd(tool_at("sh", "/bin/sh"), ["-c", "set -e\n${lines.join("\n")}"]) with { cwd: at })
+            .outcome(),
+    )
+    if ended.exit == .Clean { ended.out.stdout.trim() } else { "FAILED: ${ended.out.stderr}" }
+}
+
+/// A checkout at `main` in a folder of its own, with a copy beside it for each case, named for it and untouched for two days. The trunk
+/// holds the work of `landed` and `bare` by its very commit and that of `again` and `loose` under another; `bare` and `loose` are on no branch.
+fn copies_beside() -> string {
+    let at = case_dir()
+    let made = shell(
+        at,
+        [
+            "git init -q --initial-branch=pipeline-rebuild main && cd main",
+            "git config user.email s@example.com && git config user.name S",
+            "printf 'build/\\nkept/\\n.avra-cache/\\n' > .gitignore && echo a > a && git add . && git commit -q -m base",
+            "for n in landed again apart; do git worktree add -q -b $n ../$n; (cd ../$n && echo $n > $n && git add . && git commit -q -m $n); done",
+            "git merge -q --ff-only landed && echo more > more && git add . && git commit -q -m more && git cherry-pick again > /dev/null",
+            "for n in untracked changed kept logs used fresh built held; do git worktree add -q -b $n ../$n pipeline-rebuild; done",
+            "git worktree add -q --detach ../loose again && git worktree add -q --detach ../bare landed && git worktree lock ../held",
+            "echo x > ../untracked/x; echo x > ../changed/a; mkdir ../kept/kept ../logs/remote-logs ../landed/build ../landed/.avra-cache ../built/build",
+            "for f in kept/kept logs/remote-logs landed/build landed/.avra-cache built/build; do echo x > ../$f/x; done",
+            "find .git/worktrees ../landed/build ../built/build -exec touch -d '2 days ago' {} +",
+            "touch .git/worktrees/fresh/index ../built/build/x",
+        ],
+    )
+    if made.is_empty() { at } else { made }
+}
+
+/// What each copy of the checkout at `at` came to where the look before named `named`, as `<name> <word>`, a line each.
+fn looked_at(at: string, named: List<string>) -> string {
+    let looked = copies_looked(
+        "${at}/main",
+        ["${at}/used/packages"],
+        ["${shell(at, ["pwd -P"])}/${n}" for n in named],
+    ) catch why -> { return "no: ${why}" }
+    ["${file_name(l.copy.at)} ${l.end.word()}" for l in looked].join("\n")
+}
+
+const ALL = [
+    "landed",
+    "again",
+    "apart",
+    "untracked",
+    "changed",
+    "kept",
+    "logs",
+    "used",
+    "fresh",
+    "built",
+    "held",
+    "loose",
+    "bare",
+    "main",
+]
+
+/// Why each of the copies stays that stay whoever named them.
+const STAY = [
+    "apart hold work the trunk has not",
+    "untracked hold something no commit has",
+    "changed hold something no commit has",
+    "kept hold something no commit has",
+    "logs hold something no commit has",
+    "used are in use or were touched within a day",
+    "fresh are in use or were touched within a day",
+    "built are in use or were touched within a day",
+    "held are in use or were touched within a day",
+]
+
+spec "the copies of the tree once a landing ended" {
+    given "one for each way a copy may stand, none named before" {
+        let at = copies_beside()
+        let said = looked_at(at, [])
+        then "names those whose work is on the trunk, and says of each other why it stays" {
+            let want = STAY.concat(
+                ["${n} go at the next look, their work on the trunk" for n in ["landed", "again", "loose", "bare"]],
+            )
+            let got = said.split("\n")
+            same("${got.length} ${want.filter((l) -> !got.contains(l)).join("|")}", "13 ")
+        }
+        then "lets none go" { same(shell(at, ["ls | wc -l | tr -d ' '"]), "14") }
+    }
+    given "all of them named before, and the main checkout too" {
+        let at = copies_beside()
+        let said = looked_at(at, ALL)
+        then "lets go of those whose work is on the trunk, by its commit or laid there again, and of no other" {
+            same(
+                shell(at, ["ls | tr '\\n' ' '"]),
+                "apart built changed fresh held kept logs main untracked used",
+            )
+        }
+        then "says why each other stays" { STAY.all((l) -> said.split("\n").contains(l)) }
+        then "leaves the branch of each that went" {
+            same(
+                shell("${at}/main", ["git branch --list landed again | tr -d ' +' | tr '\\n' ' '"]),
+                "again landed",
+            )
+        }
+        then "keeps the commit of each that was on no branch by a ref named for it" {
+            same(
+                shell(
+                    "${at}/main",
+                    ["git for-each-ref --format='%(objectname) %(refname)' refs/landed"],
+                ),
+                shell(
+                    "${at}/main",
+                    [
+                        "b=$(git rev-parse landed) l=$(git rev-parse again)",
+                        "echo \"$b refs/landed/bare-$(echo $b | cut -c1-10)\"",
+                        "echo \"$l refs/landed/loose-$(echo $l | cut -c1-10)\"",
+                    ],
+                ),
+            )
+        }
+        then "notes each that went" {
+            same(
+                shell(
+                    "${at}/main",
+                    ["sed 's|^[^ ]*/||; s| .*||' build/remote/copies.gone | sort | tr '\\n' ' '"],
+                ),
+                "again bare landed loose",
+            )
+        }
+    }
+}
+
+spec "what is read of a copy" {
+    then "is each of git's list but the first, on a branch or none, locked or not" {
+        same(
+            ["${c.at} ${c.head} ${c.branch} ${c.locked}" for c in copies_in(
+                "worktree /m\nHEAD 1\nbranch refs/heads/t\n\nworktree /a b\nHEAD 2\nbranch refs/heads/x\nlocked why\n\nworktree /c\nHEAD 3\ndetached\n",
+            )].join("|"),
+            "/a b 2 refs/heads/x true|/c 3  false",
+        )
+    }
+    then "is a build's alone where git names nothing but the folders a build makes" {
+        ["", "!! build/", "!! build/\n!! packages/a/build/\n!! .avra-cache/\n"].all(
+                holds_builds_alone(it),
+            ) &&
+            !["?? x", " M a", "!! kept/", "!! build/\n!! notes.txt", "!! rebuild/", "?? build/"].any(
+                holds_builds_alone(it),
+            )
+    }
+}
+
+spec "what is said of the copies" {
+    let looked = (name: string, end: CopyEnd) -> CopyLooked {
+        copy: TreeCopy { at: "/w/${name}", head: "", branch: "", locked: false },
+        end: end,
+    }
+    then "is how many came to what, and the names of those that go or hold what no commit has" {
+        same(
+            looked_told(
+                [
+                    looked("a", .Gone),
+                    looked("b", .Apart),
+                    looked("c", .Unsaved),
+                    looked("d", .Gone),
+                    looked("e", .Apart),
+                ],
+                300,
+            ),
+            "copies of the tree: 2 went, their work on the trunk, and 300 MB came back; 2 hold work the trunk has not; 1 hold something no commit has\n  went, their work on the trunk: a, d\n  hold something no commit has: c",
+        )
+    }
+    then "is that there are none" { same(looked_told([], 0), "copies of the tree: none") }
+}
