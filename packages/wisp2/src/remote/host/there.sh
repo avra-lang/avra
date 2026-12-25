@@ -6,7 +6,7 @@
 #   host                                the published host commit this runner runs under (display; never judged)
 #   protocol                            the host protocol number this runner and driver must share
 #   status                              what runs here and what is free, as JSON
-#   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
+#   level <lane> <id> <token> <room> [<s>]  a place, on a runner that gives any for <s> seconds yet, taken for the lane under <token>, `share` or `whole`, and its tree told:
 #                                       `Differs` and the files it holds, read there; <id> is not trusted.
 #                                       A live run of the lane stands first, so a sibling's level waits for its tree.
 #                                       `Busy` while the lane has a run or token of another round; `Full` where there is
@@ -43,7 +43,7 @@
 #   roomy-asked                         the same begun for a run that wants the disk, by shorter waits: it is not waited for
 #   tight                               whether the disk has too little for a build and nobody holds this runner
 #   stands-down                         where that is so, no more places are given here, and the runner ends itself
-#   stop                                the runner ends, its save made after; answered once its name is free
+#   stop [<lane>]                       the runner ends, its save made after; answered once its name is free. Held by any but <lane> it stays, and names those
 #   trunk <commit>                      `Stands` where the trunk's compiler of <commit> is built here, `Building` while one
 #                                       is, `Failed <log>` where it did not build, else `Missing`; then, on the same line, the
 #                                       avra3 a line here is given, `<commit> <seconds>` or `saved <seconds>` by how long ago it was made,
@@ -198,7 +198,7 @@ changed() {
     for (sort keys %was) { my @s = lstat; if (!@s) { print $left "$was{$_}\n" } elsif (($s[2] & 0170000) == 0100000 && $s[10] > $t) { print $look "$_\n" } }
     for (sort keys %new) { my @s = lstat; print $look "$_\n" if @s && ($s[2] & 0170000) == 0100000 }' .warm-list "$r/begin" "$r" || return 1
   [ -s "$r/look" ] || [ -s "$r/left" ] || return 0
-  git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths < "$r/look" | paste -d' ' - "$r/look" | sort > "$r/now"; [ "${PIPESTATUS[0]}" = 0 ] || return 1
+  git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths < "$r/look" | paste -d' ' - "$r/look" | { if grep -q '^[0-9a-f]*x ' .warm-list; then perl -ne 'chomp; my ($h,$p) = split / /, $_, 2; print $h, (-x $p ? "x" : ""), " $p\n"'; else cat; fi; } | sort > "$r/now"; [ "${PIPESTATUS[0]}" = 0 ] || return 1
   LC_ALL=C sort -u .warm-list | comm -13 - "$r/now" > "$r/came"
   { cat "$r/left"; awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* /, "", p); d[p]; next } { p = $0; sub(/^[^ ]* /, "", p) } p in d' "$r/came" .warm-list; } | LC_ALL=C sort -u > "$r/gone"
   [ -s "$r/came" ] || [ -s "$r/gone" ] || return 0
@@ -629,8 +629,8 @@ OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-1
 # What the pool says of <key>'s compiler; nothing where it has none.
 own_told() { pool_down "own-$1.whole" | awk 'NF == 4'; }
 # The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s, the <which> of its tree: its sha256 after
-# `stands`, or after `other` where the pool holds another file of that key; then lines of their own: what answers it
-# let go of, or that nothing old could be.
+# `stands`, or after `other` where the pool holds another file of that key; then, of a settled one alone, since many wait for the
+# others, lines of their own: what answers it let go of, or that nothing old could be.
 own_up() { # <key> <which> [<kept>]
   local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there untold=
   [ -x "$d/avra3" ] || { echo "own-up $key: it does not stand here as $d" >&2; return 1; }
@@ -641,7 +641,7 @@ own_up() { # <key> <which> [<kept>]
   if [ -z "$(own_told "$key")" ]; then
     n=own-$key.$(date +%s)-$$; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
     ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n" && echo "$n $sum $which ${by:-unknown}" > "$w" && { pool_up "$w" "own-$key.whole" || pool_off "$n"; }
-    if pool_told "$w" sized; then own_stale "$w" | while read -r n; do pool_off "$n"; done; untold=$(answers_let_go "$w"); else untold=$UNTOLD; fi
+    [ "${which%%:*}" != settled ] || if pool_told "$w" sized; then own_stale "$w" | while read -r n; do pool_off "$n"; done; untold=$(answers_let_go "$w"); else untold=$UNTOLD; fi
     find "$w" -delete
   fi
   read -r _ there _ <<< "$(own_told "$key")"; [ -n "$there" ] || { echo "own-up $key: it did not go up" >&2; return 1; }
@@ -1142,12 +1142,10 @@ unsent_told() { echo "remote: this runner's tree is not what was sent: $(echo "$
 # The entries of .warm-list whose file's content is its listed hash: a tree with no recorded identity (a lane new here,
 # a take cut short) is read, never assumed.
 hashed() {
-  perl -ne 'chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p; my @s = lstat($p); print "$h $p\n" if @s && (($s[2] & 0170000) == 0100000)' .warm-list > "$W/.listed.$$"
-  [ -d "$W/ignore" ] || git init -q "$W/ignore"; cut -d" " -f2- "$W/.listed.$$" | git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths 2>/dev/null | paste -d' ' - "$W/.listed.$$" | perl -ne 'my ($c,$h,$p) = split / /, $_, 3; print "$h $p" if defined $p && $c eq $h'
-  # a link is held where git's hash of the path it names is its listed one, as `git ls-files -s` hashes a link
-  perl -MDigest::SHA=sha1_hex -ne 'chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p; my @s = lstat($p); next unless @s && ($s[2] & 0170000) == 0120000;
-    my $t = readlink($p); print "$h $p\n" if defined $t && sha1_hex("blob " . length($t) . "\0" . $t) eq $h' .warm-list
-  rm -f "$W/.listed.$$"
+  perl -MDigest::SHA=sha1_hex -ne 'chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p; my $runs = $h =~ s/x$//; my @s = lstat $p or next; my $t;
+    # a link is held where git hashes the path it names to its listed one, as `git ls-files -s` lists a link
+    if (-l _) { $t = readlink $p } elsif (-f _ && (!$runs || $s[2] & 0100)) { open my $f, "<:raw", $p or next; local $/; $t = <$f> // "" } else { next }
+    print "$_\n" if sha1_hex("blob " . length($t) . "\0" . $t) eq $h' .warm-list
 }
 # What a lane's tree holds of its list: by the identity recorded when it was laid, else by its content.
 holding() { if [ -f .warm-meta ]; then standing; else hashed; fi; }
@@ -1251,7 +1249,7 @@ placed() { # <lane> <token> <room>
   local left need
   left=$(life_left)
   [ -n "$left" ] || { echo "runner still starting: its life is not yet written" >&2; said Full; return 1; }
-  need=$([ "$3" = whole ] && echo "${WHOLE_LEFT:-1800}" || echo "${SHARE_LEFT:-300}")
+  need=${4:-$([ "$3" = whole ] && echo "${WHOLE_LEFT:-1800}" || echo "${SHARE_LEFT:-300}")}
   [ "$left" -ge "$need" ] || { echo "runner life short: ${left} s left, needs ${need} s" >&2; said Full; return 1; }
   [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; own_shed "$FLOOR"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { echo "runner disk full: $(free_mb) MB free, needs ${FLOOR} MB" >&2; said Full; return 1; }
   [ "$(promised)" != "$1" ] || promise "$1" 0 > /dev/null
@@ -1338,8 +1336,8 @@ case $1 in
   status)
     left=$(life_left)
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"floor_mb\":$FLOOR,\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"idle_s\":$([ -e "$W/used" ] && echo $(($(date +%s) - $(stat -c %Y "$W/used"))) || echo null),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false),\"promised\":\"$(promised)\",\"core\":\"$(awk '/^CPU part/ { print $4; exit }' /proc/cpuinfo 2>/dev/null)\",\"sweeps\":$(pgrep -f -- "avra3 --collect-aside" > /dev/null && echo true || echo false)}" ;;
-  level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; place_asked "$2" "$4" "$5" || exit 0; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
-  level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
+  level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; place_asked "$2" "$4" "$5" || exit 0; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" "${6:-}" ;;
+  level_locked) claimed "$2" "$4" "$5" "${6:-}" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2; seen "$2"
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { echo "no tree of this lane stood here" >&2; mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
@@ -1405,8 +1403,9 @@ case $1 in
     find . -maxdepth 1 \( -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-gone; grep '^+' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | LC_ALL=C sort -u) <(cut -d' ' -f2- .warm-new | LC_ALL=C sort -u) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'
-    { LC_ALL=C sort -u .warm-was | comm -23 - .warm-gone; cat .warm-new; } | one_each > .warm-next && mv .warm-next .warm-list && recorded "$3" && find . -maxdepth 1 -name .warm-was -delete
-    pruned ;;
+    { LC_ALL=C sort -u .warm-was | comm -23 - .warm-gone; cat .warm-new; } | one_each > .warm-next && mv .warm-next .warm-list
+    hashed > .warm-next; bad=$(LC_ALL=C sort -u .warm-list | comm -23 - <(LC_ALL=C sort -u .warm-next)); mv .warm-next .warm-list && recorded "$3" && find . -maxdepth 1 -name .warm-was -delete
+    pruned; [ -z "$bad" ] || { unsent_told "$(echo "$bad" | cut -d' ' -f2-)" >&2; exit 1; }; LC_ALL=C sort -u .warm-list | git hash-object --stdin ;;
   # 3 where the tree the run stood in is gone, which is no change of the run's
   changed_own) cd "$LANES/$2" 2>/dev/null && [ -s .warm-list ] || exit 3; unsettled; [ "$(lost_told | wc -l)" -lt "$(wc -l < .warm-list)" ] || exit 3; changed "$3" ;;
   checked_own) cd "$LANES/$2" || { echo "the lane tree cannot be entered"; exit 1; }; unsettled
@@ -1490,6 +1489,6 @@ B
     # each is told to stop before the first is ended, whose end lets the next begin
     theirs=$(unended | while read -r r by _ t _; do ! is_called "$r" "$by" "$t" "$l" "$@" || { : > "$W/runs/$r/stopped"; echo "$r"; }; done)
     for r in $theirs; do ended "$r"; echo "$r"; done ;;
-  stop) touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
+  stop) h=$(held | awk -v l="${2:-}" '$1 != l { print $1 }' | sort -u | paste -sd' ' -); [ -z "$h" ] || { echo "$h"; exit 0; }; touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
   save) laid; rsync -a --delete --exclude="/.warm-bin" --filter="P /build/***" --filter="P /packages/*/build/***" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac

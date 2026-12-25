@@ -70,7 +70,7 @@ fn laid_bench(name: string) -> string {
     let _ = by_sh("echo \$(( \$(date +%s) + 18000 )) > '${at}/warm/leaves_at'")
     write_file("${at}/laid/a", "old a")
     write_file("${at}/laid/b c", "old b")
-    write_file("${at}/laid/.warm-change", "+1 a\n+2 b c\n")
+    write_file("${at}/laid/.warm-change", "+${OLD_A}\n+${OLD_B}\n")
     lane_laid(at, "t")
     write_file("${at}/lanes/t/.warm-compiler", there(at, "compiler t"))
     at
@@ -91,14 +91,18 @@ fn plain(name: string) -> string {
 }
 
 /// What a level of the bench's lane answers: the files it was laid with.
-fn laid_place() -> RemotePlace { RemotePlace.Differs(["1 a", "2 b c"]) }
+fn laid_place() -> RemotePlace { RemotePlace.Differs([OLD_B, OLD_A]) }
 
 /// The same, in words.
-const LAID = "holds 1 a, 2 b c"
+const LAID = "holds ${OLD_B}, ${OLD_A}"
 
 /// The list line of the bench's `a` and `b c` as git hashes their content, `old a` and `old b`.
 const OLD_A = "975d6e2f532c365a6aaabc302eff455ccf12d86e a"
 const OLD_B = "70a18e2d16a83c6c09b09f02ef2fd98f159737f4 b c"
+
+/// The same of what `a` becomes, `new_a()`, and of a `b` that holds `new b`.
+const NEW_A = "7e15b3dca9e442aa5c2d5012cb85004ea175f39c a"
+const NEW_B = "e1b2c1eb356c9b43e842fdd5b52f278ce0958874 b"
 
 /// The list line of a link `l` to `a`, as git hashes a link: the path it names.
 const LINK_A = "2e65efe2a145dda7ee51d1741299f848e5bf752e l"
@@ -498,24 +502,47 @@ spec "wisp2/remote" {
     }
     given "a change sent" {
         let at = laid_bench("sent")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-${OLD_B}\n+${NEW_A}\n", "a"))
         then "what came stands, and what went is gone" { said("${at}/lanes/t/a") == new_a() && !exists("${at}/lanes/t/b c") }
-        then "and lists what stands" { place(at, "level t x k share") == RemotePlace.Differs(["9 a"]) }
+        then "and lists what stands" { place(at, "level t x k share") == RemotePlace.Differs([NEW_A]) }
+    }
+    given "a change whose file is not what its list says" {
+        let at = laid_bench("sent-unlike")
+        let said = there_err(at, "take t two", archive(at, "-${OLD_A}\n+${OLD_A}\n", "a"))
+        then "is refused by that file's name, which is listed no more, so is sent again" {
+            said.contains("this runner's tree is not what was sent: a") &&
+                place(at, "level t two k share") == RemotePlace.Differs([OLD_B])
+        }
+    }
+    given "a change of a file that may be run" {
+        let at = laid_bench("sent-runs")
+        let runs = NEW_A.replace(" a", "x a")
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n+${runs}\n", "a"))
+        let before = place(at, "level t two k share")
+        let _ = by_sh("chmod +x ${at}/from/a")
+        let _ = there(at, "take t two", "tar -cf - -C ${at}/from .warm-change a | ")
+        let after = place(at, "level t two k share")
+        let _ = there(at, "go t 5 . share ${base64("touch a".bytes())} -")
+        then "is held only where it may, and a run that wrote the same again changed nothing" {
+            before == RemotePlace.Differs([OLD_B]) &&
+                after == RemotePlace.Differs([OLD_B, runs]) &&
+                !there(at, "made 5").contains(" a")
+        }
     }
     given "a list already holding duplicates" {
         let at = laid_bench("dup-list")
         let t = "${at}/lanes/t"
-        write_file("${t}/.warm-list", "1 a\n1 a\n1 a\n2 b c\n")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-1 a\n+9 a\n+9 a\n", "a"))
+        write_file("${t}/.warm-list", "${OLD_A}\n${OLD_A}\n${OLD_A}\n${OLD_B}\n")
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-${OLD_A}\n+${NEW_A}\n+${NEW_A}\n", "a"))
         then "a tree's list is a set: one line of a path stands and none stale" {
-            said("${t}/.warm-list") == "2 b c\n9 a\n"
+            said("${t}/.warm-list") == "${OLD_B}\n${NEW_A}\n"
         }
     }
     given "a take of a lane asked for while another is at it" {
         let at = laid_bench("race-take")
-        write_file("${at}/from1/.warm-change", "-1 a\n+9 a\n")
+        write_file("${at}/from1/.warm-change", "-${OLD_A}\n+${NEW_A}\n")
         write_file("${at}/from1/a", new_a())
-        write_file("${at}/from2/.warm-change", "+7 b\n")
+        write_file("${at}/from2/.warm-change", "+${NEW_B}\n")
         write_file("${at}/from2/b", "new b")
         let _ = by_sh(
             "tar -cf ${at}/slow.tar -C ${at}/from1 .warm-change a && tar -cf ${at}/fast.tar -C ${at}/from2 .warm-change b",
@@ -524,31 +551,31 @@ spec "wisp2/remote" {
         then "both changes stand" {
             by_sh(line).trim() == "0" &&
                 said("${at}/lanes/t/b") == "new b" &&
-                said("${at}/lanes/t/.warm-list") == "2 b c\n7 b\n9 a\n"
+                said("${at}/lanes/t/.warm-list") == "${OLD_B}\n${NEW_A}\n${NEW_B}\n"
         }
     }
     given "a lost report and a locally changed file" {
         let at = laid_bench("lost-report")
         let t = "${at}/lanes/t"
-        let _ = there(at, "take t one", archive(at, "-1 a\n+9 a\n", "a"))
+        let _ = there(at, "take t one", archive(at, "-${OLD_A}\n+${NEW_A}\n", "a"))
         let _ = by_sh("printf locally > '${t}/a'")
         let _ = by_sh(
-            "cd ${t} && cp -p .warm-list .warm-list.prev && cp -p .warm-meta .warm-meta.prev && printf '2 b c\n' > .warm-list && printf '1 local\n' > .warm-meta && mkdir -p ${at}/warm/runs/lost && printf x > ${at}/warm/runs/lost/made && printf '%s\n' '${at}/warm/runs/lost' > .warm-tx",
+            "cd ${t} && cp -p .warm-list .warm-list.prev && cp -p .warm-meta .warm-meta.prev && printf '${OLD_B}\n' > .warm-list && printf '1 local\n' > .warm-meta && mkdir -p ${at}/warm/runs/lost && printf x > ${at}/warm/runs/lost/made && printf '%s\n' '${at}/warm/runs/lost' > .warm-tx",
         )
         let got = place(at, "level t two k share")
         then "the runner's partial commit is undone, and it holds the old list and no report" {
-            got == RemotePlace.Differs(["2 b c"]) &&
+            got == RemotePlace.Differs([OLD_B]) &&
                 !exists("${at}/warm/runs/lost/made") &&
                 !exists("${t}/.warm-tx")
         }
-        let _ = there(at, "take t three", archive(at, "-9 a\n+8 a\n", "a"))
+        let _ = there(at, "take t three", archive(at, "-${NEW_A}\n+${NEW_A}\n", "a"))
         then "after the client resends the changed file, the run builds it" {
             there(at, "go t 5 . share Y2F0IGE= -").starts_with("new a ")
         }
     }
     given "a runner tree that lost a file the list names" {
         let at = laid_bench("tree-mismatch")
-        let _ = there(at, "take t one", archive(at, "-1 a\n+9 a\n", "a"))
+        let _ = there(at, "take t one", archive(at, "-${OLD_A}\n+${NEW_A}\n", "a"))
         let _ = by_sh("rm -f '${at}/lanes/t/a'")
         then "a run refuses loudly, naming the file, rather than building a tree it was not sent" {
             let out = there(at, "go t 5 . share Y2F0IGE= -")
@@ -578,7 +605,7 @@ spec "wisp2/remote" {
     }
     given "a run that writes a compiler-build sidecar wisp-bin-key" {
         let at = laid_bench("sidecar")
-        let _ = there(at, "take t one", archive(at, "-1 a\n+9 a\n", "a"))
+        let _ = there(at, "take t one", archive(at, "-${OLD_A}\n+${NEW_A}\n", "a"))
         let _ = there(at, "go t 5 . share cHJpbnRmIHggPiB3aXNwLWJpbi1hYmM= -")
         then "the sidecar is handed back in the made report, the warm list never names it, and its deletion does not poison the next run" {
             let made = RemoteMade.from_json_text(there(at, "made 5")) catch null
@@ -589,7 +616,7 @@ spec "wisp2/remote" {
     }
     given "a runner tree whose warm list names a deleted wisp-bin sidecar" {
         let at = laid_bench("sidecar-poison")
-        let _ = there(at, "take t one", archive(at, "-1 a\n+9 a\n", "a"))
+        let _ = there(at, "take t one", archive(at, "-${OLD_A}\n+${NEW_A}\n", "a"))
         let _ = by_sh(
             "printf '9 wisp-bin-k\\n' >> '${at}/lanes/t/.warm-list'; printf '0 0 0 0 wisp-bin-k\\n' >> '${at}/lanes/t/.warm-meta'",
         )
@@ -603,27 +630,27 @@ spec "wisp2/remote" {
         let t = "${at}/lanes/t"
         write_file("${t}/d/e/f", "f")
         write_file("${t}/d/g", "g")
-        write_file("${t}/.warm-list", "1 a\n2 b c\n3 d/e/f\n4 d/g\n")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-3 d/e/f\n+9 a\n", "a"))
+        write_file("${t}/.warm-list", "${OLD_A}\n${OLD_B}\n4d1ae35ba2c8ec712fa2a379db44ad639ca277bd d/e/f\n7937c68fbcf7c484f2d5ce7801944416eedf0d2c d/g\n")
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-4d1ae35ba2c8ec712fa2a379db44ad639ca277bd d/e/f\n+${NEW_A}\n", "a"))
         then "the directory goes with it, and one that holds more stays" { !exists("${t}/d/e") && said("${t}/d/g") == "g" }
     }
     given "a file gone from a warm runner's home" {
         let at = laid_bench("warm-gone")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-${OLD_B}\n+${NEW_A}\n", "a"))
         let _ = by_sh("rm -f ${at}/lanes/t/a")
         let got = place(at, "level t two k share")
         then "is left out of what stands, so the next send carries it again" {
             got == RemotePlace.Differs([])
         }
         then "is sent again and stands once more" {
-            let _ = there(at, "take t two", archive(at, "-9 a\n+9 a\n", "a"))
+            let _ = there(at, "take t two", archive(at, "-${NEW_A}\n+${NEW_A}\n", "a"))
             said("${at}/lanes/t/a") == new_a() &&
-                place(at, "level t two k share") == RemotePlace.Differs(["9 a"])
+                place(at, "level t two k share") == RemotePlace.Differs([NEW_A])
         }
     }
     given "a warm runner's file edited with an older time" {
         let at = laid_bench("warm-older")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-${OLD_B}\n+${NEW_A}\n", "a"))
         let _ = by_sh("printf stale > ${at}/lanes/t/a && touch -t 202001010000 ${at}/lanes/t/a")
         then "is left out of what stands, so the next send carries it again" {
             place(at, "level t two k share") == RemotePlace.Differs([])
@@ -631,18 +658,18 @@ spec "wisp2/remote" {
     }
     given "a file new on a warm runner" {
         let at = laid_bench("warm-extra")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-${OLD_B}\n+${NEW_A}\n", "a"))
         write_file("${at}/lanes/t/extra", "x")
-        let _ = there(at, "take t three", archive(at, "-9 a\n+9 a\n", "a"))
+        let _ = there(at, "take t three", archive(at, "-${NEW_A}\n+${NEW_A}\n", "a"))
         then "is removed, so the runner's tree equals what the Mac sent" { !exists("${at}/lanes/t/extra") }
     }
     given "a file and a dangling link new on a warm runner, with no take" {
         let at = laid_bench("warm-extra-only")
-        let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
+        let _ = there(at, "take t two", archive(at, "-${OLD_A}\n-${OLD_B}\n+${NEW_A}\n", "a"))
         write_file("${at}/lanes/t/extra", "x")
         let _ = by_sh("ln -s nowhere ${at}/lanes/t/extra-link")
         then "are pruned by level before it answers, so it lists only what was sent" {
-            place(at, "level t two k share") == RemotePlace.Differs(["9 a"]) &&
+            place(at, "level t two k share") == RemotePlace.Differs([NEW_A]) &&
                 !exists("${at}/lanes/t/extra") &&
                 by_sh(
                     "test -e ${at}/lanes/t/extra-link || test -L ${at}/lanes/t/extra-link; echo \$?",
@@ -730,7 +757,7 @@ spec "wisp2/remote" {
         let _ = there(
             at,
             "take t two",
-            "{ ${archive(at, "-${OLD_A}\n+9 a\n", "a")} head -c 20000; } | ",
+            "{ ${archive(at, "-${OLD_A}\n+${NEW_A}\n", "a")} head -c 20000; } | ",
         )
         then "what may be half there is listed no more, so is sent again" { place(at, "level t two k share") == RemotePlace.Differs([OLD_B]) }
     }
@@ -1756,6 +1783,18 @@ spec "wisp2/remote" {
             left != null && left!.left_s != null && left!.left_s! > 590 && left!.left_s! <= 600
         }
     }
+    given "a runner that gives places for eleven minutes yet" {
+        let at = laid_bench("last-minutes")
+        let _ = by_sh("echo \$(( \$(date +%s) + 660 )) > '${at}/warm/leaves_at'")
+        let asks = (words: string) -> {
+            let said = there(at, "level t two k-1 ${words}")
+            let _ = there(at, "leave t k-1")
+            if said.contains("Full") { "full" } else { "given" }
+        }
+        then "is given for as long as it is asked for, and by its room where the one that asks names no time" {
+            same(["whole 600", "whole 1800", "whole", "share"].map(asks(it)).join(" "), "given full full given")
+        }
+    }
     given "a runner whose start has not yet written its life" {
         let at = laid_bench("unborn")
         let _ = by_sh("find '${at}/warm/leaves_at' -delete")
@@ -1882,6 +1921,34 @@ spec "wisp2/remote" {
         let ended = exists("${at}/was-ended")
         let_go(at)
         then "gives none, and is not ended" { same("${seat == null} ${ended}", "true false") }
+    }
+    given "a runner that is asked to end while a lane may hold a place there" {
+        let at = laid_bench("held-stop")
+        let _ = by_sh(
+            "mkdir -p ${at}/warm/claims/u ${at}/warm/live ${at}/warm/runs/98; echo \"u share tok \$(date +%s)\" > ${at}/warm/claims/u/tok",
+        )
+        let ends = (words: string) -> {
+            let said = there(at, words).trim()
+            let ended = exists("${at}/warm/ending") && exists("${at}/warm/down")
+            let _ = by_sh("find ${at}/warm -maxdepth 1 -name ending -delete; find ${at}/warm -maxdepth 1 -name down -delete")
+            "${said}:${ended}"
+        }
+        let given = ends("stop")
+        let whose = "${ends("stop u")} ${ends("stop t")}"
+        let _ = by_sh("echo 'u share tok 1' > ${at}/warm/claims/u/tok")
+        let past = ends("stop")
+        let ran = by_sh(
+            "echo 'v share tok shared' > ${at}/warm/live/98; sleep 60 > /dev/null 2>&1 & echo \$! > ${at}/warm/runs/98/pid; echo \$!",
+        ).trim()
+        let at_work = ends("stop")
+        let _ = by_sh("kill ${ran}; awaited 'the run to die' '! kill -0 ${ran} 2> /dev/null'")
+        let dead = ends("stop")
+        let_go(at)
+        then "stays while a place on it is given, and names whose" { same(given, "u:false") }
+        then "ends for the lane whose own place that is, and for no other" { same(whose, ":true u:false") }
+        then "ends once nobody came to that place, its client gone" { same(past, ":true") }
+        then "stays while a run stands on it, whoever began that is gone or not" { same(at_work, "v:false") }
+        then "ends once that run is dead, though it left no status" { same(dead, ":true") }
     }
     given "a runner that took the queue's ask of a run, which had a place elsewhere first" {
         let at = laid_bench("had-elsewhere")
@@ -2246,7 +2313,7 @@ spec "wisp2/remote" {
         write_file("${at}/laid/.warm-change", "+${LINK_A}\n")
         let _ = there(at, "take t two", "tar -cf - -C ${at}/laid .warm-change l | ")
         then "is held by its own identity, so it is listed and not sent again" {
-            place(at, "level t two k share") == RemotePlace.Differs(["1 a", "2 b c", LINK_A])
+            place(at, "level t two k share") == RemotePlace.Differs([LINK_A, OLD_B, OLD_A])
         }
         then "and a run's check of the tree passes" {
             let _ = there(at, "go t 16 . share dHJ1ZQ== -")

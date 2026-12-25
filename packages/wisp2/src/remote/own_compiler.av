@@ -25,7 +25,7 @@ use remote.infra.{infra_fault}
 use remote.job.{RemoteEars, RemoteJob}
 use remote.known.{main_checkout}
 use remote.locks.{LockAsked, lock_let_go, lock_taken}
-use remote.own_pool.{OwnMade, built_again, built_noted, own_step, pool_holds}
+use remote.own_pool.{OwnMade, built_again, built_noted, own_comes, own_step, pool_holds}
 use remote.package_tests.{RemoteTest}
 use remote.placing.{maker_took_said, not_placeable}
 use remote.room.{RemoteRoom, RemoteStore}
@@ -43,6 +43,9 @@ export fn stop_note_cleared(path: string) -> bool {
     if !exists(path) { return true }
     match remove(path) { .Ok(_) -> true, .Err(_) -> false }
 }
+
+/// How long the pool is given to lay a compiler that a runner has too, in milliseconds.
+const LAID_WITHIN_MS = 20000
 
 impl RemoteRound {
     /// The tree's own avra2, the main checkout's put there where it has none.
@@ -155,14 +158,22 @@ impl RemoteRound {
         .Ok(true)
     }
 
-    /// `key`'s compiler in `runner`'s own store, handed over by the runner that built it, or by another it was handed to, where
-    /// it is not: false where each says that it holds it no more. A copy that did not come is asked for again, of another where
-    /// there is one, and so is a runner that gave no answer, for HANDED_MOST_S at most: many ask at once, and more hand it out
-    /// by the moment.
+    /// `key`'s compiler in `runner`'s own store, where a runner is named that has it: laid from the pool, else handed over. False where
+    /// each that is named says that it holds it no more.
     fn handed(runner: Runner, key: string) -> Result<bool, string> {
+        if holders_at(self.holder_path(key)).is_empty() { return .Ok(false) }
+        own_comes(
+            () -> runner.store_has(key),
+            () -> runner.own_laid(key, LAID_WITHIN_MS),
+            () -> self.handed_over(runner, key),
+        )
+    }
+
+    /// It handed over by the runner that built it, or by another it was handed to. A copy that did not come is asked for again, of
+    /// another where there is one, and so is a runner that gave no answer, for HANDED_MOST_S at most: many ask at once, and more hand it
+    /// out by the moment.
+    fn handed_over(runner: Runner, key: string) -> Result<bool, string> {
         let at = self.holder_path(key)
-        if holders_at(at).is_empty() { return .Ok(false) }
-        if runner.store_has(key) { return .Ok(true) }
         let began = now_ms()
         mut why = ""
         mut turn = 0
@@ -204,11 +215,10 @@ impl RemoteRound {
         if ended == null { return .Ok(false) }
         if ended!.of != 0 { fail "the built avra3 of ${key} could not be kept on ${runner.name.of}: ${build_stopped(job)}" }
         built_noted(self.built_path(key), runner)
-        let named = self.names_holder(runner, key)?
-        // those that wait are handed it from now on, and it goes up before anything is judged by it here
+        // those that wait go on as the runner is named, so it stands in the pool by then, for each to lay for itself
         let put = runner.own_put(key, self.own_made())
         if !put.wrong.is_empty() { runner.said(put.wrong) }
-        .Ok(named)
+        self.names_holder(runner, key)
     }
 
     /// Where this machine notes which runner last built `key`'s compiler.
