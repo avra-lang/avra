@@ -655,8 +655,11 @@ impl RemoteSeeker {
     /// `name` is no longer booked by this worker: another of the lane's own may ask from it before it begins.
     fn unask(name: RemoteName) { self.taken.set(self.taken.get().filter(it != name)) }
 
-    /// Whether `name` is this worker's own warm runner.
-    fn home() -> RemoteName? { first_home(self.only, self.lane.home(self.worker), self.lane.last()) }
+    /// Whether it builds compilers for a landing: it hears how soon each runner builds before it takes one.
+    fn by_kind() -> bool { lands_here().get() && (self.room is .Whole || self.room is .Maker) }
+
+    /// This worker's own warm runner, where it goes by one.
+    fn home() -> RemoteName? { first_home(self.only, self.lane.home(self.worker), self.lane.last(), self.by_kind()) }
 
     /// When this lane was last sent to `name`, in wall seconds, where that was lately enough for the runner to hold what the
     /// lane's last round worked out, read into memory; none where it was not.
@@ -679,7 +682,7 @@ impl RemoteSeeker {
     /// next free answer is tried, all within one DIRECT_DIAL_MS round.
     fn direct() -> Result<RemoteSeat?, string> {
         let began = now_ms()
-        let home = own_home_of(self.only, self.lane.home(self.worker))
+        let home = own_home_of(self.only, self.lane.home(self.worker), self.by_kind())
         if home != null && self.may(home!) {
             let open = Runner.named(home!)?
             let status = if open.linked() { open.status_within(secs(2)) } else { null }
@@ -720,10 +723,8 @@ impl RemoteSeeker {
         mut seat: RemoteSeat? = null
         let answers: Cell<List<RemoteDial>> = Cell.new([])
         let tasks = [spawn dial_into(n, self.room, self.lane.id, answers) for n in names]
-        // a landing builds compilers on a runner of its own, so it hears which build soonest before it takes one
-        let builds = lands_here().get() && (self.room is .Whole || self.room is .Maker)
         while seat == null && now_ms() < until {
-            if builds && answers.get().length < names.length && now_ms() - began < DIAL_WITHIN_MS {
+            if self.by_kind() && answers.get().length < names.length && now_ms() - began < DIAL_WITHIN_MS {
                 sleep(ms(50))
                 continue
             }
@@ -749,8 +750,7 @@ impl RemoteSeeker {
                 .concat(warmed)
                 .concat(rest)
                 .distinct()
-            let candidates = if builds { swift_first(near, answers.get()) } else { near }
-            for name in candidates {
+            for name in if self.by_kind() { swift_first(near, answers.get()) } else { near } {
                 if now_ms() >= until { break }
                 tried.push(name)
                 let placed = self.tried_seat(Runner.named(name)?)
