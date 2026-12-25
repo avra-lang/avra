@@ -1,0 +1,81 @@
+//! ONE PACKAGE'S SUITE AS A LANDING RUNS IT: judged in the landing's line, said, and only then kept.
+use @std.text.{pad_right}
+use commands.land_said.{verdict_said}
+use remote.dealing.{RemoteLine}
+use remote.github.{RemoteName}
+use remote.landing_suites.{LandSuite, land_suite}
+use remote.known.{KEPT_AT_MOST}
+use remote.lane.{RemoteLane}
+use remote.package_tests.{RemotePackage}
+use remote.round.{RemoteRound}
+use runs.commit.{WispCommit}
+
+/// One suite's whole run in its own task: prints its line as soon as it ends, and records it for the final verdict and
+/// the progress ticker. What it knows is kept after that, so no verdict waits for a write.
+export fn suite_run(
+    name: string,
+    line: RemoteLine,
+    taken: Cell<List<RemoteName>>,
+    budget: int,
+    retries: Cell<int>,
+    own: string,
+    base: string,
+    done: Cell<List<string>>,
+    reports: Cell<List<LandSuite>>,
+    wrong: Cell<List<string>>,
+    expired: Cell<bool>,
+) -> int {
+    let later: Cell<List<RemoteRound>> = Cell.new([])
+    defer { let _ = within KEPT_AT_MOST { for round in later.get() { round.kept_in_time() } } }
+    let outcome = line.waited_for(
+        name,
+        () -> land_suite(
+            RemotePackage(name),
+            line,
+            taken,
+            budget,
+            retries,
+            own,
+            WispCommit(base),
+            later,
+        ),
+    )
+    let root = RemoteLane.here() catch null
+    if expired.get() { return 0 }
+    match outcome {
+        .Err(why) -> {
+            println("    ✗ ${pad_right(name, 18)} ${why}")
+            if root != null { verdict_said(root!.root, name, "refused\t${why}") }
+            wrong.push("${name}: ${why}")
+        },
+        .Ok(rep) -> {
+            if root != null {
+                verdict_said(
+                    root!.root,
+                    name,
+                    "${if rep.verdict is .Ok { "holds" } else { "refused" }}\t${rep.counts}",
+                )
+            }
+            match rep.verdict {
+                .Ok(_) -> {
+                    println("    ✓ ${pad_right(name, 18)} ${rep.counts}")
+                    let red = rep.runs.any(
+                        (r) -> match r.verdict {
+                            .Ran(failed, _) -> failed > 0,
+                            .Broke(_) -> true,
+                            .NotHost -> false,
+                        },
+                    )
+                    if red { println("      ${rep.note}") }
+                },
+                .Err(why) -> {
+                    println("    ✗ ${pad_right(name, 18)} ${rep.counts}\n${why}")
+                    wrong.push("${name}: ${why}")
+                },
+            }
+            reports.push(rep)
+        },
+    }
+    done.push(name)
+    0
+}

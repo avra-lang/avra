@@ -2,7 +2,7 @@
 use @std.io.{exists, list_dir, text_at, write_text}
 use @std.path.{dir_of, joined_path}
 use @std.test.{HostKind}
-use @std.time.{now_ns}
+use @std.time.{Duration, duration_text, now_ns, secs}
 use commands.steps.{git_said, git_said_over}
 use remote.compiler_key.{names_in}
 use remote.hand.{HandTold}
@@ -18,7 +18,7 @@ use remote.tree.{RemoteTree, moved_told, untracked_sent}
 use remote.trunk.{TRUNK}
 use remote.wire.{RemoteToken}
 use runs.commit.{WispCommit, WispTree, compiler_kept_path}
-use runs.unkept.{added_or_told, kept_or_told}
+use runs.unkept.{added_or_told, kept_or_told, not_kept}
 use runs.verdict.{
     SpecLog,
     SpecRun,
@@ -314,6 +314,15 @@ impl RemoteRound {
         }
     }
 
+    /// What this round came to kept, or left to who says its verdict first.
+    fn kept_or_later() {
+        let later? = self.later else { return self.kept_in_time() }
+        later.push(self)
+    }
+
+    /// What this round came to kept, in no longer than that may take.
+    fn kept_in_time() { let _ = kept_within("what ${self.package.of} came to", secs(KEPT_WITHIN_S), () -> self.kept_as_trees()) }
+
     /// What is worse here than in the trunk's own run of the package: an error naming each file, or that none is.
     fn beside_trunk(trunk: WispCommit, count: int) -> Result<string, string> {
         let red = [r.file for r in self.done.get() if !r.verdict.is_green()]
@@ -400,8 +409,18 @@ export fn kept_of(tree: WispTree) -> string { "${TRUNK_TESTS}/${tree.of}" }
 /// What stands beside the runs a compiler judged where it is the one a landing judges by: the first that the trunk's makes of the tree.
 export const LANDINGS: string = "landings"
 
-/// How long a round that ends may take to keep what it knows, in seconds.
-export const KEPT_WITHIN_S: int = 60
+/// How long a round that ends may take to keep what it knows, in seconds, and how often that is tried.
+const KEPT_WITHIN_S: int = 60
+const KEPT_TRIES = 2
+
+/// The longest one round's keeping may hold up what ends after it.
+export const KEPT_AT_MOST: Duration = secs(KEPT_WITHIN_S * KEPT_TRIES + 5)
+
+/// Whether `keeps` kept `what` within `most`, tried once more where it did not, and told where it never did.
+export fn kept_within(what: string, most: Duration, keeps: fn()) -> bool {
+    for _n in 0..KEPT_TRIES { if (within most { keeps() }) is .Ok { return true } }
+    not_kept("${what} took longer than ${duration_text(most.ns / 1000000)} to write, ${KEPT_TRIES} times")
+}
 
 /// Where what was kept of `package` stands as this round's own logs, from the lane's root.
 fn known_dir(package: RemotePackage, compile_only: bool) -> string { "build/remote/known/${package.of}${if compile_only { "-compile" } else { "" }}" }
