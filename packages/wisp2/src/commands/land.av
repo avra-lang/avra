@@ -16,7 +16,6 @@ use @std.path.{dir_of, joined_path}
 use @std.process.{Exit, Streams, cmd, inherited, this_program}
 use @std.text.{parse_int}
 use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep, wall_secs}
-use commands.affected.{owed_since}
 use commands.backup.{backup_begun, last_backup}
 use commands.children.{bounded}
 use commands.land_ahead.{row_asked}
@@ -58,6 +57,7 @@ use commands.land_looks.{
     LandLook,
 }
 use commands.land_mac.{put_and_ready}
+use commands.land_owed.{LandOwed, suites_owed}
 use commands.land_own_way.{land_own_way, own_way_here, own_way_judged}
 use commands.land_proof.{
     EMPTY_HALF,
@@ -76,7 +76,7 @@ use commands.land_proof.{
 }
 use commands.land_put.{named_first, owed_first, proof_known, proven_put, put_here, put_of_last}
 use commands.land_row.{row_over}
-use commands.land_said.{LandClock}
+use commands.land_said.{LandClock, every_refusal, unsaid_told}
 use commands.land_suite.{suite_run}
 use commands.land_seed.{seed_owed, seed_told, seed_tried}
 use commands.land_table.{
@@ -100,11 +100,11 @@ use remote.asked.{RemoteAsked}
 use remote.dealing.{RemoteLine}
 use remote.github.{RemoteName}
 use remote.infra.{retries_word}
-use remote.known.{commits_tree, main_checkout}
+use remote.known.{commits_tree, commits_tree_judged, main_checkout}
 use remote.landing_suites.{LandSuite, first_stands, landing_own, line_judged, settled_key}
 use remote.lane.{RemoteLane}
 use remote.locks.{alone_at, lock_let_go}
-use remote.package_tests.{RemotePackage, suite_files}
+use remote.package_tests.{RemotePackage}
 use remote.pool.{COMING_S, POOL, landing_announced, lands_here}
 use remote.progress.{progress_line, twice_told, watch_progress}
 use remote.room.{RemoteRoom}
@@ -265,7 +265,7 @@ export flag row {
 
 export flag land_now {
     name: "now"
-    description: "internal: with --row, a landing's own, proven before: it waits for no other row and holds none back"
+    description: "internal: with --row, a landing's own, proven before, whose growth it judged: it waits for no other row and holds none back"
 }
 
 export flag land_table {
@@ -604,7 +604,7 @@ export const LOOK_RUNNERS = 4
 fn looks_here() -> Result<string, string> {
     let lane = RemoteLane.here()?
     let main = main_checkout()?
-    let tree = commits_tree(lane.root)?
+    let tree = commits_tree_judged(lane.root)?
     let tip = git_told(["rev-parse", "HEAD"])?
     let trunk = git_told(["rev-parse", "${TRUNK}^{commit}"])? == tip
     let looks = looks_at(main)
@@ -645,12 +645,11 @@ export const PROOF_MINUTES = 60
 fn land_row(args: CliResult) -> Result<string, string> {
     let base = args.option("base")
     if base.is_empty() { fail "--row needs --base <the trunk commit judged against>" }
-    let tree = commits_tree(".")?
+    let tree = commits_tree_judged(".")?
     let main = main_checkout()?
     let beside = WispTree(git_told(["rev-parse", "--verify", "${base}^{tree}"])?)
     // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
-    let lock = row_lock(".", WispCommit(base))?
-    let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
+    let lock = row_lock(".", tree, WispCommit(base))?
     alone_at(
         lock,
         "a landing of these very files beside the same trunk is being proven; it is waited for, and what it finds is taken",
@@ -660,17 +659,23 @@ fn land_row(args: CliResult) -> Result<string, string> {
     if held != null { return .Ok(held!.told()) }
     let cap = cap_ms(args.option("cap"))?
     let budget = runner_budget(args.option("runners"))?
+    let clock = LandClock {}
     // a line written wrong is known before anything runs
     let _ = causes_between(".", base, "HEAD")?
-    let growth = growth_held(".", base, "HEAD")?
+    let growth = if args.has_flag("now") { "" } else { growth_held(".", base, "HEAD")? }
     if !growth.is_empty() { println("    ${growth}") }
+    clock.ended("held to what it may not grow or owe")
+    let keeping = spawn land_kept(".", WispCommit(base), tree)
     let owed = suites_owed(base)?
+    clock.ended("what it owes")
     lands_here().set(true)
     let tip = git_told(["rev-parse", "HEAD"])?
     let place = row_asked(tip, if args.has_flag("now") { [] } else { owed.names })?
     let making = spawn place.made_ahead()
     let ahead = place.waited()?
-    let row = row_proven(args, base, tip, owed, budget, cap, ahead)
+    clock.ended("its place in the line")
+    let kept = keeping.await?
+    let row = row_proven(args, base, tip, owed, budget, cap, ahead, kept, clock)
     place.ended(row is .Ok(_))
     let _ = making.await catch _c -> 0
     // a dry one put its compiler where nobody finds it, and one whose tree is no commit's any more told of other files
@@ -687,9 +692,10 @@ fn row_proven(
     budget: int,
     cap: int,
     laid: LineAhead?,
+    kept: LandKept,
+    clock: LandClock,
 ) -> Result<string, string> {
     let proof_at = LandProofAt {}
-    let kept = land_kept(".", WispCommit(base))?
     let proof_refused: Cell<string> = Cell.new("")
     let ended: Cell<bool> = Cell.new(false)
     let ahead: Cell<string> = Cell.new("")
@@ -711,6 +717,8 @@ fn row_proven(
     let seated: Cell<int?> = Cell.new(null)
     let watching = spawn proof_seated(looked, ended, proof_at, seated)
     while now_ms() - looked < SEATED_FIRST_MS && !ended.get() && seated.get() == null { sleep(ms(200)) }
+    clock.ended("its compiler known or on its runners")
+    println("    ${clock.told()}")
     let own_way = spawn own_way_judged(base, tip, args.arg("task"))
     let suites = suites_judged(
         owed,
@@ -757,7 +765,7 @@ fn suites_alone(asked: string, runners: string, minutes: string) -> Result<strin
     let cap = cap_ms(minutes)?
     let budget = runner_budget(runners)?
     let base = trunk_under(asked)?
-    let _ = commits_tree(".")?
+    let _ = commits_tree_judged(".")?
     let lane = RemoteLane.here()?
     let suites = suites_judged(
         suites_owed(base)?,
@@ -768,25 +776,6 @@ fn suites_alone(asked: string, runners: string, minutes: string) -> Result<strin
     )
     if suites.expired { println("    ${runs_ended(lane)}") }
     if suites.refused.is_empty() { .Ok(suites.said) } else { .Err(suites.refused) }
-}
-
-/// All that refuses a landing of what its `parts` say, each on lines of its own; empty where none does.
-export fn every_refusal(parts: List<string>) -> string { parts.filter(!it.is_empty()).join("\n  and ") }
-
-/// Why no trunk moves where `parts` of a proof ended before they said how: what is not told is no proof. Nothing where each said.
-export fn unsaid_told(parts: List<string>) -> string {
-    if parts.is_empty() { "" } else { "ended before it said whether it holds: ${parts.join(", ")}; the trunk is unchanged" }
-}
-
-/// The packages a landing owes the suites of, how many test files each has, how many files of the change owe none, and the
-/// packages each is built of mostly the same sources as.
-export type LandOwed = { names: List<string>, files: List<int>, changed: int, alike: Map<string, List<string>> }
-
-/// Those of the commit here past `base`.
-fn suites_owed(base: string) -> Result<LandOwed, string> {
-    let owed = owed_since(base)?
-    let counts = [suite_files(RemotePackage(p)) catch why -> { fail "counting ${p}'s test files: ${why}" } for p in owed.suites]
-    .Ok(LandOwed { names: owed.suites, files: counts, changed: owed.files, alike: owed.alike })
 }
 
 /// What the suites of a landing came to: what is said where all hold, all that is refused, whether their time ran out, each that was
@@ -1006,7 +995,9 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept, at: LandProofAt, b
     bool,
     string,
 > {
+    let clock = LandClock {}
     let key = settled_key(tip)?
+    clock.ended("named")
     let _ = make_dirs(kept.own) catch { fail "${kept.own} could not be made" }
     let before = known_first(
         () -> proof_known(kept, key, WispCommit(tip), dry),
@@ -1017,7 +1008,8 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept, at: LandProofAt, b
             TABLE_MOST_S,
         ),
     )?
-    if before.said() != "" { println("    the compiler's proof: ${before.said()}") }
+    clock.ended("looked for")
+    if before.said() != "" { println("    the compiler's proof: ${before.said()}; ${clock.told()}") }
     if before.stands() {
         begins()
         return .Ok(true)

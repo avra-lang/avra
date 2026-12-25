@@ -1,8 +1,6 @@
 //! ONE LINE RUN for this lane, on whichever runner has it: begun again where that one is gone, stopped where this is.
 use @std.io.{env, text_at}
 use @std.path.{joined_path}
-use @std.process.{Exit, exit}
-use @std.task.{Signals, signals}
 use @std.time.{Duration, ms, now_ns, secs, sleep}
 use commands.steps.{tenths}
 use remote.back.{RemoteBack}
@@ -14,15 +12,16 @@ use remote.lane.{RemoteLane}
 use remote.net.{ClientsEnded, clients_ended}
 use remote.pool.{RemoteSeeker}
 use remote.waits.{ONLY_WAIT_MS}
-use remote.queue_sweep.{lane_asks_let_go, own_asks_let_go}
+use remote.queue_sweep.{lane_asks_let_go}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.dealing.{BEGUN}
 use remote.runner.{Runner}
+use remote.told_to_end.{EndEar, TOLD_TO_END}
 use remote.tree.{RemoteTree}
 use remote.trunk.{TrunkFollow}
 use remote.unsent.{reads_seed, unsent_refusal}
 use remote.wait.{given_at}
-use remote.wire.{RemoteExit, RemoteMade, RemoteStatus, RemoteToken, interrupted_by}
+use remote.wire.{RemoteExit, RemoteMade, RemoteStatus, RemoteToken}
 use runs.commit.{WispCommit}
 
 /// The end of a run on `runner` that ended by `finished`, where what it changed there could not be told: a failure's own status, and a
@@ -37,7 +36,7 @@ const UNTOLD = "what the run changed there could not be told"
 
 /// The status of a run no runner could be found for, apart from any a command answers by; and of one stopped from here.
 const UNREACHED: RemoteExit = 74
-const STOPPED: RemoteExit = 130
+const STOPPED: RemoteExit = RemoteExit(TOLD_TO_END)
 
 /// What `remote run` was asked: the runner it must be, if one is named, the room and the store, the line, whether it reads,
 /// and the commit whose sources go along, if any.
@@ -283,28 +282,26 @@ impl RemoteAsked {
 
     /// The line run, its words here as it says them: its own status.
     fn ran() -> RemoteExit {
-        let listening = spawn self.interrupted()
+        let ear = EndEar {}
+        let listening = spawn self.interrupted(ear)
         let end = self.raced() catch why -> {
             self.error.set(why)
             if self.verbose { eprintln("remote: ${why}") }
             UNREACHED
         }
         self.done.set(true)
+        if ear.is_over() { listening.await catch _c -> {} }
         listening.cancel()
         if self.stopped.get() { STOPPED } else { end }
     }
 
-    /// The run under way stopped when this is, then this process ended, so a stopped driver never re-places its run.
-    fn interrupted() {
-        let asked: Signals = signals([.Int, .Term])
-        let got = asked.next()
-        if self.done.get() || got == null { return }
-        let cause = interrupted_by(got!)
+    /// The run under way stopped once `ear` hears, and never placed again.
+    fn interrupted(ear: EndEar) {
+        let cause? = ear.told() else { return }
+        defer ear.leaves()
         self.error.set(cause)
-        eprintln("remote: ${cause}")
         self.stop()
-        let _ = own_asks_let_go()
-        exit(Exit.Code(STOPPED.of))
+        ear.is_stopped()
     }
 
     /// It ended from here: its run stopped where one stands, and none begun after.

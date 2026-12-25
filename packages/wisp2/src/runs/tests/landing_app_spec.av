@@ -1,0 +1,149 @@
+// A user's app in a landing's table: what is made, how each edit of it is made and undone, and a dearer compiler refused.
+use @std.io.{env, make_dirs, removed_tree, text_at}
+use @std.path.{joined_path}
+use @std.test.{must, same, write_file}
+use commands.steps.{printed, run_of}
+use runs.cost.{landing_gate}
+use runs.landing.{WispLandingRun, WispLandingSide, WispSide}
+use runs.landing_app.{APP_EDITS, APP_FIRST_LIMIT, APP_PLACES, WispAppBuilt, app_judged}
+use runs.landing_first.{FIRST_FILES}
+use runs.user_app.{app_files, gathered_files}
+
+/// A build of the app of three parts after its body is changed, by `side`, that ran `millions` million instructions in `took` ms.
+fn ran(side: WispSide, millions: int, took: int = 100) -> WispAppBuilt {
+    WispAppBuilt { side: side, name: "of 6 files", edit: .Body, took: took, ran: millions * 1000000 }
+}
+
+/// What the landing's gate refuses of those two builds with the branch's lines `cause`, empty where it lands them.
+fn refused(before: WispAppBuilt, after: WispAppBuilt, cause: string = "") -> string {
+    match landing_gate(app_judged([before, after]).map(it.gated()), cause) {
+        .Ok(_) -> "",
+        .Err(why) -> why,
+    }
+}
+
+spec "the app a landing builds" {
+    then "is six source files at its smaller size and twenty at its larger" { [app_files(n).filter(it.path.ends_with(".av")).length for n in [3, 17]] == [6, 20] }
+    then "goes by a name of its own at each size, so the larger is not answered by the smaller" { app_files(3)[0].text != app_files(17)[0].text }
+    then "holds the text each edit is made after, once" {
+        APP_PLACES.all(
+            (p) -> (app_files(3).find(it.path == p.file)?.text ?? "").split(p.after).length == 2,
+        )
+    }
+    then "is another text at each turn of an edit" {
+        APP_PLACES.all(
+            (p) -> [p.edited(app_files(3).find(it.path == p.file)?.text ?? "", turn) for turn in 0..4]
+                .distinct().length == 4,
+        )
+    }
+}
+
+spec "a build of a user's app" {
+    given "that ran 400 million instructions by the before" {
+        then "is held at 430 by the after, however long it took" { same(refused(ran(.Before, 400), ran(.After, 430, took: 900)), "") }
+        then "is refused at 451, and by a line of its own lands" {
+            let why = refused(ran(.Before, 400), ran(.After, 451))
+            why.contains(
+                    "lands only by: Cost: users-app of 6 files, body changed | 451000000 | <why>",
+                ) &&
+                why.contains("100 ms, by the before 100") &&
+                refused(
+                    ran(.Before, 400),
+                    ran(.After, 451),
+                    "Cost: users-app of 6 files, body changed | 451000000 | a law more is asked",
+                ) == ""
+        }
+        then "is held at 500 where it is the first, over nothing, and refused at 501" {
+            let first = (b: WispAppBuilt) -> b with { edit: .First, held: APP_FIRST_LIMIT }
+            let of = (millions: int) -> refused(
+                first(ran(.Before, 400)),
+                first(ran(.After, millions)),
+            )
+            same(
+                "${of(500)}; ${of(501).contains("users-app of 6 files, first build | 501000000")}",
+                "; true",
+            )
+        }
+    }
+    then "is no row where nothing was counted" {
+        app_judged([ran(.Before, 1) with { ran: null }, ran(.After, 1) with { ran: null }])
+            .is_empty()
+    }
+    then "stands beside nothing where the before built none, and is refused" {
+        refused(
+            ran(.Before, 0) with { ran: null, refused: "error[x]: it reads no such mark" },
+            ran(.After, 400),
+        ).contains("the before built none: error[x]: it reads no such mark")
+    }
+}
+
+/// A stand-in for a compiler: it says in `worked` beside its store how often the app it was given holds what an edit adds, and makes a
+/// program that answers as the app does.
+const STAND_IN: string = """#!/bin/sh
+[ "$1" = --collect ] && exit 0
+p=$1/build/$(sed -n '2s/[^"]*"\([^"]*\)"/\1/p' $1/avra.toml); mkdir -p $1/build; { echo '#!/bin/sh'; echo 'echo true item1 of ada: 1'; } >$p; chmod +x $p
+echo $(cat $1/src/*.av | grep -c landing_added) $(ls $1/src | grep -c landing_added) $(grep -c 'kept + 0' $1/src/part1.av) >>$AVRA_MACHINE_STORE_DIR.worked
+"""
+
+/// What the stand-in found in the app at a bench called `name`, build by build, on each side: how many lines name what an edit adds, how many files do, and how many
+/// bodies are edited.
+fn found(name: string) -> List<string> {
+    let at = joined_path(env("PWD") ?? ".", "build/landing-app-spec/${name}")
+    must(removed_tree(at))
+    must(make_dirs(at))
+    let by = joined_path(at, "by")
+    write_file(by, STAND_IN)
+    let _ = printed(run_of("chmod", ["+x", by]) catch why -> { return [why] })
+    let side = (of: string) -> WispLandingSide {
+        compiler: by,
+        at: joined_path(at, of),
+        store: joined_path(at, "${of}.store"),
+    }
+    let run = WispLandingRun { before: side("before"), after: side("after") }
+    if run.apps_judged([]) is .Err(why) { return [why] }
+    [(text_at(joined_path(at, "${s}.store.app.worked")) ?? "nothing").trim() for s in ["before", "after"]]
+}
+
+/// A stand-in that says beside its store which std packages it was given, and what its store held.
+const CHECKER: string = """#!/bin/sh
+echo $AVRA_STD $(ls $AVRA_MACHINE_STORE_DIR | wc -l) $1 >>$(dirname $0)/said; : >$AVRA_MACHINE_STORE_DIR/left
+"""
+
+spec "a first check by two compilers" {
+    then "is of files one collect gathers" { [f for f in gathered_files(FIRST_FILES) if f.text.contains("@flag\n")].length == FIRST_FILES }
+    then "is made twice a side over nothing, each over the std packages of its own tree" {
+        let at = joined_path(env("PWD") ?? ".", "build/landing-app-spec/first")
+        must(removed_tree(at))
+        must(make_dirs(joined_path(at, "older/packages")))
+        write_file(joined_path(at, "by"), CHECKER)
+        let _ = printed(must(run_of("chmod", ["+x", joined_path(at, "by")])))
+        let side = (of: string) -> WispLandingSide {
+            compiler: joined_path(at, "by"),
+            at: joined_path(at, of),
+            store: joined_path(at, "${of}.store"),
+        }
+        let made = WispLandingRun { before: side("before"), after: side("after") }.firsts_judged(
+            joined_path(at, "older"),
+            [],
+        )
+        let said = if made is .Err(why) { why } else { text_at(joined_path(at, "said")) ?? "nothing" }
+        same(
+            said.replace("${at}/", "").trim().split("\n").join(", "),
+            "older/packages 0 check, after/packages 0 check, older/packages 0 check, after/packages 0 check",
+        )
+    }
+}
+
+spec "a user's app built by two compilers" {
+    then "is built alike by both" {
+        let sides = found("alike")
+        same(sides.last() ?? "", sides[0])
+    }
+    then "is built first, once unread, thrice after nothing, then after each edit made and undone, three texts of each, at both sizes" {
+        let builds = (found("in-turn").last() ?? "").split("\n")
+        same(
+            "${builds.length}: ${builds.take(5 + 6 * (APP_EDITS.length - 1)).join(", ")}",
+            "58: 0 0 0, 0 0 0, 0 0 0, 0 0 0, 0 0 0, 0 0 1, 0 0 0, 0 0 1, 0 0 0, 0 0 1, 0 0 0, 1 0 0, 0 0 0, 2 0 0, 0 0 0, 3 0 0, 0 0 0, 1 1 0, 0 0 0, 1 1 0, 0 0 0, 1 1 0, 0 0 0, 1 0 0, 0 0 0, 2 0 0, 0 0 0, 3 0 0, 0 0 0",
+        )
+    }
+}

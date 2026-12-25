@@ -3,8 +3,7 @@
 //! logs stand together in one file.
 use @std.io.{cleared, make_dirs, text_at, write_text}
 use @std.path.{joined_path, relative_path}
-use @std.process.{Exit, cmd, exit, inherited, tool_at}
-use @std.task.{Signals, signals}
+use @std.process.{cmd, inherited, tool_at}
 use @std.test.{HostKind}
 use @std.text.{from_base64}
 use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep}
@@ -33,7 +32,6 @@ use remote.pool.{POOL, RemoteSeeker, warm_runners}
 use remote.pool_grown.{grown_for, want_enter, want_leave}
 use remote.waits.{RemotePassed}
 use remote.progress.{ENDED_MS, watch_progress}
-use remote.queue_sweep.{own_asks_let_go}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.runner.{Runner}
 use remote.spec_key.{KeptBy, LOOKED_AT}
@@ -48,9 +46,10 @@ use remote.spec_verdict.{
     told_green,
 }
 use remote.timings.{alone_key, begun_key, first_learnt, parsed_timings, timing_key, timing_path}
+use remote.told_to_end.{EndEar}
 use remote.tree.{RemoteTree}
 use remote.trunk.{TrunkFollow, engine_edits}
-use remote.wire.{interrupted_by, RemoteToken}
+use remote.wire.{RemoteToken}
 use runs.commit.{WispCommit}
 use runs.store.{machine_store_dir}
 use runs.unkept.{kept_or_told, worded}
@@ -355,15 +354,10 @@ impl RemoteRound {
         defer rounds_out().set(rounds_out().get() - 1)
         let working = [spawn (self with { token: worker_token(self.token, k), worker: k, elected: Cell.new(false), on: if k < self.plan.on.length { self.plan.on[k] } else { null } })
             .worked() for k in 0..runners]
-        let listening_done: Cell<bool> = Cell.new(false)
-        let listening = spawn stopped_round(
-            working,
-            self.taken,
-            self.lane,
-            self.token,
-            listening_done,
-        )
-        mut ended = [w.await for w in working].find(it is .Err) ?? .Ok("")
+        let ear = EndEar {}
+        let listening = spawn stopped_round(working, self.taken, self.lane, self.token, ear)
+        // awaited bare, one that was cancelled would end this round, and its ear with it
+        mut ended = [w.await catch _c -> .Err("stopped") for w in working].find(it is .Err) ?? .Ok("")
         // a runner that gave no place, or was gone, leaves its files to whoever has room
         mut more = runners
         while ended is .Ok && !self.line.is_empty() && more < runners + LEFT_TRIED {
@@ -371,7 +365,7 @@ impl RemoteRound {
                 .worked()
             more = more + 1
         }
-        listening_done.set(true)
+        if ear.is_over() { listening.await catch _c -> {} }
         listening.cancel()
         self.line.ended.set(match ended { .Ok(_) -> "", .Err(why) -> why })
         ended
@@ -422,10 +416,10 @@ impl RemoteRound {
     /// in the tree is the one that reads the tree's. Stopped, it takes what it started with it.
     fn ran_here() -> Result<string, string> {
         let working = spawn self.worked_here()
-        let listening_done: Cell<bool> = Cell.new(false)
-        let listening = spawn stopped_by_signal(working, listening_done)
+        let ear = EndEar {}
+        let listening = spawn stopped_by_signal(working, ear)
         let ended = working.await catch _c -> .Err("stopped")
-        listening_done.set(true)
+        if ear.is_over() { listening.await catch _c -> {} }
         listening.cancel()
         ended
     }
@@ -920,28 +914,24 @@ export const RUNNERS_HOST: HostKind = .Elf
 /// The file of a run's directory that holds its count, where that was judged here and not by what it said.
 export const JUDGED_FILE = "judged"
 
-/// `working` cancelled once this process is told to stop: what it runs has a group of its own, which no terminal reaches.
-fn stopped_by_signal(working: Task<Result<string, string>>, done: Cell<bool>) {
-    let asked: Signals = signals([.Int, .Term])
-    let got = asked.next()
-    if done.get() || got == null { return }
-    eprintln("remote: ${interrupted_by(got!)}")
+/// `working` cancelled once `ear` hears: what it runs has a group of its own, which no terminal reaches.
+fn stopped_by_signal(working: Task<Result<string, string>>, ear: EndEar) {
+    if ear.told() == null { return }
+    defer ear.leaves()
     working.cancel()
+    ear.is_stopped()
 }
 
-/// A signal to a round over runners stops every worker, ends the runs this round holds on its runners, then exits, so a
-/// killed driver leaves no run behind to keep its lane busy.
+/// Every worker of a round stopped once `ear` hears, and the runs it holds on its runners ended, so none of them keeps this lane busy.
 fn stopped_round(
     working: List<Task<Result<string, string>>>,
     taken: Cell<List<RemoteName>>,
     lane: RemoteLane,
     token: RemoteToken,
-    done: Cell<bool>,
+    ear: EndEar,
 ) {
-    let asked: Signals = signals([.Int, .Term])
-    let got = asked.next()
-    if done.get() || got == null { return }
-    eprintln("remote: ${interrupted_by(got!)}")
+    if ear.told() == null { return }
+    defer ear.leaves()
     for w in working { w.cancel() }
     for name in taken.get() {
         match Runner.named(name) {
@@ -949,8 +939,7 @@ fn stopped_round(
             .Err(_) -> { let _ = 0 },
         }
     }
-    let _ = own_asks_let_go()
-    exit(Exit.Code(130))
+    ear.is_stopped()
 }
 
 /// The name the sidecar of the run `mark` wears at the tree's root.

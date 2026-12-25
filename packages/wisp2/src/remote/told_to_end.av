@@ -1,0 +1,66 @@
+//! A PROCESS TOLD TO END ENDS, once all it runs elsewhere is stopped. Each piece of work that has runs of its own has an ear while it stands,
+//! and all of them hear one signal: each stops what is its own, whatever its work comes to meanwhile, and the last of them ends the process.
+use @std.process.{Exit, exit}
+use @std.task.{Signals, signals}
+use @std.time.{Duration, ms, now_ms, secs, sleep}
+use remote.queue_sweep.{own_asks_let_go}
+use remote.wire.{interrupted_by}
+
+/// The status of a process that was told to end.
+export const TOLD_TO_END = 130
+
+/// How long the others that heard it are waited for by one that has stopped its own.
+const STOPPED_WITHIN: Duration = secs(30)
+
+/// How many pieces of work are stopping what is theirs.
+once fn stopping() -> Cell<int> { Cell.new(0) }
+
+/// The ear of one piece of work: whether that is over, and whether this heard that the process is to end, which it does by `ends`.
+export type EndEar = {
+    over: Cell<bool> = Cell.new(false),
+    heard: Cell<bool> = Cell.new(false),
+    left: Cell<bool> = Cell.new(false),
+    ends: fn() = ended_here,
+}
+
+impl EndEar {
+    /// Why this process is to end, once it is told so; none where the work was over first. One that hears it defers `leaves`, since it
+    /// may be cancelled with work around it that hears the same, stops what is its own, and then `is_stopped`.
+    fn told() -> string? {
+        let asked: Signals = signals([.Int, .Term])
+        let got? = asked.next() else { return null }
+        if self.over.get() { return null }
+        self.heard.set(true)
+        let cause = interrupted_by(got)
+        if stopping().get() == 0 { eprintln("remote: ${cause}") }
+        stopping().set(stopping().get() + 1)
+        cause
+    }
+
+    /// It is waited for no more by the others that heard, however it went.
+    fn leaves() {
+        if self.left.get() { return }
+        self.left.set(true)
+        stopping().set(stopping().get() - 1)
+    }
+
+    /// All that is this work's own is stopped: the process ends once every other that heard it has stopped too, or has had its time.
+    fn is_stopped() {
+        self.leaves()
+        let until = now_ms() + STOPPED_WITHIN.ns / 1000000
+        while stopping().get() > 0 && now_ms() < until { sleep(ms(20)) }
+        (self.ends)()
+    }
+
+    /// The work is over: whether whoever listens is still to be waited for, since it is stopping what is this work's own.
+    fn is_over() -> bool {
+        self.over.set(true)
+        self.heard.get()
+    }
+}
+
+/// This process ended, its places in the runners' queue given back.
+fn ended_here() {
+    let _ = own_asks_let_go()
+    exit(Exit.Code(TOLD_TO_END))
+}

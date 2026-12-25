@@ -1,0 +1,166 @@
+//! A USER'S APP, MADE: records a mark makes models of, their tables in sqlite, their routes under one server, a type every part of it
+//! names, and a spec. It is one app at any size: the more parts, the more files, each like the next.
+use runs.workload.{WispMade, WispPath, WispSize}
+use runs.edit.{WispSource}
+
+/// What opens a hole in a text of the program that is made.
+const HOLE: WispSource = "\${"
+
+/// The file of the type every part names, and the file of the part that is edited.
+export const APP_SHARED: WispPath = "src/account.av"
+export const APP_EDITED: WispPath = "src/part1.av"
+
+/// The files of the app of `parts` parts: those, and the four that every size has.
+export fn app_files(parts: WispSize) -> List<WispMade> {
+    [
+        WispMade { path: "avra.toml", text: app_manifest(parts) },
+        WispMade { path: APP_SHARED, text: SHARED },
+        WispMade { path: "src/main.av", text: app_main(parts) },
+        WispMade { path: "src/tests/part1_spec.av", text: APP_SPEC },
+    ].concat([WispMade { path: "src/part${i}.av", text: app_part(i) } for i in 1..parts + 1])
+}
+
+/// Whether part `i` is a model with a table and routes: two of three are.
+fn is_model(i: int) -> bool { i % 3 != 0 }
+
+/// What the app of `parts` parts is called, and the program built of it: a name of its own at each size.
+export fn app_program(parts: WispSize) -> string { "app${parts}" }
+
+fn app_manifest(parts: WispSize) -> WispSource { "[package]\nname = \"${app_program(parts)}\"\nversion = \"0.0.1\"\n\n[bin]\npath = \"src/main.av\"\n\n[test]\nby = \"avra3\"\n" }
+
+const SHARED: WispSource = """/// Who asks.
+export type Account = {
+    id: int = 0,
+    name: string,
+}
+
+export impl Account {
+    /// How it is called.
+    fn called() -> string { if self.name.is_empty() { "nobody" } else { self.name } }
+}
+"""
+
+const APP_SPEC: WispSource = """use account.{Account}
+use part1.{shown1}
+
+spec "part 1" {
+    given "an account with a name" {
+        then "it is called by it" { shown1(Account { name: "ada" }, 4) == "item1 of ada: 2" }
+    }
+    given "an account with none" {
+        then "it is nobody's" { shown1(Account { name: "" }, 4) == "item1 of nobody: 2" }
+    }
+}
+"""
+
+/// What a model's file names of the libraries.
+const MODEL_USES: WispSource = """use @std.crud.{crud}
+use @std.json.{Json, field}
+use @std.sqlite.{Db, sql}
+use @std.sqlite.error.{SqlError}
+"""
+
+/// Part `i`: an item, a model or not, a type and fns of its own, and what the program shows of it.
+fn app_part(i: int) -> WispSource {
+    """${if is_model(i) { MODEL_USES } else { "" }}use account.{Account}
+
+/// One item of part ${i}.
+${if is_model(i) { "@crud\n" } else { "" }}export type Item${i} = {
+    id: int = 0,
+    title: string,
+    done: bool = false,
+}
+
+/// What is counted of it.
+type Tally${i} = {
+    seen: int,
+    kept: int,
+}
+
+fn tallied${i}(n: int) -> Tally${i} { Tally${i} { seen: n, kept: n / 2 } }
+
+fn label${i}(a: Account, word: string) -> string { "${HOLE}word} of ${HOLE}a.called()}" }
+
+/// What part ${i} says to `a` of `n` of its items.
+export fn shown${i}(a: Account, n: int) -> string {
+    let t = tallied${i}(n)
+    let one = Item${i} { title: label${i}(a, "item${i}") }
+    "${HOLE}one.title}: ${HOLE}t.seen - t.kept}"
+}
+"""
+}
+
+/// The program: every model's table made, their routes under one server that listens and is stopped, and what each part shows.
+fn app_main(parts: WispSize) -> WispSource {
+    let all = [i for i in 1..parts + 1]
+    let models = all.filter(is_model(it))
+    let uses = all
+        .map("use part${it}.{${if is_model(it) { "Item${it}, " } else { "" }}shown${it}}")
+        .join("\n")
+    let tables = models.map("    must(Item${it}.create_table(db))").join("\n")
+    let groups = models.map("        group \"/items${it}\" { Item${it}.routes(db) }").join("\n")
+    let shown = all.map("        shown${it}(me, ${it}),").join("\n")
+    """use @std.crud.{crud}
+use @std.crud.routes.{Door}
+use @std.http.route.{group, Mounted}
+use @std.http.server.{server}
+use @std.net.{NetError}
+use @std.sqlite.{Db, sql}
+use @std.test.{must}
+use account.{Account}
+${uses}
+
+/// A setup failure, in the one error this program speaks.
+fn refused(why: string) -> NetError { NetError { verb: "setup", subject: why, errno: 1 } }
+
+fn opened() -> Result<string, NetError> {
+    let db = match Db.memory() {
+        .Ok(at) -> at,
+        .Err(e) -> { return .Err(refused(e.message)) },
+    }
+${tables}
+    server app {
+        port: 0
+${groups}
+    }
+    let s = match app.listening() {
+        .Ok(up) -> up,
+        .Err(e) -> { return .Err(refused(e.describe().message)) },
+    }
+    let open = s.listener.port > 0
+    s.stop()
+    let me = Account { name: "ada" }
+    let lines = [
+${shown}
+    ]
+    .Ok("${HOLE}open} ${HOLE}lines.join(", ")}")
+}
+
+match opened() { .Ok(t) -> t, .Err(e) -> "failed: ${HOLE}e.describe().message}" }
+"""
+}
+
+/// A program whose `files` files each hold ten fns that wear one mark, gathered by one `collect`.
+export fn gathered_files(files: WispSize) -> List<WispMade> {
+    [
+        WispMade { path: "avra.toml", text: "[package]\nname = \"own\"\nversion = \"0.0.1\"\n" },
+        WispMade { path: "src/flags.av", text: FLAGS },
+        WispMade { path: "src/main.av", text: GATHERS },
+    ].concat([WispMade { path: "src/steps/s${i}.av", text: gathered_part(i) } for i in 0..files])
+}
+
+const FLAGS: WispSource = """use @std.meta.{Marker, Named}
+
+export fn flag(_d: Named) -> Marker { Marker {} }
+
+export type Step = { run: fn() -> int }
+"""
+
+const GATHERS: WispSource = """use flags.{Step, flag}
+
+collect gathered: List<Step> = @flag in self as Step { run: it } by it.name
+
+println("${HOLE}gathered.length}")
+"""
+
+fn gathered_part(i: int) -> WispSource { "use flags.{flag}\n${["\n@flag\nfn step_${i}_${j}() -> int { ${j} }\n" for j in 0..10].join("")}" }

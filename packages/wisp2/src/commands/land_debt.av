@@ -13,9 +13,10 @@ use commands.children.{bounded}
 use commands.land_kept.{LandKept, kept_as, measured_of}
 use commands.steps.{run_of}
 use measure.kept.{BOOKS, MeasureBook}
+use measure.reading.{MeasureOf}
 use remote.known.{kept_of, main_checkout}
 use remote.trunk.{TRUNK}
-use runs.ceiling.{ceilings_raised}
+use runs.ceiling.{ceilings_accepted, ceilings_raised}
 use runs.commit.{WispCommit, WispTree}
 use runs.cost.{WispCost, WispRow, cost_lines, costs_in, refusal, refused_rows}
 use runs.workload.{WispPath}
@@ -94,6 +95,17 @@ export fn causes_with(tree: string, last: LandLast?, base: string, tip: string) 
     .Ok("${landed.causes(tree)?} ${next}")
 }
 
+/// The ceilings the landings on the trunk at `tree` accepted up to `at` since a book was last written one: they stand over what the
+/// books keep.
+export fn ceilings_standing(tree: string, at: string) -> Result<MeasureBook, string> {
+    let written = said_at(
+        tree,
+        ["log", "-1", "--format=%H", "-G\"measure\":\"ceiling\"", at, "--", BOOKS],
+    )?
+    if written.is_empty() { return .Ok(MeasureBook { kept: [] }) }
+    .Ok(ceilings_accepted(costs_in(causes_between(tree, written, at)?)?))
+}
+
 /// Refused where `to` lets go of a ceiling `from` keeps, in any machine's book, that none of `costs` names; true where it does not.
 fn ceilings_kept(tree: string, from: string, to: string, costs: List<WispCost>) -> Result<
     bool,
@@ -102,18 +114,27 @@ fn ceilings_kept(tree: string, from: string, to: string, costs: List<WispCost>) 
     let books = (said_at(tree, ["ls-tree", "-r", "--name-only", from, "--", BOOKS])?)
         .split("\n")
         .filter(it.ends_with(".json"))
-    let raised = [told for b in books for told in ceilings_raised(book_at(tree, from, b)?, book_at(tree, to, b)?, costs)]
+    let standing = ceilings_standing(tree, from)?
+    let raised = [told for b in books for told in let_go_between(standing, book_at(tree, from, b)?, book_at(tree, to, b)?, costs)]
     if !raised.is_empty() { fail "a ceiling only falls, and this lets go of one:\n    ${raised.join("\n    ")}" }
     .Ok(true)
+}
+
+/// What is said of the ceilings a book lets go of that is written anew: of what it kept `before`, and of those `standing` over that.
+fn let_go_between(
+    standing: MeasureBook,
+    before: MeasureBook,
+    after: MeasureBook,
+    costs: List<WispCost>,
+) -> List<string> {
+    if before == after || !before.kept.any(it.measure == MeasureOf.Ceiling.word()) { return [] }
+    ceilings_raised(standing.over(before), after, costs)
 }
 
 /// The book at `path` as the commit `ref` holds it; empty where it holds none.
 fn book_at(tree: string, ref: string, path: WispPath) -> Result<MeasureBook, string> {
     if (said_at(tree, ["ls-tree", "--name-only", ref, "--", path])?).is_empty() { return .Ok(MeasureBook { kept: [] }) }
-    match MeasureBook.from_json_text(said_at(tree, ["show", "${ref}:${path}"])?) {
-        .Ok(b) -> .Ok(b),
-        .Err(e) -> .Err("${path} at ${ref} does not read: ${e.describe().message}"),
-    }
+    MeasureBook.told(said_at(tree, ["show", "${ref}:${path}"])?, "${path} at ${ref}")
 }
 
 impl LandLast {

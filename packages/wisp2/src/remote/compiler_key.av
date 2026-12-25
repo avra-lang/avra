@@ -4,6 +4,7 @@ use @std.io.{exists, text_at}
 use @std.path.{dir_of, file_name, joined_path}
 use @std.process.{exit}
 use commands.steps.{printed, run_of}
+use remote.in_turn.{in_turn}
 use remote.lane.{RemoteLane}
 use remote.package_tests.{SpecJudge}
 use remote.round.{names_known}
@@ -13,13 +14,42 @@ use remote.tree.{RemoteFile, RemoteTree}
 use remote.wire.{RemoteLaneId}
 use runs.peak.{PEAKED, peaks_in}
 
-/// The compiler's source files in `root`, from the tree's one definition (`tools/compiler-sources.sh`).
-export fn compiler_sources_at(root: string) -> Result<List<string>, string> {
-    let said = printed(
-        run_of("sh", [joined_path(root, "tools/compiler-sources.sh"), "list", root])?,
-    )?
-    .Ok(said.split("\n").filter((p) -> !p.is_empty()))
+/// The compiler's source files in the tree of `files` at `root`, those of the packages `beside` with them, from the tree's one definition
+/// (`tools/compiler-sources.sh`), asked once of a tree as it stands.
+export fn compiler_sources_in(root: string, files: List<RemoteFile>, beside: List<string> = []) -> Result<
+    List<string>,
+    string,
+> {
+    asked_once(
+        "sources of ${tree_word(files)} ${beside.join(" ")}",
+        () -> printed(
+            run_of(
+                "sh",
+                [joined_path(root, "tools/compiler-sources.sh"), "list", root].concat(beside),
+            )?,
+        ),
+    )
 }
+
+/// What names the tree of `files` as it stands.
+fn tree_word(files: List<RemoteFile>) -> string { blake3_hex(files.map(it.of).join("\n").bytes()) }
+
+/// The lines `asks` prints, asked once a process of what `of` names.
+fn asked_once(of: string, asks: fn() -> Result<string, string>) -> Result<List<string>, string> {
+    in_turn(
+        name_asked(),
+        () -> {
+            let known = names_known().get().get(of)
+            if known != null { return .Ok(known!) }
+            let said = (asks()?).trim().split("\n").filter(!it.is_empty())
+            names_known().put(of, said)
+            .Ok(said)
+        },
+    )
+}
+
+/// Whether one of them is asked now.
+once fn name_asked() -> Cell<bool> { Cell.new(false) }
 
 /// The path of a file as `RemoteTree.files` names it: past its blob id and the space.
 fn file_path(file: RemoteFile) -> string {
@@ -49,20 +79,17 @@ export const IN_PLACE = "in-place"
 
 /// What the files of each package of the tree of `files` at `root` name, asked once of a tree as it stands.
 export fn names_in(root: string, files: List<RemoteFile>) -> Result<List<string>, string> {
-    let tree = blake3_hex(files.map(it.of).join("\n").bytes())
-    let known = names_known().get().get(tree)
-    if known != null { return .Ok(known!) }
-    let said = printed(run_of("sh", ["-c", NAMES_LISTED])? with { cwd: root })?
-    let names = said.trim().split("\n")
-    names_known().put(tree, names)
-    .Ok(names)
+    asked_once(
+        tree_word(files),
+        () -> printed(run_of("sh", ["-c", NAMES_LISTED])? with { cwd: root }),
+    )
 }
 
 /// The content key of the tree's own avra3 at `root`.
 export fn compiler_key_at(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
     let lane = RemoteLane { id: RemoteLaneId("key"), root: root, home: "." }
     let files = RemoteTree { lane: lane }.files()?
-    let sources = compiler_sources_at(root)?
+    let sources = compiler_sources_in(root, files)?
     .Ok(compiler_key_of(files, sources, judge, mode))
 }
 

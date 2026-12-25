@@ -38,12 +38,12 @@ use @std.time.{Duration, duration_text, ms, now_ms, secs, sleep}
 use commands.steps.{printed, run_of, step, tree_root}
 use measure.kept.{MeasureBook}
 use measure.limit.{LANDING_LIMIT, MeasureJudged}
-use measure.reading.{MeasureReading, MeasureSeat}
+use measure.reading.{MeasureOf, MeasureReading, MeasureSeat}
 use remote.copies.{copies_root, copy_used}
 use remote.compiler_key.{compiler_key_in}
 use remote.package_tests.{SpecJudge}
 use remote.tree.{RUN_LOGS}
-use runs.ceiling.{ceilings_judged}
+use runs.ceiling.{ceilings_judged, ceilings_told}
 use runs.cost.{WispCost, costs_in, refusal, refused_rows}
 use runs.commit.{MADE_OF, WispCommit, compiler_made, compiler_of}
 use runs.counted.{WispCounted, counted_at, counted_into, counts_here}
@@ -66,6 +66,7 @@ export const LANDING_EDITS: List<WispEdit> = [
     WispEdit.Library,
     WispEdit.Generator,
     WispEdit.Method,
+    WispEdit.Wide,
     WispEdit.AfterWide,
     WispEdit.NewTest,
 ]
@@ -211,15 +212,12 @@ impl WispLanding {
         // a line written wrong refuses before anything is built
         let _ = costs_in(self.because)?
         let tree = tree_root()?
-        let at = joined_path(tree, LANDING)
-        gone(at)?
-        let _ = make_dirs(at) catch { fail "${at} could not be made" }
-        self.landed_in(tree, at)
+        self.landed_in(tree, emptied_at(tree)?)
     }
 
     /// Both sides laid under `at`: from the pool where it holds both, else each by its compiler, with a store that holds nothing; one whose after
-    /// the pool is to hold only later is laid from it or not at all.
-    fn both_laid(tree: WispPath, at: WispPath, env: Env = inherited()) -> Result<
+    /// the pool is to hold only later is laid from it or not at all. Where the table `builds` this tree, the before has it built first.
+    fn both_laid(tree: WispPath, at: WispPath, env: Env = inherited(), builds: bool = true) -> Result<
         WispLandingRun,
         string,
     > {
@@ -231,7 +229,7 @@ impl WispLanding {
             )?
             if before == null && named.left != null { fail "the pool does not hold ${named.before.short()}, so this tree's is set beside nothing: ask once that is put" }
             // it rests on the commit before and the tree's files alone, so it is built while the after is still on its way
-            if before != null {
+            if before != null && builds {
                 let alike = step(
                     "the tree here built by the before as a put builds it",
                     () -> before!.put_alike(tree, env),
@@ -297,11 +295,7 @@ impl WispLanding {
     /// The builds, with the compilers and the tree copied under `at`.
     fn landed_in(tree: WispPath, at: WispPath) -> Result<WispLandingMade, string> {
         let laid = (self.both_laid(tree, at)?) with { afresh: true, counts: counts_here() }
-        let made_by = WispLandingMade {
-            before: program_at(laid.before.compiler)?,
-            after: program_at(laid.after.compiler)?,
-            built: [],
-        }
+        let made_by = laid.made_by()?
         if made_by.is_one() { return .Ok(made_by) }
         let run = step("what the before reads of ${NEW_TEST_PACKAGE}", () -> laid.read_alike())?
         if !run.counts {
@@ -313,7 +307,7 @@ impl WispLanding {
             let graphs = step("the graphs of both stores laid", () -> run.laid_alike())?
             println("  ${graphs.told()}")
         }
-        let book = MeasureBook.read(tree)?
+        let book = (ceilings_told()?).over(MeasureBook.read(tree)?)
         let costs = costs_in(self.because)?
         let first = step(
             timed(.First),
@@ -530,6 +524,17 @@ impl WispLandingSide {
 }
 
 impl WispLandingRun {
+    /// Its two compilers, with nothing built by them yet.
+    fn made_by() -> Result<WispLandingMade, string> {
+        .Ok(
+            WispLandingMade {
+                before: program_at(self.before.compiler)?,
+                after: program_at(self.after.compiler)?,
+                built: [],
+            },
+        )
+    }
+
     /// Whether one compiler stands on both sides.
     fn is_one() -> Result<bool, string> { .Ok(program_at(self.before.compiler)? == program_at(self.after.compiler)?) }
 
@@ -559,10 +564,11 @@ impl WispLandingRun {
             return .Ok(judged_at_once(best_of(turns), costs))
         }
         if edit.is_once() { return self.once_each(edit, costs) }
+        if edit == .Wide { return self.widened(costs) }
         let place? = LANDING_PLACES.find(it.edit == edit) else { fail "${edit.word()}: no place in the compiler's tree is edited" }
         let stood = self.before.text(place.file)?
         if !stood.contains(place.after) { fail "${edit.word()}: ${place.file} holds no `${place.after}`" }
-        if edit == .AfterWide { self.widened(place, stood)? }
+        if edit == .AfterWide { self.after_wide(place, stood)? }
         let once = self.placed(place, stood, 1)?
         let rows = landing_judged(once)
         let counts = refusals_said(rows.filter(it.is_settled()), costs)
@@ -583,16 +589,32 @@ impl WispLandingRun {
     }
 
     /// The builds after `edit` by both sides, and their rows, where nothing is built twice: a test never built before, or the tree in
-    /// a new folder. Where a clock is past its limit the next of its kind is built, the after first: a clock is refused where both
-    /// refuse it.
+    /// a new folder. Where a clock is past its limit the next of its kind is built, the after first.
     fn once_each(edit: WispEdit, costs: List<WispCost>) -> Result<WispRowsMade, string> {
-        let once = self.both(edit)?
+        self.read_again(
+            edit,
+            costs,
+            self.both(edit)?,
+            () -> {
+                let after = self.by(.After, edit, false, next: true)?
+                .Ok([self.by(.Before, edit, false, next: true)?, after])
+            },
+        )
+    }
+
+    /// The rows of `once`, what both sides built after `edit`: where a clock of them is past its limit both build `again`, and it is
+    /// refused where both refuse it.
+    fn read_again(
+        edit: WispEdit,
+        costs: List<WispCost>,
+        once: List<WispLanded>,
+        again: fn() -> Result<List<WispLanded>, string>,
+    ) -> Result<WispRowsMade, string> {
         let rows = landing_judged(once)
         let clocks = rows.filter(!it.is_settled())
         if refused_rows(clocks.map(it.gated()), costs).is_empty() { return .Ok(WispRowsMade { built: once, rows: refusals_said(rows, costs) }) }
         println("  ${edit.word()}: a clock past its limit, so another is built, by the after first")
-        let after = self.by(.After, edit, false, next: true)?
-        let next = landing_judged([self.by(.Before, edit, false, next: true)?, after])
+        let next = landing_judged(again()?)
         .Ok(
             WispRowsMade {
                 built: once,
@@ -747,6 +769,17 @@ fn in_turns(r: MeasureJudged, next: List<MeasureJudged>) -> MeasureJudged {
     next.find((n) -> n.row() == r.row() && n.held()) ?? r
 }
 
+/// Where a landing's copies stand in `tree`, with nothing of an earlier one there.
+fn emptied_at(tree: WispPath) -> Result<WispPath, string> {
+    let at = joined_path(tree, LANDING)
+    gone(at)?
+    let _ = make_dirs(at) catch { fail "${at} could not be made" }
+    .Ok(at)
+}
+
+/// Where the sources of the commit called `before` stand in `tree`; nowhere where they do not.
+fn sources_before(tree: WispPath, before: string) -> WispPath { joined_path(tree, (WispCommit.standing(tree, before) catch { return "" }).dir()) }
+
 /// The quickest build of each side.
 fn best_of(all: List<WispLanded>) -> List<WispLanded> { each_side(all, (took) -> took[0]) }
 
@@ -844,11 +877,14 @@ export option before { description: "with landing: the commit before the change,
 impl WispLanding {
     /// Where all that is said of it is kept, from the tree's root: by the commit before and the first letters of the after
     /// compiler's digest, since a runner's lane has no git to name a commit by.
-    fn log(after: WispMadeProgram) -> WispPath { "${LANDING_LOGS}/landing-${self.before.substring(0, 10).split("/").join("-")}-${after.digest.substring(0, 10)}.txt" }
+    fn log(after: WispMadeProgram, of: MeasureOf) -> WispPath { "${LANDING_LOGS}/${of.word()}-${self.before.substring(0, 10).split("/").join("-")}-${after.digest.substring(0, 10)}.txt" }
 
     /// `said` kept whole in the tree at `root`, so no row is lost where a screen is cut; answers where.
-    fn kept(root: WispPath, after: WispMadeProgram, said: string) -> Result<WispPath, string> {
-        let log = self.log(after)
+    fn kept(root: WispPath, after: WispMadeProgram, said: string, of: MeasureOf = .Landing) -> Result<
+        WispPath,
+        string,
+    > {
+        let log = self.log(after, of)
         let at = joined_path(root, log)
         let _ = make_dirs(dir_of(at)) catch { fail "${dir_of(at)} could not be made" }
         let _ = write_text(at, "${said}\n") catch { fail "${at} could not be written" }

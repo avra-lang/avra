@@ -1,14 +1,14 @@
 //! THIS TREE, THERE TOO: each file by its content, so what goes up is what differs and what went here goes there. The
 //! runner calls the tree by the name its last change gave it, and one it calls the same needs no list to be read. What stands there
 //! is one moment of the tree here: a file written since it was listed is listed and sent again, so no run goes over a mix.
-use @std.io.{is_file, make_dirs, open_beneath}
+use @std.io.{is_file, make_dirs, open_beneath, real_path}
 use @std.meta.{source}
 use @std.path.{joined_path}
 use @std.process.{Command, inherited}
 use @std.text.{from_codepoint}
 use @std.time.{now_ns, wall_secs}
-use commands.children.{bounded_many, bounded_pipeline_run}
-use commands.steps.{portable_tar, printed, run_of, stage_cause, tenths}
+use commands.children.{bounded_pipeline_run}
+use commands.steps.{portable_tar, printed, printed_each, run_of, stage_cause, tenths}
 use remote.in_turn.{in_turn}
 use remote.lane.{RemoteLane}
 use remote.pool.{RemoteSeat, RemoteSeeker}
@@ -16,6 +16,7 @@ use remote.seekers.{NOTHING_LEFT, while_left}
 use remote.runner.{RemoteSent, Runner, kept}
 use remote.unsent.{SEED}
 use remote.wire.{RemoteTreeId}
+use runs.commit.{WispTree}
 
 /// A file as it stands: the hash of its content, with `EXECUTED` where it may be run, a space, its path.
 export type RemoteFile = string
@@ -84,6 +85,57 @@ export fn heavy_refusal(loose: List<RemoteLoose>) -> string {
 once fn weighed() -> Cell<Map<string, string>> { Cell.new({}) }
 once fn weighing() -> Cell<bool> { Cell.new(false) }
 
+/// A tree's files as they were listed last, by its root: each stands as it did at the moment `from` of this process or later, which
+/// was in the wall's second `at`.
+export type TreeListed = { from: int, at: int, files: List<RemoteFile> }
+
+/// The moments of this process so far, each asking for a listing and each beginning of one.
+once fn moments() -> Cell<int> { Cell.new(0) }
+
+fn moment() -> int {
+    moments().set(moments().get() + 1)
+    moments().get()
+}
+
+once fn listed() -> Cell<Map<string, TreeListed>> { Cell.new({}) }
+once fn listing() -> Cell<bool> { Cell.new(false) }
+
+/// The commit's tree each root here stands on for as long as this process runs.
+once fn standing_on() -> Cell<Map<string, WispTree>> { Cell.new({}) }
+
+/// The tree at `root` taken to stand on the commit's `tree` until this process ends, so it is listed once for all that ask: whatever is
+/// written there meanwhile is found as it is sent, or by the commit asked for again once all is told.
+export fn stands_on(root: string, tree: WispTree) { standing_on().put(named_root(root), tree) }
+
+/// That tree of the one at `root`; none where it may move.
+export fn stood_on(root: string) -> WispTree? { standing_on().get().get(named_root(root)) }
+
+/// The one name of the folder at `root`.
+fn named_root(root: string) -> string { real_path(root) ?? root }
+
+/// The files of the tree at `root` as they stand once this is asked, by `lists`: what was begun since then for another is taken, so any
+/// number that ask at once wait for two listings at the most. Of one that stands on its commit the first is taken, unless it is asked `anew`.
+export fn listed_since(
+    root: string,
+    lists: fn() -> Result<List<RemoteFile>, string>,
+    anew: bool = false,
+) -> Result<TreeListed, string> {
+    let asked = moment()
+    let of = named_root(root)
+    in_turn(
+        listing(),
+        () -> {
+            let last = listed().get().get(of)
+            if last != null && (last!.from > asked || !anew && stood_on(of) != null) { return .Ok(last!) }
+            let from = moment()
+            let at = wall_secs()
+            let now = TreeListed { from: from, at: at, files: lists()? }
+            listed().put(of, now)
+            .Ok(now)
+        },
+    )
+}
+
 /// What leads from `there` to `here`.
 export fn change_between(there: List<RemoteFile>, here: List<RemoteFile>) -> RemoteChange {
     let stood = marked([f.of for f in there])
@@ -143,6 +195,8 @@ impl RemoteTree {
 
     /// Why this tree is sent to nobody, empty where it is light: weighed once a process, whoever asks beside it waiting for that.
     fn heavy() -> Result<string, string> {
+        // a commit's tree holds nothing git does not track
+        if stood_on(self.lane.root) != null { return .Ok("") }
         in_turn(
             weighing(),
             () -> {
@@ -168,25 +222,22 @@ impl RemoteTree {
     }
 
     /// Every file git tracks or would, as it stands, but for what runs left.
-    fn files() -> Result<List<RemoteFile>, string> {
+    fn files() -> Result<List<RemoteFile>, string> { .Ok((listed_since(self.lane.root, () -> self.lists())?).files) }
+
+    /// Those, listed now.
+    fn lists() -> Result<List<RemoteFile>, string> {
         let asked = [
             self.git(["ls-files", "-s", "-z"])?,
             self.git(["ls-files", "-m", "-z"])?,
             self.git(["ls-files", "-o", "--exclude-standard", "-z"])?,
         ]
-        let said = match bounded_many(asked, asked.length) {
-            .Ok(os) -> os,
-            .Err(e) -> { fail e.describe().message },
-        }
-        if said.any(!(it.exit is .Clean)) { fail "git does not list ${self.lane.root}: ${said[0].out.stderr}" }
+        let said = printed_each(asked) catch why -> { fail "git does not list ${self.lane.root}: ${why}" }
         let moved = said[1]
-            .out
-            .stdout
             .split(NUL())
             .filter(sent_at_all)
-            .concat(said[2].out.stdout.split(NUL()).filter(untracked_sent))
+            .concat(said[2].split(NUL()).filter(untracked_sent))
         let apart = marked(moved)
-        let tracked = [t! for t in said[0].out.stdout.split(NUL()).map(tracked_file) if t != null]
+        let tracked = [t! for t in said[0].split(NUL()).map(tracked_file) if t != null]
         let still = [f for f in tracked if !apart.has(f.path()) && sent_at_all(f.path())]
         let all = still.concat(
             self.hashed([p for p in moved if is_file(joined_path(self.lane.root, p))])?,
@@ -199,9 +250,9 @@ impl RemoteTree {
     }
 
     /// Those files, and when they began to be listed.
-    fn look() -> Result<RemoteLook, string> {
-        let at = wall_secs()
-        .Ok(RemoteLook { files: self.files()?, at: at })
+    fn look(anew: bool = false) -> Result<RemoteLook, string> {
+        let now = listed_since(self.lane.root, () -> self.lists(), anew)?
+        .Ok(RemoteLook { files: now.files, at: now.at })
     }
 
     /// The paths of `files` that are gone or were written, whatever they hold, in the second `at` or later.
@@ -231,7 +282,7 @@ impl RemoteTree {
             went = went + change.came.length
             written = self.written_since(look.at, change.came)?
             if written.is_empty() { return .Ok(went) }
-            look = self.look()?
+            look = self.look(anew: true)?
         }
         fail "${written.take(WRITTEN_NAMED).join(", ")} was written each of the ${LOOKS_MOST} times it was sent, so no run would be over the tree as it stands here: ask again once it is left alone, or move it out of the tree"
     }

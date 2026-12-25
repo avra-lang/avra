@@ -2,12 +2,13 @@
 //! nobody has checked out is asked by this program again, from a worktree that goes with it.
 use @std.io.{env}
 use @std.path.{joined_path}
-use @std.process.{Exit, Streams, Tool, cmd, inherited, this_program, tool_at}
+use @std.process.{Command, Exit, Streams, Tool, cmd, inherited, this_program, tool_at}
 use @std.time.{now_ns}
 use commands.children.{bounded}
 use commands.land_folder.{checkout_at, folder_gone}
 use remote.asked.{lane_ended}
 use remote.lane.{RemoteLane}
+use remote.told_to_end.{EndEar}
 use runs.commit.{WispCommit}
 use runs.store.{machine_store_dir}
 
@@ -71,13 +72,28 @@ fn placed(tree: string, place: string, at: WispCommit, by: Tool, words: List<str
 export fn ended_there(place: string, by: Tool, words: List<string>) -> Result<Exit, string> {
     let lane = RemoteLane.at(place)?
     let child = cmd(by, words) with { cwd: place, env: inherited().with_var("PWD", place), streams: Streams.Inherited }
-    let ended = match bounded(child) {
-        .Ok(o) -> .Ok(o.exit),
-        .Err(e) -> .Err(e.describe().message),
-    }
+    let ear = EndEar {}
+    let working = spawn child_ended(child)
+    let listening = spawn stopped_there(working, lane, ear)
+    let ended = working.await catch _c -> .Err("stopped")
+    if ear.is_over() { listening.await catch _c -> {} }
+    listening.cancel()
     if !(ended is .Ok(.Clean)) { println("    ${runs_ended(lane)}") }
     lane.forgotten()
     ended
+}
+
+fn child_ended(child: Command) -> Result<Exit, string> {
+    match bounded(child) { .Ok(o) -> .Ok(o.exit), .Err(e) -> .Err(e.describe().message) }
+}
+
+/// The child of `working` ended once `ear` hears, and what `lane` runs on the runners with it: a child is told nothing of its parent's end.
+fn stopped_there(working: Task<Result<Exit, string>>, lane: RemoteLane, ear: EndEar) {
+    if ear.told() == null { return }
+    defer ear.leaves()
+    working.cancel()
+    println("    ${runs_ended(lane)}")
+    ear.is_stopped()
 }
 
 /// How a command of a landing ended, as a sentence's tail; empty where it held. One that crashed said nothing itself.

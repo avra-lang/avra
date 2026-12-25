@@ -275,13 +275,13 @@ impl LandProof {
 }
 
 /// What the proof `held` is to a landing over the same sources, whose runners build by the LLVM `now`: `claims` asks the runner that
-/// made it, and `answers` the pool where that is gone. Where nothing is kept of it here, or not the LLVM it was made by, it is the one the pool
+/// made it, nothing where that says nothing, and `answers` the pool. Where nothing is kept of it here, or not the LLVM it was made by, it is the one the pool
 /// names by `pooled`.
 export fn proof_before(
     held: LandStore?,
     now: string,
     pooled: fn() -> Result<LandStore?, string>,
-    claims: fn(LandStore) -> bool,
+    claims: fn(LandStore) -> bool?,
     answers: fn(LandStore) -> bool,
 ) -> LandProof {
     mut unheard = ""
@@ -294,13 +294,33 @@ export fn proof_before(
         }
     }
     let made? = told else { return .None(unheard) }
-    when {
-        made.llvm.is_empty() || made.llvm != now -> .Older(made, now)
-        claims(made) -> .Kept(made)
-        answers(made) -> .Pooled(made)
-        _ -> .Lost(made)
+    if made.llvm.is_empty() || made.llvm != now { return .Older(made, now) }
+    let at_once = claims(made)
+    if at_once ?? false { return .Kept(made) }
+    // a runner that said nothing may be gone or slow, so the pool is asked beside it, and whichever has it first is taken
+    let heard = Cell.new(false)
+    let pool = spawn answers_heard(() -> answers(made), heard)
+    mut silent = at_once == null
+    for _n in 1..CLAIM_TRIES {
+        if !silent || heard.get() { break }
+        let kept = claims(made)
+        if kept ?? false {
+            pool.cancel()
+            return .Kept(made)
+        }
+        silent = kept == null
     }
+    if pool.await catch _c -> false { .Pooled(made) } else { .Lost(made) }
 }
+
+/// What `asks` answers, `heard` once it does.
+fn answers_heard(asks: fn() -> bool, heard: Cell<bool>) -> bool {
+    defer heard.set(true)
+    asks()
+}
+
+/// How many times the runner of a proof is asked, all but the first beside the pool.
+const CLAIM_TRIES = 3
 
 /// That of the compiler `key` as `kept` and the pool say it, to the landing at `tip`. What the pool told of it is written down here, for whoever
 /// puts that landing's compiler.
@@ -334,25 +354,17 @@ fn named_proof(key: string) -> Result<LandStore?, string> {
 }
 
 /// Whether what was proven as `held` still stands on the runner that keeps it, where it is claimed as `tip`'s, or only looked for
-/// where nothing is to land. The runner is asked itself and gives no place for it, so a landing never waits for whoever holds it.
-export fn claimed(held: LandStore, tip: WispCommit, dry: bool) -> bool {
+/// where nothing is to land; nothing where that says nothing. The runner is asked itself and gives no place for it, so a landing never waits
+/// for whoever holds it.
+export fn claimed(held: LandStore, tip: WispCommit, dry: bool) -> bool? {
     if held.on.of.is_empty() { return false }
     let runner = Runner.named(held.on) catch _why -> { return false }
     let kept = put_name(held.tip.of)
-    claimed_of(() -> runner.store_told(kept), () -> dry || runner.claims(kept, tip))
+    claimed_of(runner.store_told(kept), () -> dry || runner.claims(kept, tip))
 }
 
-/// That by what the runner says: whether it `keeps` the compiler, asked again where it says nothing, and whether it `claims` it.
-export fn claimed_of(keeps: fn() -> bool?, claims: fn() -> bool) -> bool {
-    for _n in 0..CLAIM_TRIES {
-        let kept = keeps()
-        if kept != null && (!kept! || claims()) { return kept! }
-    }
-    false
-}
-
-/// How many times the runner of a proof is asked before the pool is.
-const CLAIM_TRIES = 3
+/// That by what the runner says: whether it `keeps` the compiler, and whether it `claims` it. One that keeps it and claims nothing said nothing.
+export fn claimed_of(keeps: bool?, claims: fn() -> bool) -> bool? { if keeps ?? false { if claims() { true } else { null } } else { keeps } }
 
 /// The compiler of the files `files` told as `tip`'s before the trunk of the main checkout `main` moves there, so whoever begins right after finds
 /// it: what the landing says of that.

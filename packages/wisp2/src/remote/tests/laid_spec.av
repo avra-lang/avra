@@ -4,10 +4,11 @@ use @std.io.{env, make_dirs, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
 use @std.test.{must, same, write_file}
-use @std.time.{now_ns}
+use @std.time.{ms, now_ns, sleep}
 use remote.lane.{RemoteLane}
-use remote.tree.{LOOKS_MOST, RemoteFile, RemoteTree, moved_told}
+use remote.tree.{LOOKS_MOST, RemoteFile, RemoteTree, listed_since, moved_told, stands_on, stood_on}
 use remote.wire.{RemotePlace}
+use runs.commit.{WispTree}
 
 /// What the shell printed for `line`, run in the directory `at`.
 fn said_in(at: string, line: string) -> string {
@@ -165,6 +166,32 @@ spec "a tree whose files name what is found of it" {
         let why = tree_written(tree with { stays: () -> was }, "${at}/mine/a")
         let _ = removed_tree(at)
         same(why.substring(0, 39), "1 file(s) here changed since this began")
+    }
+}
+
+spec "a tree listed for many at once" {
+    let begun: Cell<int> = Cell.new(0)
+    let lists = () -> {
+        begun.set(begun.get() + 1)
+        let of = RemoteFile("h${begun.get()} a")
+        sleep(ms(20))
+        .Ok([of])
+    }
+    let asked = [spawn listed_since("many", lists) for _n in 0..5]
+    for a in asked { let _ = a.await }
+    let once = begun.get()
+    let asks = (anew: bool) -> {
+        let now? = listed_since("many", lists, anew) catch null else { return "none" }
+        now.files.map(it.of).join(",")
+    }
+    let later = asks(false)
+    then "is listed once more for all who asked meanwhile, and anew for one who asks after" {
+        same("${once} ${later}", "2 h3 a")
+    }
+    stands_on("many", WispTree("t"))
+    let held = [asks(false), asks(false), asks(true), asks(false)].join("; ")
+    then "is listed no more once it stands on a commit, but where it is asked anew" {
+        same("${stood_on("many")?.of ?? "none"}: ${held}", "t: h3 a; h3 a; h4 a; h4 a")
     }
 }
 

@@ -46,8 +46,9 @@ export fn growth_between(
     let from = (asked(at, ["merge-base", base, tip])?).trim()
     let moves = moves_in(asked(at, ["diff", "-M", "--name-status", from, tip])?)
     let kept = held([p for m in moves for p in m].distinct())?
-    let had = lines_at(at, from)?
-    let has = lines_at(at, tip)?
+    let had = lines_at(at, from, kept)?
+    let has = lines_at(at, tip, kept)?
+    let stands = (asked(at, ["ls-tree", "-r", "--name-only", tip])?).split("\n")
     let files = [MovedFile {
         path: m[1],
         was: m[0],
@@ -55,7 +56,7 @@ export fn growth_between(
         has: if kept.contains(m[1]) { has.get(m[1]) ?? 0 } else { 0 },
     } for m in moves]
     let causes = stage_causes(asked(at, ["log", "--format=%B", "${from}..${tip}"])?)?
-    .Ok(large_grown(files).concat(stages_grown(files, featured(has.keys()), causes)))
+    .Ok(large_grown(files).concat(stages_grown(files, featured(stands), causes)))
 }
 
 /// The moves `git diff --name-status` tells in `said`, each the path a file had and the one it has.
@@ -108,10 +109,17 @@ fn held_of(root: string, paths: List<string>) -> Result<List<string>, string> {
     .Ok(said.split("\n").filter(!it.is_empty()))
 }
 
-/// How many lines each file holds at `commit`.
-fn lines_at(at: string, commit: string) -> Result<Map<string, int>, string> {
+/// How many of `paths` git is asked of by name; of more, it is asked of the whole tree.
+const PATHS_NAMED = 1000
+
+/// How many lines each of `paths` holds at `commit`; one that is empty or does not stand there is left out.
+fn lines_at(at: string, commit: string, paths: List<string>) -> Result<Map<string, int>, string> {
     mut held: Map<string, int> = {}
-    for line in (asked(at, ["grep", "-I", "-c", "", commit])?).split("\n") {
+    if paths.is_empty() { return .Ok(held) }
+    let named = if paths.length > PATHS_NAMED { [] } else { ["--"].concat(paths) }
+    // git ends with 1 where no line is found
+    let counts = "git --literal-pathspecs -C \"$0\" grep -I -c '' \"$@\" || [ $? = 1 ]"
+    for line in (printed(run_of("sh", ["-c", counts, at, commit].concat(named))?)?).split("\n") {
         let words = line.split(":")
         if words.length > 2 { held.set(words.drop(1).take(words.length - 2).join(":"), parse_int(words.last()!) ?? 0) }
     }

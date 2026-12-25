@@ -9,7 +9,7 @@ use @std.io.{exists, write_text}
 use @std.path.{joined_path}
 use @std.process.{tool}
 use @std.text.{pad_right}
-use commands.land_kept.{TABLE_ROWS, LandRows}
+use commands.land_kept.{APP_ROWS, TABLE_ROWS, LandRows}
 use commands.steps.{step, told, tree_root}
 use measure.fit.{fitted}
 use measure.kept.{MeasureBook, MeasureReason}
@@ -30,6 +30,7 @@ use runs.landing.{
     proven,
     waits,
 }
+use runs.landing_app.{APP_EDITS, APP_LIMIT}
 use runs.way.{WispKind, WispWay, WispRun, compiler, standing_compiler}
 use runs.edit.{WispEdit}
 use runs.workload.{WRITTEN, WispPath, WispProgram, WispWorkload}
@@ -65,6 +66,7 @@ const MEASURES: List<MeasureRow> = table<MeasureRow> {
     .Compiler        | FIRST           | .Cold         | .AtMost(45000)
     .Compiler        | BODY            | .Outside      | .AtMost(500)
     .Compiler        | LANDING_EDITS   | .Landing      | LANDING_LIMIT
+    .Compiler        | APP_EDITS       | .UsersApp     | APP_LIMIT
     .Scaled(100, 4)  | SCALED_EDITS    | .Scaling      | .AtMost(115)
     .Written         | WARM            | .Redundancy   | .Shown
     .Compiler        | COLD_AND_BODY   | .Redundancy   | .Shown
@@ -104,7 +106,7 @@ export command measure {
     run: MeasureCmd {}
 }
 
-export option because { description: "with accept: why a kept number may rise, or is what it is; with landing: the branch's `Cost: <row> | <the most it may reach> | <why>` lines, each accepting that row past its limit" }
+export option because { description: "with accept: why a kept number may rise, or is what it is; with landing or users-app: the branch's `Cost: <row> | <the most it may reach> | <why>` lines, each accepting that row past its limit" }
 
 export arg words {
     description: "measures and programs, by name; all where none is. `accept` before them keeps the numbers"
@@ -286,6 +288,7 @@ impl MeasureRan {
         match self.row.of {
             .FixFirst -> "  · fix first, by waste and by time\n${fix_first(self.built)}",
             .Landing -> "${self.verdict()}\n${self.table}\n${fix_first(self.built)}",
+            .UsersApp -> "${self.verdict()}\n${self.table}",
             rest -> self.verdict(),
         }
     }
@@ -367,7 +370,7 @@ fn ran(
     because: MeasureReason,
 ) -> Result<List<MeasureRan>, string> {
     if rows.is_empty() { fail "${asked.measures.map(it.word()).join(", ")}: not measured of ${asked.programs.join(", ")}" }
-    let built = rows.filter(it.of != .Landing)
+    let built = rows.filter(!it.of.is_laid())
     .Ok(
         [row.ran(runs, book)? for over in built.map(it.programs).distinct() for mine in [built.filter(it.programs == over)] for runs in [
             step(
@@ -376,26 +379,29 @@ fn ran(
                     .runs(over, edits_of(mine), asked.programs),
             )?,
         ] for row in mine]
-            .concat([landing_ran(row, by, because)? for row in rows if row.of == .Landing]),
+            .concat([landing_ran(row, by, because)? for row in rows if row.of.is_laid()]),
     )
 }
 
 /// The landing row run: the compiler built by the before and the after, each over its own tree and store, each edit of the table,
-/// the after's time held to the before's.
+/// the after's time held to the before's; or the row of a user's app, built by the two alone.
 fn landing_ran(row: MeasureRow, by: WispWay, because: MeasureReason) -> Result<MeasureRan, string> {
     let before? = by.before else { fail "landing sets two compilers beside each other: name the commit before the change, --before <commit>" }
     let landing = (landing_planned(by.tree, before, by.proven, by.left, by.waits)?) with { because: because }
-    let made = step("the compiler, by the before and the after", () -> landing.landed())?
+    let made = step(
+        "the compiler, by the before and the after",
+        () -> if row.of == .UsersApp { landing.apps_landed() } else { landing.landed() },
+    )?
     let built = made.built
     let afters = built.filter(it.side == .After)
     let ran = MeasureRan {
         row: row,
         readings: made.rows,
         built: afters.map(RankedBuild { edit: it.edit, done: it.done }),
-        table: if made.is_one() { made.told() } else { "${made.told()}\n${landing_table(built)}" },
+        table: if made.is_one() || row.of == .UsersApp { made.told() } else { "${made.told()}\n${landing_table(built)}" },
     }
-    let log = landing.kept(by.tree, made.after, ran.told())?
-    let rows = joined_path(by.tree, TABLE_ROWS)
+    let log = landing.kept(by.tree, made.after, ran.told(), row.of)?
+    let rows = joined_path(by.tree, if row.of == .UsersApp { APP_ROWS } else { TABLE_ROWS })
     let _ = write_text(rows, LandRows { rows: made.rows.map(it.gated()) }.json_text()) catch { fail "${rows} could not be written" }
     .Ok(ran with { log: log })
 }
@@ -431,7 +437,7 @@ export fn costs_judged(compiler: WispPath) -> Result<string, string> { judged(Me
 
 /// The copies of a landing's table let go of where `asked` made one: one that stays is said, and refuses nothing.
 fn copies_let_go(asked: MeasureAsked, tree: WispPath) {
-    if !asked.rows().any(it.of == .Landing) { return }
+    if !asked.rows().any(it.of.is_laid()) { return }
     let left = landing_let_go(tree)
     if !left.is_empty() { println("  ${left}: the next table clears it before it begins") }
 }

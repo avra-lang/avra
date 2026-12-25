@@ -15,7 +15,7 @@
 //!     wisp2 affected [<base>]          the suites owed, in the order they start
 //!     wisp2 affected [<base>] --run    each run and judged
 use @std.cli.{CliResult, Runnable, arg, command, flag}
-use @std.io.{exists, is_dir, list_dir, make_dirs, text_at, write_text}
+use @std.io.{exists, make_dirs, text_at, write_text}
 use @std.path.{file_name, joined_path, normalized}
 use @std.process.{Command, Outcome, Streams, parallel}
 use @std.process.at_once.{processes_at_once}
@@ -28,8 +28,8 @@ use remote.compiler_key.{names_in}
 use remote.known.{main_checkout}
 use remote.lane.{RemoteLane}
 use remote.read_past.{is_past, past_told}
-use remote.spec_key.{PAST, VERDICTS, found_by, is_found, places_of}
-use remote.tree.{RemoteTree}
+use remote.spec_key.{PAST, VERDICTS, found_by, is_found, named_by, places_of}
+use remote.tree.{RemoteFile, RemoteTree}
 use runs.way.{STANDING, standing_compiler}
 
 type AffectedCmd = {}
@@ -72,16 +72,10 @@ const BASELINE = "tools/affected.baseline"
 const LOGS = "build/affected"
 
 /// A package of the tree: its directory under `packages/`, the packages its library reaches, the packages any of its
-/// files reach, whether it carries a suite — a file of specs, or a program beside its `.expected` — how large its
-/// library's own files are, in octets, the places of the tree a run of it finds, by which its kept verdicts are keyed, and the folders its files told they read past
+/// files reach, whether it carries a suite — a file of specs, or a program beside its `.expected` — how many
+/// sources its library has, the places of the tree a run of it finds, by which its kept verdicts are keyed, and the folders its files told they read past
 /// those.
-type Package = { dir: string, library: List<string>, reaches: List<string>, suite: bool, octets: int, found: List<string>, past: List<string> = [] }
-
-/// The word a `use @std.<word>` names a package by.
-type Worded = { word: string, dir: string }
-
-/// The packages one file reaches, whether it is a test's, and how large it is.
-type FileReach = { test: bool, reaches: List<string>, octets: int }
+type Package = { dir: string, library: List<string>, reaches: List<string>, suite: bool, sources: int, found: List<string>, past: List<string> = [] }
 
 /// What a change owes: the suites, in the order they start; whether the new compiler changed; the old compiler's
 /// packages left out; how many files and packages were read; and the suites each is `alike`.
@@ -153,10 +147,10 @@ export fn owed_since(base: string) -> Result<Owed, string> { derived(base) }
 /// What the change since `base` owes, read from the tree.
 fn derived(base: string) -> Result<Owed, string> {
     let since = if base.is_empty() { trunk_base()? } else { base }
-    let tree = tree_packages()?
+    let files = RemoteTree { lane: RemoteLane.here()? }.files()?
+    let tree = tree_packages(files)?
     if tree.is_empty() { fail "read no package under ${PACKAGES}/ — run it from the tree's root" }
-    let standing = (printed(run_of("git", ["ls-files"])?)?).split("\n")
-    .Ok(owed(tree, changed_since(since)?, standing))
+    .Ok(owed(tree, changed_since(since)?, files.map(it.path())))
 }
 
 /// What a change to `files` owes, over the packages `tree`: each suite whose kept verdicts it lets go of, since a run of it finds one
@@ -185,18 +179,18 @@ fn owed(tree: List<Package>, files: List<string>, standing: List<string> = []) -
 /// file works out is most of what the other's would.
 fn alike(suites: List<Package>, tree: List<Package>) -> Map<string, List<string>> {
     let built = [made_of([p.dir].concat(p.reaches), tree) for p in suites]
-    let octets = (dirs: List<string>) -> tree
+    let sources = (dirs: List<string>) -> tree
         .filter((p) -> dirs.contains(p.dir))
-        .map(it.octets)
+        .map(it.sources)
         .sum() ?? 0
-    let sizes = built.map((dirs) -> octets(dirs))
+    let sizes = built.map((dirs) -> sources(dirs))
     mut out: Map<string, List<string>> = {}
     for i, p in suites {
         out
             .set(
                 p.dir,
                 [q.dir for k, q in suites if k != i &&
-                    2 * octets(built[i].filter((d) -> built[k].contains(d))) > [sizes[i], sizes[k]].max()!],
+                    2 * sources(built[i].filter((d) -> built[k].contains(d))) > [sizes[i], sizes[k]].max()!],
             )
     }
     out
@@ -238,17 +232,31 @@ impl Package {
     fn reads(path: string, standing: List<string>) -> bool { is_found(path, self.found) || is_past(path, self.past, standing) }
 }
 
-/// Every package of the tree, in byte order.
-fn tree_packages() -> Result<List<Package>, string> {
+/// Every package of the tree of `files`, in byte order.
+fn tree_packages(files: List<RemoteFile>) -> Result<List<Package>, string> {
     let lane = RemoteLane.here()?
-    let files = RemoteTree { lane: lane }.files()?
-    let places = places_of(files)
-    let named = names_in(lane.root, files)?
     let main = main_checkout(lane.root)?
-    let dirs = in_order([d for d in list_dir(PACKAGES) catch [] if exists(manifest_path(d))])
-    let words = [Worded { word: w!, dir: d } for d in dirs for w in [std_word(d)] if w != null]
-    let found = (d: string) -> found_by(joined_path(PACKAGES, d), places, named)
-    .Ok([package_of(d, words, found(d)) with { past: past_of(main, d) } for d in dirs])
+    let places = places_of(files)
+    let names = named_by(names_in(lane.root, files)?)
+    let held = held_by(files)
+    let dirs = in_order([d for d in held.keys() if exists(manifest_path(d))])
+    .Ok(
+        [package_of(d, held.get(d)?.get() ?? [], [n for n in dirs if n != d], names) with { found: found_by(joined_path(PACKAGES, d), places, names), past: past_of(main, d) } for d in dirs],
+    )
+}
+
+/// The files of each package of the tree of `files`, by their paths within it.
+fn held_by(files: List<RemoteFile>) -> Map<string, Cell<List<string>>> {
+    mut held: Map<string, Cell<List<string>>> = {}
+    for f in files {
+        let inner? = f.path().strip_prefix("${PACKAGES}/") else { continue }
+        let at = inner.index_of("/")
+        if at < 0 { continue }
+        let dir = inner.substring(0, at)
+        if !held.has(dir) { held.set(dir, Cell.new([])) }
+        held.get(dir)?.push(inner.substring(at + 1, inner.length))
+    }
+    held
 }
 
 /// The folders the files of the package at `dir` told they read past its key, as the main checkout at `main` keeps them.
@@ -259,53 +267,29 @@ fn past_of(main: string, dir: string) -> List<string> {
         .distinct()
 }
 
-/// The package at `dir`, whose runs find `found`, its files read.
-fn package_of(dir: string, words: List<Worded>, found: List<string>) -> Package {
-    let files = files_under(joined_path(joined_path(PACKAGES, dir), "src"))
+/// The package at `dir` that holds `files` and names what `names` says, beside the packages `others`.
+fn package_of(
+    dir: string,
+    files: List<string>,
+    others: List<string>,
+    names: Map<string, List<string>>,
+) -> Package {
     let rows = dependency_rows(dir)
-    let read = [file_reach(f, dir, words) for f in files if f.ends_with(".av")]
+    let named = (verb: string) -> (names.get("${dir} ${verb}") ?? []).filter((n) -> others.contains(n))
+    let library = rows.concat(named("uses")).distinct()
     Package {
         dir: dir,
-        library: rows.concat([d for r in read if !r.test for d in r.reaches]).distinct(),
-        reaches: rows.concat([d for r in read for d in r.reaches]).distinct(),
-        suite: files.any(it.ends_with("_spec.av") || it.ends_with(".expected")),
-        octets: read.filter(!it.test).map(it.octets).sum() ?? 0,
-        found: found,
+        library: library,
+        reaches: library.concat(named("tests")).distinct(),
+        suite: files.any((f) -> f.starts_with("src/") && (f.ends_with("_spec.av") || f.ends_with(".expected"))),
+        sources: files.filter((f) -> f.starts_with("src/") && f.ends_with(".av") && !f.contains("/tests/")).length,
+        found: [],
     }
-}
-
-/// The file at `path` of the package at `dir`, by the packages other than that it imports by their `@std` word.
-fn file_reach(path: string, dir: string, words: List<Worded>) -> FileReach {
-    let text = text_at(path) ?? ""
-    FileReach {
-        test: path.contains("/tests/"),
-        reaches: [n.dir for line in text.split("\n") for w in [std_use(line)] if w != null for n in words if n.word == w! && n.dir != dir],
-        octets: text.length,
-    }
-}
-
-/// The word a `use @std.<word>…` line imports, however it is spaced; none for any other line.
-fn std_use(line: string) -> string? {
-    let words = line.trim().split(" ").filter(!it.is_empty())
-    let at = if words.first() == "export" { 1 } else { 0 }
-    if words.get(at) != "use" { return null }
-    let rest? = words.get(at + 1)?.strip_prefix("@std.") else { return null }
-    let word = rest
-        .substring(0, [rest.index_of("."), rest.index_of("{"), rest.length].filter(it >= 0).min() ?? 0)
-    if word.is_empty() { null } else { word }
 }
 
 /// The packages a manifest's `[dependencies]` rows name by their `path`, as directories under `packages/`.
 fn dependency_rows(dir: string) -> List<string> {
     [file_name(normalized(joined_path(joined_path(PACKAGES, dir), p!))) for e in manifest(dir)?.entries_of("dependencies") ?? [] for v in [toml_field(e.value, "path")] if v != null for p in [toml_text(v!)] if p != null]
-}
-
-/// The word a `use @std.<word>` names the package at `dir` by; none for a package outside `@std`.
-fn std_word(dir: string) -> string? {
-    let named? = manifest(dir)?.get("package", "name") else { return null }
-    let name? = toml_text(named) else { return null }
-    if !name.starts_with("@std/") { return null }
-    name.substring(5, name.length)
 }
 
 /// The manifest of the package at `dir`; none where it has none.
@@ -315,13 +299,6 @@ fn manifest(dir: string) -> TomlDoc? {
 }
 
 fn manifest_path(dir: string) -> string { joined_path(joined_path(PACKAGES, dir), "avra.toml") }
-
-/// The files under `dir`, hidden names skipped.
-fn files_under(dir: string) -> List<string> {
-    [f for n in list_dir(dir) catch [] if !n.starts_with(".") for f in files_at(joined_path(dir, n))]
-}
-
-fn files_at(path: string) -> List<string> { if is_dir(path) { files_under(path) } else { [path] } }
 
 /// The files the working tree changed since `base`: committed, uncommitted and new.
 fn changed_since(base: string) -> Result<List<string>, string> {

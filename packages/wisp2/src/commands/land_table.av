@@ -4,8 +4,24 @@ use @std.path.{dir_of}
 use @std.process.{this_program}
 use @std.time.{secs, sleep}
 use commands.land_apart.{apart_named, ran_at}
-use commands.land_debt.{LandLast, causes_between, last_judged, table_base, last_landing}
-use commands.land_kept.{LandKept, LandStore, land_kept, table_by, table_cleared, table_wanted}
+use commands.land_debt.{
+    LandLast,
+    causes_between,
+    ceilings_standing,
+    last_judged,
+    table_base,
+    last_landing,
+}
+use commands.land_kept.{
+    APP_ROWS,
+    LandKept,
+    LandRows,
+    LandStore,
+    land_kept,
+    table_by,
+    table_cleared,
+    table_wanted,
+}
 use commands.land_proof.{clocked}
 use commands.land_put.{
     PROOF_ENDS_MS,
@@ -17,6 +33,7 @@ use commands.land_put.{
     put_told,
 }
 use commands.steps.{git_told, tree_root}
+use measure.reading.{MeasureOf}
 use remote.asked.{RemoteAsked}
 use remote.github.{RemoteName, RemoteStanding}
 use remote.known.{main_checkout}
@@ -28,6 +45,7 @@ use remote.room.{RemoteRoom, RemoteStore}
 use remote.runner.{Runner}
 use remote.trunk.{TRUNK, tree_store}
 use remote.wait.{detach}
+use runs.ceiling.{CEILINGS_SAID}
 use runs.commit.{WispCommit}
 use runs.cost.{WispRow}
 use runs.peak.{BUILD_CEILING}
@@ -222,13 +240,24 @@ fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -
     let tip = kept.proven()?.of ?? ""
     let left = if tip.is_empty() { proof_standing(kept) } else { null }
     if ahead && tip.is_empty() && left == null { fail "the runner that proved this tree keeps nothing of it, so its table is made once it has landed" }
-    let line = if left == null { table_line(base, cause, tip) } else { left_line(left!.tip.of, table_line(base, cause, left!.tip.of, true)) }
+    let line = if left == null { table_line(base, cause, tip) } else { left_line(left!.tip.of, both_line(base, cause, left!.tip.of)) }
     println(
         "    the landing table: the before and the after compilers side by side on one runner${if tip.is_empty() && left == null { "" } else { ", each over what it answered as it was proven" }}${if left == null { "" } else { ", on ${left!.on.of}, which proved this tree's" }}",
     )
     table_cleared(".")?
-    let why = table_ran(kept, table_asked(line, base, left?.on))
+    // what a proof left stands on its runner alone, so there the rows of the app come last, on that one
+    let beside = if left == null { [table_asked(app_line(base, cause, tip), base, null)] } else { [] }
+    let why = table_ran(kept, table_asked("${ceilings_line(base)?}${line}", base, left?.on), beside)
     if why.is_empty() { .Ok(true) } else { .Err(why) }
+}
+
+/// What stands before a table's line for its run to know the ceilings the trunk accepted up to `base` since its books were written; ""
+/// where it accepted none.
+fn ceilings_line(base: string) -> Result<string, string> {
+    let standing = ceilings_standing(".", base)?
+    .Ok(
+        if standing.kept.is_empty() { "" } else { "export ${CEILINGS_SAID}=${shell_quoted(standing.json_text())}; " },
+    )
 }
 
 /// The run of the table's `line` beside `base`, on `on`, whose proof left there what it lays, or on any runner but those of `avoid`.
@@ -247,11 +276,22 @@ fn table_asked(line: string, base: string, on: RemoteName?, avoid: List<RemoteNa
     }
 }
 
-/// That run, and the rows it made kept: why it refuses, empty where it holds.
-fn table_ran(kept: LandKept, asked: RemoteAsked) -> string {
-    let status = asked.ran().of
+/// That run, and that of the app's rows `beside` it on a runner of its own, or after it where none was had meanwhile, the rows of both kept as one
+/// table's: why they refuse, empty where they hold.
+fn table_ran(kept: LandKept, asked: RemoteAsked, beside: List<RemoteAsked>) -> string {
+    let going = [spawn ran_refused("the rows of a user's app", b with { taken: asked.taken }) for b in beside]
+    let refused = ran_refused("the landing table", asked)
+    let first = [g.await catch _c -> "the rows of a user's app were cancelled" for g in going]
+    let missed = beside.filter((b) -> b.at.get() == null && !b.stopped.get())
+    let apps = if missed.is_empty() { first } else { missed.map((b) -> ran_refused("the rows of a user's app", b)) }
     kept.rows_from(".")
-    run_refused("the landing table", status, asked.error.get(), table_refusal(status))
+    [refused].concat(apps).filter(!it.is_empty()).join("\n")
+}
+
+/// The run `asked`: why it refuses, empty where it holds.
+fn ran_refused(name: string, asked: RemoteAsked) -> string {
+    let status = asked.ran().of
+    run_refused(name, status, asked.error.get(), table_refusal(status))
 }
 
 /// The parts of a table made beside the rest of its proof, each that can fail saying why, empty where it did as it is called. `lays` is the table's
@@ -294,13 +334,22 @@ fn table_beside(base: string, cause: string, kept: LandKept, tip: WispCommit, ad
     string,
 > {
     table_cleared(".")?
-    let asked = table_asked(table_line(base, cause, tip.of, waits: true), base, null, [added])
+    let asked = table_asked(
+        "${ceilings_line(base)?}${table_line(base, cause, tip.of, waits: true)}",
+        base,
+        null,
+        [added],
+    )
+    let beside = table_asked(app_line(base, cause, tip.of, waits: true), base, null, [added])
     println(
         "    the landing table: laid on one runner beside the rest of the proof, while ${added.of} sends what the first half added",
     )
     (TableBeside {
-        lays: () -> table_ran(kept, asked),
-        stops: () -> asked.stop(),
+        lays: () -> table_ran(kept, asked, [beside]),
+        stops: () -> {
+            asked.stop()
+            beside.stop()
+        },
         sends: () -> added_sent(kept, tip, added),
         holds: () -> proof_awaited(kept, tip),
         names: () -> added_named(kept, tip),
@@ -342,7 +391,27 @@ export fn table_line(
     tip: string,
     left: bool = false,
     waits: bool = false,
+) -> string { "${TOOLS_READY}; ${measured_line(.Landing, base, cause, tip, left, waits)}" }
+
+/// What makes the rows of a user's app that belong to that table, from the same words. A tree whose tool knows no such rows has none.
+export fn app_line(
+    base: string,
+    cause: string,
+    tip: string,
+    left: bool = false,
+    waits: bool = false,
 ) -> string {
+    let none = "mkdir -p ${dir_of(APP_ROWS)}; echo ${shell_quoted(LandRows { rows: [] }.json_text())} > ${APP_ROWS}"
+    "${TOOLS_READY}; if ./wisp2 measure --help | grep -q -e ${MeasureOf.UsersApp.word()}; then ${measured_line(.UsersApp, base, cause, tip, left, waits)}; else ${none}; fi"
+}
+
+/// Both on the runner whose proof left what they are made of, the app's last: it ends as the first of them that did not end well.
+export fn both_line(base: string, cause: string, tip: string) -> string { "{ ${table_line(base, cause, tip, true)}; e=\$?; ${app_line(base, cause, tip, true)}; f=\$?; [ \$e != 0 ] || e=\$f; (exit \$e); }" }
+
+/// The tools of the tree here built, and how long that took.
+const TOOLS_READY: string = "export ${BUILD_CEILING}; (${clocked("the tools of the tree here", "./wisp2 measure --help > /dev/null")})"
+
+fn measured_line(of: MeasureOf, base: string, cause: string, tip: string, left: bool, waits: bool) -> string {
     let more = when {
         left -> " --left \"\$t\""
         waits -> " --waits"
@@ -351,7 +420,7 @@ export fn table_line(
     let word = if more.is_empty() { "--proven" } else { more.trim().split(" ")[0] }
     let proven = if tip.is_empty() { "" } else { " \$(./wisp2 measure --help | grep -q -e ${word} && echo --proven ${tip}${more})" }
     let because = if cause.is_empty() { "" } else { " --because ${shell_quoted(cause)}" }
-    "export ${BUILD_CEILING}; (${clocked("the tools of the tree here", "./wisp2 measure --help > /dev/null")}); ./wisp2 measure landing --before ${base}${proven}${because}"
+    "./wisp2 measure ${of.word()} --before ${base}${proven}${because}"
 }
 
 /// Why a landing table that ended by `status` refuses: a row of it, or that there is none.

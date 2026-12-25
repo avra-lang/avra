@@ -52,41 +52,31 @@ compiler_sources_roots() { # <root> [entry package ...]
     ) | LC_ALL=C sort -u
 }
 
-# Whether a source of the set names <file>: by a literal that ends in it. All they name is read once.
-compiler_sources_named() { # <file name>; uses $_cs_roots and $_cs_tree
-    [ -n "${_cs_named:-}" ] || _cs_named=$(
-        for _cs_r in $_cs_roots; do
-            [ ! -d "$_cs_tree/$_cs_r" ] || find "$_cs_tree/$_cs_r" \( -name tests -o -name build -o -name kept \) -prune -o -type f \( -name '*.av' -o -name '*.[ch]' -o -name '*.toml' \) -exec grep -hoE '[^/" ]+"' {} +
-        done < /dev/null | grep -vE '[.](av|toml|c|h)"$' | LC_ALL=C sort -u
-        echo .
-    )
-    case "
-$_cs_named
-" in *"
-${1##* }\"
-"*) return 0 ;; esac
-    return 1
-}
-
-compiler_sources_file() { # <relative path>; uses $_cs_roots and $_cs_tree
-    _cs_p=$1
-    case $_cs_p in ./*) _cs_p=${_cs_p#./} ;; esac
-    case "/$_cs_p" in */tests/*|*/kept/*|*/build/*) return 1 ;; esac
-    for _cs_r in $_cs_roots; do
-        case $_cs_r in
-            Makefile) [ "$_cs_p" = Makefile ] && return 0 ;;
-            *) case $_cs_p in "$_cs_r"/*) compiler_sources_kind; return ;; esac ;;
-        esac
-    done
-    return 1
-}
-
-# Whether $_cs_p, under a root, is a source by its ending or named by one.
-compiler_sources_kind() {
-    case $_cs_p in
-        */Makefile|*.av|*.toml|*.c|*.h|*.cc|*.cpp|*.s) return 0 ;;
-    esac
-    compiler_sources_named "${_cs_p##*/}"
+# Those of the lines on stdin whose path is in the set, in their order. A path under a root is by its ending, else where a literal of a
+# source ends in its name; what the sources name is read once, and only where a line asks for it.
+compiler_sources_kept() { # <what stands before a path in its line, a regular expression>; uses $_cs_roots and $_cs_tree
+    LC_ALL=C perl -MFile::Find -e '
+        my ($before, $tree, @roots) = @ARGV;
+        my ($own) = grep { $_ eq "Makefile" } @roots;
+        my @dirs = grep { $_ ne "Makefile" } @roots;
+        my $under = join "|", map { quotemeta } @dirs;
+        my $named;
+        my $reads = sub {
+            if (-d $_) { $File::Find::prune = 1 if m{/(?:tests|build|kept)\z}; return }
+            return unless /[.](?:av|[ch]|toml)\z/ && -f $_ && open my $file, "<", $_;
+            while (<$file>) { $named->{$1} = 1 while m{([^/" \n]+)"}g }
+        };
+        while (<STDIN>) {
+            chomp(my $path = $_);
+            $path =~ s/$before//; $path =~ s{^[.]/}{};
+            next if "/$path" =~ m{/(?:tests|kept|build)/};
+            next unless $own && $path eq "Makefile" || $path =~ m{^(?:$under)/};
+            if ($path !~ m{(?:^|/)Makefile\z|[.](?:av|toml|c|h|cc|cpp|s)\z}) {
+                if (!$named) { $named = {}; find({ wanted => $reads, no_chdir => 1 }, grep { -d } map { "$tree/$_" } @dirs) }
+                next unless $named->{$path =~ s{^.*[/ ]}{}r};
+            }
+            print /\n\z/ ? $_ : "$_\n";
+        }' "$1" "$_cs_tree" $_cs_roots
 }
 
 if [ "${0##*/}" = compiler-sources.sh ]; then
@@ -106,22 +96,10 @@ if [ "${0##*/}" = compiler-sources.sh ]; then
     fi
     _cs_roots=$(compiler_sources_roots "$_cs_tree" "$@") || exit 1
     case $_cs_mode in
-        roots)
-            [ -z "$_cs_roots" ] || printf '%s\n' "$_cs_roots" ;;
-        filter)
-            while IFS= read -r _cs_line || [ -n "$_cs_line" ]; do
-                compiler_sources_file "$_cs_line" && printf '%s\n' "$_cs_line"
-            done ;;
-        filter-git)
-            while IFS= read -r _cs_line || [ -n "$_cs_line" ]; do
-                _cs_p=${_cs_line#*	}
-                compiler_sources_file "$_cs_p" && printf '%s\n' "$_cs_line"
-            done ;;
-        filter-warm)
-            while IFS= read -r _cs_line || [ -n "$_cs_line" ]; do
-                _cs_p=${_cs_line#* }
-                compiler_sources_file "$_cs_p" && printf '%s\n' "$_cs_line"
-            done ;;
+        roots) [ -z "$_cs_roots" ] || printf '%s\n' "$_cs_roots" ;;
+        filter) compiler_sources_kept '^' ;;
+        filter-git) compiler_sources_kept '^[^\t]*\t' ;;
+        filter-warm) compiler_sources_kept '^\S* ' ;;
         list)
             (
                 cd "$_cs_tree" || exit 1
@@ -132,9 +110,7 @@ if [ "${0##*/}" = compiler-sources.sh ]; then
                         find "$_cs_r" -type f
                     fi
                 done
-            ) | while IFS= read -r _cs_p; do
-                compiler_sources_file "$_cs_p" && printf '%s\n' "$_cs_p"
-            done | LC_ALL=C sort -u ;;
+            ) | compiler_sources_kept '^' | LC_ALL=C sort -u ;;
     esac
     exit 0
 fi

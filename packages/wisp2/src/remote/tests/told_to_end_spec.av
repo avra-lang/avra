@@ -1,0 +1,67 @@
+//! proves: a signal to end is heard by every piece of work that stands, and the process ends once each has stopped what is its own.
+use @std.process.{cmd, tool_at}
+use @std.test.{same}
+use @std.time.{ms, sleep}
+use remote.told_to_end.{EndEar}
+
+/// This process told to end, as from outside.
+fn told_from_outside() -> string {
+    let sent = cmd(tool_at("sh", "/bin/sh"), ["-c", "kill -TERM \$PPID"]).outcome()
+    if sent is .Ok(_) { "sent" } else { "failed" }
+}
+
+/// What `name` does once `ear` hears: its work is over at once, and all of its own is stopped after `stop_ms`.
+fn stops(ear: EndEar, name: string, stop_ms: int, over: Cell<bool>, said: Cell<List<string>>) {
+    let cause? = ear.told() else { return }
+    defer ear.leaves()
+    over.set(true)
+    sleep(ms(stop_ms))
+    said.push("${name} ${cause}")
+    ear.is_stopped()
+}
+
+/// The work `name`, over once it is stopped, with an ear of its own.
+fn piece(name: string, stop_ms: int, said: Cell<List<string>>) -> string {
+    let ear = EndEar { ends: () -> said.push("end") }
+    let over = Cell.new(false)
+    let listening = spawn stops(ear, name, stop_ms, over, said)
+    while !over.get() { sleep(ms(5)) }
+    if ear.is_over() { listening.await catch _c -> {} }
+    listening.cancel()
+    name
+}
+
+spec "work that listens for a signal to end" {
+    given "two pieces of it told so, of which one is stopped at once and one takes long" {
+        let said: Cell<List<string>> = Cell.new([])
+        let quick = spawn piece("quick", 50, said)
+        let slow = spawn piece("slow", 500, said)
+        sleep(ms(20))
+        let sent = told_from_outside()
+        let came = "${quick.await} ${slow.await}"
+        then "each stops its own whole, and none ends the process before the last has" {
+            same(
+                "${sent}; ${said.get().take(3).join("; ")}",
+                "sent; quick interrupted by SIGTERM; slow interrupted by SIGTERM; end",
+            )
+        }
+        then "what each came to is given back only after that" { same("${came}, ${said.get().length} said", "quick slow, 4 said") }
+    }
+    given "one that is cancelled with the work around it before it has stopped its own" {
+        let said: Cell<List<string>> = Cell.new([])
+        let outer = spawn piece("outer", 50, said)
+        let ear = EndEar { ends: () -> said.push("end") }
+        let inner = spawn stops(ear, "inner", 9000, Cell.new(false), said)
+        sleep(ms(20))
+        let _ = told_from_outside()
+        sleep(ms(20))
+        inner.cancel()
+        inner.await catch _c -> {}
+        let _ = outer.await
+        then "holds nobody up" { same(said.get().take(2).join("; "), "outer interrupted by SIGTERM; end") }
+    }
+    then "is waited for no longer where nobody tells it" {
+        let ear = EndEar { ends: () -> {} }
+        !ear.is_over()
+    }
+}

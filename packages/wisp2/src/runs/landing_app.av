@@ -1,0 +1,268 @@
+//! A USER'S APP IN A LANDING'S TABLE: the two compilers over an app of two sizes (`runs/user_app.av`), after the edits a person makes
+//! most, each built as that person waits for it: a development image, on one core. The rest of the table reads the compiler's own
+//! tree, where what every edit of a user pays may be too little to be seen.
+//!
+//! IT IS HELD BY WHAT IT RAN, of which one compiler comes to nearly the same in every build; the clock stands beside it, and holds
+//! nothing. The first build, over a store that holds nothing, is read once and held wide.
+//!
+//! EACH TURN IS ANOTHER TEXT, the same one on both sides, and is undone before the next: a text built before is answered by the store.
+use @std.io.{make_dirs, text_at, write_text}
+use @std.path.{joined_path}
+use @std.process.{Command}
+use @std.text.{pad_right}
+use commands.steps.{printed, run_of, step, tree_root}
+use measure.limit.{MeasureJudged, MeasureLimit}
+use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, MeasureSubject}
+use runs.cost.{WispCost, costs_in}
+use runs.counted.{counted_at, counted_into, counts_here}
+use runs.edit.{WispEdit, WispSource}
+use runs.unkept.{gone}
+use runs.user_app.{APP_EDITED, APP_SHARED, app_files, app_program}
+use runs.workload.{WispPath, WispSize}
+
+/// The sizes the app is made at, in parts: six files and twenty.
+const APP_SIZES: List<WispSize> = [3, 17]
+
+/// How many source files of it are no part.
+const APP_BESIDE: int = 3
+
+/// How many readings of each side an edit is judged by, the least taken: a build now and then does work for the store that is no part of
+/// the edit, and more readings than one bear it.
+const APP_TURNS: int = 3
+
+/// What an edit of the app is held to: the landing's own margin over instructions, and ten million for what moves by itself, some two
+/// milliseconds.
+export const APP_LIMIT: MeasureLimit = .Beside(110, 10000000)
+
+/// What its first build is held to, wide until what a first build costs has come down (avra-35ol.214.27): it is read once.
+export const APP_FIRST_LIMIT: MeasureLimit = .Beside(125, 0)
+
+/// Where an edit of it is made in a file that stands.
+const APP_PLACES: List<WispLandingPlace> = [
+    WispLandingPlace {
+        edit: .Body,
+        file: APP_EDITED,
+        after: "\${t.seen - t.kept",
+        more: " + 0",
+        appended: "",
+    },
+    WispLandingPlace {
+        edit: .FnLast,
+        file: APP_EDITED,
+        after: "fn label1(",
+        more: "",
+        appended: "\nfn landing_added(n: int) -> int { n }\n",
+    },
+    WispLandingPlace {
+        edit: .Field,
+        file: APP_SHARED,
+        after: "    name: string,",
+        more: "\n    landing_added: int = 0,",
+        appended: "",
+    },
+]
+
+/// The edits it is built after, in the order they are made.
+export const APP_EDITS: List<WispEdit> = [.Nothing, .Body, .FnLast, .FileAdded, .Field]
+
+/// What `side`'s compiler came to after `edit` of the program called `name`: how long it took, and what it `ran`, none where the machine
+/// counts nothing. `refused` is what it said first where it built nothing; `held` is its limit.
+export type WispAppBuilt = {
+    side: WispSide,
+    name: MeasureSubject,
+    edit: WispEdit,
+    took: WispMillis,
+    ran: MeasureAmount? = null,
+    refused: string? = null,
+    held: MeasureLimit = APP_LIMIT,
+}
+
+impl WispAppBuilt {
+    /// It on the screen.
+    fn told() -> string { "${if self.ran == null { "uncounted" } else { "${MeasureOf.UsersApp.told(self.ran!)} instructions" }} in ${self.took} ms" }
+}
+
+/// What an app of `parts` parts is called among a row's words.
+fn app_name(parts: WispSize) -> MeasureSubject { "of ${parts + APP_BESIDE} files" }
+
+/// Each build by the after held to the before's of the same app after the same edit, where both were counted. A before that built none
+/// leaves the after's beside nothing.
+export fn app_judged(built: List<WispAppBuilt>) -> List<MeasureJudged> {
+    [app_row(b, a) for a in built.filter(it.side == .After) for b in built.filter(it.side == .Before && it.name == a.name && it.edit == a.edit).take(1) if a.ran != null && (b.ran != null || b.refused != null)]
+}
+
+fn app_row(before: WispAppBuilt, after: WispAppBuilt) -> MeasureJudged {
+    MeasureJudged {
+        reading: MeasureReading {
+            seat: MeasureSeat {
+                of: .UsersApp,
+                program: "a user's app",
+                edit: after.edit,
+                what: "${after.name}, ${after.took} ms, by the before ${before.took}",
+                name: after.name,
+            },
+            amount: after.ran ?? 0,
+            idle: true,
+        },
+        limit: after.held,
+        by: before.ran,
+        unmatched: if before.refused == null { null } else { "the before built none: ${before.refused!}" },
+    }
+}
+
+/// The reading of `turns` that ran the least, or took the least where nothing was counted.
+fn app_least(turns: List<WispAppBuilt>) -> WispAppBuilt { turns.sorted_by_key((b) -> b.ran ?? b.took)[0] }
+
+/// That of each side, the before's first.
+fn app_leasts(turns: List<WispAppBuilt>) -> List<WispAppBuilt> { [app_least(turns.filter(it.side == side)) for side in [WispSide.Before, WispSide.After]] }
+
+/// `asked` working ahead on no other core, and held to one where the machine has a way to.
+fn on_one_core(asked: Command) -> Command {
+    let alone = asked with { env: asked.env.with_var("AVRA_WORK_AHEAD_CORES", "1") }
+    let one = run_of("taskset", ["-c", "1", asked.tool.path].concat(asked.args)) catch { return alone }
+    alone with { tool: one.tool, args: one.args }
+}
+
+impl WispLandingSide {
+    /// Where it has the app of `parts` parts.
+    fn app(parts: WispSize) -> WispPath { "${self.at}.app${parts}" }
+}
+
+impl WispLanding {
+    /// The rows of a user's app and of a first check, with nothing of the compiler's own tree built: a run beside the table's.
+    fn apps_landed() -> Result<WispLandingMade, string> {
+        let costs = costs_in(self.because)?
+        let tree = tree_root()?
+        let run = (self.both_laid(tree, emptied_at(tree)?, builds: false)?) with { counts: counts_here() }
+        let made_by = run.made_by()?
+        if made_by.is_one() { return .Ok(made_by) }
+        let apps = step("a user's app, built by both and judged", () -> run.apps_judged(costs))?
+        let firsts = step(
+            "a first check, by both over their own std packages",
+            () -> run.firsts_judged(sources_before(tree, self.before), costs),
+        )?
+        .Ok(made_by with { rows: apps.concat(firsts), pooled: run.pooled })
+    }
+}
+
+impl WispLandingRun {
+    /// The rows of the app at each of its sizes, refused ones said but for those `costs` lets past. Each side begins with a store that
+    /// holds nothing, and has the larger app over what the smaller left there: one that builds the libraries is a first build.
+    fn apps_judged(costs: List<WispCost>) -> Result<List<MeasureJudged>, string> {
+        let apart = self with { before: self.before with { store: "${self.before.store}.app" }, after: self.after with { store: "${self.after.store}.app" } }
+        for s in [apart.before, apart.after] { let _ = make_dirs(s.store) catch { fail "${s.store} could not be made" } }
+        if !self.counts { println("  this machine counts no instructions, so nothing of a user's app is held") }
+        let first = apart.app_first(APP_SIZES[0])?
+        if first.any(it.refused != null) { return .Ok(refusals_said(app_judged(first), costs)) }
+        mut built = first
+        for parts in APP_SIZES {
+            if parts != APP_SIZES[0] { let _ = apart.app_first(parts)? }
+            let _ = apart.app_both(parts, .Nothing)?
+            for edit in APP_EDITS { built = built.concat(apart.app_edited(parts, edit)?) }
+        }
+        .Ok(refusals_said(app_judged(built), costs))
+    }
+
+    /// The app of `parts` parts laid for both and built on every core, and what the after's is run once: an app that does not answer is
+    /// no app.
+    fn app_first(parts: WispSize) -> Result<List<WispAppBuilt>, string> {
+        for s in [self.before, self.after] {
+            for f in app_files(parts) { app_written(joined_path(s.app(parts), f.path), f.text)? }
+        }
+        let built = self.app_both(parts, .First)?
+        let said = printed(
+            run_of(joined_path(self.after.app(parts), "build/${app_program(parts)}"), [])?,
+        )?
+        if !said.starts_with("true item1 of ada") { fail "a user's app ${app_name(parts)} was built and does not answer: ${said}" }
+        app_told(built)
+        .Ok(built)
+    }
+
+    /// The builds after `edit` of the app of `parts` parts, the least of each side.
+    fn app_edited(parts: WispSize, edit: WispEdit) -> Result<List<WispAppBuilt>, string> {
+        let turns = [b for turn in 1..APP_TURNS + 1 for b in self.app_turn(parts, edit, turn)?]
+        let built = app_leasts(turns)
+        app_told(built)
+        .Ok(built)
+    }
+
+    /// The builds after `edit` made the `turn`th time; then it undone, and built by both again, unread.
+    fn app_turn(parts: WispSize, edit: WispEdit, turn: int) -> Result<List<WispAppBuilt>, string> {
+        if edit == .Nothing { return self.app_both(parts, edit, turn) }
+        let place = APP_PLACES.find(it.edit == edit)
+        let file = place?.file ?? "src/landing_added${turn}.av"
+        let stood = text_at(joined_path(self.after.app(parts), file)) ?? ""
+        if place != null && !stood.contains(place!.after) { fail "${edit.word()}: ${file} holds no `${place!.after}`" }
+        let text = if place == null { "/// One.\nexport fn landing_added${turn}() -> int { ${turn} }\n" } else { place!.edited(stood, turn) }
+        self.app_edits(parts, file, text)?
+        let built = self.app_both(parts, edit, turn)?
+        self.app_edits(parts, file, stood)?
+        let _ = self.app_both(parts, edit, turn)?
+        .Ok(built)
+    }
+
+    /// `file` of the app made `text` on both sides, as old as a build knows it by; gone where the text is none.
+    fn app_edits(parts: WispSize, file: WispPath, text: WispSource) -> Result<bool, string> {
+        let both = [joined_path(s.app(parts), file) for s in [self.before, self.after]]
+        for at in both { if text.is_empty() { gone(at)? } else { app_written(at, text)? } }
+        if text.is_empty() { .Ok(true) } else { aged(both) }
+    }
+
+    /// The app of `parts` parts built by the before, then by the after, or the other way round where `turn` is even: the before's is told
+    /// first either way.
+    fn app_both(parts: WispSize, edit: WispEdit, turn: int = 1) -> Result<
+        List<WispAppBuilt>,
+        string,
+    > {
+        let ahead = if turn % 2 == 0 { [self.app_by(.After, parts, edit)?] } else { [] }
+        let before = self.app_by(.Before, parts, edit) catch why -> WispAppBuilt {
+            side: .Before,
+            name: app_name(parts),
+            edit: edit,
+            took: 0,
+            refused: first_refusal(why),
+        }
+        .Ok([before, ahead.first() ?? self.app_by(.After, parts, edit)?])
+    }
+
+    /// The app of `parts` parts built by `side`'s compiler over its store, which is left at rest.
+    fn app_by(side: WispSide, parts: WispSize, edit: WispEdit) -> Result<WispAppBuilt, string> {
+        let own = match side { .Before -> self.before, .After -> self.after }
+        let counting = "${own.store}.count"
+        let asked = own.asked([own.app(parts)])
+        let paced = if edit == .First { asked } else { on_one_core(asked) }
+        let built = ended(
+            "a user's app ${app_name(parts)}, ${edit.word()}, by the ${side.word()}: it did not build",
+            if self.counts { counted_into(paced, counting)? } else { paced },
+        )?
+        let ran = if self.counts { counted_at(counting)?.ran } else { null }
+        let _ = left_at_rest(
+            "the app's store of the ${side.word()} was not left at rest",
+            own.asked([COLLECT]),
+        )?
+        .Ok(
+            WispAppBuilt {
+                side: side,
+                name: app_name(parts),
+                edit: edit,
+                took: built.took_ms,
+                ran: ran,
+                held: if edit == .First { APP_FIRST_LIMIT } else { APP_LIMIT },
+            },
+        )
+    }
+}
+
+/// Both builds of `built` as a line of the screen.
+fn app_told(built: List<WispAppBuilt>) {
+    let of = built[1]
+    println(
+        "  ${pad_right("a user's app ${of.name}, ${of.edit.word()}", 46)} ${built[0].told()} by the before, ${of.told()} by the after",
+    )
+}
+
+/// `text` written at `path`, its folder made where none stands.
+fn app_written(path: WispPath, text: WispSource) -> Result<bool, string> {
+    let _ = write_text(path, text, makes_dirs: true) catch { fail "${path} could not be written" }
+    .Ok(true)
+}

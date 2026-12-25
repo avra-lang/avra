@@ -37,11 +37,13 @@ const LINKS: List<string> = ["packages/std-link"]
 const RUNNER: string = "packages/wisp2/src/remote/host/warm.yml"
 
 /// The shell line that lists, from a tree's root, what the files of each package name: `<package> names <name>` of any but a line that is
-/// all comment, and `<package> uses <name>` of what its sources `use`, once each.
+/// all comment, and of what
+/// a `use` names `<package> uses <name>` where it stands in a source, `<package> tests <name>` in a test's, and `<package> beside <name>` in any
+/// other file, once each.
 export const NAMES_LISTED: string = "git grep --untracked -IE '@(std|avra)[./]|\\.\\./|packages/' -- packages | awk '{ at = index(\$0, \":\"); f = substr(\$0, 1, at - 1); l = substr(\$0, at + 1); if (l ~ /^[ \\t]*(\\/\\/|#)/) next
-split(f, w, \"/\"); used = l ~ /^[ \\t]*(export +)?use +@/ && f !~ /\\/tests\\//
+split(f, w, \"/\"); used = l ~ /^[ \\t]*(export +)?use +@/; t = f ~ /\\/tests\\//; verb = w[3] == \"src\" && f ~ /[.]av$/ ? (t ? \" tests \" : \" uses \") : (t ? \"\" : \" beside \"); if (verb == \"\") used = 0
 while (match(l, /(@(std|avra)[.\\/]|[.][.]\\/|packages\\/)[A-Za-z0-9_-]+/)) { n = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH); sub(/^@std[.\\/]/, \"std-\", n); sub(/^(@avra[.\\/]|[.][.]\\/|packages\\/)/, \"\", n)
-k = w[2] \" names \" n; if (!(k in s)) { s[k]; print k } if (used) { k = w[2] \" uses \" n; if (!(k in s)) { s[k]; print k } used = 0 } } }'"
+k = w[2] \" names \" n; if (!(k in s)) { s[k]; print k } if (used) { k = w[2] verb n; if (!(k in s)) { s[k]; print k } used = 0 } } }'"
 
 /// The places of a tree of `files`: its packages, each as `packages/<name>`, and what stands beside them.
 export fn places_of(files: List<RemoteFile>) -> List<string> { files.map(place_of(it.path())).distinct() }
@@ -52,27 +54,32 @@ fn place_of(path: string) -> string {
     if steps[0] == "packages" { steps.take(2).join("/") } else { steps[0] }
 }
 
-/// What a run of the package at `home` finds of a tree of `places` whose packages name what `named` lists, itself first.
-export fn found_by(home: string, places: List<string>, named: List<string>) -> List<string> {
+/// What the lines `named` list, by `<package> <verb>`.
+export fn named_by(named: List<string>) -> Map<string, List<string>> {
     mut names: Map<string, List<string>> = {}
     for line in named {
         let w = line.split(" ")
-        if w.length == 3 {
-            names
-                .set(
-                    "packages/${w[0]} ${w[1]}",
-                    (names.get("packages/${w[0]} ${w[1]}") ?? []).concat([w[2]]),
-                )
-        }
+        if w.length == 3 { names.set("${w[0]} ${w[1]}", (names.get("${w[0]} ${w[1]}") ?? []).concat([w[2]])) }
     }
-    let called = (of: string) -> [p for n in names.get(of) ?? [] for p in ["packages/${n}", n] if places.contains(p)]
+    names
+}
+
+/// What a run of the package at `home` finds of a tree of `places` whose packages name what `names` says, itself first.
+export fn found_by(home: string, places: List<string>, names: Map<string, List<string>>) -> List<
+    string,
+> {
+    let told = (place: string, verb: string) -> {
+        let dir? = place.strip_prefix("packages/") else { return [] }
+        names.get("${dir} ${verb}") ?? []
+    }
+    let called = (place: string, verb: string) -> [p for n in told(place, verb) for p in ["packages/${n}", n] if places.contains(p)]
     mut found = [home]
         .concat(ALWAYS.filter((p) -> places.contains(p)))
-        .concat(called("${home} names"))
+        .concat(called(home, "names"))
         .distinct()
     mut at = 0
     while at < found.length {
-        found = found.concat(called("${found[at]} uses")).distinct()
+        found = found.concat(called(found[at], "uses")).concat(called(found[at], "beside")).distinct()
         at = at + 1
     }
     found.concat(LINKS.filter((p) -> places.contains(p))).distinct()
@@ -178,12 +185,15 @@ impl KeptBy {
         green
     }
 
-    /// Whether `file`, green before, is run all the same over this tree, as one in `every` is.
-    fn looks_again(file: string, every: int) -> bool {
-        let said = blake3([file].concat(self.files.map(it.of)).join("\n").bytes())
-        (said.at(0) * 65536 + said.at(1) * 256 + said.at(2)) % every == 0
+    /// Those of `green`, green before, that are run all the same over this tree, as one in `every` is.
+    fn looked_again(green: List<string>, every: int) -> List<string> {
+        let tree = blake3_hex(self.files.map(it.of).join("\n").bytes())
+        green.filter((f) -> is_one_in(every, blake3("${f}\n${tree}".bytes())))
     }
 }
+
+/// Whether `said` picks one in `every`.
+fn is_one_in(every: int, said: Bytes) -> bool { (said.at(0) * 65536 + said.at(1) * 256 + said.at(2)) % every == 0 }
 
 /// What the images said last of the files: how many cases passed in each that is green by one and by which, and each that is red by one.
 export type KeptAnswers = { greens: Map<string, int>, by: Map<string, string>, reds: Map<string, string> }
