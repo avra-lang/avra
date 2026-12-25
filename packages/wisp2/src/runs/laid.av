@@ -1,0 +1,44 @@
+//! THE COPIES A TABLE BUILDS: the sources of a tree laid elsewhere, and what they wait for before a build of them is timed.
+use @std.io.{make_dirs, stamp, write_text}
+use @std.path.{joined_path}
+use @std.time.{Duration, ms, sleep}
+use commands.steps.{printed, run_of}
+use runs.commit.{MADE_OF}
+use runs.unkept.{gone}
+use runs.workload.{WispPath}
+
+/// How often a file is asked whether it is aged, and how long apart: longer in all than any file stays young.
+const AGED_ASKED: int = 200
+const AGED_APART: Duration = ms(50)
+
+/// Each of `files` old enough that its times tell it. A build reads a younger one again in each process that asks for it, so the
+/// side that builds first would read more than the second, whose file the first's build has aged.
+fn aged(files: List<WispPath>) -> Result<bool, string> {
+    for _n in 0..AGED_ASKED {
+        if files.all(stamp(it) != null) { return .Ok(true) }
+        sleep(AGED_APART, .Host)
+    }
+    fail "${files.join(" or ")} is not told by its times"
+}
+
+/// The folders `at`, each just laid, written out, and everything in them aged: a build of one then shares the disk with no copy still being
+/// written, and tells each file by its times.
+fn settled(at: List<WispPath>) -> Result<bool, string> {
+    let _ = printed(run_of("sync", [])?)?
+    let last = ["${a}.laid" for a in at]
+    for l in last { let _ = write_text(l, "") catch { fail "${l} could not be written" } }
+    aged(last)
+}
+
+/// What the compiler is made of copied from the tree at `tree` to `at`, and no build of it.
+fn sources_copied(tree: WispPath, at: WispPath) -> Result<bool, string> {
+    let _ = make_dirs(at) catch { fail "${at} could not be made" }
+    for d in MADE_OF { let _ = copied(joined_path(tree, d), joined_path(at, d))? }
+    gone(joined_path(at, "packages/avra3/build"))
+}
+
+/// The compiler at `from` copied to `to`: a build of the tree writes over the one that stands in it.
+fn copied_compiler(from: WispPath, to: WispPath) -> Result<WispPath, string> {
+    let _ = printed(run_of("cp", [from, to])?) catch { fail "${from} could not be copied: is it a compiler?" }
+    .Ok(to)
+}

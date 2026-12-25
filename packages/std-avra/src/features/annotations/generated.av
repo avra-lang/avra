@@ -342,6 +342,8 @@ export type AvraRunner = {
     run: fn(List<AvraGeneratorAsk>, List<AvraCallHeld>) -> List<AvraAnswered>,
     /// The code each of the calls handed over reaches in a tool: none for a call whose tool does not stand.
     codes: fn(List<AvraToolCall>) -> List<AvraToolCode?>,
+    /// Each call of the whole being judged, read before anything of it is made.
+    whole: Cell<List<AvraCallHeld>> = Cell.new([]),
     /// Which compiler builds the tools: what a refusal of a tool's source rests on beside the source; none where it cannot
     /// be told.
     maker: fn() -> string? = () -> "",
@@ -452,11 +454,7 @@ impl AvraGeneratorAsk {
     fn answered() -> AvraAnswered {
         if !self.makers_read() { return unasking(AvraGenerated.Unrun) }
         self.kept(
-            in_force().told_answer(
-                () -> (ctx.generating!.run)([self], calls_held([self].concat(self.beside())))
-                    .first() ?? unasking(AvraGenerated.Stopped(unanswered(0, 1))),
-                (a) -> self.rests_on(a.asked),
-            ),
+            in_force().told_answer(() -> ctx.generating!.alone(self), (a) -> self.rests_on(a.asked)),
         )
     }
 
@@ -550,15 +548,14 @@ impl AvraGeneratorAsk {
 /// What the generators `asks` name make, settled before anything reads it: the asks whose answer does not stand run
 /// through the runner in force at once, and each answer is settled under its own ask — so asking one after finds it,
 /// and an ask none of them named is worked out alone.
-/// Their tool holds the calls `beside` as well.
-export fn answered_together(asks: List<AvraGeneratorAsk>, beside: List<AvraCallHeld> = []) {
+export fn answered_together(asks: List<AvraGeneratorAsk>) {
     if !generators_run() { return }
     in_force().defined(AvraGeneratorAsk_answered_definition())
     let known = asks.distinct_by((a) -> AvraGeneratorAsk_answered_question(a).key.spelled())
     code_together(calls_made(known))
     let open = known.filter((a) -> !in_force().stands(AvraGeneratorAsk_answered_question(a)))
     if open.is_empty() { return }
-    let held = calls_held(known.concat(open[0].beside())).concat(beside)
+    let held = ctx.generating!.held(known)
     for run in runs_of(open) {
         let made = (ctx.generating!.run)(run, held)
         for i, a in run { a.settled(made.get(i) ?? unasking(AvraGenerated.Stopped(unanswered(i, run.length)))) }
@@ -619,7 +616,7 @@ impl AvraToolCall {
     @question
     @together
     fn code() -> AvraCallCode {
-        let l? = self.lift else { return self.code_or_read((ctx.generating!.codes)([self]).first() ?? null) }
+        let l? = self.lift else { return self.code_or_read(ctx.generating!.code_alone(self)) }
         let beneath? = self.generator.module.owner().code_beneath(l.of) else { return self.code_or_read(null) }
         AvraCallCode { code: "${beneath} ${tools_maker() ?? "none"}" }
     }
@@ -648,16 +645,16 @@ impl AvraToolCall {
     }
 }
 
-/// The code each of `calls` reaches, worked out by one run before any is read: those that do not stand, an answer another
-/// process kept taken up as one held here is.
+/// The code each of `calls` that does not stand reaches, worked out by one run before any is read. Its tool is
+/// handed every other call of its package the whole makes (`AvraRunner.saying`).
 export fn code_together(calls: List<AvraToolCall>) {
     in_force().defined(AvraToolCall_code_definition())
-    let open = calls.filter(
-        (c) -> c.lift == null && !in_force().stands(AvraToolCall_code_question(c)),
-    )
-    if open.is_empty() { return }
-    let said = (ctx.generating!.codes)(open)
-    for i, c in open { c.code_settled(said.get(i) ?? null) }
+    let open = (c: AvraToolCall) -> c.lift == null &&
+        !in_force().stands(AvraToolCall_code_question(c))
+    let moved = calls.filter(open).map(it.generator.module.package).distinct()
+    if moved.is_empty() { return }
+    let told = ctx.generating!.saying(calls, moved)
+    for i, code in (ctx.generating!.codes)(told) { if open(told[i]) { told[i].code_settled(code) } }
 }
 
 /// Each name a companion reads that two of the modules it borrows bring.

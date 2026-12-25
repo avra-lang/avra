@@ -8,14 +8,20 @@ use @std.engine.engine.{in_force}
 use @std.engine.marks.{question, together, whole}
 use @std.engine.sums.{summed, unsummed}
 use features.annotations.generated.{
+    AvraAnswered,
     AvraCallHeld,
+    AvraGenerated,
     AvraGeneratorAsk,
     AvraPackage as GeneratedPackage,
+    AvraRunner,
     AvraToolCall,
+    AvraToolCode,
     answered_together,
     asks_told_made,
     calls_held,
     code_together,
+    generating,
+    unasking,
 }
 use items.{AvraPackageFile}
 use package.{AvraPackage}
@@ -26,16 +32,49 @@ export fn made_together(files: List<AvraPackageFile>) {
     in_force().defined(file_made_definition())
     in_force().defined(files_made_definition())
     let held = calls_of(files)
-    code_together(AvraToolCall.ordered(held.map(it.call)))
+    ctx.generating!.whole.set(held)
+    code_together(held.map(it.call))
     let open = unsummed(
         files,
         (f) -> f.shown(),
         (f) -> in_force().stands(file_made_question(f)),
         (run) -> in_force().stands(files_made_question(run)),
     )
-    if !open.is_empty() { answered_together(asks_of(open), held) }
+    if !open.is_empty() { answered_together(asks_of(open)) }
     if !files_made(files) {
-        answered_together(asks_of(files.filter((f) -> !file_made(f))), held)
+        answered_together(asks_of(files.filter((f) -> !file_made(f))))
+    }
+}
+
+/// A TOOL HOLDS EVERY CALL OF ITS PACKAGE THE WHOLE MAKES, whichever ask is made: one that held what is asked alone would be
+/// another program for each set of asks, built beside the one that stands.
+impl AvraRunner {
+    /// The calls the tools that answer `asks` hold.
+    fn held(asks: List<AvraGeneratorAsk>) -> List<AvraCallHeld> {
+        calls_held(asks.concat(asks.distinct_by(it.tool()).flat_map(it.beside()))).concat(
+            self.whole.get(),
+        )
+    }
+
+    /// What the ask `ask` is answered, asked by itself.
+    fn alone(ask: AvraGeneratorAsk) -> AvraAnswered {
+        (self.run)([ask], self.held([ask])).first() ?? unasking(
+            AvraGenerated.Stopped(unanswered(0, 1)),
+        )
+    }
+
+    /// The code `call` reaches, asked by itself.
+    fn code_alone(call: AvraToolCall) -> AvraToolCode? {
+        let told = self.saying([call], [call.generator.module.package])
+        (self.codes)(told).get(told.index_of(call)) ?? null
+    }
+
+    /// The calls handed the tools of the packages `packages` to say the code of, `calls` among them, in a tool's one order.
+    fn saying(calls: List<AvraToolCall>, packages: List<string>) -> List<AvraToolCall> {
+        let all = calls.concat(self.whole.get().map(it.call))
+        AvraToolCall.ordered(
+            all.filter((c) -> c.lift == null && packages.contains(c.generator.module.package)),
+        )
     }
 }
 
@@ -66,7 +105,7 @@ fn file_made(file: AvraPackageFile) -> bool {
 }
 
 /// What the files `files` ask, made in one run.
-fn file_made_together(files: List<AvraPackageFile>) { answered_together(asks_of(files), []) }
+fn file_made_together(files: List<AvraPackageFile>) { answered_together(asks_of(files)) }
 
 /// Each call the files `files` make, once a tool that holds it: a mark more, wherever it is written, moves none that calls
 /// as another does.

@@ -90,7 +90,11 @@ impl LandingHold {
         if !profiled(before) || !profiled(after) { return [] }
         mut was: Map<LandingKey, LandingAmount> = {}
         for a in self.amounts(before, families) { was.set(a.key, a) }
-        [self.beside(edit, a, was.get(a.key), after.cpu, counted) for a in self.amounts(after, families) if a.amount > 0 || self.absent == null]
+        let known = (key: LandingKey) -> match key {
+            .Family(of) if self.of == .Reads -> LandingKey.Family(known_as(of, names_of(after), names_of(before))),
+            rest -> key,
+        }
+        [self.beside(edit, a, was.get(known(a.key)), after.cpu, counted) for a in self.amounts(after, families) if a.amount > 0 || self.absent == null]
     }
 
     /// The amount `a` of a build of `whole` processor time held to what the before had of it.
@@ -131,7 +135,9 @@ impl LandingHold {
             }
         }
         let time? = a.time else { return null }
-        MeasureCost { beyond: time - (was?.time ?? 0), whole: whole }
+        // a share is held to a goal, whatever the before's was
+        let before = if self.of == .Unnamed { 0 } else { was?.time ?? 0 }
+        MeasureCost { beyond: time - before, whole: whole }
     }
 
     /// Its amounts in the build `d`, of so many `families` where they are what it reads.
@@ -177,8 +183,12 @@ impl LandingHold {
                         amount: it.micros,
                     },
                 ),
-            .Unnamed -> [whole([d.cpu - d.named(), 0].max()! * 10000 / d.cpu)],
-            .Serial -> [whole(d.micros * 10000 / d.cpu) with { times: "${objects_made(d)} objects" }],
+            .Unnamed -> {
+                let left = [d.cpu - d.named(), 0].max()!
+                [whole(left * 10000 / d.cpu) with { time: left }]
+            },
+            // a build that makes no object shares nothing out, and what its clock says more is its disk's
+            .Serial -> if objects_made(d) == 0 { [] } else { [whole(d.micros * 10000 / d.cpu) with { times: "${objects_made(d)} objects" }] },
             .Reads -> [LandingAmount {
                 key: .Family(w.of),
                 name: w.family(),
@@ -265,6 +275,16 @@ fn questions_of(d: EngineWorkDone) -> List<LandingQuestion> {
 
 /// A question by the name its record carries; by its key where it carries none, said so.
 fn question_told(named: string?, key: EngineHash) -> string { named ?? "${key.spelled()} (no name kept)" }
+
+/// The queries the build `d` asked, each by its file and its name.
+fn names_of(d: EngineWorkDone) -> List<string> { d.work.map(it.of) }
+
+/// The one of `was`, the queries of the compiler before, that the query `of` of `now`, those of the one after, is: the one of its name, and
+/// where its fn moved to another file the one of its family that `now` has no more. Itself where it is new.
+export fn known_as(of: string, now: List<string>, was: List<string>) -> string {
+    if was.contains(of) { return of }
+    was.find((w) -> family_of(w) == family_of(of) && !now.contains(w)) ?? of
+}
 
 /// A query as a person reads it: what follows the file it is written in.
 fn family_of(of: string) -> string { of.split(":").last() ?? of }

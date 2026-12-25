@@ -5,20 +5,37 @@ use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{all_of, same}
-use features.annotations.generated.{AvraGenerated, AvraRunner, AvraToolCode, generating, untold}
+use features.annotations.generated.{
+    AvraGenerated,
+    AvraGeneratorAsk,
+    AvraPackage as GeneratedPackage,
+    AvraRunner,
+    answered_together,
+    AvraToolCode,
+    generating,
+    untold,
+}
+use features.annotations.tool_reach.{AvraToolReached, AvraToolReachedFile}
+use items.{AvraPackageFile, AvraSourceFile}
 use package.{AvraPackage, AvraPart, AvraSources}
 
 const META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
 
-const GEN: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn other(t: Type) -> Directive { Directive { name: t.name } }\n"
+const GEN: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn other(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn third(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// The generator of a second package.
+const MORE: string = "use @std.meta.{Directive, Type}\n\nexport fn more(t: Type) -> Directive { Directive { name: t.name } }\n"
 
 const FILES: int = 200
 
-/// The file `i` of `app`: one marked type of the field `field`, every tenth by the other generator.
-fn marked(i: int, field: string = "n") -> string {
-    let by = if i % 10 == 0 { "other" } else { "gen" }
-    "use @q.gen.{${by}}\n\n@${by}\nexport type T${i} = { ${field}: int }\n\nexport fn f${i}() -> int { ${i} }\n"
-}
+/// The file `i` of `app`: one type of the field `field` marked by the generator `by` of the package `@q.<from>`.
+fn marked_by(i: int, by: string, from: string, field: string = "n") -> string { "use @q.${from}.{${by}}\n\n@${by}\nexport type T${i} = { ${field}: int }\n\nexport fn f${i}() -> int { ${i} }\n" }
+
+/// The file `i`, every tenth by the other generator.
+fn marked(i: int, field: string = "n") -> string { marked_by(i, if i % 10 == 0 { "other" } else { "gen" }, "gen", field) }
+
+/// The file `i`, every fourth by the generator of the second package.
+fn either(i: int) -> string { if i % 4 == 0 { marked_by(i, "more", "more") } else { marked(i) } }
 
 fn written(i: int, text: string) { ctx.engine.buffered(EnginePlace.Package("app").at("src/t${i}.av"), text) }
 
@@ -34,10 +51,13 @@ fn calls_told(count: fn(string) -> int, _ran: List<string>) -> string { "${count
 const SECOND: string = "@gen\nexport type Second = { m: int }\n\n"
 
 /// What each of `edits`, one after another over `app` of `FILES` files, has worked out and run: the files whose asks are
-/// looked at, whether runs of files are, and each run of a tool, its asks and the calls it holds.
-fn after(edits: List<fn()>, told: fn(fn(string) -> int, List<string>) -> string = made_told) -> List<
-    string,
-> {
+/// looked at, whether runs of files are, and each run of a tool, its asks and the calls it holds. The file `i` begins as `text`
+/// writes it.
+fn after(
+    edits: List<fn()>,
+    told: fn(fn(string) -> int, List<string>) -> string = made_told,
+    text: fn(int) -> string = (i) -> marked(i),
+) -> List<string> {
     let ran: Cell<List<string>> = Cell.new([])
     ctx generating = AvraRunner {
         told: "one way",
@@ -50,20 +70,67 @@ fn after(edits: List<fn()>, told: fn(fn(string) -> int, List<string>) -> string 
     ctx engine = Engine.opened(memory_store(), definitions())
     ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
     ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN)
+    ctx.engine.buffered(EnginePlace.Package("@q.more").at("src/more.av"), MORE)
     AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
     AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
-    for i in 0..FILES { written(i, marked(i)) }
+    AvraPackage { name: "@q.more" }.list(AvraSources { root: "src", paths: ["src/more.av"] })
+    for i in 0..FILES { written(i, text(i)) }
     let app = AvraPackage { name: "app" }
     app.list(AvraSources { root: "src", paths: ["src/t${i}.av" for i in 0..FILES] })
     let told_after = (edit: fn()) -> {
-        edit()
         ran.set([])
+        edit()
         let before = ctx.engine.worked().length
         app.made_ahead([AvraPart.Package])
         let worked = ctx.engine.worked().drop(before)
         told((query: string) -> worked.filter(it.ends_with(":${query}")).length, ran.get())
     }
     edits.map(told_after)
+}
+
+/// The module `@q.pair.<name>`: one generator, `name`, naming what it makes `n` more.
+fn generator_of(name: string, n: string) -> string { "use @std.meta.{Directive, Type}\n\nexport fn ${name}(t: Type) -> Directive { Directive { name: t.name + \"${n}\" } }\n" }
+
+/// The calls a tool is handed to say the code of, once for each run of one, from nothing and then once the module of the first of
+/// two generators of one package is edited and `asked` reads its asks before the whole is asked: each generator's tool says it reached that generator's file alone.
+fn codes_handed(asked: fn(List<AvraGeneratorAsk>)) -> string {
+    let handed: Cell<List<string>> = Cell.new([])
+    ctx generating = AvraRunner {
+        told: "one way",
+        run: (asks, _known) -> untold(asks.map((_a) -> AvraGenerated.Made([]))),
+        codes: (calls) -> {
+            handed.push(calls.map(it.generator.name).join(" "))
+            calls.map((c) -> AvraToolCode { code: "a", reached: reached_alone(c.generator.name) })
+        },
+    }
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let paired = (name: string, n: string) -> ctx.engine.buffered(
+        EnginePlace.Package("@q.pair").at("src/${name}.av"),
+        generator_of(name, n),
+    )
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    for name in ["one", "two"] { paired(name, "") }
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.pair" }.list(
+        AvraSources { root: "src", paths: ["src/one.av", "src/two.av"] },
+    )
+    for i, name in ["one", "two"] { written(i, "use @q.pair.${name}.{${name}}\n\n@${name}\nexport type T${i} = { n: int }\n") }
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/t0.av", "src/t1.av"] })
+    app.made_ahead([AvraPart.Package])
+    paired("one", "more")
+    asked(app.whole_asks(AvraSourceFile.Written("src/t0.av")))
+    app.made_ahead([AvraPart.Package])
+    handed.get().join(" | ")
+}
+
+/// What a tool says it reached that read the generator `name`'s file and no more.
+fn reached_alone(name: string) -> AvraToolReached {
+    let file = AvraPackageFile {
+        package: "@q.pair",
+        file: AvraSourceFile.Written("src/${name}.av"),
+    }
+    AvraToolReached { files: [AvraToolReachedFile { file: file, names: [name] }] }
 }
 
 spec "what every generator of a whole is asked" {
@@ -103,6 +170,43 @@ spec "what every generator of a whole is asked" {
                 .drop(1)
                 .join(" | "),
             "1 files, 0 runs | 1 files, 0 runs",
+        )
+    }
+    then "is asked of the tool that holds every call, though one file's is asked before the whole is" {
+        let asked_alone = () -> {
+            written(7, marked(7, "m"))
+            answered_together(
+                AvraPackage { name: "app" }.whole_asks(AvraSourceFile.Written("src/t7.av")),
+            )
+        }
+        same(after([() -> {}, asked_alone])[1], "1 files, no runs [1 asks, 2 calls]")
+    }
+    then "says its code by the tool of every call of its package, though an edit moved one alone and that is asked before the whole is" { same(codes_handed((asks) -> answered_together(asks)), "one two | one two") }
+    then "and where the code of that one call is asked by itself" {
+        same(
+            codes_handed((asks) -> { for a in asks { let _code = a.tool_call()?.code() } }),
+            "one two | one two",
+        )
+    }
+    then "is asked of the tool that holds a call more, where an edit made one" {
+        let called = () -> written(7, marked_by(7, "third", "gen"))
+        same(after([() -> {}, called])[1], "1 files, no runs [1 asks, 3 calls]")
+    }
+    then "is asked of the tool that holds the calls of both packages, where a file outside the whole asks one of them alone" {
+        let outside = () -> {
+            let app = AvraPackage { name: "app" }
+            app.list(
+                AvraSources {
+                    root: "src",
+                    paths: ["src/t${i}.av" for i in 0..FILES].concat(["src/tests/out.av"]),
+                },
+            )
+            ctx.engine.buffered(EnginePlace.Package("app").at("src/tests/out.av"), either(FILES))
+            answered_together(app.whole_asks(AvraSourceFile.Written("src/tests/out.av")))
+        }
+        same(
+            after([() -> {}, outside], (_count, ran) -> ran.join("; "), either)[1],
+            "1 asks, 3 calls",
         )
     }
     then "is asked in one run from nothing" { same(after([() -> {}])[0], "${FILES + 2} files, some runs [${FILES} asks, 2 calls]") }

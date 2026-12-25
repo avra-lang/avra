@@ -7,8 +7,9 @@ use measure.limit.{MeasureJudged}
 use runs.cost.{cost_lines, landing_gate}
 use runs.counted.{WispCounted, counted_of}
 use runs.edit.{WispEdit}
-use runs.landing.{WispLanded, WispSide, in_turns, landing_judged}
+use runs.landing.{WispLanded, WispSide, landing_judged}
 use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
+use runs.turns.{by_later_turns, in_turns}
 
 /// A timed build's record: 4 s of processor time over 1 s, so 4.00 cores busy, every microsecond named.
 fn profile(keyed: List<EngineKeyed> = [], parse: int = 3000000) -> EngineWorkDone {
@@ -24,6 +25,9 @@ fn profile(keyed: List<EngineKeyed> = [], parse: int = 3000000) -> EngineWorkDon
         cpu: 4000000,
     }
 }
+
+/// The record of a build that made `n` objects.
+fn making(n: int) -> EngineWorkDone { profile() with { work: [EngineWork { of: "o.av:unit_objects", computed: n, micros: 4000000 }] } }
 
 /// One question worked out `times` times over the reads `read`, `micros` of processor time in all.
 fn question(low: int, times: int, micros: int, read: int = 0, named: string? = "typed(main.av)") -> EngineKeyed {
@@ -196,13 +200,29 @@ spec "a landing's profile rows" {
         )
         named(profile(), 4250000) && !named(profile(), 4200000)
     }
+    then "the unnamed remainder of a build of a few milliseconds is told, and that of a long one holds it" {
+        let of = (named: int, cpu: int) -> profile_judged(
+            .Nothing,
+            profile(),
+            profile() with { cpu: cpu, work: [EngineWork { of: "a.av:typed", computed: 1, micros: named }] },
+        ).filter(it.reading.seat.of == .Unnamed)
+        same(
+            ["${r.held()}" for r in of(28047, 30000).concat(of(2350000, 2500000))].join(" "),
+            "true false",
+        )
+    }
     then "cores busy may not fall" {
-        past(profile(), profile() with { micros: 1200000 }).any(it.reading.seat.of == .Serial) &&
-            !past(profile(), profile() with { micros: 1100000 }).any(it.reading.seat.of == .Serial)
+        past(making(1), making(1) with { micros: 1200000 }).any(it.reading.seat.of == .Serial) &&
+            !past(making(1), making(1) with { micros: 1100000 }).any(it.reading.seat.of == .Serial)
+    }
+    then "cores busy are not judged of a build that makes no object, however long it waits" {
+        let rows = (d: EngineWorkDone) -> profile_judged(.NewFolder, making(0), d).filter(
+            it.reading.seat.of == .Serial,
+        ).length
+        same("${rows(making(0) with { micros: 9000000 })} ${rows(making(1))}", "0 1")
     }
     then "cores busy say how many modules each side compiled, and bear one name whatever that is" {
-        let made = (n: int) -> profile() with { work: [EngineWork { of: "o.av:unit_objects", computed: n, micros: 4000000 }] }
-        let told = ["${r.reading.seat.what} | ${r.row()}" for r in profile_judged(.Body, made(3), made(2)) if r.reading.seat.of == .Serial]
+        let told = ["${r.reading.seat.what} | ${r.row()}" for r in profile_judged(.Body, making(3), making(2)) if r.reading.seat.of == .Serial]
         same(told.join("; "), "serial 2 objects, by the before 3 objects | serial, body changed")
     }
     then "a family says how often each side worked it out, and bears one name whatever that is" {
@@ -230,16 +250,33 @@ spec "a landing's profile rows" {
             "true family-cpu named 1 worked, by the before 1 worked; false family-cpu named 1 worked, by the before 1 worked, read again 150.0 ms beside 100.0 ms",
         )
     }
+    given "a clock past its limit in the first of three turns" {
+        // a build whose one family was worked out `n` times in `micros`
+        let turn = (n: int, micros: int) -> profile_judged(
+            .NewFolder,
+            profile() with { work: [EngineWork { of: "o.av:text", computed: 2055, micros: 100000 }] },
+            profile() with { work: [EngineWork { of: "o.av:text", computed: n, micros: micros }] },
+            again: true,
+        ).filter(it.reading.seat.of == .FamilyCpu)
+        let held = (later: List<List<MeasureJudged>>) -> by_later_turns(turn(2055, 200000), later)
+            .map(it.held())
+        then "is refused where every later one says so" { held([turn(2055, 190000), turn(2055, 180000)]) == [false] }
+        then "is let by where one of them did the same work within it" {
+            held([turn(2055, 190000), turn(2055, 101000)]) == [true] &&
+                held([turn(2055, 101000), turn(2055, 190000)]) == [true]
+        }
+        then "and is not by one that had less to do" { held([turn(9, 1000), turn(9, 1000)]) == [false] }
+    }
     then "cores busy are told and not held in a build too short for the clock to tell" {
         // a build of 20 ms over 13 ms of processor time, beside one of 28 over 25
-        let was = profile() with { micros: 28000, cpu: 25000 }
-        let rows = profile_judged(.Nothing, was, profile() with { micros: 20000, cpu: 13300 })
+        let was = making(1) with { micros: 28000, cpu: 25000 }
+        let rows = profile_judged(.Nothing, was, making(1) with { micros: 20000, cpu: 13300 })
             .filter(it.reading.seat.of == .Serial)
         rows.length == 1 && rows.all(it.held() && it.slight() && !it.is_count())
     }
     then "cores busy are held by the clock that falling costs, though the build is no slower" {
         // half the processor time in the same second leaves a core idle for half of it
-        past(profile(), profile() with { cpu: 2000000 }).any(
+        past(making(1), making(1) with { cpu: 2000000 }).any(
             it.reading.seat.of == .Serial && it.cost!.beyond == 500000,
         )
     }
@@ -346,6 +383,18 @@ spec "a landing's profile rows" {
             ) { .Ok(said) -> said.contains("accepted: Cost: one a file"), .Err(_) -> false }
         }
         then "one that stood may read 600 more and no more" { !wide(.Body, 3000, 3600) && wide(.Body, 3000, 3601) }
+        then "one whose fn moved to another file is held to what it read there" {
+            let there = reading(3601)
+            let judged = (now: EngineWorkDone) -> profile_judged(.Body, reading(3000), now)
+                .filter(!it.held() && it.reading.seat.of == .Reads)
+                .map(it.told())
+                .join(" ")
+            let moved = [w with { of: "b.av:typed" } for w in there.work]
+            judged(there with { work: moved }) == judged(there) &&
+                judged(
+                    reading(3600) with { work: [w with { of: "b.av:typed" } for w in reading(3600).work] },
+                ).is_empty()
+        }
         then "one that reads fewer is no row past its limit" { !wide(.Body, 3000, 700) }
         then "the build from nothing is held to that, and to nothing else of its profile" {
             wide(.First, 3000, 3601) &&

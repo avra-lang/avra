@@ -21,6 +21,10 @@
 //! store, and what of that still lay in memory was a third of its time: just before it all that the machine holds of its disk
 //! is let go, and the side's store is read whole. Read over what the other side left, the second was the slower in either order.
 //!
+//! SO IS THE FIRST TURN OF A NEW FOLDER, where all the work of its three is. Both copies are laid, written out and aged before either is built, since
+//! a build shares the disk with a copy still being written. Then what the machine holds of its disk is let go and the side's store and copy are read
+//! whole, before each: one store a proof left lies on the disk, one the pool brought lies in memory, and there is no room for both.
+//!
 //! AND BOTH READ ALL OF THE TREE THEY ARE JUDGED BY, or the before is told of and set beside nothing (`runs/unread.av`).
 //!
 //! NEITHER STANDS IN THE OTHER'S PLACE. Over one store the second would be given every
@@ -28,7 +32,7 @@
 //! one it has never met. In one tree each would find the other's program where its own stood.
 use @std.cli.{flag, option}
 use @std.engine.placed.{machine_store_dir}
-use @std.io.{exists, make_dirs, read_text, stamp, text_at, write_text}
+use @std.io.{exists, make_dirs, read_text, text_at, write_text}
 use @std.meta.{source}
 use @std.text.{pad_left, pad_right, parse_int}
 use @std.path.{dir_of, joined_path}
@@ -43,14 +47,15 @@ use measure.reading.{MeasureOf, MeasureReading, MeasureSeat}
 use remote.copies.{copies_root, copy_used}
 use remote.compiler_key.{compiler_key_in}
 use remote.tree.{RUN_LOGS}
-use runs.ceiling.{ceilings_judged, ceilings_told}
+use runs.ceiling.{ceilings_judged, ceilings_over, ceilings_told}
 use runs.cost.{WispCost, costs_in, refusal, refused_rows}
-use runs.commit.{MADE_OF, WispCommit, compiler_made, compiler_of}
+use runs.commit.{WispCommit, compiler_made, compiler_of}
 use runs.counted.{WispCounted, counted_at, counted_into, counts_here}
 use runs.edit.{WispEdit, WispSource}
 use runs.graphs.{WispGraphs, wide_told}
 use runs.peak.{peak_told}
 use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
+use runs.turns.{by_later_turns, in_turns}
 use runs.unkept.{gone, not_kept}
 use runs.unread.{is_test, unread_of}
 use runs.way.{WispMadeProgram, program_at}
@@ -317,7 +322,10 @@ impl WispLanding {
         )?
         let made = [step(timed(e), () -> run.edited(e, costs))? for e in LANDING_EDITS]
         let built = made.flat_map(it.built)
-        let ceilings = refusals_said(checks.concat(ceilings_judged(built, book)), costs)
+        let ceilings = refusals_said(
+            ceilings_over(checks.concat(ceilings_judged(built, book)), run.pooled),
+            costs,
+        )
         for c in ceilings { println("  ${c.told()}") }
         .Ok(
             made_by with { built: built, rows: first.concat(made.flat_map(it.rows)).concat(ceilings), pooled: run.pooled },
@@ -455,12 +463,13 @@ fn disk_let_go() -> string {
 
 /// The two sides, and whether each began with the answers the pool holds of its compiler. `counts`, the machine
 /// counts what each build runs. `afresh`, it lets go of what it holds of its disk before a build that is timed once, and an edit is
-/// aged before it is built. `unread` are the sources of the tested package that both trees keep and the before cannot read, so its test is set beside nothing.
+/// aged before it is built. It `reads` a side's store and copy whole before a build in a new folder. `unread` are the sources of the tested package that both trees keep and the before cannot read, so its test is set beside nothing.
 type WispLandingRun = {
     before: WispLandingSide,
     after: WispLandingSide,
     pooled: bool = false,
     afresh: bool = false,
+    reads: bool = false,
     counts: bool = false,
     unread: List<WispPath> = [],
 }
@@ -486,11 +495,16 @@ impl WispLandingSide {
     }
 
     /// Its store read whole, so that a build after it waits for no disk; how many octets that is.
-    fn read_whole() -> Result<WispOctets, string> {
+    fn read_whole(also: List<WispPath>) -> Result<WispOctets, string> {
         let read = printed(
             run_of(
                 "sh",
-                ["-c", "test -d \"\$0\" && find \"\$0\" -type f -exec cat {} + | wc -c", self.store],
+                [
+                    "-c",
+                    "test -d \"\$0\" && find \"\$0\" \"\$@\" -type f -exec cat {} + | wc -c",
+                    self.store,
+                    ..also,
+                ],
             )?,
         )?
         let octets? = parse_int(read.trim()) else { fail "the store at ${self.store} was not read whole: ${read}" }
@@ -561,11 +575,15 @@ impl WispLandingRun {
     /// where no line of `costs` lets it past, both are read `READINGS` times, each the first as often as the other, and the middle
     /// one of each side is judged by the clock.
     fn edited(edit: WispEdit, costs: List<WispCost> = []) -> Result<WispRowsMade, string> {
-        if edit == .Nothing || edit == .NewFolder {
-            let turns = [b for n in 0..UNCHANGED_TURNS for b in self.both(edit, nth: n + 1)?]
-            let built = if edit == .Nothing { best_of(turns) } else { first_worked(turns) }
-            return .Ok(judged_at_once(built, costs))
+        if edit == .Nothing {
+            return .Ok(
+                judged_at_once(
+                    best_of([b for n in 0..UNCHANGED_TURNS for b in self.both(edit, nth: n + 1)?]),
+                    costs,
+                ),
+            )
         }
+        if edit == .NewFolder { return self.new_folders(costs) }
         if edit == .NewTest { return self.once_each(edit, costs) }
         if edit == .Wide { return self.widened(costs) }
         let place? = LANDING_PLACES.find(it.edit == edit) else { fail "${edit.word()}: no place in the compiler's tree is edited" }
@@ -589,6 +607,30 @@ impl WispLandingRun {
                 rows: refusals_said(landing_judged(built).filter(!it.is_settled()), costs).concat(counts),
             },
         )
+    }
+
+    /// The builds of both in folders where nothing was built, and their rows. A clock past its limit in the first turn, where the work is, is
+    /// judged by the later ones too, each then begun as the first is.
+    fn new_folders(costs: List<WispCost>) -> Result<WispRowsMade, string> {
+        let alike = self with { reads: self.afresh }
+        let first = alike.new_folder(1)?
+        let past = !profile_rows(first).all(it.held() || it.is_settled())
+        let later = [(if past { alike } else { self }).new_folder(n + 1)? for n in 1..UNCHANGED_TURNS]
+        let built = first_worked(first.concat(later.flatten()))
+        let rows = if past { by_later_turns(landing_judged(built), later.map(profile_rows(it, again: true))) } else { landing_judged(built) }
+        .Ok(WispRowsMade { built: built, rows: refusals_said(rows, costs) })
+    }
+
+    /// The `nth` new folder of both built, the before first in the first turn and in every other after it.
+    fn new_folder(nth: int) -> Result<List<WispLanded>, string> {
+        step("the tree copied for both", () -> self.copied_alike(nth))?
+        self.both(.NewFolder, turned: nth % 2 == 0, nth: nth)
+    }
+
+    /// The `nth` new folder of each side laid, and only then are both settled.
+    fn copied_alike(nth: int) -> Result<bool, string> {
+        for s in [self.before, self.after] { sources_copied(s.at, s.near(nth).at)? }
+        if self.afresh { settled([self.before.near(nth).at, self.after.near(nth).at]) } else { .Ok(true) }
     }
 
     /// The builds after `edit` by both sides, and their rows, where nothing is built twice: a test never built before. Where a clock is
@@ -686,16 +728,18 @@ impl WispLandingRun {
         if side == .Before && edit == .NewTest && !self.unread.is_empty() { fail "it cannot read ${self.unread.join(", ")}, which the tree cannot go without, and so asks less there than the after" }
         let own = match side { .Before -> self.before, .After -> self.after }
         let over = if edit == .NewFolder { own.near(nth) } else { own }
-        if edit == .NewFolder { step("the tree copied for the ${side.word()}", () -> sources_copied(own.at, over.at))? }
         let package = joined_path(
             over.at,
             if edit == .NewTest { NEW_TEST_PACKAGE } else { "packages/avra3" },
         )
         let counting = "${over.store}.count"
         let words = if edit == .NewTest { [joined_path(over.at, if nth > 1 { NEXT_TEST } else { NEW_TEST }), "--time"] } else { [package, WHOLE, "--time"] }
-        if edit == .NewTest {
-            if self.afresh && nth == 1 { println("  ${step("the disk", () -> .Ok(disk_let_go()))?}") }
-            let read = step("the store of the ${side.word()} read whole", () -> over.read_whole())?
+        if edit == .NewTest || edit == .NewFolder && self.reads {
+            if self.afresh && (nth == 1 || edit == .NewFolder) { println("  ${step("the disk", () -> .Ok(disk_let_go()))?}") }
+            let read = step(
+                "the store of the ${side.word()} read whole",
+                () -> over.read_whole(if edit == .NewFolder { [over.at] } else { [] }),
+            )?
             println("  the store of the ${side.word()} is read first: ${megabytes(read)}")
         }
         let built = ended(
@@ -729,20 +773,6 @@ impl WispLandingRun {
 /// How long a build took: its process's time, or what its own record says where that is more.
 fn took_of(process: WispMillis, done: EngineWorkDone?) -> WispMillis { [process, (done?.micros ?? 0) / 1000].max()! }
 
-/// How often a file is asked whether it is aged, and how long apart: longer in all than any file stays young.
-const AGED_ASKED: int = 200
-const AGED_APART: Duration = ms(50)
-
-/// Each of `files` old enough that its times tell it. A build reads a younger one again in each process that asks for it, so the
-/// side that builds first would read more than the second, whose file the first's build has aged.
-fn aged(files: List<WispPath>) -> Result<bool, string> {
-    for _n in 0..AGED_ASKED {
-        if files.all(stamp(it) != null) { return .Ok(true) }
-        sleep(AGED_APART, .Host)
-    }
-    fail "${files.join(" or ")} is not told by its times"
-}
-
 /// What a line of the screen calls the build by `side` after `edit` was made or `undone`.
 fn built_told(edit: WispEdit, undone: bool, side: WispSide) -> string { pad_right("${edit.word()}${if undone { " undone" } else { "" }}, by the ${side.word()}", 46) }
 
@@ -763,14 +793,6 @@ fn timed(edit: WispEdit) -> string { "${edit.word()}, built by both and judged" 
 fn refusals_said(rows: List<MeasureJudged>, costs: List<WispCost>) -> List<MeasureJudged> {
     for r in refused_rows(rows.map(it.gated()), costs) { println("  ✗ REFUSED already: ${refusal(r)}") }
     rows
-}
-
-/// The row `r` of a test built the before first, beside those of `next`, another built the after first: a clock that is past its limit
-/// in the one and not in the other is the machine's, and the one within its limit stands. Past it in both, it says both.
-export fn in_turns(r: MeasureJudged, next: List<MeasureJudged>) -> MeasureJudged {
-    if r.is_settled() || r.held() { return r }
-    let second? = next.find((n) -> n.row() == r.row()) else { return r }
-    if second.held() { second } else { r.read_twice(second) }
 }
 
 /// Where a landing's copies stand in `tree`, with nothing of an earlier one there.
@@ -845,19 +867,6 @@ fn publish_elected(tree: WispPath, compiler: WispPath) {
 /// The copies a table left in the tree at `root` let go of: why they were not, empty where nothing of them is left.
 export fn landing_let_go(root: WispPath) -> string {
     match gone(joined_path(root, LANDING)) { .Ok(_) -> "", .Err(why) -> why }
-}
-
-/// What the compiler is made of copied from the tree at `tree` to `at`, and no build of it.
-fn sources_copied(tree: WispPath, at: WispPath) -> Result<bool, string> {
-    let _ = make_dirs(at) catch { fail "${at} could not be made" }
-    for d in MADE_OF { let _ = copied(joined_path(tree, d), joined_path(at, d))? }
-    gone(joined_path(at, "packages/avra3/build"))
-}
-
-/// The compiler at `from` copied to `to`: a build of the tree writes over the one that stands in it.
-fn copied_compiler(from: WispPath, to: WispPath) -> Result<WispPath, string> {
-    let _ = printed(run_of("cp", [from, to])?) catch { fail "${from} could not be copied: is it a compiler?" }
-    .Ok(to)
 }
 
 impl WispSide {
