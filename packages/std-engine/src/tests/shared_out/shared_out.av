@@ -63,8 +63,9 @@ fn definitions(holds: int, moved: int, begun: Cell<int>) -> List<EngineDefinitio
             (e, _n) -> {
                 begun.set(begun.get() + 1)
                 if e.shares_now() {
-                    e
-                        .vouched(() -> e.worked_ahead(part(), [asking("part", i) for i in 0..PARTS], 4))
+                    e.vouched(
+                        () -> e.worked_ahead(part(), [asking("part", i) for i in 0..PARTS], 4),
+                    )
                 }
                 (0..PARTS).fold(0, (sum, i) -> sum + told(e, "part", i))
             },
@@ -95,6 +96,48 @@ fn built(
     e.kept_frontier("w")
     let right = said == PARTS * (PARTS - 1) + 2 * ((moved - 1) * (holds % 2) + holds)
     "${if right { "right" } else { "WRONG ${said}" }}, forked ${e.waves.get()}, the whole ran ${begun.get()}, ${if here < moved { "not all" } else { "all" }} of them here"
+}
+
+/// How many of the wholes that cores worked out over the store at `path` the asking process ran, every core idle by then.
+fn wholes_read_back(path: string) -> int {
+    let begun = Cell.new(0)
+    let e = Engine.opened(disk_store(EnginePath(path)), definitions(1, 1, begun))
+    e.works_alone.set(false)
+    e.cores_idle.set(() -> 64)
+    // enough worked out here that every list from now on is worth cores
+    let _ = told(e, "whole", 0)
+    begun.set(0)
+    e.worked_ahead(definitions(1, 1, begun).last()!, [asking("whole", n) for n in 1..5], 4)
+    let _ = [told(e, "whole", n) for n in 1..5]
+    begun.get()
+}
+
+/// What each core read of its own process, read back over the store at `path`: whether the asking process has its own number
+/// of it, whether the body it ran for that might share what it reads, and whether lists are shared once the wave is read.
+fn own_read_back(path: string) -> string {
+    let shared = Cell.new(false)
+    let own = [
+        EngineDefinition {
+            query: "who",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Number { n: this_process() }.saved(),
+        },
+        defined(
+            "mine",
+            (e, _n) -> {
+                shared.set(e.shares_now())
+                told(e, "who", 0)
+            },
+        ) with { parallel: true },
+    ]
+    let e = Engine.opened(disk_store(EnginePath(path)), definitions(1, 1, Cell.new(0)).concat(own))
+    e.works_alone.set(false)
+    e.cores_idle.set(() -> 64)
+    let _ = told(e, "whole", 0)
+    e.worked_ahead(own[1], [asking("mine", n) for n in 0..4], 4)
+    let held = (0..4).all(told(e, "mine", it) == this_process())
+    "${held}, its body shared: ${shared.get()}, and after it: ${e.shares_now()}"
 }
 
 /// This run's own directory.
@@ -129,4 +172,8 @@ for cost in [0, 1000000000000] {
         "a wave costs ${if cost == 0 { "nothing" } else { "more" }}: ${built(path, 3, PARTS, true, cost: cost)}",
     )
 }
+println(
+    "wholes that cores made, read back: the asking process ran ${wholes_read_back("${run_base()}/wholes")} of them",
+)
+println("what each core read of its own process is the asker's own here: ${own_read_back("${run_base()}/own")}")
 let _ = removed_tree(run_base())
