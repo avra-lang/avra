@@ -1,0 +1,93 @@
+// `./conjure` does all of its work with one LLVM: its own clang alone, of its library's version, and no older than the one
+// that wrote the seed.
+use @std.io.{env, exists, read_text, removed_tree}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{must, same}
+
+/// The tree a machine is laid in, `conjure` at its root: its LLVM under `llvm`, another clang on its PATH, and a seed of one
+/// file of C and one of code. The LLVM's clang keeps what it is asked and makes a program; the other leaves a mark.
+const LAID: string = "set -e
+mkdir -p \$AT/llvm/bin \$AT/llvm/include/llvm-c \$AT/path \$AT/seed/avra3
+cp ../../conjure \$AT/
+: > \$AT/llvm/include/llvm-c/Core.h
+printf '#!/bin/sh\\necho %s\\n' \$LIBRARY > \$AT/llvm/bin/llvm-config
+printf '#!/bin/sh\\ntouch %s/strayed\\necho clang version 99.0.0\\n' \$AT > \$AT/path/clang
+cat > \$AT/llvm/bin/clang <<EOS
+#!/bin/sh
+[ \"\\\$1\" != --version ] || { echo clang version \$CLANG; exit 0; }
+echo asked >> \$AT/asked
+while [ \"\\\$1\" ]; do [ \"\\\$1\" != -o ] || to=\\\$2; shift; done
+printf '#!/bin/sh\\necho made\\n' > \\\$to
+chmod +x \\\$to
+EOS
+[ -z \"\$MACHINE\" ] || printf '#!/bin/sh\\n[ \"\$1\" = -s ] && echo %s || echo %s\\n' \"\${MACHINE%% *}\" \"\$MACHINE\" > \$AT/path/uname
+chmod +x \$AT/llvm/bin/* \$AT/path/*
+[ \"\$CLANG\" ] || chmod -x \$AT/llvm/bin/clang
+: > \$AT/seed/avra3/seed-0.ll
+printf 'llvm\\t%s\\nobject\\ta.c\\t-O2\\n' \$WROTE > \$AT/seed/avra3/recipe
+tar cf \$AT/seed/avra3/c.tar -C \$AT/llvm include
+tar cf \$AT/seed.tar -C \$AT/seed avra3
+export PATH=\$AT/path:\$PATH
+\$AT/conjure seed"
+
+type Conjured = { said: string, clean: bool, asked: int, strayed: bool }
+
+/// What `./conjure seed` does on a machine whose LLVM's library is of `library` and its clang of `clang`, over a seed the LLVM
+/// `wrote` wrote, and, where `machine` is said, where `uname` says that. Its LLVM has no clang where `clang` is empty.
+fn conjured(name: string, library: string, clang: string, wrote: string, machine: string = "") -> Conjured {
+    let at = joined_path(env("PWD") ?? ".", "build/conjure-spec/${name}")
+    must(removed_tree(at))
+    let told = inherited()
+        .with_var("AT", at)
+        .with_var("LIBRARY", library)
+        .with_var("CLANG", clang)
+        .with_var("WROTE", wrote)
+        .with_var("MACHINE", machine)
+        .with_var("LLVM_PREFIX", "${at}/llvm")
+        .with_var("AVRA_SEED", "seed.tar")
+        .with_var("AVRA_CACHE_DIR", "${at}/cache")
+    let sh = cmd(tool_at("sh", "/bin/sh"), ["-c", LAID]) with { env: told }
+    match sh.outcome() {
+        .Ok(o) -> Conjured {
+            said: o.out.stdout + o.out.stderr,
+            clean: o.exit is .Clean,
+            asked: (read_text("${at}/asked") catch _ -> "").split("\n").length,
+            strayed: exists("${at}/strayed"),
+        },
+        .Err(e) -> Conjured { said: e.describe().message, clean: false, asked: -1, strayed: false },
+    }
+}
+
+spec "the LLVM conjure makes a compiler with" {
+    then "is one: its own clang compiles the C and the code and links them, and the PATH's is asked nothing" {
+        let c = conjured("one", "22.1.2", "22.1.2", "22.1.2")
+        same("${c.clean} ${c.asked} ${c.strayed}", "true 3 false")
+    }
+    then "is refused where its clang is of another version than its library, both named, and nothing is compiled" {
+        let c = conjured("two", "22.1.2", "21.1.8", "21.1.8")
+        same(
+            "${c.clean} ${c.asked} ${c.said.contains("llvm/bin/clang is of 21, and the library beside it of 22")}",
+            "false 0 true",
+        )
+    }
+    then "is refused where a newer one wrote the seed, which one said, and nothing is compiled" {
+        let c = conjured("older", "21.1.8", "21.1.8", "22.1.2")
+        same(
+            "${c.clean} ${c.asked} ${c.said.contains("LLVM 22 wrote the seed, and this is LLVM 21")}",
+            "false 0 true",
+        )
+    }
+    then "is asked for by what the machine can have: no LLVM of today is shipped built for an Intel Mac" {
+        let said = [conjured("none", "22.1.2", "", "22.1.2", machine: m).said for m in ["Darwin x86_64", "Darwin arm64"]]
+        same(
+            said
+                .map(
+                    "${it.contains("for an Intel Mac: name one you built with LLVM_PREFIX")} ${it.contains("brew install llvm")}",
+                )
+                .join(" | "),
+            "true false | false true",
+        )
+    }
+    then "reads a seed an older one wrote" { conjured("newer", "23.0.1", "23.0.1", "22.1.2").clean }
+}
