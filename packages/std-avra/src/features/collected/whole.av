@@ -1,0 +1,61 @@
+//! A GATHERED VARIANT TAKEN WHOLE: `.Dot as d` takes the variant `Dot` of a collected enum and binds `d` to the record it
+//! gathers, made of the parts the variant carries.
+//!
+//! The pattern's rule asks two reads: `=whole` of the enum, a type no program can name, and the variant's name of that,
+//! the record. So the record is found by the one member relation, in whatever package the enum stands, and a variant that
+//! gathers none has no such member.
+use @std.ir.{Reg}
+use @std.syntax.{FN, SyntaxHead, made_type}
+use features.collected.dispatch.{AvraLowering as DispatchLowering}
+use items.{AvraScheme, AvraTypeMember}
+use layouts.{avra_payloads}
+use lowers.{AvraLowering}
+use types.{AvraLayers}
+
+/// The member an enum's variants taken whole are read from, as the pattern's rule spells it: a word no program can write.
+export const WHOLE: string = "=whole"
+
+/// What begins the name of the type `=whole` of an enum answers, the enum's own name after it.
+const WHOLE_OF: string = "=whole "
+
+/// The type whose members are the records the variants of the enum `h` gather; none for a type no declaration names.
+fn whole_of(h: SyntaxHead) -> SyntaxHead? {
+    match h {
+        .Named(name, home) -> .Named("${WHOLE_OF}${name}", home),
+        .Nullable or .Union or .Fn or .Refused or .Bound(_, _) -> null,
+    }
+}
+
+/// The enum `h` was made for by `whole_of`; none for any other type.
+fn gathering(h: SyntaxHead) -> SyntaxHead? {
+    match h {
+        .Named(name, home) -> if name.starts_with(WHOLE_OF) { .Named(name.substring(WHOLE_OF.length, name.length), home) } else { null },
+        .Nullable or .Union or .Fn or .Refused or .Bound(_, _) -> null,
+    }
+}
+
+/// The member `name` of the type `h`, read as the type `of`.
+fn read_as(h: SyntaxHead, name: string, of: SyntaxHead) -> AvraTypeMember {
+    AvraTypeMember { name: name, scheme: AvraScheme { ty: made_type(FN, [made_type(h), made_type(of)]), names: [] }, property: true }
+}
+
+export impl AvraLayers {
+    /// The member `n` of the type `h` that a variant taken whole is typed by; none for any other.
+    fn whole_members(h: SyntaxHead, n: string) -> List<AvraTypeMember> {
+        if n == WHOLE { return [read_as(h, n, w!) for w in [whole_of(h)] if w != null] }
+        let owner? = gathering(h) else { return [] }
+        [read_as(h, n, r!) for r in [self.members_of(owner, n).find_map(it.gathered)] if r != null]
+    }
+}
+
+export impl AvraLowering {
+    /// The name `d` bound to the record the variant `name` of the enum `head` gathers, made of what the value `me` carries;
+    /// nothing where it gathers none, which a law says.
+    fn whole_bound(d: int, me: Reg, head: SyntaxHead, name: string) {
+        let own = self.declared.nearest_named(head, name)
+        let record? = own.find_map(it.gathered) else { return }
+        let carried = own.find(it.gathered != null)!.scheme.ty
+        let held? = self.member_held(d, me, avra_payloads(carried), made_type(record)) else { return }
+        self.bound.put(d, held)
+    }
+}

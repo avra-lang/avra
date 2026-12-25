@@ -91,6 +91,7 @@ use features.closures.lowers.{AvraLowering as ClosureLowering}
 use features.closures.voices.{no_fn, shared_writing_seat, unplaced_handed}
 use features.bindings.voices.{unstored}
 use seats_filled.{AvraAccess, AvraAccessRoot, AvraAccessStep, AvraHand, handed_twice}
+use features.collected.whole.{AvraLowering as WholeLowering}
 use features.collects.lowers.{AvraGathered, AvraLowering as CollectsLowering}
 use features.unwraps.lowers.{AvraLowering as UnwrapsLowering}
 use features.unwraps.places.{AvraLowering as HeldLowering}
@@ -234,7 +235,7 @@ use standing.{written_at}
 use verbs.{verb_received}
 use package.{AvraPackage}
 use calls.{AvraCallSite, AvraCallee, AvraOn, AvraResolution, AvraResolved}
-use quote_holes.{AvraHoleFill, AvraQuotes}
+use features.quotes.holes.{AvraHoleFill, AvraQuotes}
 use readings.{AVRA_LOWERING, AVRA_TYPING}
 
 /// One body being lowered: its typed file, the grammar's lowerings, how its types lay out, and what it has emitted — each
@@ -264,8 +265,7 @@ export type AvraLowering = {
     heads: fn(string) -> SyntaxHead = head_named,
     /// Where each type parameter the file writes is bound.
     binders: AvraBinders = AvraBinders {},
-    /// The fns the file moves aside: a wrapper a derive made takes each name, and its written definition is filed past
-    /// a `\$`.
+    /// The fns the file moves aside: a derive's wrapper takes each name, its written definition filed past a `\$`.
     moved: List<string> = [],
     here: AvraSourceFile? = null,
     site_salt: string = "",
@@ -456,8 +456,6 @@ export type AvraLowering = {
     armed: bool = false,
     /// The lambdas that carry the frame of contexts they were made under, by node: each whose body can read one.
     carrying: List<int> = [],
-    /// The context sets nothing after them in their block can read, by node.
-    sets_unread: List<int> = [],
     /// The word of the deferred body being lowered — `defer` or `errdefer` — where one is.
     cleaning: string? = null,
 }
@@ -544,7 +542,6 @@ export fn avra_piece(
     own: AvraResolution,
     over: AvraResolution,
     framed: List<int>,
-    unread: List<int>,
     entry: bool = false,
     armed: bool = false,
 ) -> AvraPiece {
@@ -552,7 +549,7 @@ export fn avra_piece(
     let started = started_typed(typed, seen, wanted, own.refused)
     let made? = started.cx else { return AvraPiece { lowered: lowered_none(started.refused), wanted: [] } }
     let root = made.file.meant.tree.root()
-    let cx = made.resolved_by(own).tending() with { carrying: framed, sets_unread: unread, armed: armed, roots: [root], entry: entry }
+    let cx = made.resolved_by(own).tending() with { carrying: framed, armed: armed, roots: [root], entry: entry }
     let _ = cx.lowered(root)
     let w? = instance else {
         return AvraPiece {
@@ -4133,7 +4130,7 @@ impl AvraLowering {
         let all = self.members_named(head, name)
         let served = [avra_shown(avra_unmarked(r!)) for m in all for r in [m.scheme.ty.args().first()] if r != null]
             .distinct()
-        if all.is_empty() { self.uncallable(t, name) } else { member_unserved(avra_shown(t), name, served) }
+        (if all.is_empty() { self.uncallable(t, name) } else { member_unserved(avra_shown(t), name, served) }) with { cause: self.lacking_cause(t) }
     }
 
     /// What the call `e` of the member `name` of a value of the type `t`, given the nodes `given`, reaches: the method typing
@@ -4974,8 +4971,8 @@ fn unsigned(name: string) -> AvraVoice {
 }
 
 /// A generic method's default is a unit of the declaring file, lowered over no instance, so its caller passes the seat.
-/// A value's type is learned from what it says of itself: what nothing pins is never guessed.
-fn untyped() -> AvraVoice { UNLEARNED.said({}) }
+/// A value's type is learned from what it says of itself; typing says so where it is this body's mistake, so here it follows.
+fn untyped() -> AvraVoice { UNLEARNED.said({}) with { cause: AvraCause.Follows } }
 
 /// A value's type lays out.
 /// A type is read where a declaration of it stands: a name no declaration read answers names no type.

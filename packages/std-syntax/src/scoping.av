@@ -82,9 +82,21 @@ impl syntax {
                     self.rules.map(it.name),
                     self.rules.map(it.within),
                     self.rules.map(it.strays),
-                    parse_made(self.start.name, self.rules.map(it.name), self.rules.map(it.shape)),
+                    self.rules.map((r) -> r.strays.is_empty() && self.made_astray(r)),
                 ),
             )
+    }
+
+    /// Whether a parse can make a node of the rule `r` standing in none of what it must stand within: one reached from the
+    /// start, or from what its jump never reaches past, by a way that enters none of them.
+    fn made_astray(r: rule) -> bool {
+        if r.within.is_empty() { return false }
+        let names = self.rules.map(it.name)
+        let shapes = self.rules.map(it.shape)
+        let made = parse_made([self.start.name], names, shapes)
+        let floors = [x.name for i, x in self.rules if made[i] && r.ends != null && x.stands_for(r.ends!.past)]
+        let holders = [x.name for x in self.rules if r.within.any(x.stands_for)]
+        parse_made([self.start.name].concat(floors), names, shapes, holders)[names.index_of(r.name)]
     }
 }
 
@@ -409,8 +421,8 @@ impl SyntaxResolved {
 fn within_nothing(r: string, w: string) -> string { "`${r}` stands within `${w}`, and no rule is named so or plays it" }
 
 fn bound_in_nothing(r: string, part: string) -> string { "in `${r}`, `binds_in` names `${part}`, which is no part of its shape" }
-/// Each rule of `names` a parse makes (`made`) that stands within its `holders` and says nothing, in `strays`, of a node
-/// that does not. A rule no parse makes has no writer to speak to.
+/// Each rule of `names` that stands within its `holders`, that a parse makes outside them (`made`), and that says nothing, in
+/// `strays`, of a node there. A rule no parse makes there has no writer to speak to.
 export fn strays_unspoken(
     names: List<string>,
     holders: List<List<string>>,
@@ -420,18 +432,25 @@ export fn strays_unspoken(
     [unspoken_stray(n) for i, n in names if made[i] && !holders[i].is_empty() && strays[i].is_empty()]
 }
 
-/// Whether a parse makes a node of each rule of `names`, read by `shapes`: the rule `start`, and each one a shape of a
-/// made rule reads. A sublanguage is a syntax of its own, made from its own start. A rule no parse makes is a fill's
-/// alone, spliced where the meaning stage puts it — so one standing astray is the scope pass's defect, never a writer's.
+/// Whether a parse makes a node of each rule of `names`, read by `shapes`: each of `starts`, and each one a shape of a
+/// made rule reads, but for what only a rule of `shut` reads. A sublanguage is a syntax of its own, made from its own
+/// start. A rule no parse makes is a fill's alone, spliced where the meaning stage puts it — so one standing astray is
+/// the scope pass's defect, never a writer's.
 /// One walk from the start: O(rules + the names their shapes read).
-export fn parse_made(start: string, names: List<string>, shapes: List<SyntaxShape>) -> List<bool> {
+export fn parse_made(
+    starts: List<string>,
+    names: List<string>,
+    shapes: List<SyntaxShape>,
+    shut: List<string> = [],
+) -> List<bool> {
     mut ids: Map<string, int> = {}
     for i, n in names { ids.set(n, i) }
-    mut made = names.map(it == start)
-    mut reached = [i for i, n in names if n == start]
+    mut made = names.map((n) -> starts.contains(n))
+    mut reached = [i for i, _n in names if made[i]]
     mut at = 0
     while at < reached.length {
-        for r in shapes[reached[at]].refs() {
+        let from = reached[at]
+        for r in if shut.contains(names[from]) { [] } else { shapes[from].refs() } {
             let j? = ids.get(r) else { continue }
             if made[j] { continue }
             made[j] = true

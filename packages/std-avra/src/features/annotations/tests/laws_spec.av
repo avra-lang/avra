@@ -10,12 +10,12 @@ use tests.package_files.{package_text}
 use tests.prelude_support.{prelude_built}
 
 /// `@std.meta` as an annotation's fn reads it.
-const META: string = "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Type = { name: string }\n\nexport type Trait = { name: string }\n\nexport type Named = { name: string }\n\nexport type Field = { name: string }\n\nexport type Diagnostic = { message: string }\n\nexport type Marker = {}\n"
+const META: string = "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Type = { name: string }\n\nexport type Trait = { name: string }\n\nexport type Named = { name: string }\n\nexport type Field = { name: string }\n\nexport type Diagnostic = { message: string }\n\nexport type Marker = {}\n\nexport enum Wear {\n    Type\n    Field\n    Variant\n    Param\n    Fn\n    Trait\n}\n\nexport fn worn_on(_f: Fn, _wears: List<Wear>) {}\n"
 
 /// What the program `text`, its `@std.meta` brought whole, is refused for: each voice, `/` between.
 fn refused(text: string) -> string {
     prelude_built(
-        "use @std.meta.{Diagnostic, Field, Fn, Marker, Named, Trait, Type}\n\n${text}\n",
+        "use @std.meta.{Diagnostic, Field, Fn, Marker, Named, Trait, Type, worn_on}\n\n${text}\n",
         {"@std.meta": META},
     )
         .refused
@@ -42,6 +42,69 @@ fn unimported(files: Map<string, string>, main: string) -> string {
         .refused
         .map((s) -> "${s.voice.kind?.word ?? s.voice.said}: ${s.voice.help ?? ""}")
         .join(" / ")
+}
+
+/// A declaration the annotation `@w` stands on in each place there is, by its name there; and on a method, and on a const.
+const WORN_AT: Map<string, string> = {
+    "Type": "@w\ntype A = { x: int }",
+    "Fn": "@w\nfn a() {}",
+    "Trait": "@w\ntrait T {}",
+    "Field": "type A = { @w x: int }",
+    "Variant": "enum E {\n    @w X\n}",
+    "Param": "fn a(@w x: int) {}",
+    "method": "type A = { x: int }\n\nimpl A {\n    @w\n    fn m() {}\n}",
+    "const": "@w\nconst K: int = 1",
+}
+
+/// Where `@w`, whose fn is declared as `fn_`, is refused, by the name of each place.
+fn refused_at(fn_: string) -> string {
+    WORN_AT
+        .entries()
+        .filter((e) -> refused("${fn_}\n\n${e.value}") == "annotations.member")
+        .map(it.key)
+        .join(" ")
+}
+
+spec "annotations — where a fn says it is worn" {
+    then "it is worn there and nowhere else: a type, a fn or a method, a trait, a field, a variant, a parameter" {
+        same(
+            ["Type", "Fn", "Trait", "Field", "Variant", "Param"]
+                .map((p) -> "${p}: ${refused_at("@worn_on([.${p}])\nfn w(_d: Named) {}")}")
+                .join("\n"),
+            [
+                "Type: Fn Trait Field Variant Param method const",
+                "Fn: Type Trait Field Variant Param const",
+                "Trait: Type Fn Field Variant Param method const",
+                "Field: Type Fn Trait Variant Param method const",
+                "Variant: Type Fn Trait Field Param method const",
+                "Param: Type Fn Trait Field Variant method const",
+            ].join("\n"),
+        )
+    }
+    then "it is worn in each place it says, whatever member its first seat takes" {
+        same(
+            refused_at("@worn_on([.Type, .Field])\nfn w(_f: Field) -> Marker { Marker {} }"),
+            "Fn Trait Variant Param method const",
+        )
+    }
+    then "one that says no place is worn wherever its first seat takes" {
+        same(
+            "${refused_at("fn w(_d: Named) {}")} | ${refused_at("@worn_on([])\nfn w(_d: Named) {}")}",
+            " | ",
+        )
+    }
+    then "it is told each place it may stand" {
+        same(
+            prelude_built(
+                "use @std.meta.{Named, worn_on}\n\n@worn_on([.Type, .Field])\nfn w(_d: Named) {}\n\n@w\nfn a() {}\n",
+                {"@std.meta": META},
+            )
+                .refused
+                .map((s) -> "${s.voice.said}; ${s.voice.help ?? ""}")
+                .join(" / "),
+            "`@w` marks a type or a field, and this is a `fn`; write it on a type or a field",
+        )
+    }
 }
 
 spec "annotations — the declaration a first seat takes" {

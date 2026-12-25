@@ -8,7 +8,7 @@ use @std.syntax.{SPREAD, SyntaxHead, SyntaxPiece, SyntaxSpan, SyntaxType, void_t
 use avra.{AvraAnnotation, AvraMark_argument, AvraStmt}
 use declarations.{AvraRefusal}
 use features.annotations.claims.{AvraPackage as ClaimsPackage}
-use features.annotations.marks.{AvraMarkArg, DERIVE, mark_arg}
+use features.annotations.marks.{AvraMarkArg, DERIVE, mark_arg, variants_listed}
 use features.annotations.meta_literal.{annotation_word}
 use features.annotations.voices.{
     ANNOTATIONS_ANSWER,
@@ -105,6 +105,17 @@ const WORN_ON: string = "worn_on"
 /// The mark on a fn a member wears that says what to write where it stands on anything else.
 const ELSEWHERE: string = "elsewhere"
 
+/// Where each `Wear` of `@std/meta` lets a fn be worn, by its name there.
+@source
+const WEARS: Map<string, AvraMarkPlace> = {
+    "Type": AvraMarkPlace.Type,
+    "Fn": AvraMarkPlace.Fn,
+    "Trait": AvraMarkPlace.Trait,
+    "Field": AvraMarkPlace.Field,
+    "Variant": AvraMarkPlace.Variant,
+    "Param": AvraMarkPlace.Param,
+}
+
 /// The member each `@std/meta` record a first seat is written with takes, by its name there.
 @source
 const MEMBERS: Map<string, AvraMarkPlace> = {
@@ -115,8 +126,8 @@ const MEMBERS: Map<string, AvraMarkPlace> = {
 
 /// An annotation's fn as its wearer calls it, and nothing else of its file: its name there, the file it is kept to and
 /// each type name it writes that the file takes by another, its seats' types and names — the declaration it marks first —
-/// and what that takes, its answer and whether that declares, whether it says where it is worn and what to write where it
-/// is misplaced, and the callee a call of it writes.
+/// and what that takes, its answer and whether that declares, where it says it is worn and what to write where it is
+/// misplaced, and the callee a call of it writes.
 @Encoded
 export type AvraWornFn = {
     word: string,
@@ -129,7 +140,7 @@ export type AvraWornFn = {
     answer: SyntaxType,
     declares: bool,
     exported: bool,
-    told_worn: bool,
+    worn_on: List<AvraMarkPlace>,
     misplaced: string?,
     callee: string,
 }
@@ -303,7 +314,7 @@ export impl AvraPackage {
         let ambiguous = self.ambiguous_said(file, s, word)
         if ambiguous != null { return [ambiguous!] }
         let f? = self.worn_fn(file, s, word) else { return [] }
-        let misplaced = f.misplaced_on("a `${w.kind.said()}`", null)
+        let misplaced = f.misplaced_on("a `${w.kind.said()}`", place_of(w.kind))
         if misplaced != null { return [misplaced!] }
         if f.taken == null && (f.owner.name == META || !f.known()) { return [] }
         let v? = f.receiver_said(w.kind) ?? f.answer_said() ?? f.unnamed_said(w.mark) ?? self
@@ -410,24 +421,27 @@ impl AvraWornFn {
         if taken.holds(kind) { null } else { self.misworn(kind) }
     }
 
-    /// The member its first seat takes; none where it takes none, or it says itself where it is worn.
-    fn member_taken() -> AvraMarkPlace? {
-        if self.told_worn { return null }
-        let head? = self.held(self.seats.first() ?? void_type()) else { return null }
-        if head.home().first() == META { MEMBERS.get(head.name()) } else { null }
+    /// Where it is worn and nowhere else: where it says itself, else on the member its first seat takes; none where it says
+    /// neither.
+    fn places() -> List<AvraMarkPlace> {
+        if !self.worn_on.is_empty() { return self.worn_on }
+        let head? = self.held(self.seats.first() ?? void_type()) else { return [] }
+        if head.home().first() != META { return [] }
+        [m! for m in [MEMBERS.get(head.name())] if m != null]
     }
 
-    /// Why it is worn on no `here`, which is the member `on`, or no member: none where its first seat takes that, or takes
-    /// no member at all.
+    /// Why it is worn on no `here`, which stands at `on`, or at no place a fn may name: none where it is worn there, or says
+    /// no place.
     fn misplaced_on(here: string, on: AvraMarkPlace?) -> AvraVoice? {
-        let takes? = self.member_taken() else { return null }
-        if on != null && on! == takes { return null }
+        let places = self.places()
+        if places.is_empty() || on != null && places.contains(on!) { return null }
+        let takes = places.map(it.said()).join(" or ")
         ANNOTATIONS_MEMBER.said(
             {
                 "name": self.word,
-                "takes": takes.said(),
+                "takes": takes,
                 "here": here,
-                "help": self.misplaced ?? "write it on ${takes.said()}",
+                "help": self.misplaced ?? "write it on ${takes}",
             },
         )
     }
@@ -451,9 +465,10 @@ impl AvraWornFn {
     /// Whether it answers a marker, whose reader claims what it marks.
     fn marks() -> bool { self.held(self.answer) == MARKER }
 
-    /// Whether a member may wear it: it answers a marker, takes a member first, or says itself where it is worn.
+    /// Whether a member may wear it: it is worn on one, or answers a marker and says no place.
     fn member_worn() -> bool {
-        self.marks() || self.told_worn || self.member_taken() != null
+        let places = self.places()
+        if places.is_empty() { self.marks() } else { places.any(it.member()) }
     }
 
     /// Whether it answers a list of diagnostics.
@@ -539,9 +554,19 @@ fn worn_scheme(
         answer: answer,
         declares: taken != null && owner.declares(placed, answer),
         exported: f.exported,
-        told_worn: f.marks.has(WORN_ON),
+        worn_on: [p! for a in f.marks.get(WORN_ON) ?? [] for w in variants_listed(a.word()) for p in [WEARS.get(w)] if p != null],
         misplaced: f.marks.get(ELSEWHERE)?.first()?.word(),
         callee: callee,
+    }
+}
+
+/// Where an annotation on a declaration of the kind `k` stands; none where a fn can name no such place.
+fn place_of(k: AvraItemKind) -> AvraMarkPlace? {
+    match k {
+        .Type or .Enum or .Component -> AvraMarkPlace.Type,
+        .Fn -> AvraMarkPlace.Fn,
+        .Trait -> AvraMarkPlace.Trait,
+        .Impl or .Const or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> null,
     }
 }
 

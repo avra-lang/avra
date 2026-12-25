@@ -7,21 +7,30 @@ use @std.engine.marks.{by_key, question}
 use @std.meta.{quoted}
 use @std.syntax.{SyntaxHead}
 use avra.{AvraAnnotation, parsed}
-use features.annotations.generated.{AvraAskWay, AvraGeneratorAsk, bodiless}
+use features.annotations.bodies.{bodiless}
+use features.annotations.generated.{AvraAskWay, AvraGeneratorAsk}
 use features.annotations.laws.{labelled}
 use features.annotations.marks.{mark_arg}
 use features.annotations.recipes.{answer_recipe}
-use features.annotations.meta_literal.{AvraSiteSeat, annotation_word, annotations_written}
+use features.annotations.meta_literal.{
+    AvraSiteSeat,
+    annotation_word,
+    annotations_written,
+    site_value,
+}
 use imports.{brought_by}
 use items.{
     AvraGeneratorCall,
+    AvraHome,
     AvraImport,
     AvraModulePath,
     AvraSourceFile,
     META,
     avra_head,
+    avra_home_of,
     statements,
 }
+use meta_value.{AvraMetaValue}
 use package.{AvraAnnotated, AvraPackage}
 
 /// What the word an annotation is written by names, and the module an import takes it from, where one does.
@@ -103,10 +112,41 @@ export impl AvraPackage {
     @by_key
     fn brought_read(file: AvraSourceFile) -> Map<string, AvraImport> { brought_by(self.surface(file).faces) }
 
-    /// The argument `word` as an annotation of the file `file` hands it on: the declaration of the file it names, as a
+    /// The argument `word` as an annotation of the file `file` hands it on: the declaration it names, as a
     /// generator reads one; the literal a const it names is; else as written.
     @question
-    fn argument_spoken(file: AvraSourceFile, word: string) -> string { self.declaration_value(file, word)?.spoken() ?? self.const_spoken(file, word) ?? word }
+    fn argument_spoken(file: AvraSourceFile, word: string) -> string { self.declaration_named(file, word)?.spoken() ?? self.const_spoken(file, word) ?? word }
+
+    /// What a generator reads of the declaration the name `word`, written in the file `file`, names, wherever that stands;
+    /// none where it names none a generator reads.
+    fn declaration_named(file: AvraSourceFile, word: string) -> AvraMetaValue? {
+        let head = self.written_head(file, word)
+        let home? = avra_home_of(head) else { return null }
+        AvraPackage { name: home.package }.declaration_written(home, head.name(), self.name)
+    }
+
+    /// What a generator asked in the package `by` reads of what is declared as `name` at `home`: one answer a name, so an edit
+    /// elsewhere in its files moves no reader of it.
+    @question
+    fn declaration_written(home: AvraHome, name: string, by: string) -> AvraMetaValue? { self.homed_files(home, name).find_map((f) -> self.declaration_value(f, name, by)) }
+
+    /// The `@std.meta` value of what the file `file` declares as `word`, a `collect enum`'s variants what it gathers, each with
+    /// the traits this package and the package `by` implement for it — what a generator reads of a declaration an annotation
+    /// names, and what a collect gathers of a type; none where the file declares no such name a generator reads. It names no
+    /// place: none of its file's is one of what asks.
+    fn declaration_value(file: AvraSourceFile, word: string, by: string) -> AvraMetaValue? {
+        let i? = self.read(file).items.find(it.face.declared.name == word) else { return null }
+        let text = i.sited(self.text(file))
+        let gathered = if i.face.gathers == null { [] } else { self.collect_variants(file, text) }
+        let beside = (name: string) -> if by == self.name { [] } else { AvraPackage { name: by }.impls_written_at(name) ?? [] }
+        site_value(
+            text,
+            null,
+            self.reach_of(file, word, text).reading() with { home: self.declared_home(file), keys: self.site_keys(file, text), variants: gathered.map(
+                (v) -> v with { file: "", impls: v.impls.concat(beside(v.name)).distinct() },
+            ) },
+        )
+    }
 
     /// Each argument the annotations `marks`, written by the name `name` in the file `file`, hand their fn: where its seat takes
     /// a field, that field of what they mark; else as `argument_spoken` tells it.

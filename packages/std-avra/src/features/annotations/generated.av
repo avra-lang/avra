@@ -30,6 +30,7 @@ use avra_text.{grammars_declared}
 use declarations.{AvraRefusal, declared_name}
 use imports.{ITSELF, modules_of, refusal_at, said_of}
 use features.annotations.asked_ahead.{made_together}
+use features.annotations.bodies.{AvraVoicedAt as WrittenVoicedAt, bodiless}
 use features.annotations.marks.{
     AvraMarkedMethod,
     DERIVE,
@@ -48,7 +49,7 @@ use features.annotations.recipes.{
 }
 use features.annotations.refused.{AvraProblem, AvraVoicedAt}
 use features.annotations.tool_answer.{AvraToolAnswer, tool_answer}
-use features.annotations.type_reach.{AvraTypePlace, AvraTypeReach}
+use features.annotations.type_reach.{AvraTypeNode, AvraTypePlace, AvraTypeReach}
 use features.annotations.tool_reach.{AvraToolReached, module_named, reached_astray, tool_reads}
 use features.annotations.voices.{ANNOTATIONS_OVERRAN, companion_unreached, generator_worldly}
 use homes.{AvraPackage as HomedPackage, PRELUDE}
@@ -73,7 +74,6 @@ use items.{
     statements,
 }
 use layouts.{avra_payloads}
-use meta_value.{AvraMetaValue}
 use lifts.{AvraLift}
 use features.annotations.meta_literal.{
     AvraSiteSeat,
@@ -84,7 +84,6 @@ use features.annotations.meta_literal.{
     site_literal,
     site_named,
     site_seat,
-    site_value,
 }
 use package.{
     AvraItemName,
@@ -129,7 +128,7 @@ export type AvraGeneratorAsk = {
     /// The file the site stands in, as the engine spells a place: what names the declarations made of it apart from
     /// another file's.
     file: string = "",
-    /// The annotation's own arguments, as the tool hands them on after the site: one naming a declaration of its file
+    /// The annotation's own arguments, as the tool hands them on after the site: one naming a declaration
     /// that declaration as a generator reads it, one naming a const the literal it is, any other as written.
     arguments: List<string> = [],
     /// The type the site is a method of; none for any other site.
@@ -906,22 +905,22 @@ export impl AvraPackage {
     @question
     fn settle_types(file: AvraSourceFile) -> List<AvraTypePlace> {
         let seen = self.types_about(file)
-        let text_of = (n: string) -> seen.get(n) ?? self.type_read(part_of(file.path()), n)
-        [t!.place()! for n in walked(seen.keys(), (n) -> named_types(text_of(n)?.text ?? "")).keys() for t in [text_of(n)] if t != null]
+        let node = (n: string) -> seen.get(n) ?? self.type_node(file, n)
+        [t!.place for n in walked(seen.keys(), (n) -> node(n)?.names ?? []).keys() for t in [node(n)] if t != null]
     }
 
     /// What the file `file` reads each type name as, written or made: its own of that name, else the one it imports, else
     /// its module's, else the prelude's.
     @question
     @whole("a const's tool is handed all a file sees, and two files' are held side by side")
-    fn types_seen(file: AvraSourceFile) -> Map<string, AvraSited> {
-        let own = (f: AvraSourceFile) -> self.paired_with(f).map(self.types_written)
+    fn types_seen(file: AvraSourceFile) -> Map<string, AvraTypeNode> {
+        let own = (f: AvraSourceFile) -> self.paired_with(f).map(self.type_nodes)
         let beside = self
             .module_files(module_of(file.path(), self.source_root()))
             .filter(it != file.origin())
             .flat_map(own)
-        let floor = if self.name == PRELUDE { [] } else { [AvraPackage { name: PRELUDE }.written_types()] }
-        mut out: Map<string, AvraSited> = {}
+        let floor = if self.name == PRELUDE { [] } else { AvraPackage { name: PRELUDE }.listed().map(AvraPackage { name: PRELUDE }.type_nodes) }
+        mut out: Map<string, AvraTypeNode> = {}
         for layer in floor
             .concat(beside)
             .concat([self.types_brought(file.origin())])
@@ -932,8 +931,8 @@ export impl AvraPackage {
     /// Each type the written file `file` imports, by the name it takes it as, written or made.
     @question
     @whole("all a file imports is laid among what it sees")
-    fn types_brought(file: AvraSourceFile) -> Map<string, AvraSited> {
-        mut out: Map<string, AvraSited> = {}
+    fn types_brought(file: AvraSourceFile) -> Map<string, AvraTypeNode> {
+        mut out: Map<string, AvraTypeNode> = {}
         for face in self.surface(file).faces {
             let i? = face.import else { continue }
             for local in face.brings {
@@ -989,6 +988,7 @@ export impl AvraPackage {
                     home: self.declared_home(f),
                     file: self.in_package(f).shown(),
                     keys: self.site_keys(f, written),
+                    impls: self.impls_of(f, i.face),
                     at: self.in_package(f),
                 }
                 out = out.inserted(
@@ -1107,7 +1107,8 @@ export impl AvraPackage {
         AvraRefusal,
     > {
         let from = self.read(file).items[at].from()
-        [if said == null { refusal_at(ITSELF, at, r.voice) } else { self.refused_within(ITSELF, file, said!) } for r in made.refusals(self.whole_ask(file, by)) for said in [if by.way == AvraAskWay.Method { null } else { r.placed(from) }]]
+        let written = self.asking_texts_at(file, by.item)!
+        [if said == null { refusal_at(ITSELF, at, r.voice) } else { self.refused_within(ITSELF, file, said!) } for r in made.refusals(self.whole_ask(file, by)) for said in [if by.way == AvraAskWay.Method { null } else { r.in_written(written).placed(from) }]]
     }
 
     /// What the annotations of the file `file` make, as one text: each declaration made, in the order its item
@@ -1232,18 +1233,6 @@ export impl AvraPackage {
     /// The site of the ask `by` of the file `file` as the file writes it, a fn's body with it: what the ask leaves out,
     /// so read where a twin is made of it, never told by the ask.
     fn site_written(file: AvraSourceFile, by: AvraAsking) -> string { self.asking_texts_at(file, by.item)! }
-
-    /// The `@std.meta` value of what the file `file` declares as `word` — what a generator reads of a declaration an
-    /// annotation names, and what a collect gathers of a type; none where the file declares no such name a generator reads.
-    fn declaration_value(file: AvraSourceFile, word: string) -> AvraMetaValue? {
-        let i? = self.read(file).items.find(it.face.declared.name == word) else { return null }
-        let text = i.sited(self.text(file))
-        site_value(
-            text,
-            null,
-            self.reach_of(file, word, text).reading() with { home: self.declared_home(file), keys: self.site_keys(file, text) },
-        )
-    }
 
     /// The declaration each annotation written in `site`, an item of the file `file`, names there — what its name
     /// names among written names, so asking it never asks what a generator makes — by the annotation's place in the
@@ -1373,17 +1362,6 @@ fn fn_as(site: string, name: string) -> string? {
     "${site.substring(whole.from, named.from)}${name}${site.substring(named.to, whole.to)}"
 }
 
-/// The declaration `site` as a generator is handed it: a fn with an empty body, for `@std.meta`'s `Fn` holds none, so
-/// what a generator makes never turns on one and an edit in it asks none again. What is written inside a body, a doc or
-/// a mark among it, is none of the fn's own and goes with it. A fn that has no body stays one that has none; any other
-/// declaration stands as written.
-export fn bodiless(site: string) -> string {
-    let d? = statements(parsed(site)).first()?.decl() else { return site }
-    let block? = d.fn_()?.block() else { return site }
-    let at? = d.tree.span_of(block.at) else { return site }
-    "${site.substring(0, at.from)}{}${site.substring(at.to, site.length)}"
-}
-
 /// The items of the text `made` made carrying the mark `mark`, in order.
 fn marked_items(made: Woven, mark: string) -> List<AvraItem> {
     read_tree(parsed_with(made.text, grammars_declared(made.text))).items.filter(
@@ -1429,7 +1407,7 @@ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string? 
     if made.any(it == null) { return null }
     [
         "use @std.io.{write_text}",
-        "use @std.meta.{Annotation, Code, Diagnostic, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, refusals_written, refuse, woven_joined}",
+        "use @std.meta.{Annotation, Code, Diagnostic, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Trait, Type, Variant, Woven, refusals_written, refuse, woven_joined}",
         "use @std.errors.{Loc}",
         [import_of(a, local(a)) for a in asks].distinct().join("\n"),
         "",
@@ -1688,7 +1666,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
     let named = calls.map(it.local())
     [
         "use @std.io.{env, processor_bounded, read_text, write_text}",
-        "use @std.meta.{Annotation, Asked, AskedSite, Code, Declarations, Diagnostic, Directive, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, asks_in, code_hash, declarations_given, literal_headed, names_asked, refusals_written, refuse, woven_joined}",
+        "use @std.meta.{Annotation, Asked, AskedSite, Code, Declarations, Diagnostic, Directive, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Trait, Type, Variant, Woven, asks_in, code_hash, declarations_given, literal_headed, names_asked, refusals_written, refuse, woven_joined}",
         if lifts.any(it.asks) { "use @std.meta.{contained}" } else { "" },
         "use @std.errors.{Loc}",
         generators
@@ -1792,7 +1770,7 @@ fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.ma
 /// answer a `@std.meta` declaration read as source.
 export fn printable(ask: AvraGeneratorAsk) -> bool { call_of(ask) != null && ask.handed() != null }
 
-/// Whether the site of `ask` is a declaration a generator reads: a record, an enum or a fn.
+/// Whether the site of `ask` is a declaration a generator reads: a record, an enum, a trait or a fn.
 export fn site_readable(ask: AvraGeneratorAsk) -> bool { ask.handed() != null }
 
 /// The fn `made_<i>` of a tool: the types its site reaches and the fns its annotations name handed to the runtime —
@@ -1858,11 +1836,20 @@ export fn named_types(text: string) -> List<string> {
     [h.name() for f in read_tree(parsed_with(text, words)).items.map(it.face) for t in face_types(f) for h in t.heads()]
 }
 
-/// The types the seats and answer of each fn the text `site` declares name: what a fn generator's site reaches beside
-/// its owner.
+/// The types the seats and answer of each fn the text `site` declares, itself or in a trait, name: what such a site
+/// reaches beside its owner.
 fn seat_types(site: string) -> List<string> {
     let words = grammars_declared(site)
-    [h.name() for f in read_tree(parsed_with(site, words)).items.map(it.face) if f.declared.kind == AvraItemKind.Fn for s in [f.signature] if s != null for h in s!.ty.heads()]
+    [h.name() for f in read_tree(parsed_with(site, words)).items.map(it.face) for t in fn_types(f) for h in t.heads()]
+}
+
+/// The type of each fn the face `f` declares: a fn's own, a trait's methods'; none for any other.
+fn fn_types(f: AvraFace) -> List<SyntaxType> {
+    match f.declared.kind {
+        .Fn -> if f.signature == null { [] } else { [f.signature!.ty] },
+        .Trait -> f.members.map(it.scheme.ty),
+        .Type or .Enum or .Component or .Impl or .Const or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> [],
+    }
 }
 
 /// The types a type or enum's face holds: each field's, each variant's payloads, the shape it stands over.

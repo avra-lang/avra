@@ -1,0 +1,155 @@
+//! THE SET LAW: a context set where nothing it is in force over reads it changes nothing.
+//!
+//! COST: a set its own block reads after it is settled by typing. Of any other typing names the fns called after it; the package
+//! follows those as far as the first that may read the context, each looked at as typed before what it calls is resolved, and
+//! lowers the definition that sets it only where none does: where there is a mistake to say.
+use @std.syntax.{SyntaxHead, SyntaxLowering, SyntaxTree}
+use avra.{
+    AvraPostfix,
+    parse_avra_rule_id_component_,
+    parse_avra_rule_id_ctx_read,
+    parse_avra_rule_id_ctx_set,
+    parse_avra_rule_id_postfix,
+}
+use called.{AvraTypedFile as CalledFile}
+use calls.{AvraCallSite}
+use features.ctxs.lowers.{context_named}
+use parks.{AvraBodyCalls, AvraReach, body_calls, body_calls_of, reads_it_here}
+use features.ctxs.voices.{context_set_unread}
+use feature.{ANSWERS_ROLE}
+use items.{AvraSaid, AvraSymbol}
+use laws.{AvraFault, AvraOwed, AvraTelling, law}
+use lowers.{enclosing, played}
+use names.{AVRA_SCOPING}
+use package.{AvraPackage, defining}
+use package_laws.{AvraReaching, reach_law}
+use primaries.{AvraPrimary as ReadPrimary}
+use readings.{AVRA_LOWERING}
+use types.{AvraTypedFile}
+
+/// The context the node `e` of `t` sets inside a body whose block does not itself read it after, left with the fns called there:
+/// its package knows whether one reads it.
+@law(parse_avra_rule_id_ctx_set)
+fn set_left(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let l = AVRA_LOWERING
+    if !in_force(tree, l, e) { return [] }
+    let name = context_named(tree, l, e)
+    let after = rest_of_block(tree, e)
+    if after.any(
+        (n) -> tree.rule_of(n) == parse_avra_rule_id_ctx_read && context_named(tree, l, n) == name,
+    ) { return [] }
+    [
+        AvraFault {
+            at: e,
+            voice: context_set_unread(name),
+            told: AvraTelling.Unread(t.called_among_nodes(after)),
+        },
+    ]
+}
+
+/// Each context the definition `d` sets inside a body that nothing after it in its block can read.
+@reach_law
+fn sets_unread(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> {
+    let left = d.read.types.owed.filter((o) -> p.far_from_read(d, o))
+    if left.is_empty() { return [] }
+    let own = p.resolution(d.file, d.texts, null)
+    if !own.refused.is_empty() { return [] }
+    let t = d.read.meant.tree
+    let blocks = t.enclosing(AVRA_SCOPING.rules.scope)
+    [o.said for o in left if !p.read_after(o.by, blocks[o.by], p.context_set_at(d, o.by), own.sites) &&
+        !p.places_views(t, o.by)]
+}
+
+impl AvraTypedFile {
+    /// Each fn a call at one of the nodes `among` names.
+    fn called_among_nodes(among: List<int>) -> List<AvraSymbol> {
+        [s! for n in among if self.callee_of(n) != null for c in [self.called_at(n)] if c != null for s in [self.symbol_called(c!)] if s != null]
+            .distinct()
+    }
+}
+
+/// The nodes after the node `e` of `t` in its block.
+fn rest_of_block(t: SyntaxTree, e: int) -> List<int> {
+    let block = t.enclosing(AVRA_SCOPING.rules.scope)[e]
+    [n for n in (e + 1)..(if block < 0 { t.count() } else { block })]
+}
+
+/// Whether the context set at `e` of `t` stands in a body or a component, whose rest it is in force over.
+fn in_force(t: SyntaxTree, l: SyntaxLowering, e: int) -> bool {
+    enclosing(t, e).any(
+        (n) -> played(t, l, n, ANSWERS_ROLE) || t.rule_of(n) == parse_avra_rule_id_component_,
+    )
+}
+
+impl AvraPackage {
+    /// The context the node `e` of the definition `d` sets.
+    fn context_set_at(d: AvraReaching, e: int) -> SyntaxHead {
+        self.head_in(d.file, context_named(d.read.meant.tree, AVRA_LOWERING, e))
+    }
+
+    /// Whether `o` is a set `d` leaves whose calls, by their names, reach nothing that reads it.
+    fn far_from_read(d: AvraReaching, o: AvraOwed) -> bool {
+        match o.told {
+            .Unread(calls) -> !reads_ahead(
+                [AvraReach { symbol: s, package: self.name } for s in calls],
+                self.context_set_at(d, o.by),
+            ),
+            rest -> false,
+        }
+    }
+
+    /// Whether a call site after node `set` and inside the block `block` — the whole definition where it is -1 — can
+    /// read the context `context`.
+    fn read_after(set: int, block: int, context: SyntaxHead, sites: List<AvraCallSite>) -> bool {
+        let after = [s.resolved.reaches() for s in sites if s.node > set && (block < 0 || s.node < block)]
+        let own = body_calls(after, self.name, false)
+        reads_it(own, context) || reads_ahead(own.defined, context)
+    }
+}
+
+/// Whether the body calling `b` can itself read the context `context`: it does, or calls a value of fn type.
+fn reads_it(b: AvraBodyCalls, context: SyntaxHead) -> bool { b.closure || reads_it_here(b, context) }
+
+/// Whether a fn `start` reaches can read the context `context`, the nearest asked first: one that does ends the walk, and most
+/// sets are read close by.
+fn reads_ahead(start: List<AvraReach>, context: SyntaxHead) -> bool {
+    if start.any((r) -> may_read_itself(r, context)) { return true }
+    mut seen: Map<AvraReach, bool> = {}
+    mut found = start
+    mut at = 0
+    while at < found.length {
+        let r = found[at]
+        at = at + 1
+        if seen.has(r) { continue }
+        seen.set(r, true)
+        let b = body_calls_of(r)
+        if reads_it(b, context) || b.defined.any((n) -> !seen.has(n) && may_read_itself(n, context)) { return true }
+        found.extend(b.defined)
+    }
+    false
+}
+
+/// Whether the body of the fn `r` reaches itself, as typing keeps it, writes a read of the context `context` or calls a fn it
+/// was handed, which may read it: none written in a closure of it, which runs only where it is called.
+fn may_read_itself(r: AvraReach, context: SyntaxHead) -> bool {
+    let d? = defining(r.symbol, r.package).first() else { return false }
+    let owner = AvraPackage { name: d.package }
+    let t = owner.typed_file(d.file, owner.definition_texts(d)).meant.tree
+    let f? = owner.fn_of(d, r.symbol, t)?.f else { return false }
+    let l = AVRA_LOWERING
+    let own = (n) -> enclosing(t, n).find((a) -> played(t, l, a, ANSWERS_ROLE)) == f.at
+    let handed = [b!.written() for p in f.param() for b in [p.bound()] if b != null]
+    let reads = (n) -> t.rule_of(n) == parse_avra_rule_id_ctx_read &&
+        owner.head_in(d.file, context_named(t, l, n)) == context
+    let calls = (n) -> t.rule_of(n) == parse_avra_rule_id_postfix &&
+        calls_one(AvraPostfix { tree: t, at: n }, handed)
+    (f.at - t.size(f.at) + 1..f.at).any((n) -> (reads(n) || calls(n)) && own(n))
+}
+
+/// Whether the path `p` calls one of the names `among` first.
+fn calls_one(p: AvraPostfix, among: List<string>) -> bool {
+    let callee? = p.primary() else { return false }
+    let name? = callee.read_name() else { return false }
+    among.contains(name) && p.step().first()?.called() != null
+}

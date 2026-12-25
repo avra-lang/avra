@@ -1,0 +1,75 @@
+// A generator that made nothing, read from another package: check and build refuse the reader for it, at its mark, once, and
+// no reader of another file.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, generating, per_ask}
+use package.{AvraPackage, AvraSources}
+
+const META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+const GEN: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// `@q.lib`: a marked type, a file whose fn makes one, one that takes the type alone, and one that names nothing of it.
+const LIB: Map<string, string> = {
+    "src/kinds.av": "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n\nexport fn one() -> T { T { k: 1 } }\n",
+    "src/far.av": "use kinds.{T, one}\n\nexport type Holds = { t: T }\n\nexport fn held() -> Holds { Holds { t: one() } }\n\nexport fn calm() -> int { 1 }\n",
+    "src/short.av": "use kinds.{T}\n\nexport fn short() -> int { T { k: 1 }.n() }\n",
+    "src/plain.av": "export fn plain() -> int { 1 }\n",
+}
+
+/// The package `name` standing in the engine here, holding `files`.
+fn standing(name: string, files: Map<string, string>) {
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package(name).at(path), text) }
+    AvraPackage { name: name }.list(AvraSources { root: "src", paths: files.keys() })
+}
+
+/// What `app`, its entry written `main`, is refused by a check and by a build where `@q.lib`'s one generator answers `made`, and
+/// how many times the check asked it.
+fn told(main: string, made: AvraGenerated = AvraGenerated.Stopped("a trap")) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> made)
+    standing("@std.meta", {"src/meta.av": META})
+    standing("@q.gen", {"src/gen.av": GEN})
+    standing("@q.lib", LIB)
+    standing("app", {"src/main.av": main})
+    let app = AvraPackage { name: "app" }
+    let checked = app.checked().map((s) -> "${s.file.shown()}: ${s.voice.said}").join("; ")
+    let asked = ctx.engine.worked().filter(it.ends_with(":AvraGeneratorAsk.answered")).length
+    let built = app.program("src/main.av").refused.map(it.voice.said).join("; ")
+    "check [${checked}] build [${built}] ${asked} asked"
+}
+
+/// What both say where the reader is refused for the generator.
+const REFUSED: string = "check [@q.lib/src/kinds.av: a trap] build [a trap] 1 asked"
+
+spec "a generator that made nothing, in a package beside" {
+    then "refuses who calls what it owed" { same(told("use @q.lib.kinds.{one}\n\nlet _ = one().n()\n"), REFUSED) }
+    then "refuses who calls a fn of its file" { same(told("use @q.lib.kinds.{one}\n\nlet _ = one()\n"), REFUSED) }
+    then "refuses who takes the type alone" { same(told("use @q.lib.kinds.{T}\n\nlet _ = T { k: 1 }.n()\n"), REFUSED) }
+    then "refuses who reaches its file through another" { same(told("use @q.lib.far.{held}\n\nlet _ = held().t.n()\n"), REFUSED) }
+    then "refuses who lacks what it owed of a type it reaches through another's" {
+        same(
+            told("use @q.lib.far.{Holds}\n\nfn f(h: Holds) -> int { h.t.n() }\n\nlet _ = f\n"),
+            REFUSED,
+        )
+    }
+    then "refuses who runs what lacks it" { same(told("use @q.lib.short.{short}\n\nlet _ = short()\n"), REFUSED) }
+    then "refuses nobody who takes its type and lacks nothing" {
+        same(told("use @q.lib.kinds.{T}\n\nlet _ = T { k: 1 }.k\n"), "check [] build [] 1 asked")
+    }
+    then "refuses nobody who asks another fn of a file that names it" {
+        same(told("use @q.lib.far.{calm}\n\nlet _ = calm()\n"), "check [] build [] 1 asked")
+    }
+    then "refuses no reader of a file that names nothing of it" {
+        same(told("use @q.lib.plain.{plain}\n\nlet _ = plain()\n"), "check [] build [] 1 asked")
+    }
+    then "that ran refuses nobody" {
+        same(
+            told("use @q.lib.far.{held}\n\nlet _ = held()\n", AvraGenerated.Made([])),
+            "check [] build [] 1 asked",
+        )
+    }
+}

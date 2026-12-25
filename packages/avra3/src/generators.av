@@ -62,6 +62,7 @@ use @std.engine.ran.{image_code}
 use @std.process.{
     Command,
     Env,
+    Exit,
     Outcome,
     Output,
     ProcessError,
@@ -445,7 +446,7 @@ enum ToolBuild {
 fn build_ended(o: Outcome, refusal: string, named: string) -> ToolBuild {
     if o.exit is .Clean { return ToolBuild.Standing(o.out.stdout.trim()) }
     ended_with(o)
-    let why = unbuilt(refusal, o.out.stderr, (w) -> unrun(named, w))
+    let why = unbuilt(refusal, ended_said(o.exit, o.out.stderr), (w) -> unrun(named, w))
     if why.stopped() { ToolBuild.Stopped(why.failure()!) } else { ToolBuild.Refused(why.failure()!) }
 }
 
@@ -481,7 +482,7 @@ fn tool_ran(
 ) -> List<AvraAnswered> {
     let out = match ran {
         .Ok(o) -> o,
-        .Err(.Failed(_, o)) -> o,
+        .Err(.Failed(how, o)) -> o with { stderr: ended_said(how, o.stderr) },
         .Err(e) -> Output { stdout: "", stderr: e.describe().message, truncated: false },
     }
     let made = files.map(it.answered()).take_while(it != null).map(it!)
@@ -599,6 +600,20 @@ fn stopped(at: int, of: int, said: string) -> string {
     if said.trim().is_empty() { "it said nothing" } else { said.trim() }
 }
 
+/// The status a trap ends a program by.
+const TRAPPED: int = 2
+
+/// What a program that ended as `how` says of it, having written `said`: a trap's own line first.
+fn ended_said(how: Exit, said: string) -> string { if how == Exit.Code(TRAPPED) { ended_first(said) } else { said } }
+
+/// What a program that trapped wrote, `said`, the trap's line first: the last it wrote, its words and their place, then
+/// whatever it wrote before.
+fn ended_first(said: string) -> string {
+    let lines = said.trim().split("\n")
+    let before = lines.take(lines.length - 1).join("\n").trim()
+    if before.is_empty() { said.trim() } else { "${lines.last() ?? ""}\nbefore that, it wrote:\n${before}" }
+}
+
 /// Each ask of `g` answered `why`, none made: said where the tool `owed` was to be built, since a program that reads nothing
 /// its generators make hears of it nowhere else.
 fn unmade(g: ToolAsks, owed: Result<ToolOwed, ToolBuild>, why: AvraGenerated) -> List<AvraAnswered> {
@@ -606,7 +621,8 @@ fn unmade(g: ToolAsks, owed: Result<ToolOwed, ToolBuild>, why: AvraGenerated) ->
     g.asks.map((_a) -> unasking(why))
 }
 
-/// What is said of a tool that was not built, for `why`: the first line, which names it and its first refusal.
+/// What is said of a tool that was not built, for `why`: the first line, which names it and its first refusal, or the trap
+/// that ended it.
 fn tool_unbuilt(why: string) -> string { "a generator tool was not built: ${why.split("\n").first() ?? ""}" }
 
 /// What is said of annotations whose tool cannot be written.
@@ -616,7 +632,7 @@ fn no_site(asks: List<AvraGeneratorAsk>, named: string) -> string {
         if !a.package_stands { return "`${named}` names no generator: no package `${a.package}` stands here" }
         return "`${named}` names no generator: `${a.package}` declares no `${a.name}`"
     }
-    if !site_readable(a) { return "`${named}` makes nothing a tool can print: its item is no record, enum or fn" }
+    if !site_readable(a) { return "`${named}` makes nothing a tool can print: its item is no record, enum, trait or fn" }
     "`${named}` makes nothing a tool can print: its fn answers no `@std.meta` declaration"
 }
 

@@ -45,8 +45,6 @@ use tabled.{tabled_at}
 use worded.{AvraMeantRules, REF, expanded_fill, expansion_key, grammar_read, worded_at}
 use @std.relation.engine.{list_cell}
 use @std.text.{LineStarts, line_starts}
-use features.ctxs.lowers.{context_named}
-use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use lowers.{
     AvraBuilt,
     AvraBuiltSaid,
@@ -63,12 +61,10 @@ use lowers.{
     avra_piece,
     avra_program,
     avra_resolution,
-    enclosing,
     folded,
     frame_piece_direct,
     let_through,
     no_frame_reads,
-    played,
     unread_in,
 }
 use code_hash.{code_hashes_answered}
@@ -99,6 +95,7 @@ use features.collected.laws.{AvraPackage as CollectedPackage}
 use features.annotations.laws.{AvraTaken, TAKEN}
 use features.annotations.told.{AvraPackage as ToldPackage}
 use features.annotations.composed.{AvraPackage as ComposedPackage}
+use features.annotations.unmade.{AvraPackage as UnmadePackage}
 use tool_site.{AvraPackage as ToolSitePackage}
 use parks.{
     AvraBodyCalls,
@@ -108,7 +105,6 @@ use parks.{
     body_calls_of,
     body_reaches,
     reads_here,
-    reads_it_here,
     rows_called,
 }
 use features.consts.circles.{AvraPackage as CirclesPackage}
@@ -190,19 +186,15 @@ use layer_index.{
     AvraFacesFrom,
     AvraHeadSources,
     layer_keys,
-    AvraLayerIndex,
-    beyond_index,
-    carried_index,
     filled_in,
     outlines_of,
-    taken_index,
     types_from,
     words_from,
 }
 use importing.{AvraPackage as ImportingPackage}
 use laid_reads.{AvraPackage as LaidPackage, laid_at_home}
 use layouts.{LIST, avra_defaulted, avra_seats}
-use quote_holes.{AvraHoleFill}
+use features.quotes.holes.{AvraHoleFill}
 use names.{AVRA_SCOPING, OWNED, avra_resolved, names_in, names_once}
 use names_apart.{AvraPackage as NamedPackage}
 use run_order.{in_file_order, in_run}
@@ -245,7 +237,6 @@ use types.{
     prelude_layer,
 }
 use verbs.{AvraVerbFile, verbs_of}
-use readings.{AVRA_LOWERING}
 
 /// A package, by its name.
 @Encoded
@@ -831,12 +822,11 @@ impl AvraPackage {
     }
 
     /// Whether the layer `key` declares the head `h`, a const whose type is not written among them.
-    fn layer_declares(key: AvraLayerKey, h: SyntaxHead) -> bool { self.layer_index(key)?.answered?.has(h) ?? self.layer_for(key, h).declares(h) }
+    fn layer_declares(key: AvraLayerKey, h: SyntaxHead) -> bool { if key.held_whole() { self.layer_for(key, h).declares(h) } else { self.row_in(key, h)?.answered ?? false } }
 
     /// Whether the const `h` the layer `key` declares is exported; none where it declares no const of that head.
     fn layer_const(key: AvraLayerKey, h: SyntaxHead) -> bool? {
-        let index? = self.layer_index(key) else { return self.layer_for(key, h).consts.get(h) }
-        index.consts.get(h)
+        if key.held_whole() { self.layer_for(key, h).consts.get(h) } else { self.row_in(key, h)?.const_exported }
     }
 
     /// What the node `e` of `t`, in the file `file`, stands for where it means another: a table the list it spells, a
@@ -1228,20 +1218,11 @@ impl AvraPackage {
             .concat(self.typed_placed(self.sources()))
             .concat(self.companions_unreached([AvraPart.Package]))
             .concat(self.unsettled_placed(self.consts_unsettled()))
+            .concat(self.unmade_beneath())
         causes_first(
             if !said.is_empty() && said.all(it.voice.cause is .Follows) { said.concat(self.unread_beneath()) } else { said },
             (s) -> s.voice,
         )
-    }
-
-    /// What the packages this one reads, however far, hold that does not read: the cause of what is said here where all of
-    /// it follows from another mistake.
-    fn unread_beneath() -> List<AvraPlacedSaid> {
-        let read = self
-            .imported()
-            .flat_map((i) -> AvraPackage { name: i }.linked_packages(null))
-            .distinct()
-        [s for p in read if p != self.name for s in AvraPackage { name: p }.unread_placed()]
     }
 
     /// The files of the program whose entry is the written file `entry` that are its own source: every written file of
@@ -1394,7 +1375,7 @@ impl AvraPackage {
     /// the places `h`'s declarations stand, the same for every file that reads `h` there. None where it declares no `h`.
     fn standing(key: AvraLayerKey, h: SyntaxHead) -> AvraTypesAt? {
         if key.held_whole() { return AvraTypesAt.Layer(key) }
-        let at? = self.head_sources(key, h) else { return null }
+        let at? = self.sources_in(key, h) else { return null }
         AvraTypesAt.Places(at, key.parts())
     }
 
@@ -1409,11 +1390,6 @@ impl AvraPackage {
     /// What the declarations of `h` standing at `places` declare of it.
     @question
     fn placed_types(places: AvraHeadSources, h: SyntaxHead, parts: List<AvraPart>) -> AvraDeclaredTypes { types_from(places, h, self.reading_places(parts)) }
-
-    /// Where the declarations of `h` in the index layer `key` stand: one answer a head, so a name come or gone beside it
-    /// moves no reader of it.
-    @question
-    fn head_sources(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? { self.sources_in(key, h) }
 
     /// What the layer `key` declares of `h`, each read where `standing` says, and nothing where it says nowhere.
     fn entry_in(key: AvraLayerKey, h: SyntaxHead) -> AvraTypeEntry {
@@ -1486,7 +1462,7 @@ impl AvraPackage {
             .Directory(dir) -> self.standing_laid(dir, name),
             .Own(path) -> self.own_types_whole(path).values().flat_map(it.laid_named(name)),
             .Prelude or .Verbs -> self.layer(key).laid_named(name),
-            .Taken(_) or .Carried(_) or .Beyond(_) -> self.layer_index(key)?.laid_named(name) ?? [],
+            .Taken(_) or .Carried(_) or .Beyond(_) -> self.rows_named(key, name).filter(it.lays).map(it.head),
         }
     }
 
@@ -1497,7 +1473,7 @@ impl AvraPackage {
             .Directory(dir) -> self.standing_marked(dir, mark),
             .Own(path) -> self.own_types_whole(path).values().flat_map(it.marked(mark)),
             .Prelude or .Verbs -> self.layer(key).marked(mark),
-            .Taken(_) or .Carried(_) or .Beyond(_) -> self.layer_index(key)?.marked(mark) ?? [],
+            .Taken(_) or .Carried(_) or .Beyond(_) -> self.rows_whole(key).filter(it.marks.has(mark)).map(it.head),
         }
     }
 
@@ -1517,42 +1493,6 @@ impl AvraPackage {
             .Verbs -> prelude().verbs_layer(),
             .Own(_) or .Directory(_) or .Taken(_) or .Carried(_) or .Beyond(_) -> AvraDeclaredTypes {},
         }
-    }
-
-    /// The layer `key` names, where it is an index; none where it is held whole.
-    fn layer_index(key: AvraLayerKey) -> AvraLayerIndex? {
-        match key {
-            .Taken(file) -> self.index_taken(file),
-            .Carried(file) -> self.index_carried(file),
-            .Beyond(dir) -> self.index_beyond(dir),
-            .Own(_) or .Directory(_) or .Prelude or .Verbs -> null,
-        }
-    }
-
-    /// Where what the file `file` imports stands: read from the names its imports take, so an edit inside a declaration
-    /// moves nothing.
-    @question
-    fn index_taken(file: AvraSourceFile) -> AvraLayerIndex { taken_index(file, self.imports_placed(file), self.reading(parts_at(file.path()))) }
-
-    /// Where the types the names the file `file` takes are written in stand.
-    @question
-    fn index_carried(file: AvraSourceFile) -> AvraLayerIndex {
-        carried_index(
-            self.imports_placed(file),
-            self.index_taken(file),
-            self.reading(parts_at(file.path())),
-        )
-    }
-
-    /// Where what the declarations of the directory `dir` reach beyond it stands: one answer for every file of it.
-    @question
-    fn index_beyond(dir: string) -> AvraLayerIndex {
-        let parts = parts_at(dir)
-        beyond_index(
-            dir,
-            self.among(parts, self.standing_in(dir)).flat_map(self.leads_in),
-            self.reading_places(parts),
-        )
     }
 
     /// What the written file at `path` and its companions declare of each type themselves: an item more moves what reads its head alone.
@@ -1805,7 +1745,6 @@ impl AvraPackage {
             own,
             over,
             self.framed(over.sites),
-            self.sets_unread(file, texts, over.sites),
             entry,
             armed: self.armed(file),
         )
@@ -1818,30 +1757,8 @@ impl AvraPackage {
         [n for s in made if self.lambda_reads(s.closures, sites) for n in s.closures].distinct()
     }
 
-    /// The context sets of the definition made of the item texts `texts` of the file `file` that nothing after them
-    /// in their block can read, among its call sites `sites` — each by its node.
-    fn sets_unread(file: AvraSourceFile, texts: List<string>, sites: List<AvraCallSite>) -> List<
-        int,
-    > {
-        let t = self.typed_file(file, texts).meant.tree
-        let l = AVRA_LOWERING
-        let sets = [e for e in 0..t.count() if played(t, l, e, CONTEXT_SET_ROLE)]
-        if sets.is_empty() { return [] }
-        let blocks = t.enclosing(AVRA_SCOPING.rules.scope)
-        [e for e in sets if !self.read_after(e, blocks[e], self.head_in(file, context_named(t, l, e)), sites) &&
-            views_placed(t, e).is_empty()]
-    }
-
-    /// Whether a call site after node `set` and inside the block `block` — the whole definition where it is -1 — can
-    /// read the context `context`.
-    fn read_after(set: int, block: int, context: SyntaxHead, sites: List<AvraCallSite>) -> bool {
-        let after = [s.resolved.reaches() for s in sites if s.node > set && (block < 0 || s.node < block)]
-        body_reaches(
-            body_calls(after, self.name, false),
-            (b: AvraBodyCalls) -> reads_it_here(b, context),
-            (r: AvraReach) -> AvraPackage { name: r.package }.reads_of(r.symbol, context),
-        )
-    }
+    /// Whether anything after the node `at` of `t`, in the definition holding it, places a component's instance.
+    fn places_views(t: SyntaxTree, at: int) -> bool { !views_placed(t, at).is_empty() }
 
     /// Whether the body of the innermost of the closures `l`, among the call sites `sites`, can read a context.
     fn lambda_reads(l: List<int>, sites: List<AvraCallSite>) -> bool {
@@ -1850,17 +1767,6 @@ impl AvraPackage {
             body_calls(own, self.name, false),
             reads_here,
             (r: AvraReach) -> AvraPackage { name: r.package }.reads_context(r.symbol),
-        )
-    }
-
-    /// Whether the fn `symbol` names, as this package reads it, can read the context `context`: where its body — or a fn
-    /// it reaches — reads it, or calls a value of fn type.
-    @least
-    fn reads_of(symbol: AvraSymbol, context: SyntaxHead) -> bool {
-        body_reaches(
-            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
-            (b: AvraBodyCalls) -> reads_it_here(b, context),
-            (r: AvraReach) -> AvraPackage { name: r.package }.reads_of(r.symbol, context),
         )
     }
 
@@ -2038,7 +1944,7 @@ impl AvraPackage {
             args: (f.marks.get(mark) ?? []).map((a) -> self.mark_value(placed, a)),
             ty: self.read_through(p, f.signature?.spelled(placed.renamed)?.ty),
             gathered: g,
-            face: if g.faced() { self.declaration_value(p, f.declared.name ?? "") } else { null },
+            face: if g.faced() { self.declaration_value(p, f.declared.name ?? "", self.name) } else { null },
             kind: f.declared.kind,
         } for p in files if self.file_faces(p).wears(mark) for placed in [self.placed(p)] for f in placed.faces if f.marks.has(mark) for g in [gathered_of(f.declared.kind)] for s in gathered_symbols(g, f, placed, self.verb_file_of(p), self.name)]
     }

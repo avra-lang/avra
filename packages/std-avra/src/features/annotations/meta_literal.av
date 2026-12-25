@@ -1,4 +1,4 @@
-//! A DECLARATION AS A GENERATOR READS IT: its `@std.meta` value — each record, enum and fn the `@std.meta` records that
+//! A DECLARATION AS A GENERATOR READS IT: its `@std.meta` value — each record, enum, trait and fn the `@std.meta` records that
 //! make it, each type as its `Kind` and the words that kind spells, an alias the type it stands for. A generator's tool
 //! takes it spoken, as a literal in its own entry; a collect reads it laid, as the binary's own data (meta_value.av).
 use @std.engine.encoding.{Encoded}
@@ -19,6 +19,7 @@ use avra.{
     AvraFn_,
     AvraPayload,
     AvraTy,
+    AvraTrait_,
     AvraType_,
     parse_avra_rule_id_annotation,
     parse_avra_token_id_doc_comment,
@@ -51,10 +52,10 @@ use places.{seat_prop, stateful, valued}
 /// hands its generator the same value; none where no `file` is named.
 export type AvraSiteTypes = { aliases: Map<string, AvraScheme> = {}, home: string = "", file: string = "", keys: Map<int, EngineHash> = {}, impls: List<string> = [], variants: List<AvraSiteVariant> = [], rules: List<EngineHash> = [], exported: bool = false, doc: string? = null, at: AvraMetaValue = AvraMetaValue.Absent }
 
-/// A declaration a `collect enum` gathers: its name, text, module, file and annotation identities; and the file it stands
-/// in, as the package knows it.
+/// A declaration a `collect enum` gathers: its name, text, module, file, annotation identities and the traits it
+/// implements; and the file it stands in, as the package knows it.
 @Encoded
-export type AvraSiteVariant = { name: string = "", text: string, home: string = "", file: string = "", keys: Map<int, EngineHash> = {}, at: AvraPackageFile? = null }
+export type AvraSiteVariant = { name: string = "", text: string, home: string = "", file: string = "", keys: Map<int, EngineHash> = {}, impls: List<string> = [], at: AvraPackageFile? = null }
 
 /// The aliases the declarations written as `texts` make, each by its name.
 export fn site_types(texts: List<string>) -> AvraSiteTypes {
@@ -85,13 +86,19 @@ export fn site_value(text: string, owner: string? = null, types: AvraSiteTypes =
 export enum AvraSiteSeat {
     Type
     Fn
+    Trait
     Named
 }
 
 impl AvraSiteSeat {
     /// The read of `@std.meta`'s `AskedSite` that answers it.
     fn reads() -> string {
-        match self { .Type -> "as_type()", .Fn -> "as_fn()", .Named -> "as_named()" }
+        match self {
+            .Type -> "as_type()",
+            .Fn -> "as_fn()",
+            .Trait -> "as_trait()",
+            .Named -> "as_named()",
+        }
     }
 }
 
@@ -102,10 +109,15 @@ export fn site_seat(text: string) -> AvraSiteSeat? { statements(parsed(text)).fi
 fn stmt_seat(s: AvraStmt) -> AvraSiteSeat? {
     if s.plain()?.instance() ?? s.decl()?.instance() != null { return AvraSiteSeat.Named }
     let d? = s.decl() else { return null }
-    if d.fn_() == null { AvraSiteSeat.Type } else { AvraSiteSeat.Fn }
+    when {
+        d.fn_() != null -> AvraSiteSeat.Fn
+        d.trait_() != null -> AvraSiteSeat.Trait
+        _ -> AvraSiteSeat.Type
+    }
 }
 
-/// The `@std.meta` value the declaration `d` is, spoken: a record's or an enum's `Type`, a fn's `Fn`; none for any other.
+/// The `@std.meta` value the declaration `d` is, spoken: a record's or an enum's `Type`, a trait's `Trait`, a fn's `Fn`;
+/// none for any other.
 export fn decl_literal(d: AvraDecl, owner: string? = null) -> string? { AvraSiteTypes {}.decl_value(d, owner)?.spoken() }
 
 impl AvraSiteTypes {
@@ -119,7 +131,8 @@ impl AvraSiteTypes {
     }
 
     /// The `@std.meta` value the declaration `d` is, carrying the annotations `marks` written on it: a record's or an
-    /// enum's `Type`, a fn's `Fn`; none for any other. A `Type` is exported as the declaration is.
+    /// enum's `Type`, a trait's `Trait`, which carries none, a fn's `Fn`; none for any other. A `Type` is exported as the
+    /// declaration is.
     fn decl_value(d: AvraDecl, owner: string?, marks: List<AvraAnnotation> = []) -> AvraMetaValue? {
         let typed = self with { exported: d.exported() != null, at: self.place(d.tree, d.at) }
         let t = d.type_()
@@ -130,6 +143,8 @@ impl AvraSiteTypes {
         if c != null { return typed.component_value(c!, marks) }
         let g = d.collected_enum()
         if g != null { return typed.collect_value(g!, marks) }
+        let tr = d.trait_()
+        if tr != null { return typed.trait_value(tr!) }
         let f? = d.fn_() else { return null }
         (self with { at: self.head_place(f) }).fn_value(f, owner, marks)
     }
@@ -350,13 +365,37 @@ impl AvraSiteTypes {
             read.marked(s.annotation()),
             doc_of(s.tree, s.at),
             read.place(d.tree, d.at),
+            m.impls,
         )
     }
 
-    /// The fn `f` declares as a `Fn`, carrying `marks`; none for one with no name.
-    fn fn_value(f: AvraFn_, owner: string?, marks: List<AvraAnnotation>) -> AvraMetaValue? {
+    /// The trait `t` declares as a `Trait`: each fn it declares for a value, with a body or none, as its method.
+    fn trait_value(t: AvraTrait_) -> AvraMetaValue {
+        let name = t.name() ?? ""
+        let params = params_of(t.tparams())
+        let fns = [m! for s in t.block()?.stmt() ?? [] for f in [s.decl()?.fn_()] if f != null && f!.statically() == null for m in [
+            (self with { doc: doc_of(s.tree, s.at), at: self.head_place(f!) }).fn_value(
+                f!,
+                name,
+                s.annotation(),
+                params,
+            ),
+        ] if m != null]
+        AvraMetaValue.Record(
+            "Trait",
+            [
+                told("name", meta_text(name)),
+                told("at", self.at),
+                told("fns", AvraMetaValue.List(fns)),
+            ],
+        )
+    }
+
+    /// The fn `f` declares as a `Fn`, carrying `marks`, the type parameters `outer` of what declares it in scope; none for one
+    /// with no name.
+    fn fn_value(f: AvraFn_, owner: string?, marks: List<AvraAnnotation>, outer: List<string> = []) -> AvraMetaValue? {
         let name? = f.word()?.written() else { return null }
-        let params = params_of(f.tparams())
+        let params = outer.concat(params_of(f.tparams()))
         let seats = [self.param_value(b!.written(), p, params, p.writes() != null) for p in f.param() for b in [p.bound()] if b != null]
         let k = self.kind_written(f.ty(), params, Kind.Void)
         AvraMetaValue.Record(
@@ -591,8 +630,8 @@ impl AvraSiteTypes {
     }
 }
 
-/// A `Variant` named `name` carrying the types `payload` spells, its payload's `fields`, its `marked` annotations, its `doc`
-/// and its place `at`.
+/// A `Variant` named `name` carrying the types `payload` spells, its payload's `fields`, its `marked` annotations, its `doc`,
+/// its place `at` and the traits `impls` a gathered one implements.
 fn variant_of(
     name: string,
     payload: List<AvraMetaValue>,
@@ -600,6 +639,7 @@ fn variant_of(
     marked: List<AvraMetaField>,
     doc: string?,
     at: AvraMetaValue,
+    impls: List<string> = [],
 ) -> AvraMetaValue {
     let made = [
         told("name", meta_text(name)),
@@ -609,7 +649,9 @@ fn variant_of(
     ]
     AvraMetaValue.Record(
         "Variant",
-        made.concat(marked).concat([told_text("doc", doc), told("impls", meta_texts([]), false)]),
+        made
+            .concat(marked)
+            .concat([told_text("doc", doc), told("impls", meta_texts(impls), !impls.is_empty())]),
     )
 }
 

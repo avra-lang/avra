@@ -56,7 +56,7 @@ export enum AvraFacesFrom {
 
 /// What the declarations of one head at a place say of it to an index: whether it is a trait, is answered, is laid out,
 /// whether a const of it is exported, and the type marks it wears. No edit to a member moves it, nor an impl more: which
-/// traits a head fills is asked of the head (`AvraLayerIndex.sources`).
+/// traits a head fills is asked of the head (`AvraPackage.sources_in`).
 @Encoded
 export type AvraFaceOutline = {
     head: SyntaxHead,
@@ -74,43 +74,53 @@ export type AvraFaceOutline = {
 @Encoded
 export type AvraHeadSources = { faces: List<AvraFacesFrom> = [], contracts: List<AvraFacesFrom> = [], hidden: bool = false }
 
-/// A layer by where its declarations stand: each head's, the heads it answers, its consts and whether each is exported,
-/// the heads it lays out, and the marks each wears.
+/// All a layer that is an index says of the head `head`: where its declarations stand, those among them that are a trait,
+/// whether the layer answers it, lays it out, declares it a const and whether that is exported, and the marks it wears.
 @Encoded
-export type AvraLayerIndex = {
-    heads: Map<SyntaxHead, AvraHeadSources>,
-    answered: Map<SyntaxHead, bool>,
-    consts: Map<SyntaxHead, bool>,
-    laid: List<SyntaxHead>,
-    marks: Map<SyntaxHead, AvraTypeMarks>,
-    /// Where each trait of the layer stands, by its name.
-    traits: Map<string, List<AvraFacesFrom>> = {},
+export type AvraHeadRow = {
+    head: SyntaxHead,
+    at: AvraHeadSources,
+    traits: List<AvraFacesFrom> = [],
+    /// Whether the layer declares a trait, of any name: where it declares none, no trait of it types a member.
+    beside_traits: bool = false,
+    answered: bool = false,
+    lays: bool = false,
+    const_exported: bool? = null,
+    marks: AvraTypeMarks = AvraTypeMarks {},
+}
+
+/// A layer by where its declarations stand: a row for each head, in the order first declared.
+export type AvraLayerIndex = { rows: Map<SyntaxHead, AvraHeadRow> }
+
+/// What the two layers only a file reads say of the heads of one name: what its imports take, and what they carry it to.
+@Encoded
+export type AvraNameRows = { taken: List<AvraHeadRow> = [], carried: List<AvraHeadRow> = [] }
+
+/// The index `taken` and the index `carried` of one file, by name.
+export fn file_rows(taken: AvraLayerIndex, carried: AvraLayerIndex) -> Map<string, AvraNameRows> {
+    mut by = taken.by_name().map_values((rows) -> AvraNameRows { taken: rows })
+    for n, rows in carried.by_name() { by.set(n, (by.get(n) ?? AvraNameRows {}) with { carried: rows }) }
+    by
 }
 
 impl AvraLayerIndex {
-    /// The heads this layer lays out under the name `name`.
-    fn laid_named(name: string) -> List<SyntaxHead> { self.laid.filter(it.name() == name) }
+    /// Its rows by the name of their head: what is read of a name rests on no other.
+    fn by_name() -> Map<string, List<AvraHeadRow>> { self.rows.values().grouped_by(it.head.name()) }
 
-    /// The heads this layer declares wearing the type mark `mark`.
-    fn marked(mark: string) -> List<SyntaxHead> { [h for h, m in self.marks if m.has(mark)] }
-
-    /// Where the declarations of `h` stand, and those of each trait of this layer they fill, which type their members, reading
-    /// as `r` reads; none where it declares no `h`.
-    fn sources(h: SyntaxHead, r: AvraReading) -> AvraHeadSources? {
-        let at? = self.heads.get(h) else { return null }
-        if h == SELF_TYPE || self.traits.is_empty() { return at }
-        let filled = at.faces.flat_map((p) -> r.fills(p, h)).distinct()
-        at with { contracts: filled.flat_map((t) -> self.traits.get(t) ?? []).distinct() }
-    }
+    /// Where the declarations of `h` stand, none where it declares none.
+    fn at(h: SyntaxHead) -> AvraHeadSources? { self.rows.get(h)?.at }
 
     /// Every place it reads, each once.
-    fn places() -> List<AvraFacesFrom> { self.heads.values().flat_map(it.faces).distinct() }
+    fn places() -> List<AvraFacesFrom> { self.rows.values().flat_map(it.at.faces).distinct() }
 
     /// This index, each of `heads` it does not answer hidden.
     fn hiding(heads: List<SyntaxHead>) -> AvraLayerIndex {
-        mut all = self.heads
-        for h in heads { if !(self.answered.has(h)) { all.set(h, (all.get(h) ?? AvraHeadSources {}) with { hidden: true }) } }
-        self with { heads: all }
+        mut all = self.rows
+        for h in heads {
+            let row = all.get(h) ?? AvraHeadRow { head: h, at: AvraHeadSources {} }
+            if !row.answered { all.set(h, row with { at: row.at with { hidden: true } }) }
+        }
+        AvraLayerIndex { rows: all }
     }
 }
 
@@ -150,29 +160,29 @@ export fn outlines_of(surfaces: List<AvraSurface>) -> List<AvraFaceOutline> {
     } for h, all in read.grouped_by(it.head)]
 }
 
-/// The layer of the declarations `read`, in order.
+/// The layer of the declarations `read`, in order: `Self` stands where each trait does.
 fn indexed(read: List<AvraOutlinedAt>) -> AvraLayerIndex {
-    let traits = read.filter(it.outline.trait)
-    mut heads: Map<SyntaxHead, AvraHeadSources> = {}
-    mut answered: Map<SyntaxHead, bool> = {}
-    mut consts: Map<SyntaxHead, bool> = {}
-    mut marks: Map<SyntaxHead, AvraTypeMarks> = {}
-    for h, all in read.grouped_by(it.outline.head) {
-        heads.set(h, AvraHeadSources { faces: all.map(it.from).distinct() })
-        let exported = all.find_map(it.outline.const_exported)
-        if exported != null { consts.set(h, exported!) }
-        if exported != null || all.any(it.outline.answers) { answered.set(h, true) }
-        let worn = all.map(it.outline.marks).find(it.any())
-        if worn != null { marks.set(h, worn!) }
-    }
-    if !traits.is_empty() { heads.set(SELF_TYPE, AvraHeadSources { faces: traits.map(it.from).distinct() }) }
-    AvraLayerIndex {
-        heads: heads,
-        answered: answered,
-        consts: consts,
-        laid: read.filter(it.outline.lays).map(it.outline.head).distinct(),
-        marks: marks,
-        traits: traits.grouped_by(it.outline.head.name()).map_values((all) -> all.map(it.from).distinct()),
+    let traits = traits_among(read)
+    mut rows = read.grouped_by(it.outline.head).map_values((all) -> row_of(all, !traits.is_empty()))
+    if !traits.is_empty() { rows.set(SELF_TYPE, AvraHeadRow { head: SELF_TYPE, at: AvraHeadSources { faces: traits } }) }
+    AvraLayerIndex { rows: rows }
+}
+
+/// Each place of `read` a trait stands at.
+fn traits_among(read: List<AvraOutlinedAt>) -> List<AvraFacesFrom> { read.filter(it.outline.trait).map(it.from).distinct() }
+
+/// The row of the head whose declarations are `all`, in a layer that declares a trait where `beside_traits`.
+fn row_of(all: List<AvraOutlinedAt>, beside_traits: bool) -> AvraHeadRow {
+    let exported = all.find_map(it.outline.const_exported)
+    AvraHeadRow {
+        head: all[0].outline.head,
+        at: AvraHeadSources { faces: all.map(it.from).distinct() },
+        traits: traits_among(all),
+        beside_traits: beside_traits,
+        answered: exported != null || all.any(it.outline.answers),
+        lays: all.any(it.outline.lays),
+        const_exported: exported,
+        marks: all.map(it.outline.marks).find(it.any()) ?? AvraTypeMarks {},
     }
 }
 
@@ -194,7 +204,7 @@ export fn taken_index(file: AvraSourceFile, imports: List<AvraImportHeads>, r: A
 /// package, to the closure.
 export fn carried_index(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r: AvraReading) -> AvraLayerIndex {
     reached_index(
-        [AvraWant { package: b.import.package, name: w } for b in imports for h in b.heads for w in r.words(taken.heads.get(h), h)]
+        [AvraWant { package: b.import.package, name: w } for b in imports for h in b.heads for w in r.words(taken.at(h), h)]
             .concat(
                 avra_standing().map((h) -> AvraWant { package: h.home().first(), name: h.name() }),
             ),

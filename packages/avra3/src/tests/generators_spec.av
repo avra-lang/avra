@@ -8,6 +8,8 @@ use generators.{
     ToolRun,
     answering,
     asks_answered,
+    build_ended,
+    ended_first,
     generator_told,
     runner,
     tool_dir,
@@ -34,8 +36,8 @@ use @std.engine.ran.{image_code}
 use @std.errors.{Loc}
 use @std.io.{make_dirs, opened_for_append, read_text}
 use @std.meta.{Diagnostic, refusals_written, refuse, refuse_as_at}
-use @std.process.{Exit, Output, ProcessError}
-use @std.test.{case_dir, same, write_file, must}
+use @std.process.{Exit, Outcome, Output, ProcessError}
+use @std.test.{all_of, case_dir, same, write_file, must}
 
 /// The files a tool answers its ask `at` in, under this run's own directory, `made` written to the one its kind names —
 /// the refusal's where `refused`, else beside its runs where `runs`; none written where `made` is none.
@@ -289,6 +291,18 @@ spec "generators — a tool's run" {
         )
         same(ran_shown(multi, ["A", null, null]), "A | `@b` did not run: a line\nanother line")
     }
+    then "a run that trapped is told by its trap first, then by what it wrote before" {
+        let trapped = .Err(
+            ProcessError.Failed(
+                Exit.Code(2),
+                Output { stdout: "", stderr: "a line\navra: a trap\n", truncated: false },
+            ),
+        )
+        same(
+            ran_shown(trapped, ["A", null, null]),
+            "A | `@b` did not run: avra: a trap\nbefore that, it wrote:\na line",
+        )
+    }
     then "a run its host stopped for the processor time it spent is over its budget at the ask it was at" {
         let spent = .Err(
             ProcessError.Failed(
@@ -424,6 +438,35 @@ spec "generators — a tool whose build ended short" {
             "a generator tool was not built: `@gen` did not run: a.av:1:1: no",
         )
     }
+    then "a program that stopped is told by the line that ended it, whatever it wrote before" {
+        all_of(
+            [
+                same(
+                    ended_first("NAMES\navra: a.av:3:4: `x!`: unwrapped an absent value\n"),
+                    "avra: a.av:3:4: `x!`: unwrapped an absent value\nbefore that, it wrote:\nNAMES",
+                ),
+                same(
+                    ended_first("avra: a.av:3:4: `x!`: unwrapped an absent value\n"),
+                    "avra: a.av:3:4: `x!`: unwrapped an absent value",
+                ),
+            ],
+        )
+    }
+    then "a build that trapped is told by its trap, and one that refused by its first refusal" {
+        let ended = (status: int) -> match build_ended(
+            Outcome {
+                exit: Exit.Code(status),
+                out: Output { stdout: "", stderr: "a.toml:1:1: no\nlast", truncated: false },
+                took_ms: 0,
+            },
+            refusal_cleared(case_dir()),
+            "@gen",
+        ) { .Stopped(why) -> tool_unbuilt(why), .Standing(_) or .Refused(_) -> "not stopped" }
+        same(
+            "${ended(2)} / ${ended(1)}",
+            "a generator tool was not built: `@gen` did not run: last / a generator tool was not built: `@gen` did not run: a.toml:1:1: no",
+        )
+    }
     then "a build ended by anything else stops in what it said: no ask is at fault, so nothing is kept" {
         same(unbuilt_shown(false), "stopped: the linker died")
     }
@@ -451,7 +494,7 @@ spec "generators — a run that cannot make its tool" {
             .join(" / ")
         same(
             said,
-            "`@gen` names no generator: no package `@q.gen` stands here / `@gen` names no generator: `@q.gen` declares no `gen` / `@gen` makes nothing a tool can print: its item is no record, enum or fn / `@gen` makes nothing a tool can print: its fn answers no `@std.meta` declaration",
+            "`@gen` names no generator: no package `@q.gen` stands here / `@gen` names no generator: `@q.gen` declares no `gen` / `@gen` makes nothing a tool can print: its item is no record, enum, trait or fn / `@gen` makes nothing a tool can print: its fn answers no `@std.meta` declaration",
         )
     }
 }

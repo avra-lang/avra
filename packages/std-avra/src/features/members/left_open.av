@@ -1,14 +1,15 @@
 //! A MEMBER READ OF A TRAIT'S VALUE, through a `dyn`: typing leaves such a type open, and it has what its traits declare
 //! and nothing else. A type a generator adds to stays open too, and is left so: a tool is made of such files before their
-//! generators run.
+//! generators run. A type parameter no trait bounds may be any type, so a body reads no member of it, whatever its callers
+//! hand it.
 //!
 //! COST: at each step that names a member of a trait's value, one look-up of the member; its type's names are listed
-//! only where that finds none.
+//! only where that finds none. At each other step, whether its type is a parameter.
 use @std.engine.marks.{whole}
-use @std.syntax.{SyntaxHead}
+use @std.syntax.{SyntaxHead, SyntaxType}
 use avra.{AvraPrimary, AvraStep, parse_avra_rule_id_step}
 use called.{AvraTypedFile as CalledTyped}
-use features.members.voices.{member_absent}
+use features.members.voices.{member_absent, member_unbounded}
 use items.{avra_shown}
 use laws.{AvraFault, law}
 use layouts.{DYN_HEAD}
@@ -16,7 +17,8 @@ use members_known.{names_a_field}
 use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 
-/// The member read at `e` of `t`, off a trait's value whose trait declares none of its name.
+/// The member read at `e` of `t`, off a trait's value whose trait declares none of its name, or off a type parameter no
+/// trait bounds.
 @law(parse_avra_rule_id_step)
 @whole("a refusal lists what could have been named")
 fn read_absent(t: AvraTypedFile, e: int) -> List<AvraFault> {
@@ -27,16 +29,37 @@ fn read_absent(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let whole = if held.nullable() { held.args().first() ?? held } else { held }
     let head? = (if whole.head() == DYN_HEAD { whole.args().first() ?? whole } else { whole })
         .head() else { return [] }
+    if t.seen.any(head, it.parameter) { return if t.unbounded(head) { t.unbounded_read(e, before, name, whole) } else { [] } }
     if !t.left_untold(head) || !t.seen.members_of(head, name).is_empty() { return [] }
     if t.typed.absent.any(it.at == e) ||
         names_a_field(tree, e) ||
         t.reads_a_type(AvraPrimary { tree: tree, at: before }) { return [] }
-    let called = tree.nodes_in(t.around(e) ?? e).any((n) -> t.callee_of(n) == e)
-    let open = t.seen.open_names(whole, called: called)
+    let open = t.seen.open_names(whole, called: t.calls_member(e))
     if open.contains(name) { [] } else { [AvraFault { at: e, voice: member_absent(avra_shown(whole), name, open) }] }
 }
 
-impl AvraTypedFile {
+export impl AvraTypedFile {
+    /// Whether the member the step `e` names is called there.
+    fn calls_member(e: int) -> bool { self.meant.tree.nodes_in(self.around(e) ?? e).any((n) -> self.callee_of(n) == e) }
+
+    /// Whether `h` is a type parameter no trait bounds.
+    fn unbounded(h: SyntaxHead) -> bool { self.seen.any(h, it.parameter) && !self.seen.any(h, it.bounded != null) }
+
+    /// The member `name` read at `e` of a value of the unbounded parameter `held`, at `before`: none off the parameter's own
+    /// name, which `off_name` judges.
+    fn unbounded_read(e: int, before: int, name: string, held: SyntaxType) -> List<AvraFault> {
+        let tree = self.meant.tree
+        if self.typed.absent.any(it.at == e) ||
+            names_a_field(tree, e) ||
+            self.reads_a_type(AvraPrimary { tree: tree, at: before }) { return [] }
+        [
+            AvraFault {
+                at: e,
+                voice: member_unbounded(avra_shown(held), name, self.calls_member(e)),
+            },
+        ]
+    }
+
     /// Whether `h` is a trait typing did not take for all its values have.
     fn left_untold(h: SyntaxHead) -> bool {
         self.seen.any(h, it.trait) &&

@@ -2,11 +2,20 @@
 //! reader asks once whatever the layers are, and a head none declares, a type parameter's or the language's own, costs
 //! that one ask. A head's members, its impls and its layout are asked apart, of the layers standing here.
 use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{question}
+use @std.engine.marks.{by_hand, by_key, question, whole}
 use @std.syntax.{SyntaxHead, SyntaxType}
 use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
-use items.{AvraSourceFile, AvraTypeMember}
-use layer_index.{AvraHeadSources, layer_keys}
+use items.{AvraSourceFile, AvraTypeMember, SELF_TYPE}
+use layer_index.{
+    AvraHeadRow,
+    AvraHeadSources,
+    AvraNameRows,
+    beyond_index,
+    carried_index,
+    file_rows,
+    layer_keys,
+    taken_index,
+}
 use package.{AvraPackage, AvraTypesAt}
 use types.{AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry}
 
@@ -14,10 +23,6 @@ use types.{AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry}
 /// in it.
 @Encoded
 export type AvraHeadStanding = { layer: int, places: AvraHeadSources?, entry: AvraTypeEntry }
-
-/// Where the two layers only a file reads declare a head: what its imports take, and what they carry it to.
-@Encoded
-export type AvraHeadOwn = { taken: AvraHeadSources?, carried: AvraHeadSources? }
 
 /// The layers of one file as one stack reads them, `known` the heads asked so far.
 type AvraFileStack = { package: AvraPackage, file: AvraSourceFile, keys: List<AvraLayerKey>, known: Cell<Map<SyntaxHead, List<AvraHeadStanding>>> }
@@ -89,31 +94,68 @@ export impl AvraPackage {
         self.keyed(keys) with { written: stack.entry, named: stack.named, membership: stack.membership, layout: stack.layout, fills: stack.fills, filled: stack.filled }
     }
 
-    /// Where the layers only the file `file` reads declare `h`: one answer for both, apart from what they say of it, so an
-    /// index that moved beside `h` moves no reader of it.
-    @question
-    fn head_own(file: AvraSourceFile, h: SyntaxHead) -> AvraHeadOwn {
-        AvraHeadOwn { taken: self.sources_in(AvraLayerKey.Taken(file), h), carried: self.sources_in(AvraLayerKey.Carried(file), h) }
+    /// Where the declarations of `h` in the index layer `key` stand, and those of each trait of that layer they fill, which
+    /// type their members; none where it declares none. It rests on `h`'s name there, and on those traits', and on no other.
+    fn sources_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? {
+        let row? = self.row_in(key, h) else { return null }
+        if h == SELF_TYPE || !row.beside_traits { return row.at }
+        let filled = row.at.faces.flat_map((p) -> self.fills_at(p, h, key.parts())).distinct()
+        row.at with { contracts: filled.flat_map((t) -> self.rows_named(key, t).flat_map(it.traits)).distinct() }
     }
 
-    /// Where the layer `key` of a file declares `h`, as `standing` has it, `own` what the file's own two say.
-    fn standing_beside(key: AvraLayerKey, h: SyntaxHead, own: AvraHeadOwn) -> AvraTypesAt? {
-        let places = match key {
-            .Taken(_) -> own.taken,
-            .Carried(_) -> own.carried,
-            .Own(_) or .Directory(_) or .Beyond(_) or .Prelude or .Verbs -> { return self.standing(key, h) },
+    /// What the index layer `key` says of `h`, none where it declares none.
+    fn row_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadRow? { self.rows_named(key, h.name()).find(it.head == h) }
+
+    /// What the index layer `key` says of the heads named `name`; nothing where the layer is held whole.
+    fn rows_named(key: AvraLayerKey, name: string) -> List<AvraHeadRow> {
+        match key {
+            .Taken(file) -> self.index_file_at(file, name)?.taken ?? [],
+            .Carried(file) -> self.index_file_at(file, name)?.carried ?? [],
+            .Beyond(dir) -> self.index_beyond_at(dir, name) ?? [],
+            .Own(_) or .Directory(_) or .Prelude or .Verbs -> [],
         }
-        if places == null { null } else { AvraTypesAt.Places(places!, key.parts()) }
     }
 
-    /// Where the declarations of `h` in the index layer `key` stand, none where it declares none.
-    fn sources_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? { self.layer_index(key)?.sources(h, self.reading_places(key.parts())) }
+    /// Every row of the index layer `key`, for what no name leads to; none where the layer is held whole.
+    fn rows_whole(key: AvraLayerKey) -> List<AvraHeadRow> {
+        match key {
+            .Taken(file) -> self.index_file_whole(file).values().flat_map(it.taken),
+            .Carried(file) -> self.index_file_whole(file).values().flat_map(it.carried),
+            .Beyond(dir) -> self.index_beyond_whole(dir).values().flat_map((rows) -> rows),
+            .Own(_) or .Directory(_) or .Prelude or .Verbs -> [],
+        }
+    }
+
+    /// What the file `file` imports, and where the types the names it takes are written in stand, by name: read from the names
+    /// its imports take, so an edit inside a declaration moves nothing.
+    @question
+    @by_key
+    @whole("the heads wearing a mark are sought among all of them")
+    fn index_file(file: AvraSourceFile) -> Map<string, AvraNameRows> {
+        let r = self.reading(parts_at(file.path()))
+        let imports = self.imports_placed(file)
+        let taken = taken_index(file, imports, r)
+        file_rows(taken, carried_index(imports, taken, r))
+    }
+
+    /// Where what the declarations of the directory `dir` reach beyond it stands, by name: one answer for every file of it.
+    @question
+    @by_key
+    @whole("the heads wearing a mark are sought among all of them")
+    @by_hand("the names its files lead to start one walk, so no file has a part of the answer")
+    fn index_beyond(dir: string) -> Map<string, List<AvraHeadRow>> {
+        let parts = parts_at(dir)
+        beyond_index(
+            dir,
+            self.among(parts, self.standing_in(dir)).flat_map(self.leads_in),
+            self.reading_places(parts),
+        ).by_name()
+    }
 
     /// The layers of the file `file` that declare `h`, nearest first, and what each says of it.
     @question
     fn head_standings(file: AvraSourceFile, h: SyntaxHead) -> List<AvraHeadStanding> {
-        let own = self.head_own(file, h)
-        [AvraHeadStanding { layer: i, places: at!.apart(), entry: e } for i, k in layer_keys(file) for at in [self.standing_beside(k, h, own)] if at != null for e in [self.layer_entry(at!, h)] if at!.apart() != null || e != AvraTypeEntry {}]
+        [AvraHeadStanding { layer: i, places: at!.apart(), entry: e } for i, k in layer_keys(file) for at in [self.standing(k, h)] if at != null for e in [self.layer_entry(at!, h)] if at!.apart() != null || e != AvraTypeEntry {}]
     }
 }
 
