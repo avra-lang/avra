@@ -418,10 +418,11 @@ while :; do
   pull_work
   [ $(( $(date +%s) - $(cat "$W/host_checked" 2>/dev/null || echo 0) )) -ge 30 ] && { date +%s > "$W/host_checked"; host_refresh; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
-  if [ -n "$(ls "$W"/live 2>/dev/null)" ]; then touch "$W/used"; else roomier; fi
+  if [ -n "$(ls "$W"/live 2>/dev/null)" ]; then touch "$W/used"; elif [ ! -e "$W/kept" ]; then roomier; fi
   # so does a job left running behind its command
   awk '$1 > 0.8 { exit 1 }' /proc/loadavg || touch "$W/used"
-  [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
+  # one set aside for whoever looks stands idle for an hour
+  [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$([ -e "$W/kept" ] && echo 3600 || echo "$IDLE")" ] && { said "ended: idle"; break; }
   # under GitHub's six hours, with the time a save takes: from LEAVES_IN no lane is given a place, so each goes to
   # another runner at its next run; what still runs has until END_IN
   a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt "$LEAVES_IN" ] && touch "$W/leaving"
