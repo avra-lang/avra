@@ -110,21 +110,32 @@ impl Engine {
     }
 
     /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs: by how long what each waits for took
-    /// when it was last worked out, one that several wait for told once. What no process timed is thought long, and so is all
-    /// before a first wave was timed here.
+    /// when it was last worked out, one that several wait for told once. One no process timed is thought as long as those like
+    /// it that were worked out here last.
     fn worth_wave(owed: List<EngineAsk>, cores: int) -> bool {
-        let cost? = self.wave_cost.get() else { return true }
+        let cost = self.wave_cost.get() ?? WAVE_UNTIMED
         mut told: Set<EngineHash> = Set.new()
+        mut like: Map<string, int> = {}
         mut spared = 0
         for q in owed {
             let waits = self.waits_for(q.key) ?? q.key
             if told.has(waits) { continue }
             told.add(waits)
-            let micros? = self.trace_last(waits)?.micros else { return true }
+            let query = q.question.query
+            let micros = self.trace_last(waits)?.micros ?? like.get(query) ?? self.like_took(query)
+            like.set(query, like.get(query) ?? micros)
             spared = spared + micros * (cores - 1) / cores
             if spared > cost { return true }
         }
         false
+    }
+
+    /// How long one of `query` took on average, of those among the last worked out here, in microseconds.
+    fn like_took(query: string) -> int {
+        let done = self.done.get()
+        let last = [done.length, LIKE_AMONG].min()!
+        let took = [t! for i in 1..last + 1 for q in [done[done.length - i]] if q.question.query == query for t in [self.trace_last(q.key)?.micros] if t != null]
+        if took.is_empty() { UNTIMED } else { took.sum() / took.length }
     }
 
     /// `micros`, what a wave cost here beside what its cores worked, told: the least of them is what one costs.
@@ -242,6 +253,14 @@ const CORES_JOINED: string = "the cores' work folded in"
 /// How many questions one process works out before others are worth cores: what most edits owe is fewer, and is done sooner
 /// than cores are begun.
 export const WORTH_CORES: int = 6000
+
+/// What a wave is thought to cost before one was timed here, and a question where none like it was, in microseconds.
+const WAVE_UNTIMED: int = 20000
+
+const UNTIMED: int = 4000
+
+/// How many of the questions last worked out here are looked through for those like one never timed.
+const LIKE_AMONG: int = 256
 
 /// How many questions are worked out between two looks at what the machine has idle: a look costs some ten microseconds.
 const LOOK_EACH: int = 64
