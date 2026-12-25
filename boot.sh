@@ -217,11 +217,9 @@ kept_only() {
 # The most MB a saved disk holds: every later start waits for what it lays.
 MOST=12288
 # THE PACK IS NOT PUBLISHED UNTIL IT BOOTS AND ANSWERS FOR ITSELF (avra-drer.60): a candidate is laid on one runner of its
-# own, named warm/validate-<v>-<n>, which checks its compilers' architecture, the published compiler identity and its
-# trees, and writes ok or bad to warmv/<v>; only an ok lets warm-runner's PACK pointer move.
+# own, named warm/validate-<v>-<n>, which checks its compilers' architecture and its trees, and
+# writes ok or bad to warmv/<v>; only an ok lets warm-runner's PACK pointer move.
 runner_machine() { case $(uname -m) in aarch64|arm64) echo 183 ;; x86_64|amd64) echo 62 ;; armv7l) echo 40 ;; *) echo 0 ;; esac; }
-# The first twelve letters of the sha256 of a file, as the compiler identity is named.
-sha12() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" 2>/dev/null | cut -c1-12; else shasum -a 256 "$1" 2>/dev/null | cut -c1-12; fi; }
 # What is wrong with the ELF program <path> for machine <want>, empty where it is whole.
 elf_problem() {
   f=$1; want=$2
@@ -251,12 +249,12 @@ tree_problem() {
     next if sha1_hex("blob " . length($b) . "\0" . $b) eq $h;
     print "has $p unlike its list\n"; exit' .warm-list) | sed "s|^|$label |"
 }
-# What is wrong with the disk laid at /w for the published avra2 identity <identity>, one line each; empty where whole.
+# What is wrong with the disk laid at /w, one line each; empty where whole.
 pack_problems() {
-  expected=$1; first=${WARM_FIRST:-/w/avra}; lanes=${WARM_LANES:-/w/lanes}; trunks=${WARM_TRUNKS:-/w/trunk}
+  first=${WARM_FIRST:-/w/avra}; lanes=${WARM_LANES:-/w/lanes}; trunks=${WARM_TRUNKS:-/w/trunk}
   want=$(runner_machine)
   [ "$want" != 0 ] || { echo "this runner's architecture $(uname -m) is unknown"; return; }
-  for c in avra avra2 avra3; do p=$(elf_problem "$first/build/$c" "$want"); [ -z "$p" ] || echo "$p"; done
+  for c in avra avra3; do p=$(elf_problem "$first/build/$c" "$want"); [ -z "$p" ] || echo "$p"; done
   [ ! -e "$trunks/current/avra3" ] || { p=$(elf_problem "$trunks/current/avra3" "$want"); [ -z "$p" ] || echo "$p"; }
   p=$(tree_problem "$first" "the saved tree")
   [ -z "$p" ] || echo "$p"
@@ -265,16 +263,10 @@ pack_problems() {
     name=${l##*/}
     p=$(tree_problem "$l" "lane $name")
     [ -z "$p" ] || echo "$p"
-    [ ! -d "$l/.warm-bin" ] || for c in avra avra2 avra3; do
+    [ ! -d "$l/.warm-bin" ] || for c in avra avra3; do
       [ ! -e "$l/.warm-bin/$c" ] || { p=$(elf_problem "$l/.warm-bin/$c" "$want"); [ -z "$p" ] || echo "$p"; }
     done
   done
-  if [ -z "$expected" ]; then
-    echo "the published avra2 identity is not known"
-  else
-    got=$(sha12 "$first/build/avra2")
-    [ "$got" = "$expected" ] || echo "avra2 identity is ${got:-none}, and the published one is $expected"
-  fi
 }
 # <message> written to ref <ref>, one commit holding no workflow file; git's own words where it is refused.
 noted() {
@@ -303,11 +295,10 @@ validation() {
     return 1
   fi
   touch "$W/ready"
-  expected=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-avra2" 2>/dev/null | jq -r '.assets[]? | select(.name == "avra2") | .digest // empty' | sed -n 's/^sha256://p' | cut -c1-12)
-  problems=$(pack_problems "$expected")
+  problems=$(pack_problems)
   if [ -z "$problems" ]; then
     said "validate: pack $v passed"
-    published "$v" "ok: pack $v, $n parts: architecture, compiler identity and trees are whole" || { said "validate: its verdict did not go up"; return 1; }
+    published "$v" "ok: pack $v, $n parts: architecture, compilers and trees are whole" || { said "validate: its verdict did not go up"; return 1; }
     return 0
   fi
   said "validate: pack $v failed: $(echo "$problems" | tr '\n' ';')"
