@@ -1,0 +1,109 @@
+// What every generator of a whole is asked is made before any of it is read: an edit looks at the files whose asks it
+// moved, one run makes them all, and the tool it runs holds every call of the whole, as it did.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, AvraRunner, AvraToolCode, generating, untold}
+use package.{AvraPackage, AvraPart, AvraSources}
+
+const META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+const GEN: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn other(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+const FILES: int = 200
+
+/// The file `i` of `app`: one marked type of the field `field`, every tenth by the other generator.
+fn marked(i: int, field: string = "n") -> string {
+    let by = if i % 10 == 0 { "other" } else { "gen" }
+    "use @q.gen.{${by}}\n\n@${by}\nexport type T${i} = { ${field}: int }\n\nexport fn f${i}() -> int { ${i} }\n"
+}
+
+fn written(i: int, text: string) { ctx.engine.buffered(EnginePlace.Package("app").at("src/t${i}.av"), text) }
+
+/// How many files' asks are looked at, whether runs of files are, and each run of a tool.
+fn made_told(count: fn(string) -> int, ran: List<string>) -> string {
+    "${count("file_made")} files, ${if count("files_made") == 0 { "no" } else { "some" }} runs [${ran.join("; ")}]"
+}
+
+/// How many files' calls are read again, and how many runs of files for them.
+fn calls_told(count: fn(string) -> int, _ran: List<string>) -> string { "${count("calls_in")} files, ${count("calls_of")} runs" }
+
+/// A second marked type of the file 7, asked as its own is.
+const SECOND: string = "@gen\nexport type Second = { m: int }\n\n"
+
+/// What each of `edits`, one after another over `app` of `FILES` files, has worked out and run: the files whose asks are
+/// looked at, whether runs of files are, and each run of a tool, its asks and the calls it holds.
+fn after(edits: List<fn()>, told: fn(fn(string) -> int, List<string>) -> string = made_told) -> List<
+    string,
+> {
+    let ran: Cell<List<string>> = Cell.new([])
+    ctx generating = AvraRunner {
+        told: "one way",
+        run: (asks, known) -> {
+            ran.push("${asks.length} asks, ${known.map(it.key()).distinct().length} calls")
+            untold(asks.map((_a) -> AvraGenerated.Made([])))
+        },
+        codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+    }
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    for i in 0..FILES { written(i, marked(i)) }
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/t${i}.av" for i in 0..FILES] })
+    let told_after = (edit: fn()) -> {
+        edit()
+        ran.set([])
+        let before = ctx.engine.worked().length
+        app.made_ahead([AvraPart.Package])
+        let worked = ctx.engine.worked().drop(before)
+        told((query: string) -> worked.filter(it.ends_with(":${query}")).length, ran.get())
+    }
+    edits.map(told_after)
+}
+
+spec "what every generator of a whole is asked" {
+    then "is made by one run, and an edit looks at the file whose ask it moved, no run of files above it, its tool holding every call as before" {
+        same(
+            after([() -> {}, () -> written(7, marked(7, "m")), () -> {}]).drop(1).join(" | "),
+            "1 files, no runs [1 asks, 2 calls] | 0 files, no runs []",
+        )
+    }
+    then "is looked at in no file for a body, and in each file an edit moved, in one run" {
+        same(
+            after(
+                [
+                    () -> {},
+                    () -> written(7, marked(7).replace("{ 7 }", "{ 8 }")),
+                    () -> {
+                        written(3, marked(3, "m"))
+                        written(150, marked(150, "m"))
+                    },
+                ],
+            )
+                .drop(1)
+                .join(" | "),
+            "0 files, no runs [] | 2 files, no runs [2 asks, 2 calls]",
+        )
+    }
+    then "holds no call more for a mark that calls as another does, written above it or below" {
+        same(
+            after(
+                [
+                    () -> {},
+                    () -> written(7, marked(7).replace("@gen\n", "${SECOND}@gen\n")),
+                    () -> written(7, "${marked(7)}\n${SECOND}"),
+                ],
+                calls_told,
+            )
+                .drop(1)
+                .join(" | "),
+            "1 files, 0 runs | 1 files, 0 runs",
+        )
+    }
+    then "is asked in one run from nothing" { same(after([() -> {}])[0], "${FILES + 2} files, some runs [${FILES} asks, 2 calls]") }
+}

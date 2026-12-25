@@ -143,7 +143,7 @@ fn handed(consts: string, word: string, beside: string = "") -> string {
     heard.get().join(", ")
 }
 
-/// What reads what its generators made, where the faces and the definitions of a companion of `n` items are asked.
+/// How many times what a companion holds is worked out, where the faces and the definitions of one of `n` items are asked.
 fn made_read_by(n: int) -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
     ctx generating = per_ask(named)
@@ -152,13 +152,43 @@ fn made_read_by(n: int) -> string {
     let companion = AvraSourceFile.Made("src/t.av", AvraModulePath { package: "@q.gen", path: [] })
     let faces = APP.item_faces(companion).length
     let definitions = APP.item_definitions(companion).length
-    let readers = ctx.engine
-        .done
-        .get()
-        .filter(it.question.query.ends_with("AvraPackage.made"))
-        .flat_map((q) -> ctx.engine.read_by(q))
-        .map(it.question.query.split(".").last()!)
-    "${faces} faces, ${definitions} definitions: ${readers.join(" ")}"
+    "${faces} faces, ${definitions} definitions, made ${companion_texts_worked(0)}"
+}
+
+/// How many companions' texts were worked out since `before` questions were.
+fn companion_texts_worked(before: int) -> int { ctx.engine.worked().drop(before).filter(it.ends_with(":AvraPackage.made_from")).length }
+
+/// `@q.two`: a second generator, taken from another module than `@q.gen`'s.
+const TWO: AvraPackage = AvraPackage { name: "@q.two" }
+
+/// Two types, `T` marked by `@q.gen`'s generator and `U`, its field written `u`, by `@q.two`'s.
+fn two_marked(u: string) -> string { "use @q.gen.{gen}\nuse @q.two.{two}\n\n@gen\nexport type T = { k: int }\n\n@two\nexport type U = { ${u} }\n" }
+
+/// The generators asked and the companions worked out again, of two, where `U`'s field is written another way and `maker`
+/// answers for both.
+fn companions_again(maker: fn(AvraGeneratorAsk) -> AvraGenerated) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(maker)
+    ctx.engine.buffered(
+        EnginePlace.Package("@q.two").at("src/two.av"),
+        GEN_TEXT.replace("fn gen(", "fn two("),
+    )
+    TWO.list(AvraSources { root: "src", paths: ["src/two.av"] })
+    let read = () -> [GEN, TWO]
+        .map(
+            (p) -> "${APP.item_faces(AvraSourceFile.Made("src/t.av", AvraModulePath { package: p.name, path: [] })).length}",
+        )
+        .join(" and ")
+    listed("", t: two_marked("k: int"))
+    let first = read()
+    let before = ctx.engine.worked().length
+    let asked = generators_asked(
+        () -> {
+            listed("", t: two_marked("k: int, more: int"))
+            let _ = read()
+        },
+    )
+    "${first} faces, ${asked}, ${companion_texts_worked(before)} companions"
 }
 
 spec "generated — a declaring annotation's items" {
@@ -409,9 +439,20 @@ spec "generated — a declaring annotation's items" {
     then "a companion's text is made once, however many of its items are read" {
         all_of(
             [
-                same(made_read_by(4), "4 faces, 4 definitions: made_from"),
-                same(made_read_by(8), "8 faces, 8 definitions: made_from"),
+                same(made_read_by(4), "4 faces, 4 definitions, made 1"),
+                same(made_read_by(8), "8 faces, 8 definitions, made 1"),
             ],
+        )
+    }
+    then "an ask that moves and makes what it made works no companion's text again" {
+        same(companions_again(named), "1 and 1 faces, 1 asked, 0 companions")
+    }
+    then "an ask that makes another text works its own module's companion again, and no other's" {
+        same(
+            companions_again(
+                (a) -> texts_made(["fn of_${a.name}_${a.site.length}() -> int { 1 }\n"]),
+            ),
+            "1 and 1 faces, 1 asked, 1 companions",
         )
     }
     then "an edit to the generator's package asks it again" {
@@ -1671,7 +1712,7 @@ fn found_audited() -> string {
         listed(MAIN_TEXT)
         APP.made_ahead([AvraPart.Package])
         let audit = ctx.engine.audited(10000, 10000)
-        let asked = audit.filter(it.question.question.query.ends_with("asks_made")).length
+        let asked = audit.filter(it.question.question.query.ends_with("files_made")).length
         "${asked} of it, wrong: [${audit.filter(!it.held()).map(it.question.question.query).join(", ")}]"
     }
     let _ = built()

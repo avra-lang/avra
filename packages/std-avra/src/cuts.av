@@ -2,14 +2,16 @@
 //! numbers an item. So the cut is a question a file, and every reader of the file's items takes each by its own text.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{by_key, question}
+use @std.engine.says_places.{says_places}
 use @std.syntax.{NO_KIND, SyntaxItem, SyntaxKind, SyntaxPiece, SyntaxTree, is_trivia}
 use avra.{AVRA, parse_avra_rule_id_produce_, parse_avra_rule_id_spawn_, parse_avra_rule_id_within_}
-use items.{AvraDeclared, AvraSourceFile}
+use items.{AvraDeclared, AvraSourceFile, AvraSpan, avra_span, statements}
 use package.{
     AvraDefiner,
     AvraDefinition,
     AvraItemName,
     AvraPackage,
+    AvraSegment,
     definition_of,
     is_spec,
     laid_end_to_end,
@@ -39,6 +41,7 @@ export impl AvraPackage {
     /// Where each item of the file `file` lies, read with the block words `words`, none where it cuts into none, and what
     /// their trees say of the whole. The one place a whole file is lexed, so a file nobody edited is lexed by nobody.
     @question
+    @says_places("a cut is where an item begins and ends")
     fn item_cuts(file: AvraSourceFile, words: List<string>) -> AvraCuts {
         let pieces = AVRA.read_items(self.text(file), words, (t) -> self.item_tree(t, words))
         AvraCuts { items: pieces.map(it.item), arms: pieces.any((p) -> arms(p.tree)) }
@@ -140,4 +143,52 @@ export fn nths_of<T>(xs: List<T>) -> List<int> {
         out.push(nth)
     }
     out
+}
+
+/// The definitions of the impl the piece `p` of the file written `text` holds, cut as `cut`: each method alone under the
+/// impl's header, in order.
+export fn method_definitions(text: string, p: SyntaxPiece, cut: AvraMethodCut) -> List<
+    AvraDefinition,
+> {
+    let piece = text.substring(p.item.from, p.item.to)
+    let header = piece.substring(0, cut.opens + 1)
+    [AvraDefinition {
+        texts: ["${header}\n${body}\n}"],
+        segments: [
+            AvraSegment { text_at: 0, file_at: p.item.from, length: header.length },
+            AvraSegment {
+                text_at: header.length + 1,
+                file_at: p.item.from + m.span.from,
+                length: body.length,
+            },
+            AvraSegment {
+                text_at: header.length + body.length + 2,
+                file_at: p.item.from + cut.closes,
+                length: 1,
+            },
+        ],
+    } for m in cut.methods for body in [piece.substring(m.span.from, m.span.to)]]
+}
+
+/// An impl's block as its methods cut it: where its two braces stand in the impl's text, and each method.
+export type AvraMethodCut = { opens: int, closes: int, methods: List<AvraMethodAt> }
+
+/// A method of an impl: its written name, and its span.
+export type AvraMethodAt = { name: string, span: AvraSpan }
+
+/// The methods of the impl the tree `t` holds: none for a tree holding anything else, or an impl writing
+/// no method.
+export fn methods_cut(t: SyntaxTree) -> AvraMethodCut? {
+    let stmts = statements(t)
+    if stmts.length != 1 { return null }
+    let block? = stmts[0].decl()?.impl_()?.block() else { return null }
+    let braces? = t.span_of(block.at) else { return null }
+    let methods = block.stmt().filter((s) -> s.decl()?.fn_()?.word() != null)
+    if methods.is_empty() { return null }
+    let names = methods.map((s) -> s.decl()!.fn_()!.word()!.written())
+    AvraMethodCut {
+        opens: braces.from,
+        closes: braces.to - 1,
+        methods: [AvraMethodAt { name: n, span: avra_span(t.span_of(methods[i].at)) } for i, n in names],
+    }
 }

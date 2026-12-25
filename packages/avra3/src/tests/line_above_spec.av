@@ -1,0 +1,131 @@
+// A line written above each of a file's items: what says where code stands answers otherwise, and nothing else does. A question
+// that fails this holds a line, an offset or a turn it has no use for: ask for what it reads by name.
+// A module's object (`module_object`) says places whole: the lines its code stands on are in it. An empty line is what is written
+// here; a comment above an item is that item's own text, and moves what reads its text.
+use tested.{standing}
+use work.{placed}
+use @std.avra.features.annotations.generated.{
+    AvraAnswered,
+    AvraGenerated,
+    AvraGeneratorAsk,
+    AvraMade,
+    AvraRunner,
+    generating,
+}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.hash.{EngineHash}
+use @std.engine.marks.{definitions}
+use @std.engine.says_places.{queries_of_places}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.link.{LinkKind}
+use @std.test.{case_dir, same, write_file}
+use @std.text.{text_before}
+use image.{image}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+const MAIN: string = "use lib.{Box, WORDS, leading, shown, tagged}\n\nprintln(\"\${leading([Box { n: 1 }]).twice()} \${shown(Box { n: 2 })} \${WORDS} \${tagged.length}\")\n"
+
+/// An annotation that declares, one a list gathers by, and what they make.
+const MARKS: string = "use @std.meta.{Declared, Named, Type}\n\nexport fn plain(_t: Type) -> Declared { Declared { made: [] } }\n\nexport fn tag(_f: Named) {}\n\nexport type Tagged = { name: string }\n"
+
+/// A type a generator is asked of, one field of it given what it is, an enum, a trait and an impl of it, a method, a const worked out, a read that can trap, a closure and a member of a list.
+const LIB: string = "use marks.{Tagged, plain, tag}\n\n@plain\nexport type Box = { n: int, wide: int = 1 }\n\nexport enum Size {\n    Small\n    Wide(n: int)\n}\n\ntrait Sized {\n    fn size() -> Size\n}\n\nexport impl Box {\n    fn twice() -> int { self.n * 2 }\n}\n\nexport impl Sized for Box {\n    fn size() -> Size { if self.n > self.wide { Size.Wide(self.n) } else { Size.Small } }\n}\n\nexport const WORDS: string = said(2)\n\nfn said(n: int) -> string { \"\${n} words\" }\n\nexport fn shown(b: Box) -> string { match b.size() { .Small -> \"small\", .Wide(n) -> \"wide \${n}\" } }\n\nexport fn leading(xs: List<Box>) -> Box { xs.filter((b) -> b.n > 0).first()! }\n\n@tag\nfn one() -> int { 1 }\n\nexport collect tagged: List<Tagged> = @tag in closure as Tagged { name: it.name } by it.name\n"
+
+/// A tool that answers a const its words, and that a generator makes nothing.
+fn answering() -> AvraRunner {
+    AvraRunner {
+        told: "one way",
+        program: "p",
+        run: (asks, _known) -> asks.map(
+            (a) -> AvraAnswered {
+                made: AvraGenerated.Made(
+                    if a.lift == null { [] } else { [AvraMade { text: "\"2 words\"" }] },
+                ),
+                asked: null,
+            },
+        ),
+        codes: (calls) -> calls.map((_c) -> null),
+    }
+}
+
+/// What each question answers, by its key, and what moved that says no place.
+type Answered = { of: Map<EngineHash, string>, moved: List<string> }
+
+/// The program at `root` built over `store`: what each question worked out answers, and each of those `before` does not
+/// answer so that has no business with a place.
+fn built(root: string, store: EngineMemoryStore, before: Map<EngineHash, string>) -> Answered {
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = answering()
+    let _ = placed(root, standing().std) catch why -> { return Answered { of: {}, moved: ["not placed: ${why}"] } }
+    let _ = image("p", "src/main.av", LinkKind.Development) catch why -> { return Answered { of: {}, moved: [why.told()] } }
+    let done = ctx.engine.done.get()
+    mut of: Map<EngineHash, string> = {}
+    for q in done { of.set(q.key, ctx.engine.held_answer(q.key)?.spelled() ?? "") }
+    let moved = if before.is_empty() {
+        []
+    } else {
+        done
+            .filter((q) -> before.get(q.key) != of.get(q.key))
+            .filter_map((q) -> misplaced(q, before.has(q.key)))
+    }
+    Answered { of: of, moved: moved.distinct().sorted_by(text_before) }
+}
+
+/// What is wrong with `q` moving, asked before the edit or not: the reads that sent it, or who asks it now; none where it
+/// says places, reads the world, or is asked by such alone.
+fn misplaced(q: EngineAsk, asked: bool) -> string? {
+    if says_places(q) { return null }
+    if asked { return "${asked_word(q)} <- ${ctx.engine.moved_reads(q).map(asked_word).distinct().join(", ")}" }
+    let by = ctx.engine.read_by(q)
+    if !by.is_empty() && by.all(says_places) { return null }
+    "${asked_word(q)} asked anew by ${if by.is_empty() { "the build itself" } else { by.filter((r) -> !says_places(r)).map(asked_word).distinct().join(", ") }}"
+}
+
+/// Whether the answer of `q` may move with a place: it is marked so, or it is what the world holds.
+fn says_places(q: EngineAsk) -> bool {
+    let query = q.question.query
+    queries_of_places().contains(query) || (ctx.engine.definitions.get().get(query)?.input ?? false)
+}
+
+/// A query as a person reads it.
+fn asked_word(q: EngineAsk) -> string { q.question.query.split(":").last() ?? q.question.query }
+
+/// The program built, then built again with `now` where `src/lib.av` was `LIB`: what moved that says no place.
+fn moved_by(now: string) -> string {
+    let root = case_dir()
+    for path, text in {
+        "avra.toml": MANIFEST,
+        "src/main.av": MAIN,
+        "src/marks.av": MARKS,
+        "src/lib.av": LIB,
+    } { write_file("${root}/${path}", text) }
+    let store = memory_store()
+    let first = built(root, store, {})
+    if !first.moved.is_empty() { return first.moved.join(" / ") }
+    write_file("${root}/src/lib.av", now)
+    built(root, store, first.of).moved.join(" / ")
+}
+
+spec "a line written above" {
+    then "moves no answer but those that say where code stands" {
+        same(
+            moved_by(
+                LIB
+                    .replace("\n\nexport", "\n\n\nexport")
+                    .replace("\n\nfn", "\n\n\nfn")
+                    .replace("\n\n@", "\n\n\n@")
+                    .replace("\n\ntrait", "\n\n\ntrait"),
+            ),
+            "",
+        )
+    }
+    then "where one within a body moves that body's own" {
+        same(
+            "${moved_by(LIB.replace("{ xs.filter", "{\n    xs.filter")).contains("AvraPackage.piece asked anew by ")}",
+            "true",
+        )
+    }
+}

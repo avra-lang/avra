@@ -22,6 +22,7 @@ use @std.engine.engine.{in_force}
 use @std.engine.hash.{hash}
 use @std.engine.files.{EngineEntry, EngineLocation, EnginePlace, dir_entries, file_text}
 use @std.engine.marks.{by_key, least, question, whole}
+use @std.engine.says_places.{says_places}
 use @std.engine.rows.{fact, grain}
 use @std.path.{dir_of, joined_path}
 use beside.{AvraProgramReach, causes_first}
@@ -74,7 +75,7 @@ use lowers.{
 use code_hash.{code_hashes_answered}
 use gate.{gate_refused, unread_of}
 use calls.{AvraCallSite, AvraCallee, AvraResolution, Calls, Reads}
-use cuts.{methods_in_order, names_in_order}
+use cuts.{method_definitions, methods_cut, methods_in_order, names_in_order}
 use features.ctxs.package.{AvraPackage as CtxsPackage}
 use features.asset.embed.{embed_read, embed_spot}
 use features.asset.voices.{EMBED_UNDECLARED}
@@ -112,9 +113,9 @@ use features.ctxs.parks.{
 }
 use features.consts.circles.{AvraPackage as CirclesPackage}
 use features.consts.const_patterns.{const_patterns}
-use features.consts.package.{AvraPackage as ConstsPackage, unwritten_const}
+use features.consts.package.{AvraPackage as ConstsPackage}
 use features.consts.unsettled.{AvraPackage as UnsettledPackage}
-use features.components.declared.{instance_binding}
+use unwritten.{AvraPackage as UnwrittenPackage}
 use features.components.default_reads.{AvraPackage as DefaultReadsPackage}
 use features.components.slots.{AvraPackage as SlotsPackage}
 use features.components.{
@@ -158,7 +159,6 @@ use items.{
     AvraPackageFile,
     AvraSourceFile,
     AvraScheme,
-    state_binding,
     statements,
     AvraDeclared,
     AvraSpan,
@@ -547,11 +547,13 @@ impl AvraPackage {
     /// The file `file` parsed with its own block words alone: its imports stand at its head, so they read the same
     /// whatever its block words — which is what lets them say which words it imports.
     @question
+    @says_places("a tree holds each token where the file has it")
     fn head_tree(file: AvraSourceFile) -> SyntaxTree { self.by_items(file, []) }
 
     /// The file `file` parsed: as its head where it imports no block word, else again with them; either way item by item, each
     /// item kept by its own text — an edit inside one item parses that item again and no other.
     @question
+    @says_places("a tree holds each token where the file has it")
     fn tree(file: AvraSourceFile) -> SyntaxTree {
         let imported = self.imported_words(file)
         if imported.is_empty() { self.head_tree(file) } else { self.by_items(file, imported) }
@@ -618,6 +620,7 @@ impl AvraPackage {
 
     /// The file `file`, read item by item: each item where it stands in the file.
     @question
+    @says_places("each item is read of its own text, and what is said of one is said where it stands")
     fn read(file: AvraSourceFile) -> AvraRead {
         let words = self.words(file)
         let texts = self.item_texts(file, words)
@@ -2342,6 +2345,7 @@ impl AvraPackage {
     /// Each item of the file `file` as a definition of its own, an impl's each method one: the file cut once for every
     /// definition it holds.
     @question
+    @says_places("each definition is told with where its texts begin")
     fn item_definitions(file: AvraSourceFile) -> Map<AvraItemName, AvraDefinition> {
         let names = self.item_names(file)
         mut out: Map<AvraItemName, AvraDefinition> = {}
@@ -2494,43 +2498,6 @@ impl AvraPackage {
         (h) -> heads.has(h)
     }
 
-    /// The type of the const, the module `state` or the named instance whose head is `h`, read where the parts `parts` of this
-    /// package are: its value's or its start's, typed in its own definition — none where `h` is none of them, or a const or a
-    /// state declared with its type written.
-    @question
-    fn unwritten(h: SyntaxHead, parts: List<AvraPart>) -> AvraScheme? {
-        let package = avra_home_of(h)?.package ?? self.name
-        if package != self.name { return AvraPackage { name: package }.unwritten(h, self.parts_for(package, parts)) }
-        let name = h.name()
-        for a in self.faces_named(name, parts) {
-            let read = self.placed(a.file)
-            let f = read.faces[a.at]
-            if !f.declared.kind.valued() || f.declared.name != name || read.head(name) != h { continue }
-            if f.signature != null && f.signature!.wrote == null { continue }
-            let d = AvraDefiner {
-                package: self.name,
-                file: a.file,
-                item: self.item_names(a.file)[a.at],
-            }
-            let text = self.definition_texts(d)[0]
-            let tree = self.item_tree(text, self.words(a.file))
-            if value_binding(tree, f.declared.kind, name) == null { continue }
-            let typed = self.typed_reading(
-                a.file,
-                [text],
-                self.names_standing(d).filter(it != name),
-            )
-            let at? = value_binding(typed.meant.tree, f.declared.kind, name) else { continue }
-            return AvraScheme {
-                ty: typed.typed.type_at(at),
-                names: [],
-                held: true,
-                shared: f.declared.kind == AvraItemKind.State,
-            }
-        }
-        null
-    }
-
     /// The block words the file `file` reads: those it imports, and those it declares.
     @question
     fn words(file: AvraSourceFile) -> List<string> { self.imported_words(file).concat(grammars_declared(self.text(file))) }
@@ -2592,52 +2559,6 @@ export fn laid_end_to_end(texts: List<string>, froms: List<int>) -> AvraDefiniti
     AvraDefinition { texts: texts, segments: segments }
 }
 
-/// The definitions of the impl the piece `p` of the file written `text` holds, cut as `cut`: each method alone under the
-/// impl's header, in order.
-fn method_definitions(text: string, p: SyntaxPiece, cut: AvraMethodCut) -> List<AvraDefinition> {
-    let piece = piece_text(text, p)
-    let header = piece.substring(0, cut.opens + 1)
-    [AvraDefinition {
-        texts: ["${header}\n${body}\n}"],
-        segments: [
-            AvraSegment { text_at: 0, file_at: p.item.from, length: header.length },
-            AvraSegment {
-                text_at: header.length + 1,
-                file_at: p.item.from + m.span.from,
-                length: body.length,
-            },
-            AvraSegment {
-                text_at: header.length + body.length + 2,
-                file_at: p.item.from + cut.closes,
-                length: 1,
-            },
-        ],
-    } for m in cut.methods for body in [piece.substring(m.span.from, m.span.to)]]
-}
-
-/// An impl's block as its methods cut it: where its two braces stand in the impl's text, and each method.
-type AvraMethodCut = { opens: int, closes: int, methods: List<AvraMethodAt> }
-
-/// A method of an impl: its written name, and its span.
-type AvraMethodAt = { name: string, span: AvraSpan }
-
-/// The methods of the impl the tree `t` holds: none for a tree holding anything else, or an impl writing
-/// no method.
-fn methods_cut(t: SyntaxTree) -> AvraMethodCut? {
-    let stmts = statements(t)
-    if stmts.length != 1 { return null }
-    let block? = stmts[0].decl()?.impl_()?.block() else { return null }
-    let braces? = t.span_of(block.at) else { return null }
-    let methods = block.stmt().filter((s) -> s.decl()?.fn_()?.word() != null)
-    if methods.is_empty() { return null }
-    let names = methods.map((s) -> s.decl()!.fn_()!.word()!.written())
-    AvraMethodCut {
-        opens: braces.from,
-        closes: braces.to - 1,
-        methods: [AvraMethodAt { name: n, span: avra_span(t.span_of(methods[i].at)) } for i, n in names],
-    }
-}
-
 /// Whether the methods of the impl the piece `p` holds leave something of it unread: a member that is no method, or two
 /// methods of one name.
 fn cut_short(p: SyntaxPiece) -> bool {
@@ -2697,7 +2618,7 @@ export type AvraDefiner = { package: string, file: AvraSourceFile, item: AvraIte
 /// A run of a definition's texts read one after another: `length` long from `text_at` there, standing at `file_at` in
 /// its file.
 @Encoded
-type AvraSegment = { text_at: int, file_at: int, length: int }
+export type AvraSegment = { text_at: int, file_at: int, length: int }
 
 impl AvraDefinition {
     /// Whether the place `s` of its file stands inside it.
@@ -3398,17 +3319,6 @@ fn circled(name: string, route: List<string>) -> AvraVoice {
 
 /// The mark a converter of a quote's hole carries in `@std.meta`, its arguments the seats it fills.
 const FILLS: string = "fills"
-
-/// The name node of the declaration `name` of the kind `kind`, one that holds a value, in `t`: none where its type is written, or
-/// it is of another kind.
-fn value_binding(t: SyntaxTree, kind: AvraItemKind, name: string) -> int? {
-    match kind {
-        .Const -> unwritten_const(t, name),
-        .State -> state_binding(t, name),
-        .Instance -> instance_binding(t, name),
-        rest -> null,
-    }
-}
 
 /// The imports `faces`, each bringing only the names none before it brought, nor one `taken`: a name is one import.
 export fn each_once(faces: List<AvraFace>, taken: fn(string) -> bool) -> List<AvraFace> {

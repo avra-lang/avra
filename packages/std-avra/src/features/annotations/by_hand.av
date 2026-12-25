@@ -1,6 +1,10 @@
-//! A UNION WRITTEN BY HAND: a question read by its keys (`@by_key`) that walks a list and asks another question of each
+//! WHAT IS GATHERED BY HAND. A UNION: a question read by its keys (`@by_key`) that walks a list and asks another question of each
 //! member. All of what each member says is read and joined again whenever one of them moves, and its answer is written whole;
 //! `@union_by_key` keeps the join, and one member moved moves its own keys alone. One that must walk says why: `@by_hand`.
+//!
+//! A FOLD: a question answering one hash or one text that asks another of each member so. One that moved reads all of them
+//! again, though every other stood; `summed` (`@std.engine.sums`) folds them in runs, each a question of its own. One whose
+//! list is no longer than what asks it says why: `@whole`.
 //!
 //! WHAT IS ASKED OF A MEMBER: a method marked a question, its whole answer or one key of it, called with the name a walk
 //! binds first and nothing more in that place, or handed to a walk by its name. One asked of the question's own seat, with a
@@ -11,7 +15,8 @@
 //! is handed. The marks are read only then. A body's own typing says it, so an edit inside a body asks no other.
 use @std.engine.marks.{KEY_ASKED, WHOLE_ASKED}
 use @std.engine.ran.{ENGINE}
-use @std.syntax.{SyntaxHead, SyntaxTree}
+use @std.meta.{source}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxTree, SyntaxType}
 use avra.{
     AvraPostfix,
     AvraStep,
@@ -23,15 +28,17 @@ use avra.{
 }
 use bodies.{AvraTypedFile as BodiesTyped}
 use called.{AvraTypedFile as CalledFile}
-use facts.{asked_marks}
+use facts.{asked_marks, asking}
 use features.annotations.marks.{AvraMarkArg, marks_of, moved_aside}
-use features.annotations.voices.{union_by_hand}
+use features.annotations.voices.{fold_by_hand, union_by_hand}
 use items.{avra_home_of, lone_primary}
 use laws.{AvraFault, law}
-use layouts.{LIST}
+use layouts.{LIST, RESULT_HEAD}
 use looped.{WALKS}
+use lowers.{TEXT}
 use places_written.{AvraTypedFile as PlacesFile}
 use standing.{AvraTypedFile as StandingFile}
+use type_names.{type_written}
 use types.{AvraTypedFile}
 
 /// The mark of a question read by its keys, and the one that says why its union is written by hand.
@@ -39,14 +46,33 @@ const BY_KEY: string = "by_key"
 
 const BY_HAND: string = "by_hand"
 
-/// The step at `e` of `t`, where it asks a question of each member of a list and stands in a question read by its keys.
+/// The mark that says why a question is worked over all of a list.
+const WHOLE: string = "whole"
+
+/// The engine's hash, by its written name.
+const HASH: string = "EngineHash"
+
+/// The walks that stop at the first member that answers: a search joins nothing.
+@source
+const SEARCHES: List<string> = ["find", "find_map"]
+
+/// How the question `name` gathers a list: read by its keys, or folded into one.
+type AvraGathering = { name: string, keyed: bool }
+
+/// The step at `e` of `t`, where it asks a question of each member of a list and stands in a question read by its keys, or in
+/// one answering one hash or one text.
 @law(parse_avra_rule_id_step)
 fn gathers_by_hand(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let first? = AvraStep { tree: t.meant.tree, at: e }.argument().first() else { return [] }
     let given = first.expr()?.at ?? first.at
     let asked? = t.asked_of_each(e, given) ?? t.handed_to_each(e, given) else { return [] }
-    let gathering? = t.keyed_around(e) else { return [] }
-    [AvraFault { at: e, voice: union_by_hand(gathering, asked) }]
+    let g? = t.gathering_around(e) else { return [] }
+    [
+        AvraFault {
+            at: e,
+            voice: if g.keyed { union_by_hand(g.name, asked) } else { fold_by_hand(g.name, asked) },
+        },
+    ]
 }
 
 impl AvraTypedFile {
@@ -78,11 +104,12 @@ impl AvraTypedFile {
         self.walks_a_list(taker)
     }
 
-    /// Whether the call `e` walks a list by a member of the language's own.
+    /// Whether the call `e` walks a list by a member of the language's own that reads each of it.
     fn walks_a_list(e: int) -> bool {
         let walk? = self.callee_of(e) else { return false }
         let walks? = self.beside(walk) else { return false }
-        WALKS.contains(self.callee_word(walk)) && self.typed.type_at(walks).head() == LIST
+        let word = self.callee_word(walk)
+        WALKS.contains(word) && !SEARCHES.contains(word) && self.typed.type_at(walks).head() == LIST
     }
 
     /// The question of `owner` the word `word` asks, whole or by one key, by its written name; none where no method so named
@@ -98,9 +125,9 @@ impl AvraTypedFile {
             )
     }
 
-    /// The question of the engine's read by its keys whose body the node `e` stands in; none where it stands in no such one,
-    /// or in one that says why it walks.
-    fn keyed_around(e: int) -> string? {
+    /// The question of the engine's whose body the node `e` stands in, where it is read by its keys or answers one hash or one
+    /// text; none where it says why it walks.
+    fn gathering_around(e: int) -> AvraGathering? {
         let tree = self.meant.tree
         let written = (n: int) -> AvraStmt { tree: tree, at: n }
         let s? = self.holder(
@@ -108,10 +135,22 @@ impl AvraTypedFile {
             (n) -> tree.rule_of(n) == parse_avra_rule_id_stmt && written(n).decl()?.fn_() != null,
         ) else { return null }
         let marks = marks_of(written(s))
-        if !marks.has(BY_KEY) || avra_home_of(self.head(BY_KEY))?.package != ENGINE { return null }
-        if !(marks.get(BY_HAND)?.first()?.word() ?? "").is_empty() { return null }
-        written(s).decl()?.fn_()?.word()?.written()
+        if !marks.keys().any((m) -> asking(m) && avra_home_of(self.head(m))?.package == ENGINE) { return null }
+        let keyed = marks.has(BY_KEY)
+        if !(marks.get(if keyed { BY_HAND } else { WHOLE })?.first()?.word() ?? "").is_empty() { return null }
+        let f? = written(s).decl()?.fn_() else { return null }
+        let answers = f.ty()
+        if !keyed && (answers == null || !is_one(type_written(self, tree, answers!.at))) { return null }
+        AvraGathering { name: f.word()?.written() ?? "", keyed: keyed }
     }
+}
+
+/// Whether a `t`, or what it holds where it may be absent or may fail, is one hash or one text.
+fn is_one(t: SyntaxType) -> bool {
+    let head? = t.head() else { return false }
+    if head == NULLABLE || head == RESULT_HEAD { return is_one(t.args()[0]) }
+    let home = avra_home_of(head)?.package
+    if home == null { head.name() == TEXT } else { head.name() == HASH && home == ENGINE }
 }
 
 /// The step the value at `n` of `tree` ends in; none where it takes none.
