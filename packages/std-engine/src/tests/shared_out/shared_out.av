@@ -140,6 +140,43 @@ fn own_read_back(path: string) -> string {
     "${held}, its body shared: ${shared.get()}, and after it: ${e.shares_now()}"
 }
 
+/// Two waves of one engine over the store at `path`: one read back, then a list kept from before, every part of it in doubt and
+/// the last moved. How often it forked for the two, how often that list's reader ran, and how many of its parts were worked out
+/// by the asking process.
+fn handed_out_after(path: string) -> string {
+    let _ = later_list(path, 1, Cell.new(0))
+    let begun = Cell.new(0)
+    let e = later_list(path, 3, begun)
+    let waves = e.waves.get()
+    let here = e.ran_count(part())
+    e.worked_ahead(definitions(3, 2 * PARTS, Cell.new(0))[3], [asking("whole", n) for n in 1..5], 4)
+    let _ = told(e, "later", 0)
+    "${e.waves.get() - waves} waves, its reader ran ${begun.get()}, ${e.ran_count(part()) - here} of its parts here"
+}
+
+/// An engine over the store at `path` once the input holds `holds` that worked out enough for a list to be worth cores, and
+/// whose `later` hands out a list of its own; `begun` counts its runs.
+fn later_list(path: string, holds: int, begun: Cell<int>) -> Engine {
+    let owed = [asking("part", i) for i in PARTS..2 * PARTS]
+    let later = defined(
+        "later",
+        (e, _n) -> {
+            begun.set(begun.get() + 1)
+            if e.shares_now() { e.vouched(() -> e.worked_ahead(part(), owed, 4)) }
+            owed.fold(0, (sum, q) -> sum + Number.from_saved(e.asked(q))!.n)
+        },
+    ) with { parallel: true }
+    let e = Engine.opened(
+        disk_store(EnginePath(path)),
+        definitions(holds, 2 * PARTS, Cell.new(0)).concat([later]),
+    )
+    e.works_alone.set(false)
+    e.cores_idle.set(() -> 64)
+    let _ = told(e, "whole", 0)
+    if holds == 1 { let _ = told(e, "later", 0) }
+    e
+}
+
 /// This run's own directory.
 once fn run_base() -> string { "/tmp/avra-engine-shared-${this_process()}-${now_ms()}" }
 
@@ -175,5 +212,10 @@ for cost in [0, 1000000000000] {
 println(
     "wholes that cores made, read back: the asking process ran ${wholes_read_back("${run_base()}/wholes")} of them",
 )
-println("what each core read of its own process is the asker's own here: ${own_read_back("${run_base()}/own")}")
+println(
+    "what each core read of its own process is the asker's own here: ${own_read_back("${run_base()}/own")}",
+)
+println(
+    "a list in doubt, asked once a wave is read back: ${handed_out_after("${run_base()}/after")}",
+)
 let _ = removed_tree(run_base())
