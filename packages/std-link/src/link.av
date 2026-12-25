@@ -12,7 +12,6 @@ use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EngineLocation, EnginePlace, file_text}
 use @std.engine.hash.{EngineHash, hash}
 use @std.engine.marks.{question}
-use @std.engine.says_places.{says_places}
 use @std.io.{
     cleared,
     draft_name,
@@ -107,10 +106,10 @@ impl LinkMade {
     }
 }
 
-/// The development image that stands: what its standing file was linked around and from, that file's print, and which file it is;
-/// and the print its moved file is named by.
+/// The development image that stands, as it was laid: what it was linked around and from, its print, and which file its
+/// standing one is.
 @Encoded
-type ImageStanding = { around: EngineHash, linked: EngineHash, print: string, standing: int, moved: string }
+type ImageStanding = { around: EngineHash, linked: EngineHash, print: string, standing: int }
 
 /// The units that stand beside a standing file.
 @Encoded
@@ -118,12 +117,10 @@ type ImageMoved = { units: List<LinkUnit> }
 
 /// THE STANDING of the image at `at`, the file `identity`: told by the link that left it, and none of any other file.
 @question
-@says_places("an image holds the table of where each trap stands")
 fn image_standing(_at: EngineLocation, _identity: int) -> ImageStanding? { null }
 
 /// WHAT MOVED that the file `identity` at `at` holds: told by the link that wrote it, and none of any other file.
 @question
-@says_places("an image holds the table of where each trap stands")
 fn image_moved(_at: EngineLocation, _identity: int) -> ImageMoved? { null }
 
 /// The image `ask` names, standing: how it was made.
@@ -143,7 +140,7 @@ export fn linked_image(ask: LinkAsk) -> Result<LinkMade, string> {
 /// Whether so much stands beside the standing file of the image at `at` that it is to be laid again.
 export fn image_outgrown(at: EngineLocation) -> bool {
     let was? = standing_at(at) else { return false }
-    (moved_at(moved_file(at, was.moved)) ?? []).length > MOVED_UNITS
+    (moved_at(moved_file(at, was.print)) ?? []).length > MOVED_UNITS
 }
 
 /// The standing file of the image `ask` names laid again with what moved in it, and loaded once, so the link after finds it
@@ -166,7 +163,7 @@ fn moved_told(at: EngineLocation) -> List<LinkUnit>? {
     image_moved(at, identity)?.units
 }
 
-/// Where the moved file of the print `print` of the image at `at` stands.
+/// Where what moved stands beside the standing file of the print `print` of the image at `at`.
 fn moved_file(at: EngineLocation, print: string) -> EngineLocation { at with { path: file_of(at.path, print, MOVED) } }
 
 fn standing_told(at: EngineLocation) -> ImageStanding? {
@@ -246,7 +243,7 @@ impl LinkedImage {
                 ),
             ),
         )?
-        self.let_go([])
+        self.let_go("")
         .Ok(LinkMade.Whole)
     }
 
@@ -262,8 +259,8 @@ impl LinkedImage {
     fn laid_aside(was: ImageStanding) -> Result<bool, string> {
         let rows? = was.program()?.moved(self.ask.program()) else { return .Ok(false) }
         // the program was written since: its own link says what it holds
-        if rows.map(it.unit) != moved_at(moved_file(self.ask.at, was.moved)) { return .Ok(false) }
-        let before = self.files(was)
+        if rows.map(it.unit) != moved_at(moved_file(self.ask.at, was.print)) { return .Ok(false) }
+        let before = self.files(was.print)
         let next = self.prepared()?
         if HostKind.here() == HostKind.MachO {
             in_force().step(
@@ -271,17 +268,14 @@ impl LinkedImage {
                 () -> self.judged(file_of(self.path, next.print, STANDING)),
             )?
         }
-        alone("${self.path}${LINKING}", true, () -> self.begun_where(was, before, next)) ?? .Ok(
+        alone("${self.path}${LINKING}", true, () -> self.begun_where(was.print, before, next)) ?? .Ok(
             false,
         )
     }
 
-    /// `next` begun, where the files of `was` are still `before`: whether it was.
-    fn begun_where(was: ImageStanding, before: List<int?>, next: ImageStanding) -> Result<
-        bool,
-        string,
-    > {
-        if self.files(was) != before {
+    /// `next` begun, where the files of the print `print` are still `before`: whether it was.
+    fn begun_where(print: string, before: List<int?>, next: ImageStanding) -> Result<bool, string> {
+        if self.files(print) != before {
             self.given_up(next)
             return .Ok(false)
         }
@@ -292,25 +286,22 @@ impl LinkedImage {
     /// The files of `next`, which nothing starts, gone: where another process laid the same print since, they are its own.
     fn given_up(next: ImageStanding) {
         if identity(file_of(self.path, next.print, STANDING)) != next.standing { return }
-        for kind in [STANDING, HOLLOW] { cleared(file_of(self.path, next.print, kind)) }
+        for kind in KINDS { cleared(file_of(self.path, next.print, kind)) }
     }
 
-    /// Which files the image `was` tells of is now.
-    fn files(was: ImageStanding) -> List<int?> {
+    /// Which files the image of the print `print` is now.
+    fn files(print: string) -> List<int?> {
         [
             identity(self.path),
-            identity(file_of(self.path, was.print, STANDING)),
-            identity(file_of(self.path, was.moved, MOVED)),
+            identity(file_of(self.path, print, STANDING)),
+            identity(file_of(self.path, print, MOVED)),
         ]
     }
 
-    /// The print of the program linked from the units kept as `linked`: one to a program, however its image was made.
-    fn print(linked: EngineHash) -> string { hash("${self.around.spelled()}\n${linked.spelled()}".bytes()).spelled() }
-
-    /// The standing file of these units, under their own print: nothing starts it yet.
+    /// The standing file of these units and what stands beside it, under their own print: nothing starts them yet.
     fn prepared() -> Result<ImageStanding, string> {
         let linked = in_force().kept(self.ask.program().saved())
-        let print = self.print(linked)
+        let print = hash("${self.around.spelled()}\n${linked.spelled()}".bytes()).spelled()
         let standing = file_of(self.path, print, STANDING)
         let units = self.units()?
         self.by_list(
@@ -330,22 +321,22 @@ impl LinkedImage {
         )?
         standing_symbols_kept(standing)
         if HostKind.here() == HostKind.Elf { let _ = hollow_laid(standing, file_of(self.path, print, HOLLOW)) }
+        let moved = file_of(self.path, print, MOVED)
+        self.moved_linked([], standing, moved)?
         .Ok(
             ImageStanding {
                 around: self.around,
                 linked: linked,
                 print: print,
                 standing: identity(standing) ?? 0,
-                moved: print,
             },
         )
     }
 
-    /// The image made to start the standing file of `next`, nothing moved beside it, every other print's files gone.
+    /// The image made to start the files of `next`, every other print's gone.
     fn begun(next: ImageStanding) -> Result<string, string> {
-        let moved = file_of(self.path, next.moved, MOVED)
+        let moved = file_of(self.path, next.print, MOVED)
         let standing = file_of(self.path, next.print, STANDING)
-        self.moved_linked([], standing, moved)?
         let path = match HostKind.here() {
             .MachO -> {
                 let start = started("start.c")?
@@ -362,16 +353,18 @@ impl LinkedImage {
                     ),
                 )?
             },
-            .Elf -> self.written(moved)?,
+            .Elf -> self.written(moved, [])?,
         }
-        self.let_go(self.holding(next))
+        self.let_go(next.print)
         self.left(next, [])
         .Ok(path)
     }
 
-    /// The image of an ELF program written, to start the file `moved`: named by its program, so an image is the same octets
-    /// for the same program, and for no other.
-    fn written(moved: string) -> Result<string, string> { linked_over(self.path, (out) -> starting(out, "\n${file_name(moved)}")) }
+    /// The image of an ELF program written, to start the file `moved`, which holds `units`: another program is other octets.
+    fn written(moved: string, units: List<LinkUnit>) -> Result<string, string> {
+        let holds = hash(ImageMoved { units: units }.saved()).spelled()
+        linked_over(self.path, (out) -> starting(out, "\n${holds}\n${file_name(moved)}"))
+    }
 
     /// The library at `path` loaded once, by a program that does nothing else: the system's first-run check runs whole, on
     /// the very file a program will use, only sooner.
@@ -391,23 +384,11 @@ impl LinkedImage {
         let rows? = linked.moved(self.ask.program()) else { fail LaidReason.Lost }
         let units = rows.map(it.unit)
         let standing = file_of(self.path, was.print, STANDING)
-        let now = was with { moved: self.moved_print(was) }
-        let moved = file_of(self.path, now.moved, MOVED)
+        let moved = file_of(self.path, was.print, MOVED)
         let _ = self.moved_linked(rows, standing, moved) catch why -> { fail LaidReason.Unlinked(why) }
-        if HostKind.here() == HostKind.Elf { let _ = self.written(moved) catch why -> { fail LaidReason.Unlinked(why) } }
-        // a program that read the image before it was written starts the file it named
-        self.let_go(self.holding(was).concat(self.holding(now)))
-        self.left(now, units)
+        if HostKind.here() == HostKind.Elf { let _ = self.written(moved, units) catch why -> { fail LaidReason.Unlinked(why) } }
+        self.left(was, units)
         .Ok(LinkMade.Beside(units.map(it.name)))
-    }
-
-    /// The print the moved file of this program is named by beside the standing file of `was`: its program's; where the image names
-    /// its files as it is linked, the one it names.
-    fn moved_print(was: ImageStanding) -> string {
-        match HostKind.here() {
-            .Elf -> self.print(hash(self.ask.program().saved())),
-            .MachO -> was.moved,
-        }
     }
 
     /// The standing of the image that stands, read of what the last link left: neither is what this one is made from.
@@ -499,21 +480,12 @@ impl LinkedImage {
         )
     }
 
-    /// Each file beside the image that `standing` tells of.
-    fn holding(standing: ImageStanding) -> List<string> {
-        [
-            file_of(self.path, standing.print, STANDING),
-            file_of(self.path, standing.print, HOLLOW),
-            file_of(self.path, standing.moved, MOVED),
-        ]
-    }
-
-    /// The files beside the image, but for those at `kept`, gone.
-    fn let_go(kept: List<string>) {
+    /// The standing files of every print but `print`, and what moved beside them, gone.
+    fn let_go(print: string) {
         let dir = dir_of(self.path)
         for f in list_dir(dir) catch [] {
-            let at = joined_path(dir, f)
-            if print_of(file_name(self.path), f) != null && !kept.contains(at) { cleared(at) }
+            let of? = print_of(file_name(self.path), f) else { continue }
+            if of != print { cleared(joined_path(dir, f)) }
         }
     }
 
@@ -524,7 +496,7 @@ impl LinkedImage {
         e.kept_too(standing.linked)
         // a part an edit moves is held by its question no more, and the next link reads what stood in it
         for p in standing.program()?.parts ?? [] { e.kept_too(p) }
-        let moved = moved_file(self.ask.at, standing.moved)
+        let moved = moved_file(self.ask.at, standing.print)
         let image? = e.identity_of(self.ask.at) else { return }
         let file? = e.identity_of(moved) else { return }
         e.settled(
@@ -572,8 +544,8 @@ impl LinkedImage {
 
 // ── Where each file stands ──
 
-/// What each file beside the image is named with, after the image's own name and a print, a standing file's its own and a moved
-/// file's its program's: the image names the moved file and that one its standing file, so no wrong two are ever loaded together.
+/// What each file beside the image is named with, after the image's own name and its print: a pair of another print is
+/// other files, so no wrong two are ever loaded together.
 const STANDING: string = ".standing"
 
 const MOVED: string = ".moved"

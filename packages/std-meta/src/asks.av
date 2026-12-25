@@ -55,9 +55,9 @@ impl AskedSite {
 export type Asked = {
     call: int,
     site: AskedSite,
-    types: List<Handed<Type>>,
+    types: List<Type>,
     keys: List<string>,
-    fns: List<Handed<Fn>>,
+    fns: List<Fn>,
     made: string,
     refused: string,
     /// The file the runs of what it made are written to, beside `made`.
@@ -65,26 +65,10 @@ export type Asked = {
 }
 
 /// The asks written in a text, read one at a time, so an ask that stops a tool leaves those before it answered.
-/// What they are handed is written once, ahead of the first ask handed it, and an ask names each by its place among those.
-export type Asks = { text: string, at: Cell<int>, types: Cell<List<Handed<Type>>>, fns: Cell<List<Handed<Fn>>> }
+export type Asks = { text: string, at: Cell<int> }
 
 /// The asks written in `text`.
-export fn asks_in(text: string) -> Asks { asks_from(text, 0) }
-
-/// Those written in it from the octet `at` on.
-fn asks_from(text: string, at: int) -> Asks { Asks { text: text, at: Cell.new(at), types: Cell.new([]), fns: Cell.new([]) } }
-
-/// THE TYPE THE LITERAL `written` SPELLS, AS IT STANDS AHEAD OF THE ASKS, answering to `names`: how long it is comes before it,
-/// so a tool nobody asks for it steps over it unread.
-export fn type_handed_over(written: string, names: List<string>) -> string { "${HANDED_TYPE} { names: [${names.map(quoted).join(", ")}], size: ${written.length} }\n${written}\n" }
-
-/// The fn the literal `written` spells, as it stands there.
-export fn fn_handed_over(written: string) -> string { "${HANDED_FN} { size: ${written.length} }\n${written}\n" }
-
-/// The records that head what asks are handed.
-const HANDED_TYPE: string = "HandedType"
-
-const HANDED_FN: string = "HandedFn"
+export fn asks_in(text: string) -> Asks { Asks { text: text, at: Cell.new(0) } }
 
 /// The runs a tool wrote beside the text it made, as `Woven.runs_written` writes them.
 export fn runs_read(text: string) -> List<TemplateRun> { asks_in(text).literal().run().map((l) -> l.template_run()) }
@@ -129,10 +113,9 @@ impl Asks {
         self.at.get() < self.text.length
     }
 
-    /// The next ask, what it is handed ahead of it told.
+    /// The next ask.
     fn next() -> Asked {
-        mut l = self.literal()
-        while self.handed(l) { l = self.literal() }
+        let l = self.literal()
         let f = l.fields_of(
             "Ask",
             ["call", "file", "site", "types", "keys", "fns", "made", "refused", "runs"],
@@ -140,58 +123,14 @@ impl Asks {
         Asked {
             call: f.needed("call").int(),
             site: f.needed("site").site(f.needed("file").text()),
-            types: f.needed("types").run().map((t) -> self.type_told(t)),
+            types: f.needed("types").run().map((t) -> t.type_()),
             keys: f.needed("keys").run().map((k) -> k.text()),
-            fns: f.needed("fns").run().map((g) -> self.fn_told(g)),
+            fns: f.needed("fns").run().map((g) -> g.fn_()),
             made: f.needed("made").text(),
             refused: f.needed("refused").text(),
             runs: f.of.get("runs")?.text() ?? "",
         }
     }
-
-    /// Whether `l` heads something asks are handed, stepped over and kept among them where it does.
-    fn handed(l: Literal) -> bool {
-        let text = self.text
-        match l.record() {
-            HANDED_TYPE -> {
-                let head = l.fields_of(HANDED_TYPE, ["names", "size"])
-                let from = self.stepped_over(head)
-                self.types.push(
-                    Handed {
-                        names: head.texts("names"),
-                        read: () -> asks_from(text, from).literal().type_(),
-                        kept: Cell.new(null),
-                    },
-                )
-                true
-            },
-            HANDED_FN -> {
-                let from = self.stepped_over(l.fields_of(HANDED_FN, ["size"]))
-                self.fns.push(
-                    Handed {
-                        names: [],
-                        read: () -> asks_from(text, from).literal().fn_(),
-                        kept: Cell.new(null),
-                    },
-                )
-                true
-            },
-            _ -> false,
-        }
-    }
-
-    /// Where the literal `head` tells of begins, which is stepped over.
-    fn stepped_over(head: LiteralFields) -> int {
-        let from = self.at.get() + 1
-        self.at.set(from + head.needed("size").int())
-        from
-    }
-
-    /// The type an ask names by its place among those handed, or writes itself.
-    fn type_told(l: Literal) -> Handed<Type> { if l.record().is_empty() { self.types.get()[l.int()] } else { type_in_hand(l.type_()) } }
-
-    /// The fn an ask names so, or writes itself.
-    fn fn_told(l: Literal) -> Handed<Fn> { if l.record().is_empty() { self.fns.get()[l.int()] } else { in_hand(l.fn_(), []) } }
 
     /// The literal standing next.
     fn literal() -> Literal {

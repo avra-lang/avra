@@ -4,6 +4,7 @@
 //! reads, and its new trace goes first. A read is checked by asking it in turn, so a read that ran again and answered
 //! the same still matches, and a revert finds the trace it left. A question asked again while it is worked out is a
 //! CYCLE: each question on it answers the cycle value it declares, whichever was asked first, or the cycle is a defect.
+use @std.engine.eased.{LIVE_MOST}
 use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
 use @std.engine.graph.{EngineGraph}
 use @std.engine.hash.{EngineHash, hash}
@@ -11,7 +12,6 @@ use @std.engine.store.{EnginePlaced, EngineStore, memory_store}
 use @std.io.{env}
 use @std.meta.{told}
 use @std.process.at_once.{cores_idle, works_alone}
-use @std.process.spent.{memory_live}
 use @std.engine.wrote.{EngineSpan, EngineWritten, EngineWrote}
 
 /// A question as it is written: its query, how what it is asked is laid out, and an input's answer with it, and its arguments'
@@ -138,8 +138,10 @@ export type Engine = {
     /// Where the graph has each question answered with nothing run: found by a trace that holds, or put in doubt and found as
     /// it was. What answered it is read from the store where it is asked for: a run holds no trace but the one it looks at.
     stood: Cell<List<int>> = Cell.new([]),
-    /// What the process may hold before the values held live are let go (`eased`).
+    /// What the process may hold before the values held live are let go: between two programs (`eased`), and within one
+    /// (`eased_within`).
     eased_past: Cell<int> = Cell.new(LIVE_MOST),
+    crowded_past: Cell<int> = Cell.new(0),
     /// The question the last run worked out and the answer its own bytes made, while no run has begun since: what a
     /// question's wrapper takes the value that run returned by, rather than reading the answer back.
     made: Cell<EngineRead?> = Cell.new(null),
@@ -656,6 +658,7 @@ impl Engine {
     /// `q` run under `definition`, its answer and its new trace kept; what it answers. One on a cycle is kept as its cycle
     /// closes, at the outermost question of it: till then it is one of the climbers.
     fn worked_out(q: EngineAsk, definition: EngineDefinition) -> EngineHash {
+        self.eased_within()
         let key = q.key
         let at = self.frames.get().length
         // held, it would not be known as open
@@ -1016,23 +1019,8 @@ once fn live_forgetters() -> Cell<List<fn(int)>> { Cell.new([]) }
 export fn live_table_kept(forget: fn(int)) { live_forgetters().push(forget) }
 
 /// Every live answer the engine known as `engine` found, forgotten in every table.
-fn lives_forgotten(engine: int) {
+export fn lives_forgotten(engine: int) {
     for f in live_forgetters().get() { f(engine) }
-}
-
-/// How much the values held live may add to what a process holds before they are let go, in octets.
-const LIVE_MOST: int = 1610612736
-
-impl Engine {
-    /// The values this engine answered with let go, and every row it holds, where what the process holds has grown by `LIVE_MOST` since they last were:
-    /// each answer stands, and one asked again is read from the store. Asked between two programs of a run over many, and once
-    /// a run asks no more, so a long run holds what its answers are and not every value they ever were.
-    fn eased() {
-        if memory_live() < self.eased_past.get() { return }
-        lives_forgotten(self.id)
-        self.rows_forgotten()
-        self.eased_past.set(memory_live() + LIVE_MOST)
-    }
 }
 
 /// Whether the engine in force answers from a live value made in `engine` for the question known as `key`, answering

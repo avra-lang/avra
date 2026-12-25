@@ -8,7 +8,6 @@
 use @std.avra.features.annotations.generated.{
     AvraGeneratorAsk,
     AvraAnswered,
-    AvraCallHeld,
     AvraGenerated,
     AvraRunner,
     AvraToolAnswer,
@@ -19,7 +18,7 @@ use @std.avra.features.annotations.generated.{
     asks_text,
     asks_worded,
     call_shown,
-    calls_held,
+    calls_made,
     calls_program,
     printable,
     site_readable,
@@ -60,7 +59,6 @@ use @std.engine.work.{WORK_AS}
 use @std.engine.wall.{EngineWaited}
 use @std.engine.hash.{hash}
 use @std.engine.print.{own_print}
-use @std.engine.ran.{image_code}
 use @std.process.{
     Command,
     Env,
@@ -78,13 +76,6 @@ use @std.time.{ms, secs, sleep}
 use full.{ended_where_full, ended_with}
 use named.{named_at}
 
-/// The print of this compiler: its file's and its units', which stand in libraries beside a file that may name no one program.
-/// None where its file cannot be read.
-fn compiler_print() -> string? {
-    let file? = own_print() else { return null }
-    "${file} ${image_code()}"
-}
-
 /// The runner the package at `root` answers its generators by, over the std root `std`: a tool for each package whose
 /// generators are asked — none inside a generator's tool, whose own build uses what is written alone, so none asks for one.
 export fn runner(root: string, std: string) -> AvraRunner? {
@@ -95,7 +86,7 @@ export fn runner(root: string, std: string) -> AvraRunner? {
         told: answering(here),
         run: (asks, known) -> maker.made(asks, known),
         codes: (calls) -> maker.codes(calls),
-        maker: compiler_print,
+        maker: own_print,
         program: if maker.own.is_empty() { null } else { maker.own },
     }
 }
@@ -169,8 +160,8 @@ type ToolMaker = {
 
 impl ToolMaker {
     /// What each of `asks` makes, in order: each package's generators asked of a tool of their own, which holds every
-    /// call of `known` of them; an ask no tool can print fails with the others its annotation names.
-    fn made(asks: List<AvraGeneratorAsk>, known: List<AvraCallHeld>) -> List<AvraAnswered> {
+    /// call the asks `known` make of them; an ask no tool can print fails with the others its annotation names.
+    fn made(asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk>) -> List<AvraAnswered> {
         grouped(
             asks,
             (a) -> if printable(a) { a.tool() } else { a.called() },
@@ -178,8 +169,12 @@ impl ToolMaker {
                 groups.map(
                     (own) -> ToolAsks {
                         asks: own,
-                        known: calls_held(own).concat(
-                            known.filter((h) -> h.tool == own[0].tool() && printable(own[0])),
+                        known: own.concat(
+                            known.filter(
+                                (a) -> a.tool() == own[0].tool() &&
+                                    printable(a) &&
+                                    printable(own[0]),
+                            ),
                         ),
                     },
                 ),
@@ -209,9 +204,7 @@ impl ToolMaker {
         grouped(
             asks,
             call_shown,
-            (groups) -> self.answered(
-                groups.map((own) -> ToolAsks { asks: own, known: calls_held(own) }),
-            ),
+            (groups) -> self.answered(groups.map((own) -> ToolAsks { asks: own, known: own })),
         )
     }
 
@@ -255,9 +248,9 @@ impl ToolMaker {
     fn planned(g: ToolAsks) -> Result<ToolOwed, ToolBuild> {
         let named = g.asks.map(it.blamed()).distinct().join(", ")
         if !g.asks.all(printable) { return .Err(ToolBuild.Refused(no_site(g.asks, named))) }
-        let calls = g.program_calls()
+        let calls = calls_made(g.known)
         let program = calls_program(calls)
-        let sited = g.known.flat_map(it.sited).distinct()
+        let sited = g.known.flat_map(it.sited()).distinct()
         if !g.settling() || self.own.is_empty() { return .Ok(self.owed_as(program, sited, named, generators_of(calls), g.settling())) }
         let runs = ["${g.asks[0].tool()} of ${self.own}"]
         .Ok(
@@ -352,7 +345,7 @@ impl ToolMaker {
             binary: binary,
             dir: dir,
             spent: self.spent,
-            worded: (left) -> asks_text(left, g.program_calls(), dir),
+            worded: (left) -> asks_text(left, g.known, dir),
             waited: (run) -> in_force().waited(EngineWaited.Tools, run),
         }
         let met = (a: AvraGeneratorAsk) -> {
@@ -395,21 +388,18 @@ impl ToolMaker {
     }
 }
 
-/// Asks one tool answers, and every call its program holds, those of `asks` among them.
-type ToolAsks = { asks: List<AvraGeneratorAsk>, known: List<AvraCallHeld> }
+/// Asks one tool answers, and every ask whose call its program holds, `asks` among them.
+type ToolAsks = { asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk> }
 
 impl ToolAsks {
-    /// The calls its program holds, in its order.
-    fn program_calls() -> List<AvraToolCall> { AvraToolCall.ordered(self.known.map(it.call)) }
-
-    /// How many calls its program holds, one no tool can print among them.
-    fn calls() -> int { self.known.map(it.call.shown()).concat(self.asks.map(call_shown)).distinct().length }
+    /// How many calls its program holds.
+    fn calls() -> int { self.known.map(call_shown).distinct().length }
 
     /// Whether its program works consts out.
     fn settling() -> bool { self.asks.any(it.lift != null) }
 
     /// They over a program that holds their own calls and no other.
-    fn alone() -> ToolAsks { ToolAsks { asks: self.asks, known: calls_held(self.asks) } }
+    fn alone() -> ToolAsks { ToolAsks { asks: self.asks, known: self.asks } }
 
     /// Whether no program of fewer calls is left to ask them of: one call, or consts whose program holds nothing beside them.
     fn least() -> bool { self.calls() == 1 || self.settling() && self.calls() == self.alone().calls() }

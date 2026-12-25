@@ -2,7 +2,7 @@
 # fill.sh: this commit's pack, unsigned, from its clone alone: its compiler, shown to build itself to the same file, and a
 # store that holds that build and std-engine's suite. The clone, the store and the cache stand outside every home folder,
 # since pack.sh refuses a pack that names one.
-#   AVRA_MACHINE_STORE_DIR=<store> AVRA_CACHE_DIR=<cache> bash bootstrap/linux/fill.sh <empty directory> [seed.tar.gz]
+#   AVRA_MACHINE_STORE_DIR=<store> AVRA_CACHE_DIR=<cache> bash bootstrap/linux/fill.sh <empty directory> [seed]
 set -euo pipefail; HERE=$(cd "$(dirname "$0")" && pwd); OUT=$(realpath "$1")
 : "${AVRA_MACHINE_STORE_DIR:?}" "${AVRA_CACHE_DIR:?}"
 # A store begun from pack after pack keeps what no tree asks for any more: past this many MB it is begun anew.

@@ -16,9 +16,6 @@ const SAME_TOLD: int = 3
 /// How many families a landing holds, the most processor time first.
 const PROFILE_FAMILIES: int = 10
 
-/// What the time of one family is held to: two builds of one compiler differ by a tenth and more in it.
-const FAMILY_LIMIT: MeasureLimit = .Beside(120, CLOCK_SPREAD)
-
 /// What the widest question of a query is held to beside the trunk's.
 export const READS_LIMIT: MeasureLimit = .Beside(100, WIDE_READS)
 
@@ -40,7 +37,7 @@ export const LANDING_HOLDS: List<LandingHold> = [
     LandingHold { of: .Shared, limit: .Beside(100, 0), absent: 0 },
     LandingHold { of: .SameAgain, limit: .Beside(100, 0), absent: 0 },
     LandingHold { of: .ReworkCpu, limit: .Beside(112, CLOCK_SPREAD), absent: 0, worked: true },
-    LandingHold { of: .FamilyCpu, limit: FAMILY_LIMIT, absent: null, worked: true },
+    LandingHold { of: .FamilyCpu, limit: .Beside(112, CLOCK_SPREAD), absent: null, worked: true },
     LandingHold { of: .Unnamed, limit: .AtMost(500), absent: null },
     LandingHold { of: .Serial, limit: .Beside(112, 0), absent: null },
     LandingHold { of: .Reads, limit: READS_LIMIT, absent: 0, first: true },
@@ -75,18 +72,17 @@ enum LandingKey {
 
 impl LandingHold {
     /// Its rows for one edit: the after's amounts, each held to the before's of the same key. None where the before's
-    /// record carries no profile, which an older compiler leaves: there is nothing to hold it to. `families` of each are read.
+    /// record carries no profile, which an older compiler leaves: there is nothing to hold it to.
     fn judged(
         edit: WispEdit,
         before: EngineWorkDone,
         after: EngineWorkDone,
         counted: LandingCounted?,
-        families: int,
     ) -> List<MeasureJudged> {
         if !profiled(before) || !profiled(after) { return [] }
         mut was: Map<LandingKey, LandingAmount> = {}
-        for a in self.amounts(before, families) { was.set(a.key, a) }
-        [self.beside(edit, a, was.get(a.key), after.cpu, counted) for a in self.amounts(after, families) if a.amount > 0 || self.absent == null]
+        for a in self.amounts(before) { was.set(a.key, a) }
+        [self.beside(edit, a, was.get(a.key), after.cpu, counted) for a in self.amounts(after) if a.amount > 0 || self.absent == null]
     }
 
     /// The amount `a` of a build of `whole` processor time held to what the before had of it.
@@ -130,8 +126,8 @@ impl LandingHold {
         MeasureCost { beyond: time - (was?.time ?? 0), whole: whole }
     }
 
-    /// Its amounts in the build `d`, of so many `families` where they are what it reads.
-    fn amounts(d: EngineWorkDone, families: int) -> List<LandingAmount> {
+    /// Its amounts in the build `d`.
+    fn amounts(d: EngineWorkDone) -> List<LandingAmount> {
         match self.of {
             .Rework -> [LandingAmount {
                 key: .Question(q.key),
@@ -159,7 +155,7 @@ impl LandingHold {
             .FamilyCpu -> d
                 .work
                 .sorted_by((a, b) -> a.micros > b.micros)
-                .take(families)
+                .take(PROFILE_FAMILIES)
                 .map(
                     LandingAmount {
                         key: .Family(it.family()),
@@ -185,21 +181,16 @@ impl LandingHold {
 /// What both builds of an edit ran.
 export type LandingCounted = { before: WispCounted, after: WispCounted }
 
-/// The profile rows of one edit's two builds, every row kind's; `counted` where the machine counted what both ran. Of builds read
-/// `again` every family has a row: whichever the first ones held is found among them.
+/// The profile rows of one edit's two builds, every row kind's; `counted` where the machine counted what both ran.
 export fn profile_judged(
     edit: WispEdit,
     before: EngineWorkDone?,
     after: EngineWorkDone?,
     counted: LandingCounted? = null,
-    again: bool = false,
 ) -> List<MeasureJudged> {
     let b? = before else { return [] }
     let a? = after else { return [] }
-    let families = if again { b.work.length + a.work.length } else { PROFILE_FAMILIES }
-    LANDING_HOLDS
-        .filter((h) -> edit != .First || h.first)
-        .flat_map(it.judged(edit, b, a, counted, families))
+    LANDING_HOLDS.filter((h) -> edit != .First || h.first).flat_map(it.judged(edit, b, a, counted))
 }
 
 /// Whether a build's record carries a profile: the processor time of a timed build.

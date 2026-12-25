@@ -14,9 +14,9 @@ the requirements.
 ./conjure
 ```
 
-One command, from a clone to a working compiler (`build/avra`): the committed seed is compiled, and it
-compiles the tree. It wants clang and LLVM and nothing else. Run again, it compiles what moved. A
-program's C — its packages' and the runtime's — is compiled by `avra build` itself as a program calls it.
+One command, from a clone to a working compiler (`build/avra3`): the committed seed is compiled, and it
+compiles the tree. It wants one LLVM, its clang with it, and nothing else. Run again, it compiles what moved. A
+program's C — its packages' and the runtime's — is compiled by the compiler itself as a program calls it.
 A wasm build also wants `wasm-opt` (binaryen):
 `--release` shrinks its module with it, and a page that runs tasks gets
 its asyncified fallback from it.
@@ -155,7 +155,7 @@ language-agnostic, imported by everything above them.
 
 ## Toolchain
 
-The compiler builds itself: `./avra` runs `build/avra`, which `./conjure` makes from the committed seed
+The compiler builds itself: `./conjure` makes `build/avra3` from the committed seed
 (bootstrap/README.md) and the tree's own source.
 
 The layout is convention the compiler reads: a package is a

@@ -8,9 +8,9 @@ use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
 use @std.avra.features.consts.lowers.{AvraUnit as ConstsUnit}
 use @std.avra.features.consts.package.{AvraPackage as ConstsPackage}
 use @std.avra.features.unwraps.lowers.{AvraUnit as UnwrapsUnit}
-use @std.avra.features.unwraps.placed.{AvraForcedIn}
+use @std.avra.features.unwraps.placed.{AvraForcedIn, place_lines}
 use @std.avra.host.{AvraHost}
-use @std.avra.items.{AvraPackageFile, AvraSymbol}
+use @std.avra.items.{AvraPackageFile, AvraSourceFile, AvraSymbol}
 use @std.avra.package.{AvraPackage, answered_by, parts_at}
 use @std.avra.reached.{
     AvraHomeRuns,
@@ -29,7 +29,6 @@ use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.ran.{C_UNIT, row_unit, units_laid, units_of}
 use @std.engine.unit_list.{EngineUnitBlobs, EngineUnitChunk, EngineUnitList, EngineUnits, NO_UNITS}
 use @std.engine.marks.{input, question, together, whole}
-use @std.engine.says_places.{says_places}
 use @std.engine.sums.{summed}
 use @std.io.{env}
 use @std.ir.{BoxKind, Ins, Layout, Reg, RtKind, RtSig, Static, StaticBox, body_symbol, extern_row}
@@ -505,6 +504,34 @@ export fn objects_ahead(
     units
 }
 
+/// What the tables of the whole program read of the files `homes`, worked out at once, the file of most units first; a file
+/// or two are left to who asks them. The C of their packages is read here before, so no two cores compile it.
+export fn tables_ahead(package: string, entry: string, on: AvraHost?, homes: List<AvraHomeRuns>) {
+    let cores = cores_at_once()
+    if cores < 2 || homes.length <= LEFT_MOST { return }
+    for p in homes.map(it.home.package).distinct() {
+        if AvraPackage { name: p }.c_print() != "" { let _ = AvraPackage { name: p }.c_untold() }
+    }
+    largest_first(
+        home_tabled_definition(),
+        homes.map(
+            (h) -> AvraPieceAhead {
+                question: home_tabled_question(package, entry, on, h.home),
+                cost: h.units.length,
+            },
+        ),
+        cores,
+    )
+}
+
+/// What each table of the whole program reads of the file `home`, asked by one process, so its pieces are read once for them
+/// all: what its units name, and the places of the reads they force. Answers how many units it asked of.
+@question
+fn home_tabled(package: string, entry: string, on: AvraHost?, home: AvraPackageFile) -> int {
+    let _ = home_places(package, entry, on, home)
+    AvraPackage { name: package }.names_reached(entry, on, home).units.length
+}
+
 /// The objects of `modules`, each its units, that may not stand worked out by up to `cores` processes, the largest first; one
 /// or two are left to who asks them, so an edit of one body forks nothing.
 fn owed_across(modules: List<List<ProgramUnit>>, kind: ObjectKind, cores: int) {
@@ -864,13 +891,60 @@ fn chunk_part(c: EngineUnitChunk, kind: ObjectKind) -> Result<EngineHash, string
 /// The fn that answers the chunk of units past the word `after`, which one of its program's follows.
 fn chunk_name(after: int?) -> string { if after == null { "${UNIT_CHUNK}~first" } else { "${UNIT_CHUNK}~${after!}" } }
 
+/// WHERE EACH TRAP OF THE PROGRAM STANDS, one fn answering it in an object of its own: the place each read its units force
+/// is written, which the runtime reads as one traps. No unit's code holds a place, so a line written above it moves this
+/// object alone.
+@question
+export fn places_object(
+    package: string,
+    entry: string,
+    homes: List<AvraPackageFile>,
+    kind: ObjectKind,
+) -> Result<UnitObject, string> {
+    let me = AvraPackage { name: package }
+    let own = place_lines(
+        me.in_package(AvraSourceFile.Written(entry)),
+        me.units_forced(entry, [null], kind.on()),
+    )
+    text_object(
+        PLACE_TABLE,
+        "${homes_places(package, entry, kind.on(), homes)}${own[0] ?? ""}",
+        kind,
+    )
+}
+
+/// The lines of the table of places for the units of the files `homes` the program links, in order.
+@question
+fn homes_places(package: string, entry: string, on: AvraHost?, homes: List<AvraPackageFile>) -> string {
+    summed(
+        homes,
+        (h) -> h.shown(),
+        (h) -> home_places(package, entry, on, h),
+        (run) -> homes_places(package, entry, on, run),
+        (texts) -> texts.join(""),
+    )
+}
+
+/// The lines of the table of places of each unit of the file `home` that program links: its text is read once for them all.
+@question
+fn home_places(package: string, entry: string, on: AvraHost?, home: AvraPackageFile) -> string {
+    let me = AvraPackage { name: package }
+    let h = me.home_units(entry, home, on)
+    let held = h.held((o) -> home_forced(o))
+    let left = [i for i, f in held if f == null]
+    let rest = me.units_forced(entry, left.map((i) -> h.units[i]), on)
+    mut reads = held
+    for k, i in left { reads.set(i, rest[k]) }
+    place_lines(home, reads).map(it ?? "").join("")
+}
+
 /// Where each of the units `h` forces a read, in the texts of its definition, so an edit beside one wakes its own run alone:
 /// none where it hears what their spot does not name.
 @question
-export fn home_forced(h: AvraHomeUnits) -> List<AvraForcedIn?> { h.units.map((at) -> h.spot.forced(at)) }
+fn home_forced(h: AvraHomeUnits) -> List<AvraForcedIn?> { h.units.map((at) -> h.spot.forced(at)) }
 
 /// The object of one fn named `name`, which answers the text `said`.
-export fn text_object(name: string, said: string, kind: ObjectKind) -> Result<UnitObject, string> {
+fn text_object(name: string, said: string, kind: ObjectKind) -> Result<UnitObject, string> {
     laid_object(name, Layout.Boxed(BoxKind.Text), Ins.ConstStr(Reg { index: 0 }, said), [], kind)
 }
 
@@ -1139,7 +1213,6 @@ export fn stub_of(f: UnitFace) -> Body {
 /// THE OBJECT OF THE MODULE NAMED `print`, compiled from its bitcode and kept: its name holds everything the compile
 /// reads, so the answer is the name's alone.
 @question
-@says_places("the table of places is an object too, asked for by its content as any other is; what asked for another is told itself")
 fn module_object(print: UnitPrint, opt: int) -> Result<UnitObject, string> {
     let object = draft_of("unit.o")
     let bitcode = staged().get()

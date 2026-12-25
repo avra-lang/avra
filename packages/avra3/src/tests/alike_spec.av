@@ -1,5 +1,5 @@
-// Two builds of one program leave the same image, octet for octet, wherever the store and the program stand, however many cores
-// worked and whatever was built there before: a small program built by the compiler this test was made by.
+// Two builds from nothing leave the same image, octet for octet, wherever the store and the program stand and however many
+// cores worked: a small program built by the compiler this test was made by, each time into a store of its own.
 use generators.{STD_ROOT}
 use image.{STANDS_ALONE}
 use tested.{TestStand, standing}
@@ -17,31 +17,21 @@ type Built = { root: string, by: TestStand }
 impl Built {
     static fn laid() -> Built { Built { root: case_dir(), by: standing() } }
 
-    /// The files of the program's image, each by its name and its octets, built in the directory `at` into the store `store`, by
-    /// `cores` cores and with `words` besides; or why there are none.
-    fn files(at: string, store: string, cores: int, words: List<string> = [], main: string = MAIN) -> string {
-        let dir = self.dir(at)
+    /// The files of the program's image, each by its name and its octets, built from nothing in the directory `at` into the
+    /// store `store`, by `cores` cores and with `words` besides; or why there are none.
+    fn files(at: string, store: string, cores: int, words: List<string> = []) -> string {
+        let dir = "${self.root}/${at}/p"
         write_file("${dir}/avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
-        write_file("${dir}/src/main.av", main)
-        self.after(["build", dir].concat(words), at, store, cores)
-    }
-
-    /// Where the program at `at` stands.
-    fn dir(at: string) -> string { "${self.root}/${at}/p" }
-
-    /// Those files after the compiler ran by `args`; or why there are none.
-    fn after(args: List<string>, at: string, store: string, cores: int) -> string {
+        write_file("${dir}/src/main.av", MAIN)
         let t = tool(self.by.compiler) catch e -> { return e.describe().message }
         let env = inherited()
             .with_var(STD_ROOT, self.by.std)
             .with_var("AVRA_MACHINE_STORE_DIR", "${self.root}/${store}")
             .with_var("AVRA_WORK_AHEAD_CORES", "${cores}")
-        let o = (cmd(t, args) with { env: env }).outcome() catch e -> { return e.describe().message }
+        let o = (cmd(t, ["build", dir].concat(words)) with { env: env }).outcome() catch e -> { return e.describe().message }
         if !(o.exit is .Clean) { return "not built: ${o.out.stderr.trim()}" }
-        [f for f in list_dir("${self.dir(at)}/build") catch [] if f == "p" || f.starts_with("p-")]
-            .map(
-                (f) -> "${f} ${hash(read_bytes("${self.dir(at)}/build/${f}") catch { "".bytes() }).spelled()}",
-            )
+        [f for f in list_dir("${dir}/build") catch [] if f == "p" || f.starts_with("p-")]
+            .map((f) -> "${f} ${hash(read_bytes("${dir}/build/${f}") catch { "".bytes() }).spelled()}")
             .join("\n")
     }
 }
@@ -55,36 +45,15 @@ fn laid_kinds() -> List<string> {
     [IMAGE, ".standing."].concat(match HostKind.here() { .Elf -> [".hollow."], .MachO -> [] })
 }
 
-/// What `files` says of the image itself.
-fn image_in(files: string) -> string { files.split("\n").find(it.starts_with(IMAGE)) ?? files }
-
 /// Which of `kinds` no line of `files` names.
 fn lacking(files: string, kinds: List<string>) -> string { kinds.filter((k) -> !files.contains(k)).join(" ") }
 
-spec "two builds of one program leave the same image" {
+spec "two builds from nothing leave the same image" {
     then "of a development image: another store, another place of the program, one core and four" {
         let b = Built.laid()
         let first = b.files("one", "store", 4)
         let again = b.files("two", "a/longer/way/to/a/store", 1)
         same("lacks ${lacking(first, laid_kinds())}\n${again}", "lacks \n${first}")
-    }
-
-    then "of a development image: after an edit, with its library laid again, and with the edit undone" {
-        let b = Built.laid()
-        let edited = MAIN.replace("[1, 2, 3]", "[1, 2, 4]")
-        let first = image_in(b.files("one", "store", 4))
-        let moved = image_in(b.files("one", "store", 4, main: edited))
-        let laid = image_in(b.after(["--lay-aside", b.dir("one")], "one", "store", 4))
-        let undone = image_in(b.files("one", "store", 4))
-        let alone = image_in(b.files("two", "another", 4, main: edited))
-        match HostKind.here() {
-            .Elf -> same(
-                "${moved}\n${laid}\n${undone}\nan edit moves it: ${moved != first}",
-                "${alone}\n${alone}\n${first}\nan edit moves it: true",
-            )
-            // the system's linker makes this one, and it names the library it stands on and no program
-            .MachO -> same(moved, first)
-        }
     }
 
     then "of one that stands alone" {
