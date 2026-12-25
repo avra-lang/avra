@@ -8,6 +8,11 @@ set -euo pipefail; HERE=$(cd "$(dirname "$0")" && pwd); OUT=$(realpath "$1")
 # A store begun from pack after pack keeps what no tree asks for any more: past this many MB it is begun anew.
 MOST=9000
 bash "$HERE/start.sh" "${2:-}"; . "$HERE/env.sh"; OWN=build/cloud/avra3-two
+# A build leaves the store's own jobs at work beside itself, a compaction among them. They are waited for, so the store is
+# measured as they leave it, and none is let go of while something writes there.
+working() { grep -qsaE -e '--[a-z]+-aside' /proc/[0-9]*/cmdline; }
+for _ in $(seq 600); do working || break; sleep 1; done
+! working || { echo "fill: a job of the store did not end in 600 s" >&2; exit 1; }
 mb=$(du -sm "$AVRA_MACHINE_STORE_DIR/engine3" | cut -f1)
 [ "$mb" -le $MOST ] || { echo "fill: a store of $mb MB is begun anew"; rm -rf "$AVRA_MACHINE_STORE_DIR/engine3"; }
 # An older pack's compiler wrote this one, so its code may be that one's still: what it builds is this commit's, and builds
