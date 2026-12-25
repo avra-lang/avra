@@ -41,13 +41,13 @@ use @std.process.{Command, Env, cmd, inherited, tool_at}
 use commands.children.{ended_well}
 use @std.time.{Duration, duration_text, ms, now_ms, secs, sleep}
 use commands.steps.{printed, run_of, step, tree_root}
-use measure.kept.{MeasureBook}
 use measure.limit.{LANDING_LIMIT, MeasureJudged}
 use measure.reading.{MeasureOf, MeasureReading, MeasureSeat}
 use remote.copies.{copies_root, copy_used}
 use remote.compiler_key.{compiler_key_in}
 use remote.tree.{RUN_LOGS}
-use runs.ceiling.{ceilings_judged, ceilings_over, ceilings_told}
+use runs.ceiling.{ceilings_judged, ceilings_over}
+use runs.first_built.{book_here}
 use runs.cost.{WispCost, costs_in, refusal, refused_rows}
 use runs.commit.{WispCommit, compiler_made, compiler_of}
 use runs.counted.{WispCounted, counted_at, counted_into, counts_here}
@@ -88,59 +88,6 @@ const LANDING: WispPath = "build/runs/landing"
 
 /// Where what is said of each landing is kept. Git does not ignore it, so a run on a runner sends it back.
 const LANDING_LOGS: WispPath = RUN_LOGS
-
-/// An edit of the compiler's own tree: the file from the tree's root, the text it follows, what is put after that text, and
-/// what is put at the file's end.
-type WispLandingPlace = { edit: WispEdit, file: WispPath, after: WispSource, more: WispSource, appended: WispSource }
-
-/// The fn an edit adds.
-const ADDED: string = "landing_added"
-
-/// Where each edit of the table is made: in what the compiler itself runs, or a row would time a change that changes nothing.
-const LANDING_PLACES: List<WispLandingPlace> = [
-    WispLandingPlace {
-        edit: .Body,
-        file: "packages/avra3/src/objects.av",
-        after: "{ 1200",
-        more: "1",
-        appended: "",
-    },
-    WispLandingPlace {
-        edit: .FnCalled,
-        file: "packages/avra3/src/objects.av",
-        after: "{ 1200",
-        more: " + landing_added()",
-        appended: "\nfn landing_added() -> int { 0 }\n",
-    },
-    WispLandingPlace {
-        edit: .Library,
-        file: "packages/std-text/src/text.av",
-        after: "while i + 8",
-        more: " + 8",
-        appended: "",
-    },
-    WispLandingPlace {
-        edit: .Generator,
-        file: "packages/std-engine/src/encoding/saved.av",
-        after: "which has no byte form",
-        more: " here",
-        appended: "",
-    },
-    WispLandingPlace {
-        edit: .Method,
-        file: "packages/std-avra/src/types.av",
-        after: "impl AvraTypeEntry {",
-        more: "\n    fn landing_added() -> int { 0 }\n",
-        appended: "",
-    },
-    WispLandingPlace {
-        edit: .AfterWide,
-        file: "packages/avra3/src/objects.av",
-        after: "{ 1200",
-        more: "7",
-        appended: "",
-    },
-]
 
 /// The package whose test is built for the first time, and the test: the compiler's own library, whose every other answer the
 /// builds before it kept, so what it takes is its own.
@@ -310,7 +257,7 @@ impl WispLanding {
             let graphs = step("the graphs of both stores laid", () -> run.laid_alike())?
             println("  ${graphs.told()}")
         }
-        let book = (ceilings_told()?).over(MeasureBook.read(tree)?)
+        let book = book_here(tree)?
         let costs = costs_in(self.because)?
         let first = step(
             timed(.First),
@@ -590,20 +537,26 @@ impl WispLandingRun {
         let stood = self.before.text(place.file)?
         if !stood.contains(place.after) { fail "${edit.word()}: ${place.file} holds no `${place.after}`" }
         if edit == .AfterWide { self.after_wide(place, stood)? }
-        let once = self.placed(place, stood, 1)?
-        let rows = landing_judged(once)
+        let first = [self.placed(place, stood, n + 1)? for n in 0..place.turns(1)]
+        let rows = landing_judged(first[0].made)
         let counts = refusals_said(rows.filter(it.is_settled()), costs)
         let clocks = rows.filter(!it.is_settled())
-        if refused_rows(clocks.map(it.gated()), costs).is_empty() { return .Ok(WispRowsMade { built: once, rows: clocks.concat(counts) }) }
+        if refused_rows(clocks.map(it.gated()), costs).is_empty() {
+            return .Ok(
+                WispRowsMade {
+                    built: first[0].made.concat(best_of(undone_held(first))),
+                    rows: clocks.concat(counts),
+                },
+            )
+        }
         println(
             "  ${edit.word()}: a clock past its limit, so both are read ${READINGS} times, in turn the first; the middle one of each stands",
         )
-        let built = middle_of(
-            once.concat([b for n in 1..READINGS for b in self.placed(place, stood, n + 1)?]),
-        )
+        let all = first.concat([self.placed(place, stood, n + 1)? for n in first.length..READINGS])
+        let built = middle_of(all.flat_map(it.made))
         .Ok(
             WispRowsMade {
-                built: built,
+                built: built.concat(best_of(undone_held(all))),
                 rows: refusals_said(landing_judged(built).filter(!it.is_settled()), costs).concat(counts),
             },
         )
@@ -669,17 +622,19 @@ impl WispLandingRun {
     }
 
     /// The builds after `place`'s text is put in `times` times over, which no build before saw; then the change undone and
-    /// built by both again, unreported. The after builds first where `times` is even.
-    fn placed(place: WispLandingPlace, stood: WispSource, times: int) -> Result<
-        List<WispLanded>,
-        string,
-    > {
+    /// built by both again. The after builds first where `times` is even.
+    fn placed(place: WispLandingPlace, stood: WispSource, times: int) -> Result<WispPlaced, string> {
+        let between = if times == place.turns(1) { place.between_in(stood)? } else { null }
+        if between != null {
+            self.built_as(place, between!)?
+            self.built_as(place, stood, undone: true)?
+        }
         self.written(place.file, place.edited(stood, times))?
         let turned = times % 2 == 0
         let made = self.both(place.edit, turned: turned)?
         self.written(place.file, stood)?
-        let _ = self.both(place.edit, undone: true, turned: turned)?
-        .Ok(made)
+        let back = self.both(place.edit, undone: true, turned: turned)?
+        .Ok(WispPlaced { made: made, undone: place.undone_of(back) })
     }
 
     /// `file` made `text` in both sides' trees, and as old in both as a build knows a file by its times.
@@ -969,18 +924,6 @@ export fn landing_table(built: List<WispLanded>) -> string {
         )
         .concat(["      ${pad_right(WispEdit.NewTest.word(), 26)} ${NEW_TEST}", "      ${wide_told()}"])
         .join("\n")
-}
-
-impl WispLandingPlace {
-    /// `stood` with what it puts there put `times` times over, each fn it adds under a name of its own.
-    fn edited(stood: WispSource, times: int) -> WispSource {
-        let over = (text: WispSource) -> [text.replace(ADDED, "${ADDED}${t}") for t in 0..times]
-            .join("")
-        "${stood.replace(self.after, "${self.after}${over(self.more)}")}${over(self.appended)}"
-    }
-
-    /// It as a line under the table.
-    fn told() -> string { "${pad_right(self.edit.word(), 26)} ${self.file}: `${self.after}` + `${self.more.trim()}`" }
 }
 
 /// `ms` as a person reads a build's time.

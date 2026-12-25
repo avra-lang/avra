@@ -4,7 +4,8 @@ use @std.path.{joined_path}
 use @std.test.{must, same, write_file}
 use commands.steps.{printed, run_of}
 use measure.kept.{MeasureBook}
-use runs.landing.{LANDING_PLACES, WispLandingRun, WispLandingSide}
+use runs.landing.{WispLandingRun, WispLandingSide}
+use runs.landing_places.{LANDING_PLACES}
 use runs.workload.{WispPath}
 
 /// A stand-in for a compiler: it says beside its store what it was asked, and how many of the files the edits are made in hold an edit.
@@ -38,28 +39,47 @@ fn bench(name: string) -> WispPath {
 }
 
 /// All that the edits of `file` follow.
-fn held_by(file: WispPath) -> string { "${LANDING_PLACES.filter(it.file == file).map(it.after).distinct().join("\n")}\n" }
+fn held_by(file: WispPath) -> string { "${LANDING_PLACES.filter(it.file == file).flat_map((p) -> [p.after, p.between?.after ?? p.after]).distinct().join("\n")}\n" }
 
-/// What each side's compiler was asked in the bench `name`, and how many files were edited then.
-fn asked(name: string) -> List<string> {
-    let at = bench(name)
+/// The table of the bench that stands at `at`.
+fn laid(at: WispPath) -> WispLandingRun {
     let side = (of: string) -> WispLandingSide {
         compiler: joined_path(at, "by"),
         at: joined_path(at, of),
         store: joined_path(at, "${of}.store"),
     }
-    let run = WispLandingRun { before: side("before"), after: side("after") }
-    if run.checks(MeasureBook { kept: [] }) is .Err(why) { return [why] }
+    WispLandingRun { before: side("before"), after: side("after") }
+}
+
+/// What each side's compiler was asked in the bench `name`, and how many files were edited then.
+fn asked(name: string) -> List<string> {
+    let at = bench(name)
+    if laid(at).checks(MeasureBook { kept: [] }) is .Err(why) { return [why] }
     [(text_at(joined_path(at, "${s}.store.checks.said")) ?? "nothing").trim().split("\n").join(", ") for s in ["after", "before"]]
 }
 
 spec "the checks of a landing's table" {
-    then "are one of all, two where nothing changed, and two of each edit, each undone and checked before the next" {
-        let edits = LANDING_PLACES.length - 1
+    then "are one of all, two where nothing changed, and two of each edit, three where its undoing is held and one more where another edit comes between, each undone and checked before the next" {
+        let turns = LANDING_PLACES
+            .filter(it.edit != .AfterWide)
+            .fold(0, (n, p) -> n + p.turns(2) + if p.between == null { 0 } else { 1 })
         let all = ["check 0", "check 0", "check 0"].concat(
-            [w for _n in 0..edits * 2 for w in ["check 1", "check 0"]],
+            [w for _n in 0..turns for w in ["check 1", "check 0"]],
         )
         same(asked("order").join("\n"), "${all.join(", ")}\n${all.join(", ")}")
+    }
+
+    then "hold a body and a method once undone as they hold an edit" {
+        let rows = laid(bench("rows")).checks(MeasureBook { kept: [] }) catch _ -> []
+        same(
+            rows
+                .map(it.reading.seat.edit)
+                .filter(it.is_undone())
+                .map(it.word())
+                .distinct()
+                .join(", "),
+            "body undone, method undone",
+        )
     }
 
     then "leave the store they are read over as it stood" {

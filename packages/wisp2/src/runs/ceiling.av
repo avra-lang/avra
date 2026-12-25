@@ -32,12 +32,23 @@ const CEILING_LIMIT: MeasureLimit = .Kept(110, 100000000)
 /// The same of a check, which runs a tenth of what a build does and less: of its own instructions alone.
 const CHECK_LIMIT: MeasureLimit = .Kept(110, 10000000)
 
-/// The measures a book keeps a ceiling under.
-const CEILINGS: List<MeasureOf> = [.Ceiling, .CheckCeiling]
+/// The same of a build from nothing, and of what it held alive: one compiler comes to within a two-hundredth of itself on two runners.
+const FIRST_LIMIT: MeasureLimit = .Kept(103, 0)
 
-/// What the owner would have a build after an edit take, a test file nothing built before, and a check after an edit.
+/// The room a row has over the trunk's own reading where that is past the ceiling already: one compiler reads one edit twice to within it.
+const PAST_LIMIT: MeasureLimit = .Kept(103, 0)
+
+/// The measures a book keeps a ceiling under.
+const CEILINGS: List<MeasureOf> = [.Ceiling, .CheckCeiling, .HeldCeiling]
+
+/// The edits a ceiling is kept of: the table's, those it takes back that are held too, and the build from nothing, which a proof makes.
+const HELD_EDITS: List<WispEdit> = LANDING_EDITS.concat([.BodyUndone, .MethodUndone, .First])
+
+/// What the owner would have a build after an edit take, a test file nothing built before, a build from nothing, and a check after an edit, or a build of
+/// what stood before one.
 const BUILD_GOAL: WispMillis = 10000
 const TEST_GOAL: WispMillis = 1000
+const FIRST_GOAL: WispMillis = 45000
 const CHECK_GOAL: WispMillis = 100
 
 /// Where a run that makes a table is told what the trunk accepted since its books were written, in a book's own words.
@@ -52,7 +63,7 @@ export fn ceilings_accepted(costs: List<WispCost>) -> MeasureBook {
             after: e.word(),
             amount: c.most,
             why: c.why,
-        } for of in CEILINGS for e in LANDING_EDITS for c in costs.filter(it.row == ceiling_row(of.word(), e.word())).take(1)],
+        } for of in CEILINGS for e in HELD_EDITS for c in costs.filter(it.row == ceiling_row(of.word(), e.word())).take(1)],
     }
 }
 
@@ -86,25 +97,39 @@ export fn ceilings_over(rows: List<MeasureJudged>, pooled: bool) -> List<Measure
 
 impl WispLanded {
     /// What the owner would have it take, as `of` reads it.
-    fn goal(of: MeasureOf) -> WispMillis { if of == .CheckCeiling { CHECK_GOAL } else if self.edit == .NewTest { TEST_GOAL } else { BUILD_GOAL } }
+    fn goal(of: MeasureOf) -> WispMillis {
+        if of == .CheckCeiling || self.edit.is_undone() { return CHECK_GOAL }
+        match self.edit { .NewTest -> TEST_GOAL, .First -> FIRST_GOAL, rest -> BUILD_GOAL }
+    }
 
-    /// What of its instructions `of` holds: a check is so short that the kernel's part of it differs by more than a landing may add.
-    fn held_of(of: MeasureOf) -> MeasureAmount? { if of == .CheckCeiling { self.counted?.own } else { self.counted?.ran } }
+    /// What of it `of` holds: of a check its own instructions, for it is so short that the kernel's part differs by more than a landing may add.
+    fn held_of(of: MeasureOf) -> MeasureAmount? {
+        if of == .HeldCeiling { return if (self.done?.live_octets ?? 0) <= 0 { null } else { self.done!.live_octets } }
+        if of == .CheckCeiling { self.counted?.own } else { self.counted?.ran }
+    }
+
+    /// The room `of` has past its ceiling.
+    fn limit_of(of: MeasureOf) -> MeasureLimit { if self.edit == .First { FIRST_LIMIT } else if of == .CheckCeiling { CHECK_LIMIT } else { CEILING_LIMIT } }
 
     /// The instructions it ran, held to what `book` keeps of them. Past it where `before`, the trunk's own of the same edit, is
-    /// past it too and ran no less, it is told and not held: what is to land did not bring it.
+    /// past it too and ran no less but for what one compiler differs by from itself, it is told and not held: what is to land did not bring it.
     fn ceiling(of: MeasureOf, book: MeasureBook, before: WispLanded?) -> MeasureJudged {
         let ran = self.held_of(of)
         let reading = MeasureReading { seat: self.held_as(of), amount: ran ?? 0, idle: true }
         let most = book.of(reading)
-        let row = MeasureJudged {
-            reading: reading,
-            limit: if of == .CheckCeiling { CHECK_LIMIT } else { CEILING_LIMIT },
-            by: most,
+        let row = MeasureJudged { reading: reading, limit: self.limit_of(of), by: most }
+        if ran == null {
+            return self.told_so(
+                row,
+                if of == .HeldCeiling { "its record says nothing of what it held" } else { "this machine counted no instructions" },
+            )
         }
-        if ran == null { return self.told_so(row, "this machine counted no instructions") }
         if most == null { return self.told_so(row, "the book of this machine keeps no ceiling for it") }
-        if !row.held() && ran! <= before?.held_of(of) ?? 0 {
+        let trunk = before?.held_of(of)
+        let past = !row.held() &&
+            trunk != null &&
+            !(row with { reading: reading with { amount: trunk! } }).held()
+        if past && (row with { limit: PAST_LIMIT, by: trunk }).held() {
             return MeasureJudged {
                 reading: reading with { seat: self.held_as(of, "past its ceiling on the trunk already; ") },
                 limit: MeasureLimit.Shown,
@@ -118,6 +143,14 @@ impl WispLanded {
 
     /// Its seat, with `what` said before how far it stands from its goal and how many cores it kept busy.
     fn held_as(of: MeasureOf, what: string = "") -> MeasureSeat {
+        if of == .HeldCeiling {
+            return MeasureSeat {
+                of: of,
+                program: ceiling_program(self.edit),
+                edit: self.edit,
+                what: "${what}alive at once",
+            }
+        }
         let goal = self.goal(of)
         let far = if self.took <= goal { "within the goal of ${goal_told(goal)}" } else { "${times(self.took * 100 / goal)} the goal of ${goal_told(goal)}" }
         let busy = if self.counted == null || self.took <= 0 { "" } else { ", ${tenths(self.counted!.cpu / (self.took * 100), 10)} cores busy" }

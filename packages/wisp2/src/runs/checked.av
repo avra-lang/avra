@@ -42,26 +42,49 @@ impl WispLandingRun {
         // the first reads what only a build asked, and is no edit's
         let _ = self.checked(side, apart, .First)?
         let still = [self.checked(side, apart, .Nothing)? for _n in 0..CHECK_TURNS]
-        let edited = [self.checked_after(side, apart, p, CHECKED_TIMES + turn)? for p in CHECK_PLACES for turn in 0..CHECK_TURNS]
+        let edited = [c for p in CHECK_PLACES for c in self.checked_at(side, apart, p)?]
         gone(apart.store)?
         let all = still.concat(edited)
-        .Ok(
-            [least_checked(all.filter(it.edit == e)) for e in [WispEdit.Nothing].concat(CHECK_PLACES.map(it.edit))],
-        )
+        .Ok([least_checked(all.filter(it.edit == e)) for e in all.map(it.edit).distinct()])
     }
 
-    /// The check after `place` was edited, its text put in `times` times; the edit is undone and checked again, unread.
-    fn checked_after(side: WispSide, own: WispLandingSide, place: WispLandingPlace, times: int) -> Result<
-        WispLanded,
+    /// The checks after `place` was edited, each time by another text, and those once it was undone that it is held by.
+    fn checked_at(side: WispSide, own: WispLandingSide, place: WispLandingPlace) -> Result<
+        List<WispLanded>,
         string,
     > {
+        let last = place.turns(CHECK_TURNS) - 1
+        let turns = [self.checked_after(side, own, place, CHECKED_TIMES + turn, last: turn == last)? for turn in 0..last + 1]
+        .Ok(turns.flat_map(it.made).concat(undone_held(turns)))
+    }
+
+    /// The check after `place` was edited, its text put in `times` times, and the one once it was undone; the `last` once what comes
+    /// between was made and taken back.
+    fn checked_after(
+        side: WispSide,
+        own: WispLandingSide,
+        place: WispLandingPlace,
+        times: int,
+        last: bool,
+    ) -> Result<WispPlaced, string> {
         let stood = own.text(place.file)?
         if !stood.contains(place.after) { fail "${place.edit.word()}: ${place.file} holds no `${place.after}`" }
+        let between = if last { place.between_in(stood)? } else { null }
+        if between != null {
+            for text in [between!, stood] {
+                own.writes(place.file, text)?
+                self.checked(side, own, place.edit)?
+            }
+        }
         own.writes(place.file, place.edited(stood, times))?
         let checked = self.checked(side, own, place.edit)?
         own.writes(place.file, stood)?
-        let _ = self.checked(side, own, place.edit)?
-        .Ok(checked)
+        .Ok(
+            WispPlaced {
+                made: [checked],
+                undone: place.undone_of([self.checked(side, own, place.edit)?]),
+            },
+        )
     }
 
     /// The compiler's tree checked by `own` after `edit`, and its store left at rest.
