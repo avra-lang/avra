@@ -31,6 +31,7 @@ use commands.land_debt.{
     table_base,
 }
 use commands.land_growth.{growth_held}
+use commands.land_held.{row_held, row_kept}
 use commands.land_kept.{
     PROVEN_BY,
     PROVEN_SUM,
@@ -41,6 +42,7 @@ use commands.land_kept.{
     row_lock,
     still_told,
 }
+use commands.land_locks.{locks_told}
 use commands.land_looks.{
     by_package,
     looked,
@@ -71,7 +73,7 @@ use commands.land_proof.{
     proof_line,
 }
 use commands.land_put.{named_first, owed_first, proof_known, proven_put, put_here, put_of_last}
-use commands.land_said.{measured_aside, said_kept, said_told, verdict_said}
+use commands.land_said.{LandClock, measured_aside, said_kept, said_told, verdict_said}
 use commands.land_seed.{seed_owed, seed_told, seed_tried}
 use commands.land_table.{
     TABLE_MOST_S,
@@ -116,7 +118,7 @@ use remote.timings.{timing_path}
 use remote.trunk.{TRUNK, tree_store}
 use remote.wait.{detach}
 use remote.wire.{RemoteToken}
-use runs.commit.{WispCommit}
+use runs.commit.{WispCommit, WispTree}
 use runs.unkept.{added_or_told}
 use runs.verdict.{SpecRun, counted}
 
@@ -400,41 +402,17 @@ fn started(task: string, words: List<string>, runners: int, cap: int, dry: bool)
     let land_home = joined_path(joined_path(home, ".avra"), "land")
     let _ = make_dirs(land_home) catch { fail "${land_home} could not be made" }
     let at = joined_path(land_home, "${task}-${now_ns()}")
+    let clock = LandClock {}
     let _ = git_told(["worktree", "add", "-q", "--detach", at, base])?
+    clock.ended("its tree laid out")
     let began = wall_secs()
-    let ended = land_composed(tree, at, task, base, readies, runners, cap, dry)
+    let ended = land_composed(tree, at, task, base, readies, runners, cap, dry, clock)
+    println("    ${clock.told()}")
     if ended is .Err { let_go(tree, at) }
     println(
         "    ${locks_told(git_told(["rev-parse", "--path-format=absolute", "--git-common-dir"])?, began)}",
     )
     ended
-}
-
-/// The locks of the repository `common` that were made since `since`, in wall seconds, and still stand.
-export fn locks_since(common: string, since: int) -> Result<List<string>, string> {
-    let found = printed(
-        run_of("find", [common, "-name", "objects", "-prune", "-o", "-name", "*.lock", "-print"])?,
-    )?
-    .Ok(
-        lines_of(found)
-            .filter(
-                (at) -> (Runner.written_at(common, at.substring(common.length + 1, at.length)) ?? 0) >= since,
-            ),
-    )
-}
-
-/// How long a lock that stands as a landing ends is given to go, in seconds: another lane's git may hold it.
-const LOCKS_GO = 10
-
-/// What is said of the locks a landing leaves: each one made while it ran that nothing let go of, by its path.
-fn locks_told(common: string, since: int) -> string {
-    mut left = locks_since(common, since) catch []
-    for _turn in 0..LOCKS_GO {
-        if left.is_empty() { return "no lock of git's made meanwhile stands" }
-        sleep(secs(1))
-        left = locks_since(common, since) catch []
-    }
-    if left.is_empty() { "no lock of git's made meanwhile stands" } else { "!! A LOCK MADE WHILE THIS RAN STILL STANDS, and git writes nothing past it: ${left.join(", ")}" }
 }
 
 /// The composed tree at `at`: its branches applied, its tables and trunk clash judged, and its proof run before the
@@ -448,6 +426,7 @@ fn land_composed(
     runners: int,
     cap: int,
     dry: bool,
+    clock: LandClock,
 ) -> Result<string, string> {
     let owes = if dry { "" } else { owed_first(tree, () -> table_begun(tree, task)) }
     if !owes.is_empty() { println("    ${owes}") }
@@ -482,6 +461,7 @@ fn land_composed(
             "nothing to land: no READY branch has a commit off ${short(base)}; the trunk is unchanged",
         )
     }
+    clock.ended("its branches laid")
     let growth = growth_held(at, base, "HEAD")?
     if !growth.is_empty() { println("    ${growth}") }
     let owed = owed_growth(owed_at(at, base)?, owed_at(at, "HEAD")?)
@@ -498,6 +478,7 @@ fn land_composed(
     if !clash.is_empty() {
         fail "the trunk checkout has tracked changes to files this landing touches: ${clash.join(", ")}; the trunk is unchanged"
     }
+    clock.ended("held to what it may not grow or owe")
     let child = cmd(
         this_program(),
         [
@@ -520,6 +501,7 @@ fn land_composed(
         .Err(e) -> { fail "could not start the proof: ${e.describe().message}" },
     }
     watching.cancel()
+    clock.ended("its row")
     let scratch = RemoteLane.at(at) catch null
     // however it ended, by itself or by a signal, no runner is left with a run of it
     if scratch != null && !(outcome.exit is .Clean) { println("    ${runs_ended(scratch!)}") }
@@ -547,6 +529,7 @@ fn land_composed(
     println("    ${named_first(main, files, WispCommit(tip))}")
     let moved = git_at(tree, moving_words(task, tip, base))?
     if !moved.ok { fail unmoved_told(base, git_trim_at(tree, ["rev-parse", TRUNK]) catch "", moved.err) }
+    clock.ended("the trunk moved")
     let refreshed = git_at(tree, ["read-tree", "-m", "-u", base, tip])?
     println("    ${backup_begun(tree)}\n    ${table_begun(tree, task)}")
     looks_said(main, looks_at(main).landed(files, messages, put_off_in(at)))
@@ -752,7 +735,23 @@ export const PROOF_MINUTES = 60
 fn land_row(args: CliResult) -> Result<string, string> {
     let base = args.option("base")
     if base.is_empty() { fail "--row needs --base <the trunk commit judged against>" }
-    let _ = commits_tree(".")?
+    let tree = commits_tree(".")?
+    let main = main_checkout()?
+    let beside = WispTree(git_told(["rev-parse", "--verify", "${base}^{tree}"])?)
+    // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
+    let lock = row_lock(".", WispCommit(base))?
+    let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
+    alone_at(
+        lock,
+        "a landing of these very files beside the same trunk is being proven; it is waited for, and what it finds is taken",
+        TABLE_MOST_S,
+    )?
+    let held = row_kept(main, ".", tree, beside)
+    if held != null {
+        return .Ok(
+            "HELD BEFORE, whole, by the row of these very files beside the same trunk, so nothing is run or proven again: ${held!}",
+        )
+    }
     let cap = cap_ms(args.option("cap"))?
     let budget = runner_budget(args.option("runners"))?
     // a line written wrong is known before anything runs
@@ -768,6 +767,8 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let row = row_proven(args, base, tip, owed, budget, cap, ahead)
     place.ended(row is .Ok(_))
     let _ = making.await catch _c -> 0
+    // a dry one put its compiler where nobody finds it, and one whose tree is no commit's any more told of other files
+    if !args.has_flag("dry") && (commits_tree(".") catch null)?.of == tree.of { row_held(main, ".", tree, beside, row?) }
     row
 }
 
@@ -783,14 +784,6 @@ fn row_proven(
 ) -> Result<string, string> {
     let proof_at = LandProofAt {}
     let kept = land_kept(".", WispCommit(base))?
-    // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
-    let lock = row_lock(".", WispCommit(base))?
-    let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
-    alone_at(
-        lock,
-        "a landing of these very files beside the same trunk is being proven; it is waited for, and what it finds is taken",
-        TABLE_MOST_S,
-    )?
     let proof_refused: Cell<string> = Cell.new("")
     let ended: Cell<bool> = Cell.new(false)
     let ahead: Cell<string> = Cell.new("")

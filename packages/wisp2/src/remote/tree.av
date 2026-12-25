@@ -1,11 +1,12 @@
 //! THIS TREE, THERE TOO: each file by its content, so what goes up is what differs and what went here goes there. The
-//! runner calls the tree by the name its last change gave it, and one it calls the same needs no list to be read.
+//! runner calls the tree by the name its last change gave it, and one it calls the same needs no list to be read. What stands there
+//! is one moment of the tree here: a file written since it was listed is listed and sent again, so no run goes over a mix.
 use @std.io.{is_file, make_dirs, open_beneath}
 use @std.meta.{source}
 use @std.path.{joined_path}
 use @std.process.{Command, inherited}
 use @std.text.{from_codepoint}
-use @std.time.{now_ns}
+use @std.time.{now_ns, wall_secs}
 use commands.children.{bounded_many, bounded_pipeline_run}
 use commands.steps.{portable_tar, printed, run_of, stage_cause, tenths}
 use remote.in_turn.{in_turn}
@@ -16,11 +17,22 @@ use remote.runner.{RemoteSent, Runner, kept}
 use remote.unsent.{SEED}
 use remote.wire.{RemoteTreeId}
 
-/// A file as it stands: the hash of its content, a space, its path.
+/// A file as it stands: the hash of its content, with `EXECUTED` where it may be run, a space, its path.
 export type RemoteFile = string
+
+const EXECUTED = "x"
 
 /// What leads from one tree to another: what stands no more as it did, and what stands now.
 export type RemoteChange = { gone: List<RemoteFile>, came: List<RemoteFile> }
+
+/// The files of a tree, and the wall's second in which they began to be listed.
+type RemoteLook = { files: List<RemoteFile>, at: int }
+
+/// How many times a tree is looked at for what was written while it was sent, before it is sent to nobody.
+export const LOOKS_MOST = 4
+
+/// How many of the files still written then are named.
+const WRITTEN_NAMED = 3
 
 /// Never sent: what runs said, the lead's notes, the tasks, what the tools keep, and any database.
 @source
@@ -98,6 +110,14 @@ impl RemoteChange {
         [f for f in there if !gone.has(f.of)].concat(self.came)
     }
 
+    /// It, and each of `files` whose path is among `written` as though nothing of it stood there.
+    fn and_again(files: List<RemoteFile>, written: List<string>) -> RemoteChange {
+        let paths = marked(written)
+        let sent = marked(self.came.map(it.of))
+        let more = [f for f in files if paths.has(f.path()) && !sent.has(f.of)]
+        RemoteChange { gone: self.gone.concat(more), came: self.came.concat(more) }
+    }
+
     /// It with the seed left where it is.
     fn but_seed() -> RemoteChange { self with { came: [f for f in self.came if f.path() != SEED] } }
 
@@ -115,7 +135,8 @@ fn found_timed(seeker: RemoteSeeker) -> FoundSeat {
 }
 
 /// A tree here, and where it stands on a runner. A runner that has not its seed is sent it only where what is run there `reads_seed`.
-export type RemoteTree = { lane: RemoteLane, reads_seed: fn() -> bool = () -> false }
+/// Where it `stays` some files, since what is found of it is kept by them, it is sent as nothing else; none where it may move.
+export type RemoteTree = { lane: RemoteLane, reads_seed: fn() -> bool = () -> false, stays: fn() -> List<RemoteFile> = () -> [] }
 
 impl RemoteTree {
     fn git(words: List<string>) -> Result<Command, string> { run_of("git", ["-C", self.lane.root].concat(words)) }
@@ -167,8 +188,9 @@ impl RemoteTree {
         let apart = marked(moved)
         let tracked = [t! for t in said[0].out.stdout.split(NUL()).map(tracked_file) if t != null]
         let still = [f for f in tracked if !apart.has(f.path()) && sent_at_all(f.path())]
-        let all = still
-            .concat(self.hashed([p for p in moved if is_file(joined_path(self.lane.root, p))])?)
+        let all = still.concat(
+            self.hashed([p for p in moved if is_file(joined_path(self.lane.root, p))])?,
+        )
         if all.is_empty() { return .Ok([]) }
         let sorted = printed(
             run_of("sh", ["-c", "LC_ALL=C sort -k2"])? with { stdin: .Lines(all.map((f) -> f.of)) },
@@ -176,13 +198,53 @@ impl RemoteTree {
         .Ok(sorted.split("\n").filter((l) -> !l.is_empty()).map((l) -> RemoteFile(l)))
     }
 
+    /// Those files, and when they began to be listed.
+    fn look() -> Result<RemoteLook, string> {
+        let at = wall_secs()
+        .Ok(RemoteLook { files: self.files()?, at: at })
+    }
+
+    /// The paths of `files` that are gone or were written, whatever they hold, in the second `at` or later.
+    fn written_since(at: int, files: List<RemoteFile>) -> Result<List<string>, string> {
+        if files.is_empty() { return .Ok([]) }
+        let asked = run_of("perl", ["-ne", WRITTEN, self.lane.root, "${at}"])? with { stdin: .Lines(files.map(it.path())) }
+        .Ok((printed(asked)?).split("\n").filter(!it.is_empty()))
+    }
+
+    /// One moment of this tree made to stand where `there` does: each change by `send`, with what stands after it. What was written
+    /// here since it was listed is listed and sent again, until nothing was. How many files went.
+    fn laid(
+        first: RemoteLook,
+        there: List<RemoteFile>,
+        send: fn(RemoteChange, List<RemoteFile>) -> Result<string, string>,
+    ) -> Result<int, string> {
+        mut look = first
+        mut stands = there
+        mut written: List<string> = []
+        mut went = 0
+        for _n in 0..LOOKS_MOST {
+            let moved = moved_told((self.stays)(), look.files)
+            if !moved.is_empty() { fail moved }
+            let change = self.owed(stands, look.files).and_again(look.files, written)
+            stands = change.over(stands)
+            let _ = send(change, stands)?
+            went = went + change.came.length
+            written = self.written_since(look.at, change.came)?
+            if written.is_empty() { return .Ok(went) }
+            look = self.look()?
+        }
+        fail "${written.take(WRITTEN_NAMED).join(", ")} was written each of the ${LOOKS_MOST} times it was sent, so no run would be over the tree as it stands here: ask again once it is left alone, or move it out of the tree"
+    }
+
     /// Each of `paths` by the content it has now, as git hashes it.
     fn hashed(paths: List<string>) -> Result<List<RemoteFile>, string> {
         if paths.is_empty() { return .Ok([]) }
         let asked = self.git(["hash-object", "--no-filters", "--stdin-paths"])? with { stdin: .Lines(paths) }
         let hashes = (printed(asked)?).trim().split("\n")
+        let run = run_of("perl", ["-ne", MAY_RUN, self.lane.root])? with { stdin: .Lines(paths) }
+        let marks = (printed(run)?).split("\n")
         if hashes.length != paths.length { fail "git hashed ${hashes.length} of ${paths.length} files" }
-        .Ok([RemoteFile("${hashes[i]} ${p}") for i, p in paths])
+        .Ok([RemoteFile("${hashes[i]}${marks.get(i) ?? ""} ${p}") for i, p in paths])
     }
 
     /// What leads from `there` to `here` and is owed to what runs there.
@@ -200,7 +262,7 @@ impl RemoteTree {
         if !heavy.is_empty() { fail heavy }
         let finding = spawn found_timed(seeker)
         let listing_began = now_ns()
-        let mine = self.files()?
+        let mine = self.look()?
         let listing_ns = now_ns() - listing_began
         mut found = finding.await
         mut seat = found.seat?
@@ -211,21 +273,18 @@ impl RemoteTree {
         let runner = seat.runner
         let there = match seat.place { .Differs(files) -> files, rest -> [] }
         let here = [RemoteFile(l) for l in there if !l.is_empty()]
-        let change = self.owed(here, mine)
         let send_began = now_ns()
-        let _ = self
-            .readied(
-                seeker,
-                runner,
-                () -> self.sent_to(runner, change, change.over(here)) catch why -> {
-                    seeker.gives_back(runner)
-                    fail why
-                },
-            )?
-        runner
-            .said(
-                "waited ${tenths(found.took_ns)} for a runner, listed the files in ${tenths(listing_ns)}, sent ${change.came.length} of ${mine.length} in ${tenths(now_ns() - send_began)}",
-            )
+        let went = self.readied(
+            seeker,
+            runner,
+            () -> self.laid(mine, here, (change, stands) -> self.sent_to(runner, change, stands)) catch why -> {
+                seeker.gives_back(runner)
+                fail why
+            },
+        )?
+        runner.said(
+            "waited ${tenths(found.took_ns)} for a runner, listed the files in ${tenths(listing_ns)}, sent ${went} of ${mine.files.length} in ${tenths(now_ns() - send_began)}",
+        )
         .Ok(runner)
     }
 
@@ -277,15 +336,34 @@ fn octets_of(root: string, path: string) -> int {
     file.size
 }
 
+/// Says each path of its lines under the first word that is gone, or whose file was last touched in the second of the next or later. It
+/// ends in a later second than it began where it says any, so a look begun after it does not take that for written since.
+const WRITTEN = "BEGIN { (\$root, \$at) = splice @ARGV, 0, 2 } chomp; my @s = lstat \"\$root/\$_\"; if (!@s || \$s[10] >= \$at) { print \"\$_\\n\"; \$any = 1 } END { sleep 1 if \$any }"
+
+/// Says of each path of its lines under the first word, on a line of its own, `EXECUTED` where that file may be run.
+const MAY_RUN = "BEGIN { \$root = shift } chomp; my \$p = \"\$root/\$_\"; print !-l \$p && -x \$p ? \"${EXECUTED}\\n\" : \"\\n\""
+
 /// A line of `git ls-files -s`, `<mode> <hash> <stage>`, a tab, the path; none for a submodule.
 fn tracked_file(line: string) -> RemoteFile? {
     let words = line.split("\t")
     if words.length != 2 { return null }
     let facts = words[0].split(" ")
-    if facts[0] == SUBMODULE { null } else { RemoteFile("${facts[1]} ${words[1]}") }
+    if facts[0] == SUBMODULE { null } else { RemoteFile("${facts[1]}${if facts[0] == RUNNABLE { EXECUTED } else { "" }} ${words[1]}") }
 }
 
+const RUNNABLE = "100755"
+
 const SUBMODULE = "160000"
+
+/// Why a tree of `now` is not sent for what is kept by the files it `was`, those that moved named; empty where it is that tree still, or
+/// nothing says what it was.
+export fn moved_told(was: List<RemoteFile>, now: List<RemoteFile>) -> string {
+    if was.is_empty() { return "" }
+    let change = change_between(was, now)
+    if change.is_empty() { return "" }
+    let paths = change.gone.concat(change.came).map(it.path()).distinct()
+    "${paths.length} file(s) here changed since this began, and what it finds is kept by what they were: ${paths.take(WRITTEN_NAMED).join(", ")}. Ask again, and leave the tree alone while it runs"
+}
 
 /// What parts two paths in git's answer.
 fn NUL() -> string { from_codepoint(0) }

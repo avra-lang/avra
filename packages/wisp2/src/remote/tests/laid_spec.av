@@ -1,0 +1,182 @@
+// What stands on a runner is the tree here, file for file, whatever was written between its listing and its sending: a tree of git and
+// a runner's home of the case's own, laid by the runner's own script.
+use @std.io.{env, make_dirs, removed_tree}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{must, same, write_file}
+use @std.time.{now_ns}
+use remote.lane.{RemoteLane}
+use remote.tree.{LOOKS_MOST, RemoteFile, RemoteTree, moved_told}
+use remote.wire.{RemotePlace}
+
+/// What the shell printed for `line`, run in the directory `at`.
+fn said_in(at: string, line: string) -> string {
+    match cmd(tool_at("bash", "/bin/bash"), ["-c", "cd '${at}' && { ${line}; }"]).outcome() {
+        .Ok(o) -> "${o.out.stdout}${o.out.stderr}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// A tree of git at `mine`, and a runner's home beside it that has none of it.
+fn trees() -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/laid-spec-${now_ns()}")
+    for d in ["mine/deep", "mine/kept", "warm", "lanes"] { let _ = must(make_dirs("${at}/${d}")) }
+    write_file("${at}/warm/ready", "")
+    write_file("${at}/mine/.gitignore", "/kept/\n")
+    for f in ["a", "deep/b", "run.sh", "kept/own"] { write_file("${at}/mine/${f}", "${f} as it was\n") }
+    let _ = said_in(
+        "${at}/mine",
+        "git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm t; echo $(($(date +%s) + 18000)) > ../warm/leaves_at",
+    )
+    at
+}
+
+/// What the runner's script answers to `line`, `from` piped to it.
+fn asked_there(at: string, line: string, from: string = "") -> string {
+    said_in(
+        at,
+        "${from}HOME='${at}' WARM_FIRST='${at}/first' WARM_LANES='${at}/lanes' bash '${env("PWD") ?? "."}/src/remote/host/there.sh' ${line}",
+    )
+}
+
+/// The tree at `at` sent as a run sends it, `between` done here once it is listed and before it goes: why it was not, or nothing.
+fn sent(at: string, between: string = ":") -> string {
+    let tree = RemoteTree { lane: RemoteLane { id: "t", root: "${at}/mine", home: at } }
+    let _ = said_in(at, "mkdir -p lanes/t && touch lanes/t/.warm-list")
+    let here = match RemotePlace.from_json_text(asked_there(at, "level_own t s")) {
+        .Ok(.Differs(files)) -> [RemoteFile(f) for f in files],
+        _ -> [],
+    }
+    let look = tree.look() catch why -> { return why }
+    let _ = said_in("${at}/mine", between)
+    let went = tree.laid(
+        look,
+        here,
+        (change, _stands) -> {
+            if change.is_empty() { return .Ok("") }
+            write_file("${at}/.warm-change", change.lines())
+            write_file("${at}/names", [f.path() for f in change.came].join("\n"))
+            .Ok(
+                asked_there(
+                    at,
+                    "take_own t one",
+                    "tar -cf - -C '${at}' .warm-change -C '${at}/mine' -T '${at}/names' | ",
+                ),
+            )
+        },
+    )
+    match went { .Ok(_) -> "", .Err(why) -> why }
+}
+
+/// Every file of the tree `of` but those of git and the runner's own, whether it may be run, by its content.
+fn stood(at: string, of: string) -> string {
+    said_in(
+        "${at}/${of}",
+        "find . -type f ! -path './.git/*' ! -path './kept/*' ! -name '.warm-*' | LC_ALL=C sort | while IFS= read -r f; do [ -x \"$f\" ] && printf 'x '; echo \"$f $(cat \"$f\")\"; done",
+    )
+}
+
+/// Whether the runner has the tree at `at` as it stands here, and what it has where it has not.
+fn alike(at: string) -> string {
+    let there = stood(at, "lanes/t")
+    if there == stood(at, "mine") { "alike" } else { there }
+}
+
+/// What the runner has after a run sent with `first` done here, and `between` once it was listed, and after the next, sent with `last`
+/// done before it.
+fn twice(first: string, last: string, between: string = ":") -> string {
+    let at = trees()
+    let _ = sent(at)
+    let _ = said_in("${at}/mine", first)
+    let one = "${sent(at, between)}${alike(at)}"
+    let _ = said_in("${at}/mine", last)
+    let two = "${sent(at)}${alike(at)}"
+    let _ = removed_tree(at)
+    "${one}, ${two}"
+}
+
+const ALIKE = "alike, alike"
+
+spec "a tree sent while it is written" {
+    then "stands there as it is here, changed and then undone" {
+        same(twice("echo one > a", "git checkout -q -- a"), ALIKE)
+    }
+    then "and where it is changed on once it is listed, and changed back" {
+        same(twice("echo one > a", "echo one > a", "echo two > a"), ALIKE)
+    }
+    then "and where it is undone once it is listed, and changed again" {
+        same(twice("echo one > a", "echo one > a", "git checkout -q -- a"), ALIKE)
+    }
+    then "and where a file is renamed, before it is listed and after, and named as before again" {
+        same(
+            "${twice("mv a c", "mv c a")}; ${twice("mv a c", "mv d c", "mv c d")}",
+            "${ALIKE}; ${ALIKE}",
+        )
+    }
+    then "and where one is gone, before and after, and is there again" {
+        same(
+            "${twice("find a -delete", "git checkout -q -- a")}; ${twice("echo one > c", "echo one > c", "find c -delete")}",
+            "${ALIKE}; ${ALIKE}",
+        )
+    }
+    then "and where one may be run that might not, before and after, and may not again" {
+        same(
+            "${twice("chmod +x run.sh", "chmod -x run.sh")}; ${twice("echo one > run.sh", "chmod -x run.sh", "chmod +x run.sh")}",
+            "${ALIKE}; ${ALIKE}",
+        )
+    }
+    then "and one that git comes to ignore stands there no more, as none it ignores ever did" {
+        let at = trees()
+        write_file("${at}/mine/new", "new\n")
+        let _ = sent(at)
+        let before = said_in("${at}/lanes/t", "ls new kept 2>&1 | grep -c '^new'")
+        let _ = said_in("${at}/mine", "echo /new >> .gitignore")
+        let _ = sent(at)
+        let after = said_in(
+            "${at}/lanes/t",
+            "ls -d new kept 2>/dev/null | wc -l | tr -d ' '; cmp .gitignore ${at}/mine/.gitignore && echo so",
+        )
+        let _ = removed_tree(at)
+        same("${before}${after}", "1\n0\nso\n")
+    }
+    then "is sent to nobody where a file is written each time, and that file is named" {
+        let at = trees()
+        let tree = RemoteTree { lane: RemoteLane { id: "t", root: "${at}/mine", home: at } }
+        let why = tree_written(tree, "${at}/mine/a")
+        let _ = removed_tree(at)
+        why.starts_with("a was written each of the ${LOOKS_MOST} times it was sent") &&
+            why.contains("move it out of the tree")
+    }
+}
+
+spec "a tree whose files name what is found of it" {
+    let was = [RemoteFile("1 a"), RemoteFile("2 b")]
+    then "is sent while it is that tree, and where nothing says what it was" {
+        same("${moved_told(was, was)}${moved_told([], was)}", "")
+    }
+    then "is sent to nobody once it is another, and what moved is named" {
+        let why = moved_told(was, [RemoteFile("1 a"), RemoteFile("3 b"), RemoteFile("4 c")])
+        why.starts_with("2 file(s) here changed since this began") && why.contains(": b, c. ")
+    }
+    then "and neither is what was written while it was sent" {
+        let at = trees()
+        let tree = RemoteTree { lane: RemoteLane { id: "t", root: "${at}/mine", home: at } }
+        let was = tree.files() catch _ -> []
+        let why = tree_written(tree with { stays: () -> was }, "${at}/mine/a")
+        let _ = removed_tree(at)
+        same(why.substring(0, 39), "1 file(s) here changed since this began")
+    }
+}
+
+/// Why `tree` is not laid where `file` is written each time it is sent.
+fn tree_written(tree: RemoteTree, file: string) -> string {
+    let look = tree.look() catch why -> { return why }
+    match tree.laid(
+        look,
+        [],
+        (change, _stands) -> {
+            write_file(file, "${now_ns()}")
+            .Ok("${change.came.length}")
+        },
+    ) { .Ok(n) -> "laid ${n}", .Err(why) -> why }
+}
