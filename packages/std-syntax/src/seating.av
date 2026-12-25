@@ -50,9 +50,17 @@ impl SyntaxSolving {
     /// source winning a seat a spread filled. A seat that takes the rest takes each argument at it or past it, a `..` among
     /// them, and none as well. Fails with why where an argument goes nowhere, two that are no spread go to one seat, or a
     /// seat neither filled nor defaulted is left.
-    fn seat_plan(given: List<int>, names: List<string>, seats: List<int>) -> Result<List<SyntaxSeatSource>, SyntaxMisplaced> {
+    fn seat_plan(given: List<int>, names: List<string>, seats: List<int>) -> Result<
+        List<SyntaxSeatSource>,
+        SyntaxMisplaced,
+    > {
         let rest = seats.find_index((s) -> self.terms.head(s) == SPREAD) ?? seats.length
-        let said = given.map((w) -> SyntaxArgument { name: self.named_seat(w), spreads: rest == seats.length && self.terms.head(w) == SPREAD })
+        let said = given.map(
+            (w) -> SyntaxArgument {
+                name: self.named_seat(w),
+                spreads: rest == seats.length && self.terms.head(w) == SPREAD,
+            },
+        )
         mut plan: Map<int, SyntaxSeatSource> = {}
         mut gathered: List<SyntaxSeatSource> = []
         for i, j in seats_given(said, names) {
@@ -67,14 +75,21 @@ impl SyntaxSolving {
                 gathered.push(SyntaxSeatSource { seat: rest, arg: i })
                 continue
             }
-            if j < 0 { return .Err(if names.is_empty() && !seats.is_empty() { SyntaxMisplaced.Nameless(said[i].name!) } else { SyntaxMisplaced.Stray(said[i].name!) }) }
+            if j < 0 {
+                return .Err(
+                    if names.is_empty() && !seats.is_empty() { SyntaxMisplaced.Nameless(said[i].name!) } else { SyntaxMisplaced.Stray(said[i].name!) },
+                )
+            }
             if j >= seats.length { return .Err(SyntaxMisplaced.Past(given.length, seats.length)) }
             let filled = plan.get(j)
             if filled != null && filled!.field == null { return .Err(SyntaxMisplaced.Twice(names.get(j) ?? "")) }
             plan.set(j, SyntaxSeatSource { seat: j, arg: i })
         }
-        let left = (0..seats.length)
-            .find((j) -> j != rest && !plan.has(j) && self.terms.head(seats[j]) != self.terms.facts.defaulted)
+        let left = (0..seats.length).find(
+            (j) -> j != rest &&
+                !plan.has(j) &&
+                self.terms.head(seats[j]) != self.terms.facts.defaulted,
+        )
         if left != null { return .Err(SyntaxMisplaced.Unfilled(names, left!, self.terms.grounded(seats[left!]))) }
         .Ok(plan.values().concat(gathered))
     }
@@ -141,13 +156,18 @@ impl SyntaxSolving {
         let h? = self.terms.head(a) else { return false }
         let xs = self.terms.arguments(a)
         let ys = self.terms.arguments(b)
-        h == self.terms.head(b) && xs.length == ys.length && (0..xs.length).all((i) -> self.alike(xs[i], ys[i]))
+        h == self.terms.head(b) &&
+            xs.length == ys.length &&
+            (0..xs.length).all((i) -> self.alike(xs[i], ys[i]))
     }
 
     /// Whether a value of the type `w` may stand at the seat `s`: one type, or, where it `lifts`, what the seat holds when
     /// present.
     fn stands_at(s: int, w: int, lifts: bool) -> bool {
-        self.terms.agrees(s, w) || (lifts && self.terms.head(s) == NULLABLE && self.stands_at(self.terms.arguments(s)[0], w, lifts))
+        self.terms.agrees(s, w) ||
+            (lifts &&
+                self.terms.head(s) == NULLABLE &&
+                self.stands_at(self.terms.arguments(s)[0], w, lifts))
     }
 
     /// The one fn the overloads `reads` are to a call given `given`, its answer last, where one argument is a box holding a
@@ -162,14 +182,15 @@ impl SyntaxSolving {
         let first = reads[0]
         let taken? = self.plan_of(first, given)?.find(it.arg == boxes[0]) else { return null }
         let at = taken.seat + 1
-        let fits = reads
-            .all(
-                (r) -> r.seats.length == first.seats.length &&
-                    (self.plan_of(r, given)?.any((s) -> s.arg == boxes[0] && s.seat + 1 == at) ?? false) &&
-                    self.fills_box(self.seat_takes(r.seats[at], box), box) &&
-                    self.terms.agrees(r.seats.last()!, given.last()!) &&
-                    (1..r.seats.length).all((i) -> i == at || self.terms.agrees(r.seats[i], first.seats[i])),
-            )
+        let fits = reads.all(
+            (r) -> r.seats.length == first.seats.length &&
+                (self.plan_of(r, given)?.any((s) -> s.arg == boxes[0] && s.seat + 1 == at) ?? false) &&
+                self.fills_box(self.seat_takes(r.seats[at], box), box) &&
+                self.terms.agrees(r.seats.last()!, given.last()!) &&
+                (1..r.seats.length).all(
+                    (i) -> i == at || self.terms.agrees(r.seats[i], first.seats[i]),
+                ),
+        )
         if fits { first with { seats: [if i == at { box } else { s } for i, s in first.seats] } } else { null }
     }
 
@@ -177,21 +198,25 @@ impl SyntaxSolving {
     /// at, past those of `shared` — a spread's fields, of types not yet read, to any.
     fn takes(r: SyntaxRead, given: List<int>, shared: List<int>, lifts: bool) -> bool {
         let plan? = self.plan_of(r, given) else { return false }
-        plan
-            .all(
-                (s) -> s.field != null ||
-                    shared.contains(s.seat) ||
-                    self.stands_at(self.seat_takes(r.seats[s.seat + 1], given[s.arg]), self.seat_value(given[s.arg]), lifts),
-            )
+        plan.all(
+            (s) -> s.field != null ||
+                shared.contains(s.seat) ||
+                self.stands_at(
+                    self.seat_takes(r.seats[s.seat + 1], given[s.arg]),
+                    self.seat_value(given[s.arg]),
+                    lifts,
+                ),
+        )
     }
 
     /// What fills the seats past its receiver of the member read as `r`, called with `given`, its answer last; none where
     /// they do not take it.
     fn plan_of(r: SyntaxRead, given: List<int>) -> List<SyntaxSeatSource>? {
-        match self.seat_plan(given.take(given.length - 1), r.member.seats.drop(1), r.seats.slice(1, r.seats.length - 1)) {
-            .Ok(plan) -> plan,
-            .Err(_) -> null,
-        }
+        match self.seat_plan(
+            given.take(given.length - 1),
+            r.member.seats.drop(1),
+            r.seats.slice(1, r.seats.length - 1),
+        ) { .Ok(plan) -> plan, .Err(_) -> null }
     }
 
     /// What the seat `s` takes of the argument `w`: past the marks of a default and of writing, and an element where it takes

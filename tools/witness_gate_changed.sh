@@ -1,8 +1,7 @@
 #!/bin/sh
-# WITNESS — `tools/gate_changed.sh`, the ONE gate a PR's own check and
-# a lane's preflight both call: keepers, the changed-file fmt, and
-# the affected packages' idioms, all on the tree's own compiler. Hermetic —
-# stubs for `avra`, `make` and `git` — so the proof is about the WIRING.
+# WITNESS — `tools/gate_changed.sh`, the ONE gate of a changed tree: keepers, the changed files' text by
+# `avra3 fmt`, and the affected packages' idioms by the tree's own compiler. Hermetic —
+# stubs for `avra`, `avra3`, `make` and `git` — so the proof is about the WIRING.
 # Run: sh tools/witness_gate_changed.sh
 . "$(dirname "$0")/lib/scratch.sh"
 set -eu
@@ -20,19 +19,20 @@ gitlog="$tmp/git.log"
 : > "$makelog"
 : > "$gitlog"
 
+mkdir -p "$tmp/tools"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/tools/twins.sh"
+cat > "$tmp/bin/avra3" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "fmt --check" ] || exit 2
+shift 2
+for f in "$@"; do if grep -q 'BROKEN\|  probe' "$f"; then echo "$f"; exit 1; fi; done
+SH
 cat > "$tmp/bin/avra" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$AVRA_LOG"
 cmd=$1
 shift
 case "$cmd" in
-    fmt)
-        for f in "$@"; do
-            [ -f "$f" ] || continue
-            if grep -q BROKEN "$f"; then echo "fmt --check: 1 refused"; exit 1; fi
-        done
-        echo "fmt --check: ok"
-        ;;
     check)
         for a in "$@"; do
             case "$a" in */bad) echo "idioms: refused $a"; exit 1 ;; esac
@@ -52,17 +52,17 @@ cat > "$tmp/bin/git" <<'SH'
 printf '%s\n' "$*" >> "$GIT_LOG"
 exit 99
 SH
-chmod +x "$tmp/bin/avra" "$tmp/bin/make" "$tmp/bin/git"
+chmod +x "$tmp/bin/avra" "$tmp/bin/avra3" "$tmp/bin/make" "$tmp/bin/git"
 
 run() {
-    ( cd "$tmp" && PATH="$tmp/bin:$PATH" AVRA="$tmp/bin/avra" \
+    ( cd "$tmp" && PATH="$tmp/bin:$PATH" AVRA="$tmp/bin/avra" AVRA3="$tmp/bin/avra3" \
         AVRA_LOG="$avralog" MAKE_LOG="$makelog" GIT_LOG="$gitlog" sh "$gate" "$@" )
 }
 
 fail=0
 say() { echo "witness_gate_changed: $1"; fail=1; }
 
-# (a) a changed .av the compiler refuses: the gate fails before the keepers' long runs.
+# (a) a changed .av that is not as avra3 prints it: the gate fails before the keepers' long runs.
 : > "$makelog"
 run --files broken.av >/dev/null 2>&1 && say "(a) a refused changed .av answered success"
 [ -s "$makelog" ] && say "(a) the keepers ran past a refused .av"
@@ -99,5 +99,11 @@ run --files --packages >/dev/null 2>&1 || say "(f) an empty change answered fail
 out=$(run 2>&1) && say "(g) a lane's tree with no hook answered success"
 printf '%s' "$out" | grep -q "core.hooksPath tools/hooks" || say "(g) the refusal does not say how to install the hook: $out"
 
-[ "$fail" -eq 0 ] && echo "witness_gate_changed: 8 proved — keepers, fmt and idioms, the laws' cases left out, inputs named, no git, nothing changed, the hook installed"
+# (h) one formatter: the tree's own compiler is asked for idioms alone.
+: > "$avralog"
+run --files a.av --packages pkg/good --no-keepers >/dev/null 2>&1 || say "(h) a clean change answered failure"
+grep -q '^check' "$avralog" || say "(h) the idioms were not asked"
+grep -q '^fmt' "$avralog" && say "(h) the old formatter was asked"
+
+[ "$fail" -eq 0 ] && echo "witness_gate_changed: 9 proved — keepers, fmt and idioms, the laws' cases left out, one formatter, inputs named, no git, nothing changed, the hook installed"
 exit "$fail"
