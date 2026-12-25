@@ -234,6 +234,20 @@ fn refused_with(text: string) -> string {
     APP.refused().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / ")
 }
 
+/// What `@x.lib` is refused for with the file `path` holding `text`, its tests and those of its module `util` exporting a fn each.
+fn read_beside_tests(path: string, text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    mut files = {
+        "src/lib.av": LIB_TEXT,
+        "src/tests/support.av": "export fn up() -> int { 1 }\n",
+        "src/util/tests/near.av": "export fn by() -> int { 1 }\n",
+    }
+    files.set(path, text)
+    for at, held in files { ctx.engine.buffered(EnginePlace.Package("@x.lib").at(at), held) }
+    LIB.list(AvraSources { root: "src", paths: files.keys() })
+    LIB.refused().map((r) -> "${r.voice.kind?.word ?? ""} ${r.voice.said} (${r.voice.help ?? ""})").join(" / ")
+}
+
 /// What `app` is refused of an impl filling a trait of its own, whose one member is `member`, a `word`, for `target`, a type of `@x.lib`'s,
 /// which gives its `X` and its `Box<int>` a member `n`.
 fn extending(target: string, member: string, word: string = "fn") -> string {
@@ -346,6 +360,30 @@ spec "program — imports across packages" {
                 .join(" / "),
             "imports.foreign_tests `@x.lib.tests.support` is `@x.lib`'s own tests — another package reads its library alone (a helper other packages' tests share stands in `@x.lib`'s library as its `testing` module: `use @x.lib.testing.{up}`)",
         )
+    }
+    then "a file outside a package's tests that imports them is refused, whichever way its `use` names them" {
+        let read = [
+            "use @x.lib.tests.support.{up}\n\nexport fn two() -> int { up() }\n",
+            "export use tests.support.{up}\n",
+            "use util.tests.near.{by}\n\nexport fn two() -> int { by() }\n",
+        ]
+        all_of(
+            [
+                same(
+                    read_beside_tests("src/lib.av", "use tests.support.{up}\n\nexport fn two() -> int { up() }\n"),
+                    "declarations.tests_shipped only a test reads `tests.support`, its package's own tests, and `src/lib.av` is none (move what it reads out of `tests/`, or import it in a test file)",
+                ),
+                ..[same("${read_beside_tests("src/lib.av", text).starts_with("declarations.tests_shipped ")}", "true") for text in read],
+            ],
+        )
+    }
+    then "a test imports its package's tests, by its path, by the package's name, and those beside a module" {
+        let read = [
+            "use tests.support.{up}\n\nlet _ = up()\n",
+            "use @x.lib.tests.support.{up}\n\nlet _ = up()\n",
+            "use util.tests.near.{by}\n\nlet _ = by()\n",
+        ]
+        all_of([same(read_beside_tests(path, text), "") for text in read for path in ["src/tests/t.av", "src/util/tests/t.av"]])
     }
     then "a name the module keeps private is not taken" {
         ctx engine = Engine.opened(memory_store(), definitions())
@@ -791,6 +829,17 @@ fn package_written(name: string, imports: List<string>, rows: List<string>) {
     p.list(AvraSources { root: "src", paths: ["src/m.av"] })
 }
 
+/// A test of the package `name`, importing each of `imports` as `package_written` does, beside its one file.
+fn test_written(name: string, imports: List<string>) {
+    ctx.engine.buffered(
+        EnginePlace.Package(name).at("src/tests/m_spec.av"),
+        ["use ${i}.m.{f}\n" for i in imports].join(""),
+    )
+    AvraPackage { name: name }.list(
+        AvraSources { root: "src", paths: ["src/m.av", "src/tests/m_spec.av"] },
+    )
+}
+
 /// Where each package of `names` lies, `-` for one that lies nowhere.
 fn where_lie(names: List<string>) -> string { [ctx.engine.on_disk(EnginePlace.Package(n).at("")) ?? "-" for n in names].join(" ") }
 
@@ -848,6 +897,48 @@ spec "program — what a package reaches moves beneath one that stands" {
         package_written("@w.gens", ["@w.base"], [])
         app.place_reached(null)
         same(where_lie(["@w.gens", "@w.base"]), "/w/gens -")
+    }
+    then "a package only a dependency's test imports lies nowhere, and one its own test imports is placed" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        package_written("@w.app", ["@w.gens"], ["@w.gens=/w/gens", "@w.deep=/w/deep"])
+        test_written("@w.app", ["@w.deep"])
+        package_written("@w.gens", [], [])
+        test_written("@w.gens", ["@std.base"])
+        package_written("@w.deep", [], [])
+        package_written("@std.base", [], [])
+        AvraPackage.lying_at("@w.app", "/w/app").place_reached("/std")
+        same(where_lie(["@w.gens", "@w.deep", "@std.base"]), "/w/gens /w/deep -")
+    }
+    then "what every tool is written with is placed where a program reaches `@std/meta`, though nothing imports it, and nowhere else" {
+        let framed = (imports: List<string>) -> {
+            ctx engine = Engine.opened(memory_store(), definitions())
+            package_written("@w.app", imports, [])
+            for p in ["@std.io", "@std.meta", "@std.errors"] { package_written(p, [], []) }
+            AvraPackage.lying_at("@w.app", "/w/app").place_reached("/std")
+            where_lie(["@std.io", "@std.meta", "@std.errors"])
+        }
+        all_of(
+            [
+                same(framed(["@std.meta"]), "/std/std-io /std/std-meta /std/std-errors"),
+                same(framed([]), "- - -"),
+            ],
+        )
+    }
+    then "one that a test of a tool's site imports is placed where a generator reaches that test, and no other is" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        package_written("@w.app", ["@w.gens"], [])
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@w.app").at("avra.toml"),
+                "[package]\nname = \"@w/app\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@w.gens\" = { path = \"/w/gens\" }\n\n[tool]\nsites = [\"@w/gens\"]\n",
+            )
+        ctx.engine.buffered(EnginePlace.Package("@w.app").at("src/m.av"), "use @w.gens.tests.m_spec.{f}\n")
+        package_written("@w.gens", [], [])
+        ctx.engine.buffered(EnginePlace.Package("@w.gens").at("src/tests/m_spec.av"), "use @std.base.m.{f}\n")
+        ctx.engine.buffered(EnginePlace.Package("@w.gens").at("src/tests/o_spec.av"), "use @std.deep.m.{f}\n")
+        AvraPackage { name: "@w.gens" }.list(AvraSources { root: "src", paths: ["src/m.av", "src/tests/m_spec.av", "src/tests/o_spec.av"] })
+        AvraPackage.lying_at("@w.app", "/w/app").place_reached("/std")
+        same(where_lie(["@w.gens", "@std.base", "@std.deep"]), "/w/gens /std/std-base -")
     }
 }
 

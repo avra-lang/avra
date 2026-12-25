@@ -1,0 +1,48 @@
+// Commands side by side on tokens of a budget: a token goes back as the process that held it ends.
+use @std.process.{cmd, inherited, tool}
+use @std.process.budgeted.{run_on}
+use @std.io.{write_text}
+use @std.test.{case_dir, same}
+use @std.time.{secs}
+
+/// What `words` say, each run by a shell and all on `lent` tokens, stopped after `limit` seconds; and what went back, in the
+/// order it did. A shell knows a token went back by the file `$BACK`.
+fn said_on(lent: int, words: List<string>, limit: int = 10) -> string {
+    let sh = tool("sh") catch { return "no sh" }
+    let back = "${case_dir()}/back"
+    let gone: Cell<List<int>> = Cell.new([])
+    let give = (n: int) -> {
+        gone.push(n)
+        let _ = write_text(back, "") catch _ -> ""
+    }
+    let ran = run_on(
+        lent,
+        give,
+        words.map(
+            cmd(sh, ["-c", "BACK=${back}; ${it}"]) with { env: inherited(), timeout: secs(limit) },
+        ),
+    )
+    let said = match ran {
+        .Ok(outs) -> outs.map(it.out.stdout.trim()).join(" "),
+        .Err(_) -> "stopped",
+    }
+    "${said}: ${gone.get().map("${it}").join(" ")}"
+}
+
+/// Ends once a token went back, and says so.
+const WAITS: string = "until [ -e $BACK ]; do sleep 0.02; done; echo heard"
+
+/// Ends once `LOOKS` has looked.
+const OUTLASTS: string = "until [ -e $BACK.looked ]; do sleep 0.02; done; echo a"
+
+/// Says `c` where no token went back yet, and then that it looked.
+const LOOKS: string = "[ -e $BACK ] || echo c; : > $BACK.looked"
+
+spec "budgeted" {
+    then "a token goes back while another process is still at work" { same(said_on(1, [WAITS, "echo ended"]), "heard ended: 1 0") }
+    then "a token is kept while a command is left to start on it" {
+        same(said_on(1, [OUTLASTS, "echo b", LOOKS]), "a b c: 1 0")
+    }
+    then "every token goes back where one is stopped" { same(said_on(2, ["sleep 30", "sleep 30", "echo ended"], 1), "stopped: 1 1") }
+    then "one that nothing was lent runs on its own turn alone" { same(said_on(0, ["echo a", "echo b"]), "a b: 0") }
+}

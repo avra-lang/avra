@@ -1,0 +1,452 @@
+//! A PROGRAM'S WALK, OVER WHAT ITS ROUNDS ANSWER, READ WHERE IT LIES. A definition is a number, in the order the walk met it;
+//! which round says what it is and which named it are ints beside it, so nothing a round answers is made into a value but what
+//! the walk's own answer holds of it.
+//!
+//! A round its last run asked that says what this one wants is asked again by its place (`asked_last`), never named again. It
+//! is asked again only once each definition it was asked of is met: so no round is asked of a definition nothing reaches, and
+//! those a walk read come each after what led there, as from nothing.
+//!
+//! COST: two looks at a definition by its hash, one a round's file; a call is an int.
+use @std.engine.asked_last.{EngineAskedLast}
+use @std.engine.encoding.{EngineBroken, EngineView, viewed}
+use @std.engine.engine.{in_force}
+use @std.engine.files.{EngineLocation}
+use @std.engine.hash.{EngineHash, hash_of_words}
+use items.{AvraPackageFile, AvraSymbol}
+use lowers.{AvraInstanceCall}
+use package.{AvraPackage, AvraPart, endless, unjudged}
+use pieces.{AvraUnitId, AvraUnitPart}
+use reached.{AvraFall}
+use rounds.{
+    AvraClosureSite,
+    AvraGoing,
+    AvraGone,
+    AvraGoneUnit,
+    AvraRound,
+    AvraRoundOf,
+    AvraWalked,
+    round_under,
+}
+
+/// What a walk of a closure starts from and reads by: what it begins with, as a round says it, its one definition the walk's
+/// first; the parts it reads; which entry a definition that gathers does so for; and whether every core
+/// is its own, so `ahead` makes each round's pieces first; else it does once cores are to be shared.
+export type AvraClosure = {
+    own: AvraRound,
+    parts: List<AvraPart>,
+    gathering: fn(bool) -> EngineLocation?,
+    many: bool = false,
+    ahead: fn(List<AvraWalked>) = none_ahead,
+}
+
+/// Nothing of the round `_round` made ahead: the walk works each piece out where it meets it.
+fn none_ahead(_round: List<AvraWalked>) {}
+
+/// The pieces of the definitions `from` to `end` of `w`, those of one round, made ahead once a round, from when the cores are to
+/// be shared on: whether they were, as `made` says. So no piece is worked out that nothing reaches.
+fn made_ahead(c: AvraClosure, w: AvraWalkGone, made: Cell<bool>, from: int, end: int) -> Result<
+    bool,
+    EngineBroken,
+> {
+    if made.get() || !c.many && !in_force().shares_now() { return .Ok(made.get()) }
+    mut round: List<AvraWalked> = []
+    for i in from..end { round.push(w.walked_to(i)?) }
+    (c.ahead)(round)
+    made.set(true)
+    true
+}
+
+/// A round read where it lies, the number of each definition it goes to and of each name it holds put beside it once met.
+type AvraRoundLaid = {
+    home: AvraPackageFile,
+    gone: EngineView,
+    next: EngineView,
+    homes: EngineView,
+    names: EngineView,
+    numbers: Cell<List<int>>,
+    named: Cell<List<int>>,
+}
+
+/// The round the answer `v` holds.
+fn round_laid(v: EngineView) -> Result<AvraRoundLaid, EngineBroken> {
+    let next = AvraRound.next_node(v)?
+    AvraRoundLaid {
+        home: AvraRound.home_in(v)?,
+        gone: AvraRound.gone_node(v)?,
+        next: next,
+        homes: AvraRound.homes_node(v)?,
+        names: AvraRound.names_node(v)?,
+        numbers: Cell.new([UNMET for _i in 0..next.header()?]),
+        named: Cell.new([]),
+    }
+}
+
+const UNMET: int = -1
+
+/// The rounds the last run asked: each as it answered then, by which each definition it was asked of is found, how many it was
+/// asked of, how many of those are met, and which round of this walk it is, once asked again.
+type AvraRoundsLast = {
+    asked: List<EngineAskedLast>,
+    sizes: List<int>,
+    met: Cell<List<int>>,
+    now: Cell<List<int>>,
+    /// What each was read under.
+    under: List<EngineHash>,
+    /// Of each definition, by its hash, where it stands among `in_round` and `places`.
+    known: Map<EngineHash, int>,
+    in_round: List<int>,
+    places: List<int>,
+}
+
+fn rounds_last(asked: List<EngineAskedLast>) -> Result<AvraRoundsLast, EngineBroken> {
+    mut kept: List<EngineAskedLast> = []
+    mut sizes: List<int> = []
+    mut under: List<EngineHash> = []
+    mut known: Map<EngineHash, int> = {}
+    mut in_round: List<int> = []
+    mut places: List<int> = []
+    for a in asked {
+        let said? = in_force().said_last(a) else { continue }
+        let ids = (AvraRound.ids_node(said)?).ints()?
+        for k in 0..ids.length / 2 {
+            known.set(hash_of_words(ids.at(2 * k), ids.at(2 * k + 1)), places.length)
+            in_round.push(kept.length)
+            places.push(k)
+        }
+        sizes.push(ids.length / 2)
+        under.push(AvraRound.under_in(said)?)
+        kept.push(a)
+    }
+    AvraRoundsLast {
+        asked: kept,
+        sizes: sizes,
+        met: Cell.new([0 for _s in sizes]),
+        now: Cell.new([UNMET for _s in sizes]),
+        under: under,
+        known: known,
+        in_round: in_round,
+        places: places,
+    }
+}
+
+/// THE DEFINITIONS A WALK WENT TO, each by its number, in the order it first met them: the hash of what is asked, the round
+/// that says what it is with its place there, and the round that named it with its place among those it goes to. Beside them
+/// why the closure does not stand, and whether one of them gathers in the closure of the program that links it.
+export type AvraWalkGone = {
+    rounds: Cell<List<AvraRoundLaid>> = Cell.new([]),
+    ids: Cell<List<EngineHash>> = Cell.new([]),
+    said_in: Cell<List<int>> = Cell.new([]),
+    said_at: Cell<List<int>> = Cell.new([]),
+    named_in: Cell<List<int>> = Cell.new([]),
+    named_at: Cell<List<int>> = Cell.new([]),
+    numbers: Cell<Map<EngineHash, int>> = Cell.new({}),
+    falls: Cell<List<AvraFall>> = Cell.new([]),
+    gathers: Cell<bool> = Cell.new(false),
+}
+
+/// The files the rounds of a walk are of, each once, and by round which of them it is of.
+export type AvraWalkFiles = { homes: List<AvraPackageFile>, at: List<int> }
+
+impl AvraWalkGone {
+    /// How many definitions it went to, the first the one it began from.
+    fn count() -> int { self.ids.get().length }
+
+    /// What the definition `i` says, where it lies.
+    fn said(i: int) -> Result<EngineView, EngineBroken> { self.rounds.get()[self.said_in.get()[i]].gone.child(self.said_at.get()[i] + 1) }
+
+    /// How what asks the definition `i` first says it, where it lies.
+    fn going(i: int) -> Result<EngineView, EngineBroken> { self.rounds.get()[self.named_in.get()[i]].next.child(self.named_at.get()[i] + 1) }
+
+    /// The site of the definition `i`, written.
+    fn site(i: int) -> Result<Bytes, EngineBroken> { AvraGoing.site_in(self.going(i)?) }
+
+    /// Which of its rounds says what the definition `i` is.
+    fn round_of(i: int) -> int { self.said_in.get()[i] }
+
+    /// The files its rounds are of, each once, and which of them each round is of.
+    fn files() -> AvraWalkFiles {
+        mut known: Map<AvraPackageFile, int> = {}
+        mut at: List<int> = []
+        for r in self.rounds.get() {
+            let f = known.get(r.home) ?? known.length
+            known.set(r.home, f)
+            at.push(f)
+        }
+        AvraWalkFiles { homes: known.keys(), at: at }
+    }
+
+    /// The definition `i` as a question of a round takes it.
+    fn walked_to(i: int) -> Result<AvraWalked, EngineBroken> {
+        let v = self.going(i)?
+        AvraWalked {
+            home: AvraPackageFile.viewed_as(
+                self.rounds.get()[self.named_in.get()[i]].homes.child(AvraGoing.home_in(v)? + 1)?,
+            )?,
+            gathers: AvraGoing.gathers_in(v)?,
+            twice: AvraGoing.twice_in(v)?,
+            site: AvraGoing.site_in(v)?,
+        }
+    }
+
+    /// `v`, an answer of a round's question, put last of its rounds: which it is.
+    fn round_put(v: EngineView) -> Result<int, EngineBroken> {
+        self.rounds.push(round_laid(v)?)
+        self.rounds.get().length - 1
+    }
+
+    /// The definition known as `id`, met first at the place `at` of what the round `named` goes to.
+    fn met(id: EngineHash, named: int, at: int) -> int {
+        let i = self.count()
+        self.numbers.put(id, i)
+        self.ids.push(id)
+        self.said_in.push(UNMET)
+        self.said_at.push(UNMET)
+        self.named_in.push(named)
+        self.named_at.push(at)
+        i
+    }
+
+    /// The definition `i` is what the place `at` of the round `round` says.
+    fn told(i: int, round: int, at: int) {
+        self.said_in.set_at(i, round)
+        self.said_at.set_at(i, at)
+    }
+
+    /// Each definition `i` goes to that no other did yet, met.
+    fn gone_on(i: int) -> Result<int, EngineBroken> {
+        let named = self.said_in.get()[i]
+        let round = self.rounds.get()[named]
+        let next = (AvraGone.next_node(self.said(i)?)?).ints()?
+        for k in 0..next.length {
+            let at = next.at(k)
+            if round.numbers.get()[at] != UNMET { continue }
+            let id = AvraGoing.id_in(round.next.child(at + 1)?)?
+            round.numbers.set_at(at, self.numbers.get().get(id) ?? self.met(id, named, at))
+        }
+        next.length
+    }
+
+    /// What the definition `i` says against the closure's standing: another answers its symbol, or its piece is refused.
+    fn judged(i: int) -> Result<int, EngineBroken> {
+        let v = self.going(i)?
+        if AvraGoing.gathers_in(v)? { self.gathers.set(true) }
+        let refused = AvraGone.refused_in(self.said(i)?)?
+        if AvraGoing.twice_in(v)? || refused {
+            for f in AvraClosureSite.from_saved(self.site(i)?)!.falls(refused) { self.falls.push(f) }
+        }
+        i
+    }
+}
+
+export impl AvraPackage {
+    /// Each definition the closure `c` asks, once, round after round, each symbol answered where it is first met; and why it
+    /// has no end or answers a symbol twice, each in the order the walk met it.
+    fn closure_walked(c: AvraClosure) -> Result<AvraWalkGone, EngineBroken> {
+        let w = AvraWalkGone {}
+        let own = w.round_put(viewed(c.own.saved())?)?
+        let begun = w.met(hash_of_words(0, 0), own, 0)
+        w.told(begun, own, 0)
+        let _ = w.gone_on(begun)?
+        // where its own code moved nothing of that run is read, and every piece is worked out ahead
+        let last = rounds_last(in_force().asked_last(AvraPackage_round_gone_definition()))?
+        let judged = unjudged()
+        mut grows: List<AvraInstanceCall> = []
+        mut from = 1
+        while from < w.count() {
+            let end = w.count()
+            let _ = self.round_told(c, w, last, from, end)?
+            for i in from..end {
+                let _ = w.judged(i)?
+                let said = w.said(i)?
+                let _ = w.gone_on(i)?
+                if (AvraGone.grows_node(said)?).header()? > 0 { grows.extend(AvraGone.grows_in(said)?) }
+                if judged.judges_now(grows.length, AvraGone.widest_in(said)?) && endless(grows) {
+                    w.falls.push(AvraFall.Endless)
+                    return .Ok(w)
+                }
+            }
+            from = end
+        }
+        if endless(grows) { w.falls.push(AvraFall.Endless) }
+        w
+    }
+
+    /// What each of the definitions `from` to `end` of `w`, those of one round, says: by a round `last` holds, asked again, or by
+    /// one asked now, of those of one file. How many are asked now.
+    fn round_told(c: AvraClosure, w: AvraWalkGone, last: AvraRoundsLast, from: int, end: int) -> Result<
+        int,
+        EngineBroken,
+    > {
+        let made: Cell<bool> = Cell.new(false)
+        let wanted = [round_under(c.parts, (c.gathering)(g)) for g in [false, true]]
+        mut known: List<int?> = []
+        for i in from..end {
+            let k = last.known.get(w.ids.get()[i])
+            let stands = k != null &&
+                last.under[last.in_round[k!]] == wanted[if AvraGoing.gathers_in(w.going(i)?)? { 1 } else { 0 }]
+            known.push(if stands { k } else { null })
+        }
+        for k in known { if k != null { last.met.set_at(last.in_round[k!], last.met.get()[last.in_round[k!]] + 1) } }
+        mut left: List<int> = []
+        for j, k in known {
+            let _ = made_ahead(c, w, made, from, end)?
+            let round = if k == null { UNMET } else { self.round_again(w, last, last.in_round[k!])? }
+            if round == UNMET { left.push(from + j) } else { w.told(from + j, round, last.places[k!]) }
+        }
+        mut asked: List<AvraWalked> = []
+        for i in left { asked.push(w.walked_to(i)?) }
+        for of, places in [j for j in 0..left.length].grouped_by(
+            (j) -> AvraRoundOf { home: asked[j].home, gathers: asked[j].gathers },
+        ) {
+            let _ = made_ahead(c, w, made, from, end)?
+            let q = AvraPackage_round_gone_question(
+                self,
+                c.parts,
+                places.map(asked[it].site),
+                (c.gathering)(of.gathers),
+            )
+            let round = w.round_put(in_force().asked_in_place(q)?)?
+            for k, j in places { w.told(left[j], round, k) }
+        }
+        left.length
+    }
+
+    /// Which round of `w` the round `r` of `last` is, asked again where this is the first want of it: `UNMET` where a definition
+    /// it was asked of is not met, or the store lost what it was asked.
+    fn round_again(w: AvraWalkGone, last: AvraRoundsLast, r: int) -> Result<int, EngineBroken> {
+        if last.now.get()[r] != UNMET { return .Ok(last.now.get()[r]) }
+        if last.met.get()[r] < last.sizes[r] { return .Ok(UNMET) }
+        let v? = in_force().again(last.asked[r]) else { return .Ok(UNMET) }
+        let round = w.round_put(v)?
+        last.now.set_at(r, round)
+        round
+    }
+}
+
+/// A unit's calls among the definitions a walk went to: each name any of them holds is a number, and the first unit that answers
+/// it is known by it.
+export type AvraWalkUnits = {
+    walk: AvraWalkGone,
+    names: Cell<Map<AvraUnitId, int>> = Cell.new({}),
+    /// Of each name, the first unit that answers it.
+    first: Cell<List<int>> = Cell.new([]),
+    /// Of each unit, its definition and its place among that one's.
+    of: Cell<List<int>> = Cell.new([]),
+    at: Cell<List<int>> = Cell.new([]),
+}
+
+/// The units of the definitions `w` went to.
+export fn walk_units(w: AvraWalkGone) -> Result<AvraWalkUnits, EngineBroken> {
+    let out = AvraWalkUnits { walk: w }
+    for r in w.rounds.get() {
+        mut named: List<int> = []
+        for k in 0..r.names.header()? { named.push(out.name(AvraUnitId.viewed_as(r.names.child(k + 1)?)?)) }
+        r.named.set(named)
+    }
+    for i in 0..w.count() {
+        let named = w.rounds.get()[w.round_of(i)].named.get()
+        let units = AvraGone.units_node(w.said(i)?)?
+        for k in 0..units.header()? {
+            let name = named[AvraGoneUnit.name_in(units.child(k + 1)?)?]
+            if out.first.get()[name] == UNMET { out.first.set_at(name, out.of.get().length) }
+            out.of.push(i)
+            out.at.push(k)
+        }
+    }
+    out
+}
+
+impl AvraWalkUnits {
+    /// The number of the name `id`, given it here where it has none.
+    fn name(id: AvraUnitId) -> int {
+        let known = self.names.get().get(id)
+        if known != null { return known! }
+        let n = self.first.get().length
+        self.names.put(id, n)
+        self.first.push(UNMET)
+        n
+    }
+
+    /// The unit that answers `id`; none where none does.
+    fn answering(id: AvraUnitId) -> int? {
+        let n? = self.names.get().get(id) else { return null }
+        self.answers(n)
+    }
+
+    /// The unit that answers the name `n`; none where none does.
+    fn answers(n: int) -> int? {
+        let u = self.first.get()[n]
+        if u == UNMET { null } else { u }
+    }
+
+    /// What the unit `u` says, where it lies.
+    fn said(u: int) -> Result<EngineView, EngineBroken> { (AvraGone.units_node(self.walk.said(self.of.get()[u])?)?).child(self.at.get()[u] + 1) }
+
+    /// The numbers of the names the unit `u` lists at `node` of what it says.
+    fn numbers(u: int, node: EngineView) -> Result<List<int>, EngineBroken> {
+        let named = self.walk.rounds.get()[self.walk.round_of(self.of.get()[u])].named.get()
+        let listed = node.ints()?
+        [named[listed.at(k)] for k in 0..listed.length]
+    }
+
+    /// The names the unit `u` calls.
+    fn calls(u: int) -> Result<List<int>, EngineBroken> { self.numbers(u, AvraGoneUnit.calls_node(self.said(u)?)?) }
+
+    /// The names the unit `u` asks that no unit answers.
+    fn unanswered(u: int) -> Result<List<int>, EngineBroken> {
+        .Ok(
+            (self.numbers(u, AvraGoneUnit.asks_node(self.said(u)?)?)?).filter(
+                (n) -> self.answers(n) == null,
+            ),
+        )
+    }
+
+    /// Whether the unit `u` is refused in a program a question of which reaches each fn `reaches` answers.
+    fn refused(u: int, reaches: fn(AvraSymbol) -> bool) -> Result<bool, EngineBroken> {
+        let v = self.said(u)?
+        if AvraGoneUnit.refused_in(v)? { return .Ok(true) }
+        if (AvraGoneUnit.untold_node(v)?).header()? == 0 { return .Ok(false) }
+        (AvraGoneUnit.untold_in(v)?).any(reaches)
+    }
+
+    /// The numbers of those of `ids` any definition holds.
+    fn known_of(ids: List<AvraUnitId>) -> List<int> { ids.filter_map((id) -> self.names.get().get(id)) }
+
+    /// Which of its definition's units the unit `u` is.
+    fn part(u: int) -> Result<AvraUnitPart, EngineBroken> {
+        let v = self.said(u)?
+        if AvraGoneUnit.own_in(v)? { return .Ok(.Own) }
+        let names = self.walk.rounds.get()[self.walk.round_of(self.of.get()[u])].names
+        AvraUnitPart.Named(AvraUnitId.viewed_as(names.child(AvraGoneUnit.name_in(v)? + 1)?)?)
+    }
+
+    /// The number of the name of the unit `u`.
+    fn name_of(u: int) -> Result<int, EngineBroken> {
+        self.walk.rounds.get()[self.walk.round_of(self.of.get()[u])].named.get()[AvraGoneUnit
+            .name_in(self.said(u)?)?]
+    }
+
+    /// Each unit the names `from` reach by what each calls, in the order first reached.
+    fn reached_from(from: List<int>) -> Result<List<int>, EngineBroken> {
+        let seen: Cell<List<int>> = Cell.new([0 for _n in self.first.get()])
+        mut out: List<int> = []
+        let reach = (n: int) -> {
+            if seen.get()[n] == 1 { return null }
+            seen.set_at(n, 1)
+            self.answers(n)
+        }
+        for n in from {
+            let u? = reach(n) else { continue }
+            out.push(u)
+        }
+        mut next = 0
+        while next < out.length {
+            for n in self.calls(out[next])? {
+                let u? = reach(n) else { continue }
+                out.push(u)
+            }
+            next = next + 1
+        }
+        out
+    }
+}
