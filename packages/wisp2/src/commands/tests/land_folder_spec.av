@@ -1,0 +1,124 @@
+// The folder a row runs in is the one the last row left, moved to its commit; where none stands it is laid anew.
+use @std.io.{exists}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same}
+use commands.land_folder.{folder_left, folder_made, needed_mb}
+use runs.commit.{WispCommit}
+
+/// What the lines `lines` of a shell say in `at`; a line that fails ends them.
+fn shell(at: string, lines: List<string>) -> string {
+    let ended = must(
+        (cmd(tool_at("sh", "/bin/sh"), ["-c", "set -e\n${lines.join("\n")}"]) with { cwd: at })
+            .outcome(),
+    )
+    if ended.exit == .Clean { ended.out.stdout.trim() } else { "FAILED: ${ended.out.stderr}" }
+}
+
+/// A repository at `main` in a folder of its own, of two commits called `one` and `two`: the second changes a file, adds one of two
+/// megabytes and moves one out.
+fn two_commits() -> string {
+    let at = case_dir()
+    let made = shell(
+        at,
+        [
+            "git init -q main && cd main && git config user.email s@example.com && git config user.name S",
+            "printf 'build/\\n' > .gitignore && echo a > same && echo a > changed && echo a > gone",
+            "head -c 3000000 /dev/zero > big && git add . && git commit -q -m one && git tag one",
+            "echo b > changed && mv gone ../gone && head -c 2000000 /dev/zero > added && git add -A . && git commit -q -m two && git tag two",
+        ],
+    )
+    if made.is_empty() { at } else { made }
+}
+
+/// The folder of a row called `name` for the commit tagged `tag` of the repository at `at`: where it stands, or why not.
+fn row(at: string, name: string, tag: string) -> string {
+    folder_made(
+        "${at}/main",
+        "${at}/land/${name}",
+        WispCommit(shell("${at}/main", ["git rev-parse ${tag}"])),
+    ) catch why -> why
+}
+
+/// What stands where rows have their folders, and how many of them git lists.
+fn standing(at: string) -> string { shell(at, ["ls land | tr '\\n' ' '; git -C main worktree list | grep -c /land/ || true"]) }
+
+/// Which file of the disk `same` is in the folder `of`.
+fn same_file(of: string) -> string { shell(of, ["ls -i same | tr -s ' ' | sed 's/^ //; s/ .*//'"]) }
+
+spec "the folder a row runs in" {
+    given "a first row that left things in its own, then a second of another commit" {
+        let at = two_commits()
+        let first = row(at, "first", "one")
+        let laid = same_file(first)
+        let _ = shell(
+            first,
+            [
+                "mkdir -p build/remote && echo x > build/remote/log && echo x > stray && echo x > changed",
+            ],
+        )
+        folder_left("${at}/main", first)
+        let between = standing(at)
+        let second = row(at, "second", "two")
+        then "leaves it standing, where git knows it" { same(between, "standing 1") }
+        then "gives the second the very same one, under a name of its own" {
+            same(
+                "${standing(at)} ${second == "${at}/land/second"} ${same_file(second) == laid}",
+                "second 1 true true",
+            )
+        }
+        then "holds the second's commit there and nothing else" {
+            same(
+                shell(
+                    second,
+                    [
+                        "ls -A | tr '\\n' ' '; cat changed; git status --porcelain --ignored; git diff two --stat; git rev-parse HEAD",
+                    ],
+                ),
+                shell(
+                    "${at}/main",
+                    ["echo '.git .gitignore added big changed same b'; git rev-parse two"],
+                ),
+            )
+        }
+    }
+    given "two rows at once" {
+        let at = two_commits()
+        let main = "${at}/main"
+        let one = row(at, "one", "one")
+        let two = row(at, "two", "two")
+        folder_left(main, one)
+        folder_left(main, two)
+        then "gives each its own, and one of them stands after" {
+            same(
+                "${standing(at)} ${shell("${at}/land/standing", ["git rev-parse HEAD"]) == shell(main, ["git rev-parse one"])}",
+                "standing 1 true",
+            )
+        }
+    }
+    given "one that stands and is no checkout any more" {
+        let at = two_commits()
+        folder_left("${at}/main", row(at, "first", "one"))
+        let _ = shell(at, ["mv land/standing/.git land/standing/not-git"])
+        let second = row(at, "second", "two")
+        let holds = "${exists("${second}/added")} ${shell(second, ["git status --porcelain"])}"
+        folder_left("${at}/main", second)
+        then "lays one anew, which stands from then on" {
+            same(
+                "${holds}${shell("${at}/land/standing", ["git rev-parse HEAD"]) == shell("${at}/main", ["git rev-parse two"])}",
+                "true true",
+            )
+        }
+    }
+}
+
+spec "the room a row's folder needs" {
+    then "is all the commit's files where none stands, and only what moved where one does" {
+        let at = two_commits()
+        folder_left("${at}/main", row(at, "first", "one"))
+        let two = WispCommit(shell("${at}/main", ["git rev-parse two"]))
+        same(
+            "${must(needed_mb("${at}/main", two))} ${must(needed_mb("${at}/main", two, "${at}/land/standing"))}",
+            "6 3",
+        )
+    }
+}
