@@ -22,17 +22,17 @@ use lowers.{
     AvraGenericFn,
     AvraInstanced,
     AvraLowering,
-    AvraReceived,
     AvraStepAt,
     played,
     seats_written,
     unread_member,
 }
-use placing.{AvraLowering as PlacingLowering, AvraMemberReach}
+use placing.{AvraLowering as PlacingLowering, AvraMemberReach, AvraReceived}
 use trait_defaults.{AvraLowering as TraitDefaultsLowering}
 use aliases.{AvraLayers as AliasLayers, unaliased}
 use voices.{static_unfilled}
 use package.{AvraPackage}
+use features.generics.read_over.{AvraCalleeRead}
 use features.generics.reads.{AvraPackage as ReadsPackage, local_body_reads}
 use features.generics.voices.{bound_unmet}
 
@@ -76,7 +76,7 @@ export impl AvraLowering {
         xs: List<AvraValue>,
         l: Layout,
     ) -> Reg? {
-        let declared? = self.member_on(r.type, name, r.given ?? [], r.asked) else { return self.refuse(e, unread_member(r.type.head(), name)) }
+        let declared? = self.member_on(r.type, name, e, r.asked) else { return self.refuse(e, unread_member(r.type.head(), name)) }
         self.declared_called(e, r, declared, symbol, name, xs, l)
     }
 
@@ -133,8 +133,9 @@ export impl AvraLowering {
         } else {
             self.default_instanced(e, r.type, declared.default_of!, name, declared, written.args())
         }
+        let over = r.over?.symbol
         AvraMemberReach {
-            symbol: instanced,
+            symbol: over ?? instanced,
             defaults: (j) -> self.seat_default(
                 e,
                 declared,
@@ -144,12 +145,13 @@ export impl AvraLowering {
                 j,
                 declared.seats_of,
             ),
-            seats: takes,
+            seats: if over == null { takes } else { r.over!.seats },
         }
     }
 
     /// The static `name` of the type `symbol` heads, called as `symbol` with `xs`, the values of the arguments `given`,
-    /// answering in layout `l`: each at the seat it stands at or is named for, every other seat its default.
+    /// answering in layout `l`: each at the seat it stands at or is named for, every other seat its default; `over` what it is
+    /// read over, which they were lowered for.
     fn called_static(
         e: int,
         subject: int,
@@ -158,15 +160,17 @@ export impl AvraLowering {
         xs: List<AvraValue>,
         l: Layout,
         given: List<int>,
+        over: AvraCalleeRead,
     ) -> Reg? {
-        let m? = self.static_member(self.static_type(subject, symbol.head!), name, given) else { return self.refuse(e, unread_member(symbol.head, name)) }
+        let m? = self.static_member(self.static_type(subject, symbol.head!), name, e) else { return self.refuse(e, unread_member(symbol.head, name)) }
         let own = self.static_own(m, subject, symbol.head!)
         let read = [own].concat(self.member_written(e, m) ?? m.scheme.ty.args().drop(1))
         let reached = self.static_standing(e, own, symbol, m, read)
+        let to = over.symbol ?? reached
         let reach = AvraMemberReach {
-            symbol: reached,
+            symbol: to,
             defaults: (j) -> self.seat_default(e, m, reached, own, read, j, m.seats_of),
-            seats: self.static_seats(e, m, 1),
+            seats: if over.symbol == null { self.static_seats(e, m, 1) } else { over.seats },
         }
         let taken? = self.member_taken(e, m, given, xs, (_placed) -> reach) else { return null }
         self.handing(
@@ -174,7 +178,7 @@ export impl AvraLowering {
             taken.args.xs,
             avra_seat_writes(m.scheme.ty).drop(1),
             l,
-            (w) -> self.called(e, reached, taken.args, w),
+            (w) -> self.called(e, to, taken.args, w),
             (j) -> self.seat_place(given, taken.placed, j),
         )
     }
@@ -221,7 +225,7 @@ export impl AvraLowering {
     /// answer. The type's name is its receiver and fills nothing, so only the seats after it and the answer are read.
     fn static_instanced(e: int, subject: int, symbol: AvraSymbol, given: List<int>) -> AvraSymbol {
         let head? = symbol.head else { return symbol }
-        let m? = self.static_member(self.static_type(subject, head), symbol.member ?? "", given) else { return symbol }
+        let m? = self.static_member(self.static_type(subject, head), symbol.member ?? "", e) else { return symbol }
         if m.default_of != null { return symbol }
         let symbol = symbol with { filled: m.filled, package: m.package ?? symbol.package }
         let pinned = self.pinned_count(subject)

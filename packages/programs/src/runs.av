@@ -1,0 +1,79 @@
+//! A PROGRAM RUN AS EACH MACHINE RUNS IT: here by itself, and its page's module under node, as `tools/wasm-node.mjs` starts
+//! one over `runtime/dom`. A module that runs tasks has a twin beside it, for a page that cannot suspend a stack.
+use @std.io.{exists, read_bytes, text_at}
+use @std.path.{joined_path}
+use @std.process.{Command, cmd, inherited, status_of, tool_at, tool_from_env}
+use programs.{Built, ProgramsHome, built, programs_in}
+
+/// How a run ended: its status, then what it printed, and after a failure what it said of itself.
+export alias Ending = string
+
+/// A fixture's program, in each run it has. `due` is what it says is owed; `twin` is absent where its module has none, and
+/// `waits` tells whether the module hands its thread over, which is when one is owed.
+export type Told = { at: string, due: Ending, here: Ending, page: Ending, twin: Ending?, waits: bool }
+
+/// Each program under `home`, built for this machine and for a page, and run each way it can be.
+export fn runs_of(home: ProgramsHome) -> List<Told> {
+    let programs = programs_in(home)
+    let pages = built(programs, FOR_A_PAGE)
+    [told(programs[i], here, pages[i]) for i, here in built(programs, ["--release"])]
+}
+
+/// The words after a program's folder that build it for a page.
+export const FOR_A_PAGE: List<string> = ["--target", "wasm"]
+
+/// The runs of the program at `folder`: its image `here`, and its module `page`.
+fn told(folder: string, here: Built, page: Built) -> Told {
+    let refusal = text_at(joined_path(folder, "refuses.txt"))?.trim()
+    let twin = twin_of(page)
+    Told {
+        at: here.at,
+        due: if refusal == null { "0\n${text_at(joined_path(folder, "expected.txt")) ?? "no expected.txt stands"}" } else { "2\n${refusal!}" },
+        here: if here.said.is_empty() { ending(cmd(tool_at("program", here.made), []), refusal) } else { here.said },
+        page: if page.said.is_empty() { under_node([page.made], refusal) } else { page.said },
+        twin: if exists(twin) { under_node(["--asyncify", twin], refusal) } else { null },
+        waits: hands_over(page.made),
+    }
+}
+
+/// Where the twin of the module `page` stands, where it has one.
+export fn twin_of(page: Built) -> string { "${page.made.strip_suffix(".wasm") ?? page.made}.asyncify.wasm" }
+
+/// Whether the module at `path` asks its page for the rows that hand a thread over.
+fn hands_over(path: string) -> bool {
+    match read_bytes(path) {
+        .Ok(octets) -> octets.text_lossy().contains("avra_host"),
+        .Err(_) -> false,
+    }
+}
+
+/// How the module `words` name ends under node.
+fn under_node(words: List<string>, refusal: string?) -> Ending { ending(node(["../../tools/wasm-node.mjs"].concat(words)), refusal) }
+
+/// Node told to run `words`, with the switch a page's stack is suspended by.
+fn node(words: List<string>) -> Command {
+    cmd(
+        tool_from_env("NODE", "node") catch _e -> { tool_at("node", "node") },
+        ["--no-warnings", "--experimental-wasm-jspi"].concat(words),
+    ) with { env: inherited() }
+}
+
+/// What a script of the page's own checks, at `script` under `runtime/dom` and told `words`, says is wrong; nothing where all
+/// of them hold.
+export fn page_checks(script: string, words: List<string> = []) -> string {
+    let said = ending(node(["../../runtime/dom/${script}"].concat(words)), null)
+    if said.starts_with("0\n") && said.contains("checks hold") { "" } else { said }
+}
+
+/// How `run` ends: of one that fails saying `refusal`, that alone, since each machine frames it in words of its own.
+fn ending(run: Command, refusal: string?) -> Ending {
+    match run.outcome() {
+        .Err(e) -> e.describe().message,
+        .Ok(o) -> {
+            let status = status_of(o.exit)
+            if status == 0 { return "0\n${o.out.stdout}" }
+            let refused = refusal != null && o.out.stderr.contains(refusal!)
+            "${status}\n${if refused { refusal! } else { o.out.stdout + o.out.stderr }}"
+        },
+    }
+}

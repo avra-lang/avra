@@ -120,27 +120,13 @@ its workload is measured.
 
 ## Substrate issues
 
-Task **avra-8sb5.63.23**: `Decode discards generic arguments when calling
-named field decoders`. Fixed on the parent branch; PR
-https://github.com/avra-lang/avra/pull/1132 is queued for integration.
-Related existing task: `avra-8sb5.63.15` covers broader generic derives,
-which are not required by the graph's manually defined generic `Ref<T>`.
-
-Before that fix, the nongeneric `Message` record in
-`repro/generic-ref/src/main.av` with `author: Ref<Person>` produced three
-errors: `got` declared `Ref<Person>?`, but the uninstantiated receiver
-answered `Ref<T>?`.
-
-Reproduce from the repository root:
-
-```sh
-sh tools/watch.sh 2500 ./build/avra run graph/repro/generic-ref/src/main.av
-```
-
-The fixed compiler prints `p1`. Acceptance also covers nullable,
-list, and nested generic fields through both Value and direct JSON
-decoding, on the interpreter and native engine. Preserve target-type
-checking.
+A field of a generic type, `author: Ref<Person>`, is read by that type's
+own `decoded` and `read_json`, at the field's type arguments
+(avra-8sb5.63.23). `src/tests/refs_spec.av` holds it over the graph's
+models, from the text itself and from the tree of it;
+`tools/program-refusals/builds_generic_refs` holds the nested shapes.
+Broader generic derives (`avra-8sb5.63.15`) are not required by the
+graph's `Ref<T>`.
 
 Task **avra-8sb5.63.24**: package collections included nested function
 declarations inside derive quotes. Their placeholder names were treated

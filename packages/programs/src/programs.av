@@ -42,15 +42,25 @@ export const LEFT_OUT: List<LeftOut> = table<LeftOut> {
     "../../packages/std-avra/witness/unread_unknown_type_module" | "it is refused on purpose, by what its own name says"
 }
 
-/// The programs a browser runs.
-export const PAGES: List<string> = [
-    "../../tools/page-closure/hashes",
+/// Small programs run alike here and on a page: a spec of theirs builds each for both.
+export const FIXTURES: ProgramsHome = "../../tools/wasm-fixtures"
+
+/// The page whose own fn waits, which the host's checks enter.
+export const WAITING_PAGE: string = "../../tools/wasm-host"
+
+/// The programs a browser runs that show the interface.
+export const UI_PAGES: List<string> = [
     "../../tools/storyboard",
     "../../tools/ui-bench",
     "../../tools/ui-board",
     "../../tools/ui-observed",
     "../../tools/ui-shown",
     "../../tools/ui-warns",
+]
+
+/// Those that each hold one thing a module is made of.
+export const MODULE_PAGES: List<string> = [
+    "../../tools/page-closure/hashes",
     "../../tools/wasm-refuses/model_text",
     "../../tools/wasm-refuses/untouched",
     "../../tools/wasm-seam",
@@ -71,30 +81,45 @@ fn is_program(dir: string) -> bool {
     parse_toml(text).headers.any(it.name == "bin")
 }
 
-/// The programs under `home` that are built for this machine: all but the pages and those left out.
-export fn built_here(home: ProgramsHome) -> List<string> { programs_in(home).filter((p) -> !PAGES.contains(p) && !left_out(p)) }
+/// Every page these specs build.
+export fn pages() -> List<string> { UI_PAGES.concat(MODULE_PAGES).concat([WAITING_PAGE]) }
+
+/// The programs under `home` that are built for this machine and no more: all but the pages, those run on both and those left out.
+export fn built_here(home: ProgramsHome) -> List<string> {
+    let paged = pages().concat(programs_in(FIXTURES))
+    programs_in(home).filter((p) -> !paged.contains(p) && !left_out(p))
+}
 
 /// Whether the program `p` is one nobody builds here.
 export fn left_out(p: string) -> bool { LEFT_OUT.any((l) -> p == l.at || p.starts_with("${l.at}/")) }
 
-/// A program as the compiler was asked to build it: its folder from the tree's root, and what was said of it, nothing where it is built.
-export type Built = { at: string, said: string }
+/// A program as the compiler was asked to build it: its folder from the tree's root, what was said of it, nothing where it
+/// is built, and where its image then stands.
+export type Built = { at: string, said: string, made: string }
 
 /// Each of `programs` built by the compiler that judges this, `words` after the program's folder.
 export fn built(programs: List<string>, words: List<string> = []) -> List<Built> {
-    let compiler? = env("AVRA_COMPILER") else { return programs.map((p) -> Built { at: p, said: "no compiler is named" }) }
+    let compiler? = env("AVRA_COMPILER") else { return programs.map((p) -> Built { at: p, said: "no compiler is named", made: "" }) }
     let builds = programs.map(
         (p) -> cmd(tool_at("avra3", compiler), ["build", p].concat(words)) with { env: inherited() },
     )
-    let said = ends_of(builds.take(1), 1).concat(ends_of(builds.drop(1), AT_ONCE))
-    [Built { at: p.replace("../../", ""), said: said[i] } for i, p in programs]
+    let ends = ends_of(builds.take(1), 1).concat(ends_of(builds.drop(1), AT_ONCE))
+    [Built { at: p.replace("../../", ""), said: ends[i].said, made: ends[i].made } for i, p in programs]
 }
 
+/// What a build said, and where the image it made stands.
+type End = { said: string, made: string }
+
 /// How each of `builds` ended, `at_once` of them beside each other: nothing said of one that ended well.
-fn ends_of(builds: List<Command>, at_once: int) -> List<string> {
+fn ends_of(builds: List<Command>, at_once: int) -> List<End> {
     match parallel(builds, at_once) {
-        .Err(e) -> builds.map((_b) -> e.describe().message),
-        .Ok(ends) -> ends.map((o) -> if o.exit is .Clean { "" } else { first_said(o.out.stderr) }),
+        .Err(e) -> builds.map((_b) -> End { said: e.describe().message, made: "" }),
+        .Ok(ends) -> ends.map(
+            (o) -> End {
+                said: if o.exit is .Clean { "" } else { first_said(o.out.stderr) },
+                made: o.out.stdout.trim(),
+            },
+        ),
     }
 }
 

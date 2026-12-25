@@ -1,5 +1,5 @@
 #!/bin/sh
-# THE SIZE RECEIPT, on every wasm-check: what the target carries, section by
+# THE SIZE RECEIPT: what the target carries, section by
 # section, printed UNCONDITIONALLY — a rise is visible before it is fatal.
 #
 # TWO QUANTITIES, TWO LAWS:

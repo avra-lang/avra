@@ -2,12 +2,10 @@
 //! and the trait a bound or a `dyn` asks — and a member a record lacks, said where it is read. Typing says that where
 //! the record's members are known whole there; lowering, which sees every member, says it of the rest — never that no
 //! type was learned, and never that typing let it through.
-use @std.syntax.{SyntaxHead, SyntaxType}
+use @std.syntax.{SyntaxChosen, SyntaxHead, SyntaxType}
 use items.{AvraTypeMember, AvraVoice, avra_shown}
-use layouts.{avra_defaulted, avra_seats, avra_unmarked}
 use lowers.{AvraLowering}
 use member_reach.{avra_reached}
-use placing.{AvraLowering as PlacingLowering}
 use features.members.voices.{member_absent}
 
 export impl AvraLowering {
@@ -25,59 +23,47 @@ export impl AvraLowering {
     fn uncallable(t: SyntaxType, name: string) -> AvraVoice { member_absent(avra_shown(t), name, self.declared.open_names(t, called: true)) }
 
     /// The member `name` a value of the type `t` reaches: one an impl declares for a type `t` is an instance of — the nearest,
-    /// and among overloads one whose seats take the arguments the nodes `given` write; a method before a field of its own
-    /// name, since a call is no field read. None where no impl is for `t`.
-    fn member_on(t: SyntaxType, name: string, given: List<int> = [], asked: SyntaxType? = null) -> AvraTypeMember? { self.pick_given(self.members_on(t, name, asked), given) }
+    /// and among several the one typing chose for the read or the call `e`; a method before a field of its own name, since a
+    /// call is no field read. None where no impl is for `t`.
+    fn member_on(t: SyntaxType, name: string, e: int? = null, asked: SyntaxType? = null) -> AvraTypeMember? { self.chosen_of(self.reaching(t, name, asked), self.member_head(t), e) }
 
-    /// The members `name` a value of the type `t` may reach, as `member_on` chooses among them by what a call gives.
-    fn members_on(t: SyntaxType, name: string, asked: SyntaxType? = null) -> List<AvraTypeMember> {
+    /// Each member `name` a value of the type `t` may reach, a field among them.
+    fn reaching(t: SyntaxType, name: string, asked: SyntaxType? = null) -> List<AvraTypeMember> {
         let head? = self.member_head(t) else { return [] }
-        let listed = avra_reached(self.members_named(head, name), self.asked_on(t, asked))
-        let methods = listed.filter(it.method())
-        let all = if methods.is_empty() { listed } else { methods }
-        all.filter(it.serves(t))
+        avra_reached(self.members_named(head, name), self.asked_on(t, asked)).filter(it.serves(t))
     }
 
-    /// Whether a seat of the type `seat`, its marks aside, takes a value of the type `got`: an instance of it, one not known,
-    /// or, where it `lifts`, of what the seat holds when present.
-    fn seat_takes(seat: SyntaxType, got: SyntaxType, lifts: bool) -> bool {
-        let t = avra_defaulted(seat) ?? avra_unmarked(seat)
-        got.head() == null ||
-            t.stands_for(got) ||
-            (lifts && t.nullable() && self.seat_takes(t.args()[0], got, lifts))
+    /// The members `name` a call on a value of the type `t` may reach, as typing chooses among them.
+    fn members_on(t: SyntaxType, name: string, asked: SyntaxType? = null) -> List<AvraTypeMember> {
+        let all = self.reaching(t, name, asked)
+        let methods = all.filter(it.method())
+        if methods.is_empty() { all } else { methods }
     }
 
-    /// Whether the seats `m` takes after its receiver, past those of `shared`, take the arguments the nodes `given` write, each
-    /// the one it goes to.
-    fn takes_given(m: AvraTypeMember, given: List<int>, shared: List<int>, lifts: bool) -> bool {
-        let seats = avra_seats(m.scheme.ty)
-        if seats.is_empty() { return false }
-        let params = seats.drop(1)
-        let at = self.seats_of_args(given, m.scheme.seats.drop(1))
-        (0..given.length).all((i) -> self.takes_placed(params, at[i], given[i], shared, lifts))
+    /// The member typing chose for the node `e`, a read or a call: filed under the step that names it, which is the one before a
+    /// call. None where it had none to choose, or left the choice to the program as it runs.
+    fn chosen_at(e: int) -> SyntaxChosen? {
+        let chosen = self.file.types.chosen
+        let before? = self.near.before_of(e).first() else { return chosen.get(e) }
+        chosen.get(e) ?? chosen.get(before)
     }
 
-    /// Of the overloads `all`, the first whose seats take the arguments `given` as they are, else past what may be absent, a seat
-    /// they all write alike choosing nothing, as the solver chooses; none where none takes them.
-    fn taking(all: List<AvraTypeMember>, given: List<int>) -> AvraTypeMember? {
-        let seats = all.map((m) -> avra_seats(m.scheme.ty).drop(1))
-        let shared = [j for j, s in seats[0] if s.params().is_empty() && seats.all((o) -> o.get(j) == s)]
-        all.find((m) -> self.takes_given(m, given, shared, false)) ?? all.find(
-            (m) -> self.takes_given(m, given, shared, true),
-        )
+    /// Of `all`, members of one name the type `head` has, the one typing chose for the node `e`; the first method, else the
+    /// first, where it had none to choose: there is one, or a bound was read, whose trait every one of `all` fills.
+    fn chosen_of(all: List<AvraTypeMember>, head: SyntaxHead?, e: int?) -> AvraTypeMember? {
+        let c = if e == null || head == null || all.length <= 1 { null } else { self.chosen_at(e!) }
+        let params = if c == null { [] } else { self.declared.params_of(head!) }
+        let chosen = if c == null { null } else { all.find((m) -> m.property == c!.property && m.owned(head!, params).ty == c!.ty) }
+        chosen ?? all.find(it.method()) ?? all.first()
     }
 
-    /// Of the overloads `all`, the first whose seats take the arguments `given`, the one there is, or the first where nothing is
-    /// given to choose by; none where none takes them.
-    fn pick_given(all: List<AvraTypeMember>, given: List<int>) -> AvraTypeMember? { if all.length <= 1 || given.is_empty() { all.first() } else { self.taking(all, given) } }
-
-    /// The static member `name` of the type `t` whose seats take the arguments `given`: one an impl declares for a type `t` is
+    /// The static member `name` of the type `t` the read or the call `e` takes: one an impl declares for a type `t` is
     /// an instance of — of any, where `t` is named with no arguments and one impl alone declares it.
-    fn static_member(t: SyntaxType, name: string, given: List<int>, asked: SyntaxType? = null) -> AvraTypeMember? {
+    fn static_member(t: SyntaxType, name: string, e: int?, asked: SyntaxType? = null) -> AvraTypeMember? {
         let head? = t.head() else { return null }
         let all = avra_reached(self.members_named(head, name).filter(it.on_type), asked)
-        if !t.args().is_empty() { return self.pick_given(all.filter(it.serves(t)), given) }
-        if all.map(it.instance()).distinct().length > 1 { null } else { self.pick_given(all, given) }
+        if !t.args().is_empty() { return self.chosen_of(all.filter(it.serves(t)), head, e) }
+        if all.map(it.instance()).distinct().length > 1 { null } else { self.chosen_of(all, head, e) }
     }
 
     /// The trait a bound of the type parameter `param` names that declares `name`, over the bound's arguments as this body's

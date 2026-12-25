@@ -4,8 +4,8 @@
 //! by itself. A name standing over a union is filled by a literal as the union is, and its members are read through the name.
 //!
 //! COST: nothing where no seat is a union; else one fit filed for each value not yet known that fills one, and one look at
-//! what a name stands over where a read of it finds no member of its own. A literal beside a value of a
-//! named type costs one pass over the fills still waiting, once a file.
+//! what a name stands over where a read of it finds no member of its own. A literal in a file where a value awaits a named
+//! type costs its walk of what it stands beside, over one drawing of the fills still waiting, made again only once more is judged.
 use terms.{SyntaxMismatch}
 use types.{NULLABLE, UNION, SyntaxHead}
 
@@ -16,7 +16,30 @@ export fn members_worn(heads: List<SyntaxHead?>, word: string, head: SyntaxHead?
     if own.is_empty() { [i for i, h in heads if h?.name() == word] } else { own }
 }
 
+/// What stands beside a literal whose type is still to be said: the joins a value of a named type waits to fill, each with
+/// that type, and what waits to fill what, drawn once asked and gone once anything more is judged.
+export type SyntaxBeside = { joins: List<SyntaxLater> = [], drawn: SyntaxDrawn? = null }
+
+/// What waits to fill what, by class: each class awaiting a named type, the classes each fills, and those that fill it.
+type SyntaxDrawn = {
+    named: Map<int, List<SyntaxLater>>,
+    fills: Map<int, List<int>>,
+    fillers: Map<int, List<int>>,
+}
+
+/// The classes `from`, and each one reached from them by `next`. One walk, each class met once.
+fn beside(from: List<int>, next: Map<int, List<int>>) -> List<int> {
+    mut met = from
+    mut at = 0
+    while at < met.length {
+        for v in next.get(met[at]) ?? [] { if !met.contains(v) { met.push(v) } }
+        at = at + 1
+    }
+    met
+}
+
 impl SyntaxSolving {
+
     /// Whether the fit of `have` into the nullable or union `want` waits for `have` to be known: `have` not known yet.
     fn waits(have: int, want: int) -> bool {
         if self.terms.is_refused(have) ||
@@ -122,34 +145,45 @@ impl SyntaxSolving {
     }
 
     /// The named types, standing over what `given` is, that the declared seat the value `root` fills awaits, or a value beside
-    /// it in a join is of, filled by it or through the joins it fills: none where no such seat waits. One walk of the fills
-    /// still waiting, each value met once.
+    /// it in a join is of: filled by it or through the joins it fills, or known only as what else flows into those is, as a
+    /// list's elements are told late. None where no such seat waits.
     mut fn named_awaited(root: int, given: int) -> List<int> {
-        let named = self
-            .expected
-            .concat(self.own_parts.map((p) -> waiting(p.at, p.have, p.want)))
-            .concat(self.named_joins)
-            .filter((x) -> !self.names_over(x.want, given).is_empty())
-        if named.is_empty() { return [] }
-        mut met = [root]
-        mut at = 0
-        while at < met.length {
-            let here = met[at]
-            let seat = named.find((x) -> self.terms.root(x.have) == here)
-            if seat != null { return self.names_over(seat!.want, given) }
-            for j in self.joins_filled(here) { if !met.contains(j) { met.push(j) } }
-            at = at + 1
+        let g = self.beside.drawn ?? self.drawn_beside()
+        for at in beside(beside([root], g.fills), g.fillers) {
+            for want in g.named.get(at) ?? [] {
+                let over = self.names_over(want.want, given)
+                if !over.is_empty() { return over }
+            }
         }
         []
     }
 
-    /// Each value the value `root` fills by a fill still waiting.
-    mut fn joins_filled(root: int) -> List<int> {
+    /// What waits to fill what, as it stands now: kept until the next constraint is judged. Nothing is drawn where no value
+    /// awaits a named type.
+    mut fn drawn_beside() -> SyntaxDrawn {
+        let named = self
+            .expected
+            .concat(self.own_parts.map((p) -> waiting(p.at, p.have, p.want)))
+            .concat(self.beside.joins)
+            .filter((x) -> self.members_of(self.present(x.want)).any((m) -> self.is_named(m)))
+        let kept = (t: int) -> self.terms.root(self.present(t))
+        let fits = if named.is_empty() { [] } else { self.fits_waiting() }
+        let ends = fits.map((f) -> f with { have: kept(f.have), want: kept(f.want) })
+        let drawn = SyntaxDrawn {
+            named: named.grouped_by((x) -> self.terms.root(x.have)),
+            fills: ends.grouped_by(it.have).map_values((l) -> l.map(it.want)),
+            fillers: ends.grouped_by(it.want).map_values((l) -> l.map(it.have)),
+        }
+        self.beside.drawn = drawn
+        drawn
+    }
+
+    /// Each value that waits to fill another, or to flow into it, with that other.
+    mut fn fits_waiting() -> List<SyntaxLater> {
         let fills = self.pending.filter((p) -> p.constraint.mark == SyntaxMark.Fills)
-        [self.terms.root(w) for p in fills if self.sided(p.at, p.constraint.left).any((s) -> self.terms.root(s) == root) for w in self.sided(p.at, p.constraint.right)]
-            .concat(
-                [self.terms.root(l.want) for l in self.later if self.terms.root(l.have) == root],
-            )
+        [waiting(p.at, h, w) for p in fills for h in self.sided(p.at, p.constraint.left) for w in self.sided(p.at, p.constraint.right)]
+            .concat(self.later)
+            .concat(self.flows)
     }
 
     /// Each join not known yet that a value of a named type waits to fill, with that type: one pass, before any literal

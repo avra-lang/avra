@@ -1,7 +1,7 @@
 //! A LIST HANDED WHERE A LIST OF ANY TYPE OF A TRAIT IS READ, READ AS IT LIES: `feed(xs: List<dyn Animal>)` handed a
-//! `List<Dog>` runs as `feed<A: Animal>(xs: List<A>)` would over `Dog`, so no item is boxed (spec 6.2). The callee is typed
-//! once more over that text. Where it stands, one instance a type serves every caller; where it does not, the value is made
-//! anew (converted.av).
+//! `List<Dog>` runs as `feed<A: Animal>(xs: List<A>)` would over `Dog`, so no item is boxed (spec 6.2). The callee, a fn or a
+//! method of an impl, is typed once more over that text. Where it stands, one instance a type serves every caller; where it
+//! does not, the value is made anew (converted.av).
 //!
 //! A SEAT STANDS where nothing refuses the callee read so, and nothing in its body hands an item on as another type: one it
 //! answers, stores or gives to a `dyn` seat would be boxed at each turn there. A `mut` or a `state` seat never does.
@@ -12,16 +12,17 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.syntax.{SyntaxHead, SyntaxSpan, SyntaxType, made_type}
 use @std.text.{repeat}
-use avra.{AvraFn_, AvraParam, AvraStep, AvraTy_atom}
+use avra.{AvraFn_, AvraParam, AvraStep, AvraStmt, AvraTy_atom}
 use called.{AvraTypedFile as CalledFile}
 use calls.{AvraCallee}
 use features.generics.crossings.{AvraCrossing, AvraTypedFile as CrossingFile, holds_others}
 use features.generics.voices.{GENERICS_REMADE}
-use items.{AvraSaid, AvraSourceFile, AvraSymbol, avra_span, statements}
+use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraTypeMember, avra_span, statements}
 use laws.{AvraTypedFile as JudgedFile}
-use layouts.{DYN, DYN_HEAD, LIST, MAP, avra_defaulted, avra_unmarked}
+use layouts.{DYN, DYN_HEAD, LIST, MAP, avra_defaulted, avra_seats, avra_unmarked}
 use lowers.{AvraInstanced, AvraLowering}
 use package.{AvraDefiner, AvraPackage, defining}
+use placing.{AvraLowering as PlacingLowering}
 use settle.{AvraPackage as SettlePackage}
 use types.{AvraTypedFile}
 
@@ -72,19 +73,19 @@ export impl AvraPackage {
     }
 
     /// The fn the item texts `texts` of the file `file` are, where it could be read over a type: one item, a plain fn with a
-    /// body, no mark on it and no type parameter of its own.
+    /// body or the one method an impl's text holds, no mark on it and no type parameter of its own.
     fn fn_over(file: AvraSourceFile, texts: List<string>) -> AvraFn_? {
         if texts.length != 1 { return null }
         let t = self.reading_tree(file, texts)
         if t.broken() { return null }
         let s? = statements(t).first() else { return null }
-        let f? = s.decl()?.fn_() else { return null }
-        let plain = s.annotation().is_empty() && f.tparams() == null && f.block() != null
-        if plain &&
-            f.writes() == null &&
-            f.statically() == null &&
-            f.kept() == null &&
-            f.external() == null { f } else { null }
+        let held = method_alone(s) ?? s
+        let f? = held.decl()?.fn_() else { return null }
+        let plain = s.annotation().is_empty() &&
+            held.annotation().is_empty() &&
+            f.tparams() == null &&
+            f.block() != null
+        if plain && f.kept() == null && f.external() == null { f } else { null }
     }
 
     /// Whether the fn `f` of the file `file` stands read over any type at `seats`.
@@ -110,16 +111,43 @@ export impl AvraPackage {
     /// The values the call at `e` of `t`, of the file `file`, hands a callee read over the type of their items.
     fn taken_as_lying(file: AvraSourceFile, t: AvraTypedFile, e: int) -> List<int> {
         let callee? = t.callee_of(e) else { return [] }
-        let c? = t.called_at(e) else { return [] }
-        if c.receiver != null { return [] }
         let given = AvraStep { tree: t.meant.tree, at: e }.argument()
         let crossed = t.crossings(e, holds_others).filter((x) -> over_one(x))
         if crossed.is_empty() { return [] }
-        let over? = self.read_over(self.symbol_in(file, c.name)) else { return [] }
+        let symbol? = self.called_symbol(file, t, e) else { return [] }
+        let over? = self.read_over(symbol) else { return [] }
         let handed: List<int?> = [if a.expr() == null || !crossed.any(it.at == a.expr()!.at) { null } else { t.seat_given(e, callee, a, i) } for i, a in given]
         let taken = over.taken((j) -> handed.contains(j))
         [given[i].expr()!.at for i, j in handed if j != null && taken.contains(j!)]
     }
+}
+
+impl AvraPackage {
+    /// The symbol of the fn or the method the call at `e` of `t`, of the file `file`, reaches; none where its arguments choose
+    /// it, or it is no fn a definition holds.
+    fn called_symbol(file: AvraSourceFile, t: AvraTypedFile, e: int) -> AvraSymbol? {
+        let read = t.call_read(e)
+        let m? = read.member else {
+            let c? = read.called else { return null }
+            return if c.receiver == null { self.symbol_in(file, c.name) } else { null }
+        }
+        if m.lone && readable_over(m.member) { m.member.reached_on(m.on) } else { null }
+    }
+}
+
+/// The one method the text of the impl `s` holds, as a definition is cut; none for any other statement.
+fn method_alone(s: AvraStmt) -> AvraStmt? {
+    let held = s.decl()?.impl_()?.block()?.stmt() ?? []
+    if held.length == 1 { held[0] } else { null }
+}
+
+/// Whether the member `m` is one fn, whatever it is called on, that an impl writes.
+fn readable_over(m: AvraTypeMember) -> bool {
+    !m.property &&
+        m.impl_fn &&
+        m.default_of == null &&
+        m.scheme.names.is_empty() &&
+        !m.scheme.ty.open()
 }
 
 /// Whether `x` hands items of one type where any of a trait are read.
@@ -208,9 +236,43 @@ export impl AvraLowering {
         given: List<int>,
         placed: List<int>,
     ) -> AvraCalleeRead {
-        if callee.defined() == null ||
-            [self.item_given(seats, placed[i], n) for i, n in given].all(it == null) { return AvraCalleeRead { seats: seats } }
-        let symbol = self.instanced(at, self.text_of(at))
+        if callee.defined() == null { return AvraCalleeRead { seats: seats } }
+        self.seats_over(() -> self.instanced(at, self.text_of(at)), seats, given, placed)
+    }
+
+    /// What a call of the member `declared` answers, which `callee` reaches, does with the arguments `given`, as `callee_over`
+    /// says it of a fn: the member is looked for only where one of them holds items of one type.
+    fn member_over(callee: AvraCallee?, declared: fn() -> AvraTypeMember?, given: List<int>) -> AvraCalleeRead {
+        let none = AvraCalleeRead { seats: [] }
+        let symbol? = callee?.defined() else { return none }
+        if !given.any((n) -> self.holds_one(n)) { return none }
+        let m? = declared() else { return none }
+        if !readable_over(m) { return none }
+        let own = symbol with { filled: m.filled, package: m.package ?? symbol.package }
+        self.seats_over(
+            () -> own,
+            avra_seats(m.scheme.ty).drop(1),
+            given,
+            self.seats_of_args(given, m.scheme.seats.drop(1)),
+        )
+    }
+
+    /// Whether the argument `n` holds items of one type, in a list or a map.
+    fn holds_one(n: int) -> bool {
+        let own = self.laying.seen(self.type_of(self.argument_value(n)))
+        [LIST, MAP].contains(own.head() ?? DYN_HEAD) && own.args().last()?.head() != DYN_HEAD
+    }
+
+    /// What a call of the fn `named` answers, whose seats are `seats`, reaches with the arguments `given`, each at the seat
+    /// `placed` places it at: `named` is asked only where one of them would be made anew.
+    fn seats_over(
+        named: fn() -> AvraSymbol,
+        seats: List<SyntaxType>,
+        given: List<int>,
+        placed: List<int>,
+    ) -> AvraCalleeRead {
+        if [self.item_given(seats, placed[i], n) for i, n in given].all(it == null) { return AvraCalleeRead { seats: seats } }
+        let symbol = named()
         let own = AvraCalleeRead { own: symbol, symbol: symbol, seats: seats }
         if !symbol.args.is_empty() { return own }
         let over? = (self.read_over)(symbol) else { return own }

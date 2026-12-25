@@ -1,0 +1,221 @@
+// A block's value a nullable holds, or a `Result` carries, is made so before the block ends: the box in it carries the contexts
+// the block set, on the way a body answers and fails, and what the block deferred runs after it.
+use @std.meta.{placed}
+use @std.time.{TimedOut, ms}
+
+ctx tone: string = "plain"
+
+state ran: string = ""
+
+@placed
+trait Told { fn told() -> string }
+
+type One = { n: int }
+
+impl Told for One { fn told() -> string { "${self.n} ${ctx.tone}" } }
+
+fn good() -> Result<One, string> { One { n: 7 } }
+
+fn absent() -> One? { null }
+
+fn told_maybe(r: Result<dyn Told?, string>) -> string {
+    match r { .Ok(d) -> said(d), .Err(e) -> "failed ${e}" }
+}
+
+fn broken() -> Result<One, string> { fail "no" }
+
+fn said(d: dyn Told?) -> string { d?.told() ?? "none" }
+
+fn answered(r: Result<dyn Told, string>) -> string {
+    match r { .Ok(d) -> d.told(), .Err(e) -> e }
+}
+
+fn failed(r: Result<int, dyn Told>) -> string {
+    match r { .Ok(n) -> "${n}", .Err(d) -> d.told() }
+}
+
+fn maybe(tone: string) -> dyn Told? {
+    ctx tone = tone
+    One { n: ctx.tone.length }
+}
+
+fn maybe_named(tone: string) -> dyn Told? {
+    let d: dyn Told? = {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+    d
+}
+
+fn maybe_chosen(tone: string, a: bool) -> dyn Told? {
+    if a {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    } else {
+        null
+    }
+}
+
+fn maybe_arrowed(tone: string) -> dyn Told? {
+    let f: fn() -> dyn Told? = () -> {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+    f()
+}
+
+fn carried(tone: string) -> Result<dyn Told, string> {
+    ctx tone = tone
+    One { n: ctx.tone.length }
+}
+
+fn carried_named(tone: string) -> Result<dyn Told, string> {
+    let r: Result<dyn Told, string> = {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+    r
+}
+
+fn carried_matched(tone: string, a: int) -> Result<dyn Told, string> {
+    match a {
+        1 -> {
+            ctx tone = tone
+            One { n: ctx.tone.length }
+        }
+        _ -> { fail "none" }
+    }
+}
+
+fn carried_else(tone: string, a: int) -> Result<dyn Told, string> {
+    if a == 0 {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    } else if a == 1 {
+        ctx tone = "${tone}er"
+        One { n: ctx.tone.length }
+    } else {
+        fail "none"
+    }
+}
+
+fn carried_when(tone: string, a: int) -> Result<dyn Told, string> {
+    when {
+        a == 1 -> {
+            ctx tone = tone
+            One { n: ctx.tone.length }
+        }
+        _ -> One { n: 0 }
+    }
+}
+
+fn carried_caught(tone: string) -> Result<dyn Told, string> {
+    broken() catch {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+}
+
+fn carried_coalesced(tone: string) -> Result<dyn Told, string> {
+    absent() ?? {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+}
+
+fn carried_maybe(tone: string, a: int) -> Result<dyn Told?, string> {
+    match a {
+        1 -> {
+            ctx tone = tone
+            One { n: ctx.tone.length }
+        }
+        _ -> null
+    }
+}
+
+fn carried_waited(tone: string) -> Result<dyn Told, string> {
+    let work = spawn { 7 }
+    select {
+        n in work -> {
+            ctx tone = "${tone} ${n}"
+            One { n: ctx.tone.length }
+        }
+    }
+}
+
+fn bounded(tone: string) -> string {
+    let r: Result<dyn Told, TimedOut> = within ms(10000) {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+    match r { .Ok(d) -> d.told(), .Err(_) -> "late" }
+}
+
+fn bounded_wide(tone: string) -> string {
+    let r: Result<dyn Told, string or TimedOut> = within ms(10000) {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+    match r { .Ok(d) -> d.told(), .Err(_) -> "late" }
+}
+
+fn bounded_maybe(tone: string) -> string {
+    let r: Result<dyn Told, TimedOut>? = within ms(10000) {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+    match r { .Ok(d) -> d.told(), .Err(_) -> "late", null -> "none" }
+}
+
+fn carried_whole(tone: string) -> Result<dyn Told, string> {
+    ctx tone = tone
+    let _ = ctx.tone
+    good()
+}
+
+fn tried(tone: string) -> Result<dyn Told, string> {
+    ctx tone = tone
+    let _ = ctx.tone
+    good()?
+}
+
+fn undone(tone: string, a: bool) -> Result<dyn Told, string> {
+    ctx tone = tone
+    ran = ""
+    defer { ran = "${ran} deferred ${ctx.tone}" }
+    errdefer { ran = "${ran} undone" }
+    if a { good() } else { broken() }
+}
+
+fn failing(tone: string) -> Result<int, dyn Told> {
+    ctx tone = tone
+    fail One { n: ctx.tone.length }
+}
+
+fn failing_block(tone: string) -> Result<int, dyn Told> {
+    fail {
+        ctx tone = tone
+        One { n: ctx.tone.length }
+    }
+}
+
+println("maybe ${said(maybe("loud"))}, ${said(maybe_named("loud"))}")
+println("chosen ${said(maybe_chosen("loud", true))}, ${said(maybe_chosen("loud", false))}")
+println("arrowed ${said(maybe_arrowed("loud"))}")
+println("carried ${answered(carried("loud"))}, ${answered(carried_named("loud"))}")
+println("matched ${answered(carried_matched("loud", 1))}, ${answered(carried_matched("loud", 2))}")
+println(
+    "else ${answered(carried_else("loud", 0))}, ${answered(carried_else("loud", 1))}, ${answered(carried_else("loud", 2))}",
+)
+println("when ${answered(carried_when("loud", 1))}, ${answered(carried_when("loud", 2))}")
+println("caught ${answered(carried_caught("loud"))}")
+println("coalesced ${answered(carried_coalesced("loud"))}")
+println(
+    "carried maybe ${told_maybe(carried_maybe("loud", 1))}, ${told_maybe(carried_maybe("loud", 2))}",
+)
+println("waited ${answered(carried_waited("loud"))}")
+println("within ${bounded("loud")}, ${bounded_wide("loud")}, ${bounded_maybe("loud")}")
+println("whole ${answered(carried_whole("loud"))}")
+println("tried ${answered(tried("loud"))}")
+println("undone ${answered(undone("loud", true))}${ran}, ${answered(undone("loud", false))}${ran}")
+println("failing ${failed(failing("loud"))}, ${failed(failing_block("loud"))}")

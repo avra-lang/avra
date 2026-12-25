@@ -1,9 +1,11 @@
 //! WITHIN'S LOWERING: the one region fn, `bounded`, and what it reads of its limit and its failure.
 use @std.ir.{BoxKind, Ins, Layout, Level, Operation, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
-use layouts.{avra_layout}
+use layouts.{RESULT_HEAD, avra_layout}
+use fitted.filled.{AvraLowering as FilledLowering, to_seat}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
-use lowers.{AvraLanding, AvraLowering, AvraReceived, WITHIN_END, lowering, not_one, rows}
+use placing.{AvraReceived}
+use lowers.{AvraLanding, AvraLowering, WITHIN_END, lowering, not_one, rows}
 use features.within.voices.{deadline_unread, unmeasured}
 use unwinds.{AvraLowering as Unwinds}
 
@@ -12,15 +14,19 @@ const WITHIN: string = "avra_fiber_within"
 
 /// `within d { body }`: the body run in a one-turn loop under the deadline `d`'s scope, an unwind inside it leaving the
 /// turn; after it, `Err` of the `TimedOut` where the deadline landed, else `Ok` of what the body answered — and where a
-/// cancel from outside still stands, the unwind goes on, read only where the body could have begun one.
+/// cancel from outside still stands, the unwind goes on, read only where the body could have begun one. Where it fills the
+/// seat of a `Result`, the body's value is made what that one carries before the body ends.
 /// The one region fn of `within`, and why: its body lowers inside a frame of its own under a landing an unwind leaves,
 /// which no flat pattern can say.
 @lowering
 fn bounded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let limit_node? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
     let whole = cx.type_of(e)
-    let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
-    let carried? = whole.args().first() else { return cx.unlaid_at(e, whole) }
+    let around = carried_first(cx.seat_around(e))
+    let failing = around.take_while(it.head() == RESULT_HEAD)
+    let into = failing.last() ?? whole
+    let l? = avra_layout(into, cx.laying) else { return cx.unlaid_at(e, into) }
+    let carried? = into.args().first() else { return cx.unlaid_at(e, into) }
     let kept? = avra_layout(carried, cx.laying) else { return cx.unlaid_at(e, carried) }
     let limit? = cx.lowered(limit_node) else { return null }
     let millis? = millis(cx, e, limit, cx.type_of(limit_node)) else { return null }
@@ -38,7 +44,10 @@ fn bounded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let body = cx.nodes(args[1])
     let v = inside.framed(
         false,
-        () -> body.fold(null, (_last: Reg?, n) -> inside.lowered(n)),
+        () -> inside.run_through(
+            body,
+            if failing.is_empty() { to_seat(carried) } else { failing.map(it.args()[0]) },
+        ),
         landing: landing,
     )
     if v != null && answer != null { cx.ins.push(Ins.Store(answer!, v!)) }
@@ -51,15 +60,27 @@ fn bounded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let late = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, ran, none))
     let failed? = whole.args().get(1) else { return cx.unlaid_at(e, whole) }
     if avra_layout(failed, cx.laying) == null { return cx.refuse(e, deadline_unread()) }
-    cx.chosen(
+    let made = cx.chosen(
         l,
         late,
-        (out) -> timed_out(out, e, whole, limit) ?? out.zero(l),
+        (out) -> {
+            let made? = timed_out(out, e, whole, limit) else { return out.zero(l) }
+            out.fit(AvraValue { at: e, reg: made, own: whole }, into)?.reg ?? out.zero(l)
+        },
         (done) -> done.fit(
             AvraValue { at: e, reg: done.answered_by(kept, answer), own: carried },
-            whole,
+            into,
         )?.reg ?? done.zero(l),
     )
+    if failing.is_empty() { return made }
+    cx.seat_fill!.filled.set(true)
+    cx.made_each(AvraValue { at: e, reg: made, own: into }, around.drop(failing.length))
+}
+
+/// The types `through`, a nullable at their head after the one it may hold.
+fn carried_first(through: List<SyntaxType>) -> List<SyntaxType> {
+    let first? = through.first() else { return [] }
+    if first.nullable() { first.args().concat(through) } else { through }
 }
 
 /// The milliseconds of the span `limit`, a value of `t`: its own `ms`, called.

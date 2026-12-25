@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the Node `make wasm-host-check` runs the JSPI half of the hosted
+# Install the Node that runs the JSPI half of the hosted
 # scheduler under, from nodejs.org's release tarball, pinned by version and
 # checked by digest: the distro's `nodejs` (22) has only the old JSPI API,
 # with no `WebAssembly.Suspending`. It lands as /usr/local/bin/node-jspi and

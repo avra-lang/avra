@@ -1,9 +1,11 @@
 // The host half of a hosted scheduler, against a reactor that parks in a host
 // fn (tools/wasm-host): how the page enters the program decides whether a
-// task may park, and which artifact a page fetches. Run by
-// tools/wasm-host-check.sh as `node --experimental-wasm-jspi tasks_test.js <module.wasm>`.
+// task may park, and which artifact a page fetches. An entry that may park
+// answers alike on a suspended stack and by the module's twin. Run by a spec
+// of packages/programs, `page_runs_spec.av`, as
+// `node --experimental-wasm-jspi tasks_test.js <module.wasm> <its twin>`.
 import fs from "node:fs";
-import { PARKED_UNDER_HOST, chooseArtifact, faultWords, hostedTasks, jspiAvailable } from "./tasks.js";
+import { PARKED_UNDER_HOST, asyncifyTasks, chooseArtifact, faultWords, hostedTasks, jspiAvailable } from "./tasks.js";
 import { wasiPreview1 } from "./wasi.js";
 
 let checks = 0;
@@ -17,17 +19,18 @@ const check = (ok, what) => {
 };
 
 if (!jspiAvailable()) {
-  console.error("tasks_test: this Node has no JSPI — skipped");
-  process.exit(0);
+  console.error("tasks_test: this Node has no JSPI, so nothing was checked");
+  process.exit(1);
 }
 
 const module = await WebAssembly.compile(fs.readFileSync(process.argv[2]));
+const twin = await WebAssembly.compile(fs.readFileSync(process.argv[3]));
 
 // A module of its own, run to its first prompt: a refused plain call leaves
 // the scheduler mid-wait, so the checks that follow it stand on another.
-async function booted() {
+async function booted(module, host) {
   let instance = null;
-  const tasks = hostedTasks(() => instance.exports);
+  const tasks = host(() => instance.exports);
   const wasi = wasiPreview1(
     () => instance.exports.memory,
     (code) => {
@@ -46,8 +49,7 @@ async function booted() {
   return { instance, tasks };
 }
 
-const plain = await booted();
-const { instance, tasks } = await booted();
+const plain = await booted(module, hostedTasks);
 
 // 8. a program entered by a plain call has no stack to suspend: the first park
 // is refused, and the host speaks it in the program's words
@@ -61,14 +63,20 @@ check(refused instanceof WebAssembly.SuspendError, "a plain call that parks is r
 check(refused && faultWords(refused) === PARKED_UNDER_HOST, "and the host speaks it in the scheduler's words");
 
 // 9. the same callback entered through `enter` runs to its answer, as many
-// times as it is asked, one after another
-check((await tasks.enter("avra_probe_wait", 1n)) === 2n, "an entered callback parks and answers");
-check((await tasks.enter("avra_probe_wait", 41n)) === 42n, "and the next entry does too");
-check(tasks.stranded() === 0, "no stack is left behind by the entries");
-// entries that arrive together are turns, and turns are serial: the second waits for the first
-const together = await Promise.all([tasks.enter("avra_probe_wait", 1n), tasks.enter("avra_probe_wait", 5n), tasks.enter("avra_probe_wait", 9n)]);
-check(together.join(",") === "2,6,10", "entries that arrive together each answer");
-check(tasks.deepest() === 1, "and never stand inside the program at once");
+// times as it is asked, one after another, however the host keeps a stack
+for (const [name, made, host] of [
+  ["a suspended stack", module, hostedTasks],
+  ["the twin", twin, asyncifyTasks],
+]) {
+  const { tasks } = await booted(made, host);
+  check((await tasks.enter("avra_probe_wait", 1n)) === 2n, `${name}: an entered callback parks and answers`);
+  check((await tasks.enter("avra_probe_wait", 41n)) === 42n, `${name}: and the next entry does too`);
+  check(tasks.stranded() === 0, `${name}: no stack is left behind by the entries`);
+  // entries that arrive together are turns, and turns are serial: the second waits for the first
+  const together = await Promise.all([tasks.enter("avra_probe_wait", 1n), tasks.enter("avra_probe_wait", 5n), tasks.enter("avra_probe_wait", 9n)]);
+  check(together.join(",") === "2,6,10", `${name}: entries that arrive together each answer`);
+  check(tasks.deepest() === 1, `${name}: and never stand inside the program at once`);
+}
 
 // 11. the artifact a page fetches follows what the host can suspend
 check(chooseArtifact("app.wasm", true) === "app.wasm", "a host that suspends fetches the clean module");

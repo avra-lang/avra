@@ -1,0 +1,150 @@
+//! A BLOCK'S VALUE FILLS ITS SEAT INSIDE THE BLOCK: it is made what the seat holds — a `dyn` box, a nullable, a `Result`'s ok
+//! value — and only then does the block end what it holds, as `return` does. A `@placed` box made there carries the contexts
+//! the block set; made after, it would carry those around the block. So whoever lowers a value says the seat it fills
+//! first (`valued_node`, `made_through`), and the node that makes the value reads it (`seat_fill`): a block, or a node whose
+//! value is one of its parts', as an `if`'s, which hands the seat on to each part.
+//!
+//! COST: a walk from the value's node down to the one that makes it, a few steps, and nothing in the program.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{NO_KIND, SyntaxKind, SyntaxLowered, SyntaxType, void_type}
+use avra.{
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_expr,
+    parse_avra_rule_id_grouped,
+    parse_avra_rule_id_if_,
+    parse_avra_rule_id_match_,
+    parse_avra_rule_id_select_,
+    parse_avra_rule_id_when_,
+    parse_avra_rule_id_within_,
+}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use layouts.{avra_layout}
+use lowers.{AvraLowering}
+
+/// The seat the value of the node `at` fills: the types it is made `through`, in turn, the seat's last, and whether the node
+/// has made it so. Each type on the way is kept, since an absence made one type and then another is not one made the last.
+export type AvraFilling = { at: int, through: List<SyntaxType>, filled: Cell<bool> = Cell.new(false) }
+
+/// What each part of a node whose value is one of its parts' answers: the types it is made `through`, the last laid out `l`,
+/// and what is told once the node's value fills the seat around it.
+export type AvraAnswers = { l: Layout, through: List<SyntaxType>, fills: Cell<bool>? = null }
+
+export impl AvraAnswers {
+    /// The node's value `v`, told as filling the seat around it where its parts did.
+    fn handed(v: Reg?) -> Reg? {
+        if v != null { self.fills?.set(true) }
+        v
+    }
+}
+
+/// The nodes that make the value they answer themselves: what stands in one is no more its value than any other part.
+const MAKERS: List<SyntaxKind> = [
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_if_,
+    parse_avra_rule_id_match_,
+    parse_avra_rule_id_when_,
+    parse_avra_rule_id_select_,
+    parse_avra_rule_id_within_,
+]
+
+/// The nodes that make their value where they hold more than one node: a `catch`, a `??`.
+const JOINERS: List<SyntaxKind> = [parse_avra_rule_id_expr, parse_avra_rule_id_coalesced]
+
+export impl AvraLowering {
+    /// The node that makes the value the node `n` answers, nothing done to it between; none where a seat is no matter to it.
+    fn maker_behind(n: int) -> int? {
+        let tree = self.file.meant.tree
+        mut at = n
+        while !MAKERS.contains(tree.rule_of(at) ?? NO_KIND) {
+            let inner? = (if tree.rule_of(at) == parse_avra_rule_id_grouped { tree.nodes_in(at).first() } else { tree.lone_node(at) }) else {
+                return if JOINERS.contains(tree.rule_of(at) ?? NO_KIND) { at } else { null }
+            }
+            at = inner
+        }
+        at
+    }
+
+    /// The seat reached `through` those types as the one the maker behind `n` fills; none where there is no such maker, or no
+    /// seat.
+    fn seat_ahead(n: int, through: List<SyntaxType>) -> AvraFilling? {
+        if through.is_empty() { return null }
+        let at? = self.maker_behind(n) else { return null }
+        AvraFilling { at: at, through: through }
+    }
+
+    /// The seat of the type `t` the node `e` fills as the one the maker behind it fills, and then the seat around `e` where the
+    /// same maker fills that too.
+    fn seat_within(e: int, t: SyntaxType) -> AvraFilling? {
+        let at? = self.maker_behind(e) else { return null }
+        let around = self.seat_around(at)
+        if around.is_empty() { return self.seat_ahead(at, to_seat(t)) }
+        self.seat_fill! with { through: if around[0] == t { around } else { [t].concat(around) } }
+    }
+
+    /// The types the node `e` is to make its value before it ends; none where its value stays as its parts have it.
+    fn seat_around(e: int) -> List<SyntaxType> {
+        let s? = self.seat_fill else { return [] }
+        if s.at == e { s.through } else { [] }
+    }
+
+    /// Whether the maker a seat was said to has filled it: what is on its way out is of the seat's type already.
+    fn seat_filled() -> bool { self.seat_fill?.filled?.get() ?? false }
+
+    /// What each part of `e`, whose value is one of its parts', answers: a value of `e`'s own type, then what the seat around
+    /// it holds.
+    fn answers_of(e: int) -> AvraAnswers {
+        let l = self.answered_in(e)
+        let own = self.type_of(e)
+        let seat = self.seat_around(e)
+        if l is .Void || seat.is_empty() { return AvraAnswers { l: l, through: [own] } }
+        let into? = avra_layout(seat.last()!, self.laying) else { return AvraAnswers { l: l, through: [own] } }
+        AvraAnswers { l: into, through: if seat[0] == own { seat } else { [own].concat(seat) }, fills: self.seat_fill!.filled }
+    }
+
+    /// `v` made each of `through` in turn.
+    fn made_each(v: AvraValue, through: List<SyntaxType>) -> Reg? {
+        mut at = v
+        for t in through { at = self.fit(at, t)? }
+        at.reg
+    }
+
+    /// `v`, a part's value already of its node's own type, as the node answers it.
+    fn as_answered(v: AvraValue, w: AvraAnswers) -> Reg? { self.made_each(v, if w.through.first() == v.own { w.through.drop(1) } else { w.through }) }
+
+    /// The value of the node `n` made each of `through` in turn, before its maker ends; as its own type has it where there are
+    /// none.
+    fn made_through(n: int, through: List<SyntaxType>) -> Reg? {
+        let ahead? = self.seat_ahead(n, through) else {
+            let v? = self.lowered(n) else { return null }
+            return if through.is_empty() { v } else { self.made_each(AvraValue { at: n, reg: v, own: self.lowered_type(n) }, through) }
+        }
+        let v? = (self with { seat_fill: ahead }).lowered(n) else { return null }
+        if ahead.filled.get() { v } else { self.made_each(AvraValue { at: n, reg: v, own: self.lowered_type(n) }, through) }
+    }
+
+    /// The statements `stmts` lowered in order, the last one's value made each of `through`.
+    fn run_through(stmts: List<int>, through: List<SyntaxType>) -> Reg? {
+        let last? = stmts.last() else { return null }
+        for s in stmts.take(stmts.length - 1) { let _ = self.lowered(s) }
+        self.made_through(last, through)
+    }
+
+    /// The register an arm of a region answering `w` answers in: its value; nothing where the region answers nothing;
+    /// and where the arm is absent, leaves or is refused, a zero — every arm a region merges wears its layout.
+    fn arm(a: SyntaxLowered, w: AvraAnswers) -> Reg {
+        let n? = self.nodes(a).first() else { return self.zero(w.l) }
+        let v = self.made_through(n, if w.l is .Void { [] } else { w.through })
+        if w.l is .Void { return self.nothing() }
+        if v == null { self.zero(w.l) } else { self.lying(n, v!, w.l) ?? self.zero(w.l) }
+    }
+
+    /// The type of the one name `names` holds, which a value bound to it fills; none where it holds more than one.
+    fn seat_of_names(names: SyntaxLowered) -> SyntaxType? {
+        let ds = self.nodes(names)
+        if ds.length == 1 { self.type_of(ds[0]) } else { null }
+    }
+}
+
+/// The types a value is made on its way to `seat`: that one; none where no seat is known, or it holds nothing.
+export fn to_seat(seat: SyntaxType?) -> List<SyntaxType> { if seat == null || seat == void_type() { [] } else { [seat!] } }

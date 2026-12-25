@@ -5,8 +5,9 @@ use @std.syntax.{SyntaxLowered, SyntaxType}
 use avra.{AvraStmt}
 use exits.{AvraFailure, AvraLowering as ExitsLowering}
 use instance_owed.{AvraLowering as OwedLowering}
+use fitted.filled.{AvraLowering as FilledLowering}
 use layouts.{LIST, SHOWN, avra_element_type, avra_layout}
-use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use fitted.mod.{AvraLowering as FittedLowering}
 use lowers.{AvraLowering, lowering}
 use features.block.voices.{BLOCK_UNVALUED}
 
@@ -16,23 +17,25 @@ fn declared(_cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { nu
 
 /// Statements in order: each lowered, its tasks owned by the block — the last's register the answer, what they
 /// deferred run after. A block never owns the value it answers, where something reads it: its tasks
-/// pass out with it, as an answer takes a reference of its own.
+/// pass out with it, as an answer takes a reference of its own. Where it fills a seat, it is made what the seat holds here.
 @lowering
 export fn sequence(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let stmts = cx.nodes(args[0])
     let answers = cx.answering == e && !((cx.layout_of(e) ?? Layout.Void) is .Void)
-    let answered = if answers { stmts.last() } else { null }
-    cx.framed(
+    let seat = cx.seat_around(e)
+    let v = cx.framed(
         false,
-        () -> stmts.fold(
-            null,
-            (_last: Reg?, s) -> {
-                let left = cx.lowered(s)
-                if s == answered { left } else { cx.left_owned(s, left, if s == stmts.last() { e } else { null }) }
-            },
-        ),
+        () -> {
+            let last? = stmts.last() else { return null }
+            for s in stmts.take(stmts.length - 1) { let _ = cx.left_owned(s, cx.lowered(s)) }
+            if !seat.is_empty() { return cx.made_through(last, seat) }
+            if answers { cx.lowered(last) } else { cx.left_owned(last, cx.lowered(last), e) }
+        },
         if cx.answering == e { e } else { null },
+        seat.last(),
     )
+    if v != null && !seat.is_empty() { cx.seat_fill!.filled.set(true) }
+    v
 }
 
 /// A file's run: its statements in order, as `sequence` runs them; where the last is an expression whose value is
@@ -56,13 +59,11 @@ fn program_run(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 @lowering
 fn leave(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let left = cx.refused.get().length
-    let made = if cx.nodes(args[0]).is_empty() { null } else { cx.operand_for(e, args[0], cx.answer) }
+    let made = if cx.nodes(args[0]).is_empty() { null } else { (cx with { wanted: cx.answer }).operand_as(e, args[0], cx.answer) }
     if made == null && cx.owes_value() && cx.refused.get().length == left {
         return cx.refuse_typed(e, BLOCK_UNVALUED.said({}))
     }
-    let v = made ?? cx.nothing()
-    let n = cx.nodes(args[0]).first() ?? e
-    let given = if cx.answer == null { v } else { cx.fit(AvraValue { at: n, reg: v, own: cx.lowered_type(n) }, cx.answer!)?.reg ?? v }
+    let given = made ?? cx.nothing()
     cx.left_with(
         given,
         if cx.answer == null { AvraFailure.Never } else { cx.failure_of(e, given, cx.answer!) },

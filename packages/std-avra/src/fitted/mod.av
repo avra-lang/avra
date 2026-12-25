@@ -16,6 +16,7 @@ use features.dyn.lowers.{AvraLowering as DynLowering, dyn_box, untabled}
 use features.keys.lowers.{AvraLowering as KeysLowering, keys_made}
 use features.rest_seats.lowers.{AvraLowering as RestLowering}
 use features.unions.lowers.{AvraLowering as UnionLowering, union_box}
+use fitted.filled.{AvraLowering as FilledLowering, to_seat}
 use layouts.{avra_defaulted, avra_layout, avra_seat_stated, avra_unmarked, rest_listed}
 use converted.{AvraLowering as ConvertedLowering}
 use nullables.{AvraLowering as NullablesLowering}
@@ -94,14 +95,26 @@ export impl AvraLowering {
         self.lying(v.at, held.reg, l)
     }
 
-    /// What the node `n` answers, with the type it answers in; none where it answers nothing.
-    fn valued_node(n: int) -> AvraValue? { AvraValue { at: n, reg: self.lowered(n)?, own: self.lowered_type(n) } }
+    /// What the node `n` answers, with the type it answers in: `seat`, which it is to fill, where its maker made it so before it
+    /// ended. None where it answers nothing.
+    fn valued_node(n: int, seat: SyntaxType?) -> AvraValue? {
+        let ahead? = self.seat_ahead(n, to_seat(seat)) else { return AvraValue { at: n, reg: self.lowered(n)?, own: self.lowered_type(n) } }
+        let v? = (self with { seat_fill: ahead }).lowered(n) else { return null }
+        AvraValue { at: n, reg: v, own: if ahead.filled.get() { seat! } else { self.lowered_type(n) } }
+    }
 
     /// `valued_node` of the one node an argument holds; refused at `e` where it holds none, or more.
-    fn valued_operand(e: int, a: SyntaxLowered) -> AvraValue? {
-        let v? = self.operand(e, a) else { return null }
-        let n = self.nodes(a).first() ?? e
-        AvraValue { at: n, reg: v, own: self.lowered_type(n) }
+    fn valued_operand(e: int, a: SyntaxLowered, seat: SyntaxType?) -> AvraValue? {
+        let at = self.nodes(a)
+        if at.length == 1 { return self.valued_node(at[0], seat) }
+        let _ = self.operand(e, a)
+        null
+    }
+
+    /// The value of the one node an argument holds as `seat` holds it, or as its own type has it where no seat is known.
+    fn operand_as(e: int, a: SyntaxLowered, seat: SyntaxType?) -> Reg? {
+        let v? = self.valued_operand(e, a, seat) else { return null }
+        if seat == null { v.reg } else { self.fit(v, seat!)?.reg }
     }
 
     /// `v` as the name `d` holds it, laid out as its binding is; refused where a name of its type has no layout.

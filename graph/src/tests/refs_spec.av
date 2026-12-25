@@ -1,0 +1,50 @@
+use models.{Message, WorkItem}
+use @std.validate.{Issues, from_json}
+
+const message: string = "{\"author\":\"p1\",\"recipients\":[\"p2\",\"p3\"],\"body\":\"hello\"}"
+const misread: string = "{\"author\":1,\"recipients\":[\"p2\",3],\"body\":\"hello\"}"
+
+fn message_ids(read: Result<Message, Issues>) -> string {
+    match read {
+        .Ok(m) -> "${m.author.id} to ${[r.id for r in m.recipients].join(",")}",
+        .Err(e) -> refused_at(e),
+    }
+}
+
+fn work_ids(read: Result<WorkItem, Issues>) -> string {
+    match read {
+        .Ok(w) -> "${w.assignee?.id ?? "nobody"} on ${[m.id for m in w.messages].join(",")}",
+        .Err(e) -> refused_at(e),
+    }
+}
+
+fn refused_at(e: Issues) -> string { [i.path.text() for i in e.all].join(",") }
+
+/// Read from the text itself, and from the tree of it.
+fn message_twice(text: string) -> List<string> {
+    [message_ids(Message.from_json(text)), message_ids(Message.decode(must(from_json(text))))]
+}
+
+fn work_twice(text: string) -> List<string> {
+    [work_ids(WorkItem.from_json(text)), work_ids(WorkItem.decode(must(from_json(text))))]
+}
+
+spec "a model's references" {
+    given "a message naming its people by id" {
+        then "each reference is its id, alone and in a list" {
+            message_twice(message) == ["p1 to p2,p3", "p1 to p2,p3"]
+        }
+        then "an id that is no text is refused at its own place" {
+            message_twice(misread) == ["author,recipients[1]", "author,recipients[1]"]
+        }
+        then "the message's own tree reads back as it" {
+            message_ids(Message.decode(must(Message.from_json(message)).value())) == "p1 to p2,p3"
+        }
+    }
+    given "work that may name nobody" {
+        then "a reference left out is none, and one given is its id" {
+            work_twice("{\"title\":\"t\"}") == ["nobody on ", "nobody on "] &&
+                work_twice("{\"title\":\"t\",\"assignee\":\"p1\",\"messages\":[\"m1\"]}") == ["p1 on m1", "p1 on m1"]
+        }
+    }
+}

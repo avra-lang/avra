@@ -27,7 +27,7 @@ use @std.test.{
     makers_of,
 }
 use @std.text.{parse_int}
-use @std.time.{secs}
+use @std.time.{Duration, secs}
 use generators.{STD_ROOT, runner}
 use @std.io.{env}
 use named.{named_at}
@@ -38,7 +38,8 @@ use image.{generators_owed_ahead, image, objects_owed_ahead}
 /// The package whose C tests link, and its name a `use` spells.
 const TESTS_C: string = "@std.test"
 
-/// How long one test may run before it is stopped, in seconds.
+/// How long one run of a program may take before it is stopped, in seconds. A file of specs has no such limit: `@std/test`
+/// stops each of its cases and each group's setup by itself, and how many those are is the file's own.
 const LIMIT_SECS: int = 120
 
 /// What one test came to: its failed and passed cases, the lines a failure says, and all a failed run of a program wrote to
@@ -243,15 +244,27 @@ impl TestImage {
     /// A run of it as a program, asked by `asked` what it is to tell: in an environment and a scratch folder of its own.
     fn alone(asked: fn(Env) -> Env) -> Result<ProgramRun, ProcessError> {
         let own = self.stand.told(minimal().passing(HANDED_ON), self.root)
-        in_folder((at) -> self.ran(asked(own.with_var("TMPDIR", at))))
+        in_folder((at) -> ran(self.program(asked(own.with_var("TMPDIR", at)))))
     }
 
-    /// A run of it told `told`, its standard error kept apart from what it prints.
-    fn ran(told: Env) -> Result<ProgramRun, ProcessError> {
-        let command = Command { tool: tool(self.binary)?, args: [] } with { cwd: self.root, env: told, timeout: secs(LIMIT_SECS) }
-        let o = command.outcome()?
-        .Ok(ProgramRun { end: end_of(o.exit), said: o.out.stdout, errs: o.out.stderr })
+    /// What runs it as a file of specs, for as long as its parts take.
+    fn specs() -> Result<Command, ProcessError> { self.command(self.told()) }
+
+    /// What runs it as a program told `told`, stopped at a program's limit.
+    fn program(told: Env) -> Result<Command, ProcessError> { self.command(told, secs(LIMIT_SECS)) }
+
+    /// What runs it told `told`, stopped once it ran for `limit`, where it has one.
+    fn command(told: Env, limit: Duration? = null) -> Result<Command, ProcessError> {
+        .Ok(
+            Command { tool: tool(self.binary)?, args: [] } with { cwd: self.root, env: told, timeout: limit },
+        )
     }
+}
+
+/// The run of `command`, its standard error kept apart from what it prints.
+fn ran(command: Result<Command, ProcessError>) -> Result<ProgramRun, ProcessError> {
+    let o = (command?).outcome()?
+    .Ok(ProgramRun { end: end_of(o.exit), said: o.out.stdout, errs: o.out.stderr })
 }
 
 /// How a run that left by `e` ended.
@@ -261,7 +274,7 @@ fn end_of(e: Exit) -> End {
 
 /// What the file of specs at `path` came to, made as `image`.
 fn spec_run(path: string, image: TestImage) -> Tally {
-    match image.ran(image.told()) {
+    match ran(image.specs()) {
         .Ok(run) -> spec_tally(path, run),
         .Err(e) -> unended_tally(path, e),
     }

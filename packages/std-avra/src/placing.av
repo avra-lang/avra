@@ -7,7 +7,7 @@
 use callee_reads.{AvraLowering as CalleeLowering}
 use defaults.{AvraLowering as DefaultsLowering}
 use @std.ir.{Reg}
-use @std.syntax.{SPREAD, SyntaxArgument, SyntaxHead, SyntaxType, seats_given}
+use @std.syntax.{SyntaxArgument, SyntaxHead, SyntaxType, seats_given}
 use fitted.mod.{AvraArgs, AvraLowering as FittedLowering, AvraValue, own_values}
 use features.defers.lowers.{AvraLowering as DefersLowering}
 use features.closures.voices.{nameless_seats, past_seats, seated_twice, unfilled_seat, unnamed_seat}
@@ -16,16 +16,24 @@ use features.rest_seats.lowers.{AvraLowering as RestSeatsLowering}
 use features.spread.seats.{AvraLowering as SpreadLowering}
 use features.spread.voices.{spread_variant}
 use items.{AvraCause, AvraSymbol, AvraTypeMember, AvraVoice}
-use layouts.{avra_defaulted, avra_seat_writes_through, avra_seats, avra_unmarked, seat_word}
+use layouts.{avra_defaulted, avra_seat_writes_through, avra_seats, seat_word}
 use features.generics.lowers.{AvraLowering as GenericsLowering}
+use features.generics.read_over.{AvraCalleeRead}
 use trait_defaults.{AvraLowering as TraitDefaultsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
-use lowers.{AvraLowering, AvraReceived, unread_member}
+use lowers.{AvraLowering, AvraPlace, unread_member}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
 /// What a call of a member reaches: the fn called, the unit each of its seats' default is filed as, and its seats past the
 /// receiver as the call reads them.
 export type AvraMemberReach = { symbol: AvraSymbol, defaults: fn(int) -> AvraSymbol, seats: List<SyntaxType> }
+
+/// A receiver a method is called on: its value, its type, the call's seats as written — the receiver's, each argument's,
+/// then the answer's — which a generic method is instanced over, and the call's arguments; none where the values are
+/// handed in seat order, no node naming one — a method read uncalled; whether each argument's seat writes through it,
+/// and, where no node names one, the place each is written back to — the receiver's where it `stands` in a box; and what the
+/// method is read `over`, where its arguments were lowered for that.
+export type AvraReceived = { me: Reg, type: SyntaxType, seats: List<SyntaxType>, given: List<int>?, writes: List<bool> = [], kept: List<AvraPlace?> = [], asked: SyntaxType? = null, stands: AvraPlace? = null, over: AvraCalleeRead? = null }
 
 /// The arguments of a call as its callee's seats hold them, the seat each written argument fills, and the fn they are for,
 /// where the callee is a declared one.
@@ -39,6 +47,22 @@ export impl AvraSeatsTaken {
 }
 
 export impl AvraLowering {
+    /// The place the receiver a call writes through is written back to where it rides in registers: where the call's
+    /// path names, or where `r` says a value no path names stands; none where the receiver stands on neither.
+    fn receiver_place(r: AvraReceived) -> AvraPlace? {
+        if r.stands != null { return r.stands }
+        let p? = self.writing_back else { return null }
+        self.prefix_place(p, false)
+    }
+
+    /// The place the argument `i` of the call on `r` is written back to: its node's, or what `r` keeps for it where no
+    /// node names one.
+    fn argument_place(r: AvraReceived, i: int) -> AvraPlace? {
+        if i < 0 { return null }
+        let given? = r.given else { return if i < r.kept.length { r.kept[i] } else { null } }
+        if i < given.length { self.handed_place(given[i]) } else { null }
+    }
+
     /// The seat each of the arguments `given` fills among seats named `names`: where it stands, past the record spreads
     /// before it, or the seat its name names; none (-1) for a record spread, whose fields fill seats by their names —
     /// said at the call `e` where a name is no seat's, two arguments fill one seat, or the callee is a value, whose seats
@@ -80,18 +104,12 @@ export impl AvraLowering {
         )
     }
 
-    /// Whether the seats `params` take the argument `n` at the one it goes to, `at`: any for a record spread, whose fields
-    /// go by name, and at one of `shared`; at a seat that takes the rest or past it, an element of its list, or a `..` of one.
-    fn takes_placed(params: List<SyntaxType>, at: int, n: int, shared: List<int>, lifts: bool) -> bool {
-        if at < 0 { return self.record_spread(n) != null }
-        let got = self.type_of(n)
-        let rest = self.rest_seat(params)
-        if rest != null && at >= rest! && self.argument_name(n) == null {
-            if shared.contains(rest!) { return true }
-            let list = avra_unmarked(params[rest!]).args()[0]
-            return if got.head() == SPREAD { self.seat_takes(list, got.args()[0], lifts) } else { list.args().all((t) -> self.seat_takes(t, got, lifts)) }
-        }
-        at < params.length && (shared.contains(at) || self.seat_takes(params[at], got, lifts))
+    /// The values the arguments `given` hand a call of the fn the node `callee` names, in the order of its seats: as written
+    /// where they do not fill the first of them, each once.
+    fn in_seat_order(callee: int, given: List<int>) -> List<int> {
+        let at = self.seats_of_args(given, self.signature(self.text_of(callee))?.seats ?? [])
+        let laid = [given[i] for j in 0..given.length for i in [at.index_of(j)] if i >= 0]
+        (if laid.length == given.length { laid } else { given }).map((n) -> self.argument_value(n))
     }
 
     /// `voice` said at node `e`: no list stands for what was refused.
@@ -206,7 +224,7 @@ export impl AvraLowering {
         verb: bool = false,
     ) -> AvraSeatsTaken? {
         let given = r.given ?? []
-        let m? = self.member_on(r.type, name, given, r.asked) else {
+        let m? = self.member_on(r.type, name, e, r.asked) else {
             let _ = self.refuse(e, unread_member(r.type.head(), name))
             return null
         }

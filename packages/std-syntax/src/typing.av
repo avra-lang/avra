@@ -27,7 +27,7 @@ use terms.{
     VOID,
     terms,
 }
-use types.{FN, NULLABLE, UNION, SyntaxHead, SyntaxType, head_named, made_type}
+use types.{FN, NULLABLE, UNION, SyntaxChosen, SyntaxHead, SyntaxType, head_named, made_type}
 use views.{SyntaxKinds, SyntaxPath, path_over, slots_of}
 
 /// One side of a constraint: a part of the rule, the node itself, the node's own text read as a type, or a type term.
@@ -205,8 +205,8 @@ export type SyntaxTyped = {
     vacant: List<int> = [],
     /// Each function literal that takes its one seat's members by name.
     offered: List<int> = [],
-    /// Each member read uncalled that takes a method, as a value: what reads the types after never chooses again.
-    methods: List<int> = [],
+    /// The member each step takes where its type has another of the name, or it is a method uncalled; none where none is alone.
+    chosen: Map<int, SyntaxChosen> = {},
     /// What its tests found present.
     found: List<SyntaxFound> = [],
 }
@@ -681,11 +681,12 @@ impl SyntaxTree {
         solving.mixed_parts_met()
         solving.wanted_in(order, typing.defaults)
         solving.settled(typing.defaults)
-        solving.named_joins = solving.names_awaited()
+        solving.beside = SyntaxBeside { joins: solving.names_awaited() }
         // A default over arguments settles before a literal's, so a literal meets the seat its container learned.
         for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> !c.of_literals()) }
         solving.settled(typing.defaults)
-        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.of_literals()) }
+        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaults_open()) }
+        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaulted() != null) }
         solving.settled(typing.defaults)
         solving.forcing = true
         solving.settled(typing.defaults)
@@ -708,7 +709,7 @@ impl SyntaxTree {
             ambiguous: ambiguous,
             vacant: vacant,
             offered: solving.offered,
-            methods: [e for e, method in solving.taken if method],
+            chosen: solving.chosen,
             found: tested,
         }
     }
@@ -843,8 +844,8 @@ type SyntaxSolving = {
     /// Fills of a value not yet known into a seat not yet known, or only assumed: each an edge its value flows along once
     /// the value is known, or the seat is for certain — an assumed seat is a sibling's guess and never teaches a value.
     flows: List<SyntaxLater> = [],
-    /// Joins a value of a named type waits to fill, each with that type: what a literal filling the same join is of.
-    named_joins: List<SyntaxLater> = [],
+    /// What a literal still to say its type stands beside: a value of a named type there makes it of that type.
+    beside: SyntaxBeside = SyntaxBeside {},
     /// Fills of a seat not yet known by a value only assumed: each seat follows its value, widened where the value widens.
     followers: List<SyntaxLater> = [],
     /// Each type parameter a read left open that its declaration gives a default.
@@ -898,10 +899,10 @@ type SyntaxSolving = {
     offering: Map<int, SyntaxOffer> = {},
     /// Each function literal that took its one seat's members by name.
     offered: List<int> = [],
-    /// Whether each member read uncalled takes a method of its receiver, as last read: none kept for one that never did.
-    taken: Map<int, bool> = {},
     /// Each node worked out of literals alone, once the seat it stands in gave them its type.
     taking_seat: Map<int, bool> = {},
+    /// The member each read takes, as last read, where it could take another or is a method uncalled.
+    chosen: Map<int, SyntaxChosen> = {},
 }
 
 /// A member a rule declares of the name its node binds implicitly: the name's type slot, the member's name and type.
@@ -1875,6 +1876,7 @@ impl SyntaxSolving {
                         seats: received(self.terms.arguments(ty), self.unwritten),
                         receiver: s,
                         params: params.get(),
+                        beside: declared.length > 1,
                     }
                 },
             )
@@ -1953,16 +1955,15 @@ impl SyntaxSolving {
         s
     }
 
-    /// Every waiting constraint held once it can be, again while one more could: a worklist to its fixed point. Once
-    /// forcing, where nothing waiting can be held, the fills still waiting for a seat are held as they stand — those
-    /// whose value is known first, then two unknowns are made one, and a join's unknown arm last — and the rest asked
-    /// again. A value a lift left open fills its seat as it stands. A parameter still open once nothing at all waits
-    /// takes the default its declaration gives it: whatever could say what it is has. An unknown no value ever reached,
-    /// bounded only by a seat — a declared one or a rule's own — is that seat's type. What a declared nullable expected
-    /// is held to it last, once every value has said its own type.
+    /// Every waiting constraint held once it can be: a worklist to its fixed point. Once forcing, the fills still waiting for a
+    /// seat are held as they stand — whose value is known first, then two unknowns are made one, a join's unknown arm last —
+    /// and the rest asked again. A value a lift left open fills its seat as it stands. A parameter still open once nothing at
+    /// all waits takes its declared default. An unknown no value ever reached, bounded only by a seat, is that seat's type.
+    /// What a declared nullable expected is held to it last, once every value has said its own type.
     mut fn settled(defaults: List<SyntaxHead>) {
         while true {
             let waiting = self.pending
+            self.beside.drawn = null
             let now = [self.judged(p) for p in waiting]
             if self.ripened() { continue }
             if now.any(it) {
@@ -2121,10 +2122,8 @@ impl SyntaxSolving {
         [if self.terms.is_refused(around[i]) { around[i] } else { self.applied(at[i], function, s) } for i, s in sides]
     }
 
-    /// The member named by the node `n` of the type slot `s` holds, its receiver seat made `s`: a property's answer, a
-    /// method's fn of its other seats — of those whose receiver agrees with `s` — overloads by receiver — a
-    /// method first where `called`, a field first otherwise, since a type may have both; open where none agrees, and where the
-    /// receiver is still to be learned. `bare` where no value stands before the name, as none does where `s` is `e`'s own.
+    /// The member `name` of the type slot `s` holds, its receiver seat made `s`: a property's answer, a method's fn of its other
+    /// seats; a method first where `called`, else a field; open where none agrees or `s` is unlearned. `bare`: no value before it.
     mut fn member_of(e: int, s: int, name: string, called: bool, bare: bool = false) -> int {
         let declared = self.binder_member(s, name)
         if declared != null { return declared! }
@@ -2159,7 +2158,8 @@ impl SyntaxSolving {
                 }
             }
         }
-        if !called && (!m.property || self.taken.has(e)) { self.taken.set(e, !m.property) }
+        let decided = if called { chosen.beside && found.length == 1 } else { chosen.beside || !m.property || self.chosen.has(e) }
+        if decided { self.chosen.set(e, SyntaxChosen { ty: m.ty, property: m.property }) }
         if m.property { return seats.last()! }
         let f = self.called_as(e, seats, m)
         if called { f } else { self.held_whole(f) }
@@ -2372,8 +2372,8 @@ impl SyntaxWritten {
 }
 
 /// A member read for a choice: the member, the seats of the fn it is, its receiver's first, and the type it is read of — the
-/// receiver itself, or the member of a union that declares it.
-type SyntaxRead = { member: SyntaxMember, seats: List<int>, receiver: int, params: List<int> = [] }
+/// receiver itself, or the member of a union that declares it — and whether its type has another member of that name.
+type SyntaxRead = { member: SyntaxMember, seats: List<int>, receiver: int, params: List<int> = [], beside: bool = false }
 
 /// An instance of each member named `name` of the type `head`, which the slot `receiver` holds.
 type SyntaxInstances = { receiver: int, head: SyntaxHead, name: string, reads: List<SyntaxRead> }

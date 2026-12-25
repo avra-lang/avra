@@ -4,6 +4,8 @@ use @std.ir.{Layout, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
 use avra.{AvraArgument}
 use calls.{AvraCallSite}
+use fitted.filled.{AvraLowering as FilledLowering, to_seat}
+use fitted.mod.{AvraLowering as FittedLowering}
 use layouts.{avra_layout, avra_seats}
 use lowers.{
     AvraLowering,
@@ -83,44 +85,42 @@ export fn arms_seat_of(cx: AvraLowering, e: int) -> Reg? {
     r
 }
 
-/// The body of a unit: arms matching `subject`, statements answering the last of them, or a carried closure's value.
+/// The body of a unit: arms matching `subject`, statements answering the last of them, or a carried closure's value — made what
+/// `seat` holds before the body ends.
 export fn filed_body(
     cx: AvraLowering,
     e: int,
     value: SyntaxLowered,
-    answer: SyntaxType?,
+    seat: SyntaxType?,
     arms: List<int>,
     stmts: List<int>?,
     subject: Reg?,
     closure: Reg?,
     carries: bool,
 ) -> Reg? {
+    let into = to_seat(seat)
     if !arms.is_empty() {
-        let l = if answer == null { Layout.Void } else { avra_layout(answer!, cx.laying) ?? Layout.Void }
-        cx.tailed_arms(e, subject!, arms, l, answer ?? void_type())
+        let l = if seat == null { Layout.Void } else { avra_layout(seat!, cx.laying) ?? Layout.Void }
+        cx.tailed_arms(e, subject!, arms, l, seat ?? void_type())
     } else if stmts != null && carries {
         cx.framed(
             false,
-            () -> cx.entered_under(
-                e,
-                closure!,
-                (c) -> stmts!.fold(null, (_last: Reg?, s) -> c.lowered(s)),
-            ),
+            () -> cx.entered_under(e, closure!, (c) -> c.run_through(stmts!, into)),
             stmts!.last(),
+            into.last(),
         )
     } else if stmts != null {
-        cx.framed(false, () -> stmts!.fold(null, (_last: Reg?, s) -> cx.lowered(s)), stmts!.last())
+        cx.framed(false, () -> cx.run_through(stmts!, into), stmts!.last(), into.last())
     } else if carries {
-        cx.framed(false, () -> cx.entered_under(e, closure!, (c) -> c.operand(e, value)))
+        cx.framed(
+            false,
+            () -> cx.entered_under(e, closure!, (c) -> c.operand_as(e, value, into.last())),
+        )
     } else if cx.nodes(value).length == 1 {
-        cx.operand(e, value)
+        cx.operand_as(e, value, into.last())
     } else {
         let inside = cx with { answering: e }
-        inside.framed(
-            false,
-            () -> inside.nodes(value).fold(null, (_last: Reg?, s) -> inside.lowered(s)),
-            e,
-        )
+        inside.framed(false, () -> inside.run_through(inside.nodes(value), into), e, into.last())
     }
 }
 
