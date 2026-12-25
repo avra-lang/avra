@@ -5,6 +5,10 @@
 //! body ever runs, so whatever a body keeps is kept by the new one alone. Mach-O's loader is told which body stands for
 //! which by a table of what moved (macho.av); ELF's gives a name to the first library that defines it, and what moved comes
 //! first.
+//!
+//! A STANDING FILE IS ITS DIRECTORY'S: named by its print, it belongs to no image, and a program laid for the first time stands
+//! beside one that another of its directory laid around the same C and words, where all but a few of its units are in it. So
+//! a package's tests lay one between them. It goes with the last image that stands beside it.
 use @std.c.{CPackage, CWay}
 use @std.engine.drafts.{draft_of}
 use @std.engine.encoding.{Encoded}
@@ -35,7 +39,7 @@ use file.{alone}
 use flags.{LinkFlags}
 use linker.{Linker, clang, linked_by, linker, ran, said}
 use macho.{Replacement, is_macho, macho_symbols, replacing_object}
-use reason.{LaidReason}
+use reason.{ApartReason, LaidReason}
 use symbols.{ENTRY, MOVED_SYMBOL, ObjectSymbols, standing_symbol, unit_symbol}
 use units.{LinkUnit, LinkedProgram, MovedUnit}
 
@@ -64,6 +68,8 @@ export type LinkAsk = {
     libraries: List<string>,
     alone: List<string>,
     around: string,
+    /// Whether C it links calls fns of it by the names it gives them: a library binds such a name to its own.
+    hosted: bool = false,
 }
 
 impl LinkAsk {
@@ -75,10 +81,12 @@ impl LinkAsk {
 export enum LinkMade {
     /// One file.
     Whole
-    /// The standing file laid, and why.
-    Laid(reason: LaidReason)
+    /// The standing file laid, why, and why it stands beside no other image's.
+    Laid(reason: LaidReason, apart: ApartReason)
     /// These units beside the standing file.
     Beside(units: List<string>)
+    /// So many units of its own, beside the standing file another image of its directory laid.
+    Shared(own: int)
 }
 
 impl LinkMade {
@@ -86,9 +94,11 @@ impl LinkMade {
     fn told() -> string {
         match self {
             .Whole -> "one file",
-            .Laid(reason) -> "laid: ${reason.told()}",
+            .Laid(reason, .None) -> "laid: ${reason.told()}",
+            .Laid(reason, apart) -> "laid: ${reason.told()}; ${apart.told()}",
             .Beside([]) -> "nothing moved since it was laid",
             .Beside(units) -> "moved since it was laid: ${units.join(", ")}",
+            .Shared(own) -> "beside the library of another: ${own} of its units are its own",
         }
     }
 }
@@ -97,6 +107,13 @@ impl LinkMade {
 /// standing one is.
 @Encoded
 type ImageStanding = { around: EngineHash, linked: EngineHash, print: string, standing: int }
+
+/// The standing files images of one directory laid, the newest first.
+@Encoded
+type StandingLaid = { all: List<ImageStanding> }
+
+/// A standing file, and the units of an image that stand otherwise than in it.
+type NearStanding = { was: ImageStanding, rows: List<MovedUnit> }
 
 /// The units that stand beside a standing file.
 @Encoded
@@ -183,7 +200,18 @@ impl LinkedImage {
         if self.ask.kind != LinkKind.Development || !self.interposes() { return e.step("the program linked whole", () -> self.whole()) }
         match e.step("what moved linked beside the library", () -> self.beside()) {
             .Ok(made) -> .Ok(made),
-            .Err(reason) -> e.step("the library linked whole: ${reason.told()}", () -> self.laid(reason)),
+            .Err(reason) -> {
+                match e.step(
+                    "its own units linked beside the library of another",
+                    () -> self.shared(),
+                ) {
+                    .Ok(own) -> .Ok(LinkMade.Shared(own)),
+                    .Err(apart) -> e.step(
+                        "the library linked whole: ${reason.told()}; ${apart.told()}",
+                        () -> self.laid(reason, apart),
+                    ),
+                }
+            },
         }
     }
 
@@ -215,9 +243,11 @@ impl LinkedImage {
     // ── The standing file, and what moved ──
 
     /// The standing file laid, nothing beside it yet, and the image made to start it.
-    fn laid(reason: LaidReason) -> Result<LinkMade, string> {
-        self.begun(self.prepared()?)?
-        .Ok(LinkMade.Laid(reason))
+    fn laid(reason: LaidReason, apart: ApartReason) -> Result<LinkMade, string> {
+        let next = self.prepared()?
+        self.begun(next)?
+        self.offered(next)
+        .Ok(LinkMade.Laid(reason, apart))
     }
 
     /// The standing file laid while `was` stands, and begun only where nothing linked the image meanwhile.
@@ -246,13 +276,15 @@ impl LinkedImage {
             return .Ok(false)
         }
         self.begun(next)?
+        self.offered(next)
         .Ok(true)
     }
 
     /// The files of `next`, which nothing starts, gone: where another process laid the same print since, they are its own.
     fn given_up(next: ImageStanding) {
         if identity(file_of(self.path, next.print, STANDING)) != next.standing { return }
-        for kind in KINDS { cleared(file_of(self.path, next.print, kind)) }
+        cleared(file_of(self.path, next.print, MOVED))
+        self.given_back(next.print)
     }
 
     /// Which files the image of the print `print` is now.
@@ -270,6 +302,7 @@ impl LinkedImage {
         let print = hash("${self.around.spelled()}\n${linked.spelled()}".bytes()).spelled()
         let standing = file_of(self.path, print, STANDING)
         let units = self.units()?
+        let _ = alone(self.turn(), true, () -> self.claim(print))
         self
             .by_list(
                 self.objects()?,
@@ -300,8 +333,13 @@ impl LinkedImage {
         )
     }
 
-    /// The image made to start the files of `next`, every other print's gone.
+    /// The image made to start the files of `next`, nothing moved.
     fn begun(next: ImageStanding) -> Result<string, string> {
+        self.started_by(next, [])
+    }
+
+    /// The image made to start the files of `next`, `units` of which moved, every other print's gone.
+    fn started_by(next: ImageStanding, units: List<LinkUnit>) -> Result<string, string> {
         let moved = file_of(self.path, next.print, MOVED)
         let standing = file_of(self.path, next.print, STANDING)
         let path = match HostKind.here() {
@@ -320,10 +358,10 @@ impl LinkedImage {
                     ),
                 )?
             },
-            .Elf -> self.written(moved, [])?,
+            .Elf -> self.written(moved, units)?,
         }
         self.let_go(next.print)
-        self.left(next, [])
+        self.left(next, units)
         .Ok(path)
     }
 
@@ -349,10 +387,10 @@ impl LinkedImage {
         if was.around != self.around { fail LaidReason.Around }
         let linked? = was.program() else { fail LaidReason.Lost }
         let rows? = linked.moved(self.ask.program()) else { fail LaidReason.Lost }
+        if rows.length > BESIDE_MOST { fail LaidReason.Much(rows.length) }
         let units = rows.map(it.unit)
-        let standing = file_of(self.path, was.print, STANDING)
         let moved = file_of(self.path, was.print, MOVED)
-        let _ = self.moved_linked(rows, standing, moved) catch why -> { fail LaidReason.Unlinked(why) }
+        let _ = self.moved_linked(rows, file_of(self.path, was.print, STANDING), moved) catch why -> { fail LaidReason.Unlinked(why) }
         if HostKind.here() == HostKind.Elf { let _ = self.written(moved, units) catch why -> { fail LaidReason.Unlinked(why) } }
         self.left(was, units)
         .Ok(LinkMade.Beside(units.map(it.name)))
@@ -364,6 +402,72 @@ impl LinkedImage {
         if identity(file_of(self.path, was.print, STANDING)) != was.standing { fail LaidReason.Unknown }
         .Ok(was)
     }
+
+    /// This image made beside the standing file another of its directory laid, the one that holds most of its units: how many
+    /// are its own, or why it stands beside none.
+    fn shared() -> Result<int, ApartReason> {
+        if self.ask.hosted { fail ApartReason.Hosted }
+        let near? = self.laid_here().filter_map(self.near).sorted_by_key(it.rows.length).first() else { fail ApartReason.None }
+        let units? = self.ask.program().units() else { fail ApartReason.None }
+        let own = near.rows.length
+        if own > BESIDE_MOST || own * SHARED_PART > units.length { fail ApartReason.Far(own) }
+        let standing = file_of(self.path, near.was.print, STANDING)
+        if !self.held_by_standing(near.rows, standing) { fail ApartReason.Unlinked("they name what it never held") }
+        if !self.claimed(near.was) { fail ApartReason.None }
+        let _ = self.moved_linked(near.rows, standing, file_of(self.path, near.was.print, MOVED)) catch why -> { fail ApartReason.Unlinked(why) }
+        let _ = self.started_by(near.was, near.rows.map(it.unit)) catch why -> { fail ApartReason.Unlinked(why) }
+        .Ok(own)
+    }
+
+    /// `was` as this image would stand beside it; none where it is laid around otherwise, or stands no more.
+    fn near(was: ImageStanding) -> NearStanding? {
+        if was.around != self.around || !self.holds(was) { return null }
+        let rows? = was.program()?.moved(self.ask.program()) else { return null }
+        NearStanding { was: was, rows: rows }
+    }
+
+    /// The standing files images of this one's directory laid, as the store tells them.
+    fn laid_here() -> List<ImageStanding> {
+        let told? = in_force().named_blob(self.laid_key()) else { return [] }
+        StandingLaid.from_saved(told)?.all ?? []
+    }
+
+    fn laid_key() -> EngineHash { hash("standing files laid in ${dir_of(self.path)}".bytes()) }
+
+    /// `next` told to every image of this one's directory: two told at once keep one, and the other is laid again by whoever
+    /// wants it.
+    fn offered(next: ImageStanding) {
+        let others = self.laid_here().filter((was) -> was.print != next.print && self.holds(was))
+        let all = [next].concat(others).take(LAID_MOST)
+        in_force().store.name(
+            self.laid_key(),
+            in_force().store.kept(StandingLaid { all: all }.saved()),
+        )
+    }
+
+    /// Whether the standing file of `was` stands as it was laid.
+    fn holds(was: ImageStanding) -> bool { identity(file_of(self.path, was.print, STANDING)) == was.standing }
+
+    /// The standing file of `was` this image's too, so none lets it go: whether it still stands.
+    fn claimed(was: ImageStanding) -> bool {
+        alone(
+            self.turn(),
+            true,
+            () -> {
+                self.claim(was.print)
+                self.holds(was)
+            },
+        ) ?? false
+    }
+
+    /// The file of what moved beside the print `print` begun, where none stands: it is what says an image stands beside it.
+    fn claim(print: string) {
+        let moved = file_of(self.path, print, MOVED)
+        if !exists(moved) { let _ = write_bytes(moved, "".bytes()) catch { return } }
+    }
+
+    /// The file who takes or lets go of a standing file of this directory holds meanwhile.
+    fn turn() -> string { joined_path(dir_of(self.path), "standing${LINKING}") }
 
     /// The file at `to` linked of `rows`, each in place of the one `standing` holds.
     fn moved_linked(rows: List<MovedUnit>, standing: string, to: string) -> Result<string, string> {
@@ -452,13 +556,29 @@ impl LinkedImage {
         )
     }
 
-    /// The standing files of every print but `print`, and what moved beside them, gone.
+    /// Every file beside this image but what moved beside the print `print`, gone, and each standing file it alone stood by.
     fn let_go(print: string) {
         let dir = dir_of(self.path)
         for f in list_dir(dir) catch [] {
             let of? = print_of(file_name(self.path), f) else { continue }
-            if of != print { cleared(joined_path(dir, f)) }
+            if joined_path(dir, f) == file_of(self.path, print, MOVED) { continue }
+            cleared(joined_path(dir, f))
+            self.given_back(of)
         }
+    }
+
+    /// The standing file of the print `print` gone, where no image of its directory stands beside it.
+    fn given_back(print: string) {
+        let dir = dir_of(self.path)
+        let _ = alone(
+            self.turn(),
+            true,
+            () -> {
+                let beside = "-${print}${MOVED}${library()}"
+                if (list_dir(dir) catch []).any(it.ends_with(beside)) { return }
+                for kind in [STANDING, HOLLOW] { cleared(file_of(self.path, print, kind)) }
+            },
+        )
     }
 
     /// `standing` told of the image as it now stands and `units` of what moved, and read: the answer being made holds them,
@@ -518,8 +638,8 @@ impl LinkedImage {
 
 // ── Where each file stands ──
 
-/// What each file beside the image is named with, after the image's own name and its print: a pair of another print is
-/// other files, so no wrong two are ever loaded together.
+/// What each file beside the image is named with, after its print, what moved after the image's own name too: a pair of
+/// another print is other files, so no wrong two are ever loaded together.
 const STANDING: string = ".standing"
 
 const MOVED: string = ".moved"
@@ -539,7 +659,10 @@ const LAYING: string = ".laying"
 /// What a library's file ends in here.
 fn library() -> string { LinkFlags.library(HostKind.here()) }
 
-fn file_of(image: string, print: string, kind: string) -> string { "${image}-${print}${kind}${library()}" }
+fn file_of(image: string, print: string, kind: string) -> string {
+    let name = "${print}${kind}${library()}"
+    if kind == MOVED { "${image}-${name}" } else { joined_path(dir_of(image), name) }
+}
 
 /// The print the file `f` beside the image `image` is named with; none where it is no file of that image. A print holds no
 /// dash, so a file of an image whose name begins with this one's is not taken for it.
@@ -582,6 +705,16 @@ fn moved_over(draft: string, path: string) -> Result<string, string> { renamed(d
 
 /// How many units may stand beside a standing file before it is laid again.
 const MOVED_UNITS: int = 64
+
+/// How many units a link may lay beside a standing file: past them a new one costs less than what every later link reads.
+const BESIDE_MOST: int = 2048
+
+/// An image stands beside another's standing file where at most one in so many of its units is its own: else what it loads
+/// is mostly not its program.
+const SHARED_PART: int = 16
+
+/// How many standing files a directory tells its images of.
+const LAID_MOST: int = 8
 
 // ── The linker ──
 
