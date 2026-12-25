@@ -1,6 +1,6 @@
 //! A PUSH WHOSE CELL IS KNOWN, as the machine meets it (filled.av): the word stored where the cell lies, its mark where it
-//! has one, the box's new length where the push tells it. A box is made with its cells right behind it and their marks
-//! behind those (runtime/avra_box.h), every mark clear.
+//! has one, a list's new length where the push tells it. A list is made with its cells right behind it and their marks
+//! behind those (runtime/avra_box.h), every mark clear; a record is its cells, then their marks, each its filler's to write.
 use @std.ir.{Reg}
 use filled.{Fill}
 
@@ -17,7 +17,6 @@ impl Emit {
     mut fn filled_row(callee: string, args: List<Reg>) -> bool {
         let fill? = self.fills.get(self.at) else { return false }
         let row = self.rt.get(callee)!
-        let box = self.vals[args[0].index]
         let seats = self.rt_args(callee, args)
         match row.host {
             .CtxFramePushed -> {
@@ -35,7 +34,7 @@ impl Emit {
                     ),
                 )
                 self.cell_filled(
-                    box,
+                    args[0],
                     fill,
                     frame,
                     avra_llvm_build_or(self.b, there, self.word(MARK_FRAME), "mark"),
@@ -53,7 +52,7 @@ impl Emit {
                 )
                 let counts = !(row.takes is .Never)
                 self.cell_filled(
-                    box,
+                    args[0],
                     fill,
                     held,
                     if counts { avra_llvm_build_or(self.b, there, absent, "mark") } else { absent },
@@ -62,18 +61,18 @@ impl Emit {
             },
             rest -> match row.takes {
                 .Never -> self.cell_filled(
-                    box,
+                    args[0],
                     fill,
                     seats[1],
                     if row.keeps.any(it) { self.word(MARK_OWNED) } else { null },
                 ),
                 .Always(_) or .Present(_, _) -> {
-                    self.cell_filled(box, fill, seats[1], self.word(MARK_OWNED))
+                    self.cell_filled(args[0], fill, seats[1], self.word(MARK_OWNED))
                     let _ = self.call("avra_rc_retain", [seats[1]])
                 },
                 .Counted(_, tag, counted) -> {
                     self.cell_filled(
-                        box,
+                        args[0],
                         fill,
                         seats[1],
                         self.counted_bit(seats[tag], seats[counted]),
@@ -88,26 +87,28 @@ impl Emit {
         true
     }
 
-    /// `held` in the cell `fill` names of `box`, its mark `mark` where it wears one, and the length where it is told.
-    fn cell_filled(box: ptr, fill: Fill, held: ptr, mark: ptr?) {
+    /// `held` in the cell `fill` names of the box `r`, its mark `mark` where it wears one, and a list's length where it is told.
+    fn cell_filled(r: Reg, fill: Fill, held: ptr, mark: ptr?) {
+        let box = self.vals[r.index]
+        let record = record_box(self.layouts[r.index])
         let word = avra_llvm_int64_type(self.lc)
         let p = avra_llvm_pointer_type(self.lc)
         let octet = avra_llvm_int8_type(self.lc)
-        let cells = self.stepped_to(self.struct_of([word, word, p, p, p]), box, [self.word(1)])
+        let cells = if record { box } else { self.stepped_to(self.struct_of([word, word, p, p, p]), box, [self.word(1)]) }
         let _ = avra_llvm_build_store(
             self.b,
             self.word_of(held),
             self.stepped_to(word, cells, [self.word(fill.cell)]),
         )
-        if mark != null && fill.marks {
+        if record || mark != null && fill.marks {
             let marks = self.stepped_to(word, cells, [self.word(fill.room)])
             let _ = avra_llvm_build_store(
                 self.b,
-                avra_llvm_build_trunc(self.b, mark!, octet, "mark"),
+                avra_llvm_build_trunc(self.b, mark ?? self.word(MARK_WORD), octet, "mark"),
                 self.stepped_to(octet, marks, [self.word(fill.cell)]),
             )
         }
-        if fill.told {
+        if fill.told && !record {
             let _ = avra_llvm_build_store(
                 self.b,
                 self.word(fill.cell + 1),

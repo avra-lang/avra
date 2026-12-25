@@ -87,6 +87,8 @@ extern const char avra_rt_held_avra_rc_release4 __asm__(AVRA_RT_LABEL(avra_rc_re
 extern const char avra_rt_held_avra_rc_retain __asm__(AVRA_RT_LABEL(avra_rc_retain));
 extern const char avra_rt_held_avra_array_new __asm__(AVRA_RT_LABEL(avra_array_new));
 extern const char avra_rt_held_avra_array_sized __asm__(AVRA_RT_LABEL(avra_array_sized));
+extern const char avra_rt_held_avra_cells_made __asm__(AVRA_RT_LABEL(avra_cells_made));
+extern const char avra_rt_held_avra_box_written __asm__(AVRA_RT_LABEL(avra_box_written));
 extern const char avra_rt_held_avra_array_sized_words __asm__(AVRA_RT_LABEL(avra_array_sized_words));
 extern const char avra_rt_held_avra_array_reserved __asm__(AVRA_RT_LABEL(avra_array_reserved));
 extern const char avra_rt_held_avra_array_reserved_words __asm__(AVRA_RT_LABEL(avra_array_reserved_words));
@@ -576,6 +578,8 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_rc_retain,
     &avra_rt_held_avra_array_new,
     &avra_rt_held_avra_array_sized,
+    &avra_rt_held_avra_cells_made,
+    &avra_rt_held_avra_box_written,
     &avra_rt_held_avra_array_sized_words,
     &avra_rt_held_avra_array_reserved,
     &avra_rt_held_avra_array_reserved_words,
@@ -1091,6 +1095,10 @@ _Static_assert(__builtin_classify_type(avra_array_new()) == AVRA_RT_POINTER,
     "avra_array_new: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_array_sized(AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_array_sized: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_cells_made(AVRA_RT_I64)) == AVRA_RT_POINTER,
+    "avra_cells_made: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_box_written(AVRA_RT_PTR)), void),
+    "avra_box_written: its row answers void, so its C body answers void");
 _Static_assert(__builtin_classify_type(avra_array_sized_words(AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_array_sized_words: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_array_reserved(AVRA_RT_I64)) == AVRA_RT_POINTER,

@@ -272,6 +272,8 @@ static const char* g_acc_name[ACC_KINDS] = {
     [ACC_MAP]    = "map boxes",  [ACC_INDEX] = "map indexes",
 };
 static int64_t g_acc_live[ACC_KINDS];
+// How often each kind was given bytes: for a record's, the boxes made.
+static int64_t g_acc_made[ACC_KINDS];
 // THE ENDING HOOK: a box's end run at its last release. The first box that ends sets it, so a program that
 // makes none carries no code of it, and every path that frees calls one tail call. It is the program's, never
 // this file's alone: a hook the compiler could see whole would be called inline, its code carried and its
@@ -683,10 +685,6 @@ static void* g_sample_next = NULL;
 static int64_t g_sample_nth = 100;
 static void rc_history(void* p);
 
-// A FRAMED BOX's `site`: its storage is its maker's frame (`avra_array_framed`), so its death frees none. Never an
-// address, so no ledger files it.
-#define FRAMED_SITE ((void*)1)
-
 static void acc_site(void* site, int64_t bytes, int64_t count) {
     if (site == NULL || site == FRAMED_SITE) return;
     Site* s = site_of(site);
@@ -811,8 +809,8 @@ static void acc_report(void) {
     mem_held_said();
 #endif
     for (int k = 0; k < ACC_KINDS; k++) {
-        avra_say("mem:   %-13s peak %6lld MB, now %6lld MB\n", g_acc_name[k],
-                (long long)(g_acc_peak[k] >> 20), (long long)(g_acc_live[k] >> 20));
+        avra_say("mem:   %-13s peak %6lld MB, now %6lld MB, %lld made\n", g_acc_name[k],
+                (long long)(g_acc_peak[k] >> 20), (long long)(g_acc_live[k] >> 20), (long long)g_acc_made[k]);
     }
     intptr_t slide = image_slide();
 #ifdef AVRA_CENSUS
@@ -1525,6 +1523,7 @@ static void acc_note(int k, int64_t bytes, const void* owner) {
     CENSUS(if (quiet_bytes(owner)) return);
     (void)owner;
     g_acc_live[k] += bytes;
+    g_acc_made[k] += bytes > 0;
     g_acc_total_live += bytes;
     if (g_acc_live[k] > g_acc_peak[k]) g_acc_peak[k] = g_acc_live[k];
     if (g_acc_total_live > g_acc_total_peak) g_acc_total_peak = g_acc_total_live;
@@ -1555,23 +1554,18 @@ static inline void acc_box(int32_t kind, int64_t bytes, const void* owner) {
     if (__builtin_expect(accounting(), 0)) acc_note(acc_kind_of(kind), bytes, owner);
 }
 
-// EVERY KIND NAMED, so a new one is visible here rather than filed
-// under whatever the chain ended in. C cannot demand exhaustiveness,
-// so the arms are the record: an immortal string is still a STRING,
-// and only a genuine record falls through.
-static int acc_kind_of(int32_t kind) {
-    switch (kind) {
-        case KIND_ARRAY:  return ACC_LIST;
-        case KIND_MAP:    return ACC_MAP;
-        case KIND_STR:    return ACC_STR;
-        case KIND_BYTES:  return ACC_BYTES;
-        case KIND_ENDS:   return ACC_LIST;
-        case KIND_STATIC: return ACC_STR;
-        case KIND_PLAIN:  return ACC_RECORD;
-        case KIND_DEAD:   return ACC_RECORD;
-        default:          return ACC_RECORD;
-    }
-}
+// EVERY KIND NAMED ONCE, for every account of memory: what it is filed under, and the octets its box holds past its
+// header's length, which says a text's and not its box's. A new kind is a row here; an immortal string is still a STRING.
+static const struct { int8_t kind, files, past; } KINDS[] = {
+    { KIND_DEAD, ACC_RECORD, 0 }, { KIND_STATIC, ACC_STR, 1 }, { KIND_PLAIN, ACC_RECORD, 0 },
+    { KIND_ARRAY, ACC_LIST, 0 }, { KIND_MAP, ACC_MAP, 0 }, { KIND_STR, ACC_STR, 1 },
+    { KIND_BYTES, ACC_BYTES, 1 }, { KIND_ENDS, ACC_RECORD, 0 }, { KIND_CELLS, ACC_RECORD, 0 },
+};
+_Static_assert(KIND_DEAD == -2 && sizeof KINDS / sizeof *KINDS == KIND_CELLS + 3, "a row for each kind, in their order");
+
+// The row of a kind, an immortal one's its shape's.
+static inline int kind_row(int32_t kind) { return (kind < KIND_DEAD ? KIND_SHAPE(kind) : kind) - KIND_DEAD; }
+static int acc_kind_of(int32_t kind) { return KINDS[kind_row(kind)].files; }
 
 static size_t class_of(size_t bytes) {
     size_t cls = (bytes + CLASS_BYTES - 1) / CLASS_BYTES;
@@ -1683,7 +1677,7 @@ static void report_pairs(const char* label, Pair* table, int64_t size, intptr_t 
 static void death_noted(Header* h, int64_t block) {
     if (!g_deaths_on) return;
     int k = avra_kind(h);
-    int kind = k >= 0 && k <= 4 ? k : 5;
+    int kind = k == KIND_CELLS ? KIND_PLAIN : k >= 0 && k <= 4 ? k : 5;
     int row = size_row(block);
     g_death_n[kind][row]++;
     g_death_b[kind][row] += block;
@@ -1814,20 +1808,9 @@ static size_t str_len(const char* s) {
 // box then reads "not mine" instead of a count that is no longer
 // anyone's.
 // The ALLOCATION size of a box, which is what its size class is filed
-// under. EVERY kind `sized_box` makes allocates n+1 and stores n, so
-// every one of them is listed here — a new sized kind belongs in both
-// places or in neither. C cannot demand that, so the arms are the
-// record. KIND_STATIC was missing and under-reported by one: harmless
-// only because a static box is immortal and `box_free` never sees
-// one, which is safety by immortality rather than by arithmetic.
-static size_t box_bytes(Header* h) {
-    switch (avra_kind(h)) {
-        case KIND_STR:
-        case KIND_BYTES:
-        case KIND_STATIC: return (size_t)h->len + 1;
-        default:          return (size_t)h->len;
-    }
-}
+// under. EVERY kind `sized_box` makes allocates n+1 and stores n, which `KINDS` says of each: a new sized kind
+// belongs in both places or in neither.
+static size_t box_bytes(Header* h) { return (size_t)h->len + (size_t)KINDS[kind_row(avra_kind(h))].past; }
 
 static void box_free(void* p) {
     Header* h = (Header*)p - 1;
@@ -1902,8 +1885,9 @@ static void rc_history(void* p) {
 }
 
 static void array_reclaim(void* p);
-static void array_poison(void* p);
+static void array_poison(const AvraArray* a);
 static void map_reclaim(void* p);
+static void cells_reclaim(void* p);
 static void guard_kept(void* p, Header* h);
 static inline int64_t index_bytes(AvraMap* m);
 static void* box_clone(void* p);
@@ -1992,11 +1976,13 @@ void avra_release_guarded(void* p, Header* h) {
     if (h->rc > 0) return;
     int32_t kind = avra_kind(h);
     if (kind == KIND_ENDS) { avra_box_hook_ended(p); return; } // LICENSED calls.no_unwind: the hook is the runtime's own C
+    int listed = kind == KIND_ARRAY || kind == KIND_CELLS;
+    const AvraArray seen = listed ? avra_cells_of(p) : (AvraArray){ 0 };
     guard_kept(p, h);
-    if (kind == KIND_ARRAY) {
+    if (listed) {
         int pushed = g_chain_len < 64;
         if (pushed) { g_chain[g_chain_len] = p; g_chain_len++; }
-        array_poison(p);
+        array_poison(&seen);
         if (pushed) g_chain_len--;
     } else if (kind == KIND_MAP) {
         avra_rc_release(((AvraMap*)p)->keys);
@@ -2010,6 +1996,8 @@ void avra_release_dead(void* p, int32_t kind) {
     CENSUS(if (loud) cascade_opened(__builtin_return_address(0)));
     if (kind == KIND_ARRAY) {
         array_reclaim(p);
+    } else if (kind == KIND_CELLS) {
+        cells_reclaim(p);
     } else if (kind == KIND_MAP) {
         map_reclaim(p);
     } else if (kind == KIND_ENDS) {
@@ -2255,14 +2243,14 @@ static int64_t guard_called(GuardCode code, void* on) {
 
 int64_t avra_guard_run(void* body) { return guard_called((GuardCode)(uintptr_t)((AvraArray*)body)->data[0], body); }
 
-// A box's end: its unit run over it, a list from here on, then the box let go. A trap the unit raises stops
+// A box's end: its unit run over it, a box of cells from here on, then the box let go. A trap the unit raises stops
 // nothing under way: the innermost run this task opened owes it once done, and with none the process dies.
 static void box_ended(void* p) {
     Header* h = hdr(p);
-    avra_set_kind(h, KIND_ARRAY);
+    avra_set_kind(h, KIND_CELLS);
     h->rc = 1;
-    AvraArray* a = (AvraArray*)p;
-    GuardCode code = (GuardCode)(uintptr_t)a->data[a->len - 1];
+    AvraArray a = avra_cells_of(p);
+    GuardCode code = (GuardCode)(uintptr_t)a.data[a.len - 1];
     if (avra_guard_chain == NULL) {
         (void)code(p); // LICENSED calls.no_unwind: a trap with no run open ends the process
     } else if (guard_called(code, p)) {
@@ -2805,8 +2793,7 @@ void avra_array_fit(void* p) {
 // The guard's reclaim: children released as usual, the box kept and
 // its cells poisoned, so a stale reader trips instead of finding a
 // plausible value.
-static void array_poison(void* p) {
-    AvraArray* a = (AvraArray*)p;
+static void array_poison(const AvraArray* a) {
     for (int64_t i = 0; i < a->len; i++) {
         if (avra_mark_at(a, i) & MARK_OWNED) avra_rc_release((void*)(uintptr_t)a->data[i]);
     }
@@ -2819,7 +2806,7 @@ static void array_poison(void* p) {
 // line read what an unguarded run holds. Asked before the mark, while
 // the header still says what the box is.
 static void guard_kept(void* p, Header* h) {
-    if (avra_kind(h) == KIND_ARRAY && ((AvraArray*)p)->site == FRAMED_SITE) {
+    if ((avra_kind(h) == KIND_ARRAY || avra_kind(h) == KIND_CELLS) && avra_cells_of(p).site == FRAMED_SITE) {
         avra_set_kind(h, KIND_DEAD);
         h->rc = 0;
         return;
@@ -2838,7 +2825,7 @@ static void guard_kept(void* p, Header* h) {
 
 static int64_t guard_len(void* p) {
     Header* h = hdr(p);
-    return h == NULL ? -1 : ((AvraArray*)p)->len;
+    return h == NULL ? -1 : (int64_t)h->len;
 }
 
 // The first cell at or after `i`, before `len`, whose mark is owned; `len` where none is. THE MARKS
@@ -2868,7 +2855,7 @@ __attribute__((noinline, cold))
 static void array_box_counted_freed(AvraArray* a) {
     Header* h = (Header*)a - 1;
     int64_t bytes = (int64_t)(sizeof(Header) + h->len);
-    acc_box(KIND_ARRAY, -bytes, a);
+    acc_box(avra_kind(h), -bytes, a);
     CENSUS(if (!quiet_died(h) && g_census_quiet_depth == 0) death_noted(h, bytes));
     h->tag = 0;
 #if AVRA_SLABS
@@ -2938,6 +2925,22 @@ static void array_cells_released(AvraArray* a, int64_t i) {
     int64_t len = a->len;
     for (; i < len; i = next_owned(marks, i + 1, len)) avra_rc_release((void*)(uintptr_t)data[i]);
     array_storage_freed(a);
+}
+
+// A dying box of cells: each owned one released from the first, at `i`, then its storage freed, its frame's own left where
+// it lies. Out of line, as a list's.
+__attribute__((noinline))
+static void cells_released(void* p, const uint8_t* marks, int64_t i, int64_t len) {
+    for (; i < len; i = next_owned(marks, i + 1, len)) avra_rc_release((void*)(uintptr_t)((const int64_t*)p)[i]);
+    if (avra_cells_seen(p).site == FRAMED_SITE) { ((Header*)p - 1)->tag = 0; return; }
+    array_box_freed(p);
+}
+
+static inline void cells_reclaim(void* p) {
+    const AvraArray a = avra_cells_seen(p);
+    int64_t first = next_owned(a.marks, 0, a.len);
+    if (first < a.len || a.site != NULL) cells_released(p, a.marks, first, a.len);
+    else array_box_freed(p);
 }
 
 // Releases every owned slot, then the array itself.
@@ -3226,14 +3229,9 @@ void* avra_once_get(void* key) {
 static int64_t own_bytes(Header* h) {
     int32_t k = avra_kind(h);
     if (k == KIND_STATIC || k == KIND_DEAD) return 0;
-    switch (KIND_SHAPE(k)) {
-        case KIND_ARRAY:
-        case KIND_ENDS: return array_bytes((AvraArray*)(h + 1));
-        case KIND_MAP: return (int64_t)(sizeof(Header) + sizeof(AvraMap)) + index_bytes((AvraMap*)(h + 1));
-        case KIND_STR:
-        case KIND_BYTES: return (int64_t)(sizeof(Header) + h->len + 1);
-        default: return (int64_t)(sizeof(Header) + h->len);
-    }
+    if (KIND_SHAPE(k) == KIND_ARRAY) return array_bytes((AvraArray*)(h + 1));
+    if (KIND_SHAPE(k) == KIND_MAP) return (int64_t)(sizeof(Header) + sizeof(AvraMap)) + index_bytes((AvraMap*)(h + 1));
+    return (int64_t)(sizeof(Header) + box_bytes(h));
 }
 
 // The boxes a walk has reached, so each is credited once.
@@ -3275,8 +3273,9 @@ static void pending_push(Pending* q, uintptr_t p) {
 static void holdings_queued(Pending* q, uintptr_t p, Header* h) {
     switch (KIND_SHAPE(avra_kind(h))) {
         case KIND_ARRAY:
+        case KIND_CELLS:
         case KIND_ENDS: {
-            AvraArray* a = (AvraArray*)p;
+            AvraArray seen = avra_cells_of((void*)p), *a = &seen;
             if (avra_packed(a)) break;
             for (int64_t i = 0; i < a->len; i++) {
                 if (a->marks[i] & MARK_OWNED) pending_push(q, (uintptr_t)a->data[i]);
@@ -3574,6 +3573,17 @@ static inline void* array_copied(const AvraArray* a, int64_t spare, void* ra) {
     return c;
 }
 
+// A box of `n` cells, its maker's to write each with its mark. The account of memory files it by its kind alone.
+void* avra_cells_made(int64_t n) { return box_alloc((size_t)n * 9, KIND_CELLS); }
+
+// A copy of the box of cells `p`: each cell read once, and an owned one counted once more.
+static void* cells_clone(const void* p) {
+    const AvraArray a = avra_cells_of(p);
+    void* c = memcpy(avra_cells_made(a.len), p, (size_t)a.len * 9);
+    for (int64_t i = next_owned(a.marks, 0, a.len); i < a.len; i = next_owned(a.marks, i + 1, a.len)) avra_retained((void*)(uintptr_t)a.data[i]);
+    return c;
+}
+
 // The only write that changes an empty list is a push, so an empty one is laid out with a first push's cells: the open
 // and the push are one allocation.
 static void* array_clone(AvraArray* a) { return array_copied(a, a->len > 0 ? 0 : ARRAY_FIRST, AVRA_CALLER()); }
@@ -3584,7 +3594,7 @@ static void* array_clone(AvraArray* a) { return array_copied(a, a->len > 0 ? 0 :
 // only reference to something that never dies, so a write through it
 // must COPY. Without this an immortal box reads as UNIQUE and the
 // write lands in the process-wide original.
-static int is_shared(void* p) {
+static inline int is_shared(void* p) {
     Header* h = hdr(p);
     if (h == NULL) return 0;
     if (IS_IMMORTAL(avra_kind(h))) return 1;
@@ -3619,7 +3629,7 @@ static void alias_log_clone(void* site, void* box) {
     Header* h = hdr(box);
     int64_t n = -1;
     if (h) {
-        n = (KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? ((AvraMap*)box)->keys->len : ((AvraArray*)box)->len;
+        n = (KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? ((AvraMap*)box)->keys->len : avra_cells_of(box).len;
     }
     // UNSLID: `atos -o <binary> <addr>` reads a file offset, not a
     // live ASLR address — subtract the image's own slide so the
@@ -3790,13 +3800,16 @@ static void avra_wrote_static(void) {
     avra_trap(WORDS("defect: a write landed in the binary's own data — a box never opened for writing")); // LICENSED traps.defect: a writer skipped the open of a static box
 }
 
+// A box with a flag set about to be written: the binary's own data refused, an observed one logged.
+__attribute__((noinline, cold))
+void avra_box_written(void* box) { box_is_static((Header*)box - 1) ? avra_wrote_static() : avra_box_touch(box); }
+
 // A slot write into a box with a flag set: the binary's own data
 // refused, a box a site observed stamped and logged on its turn's first
 // write, then the write as the leaf writes it.
 __attribute__((noinline, cold))
 void avra_slot_put_flagged(void* arr, int64_t i, int64_t v) {
-    if (box_is_static((Header*)arr - 1)) avra_wrote_static();
-    avra_box_touch(arr);
+    avra_box_written(arr);
     AvraArray* a = (AvraArray*)arr;
     int64_t old = a->data[i];
     uint8_t mark = avra_mark_at(a, i);
@@ -4573,11 +4586,11 @@ int64_t avra_text_key_hash(const char* s);
 int64_t avra_bytes_key_hash(const char* b);
 int64_t avra_bytes_eq(const char* a, const char* b);
 
-// What a key's box is read as: its octets, or a list of cells. Text and octets are one leaf — a text read out of
+// What a key's box is read as: its octets, or by its own kind. Text and octets are one leaf — a text read out of
 // octets keeps the octets' box, so its kind says how it was made and never what it is.
 static int32_t shape_leaf(const void* p) {
     int32_t k = avra_kind((const Header*)p - 1);
-    return k == KIND_STATIC || KIND_SHAPE(k) == KIND_STR || KIND_SHAPE(k) == KIND_BYTES ? KIND_BYTES : KIND_ARRAY;
+    return k == KIND_STATIC || KIND_SHAPE(k) == KIND_STR || KIND_SHAPE(k) == KIND_BYTES ? KIND_BYTES : KIND_SHAPE(k);
 }
 
 // A KEY READ BY ITS SHAPE: every box says its kind and every cell whether it holds a box, so one walk
@@ -4588,7 +4601,7 @@ static uint64_t shape_hash(int64_t k, uint64_t s0, uint64_t s1) {
     if (!k) return wide_mix(s0, s1);
     int32_t kind = shape_leaf((const void*)(uintptr_t)k);
     if (kind == KIND_BYTES) return wide_mix((uint64_t)avra_bytes_key_hash((const char*)(uintptr_t)k) ^ s0, s1);
-    const AvraArray* a = (const AvraArray*)(uintptr_t)k;
+    const AvraArray seen = avra_cells_of((const void*)(uintptr_t)k), *a = &seen;
     uint64_t fold = wide_mix((uint64_t)a->len ^ s0, s1);
     for (int64_t i = 0; i < a->len; i++) fold = wide_mix(fold ^ cell_part(avra_mark_at(a, i), a->data[i], s0, s1), s1);
     return fold;
@@ -4605,8 +4618,8 @@ static int64_t shape_same(int64_t x, int64_t y) {
     if (kx != ky) return 0;
     if (kx == KIND_BYTES) return avra_bytes_eq((const char*)(uintptr_t)x, (const char*)(uintptr_t)y) != 0;
     if (KIND_SHAPE(avra_kind((const Header*)(uintptr_t)x - 1)) == KIND_MAP) return map_same((AvraMap*)(uintptr_t)x, (AvraMap*)(uintptr_t)y);
-    const AvraArray* a = (const AvraArray*)(uintptr_t)x;
-    const AvraArray* b = (const AvraArray*)(uintptr_t)y;
+    const AvraArray one = avra_cells_of((const void*)(uintptr_t)x), other = avra_cells_of((const void*)(uintptr_t)y);
+    const AvraArray *a = &one, *b = &other;
     if (a->len != b->len) return 0;
     for (int64_t i = 0; i < a->len; i++)
         if (!cell_alike(avra_mark_at(a, i), a->data[i], avra_mark_at(b, i), b->data[i])) return 0;
@@ -5622,7 +5635,7 @@ static void* map_clone(AvraMap* m) {
 // Whether a box is the binary's own empty literal: laid out static, holding nothing.
 __attribute__((unused)) static int empty_literal(void* p, const Header* h) {
     if (h == NULL || !box_is_static(h)) return 0;
-    if (KIND_SHAPE(avra_kind(h)) != KIND_MAP) return ((AvraArray*)p)->len == 0;
+    if (KIND_SHAPE(avra_kind(h)) != KIND_MAP) return avra_cells_of(p).len == 0;
     AvraArray* keys = ((AvraMap*)p)->keys;
     return keys == NULL || keys->len == 0;
 }
@@ -5635,7 +5648,8 @@ static void* box_clone(void* p) {
     CENSUS(void* site = g_clone_site ? g_clone_site : AVRA_CALLER());
     COUNTED(p, if (empty_literal(p, h)) note_empty_open(site); else note_copy(site));
     CENSUS(int held = quiet_inherited(p));
-    void* out = (h && KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? map_clone((AvraMap*)p) : array_clone((AvraArray*)p);
+    int32_t shape = h ? KIND_SHAPE(avra_kind(h)) : KIND_ARRAY;
+    void* out = shape == KIND_MAP ? map_clone((AvraMap*)p) : shape == KIND_CELLS ? cells_clone(p) : array_clone((AvraArray*)p);
     CENSUS(quiet_restored(held));
     return out;
 }

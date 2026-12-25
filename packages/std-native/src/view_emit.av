@@ -1,8 +1,11 @@
-//! A LIST SEEN FROM ANOTHER'S CELLS, as the machine lays it: `Ins.FrameView` fills a list's box in the fn's own frame —
-//! its header an uncounted list's, its cells and their marks another list's from the first it sees on. It allocates and
-//! counts nothing, and a writer copies it, as it copies any uncounted box (runtime/avra_box.h).
+//! A LIST'S BOX IN A FN'S OWN FRAME, as the machine lays it, which allocates nothing (runtime/avra_box.h). `Ins.FrameBox`
+//! makes one of its own cells, for a payload, a closure or a `dyn` value: counted, filled and let go as any sized box is,
+//! but for its storage. A LIST SEEN FROM ANOTHER'S CELLS is the other: `Ins.FrameView` fills a list's box in the fn's own frame —
+//! its header an uncounted list's, its cells and their marks another list's from the first it sees on. It counts nothing, and
+//! a writer copies it, as it copies any uncounted box.
 use @std.ir.{Reg}
 
+extern fn LLVMBuildMemSet(b: ptr, at: ptr, octet: ptr, many: ptr, align: u32) -> ptr
 extern fn LLVMBuildSelect(b: ptr, test: ptr, held: ptr, other: ptr, name: string) -> ptr
 
 /// A box's header by the place of its first and last parts, its tag (`AVRA_TAG`), and the octets of an `AvraArray`.
@@ -11,7 +14,8 @@ const HEADER_LENGTH: int = 3
 const BOX_TAG: int = 1096176193
 const LIST_OCTETS: int = 40
 
-/// `KIND_IMMORTAL(KIND_ARRAY)`: a list never counted, never let go.
+/// A counted list's kind, and `KIND_IMMORTAL(KIND_ARRAY)`: a list never counted, never let go.
+const COUNTED_LIST: int = 1
 const UNCOUNTED_LIST: int = -5
 
 /// A list by the place of its room and of what made it, and the `site` that says its storage is a frame's (`FRAMED_SITE`).
@@ -35,15 +39,12 @@ impl Emit {
         let many = self.greater(avra_llvm_build_sub(self.b, to, from, "many"), self.word(0))
         let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
         let marks = self.loaded_ptr(self.list_part(from_box, LIST_MARKS))
-        let mem = avra_llvm_frame_storage(self.b, self.m, 0)
-        let box = self.stepped_to(avra_llvm_int8_type(self.lc), mem, [self.word(16)])
-        self.filled(self.header_part(box, HEADER_TAG), self.narrow(BOX_TAG))
-        self.filled(
-            self.header_part(box, HEADER_KIND),
-            avra_llvm_const_int(avra_llvm_int32_type(self.lc), UNCOUNTED_LIST, 1),
+        let box = self.list_in_frame(
+            avra_llvm_frame_storage(self.b, self.m, 0),
+            UNCOUNTED_LIST,
+            0,
+            LIST_OCTETS,
         )
-        self.filled(self.header_part(box, HEADER_COUNT), self.narrow(0))
-        self.filled(self.header_part(box, HEADER_LENGTH), self.narrow(LIST_OCTETS))
         self.filled(self.list_part(box, LIST_ROOM), many)
         self.filled(self.list_part(box, LIST_LENGTH), many)
         self.filled(
@@ -60,6 +61,40 @@ impl Emit {
                 "marks",
             ),
         )
+        self.define(box)
+    }
+
+    /// A box of `room` cells laid in `mem`, none filled and none marked, counted once.
+    mut fn list_framed(mem: ptr, room: int) -> ptr {
+        let i64t = avra_llvm_int64_type(self.lc)
+        let box = self.list_in_frame(mem, COUNTED_LIST, 1, LIST_OCTETS + room * 9)
+        let p = avra_llvm_pointer_type(self.lc)
+        let cells = self.stepped_to(self.struct_of([i64t, i64t, p, p, p]), box, [self.word(1)])
+        let marks = self.stepped_to(i64t, cells, [self.word(room)])
+        self.filled(self.list_part(box, LIST_ROOM), self.word(room))
+        self.filled(self.list_part(box, LIST_LENGTH), self.word(0))
+        self.filled(self.list_part(box, LIST_CELLS), cells)
+        self.filled(self.list_part(box, LIST_MARKS), marks)
+        let _ = LLVMBuildMemSet(
+            self.b,
+            marks,
+            avra_llvm_const_int(avra_llvm_int8_type(self.lc), 0, 0),
+            self.word(room),
+            1,
+        )
+        box
+    }
+
+    /// The header of a list's box of `octets` laid in `mem`, and its `site`, which says its storage is a frame's.
+    mut fn list_in_frame(mem: ptr, kind: int, count: int, octets: int) -> ptr {
+        let box = self.octet_at(mem, self.word(16))
+        self.filled(self.header_part(box, HEADER_TAG), self.narrow(BOX_TAG))
+        self.filled(
+            self.header_part(box, HEADER_KIND),
+            avra_llvm_const_int(avra_llvm_int32_type(self.lc), kind, 1),
+        )
+        self.filled(self.header_part(box, HEADER_COUNT), self.narrow(count))
+        self.filled(self.header_part(box, HEADER_LENGTH), self.narrow(octets))
         self.filled(
             self.list_part(box, LIST_SITE),
             avra_llvm_build_int_to_ptr(
@@ -69,7 +104,7 @@ impl Emit {
                 "framed",
             ),
         )
-        self.define(box)
+        box
     }
 
     /// The first word of element `i` of a list `whole` words long, each `cells` words: the list's start or its end where
