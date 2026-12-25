@@ -1,0 +1,172 @@
+//! AN ITEM READ MEMBER BY MEMBER: an item that brackets a run of lines, each a declaration of its own, is parsed a member
+//! at a time, each kept and asked again apart from every other, and its tree is its members' trees joined: entry for entry
+//! the tree the whole reads as.
+use green.{SyntaxTree, cell}
+use layout.{SyntaxLaid}
+use numbers.{SyntaxKind, is_rule, is_significant, is_token}
+use parser.{SyntaxParser}
+use sparse.{SyntaxSparse}
+use words.{SyntaxWord}
+
+/// A member read alone in its item's bracket: the tree, the entry of the bracketed run there, and the member's own.
+export type SyntaxMemberRead = { tree: SyntaxTree, run: int, at: int }
+
+/// The tokens a member stands on in its item, the first and the last, and the first of the trivia it is led by.
+type SyntaxMemberPlace = { led: int, first: int, last: int }
+
+impl SyntaxParser {
+    /// `text`, an item whose last bracket ends it, read by the members of that bracket's run: each by `read`, handed the
+    /// item up to the bracket, that one among it, and the member. None where the run holds fewer than two, or where a member
+    /// does not read alone as it lies in the item: it is read whole then.
+    fn read_by_members(
+        text: string,
+        words: List<string>,
+        read: fn(string, string) -> SyntaxMemberRead?,
+    ) -> SyntaxTree? {
+        let laid = self.laid_out(text, self.lexicon.lexed(text, words))
+        let at = self.members(laid)
+        if at.length < 2 { return null }
+        let ends = laid.lexed.ends
+        let header = text.substring(0, ends[laid.opened])
+        mut members: List<SyntaxMemberRead> = []
+        for m in at {
+            let member? = read(header, text.substring(start_of(ends, m.first), ends[m.last])) else { return null }
+            if !member.lies_as(laid, m) { return null }
+            members.push(member)
+        }
+        members_joined(text, laid, laid.significant[self.closes(laid)!], at, members)
+    }
+
+    /// Where the members of the last run an item laid out as `laid` brackets stand: the lines between two that end by the
+    /// bracket's own closer, so an annotation on a line of its own stands with what it marks. None where the run does not
+    /// end the item.
+    fn members(laid: SyntaxLaid) -> List<SyntaxMemberPlace> {
+        let closes? = self.closes(laid) else { return [] }
+        if laid.opened < 0 || laid.opened >= laid.significant[closes] { return [] }
+        let closer = laid.kinds[closes]
+        mut out: List<SyntaxMemberPlace> = []
+        mut first = -1
+        mut last = 0
+        mut lines = 0
+        for i, x in laid.significant.take(closes) {
+            if lines < laid.lines.length && laid.lines[lines] == x {
+                lines = lines + 1
+                if first >= 0 && laid.kinds[last] == closer {
+                    out.push(laid.member(first, last))
+                    first = -1
+                }
+            } else if x > laid.opened {
+                if first < 0 { first = i }
+                last = i
+            }
+        }
+        if first >= 0 {
+            out.push(laid.member(first, last))
+        }
+        out
+    }
+
+    /// Which of the significant tokens of an item laid out as `laid` is its last, a line's end after it none of it.
+    fn closes(laid: SyntaxLaid) -> int? {
+        let last = laid.kinds.length - 1
+        let after? = (0..laid.kinds.length).find(!self.lexicon.breaks[laid.kinds[last - it]]) else { return null }
+        last - after
+    }
+}
+
+impl SyntaxLaid {
+    /// The member from the significant token `first` to `last`, by their places among those.
+    fn member(first: int, last: int) -> SyntaxMemberPlace {
+        SyntaxMemberPlace { led: self.significant[first - 1] + 1, first: self.significant[first], last: self.significant[last] }
+    }
+}
+
+impl SyntaxTree {
+    /// The entry of the first token of the node `e` that is no trivia: what stands before that one among the node's entries
+    /// is the trivia it was led by.
+    fn first_written(e: int) -> int? { (e + 1 - self.size(e)..e).find((x) -> is_significant(self.kind(x))) }
+}
+
+impl SyntaxMemberRead {
+    /// Whether the member's tokens are those of `m` in its item laid out as `laid`, and its bracket the one there.
+    fn lies_as(laid: SyntaxLaid, m: SyntaxMemberPlace) -> bool {
+        let t = self.tree
+        let opens? = t.first_written(self.run) else { return false }
+        let from? = t.first_written(self.at) else { return false }
+        let place = t.place(from)
+        let count = m.last + 1 - m.first
+        t.place(opens) == laid.opened &&
+            t.lexed.kinds.drop(place).take(count) == laid.lexed.kinds.drop(m.first).take(count) &&
+            (self.run + 1..t.count()).all((e) -> is_rule(t.kind(e)))
+    }
+}
+
+/// A tree being made of others' entries, in order.
+type SyntaxTreeMade = {
+    cells: List<int>,
+    notes: SyntaxSparse<List<int>>,
+    labels: SyntaxSparse<SyntaxWord>,
+    bound: SyntaxSparse<List<string>>,
+}
+
+impl SyntaxTreeMade {
+    /// The tokens from `from` up to `to` of `kinds`, each an entry of its own.
+    mut fn tokens(kinds: List<SyntaxKind>, from: int, to: int) { self.cells.extend([cell(kinds[x], x) for x in from..to]) }
+
+    /// The entries of `t` from `from` up to `to`, each token `places` further on, and each node that begins before `from`
+    /// spanning `grown` more.
+    mut fn entries(t: SyntaxTree, from: int, to: int, places: int, grown: int) {
+        let moved = self.cells.length - from
+        self.cells.extend([t.entry_moved(e, from, places, grown) for e in from..to])
+        self.notes.extend(moved, t.notes.between(from, to))
+        self.labels.extend(moved, t.labels.between(from, to))
+        self.bound.extend(moved, t.bound.between(from, to))
+    }
+}
+
+impl SyntaxTree {
+    /// The entry `e` as a tree made of this one's entries from `from` on holds it, each token `places` further on, and each node
+    /// that begins before `from` spanning `grown` more.
+    fn entry_moved(e: int, from: int, places: int, grown: int) -> int {
+        let kind = self.kind(e)
+        if is_token(kind) { return cell(kind, self.place(e) + places) }
+        if e + 1 - self.size(e) < from { cell(kind, self.size(e) + grown) } else { self.cells[e] }
+    }
+}
+
+/// The tree of `text`, laid out as `laid` and ended by its token `closes`, made of its members' trees, each read where `at`
+/// says: what stands before the run and what holds it are the first member's, and the tokens between two members lie as the
+/// text has them, those after a line's end in the member they lead.
+fn members_joined(
+    text: string,
+    laid: SyntaxLaid,
+    closes: int,
+    at: List<SyntaxMemberPlace>,
+    members: List<SyntaxMemberRead>,
+) -> SyntaxTree {
+    let kinds = laid.lexed.kinds
+    let of = members[0].tree
+    let run = members[0].run
+    let root = of.count() - 1
+    mut joined = SyntaxTreeMade { cells: [], notes: sparse(), labels: sparse(), bound: sparse() }
+    joined.entries(of, 0, of.first_written(run)! + 1, 0, 0)
+    mut next = laid.opened + 1
+    for i, m in members {
+        let from = m.tree.first_written(m.at)!
+        let led = from - (m.at + 1 - m.tree.size(m.at))
+        joined.tokens(kinds, next, at[i].first)
+        joined.entries(
+            m.tree,
+            from,
+            m.at + 1,
+            at[i].first - m.tree.place(from),
+            at[i].first - at[i].led - led,
+        )
+        next = at[i].last + 1
+    }
+    joined.tokens(kinds, next, closes + 1)
+    joined.entries(of, run, root, 0, joined.cells.length - run)
+    joined.tokens(kinds, closes + 1, kinds.length)
+    joined.cells.push(cell(of.kind(root), joined.cells.length + 1))
+    of with { text: text, lexed: laid.lexed, cells: joined.cells, notes: joined.notes, labels: joined.labels, bound: joined.bound }
+}

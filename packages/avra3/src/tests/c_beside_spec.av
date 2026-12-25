@@ -1,13 +1,14 @@
 // A long compile of C is begun as soon as a build knows its packages: a program refused meanwhile ends it, clang and all, and one
 // that links without that C waits for none of it. A short one is left to the link that asks for it. By the compiler this test was
-// made by, its clang one that writes down each compile it begins and each it ends, and holds one until it is let go on.
+// made by, its clang one that writes down each compile it begins and each it ends, and holds one until it is let go on or for
+// so long.
 use generators.{STD_ROOT}
 use tested.{TestStand, standing}
 use @std.io.{list_dir, read_text, this_process}
 use @std.process.{cmd, inherited, tool, tool_from_env}
-use @std.test.{case_dir, must, same, write_file}
+use @std.test.{awaited, case_dir, must, same, write_file}
 use @std.text.{repeat}
-use @std.time.{ms, now_ms, sleep}
+use @std.time.{now_ms}
 
 /// A program, the package of C it may call, and the clang its builds run.
 type CProgram = { root: string, at: TestStand }
@@ -20,15 +21,18 @@ const REFUSED: string = "use @o.q.{n}\nlet s: string = n()\n"
 /// One whose two generators are of two packages, so two tools are built at once.
 const GENERATED: string = "use @o.q.{n}\nuse @std.derive.{Show}\nuse @std.meta.{derive}\nuse @std.validate.{Decode}\n\n@derive(Show)\ntype P = { x: int }\n\n@derive(Decode)\ntype D = { y: int }\n\nprintln(P { x: n() }.show())\n"
 
-/// How often a build is looked at, every 50 ms, for a second compile of the C it is held at.
-const WATCHED: int = 200
+/// How many looks, 50 ms apart, a compile is held for that is let go on: a minute at most. And for one nobody lets go on: 3 s, in
+/// which a second one of the same C would begin.
+const HELD: int = 1200
+const SLOW: int = 60
 
 /// How much text makes a file long to compile, as a build reckons it, and how much does not.
 const LONG: int = 1000000
 const SHORT: int = 100
 
 impl CProgram {
-    static fn laid() -> CProgram {
+    /// It laid, its clang one that holds a compile for `looks` at most.
+    static fn laid(looks: int = HELD) -> CProgram {
         let p = CProgram { root: case_dir(), at: standing() }
         write_file(
             "${p.root}/p/avra.toml",
@@ -45,7 +49,7 @@ impl CProgram {
         let clang = tool_from_env("CC", "clang").ok()?.path ?? "clang"
         write_file(
             p.clang(),
-            "#!/bin/sh\ncase \"$*\" in *\"-c avra_runtime.c\"*) echo runtime >> ${p.root}/runtime;; *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *\"-c avra_runtime.c\"*) echo runtime >> ${p.root}/runtime;; *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt ${looks} ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
         )
         let _ = must(p.ran("chmod", ["755", p.clang()]))
         p
@@ -56,7 +60,7 @@ impl CProgram {
     /// The file that clang writes its own number in as it begins to compile the package's C, and a word once it goes on.
     fn said() -> string { "${self.root}/said" }
 
-    /// The file that lets it go on, a minute being the most it waits for one.
+    /// The file that lets it go on, where it does before it has waited all it may.
     fn free() -> string { "${self.root}/free" }
 
     /// The source `main` written, and C that answers `n` in a file of `long` octets no build saw before.
@@ -82,9 +86,9 @@ impl CProgram {
         if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err(o.out.stderr.trim()) }
     }
 
-    /// What the program built says, or that it was refused for the text it takes a number for; any other refusal whole.
-    fn built() -> string {
-        match self.ran(self.at.compiler, ["build", "${self.root}/p"]) {
+    /// What the program in `dir` built says, or that it was refused for the text it takes a number for; any other refusal whole.
+    fn built(dir: string = "p") -> string {
+        match self.ran(self.at.compiler, ["build", "${self.root}/${dir}"]) {
             .Ok(image) -> match self.ran(image, []) { .Ok(said) -> said, .Err(why) -> "did not run: ${why}" },
             .Err(why) -> if why.contains("src/main.av:2:") { "refused" } else { "not built: ${why}" },
         }
@@ -99,11 +103,11 @@ impl CProgram {
         (list_dir(at) catch []).filter((t) -> !(list_dir("${at}/${t}/build") catch []).is_empty()).length
     }
 
-    /// What `words` over the empty store `store` makes of the program, its long C held until two tools stand or none has for a
-    /// minute, and how many stood by then.
+    /// What `words` over the empty store `store` makes of the program, its long C held until two tools stand, and how many stood
+    /// by then.
     fn made_held(words: List<string>, store: string) -> string {
         let making = spawn self.ran(self.at.compiler, words.concat(["${self.root}/p"]), store)
-        for _look in 0..1200 { if self.tools() < 2 { sleep(ms(50)) } }
+        let _ = awaited(() -> self.tools() >= 2)
         let stood = self.tools()
         let held = self.compiles()
         write_file(self.free(), "")
@@ -120,19 +124,30 @@ impl CProgram {
         "begun ${begun.length}, at work ${begun.filter((n) -> self.ran("sh", ["-c", "kill -0 ${n}"]) is .Ok).length}, ended ${ended}"
     }
 
-    /// What a build says whose C is held until a second compile of it begins, or none has for ten seconds.
-    fn built_watched() -> string {
-        let building = spawn self.built()
-        for _look in 0..WATCHED { if self.lines().filter(!it.is_empty()).length < 2 { sleep(ms(50)) } }
-        write_file(self.free(), "")
-        building.await
+    /// What two builds at once say, of two programs that call one C.
+    fn two_built() -> string {
+        let _ = must(self.ran("cp", ["-R", "${self.root}/p", "${self.root}/r"]))
+        let one = spawn self.built()
+        let other = spawn self.built("r")
+        "${one.await} ${other.await}"
     }
 
-    /// The same once none is at work, looked at for ten seconds at most.
+    /// Those compiles once none is at work.
     fn compiles_at_rest() -> string {
-        for _look in 0..200 { if !self.compiles().contains("at work 0") { sleep(ms(50)) } }
+        let _ = awaited(() -> self.compiles().contains("at work 0"))
         self.compiles()
     }
+
+    /// Those compiles once one was begun.
+    fn compiles_begun() -> string {
+        let _ = awaited(() -> !self.compiles().contains("begun 0"))
+        self.compiles()
+    }
+}
+
+/// A program no build takes, longer to read the greater `n` is; no two of two names share a fn.
+fn refusing(name: string, n: int) -> string {
+    "${REFUSED}${["fn ${name}${n}_${i}(x: int) -> int { x + ${i} }\n" for i in 0..200 << n].join("")}"
 }
 
 /// A build of a program no build takes that was refused while its C was being compiled: one refused before that began is no
@@ -140,12 +155,26 @@ impl CProgram {
 fn refused_at_work(p: CProgram) -> string {
     for n in 0..8 {
         if !p.lines().is_empty() { break }
-        let fns = ["fn f${n}_${i}(x: int) -> int { x + ${i} }\n" for i in 0..200 << n].join("")
-        p.written("${REFUSED}${fns}", 7, LONG)
+        p.written(refusing("f", n), 7, LONG)
         let said = p.built()
         if said != "refused" { return said }
     }
     "refused"
+}
+
+/// The compiles of `p` after a build that was refused with short C to compile, long enough at it that one begun beside would
+/// show: one half as long to read, with long C, began its own.
+fn short_left(p: CProgram) -> string {
+    for n in 0..8 {
+        p.written(refusing("s", n + 1), 8, SHORT)
+        let short = p.built()
+        let left = p.compiles()
+        p.written(refusing("l", n), 8, LONG)
+        let long = p.built()
+        if "${short} ${long}" != "refused refused" { return "${short} ${long}" }
+        if p.compiles() != left { return "refused ${left}" }
+    }
+    "no long one was begun"
 }
 
 spec "the C of a package, begun beside its build" {
@@ -160,7 +189,7 @@ spec "the C of a package, begun beside its build" {
         let p = CProgram.laid()
         p.written(BARE, 7, LONG)
         let bare = p.built()
-        let first = p.compiles()
+        let first = p.compiles_begun()
         write_file(p.free(), "")
         let rested = p.compiles_at_rest()
         write_file("${p.root}/p/src/main.av", SOUND)
@@ -170,7 +199,7 @@ spec "the C of a package, begun beside its build" {
         )
     }
     then "a program of many files that call it compiles it once, whatever reads it before the link" {
-        let p = CProgram.laid()
+        let p = CProgram.laid(SLOW)
         for f in ["a", "b", "c"] {
             write_file(
                 "${p.root}/p/src/${f}.av",
@@ -178,7 +207,12 @@ spec "the C of a package, begun beside its build" {
             )
         }
         p.written("use a.{a}\nuse b.{b}\nuse c.{c}\nprintln(\"\${a() + b() + c()}\")\n", 7, LONG)
-        same("${p.built_watched()} ${p.compiles()}", "21 begun 1, at work 0, ended 1")
+        same("${p.built()} ${p.compiles()}", "21 begun 1, at work 0, ended 1")
+    }
+    then "two builds at once compile a short one once: one is at it, and the other waits for what it makes" {
+        let p = CProgram.laid(SLOW)
+        p.written(SOUND, 7, SHORT)
+        same("${p.two_built()} | ${p.compiles()}", "7 7 | begun 1, at work 0, ended 1")
     }
     then "a long one holds up no tool, and tools built at once over an empty store compile the runtime's C once between them" {
         let p = CProgram.laid()
@@ -204,11 +238,8 @@ spec "the C of a package, begun beside its build" {
         p.written(SOUND, 7, SHORT)
         let first = p.built()
         let once = p.compiles()
-        p.written(REFUSED, 8, SHORT)
-        let refused = p.built()
-        sleep(ms(1500))
         same(
-            "${first} ${once} | ${refused} ${p.compiles()}",
+            "${first} ${once} | ${short_left(p)}",
             "7 begun 1, at work 0, ended 1 | refused begun 1, at work 0, ended 1",
         )
     }

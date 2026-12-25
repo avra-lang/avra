@@ -1,0 +1,92 @@
+// A tool made for the first time begins from the last tool of its kind: by the compiler this test was made by, over stores
+// of its own. What it answers is what a store begun with nothing answers, though a fn both tools reach moved between them.
+use generators.{STD_ROOT}
+use tested.{standing}
+use work.{BUILT}
+use @std.engine.placed.{STORE_PLACE}
+use @std.io.{list_dir}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{in_folder, same, write_file}
+use @std.time.{Clock, ms, sleep}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
+
+/// Two generators that make a fn each, answering what one fn they both reach says.
+const MAKERS: string = [
+    "use @std.meta.{Directive, Fn, declares}",
+    "use told.{told}",
+    "export fn first(f: Fn) -> List<Directive> { [declares(f.name, f.at, quote { fn by_first() -> int { \${told()} } })] }",
+    "export fn second(f: Fn) -> List<Directive> { [declares(f.name, f.at, quote { fn by_second() -> int { \${told()} } })] }",
+    "",
+].join("\n")
+
+/// The fn both reach, answering `n`.
+fn told(n: int) -> string { "export fn told() -> int { ${n} }\n" }
+
+const ONE: string = "use makers.{first}\n@first\nfn a() -> int { 1 }\nprintln(\"\${by_first()}\")\n"
+
+const BOTH: string = "use makers.{first, second}\n@first\nfn a() -> int { 1 }\n@second\nfn b() -> int { 1 }\nprintln(\"\${by_first()} \${by_second()}\")\n"
+
+/// What the program at `path` says over `args`, its store the one under `store`, or `well` where one is given and it ends
+/// well; or why it did not run.
+fn said_over(store: string, path: string, args: List<string>, well: string? = null) -> string {
+    let t = match tool(path) { .Ok(t) -> t, .Err(e) -> { return e.describe().message } }
+    let environment = inherited().with_var(STD_ROOT, standing().std).with_var(STORE_PLACE, store)
+    match (cmd(t, args) with { env: environment }).outcome() {
+        .Ok(o) -> if well != null && o.exit is .Clean { well! } else { "${o.out.stdout}\n${o.out.stderr}".trim() },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What the program of the package at `root` prints, built over the store under `store`.
+fn printed(store: string, root: string) -> string { said_over(store, said_over(store, standing().compiler, ["build", root]).split("\n")[0], []) }
+
+/// The tools that lie beneath the package at `root`, by their folders' names.
+fn tools_of(root: string) -> List<string> { list_dir("${root}/.avra-cache/tool") catch [] }
+
+/// How two builds of one package went, a second generator and another body of what both reach between them: what each printed,
+/// whether the last of the tools' kind is kept, what the second made anew, and how its tool's answers part from those of a
+/// store begun with nothing.
+once fn went() -> List<string> {
+    in_folder(
+        (base) -> {
+            let root = "${base}/p"
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/src/makers.av", MAKERS)
+            write_file("${root}/src/told.av", told(4))
+            write_file("${root}/src/main.av", ONE)
+            let first = printed("${base}/kept", root)
+            let before = tools_of(root)
+            let kind = said_over("${base}/kept", standing().compiler, ["--collect", "--tell"])
+                .contains("${BUILT} of any tool of p ")
+            // LICENSED waits_law: a stamp tells a file apart from the one before only past two seconds, so the clock must move on
+            sleep(ms(2100), Clock.Host)
+            write_file("${root}/src/told.av", told(7))
+            write_file("${root}/src/main.av", BOTH)
+            let second = printed("${base}/kept", root)
+            let made = tools_of(root).filter((t) -> !before.contains(t))
+            let fresh = printed("${base}/fresh", root)
+            let parted = made.map(
+                (t) -> said_over(
+                    "${base}/kept",
+                    standing().compiler,
+                    ["--compare", "${base}/fresh", "${root}/.avra-cache/tool/${t}"],
+                    well: "alike",
+                ),
+            )
+            [first, "${kind}", "${made.length}", second, fresh, parted.join(" | ")]
+        },
+    )
+}
+
+spec "a tool made for the first time, another of its kind before it" {
+    then "the last tool of a kind is kept for one never made" { same(went()[1], "true") }
+    then "answers by the code as it stands, not as the tool before it read it" {
+        same("${went()[0]}, ${went()[3]}, ${went()[4]}", "4, 7 7, 7 7")
+    }
+    then "holds no answer a store begun with nothing does not give" {
+        same("${went()[2]} made: ${went()[5]}", "1 made: alike")
+    }
+}

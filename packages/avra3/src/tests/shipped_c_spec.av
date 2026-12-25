@@ -1,0 +1,83 @@
+// Two clangs, one store: a program built by the second takes the C that comes with the compiler as the first made it, compiles its
+// own, and says what it says where the second made it all. By the compiler this test was made by, each clang the machine's own under
+// a version of its own, writing down each file it compiles.
+use generators.{STD_ROOT}
+use tested.{TestStand, standing}
+use @std.io.{read_text, stamp}
+use @std.process.{cmd, inherited, tool, tool_from_env}
+use @std.test.{awaited, case_dir, must, same, write_file}
+
+/// A directory of programs, the stores and the clangs their builds run by.
+type CTwoClangs = { root: string, at: TestStand }
+
+/// A program that calls C of its own and C that comes with the compiler.
+const MAIN: string = "use @std.hash.{blake3_hex}\n\nextern fn own_n() -> int\n\nprintln(\"\${own_n()} \${blake3_hex(\"a\".bytes()).substring(0, 8)}\")\n"
+
+/// What it says.
+const SAYS: string = "7 17762fdd"
+
+/// How its own C's file is told to clang.
+const OWN: string = "src/c/n.c"
+
+impl CTwoClangs {
+    static fn laid() -> CTwoClangs {
+        let p = CTwoClangs { root: case_dir(), at: standing() }
+        let real = tool_from_env("CC", "clang").ok()?.path ?? "clang"
+        for by in ["one", "two"] {
+            write_file(
+                p.clang(by),
+                "#!/bin/sh\n[ \"$*\" = --version ] && { ${real} --version | sed '1s/$/ ${by}/'; exit; }\nw=; for a in \"$@\"; do [ \"$w\" = -c ] && echo \"$a\" >> ${p.root}/${by}.said; w=$a; done\nexec ${real} \"$@\"\n",
+            )
+            let _ = must(p.ran("chmod", ["755", p.clang(by)], by, "none"))
+        }
+        // one written this moment is asked anew by each run
+        let _ = awaited(() -> ["one", "two"].all((by) -> stamp(p.clang(by)) != null))
+        p
+    }
+
+    fn clang(by: string) -> string { "${self.root}/${by}.clang" }
+
+    /// What `program` says of `args` under the clang `by`, over the store `store`; why not where it does not end clean.
+    fn ran(program: string, args: List<string>, by: string, store: string) -> Result<string, string> {
+        let t = tool(program) catch { fail "no ${program}" }
+        let env = inherited()
+            .with_var(STD_ROOT, self.at.std)
+            .with_var("CC", self.clang(by))
+            .with_var("AVRA_JOBS", "")
+            .with_var("AVRA_MACHINE_STORE_DIR", "${self.root}/${store}")
+        let o = (cmd(t, args) with { env: env }).outcome() catch { fail "${program} did not run" }
+        if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err(o.out.stderr.trim()) }
+    }
+
+    /// What the program, laid as `name`, says built by the clang `by` over the store `store`.
+    fn built(name: string, by: string, store: string) -> string {
+        let dir = "${self.root}/${name}"
+        write_file("${dir}/avra.toml", "[package]\nname = \"@o/${name}\"\nversion = \"0.0.1\"\n")
+        write_file("${dir}/src/main.av", MAIN)
+        write_file("${dir}/${OWN}", "#include <stdint.h>\nint64_t own_n(void) { return 7; }\n")
+        match self.ran(self.at.compiler, ["build", dir], by, store) {
+            .Ok(image) -> match self.ran(image, [], by, store) {
+                .Ok(said) -> said,
+                .Err(why) -> "did not run: ${why}",
+            },
+            .Err(why) -> "not built: ${why}",
+        }
+    }
+
+    /// The files the clang `by` compiled.
+    fn compiled(by: string) -> List<string> { (read_text("${self.root}/${by}.said") catch "").split("\n").filter(!it.is_empty()) }
+}
+
+spec "the C that comes with the compiler, under two clangs" {
+    then "the second compiles a program's own and nothing else, and the program says the same" {
+        let p = CTwoClangs.laid()
+        let first = p.built("first", "one", "shared")
+        let over = p.built("over", "two", "shared")
+        let second = p.compiled("two")
+        let alone = p.built("alone", "two", "empty")
+        same(
+            "${first} | ${over}, ${second.join(" ")} | ${alone}, ${p.compiled("two").length > second.length + 1}",
+            "${SAYS} | ${SAYS}, ${OWN} | ${SAYS}, true",
+        )
+    }
+}

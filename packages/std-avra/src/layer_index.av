@@ -19,14 +19,12 @@ use types.{
     AvraDeclaredTypes,
     AvraLayerKey,
     AvraReading,
-    AvraTypeMarks,
     AvraWant,
     directory_of,
     named_after,
     narrowed,
     owned_head,
     reads_types,
-    type_marks_of,
 }
 use walks.{walked}
 
@@ -55,7 +53,7 @@ export enum AvraFacesFrom {
 }
 
 /// What the declarations of one head at a place say of it to an index: whether it is a trait, is answered, is laid out,
-/// whether a const of it is exported, and the type marks it wears. No edit to a member moves it, nor an impl more: which
+/// and whether a const of it is exported. No edit to a member moves it, nor an impl more: which
 /// traits a head fills is asked of the head (`AvraPackage.sources_in`).
 @Encoded
 export type AvraFaceOutline = {
@@ -64,7 +62,6 @@ export type AvraFaceOutline = {
     answers: bool = false,
     lays: bool = false,
     const_exported: bool? = null,
-    marks: AvraTypeMarks,
     /// Whether it is a collected enum.
     collects: bool = false,
 }
@@ -75,7 +72,7 @@ export type AvraFaceOutline = {
 export type AvraHeadSources = { faces: List<AvraFacesFrom> = [], contracts: List<AvraFacesFrom> = [], hidden: bool = false }
 
 /// All a layer that is an index says of the head `head`: where its declarations stand, those among them that are a trait,
-/// whether the layer answers it, lays it out, declares it a const and whether that is exported, and the marks it wears.
+/// whether the layer answers it, lays it out, declares it a const and whether that is exported.
 @Encoded
 export type AvraHeadRow = {
     head: SyntaxHead,
@@ -86,7 +83,6 @@ export type AvraHeadRow = {
     answered: bool = false,
     lays: bool = false,
     const_exported: bool? = null,
-    marks: AvraTypeMarks = AvraTypeMarks {},
 }
 
 /// A layer by where its declarations stand: a row for each head, in the order first declared.
@@ -146,7 +142,6 @@ export fn outlines_of(surfaces: List<AvraSurface>) -> List<AvraFaceOutline> {
             !s.torn && (f.signature != null || f.gathers != null || reads_types(f)),
         lays: !s.torn && lays_out(f),
         const_exported: if !s.torn && f.declared.kind == .Const { f.exported } else { null },
-        marks: if s.torn { AvraTypeMarks {} } else { type_marks_of(s, f) },
         collects: f.gathers != null,
     } for s in surfaces for f in s.faces for n in [f.declared.name] if n != null]
     [AvraFaceOutline {
@@ -155,7 +150,6 @@ export fn outlines_of(surfaces: List<AvraSurface>) -> List<AvraFaceOutline> {
         answers: all.any(it.answers),
         lays: all.any(it.lays),
         const_exported: all.find_map(it.const_exported),
-        marks: all.map(it.marks).find(it.any()) ?? AvraTypeMarks {},
         collects: all.any(it.collects),
     } for h, all in read.grouped_by(it.head)]
 }
@@ -182,7 +176,6 @@ fn row_of(all: List<AvraOutlinedAt>, beside_traits: bool) -> AvraHeadRow {
         answered: exported != null || all.any(it.outline.answers),
         lays: all.any(it.outline.lays),
         const_exported: exported,
-        marks: all.map(it.outline.marks).find(it.any()) ?? AvraTypeMarks {},
     }
 }
 
@@ -200,10 +193,12 @@ export fn taken_index(file: AvraSourceFile, imports: List<AvraImportHeads>, r: A
     indexed(read).hiding(imports.flat_map(it.heads))
 }
 
-/// Where the types the names `imports` take, `taken`, are written in stand, reading as `r` reads: found in their own
+/// The names the types the names `imports` take, `taken`, are written in lead to, reading as `r` reads: found in their own
 /// package, to the closure.
-export fn carried_index(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r: AvraReading) -> AvraLayerIndex {
-    reached_index(
+export fn carried_names(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r: AvraReading) -> List<
+    AvraWant,
+> {
+    names_reached(
         [AvraWant { package: b.import.package, name: w } for b in imports for h in b.heads for w in r.words(taken.at(h), h)]
             .concat(
                 avra_standing().map((h) -> AvraWant { package: h.home().first(), name: h.name() }),
@@ -212,11 +207,11 @@ export fn carried_index(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r
     )
 }
 
-/// Where what the declarations of the files of the directory `dir` reach beyond it stands, reading as `r` reads: each type
+/// The names the declarations of the files of the directory `dir` lead to beyond it, reading as `r` reads: each type
 /// their expansions, shapes and members name that the directory does not declare, followed as the file naming it reads it,
 /// to the closure — so a file reads a sibling's type through to what its fields hold, as the sibling's own file does.
-export fn beyond_index(dir: string, leads: List<AvraLead>, r: AvraReading) -> AvraLayerIndex {
-    reached_index([l.want for l in leads if !(r.answered)(dir, l.head)], r)
+export fn beyond_names(dir: string, leads: List<AvraLead>, r: AvraReading) -> List<AvraWant> {
+    names_reached([l.want for l in leads if !(r.answered)(dir, l.head)], r)
 }
 
 /// A name a declaration leads to, and the head it is where that declaration stands.
@@ -229,11 +224,21 @@ export fn leads_of(s: AvraSurface) -> List<AvraLead> {
         .distinct()
 }
 
-/// Where the type declarations the names `start` wanted reach stand: a type's own, then each type its expansion, shape or
-/// members name. One walk, each package's name once.
-fn reached_index(start: List<AvraWant>, r: AvraReading) -> AvraLayerIndex {
+/// The names `wants` by name, those of one name by their package.
+export fn wants_ordered(wants: List<AvraWant>) -> List<AvraWant> {
+    wants.sorted_by(
+        (a, b) -> if a.name == b.name { text_before(a.package ?? "", b.package ?? "") } else { text_before(a.name, b.name) },
+    )
+}
+
+/// The names the type declarations the names `start` wanted reach go by: a type's own, then each type its expansion, shape or
+/// members name. One walk, each package's name once, and in their own order, so the way they were reached moves no answer.
+fn names_reached(start: List<AvraWant>, r: AvraReading) -> List<AvraWant> { wants_ordered(walked(start, r.wants).keys()) }
+
+/// Where the declarations of the names `names` stand, reading as `r` reads.
+export fn names_index(names: List<AvraWant>, r: AvraReading) -> AvraLayerIndex {
     indexed(
-        [AvraOutlinedAt { from: p, outline: o } for w in walked(start, r.wants).keys() for p in [AvraFacesFrom.Declared(w)] for o in r.outlines(p)],
+        [AvraOutlinedAt { from: p, outline: o } for w in names for p in [AvraFacesFrom.Declared(w)] for o in r.outlines(p)],
     )
 }
 

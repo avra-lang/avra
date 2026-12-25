@@ -61,28 +61,48 @@ impl Checkouts {
 
     fn opened() -> Engine { Engine.opened(disk_store(EnginePath("${self.base}/store")), definitions()) }
 
-    /// The program's last run taken up in the checkout `name`.
-    fn begun(name: string) -> Engine {
+    /// The last run of the program `program`, else of any of its `kind`, taken up in the checkout `name`.
+    fn begun(name: string, program: string = "p", kind: string? = null) -> Engine {
         let e = self.opened()
-        e.resumed("w", root: "${self.base}/${name}/p", program: "p")
+        e.resumed("w", root: "${self.base}/${name}/p", program: program, kind: kind)
         e
     }
 
     /// A build of the checkout `name` ended: what it says, whether it started from a run, and what it worked out, files apart.
     /// `well` where it was not refused. Its library is the one of the checkout `library`, its own where none is named.
-    fn ended(e: Engine, name: string, well: bool = true, library: string? = null) -> string {
+    fn ended(
+        e: Engine,
+        name: string,
+        well: bool = true,
+        library: string? = null,
+        program: string = "p",
+        kind: string? = null,
+    ) -> string {
         ctx engine = e
         let from = if e.chain_taken.get() == null { "from nothing" } else { "taken up" }
         e.place("p", "${self.base}/${name}/p")
         e.place("q", "${self.base}/${library ?? name}/q")
         let said = Line.from_saved(asked(page()))!.text
-        e.kept_frontier("w", root: "${self.base}/${name}/p", program: if well { "p" } else { null })
+        e.kept_frontier(
+            "w",
+            root: "${self.base}/${name}/p",
+            program: if well { program } else { null },
+            kind: kind,
+        )
         [said, from].concat(e.worked().filter(it == "line" || it == "page")).join(", ")
     }
 
     fn built(name: string, well: bool = true, library: string? = null) -> string {
         let e = self.begun(name)
         let said = self.ended(e, name, well, library)
+        e.store.closed()
+        said
+    }
+
+    /// A build of the checkout `name` as the program `program` of the kind `kind`.
+    fn built_as(name: string, program: string, kind: string?) -> string {
+        let e = self.begun(name, program, kind)
+        let said = self.ended(e, name, program: program, kind: kind)
         e.store.closed()
         said
     }
@@ -118,6 +138,39 @@ spec "one program, many checkouts" {
                 },
             ),
             "one three, taken up, line, page | ${FOUND}",
+        )
+    }
+    then "a program never built begins from the last run of its kind, and one of no kind or another from nothing" {
+        same(
+            over(
+                (c) -> {
+                    for n in ["a", "b", "c", "d"] { c.laid(n, ["one", "two"]) }
+                    let _ = c.built_as("a", "first", "tool")
+                    [
+                        c.built_as("b", "second", "tool"),
+                        c.built_as("c", "third", "page"),
+                        c.built_as("d", "fourth", null),
+                    ]
+                        .map((s) -> "${s.contains("taken up")}")
+                        .join(" ")
+                },
+            ),
+            "true false false",
+        )
+    }
+    then "a program begins from its own last run before any other's of its kind" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    c.laid("b", ["one", "three"])
+                    c.laid("c", ["one", "two"])
+                    let _ = c.built_as("a", "first", "tool")
+                    let _ = c.built_as("b", "second", "tool")
+                    c.built_as("c", "first", "tool")
+                },
+            ),
+            FOUND,
         )
     }
     then "each package is told from the program, so what a run says of the disk is the checkout's own" {

@@ -2,9 +2,12 @@
 //! clang named and each place searched before one was found — so an edit of a header the unit includes asks it again,
 //! and an edit of one it does not include asks nothing. The object is a blob of the engine's store, so every checkout
 //! asking the same question over one store is answered the same object, and none compiles it twice.
+//!
+//! AN OBJECT OF C THAT COMES WITH THE COMPILER STANDS FOR ANY CLANG (`CWay.ships`): it is kept by its own package's files, its way
+//! and the system it is for, and which clang made it is said beside it.
 use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.hash.{EngineHash, hash_of_words}
-use @std.engine.marks.{question}
+use @std.engine.marks.{one_process, question}
 use @std.io.{cleared}
 use @std.meta.{sealed}
 use @std.engine.encoding.{Encoded}
@@ -15,15 +18,21 @@ use draft.{asked_while_lost, kept_draft, placed, taken_text}
 use @std.engine.drafts.{draft_of}
 use named.{named_by_rule, named_read}
 use refusal.{CRefusal, refused}
+use system.{system_told}
 use unit.{CUnit}
+use way.{CWay}
 
 /// What a unit compiles to: where its object stands on this disk, and the blob it is in the engine's store. Sealed, so one
 /// comes from a compile and from nowhere else. No question of the engine holds one: its path is one store's, its blob every
-/// store's.
+/// store's. `by` is the clang that made it.
 @sealed
 @Encoded
 @Saved
-export type CObject = { path: string, high: int, low: int }
+export type CObject = { path: string, high: int, low: int, by: string }
+
+/// What a compile made: the blob of its object, and the clang that made it.
+@Encoded
+type CMade = { object: EngineHash, by: string }
 
 impl CObject {
     /// The blob it is.
@@ -42,9 +51,10 @@ impl CUnit {
 }
 
 /// The object whose blob a compile answered, standing: one gone is placed again.
-fn standing(made: Result<EngineHash, CRefusal>) -> Result<CObject, CRefusal> {
-    let k = placed(made?)?
-    CObject { path: k.path, high: k.blob.high, low: k.blob.low }
+fn standing(made: Result<CMade, CRefusal>) -> Result<CObject, CRefusal> {
+    let m = made?
+    let k = placed(m.object)?
+    CObject { path: k.path, high: k.blob.high, low: k.blob.low, by: m.by }
 }
 
 /// Where each of the objects `blobs` stands, placed now.
@@ -52,15 +62,16 @@ export fn standing_paths(blobs: List<EngineHash>) -> Result<List<string>, CRefus
 
 /// A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
 @question
-fn unit_object(unit: CUnit) -> Result<EngineHash, CRefusal> {
+@one_process
+fn unit_object(unit: CUnit) -> Result<CMade, CRefusal> {
     let made = compiled(unit)
     if made is .Err { not_kept() }
     made
 }
 
 /// The unit compiled, its object kept, and each file clang named read.
-fn compiled(unit: CUnit) -> Result<EngineHash, CRefusal> {
-    let clang = Clang.found(unit.way)?
+fn compiled(unit: CUnit) -> Result<CMade, CRefusal> {
+    let clang = clang_for(unit.way)?
     let root? = unit.root() else { fail CRefusal.Nowhere(unit.file.spelled()) }
     let draft = draft_of("object")
     let said = clang.answer(
@@ -88,7 +99,14 @@ fn compiled(unit: CUnit) -> Result<EngineHash, CRefusal> {
         unit.way.searched(root, unit.path()),
         named_by_rule(rule!),
     )
-    object
+    CMade { object: object, by: clang.named() }
+}
+
+/// The clang that compiles `way`, read; for a way that ships, the system its code is for read in its place, where it is one that
+/// objects ship for.
+fn clang_for(way: CWay) -> Result<Clang, CRefusal> {
+    if !way.ships() || !system_told(way.clang) { return Clang.found(way) }
+    in_force().told_answer(() -> Clang.found(way), (_c) -> {})
 }
 
 /// Why a compile made no object: what clang refused or did not finish, else no rule written; none where it made one.
@@ -102,8 +120,13 @@ fn faulted(said: Result<Said, CRefusal>, rule: string?, file: string) -> CRefusa
 /// The words that have clang say where and what, and draw nothing.
 const PLAIN = ["-fno-caret-diagnostics", "-fno-color-diagnostics"]
 
-/// Which of `units` no object stands for.
-export fn units_owed(units: List<CUnit>) -> List<CUnit> { units.filter((u) -> !in_force().stands(unit_object_question(u))) }
+/// Which of `units` no object stands for: none was made, or the store lost it.
+export fn units_owed(units: List<CUnit>) -> List<CUnit> { units.filter(!object_stands(it)) }
+
+fn object_stands(u: CUnit) -> bool {
+    if !in_force().stands(unit_object_question(u)) { return false }
+    match unit_object(u) { .Ok(m) -> in_force().store.contains(m.object), .Err(_) -> false }
+}
 
 /// Each unit's object, the ones not yet kept compiled as many at once as may run (`cores_at_once`).
 export fn objects_of(units: List<CUnit>) -> List<Result<CObject, CRefusal>> {

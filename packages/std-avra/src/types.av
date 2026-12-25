@@ -59,7 +59,6 @@ use features.sealed.types.{SEALED, WORKED, worked_rows}
 use @std.meta.{source}
 use @std.derive.{parted_by_key}
 use @std.engine.encoding.{Encoded}
-use @std.text.{text_before}
 use homes.{PRELUDE}
 use spelling.{avra_said}
 use member_reach.{avra_reached, own_places}
@@ -98,6 +97,7 @@ use layer_index.{
     filled_in,
     outlines_of,
     torn_heads,
+    wants_ordered,
     words_from,
 }
 use laws.{AvraFault, AvraOwed, AvraTypedFile as JudgedFile, avra_laws, avra_warnings}
@@ -471,7 +471,6 @@ export type AvraLayers = {
     layout: fn(int, SyntaxHead) -> AvraLaidOut,
     filled: fn(int, SyntaxHead) -> List<SyntaxHead>,
     laid_named: fn(int, string) -> List<SyntaxHead>,
-    marked: fn(int, string) -> List<SyntaxHead>,
     /// What is answered of a declared type one part at a time, so what reads a fact of it rests on that fact alone.
     reads: AvraLaidReads = AvraLaidReads {},
     /// What the layers walked so far declare of a head, nearest first, kept for this stack alone.
@@ -514,23 +513,20 @@ export fn layered(of: List<AvraDeclaredTypes>) -> AvraLayers {
         layout: (i, h) -> of[i].layout(h),
         filled: (i, h) -> of[i].filled(h),
         laid_named: (i, n) -> of[i].laid_named(n),
-        marked: (i, m) -> of[i].marked(m),
     }
 }
 
 impl AvraLayers {
-    /// The rows of the type function `name`: its own, and where it names a type mark, one for each head these layers
-    /// declare wearing it — the head over its parameters, to what its `answer` member answers over them.
-    fn rows_of(name: string) -> List<SyntaxRow> {
+    /// The rows of the type function `name`, asked of a type headed `h`: its own, and where `h` wears the type mark it names,
+    /// that head over its own parameters, to what its `answer` member answers over them, a nullable unwrapped.
+    fn rows_of(name: string, h: SyntaxHead?) -> List<SyntaxRow> {
         let f? = avra_functions().get(name) else { return [] }
         let mark? = f.mark else { return f.rows }
-        f.rows.concat(self.marked_answers(mark, f.answer))
-    }
-
-    /// The rows a type mark gives a type function: each head `h` these layers declare wearing `mark`, over its own
-    /// parameters, answers what its `answer` member answers — a nullable unwrapped — so the mark alone gives the row.
-    fn marked_answers(mark: string, answer: string) -> List<SyntaxRow> {
-        [SyntaxRow { from: made_type(h, params), to: got! } for i in 0..self.count for h in (self.marked)(i, mark) for params in [(0..self.params_of(h).length).map(param_type)] for m in self.members_of(h, answer).take(1) for got in [taken_item(m)] if got != null]
+        if h == null || !self.any(h!, it.type_marks.has(mark)) { return f.rows }
+        let of = made_type(h!, (0..self.params_of(h!).length).map(param_type))
+        f.rows.concat(
+            [SyntaxRow { from: of, to: got! } for m in self.members_of(h!, f.answer).take(1) for got in [taken_item(m)] if got != null],
+        )
     }
 
     /// These layers beneath `top`, which answers first.
@@ -553,7 +549,6 @@ impl AvraLayers {
             layout: (i, h) -> if i < n { (self.layout)(i, h) } else { (rest.layout)(i - n, h) },
             filled: (i, h) -> if i < n { (self.filled)(i, h) } else { (rest.filled)(i - n, h) },
             laid_named: (i, name) -> if i < n { (self.laid_named)(i, name) } else { (rest.laid_named)(i - n, name) },
-            marked: (i, m) -> if i < n { (self.marked)(i, m) } else { (rest.marked)(i - n, m) },
             reads: rest.reads,
         }
     }
@@ -616,7 +611,7 @@ impl AvraLayers {
             parameters: (h) -> self.parameter_heads(head(h.name())),
             marking: MARKS,
             free_members: true,
-            functions: (n, _h) -> self.rows_of(n),
+            functions: (n, h) -> self.rows_of(n, h),
             defaulted: DEFAULTED,
             writing: MUT_HEAD,
             promising: PROMISING,
@@ -941,11 +936,10 @@ impl AvraLayerKey {
 export fn wanted_after(w: AvraWant, declared: fn(string?, string) -> List<AvraSurface>) -> List<
     AvraWant,
 > {
-    [n for s in declared(w.package, w.name) for f in s.faces for n in named_after(s, f, w)]
-        .distinct()
-        .sorted_by(
-            (a, b) -> if a.name == b.name { text_before(a.package ?? "", b.package ?? "") } else { text_before(a.name, b.name) },
-        )
+    wants_ordered(
+        [n for s in declared(w.package, w.name) for f in s.faces for n in named_after(s, f, w)]
+            .distinct(),
+    )
 }
 
 /// What the face `f` of the surface `s`, a declaration of `w`, leads to — each type it is written in, and an import
@@ -1403,9 +1397,6 @@ impl AvraDeclaredTypes {
     /// The heads this layer lays out under the name `name`.
     fn laid_named(name: string) -> List<SyntaxHead> { [k for k, _v in self.laid if k.name() == name] }
 
-    /// The heads this layer declares wearing the type mark `mark`.
-    fn marked(mark: string) -> List<SyntaxHead> { [k for k, m in self.type_marks if m.has(mark)] }
-
     /// Whether this layer says anything of the head `h`: a signature, an expansion, a shape, a layout — a record of no
     /// fields has one — a trait, members or parameters.
     fn answers(h: SyntaxHead) -> bool {
@@ -1530,7 +1521,7 @@ export fn typed_under(
             AVRA_SCOPING,
             AVRA_TYPING,
             (n) -> signed(n)?.ty,
-            seen.facts(head) with { functions: (n, h) -> if n == WORKED { worked_rows(seen, home, h) } else { seen.rows_of(n) }, seats: (n) -> signed(n)?.seats ?? [], given_params: (n) -> signed(n)?.given_at() ?? {}, placed_at: (e, n) -> binders.placed_at(e, n), read_at: (e, n) -> owner_read(meant.tree, seen, e, head(n)), opens: opens_in(meant.tree, head), taking: taking },
+            seen.facts(head) with { functions: (n, h) -> if n == WORKED { worked_rows(seen, home, h) } else { seen.rows_of(n, h) }, seats: (n) -> signed(n)?.seats ?? [], given_params: (n) -> signed(n)?.given_at() ?? {}, placed_at: (e, n) -> binders.placed_at(e, n), read_at: (e, n) -> owner_read(meant.tree, seen, e, head(n)), opens: opens_in(meant.tree, head), taking: taking },
             resolved: found,
         ),
         own: own,

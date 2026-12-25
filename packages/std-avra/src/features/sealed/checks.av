@@ -1,5 +1,6 @@
 //! THE SEALED LAW, READ: each node that makes or rewrites a value of a type its file's module does not declare, by the
-//! type typing settled there — a literal, a conversion, a record, a variant, a `with`, a field write.
+//! type typing settled there — a literal, a conversion, a record by any rule one is made by, a variant, a `with`, a field
+//! write.
 //!
 //! COST: one read of the type of each node that makes a value, and one probe of its declaration's marks; the variants of
 //! a type only where another module seals it.
@@ -13,6 +14,7 @@ use avra.{
     parse_avra_rule_id_binary,
     parse_avra_rule_id_coalesced,
     parse_avra_rule_id_dotted,
+    parse_avra_rule_id_keyed,
     parse_avra_rule_id_postfix,
     parse_avra_rule_id_primary,
     parse_avra_rule_id_record,
@@ -23,70 +25,82 @@ use features.sealed.voices.{sealed_elsewhere}
 use grammar.valued.{ARITHMETIC}
 use items.{AvraHome}
 use called.{AvraTypedFile as CalledFile}
-use laws.{AvraFault, law}
+use feature.{INSTANCED_ROLE}
+use laws.{AvraFault, law, role_law}
 use members_known.{AvraLayers as KnownLayers}
 use paths.{postfix_written}
 use types.{AvraTypedFile}
 
 /// A node that makes or rewrites a value: where, the type it makes, and what it does to it, as the law says it.
-type AvraMaking = { at: int, ty: SyntaxHead?, how: string }
+type AvraSealedMaking = { at: int, ty: SyntaxHead?, how: string }
 
 /// The node at `e` of `t`, where it makes or rewrites a value of a type another module seals.
-@law(parse_avra_rule_id_assign, parse_avra_rule_id_dotted, parse_avra_rule_id_postfix, parse_avra_rule_id_primary, parse_avra_rule_id_record)
-fn sealed_made(t: AvraTypedFile, e: int) -> List<AvraFault> { [AvraFault { at: m.at, voice: sealed_elsewhere(m.ty!.name(), home!.shown_module(), m.how) } for m in t.makings(e) if m.ty != null for home in [t.sealed_by(m.ty!)] if home != null] }
+@law(parse_avra_rule_id_assign, parse_avra_rule_id_dotted, parse_avra_rule_id_postfix, parse_avra_rule_id_primary)
+fn sealed_made(t: AvraTypedFile, e: int) -> List<AvraFault> { t.made_elsewhere(t.makings(e)) }
+
+/// The node at `e` of `t`, where it builds a record of a type another module seals, in any form one is written in.
+@role_law(INSTANCED_ROLE, parse_avra_rule_id_keyed, parse_avra_rule_id_record)
+fn sealed_built(t: AvraTypedFile, e: int) -> List<AvraFault> { t.made_elsewhere([t.making(e, "builds one")]) }
 
 impl AvraTypedFile {
     /// The module that seals the type `h` against this file's; none where none does.
     fn sealed_by(h: SyntaxHead) -> AvraHome? { sealing(self.seen, self.home, h) }
 
-    /// The values the node `e` makes or rewrites.
-    fn makings(e: int) -> List<AvraMaking> {
+    /// Each of `ms` of a type another module seals.
+    fn made_elsewhere(ms: List<AvraSealedMaking>) -> List<AvraFault> { [AvraFault { at: m.at, voice: sealed_elsewhere(m.ty!.name(), home!.shown_module(), m.how) } for m in ms if m.ty != null for home in [self.sealed_by(m.ty!)] if home != null] }
+
+    /// What the node `e` makes, `how`.
+    fn making(e: int, how: string) -> AvraSealedMaking { AvraSealedMaking { at: e, ty: self.typed.type_at(e).head(), how: how } }
+
+    /// The values the node `e` makes or rewrites, but a record written whole.
+    fn makings(e: int) -> List<AvraSealedMaking> {
         let tree = self.meant.tree
-        let made = (at: int, how: string) -> AvraMaking {
-            at: at,
-            ty: self.typed.type_at(at).head(),
-            how: how,
-        }
         let rule = tree.rule_of(e)
         when {
-            rule == parse_avra_rule_id_record ||
-                rule == parse_avra_rule_id_dotted && !self.compared(e) -> [made(e, "builds one")]
+            rule == parse_avra_rule_id_dotted -> if self.compared(e) { [] } else { [self.making(e, "builds one")] }
             rule == parse_avra_rule_id_assign -> self.rewritten(AvraAssign { tree: tree, at: e })
             rule == parse_avra_rule_id_primary -> if literal(AvraPrimary { tree: tree, at: e }) &&
                 !self.compared(e) &&
-                !self.worked_in(e) { [made(e, "fills it with a literal")] } else { [] }
+                !self.worked_in(e) { [self.making(e, "fills it with a literal")] } else { [] }
             rule == parse_avra_rule_id_postfix -> self.stepped_makings(
                 AvraPostfix { tree: tree, at: e },
-                made,
             )
             _ -> []
         }
     }
 
     /// The values the steps of `p` make: a type's own name called, a variant read off one, a value copied by `with`.
-    fn stepped_makings(p: AvraPostfix, made: fn(int, string) -> AvraMaking) -> List<AvraMaking> {
+    fn stepped_makings(p: AvraPostfix) -> List<AvraSealedMaking> {
         let steps = p.step()
-        let copied = [made(p.at, "copies one with other fields") for s in steps if s.withed() != null]
+        let copied = [self.making(p.at, "copies one with other fields") for s in steps if s.withed() != null]
             .take(1)
         let first? = steps.first() else { return [] }
         let named? = p.primary()?.name() else { return copied }
         let h = self.head(named)
         if self.typed.type_at(p.primary()!.at).head() != h || self.defines(p.primary()!.at) { return copied }
-        if first.called() != null { return copied.concat([AvraMaking { at: p.at, ty: h, how: "converts a value into one" }]) }
+        if first.called() != null {
+            return copied.concat(
+                [AvraSealedMaking { at: p.at, ty: h, how: "converts a value into one" }],
+            )
+        }
         let variant = first.named()?.written()
         if variant != null &&
             self.sealed_by(h) != null &&
             self.seen.variant_named(h, variant!) != null &&
-            !self.compared(p.at) { copied.concat([AvraMaking { at: p.at, ty: h, how: "builds one" }]) } else { copied }
+            !self.compared(p.at) { copied.concat([AvraSealedMaking { at: p.at, ty: h, how: "builds one" }]) } else { copied }
     }
 
     /// Each value the assignment `a` writes a field through: what its place walks from, to the last step.
-    fn rewritten(a: AvraAssign) -> List<AvraMaking> {
+    fn rewritten(a: AvraAssign) -> List<AvraSealedMaking> {
         if a.value() == null { return [] }
         let from? = a.expr() else { return [] }
         let p? = postfix_written(a.tree, from.at) else { return [] }
         let steps = p.step()
-        [AvraMaking { at: p.at, ty: self.typed.type_at(n).head(), how: "writes a field of one" } for n in [p.primary()?.at ?? p.at].concat(steps.take(steps.length - 1).map(it.at))]
+        [AvraSealedMaking {
+            at: p.at,
+            ty: self.typed.type_at(n).head(),
+            how: "writes a field of one",
+        } for n in [p.primary()?.at ?? p.at].concat(steps.take(steps.length - 1).map(it.at))]
     }
 
     /// Whether the value of the node `e` is an operand of a comparison, which only reads it.

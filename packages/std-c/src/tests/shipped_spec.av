@@ -1,0 +1,179 @@
+// C that comes with the compiler: its object stands for any clang whose system is the one it was made for, or a newer one; whatever
+// else moved, and a program's own C, is compiled by the clang that is there. A place's clang is the fake one, told what it says of
+// itself and of its system.
+use @std.engine.engine.{engine}
+use @std.test.{same}
+use system.{CSystem, system_said}
+use tests.support.{Built, Place, place, ran, real}
+use way.{BuildTarget, CWay}
+
+/// What a clang says of a machine of ours, and of one of another kind.
+const ARM: string = "#define __LP64__ 1\n#define __AARCH64EL__ 1\n#define __linux__ 1\n#define __GLIBC__ 2\n"
+const INTEL: string = "#define __LP64__ 1\n#define __x86_64__ 1\n#define __linux__ 1\n#define __GLIBC__ 2\n"
+
+/// A place whose one file includes `h.h`, under a clang of the version `version` on a system that says `system`.
+fn shipping(name: string, version: int, system: string) -> Place {
+    let p = place(name)
+    p.c("src/c/a.c", "#include \"h.h\"\nf\n")
+    p.c("src/c/h.h", "H\n")
+    p.with_version(version, system)
+}
+
+/// Under GNU's C library 2.`minor`.
+fn gnu(machine: string, minor: int) -> string { "${machine}#define __GLIBC_MINOR__ ${minor}\n" }
+
+/// The way of `p` as C that comes with the compiler is compiled.
+fn way(p: Place) -> CWay { p.way() with { shipped: true } }
+
+/// What a build made: how many files it compiled, and by which clang each object says it was made.
+fn told(b: Built) -> string { "${b.compiled} by ${b.made.map(it.by).join(", ")}" }
+
+/// What `next` makes of what the first clang made of `p`, each compiled as `told_way` says.
+fn both_made(p: Place, next: fn(Place) -> Place, told_way: fn(Place) -> CWay = way) -> string {
+    let first = told(p.built_as(told_way(p)))
+    let q = next(p)
+    "${first} | ${told(q.built_as(told_way(q)))}"
+}
+
+/// A place whose C was made for GNU's 2.39 on ours.
+fn made(name: string) -> Place { shipping(name, 1, gnu(ARM, 39)) }
+
+/// The place `p` with its clang written this moment.
+fn written_now(p: Place) -> Place {
+    let _ = ran(
+        "sh",
+        ["-c", "cp -L '${p.at}/clang' '${p.at}/next' && mv -f '${p.at}/next' '${p.at}/clang'"],
+    )
+    p
+}
+
+/// What two clangs one after the other compile of it where nothing else moves.
+const STANDS: string = "1 by fake version 1 | 0 by fake version 1"
+
+/// What they do where the second makes its own.
+const ANEW: string = "1 by fake version 1 | 1 by fake version 2"
+
+spec "c/shipped — an object stands for any clang" {
+    then "another clang on the same system compiles nothing" { same(both_made(made("ship_clang"), (p) -> p.with_version(2, gnu(ARM, 39))), STANDS) }
+    then "nor on a newer one" { same(both_made(made("ship_newer"), (p) -> p.with_version(2, gnu(ARM, 41))), STANDS) }
+    then "on an older one it makes its own" { same(both_made(made("ship_older"), (p) -> p.with_version(2, gnu(ARM, 36))), ANEW) }
+    then "on another machine it makes its own" { same(both_made(made("ship_machine"), (p) -> p.with_version(2, gnu(INTEL, 39))), ANEW) }
+    then "where the system does not say which it is, each clang makes its own" {
+        same(both_made(shipping("ship_unsaid", 1, ARM), (p) -> p.with_version(2, ARM)), ANEW)
+    }
+}
+
+spec "c/shipped — under a clang written this moment" {
+    then "an object is made once, and the next process takes it" { same(both_made(written_now(made("ship_now")), (p) -> p), STANDS) }
+    then "it stands for that clang alone" {
+        same(
+            both_made(written_now(made("ship_now_two")), (p) -> p.with_version(2, gnu(ARM, 39))),
+            ANEW,
+        )
+    }
+}
+
+spec "c/shipped — what makes it another object" {
+    then "its file edited" {
+        same(
+            both_made(
+                made("ship_edit"),
+                (p) -> {
+                    p.c("src/c/a.c", "g\n")
+                    p.with_version(2, gnu(ARM, 39))
+                },
+            ),
+            ANEW,
+        )
+    }
+    then "its header edited" {
+        same(
+            both_made(
+                made("ship_header"),
+                (p) -> {
+                    p.c("src/c/h.h", "J\n")
+                    p.with_version(2, gnu(ARM, 39))
+                },
+            ),
+            ANEW,
+        )
+    }
+    then "a word of the program's own" {
+        let p = made("ship_word")
+        let first = told(p.built_as(way(p)))
+        let q = p.with_version(2, gnu(ARM, 39))
+        same("${first} | ${told(q.built_as(way(q) with { defines: ["OWN=1"] }))}", ANEW)
+    }
+}
+
+spec "c/shipped — what never stands for another clang" {
+    then "a program's own C" {
+        same(
+            both_made(made("ship_own"), (p) -> p.with_version(2, gnu(ARM, 39)), (p) -> p.way()),
+            ANEW,
+        )
+    }
+    then "bitcode" {
+        same(
+            both_made(
+                made("ship_bitcode"),
+                (p) -> p.with_version(2, gnu(ARM, 39)),
+                (p) -> way(p) with { bitcode: true },
+            ),
+            ANEW,
+        )
+    }
+    then "C that reads a place of this machine" {
+        same(
+            both_made(
+                made("ship_placed"),
+                (p) -> p.with_version(2, gnu(ARM, 39)),
+                (p) -> way(p) with { include: ["/nowhere"] },
+            ),
+            ANEW,
+        )
+    }
+    then "C for another target" {
+        same(
+            both_made(
+                made("ship_target"),
+                (p) -> p.with_version(2, gnu(ARM, 39)),
+                (p) -> way(p) with { target: BuildTarget.Wasm("wasm32-wasip1") },
+            ),
+            ANEW,
+        )
+    }
+}
+
+/// What `system_said` answers, as text.
+fn system(defined: string) -> string {
+    let s? = system_said(defined) else { return "none" }
+    "${s.name} ${s.version}"
+}
+
+spec "c/shipped — the system a clang says" {
+    then "GNU's by its library's version" { same(system(gnu(ARM, 39)), "aarch64-linux-gnu 2039") }
+    then "Apple's by the least release it compiles for" {
+        same(
+            system(
+                "#define __LP64__ 1\n#define __AARCH64EL__ 1\n#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 150000\n",
+            ),
+            "aarch64-apple-macos 150000",
+        )
+    }
+    then "none of another C library, nor of 32-bit words" {
+        same(
+            "${system(ARM)}, ${system("#define __x86_64__ 1\n#define __linux__ 1\n#define __GLIBC__ 2\n#define __GLIBC_MINOR__ 39\n")}",
+            "none, none",
+        )
+    }
+    then "this machine's own clang says one, and its object runs" {
+        let p = real("ship_real").stamped()
+        p.c(
+            "src/c/a.c",
+            "#include <stdint.h>\n#include <limits.h>\nint f(int32_t x) { return x * 2; }\n",
+        )
+        let b = p.built_as(way(p))
+        same("${p.says(b)} ${b.compiled} ${p.built_as(way(p)).compiled}", "42 1 0")
+    }
+}

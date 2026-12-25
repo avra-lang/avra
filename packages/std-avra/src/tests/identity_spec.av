@@ -5,7 +5,7 @@ use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.ir.{Ins}
-use items.{AvraSymbol, META, avra_head}
+use items.{AvraSourceFile, AvraSymbol, META, avra_head}
 use lowers.{AvraBuilt, AvraBuiltSaid}
 use package.{AvraPackage, AvraSources}
 use @std.test.{same}
@@ -51,6 +51,56 @@ fn texts_of(i: Ins) -> List<string> {
 
 /// The identity of the fn `tag` the entry declares, as a key spells it.
 fn tag_key() -> string { AvraSymbol { head: avra_head("tag", P.name, ""), package: P.name }.identity().spelled() }
+
+/// A trait of a package's library and one of its tests', each worn by a type of the library or of a test in another directory.
+const WORN: List<string> = [
+    "src/marks/worn.av",
+    "export trait Worn {\n    fn n() -> int\n}\n",
+    "src/lib.av",
+    "use marks.{Worn}\n\n@Worn\nexport type Own = { n: int }\n",
+    "src/tests/support/taped.av",
+    "export trait Taped {\n    fn n() -> int\n}\n\nexport const LIMIT: int = 3\n\nexport const MADE: int = LIMIT + 1\n",
+    "src/tests/near.av",
+    "use marks.{Worn}\nuse tests.support.taped.{LIMIT, MADE, Taped}\n\n@Taped\n@Worn\ntype Near = { n: int }\n",
+]
+
+/// What the annotations written in each of `files` name, asked in that order in one engine: each by where it stands, and
+/// whether a body of its file that names it reads the same.
+fn worn_in(files: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(WORN)
+    [worn_at(AvraSourceFile.Written(f)) for f in files].join(" | ")
+}
+
+fn worn_at(file: AvraSourceFile) -> string {
+    let read = P.placed(file)
+    P
+        .site_named(file, P.text(file))
+        .values()
+        .map((s) -> "${s.head!.placed()} ${read.head(s.head!.name()) == s.head!}")
+        .join(", ")
+}
+
+spec "identity — what an annotation names" {
+    then "is the declaration a body beside it names, of the library or of the tests, whichever is asked first" {
+        let library = "Worn@p/marks true"
+        let tested = "Taped@p/tests/support true, Worn@p/marks true"
+        same(
+            "${worn_in(["src/lib.av", "src/tests/near.av"])} — ${worn_in(["src/tests/near.av", "src/lib.av"])}",
+            "${library} | ${tested} — ${tested} | ${library}",
+        )
+    }
+    then "is read as an annotation's argument too, where another directory of the tests declares it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = listed_from(WORN)
+        let near = AvraSourceFile.Written("src/tests/near.av")
+        let made = P.argument_taken(near, "MADE", true)
+        same(
+            "${P.argument_taken(near, "LIMIT", true).text} ${made.uses.map((u) -> u.module.shown()).join(" ")} ${P.declaration_named(near, "Taped") != null}",
+            "3 p.tests.support true",
+        )
+    }
+}
 
 spec "identity — an annotation or a mark held to a declaration" {
     then "`marks` calls `@std/meta`'s `marked_by`, handed the identity of the fn it names" {

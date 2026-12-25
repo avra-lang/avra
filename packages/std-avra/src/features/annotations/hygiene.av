@@ -39,11 +39,17 @@ use items.{
     statements,
 }
 use names.{AvraNamed, avra_resolved}
-use package.{AvraPackage, AvraPlacedSaid, AvraScoped, generators_of, keyed_imports}
-use packages_read.{AvraPackage as ReadPackage}
+use package.{
+    AvraPackage,
+    AvraPart,
+    AvraPlacedSaid,
+    AvraScoped,
+    WHOLE_PACKAGE,
+    generators_of,
+    keyed_imports,
+}
 use tool_site.{TOOL_SITE_SCOPE, tool_site_name}
 use types.{module_dir}
-use walks.{walked}
 
 /// A companion as its package reads it: its text, each name a run reads that its site's module would hide respelled to
 /// its key; the imports that take those keys; the text as made; each respelling, in order; each name a run reads whose
@@ -241,11 +247,17 @@ export impl AvraPackage {
     /// `use` names by its own name under a name of the tools' (`tool_site_name`); any other home itself.
     fn home_placed(from: AvraModulePath, home: string) -> string {
         if !home.starts_with(TOOL_SITE_SCOPE) { return home }
-        for p in walked([self.name, from.package], self.packages_beside).keys() {
-            let rest? = home.strip_prefix("${tool_site_name(p)}/") else { continue }
-            return "${p}/${rest}"
-        }
-        home
+        [self, AvraPackage { name: from.package }].find_map(
+            (root) -> root.reached_first((p) -> site_home(p, home)),
+        ) ?? home
+    }
+
+    /// What `found` finds of a package this one reaches: of those its library does, and only where it finds none there of those its
+    /// tests do.
+    fn reached_first<T>(found: fn(string) -> T?) -> T? {
+        [[AvraPart.Package], WHOLE_PACKAGE].find_map(
+            (parts) -> self.reached_written(parts).find_map(found),
+        )
     }
 
     /// Where the template written in the file `home` reads `name` — a file of the generators' module `from`'s package or
@@ -269,18 +281,28 @@ export impl AvraPackage {
 
     /// Whether `home` names a file under a package the generators' module `from` reaches in its written files.
     fn home_reached_by(from: AvraModulePath, home: string) -> bool {
-        walked([from.package], AvraPackage { name: from.package }.packages_beside)
-            .keys()
-            .any((p) -> home.starts_with("${p}/"))
+        AvraPackage { name: from.package }.reached_first((p) -> home.strip_prefix("${p}/")) != null
     }
 
     /// The written file a template's home `home` names: of this package, or of a package its written files reach, in
-    /// turn; none where none is so named. Read from written files alone, so no companion is asked. Asked once a home.
+    /// turn: those its library reaches, and only where none of them holds it those its tests do. None where none is so named. Read
+    /// from written files alone, so no companion is asked. Asked once a home.
     @question
     fn home_written(home: string) -> AvraPackageFile? {
-        [AvraPackageFile { package: n, file: AvraSourceFile.Written(path!) } for n in walked([self.name], self.packages_beside).keys() for path in [home.strip_prefix("${n}/")] if path != null && AvraPackage { name: n }.lists(path!)]
-            .first()
+        self.reached_first((p) -> AvraPackage { name: p }.home_here(home))
     }
+
+    /// The written file of this package `home` names.
+    fn home_here(home: string) -> AvraPackageFile? {
+        let path? = home.strip_prefix("${self.name}/") else { return null }
+        if self.lists(path) { AvraPackageFile { package: self.name, file: AvraSourceFile.Written(path) } } else { null }
+    }
+}
+
+/// The home `home` a tool spelled of the package `p`, as a package is named here.
+fn site_home(p: string, home: string) -> string? {
+    let rest? = home.strip_prefix("${tool_site_name(p)}/") else { return null }
+    "${p}/${rest}"
 }
 
 /// Each name the text of the tree `t` reads and does not itself bind: each reference, and the type and the trait each

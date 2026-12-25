@@ -6,7 +6,7 @@ use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.relation.engine.{list_cell}
 use @std.test.{same}
-use features.annotations.generated.{AvraGenerated, generating, per_ask}
+use features.annotations.generated.{AvraGenerated, AvraGeneratorAsk, generating, per_ask}
 use package.{AvraPackage, AvraSources}
 
 /// `@std.meta` as a generator of a trait reads it.
@@ -23,21 +23,11 @@ fn shapes(past: string) -> string {
 /// The words of `text` that stand between each `from` and the next `to`.
 fn between(text: string, from: string, to: string) -> List<string> { text.split(from).drop(1).map((x) -> x.split(to).first() ?? "") }
 
-/// What the generator is told as the trait's file goes from `was` to `now` and the enum's from `beside` to `after`: for each
-/// time it is asked, the methods of its trait and each variant's traits.
-fn told_across(was: string, beside: string, now: string, after: string) -> string {
-    ctx engine = Engine.opened(memory_store(), definitions())
-    let told: Cell<List<string>> = list_cell()
-    ctx generating = per_ask(
-        (a) -> {
-            if a.name == "over" {
-                told.push(
-                    "${between(a.site, "fn ", "(").join(" ")} | ${a.arguments.join("").split("Variant { name: \"").drop(1).map((v) -> "${v.split("\"").first() ?? ""}:${between(v, "impls: [", "]").join("")}").join(" ")}",
-                )
-            }
-            AvraGenerated.Made([])
-        },
-    )
+/// What the generator of a trait is told by the ask `a`: the methods of its trait, and each variant's traits.
+fn over_told(a: AvraGeneratorAsk) -> string { "${between(a.site, "fn ", "(").join(" ")} | ${a.arguments.join("").split("Variant { name: \"").drop(1).map((v) -> "${v.split("\"").first() ?? ""}:${between(v, "impls: [", "]").join("")}").join(" ")}" }
+
+/// Places `@std.meta` and the generators the cases ask.
+fn generators_placed() {
     let meta = AvraPackage { name: "@std.meta" }
     ctx.engine.buffered(EnginePlace.Package(meta.name).at("src/meta.av"), META)
     ctx.engine.buffered(
@@ -46,6 +36,53 @@ fn told_across(was: string, beside: string, now: string, after: string) -> strin
     )
     meta.list(AvraSources { root: "src", paths: ["src/meta.av"] })
     AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+}
+
+/// What the generator is told in a program whose library fills `Told`, and whose tests fill `Near`, for a record another package
+/// gathers.
+fn told_apart() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let told: Cell<List<string>> = list_cell()
+    ctx generating = per_ask(
+        (a) -> {
+            if a.name == "over" { told.push(over_told(a)) }
+            AvraGenerated.Made([])
+        },
+    )
+    generators_placed()
+    ctx.engine.buffered(EnginePlace.Package("@x.lib").at("src/shapes.av"), shapes(""))
+    AvraPackage { name: "@x.lib" }.list(AvraSources { root: "src", paths: ["src/shapes.av"] })
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    let fills = (name: string) -> "use @x.lib.shapes.{Dot}\n\ntrait ${name} {\n    fn told() -> int\n}\n\nimpl ${name} for Dot {\n    fn told() -> int { 1 }\n}\n"
+    ctx.engine.buffered(at("src/main.av"), "let _ = 1\n")
+    ctx.engine.buffered(
+        at("src/size.av"),
+        "use @q.gen.{over}\nuse @x.lib.shapes.{Shape}\n\n@over(Shape)\ntrait Size {\n${SIZE}}\n",
+    )
+    ctx.engine.buffered(at("src/more.av"), fills("Told"))
+    ctx.engine.buffered(at("src/tests/near.av"), fills("Near"))
+    APP.list(
+        AvraSources {
+            root: "src",
+            paths: ["src/main.av", "src/more.av", "src/size.av", "src/tests/near.av"],
+        },
+    )
+    let _ = APP.program("src/main.av")
+    told.get().join("; ")
+}
+
+/// What the generator is told as the trait's file goes from `was` to `now` and the enum's from `beside` to `after`: for each
+/// time it is asked, the methods of its trait and each variant's traits.
+fn told_across(was: string, beside: string, now: string, after: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let told: Cell<List<string>> = list_cell()
+    ctx generating = per_ask(
+        (a) -> {
+            if a.name == "over" { told.push(over_told(a)) }
+            AvraGenerated.Made([])
+        },
+    )
+    generators_placed()
     let at = (path: string) -> EnginePlace.Package("app").at(path)
     ctx.engine.buffered(at("src/main.av"), "let _ = 1\n")
     APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/shapes.av", "src/size.av"] })
@@ -116,6 +153,7 @@ spec "a generator of a trait, handed an enum another file declares" {
             "size | Dot:\"Size\" Line: / size | Dot: Line:",
         )
     }
+    then "is told no trait its package's tests alone fill for a record of another package" { same(told_apart(), "size | Dot:\"Told\" Line:") }
 }
 
 /// A trait `name` of the one method `fns`, marked by a generator handed nothing beside it.

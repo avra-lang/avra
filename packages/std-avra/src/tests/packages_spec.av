@@ -32,6 +32,9 @@ fn listed() {
     APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av"] })
 }
 
+/// Each question worked out so far that names `word`, as it is told.
+fn asked_of(word: string) -> string { ctx.engine.done.get().map(ctx.engine.named).filter(it.contains(word)).join(" ") }
+
 spec "program — across packages" {
     then "a dependency's fn, its generic's instance and its private helper are lowered in it, beside the caller's own helper" {
         ctx engine = Engine.opened(memory_store(), definitions())
@@ -311,6 +314,26 @@ fn diamond() {
     APP.list(AvraSources { root: "src", paths: ["src/d.av"] })
 }
 
+/// A test of `@x.lib` that gives the library's type a trait of its own.
+const BOX_TOLD: string = "use lib.{Box}\n\nexport use lib.{boxed}\n\ntrait Told {\n    fn told() -> int\n}\n\nimpl Told for Box {\n    fn told() -> int { self.n }\n}\n"
+
+/// The units of a program that reads `@x.lib`, whose library ends in `more` and whose one test holds `test`.
+fn read_beside_test(test: string, more: string = "") -> string {
+    let at = (path: string) -> EnginePlace.Package("@x.lib").at(path)
+    ctx.engine.buffered(
+        at("src/lib.av"),
+        "export type Box = { n: int }\n\nexport fn boxed() -> Box { Box { n: 1 } }\n${more}",
+    )
+    ctx.engine.buffered(at("src/tests/box_spec.av"), test)
+    LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/tests/box_spec.av"] })
+    ctx.engine.buffered(
+        EnginePlace.Package("app").at("src/main.av"),
+        "use @x.lib.{boxed}\n\nlet _ = boxed().n\n",
+    )
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    units_shown(APP.program("src/main.av"))
+}
+
 spec "program — imports across packages" {
     then "a record two dependencies each read from a third is one type through both: its field reads" {
         ctx engine = Engine.opened(memory_store(), definitions())
@@ -449,6 +472,45 @@ spec "program — imports across packages" {
         let more = tool_worked("use @x.lib.{f}\nuse @y.lib.{f as g}\n\nlet _ = f() + g()\n")
         let fewer = tool_worked("use @x.lib.{f}\n\nlet _ = f() + 1\n")
         same("${told} / ${more} / ${fewer}", "2 / 2 / 0")
+    }
+    then "a program asks nothing of what the tests of a package it reads hold" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same("${read_beside_test(BOX_TOLD)}${asked_of("box_spec")}", "boxed@@x.lib/ — ")
+    }
+    then "an edit of a test of a package it reads works nothing of a program out again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let first = read_beside_test(BOX_TOLD)
+        let before = ctx.engine.worked().length
+        let second = read_beside_test(BOX_TOLD.replace("told", "said"))
+        same("${first == second} ${ctx.engine.worked().drop(before).join(" ")}", "true ")
+    }
+    then "a word a package's test declares is none of the package's for a program that reads it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = read_beside_test(
+            "export grammar tried { a = b* }\n",
+            "\nexport grammar kept { a = b* }\n",
+        )
+        same(LIB.grammars().join(" "), "kept")
+    }
+    then "a test reads a type, its trait and its impl that another of its package's tests declares" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = read_beside_test(
+            "export type Tried = { n: int }\n\nexport trait Told {\n    fn told() -> int\n}\n\nimpl Told for Tried {\n    fn told() -> int { self.n }\n}\n",
+        )
+        ctx.engine.buffered(
+            EnginePlace.Package("@x.lib").at("src/tests/near/near.av"),
+            "use tests.{Told, Tried}\n\nfn heard<T: Told>(t: T) -> int { t.told() }\n\nlet _ = heard(Tried { n: 1 })\n",
+        )
+        LIB.list(
+            AvraSources {
+                root: "src",
+                paths: ["src/lib.av", "src/tests/box_spec.av", "src/tests/near/near.av"],
+            },
+        )
+        same(
+            units_shown(LIB.program("src/tests/near/near.av")),
+            "heard@@x.lib/tests/near<Tried@@x.lib/tests> Tried@@x.lib/tests::told — ",
+        )
     }
     then "a tool reads its site's package's tests and places their names as the module does" {
         ctx engine = Engine.opened(memory_store(), definitions())

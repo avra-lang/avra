@@ -5,8 +5,9 @@ use @std.syntax.{SyntaxType}
 use avra.{AvraStep}
 use features.unwraps.lowers.{AvraLowering as UnwrapsLowering}
 use layouts.{RESULT_HEAD, avra_layout}
-use lowers.{AvraLowering, AvraPlace, AvraPrefix, AvraStepTaken}
+use lowers.{AvraLowering, AvraPrefix, AvraStepTaken}
 use paths.{AvraLowering as PathsLowering, reaches_held, takes_held}
+use placed.mod.{AvraLowering as PlacedLowering, AvraPlace}
 use stepped.{AvraLowering as SteppedLowering, asked_held}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
@@ -39,9 +40,9 @@ export impl AvraLowering {
             there,
             (cx) -> { if fails { let _ = cx.handed_up(e, seen, v!) } else { cx.trapped_at(e) } },
         )
-        if l.pointer() && !fails { return AvraPlace { box: at.box, t: held } }
+        if l.pointer() && !fails { return at.in_box(0, held) }
         let found = if fails { self.past_tag(at, l) } else { self.inside(at, l) }
-        let inside = found with { t: held, stated: false }
+        let inside = found.holding(held)
         let own? = avra_layout(held, self.laying) else {
             let _ = self.unlaid_at(e, held)
             return null
@@ -97,9 +98,9 @@ export impl AvraLowering {
         let v? = if lent { at.box } else { self.place_value(e, at, l) } else { return null }
         self.void_unless(self.present(v, true), (cx) -> cx.trapped_at(e))
         when {
-            !l.pointer() || own.pointer() -> self.inside(at, l) with { t: held, stated: false }
-            lent -> AvraPlace { box: at.box, t: held }
-            _ -> AvraPlace { box: self.box_opened(at, l).box, t: held }
+            !l.pointer() || own.pointer() -> self.inside(at, l).holding(held)
+            lent -> at.in_box(0, held)
+            _ -> self.box_opened(at, l).in_box(0, held)
         }
     }
 }
@@ -111,29 +112,21 @@ impl AvraLowering {
     /// Where the `Result` at `at`, laid out `l`, keeps its ok value: past the tag of its own box, opened there already, or of
     /// the cells it rides.
     fn past_tag(at: AvraPlace, l: Layout) -> AvraPlace {
-        when {
-            l.pointer() -> AvraPlace { box: at.box, at: TAG_HELD, t: at.t }
-            at.cell != null -> at with { parts: at.parts.concat([TAG_HELD]) }
-            _ -> at with { at: at.at + TAG_HELD, within: null }
-        }
+        if l.pointer() { at.in_box(TAG_HELD, at.t) } else { at.part_past(TAG_HELD, TAG_HELD) }
     }
 
     /// The place `at`, typed as what a test found there, a value written whole lands in: a cell of its own still keeps the
     /// nullable, so the value goes back in as that.
     fn found_whole(at: AvraPlace) -> AvraPlace {
         let kept? = at.cell else { return at }
-        if at.parts.is_empty() { at with { within: self.held_layout(kept) } } else { at }
+        if at.parts.is_empty() { at.kept_within(self.held_layout(kept)) } else { at }
     }
 
     /// Where the nullable at `at`, laid out `l` and riding no box, keeps what it holds: past a pair's flag, or in the one cell
     /// that says both.
     fn inside(at: AvraPlace, l: Layout) -> AvraPlace {
         match l {
-            .Maybe(_) -> when {
-                at.cell != null -> at with { parts: at.parts.concat([PAIR_HELD]) }
-                l.one_cell() -> at with { within: l }
-                _ -> at with { at: at.at + Layout.Truth.cells(), within: null }
-            },
+            .Maybe(_) -> if at.cell == null && l.one_cell() { at.kept_within(l) } else { at.part_past(PAIR_HELD, Layout.Truth.cells()) },
             .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> at,
         }
     }

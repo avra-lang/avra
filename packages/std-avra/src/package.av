@@ -128,7 +128,6 @@ use features.components.{
 use declared_apart.{AvraPackage as ApartPackage}
 use features.declarations.kept.{AvraPackage as KeptNames}
 use features.declarations.offers.{AvraPackage as OfferedPackage}
-use features.declarations.voices.{orphaned}
 use features.formats.companion.{FORMATS_HOME, format_key, pattern_key}
 use features.formats.patterns.{formats_patterned}
 use features.gathers.means.{gathered_wanted}
@@ -193,7 +192,7 @@ use importing.{AvraPackage as ImportingPackage}
 use laid_reads.{AvraPackage as LaidPackage, laid_at_home}
 use layouts.{LIST, avra_defaulted, avra_seats}
 use features.quotes.holes.{AvraHoleFill}
-use names.{AVRA_SCOPING, OWNED, avra_resolved, names_in, names_once}
+use names.{AVRA_SCOPING, avra_resolved, names_in, names_once}
 use names_apart.{AvraPackage as NamedPackage}
 use run_order.{in_file_order, in_run}
 use settle.{for_consts}
@@ -359,11 +358,11 @@ impl AvraPackage {
         if p == self.name { parts } else if tested || self.site(p) { self.site_parts(p) } else { [AvraPart.Package] }
     }
 
-    /// Places each package this one reaches where this run says it lies, nearest first: each it is read with (`placed_beside`),
+    /// Places each package the parts `parts` of this one reach where this run says it lies, nearest first: each it is read with (`placed_beside`),
     /// where its manifest names it by a path, else a std package under `std_root`; then each of theirs, placed already or not,
     /// since what it imports may have moved; and last each package a manifest among theirs names and nothing imports. One nobody
     /// reached names a place for lies nowhere, wherever it lay before.
-    fn place_reached(std_root: string?) {
+    fn place_reached(std_root: string?, parts: List<AvraPart> = WHOLE_PACKAGE) {
         mut met: Map<string, bool> = {}
         met.set(self.name, true)
         mut nowhere: List<AvraPackageName> = []
@@ -374,7 +373,7 @@ impl AvraPackage {
             for p in open {
                 let here? = in_force().on_disk(p.file("")) else { continue }
                 let rows = p.dependencies()
-                for name in self.placed_beside(p.name) {
+                for name in self.placed_beside(p.name, parts) {
                     if met.has(name) { continue }
                     let dir? = reached_dir(name, rows.get(name), here, std_root) else {
                         nowhere.push(name)
@@ -470,7 +469,11 @@ impl AvraPackage {
     /// What a program depending on this package reads of it: its sources but its tests and its `[bin]` — each a program
     /// of its own — and their companions.
     @question
-    fn library() -> List<AvraSourceFile> { self.sources().filter((f) -> !in_tests(f.path()) && !self.is_bin(f.path())) }
+    fn library() -> List<AvraSourceFile> {
+        self.with_companions(
+            self.written_in(AvraPart.Package).filter((f) -> !self.is_bin(f.path())),
+        )
+    }
 
     /// Whether the file at `path` is the program the manifest's `[bin]` names.
     fn is_bin(path: string) -> bool { self.bin_path() == path }
@@ -514,13 +517,14 @@ impl AvraPackage {
     /// The file `file` parsed item by item, `imported` the block words its imports give it: each item kept by its text.
     fn by_items(file: AvraSourceFile, imported: List<string>) -> SyntaxTree {
         let text = self.text(file)
-        let words = imported.concat(grammars_declared(text))
+        let words = imported.concat(self.own_words(file))
         self.cut_joined(text, self.item_cuts(file, words).items, words)
     }
 
-    /// An item of a file parsed, `words` the block words the file reads: kept by its text, wherever it stands.
+    /// An item of a file parsed, `words` the block words the file reads: kept by its text, wherever it stands; an impl of
+    /// many methods by each method as it stands alone.
     @question
-    fn item_tree(text: string, words: List<string>) -> SyntaxTree { parsed_with(text, words) }
+    fn item_tree(text: string, words: List<string>) -> SyntaxTree { self.methods_joined(text, words) ?? parsed_with(text, words) }
 
     /// The file `file` as written, or a companion as its file's annotations make it; empty where it cannot be read.
     fn text(file: AvraSourceFile) -> string { self.text_of(file) ?? "" }
@@ -538,14 +542,11 @@ impl AvraPackage {
         }
     }
 
-    /// What each item of the file `file` offers, read with the file's own block words alone: its imports stand at its
-    /// head, so they read the same whatever its block words. One answer a file, so an edit that moves no item's face asks
-    /// none of its readers again.
-    @question
+    /// What the file `file` offers read with its own block words alone, and what a spec reads unwritten: its imports stand at
+    /// its head, so they read the same whatever its block words.
     fn head(file: AvraSourceFile) -> List<AvraFace> {
-        let words = grammars_declared(self.text(file))
-        [i.face for _at, t in self.item_texts(file, words) for i in self.signature(t, words).items]
-            .concat(if is_spec(file) { [lent([])] } else { [] })
+        let own = self.own_faces(file).faces
+        if is_spec(file) { own.concat([lent([])]) } else { own }
     }
 
     /// What a file of specs reads without writing a `use`: each name the package of tests passes on, but one the file
@@ -868,10 +869,6 @@ impl AvraPackage {
         own with { faces: own.faces.concat(each_once(self.borrowed_written(file, from), taken.has)), marks_made: self.marks_made(file.origin(), from) }
     }
 
-    /// The faces the file `file` reads as, apart from what an edit inside an item moves.
-    @question
-    fn faces(file: AvraSourceFile) -> List<AvraFace> { self.read(file).surface().faces }
-
     /// The names the items of the file `file` bring.
     fn own_brings(file: AvraSourceFile) -> List<string> { [n for f in self.faces(file) for n in f.brings] }
 
@@ -883,15 +880,18 @@ impl AvraPackage {
         f with { import: i with { hygienic: true } }
     }
 
-    /// The packages' names as a placing reads them where the parts `parts` of this package are read, each package asked
-    /// its own: another's files outside its tests, and its tests too where the import is a tool's, hygienic. Where
+    /// The packages' names as a placing of the file `file` reads them, each package asked its own: this one's in the parts the
+    /// file reads, another's outside its tests, and its tests too where the import is a tool's, hygienic. Where
     /// `written`, the names its written files declare alone, so what a generator makes is not read to place what it
     /// reads.
-    fn naming(parts: List<AvraPart>, written: bool = false) -> AvraNaming {
+    fn naming(file: AvraSourceFile, written: bool = false) -> AvraNaming {
+        let parts = parts_at(file.path())
         AvraNaming {
             names: (h) -> AvraPackage { name: h.package }.names_beside(h.dir, written),
             beside: (h, n) -> AvraPackage { name: h.package }.home_beside(h.dir, written, n),
-            passes: (p, n) -> AvraPackage { name: p }.passes_at(n) ?? [],
+            passes: (p, n) -> self
+                .parts_for(p, parts)
+                .flat_map((part) -> AvraPackage { name: p }.passes_at(part, n) ?? []),
             home_named: (p, n, tested) -> AvraPackage { name: p }.home_named(
                 self.parts_for(p, parts, tested),
                 written,
@@ -919,7 +919,7 @@ impl AvraPackage {
     fn placed_alone(file: AvraSourceFile) -> AvraSurface {
         placed_in(
             self.marked(file),
-            self.naming(parts_at(file.path())),
+            self.naming(file),
             self.names_written(file).concat(self.formats_minted(file)),
             self.homed_declared(file),
         )
@@ -935,17 +935,13 @@ impl AvraPackage {
     @question
     fn text_names(text: string) -> List<string> { names_in(text) }
 
-    /// The surface `s`, of a file reading the parts `parts` of this package, with each type name it sees spelled as the
-    /// one type it names.
-    fn placing(s: AvraSurface, parts: List<AvraPart>) -> AvraSurface { placed_in(s, self.naming(parts)) }
-
     /// The written file `file`, each type name it writes spelled by what is written alone — never by what a generator
     /// makes, which asks the generator: one answer a file, so a name come or gone beside it wakes none of its readers.
     @question
     fn written_placed(file: AvraSourceFile) -> AvraSurface {
         placed_in(
             self.surface(file),
-            self.naming([AvraPart.Package], true),
+            self.naming(file, true),
             self.names_written(file),
             self.homed_declared(file),
         )
@@ -1060,7 +1056,7 @@ impl AvraPackage {
     /// and the fn that makes the hole's node of it.
     @question
     fn hole_fills() -> List<AvraHoleFill> {
-        [AvraHoleFill { seat: seat, takes: t!.respelled(placed.renamed), head: placed.head(n!) } for p in self.files_in([AvraPart.Package]) for placed in [self.placing(self.surface(p), [AvraPart.Package])] for f in placed.faces for seat in (f.marks.get(FILLS) ?? []).map(it.word()) for n in [f.declared.name] for t in [f.signature?.ty?.args()?.first()] if t != null && n != null]
+        [AvraHoleFill { seat: seat, takes: t!.respelled(placed.renamed), head: placed.head(n!) } for p in self.files_in([AvraPart.Package]) for placed in [placed_in(self.surface(p), self.naming(p))] for f in placed.faces for seat in (f.marks.get(FILLS) ?? []).map(it.word()) for n in [f.declared.name] for t in [f.signature?.ty?.args()?.first()] if t != null && n != null]
     }
 
     /// The modules of this package's library a generator is declared in: each holding a fn, or a trait's `derive`,
@@ -1139,9 +1135,10 @@ impl AvraPackage {
     /// What the package's files read that is not there: each declaration a generator could not make, and each name nothing
     /// defines. A program says these where what it lowers reads them.
     fn reads_refused() -> List<AvraRefusal> {
-        self
-            .generators_refused([AvraPart.Package, AvraPart.Tests])
-            .concat([r for f, file in self.sources() for r in said_of(f, self.names_refused(file))])
+        let files = self.sources()
+        [r for f, file in files for r in said_of(f, self.generator_refused(file))].concat(
+            [r for f, file in files for r in said_of(f, self.names_refused(file))],
+        )
     }
 
     /// What asked for the item `at` of the companion `file`, as its written file says it: a wrap moves an exported fn aside.
@@ -1155,7 +1152,7 @@ impl AvraPackage {
     fn circles_refused(file: AvraSourceFile) -> List<AvraRefusal> {
         [refusal_at(ITSELF, at, circled(l, route!.map(it.spelled(self.name)))) for s in [self.surface(file)] for h in [s.home] if h != null for at, face in s.faces if face.exported && face.import != null for l in face.brings for route in [
             passed_through(
-                self.naming(parts_at(file.path())),
+                self.naming(file),
                 AvraPassing {
                     local: l,
                     home: h!,
@@ -1164,21 +1161,6 @@ impl AvraPackage {
                 },
             ).circle(),
         ] if route != null]
-    }
-
-    /// Each `impl` the file `file` writes for a type another package declares or the language owns, filling no trait of
-    /// this package's, said at the `impl`: an impl stands where its type or its trait is declared.
-    fn orphans_refused(file: AvraSourceFile) -> List<AvraRefusal> {
-        [refusal_at(ITSELF, at, orphaned(face.fills?.trait_name, ty!)) for s in [self.surface(file)] for at, face in s.faces if face.declared.kind == .Impl for ty in [face.declared.name] if ty != null &&
-            self.alien(file, s, ty!) &&
-            (face.fills == null || foreign(s, face.fills!.trait_name))]
-    }
-
-    /// Whether the type `ty` the file `file`, read as `s`, names is no type of this package: another's, or the language's
-    /// own — the prelude's to add to — where no declaration here takes its name.
-    fn alien(file: AvraSourceFile, s: AvraSurface, ty: string) -> bool {
-        foreign(s, ty) ||
-            self.name != PRELUDE && OWNED.contains(ty) && self.head_in(file, ty) == head_named(ty)
     }
 
     /// The path of the file this package's own program begins at: the one its manifest's `[bin]` names, else `src/main.av`
@@ -1196,18 +1178,17 @@ impl AvraPackage {
     /// The refusals `rs`, each said at the item that breaks it, or at the place in it the refusal names.
     fn said_at_items(rs: List<AvraRefusal>) -> List<AvraPlacedSaid> {
         let files = self.sources()
-        [AvraPlacedSaid {
-            file: self.in_package(files[r.file]),
-            voice: r.voice,
-            span: placed_within(self.item_span(files[r.file], r.item), r.place),
-        } for r in rs]
+        [self.said_at_item(files[r.file], r) for r in rs]
     }
+
+    /// The refusal `r` of the file `file`, said at the item that breaks it, or at the place in it the refusal names.
+    fn said_at_item(file: AvraSourceFile, r: AvraRefusal) -> AvraPlacedSaid { AvraPlacedSaid { file: self.in_package(file), voice: r.voice, span: placed_within(self.item_span(file, r.item), r.place) } }
 
     /// Everything this package is refused, said where it stands: what its files do not read, what its manifest breaks, each
     /// law they break, each place they hold two types that cannot be one, and each `use` a companion a tool of its generators compiles
     /// writes beyond that tool's key, in any package it reads.
     fn checked() -> List<AvraPlacedSaid> {
-        self.judged_from([AvraPart.Package, AvraPart.Tests])
+        self.judged_from(WHOLE_PACKAGE)
         self.checked_whole()
     }
 
@@ -1371,7 +1352,6 @@ impl AvraPackage {
             layout: (i, h) -> self.layout_in(keys[i], h),
             filled: (i, h) -> self.filled_in(keys[i], h),
             laid_named: (i, n) -> self.layer_laid_named(keys[i], n),
-            marked: (i, m) -> self.layer_marked(keys[i], m),
             reads: laid_at_home(),
         }
     }
@@ -1468,17 +1448,6 @@ impl AvraPackage {
             .Own(path) -> self.own_types_whole(path).values().flat_map(it.laid_named(name)),
             .Prelude or .Verbs -> self.layer(key).laid_named(name),
             .Taken(_) or .Carried(_) or .Beyond(_) -> self.rows_named(key, name).filter(it.lays).map(it.head),
-        }
-    }
-
-    /// The heads the layer `key` of this package's files declares wearing the type mark `mark`.
-    @question
-    fn layer_marked(key: AvraLayerKey, mark: string) -> List<SyntaxHead> {
-        match key {
-            .Directory(dir) -> self.standing_marked(dir, mark),
-            .Own(path) -> self.own_types_whole(path).values().flat_map(it.marked(mark)),
-            .Prelude or .Verbs -> self.layer(key).marked(mark),
-            .Taken(_) or .Carried(_) or .Beyond(_) -> self.rows_whole(key).filter(it.marks.has(mark)).map(it.head),
         }
     }
 
@@ -1687,14 +1656,8 @@ impl AvraPackage {
         )
     }
 
-    /// What each item of the file `file` offers, item by item: an edit inside an item moves nothing.
-    @question
-    fn item_faces(file: AvraSourceFile) -> List<List<AvraFace>> {
-        let words = self.words(file)
-        self
-            .piece_texts(file, self.pieces(file))
-            .map((t) -> self.signature(t, words).items.map(it.face))
-    }
+    /// What each item of the file `file` offers, item by item.
+    fn item_faces(file: AvraSourceFile) -> List<List<AvraFace>> { self.offered(file).by_item() }
 
     /// The text of each of the pieces `pieces` of the file `file`, its own text read once.
     fn piece_texts(file: AvraSourceFile, pieces: List<SyntaxPiece>) -> List<string> {
@@ -1949,7 +1912,7 @@ impl AvraPackage {
             args: (f.marks.get(mark) ?? []).map((a) -> self.mark_value(placed, a)),
             ty: self.read_through(p, f.signature?.spelled(placed.renamed)?.ty),
             gathered: g,
-            face: if g.faced() { self.declaration_value(p, f.declared.name ?? "", self.name) } else { null },
+            face: if g.faced() { self.declaration_value(p, f.declared.name ?? "", self.name, part_of(p.path())) } else { null },
             kind: f.declared.kind,
         } for p in files if self.file_faces(p).wears(mark) for placed in [self.placed(p)] for f in placed.faces if f.marks.has(mark) for g in [gathered_of(f.declared.kind)] for s in gathered_symbols(g, f, placed, self.verb_file_of(p), self.name)]
     }
@@ -2026,7 +1989,9 @@ impl AvraPackage {
         } else {
             self.standing_in(directory_of(e)).map(it.path())
         }
-        self.sources().filter((p) -> library.contains(p) || near.contains(p.origin().path()))
+        self.with_companions(
+            self.listed().filter((p) -> library.contains(p) || near.contains(p.path())),
+        )
     }
 
     /// Each package the files `files` of this package import, once.
@@ -2238,22 +2203,11 @@ impl AvraPackage {
     }
 
     /// What each item of the file `file` is known by there, in order.
-    fn item_names(file: AvraSourceFile) -> List<AvraItemName> {
-        names_in_order(
-            self
-                .item_faces(file)
-                .map(
-                    (faces) -> faces.first()?.declared ?? AvraDeclared {
-                        kind: AvraItemKind.Statement,
-                        name: null,
-                    },
-                ),
-        )
-    }
+    fn item_names(file: AvraSourceFile) -> List<AvraItemName> { names_in_order(self.offered(file).declared()) }
 
     /// The block words the package declares: each grammar its files name.
     @question
-    fn grammars() -> List<string> { self.listed().flat_map(self.declared_words) }
+    fn grammars() -> List<string> { self.written_in(AvraPart.Package).flat_map(self.declared_words) }
 
     /// The verbs this package's files of verbs give the language's own types, by type.
     @question
@@ -2368,7 +2322,11 @@ impl AvraPackage {
 
     /// The block words the file `file` reads: those it imports, and those it declares.
     @question
-    fn words(file: AvraSourceFile) -> List<string> { self.imported_words(file).concat(grammars_declared(self.text(file))) }
+    fn words(file: AvraSourceFile) -> List<string> { self.imported_words(file).concat(self.own_words(file)) }
+
+    /// The block words the file `file` declares, read from its tokens before any item of it is.
+    @question
+    fn own_words(file: AvraSourceFile) -> List<string> { grammars_declared(self.text(file)) }
 
     /// Each place the file `file` holds two types that cannot be one, what it sees declared known.
     fn mistyped(file: AvraSourceFile) -> List<AvraSaid> { self.typing_said(file).refused }
@@ -2399,17 +2357,17 @@ impl AvraPackage {
     /// which are programs of their own.
     @question
     fn unread_placed() -> List<AvraPlacedSaid> {
-        [self.placed_said(p, s) for p in self.sources() if !in_tests(p.path()) for s in self.unread(p)]
+        [self.placed_said(p, s) for p in self.files_in([AvraPart.Package]) for s in self.unread(p)]
     }
 
     /// Each annotation of the files of the parts `parts` of this package whose generator could not run, said where its
     /// item stands.
     @question
-    fn unmade_placed(parts: List<AvraPart>) -> List<AvraPlacedSaid> { self.said_at_items(self.generators_refused(parts)) }
+    fn unmade_placed(parts: List<AvraPart>) -> List<AvraPlacedSaid> { [self.said_at_item(f, r) for f in self.files_in(parts.filter(!it.reached())) for r in self.generator_refused(f)] }
 }
 
 /// The text of the piece `p` of the file written `text`.
-fn piece_text(text: string, p: SyntaxPiece) -> string { text.substring(p.item.from, p.item.to) }
+export fn piece_text(text: string, p: SyntaxPiece) -> string { text.substring(p.item.from, p.item.to) }
 
 /// The pieces `pieces` of the file written `text`, as one definition.
 export fn definition_of(text: string, pieces: List<SyntaxPiece>) -> AvraDefinition {
@@ -2547,7 +2505,7 @@ export fn defining_in(name: AvraSymbol, package: string, parts: List<AvraPart>) 
 }
 
 /// The parts of its package a reader of `name` reads: the tests too where it is declared among them.
-export fn parts_read(name: AvraSymbol) -> List<AvraPart> { if homed_in_tests(name) { [AvraPart.Package, AvraPart.Tests] } else { [AvraPart.Package] } }
+export fn parts_read(name: AvraSymbol) -> List<AvraPart> { if homed_in_tests(name) { WHOLE_PACKAGE } else { [AvraPart.Package] } }
 
 /// Whether `name`'s head is declared in a package's tests.
 export fn homed_in_tests(name: AvraSymbol) -> bool {
@@ -2583,15 +2541,21 @@ impl AvraPart {
     }
 }
 
+/// A package whole, its library before its tests.
+export const WHOLE_PACKAGE: List<AvraPart> = [AvraPart.Package, AvraPart.Tests]
+
 /// The part of its package the file or directory at `path` stands in.
 export fn part_of(path: string) -> AvraPart { if in_tests(path) { AvraPart.Tests } else { AvraPart.Package } }
 
 /// The parts of its package the file or directory at `path` reads: the package's outside its tests, and the tests'
 /// too where it stands among them.
-export fn parts_at(path: string) -> List<AvraPart> {
-    match part_of(path) {
+export fn parts_at(path: string) -> List<AvraPart> { parts_under(part_of(path)) }
+
+/// The parts of its package a file of the part `part` reads.
+export fn parts_under(part: AvraPart) -> List<AvraPart> {
+    match part {
         .Package -> [AvraPart.Package],
-        .Tests -> [AvraPart.Package, AvraPart.Tests],
+        .Tests -> WHOLE_PACKAGE,
         .Reached(_) -> [AvraPart.Package],
     }
 }
@@ -2672,13 +2636,6 @@ export fn stands_alone(k: AvraItemKind) -> bool {
         .Fn or .Type or .Enum or .Trait or .Impl or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State -> true,
         .Statement -> false,
     }
-}
-
-/// Whether the file read as `s` takes `name` from another package: an import naming the file's own package by name
-/// takes it from home.
-fn foreign(s: AvraSurface, name: string) -> bool {
-    let i? = s.taking(name) else { return false }
-    i.package != null && i.package != s.home?.package
 }
 
 // ── voices ──

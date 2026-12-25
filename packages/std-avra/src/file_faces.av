@@ -5,7 +5,7 @@ use @std.engine.marks.{by_key, question}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists, EngineKeyedParts}
 use @std.syntax.{SyntaxHead, head_named}
-use items.{AvraSourceFile, AvraSurface}
+use items.{AvraDeclared, AvraFace, AvraItemKind, AvraSourceFile, AvraSurface}
 use layer_index.{AvraImportHeads, AvraLead, import_heads, lays_out, leads_of}
 use package.{AvraPackage, AvraPart}
 use types.{AvraFaceAt, AvraPassing, face_names, faces_by_name, name_passes, narrowed}
@@ -40,7 +40,54 @@ impl AvraFileFaces {
     fn wears(mark: string) -> bool { self.package.marks_worn(self.file).contains(mark) }
 }
 
+/// The faces the items of a file offer, in order, and how many of them each item does: a file that cuts into no item has
+/// none to count, whatever it offers as a whole.
+@Encoded
+export type AvraFacesOffered = { faces: List<AvraFace>, counts: List<int> }
+
+export impl AvraFacesOffered {
+    /// Where the faces of each item begin.
+    fn starts() -> List<int> {
+        mut from = 0
+        mut out: List<int> = []
+        for n in self.counts {
+            out.push(from)
+            from = from + n
+        }
+        out
+    }
+
+    /// The faces each item offers, item by item.
+    fn by_item() -> List<List<AvraFace>> { [[self.faces[k] for k in from..from + self.counts[at]] for at, from in self.starts()] }
+
+    /// What each item declares: its first, a statement where it offers none.
+    fn declared() -> List<AvraDeclared> {
+        [if self.counts[at] == 0 { AvraDeclared { kind: AvraItemKind.Statement, name: null } } else { self.faces[from].declared } for at, from in self.starts()]
+    }
+}
+
 export impl AvraPackage {
+    /// The faces the file `file` reads as, apart from what an edit inside an item moves.
+    fn faces(file: AvraSourceFile) -> List<AvraFace> { self.offered(file).faces }
+
+    /// What the items of the file `file` offer: kept a second time only where it imports a block word.
+    fn offered(file: AvraSourceFile) -> AvraFacesOffered { if self.imported_words(file).is_empty() { self.own_faces(file) } else { self.worded_faces(file) } }
+
+    /// What each item of the file `file` offers, read with the block words it declares alone. One answer a file, so an edit
+    /// that moves no item's face asks none of its readers again.
+    @question
+    fn own_faces(file: AvraSourceFile) -> AvraFacesOffered { self.faces_with(file, self.own_words(file)) }
+
+    /// What each item of the file `file` offers, read with the block words it imports beside its own.
+    @question
+    fn worded_faces(file: AvraSourceFile) -> AvraFacesOffered { self.faces_with(file, self.words(file)) }
+
+    fn faces_with(file: AvraSourceFile, words: List<string>) -> AvraFacesOffered {
+        let offered = [self.signature(t, words).items.map(it.face) for t in self.item_texts(file, words).values()]
+        let cut = !self.item_cuts(file, words).items.is_empty()
+        AvraFacesOffered { faces: offered.flatten(), counts: if cut { offered.map(it.length) } else { [] } }
+    }
+
     /// The faces of the file `file`, by name.
     fn file_faces(file: AvraSourceFile) -> AvraFileFaces { AvraFileFaces { package: self, file: file } }
 
@@ -95,10 +142,10 @@ export impl AvraPackage {
         by
     }
 
-    /// Each name this package's files pass on by `export use`, by the name it is passed as.
+    /// Each name the files of the part `part` of this package pass on by `export use`, by the name it is passed as.
     @question
     @union_by_key(AvraPackage.passings_in)
-    fn passes() -> EngineKeyedLists<AvraSourceFile, string, AvraPassing> { EngineKeyedLists { parts: self.listed() } }
+    fn passes(part: AvraPart) -> EngineKeyedLists<AvraSourceFile, string, AvraPassing> { EngineKeyedLists { parts: self.written_in(part) } }
 
     /// Each name the file `file` passes on by `export use`, by the name it is passed as.
     @question

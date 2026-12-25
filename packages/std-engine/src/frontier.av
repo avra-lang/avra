@@ -179,16 +179,21 @@ fn held_in(graph: EngineGraph) -> List<EngineHeld> { [EngineHeld { key: graph.ke
 impl Engine {
     /// What this engine holds that its store keeps for the processes after this one, kept as the frontier `name` of the
     /// program at `root` — as `frontier_named` names it — and as the last run of `program`, where one is named, wherever a
-    /// checkout of it stands: the one each replaces kept as the one before. It reads and writes this frontier alone: a
-    /// compaction reads every frontier the store keeps, so it is the store's own job (`outgrown` says when one is owed),
-    /// never a keeper's.
-    fn kept_frontier(name: string, root: string? = null, program: string? = null) {
-        self.kept_as(frontier_named(name, root), root, frontier_shared(name, program))
+    /// checkout of it stands, and of its `kind`, where that is: the one each replaces kept as the one before. It reads and
+    /// writes this frontier alone: a compaction reads every frontier the store keeps, so it is the store's own job (`outgrown`
+    /// says when one is owed), never a keeper's.
+    fn kept_frontier(
+        name: string,
+        root: string? = null,
+        program: string? = null,
+        kind: string? = null,
+    ) {
+        self.kept_as(frontier_named(name, root), root, frontiers_shared(name, program, kind))
     }
 
-    /// What this engine holds kept as the frontier `name`, kept by the program at `root`, and as `shared`, kept by no
-    /// checkout: both name one blob, and in one turn.
-    fn kept_as(name: string, root: string?, shared: string? = null) {
+    /// What this engine holds kept as the frontier `name`, kept by the program at `root`, and as each of `shared`, kept by no
+    /// checkout: all name one blob, and in one turn.
+    fn kept_as(name: string, root: string?, shared: List<string> = []) {
         self.traces_told()
         self.order_held()
         self.graph.get().all_told()
@@ -201,10 +206,10 @@ impl Engine {
             () -> {
                 if self.laid_meanwhile(name, f) { return }
                 self.named_anew(
-                    if shared == null { [name] } else { [name, shared!] },
+                    [name, ..shared],
                     () -> {
                         self.frontier_replaced(name, now)
-                        if shared != null { self.frontier_replaced(shared!, now) }
+                        for s in shared { self.frontier_replaced(s, now) }
                     },
                 )
             },
@@ -212,7 +217,7 @@ impl Engine {
         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
         let at_ms = wall_secs() * 1000
         self.kept_by(name, root, at_ms)
-        if shared != null { self.kept_by(shared!, null, at_ms) }
+        for s in shared { self.kept_by(s, null, at_ms) }
     }
 
     /// The frontier `name` named `now`, the one it names as it stands kept as the one before: to be asked in turn, so the one
@@ -851,12 +856,14 @@ impl Engine {
     }
 
     /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it — or, where none is whole, the
-    /// last run of `program` in any checkout: what it held is held again, and what read an input whose stamp moved, or that
-    /// this program cannot ask, is let go.
-    fn resumed(name: string, root: string? = null, program: string? = null) {
-        let shared = frontier_shared(name, program)
-        let own = self.begun_whole(frontier_named(name, root), root)
-        let up? = if own != null || shared == null { own } else { self.begun_whole(shared!, null) } else { return }
+    /// last run of `program` in any checkout, else of any program of its `kind`: what it held is held again, and what read an
+    /// input whose stamp moved, or that this program cannot ask, is let go.
+    fn resumed(name: string, root: string? = null, program: string? = null, kind: string? = null) {
+        let up? = self.begun_whole(frontier_named(name, root), root) ?? frontiers_shared(
+            name,
+            program,
+            kind,
+        ).find_map((s) -> self.begun_whole(s, null)) else { return }
         let blob = up.blob
         let taken = up.taken
         self.revision.set(taken.revision + 1)
@@ -1257,11 +1264,13 @@ fn frontier_named(name: string, root: string?) -> string {
     "${name} ${r}"
 }
 
-/// The name the last run of `program` is kept under as the frontier `name`, whichever checkout ran it; none where no
-/// program is named.
-fn frontier_shared(name: string, program: string?) -> string? {
-    let p? = program else { return null }
-    "${name} of ${p}"
+/// The names the last run of `program`, and of any program of its `kind`, are kept under as the frontier `name`, whichever
+/// checkout ran it, the nearest first: none of one not named.
+fn frontiers_shared(name: string, program: string?, kind: string?) -> List<string> {
+    [n! for n in [
+        if program == null { null } else { "${name} of ${program!}" },
+        if kind == null { null } else { "${name} of any ${kind!}" },
+    ] if n != null]
 }
 
 /// Where the program at `root` stands, by the one name a place is known by; none where no program is named.

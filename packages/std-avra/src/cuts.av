@@ -3,7 +3,15 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{by_key, question}
 use @std.engine.says_places.{says_places}
-use @std.syntax.{NO_KIND, SyntaxItem, SyntaxKind, SyntaxPiece, SyntaxTree, is_trivia}
+use @std.syntax.{
+    NO_KIND,
+    SyntaxItem,
+    SyntaxKind,
+    SyntaxMemberRead,
+    SyntaxPiece,
+    SyntaxTree,
+    is_trivia,
+}
 use avra.{
     AVRA,
     parse_avra_rule_id_const_,
@@ -22,6 +30,7 @@ use package.{
     is_spec,
     laid_end_to_end,
     loose_instance_piece,
+    piece_text,
     stands_alone_piece,
 }
 
@@ -33,6 +42,9 @@ const SPECS_END: string = "specs_ended()"
 @Encoded
 export type AvraCuts = { items: List<SyntaxItem>, arms: bool, consts: bool }
 
+/// The least text an impl is read of by its methods: a shorter one reads whole sooner than it is laid out.
+const BY_METHODS: int = 4096
+
 /// The rules that begin a task or a deadline.
 const ARMING: List<SyntaxKind> = [
     parse_avra_rule_id_spawn_,
@@ -40,13 +52,16 @@ const ARMING: List<SyntaxKind> = [
     parse_avra_rule_id_within_,
 ]
 
-/// Whether a node of `t` stands by a rule that begins a task or a deadline: a name, a text or a comment of its word is no
-/// such node.
-fn arms(t: SyntaxTree) -> bool { (0..t.count()).any((e) -> ARMING.contains(t.rule_of(e) ?? NO_KIND)) }
+/// How many nodes of `t`, the tree of `text`, stand by one of `rules`: a name, a text or a comment of the word a rule opens
+/// with is no such node, and a text without that word holds none.
+fn standing_by(rules: List<SyntaxKind>, text: string, t: SyntaxTree) -> int {
+    let sought = rules.filter((rule) -> text.contains(AVRA.opens_with(rule) ?? ""))
+    if sought.is_empty() { 0 } else { [e for e in 0..t.count() if sought.contains(t.rule_of(e) ?? NO_KIND)].length }
+}
 
-/// Whether the item `t` holds a const inside it: one that is no item of its own.
-fn holds_const(t: SyntaxTree) -> bool {
-    let n = [e for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_const_].length
+/// Whether the item `t`, the tree of `text`, holds a const inside it: one that is no item of its own.
+fn holds_const(text: string, t: SyntaxTree) -> bool {
+    let n = standing_by([parse_avra_rule_id_const_], text, t)
     n > 1 || n == 1 && !statements(t).any(it.decl()?.const_() != null)
 }
 
@@ -56,8 +71,13 @@ export impl AvraPackage {
     @question
     @says_places("a cut is where an item begins and ends")
     fn item_cuts(file: AvraSourceFile, words: List<string>) -> AvraCuts {
-        let pieces = AVRA.read_items(self.text(file), words, (t) -> self.item_tree(t, words))
-        AvraCuts { items: pieces.map(it.item), arms: pieces.any((p) -> arms(p.tree)), consts: pieces.any((p) -> holds_const(p.tree)) }
+        let text = self.text(file)
+        let pieces = AVRA.read_items(text, words, (t) -> self.item_tree(t, words))
+        AvraCuts {
+            items: pieces.map(it.item),
+            arms: pieces.any((p) -> standing_by(ARMING, piece_text(text, p), p.tree) > 0),
+            consts: pieces.any((p) -> holds_const(piece_text(text, p), p.tree)),
+        }
     }
 
     /// The items `cuts` of `text`, each read by its own text with the block words `words`.
@@ -75,6 +95,17 @@ export impl AvraPackage {
     fn cut_joined(text: string, cuts: List<SyntaxItem>, words: List<string>) -> SyntaxTree {
         if cuts.is_empty() { return self.item_tree(text, words) }
         AVRA.joined(text, cuts, self.cut_pieces(text, cuts, words).map(it.tree))
+    }
+
+    /// The tree of the impl written `text`, its block words `words`, made of each method's as it stands alone, which is kept for
+    /// its definition: an edit in one parses no other. None for any other text, and where a method does not read alone.
+    fn methods_joined(text: string, words: List<string>) -> SyntaxTree? {
+        if text.length < BY_METHODS || !text.contains("impl ") { return null }
+        AVRA.read_by_members(
+            text,
+            words,
+            (header, body) -> if header.contains("impl ") { method_read(self.item_tree(method_alone(header, body), words)) } else { null },
+        )
     }
 
     /// The top level of the file `file`, cut once a file, however many units it lowers to.
@@ -158,6 +189,9 @@ export fn nths_of<T>(xs: List<T>) -> List<int> {
     out
 }
 
+/// The method written `body` alone under the header `header` of its impl, which ends by its opening brace.
+export fn method_alone(header: string, body: string) -> string { "${header}\n${body}\n}" }
+
 /// The definitions of the impl the piece `p` of the file written `text` holds, cut as `cut`: each method alone under the
 /// impl's header, in order.
 export fn method_definitions(text: string, p: SyntaxPiece, cut: AvraMethodCut) -> List<
@@ -166,7 +200,7 @@ export fn method_definitions(text: string, p: SyntaxPiece, cut: AvraMethodCut) -
     let piece = text.substring(p.item.from, p.item.to)
     let header = piece.substring(0, cut.opens + 1)
     [AvraDefinition {
-        texts: ["${header}\n${body}\n}"],
+        texts: [method_alone(header, body)],
         segments: [
             AvraSegment { text_at: 0, file_at: p.item.from, length: header.length },
             AvraSegment {
@@ -181,6 +215,16 @@ export fn method_definitions(text: string, p: SyntaxPiece, cut: AvraMethodCut) -
             },
         ],
     } for m in cut.methods for body in [piece.substring(m.span.from, m.span.to)]]
+}
+
+/// The method the tree `t` of an impl holds alone; none where it holds anything else or does not read.
+fn method_read(t: SyntaxTree) -> SyntaxMemberRead? {
+    let stmts = statements(t)
+    if t.broken() || stmts.length != 1 { return null }
+    let block? = stmts[0].decl()?.impl_()?.block() else { return null }
+    let held = block.stmt()
+    if held.length != 1 || held[0].decl()?.fn_() == null { return null }
+    SyntaxMemberRead { tree: t, run: block.at, at: held[0].at }
 }
 
 /// An impl's block as its methods cut it: where its two braces stand in the impl's text, and each method.
