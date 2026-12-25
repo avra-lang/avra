@@ -402,7 +402,14 @@ debuggers() {
   command -v gdb >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gdb > "$W/gdb.log" 2>&1
   said "debuggers: $(command -v lldb gdb | tr '\n' ' ')"
 }
-debuggers &
+# what a page's module is made with, beside the LLVM the system carries: its C library, its builtins and wasm-opt. A page's spec is red without
+page_tools() {
+  v=$(ls -d /usr/lib/llvm-* 2>/dev/null | sort -V | tail -1); v=${v##*-}
+  command -v wasm-opt >/dev/null && [ -f /usr/include/wasm32-wasi/stdio.h ] || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends wasi-libc "lld-$v" "libclang-rt-$v-dev-wasm32" binaryen > "$W/page.log" 2>&1
+  said "a page's tools: $(command -v wasm-opt "wasm-ld-$v" | tr '\n' ' ')"
+}
+# one after the other, since apt lets in one at a time
+{ page_tools; debuggers; } &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
 bash "$W/disk.sh" swap > /dev/null 2>&1 &
 touch "$W/used"
