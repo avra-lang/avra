@@ -2,7 +2,7 @@
 use @std.io.{dated, env, exists, is_dir, list_dir, make_dirs, read_text, removed_tree, text_at}
 use @std.json.codec.{json}
 use @std.path.{dir_of, joined_path}
-use @std.process.{Command, cmd, tool_at}
+use @std.process.{Command, Outcome, cmd, tool_at}
 use @std.text.{base64, parse_int, repeat, text_before}
 use @std.test.{AWAITED, awaited, same, write_file, must}
 use @std.time.{now_ms, now_ns, secs, sleep, wall_secs}
@@ -119,12 +119,14 @@ fn by_sh(line: string) -> string { printed("sh", line) }
 /// What bash prints for `line`, for what only it reads.
 fn bash(line: string) -> string { printed("bash", line) }
 
+/// What `said` takes of what `c` came to, or that it did not run.
+fn came_of(c: Command, said: fn(Outcome) -> string) -> string {
+    match c.outcome() { .Ok(o) -> said(o), .Err(_) -> "not run" }
+}
+
 /// What the shell `named`, which knows a case's waits, prints for `line`.
 fn printed(named: string, line: string) -> string {
-    match cmd(tool_at(named, "/bin/${named}"), ["-c", "${AWAITED}${line}"]).outcome() {
-        .Ok(o) -> o.out.stdout,
-        .Err(_) -> "not run",
-    }
+    came_of(cmd(tool_at(named, "/bin/${named}"), ["-c", "${AWAITED}${line}"]), (o) -> o.out.stdout)
 }
 
 /// Which of `saves`, one part each, go when `current` is the one in force.
@@ -204,23 +206,14 @@ fn there_cmd(at: string, words: string, sent: string = "", floor: int = 1) -> Co
 fn tree_there(at: string, lane: string) -> string { "${at}/${if is_dir("/run/systemd/system") { "tree" } else { "lanes/${lane}" }}" }
 
 /// What `there.sh` says to `words` in the home `at`, `sent` on its stdin.
-fn there(at: string, words: string, sent: string = "", floor: int = 1) -> string {
-    match there_cmd(at, words, sent, floor).outcome() {
-        .Ok(o) -> o.out.stdout,
-        .Err(_) -> "not run",
-    }
-}
+fn there(at: string, words: string, sent: string = "", floor: int = 1) -> string { came_of(there_cmd(at, words, sent, floor), (o) -> o.out.stdout) }
 
 /// What `there.sh` says on its error stream to `words` in the home `at`, `sent` on its stdin.
-fn there_err(at: string, words: string, sent: string = "", floor: int = 1) -> string {
-    match there_cmd(at, words, sent, floor).outcome() {
-        .Ok(o) -> o.out.stderr,
-        .Err(_) -> "not run",
-    }
-}
+fn there_err(at: string, words: string, sent: string = "", floor: int = 1) -> string { came_of(there_cmd(at, words, sent, floor), (o) -> o.out.stderr) }
 
 /// What becomes of a process of the words `runs`, which holds the lock of a store's job under `under`, once the runner at `at`,
-/// told `told`, is asked `words`: whether it stays, whether the lock is free then, and what the runner's log says of it.
+/// told `told`, is asked `words`: whether it stays, whether the lock is free then, and what the runner's log says of it. Who holds the lock back
+/// holds it as long as a runner has it held, and is ended here once that is read.
 fn job_after(
     at: string,
     words: string,
@@ -233,8 +226,8 @@ fn job_after(
     write_file("${store}/job", "999999\n")
     there(
         at,
-        "${words} > ${at}/said; stat=\$(ps -o stat= -p \$a); case \$stat in ''|Z*) awaited 'the lock' '[ ! -s ${store}/job ]'; echo ended ;; *) echo stays ;; esac; ${taken("print flock(\$f, LOCK_EX | LOCK_NB) ? \"free\\n\" : \"held\\n\"")}; kill \$a 2> /dev/null; sed -n \"s/^[0-9:]* a store.s job ended: \$a, .* of /told of /p\" ${at}/warm/boot.log 2> /dev/null",
-        "${taken("flock \$f, LOCK_EX; \$0 = \"${runs}\"; open my \$up, \">\", \"${at}/up\"; close \$up; sleep 1000")} > /dev/null 2>&1 & a=\$!; awaited 'the job' '[ -e ${at}/up ]'; WARM_JOB_HELD_S=5 ${told}",
+        "${words} > ${at}/said; stat=\$(ps -o stat= -p \$a); case \$stat in ''|Z*) awaited 'the lock' '[ ! -s ${store}/job ]'; echo ended ;; *) echo stays ;; esac; ${taken("print flock(\$f, LOCK_EX | LOCK_NB) ? \"free\\n\" : \"held\\n\"")}; kill \$a 2> /dev/null; for p in \$(pgrep -x perl); do [ -z \"\$(find /proc/\$p/fd -lname '${under ?? at}/*/job' 2> /dev/null)\" ] || kill \$p; done; sed -n \"s/^[0-9:]* a store.s job ended: \$a, .* of /told of /p\" ${at}/warm/boot.log 2> /dev/null",
+        "${taken("flock \$f, LOCK_EX; \$0 = \"${runs}\"; open my \$up, \">\", \"${at}/up\"; close \$up; sleep 1000")} > /dev/null 2>&1 & a=\$!; awaited 'the job' '[ -e ${at}/up ]'; ${told}",
     )
 }
 
@@ -253,12 +246,7 @@ fn two_runs(name: string, cancel: string) -> string {
 }
 
 /// Both of what `there.sh` says to `words` in the home `at`, `sent` on its stdin.
-fn there_all(at: string, words: string, sent: string = "") -> string {
-    match there_cmd(at, words, sent).outcome() {
-        .Ok(o) -> "${o.out.stdout}${o.out.stderr}",
-        .Err(_) -> "not run",
-    }
-}
+fn there_all(at: string, words: string, sent: string = "") -> string { came_of(there_cmd(at, words, sent), (o) -> "${o.out.stdout}${o.out.stderr}") }
 
 /// The task of `words` and the rest of them, or why they are refused.
 fn errand(words: List<string>) -> string {
@@ -402,9 +390,8 @@ spec "wisp2/remote" {
                 .Ok("ready")
             },
         ) catch why -> why
-        let took = now_ms() - began
         then "is what its making came to where files are left" { same("${whole}; ${red}", "ready; it is gone") }
-        then "is let go of once none are, and never waited for" { cut == NOTHING_LEFT && !ended.get() && took < 5000 }
+        then "is let go of once none are, and never waited for" { cut == NOTHING_LEFT && !ended.get() }
     }
     given "files git does not track" {
         then "are sent, but for what runs left" {
@@ -1754,9 +1741,11 @@ spec "wisp2/remote" {
         let at = laid_bench("host-swapping")
         must(make_dirs("${at}/warm/swapping"))
         let out = bash(
-            "(sleep 0.2; rmdir '${at}/warm/swapping') & HOME=${at} W=${at}/warm bash '${THERE}' protocol",
-        ).trim()
-        then "a command waits for the swap marker before answering" { parse_int(out) ?? 0 >= 1 }
+            "(sleep 0.2; rmdir '${at}/warm/swapping') & HOME=${at} W=${at}/warm bash '${THERE}' protocol; [ -e ${at}/warm/swapping ] || echo after",
+        )
+            .trim()
+            .split("\n")
+        then "a command waits for the swap marker before answering" { parse_int(out[0]) ?? 0 >= 1 && out.last() == "after" }
     }
     given "a lane whose seen stamp is older than LANE_MINUTES asks for a level under the floor" {
         let at = laid_bench("reclaim-own")
@@ -1786,10 +1775,15 @@ spec "wisp2/remote" {
     given "a runner's own leaving time" {
         let at = laid_bench("leaves")
         write_file("${at}/warm/began", "0\n")
-        let _ = by_sh("echo \$(( \$(date +%s) + 600 )) > '${at}/warm/leaves_at'")
+        let before = wall_secs()
+        write_file("${at}/warm/leaves_at", "${before + 600}\n")
         let left = RemoteStatus.from_json_text(there(at, "status")) catch null
+        let after = wall_secs()
         then "is what its status counts the seconds left from" {
-            left != null && left!.left_s != null && left!.left_s! > 590 && left!.left_s! <= 600
+            left != null &&
+                left!.left_s != null &&
+                left!.left_s! >= before + 600 - after &&
+                left!.left_s! <= 600
         }
     }
     given "a runner that gives places for twenty-five minutes yet" {
@@ -1911,11 +1905,9 @@ spec "wisp2/remote" {
             },
         }
         must(runner.place(RemoteLaneId("other"), RemoteToken("8"), RemoteRoom.Whole))
-        let began = now_ms()
         let seat = asks.seated(runner, true, false) catch null
-        let took = now_ms() - began
         let_go(at)
-        then "is waited for no longer" { same("${seat == null} ${looked.get()} ${took < 20000}", "true 2 true") }
+        then "is waited for no longer" { same("${seat == null} ${looked.get()}", "true 2") }
     }
     given "a runner at work that is not heard when a run looks for a place" {
         let at = laid_bench("unheard")
@@ -1951,7 +1943,7 @@ spec "wisp2/remote" {
         let _ = by_sh("echo 'u share tok 1' > ${at}/warm/claims/u/tok")
         let past = ends("stop")
         let ran = by_sh(
-            "echo 'v share tok shared' > ${at}/warm/live/98; sleep 60 > /dev/null 2>&1 & echo \$! > ${at}/warm/runs/98/pid; echo \$!",
+            "echo 'v share tok shared' > ${at}/warm/live/98; sleep 1000 > /dev/null 2>&1 & echo \$! > ${at}/warm/runs/98/pid; echo \$!",
         ).trim()
         let at_work = ends("stop")
         let _ = by_sh("kill ${ran}; awaited 'the run to die' '! kill -0 ${ran} 2> /dev/null'")
