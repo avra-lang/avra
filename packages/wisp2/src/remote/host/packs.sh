@@ -171,7 +171,7 @@ trunk_grown() { # <commit> <dir> <root>
   stepped "sent, asked again and verified"; cat "$w/held"; echo "$steps"
   echo "ready $mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s, the last of $(wc -l < "$w/chain") packs: $root"
 }
-# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, checked, linked whole and as a development
+# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler and std-avra, each checked, and the compiler linked whole and as a development
 # build, whose objects an edit's build links; and of each package the lanes ask most of one spec, the one of the whole package
 # where it has it, else the first; and each tool that runs a generator for the compiler's build. A tool's build is kept by where
 # the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
@@ -199,6 +199,7 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
     built packages/avra3 packages/avra3
     built check-of-packages/avra3 check packages/avra3
+    [ ! -d packages/std-avra/src ] || built check-of-packages/std-avra check packages/std-avra
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue
       s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
@@ -212,7 +213,7 @@ packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *bu
 # build is missing works out a hundred thousand.
 WORKED_MOST=${WARM_WORKED_MOST:-2000}
 # Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
-# within HELD_S found too little. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
+# within HELD_S found too little. A command over many programs says a count for each process, and all are added. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
 # ten dearest. It ends by 2 where a build of it failed, which says nothing of what the store holds.
 held_whole() { # <compiler> <root> <dir>
   alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS FN_IN); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
@@ -225,7 +226,7 @@ held_told() { # <status> <most>
     / worked +found +again +query/ { on = 1; next }
     on && $2 ~ /%$/ && n < 10 { n++; rows = rows "\n  " $0; next }
     / CPU s / { on = 0 }
-    /^[0-9]+ questions worked out/ { worked = $1 }
+    /^[0-9]+ questions worked out/ { worked += $1 }
     { last = $0 }
     END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit status == 124 ? 1 : 2 } if (short) { print substr(dear, 2); exit 1 } }'
 }
