@@ -3,7 +3,10 @@
 //! the cut removed, and every other rule is shared; a copy's nodes are its original's, so a tree reads the same. A
 //! part ENCLOSED by literals — between a sequence's first literal and its last, `"(" expr ")"` — is not cut: there
 //! the delimiters already say where it ends, as a struct literal stands again inside a condition's parentheses.
-use shape.{SyntaxShape}
+//!
+//! A cut may name a PART OF A RULE (`expr - record.stmt`): the rule stands, and none of the items it is written of is that
+//! part, its own delimiters or not. So two readings of `name {` part at what stands after the `{`.
+use shape.{SyntaxShape, part_cut}
 
 /// Rules with every `x - y` read as rules of their own: the names and shapes, the written ones first, then each copy;
 /// and each rule's origin — the written rule whose nodes it makes.
@@ -58,22 +61,33 @@ impl SyntaxRestriction {
     /// no rule or token refused. So `a - b` and `b - a` are one restriction, and copy alike.
     mut fn checked(cut: List<string>) -> List<string> {
         for n in cut {
-            if !self.names.contains(n) && !self.kinds.contains(n) { self.refused.push(cuts_nothing(n)) }
+            if self.rank(n) < 0 { self.refused.push(cuts_nothing(n)) }
         }
         let ranks = [r for n in cut for r in [self.rank(n)] if r >= 0].sorted()
         [self.ranked(ranks[i]) for i in 0..ranks.length if i == 0 || ranks[i - 1] != ranks[i]]
     }
 
-    /// Where `name` is declared: a written rule's place, else past them a token's; -1 for neither.
+    /// Where `name` is declared: a written rule's place, else past them a token's, else past those a part's of a rule; -1 for
+    /// none.
     fn rank(name: string) -> int {
         let r = self.names.take(self.written).index_of(name)
         if r >= 0 { return r }
         let k = self.kinds.index_of(name)
-        if k >= 0 { self.written + k } else { -1 }
+        if k >= 0 { return self.written + k }
+        let named = name.split(".")
+        if named.length != 2 { return -1 }
+        let rules = self.names.take(self.written)
+        let rule = rules.index_of(named[0])
+        let part = rules.index_of(named[1])
+        if rule < 0 || part < 0 { -1 } else { self.written + self.kinds.length + rule * self.written + part }
     }
 
     /// The name declared at `rank`.
-    fn ranked(rank: int) -> string { if rank < self.written { self.names[rank] } else { self.kinds[rank - self.written] } }
+    fn ranked(rank: int) -> string {
+        let past = rank - self.written - self.kinds.length
+        if past >= 0 { return part_cut(self.names[past / self.written], self.names[past % self.written]) }
+        if rank < self.written { self.names[rank] } else { self.kinds[rank - self.written] }
+    }
 
     /// `shape` where none of `cut` can stand, each restriction in it read as the copies it names — cutting nothing, a
     /// shape's own restrictions are still read; none where every way through it needs a part cut.
@@ -117,7 +131,14 @@ impl SyntaxRestriction {
         if !self.names.contains(copy) {
             self.names.push(copy)
             self.origins.push(r)
-            self.shapes.push(SyntaxShape.Without(self.written_shapes[r], cut))
+            let parts = parts_cut(name, cut)
+            let shape = self.written_shapes[r]
+            self.shapes.push(
+                SyntaxShape.Without(
+                    if parts.is_empty() { shape } else { items_without(shape, parts) },
+                    cut,
+                ),
+            )
         }
         SyntaxShape.Ref(copy)
     }
@@ -136,7 +157,7 @@ impl SyntaxRestriction {
                 if j >= 0 { named_by[j].push(i) }
             }
         }
-        mut can = [self.refs[i].any((n) -> cut.contains(n)) for i in 0..rules.length]
+        mut can = [self.refs[i].any((n) -> cut.contains(n)) || !parts_cut(rules[i], cut).is_empty() for i in 0..rules.length]
         mut work = [i for i in 0..rules.length if can[i]]
         while !work.is_empty() {
             for i in named_by[work.pop()] {
@@ -148,6 +169,30 @@ impl SyntaxRestriction {
         }
         self.reaching.set(key, can)
         can
+    }
+}
+
+/// The parts `cut` takes from the rule `name` itself.
+fn parts_cut(name: string, cut: List<string>) -> List<string> {
+    let own = part_cut(name, "")
+    [c.substring(own.length, c.length) for c in cut if c.starts_with(own)]
+}
+
+/// What nothing matches: a choice of no branch.
+const NOTHING: SyntaxShape = SyntaxShape.Choice([], true)
+
+/// `shape` with each rule or token it names read without `parts`, between its delimiters too.
+fn items_without(shape: SyntaxShape, parts: List<string>) -> SyntaxShape {
+    match shape {
+        .Lit(_) or .Fold(_, _) -> shape,
+        .Ref(name) -> if parts.contains(name) { NOTHING } else { SyntaxShape.Without(shape, parts) },
+        .Seq(items) -> SyntaxShape.Seq(items.map(items_without(it, parts))),
+        .Choice(branches, ordered) -> SyntaxShape.Choice(branches.map(items_without(it, parts)), ordered),
+        .Many(item) -> SyntaxShape.Many(items_without(item, parts)),
+        .Maybe(item) -> SyntaxShape.Maybe(items_without(item, parts)),
+        .Sep(item, between, ended) -> SyntaxShape.Sep(items_without(item, parts), between, ended),
+        .Label(name, item) -> SyntaxShape.Label(name, items_without(item, parts)),
+        .Without(item, cut) -> SyntaxShape.Without(items_without(item, parts), cut),
     }
 }
 
@@ -175,6 +220,6 @@ fn enclosed(items: List<SyntaxShape>, i: int) -> bool {
 
 // ── voices ──
 
-fn cuts_nothing(name: string) -> string { "`- ${name}` cuts a name no token or rule has" }
+fn cuts_nothing(name: string) -> string { "`- ${name}` cuts a name no token, rule or part of a rule has" }
 
 fn cuts_all(item: string, cut: List<string>) -> string { "`${item} - ${cut.join(" - ")}` leaves nothing to match" }

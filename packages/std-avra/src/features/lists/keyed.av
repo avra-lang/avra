@@ -1,0 +1,118 @@
+//! SORTED BY ONE KEY: a member of the prelude marked `@by_key("m")` takes a compare of two, and `m` the key of one. Where the
+//! compare a call hands it puts two in order by one whole number each holds — `xs.sorted_by((a, b) -> a.at < b.at)` — the call
+//! is one of `m`, handed what reads that number: each key is asked once, and a radix sort compares none.
+//!
+//! THE TECHNIQUE: the key taken out of the compare, as a database reads `ORDER BY` off a column (Selinger et al., SIGMOD 1979).
+//!
+//! THE LAW THE SWAP RESTS ON: the compare is `<` or `>` over the same fields of each of its two, once of each, and reading
+//! them is quiet: a key that may trap is asked by a sort of one, which compares nothing. `<=` puts equals before each other,
+//! which is no order, so it is left as written. `>` is the order of the key's bits turned over, which keeps equals as they came.
+//!
+//! COST: a look at one closure for each call of a member so marked.
+use fitted.mod.{made_args}
+use @std.ir.{BoxKind, Layout, Operation, Reg}
+use @std.syntax.{FN, SyntaxHead, SyntaxType, head_named, made_type}
+use avra.{AvraArrow, AvraSeat, parse_avra_rule_id_arrow}
+use items.{AvraSymbol, AvraTypeMember}
+use layouts.{LIST, avra_element_type}
+use kernel.{AvraLowering as KernelLowering}
+use lowers.{AvraLowering, AvraSubject}
+
+/// The mark of a member that takes a compare of two: the member that takes the key of one.
+const BY_KEY: string = "by_key"
+
+const INT: SyntaxType = made_type(head_named("int"))
+
+/// A call a key serves: the member it is handed to, the closure written, its seat the key is read of, the node that reads it,
+/// and whether the most comes first.
+type AvraSortKey = { by: AvraTypeMember, closure: int, seat: int, read: int, falls: bool }
+
+export impl AvraLowering {
+    /// The call at `e` of the member `name` of the list at `at`, handed `given`, made of the member that takes its key; none
+    /// where no one key serves it.
+    fn called_by_key(e: int, at: AvraSubject, name: string, given: List<int>) -> Reg? {
+        let k? = self.sort_key(at, name, given) else { return null }
+        let list = self.read_as(self.written_type(at.node), name)
+        let element? = avra_element_type(list, self.laying) else { return null }
+        let me? = self.subject_value(at) else { return null }
+        let l? = self.laid(e) else { return null }
+        let code? = self.key_closure(k) else { return null }
+        let symbol = self.instanced_as(
+            self.member_reached(LIST, k.by) with { filled: k.by.filled },
+            k.by.scheme,
+            made_type(FN, [list, made_type(FN, [element, INT]), list]),
+            e,
+            list,
+        )
+        self.called(e, symbol, made_args([me, code]), l)
+    }
+
+    /// The key that serves a call of `name` on the list at `at`, handed `given`; none where the member is not marked, or the
+    /// closure it is handed is more than one key of each of two compared.
+    fn sort_key(at: AvraSubject, name: string, given: List<int>) -> AvraSortKey? {
+        if (at.late?.writes ?? false) || given.length != 1 || self.type_of(at.node).head() != LIST { return null }
+        let word? = self.owned(LIST, name).find_map(it.marks.get(BY_KEY)?.first()?.word()) else { return null }
+        let by? = self.owned(LIST, word).first() else { return null }
+        let c? = self.arrow_at(given[0]) else { return null }
+        let seats = c.seat()
+        let body? = c.expr()?.at else { return null }
+        if seats.length != 2 { return null }
+        let n = self.bared(body)
+        let sides = self.file.meant.tree.nodes_in(n)
+        let op = self.operation_at(n)
+        if sides.length != 2 || !(op == Operation.Lt || op == Operation.Gt) { return null }
+        let first? = self.seat_named(seats[0].at) else { return null }
+        let second? = self.seat_named(seats[1].at) else { return null }
+        let turned = self.read_in(sides[0]) == second
+        let mine = if turned { sides[1] } else { sides[0] }
+        let read? = self.key_fields(mine, first) else { return null }
+        if self.key_fields(if turned { sides[0] } else { sides[1] }, second) != read { return null }
+        AvraSortKey { by: by, closure: c.at, seat: seats[0].at, read: mine, falls: turned == (op == Operation.Lt) }
+    }
+
+    /// The fields the node `n` reads its whole number through, off the binding defined at `d`; none where it reads another
+    /// thing, or reading it is not quiet.
+    fn key_fields(n: int, d: int) -> List<string>? {
+        if self.read_in(n) != d || self.laying.seen(self.type_of(n)) != INT || !self.quiet(n) { return null }
+        let p? = self.postfix_at(n) else { return [] }
+        p.step().map(it.named()?.written() ?? "")
+    }
+
+    /// The node `n` stands for, past what is nothing but its one part.
+    fn bared(n: int) -> int {
+        let same? = self.passed_through(n) else { return n }
+        self.bared(same)
+    }
+
+    /// The arrow the node `n` is; none where it is another thing.
+    fn arrow_at(n: int) -> AvraArrow? {
+        let at = self.bared(n)
+        if self.file.meant.tree.rule_of(at) == parse_avra_rule_id_arrow { AvraArrow { tree: self.file.meant.tree, at: at } } else { null }
+    }
+
+    /// The closure that reads the key `k` of the one seat it takes, in place of the compare written there. It catches nothing.
+    fn key_closure(k: AvraSortKey) -> Reg? {
+        let symbol = self.lambda_at(self.definer, k.closure)
+        if self.first_filed(symbol) { self.key_code_filed(symbol, k) }
+        let code = self.code_of(symbol)
+        self.boxed_record(k.closure, Layout.Boxed(BoxKind.Closure), [code])
+    }
+
+    /// The unit `symbol` such a closure runs: the key read, its bits turned over where the most comes first.
+    fn key_code_filed(symbol: AvraSymbol, k: AvraSortKey) {
+        let body = self.fresh() with { definer: symbol, me: null, answer: INT, roots: [k.read] }
+        let _ = body.seated(Layout.Boxed(BoxKind.Closure))
+        let _ = body.lowered(k.seat)
+        let seats = body.layouts.get()
+        body.body_opened()
+        let read = body.lowered(k.read) ?? body.word(0)
+        let gives = if k.falls {
+            let ones = body.word(-1)
+            body.operated(Operation.BitXor, read, ones)
+        } else {
+            read
+        }
+        body.body_answers(gives)
+        self.units.push(body.unit(symbol, seats, Layout.Word))
+    }
+}

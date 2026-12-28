@@ -25,8 +25,8 @@ use @std.process.spent.{memory_live}
 use @std.time.{now_ns}
 
 /// When what one process owes comes to be worth cores: whether it works everything out itself, how many cores stand idle, and the
-/// processor time it has spent, each played by a spec; what it had spent as it began, whether it was found worth them, and how many
-/// questions it had worked out when the machine was last looked at (`shares_by_now`).
+/// processor time it has spent, each played by a spec; what it had spent as it began, whether it was found worth them, how many
+/// questions it had worked out when the machine was last looked at (`shares_by_now`), and the least a wave is to spare.
 export type EngineSharing = {
     alone: Cell<bool>,
     idle: Cell<fn() -> int>,
@@ -34,6 +34,7 @@ export type EngineSharing = {
     since: Cell<EngineCpuMicros>,
     worth: Cell<bool>,
     looked: Cell<int>,
+    least: Cell<EngineCpuMicros>,
 }
 
 /// Nothing owed yet.
@@ -45,6 +46,7 @@ export fn sharing_begun() -> EngineSharing {
         since: Cell.new(cpu_spent()),
         worth: Cell.new(false),
         looked: Cell.new(0),
+        least: Cell.new(WAVE_SPARES),
     }
 }
 
@@ -63,13 +65,12 @@ impl Engine {
     /// it is looked at once. Largest first is the caller's order to give. EACH IS ONE THE ASKER READS: it is read back
     /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
     /// let go by the next compaction, and worked out again after it. A core holding `room` octets more than it began with
-    /// takes no more. A list shorter than a wave costs, or that spares under `spares`, is left to who asks each (`worth_wave`).
+    /// takes no more. A list shorter than a wave costs (`worth_wave`) is left to who asks each.
     fn worked_ahead(
         of: EngineDefinition,
         questions: List<EngineAsk>,
         cores: int,
         room: int = CORE_ROOM,
-        spares: EngineCpuMicros = 0,
     ) {
         let was = ran_aside()
         defer ran_again(was)
@@ -77,7 +78,7 @@ impl Engine {
         let open = self.unsettled(questions.distinct_by(it.key.spelled()), (q) -> q)
         let wanted = [cores, open.length].min()! - 1
         // a refused place to draft ends the run here: said once, not by each core, and with none of the machine's budget taken
-        if wanted <= 0 || !self.worth_wave(open, wanted + 1, spares) { return }
+        if wanted <= 0 || !self.worth_wave(open, wanted + 1) { return }
         let _ = drafts_standing()
         let lent = jobs_taken(wanted)
         if lent > 0 {
@@ -158,11 +159,11 @@ impl Engine {
         )
     }
 
-    /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs, and more than `least`:
+    /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs, and no less than one is to spare:
     /// by how long what each waits for took when it was last worked out, one that several wait for told once. What no process
     /// timed is thought long.
-    fn worth_wave(owed: List<EngineAsk>, cores: int, least: EngineCpuMicros) -> bool {
-        let most = [self.wave_cost.get() ?? 0, least].max()!
+    fn worth_wave(owed: List<EngineAsk>, cores: int) -> bool {
+        let least = [self.wave_cost.get() ?? 0, self.sharing.least.get()].max()!
         mut told: Set<EngineHash> = Set.new()
         mut spared = 0
         for q in owed {
@@ -171,7 +172,7 @@ impl Engine {
             told.add(waits)
             let micros? = self.trace_last(waits)?.micros else { return true }
             spared = spared + micros * (cores - 1) / cores
-            if spared > most { return true }
+            if spared > least { return true }
         }
         false
     }
@@ -299,9 +300,9 @@ const CORES_JOINED: string = "the cores' work folded in"
 /// are begun; and a round handed out asks after every piece it goes to, most of which stand after an edit to a few files.
 export const WORTH_CORES: EngineCpuMicros = 3000000
 
-/// The least a wave of questions that ask others is to spare, whatever beginning one cost here: a core works out more than the questions
-/// it takes, so the waves of a small edit that held under a third of a second of work took longer together than that work.
-export const WAVE_SPARES: EngineCpuMicros = 250000
+/// The least a wave is to spare, whatever beginning one cost here: a core works out more than the questions it takes, so the waves of a
+/// small edit that held under a third of a second of work took longer together than that work.
+const WAVE_SPARES: EngineCpuMicros = 250000
 
 /// How many questions are worked out between two looks at what the machine has idle: a look costs some ten microseconds.
 const LOOK_EACH: int = 64

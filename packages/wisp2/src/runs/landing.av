@@ -55,7 +55,7 @@ use runs.edit.{WispEdit, WispSource}
 use runs.graphs.{WispGraphs, wide_told}
 use runs.peak.{peak_told}
 use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
-use runs.turns.{by_later_turns, in_turns}
+use runs.turns.{by_later_turns, by_turns, in_turns}
 use runs.unkept.{gone, not_kept}
 use runs.unread.{is_test, unread_of}
 use runs.way.{WispMadeProgram, program_at}
@@ -522,7 +522,8 @@ impl WispLandingRun {
     }
 
     /// The builds after `edit` by both sides, and their rows judged at once: where no source changed, the best of a few; after a
-    /// change, one of each. A count past its limit is refused as it is. A clock past its own is no verdict of one sample, so
+    /// change, one of each. A count past its limit is refused as it is, one of what was worked again to the answer it had only where
+    /// the next turn says so too. A clock past its own is no verdict of one sample, so
     /// where no line of `costs` lets it past, both are read `READINGS` times, each the first as often as the other, and the middle
     /// one of each side is judged by the clock.
     fn edited(edit: WispEdit, costs: List<WispCost> = []) -> Result<WispRowsMade, string> {
@@ -543,12 +544,20 @@ impl WispLandingRun {
         if edit == .AfterWide { self.after_wide(place, stood)? }
         let first = [self.placed(place, stood, n + 1)? for n in 0..place.turns(1)]
         let rows = landing_judged(first[0].made)
-        let counts = refusals_said(rows.filter(it.is_settled()), costs)
         let clocks = rows.filter(!it.is_settled())
+        let once = refused_rows(rows.filter(it.is_settled() && by_turns(it)).map(it.gated()), costs)
+            .is_empty()
+        let turns = if once || first.length > 1 { first } else { first.concat([self.placed(place, stood, 2)?]) }
+        let counts = refusals_said(
+            rows
+                .filter(it.is_settled())
+                .map((r) -> if once { r } else { in_turns(r, landing_judged(turns[1].made)) }),
+            costs,
+        )
         if refused_rows(clocks.map(it.gated()), costs).is_empty() {
             return .Ok(
                 WispRowsMade {
-                    built: first[0].made.concat(best_of(undone_held(first))),
+                    built: first[0].made.concat(best_of(undone_held(turns))),
                     rows: clocks.concat(counts),
                 },
             )
@@ -556,7 +565,7 @@ impl WispLandingRun {
         println(
             "  ${edit.word()}: a clock past its limit, so both are read ${READINGS} times, in turn the first; the middle one of each stands",
         )
-        let all = first.concat([self.placed(place, stood, n + 1)? for n in first.length..READINGS])
+        let all = turns.concat([self.placed(place, stood, n + 1)? for n in turns.length..READINGS])
         let built = middle_of(all.flat_map(it.made))
         .Ok(
             WispRowsMade {
@@ -613,9 +622,11 @@ impl WispLandingRun {
         again: fn() -> Result<List<WispLanded>, string>,
     ) -> Result<WispRowsMade, string> {
         let rows = landing_judged(once)
-        let clocks = rows.filter(!it.is_settled())
+        let clocks = rows.filter(by_turns(it))
         if refused_rows(clocks.map(it.gated()), costs).is_empty() { return .Ok(WispRowsMade { built: once, rows: refusals_said(rows, costs) }) }
-        println("  ${edit.word()}: a clock past its limit, so another is built, by the after first")
+        println(
+            "  ${edit.word()}: past a limit another turn may answer for, so another is built, by the after first",
+        )
         let next = landing_judged(again()?, again: true)
         .Ok(
             WispRowsMade {
