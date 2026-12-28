@@ -16,6 +16,7 @@ use commands.children.{bounded}
 use remote.ahead.{LineAhead}
 use remote.hand.{
     HAND_END,
+    HandAsked,
     HandTest,
     HandTold,
     built_told,
@@ -23,6 +24,7 @@ use remote.hand.{
     hand_drop,
     hand_entry,
     hand_told,
+    reads_told,
     whole_lines,
 }
 use remote.job.{RemoteEars, RemoteJob}
@@ -77,6 +79,8 @@ export type LinePackage = {
     unmet: fn(int, string) -> void,
     // whether what a hand told of a file is green
     is_green: fn(int, HandTold) -> bool = (_at, t) -> t.status == 0,
+    // what a green one asked for past its key, told after it
+    reads: fn(int, HandAsked) -> void = (_at, _asked) -> {},
     stands: Cell<Map<string, LineStand>> = Cell.new({}),
     // the files that are taken and not told of, by their place, each with every runner that has it
     running: Cell<Map<int, List<LineRunning>>> = Cell.new({}),
@@ -134,9 +138,12 @@ export type RemoteLine = {
     // the files begun on a second runner for being late, and how many of those that one told of first
     again: Cell<List<string>> = Cell.new([]),
     again_won: Cell<int> = Cell.new(0),
-    /// How many files ran traced, and how long, in milliseconds.
+    // how many greens owe what they ask for past their key, how many told it, and how long that took, in milliseconds; and the runners
+    // that have some of those
+    owe: Cell<int> = Cell.new(0),
     traced: Cell<int> = Cell.new(0),
     traced_ms: Cell<int> = Cell.new(0),
+    reading: Cell<List<string>> = Cell.new([]),
     // the files green before that are looked at again once the trunk has moved, and are told green until then
     put_off: Cell<List<SpecLook>> = Cell.new([]),
     // the files that are looked at now, by their package: nothing else of it is run; none where all it has is
@@ -545,6 +552,8 @@ impl RemoteLine {
         string,
     > {
         mut on: Map<int, LineTaken> = {}
+        // the greens told that have not said what they asked for
+        mut owing: Map<int, LineTaken> = {}
         mut given = 0
         for t in self.owed([], seat, width) {
             on.set(given, t)
@@ -586,7 +595,10 @@ impl RemoteLine {
                     self.worked_ms.set(self.worked_ms.get() + t.took_ms())
                     self.places.add(.Room, 1, t.waited_ms)
                     self.places.add(.Tried, 1, t.tried_ms)
-                    self.traces(t)
+                    if t.owes == 1 {
+                        owing.set(t.at, taken)
+                        self.owe.set(self.owe.get() + 1)
+                    }
                     self.places.add(.Around, 1, t.around_ms())
                     self.ahead?.heard(seat.runner.name.of, taken.file.test, t)
                     let others = taken.package.on_runners(taken.file.at)
@@ -596,6 +608,13 @@ impl RemoteLine {
                         LineTold { told: t, seat: seat, first: taken.first },
                     ) { .Ok(held) -> { full = full || !held }, .Err(why) -> { wrong = why } }
                 }
+                for r in reads_told(fresh) {
+                    let taken? = owing.get(r.at) else { continue }
+                    owing.remove(r.at)
+                    self.traces(r.ms)
+                    taken.package.reads(taken.file.at, r.asked)
+                }
+                self.reads_on(seat.runner.name.of, owing.length)
             }
             if over { break }
             for p in self.packages.get() {
@@ -615,8 +634,9 @@ impl RemoteLine {
                 given = given + 1
             }
             // one with nothing to run is kept only while a file may still come
+            let reads = !owing.is_empty() && self.is_judging()
             let closes = on.is_empty() &&
-                (full || wrong != null || !self.may_come(seat.runner.name.of))
+                (full || wrong != null || !reads && !self.may_come(seat.runner.name.of))
             if !fresh.is_empty() ||
                 !ends.is_empty() ||
                 (closes || !on.is_empty()) &&
@@ -719,7 +739,7 @@ impl RemoteLine {
     fn waits_for(runner: string, on: List<LineRunning>, width: int) -> PlaceWait {
         if !self.equipped.get().contains(runner) { return .Compiler }
         let waiting = self.waiting(runner)
-        if waiting.is_empty() { return if self.coming.get().is_empty() { .Nothing } else { .Coming } }
+        if waiting.is_empty() { return if self.reading.get().contains(runner) { .Reading } else if self.coming.get().is_empty() { .Nothing } else { .Coming } }
         if self.roomy(waiting, runner).is_empty() { return .Beside }
         if self.chosen(runner, width) != null { return .Given }
         if waiting.any((p) -> self.waits_ahead(p, runner)) { return if self.ahead?.is_made() == true { .Making } else { .Laying } }

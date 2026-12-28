@@ -3,7 +3,9 @@
 use @std.io.{make_dirs, removed_tree, text_at}
 use @std.path.{dir_of}
 use @std.test.{HostKind, must, same, write_file}
+use @std.process.{cmd, tool_at}
 use @std.text.{parse_int}
+use @std.time.{now_ms, now_ns}
 use remote.hand.{
     HAND_BUILDS,
     HAND_END,
@@ -14,7 +16,7 @@ use remote.hand.{
     hand_line,
     hand_told,
 }
-use remote.tests.support.hands.{by_avra3, ran, text, told_at, tree}
+use remote.tests.support.hands.{asked_word, by_avra3, ran, ran_read, text, told_at, tree}
 
 spec "a test that reads past what its verdict is kept by" {
     let at = tree("apart")
@@ -80,6 +82,24 @@ spec "a test that reads past what its verdict is kept by" {
             "${apart} 0 true true",
         )
     }
+    then "is judged with nothing hidden where that could not be, and says so: it was never red by it" {
+        let there = tree("unlaid")
+        for d in ["packages/p", "packages/q/src/tests"] { must(make_dirs("${there}/${d}")) }
+        write_file("${there}/packages/q/src/q.av", "words")
+        let asks = reads("packages/q/src/q.av", "packages/p packages/q")
+        let gone = HandTest { dir: "packages/p", line: "find ../q/src/tests -delete" }
+        let told = hand_told(ran(there, [asks, gone, asks], 1))
+        must(removed_tree(there))
+        same(
+            [0, 2]
+                .map(told_at(told, it))
+                .map(
+                    (t) -> "${t.status} ${t.apart} ${t.tried_ms} ${t.owes} ${t.missing().contains("mount point does not exist")}",
+                )
+                .join(", "),
+            if apart { "0 1 0 0 false, 0 3 0 0 true" } else { "0 0 0 0 false, 0 0 0 0 false" },
+        )
+    }
     then "begins with that second run where it is known to be red by the first" {
         let there = tree("known")
         for d in ["packages/p", "packages/s/src"] { must(make_dirs("${there}/${d}")) }
@@ -98,7 +118,7 @@ spec "a test that reads past what its verdict is kept by" {
             if apart { "0 2 0 , 0 0 0 " } else { "0 0 0 , 0 0 0 " },
         )
     }
-    then "is judged with no trace where one alone makes it red, says so, and begins so once that is known; a red is a red there too" {
+    then "is judged by its run with nothing hidden, whatever a trace makes of it, and says where one is known to spoil it; a red is a red there too" {
         let there = tree("untraced")
         for d in ["packages/p", "packages/s/src"] { must(make_dirs("${there}/${d}")) }
         write_file("${there}/packages/s/src/there.sh", "words")
@@ -126,29 +146,92 @@ spec "a test that reads past what its verdict is kept by" {
                 .map((t) -> "${t.status} ${t.apart} ${t.untraced} ${t.tried_ms > 0}")
                 .join(", "),
             if apart {
-                "0 2 1 true, 0 2 1 false, 1 2 1 false, 1 2 0 true"
+                "0 2 0 true, 0 2 1 false, 1 2 1 false, 1 2 0 true"
             } else {
                 "0 0 0 false, 0 0 0 false, 1 0 0 false, 1 0 0 false"
             },
         )
     }
-    then "is green by its run with no trace where the traced one does not end in its time, and what it asks for is not known then" {
-        let there = tree("trace-slow")
+    then "is told green before a trace asks what it reads, and that is not known where the traced run is red or does not end in its time" {
+        let there = tree("trace-after")
         for d in ["packages/p", "packages/s/src"] { must(make_dirs("${there}/${d}")) }
         write_file("${there}/packages/s/src/there.sh", "words")
-        let slow = HandTest {
+        write_file("${there}/.warm-list", "1 packages/p/here\n1 packages/s/src/there.sh\n")
+        // it leaves a process of a group of its own, which its limit does not reach
+        let left = "sleep 90.${now_ns()}"
+        let traced = (does: string, past: bool) -> HandTest {
             dir: "packages/p",
-            line: "\$${HAND_RUNS} bash -c 'cat ../s/src/there.sh && if grep -q \"TracerPid:.*[1-9]\" /proc/self/status 2>/dev/null; then exec sleep 90; fi'",
+            line: "\$${HAND_RUNS} bash -c 'cat ../s/src/there.sh && if grep -q \"TracerPid:.*[1-9]\" /proc/self/status 2>/dev/null; then ${does}; fi'",
             found: "packages/p",
+            past: past,
         }
-        let t = told_at(hand_told(ran(there, [slow], 1, trace_more_s: 2)), 0)
+        let said = ran_read(
+            there,
+            [
+                traced("setsid ${left} & exec ${left}", false),
+                traced("false", true),
+                traced("true", true),
+            ],
+            1,
+            trace_more_s: 2,
+        )
+        let still = match cmd(tool_at("pgrep", "/usr/bin/pgrep"), ["-fx", left]).outcome() {
+            .Ok(o) -> !o.out.stdout.trim().is_empty(),
+            .Err(_) -> false,
+        }
+        let all = hand_told(said)
         must(removed_tree(there))
         same(
-            "${t.status} ${t.apart} ${t.untraced} '${t.asked}' ${text(t.out)} ${t.took_ms() < 2000} ${t.traced_ms >= 2000 && t.traced_ms < 60000} ${t.tried_ms >= t.traced_ms}",
-            if apart { "0 2 1 '' words true true true" } else { "0 0 0 '' words true false true" },
+            [0, 1, 2]
+                    .map(
+                        (i) -> "${told_at(all, i).status} ${told_at(all, i).owes} ${text(told_at(all, i).out)} ${asked_word(said, i)}",
+                    )
+                    .join("; ") +
+                // each is told before any is traced
+                " ${!apart || (said.index_of("read ") ?? 0) > (said.index_of("\"at\":2") ?? said.length)} ${still}",
+            if apart {
+                "0 1 words unread; 0 1 words unread; 0 1 words packages/s/src true false"
+            } else {
+                "0 0 words not told; 0 0 words not told; 0 0 words not told true false"
+            },
         )
     }
-    then "is told red at once where it is red with nothing hidden, never traced, with how long each try took" {
+    then "ends what it reads as soon as a file comes, tells of it once that is judged, and ends it for good where no more comes" {
+        let there = tree("trace-yields")
+        for d in ["packages/p", "packages/s/src"] { must(make_dirs("${there}/${d}")) }
+        write_file("${there}/packages/s/src/there.sh", "words")
+        write_file("${there}/.warm-list", "1 packages/p/here\n1 packages/s/src/there.sh\n")
+        let file = (line: string) -> by_avra3(
+            there,
+            HandTest { dir: "packages/p", line: line, found: "packages/p" },
+        )
+        let waits = "\$${HAND_RUNS} bash -c 'cat ../s/src/there.sh && if grep -q \"TracerPid:.*[1-9]\" /proc/self/status 2>/dev/null; then echo x >> ../../began; exec sleep 80; fi'"
+        write_file("${there}/given", hand_entry(0, file(waits)))
+        write_file(
+            "${there}/then",
+            hand_entry(1, by_avra3(there, HandTest { dir: "packages/p", line: "echo one" })),
+        )
+        write_file("${there}/hand", hand_line(1, 100, 100, 1, 90))
+        let began = (n: int) -> "until [ \$(cat began 2>/dev/null | wc -l) -ge ${n} ] || grep -q '^{\"at\":0,.*\"owes\":0' said || ! kill -0 \$h 2>/dev/null; do sleep 0.05; done"
+        let line = "bash hand < given > said & h=\$!; ${began(1)}; cat then >> given; ${began(2)}; echo end >> given; wait; cat said"
+        let from = now_ms()
+        let said = if apart {
+            match (cmd(tool_at("bash", "/bin/bash"), ["-c", line]) with { cwd: there }).outcome() {
+                .Ok(o) -> o.out.stdout,
+                .Err(e) -> e.describe().message,
+            }
+        } else {
+            ""
+        }
+        let took = now_ms() - from
+        let all = hand_told(said)
+        must(removed_tree(there))
+        same(
+            "${text(told_at(all, 0).out)} ${text(told_at(all, 1).out).trim()} ${asked_word(said, 0)} ${took < 60000}",
+            if apart { "words one not told true" } else { "not text not text not told true" },
+        )
+    }
+    then "is told red at once where it is red with nothing hidden, owing nothing, with how long each try took" {
         let there = tree("red-twice")
         must(make_dirs("${there}/packages/p"))
         let red = HandTest { dir: "packages/p", line: "\$${HAND_RUNS} false", found: "packages/p" }
@@ -161,11 +244,11 @@ spec "a test that reads past what its verdict is kept by" {
                 .trim(),
         )
         same(
-            "${told_at(all, 0).status} ${told_at(all, 0).traced_ms}: ${words[0]}; ${told_at(all, 1).status} ${told_at(all, 1).traced_ms > 0}: ${words[1]}",
+            "${told_at(all, 0).status} ${told_at(all, 0).owes}: ${words[0]}; ${told_at(all, 1).status} ${told_at(all, 1).owes}: ${words[1]}",
             if apart {
-                "1 0: its tries took s with what its key leaves out hidden, s bare; 1 true: its tries took s traced, s bare"
+                "1 0: its tries took s with what its key leaves out hidden, s bare; 1 0: "
             } else {
-                "1 0: ; 1 false: "
+                "1 0: ; 1 0: "
             },
         )
     }
@@ -185,7 +268,7 @@ spec "a test that reads past what its verdict is kept by" {
         must(removed_tree(there))
         same(
             "${first.status} ${first.untraced} ${first.peak_mb >= 200}; ${known.status} ${known.untraced} ${known.peak_mb < 200}",
-            if apart { "0 1 true; 0 1 true" } else { "0 0 true; 0 0 true" },
+            if apart { "0 0 true; 0 1 true" } else { "0 0 true; 0 0 true" },
         )
     }
     then "has its verdict as it stands for whoever hides nothing" { same(said(0), "0 0 0 0 0 0") }
@@ -233,35 +316,34 @@ spec "a test that reads past what its verdict is kept by" {
             line: "\$${HAND_RUNS} bash -c '${words}'",
             found: "packages/p packages/q",
         }
-        let told = hand_told(
-            ran(
-                there,
-                [
-                    asks("cat ../q/src/tests/words ../q/src/q.av"),
-                    asks(
-                        "[ \$(ls ../s/src | wc -l) = 2 ] && cd ../../tools && cat t.sh && [ ! -e gone ]",
-                    ),
-                    asks("[ \$(ls .. | wc -l) = 3 ] && cat ../../tools/t.sh"),
-                    asks("cat ../../build/own/words"),
-                    asks("cat ../../tools/t.sh && exec 3<>/dev/udp/192.0.2.1/9"),
-                    asks("cat ../q/src/q.av"),
-                    asks("[ -f ../s/src/image ] && ! ls ../s/src/image/"),
-                    asks("cat ../s/src/image"),
-                ],
-                3,
-            ),
+        let said = ran_read(
+            there,
+            [
+                asks("cat ../q/src/tests/words ../q/src/q.av"),
+                asks(
+                    "[ \$(ls ../s/src | wc -l) = 2 ] && cd ../../tools && cat t.sh && [ ! -e gone ]",
+                ),
+                asks("[ \$(ls .. | wc -l) = 3 ] && cat ../../tools/t.sh"),
+                asks("cat ../../build/own/words"),
+                asks("cat ../../tools/t.sh && exec 3<>/dev/udp/192.0.2.1/9"),
+                asks("cat ../q/src/q.av"),
+                asks("[ -f ../s/src/image ] && ! ls ../s/src/image/"),
+                asks("cat ../s/src/image"),
+                asks("cat ../q/src/q.av") with { past: true },
+            ],
+            3,
         )
+        let told = hand_told(said)
         must(removed_tree(there))
         same(
-            ["${told_at(told, i).status} ${told_at(told, i).asked}" for i in 0..8].join("; "),
+            ["${told_at(told, i).status} ${asked_word(said, i)}" for i in 0..9].join("; "),
             if apart {
-                "0 packages/q/src/tests; 0 packages/s/src tools; 0 packages tools; 0 !; 0 !; 0 ; 0 packages/s/src; 0 !"
+                "0 packages/q/src/tests; 0 packages/s/src tools; 0 packages tools; 0 !; 0 !; 0 not told; 0 packages/s/src; 0 !; 0 nothing"
             } else {
-                "0 ; 0 ; 0 ; 0 ; 0 ; 0 ; 0 ; 0 "
+                ["0 not told" for _i in 0..9].join("; ")
             },
         )
     }
-    // what an inner hand asks for under the outer one's trace is no tree's: `!`
     then "may begin a watched run of its own: that one is told whole, and nothing of the outer one's settings" {
         let there = tree("within")
         let laid = ["packages/p/here", "packages/q/src/tests/words"]
@@ -294,8 +376,8 @@ spec "a test that reads past what its verdict is kept by" {
         let tries = (text_at("${there}/packages/p/tries") ?? "").length / 2
         must(removed_tree(there))
         same(
-            "${told_at(told, 0).status} ${told_at(told, 0).apart} ${told_at(told, 0).asked}; ${inner.status} ${inner.apart} ${inner.asked}; ${text(told_at(told, 1).out).trim()}; ${told_at(told, 2).status} ${tries}",
-            if apart { "0 2 !; 0 2 packages/q/src/tests; 0; 1 2" } else { "0 0 ; 0 0 ; 0; 1 1" },
+            "${told_at(told, 0).status} ${told_at(told, 0).apart}; ${inner.status} ${inner.apart}; ${text(told_at(told, 1).out).trim()}; ${told_at(told, 2).status} ${tries}",
+            if apart { "0 2; 0 2; 0; 1 2" } else { "0 0; 0 0; 0; 1 1" },
         )
     }
     then "says what its runner is, the same for each" {

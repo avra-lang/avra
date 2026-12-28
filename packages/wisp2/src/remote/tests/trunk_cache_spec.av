@@ -5,7 +5,7 @@ use @std.process.{cmd, tool_at}
 use @std.test.{HostKind, same, write_file, must}
 use @std.time.{ms, secs, sleep}
 use remote.dealing.{RemoteLine}
-use remote.hand.{HandTold}
+use remote.hand.{HandAsked, HandTold}
 use remote.lane.{RemoteLane}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.known.{
@@ -63,8 +63,9 @@ fn judged_by(round: RemoteRound, by: string) -> bool {
         round
             .hand()
             .contains(
-                "WISP_BUILDS=\"bash \$B/held 2400\" WISP_RUNS=\"env -u WISP_MADE -u WISP_BUILDS -u WISP_RUNS -u WISP_TIMED \$([ -n \"\$w\" ] && echo \"timeout \$((x + 5)) \${w}timeout \$x\" || echo \"bash \$B/held 900\")\"",
+                "WISP_BUILDS=\"bash \$B/held 2400\" WISP_RUNS=\"env -u WISP_MADE -u WISP_BUILDS -u WISP_RUNS -u WISP_TIMED \$3\"",
             ) &&
+        round.hand().contains("(laid \"\$1\" \"\$2\" \"bash \$B/held 900\")") &&
         round.hand().contains("bare=(timeout 3420 sh -c \"\$3\")") &&
         !test.line.contains("timeout 1500 avra3")
 }
@@ -150,7 +151,7 @@ fn ran_there(
     host: HostKind = HostKind.Elf,
     apart: int = 1,
     image: string = "i1",
-    asked: string = "",
+    asked: HandAsked? = null,
     untraced: int = 0,
 ) -> RemoteRound {
     let round = round_over(root, files, true)
@@ -158,14 +159,15 @@ fn ran_there(
     for f in files {
         round.green_kept(
             SpecLog(said).run_of(f, SpecLog(said).verdict(status), "build/log") with { host: host },
-            told_by(apart, image, asked) with { untraced: untraced },
+            told_by(apart, image) with { untraced: untraced, owes: if asked == null { 0 } else { 1 } },
         )
+        if asked != null { round.read_kept(f, asked!) }
     }
     round
 }
 
-/// What a runner of `image` told of a file judged so, which asked for the folders `asked` past its key.
-fn told_by(apart: int, image: string, asked: string = "") -> HandTold {
+/// What a runner of `image` told of a file judged so.
+fn told_by(apart: int, image: string) -> HandTold {
     HandTold {
         at: 0,
         status: 0,
@@ -177,7 +179,6 @@ fn told_by(apart: int, image: string, asked: string = "") -> HandTold {
         err: "",
         apart: apart,
         image: image,
-        asked: asked,
     }
 }
 
@@ -355,7 +356,7 @@ spec "a landing's round over files that were green before" {
     then "asks for none that read past its key while what lies in the folders it told stands, and again once that moved" {
         let root = checkout("again-past")
         write_file("${root}/packages/z/src/z.av", "one\n")
-        let _ = ran_there(root, files, apart: 2, asked: "packages/z/src")
+        let _ = ran_there(root, files, apart: 2, asked: .Folders(["packages/z/src"]))
         let stood = told_of(root, files)
         write_file("${root}/packages/z/src/z.av", "two\n")
         let edited = told_of(root, files)
@@ -372,17 +373,17 @@ spec "a landing's round over files that were green before" {
             "FAIL b > c\n1 failed, 2 passed in @p\n",
             1,
             apart: 2,
-            asked: "packages/z/src",
+            asked: .Folders(["packages/z/src"]),
         )
         let red = told_of(root, files)
         write_file("${root}/packages/z/src/z.av", "two\n")
-        let _ = ran_there(root, files, apart: 2, asked: "packages/z/src")
+        let _ = ran_there(root, files, apart: 2, asked: .Folders(["packages/z/src"]))
         same("${red}, ${told_of(root, files)}", "0, 2 ${files.join(" ")}")
     }
     then "begins with nothing hidden one that was red so and green without, until its own source moves, and no other" {
         let root = checkout("again-past-begun")
         for f in files { write_file("${root}/packages/p/${f}", "one\n") }
-        let _ = ran_there(root, [files[0]], apart: 2, asked: "!")
+        let _ = ran_there(root, [files[0]], apart: 2, asked: .Beyond)
         let _ = ran_there(root, [files[1]])
         let begins = () -> {
             let round = round_over(root, files, true)
@@ -399,11 +400,37 @@ spec "a landing's round over files that were green before" {
         write_file("${root}/packages/p/${files[0]}", "two\n")
         same("${stood}, ${beside}, ${begins()}", "true false, true false, false false")
     }
+    then "hides from one again what its key leaves out once it asked for none of it, though it was marked before" {
+        let root = checkout("again-past-nothing")
+        for f in files { write_file("${root}/packages/p/${f}", "one\n") }
+        let past = (f: string) -> {
+            let round = round_over(root, files, true)
+            let _ = round.known_told()
+            "${round.test_of(RemoteTest { file: RemoteSpecFile(f), home: "packages/p" }).past}"
+        }
+        let _ = ran_there(root, files, apart: 2, asked: .Beyond)
+        let marked = past(files[0])
+        let _ = ran_there(root, [files[0]], apart: 2, asked: .Nothing)
+        let let_go = past(files[0])
+        let _ = ran_there(root, [files[0]], apart: 2, asked: .Unread)
+        same("${marked} ${let_go} ${past(files[0])} ${past(files[1])}", "true false true true")
+    }
+    then "neither keeps nor marks one that nothing could be hidden from" {
+        let root = checkout("again-unlaid")
+        for f in files { write_file("${root}/packages/p/${f}", "one\n") }
+        let _ = ran_there(root, files, apart: 3)
+        let round = round_over(root, files, true)
+        let known = round.known_told()
+        let marked = files.any(
+            (f) -> round.test_of(RemoteTest { file: RemoteSpecFile(f), home: "packages/p" }).past,
+        )
+        same("${known} ${marked}", "0 false")
+    }
     then "runs with no trace one that a trace alone made red, and says so by its name, until its own source moves; it asks for that one every time" {
         let root = checkout("again-untraced")
         for f in files { write_file("${root}/packages/p/${f}", "one\n") }
         let _ = ran_there(root, [files[0]], apart: 2, untraced: 1)
-        let _ = ran_there(root, [files[1]], apart: 2, asked: "packages/s/src")
+        let _ = ran_there(root, [files[1]], apart: 2, asked: .Folders(["packages/s/src"]))
         let begins = () -> {
             let round = round_over(root, files, true)
             let known = round.known_told()
@@ -435,7 +462,7 @@ spec "a landing's round over files that were green before" {
     }
     then "asks again for one that read past its key and told nothing that a key holds" {
         let root = checkout("again-past-untold")
-        let _ = ran_there(root, files, apart: 2, asked: "!")
+        let _ = ran_there(root, files, apart: 2, asked: .Beyond)
         same(told_of(root, files), "0")
     }
     then "asks for none its own round ran over this very tree, though no key keeps it" {

@@ -112,9 +112,9 @@ export fn verdicts_key(found: List<string>, files: List<RemoteFile>, by: List<st
 const OTHERS: string = "/w/lanes /w/trunk /w/own /w/avra /w/avra-warm"
 
 /// The shell words that list, from a tree's root, all that a run told in `$1` to find some places, its own package first, does not, and
-/// what stands beside the tree. Of a place the compiler `$K` or the run's own store stands in, all but the way to it: a store decides no
+/// what stands beside the tree. What a package it finds makes under `build/` is nobody's test, and goes as it comes. Of a place the compiler `$K` or the run's own store stands in, all but the way to it: a store decides no
 /// answer, and a run that finds none works all out again.
-export const HIDDEN_LISTED: string = "K=\$(realpath \"\$K\" 2>/dev/null || echo \"\$K\"); way() { case \$1 in \"\$p\"/*) w=\${1#\"\$p\"/}; echo \"\${w%%/*}\" ;; esac; }; for d in packages/* \$(ls -A) ${OTHERS}; do [ -e \"\$d\" ] && [ \"\$d\" != packages ] || continue; case \$d in /*) p=\$d ;; *) p=\$PWD/\$d ;; esac; case \" \$1 \" in \" \$d \"*) ;; *\" \$d \"*) case \$d in packages/*) find \"\$p\" -name tests -type d -prune ;; esac ;; *) k=\$(way \"\$K\"); s=\$(way \"\${AVRA_MACHINE_STORE_DIR:-}\"); if [ -z \"\$k\$s\" ]; then echo \"\$p\"; else find \"\$p\" -mindepth 1 -maxdepth 1 ! -name \"\$k\" ! -name \"\$s\"; fi ;; esac; done 2>/dev/null"
+export const HIDDEN_LISTED: string = "K=\$(realpath \"\$K\" 2>/dev/null || echo \"\$K\"); way() { case \$1 in \"\$p\"/*) w=\${1#\"\$p\"/}; echo \"\${w%%/*}\" ;; esac; }; for d in packages/* \$(ls -A) ${OTHERS}; do [ -e \"\$d\" ] && [ \"\$d\" != packages ] || continue; case \$d in /*) p=\$d ;; *) p=\$PWD/\$d ;; esac; case \" \$1 \" in \" \$d \"*) ;; *\" \$d \"*) case \$d in packages/*) find \"\$p\" -path \"\$p/build\" -prune -o -name tests -type d -prune -print ;; esac ;; *) k=\$(way \"\$K\"); s=\$(way \"\${AVRA_MACHINE_STORE_DIR:-}\"); if [ -z \"\$k\$s\" ]; then echo \"\$p\"; else find \"\$p\" -mindepth 1 -maxdepth 1 ! -type l ! -name \"\$k\" ! -name \"\$s\"; fi ;; esac; done 2>/dev/null"
 
 /// The settings a run is told, as a shell's patterns: any other a runner holds it does not find. They say where things stand and how
 /// much a run may take, which no verdict is to rest on; their list is of the key.
@@ -136,10 +136,15 @@ export type KeptBy = {
     untraced: List<string> = [],
 }
 
-/// Those of `files` that the list `kept` in the folder `dir` names, each as it stood: `PAST_KEY` or `UNTRACED`.
+/// A green whose run has still to tell what it asked for past its key: how many cases passed, by a runner of which image, and how what it
+/// said began where it missed that.
+export type GreenOwing = { passed: int, image: string, missed: string }
+
+/// Those of `files` that the list `kept` in the folder `dir` names last, each as it stood, and not as one let go of: `PAST_KEY` or `UNTRACED`.
 export fn files_named(dir: string, kept: string, files: List<RemoteFile>) -> List<string> {
-    let said = (text_at(joined_path(dir, kept)) ?? "").split("\n")
-    files.filter((f) -> said.contains(f.of)).map(it.path())
+    mut said: Map<string, bool> = {}
+    for l in (text_at(joined_path(dir, kept)) ?? "").split("\n") { said.set(l.strip_prefix(LET_GO) ?? l, !l.starts_with(LET_GO)) }
+    files.filter((f) -> said.get(f.of) == true).map(it.path())
 }
 
 impl KeptBy {
@@ -194,6 +199,12 @@ impl KeptBy {
         if untraced && !self.untraced.contains(path) { let _ = added_or_told(joined_path(self.dir, UNTRACED), "${file.of}\n") }
     }
 
+    /// The file at `path` counts as one that reads past the key no more: it is tried with what that leaves out hidden again.
+    fn lets_go(path: string) {
+        let file? = self.files.find(it.path() == path) else { return }
+        let _ = added_or_told(joined_path(self.dir, PAST_KEY), "${LET_GO}${file.of}\n")
+    }
+
     /// The folders each file that reads past the key asked for last.
     fn past() -> Map<string, List<string>> { past_told(text_at(joined_path(self.dir, PAST)) ?? "") }
 
@@ -208,6 +219,16 @@ impl KeptBy {
     fn name_of(file: string, folders: List<string>) -> string {
         if (self.past().get(file) ?? []) != folders { let _ = added_or_told(joined_path(self.dir, PAST), past_line(file, folders)) }
         past_name(file, folders, self.files)
+    }
+
+    /// `file` green by a runner of `image`, `passed` cases of it, over the key and the `folders` it asked for past it.
+    fn says_green(file: string, folders: List<string>, image: string, passed: int) {
+        // what was red without those folders says nothing of it with them
+        let red = if folders.is_empty() { "" } else { let_go_line(file) }
+        let _ = added_or_told(
+            self.at(image),
+            "${red}${green_line(self.name_of(file, folders), passed)}",
+        )
     }
 
     /// `file` red by a runner of `image`: every verdict let go of that stands beside a green of it, and which images those were by.
@@ -271,6 +292,9 @@ export const PAST: string = "past"
 /// What stands beside them of the files a first run of is not begun with.
 export const PAST_KEY: string = "past-key"
 
+/// How a line begins that lets go of what an earlier one names.
+const LET_GO = "- "
+
 /// What stands beside them of the files a trace alone makes red: what one reads nobody can tell, so it counts as reading everything.
 export const UNTRACED: string = "untraced"
 
@@ -291,6 +315,9 @@ export fn green_line(file: string, passed: int) -> string { "${passed} ${file}\n
 
 /// The line that lets go of every green before it, since `file` was one and is red.
 fn dropped_line(file: string) -> string { "${DROPPED} ${file}\n" }
+
+/// The line that lets go of what was said of `file` alone.
+fn let_go_line(file: string) -> string { "${LET_GO}${file}\n" }
 
 /// The line that keeps `file` as red.
 fn reddened_line(file: string) -> string { "${REDDENED} ${file}\n" }
@@ -314,6 +341,7 @@ fn last_said(kept: string) -> Map<string, int> {
         let at = line.index_of(" ")
         let word = line.substring(0, [at, 0].max()!)
         if word == DROPPED { said = {} }
+        if line.starts_with(LET_GO) { said.remove(line.substring(LET_GO.length, line.length)) }
         let passed? = if word == REDDENED { RED } else { parse_int(word) } else { continue }
         said.set(line.substring(at + 1, line.length), passed)
     }
