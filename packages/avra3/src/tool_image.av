@@ -11,19 +11,43 @@ use @std.engine.files.{EngineLocation, file_standing}
 use @std.engine.hash.{EngineHash}
 use @std.engine.marks.{question}
 use @std.engine.vouched.{EngineVouch}
-use @std.io.{list_dir}
+use @std.io.{draft_name, list_dir, make_dirs, read_bytes, renamed, this_process}
+use @std.link.laid.{laid_program}
 use @std.path.{dir_of, file_name}
 
 /// A tool as its image is asked for: the package it is made for, the directory there that it stands in, its manifest and
-/// program as one hash, and each call it holds.
+/// its program, each as a hash, and each call it holds.
 @Encoded
-export type ToolBuilt = { package: string, dir: string, source: EngineHash, calls: List<AvraToolCall> }
+export type ToolBuilt = {
+    package: string,
+    dir: string,
+    manifest: EngineHash,
+    program: EngineHash,
+    calls: List<AvraToolCall>,
+}
 
 /// A file of an image, and which file of all that ever stood there it is.
 type ToolFile = { at: string, identity: int }
 
 /// A tool, and the files of the image its build left, the program first: each loads the others from where it lies.
-export type ToolImaged = { of: ToolBuilt, files: List<ToolFile> }
+/// Where it is `shared`, it is kept for every program that asks it.
+export type ToolImaged = { of: ToolBuilt, files: List<ToolFile>, shared: bool }
+
+/// A tool whichever program asks it: its program as a hash, and each call it holds. Where its packages lie is no part of it:
+/// each is named, and what it holds is read by what keeps its answers.
+@Encoded
+export type ToolShared = { program: EngineHash, calls: List<AvraToolCall> }
+
+/// A file of a tool's image, kept: where it lies beneath the tool, and its octets.
+@Encoded
+export type ToolPart = { at: string, blob: EngineHash }
+
+/// The files of the image the tool `_of` was built as, the program first; none is known but by who built it (`tool_built`).
+@question
+fn tool_parts(_of: ToolShared) -> List<ToolPart>? {
+    not_kept()
+    null
+}
 
 /// Where the program lies that the tool `_of` was built as; none is known but by who built it (`tool_built`). WHICH files it is,
 /// and who made them, it reads and does not answer: two machines answer it alike.
@@ -44,10 +68,51 @@ export fn tool_standing(of: ToolBuilt) -> string? {
     in_force().on_disk(at)
 }
 
+/// Whether the store ever kept an image of the tool `of` for whatever program asks it: one to look at before a build is begun.
+export fn tool_kept(of: ToolBuilt?) -> bool {
+    let o? = of else { return false }
+    in_force().defined(tool_parts_definition())
+    !(in_force().kept_traces(tool_parts_question(o.shared()).key) ?? []).is_empty()
+}
+
+/// The code of each call of the tool `of` worked out, where the store ever kept its image: what tells whether that image is one
+/// of the tool as it is now. Asked before any turn is taken, for that may ask another tool.
+export fn tool_looked_at(of: ToolBuilt) {
+    if tool_kept(of) { of.known() }
+}
+
+/// The program the tool `of` runs by, laid where the tool stands of the image the store keeps; none where it keeps none, or
+/// lost a file of it. Asked in the tool's turn, so none lays it beside this.
+export fn tool_laid(of: ToolBuilt) -> string? {
+    if !tool_kept(of) ||
+        !of.calls.all(it.code_stands()) ||
+        !in_force().stands(tool_parts_question(of.shared())) { return null }
+    in_force().rooted(tool_parts_question(of.shared()))
+    let parts? = in_force().vouched_answer(EngineVouch.Unanswered, () -> tool_parts(of.shared())) else { return null }
+    let dir? = in_force().on_disk(of.home().file(of.dir)) else { return null }
+    for p in parts {
+        let octets? = in_force().blob(p.blob) else {
+            in_force().lost_let_go()
+            return null
+        }
+        let at = "${dir}/${p.at}"
+        let draft = draft_name(at, this_process(), 0)
+        let _ = make_dirs(dir_of(at)) catch { return null }
+        let _ = laid_program(draft, octets) catch { return null }
+        let _ = renamed(draft, at) catch { return null }
+    }
+    let program = "${dir}/${parts[0].at}"
+    let imaged = of.imaged(program, false)
+    if imaged != null { tool_built(imaged!) }
+    program
+}
+
 /// The image `built` kept by what keeps each answer its tool makes, for as long as each file of it stands: nothing of one that
 /// holds a call whose code is not known here, and then it is built once more before it is.
 export fn tool_built(built: ToolImaged) {
     let of = built.of
+    // a shared tool holds calls this program never asks, and is kept all the same
+    if built.shared { of.known() }
     if !of.calls.all(it.code_stands()) || !built.files.all((f) -> of.identity(f.at) == f.identity) { return }
     in_force().defined(tool_image_definition())
     in_force().settled(
@@ -58,16 +123,45 @@ export fn tool_built(built: ToolImaged) {
             tool_image_answer(built.files[0].at)
         },
     )
+    if built.shared { image_shared(built) }
 }
 
+/// The files of the image `built` kept in the store, for whatever program asks its tool.
+fn image_shared(built: ToolImaged) {
+    let of = built.of
+    let read = [octets_at(in_force().on_disk(of.home().file(f.at)) ?? "") for f in built.files]
+    if read.contains(null) { return }
+    in_force().defined(tool_parts_definition())
+    in_force().settled(
+        tool_parts_question(of.shared()),
+        () -> {
+            for c in of.calls { let _ = c.rests() }
+            tool_parts_answer(
+                [ToolPart { at: f.at.strip_prefix("${of.dir}/")!, blob: in_force().kept(read[i]!) } for i, f in built.files],
+            )
+        },
+    )
+    in_force().rooted(tool_parts_question(of.shared()))
+}
+
+/// The octets of the file at `path`; none where none is read there.
+fn octets_at(path: string) -> Bytes? { read_bytes(path) catch { return null } }
+
 impl ToolBuilt {
+    /// The code of each call it holds worked out.
+    fn known() { in_force().vouched(() -> { for c in self.calls { let _ = c.code() } }) }
+
     fn home() -> AvraPackage { AvraPackage { name: self.package } }
+
+    /// It whichever program asks.
+    fn shared() -> ToolShared { ToolShared { program: self.program, calls: self.calls } }
 
     /// Which file stands at `at` in its package.
     fn identity(at: string) -> int? { in_force().identity_of(self.home().file(at)) }
 
-    /// It beside the image its build left, the program at `binary`; none of one that lies beyond its package.
-    fn imaged(binary: string) -> ToolImaged? { ToolImaged { of: self, files: self.image(binary)? } }
+    /// It beside the image its build left, the program at `binary`; none of one that lies beyond its package. Kept for every program that
+    /// asks it where it is `shared`.
+    fn imaged(binary: string, shared: bool) -> ToolImaged? { ToolImaged { of: self, files: self.image(binary)?, shared: shared } }
 
     /// The image whose program is at `binary`: it, each file beside it that is named after it, and what its build told that it
     /// reached.

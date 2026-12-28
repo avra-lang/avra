@@ -1,0 +1,154 @@
+//! WHAT A COMPONENT'S CHECK READS of the instance it judges: each field its `check` reads, and each that a method it calls
+//! reads, however far, with how the field is handed to a tool as data. A tool that fills those and no other judges an instance
+//! as its package would, whatever program the instance stands in.
+//!
+//! COST: one read of the component's record, of its check and of each method that calls, asked once a component.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{FN, SyntaxHead, SyntaxTree, SyntaxType, VOID, head_named, made_type}
+use avra.{AvraPrimary, AvraStr, parse_avra_rule_id_primary, parse_avra_rule_id_str}
+use features.components.default_reads.{default_of, fn_written, instance_steps}
+use fields_given.{AvraFields as GivenFields, record_fields}
+use items.{AvraSymbol, META, avra_head, avra_home_of}
+use lowers.{AvraFields, TEXT}
+use package.{AvraPackage, defining}
+use standings.{AvraPackage as StandingPackage}
+
+/// The head of `@std/meta`'s `unread`: a value of no making, for a field nothing reads.
+export const UNREAD_HEAD: SyntaxHead = avra_head("unread", META, "")
+
+/// How a field a check reads is handed to a tool.
+@Encoded
+export enum AvraFieldHanded {
+    Text
+    Int
+    Flag
+    /// A handler over that many seats, which answers nothing: whether it is written, since one that does nothing stands for it.
+    Heard(seats: int)
+    /// A nullable field of any other type, which is handed as absent alone.
+    Absent
+}
+
+/// A field a check reads: its name, how it is handed, and its default as written, where that is a literal.
+@Encoded
+export type AvraCheckField = { name: string, handed: AvraFieldHanded, default: string? = null }
+
+impl AvraCheckField {
+    /// Whether what a tool fills it with is a name alone, which a block may follow.
+    fn written_bare() -> bool {
+        match self.handed { .Text or .Int or .Flag -> true, .Heard(_) or .Absent -> false }
+    }
+}
+
+/// What a check reads of its instance, `fields`, the fields a tool that fills those leaves `unread`, and the one of them all an
+/// instance writes before its block, `head`.
+@Encoded
+export type AvraCheckRead = { fields: List<AvraCheckField>, unread: List<string>, head: string? }
+
+export impl AvraPackage {
+    /// What the check `check` of a component this package declares reads; none where it hands its instance on whole, or reads
+    /// what is no data, and where the component takes types.
+    @question
+    fn check_read(check: AvraSymbol) -> AvraCheckRead? {
+        let head? = check.head else { return null }
+        let file? = defining(check, self.name).first()?.file else { return null }
+        let layers = self.file_layers(file)
+        if !layers.params_of(head).is_empty() { return null }
+        let fields? = record_fields(layers.laying(), made_type(head)) else { return null }
+        let read? = self.fields_reached(check, fields) else { return null }
+        let handed = [self.field_handed(fields, i) for i, n in fields.names if read.contains(n)]
+        let seat = layers.head_seat(head)
+        if handed.contains(null) || handed.any((f) -> f!.name == seat && !f!.written_bare()) { return null }
+        AvraCheckRead {
+            fields: handed.map(it!),
+            unread: [n for i, n in fields.names if !read.contains(n) && !fields.stated_at(i) && !fields.role_at(i)],
+            head: seat,
+        }
+    }
+
+    /// Each field of `fields` the check `check` reads, itself or by a method it calls, and each the default of a `state` field
+    /// reads, which runs whoever makes the instance; none where one hands the instance on whole.
+    fn fields_reached(check: AvraSymbol, fields: AvraFields) -> List<string>? {
+        mut read: List<string> = []
+        mut called: List<string> = [check.member!]
+        mut steps: List<string> = []
+        for i in 0..fields.names.length {
+            if fields.stated_at(i) {
+                let own = self.default_at(fields, i)
+                if own != null { steps = steps.concat(instance_steps(own!.tree, own!.at)?) }
+            }
+        }
+        mut next = 0
+        while next < called.length {
+            let own? = self.method_at(check with { member: called[next] }) else { return null }
+            steps = steps.concat(instance_steps(own.tree, own.at)?)
+            for s in steps { if fields.names.contains(s) { read.push(s) } else if !called.contains(s) { called.push(s) } }
+            steps = []
+            next = next + 1
+        }
+        read.distinct()
+    }
+
+    /// How the field `i` of `fields` is handed; none where it is no data.
+    fn field_handed(fields: AvraFields, i: int) -> AvraCheckField? {
+        let t? = fields.type_at(i) else { return null }
+        if fields.stated_at(i) || fields.role_at(i) { return null }
+        let own = self.default_at(fields, i)
+        let unwritten = if own == null { if fields.defaulted[i] && t.nullable() { "null" } else { null } } else { literal_written(own!.tree, own!.at) }
+        AvraCheckField { name: fields.names[i], handed: handed_as(t)?, default: unwritten }
+    }
+
+    /// Where the field `i` of `fields` writes its default; none where it writes none.
+    fn default_at(fields: AvraFields, i: int) -> AvraWrittenAt? {
+        let home = fields.homes[i].home
+        let read? = self.declaring_tree(
+            AvraSymbol { head: home, package: avra_home_of(home)?.package },
+        ) else { return null }
+        let at? = default_of(read, fields.names[i]) else { return null }
+        AvraWrittenAt { tree: read, at: at }
+    }
+
+    /// Where the method `m` is written; none where no definition of its own is found.
+    fn method_at(m: AvraSymbol) -> AvraWrittenAt? {
+        let read? = self.declaring_tree(m) else { return null }
+        let at? = fn_written(read, m.member!) else { return null }
+        AvraWrittenAt { tree: read, at: at }
+    }
+
+    /// The definition of `s` as it is typed.
+    fn declaring_tree(s: AvraSymbol) -> SyntaxTree? {
+        let d? = defining(s, self.name).first() else { return null }
+        let owner = AvraPackage { name: d.package }
+        owner.typed_file(d.file, owner.definition_texts(d)).meant.tree
+    }
+}
+
+/// A node of a tree.
+type AvraWrittenAt = { tree: SyntaxTree, at: int }
+
+/// How a field of the type `t` is handed; none where it is no data.
+fn handed_as(t: SyntaxType) -> AvraFieldHanded? {
+    let head = t.head()
+    when {
+        head == head_named(TEXT) -> AvraFieldHanded.Text
+        head == head_named("int") -> AvraFieldHanded.Int
+        head == head_named("bool") -> AvraFieldHanded.Flag
+        !t.nullable() -> null
+        t.args()[0].head() == FN && t.args()[0].args().last()?.head() == head_named(VOID) -> AvraFieldHanded
+            .Heard(t.args()[0].args().length - 1)
+        _ -> AvraFieldHanded.Absent
+    }
+}
+
+/// The literal the expression `at` of `t` is, as written; none where it is anything else.
+fn literal_written(t: SyntaxTree, at: int) -> string? {
+    let text = t.text_of(at).trim()
+    for n in t.subtree(at) {
+        if t.text_of(n).trim() != text { continue }
+        if t.rule_of(n) == parse_avra_rule_id_str && AvraStr { tree: t, at: n }.text() != null { return text }
+        if t.rule_of(n) != parse_avra_rule_id_primary { continue }
+        let p = AvraPrimary { tree: t, at: n }
+        if p.number() != null || p.yes() != null || p.no() != null || text == "null" { return text }
+    }
+    null
+}

@@ -17,11 +17,13 @@ use avra.{
     AvraHandler,
     AvraInstance,
     AvraMade,
+    AvraMember,
     AvraPrimary,
     AvraStep,
     AvraStr,
     parse_avra_rule_id_ctx_read,
     parse_avra_rule_id_handler,
+    parse_avra_rule_id_init,
     parse_avra_rule_id_instance,
     parse_avra_rule_id_led_head_written,
     parse_avra_rule_id_made,
@@ -33,16 +35,25 @@ use avra.{
 }
 use feature.{INSTANCED_ROLE}
 use features.annotations.laws.{DIAGNOSTIC}
-use fields_given.{record_fields}
+use check_reads.{AvraCheckField, AvraCheckRead, AvraFieldHanded, AvraPackage as CheckReadPackage}
+use fields_given.{
+    AvraFields as GivenFields,
+    AvraMaking,
+    AvraTypedFile as GivenFile,
+    NAME_FIELD,
+    record_fields,
+}
 use items.{
     AvraFace,
     AvraHome,
     AvraItemKind,
+    AvraModulePath,
     AvraSourceFile,
     AvraSpan,
     AvraSurface,
     AvraSymbol,
     AvraTypeMember,
+    META,
     avra_home_of,
     avra_span,
     decoded,
@@ -53,7 +64,7 @@ use lowers.{TEXT, played}
 use names.{OWNED, avra_resolved}
 use package.{AvraDefiner, AvraDefinition, AvraPackage, AvraPart, defining}
 use readings.{AVRA_LOWERING, AVRA_TYPING}
-use types.{AvraFileRead}
+use types.{AvraFileRead, AvraTypedFile}
 use settle.{AvraPackage as SettlingPackage}
 use written.{taken_use}
 
@@ -75,11 +86,17 @@ export type AvraInstanceShape = {
     names: List<AvraDefiner>,
     data: string,
     runs: List<AvraSymbol>,
+    /// Whether it is made of what its component's `check` reads alone, all of it data, and so of nothing of the program it stands in.
+    declared: bool = false,
 }
 
-/// What the shape of an instance is handed: its literals, as it reads them, and the package it stands in.
+/// What the shape of an instance is handed: its literals, as it reads them, and the package it stands in; none where it is
+/// made of nothing of that.
 @Encoded
-export type AvraInstanceHanded = { data: string, within: string }
+export type AvraInstanceHanded = { data: string, within: string? }
+
+/// The shape of the instance at the node `at`.
+type AvraShapedAt = { shape: AvraInstanceShape, at: int }
 
 /// One stretch of an instance written otherwise in its shape.
 type AvraShaped = { from: int, to: int, as_: string }
@@ -92,7 +109,10 @@ export impl AvraPackage {
     fn instance_shapes(file: AvraSourceFile, texts: List<string>) -> List<AvraInstanceShape> {
         let read = self.typed_file(file, texts)
         let t = read.meant.tree
-        [s! for e in 0..t.count() if played(t, AVRA_LOWERING, e, INSTANCED_ROLE) && judged_type(read.types.at[e]) for s in [self.instance_shape(file, read, e)] if s != null]
+        let shaped = [AvraShapedAt { shape: s!, at: e } for e in 0..t.count() if played(t, AVRA_LOWERING, e, INSTANCED_ROLE) && judged_type(read.types.at[e]) for s in [self.instance_shape(file, read, e)] if s != null]
+        if shaped.is_empty() { return [] }
+        let typed = self.typed_kept(file, texts)
+        shaped.map((s) -> s.shape.declared_as(typed, read, s.at))
     }
 
     /// The words the file `file` may write an instance its component judges by: each name an import brings it of a component
@@ -195,7 +215,7 @@ export impl AvraPackage {
         AvraInstanceShape {
             at: avra_span(span),
             of: component_,
-            code: handed_lines(data)
+            code: read_lines(data.map(it.reader))
                 .concat(
                     if bound == null { ["let made = (${text}).${CHECK}()"] } else { [text, "let made = ${bound!}.${CHECK}()"] },
                 )
@@ -228,6 +248,130 @@ export impl AvraPackage {
         self
             .definitions(file)
             .filter((d) -> d.texts.any((text) -> words.any((w) -> text.contains(w))))
+    }
+}
+
+impl AvraInstanceShape {
+    /// It made of what its component's `check` reads alone, where the instance `e` of `t`, read as `read`, writes each such field
+    /// as a literal or leaves it to one; else as it is.
+    fn declared_as(t: AvraTypedFile, read: AvraFileRead, e: int) -> AvraInstanceShape {
+        let c? = AvraPackage { name: self.of.module.package }.check_read(self.runs[0]) else { return self }
+        let m? = t.making_at(e) else { return self }
+        if !t.gives_plainly(m) { return self }
+        let data = [t.field_data(m, read, f) for f in c.fields]
+        if data.contains(null) { return self }
+        self with { code: c.code(self.of.local), uses: [self.of, UNREAD], data: "[${data.map(it!).filter(it != "").join(", ")}]", runs: [self.runs[0]], declared: true }
+    }
+}
+
+export impl AvraPackage {
+    /// The shape each component this package declares outside its tests judges an instance by, whose `check` reads data alone: what
+    /// its one tool holds, whichever of them an instance is of.
+    @question
+    fn shapes_declared() -> List<AvraInstanceShape> {
+        [AvraInstanceShape {
+            at: AvraSpan { from: 0, to: 0 },
+            of: of!,
+            code: c!.code(of!.local),
+            uses: [of!, UNREAD],
+            names: [],
+            data: "[]",
+            runs: [check],
+            declared: true,
+        } for p in self.written_in(AvraPart.Package) for f in self.faces(p) if f.declared.kind == AvraItemKind.Component && check_of(f) != null for head in [self.symbol_in(p, f.declared.name!).head!] for home in [avra_home_of(head)] if home != null && self.component_judges(home!, head.name()) for of in [taken_use(head)] if of != null for check in [AvraSymbol { head: head, package: self.name, member: CHECK }] for c in [self.check_read(check)] if c != null]
+    }
+}
+
+/// What a tool takes to leave a field unfilled.
+const UNREAD: AvraLiftUse = AvraLiftUse {
+    module: AvraModulePath { package: META, path: [] },
+    name: "unread",
+    local: "unread",
+}
+
+/// A field a tool fills, and the text of its value.
+type AvraFilled = { name: string, value: string }
+
+impl AvraCheckRead {
+    /// The lines that make an instance of the component taken as `local` of what they are handed, and ask its `check`.
+    fn code(local: string) -> string {
+        let read = [f for f in self.fields if !(f.handed is .Absent)]
+        let given = [AvraFilled { name: f.name, value: f.filled(read.find_index(it.name == f.name) ?? 0) } for f in self.fields]
+            .concat(self.unread.map((n) -> AvraFilled { name: n, value: "${UNREAD.local}()" }))
+        let head = given.find(it.name == self.head)
+        let block = [("${g.name}: ${g.value}") for g in given if g.name != self.head].join(", ")
+        read_lines(read.map(it.reader()))
+            .concat(
+                [
+                    "let made = (${local} ${if head == null { "" } else { "${head!.value} " }}{ ${block} }).${CHECK}()",
+                ],
+            )
+            .join("\n")
+    }
+}
+
+impl AvraCheckField {
+    /// The reader of `@std.meta`'s that reads it of what a tool is handed.
+    fn reader() -> string {
+        match self.handed {
+            .Text -> "text",
+            .Int -> "int",
+            .Flag or .Heard(_) or .Absent -> "flag",
+        }
+    }
+
+    /// The value a tool gives it, the `i`th it is handed.
+    fn filled(i: int) -> string {
+        match self.handed {
+            .Text or .Int or .Flag -> "${HANDED}${i}",
+            .Heard(seats) -> "if ${HANDED}${i} { (${["_${at}" for at in 0..seats].join(", ")}) -> { let _ = 0 } } else { null }",
+            .Absent -> "null",
+        }
+    }
+
+    /// The literal `text`, as it is handed; none where it is no value of its.
+    fn data(text: string) -> string? {
+        match self.handed {
+            .Text -> if text.starts_with("\"") { quoted(decoded(text.substring(1, text.length - 1))) } else { null },
+            .Int -> if digits(text) { text } else { null },
+            .Flag -> if text == "true" || text == "false" { text } else { null },
+            .Heard(_) -> if text == "null" { "false" } else { null },
+            .Absent -> if text == "null" { "" } else { null },
+        }
+    }
+}
+
+impl AvraTypedFile {
+    /// Whether what gives the instance `m` its fields is all written there: no record spread into it, none updated.
+    fn gives_plainly(m: AvraMaking) -> bool {
+        let t = m.placing.tree
+        !m.members.any(AvraMember { tree: t, at: it }.spread() != null) &&
+            !t.nodes_in(m.at).any((n) -> t.rule_of(n) == parse_avra_rule_id_init)
+    }
+
+    /// The value the instance `m` gives the field `f` its check reads, as a tool is handed it: its literal, its default where it
+    /// writes none, else none.
+    fn field_data(m: AvraMaking, read: AvraFileRead, f: AvraCheckField) -> string? {
+        let t = m.placing.tree
+        let by = m.members.find((n) -> self.member_gives(m, n).contains(f.name))
+        if by == null && self.head_given(m) == f.name { return f.literal(read, m.head!) }
+        if by == null { return if m.named != null && f.name == NAME_FIELD && m.placing.fields.names_itself() { f.data(quoted(m.named!)) } else { f.data(f.default ?? "") } }
+        let handler = t.nodes_in(by!).find((n) -> t.rule_of(n) == parse_avra_rule_id_handler)
+        if handler != null { return if f.handed is .Heard(_) && answers_nothing(read, handler!) { "true" } else { null } }
+        let v? = AvraMember { tree: t, at: by! }.expr()?.at else { return null }
+        f.literal(read, v)
+    }
+}
+
+impl AvraCheckField {
+    /// The literal the node `at` of `read` is, as it is handed; none where it is anything else.
+    fn literal(read: AvraFileRead, at: int) -> string? {
+        let own? = span_in(read, at) else { return null }
+        let l? = [l! for n in read.meant.tree.subtree(at) for l in [literal_handed(read, n)] if l != null && l!.at == own]
+            .first() else {
+            return if text_at(read, own).trim() == "null" { self.data("null") } else { null }
+        }
+        if l.reader == self.reader() && !(self.handed is .Heard(_) || self.handed is .Absent) { l.written } else { null }
     }
 }
 
@@ -311,11 +455,12 @@ impl AvraLiteralHanded {
     }
 }
 
-/// The lines that read the literals `data` of what a tool is handed as `ask`, each by the name its shape reads.
-fn handed_lines(data: List<AvraLiteralHanded>) -> List<string> {
-    if data.is_empty() { return ["let _ = given(ask)"] }
+/// The lines that read the literals of what a tool is handed as `ask`, each by its reader of `readers` and the name its shape
+/// reads.
+fn read_lines(readers: List<string>) -> List<string> {
+    if readers.is_empty() { return ["let _ = given(ask)"] }
     ["let ${HANDED} = asks_in(given(ask).as_named().name).literal().run()"].concat(
-        ["let ${HANDED}${i} = ${HANDED}[${i}].${l.reader}()" for i, l in data],
+        ["let ${HANDED}${i} = ${HANDED}[${i}].${reader}()" for i, reader in readers],
     )
 }
 

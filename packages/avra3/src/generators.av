@@ -82,7 +82,15 @@ use emits.{emission}
 use objects.{module_made, object_of}
 use std_root.{STD_ROOT}
 use tool_begun.{ToolBegun, tool_begun}
-use tool_image.{ToolBuilt, ToolImaged, tool_built, tool_standing}
+use tool_image.{
+    ToolBuilt,
+    ToolImaged,
+    tool_built,
+    tool_kept,
+    tool_laid,
+    tool_looked_at,
+    tool_standing,
+}
 
 /// The print of this compiler: its file's and its units', which stand in libraries beside a file that may name no one program.
 /// None where its file cannot be read.
@@ -206,7 +214,7 @@ impl ToolMaker {
             .Ok(o) -> o,
             .Err(_) -> { return false },
         }
-        if tool.lies() { return false }
+        if tool.lies() || (tool.shared && tool_kept(self.kept_as(tool))) { return false }
         let turn = match turn_free(tool.dir) { .Ok(free) -> free, .Err(_) -> null }
         if turn == null { return false }
         let held = turn!
@@ -240,13 +248,14 @@ impl ToolMaker {
     /// are each asked of a tool of their own; the tool of a program's consts that does not stand is built once more without the
     /// consts nobody asked; and one no fewer calls would mend fails in the build's words.
     fn answered(groups: List<ToolAsks>) -> List<List<AvraAnswered>> {
-        let owed = groups.map((g) -> self.planned(g))
+        let tools = groups.map((g) -> self.planned(g))
+        for o in tools.flat_map(owed) { if o.shared { self.looked_at(o) } }
         let first = self.in_turn(
-            owed,
+            tools,
             (builds) -> [match build {
-                .Standing(binary) -> self.ran(binary, groups[i], worldly_of(owed[i])),
-                .Stopped(why) -> if !groups[i].settling() || groups[i].least() { unmade(groups[i], owed[i], AvraGenerated.Stopped(why)) } else { null },
-                .Refused(why) -> if groups[i].least() { unmade(groups[i], owed[i], AvraGenerated.Failed(why)) } else { null },
+                .Standing(binary) -> self.ran(binary, groups[i], worldly_of(tools[i])),
+                .Stopped(why) -> if !groups[i].settling() || groups[i].least() { unmade(groups[i], tools[i], AvraGenerated.Stopped(why)) } else { null },
+                .Refused(why) -> if groups[i].least() { unmade(groups[i], tools[i], AvraGenerated.Failed(why)) } else { null },
             } for i, build in builds],
         )
         // asked once those turns ended: none is waited for while another is held
@@ -293,8 +302,17 @@ impl ToolMaker {
         answer
     }
 
+    /// What tells whether the image kept of the shared tool `tool` is one of it as it is now, worked out.
+    fn looked_at(tool: ToolOwed) {
+        let kept? = self.kept_as(tool) else { return }
+        tool_looked_at(kept)
+    }
+
     /// The program `tool` runs by where nothing it is made of moved since it was built: none of one whose calls are not known.
-    fn standing(tool: ToolOwed) -> string? { tool_standing(self.kept_as(tool)?) }
+    fn standing(tool: ToolOwed) -> string? {
+        let kept = self.kept_as(tool)?
+        tool_standing(kept) ?? if tool.shared { tool_laid(kept) } else { null }
+    }
 
     /// `tool` as its image is kept; none where it is made for no package, or its calls are not known. None of one that works
     /// consts out: it holds every const of its program, and to look at the code of one may work out another it reads, the one
@@ -305,7 +323,8 @@ impl ToolMaker {
         ToolBuilt {
             package: self.own,
             dir: dir,
-            source: hash("${tool.manifest}\n${tool.program}".bytes()),
+            manifest: hash(tool.manifest.bytes()),
+            program: hash(tool.program.bytes()),
             calls: tool.calls,
         }
     }
@@ -323,7 +342,7 @@ impl ToolMaker {
         let kept? = self.kept_as(o) else { return }
         match build {
             .Standing(binary) -> {
-                let imaged? = kept.imaged(binary) else { return }
+                let imaged? = kept.imaged(binary, o.shared) else { return }
                 self.images.push(imaged)
             },
             .Refused(_) or .Stopped(_) -> {},
@@ -358,7 +377,7 @@ impl ToolMaker {
         let sited = g.known.flat_map(it.sited).distinct()
         if !g.settling() || self.own.is_empty() {
             return .Ok(
-                self.owed_as(program, sited, named, generators_of(calls), g.judging()) with { calls: calls },
+                self.owed_as(program, sited, named, generators_of(calls), g.judging(), g.shared()) with { calls: calls, shared: g.shared() },
             )
         }
         let runs = ["${g.asks[0].tool()} of ${self.own}"]
@@ -375,8 +394,9 @@ impl ToolMaker {
         named: string,
         runs: List<string>,
         generated: bool = false,
+        shared: bool = false,
     ) -> ToolOwed {
-        let manifest = self.manifest(generating, runs)
+        let manifest = self.manifest(generating, runs, shared)
         ToolOwed { dir: tool_dir(self.root, manifest, program), manifest: manifest, program: program, named: named, generated: generated }
     }
 
@@ -477,12 +497,13 @@ impl ToolMaker {
 
     /// The manifest of the tool that runs `runs`: its program, which reads each package it imports as that package reads
     /// itself; and the package here where it is one that generates, and each it names by a path.
-    fn manifest(generating: List<string>, runs: List<string>) -> string {
+    fn manifest(generating: List<string>, runs: List<string>, shared: bool) -> string {
         let row = tool_rows(
             if self.own.is_empty() { "" } else { file_text(AvraPackage { name: self.own }.file(MANIFEST)) ?? "" },
             self.root,
             self.own,
             generating,
+            shared,
         )
         "[package]\nname = \"${tool_name(runs)}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n\n[tool]\nas_site = true\n${row}"
     }
@@ -512,6 +533,9 @@ impl ToolAsks {
     /// Whether its program judges, and makes nothing.
     fn judging() -> bool { self.asks.any(it.judging()) }
 
+    /// Whether its program is the one of whatever program asks it.
+    fn shared() -> bool { self.asks.all(it.shared()) }
+
     /// They over a program that holds their own calls and no other.
     fn alone() -> ToolAsks { ToolAsks { asks: self.asks, known: calls_held(self.asks) } }
 
@@ -521,7 +545,16 @@ impl ToolAsks {
 
 /// A tool a build owes: the directory it stands in, its manifest and program, what it is named by, whether its build runs
 /// generators.
-type ToolOwed = { dir: string, manifest: string, program: string, named: string, generated: bool, calls: List<AvraToolCall> = [] }
+type ToolOwed = {
+    dir: string,
+    manifest: string,
+    program: string,
+    named: string,
+    generated: bool,
+    calls: List<AvraToolCall> = [],
+    /// Whether it is the tool of every program that asks it, so its image is kept for each.
+    shared: bool = false,
+}
 
 impl ToolOwed {
     /// Whether its program lies where it stands, as it would be written.

@@ -12,8 +12,9 @@ use package.{AvraPackage, AvraPart, AvraSources}
 /// `@std.meta` as a component's `check` reads it.
 const META: string = "export type Diagnostic = { message: string }\n"
 
-/// A component with no head and one with a head, each judging its instances, and what an instance may name.
-const PANS: string = "use @std.meta.{Diagnostic}\n\nexport component tray {\n    size: int = 1\n    lid: bool = false\n    note: string = \"\"\n    fn check() -> List<Diagnostic> { [] }\n}\n\nexport component pan(label: string) {\n    lid: bool = false\n    tap: fn() = () -> {}\n    fn check() -> List<Diagnostic> { [] }\n}\n\nexport fn named() -> string { \"n\" }\n\nexport fn seen(_n: int) {}\n\nexport fn kept(_f: fn() -> pan) {}\n\nexport const TITLE: string = \"t\"\n"
+/// A component with no head and one with a head, each judging its instances, each handing it on whole; one whose `check`
+/// reads some of its fields, by a method too; and what an instance may name.
+const PANS: string = "use @std.meta.{Diagnostic}\n\nexport component tray {\n    size: int = 1\n    lid: bool = false\n    note: string = \"\"\n    fn check() -> List<Diagnostic> { whole(self) }\n}\n\nexport component pan(label: string) {\n    lid: bool = false\n    tap: fn() = () -> {}\n    fn check() -> List<Diagnostic> { whole(self) }\n}\n\nfn whole<T>(_made: T) -> List<Diagnostic> { [] }\n\nexport component cup(label: string) {\n    size: int = 1\n    lid: bool = false\n    note: string? = null\n    lip: string = \"thin\"\n    on tap\n    fn check() -> List<Diagnostic> { if self.plain() && self.tap == null { [] } else { [] } }\n    fn plain() -> bool { self.label == \"\" || self.size > 1 || self.note != null }\n}\n\nexport fn named() -> string { \"n\" }\n\nexport fn seen(_n: int) {}\n\nexport fn kept(_f: fn() -> pan) {}\n\nexport const TITLE: string = \"t\"\n"
 
 /// The shape each instance `text` holds is asked by and what it is handed, in order; each name as its module declares it.
 fn shapes(text: string) -> string {
@@ -30,7 +31,7 @@ fn shapes(text: string) -> string {
     ctx.engine.buffered(EnginePlace.Package("t").at("src/pans.av"), PANS)
     ctx.engine.buffered(
         EnginePlace.Package("t").at("src/main.av"),
-        "use pans.{TITLE, kept, named, pan, seen, tray}\n\n" + text,
+        "use pans.{TITLE, cup, kept, named, pan, seen, tray}\n\n" + text,
     )
     let t = AvraPackage { name: "t" }
     t.list(AvraSources { root: "src", paths: ["src/main.av", "src/pans.av"] })
@@ -91,6 +92,34 @@ spec "annotations — an instance as its tool judges it" {
                 "fn f() -> pan { pan \"a\" { on tap { kept(() -> pan \"b\" { on tap {} }) } } }\n",
             ),
             "let made = (pan \"\${\$0}\" { on tap {} }).check() [\"b\"] / let made = (pan \"\${\$0}\" { on tap {} }).check() [\"a\"]",
+        )
+    }
+    then "one whose check reads data alone is made of that, as its own package declares it" {
+        let cup = "let made = (cup \$0 { size: \$1, note: null, tap: if \$2 { () -> { let _ = 0 } } else { null }, lid: unread(), lip: unread() }).check()"
+        all_of(
+            [
+                same(shapes("fn f() -> cup { cup \"a\" }\n"), "${cup} [\"a\", 1, false]"),
+                same(
+                    shapes(
+                        "fn f() -> cup {\n    cup \"a\" {\n        size: 3\n        lip: named()\n        on tap { seen(1) }\n    }\n}\n",
+                    ),
+                    "${cup} [\"a\", 3, true]",
+                ),
+            ],
+        )
+    }
+    then "one that gives a field its check reads what is no such data keeps its own shape" {
+        all_of(
+            [
+                same(
+                    shapes("fn f() -> cup { cup named() }\n"),
+                    "let made = (cup named()).check() []",
+                ),
+                same(
+                    shapes("fn f() -> cup { cup \"a\" { note: \"n\" } }\n"),
+                    "let made = (cup \"\${\$0}\" { note: \"\${\$1}\" }).check() [\"a\", \"n\"]",
+                ),
+            ],
         )
     }
     then "one that reads a binding of the fn it stands in, or a name nothing declares, is judged by nothing" {

@@ -1,5 +1,6 @@
 // What a component's `check` refuses of an instance inside a fn, by the compiler this test was made by, and what an edit of
-// that instance builds: another word, number or bool is handed to the tool that stands, and another shape is another tool.
+// that instance builds: what its `check` reads is handed to the tool that stands as data, and an instance of which that is
+// more than data is judged by a tool of its own shape.
 use tested.{standing}
 use @std.io.{list_dir, read_text}
 use @std.process.{cmd, inherited, tool}
@@ -15,6 +16,10 @@ const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
 const TRAYS: string = "use @std.meta.{Diagnostic, refuse}\nexport component tray(label: string) {\n    size: int = 1\n    lid: bool = false\n    fn check() -> List<Diagnostic> {\n        if self.label == \"\" || self.size < 1 || self.lid { [refuse(\"tray '\${self.label}' of \${self.size}, \${self.lid}\")] } else { [] }\n    }\n}\n"
 
 const VIEW: string = "use trays.{tray}\nexport fn view() -> tray { tray \"a\" { size: 2, lid: false } }\n"
+
+/// `TRAYS` beside a component whose `check` hands its instance on whole.
+const WHOLE: string = "${TRAYS}export component lid(label: string) {\n    size: int = 1\n    fn check() -> List<Diagnostic> { bare(self) }\n}\nfn bare(l: lid) -> List<Diagnostic> { if l.label == \"\" { [refuse(\"lid of \${l.size}\")] } else { [] } }\n"
+const LID: string = "use trays.{lid}\nexport fn view() -> lid { lid \"\" { size: 2 } }\n"
 
 /// What a check says: each refusal, `none` where there is none, and the program of each tool that judged.
 type Checked = { refused: string, tools: List<string> }
@@ -44,19 +49,28 @@ once fn told() -> List<Checked> {
     in_folder(
         (root) -> {
             write_file("${root}/avra.toml", MANIFEST)
-            write_file("${root}/src/trays.av", TRAYS)
-            let edited = (text: string) -> {
+            let edited = (text: string, trays: string) -> {
                 // LICENSED waits_law: a stamp tells a file apart from the one before only past two seconds, so the clock must move on
                 sleep(ms(2100), Clock.Host)
+                write_file("${root}/src/trays.av", trays)
                 write_file("${root}/src/view.av", text)
                 checked(root)
             }
             [
-                edited(VIEW),
-                edited(VIEW.replace("\"a\"", "\"\"")),
-                edited(VIEW.replace("size: 2", "size: 0")),
-                edited(VIEW.replace("lid: false", "lid: true")),
-                edited(VIEW.replace("size: 2, ", "")),
+                edited(VIEW, TRAYS),
+                edited(VIEW.replace("\"a\"", "\"\""), TRAYS),
+                edited(VIEW.replace("size: 2", "size: 0"), TRAYS),
+                edited(VIEW.replace("lid: false", "lid: true"), TRAYS),
+                edited(VIEW.replace("size: 2, ", ""), TRAYS),
+                edited(
+                    VIEW
+                        .replace("use trays", "const WORD: string = \"a\"\nuse trays")
+                        .replace("tray \"a\"", "tray WORD")
+                        .replace("size: 2", "size: 0"),
+                    TRAYS,
+                ),
+                edited(LID, WHOLE),
+                edited(LID.replace(" { size: 2 }", ""), WHOLE),
             ]
         },
     )
@@ -75,11 +89,24 @@ spec "an instance inside a fn, judged by its component" {
     then "is judged again as its text is another, by the tool that stands" { same_tool(1, found("'' of 2, false")) }
     then "is judged again as its number is another, by the tool that stands" { same_tool(2, found("'a' of 0, false")) }
     then "is judged again as its bool is another, by the tool that stands" { same_tool(3, found("'a' of 2, true")) }
-    then "is judged by another tool as it is written in another shape" {
+    then "is judged by the tool that stands where a field its check reads is left to its default" { same_tool(4, "none") }
+    then "is judged by another tool where a field its check reads is no literal" {
         all_of(
             [
-                same(told()[4].refused, "none"),
-                same("${told()[4].tools == told()[0].tools}", "false"),
+                same(
+                    told()[5].refused,
+                    "p/src/view.av:3:28: error[component.checked]: tray 'a' of 0, false",
+                ),
+                same("${told()[5].tools == told()[0].tools}", "false"),
+            ],
+        )
+    }
+    then "is judged by a tool of its shape where its check hands it on whole" {
+        all_of(
+            [
+                same(told()[6].refused, "p/src/view.av:2:27: error[component.checked]: lid of 2"),
+                same(told()[7].refused, "p/src/view.av:2:27: error[component.checked]: lid of 1"),
+                same("${told()[7].tools == told()[6].tools}", "false"),
             ],
         )
     }

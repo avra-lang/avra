@@ -133,6 +133,47 @@ fn parted() -> string {
 /// What the check says where the judge tells of `n`, in the words `words`, and whether the tool was `built`.
 fn over(n: int, built: bool, words: string = "are too many") -> string { "p/src/tones.av:2:1: error[annotations.refused]: ${n} ${words}, built: ${built}" }
 
+/// A package of one component, which wants a label.
+const TRAYS: string = "use @std.meta.{Diagnostic, refuse}\nexport component tray(label: string) {\n    size: int = 1\n    fn check() -> List<Diagnostic> { if self.label == \"\" { [refuse(\"a tray says no label\")] } else { [] } }\n}\nexport component lid(label: string) {\n    fn check() -> List<Diagnostic> { if self.label == \"\" { [refuse(\"a lid says no label\")] } else { [] } }\n}\n"
+
+/// What two programs that each write another of its two components are told over one store, and whether each built the tool that judged it.
+once fn two_programs() -> List<Checked> {
+    in_folder(
+        (at) -> {
+            write_file(
+                "${at}/trays/avra.toml",
+                "[package]\nname = \"@some/trays\"\nversion = \"0.0.1\"\n",
+            )
+            write_file("${at}/trays/src/lib.av", TRAYS)
+            ["tray", "lid"].map(
+                (part) -> {
+                    let name = "with_${part}"
+                    let root = "${at}/${name}"
+                    write_file(
+                        "${root}/avra.toml",
+                        "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@some/trays\" = { path = \"../trays\" }\n",
+                    )
+                    write_file(
+                        "${root}/src/view.av",
+                        "use @some.trays.{${part}}\nexport fn view() -> ${part} { ${part} \"\" }\n",
+                    )
+                    let said = said_by(standing().compiler, "${at}/store", ["check", root])
+                    let tools = list_dir("${root}/.avra-cache/tool") catch []
+                    Checked {
+                        said: said.split("\n").find(it.contains("error[")) ?? said,
+                        built: tools.any(
+                            (d) -> identity("${root}/.avra-cache/tool/${d}/src/main.av") != null,
+                        ),
+                    }
+                },
+            )
+        },
+    )
+}
+
+/// What the program that writes a `part` is refused.
+fn unlabelled(part: string, built: bool) -> string { "with_${part}/src/view.av:2:${24 + part.length}: error[component.checked]: a ${part} says no label, built: ${built}" }
+
 fn shown(at: int) -> string { "${told()[at].said}, built: ${told()[at].built}" }
 
 spec "a judge's tool that stands" {
@@ -145,6 +186,15 @@ spec "a judge's tool that stands" {
     then "stands again once it was built again" { same(shown(5), over(7, false)) }
     then "is built again where what its program reached is told no more" { same(shown(6), over(8, true)) }
     then "is built again as its judge does another thing" { same(shown(7), over(8, true, "are far too many")) }
+}
+
+spec "the tool of a component's package" {
+    then "is built for the first program that asks it, and laid as it stands for the next" {
+        same(
+            two_programs().map((c) -> "${c.said}, built: ${c.built}").join(" / "),
+            "${unlabelled("tray", true)} / ${unlabelled("lid", false)}",
+        )
+    }
 }
 
 spec "a store another compiler left, its tools its own" {
