@@ -319,6 +319,23 @@ spec "wisp2/remote, the trunk's root as packs" {
             )
         }
     }
+    given "a part of a pack and a pool that takes no octet of what is sent first, and no name twice" {
+        let at = laid_bench("part-still")
+        write_file(
+            "${at}/pool.pl",
+            "use IO::Socket::INET; my (\$still) = @ARGV; \$| = 1; my @held; my \$s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Listen => 9) or die; open my \$p, '>', 'port.new'; print \$p \$s->sockport; close \$p; rename 'port.new', 'port'; while (my \$c = \$s->accept) { print \"asked\\n\"; if (\$still-- > 0) { push @held, \$c; next } my \$n; while (<\$c>) { \$n = \$1 if /^content-length: (\\d+)/i; print \$c \"HTTP/1.1 100 Continue\\r\\n\\r\\n\" if /^expect:/i; last if /^\\r?\$/ } my (\$got, \$b) = (0); while (\$got < \$n && (my \$r = read \$c, \$b, \$n - \$got)) { \$got += \$r } my \$free = -e 'off'; print \$free ? \"took \$got\\n\" : \"refused\\n\"; print \$c \"HTTP/1.1 \" . (\$free ? '201 Created' : '422 Unprocessable Entity') . \"\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}\"; close \$c; }",
+        )
+        let sent = (still: int) -> bash(
+            "head -c 9000000 /dev/zero > ${at}/part.004; read_of() { sed -n \"\$1\" src/remote/host/\$2; }; export WARM_STILL_S=2 WARM_POOL=; eval \"\$(read_of '/^POOL_PART=/p' there.sh)\"; eval \"\$(read_of '/^pool_up()/,/^}/p' there.sh)\"; eval \"\$(read_of '/^PART_TRIES=/p; /^part_up()/p' packs.sh)\"; cd ${at}; find port -delete 2>/dev/null; perl pool.pl ${still} > asked-${still} & on=\$!; for n in \$(seq 100); do [ -s port ] && break; sleep 0.1; done; pool_id() { echo 7; }; secret() { echo s; }; pool_url() { echo http://127.0.0.1:\$(cat port); }; pool_off() { : > off; echo \"off \$1\"; }; part_up . pack 4; echo \"ended \$?\"; kill \$on; sort asked-${still} | uniq -c | sed 's/^ *//'",
+        )
+        then "is ended and sent again, and the pool has it whole" {
+            let said = sent(1)
+            same(
+                "${said.contains("off pack.4\n")} ${said.contains("ended 0\n")} ${said.contains("1 took 9000000")}",
+                "true true true",
+            )
+        }
+    }
     given "a client that is to publish the scripts of a tree" {
         let by = (begun: string) -> other_client(
             "/t/one",

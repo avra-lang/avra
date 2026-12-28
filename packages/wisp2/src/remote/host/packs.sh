@@ -14,9 +14,10 @@ at_once() { # <count> <command...>
   for n in "${on[@]}"; do wait "$n" || s=1; done
   return $s
 }
-# The part <n> of the pack <pack> put from <dir>, or brought there; one that did not go up whole is put once more.
-part_up() { local p; p=$(printf '%s/part.%03d' "$1" "$3"); pool_up "$p" "$2.$3" || { pool_off "$2.$3"; pool_up "$p" "$2.$3"; }; }
-part_down() { pool_down "$2.$3" > "$(printf '%s/part.%03d' "$1" "$3")"; }
+# The part <n> of the pack <pack> put from <dir>, or brought there; one that did not go up whole is put again, PART_TRIES times in all.
+PART_TRIES=4
+part_up() { local p t; p=$(printf '%s/part.%03d' "$1" "$3"); for t in $(seq $PART_TRIES); do ! pool_up "$p" "$2.$3" || return 0; pool_off "$2.$3"; done; return 1; }
+part_down() { pool_down "$2.$3" "$(printf '%s/part.%03d' "$1" "$3")"; }
 # A ROOT IS PUT AS PACKS: each holds the files no pack before it does, the full one first, so what a landing brought is all it sends.
 # Every pack holds the compiler of its commit too. What the pool says of <commit>, as `trunk-<commit>`: `packs <root> <MB> <sha256>`,
 # the compiler's, then a line a pack, `<pack> <parts> <MB>`. An older script put one pack and a line, `<stamp> <parts> <root> <MB>
