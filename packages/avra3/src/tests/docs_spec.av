@@ -1,0 +1,88 @@
+// `avra3 docs`: a package's page with the programs it may run, one name's doc, a kind of refusal's words, and JSON.
+use @std.avra.package.{AvraPackage, AvraSources}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use @std.text.{text_before}
+use commands.docs.{docs_of}
+use documents.{kind_told, voices_told}
+
+const HEAD: string = "[package]\nname = \"app\"\nversion = \"0.0.1\"\n"
+
+/// What `docs` prints of a package whose one file is `text`, under the manifest `manifest`.
+fn printed(text: string, name: string = "", json: bool = false, manifest: string = HEAD) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("avra.toml"), manifest)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    match docs_of(app, name, json) {
+        .Ok(lines) -> lines.join("\n"),
+        .Err(said) -> "refused: ${said}",
+    }
+}
+
+const BUMP: string = "/// adds one\nexport fn bump(n: int) -> int {\n    n + 1\n}\n\nfn hidden() {}\n"
+
+spec "avra3 docs, a package" {
+    then "is a page of what it exports" {
+        same(
+            printed(BUMP),
+            "# app\n\n## app\n\n### bump\n\n```avra\nfn bump(n: int) -> int\n```\n\nadds one\n",
+        )
+    }
+    then "exporting nothing is its name alone" { same(printed("fn main() {}\n"), "# app\n") }
+    then "says first what its manifest says of it" { same(printed("", manifest: HEAD + "description = \"counts\"\n"), "# app\n\ncounts\n") }
+    then "as JSON is a list of its declarations" {
+        same(
+            printed(BUMP, json: true),
+            "[{\"address\":\"bump\",\"kind\":\"fn\",\"signature\":\"fn bump(n: int) -> int\",\"prose_lines\":[\"adds one\"],\"package\":\"app\"}]",
+        )
+    }
+}
+
+spec "avra3 docs, the programs a package may run" {
+    then "each is said by where it is looked for, where it stands, and the word its options end at" {
+        same(
+            printed(
+                "",
+                manifest: HEAD +
+                    "\n[process.tools]\nshell = { from = \"abs\", at = \"/bin/sh\" }\nkit = { from = \"env\", var = \"ZZ_NO_KIT\", default = \"/bin/sh\", terminator = \"--\" }\n",
+            ),
+            "# app\n\n## Programs it may run\n\n- `shell`: by its own path: `/bin/sh`\n- `kit`: by `ZZ_NO_KIT`, else `/bin/sh` on the PATH: `/bin/sh`; its options end at `--`",
+        )
+    }
+    then "one that stands nowhere here is said so" {
+        printed("", manifest: HEAD + "\n[process.tools]\nzz-none = { from = \"path\" }\n").contains(
+            "- `zz-none`: by the PATH: not found here — ",
+        )
+    }
+}
+
+spec "avra3 docs, a name" {
+    then "a declaration is told whether it is exported or not" { same(printed(BUMP, "hidden"), "### hidden\n\n```avra\nfn hidden()\n```\n") }
+    then "one nothing declares is refused" {
+        same(
+            printed(BUMP, "gone"),
+            "refused: `app` declares no `gone`, and no refusal is of that kind",
+        )
+    }
+    then "a kind of refusal is its law, its help, a program that breaks it and what is said of that program" {
+        let told = (kind_told("declarations.once_method") ?? []).join("\n")
+        let parts = [
+            "### declarations.once_method\n",
+            "a method is asked of each value for its own",
+            "or drop `once`",
+            "    once fn seed()",
+            "error[declarations.once_method]: ",
+        ]
+        parts.all((w) -> told.contains(w))
+    }
+    then "and a word that is no kind is none" { kind_told("no.such") == null }
+    then "every kind is told once, in the order of their words" {
+        let heads = voices_told().filter(it.starts_with("### "))
+        heads.length > 100 && heads == heads.distinct().sorted_by((a, b) -> text_before(a, b))
+    }
+}

@@ -10,6 +10,8 @@ set -u
 . "$(dirname "$0")/lib/attack.sh"
 who=layer-sites-attack
 . tools/lib/steps.sh
+. tools/lib/avra3.sh
+avra3=$(standing_avra3) || exit 1
 R=build/layer-sites-attack
 find "$R" -delete 2>/dev/null
 mkdir -p $R/app/src
@@ -21,7 +23,7 @@ layers=$R/app/.avra-cache/tapes-build/layers
 sited() {
     ./avra build $R/app > $R/out 2>&1 || { fail "$1: the build failed: $(head -2 $R/out | tr '\n' ' ')"; return; }
     echo x | AVRA_FLOW_TRACE=$R/t.trace $R/app/src/main > /dev/null 2>&1
-    got=$(build/avra trace $R/t.trace 2>&1 | grep -m1 'spawned by')
+    got=$("$avra3" trace $R/t.trace 2>&1 | grep -m1 'spawned by')
     case "$got" in
         *"at zz-sites/main.av:"*) say "$1: $(echo "$got" | sed 's/.* at //')" ;;
         *) fail "$1: the spawn is named '$got'" ;;

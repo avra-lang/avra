@@ -1,0 +1,222 @@
+// What is said of a definition found by its name: a const's type and value, as a source writes it and as JSON; how a type
+// lies and its nullable; a fn's seats, answer, wait and calls; and a refused one by its refusal.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use explained.{AvraPackage as ExplainedPackage}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+/// The package `app` whose files hold `files`, by path, beside a prelude that gives a result its two sides.
+fn app_of(files: Map<string, string>) -> AvraPackage {
+    real_prelude_listed()
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: files.keys() })
+    app
+}
+
+/// What is said of `name` in a package of the one file `text`, its lines joined.
+fn told(text: string, name: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let app = app_of({"src/a.av": text})
+    app.definitions_named(name).flat_map((n) -> app.explanation(n).lines(n.place())).join(" | ")
+}
+
+/// The thing said of `name` under `of` in the file `text`; or `nothing`.
+fn row(text: string, name: string, of: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let app = app_of({"src/a.av": text})
+    app.definitions_named(name).flat_map((n) -> app.explanation(n).rows).find(it.of == of)?.says ?? "nothing"
+}
+
+/// The value of the const `name` of the file `text`, as JSON.
+fn value_json(text: string, name: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let app = app_of({"src/a.av": text})
+    app.definitions_named(name).flat_map((n) -> app.explanation(n).rows).find(it.of == "value")?.json ?? "nothing"
+}
+
+const SHAPES: string = "type Id = { n: int }\ntype Pair = { a: int, b: string }\nenum Color { Red, Green, Blue }\ntype Alias = int\ntype Text = string\ntype Ids = List<int>\ntype Nested = List<Map<string, Id>>\ntype Named = Map<string, int>\ntype Counted = Map<int, int>\ntype Painted = Map<Color, int>\n"
+
+/// How the type `name` of `SHAPES` lies, then its nullable.
+fn lies(name: string) -> string { "${row(SHAPES, name, "lies")}, ${row(SHAPES, name, "${name}? lies")}" }
+
+spec "a definition explained by its name" {
+    given "a const" {
+        then "its type and its value, led by where it stands" {
+            same(
+                told("type P = { x: int }\n\nconst N: int = 42\n", "N"),
+                "app/src/a.av:3:1: const N |   type: int |   value: 42",
+            )
+        }
+        then "one the program works out as it runs says so" { same(row("const N: int = 40 + 2\n", "N", "value"), "worked out as the program runs") }
+        then "a list, a text, a truth, a fraction" {
+            same(
+                [
+                    row("const xs: List<int> = [1, 2, 3]\n", "xs", "value"),
+                    row("const s: string = \"a\\\"b\"\n", "s", "value"),
+                    row("const b: bool = true\n", "b", "value"),
+                    row("const x: float = 0.1\n", "x", "value"),
+                ].join(" "),
+                "[1, 2, 3] \"a\\\"b\" true 0.1",
+            )
+        }
+        then "a record holding a list, a nullable there and one not" {
+            same(
+                row(
+                    "type P = { x: int, tags: List<string>, a: string?, n: int? }\nconst p: P = P { x: 3, tags: [\"t\"], a: \"y\", n: null }\n",
+                    "p",
+                    "value",
+                ),
+                "P { x: 3, tags: [\"t\"], a: \"y\", n: null }",
+            )
+        }
+    }
+    given "a const's value as JSON" {
+        then "a list, a quoted text, a word" {
+            same(
+                [
+                    value_json("const xs: List<int> = [1, 2, 3]\n", "xs"),
+                    value_json("const s: string = \"a\\\"b\"\n", "s"),
+                    value_json("const b: bool = true\n", "b"),
+                ].join(" "),
+                "[1,2,3] \"a\\\"b\" true",
+            )
+        }
+        then "a record is an object by field name, a flat one of one field too" {
+            same(
+                value_json(
+                        "type P = { x: int, name: string, on: bool }\nconst p: P = P { x: 3, name: \"n\", on: false }\n",
+                        "p",
+                    ) +
+                    value_json("type Id = { n: int }\nconst i: Id = Id { n: 7 }\n", "i"),
+                "{\"x\":3,\"name\":\"n\",\"on\":false}{\"n\":7}",
+            )
+        }
+        then "a nullable field is its value or null" {
+            same(
+                value_json(
+                    "type P = { a: string?, b: string? }\nconst p: P = P { a: \"x\", b: null }\n",
+                    "p",
+                ),
+                "{\"a\":\"x\",\"b\":null}",
+            )
+        }
+        then "a list of records nests" {
+            same(
+                value_json(
+                    "type P = { x: int, tags: List<string> }\nconst ps: List<P> = [P { x: 1, tags: [\"a\"] }, P { x: 2, tags: [] }]\n",
+                    "ps",
+                ),
+                "[{\"x\":1,\"tags\":[\"a\"]},{\"x\":2,\"tags\":[]}]",
+            )
+        }
+        then "a variant that carries nothing is its name, a map an object in written order" {
+            same(
+                value_json("enum K { A, B }\nconst k: K = K.B\n", "k") +
+                    value_json("const m: Map<string, int> = { \"a\": 1, \"b\": 2 }\n", "m"),
+                "\"B\"{\"a\":1,\"b\":2}",
+            )
+        }
+        then "a fraction is its shortest text, inside a record too" {
+            same(
+                [
+                    value_json("const x: float = 0.1\n", "x"),
+                    value_json("const y: float = 100.0\n", "y"),
+                    value_json("type P = { r: float }\nconst p: P = P { r: 2.5 }\n", "p"),
+                ].join(" "),
+                "0.1 100.0 {\"r\":2.5}",
+            )
+        }
+        then "a result is its one side under ok or err" {
+            same(
+                value_json("const r: Result<int, string> = Result.Ok(3)\n", "r") +
+                    value_json("const e: Result<int, string> = Result.Err(\"no\")\n", "e"),
+                "{\"ok\":3}{\"err\":\"no\"}",
+            )
+        }
+        then "an enum held in registers is its variant with its word, its nullable null when absent" {
+            same(
+                value_json(
+                    "enum V { A(n: int), B }\ntype H = { x: V, y: V, z: V?, w: V? }\nconst h: H = H { x: V.A(5), y: V.B, z: V.A(1), w: null }\n",
+                    "h",
+                ),
+                "{\"x\":{\"variant\":\"A\",\"payload\":[5]},\"y\":\"B\",\"z\":{\"variant\":\"A\",\"payload\":[1]},\"w\":null}",
+            )
+        }
+    }
+    given "a type" {
+        then "a number is flat, its nullable a pair, through a name for it" { same(lies("Alias"), "flat, pair") }
+        then "a text is boxed, its nullable the pointer's own null" { same(lies("Text"), "boxed, niche") }
+        then "a record of one word is flat, its nullable a box of one slot" { same(lies("Id"), "flat, one-slot box") }
+        then "a record of more is boxed, its nullable a niche" { same(lies("Pair"), "boxed, niche") }
+        then "an enum that carries nothing is flat, its nullable a tag no variant has" { same(lies("Color"), "flat, tag -1") }
+        then "a list is boxed whatever it holds" { same("${lies("Ids")} ${lies("Nested")}", "boxed, niche boxed, niche") }
+        then "a map is boxed, keyed by a text, a word or an enum" {
+            same(
+                "${lies("Named")} ${lies("Counted")} ${lies("Painted")}",
+                "boxed, niche boxed, niche boxed, niche",
+            )
+        }
+        then "one naming what nothing declares is told by its refusal, never by a word" {
+            let said = told("type Miss = List<Map<string, Nope>>\n", "Miss")
+            same(
+                "${said.contains("refused: app/src/a.av:1:")} ${said.contains("`Nope`")} ${said.contains("lies")}",
+                "true true false",
+            )
+        }
+    }
+    given "a fn" {
+        then "its seats, its answer, no wait, and what it calls" {
+            same(
+                told(
+                    "fn one() -> int { 1 }\n\nfn add(a: int, b: string) -> int { a + one() + one() }\n",
+                    "add",
+                ),
+                "app/src/a.av:3:1: fn add |   seats: a: int, b: string |   answers: int |   parks: no |   calls: one",
+            )
+        }
+        then "one that turns a loop parks, a method by its type's name and its own" {
+            same(
+                told(
+                    "type P = { n: int }\n\nimpl P {\n    fn twice() -> int { self.n * 2 }\n\n    fn turned() -> int {\n        mut i = 0\n        while i < self.twice() { i = i + 1 }\n        i\n    }\n}\n",
+                    "P.turned",
+                ),
+                "app/src/a.av:6:5: fn P.turned |   seats: self: P |   answers: int |   parks: yes |   calls: P.twice",
+            )
+        }
+    }
+    then "a name two modules each declare is every definition, each led by its file and line" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let app = app_of(
+            {"src/a/a.av": "const N: int = 1\n", "src/b/b.av": "\nconst N: string = \"b\"\n"},
+        )
+        same(
+            app
+                .definitions_named("N")
+                .flat_map((n) -> app.explanation(n).lines(n.place()))
+                .join(" | "),
+            "app/src/a/a.av:1:1: const N |   type: int |   value: 1 | app/src/b/b.av:2:1: const N |   type: string |   value: \"b\"",
+        )
+    }
+    then "a name is found by the files that declare it, a member by its type, and no reader of the name with them" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let app = app_of(
+            {
+                "src/a/a.av": "export type P = { n: int }\n\nimpl P {\n    fn one() -> int { 1 }\n}\n",
+                "src/b/b.av": "use a.{P}\n\nexport fn p(it_is: P) -> int { it_is.one() }\n",
+                "src/a/tests/a_spec.av": "const Q: int = 2\n",
+            },
+        )
+        same(
+            ["P", "P.one", "Q"]
+                .flat_map((n) -> app.definitions_named(n).map(it.place()))
+                .join(" | "),
+            "app/src/a/a.av:1:1 | app/src/a/a.av:4:5 | app/src/a/tests/a_spec.av:1:1",
+        )
+    }
+    then "a name nothing declares has no definition" { same(told("const N: int = 1\n", "M"), "") }
+}

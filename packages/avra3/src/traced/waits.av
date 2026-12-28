@@ -1,0 +1,122 @@
+//! WHO WAITS ON WHOM at one instant of a trace: every live task, what each waits on, and each ring of tasks that join one
+//! another. A live process's listing is a trace, so it is read by the same code.
+use @std.text.{parse_int}
+use traced.read.{Happened, Traced, folded}
+use traced.told.{ms_said, task_named}
+
+/// A thing a task waits on.
+export enum WaitOn {
+    OnTask(task: int)
+    OnUnrun
+    OnFd(way: string, fd: string)
+    OnGate(gate: string, arm: string)
+    OnTime
+    /// Parked with nothing filed: only a cancel or its limit ends it.
+    OnNothing
+}
+
+/// At one instant: every live task with what it waits on, in the order first seen, and the last task whose claim came
+/// through each gate.
+export type WaitGraph = { tasks: Map<int, List<WaitOn>>, rung: Map<string, int> }
+
+/// What each live task waits on at `at` nanoseconds from the first line; at the trace's end where none is said.
+export fn waits_at(events: List<Traced>, at: int?) -> WaitGraph {
+    let first? = events.first() else { return WaitGraph { tasks: {}, rung: {} } }
+    mut tasks: Map<int, List<WaitOn>> = {0: []}
+    mut rung: Map<string, int> = {}
+    for e in folded(events.take_while((e) -> at == null || e.ts - first.ts <= at!)) {
+        let spawned = e.ev is .Spawn || e.ev is .SpawnAt
+        // a task whose spawn the trace does not hold is none it can answer for
+        if !spawned && !tasks.has(e.task) { continue }
+        let held = tasks.get(e.task) ?? []
+        match e.ev {
+            .Spawn(_) or .SpawnAt(_) -> tasks.set(e.task, held),
+            .End -> { let _ = tasks.remove(e.task) },
+            .Join(on) -> tasks.set(e.task, [if on == null { WaitOn.OnUnrun } else { WaitOn.OnTask(on!) }]),
+            .Park(src, arm) -> tasks.set(e.task, held.concat([waited(src, arm)])),
+            .Claim(by, arm) -> {
+                let task = parse_int(by)
+                for gate in gates_of(held, arm) { if task != null { rung.set(gate, task!) } }
+                tasks.set(e.task, [])
+            },
+            .Site(_) or .Retract(_) or .DeadlineSet(_) or .DeadlineFired or .Cancel(_) or .Age(_) or .Unswitched(_, _) or .Listing(_) or .Other(_) -> {},
+        }
+    }
+    WaitGraph { tasks: tasks, rung: rung }
+}
+
+/// One wait's source as the graph names it.
+fn waited(src: string, arm: string) -> WaitOn {
+    let words = src.split(":")
+    match words[0] {
+        "fd" -> WaitOn.OnFd(words.get(1) ?? "", words.get(2) ?? ""),
+        "gate" -> WaitOn.OnGate(words.drop(1).join(":"), arm),
+        "none" -> WaitOn.OnNothing,
+        _ -> WaitOn.OnTime,
+    }
+}
+
+/// The gates among `waits` that the arm `arm` waits at.
+fn gates_of(waits: List<WaitOn>, arm: string) -> List<string> {
+    waits.filter_map(
+        (w) -> match w { .OnGate(gate, a) -> if a == arm { gate } else { null }, _ -> null },
+    )
+}
+
+/// The wait graph as text: at `at` nanoseconds, or at the trace's end.
+export fn graph(g: WaitGraph, at: int?) -> string {
+    let instant = if at == null { "at the trace's end" } else { "at +${ms_said(at!)} ms" }
+    let waiting = [t for t, on in g.tasks if !on.is_empty()].sorted_by((a, b) -> a < b)
+    let found = rings(g)
+    [
+        "${instant}: ${g.tasks.length} task(s) alive, ${waiting.length} waiting, ${g.tasks.length - waiting.length} ready or running",
+    ]
+        .concat(
+            ["  ${task_named(t)} -> ${edge_named(w, g.rung)}" for t in waiting for w in g.tasks.get(t)!],
+        )
+        .concat(if found.is_empty() { ["  no ring of joins"] } else { found.map(ring_said) })
+        .join("\n")
+}
+
+fn edge_named(w: WaitOn, rung: Map<string, int>) -> string {
+    match w {
+        .OnTask(task) -> task_named(task),
+        .OnUnrun -> "a task nothing runs",
+        .OnFd(way, fd) -> "descriptor ${fd} (${if way == "r" { "readable" } else { "writable" }})",
+        .OnGate(gate, _) -> match rung.get(gate) {
+            by? -> "gate ${gate} (last claimed through by ${task_named(by)})"
+            null -> "gate ${gate}"
+        },
+        .OnTime -> "a time",
+        .OnNothing -> "nothing — a cancel or its limit ends it",
+    }
+}
+
+/// Every ring of joins, each once, from its smallest task: each task is walked once, and a ring is found where a walk
+/// reaches itself.
+export fn rings(g: WaitGraph) -> List<List<int>> {
+    mut walked: Map<int, int> = {}
+    mut found: List<List<int>> = []
+    for start in g.tasks.keys().sorted_by((a, b) -> a < b) {
+        mut path: List<int> = []
+        mut t: int? = start
+        while t != null && !walked.has(t!) {
+            walked.set(t!, start)
+            path.push(t!)
+            t = joined_by(g.tasks.get(t!) ?? [])
+        }
+        if t != null && !path.is_empty() && walked.get(t!) == start { found.push(path.drop(path.index_of(t!))) }
+    }
+    found.map(from_smallest).sorted_by((a, b) -> a[0] < b[0])
+}
+
+/// The task a task waiting on `waits` joins, where it joins one.
+fn joined_by(waits: List<WaitOn>) -> int? { match waits.first()? { .OnTask(task) -> task, _ -> null } }
+
+/// A ring turned to begin at its smallest task.
+fn from_smallest(ring: List<int>) -> List<int> {
+    let at = ring.index_of(ring.min()!)
+    ring.drop(at).concat(ring.take(at))
+}
+
+fn ring_said(r: List<int>) -> string { "  RING: ${r.concat([r[0]]).map(task_named).join(" -> ")}" }

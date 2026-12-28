@@ -1,0 +1,90 @@
+//! A RUNNING PROCESS'S TASKS, listed by the process itself (runtime/avra_fiber.c, "The listing"): an ask is put in a
+//! directory the user alone holds, then SIGURG sent, again every tenth of a second until the process answers — a signal can
+//! land where a switch loses it, and an ask made twice is never misread. The answer is a trace.
+//!
+//! THE DIRECTORY IS HELD, NEVER NAMED: opened once with no link followed and held to its owner and mode, and what is put and
+//! taken is named from it — the same directory the program opens.
+use @std.io.{IoError, OwnDir, env, own_dir, user_dir}
+use @std.process.{Signal, signalled}
+use @std.time.{ms, sleep}
+use traced.read.{Happened, TraceRead, read_trace}
+use traced.told.{task_named, timelines}
+use traced.waits.{graph, waits_at}
+
+/// The directory asks and answers stand in, for this command and the program asked alike; the user's own where unset.
+export const TASKS_DIR: string = "AVRA_TASKS_DIR"
+
+/// How often a process is asked, a tenth of a second apart, before it is said not to answer.
+const ASKS: int = 20
+
+/// What the process `pid` lists of its tasks, printed; or why it lists none.
+export fn listing_of(pid: int) -> Result<string, string> {
+    let dir = asked_in()?
+    defer dir.close()
+    let ask = "avra-tasks.${pid}.ask"
+    let out = "avra-tasks.${pid}"
+    dir.drop(out)
+    let _ = dir.put(ask, "") catch e -> { fail "the ask could not be written — ${e.describe().message}" }
+    let answered = answer(pid, dir, out)
+    dir.drop(ask)
+    listing_told(pid, answered?)
+}
+
+/// The directory a process is asked in, held.
+fn asked_in() -> Result<OwnDir, string> {
+    let named = env(TASKS_DIR) ?? ""
+    if named != "" && !named.starts_with("/") {
+        fail "${TASKS_DIR}=${named} is relative — it would name one directory here and another where the program runs, so it must begin with `/`"
+    }
+    match if named == "" { user_dir() } else { own_dir(named) } {
+        .Ok(dir) -> .Ok(dir),
+        .Err(e) -> .Err(
+            "the directory tasks are asked in is not this user's alone (it must be a directory, no link, owned by this user, mode 0700) — ${e.describe().message}",
+        ),
+    }
+}
+
+/// What the process `pid` answers at `out` of `dir`.
+fn answer(pid: int, dir: OwnDir, out: string) -> Result<string, string> {
+    for _ask in 0..ASKS {
+        match signalled(pid, Signal.Urgent) {
+            .Sent -> {},
+            .NoProcess -> { fail "no process ${pid} that this user may signal" },
+            .Refused(why) -> { fail why },
+        }
+        sleep(ms(100))
+        let said = dir.taken(out) catch e -> { fail "the answer could not be read — ${e.describe().message}" }
+        if said != null { return .Ok(said!) }
+    }
+    fail "process ${pid} did not answer in 2 s — it has spawned no task, is not an Avra program, or set its SIGURG to be ignored"
+}
+
+/// The answer `text` to an ask of the process `pid`, printed. A number reused meanwhile names another process, whose answer
+/// is never shown as the one asked.
+export fn listing_told(pid: int, text: string) -> Result<string, string> {
+    let r = read_trace(text)
+    let by = whose(r)
+    if by != pid {
+        fail "the answer at process ${pid}'s name came from ${if by == null { "no process it names" } else { "process ${by!}" }} — the number was reused, or the file is not an answer"
+    }
+    if !r.strays.is_empty() { fail "${r.strays.length} line(s) of the listing were no event; the first: ${r.strays[0]}" }
+    .Ok(listing_said(r))
+}
+
+/// The process an answer names; none where it names none.
+export fn whose(r: TraceRead) -> int? {
+    r
+        .events
+        .filter_map((e) -> match e.ev { .Listing(pid) or .Unswitched(pid, _) -> pid, _ -> null })
+        .first()
+}
+
+/// A listing as a reader reads it: a line a task, then who waits on whom — or the one line of a process that has not
+/// switched.
+export fn listing_said(r: TraceRead) -> string {
+    let tasks = timelines(r.events).map(
+        (t) -> "${task_named(t.task)}: ${t.rows.map(it.words).join("; ")}",
+    )
+    let waits = if r.events.any(it.ev is .Unswitched) { [] } else { [graph(waits_at(r.events, null), null)] }
+    tasks.concat(waits).join("\n")
+}

@@ -262,8 +262,9 @@ graphs_laid() ( # <compiler> <store> <root> <dir>
       n=$((n + 1)); : > "$log"
       TMPDIR=$4 AVRA_MACHINE_STORE_DIR=$2 "$1" --graph-aside $of "$d" > /dev/null 2>&1 < /dev/null
       left_alone "TMPDIR=$4" || return 1
-      word=$(cat "$log")
-      case $word in laid) laid="$laid $of:${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed $of:${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
+      # a tool's is the second line, and the one line there is of an older compiler
+      case $d in */.avra-cache/tool/*) word=$(sed -n 2p "$log") ;; *) word=$(sed -n 1p "$log") ;; esac; word=${word:-$(cat "$log")}
+      case $word in laid|"laid, after "*) laid="$laid $of:${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed $of:${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
     done
   done
   [ -z "$owed" ] || { echo "a graph is still dear to play back, so each run that takes it up would walk the whole:$owed" >&2; return 1; }

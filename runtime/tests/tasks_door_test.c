@@ -2,7 +2,7 @@
 // where it was spawned and what it waits on — and a process that has
 // spawned answers an ask file plus SIGURG with it at its next switch.
 // Each scene runs as a child of this test, which asks it as
-// `avra tasks <pid>` would.
+// `avra3 trace --pid <pid>` would.
 //
 // NO VERDICT RESTS ON A TIME. Two signals sent before the first is
 // delivered are one, and a program kept from its core has not switched,
@@ -426,7 +426,7 @@ static void signalled(const Child* c) {
 static void await_switched(const Child* c) { await_said(c, 't', "the scene's tasks to switch after a signal"); }
 static void await_asleep(const Child* c) { AWAIT(asleep(c->pid), "the scene to sleep in the poller"); }
 
-// ASKED AS `avra tasks` ASKS: a signal, a while, and again. One signal
+// ASKED AS `avra3 trace --pid` ASKS: a signal, a while, and again. One signal
 // is never the whole ask — a zero the handler stores can be lost to a
 // switch it interrupted, and a sleep can begin just past it — and a
 // second is sent only to a program that has `rested`, switched or

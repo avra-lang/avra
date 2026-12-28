@@ -27,6 +27,7 @@ use @std.ir.{
 }
 use @std.text.{text_before}
 use @std.meta.{source}
+use objects_made.{buffer_octets}
 use filled.{Fill, fills}
 
 // The runtime's wreck. The backend has no diagnostic channel — by the
@@ -401,12 +402,7 @@ export fn emit_bitcode(
 }
 
 /// The octets of the module `m` as bitcode.
-fn bitcode_octets(m: ptr) -> Bytes {
-    let held = LLVMWriteBitcodeToMemoryBuffer(m)
-    let octets = avra_bytes_adopted(LLVMGetBufferStart(held), LLVMGetBufferSize(held))
-    LLVMDisposeMemoryBuffer(held)
-    octets
-}
+fn bitcode_octets(m: ptr) -> Bytes { buffer_octets(LLVMWriteBitcodeToMemoryBuffer(m)) }
 
 /// The link option that drops code nothing reaches: Mach-O drops by
 /// atom, ELF by section — and every definition is emitted in one of its own.
@@ -475,7 +471,7 @@ fn emit_mode(
 ) -> string? {
     let lc = avra_llvm_context_create()
     let dev = form is .Object && match form { .Object(opt, _) -> opt == 0, rest -> false }
-    if dev { avra_llvm_context_unnamed(lc) }
+    if !(form is .Text) { avra_llvm_context_unnamed(lc) }
     let verified = !dev || llvm_verified()
     let m = avra_llvm_module_create("avra", lc)
     if !l.guarded { never_guarded(lc, m) }
@@ -486,10 +482,9 @@ fn emit_mode(
     let b = avra_llvm_create_builder(lc)
     let own = [l.fns[p] for p in which.defined_at(l, ix)]
     let carried_in = [l.fns[p] for p in imported]
+    let entered = if which.carries_entry() { [l.entry] } else { [] }
     // the entry is carried beside `l.fns`, and it names what it calls
-    let scanned: List<Body> = own
-        .concat(carried_in)
-        .concat(if which.carries_entry() { [l.entry] } else { [] })
+    let scanned: List<Body> = own.concat(carried_in).concat(entered)
     let wasm = target.wasm()
     let refs: Refs = if which is .Whole || which.shares_statics() { every_name() } else { refs_of(scanned, l.statics, ix, which.laid_for_others(l.statics)) }
     mut mine: Map<string, bool> = {}
@@ -517,24 +512,25 @@ fn emit_mode(
     let cells = cells_told(l.statics)
     let tables = tables_told(l.statics)
     let defined_at = if which is .Whole { [i for i in 0..l.fns.length] } else { ix.body_positions(mine.keys()) }
+    let emitted = (bd: Body, f: ptr) -> emit_body(
+        lc,
+        m,
+        b,
+        l.externs,
+        rt,
+        bd,
+        f,
+        !wasm,
+        verified,
+        cells,
+        l.in_line,
+        tables,
+    )
     for p in defined_at {
         let bd = l.fns[p]
         if mine.get(bd.name) != null {
             let f = avra_llvm_get_named_function(m, mangled(bd.name))
-            let failure: string? = emit_body(
-                lc,
-                m,
-                b,
-                l.externs,
-                rt,
-                bd,
-                f,
-                !wasm,
-                verified,
-                cells,
-                l.in_line,
-                tables,
-            )
+            let failure: string? = emitted(bd, f)
             if failure != null { return failure }
             if bd.weak { avra_llvm_set_weak_odr(f) }
             if bd.once { left_alone(lc, f) }
@@ -543,29 +539,20 @@ fn emit_mode(
             if bd.hosted && !host_symbol_defined(lc, m, b, l.externs, refs, bd, wasm) { return miscompiled(host_name(bd), MALFORMED) }
         }
     }
-    for bd in carried_in {
-        let f = avra_llvm_get_named_function(m, mangled(bd.name))
-        let failure: string? = emit_body(
-            lc,
-            m,
-            b,
-            l.externs,
-            rt,
-            bd,
-            f,
-            !wasm,
-            verified,
-            cells,
-            l.in_line,
-            tables,
-        )
-        if failure != null { return failure }
-        if bd.taken_of == null { copied(lc, f, refs.looped.has(bd.name)) } else { LLVMSetLinkage(f, INTERNAL) }
-    }
+    let carrying: string? = carried_written(
+        lc,
+        m,
+        own.concat(entered),
+        carried_in,
+        refs.looped,
+        emitted,
+    )
+    if carrying != null { return carrying }
     if which.carries_entry() {
         let failure: string? = emit_entry(lc, m, b, l, rt, target, verified)
         if failure != null { return failure }
     }
+    if !carried_in.is_empty() { unread_dropped(m) }
     if l.in_line { once_in_image(m, carried, which, wasm) }
     avra_llvm_dispose_builder(b)
     let written = match form {

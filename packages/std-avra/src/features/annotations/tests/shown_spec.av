@@ -1,0 +1,59 @@
+// What `avra3 build --made` prints of a file: each declaration its generators made as `fmt` prints one, a generator that
+// refuses by its refusal, and a file that asks none by nothing.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, AvraGeneratorAsk, AvraMade, generating, per_ask}
+use features.annotations.shown.{AvraPackage as ShownPackage}
+use package.{AvraPackage, AvraSources}
+
+const META: string = "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+const GEN: string = "use @std.meta.{Directive, Fn}\n\nexport fn loose(f: Fn) -> Directive { Directive { name: f.name } }\n\nexport fn torn(f: Fn) -> Directive { Directive { name: f.name } }\n\nexport fn astray(f: Fn) -> Directive { Directive { name: f.name } }\n"
+
+/// A generator each: text no printer would print so, text that does not parse, and one that fails.
+fn answered(a: AvraGeneratorAsk) -> AvraGenerated {
+    match a.name {
+        "loose" -> AvraGenerated.Made([AvraMade { text: "fn   made( n:int )->int {\n  n+1\n}" }]),
+        "torn" -> AvraGenerated.Made([AvraMade { text: "fn made( {" }]),
+        "astray" -> AvraGenerated.Failed("the generator stopped"),
+        _ -> AvraGenerated.Unrun,
+    }
+}
+
+/// What is shown of the file at `path` of the package `app`, whose `src/t.av` is `site`; a refusal after its word.
+fn shown(site: string, path: string = "src/t.av") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(answered)
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/gen.av"), GEN)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), site)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/gen.av", "src/t.av"] })
+    match app.made_shown(path) { .Ok(text) -> text, .Err(why) -> "refused: ${why}" }
+}
+
+spec "what a file's generators made, shown" {
+    then "is printed as fmt prints a file" {
+        same(
+            shown("use gen.{loose}\n\n@loose\nfn f() {}\n"),
+            "fn made(n: int) -> int {\n    n + 1\n}\n",
+        )
+    }
+    then "stands in the order of the items asking" {
+        same(
+            shown("use gen.{loose}\n\n@loose\nfn f() {}\n\n@loose\nfn g() {}\n"),
+            "fn made(n: int) -> int {\n    n + 1\n}\n\nfn made(n: int) -> int {\n    n + 1\n}\n",
+        )
+    }
+    then "is its own text where it does not parse" { shown("use gen.{torn}\n\n@torn\nfn f() {}\n").contains("fn made( {") }
+    then "is the refusal, where its generator failed" {
+        let said = shown("use gen.{astray}\n\n@astray\nfn f() {}\n")
+        said.starts_with("refused: app/src/t.av:3:") && said.contains("the generator stopped")
+    }
+    then "is nothing, for a file that asks none" { same(shown("fn f() {}\n"), "") }
+    then "and a file the package does not hold is said" { same(shown("fn f() {}\n", "src/u.av"), "refused: `app` holds no file `src/u.av`") }
+}

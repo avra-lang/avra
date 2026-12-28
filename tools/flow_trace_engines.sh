@@ -1,6 +1,6 @@
 #!/bin/sh
 # A TRACE HAS ONE SHAPE IN BOTH ENGINES. Each program is run compiled
-# and evaluated under `AVRA_FLOW_TRACE`, and what `avra trace` prints as
+# and evaluated under `AVRA_FLOW_TRACE`, and what `avra3 trace` prints as
 # each trace's shape — a task's events in order, with nothing an engine
 # owns — must be the text committed beside the program, from both: a
 # join of a spawned task, a join of a timer's task, a join of a task
@@ -26,6 +26,8 @@
 # compiled `spawn` line in an evaluated trace is refused by name.
 set -e
 cd "$(dirname "$0")/.."
+. tools/lib/avra3.sh
+avra3=$(standing_avra3)
 : "${LLVM_PREFIX:=/opt/homebrew/opt/llvm}"
 export LLVM_PREFIX
 
@@ -44,7 +46,7 @@ held() {
         return 1
     fi
     case "$trace" in /*) whole_path=$trace ;; *) whole_path=$PWD/$trace ;; esac
-    if ! build/avra trace "$whole_path" --shape > "$trace.shape" 2> "$trace.strays"; then
+    if ! "$avra3" trace "$whole_path" --shape > "$trace.shape" 2> "$trace.strays"; then
         echo "flow-trace: the $engine trace of $want holds a line that is no event"; sed -n '1p' "$trace.strays"
         return 1
     fi
@@ -118,7 +120,7 @@ done
 # A LIVE PROCESS'S LISTING IS A TRACE: the runtime's own scene of a task
 # in every state, listed, and read back by the same graph — addresses and
 # descriptor numbers left out, since they are the machine's. EACH STEP'S
-# STATUS IS ITS OWN: `avra trace` refuses a listing line it cannot read
+# STATUS IS ITS OWN: `avra3 trace` refuses a listing line it cannot read
 # (exit 1) and a pipe would answer the masking's status instead, so the
 # graph is written to a file, its status tested, and only then masked.
 # The scene's stderr is never the listing's.
@@ -128,7 +130,7 @@ listing() {
         echo "flow-trace: the runtime's listed scene did not run"; sed -n '1,4p' "$dump.err"
         return 1
     fi
-    if ! build/avra trace "$PWD/$dump" --graph > "$dump.raw" 2> "$dump.strays"; then
+    if ! "$avra3" trace "$PWD/$dump" --graph > "$dump.raw" 2> "$dump.strays"; then
         echo "flow-trace: a live listing holds a line that is no event"; sed -n '1p' "$dump.strays"
         return 1
     fi

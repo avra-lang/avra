@@ -126,7 +126,7 @@ int64_t avra_llvm_inlines_runtime(void);
 int64_t avra_llvm_drops_by_atom(void);
 int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target);
 int64_t avra_llvm_objects_unwritten(void);
-int64_t avra_llvm_object_made(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, const char* target, void* ready);
+LLVMMemoryBufferRef avra_llvm_object_made(LLVMModuleRef m, LLVMContextRef lc, int64_t level, const char* target, void* ready);
 int64_t avra_llvm_verify_module_print(LLVMModuleRef m);
 int64_t avra_llvm_verify_function(LLVMValueRef fn_val);
 LLVMValueRef avra_llvm_cast_to_type(LLVMBuilderRef b, LLVMValueRef val, LLVMTypeRef expected);

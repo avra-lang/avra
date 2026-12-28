@@ -13,6 +13,7 @@ use runs.landing.{WispLanded, WispLandingRun, WispLandingSide}
 use runs.landing_places.{LANDING_PLACES, WispLandingPlace, WispPlaced}
 use runs.library_checked.{LIBRARY_PLACES, library_judged}
 use runs.second_copy.{copies_judged}
+use runs.switched.{SWITCHED_LEAST, SWITCHED_TURNS}
 use runs.workload.{WispPath}
 
 /// A stand-in for a compiler: it says beside its store what it was asked, how many of the files the edits are made in hold an edit, and
@@ -27,6 +28,12 @@ cd $t && wc -c $(cat edited) >>$AVRA_MACHINE_STORE_DIR.long; echo $1 $n >>$AVRA_
 /// Every place the table edits.
 const PLACES: List<WispLandingPlace> = LANDING_PLACES.concat(LIBRARY_PLACES)
 
+/// The files a branch changes in a bench.
+const BRANCH_FILES: List<WispPath> = ["packages/std-avra/src/features/f${n}/checks.av" for n in 0..SWITCHED_LEAST]
+
+/// What the compiler of a bench is asked, `word`, as a branch is switched to and back.
+fn switches(word: string) -> List<string> { [w for _n in 0..SWITCHED_TURNS for w in ["${word} ${SWITCHED_LEAST}", "${word} 0"]] }
+
 /// Where the two compilers of the bench `name` stand, each edited file laid for both as the edit wants it.
 fn bench(name: string) -> WispPath {
     let at = joined_path(env("PWD") ?? ".", "build/checked-spec/${name}")
@@ -37,7 +44,13 @@ fn bench(name: string) -> WispPath {
         must(
             printed(must(run_of("ln", ["-s", "${side}.pooled", joined_path(at, "${side}.store")]))),
         )
-        write_file(joined_path(at, "${side}/edited"), PLACES.map(it.file).distinct().join("\n"))
+        write_file(
+            joined_path(at, "${side}/edited"),
+            PLACES.map(it.file).distinct().concat(BRANCH_FILES).join("\n"),
+        )
+        for f in BRANCH_FILES {
+            for tree in [side, "${side}.stood"] { write_file(joined_path(at, "${tree}/${f}"), "fn of_a_feature() {}\n") }
+        }
         for p in PLACES {
             for tree in [side, "${side}.stood"] { write_file(joined_path(at, "${tree}/${p.file}"), held_by(p.file)) }
         }
@@ -140,17 +153,17 @@ spec "a store the checks begin over" {
 }
 
 spec "the checks of a landing's table" {
-    then "are one of all, two where nothing changed, and two of each edit, three where its undoing is held and one more where another edit comes between, each undone and checked before the next" {
+    then "are one of all, two where nothing changed, and two of each edit, three where its undoing is held and one more where another edit comes between, each undone and checked before the next, then a branch switched to and back twice" {
         let turns = LANDING_PLACES
             .filter(it.edit != .AfterWide)
             .fold(0, (n, p) -> n + p.turns(2) + if p.between == null { 0 } else { 1 })
-        let all = ["check 0", "check 0", "check 0"].concat(
-            [w for _n in 0..turns for w in ["check 1", "check 0"]],
-        )
+        let all = ["check 0", "check 0", "check 0"]
+            .concat([w for _n in 0..turns for w in ["check 1", "check 0"]])
+            .concat(switches("check"))
         same(asked("order").join("\n"), "${all.join(", ")}\n${all.join(", ")}")
     }
 
-    then "hold a body and a method once undone as they hold an edit" {
+    then "hold a body and a method once undone, and a branch switched back, as they hold an edit" {
         let rows = laid(bench("rows")).checks(MeasureBook { kept: [] }) catch _ -> []
         same(
             rows
@@ -159,7 +172,7 @@ spec "the checks of a landing's table" {
                 .map(it.word())
                 .distinct()
                 .join(", "),
-            "body undone, method undone",
+            "body undone, method undone, branch switched back",
         )
     }
 
@@ -175,14 +188,27 @@ spec "the checks of a landing's table" {
     }
 }
 
+spec "a branch of fewer files than another tree's" {
+    then "ends the table, and says what it is to hold" {
+        let at = bench("narrow")
+        must(removed_tree(joined_path(at, "after/${BRANCH_FILES[0]}")))
+        let why = if laid(at).developed_judged([]) is .Err(e) { e } else { "" }
+        same(
+            why,
+            "a branch of ${SWITCHED_LEAST - 1} files is an edit: ${SWITCHED_LEAST} features are to have a checks.av",
+        )
+    }
+}
+
 spec "the development builds of a landing's table" {
-    then "are one of all, then two where nothing changed and two of each edit, each undone and built before the next, over a store of their own" {
+    then "are one of all, then two where nothing changed and two of each edit, each undone and built before the next, then a branch switched to and back twice, over a store of their own" {
         let at = bench("developed")
         let why = if laid(at).developed_judged([]) is .Err(e) { e } else { "" }
         let edits = LANDING_PLACES.filter(it.edit != .AfterWide).length
         let all = ["built 0"]
             .concat(["built 0" for _n in 0..DEVELOPED_TURNS])
             .concat([w for _n in 0..edits * DEVELOPED_TURNS for w in ["built 1", "built 0"]])
+            .concat(switches("built"))
             .join("\n")
         let said = (s: string) -> (text_at(joined_path(at, "${s}.store.developed.said")) ?? "nothing")
             .trim()

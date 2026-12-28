@@ -1,0 +1,86 @@
+//! WHAT A MODULE HOLDS OF THE BODIES IT CARRIES to be taken in by their callers: those a caller here may take in, and no more. One
+//! too long for any (said.av) is run where another object defines it, so it stands by its face; what only it calls is not
+//! written, and neither is what only that names. So a module's bitcode moves with the bodies that may be laid into its own.
+use @std.ir.{body_symbol}
+use native.{Body}
+
+/// Writes into `m` those of `carried` that its bodies `own` call, themselves or by one that may be taken in, the nearest
+/// first, each by `emit`, `looped` naming those a loop calls; answers the first refusal.
+fn carried_written(
+    lc: ptr,
+    m: ptr,
+    own: List<Body>,
+    carried: List<Body>,
+    looped: Map<string, bool>,
+    emit: fn(Body, ptr) -> string?,
+) -> string? {
+    mut left: Map<string, Body> = {}
+    for bd in carried { left.set(bd.name, bd) }
+    mut callers = own
+    while !callers.is_empty() {
+        let called = callers
+            .flat_map((b) -> b.ins.filter_map(body_symbol(it)))
+            .distinct()
+            .filter_map((n) -> left.get(n))
+        callers = []
+        for bd in called {
+            left.remove(bd.name)
+            let f = avra_llvm_get_named_function(m, mangled(bd.name))
+            let failure: string? = emit(bd, f)
+            if failure != null { return failure }
+            if bd.taken_of == null && too_long(f, looped.has(bd.name)) {
+                told_by_face(lc, m, bd, f)
+                continue
+            }
+            if bd.taken_of == null { avra_llvm_set_available_externally(f) } else { LLVMSetLinkage(f, INTERNAL) }
+            callers.push(bd)
+        }
+    }
+    null
+}
+
+/// The body `f` of `bd` let go of: whoever calls it calls it by its face.
+fn told_by_face(lc: ptr, m: ptr, bd: Body, f: ptr) {
+    LLVMSetValueName2(f, "", 0)
+    declare_user(lc, m, bd)
+    LLVMReplaceAllUsesWith(f, avra_llvm_get_named_function(m, mangled(bd.name)))
+    LLVMDeleteFunction(f)
+}
+
+/// Each name of `m` that nothing in it reads and no other module may, dropped, until none is left.
+fn unread_dropped(m: ptr) {
+    mut dropped = true
+    while dropped {
+        dropped = dropped_of(
+            LLVMGetFirstGlobal(m),
+            (g) -> LLVMGetNextGlobal(g),
+            (g) -> LLVMDeleteGlobal(g),
+        )
+        if dropped_of(
+            LLVMGetFirstFunction(m),
+            (f) -> LLVMGetNextFunction(f),
+            (f) -> LLVMDeleteFunction(f),
+        ) { dropped = true }
+    }
+}
+
+/// Whether one was dropped of those from `first` on.
+fn dropped_of(first: ptr?, next: fn(ptr) -> ptr?, drop: fn(ptr)) -> bool {
+    mut any = false
+    mut at = first
+    while at != null {
+        let held = at!
+        at = next(held)
+        if !unread(held) { continue }
+        drop(held)
+        any = true
+    }
+    any
+}
+
+/// Whether nothing here reads `global`, and it is told of here alone.
+fn unread(global: ptr) -> bool {
+    if LLVMGetFirstUse(global) != null { return false }
+    let seen = LLVMGetLinkage(global)
+    LLVMIsDeclaration(global) != 0 || seen == INTERNAL || seen == PRIVATE
+}

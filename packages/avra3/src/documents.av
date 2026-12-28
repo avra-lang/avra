@@ -1,0 +1,117 @@
+//! DOCUMENTATION AS A READER READS IT, in Markdown: a package's page, a declaration by its name, and what the compiler says of
+//! a mistake. The facts are the store's; this words them.
+use @std.avra.features.declarations.documented.{AvraDocumented, AvraPackage as DocumentedPackage}
+use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
+use @std.avra.features.manifest.read.{AvraManifestTool}
+use @std.avra.package.{AvraPackage}
+use @std.avra.voices.{AvraVoiceRow, avra_voice, avra_voices}
+use @std.json.{Json, field, to_text}
+use @std.process.{ProcessError, Tool, tool, tool_from_env}
+use @std.text.{text_before}
+use @std.toml.{toml_text}
+
+/// The page of the package `me`: what it exports, a module at a time, then the programs it may run.
+export fn page_told(me: AvraPackage) -> List<string> {
+    let about = me.manifest().doc.get("package", "description")
+    let words = if about == null { null } else { toml_text(about!) }
+    let modules = me.page().grouped_by(it.module)
+    let tools = me.manifest().tools()
+    ["# ${me.name}", ""]
+        .concat(if words == null { [] } else { [words!, ""] })
+        .concat(modules.entries().flat_map((m) -> module_told(me.name, m.key, m.value)))
+        .concat(
+            if tools.is_empty() { [] } else { ["## Programs it may run", ""].concat(tools.map(tool_told)) },
+        )
+}
+
+fn module_told(package: string, module: string, declared: List<AvraDocumented>) -> List<string> {
+    ["## ${if module == "" { package } else { "${package}.${module}" }}", ""].concat(
+        declared.flat_map(declaration_told),
+    )
+}
+
+/// A declaration: where a `use` finds it, how it is written under its marks, and its doc.
+fn declaration_told(d: AvraDocumented) -> List<string> {
+    ["### ${d.address()}", "", "```avra"]
+        .concat(d.marks)
+        .concat([d.signature, "```", ""])
+        .concat(if d.doc.is_empty() { [] } else { d.doc.concat([""]) })
+}
+
+/// A program a package may run: where it is found here, by what, and the word its options end at.
+fn tool_told(t: AvraManifestTool) -> string {
+    let by = match t.from {
+        "env" -> "`${t.var ?? ""}`, else `${t.default ?? t.name}` on the PATH",
+        "abs" -> "its own path",
+        _ -> "the PATH",
+    }
+    let stands = match found(t) {
+        .Ok(at) -> "`${at.path}`",
+        .Err(e) -> "not found here — ${e.describe().message}",
+    }
+    let ends = if t.terminator == null { "" } else { "; its options end at `${t.terminator!}`" }
+    "- `${t.name}`: by ${by}: ${stands}${ends}"
+}
+
+/// The program `t` names, found as a program that runs it finds it.
+fn found(t: AvraManifestTool) -> Result<Tool, ProcessError> {
+    match t.from {
+        "env" -> tool_from_env(t.var ?? "", t.default ?? t.name),
+        "abs" -> tool(t.at ?? t.name),
+        _ -> tool(t.name),
+    }
+}
+
+/// What the compiler says of the kind of refusal `kind`; none where there is no such kind.
+export fn kind_told(kind: string) -> List<string>? { voice_told(avra_voice(kind)?) }
+
+/// Each declaration of `me` named `name`; or that it has none.
+export fn named_told(me: AvraPackage, name: string) -> Result<List<string>, string> {
+    let declared = me.documented_as(name)
+    if declared.is_empty() { fail "`${me.name}` declares no `${name}`, and no refusal is of that kind" }
+    .Ok(declared.flat_map(declaration_told))
+}
+
+/// Every kind of refusal there is, in the order of their words.
+export fn voices_told() -> List<string> {
+    avra_voices().sorted_by((a, b) -> text_before(a.kind.word, b.kind.word)).flat_map(voice_told)
+}
+
+/// A kind of refusal: its law, how to answer it, a program that breaks it, and what the compiler says of that program.
+fn voice_told(v: AvraVoiceRow) -> List<string> {
+    [
+        "### ${v.kind.word}",
+        "",
+        v.law,
+        "",
+        v.help,
+        "",
+        "```avra",
+        v.witness.trim(),
+        "```",
+        "",
+        "```",
+        v.golden,
+        "```",
+        "",
+    ]
+}
+
+/// The declarations `declared` of the package `package`, as JSON.
+export fn declared_json(package: string, declared: List<AvraDocumented>) -> string {
+    to_text(
+        Json.Arr(
+            declared.map(
+                (d) -> Json.Obj(
+                    [
+                        field("address", Json.Str(d.address())),
+                        field("kind", Json.Str(d.kind.said())),
+                        field("signature", Json.Str(d.signature)),
+                        field("prose_lines", Json.Arr(d.doc.map((l) -> Json.Str(l)))),
+                        field("package", Json.Str(package)),
+                    ],
+                ),
+            ),
+        ),
+    )
+}

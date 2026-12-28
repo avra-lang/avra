@@ -1,5 +1,5 @@
-// A module holds a copy of each fn another object holds, for its callers to take in: one too long for any is told to every
-// pass of LLVM as one to leave alone, and one short enough is not.
+// A module holds a copy of each fn another object holds, for its callers to take in: one short enough for a caller here is
+// written, one too long for any is told by its face alone, and what no written body calls is not in the module at all.
 use @std.c.{BuildTarget}
 use @std.io.{env_or, read_text, remove, this_process}
 use @std.ir.{Ins, Layout, Operation, Reg}
@@ -11,15 +11,15 @@ use owned.{Owned}
 
 fn r(i: int) -> Reg { Reg { index: i } }
 
-/// A fn that adds its seat to a sum `times` times.
-fn adding(name: string, times: int) -> Body {
+/// A fn that adds its seat to a sum `times` times, and then calls each of `calls`.
+fn adding(name: string, times: int, calls: List<string> = []) -> Body {
     Body {
         name: name,
         gives: null,
-        ins: [Ins.Bin(r(i + 1), Operation.Add, r(i), r(0)) for i in 0..times].concat(
-            [Ins.RetVal(r(times))],
-        ),
-        layouts: [Layout.Word for _i in 0..times + 1],
+        ins: [Ins.Bin(r(i + 1), Operation.Add, r(i), r(0)) for i in 0..times]
+            .concat([Ins.Call(r(times + 1 + i), n, [r(0)]) for i, n in calls])
+            .concat([Ins.RetVal(r(times))]),
+        layouts: [Layout.Word for _i in 0..times + 1 + calls.length],
         seats: [Layout.Word],
         answer: Layout.Word,
     }
@@ -41,13 +41,12 @@ fn calling(looped: bool) -> Body {
     }
 }
 
-/// Of the fns `own`, `short` and `long`, those left alone in the module that defines the first and holds a copy of the others.
-fn alone(short: int, long: int, own: Body = adding("own", 200)) -> string {
+/// What the module that defines `own`, and may hold a copy of `short` and of `long`, says of each: written in it, or named.
+fn held(own: Body, short: Body, long: Body) -> string {
     let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-copies-${this_process()}.ll")
-    let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
     let l = Lowered {
-        fns: [own, adding("short", short), adding("long", long)],
-        entry: entry,
+        fns: [own, short, long],
+        entry: Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void },
         externs: [],
         statics: [],
     }
@@ -63,20 +62,31 @@ fn alone(short: int, long: int, own: Body = adding("own", 200)) -> string {
     if failure != null { return "FAILED: ${failure!}" }
     let lines = (read_text(path) catch { "" }).split("\n")
     must(remove(path))
-    let groups = lines
-        .filter((l) -> l.starts_with("attributes #") && l.contains("optnone"))
-        .map(it.split(" ")[1])
-    [n for n in ["own", "short", "long"] for l in lines if l.starts_with("define ") && l.contains("${n}(") && groups.any((g) -> l.contains(" ${g} "))]
-        .join(" ")
+    let told = (word: string) -> [n for n in ["own", "short", "long"] if lines.any((l) -> l.starts_with("${word} ") && l.contains("av_${n}("))]
+        .join(", ")
+    "written: ${told("define")}; named: ${told("declare")}"
 }
 
+/// The same where `own` calls `long`, of so many of LLVM's instructions and the one it ends by, in a loop where `looped`.
+fn turned(long: int, looped: bool) -> string { held(calling(looped), adding("short", 1), adding("long", long)) }
+
+/// The same where `own` calls `long`, of so many, and that one alone calls `short`.
+fn through(long: int) -> string { held(adding("own", 1, ["long"]), adding("short", 1), adding("long", long, ["short"])) }
+
 spec "a copy of another object's fn" {
-    then "too long for a caller to take in is left alone, and neither a shorter one is nor the module's own fn" { same(alone(39, 40), "long") }
-    then "may be longer where a loop calls it, and no longer where it is called past the loop's end" {
+    then "is written where a caller here may take it in, and only named where it is too long for any" {
         same(
-            "in one: ${alone(39, 49, calling(true))}; past it: ${alone(39, 49, calling(false))}",
-            "in one: ; past it: long",
+            held(adding("own", 200, ["short", "long"]), adding("short", 39), adding("long", 40)),
+            "written: own, short; named: long",
         )
     }
-    then "too long for that is left alone in a loop too" { same(alone(39, 50, calling(true)), "long") }
+    then "may be longer where a loop calls it, and no longer where it is called past the loop's end" {
+        same(
+            "in one, ${turned(49, true)}. past it, ${turned(49, false)}",
+            "in one, written: own, long; named: . past it, written: own; named: long",
+        )
+    }
+    then "too long for that is only named in a loop too" { same(turned(50, true), "written: own; named: long") }
+    then "called by a copy too long alone is neither written nor named" { same(through(40), "written: own; named: long") }
+    then "called by a written copy is written" { same(through(3), "written: own, short, long; named: ") }
 }

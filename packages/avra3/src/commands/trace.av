@@ -1,0 +1,119 @@
+//! `avra3 trace <file> [--shape | --graph [--at MS] | --task N]` — a flow trace (`AVRA_FLOW_TRACE=<file>`) read back: each
+//! task's timeline, what both engines say alike, or who waits on whom. `avra3 trace --pid <pid>` prints the tasks of a
+//! running program, as the program itself lists them.
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.io.{read_text}
+use @std.text.{parse_int}
+use traced.live.{listing_of}
+use traced.read.{TraceRead, read_trace}
+use traced.told.{ns_of_ms, shape, timelines, timelines_said}
+use traced.waits.{graph, waits_at}
+use work.{absolute}
+
+/// What of a trace is printed.
+export enum TraceView {
+    /// Each task's events, or those of one alone.
+    Timelines(task: int?)
+    Shape
+    /// Who waits on whom, at an instant in nanoseconds or at the trace's end.
+    Graph(at: int?)
+}
+
+/// What a line asks: a trace a program wrote, or a program that runs.
+export enum TraceAsked { Written(path: string, view: TraceView), Running(pid: int) }
+
+type TraceCmd = {}
+
+impl Runnable for TraceCmd {
+    fn run(args: CliResult) -> int {
+        match trace_asked(args) {
+            .Err(why) -> {
+                eprintln("avra3: ${why}")
+                2
+            },
+            .Ok(asked) -> match asked {
+                .Running(pid) -> match listing_of(pid) {
+                    .Ok(said) -> {
+                        println(said)
+                        0
+                    },
+                    .Err(why) -> {
+                        eprintln("avra3: ${why}")
+                        1
+                    },
+                },
+                .Written(path, view) -> written(path, view),
+            },
+        }
+    }
+}
+
+/// What `args` ask, or why they ask nothing.
+export fn trace_asked(args: CliResult) -> Result<TraceAsked, string> {
+    let pid = args.option("pid")
+    let path = args.arg("file")
+    if pid != "" {
+        if path != "" { fail "`--pid` asks a running program, and `${path}` is a trace one wrote: ask one of them" }
+        let n = parse_int(pid) ?? 0
+        if n < 1 { fail "`--pid ${pid}` is no process — a whole number, as `4242`" }
+        return .Ok(TraceAsked.Running(n))
+    }
+    if path == "" { fail "`trace` reads the file a program run under `AVRA_FLOW_TRACE=<file>` wrote, or asks a running one: `trace <file>`, `trace --pid <pid>`" }
+    .Ok(TraceAsked.Written(path, view_asked(args)?))
+}
+
+fn view_asked(args: CliResult) -> Result<TraceView, string> {
+    let at = args.option("at")
+    let task = args.option("task")
+    if at != "" && !args.has_flag("graph") { fail "`--at` names an instant of the wait graph, so it is asked with `--graph`" }
+    if args.has_flag("graph") {
+        if at != "" && ns_of_ms(at) == null { fail "`--at ${at}` is no instant — milliseconds from the trace's first line, as `12` or `12.5`" }
+        return .Ok(TraceView.Graph(ns_of_ms(at)))
+    }
+    if args.has_flag("shape") { return .Ok(TraceView.Shape) }
+    if task != "" && parse_int(task) == null { fail "`--task ${task}` is no task — a whole number, as `3`" }
+    .Ok(TraceView.Timelines(parse_int(task)))
+}
+
+/// The trace at `path` printed as `view`: 1 where it held a line that was no event.
+fn written(path: string, view: TraceView) -> int {
+    let text = read_text(absolute(path)) catch _ -> {
+        eprintln("avra3: no trace could be read at `${path}`")
+        return 1
+    }
+    let r = read_trace(text)
+    println(viewed(r, view))
+    if r.strays.is_empty() { return 0 }
+    eprintln("avra3: ${strays_said(r)}")
+    1
+}
+
+/// `r` printed as `view`.
+export fn viewed(r: TraceRead, view: TraceView) -> string {
+    match view {
+        .Graph(at) -> graph(waits_at(r.events, at), at),
+        .Shape -> shape(r.events),
+        .Timelines(task) -> [
+            timelines_said(r, task),
+            "${r.events.length} event(s) of ${timelines(r.events).length} task(s)",
+        ].join("\n"),
+    }
+}
+
+/// What is said of the lines of `r` that were no event: how many, and how the first begins.
+export fn strays_said(r: TraceRead) -> string {
+    let first = r.strays[0]
+    "${r.strays.length} line(s) were no event; the first: ${first.substring(0, [first.length, 80].min()!)}"
+}
+
+export command trace {
+    name: "trace"
+    description: "Read back a flow trace (`AVRA_FLOW_TRACE=<file>`): each task's timeline, or who waits on whom; or list a running program's tasks"
+    arg file { description: "the trace a program wrote" }
+    flag shape { description: "each task's events with nothing an engine owns: the text both engines print alike" }
+    flag graph { description: "who waits on whom, at the trace's end or at `--at`" }
+    option at { description: "with `--graph`, the instant in milliseconds from the trace's first line" }
+    option task { description: "one task's timeline alone" }
+    option pid { description: "print the tasks of this running program instead: where each was spawned, what it waits on, how long at most it has run" }
+    run: TraceCmd {}
+}

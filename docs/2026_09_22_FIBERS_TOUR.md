@@ -158,7 +158,7 @@ fn supplier_price frame: guarded stack (calls through a fn value in `get`)
 scheduler:        linked — main spawns (the server, the mailer)
 ```
 
-Live, on a running process (`kill -QUIT` or `avra tasks <pid>`):
+Live, on a running process (`kill -QUIT` or `avra3 trace --pid <pid>`):
 
 ```
 main                                   waiting: server
@@ -237,7 +237,7 @@ place / two orders racing … FAILED at interleaving 37 (seed 0x5eed1e55)
 | 13 | Compiler hints | H0301 | same fact as 11: which calls are independent |
 | 14 | Deterministic tests, virtual time | the spec | 5: deadlines on a virtual clock; 11: races found, not hoped |
 | 15 | Pay for what you use | "scheduler: linked" | a program with no `spawn` links none |
-| 16 | Task tree | `avra tasks <pid>` | 1: every task has an owner, so the tree is total |
+| 16 | Task tree | `avra3 trace --pid <pid>` | 1: every task has an owner, so the tree is total |
 
 The load-bearing chain: **scopes (1) make cancellation (4) total, cancellation
 makes deadlines (5) and `race` (6) safe, and pause points being a compiler fact

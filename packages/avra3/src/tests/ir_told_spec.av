@@ -1,0 +1,37 @@
+// `avra3 emit --ir`: the instructions of the fn a name names, its references counted, and why there are none.
+use @std.avra.package.{AvraPackage, AvraSources}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use ir_told.{ir_told}
+
+/// What `emit --ir <name>` prints of a package whose one file is `text`.
+fn printed(text: string, name: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    match ir_told(app, name) { .Ok(lines) -> lines.join("\n"), .Err(why) -> "refused: ${why}" }
+}
+
+const KEPT: string = "export type P = { n: string, m: int }\n\nimpl P {\n    fn own() -> string { self.n }\n\n    fn other() -> int { self.m }\n}\n\nexport fn one(n: int) -> int { n + 1 }\n\nexport fn all(ns: List<int>, by: int) -> List<int> { ns.map((n) -> n + by) }\n\nexport fn first<T>(ts: List<T>) -> T? { ts.get(0) }\n"
+
+spec "avra3 emit --ir" {
+    then "prints one fn alone: its signature by what its seats are in registers, then its instructions" {
+        same(
+            printed(KEPT, "one"),
+            "fn one@app/(r0: word) -> word\n    ScopeEnter(Level.Application)\n        Ins.ConstInt { dst: r1, v: 1 }\n        Ins.Bin { dst: r2, op: Operation.Add, a: r0, b: r1 }\n    ScopeExit(r2)\n    RetVal(r2)",
+        )
+    }
+    then "a type's member by both names, and no other of its impl" {
+        let said = printed(KEPT, "P.own")
+        same("${said.contains("own(r0: ")} ${said.contains("other")}", "true false")
+    }
+    then "with the references an image counts: a text read of a record is one more holder of it" { printed(KEPT, "P.own").contains("avra_slot_get_owned") }
+    then "a fn beside each closure in it" { same("${printed(KEPT, "all").split("\nfn ").length > 1}", "true") }
+    then "says of a generic that it is code only where it is used" { printed(KEPT, "first").starts_with("refused: `first` runs nothing by itself") }
+    then "says a name nothing declares" { same(printed(KEPT, "none"), "refused: `app` declares no `none`") }
+    then "and tells a definition check refuses by its refusal" { printed("fn one() -> int { \"x\" }\n", "one").starts_with("refused: app/src/a.av:1:") }
+}

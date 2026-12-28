@@ -1,0 +1,224 @@
+//! A DEFINITION EXPLAINED: what a const settled to, how a type lies, what a fn takes, answers and reaches — each read of the
+//! question that already answers it, and said in the words a refusal says it in.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.ir.{Layout}
+use @std.json.{quoted}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType, made_type}
+use @std.text.{line_starts}
+use calls.{AvraCallee}
+use facts.{owned_by}
+use features.consts.json.{list_json, object_json}
+use features.consts.explained.{AvraPackage as ConstsPackage}
+use features.generics.calls.{AvraLayers}
+use items.{AvraSymbol}
+use layouts.{AvraLaying, avra_answer, avra_layout, avra_seats, seat_word}
+use package.{AvraDefiner, AvraItemName, AvraPackage, AvraPart, defining, moved_said}
+use spelling.{avra_shown}
+use standings.{AvraPackage as StandingPackage}
+use told.{line_column}
+use unwinds.{AvraPackage as UnwindingPackage}
+
+/// One thing said of a definition: what it is about and the words; `json` its JSON text, where that is not the words quoted.
+@Encoded
+export type AvraExplainedRow = { of: string, says: string, json: string? = null }
+
+/// What is said of one definition: what it is, and each thing said of it.
+@Encoded
+export type AvraExplained = { head: string, rows: List<AvraExplainedRow> }
+
+impl AvraExplained {
+    /// It as a reader reads it, standing at `place`: a line for the definition, and one for each thing said.
+    fn lines(place: string) -> List<string> {
+        ["${place}: ${self.head}"].concat(self.rows.map((r) -> "  ${r.of}: ${r.says}"))
+    }
+
+    /// It as a JSON object, standing at `place`.
+    fn json(place: string) -> string {
+        object_json(
+            ["at", "is"].concat(self.rows.map(it.of)),
+            [quoted(place), quoted(self.head)].concat(
+                self.rows.map((r) -> r.json ?? quoted(r.says)),
+            ),
+        )
+    }
+}
+
+impl AvraItemName {
+    /// Whether it declares the name `name`: an impl's is its type's.
+    fn names(name: string) -> bool { self.declared.name == name && !self.declared.kind.follows() }
+}
+
+/// A definition found by its name: the symbol it is, and where it stands.
+@Encoded
+export type AvraKnown = { symbol: AvraSymbol, at: AvraDefiner }
+
+impl AvraKnown {
+    /// Where in its file it begins: a method by its own words, never its impl's.
+    fn starts(home: AvraPackage) -> int {
+        if self.symbol.member != null { return home.definition(self.at).segments.get(1)?.file_at ?? 0 }
+        home.item_span(self.at.file, home.item_names(self.at.file).index_of(self.at.item)).from
+    }
+
+    /// Where it stands, as `package/file:line:column`: read apart from what is said of it, which no line above it moves.
+    fn place() -> string {
+        let home = AvraPackage { name: self.at.package }
+        let shown = self.at.in_package().shown()
+        let text? = home.text_of(self.at.file) else { return shown }
+        "${shown}:${line_column(text, line_starts(text), self.starts(home))}"
+    }
+}
+
+export impl AvraPackage {
+    /// Every definition of this package named `name`, its tests' last: a member by its type's name and its own,
+    /// `Url.parse`.
+    fn definitions_named(name: string) -> List<AvraKnown> {
+        let words = name.split(".")
+        let files = self
+            .files_naming([AvraPart.Package, AvraPart.Tests], words[0])
+            .filter((f) -> self.item_names(f).any((i) -> i.names(words[0])))
+        let member? = words.get(1) else {
+            return [AvraKnown {
+                symbol: AvraSymbol { head: self.placed(f).head(name), package: self.name },
+                at: AvraDefiner { package: self.name, file: f, item: i },
+            } for f in files for i in self.item_names(f) if i.names(name)]
+        }
+        files
+            .map(
+                (f) -> AvraSymbol {
+                    head: self.placed(f).head(words[0]),
+                    member: member,
+                    package: self.name,
+                },
+            )
+            .distinct()
+            .flat_map((s) -> defining(s, self.name).map((d) -> AvraKnown { symbol: s, at: d }))
+    }
+
+    /// The definition `n` explained; one `check` refuses, by its refusals alone. Those are read apart, since they say places,
+    /// which a line above moves.
+    fn explanation(n: AvraKnown) -> AvraExplained {
+        let refused = self.refusals_told(n.at)
+        if refused.is_empty() { self.explained(n) } else { AvraExplained { head: n.headed(), rows: [told_row("refused", refused.join("\n"))] } }
+    }
+
+    /// What is said of the definition `n` of this package: a const's type and value, how a type lies, a fn's seats and what it
+    /// reaches; of any other, what it is.
+    @question
+    fn explained(n: AvraKnown) -> AvraExplained {
+        if n.symbol.member != null { return self.fn_explained(n) }
+        match n.at.item.declared.kind {
+            .Const -> self.const_explained(n),
+            .Fn -> self.fn_explained(n),
+            .Type or .Enum or .Component or .Collect -> self.type_explained(n),
+            .Trait or .Impl or .Instance or .Context or .Grammar or .Use or .State or .Statement -> AvraExplained { head: n.headed(), rows: [] },
+        }
+    }
+
+    /// What `check` refuses of the definition `d`, as it tells it.
+    fn refusals_told(d: AvraDefiner) -> List<string> {
+        let own = self.definition(d)
+        self
+            .definition_said(d.file, self.definition_texts(d))
+            .map((s) -> self.placed_said(d.file, moved_said(s, own)).told())
+    }
+
+    /// The type `n`: how a value of it lies, and how its nullable does.
+    fn type_explained(n: AvraKnown) -> AvraExplained {
+        let laying = self.file_layers(n.at.file).laying()
+        AvraExplained {
+            head: n.headed(),
+            rows: [
+                told_row("lies", laying.lies(n.symbol.head!) ?? NO_LAYOUT),
+                told_row(
+                    "${n.symbol.head!.name()}? lies",
+                    laying.absent_lies(n.symbol.head!) ?? NO_LAYOUT,
+                ),
+            ],
+        }
+    }
+
+    /// The fn `n`: its seats and answer, whether a cancel may be heard in it, and what its own calls reach.
+    fn fn_explained(n: AvraKnown) -> AvraExplained {
+        let texts = self.definition_texts(n.at)
+        let reached = self
+            .resolution(n.at.file, texts, null)
+            .sites
+            .filter((s) -> s.caller != null && s.caller!.around().same(n.symbol))
+            .filter_map((s) -> match s.resolved.callee { .Ok(c) -> c.reached_word(), .Err(_) -> null })
+            .distinct()
+        let signed = self.typed_kept(n.at.file, texts).seen.scheme_of(n.symbol)
+        let seats = if signed == null { [] } else { avra_seats(signed!.ty).map((t) -> avra_shown(owned_by(t, n.symbol.head!.name()))) }
+        AvraExplained {
+            head: n.headed(),
+            rows: [
+                list_row("seats", ["${seat_word(signed!.seats, i)}: ${t}" for i, t in seats]),
+                told_row(
+                    "answers",
+                    if signed == null { "" } else { avra_shown(avra_answer(signed!.ty) ?? signed!.ty) },
+                ),
+                told_row("parks", if self.parks(n.symbol) { "yes" } else { "no" }),
+                list_row("calls", reached),
+            ],
+        }
+    }
+}
+
+impl AvraKnown {
+    /// What it is, by its kind's word and its name.
+    fn headed() -> string {
+        if self.symbol.member != null { return "fn ${self.symbol.head!.name()}.${self.symbol.member!}" }
+        "${self.at.item.declared.kind.said()} ${self.symbol.head!.name()}"
+    }
+}
+
+/// What is said of a type no value lies as here: one of a parameter's layout, or one that holds itself.
+export const NO_LAYOUT: string = "as what fills it lies"
+
+/// `says` said of `of`.
+export fn told_row(of: string, says: string) -> AvraExplainedRow { AvraExplainedRow { of: of, says: says } }
+
+/// Each of `items` said of `of`, `none` where there is none.
+fn list_row(of: string, items: List<string>) -> AvraExplainedRow {
+    AvraExplainedRow { of: of, says: if items.is_empty() { "none" } else { items.join(", ") }, json: list_json(items.map(quoted)) }
+}
+
+impl AvraCallee {
+    /// What it reaches, by the word a reader knows it by.
+    fn reached_word() -> string {
+        match self {
+            .Defined(s) or .Context(s) or .Made(s) -> s.reader_word(),
+            .Row(r) -> r,
+            .Closure -> "a value of fn type",
+            .Verb(owner, name) or .Dispatched(owner, name) -> "${owner.name()}.${name}",
+            .Chosen(members) -> "one of ${members.map(it.reader_word()).join(" or ")}",
+        }
+    }
+}
+
+impl AvraSymbol {
+    /// It as a reader names it: its type's name before a member's.
+    fn reader_word() -> string { [self.head?.name() ?? "", self.member ?? ""].filter(it != "").join(".") }
+}
+
+impl AvraLaying {
+    /// How a value of the type `h` lies: `flat` in registers, or `boxed` behind a pointer; none where it has no layout alone.
+    fn lies(h: SyntaxHead) -> string? {
+        let l = avra_layout(made_type(h, []), self)?
+        if l.pointer() { "boxed" } else { "flat" }
+    }
+
+    /// How a nullable of the type `h` lies, by what carries its absence: the value's own pointer, null (`niche`); a box of
+    /// one slot; whether it is there, beside it (`pair`); or a tag no variant has.
+    fn absent_lies(h: SyntaxHead) -> string? {
+        let of = made_type(h, [])
+        let whole = avra_layout(made_type(NULLABLE, [of]), self)?
+        let carried = avra_layout(of, self)?
+        match whole {
+            .Maybe(_) -> "pair",
+            .Boxed(.Slot) -> "one-slot box",
+            .Boxed(_) or .Bare -> "niche",
+            .Void or .Word or .Truth or .Real or .Fields(_) or .Tagged(_) -> if carried.pointer() { "niche" } else { "tag -1" },
+        }
+    }
+}

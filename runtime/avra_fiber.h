@@ -235,7 +235,7 @@ void avra_vtask_end(int64_t t);
 void avra_vtask_sited(int64_t t, const char* site);
 void avra_vtask_ready(int64_t t);
 // Every live task, one line each — who, where it was spawned, what it
-// waits on, how long it has run at most. `avra tasks <pid>` reads it
+// waits on, how long it has run at most. `avra3 trace --pid <pid>` reads it
 // through the signal door; a target with no signals calls it directly.
 void avra_tasks_listed(FILE* out);
 // A join in the evaluator's own files, said to the trace as a compiled

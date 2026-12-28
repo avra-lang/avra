@@ -1,0 +1,161 @@
+//! A CONST'S DATA READ BACK AS THE VALUE IT IS: what a literal lowered, or a tool's answer, lays as cells, read by the type
+//! that laid them, so a value is said alike whoever worked it out.
+use @std.engine.marks.{whole}
+use @std.ir.{ABSENT_TAG, Slot, StaticBox}
+use @std.syntax.{SyntaxType}
+use layouts.{AvraLaying, MAP, RESULT_HEAD, avra_answer, avra_element_type, avra_layout}
+use meta_value.{AvraMetaEntry, AvraMetaValue, told}
+use features.consts.folds.{AvraFold}
+
+export impl AvraLaying {
+    /// The value of the type `t` the fold `f` is; none where a part of it is no value a source writes: a fn, or a type laid
+    /// by no declaration here.
+    fn fold_value(f: AvraFold, t: SyntaxType) -> AvraMetaValue? {
+        match f {
+            .Int(n) -> self.cells_value([Slot.Int(n)], t, []),
+            .Bool(b) -> self.cells_value([Slot.Bool(b)], t, []),
+            .Float(bits) -> self.cells_value([Slot.Float(bits)], t, []),
+            .Text(s) -> self.cells_value([Slot.Text(s)], t, []),
+            .Laid(data, _) -> self.cells_value([Slot.Box(data.boxes.length - 1)], t, data.boxes),
+            .Held(data, _) -> self.cells_value(slots_of(data.boxes.last())?, t, data.boxes),
+        }
+    }
+
+    /// The value of the type `t` the cells `cells` are, its boxes among `boxes`.
+    @whole("a value is every part its type lays")
+    fn cells_value(cells: List<Slot>, t: SyntaxType, boxes: List<StaticBox>) -> AvraMetaValue? {
+        let seen = self.seen(t)
+        if seen != t { return self.cells_value(cells, seen, boxes) }
+        if t.nullable() { return self.nullable_value(cells, t.args()[0], boxes) }
+        let elem = avra_element_type(t, self)
+        if elem != null { return self.list_value(slots_at(cells, boxes)?, elem!, boxes) }
+        if t.head() == MAP { return self.map_value(box_at(cells, boxes)?, t, boxes) }
+        let names = self.variant_names(t.head()?)
+        if names != null || t.head() == RESULT_HEAD {
+            return self.laid_variant(
+                self.own_cells(cells, t, boxes)?,
+                t,
+                names ?? ["Ok", "Err"],
+                boxes,
+            )
+        }
+        if self.fields_of(t.head()?) != null { return self.laid_record(self.own_cells(cells, t, boxes)?, t, boxes) }
+        word_value(cells.first()?, boxes)
+    }
+
+    /// The nullable of `held` the cells `cells` are.
+    fn nullable_value(cells: List<Slot>, held: SyntaxType, boxes: List<StaticBox>) -> AvraMetaValue? {
+        let absent = match cells.first()? {
+            .Null or .Absent -> true,
+            .Int(n) -> n == ABSENT_TAG && self.tagged(held),
+            .Float(_) or .Bool(_) or .Text(_) or .Box(_) or .Code(_) -> false,
+        }
+        if absent { return AvraMetaValue.Absent }
+        let l? = avra_layout(held, self) else { return null }
+        // a flat record rides a box of its own where it may be absent
+        let own = if l.pointer() { null } else { slots_at(cells, boxes) }
+        self.cells_value(own ?? cells, held, boxes)
+    }
+
+    /// Whether a value of the type `t` begins with its variant's tag, in a word.
+    @whole("whether a tag stands in a word is told by every variant")
+    fn tagged(t: SyntaxType) -> bool {
+        let seen = self.seen(t)
+        (self.variant_names(seen.head() ?? RESULT_HEAD) != null || seen.head() == RESULT_HEAD) &&
+            !(avra_layout(seen, self)?.pointer() ?? true)
+    }
+
+    /// The cells a value of the type `t` is made of: those of its box, where it rides one.
+    fn own_cells(cells: List<Slot>, t: SyntaxType, boxes: List<StaticBox>) -> List<Slot>? { if avra_layout(t, self)?.pointer() ?? false { slots_at(cells, boxes) } else { cells } }
+
+    /// The list of `elem` whose elements stand one after another in `cells`.
+    fn list_value(cells: List<Slot>, elem: SyntaxType, boxes: List<StaticBox>) -> AvraMetaValue? {
+        let wide = (avra_layout(elem, self)?).cells()
+        AvraMetaValue.List(self.run_values(cells, [elem for _i in 0..cells.length / wide], boxes)?)
+    }
+
+    /// The map of the type `t` whose rows are `b`.
+    fn map_value(b: StaticBox, t: SyntaxType, boxes: List<StaticBox>) -> AvraMetaValue? {
+        match b {
+            .Table(_, keys, values) -> {
+                let wide = (avra_layout(t.args()[1], self)?).cells()
+                let read = [AvraMetaEntry { key: k!, value: v! } for i, key in keys for k in [self.cells_value([key], t.args()[0], boxes)] for v in [
+                    self.cells_value(
+                        if wide == 1 { [values[i]] } else { slots_at([values[i]], boxes) ?? [] },
+                        t.args()[1],
+                        boxes,
+                    ),
+                ] if k != null && v != null]
+                if read.length == keys.length { AvraMetaValue.Map(read) } else { null }
+            },
+            .Slots(cells) -> if cells.is_empty() { AvraMetaValue.Map([]) } else { null },
+            .Cells(_) or .Octets(_) -> null,
+        }
+    }
+
+    /// The variant of the enum `t`, one of `names`, whose tag and payloads are `cells`.
+    @whole("a value is every part its type lays")
+    fn laid_variant(cells: List<Slot>, t: SyntaxType, names: List<string>, boxes: List<StaticBox>) -> AvraMetaValue? {
+        let tag = match cells.first()? {
+            .Int(n) -> n,
+            .Float(_) or .Bool(_) or .Text(_) or .Box(_) or .Null or .Absent or .Code(_) -> -1,
+        }
+        let name? = names.get(tag) else { return null }
+        let seats = if t.head() == RESULT_HEAD { [t.args()[tag]] } else { self.payload_seats(t, tag) }
+        AvraMetaValue.Variant(t.head()!.name(), name, self.run_values(cells.drop(1), seats, boxes)?)
+    }
+
+    /// The record `t` whose fields stand one after another in `cells`.
+    @whole("a value is every part its type lays")
+    fn laid_record(cells: List<Slot>, t: SyntaxType, boxes: List<StaticBox>) -> AvraMetaValue? {
+        let fields = self.fields_of(t.head()!)!
+        let held = fields.map((f) -> (avra_answer(f.member) ?? f.member).filled(t.args()))
+        let values = self.run_values(cells, held, boxes)?
+        AvraMetaValue.Record(t.head()!.name(), [told(f.name, values[i]) for i, f in fields])
+    }
+
+    /// The values of the types `types` that stand one after another in `cells`; none where one is no value.
+    fn run_values(cells: List<Slot>, types: List<SyntaxType>, boxes: List<StaticBox>) -> List<
+        AvraMetaValue,
+    >? {
+        mut out: List<AvraMetaValue> = []
+        mut at = 0
+        for t in types {
+            let wide = (avra_layout(t, self)?).cells()
+            out.push(self.cells_value(cells.slice(at, at + wide), t, boxes)?)
+            at = at + wide
+        }
+        out
+    }
+}
+
+/// The value one cell is by itself; none for an address of code, or an absence nothing said could be.
+fn word_value(s: Slot, boxes: List<StaticBox>) -> AvraMetaValue? {
+    match s {
+        .Int(n) -> AvraMetaValue.Int(n),
+        .Bool(b) -> AvraMetaValue.Bool(b),
+        .Float(bits) -> AvraMetaValue.Float(bits),
+        .Text(t) -> AvraMetaValue.Text(t),
+        .Box(at) -> match boxes.get(at)? {
+            .Octets(b) -> AvraMetaValue.Bytes(b),
+            .Slots(_) or .Cells(_) or .Table(_, _, _) -> null,
+        },
+        .Null or .Absent or .Code(_) -> null,
+    }
+}
+
+/// The box the one cell of `cells` points at.
+fn box_at(cells: List<Slot>, boxes: List<StaticBox>) -> StaticBox? {
+    match cells.first()? {
+        .Box(at) -> boxes.get(at),
+        .Int(_) or .Float(_) or .Bool(_) or .Text(_) or .Null or .Absent or .Code(_) -> null,
+    }
+}
+
+/// The cells of the box the one cell of `cells` points at.
+fn slots_at(cells: List<Slot>, boxes: List<StaticBox>) -> List<Slot>? { slots_of(box_at(cells, boxes)) }
+
+/// The cells of `b`; none where it holds none one after another.
+fn slots_of(b: StaticBox?) -> List<Slot>? {
+    match b? { .Slots(cells) or .Cells(cells) -> cells, .Table(_, _, _) or .Octets(_) -> null }
+}

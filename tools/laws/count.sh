@@ -14,6 +14,7 @@ awk -F'\t' -v owing="$holding" '
     BEGIN { while ((getline text < owing) > 0) { split(text, f, "\t"); holds[f[1]] = f[2] } }
     function told(kind) { list[kind] = list[kind] "\n  " $1 "  " held($1) (kind == "good" ? "  " $11 : "  " $3); n[kind]++ }
     { owed[$2]++ }
+    $13 == "failed" { told("failed") }
     $2 == "lacks" { told("lacks"); next }
     $5 == 124 || $7 == 124 { told("late"); next }
     $2 == "refuses" { if ($7 == 0 && $5 == 0) told("through"); else { if ($12 == "other") told("else"); else if ($12 == "astray") told("astray"); else refused++; if ($5 == 0) told("built"); if ($7 == 0) told("taken") } next }
@@ -29,7 +30,9 @@ awk -F'\t' -v owing="$holding" '
         printf "mistakes a check refuses, and a build takes: %d\n", n["taken"]
         printf "mistakes only a build can see: %d of %d refused by it\n", byBuild, owed["build"]
         printf "programs a warning is owed: %d of %d say one, %d are refused, %d say nothing\n", warned, owed["warns"], n["stopped"], n["unsaid"]
+        printf "programs the compiler says it failed at, whatever they owe: %d\n", n["failed"]
         printf "out of time: %d; not whole: %d\n", n["late"], n["lacks"]
         print "\n== GOOD PROGRAMS NOT RIGHT" list["good"] "\n\n== REFUSED AT ANOTHER LINE" list["astray"] "\n\n== REFUSED FOR SOMETHING ELSE" list["else"] "\n\n== LET THROUGH" list["through"] "\n\n== REFUSED BY A BUILD ALONE" list["built"] "\n\n== REFUSED BY A CHECK ALONE" list["taken"] "\n\n== OWED BY A BUILD, AND LET THROUGH" list["unbuilt"]
+        print "\n== THE COMPILER SAYS IT FAILED" list["failed"]
         print "\n== A WARNING OWED AND NOT SAID" list["unsaid"] "\n\n== A WARNING OWED AND THE PROGRAM REFUSED" list["stopped"] "\n\n== OUT OF TIME" list["late"] "\n\n== NOT WHOLE" list["lacks"]
     }' "${1:?the rows of a sweep}"

@@ -1,0 +1,66 @@
+//! A CONST'S VALUE AS JSON TEXT, for a tool: a record is an object by field name, a list an array, a nullable its value or
+//! null, an enum its variant's name — `{"variant": …, "payload": […]}` where it carries something — a result `{"ok": …}` or
+//! `{"err": …}`, bytes `{"base64": …}`, and a number JSON has no word for null.
+use @std.json.{quoted}
+use @std.text.{base64}
+use layouts.{RESULT}
+use meta_value.{AvraMetaEntry, AvraMetaValue}
+
+extern fn avra_float_text_bits(bits: int) -> string
+
+export impl AvraMetaValue {
+    /// It as JSON text.
+    fn json() -> string {
+        match self {
+            .Text(t) -> quoted(t),
+            .Int(n) -> "${n}",
+            .Bool(b) -> "${b}",
+            .Float(bits) -> number_json(avra_float_text_bits(bits)),
+            .Bytes(b) -> object_json(["base64"], [quoted(base64(b))]),
+            .Absent -> "null",
+            .List(items) -> list_json(items.map(it.json())),
+            .Record(_, fields) -> object_json(fields.map(it.name), fields.map(it.value.json())),
+            .Map(entries) -> map_json(entries),
+            .Variant(head, name, payloads) -> when {
+                head == RESULT -> object_json(
+                    [if name == "Ok" { "ok" } else { "err" }],
+                    payloads.map(it.json()),
+                )
+                payloads.is_empty() -> quoted(name)
+                _ -> object_json(
+                    ["variant", "payload"],
+                    [quoted(name), list_json(payloads.map(it.json()))],
+                )
+            },
+            .Spelled(_, words) -> quoted(words),
+        }
+    }
+
+    /// It as the name of a JSON object's field: a text itself, a word its digits; none for any other value.
+    fn json_key() -> string? {
+        match self {
+            .Text(t) -> t,
+            .Int(n) -> "${n}",
+            .Bool(b) -> "${b}",
+            .Float(_) or .Bytes(_) or .Absent or .List(_) or .Record(_, _) or .Map(_) or .Variant(_, _, _) or .Spelled(_, _) -> null,
+        }
+    }
+}
+
+/// The map of `entries`: an object where each key names a field, else a list of its keys beside their values.
+fn map_json(entries: List<AvraMetaEntry>) -> string {
+    let names = entries.filter_map(it.key.json_key())
+    if names.length == entries.length { return object_json(names, entries.map(it.value.json())) }
+    list_json(entries.map((e) -> list_json([e.key.json(), e.value.json()])))
+}
+
+/// The number written `text`; null where it is infinite or none.
+fn number_json(text: string) -> string { if text.contains("inf") || text.contains("nan") { "null" } else { text } }
+
+/// The list of `items`, each JSON text.
+export fn list_json(items: List<string>) -> string { "[${items.join(",")}]" }
+
+/// The object whose fields are `names`, each holding the JSON text beside it in `values`.
+export fn object_json(names: List<string>, values: List<string>) -> string {
+    "{${["${quoted(n)}:${values[i]}" for i, n in names].join(",")}}"
+}

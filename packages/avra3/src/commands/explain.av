@@ -1,0 +1,119 @@
+//! `avra3 explain <name> [dir]` — what the compiler knows of a definition: what a const settled to, how a type lies, what a
+//! fn takes, answers and reaches; with `--why`, which reads moved since the run before.
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.avra.explained.{AvraKnown, AvraPackage as ExplainedPackage}
+use @std.avra.features.consts.json.{list_json}
+use @std.avra.package.{AvraPackage}
+use @std.engine.engine.{in_force}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.hash.{EngineHash}
+use paths.{CliPath}
+use std_root.{std_over}
+use work.{BUILT, COLLECT_ASIDE, over_store, placed, times_for}
+
+type ExplainCmd = {}
+
+impl Runnable for ExplainCmd {
+    fn run(args: CliResult) -> int {
+        let named = args.arg("dir")
+        let dir = CliPath.read(if named.is_empty() { "." } else { named }).of()
+        let std = std_over(dir)
+        let answer = over_store(
+            dir,
+            std,
+            BUILT,
+            times_for(false),
+            () -> lines_of(
+                placed(dir, std)?,
+                args.arg("name"),
+                args.has_flag("json"),
+                args.has_flag("why"),
+            ),
+            () -> [COLLECT_ASIDE],
+            () -> {},
+        )
+        match answer {
+            .Ok(lines) -> {
+                for l in lines { println(l) }
+                0
+            },
+            .Err(why) -> {
+                eprintln(why)
+                1
+            },
+        }
+    }
+}
+
+export command explain {
+    name: "explain"
+    description: "Say what a name is: what a const settled to, how a type lies, what a fn takes and reaches"
+    arg name {
+        description: "the name, or a type's and its member's: `Url.parse`"
+        required: true
+    }
+    arg dir { description: "the package directory; the one stood in where none is given" }
+    flag json { description: "print it as JSON" }
+    flag why { description: "say which reads moved since the run before" }
+    run: ExplainCmd {}
+}
+
+/// What is printed of every definition of `me` named `name`; or that it has none.
+export fn lines_of(me: AvraPackage, name: string, json: bool, why: bool) -> Result<
+    List<string>,
+    string,
+> {
+    let found = me.definitions_named(name)
+    if found.is_empty() { fail "`${me.name}` declares no `${name}`" }
+    if json { return .Ok([list_json(found.map((n) -> me.explanation(n).json(n.place())))]) }
+    .Ok(
+        found.flat_map(
+            (n) -> me.explanation(n).lines(n.place()).concat(if why { why_told(me, n) } else { [] }),
+        ),
+    )
+}
+
+/// Why the explanation of `n` was worked out again: what of its reads has moved since it was last, each followed to what
+/// moved it. One never made before is told by its reads, which a check or a build before it made.
+fn why_told(me: AvraPackage, n: AvraKnown) -> List<string> {
+    let engine = in_force()
+    let q? = engine
+        .asked_by_run(
+            () -> {
+                let _ = me.explained(n)
+            },
+        )
+        .first() else { return [] }
+    if !engine.done.get().any(it.key == q.key) { return ["  why: nothing it reads has moved since the run before"] }
+    let from = if engine.answered_twice(q) { [q] } else { (engine.why(q)?.reads ?? []).map(it.read).filter((r) -> engine.answered_twice(r)) }
+    if from.is_empty() {
+        return [
+            "  why: no run before this one stands in the store, so nothing can be said to have moved",
+        ]
+    }
+    let steps = moved_down(from)
+    if steps.is_empty() { return ["  why: nothing it reads has moved since the run before"] }
+    steps.map(
+        (s) -> "  why: ${engine.named(s.asked)} <- ${s.moved.map((r) -> engine.named(r)).join(", ")}",
+    )
+}
+
+/// A question worked out again, and what of its reads moved.
+type MovedStep = { asked: EngineAsk, moved: List<EngineAsk> }
+
+/// Each of `from`, and what moved it, followed down to what nothing moved: each question once.
+fn moved_down(from: List<EngineAsk>) -> List<MovedStep> {
+    mut steps: List<MovedStep> = []
+    mut met: Map<EngineHash, bool> = {}
+    mut next = from
+    while !next.is_empty() {
+        let fresh = next.distinct().filter((q) -> !met.has(q.key))
+        for q in fresh { met.set(q.key, true) }
+        let made = fresh
+            .map((q) -> MovedStep { asked: q, moved: in_force().moved_reads(q).distinct() })
+            .filter(!it.moved.is_empty())
+        steps = steps.concat(made)
+        next = made.flat_map(it.moved)
+    }
+    steps
+}

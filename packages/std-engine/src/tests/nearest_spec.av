@@ -1,0 +1,214 @@
+// A program over sources that are another tree's: a run begins from the kept graph nearest to what they are now. A tree is a
+// number, what each of its files says; `top` reads a `mid` of each file, and a file is stamped anew each time a tree is laid.
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.frontier_names.{OTHER_IMAGES, frontier_named, frontiers_shared, other_key}
+use @std.engine.hash.{hash}
+use @std.engine.nearest.{EDIT_MOST}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.test.{all_of, case_dir, same}
+use @std.text.{parse_int}
+
+@Encoded
+type Word = { word: string }
+
+/// The sources a build reads: the tree they are of, how many of its files an edit moved, when they were laid, and whether so freshly that
+/// no stamp tells of them; and how many files the program has.
+type Laid = { tree: int, edits: int = 0, at: int, root: string = "a", compact: bool = false, fresh: bool = false, files: int = FILES }
+
+const FILES: int = 40
+
+fn of_file(query: string, i: int) -> EngineAsk { EngineQuestion { query: query, arguments: "${i}".bytes() }.keyed() }
+
+fn definitions(laid: Laid) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "leaf",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, a) -> {
+                let edited = (parse_int(a.text() ?? "") ?? 0) < laid.edits
+                Word { word: if edited { "edited" } else { "${laid.tree}" } }.saved()
+            },
+            stamp: (_e, _a) -> if laid.fresh { null } else { laid.at },
+        },
+        EngineDefinition {
+            query: "mid",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, a) -> asked(of_file("leaf", parse_int(a.text() ?? "") ?? 0)),
+        },
+        EngineDefinition {
+            query: "top",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> Word {
+                word: [Word.from_saved(asked(of_file("mid", i)))!.word for i in 0..laid.files]
+                    .distinct()
+                    .join("+"),
+            }.saved(),
+        },
+    ]
+}
+
+/// One build of `laid` over the store in `dir`: what it answers, and how many answers it held were put in doubt or worked out.
+fn built(dir: EnginePath, laid: Laid) -> string {
+    let store = disk_store(dir)
+    ctx engine = Engine.opened(store, definitions(laid))
+    ctx.engine.resumed("w", root: "/${laid.root}", program: "p")
+    let top = of_file("top", laid.files)
+    let stood = ctx.engine.doubted(top) == false
+    let said = Word.from_saved(asked(top))!.word
+    ctx.engine.kept_frontier("w", root: "/${laid.root}", program: "p")
+    if laid.compact { let _ = ctx.engine.compacted() }
+    store.closed()
+    "${said} ${if stood { "stood" } else { "asked" }}"
+}
+
+/// What the builds of `all`, one after another over one store of the case's own, answer.
+fn builds(case: string, all: List<Laid>) -> string {
+    let dir = EnginePath("${case_dir()}/${case}")
+    all.map((l) -> built(dir, l)).join(" | ")
+}
+
+spec "a run begins from the kept graph nearest to its sources" {
+    then "there and back, each tree stands as it was left" {
+        same(
+            builds(
+                "back",
+                [
+                    Laid { tree: 1, at: 1 },
+                    Laid { tree: 2, at: 2 },
+                    Laid { tree: 1, at: 3 },
+                    Laid { tree: 2, at: 4 },
+                    Laid { tree: 1, at: 5 },
+                ],
+            ),
+            "1 asked | 2 asked | 1 stood | 2 stood | 1 stood",
+        )
+    }
+    then "there and back at once, before a stamp can tell of any file, each tree stands too" {
+        same(
+            builds(
+                "fresh",
+                [
+                    Laid { tree: 1, at: 1, fresh: true },
+                    Laid { tree: 2, at: 2, fresh: true },
+                    Laid { tree: 1, at: 3, fresh: true },
+                    Laid { tree: 2, at: 4 },
+                    Laid { tree: 1, at: 5, fresh: true },
+                ],
+            ),
+            "1 asked | 2 asked | 1 stood | 2 stood | 1 stood",
+        )
+    }
+    then "a smaller program's graph is no nearer for having few inputs that could differ" {
+        let dir = EnginePath("${case_dir()}/smaller")
+        let edited = Laid { tree: 1, edits: EDIT_MOST + 2, at: 1 }
+        let before = [built(dir, l) for l in [edited with { files: 4, root: "b" }, Laid { tree: 1, at: 2 }]]
+        let store = disk_store(dir)
+        ctx engine = Engine.opened(store, definitions(edited with { at: 3 }))
+        ctx.engine.resumed("w", root: "/a", program: "p")
+        let stands = ctx.engine.doubted(of_file("mid", FILES - 1)) == false
+        store.closed()
+        same("${before.join(" | ")} ${stands}", "edited asked | 1 asked true")
+    }
+    then "a graph left whose answers were let go of is passed by, and the answer is a new store's" {
+        let dir = EnginePath("${case_dir()}/let-go")
+        let before = [built(dir, Laid { tree: t, at: t }) for t in 1..3]
+        let store = disk_store(dir)
+        for name in [frontier_named("w", "/a"), ..frontiers_shared("w", "p", null)] {
+            for i in 0..OTHER_IMAGES { store.name(other_key(name, i), hash("let go of".bytes())) }
+        }
+        store.closed()
+        same(
+            [..before, built(dir, Laid { tree: 1, at: 3 })].join(" | "),
+            "1 asked | 2 asked | 1 asked",
+        )
+    }
+    then "there, edits, and back: the edits push no tree out" {
+        same(
+            builds(
+                "edits",
+                [Laid { tree: 1, at: 1 }, Laid { tree: 2, at: 2 }]
+                    .concat([Laid { tree: 2, edits: i, at: 2 + i } for i in 1..6])
+                    .concat([Laid { tree: 1, at: 9 }]),
+            )
+                .split(" | ")
+                .last()!,
+            "1 stood",
+        )
+    }
+    then "a tree another folder built last but one is taken by a folder nothing was built in" {
+        same(
+            builds(
+                "folders",
+                [
+                    Laid { tree: 1, at: 1 },
+                    Laid { tree: 2, at: 2, root: "b" },
+                    Laid { tree: 1, at: 3, root: "c" },
+                ],
+            ),
+            "1 asked | 2 asked | 1 stood",
+        )
+    }
+    then "two folders built in turn each stand, and neither's older graphs push the other's out" {
+        same(
+            builds(
+                "turns",
+                [
+                    Laid { tree: 1, at: 1 },
+                    Laid { tree: 2, at: 2, root: "b" },
+                    Laid { tree: 1, at: 1 },
+                    Laid { tree: 2, at: 2, root: "b" },
+                    Laid { tree: 1, at: 1 },
+                    Laid { tree: 2, at: 9, root: "c" },
+                ],
+            ),
+            "1 asked | 2 asked | 1 stood | 2 stood | 1 stood | 2 stood",
+        )
+    }
+    then "a compaction keeps the tree left, and it stands after" {
+        same(
+            builds(
+                "compacted",
+                [
+                    Laid { tree: 1, at: 1 },
+                    Laid { tree: 2, at: 2 },
+                    Laid { tree: 2, edits: 1, at: 3, compact: true },
+                    Laid { tree: 1, at: 4 },
+                ],
+            ),
+            "1 asked | 2 asked | edited+2 asked | 1 stood",
+        )
+    }
+    then "a tree near one left begins from that one and answers as a store made new does" {
+        all_of(
+            [
+                same(
+                    builds(
+                        "near",
+                        [
+                            Laid { tree: 1, at: 1 },
+                            Laid { tree: 2, at: 2 },
+                            Laid { tree: 1, edits: EDIT_MOST + 1, at: 3 },
+                        ],
+                    ),
+                    "1 asked | 2 asked | edited+1 asked",
+                ),
+                same(
+                    builds("new", [Laid { tree: 1, edits: EDIT_MOST + 1, at: 3 }]),
+                    "edited+1 asked",
+                ),
+            ],
+        )
+    }
+    then "sources laid anew and no other are no other tree: nothing is left beside the last" {
+        same(
+            builds("anew", [Laid { tree: 1, at: 1 }, Laid { tree: 1, at: 2 }]),
+            "1 asked | 1 stood",
+        )
+    }
+}

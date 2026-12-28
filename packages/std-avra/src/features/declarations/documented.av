@@ -1,0 +1,103 @@
+//! WHAT A PACKAGE SAYS OF ITSELF: each declaration as it is written, less a fn's body and a const's value, with its doc and its
+//! marks; a file's own words stand for a declaration that has none.
+//!
+//! COST: a file is read once a text; a page asks every file, a name only those that spell it.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxTree}
+use avra.{AvraStmt}
+use items.{AvraItemKind, AvraSourceFile, statements}
+use marked.{doc_of}
+use package.{AvraPackage, AvraPart}
+
+/// What opens a line of a file's own words.
+const FILE_WORDS: string = "//!"
+
+/// A declaration as its file documents it: its module, its name and kind, how it is written, the lines of its doc and each
+/// mark written on it.
+@Encoded
+export type AvraDocumented = {
+    module: string,
+    name: string,
+    kind: AvraItemKind,
+    exported: bool,
+    signature: string,
+    doc: List<string>,
+    marks: List<string>,
+}
+
+impl AvraDocumented {
+    /// Where a `use` finds it: its module, then its name.
+    fn address() -> string { if self.module == "" { self.name } else { "${self.module}.${self.name}" } }
+}
+
+/// What a file documents: its own words, and each declaration of it that has a name.
+@Encoded
+export type AvraFileDocs = { words: List<string>, declared: List<AvraDocumented> }
+
+export impl AvraPackage {
+    /// What the file `file` documents.
+    @question
+    fn documented(file: AvraSourceFile) -> AvraFileDocs {
+        let module = self.module_home(file).join(".")
+        AvraFileDocs {
+            words: file_words(self.text(file)),
+            declared: [AvraDocumented {
+                module: module,
+                name: declared.name!,
+                kind: declared.kind,
+                exported: s.decl()?.exported() != null,
+                signature: signature_written(s),
+                doc: (doc_of(s.tree, s.at) ?? "").split("\n").filter(it != ""),
+                marks: s.annotation().map((a) -> node_text(a.tree, a.at)),
+            } for i, s in statements(self.tree(file)) for declared in [self.item_names(file)[i].declared] if declared.name != null && !declared.kind.follows()],
+        }
+    }
+
+    /// Each declaration this package exports outside its tests.
+    fn page() -> List<AvraDocumented> {
+        self
+            .files_in([AvraPart.Package])
+            .flat_map((f) -> self.documented(f).declared.filter(it.exported))
+    }
+
+    /// Each declaration of this package named `name`, one with no doc of its own under its file's words.
+    fn documented_as(name: string) -> List<AvraDocumented> {
+        self
+            .files_naming([AvraPart.Package, AvraPart.Tests], name)
+            .map(self.documented)
+            .flat_map(
+                (f) -> f
+                    .declared
+                    .filter(it.name == name)
+                    .map((d) -> if d.doc.is_empty() { d with { doc: f.words } } else { d }),
+            )
+    }
+}
+
+/// The lines a file opens with that are its own words.
+fn file_words(text: string) -> List<string> {
+    text
+        .split("\n")
+        .take_while(it.starts_with(FILE_WORDS))
+        .map((l) -> l.substring(FILE_WORDS.length, l.length).trim())
+}
+
+/// The declaration `s` as it is written, up to its body: a fn's block, a const's value, what a component holds. A type, an
+/// enum and a trait are read whole.
+fn signature_written(s: AvraStmt) -> string {
+    let d? = s.decl() else { return node_text(s.tree, s.at) }
+    let whole? = s.tree.span_of(d.at) else { return "" }
+    let value = d.const_()?.expr()?.at
+    let body = value ?? d.fn_()?.block()?.at ?? d.component_()?.cmember()?.first()?.at
+    let ends = if body == null { whole.to } else { s.tree.span_of(body!)?.from ?? whole.to }
+    let head = s.tree.text.substring(whole.from, ends).trim()
+    let told = if value == null && body == null { head } else { head.strip_suffix(if value == null { "{" } else { "=" }) ?? head }
+    (told.strip_prefix("export ") ?? told).trim()
+}
+
+/// The text the node `at` of `tree` is written as.
+fn node_text(tree: SyntaxTree, at: int) -> string {
+    let span? = tree.span_of(at) else { return "" }
+    tree.text.substring(span.from, span.to)
+}

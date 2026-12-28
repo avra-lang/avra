@@ -1,0 +1,112 @@
+//! A TRACE IN A READER'S WORDS: each task's timeline, and its shape — the same events with nothing an engine owns, so a
+//! compiled and an evaluated run of one program read alike.
+use @std.text.{pad_left, parse_int, repeat}
+use traced.read.{Happened, TaskEvents, TraceRead, Traced, by_task, folded, sites}
+
+/// The task the program's own top level runs as.
+const OWN_RUN: int = 0
+
+export fn task_named(task: int) -> string {
+    if task == OWN_RUN { "the program's own run" } else { "task ${task}" }
+}
+
+/// One event in a reader's words, `site` where its task was spawned.
+export fn worded(ev: Happened, site: string?) -> string {
+    let at = if site == null { "" } else { " at ${site!}" }
+    match ev {
+        .Spawn(by) -> if by == "" { "spawned${at}" } else { "spawned by task ${by}${at}" },
+        .SpawnAt(n) -> if site == null { "spawned (evaluated) at site ${n}" } else { "spawned (evaluated)${at}" },
+        .Site(where) -> "site ${where}",
+        .Join(on) -> if on == null { "joins a task nothing runs" } else { "joins task ${on!}" },
+        .Park(src, arm) -> "waits on ${src} as ${arm}",
+        .Claim(by, arm) -> "woken by ${claimant(by)} on ${arm}",
+        .Retract(waits) -> "takes back ${waits} wait(s) that lost",
+        .DeadlineSet(ns) -> "deadline filed for ${ns} ns",
+        .DeadlineFired -> "its deadline came",
+        .Cancel(by) -> "cancelled by task ${by}",
+        .End -> "ends",
+        .Age(ms) -> "spawned at most ${ms} ms before it was listed",
+        .Listing(pid) -> "listed by process ${pid}",
+        .Unswitched(_, evaluated) -> if evaluated { "the evaluated program has not switched since it was asked" } else { "running, has not switched since it was asked" },
+        .Other(said) -> said,
+    }
+}
+
+/// Who claimed: a task by its number, or one of the scheduler's own hands.
+fn claimant(by: string) -> string {
+    if parse_int(by) != null { "task ${by}" } else if by == "unrun" { "a task nothing runs" } else { "the ${by}" }
+}
+
+/// One row of a timeline: nanoseconds from the trace's first line, its words, and whether it files a wait.
+export type TraceRow = { at: int, words: string, waits: bool }
+
+/// One task's rows, in the order they happened.
+export type TaskTimeline = { task: int, rows: List<TraceRow> }
+
+/// Each task's timeline, tasks in the order first seen.
+export fn timelines(events: List<Traced>) -> List<TaskTimeline> {
+    let first? = events.first() else { return [] }
+    let at = sites(events)
+    [TaskTimeline {
+        task: g.task,
+        rows: [TraceRow { at: e.ts - first.ts, words: worded(e.ev, at.get(g.task)), waits: e.ev is .Park } for e in g.events],
+    } for g in by_task(folded(events))]
+}
+
+/// Every task's timeline, or that of `only`.
+export fn timelines_said(r: TraceRead, only: int?) -> string {
+    timelines(r.events)
+        .filter((t) -> only == null || t.task == only!)
+        .flat_map(timeline_said)
+        .join("\n")
+}
+
+fn timeline_said(t: TaskTimeline) -> List<string> {
+    let span = t.rows.last()!.at - t.rows[0].at
+    let waits = t.rows.filter(it.waits).length
+    [
+        "${task_named(t.task)} — ${t.rows.length} event(s), ${waits} wait(s), ${ms_said(span)} ms from first to last",
+    ].concat(t.rows.map((r) -> "  +${pad_left(ms_said(r.at), 10)} ms  ${r.words}"))
+}
+
+/// `ns` as milliseconds to three places, rounded to the microsecond.
+export fn ms_said(ns: int) -> string {
+    if ns < 0 { return "-${ms_said(-ns)}" }
+    let us = (ns + 500) / 1000
+    let part = "${us % 1000}"
+    "${us / 1000}.${repeat("0", 3 - part.length)}${part}"
+}
+
+/// Milliseconds as written — `1`, `1.5`, `0.250` — in nanoseconds.
+export fn ns_of_ms(text: string) -> int? {
+    let parts = text.split(".")
+    if parts.is_empty() || parts.length > 2 || !parts.all((p) -> !p.starts_with("-")) { return null }
+    let part = parts.get(1) ?? "0"
+    if part.length > 6 { return null }
+    parse_int(parts[0])? * 1000000 + parse_int(part + repeat("0", 6 - part.length))?
+}
+
+/// Each task's events in order, by task: the text both engines print alike. The program's own run is no spawn of either's.
+export fn shape(events: List<Traced>) -> string {
+    let at = sites(events)
+    let told = folded(events).filter((e) -> !(e.task == OWN_RUN && e.ev is .SpawnAt))
+    by_task(told)
+        .sorted_by((a, b) -> a.task < b.task)
+        .flat_map((g) -> shape_of(g, at.get(g.task)))
+        .join("\n")
+}
+
+fn shape_of(g: TaskEvents, site: string?) -> List<string> {
+    [task_named(g.task)].concat(g.events.map((e) -> "  ${shape_worded(e.ev, site)}"))
+}
+
+/// One event with what an engine owns left out: a stamp, an address, a descriptor's number.
+fn shape_worded(ev: Happened, site: string?) -> string {
+    match ev {
+        .Spawn(_) or .SpawnAt(_) -> if site == null || site!.starts_with("0x") { "spawned" } else { "spawned at ${site!}" },
+        .DeadlineSet(_) -> "deadline filed",
+        .Park(src, arm) -> "waits on ${["gate", "fd:r", "fd:w", "at"].find((k) -> src.starts_with(k)) ?? src} as ${arm}",
+        .Age(_) -> "age",
+        .Site(_) or .Join(_) or .Claim(_, _) or .Retract(_) or .DeadlineFired or .Cancel(_) or .End or .Unswitched(_, _) or .Listing(_) or .Other(_) -> worded(ev, null),
+    }
+}

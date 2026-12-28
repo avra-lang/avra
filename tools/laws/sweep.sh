@@ -102,8 +102,9 @@ judge() {
     [ -z "$words" ] && [ "$built" != 0 ] && words=$(grep -v '^$' "$at/build" | head -1 | sed "s#$at/##g" | tr '\t' ' ' | cut -c1-260)
     case $print in died:*|other) words=$(head -3 "$at/printed" | tr '\t\n' '  ' | cut -c1-260) ;; esac
     own=-; [ "$owes" = refuses ] && [ "$checked$built" != 00 ] && own=$(owned "$law" "$place" "$at/check" "$at/build")
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$owes" "${law:--}" "${place:--}" "$checked" \
-        "$(said_laws "$at/check")" "$built" "$(said_laws "$at/build")" "$print" "$here" "$words" "$own" >> "$out/rows.tsv"
+    failed=-; grep -qF 'the compiler failed here' "$at/check" "$at/build" && failed=failed
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$owes" "${law:--}" "${place:--}" "$checked" \
+        "$(said_laws "$at/check")" "$built" "$(said_laws "$at/build")" "$print" "$here" "$words" "$own" "$failed" >> "$out/rows.tsv"
     { echo "# check $checked"; cat "$at/check"; echo "# build $built"; cat "$at/build"; echo "# print $print"; cat "$at/ran" 2>/dev/null; } |
         sed "s#$at/##g" | head -c 3000 > "$said"
 }

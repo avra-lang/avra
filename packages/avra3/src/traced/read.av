@@ -1,0 +1,137 @@
+//! A FLOW TRACE READ: what a program run under `AVRA_FLOW_TRACE=<file>` wrote, one line an event, `ts=<ns> <event> id=<task> …`
+//! (runtime/avra_fiber.c, "The trace"). A line that is no event is kept as one, never dropped in silence.
+use @std.text.{lines, parse_int}
+
+/// What a line says happened to its task, with what it says of it.
+export enum Happened {
+    /// Made to run: by the task `by`, where the line says one.
+    Spawn(by: string)
+    /// Made to run by an evaluated program, at its site's number.
+    SpawnAt(site: string)
+    /// Where the task was spawned: a source line, or its code's address.
+    Site(at: string)
+    /// Waits for the task `on` to end; none where nothing runs it.
+    Join(on: int?)
+    /// Files a wait on `src`, as the arm `arm` of all it waits on at once.
+    Park(src: string, arm: string)
+    /// Woken: `by` a task or one of the scheduler's hands, through the arm `arm`.
+    Claim(by: string, arm: string)
+    Retract(waits: string)
+    DeadlineSet(ns: string)
+    DeadlineFired
+    Cancel(by: string)
+    End
+    /// How long ago, at most, it was spawned, where a live process lists it.
+    Age(ms: int)
+    /// The process `pid` answered an ask for its tasks before its running task switched.
+    Unswitched(pid: int, evaluated: bool)
+    /// The process `pid` lists its tasks.
+    Listing(pid: int)
+    Other(said: string)
+}
+
+/// One event: its stamp in nanoseconds, its task, and what happened.
+export type Traced = { ts: int, task: int, ev: Happened }
+
+/// A trace's events, and the lines that were none.
+export type TraceRead = { events: List<Traced>, strays: List<string> }
+
+/// Every event of a trace's text, and every line that was none: a last line with no newline was cut short, and is none.
+export fn read_trace(text: string) -> TraceRead {
+    let all = lines(text)
+    let whole = if text.ends_with("\n") { all.length } else { all.length - 1 }
+    let read = [if i < whole { event_of(l) } else { null } for i, l in all]
+    TraceRead {
+        events: [e! for e in read if e != null],
+        strays: [l for i, l in all if read[i] == null && l.trim() != ""],
+    }
+}
+
+/// One line as an event; none where it says less than its event must, or a next line landed in its tail.
+fn event_of(line: string) -> Traced? {
+    let words = line.split(" ")
+    if words.length < 3 { return null }
+    let ts = number_after(words[0], "ts=")?
+    let task = number_after(words[2], "id=")?
+    let rest = words.drop(3).join(" ")
+    if spliced(rest) { return null }
+    Traced { ts: ts, task: task, ev: happened(words[1], rest)? }
+}
+
+/// What the event `word` with `rest` after it says; none where `rest` leaves out what it must say: a program killed as it
+/// writes leaves such a line.
+fn happened(word: string, rest: string) -> Happened? {
+    match word {
+        "" -> null,
+        "spawn" -> Happened.Spawn(rest),
+        "spawn-at" -> Happened.SpawnAt(rest),
+        "site" -> Happened.Site(rest),
+        "join" -> joined(field(rest, "on")?),
+        "park" -> Happened.Park(field(rest, "src")?, field(rest, "arm")?),
+        "claim" -> Happened.Claim(field(rest, "by")?, field(rest, "arm")?),
+        "retract" -> Happened.Retract(rest),
+        "deadline-set" -> Happened.DeadlineSet(rest),
+        "deadline-fired" -> Happened.DeadlineFired,
+        "cancel" -> Happened.Cancel(rest),
+        "end" -> Happened.End,
+        "age" -> Happened.Age(parse_int(field(rest, "ms")?)?),
+        "unswitched" -> Happened.Unswitched(parse_int(field(rest, "pid")?)?, rest.contains("evaluated")),
+        "listing" -> Happened.Listing(parse_int(field(rest, "pid")?)?),
+        _ -> Happened.Other("${word} ${rest}".trim()),
+    }
+}
+
+fn joined(on: string) -> Happened? {
+    if on == "unrun" { Happened.Join(null) } else { Happened.Join(parse_int(on)?) }
+}
+
+/// The value of `name=` among a line's words.
+fn field(rest: string, name: string) -> string? {
+    let key = "${name}="
+    let word = rest.split(" ").find(it.starts_with(key))?
+    word.substring(key.length, word.length)
+}
+
+/// The number after `key` in `word`, where `word` begins with it.
+fn number_after(word: string, key: string) -> int? {
+    if word.starts_with(key) { parse_int(word.substring(key.length, word.length)) } else { null }
+}
+
+/// Whether a next line landed in `rest`: the runtime cuts a long line short with no newline.
+fn spliced(rest: string) -> bool {
+    let at = rest.index_of("ts=")
+    at >= 0 && at + 3 < rest.length && parse_int(rest.substring(at + 3, at + 4)) != null
+}
+
+/// The events a reader is told: no site's line, which its spawn says, and no wait on a gate that a join files, which the join
+/// says — a compiled join files one, an evaluated one none.
+export fn folded(events: List<Traced>) -> List<Traced> {
+    mut joining: Map<int, bool> = {}
+    mut out: List<Traced> = []
+    for e in events {
+        if e.ev is .Site { continue }
+        let filed = joining.get(e.task) ?? false && waits_on_gate(e.ev)
+        joining.set(e.task, e.ev is .Join)
+        if !filed { out.push(e) }
+    }
+    out
+}
+
+fn waits_on_gate(ev: Happened) -> bool { match ev { .Park(src, _) -> src.starts_with("gate:"), _ -> false } }
+
+/// Where each task was spawned.
+export fn sites(events: List<Traced>) -> Map<int, string> {
+    mut out: Map<int, string> = {}
+    for e in events { match e.ev { .Site(at) -> out.set(e.task, at), _ -> {} } }
+    out
+}
+
+/// One task's events, in order.
+export type TaskEvents = { task: int, events: List<Traced> }
+
+/// The events by task, tasks in the order first seen.
+export fn by_task(events: List<Traced>) -> List<TaskEvents> {
+    mut out: Map<int, List<Traced>> = {}
+    for e in events { out.set(e.task, (out.get(e.task) ?? []).concat([e])) }
+    [TaskEvents { task: t, events: es } for t, es in out]
+}

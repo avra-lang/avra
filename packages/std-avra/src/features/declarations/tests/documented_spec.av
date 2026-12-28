@@ -1,0 +1,83 @@
+// What a package says of itself: each declaration as written less its body, its doc and marks, its file's words where it has
+// none, and which of them are a page's.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.declarations.documented.{AvraDocumented, AvraPackage as DocumentedPackage}
+use package.{AvraPackage, AvraSources}
+
+/// Runs `read` on the package `app` whose files are `files`, by their paths.
+fn over<T>(files: Map<string, string>, read: fn(AvraPackage) -> T) -> T {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: files.keys() })
+    read(app)
+}
+
+fn said(ds: List<AvraDocumented>) -> string {
+    ds
+        .map((d) -> "${d.address()} | ${d.signature} | ${d.doc.join(" / ")} | ${d.marks.join(" ")}")
+        .join("\n")
+}
+
+/// What is said of `name` in a file of the text `text`.
+fn named(text: string, name: string) -> string { over({"src/a.av": text}, (p) -> said(p.documented_as(name))) }
+
+/// The page of a package of one file of the text `text`.
+fn page(text: string) -> string { over({"src/a.av": text}, (p) -> said(p.page())) }
+
+spec "a declaration, documented" {
+    then "a fn is its line without its body, under its doc and marks" {
+        same(
+            named(
+                "fn tag(n: int) {}\n\n/// adds one\n/// to it\n@tag(2)\nfn bump(n: int) -> int {\n    n + 1\n}\n",
+                "bump",
+            ),
+            "bump | fn bump(n: int) -> int | adds one / to it | @tag(2)",
+        )
+    }
+    then "a const is its name and its type, without its value" { same(named("export const N: int = 1\n", "N"), "N | const N: int |  | ") }
+    then "a type and an enum are read whole" {
+        same(
+            page("export type P = { x: int, y: int }\n\nexport enum E { A, B(n: int) }\n"),
+            "P | type P = { x: int, y: int } |  | \nE | enum E { A, B(n: int) } |  | ",
+        )
+    }
+    then "one with no doc has its file's words, and its own come before them" {
+        let text = "//! What this file is for.\nfn bare() {}\n\n/// its own\nfn told() {}\n"
+        same(
+            "${named(text, "bare")}\n${named(text, "told")}",
+            "bare | fn bare() | What this file is for. | \ntold | fn told() | its own | ",
+        )
+    }
+    then "a name nothing declares has none" { same(named("fn f() {}\n", "g"), "") }
+}
+
+spec "a package's page" {
+    then "holds what it exports alone, each under its module, and no test's" {
+        same(
+            over(
+                {
+                    "src/a.av": "export fn f() -> int { 1 }\n\nfn hidden() {}\n",
+                    "src/util/b.av": "/// of b\nexport fn g() {}\n",
+                    "src/tests/c.av": "export fn t() {}\n",
+                },
+                (p) -> said(p.page()),
+            ),
+            "f | fn f() -> int |  | \nutil.g | fn g() | of b | ",
+        )
+    }
+    then "a declaration with no doc says nothing of its file's words" { same(page("//! the file\nexport fn f() {}\n"), "f | fn f() |  | ") }
+    then "one name two modules declare is said of both" {
+        same(
+            over(
+                {"src/a.av": "enum F { X }\n", "src/util/b.av": "enum F { Y }\n"},
+                (p) -> said(p.documented_as("F")),
+            ),
+            "F | enum F { X } |  | \nutil.F | enum F { Y } |  | ",
+        )
+    }
+}

@@ -1,0 +1,56 @@
+// `avra3 explain`: a name none declares refused, one name's definitions as JSON, and why it was worked out again.
+use @std.avra.package.{AvraPackage, AvraSources}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use commands.explain.{lines_of}
+
+/// What `explain N` prints over `store`, of a package whose one file is `text`.
+fn printed(
+    store: EngineMemoryStore,
+    text: string,
+    name: string = "N",
+    json: bool = false,
+    why: bool = false,
+) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    match lines_of(app, name, json, why) {
+        .Ok(lines) -> lines.join("\n"),
+        .Err(said) -> "refused: ${said}",
+    }
+}
+
+const ONE: string = "const N: int = 1\n"
+
+spec "avra3 explain" {
+    then "a name nothing declares is refused by name" { same(printed(memory_store(), ONE, "M"), "refused: `app` declares no `M`") }
+    then "as JSON, a list of its definitions" {
+        same(
+            printed(memory_store(), ONE, "N", true),
+            "[{\"at\":\"app/src/a.av:1:1\",\"is\":\"const N\",\"type\":\"int\",\"value\":1}]",
+        )
+    }
+    then "why, where no run stands before this one, says so" {
+        printed(memory_store(), ONE, "N", false, true).contains("no run before this one stands")
+    }
+    then "why, after an edit to it, names what it asked again and the read that moved" {
+        let store = memory_store()
+        let _ = printed(store, ONE)
+        let said = printed(store, "const N: int = 2\n", "N", false, true)
+        same(
+            "${said.contains("value: 2")} ${said.contains("  why: `")} ${said.contains(" <- `")}",
+            "true true true",
+        )
+    }
+    then "why, after an edit to another definition, says nothing it reads has moved" {
+        let store = memory_store()
+        let _ = printed(store, ONE + "\nconst M: int = 1\n")
+        let said = printed(store, ONE + "\nconst M: int = 2\n", "N", false, true)
+        same("${said.contains("value: 1")} ${said.contains(" <- ")}", "true false")
+    }
+}

@@ -4099,14 +4099,14 @@ int64_t avra_sched_pick_links(void) { return g_pick_links; }
 
 int64_t avra_sched_world_visits(void) { return g_world_visits; }
 
-// ── The listing: `avra tasks <pid>` ─────────────────────────────
+// ── The listing: `avra3 trace --pid <pid>` ─────────────────────────────
 //
 // THE WALK AND WRITE IS ONE PLAIN FUNCTION, `avra_tasks_listed`: every
 // live task, one line each — who, where it was spawned, what it waits
 // on, and how long it has run at most. A signal is one door to it;
 // a target with no signals calls it from its own.
 //
-// THE SIGNAL DOOR. `avra tasks` writes an ASK FILE, then sends SIGURG,
+// THE SIGNAL DOOR. `avra3 trace --pid` writes an ASK FILE, then sends SIGURG,
 // whose default action is to be ignored — so a process that never
 // spawned, or is not ours, is unharmed. The HANDLER does only what a
 // handler may: it counts the ask and zeroes the switch's countdown (the
@@ -4163,7 +4163,7 @@ static int64_t spawned_after(uint64_t id) {
 // THE LISTING IS A TRACE: every live task as the trace's own lines, all
 // stamped now — its spawn and site, a `join` or a `park` for each wait
 // it has filed, and its `age` — so one reader prints a trace and a live
-// process alike (`avra trace`, `avra tasks`). The program's own run is
+// process alike (`avra3 trace`, `avra3 trace --pid`). The program's own run is
 // task 0 and needs no spawn.
 
 // Whole milliseconds from `now` to `at`; none for a time that has come.
@@ -4237,7 +4237,7 @@ void avra_tasks_listed(FILE* out) {
 
 // THE DOOR'S DIRECTORY IS THE USER'S OWN, never a name in a shared one:
 // `AVRA_TASKS_DIR` when it is set, else the user's own directory
-// (runtime/avra_door.h, the one definition `avra tasks` shares). It is
+// (runtime/avra_door.h, the one definition `avra3 trace --pid` shares). It is
 // CHOSEN AGAIN AT EVERY ANSWER, so a program started outside a login
 // is answered in the directory an asker inside one finds. It is opened
 // with no link followed and held to its owner and mode at every use,

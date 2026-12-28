@@ -1573,17 +1573,16 @@ static void wasm_registry_open(void) {
 }
 static void wasm_target_ready(void) { pthread_once(&wasm_registry, wasm_registry_open); }
 
-/* A target machine per triple, kept for the process — `set_module_target`
-   wants one ONLY for its data layout, and building one per module is the same
-   layout computed again. They are never disposed: a handful of triples live
-   for the run. */
-#define AVRA_TARGET_CACHE 8
-static struct { char* triple; LLVMTargetMachineRef tm; } g_target_cache[AVRA_TARGET_CACHE];
-static int g_target_cache_n = 0;
+/* A target machine per triple and level, kept for the thread that asks: what it
+   knows of the target is a third of a small module's compile, and one is no two
+   threads' at once. It holds nothing of a module. */
+#define AVRA_TARGET_CACHE 16
+static _Thread_local struct { char* triple; LLVMCodeGenOptLevel level; LLVMTargetMachineRef tm; } g_target_cache[AVRA_TARGET_CACHE];
+static _Thread_local int g_target_cache_n = 0;
 
-static LLVMTargetMachineRef target_machine_for(const char* triple) {
+static LLVMTargetMachineRef target_machine_for(const char* triple, LLVMCodeGenOptLevel level) {
     for (int i = 0; i < g_target_cache_n; i++)
-        if (strcmp(g_target_cache[i].triple, triple) == 0) return g_target_cache[i].tm;
+        if (g_target_cache[i].level == level && strcmp(g_target_cache[i].triple, triple) == 0) return g_target_cache[i].tm;
     if (g_target_cache_n >= AVRA_TARGET_CACHE) return NULL;
     LLVMTargetRef target;
     char* error = NULL;
@@ -1591,8 +1590,9 @@ static LLVMTargetMachineRef target_machine_for(const char* triple) {
         if (error) LLVMDisposeMessage(error);
         return NULL;
     }
-    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target, triple, baseline_cpu(triple), "", LLVMCodeGenLevelNone, LLVMRelocPIC, LLVMCodeModelDefault);
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target, triple, baseline_cpu(triple), "", level, LLVMRelocPIC, LLVMCodeModelDefault);
     g_target_cache[g_target_cache_n].triple = strdup(triple);
+    g_target_cache[g_target_cache_n].level = level;
     g_target_cache[g_target_cache_n].tm = tm;
     g_target_cache_n++;
     return tm;
@@ -1606,7 +1606,7 @@ void avra_llvm_set_module_target(LLVMModuleRef m, const char* triple) {
     if (!triple || !*triple) return;
     if (target_is_wasm(triple)) wasm_target_ready();
     LLVMSetTarget(m, triple);
-    LLVMTargetMachineRef tm = target_machine_for(triple);
+    LLVMTargetMachineRef tm = target_machine_for(triple, LLVMCodeGenLevelNone);
     if (tm == NULL) return;
     LLVMTargetDataRef layout = LLVMCreateTargetDataLayout(tm);
     LLVMSetModuleDataLayout(m, layout);
@@ -1855,13 +1855,13 @@ static void landings_read(LLVMModuleRef m) {
 
 // A MODULE AS AN OBJECT: the `default<O1>`-style pipeline clang runs on
 // bitcode, then the native target's code generator, at clang's level 0..3.
-// Atomic as the writers above — a temp, then rename. Answers 0, or 1 with the
-// reason on stderr. It touches its module's context and nothing shared, so a
+// Atomic as the writers above — a temp, then rename — or, with no `path`, handed
+// back in memory at `made`. Answers 0, or 1 with the reason on stderr. It touches its module's context and nothing shared, so a
 // worker runs it. `ready` is a fn of Avra's, asked once the optimizer is done with
 // the module and before its code is generated; NULL where there is none.
-static int object_written(LLVMModuleRef m, const char* path, int64_t level, const char* wanted, void* ready) {
+static int object_written(LLVMModuleRef m, const char* path, int64_t level, const char* wanted, void* ready, LLVMMemoryBufferRef* made) {
     char tmp[4096];
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp)) return 1;
+    if (path && snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp)) return 1;
     // THE CALLER'S TARGET WINS: it is what the module was built for, so the
     // code generator must agree with the layout those bodies were built
     // under. Only a caller that names none falls back to the host's.
@@ -1870,16 +1870,11 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
     if (!triple || !*triple) triple = host_triple(host);
     if (target_is_wasm(triple)) wasm_target_ready();
     char* error = NULL;
-    LLVMTargetRef target;
-    if (LLVMGetTargetFromTriple(triple, &target, &error)) {
-        fprintf(stderr, "avra: no target for %s — %s\n", triple, error ? error : "");
-        if (error) LLVMDisposeMessage(error);
-        return 1;
-    }
     LLVMCodeGenOptLevel cg = level < 0 ? LLVMCodeGenLevelDefault : level == 0 ? LLVMCodeGenLevelNone
                            : level == 1 ? LLVMCodeGenLevelLess
                            : level == 2 ? LLVMCodeGenLevelDefault : LLVMCodeGenLevelAggressive;
-    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target, triple, baseline_cpu(triple), "", cg, LLVMRelocPIC, LLVMCodeModelDefault);
+    LLVMTargetMachineRef tm = target_machine_for(triple, cg);
+    if (tm == NULL) { fprintf(stderr, "avra: no target for %s\n", triple); return 1; }
     LLVMSetTarget(m, triple);
     sites_placed(m, triple);
     LLVMTargetDataRef layout = LLVMCreateTargetDataLayout(tm);
@@ -1942,11 +1937,11 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
     double g0 = emit_timed() ? clock_seconds(CLOCK_THREAD_CPUTIME_ID) : 0;
     LLVMMemoryBufferRef object = NULL;
     if (!failed && LLVMTargetMachineEmitToMemoryBuffer(tm, m, LLVMObjectFile, &error, &object)) {
-        fprintf(stderr, "avra: no object for %s — %s\n", path, error ? error : "");
+        fprintf(stderr, "avra: no object for %s — %s\n", path ? path : "a module", error ? error : "");
         if (error) LLVMDisposeMessage(error);
         failed = 1;
     }
-    if (object) {
+    if (object && path) {
         if (!failed) failed = file_put(tmp, path, LLVMGetBufferStart(object), LLVMGetBufferSize(object));
         LLVMDisposeMemoryBuffer(object);
     }
@@ -1958,7 +1953,7 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
         pthread_mutex_unlock(&emit_mu);
     }
     LLVMDisposeTargetData(layout);
-    LLVMDisposeTargetMachine(tm);
+    if (!path) { *made = object; return failed; }
     if (failed || rename(tmp, path) != 0) { remove(tmp); return 1; }
     return 0;
 }
@@ -1990,7 +1985,7 @@ static void module_handed(LLVMModuleRef m) {
     module_opened = -1;
 }
 
-typedef struct EmitJob { LLVMModuleRef m; LLVMContextRef lc; char* path; int64_t level; char* target; void* ready; struct EmitJob* next; } EmitJob;
+typedef struct EmitJob { LLVMModuleRef m; LLVMContextRef lc; char* path; int64_t level; char* target; void* ready; LLVMMemoryBufferRef* made; struct EmitJob* next; } EmitJob;
 
 static pthread_mutex_t emit_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t emit_work = PTHREAD_COND_INITIALIZER;
@@ -2017,7 +2012,7 @@ static void* emit_worker(void* unused) {
         emit_active++;
         pthread_cond_signal(&emit_room);
         pthread_mutex_unlock(&emit_mu);
-        int bad = object_written(j->m, j->path, j->level, j->target, j->ready);
+        int bad = object_written(j->m, j->path, j->level, j->target, j->ready, j->made);
         LLVMContextDispose(j->lc);
         free(j->path);
         free(j->target);
@@ -2053,15 +2048,15 @@ static void emit_fork_ready(void) { pthread_atfork(emit_fork_prepared, emit_fork
 // Answers 0, or 1 when the module could not be handed over — it is disposed
 // all the same. `target` names the triple this module was built for, and
 // overrides the module's own only when it names none.
-static int64_t handed_over(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target, void* ready) {
+static int64_t handed_over(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target, void* ready, LLVMMemoryBufferRef* made) {
     // the module carries its target already; the argument lets a caller name
     // one for a module that does not, and never overrides what is set
     if (target && *target && (!LLVMGetTarget(m) || !*LLVMGetTarget(m))) avra_llvm_set_module_target(m, target);
     EmitJob* j = native_target_ready() ? NULL : (EmitJob*)malloc(sizeof(EmitJob));
-    char* kept = j ? strdup(path) : NULL;
+    char* kept = (j && path) ? strdup(path) : NULL;
     char* held = (j && target && *target) ? strdup(target) : NULL;
-    if (!kept || (target && *target && !held)) { free(kept); free(held); free(j); LLVMContextDispose(lc); return 1; }
-    *j = (EmitJob){ m, lc, kept, level, held, ready, NULL };
+    if (!j || (path && !kept) || (target && *target && !held)) { free(kept); free(held); free(j); LLVMContextDispose(lc); return 1; }
+    *j = (EmitJob){ m, lc, kept, level, held, ready, made, NULL };
     if (emit_timed()) module_handed(m);
     double w0 = emit_timed() ? clock_seconds(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&emit_mu);
@@ -2078,7 +2073,7 @@ static int64_t handed_over(LLVMModuleRef m, LLVMContextRef lc, const char* path,
     }
     if (emit_workers == 0) {
         pthread_mutex_unlock(&emit_mu);
-        int bad = object_written(m, kept, level, target, ready);
+        int bad = object_written(m, kept, level, target, ready, made);
         LLVMContextDispose(lc);
         free(kept);
         free(held);
@@ -2096,7 +2091,7 @@ static int64_t handed_over(LLVMModuleRef m, LLVMContextRef lc, const char* path,
 }
 
 int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target) {
-    return handed_over(m, lc, path, level, workers, target, NULL);
+    return handed_over(m, lc, path, level, workers, target, NULL, NULL);
 }
 
 // EVERY MODULE HANDED OVER, WRITTEN: waits for the workers, and answers how
@@ -2115,10 +2110,11 @@ int64_t avra_llvm_objects_unwritten(void) {
     return failed;
 }
 
-// ONE MODULE, WRITTEN, for a caller that waits: it stands still until the object is, so `ready` may touch its heap from
-// the worker's thread. Answers how many objects were not written.
-int64_t avra_llvm_object_made(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, const char* target, void* ready) {
-    return handed_over(m, lc, path, level, 1, target, ready) + avra_llvm_objects_unwritten();
+// ONE MODULE'S OBJECT, IN MEMORY, for a caller that waits: it stands still until the object is, so `ready` may touch its
+// heap from the worker's thread. None where none was made.
+LLVMMemoryBufferRef avra_llvm_object_made(LLVMModuleRef m, LLVMContextRef lc, int64_t level, const char* target, void* ready) {
+    LLVMMemoryBufferRef made = NULL;
+    return handed_over(m, lc, NULL, level, 1, target, ready, &made) + avra_llvm_objects_unwritten() ? NULL : made;
 }
 
 int64_t avra_llvm_verify_module_print(LLVMModuleRef m) {

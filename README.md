@@ -99,10 +99,10 @@ The compiler answers to its own name:
 ```sh
 ./avra run packages/std-avrac/corpus/fns.av     # the interpreter says BIG!
 ./avra build packages/std-avrac/corpus/fns.av   # a native binary that agrees
-./avra ir packages/std-avrac/corpus/branch.av   # the memory-annotated IR
+build/avra3 emit packages/std-avra --ir told_row  # one fn's instructions, before LLVM
 ./avra test packages/std-avrac                  # its cases and its corpus, both engines
 ./avra grammar                # the assembled language
-./avra docs type.method        # any diagnostic kind
+build/avra3 docs member.absent  # what a kind of refusal means; no name: this package's page
 ```
 
 Every layer is inspectable (P7) — the grammar, the IR, the LLVM

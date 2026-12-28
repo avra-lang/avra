@@ -1,0 +1,161 @@
+// What a running process lists of its tasks: the directory it is asked in is this user's alone — a link, a directory others may
+// write and a file that is a link are refused — and an answer is printed only as the process asked.
+use @std.io.{IoError, OwnDir, make_dirs, own_dir, remove}
+use @std.process.{Signal, cmd, signalled, tool}
+use @std.test.{must, same}
+use @std.time.{stamp}
+use traced.live.{listing_said, listing_told, whose}
+use traced.read.{read_trace}
+
+/// A fresh directory of this test's own under /tmp, not yet made.
+fn fresh(name: string) -> string { "/tmp/avra-tasks-test-${stamp()}-${name}" }
+
+fn linked(target: string, at: string) -> bool {
+    let ln = match tool("ln") { .Ok(t) -> t, .Err(_) -> { return false } }
+    cmd(ln, ["-s", target, at]).outcome() is .Ok
+}
+
+/// `body` over a directory made and held at `path`, then let go and
+/// removed — false when it could not be held.
+fn within_dir(path: string, body: fn(OwnDir) -> bool) -> bool {
+    match own_dir(path) {
+        .Ok(dir) -> {
+            let held = body(dir)
+            dir.close()
+            must(remove(path))
+            held
+        },
+        .Err(_) -> false,
+    }
+}
+
+fn refused_as_denied(r: Result<OwnDir, IoError>) -> bool {
+    match r {
+        .Ok(d) -> {
+            d.close()
+            false
+        },
+        .Err(e) -> e is .Denied,
+    }
+}
+
+spec "a running process's tasks — the door's directory" {
+    given "a directory made here" {
+        then "it is held, and a file put in it is taken back once" {
+            within_dir(fresh("own")) { dir ->
+                let put = dir.put("ask", "hello") is .Ok
+                let first = (dir.taken("ask") catch _ -> null) ?? ""
+                let second = dir.taken("ask") catch _ -> "gone wrong"
+                put && first == "hello" && second == null
+            }
+        }
+        then "a name of more than one segment is refused" {
+            within_dir(fresh("segments")) { dir -> dir.put("a/b", "x") is .Err && dir.put("..", "x") is .Err }
+        }
+    }
+    given "a directory others may write" {
+        then "it is no door" {
+            let path = fresh("wide")
+            must(make_dirs(path))
+            let denied = refused_as_denied(own_dir(path))
+            must(remove(path))
+            denied
+        }
+    }
+    given "a link standing where the directory is named" {
+        then "it is no door, though it points at a directory of ours" {
+            let target = fresh("target")
+            let at = fresh("link")
+            within_dir(target) { _held ->
+                let denied = linked(target, at) && refused_as_denied(own_dir(at))
+                must(remove(at))
+                denied
+            }
+        }
+    }
+    given "a link standing where an answer is named" {
+        then "it is refused, never read through" {
+            let path = fresh("held")
+            within_dir(path) { dir ->
+                must(dir.put("real", "secret"))
+                let made = linked("${path}/real", "${path}/answer")
+                let refused = dir.taken("answer") is .Err
+                dir.drop("answer")
+                dir.drop("real")
+                made && refused
+            }
+        }
+    }
+}
+
+spec "a running process's tasks — a signal by number" {
+    given "no such process" {
+        then "the signal reaches nobody" { signalled(999999999, Signal.Urgent) is .NoProcess }
+    }
+    given "a number that names no one process" {
+        then "it is refused by name, before anything is sent" { signalled(0, Signal.Urgent) is .Refused && signalled(-1, Signal.Urgent) is .Refused }
+    }
+}
+
+spec "a running process's tasks — a listing, printed" {
+    given "a live process's listing" {
+        then "each task says where it was spawned and what it waits on, then the graph" {
+            listing_said(
+                read_trace(
+                    "ts=9 listing id=0 pid=77\nts=9 join id=0 on=1\nts=9 spawn id=1\nts=9 site id=1 pkg/main.av:4\nts=9 park id=1 src=fd:r:6 arm=0:0\nts=9 age id=1 ms=120\n",
+                ),
+            ) == "the program's own run: listed by process 77; joins task 1\ntask 1: spawned at pkg/main.av:4; waits on fd:r:6 as 0:0; spawned at most 120 ms before it was listed\nat the trace's end: 2 task(s) alive, 2 waiting, 0 ready or running\n  the program's own run -> task 1\n  task 1 -> descriptor 6 (readable)\n  no ring of joins"
+        }
+    }
+    given "the handler's own line" {
+        then "it is said alone" {
+            listing_said(read_trace("ts=5 unswitched id=1 pid=77\n")) == "task 1: running, has not switched since it was asked"
+        }
+    }
+}
+
+extern fn avra_own_pid() -> int
+extern fn avra_proc_signal_pid(pid: int, which: int) -> int
+
+/// What `kill` takes: 32 bits.
+fn past_pids() -> int { 4294967296 }
+
+spec "a running process's tasks — whose answer" {
+    given "a listing" {
+        then "it names the process that wrote it" { whose(read_trace("ts=9 listing id=0 pid=77\n")) == 77 }
+        then "the handler's line names it too" { whose(read_trace("ts=9 unswitched id=1 pid=78\n")) == 78 }
+        then "a file that names none says so" { whose(read_trace("ts=9 spawn id=1\n")) == null }
+        then "a listing line without its process is no event" { read_trace("ts=9 listing id=0\n").strays.length == 1 }
+        then "one of another process is not shown as the one asked" {
+            same(
+                listing_told(76, "ts=9 listing id=0 pid=77\n") catch e -> e,
+                "the answer at process 76's name came from process 77 — the number was reused, or the file is not an answer",
+            )
+        }
+        then "nor is one with a line that is no event" {
+            same(
+                listing_told(77, "ts=9 listing id=0 pid=77\nts=9 age\n") catch e -> e,
+                "1 line(s) of the listing were no event; the first: ts=9 age",
+            )
+        }
+    }
+}
+
+spec "a running process's tasks — a number past what kill takes" {
+    given "2^32 - 1, which kill would read as -1: every process the user may signal" {
+        then "it is refused by name" { signalled(past_pids() - 1, Signal.Urgent) is .Refused }
+        then "and the C refuses it before anything is sent" { avra_proc_signal_pid(past_pids() - 1, 99) == -34 }
+    }
+    given "2^32, which kill would read as 0: this process's own group" {
+        then "it is refused by name" { signalled(past_pids(), Signal.Urgent) is .Refused }
+        then "and the C refuses it before anything is sent" { avra_proc_signal_pid(past_pids(), 99) == -34 }
+    }
+    given "this process's own number plus 2^32, which kill would read as this process" {
+        then "it is refused by name" { signalled(avra_own_pid() + past_pids(), Signal.Urgent) is .Refused }
+        then "and the C refuses it before anything is sent" { avra_proc_signal_pid(avra_own_pid() + past_pids(), 99) == -34 }
+    }
+    given "this process's own number" {
+        then "it is refused by name" { signalled(avra_own_pid(), Signal.Urgent) is .Refused }
+    }
+}
+

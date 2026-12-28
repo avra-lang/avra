@@ -295,7 +295,7 @@ gate — there is no amnesty left to hide in.
       went N-way, so they became `ArmEnd` and `RegionEnd` — nine
       files, zero test churn, and the compiler found every site.
       Rename AT the generalization, never later: the names are the
-      published surface (`avra ir`, the IR goldens, every feature
+      published surface (`avra3 emit --ir`, the IR goldens, every feature
       that emits them).
 
 - A test asserting `A || B` asserts NEITHER (`style.disjunctive_refusal_test`,
@@ -2093,8 +2093,8 @@ test all read them, and no walker reads `meant` itself. `kids()` and
 - A refusal spoken while a minted node types carries the sentence as a
   second frame at the sugar (`TypeCx.rewriting`, set in `type_node`) — the
   rewrite's own words stay, the sugar says what it was.
-- `avra expand` prints the same sentence under the statement, and `fmt`
-  prints the node, so a sugar is no longer rewritten into its meaning by
+- The old compiler's `avra expand` prints the same sentence under the
+  statement, and `fmt` prints the node, so a sugar is no longer rewritten into its meaning by
   the formatter.
 - A language with no `quote` cannot read a template: its sugar stays
   unmeant and says so (`language.defect`).

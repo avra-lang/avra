@@ -1,0 +1,271 @@
+//! WHICH KEPT GRAPH A RUN BEGINS FROM: the last of its program where it stands, else the last of its program anywhere. Where few
+//! inputs moved since, that is an edit, and nothing else is looked at. Where many did, the sources are another tree's — a branch
+//! was switched, or the last run was another folder's — and the graphs kept beside the last are looked at too: the one whose
+//! inputs answer most nearly what they answer now is begun from, so a tree come back to settles nothing.
+//! A GRAPH LEFT is one of those: another image's, another folder's under a name folders share, and the one a switch moved
+//! away from. The newest `OTHER_IMAGES` of a name are kept, and one begun from is among them no more: what comes of it is the last.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.chain.{EngineChainAt}
+use @std.engine.hash.{EngineHash}
+use @std.engine.layouts.{LAYOUT}
+use @std.path.{joined_path, normalized}
+use @std.time.{wall_secs}
+
+/// How many inputs move in an edit at most: more moved is another tree.
+export const EDIT_MOST: int = 8
+
+/// What an input asked again comes to: it answers as it did, so all above it stands; it answers these octets now; or what read it
+/// is put in doubt and it is asked as any question is, its run asking others or nobody here able to ask it.
+enum EngineAnew {
+    Stands
+    Answers(EngineAsk, Bytes)
+    InDoubt
+}
+
+type AskedAnew = { key: EngineHash, now: EngineAnew }
+
+/// An input run beside every graph: what it answers, and its stamp where that was the same before and after.
+type EngineInputRead = { ask: EngineAsk, stamp: int?, run: EngineRun, answer: EngineHash }
+
+/// The inputs of a graph begun from: those nothing told of, those whose stamp moved, and those nobody here can tell of.
+type EngineInputsMoved = { untold: List<EngineHash>, stamps: List<EngineHash>, gone: List<EngineHash> }
+
+impl Engine {
+    /// `was`, the last frontier `name`, about to be replaced, among those left beside it where it is another image's, another
+    /// folder's — not `own`, this program's last where it stands — or what a switch moved away from; and the one this run began
+    /// from among them no more. To be asked in turn.
+    fn others_told(name: string, was: EngineHash, own: EngineHash?) {
+        let up = self.chain_taken.get()
+        let left = [h! for h in [
+            if was != own || self.image_of(was) != self.running_image()?.print { was } else { null },
+            up?.left,
+        ] if h != null]
+        if left.is_empty() { return }
+        let begun = up?.at?.blob
+        let others = left.concat(self.others(name).filter((h) -> h != begun && h != own)).distinct()
+        for i, h in others.take(OTHER_IMAGES) { self.store.name(other_key(name, i), h) }
+    }
+
+    /// The frontiers left beside the last of `name`, the newest first.
+    fn others(name: string) -> List<EngineHash> { [h! for k in other_keys(name) for h in [self.store.named(k)] if h != null] }
+
+    /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it — or, where none is whole, the last
+    /// run `begun_upon` finds; where the sources are another tree's, the nearest of those left beside them (`nearer`). What it
+    /// held is held again, and what read an input that moved, or that this program cannot ask, is let go.
+    fn resumed(
+        name: string,
+        root: string? = null,
+        program: string? = null,
+        kind: string? = null,
+        floor: string? = null,
+    ) {
+        let shared = frontiers_shared(name, program, kind)
+        let up? = self.begun_upon(name, root, shared, floor) else { return }
+        let stamped = self.stamped.get()
+        let asked = self.asked_inputs.get()
+        let moved = self.graph_begun(up, root)
+        // one nothing tells of may be all that says the sources are another tree's: what was written as it was read has no stamp
+        let untold = self.inputs_read(moved.untold)
+        if moved.stamps.length + self.inputs_apart(up, up, untold) <= EDIT_MOST {
+            self.inputs_told(
+                moved with { gone: moved.gone.concat(moved.stamps), stamps: [] },
+                untold,
+            )
+            return
+        }
+        let reads = self.inputs_read(moved.untold.concat(moved.stamps))
+        if self.inputs_apart(up, up, reads) <= EDIT_MOST {
+            self.inputs_told(moved, reads)
+            return
+        }
+        let nearer = self.nearer(up, reads, [frontier_named(name, root), ..shared])
+        if nearer != null {
+            self.stamped.set(stamped)
+            self.asked_inputs.set(asked)
+        }
+        let from = if nearer == null { moved } else { self.graph_begun(nearer!, root) }
+        self.chain_taken.set(self.chain_taken.get()! with { left: up.blob })
+        self.inputs_told(from, reads)
+    }
+
+    /// The frontier kept beside the last of any of `names` whose inputs answer most nearly as they answer now, told by `reads`
+    /// and else as they stand in `up`: none where none is nearer than `up`. One another image kept is not looked at.
+    fn nearer(up: EngineBegun, reads: Map<EngineHash, EngineInputRead>, names: List<string>) -> EngineBegun? {
+        let mine = self.running_image()?.print
+        let left = [h for n in names for h in [self.store.named(frontier_key(n)), ..self.others(n)] if h != null && h != up.blob]
+            .distinct()
+            .filter((h) -> self.image_of(h!) == mine)
+        mut nearest: EngineBegun? = null
+        mut least = self.inputs_apart(up, up, reads)
+        for h in left {
+            let one? = self.whole_at(self.held_begun(h!)) else { continue }
+            let apart = self.inputs_apart(one, up, reads)
+            if apart < least {
+                least = apart
+                nearest = one
+            }
+        }
+        nearest
+    }
+
+    /// How many inputs of `one` do not answer as they answer now, told by `reads` and else as they stand in `up`, and how many of
+    /// `up` it does not hold: one of a smaller program has few that could differ, and lacks what the rest rests on.
+    fn inputs_apart(one: EngineBegun, up: EngineBegun, reads: Map<EngineHash, EngineInputRead>) -> int {
+        one.taken.frontier.inputs.filter(
+                (s) -> one.graph.answer_held(s.key) != (reads.get(s.key)?.answer ?? up.graph.answer_held(s.key)),
+            ).length +
+            up.taken.frontier.inputs.filter((s) -> one.graph.answer_held(s.key) == null).length
+    }
+
+    /// Each of `keys` read as it stands now; one nobody here can ask, or whose run asks others, is not among them.
+    fn inputs_read(keys: List<EngineHash>) -> Map<EngineHash, EngineInputRead> {
+        mut reads: Map<EngineHash, EngineInputRead> = {}
+        for k in keys {
+            let read? = self.input_read(k) else { continue }
+            reads.set(k, read)
+        }
+        reads
+    }
+
+    fn input_read(key: EngineHash) -> EngineInputRead? {
+        let q? = self.question_known(key) else { return null }
+        let definition? = self.defining(q) else { return null }
+        let before = (definition.stamp)(self, q.question.arguments)
+        let run = self.recorded(null, (e, _nothing) -> (definition.run)(e, q.question.arguments))
+        if !run.reads.is_empty() || !run.rows.is_empty() || !run.kept.is_empty() { return null }
+        EngineInputRead {
+            ask: q,
+            stamp: if before == (definition.stamp)(self, q.question.arguments) { before } else { null },
+            run: run,
+            answer: self.store.kept(run.bytes),
+        }
+    }
+
+    /// The frontier `up` held as this engine's own, for the program at `root`: which of its inputs may have moved.
+    fn graph_begun(up: EngineBegun, root: string?) -> EngineInputsMoved {
+        let blob = up.blob
+        let taken = up.taken
+        self.revision.set(taken.revision + 1)
+        let f = taken.frontier
+        let graph = up.graph
+        graph.owed.decided_as(self.graph.get().owed)
+        graph.owed.outside_before.set(taken.outside)
+        self.graph_taken(graph)
+        self.chain_taken.set(
+            EngineTakenUp {
+                at: EngineChainAt { blob: blob, links: up.chain.links[0].link.links },
+                besides: self.besides_at(self.store.named(besides_key(blob))),
+                frontier: f,
+                image: taken.image,
+            },
+        )
+        self.besides_up.set(blob)
+        let from = standing(root) ?? ""
+        for p in f.places {
+            if !self.places.get().has(p.package) {
+                self.places.put(
+                    p.package,
+                    EngineLies { dir: normalized(joined_path(from, p.dir)), kept: true },
+                )
+            }
+        }
+        let inputs = f.inputs.filter((s) -> self.defines_as(taken.asked.get(s.key)))
+        for s in inputs {
+            self.asked_inputs.put(s.key, taken.asked.get(s.key)!)
+            self.stamped.put(s.key, s)
+        }
+        let held_pins = [self.pin_spelled(p, by) for p, by in self.pins.get()]
+        let known = self.stamped.get()
+        let moved = f.inputs.filter(
+            (s) -> !known.has(s.key) || told(s) && !self.still(s, held_pins),
+        )
+        EngineInputsMoved {
+            untold: inputs.filter(!told(it)).map(it.key),
+            stamps: [s.key for s in moved if known.has(s.key) && s.pin == null],
+            gone: [s.key for s in moved if !known.has(s.key) || s.pin != null].concat(
+                self.sets_moved(taken.image),
+            ),
+        }
+    }
+
+    /// What read an input of `moved` put in doubt, each input untold or whose stamp moved asked first, as `reads` tells it where it does.
+    fn inputs_told(moved: EngineInputsMoved, reads: Map<EngineHash, EngineInputRead>) {
+        self.changed(moved.gone.concat(self.set_inputs.get().keys()))
+        let again = moved.untold.concat(moved.stamps)
+        let anew = [AskedAnew { key: k, now: self.asked_anew(k, reads.get(k)) } for k in again]
+        self.let_go([a.key for a in anew if !(a.now is .Stands)])
+        for a in anew {
+            match a.now {
+                .Stands or .InDoubt -> { continue },
+                .Answers(q, answer) -> self.settled(q, () -> answer),
+            }
+        }
+        self.changed([k for k in again if self.current(k) == null])
+    }
+
+    /// The input known as `key` asked before what read it is put in doubt: `read` where it was read already.
+    fn asked_anew(key: EngineHash, read: EngineInputRead?) -> EngineAnew {
+        let graph = self.graph.get()
+        let place? = graph.place_of(key) else { return .InDoubt }
+        let now? = read ?? self.input_read(key) else { return .InDoubt }
+        if !graph.stands(place) || graph.answered_at(place) != now.answer { return .Answers(now.ask, now.run.bytes) }
+        let trace = now.run.trace(now.answer, [], 0) with { stamp: now.stamp }
+        if now.stamp != null { let _ = self.trace_kept(key, trace) }
+        self.written_up(now.ask, self.defining(now.ask)!, trace)
+        .Stands
+    }
+
+    /// The frontier `name`, whole in this store, to start from; none where none is kept, or it is not whole.
+    fn begun_whole(name: string, root: string?) -> EngineBegun? {
+        self.whole_at(self.begun_at(name, root)?)
+    }
+
+    /// The frontier kept as `blob`, whole in this store; none where it is not.
+    fn whole_at(blob: EngineHash) -> EngineBegun? {
+        let chain? = self.chain_at(LAYOUT, blob) else { return null }
+        let taken? = self.chain_whole(chain) else { return null }
+        let graph? = self.graph_of(taken.frontier) else { return null }
+        EngineBegun { blob: blob, chain: chain, taken: taken, graph: graph }
+    }
+
+    /// The frontier `name` held for as long as this store stands: its blob, named by a name of its own and that name leased,
+    /// in the turn a compaction reads both in, so it finds this one named or held. One retired is told kept, so it is no
+    /// more. None where it is named nothing.
+    fn begun_at(name: string, root: string?) -> EngineHash? {
+        // LICENSED input.clock: a frontier taken up is told kept, so no compaction retires it meanwhile
+        if self.retired(name) { self.kept_by(name, root, wall_secs() * 1000) }
+        let begun: Cell<EngineHash?> = Cell.new(null)
+        self.store.in_turn(() -> begun.set(self.begun_now(name)))
+        begun.get()
+    }
+
+    /// The frontier `name` laid as `layout` as it is named now, this image's own where it kept one, held: to be asked in turn.
+    fn begun_now(name: string, layout: string = LAYOUT) -> EngineHash? {
+        let last? = self.store.named(frontier_key(name, layout)) else { return null }
+        let now = if layout == LAYOUT { self.own_or(name, last) } else { last }
+        self.lease_begun(now)
+        now
+    }
+
+    /// The frontier `h`, named by one kept, held as `begun_at` holds one.
+    fn held_begun(h: EngineHash) -> EngineHash {
+        self.store.in_turn(() -> self.lease_begun(h))
+        h
+    }
+
+    /// The frontier `now` named by a name of its own and that name leased: to be asked in turn.
+    fn lease_begun(now: EngineHash) {
+        let held = taken_up_key(now)
+        if self.store.named(held) == null { self.store.name(held, now) }
+        let _ = self.store.begun_from(held)
+    }
+
+    /// The frontier `name` this image kept last; `last` where that is it, or it kept none that stands.
+    fn own_or(name: string, last: EngineHash) -> EngineHash {
+        let others = self.others(name)
+        if others.is_empty() { return last }
+        let mine? = self.running_image()?.print else { return last }
+        if self.image_of(last) == mine { return last }
+        others.find((h) -> self.image_of(h) == mine) ?? last
+    }
+}

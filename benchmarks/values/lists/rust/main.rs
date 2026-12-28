@@ -1,4 +1,4 @@
-// LISTS in Rust: a `Vec` summed, sorted three ways, and a matrix of them multiplied.
+// LISTS in Rust: a `Vec` summed, sorted four ways, and a matrix of them multiplied.
 #[path = "../../part/part.rs"]
 mod part;
 use part::{asked, begun, refused, size};
@@ -42,11 +42,18 @@ fn placed(rows: &[Row]) -> i64 {
     rows.iter().zip(0..).map(|(r, i)| r.key * (i % 7)).sum()
 }
 
-fn sort_texts(n: i64) {
+fn sort_boxes(n: i64) {
     let mut rs = rows(n);
-    let part = begun("sort_texts");
+    let part = begun("sort_boxes");
     rs.sort_by(|a, b| a.key.cmp(&b.key));
     part.told(placed(&rs));
+}
+
+fn sort_texts(n: i64) {
+    let mut names: Vec<String> = (0..n).map(|i| format!("src/row{}", mixed(i))).collect();
+    let part = begun("sort_texts");
+    names.sort();
+    part.told(names.iter().zip(0..).map(|(x, i)| x.as_bytes()[x.len() - 1] as i64 * (i % 7)).sum());
 }
 
 fn sort_by_key(n: i64) {
@@ -76,6 +83,7 @@ fn main() {
     match asked().as_str() {
         "sum_ints" => sum_ints(size("INTS"), size("INTS_ROUNDS")),
         "sort_ints" => sort_ints(size("SORTED")),
+        "sort_boxes" => sort_boxes(size("SORTED")),
         "sort_texts" => sort_texts(size("SORTED")),
         "sort_by_key" => sort_by_key(size("SORTED")),
         "matrix" => matrix(size("MATRIX")),
