@@ -1,10 +1,15 @@
 //! WHAT A COLLECT GATHERS IN A PROGRAM'S CLOSURE, KNOWN BEFORE IT IS LOWERED: the marks a definition gathers by, and the
-//! definitions they lead to, so they are worked out before the one that gathers them asks of each.
+//! definitions they lead to, so they are worked out before the one that gathers them asks of each;
+//! and the values it reads to be made.
 use @std.engine.files.{EngineLocation}
+use avra.{AvraCollect_}
 use cuts.{AvraPackage as Cutting}
-use items.{statements}
+use imports.{in_tests}
+use items.{AvraItemKind, AvraSourceFile, statements}
+use names.{avra_resolved}
 use package.{AvraDefiner, AvraPackage, AvraPart}
 use rounds.{AvraClosureSite}
+use features.collects.laws.{read_around}
 use features.collects.lowers.{CLOSURE}
 
 export impl AvraPackage {
@@ -30,4 +35,30 @@ export impl AvraPackage {
             [],
         )
     }
+
+    /// Each const of this package whose value the collect `d` of it reads to make its list: those it gathers, where what it
+    /// makes of one is made of its value, not of its name and its mark alone.
+    fn consts_collected(d: AvraDefiner) -> List<AvraDefiner> {
+        [c for x in self.definition_texts(d) for t in [self.meant_item(d.file, x).tree] for s in statements(t) for g in [s.decl()?.collect_()] if g != null && reads_members(g!) for mark in [g!.mark() ?? ""] if mark != "" for c in self.consts_wearing(mark.substring(1, mark.length), d.file, g!.here() != null)]
+    }
+
+    /// Each const marked `@mark` that a collect the file `file` declares gathers: of its own module where `here`, else of this
+    /// package, its tests aside save that file.
+    fn consts_wearing(mark: string, file: AvraSourceFile, here: bool) -> List<AvraDefiner> {
+        let own = if here || in_tests(file.path()) { self.with_companions([file]) } else { [] }
+        let files = if here { own } else { self.files_in([AvraPart.Package]).concat(own) }
+        [AvraDefiner { package: self.name, file: p, item: n } for p in files.distinct() if self.file_faces(p).wears(mark) for n in self.item_names(p) if n.declared.kind == AvraItemKind.Const &&
+            self.faces(p).any((f) -> f.declared == n.declared && f.marks.has(mark))]
+    }
+}
+
+/// Whether what the collect `g` makes of a member reads the member itself, beyond what it wears.
+fn reads_members(g: AvraCollect_) -> bool {
+    let settings? = g.settings() else { return false }
+    let inside = g.tree.subtree(settings.at)
+    avra_resolved(g.tree).any(
+        (r) -> r.definition == g.at &&
+            inside.contains(r.reference.at) &&
+            (read_around(g.tree, r.reference.at)?.step() ?? []).is_empty(),
+    )
 }

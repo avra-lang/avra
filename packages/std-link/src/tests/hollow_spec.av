@@ -52,7 +52,11 @@ fn beside_hollow(at: string) -> string {
     let object = compiled(at, "int one(void); int two(void) { return one(); }", "two.o", ["-c"])
     let hollow = hollow_laid(standing, "${at}/p.hollow.so") catch why -> { return why }
     let moved = "${at}/moved.so"
-    let _ = lld(moved, ["-shared", "-o", moved, object, named_by(standing)]) catch why -> { return why }
+    let _ = lld(
+        moved,
+        ["-shared", "-o", moved, object, named_by(standing)],
+        [object, named_by(standing)],
+    ) catch why -> { return why }
     "${named_by(standing) == hollow}: ${names(hollow)}; ${names(moved)}"
 }
 
@@ -64,5 +68,38 @@ spec "link/hollow" {
     }
     then "where none was laid, a link reads the library itself" {
         placed((at) -> named_by("${at}/p.standing.so")).ends_with("/p.standing.so")
+    }
+}
+
+/// What the linker in this process makes of the C `text`, compiled at `at` with `words` more, where bitcode stands beside it.
+fn beside_bitcode(at: string, text: string, words: List<string>) -> string {
+    let _ = compiled(at, "int asked(void) { return 7; }", "asked.bc", ["-c", "-emit-llvm"])
+    let object = compiled(at, text, "own.o", ["-c"].concat(words))
+    let made = "${at}/own.so"
+    let _ = lld(made, ["-shared", "-o", made, object], [object]) catch why -> { return why }
+    names(made)
+}
+
+/// What it makes of an object that names bitcode for the linker to open. Apple's clang writes no path there.
+fn asking_for_bitcode(at: string) -> string {
+    if HostKind.here() == HostKind.MachO { return ASKED }
+    beside_bitcode(
+        at,
+        "#pragma comment(lib, \"${at}/asked.bc\")\nint asked(void);\nint own(void) { return asked(); }\n",
+        [],
+    )
+}
+
+const ASKED: string = "defines own, needs asked"
+
+spec "link/machine code" {
+    then "bitcode is refused before the linker in this process is asked" {
+        same(
+            placed((at) -> beside_bitcode(at, "int own(void) { return 1; }", ["-emit-llvm"])),
+            "`own.o` holds no machine code, and the linker in this process reads nothing else",
+        )
+    }
+    then "a file an object asks for by itself is not opened" {
+        same(placed(asking_for_bitcode), ASKED)
     }
 }

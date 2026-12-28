@@ -1,0 +1,181 @@
+//! WHAT A GENERIC ASKS OF WHAT FILLS IT: a body that compares two values of a parameter, or files one as a map's key, stands
+//! only over a filling that can be. Its signature does not say so, so each call that fills it is held to what its body asks,
+//! and to what each generic it calls in turn asks of it. What a body may ask,
+//! each feature declares (filling_asks.av).
+//!
+//! COST: typing notes what a generic's body asks, and each call of a generic with what fills it: another package's is
+//! judged there, and kept only where it is refused or a parameter of the body decides it. What a generic asks is read off its typing, solved least through a cycle; no typing is read a
+//! second time.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{least, question}
+use @std.syntax.{FN, NULLABLE, SyntaxType}
+use calls.{called_name}
+use called.{AvraCalled, AvraTypedFile as CalledFile, call_span}
+use features.generics.calls.{AvraPackage as GenericPackage, AvraTypedFile as GenericFile}
+use homes.{PRELUDE}
+use packages_read.{AvraPackage as ReadPackage}
+use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraVoice, voiced_at}
+use layouts.{LANGUAGE_TYPES, LIST, avra_defaulted, parametric}
+use package.{AvraPackage}
+use filling_asks.{AvraAskedOf, AvraFillingLaw, filling_law}
+use types.{AvraFileRead, AvraLayers, AvraTypedFile}
+
+/// What a generic's body asks at its node `at`: by which law, and of what.
+@Encoded
+export type AvraFillingAsk = { law: string, of: AvraAskedOf, at: int = 0 }
+
+/// A call at `at` of the generic `callee`, and what fills each of its parameters.
+@Encoded
+export type AvraFilledCall = { at: int, callee: AvraSymbol, fills: Map<int, SyntaxType> }
+
+/// WHAT TYPING NOTES OF A BODY'S FILLINGS: what it asks of its own parameters, and each call of a generic: another
+/// package's only where that asks something its filling cannot do, or that a parameter of the body decides.
+@Encoded
+export type AvraFillings = { asks: List<AvraFillingAsk>, calls: List<AvraFilledCall> }
+
+type AvraFillingLawAt = { name: string, law: fn() -> AvraFillingLaw }
+
+collect filling_laws: List<AvraFillingLawAt> = @filling_law in closure as AvraFillingLawAt { name: it.name, law: it } by it.name
+
+/// Each law of a filling, by its name.
+once fn laws_by_name() -> Map<string, AvraFillingLaw> {
+    mut out: Map<string, AvraFillingLaw> = {}
+    for l in filling_laws { out.set(l.name, (l.law)()) }
+    out
+}
+
+/// How deep a type a generic asks of is read: one that calls itself over a wider type each time asks of ever deeper ones.
+const DEEPEST: int = 6
+
+export impl AvraTypedFile {
+    /// What typing notes of this file's fillings; none where it calls no generic and is none.
+    fn fillings_noted() -> AvraFillings? {
+        let nodes = 0..self.typed.slots.length
+        let generic = !self.binders.binders.is_empty() &&
+            nodes.any((e) -> parametric(self.typed.type_at(e)))
+        mut calls: List<AvraFilledCall> = []
+        for e, callee in self.standing.callees {
+            if callee < 0 { continue }
+            let read? = self.called_at(e) else { continue }
+            if read.scheme.names.is_empty() { continue }
+            let symbol? = self.symbol_called(read) else { continue }
+            let owed = self.call_owed(e, read, symbol)
+            if owed != null { calls.push(owed!) }
+            if read.scheme.ty.args().any((s) -> avra_defaulted(s) != null) {
+                let c? = self.generic_called(e) else { continue }
+                for left in self.defaults_left(e, c) { calls.push(AvraFilledCall { at: e, callee: left.symbol, fills: left.fills }) }
+            }
+        }
+        let asks = if generic { [a with { at: e } for e in nodes for a in self.asked_here(e) if a.of.types.any(parametric)] } else { [] }
+        if asks.is_empty() && calls.is_empty() { null } else { AvraFillings { asks: asks, calls: calls } }
+    }
+
+    /// The call `c` at `e` of the generic `symbol`; none where its filling can do all that is asked of it, as far as typing tells.
+    fn call_owed(e: int, c: AvraCalled, symbol: AvraSymbol) -> AvraFilledCall? {
+        if symbol.package == PRELUDE && self.fills_plainly(c) { return null }
+        let asked = self.asked_elsewhere(symbol)
+        if asked?.is_empty() ?? false { return null }
+        let call = AvraFilledCall { at: e, callee: symbol, fills: self.call_fills(c) }
+        let later = asked == null || call.fills.values().any(parametric)
+        if later || call.owed(asked!).any((a) -> a.unmet(self.seen) != null) { call } else { null }
+    }
+
+    /// What the generic `symbol` of another package asks of what fills it, as that package answers. None told where that is
+    /// read with this file's own package, whose bodies typing has not all read.
+    fn asked_elsewhere(symbol: AvraSymbol) -> List<AvraFillingAsk>? {
+        let home? = self.home?.package else { return null }
+        let of? = symbol.package else { return null }
+        let other = AvraPackage { name: of }
+        if other.links_to(home) { null } else { other.asks_of(symbol) }
+    }
+
+    /// Whether the call `c` fills each parameter with a plain type.
+    fn fills_plainly(c: AvraCalled) -> bool {
+        let read = self.typed.type_at(c.at)
+        if read.head() != FN { return true }
+        let written = c.scheme.ty.args()
+        let past = if c.receiver == null { 0 } else { 1 }
+        (past == 0 || filled_plainly(written[0], c.receiver!)) &&
+            read.args().length + past == written.length &&
+            (0..read.args().length).all((i) -> filled_plainly(written[i + past], read.args()[i]))
+    }
+
+    /// What the node `e` itself asks of the types of what it reads.
+    fn asked_here(e: int) -> List<AvraFillingAsk> { [AvraFillingAsk { law: name, of: of } for name, l in laws_by_name() for of in (l.asked)(self, e)] }
+}
+
+export impl AvraPackage {
+    /// Each call of the definition of the file `file` typed as `read` that fills a generic with a type its body, or one it calls,
+    /// cannot do with what it does.
+    fn fillings_unfit(file: AvraSourceFile, read: AvraFileRead) -> List<AvraSaid> {
+        let noted? = read.types.fillings else { return [] }
+        let owed = [AvraFillingAsk { law: a.law, of: a.of, at: c.at } for c in noted.calls for a in self.asked_by_call(c) if a.closed()]
+        if owed.is_empty() { return [] }
+        let seen = self.file_layers(file)
+        [voiced_at(call_span(read, a.at), v!) for a in owed for v in [a.unmet(seen)] if v != null]
+            .distinct()
+    }
+
+    /// Whether a program of this package links the package `name`: itself, or one it is read with.
+    @question
+    fn links_to(name: string) -> bool { self.linked_with().contains(name) }
+
+    /// What the body of the generic fn `symbol` asks of its parameters, each read by its place, and what each generic it calls
+    /// asks of them in turn: a thing once, by the first to ask it.
+    @least
+    fn asks_of(symbol: AvraSymbol) -> List<AvraFillingAsk> {
+        let b? = self.generic_noted(symbol) else { return [] }
+        let inside = (at: int) -> at >= b.from && at <= b.to
+        let own = [a with { of: a.of with { by: called_name(symbol) } } for a in b.noted.asks if inside(a.at) && a.of.seat == symbol.defaulted]
+        let called = [a for c in b.noted.calls if inside(c.at) && c.fills.values().any(parametric) for a in self.asked_by_call(c)]
+        [AvraFillingAsk { law: a.law, of: of } for a in own.concat(called) for of in [a.of.mapped((t) -> t.paramed(b.names, []))] if of.open() && of.types.all(depth(it) <= DEEPEST)]
+            .distinct_by((a) -> a with { of: a.of with { by: "" } })
+    }
+
+    /// What the callee of `c` asks of what `c` fills it with, each type as the caller reads it.
+    fn asked_by_call(c: AvraFilledCall) -> List<AvraFillingAsk> {
+        AvraPackage { name: c.callee.package ?? self.name }
+            .asks_of(c.callee)
+            .map((a) -> c.filled(a))
+    }
+}
+
+export impl AvraFilledCall {
+    /// What its callee asks, `a`, of what it fills it with, each type as the caller reads it.
+    fn filled(a: AvraFillingAsk) -> AvraFillingAsk { a with { of: a.of.mapped((x) -> x.mapped_params((i) -> self.fills.get(i))) } }
+
+    /// Each of `asks`, its callee's, that its filling alone decides.
+    fn owed(asks: List<AvraFillingAsk>) -> List<AvraFillingAsk> { asks.map((a) -> self.filled(a)).filter((a) -> a.closed()) }
+}
+
+export impl AvraFillingAsk {
+    /// Whether no parameter decides what it is asked of.
+    fn closed() -> bool { !self.of.open() && !self.of.types.any(parametric) }
+
+    /// Why the types it is asked of cannot give it, as `seen` declares them; none where they do.
+    fn unmet(seen: AvraLayers) -> AvraVoice? { (laws_by_name().get(self.law)!.unfit)(seen, self.of) }
+}
+
+/// Whether `actual`, standing where a scheme writes `written`, fills each parameter of it with a plain type: not where the two
+/// are not laid alike, which reading what fills it settles.
+fn filled_plainly(written: SyntaxType, actual: SyntaxType) -> bool {
+    if written.is_param() { return plain(actual) }
+    let parts = written.args()
+    if parts.is_empty() || written == actual { return true }
+    if written.head() == NULLABLE && !actual.nullable() { return filled_plainly(parts[0], actual) }
+    let own = actual.args()
+    if actual.head() != written.head() || own.length != parts.length { return written.params().is_empty() }
+    (0..parts.length).all((i) -> filled_plainly(parts[i], own[i]))
+}
+
+/// The language's own types every value of which compares and is a map's key.
+const PLAIN: List<string> = [t for t, l in LANGUAGE_TYPES if l.layout.map_keys() != null]
+
+/// Whether `t` is made of such types alone, and of lists and nullables of them.
+fn plain(t: SyntaxType) -> bool {
+    let head? = t.head() else { return false }
+    (head == LIST || head == NULLABLE || PLAIN.contains(head.plain() ?? "")) && t.args().all(plain)
+}
+
+/// How deep the type `t` goes.
+fn depth(t: SyntaxType) -> int { 1 + (t.args().map(depth).max() ?? 0) }

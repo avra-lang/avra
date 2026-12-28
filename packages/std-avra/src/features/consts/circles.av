@@ -1,6 +1,7 @@
 //! VALUES' CIRCLES: a const's value, an instance's and a module `state`'s start are each worked out once, the first time they
 //! are read, from what stands without them. So none is read while it is worked out itself: not in its own value, nor in that
-//! of one it reads, nor by a fn it calls. A closure a value makes may read it, since that is called after.
+//! of one it reads, nor by a fn it calls, nor by a collection it reads that gathers
+//! it. A closure a value makes may read it, since that is called after.
 use @std.engine.marks.{by_key, question, whole}
 use @std.ir.{rt_sig_of}
 use declarations.{AvraRefusal}
@@ -16,6 +17,7 @@ use names.{avra_resolved}
 use package.{AvraDefiner, AvraItemName, AvraPackage, defining}
 use package_laws.{file_law}
 use settle.{AvraPackage as SettlingPackage}
+use values_gathered.{AvraPackage as GatheringPackage}
 use walks.{walked, walked_by}
 use readings.{AVRA_LOWERING}
 
@@ -101,6 +103,10 @@ export impl AvraPackage {
         words.reads && self.value_recurs(d)
     }
 
+    /// Whether making the list of the collect `d` of this package comes back to it, by a const it holds.
+    @question
+    fn gathers_itself(d: AvraDefiner) -> bool { walked(self.met_at_once(d), self.met_at_once).has(d) }
+
     /// Whether what the value `d` of this package names comes back to `d`, by a closure it makes or without one: its type is
     /// not told of its value then.
     @question
@@ -137,22 +143,28 @@ export impl AvraPackage {
             (way) -> self.met_at_once(way.last()!).map((c) -> way.concat([c])),
         )
         let way? = ways.find((w) -> self.met_at_once(w.last()!).contains(d)) else { return [] }
-        way.map((c) -> AvraMet { name: c.item.shown(), called: !c.item.declared.kind.valued() })
+        way.map(
+            (c) -> AvraMet {
+                name: c.item.shown(),
+                called: !c.item.declared.kind.valued() && c.item.declared.kind != AvraItemKind.Collect,
+            },
+        )
     }
 
-    /// What working the value `d` of this package out, or running the fn `d`, comes to at once: each value it reads and each
-    /// fn it calls, but for those inside a closure it makes, which runs when it is called. Of this package alone: none it
-    /// stands on reads it back.
+    /// What working the value `d` of this package out, or running the fn `d`, comes to at once: each value and collection it
+    /// reads, each const a collection is made of and each fn it calls, but for those inside a closure it makes, which runs when
+    /// it is called. Of this package alone: none it stands on reads it back.
     @question
     fn met_at_once(d: AvraDefiner) -> List<AvraDefiner> {
         let called = self.called_written(d)
-        if called != null { return self.values_named(d).concat(called!).filter(it.package == self.name).distinct() }
+        if called != null { return self.values_read(d).concat(called!).filter(it.package == self.name).distinct() }
         let sites = self
             .resolution(d.file, self.definition_texts(d), null)
             .sites
             .filter(it.closures.is_empty())
         self
             .values_among(d, true)
+            .concat(self.values_gathered(d))
             .concat(
                 [c for s in sites for f in s.resolved.reaches()?.bodies() ?? [] for c in defining(f, self.name)],
             )
@@ -201,15 +213,18 @@ export impl AvraPackage {
         if fns.any(it.is_empty()) { null } else { fns.flatten() }
     }
 
-    /// The values the text of the definition `d` of this package names. Told from its words, so no type is asked.
-    @question
-    fn values_named(d: AvraDefiner) -> List<AvraDefiner> { self.values_among(d, false) }
+    /// The values the text of the definition `d` of this package names.
+    fn values_named(d: AvraDefiner) -> List<AvraDefiner> { self.values_read(d).filter(it.item.declared.kind.valued()) }
 
-    /// The same, but for those named inside a closure it makes where `at_once`.
+    /// Those and the collections it names. Told from its words, so no type is asked.
+    @question
+    fn values_read(d: AvraDefiner) -> List<AvraDefiner> { self.values_among(d, false) }
+
+    /// Those, but for the ones named inside a closure it makes where `at_once`.
     fn values_among(d: AvraDefiner, at_once: bool) -> List<AvraDefiner> {
         let l = AVRA_LOWERING
         [c for x in self.definition_texts(d) for t in [self.meant_item(d.file, x).tree] for own in [consts_in(t).keys().concat(state_declarations(t).values())] for r in avra_resolved(t) if (r.signed() || own.contains(r.definition)) &&
-            !(at_once && enclosing(t, r.reference.at).any((n) -> played(t, l, n, CLOSES_ROLE))) for c in defining(self.symbol_in(d.file, r.reference.name), self.name) if c.item.declared.kind.valued()]
+            !(at_once && enclosing(t, r.reference.at).any((n) -> played(t, l, n, CLOSES_ROLE))) for c in defining(self.symbol_in(d.file, r.reference.name), self.name) if c.item.declared.kind.valued() || c.item.declared.kind == AvraItemKind.Collect]
             .distinct()
     }
 }
