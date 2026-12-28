@@ -4,6 +4,7 @@
 use @std.engine.encoding.{EngineBroken, Encoded}
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{engine, in_force}
+use @std.engine.files.{EngineLocation}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.marks.{by_key, parallel, question}
 use @std.ir.{Ins, RtFlag}
@@ -27,7 +28,7 @@ use lowers.{
     packages_in,
     without_ticks_unit,
 }
-use features.collects.gathered.{AvraLinkedClosure, AvraPackage as GatheredPackage}
+use features.collects.gathered.{AvraPackage as GatheredPackage}
 use features.consts.package.{AvraPackage as ConstsPackage}
 use features.declarations.voices.{MEMBER_TWICE}
 use declared_apart.{AvraPackage as ApartPackage}
@@ -42,6 +43,7 @@ use package.{
     defining_in,
     homed_in_tests,
     moved,
+    program_path,
 }
 use package_laws.{AvraPackage as LawsPackage}
 use tests_reached.{AvraPackage as TestsReachedPackage}
@@ -123,7 +125,7 @@ export type AvraUnitProgram = { package: string, parts: List<AvraPart>, on: Avra
 /// whether it links a scheduler, where a loop of it checks the tick; and the closure it gathers in. Never the entry's path.
 /// What it names nothing of is none, and a unit that hears what its spot does not name answers none there.
 @Encoded
-export type AvraUnitSpot = { program: AvraUnitProgram?, scheduler: bool?, gathered: AvraLinkedClosure? }
+export type AvraUnitSpot = { program: AvraUnitProgram?, scheduler: bool?, gathered: EngineLocation? }
 
 /// Units of the file `home` a program reaches, asked together, and the spot they are read at.
 @Encoded
@@ -340,22 +342,17 @@ fn unstanding(falls: List<AvraFall>) -> AvraReached { AvraReached { homes: [], f
 impl AvraPackage {
     /// What the definition `d` of this package asks, `instance` of it where it lowers one.
     @question
-    fn piece_calls(d: AvraDefiner, instance: AvraInstanced?, linking: AvraLinkedClosure?) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() with { astray: self.breaks_by_reach(d) } }
+    fn piece_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() with { astray: self.breaks_by_reach(d) } }
 
     /// Which unit of the definition `d`, `instance` of it where it lowers one, is `id`: none where none is. A
     /// caller reads this alone of what it calls, so a body that calls something new moves no caller.
     @question
-    fn unit_part(
-        d: AvraDefiner,
-        instance: AvraInstanced?,
-        linking: AvraLinkedClosure?,
-        id: AvraUnitId,
-    ) -> AvraUnitPart? {
+    fn unit_part(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?, id: AvraUnitId) -> AvraUnitPart? {
         self.linked_calls(d, instance, linking).units.find(it.id == id)?.part()
     }
 
     /// The definition `d` of this package lowered, a collect `in closure` gathering in the program whose entry `linking` names.
-    fn piece_of(d: AvraDefiner, instance: AvraInstanced?, linking: AvraLinkedClosure?) -> AvraPiece {
+    fn piece_of(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece {
         self.piece(d.file, self.instance_texts(d, instance), instance, linking, false, d.item)
     }
 
@@ -363,10 +360,10 @@ impl AvraPackage {
     /// the code that works its value out left behind. A question of its own, so who reads one unit stands while the way to its
     /// piece is edited and the piece is as it was.
     @question
-    fn linked_piece(d: AvraDefiner, instance: AvraInstanced?, linking: AvraLinkedClosure?) -> AvraPiece { self.settled_piece(d) ?? self.piece_of(d, instance, linking) }
+    fn linked_piece(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece { self.settled_piece(d) ?? self.piece_of(d, instance, linking) }
 
     /// What `linked_piece` asks.
-    fn linked_calls(d: AvraDefiner, instance: AvraInstanced?, linking: AvraLinkedClosure?) -> AvraPieceCalls {
+    fn linked_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls {
         let settled? = self.settled_piece(d) else { return self.piece_calls(d, instance, linking) }
         settled.without_code() with { astray: self.breaks_by_reach(d) }
     }
@@ -374,7 +371,7 @@ impl AvraPackage {
     /// The top level of this package's file at `path`, as the program it is the entry of asks it.
     fn entry_piece(path: string) -> AvraPiece {
         let entry = AvraSourceFile.Written(path)
-        self.piece(entry, self.statement_texts(entry), null, self.linked_closure(path), true, null)
+        self.piece(entry, self.statement_texts(entry), null, self.file(path), true, null)
     }
 
     /// What the top level of this package's file at `path` asks, and the names its own code calls.
@@ -503,7 +500,7 @@ impl AvraPackage {
                 let gathered = self.sites_gathered(
                     self.parts_linked(path),
                     after,
-                    self.linked_closure(path),
+                    self.file(program_path(path)),
                 )
                 for run in [sites.filter(!anew || !it.gathers).concat(gathered), after] {
                     let costs = [AvraPieceAhead { question: q, cost: text_length(site.definer) } for site in run for q in [self.asked_ahead(path, site)] if shared || in_force().owed(q)]
@@ -524,6 +521,12 @@ impl AvraPackage {
             self.gathering_for(path, site.gathers),
         )
     }
+
+    /// The entry the definition `d` gathers for, where it gathers in the program at `path`; none where it gathers nothing.
+    fn gathered_for(path: string, d: AvraDefiner) -> EngineLocation? { self.gathering_for(path, AvraPackage { name: d.package }.gathers_linked(d)) }
+
+    /// The entry a definition of the program at `path` gathers for, where it `gathers`.
+    fn gathering_for(path: string, gathers: bool) -> EngineLocation? { if gathers { self.file(program_path(path)) } else { null } }
 
     /// Each unit the entry `entry` reaches by name among `units`, and each host body of its entry or a file it reaches the link
     /// keeps though no call reaches it.
@@ -735,7 +738,7 @@ impl AvraPackage {
         AvraUnitSpot {
             program: AvraUnitProgram { package: self.name, parts: self.parts_linked(path), on: on },
             scheduler: self.links_scheduler(path, on),
-            gathered: self.linked_closure(path),
+            gathered: self.file(program_path(path)),
         }
     }
 

@@ -32,14 +32,14 @@ use runs.verdict.{
     SpecLog,
     SpecRun,
     joined,
-    red_beside,
-    red_files,
     runs_in,
     said_of,
     together,
     unlooked,
     untold,
     without,
+    worse,
+    worse_told,
 }
 
 /// The path of the trunk's stored compiler of `trunk` on a runner: built there once per sha by the official store.
@@ -106,12 +106,21 @@ impl RemoteRound {
     }
 
     /// What a landing's round came to over this very tree told as this one's own, whatever a key leaves out of it: every file that was
-    /// green. A red one is asked again. How many files those are.
+    /// green, and one that was red where the trunk's own run excuses it. Any other red is asked again. How many files those are.
     fn told_of_tree() -> int {
         let tree? = stood_on(self.lane.root) ?? tree_stood_on(self.lane.root) else { return 0 }
         let main = main_checkout(self.lane.root) catch _ -> { return 0 }
-        let held = trunk_known(main, tree, RUNNERS_HOST, self.package, landings: true).filter(
-            (r) -> self.files.any(it.file.of == r.file) && r.verdict.is_green(),
+        let kept = (tree: WispTree, landings: bool) -> trunk_known(
+            main,
+            tree,
+            RUNNERS_HOST,
+            self.package,
+            landings,
+        )
+        let trunk = self.trunk_tree()
+        let excused = if trunk == null { [] } else { kept(trunk!, false) }
+        let held = kept(tree, true).filter(
+            (r) -> self.files.any(it.file.of == r.file) && worse(excused, [r]).is_empty(),
         )
         for i, r in held {
             let log = "${known_dir(self.package)}/tree-${i}"
@@ -243,6 +252,12 @@ impl RemoteRound {
         }
     }
 
+    /// The files of the trunk's commit it is judged beside; none where it has none, or git knows none of it.
+    fn trunk_tree() -> WispTree? {
+        let commit? = self.trunk else { return null }
+        commit.tree() catch null
+    }
+
     /// What this round came to kept as the run of the tree it stands on, where that is a commit's: what a landing's proof says
     /// of a tree is known once that is the trunk or is asked to land again, and nobody asks a runner for it again.
     fn kept_as_trees() {
@@ -316,10 +331,17 @@ impl RemoteRound {
         )
     }
 
-    /// Why this round is refused, said beside the trunk's own run of what is not green here: that run tells whose the red is, and excuses none.
-    fn beside_trunk(trunk: WispCommit, count: int) -> string {
-        let before = self.trunk_runs(trunk, count, red_files(self.done.get())) catch why -> { return unlooked(self.done.get(), why) }
-        red_beside("the trunk ${trunk.short()}", before, self.done.get())
+    /// What is worse here than in the trunk's own run of the package: an error naming each file, or that none is.
+    fn beside_trunk(trunk: WispCommit, count: int) -> Result<string, string> {
+        let red = [r.file for r in self.done.get() if !r.verdict.is_green()]
+        let before = self.trunk_runs(trunk, count, red) catch why -> { fail unlooked(self.done.get(), why) }
+        let found = worse(before, self.done.get())
+        if found.is_empty() {
+            return .Ok(
+                "no file worse than in the trunk ${trunk.short()}, whose own run is red the same way",
+            )
+        }
+        fail "worse than the trunk ${trunk.short()} in ${found.length} file(s):\n    ${worse_told(before, self.done.get()).join("\n    ")}"
     }
 
     /// What the trunk's commit `trunk` came to for the files `asked` of this package on the host this round ran on: each

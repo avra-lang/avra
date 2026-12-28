@@ -16,6 +16,8 @@ use @std.avra.code_hash.{RUNTIME, runtime_c}
 use @std.avra.packages_read.{AvraPackage as ReadPackage}
 use @std.c.{CLibrary, CLinkage, CPackage, CRefusal, CUnit, CWay, defined_twice}
 use @std.c.clang.{Clang}
+use @std.c.object.{units_owed}
+use @std.engine.vouched.{EngineVouch}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EngineLocation, EnginePlace, file_standing}
@@ -24,6 +26,8 @@ use @std.engine.marks.{question}
 use @std.engine.ran.{LEVEL_OPENED}
 use @std.io.{IoError, make_dirs, read_bytes, write_text}
 use @std.link.{LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
+use @std.link.gnu.{gnu_link}
+use @std.link.linker.{links_by}
 use @std.link.module.{MODULE_LIBRARIES, module_tools}
 use @std.link.units.{LinkUnit}
 use @std.link.unlinked.{unlinked}
@@ -531,14 +535,23 @@ const BUILD: string = "build"
 /// A print of what a link reads beside its units, the same wherever this machine keeps it: `held`, what its words are and
 /// hold, then each library `packages` name and what every file it may be found as holds, and clang.
 fn link_print(held: List<string>, packages: List<string>, way: CWay) -> Result<string, string> {
-    let clang = match Clang.found(way) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
     let named = ["-l${l}" for p in packages for l in filled(p, AvraManifestRead.LinkLibs)?]
     let files = [f for p in packages for f in library_files(p)?]
+    let by = if way.target.wasm() {
+        match Clang.found(way) { .Ok(c) -> c.version, .Err(e) -> { fail e.describe().message } }
+    } else {
+        links_by(
+            held
+                .filter(it.starts_with("-"))
+                .concat(["-L${d}" for p in packages for d in filled(p, AvraManifestRead.LinkSearch)?])
+                .concat(named),
+        )?
+    }
     .Ok(
         held
             .concat(named)
             .concat(files.map((f) -> "${file_name(f)} ${library_held(f)?.spelled() ?? "none"}"))
-            .concat([clang.version])
+            .concat([by])
             .join("\n"),
     )
 }
@@ -567,6 +580,9 @@ fn link_words(
         packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
     )
     if twice != null { fail ImageRefusal.Stopped(twice!.describe().message) }
+    unshipped_told(
+        packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
+    )
     let archives = [a for p in packages for a in archive(p, way)?].concat(
         [runtime_archive(kind.instrumented, way)?],
     )
@@ -576,6 +592,20 @@ fn link_words(
             words: plain.concat(archives.map(it.path)),
             held: plain.concat([hash_of_words(a.high, a.low).spelled() for a in archives]),
         },
+    )
+}
+
+/// Says, where this is a release, which C of `all` that comes with it is compiled here since it did not ship in the form asked for: what a
+/// release brings wants no C compiler, so one at work on it is a fault of the release.
+fn unshipped_told(all: List<CPackage>) {
+    if (gnu_link() catch null) == null { return }
+    let owed = in_force().vouched_answer(
+        EngineVouch.Unanswered,
+        () -> units_owed(all.filter(it.way.ships()).flat_map((c) -> c.units())),
+    )
+    let first? = owed.first() else { return }
+    eprintln(
+        "avra3: `${first.path()}` of `${first.file.place.package() ?? ""}` did not ship compiled in the form this build asks for${if owed.length == 1 { "" } else { ", nor ${owed.length - 1} files more" }}: the C compiler here makes them",
     )
 }
 
@@ -602,6 +632,11 @@ fn runtime_archive(instruments: bool, way: CWay) -> Result<CLibrary, ImageRefusa
         .Ok(lib) -> .Ok(lib),
         .Err(e) -> .Err(c_unbuilt("the runtime's C", e)),
     }
+}
+
+/// The runtime's C as a finished image links it, made: all the C that comes with the compiler which a development image does not make too.
+export fn finished_c_made() -> Result<string, string> {
+    match runtime_archive(false, CWay {}) { .Ok(lib) -> .Ok(lib.path), .Err(e) -> .Err(e.told()) }
 }
 
 /// What is said where the C `what` names did not build as `e` says: unfit where clang refused a file, else stopped.

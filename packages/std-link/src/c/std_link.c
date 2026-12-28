@@ -100,6 +100,9 @@ int64_t avra_link_lld(const char* words, const char* said) {
     return r.code == 0 ? 0 : 1;
 }
 
+/* Whether a link may be run here: lld stands, and none before left it unfit. */
+int64_t avra_link_lld_stands(void) { return !lld_spent && lld_loaded(); }
+
 /* The file at `path` made one a process may be started from: 0, or -errno. */
 #include <sys/stat.h>
 

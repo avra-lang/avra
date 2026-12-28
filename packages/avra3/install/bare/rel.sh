@@ -1,0 +1,5 @@
+# rel.sh: inside 22.04 with LLVM's runtime files: the release made again by the compiler s50 left at /k/B, every word of it kept
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive HOME=/root; apt-get update -qq > /dev/null 2>&1; apt-get install -y -qq --no-install-recommends ca-certificates zstd openssl libc6-dev binutils > /dev/null 2>&1; . /etc/os-release
+echo "deb [trusted=yes] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-22 main" > /etc/apt/sources.list.d/l.list; apt-get update -qq > /dev/null 2>&1; apt-get install -y -qq --no-install-recommends clang-22 lld-22 llvm-22 libclang-rt-22-dev libunwind-22-dev > /tmp/i 2>&1 || tail -3 /tmp/i
+export LLVM_PREFIX=/usr/lib/llvm-22 PATH=/usr/lib/llvm-22/bin:$PATH; [ -f /k/trial.pem ] || openssl genpkey -algorithm ed25519 -out /k/trial.pem; find /k/out -delete 2>/dev/null
+sh ${X:-} /t/packages/avra3/install/release.sh /k/B/avra3 /t first /k/trial.pem https://avra.invalid /k/out > /k/rel.said 2>&1; echo "release: $?"; ls -l /k/out/first

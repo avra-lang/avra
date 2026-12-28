@@ -6,8 +6,7 @@
 //! in an engine of its own (`apart`), its generators' runner standing around the whole of that run.
 use @std.avra.features.annotations.generated.{AvraRunner, generating}
 use @std.avra.features.manifest.shape.{MANIFEST}
-use @std.avra.homes.{PRELUDE}
-use @std.avra.package.{AvraPackage, SOURCES, VERBS}
+use @std.avra.package.{AvraPackage}
 use @std.engine.apart.{apart}
 use @std.engine.deal.{EngineDeal}
 use @std.engine.engine.{EngineDefinition, in_force}
@@ -169,9 +168,9 @@ fn last_first<T>(xs: List<T>) -> List<T> {
 
 /// The source file or directory `target` judged, its std packages under `std`: a directory as `checked_at` judges
 /// every package below it; a source file in the nearest package above it judged as that package; a source file in no
-/// package, or one its package does not hold, judged alone, as a package of that one file. Refused where `target` stands
-/// nowhere, where it is a directory no package stands at or below, and where the packages there hold no source: a check
-/// that examined nothing is never one that passed. The engine judged last ends as `last` says.
+/// package judged alone, as a package of that one file. Refused where `target` stands nowhere, and where it is a directory
+/// no package stands at or below: a check that examined nothing is never one that passed. The engine judged last ends as
+/// `last` says.
 export fn checked_target(
     target: string,
     std: string,
@@ -184,39 +183,15 @@ export fn checked_target(
     let at = absolute(target)
     if is_dir(at) {
         let report = checked_at(at, std, store, definitions, deal, timed: timed, last: last)
-        return when {
-            report.packages == 0 -> .Err(unpackaged(target))
-            report.files == 0 && report.said.is_empty() -> .Err(unsourced(target))
-            _ -> .Ok(report)
-        }
+        return if report.packages == 0 { .Err(unpackaged(target)) } else { .Ok(report) }
     }
     if !is_file(at) { return .Err(stands_nowhere(target)) }
-    let home? = holder(at) else { return .Ok(checked_lone(at, std, store, definitions, last)) }
+    let home? = manifest_home(at) else { return .Ok(checked_lone(at, std, store, definitions, last)) }
     .Ok(checked_at(home, std, store, definitions, deal, timed: timed, last: last))
-}
-
-/// The package root a check of the file `file` judges: the nearest above it, where that package holds the file. A source its
-/// listing leaves out is none of its own.
-fn holder(file: string) -> string? {
-    let home? = manifest_home(file) else { return null }
-    let below = file.substring(home.length + 1, file.length)
-    let dirs = if named_at(home) == PRELUDE { [SOURCES, VERBS] } else { [SOURCES] }
-    if !below.ends_with(".av") ||
-        dirs.any((d) -> below.starts_with("${d}/")) ||
-        sources_at(home).contains(below) { home } else { null }
-}
-
-/// The sources of the package at `root` that stand beside its manifest: read where it has no directory of sources.
-fn sources_at(root: string) -> List<string> {
-    if is_dir(joined_path(root, SOURCES)) { return [] }
-    (list_dir(root) catch []).filter(it.ends_with(".av"))
 }
 
 /// Why the directory `target` is not checked.
 fn unpackaged(target: string) -> string { "no package stands at or below `${target}`, so nothing was checked: name a package, or a file in one" }
-
-/// Why the packages at or below the directory `target` are not checked.
-fn unsourced(target: string) -> string { "no source stands in the packages at or below `${target}`, so nothing was checked: write one below `${SOURCES}`" }
 
 /// Where a check of `target` stands: the directory itself, the package root a file belongs to, or the directory a
 /// lone file stands in; absent where `target` stands nowhere.
@@ -281,7 +256,11 @@ fn checked_lone_one(file: string, std: string) -> CheckedPackage {
 fn checked_one(root: string, std: string) -> CheckedPackage {
     floor_placed(std)
     let p = AvraPackage.lying_at(named_at(root) ?? root.split("/").last() ?? root, root)
-    for n in sources_at(root) { p.admit(n) }
+    if !is_dir(joined_path(root, "src")) {
+        for n in list_dir(root) catch [] {
+            if n.ends_with(".av") { p.admit(n) }
+        }
+    }
     p.place_reached(std)
     in_force().kept_places_left()
     let before = in_force().worked().length

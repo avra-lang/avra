@@ -1,0 +1,16 @@
+# app.pl <dir> <features>: a user's app of that many feature files, some of them models with routes, and one spec
+use strict; my ($d, $n) = @ARGV; system 'mkdir', '-p', "$d/src/tests";
+sub put { open my $h, '>', "$d/$_[0]" or die "$d/$_[0]"; print $h $_[1]; close $h }
+put('avra.toml', qq([package]\nname        = "app"\nversion     = "0.0.1"\ndescription = "an app of $n features"\n\n[bin]\nname = "app"\npath = "src/main.av"\n\n[test]\nby = "avra3"\n));
+put('src/account.av', "/// Who asks.\nexport type Account = {\n    id: int = 0,\n    name: string,\n}\n\nexport impl Account {\n    /// How it is called.\n    fn called() -> string { if self.name.is_empty() { \"nobody\" } else { self.name } }\n}\n");
+my @models = grep { $_ % 3 != 0 } 1 .. $n;
+for my $i (1 .. $n) { my $m = $i % 3 != 0;
+  my $use = $m ? "use \@std.crud.{crud}\nuse \@std.json.{Json, field}\nuse \@std.sqlite.{Db, sql}\nuse \@std.sqlite.error.{SqlError}\n" : ''; my $mark = $m ? "\@crud\n" : '';
+  put("src/part$i.av", "$use" . "use account.{Account}\n\n/// One item of part $i.\n$mark" . "export type Item$i = {\n    id: int = 0,\n    title: string,\n    done: bool = false,\n}\n\n/// What is counted of it.\ntype Tally$i = {\n    seen: int,\n    kept: int,\n}\n\nfn tallied$i(n: int) -> Tally$i { Tally$i { seen: n, kept: n / 2 } }\n\nfn label$i(a: Account, word: string) -> string { \"\${word} of \${a.called()}\" }\n\n/// What part $i says to `a` of `n` of its items.\nexport fn shown$i(a: Account, n: int) -> string {\n    let t = tallied$i(n)\n    let one = Item$i { title: label$i(a, \"item$i\") }\n    \"\${one.title}: \${t.seen - t.kept}\"\n}\n") }
+my $uses = join '', map { my $i = $_; "use part$i.{" . ($i % 3 ? "Item$i, " : '') . "shown$i}\n" } 1 .. $n;
+put('src/main.av', "use \@std.crud.{crud}\nuse \@std.crud.routes.{Door}\nuse \@std.http.route.{group, Mounted}\nuse \@std.http.server.{server}\nuse \@std.net.{NetError}\nuse \@std.sqlite.{Db, sql}\nuse \@std.test.{must}\nuse account.{Account}\n$uses\n"
+  . "/// A setup failure, in the one error this program speaks.\nfn refused(why: string) -> NetError { NetError { verb: \"setup\", subject: why, errno: 1 } }\n\nfn opened() -> Result<string, NetError> {\n    let db = match Db.memory() {\n        .Ok(at) -> at,\n        .Err(e) -> { return .Err(refused(e.message)) },\n    }\n"
+  . join('', map { "    must(Item$_.create_table(db))\n" } @models) . "    server app {\n        port: 0\n" . join('', map { "        group \"/items$_\" { Item$_.routes(db) }\n" } @models)
+  . "    }\n    let s = match app.listening() {\n        .Ok(up) -> up,\n        .Err(e) -> { return .Err(refused(e.describe().message)) },\n    }\n    let open = s.listener.port > 0\n    s.stop()\n    let me = Account { name: \"ada\" }\n    let lines = [\n" . join('', map { "        shown$_(me, $_),\n" } 1 .. $n)
+  . "    ]\n    .Ok(\"\${open} \${lines.join(\", \")}\")\n}\n\nmatch opened() { .Ok(t) -> t, .Err(e) -> \"failed: \${e.describe().message}\" }\n");
+put('src/tests/part1_spec.av', "use account.{Account}\nuse part1.{shown1}\n\nspec \"part 1\" {\n    given \"an account with a name\" {\n        then \"it is called by it\" { shown1(Account { name: \"ada\" }, 4) == \"item1 of ada: 2\" }\n    }\n    given \"an account with none\" {\n        then \"it is nobody's\" { shown1(Account { name: \"\" }, 4) == \"item1 of nobody: 2\" }\n    }\n}\n");

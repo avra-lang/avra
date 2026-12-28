@@ -1,68 +1,18 @@
 //! WHAT A COLLECT GATHERS IN A PROGRAM'S CLOSURE, KNOWN BEFORE IT IS LOWERED: the marks a definition gathers by, and the
 //! definitions they lead to, so they are worked out before the one that gathers them asks of each;
 //! and the values it reads to be made.
-use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{question}
+use @std.engine.files.{EngineLocation}
 use avra.{AvraCollect_}
 use cuts.{AvraPackage as Cutting}
+use imports.{in_tests}
 use items.{AvraItemKind, AvraSourceFile, statements}
 use names.{avra_resolved}
 use package.{AvraDefiner, AvraPackage, AvraPart}
 use rounds.{AvraClosureSite}
 use features.collects.laws.{read_around}
 use features.collects.lowers.{CLOSURE}
-use file_faces.{AvraPackage as FacedPackage}
-use lowers.{AvraMarked}
-
-/// What a collect `in closure` gathers in, for the program of the package `package` it is linked in: the packages that one links,
-/// in order, and those of its own files beside its library that wear a mark. It says what is there and not whose entry reads it,
-/// so programs that link the same packages and mark nothing of their own gather as one.
-@Encoded
-export type AvraLinkedClosure = { package: string, packages: List<string>, marked: List<AvraSourceFile> }
 
 export impl AvraPackage {
-    /// What the program whose entry is this package's file at `entry` gathers in; its library alone where it names no entry.
-    @question
-    fn linked_closure(entry: string?) -> AvraLinkedClosure {
-        AvraLinkedClosure {
-            package: self.name,
-            packages: self.linked_packages(entry),
-            marked: self
-                .program_files(entry)
-                .drop(self.library().length)
-                .filter((f) -> !self.marks_worn(f).is_empty()),
-        }
-    }
-
-    /// What the definition `d` gathers in for the program at `path`; none where it gathers nothing.
-    fn gathered_for(path: string, d: AvraDefiner) -> AvraLinkedClosure? { self.gathering_for(path, AvraPackage { name: d.package }.gathers_linked(d)) }
-
-    /// What a definition of the program at `path` gathers in, where it `gathers`.
-    fn gathering_for(path: string, gathers: bool) -> AvraLinkedClosure? { if gathers { self.linked_closure(path) } else { null } }
-
-    /// The package whose program gathers in `closure`: this one where it names none.
-    fn gathering(closure: AvraLinkedClosure?) -> AvraPackage { AvraPackage { name: closure?.package ?? self.name } }
-
-    /// Every fn marked `@mark` in what a program of this package gathers in `closure`, each package's in the order its files are
-    /// listed: what a `collect … in closure` gathers for it; its library's own where that names none.
-    @question
-    fn linked_fns(mark: string, closure: AvraLinkedClosure?) -> List<AvraMarked> {
-        let all = closure ?? self.linked_closure(null)
-        [m for p in all.packages for m in self.linked_marked(p, mark, all.marked)]
-    }
-
-    /// Every fn the package `p` marks `@mark` for a program of this one, whose own files beside its library are `beside`.
-    fn linked_marked(p: string, mark: string, beside: List<AvraSourceFile>) -> List<AvraMarked> {
-        let owner = AvraPackage { name: p }
-        if p == self.name {
-            self.library_marked(mark).concat(self.marked_in(mark, beside))
-        } else if self.site(p) {
-            owner.marked_in(mark, owner.files_in(self.site_parts(p)))
-        } else {
-            owner.library_marked(mark)
-        }
-    }
-
     /// The mark each collect `in closure` the definition `d` of this package holds gathers by; "" where one names none.
     fn marks_linked(d: AvraDefiner) -> List<string> {
         let words = self.words(d.file)
@@ -71,16 +21,14 @@ export impl AvraPackage {
 
     /// The definition of each fn and each const the definitions at `sites` gather in the closure of the program `linking`
     /// names, of this package: what the walk goes to from them.
-    fn sites_gathered(
-        parts: List<AvraPart>,
-        sites: List<AvraClosureSite>,
-        linking: AvraLinkedClosure,
-    ) -> List<AvraClosureSite> {
+    fn sites_gathered(parts: List<AvraPart>, sites: List<AvraClosureSite>, linking: EngineLocation) -> List<
+        AvraClosureSite,
+    > {
         let marks = sites
             .flat_map((s) -> AvraPackage { name: s.definer.package }.marks_linked(s.definer))
             .filter(!it.is_empty())
             .distinct()
-        let members = marks.flat_map((m) -> self.linked_fns(m.substring(1, m.length), linking))
+        let members = marks.flat_map((m) -> self.linked_fns(m.substring(1, m.length), linking.path))
         self.sites_asked(
             parts,
             members.filter(it.gathered.read() && !it.gathered.faced()).map(it.symbol),
@@ -97,7 +45,7 @@ export impl AvraPackage {
     /// Each const marked `@mark` that a collect the file `file` declares gathers: of its own module where `here`, else of this
     /// package, its tests aside save that file. Each file that wears the mark is read, and no other.
     fn consts_wearing(mark: string, file: AvraSourceFile, here: bool) -> List<AvraDefiner> {
-        let own = self.with_companions(if here { [file] } else { self.test_gathered(file) })
+        let own = if here || in_tests(file.path()) { self.with_companions([file]) } else { [] }
         let bin = [AvraSourceFile.Written(b!) for b in [self.bin_path()] if b != null]
         let files = if here { own } else { (self.files_wearing_at(null, mark) ?? []).concat(self.with_companions(bin)).concat(own) }
         [AvraDefiner { package: self.name, file: p, item: n } for p in files.distinct() if self.file_faces(p).wears(mark) for n in self.item_names(p) if n.declared.kind == AvraItemKind.Const &&

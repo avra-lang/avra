@@ -8,7 +8,6 @@
 //! nearest's (`answered`); a type's members are every layer's, each once, for a record and its `impl`s stand in
 //! different files. O(layers) a read: lookup along a linearized precedence chain, as a C3 method resolution order reads
 //! one (Barrett et al., "A Monotonic Superclass Linearization for Dylan", OOPSLA 1996).
-use @std.engine.marks.{whole}
 use @std.syntax.{
     FN,
     NULLABLE,
@@ -90,7 +89,17 @@ use items.{
 use contracts.{AvraContract, contracted, contracts_of, spelled_member}
 use imports.{module_sources}
 use aliases.{AvraLayers as AliasLayers}
-use layer_index.{AvraFaceOutline, AvraFacesFrom, outlines_of, torn_heads}
+use layer_index.{
+    AvraFaceOutline,
+    AvraFacesFrom,
+    AvraHeadSources,
+    filled_in,
+    outlines_of,
+    torn_heads,
+    AvraLedTo,
+    wants_ordered,
+    words_from,
+}
 use features.generics.fillings.{AvraFillings, AvraTypedFile as FillingFile}
 use laws.{AvraFault, AvraOwed, AvraTypedFile as JudgedFile, avra_laws, avra_warnings}
 use features.consts.const_patterns.{const_patterns}
@@ -318,7 +327,7 @@ export fn declared_types_of(
                 filed(
                     members.get(name) ?? {},
                     f.members.map(
-                        (m) -> spelled_member(s.contracted(m, f, contracts), s.renamed) with { package: impl_package(f, s), filled: (f.fills?.args ?? []).map((a) -> a.respelled(s.renamed)), own: f.declared.kind == AvraItemKind.Impl && f.fills == null, marks: planning_marks(m.marks, s.reads_mark) },
+                        (m) -> spelled_member(contracted(m, s.filled(f), contracts), s.renamed) with { package: impl_package(f, s), filled: (f.fills?.args ?? []).map((a) -> a.respelled(s.renamed)), own: f.declared.kind == AvraItemKind.Impl && f.fills == null, marks: planning_marks(m.marks, s.reads_mark) },
                     ),
                 ),
             )
@@ -449,7 +458,7 @@ impl AvraTypeEntry {
 
 /// The declared types a file is typed and lowered under, nearest first, each read one head at a time: the first to
 /// name a thing answers for it, nothing merged or copied. `written` answers what layer `i` declares of a head as written,
-/// read through `entry` (places.av), and `laid_named` the heads layer `i` lays out under the name of a head a rule writes.
+/// read through `entry` (places.av), and `laid_named` the heads layer `i` lays out under a name.
 export type AvraLayers = {
     count: int,
     written: fn(int, SyntaxHead) -> AvraTypeEntry,
@@ -462,13 +471,7 @@ export type AvraLayers = {
     /// How layer `i` lays a head out, as written: read through `laid` (places.av).
     layout: fn(int, SyntaxHead) -> AvraLaidOut,
     filled: fn(int, SyntaxHead) -> List<SyntaxHead>,
-    laid_named: fn(int, SyntaxHead) -> List<SyntaxHead>,
-    /// The members of a name the impl of a trait gives a head — the head, then the trait — where that impl stands with the
-    /// trait, away from the head: what a bound or a `dyn` met by it calls, whatever the file names.
-    beside: fn(SyntaxHead, SyntaxHead, string) -> List<AvraTypeMember> = (_h, _of, _n) -> [],
-    /// The traits of the packages the file imports whose impls give a head a member of a name, seen by a file that names them:
-    /// asked by a refusal alone.
-    offered: fn(SyntaxHead, string) -> List<SyntaxHead> = (_h, _n) -> [],
+    laid_named: fn(int, string) -> List<SyntaxHead>,
     /// What is answered of a declared type one part at a time, so what reads a fact of it rests on that fact alone.
     reads: AvraLaidReads = AvraLaidReads {},
     /// What the layers walked so far declare of a head, nearest first, kept for this stack alone.
@@ -510,7 +513,7 @@ export fn layered(of: List<AvraDeclaredTypes>) -> AvraLayers {
         fills: (i, h, t) -> of[i].fills(h, t),
         layout: (i, h) -> of[i].layout(h),
         filled: (i, h) -> of[i].filled(h),
-        laid_named: (i, h) -> of[i].laid_named(h.name()),
+        laid_named: (i, n) -> of[i].laid_named(n),
     }
 }
 
@@ -546,9 +549,7 @@ impl AvraLayers {
             fills: (i, h, t) -> if i < n { (self.fills)(i, h, t) } else { (rest.fills)(i - n, h, t) },
             layout: (i, h) -> if i < n { (self.layout)(i, h) } else { (rest.layout)(i - n, h) },
             filled: (i, h) -> if i < n { (self.filled)(i, h) } else { (rest.filled)(i - n, h) },
-            laid_named: (i, h) -> if i < n { (self.laid_named)(i, h) } else { (rest.laid_named)(i - n, h) },
-            beside: (h, of, name) -> (self.beside)(h, of, name).concat((rest.beside)(h, of, name)),
-            offered: rest.offered,
+            laid_named: (i, name) -> if i < n { (self.laid_named)(i, name) } else { (rest.laid_named)(i - n, name) },
             reads: rest.reads,
         }
     }
@@ -602,10 +603,9 @@ impl AvraLayers {
     }
 
     /// What the solver knows of the types they declare, each name a file writes read as the head `head` gives it.
-    @whole("a refusal lists every field it could have named")
     fn facts(head: fn(string) -> SyntaxHead) -> SyntaxTypeFacts {
         SyntaxTypeFacts {
-            aliases: (n) -> solver_shape(self.answered(n, (e) -> e.alias) ?? widths().get(n)),
+            aliases: (n) -> solver_shape(self.answered(n, (e) -> e.alias) ?? width(n)),
             shapes: (n) -> solver_shape(self.answered(n, (e) -> e.shape)),
             given: (n) -> self.answered(n, (e) -> e.defaults) ?? [],
             placed: (n) -> head(n),
@@ -704,12 +704,6 @@ impl AvraLayers {
         own ?? self.spread_members(t, n, []).first()
     }
 
-    /// Whether the record `t` has a field named `n` that holds a fn: what a call of `.n(…)` can mean of a field.
-    fn field_called(t: SyntaxHead, n: string) -> bool {
-        let f? = self.field_of(t, n) else { return false }
-        f.held_type().args().last()?.head() == FN
-    }
-
     /// The members named `n` the nearest layer giving `t` any by that name gives it.
     fn nearest_named(t: SyntaxHead, n: string) -> List<AvraTypeMember> { self.named_in(t, n).find(!it.is_empty()) ?? [] }
 
@@ -802,7 +796,7 @@ impl AvraLayers {
     /// it in the module the rule names; any other head itself.
     fn homed(h: SyntaxHead) -> SyntaxHead {
         match h {
-            .Named(name, [written]) -> [k for i in 0..self.count for k in (self.laid_named)(i, h) if avra_home_of(k)?.written_as(written) ?? false]
+            .Named(name, [written]) -> [k for i in 0..self.count for k in (self.laid_named)(i, name) if avra_home_of(k)?.written_as(written) ?? false]
                 .first() ?? h,
             rest -> h,
         }
@@ -814,6 +808,9 @@ fn solver_shape(s: AvraScheme?) -> SyntaxShapeOf? {
     let shape? = s else { return null }
     SyntaxShapeOf { ty: shape.ty }
 }
+
+/// The width word `n` as the alias it is: the number type it carries.
+fn width(n: SyntaxHead) -> AvraScheme? { widths().get(n) }
 
 /// Each width word as the alias it is, read once a run.
 once fn widths() -> Map<SyntaxHead, AvraScheme> {
@@ -841,7 +838,7 @@ export fn filed(named: Map<string, List<AvraTypeMember>>, found: List<AvraTypeMe
 
 /// Where a package's files read names from: its files `files` below `root`, each read as `surface` reads it; the
 /// module of another package an import names, as `module` reads it; a package's declarations by name — this one's
-/// where the package is absent — as `declared` indexes them.
+/// where the package is absent — as `declared` indexes them; and whether a directory says anything of a type, as `answered` tells it.
 export type AvraReading = {
     /// The files read here that make a module of this package, by the words a `use` names it: never every file there is.
     own: fn(List<string>) -> List<AvraSourceFile>,
@@ -850,7 +847,7 @@ export type AvraReading = {
     surface: fn(AvraSourceFile) -> AvraSurface,
     module: fn(AvraImport) -> List<AvraSurface>,
     declared: fn(string?, string) -> List<AvraSurface>,
-
+    answered: fn(string, SyntaxHead) -> bool,
     /// What an import of a module, this package's or another's, takes, its private names too where it opens them: each
     /// name it names, each face alone.
     offered: fn(AvraImport, bool) -> List<AvraSurface>,
@@ -858,8 +855,12 @@ export type AvraReading = {
     opens: fn(AvraSourceFile, AvraImport) -> bool,
     /// What the directory `dir` of package `package` declares of the type `h`, as that package reads it: where it gathers.
     gathered: fn(string, string, SyntaxHead) -> AvraGatheredType? = (_package, _dir, _h) -> null,
-    /// What an index asks of a place, its outlines, where an answer is kept for each: worked out here where none is.
+    /// What an index asks of a place — its outlines, a head's words, the names a declaration leads to — where an answer
+    /// is kept for each: worked out here where none is.
     outlined: fn(AvraFacesFrom) -> List<AvraFaceOutline>? = (_p) -> null,
+    filled: fn(AvraFacesFrom, SyntaxHead) -> List<string>? = (_p, _h) -> null,
+    worded: fn(AvraHeadSources, SyntaxHead) -> List<string>? = (_at, _h) -> null,
+    led_to: fn(AvraWant) -> AvraLedTo? = (_w) -> null,
 }
 
 /// A collected enum as its declaring directory reads it: its layout and every member, its variants among them.
@@ -892,19 +893,27 @@ impl AvraReading {
 
     /// What each declaration standing at `p` says of itself to an index.
     fn outlines(p: AvraFacesFrom) -> List<AvraFaceOutline> { (self.outlined)(p) ?? outlines_of(self.faces(p)) }
+
+    /// The traits the declarations of `h` standing at `p` fill, each by its name.
+    fn fills(p: AvraFacesFrom, h: SyntaxHead) -> List<string> { (self.filled)(p, h) ?? filled_in(self.faces(p), h) }
+
+    /// The type names `h`, declared at `at`, is written in, and its own.
+    fn words(at: AvraHeadSources?, h: SyntaxHead) -> List<string> {
+        let places? = at else { return [h.name()] }
+        (self.worded)(places, h) ?? words_from(places, h, self)
+    }
 }
 
 /// A layer of declared types a file sees, by what makes it: what the file `file` imports, what the written file
-/// at `path` and its companions declare, the declarations of the directory `dir`, what the package a type is at home in
-/// declares of it, read as the file at `path` reads that package, what the traits the file `file` names are filled with where
-/// they stand, then what the prelude declares, and the verbs it gives the language's own types.
+/// at `path` and its companions declare, what its imports carry it to, the declarations of the directory `dir` and
+/// what they reach beyond it, then what the prelude declares, and the verbs it gives the language's own types.
 @Encoded
 export enum AvraLayerKey {
     Taken(file: AvraSourceFile)
     Own(path: string)
+    Carried(file: AvraSourceFile)
     Directory(dir: string)
-    Home(path: string)
-    Given(file: AvraSourceFile)
+    Beyond(dir: string)
     Prelude
     Verbs
 }
@@ -914,9 +923,36 @@ impl AvraLayerKey {
     fn named() -> bool {
         match self {
             .Own(_) or .Taken(_) or .Directory(_) -> true,
-            .Home(_) or .Given(_) or .Prelude or .Verbs -> false,
+            .Carried(_) or .Beyond(_) or .Prelude or .Verbs -> false,
         }
     }
+}
+
+/// The names the declarations of `w` lead to: a name imported from another package followed there, or each type a
+/// declaration's expansion, shape or members name, in its own package — each once, by name, so an edit that names no
+/// other moves nothing that follows them.
+export fn wanted_after(w: AvraWant, declared: fn(string?, string) -> List<AvraSurface>) -> List<
+    AvraWant,
+> {
+    wants_ordered(
+        [n for s in declared(w.package, w.name) for f in s.faces for n in named_after(s, f, w)]
+            .distinct(),
+    )
+}
+
+/// What the face `f` of the surface `s`, a declaration of `w`, leads to — each type it is written in, and an import
+/// of its own package's module wanted in `w`'s package as `w` spells it, so one package is never walked under two names.
+export fn named_after(s: AvraSurface, f: AvraFace, w: AvraWant) -> List<AvraWant> {
+    let next = followed(f, w.name)
+    if next != null {
+        return [
+            if next!.package == s.home?.package { next! with { package: w.package } } else { next! },
+        ]
+    }
+    types_written(f)
+        .flat_map(it.heads())
+        .filter(!owned_head(it))
+        .map((h) -> wanted_as(s, s.head(h.name()), w.package))
 }
 
 /// Whether the language owns the head `h`: its notation's, a type of its own, or a constructor no program can write, none
@@ -927,6 +963,14 @@ export fn owned_head(h: SyntaxHead) -> bool {
         .Named(name, home) -> home.is_empty() && (OWNED.contains(name) || MARKS.contains(name) || h.unwritable()),
         .Bound(_name, _binder) -> false,
     }
+}
+
+/// The head `h`, read in the surface `s` of a file of `package`, as a name wanted: in another package where it is placed
+/// in one, else in `package`.
+fn wanted_as(s: AvraSurface, h: SyntaxHead, package: string?) -> AvraWant {
+    let home = avra_home_of(h)
+    let elsewhere = home != null && home!.package != s.home?.package
+    AvraWant { package: if elsewhere { home!.package } else { package }, name: h.name() }
 }
 
 /// Whether the face `f` says anything of a type: one that lays out — a record of no fields among them — a trait or an impl
@@ -1557,7 +1601,10 @@ impl AvraScheme {
 export fn surface_contracted(s: AvraSurface, read: List<AvraSurface>) -> AvraSurface {
     let contracts = contracts_of([s].concat(read))
     s with { faces: s.faces.map(
-        (f) -> f with { members: f.members.map((m) -> s.contracted(m, f, contracts)).concat(defaults_of(f, contracts, s)), gathers: f.gathers?.contracted(contracts, s) },
+        (f) -> f with { members: f
+            .members
+            .map((m) -> contracted(m, s.filled(f), contracts))
+            .concat(defaults_of(f, contracts, s)), gathers: f.gathers?.contracted(contracts) },
     ) }
 }
 
@@ -1684,10 +1731,11 @@ type AvraNamedFace = { name: string, at: int }
 
 /// Each default the trait the impl `f` fills writes and `f` does not, as a member of the impl's receiver read in the
 /// surface `s`, marked as that trait's.
-fn defaults_of(f: AvraFace, contracts: Map<SyntaxHead, AvraContract>, s: AvraSurface) -> List<
+fn defaults_of(f: AvraFace, contracts: Map<string, AvraContract>, s: AvraSurface) -> List<
     AvraTypeMember,
 > {
     let fills? = f.fills else { return [] }
-    let k? = s.contract_in(f, contracts) else { return [] }
-    [spelled_member(contracted(m, fills, k), s.renamed) with { default_of: s.head(fills.trait_name), filled: fills.args.map((a) -> a.respelled(s.renamed)) } for _n, m in k.members if m.bodied && !f.members.any(it.name == m.name)]
+    let filled = s.filled(f)
+    let k? = contracts.get(filled!.trait_name) else { return [] }
+    [spelled_member(contracted(m, filled, contracts), s.renamed) with { default_of: s.head(fills.trait_name), filled: fills.args.map((a) -> a.respelled(s.renamed)) } for _n, m in k.members if m.bodied && !f.members.any(it.name == m.name)]
 }

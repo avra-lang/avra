@@ -2,9 +2,7 @@
 //! reader asks once whatever the layers are, and a head none declares, a type parameter's or the language's own, costs
 //! that one ask. A head's members, its impls and its layout are asked apart, of the layers standing here.
 use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{by_key, question, whole}
-use @std.engine.union_marks.{union_by_key}
-use @std.engine.unions.{EngineKeyedParts}
+use @std.engine.marks.{by_hand, by_key, question, whole}
 use @std.syntax.{SyntaxHead, SyntaxType}
 use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
 use file_faces.{AvraPackage as FileFacesPackage}
@@ -13,15 +11,17 @@ use layer_index.{
     AvraFacesFrom,
     AvraHeadRow,
     AvraHeadSources,
-    homed_together,
+    AvraLedTo,
+    AvraNameHeld,
+    beyond_names,
+    carried_names,
     layer_keys,
-    place_at_home,
-    place_in_rule,
-    row_standing,
+    led_to,
+    rows_held,
     taken_index,
 }
 use package.{AvraPackage, AvraPart, AvraTypesAt}
-use types.{AvraWant, AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry, directory_of}
+use types.{AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry, AvraWant, wanted_after}
 
 /// The layer `layer` of a file declares a head, `entry` what it says of it: at `places`, or, where the layer is held whole,
 /// in it.
@@ -73,9 +73,10 @@ impl AvraFileStack {
         self.package.layer_layout(at, h)
     }
 
-    /// The impls of the trait `of` layer `i` has for `h`.
+    /// The impls of the trait `of` layer `i` has for `h`: a layer held whole is asked itself, since one that says nothing
+    /// of `h` but an impl stands nowhere here.
     fn fills(i: int, h: SyntaxHead, of: SyntaxHead) -> List<SyntaxType> {
-        let at? = self.package.filling(self.keys[i], h, of) else { return [] }
+        let at? = self.impls_at(i, h) else { return [] }
         self.package.layer_fills(at, h, of)
     }
 
@@ -87,10 +88,6 @@ impl AvraFileStack {
     fn impls_at(i: int, h: SyntaxHead) -> AvraTypesAt? { if self.keys[i].held_whole() { AvraTypesAt.Layer(self.keys[i]) } else { self.place(i, h) } }
 }
 
-/// A trait where it stands, and the parts of its package a reader of it is told.
-@Encoded
-export type AvraTraitRead = { name: SyntaxHead, at: AvraFacesFrom, parts: List<AvraPart> }
-
 export impl AvraPackage {
     /// What the file `file` sees declared of types — its package's, its imports' and the prelude's — read one head at
     /// a time: each read a question of its own, so what is typed under them rests on exactly the heads it reads, and no
@@ -98,92 +95,47 @@ export impl AvraPackage {
     fn file_layers(file: AvraSourceFile) -> AvraLayers {
         let keys = layer_keys(file)
         let stack = AvraFileStack { package: self, file: file, keys: keys, known: Cell.new({}) }
-        self.keyed(keys) with { written: stack.entry, named: stack.named, membership: stack.membership, layout: stack.layout, fills: stack.fills, filled: stack.filled, offered: (h, n) -> self.traits_offering(file, h, n) }
+        self.keyed(keys) with { written: stack.entry, named: stack.named, membership: stack.membership, layout: stack.layout, fills: stack.fills, filled: stack.filled }
     }
 
-    /// The traits whose impls standing in the packages the file `file` imports give `h` a member `n`, away from its own.
-    fn traits_offering(file: AvraSourceFile, h: SyntaxHead, n: string) -> List<SyntaxHead> {
-        let parts = self.parts_at(file.path())
-        [t for p in self.packages_named(file) for at in [
-            AvraTypesAt.Places(
-                AvraHeadSources {
-                    faces: [AvraFacesFrom.Declared(AvraWant { package: p, name: h.name() })],
-                },
-                parts,
-            ),
-        ] for t in self.layer_filled(at, h) if !homed_together(h, t) &&
-            self.layer_named(at, h, n).any(it.seats_of == t || it.default_of == t)].distinct()
+    /// Where the declarations of `h` in the index layer `key` stand, and those of each trait of that layer they fill, which
+    /// type their members; none where it declares none. It rests on `h`'s name there, and on those traits', and on no other.
+    fn sources_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? {
+        let row? = self.row_in(key, h) else { return null }
+        if h == SELF_TYPE || !row.beside_traits { return row.at }
+        let filled = row
+            .at
+            .faces
+            .flat_map((p) -> self.fills_at(p, h, self.parts_telling(p, key.parts(self))))
+            .distinct()
+        row.at with { contracts: filled.flat_map((t) -> self.rows_named(key, t).flat_map(it.traits)).distinct() }
     }
 
-    /// Where the declarations of `h` in the index layer `key` stand, none where it declares none. It rests on `h`'s name there
-    /// and on no other.
-    fn sources_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? { self.row_in(key, h)?.at }
+    /// What the index layer `key` says of `h`, none where it declares none.
+    fn row_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadRow? { self.rows_named(key, h.name()).find(it.head == h) }
 
-    /// What the index layer `key` says of `h`, none where it declares none, and none where the layer is held whole.
-    fn row_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadRow? {
+    /// What the index layer `key` says of the heads named `name`; nothing where the layer is held whole.
+    fn rows_named(key: AvraLayerKey, name: string) -> List<AvraHeadRow> {
         match key {
-            .Taken(file) -> (self.index_file_at(file, h.name()) ?? []).find(it.head == h),
-            .Home(_) -> {
-                let at? = place_at_home(h) else { return null }
-                self.row_at(h, [at], key.parts(self))
-            },
-            .Given(file) -> self.row_at(h, (self.given_at(file, h) ?? []).map(it.at), key.parts(self)),
-            .Own(_) or .Directory(_) or .Prelude or .Verbs -> null,
+            .Taken(file) -> self.index_file_at(file, name) ?? [],
+            .Carried(file) -> self.rows_of_held(name, self.names_carried_at(file, name), key.parts(self)),
+            .Beyond(dir) -> self.rows_of_held(name, self.names_beyond_at(dir, name), key.parts(self)),
+            .Own(_) or .Directory(_) or .Prelude or .Verbs -> [],
         }
     }
 
-    /// The row of `h` where what declares it stands at `places`, read where the parts `parts` of this package are: each place's
-    /// outlines are one answer for every file that reads there.
-    fn row_at(h: SyntaxHead, places: List<AvraFacesFrom>, parts: List<AvraPart>) -> AvraHeadRow? {
-        row_standing(
-            h,
-            places,
-            (p) -> self.outlines_at_at(p, self.parts_telling(p, parts), h.name()) ?? [],
-        )
-    }
-
-    /// Where the layer `key` has the impls of the trait `of` for `h`: a layer held whole is asked itself, since one that says
-    /// nothing of `h` but an impl stands nowhere; an impl standing with its trait is found there, whether or not the file
-    /// names the trait, since a bound and a `dyn` seat name it for it.
-    fn filling(key: AvraLayerKey, h: SyntaxHead, of: SyntaxHead) -> AvraTypesAt? {
-        match key {
-            .Given(_) -> self.beside_trait(key, h, of),
-            .Taken(_) or .Home(_) or .Own(_) or .Directory(_) or .Prelude or .Verbs -> self.standing(key, h),
+    /// The rows of the name `name` in a layer of the parts `parts` that holds `held` of it: each place's outlines are one answer
+    /// for every file led there.
+    fn rows_of_held(name: string, held: AvraNameHeld?, parts: List<AvraPart>) -> List<AvraHeadRow> {
+        if held == null {
+            []
+        } else {
+            rows_held(
+                name,
+                held!,
+                (p) -> self.outlines_at_at(p, self.parts_telling(p, parts), name) ?? [],
+            )
         }
-    }
-
-    /// Where the impl of the trait `of` for `h` stands with the trait, away from `h`; none where both are at home in one package,
-    /// or no such impl stands there.
-    fn beside_trait(key: AvraLayerKey, h: SyntaxHead, of: SyntaxHead) -> AvraTypesAt? {
-        let at? = place_at_home(of) else { return null }
-        if homed_together(h, of) { return null }
-        let parts = key.parts(self)
-        let row? = self.row_at(h, [at], parts) else { return null }
-        AvraTypesAt.Places(row.at, parts)
-    }
-
-    /// The members `n` the impl of the trait `of` gives `h` where it stands with the trait, as the layers `keys` read it.
-    fn members_given(keys: List<AvraLayerKey>, h: SyntaxHead, of: SyntaxHead, n: string) -> List<
-        AvraTypeMember,
-    > {
-        let at? = keys.find_map((k) -> self.beside_trait(k, h, of)) else { return [] }
-        self.layer_named(at, h, n).map((m) -> failing_member(m, h, n, self.failure_of))
-    }
-
-    /// The heads the layer `key` lays out by the name of `h`, a head a rule writes standing in a package.
-    fn laid_as(key: AvraLayerKey, h: SyntaxHead) -> List<SyntaxHead> {
-        match key {
-            .Home(_) -> self.laid_in_rule(h, key.parts(self)),
-            .Taken(_) or .Given(_) or .Own(_) or .Directory(_) or .Prelude or .Verbs -> self.layer_laid_named(key, h.name()),
-        }
-    }
-
-    /// The heads laid out by the name of `h` in the package its rule writes it in.
-    fn laid_in_rule(h: SyntaxHead, parts: List<AvraPart>) -> List<SyntaxHead> {
-        let at? = place_in_rule(h) else { return [] }
-        (self.outlines_at_at(at, self.parts_telling(at, parts), h.name()) ?? [])
-            .filter(it.lays)
-            .map(it.head)
     }
 
     /// Where what the file `file` imports stands, by name: read from the names its imports take, so an edit inside a declaration
@@ -195,39 +147,38 @@ export impl AvraPackage {
             .by_name()
     }
 
-    /// The traits the file `file` names, by each head one is filled for where it stands, away from the head's own package.
+    /// Each name what the file `file` imports leads to: a declaration that names another they led to already moves none.
     @question
-    @union_by_key(AvraPackage.filled_away)
-    fn given(file: AvraSourceFile) -> EngineKeyedParts<SyntaxHead, AvraTraitRead> {
-        let parts = self.parts_at(file.path())
-        EngineKeyedParts {
-            parts: [AvraTraitRead { name: t, at: at!, parts: self.parts_telling(at!, parts) } for t in self.traits_seen(file) for at in [place_at_home(t)] if at != null],
-        }
+    @by_key
+    fn names_carried(file: AvraSourceFile) -> Map<string, AvraNameHeld> {
+        carried_names(
+            self.imports_placed(file),
+            (h) -> self.row_in(AvraLayerKey.Taken(file), h)?.at,
+            self.reading(self.parts_at(file.path())),
+        )
     }
 
-    /// Each trait the file `file` names: those its imports take, and those its directory declares.
+    /// What the declarations of `w`, wanted where the parts `parts` of this package are read, lead to.
     @question
-    fn traits_seen(file: AvraSourceFile) -> List<SyntaxHead> {
-        let taken = [h for b in self.imports_placed(file) for h in b.heads if self.row_in(AvraLayerKey.Taken(file), h)?.trait ?? false]
-        taken
-            .concat(
-                (self.standing_named_at(directory_of(file.path()), SELF_TYPE.name()) ?? []).map(
-                    it.says.head,
-                ),
-            )
-            .distinct()
+    fn wants_after(w: AvraWant, parts: List<AvraPart>) -> AvraLedTo {
+        led_to(
+            w,
+            wanted_after(w, (p, n) -> self.named_from(p, n, parts)),
+            self.outlines_at_whole(AvraFacesFrom.Declared(w), parts).values().flatten(),
+        )
     }
 
-    /// Each head away from the package of the trait `t` an impl of it standing there is for.
+    /// Each name the declarations of the directory `dir` lead to beyond it.
     @question
-    fn filled_away(t: AvraTraitRead) -> List<SyntaxHead> {
-        self
-            .outlines_at_whole(t.at, t.parts)
-            .values()
-            .flatten()
-            .map(it.head)
-            .filter(!homed_together(it, t.name))
-            .distinct()
+    @by_key
+    @by_hand("the names its files lead to start one walk, so no file has a part of the answer")
+    fn names_beyond(dir: string) -> Map<string, AvraNameHeld> {
+        let parts = self.parts_at(dir)
+        beyond_names(
+            dir,
+            self.among(parts, self.standing_in(dir)).flat_map(self.leads_in),
+            self.reading_places(parts),
+        )
     }
 
     /// The layers of the file `file` that declare `h`, nearest first, and what each says of it.

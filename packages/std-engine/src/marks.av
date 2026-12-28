@@ -167,6 +167,7 @@ impl Remembered {
                 declares(self.definition_name(), self.f.at, self.defining()),
                 declares(self.arguments_name(), self.f.at, self.arguing()),
                 declares(self.question_name(), self.f.at, self.questioning()),
+                declares(self.laid_name(), self.f.at, self.laying()),
             ]
                 .concat(if gathered == null { self.answered_whole() } else { self.gathering(gathered!) })
                 .concat(self.told_whole()),
@@ -203,13 +204,21 @@ impl Remembered {
 
     /// The written body called on what the question was asked, read from its arguments.
     fn called() -> Code {
-        let read = self.seats_of()
+        let read = self.read_seats()
         if self.f.owner == null { quote { ${self.body()}(..${read}) } } else { quote { ${read[0]}.${self.body()}(..${read.drop(1)}) } }
     }
 
     /// Each seat the question was asked, read from its arguments.
     fn read_seats() -> List<Code> {
         [argued(shape(s.kind)!.read_whole(name(VIEW), Code { node: int_node(at) }, 0)) for at, s in self.seats(quote { self })]
+    }
+
+    /// Code answering each seat the question was asked as text, read from its arguments.
+    fn seats_shown() -> List<Code> {
+        [seat_shown(
+            s.kind,
+            argued(shape(s.kind)!.read_whole(name(VIEW), Code { node: int_node(at) }, 0)),
+        ) for at, s in self.seats(quote { self })]
     }
 
     /// A lambda reading the answer from its view.
@@ -255,7 +264,6 @@ impl Remembered {
             [name(p.name) for p in self.f.params],
         )
         let held = name(HELD)
-        let asked_as = if self.keyed() { self.written_whole(quote { self }) } else { quote { let ${ARGUMENTS} = ${name(LIVE_KEY)} } }
         quote {
             fn ${named}(..${seats}) -> ${self.f.answer} {
                 let ${ASIDE} = ran_aside()
@@ -263,13 +271,16 @@ impl Remembered {
                 let ${FOUND_UNDER} = finding(${literal(self.query_name())})
                 defer found_out(${name(FOUND_UNDER)})
                 let ${LIVE_KEY} = ${self.live_key(handed)}
-                let ${KEPT} = ${self.live_name()}()
-                let ${HELD} = ${name(KEPT)}.live.get().get(${name(LIVE_KEY)})
+                let ${HELD} = ${self.live_name()}().get().get(${name(LIVE_KEY)})
                 if ${held} != null && live_found(${held}!.engine, ${held}!.key, ${held}!.answer) { return ${held}!.value }
-                ${asked_as}
-                let ${ANSWER} = answer_found(${self.question(name(ARGUMENTS))}, ${self.definition_name()}(), ${name(KEPT)}.made, ${self.answer_read()})
-                ${name(KEPT)}.live.put(${name(LIVE_KEY)}, ${name(ANSWER)})
-                ${name(ANSWER)}.value
+                let ${ASKED} = ${self.question(quote { ${self.arguments_name()}(..${handed}) })}
+                let ${ANSWER_HASH} = answered_defined(${name(ASKED)}, ${self.definition_name()}())
+                let ${KEY} = ${name(ASKED)}.key
+                let ${MADE} = ${self.made_name()}().get().filter((it) -> made_here(${name(ASKED)}, ${name(ANSWER_HASH)}, it.run))
+                if !${name(MADE)}.is_empty() { ${self.made_name()}().set([]) }
+                let ${ANSWER} = if !${name(MADE)}.is_empty() { ${name(MADE)}[0].value } else { answer_owned(${name(ASKED)}, ${name(ANSWER_HASH)}, ${self.answer_read()}) }
+                ${self.live_name()}().put(${name(LIVE_KEY)}, EngineLive { engine: engine_in_force(), key: ${name(KEY)}, answer: ${name(ANSWER_HASH)}, value: ${name(ANSWER)} })
+                ${name(ANSWER)}
             }
         }
     }
@@ -386,20 +397,13 @@ impl Remembered {
     /// can key a map, as a record of them; else the bytes they are written as. Beside it, the value the last run of the
     /// question returned, in a one-cell list, until its asker takes it.
     fn living() -> Decls {
-        let seats = self.typed_seats()
-        let fields = [quote { type _ = { ${"s${i}"}: ${s.ty} } } for i, s in seats]
-        let record = if seats.is_empty() { quote {} } else { quote { type ${self.asked_name()} = { ..${fields} } } }
-        let key = if self.keyed() { self.asked_name() } else { "Bytes" }
+        let live = if self.keyed() { self.live_table(self.base_name(), self.typed_seats(), self.f.answer) } else { self.live_fn(self.live_name(), "Bytes", self.f.answer) }
         quote {
-            ${record}
-            once fn ${self.live_name()}() -> EngineHeldLive<${key}, ${self.f.answer}> {
-                let live: Cell<Map<${key}, EngineLive<${self.f.answer}>>> = Cell.new({})
+            ${live}
+            once fn ${self.made_name()}() -> Cell<List<EngineReturned<${self.f.answer}>>> {
                 let made: Cell<List<EngineReturned<${self.f.answer}>>> = Cell.new([])
-                live_table_kept((_engine) -> {
-                    live.set({})
-                    made.set([])
-                })
-                EngineHeldLive { live: live, made: made }
+                live_table_kept((_q) -> made.set([]))
+                made
             }
         }
     }
@@ -423,18 +427,6 @@ impl Remembered {
         [TypedSeat { ty: owner } for owner in some(self.f.owner)].concat(
             [TypedSeat { ty: p.ty } for p in self.f.params],
         )
-    }
-
-    /// What it is asked bound as the octets it is written as.
-    fn written_whole(receiver: Code) -> Stmts {
-        let seats = self.seats(receiver)
-        let writes = [as_stmts(shape(s.kind)!.written(s.value, name(WRITER), 0).node) for s in seats]
-        quote {
-            let ${WRITER} = writer()
-            ${writes}
-            ${name(WRITER)}.record(${seats.length})
-            let ${ARGUMENTS} = ${name(WRITER)}.finished()
-        }
     }
 
     /// What it was asked, written: the bytes a question carries and its live table is keyed by.
@@ -464,21 +456,20 @@ impl Remembered {
     }
 
     /// An answer written in the question's own form: what its definition answers and what `set` pins.
-    fn answering() -> Decls { quote { fn ${self.answer_name()}(${ANSWER}: ${self.f.answer}) -> Bytes { ${self.answer_written(name(ANSWER))} } } }
-
-    /// `value`, what it answers, written: the octets are the block's value.
-    fn answer_written(value: Code) -> Stmts {
+    fn answering() -> Decls {
         let map = self.parted()
         if map != null {
             let item = name(ITEM)
             let writes = [quote { (${WRITER}, ${ITEM}) -> ${s.written(item, name(WRITER), 0)} } for s in [map!.key, map!.value]]
-            return quote { answer_in_parts(${value}, ..${writes}) }
+            return quote { fn ${self.answer_name()}(${ANSWER}: ${self.f.answer}) -> Bytes { answer_in_parts(${name(ANSWER)}, ..${writes}) } }
         }
         quote {
-            let ${WRITER} = writer()
-            ${as_stmts(shape(self.f.answers)!.written(value, name(WRITER), 0).node)}
-            ${name(WRITER)}.record(1)
-            ${name(WRITER)}.finished()
+            fn ${self.answer_name()}(${ANSWER}: ${self.f.answer}) -> Bytes {
+                let ${WRITER} = writer()
+                ${as_stmts(shape(self.f.answers)!.written(name(ANSWER), name(WRITER), 0).node)}
+                ${name(WRITER)}.record(1)
+                ${name(WRITER)}.finished()
+            }
         }
     }
 
@@ -497,21 +488,18 @@ impl Remembered {
 
     /// The definition `collect` gathers: the written body run on what the question was asked, its answer written.
     fn defining() -> Decls {
-        let read = [quote { R { ${"s${at}"}: ${shape(s.kind)!.read_whole(name(VIEW), Code { node: int_node(at) }, 0)}? } } for at, s in self.seats(quote { self })]
-        let reading = if self.folds() { quote { let ${SEATS} = (${ARGUMENTS}: Bytes) -> read_back(${name(ARGUMENTS)}, (${VIEW}) -> .Ok(${self.asked_name()} { ..${read} })) } } else { quote {} }
         quote {
             @question_definition
             fn ${self.definition_name()}() -> EngineDefinition {
-                ${reading}
                 EngineDefinition {
                     query: ${literal(self.query_name())},
-                    laid: ${self.laying()},
+                    laid: ${self.laid_name()}(),
                     body_print: image_code(),
                     input: ${self.input},
                     run: (_engine, ${ARGUMENTS}) -> { ${self.working()} },
                     unites: ${self.united()},
                     cycle: ${self.cycled_by()},
-                    shown: ${self.shown_by()},
+                    shown: (${ARGUMENTS}) -> [..${self.seats_shown()}].join(", "),
                     fixpoint: ${self.solved_least()},
                     together: ${self.together()},
                     hand_out: ${self.handing()},
@@ -522,38 +510,14 @@ impl Remembered {
         }
     }
 
-    /// Whether what it was asked is read back as one record.
-    fn folds() -> bool { self.whole() && self.gathered() == null && !self.seats(quote { self }).is_empty() }
-
-    /// What it was asked, read as that record and bound.
-    fn seats_bound() -> Stmts { if self.folds() { quote { let ${SEATS_READ} = ${SEATS}(${name(ARGUMENTS)}) } } else { quote {} } }
-
-    /// Each seat, of the record they were read as, else read alone.
-    fn seats_of() -> List<Code> { if self.folds() { [quote { ${name(SEATS_READ)}.${"s${at}"} } for at, _s in self.seats(quote { self })] } else { self.read_seats() } }
-
-    /// What says what it was asked, each seat as text: the engine's own where it is asked nothing.
-    fn shown_by() -> Code {
-        let seats = self.seats(quote { self })
-        if seats.is_empty() { return quote { unshown } }
-        let read = self.seats_of()
-        let said = [seat_shown(s.kind, read[at]) for at, s in seats]
-        quote {
-            (${ARGUMENTS}) -> {
-                ${self.seats_bound()}
-                [..${said}].join(", ")
-            }
-        }
-    }
-
     /// The written body run, and its answer written.
     fn working() -> Stmts {
         let g = self.gathered()
         if g != null { return self.uniting(g!) }
         quote {
-            ${self.seats_bound()}
             let ${MADE} = ${self.called()}
             ${self.made_kept()}
-            ${self.answer_written(name(MADE))}
+            ${self.answer_name()}(${name(MADE)})
         }
     }
 
@@ -562,15 +526,15 @@ impl Remembered {
         if !self.whole() { return quote {} }
         quote {
             let ${ASIDE} = ran_aside()
-            ${self.live_name()}().made.set([EngineReturned { run: run_here(), value: ${name(MADE)} }])
+            ${self.made_name()}().set([EngineReturned { run: run_here(), value: ${name(MADE)} }])
             ran_again(${name(ASIDE)})
         }
     }
 
     /// What the question answers on a cycle: its answer type's empty value where it is solved least, else nothing.
     fn cycled_by() -> Code {
-        let least? = least_value(self.f.answers) else { return quote { uncycled } }
-        if !self.least { return quote { uncycled } }
+        let least? = least_value(self.f.answers) else { return quote { (_engine, _arguments) -> null } }
+        if !self.least { return quote { (_engine, _arguments) -> null } }
         quote { (_engine, _arguments) -> ${self.answer_name()}(${least}) }
     }
 
@@ -579,7 +543,7 @@ impl Remembered {
 
     /// The question asked of the arguments `arguments` spells.
     fn question(arguments: Code) -> Code {
-        quote { EngineQuestion { query: ${literal(self.query_name())}, laid: ${self.laying()}, arguments: ${arguments} }.keyed() }
+        quote { EngineQuestion { query: ${literal(self.query_name())}, laid: ${self.laid_name()}(), arguments: ${arguments} }.keyed() }
     }
 
     /// What it asks with: what a method is called on, spelled `receiver`, then each parameter.
@@ -598,12 +562,12 @@ impl Remembered {
     /// What a question is known by: where it is written, the type it is a method of, and its name.
     fn query_name() -> string { "${self.f.at?.file ?? ""}:${self.owner_prefix(".")}${self.f.name}" }
 
-    /// How what it is asked is laid out, as one word: the hash of the code that says it, which holds no code
+    /// The fn answering how what it is asked is laid out, as one word: the hash of the code that says it, which holds no code
     /// that writes or reads a value, so an edit of the engine moves no word. WHAT IS WRITTEN HERE NAMES NO TYPE THEY REACH, so
     /// a field one of those grows moves the word and writes no fn again. How its ANSWER is laid out is no part of it: what a
     /// question answers is made by the units it ran of what it read, so where those stand its octets do. An input's is, since
     /// one is trusted by its stamp alone.
-    fn laying() -> Code { quote { laid_of(code_hash(${name(self.shaped_name())})) } }
+    fn laying() -> Decls { quote { fn ${self.laid_name()}() -> int { laid_of(code_hash(${name(self.shaped_name())})) } } }
 
     /// The fn that code is of.
     fn shaping() -> Decls { quote { fn ${self.shaped_name()}() -> string { ${form_said(self.told().map(it.kind))} } } }
@@ -622,6 +586,8 @@ impl Remembered {
 
     fn shaped_name() -> string { "${self.base_name()}_shaped" }
 
+    fn laid_name() -> string { "${self.base_name()}_laid" }
+
     fn definition_name() -> string { "${self.base_name()}_definition" }
 
     fn question_name() -> string { "${self.base_name()}_question" }
@@ -629,6 +595,8 @@ impl Remembered {
     fn arguments_name() -> string { "${self.base_name()}_arguments" }
 
     fn live_name() -> string { "${self.base_name()}_live" }
+
+    fn made_name() -> string { "${self.base_name()}_made" }
 
     fn asked_name() -> string { "${self.base_name()}_asked" }
 
@@ -739,31 +707,27 @@ const ARGUMENTS: string = "question_arguments"
 
 const VIEW: string = "question_view"
 
-/// What reads all it was asked, and that read.
-const SEATS: string = "question_seats"
-
-const SEATS_READ: string = "question_seats_read"
-
-/// What this process holds of it.
-const KEPT: string = "question_kept"
-
 /// The value a question answers, as the fns that write and pin it name it.
 const ANSWER: string = "question_answer"
 
 /// The name the asking fn binds what a timed build worked before it asked to.
 const FOUND_UNDER: string = "question_found_under"
 
-/// The names the asking fn binds: the live value it found, and what it was asked by.
+/// The names the asking fn binds: the live value it found, the question it asked, and the hash of the answer.
 const HELD: string = "question_held"
 
 const ASKED: string = "question_asked"
+
+const ANSWER_HASH: string = "question_answer_hash"
 
 const LIVE_KEY: string = "question_live_key"
 
 const ASIDE: string = "question_aside"
 
-/// The value a run returned.
+/// The value a run returned, and the key of the question asked.
 const MADE: string = "question_made"
+
+const KEY: string = "question_key"
 
 /// The key a part is asked by, and an item its writer is handed.
 const NAMED: string = "question_named"

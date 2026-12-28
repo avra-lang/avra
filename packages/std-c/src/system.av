@@ -1,20 +1,22 @@
 //! THE SYSTEM SHIPPED C IS FOR: the machine and its C library by one name, and the least version of that library, or of Apple's
-//! system, an object of it holds on. An object that ships is kept by whether this machine's system serves it, asked of its own clang,
-//! and by nothing else of that clang: another clang here answers the same, and an older system or another machine compiles its own.
+//! system, an object of it holds on. An object that ships is kept by whether this machine's system serves it and by nothing else: any clang
+//! here answers the same, and an older system or another machine compiles its own. Under GNU's C library its own header says which it is, so
+//! no clang is asked, and none need stand; elsewhere the machine's own clang is.
 //!
-//! COST: one run of clang over an empty file for each clang, kept until it, a header it read or what it reads of the environment
+//! COST: a header read, or one run of clang over an empty file for each clang, kept until it, a header it read or what it reads of the environment
 //! moves.
 use @std.engine.drafts.{draft_of}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EnginePlace, file_octets}
-use @std.engine.marks.{question}
+use @std.engine.marks.{input, question}
 use @std.engine.vouched.{EngineVouch}
 use @std.meta.{source}
 use @std.text.{parse_int}
-use clang.{Ask, Clang, clang_stamped, variable}
+use clang.{Ask, Clang, clang_path, clang_stamped, variable}
 use draft.{taken_text}
 use named.{named_by_rule}
+use refusal.{CRefusal}
 use way.{CWay}
 
 /// A system C is compiled for: its name, and its version as one number that grows with it.
@@ -25,7 +27,10 @@ export type CSystem = { name: string, version: int }
 /// it; false, and that system read as it is, where it is none objects ship for. False too of a clang written this moment, which no
 /// answer kept can rest on unread: how the object is kept turns on it, never what it is.
 export fn system_told(clang: string?) -> bool {
-    if !in_force().vouched_answer(EngineVouch.Unanswered, () -> clang_stamped(clang)) { return false }
+    if !in_force().vouched_answer(
+        EngineVouch.Unanswered,
+        () -> clang_stamped(clang) || clang == null && clang_path() == null && own_system() != null,
+    ) { return false }
     let system = in_force().told_answer(
         () -> host_system(clang),
         (s) -> {
@@ -42,9 +47,50 @@ fn serves(clang: string?, least: CSystem) -> bool {
     here.name == least.name && here.version >= least.version
 }
 
+/// What `run` answers of this machine's tools for C made as `way` says: for a way that ships, the system its code is for read in their
+/// place, where it is one that objects ship for, so what was made stands where another of them does, or none.
+export fn by_tools<T>(way: CWay, run: fn() -> T) -> T { if !way.ships() || !system_told(way.clang) { run() } else { in_force().told_answer(run, (_t) -> {}) } }
+
+/// The clang that makes what `way` asks, so read.
+export fn clang_for(way: CWay) -> Result<Clang, CRefusal> { by_tools(way, () -> Clang.found(way)) }
+
+/// The system this process runs on, where it is Linux under GNU's C library and that library's headers stand: what they say, and what
+/// machine this program is code for.
+@question
+export fn own_system() -> CSystem? {
+    let features? = file_octets(EnginePlace.Machine.at(FEATURES)) else { return null }
+    let machine? = MACHINES.find(it.elf == own_machine()) else { return null }
+    gnu_said(features.text_lossy(), machine.name)
+}
+
+/// Where GNU's C library says which version of it stands.
+const FEATURES: string = "/usr/include/features.h"
+
+/// The machine this process's own program is code for, as an ELF file's header numbers them; none where it is no such file.
+@input
+fn own_machine() -> int? {
+    let own? = avra_mmap_open("/proc/self/exe") else { return null }
+    defer avra_mmap_close(own)
+    if avra_mmap_len(own) < 20 { return null }
+    let said = avra_mmap_slice(own, 18, 20)
+    said.at(0) | (said.at(1) << 8)
+}
+
+extern fn avra_mmap_open(path: string) -> ptr?
+
+extern fn avra_mmap_len(mapping: ptr) -> int
+
+extern fn avra_mmap_slice(mapping: ptr, from: int, to: int) -> Bytes
+
+extern fn avra_mmap_close(mapping: ptr)
+
 /// The system the clang named `clang` compiles for, where objects ship for it; none where it does not say.
 @question
 fn host_system(clang: string?) -> CSystem? {
+    if clang == null {
+        let own = own_system()
+        if own != null { return own }
+    }
     let c = Clang.found(CWay { clang: clang }) catch _e -> {
         not_kept()
         return null
@@ -82,29 +128,33 @@ export fn system_said(defined: string) -> CSystem? {
     if !by.has("__LP64__") { return null }
     let machine? = MACHINES.find((m) -> by.has(m.macro)) else { return null }
     let number = (name: string) -> parse_int(by.get(name) ?? "")
-    if by.has("__linux__") {
-        let major? = number("__GLIBC__") else { return null }
-        let minor? = number("__GLIBC_MINOR__") else { return null }
-        return CSystem { name: "${machine.name}-linux-gnu", version: major * 1000 + minor }
-    }
+    if by.has("__linux__") { return gnu_said(defined, machine.name) }
     let version? = number("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__") else { return null }
     CSystem { name: "${machine.name}-apple-macos", version: version }
 }
 
-/// A machine objects ship for, and the macro clang defines on it alone.
-type CMachine = { macro: string, name: string }
+/// GNU's C library of the version `defined` says, for `machine`; none where it says none.
+fn gnu_said(defined: string, machine: string) -> CSystem? {
+    let by = macros(defined)
+    let major? = parse_int(by.get("__GLIBC__") ?? "") else { return null }
+    let minor? = parse_int(by.get("__GLIBC_MINOR__") ?? "") else { return null }
+    CSystem { name: "${machine}-linux-gnu", version: major * 1000 + minor }
+}
+
+/// A machine objects ship for, the macro clang defines on it alone, and its number in an ELF file's header.
+type CMachine = { macro: string, name: string, elf: int }
 
 /// The machines objects ship for.
 const MACHINES: List<CMachine> = [
-    CMachine { macro: "__AARCH64EL__", name: "aarch64" },
-    CMachine { macro: "__x86_64__", name: "x86_64" },
+    CMachine { macro: "__AARCH64EL__", name: "aarch64", elf: 183 },
+    CMachine { macro: "__x86_64__", name: "x86_64", elf: 62 },
 ]
 
-/// What each macro of `defined` stands for, up to its first space.
+/// What each macro of `defined` stands for, up to its first space or tab.
 fn macros(defined: string) -> Map<string, string> {
     mut by: Map<string, string> = {}
     for line in defined.split("\n") {
-        let words = line.split(" ")
+        let words = line.replace("\t", " ").split(" ").filter(!it.is_empty())
         if words.length > 2 { by.set(words[1], words[2]) }
     }
     by
