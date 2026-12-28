@@ -350,11 +350,11 @@ trunk_ahead() { # <commit> <avra3> <dir> <word>
   done
   emptied "$t"; echo "$s" > "$d/ahead.ended"; return "$s"
 }
-# How that stands in <dir>: `none` was begun, or it is `going`, or `up` or `failed` and its last words.
+# How that stands in <dir>: `none` was begun, or it is `going`, or `up`, with what each step took and how large it is, or `failed` and its last words.
 ahead_at() { # <dir>
   if [ ! -e "$1/ahead.lock" ]; then echo none
   elif ! perl -MFcntl=:flock -e 'open my $f, "<", shift or exit 1; exit !flock $f, LOCK_SH | LOCK_NB' "$1/ahead.lock"; then echo going
-  elif [ "$(cat "$1/ahead.ended" 2>/dev/null)" = 0 ]; then echo "up $(tail -n 1 "$1/ahead.said" 2>/dev/null)"
+  elif [ "$(cat "$1/ahead.ended" 2>/dev/null)" = 0 ]; then echo "up $(tail -n 2 "$1/ahead.said" 2>/dev/null | paste -sd ';' -)"
   else echo "failed $(tail -n 2 "$1/ahead.said" 2>/dev/null | tr '\n' ' ')"; fi
 }
 # Whoever goes on from what stands in <dir> waits for that, AHEAD_S at the most, and hears how it stands where any was begun.

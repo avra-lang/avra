@@ -212,37 +212,6 @@ changed() {
   mv .warm-next .warm-list && recorded "$1" && mv "$r/made.next" "$r/made" || return 1
   rm -f .warm-tx .warm-list.prev .warm-meta.prev
 }
-# The avra3 every line here is given: the trunk's built last, else the saved one.
-given() { if [ -x "$TRUNKS/current/avra3" ]; then echo "$(readlink -f "$TRUNKS/current")/avra3"; else echo "$FIRST/build/avra3"; fi; }
-# Whether that is the saved one, days old, which may be too old to read a source of today: it builds no compiler of the trunk.
-by_saved() { [ "$(given)" = "$FIRST/build/avra3" ]; }
-# That one as `<commit> <seconds>` or `saved <seconds>`, by how long ago it was made, and `pooled` where the store root it
-# opens holds what the pool does; nothing where none stands.
-given_told() {
-  g=$(given); [ -x "$g" ] || return 0; b=${g%/avra3}; b=${b##*/}; [ "$g" != "$FIRST/build/avra3" ] || b=saved
-  echo "$b $(perl -e 'print time - (stat shift)[9]' "$g")$([ ! -f "${g%/avra3}/pooled" ] || echo " pooled")"
-}
-# The trunk's compiler last asked of this runner, where the pool holds it and it does not stand here yet, waited for up to
-# AWAITED_S with the place of <lane> held; how many seconds that took is left in `waited`, and none is where nothing is
-# awaited: one that has to be built takes minutes, and a line goes on without it, but never by the saved one while the pool holds
-# that of a head before it.
-AWAITED_S=${WARM_AWAITED_S:-120}
-trunk_awaited() { # <lane>
-  local c began f ll rr lt any=; waited=
-  c=$(cat "$TRUNKS/asked" 2>/dev/null); [ -n "$c" ] && case $(trunk_head "$c") in Building|Put) ;; *) false ;; esac || return 0
-  pool_has "$c" || { by_saved && [ -n "$(pool_newest "$c")" ] && any=1; } || return 0
-  began=$(date +%s); waited=0
-  while [ "$(given)" != "$(readlink -f "$TRUNKS")/$c/avra3" ] && { [ -z "$any" ] || by_saved; } && [ "$(trunk_head "$c")" != "Failed $TRUNKS/$c.failed" ] && [ "$waited" -lt "$AWAITED_S" ]; do
-    for f in "$W/claims/$1"/*; do [ ! -f "$f" ] || { read -r ll rr lt _ < "$f"; echo "$ll $rr $lt $(date +%s)" > "$f"; }; done
-    sleep 0.2; waited=$(($(date +%s) - began))
-  done
-}
-# What a line is told of its compiler before it begins, on stderr: how long it waited for the trunk's, and that it is given
-# the saved one, which is days old, where no compiler of the trunk stands, or none.
-given_said() {
-  [ -z "$waited" ] || echo "remote: waited $waited s for the trunk's compiler"
-  [ ! -s "$TRUNKS/asked" ] || case "$(given_told)" in saved*) echo "remote: GIVEN THE SAVED COMPILER, $(($(given_told | cut -d' ' -f2) / 86400)) days old: the trunk's $(cut -c1-10 "$TRUNKS/asked") does not stand here ($(trunk_head "$(cat "$TRUNKS/asked")" | cut -d' ' -f1))" ;; '') echo "remote: NO COMPILER STANDS HERE: neither the trunk's $(cut -c1-10 "$TRUNKS/asked") nor a saved one" ;; esac
-}
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
 equipped() {
@@ -588,17 +557,6 @@ own_stale() {
     part == "whole" { if (++n <= kept) stays[k] = 1; else print $1; next } { of[$1] = k; at[$1] = part + 0 }
     END { for (p in of) if (!(of[p] in stays) && at[p] < old) print p }' "$1"
 }
-# How many seconds after it was put a runner still begins to lay answers handed on, and how many after which they go: what began in time
-# has ended long before, since whoever asks for a laying stops it after minutes.
-ANSWERS_LAID_S=6600; ANSWERS_GONE_S=7200
-# Of the pool's names in <file>, each with its octets, the answers handed on that no runner lays any more let go of, each said: only what
-# bears the whole name answers_up gives, so no compiler and no root is ever one.
-answers_let_go() { # <file>
-  local n octets at; grep -E '^own-[0-9a-f]{16}[.][0-9]+-[0-9]+-answers ' "$1" | while read -r n octets; do
-    at=${n#*.}; [ $(($(date +%s) - ${at%%-*})) -gt "$ANSWERS_GONE_S" ] || continue
-    if pool_off "$n"; then echo "let go of $n, $octets octets"; else echo "$n, $octets octets, is past its time and was not let go of here"; fi
-  done
-}
 # That, and the compilers that go, by one list of the pool.
 pool_swept() {
   local w old; pool_there || return 0; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/swept.XXXXXX")
@@ -610,29 +568,6 @@ own_got() { # <name> <sha256> <file>
 }
 # What a trunk's root as the pool holds it is made of: its stamp and its root, then every file of it, by name.
 pooled_names() { echo "$1 $2"; (cd "$3/engine3/$2" && find segments blobs -type f | LC_ALL=C sort); } # <stamp> <root> <dir>
-# What the line's store <store> holds beyond the trunk's root it was begun from, all of it worked out by that line, put for every
-# runner of it, and told as the name it went up by, its root and its MB. A segment still written is left out after ANSWERS_S. It is
-# let go of once no runner lays it any more (answers_let_go). A compiler that keeps answers in another form than the trunk's has a root of
-# its own, which no trunk was laid as: that goes up whole, over nothing.
-answers_up() { # <key> <store>
-  local o root w mb n stamp of over; o=$(own_dir x "${2:-shared}")
-  pool_there || { echo "answers-up $1: this runner's boot holds no pool" >&2; return 1; }
-  root=$(root_of "$STORE/wisp2-build/$1/avra3"); [ -n "$root" ] || { echo "answers-up $1: its compiler names no store root" >&2; return 1; }
-  [ -s "$o/over" ] && read -r stamp of over < "$o/over"
-  mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
-  if [ "${of:-}" = "$root" ]; then cp "$o/names" "$w/names"; else stamp=whole over=-; echo "whole $root" > "$w/names"; fi
-  STORE=$o/store SETTLED_S=$ANSWERS_S settled "$root" "$w" && (cd "$w/engine3/$root" && pooled_names - "$root" "$w" | tail -n +2 | LC_ALL=C comm -12 - <(tail -n +2 "$w/names") | tr '\n' '\0' | perl -0ne 'chomp; unlink') &&
-    { echo "$stamp $root $over"; sha256sum "$STORE/wisp2-build/$1/avra3" | cut -d' ' -f1; } > "$w/over" && mb=$(du -sm "$w/engine3" | cut -f1) &&
-    [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "answers-up $1: what $root was given could not be linked, or has no room" >&2; return 1; }
-  n=own-$1.$(date +%s)-$$-answers
-  ( set -o pipefail; tar cf - -C "$w" over names engine3 | zstd -T0 -3 -q | penc > "$w/pack" ) && pool_up "$w/pack" "$n" || { emptied "$w"; echo "answers-up $1: $mb MB did not go up" >&2; return 1; }
-  emptied "$w"; echo "{\"name\":\"$n\",\"root\":\"$root\",\"mb\":$mb}"
-}
-# What answers_up put as <name> let go of, once no runner is to lay it: `gone`. No other name of the pool's is ever let go of so.
-answers_off() { # <name>
-  [[ $1 =~ ^own-[0-9a-f]{16}[.][0-9]+-[0-9]+-answers$ ]] || { echo "answers-off: $1 names no answers handed on" >&2; return 1; }
-  pool_there && pool_off "$1" && echo gone
-}
 # All of the root <root> that the list <names> of <commit>'s trunk says linked into the line's store <dir>: from the store that stands, or
 # from another this machine still holds; where none has it whole, from what the pool holds of that trunk, unpacked for this alone. The
 # machine's own store and its trunk stay as they are.
@@ -645,27 +580,11 @@ linked_from_any() { # <dir> <root> <names> <commit>
   emptied "$t"; return $s
 }
 . "${SELF%/*}/packs.sh" || { echo "there.sh: its part packs.sh cannot be read, so it answers nothing" >&2; exit 1; }
+. "${SELF%/*}/given.sh" || { echo "there.sh: its part given.sh cannot be read, so it answers nothing" >&2; exit 1; }
+. "${SELF%/*}/handed.sh" || { echo "there.sh: its part handed.sh cannot be read, so it answers nothing" >&2; exit 1; }
 # What the pool holds of <commit>'s trunk unpacked in <dir>, and nothing of it laid here.
 trunk_aside() { # <commit> <dir>
   local told; told=$(packs_told "$1"); [ -n "$told" ] && [ "$(free_mb)" -ge $(($(lacked_mb "$told") * 5 / 4 + FLOOR)) ] && trunk_unpacked "$told" "$2"
-}
-# What the pool holds as <name>, <mb> MB of the root <root>, laid in the line's store <store> here: `laid`. All of the trunk's root it
-# stands over, if any, is linked there first, before the rest is fetched, whichever trunk stands here now. It fails, and lays none of it,
-# where either does not come whole: an answer may name what lies in both.
-answers_down() { # <name> <root> <mb> <store>
-  local o w over by key at=${1#*.}; o=$(own_dir x "${4:-shared}"); [ -n "$o" ] || { echo "answers-down $1: ${4:-shared} is no line's store" >&2; return 1; }
-  [ $(($(date +%s) - ${at%%-*})) -le "$ANSWERS_LAID_S" ] || { echo "answers-down $1: it was put too long ago, so it may be let go of as it is laid" >&2; return 1; }
-  [ "$(free_mb)" -ge $(($3 + FLOOR)) ] || { echo "answers-down $1: $(free_mb) MB free, too few to lay $3 MB" >&2; return 1; }
-  mkdir -p "$TEMP" "$o/store"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
-  # its first two files say what it stands over, and no more of it is read for them
-  { pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" --occurrence=1 over names; } 2>/dev/null
-  [ -s "$w/over" ] && [ -s "$w/names" ] || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
-  { read -r _ _ over; read -r by || :; } < "$w/over"; key=${1#own-}; key=${key%%.*}; own_down "$key" > /dev/null
-  [ -z "$by" ] || [ ! -x "$STORE/wisp2-build/$key/avra3" ] || [ "$by" = "$(sha256sum "$STORE/wisp2-build/$key/avra3" | cut -d' ' -f1)" ] || { emptied "$w"; echo "answers-down $1: another compiler of $key worked it out than the one that stands here, which would find little of it" >&2; return 1; }
-  [ "$over" = - ] || { mkdir "$w/$over" && mv "$w/names" "$w/$over/pooled.names" && linked_from_any "$o" "$2" "$w/$over/pooled.names" "$over"; } || { emptied "$w"; echo "answers-down $1: the root of the trunk's $over it stands over lies whole neither here nor in the pool: $(tail -n 1 "$o/said" 2>/dev/null)" >&2; return 1; }
-  ( set -o pipefail; pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" ) || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
-  STORE=$o/store root_met "$w" "$2" "$$" || { emptied "$w"; echo "answers-down $1: it could not be laid" >&2; return 1; }
-  emptied "$w"; echo laid
 }
 # <key>'s compiler laid from the pool into this runner's store, where it is not: `laid`, and which it is and what built it. It fails
 # where the pool has none that comes whole.
@@ -1289,6 +1208,8 @@ case $1 in
   own-up) own_up "$2" "$3" "${4:-}" ;;
   own-is) own_is "$2" "$3" ;;
   answers-up) answers_up "$2" "${3:-}" ;;
+  pack-up) pack_up "$2" ;;
+  pack-down) pack_down "$2" "$3" "$4" ;;
   answers-off) answers_off "$2" ;;
   answers-down) answers_down "$2" "$3" "$4" "${5:-}" ;;
   pool-swept) pool_swept ;;
@@ -1395,7 +1316,7 @@ B
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
-    trunk_awaited "$4"; cmp -s "$(given)" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
+    trunk_awaited "$4" "$(cut -d' ' -f4 "$W/live/$2")"; cmp -s "$(given)" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
     given_said > "$r/err"; [ "$3" = share ] || jobs_ended all
     free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; jobs_ended; own_lacking "$2"; done & looks=$!
     OWN_TMP=$TEMP/$2; mkdir -p "$OWN_TMP/$SHARED_TMP"; chmod 1777 "$OWN_TMP"; mkdir -p -m 700 "/tmp/$SHARED_TMP"
