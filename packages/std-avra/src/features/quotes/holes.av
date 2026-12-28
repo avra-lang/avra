@@ -3,10 +3,11 @@
 //!
 //! COST: one walk of a quote's own nodes a hole.
 use @std.engine.encoding.{Encoded}
-use @std.syntax.{SyntaxHead, SyntaxLowering, SyntaxTree, SyntaxType}
+use @std.syntax.{SyntaxHead, SyntaxLowering, SyntaxMeant, SyntaxTree, SyntaxType}
 use features.quotes.voices.{seatless, unfilled}
 use items.{AvraVoice}
 use spelling.{avra_shown}
+use types.{AvraFileRead}
 
 /// A converter a quote's hole is filled through: the seat it stands in, as the mark spells it; the type of value it
 /// takes; the fn that makes the hole's node of it.
@@ -19,14 +20,20 @@ const RUN_SEAT: string = "HoleSeat.Run"
 /// The seat a hole stands in where a whole statement holds it alone.
 const STATEMENT_SEAT: string = "HoleSeat.Statement"
 
-/// The quotes of the tree `tree`, as `lowering` reads it, whose holes `fills` fill.
-export type AvraQuotes = { tree: SyntaxTree, lowering: SyntaxLowering, fills: List<AvraHoleFill> }
+/// The quotes of `meant`, as `lowering` reads it, whose holes `fills` fill. A quote's text is cut from `source`, so what a hole
+/// stands beside is what is written there: `\${x} |> f` is no whole argument, though the call it means takes one.
+export type AvraQuotes = { meant: SyntaxMeant, source: SyntaxTree, lowering: SyntaxLowering, fills: List<AvraHoleFill> }
+
+/// The quotes the file `read` holds.
+export fn quotes_of(read: AvraFileRead, lowering: SyntaxLowering, fills: List<AvraHoleFill>) -> AvraQuotes {
+    AvraQuotes { meant: read.meant, source: read.source, lowering: lowering, fills: fills }
+}
 
 export impl AvraQuotes {
     /// The holes of the quote `e`, in the order written: each that stands in no other hole of it — a hole around the
     /// quote itself, which a quote nested in a hole has, is outside it.
     fn holes_in(e: int) -> List<int> {
-        let tree = self.tree
+        let tree = self.meant.tree
         let from = e - tree.size(e) + 1
         let outer = tree.enclosing(self.lowering.unquoted)
         [n for n in from..e if tree.flagged(n, self.lowering.unquoted) && (outer[n] < from || outer[n] > e)]
@@ -45,18 +52,34 @@ export impl AvraQuotes {
         unfilled(
             seat,
             avra_shown(t),
-            [avra_shown(f.takes) for f in self.fills if seats.contains(f.seat)],
+            [avra_shown(f.takes) for f in self.fills if seats.contains(f.seat)].distinct(),
         )
     }
 
     /// The node the quote's text is cut at for the hole `h`: the hole, or the spread over it, whose `..` its run takes.
     fn cut_at(h: int) -> int {
-        let top = self.covering_top(h)
-        if self.spread_over(top) { top + 1 } else { h }
+        AvraHoles { tree: self.meant.tree, lowering: self.lowering, seats: [] }.cut_at(h)
     }
 }
 
 impl AvraQuotes {
+    /// The seats the hole `h` stands in where it is written, a spread hole's its run's.
+    fn seats_read(h: int) -> List<string> {
+        AvraHoles { tree: self.source, lowering: self.lowering, seats: self.fills.map(it.seat) }
+            .seats_read(self.meant.origins[h])
+    }
+}
+
+/// The holes of one tree, and the seats among `seats` each stands in.
+type AvraHoles = { tree: SyntaxTree, lowering: SyntaxLowering, seats: List<string> }
+
+impl AvraHoles {
+    /// The hole `h`, or the spread over it.
+    fn cut_at(h: int) -> int {
+        let top = self.covering_top(h)
+        if self.spread_over(top) { top + 1 } else { h }
+    }
+
     /// The seats the hole `h` stands in, a spread hole's its run's.
     fn seats_read(h: int) -> List<string> { if self.spread(h) { self.spread_seats(h) } else { self.seats_of(h) } }
 
@@ -68,11 +91,10 @@ impl AvraQuotes {
     /// The seats the run `h` stands in: a written run's statement seat where it stands whole — never an expression's — then
     /// the one its spread plays (members, where a wrapper's are spliced), then a run.
     fn spread_seats(h: int) -> List<string> {
-        let seats = self.fills.map(it.seat)
         if self.written_run(h) {
             return [RUN_SEAT].concat(self.seats_of(h).filter((s) -> s == STATEMENT_SEAT))
         }
-        let played = self.played_at(self.cut_at(h), seats)
+        let played = self.played_at(self.cut_at(h))
         [s! for s in [played] if s != null].concat([RUN_SEAT])
     }
 
@@ -89,23 +111,22 @@ impl AvraQuotes {
     /// rule lists them — a hole that is a whole statement is an expression too — else those the nearest rule around it
     /// plays.
     fn seats_of(h: int) -> List<string> {
-        let seats = self.fills.map(it.seat)
         let top = self.covering_top(h)
-        let whole = [s for i in 0..top - h + 1 for s in self.plays_at(top - i, seats)]
+        let whole = [s for i in 0..top - h + 1 for s in self.plays_at(top - i)]
         if !whole.is_empty() { return whole }
-        let seated = self.lowering.plays.having((p) -> p.any((r) -> seats.contains(r)))
+        let seated = self.lowering.plays.having((p) -> p.any((r) -> self.seats.contains(r)))
         let around = self.tree.enclosing(seated)[h]
-        if around < 0 { [] } else { self.plays_at(around, seats) }
+        if around < 0 { [] } else { self.plays_at(around) }
     }
 
-    /// The seat among `seats` the rule of node `n` plays first; none where it plays none, or `n` is a token.
-    fn played_at(n: int, seats: List<string>) -> string? { self.plays_at(n, seats).first() }
+    /// The seat the rule of node `n` plays first; none where it plays none, or `n` is a token.
+    fn played_at(n: int) -> string? { self.plays_at(n).first() }
 
-    /// The seats among `seats` the rule of node `n` plays, in the order it lists them — a pattern is a name it binds,
+    /// The seats the rule of node `n` plays, in the order it lists them — a pattern is a name it binds,
     /// then the code it stands for; none for a token.
-    fn plays_at(n: int, seats: List<string>) -> List<string> {
+    fn plays_at(n: int) -> List<string> {
         let r? = self.tree.rule_of(n) else { return [] }
-        self.lowering.plays.at(r).filter((p) -> seats.contains(p))
+        self.lowering.plays.at(r).filter((p) -> self.seats.contains(p))
     }
 
     /// The outermost node around `n` spanning nothing else — `n` itself where none does. The nodes between are each the
