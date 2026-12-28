@@ -1,0 +1,284 @@
+//! `==` AS IT RUNS: a value held in registers is compared part by part where it stands, and one in a box by its type's own
+//! comparer — the prelude's `alike` over that type, an instance as any other is, so what compares two rests on no field of
+//! theirs — which knows each part before it runs: words first, a text by its row, a box inside by its own type's comparer. The runtime reads two boxes by their marks alone only
+//! where the type is not known, or holds a `state`.
+use @std.engine.marks.{whole}
+use @std.ir.{Ins, Layout, Operation, Reg, UnOp}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType, head_named}
+use features.equality.lowers.{sameness}
+use features.equality.voices.{unalike_said, uncompared}
+use homes.{PRELUDE}
+use instance_homes.{home_layer}
+use items.{AvraHome, voiced_at}
+use names.{unanswerable}
+use nullables.{AvraLowering as NullablesLowering}
+use layouts.{AvraLaying, LIST, RESULT_HEAD, avra_layout, avra_payloads}
+use lowers.{AvraInstanced, AvraLowering, AvraNameCalled, texts, unscalar}
+
+/// The prelude's fn the instances of which compare two boxed values, each of one type.
+const ALIKE: SyntaxHead = head_named("alike")
+
+/// The row that reads two boxes alike by the marks of their cells.
+const SHAPE_ROW: string = "avra_shape_same"
+
+/// A value inside a box: its type, its layout, and the cell it begins at.
+type AvraBoxPart = { type: SyntaxType, layout: Layout, at: int }
+
+/// What a comparer reads of two values of its type: every element of a list, the parts of a record or of what a nullable's
+/// own box holds, or the parts of the variant both hold.
+enum AvraBoxRead {
+    Each(element: AvraBoxPart)
+    Parts(parts: List<AvraBoxPart>)
+    Variants(variants: List<List<AvraBoxPart>>)
+}
+
+/// `parts`, the ones a machine word compares first: they cost least, and most values differ there.
+fn words_first(parts: List<AvraBoxPart>) -> List<AvraBoxPart> {
+    parts.filter(it.layout.scalar()).concat(parts.filter(!it.layout.scalar()))
+}
+
+export impl AvraLaying {
+    /// The type whose comparer reads a value of `t` laid out `l`: `t` seen through its names, and through a nullable that
+    /// rides what it holds — one in a box of its own is read as itself.
+    fn compared_type(t: SyntaxType, l: Layout) -> SyntaxType {
+        let shape = self.seen(t)
+        if shape.nullable() && !(l is .Boxed(.Slot)) { self.seen(shape.args()[0]) } else { shape }
+    }
+
+    /// What the comparer of `t` reads; none where a part of it has no layout here or is a `state` field.
+    @whole("a comparer reads every part of its type, so any part that moves is another comparer")
+    fn box_read(t: SyntaxType) -> AvraBoxRead? {
+        let head? = t.head() else { return null }
+        let args = t.args()
+        when {
+            head == LIST -> AvraBoxRead.Each(self.box_parts(args, 0)?.first()?),
+            head == NULLABLE -> AvraBoxRead.Parts(self.box_parts(args, 0)?),
+            head == RESULT_HEAD -> self.variants_read(args.map([it])),
+            _ -> {
+                let laid? = self.laid(head) else { return null }
+                match laid {
+                    .Enum(_, variants, _) -> self.variants_read([avra_payloads(v).map(it.filled(args)) for v in variants]),
+                    .Record(_, _, _, _, _) -> {
+                        let fields? = self.fields_of(head) else { return null }
+                        if fields.any(it.stated()) { return null }
+                        let types = fields.map(it.type_in(t))
+                        if types.any(it == null) { return null }
+                        AvraBoxRead.Parts(self.box_parts(types.map(it!), 0)?)
+                    },
+                }
+            },
+        }
+    }
+
+    /// The variants of an enum carrying `payloads`, each laid after the tag.
+    fn variants_read(payloads: List<List<SyntaxType>>) -> AvraBoxRead? {
+        let read = [self.box_parts(ts, 1) for ts in payloads]
+        if read.any(it == null) { null } else { AvraBoxRead.Variants(read.map(it!)) }
+    }
+
+    /// Values of the types `types` as a box holds them from the cell `from` on, words first; none where one has no layout
+    /// here. One of no value is read by nothing.
+    fn box_parts(types: List<SyntaxType>, from: int) -> List<AvraBoxPart>? {
+        mut at = from
+        mut parts: List<AvraBoxPart> = []
+        for held in types {
+            let l? = avra_layout(held, self) else { return null }
+            if !(l is .Void) { parts.push(AvraBoxPart { type: held, layout: l, at: at }) }
+            at = at + l.cells()
+        }
+        words_first(parts)
+    }
+}
+
+export impl AvraLowering {
+    /// `a op b` over two values of `t` in one layout: a machine comparison over scalars, the runtime's over texts — which
+    /// also joins two texts by `+`. Where `a` is a nullable, `b` may be what one holds, as a pattern's literal is.
+    fn compared(e: int, op: Operation, a: Reg, b: Reg, t: SyntaxType) -> Reg? {
+        let held = self.held_layout(a)
+        if held.scalar() { return self.minted(Layout.Truth, (r) -> Ins.Bin(r, op, a, b)) }
+        if texts(held) && op == Operation.Add { return self.minted(held, (r) -> Ins.CallRt(r, "avra_str_concat", [a, b])) }
+        if !(op == Operation.Eq || op == Operation.Ne) { return self.refuse(e, unscalar(op.symbol(), held.spelled())) }
+        let other? = self.holding(e, b, held) else { return null }
+        let same? = self.same_value(e, a, other, t) else { return null }
+        if op == Operation.Eq { same } else { self.negated(same) }
+    }
+
+    /// Whether `a` and `b`, two values of `t` laid out alike, are one value: the machine's compare over scalars and
+    /// addresses, a nullable's presence and then what it holds, a record in registers part by part, a box by its row or by
+    /// its type's comparer — each part asked only where the ones before agree.
+    fn same_value(e: int, a: Reg, b: Reg, t: SyntaxType) -> Reg? {
+        let l = self.held_layout(a)
+        match l {
+            .Word or .Truth or .Real or .Bare -> self.same_words(a, b),
+            .Maybe(_) -> {
+                let here = self.part(a, 0)
+                let alike = self.same_words(here, self.part(b, 0))
+                let shape = self.laying.seen(t)
+                let held = if shape.nullable() { shape.args()[0] } else { t }
+                self.both(
+                    alike,
+                    (c) -> c.chosen(
+                        Layout.Truth,
+                        here,
+                        (d) -> d.same_value(e, d.part(a, 1), d.part(b, 1), held),
+                        (d) -> d.truth(true),
+                    ),
+                )
+            },
+            .Fields(_) -> self.parts_same(e, a, b, t, 0),
+            .Boxed(box) -> match sameness(box) {
+                .Row(row) or .Unfiled(row, _) -> self.row_same(row, a, b),
+                .Typed -> self.typed_same(e, a, b, t) ?? self.row_same(SHAPE_ROW, a, b),
+                .Never(what) -> self.refuse(e, unalike_said(what, null)),
+            },
+            .Tagged(counted) -> if counted == 0 { self.parts_same(e, a, b, t, 0) } else { self.typed_same(e, a, b, t) ?? self.tagged_same(a, b, counted) },
+            .Void -> self.refuse(e, uncompared(l.spelled())),
+        }
+    }
+
+    /// Whether the words `a` and `b` are one.
+    fn same_words(a: Reg, b: Reg) -> Reg { self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, a, b)) }
+
+    /// Whether `held` is false.
+    fn negated(held: Reg) -> Reg { self.minted(Layout.Truth, (r) -> Ins.Un(r, UnOp.Not, held)) }
+
+    /// Whether `held` holds and what `next` answers does, asked only where `held` does.
+    fn both(held: Reg, next: fn(AvraLowering) -> Reg?) -> Reg { self.chosen(Layout.Truth, held, next, (c) -> c.truth(false)) }
+
+    /// Whether the boxes `a` and `b` read alike by the runtime row `row`.
+    fn row_same(row: string, a: Reg, b: Reg) -> Reg {
+        let found = self.minted(Layout.Word, (r) -> Ins.CallRt(r, row, [a, b]))
+        let none = self.word(0)
+        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, found, none))
+    }
+
+    /// Whether the parts of `a` and `b`, held in registers, from `i` on are each one value.
+    fn parts_same(e: int, a: Reg, b: Reg, t: SyntaxType, i: int) -> Reg? {
+        if i >= self.held_layout(a).parts().length { return self.truth(true) }
+        let alike? = self.same_value(e, self.part(a, i), self.part(b, i), t) else { return null }
+        self.both(alike, (c) -> c.parts_same(e, a, b, t, i + 1))
+    }
+
+    /// Whether `a` and `b`, two value enums whose payloads no type names here, are one value: the payload read by its shape
+    /// where `counted` says the variant carries a box, else as a word.
+    fn tagged_same(a: Reg, b: Reg, counted: int) -> Reg {
+        let tag = self.part(a, 0)
+        self.both(
+            self.same_words(tag, self.part(b, 0)),
+            (c) -> c.chosen(
+                Layout.Truth,
+                c.carries_box(tag, counted),
+                (d) -> d.row_same(SHAPE_ROW, d.boxed_payload(a), d.boxed_payload(b)),
+                (d) -> d.same_words(d.part(a, 1), d.part(b, 1)),
+            ),
+        )
+    }
+
+    /// Whether `a` and `b`, two values of `t`, are one by the comparer of `t`: read here where this is its body, handed to it
+    /// elsewhere; none where the runtime alone reads a part of `t`, or no prelude stands here.
+    fn typed_same(e: int, a: Reg, b: Reg, t: SyntaxType) -> Reg? {
+        let l = self.held_layout(a)
+        let held = self.laying.compared_type(t, l)
+        // a slot of its own is read by the nullable that has one: any other type names what the slot holds
+        if l is .Boxed(.Slot) && !held.nullable() { return null }
+        let name = self.placed(ALIKE)
+        let symbol = name with { args: [held] }
+        if self.instancing?.symbol == symbol && [a, b] == self.seats_two() {
+            let read? = self.laying.box_read(held) else { return null }
+            return self.comparer(e, read, a, b)
+        }
+        // a file read on its own stands over no prelude, and a program may be built over one that says no `alike`
+        if self.here == null ||
+            home_layer(AvraHome { package: PRELUDE, dir: "" }).signature(ALIKE) == null { return null }
+        self.on_call.instances.push(
+            AvraInstanced { name: name, symbol: symbol, filling: [held], names: ["'T"] },
+        )
+        self.asked.push(
+            AvraNameCalled {
+                symbol: symbol,
+                unanswered: voiced_at(self.spanned(e), unanswerable("==")),
+            },
+        )
+        self.minted(Layout.Truth, (r) -> Ins.Call(r, symbol.spelled(), [a, b]))
+    }
+
+    /// The two seats this body was handed, where it takes two.
+    fn seats_two() -> List<Reg> { [Reg { index: 0 }, Reg { index: 1 }] }
+
+    /// The body of a type's comparer over its two seats `a` and `b`: two boxes are one value where they are one box, or
+    /// both are there and `read` finds every part alike.
+    fn comparer(e: int, read: AvraBoxRead, a: Reg, b: Reg) -> Reg? {
+        if !self.held_layout(a).pointer() { return self.read_same(e, read, a, b) }
+        self.chosen(
+            Layout.Truth,
+            self.same_words(a, b),
+            (c) -> c.truth(true),
+            (c) -> c.both(
+                c.present(a, true),
+                (d) -> d.both(d.present(b, true), (f) -> f.read_same(e, read, a, b)),
+            ),
+        )
+    }
+
+    /// Whether what `read` reads of `a` and `b`, both there, is alike.
+    fn read_same(e: int, read: AvraBoxRead, a: Reg, b: Reg) -> Reg? {
+        match read {
+            .Each(element) -> self.both(
+                self.same_words(self.length_of(a), self.length_of(b)),
+                (c) -> c.elements_same(e, element, a, b),
+            ),
+            .Parts(parts) -> self.cells_same(e, parts, a, b),
+            .Variants(variants) -> {
+                let tag? = self.tag_of(e, a) else { return null }
+                let other? = self.tag_of(e, b) else { return null }
+                let carrying = [i for i, v in variants if !v.is_empty()]
+                self.both(
+                    self.same_words(tag, other),
+                    (c) -> if carrying.is_empty() {
+                        c.truth(true)
+                    } else {
+                        c.switched(
+                            tag,
+                            carrying,
+                            Layout.Truth,
+                            (d, i) -> if i < carrying.length { d.cells_same(e, variants[carrying[i]], a, b) } else { d.truth(true) },
+                        )
+                    },
+                )
+            },
+        }
+    }
+
+    /// Whether the lists `a` and `b`, of one length, hold alike elements: the walk ends at the first two that differ.
+    fn elements_same(e: int, element: AvraBoxPart, a: Reg, b: Reg) -> Reg? {
+        let to = self.elements_in(a, element.layout)
+        let from = self.word(0)
+        let differs = self.first_index(
+            from,
+            to,
+            (c, i) -> {
+                let x? = c.element_walked(e, a, i, element.layout) else { return c.truth(true) }
+                let y? = c.element_walked(e, b, i, element.layout) else { return c.truth(true) }
+                let alike? = c.same_value(e, x, y, element.type) else { return c.truth(true) }
+                c.negated(alike)
+            },
+        )
+        let none = self.word(-1)
+        self.same_words(differs, none)
+    }
+
+    /// Whether each of `parts` is alike in `a` and `b`, each read only where the ones before agree.
+    fn cells_same(e: int, parts: List<AvraBoxPart>, a: Reg, b: Reg) -> Reg? {
+        let part? = parts.first() else { return self.truth(true) }
+        let x? = self.part_held(e, part, a) else { return null }
+        let y? = self.part_held(e, part, b) else { return null }
+        let alike? = self.same_value(e, x, y, part.type) else { return null }
+        self.both(alike, (c) -> c.cells_same(e, parts.drop(1), a, b))
+    }
+
+    /// The part `part` of `v`: its cells in a box, a value enum's one payload beside its tag.
+    fn part_held(e: int, part: AvraBoxPart, v: Reg) -> Reg? {
+        if self.held_layout(v).pointer() { return self.gathered(e, v, part.at, part.layout) }
+        self.minted(part.layout, (r) -> Ins.Extract(r, v, 1))
+    }
+}

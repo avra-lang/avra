@@ -58,15 +58,19 @@ impl Engine {
     }
 
     /// Whether so many questions were worked out in this process that a list of others is worth its cores: counted, never timed.
-    fn worth_cores() -> bool { !self.works_alone.get() && self.done.get().length >= WORTH_CORES }
+    fn worth_cores() -> bool {
+        let was = ran_aside()
+        defer ran_again(was)
+        !self.works_alone.get() && self.done.get().length >= WORTH_CORES
+    }
 
-    /// Whether a list is to be shared out now: worth its cores, and enough of them idle as it is asked. ASKED AT EACH LIST, so a
+    /// Whether a list is to be shared out now: `cores_spare` finds more than this process for it. ASKED AT EACH LIST, so a
     /// build begun alone keeps to itself once others came, and one begun beside others shares once they ended. Its answers are
     /// the same either way.
     fn shares_now() -> bool {
         let was = ran_aside()
         defer ran_again(was)
-        self.worth_cores() && enough_idle(self.idle(), cores_here()) && cores_at_once() > 1
+        self.cores_spare() > 1
     }
 
     /// `shares_now` for one that goes from question to question: the machine is looked at once in `LOOK_EACH` worked out, and
@@ -81,10 +85,14 @@ impl Engine {
     /// How many processes may take from a list that one works out alone where it is not shared: this one, and as many more as
     /// stand idle. A list that is handed out whatever the machine does is not bound by it: what runs beside the build for a
     /// moment would hold one long wave to fewer cores till its end.
+    /// THE ONE LOOK AT THE MACHINE: who hands a list out by what this answers looks no second time, for another answer a moment
+    /// later would leave the list to the asking process.
     fn cores_spare() -> int {
         let was = ran_aside()
         defer ran_again(was)
-        if self.shares_now() { [cores_at_once(), self.idle() + 1].min()! } else { 1 }
+        if !self.worth_cores() { return 1 }
+        let idle = self.idle()
+        if enough_idle(idle, cores_here()) { [cores_at_once(), idle + 1].min()! } else { 1 }
     }
 
     /// How many cores stand idle at this moment.
@@ -93,20 +101,20 @@ impl Engine {
         asked()
     }
 
-    /// Which of `items` are to be handed out, each asked for by `asked`. Where they are shared, one in doubt is settled by its
-    /// reads alone and nothing is worked out for it: what still stands is no core's to settle again, and what waits for more
-    /// is left to the core that takes it.
+    /// Which of `items` are to be handed out, each asked for by `asked`: whoever asks chose the cores. Where so many are worth
+    /// cores, one in doubt is settled by its reads alone and nothing is worked out for it: what still stands is no core's to settle
+    /// again, and what waits for more is left to the core that takes it.
     fn unsettled<T>(items: List<T>, asked: fn(T) -> EngineAsk) -> List<T> {
         let was = ran_aside()
         defer ran_again(was)
-        let shared = self.shares_now()
+        let worth = self.worth_cores()
         items.filter(
             (i) -> {
                 // what is asked for is code of who calls, so it is noted
                 ran_again(was)
                 let q = asked(i)
                 let _ = ran_aside()
-                if shared { self.waits_for(q.key) != null } else { !self.stands(q) }
+                if worth { self.waits_for(q.key) != null } else { !self.stands(q) }
             },
         )
     }

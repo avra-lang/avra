@@ -79,12 +79,8 @@ use features.dyn.lowers.{AvraLowering as DynLowering, placed_entered}
 use features.bounds.lowers.{AvraLowering as BoundsLowering}
 use features.bytes.lowers.{AvraLowering as BytesLowering}
 use features.annotations.answering.{MARKED_BY, MARK_MARKED_BY, MARK_WORN_BY, WORN_BY}
-use features.equality.lowers.{
-    AvraLaying as EqualityLaying,
-    AvraLowering as EqualityLowering,
-    sameness,
-}
-use features.equality.voices.{unalike_said}
+use features.equality.lowers.{AvraLaying as EqualityLaying, AvraLowering as EqualityLowering}
+use features.equality.compared.{AvraLowering as ComparedLowering}
 use features.keys.lowers.{AvraLowering as KeysLowering}
 use features.refs.lowers.{AvraLowering as RefsLowering}
 use features.loops.lowers.{AvraLowering as LoopsLowering}
@@ -1763,7 +1759,6 @@ impl AvraLowering {
 
     /// `gathered` from the cell `at` names.
     fn gathered_past(e: int, me: Reg, at: AvraCells, l: Layout) -> Reg? {
-        if l is .Void { return self.nothing() }
         if l.one_cell() { return self.slot_at(e, me, self.cell_past(at), l) }
         mut next = at
         mut read: List<Reg> = []
@@ -1775,22 +1770,15 @@ impl AvraLowering {
         self.minted(l, (r) -> Ins.Pack(r, read))
     }
 
-    /// The element `i` of the list `xs` of `l`, bounds-checked: one cell read whole, else its `cells()` from `i` times
-    /// that stride — `wide` said at `e` where `l` is read from no cell.
-    fn element_at(e: int, xs: Reg, i: Reg, l: Layout, wide: AvraVoice) -> Reg? {
+    /// The element `i` of the list `xs` of `l`, bounds-checked.
+    fn element_at(e: int, xs: Reg, i: Reg, l: Layout) -> Reg? {
         self.index_bounded(e, xs, i, l)
-        self.element_within(e, xs, i, l, wide)
-    }
-
-    /// `element_at` where the caller has made sure an element stands there.
-    fn element_within(e: int, xs: Reg, i: Reg, l: Layout, wide: AvraVoice) -> Reg? {
-        if l.one_cell() { return self.cell_read(e, xs, i, l, "avra_slot_get", wide) }
         self.element_walked(e, xs, i, l)
     }
 
-    /// The element of `l` a walk of the list `xs` reads at the count `here`, which no test asks about: the walk counts below
-    /// the length it read, and no list changes under whoever reads it — a write to one held elsewhere copies it first, and the
-    /// memory pass holds one its loop writes. One cell, or its cells at the stride.
+    /// The element of `l` at `here` of the list `xs`, which no test asks about, since the caller made sure it stands there: a
+    /// walk counts below the length it read, and no list changes under whoever reads it — a write to one held elsewhere copies
+    /// it first, and the memory pass holds one its loop writes. One cell, or its cells at the stride.
     fn element_walked(e: int, xs: Reg, here: Reg, l: Layout) -> Reg? {
         if l.one_cell() { return self.slot_at(e, xs, here, l) }
         self.gathered_past(e, xs, AvraCells { base: self.strided(here, l) }, l)
@@ -1818,23 +1806,21 @@ impl AvraLowering {
     /// Slot `at` of the box `me`, read as `l`: see `slot_at`.
     fn slot(e: int, me: Reg, at: int, l: Layout) -> Reg? { self.slot_at(e, me, self.word(at), l) }
 
-    /// The one-slot value of layout `l` at the slot `i` of the box `me`, one its type proves is there: read with no test.
-    fn slot_at(e: int, me: Reg, i: Reg, l: Layout) -> Reg? { self.cell_read(e, me, i, l, "avra_slot_get", unslotted()) }
-
-    /// The one-slot value of layout `l` at `i` of the box `me`, read by the row `read` — a nullable as its presence beside
-    /// what it holds; `wide` said at `e` where `l` is more than one slot.
-    fn cell_read(e: int, me: Reg, i: Reg, l: Layout, read: string, wide: AvraVoice) -> Reg? {
+    /// The one-slot value of layout `l` at the slot `i` of the box `me`, one its type proves is there, read with no test — a
+    /// nullable as its presence beside what it holds, nothing as itself, whatever its empty cell keeps.
+    fn slot_at(e: int, me: Reg, i: Reg, l: Layout) -> Reg? {
         match l {
-            .Word or .Truth or .Real or .Bare or .Boxed(_) -> self.row_called(read, [me, i], l),
+            .Word or .Truth or .Real or .Bare or .Boxed(_) -> self.row_called("avra_slot_get", [me, i], l),
             .Maybe(inner) -> {
                 let present = self.minted(
                     Layout.Truth,
                     (r) -> Ins.CallRt(r, "avra_slot_present", [me, i]),
                 )
-                let held = self.minted(inner, (r) -> Ins.CallRt(r, read, [me, i]))
+                let held = self.minted(inner, (r) -> Ins.CallRt(r, "avra_slot_get", [me, i]))
                 self.minted(l, (r) -> Ins.Pack(r, [present, held]))
             },
-            .Void or .Fields(_) or .Tagged(_) -> self.refuse(e, wide),
+            .Void -> self.nothing(),
+            .Fields(_) or .Tagged(_) -> self.refuse(e, unslotted()),
         }
     }
 
@@ -1859,7 +1845,7 @@ impl AvraLowering {
             Layout.Boxed(BoxKind.List),
             AWAITED,
         ) else { return null }
-        if l is .Void { self.nothing() } else { self.read_back(e, cell, l) }
+        self.read_back(e, cell, l)
     }
 
     /// A value of layout `l` read back from the box `me` from its first slot, as `boxed_record` lays it there: a value
@@ -2752,8 +2738,8 @@ const FRAME_SLOT: int = 1
 fn caught_from(carries: bool) -> int { if carries { FRAME_SLOT + 1 } else { FRAME_SLOT } }
 
 impl AvraLowering {
-    /// `body` lowered inside a frame of its own, `looped` where a jump stops at it, its turn binding `binds`, each
-    /// kept to its end, `landing` where an unwind does, what it deferred run after it — as the fn's answer where the frame is
+    /// `body` lowered inside a frame of its own, `looped` where a jump stops at it, its turn binding `binds`,
+    /// `landing` where an unwind does, what it deferred run after it — as the fn's answer where the frame is
     /// the block `answers`, whose value `body` made the type `holds`, or left its own.
     fn framed(
         looped: bool,
@@ -2764,7 +2750,6 @@ impl AvraLowering {
         binds: List<int> = [],
     ) -> Reg? {
         self.frames.push(AvraFrame { looped: looped, binds: binds, landing: landing })
-        self.names_kept(binds)
         let v = body()
         let at = self.frames.get().length - 1
         let failure = if answers == null || v == null { AvraFailure.Never } else { self.failure_of(answers!, v!, holds ?? self.type_of(answers!)) }
@@ -3130,84 +3115,6 @@ impl AvraLowering {
     /// The variants of the language's own type `head`, each the fn the prelude marks one, in the order it declares them.
     fn variants_marked(head: SyntaxHead) -> List<AvraTypeMember> { self.declared.variants_marked(head) }
 
-    /// `a op b` over two values of one layout: a machine comparison over scalars, the runtime's over texts — which
-    /// also joins two texts by `+`. Where `a` is a nullable, `b` may be what one holds, as a pattern's literal is.
-    fn compared(e: int, op: Operation, a: Reg, b: Reg) -> Reg? {
-        let held = self.held_layout(a)
-        if held.scalar() { return self.minted(Layout.Truth, (r) -> Ins.Bin(r, op, a, b)) }
-        let text = texts(held)
-        if text && op == Operation.Add { return self.minted(held, (r) -> Ins.CallRt(r, "avra_str_concat", [a, b])) }
-        if !(op == Operation.Eq || op == Operation.Ne) { return self.refuse(e, unscalar(op.symbol(), held.spelled())) }
-        let other? = self.holding(e, b, held) else { return null }
-        let same? = self.same_value(e, a, other) else { return null }
-        if op == Operation.Eq { same } else { self.minted(Layout.Truth, (r) -> Ins.Un(r, UnOp.Not, same)) }
-    }
-
-    /// Whether `a` and `b`, laid out alike, are one value: the machine's compare over scalars and addresses, a box's row, a
-    /// nullable's presence and then what it holds, a record held in registers part by part — each part asked only where
-    /// the ones before agree.
-    fn same_value(e: int, a: Reg, b: Reg) -> Reg? {
-        let l = self.held_layout(a)
-        if l.scalar() { return self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, a, b)) }
-        match l {
-            .Maybe(_) -> {
-                let here = self.part(a, 0)
-                let there = self.part(b, 0)
-                let alike = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there))
-                self.chosen(
-                    Layout.Truth,
-                    alike,
-                    (c) -> c.chosen(
-                        Layout.Truth,
-                        here,
-                        (d) -> d.same_value(e, d.part(a, 1), d.part(b, 1)),
-                        (d) -> d.truth(true),
-                    ),
-                    (c) -> c.truth(false),
-                )
-            },
-            .Fields(_) -> self.parts_same(e, a, b, 0),
-            .Boxed(box) -> match sameness(box) {
-                .Row(row) or .Unfiled(row, _) -> self.row_same(row, a, b),
-                .Never(what) -> self.refuse(e, unalike_said(what, null)),
-            },
-            .Tagged(counted) -> {
-                let here = self.part(a, 0)
-                let there = self.part(b, 0)
-                let alike = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there))
-                self.chosen(
-                    Layout.Truth,
-                    alike,
-                    (c) -> c.payload_same(a, b, here, counted),
-                    (c) -> c.truth(false),
-                )
-            },
-            .Bare -> self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, a, b)),
-            .Void or .Word or .Truth or .Real -> self.refuse(e, uncompared(l.spelled())),
-        }
-    }
-
-    /// Whether the boxes `a` and `b` read alike by the runtime row `row`.
-    fn row_same(row: string, a: Reg, b: Reg) -> Reg {
-        let found = self.minted(Layout.Word, (r) -> Ins.CallRt(r, row, [a, b]))
-        let none = self.word(0)
-        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, found, none))
-    }
-
-    /// Whether the payload words of `a` and `b`, two value enums of the variant tagged `tag`, are one value: by their
-    /// shape where `counted` says that variant carries a box, else as words.
-    fn payload_same(a: Reg, b: Reg, tag: Reg, counted: int) -> Reg {
-        let here = self.part(a, 1)
-        let there = self.part(b, 1)
-        if counted == 0 { return self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there)) }
-        self.chosen(
-            Layout.Truth,
-            self.carries_box(tag, counted),
-            (c) -> c.row_same("avra_shape_same", c.boxed_payload(a), c.boxed_payload(b)),
-            (c) -> c.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there)),
-        )
-    }
-
     /// Each member `name` the language gives its own type `head`, every layer's, nearest first — where the program
     /// declares a type of that name, those every enum whose variants carry nothing has, and none for any other.
     fn owned(head: SyntaxHead, name: string) -> List<AvraTypeMember> {
@@ -3446,11 +3353,7 @@ impl AvraLowering {
     }
 
     /// A loop counting from `from` up to `to`, `body` run each turn in a scope of its own, handed the count.
-    fn looped(from: Reg, to: Reg, body: fn(AvraLowering, Reg)) { self.counted(from, to, (cx, here, _at) -> body(cx, here)) }
-
-    /// A loop counting from `from` up to `to`, `body` run each turn in a scope of its own, handed the count and the cell
-    /// that keeps the next one — `to` stored there ends the loop after the turn.
-    fn counted(from: Reg, to: Reg, body: fn(AvraLowering, Reg, Reg)) {
+    fn looped(from: Reg, to: Reg, body: fn(AvraLowering, Reg)) {
         let at = self.minted(Layout.Word, (r) -> Ins.Alloca(r))
         self.ins.push(Ins.Store(at, from))
         self.loop_start()
@@ -3463,7 +3366,7 @@ impl AvraLowering {
             Ins.Store(at, self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, here, one))),
         )
         self.ins.push(Ins.ScopeEnter(Level.Application))
-        body(self, here, at)
+        body(self, here)
         self.ins.push(Ins.ScopeExit(null))
         self.loop_end()
     }
@@ -5062,11 +4965,6 @@ fn absent_member(t: SyntaxType, name: string) -> AvraVoice {
     NULLABLE_MEMBER.said({"t": avra_shown(t), "name": name})
 }
 
-/// An index reads one word.
-export fn unindexed(l: string) -> AvraVoice {
-    AvraVoice { said: "an element laid out `${l}` holds no cell an index reads" }
-}
-
 /// A `with` changes fields of a value already made; a child instance stands in the block that makes one.
 export fn updated_child() -> AvraVoice {
     AvraVoice {
@@ -5761,7 +5659,7 @@ impl AvraLowering {
 
 /// Whether a value of layout `l` is a text.
 
-fn texts(l: Layout) -> bool {
+export fn texts(l: Layout) -> bool {
     match l {
         .Boxed(box) -> box == BoxKind.Text,
         .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
@@ -6167,14 +6065,6 @@ impl AvraLowering {
         let cell = self.minted(l, (r) -> Ins.Alloca(r))
         self.ins.push(Ins.Store(cell, me))
         cell
-    }
-}
-
-/// A comparison by value reaches a layout it has no rule for yet.
-fn uncompared(l: string) -> AvraVoice {
-    AvraVoice {
-        said: "`==` compares by value, and a value laid out `${l}` is not compared yet",
-        help: "compare the parts it holds",
     }
 }
 

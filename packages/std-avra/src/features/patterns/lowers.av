@@ -4,7 +4,7 @@ use @std.syntax.{SyntaxLowered, SyntaxType}
 use asked.{AvraLowering as AskedLowering}
 use avra.{AvraPattern}
 use layouts.{avra_element}
-use lowers.{AvraLowering, AvraScrutinee, literal, lowering, not_one, unarmed, unindexed}
+use lowers.{AvraLowering, AvraScrutinee, literal, lowering, not_one, unarmed}
 use type_reads.{AvraLowering as TypeReadsLowering}
 
 /// A value asked `is` a pattern: whether the pattern takes it.
@@ -47,8 +47,9 @@ fn const_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
     if s.binds { return cx.truth(true) }
     let held? = cx.operand(e, args[0]) else { return null }
-    if !cx.alike(e, cx.operand_type(args[0]) ?? cx.type_of(e)) { return null }
-    cx.compared(e, Operation.Eq, s.value, held)
+    let t = cx.operand_type(args[0]) ?? cx.type_of(e)
+    if !cx.alike(e, t) { return null }
+    cx.compared(e, Operation.Eq, s.value, held, t)
 }
 
 /// `null`: the value is absent.
@@ -119,13 +120,7 @@ export impl AvraLowering {
     /// Whether the element patterns of `shape` from `i` on each take the element at their place in `s`'s list.
     fn elements_taken(e: int, s: AvraScrutinee, shape: AvraListShape, i: int) -> Reg {
         if i >= shape.patterns.length { return self.truth(true) }
-        let held? = self.element_within(
-            e,
-            s.value,
-            self.element_place(shape, i),
-            shape.elem,
-            unindexed(shape.elem.spelled()),
-        ) else { return self.truth(false) }
+        let held? = self.element_walked(e, s.value, self.element_place(shape, i), shape.elem) else { return self.truth(false) }
         let took = (self with { scrutinee: s with { value: held } }).lowered(shape.patterns[i]) ?? self
             .truth(false)
         if i + 1 >= shape.patterns.length { return took }
@@ -139,13 +134,7 @@ export impl AvraLowering {
 
     /// The element at the place of the pattern `p`, at `i` of `shape`, bound by it.
     fn element_bound(e: int, s: AvraScrutinee, shape: AvraListShape, i: int, p: int) {
-        let held? = self.element_within(
-            e,
-            s.value,
-            self.element_place(shape, i),
-            shape.elem,
-            unindexed(shape.elem.spelled()),
-        ) else { return }
+        let held? = self.element_walked(e, s.value, self.element_place(shape, i), shape.elem) else { return }
         let _ = (self with { scrutinee: s with { value: held } }).lowered(p)
     }
 }
@@ -161,6 +150,6 @@ fn equal_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         .Boxed(.Bytes) if !numbered -> cx.octets_laid(e, literal(cx.text(args[0])).bytes()),
         rest -> cx.lowered_by(e, if numbered { "const_int" } else { "const_str" }, args),
     }) else { return null }
-    let same = (c: AvraLowering, v: Reg) -> c.compared(e, Operation.Eq, v, literal)
+    let same = (c: AvraLowering, v: Reg) -> c.compared(e, Operation.Eq, v, literal, cx.read_type(e))
     if numbered { cx.met_there(e, s.value, same) } else { same(cx, s.value) }
 }

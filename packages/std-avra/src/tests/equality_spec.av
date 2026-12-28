@@ -43,34 +43,82 @@ spec "`==` by value" {
         )
     }
     then "a record against its nullable, either way" {
-        let l = avra_lowered(
-            "type P = { a: int, b: int }\nlet p: P? = null\nlet q = P { a: 1, b: 2 }\nlet h = q == p\nlet k = p == q",
+        let l = prelude_built(
+            "type P = { a: int, b: int }\nlet p: P? = null\nlet q = P { a: 1, b: 2 }\nlet _ = q == p\nlet _ = p == q",
         )
-        let calls = [f for i in l.ins for f in match i { .CallRt(_, f, _) -> [f], rest -> [] }]
-        same("${calls.contains("avra_shape_same") && !calls.contains("avra_slot_get")}", "true")
+            .entry
+        let calls = [f for i in l.ins for f in match i { .Call(_, f, _) -> [f], rest -> [] }]
+        same(
+            "${calls.length} ${calls.distinct().length} ${rows_of(l.ins).contains("avra_slot_get")}",
+            "2 1 false",
+        )
     }
     then "`contains` over records held in registers" { same(refused("let xs = [P { a: 1, b: 2 }]\nlet h = xs.contains(P { a: 1, b: 2 })"), "") }
 }
 
-/// Whether each register `text` hands the shape row is laid out as a pointer, at its top level.
-fn shape_seats_pointers(text: string) -> string {
-    let l = avra_lowered(
-        "type P = { a: int, b: int }\n${text}",
-        [],
-        [prelude_layer(prelude_verbs({}))],
-    )
-    [l.layouts[x.index].pointer() for i in l.ins for x in match i { .CallRt(_, f, xs) -> if f == "avra_shape_same" { xs } else { [] }, rest -> [] }]
-        .map((p) -> if p { "ptr" } else { "word" })
-        .join(" ")
+/// The runtime rows `ins` calls, in order.
+fn rows_of(ins: List<Ins>) -> List<string> { [f for i in ins for f in match i { .CallRt(_, f, _) -> [f], rest -> [] }] }
+
+/// What each comparer the program `text` reaches holds: the prelude's `alike` over each type compared.
+fn comparers_of(text: string) -> List<List<Ins>> {
+    prelude_built(text).units.filter(it.symbol.head?.name() == "alike").map(it.ins)
 }
 
-spec "an enum's payload compared by its shape" {
-    then "reaches the shape row as a pointer" {
+/// How many comparers the program `text` reaches, and each row they call.
+fn comparers(text: string) -> string {
+    let found = comparers_of(text)
+    "${found.length} ${found.flat_map(rows_of(it)).distinct().join(" ")}"
+}
+
+spec "a boxed value compared by its type's comparer" {
+    then "an enum's text by the text's row, and by no walk of its marks" {
         same(
-            shape_seats_pointers(
-                "enum E {\n    A(string)\n    B(int)\n}\nlet h = E.A(\"x\") == E.B(1)",
+            comparers("enum E {\n    A(string)\n    B(int)\n}\nlet _ = E.A(\"x\") == E.B(1)"),
+            "1 avra_streq",
+        )
+    }
+    then "one a type, however often it is asked" {
+        same(
+            comparers(
+                "type K = { name: string, n: int }\nlet a = K { name: \"a\", n: 1 }\nlet _ = a == a\nlet _ = a != a",
             ),
-            "ptr ptr",
+            "1 avra_slot_get avra_streq",
+        )
+    }
+    then "a type inside another by a comparer of its own" {
+        same(
+            comparers(
+                "type K = { name: string }\ntype O = { k: K, ks: List<K> }\nlet a = O { k: K { name: \"a\" }, ks: [] }\nlet _ = a == a",
+            )
+                .split(" ")
+                .first() ?? "",
+            "3",
+        )
+    }
+    then "a list's scan left by a jump at the first cell that differs" {
+        same(
+            comparers_of("let a = [1, 2]\nlet _ = a == a")
+                .map((ins) -> "${ins.filter(it is .LoopJump).length}")
+                .join(" "),
+            "1",
+        )
+    }
+    then "one that holds itself by its own, called again" {
+        same(
+            comparers(
+                "type K = { n: int, next: K? }\nlet a = K { n: 1, next: null }\nlet _ = a == a",
+            )
+                .split(" ")
+                .first() ?? "",
+            "1",
+        )
+    }
+    then "one the type of which holds a `state` by the marks of its cells" {
+        same(
+            comparers(
+                "type K = { name: string, state n: int }\nlet a = K { name: \"a\", n: 1 }\nlet _ = a == a",
+            ),
+            "1 avra_shape_same",
         )
     }
 }

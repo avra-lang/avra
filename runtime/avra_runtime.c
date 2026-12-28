@@ -1140,12 +1140,18 @@ static void mem_freed(void* p) {
     free(p);
 }
 
+// Memory the system was asked for, at `p`; a trap where it had none.
+static void* had(void* p) {
+    if (__builtin_expect(p == NULL, 0)) avra_trap(WORDS("out of memory: the system has no more to give")); // LICENSED traps.process_limit: the system's memory is a limit of the process
+    return p;
+}
+
 // Fresh memory from the system, past the ceiling's check: one call in
 // the caller either way, so the check adds nothing to a caller's size.
 __attribute__((noinline))
 static void* fresh(size_t n) {
     mem_ceiling_check((int64_t)n);
-    return malloc(n);
+    return had(malloc(n));
 }
 
 #if defined(__APPLE__)
@@ -1788,8 +1794,10 @@ static void* box_alloc(size_t size, int32_t kind) {
 // header. The caller names the kind it means — no translation, so a
 // new sized kind is one call and not a guess. Every kind made here
 // allocates n+1 and must therefore join `box_bytes`'s `+1` arm.
-static char* sized_box(size_t n, int32_t kind) {
-    char* buf = (char*)box_alloc(n + 1, kind);
+#define HELD_MOST ((int64_t)UINT32_MAX - 64) // a box of it, its header counted, is a size even a page can say
+static char* sized_box(int64_t n, int32_t kind) {
+    if (__builtin_expect(n > HELD_MOST, 0)) avra_trap(WORDS("a value is longer than its header can carry"));
+    char* buf = (char*)box_alloc((size_t)n + 1, kind);
     ((Header*)buf - 1)->len = (uint32_t)n;
     return buf;
 }
@@ -1814,17 +1822,25 @@ static size_t str_len(const char* s) {
 // belongs in both places or in neither.
 static size_t box_bytes(Header* h) { return (size_t)h->len + (size_t)KINDS[kind_row(avra_kind(h))].past; }
 
+static size_t block_size(Header* h) {
+    if (is_slab(h)) return slab_block(h);
+#ifdef __APPLE__
+    return malloc_size(h);
+#else
+    return malloc_usable_size(h);
+#endif
+}
+
 static void box_free(void* p) {
     Header* h = (Header*)p - 1;
     size_t bytes = box_bytes(h);
-    size_t cls = class_of(bytes);
     acc_box(avra_kind(h), -(int64_t)(sizeof(Header) + bytes), p);
     CENSUS(if (!quiet_died(h) && g_census_quiet_depth == 0) death_noted(h, (int64_t)(sizeof(Header) + bytes)));
     h->tag = 0;
 #if AVRA_SLABS
-    (void)cls;
     if (is_slab(h)) slab_free(h); else mem_freed(h);
 #else
+    size_t cls = class_of(block_size(h) - sizeof(Header) - CLASS_BYTES + 1);
     if (cls && g_free_len[cls] < LIST_LIMIT) {
         *(Header**)(h + 1) = g_free[cls];
         g_free[cls] = h;
@@ -2022,15 +2038,6 @@ static inline int sole_sized(const char* p) {
     return h && (avra_kind(h) == KIND_STR || avra_kind(h) == KIND_BYTES) && h->rc == 1;
 }
 
-static size_t block_size(Header* h) {
-    if (is_slab(h)) return slab_block(h);
-#ifdef __APPLE__
-    return malloc_size(h);
-#else
-    return malloc_usable_size(h);
-#endif
-}
-
 // The content bytes a sized box can hold, its NUL's byte spared. A
 // classed box holds its class; a bigger one what its block holds. The
 // class is read from the LENGTH, so a box shrunk in place answers the
@@ -2044,8 +2051,8 @@ static size_t sized_capacity(Header* h) {
 }
 
 // Whether a sized box can hold `need` content bytes without moving:
-// its block has the room, and the class its new length files under
-// when freed is no bigger than the block.
+// its block has the room, and the class its new length says
+// is no bigger than the block.
 static int in_place_fits(Header* h, size_t need) {
     size_t payload = block_size(h) - sizeof(Header);
     size_t cls = class_of(need + 1);
@@ -2070,11 +2077,11 @@ static char* sized_moved(char* p, size_t need) {
     // truncation can shrink well under the block's real size — ask
     // the allocator once, here on the already-slow path, rather than
     // on every append's fast check, before paying for a move the
-    // block never needed. `box_free` files a box by its LENGTH's
-    // class, so growing in place is sound only while that class
-    // still fits the block: an allocator may round a block past its
-    // class (glibc does, by 8), and a box grown into that slack would
-    // be handed out later as a bigger class than its block holds.
+    // block never needed. `sized_capacity` reads the LENGTH's class,
+    // so growing in place is sound only while that class still fits
+    // the block: an allocator may round a block past its class (glibc
+    // does, by 8), and a box grown into that slack would be taken to
+    // hold the whole of a bigger class than its block does.
     if (!rc_guarded() && in_place_fits(h, need)) return p;
     size_t n = h->len;
     size_t room = need < 2 * n ? 2 * n : need;
@@ -2099,16 +2106,15 @@ static char* sized_moved(char* p, size_t need) {
     }
     mem_ceiling_check((int64_t)(sizeof(Header) + room + 1));
     CENSUS(int was = quiet_died(h));
-    Header* moved = (Header*)realloc(h, sizeof(Header) + room + 1);
-    if (moved == NULL) avra_trap(WORDS("out of memory growing a value in place"));
+    Header* moved = (Header*)had(realloc(h, sizeof(Header) + room + 1));
     CENSUS(if (was) quiet_born(moved));
     return (char*)(moved + 1);
 }
 
-static char* sized_grown(char* p, size_t need) {
-    if (need >= UINT32_MAX) avra_trap(WORDS("a value is longer than its header can carry"));
+static char* sized_grown(char* p, int64_t need) {
+    if (need > HELD_MOST) avra_trap(WORDS("a value is longer than its header can carry"));
     Header* h = (Header*)p - 1;
-    char* out = need <= sized_capacity(h) ? p : sized_moved(p, need);
+    char* out = (size_t)need <= sized_capacity(h) ? p : sized_moved(p, (size_t)need);
     sized_resized((Header*)out - 1, need);
     return out;
 }
@@ -2116,7 +2122,7 @@ static char* sized_grown(char* p, size_t need) {
 // `a` with `b` appended, `a` consumed.
 static const char* appended(const char* a, const char* b, size_t m) {
     size_t n = ((Header*)a - 1)->len;
-    char* out = sized_grown((char*)a, n + m);
+    char* out = sized_grown((char*)a, (int64_t)n + m);
     memcpy(out + n, b, m);
     return out;
 }
@@ -2518,7 +2524,8 @@ int64_t avra_str_parsed_int(const char* s) {
 // shares with every number format we read, and NOTHING it adds: no
 // space, no `+` lead, no `inf`/`nan`, no hex. The walk reads the
 // header's length and answers the span it covers, so `strtod` is
-// only ever handed text the walk already read whole.
+// only ever handed text the walk already read whole, and stops at the
+// terminator every text box ends in.
 static int64_t avra_float_parse_walk(const char* s, int64_t n) {
     int64_t i = 0;
     if (i < n && s[i] == '-') i++;
@@ -2540,29 +2547,18 @@ static int64_t avra_float_parse_walk(const char* s, int64_t n) {
     return i == n;
 }
 
-// The double a walked text spells, read from a bounded copy so the
-// terminator `strtod` stops at is one this fn wrote.
-static double avra_float_parse_read(const char* s, int64_t n) {
-    char* t = malloc((size_t)n + 1);
-    memcpy(t, s, (size_t)n);
-    t[n] = '\0';
-    double d = strtod(t, NULL);
-    free(t);
-    return d;
-}
-
 // Whether `s` is exactly a float the type HOLDS: the walk above,
 // and finite — past the largest double is absent, never infinity.
 // Underflow is kept: the nearest double, as a float literal is.
 int64_t avra_str_parses_float(const char* s) {
     int64_t n = (int64_t)str_len(s);
-    return avra_float_parse_walk(s, n) && isfinite(avra_float_parse_read(s, n));
+    return avra_float_parse_walk(s, n) && isfinite(strtod(s, NULL));
 }
 
 // The float `s` spells — meaningful only where
 // `avra_str_parses_float` answered true.
 double avra_str_parsed_float(const char* s) {
-    return avra_float_parse_read(s, (int64_t)str_len(s));
+    return strtod(s, NULL);
 }
 
 // A bool's keyword — static, immortal.
@@ -2595,6 +2591,11 @@ static int64_t g_buf_free_len[BUF_CLASSES];
 
 static size_t buf_bytes(int64_t cap, int words) {
     return (size_t)cap * (sizeof(int64_t) + (words ? 0 : 1));
+}
+
+// Asked wherever a list is given room: cells past what a size can count are memory no system has.
+static inline void cells_counted(int64_t cap) {
+    if (__builtin_expect((uint64_t)cap > SIZE_MAX / 9 - 64, 0)) had(NULL);
 }
 
 // A list's own buffer's bytes, at its capacity.
@@ -2696,6 +2697,7 @@ static void sized_noted(AvraArray* a, void* ra) {
 // it out of the box.
 // One of `cap` cells, their marks yet to be written.
 static inline AvraArray* array_laid(int64_t cap, void* ra, int words) {
+    cells_counted(cap);
     AvraArray* a = (AvraArray*)box_alloc(sizeof(AvraArray) + buf_bytes(cap, words), KIND_ARRAY);
     a->cap = cap;
     a->data = (int64_t*)(a + 1);
@@ -3015,6 +3017,7 @@ static void array_grow(AvraArray* a, void* pusher) {
     int64_t old_cap = a->cap;
     COUNTED(a, if (old_cap == 0) note_empty(g_empty_grown_sites, &g_empty_grown_slots, pusher, &g_empty_grown));
     int64_t cap = old_cap < ARRAY_FIRST ? ARRAY_FIRST : old_cap * 2;
+    cells_counted(cap);
     int64_t* buf;
     int fixed = laid_out(a);
     int words = avra_packed(a);
@@ -3027,7 +3030,7 @@ static void array_grow(AvraArray* a, void* pusher) {
     } else {
         mem_ceiling_check((int64_t)buf_bytes(cap, words));
         COUNTED(a, note_block((int64_t)buf_bytes(cap, words)));
-        buf = (int64_t*)realloc(a->data, buf_bytes(cap, words));
+        buf = (int64_t*)had(realloc(a->data, buf_bytes(cap, words)));
         acc_add(ACC_BUF, (int64_t)(buf_bytes(cap, words) - buf_bytes(old_cap, words)), a);
         if (g_acc_on > 0 && !bytes_quiet(a)) { acc_buf(old_cap, -(int64_t)buf_bytes(old_cap, words), -1); acc_buf(cap, (int64_t)buf_bytes(cap, words), 1); }
         if (!words) memmove((uint8_t*)(buf + cap), (uint8_t*)(buf + old_cap), (size_t)old_cap);
@@ -4195,13 +4198,10 @@ static void* index_block(int64_t icap, size_t bytes) {
         memset(small, 0, bytes);
         return small;
 #else
-        void* small = zeroed(1, bytes);
-        if (small == NULL) avra_trap("out of memory"); // LICENSED traps.defect: the system refused memory
-        return small;
+        return had(zeroed(1, bytes));
 #endif
     }
-    char* raw = (char*)zeroed(1, bytes + CHUNK_BYTES);
-    if (raw == NULL) avra_trap("out of memory"); // LICENSED traps.defect: the system refused memory
+    char* raw = (char*)had(zeroed(1, bytes + CHUNK_BYTES));
     void** block = (void**)(((uintptr_t)raw + CHUNK_BYTES - 1) & ~(uintptr_t)(CHUNK_BYTES - 1));
     block[HEAD_RAW] = raw;
     return block;
@@ -5679,13 +5679,13 @@ static void* box_clone(void* p) {
 const char* avra_str_join(void* arr, const char* sep) {
     AvraArray* a = (AvraArray*)arr;
     size_t sep_len = str_len(sep);
-    size_t total = 1;
+    int64_t total = 0;
     for (int64_t i = 0; i < a->len; i++) {
         const char* s = (const char*)a->data[i];
         total += s ? str_len(s) : 0;
         if (i > 0) total += sep_len;
     }
-    char* buf = sized_box(total - 1, KIND_STR);
+    char* buf = sized_box(total, KIND_STR);
     char* p = buf;
     for (int64_t i = 0; i < a->len; i++) {
         if (i > 0) { memcpy(p, sep, sep_len); p += sep_len; }
@@ -6070,10 +6070,8 @@ static void built_appended(const char* s, size_t n) {
     if (n == 0) return;
     if (g_built_len + n > g_built_cap) {
         size_t cap = g_built_cap ? g_built_cap : 64;
-        while (cap < g_built_len + n) cap *= 2;
-        char* grown = realloc(g_built, cap);
-        if (!grown) avra_trap(WORDS("a text being built ran out of memory"));
-        g_built = grown;
+        while (cap < g_built_len + n) cap = cap > SIZE_MAX / 2 ? g_built_len + n : cap * 2;
+        g_built = had(realloc(g_built, cap));
         g_built_cap = cap;
     }
     memcpy(g_built + g_built_len, s, n);
@@ -6083,9 +6081,7 @@ static void built_appended(const char* s, size_t n) {
 void avra_text_begin(void) {
     if (g_built_depth == g_built_starts_cap) {
         size_t cap = g_built_starts_cap ? g_built_starts_cap * 2 : 8;
-        size_t* grown = realloc(g_built_starts, cap * sizeof *grown);
-        if (!grown) avra_trap(WORDS("a text being built ran out of memory"));
-        g_built_starts = grown;
+        g_built_starts = had(realloc(g_built_starts, cap * sizeof *g_built_starts));
         g_built_starts_cap = cap;
     }
     g_built_starts[g_built_depth++] = g_built_len;
@@ -6150,8 +6146,7 @@ int64_t avra_float_ge(int64_t a, int64_t b) { return as_double(a) >= as_double(b
 
 static size_t bytes_len(const char* b) { return (size_t)((const Header*)b - 1)->len; }
 
-static char* bytes_box(size_t n) {
-    if (n >= UINT32_MAX) avra_trap(WORDS("a Bytes value is longer than its header can carry"));
+static char* bytes_box(int64_t n) {
     char* b = sized_box(n, KIND_BYTES);
     b[n] = '\0';
     return b;
@@ -6195,7 +6190,7 @@ const char* avra_bytes_adopted(const void* p, int64_t n) {
 // spent — `sized_moved` asks the block before it moves anything.
 const char* avra_bytes_with_room(int64_t n) {
     if (n < 0) avra_trap(WORDS("a buffer's room is less than nothing"));
-    char* b = bytes_box((size_t)n);
+    char* b = bytes_box(n);
     sized_resized((Header*)b - 1, 0);
     return b;
 }
@@ -6212,11 +6207,11 @@ static char* cell_bytes_grown(void* cell, size_t m) {
     char* b = (char*)(uintptr_t)a->data[0];
     size_t n = bytes_len(b);
     if ((avra_mark_at(a, 0) & MARK_OWNED) && sole_sized(b)) {
-        char* out = sized_grown(b, n + m);
+        char* out = sized_grown(b, (int64_t)n + m);
         a->data[0] = (int64_t)(uintptr_t)out;
         return out;
     }
-    char* out = sized_grown((char*)bytes_owned(b, n), n + m);
+    char* out = sized_grown((char*)bytes_owned(b, n), (int64_t)n + m);
     if (avra_mark_at(a, 0) & MARK_OWNED) avra_rc_release(b);
     a->data[0] = (int64_t)(uintptr_t)out;
     mark_put(a, 0, MARK_OWNED);
@@ -6274,7 +6269,7 @@ const char* avra_bytes_concat(const char* a, const char* b) {
     size_t n = bytes_len(a), m = bytes_len(b);
     if (m == 0) return shared(a);
     if (n == 0) return shared(b);
-    char* out = bytes_box(n + m);
+    char* out = bytes_box((int64_t)n + m);
     memcpy(out, a, n);
     memcpy(out + n, b, m);
     return out;
@@ -6348,7 +6343,7 @@ const char* avra_bytes_of_list(void* arr) {
     AvraArray* a = (AvraArray*)arr;
     for (int64_t i = 0; i < a->len; i++)
         if (a->data[i] < 0 || a->data[i] > 255) return NULL;
-    char* out = bytes_box((size_t)a->len);
+    char* out = bytes_box(a->len);
     for (int64_t i = 0; i < a->len; i++) out[i] = (char)a->data[i];
     return out;
 }
@@ -6358,7 +6353,7 @@ const char* avra_bytes_of_list(void* arr) {
 // from its parts both need, so neither is quadratic.
 const char* avra_bytes_gathered(void* arr) {
     AvraArray* a = (AvraArray*)arr;
-    size_t total = 0;
+    int64_t total = 0;
     for (int64_t i = 0; i < a->len; i++) total += bytes_len((const char*)(uintptr_t)a->data[i]);
     char* out = bytes_box(total);
     size_t at = 0;
@@ -6594,8 +6589,7 @@ void* avra_mmap_open(const char* path) {
         base = (const char*)m;
     }
     close(fd);  // the mapping outlives the descriptor that made it
-    AvraMmap* out = (AvraMmap*)malloc(sizeof(AvraMmap));
-    if (out == NULL) avra_trap(WORDS("out of memory mapping a file"));
+    AvraMmap* out = (AvraMmap*)had(malloc(sizeof(AvraMmap)));
     out->base = base;
     out->len = (int64_t)st.st_size;
     return out;
@@ -7291,8 +7285,7 @@ int64_t avra_fd_tty_raw(int64_t fd, int64_t mode) {
 
 void avra_fd_exit_writes(int64_t fd, const char* bytes) {
     size_t n = bytes_len(bytes);
-    char* copy = n > 0 ? malloc(n) : NULL;
-    if (n > 0 && !copy) avra_trap(WORDS("out of memory keeping the bytes a terminal is left with"));
+    char* copy = n > 0 ? had(malloc(n)) : NULL;
     if (n > 0) memcpy(copy, bytes, n);
     char* old = g_leave_bytes;
     g_leave_len = 0;
@@ -7394,8 +7387,7 @@ static void sw_room(SavedWriter* w, size_t more) {
     if (w->len + more <= w->cap) return;
     size_t cap = w->cap ? w->cap : 256;
     while (cap < w->len + more) cap *= 2;
-    w->buf = realloc(w->buf, cap);
-    if (!w->buf) avra_trap(WORDS("a saved answer's writer could not grow")); // LICENSED traps.process_limit: the allocator ran out of memory
+    w->buf = had(realloc(w->buf, cap));
     w->cap = cap;
 }
 
@@ -7430,8 +7422,7 @@ static void sw_label(SavedWriter* w, int width, int64_t variant, int64_t length)
 }
 
 void* avra_sw_new(int64_t room) {
-    SavedWriter* w = zeroed(1, sizeof *w);
-    if (!w) avra_trap(WORDS("a saved answer's writer could not be made")); // LICENSED traps.process_limit: the allocator ran out of memory
+    SavedWriter* w = had(zeroed(1, sizeof *w));
     sw_room(w, room > 0 ? (size_t)room : 256);
     return w;
 }
@@ -7442,8 +7433,7 @@ void avra_sw_push(void* h, int64_t held, int64_t word) {
     SavedWriter* w = h;
     if (w->height + 2 > w->slot_cap) {
         size_t cap = w->slot_cap ? w->slot_cap * 2 : 64;
-        w->slots = realloc(w->slots, cap * sizeof *w->slots);
-        if (!w->slots) avra_trap(WORDS("a saved answer's writer could not grow")); // LICENSED traps.process_limit: the allocator ran out of memory
+        w->slots = had(realloc(w->slots, cap * sizeof *w->slots));
         w->slot_cap = cap;
     }
     w->slots[w->height++] = held;
@@ -7609,7 +7599,7 @@ const char* avra_str_replace(const char* s, const char* from, const char* to) {
         count++;
         p = q + fl;
     }
-    size_t out = n + count * tl - count * fl;
+    int64_t out = (int64_t)n + (int64_t)count * tl - (int64_t)count * fl;
     char* buf = sized_box(out, KIND_STR);
     char* w = buf;
     const char* r = s;
@@ -7662,7 +7652,7 @@ const char* avra_str_concat(const char* a, const char* b) {
     size_t m = str_len(b);
     if (m == 0 && hdr((void*)a)) return shared(a);
     if (n == 0 && hdr((void*)b)) return shared(b);
-    char* buf = sized_box(n + m, KIND_STR);
+    char* buf = sized_box((int64_t)n + m, KIND_STR);
     memcpy(buf, a, n);
     memcpy(buf + n, b, m + 1);
     return buf;
@@ -7748,7 +7738,7 @@ static const char** g_argv = NULL;
 
 void avra_args_init(int64_t argc, char** argv) {
     g_argc = argc;
-    g_argv = (const char**)malloc((size_t)(argc > 0 ? argc : 1) * sizeof(char*));
+    g_argv = (const char**)had(malloc((size_t)(argc > 0 ? argc : 1) * sizeof(char*)));
     avra_census_quiet(1);
     for (int64_t i = 0; i < argc; i++) g_argv[i] = str_static(argv[i]);
     avra_census_quiet(0);
@@ -7922,8 +7912,7 @@ static void clock_run_turned(void) {
 void avra_clock_run_begins(void) {
     if (g_clock_runs == g_clock_runs_cap) {
         g_clock_runs_cap = g_clock_runs_cap ? g_clock_runs_cap * 2 : 8;
-        g_clock_outer = realloc(g_clock_outer, g_clock_runs_cap * sizeof(AvraClock));
-        if (!g_clock_outer) avra_trap(WORDS("the runtime ran out of memory for a run's clock"));
+        g_clock_outer = had(realloc(g_clock_outer, g_clock_runs_cap * sizeof(AvraClock)));
     }
     g_clock_outer[g_clock_runs++] = avra_clock;
     avra_clock.held = 0;
@@ -7986,7 +7975,7 @@ const char* avra_selfhost_read_file(const char* path) {
 // file and two writers never share a temp. 0 done, -errno refused.
 static int64_t write_whole(const char* path, const char* content) {
     size_t n = strlen(path);
-    char* tmp = (char*)malloc(n + 32);
+    char* tmp = (char*)had(malloc(n + 32));
     memcpy(tmp, path, n);
     avra_fmt(tmp + n, 32, ".tmpav%010lld", (long long)getpid());
     FILE* f = fopen(tmp, "wb");
@@ -8093,8 +8082,7 @@ void avra_box_changed(void* payload) {
     h->kind_word = (int32_t)(((uint32_t)h->kind_word & ~AVRA_STAMP_MASK) | avra_turn_word);
     if (g_changes_len == g_changes_cap) {
         g_changes_cap = g_changes_cap ? g_changes_cap * 2 : 64;
-        g_changes = (int64_t*)realloc(g_changes, g_changes_cap * sizeof(int64_t));
-        if (g_changes == NULL) avra_trap(WORDS("out of memory logging a change")); // LICENSED traps.process_limit: out of memory is a limit of the process
+        g_changes = (int64_t*)had(realloc(g_changes, g_changes_cap * sizeof(int64_t)));
     }
     g_changes[g_changes_len++] = (int64_t)(uintptr_t)payload;
 }
@@ -8352,7 +8340,7 @@ int64_t avra_exec_self(void* args) { return 127; }
 // landed (ROADMAP, lane B slice C).
 int64_t avra_spawn_status(const char* prog, void* args) {
     AvraArray* a = (AvraArray*)args;
-    char** argv = (char**)malloc((size_t)(a->len + 2) * sizeof(char*));
+    char** argv = (char**)had(malloc((size_t)(a->len + 2) * sizeof(char*)));
     argv[0] = (char*)prog;
     /* EVERY WORD IS CHECKED, because the host RESOLVES each one and
        the seam's per-SEAT check cannot see inside a list: the seat is
@@ -8387,7 +8375,7 @@ int64_t avra_spawn_status(const char* prog, void* args) {
    would change the meaning of every relative path it touched afterwards. */
 int64_t avra_spawn_in(const char* dir, const char* prog, void* args) {
     AvraArray* a = (AvraArray*)args;
-    char** argv = (char**)malloc((size_t)(a->len + 2) * sizeof(char*));
+    char** argv = (char**)had(malloc((size_t)(a->len + 2) * sizeof(char*)));
     argv[0] = (char*)prog;
     for (int64_t i = 0; i < a->len; i++)
         argv[i + 1] = (char*)(uintptr_t)avra_str_crossing((const char*)(uintptr_t)a->data[i]);
@@ -8460,7 +8448,7 @@ int64_t avra_exec_self(void* args) {
     AvraArray* a = (AvraArray*)args;
     char self[4096];
     if (!self_path(self, sizeof self)) return 127;
-    char** argv = (char**)malloc((size_t)(a->len + 2) * sizeof(char*));
+    char** argv = (char**)had(malloc((size_t)(a->len + 2) * sizeof(char*)));
     argv[0] = self;
     /* EVERY WORD IS CHECKED, because the host RESOLVES each one and
        the seam's per-SEAT check cannot see inside a list: the seat is
@@ -8534,7 +8522,7 @@ const char* avra_capture_end(void) {
     g_cap_saved = -1;
     off_t size = lseek(g_cap_file, 0, SEEK_END);
     lseek(g_cap_file, 0, SEEK_SET);
-    char* buf = (char*)malloc((size_t)size + 1);
+    char* buf = (char*)had(malloc((size_t)size + 1));
     size_t got = 0;
     while (got < (size_t)size) {
         // the clock: a regular file of this process's own, read back whole

@@ -2,7 +2,7 @@
 //! names seen through, a record's fields, an enum's payloads, what a list, a nullable or a `Result` holds — each type
 //! asked once, so a type that holds itself ends.
 use @std.engine.marks.{whole}
-use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
+use @std.ir.{BoxKind, Layout}
 use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType}
 use features.equality.parts.{AvraUnalike, AvraValuePart}
 use features.equality.voices.{BITWISE, ORDERED, unalike_said, unfiled_said}
@@ -23,9 +23,11 @@ use lowers.{AvraLowering}
 /// The language's own types whose values compare as what they hold does.
 const HOLDERS: List<SyntaxHead> = [NULLABLE, LIST, RESULT_HEAD]
 
-/// How `==` compares two boxes of a kind: by the runtime row that reads them alike — one no map files as a key, its hash
-/// hearing an order `==` does not, by that row too — or never: the part that compares by no value, named.
+/// How `==` compares two boxes of a kind: by the comparer of their type, by the runtime row that reads them alike — one no map
+/// files as a key, its hash hearing an order `==` does not, by that row too — or never: the part that compares by no value,
+/// named.
 export enum AvraSameness {
+    Typed
     Row(row: string)
     Unfiled(row: string, what: string)
     Never(what: string)
@@ -36,7 +38,8 @@ export fn sameness(b: BoxKind) -> AvraSameness {
     match b {
         .Text -> .Row("avra_streq"),
         .Bytes -> .Row("avra_bytes_eq"),
-        .List or .Record or .Enum or .Slot or .Range -> .Row("avra_shape_same"),
+        .List or .Record or .Enum or .Slot -> .Typed,
+        .Range -> .Row("avra_shape_same"),
         .Map -> .Unfiled("avra_shape_same", "a map"),
         .Closure -> .Never("a fn"),
         .Cell -> .Never("a cell"),
@@ -53,7 +56,7 @@ fn never_alike(l: Layout, filed: bool, whole: bool) -> AvraUnalike? {
         .Boxed(box) -> match sameness(box) {
             .Never(what) -> AvraUnalike { what: what, inside: null },
             .Unfiled(_, what) -> if filed { AvraUnalike { what: what, inside: null, hashless: ORDERED } } else { null },
-            .Row(_) -> null,
+            .Typed or .Row(_) -> null,
         },
         .Real -> when {
             whole -> null
@@ -139,23 +142,6 @@ export impl AvraLaying {
 }
 
 export impl AvraLowering {
-    /// Whether the parts of the records `a` and `b` from `i` on are each one value, each asked only where the ones before
-    /// agree.
-    fn parts_same(e: int, a: Reg, b: Reg, i: int) -> Reg? {
-        if i >= self.held_layout(a).parts().length { return self.truth(true) }
-        let alike? = self.part_same(e, self.part(a, i), self.part(b, i)) else { return null }
-        self.chosen(Layout.Truth, alike, (c) -> c.parts_same(e, a, b, i + 1), (c) -> c.truth(false))
-    }
-
-    /// Whether two records' parts `a` and `b` are one value: a fraction bit for bit, as a box's cells are read, so a value
-    /// that is no number is itself and the two zeros are two.
-    fn part_same(e: int, a: Reg, b: Reg) -> Reg? {
-        if self.held_layout(a) != Layout.Real { return self.same_value(e, a, b) }
-        let here? = self.row_called("avra_f64_bits", [a], Layout.Word) else { return null }
-        let there? = self.row_called("avra_f64_bits", [b], Layout.Word) else { return null }
-        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there))
-    }
-
     /// Whether two values of `t` compare by value — and are keys, where `t` is `filed` as one — said at `e` where a part of
     /// one is not.
     fn alike(e: int, t: SyntaxType, filed: bool = false) -> bool {

@@ -217,14 +217,14 @@ export impl AvraLowering {
     fn first_index(from: Reg, to: Reg, found: fn(AvraLowering, Reg) -> Reg) -> Reg {
         let first = self.minted(Layout.Word, (r) -> Ins.Alloca(r))
         self.ins.push(Ins.Store(first, self.word(-1)))
-        self.counted(
+        self.looped(
             from,
             to,
-            (cx, here, at) -> cx.void_when(
+            (cx, here) -> cx.void_when(
                 found(cx, here),
                 (inner) -> {
                     inner.ins.push(Ins.Store(first, here))
-                    inner.ins.push(Ins.Store(at, to))
+                    inner.ins.push(Ins.LoopJump(0, false))
                 },
             ),
         )
@@ -283,7 +283,11 @@ export impl AvraLowering {
                 let held? = self.popped(e, xs, inner) else { return null }
                 self.minted(l, (r) -> Ins.Pack(r, [there, held]))
             },
-            .Void or .Bare or .Tagged(_) -> self.refuse(e, unpopped()),
+            .Void -> {
+                let _ = self.popped(e, xs, Layout.Word)
+                self.nothing()
+            },
+            .Bare or .Tagged(_) -> self.refuse(e, unpopped()),
         }
     }
 
@@ -301,7 +305,8 @@ export impl AvraLowering {
     /// The index of the first element of the list `c` asks equal to the value it hands, else -1 — elements compared by
     /// value, as `==` compares them; refused there where `==` compares no element of it.
     fn index_in(c: AvraMemberCall) -> Reg? {
-        if !self.alike(c.e, avra_element_type(c.receiver, self.laying) ?? c.receiver) { return null }
+        let held? = avra_element_type(c.receiver, self.laying) else { return self.unlaid_at(c.e, c.receiver) }
+        if !self.alike(c.e, held) { return null }
         let xs = c.args.at(0)
         let x = c.args.at(1)
         let l = self.held_layout(x)
@@ -312,7 +317,7 @@ export impl AvraLowering {
             to,
             (cx, here) -> {
                 let y? = cx.element_walked(c.e, xs, here, l) else { return cx.truth(false) }
-                cx.compared(c.e, Operation.Eq, y, x) ?? cx.truth(false)
+                cx.compared(c.e, Operation.Eq, y, x, held) ?? cx.truth(false)
             },
         )
     }
