@@ -361,8 +361,8 @@ trunk_claimed() { # <commit> [<octets> | met]
 # the disk. `WARM_POOL` names a directory that stands for the release.
 POOL_RELEASE=warm-trunk
 # How large one part is, which a release takes under 2 GB, and how many go up or come down at once; how many commits the pool keeps; the
-# most MB of a root it takes; how long a claim to one stands, and how often it is asked after, in seconds.
-POOL_PART=${WARM_POOL_PART:-128m}; POOL_AT_ONCE=8; POOL_KEPT=3; POOL_AHEAD=6; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}
+# most MB of a root it takes; how long a claim to one stands, and how often it is asked after, in seconds; what ends an ask that stands still.
+POOL_PART=${WARM_POOL_PART:-128m}; POOL_AT_ONCE=8; POOL_KEPT=3; POOL_AHEAD=6; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}; MOVES="--speed-limit 1000 --speed-time ${WARM_STILL_S:-30}"
 # How many seconds a put waits for the writers of a store to end.
 export SETTLED_S=${WARM_SETTLED_S:-60}
 # How many seconds a compiler is given to build itself from the root about to be put, which holds all it needs or is refused.
@@ -376,7 +376,7 @@ pool_there() { [ -n "$WARM_POOL" ] || [ -n "$(secret GH_TOKEN)" ]; }
 # The pack's key; a directory that stands for the release hides nothing, so its key is no secret.
 pool_key() { if [ -n "$WARM_POOL" ]; then echo bench; else secret WARM_PACK_KEY; fi; }
 penc() { WARM_PACK_KEY=$(pool_key) openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
-papi() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Accept: application/vnd.github+json" "$@"; }
+papi() { curl -fsS --retry 3 $MOVES -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Accept: application/vnd.github+json" "$@"; }
 pool_url() { echo "https://$1.github.com/repos/$(secret REPO)/releases"; }
 # The release's id; made where none stands, by one of those that ask at once.
 pool_id() {
@@ -406,17 +406,17 @@ pool_told() { # <file> [sized]
     ! cmp -s "$1.one" "$1.two" || { cut -d' ' -f2${2:+-} "$1.one" > "$1"; s=0; break; }
   done; find "$1.one" "$1.two" -delete 2>/dev/null; return $s
 }
-# <name> said whole; it fails where the pool has none. Asked under the second it is asked in: GitHub answers a name it had
+# <name> said whole, or left as <file>, which one begun again begins anew; it fails where the pool has none. Asked under the second it is asked in: GitHub answers a name it had
 # not a moment ago as if it still had none.
 pool_down() {
-  if [ -n "$WARM_POOL" ]; then cat "$WARM_POOL/$1" 2>/dev/null; return; fi
-  curl -fsSL --retry 3 "https://github.com/$(secret REPO)/releases/download/$POOL_RELEASE/$1?t=$(date +%s)" 2>/dev/null
+  if [ -n "$WARM_POOL" ]; then ( [ -z "${2:-}" ] || exec > "$2"; cat "$WARM_POOL/$1" ) 2>/dev/null; return; fi
+  curl -fsSL --retry 3 $MOVES -o "${2:--}" "https://github.com/$(secret REPO)/releases/download/$POOL_RELEASE/$1?t=$(date +%s)" 2>/dev/null
 }
 # <file> put as <name>; it fails where the pool has one of that name, so of those that put one at once a single one did.
 pool_up() {
   if [ -n "$WARM_POOL" ]; then (set -o noclobber; cat "$1" > "$WARM_POOL/$2") 2>/dev/null; return; fi
   local id; id=$(pool_id); [ -n "$id" ] || return 1
-  curl -fsS --retry 3 --max-time 900 -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Content-Type: application/octet-stream" --data-binary "@$1" "$(pool_url uploads)/$id/assets?name=$2" > /dev/null 2>&1
+  curl -fsS --retry 3 --max-time 900 $MOVES -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Content-Type: application/octet-stream" --data-binary "@$1" "$(pool_url uploads)/$id/assets?name=$2" > /dev/null 2>&1
 }
 # Each asset of the pool named <name...> gone.
 pool_off() {
@@ -710,9 +710,10 @@ at_once() { # <count> <command...>
   for n in "${on[@]}"; do wait "$n" || s=1; done
   return $s
 }
-# The part <n> of the pack <pack> put from <dir>, or brought there; one that did not go up whole is put once more.
-part_up() { local p; p=$(printf '%s/part.%03d' "$1" "$3"); pool_up "$p" "$2.$3" || { pool_off "$2.$3"; pool_up "$p" "$2.$3"; }; }
-part_down() { pool_down "$2.$3" > "$(printf '%s/part.%03d' "$1" "$3")"; }
+# The part <n> of the pack <pack> put from <dir>, or brought there; one that did not go up whole is put again, PART_TRIES times in all.
+PART_TRIES=4
+part_up() { local p t; p=$(printf '%s/part.%03d' "$1" "$3"); for t in $(seq $PART_TRIES); do ! pool_up "$p" "$2.$3" || return 0; pool_off "$2.$3"; done; return 1; }
+part_down() { pool_down "$2.$3" "$(printf '%s/part.%03d' "$1" "$3")"; }
 # A ROOT IS PUT AS PACKS: each holds the files no pack before it does, the full one first, so what a landing brought is all it sends.
 # Every pack holds the compiler of its commit too. What the pool says of <commit>, as `trunk-<commit>`: `packs <root> <MB> <sha256>`,
 # the compiler's, then a line a pack, `<pack> <parts> <MB>`. An older script put one pack and a line, `<stamp> <parts> <root> <MB>
