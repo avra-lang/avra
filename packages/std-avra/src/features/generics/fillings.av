@@ -11,11 +11,18 @@ use @std.engine.marks.{least, question}
 use @std.syntax.{FN, NULLABLE, SyntaxType}
 use calls.{called_name}
 use called.{AvraCalled, AvraTypedFile as CalledFile, call_span}
-use features.generics.calls.{AvraPackage as GenericPackage, AvraTypedFile as GenericFile}
+use features.generics.calls.{
+    AvraGenericCalled,
+    AvraPackage as GenericPackage,
+    AvraTypedFile as GenericFile,
+    trait_bound,
+    unfilled_yet,
+}
+use features.generics.widened.{AvraPackage as WidenedPackage}
 use homes.{PRELUDE}
 use packages_read.{AvraPackage as ReadPackage}
-use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraVoice, voiced_at}
-use layouts.{LANGUAGE_TYPES, LIST, avra_defaulted, parametric}
+use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraVoice, SELF_TYPE, voiced_at}
+use layouts.{LANGUAGE_TYPES, LIST}
 use package.{AvraPackage}
 use filling_asks.{AvraAskedOf, AvraFillingLaw, filling_law}
 use types.{AvraFileRead, AvraLayers, AvraTypedFile}
@@ -24,9 +31,9 @@ use types.{AvraFileRead, AvraLayers, AvraTypedFile}
 @Encoded
 export type AvraFillingAsk = { law: string, of: AvraAskedOf, at: int = 0 }
 
-/// A call at `at` of the generic `callee`, and what fills each of its parameters.
+/// A call at `at` of the generic `callee`, what fills each of its parameters, and whether it runs a trait's own fn.
 @Encoded
-export type AvraFilledCall = { at: int, callee: AvraSymbol, fills: Map<int, SyntaxType> }
+export type AvraFilledCall = { at: int, callee: AvraSymbol, fills: Map<int, SyntaxType>, of_trait: bool = false }
 
 /// WHAT TYPING NOTES OF A BODY'S FILLINGS: what it asks of its own parameters, and each call of a generic: another
 /// package's only where that asks something its filling cannot do, or that a parameter of the body decides.
@@ -51,32 +58,37 @@ export impl AvraTypedFile {
     /// What typing notes of this file's fillings; none where it calls no generic and is none.
     fn fillings_noted() -> AvraFillings? {
         let nodes = 0..self.typed.slots.length
-        let generic = !self.binders.binders.is_empty() &&
-            nodes.any((e) -> parametric(self.typed.type_at(e)))
+        let of_trait = self.trait_declared()
+        let bound = trait_bound(
+            if of_trait == null { [] } else { self.seen.params_of(of_trait!).map(self.head) },
+        )
+        let generic = (!self.binders.binders.is_empty() || of_trait != null) &&
+            nodes.any((e) -> unfilled_yet(bound(self.typed.type_at(e))))
         mut calls: List<AvraFilledCall> = []
         for e, callee in self.standing.callees {
             if callee < 0 { continue }
-            let read? = self.called_at(e) else { continue }
-            if read.scheme.names.is_empty() { continue }
-            let symbol? = self.symbol_called(read) else { continue }
-            let owed = self.call_owed(e, read, symbol)
+            let c = if self.plainly_called(e) { null } else { self.generic_called(e) }
+            let owed = if c == null { null } else { self.call_owed(e, c!.mapped(bound)) }
             if owed != null { calls.push(owed!) }
-            if read.scheme.ty.args().any((s) -> avra_defaulted(s) != null) {
-                let c? = self.generic_called(e) else { continue }
-                for left in self.defaults_left(e, c) { calls.push(AvraFilledCall { at: e, callee: left.symbol, fills: left.fills }) }
+            for left in self.defaults_left(e) {
+                calls.push(
+                    AvraFilledCall { at: e, callee: left.symbol, fills: left.mapped(bound).fills },
+                )
             }
         }
-        let asks = if generic { [a with { at: e } for e in nodes for a in self.asked_here(e) if a.of.types.any(parametric)] } else { [] }
+        let asks = if generic { [AvraFillingAsk { law: a.law, of: of, at: e } for e in nodes for a in self.asked_here(e) for of in [a.of.mapped(bound)] if of.types.any(unfilled_yet)] } else { [] }
         if asks.is_empty() && calls.is_empty() { null } else { AvraFillings { asks: asks, calls: calls } }
     }
 
-    /// The call `c` at `e` of the generic `symbol`; none where its filling can do all that is asked of it, as far as typing tells.
-    fn call_owed(e: int, c: AvraCalled, symbol: AvraSymbol) -> AvraFilledCall? {
-        if symbol.package == PRELUDE && self.fills_plainly(c) { return null }
-        let asked = self.asked_elsewhere(symbol)
+    /// The call at `e` of the generic `c`; none where its filling can do all that is asked of it, as far as typing tells.
+    fn call_owed(e: int, c: AvraGenericCalled) -> AvraFilledCall? {
+        let asked = self.asked_elsewhere(c.symbol)
+        let call = AvraFilledCall { at: e, callee: c.symbol, fills: c.fills, of_trait: c.of_trait }
+        if c.of_trait &&
+            asked != null &&
+            AvraPackage { name: c.symbol.package! }.runs_endlessly(c.symbol) != null { return call }
         if asked?.is_empty() ?? false { return null }
-        let call = AvraFilledCall { at: e, callee: symbol, fills: self.call_fills(c) }
-        let later = asked == null || call.fills.values().any(parametric)
+        let later = asked == null || call.fills.values().any(unfilled_yet)
         if later || call.owed(asked!).any((a) -> a.unmet(self.seen) != null) { call } else { null }
     }
 
@@ -87,6 +99,15 @@ export impl AvraTypedFile {
         let of? = symbol.package else { return null }
         let other = AvraPackage { name: of }
         if other.links_to(home) { null } else { other.asks_of(symbol) }
+    }
+
+    /// Whether the step `e` calls a fn the prelude writes and fills it with plain types, which can do all that any asks.
+    fn plainly_called(e: int) -> bool {
+        let c? = self.called_at(e) else { return true }
+        if c.scheme.names.is_empty() { return c.member?.default_of == null && c.receiver?.head() != SELF_TYPE }
+        self.symbol_called(c)?.package == PRELUDE &&
+            c.member?.default_of == null &&
+            self.fills_plainly(c)
     }
 
     /// Whether the call `c` fills each parameter with a plain type.
@@ -127,8 +148,8 @@ export impl AvraPackage {
         let b? = self.generic_noted(symbol) else { return [] }
         let inside = (at: int) -> at >= b.from && at <= b.to
         let own = [a with { of: a.of with { by: called_name(symbol) } } for a in b.noted.asks if inside(a.at) && a.of.seat == symbol.defaulted]
-        let called = [a for c in b.noted.calls if inside(c.at) && c.fills.values().any(parametric) for a in self.asked_by_call(c)]
-        [AvraFillingAsk { law: a.law, of: of } for a in own.concat(called) for of in [a.of.mapped((t) -> t.paramed(b.names, []))] if of.open() && of.types.all(depth(it) <= DEEPEST)]
+        let called = [a for c in b.noted.calls if inside(c.at) && c.fills.values().any(unfilled_yet) for a in self.asked_by_call(c)]
+        [AvraFillingAsk { law: a.law, of: of } for a in own.concat(called) for of in [a.of.mapped(b.params.placed)] if of.open() && of.types.all(depth(it) <= DEEPEST)]
             .distinct_by((a) -> a with { of: a.of with { by: "" } })
     }
 
@@ -150,7 +171,7 @@ export impl AvraFilledCall {
 
 export impl AvraFillingAsk {
     /// Whether no parameter decides what it is asked of.
-    fn closed() -> bool { !self.of.open() && !self.of.types.any(parametric) }
+    fn closed() -> bool { !self.of.open() && !self.of.types.any(unfilled_yet) }
 
     /// Why the types it is asked of cannot give it, as `seen` declares them; none where they do.
     fn unmet(seen: AvraLayers) -> AvraVoice? { (laws_by_name().get(self.law)!.unfit)(seen, self.of) }

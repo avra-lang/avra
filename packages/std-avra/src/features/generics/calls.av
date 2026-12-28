@@ -3,50 +3,140 @@
 //!
 //! COST: one typing of a generic's definition, kept by its symbol.
 use @std.engine.marks.{question, whole}
-use @std.syntax.{SyntaxTree, SyntaxType, param_word}
+use @std.syntax.{
+    NULLABLE,
+    SyntaxBinder,
+    SyntaxHead,
+    SyntaxTree,
+    SyntaxType,
+    made_type,
+    param_type,
+    param_word,
+}
 use avra.{AvraFn_, AvraStep}
-use called.{AvraTypedFile as CalledFile, member_symbol}
+use called.{AvraCallRead, AvraCalled, AvraTypedFile as CalledFile, member_symbol}
 use features.generics.fillings.{AvraFillings}
-use items.{AvraScheme, AvraSpan, AvraSymbol, AvraTypeMember, avra_span, statements}
-use layouts.{avra_defaulted, avra_seats, seat_word}
+use items.{AvraScheme, AvraSpan, AvraSymbol, SELF_TYPE, avra_span, fns_held, statements}
+use layouts.{DYN_HEAD, avra_defaulted, avra_seats, parametric, seat_word}
 use lowers.{AvraInstanceCall}
 use package.{AvraPackage, defining}
 use seats_filled.{AvraTypedFile as FilledFile}
-use types.{AvraTypedFile}
+use types.{AvraLayers, AvraTypedFile}
 
-/// A generic called: the word that names it, its scheme and its symbol, and the type each of its parameters is filled with.
-export type AvraGenericCalled = { name: string, scheme: AvraScheme, symbol: AvraSymbol, fills: Map<int, SyntaxType> }
+/// A generic called: the word that names it, its scheme and its symbol, the type each of its parameters is filled with, and
+/// whether it is a trait's own.
+export type AvraGenericCalled = {
+    name: string,
+    scheme: AvraScheme,
+    symbol: AvraSymbol,
+    fills: Map<int, SyntaxType>,
+    of_trait: bool = false,
+}
 
-/// The body of a generic fn, typed: its nodes run from `from` up to `to`, and `names` holds the place of each parameter.
-export type AvraGenericBody = { typed: AvraTypedFile, from: int, to: int, names: Map<string, int> }
+/// The parameters of a generic fn: the place of each by its word, past them `Self` where a trait declares the fn.
+export type AvraGenericParams = { names: Map<string, int>, of_trait: bool }
 
-/// What typing notes of the body of a generic fn: its nodes run from `from` up to `to`, and `names` holds the place of each
-/// parameter.
-export type AvraGenericNoted = { noted: AvraFillings, from: int, to: int, names: Map<string, int> }
+/// The body of a generic fn, typed: its nodes run from `from` up to `to`.
+export type AvraGenericBody = { typed: AvraTypedFile, from: int, to: int, params: AvraGenericParams }
+
+/// What typing notes of the body of a generic fn: its nodes run from `from` up to `to`.
+export type AvraGenericNoted = { noted: AvraFillings, from: int, to: int, params: AvraGenericParams }
 
 export impl AvraTypedFile {
     /// Where the node `e` stands in this file as written.
     fn span_at(e: int) -> AvraSpan { avra_span(self.source.span_of(self.meant.origins[e])) }
 
-    /// The generic fn the step `e` calls; none where it calls none, or one no declaration names.
+    /// The generic fn the step `e` calls, a trait's own where the call runs the one it writes; none where it calls none, or one
+    /// no declaration names.
     fn generic_called(e: int) -> AvraGenericCalled? {
         let c? = self.called_at(e) else { return null }
+        let of = if self.runs_itself(c) || c.member?.default_of != null { self.trait_applied(c) } else { null }
+        if of != null { return self.trait_called(c, of!) }
         if c.scheme.names.is_empty() { return null }
         let symbol? = self.symbol_called(c) else { return null }
         AvraGenericCalled { name: c.name, scheme: c.scheme, symbol: symbol, fills: self.call_fills(c) }
     }
 
-    /// The default of each seat of a type a parameter decides that the call `e` of the generic `c` leaves alone, as a generic
-    /// called: filled as its fn is.
-    fn defaults_left(e: int, c: AvraGenericCalled) -> List<AvraGenericCalled> {
+    /// The trait this file declares; none where it declares none.
+    fn trait_declared() -> SyntaxHead? {
+        let name? = statements(self.meant.tree).find_map((s) -> s.decl()?.trait_()?.name()) else { return null }
+        self.head(name)
+    }
+
+    /// Whether `c` is a trait's own fn calling itself on its receiver: the one call of a `Self` whose body is known, as an `impl` may
+    /// write any other of the trait's.
+    fn runs_itself(c: AvraCalled) -> bool {
+        c.receiver?.head() == SELF_TYPE &&
+            statements(self.meant.tree).any(
+                (s) -> s.decl()?.trait_() != null &&
+                    fns_held(s.decl()!).any(
+                        (f) -> f.word()?.written() == c.name &&
+                            c.at < f.at &&
+                            c.at > f.at - self.meant.tree.size(f.at),
+                    ),
+            )
+    }
+
+    /// The trait whose fn's seats the call `c` fills, over what fills the trait there: the one its box or its bound applies, the one
+    /// around it, or the one its receiver's `impl` fills; none where a trait gives it none.
+    fn trait_applied(c: AvraCalled) -> SyntaxType? {
+        let on = c.receiver?.head()
+        if on == DYN_HEAD { return c.receiver!.args().first() }
+        let around = if on == SELF_TYPE { self.trait_declared() } else { null }
+        if around != null {
+            return made_type(
+                around!,
+                self.seen.params_of(around!).map((p) -> made_type(self.head(p))),
+            )
+        }
+        let of = c.member?.default_of ?? c.member?.seats_of
+        if of == null { return if on == null { null } else { self.seen.bound_giving(on!, c.name) } }
+        let read = self.call_fills(c)
+        made_type(of!, c.member!.filled.map((t) -> t.mapped_params((i) -> read.get(i))))
+    }
+
+    /// The fn the trait `of` declares by the name `c` calls, as a generic called: its parameters the trait's, then its own, then
+    /// `Self`. None where `of` declares none.
+    fn trait_called(c: AvraCalled, of: SyntaxType) -> AvraGenericCalled? {
+        let head? = of.head() else { return null }
+        let theirs? = self.seen.members_of(head, c.name).first() else { return null }
+        let own = self.seen.params_of(head).length
+        let past = c.scheme.names.length - theirs.scheme.names.length
+        mut fills: Map<int, SyntaxType> = {}
+        for i, t in of.args() { fills.set(i, t) }
+        for i, t in self.call_fills(c) { if i - past >= own { fills.set(i - past, t) } }
+        if c.receiver != null { fills.set(theirs.scheme.names.length, c.receiver!) }
+        AvraGenericCalled { name: c.name, scheme: theirs.scheme, symbol: member_symbol(head, theirs), fills: fills, of_trait: true }
+    }
+
+    /// The member the call `read` makes of a `dyn` box's trait; none where it is on no box.
+    fn boxed_called(read: AvraCallRead) -> AvraCalled? {
+        let m? = read.member else { return null }
+        let callee? = self.callee_of(read.at) else { return null }
+        let before? = self.beside(callee) else { return null }
+        let own = self.typed.type_at(before)
+        let box = if own.head() == NULLABLE { own.args()[0] } else { own }
+        if box.head() != DYN_HEAD { return null }
+        AvraCalled { name: m.member.name, scheme: m.member.scheme, from: 1, at: callee, receiver: box, member: m.member }
+    }
+
+    /// The default of each seat of a type a parameter decides that the call `e` leaves alone, as a generic called: the trait's
+    /// whose seats the member it calls wears, where the member's own `impl` writes none.
+    fn defaults_left(e: int) -> List<AvraGenericCalled> {
         let read = self.call_read(e)
-        let called? = read.called else { return [] }
-        let seats = avra_seats(c.scheme.ty).drop(called.from)
-        let open = [j for j, s in seats if !(avra_defaulted(s)?.params() ?? []).is_empty()]
+        let c? = read.called ?? self.boxed_called(read) else { return [] }
+        let seats = avra_seats(c.scheme.ty)
+        if !seats.any((s) -> avra_defaulted(s) != null) { return [] }
+        let of = self.trait_applied(c)
+        let its = if of == null { null } else { self.trait_called(c, of!) }
+        let own = self.generic_called(e)
+        let written = c.member?.defaults ?? []
+        let wearing = (j: int) -> if its == null || written.contains(j) { own } else { its }
+        let open = [j for j in 0..seats.length - c.from for g in [wearing(j)] if g != null && asks_seat(g!, j + c.from)]
         if open.is_empty() { return [] }
         let given = self.fillings(read).map(it.seat).concat(self.fields_spread(e))
-        let names = c.scheme.seats.drop(called.from)
-        [self.default_called(c, called.member, j) for j in open if !given.contains(seat_word(names, j))]
+        let names = c.scheme.seats.drop(c.from)
+        [g! with { symbol: g!.symbol with { defaulted: j } } for j in open if !given.contains(seat_word(names, j)) for g in [wearing(j)] if g != null]
     }
 
     /// The fields the records spread into the call `e` give its seats by name.
@@ -55,29 +145,51 @@ export impl AvraTypedFile {
         let laying = self.seen.laying()
         [f.name for a in AvraStep { tree: self.meant.tree, at: e }.argument() for s in [a.spread()] if s != null for h in [laying.seen(self.typed.type_at(s!.at)).head()] if h != null for f in laying.fields_of(h!) ?? []]
     }
+}
 
-    /// The default of the seat `at` of the generic `c`, the member `m` where it is one, as a generic called: the trait's whose
-    /// seats a member wears where the member's own `impl` writes none, whose own parameters are the member's last.
-    fn default_called(c: AvraGenericCalled, m: AvraTypeMember?, at: int) -> AvraGenericCalled {
-        let own = c with { symbol: c.symbol with { defaulted: at } }
-        let of = m?.seats_of
-        if of == null || m!.default_of != null || m!.defaults.contains(at) { return own }
-        let theirs? = self.seen.members_of(of!, m!.name).first() else { return own }
-        let past = c.scheme.names.length - theirs.scheme.names.length
-        mut fills: Map<int, SyntaxType> = {}
-        for i, t in c.fills { if i - past >= self.seen.params_of(of!).length { fills.set(i - past, t) } }
-        c with { scheme: theirs.scheme, symbol: member_symbol(of!, theirs) with { defaulted: at }, fills: fills }
-    }
-
-    /// The scheme the fn `symbol` is declared under, as this file sees it.
-    fn scheme_of(symbol: AvraSymbol) -> AvraScheme? {
-        let head? = symbol.head else { return null }
-        if symbol.member == null { self.seen.signature(head) } else { self.seen.members_of(head, symbol.member!).first()?.scheme }
+impl AvraLayers {
+    /// The bound of the type parameter `t` whose trait declares the member `n`, as it is applied there.
+    fn bound_giving(t: SyntaxHead, n: string) -> SyntaxType? {
+        (self.first(t, it.bounded != null)?.bounded ?? []).find(
+            (b) -> b.head() != null && !self.members_of(b.head()!, n).is_empty(),
+        )
     }
 }
 
+/// The parameters of the fn `symbol`, as `seen` declares it; none where it takes none.
+fn params_of_fn(seen: AvraLayers, symbol: AvraSymbol) -> AvraGenericParams? {
+    let head? = symbol.head else { return null }
+    let scheme = if symbol.member == null { seen.signature(head) } else { seen.members_of(head, symbol.member!).first()?.scheme }
+    let names = scheme?.names ?? []
+    let of_trait = symbol.member != null && seen.any(head, it.trait)
+    if names.is_empty() && !of_trait { null } else { AvraGenericParams { names: places_of(names), of_trait: of_trait } }
+}
+
+export impl AvraGenericCalled {
+    /// It with what fills each of its parameters as `f` reads it.
+    fn mapped(f: fn(SyntaxType) -> SyntaxType) -> AvraGenericCalled { self with { fills: self.fills.map_values(f) } }
+}
+
+/// A type as the body of a trait over the parameters `own` reads it: each of them, which stands there by its name alone, bound as
+/// a fn's own is.
+export fn trait_bound(own: List<SyntaxHead>) -> fn(SyntaxType) -> SyntaxType {
+    (t) -> own.fold(
+        t,
+        (read, h) -> read.at_head(h, made_type(SyntaxHead.Bound(h.name(), SyntaxBinder { at: -1 }))),
+    )
+}
+
+/// Whether the seat `at` of the generic `g` has a default a parameter of it decides the type of.
+fn asks_seat(g: AvraGenericCalled, at: int) -> bool {
+    let s? = avra_seats(g.scheme.ty).get(at) else { return false }
+    !(avra_defaulted(s)?.params() ?? []).is_empty()
+}
+
+/// Whether what fills a parameter, the `Self` of a trait among them, decides the type `t`.
+export fn unfilled_yet(t: SyntaxType) -> bool { parametric(t) || t.heads().contains(SELF_TYPE) }
+
 /// Whether a type `t` is made of holds a type parameter.
-export fn holds_param(t: SyntaxType) -> bool { t.args().any((a) -> a.heads().any((h) -> h is .Bound(_, _))) }
+export fn holds_param(t: SyntaxType) -> bool { t.args().any(unfilled_yet) }
 
 export impl AvraPackage {
     /// The body of the generic fn `symbol`, which this package declares; none where it declares none of that name, or one that
@@ -87,9 +199,8 @@ export impl AvraPackage {
         let texts = self.definition_texts(d)
         let t = self.typed_kept(d.file, texts)
         let f? = self.fn_of(d, symbol, t.meant.tree)?.f ?? component_fn(t.meant.tree, symbol) else { return null }
-        let names = t.scheme_of(symbol)?.names ?? []
-        if names.is_empty() { return null }
-        AvraGenericBody { typed: t, from: f.at - t.meant.tree.size(f.at) + 1, to: f.at, names: places_of(names) }
+        let params? = params_of_fn(t.seen, symbol) else { return null }
+        AvraGenericBody { typed: t, from: f.at - t.meant.tree.size(f.at) + 1, to: f.at, params: params }
     }
 
     /// What typing notes of the body of the generic fn `symbol`, which this package declares; none where it notes nothing, or
@@ -100,12 +211,8 @@ export impl AvraPackage {
         let noted? = read.types.fillings else { return null }
         let tree = read.meant.tree
         let f? = self.fn_of(d, symbol, tree)?.f ?? component_fn(tree, symbol) else { return null }
-        let head? = symbol.head else { return null }
-        let seen = self.file_layers(d.file)
-        let scheme = if symbol.member == null { seen.signature(head) } else { seen.members_of(head, symbol.member!).first()?.scheme }
-        let names = scheme?.names ?? []
-        if names.is_empty() { return null }
-        AvraGenericNoted { noted: noted, from: f.at - tree.size(f.at) + 1, to: f.at, names: places_of(names) }
+        let params? = params_of_fn(self.file_layers(d.file), symbol) else { return null }
+        AvraGenericNoted { noted: noted, from: f.at - tree.size(f.at) + 1, to: f.at, params: params }
     }
 
     /// Each call the body of the generic fn `symbol` makes of a generic, what fills it read in its own parameters.
@@ -114,13 +221,13 @@ export impl AvraPackage {
         let home = symbol.package ?? self.name
         if home != self.name { return AvraPackage { name: home }.generic_calls(symbol) }
         let b? = self.generic_body(symbol) else { return [] }
-        let names = b.names.keys().map(it.replace("'", ""))
+        let names = b.params.words()
         [AvraInstanceCall {
             caller: symbol,
             own: [i for i in 0..names.length],
             own_names: names,
             callee: c!.symbol,
-            fills: b.placed_all(c!.fills),
+            fills: b.params.placed_all(c!.fills),
             symbol: c!.symbol,
             within: symbol,
             span: b.typed.span_at(e),
@@ -128,9 +235,18 @@ export impl AvraPackage {
     }
 }
 
-impl AvraGenericBody {
-    /// The type `t`, each word that names a parameter of this fn read as the parameter.
-    fn placed(t: SyntaxType) -> SyntaxType { t.paramed(self.names, []) }
+export impl AvraGenericParams {
+    /// Each by its word, in order.
+    fn words() -> List<string> {
+        let own = self.names.keys().map(it.replace("'", ""))
+        if self.of_trait { own.concat([SELF_TYPE.name()]) } else { own }
+    }
+
+    /// The type `t`, each word that names one of them read as the parameter.
+    fn placed(t: SyntaxType) -> SyntaxType {
+        let named = t.paramed(self.names, [])
+        if self.of_trait { named.at_head(SELF_TYPE, param_type(self.names.length)) } else { named }
+    }
 
     /// `fills`, each type `placed`.
     fn placed_all(fills: Map<int, SyntaxType>) -> Map<int, SyntaxType> {

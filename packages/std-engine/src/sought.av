@@ -1,0 +1,108 @@
+//! WHAT IS OWED UNDER A PLACE ASKED: which of all that is owed it may rest on, looked for down its reads. That may be the whole
+//! graph, so no search reads more than `READS_MOST`; and one that came to so much says from which turn on every other would.
+
+/// How many reads are looked at for what an asked place rests on, before it is taken to rest on anything.
+const READS_MOST: int = 300
+
+/// What is `owed` of what a place rests on, and every place `seen` for that, itself among them, where the `whole` of it was.
+type EngineUnder = { owed: List<int>, seen: List<int>, whole: bool }
+
+/// What is owed `under` a place asked, of a turn no earlier than `least`; and the latest turn from which there is known to be too
+/// much to look under. One more owed or in doubt makes it no less.
+type EngineSought = { least: int = MOST_TURN, under: EngineUnder = EngineUnder { owed: [], seen: [], whole: false }, cut: int = -1 }
+
+impl EngineSought {
+    /// Whether nothing at all is.
+    fn clear() -> bool { self.under.whole && self.under.owed.is_empty() }
+
+    /// What is known of it still once more is owed.
+    fn owed_more() -> EngineSought { EngineSought { cut: self.cut } }
+}
+
+/// The one of `open` of the latest turn, no longer among them. As many steps as it holds, which `READS_MOST` bounds.
+fn latest_taken(open: Cell<List<EngineAside>>) -> EngineAside {
+    mut at = 0
+    for i in 1..open.get().length { if open.get()[i].turn > open.get()[at].turn { at = i } }
+    let latest = open.get()[at]
+    let last = popped(open)
+    if at < open.get().length { open.set_at(at, last) }
+    latest
+}
+
+impl EngineGraph {
+    /// What is owed that `place` rests on, of a turn no earlier than `least`. Looked for down its reads, past none before
+    /// that, nor one trusted, which rests on nothing owed. One that takes more than `most` reads to look
+    /// under is not looked at to the end.
+    fn owed_under(place: int, least: int, clear: Map<int, bool> = {}, most: int = READS_MOST) -> EngineUnder {
+        let owed = self.owed
+        mut found: List<int> = []
+        mut met: Map<int, bool> = {}
+        mut open = [place]
+        mut at = 0
+        mut reads = 0
+        while at < open.length {
+            reads = reads + self.read_count(open[at]) + 1
+            if reads > most || !self.looked(self.read_count(open[at]) + 1) { return EngineUnder { owed: found, seen: [], whole: false } }
+            for i in 0..self.read_count(open[at]) {
+                let r = self.read_at(open[at], i)
+                if self.turn_of(r) < least || owed.trusted.has(r) || met.has(r) || clear.has(r) { continue }
+                met.set(r, true)
+                if owed.waiting.has(r) { found.push(r) }
+                open.push(r)
+            }
+            at = at + 1
+        }
+        EngineUnder { owed: found, seen: open, whole: true }
+    }
+
+    /// What is owed that `place` rests on, of a turn no earlier than `least`, `was` known before. Each place is met by the way
+    /// whose earliest turn is the latest there is, and the latest first (the widest path, by Dijkstra's order): so where it comes to
+    /// more than `most` reads, that much rests on turns no earlier than the one met last, and no search from there or before it is less.
+    fn sought_under(place: int, least: int, was: EngineSought, most: int = READS_MOST) -> EngineSought {
+        let open = Cell.new([EngineAside { place: place, turn: MOST_TURN }])
+        mut found: List<int> = []
+        mut met: Map<int, bool> = {}
+        mut reads = 0
+        while !open.get().is_empty() {
+            let next = latest_taken(open)
+            if met.has(next.place) { continue }
+            met.set(next.place, true)
+            if next.place != place && self.owed.waiting.has(next.place) { found.push(next.place) }
+            let count = self.read_count(next.place)
+            reads = reads + count + 1
+            if reads > most || !self.looked(count + 1) { return EngineSought { cut: [next.turn, was.cut].max()! } }
+            for i in 0..count {
+                let r = self.read_at(next.place, i)
+                let turn = [next.turn, self.turn_of(r)].min()!
+                if turn < least || self.owed.trusted.has(r) || met.has(r) {
+                    // on a cycle with itself
+                    if r == place && turn >= least && self.owed.waiting.has(r) && !found.contains(r) { found.push(r) }
+                    continue
+                }
+                open.push(EngineAside { place: r, turn: turn })
+            }
+        }
+        EngineSought { least: least, under: EngineUnder { owed: found, seen: met.keys(), whole: true }, cut: was.cut }
+    }
+
+    /// Whether `place` may rest on the owed `p`. Looked for once, `sought`, for all that is owed while no more comes to be; and
+    /// for each alone where that is too much to look under.
+    fn may_rest_on(place: int, p: int, sought: Cell<EngineSought>) -> bool {
+        let known = self.owed.clear_of.get().get(p) ?? Cell.new({})
+        if known.get().has(place) { return false }
+        let turn = self.turn_of(p)
+        // one set aside is owed too, and its turn may be before all that is asked now
+        let least = [turn, self.owed.least_aside.get()].min()!
+        if sought.get().least > least && sought.get().cut < least { sought.set(self.sought_under(place, least, sought.get())) }
+        let all = sought.get()
+        if all.least <= least { return all.under.owed.contains(p) }
+        // too much from its own turn on, and nothing known clear of it
+        if all.cut >= turn && known.get().is_empty() { return true }
+        let under = self.owed_under(place, turn, known.get())
+        if !under.whole || under.owed.contains(p) { return true }
+        // `p` asked of itself says nothing for what reads it
+        for s in under.seen { if s != p { known.put(s, true) } }
+        self.owed.clear_of.put(p, known)
+        false
+    }
+}

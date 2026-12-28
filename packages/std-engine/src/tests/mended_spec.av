@@ -1,10 +1,13 @@
 // A store that lost octets of what it kept: each process over it answers as one over a whole store does. Octets lost
 // read as zeros, so a run of them is put into the one segment a first process wrote.
-use @std.engine.engine.{Engine, engine}
+use @std.engine.encoding.{EngineBroken}
+use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.hash.{hash, hashes_of}
 use @std.engine.marks.{by_key, definitions, question, whole}
-use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+use @std.engine.mended.{answer_owned}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store, memory_store}
 use @std.io.{list_dir, make_dirs, read_bytes, write_bytes}
+use @std.meta.{contained}
 use @std.test.{in_folder, same, must}
 
 /// Row `i`: its words.
@@ -168,6 +171,62 @@ spec "what a store says of octets it lost" {
         same(
             "${blobs_after(32, 37)} / ${blobs_after(56, 59)} / ${blobs_after(32, 88)}",
             "1 2 3 / 1 2 3 / 2 1 3",
+        )
+    }
+}
+
+/// How many times it read row 1 where it lies, its reader breaking the first `breaks` times.
+@question
+fn mended_in_place(breaks: int) -> int {
+    let reads = Cell.new(0)
+    in_force().read_in_place(
+        () -> {
+            let _ = mended_row(1)
+            reads.set(reads.get() + 1)
+            if reads.get() <= breaks { .Err(EngineBroken { at: 7 }) } else { .Ok(reads.get()) }
+        },
+    )
+}
+
+/// That, asked of a fresh engine; the trap where it ends in one.
+fn placed_breaking(breaks: int) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    match contained(() -> mended_in_place(breaks)) { .Ok(n) -> "${n}", .Err(why) -> why }
+}
+
+/// What `mended_row(1)` answers in a fresh engine, read by a reader that breaks its first `breaks` times, and how many
+/// times it read; the trap where it ends in one.
+fn read_breaking(breaks: int) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = mended_row(1)
+    let q = ctx.engine.done.get().last()!
+    let reads = Cell.new(0)
+    let said = contained(
+        () -> answer_owned(
+            q,
+            ctx.engine.asked_hash(q),
+            (v) -> {
+                reads.set(reads.get() + 1)
+                if reads.get() <= breaks { .Err(EngineBroken { at: 7 }) } else { .Ok(v.length > 0) }
+            },
+        ),
+    )
+    match said { .Ok(whole) -> "${whole} ${reads.get()}", .Err(why) -> why }
+}
+
+spec "an answer found whole after it did not read back" {
+    then "is read again, since another process gave it back" { same(read_breaking(1), "true 2") }
+    then "is a defect that names its question and its octets, where it is written the same again and breaks" {
+        same(
+            read_breaking(1000),
+            "what `@std.engine/src/tests/mended_spec.av:mended_row(1)` answers is written otherwise than it is read: 72 octets kept as e6fcf980ac34f38e914d5b23be911d60, which hash to e6fcf980ac34f38e914d5b23be911d60, the same when worked out again",
+        )
+    }
+    then "given back while a question reads it where it lies, is read again there" { same(placed_breaking(1), "2") }
+    then "read where it lies, is a defect that names who reads it and what, where it breaks again" {
+        same(
+            placed_breaking(1000),
+            "`@std.engine/src/tests/mended_spec.av:mended_in_place(1000)` breaks on what it reads where it lies, though every answer it read is whole, the last of 1: `@std.engine/src/tests/mended_spec.av:mended_row(1)`",
         )
     }
 }

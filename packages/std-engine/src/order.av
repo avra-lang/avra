@@ -89,17 +89,6 @@ fn taken(from: Cell<Map<int, Cell<List<EngineAside>>>>, place: int) -> List<Engi
     under
 }
 
-/// What is `owed` of what a place rests on, and every place `seen` for that, itself among them, where the `whole` of it was.
-type EngineUnder = { owed: List<int>, seen: List<int>, whole: bool }
-
-/// What is owed `under` a place asked, of a turn no earlier than `least`.
-type EngineSought = { least: int, under: EngineUnder }
-
-impl EngineSought {
-    /// Whether nothing at all is.
-    fn clear() -> bool { self.under.whole && self.under.owed.is_empty() }
-}
-
 /// `to`, of the reads of a place, were looked at, each known to stand but those left undecided: which of its `reads` those are, in
 /// order, the turn of each, no earlier than it is now, and `which` of them each place is. One found to stand since has no turn.
 /// Written in place.
@@ -677,55 +666,9 @@ impl EngineGraph {
         .Stood
     }
 
-    /// What is owed that `place` rests on, of a turn no earlier than `least`. Looked for down its reads, past none before
-    /// that, nor one trusted, which rests on nothing owed. One that takes more than `most` reads to look
-    /// under is not looked at to the end.
-    fn owed_under(place: int, least: int, clear: Map<int, bool> = {}, most: int = READS_MOST) -> EngineUnder {
-        let owed = self.owed
-        mut found: List<int> = []
-        mut met: Map<int, bool> = {}
-        mut open = [place]
-        mut at = 0
-        mut reads = 0
-        while at < open.length {
-            reads = reads + self.read_count(open[at]) + 1
-            if reads > most || !self.looked(self.read_count(open[at]) + 1) { return EngineUnder { owed: found, seen: [], whole: false } }
-            for i in 0..self.read_count(open[at]) {
-                let r = self.read_at(open[at], i)
-                if self.turn_of(r) < least || owed.trusted.has(r) || met.has(r) || clear.has(r) { continue }
-                met.set(r, true)
-                if owed.waiting.has(r) { found.push(r) }
-                open.push(r)
-            }
-            at = at + 1
-        }
-        EngineUnder { owed: found, seen: open, whole: true }
-    }
-
-    /// Whether `place` may rest on the owed `p`. Looked for once, `sought`, for all that is owed while no more comes to be; and
-    /// for each alone where that is too much to look under.
-    fn may_rest_on(place: int, p: int, sought: Cell<EngineSought?>) -> bool {
-        let known = self.owed.clear_of.get().get(p) ?? Cell.new({})
-        if known.get().has(place) { return false }
-        let turn = self.turn_of(p)
-        // one set aside is owed too, and its turn may be before all that is asked now
-        let least = [turn, self.owed.least_aside.get()].min()!
-        if (sought.get()?.least ?? MOST_TURN) > least { sought.set(EngineSought { least: least, under: self.owed_under(place, least) }) }
-        let all = sought.get()!.under
-        if all.whole { return all.owed.contains(p) }
-        // looked for from its own turn, and nothing known clear of it: what was too much then is too much now
-        if sought.get()!.least == turn && known.get().is_empty() { return true }
-        let under = self.owed_under(place, turn, known.get())
-        if !under.whole || under.owed.contains(p) { return true }
-        // `p` asked of itself says nothing for what reads it
-        for s in under.seen { if s != p { known.put(s, true) } }
-        self.owed.clear_of.put(p, known)
-        false
-    }
-
     /// The owed `p`, that nothing is sure to ask where `place` is asked, and each set aside for what it would ask: in doubt where
     /// `place` may rest on it. Answers those it does not rest on.
-    fn parted(place: int, p: int, sought: Cell<EngineSought?>) -> List<int> {
+    fn parted(place: int, p: int, sought: Cell<EngineSought>) -> List<int> {
         mut open = [p]
         mut elsewhere: List<int> = []
         mut doubted = false
@@ -735,13 +678,13 @@ impl EngineGraph {
             if self.may_rest_on(place, o, sought) {
                 self.left_in_doubt(o)
                 doubted = true
-                sought.set(null)
+                sought.set(sought.get().owed_more())
             } else {
                 elsewhere.push(o)
             }
         }
         // what read one in doubt is owed now, and may have its turn before all that was looked for since
-        if doubted { sought.set(null) }
+        if doubted { sought.set(sought.get().owed_more()) }
         elsewhere
     }
 
@@ -789,9 +732,6 @@ const WALK_SHARE: int = 8
 /// How many it may look at in the smallest graph it decides in: under a hundredth of a second.
 const LOOKS_LEAST: int = 75000
 
-/// How many reads are looked at for what an asked place rests on, before it is taken to rest on anything.
-const READS_MOST: int = 300
-
 /// After every place in the order.
 const MOST_TURN: int = 1 << 60
 
@@ -802,7 +742,7 @@ impl Engine {
         let graph = self.graph.get()
         let owed = graph.owed
         mut elsewhere: List<int> = []
-        let sought: Cell<EngineSought?> = Cell.new(null)
+        let sought = Cell.new(EngineSought {})
         while true {
             let p? = graph.next_owed(graph.turn_of(place)) else { break }
             if self.way_given() || !graph.looked(1) { break }
@@ -814,7 +754,7 @@ impl Engine {
                     graph.owed_again(elsewhere)
                     elsewhere = []
                     self.asked_ahead(p, () -> self.turn_taken(p, place))
-                    sought.set(null)
+                    sought.set(EngineSought {})
                 },
                 .Aside(under) -> {
                     // one `place` was found not to rest on is not asked for it: nothing waits for what that one asks
@@ -824,7 +764,7 @@ impl Engine {
                     graph.owed_again(elsewhere.concat([p]))
                     elsewhere = []
                     self.asked_ahead(first, () -> self.asked_whole(graph.key_at(first)))
-                    sought.set(null)
+                    sought.set(EngineSought {})
                     // on a cycle it is never trusted
                     if !owed.trusted.has(first) && graph.turn_under(p, place) is .After(_) { graph.left_in_doubt(p) }
                 },
@@ -832,7 +772,7 @@ impl Engine {
             }
             // it rests on nothing that is owed, or its reads are to say so: each other is left where it is, and waits for none,
             // which nobody may ask now
-            if graph.past_share(place) || (sought.get()?.clear() ?? false) {
+            if graph.past_share(place) || sought.get().clear() {
                 graph.none_aside()
                 break
             }

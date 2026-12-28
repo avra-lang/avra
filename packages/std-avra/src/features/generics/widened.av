@@ -1,10 +1,15 @@
 //! A GENERIC THAT CALLS ITSELF, THROUGH ANY IT CALLS, AT A WIDER TYPE wants an instance for every one it lowers: said at the
-//! call that widens it, whatever calls it.
+//! call that widens it, whatever calls it. A trait's own fn, which an `impl` may write another in place of, is said at each call
+//! that runs it.
 //!
-//! COST: one read of the calls typing noted of a generic; of a definition with one that widens a parameter, the calls beneath it once.
+//! COST: one read of the calls typing noted of a generic; of a definition with one that widens a parameter, or that runs a trait's
+//! own fn, the calls beneath it once. No other call reads the body of what it calls, so an edit of a generic wakes no caller.
+use @std.syntax.{SyntaxHead}
+use called.{call_span}
 use features.generics.endless.{cycles_of, expansive, looping, widens}
 use features.generics.calls.{AvraPackage as GenericPackage, holds_param}
-use items.{AvraSaid, AvraSymbol}
+use items.{AvraSaid, AvraSymbol, AvraVoice, voiced_at}
+use lowers.{AvraInstanceCall}
 use package.{AvraPackage}
 use package_laws.{AvraReaching, reach_law}
 use walks.{walked}
@@ -13,26 +18,47 @@ use walks.{walked}
 @reach_law
 fn widened_endlessly(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> {
     let noted? = d.read.types.fillings else { return [] }
-    if !noted.calls.any((c) -> c.fills.values().any(holds_param)) { return [] }
+    let run = [AvraRunEndless { at: c.at, of: c.callee.head, voice: v! } for c in noted.calls if c.of_trait for v in [p.runs_endlessly(c.callee)] if v != null]
+    let widening = noted.calls.any((c) -> c.fills.values().any(holds_param))
+    if run.is_empty() && !widening { return [] }
     let callers = p
         .resolution(d.file, d.texts, null)
         .sites
         .filter_map(it.caller)
         .map((c) -> c.declaring() with { lambdas: [], args: [] })
         .distinct()
-    callers.flat_map(p.widens_endlessly)
+    let around = callers.map(it.head)
+    [voiced_at(call_span(d.read, r.at), r.voice) for r in run if !around.contains(r.of)]
+        .distinct()
+        .concat(if widening { callers.flat_map(p.widens_endlessly) } else { [] })
 }
 
-impl AvraPackage {
-    /// Each call the body of the generic fn `symbol` makes that widens it on a cycle of calls back to it.
+/// A call, standing at `at`, that runs a fn of the trait `of` without end, and why.
+type AvraRunEndless = { at: int, of: SyntaxHead?, voice: AvraVoice }
+
+export impl AvraPackage {
+    /// Why the trait's own fn `symbol` has no end once it is run; none where it has one.
+    fn runs_endlessly(symbol: AvraSymbol) -> AvraVoice? {
+        let home = symbol.package ?? self.name
+        if home != self.name { return AvraPackage { name: home }.runs_endlessly(symbol) }
+        let found? = self.widening_beneath(symbol).first() else { return null }
+        expansive(found)
+    }
+
+    /// Each call the body of the generic fn `symbol` makes that widens it on a cycle of calls back to it: none of a trait's own.
     fn widens_endlessly(symbol: AvraSymbol) -> List<AvraSaid> {
-        let own = self.generic_calls(symbol)
-        if !own.any(widens(it)) { return [] }
-        let cycles = cycles_of(
-            walked([symbol], (s) -> self.generic_calls(s).map(it.callee))
-                .keys()
-                .flat_map(self.generic_calls),
-        )
-        [AvraSaid { span: c.span, voice: expansive(c) } for c in own if looping(c, cycles)]
+        if !self.generic_calls(symbol).any(widens(it)) { return [] }
+        let own = [AvraSaid { span: c.span, voice: expansive(c) } for c in self.widening_beneath(symbol) if c.caller == symbol]
+        if own.is_empty() || self.generic_noted(symbol)?.params?.of_trait == true { [] } else { own }
+    }
+
+    /// Each call the generic fn `symbol` makes, or one it reaches, that widens a generic on a cycle.
+    fn widening_beneath(symbol: AvraSymbol) -> List<AvraInstanceCall> {
+        let calls = walked([symbol], (s) -> self.generic_calls(s).map(it.callee))
+            .keys()
+            .flat_map(self.generic_calls)
+        if !calls.any(widens(it)) { return [] }
+        let cycles = cycles_of(calls)
+        calls.filter(looping(it, cycles))
     }
 }

@@ -61,6 +61,8 @@ export type SyntaxPrinter = {
     padded: List<bool>,
     /// The operators a run too long for its line breaks after.
     wraps: List<bool>,
+    /// The operators each of a run of which, too long for its line, begins a line.
+    leads: List<bool>,
     /// The kinds a text goes on in — a hole's opener, a foreign body — with nothing between: after them, and before.
     raw_after: List<bool>,
     raw_before: List<bool>,
@@ -96,6 +98,7 @@ impl syntax {
             around: glyphs.map((g) -> self.spacing.around.contains(g)),
             padded: padded,
             wraps: glyphs.map((g) -> self.tiers().flat_map(it.wraps).contains(g)),
+            leads: glyphs.map((g) -> self.tiers().flat_map(it.leads).contains(g)),
             raw_after: [raw.contains(k) || k < lex.roles.length && lex.roles[k].before_hole() for k in kinds],
             raw_before: [raw.contains(k) || k < lex.roles.length && lex.roles[k].after_hole() for k in kinds],
             plain: [!lex.literal(k) && !lex.breaks[k] for k in kinds],
@@ -714,7 +717,10 @@ impl SyntaxPrinting {
         let kids = self.kids(e)
         if kids.is_empty() { return at }
         if !laying.leads.is_empty() && kids.length > 1 { return self.chained(kids, laying, indent, at) }
-        if laying.folds && kids.length > 2 && self.printer.wraps[self.token(kids[1])] { return self.run(e, indent, at) }
+        if laying.folds && kids.length > 2 {
+            let operator = self.token(kids[1])
+            if self.printer.wraps[operator] || self.printer.leads[operator] { return self.run(e, operator, indent, at) }
+        }
         if self.token(kids[0]) >= 0 && self.printer.raw_after[self.token(kids[0])] {
             self.held = self.held + 1
             let after = self.through(kids, 0, kids.length, laying, indent, at)
@@ -838,24 +844,27 @@ impl SyntaxPrinting {
         self.after[g.last] = g.trailing
     }
 
-    /// The operation `e` and each its left side is of the same operator: on one line, or a line after each operator.
-    mut fn run(e: int, indent: int, at: int) -> int {
-        let kids = self.run_kids(e, self.token(self.kids(e)[1]))
+    /// The operation `e` of `operator` and each its left side is of it: on one line, or a line after each operator — begun
+    /// by it, where it leads.
+    mut fn run(e: int, operator: SyntaxTokenId, indent: int, at: int) -> int {
+        let kids = self.run_kids(e, operator)
+        let first = if self.printer.leads[operator] { 1 } else { 2 }
         let begun = self.begun
         let deeper = indent + INDENT_WIDTH
         mut column = deeper
         for i, k in kids {
             let t = self.heads[k]
-            if self.token(k) >= 0 && i % 2 == 1 {
-                column = self.said(t, indent, column + self.space[t])
-            } else {
-                if i > 0 { self.begin_forced(t, deeper) }
-                column = self.lay(k, deeper, deeper)
-            }
+            let begins = i >= first && (i - first) % 2 == 0
+            if begins { self.begin_forced(t, deeper) }
+            let start = if begins || i == 0 { deeper } else { column + self.space[t] }
+            column = if i % 2 == 1 { self.said(t, indent, start) } else { self.lay(k, deeper, start) }
         }
         let wide = self.width(self.heads[e], self.tails[e])
         if self.begun == begun && !self.passes(at, wide) { return at + wide }
-        for i, k in kids { if i > 0 && i % 2 == 0 && self.line[self.heads[k]] < 0 { self.begin(self.heads[k], deeper) } }
+        for i in first..kids.length {
+            let t = self.heads[kids[i]]
+            if (i - first) % 2 == 0 && self.line[t] < 0 { self.begin(t, deeper) }
+        }
         column
     }
 

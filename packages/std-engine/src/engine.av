@@ -165,6 +165,8 @@ export type Engine = {
     made: Cell<Map<string, EngineMade>> = Cell.new({}),
     /// The revision edits are numbered by: one bump for each move of what the world says.
     revision: Cell<int> = Cell.new(1),
+    /// What was found whole after it did not read back, and the turn it was looked at again in (`looks_again`).
+    looked_again: Cell<Map<EngineHash, int>> = Cell.new({}),
     listeners: Cell<List<fn(EngineEvent)>> = Cell.new([]),
     owners: Cell<Map<EngineHash, List<EngineFact>>> = Cell.new({}),
     /// The questions answering what this process did not work out whose rows, and those under them, are not looked for yet.
@@ -928,8 +930,6 @@ fn undefined_defect(q: EngineAsk) {
     )
 }
 
-fn unread_defect() { avra_trap("the engine kept bytes that do not read back as what was saved") }
-
 extern fn avra_trap(message: string)
 
 /// What a run answered, what it read, the rows it wrote, and the blobs it kept.
@@ -971,18 +971,14 @@ once fn default_engine() -> Engine { Engine.opened(memory_store(), []) }
 
 /// The value `bytes` the engine kept hold, read by `read`: an argument or an answer. Bytes it kept that don't read
 /// back are its defect. What read back rides a one-cell list, never a `T?`: `T` may itself be absent.
-export fn read_back<T>(bytes: Bytes, read: fn(EngineView) -> Result<T, EngineBroken>) -> T { read_viewed(viewed(bytes), read) }
-
-/// The value the view `v` of what the engine kept holds, read by `read` where it lies.
-fn read_viewed<T>(
-    v: Result<EngineView, EngineBroken>,
-    read: fn(EngineView) -> Result<T, EngineBroken>,
-) -> T {
-    let whole: List<T> = match v {
-        .Ok(v) -> match read(v) { .Ok(t) -> [t], .Err(_) -> [] },
-        .Err(_) -> [],
+export fn read_back<T>(bytes: Bytes, read: fn(EngineView) -> Result<T, EngineBroken>) -> T {
+    let whole: List<T> = match read_viewed(bytes, read) {
+        .Ok(t) -> [t],
+        .Err(b) -> {
+            avra_trap(handed_broken(in_force().asker(), bytes, b.at))
+            []
+        },
     }
-    if whole.is_empty() { unread_defect() }
     whole[0]
 }
 

@@ -1,13 +1,16 @@
 //! AN ANSWER THAT DOES NOT READ BACK IS WORKED OUT AGAIN. A store can lose octets: a file laid beside a run, a disk that
 //! filled or lost its power. What was kept is named by the hash of its octets, so an answer that does not decode is
-//! hashed, and one that is not what it is named by is let go, said by the store, and asked again. Octets that hash as
-//! they are named and still do not decode were written so, which is a defect and traps.
+//! hashed, and one that is not what it is named by is let go, said by the store, and asked again.
+//!
+//! ONE FOUND WHOLE AFTER ALL IS READ AGAIN BEFORE ANYBODY IS BLAMED. Processes over one store meet one loss together: the
+//! first gives back what was lost while another looks. One that does not decode then either was written for another reader,
+//! so it is worked out again and dropped. Where the same octets are written once more it is a defect, and traps.
 //!
 //! WHAT IS HELD TO ITS NAME, AND WHEN. A record's header is, at every lookup, by the C that finds it. Its octets are only
 //! where they do not decode: hashing each answer read would cost an edit more than it has to spend. So octets lost inside
 //! a record that decode all the same are read as they lie, until `avra3 --verify`, which hashes everything kept.
-use @std.engine.encoding.{EngineBroken, EngineView, Saved, saved_at}
-use @std.engine.hash.{EngineHash}
+use @std.engine.encoding.{EngineBroken, EngineView, Saved, saved_at, viewed}
+use @std.engine.hash.{EngineHash, hash}
 
 impl Engine {
     /// The octets of the blob `h`, which a kept answer names. Where the store lost it, every answer naming a blob the store lost
@@ -32,15 +35,40 @@ impl Engine {
     }
 
     /// `answer`, what `q` answers, let go by the store that lost octets of it and by whoever holds it, and `q` worked out
-    /// again: the hash of what it answers now, read by the question asking where that moved.
+    /// again: the hash of what it answers now, read by the question asking where that moved. One that lies here whole is to be
+    /// read once more as it is.
     fn mended(q: EngineAsk, answer: EngineHash) -> EngineHash {
-        if self.store.reads_back(answer) { unread_defect() }
+        let whole = self.store.reads_back(answer)
+        if whole && self.looks_again(answer, self.revision.get()) { return answer }
         self.store.let_go(answer)
-        if self.laid_again(q, answer) { return answer }
+        // one that lies whole says nothing by being written the same: its asker would break on it for ever
+        if !whole && self.laid_again(q, answer) { return answer }
         self.changed([q.key])
         let now = self.answer_of(q)
+        if whole && now == answer { avra_trap(written_otherwise(self.named(q), self.lying_said(now))) }
         if now != answer { self.read_noted(q.key, now) }
         now
+    }
+
+    /// Whether what is known as `h` is looked at once more in `turn`, which it is once.
+    fn looks_again(h: EngineHash, turn: int) -> bool {
+        if self.looked_again.get().get(h) == turn { return false }
+        self.looked_again.put(h, turn)
+        true
+    }
+
+    /// The question being worked out, as a defect names it.
+    fn asker() -> string {
+        let was = ran_aside()
+        defer ran_again(was)
+        let q? = self.frames.get().last()?.asking else { return "no question" }
+        self.named(q)
+    }
+
+    /// What lies here as `h`, as a defect tells it: how many octets, what they were kept as and what they hash to.
+    fn lying_said(h: EngineHash) -> string {
+        let lies? = self.store.blob(h) else { return "nothing lies here as ${h.spelled()}" }
+        "${lies.length} octets kept as ${h.spelled()}, which hash to ${hash(lies).spelled()}"
     }
 
     /// Whether `q`, its body run once more, answers `answer` again: its octets lie anew, and what it kept beside them. It is
@@ -110,3 +138,15 @@ fn asked_read<T>(q: EngineAsk, read: fn(Bytes) -> T?) -> T {
     in_force().misread(q)
     asked_read(q, read)
 }
+
+/// What is said of an answer to `asked` written twice as `lying`, which its reader never takes.
+fn written_otherwise(asked: string, lying: string) -> string { "what ${asked} answers is written otherwise than it is read: ${lying}, the same when worked out again" }
+
+/// What is said of `bytes` handed to `asker` that its reader breaks on at octet `at`.
+fn handed_broken(asker: string, bytes: Bytes, at: int) -> string { "the ${bytes.length} octets handed to ${asker}, which hash to ${hash(bytes).spelled()}, break its reader at octet ${at}" }
+
+/// The value `bytes` hold, read by `read` where it lies.
+fn read_viewed<T>(bytes: Bytes, read: fn(EngineView) -> Result<T, EngineBroken>) -> Result<
+    T,
+    EngineBroken,
+> { read(viewed(bytes)?) }
