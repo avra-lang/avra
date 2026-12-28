@@ -1,0 +1,72 @@
+// WHICH OF ITS SEATS A C BODY RETAINS, as clang resolved it: a call names its callee by the declaration clang bound, and an
+// argument the seat it reads by that seat's own, so each is told by identity and never by its spelling.
+use @std.c.{CPackage, CRefusal}
+use @std.c.clang.{Ask, Clang}
+
+/// A fn of C, and the seats its own body retains, in order.
+export type CKept = { name: string, seats: List<int> }
+
+/// What begins the name of every fn a row can name.
+const NAMED: string = "avra_"
+
+/// The fns that take a reference of the box they are handed.
+const RETAINS: List<string> = ["avra_rc_retain", "avra_retained"]
+
+/// The words that have clang say the bodies of the fns `NAMED` begins, each as a tree.
+const BODIES: List<string> = [
+    "-fsyntax-only",
+    "-fno-color-diagnostics",
+    "-Xclang",
+    "-ast-dump",
+    "-Xclang",
+    "-ast-dump-filter=${NAMED}",
+]
+
+/// Each fn of the C `c` whose body retains a seat.
+export fn seats_kept(c: CPackage) -> Result<List<CKept>, CRefusal> {
+    let clang = Clang.found(c.way)?
+    mut out: List<CKept> = []
+    for u in c.units() {
+        let root = u.root() ?? ""
+        let words = BODIES.concat(c.way.flags(root, u.path(), clang.apple)).concat([u.path()])
+        out = out.concat(kept_said(clang.answer(Ask { words: words, cwd: root }, u.path())?.out))
+    }
+    .Ok(out)
+}
+
+/// The fns the trees `said` tell of that retain a seat.
+export fn kept_said(said: string) -> List<CKept> {
+    [k for tree in said.split("Dumping ${NAMED}").drop(1) for k in [kept_by(tree.split("\n"))] if !k.seats.is_empty()]
+}
+
+/// The fn a tree of `lines` is, its name's rest on the first.
+fn kept_by(lines: List<string>) -> CKept {
+    let seats = lines.filter((l) -> l.starts_with("|-ParmVarDecl ")).map((l) -> l.split(" ")[1])
+    let read = [i for i, l in lines if RETAINS.any((r) -> l.contains(" Function 0x") && l.contains(" '${r}' "))]
+        .flat_map((i) -> handed(lines, i))
+    CKept {
+        name: "${NAMED}${lines[0].replace(":", "")}",
+        seats: [j for j, s in seats if read.contains(s)],
+    }
+}
+
+/// The seats read by what the call is handed whose callee stands on line `at`: the lines after it, as deep as its own child
+/// or deeper.
+fn handed(lines: List<string>, at: int) -> List<string> {
+    let deep = depth(lines[at]) - 1
+    lines
+        .drop(at + 1)
+        .take_while((l) -> depth(l) >= deep)
+        .filter_map(
+            (l) -> if l.contains(" ParmVar 0x") { l.split(" ParmVar ")[1].split(" ")[0] } else { null },
+        )
+}
+
+/// How deep a line of a tree stands, two characters a level; -1 of a line that says nothing.
+fn depth(line: string) -> int {
+    let octets = line.bytes()
+    ((0..line.length).find((i) -> !DRAWN.contains(octets.at(i))) ?? -2) / 2
+}
+
+/// The octets a tree is drawn with: a space, `-`, a grave accent and `|`.
+const DRAWN: List<int> = [32, 45, 96, 124]

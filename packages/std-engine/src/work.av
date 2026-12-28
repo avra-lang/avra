@@ -8,6 +8,7 @@ use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.path.{joined_path}
 use @std.process.{children_spent}
 use @std.process.spent.{ProcessSpent, spent_by_now}
+use @std.engine.workings.{EngineWorkingsLeft}
 use @std.engine.wrote.{EngineWrote, EngineWritten}
 
 /// How many reads a question makes, the code it ran among them, before its query's work names it: of the compiler's own, fewer
@@ -70,7 +71,7 @@ export alias EngineCpuMicros = int
 @Encoded
 export type EngineKeyed = {
     key: EngineHash,
-    /// Every read it made and what each saw, as one print: two workings that read the same are one work done twice.
+    /// A print of every read it made and what each saw: two workings that read the same are one work done twice.
     read: EngineHash,
     of: string,
     computed: int,
@@ -80,10 +81,6 @@ export type EngineKeyed = {
     named: string? = null,
     /// The kinds of process that worked it out, one bit each: `WORKED_IN_PARENT`, `WORKED_IN_CORE`, `WORKED_IN_CHILD`.
     by: int = 0,
-    /// What its reads saw, whichever questions they were, as one print, and what it answered: two questions told the same
-    /// that answer the same are one question asked two ways. None where it read nothing.
-    seen: EngineHash? = null,
-    answer: EngineHash? = null,
 }
 
 /// The process a build began with.
@@ -95,8 +92,9 @@ export const WORKED_IN_CORE: int = 2
 /// A child build a tool started.
 export const WORKED_IN_CHILD: int = 4
 
-/// How long one query's questions each took of their own: how many, the median, the 90th and 99th percentiles and the
+/// How long each working of one query's questions took of its own: how many, the median, the 90th and 99th percentiles and the
 /// most, the whole, and what its heaviest hundredth (one question at least) took.
+@Encoded
 export type EngineSpread = {
     of: string,
     count: int,
@@ -113,66 +111,21 @@ impl EngineSpread {
     fn family() -> string { self.of.split(":").last() ?? self.of }
 }
 
-/// The spread of `times`, each question's own time, of the query `of`.
-fn spread_of(of: string, times: List<EngineCpuMicros>) -> EngineSpread {
-    let up = times.sorted_by((a, b) -> a < b)
-    let n = up.length
-    EngineSpread {
-        of: of,
-        count: n,
-        median: up[at_share(n, 50)],
-        p90: up[at_share(n, 90)],
-        p99: up[at_share(n, 99)],
-        most: up[n - 1],
-        micros: up.fold(0, (s, m) -> s + m),
-        top: up.drop(n - [n / 100, 1].max()!).fold(0, (s, m) -> s + m),
-    }
-}
-
-/// The place of the `percent`th percentile among `n` ordered.
-fn at_share(n: int, percent: int) -> int { [n * percent / 100, n - 1].min()! }
-
 /// Questions of one query asked `asked` ways, told the same by all they read and answering the same: a seat their answer
 /// never reads keys them apart, so each was worked out for what another had. `first` and `second` are two of them.
+@Encoded
 export type EngineAlike = { of: string, asked: int, micros: EngineCpuMicros, first: EngineKeyed, second: EngineKeyed? = null }
 
 impl EngineAlike {
     /// This and `k`, asked another way.
     fn plus(k: EngineKeyed) -> EngineAlike { self with { asked: self.asked + 1, micros: self.micros + k.micros, second: self.second ?? k } }
 
+    /// The two it shows.
+    fn both() -> List<EngineKeyed> { [self.first, self.second ?? self.first] }
+
     /// The processor time of every way of asking but one.
     fn wasted() -> EngineCpuMicros { self.micros - self.micros / self.asked }
-
-    /// Whether `key` is one of the two it shows.
-    fn shows(key: EngineHash) -> bool { self.first.key == key || self.second != null && self.second!.key == key }
 }
-
-/// What two questions of one query share where one would do for both.
-type EngineAlikeAt = { of: string, seen: EngineHash, answer: EngineHash }
-
-/// The questions of `rows` asked more than one way, the most time wasted first, at most `most`.
-fn alike_in(rows: List<EngineKeyed>, most: int) -> List<EngineAlike> {
-    mut by: Map<EngineAlikeAt, Cell<EngineAlike>> = {}
-    for k in rows {
-        let seen? = k.seen else { continue }
-        let answer? = k.answer else { continue }
-        let at = EngineAlikeAt { of: k.of, seen: seen, answer: answer }
-        let known? = by.get(at) else {
-            by.set(at, Cell.new(EngineAlike { of: k.of, asked: 1, micros: k.micros, first: k }))
-            continue
-        }
-        if !known.get().shows(k.key) { known.set(known.get().plus(k)) }
-    }
-    by
-        .values()
-        .map(it.get())
-        .filter(it.asked > 1)
-        .sorted_by((a, b) -> a.wasted() > b.wasted())
-        .take(most)
-}
-
-/// A question and the print of what it read: what a question worked out again is kept apart by.
-type EngineKeyedAt = { key: EngineHash, read: EngineHash }
 
 /// One question worked out over `inputs` different reads, across every process of a build: different work under one
 /// key.
@@ -217,7 +170,7 @@ export type EngineWorkDone = {
     outside: int = 0,
     walked_places: int = 0,
     walked_edges: int = 0,
-    /// Under a timed build: each question worked out, and the processor time of the process and every child it reaped.
+    /// Under a timed build: each question worked out more than once and the heaviest of the rest, and the processor time of the process and every child it reaped.
     keyed: List<EngineKeyed> = [],
     cpu: EngineCpuMicros = 0,
     /// The processor time of children it waited for that left no work of their own: tools, the C compiler, the linker.
@@ -245,6 +198,12 @@ export type EngineWorkDone = {
     /// Under a timed build: the most the boxes alive in one process held as a question or a step began or ended. It repeats
     /// from build to build, where the peak moves with what the allocator keeps and what the cores do at once.
     live_octets: int = 0,
+    /// Under a timed build: the questions asked more than one way, told the same and answering the same, the most time wasted
+    /// first, and how long each query's workings took, the query with the most time first.
+    alikes: List<EngineAlike> = [],
+    spreads: List<EngineSpread> = [],
+    /// Each working, for the process that folds this in; none in a record that is read.
+    workings: EngineWorkingsLeft? = null,
 }
 
 impl EngineWorkDone {
@@ -279,9 +238,6 @@ impl EngineWorkDone {
     /// What was worked again to the answer it had, by query and what moved it, the most time first, at most `most`.
     fn same_again(most: int) -> List<EngineMoved> { self.moved.filter(it.same > 0).sorted_by((a, b) -> a.same_micros > b.same_micros).take(most) }
 
-    /// The questions asked more than one way, told the same and answering the same, the most time wasted first, at most `most`.
-    fn alike(most: int) -> List<EngineAlike> { alike_in(self.keyed, most) }
-
     /// The questions worked out over more than one set of reads, the most time first, at most `most`.
     fn shared(most: int) -> List<EngineShared> {
         mut by_key: Map<EngineHash, EngineShared> = {}
@@ -291,21 +247,6 @@ impl EngineWorkDone {
 
     /// The questions that took the most time over one set of reads, the most first, at most `most`.
     fn heaviest(most: int) -> List<EngineKeyed> { self.keyed.sorted_by((a, b) -> a.micros > b.micros).take(most) }
-
-    /// How long each query's questions took, one by one, the query with the most time first.
-    fn spreads() -> List<EngineSpread> {
-        mut by_query: Map<string, Cell<List<EngineCpuMicros>>> = {}
-        for k in self.keyed {
-            let times? = by_query.get(k.of) else {
-                by_query.set(k.of, Cell.new([k.micros]))
-                continue
-            }
-            times.push(k.micros)
-        }
-        [spread_of(of, times.get()) for of, times in by_query].sorted_by(
-            (a, b) -> a.micros > b.micros,
-        )
-    }
 
     /// The queries with a question that read more than `WIDE_READS` others, the most reads first, at most `most`.
     fn widest(most: int) -> List<EngineWork> {
@@ -397,13 +338,6 @@ impl Engine {
         known.set(known.get().plus(more))
     }
 
-    /// `more` counted for its question, under a timed build alone.
-    fn keyed_counted(more: EngineKeyed) {
-        let at = EngineKeyedAt { key: more.key, read: more.read }
-        let known? = self.keyed.get().get(at) else { return self.keyed.put(at, Cell.new(more)) }
-        known.set(known.get().plus(more))
-    }
-
     /// The places and read edges this process walked in propagation and settling.
     fn walked_places() -> int { self.graph.get().walked_places.get() }
 
@@ -434,23 +368,20 @@ impl Engine {
         }
         if !self.cpu_timed.get() { return done }
         let folded = self.folded.get()
-        done with { unfolded: self.cpu_reaped() - folded.cpu + folded.unfolded, outside: self.cpu_own() - (done.named() - folded.named + folded.unfolded) + folded.outside, outside_folded: folded.outside, keyed: self.keyed_named(), cpu: self.cpu_own() + self.cpu_reaped(), waits: self.waits.get(), own_cpu: self.cpu_own(), builds: self.builds.get(), alone: self.alone.get().values().map(it.get()), gaps: self.gaps.get().concat([self.gap_now(whole)]), moved: self.moved_named(), sampled: self.sampled_here(), asked: self.asked_here(), walked: walked_summed(self.walked.get().concat(self.walked_here())), wrote: self.wrote_here().since(self.wrote_from.get()).plus(folded.wrote) }
+        let worked = self.worked_named()
+        done with { unfolded: self.cpu_reaped() - folded.cpu + folded.unfolded, outside: self.cpu_own() - (done.named() - folded.named + folded.unfolded) + folded.outside, outside_folded: folded.outside, keyed: worked.keyed, alikes: worked.alikes, spreads: worked.spreads, cpu: self.cpu_own() + self.cpu_reaped(), waits: self.waits.get(), own_cpu: self.cpu_own(), builds: self.builds.get(), alone: self.alone.get().values().map(it.get()), gaps: self.gaps.get().concat([self.gap_now(whole)]), moved: self.moved_named(), sampled: self.sampled_here(), asked: self.asked_here(), walked: walked_summed(self.walked.get().concat(self.walked_here())), wrote: self.wrote_here().since(self.wrote_from.get()).plus(folded.wrote) }
     }
 
-    /// Each question worked out, those worked out more than once, over more than one read, or among the heaviest named.
-    fn keyed_named() -> List<EngineKeyed> {
-        let rows = self.keyed.get().values().map(it.get())
-        mut reads: Map<EngineHash, int> = {}
-        for k in rows { reads.set(k.key, (reads.get(k.key) ?? 0) + 1) }
-        let least_heavy = rows.map(it.micros).sorted_by((a, b) -> a > b).take(HEAVIEST_NAMED).last() ?? 0
-        mut alike: Map<EngineHash, bool> = {}
-        for a in alike_in(rows, ALIKE_NAMED) { for k in [a.first, a.second ?? a.first] { alike.set(k.key, true) } }
-        [if k.named == null &&
-            (k.computed > 1 ||
-                reads.get(k.key) ?? 0 > 1 ||
-                k.micros >= least_heavy ||
-                alike.has(k.key)) { k with { named: self.question_named(k.key, k.of) } } else { k } for k in rows]
+    /// What the workings come to, each question kept whole by its name.
+    fn worked_named() -> EngineWorked {
+        let worked = self.workings.summed()
+        worked with { keyed: worked.keyed.map((k) -> self.with_name(k)), alikes: worked.alikes.map(
+            (a) -> a with { first: self.with_name(a.first), second: if a.second == null { null } else { self.with_name(a.second!) } },
+        ) }
     }
+
+    /// `k` by its name, the one another process gave it where one did.
+    fn with_name(k: EngineKeyed) -> EngineKeyed { k with { named: self.workings.names.get().get(k.key) ?? self.question_named(k.key, k.of) } }
 
     /// This process a child build: what it works out is a child's.
     fn worked_in_child() { self.worked_by.set(WORKED_IN_CHILD) }
@@ -468,8 +399,7 @@ impl Engine {
         owned_forgotten()
         self.work.set({})
         self.steps.set({})
-        self.forked_from.set(self.keyed.get())
-        self.keyed.set({})
+        self.workings.forgotten()
         self.whys.set({})
         self.walked.set([])
         if self.cpu_timed.get() { self.sampled_from_here() }
@@ -487,7 +417,13 @@ impl Engine {
     /// What this process did, left in the store as `name` for the process that started it, beside what its graph gained.
     fn work_left(name: EngineHash) {
         self.gain_left(name)
-        self.store.name(name, self.store.kept(self.work_here(spent_by_now().micros).saved()))
+        self.store.name(
+            name,
+            self.store.kept(
+                (self.work_here(spent_by_now().micros) with { workings: self.workings.left() })
+                    .saved(),
+            ),
+        )
     }
 
     /// What a process left as `name` folded in here, and answered; nothing where it left none.
@@ -496,7 +432,7 @@ impl Engine {
         let done? = EngineWorkDone.from_saved(saved) else { return null }
         for w in done.work { self.work_counted(w) }
         for s in done.steps { self.steps_counted(s) }
-        for k in done.keyed { self.keyed_counted(k) }
+        self.workings.joined(done)
         for m in done.moved { self.moved_joined(m) }
         self.sampled_joined(done.sampled)
         self.asked_joined(done.asked)
@@ -558,14 +494,15 @@ impl Engine {
 /// What the work of core `core` is left as, of the `wave`th cores the process `process` forked.
 fn core_work(process: int, wave: int, core: int) -> EngineHash { hash("work of core ${core}, wave ${wave} of process ${process}".bytes()) }
 
-/// What each read in `reads` saw, whichever question it was, folded in order into one print; none where it read nothing.
-fn seen_print(reads: List<EngineRead>) -> EngineHash? {
-    if reads.is_empty() { return null }
-    reads_print(reads.map(it with { question: hash_of_words(0, 0) }))
+/// What each read in `reads` saw, whichever question it was, and what came of it, `answer`, in one word; 0 where it read nothing.
+fn told_print(reads: List<EngineRead>, answer: EngineHash) -> int {
+    if reads.is_empty() { return 0 }
+    let saw = reads_print(reads.map(it with { question: hash_of_words(0, 0) }))
+    (one_word(saw) ^ answer.high).wrapping_mul(READ_MIX) ^ answer.low
 }
 
-/// How many questions asked more than one way a process names, the most time wasted first.
-const ALIKE_NAMED: int = 40
+/// `h` in one word, both of its own telling: the engine's own marks differ in either alone.
+fn one_word(h: EngineHash) -> int { h.high.wrapping_mul(READ_MIX) ^ h.low }
 
 /// Every read in `reads` and what each saw, folded in order into one print.
 fn reads_print(reads: List<EngineRead>) -> EngineHash {
@@ -580,9 +517,6 @@ fn reads_print(reads: List<EngineRead>) -> EngineHash {
 
 /// An odd multiplier that spreads each read's bits over the print.
 const READ_MIX: int = 0 - 7046029254386353131
-
-/// How many of the heaviest questions a process names, beside those worked out again.
-export const HEAVIEST_NAMED: int = 25
 
 /// Set in a child build: what names the work it leaves in the store for the build that started it.
 export const WORK_AS: string = "AVRA_WORK_AS"

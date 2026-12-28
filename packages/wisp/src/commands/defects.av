@@ -15,14 +15,12 @@
 //!
 //! `--timings FILE` writes one `name<TAB>seconds` line per program, and the log ends with the five
 //! slowest. `--previous FILE` is the last green run's timings, so a timeout names what it normally
-//! costs; `--fetch-previous <owner/repo> --out FILE` fetches them from the last green `checks` run on
-//! main (best effort, `GH_TOKEN`). Exit 0 clean, 1 a defect, 2 usage.
+//! costs. Exit 0 clean, 1 a defect, 2 usage.
 use @std.cli.{CliResult, Runnable, command, flag, option}
 use @std.io.{IoError, cleared, env_or, is_dir, list_dir, read_text, text_at, write_text}
 use commands.written.{written_or_said}
 use @std.path.{joined_path}
 use commands.tree.{tree_root}
-use @std.json.{Json, parse}
 use @std.process.{Exit, ProcessError, Ready, Tool, cmd, inherited, tool, tool_at}
 use @std.text.{parse_int, codepoints, from_codepoints, text_before}
 use @std.time.{ms, secs, now_ms, stamp}
@@ -52,8 +50,6 @@ const PURE: List<string> = [
     "testing",
     "numbers",
 ]
-const ARTIFACT: string = "defects-timings"
-const MEMBER: string = "defects-timings.tsv"
 
 /// One program to examine: its verbs, its text, whether it is a generated mutant (its run judged by
 /// voices alone) and whether its text is the package's manifest.
@@ -99,8 +95,6 @@ type DefectsCmd = {}
 
 impl Runnable for DefectsCmd {
     fn run(args: CliResult) -> int {
-        let repo = args.option("fetch_previous")
-        if repo != "" { return fetched_previous(repo, args.option("out")) }
         let at = or_default(args.option("corpus"), CORPUS)
         let corpus? = text_at(at) else {
             eprintln(no_corpus(at))
@@ -166,8 +160,6 @@ export command defects {
     option stall { description: "seconds before a run still going is looked at (default 10)" }
     option workers { description: "programs examined at once (default 4)" }
     option warm_clock { description: "seconds a warm-up check may take (default 300)" }
-    option fetch_previous { description: "fetch the last green run's timings from this owner/repo, then stop" }
-    option out { description: "where --fetch-previous writes" }
     flag list { description: "print every program's name and stop" }
     flag show { description: "print every run's output" }
     flag warm { description: "check one program per std package in each worker's store first" }
@@ -1034,113 +1026,6 @@ fn millis(s: string) -> int {
     let whole = parse_int(parts[0]) ?? 0
     let frac = if parts.length > 1 { (parts[1] + "000").substring(0, 3) } else { "000" }
     whole * 1000 + (parse_int(frac) ?? 0)
-}
-
-// ── the last green run's timings ──
-
-/// The newest unexpired artifact of the timings' name, by id; null when there is none.
-export fn newest_artifact(artifacts: List<Json>) -> int? {
-    let live = [id_of(a) for a in artifacts if member_text(a, "name") == ARTIFACT && !flag_at(a, "expired")]
-    let first? = live.first() else { return null }
-    live.fold(first, (best, id) -> if id > best { id } else { best })
-}
-
-fn member_at(v: Json, key: string) -> Json {
-    match v { .Obj(fields) -> fields.find(it.key == key)?.value ?? Json.Null, rest -> Json.Null }
-}
-
-fn member_text(v: Json, key: string) -> string {
-    match member_at(v, key) { .Str(s) -> s, rest -> "" }
-}
-
-fn flag_at(v: Json, key: string) -> bool {
-    match member_at(v, key) { .Bool(b) -> b, rest -> false }
-}
-
-fn id_of(v: Json) -> int {
-    match member_at(v, "id") { .Int(n) -> n, rest -> 0 }
-}
-
-fn items_at(v: Json, key: string) -> List<Json> {
-    match member_at(v, key) { .Arr(items) -> items, rest -> [] }
-}
-
-fn written_to(out: string?) -> List<string> {
-    let o? = out else { return [] }
-    ["-o", o]
-}
-
-/// The API's answer at `url` (or, with `out`, written there), or null.
-fn asked(token: string, url: string, out: string?) -> string? {
-    let curl? = found("curl") else { return null }
-    let args = [
-        "-fsSL",
-        "-m",
-        "30",
-        "-H",
-        "Authorization: Bearer ${token}",
-        "-H",
-        "Accept: application/vnd.github+json",
-    ]
-        .concat(written_to(out))
-        .concat([url])
-    match (cmd(curl, args) with { env: inherited(), timeout: secs(60) }).outcome() {
-        .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null },
-        .Err(_) -> null,
-    }
-}
-
-/// The last green `checks` run on main's timings, into `out`. Best effort: with no token, no run or
-/// no artifact it writes nothing and says so, and a timeout then says its seconds are not known.
-fn fetched_previous(repo: string, out: string) -> int {
-    let token = env_or("GH_TOKEN", "")
-    if token == "" {
-        println("defects: no token — no earlier timings")
-        return 0
-    }
-    let base = "https://api.github.com/repos/${repo}"
-    let runs = items_at(
-        parse(
-            asked(
-                token,
-                "${base}/actions/workflows/checks.yml/runs?branch=main&status=success&per_page=1",
-                null,
-            ) ?? "",
-        ) catch Json.Null,
-        "workflow_runs",
-    )
-    let run? = runs.first() else {
-        println("defects: no green run of checks on main")
-        return 0
-    }
-    let artifacts = items_at(
-        parse(asked(token, "${base}/actions/runs/${id_of(run)}/artifacts", null) ?? "") catch Json
-            .Null,
-        "artifacts",
-    )
-    let newest? = newest_artifact(artifacts) else {
-        println("defects: run ${id_of(run)} left no ${ARTIFACT}")
-        return 0
-    }
-    let zip = "${out}.zip"
-    if asked(token, "${base}/actions/artifacts/${newest}/zip", zip) == null {
-        println("defects: no earlier timings (the artifact did not download)")
-        return 0
-    }
-    let unzip? = found("unzip") else {
-        println("defects: no earlier timings (no unzip)")
-        return 0
-    }
-    match (cmd(unzip, ["-p", zip, MEMBER]) with { env: inherited() }).outcome() {
-        .Ok(o) -> if o.exit is .Clean {
-            if written_or_said(out, o.out.stdout) { println("defects: timings of run ${id_of(run)} in ${out}") }
-        } else {
-            println("defects: no earlier timings (${MEMBER} is not in the artifact)")
-        },
-        .Err(_) -> println("defects: no earlier timings (unzip did not run)"),
-    }
-    cleared(zip)
-    0
 }
 
 /// No corpus stands at `at`.

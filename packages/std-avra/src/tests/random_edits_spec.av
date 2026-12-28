@@ -1,0 +1,259 @@
+// Edits drawn from a seed, each built and checked over what the ones before left, beside a new engine that reads the same text:
+// nothing kept is anything the text no longer says. A seed that is refused is said with the fewest edits that still are, as one line
+// that replays it (`replayed_line`).
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraPlacedSaid, AvraSources}
+use tests.package_support.{APP}
+use tests.support.drawn_edits.{
+    all_fns,
+    applied,
+    callees,
+    drawn,
+    fn_at,
+    initial,
+    may_call,
+    parsed,
+    reaches,
+    replayed,
+    said,
+    source_of,
+    where_of,
+    Atom,
+    Edit,
+    FnSeat,
+    Model,
+    ModelFile,
+    ModelFn,
+    Op,
+    Part,
+    Step,
+}
+
+const DRAWN_LIB: AvraPackage = AvraPackage { name: "@f.lib" }
+
+/// What a run is told of a model: every file, or, where a read is forgotten, all but those of one module.
+type Told = { but: string = "" }
+
+/// The program `m` laid in this engine, each package's files buffered and listed.
+fn laid(m: Model, told: Told) {
+    for p in [DRAWN_LIB, APP] {
+        let of = if p.name == "app" { "app" } else { "lib" }
+        let here = [i for i, f in m.files if f.package == of]
+        for i in here {
+            if m.files[i].module == told.but { continue }
+            ctx.engine.buffered(
+                EnginePlace.Package(p.name).at("src/${m.files[i].module}.av"),
+                source_of(m, i),
+            )
+        }
+        p.list(AvraSources { root: "src", paths: here.map("src/${m.files[it].module}.av") })
+    }
+}
+
+/// All that is built of the program, and all that its build and its checks say.
+type Answered = { saved: Bytes, words: string }
+
+fn answered() -> Answered {
+    let built = APP.program("src/main.av")
+    let refused = built.refused.map("${it.span.from}-${it.span.to} ${it.voice.said}")
+    Answered { saved: built.saved(), words: "${refused.join("\n")}\n${checked(DRAWN_LIB)}\n${checked(APP)}" }
+}
+
+fn checked(p: AvraPackage) -> string {
+    p
+        .checked()
+        .map((s: AvraPlacedSaid) -> "${s.file.file} ${s.span.from}-${s.span.to} ${s.voice.said}")
+        .join("\n")
+}
+
+fn fresh(m: Model) -> Answered {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    laid(m, Told {})
+    answered()
+}
+
+/// How a program is taken up between two edits: by the engine that built the last, or by a new one over what that left in the store.
+enum Taken {
+    Standing
+    Resumed
+}
+
+/// What is wrong with what `m` came to in this engine; nothing where it is what a new one says, and asking again works nothing out.
+fn wrong_with(m: Model, told: Told) -> string? {
+    laid(m, told)
+    let warm = answered()
+    if warm != fresh(m) { return "stale" }
+    let before = ctx.engine.worked().length
+    let _ = answered()
+    let again = ctx.engine.worked().drop(before)
+    if again.is_empty() { null } else { "asked twice, works out ${again.take(3).join(", ")}" }
+}
+
+/// The same in an engine of its own over `store`, that takes up what the last one left there.
+fn wrong_resumed(store: EngineMemoryStore, m: Model, told: Told) -> string? {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.resumed("edits")
+    let wrong = wrong_with(m, told)
+    ctx.engine.kept_frontier("edits")
+    wrong
+}
+
+/// The first of the edits `ops` after which something is wrong, and what.
+fn first_wrong(seed: int, ops: List<Op>, taken: Taken, told: Told) -> Wrong? {
+    let start = initial(seed)
+    let store = memory_store()
+    let steps = replayed(start, ops, applied)
+    match taken {
+        .Resumed -> {
+            let _ = wrong_resumed(store, start, Told {})
+            steps_wrong(steps, (m) -> wrong_resumed(store, m, told))
+        },
+        .Standing -> {
+            ctx engine = Engine.opened(store, definitions())
+            let _ = wrong_with(start, Told {})
+            steps_wrong(steps, (m) -> wrong_with(m, told))
+        },
+    }
+}
+
+type Wrong = { step: Step, why: string }
+
+fn steps_wrong(steps: List<Step>, wrong: fn(Model) -> string?) -> Wrong? {
+    for s in steps {
+        let why = wrong(s.model)
+        if why != null { return Wrong { step: s, why: why! } }
+    }
+    null
+}
+
+/// The fewest of `ops` that `fails` still says are refused: runs of them left out, shorter ones each time none can be.
+fn fewest(all: List<Op>, fails: fn(List<Op>) -> bool) -> List<Op> {
+    mut ops = all
+    mut run = all.length / 2
+    while run > 0 {
+        let less = [ops.take(at).concat(ops.drop(at + run)) for at in 0..ops.length if at % run == 0]
+            .find((o) -> fails(o))
+        if less == null { run = run / 2 } else { ops = less! }
+        if run > ops.length { run = ops.length }
+    }
+    ops
+}
+
+/// How often each kind of edit is drawn, in the order they are declared.
+const WEIGHTS: List<int> = [5, 3, 3, 2, 3, 4, 2, 2, 2]
+
+/// Nothing where every one of `steps` edits drawn for `seed` is answered as a new engine answers; else the line that replays the fewest
+/// that are not, and what is wrong.
+fn edited(seed: int, steps: int, taken: Taken, told: Told = Told {}) -> string {
+    let ops = drawn(seed, steps, Edit.every(), WEIGHTS)
+    let wrong? = first_wrong(seed, ops, taken, told) else { return "" }
+    let least = fewest(
+        ops.take(wrong.step.index + 1),
+        (o) -> first_wrong(seed, o, taken, told) != null,
+    )
+    "${said(seed, least)}: ${wrong.step.word}, ${wrong.why}"
+}
+
+/// What `edited` says of 20 edits of each of `seeds`, a line each.
+fn seeds_edited(seeds: List<int>, taken: Taken) -> string { seeds.map((k) -> edited(k, 20, taken)).filter(!it.is_empty()).join("\n") }
+
+/// The same of a line `edited` said.
+fn replayed_line(line: string, taken: Taken, told: Told = Told {}) -> string {
+    let run = parsed(line)!
+    let wrong? = first_wrong(run.seed, run.ops, taken, told) else { return "" }
+    "${wrong.step.word}, ${wrong.why}"
+}
+
+/// Every law a step's model breaks, said: a call no file holds, lib reading app, a fn that comes round to itself, a root no file holds.
+fn faults(seed: int, m: Model) -> List<string> {
+    let names = [fn_at(m, at).name for at in all_fns(m)]
+    let calls = [Call { at: at.file, from: fn_at(m, at).name, to: c } for at in all_fns(m) for c in callees(fn_at(m, at))]
+    let unheld = ["seed ${seed}: ${c.from} calls ${c.to}, which no file holds" for c in calls if !names.contains(c.to)]
+    let upward = ["seed ${seed}: lib's ${c.from} reads app's ${c.to}" for c in calls if names.contains(c.to) && !may_call(m.files[c.at], m.files[where_of(m, c.to)!.file])]
+    let round = ["seed ${seed}: ${c.from} goes round" for c in calls if reaches(m, c.to, c.from)]
+    let roots = ["seed ${seed}: the root ${r} no file holds" for r in m.roots if !names.contains(r)]
+    unheld.concat(upward).concat(round).concat(roots)
+}
+
+/// One call a model makes: the caller's file, the caller and the callee.
+type Call = { at: int, from: string, to: string }
+
+/// A fn of one seat that answers it twice, a method of `owner`.
+fn twice(name: string, owner: string) -> ModelFn {
+    ModelFn {
+        name: name,
+        seats: [FnSeat { name: "x", default: null }],
+        body: [Part { atom: Atom.Seat("x"), times: 2 }],
+        owner: owner,
+    }
+}
+
+/// A lib method `T_1.f_1`, and app's main calling it as its root.
+const TWO_FILES: Model = Model {
+    files: [
+        ModelFile { package: "lib", module: "util", fns: [twice("f_1", "T_1")] },
+        ModelFile { package: "app", module: "main", fns: [] },
+    ],
+    roots: ["f_1"],
+    serial: 1,
+    broken: "",
+    owners: [],
+}
+
+spec "random edits — each is answered as a new engine answers it" {
+    then "in the engine that built the last, seeds 1 and 2" { same(seeds_edited([1, 2], .Standing), "") }
+    then "in the engine that built the last, seeds 3 and 4" { same(seeds_edited([3, 4], .Standing), "") }
+    then "in an engine that takes up what the last left, seeds 1 and 2" { same(seeds_edited([1, 2], .Resumed), "") }
+    then "in an engine that takes up what the last left, seeds 5 and 6" { same(seeds_edited([5, 6], .Resumed), "") }
+    then "a method's defaulted seat added, then renamed twice" {
+        let seats = [Op { edit: Edit.Seat, seed: k } for k in [1, 2, 3]]
+        same(
+            [replayed_line(said(1, seats), .Standing), replayed_line(said(1, seats), .Resumed)]
+                .join(""),
+            "",
+        )
+    }
+}
+
+spec "random edits — a read that is forgotten is found" {
+    let forgets = Told { but: "util" }
+    let line = edited(1, 20, .Standing, forgets)
+    then "and said by what is stale" { same(line.split(": ").drop(1).join(": ").split(", ").last() ?? "", "stale") }
+    then "with one edit, which refuses it again" {
+        same(
+            "${parsed(line)!.ops.length} ${replayed_line(line, .Standing, forgets).split(", ").last() ?? ""}",
+            "1 stale",
+        )
+    }
+    then "and is none where nothing is forgotten" { same(replayed_line(line, .Standing), "") }
+}
+
+spec "random edits — the program they are drawn for" {
+    then "every one that 39 seeds of 30 edits make calls what stands, upward and not round" {
+        same(
+            [f for seed in 1..40 for s in replayed(initial(seed), drawn(seed, 30, Edit.every(), WEIGHTS), applied) for f in faults(seed, s.model)]
+                .join("\n"),
+            "",
+        )
+    }
+    then "a line that is said is read back" {
+        let ops = drawn(9, 8, Edit.every(), WEIGHTS)
+        let back = parsed(said(9, ops))!
+        back.seed == 9 && back.ops == ops
+    }
+    then "a line that names no seed is none" { parsed("ops=body:1") == null }
+    then "a broken edit is taken back by the step after it" {
+        let steps = replayed(initial(3), [Op { edit: Edit.Broken, seed: 4 }], applied)
+        steps.length == 2 && steps[0].model.broken != "" && steps[1].model == initial(3)
+    }
+    then "a method stands in its type's impl, and main imports the type across the packages" {
+        same(
+            "${source_of(TWO_FILES, 0)}${source_of(TWO_FILES, 1).split("\n")[0]}",
+            "export type T_1 = {}\n\nimpl T_1 {\n    fn f_1(x: int) -> int { x * 2 }\n}\n\nuse @f.lib.util.{T_1}",
+        )
+    }
+}

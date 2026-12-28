@@ -391,15 +391,31 @@ impl Engine {
     /// brings back the rows under it, so a relation holds what was asked since — an edit, or the end of one program of a run
     /// over many — whichever process it is. What a question open now has read is asked already.
     fn rows_forgotten() {
-        if self.owners.get().is_empty() && self.rows_owing.get().is_empty() { return }
+        if self.owners.get().is_empty() && self.rows_owing.is_empty() { return }
         self.rows_lapsed.set(true)
         self.owners.set({})
         self.filed.set({})
         self.place_versions.set({})
         self.branches.set({})
-        self.rows_owing.set({})
+        self.rows_owing.empty()
         self.rows_back.empty()
         for f in self.frames.get() { for r in f.reads.get() { self.rows_owed(r.question) } }
+    }
+
+    /// `graph` taken for this engine's own: what is told by place is told by its places, and what of the rows is brought back,
+    /// forgotten.
+    fn graph_taken(graph: EngineGraph) {
+        let was = self.graph.get()
+        self.graph.set(graph)
+        for set in [self.beside_told, self.rows_owing] {
+            let keys = set.listed().map((place) -> was.key_at(place))
+            set.empty()
+            for k in keys {
+                let place? = graph.place_of(k) else { continue }
+                let _ = set.put(place)
+            }
+        }
+        self.rows_unplaced()
     }
 
     /// What is known by place of the rows brought back forgotten: the graph is another.
@@ -460,7 +476,7 @@ impl Engine {
         let place = self.graph.get().placed_at(key)
         if found {
             self.rows_back.drop(place)
-            self.rows_owed(key)
+            let _ = self.rows_owing.put(place)
         } else {
             let _ = self.rows_back.put(place)
         }
@@ -491,19 +507,21 @@ impl Engine {
 
     /// The rows under the question known as `key`, which answers what this process did not work out, owed: brought back as
     /// a relation is next looked at.
-    fn rows_owed(key: EngineHash) { if !self.rows_owing.get().has(key) { self.rows_owing.put(key, true) } }
+    fn rows_owed(key: EngineHash) {
+        let place? = self.graph.get().place_of(key) else { return }
+        let _ = self.rows_owing.put(place)
+    }
 
     /// Every row owed brought back. One in doubt is owed until it stands. An answer held from the last run moved nothing, so
     /// nobody is told.
     fn rows_brought() {
-        if self.rows_owing.get().is_empty() { return }
-        let owing = self.rows_owing.get().keys()
-        self.rows_owing.set({})
+        if self.rows_owing.is_empty() { return }
+        let owing = self.rows_owing.listed()
+        self.rows_owing.empty()
         let graph = self.graph.get()
-        for key in owing {
-            let place? = graph.place_of(key) else { continue }
+        for place in owing {
             if !graph.stands(place) {
-                self.rows_owed(key)
+                let _ = self.rows_owing.put(place)
                 continue
             }
             if self.bears(place) { self.under_borne(graph, place, self.rows_back, (at) -> { self.rows_own(graph, at) }) }

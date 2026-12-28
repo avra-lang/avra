@@ -1,8 +1,8 @@
 #!/bin/sh
 # EVERY CASE OF THE LAWS, JUDGED BY ONE COMPILER: each case of tools/program-refusals, tools/laws/witnesses and tools/laws/open is
 # copied out, checked, built, and run where it owes a print. One row a case goes to <out>/rows.tsv, what it said to
-# <out>/said/<case>. `sh tools/laws/count.sh <out>/rows.tsv` counts them, and `sh tools/laws/table.sh <out>/rows.tsv` makes the ledger's
-# tables of them.
+# <out>/said/<case>. A case with a file `target` is built for a page, and prints what node prints of its module.
+# `sh tools/laws/count.sh <out>/rows.tsv` counts them, and `sh tools/laws/table.sh <out>/rows.tsv` makes the ledger's tables of them.
 #   sh tools/laws/sweep.sh <out> [pattern]      AVRA3 names the compiler, JOBS how many cases at once (3),
 #                                             LIMIT how many seconds a check or a build may take (60)
 # WHAT A CASE OWES is its own file's word, the old compiler's, unless tools/laws/ruled.tsv rules it: case, owes (prints, warns,
@@ -70,7 +70,8 @@ judge() {
     lacks=$(lacking "$app" "$name")
     if [ -n "$lacks" ]; then printf '%s\tlacks\t%s\t-\t-\t\t-\t\t-\t-\t%s\n' "$name" "${name#*:}" "the case names a package that does not stand with it: $lacks" >> "$out/rows.tsv"; return; fi
     timeout "${LIMIT:-60}" "$AVRA3" check "$app" > "$at/check" 2>&1 < /dev/null; checked=$?
-    timeout "${LIMIT:-60}" "$AVRA3" build "$app" > "$at/image" 2> "$at/build" < /dev/null; built=$?
+    page=; [ -f "$from/target" ] && page=--target=wasm
+    timeout "${LIMIT:-60}" "$AVRA3" build "$app" $page > "$at/image" 2> "$at/build" < /dev/null; built=$?
     law=-; place=-; print=-; here=-
     if [ -f "$from/refuses.expected" ]; then
         first=$(grep -m1 -E '^(error|warning)\[' "$from/refuses.expected")
@@ -85,7 +86,7 @@ judge() {
     owes=${ruling:-$owes}; [ "$ruling" = refuses ] && law=$(ruled "$name" 3)
     case $owes in prints|traps)
         if [ "$built" = 0 ]; then
-            (cd "$app" && timeout 30 "$(head -1 "$at/image")" > "$at/ran" 2>&1 < /dev/null); ran=$?
+            (cd "$app" && timeout 30 ${page:+node --no-warnings --experimental-wasm-jspi "$root/tools/wasm-node.mjs"} "$(head -1 "$at/image")" > "$at/ran" 2>&1 < /dev/null); ran=$?
             sed "s#$app#<case>#g" "$at/ran" > "$at/printed"
             if [ "$owes" = traps ]; then
                 words=$(sed -n 's/^trap names \(.*\)/\1:/p' "$from/refuses.expected"); [ -n "$ruling" ] && words=$(ruled "$name" 3)

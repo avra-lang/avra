@@ -1,0 +1,73 @@
+//! A GRAMMAR'S FORMS, AND EACH MADE WRONG ONE TOKEN AT A TIME: what a language's author reads to see what it lets
+//! through. No case is written: a form added to the rules is one more source here, with every wrong one beside it.
+use fuzz.{LEAST, SyntaxMaker}
+use lexicon.{wordy}
+use parser.{SyntaxParser}
+use steps.{SyntaxStep}
+
+impl SyntaxParser {
+    /// Each way each written rule can go, as a source of its own: the fewest tokens it can be, and the same with each part
+    /// it may leave out put once. A source moves with its own rule alone: each is drawn from one seed.
+    fn forms() -> List<string> {
+        let sizes = self.smallest()
+        [self.form(way, sizes, whole) for id, rule in self.rules if self.origins[id] == id for way in ways_of(rule) for whole in [false, true]]
+            .filter(!it.trim().is_empty())
+            .distinct()
+    }
+
+    /// A source of `way` alone: its fewest tokens; `whole`, with each part it may leave out put once.
+    fn form(way: SyntaxStep, sizes: List<int>, whole: bool) -> string {
+        mut walk = SyntaxMaker {
+            parser: self,
+            sizes: sizes,
+            state: 1,
+            texts: [],
+            kinds: [],
+            plain: true,
+        }
+        for step in if whole { parts_of(way) } else { [way] } { walk.walk(step, LEAST) }
+        walk.spelled()
+    }
+
+    /// `source` made wrong one token at a time: each left out, said twice, said after the one it stands before, and
+    /// another word of the language in its place.
+    fn wronged(source: string) -> List<string> {
+        let cut = self.lexicon.lexed(source)
+        let pieces = [source.substring(if i == 0 { 0 } else { cut.ends[i - 1] }, end) for i, end in cut.ends]
+        let at = [i for i, kind in cut.kinds if !self.lexicon.trivia[kind]]
+        let put = (i: int, text: string) -> pieces.take(i).join("") +
+            text +
+            pieces.drop(i + 1).join("")
+        let turned = [pieces.take(i).join("") +
+            pieces[j] +
+            pieces.slice(i + 1, j).join("") +
+            pieces[i] +
+            pieces.drop(j + 1).join("") for i, j in at.zip(at.drop(1))]
+        let words = [w for k in 0..self.lexicon.patterns.length for w in [self.lexicon.glyph(k)] if wordy(w)]
+        let other = [put(i, w) for i in at for w in words.filter(it != pieces[i]).take(1)]
+        [put(i, "") for i in at]
+            .concat([put(i, "${pieces[i]} ${pieces[i]}") for i in at])
+            .concat(turned)
+            .concat(other)
+            .filter(it != source && !it.trim().is_empty())
+            .distinct()
+    }
+}
+
+/// The ways `step` can go: each branch of the choice it is, else itself.
+fn ways_of(step: SyntaxStep) -> List<SyntaxStep> {
+    match step {
+        .Choice(branches, _, _, _, _) -> branches.flat_map(ways_of(it)),
+        .Label(_, item) -> ways_of(item),
+        .Token(_) or .Rule(_, _) or .Seq(_, _) or .Many(_, _) or .Maybe(_, _) or .Sep(_, _, _, _) or .Fold(_, _, _, _, _) -> [step],
+    }
+}
+
+/// The steps `step` is made of in order, each it may leave out standing.
+fn parts_of(step: SyntaxStep) -> List<SyntaxStep> {
+    match step {
+        .Seq(items, _) -> items.flat_map(parts_of(it)),
+        .Label(_, item) or .Many(item, _) or .Maybe(item, _) or .Sep(item, _, _, _) -> parts_of(item),
+        .Token(_) or .Rule(_, _) or .Choice(_, _, _, _, _) or .Fold(_, _, _, _, _) -> [step],
+    }
+}

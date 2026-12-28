@@ -1,0 +1,174 @@
+// THE ROWS ARE HELD TO THE C THAT ANSWERS THEM. Nothing at a link compares the two: a row that says a word where C answers
+// four octets, or a seat that borrows where the body keeps, is a wrong number or freed memory in a program that built clean.
+// So clang is asked what each row's fn takes and answers, and which of its seats its body retains.
+use @std.c.{BuildTarget, CDecl, CPackage, CType}
+use @std.engine.engine.{engine}
+use @std.ir.{Box, RtKind, RtSig, rt_sigs}
+use @std.test.{all_of, must, same}
+use runtime.{runtime_c}
+use tests.support.c_seats.{kept_said, seats_kept}
+use tests.support.runtime_reached.{placed}
+
+/// A row and the C of it, as one says them otherwise than the other: "" where they agree.
+fn unlike(row: RtSig, c: CDecl) -> string {
+    if c.variadic || c.seats.length != row.params.length {
+        return "${row.name} takes ${row.params.length}, and C ${c.seats.length}"
+    }
+    let seats = [i for i, k in row.params if !carried(k, row.boxes.get(i) ?? Box.Any, c.seats[i])]
+    let wrong = seats.map((i) -> "${row.name} seat ${i}")
+    let answers = carried(row.ret, row.answer, c.answer)
+    wrong.concat(if answers { [] } else { ["${row.name} answer"] }).join(", ")
+}
+
+/// Whether a value of `kind` holding a `box` is what C has as `c`. Text and octets are a `char*`, and no other box is.
+fn carried(kind: RtKind, box: Box, c: CType) -> bool {
+    match kind {
+        .I64 -> c == CType.Int(64, true),
+        .I32 -> c == CType.Int(32, true),
+        .U32 -> c == CType.Int(32, false),
+        .F64 -> c == CType.Float(64),
+        .Void -> c == CType.Void,
+        .Ptr -> match c {
+            .Pointer(target, _, _) -> box is .Any || (target == "char") == (box is .Text || box is .Bytes),
+            .Void or .Int(_, _) or .Float(_) or .Record(_) or .Unread(_) -> false,
+        },
+    }
+}
+
+/// What each C file of the runtime declares of the fns `names`, the first file's word for each.
+fn declared(c: CPackage, names: List<string>) -> Map<string, CDecl> {
+    mut out: Map<string, CDecl> = {}
+    for u in c.units() {
+        for d in must(c.declared(u.file.path, names)) { if !out.has(d.name) { out.set(d.name, d) } }
+    }
+    out
+}
+
+/// The seats that hold a value the row's body retains, where the row says neither that it keeps each nor that it hands one on: a row that
+/// settles a count is the count itself.
+fn unsaid(row: RtSig, kept: List<int>) -> bool {
+    let held = kept.filter((j) -> row.params.get(j) == RtKind.Ptr)
+    !row.owns_result && !row.settles && held.any((j) -> !(row.keeps.get(j) ?? false))
+}
+
+/// A row of its own, to be judged.
+fn row(params: List<RtKind>, ret: RtKind) -> RtSig { rt_sigs()[0] with { name: "probe", params: params, ret: ret, boxes: [], answer: Box.Any, keeps: [], owns_result: false } }
+
+/// The C a fn of `seats` is.
+fn c(seats: List<CType>, answer: CType) -> CDecl { CDecl { name: "probe", answer: answer, seats: seats, variadic: false } }
+
+const TEXT: CType = CType.Pointer("char", 1, true)
+const ADDRESS: CType = CType.Pointer("void", 1, false)
+const WORD: CType = CType.Int(64, true)
+
+/// What clang says of two fns: one that retains its second seat and reads its first, and one that retains what it reads of its own.
+const RETAINING: string = """
+Dumping avra_keeps:
+FunctionDecl 0x1 <a.c:1:1, line:4:1> line:1:6 avra_keeps 'void (void *, void *)'
+|-ParmVarDecl 0x2 <col:17, col:23> col:23 used box 'void *'
+|-ParmVarDecl 0x3 <col:28, col:34> col:34 used v 'void *'
+`-CompoundStmt 0x4 <col:37, line:4:1>
+  |-CallExpr 0x5 <line:2:5, col:21> 'void'
+  | |-ImplicitCastExpr 0x6 <col:5> 'void (*)(void *)' <FunctionToPointerDecay>
+  | | `-DeclRefExpr 0x7 <col:5> 'void (void *)' Function 0x8 'avra_rc_retain' 'void (void *)'
+  | `-ImplicitCastExpr 0x9 <col:20> 'void *' <LValueToRValue>
+  |   `-DeclRefExpr 0xa <col:20> 'void *' lvalue ParmVar 0x3 'v' 'void *'
+  `-ReturnStmt 0xb <line:3:5, col:12>
+    `-DeclRefExpr 0xc <col:12> 'void *' lvalue ParmVar 0x2 'box' 'void *'
+
+Dumping avra_held:
+FunctionDecl 0x21 <line:6:1, line:8:1> line:6:6 avra_held 'void (void *)'
+|-ParmVarDecl 0x22 <col:16, col:22> col:22 used box 'void *'
+`-CompoundStmt 0x24 <col:25, line:8:1>
+  `-CallExpr 0x25 <line:7:5, col:21> 'void'
+    |-ImplicitCastExpr 0x26 <col:5> 'void (*)(void *)' <FunctionToPointerDecay>
+    | `-DeclRefExpr 0x27 <col:5> 'void (void *)' Function 0x8 'avra_rc_retain' 'void (void *)'
+    `-DeclRefExpr 0x2a <col:20> 'void *' lvalue Var 0x30 'held' 'void *'
+"""
+
+spec "rows — held to the C that answers them" {
+    then "each takes and answers what its C does, and has a C to answer it" {
+        ctx engine = placed()
+        let rows = rt_sigs()
+        let found = declared(runtime_c(BuildTarget.Host, true), rows.map(it.name))
+        all_of(
+            [
+                same([r.name for r in rows if !found.has(r.name)].join(", "), ""),
+                same(
+                    [s for r in rows for d in [found.get(r.name)] if d != null for s in [unlike(r, d!)] if s != ""]
+                        .join("\n"),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "one whose body retains a seat says it keeps it, or answers it" {
+        ctx engine = placed()
+        let kept = must(seats_kept(runtime_c(BuildTarget.Host, true)))
+        all_of(
+            [
+                same("${kept.length > 0}", "true"),
+                same(
+                    [r.name for r in rt_sigs() for k in [kept.find(it.name == r.name)] if k != null && unsaid(r, k!.seats)]
+                        .join(", "),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "a seat is told by what the call that retains it reads" {
+        same(
+            kept_said(RETAINING)
+                .map((k) -> "${k.name} ${k.seats.map((s) -> "${s}").join(" ")}")
+                .join(", "),
+            "avra_keeps 1",
+        )
+    }
+    then "a seat or an answer of another width, kind or box is told, and so is one seat too many" {
+        let ptr = row([RtKind.Ptr], RtKind.Void)
+        all_of(
+            [
+                same(unlike(row([RtKind.I64], RtKind.I64), c([WORD], WORD)), ""),
+                same(
+                    unlike(row([RtKind.I64], RtKind.I64), c([CType.Float(64)], CType.Int(32, true))),
+                    "probe seat 0, probe answer",
+                ),
+                same(
+                    unlike(row([RtKind.I64], RtKind.Void), c([], CType.Void)),
+                    "probe takes 1, and C 0",
+                ),
+                same(
+                    unlike(row([RtKind.I64], RtKind.Void), c([ADDRESS], CType.Void)),
+                    "probe seat 0",
+                ),
+                same(unlike(ptr with { boxes: [Box.Text] }, c([TEXT], CType.Void)), ""),
+                same(unlike(ptr with { boxes: [Box.List] }, c([TEXT], CType.Void)), "probe seat 0"),
+                same(
+                    unlike(ptr with { boxes: [Box.Bytes] }, c([ADDRESS], CType.Void)),
+                    "probe seat 0",
+                ),
+                same(
+                    unlike(row([], RtKind.Ptr) with { answer: Box.Map }, c([], TEXT)),
+                    "probe answer",
+                ),
+            ],
+        )
+    }
+    then "a seat kept is told where the row says nothing of it" {
+        let two = row([RtKind.Ptr, RtKind.Ptr], RtKind.Void)
+        same(
+            [
+                unsaid(two, [1]),
+                unsaid(two with { keeps: [false, true] }, [1]),
+                unsaid(two with { keeps: [true] }, [1]),
+                unsaid(two with { keeps: [true, true] }, [1]),
+                unsaid(two with { owns_result: true }, [1]),
+                unsaid(row([RtKind.Ptr, RtKind.I64], RtKind.Void), [1]),
+                unsaid(two, []),
+            ]
+                .map((b) -> "${b}")
+                .join(" "),
+            "true false true false false false false",
+        )
+    }
+}

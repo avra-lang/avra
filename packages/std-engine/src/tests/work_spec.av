@@ -5,7 +5,7 @@ use @std.engine.encoding.answers.{saved_at}
 use @std.engine.encoding.view.{viewed}
 use @std.engine.ran.{code_print}
 use @std.engine.asks.{EngineAsk}
-use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, EngineRead}
 use @std.engine.store.disk.{EngineDiskStore, disk_store}
 use @std.engine.store.{EnginePath, EngineStore, memory_store}
 use @std.engine.moved.{EngineMoved, FIRST_WORKED, came_to}
@@ -14,13 +14,15 @@ use @std.engine.work.{
     EngineWidest,
     EngineWork,
     EngineWorkDone,
-    HEAVIEST_NAMED,
+    WORKED_IN_CHILD,
     WORKED_IN_CORE,
     WORKED_IN_PARENT,
+    told_print,
 }
 use @std.engine.events.{unwatched, watched}
-use @std.engine.hash.{hash}
+use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.wall.{EngineWait, EngineWaited, EngineWallShare}
+use @std.engine.workings.{BLOCK_ROWS, EngineWorked, EngineWorking, EngineWorkings, HEAVIEST_NAMED}
 use @std.engine.wrote.{EngineWrote, EngineWritten}
 use @std.process.spent.{ProcessSpent, memory_live, spent_by_now}
 use @std.test.{case_dir, Same, same}
@@ -333,6 +335,25 @@ fn keyed(name: string, computed: int, micros: int, read: string = "") -> EngineK
     }
 }
 
+/// One working of the question `name`, of a query of its name.
+fn working(name: string, micros: int, read: string = "", told: int = 0) -> EngineWorking {
+    EngineWorking {
+        key: hash(name.bytes()),
+        of: name,
+        read: hash(read.bytes()).low,
+        told: told,
+        micros: micros,
+        by: WORKED_IN_PARENT,
+    }
+}
+
+/// What `rows` come to.
+fn summed(rows: List<EngineWorking>) -> EngineWorked {
+    let log = EngineWorkings {}
+    for w in rows { log.put(w) }
+    log.summed()
+}
+
 /// A process's work, of questions alone.
 fn done_of(keyed: List<EngineKeyed>) -> EngineWorkDone { EngineWorkDone { work: [], instructions: null, peak_octets: 0, keyed: keyed } }
 
@@ -494,9 +515,7 @@ spec "a timed engine keeps each question apart, and names what was worked out ag
     then "workings of one question fold into one row over the same reads, and stand apart over different ones" {
         let e = Engine.opened(memory_store(), definitions())
         e.timed_by_cpu()
-        e.keyed_counted(keyed("a", 1, 10, "x"))
-        e.keyed_counted(keyed("a", 1, 10, "x"))
-        e.keyed_counted(keyed("a", 1, 10, "y"))
+        for read in ["x", "x", "y"] { e.workings.put(working("a", 10, read)) }
         let done = e.work_here(0)
         done.keyed.length == 2 && done.reworked(5).length == 1 && done.shared(5)[0].inputs == 2
     }
@@ -517,21 +536,21 @@ spec "a timed engine keeps each question apart, and names what was worked out ag
             back.live_octets == most &&
             e.work_here(0).live_octets == most * 2
     }
-    then "a record read back names its reworked and shared questions, and no other" {
+    then "a record read back names its reworked and shared questions, and holds none that is neither and light" {
         let e = Engine.opened(memory_store(), definitions())
         e.timed_by_cpu()
         e.set(asking("source", 0), Words { words: "apple" }.saved())
         let _ = e.asked(asking("cell", 2))
         let cell = asking("cell", 2).key
         let once = hash("once".bytes())
-        for read in ["x", "x", "y"] { e.keyed_counted(keyed("cell", 1, 10, read) with { key: cell }) }
-        e.keyed_counted(keyed("once", 1, 10) with { key: once })
-        for i in 0..HEAVIEST_NAMED { e.keyed_counted(keyed("heavy ${i}", 1, 100000)) }
+        for read in ["x", "x", "y"] { e.workings.put(working("cell", 10, read) with { key: cell }) }
+        e.workings.put(working("once", 10))
+        for i in 0..HEAVIEST_NAMED { e.workings.put(working("heavy ${i}", 100000)) }
         let back = EngineWorkDone.from_saved(e.work_here(0).saved())!
         let named = e.question_named(cell, "cell")
         back.reworked(5)[0].named == named &&
             back.shared(5)[0].named == named &&
-            back.keyed.find(it.key == once)!.named == null
+            !back.keyed.any(it.key == once)
     }
     then "keys shared are shown the most time first, at most the number asked" {
         let done = done_of(
@@ -545,26 +564,30 @@ spec "a timed engine keeps each question apart, and names what was worked out ag
         done.shared(1).map(it.of).join(" ") == "b"
     }
     then "one query asked several ways, told the same and answering the same, is one question asked by a seat it never reads" {
-        let told = (name: string, saw: string, said: string) -> keyed(name, 1, 30, name) with { of: "q", seen: hash(saw.bytes()), answer: hash(said.bytes()) }
-        let alike = done_of(
-            [
-                told("a", "s", "x"),
-                told("b", "s", "x"),
-                told("c", "s", "x"),
-                told("d", "s", "y"),
-                told("e", "t", "x"),
-            ],
-        ).alike(5)
+        let alike = summed(
+            [working("${i}", 30, "${i}", told) with { of: "q" } for i, told in [7, 7, 7, 8, 9]],
+        )
+            .alikes
         alike.length == 1 && alike[0].asked == 3 && alike[0].wasted() == 60
     }
-    then "a question that read nothing is never one asked several ways" {
-        done_of(
-            [keyed("a", 1, 30), keyed("b", 1, 30)].map(
-                it with { of: "q", answer: hash("x".bytes()) },
-            ),
-        )
-            .alike(5)
+    then "one question told the same over again is asked one way" {
+        summed([working("a", 30, "x", 7), working("a", 30, "x", 7), working("a", 30, "y", 7)]).alikes
             .is_empty()
+    }
+    then "what a question was told is another word wherever a read saw, or it answered, what differs in either half" {
+        let at = (high: int, low: int) -> hash_of_words(high, low)
+        let read = (h: EngineHash) -> [EngineRead { question: at(1, 2), saw: h }]
+        let words = [
+            told_print(read(at(3, 4)), at(5, 6)),
+            told_print(read(at(9, 4)), at(5, 6)),
+            told_print(read(at(3, 9)), at(5, 6)),
+            told_print(read(at(3, 4)), at(9, 6)),
+            told_print(read(at(3, 4)), at(5, 9)),
+        ]
+        words.distinct().length == 5 && told_print([], at(5, 6)) == 0
+    }
+    then "a question that read nothing is never one asked several ways" {
+        summed([working(n, 30) with { of: "q" } for n in ["a", "b"]]).alikes.is_empty()
     }
     then "reworked shows at most the number asked" { done_of([keyed("x", 2, 2), keyed("y", 2, 4)]).reworked(1).length == 1 }
     then "a process's named time is every query and every step" {
@@ -613,15 +636,43 @@ spec "a timed build names its heaviest questions and spreads each query's time" 
         e.set(asking("source", 0), Words { words: "apple" }.saved())
         let _ = e.asked(asking("cell", 2))
         let cell = asking("cell", 2).key
-        e.keyed_counted(keyed("cell", 1, 1000000000) with { key: cell })
-        for i in 0..HEAVIEST_NAMED { e.keyed_counted(keyed("heavy ${i}", 1, 1000)) }
-        e.keyed_counted(keyed("light", 1, 0))
+        e.workings.put(working("cell", 1000000000) with { key: cell })
+        for i in 0..HEAVIEST_NAMED { e.workings.put(working("heavy ${i}", 1000)) }
+        e.workings.put(working("light", 0))
         let done = e.work_here(0)
         done.heaviest(1)[0].named == e.question_named(cell, "cell") &&
-            done.keyed.find(it.of == "light")!.named == null
+            !done.keyed.any(it.of == "light")
+    }
+    then "a log of several blocks gives back each working as it was put" {
+        let many = BLOCK_ROWS * 2 + 3
+        let s = summed(
+            [working("q ${i}", i, "${i}") with { of: "q" } for i in 0..many].concat(
+                [working("q ${many - 1}", 5) with { of: "r", by: WORKED_IN_CHILD }],
+            ),
+        )
+        let last = s.keyed.filter(it.key == hash("q ${many - 1}".bytes()))
+        s.spreads.map("${it.of} ${it.count}").join(", ") == "q ${many}, r 1" &&
+            last.map("${it.of} ${it.micros} ${it.by}").join(", ") == "q ${many - 1} ${WORKED_IN_PARENT}, r 5 ${WORKED_IN_CHILD}" &&
+            s.keyed.length == HEAVIEST_NAMED + 2
+    }
+    then "what another process worked out joins this one's, a question both worked found once and by its name there" {
+        let store = memory_store()
+        let one = Engine.opened(store, definitions())
+        let other = Engine.opened(store, definitions())
+        for e in [one, other] { e.timed_by_cpu() }
+        other.workings.put(working("other alone", 7))
+        other.workings.put(working("both", 40, "x"))
+        one.workings.put(working("both", 20, "x"))
+        let left = hash("the other".bytes())
+        other.work_left(left)
+        let _ = one.work_joined(left)
+        let done = one.work_here(0)
+        done.reworked(9).map("${it.of} ${it.computed} ${it.micros} ${it.named!}").join(", ") == "both 2 60 `both`" &&
+            done.spreads.map("${it.of} ${it.count}").join(", ") == "both 2, other alone 1" &&
+            done.workings == null
     }
     then "a query's spread counts its questions and orders their times" {
-        let s = done_of([keyed("q", 1, i, "${i}") for i in 1..101]).spreads()[0]
+        let s = summed([working("q", i, "${i}") for i in 1..101]).spreads[0]
         s.count == 100 &&
             s.median == 51 &&
             s.p90 == 91 &&
@@ -631,7 +682,7 @@ spec "a timed build names its heaviest questions and spreads each query's time" 
             s.top == 100
     }
     then "the query with the most time is spread first, and a lone question is its own heaviest hundredth" {
-        let s = done_of([keyed("small", 1, 3), keyed("big", 1, 9)]).spreads()
+        let s = summed([working("small", 3), working("big", 9)]).spreads
         s.map(it.of).join(" ") == "big small" && s[1].top == 3 && s[1].median == 3
     }
 }

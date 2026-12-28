@@ -1,0 +1,253 @@
+//! EACH QUESTION A TIMED BUILD WORKED OUT, FIVE WORDS A WORKING. A build works out over a million, in many processes, and what
+//! it tells of them is few: those worked out more than once, one question asked two ways, the heaviest, and how each query's
+//! times spread. So a working is a row of words in a log that is only added to, a process hands its log over as it lies, and
+//! the few are found once the build is over: those alone are records, with a name.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash, hash_of_words}
+use @std.engine.key_slots.{first_slot, slot_after, slots_for}
+
+/// One working: its question, of the query `of`, a word that tells apart what it read, one that tells what those reads saw
+/// and what it answered (0 where it read nothing), the processor time of its own, and the kind of process that did it.
+export type EngineWorking = { key: EngineHash, of: string, read: int, told: int, micros: EngineCpuMicros, by: int }
+
+/// The words of a row: its question's two, what it read, what it was told, and the last its time over its query's number
+/// over who worked it.
+const ROW: int = 5
+
+const LOW: int = 1
+
+const READ: int = 2
+
+const TOLD: int = 3
+
+const REST: int = 4
+
+const BY_BITS: int = 3
+
+const OF_BITS: int = 13
+
+/// The rows of one block, just under 2^17 words, so what a list grows by leaves none of it empty.
+const BLOCK_ROWS: int = 26214
+
+/// The log as a process hands it over: the queries by number, and the blocks.
+@Encoded
+export type EngineWorkingsLeft = { queries: List<string>, blocks: List<List<int>> }
+
+/// What the workings of a build come to: the questions kept whole, those asked more than one way, and each query's times.
+type EngineWorked = { keyed: List<EngineKeyed>, alikes: List<EngineAlike>, spreads: List<EngineSpread> }
+
+/// The workings so far, and the names of those another process named.
+export type EngineWorkings = {
+    numbers: Cell<Map<string, int>> = Cell.new({}),
+    blocks: Cell<List<Cell<List<int>>>> = Cell.new([]),
+    names: Cell<Map<EngineHash, string>> = Cell.new({}),
+}
+
+/// What sets apart one question and what it read, and one question and what it was told.
+type EngineKeyedAt = { key: EngineHash, word: int }
+
+/// What two questions of one query share where one would do for both.
+type EngineAlikeAt = { of: string, told: int }
+
+impl EngineWorkings {
+    /// None yet.
+    fn forgotten() {
+        self.numbers.set({})
+        self.blocks.set([])
+        self.names.set({})
+    }
+
+    fn count() -> int {
+        let blocks = self.blocks.get()
+        let last? = blocks.last() else { return 0 }
+        (blocks.length - 1) * BLOCK_ROWS + last.get().length / ROW
+    }
+
+    /// `w` put at the end.
+    fn put(w: EngineWorking) {
+        self.row_put(
+            w.key.high,
+            w.key.low,
+            w.read,
+            w.told,
+            (w.micros << OF_BITS | self.number(w.of)) << BY_BITS | w.by,
+        )
+    }
+
+    fn row_put(high: int, low: int, read: int, told: int, rest: int) {
+        let block = self.block()
+        for word in [high, low, read, told, rest] { block.push(word) }
+    }
+
+    /// The block with room for a row.
+    fn block() -> Cell<List<int>> {
+        let last = self.blocks.get().last()
+        if last != null && last!.get().length < BLOCK_ROWS * ROW { return last! }
+        let fresh: Cell<List<int>> = Cell.new([])
+        self.blocks.push(fresh)
+        fresh
+    }
+
+    /// The number the query `of` is known by here.
+    fn number(of: string) -> int {
+        let known? = self.numbers.get().get(of) else {
+            let n = self.numbers.get().length
+            self.numbers.put(of, n)
+            return n
+        }
+        known
+    }
+
+    fn word(row: int, i: int) -> int { self.blocks.get()[row / BLOCK_ROWS].get()[row % BLOCK_ROWS * ROW + i] }
+
+    fn micros(row: int) -> EngineCpuMicros { self.word(row, REST) >> OF_BITS + BY_BITS }
+
+    /// The number of the query of the working in `row`.
+    fn of(row: int) -> int { (self.word(row, REST) >> BY_BITS) & (1 << OF_BITS) - 1 }
+
+    /// The working in `row`, as a question worked out once.
+    fn at(row: int, queries: List<string>) -> EngineKeyed {
+        EngineKeyed {
+            key: hash_of_words(self.word(row, 0), self.word(row, LOW)),
+            read: hash_of_words(0, self.word(row, READ)),
+            of: queries[self.of(row)],
+            computed: 1,
+            micros: self.micros(row),
+            by: self.word(row, REST) & (1 << BY_BITS) - 1,
+        }
+    }
+
+    /// The log to hand over.
+    fn left() -> EngineWorkingsLeft { EngineWorkingsLeft { queries: self.numbers.get().keys(), blocks: self.blocks.get().map(it.get()) } }
+
+    /// What another process left put after these, under the numbers its queries have here, and the names it gave.
+    fn joined(done: EngineWorkDone) {
+        for k in done.keyed.concat(done.alikes.flat_map(it.both())) { if k.named != null { self.names.put(k.key, k.named!) } }
+        let left? = done.workings else { return }
+        let numbers = left.queries.map((of) -> self.number(of))
+        let by = (1 << BY_BITS) - 1
+        for b in left.blocks {
+            for i in 0..b.length / ROW {
+                let at = i * ROW
+                let rest = b[at + REST]
+                let of = numbers[(rest >> BY_BITS) & (1 << OF_BITS) - 1]
+                self.row_put(
+                    b[at],
+                    b[at + LOW],
+                    b[at + READ],
+                    b[at + TOLD],
+                    (rest >> OF_BITS + BY_BITS << OF_BITS | of) << BY_BITS | (rest & by),
+                )
+            }
+        }
+    }
+
+    /// The rows whose `i`th word another row has too, zero aside.
+    fn sharing(i: int) -> Map<int, bool> {
+        let count = self.count()
+        let slots = Cell.new([0 for _s in 0..slots_for(count)])
+        mut shared: Map<int, bool> = {}
+        for row in 0..count {
+            let word = self.word(row, i)
+            if word == 0 { continue }
+            mut at = first_slot(word, slots_for(count))
+            while slots.get()[at] != 0 && self.word(slots.get()[at] - 1, i) != word { at = slot_after(at, slots_for(count)) }
+            if slots.get()[at] == 0 {
+                slots.set_at(at, row + 1)
+                continue
+            }
+            shared.set(slots.get()[at] - 1, true)
+            shared.set(row, true)
+        }
+        shared
+    }
+
+    /// The workings `rows`, those of one question with one `i`th word as one.
+    fn folded(rows: List<int>, i: int, queries: List<string>) -> Map<EngineKeyedAt, EngineKeyed> {
+        mut by: Map<EngineKeyedAt, EngineKeyed> = {}
+        for row in rows {
+            let k = self.at(row, queries)
+            let at = EngineKeyedAt { key: k.key, word: self.word(row, i) }
+            by.set(at, by.get(at)?.plus(k) ?? k)
+        }
+        by
+    }
+
+    /// What they come to: kept whole are the questions worked out more than once, over one read or over several, and the
+    /// heaviest.
+    fn summed() -> EngineWorked {
+        let queries = self.numbers.get().keys()
+        let shared = self.sharing(LOW)
+        let single = [row for row in 0..self.count() if !shared.has(row)]
+        let least = single
+            .map((row) -> self.micros(row))
+            .sorted_by((a, b) -> a > b)
+            .take(HEAVIEST_NAMED)
+            .last() ?? 0
+        let heavy = single
+            .filter((row) -> self.micros(row) >= least)
+            .sorted_by((a, b) -> self.micros(a) > self.micros(b))
+            .take(HEAVIEST_NAMED)
+        EngineWorked {
+            keyed: self
+                .folded(shared.keys(), READ, queries)
+                .values()
+                .concat(heavy.map((row) -> self.at(row, queries))),
+            alikes: alike_in(self.folded(self.sharing(TOLD).keys(), TOLD, queries), ALIKE_NAMED),
+            spreads: self.spreads(queries),
+        }
+    }
+
+    /// How long each query's workings took, one by one, the query with the most time first.
+    fn spreads(queries: List<string>) -> List<EngineSpread> {
+        let times = queries.map(
+            (_q) -> {
+                let none: List<EngineCpuMicros> = []
+                Cell.new(none)
+            },
+        )
+        for row in 0..self.count() { times[self.of(row)].push(self.micros(row)) }
+        [spread_of(of, times[i].get()) for i, of in queries].sorted_by(
+            (a, b) -> a.micros > b.micros,
+        )
+    }
+}
+
+/// The questions of `told`, each under what it was told, that were asked more than one way, the most time wasted first, at most
+/// `most`.
+fn alike_in(told: Map<EngineKeyedAt, EngineKeyed>, most: int) -> List<EngineAlike> {
+    mut by: Map<EngineAlikeAt, EngineAlike> = {}
+    for asked, k in told {
+        let at = EngineAlikeAt { of: k.of, told: asked.word }
+        by.set(
+            at,
+            by.get(at)?.plus(k) ?? EngineAlike { of: k.of, asked: 1, micros: k.micros, first: k },
+        )
+    }
+    by.values().filter(it.asked > 1).sorted_by((a, b) -> a.wasted() > b.wasted()).take(most)
+}
+
+/// The spread of `times`, what each working of the query `of` took.
+fn spread_of(of: string, times: List<EngineCpuMicros>) -> EngineSpread {
+    let up = times.sorted_by((a, b) -> a < b)
+    let n = up.length
+    EngineSpread {
+        of: of,
+        count: n,
+        median: up[at_share(n, 50)],
+        p90: up[at_share(n, 90)],
+        p99: up[at_share(n, 99)],
+        most: up[n - 1],
+        micros: up.sum(),
+        top: up.drop(n - [n / 100, 1].max()!).sum(),
+    }
+}
+
+/// The place of the `percent`th percentile among `n` ordered.
+fn at_share(n: int, percent: int) -> int { [n * percent / 100, n - 1].min()! }
+
+/// How many questions asked more than one way are told, the most time wasted first.
+const ALIKE_NAMED: int = 40
+
+/// How many of the heaviest questions are told, beside those worked out again.
+export const HEAVIEST_NAMED: int = 25

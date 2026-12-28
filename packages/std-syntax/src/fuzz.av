@@ -26,7 +26,7 @@ impl SyntaxParser {
 
     /// `n` sources made from the rules from `seed`, each followed by its three broken twins.
     fn sources(n: int, seed: int = 1) -> List<string> {
-        mut walk = SyntaxWalk {
+        mut walk = SyntaxMaker {
             parser: self,
             sizes: self.smallest(),
             state: seed,
@@ -66,6 +66,9 @@ impl SyntaxParser {
     }
 }
 
+/// The depth from which a walk makes the fewest tokens a step can be, however a parse would read them.
+export const LEAST: int = 1000
+
 /// Beyond any real source's size: a rule not yet known to end.
 const FAR: int = 1000000
 
@@ -88,16 +91,29 @@ fn capped(n: int) -> int { min(n, FAR) }
 fn min(a: int, b: int) -> int { if a < b { a } else { b } }
 
 /// A walk making sources: its seeded state, and the tokens made so far, by text and by kind.
-type SyntaxWalk = { parser: SyntaxParser, sizes: List<int>, state: int, texts: List<string>, kinds: List<SyntaxTokenId> }
+/// One `plain` makes what a person reads: a name is a letter, and one space stands between two tokens.
+export type SyntaxMaker = {
+    parser: SyntaxParser,
+    sizes: List<int>,
+    state: int,
+    texts: List<string>,
+    kinds: List<SyntaxTokenId>,
+    plain: bool = false,
+}
 
-impl SyntaxWalk {
-    /// A source made from the start rule, its tokens apart by the first trivia the language has — none after a break, so
-    /// every line starts where the first did and no indentation reads as a line going on.
+impl SyntaxMaker {
+    /// A source made from the start rule.
     mut fn made() -> string {
         self.texts = []
         self.kinds = []
         let start = self.parser.rules[self.parser.start]
         self.walk(start, 0)
+        self.spelled()
+    }
+
+    /// The tokens made as a source, apart by the first trivia the language has — none after a break, so every line starts
+    /// where the first did and no indentation reads as a line going on.
+    mut fn spelled() -> string {
         let apart = self.apart()
         let breaks = self.parser.lexicon.breaks
         [if i > 0 && !breaks[self.kinds[i - 1]] { apart } else { "" } + self.texts[i] for i in 0..self.texts.length]
@@ -183,6 +199,7 @@ impl SyntaxWalk {
 
     /// A branch of a choice, made. Where the choice is ordered and a parse would take another branch on what this one
     /// made, the source would read as that one, so the first branch — which a parse takes on all it makes — is made instead.
+    /// Past `LEAST` it stands as made: a first branch that holds the choice again would never end.
     mut fn chose(
         branches: List<SyntaxStep>,
         firsts: List<SyntaxSet>,
@@ -194,7 +211,10 @@ impl SyntaxWalk {
         let from = self.kinds.length
         let b = self.branch(branches, deep)
         self.walk(branches[b], depth)
-        if !ordered || self.kinds.length == from || self.picks(firsts, decision, from) == b { return }
+        if !ordered ||
+            depth >= LEAST ||
+            self.kinds.length == from ||
+            self.picks(firsts, decision, from) == b { return }
         self.texts = self.texts.take(from)
         self.kinds = self.kinds.take(from)
         self.walk(branches[0], depth)
@@ -237,9 +257,10 @@ impl SyntaxWalk {
     mut fn drawn_from(p: SyntaxPattern) -> string {
         match p {
             .Exact(text) -> text,
-            .Run(first, more) -> self.pick(first) + [self.pick(more) for _i in 0..self.below(3)].join(""),
+            .Run(first, more) -> self.pick(first) +
+                [self.pick(more) for _i in 0..if self.plain { 0 } else { self.below(3) }].join(""),
             .Then(parts) -> [self.drawn_from(part) for part in parts].join(""),
-            .Maybe(item) -> if self.below(2) == 1 { self.drawn_from(item) } else { "" },
+            .Maybe(item) -> if !self.plain && self.below(2) == 1 { self.drawn_from(item) } else { "" },
             .Quoted(mark, _escape) -> "${byte_text(mark)}ab${byte_text(mark)}",
             .Line(opener) -> "${opener} a line\n",
             .Texted(from, mark, _escape, open, holed) -> "${from}ab${if holed { open } else { mark }}",
@@ -250,7 +271,9 @@ impl SyntaxWalk {
 
     /// A byte the class `class` admits, as text.
     mut fn pick(class: Bytes) -> string {
-        let admitted = [c for c in 0..256 if class.at(c) == 1]
+        let every = [c for c in 0..256 if class.at(c) == 1]
+        let read = every.filter((c) -> self.plain && (c == SPACE || c >= SMALL_A && c <= SMALL_Z))
+        let admitted = if read.is_empty() { every } else { read }
         if admitted.is_empty() { "" } else { byte_text(admitted[self.below(admitted.length)]) }
     }
 
@@ -276,5 +299,9 @@ impl SyntaxWalk {
         self.state / 65536 % n
     }
 }
+
+const SPACE: int = 32
+const SMALL_A: int = 97
+const SMALL_Z: int = 122
 
 fn byte_text(b: int) -> string { [b].bytes()!.text() ?? "" }

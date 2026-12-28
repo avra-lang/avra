@@ -17,13 +17,14 @@ use items.{
     read_file,
 }
 use package.{AvraItemName}
+use features.collected.dispatch.{impls_headed}
+use features.declarations.impls.{clashing, standing_in}
 use features.declarations.spaces.{AvraFace as SpacedFace, AvraSpace}
 use features.declarations.voices.{
     ENUM_EMPTY,
     VARIANT_TAKEN,
     exported_twice,
     made_twice,
-    member_twice,
     private_beside_export,
 }
 
@@ -231,8 +232,9 @@ fn brought_twice_in(i: int, s: AvraSurface) -> List<AvraRefusal> {
 }
 
 /// A member as the overlap laws read it: the impl, trait or enum declaring it by its file and its name there, the member's
-/// place in it, the type it is of, as written and as the one type it is, the trait it fills, the instances its impl is for
-/// — none where that is each of its type — and the member. And the item declaring its type, where a generator made both.
+/// place in it, the type it is of, as written and as the one type it is, the head of the impl where it fills a trait
+/// (`impls_headed`) and the names its parameters are shown by, the type's own last, the instances its impl is for — none where that is each of its type — and the member, none where it is
+/// the impl itself, as what fills its trait. And the item declaring its type, where a generator made both.
 @Encoded
 export type AvraImplMember = {
     file: AvraSourceFile,
@@ -241,32 +243,40 @@ export type AvraImplMember = {
     kind: AvraItemKind,
     owner: string,
     head: SyntaxHead,
-    trait_name: string?,
-    trait_args: List<SyntaxType>,
+    fills: SyntaxType?,
+    params: List<string>,
     on: SyntaxType?,
     typed_by: AvraItemName?,
-    member: AvraTypeMember,
+    member: AvraTypeMember?,
 }
 
 impl AvraImplMember {
-    /// Whether it and `other`, another member of its name on its type, declare one member for an instance both reach:
-    /// whichever trait each impl fills, but for one trait filled over other arguments; an instance of both impls' types.
+    /// Whether it and `other`, another that stands under its key, declare one thing for an instance both reach: two impls of
+    /// one trait whose heads meet, or two members on an instance of both their types — but those of two impls of one trait,
+    /// which the impls themselves are asked of.
     fn overlaps(other: AvraImplMember) -> bool {
+        let one_impl = self.file == other.file && self.item == other.item
+        if one_impl && self.index == other.index { return false }
+        if self.member == null { return self.fills!.meets(other.fills!) }
         let mine = self.on
         let theirs = other.on
-        (self.file != other.file || self.item != other.item || self.index != other.index) &&
-            (self.trait_name != other.trait_name || self.trait_args == other.trait_args) &&
+        (one_impl || self.fills == null || self.fills?.head() != other.fills?.head()) &&
             (mine == null || theirs == null || mine!.meets(theirs!))
     }
 
-    /// The types its seats take, its receiver's among them.
+    /// The head of the impl it is, its parameters by the names it gives them.
+    fn filled_as() -> SyntaxType { self.fills!.with_param_names(self.params) }
+
+    /// The types the seats of its member take, its receiver's among them.
     fn seats() -> List<SyntaxType> {
-        let all = self.member.scheme.ty.args()
+        let all = self.member?.scheme?.ty?.args() ?? []
         all.take(all.length - 1)
     }
 
     /// Where it may clash with another.
-    fn key() -> AvraMemberKey { AvraMemberKey { owner: self.head, name: self.member.name } }
+    fn key() -> AvraMemberKey {
+        AvraMemberKey { owner: self.head, name: self.member?.name, of: if self.member == null { self.fills?.head() } else { null } }
+    }
 }
 
 /// The laws of members, `asking` where an item stands in its written file, one a generator made by what asked for it: told by
@@ -274,11 +284,12 @@ impl AvraImplMember {
 type AvraMemberLaws = { asking: fn(AvraSourceFile, AvraItemName) -> AvraAsker }
 
 impl AvraMemberLaws {
-    /// Whether `a` and `b` are two generators': of one written file, taking other seats; or of two, each a member of a type
+    /// Whether `a` and `b` are two generators': members of one written file, taking other seats; or of two, each a member of a type
     /// its own file alone has.
     fn told_apart(a: AvraImplMember, b: AvraImplMember) -> bool {
         if a.file.origin() != b.file.origin() { return self.of_own_type(a) && self.of_own_type(b) }
-        a.file.made_by() != null &&
+        a.member != null &&
+            a.file.made_by() != null &&
             b.file.made_by() != null &&
             a.file != b.file &&
             a.seats() != b.seats()
@@ -295,11 +306,11 @@ impl AvraMemberLaws {
     fn again(a: AvraImplMember, b: AvraImplMember) -> AvraRefusedIn {
         let made = if b.file.made_by() != null { b } else { a }
         if made.file.made_by() == null {
-            return self.refused(b, member_twice(b.owner, b.member.name, a.file, a.file == b.file))
+            return self.refused(b, clashing(b, a, a.file, a.file == b.file))
         }
         let other = if made.file == b.file { a } else { b }
         let first = if other.file == made.file.origin() { made } else { other }
-        self.refused(made, member_twice(made.owner, made.member.name, first.file, false))
+        self.refused(made, clashing(made, other, first.file, false))
     }
 
     /// `voice` said of `m`: at its item where a person wrote it, else at the one that asked for it.
@@ -323,16 +334,16 @@ export fn members_apart(
     asking: fn(AvraSourceFile, AvraItemName) -> AvraAsker,
 ) -> List<AvraRefusedIn> {
     let laws = AvraMemberLaws { asking: asking }
-    let by = members.filter(it.kind != .Enum).grouped_by(it.key())
+    let by = members.filter(it.kind != .Enum || it.member == null).grouped_by(it.key())
     let variants = members.filter(it.kind == .Enum).grouped_by(it.key())
     [laws.again(a!, b) for _k, ms in by for k, b in ms for a in [ms.take(k).find((x) -> x.overlaps(b) && !laws.told_apart(x, b))] if a != null]
         .concat(
-            [laws.refused(m, VARIANT_TAKEN.said({"owner": m.owner, "name": m.member.name})) for m in members if m.kind == .Impl && m.member.on_type && variants.has(m.key())],
+            [laws.refused(m, VARIANT_TAKEN.said({"owner": m.owner, "name": m.member!.name})) for m in members if m.kind == .Impl && m.member?.on_type ?? false && variants.has(m.key())],
         )
 }
 
 /// The members each impl, trait and enum of the file `file`, read as `s`, declares, each type its head writes the one
-/// `homed` reads there.
+/// `homed` reads there; and each impl that fills a trait.
 export fn members_from(file: AvraSourceFile, s: AvraSurface, homed: AvraSurface) -> List<
     AvraImplMember,
 > {
@@ -352,12 +363,12 @@ export fn members_from(file: AvraSourceFile, s: AvraSurface, homed: AvraSurface)
         kind: face.declared.kind,
         owner: f.declared.name ?? "",
         head: homed.head(f.declared.name ?? ""),
-        trait_name: f.fills?.trait_name,
-        trait_args: (f.fills?.args ?? []).map(it.respelled(named)),
-        on: m.received_as()?.respelled(named),
+        fills: x.fills,
+        params: (f.fills?.params ?? []).concat([f.declared.name ?? ""]),
+        on: x.member?.received_as()?.respelled(named),
         typed_by: made.get(f.declared.name ?? ""),
-        member: m,
-    } for j, face in s.faces if [.Impl, .Trait, .Enum].contains(face.declared.kind) for f in [face.seeing(named.has)] for k, m in f.members]
+        member: x.member,
+    } for j, face in s.faces if [.Impl, .Trait, .Enum].contains(face.declared.kind) for f in [face.seeing(named.has)] for k, x in standing_in(f, impls_headed(f with { gathers: homed.faces.get(j)?.gathers }, homed))]
 }
 
 /// Each enum of the files read as `surfaces` that declares no variant and gathers none: no value of it is ever made.
@@ -365,9 +376,9 @@ fn enums_empty(surfaces: List<AvraSurface>) -> List<AvraRefusal> {
     [AvraRefusal { file: i, item: j, voice: ENUM_EMPTY.said({"name": f.declared.name ?? ""}) } for i, s in surfaces for j, f in s.faces if f.declared.kind == .Enum && f.members.is_empty() && f.gathers == null]
 }
 
-/// Where impl members may clash: the type an impl is for, and the member's name.
+/// Where impl members may clash: the type an impl is for, and the member's name; of impls themselves, the trait they fill.
 @Encoded
-export type AvraMemberKey = { owner: SyntaxHead, name: string }
+export type AvraMemberKey = { owner: SyntaxHead, name: string?, of: SyntaxHead? = null }
 
 fn refused(s: AvraSite, voice: AvraVoice) -> AvraRefusal { AvraRefusal { file: s.file, item: s.item, voice: voice } }
 

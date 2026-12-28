@@ -1,0 +1,131 @@
+//! ALL A TRACE NAMES IS TOLD BY ONE WALK. A compaction marks what the walk tells and asks by the same walk whether any of it
+//! went, so it never keeps a trace by less than it holds by. A record is walked by its pattern, each field spelled: one that a
+//! trace, a set of what was run, or a member of a cycle gains is refused here till it is said whether it names a record.
+//! WHAT A TRACE NAMES MAY GO BEFORE THE TRACE: a compaction lets go of a segment only where enough of it is dead, so a trace
+//! whose answer nobody holds may lie long after what it named is gone, and other code answer the same again. Such a trace
+//! holds no longer, and it alone is let go.
+use @std.engine.hash.{EngineHash, EngineHashes, hashes}
+use @std.engine.store.{EngineStore}
+
+/// A record something names; not `needed` where what names it holds without it.
+type EngineNamed = { at: EngineHash, needed: bool = true }
+
+/// What one walk over a store's traces found: the blobs that lie there, each asked after once however many name it, how many
+/// times the store was asked; and the sets, lists and cycles walked to their end, `whole` those that lost nothing, `marked`
+/// those whose names are marked. What lay there may go between two walks, so each begins with none.
+export type EngineStoreFound = {
+    here: EngineHashes = hashes(),
+    looks: Cell<int> = Cell.new(0),
+    whole: EngineHashes = hashes(),
+    marked: EngineHashes = hashes(),
+}
+
+impl EngineStoreFound {
+    /// Whether the blob `h` is known to lie nowhere in `store`.
+    fn lacks(store: dyn EngineStore, h: EngineHash) -> bool {
+        if self.here.has(h) { return false }
+        self.looks.set(self.looks.get() + 1)
+        let gone = store.gone(h)
+        if !gone { self.here.mark(h) }
+        gone
+    }
+
+    /// Begun again.
+    fn cleared() { for set in [self.here, self.whole, self.marked] { set.cleared() } }
+
+    fn freed() { for set in [self.here, self.whole, self.marked] { set.freed() } }
+}
+
+/// Whether `any` says so of what the record `h` names, which is walked once: `walked` holds each that was said so of nothing.
+fn once_walked(h: EngineHash, walked: EngineHashes, any: fn() -> bool) -> bool {
+    if walked.has(h) { return false }
+    let said = any()
+    if !said { walked.mark(h) }
+    said
+}
+
+impl Engine {
+    /// Whether something `t` names went in a compaction while nobody held what it answers.
+    fn let_go_since(t: EngineTrace, found: EngineStoreFound) -> bool {
+        self.trace_names(t, found.whole, (n) -> n.needed && found.lacks(self.store, n.at))
+    }
+
+    /// All `t` names marked.
+    fn trace_marked(t: EngineTrace, reached: EngineHashes, found: EngineStoreFound) {
+        let _ = self.trace_names(t, found.marked, (n) -> self.name_marked(n, reached))
+    }
+
+    /// All the set of what was run known as `key` names marked.
+    fn set_marked(key: EngineHash, reached: EngineHashes, found: EngineStoreFound) {
+        let _ = self.set_names(key, found.marked, (n) -> self.name_marked(n, reached))
+    }
+
+    /// All the record of the cycle kept as `blob` names marked.
+    fn cycle_marked(blob: EngineHash, reached: EngineHashes, found: EngineStoreFound) {
+        let _ = self.cycle_names(blob, found.marked, (n) -> self.name_marked(n, reached))
+    }
+
+    /// `n` marked, one not needed only where it lies here; and the walk goes on.
+    fn name_marked(n: EngineNamed, reached: EngineHashes) -> bool {
+        if n.needed || self.store.contains(n.at) { reached.mark(n.at) }
+        false
+    }
+
+    /// Whether `says` answers so of a record `t` names, each told till it does.
+    fn trace_names(t: EngineTrace, walked: EngineHashes, says: fn(EngineNamed) -> bool) -> bool {
+        let EngineTrace { answer: _, read: _, rows: _, stamp: _, micros: _, kept } = t
+        let cycle = t.cycle()
+        kept.any((h) -> says(EngineNamed { at: h })) ||
+            t.reads().any((r) -> self.read_names(r, walked, says)) ||
+            cycle != null &&
+                (says(EngineNamed { at: cycle! }) || self.cycle_names(cycle!, walked, says))
+    }
+
+    /// As `trace_names`, of the read `r`: the question, but a place of a relation, which no store holds; and what the set it
+    /// is of names.
+    fn read_names(r: EngineRead, walked: EngineHashes, says: fn(EngineNamed) -> bool) -> bool {
+        let EngineRead { question, saw } = r
+        if is_place_key(question) { return false }
+        says(EngineNamed { at: question }) || saw.of_ran() && self.set_names(question, walked, says)
+    }
+
+    /// As `trace_names`, of the set of what was run known as `key`: the list it tells its places in, and the prints of that
+    /// list's chunks, without which it stands for no image but one that holds every chunk it tells of.
+    fn set_names(key: EngineHash, walked: EngineHashes, says: fn(EngineNamed) -> bool) -> bool {
+        once_walked(
+            key,
+            walked,
+            () -> {
+                let set? = self.set_told(key) else { return false }
+                let EngineRan { list, places: _, codes: _, query: _, lacked: _ } = set
+                let at? = list else { return false }
+                once_walked(
+                    at,
+                    walked,
+                    () -> says(EngineNamed { at: at }) ||
+                        (self.runs_listed(at)?.kept ?? []).any(
+                            (k) -> says(EngineNamed { at: k, needed: false }),
+                        ),
+                )
+            },
+        )
+    }
+
+    /// As `trace_names`, of the record of the cycle kept as `blob`: each question on it, what each read, and what each kept
+    /// beside its answer. One only an earlier turn met answers nothing, so the record alone names it, and the cycle is not
+    /// found again without it.
+    fn cycle_names(blob: EngineHash, walked: EngineHashes, says: fn(EngineNamed) -> bool) -> bool {
+        once_walked(
+            blob,
+            walked,
+            () -> (self.cycle_kept(blob)?.members ?? []).any(
+                (m) -> {
+                    let EngineMember { question, made, reads } = m
+                    !is_place_key(question) && says(EngineNamed { at: question }) ||
+                        reads.any((r) -> self.read_names(r, walked, says)) ||
+                        made != null && self.trace_names(made!, walked, says)
+                },
+            ),
+        )
+    }
+}

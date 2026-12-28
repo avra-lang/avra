@@ -30,6 +30,7 @@ use @std.engine.graph.{
 }
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
 use @std.engine.layouts.{LAYOUT, LAYOUTS, TAKEN_UP_NO_MORE, UNCHAINED}
+use @std.engine.trace_names.{EngineStoreFound}
 use @std.engine.outgrown.{let_go_before_key}
 use @std.engine.roots.{EngineOutside}
 use @std.engine.store.{COPY_MOST, EngineStore, EngineSwept}
@@ -277,7 +278,7 @@ impl Engine {
         EngineFrontierLink.image_in(laid).ok() ?? null
     }
 
-    /// Each answer held that this process took up, or the frontier it resumed told over its columns.
+    /// Each answer held that kept blobs beside it, as this process took it up or the frontier it resumed told over its columns.
     fn taken_up_held() -> List<EngineHeld> {
         let graph = self.graph.get()
         [EngineHeld { key: k, answer: a! } for k in self.beside.get().keys() for a in [graph.answer_held(k)] if a != null && self.keeps(k, a!)]
@@ -292,7 +293,7 @@ impl Engine {
     fn besides_taken() -> List<EngineBeside> {
         let up? = self.besides_up.get() else { return [] }
         let graph = self.graph.get()
-        [b for b in self.besides_of(up) if !self.beside.get().has(b.key) && graph.answer_held(b.key) == b.answer]
+        [b for b in self.besides_of(up) if !self.tells_beside(b.key) && graph.answer_held(b.key) == b.answer]
     }
 
     /// The keeper of the frontier `name` of this layout told: what it goes with, else the program at `root`, at `at_ms` of the
@@ -496,7 +497,7 @@ impl Engine {
     /// What each of the answers `held` kept beside it, `before` what was told of each before this process took it up.
     fn besides_all(held: List<EngineHeld>, before: List<EngineBeside>) -> List<EngineBeside> {
         mut told: Map<EngineHash, EngineBeside> = {}
-        for b in before { told.set(b.key, b) }
+        for b in before { if !self.tells_beside(b.key) { told.set(b.key, b) } }
         for k, kept in self.beside.get() {
             let answer = self.graph.get().answer_held(k)
             if answer != null { told.set(k, EngineBeside { key: k, answer: answer!, kept: kept }) }
@@ -528,7 +529,7 @@ impl Engine {
     /// What each question this process told anew and holds kept beside its answer.
     fn besides_told_anew() -> List<EngineBeside> {
         let graph = self.graph.get()
-        [EngineBeside { key: k, answer: a!, kept: kept } for k, _told in self.beside_told.get() for kept in [self.beside.get().get(k) ?? []] for a in [graph.answer_held(k)] if a != null && !kept.is_empty() && self.keeps(k, a!)]
+        [EngineBeside { key: k, answer: a!, kept: kept } for k, kept in self.beside.get() for a in [graph.answer_held(k)] if a != null && !kept.is_empty() && self.keeps(k, a!)]
     }
 
     /// What the answers the blob `h` tells of kept beside them: each question as the newest link of its chain tells it, or
@@ -576,6 +577,21 @@ impl Engine {
     ) -> EngineCompaction {
         self.store.sweeping(spare, COPY_MOST)
         let begun = EngineCompaction { engine: self, less: less, goes_on: goes_on }
+        begun.marked()
+        begun
+    }
+
+    /// What stands now marked, to be asked what of it lies nowhere, and nothing let go. The index is read again before the one
+    /// marking, by the step a sweep takes where it was told of a record it does not know: here `NOWHERE_KEPT`. So a trace that
+    /// lost what it names is told from one that holds as it is met.
+    fn looked_over() -> EngineCompaction {
+        self.store.sweeping(COMPACTION_SPARE, COPY_MOST)
+        let unknown = hashes()
+        unknown.mark(hash(NOWHERE_KEPT.bytes()))
+        self.store.kept_through(unknown)
+        let _ = self.store.swept()
+        unknown.freed()
+        let begun = EngineCompaction { engine: self }
         begun.marked()
         begun
     }
@@ -652,14 +668,19 @@ impl Engine {
     /// holds is not kept: it is listed till the next is, and found by nobody. An only one stays, being what the name tells,
     /// and holds while what it read still answers so.
     /// Whether its traces, where they lie here, were to be read. A set of what was run has none, and reaches its list.
-    fn traces_kept(key: EngineHash, held: EngineHashes, reached: EngineHashes, found: EngineFound) -> bool {
+    fn traces_kept(
+        key: EngineHash,
+        held: EngineHashes,
+        reached: EngineHashes,
+        found: EngineStoreFound,
+    ) -> bool {
         reached.mark(key)
         if held.has_pair(key, ran_stood()) {
-            self.list_reached(key, reached)
+            self.set_marked(key, reached, found)
             return true
         }
         // a cycle's record is held as what it answers is, so its blob is marked already: its members are not
-        if held.has_pair(key, key.turned()) { self.cycle_reached(key.turned(), held, reached) }
+        if held.has_pair(key, key.turned()) { self.cycle_marked(key.turned(), reached, found) }
         let blob? = self.store.named(traces_key(key)) else { return true }
         reached.mark(traces_key(key))
         reached.mark(blob)
@@ -671,41 +692,9 @@ impl Engine {
             }
             if !held.has_pair(key, t.answer) || self.let_go_since(t, found) { continue }
             reached.mark(h)
-            for b in t.kept { reached.mark(b) }
-            for r in t.reads() { self.read_marked(r, held, reached) }
-            let cycle = t.cycle()
-            // one record is every question's on the cycle: read once
-            if cycle != null && !reached.has(cycle!) {
-                reached.mark(cycle!)
-                self.cycle_reached(cycle!, held, reached)
-            }
+            self.trace_marked(t, reached, found)
         }
         true
-    }
-
-    /// Each question on the cycle kept as `blob` marked, and what each read: one only an earlier turn met answers nothing, so
-    /// the record alone names it, and the cycle is not found again without it.
-    fn cycle_reached(blob: EngineHash, held: EngineHashes, reached: EngineHashes) {
-        for m in self.cycle_kept(blob)?.members ?? [] {
-            question_marked(m.question, reached)
-            for r in m.reads { self.read_marked(r, held, reached) }
-        }
-    }
-
-    /// What the read `r` was of marked, and where it is a set of what was run, its list: once a set, held from there on as it
-    /// was seen. One held before is asked for its traces, which marks its list too.
-    fn read_marked(r: EngineRead, held: EngineHashes, reached: EngineHashes) {
-        question_marked(r.question, reached)
-        if !r.saw.of_ran() || held.has_pair(r.question, r.saw) { return }
-        held.mark_pair(r.question, r.saw)
-        self.list_reached(r.question, reached)
-    }
-
-    /// Whether something `t` read or kept went in a compaction while nobody held what it answers: it holds no longer,
-    /// though a later trace of its question may answer the same by other reads.
-    fn let_go_since(t: EngineTrace, found: EngineFound) -> bool {
-        t.reads().any((r) -> !is_place_key(r.question) && found.lacks(self.store, r.question)) ||
-            t.kept.any((h) -> found.lacks(self.store, h))
     }
 
     /// Whether the traces of the question known as `key` are other than those marked in `reached`.
@@ -747,7 +736,7 @@ impl Engine {
         let reached = hashes()
         let asked = hashes()
         let held = hashes()
-        let found = EngineFound {}
+        let found = EngineStoreFound {}
         let answers = [self.frontier_reached(h!, layout, reached, asked, held) ?? 0 for k in kept_keys(name, layout) for h in [self.store.named(k)] if h != null]
         asked.each((k) -> { let _ = self.traces_kept(k, held, reached, found) })
         let told = EngineFrontierTold {
@@ -759,7 +748,8 @@ impl Engine {
             reaches: reached.count(),
             lost: self.frontier_lost(name, layout),
         }
-        for set in [reached, asked, held, found.here] { set.freed() }
+        for set in [reached, asked, held] { set.freed() }
+        found.freed()
         told
     }
 
@@ -855,8 +845,7 @@ impl Engine {
         let graph = up.graph
         graph.owed.decided_as(self.graph.get().owed)
         graph.owed.outside_before.set(taken.outside)
-        self.graph.set(graph)
-        self.rows_unplaced()
+        self.graph_taken(graph)
         self.chain_taken.set(
             EngineTakenUp {
                 at: EngineChainAt { blob: blob, links: up.chain.links[0].link.links },
@@ -985,20 +974,8 @@ impl Engine {
 
 }
 
-/// The blobs one walk found to lie in a store, each asked after once however many read it, and how many times the store was
-/// asked. What lay there may go between two walks, so each begins with none.
-type EngineFound = { here: EngineHashes = hashes(), looks: Cell<int> = Cell.new(0) }
-
-impl EngineFound {
-    /// Whether the blob `h` is known to lie nowhere in `store`.
-    fn lacks(store: dyn EngineStore, h: EngineHash) -> bool {
-        if self.here.has(h) { return false }
-        self.looks.set(self.looks.get() + 1)
-        let gone = store.gone(h)
-        if !gone { self.here.mark(h) }
-        gone
-    }
-}
+/// Octets no store keeps.
+const NOWHERE_KEPT: string = "@std/engine kept nowhere"
 
 /// A COMPACTION OF AN ENGINE'S STORE: every hash reached, every question whose traces are marked, each pair of a question
 /// and an answer held of it, and each root marked with what it named then.
@@ -1007,7 +984,7 @@ export type EngineCompaction = {
     reached: EngineHashes = hashes(),
     asked: EngineHashes = hashes(),
     held: EngineHashes = hashes(),
-    found: EngineFound = EngineFound {},
+    found: EngineStoreFound = EngineStoreFound {},
     /// How many answers the larger of each frontier's last two holds, by its name.
     standing: Cell<Map<string, int>> = Cell.new({}),
     /// What lies here and is not to be read, where something does.
@@ -1078,7 +1055,8 @@ impl EngineCompaction {
             match self.stepped() {
                 .Done(gone) -> {
                     e.lacking_told(self.reached)
-                    for set in [self.reached, self.asked, self.held, self.found.here] { set.freed() }
+                    for set in [self.reached, self.asked, self.held] { set.freed() }
+                    self.found.freed()
                     self.told_whole()
                     e.store.name(
                         standing_key(),
@@ -1141,6 +1119,12 @@ impl EngineCompaction {
         step
     }
 
+    /// How many records it marks lie nowhere. Each frontier that reaches one stands in `lost`.
+    fn absent() -> int {
+        if self.engine.store.absent() == 0 && self.lost.get().is_empty() { return 0 }
+        self.lost.get().fold(self.engine.lost_among(self.reached), (n, f) -> n + f.missing)
+    }
+
     /// Whether the frontier kept under `name` is retired, whose keeper is told under `keeper`.
     fn retired(name: EngineHash, keeper: EngineHash) -> bool {
         let told = self.engine.store.named(keeper)
@@ -1185,7 +1169,7 @@ impl EngineCompaction {
     /// question it holds that was not asked before, and each whose traces moved since, its traces read.
     fn told() {
         let e = self.engine
-        self.found.here.cleared()
+        self.found.cleared()
         let fresh = hashes()
         let retired = (name: EngineHash, keeper: EngineHash) -> self.retired(name, keeper)
         let strange = e.strange_frontier(retired)

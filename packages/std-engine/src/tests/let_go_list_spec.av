@@ -1,0 +1,170 @@
+// A set of what was run tells its places in a list kept apart from it. A compaction lets go of a segment only where enough
+// of it is dead, so a trace nobody holds and its set may outlast their list.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, traces_key}
+use @std.engine.hash.{EngineHash, hash, hashes}
+use @std.engine.ran.{code_print, engine_image, unit_ran}
+use @std.engine.trace_names.{EngineStoreFound}
+use @std.engine.store.{EnginePath, EngineStore, disk_store, memory_store}
+use @std.test.{case_dir, same}
+
+/// What a question kept beside its answer.
+@Encoded
+type Beside = { blobs: List<EngineHash> }
+
+fn asked_of(query: string, words: string) -> EngineAsk { EngineQuestion { query: query, arguments: words.bytes() }.keyed() }
+
+/// `n` octets of `seed`.
+fn filled(n: int, seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..n].bytes()! }
+
+/// A question answered the same whoever answers it, and one that keeps two million octets; each runs the unit its image tells.
+fn both(unit: string) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "small",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                unit_ran(unit)
+                Beside { blobs: [e.kept(filled(100, a.length))] }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "large",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                unit_ran(unit)
+                Beside { blobs: [e.kept(filled(50000, i + 2)) for i in 0..40] }.saved()
+            },
+        },
+    ]
+}
+
+/// The image of a compiler that prints its units as `print`, and `ahead` more.
+fn printing(print: int, ahead: int) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for i in 0..ahead { out.set("ahead${i}", 900 + i) }
+    for u in ["one", "two"] { out.set(u, print) }
+    out
+}
+
+/// `q` answered over `store` by the compiler that prints as `print`, running `unit`, and held as `name` where one is said.
+fn answered(store: dyn EngineStore, q: EngineAsk, unit: string, print: int, name: string?) -> Engine {
+    let e = Engine.opened(store, both(unit))
+    e.image_played(engine_image(printing(print, if print == 1 { 40000 } else { 0 }), false))
+    let _ = e.asked(q)
+    if name != null { e.kept_frontier(name!) }
+    e
+}
+
+/// What a compaction after `q` is held again finds: how many frontiers it let go whole, and how much they reach that lies nowhere.
+fn compacted_after(dir: EnginePath, q: EngineAsk, name: string) -> string {
+    let store = disk_store(dir)
+    let job = answered(store, q, "one", 2, name).compacting(less: true)
+    let ended = job.ended() != null
+    let told = "${ended} ${job.lost.get().length} ${store.absent()}"
+    store.closed()
+    told
+}
+
+spec "a trace whose set of code lost the list it tells its places in" {
+    then "holds no longer, so what holds its answer again reaches nothing that lies nowhere" {
+        let dir = EnginePath("${case_dir()}/let_go_list")
+        // the list of the first compiler, in a segment nothing else keeps
+        let first = disk_store(dir)
+        let _ = answered(first, asked_of("small", "other"), "one", 1, null)
+        first.closed()
+        // a trace of a set of that list, in a segment mostly held
+        let second = disk_store(dir)
+        let _ = answered(second, asked_of("small", "asked"), "two", 1, null)
+        let _ = answered(second, asked_of("large", ""), "one", 2, "large")
+        second.closed()
+        let away = compacted_after(dir, asked_of("small", "away"), "small")
+        // held again, and the store asked as it lies, no compaction since
+        let again = disk_store(dir)
+        let _ = answered(again, asked_of("small", "asked"), "one", 2, "small").compacting()
+        let unread = again.absent()
+        let job = Engine.opened(again, both("one")).looked_over()
+        let absent = "${unread} ${job.absent()}"
+        again.closed()
+        same(
+            "${away} | ${absent} | ${compacted_after(dir, asked_of("small", "asked"), "small")}",
+            "true 0 0 | 1 0 | true 0 0",
+        )
+    }
+}
+
+@Encoded
+type Risen = { n: int, beside: EngineHash }
+
+/// Two questions that rise to 2 together, each asking the other; each keeps a blob, and reads what neither asks for.
+fn risers() -> List<EngineDefinition> {
+    let rising = (query: string, other: string) -> EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, _a) -> {
+            unit_ran(query)
+            let _ = e.asked(asked_of("small", query))
+            let n = Risen.from_saved(e.asked(asked_of(other, "")))!.n
+            Risen { n: if n < 2 { n + 1 } else { 2 }, beside: e.kept(filled(200, query.length)) }
+                .saved()
+        },
+        cycle: (_e, _a) -> Risen { n: 0, beside: hash("none".bytes()) }.saved(),
+        fixpoint: true,
+    }
+    [rising("one", "two!"), rising("two!", "one")].concat(both("one"))
+}
+
+/// How many records the newest trace of `q` needs, and how many of those it holds without: each taken out of a store in turn,
+/// all the others there; and whether it holds where all lie.
+fn needed_by(q: EngineAsk) -> string {
+    let store = memory_store()
+    let e = Engine.opened(store, risers())
+    e.image_played(engine_image(printing(1, 0), false))
+    let _ = e.asked(q)
+    let t = e.traces_of(q.key).first()!
+    let named = hashes()
+    let _ = e.trace_names(
+        t,
+        hashes(),
+        (n) -> {
+            if n.needed { named.mark(n.at) }
+            false
+        },
+    )
+    let all = named.listed()
+    // whether the trace is let go in a store of all but `out`
+    let gone = (out: EngineHash?) -> {
+        let left = memory_store()
+        for h in all {
+            // the name a cycle is known by is a record too, and a store in memory asks after none but blobs
+            if h != out { left.blobs.put(h, store.blob(h) ?? "".bytes()) }
+        }
+        Engine.opened(left, risers()).let_go_since(t, EngineStoreFound {})
+    }
+    "${all.length} ${all.filter((h) -> !gone(h)).length} ${gone(null)}"
+}
+
+spec "all a trace names" {
+    // the blob it kept, the set of what it ran, and that set's list
+    then "of a question that asked nothing" { same(needed_by(asked_of("small", "x")), "3 0 false") }
+    // the cycle's record and the name it is known by; on it two questions, the two each reads outside it, a set each and their list, a blob each
+    then "of a question on a cycle" { same(needed_by(asked_of("one", "")), "11 0 false") }
+}
+
+spec "a store asked whether it lacks what its kept frontiers reach" {
+    then "a record truly gone is counted, and the frontier that reaches it named" {
+        let store = disk_store(EnginePath("${case_dir()}/lacking"))
+        let q = asked_of("small", "asked")
+        let _ = answered(store, q, "one", 2, "lacks")
+        store.name(traces_key(q.key), hash("traces that are gone".bytes()))
+        let job = Engine.opened(store, both("one")).looked_over()
+        let absent = job.absent()
+        let names = job.lost.get().map(it.name).join(" ")
+        store.closed()
+        same("${absent} ${names}", "1 lacks")
+    }
+}

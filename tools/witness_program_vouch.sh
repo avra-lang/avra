@@ -65,7 +65,7 @@ if [ -n "$other" ]; then
     moved=$(checked other "$other")
     check "${moved:-0}" 0 "a compiler whose code, shapes or runtime moved stands none by them"
 fi
-# a check of the cli as the warm-edit matrix runs one (tools/cost.sh's `cell`): one core, the machine
+# a check of the cli as the warm-edit matrix runs one: one core, the machine
 # store under `$1`'s cache, the package's store beside it; its rechecks, summed over its passes, on stdout
 cell() { # <name> <findings>
     mkdir -p "$work/$1.cache/home"
