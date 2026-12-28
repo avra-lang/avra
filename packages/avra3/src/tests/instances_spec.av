@@ -1,0 +1,86 @@
+// What a component's `check` refuses of an instance inside a fn, by the compiler this test was made by, and what an edit of
+// that instance builds: another word, number or bool is handed to the tool that stands, and another shape is another tool.
+use tested.{standing}
+use @std.io.{list_dir, read_text}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{Verdict, all_of, in_folder, same, write_file}
+use @std.time.{Clock, ms, sleep}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+
+/// A component that wants a label, a size, and no lid.
+const TRAYS: string = "use @std.meta.{Diagnostic, refuse}\nexport component tray(label: string) {\n    size: int = 1\n    lid: bool = false\n    fn check() -> List<Diagnostic> {\n        if self.label == \"\" || self.size < 1 || self.lid { [refuse(\"tray '\${self.label}' of \${self.size}, \${self.lid}\")] } else { [] }\n    }\n}\n"
+
+const VIEW: string = "use trays.{tray}\nexport fn view() -> tray { tray \"a\" { size: 2, lid: false } }\n"
+
+/// What a check says: each refusal, `none` where there is none, and the program of each tool that judged.
+type Checked = { refused: string, tools: List<string> }
+
+/// What `check` says of the package at `root`, over a store of its own: another's would answer with no tool here.
+fn checked(root: string) -> Checked {
+    let t = match tool(standing().compiler) {
+        .Ok(t) -> t,
+        .Err(e) -> { return Checked { refused: e.describe().message, tools: [] } },
+    }
+    let said = match (cmd(t, ["check", root]) with { env: inherited()
+        .with_var(STD_ROOT, standing().std)
+        .with_var("AVRA_MACHINE_STORE_DIR", "${root}/.machine") }).outcome() {
+        .Ok(o) -> "${o.out.stdout}\n${o.out.stderr}",
+        .Err(e) -> { return Checked { refused: e.describe().message, tools: [] } },
+    }
+    let errors = said.split("\n").filter(it.contains("error["))
+    let tools = (list_dir("${root}/.avra-cache/tool") catch []).filter(!it.starts_with("run-"))
+    Checked {
+        refused: if errors.is_empty() && said.contains(" 0 refused") { "none" } else { errors.join(" | ") },
+        tools: tools.map((n) -> read_text("${root}/.avra-cache/tool/${n}/src/main.av") catch ""),
+    }
+}
+
+/// `checked` of the package as written and after each edit in turn, the stamp's two seconds waited out before one.
+once fn told() -> List<Checked> {
+    in_folder(
+        (root) -> {
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/src/trays.av", TRAYS)
+            let edited = (text: string) -> {
+                // LICENSED waits_law: a stamp tells a file apart from the one before only past two seconds, so the clock must move on
+                sleep(ms(2100), Clock.Host)
+                write_file("${root}/src/view.av", text)
+                checked(root)
+            }
+            [
+                edited(VIEW),
+                edited(VIEW.replace("\"a\"", "\"\"")),
+                edited(VIEW.replace("size: 2", "size: 0")),
+                edited(VIEW.replace("lid: false", "lid: true")),
+                edited(VIEW.replace("size: 2, ", "")),
+            ]
+        },
+    )
+}
+
+/// The refusal of the instance whose values are `values`.
+fn found(values: string) -> string { "p/src/view.av:2:28: error[component.checked]: tray ${values}" }
+
+/// That the `i`th check refused `wanted`, and by the tool the first was judged by.
+fn same_tool(i: int, wanted: string) -> Verdict { all_of([same(told()[i].refused, wanted), same("${told()[i].tools == told()[0].tools}", "true")]) }
+
+spec "an instance inside a fn, judged by its component" {
+    then "is refused nothing where its check finds nothing, by one tool" {
+        all_of([same(told()[0].refused, "none"), same("${told()[0].tools.length}", "1")])
+    }
+    then "is judged again as its text is another, by the tool that stands" { same_tool(1, found("'' of 2, false")) }
+    then "is judged again as its number is another, by the tool that stands" { same_tool(2, found("'a' of 0, false")) }
+    then "is judged again as its bool is another, by the tool that stands" { same_tool(3, found("'a' of 2, true")) }
+    then "is judged by another tool as it is written in another shape" {
+        all_of(
+            [
+                same(told()[4].refused, "none"),
+                same("${told()[4].tools == told()[0].tools}", "false"),
+            ],
+        )
+    }
+}

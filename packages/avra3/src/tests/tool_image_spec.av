@@ -1,0 +1,152 @@
+// A tool that stands is run as it was built: an ask that moved starts no compiler, and a tool whose judge moved, or whose
+// image is gone or written over, is built again with nothing said of it to who asked.
+use std_root.{STD_ROOT}
+use tested.{standing}
+use @std.io.{append_bytes, identity, list_dir, remove, renamed}
+use @std.path.{dir_of}
+use @std.process.{cmd, inherited, tool, tool_at}
+use @std.test.{in_folder, must, same, write_file}
+use @std.time.{Clock, ms, sleep}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
+
+/// A judge that refuses an enum of more variants than it is told, and says how many there are.
+const JUDGE: string = "use @std.meta.{Diagnostic, Type, refuse}\nexport fn few(t: Type, most: int) -> List<Diagnostic> {\n    if t.variants.length > most { [refuse(\"\${t.variants.length} are too many\")] } else { [] }\n}\n"
+
+/// An enum of the variants `names`, held to two.
+fn tones(names: string) -> string { "use judge.{few}\n@few(2)\nexport enum Tone { ${names} }\n" }
+
+/// What a check said: how many variants the judge told of, `none` where it refused nothing, and whether the tool was built.
+type Checked = { said: string, built: bool }
+
+/// Where the tools of the package at `root` lie.
+fn tool_dirs(root: string) -> List<string> {
+    let at = "${root}/.avra-cache/tool"
+    [d for n in list_dir(at) catch [] for d in ["${at}/${n}"] if identity("${d}/avra.toml") != null]
+}
+
+/// Which file each tool of the package at `root` was told its reach in: another once a build of it began.
+fn told_in(root: string) -> List<int?> { tool_dirs(root).map((d) -> identity("${d}/reached")) }
+
+/// The package at `root` checked over a store of its own beside it, so no answer another run kept stands in for the tool.
+fn checked(root: string) -> Checked {
+    let was = told_in(root)
+    let t = match tool(standing().compiler) {
+        .Ok(t) -> t,
+        .Err(e) -> { return Checked { said: e.describe().message, built: false } },
+    }
+    let said = match (cmd(t, ["check", root]) with { env: inherited()
+        .with_var(STD_ROOT, standing().std)
+        .with_var("AVRA_MACHINE_STORE_DIR", "${root}-store") }).outcome() {
+        .Ok(o) -> "${o.out.stdout}\n${o.out.stderr}",
+        .Err(e) -> e.describe().message,
+    }
+    let error = said.split("\n").find(it.contains("error[") || it.contains("did not run"))
+    Checked { said: error ?? if said.contains(" 0 refused") { "none" } else { said }, built: told_in(root) != was }
+}
+
+/// Each program the tools of the package at `root` run by.
+fn programs(root: string) -> List<string> {
+    [p for d in tool_dirs(root) for n in list_dir("${d}/build") catch [] if n.starts_with("tool-") && n.split("-").length == 2 && !n.contains(".") for p in ["${d}/build/${n}"]]
+}
+
+/// The package checked as written, then after each change in turn, the stamp's two seconds waited out before one.
+once fn told() -> List<Checked> {
+    in_folder(
+        (at) -> {
+            let root = "${at}/p"
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file(
+                "${root}/src/main.av",
+                "use tones.{Tone}\nprintln(\"\${Tone.A == Tone.A}\")\n",
+            )
+            write_file("${root}/src/judge.av", JUDGE)
+            write_file("${root}/src/tones.av", tones("A, B, C"))
+            let edited = (file: string, text: string, image: fn(string)) -> {
+                for p in programs(root) { image(p) }
+                // LICENSED waits_law: a stamp tells a file apart from the one before only past two seconds, so the clock must move on
+                sleep(ms(2100), Clock.Host)
+                write_file("${root}/src/${file}", text)
+                checked(root)
+            }
+            let left: fn(string) = (_p) -> {}
+            [
+                checked(root),
+                edited("tones.av", tones("A, B, C, D"), left),
+                edited("tones.av", tones("A, B"), left),
+                edited("tones.av", tones("A, B, C, D, E"), (p) -> { let _ = remove(p) catch "" }),
+                edited("tones.av", tones("A, B, C, D, E, F"), (p) -> write_file(p, "torn")),
+                edited("tones.av", tones("A, B, C, D, E, F, G"), left),
+                edited(
+                    "tones.av",
+                    tones("A, B, C, D, E, F, G, H"),
+                    (p) -> { let _ = remove("${dir_of(dir_of(p))}/reached") catch "" },
+                ),
+                edited("judge.av", JUDGE.replace("are too many", "are far too many"), left),
+            ]
+        },
+    )
+}
+
+/// What the compiler at `path` says of `words` over the store under `store`, `well` where it ends well.
+fn said_by(path: string, store: string, words: List<string>) -> string {
+    match (cmd(tool_at("avra", path), words) with { env: inherited().with_var(STD_ROOT, standing().std).with_var("AVRA_MACHINE_STORE_DIR", store) })
+        .outcome() {
+        .Ok(o) -> if o.exit is .Clean { "well" } else { "${o.out.stdout}\n${o.out.stderr}" },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// A generator that makes a fn answering how many variants an enum has, beside the judge: a tool of its own.
+const COUNTED: string = "use @std.meta.{Directive, declares}\nexport fn counted(t: Type) -> List<Directive> { [declares(t.name, t.at, quote { fn count_of() -> int { \${t.variants.length} } })] }\n"
+
+/// How two stores part, one left by another compiler and its tools: that one is this one, an octet longer, and each made its own.
+/// The program has two tools, so what the first was built as is asked again within the build.
+fn parted() -> string {
+    in_folder(
+        (at) -> {
+            let root = "${at}/p"
+            let other = "${at}/other"
+            let _ = must(cmd(tool_at("cp", "/bin/cp"), [standing().compiler, other]).outcome())
+            let _ = must(append_bytes(other, " ".bytes()))
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/src/judge.av", "${JUDGE}${COUNTED}")
+            write_file(
+                "${root}/src/main.av",
+                "use judge.{counted, few}\n@few(2)\n@counted\nenum Tone { A, B }\nprintln(\"\${count_of()} \${Tone.A == Tone.A}\")\n",
+            )
+            let left = said_by(other, "${at}/left", ["build", root])
+            let _ = must(renamed("${root}/.avra-cache", "${at}/tools of the other"))
+            let made = said_by(standing().compiler, "${at}/fresh", ["build", root])
+            let alike = said_by(
+                standing().compiler,
+                "${at}/left",
+                ["--compare", "${at}/fresh", root],
+            )
+            "${left}, ${made}, ${alike}, tools: ${tool_dirs(root).length}"
+        },
+    )
+}
+
+/// What the check says where the judge tells of `n`, in the words `words`, and whether the tool was `built`.
+fn over(n: int, built: bool, words: string = "are too many") -> string { "p/src/tones.av:2:1: error[annotations.refused]: ${n} ${words}, built: ${built}" }
+
+fn shown(at: int) -> string { "${told()[at].said}, built: ${told()[at].built}" }
+
+spec "a judge's tool that stands" {
+    then "is built for the first who asks" { same(shown(0), over(3, true)) }
+    then "is run as it stands on an ask that moved, and no build is begun" {
+        same("${shown(1)} / ${shown(2)}", "${over(4, false)} / none, built: false")
+    }
+    then "is built again where its image is gone, and nothing is said of that" { same(shown(3), over(5, true)) }
+    then "is built again where its image is written over, and nothing is said of that" { same(shown(4), over(6, true)) }
+    then "stands again once it was built again" { same(shown(5), over(7, false)) }
+    then "is built again where what its program reached is told no more" { same(shown(6), over(8, true)) }
+    then "is built again as its judge does another thing" { same(shown(7), over(8, true, "are far too many")) }
+}
+
+spec "a store another compiler left, its tools its own" {
+    then "holds no answer this one does not give" { same(parted(), "well, well, well, tools: 2") }
+}

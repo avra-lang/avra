@@ -262,17 +262,23 @@ export impl AvraPackage {
     /// Each annotation the item `p` of the file `file` wears, on itself and on each method its impl declares.
     fn worn_in(file: AvraSourceFile, p: SyntaxPiece) -> List<AvraWearing> {
         let items = self.read(file).items
-        [w for s in statements(p.tree) for at in [p.tree.span_of(s.at)] if at != null for kind in [
+        [w for s in statements(p.tree) for at in [p.tree.span_of(s.at)] if at != null for face in [
             items[self.item_at(
                 file,
                 AvraSpan { from: p.item.from + at!.from, to: p.item.from + at!.to },
             )]
-                .face
-                .declared
-                .kind,
-        ] if kind != AvraItemKind.Instance for w in worn_by(s, kind, p.item.from).concat(
-            [m for x in s.decl()?.impl_()?.block()?.stmt() ?? [] if x.decl()?.fn_() != null for m in worn_by(x, AvraItemKind.Fn, p.item.from).map((n) -> n with { method: true })],
-        )]
+                .face,
+        ] for w in worn_by(s, face.declared.kind, p.item.from)
+            .filter((w) -> !self.fills_instance(file, face, w.mark))
+            .concat(
+                [m for x in s.decl()?.impl_()?.block()?.stmt() ?? [] if x.decl()?.fn_() != null for m in worn_by(x, AvraItemKind.Fn, p.item.from).map((n) -> n with { method: true })],
+            )]
+    }
+
+    /// Whether the mark `a` over what the face `f` of the file `file` declares fills a list of the component it is an instance of.
+    fn fills_instance(file: AvraSourceFile, f: AvraFace, a: AvraAnnotation) -> bool {
+        let owner? = f.instance else { return false }
+        self.slot_names(file, self.head_in(file, owner)).contains(annotation_word(a) ?? "")
     }
 
     /// Each mark on a member the item `p` of the file `file` declares that names no fn the file reads and is refused.
@@ -322,7 +328,7 @@ export impl AvraPackage {
     }
 
     /// What the annotation `w`, read in the file `file` whose surface is `s`, breaks as a call: one mistake, the first of
-    /// its receiver, its answer and its arguments. An annotation no fn is read for is its generator's to refuse, and
+    /// its receiver, its answer and its arguments. One over an instance names a fn, or a list of its component. Any other no fn is read for is its generator's to refuse, and
     /// `@std/meta`'s own that take no declaration are the compiler's to read.
     fn annotation_said(file: AvraSourceFile, s: AvraSurface, w: AvraWearing) -> List<AvraVoice> {
         let word? = annotation_word(w.mark) else { return [] }
@@ -331,7 +337,7 @@ export impl AvraPackage {
         }
         let ambiguous = self.ambiguous_said(file, s, word)
         if ambiguous != null { return [ambiguous!] }
-        let f? = self.worn_fn(file, s, word) else { return [] }
+        let f? = self.worn_fn(file, s, word) else { return if w.kind == AvraItemKind.Instance { [v! for v in [self.unbound_said(file, word, false)] if v != null] } else { [] } }
         let misplaced = f.misplaced_on("a `${w.kind.said()}`", place_of(w.kind))
         if misplaced != null { return [misplaced!] }
         if f.taken == null && (f.owner.name == META || !f.known()) { return [] }

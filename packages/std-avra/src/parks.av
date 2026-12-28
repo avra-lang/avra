@@ -5,11 +5,20 @@
 use @std.engine.marks.{least}
 use @std.ir.{Reach, rt_sig_of}
 use calls.{AvraCallee}
-use @std.syntax.{SyntaxHead}
+use @std.syntax.{SyntaxHead, SyntaxKind, SyntaxTree}
+use avra.{
+    AvraStep,
+    parse_avra_rule_id_select_,
+    parse_avra_rule_id_self_,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_ty,
+}
+use called.{awaits}
 use items.{AvraItemKind, AvraSymbol}
 use task_rows.{settle_rows}
 use lowers.{avra_member_table, member_key}
 use package.{AvraDefiner, AvraPackage, defining}
+use names.{avra_resolved}
 use places.{PLACES}
 use types.{AvraFileRead}
 
@@ -145,11 +154,53 @@ export fn body_calls_of(r: AvraReach, made: bool = false) -> AvraBodyCalls {
     )
 }
 
-/// Whether a node of the fn `symbol` of the item `d` in `read` holds a task: that fn's own nodes alone — never a sibling
-/// method's in its `impl` — and every node where the fn is not read.
+/// Whether the fn `symbol` of the item `d` in `read` holds a task its frame joins: a node of that fn's own does — never a
+/// sibling method's in its `impl` — that waits for one, or reads more than what a seat was handed, which is its caller's to
+/// join; any node of the item where it is no fn.
 fn held_in(d: AvraDefiner, owner: AvraPackage, symbol: AvraSymbol, read: AvraFileRead) -> bool {
     let t = read.meant.tree
     let laying = owner.laying_for(d.file)
-    let f? = owner.fn_of(d, symbol, t) else { return laying.any_holds(read.types.at) }
-    laying.any_holds(read.types.at.slice(f.f.at - t.size(f.f.at) + 1, f.f.at + 1))
+    let f = owner.fn_of(d, symbol, t)?.f
+    let own = if f == null { 0..t.count() } else { f!.at - t.size(f!.at) + 1..f!.at + 1 }
+    if !laying.any_holds(own.map((n) -> read.types.at[n])) { return false }
+    let seats = f?.param() ?? []
+    let bound = [b!.at for p in seats for b in [p.bound()] if b != null]
+    let of_rule = (rule: SyntaxKind) -> own.filter((n) -> t.rule_of(n) == rule)
+    let handed = [r.reference.at for r in avra_resolved(t) if bound.contains(r.definition)].concat(
+        of_rule(parse_avra_rule_id_self_),
+    )
+    let written = seats.map(it.at).concat(of_rule(parse_avra_rule_id_ty))
+    own.any(
+        (n) -> waits_for_one(t, n) ||
+            laying.holds_tasks(read.types.at[n]) &&
+                !written.any(stands_in(t, n, it)) &&
+                !only_handed(t, n, handed),
+    )
+}
+
+/// Whether the node `n` of `t` waits for a task by what it is, whoever joins that task: an `await`, or a `select`.
+fn waits_for_one(t: SyntaxTree, n: int) -> bool {
+    let rule = t.rule_of(n)
+    rule == parse_avra_rule_id_select_ ||
+        rule == parse_avra_rule_id_step && awaits(AvraStep { tree: t, at: n })
+}
+
+/// Whether the node `n` of `t` stands in the node `around`, or is it.
+fn stands_in(t: SyntaxTree, n: int, around: int) -> bool { around - t.size(around) < n && n <= around }
+
+/// Whether the node `n` of `t` reads what one of the names `handed` stands for and makes nothing: the name, a path of
+/// fields from it, or a node that hands either on as it is.
+fn only_handed(t: SyntaxTree, n: int, handed: List<int>) -> bool {
+    let path = if t.rule_of(n) == parse_avra_rule_id_step { t.around(n) ?? n } else { n }
+    let parts = t.nodes_in(path)
+    let first? = parts.first() else { return handed.any(stands_in(t, it, n)) }
+    let steps = parts.drop(1).filter(it <= n)
+    let alone = if steps.is_empty() { t.text_of(first) == t.text_of(n) } else { steps.all(uncalled(t, it)) }
+    alone && only_handed(t, first, handed)
+}
+
+/// Whether the node `n` of `t` is a step that calls nothing.
+fn uncalled(t: SyntaxTree, n: int) -> bool {
+    let s = AvraStep { tree: t, at: n }
+    t.rule_of(n) == parse_avra_rule_id_step && s.called() == null && s.trail().is_empty()
 }

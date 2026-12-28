@@ -80,6 +80,8 @@ use full.{ended_where_full, ended_with}
 use named.{named_at}
 use objects.{module_made, object_of}
 use std_root.{STD_ROOT}
+use tool_begun.{ToolBegun, tool_begun}
+use tool_image.{ToolBuilt, ToolImaged, tool_built, tool_standing}
 
 /// The print of this compiler: its file's and its units', which stand in libraries beside a file that may name no one program.
 /// None where its file cannot be read.
@@ -97,7 +99,9 @@ export fn runner(root: string, std: string) -> AvraRunner? {
     AvraRunner {
         told: answering(here),
         run: (asks, known) -> maker.made(asks, known),
+        begin: (asks, known) -> maker.begin(asks, known),
         codes: (calls) -> maker.codes(calls),
+        settled: () -> maker.settled(),
         maker: compiler_print,
         program: if maker.own.is_empty() { null } else { maker.own },
     }
@@ -157,6 +161,15 @@ fn turn_at(dir: string) -> Result<ToolTurn, string> {
     .Ok(ToolTurn { lock: lock })
 }
 
+/// That turn where nobody has it; none where another process does.
+fn turn_free(dir: string) -> Result<ToolTurn?, string> {
+    let _ = make_dirs(dir) catch { fail unwritable(dir) }
+    let lock = opened_for_append("${dir}/turn") catch { fail unwritable(dir) }
+    if lock.locked() catch { fail unwritable(dir) } { return .Ok(ToolTurn { lock: lock }) }
+    let _ = lock.closed() catch _ -> 0
+    .Ok(null)
+}
+
 impl ToolTurn {
     fn ended() { let _ = self.lock.closed() catch _ -> 0 }
 }
@@ -177,25 +190,48 @@ type ToolMaker = {
     std: string,
     /// Each generator that spent its budget in this run, by its module and its name: none is waited for again.
     spent: Cell<Map<string, bool>> = Cell.new({}),
+    /// Each tool begun ahead of what asks it, its turn this process's until it is seen out.
+    begun: Cell<List<ToolBegun>> = Cell.new([]),
+    /// Each image built that is not kept yet: what keeps it is known once the answers it made are.
+    images: Cell<List<ToolImaged>> = Cell.new([]),
 }
 
 impl ToolMaker {
+    /// The tool that answers `asks` begun beside whatever is asked before them, holding every call of `known` of it: whether
+    /// one was. None where its program lies there as it would be written, or another process has its turn.
+    fn begin(asks: List<AvraGeneratorAsk>, known: List<AvraCallHeld>) -> bool {
+        if asks.is_empty() || !asks.all((a) -> printable(a) && a.tool() == asks[0].tool()) { return false }
+        let tool = match self.planned(tool_asks(asks, known)) {
+            .Ok(o) -> o,
+            .Err(_) -> { return false },
+        }
+        if tool.lies() { return false }
+        let turn = match turn_free(tool.dir) { .Ok(free) -> free, .Err(_) -> null }
+        if turn == null { return false }
+        let held = turn!
+        let command? = self.written(tool).command() else {
+            held.ended()
+            return false
+        }
+        let begun? = tool_begun(command, () -> held.ended()) else { return false }
+        self.begun.set(self.begun.get().concat([begun]))
+        true
+    }
+
+    /// Each tool begun waited for, and its turn given back.
+    fn begun_ended() {
+        let begun = self.begun.get()
+        self.begun.set([])
+        for b in begun { b.finished() }
+    }
+
     /// What each of `asks` makes, in order: each package's generators asked of a tool of their own, which holds every
     /// call of `known` of them; an ask no tool can print fails with the others its annotation names.
     fn made(asks: List<AvraGeneratorAsk>, known: List<AvraCallHeld>) -> List<AvraAnswered> {
         grouped(
             asks,
             (a) -> if printable(a) { a.tool() } else { a.called() },
-            (groups) -> self.answered(
-                groups.map(
-                    (own) -> ToolAsks {
-                        asks: own,
-                        known: calls_held(own).concat(
-                            known.filter((h) -> h.tool == own[0].tool() && printable(own[0])),
-                        ),
-                    },
-                ),
-            ),
+            (groups) -> self.answered(groups.map((own) -> tool_asks(own, known))),
         )
     }
 
@@ -230,6 +266,7 @@ impl ToolMaker {
     /// What `run` answers of how the build of each of `tools` ended, in order, every one of them this process's until it has:
     /// their turns are taken in one order whoever takes them, so two builds never wait for each other.
     fn in_turn<T>(tools: List<Result<ToolOwed, ToolBuild>>, run: fn(List<ToolBuild>) -> T) -> T {
+        self.begun_ended()
         let dirs = tools.flat_map(owed).map(it.dir).distinct().sorted_by(text_before)
         let turns = waited_aloud(
             EngineWaited.ChildBuilds,
@@ -238,16 +275,58 @@ impl ToolMaker {
         )
         let plans = [match tool {
             .Ok(o) -> match turns[dirs.index_of(o.dir)] {
-                .Ok(_) -> self.written(o),
+                .Ok(_) -> match self.standing(o) {
+                    v? -> ToolPlan.Ended(ToolBuild.Standing(v)),
+                    null -> self.written(o),
+                },
                 .Err(why) -> ToolPlan.Ended(ToolBuild.Stopped(why)),
             },
             .Err(build) -> ToolPlan.Ended(build),
         } for tool in tools]
-        let answer = run(self.built_as(plans))
+        let builds = self.built_as(plans)
+        for i, build in builds { if plans[i].command() != null { self.built(tools[i], build) } }
+        let answer = run(builds)
         for turn in turns {
             match turn { .Ok(t) -> t.ended(), .Err(_) -> {} }
         }
         answer
+    }
+
+    /// The program `tool` runs by where nothing it is made of moved since it was built: none of one whose calls are not known.
+    fn standing(tool: ToolOwed) -> string? { tool_standing(self.kept_as(tool)?) }
+
+    /// `tool` as its image is kept; none where it is made for no package, or its calls are not known. None of one that works
+    /// consts out: it holds every const of its program, and to look at the code of one may work out another it reads, the one
+    /// being answered among them.
+    fn kept_as(tool: ToolOwed) -> ToolBuilt? {
+        if tool.calls.is_empty() || tool.calls.any(it.lift != null) || self.own.is_empty() { return null }
+        let dir? = tool.dir.strip_prefix("${self.root}/") else { return null }
+        ToolBuilt {
+            package: self.own,
+            dir: dir,
+            source: hash("${tool.manifest}\n${tool.program}".bytes()),
+            calls: tool.calls,
+        }
+    }
+
+    /// Each image built since the last were kept, kept.
+    fn settled() {
+        let built = self.images.get()
+        self.images.set([])
+        for b in built { tool_built(b) }
+    }
+
+    /// The build of `tool` ended as `build`: the image it left is told as it stands in its turn, to be kept.
+    fn built(tool: Result<ToolOwed, ToolBuild>, build: ToolBuild) {
+        let o? = owed(tool).first() else { return }
+        let kept? = self.kept_as(o) else { return }
+        match build {
+            .Standing(binary) -> {
+                let imaged? = kept.imaged(binary) else { return }
+                self.images.push(imaged)
+            },
+            .Refused(_) or .Stopped(_) -> {},
+        }
     }
 
     /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends.
@@ -276,10 +355,14 @@ impl ToolMaker {
         let calls = g.program_calls()
         let program = calls_program(calls)
         let sited = g.known.flat_map(it.sited).distinct()
-        if !g.settling() || self.own.is_empty() { return .Ok(self.owed_as(program, sited, named, generators_of(calls), g.judging())) }
+        if !g.settling() || self.own.is_empty() {
+            return .Ok(
+                self.owed_as(program, sited, named, generators_of(calls), g.judging()) with { calls: calls },
+            )
+        }
         let runs = ["${g.asks[0].tool()} of ${self.own}"]
         .Ok(
-            self.owed_as(program, sited, named, runs, true) with { dir: consts_dir(self.root, tool_name(runs)) },
+            self.owed_as(program, sited, named, runs, true) with { dir: consts_dir(self.root, tool_name(runs)), calls: calls },
         )
     }
 
@@ -407,6 +490,14 @@ impl ToolMaker {
 /// Asks one tool answers, and every call its program holds, those of `asks` among them.
 type ToolAsks = { asks: List<AvraGeneratorAsk>, known: List<AvraCallHeld> }
 
+/// `asks`, all of one tool, over a program that holds every call of `known` of it.
+fn tool_asks(asks: List<AvraGeneratorAsk>, known: List<AvraCallHeld>) -> ToolAsks {
+    ToolAsks {
+        asks: asks,
+        known: calls_held(asks).concat(known.filter((h) -> h.tool == asks[0].tool() && printable(asks[0]))),
+    }
+}
+
 impl ToolAsks {
     /// The calls its program holds, in its order.
     fn program_calls() -> List<AvraToolCall> { AvraToolCall.ordered(self.known.map(it.call)) }
@@ -427,11 +518,17 @@ impl ToolAsks {
     fn least() -> bool { self.calls() == 1 || self.settling() && self.calls() == self.alone().calls() }
 }
 
-/// A tool a build owes: the directory it stands in, its manifest and program, what it is named by, and whether its build runs
+/// A tool a build owes: the directory it stands in, its manifest and program, what it is named by, whether its build runs
 /// generators.
-type ToolOwed = { dir: string, manifest: string, program: string, named: string, generated: bool }
+type ToolOwed = { dir: string, manifest: string, program: string, named: string, generated: bool, calls: List<AvraToolCall> = [] }
 
 impl ToolOwed {
+    /// Whether its program lies where it stands, as it would be written.
+    fn lies() -> bool {
+        (read_text("${self.dir}/src/main.av") catch "") == self.program &&
+            (read_text("${self.dir}/avra.toml") catch "") == self.manifest
+    }
+
     /// What its program reached, where its build said it.
     fn reached() -> AvraToolReached? { AvraToolReached.from_saved(read_bytes(reached_at(self.dir)) catch { return null }) }
 }

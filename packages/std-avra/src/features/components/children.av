@@ -18,7 +18,9 @@ use @std.syntax.{
 use avra.{
     AVRA,
     AvraStmt,
+    parse_avra_rule_id_arm,
     parse_avra_rule_id_init,
+    parse_avra_rule_id_trail,
     parse_avra_rule_id_list,
     parse_avra_rule_id_made,
     parse_avra_rule_id_member,
@@ -33,7 +35,7 @@ use layouts.{DYN_HEAD, LIST, avra_element_type, avra_field_type}
 use items.{DEFAULT, avra_shown}
 use holes.{AvraHoleWanted, holes_parsed, inside_quote, placeholder}
 use leaves.{gathered_values, leaves_one}
-use fields_given.{AvraChildAt, AvraRecordPlacing, member_stmt, written_as_fn}
+use fields_given.{AvraChildAt, AvraRecordPlacing, arm_of, member_stmt, written_as_fn}
 use instance_owed.{AvraLowering as OwedLowering}
 use laws.{AvraFault}
 use features.components.instances.{placed_instance}
@@ -269,7 +271,7 @@ fn one_fn_of(names: List<string>, types: List<SyntaxType?>) -> AvraFieldName? {
     if bodies.length == 1 { bodies[0] } else { null }
 }
 
-/// `m` with each instance's block written as a fn — `layer { q, next -> … }` — the closure that fills its record's one fn
+/// `m` with each instance's block written as a fn — `layer { q, next -> … }`, or arms, `rule { 1 -> … }` — the closure that fills its record's one fn
 /// field: `layer { wraps: fn(q, next) { … } }`. `body` names the one fn field of the record a word names.
 export fn bodies_given(
     m: SyntaxMeant,
@@ -281,11 +283,15 @@ export fn bodies_given(
     for e in 0..t.count() {
         if t.rule_of(e) != parse_avra_rule_id_settings { continue }
         let owner? = owner_of(t, e) else { continue }
-        let w? = settings_written(t, e) else { continue }
-        if w.seats.is_empty() { continue }
+        let arms = arms_written(t, e)
+        let w = settings_written(t, e)
+        if arms.is_empty() && (w?.seats ?? []).is_empty() { continue }
         let word? = instance_word(t, owner) else { continue }
         let field? = body(heads(word), owner) else { continue }
-        fills.set(e, AVRA.instantiated(body_parsed(field), t, e, {BODY: w.body, SEATS: w.seats}))
+        fills.set(
+            e,
+            if arms.is_empty() { AVRA.instantiated(body_parsed(field), t, e, {BODY: w!.body, SEATS: w!.seats}) } else { AVRA.instantiated(arms_parsed(field), t, e, {ARMS: arms}) },
+        )
     }
     if fills.is_empty() { m } else { m.replaced(fills) }
 }
@@ -308,6 +314,32 @@ fn body_parsed(field: AvraFieldName) -> SyntaxTree {
             AvraHoleWanted { name: SEATS, rules: [parse_avra_rule_id_param] },
         ],
     )
+}
+
+/// The arms the settings `settings` of `t` hold, each with what stands between them; none where a member is anything else.
+fn arms_written(t: SyntaxTree, settings: int) -> List<int> {
+    let kids = t.children(settings)
+    let members = [i for i, k in kids if t.rule_of(k) == parse_avra_rule_id_member]
+    if members.is_empty() || members.any((i) -> arm_of(t, kids[i]) == null) { return [] }
+    [arm_of(t, k) ?? k for k in kids.slice(members[0], members.last()! + 1)]
+}
+
+/// The hole a block of arms fills with them.
+const ARMS: string = "arms"
+
+/// The settings a block of arms stands in, filling the field `field` with the block a call takes after its value: parsed once a
+/// field.
+@question
+fn arms_parsed(field: AvraFieldName) -> SyntaxTree {
+    let one = AVRA.parsed_as("{ _ -> 0 }", parse_avra_rule_id_trail)
+    let arm = (0..one.count()).find((n) -> one.rule_of(n) == parse_avra_rule_id_arm)!
+    let block = AVRA.holed(one, {arm: ARMS})
+    let settings = holes_parsed(
+        "{ ${field}: ${placeholder(BODY)} }",
+        parse_avra_rule_id_settings,
+        [AvraHoleWanted { name: BODY, rules: [parse_avra_rule_id_primary] }],
+    )
+    AVRA.instantiated(settings, block, block.root(), {BODY: [block.root()]}).tree
 }
 
 /// `m` with each named slot fill `actions { … }` in an instance's block — one a statement writes, or one written as a value

@@ -1,0 +1,255 @@
+//! WHAT AN INSTANCE'S MARKS GIVE IT: `/// words` over `export rule plus_zero { … }` fills its record's `doc`, and `@fixes("a", "b")`
+//! adds one to its list `fixes` — a record's fields by position, else the one value. Each is written as the setting it means,
+//! so it is typed, held and lowered as one.
+//!
+//! COST: one read of a component's fields for each marked instance's file, moved by an edit of those fields alone.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{whole}
+use @std.meta.{quoted}
+use @std.syntax.{SyntaxFill, SyntaxHead, SyntaxMeant, SyntaxTree, head_named}
+use avra.{
+    AVRA,
+    AvraAnnotation,
+    AvraArgument,
+    AvraInstance,
+    AvraStmt,
+    parse_avra_rule_id_annotation,
+    parse_avra_rule_id_expr,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_list,
+    parse_avra_rule_id_member,
+    parse_avra_rule_id_settings,
+    parse_avra_rule_id_stmt,
+    parse_avra_rule_id_unnamed,
+}
+use features.components.children.{AvraFieldName}
+use features.components.voices.{mark_unseated}
+use fields_given.{record_fields}
+use holes.{AvraHoleWanted, holes_parsed, placeholder}
+use items.{avra_shown, declared_instance, statements}
+use laws.{AvraFault, law}
+use layouts.{LIST}
+use marked.{doc_of}
+use lowers.{TEXT}
+use types.{AvraDeclaredTypes, AvraTypedFile}
+
+/// What marks fill of a component: whether a doc fills its `doc`, and each list field, by its name, with the type it lists.
+@Encoded
+export type AvraMarkSeats = { doc: bool, lists: Map<AvraFieldName, SyntaxHead> }
+
+export impl AvraDeclaredTypes {
+    /// What marks fill of the record `h`.
+    fn mark_seats(h: SyntaxHead) -> AvraMarkSeats {
+        let of = (n: AvraFieldName) -> (self.members.get(h)?.get(n) ?? []).find(it.property)?.scheme?.ty?.args()?.last()
+        mut lists: Map<AvraFieldName, SyntaxHead> = {}
+        for n in self.record_names(h) {
+            let t? = of(n) else { continue }
+            let element? = t.args().first()?.head() else { continue }
+            if t.head() == LIST { lists.set(n, element) }
+        }
+        AvraMarkSeats { doc: of(DOC_FIELD)?.head() == head_named(TEXT), lists: lists }
+    }
+
+    /// The names of the fields the record `h` is laid out with, in order; none of any other type.
+    @whole("a mark's values fill a record's fields in their order")
+    fn record_names(h: SyntaxHead) -> List<AvraFieldName> {
+        let laid? = self.laid.get(h) else { return [] }
+        match laid { .Record(_p, _f, names, _d, _) -> names, .Enum(_p, _v, _n) -> [] }
+    }
+}
+
+/// The field an instance's doc fills.
+const DOC_FIELD: string = "doc"
+
+/// What a file reads of the components it marks instances of: the head a word names, what marks fill of it, and the fields
+/// of a record it lists.
+export type AvraMarkReads = {
+    heads: fn(string) -> SyntaxHead,
+    seats: fn(SyntaxHead) -> AvraMarkSeats?,
+    fields: fn(SyntaxHead) -> List<AvraFieldName>,
+}
+
+/// An instance a file declares under marks: itself, what its doc says, and each mark that fills a list of its component.
+type AvraMarkedInstance = { instance: AvraInstance, doc: string?, marks: List<AvraMark> }
+
+/// A mark that adds an element to the list of its name: itself, the list, and the fields of the record it lists, none where
+/// it lists one value a mark.
+type AvraMark = { mark: AvraAnnotation, list: AvraFieldName, fields: List<AvraFieldName> }
+
+/// `m` with what the marks of each instance its file declares give it written in its block, each as the setting it means:
+/// `doc: "…"`, and `fixes: [ … ]`, an element a mark.
+export fn marks_given(m: SyntaxMeant, reads: AvraMarkReads) -> SyntaxMeant {
+    let found = [i! for s in statements(m.tree) for i in [marked_instance(s, reads)] if i != null]
+    if found.is_empty() { return m }
+    let blockless = found.filter(it.instance.settings() == null)
+    mut fills: Map<int, SyntaxFill> = {}
+    if !blockless.is_empty() {
+        for i in blockless { fills.set(i.instance.at, i.opened()) }
+        return marks_given(m.replaced(fills), reads)
+    }
+    for i in found { fills.set(i.instance.settings()!.at, i.block()) }
+    marks_packed(m.replaced(fills), reads)
+}
+
+/// The instance the statement `s` declares, where its doc or a mark of it gives it something.
+fn marked_instance(s: AvraStmt, reads: AvraMarkReads) -> AvraMarkedInstance? {
+    let i? = declared_instance(s) else { return null }
+    let said = paragraph(s.tree, s.at)
+    if said == null && s.annotation().is_empty() { return null }
+    let seats? = (reads.seats)((reads.heads)(i.name() ?? "")) else { return null }
+    let marks = [k for a in s.annotation() for element in [seats.lists.get(marked_word(a))] if element != null for k in [AvraMark { mark: a, list: marked_word(a), fields: (reads.fields)(element!) }] if k.fits()]
+    let doc = if seats.doc { said } else { null }
+    if doc == null && marks.is_empty() { null } else { AvraMarkedInstance { instance: i, doc: doc, marks: marks } }
+}
+
+/// The first paragraph of the doc written before the node `at` of `t`, on one line; none where none is.
+fn paragraph(t: SyntaxTree, at: int) -> string? { doc_of(t, at)?.split("\n\n")?.first()?.replace("\n", " ") }
+
+/// The word the mark `a` is written by, without its `@`.
+fn marked_word(a: AvraAnnotation) -> string {
+    let at = a.at_name() ?? "@"
+    at.substring(1, at.length)
+}
+
+/// The value of each argument of the mark `a`; none where one is a word that is no value.
+fn values_marked(a: AvraAnnotation) -> List<AvraArgument>? {
+    let given = (a.mark_argument() ?? []).map(it.argument())
+    if given.any(it?.expr() == null) { null } else { given.map(it!) }
+}
+
+impl AvraMark {
+    /// Whether it writes an element of the list: one value, or no more than the record has fields.
+    fn fits() -> bool { mark_fits(values_marked(self.mark)?.length, self.fields.length) }
+
+    /// The element it adds, which stands for the node `e` of `t`, itself read there.
+    fn element(t: SyntaxTree, e: int) -> SyntaxFill {
+        let given = values_marked(AvraAnnotation { tree: t, at: e }) ?? []
+        let names = [given[i].label()?.written() ?? self.fields[i] for i in 0..given.length if !self.fields.is_empty()]
+        let held = (0..given.length).map((i) -> placeholder("${ELEMENT}${i}"))
+        let text = if self.fields.is_empty() { held.join("") } else { "{ ${["${n}: ${held[i]}" for i, n in names].join(", ")} }" }
+        mut bound: Map<string, List<int>> = {}
+        for i, a in given { bound.set("${ELEMENT}${i}", [a.expr()!.at]) }
+        let holes = bound
+            .keys()
+            .map((n) -> AvraHoleWanted { name: n, rules: [parse_avra_rule_id_expr] })
+        AVRA.instantiated(
+            if self.fields.is_empty() { holes_parsed(text, parse_avra_rule_id_expr, holes) } else { valued(holes_parsed(text, parse_avra_rule_id_unnamed, holes)) },
+            t,
+            e,
+            bound,
+        )
+    }
+}
+
+/// The record `record`, whose type its seat names, as an expression: it stands where one is wanted.
+fn valued(record: SyntaxTree) -> SyntaxTree {
+    let list = AVRA.parsed_as("[]", parse_avra_rule_id_expr)
+    let at = (0..list.count()).find((n) -> list.rule_of(n) == parse_avra_rule_id_list)!
+    AVRA.instantiated(
+        AVRA.holed(list, {at: ELEMENT}),
+        record,
+        record.root(),
+        {ELEMENT: [record.root()]},
+    ).tree
+}
+
+/// Whether a mark of `given` values, none where one is no value, writes an element of `fields` fields, or of one value where
+/// there are none.
+fn mark_fits(given: int?, fields: int) -> bool { if fields == 0 { given == 1 } else { given != null && given! <= fields } }
+
+impl AvraMarkedInstance {
+    /// It with an empty block, which it writes none of.
+    fn opened() -> SyntaxFill {
+        let at = self.instance.at
+        SyntaxFill {
+            tree: AVRA.parsed_as("${self.instance.tree.text_of(at)} {}", parse_avra_rule_id_instance),
+        }
+    }
+
+    /// Its block, with a setting after those it writes for its doc and for each list its marks fill, each mark standing
+    /// where its element does.
+    fn block() -> SyntaxFill {
+        let t = self.instance.tree
+        let settings = self.instance.settings()!.at
+        let kids = t.children(settings)
+        let written = [i for i, k in kids if t.rule_of(k) == parse_avra_rule_id_member]
+        mut bound: Map<string, List<int>> = {}
+        mut lines: List<string> = []
+        if !written.is_empty() {
+            bound.set(KEPT, kids.slice(written[0], written.last()! + 1))
+            lines.push(placeholder(KEPT))
+        }
+        if self.doc != null { lines.push("${DOC_FIELD}: ${quoted(self.doc!)}") }
+        for list, marks in self.marks.grouped_by(it.list) {
+            for i, k in marks { bound.set("${list}${i}", [k.mark.at]) }
+            lines.push(
+                "${list}: [${(0..marks.length).map((i) -> placeholder("${list}${i}")).join(", ")}]",
+            )
+        }
+        let holes = bound
+            .keys()
+            .map(
+                (n) -> AvraHoleWanted {
+                    name: n,
+                    rules: [if n == KEPT { parse_avra_rule_id_member } else { parse_avra_rule_id_expr }],
+                },
+            )
+        AVRA.instantiated(
+            holes_parsed("{\n${lines.join("\n")}\n}", parse_avra_rule_id_settings, holes),
+            t,
+            settings,
+            bound,
+        )
+    }
+}
+
+/// The hole a block's own members fill where its marks' settings follow them.
+const KEPT: string = "kept"
+
+/// The hole a value of a mark fills in the element it adds.
+const ELEMENT: string = "element"
+
+/// `m` with each mark that stands in the list it fills the element it adds.
+fn marks_packed(m: SyntaxMeant, reads: AvraMarkReads) -> SyntaxMeant {
+    let t = m.tree
+    mut fills: Map<int, SyntaxFill> = {}
+    for s in statements(t) {
+        let i? = declared_instance(s) else { continue }
+        let settings? = i.settings() else { continue }
+        let seats? = (reads.seats)((reads.heads)(i.name() ?? "")) else { continue }
+        for e in settings.at - t.size(settings.at) + 1..settings.at {
+            if t.rule_of(e) != parse_avra_rule_id_annotation ||
+                t.rule_of(t.around(e)!) == parse_avra_rule_id_stmt { continue }
+            let mark = AvraAnnotation { tree: t, at: e }
+            let element? = seats.lists.get(marked_word(mark)) else { continue }
+            let k = AvraMark {
+                mark: mark,
+                list: marked_word(mark),
+                fields: (reads.fields)(element),
+            }
+            fills.set(e, k.element(t, e))
+        }
+    }
+    m.replaced(fills)
+}
+
+/// The mark at `e` of `t` over an instance, which fills the list of its name with no element: it holds more values than the
+/// record has fields, or not one.
+@law(parse_avra_rule_id_annotation)
+@whole("a refusal lists every field a mark could have filled")
+fn mark_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let s = AvraStmt { tree: tree, at: tree.around(e) ?? e }
+    let i? = declared_instance(s) else { return [] }
+    let laying = t.seen.laying()
+    let fields? = record_fields(laying, t.typed.type_at(i.at)) else { return [] }
+    let mark = AvraAnnotation { tree: tree, at: e }
+    let at = fields.names.index_of(marked_word(mark))
+    if at < 0 { return [] }
+    let listed? = fields.type_at(at) else { return [] }
+    if listed.head() != LIST { return [] }
+    let element? = listed.args().first() else { return [] }
+    let names = record_fields(laying, element)?.names ?? []
+    if mark_fits(values_marked(mark)?.length, names.length) { return [] }
+    [AvraFault { at: e, voice: mark_unseated(marked_word(mark), avra_shown(element), names) }]
+}

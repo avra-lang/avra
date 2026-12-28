@@ -1,19 +1,38 @@
 //! GRAMMAR_LIT'S LAW: a `grammar` a file declares reads as its notation, makes a parser, and every action it names is a fn
-//! of its module over parts its alternative captures. Said at its name, whether any file writes its word or not.
+//! of its module over parts its alternative captures. Said at its name, whether any file writes its word or not. And a block of its word
+//! reads by it, said at the first place it does not.
 //!
 //! COST: one look at a file's head; a grammar is read once a process, by its word and its notation.
 use @std.engine.marks.{question}
 use @std.syntax.{SPREAD, SyntaxAction, SyntaxAlternative, SyntaxPiece, SyntaxType, slots_of}
-use avra.{AvraGrammar_d}
+use avra.{
+    AVRA,
+    AvraGrammar_,
+    AvraGrammar_d,
+    parse_avra_rule_id_expr,
+    parse_avra_rule_id_grammar_,
+    parse_avra_rule_id_worded,
+}
+use block_words.{AvraBlockGrammar, AvraPackage as WordsPackage}
 use declarations.{AvraRefusal}
-use features.grammar_lit.voices.{GRAMMAR_ACTION, GRAMMAR_PART, GRAMMAR_SEATS, GRAMMAR_UNREAD}
+use features.grammar_lit.parse.{parse_grammar_dsl}
+use features.grammar_lit.voices.{
+    BLOCK_UNREAD,
+    GRAMMAR_ACTION,
+    GRAMMAR_PART,
+    GRAMMAR_SEATS,
+    GRAMMAR_UNREAD,
+    LITERAL_UNREAD,
+}
 use imports.{ITSELF}
 use items.{AvraFace, AvraItemKind, AvraSaid, AvraSourceFile, AvraSpan, AvraVoice, statements}
 use layouts.{avra_defaulted, avra_seats, avra_unmarked}
+use laws.{AvraFault, law}
+use lowers.{folded, unread_in}
 use package.{AvraPackage}
 use package_laws.{file_law}
-use types.{module_dir}
-use worded.{grammar_read}
+use types.{AvraTypedFile, module_dir}
+use worded.{AvraBlockWritten, body_holes, body_misread, grammar_read, worded_at}
 
 /// Each grammar the file `file` of `p` declares that no block can be read by.
 @file_law
@@ -22,11 +41,43 @@ fn grammars_wanting(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
     p.grammars_refused(file).map((s) -> p.refused_within(ITSELF, file, s))
 }
 
+/// Each block the file `file` of `p` writes that the grammar of its word does not read.
+@file_law
+fn blocks_wanting(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    if p.words(file).is_empty() { return [] }
+    p.blocks_refused(file).map((s) -> p.refused_within(ITSELF, file, s))
+}
+
 export impl AvraPackage {
     /// What each grammar the file `file` declares is refused for, said at its name.
     @question
     fn grammars_refused(file: AvraSourceFile) -> List<AvraSaid> {
         [said_at(piece, g!, v) for piece in self.pieces(file) for d in statements(piece.tree) for g in [d.decl()?.grammar_d()] if g != null && g!.str() == null for v in self.grammar_said(file, g!)]
+    }
+
+    /// What each block the file `file` writes is refused for: the first place its word's grammar does not read, said there.
+    @question
+    fn blocks_refused(file: AvraSourceFile) -> List<AvraSaid> {
+        [s for piece in self.pieces(file) for e in 0..piece.tree.count() for w in [worded_at(piece.tree, e, parse_avra_rule_id_worded)] if w != null for s in self.block_said(file, piece, w!)]
+    }
+
+    /// What the block `w` of the item `piece` is refused for: where its grammar first fails to read it, else each failure to read
+    /// the code of a hole of it. None where its grammar is refused itself.
+    fn block_said(file: AvraSourceFile, piece: SyntaxPiece, w: AvraBlockWritten) -> List<AvraSaid> {
+        let n? = self.block_grammar(file, w.word)?.read(w.word) else { return [] }
+        let opened = piece.item.from + w.from
+        let m? = body_misread(n, w.body) else {
+            return [moved_by(s, opened + h.from) for h in body_holes(w.body) for s in folded(unread_in(AVRA.parsed_as(h.code, parse_avra_rule_id_expr)))]
+        }
+        [
+            moved_by(
+                AvraSaid {
+                    span: AvraSpan { from: m.span?.from ?? 0, to: m.span?.to ?? 0 },
+                    voice: BLOCK_UNREAD.said({"word": w.word, "why": m.said}),
+                },
+                opened,
+            ),
+        ]
     }
 
     /// What the grammar `g` of the file `file` is refused for: a notation that makes no parser, or each action wanting.
@@ -65,6 +116,16 @@ export impl AvraPackage {
         let f? = faces.find(it.declared.kind == AvraItemKind.Fn) else { return null }
         avra_seats(f.signature!.ty)
     }
+}
+
+/// `s` said `by` further on.
+fn moved_by(s: AvraSaid, by: int) -> AvraSaid { s with { span: AvraSpan { from: s.span.from + by, to: s.span.to + by } } }
+
+/// The literal `grammar { … }` at `e` of `t`, whose body is no grammar.
+@law(parse_avra_rule_id_grammar_)
+fn literal_unread(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let source = AvraGrammar_ { tree: t.meant.tree, at: e }.source() ?? ""
+    if parse_grammar_dsl(source) == null { [AvraFault { at: e, voice: LITERAL_UNREAD.said({}) }] } else { [] }
 }
 
 /// The parts the action `a` hands on, in order.

@@ -7771,10 +7771,10 @@ const char* avra_selfhost_get_arg_cstr(int64_t i) {
 
 // An environment variable's value, or "" — what a manifest's link
 // flags expand so a machine's own paths stay out of the tree.
-// Immortal: the environment is the invoker's, never the program's.
+// A copy the caller owns: the host may write over its own.
 const char* avra_host_env(const char* name) {
     const char* v = getenv(name);
-    return str_static(v ? v : "");
+    return str_owned(v ? v : "", v ? strlen(v) : 0);
 }
 
 // ── The clock ───────────────────────────────────────────────────
@@ -8329,9 +8329,9 @@ const char* avra_str_from_codepoint(int64_t code) {
     return str_owned(b, n);
 }
 
-// An errno's words, either sign — the process and io libraries share it.
+// An errno's words, either sign, a copy the caller owns — the process and io libraries share it.
 const char* avra_errno_text(int64_t err) {
-    return str_static(strerror((int)(err < 0 ? -err : err)));
+    return str_owned(strerror((int)llabs(err)), strlen(strerror((int)llabs(err))));
 }
 
 #if defined(__wasm32__)

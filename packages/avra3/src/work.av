@@ -237,10 +237,13 @@ export fn over_store<T>(
         () -> {
             // whoever lays a graph starts the job after it
             if laid_now() { return }
-            if in_force().laying.get() == .Owed {
+            let owed = in_force().laying.get() == .Owed
+            if owed && in_tool() {
+                in_force().laying_owed_told(kept, root)
+            } else if owed {
                 started_aside([GRAPH_ASIDE, kept, root], NICE)
             } else {
-                started_aside(aside(), NICEST)
+                started_after(aside())
             }
         },
     )
@@ -636,7 +639,8 @@ export fn c_compiled(std: string, package: string, dir: string) -> int {
 
 /// The frontier `kept` of the program at `dir` laid in columns anew, and named where no run kept it meanwhile: status 0
 /// where it was, 1 where it was not. One such job a store at a time: one overtaken by a run that kept much meanwhile ends and
-/// starts the next, which lays what that run kept; where the machine has no room for it, the next run asks again. The store's
+/// starts the next, which lays what that run kept; where the machine has no room for it, the next run asks again. After it come
+/// those the builds of tools told as owed, one after another. The store's
 /// compaction comes after the last, never beside it.
 export fn graph_laid_aside(kept: string, dir: string) -> int {
     let at = machine_store(STORE)
@@ -654,9 +658,9 @@ export fn graph_laid_aside(kept: string, dir: string) -> int {
     }
     laying_said(laying_told(aside, named))
     let overtaken = !named && (aside is .Laid || aside is .Overtaken)
-    store.closed()
     let _ = turn.closed() catch 0
-    if overtaken { started_aside([GRAPH_ASIDE, kept, dir], NICE) } else { started_aside([COLLECT_ASIDE], NICEST) }
+    if overtaken { started_aside([GRAPH_ASIDE, kept, dir], NICE) } else { started_after([COLLECT_ASIDE]) }
+    store.closed()
     if named { 0 } else { 1 }
 }
 
@@ -680,11 +684,20 @@ const NICEST: int = 19
 /// seconds, two edits paid at this one, five at 5 and seven at 10.
 const NICE: int = 0
 
+/// The job that comes after a build or a laying that owes none itself: the next graph the build of a tool told as owed, else `job`.
+fn started_after(job: List<string>) {
+    if !starts_jobs() { return }
+    let next? = in_force().laying_owed_taken() else { return started_aside(job, NICEST) }
+    started_aside([GRAPH_ASIDE, next.name, next.root], NICE)
+}
+
+/// Whether this process starts jobs: the build that asked for a tool starts the tool's, and one run alone starts none.
+fn starts_jobs() -> bool { !in_tool() && env(ALONE) == null }
+
 /// This compiler given `words` started beside this build `nice` below its own priority, in a process group of its own that outlives
 /// this one: never waited for, holding none of its streams, and a start the system refuses is no build's failure.
 fn started_aside(words: List<string>, nice: int) {
-    // the build that asked for the tool starts it, and one run alone starts none
-    if in_tool() || env(ALONE) != null { return }
+    if !starts_jobs() { return }
     let lowered = tool("nice") catch { return }
     let job = Command {
         tool: lowered,

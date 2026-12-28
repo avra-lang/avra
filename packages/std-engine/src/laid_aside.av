@@ -3,6 +3,7 @@
 //! laid was named; the runs that keep meanwhile and it give way to each other by how much each learned. A run lays them itself
 //! only where no such job came to its end. One such job is at work at a time, and it lays what was kept last: one overtaken by a run
 //! that moved much ends before it writes anything, and whoever ran it begins again from there.
+use @std.engine.encoding.{Encoded}
 use @std.engine.graph.{EngineFolded, EngineLaid, EngineOver, EngineOverMoved}
 use @std.engine.hash.{EngineHash, hash}
 
@@ -17,14 +18,23 @@ export enum EngineLaying {
 /// What a frontier is laid anew from beside the runs: the name it is kept under, its blob, and that taken up whole.
 export type EngineLaidFrom = { name: string, from: EngineHash, taken: EngineTakenWhole }
 
-/// How laying one aside went: none is owed, the machine has no room for it, a run kept much meanwhile, or it is laid and kept as
-/// `now`, not yet named.
+/// How laying one aside went: none is owed, `learned` of the `laid` places it has in columns being learned since; the machine has no
+/// room for it; a run kept much meanwhile; or it is laid and kept as `now`, not yet named.
 export enum EngineLaidAside {
-    NotOwed
+    NotOwed(learned: int, laid: int)
     NoRoom
     Overtaken
     Laid(at: EngineLaidFrom, now: EngineHash)
 }
+
+/// A graph whose laying is owed, told by a process that starts no job of its own: the name it is kept under and its program's
+/// directory.
+@Encoded
+export type EngineLayingOwed = { name: string, root: string }
+
+/// All that are, the one told first before the others.
+@Encoded
+type EngineLayingsOwed = { all: List<EngineLayingOwed> }
 
 /// What taking an over up costs a run, in reads looked at: all of it, and the most that places last found to stand by one run come to.
 type EnginePlayed = { all: int, widest: int }
@@ -105,11 +115,13 @@ impl Engine {
     /// written. To be asked of an engine that resumed nothing.
     fn laid_aside(name: string, root: string? = null, room: fn(int) -> bool = (_places) -> true) -> EngineLaidAside {
         let named = frontier_named(name, root)
-        let from? = self.begun_at(named, root) else { return .NotOwed }
-        let taken? = self.taken_whole(from) else { return .NotOwed }
-        let graph? = self.graph_of(taken.frontier) else { return .NotOwed }
-        let under? = graph.laid else { return .NotOwed }
-        if !taken.frontier.over.played_back(under).dear(under.count) { return .NotOwed }
+        let from? = self.begun_at(named, root) else { return .NotOwed(0, 0) }
+        let taken? = self.taken_whole(from) else { return .NotOwed(0, 0) }
+        let graph? = self.graph_of(taken.frontier) else { return .NotOwed(0, 0) }
+        let under? = graph.laid else { return .NotOwed(0, 0) }
+        if !taken.frontier.over.played_back(under).dear(under.count) {
+            return .NotOwed(taken.frontier.over.learned.length, under.count)
+        }
         if !room(under.count) { return .NoRoom }
         graph.owed.outside_before.set(taken.outside)
         self.revision.set(taken.revision)
@@ -126,6 +138,46 @@ impl Engine {
         )
         self.besides_beside(now, laid)
         .Laid(at, now)
+    }
+
+    /// Laying what is kept as `name` for the program at `root` told as owed, once however often it is told: by a process that starts
+    /// no job, for the one that waits for it.
+    fn laying_owed_told(name: string, root: string) {
+        self.store.in_turn(
+            () -> {
+                self.store.refreshed()
+                let all = self.layings_owed()
+                if !all.any((o) -> o.name == name && o.root == root) {
+                    self.layings_owed_kept(
+                        all.concat([EngineLayingOwed { name: name, root: root }]),
+                    )
+                }
+            },
+        )
+    }
+
+    /// The first whose laying others told as owed, theirs to lay no more: none where none is.
+    fn laying_owed_taken() -> EngineLayingOwed? {
+        if self.layings_owed().is_empty() { return null }
+        let first: Cell<EngineLayingOwed?> = Cell.new(null)
+        self.store.in_turn(
+            () -> {
+                self.store.refreshed()
+                let all = self.layings_owed()
+                first.set(all.first())
+                if !all.is_empty() { self.layings_owed_kept(all.drop(1)) }
+            },
+        )
+        first.get()
+    }
+
+    fn layings_owed() -> List<EngineLayingOwed> {
+        let kept? = self.named_blob(layings_owed_key()) else { return [] }
+        EngineLayingsOwed.from_saved(kept)?.all ?? []
+    }
+
+    fn layings_owed_kept(all: List<EngineLayingOwed>) {
+        self.store.name(layings_owed_key(), self.store.kept(EngineLayingsOwed { all: all }.saved()))
     }
 
     /// The frontier laid from `laid` and kept as `now` named wherever the one it was laid from is named still, or one the runs
@@ -294,3 +346,6 @@ const LAID_COST: int = 3
 
 /// How often a frontier laid aside is looked at anew where a run kept one meanwhile.
 const OUTRUN_LOOKS: int = 20
+
+/// The name the layings others told as owed are kept under.
+fn layings_owed_key() -> EngineHash { hash("layings owed".bytes()) }

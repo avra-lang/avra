@@ -11,7 +11,9 @@ use @std.syntax.{
     SyntaxExpansion,
     SyntaxHead,
     SyntaxKind,
+    SyntaxMisread,
     SyntaxNotated,
+    SyntaxSpan,
     SyntaxTree,
     head_named,
     notated,
@@ -30,14 +32,19 @@ export const REF: SyntaxHead = head_named("Ref")
 /// The rules a node means another by: a table's and a block's, each asked once for a walk over every node.
 export type AvraMeantRules = { tabled: SyntaxKind, worded: SyntaxKind }
 
-/// A block as written: its word and its body.
-export type AvraBlockWritten = { word: string, body: string }
+/// A block as written: its word, its body, and where in its tree the body begins.
+export type AvraBlockWritten = { word: string, body: string, from: int }
 
 /// The block the node `e` of `t` is — `worded` the rule a block is, `parse_avra_rule_id_worded`; none where it is no block.
 export fn worded_at(t: SyntaxTree, e: int, worded: SyntaxKind) -> AvraBlockWritten? {
     if t.rule_of(e) != worded { return null }
-    let texts = [t.token_text(t.place(c)) for c in t.children(e) if t.significant_at(c)]
-    AvraBlockWritten { word: texts[0], body: texts.get(2) ?? "" }
+    let places = [t.place(c) for c in t.children(e) if t.significant_at(c)]
+    let body = places.get(2)
+    AvraBlockWritten {
+        word: t.token_text(places[0]),
+        body: if body == null { "" } else { t.token_text(body!) },
+        from: t.start_of(body ?? places.last()!),
+    }
 }
 
 /// Every block `t` holds, in order.
@@ -115,18 +122,43 @@ export fn expanded_fill(n: SyntaxNotated, body: string, home: string, refs: Map<
     }
 }
 
-/// A body whose holes are cut out: its text, a name where each stood, and the code each held, by that name.
-type AvraBodyCut = { text: string, code: Map<string, string> }
+/// A body whose holes are cut out: its text, a name where each stood, and the code each held, by that name, and
+/// where that begins; and past where each ends in that text, how much further on it ends in the body.
+type AvraBodyCut = { text: string, code: Map<string, string>, begins: List<int>, moved: Map<int, int> }
+
+impl AvraBodyCut {
+    /// The place of the body the place `at` of its text is.
+    fn placed(at: int) -> int { at + ([m for end, m in self.moved if end <= at].last() ?? 0) }
+}
+
+/// The code a hole of a body holds, and where in the body it begins.
+export type AvraHoleCode = { code: string, from: int }
+
+/// The code of each hole of the body `body`, in order.
+export fn body_holes(body: string) -> List<AvraHoleCode> {
+    let cut = holes_cut(body)
+    [AvraHoleCode { code: c, from: cut.begins[i] } for i, c in cut.code.values()]
+}
+
+/// Where the body `body` first fails to read by the grammar `n`, in it, and what is said of it; none where `n` reads it.
+export fn body_misread(n: SyntaxNotated, body: string) -> SyntaxMisread? {
+    let cut = holes_cut(body)
+    let m? = n.misread(cut.text) else { return null }
+    let s? = m.span else { return m }
+    m with { span: SyntaxSpan { from: cut.placed(s.from), to: cut.placed(s.to) } }
+}
 
 /// The body `body` with a name it does not hold where each of its holes stands: a `\${` outside a quoted text, to the
 /// brace that balances it. One that never closes is left as written.
 fn holes_cut(body: string) -> AvraBodyCut {
-    if !body.contains(HOLE) { return AvraBodyCut { text: body, code: {} } }
+    if !body.contains(HOLE) { return AvraBodyCut { text: body, code: {}, begins: [], moved: {} } }
     let cut = AVRA.lexicon.lexed(body)
     let texts = [body.substring(if i == 0 { 0 } else { cut.ends[i - 1] }, cut.ends[i]) for i in 0..cut.ends.length]
     let stand = name_outside(body)
     mut out: List<string> = []
     mut code: Map<string, string> = {}
+    mut begins: List<int> = []
+    mut moved: Map<int, int> = {}
     mut i = 0
     while i < texts.length {
         let end? = if texts[i] == HOLE { hole_end(texts, i) } else { null } else {
@@ -136,10 +168,13 @@ fn holes_cut(body: string) -> AvraBodyCut {
         }
         let name = "${stand}${code.length}"
         code.set(name, texts.take(end).drop(i + 1).join(""))
+        begins.push(cut.ends[i])
         out.push(name)
+        let to = out.join("").length
+        moved.set(to, cut.ends[end] - to)
         i = end + 1
     }
-    AvraBodyCut { text: out.join(""), code: code }
+    AvraBodyCut { text: out.join(""), code: code, begins: begins, moved: moved }
 }
 
 /// What opens a hole.

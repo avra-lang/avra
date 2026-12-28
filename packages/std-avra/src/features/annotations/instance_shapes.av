@@ -1,0 +1,377 @@
+//! AN INSTANCE AS A TOOL JUDGES IT: its shape, which is code, and what its literals say, which is data. The shape is the
+//! instance as written, each text, number and bool of it read of the data handed over, each handler written empty, each name
+//! taken of the module that declares it. So a word edited hands the tool that stands other data, and builds none.
+//!
+//! An instance that reads what only a run knows has no shape: a binding of the body it stands in, its receiver, a `ctx`, a
+//! `state`; nor has one that leaves its fn.
+//!
+//! COST: nothing of a definition that writes no word a judging component is read by; else one read of its typed tree, and of
+//! each name an instance in it writes.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question, whole}
+use @std.meta.{quoted}
+use @std.syntax.{FN, SyntaxSpan, SyntaxTree, SyntaxType, VOID, head_named, made_type}
+use avra.{
+    AvraHandler,
+    AvraInstance,
+    AvraMade,
+    AvraPrimary,
+    AvraStep,
+    AvraStr,
+    parse_avra_rule_id_ctx_read,
+    parse_avra_rule_id_handler,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led_head_written,
+    parse_avra_rule_id_made,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_self_,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_str,
+    parse_avra_rule_id_titled,
+}
+use feature.{INSTANCED_ROLE}
+use features.annotations.laws.{DIAGNOSTIC}
+use fields_given.{record_fields}
+use items.{
+    AvraFace,
+    AvraHome,
+    AvraItemKind,
+    AvraSourceFile,
+    AvraSpan,
+    AvraSurface,
+    AvraSymbol,
+    AvraTypeMember,
+    avra_home_of,
+    avra_span,
+    decoded,
+}
+use layouts.{LIST}
+use lifts.{AvraLiftUse}
+use lowers.{TEXT, played}
+use names.{OWNED, avra_resolved}
+use package.{AvraDefiner, AvraDefinition, AvraPackage, AvraPart, defining}
+use readings.{AVRA_LOWERING, AVRA_TYPING}
+use types.{AvraFileRead}
+use settle.{AvraPackage as SettlingPackage}
+use written.{taken_use}
+
+/// The member of a component that judges each instance of it.
+export const CHECK: string = "check"
+
+/// What the names a shape reads its literals by begin with: no writer spells one.
+const HANDED: string = "handed\$v"
+
+/// An instance as a tool judges it: where it stands in its definition's texts, the component it is of, the lines that
+/// make it and ask its `check`, each name that takes of a module, and the definition of each, the literals it is handed, and the code its answer rests
+/// on beside those names'.
+@Encoded
+export type AvraInstanceShape = {
+    at: AvraSpan,
+    of: AvraLiftUse,
+    code: string,
+    uses: List<AvraLiftUse>,
+    names: List<AvraDefiner>,
+    data: string,
+    runs: List<AvraSymbol>,
+}
+
+/// What the shape of an instance is handed: its literals, as it reads them, and the package it stands in.
+@Encoded
+export type AvraInstanceHanded = { data: string, within: string }
+
+/// One stretch of an instance written otherwise in its shape.
+type AvraShaped = { from: int, to: int, as_: string }
+
+export impl AvraPackage {
+    /// Each instance the definition made of the item texts `texts` of the file `file` holds whose component judges it, as a
+    /// tool judges it, in the order they stand.
+    @question
+    @whole("a definition is its texts: one of them moved is another definition")
+    fn instance_shapes(file: AvraSourceFile, texts: List<string>) -> List<AvraInstanceShape> {
+        let read = self.typed_file(file, texts)
+        let t = read.meant.tree
+        [s! for e in 0..t.count() if played(t, AVRA_LOWERING, e, INSTANCED_ROLE) && judged_type(read.types.at[e]) for s in [self.instance_shape(file, read, e)] if s != null]
+    }
+
+    /// The words the file `file` may write an instance its component judges by: each name an import brings it of a component
+    /// that judges, and each its own package declares.
+    @question
+    fn judging_words(file: AvraSourceFile) -> List<string> {
+        self
+            .parts_at(file.path())
+            .flat_map((p) -> self.judges_offered(p))
+            .concat(self.faces(file).flat_map((f) -> judges_brought(f)))
+            .distinct()
+    }
+
+    /// The name of each component that judges its instances the part `part` of this package declares, or passes on from another.
+    @question
+    fn judges_offered(part: AvraPart) -> List<string> {
+        self
+            .written_in(part)
+            .flat_map((p) -> self.faces(p))
+            .flat_map(
+                (f) -> if f.declared.kind == AvraItemKind.Component && check_of(f) != null { [f.declared.name!] } else { if f.exported { judges_brought(f) } else { [] } },
+            )
+            .distinct()
+    }
+
+    /// Whether what is declared as `name` at `home` in this package judges its instances: its `check` answers a list of
+    /// diagnostics.
+    @question
+    fn component_judges(home: AvraHome, name: string) -> bool {
+        [placed for p in self.homed_files(home, name) for at, f in self.surface(p).faces if f.declared.name == name && f.declared.kind == AvraItemKind.Component && check_of(f) != null for placed in [self.placed(p)] if answer_of(check_of(placed.faces[at])!, placed) == found()]
+            .length > 0
+    }
+
+    /// The instance the node `e` of `read` is, as a tool judges it; none where its component judges none, where only a run knows
+    /// what it holds, or where it names what nothing declares.
+    fn instance_shape(file: AvraSourceFile, read: AvraFileRead, e: int) -> AvraInstanceShape? {
+        let t = read.meant.tree
+        let owner = read.types.at[e]
+        let head = owner.head()!
+        let home? = avra_home_of(head) else { return null }
+        if owner.open() || !AvraPackage { name: home.package }.component_judges(home, head.name()) { return null }
+        let component_? = taken_use(head) else { return null }
+        let span? = span_in(read, e) else { return null }
+        let silent = [h for h in t.subtree(e) if t.rule_of(h) == parse_avra_rule_id_handler && answers_nothing(read, h)]
+        let emptied = silent.filter((h) -> !silent.any((o) -> o != h && holds_node(t, h, o)))
+        let kept = t.subtree(e).filter((n) -> !emptied.any((h) -> holds_node(t, n, h)))
+        if kept.any((n) -> run_known(t, n)) { return null }
+        mut shaped: List<AvraShaped> = []
+        for h in emptied {
+            let at? = span_in(read, h) else { return null }
+            shaped.push(
+                AvraShaped {
+                    from: at.from,
+                    to: at.to,
+                    as_: "on ${AvraHandler { tree: t, at: h }.event()?.written() ?? ""} {}",
+                },
+            )
+        }
+        mut uses: List<AvraLiftUse> = []
+        mut named: List<AvraSymbol> = []
+        for r in avra_resolved(t).filter((r) -> kept.contains(r.reference.at)) {
+            if r.definition >= 0 && !r.declared {
+                if r.definition <= e - t.size(e) || r.definition > e { return null }
+                continue
+            }
+            let at? = span_in(read, r.reference.at) else { continue }
+            if r.implicit || text_at(read, at) != r.reference.name { continue }
+            let word = self.symbol_in(file, r.reference.name)
+            let use_? = taken_use(word.head!) else {
+                if OWNED.contains(r.reference.name) { continue }
+                return null
+            }
+            uses.push(use_)
+            named.push(word)
+            shaped.push(AvraShaped { from: at.from, to: at.to, as_: use_.local })
+        }
+        mut data: List<AvraLiteralHanded> = []
+        for n in kept {
+            let l? = literal_handed(read, n) else { continue }
+            if shaped.any((s) -> s.from < l.at.to && l.at.from < s.to) { continue }
+            shaped.push(AvraShaped { from: l.at.from, to: l.at.to, as_: l.read(data.length) })
+            data.push(l)
+        }
+        let definers = named.distinct().flat_map((s) -> defining(s, self.name))
+        if definers.any(stateful) { return null }
+        let text = shaped_text(
+            read,
+            span,
+            shaped.distinct_by((s) -> "${s.from}").sorted_by_key((s) -> s.from),
+        )
+        let bound = bound_name(read, e)
+        AvraInstanceShape {
+            at: avra_span(span),
+            of: component_,
+            code: handed_lines(data)
+                .concat(
+                    if bound == null { ["let made = (${text}).${CHECK}()"] } else { [text, "let made = ${bound!}.${CHECK}()"] },
+                )
+                .join("\n"),
+            uses: uses.distinct(),
+            names: definers,
+            data: "[${data.map(it.written).join(", ")}]",
+            runs: [AvraSymbol { head: head, package: home.package, args: owner.args(), member: CHECK }]
+                .concat(self.defaults_run(file, owner)),
+        }
+    }
+
+    /// The code of each default a value of `owner` may leave a field to.
+    fn defaults_run(file: AvraSourceFile, owner: SyntaxType) -> List<AvraSymbol> {
+        let fields? = record_fields(self.file_layers(file).laying(), owner) else { return [] }
+        [AvraSymbol {
+            head: f.home,
+            package: avra_home_of(f.home)?.package,
+            field: f.name,
+            args: if f.home == owner.head() { owner.args() } else { f.args.map(it.filled(owner.args())) },
+        } for f in fields.homes if f.defaulted]
+    }
+}
+
+export impl AvraPackage {
+    /// The definitions of the file `file` an instance its component judges may stand in.
+    fn shaped_in(file: AvraSourceFile) -> List<AvraDefinition> {
+        let words = self.judging_words(file)
+        if words.is_empty() { return [] }
+        self
+            .definitions(file)
+            .filter((d) -> d.texts.any((text) -> words.any((w) -> text.contains(w))))
+    }
+}
+
+/// Whether `d` is a `state`, or reads one, however far.
+fn stateful(d: AvraDefiner) -> bool {
+    [d]
+        .concat(AvraPackage { name: d.package }.named_beneath(d).names)
+        .any(it.item.declared.kind == AvraItemKind.State)
+}
+
+/// What a `check` answers: each thing it found wrong.
+fn found() -> SyntaxType { made_type(LIST, [made_type(DIAGNOSTIC)]) }
+
+/// Each name the import `f` brings from another package of a component that judges its instances.
+fn judges_brought(f: AvraFace) -> List<string> {
+    let from? = f.import?.package else { return [] }
+    let judges = AvraPackage { name: from }.judges_offered(AvraPart.Package)
+    f.brings.filter((n) -> judges.contains(f.import!.original(n)))
+}
+
+/// The `check` the component `f` declares; none where it declares none.
+fn check_of(f: AvraFace) -> AvraTypeMember? { f.members.find((m) -> m.name == CHECK && !m.property) }
+
+/// What the method `m` of a surface placed as `s` answers.
+fn answer_of(m: AvraTypeMember, s: AvraSurface) -> SyntaxType? { m.scheme.spelled(s.renamed).ty.args().last() }
+
+/// Whether an instance of the type `t` has a component to ask.
+fn judged_type(t: SyntaxType) -> bool {
+    let h? = t.head() else { return false }
+    avra_home_of(h) != null
+}
+
+/// Whether the node `n` of `t` reads what only a run knows, or leaves its fn.
+fn run_known(t: SyntaxTree, n: int) -> bool {
+    let r? = t.rule_of(n) else { return false }
+    r == parse_avra_rule_id_self_ ||
+        r == parse_avra_rule_id_ctx_read ||
+        r == parse_avra_rule_id_step && AvraStep { tree: t, at: n }.tried() != null ||
+        AVRA_TYPING.leaving.at(r).exits
+}
+
+/// Whether the node `n` of `t` is `of`, or stands in it.
+fn holds_node(t: SyntaxTree, n: int, of: int) -> bool { n > of - t.size(of) && n <= of }
+
+/// Where the node `e` of `read` is written; none where nothing writes it. An instance read again by its head says of each node
+/// of it that it stands where the whole does, so a node stands where it does in the nearest around it that reads as written.
+fn span_in(read: AvraFileRead, e: int) -> SyntaxSpan? {
+    let t = read.meant.tree
+    let own? = t.span_of(e) else { return null }
+    mut at: int? = e
+    while at != null {
+        let written = read.source.span_of(read.meant.origins[at!])
+        if written != null && text_at(read, written!) == t.text_of(at!) {
+            let from = written!.from + own.from - t.span_of(at!)!.from
+            return SyntaxSpan { from: from, to: from + own.to - own.from }
+        }
+        at = t.around(at!)
+    }
+    null
+}
+
+/// What is written at `at` in `read`.
+fn text_at(read: AvraFileRead, at: SyntaxSpan) -> string { read.source.text.substring(at.from, at.to) }
+
+/// Whether the handler `h` of `read` answers nothing, so one that does nothing stands for it.
+fn answers_nothing(read: AvraFileRead, h: int) -> bool {
+    let w = AvraHandler { tree: read.meant.tree, at: h }
+    let v? = w.trail()?.at ?? w.expr()?.at else { return false }
+    let t = read.types.at[v]
+    t.head() == FN && t.args().last()?.head() == head_named(VOID)
+}
+
+/// A literal as data: where it stands, the reader of `@std.meta`'s that reads it, and how it is written for that.
+type AvraLiteralHanded = { at: SyntaxSpan, reader: string, written: string }
+
+impl AvraLiteralHanded {
+    /// How a shape reads it, the `i`th it is handed: a text in the hole of one, which stands wherever a text does.
+    fn read(i: int) -> string {
+        let name = "${HANDED}${i}"
+        if self.reader == "text" { "\"\${${name}}\"" } else { name }
+    }
+}
+
+/// The lines that read the literals `data` of what a tool is handed as `ask`, each by the name its shape reads.
+fn handed_lines(data: List<AvraLiteralHanded>) -> List<string> {
+    if data.is_empty() { return ["let _ = given(ask)"] }
+    ["let ${HANDED} = asks_in(given(ask).as_named().name).literal().run()"].concat(
+        ["let ${HANDED}${i} = ${HANDED}[${i}].${l.reader}()" for i, l in data],
+    )
+}
+
+/// How the node `n` of `read` is handed as data: none where it is no plain text, number or bool of that very type, or stands
+/// where only a literal may.
+fn literal_handed(read: AvraFileRead, n: int) -> AvraLiteralHanded? {
+    let t = read.meant.tree
+    let own = read.types.at[n].head()
+    let at? = span_in(read, n) else { return null }
+    let text = text_at(read, at)
+    if t.rule_of(n) == parse_avra_rule_id_str {
+        if AvraStr { tree: t, at: n }.text() == null || own != head_named(TEXT) || !valued(t, n) { return null }
+        return AvraLiteralHanded {
+            at: at,
+            reader: "text",
+            written: quoted(decoded(text.substring(1, text.length - 1))),
+        }
+    }
+    if t.rule_of(n) != parse_avra_rule_id_primary || !apart(read, at.from) { return null }
+    let p = AvraPrimary { tree: t, at: n }
+    if p.number() != null && own == head_named("int") && digits(text) { return AvraLiteralHanded { at: at, reader: "int", written: text } }
+    if (p.yes() != null || p.no() != null) && own == head_named("bool") { return AvraLiteralHanded { at: at, reader: "flag", written: text } }
+    null
+}
+
+/// Whether the text `n` of `t` is a value: an expression, or an instance's head.
+fn valued(t: SyntaxTree, n: int) -> bool {
+    let around? = t.around(n) else { return false }
+    let r = t.rule_of(around)
+    [parse_avra_rule_id_primary, parse_avra_rule_id_titled, parse_avra_rule_id_led_head_written]
+        .any((v) -> r == v)
+}
+
+/// Whether what stands before `at` in `read` lets a name stand there as a number does: never a word, which would name the
+/// name.
+fn apart(read: AvraFileRead, at: int) -> bool {
+    let before = read.source.text.substring(0, at).trim()
+    before != "" && ":,([=+-*/&|<".contains(before.substring(before.length - 1, before.length))
+}
+
+/// Whether `text` is digits alone, of a number every reader holds.
+fn digits(text: string) -> bool {
+    !text.is_empty() &&
+        text.length <= 18 &&
+        (0..text.length).all((i) -> text.char_code(i) >= 48 && text.char_code(i) <= 57)
+}
+
+/// The name the instance `e` of `read` binds; none where it binds none.
+fn bound_name(read: AvraFileRead, e: int) -> string? {
+    let t = read.meant.tree
+    when {
+        t.rule_of(e) == parse_avra_rule_id_instance -> AvraInstance { tree: t, at: e }.bound()?.written()
+        t.rule_of(e) == parse_avra_rule_id_made -> AvraMade { tree: t, at: e }.ident()?.written()
+        _ -> null
+    }
+}
+
+/// What `read` writes at `span`, each stretch of `shaped`, in order and apart, written as its shape does.
+fn shaped_text(read: AvraFileRead, span: SyntaxSpan, shaped: List<AvraShaped>) -> string {
+    mut out: List<string> = []
+    mut at = span.from
+    for s in shaped {
+        out.push(read.source.text.substring(at, s.from))
+        out.push(s.as_)
+        at = s.to
+    }
+    out.push(read.source.text.substring(at, span.to))
+    out.join("")
+}

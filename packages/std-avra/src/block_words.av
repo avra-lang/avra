@@ -1,0 +1,96 @@
+//! BLOCK WORDS: `sql { … }`, a body the grammar its file declares or imports reads. Where the word's grammar is declared, the
+//! tree a block of it stands for, and the imports its file reads the grammar's actions by — each read from where the grammar
+//! is written, by the way a template's names are (`scoped`), so an action may be a fn that module keeps private.
+//!
+//! COST: one answer a file and word, moved by the text of the file declaring it.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxNotated, SyntaxTree}
+use avra_text.{grammar_bodies}
+use features.annotations.generated.{AvraPackage as GeneratedPackage}
+use features.components.expand.{AvraPackage as ExpandingPackage}
+use items.{AvraImport, AvraSourceFile}
+use package.{AvraPackage, AvraScoped, keyed_imports}
+use worded.{REF, expanded_fill, expansion_key, grammar_read}
+
+/// Where a block word is declared: the file writing its grammar, the package it is of, and the grammar's notation.
+@Encoded
+export type AvraBlockGrammar = { owner: string, file: AvraSourceFile, notation: string }
+
+impl AvraBlockGrammar {
+    /// The package it is of.
+    fn package() -> AvraPackage { AvraPackage { name: self.owner } }
+
+    /// The name of its file as its actions' keys begin.
+    fn home() -> string { [self.owner].concat(self.package().module_words(self.file)).join(".") }
+
+    /// The imports bringing the actions `verbs` as its file reads each, by their keys.
+    fn lent(verbs: List<string>) -> List<AvraImport> {
+        let home = self.home()
+        let read = verbs.map((v) -> self.package().scoped(self.file, v))
+        keyed_imports([s! for s in read if s != null], (s) -> expansion_key(home, s.local))
+    }
+
+    /// The language its notation makes; none where it makes none.
+    fn read(word: string) -> SyntaxNotated? { match grammar_read(word, self.notation) { .Ok(n) -> n, .Err(_) -> null } }
+}
+
+/// The actions the grammar of one block word calls.
+type AvraBlockVerbs = { from: AvraBlockGrammar, verbs: List<string> }
+
+export impl AvraPackage {
+    /// Where the block word `word` the file `file` reads is declared: by the file, else by a module it imports the word from;
+    /// none where neither declares it.
+    @question
+    fn block_grammar(file: AvraSourceFile, word: string) -> AvraBlockGrammar? {
+        let own = self.grammar_in(file, word)
+        if own != null { return own }
+        for f in self.head(file) {
+            let i? = f.import else { continue }
+            if !i.names.contains(word) || i.borrowed { continue }
+            let owner = if i.package == null { self } else { AvraPackage { name: i.package! } }
+            let found = owner
+                .module_files(i.path.join("."))
+                .find_map((m) -> owner.grammar_in(m, i.original(word)))
+            if found != null { return found }
+        }
+        null
+    }
+
+    /// The grammar of the word `word` the file `file` writes; none where it writes none.
+    fn grammar_in(file: AvraSourceFile, word: string) -> AvraBlockGrammar? {
+        let notation? = grammar_bodies(self.text(file)).get(word) else { return null }
+        AvraBlockGrammar { owner: self.name, file: file, notation: notation }
+    }
+
+    /// The block of the word `word` the file `file` reads, its body `body`, as the tree it stands for; none where its
+    /// grammar is not found or does not read the body.
+    @question
+    fn worded(file: AvraSourceFile, word: string, body: string) -> SyntaxTree? {
+        let g? = self.block_grammar(file, word) else { return null }
+        let n? = g.read(word) else { return null }
+        expanded_fill(n, body, g.home(), self.block_refs(file, word))
+    }
+
+    /// The seats of each fn the actions of the block word `word` the file `file` reads call that take a declaration by its
+    /// name (`Ref<…>`), by the fn: a name captured there is that name, read where the block stands.
+    @question
+    fn block_refs(file: AvraSourceFile, word: string) -> Map<string, List<int>> {
+        let g? = self.block_grammar(file, word) else { return {} }
+        let owner = g.package()
+        let faces = [f for m in owner.beside(g.file) for f in owner.faces(m) if f.declared.kind.signs() && f.declared.name != null]
+        mut out: Map<string, List<int>> = {}
+        for v in g.read(word)?.verbs() ?? [] {
+            let seats = faces.find(it.declared.name == v)?.signature?.ty?.args() ?? []
+            out.set(v, [i for i in 0..seats.length - 1 if seats[i].head() == REF])
+        }
+        out
+    }
+
+    /// The imports the file `file` takes the actions of the block words `words` by: each by its key, from where the word's
+    /// grammar reads it; an action two words of one file call is taken once.
+    fn words_lent(file: AvraSourceFile, words: List<string>) -> List<AvraImport> {
+        let read = [AvraBlockVerbs { from: g!, verbs: g!.read(w)?.verbs() ?? [] } for w in words for g in [self.block_grammar(file, w)] if g != null]
+        [i with { package: if i.package == self.name { null } else { i.package } } for r in read.distinct_by(it.from.home()) for i in r.from.lent(read.filter(it.from.home() == r.from.home()).flat_map(it.verbs).distinct())]
+    }
+}

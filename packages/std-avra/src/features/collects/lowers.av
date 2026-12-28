@@ -8,7 +8,14 @@ use ordering.{order_key}
 use calls.{AvraCallSite}
 use defaults.{AvraLowering as DefaultsLowering}
 use items.{AvraItemKind, META, avra_head}
-use layouts.{avra_field_layout, avra_field_type, avra_layout, avra_seat_writes, avra_valued}
+use layouts.{
+    DYN_HEAD,
+    avra_field_layout,
+    avra_field_type,
+    avra_layout,
+    avra_seat_writes,
+    avra_valued,
+}
 use lowers.{
     AvraCollecting,
     AvraFields,
@@ -22,6 +29,7 @@ use lowers.{
     ungiven,
 }
 use made_names.{AvraData}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use features.collects.laws.{collect_ordered}
 use package.{AvraPackage}
 use quoted.{AvraPackage as QuotedPackage}
@@ -32,6 +40,13 @@ use features.collects.voices.{
     collects_unfit,
     collects_unread,
 }
+
+/// What a seat of `t` holds where it holds a value.
+export fn present(t: SyntaxType) -> SyntaxType { if t.nullable() { t.args()[0] } else { t } }
+
+/// Whether a member of the type `own` may fill the seat `want` a read of `it` does: of that type, of what an optional one holds,
+/// or in a `dyn` one, whose trait its type is to implement.
+export fn gathers_into(want: SyntaxType, own: SyntaxType) -> bool { [want, present(want)].contains(own) || present(want).head() == DYN_HEAD }
 
 /// A collect: at a file's top a body of its own with no seats, answering the list of the fns its mark names in its own
 /// module, its package, or in every package the program links (`in closure`), by their names, each made as its settings
@@ -99,7 +114,8 @@ export impl AvraLowering {
 
     /// The fn type the collect `e`'s `it` is read as, where a read makes it one.
     fn member_seat(e: int) -> SyntaxType? {
-        [t for n, d in self.reads if d == e for t in [self.type_of(n)] if t.head() == FN].first()
+        [t for n, d in self.reads if d == e for t in [self.type_of(n)] if present(t).head() == FN]
+            .first()
     }
 
     /// The member `m` of the collect `e`, made as its settings `shaped` project it: `it` the fn itself, as a value of
@@ -125,28 +141,34 @@ export impl AvraLowering {
     /// The member `m` of the collect `e`, of a kind no collect makes: refused there.
     fn unread(e: int, m: AvraMarked) -> Reg? { self.refuse(e, collects_unread(m.mark, m.name, m.kind.said())) }
 
+    /// `it` of the collect at `v.at` bound to `v`, as the seat `seat` its reads fill holds it; false where that seat takes none.
+    fn gathered_held(v: AvraValue, seat: SyntaxType) -> bool {
+        let held? = self.fit(v, seat) else { return false }
+        self.bound.put(v.at, held.reg)
+        true
+    }
+
     /// `it` of the collect `e` bound to the fn `m` as a value of `seat`; false where `m` is no fn of that type.
     fn fn_bound(e: int, seat: SyntaxType, m: AvraMarked) -> bool {
-        let own = if m.ty == null { seat } else { avra_valued(m.ty!) }
-        if own != seat { return self.unfit_member(e, m, seat, own) }
-        let v? = self.symbol_value(e, m.symbol, seat, avra_seat_writes(own)) else { return false }
-        self.bound.put(e, v)
-        true
+        let run = present(seat)
+        let own = if m.ty == null { run } else { avra_valued(m.ty!) }
+        if own != run { return self.unfit_member(e, m, seat, own) }
+        let v? = self.symbol_value(e, m.symbol, run, avra_seat_writes(own)) else { return false }
+        self.gathered_held(AvraValue { at: e, reg: v, own: own }, seat)
     }
 
     /// `it` of the collect `e` bound to the value of the const `m`, where a read of `it` wants one of its type; false where
     /// it is of another or has no layout.
     fn const_bound(e: int, m: AvraMarked) -> bool {
         let want? = self.member_wanted(e) else { return true }
-        let own = if m.ty == null { want } else { avra_valued(m.ty!) }
-        if want != own { return self.unfit_member(e, m, want, own) }
+        let own = if m.ty == null { present(want) } else { avra_valued(m.ty!) }
+        if !gathers_into(want, own) { return self.unfit_member(e, m, want, own) }
         let l? = avra_layout(own, self.laying) else {
             let _ = self.unlaid_at(e, own)
             return false
         }
         let v? = self.symbol_read(e, m.symbol, l, own) else { return false }
-        self.bound.put(e, v)
-        true
+        self.gathered_held(AvraValue { at: e, reg: v, own: own }, want)
     }
 
     /// `it` of the collect `e` bound to the type `m`'s `@std.meta` value, laid as the binary's own data — one address, read
@@ -155,17 +177,14 @@ export impl AvraLowering {
     fn type_bound(e: int, m: AvraMarked) -> bool {
         let want? = self.member_wanted(e) else { return true }
         let have = made_type(avra_head(META_TYPE, META, ""), [])
-        if want != have { return self.unfit_member(e, m, want, have) }
+        if !gathers_into(want, have) { return self.unfit_member(e, m, want, have) }
         let face? = m.face else { return self.unwritten_face(e, m, []) }
-        let l? = avra_layout(want, self.laying) else {
-            let _ = self.unlaid_at(e, want)
+        let l? = avra_layout(have, self.laying) else {
+            let _ = self.unlaid_at(e, have)
             return false
         }
-        match self.meta_laid(self.data_name(AvraData.Face(m.symbol)), face, want, l) {
-            .Ok(r) -> {
-                self.bound.put(e, r)
-                true
-            },
+        match self.meta_laid(self.data_name(AvraData.Face(m.symbol)), face, have, l) {
+            .Ok(r) -> self.gathered_held(AvraValue { at: e, reg: r, own: have }, want),
             .Err(g) -> self.unwritten_face(e, m, g.at),
         }
     }

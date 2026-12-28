@@ -15,6 +15,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "avra_runtime.h"
+
 typedef struct { char* at; size_t len, room; } Text;
 typedef struct Kid {
     struct Kid* next;

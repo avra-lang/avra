@@ -9,7 +9,7 @@
 //! reads. Where this does, nothing above what is owed is marked: an answer counts as held only once it was asked, with all
 //! before it in the order asked first. One trusted and told of after is a defect, spoken by name.
 //! What it looks at may cost no more than one part in `WALK_SHARE` of what the walk would here: past that it gives up, and the
-//! walk says all.
+//! walk says all. What it searches for (sought.av) is no part of that and has a bound of its own, and past it nothing is given up.
 use @std.engine.engine.{Engine, EngineDefinition}
 use @std.engine.hash.{EngineHash}
 use @std.engine.roots.{EngineOutside}
@@ -57,6 +57,9 @@ export type EnginePending = {
     left: Cell<int> = Cell.new(0),
     /// How many reads and readers were looked at to say what rests on what.
     looks: Cell<int> = Cell.new(0),
+    /// How many of them searches took, and how many they may; none where the graph says.
+    searched: Cell<int> = Cell.new(0),
+    searches: Cell<int?> = Cell.new(null),
     /// How many of them were for the place asked now alone.
     own: EngineShare = EngineShare {},
     /// Each place that may read one after another of a later turn: learned out of the columns, or over one put later than it was.
@@ -322,16 +325,28 @@ impl EngineGraph {
     }
 
     /// Every place of the columns learned anew brought after what it read since, for what rests on it there has its turn by them, and
-    /// each laid cycle brought to one turn. One new over the columns has its own when it is met (turned.av). What that looks at is
-    /// held to what all the order looks at is.
+    /// each laid cycle brought to one turn. One new over the columns has its own when it is met (turned.av). What is moved for that is
+    /// held to what all the order looks at is. One laid after all it reads now is left where it is, and is no look: its reads were read
+    /// as the graph was taken up, and there may be more such places than the order may look at.
     fn put_in_order() {
         if self.owed.in_order.get() || self.way_given() { return }
         self.owed.in_order.set(true)
         if self.laid != null { for i in 0..self.laid!.unsure.length { self.ordered_round(self.laid!.unsure.at(i)) } }
         for place in self.learned.rows.below.get().keys() {
-            self.ordered(place, self.reads_of(place), EnginePlaces {})
+            let reads = self.reads_of(place)
+            if self.comes_after(place, reads) {
+                let _ = self.owed.mixed.put(place)
+            } else {
+                self.ordered(place, reads, EnginePlaces {})
+            }
             if self.owed.given_up.get() { return }
         }
+    }
+
+    /// Whether `place` has its turn after each of `reads` but itself.
+    fn comes_after(place: int, reads: List<int>) -> bool {
+        let own = self.turn_of(place)
+        reads.all((r) -> r == place || self.turn_of(r) < own)
     }
 
     /// `place`, whose reads alone do not say it stands, no earlier than any of them: laid on a cycle, it was met before some.
@@ -479,7 +494,7 @@ impl EngineGraph {
     fn looked(count: int) -> bool {
         self.owed.looks.set(self.owed.looks.get() + count)
         self.owed.own.looks.set(self.owed.own.looks.get() + count)
-        if self.owed.looks.get() > self.looks_most() { self.given_up() }
+        if self.owed.looks.get() - self.owed.searched.get() > self.looks_most() { self.given_up() }
         !self.owed.given_up.get()
     }
 
@@ -745,7 +760,7 @@ impl Engine {
         let sought = Cell.new(EngineSought {})
         while true {
             let p? = graph.next_owed(graph.turn_of(place)) else { break }
-            if self.way_given() || !graph.looked(1) { break }
+            if self.way_given() || !graph.taken_up() { break }
             // being worked out, it is answered for by that
             if owed.is_open(p) { continue }
             match graph.turn_under(p, place) {

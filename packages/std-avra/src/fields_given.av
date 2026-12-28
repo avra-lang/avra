@@ -4,23 +4,26 @@
 //!
 //! COST: one read of each member a block writes, and of each list field for a child.
 use @std.engine.marks.{whole}
-use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxTree, SyntaxType, UNION, head_named}
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxKind, SyntaxTree, SyntaxType, UNION, head_named}
 use avra.{
     AvraAssign,
     AvraHandler,
     AvraInstance,
     AvraMember,
-    AvraRecord,
     AvraSettings,
     AvraStmt,
+    parse_avra_rule_id_arm,
     parse_avra_rule_id_handler,
     parse_avra_rule_id_ident,
+    parse_avra_rule_id_init,
     parse_avra_rule_id_instance,
     parse_avra_rule_id_led,
+    parse_avra_rule_id_member,
     parse_avra_rule_id_record,
     parse_avra_rule_id_settings,
     parse_avra_rule_id_stmt,
     parse_avra_rule_id_targs,
+    parse_avra_rule_id_unnamed,
     parse_avra_rule_id_wanted,
 }
 use features.components.instances.{makes_record}
@@ -313,12 +316,22 @@ export fn member_stmt(t: SyntaxTree, n: int) -> AvraStmt? {
     AvraStmt { tree: t, at: s }
 }
 
-/// Whether the block `settings` of `t` is written as a fn — `hook { q -> … }` — and still stands so: no fn field took it.
-export fn written_as_fn(t: SyntaxTree, settings: int) -> bool { t.children(settings).any((k) -> t.rule_of(k) == parse_avra_rule_id_ident) }
+/// Whether the block `settings` of `t` is written as a fn — `hook { q -> … }`, or by arms — and still stands so: no fn field took it.
+export fn written_as_fn(t: SyntaxTree, settings: int) -> bool {
+    t
+        .children(settings)
+        .any((k) -> t.rule_of(k) == parse_avra_rule_id_ident || arm_of(t, k) != null)
+}
+
+/// The arm the member `n` of a block of `t` is; none where it is anything else.
+export fn arm_of(t: SyntaxTree, n: int) -> int? { if t.rule_of(n) == parse_avra_rule_id_member { t.nodes_in(n).find((x) -> t.rule_of(x) == parse_avra_rule_id_arm) } else { null } }
 
 /// What makes a record at a node: the node, how the fields it is judged by are placed, the members its block writes, the name its instance
 /// binds, and the node of its head.
 export type AvraMaking = { at: int, placing: AvraRecordPlacing, members: List<int>, named: string? = null, head: int? = null }
+
+/// The rules a record is written as a literal by: under its name, and of the type its seat wants.
+const LITERALS: List<SyntaxKind> = [parse_avra_rule_id_record, parse_avra_rule_id_unnamed]
 
 export impl AvraTypedFile {
     /// What the node `e` makes a record of, read once for every law that asks; none where it makes none, one by a block written
@@ -346,7 +359,7 @@ export impl AvraTypedFile {
             typed: self.typed.type_at,
         }
         let made = AvraMaking { at: e, placing: placing, members: [] }
-        if tree.rule_of(e) == parse_avra_rule_id_record { return made with { members: AvraRecord { tree: tree, at: e }.init().map(it.at) } }
+        if LITERALS.contains(tree.rule_of(e)!) { return made with { members: tree.nodes_in(e).filter((n) -> tree.rule_of(n) == parse_avra_rule_id_init) } }
         let settings = tree.nodes_in(e).find((x) -> tree.rule_of(x) == parse_avra_rule_id_settings)
         if settings != null && written_as_fn(tree, settings!) { return null }
         let members = if settings == null { [] } else { AvraSettings { tree: tree, at: settings! }.member().map(it.at) }

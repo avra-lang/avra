@@ -35,14 +35,15 @@ use avra.{
     parsed_with,
     meant_of,
 }
-use avra_text.{grammar_bodies, grammars_declared}
+use avra_text.{grammars_declared}
 use features.generics.endless.{cycles_of, expansive, looping, unjudged, widest_wanted}
 use features.trailing_block.checks.{names_layed}
 use features.trailing_block.rewrite.{bare_trails, instances_called}
 use features.generics.binders.{AvraBinders, binders_in}
 use generator.{AvraGenerator}
 use tabled.{tabled_at}
-use worded.{AvraMeantRules, REF, expanded_fill, expansion_key, grammar_read, worded_at}
+use worded.{AvraMeantRules, worded_at}
+use block_words.{AvraPackage as WordsPackage}
 use @std.relation.engine.{list_cell}
 use lowers.{
     AvraBuilt,
@@ -239,11 +240,6 @@ use verbs.{verbs_of}
 @Encoded
 @grain("package")
 export type AvraPackage = { name: string }
-
-/// Where a block word is declared: the package and module its grammar's actions are fns of — the module as a `use` names
-/// it, `home` — and the grammar's notation.
-@Encoded
-export type AvraBlockGrammar = { owner: string, module: List<string>, home: string, notation: string }
 
 /// What a component's reading asks of a type a layer declares: whether it has a head seat, whether it is laid out as a
 /// record, the one list field its children fill, the one fn field a block written as a fn fills, and how many seats each of its events says.
@@ -627,83 +623,14 @@ impl AvraPackage {
         )
     }
 
-    /// Where the block word `word` the file `file` imports is declared: the import that brings it, the module its
-    /// grammar's actions are fns of, by the name a `use` gives it, and the grammar's notation; none where no module the
-    /// import names declares a grammar of it.
-    @question
-    fn block_grammar(file: AvraSourceFile, word: string) -> AvraBlockGrammar? {
-        for f in self.head(file) {
-            let i? = f.import else { continue }
-            if !i.names.contains(word) || i.borrowed { continue }
-            let owner = if i.package == null { self } else { AvraPackage { name: i.package! } }
-            for m in owner.module_files(i.path.join(".")) {
-                let notation? = grammar_bodies(owner.text(m)).get(i.original(word)) else { continue }
-                return AvraBlockGrammar {
-                    owner: owner.name,
-                    module: i.path,
-                    home: [owner.name].concat(i.path).join("."),
-                    notation: notation,
-                }
-            }
-        }
-        null
-    }
-
-    /// The fns the actions of the block word `word` the file `file` imports call, each once; none where its grammar
-    /// is not found or does not read.
-    @question
-    fn block_verbs(file: AvraSourceFile, word: string) -> List<string> {
-        let g? = self.block_grammar(file, word) else { return [] }
-        match grammar_read(word, g.notation) { .Ok(n) -> n.verbs(), .Err(_) -> [] }
-    }
-
-    /// The seats of each fn the actions of the block word `word` the file `file` imports call that take a declaration
-    /// by its name (`Ref<…>`), by the fn: a name captured there is that name, read where the block stands.
-    @question
-    fn block_refs(file: AvraSourceFile, word: string) -> Map<string, List<int>> {
-        let g? = self.block_grammar(file, word) else { return {} }
-        let owner = AvraPackage { name: g.owner }
-        let faces = [f for m in owner.module_files(g.module.join(".")) for f in owner.surface(m).faces if f.declared.kind.signs() && f.declared.name != null]
-        mut out: Map<string, List<int>> = {}
-        for v in self.block_verbs(file, word) {
-            let seats = faces.find(it.declared.name == v)?.signature?.ty?.args() ?? []
-            out.set(v, [i for i in 0..seats.length - 1 if seats[i].head() == REF])
-        }
-        out
-    }
-
-    /// The block of the word `word` the file `file` reads, its body `body`, as the tree it stands for; none where its
-    /// grammar is not found or does not read the body.
-    @question
-    fn worded(file: AvraSourceFile, word: string, body: string) -> SyntaxTree? {
-        let g? = self.block_grammar(file, word) else { return null }
-        match grammar_read(word, g.notation) {
-            .Ok(n) -> expanded_fill(n, body, g.home, self.block_refs(file, word)),
-            .Err(_) -> null,
-        }
-    }
-
-    /// The imports the file `file` takes the names the words it imports read where they expand by, each its own and
-    /// each name by its key: a block word's actions, from the module its import names, and a template's names, from
-    /// where it was written.
+    /// The imports the file `file` takes the names the words it reads expand by, each name by its key: a block word's actions
+    /// and a template's names, from where each was written.
     fn expansions_lent(file: AvraSourceFile) -> List<AvraFace> {
-        let words = self.imported_words(file)
-        [w! for f in self.head(file) for i in [f.import] if i != null for w in [self.worded_import(file, i!, words)] if w != null]
+        self
+            .words_lent(file, self.words(file))
             .concat(self.templates_lent(file))
             .concat(self.companion_keyed(file))
             .map(lent_face)
-    }
-
-    /// The import the file `file` takes the actions of the block words among `words` the import `i` brings by: each by
-    /// its key, from the module `i` names; none where it brings no block word.
-    fn worded_import(file: AvraSourceFile, i: AvraImport, words: List<string>) -> AvraImport? {
-        mut keyed: Map<string, string> = {}
-        for w in words {
-            if !i.names.contains(w) { continue }
-            let g? = self.block_grammar(file, w) else { continue }
-            for v in self.block_verbs(file, w) { keyed.set(expansion_key(g.home, v), v) }
-        }
-        if keyed.is_empty() { null } else { keyed_import(i, keyed) }
     }
 
     /// The tree `t` of the file `file` as meant: its sugars rewritten, each table read as the list it spells, each
@@ -726,12 +653,11 @@ impl AvraPackage {
             instanced: (n) -> self.laid_named(file, n),
         }
         let read = (x: SyntaxMeant) -> heads_read(x, names)
-        let minted = (p: string) -> format_key(file, p)
         let expanded = instances_expanded(
             read(m.replaced(fills)),
             self.templates_read(file),
             read,
-            minted,
+            (p) -> format_key(file, p),
         )
         let meant = bare_trails(
             const_patterns(
@@ -742,14 +668,11 @@ impl AvraPackage {
         )
         let heads = (w: string) -> self.head_in(file, w)
         let slots = (h: SyntaxHead, w: string) -> self.slot_names(file, h).contains(w)
+        let bodied = bodies_given(meant, heads, (h, at) -> self.body_at(file, h, at, meant.tree))
         let filled = handlers_told(
             gathered_wanted(
                 children_wanted(
-                    slots_filled(
-                        bodies_given(meant, heads, (h, at) -> self.body_at(file, h, at, meant.tree)),
-                        heads,
-                        slots,
-                    ),
+                    slots_filled(self.marks_told(file, bodied, heads), heads, slots),
                     heads,
                     (h, made) -> if made == null { self.slot_named(file, h) } else { self.slot_taking(file, h, made!) },
                 ),
@@ -1198,7 +1121,7 @@ impl AvraPackage {
     /// law they break, each place they hold two types that cannot be one, and each `use` a companion a tool of its generators compiles
     /// writes beyond that tool's key, in any package it reads.
     fn checked() -> List<AvraPlacedSaid> {
-        self.judged_from(WHOLE_PACKAGE)
+        self.check_begun(AvraPackage_checked_whole_question(self))
         self.checked_whole()
     }
 
@@ -1404,7 +1327,7 @@ impl AvraPackage {
 
     fn membership_in(key: AvraLayerKey, h: SyntaxHead) -> Map<string, List<AvraTypeMember>> {
         let at? = self.standing(key, h) else { return {} }
-        self.layer_membership(at, h)
+        self.layer_membership_whole(at, h)
     }
 
     fn fills_in(key: AvraLayerKey, h: SyntaxHead, of: SyntaxHead) -> List<SyntaxType> {
@@ -1426,14 +1349,14 @@ impl AvraPackage {
     @question
     fn layer_entry(at: AvraTypesAt, h: SyntaxHead) -> AvraTypeEntry { self.declared_there(at, h).entry(h) }
 
-    /// The members the declarations at `at` give the head `h` by the name `n`, none as much as some: one answer a name, so
-    /// a member come or gone moves what asks that name of that type alone.
-    @question
-    fn layer_named(at: AvraTypesAt, h: SyntaxHead, n: string) -> List<AvraTypeMember> { self.declared_there(at, h).named(h, n) }
+    /// The members the declarations at `at` give the head `h` by the name `n`, none as much as some: a member come, gone or
+    /// moved moves what asks that name of that type alone.
+    fn layer_named(at: AvraTypesAt, h: SyntaxHead, n: string) -> List<AvraTypeMember> { self.layer_membership_at(at, h, n) ?? [] }
 
-    /// Every member the declarations at `at` give the head `h`: read by what a type's members are together — a dispatch, a
-    /// `dyn`'s table — and never to find one.
+    /// Every member the declarations at `at` give the head `h`, by name.
     @question
+    @by_key
+    @whole("a dispatch and a `dyn`'s table are what a type's members are together")
     fn layer_membership(at: AvraTypesAt, h: SyntaxHead) -> Map<string, List<AvraTypeMember>> { self.declared_there(at, h).membership(h) }
 
     /// The head of each impl of the trait `of` for the head `h` standing at `at`: one answer a trait, so an impl come or gone moves
@@ -1452,7 +1375,7 @@ impl AvraPackage {
     /// The collected enum `h` as this package's directory `dir` gathers it.
     fn gathered_type(dir: string, h: SyntaxHead) -> AvraGatheredType {
         let at = AvraTypesAt.Layer(AvraLayerKey.Directory(dir))
-        AvraGatheredType { laid: self.layer_layout(at, h).laid, members: self.layer_membership(at, h) }
+        AvraGatheredType { laid: self.layer_layout(at, h).laid, members: self.layer_membership_whole(at, h) }
     }
 
     /// The heads the layer `key` of this package's files lays out under the name `name`.

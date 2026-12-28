@@ -11,7 +11,7 @@ use @std.engine.hash.{EngineHash, hash}
 use @std.engine.marks.{by_key, input, question, together, whole}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists}
-use @std.io.{env, exists, read_text, this_process, write_text}
+use @std.io.{env, exists, read_text, write_text}
 use @std.meta.{
     TemplateHome,
     TemplateRun,
@@ -29,8 +29,9 @@ use avra.{parsed, parsed_with}
 use avra_text.{grammars_declared}
 use declarations.{AvraRefusal, declared_name}
 use imports.{ITSELF, modules_of, refusal_at}
-use features.annotations.asked_ahead.{made_together}
+use features.annotations.asked_ahead.{fresh_told, made_together}
 use features.annotations.bodies.{AvraVoicedAt as WrittenVoicedAt, bodiless}
+use features.annotations.instance_shapes.{AvraInstanceHanded}
 use features.annotations.laws.{DIAGNOSTIC}
 use features.annotations.marks.{
     AvraMarkedMethod,
@@ -143,6 +144,8 @@ export type AvraGeneratorAsk = {
     fns: List<AvraGivenFn> = [],
     /// The identity of each annotation written in the site whose fn is a rule: one that takes a value and is called.
     rules: List<EngineHash> = [],
+    /// What an instance it judges is made of, and the package that stands in; none where it judges none.
+    instance: AvraInstanceHanded? = null,
 }
 
 /// A declaration as written, beside the module it is declared in, as `@std.meta` names one, and the identity each
@@ -342,15 +345,17 @@ export type AvraRunner = {
     /// asked and read. Two runners telling one thing answer one ask alike.
     told: string,
     run: fn(List<AvraGeneratorAsk>, List<AvraCallHeld>) -> List<AvraAnswered>,
+    /// The tool `run` would ask of the same begun ahead of it, where it is not built and a core is free: whether it was.
+    begin: fn(List<AvraGeneratorAsk>, List<AvraCallHeld>) -> bool = (_asks, _known) -> false,
     /// The code each of the calls handed over reaches in a tool: none for a call whose tool does not stand.
     codes: fn(List<AvraToolCall>) -> List<AvraToolCode?>,
     /// Each call of the whole being judged, read before anything of it is made.
     whole: Cell<List<AvraCallHeld>> = Cell.new([]),
-    /// Which compiler builds the tools: what a refusal of a tool's source rests on beside the source; none where it cannot
-    /// be told.
+    /// What it keeps of the tools it ran, once each answer they made is settled.
+    settled: fn() = () -> {},
+    /// Which compiler builds the tools, on which a refusal of a tool's source rests too; none where it cannot be told.
     maker: fn() -> string? = () -> "",
-    /// The package whose program is built, whose consts one tool works out; none where it is not named, and then each
-    /// package's own.
+    /// The package whose program is built, whose consts one tool works out; none unnamed, and then each package's own.
     program: string? = null,
 }
 
@@ -360,14 +365,6 @@ export type AvraToolCode = {
     code: string,
     reached: AvraToolReached? = null,
     calling: List<AvraModulePath> = [],
-}
-
-once fn runner_serial() -> Cell<int> { Cell.new(0) }
-
-/// A fresh runner identity for one made here alone.
-export fn fresh_told() -> string {
-    runner_serial().set(runner_serial().get() + 1)
-    "runner-${this_process()}-${runner_serial().get()}"
 }
 
 /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
@@ -381,7 +378,7 @@ export fn generators_run() -> bool { ctx.generating != null }
 /// What an answer of the runner here rests on beside its ask and its tool's code (`AvraRunner.told`): none runs where none
 /// stands.
 @input
-fn tools_told() -> string { ctx.generating?.told ?? "" }
+export fn tools_told() -> string { ctx.generating?.told ?? "" }
 
 /// Which compiler builds this process's tools: asked each process and kept by its value, never by where the compiler stands
 /// — a path kept as a question's argument would be asked of the compiler before this one, which has not moved. None where it
@@ -410,7 +407,7 @@ impl AvraGeneratorAsk {
     /// of the program and one for those of its tests, whose builds run generators.
     fn tool() -> string {
         match self.reach {
-            .Nothing or .Site(_, _, _) -> if self.judging() { "judges of ${self.package}" } else { self.package },
+            .Nothing or .Site(_, _, _) -> if self.judging() { "judges of ${self.instance?.within ?? self.package}" } else { self.package },
             .Const(at) -> match part_of(at.file.path()) {
                 .Package or .Reached(_) -> "consts",
                 .Tests or .Standing(_) -> "consts of the tests",
@@ -504,9 +501,8 @@ impl AvraGeneratorAsk {
 
     /// What `made` reads before any tool runs, as text.
     fn makers() -> string {
-        let told = tools_told()
-        let call? = call_of(self) else { return "${told} ${tools_maker() ?? "none"}" }
-        "${told} ${call.code().code} ${call.modules().map(it.tool_c()).join(" ")} ${self.handed_print().spelled()}"
+        let call? = call_of(self) else { return "${tools_told()} ${tools_maker() ?? "none"}" }
+        "${call.rests()} ${self.handed_print().spelled()}"
     }
 
     /// What it hands a tool whatever its generator asks for, and the call it makes, as one hash: whatever that is made of,
@@ -561,6 +557,7 @@ export fn answered_together(asks: List<AvraGeneratorAsk>) {
         let made = (ctx.generating!.run)(run, held)
         for i, a in run { a.settled(made.get(i) ?? unasking(AvraGenerated.Stopped(unanswered(i, run.length)))) }
     }
+    (ctx.generating!.settled)()
 }
 
 /// The asks `open` as their one tool is run on them: all at once, but each that asks only what a const looks up in a run
@@ -1550,16 +1547,13 @@ impl AvraToolCall {
     fn as_fn() -> string {
         let named = self.local()
         let local = self.generator.local()
-        let l = self.lift
-        if l != null { return lift_read(l!, named, local) }
+        if self.lift != null { return lift_read(self.lift!, named, local) }
         let recipe? = self.recipe else {
             return "fn ${named}(_ask: Asked) -> ${ANSWERED} {\n    .Err([refuse(${quoted(recipe_missing(self.answer))})])\n}"
         }
-        let call = [
-            "    let ${if self.takes.handed().is_empty() { "_" } else { "site" }} = given(ask)",
-            "    let made = ${self.call.spelled(local)}(${self.takes.handed().concat(self.arguments).join(", ")})",
-        ]
-        let body = call
+        let body = self
+            .call
+            .lines(local, self.takes.handed(), self.arguments)
             .concat(refusal_lines(self.many, recipe))
             .concat(["    .Ok(${made_text(self.many, recipe)})"])
         "fn ${named}(ask: Asked) -> ${ANSWERED} {\n${body.join("\n")}\n}"
@@ -1698,8 +1692,8 @@ fn handed_read(ask: AvraGeneratorAsk) -> AvraHanded? {
     }
 }
 
-/// The site of an ask that is handed none, a const's or an instance's own: its name, which its tool reads nothing of.
-fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null && ask.site != "" { null } else { "Named { name: ${quoted(ask.name)}, at: null }" } }
+/// The site of an ask handed none: a const's name, which its tool reads nothing of, or what an instance is made of.
+fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null && ask.site != "" { null } else { "Named { name: ${quoted(ask.instance?.data ?? ask.name)}, at: null }" } }
 
 /// The line of a tool that writes what the ask at `at` answers to its files `f`.
 fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.made)}, ${quoted(f.refused)}, ${quoted(f.runs)}, made_${at}())" }

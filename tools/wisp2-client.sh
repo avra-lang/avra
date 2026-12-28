@@ -124,7 +124,7 @@ sent() { # <path ...>
     cleared
     mkdir -p "$maker/.git/refs" && printf '%s\n' "$head" >"$maker/.git/HEAD" && printf '%s\n' "$common" >"$maker/.git/commondir" || return 1
     stand=$(for p in .gitignore tools/wisp2-client.sh "$@"; do [ ! -e "$p" ] || printf '%s\n' "$p"; done)
-    tar cf - --exclude tests --exclude kept --exclude build $stand | tar xf - -C "$maker" && git -C "$maker" read-tree HEAD
+    sh tools/compiler-sources.sh files $stand | tar cf - -T - | tar xf - -C "$maker" && git -C "$maker" read-tree HEAD
 }
 
 parts() { # <arch> [<commit> ...]

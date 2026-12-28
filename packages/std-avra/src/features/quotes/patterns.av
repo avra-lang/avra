@@ -1,16 +1,18 @@
 //! A QUOTE IN PATTERN POSITION, READ: the meaning stage writes it as its shape, the text it holds, before the list of the
 //! names its holes bind, so scoping, typing and lowering read a list taken apart and nothing of quotes; and a shape read
 //! back as the template code is taken apart by, each hole standing for the rule of the grammar it is the whole of.
-use @std.meta.{quoted}
+use @std.meta.{quoted, source}
 use @std.syntax.{SyntaxCodeShape, SyntaxFill, SyntaxKind, SyntaxMeant, SyntaxTree}
 use avra.{
     AVRA,
     AvraPattern,
     AvraQuote_pattern,
     parse_avra_rule_id_hole,
+    parse_avra_rule_id_named_hole,
     parse_avra_rule_id_pattern,
     parse_avra_rule_id_quote_,
     parse_avra_rule_id_quote_pattern,
+    parse_avra_rule_id_template_decls,
     parsed,
 }
 use items.{decoded}
@@ -95,13 +97,63 @@ fn holes_in(t: SyntaxTree, q: int) -> List<QuoteHole> {
     out
 }
 
+/// The rules that write one thing and then what else is of it: a value its steps, a type its arguments.
+@source
+const CHAINS: List<string> = ["postfix", "ty_atom"]
+
 /// The shape `text`, the text a quote holds, as code is taken apart by it.
 export fn code_shape(text: string) -> SyntaxCodeShape {
-    let t = parsed("let shape = quote { ${text} }")
+    let read = parsed("let shape = quote { ${text} }")
+    let part = holes_in(read, quote_in(read)).filter(
+        (h) -> held_in_part(read, standing(read, h.at)),
+    )
+    let t = if part.is_empty() { read } else { parsed(worded_in(read, part)) }
     mut at: Map<int, string> = {}
     for h in holes_in(t, quote_in(t)) { at.set(standing(t, h.at), h.name + if h.run { "..." } else { "" }) }
+    for e in 0..t.count() {
+        let i = [i for i, h in part if t.text_of(e) == word_of(i)].first()
+        if i != null && t.rule_of(e) == null { at.set(standing(t, e), part[i!].name) }
+    }
     let holed = AVRA.holed(t, at)
-    AVRA.shaped(holed, holed.nodes_in(quote_in(holed)).first() ?? holed.root(), "postfix")
+    AVRA.shaped(holed, holed.nodes_in(quote_in(holed)).first() ?? holed.root(), CHAINS)
+}
+
+/// Whether the grammar writes the hole that stands at `n` of `t` where code has a name, by a reading of its own: one that is
+/// called, `${f}(x)`, and one that is a part of a type, `${T}?`.
+fn held_in_part(t: SyntaxTree, n: int) -> bool {
+    t.rule_of(n) == parse_avra_rule_id_hole || t.rule_of(n) == parse_avra_rule_id_named_hole
+}
+
+/// The word that stands for the `i`th hole held in part while a shape is read.
+fn word_of(i: int) -> string { "hole__${i}" }
+
+/// The text of `t` with a word in place of each of the holes `part`, in the order they stand.
+fn worded_in(t: SyntaxTree, part: List<QuoteHole>) -> string {
+    let spans = part.map((h) -> t.span_of(h.at)!)
+    let begins = [0].concat(spans.map(it.to))
+    let ends = spans.map(it.from).concat([t.text.length])
+    [t.text.substring(from, ends[i]) + if i < part.length { word_of(i) } else { "" } for i, from in begins]
+        .join("")
+}
+
+/// What of a shape no code answers whole: how many pieces it holds, where that is not one, and the holes that each stand for
+/// a stretch of one list, where more than one does, as written.
+export type ShapeUnread = { pieces: int, runs: List<string> }
+
+/// What of the shape `text` no code answers whole.
+export fn shape_unread(text: string) -> ShapeUnread {
+    let t = parsed("let shape = quote { ${text} }")
+    let q = quote_in(t)
+    let held = t.nodes_in(q)
+    let pieces = if held.length == 1 && t.rule_of(held[0]) == parse_avra_rule_id_template_decls { t.nodes_in(held[0]) } else { held }
+    let runs = holes_in(t, q).filter(it.run)
+    let listed = runs.map((h) -> t.around(standing(t, h.at))!)
+    ShapeUnread {
+        pieces: pieces.length,
+        runs: (0..runs.length)
+            .filter((i) -> listed.filter(it == listed[i]).length > 1)
+            .map(runs[it].written),
+    }
 }
 
 /// The first quote of `t`.

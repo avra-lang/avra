@@ -10,17 +10,21 @@
 //! COST: a few comparisons of two types a value; a conversion's instructions where they differ.
 use @std.ir.{Layout, Reg}
 use @std.meta.{sealed}
-use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
-use items.{AvraVoice, avra_shown}
+use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, void_type}
+use items.{AvraVoice, META, avra_head, avra_shown}
 use features.dyn.lowers.{AvraLowering as DynLowering, dyn_box, untabled}
 use features.keys.lowers.{AvraLowering as KeysLowering, keys_made}
 use features.rest_seats.lowers.{AvraLowering as RestLowering}
 use features.unions.lowers.{AvraLowering as UnionLowering, union_box}
 use fitted.filled.{AvraLowering as FilledLowering, to_seat}
-use layouts.{avra_defaulted, avra_layout, avra_seat_stated, avra_unmarked, rest_listed}
+use layouts.{RESULT_HEAD, avra_defaulted, avra_layout, avra_seat_stated, avra_unmarked, rest_listed}
 use converted.{AvraLowering as ConvertedLowering}
 use nullables.{AvraLowering as NullablesLowering}
 use lowers.{AvraLowering, slot_box}
+
+/// `@std.meta`'s expression template, and what a rule answers.
+const CODE_HEAD: SyntaxHead = avra_head("Code", META, "")
+const FIX_HEAD: SyntaxHead = avra_head("Fix", META, "")
 
 /// A value a call is given: the node it stands at, and its own type.
 export type AvraValue = { at: int, reg: Reg, own: SyntaxType }
@@ -117,6 +121,17 @@ export impl AvraLowering {
         if seat == null { v.reg } else { self.fit(v, seat!)?.reg }
     }
 
+    /// The variant of the seat `t` a value of `own` fills it as: the `Ok` of a `Result`, where the value is what it carries on
+    /// success — one that does not fail, or the very `Result` it carries — and the `Rewrite` of a rule's `Fix`, where it is code;
+    /// none where it fills it as no variant.
+    fn lifted_as(own: SyntaxType, t: SyntaxType) -> string? {
+        if own.is_param() { return null }
+        if t.head() == FIX_HEAD { return if own.head() == CODE_HEAD { "Rewrite" } else { null } }
+        if t.head() != RESULT_HEAD ||
+            own.head() == RESULT_HEAD && (own == t || own != t.args().first()) { return null }
+        "Ok"
+    }
+
     /// `v` as the name `d` holds it, laid out as its binding is; refused where a name of its type has no layout.
     fn named_held(d: int, v: AvraValue) -> Reg? {
         let l? = self.layout_of(d) else { return self.unlaid_at(d, self.type_of(d)) }
@@ -127,9 +142,8 @@ export impl AvraLowering {
 /// `v`, a value of `own` at `e`, as `t` holds it: a `Result`'s ok variant, a key, one made anew where what it holds lies
 /// otherwise, a `dyn` box, else a layout's widening.
 fn fill(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, own: SyntaxType) -> Reg? {
-    if cx.lifts(own, t) {
-        return cx.variant_of(e, t, "Ok", [AvraValue { at: e, reg: v, own: own }])
-    }
+    let lifted = cx.lifted_as(own, t)
+    if lifted != null { return cx.variant_of(e, t, lifted!, [AvraValue { at: e, reg: v, own: own }]) }
     if keys_made(own, t) { return cx.key_seated(e, v, own, t) }
     if !(cx.held_layout(v) is .Bare) && cx.converts(own, t) { return cx.converted(e, v, own, t) }
     if cx.boxes_dyn(own, t) && !dyn_box(cx.held_layout(v)) { return cx.dyn_boxed(e, v, own, cx.dyn_seat(t)!) }

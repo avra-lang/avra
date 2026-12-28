@@ -166,6 +166,18 @@ await drain();
 claim("the server's task is a row under the server's key", keyed("5") !== null && textOf(keyed("5")).includes("Ship the rewrite"));
 spent();
 
+// A PAGE LEFT OPEN: a text the host sent is let go once it is read, so what a day of typing sends is not kept.
+const draft = "a letter".repeat(128);
+const typing = (times) => { for (let i = 0; i < times; i++) { typed = `${draft} ${i}`; fire(field); } };
+typing(100);
+const roomBefore = mod.memory.buffer.byteLength;
+typing(10000);
+const roomGrown = mod.memory.buffer.byteLength - roomBefore;
+claim("ten thousand texts typed leave the page no larger", roomGrown === 0, `${roomGrown} octets more`);
+typed = "";
+fire(field);
+spent();
+
 // A TEXT OF ANY LENGTH: the program hands out a seat for the octets the
 // field holds, so a value far past any fixed room arrives whole.
 const long = "é".repeat(6000);

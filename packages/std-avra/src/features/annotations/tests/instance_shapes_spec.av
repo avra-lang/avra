@@ -1,0 +1,104 @@
+// An instance is judged by a tool that holds its shape and is handed its literals: what each shape says, and what it is
+// handed, wherever the instance stands and however its head is written.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, AvraGeneratorAsk, generating, per_ask}
+use items.{AvraGeneratorCall}
+use package.{AvraPackage, AvraPart, AvraSources}
+
+/// `@std.meta` as a component's `check` reads it.
+const META: string = "export type Diagnostic = { message: string }\n"
+
+/// A component with no head and one with a head, each judging its instances, and what an instance may name.
+const PANS: string = "use @std.meta.{Diagnostic}\n\nexport component tray {\n    size: int = 1\n    lid: bool = false\n    note: string = \"\"\n    fn check() -> List<Diagnostic> { [] }\n}\n\nexport component pan(label: string) {\n    lid: bool = false\n    tap: fn() = () -> {}\n    fn check() -> List<Diagnostic> { [] }\n}\n\nexport fn named() -> string { \"n\" }\n\nexport fn seen(_n: int) {}\n\nexport fn kept(_f: fn() -> pan) {}\n\nexport const TITLE: string = \"t\"\n"
+
+/// The shape each instance `text` holds is asked by and what it is handed, in order; each name as its module declares it.
+fn shapes(text: string) -> string {
+    let asked: Cell<List<string>> = Cell.new([])
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (a) -> {
+            asked.push(shape_of(a))
+            AvraGenerated.Refused([])
+        },
+    )
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/lib.av"), META)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/pans.av"), PANS)
+    ctx.engine.buffered(
+        EnginePlace.Package("t").at("src/main.av"),
+        "use pans.{TITLE, kept, named, pan, seen, tray}\n\n" + text,
+    )
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av", "src/pans.av"] })
+    let refused = t.law_said("instances_checked", AvraPart.Package).map(it.voice.said)
+    asked.get().concat(refused).join(" / ")
+}
+
+/// What `a` asks, but for the lines that read what it is handed, then what that is.
+fn shape_of(a: AvraGeneratorAsk) -> string {
+    let code = match a.call { .Instanced(code) -> code, .Named or .Member(_) -> "no shape" }
+    let lines = code.split("\n").filter(!it.starts_with("let handed") && !it.starts_with("let _"))
+    "${a.uses.fold(lines.join("; "), (s, u) -> s.replace(u.local, u.name)).replace("handed\$v", "\$")} ${a.instance?.data ?? "none"}"
+}
+
+spec "annotations — an instance as its tool judges it" {
+    then "each number, bool and text it writes is handed to its shape" {
+        same(
+            shapes("tray a { size: 3, lid: true, note: \"x\" }\n"),
+            "tray a { size: \$0, lid: \$1, note: \"\${\$2}\" }; let made = a.check() [3, true, \"x\"]",
+        )
+    }
+    then "one that says another word is asked of the same shape" {
+        same(
+            shapes("fn f() -> pan { pan \"a\" }\n\nfn g() -> pan { pan \"b\" }\n"),
+            "let made = (pan \"\${\$0}\").check() [\"a\"] / let made = (pan \"\${\$0}\").check() [\"b\"]",
+        )
+    }
+    then "a head that is a name or a call is taken from where it is declared, with a block or without" {
+        all_of(
+            [
+                same(shapes("fn f() -> pan { pan TITLE }\n"), "let made = (pan TITLE).check() []"),
+                same(
+                    shapes("fn f() -> pan { pan named() }\n"),
+                    "let made = (pan named()).check() []",
+                ),
+                same(
+                    shapes("fn f() -> pan { pan TITLE { lid: true } }\n"),
+                    "let made = (pan TITLE { lid: \$0 }).check() [true]",
+                ),
+                same(
+                    shapes("fn f() -> pan { pan named() { lid: true } }\n"),
+                    "let made = (pan named() { lid: \$0 }).check() [true]",
+                ),
+            ],
+        )
+    }
+    then "a handler that answers nothing does nothing there, whatever it reads" {
+        same(
+            shapes(
+                "fn f(n: int) -> pan {\n    pan named() {\n        on tap { seen(n) }\n        lid: true\n    }\n}\n",
+            ),
+            "let made = (pan named() {;         on tap {};         lid: \$0;     }).check() [true]",
+        )
+    }
+    then "a handler that holds an instance with a handler of its own is left out whole, and that instance is judged too" {
+        same(
+            shapes(
+                "fn f() -> pan { pan \"a\" { on tap { kept(() -> pan \"b\" { on tap {} }) } } }\n",
+            ),
+            "let made = (pan \"\${\$0}\" { on tap {} }).check() [\"b\"] / let made = (pan \"\${\$0}\" { on tap {} }).check() [\"a\"]",
+        )
+    }
+    then "one that reads a binding of the fn it stands in, or a name nothing declares, is judged by nothing" {
+        all_of(
+            [
+                same(shapes("fn f(n: int) -> tray { tray { size: n } }\n"), ""),
+                same(shapes("fn f() -> tray { tray { size: gone } }\n"), ""),
+            ],
+        )
+    }
+}

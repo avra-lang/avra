@@ -1,7 +1,7 @@
 //! BLOCK'S TYPING CHECKS: a value stands where something answers it. A fn that says no answer answers nothing, so its body
 //! ends in none and its `return`s name none, where one that answers names a value at each; arms that answer nothing hold no
 //! value, and a `catch`'s answer what the value before it does — each would be dropped where it stands, and nobody told.
-use @std.syntax.{SyntaxTree, SyntaxType, void_type}
+use @std.syntax.{FN, SyntaxTree, SyntaxType, void_type}
 use avra.{
     AvraArrow,
     AvraAwait_catch,
@@ -20,6 +20,7 @@ use avra.{
     parse_avra_rule_id_await_catch,
     parse_avra_rule_id_block,
     parse_avra_rule_id_catch_,
+    parse_avra_rule_id_expr,
     parse_avra_rule_id_fn_,
     parse_avra_rule_id_gathered,
     parse_avra_rule_id_if_,
@@ -28,15 +29,19 @@ use avra.{
     parse_avra_rule_id_match_,
     parse_avra_rule_id_program,
     parse_avra_rule_id_return_,
+    parse_avra_rule_id_step,
     parse_avra_rule_id_select_,
     parse_avra_rule_id_trail,
     parse_avra_rule_id_when_,
 }
 use answered.{nothing}
+use called.{AvraTypedFile as CalledFile}
 use bodies.{AvraTypedFile as BodiesTyped, says_something}
 use features.block.marks.{MUST_USE}
+use crossings.{AvraTypedFile as CrossingFile}
 use features.block.voices.{
     BLOCK_UNVALUED,
+    answer_unread,
     arm_unanswered,
     catch_silent,
     catch_unanswered,
@@ -48,6 +53,7 @@ use items.{AvraVoice}
 use members_known.{AvraLayers as KnownLayers}
 use laws.{AvraFault, AvraTelling, law}
 use lowers.{enclosing}
+use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 use unread.{unread_on_purpose}
 
@@ -91,7 +97,7 @@ fn arms_unanswered(t: AvraTypedFile, e: int) -> List<AvraFault> {
     [dropped(v, arm_unanswered(t.typed.type_at(v)))]
 }
 
-/// Each value the statements at `e` of `t` drop, of a type whose values are read: one that may be a failure, or one marked so.
+/// Each value the statements at `e` of `t` drop, that is read: one that may be a failure, or one its type or its fn marks so.
 @law(parse_avra_rule_id_block, parse_avra_rule_id_program, parse_avra_rule_id_trail)
 fn drops_unread(t: AvraTypedFile, e: int) -> List<AvraFault> {
     [AvraFault { at: v!, voice: said! } for s in t.dropping(e) for v in [t.tail_value(s)] if v != null for said in [t.read_owed(v!)] if said != null && !t.gathered_at(v!, s)]
@@ -112,6 +118,13 @@ fn closure_drops(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let v? = t.tail_value(body) else { return [] }
     let said? = t.read_owed(v) else { return [] }
     [AvraFault { at: v, voice: said }]
+}
+
+/// Each fn the node `e` of `t` hands to a seat that takes no answer, where what it answers is read: its type wears `@must_use`,
+/// or the fn does. A failure is held apart by the seat's own type.
+@law(parse_avra_rule_id_expr, parse_avra_rule_id_step)
+fn handed_drops(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    [AvraFault { at: c.at, voice: said! } for c in t.crossings(e, (own) -> own.head() == FN && !nothing(own.args().last()!)) if c.seat.head() == FN && nothing(c.seat.args().last()!) for said in [t.handed_owed(c.at, c.own.args().last()!)] if said != null]
 }
 
 /// The value the `let _` at `e` of `t` drops, or a `let _name` nothing reads, where it may be a failure: a name may say that
@@ -173,14 +186,62 @@ impl AvraTypedFile {
             !self.resolved.any((r) -> !r.signed() && r.definition == n.at)
     }
 
-    /// Why the value of the node `e` is never dropped: it may be a failure, or its type wears `@must_use`; none where it may be.
+    /// Why the value of the node `e` is never dropped: it may be a failure, or its type or the fn that answers it wears
+    /// `@must_use`; none where it may be.
     fn read_owed(e: int) -> AvraVoice? {
         let t = self.typed.type_at(e)
         when {
             self.seen.laying().may_fail(t) -> failure_dropped(t)
-            self.seen.wearer(there(t), MUST_USE) != null -> unread(t)
-            _ -> null
+            self.read_marked(t) -> unread(t)
+            _ -> self.fn_owed(e)
         }
+    }
+
+    /// Whether a value of the type `t` is read wherever it stands: its type wears `@must_use`.
+    fn read_marked(t: SyntaxType) -> bool { self.seen.wearer(there(t), MUST_USE) != null }
+
+    /// Whether what the declared fn `name` answers is read: it wears `@must_use`.
+    fn answer_marked(name: string) -> bool { self.seen.any(self.head(name), it.type_marks.has(MUST_USE)) }
+
+    /// Why what the call the node `e` ends in answers is never dropped: the fn or the method it calls wears `@must_use`, or the
+    /// method of a trait it fills does; none of any other node.
+    fn fn_owed(e: int) -> AvraVoice? {
+        let step? = self.meant.tree.nodes_in(e).last() else { return null }
+        let read = self.call_read(step)
+        let m = read.member
+        let named = if m == null { read.called?.name ?? self.fn_handed(self.callee_of(step)) } else { m!.member.name }
+        let name? = named else { return null }
+        let marked = if m == null {
+            self.answer_marked(name)
+        } else {
+            [m!.on, m!.member.seats_of, m!.member.default_of].any(
+                (h) -> h != null && self.seen.members_of(h!, name).any(it.marks.has(MUST_USE)),
+            )
+        }
+        if marked { answer_unread(name) } else { null }
+    }
+
+    /// Why what the fn at `e` answers, a value of the type `answer`, is never dropped by the seat it is handed to; none where it may be.
+    fn handed_owed(e: int, answer: SyntaxType) -> AvraVoice? {
+        if self.read_marked(answer) { return unread(answer) }
+        let named? = self.fn_handed(e) else { return null }
+        if self.answer_marked(named) { answer_unread(named) } else { null }
+    }
+
+    /// The declared fn the value of the node `e` is, by name: the one it names, else the one a `let` binds the name it reads to,
+    /// however many stand between; none of any other, a name written anew among them.
+    fn fn_handed(e: int?) -> string? {
+        let tree = self.meant.tree
+        let n? = e else { return null }
+        let held = tree.nodes_in(n)
+        let name? = self.callee_name(n) else { return if held.length == 1 && tree.span_of(held[0]) == tree.span_of(n) { self.fn_handed(held[0]) } else { null } }
+        let bound? = self.read_under(n).find((r) -> !r.signed() && r.reference.name == name) else { return name }
+        let around? = tree.around(bound.definition) else { return null }
+        let l = AvraLet_ { tree: tree, at: around }
+        if tree.rule_of(around) != parse_avra_rule_id_let_ ||
+            l.mutable() != null ||
+            l.bound()?.at != bound.definition { return null }
+        self.fn_handed(l.expr()?.at)
     }
 
     /// The fn at `e`, where it is written with no answer, or with `void`, and has a body.

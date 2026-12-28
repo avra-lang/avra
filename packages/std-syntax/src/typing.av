@@ -700,7 +700,7 @@ impl SyntaxTree {
         SyntaxTyped {
             terms: solving.terms,
             slots: [solving.views.get(e) ?? s for e, s in solving.slots],
-            misses: solving.misses,
+            misses: solving.misses_once(),
             untold: solving.terms.untold.get(),
             relating: solving.relating,
             absent: [SyntaxAbsent {
@@ -987,6 +987,7 @@ impl SyntaxSolving {
     /// type function applied anew for each. A left that stands for no term holds nothing, and its right is never asked.
     mut fn held(e: int, c: SyntaxConstraint, defaults: List<SyntaxHead>) {
         if self.joins_unread(e, c) { return }
+        self.terms.teacher.set(e)
         self.against = []
         self.saying = true
         let lefts = self.sided(e, c.left)
@@ -1027,7 +1028,7 @@ impl SyntaxSolving {
                     c.right.calls_member() && self.terms.head(l) == FN && self.terms.head(r) == FN -> self
                         .member_met(e, l, r, self.member_word(e, c.right))
                     c.makes_itself() -> if !self.taking_seat.has(e) { self.joined(e, r, l) }
-                    _ -> self.joined(e, l, r)
+                    _ -> self.joined(e, l, r, placed.get(i))
                 }
             }
         }
@@ -1109,6 +1110,7 @@ impl SyntaxSolving {
     /// A seat a value only assumed fills follows it (`follows`), filled again where the value widens — the nullable seat
     /// itself, never what it holds, where the value fills it by what it holds when present.
     mut fn fitted(e: int, have: int, want: int, declared: bool = true, follows: bool = true) -> SyntaxMismatch? {
+        self.terms.teacher.set(e)
         let open = self.terms.is_assumed(have)
         let m = self.fit(e, have, want, declared, follows)
         if open { self.terms.assume(have) }
@@ -1190,6 +1192,7 @@ impl SyntaxSolving {
         if lift != null && h == null { return self.terms.unified(have, want) }
         if lift != null { return self.lifted(e, have, want, lift!) }
         if w == null && h != null {
+            self.terms.teacher.set(self.terms.taught_at(have) ?? e)
             let m = self.terms.unified(self.terms.made(h, self.terms.arguments(have)), want)
             self.terms.assume(want)
             if self.judging { self.terms.filled_by(want, e) }
@@ -1528,7 +1531,7 @@ impl SyntaxSolving {
             if self.member_named(slot, given) || !named { self.filled(e, given, slot) }
             return
         }
-        if defaults.contains(head) || head == FN || self.terms.facts.known(head) { self.missed(e, self.terms.met(given, slot)) } else { self.terms.untold.set(true) }
+        if defaults.contains(head) || head == FN || self.terms.facts.known(head) { self.mistaught(e, slot, given) } else { self.terms.untold.set(true) }
     }
 
     /// The default `given` checked against the seat `slot` it meets, of its own constructor: each argument it leaves open
@@ -1623,9 +1626,6 @@ impl SyntaxSolving {
             .Word(w) -> [w],
         }
     }
-
-    /// `a` and `b` made one, a clash noted at `e`.
-    mut fn joined(e: int, a: int, b: int) { self.missed(e, self.terms.unified(a, b)) }
 
     /// Each member read still waiting once nothing more can be learned whose receiver, known, fits more than one member of
     /// its name: the read and its receiver refused, so nothing guesses which member runs.

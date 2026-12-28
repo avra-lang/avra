@@ -1,0 +1,127 @@
+//! What searches for what an asked place rests on cost an edit once they looked at all they may: the places still owed are left in
+//! doubt and asked again, and nothing else is.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Count = { n: int }
+
+fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Count { n: n }.saved() }.keyed() }
+
+fn told(e: Engine, query: string, n: int) -> int { Count.from_saved(e.asked(asking(query, n)))!.n }
+
+fn defined(query: string, run: fn(Engine, int) -> int) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Count { n: run(e, Count.from_saved(a)!.n) }.saved(),
+    }
+}
+
+/// How many shelves there are, how many books each reads, and how many pages the last of all has.
+const SHELVES: int = 1000
+
+const BOOKS: int = 90
+
+const PAGES: int = 4000
+
+/// How many slips there are, each over an input of its own, and how many slates asked while all of them are owed.
+const SLIPS: int = 500
+
+const SLATES: int = 200
+
+/// Shelves over the same books, none of which reads what `holds` holds; a note that does, by way of a line; and pages that each read
+/// whether it is odd. Slips each over an input of its own, and slates that
+/// read none of them, but each a blot over one more, which says the same whether that moves.
+fn definitions(holds: Cell<int>) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "input",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Count { n: holds.get() }.saved(),
+            stamp: (_e, _a) -> holds.get(),
+        },
+        EngineDefinition {
+            query: "ink",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, a) -> Count { n: Count.from_saved(a)!.n + holds.get() }.saved(),
+            stamp: (_e, _a) -> holds.get(),
+        },
+        defined("slip", (e, n) -> told(e, "ink", n)),
+        defined("slate", (e, n) -> n + told(e, "blot", SLIPS + n)),
+        defined("blot", (e, n) -> told(e, "ink", n) % 2),
+        defined("line", (e, _n) -> told(e, "input", 0)),
+        defined("note", (e, _n) -> 1000 + told(e, "line", 0)),
+        defined("book", (_e, i) -> i),
+        defined("shelf", (e, n) -> (0..BOOKS).fold(n, (sum, i) -> sum + told(e, "book", i))),
+        defined("parity", (e, _n) -> told(e, "input", 0) % 2),
+        defined("page", (e, i) -> i + told(e, "parity", 0)),
+        defined("last", (e, _n) -> (0..PAGES).fold(0, (sum, i) -> sum + told(e, "page", i))),
+    ]
+}
+
+/// The run after `holds` holds `now`: it asks the note only `first` or after all, and every shelf and the last book between. What the note
+/// says, how many it worked out, how many places it walked, and whether the order gave up.
+fn built(store: EngineMemoryStore, holds: Cell<int>, now: int, first: bool, searches: int? = null) -> string {
+    holds.set(now)
+    let e = Engine.opened(store, definitions(holds))
+    e.by_the_order(searches: searches)
+    e.resumed("w")
+    let _ = if first { told(e, "note", 0) } else { 0 }
+    let sum = [told(e, "shelf", n) for n in 0..SHELVES].sum() + told(e, "last", 0)
+    let note = told(e, "note", 0)
+    let graph = e.graph.get()
+    e.kept_frontier("w")
+    "${note} ${sum}: ${e.worked().filter(it != "input").length} worked, ${graph.walked_places.get()} walked, gave up ${graph.owed.given_up.get()}, searches over ${graph.searches_over()}"
+}
+
+/// The same of a run that asks the slips only `first` or after every slate: what the last slip says, and what the run did.
+fn slated(store: EngineMemoryStore, holds: Cell<int>, now: int, first: bool) -> string {
+    holds.set(now)
+    let e = Engine.opened(store, definitions(holds))
+    e.by_the_order()
+    e.resumed("w")
+    let slips = () -> [told(e, "slip", n) for n in 0..SLIPS].last() ?? -1
+    let _ = if first { slips() } else { 0 }
+    let sum = [told(e, "slate", n) for n in 0..SLATES].sum()
+    let slip = slips()
+    let graph = e.graph.get()
+    e.kept_frontier("w")
+    "${slip} ${sum}: ${e.worked().filter(it == "slip").length} worked, ${graph.walked_places.get()} walked, gave up ${graph.owed.given_up.get()}, searches over ${graph.searches_over()}"
+}
+
+spec "an edit whose searches look at all they may" {
+    then "gives nothing up where many are asked while many are owed: each owed is left in doubt once, and answers anew once it is asked" {
+        let store = memory_store()
+        let holds = Cell.new(0)
+        let _ = slated(store, holds, 0, true)
+        same(
+            [slated(store, holds, n, false) for n in [2, 4, 4]].join("\n"),
+            [
+                "501 20000: 500 worked, 700 walked, gave up false, searches over true",
+                "503 20000: 500 worked, 700 walked, gave up false, searches over false",
+                "503 20000: 0 worked, 0 walked, gave up false, searches over false",
+            ].join("\n"),
+        )
+    }
+    then "gives nothing up: what is owed still is left in doubt, and one the edit falls in answers anew once it is asked" {
+        let store = memory_store()
+        let holds = Cell.new(0)
+        let _ = built(store, holds, 0, true)
+        same(
+            [built(store, holds, n, false) for n in [2, 4, 4]].join("\n"),
+            [
+                "1002 12502500: 3 worked, 3 walked, gave up false, searches over true",
+                "1004 12502500: 3 worked, 3 walked, gave up false, searches over true",
+                "1004 12502500: 0 worked, 0 walked, gave up false, searches over false",
+            ].join("\n"),
+        )
+    }
+}
