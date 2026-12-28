@@ -24,7 +24,6 @@ use remote.hand.{
     hand_drop,
     hand_entry,
     hand_told,
-    runners_paid,
     whole_lines,
 }
 use remote.job.{RemoteEars, RemoteJob}
@@ -162,10 +161,10 @@ export type RemoteLine = {
     idle_most_ms: int = IDLE_MS,
     idle: Cell<Map<string, int>> = Cell.new({}),
     hurried: Cell<List<string>> = Cell.new([]),
-    // the most runners it is worked by, where no more of them are to be asked for than what is left pays for; and how many are
-    // asked for now
+    // the most runners it is worked by, where no more of them are to be asked for than what is left pays for; and since when
+    // each that is asked for now is
     most: int? = null,
-    asked: Cell<int> = Cell.new(0),
+    asked: Cell<Map<string, int>> = Cell.new({}),
     // the sha256 of the compiler that landed of its very sources; empty where none did
     landed: string = "",
 }
@@ -497,7 +496,7 @@ impl RemoteLine {
                 self.alike,
                 self.packages.get(),
                 on,
-                self.seats.get().length + self.asked.get(),
+                self.seats.get().length + self.asked.get().length,
                 !self.files_at(on).is_empty(),
             )
             .concat([free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms())])
@@ -636,15 +635,14 @@ impl RemoteLine {
     /// those held and asked for are fewer than all that are not told of yet pay for.
     fn pays_for_more(width: int) -> bool {
         let most? = self.most else { return true }
-        let left = [f.ms for p in self.waiting() for f in p.left.get()]
-        if left.is_empty() {
+        if self.waiting().is_empty() {
             // a runner that is held takes a late file as it has room
             let late? = self.late(null) else { return false }
-            return self.asked.get() == 0 && !self.seats.get().keys().any(it != late.has.on)
+            return self.asked.get().is_empty() && !self.seats.get().keys().any(it != late.has.on)
         }
-        if self.waits_for_made() && self.seats.get().length + self.asked.get() >= HELD_FOR_MADE { return false }
-        let running = [r.file.ms for p in self.packages.get() for _at, all in p.running.get() for r in all]
-        runners_paid(left.concat(running), width, most) > self.seats.get().length + self.asked.get()
+        if self.waits_for_made() &&
+            self.seats.get().length + self.asked.get().length >= HELD_FOR_MADE { return false }
+        self.paid(width, most) > self.seats.get().length + self.asked.get().length
     }
 
     /// The next file for a place on `seat`, `width` places there; those of its package that run on another host told apart.

@@ -10,12 +10,12 @@ use @std.io.{make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.time.{Duration, duration_text, ms, now_ms, secs, sleep}
 use commands.land_apart.{ran_apart}
-use commands.land_debt.{LandLast, landing_at, last_judged, last_landing}
+use commands.land_debt.{LandLast, landing_at, landings_of, last_judged, last_landing}
 use commands.land_kept.{PROVEN_AHEAD, PROVEN_BY, PROVEN_SUM, LandKept, LandStore, kept_as}
 use commands.steps.{git_told, git_told_over}
 use remote.asked.{RemoteAsked}
 use remote.github.{RemoteName, RemoteStanding}
-use remote.own_pool.{OwnMade, OwnPut, own_proven, pool_holds, trunk_pooled}
+use remote.own_pool.{OwnMade, OwnPut, own_proven, pool_holds, trunk_pooled, trunk_print}
 use remote.placing.{PUT_DISK_MB}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.known.{main_checkout}
@@ -152,11 +152,20 @@ impl LandKept {
     /// What the pool holds of its compiler, and of what that answered, told as `tip`'s too, and no octet of either sent again: why it is not,
     /// empty where it stands there as that.
     fn named(tip: WispCommit) -> string {
-        let pooled? = self.proven() else { return "the pool holds none of it yet" }
-        if pooled == tip { return "" }
-        let why = pool_word(["trunk-named", tip.of, pooled.of])
+        let pooled? = self.pooled(tip) else { return "the pool holds none of it yet" }
+        let why = if pooled == tip { "" } else { pool_word(["trunk-named", tip.of, pooled.of]) }
         if why.is_empty() { self.proves(tip) }
         why
+    }
+
+    /// The commit the pool holds its very compiler under, `tip` before any other, then the one it is known to be put as, the one it was proven as and
+    /// the trunk's last landings: that by whose name `print` tells its sha256. None where the pool holds it as none of those.
+    fn pooled(tip: WispCommit, print: fn(WispCommit) -> string = trunk_print) -> WispCommit? {
+        let held? = self.stored() else { return self.proven() }
+        if held.sum.is_empty() { return self.proven() }
+        [tip, self.proven() ?? tip, held.tip, ..landings_of(".").take(LANDINGS_ASKED).map(it.after)]
+            .distinct()
+            .find((c) -> print(c) == held.sum)
     }
 
     /// What its proof sent ahead, as `held` says, told as `tip`'s: by the word of that proof and as the very compiler it came to, so what a try that
@@ -180,6 +189,9 @@ impl LandKept {
     /// Where whoever puts it says so.
     fn put_lock() -> string { "${self.own}/put.lock" }
 }
+
+/// How many of the trunk's last landings the pool is asked about for one compiler.
+const LANDINGS_ASKED = 8
 
 /// `line` run on `on`, which keeps what it is of, over the tree this is run in, once that is free within `waits_ms`: why it did not end well, empty where
 /// it did. A runner that is gone took it along, and is not waited for.
@@ -436,10 +448,21 @@ export fn put_of_last(tree: string) -> Result<string, string> {
     put_landed(tree, last)
 }
 
+/// The compiler of the trunk's commit `tip` told as that commit's in the pool, where a landing since or before put it by another name: why it is
+/// not, empty where it is.
+export fn pool_names(tree: string, tip: WispCommit) -> string {
+    if trunk_pooled(tip) { return "" }
+    let main = main_checkout(tree) catch why -> { return why }
+    let files = WispTree(
+        git_told_over(tree, ["rev-parse", "--verify", "${tip.of}^{tree}"]) catch why -> { return why },
+    )
+    kept_as(main, files, files).named(tip)
+}
+
 /// What the table of the landing `last` lays, put where the pool holds no compiler told as that commit's: its own, and the one it begins at.
 export fn table_pooled(tree: string, last: LandLast) {
     for tip in [last.after, last.before] {
-        if trunk_pooled(tip) { continue }
+        if pool_names(tree, tip).is_empty() { continue }
         let owes? = landing_at(tree, tip) else { continue }
         println("    ${put_landed(tree, owes) catch why -> "!! ${why}"}")
     }
@@ -647,12 +670,10 @@ fn put_tries(
             SEED_ENDS_MS,
         )
     }
-    let whole = () -> run_there(
-        held.on,
-        put_line(held.tip.of, tip.of),
-        .Left(PUT_DISK_MB),
-        waits_ms,
-    )
+    let whole = () -> {
+        kept.puts_begun(held)
+        run_there(held.on, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms)
+    }
     let anew = () -> if held.sum.is_empty() {
         "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
     } else {
@@ -666,7 +687,7 @@ fn put_tries(
     }
     let there = if laid { [anew] } else { [more, whole, anew] }
     when {
-        kept.proven() != null -> [() -> kept.named(tip), ..there]
+        kept.pooled(tip) != null -> [() -> kept.named(tip), ..there]
         !held.ahead.is_empty() && !held.sum.is_empty() -> [
             () -> kept.named_ahead(held, tip),
             ..there,

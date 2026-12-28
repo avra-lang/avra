@@ -2,7 +2,9 @@
 //! much. Every one of them is under one ceiling, so a lane is stopped where a landing would be.
 use @std.engine.work.{EngineWorkDone}
 use @std.text.{parse_int}
+use measure.reading.{octets_told}
 use remote.tree.{RUN_LOGS}
+use runs.way.{WispOctets}
 use runs.workload.{WispPath}
 
 /// The words before a build's peak where the system's own `time` says it.
@@ -33,12 +35,16 @@ export fn peaks_told(text: string) -> string {
 }
 
 /// What one build held at its most, in octets: with every page of the files it maps, which the system takes back at will, and of its
-/// own, none where nobody looked.
-export type CompilerHeld = { whole: int, own: int? = null }
+/// own, none where nobody looked; and the most its values held alive at once, by its own ledger, none where its record says none.
+export type CompilerHeld = { whole: int, own: int? = null, alive: int? = null }
 
 impl CompilerHeld {
     /// It as a line `peaks_of` reads.
-    fn line() -> string { if self.own == null { "${self.whole} -" } else { "${self.whole} ${self.own!}" } }
+    fn line() -> string {
+        [self.whole, self.own, self.alive]
+            .map((n) -> if n == null { "-" } else { "${n!}" })
+            .join(" ")
+    }
 }
 
 /// Where a proof leaves what each of its builds from nothing held, from the tree's root: a `CompilerHeld` a line.
@@ -54,21 +60,28 @@ export fn from_nothing<T>(of: List<T>, done: fn(T) -> EngineWorkDone) -> List<T>
 
 /// The peaks the lines of `text` say.
 export fn peaks_of(text: string) -> List<CompilerHeld> {
-    [CompilerHeld { whole: n!, own: parse_int(w.get(1) ?? "") } for l in text.trim().split("\n") for w in [l.trim().split(" ")] for n in [parse_int(w.first() ?? "")] if n != null]
+    [CompilerHeld { whole: n!, own: parse_int(w.get(1) ?? ""), alive: parse_int(w.get(2) ?? "") } for l in text.trim().split("\n") for w in [l.trim().split(" ")] for n in [parse_int(w.first() ?? "")] if n != null]
+}
+
+/// The most a build held alive at once, as its record `done` says; none where it says none.
+export fn alive_in(done: EngineWorkDone?) -> WispOctets? {
+    let octets = done?.live_octets ?? 0
+    if octets <= 0 { null } else { octets }
 }
 
 /// What a compiler held as it built itself from nothing beside what the trunk's did, a reading and no verdict: the lowest of each, and
-/// of how many. What it held of its own is what a change moves; the whole beside it moves by itself.
+/// of how many. What it held alive at once is exact, and is what a change moves; what it held of its own, and the whole, move by themselves.
 export fn peak_beside(after: List<CompilerHeld>, before: List<CompilerHeld>) -> string {
     if after.is_empty() { return "" }
+    let alive = (all: List<CompilerHeld>) -> lowest_told([h.alive! for h in all if h.alive != null])
     let own = (all: List<CompilerHeld>) -> lowest_told([h.own! for h in all if h.own != null])
     let whole = (all: List<CompilerHeld>) -> lowest_told(all.map(it.whole))
-    "built from nothing it held of its own at most ${own(after)}; the trunk's ${own(before)}. With the files it maps, which moves by itself, ${whole(after)}; the trunk's ${whole(before)}. A reading, which refuses nothing"
+    "built from nothing it held alive at once at most ${alive(after)}; the trunk's ${alive(before)}. What moves by itself from run to run, and refuses nothing: of its own ${own(after)}, the trunk's ${own(before)}; with the files it maps ${whole(after)}, the trunk's ${whole(before)}"
 }
 
 fn lowest_told(peaks: List<int>) -> string {
     let least? = peaks.min() else { return "was not read" }
-    "${least / 1048576} MB, the lowest of ${peaks.length}"
+    "${octets_told(least)}, the lowest of ${peaks.length}"
 }
 
 /// What one build's work record says it held, as a person reads it; empty where it names none.

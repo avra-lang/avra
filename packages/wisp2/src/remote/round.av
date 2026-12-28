@@ -35,6 +35,7 @@ use remote.pool_grown.{grown_for, want_enter, want_leave}
 use remote.waits.{RemotePassed}
 use remote.progress.{ENDED_MS, watch_progress}
 use remote.room.{RemoteRoom, RemoteStore}
+use remote.seeking.{seat_sought}
 use remote.runner.{Runner}
 use remote.spec_key.{KeptBy, LOOKED_AT}
 use remote.spec_verdict.{
@@ -626,36 +627,33 @@ impl RemoteRound {
 
     /// A runner for this worker; none where it keeps to one that gives no place, or no file is left for it to take.
     fn next_seat() -> Result<ReadySeat?, string> {
-        while true {
-            while self.waits() { sleep(ms(200)) }
-            if self.left_ms() == 0 { return .Ok(null) }
-            match self.ready_asked() {
-                .Ok(s) -> {
-                    self.line.seated(s.runner, s.runner.status()?.pace() ?? 1)
-                    return .Ok(s)
-                },
-                .Err(why) -> {
-                    if self.on != null { return .Ok(null) }
-                    if self.left_ms() > 0 { fail why }
-                    if self.line.coming.get().is_empty() { return .Ok(null) }
-                },
-            }
+        let waits = () -> {
+            let still = self.waits()
+            if still { sleep(ms(200)) }
+            still
         }
-        .Ok(null)
+        let seat? = seat_sought(
+            self.on != null,
+            waits,
+            () -> self.left_ms(),
+            () -> self.ready_asked(),
+        )? else { return .Ok(null) }
+        self.line.seated(seat.runner, seat.runner.status()?.pace() ?? 1)
+        .Ok(seat)
     }
 
-    /// Whether it asks for no runner now and may have to later: nothing is left for one more while some of its line is still to come or
-    /// may be begun again, or those that are asked for are enough for what is left.
+    /// Whether it asks for no runner now and may have to later: nothing is left for one more while some of its line is still to come, to be
+    /// taken or may be begun again, or those that are asked for are enough for what is left.
     fn waits() -> bool {
-        if self.left_ms() == 0 { return !self.line.coming.get().is_empty() || self.line.may_be_late() }
+        if self.left_ms() == 0 { return !self.line.is_empty() || self.line.may_be_late() }
         !self.elected.get() && !self.line.is_unused() && !self.line.pays_for_more(self.width())
     }
 
     /// A runner that is ready, counted in its line as asked for until it is.
     fn ready_asked() -> Result<ReadySeat, string> {
         let asked = self.line.asked
-        asked.set(asked.get() + 1)
-        defer asked.set(asked.get() - 1)
+        asked.put(self.token.of, now_ms())
+        defer asked.set(asked.get().filter(it.key != self.token.of))
         self.ready()
     }
 

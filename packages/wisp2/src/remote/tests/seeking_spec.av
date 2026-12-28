@@ -1,0 +1,80 @@
+// A worker that is without a runner asks again for as long as its line wants one, and the line says how many it asks for.
+use @std.test.{HostKind, same}
+use remote.dealing.{LineFile, LinePackage, RemoteLine}
+use remote.github.{RemoteName}
+use remote.hand.{HandTest}
+use remote.runner.{Runner}
+use remote.seekers.{NOTHING_LEFT}
+use remote.seeking.{seat_sought}
+
+/// What a worker comes to whose asks end by each of `answers`, an empty one a runner, with `left` to do after each.
+fn worked(answers: List<string>, left: List<int>, keeps: bool = false) -> string {
+    let asked: Cell<int> = Cell.new(0)
+    let ended = seat_sought(
+        keeps,
+        () -> false,
+        () -> left[[asked.get(), left.length - 1].min()!],
+        () -> {
+            let why = answers[asked.get()]
+            asked.set(asked.get() + 1)
+            if why.is_empty() { .Ok("p${asked.get()}") } else { .Err(why) }
+        },
+    )
+    match ended { .Ok(on) -> on ?? "none", .Err(why) -> "refused: ${why}" }
+}
+
+spec "a worker that seeks a runner" {
+    then "asks again where nothing was left for one moment, and goes home where nothing is" {
+        same(
+            [
+                worked([NOTHING_LEFT, ""], [9, 9]),
+                worked([NOTHING_LEFT, NOTHING_LEFT, ""], [9, 9, 9]),
+                worked([NOTHING_LEFT, ""], [9, 0]),
+            ].join("; "),
+            "p2; p3; none",
+        )
+    }
+    then "is refused by what else ends its ask, and seeks no other where it keeps to one" {
+        same(
+            "${worked(["the pool is gone", ""], [9, 9])}; ${worked(["it is busy", ""], [9, 9], true)}",
+            "refused: the pool is gone; none",
+        )
+    }
+}
+
+/// A line of one package with files of these times, twelve runners at the most.
+fn line_of_files(ms: List<int>) -> RemoteLine {
+    let line = RemoteLine { most: 12 }
+    line.enters(
+        LinePackage {
+            name: "a",
+            files: ms.length,
+            first_ms: 1000,
+            left: Cell.new(
+                [LineFile {
+                    at: i,
+                    ms: m,
+                    test: HandTest { dir: ".", line: "true", file: "src/a${i}_spec.av" },
+                } for i, m in ms],
+            ),
+            hears: (_at, _t) -> .Ok(true),
+            lost: (_at, _r) -> {},
+            elsewhere: (_at, _h) -> {},
+            unmet: (_at, _why) -> {},
+        },
+    )
+    line
+}
+
+spec "what a progress line says of the runners asked for" {
+    then "is how many and since when, how many pay, and the file that bounds them" {
+        let line = line_of_files([9000, 240000, 9000, 9000])
+        let none = line.sought_word(3, 0)
+        line.asked.put("w1", 10000)
+        line.asked.put("w2", 40000)
+        same(
+            "${none} | ${line.sought_word(3, 100000)}",
+            "none asked for; 1 pay, the longest file src/a1_spec.av of 4m00s | 2 asked for, the first since 1m30s; 1 pay, the longest file src/a1_spec.av of 4m00s",
+        )
+    }
+}

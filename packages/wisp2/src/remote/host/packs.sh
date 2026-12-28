@@ -153,6 +153,7 @@ trunk_grown() { # <commit> <dir> <root>
   ! sed 1d "$STORE/based" | packs_due "$mb" || { echo "trunk-ready $c: $mb MB are new, too much for a pack beside the others: a whole one is to be put" >&2; return 1; }
   pooled_built "$w/avra3" "$STORE" "$w/scratch" put > "$w/built.log" 2>&1 || { tail -n 5 "$w/built.log" >&2; echo "trunk-ready $c: what its root is to hold does not build at $TREE" >&2; return 1; }
   left_alone "TMPDIR=$w/scratch" || { echo "trunk-ready $c: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
+  graphs_laid "$w/avra3" "$STORE" "$root" "$w/scratch" || { echo "trunk-ready $c: not sent" >&2; return 1; }
   stepped "what it is to hold built"
   SETTLED_S=$HELD_S settled "$root" "$w" || { echo "trunk-ready $c: its root could not be linked" >&2; return 1; }
   added_names "$w/engine3/$root" > "$w/new"
@@ -179,6 +180,25 @@ put_begun() { # <commit> [<avra3>]
   root=$(root_of "$t/avra3"); [ -n "$root" ] || { echo "$verb $c: its compiler names no store root" >&2; return 1; }
   t0=$(date +%s); step_at=$t0; steps=; mkdir -p "$TEMP" "$STORE/engine3/$root"; w=$(mktemp -d "$TEMP/put.XXXXXX"); cp "$t/avra3" "$w/avra3"
 }
+# Every graph the store <store> keeps a build of the tree at $TREE by laid in columns anew by <compiler> where that is owed, the tools' among them, whose builds
+# start no job for it: what the runs since learned over a graph is played back by each run after them, and past a share of it an edit
+# walks the whole. <dir> is a scratch of the caller's. A build whose program
+# stands no more is let go of by the compaction, so those that stand are all. Said: how many, and which were laid; it fails, naming it, where one is owed it still.
+graphs_laid() ( # <compiler> <store> <root> <dir>
+  # a compaction owed after each is not begun meanwhile: the caller compacts what it takes of the store
+  exec 9>> "$2/engine3/$3/job"; flock -ns 9 || :
+  local n=0 laid= owed= d word log=$2/engine3/$3/laying.log
+  for d in "$TREE"/packages/*/.avra-cache "$TREE"/packages/*/.avra-cache/tool/*; do
+    d=${d%/.avra-cache}; case $d in */run-*) continue ;; esac; [ -d "$d" ] || continue
+    n=$((n + 1)); : > "$log"
+    TMPDIR=$4 AVRA_MACHINE_STORE_DIR=$2 "$1" --graph-aside build "$d" > /dev/null 2>&1 < /dev/null
+    left_alone "TMPDIR=$4" || return 1
+    word=$(cat "$log")
+    case $word in laid) laid="$laid ${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed ${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
+  done
+  [ -z "$owed" ] || { echo "a graph is still dear to play back, so each build that takes it up would walk the whole:$owed" >&2; return 1; }
+  echo "graphs: $n, laid anew $(wc -w <<< "$laid" | tr -d ' ')${laid:+:$laid}; none is owed it"
+)
 # What the asking run's store added to the packs it was begun with, sent as one pack more beside them that nobody names yet: `ready`. It
 # fails and leaves nothing where that is too much, where they are too many, or where the pool holds them no more: a store begun with them holds what every compiler before
 # this one answered too, so the whole one is put from another.
@@ -188,7 +208,8 @@ trunk_ready() { # <commit> <avra3>
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
   put_begun "$@" || return 1
   chain=$(sed 1d "$STORE/based" 2>/dev/null)
-  if [ -z "$chain" ] || [ "$(head -n 1 "$STORE/based")" != "$root" ]; then echo "trunk-ready $c: its store was begun with no packs" >&2; s=1
+  if [ -z "$chain" ]; then echo "trunk-ready $c: its store was begun with no packs" >&2; s=1
+  elif [ "$(head -n 1 "$STORE/based")" != "$root" ]; then echo "trunk-ready $c: its store was begun with the packs of $(head -n 1 "$STORE/based"), and its compiler opens $root, where they answer nothing" >&2; s=1
   elif [ "$(wc -l <<< "$chain")" -ge "$PACKS_MOST" ]; then echo "trunk-ready $c: it stands on $(wc -l <<< "$chain") packs already" >&2; s=1
   elif ! packs_stand <<< "$chain"; then echo "trunk-ready $c: a pack it stands on is gone from the pool" >&2; s=1
   else trunk_grown "$c" "$w" "$root"; s=$?; fi
@@ -218,6 +239,7 @@ trunk_put() { # <commit> [<avra3> [<word>]]
   pooled_built "$t/avra3" "$STORE" "$w/scratch" put > "$w/built.log" 2>&1 || { tail -n 5 "$w/built.log" >&2; emptied "$w"; echo "trunk-put $c: what its root is to hold does not build at $TREE" >&2; return 1; }
   # its jobs still write what those builds worked out: a segment left out now is a build the root does not hold
   left_alone "TMPDIR=$w/scratch" || { emptied "$w"; echo "trunk-put $c: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
+  graphs_laid "$t/avra3" "$STORE" "$root" "$w/scratch" || { emptied "$w"; echo "trunk-put $c: not put" >&2; return 1; }
   stepped "what it is to hold built"
   # no other lane writes a store of the asking run's own, so whoever still does is waited for as long as a job is
   [ "$STORE" = "$own" ] || SETTLED_S=$HELD_S
@@ -225,16 +247,18 @@ trunk_put() { # <commit> [<avra3> [<word>]]
   settled "$root" "$w" && leaned "$t/avra3" "$root" "$w" > "$w/leaned" || { emptied "$w"; echo "trunk-put $c: its root could not be linked and compacted" >&2; return 1; }
   mb=$(tail -n 1 "$w/leaned"); echo "of $was MB: $(head -n 1 "$w/leaned")"
   lost=$(packages_lost < "$w/leaned"); [ -z "$lost" ] || { emptied "$w"; echo "trunk-put $c: the compaction let go of what was kept of $lost, since records it reaches lie nowhere: build it again at $TREE, then ask again" >&2; return 1; }
-  stepped "linked and compacted"; held_whole "$t/avra3" "$root" "$w" > "$w/told"; s=$?
+  stepped "linked and compacted"
+  [ "$mb" -le "$POOL_MOST" ] || { emptied "$w"; echo "trunk-put $c: $mb MB is more than the $POOL_MOST MB a runner lays" >&2; return 1; }
+  [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "trunk-put $c: $(free_mb) MB free, too few to pack $mb MB" >&2; return 1; }
+  # before anything is asked of it, since an answer keeps what it learned there
+  ( cd "$w/engine3/$root" && find blobs segments -type f | LC_ALL=C sort ) > "$w/new"; packed "$w" "$root" < "$w/new" || { emptied "$w"; echo "trunk-put $c: not packed" >&2; return 1; }
+  stepped packed
+  held_whole "$t/avra3" "$root" "$w" > "$w/told"; s=$?
   [ $s != 2 ] || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: a build that asks what is packed of $STORE/engine3/$root, $was MB, FAILED, so nothing says whether it holds what it is to" >&2; return 1; }
   [ $s = 0 ] || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: what is packed of $STORE/engine3/$root, $was MB, does not hold what it is to" >&2; return 1; }
   cat "$w/told"
   left_alone "AVRA_MACHINE_STORE_DIR=$w" || { emptied "$w"; echo "trunk-put $c: a job of its root did not end in $HELD_S s, so it cannot be packed whole" >&2; return 1; }
   stepped "asked again"
-  [ "$mb" -le "$POOL_MOST" ] || { emptied "$w"; echo "trunk-put $c: $mb MB is more than the $POOL_MOST MB a runner lays" >&2; return 1; }
-  [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "trunk-put $c: $(free_mb) MB free, too few to pack $mb MB" >&2; return 1; }
-  ( cd "$w/engine3/$root" && find blobs segments -type f | LC_ALL=C sort ) > "$w/new"; packed "$w" "$root" < "$w/new" || { emptied "$w"; echo "trunk-put $c: not packed" >&2; return 1; }
-  stepped packed
   ( verified "$t/avra3" "$w" || { echo "trunk-put $c: a kept build of its root reaches what lies nowhere in it" >&2; exit 1; } ) & check=$!
   pack_sent "$c" "$w" "$root" "$mb" "" "$check" "${3:-}" && if [ -n "${3:-}" ]; then pool_up "$w/told" "$pack.told"; else pack_named "$c" "$w/told"; fi || { emptied "$w"; return 1; }
   stepped "sent and verified"; echo "$steps"

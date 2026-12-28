@@ -1,0 +1,56 @@
+//! HOW MANY MORE RUNNERS A LINE ASKS FOR: what a worker with no runner does until it has one or the line needs none, and how a
+//! progress line says it, so that one that holds few says whether it wants more, and since when those it asked for are owed.
+use @std.time.{duration_text, now_ms}
+use remote.dealing.{LineFile, RemoteLine}
+use remote.hand.{runners_paid}
+use remote.package_tests.{JUDGED_AT_ONCE}
+use remote.seekers.{NOTHING_LEFT}
+
+/// What `seeks` finds for a worker: asked once it no more `waits`, for as long as something is `left`. One told that nothing was left
+/// at that moment waits and asks again; none where the line needs nobody any more, or where it `keeps` to one runner that gives no place.
+export fn seat_sought<S>(
+    keeps: bool,
+    waits: fn() -> bool,
+    left: fn() -> int,
+    seeks: fn() -> Result<S, string>,
+) -> Result<S?, string> {
+    while true {
+        while waits() {}
+        if left() == 0 { return .Ok(null) }
+        match seeks() {
+            .Ok(s) -> { return .Ok(s) },
+            .Err(why) -> {
+                if keeps { return .Ok(null) }
+                if why != NOTHING_LEFT { fail why }
+            },
+        }
+    }
+    .Ok(null)
+}
+
+impl RemoteLine {
+    /// The files nobody has and those somebody has, by which the runners that pay are counted.
+    fn untold() -> List<LineFile> {
+        [f for p in self.waiting() for f in p.left.get()].concat(
+            [r.file for p in self.packages.get() for _at, all in p.running.get() for r in all],
+        )
+    }
+
+    /// How many runners of `most` pay for what is not told of yet, `width` places on each.
+    fn paid(width: int, most: int) -> int { runners_paid([f.ms for f in self.untold()], width, most) }
+
+    /// What a progress line says of the runners the line has, `held` of `most`, and of those asked for.
+    fn held_word(held: int, most: int) -> string { "holding ${held}/${most} runner(s), ${self.sought_word(JUDGED_AT_ONCE)}" }
+
+    /// What is said of the runners asked for at `now`, `width` places on each: how many, since when the first of them is
+    /// owed, how many pay in all, and the file that takes the longest, which bounds that.
+    fn sought_word(width: int, now: int = now_ms()) -> string {
+        let since = self.asked.get().values()
+        let oldest = since.min()
+        let owed = if oldest == null { "none asked for" } else { "${since.length} asked for, the first since ${duration_text(now - oldest!)}" }
+        let most? = self.most else { return owed }
+        let longest? = self.untold().sorted_by_key((f) -> -f.ms).first() else { return owed }
+        let wants = if self.left_ms(width) == 0 { ", none by what each package has left" } else if self.waits_for_made() { ", few until what is worked out ahead is there" } else { "" }
+        "${owed}; ${self.paid(width, most)} pay${wants}, the longest file ${longest.test.file} of ${duration_text(longest.ms)}"
+    }
+}
