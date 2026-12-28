@@ -7,6 +7,7 @@
 use @std.syntax.{FN, SyntaxHead, SyntaxType, made_type}
 use avra.{AvraFn_, AvraImpl_, parse_avra_rule_id_impl_}
 use features.declarations.voices.{
+    FIELD_AND_METHOD,
     IMPL_ALIASED,
     IMPL_ARITY,
     IMPL_BUILTIN_MEMBER,
@@ -71,6 +72,7 @@ impl AvraTypedFile {
         if astray != null { return [AvraFault { at: target.at, voice: astray! }] }
         self
             .builtin_said(i, name)
+            .concat(self.field_said(i, face))
             .concat(self.trait_said(i, face))
             .concat(self.contract_said(i, face))
             .concat(self.defaults_said(i, face))
@@ -85,6 +87,13 @@ impl AvraTypedFile {
                 {"trait": fills.trait_name, "name": n, "seat": p.bound()?.written() ?? ""},
             ),
         } for f in fns_in(i) for n in [f.word()?.written() ?? ""] for m in [face.members.find(it.name == n)] if m != null for c in [self.contract_filled(face, n)?.members?.get(n)] if c != null for twice in [defaulted_twice(m!, c!)] for p in f.param() for d in [p.expr()] if d != null && twice.contains(p.bound()?.written() ?? "")]
+    }
+
+    /// Each method the impl `i`, read as `face`, gives its type by the name of a field of it holding a fn: at the fn that
+    /// writes it.
+    fn field_said(i: AvraImpl_, face: AvraFace) -> List<AvraFault> {
+        let h = self.head(face.declared.name ?? "")
+        [AvraFault { at: f.at, voice: FIELD_AND_METHOD.said({"type": h.name(), "name": n}) } for f in fns_in(i) if f.statically() == null for n in [f.word()?.written() ?? ""] if self.seen.field_called(h, n)]
     }
 
     /// The trait the impl `i`, read as `face`, says it fills, refused where that is a type, or where it is filled with other
@@ -158,8 +167,8 @@ impl AvraTypedFile {
         mut words = {"trait": fills.trait_name, "type": face.declared.name ?? "", "name": m.name}
         let c? = k.members.get(m.name) else { return IMPL_EXTRA.said(words) }
         if m.writes && !c.writes { return IMPL_WRITES.said(words) }
-        let filled = fills with { trait_name: k.head.name(), receiver: placed_type(self, fills.receiver), args: fills.args.map((a) -> placed_type(self, a)) }
-        let promised = contracted(m, filled, {k.head.name(): k}).scheme.ty
+        let filled = fills with { receiver: placed_type(self, fills.receiver), args: fills.args.map((a) -> placed_type(self, a)) }
+        let promised = contracted(m, filled, k).scheme.ty
         let wears = placed_type(self, m.scheme.ty.at_head(SELF_TYPE, fills.receiver))
         if m.on_type == c.on_type && worn(wears, unaliased(promised, self.seen)) { return null }
         words.set("wants", signed_words(m.name, promised))
@@ -182,6 +191,15 @@ export impl AvraPackage {
                 },
             ),
         ) for at, face in self.faces(file) for fills in [face.fills] if fills != null for k in [contract_seen(self.file_layers(file), self.head_in(file, fills!.trait_name))] if k != null for open in [[n for n, m in k!.members if !m.bodied && !face.members.any(it.name == n)]] if !open.is_empty()]
+    }
+}
+
+export impl AvraPackage {
+    /// Each method a trait's default gives a type the file `file` fills it for, by the name of a field of the type holding a fn,
+    /// said at the impl: read of the trait whole, as what an impl leaves open is.
+    fn defaults_hidden(file: AvraSourceFile) -> List<AvraRefusal> {
+        let seen = self.file_layers(file)
+        [refusal_at(ITSELF, at, FIELD_AND_METHOD.said({"type": h.name(), "name": n})) for at, face in self.faces(file) for fills in [face.fills] if fills != null for h in [self.head_in(file, face.declared.name ?? "")] for k in [contract_seen(seen, self.head_in(file, fills!.trait_name))] if k != null for n, m in k!.members if m.bodied && !m.on_type && !face.members.any(it.name == n) && seen.field_called(h, n)]
     }
 }
 

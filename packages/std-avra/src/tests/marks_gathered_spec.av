@@ -3,7 +3,9 @@ use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
+use @std.path.{file_name}
 use @std.test.{same}
+use features.collects.gathered.{AvraPackage as GatheredPackage}
 use homes.{PRELUDE}
 use package.{AvraPackage, AvraSources}
 use tests.package_support.{P}
@@ -13,7 +15,7 @@ const BEGUN: List<string> = ["src/a.av", "src/c.av", "src/d.av"]
 
 /// The text of the file at `path`: a fn named as the file, marked where the file is one of `marked`.
 fn text_at(path: string, marked: List<string>) -> string {
-    "${if marked.contains(path) { "@kept\n" } else { "" }}fn ${path.substring(4, 5)}() -> int { 1 }\n"
+    "${if marked.contains(path) { "@kept\n" } else { "" }}fn ${file_name(path).substring(0, 1)}() -> int { 1 }\n"
 }
 
 /// The package `p` of the files at `paths`, those of `marked` marked, in the engine in force.
@@ -27,7 +29,7 @@ fn listed(paths: List<string>, marked: List<string>) {
 /// What the library and the program at `entry` mark `@kept`, by name, in order.
 fn gathered(entry: string?) -> string {
     let own = P.library_marked("kept").map(it.name).join(" ")
-    "${own} / ${P.linked_fns("kept", entry).map(it.name).join(" ")}"
+    "${own} / ${P.linked_fns("kept", P.linked_closure(entry)).map(it.name).join(" ")}"
 }
 
 /// The files that wear `@kept`, of those the program at `entry` reads, in order.
@@ -67,6 +69,40 @@ spec "what a program gathers of its own package" {
         same(
             "${wearing("src/tests/b_spec.av")} / ${wearing(null)}",
             "src/a.av src/tests/b_spec.av / src/a.av",
+        )
+    }
+}
+
+/// Whether the tests at `one` and `other` gather in one closure, and what each of them gathers, by name: `marked` of the package's
+/// tests marked, and its library's one fn.
+fn gathering_alike(one: string, other: string, marked: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed(
+        ["src/a.av", "src/tests/b_spec.av", "src/tests/c_spec.av", "src/m/tests/d_spec.av"],
+        ["src/a.av"].concat(marked),
+    )
+    let alike = P.linked_closure(one) == P.linked_closure(other)
+    let told = (entry: string) -> P
+        .linked_fns("kept", P.linked_closure(entry))
+        .map(it.name)
+        .join(" ")
+    "${if alike { "one" } else { "two" }}: ${told(one)} / ${told(other)}"
+}
+
+spec "the closure two tests gather in" {
+    then "is one where neither marks a fn, whatever directories they stand in" {
+        same(gathering_alike("src/tests/b_spec.av", "src/m/tests/d_spec.av", []), "one: a / a")
+    }
+    then "is one still where a test beside one of them marks a fn" {
+        same(
+            gathering_alike("src/tests/b_spec.av", "src/m/tests/d_spec.av", ["src/tests/c_spec.av"]),
+            "one: a / a",
+        )
+    }
+    then "is another where one marks a fn, which it alone gathers" {
+        same(
+            gathering_alike("src/tests/b_spec.av", "src/tests/c_spec.av", ["src/tests/c_spec.av"]),
+            "two: a / a c",
         )
     }
 }
