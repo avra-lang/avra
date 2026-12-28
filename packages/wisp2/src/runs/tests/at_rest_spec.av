@@ -1,0 +1,47 @@
+// A side's store left at rest: a job that lays a graph of its tree is waited for, and another tree's is not.
+use @std.process.{Child, Ready, cmd, inherited, tool}
+use @std.test.{case_dir, must, same}
+use @std.time.{ms, secs}
+use runs.at_rest.{graphs_at_rest}
+
+/// What such a stand-in does until it is stopped, and what it does for a while: it counts, and ends.
+const GOES_ON: string = "tail -f /dev/null; :"
+const COUNTS: string = "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"
+
+/// A process told by its words as the job is that lays the graph of a tool beneath `at`, and does `script`.
+fn laying(at: string, script: string) -> Child {
+    must(
+        (cmd(
+            must(tool("sh")),
+            ["-c", script, "avra3", "--graph-aside", "build", "${at}/packages/avra3/tool"],
+        ) with { env: inherited() }).start(Ready.Started, secs(5)),
+    )
+}
+
+/// Whether the tree at `own` is at rest at the first look, and once a job that laid the graph of `at` was stopped.
+fn rested(own: string, at: string) -> string {
+    mut job = laying(at, GOES_ON)
+    let first = must(graphs_at_rest(own, looks: 0))
+    let _ = job.stop()
+    "${first} ${must(graphs_at_rest(own))}"
+}
+
+spec "a side whose graph is laid beside it" {
+    then "is at rest once the job that lays it has ended, and not before" {
+        let at = "${case_dir()}/ends"
+        same(rested(at, at), "false true")
+    }
+    then "is waited for while the job goes on" {
+        let at = "${case_dir()}/counts"
+        let _job = laying(at, COUNTS)
+        same("${must(graphs_at_rest(at))}", "true")
+    }
+    then "is waited for no longer than it is given" {
+        let at = "${case_dir()}/goes-on"
+        mut job = laying(at, GOES_ON)
+        let there = must(graphs_at_rest(at, looks: 2, apart: ms(10)))
+        let _ = job.stop()
+        same("${there}", "false")
+    }
+    then "waits for no other tree's" { same(rested("${case_dir()}/own", "${case_dir()}/other"), "true true") }
+}
