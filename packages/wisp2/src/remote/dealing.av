@@ -112,10 +112,6 @@ export type LineHanding = { puts: fn(Runner) -> LinePut?, lays: fn(Runner, LineP
 /// How long a held runner may stand idle while files wait, in milliseconds.
 const IDLE_MS = 60000
 
-/// How many runners are held while all that is left waits for what is still worked out ahead: as many as end those packages about when
-/// their longest file does. The others are given back, and asked for anew once it lies in the pool.
-const HELD_FOR_MADE = 8
-
 /// The line: its packages, the names of those still to come into it, and why it ended before its files did.
 export type RemoteLine = {
     packages: Cell<List<LinePackage>> = Cell.new([]),
@@ -422,13 +418,9 @@ impl RemoteLine {
             .fold(package, (best, p) -> if longest(p) > longest(best) { p } else { best })
     }
 
-    /// Whether `runner` is one of more than are held for what is still worked out ahead, all that wait being of that.
-    fn is_spare(runner: string) -> bool {
-        self.waits_for_made() && self.seats.get().keys().index_of(runner) >= HELD_FOR_MADE
-    }
-
-    /// Whether every file nobody has is of a package that is worked out ahead, and that is still made.
-    fn waits_for_made() -> bool {
+    /// Whether every file nobody has is of a package that is worked out ahead, and that is still made: no place stands idle for it, so
+    /// they are taken as they are.
+    fn is_all_made() -> bool {
         let ahead? = self.ahead else { return false }
         ahead.is_made() &&
             self.coming.get().is_empty() &&
@@ -446,9 +438,10 @@ impl RemoteLine {
                 .any((p) -> alike.contains(p.name) && p.stands.get().get(runner)?.stands == false)
     }
 
-    /// Whether `package` is not begun on `runner` before what is worked out ahead is there.
+    /// Whether `package` is not begun on `runner` before what is worked out ahead is there: not where nothing else is left to take.
     fn waits_ahead(package: LinePackage, runner: string) -> bool {
         let ahead? = self.ahead else { return false }
+        if self.is_all_made() { return false }
         let of = self.packages.get().filter((p) -> ahead.packages.contains(p.name))
         ahead.holds_back(
             package.name,
@@ -465,7 +458,7 @@ impl RemoteLine {
                 self
                     .waiting(runner)
                     .any(
-                        (p) -> self.waits_ahead(p, runner) && !self.is_spare(runner) ||
+                        (p) -> self.waits_ahead(p, runner) ||
                             self.handed_there(p, runner, now_ms()) != null,
                     )
     }
@@ -486,8 +479,6 @@ impl RemoteLine {
             let late? = self.late(null) else { return false }
             return self.asked.get().is_empty() && !self.seats.get().keys().any(it != late.has.on)
         }
-        if self.waits_for_made() &&
-            self.seats.get().length + self.asked.get().length >= HELD_FOR_MADE { return false }
         self.paid(width, most) > self.seats.get().length + self.asked.get().length
     }
 

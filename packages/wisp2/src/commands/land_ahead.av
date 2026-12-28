@@ -3,11 +3,13 @@
 //! that worked out where every runner of the row lays it. One begun while another runs has that done, or nearly, as its turn comes.
 //!
 //! A row that finds the place free begins at once: what is worked out ahead comes to its runners while it runs, so one of them works it out
-//! and no more than a few beside it. A landing's own row, which was proven before, takes no place and works out nothing ahead.
+//! and no more than a few beside it. One that is to wait for no other takes no place, and has it made all the same.
+//!
+//! OF THE ROWS OF ONE TREE ONE HAS IT MADE: another that runs beside it begins from what that one lays, and makes it where that one does not.
 use @std.io.{text_at}
 use @std.meta.{source}
 use @std.path.{dir_of, joined_path}
-use @std.time.{duration_text, now_ms, secs, sleep}
+use @std.time.{Duration, duration_text, now_ms, secs, sleep}
 use commands.children.{bounded}
 use commands.land_put.{COMPILERS_SHARED}
 use commands.steps.{git_told, run_of}
@@ -18,7 +20,7 @@ use remote.github.{RemoteName}
 use remote.pool.{POOL}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.landing_suites.{first_key, first_stands, landing_own}
-use remote.locks.{alone_at, lock_let_go, lock_taken}
+use remote.locks.{LockAsked, alone_at, lock_let_go, lock_taken}
 use remote.own_compiler.{stop_note_cleared}
 use remote.runner.{Runner}
 use remote.timings.{timing_path}
@@ -52,7 +54,11 @@ export type RowPlace = {
     key: string,
     // the tree of that commit, by git's name for it
     tree: string = "",
+    // whether it takes the machine's place for a row, and waits for the one that has it
+    waits: bool = true,
     behind: bool = false,
+    // what tells it from every other row of its tree
+    by: string = "",
     put: Cell<LinePut?> = Cell.new(null),
     // the runners that this row has, none of which two of its runs take
     taken: Cell<List<RemoteName>> = Cell.new([]),
@@ -60,6 +66,8 @@ export type RowPlace = {
     coming: Cell<bool> = Cell.new(false),
     // the run that makes it, while it goes on
     making: Cell<RemoteAsked?> = Cell.new(null),
+    // whether the row is at its end
+    over: Cell<bool> = Cell.new(false),
 }
 
 /// `name` where this machine keeps what its rows tell each other.
@@ -70,25 +78,35 @@ const PLACE = "row.lock"
 /// Where what became of the last row that held the place is said.
 const LAST = "row.last"
 
-/// The row of `tip` that owes the suites `owed`: at the place where that is free, else behind the one that holds it.
-export fn row_asked(tip: string, owed: List<string>) -> Result<RowPlace, string> {
-    if !owed.contains(COMPILER) { return .Ok(RowPlace { tip: tip, key: "" }) }
+/// Whether another row holds the machine's place, which is this one's where none does.
+fn place_held() -> Result<bool, string> {
+    match lock_taken(row_path(PLACE), ROW_MOST_S) {
+        .Taken -> .Ok(false),
+        .Held -> .Ok(true),
+        .Unable(why) -> .Err(why),
+    }
+}
+
+/// The row of `tip` that owes the suites `owed`: at the place where that is free, else behind the one that holds it; at none where it
+/// `waits` for no other.
+export fn row_asked(tip: string, owed: List<string>, waits: bool) -> Result<RowPlace, string> {
+    if !owed.contains(COMPILER) {
+        println("    nothing is worked out ahead: this row owes no suite of ${COMPILER}")
+        return .Ok(RowPlace { tip: tip, key: "" })
+    }
     let key = first_key(tip)?
     let place = RowPlace {
         tip: tip,
         key: key,
         tree: git_told(["rev-parse", "${tip}^{tree}"])?,
-        behind: match lock_taken(row_path(PLACE), ROW_MOST_S) {
-            .Taken -> false,
-            .Held -> true,
-            .Unable(why) -> { fail why },
-        },
+        waits: waits,
+        behind: if waits { place_held()? } else { false },
+        by: "${now_ms()}",
     }
     place.begins_from(ahead_noted(place.note(), place.tree))
+    if place.put.get() != null { place.marked() }
     if place.coming.get() && text_at(place.note()) != null {
-        println(
-            "    what was worked out ahead with this compiler is of another tree or too old, so it is worked out anew",
-        )
+        println("    what was worked out ahead for this tree is too old, so it is worked out anew")
     }
     .Ok(place)
 }
@@ -101,13 +119,70 @@ impl RowPlace {
     }
 
     /// Where what was worked out ahead for this tree is noted, for a row of it begun again.
-    fn note() -> string { row_path("ahead-${self.key}") }
+    fn note() -> string { row_path("ahead-${self.key}-${self.tree}") }
 
-    /// Where nothing lies ready: the first compiler made on a runner of its own, itself and `BUILT_AHEAD` built by it, and what that
-    /// worked out put into the pool.
+    /// What lies in the pool for the rows of its tree said to be let go of by this one, the last to begin from it.
+    fn marked() { let _ = kept_or_told("${self.note()}.last", self.by) }
+
+    /// Whether this row is to make it, by `asks` for the lock of whoever does: not where another row of its tree makes it, whose `noted`
+    /// work it takes once that lies there.
+    fn is_to_make(asks: fn() -> LockAsked, noted: fn() -> LinePut?, looked: Duration = secs(3)) -> bool {
+        let began = now_ms()
+        mut told = false
+        while !self.over.get() && now_ms() - began < MADE_MOST_S * 1000 {
+            let asked = asks()
+            // whoever makes it notes it before the lock is free
+            let put = noted()
+            if put != null {
+                self.put.set(put)
+                println(
+                    "    WORKED OUT AHEAD BY ANOTHER ROW of this tree: ${put!.mb} MB, had after ${duration_text(now_ms() - began)}",
+                )
+                return false
+            }
+            match asked {
+                .Taken -> { return true }
+                .Held -> {}
+                .Unable(why) -> {
+                    let _ = unmade(why)
+                    return false
+                }
+            }
+            if !told {
+                println(
+                    "    another row of this tree works it out: this one begins from what that one lays",
+                )
+            }
+            told = true
+            sleep(looked)
+        }
+        let _ = unmade(
+            if self.over.get() { ENDED_FIRST } else { "another row of this tree had not done it after ${duration_text(MADE_MOST_S * 1000)}" },
+        )
+        false
+    }
+
+    /// Where nothing lies ready: what the rows of its tree begin from made by one of them, which has the lock of that tree meanwhile.
     fn made_ahead() -> int {
         if !self.coming.get() { return 0 }
         defer self.coming.set(false)
+        let lock = row_path("making-${self.key}-${self.tree}")
+        let made = self.made_under(lock)
+        // one that was cancelled keeps it, and it is taken from it once its process is gone
+        lock_let_go(lock)
+        made
+    }
+
+    /// The first compiler made on a runner of its own, itself and `BUILT_AHEAD` built by it, and what that worked out put into the pool,
+    /// where this row has the `lock` to.
+    fn made_under(lock: string) -> int {
+        if !self.is_to_make(
+            () -> lock_taken(lock, ROW_MOST_S),
+            () -> ahead_noted(self.note(), self.tree),
+        ) {
+            if self.put.get() != null { self.marked() }
+            return 0
+        }
         let began = now_ms()
         let stood: Cell<int> = Cell.new(0)
         let store = RemoteStore.Line(self.key)
@@ -124,12 +199,13 @@ impl RowPlace {
         let _ = limit.await catch _c -> false
         self.making.set(null)
         if late.get() { return unmade("it was not done after ${duration_text(MADE_MOST_S * 1000)}") }
-        if asked.stopped.get() { return 0 }
+        if asked.stopped.get() { return unmade(ENDED_FIRST) }
         let on? = asked.at.get() else { return unmade("no runner was had for it") }
         if status != 0 { return unmade("it ended by ${status} on ${on.of} ${asked.error.get()}") }
         let built = now_ms()
         let runner = Runner.named(on) catch why -> { return unmade(why) }
         let put? = runner.answers_put(self.key, store, Cell.new(false)) else { return unmade("${on.of} did not put it") }
+        self.marked()
         ahead_kept(self.note(), self.tree, put)
         self.put.set(put)
         println(
@@ -181,7 +257,7 @@ impl RowPlace {
         let put = self.put.get()
         if put == null && !self.coming.get() { return .Ok(null) }
         println(
-            if put != null { "    every runner begins from ${put!.mb} MB worked out ahead with the avra3 of ${self.key}" } else { "    what the avra3 of ${self.key} works out ahead is still made, for ${duration_text(MADE_MOST_S * 1000)} at the most: until it comes few runners take files of ${WAIT_AHEAD.join(" and ")}, and the others wait for it" },
+            if put != null { "    every runner begins from ${put!.mb} MB worked out ahead with the avra3 of ${self.key}" } else { "    what the avra3 of ${self.key} works out ahead is still made: until it comes few runners take files of ${WAIT_AHEAD.join(" and ")}, and the others those of every other package, as long as there are any" },
         )
         .Ok(
             LineAhead {
@@ -198,15 +274,24 @@ impl RowPlace {
     /// since a row of the same tree may be begun again.
     fn ended(holds: bool) {
         if self.key.is_empty() { return }
+        self.over.set(true)
         self.making.get()?.stop()
-        let _ = kept_or_told(row_path(LAST), last_told(self.tip, holds))
-        lock_let_go(row_path(PLACE))
+        if self.waits {
+            let _ = kept_or_told(row_path(LAST), last_told(self.tip, holds))
+            lock_let_go(row_path(PLACE))
+        }
         if holds { self.let_go() }
     }
 
     /// What was made for it let go of in the pool, by a runner that was given it.
     fn let_go() {
         let put? = self.put.get() else { return }
+        if (text_at("${self.note()}.last") ?? "").trim() != self.by {
+            println(
+                "    what was worked out ahead stays in the pool: another row of this tree begins from it",
+            )
+            return
+        }
         let _ = stop_note_cleared(self.note())
         let gone = POOL
             .take(ASKED_TO_LET_GO)
@@ -229,6 +314,9 @@ const ASKED_TO_LET_GO = 6
 export fn last_told(tip: string, holds: bool) -> string { "${tip} ${if holds { "holds" } else { REFUSED }}\n" }
 
 const REFUSED = "refused"
+
+/// Why nothing was worked out ahead of a row that was sooner done.
+const ENDED_FIRST = "the row ended first"
 
 /// The commit of the row that `last` tells of, where that was refused and `tip` stands on it, by `under`.
 export fn refused_before(last: string, tip: string, under: fn(string, string) -> bool = stands_on) -> string? {
