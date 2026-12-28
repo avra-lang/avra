@@ -559,15 +559,14 @@ headed() { pool_names | cut -d' ' -f2 | grep -qx "trunk-$1.landed" || pool_up <(
 # A TREE'S OWN COMPILER, put by the runner that has it and laid by every other. It goes up under a name of its own, and only once
 # it stands there whole is it named: `own-<key>.whole`, by the key of what it is built from and how, says `<name> <sha256> <which>
 # <by>`: the octets under that name, which compiler of the tree it is (first, second, or settled:<LLVM>:<commit>, a proof's), and the one that built it. So one
-# whose put was cut short is never found. As many as OWN_KEPT stay, the newest, and an unnamed one an hour.
+# whose put was cut short is never found. As many as OWN_KEPT stay, the newest, and an unnamed one an hour (pool_swept).
 OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-10}
 # What the pool says of <key>'s compiler; nothing where it has none.
 own_told() { pool_down "own-$1.whole" | awk 'NF == 4'; }
 # The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s, the <which> of its tree: its sha256 after
-# `stands`, or after `other` where the pool holds another file of that key; then, of a settled one alone, since many wait for the
-# others, lines of their own: what answers it let go of, or that nothing old could be.
+# `stands`, or after `other` where the pool holds another file of that key. A landing waits for it, so nothing old is looked for here.
 own_up() { # <key> <which> [<kept>]
-  local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there untold=
+  local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there
   [ -x "$d/avra3" ] || { echo "own-up $key: it does not stand here as $d" >&2; return 1; }
   pool_there || { echo "own-up $key: this runner's boot holds no pool" >&2; return 1; }
   sum=$(sha256sum "$d/avra3" | cut -d' ' -f1)
@@ -576,11 +575,10 @@ own_up() { # <key> <which> [<kept>]
   if [ -z "$(own_told "$key")" ]; then
     n=own-$key.$(date +%s)-$$; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
     ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n" && echo "$n $sum $which ${by:-unknown}" > "$w" && { pool_up "$w" "own-$key.whole" || pool_off "$n"; }
-    [ "${which%%:*}" != settled ] || if pool_told "$w" sized; then own_stale "$w" | while read -r n; do pool_off "$n"; done; untold=$(answers_let_go "$w"); else untold=$UNTOLD; fi
     find "$w" -delete
   fi
   read -r _ there _ <<< "$(own_told "$key")"; [ -n "$there" ] || { echo "own-up $key: it did not go up" >&2; return 1; }
-  if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi; [ -z "$untold" ] || echo "$untold"
+  if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi
 }
 # Of the pool's names in <file>, the newest first, those of a tree's own compiler that go: first what names one of more than OWN_KEPT,
 # then what is named by none, once it is no put that goes on. Answers handed on are none of them (answers_let_go).
@@ -601,10 +599,10 @@ answers_let_go() { # <file>
     if pool_off "$n"; then echo "let go of $n, $octets octets"; else echo "$n, $octets octets, is past its time and was not let go of here"; fi
   done
 }
-# That by a list read for it, where no put has read one.
+# That, and the compilers that go, by one list of the pool.
 pool_swept() {
-  local w; pool_there || return 0; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/swept.XXXXXX")
-  if pool_told "$w" sized; then answers_let_go "$w"; else echo "$UNTOLD"; fi; find "$w" -delete
+  local w old; pool_there || return 0; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/swept.XXXXXX")
+  if pool_told "$w" sized; then own_stale "$w" > "$w.own"; mapfile -t old < "$w.own"; pool_off "${old[@]}"; answers_let_go "$w"; else echo "$UNTOLD"; fi; find "$w" "$w.own" -delete 2>/dev/null
 }
 # What the pool holds of the compiler it calls <name>, as <file>; it fails unless its octets are <sha256>'s.
 own_got() { # <name> <sha256> <file>
@@ -652,7 +650,8 @@ linked_from_any() { # <dir> <root> <names> <commit>
 SELF=${SELF:-$BASH_SOURCE}
 # A LANDING'S RELEASE, MADE AND TRIED ONCE IT STANDS ON THE TRUNK: a part of there.sh in a file of its own, which packs.sh reads.
 #   release-tried <key>   the release of the tree the asking run stands in, by that tree's install/make.sh, tried on bare systems by its
-#                         install/bare.sh and put in the pool as <key>'s: 0 where every system was tried whole and nothing went wrong
+#                         install/bare.sh and put in the pool as <key>'s: 0 where every system was tried whole and nothing went wrong.
+#                         Where the pool holds <key>'s, what came of that is said again, and none is made
 # IT IS GIVEN OUT TO NOBODY. The pool keeps it encrypted, and it is signed by a key of the pool's own, which no installer a user has
 # knows. That key is made with the LLVM it signs too and kept beside it, so an LLVM is made once for as long as its script stands.
 # A name in the pool says that it is an `after-` or the `base-` it is made over, and a key: the pool's names are for all to read.
@@ -673,11 +672,18 @@ release_up() { # <name> <begin> <kept> <dir> <what...>
   part_up "$dir" "$name" 0 || { echo "WRONG $name did not go up"; return 1; }
   pool_off $(pool_names | cut -d' ' -f2 | grep "^$begin" | tail -n +$((kept + 1)))
 }
+# What came of <key>'s, as whoever tried it said last, with each check that went wrong; it fails where the pool holds no word of it.
+release_known() { # <key> <dir>
+  pool_names | cut -d' ' -f2 | grep -qxF "after-$1.0" && mkdir "$2/known" && release_down "after-$1" "$2/known" && [ -s "$2/known/out/verdict" ] || return 1
+  echo "release-tried $1: tried before, and this is what came of it"; grep '^WRONG' "$2/known/out/tried"; cat "$2/known/out/verdict"
+}
 # What stands in <dir> gone, and the containers that still read it: a run that is stopped tells none of its own.
 release_over() { # <dir>
   local c; for c in $($DOCKER ps -q 2>/dev/null); do ! $DOCKER inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$c" 2>/dev/null | grep -qF "$1/" || $DOCKER kill "$c" > /dev/null 2>&1; done
   emptied "$1"
 }
+# The last word on <key>'s, in <dir>, whose trying ended by <status>.
+release_word() { echo "$([ "$1" = 0 ] && echo green || echo RED): $(tail -n 1 "$2/out/tried"); $(sed -n 's/^size //p' "$2"/out/newest/*.list) octets of $3, signed by the pool's own key and given out to nobody, in $(($(date +%s) - t0)) s"; } # <status> <dir> <key>
 release_tried() { # <key>
   local key=$1 w had made base s t0 install=packages/avra3/install
   pool_there || { echo "release-tried $key: this runner's boot holds no pool" >&2; return 1; }
@@ -685,6 +691,7 @@ release_tried() { # <key>
   if [ -z "${DOCKER:-}" ]; then DOCKER=docker; ! lays_tree || DOCKER="sudo -n docker"; fi; export DOCKER
   # a container sees a folder of the disk's own, and never the tree as this run is laid over it
   t0=$(date +%s); mkdir -p "$NAMED"; w=$(mktemp -d "$NAMED/release.XXXXXX"); trap "release_over '$w'" EXIT
+  if release_known "$key" "$w"; then grep -q '^green: ' "$w/known/out/verdict"; return; fi
   mkdir "$w/tree" "$w/out"; cp -R $(sed -n "s/^TREE='\(.*\)'\$/\1/p" $install/make.sh) "$w/tree/" || return 1
   had=$(release_newest base-); [ -z "$had" ] || release_down "$had" "$w" || echo "release-tried $key: the LLVM the pool keeps did not come whole, so one is made"
   openssl pkey -in "$w/key.pem" -noout 2>/dev/null || openssl genpkey -algorithm ed25519 -out "$w/key.pem"
@@ -695,8 +702,9 @@ release_tried() { # <key>
   if [ -n "$made" ] && [ "$base" != "$had" ]; then release_up "$base" base- 1 "$w" key.pem "out/llvm/${made%.sig}" "out/llvm/$made"; fi
   [ $s = 0 ] || { echo "RED: no release was made of $key"; return 1; }
   sh "$w/tree/$install/bare.sh" "$w/out" 2>&1 | tee "$w/out/tried"; s=${PIPESTATUS[0]}
+  release_word "$s" "$w" "$key" > "$w/out/verdict"
   release_up "after-$key" after- "$RELEASES_KEPT" "$w" $(cd "$w" && ls -d out/* | grep -vx out/llvm) || s=1
-  echo "$([ "$s" = 0 ] && echo green || echo RED): $(tail -n 1 "$w/out/tried"); $(sed -n 's/^size //p' "$w"/out/newest/*.list) octets of $key, signed by the pool's own key and given out to nobody, in $(($(date +%s) - t0)) s"
+  release_word "$s" "$w" "$key"
   return "$s"
 }
 
