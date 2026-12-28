@@ -3,6 +3,7 @@
 //! program's is told by what it reaches (`AvraProgramReach`), and in one place (`said_beside`): whether a program stands and what
 //! it is refused for are one answer. What a package or a file breaks is a question of its own, the same for every program
 //! that reads it; a program only chooses among them.
+use @std.engine.marks.{question}
 use features.annotations.unmade.{AvraPackage as UnmadePackage}
 use tool_site.{AvraPackage as ToolSitePackage}
 use features.consts.unsettled.{AvraPackage as UnsettledPackage}
@@ -11,22 +12,35 @@ use features.manifest.package.{AvraPackage as ManifestPackage}
 use features.declarations.voices.{STATEMENT_APART}
 use features.manifest.shape.{MANIFEST}
 use host.{AvraHost}
-use items.{AvraCause, AvraLabel, AvraPackageFile, AvraSourceFile, AvraVoice}
+use items.{AvraCause, AvraLabel, AvraPackageFile, AvraSaid, AvraSourceFile, AvraVoice}
 use imports.{in_tests}
 use lowers.{packages_in}
 use names_apart.{AvraPackage as NamedPackage}
-use package.{AvraDefiner, AvraPackage, AvraPart, AvraPlacedSaid, said_item}
+use package.{
+    AvraDefiner,
+    AvraPackage,
+    AvraPart,
+    AvraPlacedSaid,
+    moved_said,
+    said_item,
+    stands_alone,
+}
 use package_laws.{AvraPackage as LawsPackage}
 
-/// What of `said` is told, each in the voice `voice` answers: what lowering met that no law said, and a fault of the compiler's
-/// own, only where nothing refused the program, and what follows from another refusal only where nothing else is.
-export fn causes_first<T>(said: List<T>, voice: fn(T) -> AvraVoice) -> List<T> {
-    one_a_fault(weighed(said, voice), voice)
-}
+/// What of `said` is told, each in the voice `voice` answers and the file `file` does: what lowering met that no law said, and a
+/// fault of the compiler's own, only where nothing refused the program, and what follows from another refusal only where nothing
+/// else is — as what is said in a file a generator made does from what is said in the one it was made of.
+export fn causes_first<T>(said: List<T>, voice: fn(T) -> AvraVoice, file: fn(T) -> AvraPackageFile) -> List<
+    T,
+> { one_a_fault(weighed(said, voice, file), voice) }
 
 /// Those of `said` a reader is told first.
-fn weighed<T>(said: List<T>, voice: fn(T) -> AvraVoice) -> List<T> {
-    let causes = said.filter((s) -> !(voice(s).cause is .Follows))
+fn weighed<T>(said: List<T>, voice: fn(T) -> AvraVoice, file: fn(T) -> AvraPackageFile) -> List<T> {
+    let own = said.filter((s) -> !(voice(s).cause is .Follows))
+    let broken = own.map(file).distinct()
+    let causes = own.filter(
+        (s) -> file(s).file.made_by() == null || !broken.contains(written_file(file(s))),
+    )
     let laws = causes.filter((s) -> !waits(voice(s).cause))
     if !laws.is_empty() { return laws }
     if causes.is_empty() { said } else { causes }
@@ -43,6 +57,9 @@ fn one_a_fault<T>(said: List<T>, voice: fn(T) -> AvraVoice) -> List<T> {
     let faults = said.map((s) -> fault(voice(s)))
     [s for i, s in said if faults[i] == null || faults.index_of(faults[i]) == i]
 }
+
+/// The written file `f` is, or is made of.
+fn written_file(f: AvraPackageFile) -> AvraPackageFile { f with { file: f.file.origin() } }
 
 /// Whether `c` waits on the laws the program breaks: a law no law of typing said, or a fault of the compiler's, which a
 /// program that is refused may have led it to.
@@ -146,6 +163,31 @@ impl AvraPackage {
             )
     }
 
+    /// What the program whose entry is the written file `entry` is refused for in its own source, read or not: each
+    /// definition of it standing alone, held to the gate lowering holds a definition to before it lowers it: a name it
+    /// reads that nothing defines, a context none declares, each mistake typing finds.
+    fn own_refused(entry: AvraSourceFile) -> List<AvraPlacedSaid> {
+        [self.placed_said(f, s) for f in self.own_sources(entry) for s in self.alone_said(f)]
+    }
+
+    /// What is said of each definition of the file `file` standing alone before it lowers, where it stands in the file: nothing
+    /// of a file a check has nothing to say of, and no definition of it is asked again.
+    @question
+    fn alone_said(file: AvraSourceFile) -> List<AvraSaid> {
+        if self.passes_whole(file) { return [] }
+        [moved_said(s, d) for i, d in self.item_definitions(file) if stands_alone(i.declared.kind) for s in self.definition_said(file, d.texts)]
+            .distinct()
+    }
+
+    /// Whether every definition of the file `file` passes the gate, by what a check asks of the file: what of it does not read, what
+    /// its names break, and what typing says of it, a context nothing declares among that.
+    fn passes_whole(file: AvraSourceFile) -> bool {
+        if !self.unread(file).is_empty() { return false }
+        if self.owner(file) != null { return true }
+        let typed = self.typing_said(file)
+        typed.refused.is_empty() && typed.astray.is_empty() && self.names_refused(file).is_empty()
+    }
+
     /// Whether `f` is a test of this package.
     fn tests_own(f: AvraPackageFile) -> bool { f.package == self.name && in_tests(f.file.path()) }
 
@@ -168,6 +210,16 @@ impl AvraPackage {
             .flat_map((i) -> AvraPackage { name: i }.linked_packages(null))
             .distinct()
         [s for p in read if p != self.name for s in AvraPackage { name: p }.unread_placed()]
+    }
+
+    /// What of `said`, all this package is refused, is told: with what no file reads beneath it, where all of it follows from that.
+    fn causes_of(said: List<AvraPlacedSaid>) -> List<AvraPlacedSaid> {
+        let follows = !said.is_empty() && said.all(it.voice.cause is .Follows)
+        causes_first(
+            if follows { said.concat(self.unread_beneath()) } else { said },
+            (s) -> s.voice,
+            (s) -> s.file,
+        )
     }
 
     /// Each law a definition of another package the program asks breaks by what its calls reach: those it asks alone, so the rest

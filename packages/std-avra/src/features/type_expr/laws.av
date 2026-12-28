@@ -4,6 +4,7 @@
 //!
 //! COST: each written name one read of its layer's entry; where names stand over one another in a loop, one probe of where
 //! each is declared.
+use @std.engine.marks.{whole}
 use @std.syntax.{ERROR_KIND, SyntaxHead, void_type}
 use @std.text.{text_before}
 use avra.{
@@ -19,18 +20,30 @@ use avra.{
     parse_avra_rule_id_cmember,
     parse_avra_rule_id_field,
     parse_avra_rule_id_payload,
+    parse_avra_rule_id_primary,
     parse_avra_rule_id_record,
+    parse_avra_rule_id_step,
     parse_avra_rule_id_tparam,
     parse_avra_rule_id_ty_atom,
     parse_avra_rule_id_type_,
 }
-use features.type_expr.voices.{TYPE_MISCOUNTED, TYPE_OVER_ITSELF, TYPE_VOID_HELD}
+use called.{AvraTypedFile as CalledTyped}
+use features.type_expr.voices.{
+    TYPE_CALLED,
+    TYPE_MISCOUNTED,
+    TYPE_NO_VALUE,
+    TYPE_OVER_ITSELF,
+    TYPE_VOID_HELD,
+}
 use items.{AvraVoice, statements}
-use laws.{AvraFault, law}
+use laws.{AvraFault, AvraTelling, in_mark, law, read_alone}
 use layouts.{LIST}
+use lowers.{enclosing}
+use members_known.{AvraLayers as KnownLayers}
 use names.{language_params}
 use package.{AvraPackage, WHOLE_PACKAGE}
-use types.{AvraTypedFile}
+use seats_filled.{asks_declared}
+use types.{AvraTypedFile, REF_HEAD, owned_head}
 use type_names.{declares_type, type_written, untraited}
 
 /// The type name at `e` of `t`, given other arguments than its type declares, or a `void` to hold.
@@ -71,7 +84,71 @@ fn named_astray(t: AvraTypedFile, e: int) -> List<AvraFault> { t.named_refused(A
 @law(parse_avra_rule_id_tparam)
 fn bound_astray(t: AvraTypedFile, e: int) -> List<AvraFault> { t.bound_refused(AvraTparam { tree: t.meant.tree, at: e }) }
 
+/// The name at `e` of `t`, a type's, standing where a value does: called by nothing, and read for no member. A fn handed bare is a value, beside a type of its name too, and a name a seat takes as a declaration's is no value asked for.
+@law(parse_avra_rule_id_primary)
+fn type_valued(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    // few names are a type's, so the places around one are read last
+    let head? = t.type_alone(e) else { return [] }
+    if !read_alone(tree, e) || in_mark(tree, e) || t.hands_name(e) { return [] }
+    refused(
+        e,
+        TYPE_NO_VALUE.said({"name": tree.text_of(e), "how": t.value_of(head, tree.text_of(e))}),
+    )
+}
+
+/// The call at `e` of `t` of a type's name, which makes a value where the type stands over another and nowhere else.
+@law(parse_avra_rule_id_step)
+fn type_called(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let callee? = t.callee_of(e) else { return [] }
+    let head? = t.type_alone(callee) else { return [] }
+    if t.seen.stands_over(head) != null { return [] }
+    let name = t.callee_name(callee) ?? ""
+    [
+        AvraFault {
+            at: e,
+            voice: TYPE_CALLED.said({"name": name, "how": t.value_of(head, name)}),
+            told: AvraTelling.Instead,
+        },
+    ]
+}
+
 impl AvraTypedFile {
+    /// The type whose own name the node `e` reads, where that name is a type's and no fn's or component's too.
+    fn type_alone(e: int) -> SyntaxHead? {
+        let head? = self.type_named_at(e) else { return null }
+        let other = self.seen.any(head, (x) -> x.signature != null || x.unwritten)
+        let typed = owned_head(head) || self.seen.any(head, (x) -> declares_type(x) || x.parameter)
+        if typed && !other { head } else { null }
+    }
+
+    /// Whether the value at `e` is handed as the name of a declaration, never for what it holds: where a `Ref` is wanted, or to a
+    /// fn that asks after one.
+    fn hands_name(e: int) -> bool {
+        let tree = self.meant.tree
+        let around = [e].concat(enclosing(tree, e))
+        if around.any(
+            (n) -> self.typed.seat_at(n)?.head() == REF_HEAD && tree.span_of(n) == tree.span_of(e),
+        ) { return true }
+        let call? = around.find((n) -> tree.rule_of(n) == parse_avra_rule_id_step) else { return false }
+        let c? = self.called_at(call) else { return false }
+        c.receiver == null && asks_declared(self.head(c.name))
+    }
+
+    /// How a value of the type `h`, written `name`, is made.
+    @whole("a refusal shows how a value is made by the first variant the type has")
+    fn value_of(h: SyntaxHead, name: string) -> string {
+        let variant = self.seen.variant_names(h).first()
+        when {
+            self.seen.any(h, it.parameter) -> "read a value of it, a seat written `x: ${name}`"
+            self.seen.lays_record(h) -> "make one: `${name} { … }`"
+            self.seen.members_of(h, MAKER).any(it.on_type) -> "make one: `${name}.${MAKER}(…)`"
+            variant != null -> "name a variant of it: `${name}.${variant!}`"
+            self.seen.stands_over(h) != null -> "say that a value is one: `${name}(…)`"
+            _ -> "write a value of `${name}` as its own literal, or take what a fn answers"
+        }
+    }
+
     /// What the name the atom `a` writes is refused for: arguments other than its type declares, or a `void` its type
     /// would hold.
     fn atom_refused(a: AvraTy_atom) -> List<AvraFault> {
@@ -191,6 +268,9 @@ impl AvraWrittenAt {
     /// Whether it stands before `other`: by file, then by place in it.
     fn before(other: AvraWrittenAt) -> bool { text_before(self.file, other.file) || self.file == other.file && self.at < other.at }
 }
+
+/// The static a type that has one makes a value by.
+const MAKER: string = "new"
 
 /// The language's own types that hold values of their arguments.
 const HOLDERS: List<SyntaxHead> = [

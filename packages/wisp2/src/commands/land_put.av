@@ -193,13 +193,13 @@ impl LandKept {
 /// How many of the trunk's last landings the pool is asked about for one compiler.
 const LANDINGS_ASKED = 8
 
-/// `line` run on `on`, which keeps what it is of, over the tree this is run in, once that is free within `waits_ms`: why it did not end well, empty where
-/// it did. A runner that is gone took it along, and is not waited for.
-fn run_there(on: RemoteName, line: string, room: RemoteRoom, waits_ms: int = 0) -> string {
+/// `line` run on `on`, which keeps what it is of, over the tree this is run in, once that is free within `waits_ms`, or only where it is free now where none
+/// are said: why it did not end well, empty where it did. A runner that is gone took it along, and is not waited for.
+fn run_there(on: RemoteName, line: string, room: RemoteRoom, waits_ms: int?) -> string {
     let standing = RemoteStanding.now() catch why -> { return why }
     if on.of.is_empty() { return "nobody here wrote down which runner keeps it" }
     if !standing.has(on) { return "${on.of}, which kept it, is gone" }
-    line_run(on, line, room, waits_ms: waits_ms)
+    line_run(on, line, room, waits_ms: waits_ms ?? 0, at_once: waits_ms == null)
 }
 
 /// `line` run on `on` once that is free within `waits_ms`, or on any runner but those of `avoid`, one free `at_once` or none: why it did not end well,
@@ -590,12 +590,7 @@ fn ahead_put(
         .Held -> { return null },
         .Unable(why) -> { return why },
     }
-    let why = put_alone(
-        main,
-        put_tries(kept, held, key, tip, PROOF_ENDS_MS, turn, laid),
-        over,
-        turn,
-    )
+    let why = put_alone(main, put_tries(kept, held, key, tip, turn, laid), over, turn)
     if why.is_empty() {
         kept.proves(tip)
         proof_let_go(kept)
@@ -649,14 +644,13 @@ export fn put_tried(tries: List<fn() -> string>, left: fn() -> string) -> string
 
 /// The ways what `kept` says was proven, as `held` and of the compiler `key`, comes to stand in the pool as `tip`'s, the soonest first: told so
 /// where the pool holds it as another commit's or its proof sent it ahead, by what one half of the proof added to the trunk's packs, or whole by the other's runner, each where
-/// that is free within `waits_ms`, or by any other, which a row's put takes only where one is free now: whoever waits holds up every other put.
+/// that is free as `named_waits` says, or by any other, which a row's put takes only where one is free now: whoever waits holds up every other put.
 /// Only the last is where a table is `laid` on the runner that proved it.
 fn put_tries(
     kept: LandKept,
     held: LandStore,
     key: string,
     tip: WispCommit,
-    waits_ms: int,
     turn: PutTurn,
     laid: bool = false,
 ) -> List<fn() -> string> {
@@ -667,12 +661,17 @@ fn put_tries(
             RemoteName(held.added),
             more_line(held.tip.of, tip.of),
             .Left(MORE_DISK_MB),
-            SEED_ENDS_MS,
+            named_waits(turn, SEED_ENDS_MS),
         )
     }
     let whole = () -> {
         kept.puts_begun(held)
-        run_there(held.on, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms)
+        run_there(
+            held.on,
+            put_line(held.tip.of, tip.of),
+            .Left(PUT_DISK_MB),
+            named_waits(turn, PROOF_ENDS_MS),
+        )
     }
     let anew = () -> if held.sum.is_empty() {
         "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
@@ -695,6 +694,10 @@ fn put_tries(
         _ -> there
     }
 }
+
+/// How long a put of `turn` waits for a runner of its proof, in milliseconds; nothing where that is asked only if it is free now. A row's proof may
+/// still be `ending` there. A landing's ended long ago, so whoever has that runner is another lane, for as long as it likes, and any other puts it sooner.
+export fn named_waits(turn: PutTurn, ending: int) -> int? { match turn { .First -> null, .Behind -> ending } }
 
 /// The lock of whoever writes the pool's packs from this machine: one put may let go of packs the next is about to stand on.
 const PACKS_LOCK: string = "build/remote/packs.lock"
@@ -775,9 +778,6 @@ fn put_alone(
     why
 }
 
-/// How long a landing's put waits for the runner whose whole store it puts, in milliseconds: any other builds all of that anew, which takes longer.
-const LANDING_WAITS_MS = 300000
-
 /// How long the next place on the runners of a proof is kept for the put of its landing, in seconds.
 const PUT_KEPT_S = 600
 
@@ -800,7 +800,7 @@ export fn put_here() -> Result<string, string> {
     let held? = kept.stored() else { fail "nothing is kept that was proven of ${tip.short()}" }
     let key = settled_key(tip.of)?
     put_promised(kept, held, PUT_KEPT_S)
-    let tries = put_tries(kept, held, key, tip, LANDING_WAITS_MS, .First)
+    let tries = put_tries(kept, held, key, tip, .First)
     let why = put_alone(
         main,
         [

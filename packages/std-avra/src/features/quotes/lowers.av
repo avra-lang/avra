@@ -1,17 +1,19 @@
 //! QUOTES' LOWERING: a quote as a pattern asks the code matched for the parts its shape binds — the arm taken where it
 //! answers any, and what it answers taken apart by the list pattern that binds them; and what a quote reaches: the calls its holes make, each by the body the quote stands in.
-use @std.ir.{Layout, Reg}
-use @std.syntax.{NULLABLE, SyntaxLowered, SyntaxType, head_named, made_type}
+use @std.ir.{BoxKind, Layout, Reg}
+use @std.syntax.{NULLABLE, SyntaxLowered, SyntaxSpan, SyntaxType, made_type}
 use calls.{AvraCallSite}
 use features.quotes.checks.{QUOTED_PARTS}
 use features.quotes.patterns.{unquoted}
+use features.quotes.pieces.{grouping, quote_parts, shape_piece}
+use features.quotes.voices.{quote_homeless}
 use fitted.mod.{AvraValue}
-use layouts.{avra_layout}
-use lowers.{AvraLowering, AvraSiting, TEXT, lowering, not_one, resolving, unarmed}
+use items.{AvraCause, AvraPackageFile, AvraVoice}
+use layouts.{DYN_HEAD, avra_answer, avra_layout, avra_seats}
+use made_names.{AvraData}
+use meta_value.{AvraMetaValue}
+use lowers.{AvraLowering, AvraSiting, TEXT, lowering, not_one, resolving, rows, unarmed}
 use placing.{AvraReceived}
-
-/// The type of a shape: the text a quote holds.
-const SHAPE: SyntaxType = made_type(head_named(TEXT), [])
 
 /// A quote's shape as a pattern: taken where the code matched answers its parts, and asked again to bind, so what it
 /// binds stands in the region that took it.
@@ -20,17 +22,27 @@ fn quote_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
     let parts? = cx.nodes(args[1]).first() else { return cx.refuse(e, not_one(0)) }
     let t = cx.type_of(e)
+    let head? = (if t.head() == DYN_HEAD { t.args().first() } else { t })?.head() else { return cx.unlaid_at(e, t) }
+    let m? = cx.members_named(head, QUOTED_PARTS).find(!it.on_type) else { return cx.unlaid_at(e, t) }
+    let want? = avra_seats(m.scheme.ty).last() else { return cx.refuse(e, unarmed()) }
+    let shape? = shape_asked(cx, e, unquoted(cx.text(args[0])), want) else { return null }
     let listed = cx.type_of(parts)
     let whole? = avra_layout(made_type(NULLABLE, [listed]), cx.laying) else { return cx.unlaid_at(e, listed) }
     let received = AvraReceived {
         me: s.value,
         type: t,
-        seats: [t, SHAPE, made_type(NULLABLE, [listed])],
+        seats: [t, want, made_type(NULLABLE, [listed])],
         given: null,
     }
-    let shape = AvraValue { at: e, reg: cx.spelled_const(unquoted(cx.text(args[0]))), own: SHAPE }
     let answered? = match cx.called_member(t, QUOTED_PARTS).callee {
-        .Ok(callee) -> cx.method_on(e, received, callee, QUOTED_PARTS, [shape], whole),
+        .Ok(callee) -> cx.method_on(
+            e,
+            received,
+            callee,
+            QUOTED_PARTS,
+            [AvraValue { at: e, reg: shape, own: want }],
+            whole,
+        ),
         .Err(why) -> cx.refuse(e, why),
     } else { return null }
     if !s.binds { return cx.present(answered, true) }
@@ -38,6 +50,98 @@ fn quote_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let held? = cx.present_as(e, answered, l) else { return null }
     (cx with { scrutinee: s with { value: held } }).lowered(parts)
 }
+
+/// The shape `text` as a seat of the type `want` takes it: how it groups, laid as data, or its text where that is what the seat reads.
+fn shape_asked(cx: AvraLowering, e: int, text: string, want: SyntaxType) -> Reg? {
+    if want.head()?.name() == TEXT { return cx.spelled_const(text) }
+    let piece? = shape_piece(text) else { return cx.refuse(e, unarmed()) }
+    cx.shape_laid(e, AvraData.Shape(cx.named_within(e)), piece, want)
+}
+
+/// A quote: the `@std.meta` kind its body is, over the template of its text as written — homed at the file it is written in and how
+/// far into it the body begins, each hole the node its value makes where it stands. The text is the source's, never the meant tree's: its holes are cut where the source places them,
+/// and the template is read again as source, its sugars meant then. A hole is made its node by a fill of `@std.meta`, which may turn a loop.
+@lowering
+@rows("avra_tick_cold")
+fn templated(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+    let whole = cx.type_of(e)
+    let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
+    let node? = avra_answer(cx.fields(whole)?.members?.first() ?? whole) else { return cx.unlaid_at(e, whole) }
+    let definer? = cx.quote_definer() else { return cx.refuse(e, quote_homeless()) }
+    let package? = definer.package else { return cx.refuse(e, quote_homeless()) }
+    let span? = cx.spanned(e) else { return cx.refuse(e, unwritten_quote()) }
+    let text = cx.file.source.text.substring(span.from, span.to)
+    let opens = text.index_of("{") + 1
+    let holes = cx.quotes().holes_in(e)
+    let cuts = holes.map((h) -> cx.spanned(cx.quotes().cut_at(h)))
+    if cuts.any(it == null) { return cx.refuse(e, unwritten_quote()) }
+    let starts = [opens].concat(cuts.map(it!.to - span.from))
+    let ends = cuts.map(it!.from - span.from).concat([text.length - 1])
+    let fills = holes.map((h) -> cx.hole_filled(h, node))
+    if fills.any(it == null) { return null }
+    let parts = cx.list_made(
+        Layout.Boxed(BoxKind.List),
+        Layout.Boxed(BoxKind.Text),
+        cx.word(starts.length),
+    )
+    for i, from in starts {
+        let _ = cx.crossed(
+            e,
+            "avra_array_push",
+            [parts],
+            cx.spelled_const(text.substring(from, ends[i])),
+            "avra_array_push_maybe",
+        )
+    }
+    let filled = cx.list_made(
+        Layout.Boxed(BoxKind.List),
+        Layout.Boxed(BoxKind.List),
+        cx.word(fills.length),
+    )
+    for f in fills { let _ = cx.crossed(e, "avra_array_push", [filled], f!, "avra_array_push_maybe") }
+    let file = match cx.here {
+        f? -> AvraPackageFile { package: package, file: f }.shown()
+        null -> package
+    }
+    let made? = cx.own_variant(
+        e,
+        node,
+        "Template",
+        [cx.spelled_const(file), cx.word(span.from + opens), parts, filled],
+    ) else { return null }
+    let grouped? = cx.with_groups(e, node, made, span.from + opens, cuts.map(it!)) else { return null }
+    cx.own_record(e, l, [grouped], whole)
+}
+
+impl AvraLowering {
+    /// The template `made` of the quote `e` beside how its text groups, from `opens` on, its holes cut at `cuts`: itself alone
+    /// where the type `node` has no variant that says so.
+    fn with_groups(e: int, node: SyntaxType, made: Reg, opens: int, cuts: List<SyntaxSpan>) -> Reg? {
+        let tag = self.variant_names(node.head()!)?.index_of(GROUPED) ?? -1
+        if tag < 0 { return made }
+        let parts = quote_parts(self.file.source, self.file.meant.origins[e], cuts)
+        let groups = grouping(parts, opens, cuts).map((n) -> AvraMetaValue.Int(n))
+        let laid? = self.shape_laid(
+            e,
+            AvraData.Groups(self.named_within(e)),
+            AvraMetaValue.List(groups),
+            self.payload_seats(node, tag)[0],
+        ) else { return null }
+        self.own_variant(e, node, GROUPED, [laid, made])
+    }
+
+    /// How the quote `e` groups, `v`, laid down as the data `d` of the type `want`.
+    fn shape_laid(e: int, d: AvraData, v: AvraMetaValue, want: SyntaxType) -> Reg? {
+        let l? = avra_layout(want, self.laying) else { return self.unlaid_at(e, want) }
+        match self.meta_laid(self.data_name(d), v, want, l) {
+            .Ok(r) -> r,
+            .Err(_) -> self.unlaid_at(e, want),
+        }
+    }
+}
+
+/// The variant of `@std.meta`'s `Node` that holds how a template's text groups beside it, where it has one.
+const GROUPED: string = "Grouped"
 
 /// A quote: the sites of its holes alone, each run by the body the quote stands in. Its text is another program's.
 @resolving("templated")
@@ -50,3 +154,6 @@ fn templated_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: Avr
 fn quote_taken_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
     AvraCallSite,
 > { cx.site(e, cx.called_member(cx.type_of(e), QUOTED_PARTS), at) }
+
+/// What is said of a quote its declaration's text does not hold.
+fn unwritten_quote() -> AvraVoice { AvraVoice { said: "a quote stands nowhere in its declaration's text", cause: AvraCause.Defect } }

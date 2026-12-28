@@ -1,0 +1,107 @@
+//! THE DEFAULTS A RECORD LITERAL RUNS: a field it leaves out is its type's default, worked out at the literal. So a value or
+//! a fn that writes the literal comes to what that default names, and to that of no field the literal gives.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxTree}
+use avra.{
+    AvraField,
+    AvraInstance,
+    AvraRecord,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_record,
+}
+use feature.{CLOSES_ROLE}
+use features.consts.circles.{AvraItemKind as ValuedKind}
+use features.consts.voices.{AvraMeeting}
+use items.{AvraItemKind, statements}
+use lowers.{enclosing, played}
+use names.{AVRA_SCOPING, avra_resolved}
+use package.{AvraDefiner, AvraPackage, defining}
+use readings.{AVRA_LOWERING}
+use settle.{AvraPackage as SettlingPackage}
+use walks.{walked}
+
+/// A record literal by its words: the type it names, and each field it gives.
+type AvraWrittenRecord = { name: string, given: List<string> }
+
+/// The record literal at `n` of `t`; none for any other node, and for one that gives a field by no word — a spread, a name
+/// alone, a child — which may give any.
+fn record_written(t: SyntaxTree, n: int) -> AvraWrittenRecord? {
+    let given: List<string?>? = match t.rule_of(n) ?? -1 {
+        parse_avra_rule_id_record -> AvraRecord { tree: t, at: n }.init().map(it.word()?.written()),
+        parse_avra_rule_id_instance -> if AvraInstance { tree: t, at: n }.bound() == null {
+            AvraInstance { tree: t, at: n }.settings()?.member()?.map(it.word()?.written())
+        } else {
+            null
+        },
+        _ -> null,
+    }
+    if given == null || given!.any(it == null) { return null }
+    let name? = t.named(n, AVRA_SCOPING.refers).first()?.name else { return null }
+    AvraWrittenRecord { name: name, given: [w! for w in given!] }
+}
+
+/// Each field the record type `t` declares writes, a `..S` among them.
+fn fields_in(t: SyntaxTree) -> List<AvraField> { statements(t).flat_map(it.decl()?.type_()?.record_type()?.field() ?? []) }
+
+export impl AvraDefiner {
+    /// The default of the field `name` of the record type it is, as a definition.
+    fn field_default(name: string) -> AvraDefiner { self with { item: self.item with { member: name } } }
+
+    /// Whether it is a field's default.
+    fn is_default() -> bool { self.item.declared.kind == AvraItemKind.Type && self.item.member != null }
+
+    /// The definition its text is written in: the record type of a field's default, itself for any other.
+    fn written_in() -> AvraDefiner { if self.is_default() { self with { item: self.item with { member: null } } } else { self } }
+
+    /// Where in `t`, a tree of its text, what it works out stands: a field's default there, the whole tree for any other.
+    fn worked_in(t: SyntaxTree) -> int {
+        if !self.is_default() { return -1 }
+        fields_in(t).find(it.word()?.written() == self.item.member)?.expr()?.at ?? -1
+    }
+
+    /// How a value comes to it.
+    fn met_by() -> AvraMeeting {
+        let kind = self.item.declared.kind
+        if self.is_default() { AvraMeeting.Defaulted } else if kind.valued() || kind == AvraItemKind.Collect { AvraMeeting.Read } else { AvraMeeting.Called }
+    }
+
+    /// How a reader is shown it: a field's default by its type and its field.
+    fn named() -> string { if self.is_default() { "${self.item.declared.name ?? ""}.${self.item.shown()}" } else { self.item.shown() } }
+}
+
+export impl AvraPackage {
+    /// Each default of a field that a record literal in the definition `d` of this package leaves out, where the default
+    /// names anything: but for a literal inside a closure `d` makes where `at_once`. Of this package's types alone: no other's
+    /// default reads a value of this one's.
+    fn left_out(d: AvraDefiner, at_once: bool) -> List<AvraDefiner> {
+        let l = AVRA_LOWERING
+        [f for x in self.definition_texts(d.written_in()) for t in [self.meant_item(d.file, x).tree] for at in [d.worked_in(t)] for n in 0..t.count() if t.holds(at, n) for r in [record_written(t, n)] if r != null && !(at_once && enclosing(t, n).any((c) -> played(t, l, c, CLOSES_ROLE))) for f in self.defaults_under(d, r!.name) if !r!.given.contains(f.item.shown())]
+            .distinct()
+    }
+
+    /// Each default of the record type the definition `d` names `name`, the ones a `..S` brings among them.
+    fn defaults_under(d: AvraDefiner, name: string) -> List<AvraDefiner> {
+        walked(self.records_named(d, name), (r) -> self.records_spread(r))
+            .keys()
+            .flat_map((r) -> self.defaults_naming(r))
+    }
+
+    /// The types of this package the file of `d` names `name`.
+    fn records_named(d: AvraDefiner, name: string) -> List<AvraDefiner> {
+        defining(self.symbol_in(d.file, name), self.name).filter(
+            it.package == self.name && it.item.declared.kind == AvraItemKind.Type,
+        )
+    }
+
+    /// The record types the type `r` of this package spreads into its fields.
+    @question
+    fn records_spread(r: AvraDefiner) -> List<AvraDefiner> {
+        [s for x in self.definition_texts(r) for f in fields_in(self.meant_item(r.file, x).tree) if f.word() == null for n in [f.name()] if n != null for s in self.records_named(r, n!)]
+    }
+
+    /// Each field of the record type `r` of this package whose default names anything, as that default.
+    @question
+    fn defaults_naming(r: AvraDefiner) -> List<AvraDefiner> {
+        [r.field_default(w!.written()) for x in self.definition_texts(r) for t in [self.meant_item(r.file, x).tree] for f in fields_in(t) for w in [f.word()] if w != null for e in [f.expr()] if e != null && avra_resolved(t).any((n) -> t.holds(e!.at, n.reference.at))]
+    }
+}

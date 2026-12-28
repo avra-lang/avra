@@ -1,0 +1,93 @@
+//! HOW CODE GROUPS: what a quote's text is made of, read off its tree — a word, a hole, or a group of either, a call in a sum
+//! one group of it. Laid beside the text a quote writes, and handed to the type a quote is matched against, so neither
+//! reads a text again to find where a part of it ends.
+//!
+//! COST: one walk of a quote's own nodes.
+use @std.syntax.{SyntaxSpan, SyntaxTree}
+use avra.{AVRA}
+use features.quotes.patterns.{CHAINS, quote_holes, quote_source}
+use meta_value.{AvraMetaValue}
+
+/// One thing a quote's text is made of, and where it stands: a word, its `nth` hole, or what is grouped.
+export enum QuotePart {
+    Word(at: SyntaxSpan)
+    Hole(nth: int, at: SyntaxSpan)
+    Group(at: SyntaxSpan, parts: List<QuotePart>)
+}
+
+/// What the quote `q` of `t`, whose holes are cut at `cuts`, holds side by side: one part where it is one piece of code.
+export fn quote_parts(t: SyntaxTree, q: int, cuts: List<SyntaxSpan>) -> List<QuotePart> {
+    let read = QuoteCut { tree: t, cuts: cuts }
+    let inside = t.children(q)
+    // its last entry is the brace that closes it
+    let opens = inside.find_index((c) -> t.text_of(c) == "{") ?? -1
+    [p! for c in inside.slice(opens + 1, inside.length - 1) for p in [read.part(c)] if p != null]
+}
+
+/// A quote's tree and where each of its holes is cut.
+type QuoteCut = { tree: SyntaxTree, cuts: List<SyntaxSpan> }
+
+impl QuoteCut {
+    /// What the entry `e` is: what it holds where that is one thing; none where it holds nothing but space.
+    fn part(e: int) -> QuotePart? {
+        let at? = self.tree.span_of(e) else { return null }
+        let nth = self.cuts.find_index(it == at)
+        if nth != null { return .Hole(nth!, at) }
+        if self.tree.rule_of(e) == null {
+            return if self.tree.text_of(e).trim().is_empty() { null } else { .Word(at) }
+        }
+        let parts = [p! for c in self.tree.children(e) for p in [self.part(c)] if p != null]
+        let first? = parts.first() else { return null }
+        if parts.length == 1 { return first }
+        // `a.b(c)` is `a.b`, called
+        if CHAINS.any((c) -> AVRA.rule_kind(c) == self.tree.kind(e)) { return parts.drop(1).fold(first, (a, b) -> grouped([a, b])) }
+        grouped(parts)
+    }
+}
+
+/// The parts `parts`, side by side, as one.
+fn grouped(parts: List<QuotePart>) -> QuotePart {
+    .Group(SyntaxSpan { from: parts.first()!.place().from, to: parts.last()!.place().to }, parts)
+}
+
+impl QuotePart {
+    fn place() -> SyntaxSpan {
+        match self { .Word(at) -> at, .Hole(_, at) -> at, .Group(at, _) -> at }
+    }
+
+    /// Where this and each part of it stands, outermost first, as `placed` reads a place of the source: `from to`, a hole's
+    /// second number `-1` for the first of them, `-2` for the next.
+    fn places(placed: fn(int) -> int) -> List<int> {
+        match self {
+            .Word(at) -> [placed(at.from), placed(at.to)],
+            .Hole(nth, at) -> [placed(at.from), -nth - 1],
+            .Group(at, parts) -> [placed(at.from), placed(at.to)].concat(parts.flat_map((p) -> p.places(placed))),
+        }
+    }
+
+    /// This as a `@std.meta` `Piece`, each word the text of `t` where it stands, each hole the one of `holes`.
+    fn piece(t: SyntaxTree, holes: List<AvraMetaValue>) -> AvraMetaValue {
+        match self {
+            .Word(at) -> AvraMetaValue.Variant("Piece", "Word", [.Text(t.text.substring(at.from, at.to))]),
+            .Hole(nth, _) -> holes[nth],
+            .Group(_, parts) -> AvraMetaValue.Variant("Piece", "Group", [.List(parts.map((p) -> p.piece(t, holes)))]),
+        }
+    }
+}
+
+/// How the text a quote writes groups: its `parts` in the text from `opens` on, each hole cut at `cuts` standing for one
+/// octet of it.
+export fn grouping(parts: List<QuotePart>, opens: int, cuts: List<SyntaxSpan>) -> List<int> {
+    let placed = (at: int) -> at - opens - [c.to - c.from - 1 for c in cuts if c.to <= at].sum()
+    parts.flat_map((p) -> p.places(placed))
+}
+
+/// The shape `text`, what a quote in pattern position holds, as the `@std.meta` `Piece` its code is matched by.
+export fn shape_piece(text: string) -> AvraMetaValue? {
+    let q = quote_source(text)
+    let holes = quote_holes(q.tree, q.at)
+    let named = holes.map(
+        (h) -> AvraMetaValue.Variant("Piece", "Hole", [.Text(h.name), .Bool(h.run)]),
+    )
+    quote_parts(q.tree, q.at, holes.map((h) -> q.tree.span_of(h.at)!)).first()?.piece(q.tree, named)
+}

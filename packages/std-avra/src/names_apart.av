@@ -9,6 +9,7 @@ use declarations.{AvraRefusal}
 use features.declarations.offers.{AvraPackage as OfferedPackage}
 use imports.{ITSELF, is_spec}
 use items.{AvraSaid, AvraSourceFile, AvraSpan, AvraVoice, TEST, avra_home_of}
+use lowers.{unbound}
 use names.{AVRA_SCOPING, AvraNamed, AvraNamesBroken, OWNED, floored, names_broken, undefined}
 use package.{AvraDefinition, AvraPackage, AvraPart, moved, moved_said}
 use run_order.{in_file_order, in_run}
@@ -22,10 +23,10 @@ export impl AvraPackage {
     @question
     fn names_refused(file: AvraSourceFile) -> List<AvraRefusal> {
         let read = [AvraNamesOf { of: d, broken: self.definition_names(file, d.texts) } for d in self.definitions(file)]
-        let aloft = self.aloft(file)
+        let bound = self.bound_aloft(file)
         let top = self.top_level(file).texts
-        // a definition alone misses a binding of the top level its floor hides; the file's statements share that level
-        let hidden = (r: AvraNamesOf, n: AvraNamed) -> aloft.contains(n.name) && r.of.texts != top
+        // a definition alone misses a binding of the top level, which it does not see; the file's statements share that level
+        let hidden = (r: AvraNamesOf, n: AvraNamed) -> bound.contains(n.name) && r.of.texts != top
         // what ends a file of specs is the compiler's own call, laid past the file's text: its writer missed no name there
         let end = self.text(file).length
         let written = (r: AvraNamesOf, n: AvraNamed) -> moved(n.span, r.of).from < end
@@ -42,14 +43,24 @@ export impl AvraPackage {
             past: [said_in_order(read, law) for law, _l in read.first()?.broken?.past ?? []],
         }
         whole
-            .told((n) -> self.missing_said(file, n))
+            .told((n) -> self.missing_said(file, n, top))
             .map((s) -> self.refused_within(ITSELF, file, s))
     }
 
-    /// Why the name `n`, which nothing in scope of the file `file` declares, is refused where that file reads it: files of its
-    /// module each keep one of it, a floor keeps the read from a binding of the top level, or it is brought by no `use`.
-    fn missing_said(file: AvraSourceFile, n: string) -> AvraVoice {
-        self.strewn_said(file, n) ?? if self.aloft(file).contains(n) { floored(n) } else { undefined(n, self.uses_bringing(file, n)) }
+    /// Why the name `n`, which nothing in scope of the file `file` declares, is refused where the definition made of `texts` reads
+    /// it: files of its module each keep one of it, it is a binding of the top level, which a declaration does not see and a
+    /// statement sees only past it, no field of what an annotation taking one there marks, or no `use` brings it.
+    fn missing_said(file: AvraSourceFile, n: string, texts: List<string>) -> AvraVoice {
+        let strewn = self.strewn_said(file, n)
+        when {
+            strewn != null -> strewn!
+            !self.bound_aloft(file).contains(n) -> self.field_missed(file, n) ?? undefined(
+                n,
+                self.uses_bringing(file, n),
+            )
+            texts == self.top_level(file).texts -> unbound(n)
+            _ -> floored(n)
+        }
     }
 
     /// Every name law the definition made of the item texts `texts` of the file `file` breaks: kept by its texts, so an edit
@@ -106,15 +117,25 @@ export impl AvraPackage {
     /// The run-time bindings of the file `file`'s top level that a fn body of it reads: what no body sees.
     @question
     fn aloft(file: AvraSourceFile) -> List<string> {
-        let words = self.words(file)
-        let parts = self.item_texts(file, words).values().map((t) -> self.floor_parts(t, words))
-        let bound = parts.flat_map(it.bound).grouped_by(it)
+        let bound = self.bound_aloft(file).grouped_by(it)
+        self.floors(file).flat_map(it.under).filter((n) -> bound.has(n)).distinct()
+    }
+
+    /// The run-time bindings of the file `file`'s top level: each name a statement of it binds, and no declaration or `use` of it.
+    fn bound_aloft(file: AvraSourceFile) -> List<string> {
         let own = [n for f in self.surface(file).faces for n in f.brings.concat([f.declared.name ?? ""])]
             .grouped_by(it)
-        parts
-            .flat_map(it.under)
-            .filter((n) -> bound.has(n) && !own.has(n) && !OWNED.contains(n))
+        self
+            .floors(file)
+            .flat_map(it.bound)
+            .filter((n) -> !own.has(n) && !OWNED.contains(n))
             .distinct()
+    }
+
+    /// What each item of the file `file` hides behind its floors.
+    fn floors(file: AvraSourceFile) -> List<SyntaxFloorParts> {
+        let words = self.words(file)
+        self.item_texts(file, words).values().map((t) -> self.floor_parts(t, words))
     }
 
     /// What the item text `text` hides behind its floors once read beside its file's other items, `words` the block

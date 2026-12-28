@@ -790,6 +790,8 @@ type SyntaxSolving = {
     terms: SyntaxTerms,
     slots: List<int>,
     misses: List<SyntaxMiss>,
+    /// What member reads gave their receivers.
+    receiving: SyntaxReceiving = SyntaxReceiving {},
     vars: Cell<Map<string, int>>,
     near: SyntaxNear,
     /// The term each name no scope defines reads as.
@@ -1193,7 +1195,7 @@ impl SyntaxSolving {
             self.terms.teacher.set(self.terms.taught_at(have) ?? e)
             let m = self.terms.unified(self.terms.made(h, self.terms.arguments(have)), want)
             self.terms.assume(want)
-            if self.judging { self.terms.filled_by(want, e) }
+            self.terms.given(have, want, if self.judging { e } else { null })
             return m
         }
         if h == null &&
@@ -1754,13 +1756,6 @@ impl SyntaxSolving {
         for f in open { self.missed(f.at, self.fitted(f.at, f.have, f.want)) }
     }
 
-    /// A clash `m` said at `e`, and `e`'s own type refused: nothing that meets it is said again.
-    mut fn missed(e: int, m: SyntaxMismatch?) {
-        if m == null { return }
-        self.misses.push(SyntaxMiss { at: m!.at ?? e, mismatch: m! })
-        self.terms.refuse(self.slots[e])
-    }
-
     /// Whether the value a fill at `e` brings is known — a nullable, what it holds too.
     mut fn value_known(e: int, c: SyntaxConstraint) -> bool { self.sided(e, c.left).any((s) -> self.told(s)) }
 
@@ -2031,7 +2026,9 @@ impl SyntaxSolving {
         let declared? = self.terms.facts.members(head, name).first() else { return self.absence(e, s, name) }
         let seats = self.terms.arguments(self.terms.instance_of(declared.ty))
         if seats.is_empty() || self.terms.facts.open(head) { return self.absence(e, s, name) }
-        if self.saying && !self.terms.is_refused(s) && !self.terms.unseen(s) { self.missed(e, self.terms.met(s, seats[0])) }
+        if self.saying && !self.terms.is_refused(s) && !self.terms.unseen(s) {
+            self.missed_off(e, s, seats[0], declared, name)
+        }
         if declared.property { seats.last()! } else { self.called_as(e, seats, declared) }
     }
 
@@ -2089,7 +2086,7 @@ impl SyntaxSolving {
         }
         let m = chosen.member
         let seats = chosen.seats
-        let _ = self.terms.unified(seats[0], chosen.receiver)
+        self.receives(e, seats[0], chosen.receiver, m, name)
         self.giving(chosen.params, m.given)
         let hops = self.pinning.get_any(self.tree.rule_of(e)) ?? []
         if !hops.is_empty() && !m.params.is_empty() {

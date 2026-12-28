@@ -5,7 +5,7 @@ use failures.{SyntaxFailure}
 use parser.{SyntaxParser}
 use pattern.{quoted, run, whitespace}
 use shape.{shape}
-use syntax.{rule, say, syntax, token}
+use syntax.{SyntaxStood, rule, say, syntax, token}
 
 syntax Fj {
     start: value
@@ -22,6 +22,39 @@ syntax Fj {
 }
 
 const FJ: SyntaxParser = Fj.compiled()
+
+/// Statements a line apart, each rule and token called by what a reader knows it as.
+syntax Rows {
+    start: rows
+    all_called: true
+    says: [say { expected: "end", met: ";", voice: "rows.semicolon" }]
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"), called: "a name" }
+    token number { pattern: run("0123456789", "0123456789"), called: "a number" }
+    rule rows {
+        shape: shape { set* }
+        says: [
+            say { expected: "end", stood: SyntaxStood.Past, words: "one row a line" },
+            say { expected: "end", stood: SyntaxStood.First, words: "no row begins so" },
+        ]
+    }
+    rule set {
+        shape: shape { "set" word "=" value }
+        says: [say { expected: "\"=\"", past: "it", words: "`it` is nothing to set" }]
+    }
+    rule value { shape: shape { word | number | "on" | "off" }, called: "a value" }
+}
+
+const ROWS: SyntaxParser = Rows.compiled()
+
+/// What is said of each failure in a parse of `source`: the name it is kept by, or its words.
+fn told(source: string) -> string {
+    let t = ROWS.parsed(source)
+    [ROWS.voiced(Rows, t, e) ?? ROWS.said(Rows, t, e) for e in t.errors()].join(" | ")
+}
+
+/// `Rows` with nothing said of what a reader calls a value or a name.
+const SILENT: syntax = Rows with { tokens: [if t.name == "word" { t with { called: "" } } else { t } for t in Rows.tokens], rules: [r with { called: "" } for r in Rows.rules] }
 
 /// A failure as one line: its rule, what it expected, whether an input fails there, and its words.
 fn line(f: SyntaxFailure) -> string {
@@ -69,6 +102,32 @@ spec "syntax — what a failure names and where it stands" {
             [t.text.substring(s!.from, s!.to) for e in t.errors() for s in [t.stand_of(e)] if s != null]
                 .join(" | "),
             ":",
+        )
+    }
+}
+
+spec "syntax — what a failure is told by" {
+    then "a rule and a token are named by what a reader calls each" {
+        same([told("set a ="), told("set = 1")].join(" / "), "expected a value / expected a name")
+    }
+    then "what was met, what stands before it, and where on its line it stands choose the words" {
+        same(
+            [
+                told("set a = 1;"),
+                told("set a = 1 )"),
+                told("set a = 1\n)"),
+                told("set it 1"),
+                told("set a 1"),
+            ].join(" / "),
+            "rows.semicolon / one row a line / no row begins so / `it` is nothing to set / expected \"=\"",
+        )
+    }
+    then "a language that asks a name of all refuses one that has none, and one that does not ask says nothing" {
+        same(
+            [Rows, SILENT, SILENT with { all_called: false }]
+                .map(it.refusals().join(" "))
+                .join(" / "),
+            " / `value`, `word`: a failure can name each, and none says what a reader calls one — give it a `called`: `called: \"a value\"` / ",
         )
     }
 }

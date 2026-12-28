@@ -1,0 +1,75 @@
+//! A TYPE TAKEN UNDER ANOTHER NAME, AS A GENERATOR HEARS IT: by the name it is declared by, which is what a generator
+//! compares, and what the companion then reads the same type by. A name that reads something else where the site stands
+//! stays as the site writes it, since no text of the companion could tell the two apart.
+use @std.engine.marks.{question, whole}
+use @std.syntax.{SyntaxHead, head_named}
+use features.annotations.generated.{named_types}
+use features.annotations.meta_literal.{AvraSiteTypes}
+use features.annotations.type_reach.{AvraPackage as ReachPackage, AvraTypePlace, AvraTypeReach}
+use items.{AvraFace, AvraScheme, AvraSourceFile}
+use layouts.{LANGUAGE_TYPES}
+use module_names.{AvraPackage as NamesPackage}
+use package.{AvraPackage}
+
+export impl AvraPackage {
+    /// Each of the names `from` the file `file` takes a type under as one of its own, with the name that type is declared by.
+    @question
+    @whole("a site's literal is told every name it is respelled by at once")
+    fn types_renamed(file: AvraSourceFile, from: List<string>) -> Map<string, string> {
+        let renaming = self.import_faces(file).filter(!it.import!.renamed.is_empty())
+        mut out: Map<string, string> = {}
+        for n in from {
+            if !renaming.any(it.import!.renamed.has(n)) { continue }
+            let t? = self.place_imported(file, n) else { continue }
+            if t.name != n && !self.means_other(file, t) { out.set(n, t.name) }
+        }
+        out
+    }
+
+    /// Whether the name the type at `t` is declared by means anything else in the file `file`.
+    fn means_other(file: AvraSourceFile, t: AvraTypePlace) -> bool {
+        if LANGUAGE_TYPES.has(t.name) || self.site_declares(file, t.name) { return true }
+        self.import_faces(file).any(it.brings.contains(t.name)) &&
+            self.place_imported(file, t.name) != t
+    }
+
+    /// The import `f` of the file `file` once more, taking each type it renames by the name that is declared by, less the
+    /// names `taken`: what a companion reads a respelled name by.
+    fn declared_lent(file: AvraSourceFile, f: AvraFace, taken: fn(string) -> bool) -> List<AvraFace> {
+        let i = f.import!
+        if i.renamed.is_empty() { return [] }
+        let locals = i.renamed.keys()
+        let declared = self.types_renamed(file, locals)
+        [f with { import: i with { names: [i.original(n)], renamed: if i.original(n) == d { {} } else { {d: i.original(n)} } }, brings: [d] } for n, d in declared if !taken(d)]
+    }
+}
+
+export impl AvraTypeReach {
+    /// `reading` as the site written as `text` reads it: each type it takes under another name by its declared one, in what
+    /// it writes and in each alias its own file declares.
+    fn site_reading(reading: AvraSiteTypes, text: string) -> AvraSiteTypes {
+        match self {
+            .Site(at, reached, _) -> {
+                let own = self
+                    .types()
+                    .filter((t) -> t.at == at && reading.aliases.has(t.name))
+                    .map(it.name)
+                let from = reached
+                    .concat(named_types(text))
+                    .concat(own.flat_map((n) -> reading.aliases.get(n)!.ty.heads().map(it.name())))
+                    .distinct()
+                let declared = AvraPackage { name: at.package }.types_renamed(at.file, from)
+                if declared.is_empty() { return reading }
+                mut renamed: Map<string, SyntaxHead> = {}
+                for n, d in declared { renamed.set(n, head_named(d)) }
+                mut aliases = reading.aliases
+                for n in own {
+                    let stands = aliases.get(n)!
+                    aliases.set(n, stands with { ty: stands.ty.respelled(renamed) })
+                }
+                reading with { aliases: aliases, renamed: renamed }
+            },
+            .Nothing or .Const(_) -> reading,
+        }
+    }
+}

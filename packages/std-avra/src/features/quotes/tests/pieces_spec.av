@@ -1,0 +1,56 @@
+// How a quote's text groups: a call, a sum, a list each one group, a chain of steps grouped from its left.
+use @std.test.{same}
+use features.quotes.patterns.{quote_holes, quote_source}
+use features.quotes.pieces.{grouping, quote_parts, shape_piece}
+use meta_value.{AvraMetaValue}
+
+/// The shape `text` as the type matched is handed it: a group in brackets, a hole by its name.
+fn shaped(text: string) -> string {
+    match shape_piece(text) { v? -> shown(v), null -> "none" }
+}
+
+fn shown(v: AvraMetaValue) -> string {
+    match v {
+        .Variant(_, _, payloads) -> payloads.map(shown).join(" "),
+        .List(items) -> "[${items.map(shown).join(" ")}]",
+        .Text(t) -> t,
+        .Bool(run) -> if run { "(run)" } else { "(one)" },
+        rest -> "?",
+    }
+}
+
+/// Where each part of what `text` holds stands, its holes one octet each.
+fn placed(text: string) -> List<int> {
+    let q = quote_source(text)
+    let cuts = quote_holes(q.tree, q.at).map((h) -> q.tree.span_of(h.at)!)
+    grouping(quote_parts(q.tree, q.at, cuts), q.tree.text.index_of("quote {") + 8, cuts)
+}
+
+/// The shapes of `texts`, in turn.
+fn shapes(texts: List<string>) -> string { texts.map(shaped).join(" | ") }
+
+spec "quotes — how a shape groups" {
+    then "an operator's sides are its own, by rank and then from the left" {
+        same(
+            shapes(["a + b * 2", "a - b - c", "(a + b) * 2"]),
+            "[a + [b * 2]] | [[a - b] - c] | [[( [a + b] )] * 2]",
+        )
+    }
+    then "a chain is what stands before each step, then the step" {
+        same(shapes(["a.b(c)", "\${x}.length"]), "[[a [. b]] [( c )]] | [x (one) [. length]]")
+    }
+    then "a hole alone in its place is that place" {
+        same(
+            shapes(["\${f}(\${..xs})", "\${a} + 0", "\${a}"]),
+            "[f (one) [( xs (run) )]] | [a (one) + 0] | a (one)",
+        )
+    }
+    then "a place is counted with each hole as one octet" {
+        let sum = placed("\${abc} + 10")
+        let call = placed("f(\${a}, \${b})").filter(it < 0)
+        same(
+            "${sum.map("${it}").join(" ")} | ${call.map("${it}").join(" ")}",
+            "0 6 0 -1 2 3 4 6 | -1 -2",
+        )
+    }
+}

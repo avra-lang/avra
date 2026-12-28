@@ -60,17 +60,7 @@ use @std.syntax.{
 }
 use @std.text.{text_before}
 use features.loops.walks.{AvraHeading}
-use avra.{
-    AVRA,
-    Avra,
-    AvraStmt,
-    AvraArgument,
-    AvraParam,
-    AvraPostfix,
-    AvraSeat,
-    AvraStep,
-    AvraInstance,
-}
+use avra.{AvraStmt, AvraArgument, AvraParam, AvraPostfix, AvraSeat, AvraStep, AvraInstance}
 use grammar.literal.{PINNED_ROLE}
 use imports.{is_spec}
 use names.{AVRA_SCOPING, called_said, names_broken, unanswerable, undefined, use_line}
@@ -142,7 +132,7 @@ use features.components.default_reads.{AvraDefaultRead}
 use features.generics.read_over.{AvraCalleeRead, AvraLowering as ReadOverLowering, AvraReadOver}
 use voices.{UNLEARNED}
 use features.absence.voices.{NULLABLE_COMPARED, NULLABLE_MEMBER}
-use gate.{gate_refused, unread_of}
+use gate.{folded, gate_refused, unread_of}
 use layouts.{
     AvraLaidField,
     AvraLaying,
@@ -172,7 +162,6 @@ use layouts.{
 use features.annotations.marks.{AvraMarkArg, moved_aside, moved_key}
 use features.annotations.voices.{unhashable}
 use features.declarations.voices.{FIELD_AND_METHOD}
-use features.quotes.voices.{quote_homeless}
 use meta_value.{AvraLowering as MetaLowering, AvraMetaValue}
 use features.unions.apart.{AvraLowering as ApartLowering}
 use features.enums.numbers.{AvraLowering as NumbersLowering}
@@ -205,7 +194,6 @@ use items.{
     AvraSaid,
     AvraSymbol,
     AvraVoice,
-    AvraLabel,
     voiced_at,
     AvraScheme,
     AvraSpan,
@@ -655,40 +643,6 @@ export type AvraInstanceCall = {
 
 /// Nothing lowered, `refused` saying why.
 fn lowered_none(refused: List<AvraSaid>) -> AvraLowered { AvraLowered { ins: [], layouts: [], units: [], refused: refused } }
-
-/// A failure to read, said where it stands, and the word the language keeps that it met where a name was wanted.
-export type AvraUnread = { said: AvraSaid, kept: string? = null }
-
-/// Each failure to read `t`, said where it stands — the first on its line alone: a statement recovers at its line's end,
-/// so a line's later failures follow from its first — and each table row that cannot be read as the record its header
-/// spells, said at the row.
-export fn unread_in(t: SyntaxTree) -> List<AvraUnread> {
-    let all = t.errors()
-    let at = (e: int) -> t.stand_of(e)?.from ?? 0
-    [AvraUnread {
-        said: said_at(t.stand_of(e), AVRA.said(Avra, t, e)),
-        kept: AVRA.kept_at(Avra, t, e),
-    } for i, e in all if !all.take(i).any((p) -> one_line(t.text, at(p), at(e)))].concat(
-        [AvraUnread { said: voiced_at(t.stand_of(u.row), row_width(u.cells, u.fields)) } for u in uneven_rows(t)],
-    )
-}
-
-/// `unread`'s failures, one diagnostic for each mistake: a kept word taken as a name is one however often it is written
-/// — said where it is first, each later place a label of it.
-export fn folded(unread: List<AvraUnread>) -> List<AvraSaid> {
-    [u.said with { voice: u.said.voice with { labels: retaken(unread.drop(i + 1), u.kept) } } for i, u in unread if u.kept == null || !unread.take(i).any(it.kept == u.kept)]
-}
-
-/// Each place among `later` the kept word `word` is taken as a name again, a label of its first; none where none is kept.
-fn retaken(later: List<AvraUnread>, word: string?) -> List<AvraLabel> {
-    if word == null { return [] }
-    [AvraLabel { span: l.said.span, said: kept_again(word!) } for l in later if l.kept == word]
-}
-
-/// Whether the offsets `a` and `b` of `text` stand on one line.
-fn one_line(text: string, a: int, b: int) -> bool {
-    !text.substring(if a < b { a } else { b }, if a < b { b } else { a }).contains("\n")
-}
 
 /// The file typed as `typed` made ready to lower into the registry `wanted`: refused where it does not read, names
 /// what `known` does not, or does not type — save a file of verbs, `owner` the type its fns belong to, whose bodiless
@@ -2489,60 +2443,6 @@ fn declaration_of(r: SyntaxResolved) -> int? { if r.declared && r.definition >= 
 
 /// The node a pronoun read binds, where it is one: an argument `it` inside it reads.
 export fn pronoun_of(r: SyntaxResolved) -> int? { if r.implicit && r.definition >= 0 { r.definition } else { null } }
-
-/// A quote: the `@std.meta` kind its body is, over the template of its text as written — homed at the file it is written in and how
-/// far into it the body begins, each hole the node its value makes where it stands. The text is the source's, never the meant tree's: its holes are cut where the source places them,
-/// and the template is read again as source, its sugars meant then. A hole is made its node by a fill of `@std.meta`, which may turn a loop.
-@lowering
-@rows("avra_tick_cold")
-fn templated(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
-    let whole = cx.type_of(e)
-    let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
-    let node? = avra_answer(cx.fields(whole)?.members?.first() ?? whole) else { return cx.unlaid_at(e, whole) }
-    let definer? = cx.quote_definer() else { return cx.refuse(e, quote_homeless()) }
-    let package? = definer.package else { return cx.refuse(e, quote_homeless()) }
-    let span? = cx.spanned(e) else { return cx.refuse(e, unwritten_quote()) }
-    let text = cx.file.source.text.substring(span.from, span.to)
-    let opens = text.index_of("{") + 1
-    let holes = cx.quotes().holes_in(e)
-    let cuts = holes.map((h) -> cx.spanned(cx.quotes().cut_at(h)))
-    if cuts.any(it == null) { return cx.refuse(e, unwritten_quote()) }
-    let starts = [opens].concat(cuts.map(it!.to - span.from))
-    let ends = cuts.map(it!.from - span.from).concat([text.length - 1])
-    let fills = holes.map((h) -> cx.hole_filled(h, node))
-    if fills.any(it == null) { return null }
-    let parts = cx.list_made(
-        Layout.Boxed(BoxKind.List),
-        Layout.Boxed(BoxKind.Text),
-        cx.word(starts.length),
-    )
-    for i, from in starts {
-        let _ = cx.crossed(
-            e,
-            "avra_array_push",
-            [parts],
-            cx.spelled_const(text.substring(from, ends[i])),
-            "avra_array_push_maybe",
-        )
-    }
-    let filled = cx.list_made(
-        Layout.Boxed(BoxKind.List),
-        Layout.Boxed(BoxKind.List),
-        cx.word(fills.length),
-    )
-    for f in fills { let _ = cx.crossed(e, "avra_array_push", [filled], f!, "avra_array_push_maybe") }
-    let file = match cx.here {
-        f? -> AvraPackageFile { package: package, file: f }.shown()
-        null -> package
-    }
-    let made? = cx.own_variant(
-        e,
-        node,
-        "Template",
-        [cx.spelled_const(file), cx.word(span.from + opens), parts, filled],
-    ) else { return null }
-    cx.own_record(e, l, [made], whole)
-}
 
 /// A literal's text: between its quotes, each `\\` escape read as what it spells, any other kept as written.
 export fn literal(token: string) -> string { decoded(token.substring(1, token.length - 1)) }
@@ -4640,9 +4540,6 @@ export fn not_one(n: int) -> AvraVoice { AvraVoice { said: "an operand is one no
 
 /// An integer literal reads as an integer.
 
-/// A kept word taken as a name is one mistake, said where it is first; each later place is this label.
-fn kept_again(word: string) -> string { "`${word}` is taken as a name here too" }
-
 /// A call of a name whose declaration could not be read: what stopped it is said where it stands, and this only where
 /// nothing is.
 fn unread_call(name: string) -> AvraVoice {
@@ -4776,22 +4673,11 @@ export fn ungiven(name: string) -> AvraVoice {
 /// An init stands in a record literal.
 export fn unrecorded() -> AvraVoice { AvraVoice { said: "a field's init is lowered into the record it stands in" } }
 
-/// A table's row is one record: a cell for each field its header names.
-fn row_width(cells: int, fields: int) -> AvraVoice {
-    AvraVoice {
-        said: "a table's row holds one cell for each field its header names: this one holds ${cells}, the header ${fields}",
-        help: "write one cell under each column, `null` where a field is absent",
-    }
-}
-
 /// Whoever reads one cell asks it for a value of one: a wider one is read a part at a time.
 fn unslotted() -> AvraVoice { AvraVoice { said: "defect: a value of more than one cell is read from one" } }
 
 /// An element stands in a list.
 export fn unlisted() -> AvraVoice { AvraVoice { said: "an element is lowered into the list it stands in" } }
-
-/// What is said of a quote its declaration's text does not hold.
-fn unwritten_quote() -> AvraVoice { AvraVoice { said: "a quote stands nowhere in its declaration's text", cause: AvraCause.Defect } }
 
 /// What is said of a value written into a box that is more than one word.
 fn uncrossed(l: string) -> AvraVoice { AvraVoice { said: "a value laid out `${l}` is more than one word, and no box holds one yet" } }

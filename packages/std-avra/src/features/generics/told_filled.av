@@ -4,8 +4,9 @@
 //! COST: one read of each fn typing left a thing of untold, and one of each call on a value of a parameter.
 use @std.syntax.{SyntaxHead, SyntaxType, made_type}
 use avra.{AvraFn_, AvraImpl_, AvraPostfix, parse_avra_rule_id_fn_, parse_avra_rule_id_postfix}
-use called.{AvraTypedFile as CalledFile}
+use called.{AvraCalled, AvraTypedFile as CalledFile}
 use features.generics.calls.{AvraLayers as CalledLayers, AvraTypedFile as GenericFile}
+use features.generics.inherited.{inherited_unfit}
 use features.generics.voices.{bound_unmet, self_static, self_unplaced}
 use filled_body.{AvraPackage as FilledPackage, AvraTypedFile as FilledFile}
 use filling_asks.{AvraAskedOf, AvraFillingLaw, filling_law}
@@ -22,10 +23,13 @@ export fn told_filled() -> AvraFillingLaw { AvraFillingLaw { asked: untold_at, u
 /// The name `told_filled` is filed by.
 export const TOLD_FILLED: string = "told_filled"
 
+/// The name `told_reached` is filed by.
+export const TOLD_REACHED: string = "told_reached"
+
 /// A trait's fn a body calls on a value of a parameter or of `Self`: its type implements the trait, and the default it takes
 /// stands over it.
 @filling_law
-export fn told_reached() -> AvraFillingLaw { AvraFillingLaw { asked: reached_at, unfit: reached_unfit } }
+export fn told_reached() -> AvraFillingLaw { AvraFillingLaw { asked: reached_at, unfit: (seen, a) -> reached_itself(seen, a) ?? inherited_unfit(seen, a) } }
 
 /// The path at `e` of `t`, read off the name `Self`.
 @law(parse_avra_rule_id_postfix)
@@ -58,7 +62,8 @@ fn untold_at(t: AvraTypedFile, e: int) -> List<AvraAskedOf> {
     [t.fn_asked(over_own(t, of), made_type(SELF_TYPE), name)]
 }
 
-/// The trait whose fn the call at `e` of `t` makes on a value of a parameter or of `Self`, and that type.
+/// The trait whose fn the call at `e` of `t` makes on a value of a parameter or of `Self`, that type, and what fills each
+/// parameter of the fn's own.
 fn reached_at(t: AvraTypedFile, e: int) -> List<AvraAskedOf> {
     let c? = t.called_at(e) else { return [] }
     let own? = c.receiver else { return [] }
@@ -66,7 +71,9 @@ fn reached_at(t: AvraTypedFile, e: int) -> List<AvraAskedOf> {
     if !(head is .Bound || head == SELF_TYPE) { return [] }
     let of? = t.seen.bound_giving(head, c.name) else { return [] }
     let named? = of.head() else { return [] }
-    [t.fn_asked(if t.trait_declared() == named { over_own(t, named) } else { of }, own, c.name)]
+    let on = if t.trait_declared() == named { over_own(t, named) } else { of }
+    let asked = t.fn_asked(on, own, c.name)
+    [asked with { types: asked.types.concat(t.own_fills(c, on)) }]
 }
 
 /// The trait `of`, which `t` declares, over its own parameters.
@@ -76,13 +83,21 @@ fn over_own(t: AvraTypedFile, of: SyntaxHead) -> SyntaxType { made_type(of, t.se
 fn filled_unfit(a: AvraAskedOf) -> AvraVoice? { AvraPackage { name: a.words[1] }.filled_astray(a.types[0], a.types[1], a.words[0]) }
 
 /// Why the fn `a` asks of cannot be called on its type: that does not implement the trait, or takes a body that cannot stand.
-fn reached_unfit(seen: AvraLayers, a: AvraAskedOf) -> AvraVoice? {
+export fn reached_itself(seen: AvraLayers, a: AvraAskedOf) -> AvraVoice? {
     let own = a.types[1]
     let of = a.types[0]
     if seen.implemented(own, of) == false { bound_unmet(a.words[0], SELF_TYPE.name(), avra_shown(own), avra_shown(of)) } else { filled_unfit(a) }
 }
 
 impl AvraTypedFile {
+    /// What the call `c` of a fn of the trait `on` fills each parameter of the fn's own with; none where one is not known.
+    fn own_fills(c: AvraCalled, on: SyntaxType) -> List<SyntaxType> {
+        let g? = self.trait_called(c, on) else { return [] }
+        let past = on.args().length
+        let known = [t! for i in past..g.scheme.names.length for t in [g.fills.get(i)] if t != null]
+        if known.length == g.scheme.names.length - past { known } else { [] }
+    }
+
     /// The fn `name` of the trait `of`, asked to stand over the type `own`.
     fn fn_asked(of: SyntaxType, own: SyntaxType, name: string) -> AvraAskedOf { AvraAskedOf { types: [of, own], words: [name, self.home_named(of) ?? ""] } }
 }
