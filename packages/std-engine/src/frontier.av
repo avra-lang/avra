@@ -750,10 +750,8 @@ impl Engine {
         let found = EngineFound {}
         let answers = [self.frontier_reached(h!, layout, reached, asked, held) ?? 0 for k in kept_keys(name, layout) for h in [self.store.named(k)] if h != null]
         asked.each((k) -> { let _ = self.traces_kept(k, held, reached, found) })
-        let missing: Cell<int> = Cell.new(0)
-        reached.each((h) -> { if !self.store.recorded(h) { missing.set(missing.get() + 1) } })
         let told = EngineFrontierTold {
-            missing: missing.get(),
+            missing: self.lost_among(reached),
             name: name,
             layout: layout,
             kept_ms: self.kept_ms(name, layout),
@@ -783,7 +781,7 @@ impl Engine {
 
     /// What the store tells of its frontiers, as it reaches: the name of each list and its blob, where one is kept.
     fn listing_reached() -> List<EngineHash> {
-        [h for k in [frontiers_key(), roots_key(), standing_key(), let_go_before_key()] for b in [self.store.named(k)] if b != null for h in [k, b!]]
+        [h for k in [frontiers_key(), roots_key(), standing_key(), let_go_before_key(), short_key()] for b in [self.store.named(k)] if b != null for h in [k, b!]]
     }
 
     /// The frontier kept under `name`, its chain folded.
@@ -806,22 +804,6 @@ impl Engine {
     fn frontier_names() -> List<string> {
         let saved? = self.named_blob(frontiers_key()) else { return [] }
         EngineFrontiers.from_saved(saved)?.names ?? []
-    }
-
-    /// WHETHER THE FRONTIER `name` IS RETIRED: the program it was the build of is gone from the disk (`program_stands`),
-    /// or nobody has kept it for long, or its room was wanted (`aged`). A retired frontier roots nothing, so a compaction lets go of what it alone reached; a
-    /// frontier kept before keepers were told is no one's to retire.
-    fn retired(name: string, layout: string = LAYOUT) -> bool { self.kept_no_more(self.keeper_of(name, layout)) }
-
-    /// Whether the keeper told under `key` keeps its frontier no more.
-    fn kept_no_more(key: EngineHash) -> bool {
-        let told? = self.store.named(key) else { return false }
-        // told and gone: a compaction let the frontier go, and its keeper with it
-        let saved? = self.store.blob(told) else { return true }
-        let keeper? = EngineKeeper.from_saved(saved) else { return false }
-        if self.aged(keeper.kept_ms) { return true }
-        let root? = keeper.root else { return false }
-        !program_stands(root)
     }
 
     /// Why a compaction begun now would stand back as the last one did: the room it lacked is lacking still, or a store it
@@ -855,15 +837,17 @@ impl Engine {
         EngineBegun { blob: blob, chain: chain, taken: taken, graph: graph }
     }
 
-    /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it — or, where none is whole, the
-    /// last run of `program` in any checkout, else of any program of its `kind`: what it held is held again, and what read an
-    /// input whose stamp moved, or that this program cannot ask, is let go.
-    fn resumed(name: string, root: string? = null, program: string? = null, kind: string? = null) {
-        let up? = self.begun_whole(frontier_named(name, root), root) ?? frontiers_shared(
-            name,
-            program,
-            kind,
-        ).find_map((s) -> self.begun_whole(s, null)) else { return }
+    /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it — or, where none is whole, the last
+    /// run `begun_upon` finds: what it held is held again, and what read an input whose stamp moved, or that this program cannot
+    /// ask, is let go.
+    fn resumed(
+        name: string,
+        root: string? = null,
+        program: string? = null,
+        kind: string? = null,
+        floor: string? = null,
+    ) {
+        let up? = self.begun_upon(name, root, frontiers_shared(name, program, kind), floor) else { return }
         let blob = up.blob
         let taken = up.taken
         self.revision.set(taken.revision + 1)
@@ -1093,6 +1077,7 @@ impl EngineCompaction {
             if shrunk != null { return self.stood(shrunk!) }
             match self.stepped() {
                 .Done(gone) -> {
+                    e.lacking_told(self.reached)
                     for set in [self.reached, self.asked, self.held, self.found.here] { set.freed() }
                     self.told_whole()
                     e.store.name(
@@ -1171,7 +1156,10 @@ impl EngineCompaction {
     /// trace that lost a read of its own among none of it.
     fn marked() {
         self.told()
-        if self.given_up.get() || self.engine.store.absent() == 0 || !self.engine.store.looked() { return }
+        if self.given_up.get() ||
+            self.engine.store.absent() == 0 ||
+            !self.engine.store.looked() ||
+            self.engine.lost_among(self.reached) == 0 { return }
         for f in self.engine.frontiers_told() {
             if f.missing == 0 || self.let_go(f) { continue }
             self.judged.put(

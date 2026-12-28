@@ -7,7 +7,7 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine}
 use @std.engine.frontier.{EngineKeeper}
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
-use @std.engine.layouts.{LAYOUTS}
+use @std.engine.layouts.{LAYOUT, LAYOUTS}
 use @std.engine.stale_roots.{PRESSED_SECS, ROOM_LEAST, UNUSED_SECS}
 use @std.time.{wall_secs}
 
@@ -194,6 +194,22 @@ impl Engine {
         [k for n in self.frontier_names() for l in LAYOUTS for k in [self.keeper_of(n, l)] if retired(frontier_key(n, l), k) &&
             self.store.named(frontier_key(n, l)) != null &&
             self.store.named(k) != null]
+    }
+
+    /// WHETHER THE FRONTIER `name` IS RETIRED: the program it was the build of is gone from the disk (`program_stands`),
+    /// or nobody has kept it for long, or its room was wanted (`aged`). A retired frontier roots nothing, so a compaction lets go of
+    /// what it alone reached; a frontier kept before keepers were told is no one's to retire.
+    fn retired(name: string, layout: string = LAYOUT) -> bool { self.kept_no_more(self.keeper_of(name, layout)) }
+
+    /// Whether the keeper told under `key` keeps its frontier no more.
+    fn kept_no_more(key: EngineHash) -> bool {
+        let told? = self.store.named(key) else { return false }
+        // told and gone: a compaction let the frontier go, and its keeper with it
+        let saved? = self.store.blob(told) else { return true }
+        let keeper? = EngineKeeper.from_saved(saved) else { return false }
+        if self.aged(keeper.kept_ms) { return true }
+        let root? = keeper.root else { return false }
+        !program_stands(root)
     }
 
     /// Whether what was last kept at `ms` of the wall clock is kept no more: for its age, or for the room it held.

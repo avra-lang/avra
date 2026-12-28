@@ -1,0 +1,123 @@
+//! A STORE THAT BEGAN SHORT: handed out with the last run of a program and few of its traces. Another program begins from that
+//! run, and a blob it lost is made again by the question that kept it, no other.
+use @std.engine.engine.{Engine, engine, in_force, traces_key}
+use @std.engine.short.{short_told}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{definitions, question}
+use @std.engine.store.{EngineMemoryStore, EnginePath, EngineStore, disk_store, memory_store}
+use @std.test.{case_dir, same}
+
+const PIECES: int = 6
+
+/// A blob a question keeps beside its answer, which names it.
+@question
+fn short_piece(i: int) -> EngineHash { in_force().kept("piece ${i}".bytes()) }
+
+/// Every piece, joined.
+@question
+fn short_all() -> string { [short_text(i) for i in 0..PIECES].join(", ") }
+
+/// The text of piece `i`, asked again where the store lost it.
+fn short_text(i: int) -> string {
+    let b? = in_force().blob_named(short_piece(i)) else { return short_text(i) }
+    b.text() ?? "no text"
+}
+
+/// How many questions a run of `program` over `store` works out, begun from its own last run or from that of `first`, and what
+/// it answers: every piece's text read, whatever is held of the whole.
+fn short_run(store: dyn EngineStore, program: string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let e = in_force()
+    e.resumed("run", root: "/of/${program}", program: program, floor: "first")
+    let whole = short_all()
+    let read = [short_text(i) for i in 0..PIECES].join(", ")
+    let worked = e.worked().length
+    e.kept_frontier("run", root: "/of/${program}", program: program)
+    "${worked}${if whole == read { "" } else { " apart" }}"
+}
+
+/// Each of `keys` names nothing in `store` from here on.
+fn untraced(store: EngineMemoryStore, keys: List<EngineHash>) { store.names.set(store.names.get().filter((n) -> !keys.contains(n.key))) }
+
+/// A store the program `first` ran over, and where `short`, handed out without the traces of any question.
+fn short_store(short: bool) -> EngineMemoryStore {
+    let store = memory_store()
+    let _ = short_run(store, "first")
+    if short {
+        let e = Engine.opened(store, definitions())
+        e.resumed("run", program: "first")
+        untraced(store, [traces_key(h.key) for h in e.every_held()])
+        short_told(store)
+    }
+    store
+}
+
+/// What a run of another program over that store works out, one of the pieces lost where `lost`, and what the run after it does.
+fn short_begun(short: bool, lost: bool) -> string {
+    let store = short_store(short)
+    if lost { store.let_go(store.kept("piece 2".bytes())) }
+    "${short_run(store, "second")}, ${short_run(store, "second")}"
+}
+
+/// What a compaction of the store in `dir` says: the frontiers it let go whole, and how many records the store is told to lack after.
+fn short_compacted(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    let job = e.compacting()
+    if job.ended() == null { return "stood back" }
+    let lacks = e.lacking()
+    let told = if lacks == null { "nothing" } else { "${lacks!.records.length}${if lacks!.unread { " unread" } else { "" }}" }
+    "let go ${job.lost.get().length}, lacks ${told}"
+}
+
+/// The traces of what the first program's frontier in `dir` holds told to lie where nothing does, of `most` questions from the one at `from` on;
+/// and the store told that it began so, where `told`.
+fn short_cut(dir: EnginePath, from: int, most: int, told: bool) {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    e.resumed("run", program: "first")
+    for h in e.every_held().filter(!it.answer.of_ran()).drop(from).take(most) { store.name(traces_key(h.key), hash("lost ${h.key.spelled()}".bytes())) }
+    if told { short_told(store) }
+}
+
+/// One run of `program` over the store in `dir`: how many questions it works out.
+fn short_ran(dir: EnginePath, program: string) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    short_run(store, program)
+}
+
+/// What the store in `dir` keeps of a first run whose traces it was never handed, `told` so or not: what its compaction says, and how
+/// many questions another program's run works out after.
+fn short_swept(name: string, told: bool) -> string {
+    let dir = EnginePath("${case_dir()}/${name}")
+    let _ = short_ran(dir, "first")
+    short_cut(dir, 0, PIECES + 1, told)
+    "${short_compacted(dir)}; ${short_ran(dir, "second")}"
+}
+
+/// The same store once a compaction wrote down what it lacks and then lost one trace more: what each compaction says, the second of a store
+/// that lost nothing since.
+fn short_lost_after() -> string {
+    let dir = EnginePath("${case_dir()}/after")
+    let _ = short_ran(dir, "first")
+    short_cut(dir, 0, 3, true)
+    let first = short_compacted(dir)
+    let again = short_compacted(dir)
+    short_cut(dir, 3, 1, false)
+    "${first}; ${again}; ${short_compacted(dir)}"
+}
+
+spec "a store that began short" {
+    then "a program with no run of its own begins from the first's" { same(short_begun(false, false), "0, 0") }
+    then "and so it does where the traces were left out" { same(short_begun(true, false), "0, 0") }
+    then "a blob it lost is made again by the question that kept it, and by none beside it" { same(short_begun(true, true), "1, 0") }
+}
+
+spec "a compaction of a store that began short" {
+    then "one never told so lets its frontiers go whole for the traces that lie nowhere" { same(short_swept("untold", false), "let go 1, lacks nothing; 7") }
+    then "one told so keeps them, and writes down what it lacks" { same(short_swept("told", true), "let go 0, lacks 7; 0") }
+    then "what is lost after that is lost, as in every store" { same(short_lost_after(), "let go 0, lacks 3; let go 0, lacks 3; let go 1, lacks nothing") }
+}

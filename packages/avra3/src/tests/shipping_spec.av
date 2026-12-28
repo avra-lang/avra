@@ -1,0 +1,116 @@
+// What ships with a compiler moves no answer: a program begun from it is told what it is told over an empty store, whatever the
+// pack was cut to.
+use std_root.{STD_ROOT}
+use tested.{standing}
+use work.{ALONE, STORE}
+use @std.engine.engine.{Engine}
+use @std.engine.marks.{definitions}
+use @std.engine.packed.{EngineRecordKind}
+use @std.engine.placed.{STORE_PLACE}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+use @std.io.{list_dir, make_dirs}
+use @std.path.{dir_of}
+use @std.process.{cmd, minimal, tool, tool_at}
+use @std.test.{case_dir, must, same, write_file}
+
+/// The program `name` of this case, its source `source`: where it stands.
+fn program(name: string, source: string) -> string {
+    let at = "${case_dir()}/${name.split("/").last()!}"
+    write_file("${at}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
+    write_file("${at}/src/main.av", source)
+    at
+}
+
+/// What the compiler this test was made by says of the program at `at`, asked to `verb` it over the store `store` of this case, its std
+/// packages under `std` or its own; the lines that count what was done, and where it was put, apart.
+fn said(verb: string, at: string, store: string, std: string? = null) -> string {
+    let by = standing()
+    let given = minimal()
+        .with_var("HOME", case_dir())
+        .with_var(STD_ROOT, std ?? by.std)
+        .with_var(ALONE, "1")
+        .with_var(STORE_PLACE, "${case_dir()}/${store}")
+    match (cmd(tool_at("avra3", by.compiler), [verb, at]) with { env: given }).outcome() {
+        .Ok(o) -> [l for l in (o.out.stdout + o.out.stderr).split("\n") if !l.contains(" worked") && !l.is_empty()]
+            .join("\n"),
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// The store `named` of this case, whose compiler calls its root `root`.
+fn opened_at(named: string, root: string) -> EngineDiskStore { disk_store(EnginePath("${case_dir()}/${named}/${STORE}/${root}")) }
+
+/// The store `whole` of this case cut to no kind of record but what always ships, as the store `into`: how many kinds of record a program at
+/// `at`, built over it with its std under `std` or this test's own, had to make again.
+fn cut(whole: string, into: string, at: string, std: string? = null) -> int {
+    let root = must(list_dir("${case_dir()}/${whole}/${STORE}"))[0]
+    let kinds: Map<EngineRecordKind, bool> = {}
+    let job = Engine.opened(opened_at(whole, root), definitions()).compacting()
+    let pack = opened_at(into, root)
+    let packed = job.packed_into(pack, kinds)
+    pack.closed()
+    let _ = said("build", at, into, std)
+    let run = opened_at(into, root)
+    defer run.closed()
+    job.kinds_missed(packed.holds, run).length
+}
+
+/// The std packages this test's compiler reads, `named` for this case, `@std/text` with each of `files` more, a number the fn of its name
+/// answers: where they stand.
+fn std_of(named: string, files: Map<string, int>) -> string {
+    let from = standing().std
+    let at = "${case_dir()}/std-${named}"
+    let into = "${at}/packages"
+    let _ = must(make_dirs(into))
+    let linked = [must(list_dir(from)).filter(it != TEXT).map("${from}/${it}"), [into]].flatten()
+    let _ = must(cmd(must(tool("ln")), ["-s"].concat(linked)).run())
+    let _ = must(cmd(must(tool("ln")), ["-s", "${dir_of(from)}/runtime", "${at}/runtime"]).run())
+    let _ = must(cmd(must(tool("cp")), ["-R", "${from}/${TEXT}", into]).run())
+    for name, n in files {
+        write_file(
+            "${into}/${TEXT}/src/${name}.av",
+            "/// A number.\nexport fn ${name}() -> int { ${n} }\n",
+        )
+    }
+    into
+}
+
+/// The directory of the std package that `std_of` lays files in.
+const TEXT: string = "std-text"
+
+const REACHES: string = "use @std.text.{parse_int}\n\n/// The number `s` says.\nfn read(s: string) -> int { parse_int(s) ?? 0 }\n\nprintln(\"\${read(\"4\")}\")\n"
+
+const MORE: string = "use @std.text.{more}\n\nprintln(\"\${more()}\")\n"
+
+const MOST: string = "use @std.text.{most}\n\nprintln(\"\${most()}\")\n"
+
+const MISTAKEN: string = "use @std.text.{parse_int, unhex}\n\n/// Half of what `s` says.\nfn half(s: string) -> int { parse_int(s) / 2 }\n\nlet n: string = half(\"4\")\nprintln(\"\${nowhere} \${unhex(3)}\")\n"
+
+spec "a program begun from what ships with its compiler" {
+    then "is told by a check and by a build what it is told over an empty store, though all but the answers was left out" {
+        let _ = said("build", program("@std/pack", REACHES), "whole")
+        let missed = cut("whole", "short", program("other", REACHES))
+        let wrong = program("wrong", MISTAKEN)
+        let apart = [verb for verb in ["check", "build"] if said(verb, wrong, "short") != said(verb, wrong, "${verb}ed")]
+        let refusals = said("check", wrong, "short").split("= help:").length - 1
+        same("${missed > 0} ${refusals} ${apart.length}", "true 4 0")
+    }
+    then "runs the std that stands here, not the one what ships was made of: a file edited, one added and one taken away" {
+        let made_of = std_of("made", {"more": 7})
+        let edited = std_of("edited", {"more": 8})
+        let added = std_of("added", {"more": 7, "most": 9})
+        let _ = said("build", program("@std/pack", MORE), "whole", made_of)
+        let known = program("known", MORE)
+        let _ = cut("whole", "short", known, made_of)
+        same(
+            [
+                said("run", program("edited", MORE), "short", edited),
+                said("run", known, "short", edited),
+                said("run", program("added", MOST), "short", added),
+                "${said("run", program("taken", MORE), "short", std_of("taken", {})).contains("declares no `more`")}",
+                said("run", known, "short", made_of),
+            ].join(" "),
+            "8 8 9 true 7",
+        )
+    }
+}

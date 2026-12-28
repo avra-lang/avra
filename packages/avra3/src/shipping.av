@@ -1,0 +1,192 @@
+//! THE ANSWERS THAT SHIP WITH THIS COMPILER, MADE BY IT (std-engine's shipped.av says how they are taken, packed.av which they are). A program that
+//! reaches most of std is built over an empty store, and what that learned is cut to what builds of the other programs of the short list
+//! look for (`packages/avra3/shipping`): each reads its std elsewhere, as a user's does, and the pack is done once none of them misses any.
+//! It begins from the kinds the pack before it shipped, so it is mostly done at the first look.
+use @std.engine.frontier.{EngineCompaction}
+use @std.engine.hash.{EngineHashes}
+use @std.engine.marks.{definitions}
+use @std.engine.packed.{EnginePacked, EngineRecordKind}
+use @std.engine.placed.{STORE_PLACE}
+use @std.engine.print.{own_print}
+use @std.engine.shipped.{HOLDING, MADE_BY, begun_from, shipped_dir}
+use @std.engine.store.{EnginePath, disk_store, store_under}
+use @std.engine.engine.{Engine}
+use @std.io.{list_dir, make_dirs, removed_tree, renamed, text_at, write_text}
+use @std.path.{dir_of, file_name, joined_path}
+use @std.process.{Command, Env, Exit, this_program, tool}
+use @std.text.{lines, text_before}
+use @std.time.{secs}
+use work.{ALONE, STORE}
+use std_root.{STD_ROOT}
+
+/// The argument of a build that asks for what ships with this compiler.
+export const SHIPS: string = "link=shipped"
+
+/// The program of the short list whose last run ships: the others are what it is tried on.
+const WHOLE: string = "all"
+
+/// How often the pack is cut at most: each time, a kind of record more ships, and what one hides the next look finds.
+const LOOKS_MOST: int = 12
+
+/// How long one build may take, in seconds.
+const BUILD_SECS: int = 600
+
+/// The file of what ships that names, a line each, the kinds of record it was cut to.
+const KINDS: string = "kinds"
+
+/// A program of the short list, and what is asked of it.
+type ProgramAsked = { program: string, verb: string }
+
+/// A pack being made: `std`, the std packages it is made of, the runtime beside them; `at`, the directory all of it is done in; `root`, what this compiler
+/// calls the root of its store.
+type Packing = { std: string, at: string, root: string }
+
+/// What ships with this compiler made (`shipping_made`) and told: the status of the build that asked.
+export fn shipping_told(std: string) -> int {
+    match shipping_made(std) {
+        .Ok(said) -> {
+            println(said)
+            0
+        },
+        .Err(why) -> {
+            eprintln("nothing ships with this compiler: ${why}")
+            1
+        },
+    }
+}
+
+/// What ships with this compiler made of the std packages under `std` and laid beside its binary, in place of what lay there: what is
+/// said of it, or why there is none.
+fn shipping_made(std: string) -> Result<string, string> {
+    let pack? = shipped_dir() else { fail "nothing says where this compiler lies" }
+    let own? = own_print() else { fail "this compiler cannot read its own binary" }
+    let at = "${pack}.making"
+    emptied(at)?
+    let work = Packing { std: std, at: at, root: file_name(store_under(at, STORE).of) }
+    copied(std, work.elsewhere())?
+    copied(joined_path(dir_of(std), "runtime"), joined_path(dir_of(work.elsewhere()), "runtime"))?
+    work.asked("build", WHOLE, "whole", std)?
+    let said = work.cut(own, lines(text_at(joined_path(pack, KINDS)) ?? ""))?
+    let _ = removed_tree(pack) catch e -> { fail e.describe().message }
+    let _ = renamed(work.pack(), pack) catch e -> { fail e.describe().message }
+    let _ = removed_tree(at) catch _ -> at
+    .Ok("${said}: ${pack}")
+}
+
+impl Packing {
+    /// Where the pack is laid until it is done.
+    fn pack() -> string { joined_path(self.at, "pack") }
+
+    /// Where the std packages lie that the programs it is tried on read, the runtime beside them.
+    fn elsewhere() -> string { joined_path(self.at, "elsewhere/packages") }
+
+    /// The store under the directory `named` here.
+    fn store(named: string) -> EnginePath { EnginePath(joined_path(self.at, "${named}/${STORE}/${self.root}")) }
+
+    /// The program `program` of the short list, copied to where none stood, built or checked, as `verb` says, over the store
+    /// under `named`, its std under `std`.
+    fn asked(verb: string, program: string, named: string, std: string) -> Result<string, string> {
+        let here = joined_path(self.at, "program")
+        emptied(here)?
+        let root = joined_path(here, program)
+        copied(joined_path(self.std, "avra3/shipping/${program}"), root)?
+        let job = Command {
+            tool: this_program(),
+            args: [verb, root],
+            env: Env
+                .Inherit([])
+                .with_var(STD_ROOT, std)
+                .with_var(STORE_PLACE, joined_path(self.at, named))
+                .with_var(ALONE, "1"),
+            timeout: secs(BUILD_SECS),
+        }
+        match job.outcome() {
+            .Ok(o) -> if o.exit is .Clean { .Ok(o.out.stdout) } else { .Err("the ${verb} of `${program}` failed: ${o.out.stderr.trim()}") },
+            .Err(e) -> .Err("the ${verb} of `${program}` failed: ${e.describe().message}"),
+        }
+    }
+
+    /// The whole store cut to `kinds` and to each kind a program of the short list still misses, until none does: how much ships.
+    fn cut(own: string, kinds: List<string>) -> Result<string, string> {
+        let whole = Engine.opened(disk_store(self.store("whole")), definitions())
+        let job = whole.compacting()
+        mut ships: Map<EngineRecordKind, bool> = {}
+        for k in kinds { ships.set(EngineRecordKind(k), true) }
+        for look in 1..LOOKS_MOST + 1 {
+            let packed = self.laid(job, ships, own)?
+            let missed = self.missed(job, packed.holds, own)?
+            packed.holds.freed()
+            if missed.is_empty() {
+                written(
+                    joined_path(self.pack(), KINDS),
+                    ["${k}" for k in ships.keys()].sorted_by(text_before).join("\n"),
+                )?
+                whole.store.closed()
+                return .Ok(
+                    "${packed.blobs} blobs of ${packed.octets / 1000000} MB and ${packed.names} names, ${ships.length} kinds of record, done at look ${look}",
+                )
+            }
+            for k in missed { ships.set(k, true) }
+        }
+        .Err(
+            "what ships still lacks what a build of the short list looks for after ${LOOKS_MOST} looks",
+        )
+    }
+
+    /// The pack laid with what ships of the whole store: the directories of a store that hold its records, and whose they are.
+    fn laid(job: EngineCompaction, ships: Map<EngineRecordKind, bool>, own: string) -> Result<
+        EnginePacked,
+        string,
+    > {
+        emptied(self.pack())?
+        emptied(joined_path(self.at, "cut"))?
+        let into = self.store("cut")
+        let store = disk_store(into)
+        let packed = job.packed_into(store, ships)
+        store.closed()
+        emptied(joined_path(self.pack(), STORE))?
+        for d in HOLDING { let _ = renamed(joined_path(into.of, d), joined_path(self.pack(), "${STORE}/${d}")) catch e -> { fail e.describe().message } }
+        written(joined_path(self.pack(), MADE_BY), own)?
+        .Ok(packed)
+    }
+
+    /// Each kind of record a build or a check of some program of the short list, over a store begun from the pack that `holds` what it holds, made again.
+    fn missed(job: EngineCompaction, holds: EngineHashes, own: string) -> Result<
+        List<EngineRecordKind>,
+        string,
+    > {
+        mut all: List<EngineRecordKind> = []
+        let listed = list_dir(joined_path(self.std, "avra3/shipping")) catch e -> { fail e.describe().message }
+        for a in [ProgramAsked { program: p, verb: v } for p in listed if p != WHOLE for v in ["build", "check"]] {
+            emptied(joined_path(self.at, "run/${STORE}"))?
+            if !(begun_from(self.pack(), STORE, self.store("run"), own) is .Taken(_)) { fail "a store does not begin from the pack" }
+            self.asked(a.verb, a.program, "run", self.elsewhere())?
+            let run = disk_store(self.store("run"))
+            all = all.concat(job.kinds_missed(holds, run))
+            run.closed()
+        }
+        .Ok(all.distinct())
+    }
+}
+
+/// The directory `dir` with nothing in it.
+fn emptied(dir: string) -> Result<string, string> {
+    let _ = removed_tree(dir) catch e -> { fail e.describe().message }
+    let made = make_dirs(dir) catch e -> { fail e.describe().message }
+    .Ok(made)
+}
+
+fn written(path: string, text: string) -> Result<string, string> {
+    let at = write_text(path, text) catch e -> { fail e.describe().message }
+    .Ok(at)
+}
+
+/// The directory `from` with all it holds copied to `into`, which does not stand.
+fn copied(from: string, into: string) -> Result<string, string> {
+    let _ = make_dirs(dir_of(into)) catch e -> { fail e.describe().message }
+    let cp = tool("cp") catch e -> { fail e.describe().message }
+    match Command { tool: cp, args: ["-R", from, into], timeout: secs(BUILD_SECS) }.run() {
+        .Ok(_) -> .Ok(into),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}

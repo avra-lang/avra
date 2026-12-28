@@ -1,0 +1,80 @@
+//! WHAT SHIPS WITH A COMPILER, taken by the first store of its name and by no other.
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.shipped.{EngineBegan, MADE_BY, begun_from}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{list_dir, make_dirs, read_bytes, write_text}
+use @std.test.{case_dir, must, same}
+
+/// A directory of the case's own with a pack made by the compiler `made_by`, which ships for the store `s` a small blob and a big one.
+type Shipping = { dir: string, small: EngineHash, big: EngineHash }
+
+fn shipping(name: string, made_by: string) -> Shipping {
+    let dir = "${case_dir()}/${name}"
+    let whole = disk_store(EnginePath("${dir}/pack/s"))
+    let small = whole.kept("small".bytes())
+    let big = whole.kept([i % 251 for i in 0..100000].bytes()!)
+    whole.closed()
+    must(write_text("${dir}/pack/${MADE_BY}", made_by))
+    must(make_dirs("${dir}/stores"))
+    Shipping { dir: dir, small: small, big: big }
+}
+
+impl Shipping {
+    /// The store `s` begun from it by the compiler `own`: what came of it.
+    fn begun(own: string?) -> string {
+        match begun_from("${self.dir}/pack", "s", self.store(), own) {
+            .Stood -> "stood",
+            .Bare -> "bare",
+            .Taken(files) -> "taken ${files}",
+            .Foreign -> "foreign",
+            .Refused(_) -> "refused",
+        }
+    }
+
+    fn store() -> EnginePath { EnginePath("${self.dir}/stores/s-form") }
+
+    /// Which of the two blobs the store holds, and what else stands beside it.
+    fn holds() -> string {
+        let store = disk_store(self.store())
+        defer store.closed()
+        let beside = [n for n in must(list_dir("${self.dir}/stores")) if n != "s-form"]
+        "${store.blob(self.small)?.text() ?? "none"} ${store.blob(self.big)?.length ?? 0} ${beside.length}"
+    }
+
+    /// What every file that ships is, by its octets.
+    fn ships() -> string {
+        [hash(must(read_bytes("${self.dir}/pack/s/${d}/${n}"))).spelled() for d in ["segments", "blobs"] for n in must(list_dir("${self.dir}/pack/s/${d}"))]
+            .join(" ")
+    }
+}
+
+spec "what ships with a compiler" {
+    then "the first store of its name begins with it whole, nothing left beside" {
+        let s = shipping("first", "me")
+        same("${s.begun("me")}, ${s.holds()}", "taken 2, small 100000 0")
+    }
+    then "a store that stands is not added to" {
+        let s = shipping("second", "me")
+        let first = s.begun("me")
+        same("${first}, ${s.begun("me")}", "taken 2, stood")
+    }
+    then "none of what another compiler made is taken" {
+        let s = shipping("foreign", "another")
+        same("${s.begun("me")}, ${s.begun(null)}, ${s.holds()}", "foreign, foreign, none 0 0")
+    }
+    then "a compiler nothing ships with begins a store with nothing" {
+        same(
+            "${begun_from("${case_dir()}/nowhere", "s", EnginePath("${case_dir()}/bare"), "me") is .Bare}",
+            "true",
+        )
+    }
+    then "what is written to the store after is written to none of what ships" {
+        let s = shipping("after", "me")
+        let before = s.ships()
+        let _ = s.begun("me")
+        let store = disk_store(s.store())
+        for i in 0..200 { let _ = store.kept("one more ${i}".bytes()) }
+        store.closed()
+        same(s.ships(), before)
+    }
+}
