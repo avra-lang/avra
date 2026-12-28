@@ -696,6 +696,58 @@ linked_from_any() { # <dir> <root> <names> <commit>
 }
 # THE POOL'S PACKS: a part of there.sh in a file of its own. A tree's there.sh reads it from beside itself; the one a runner starts with holds
 # it (`remote/publish.av`), so a runner is given no file more.
+# Whoever reads this file alone has no there.sh to say where it stands.
+SELF=${SELF:-$BASH_SOURCE}
+# A LANDING'S RELEASE, MADE AND TRIED ONCE IT STANDS ON THE TRUNK: a part of there.sh in a file of its own, which packs.sh reads.
+#   release-tried <key>   the release of the tree the asking run stands in, by that tree's install/make.sh, tried on bare systems by its
+#                         install/bare.sh and put in the pool as <key>'s: 0 where every system was tried whole and nothing went wrong
+# IT IS GIVEN OUT TO NOBODY. The pool keeps it encrypted, and it is signed by a key of the pool's own, which no installer a user has
+# knows. That key is made with the LLVM it signs too and kept beside it, so an LLVM is made once for as long as its script stands.
+# A name in the pool says that it is an `after-` or the `base-` it is made over, and a key: the pool's names are for all to read.
+RELEASES_KEPT=2
+# Where a release of the pool's own says it comes from: the machine that tries it.
+RELEASE_FROM=http://127.0.0.1:8099
+# The newest name of the pool's that begins by <begin>, without the number of its one part.
+release_newest() { pool_names | cut -d' ' -f2 | grep -F "$1" | grep -m 1 "^$1" | sed 's/[.]0$//'; } # <begin>
+# What the pool holds as <name> unpacked in <dir>.
+release_down() ( set -o pipefail; pool_down "$1.0" | penc -d | tar xf - -C "$2" ) 2>/dev/null # <name> <dir>
+# <what...> of <dir> sent as <name>, and of those that begin by <begin> all but the <kept> newest let go of. What was not encrypted by the
+# pool's key is sent nowhere, whatever its making ended by: only `openssl enc` begins its work by that word and a salt.
+release_up() { # <name> <begin> <kept> <dir> <what...>
+  local name=$1 begin=$2 kept=$3 dir=$4; shift 4
+  : > "$dir/part.000"
+  ( set -o pipefail; [ -n "$(pool_key)" ] && tar cf - -C "$dir" "$@" | penc > "$dir/part.000" ) && [ "$(head -c 8 "$dir/part.000")" = Salted__ ] ||
+    { echo "WRONG $name was not encrypted, so it is laid nowhere"; return 1; }
+  part_up "$dir" "$name" 0 || { echo "WRONG $name did not go up"; return 1; }
+  pool_off $(pool_names | cut -d' ' -f2 | grep "^$begin" | tail -n +$((kept + 1)))
+}
+# What stands in <dir> gone, and the containers that still read it: a run that is stopped tells none of its own.
+release_over() { # <dir>
+  local c; for c in $($DOCKER ps -q 2>/dev/null); do ! $DOCKER inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$c" 2>/dev/null | grep -qF "$1/" || $DOCKER kill "$c" > /dev/null 2>&1; done
+  emptied "$1"
+}
+release_tried() { # <key>
+  local key=$1 w had made base s t0 install=packages/avra3/install
+  pool_there || { echo "release-tried $key: this runner's boot holds no pool" >&2; return 1; }
+  cd "$TREE" || return 1
+  if [ -z "${DOCKER:-}" ]; then DOCKER=docker; ! lays_tree || DOCKER="sudo -n docker"; fi; export DOCKER
+  # a container sees a folder of the disk's own, and never the tree as this run is laid over it
+  t0=$(date +%s); mkdir -p "$NAMED"; w=$(mktemp -d "$NAMED/release.XXXXXX"); trap "release_over '$w'" EXIT
+  mkdir "$w/tree" "$w/out"; cp -R $(sed -n "s/^TREE='\(.*\)'\$/\1/p" $install/make.sh) "$w/tree/" || return 1
+  had=$(release_newest base-); [ -z "$had" ] || release_down "$had" "$w" || echo "release-tried $key: the LLVM the pool keeps did not come whole, so one is made"
+  openssl pkey -in "$w/key.pem" -noout 2>/dev/null || openssl genpkey -algorithm ed25519 -out "$w/key.pem"
+  sh "$w/tree/$install/make.sh" "$key" "$w/key.pem" "$RELEASE_FROM" "$w/out" 2>&1; s=$?
+  # what is dear is kept whatever became of the release
+  made=$(cd "$w/out/llvm" 2>/dev/null && ls -t -- *.sig 2>/dev/null | head -n 1)
+  base=base-$(printf %s "${made%%.tar*}" | sha256sum | cut -c1-16)
+  if [ -n "$made" ] && [ "$base" != "$had" ]; then release_up "$base" base- 1 "$w" key.pem "out/llvm/${made%.sig}" "out/llvm/$made"; fi
+  [ $s = 0 ] || { echo "RED: no release was made of $key"; return 1; }
+  sh "$w/tree/$install/bare.sh" "$w/out" 2>&1 | tee "$w/out/tried"; s=${PIPESTATUS[0]}
+  release_up "after-$key" after- "$RELEASES_KEPT" "$w" $(cd "$w" && ls -d out/* | grep -vx out/llvm) || s=1
+  echo "$([ "$s" = 0 ] && echo green || echo RED): $(tail -n 1 "$w/out/tried"); $(sed -n 's/^size //p' "$w"/out/newest/*.list) octets of $key, signed by the pool's own key and given out to nobody, in $(($(date +%s) - t0)) s"
+  return "$s"
+}
+
 # Of how many packs a root is made at the most before the next put is whole, which their size mostly says first; and how long a part that nothing names is taken for one of a put under way, in seconds.
 PACKS_MOST=${WARM_PACKS_MOST:-16}; PART_UNNAMED_S=3600
 # What each pack laid here brought, by its name.
@@ -1670,7 +1722,7 @@ counted() { # <verb> <words...>
 0 0 trunk-first trunk_first store_first stores stores_looked
 0 1 roomy roomy_held stop
 1 1 answers-off cancel checked_own compiler compilers-shared ended files made own-down save store-have store-put took
-1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built
+1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried
 1 2 answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
@@ -1745,7 +1797,7 @@ case $1 in
   trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
-  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
+  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;;
   store-beside) store_beside "$2" "$3" "${4:-}" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
   store_based) store_based "$2" ;;
