@@ -948,7 +948,8 @@ graphs_laid() ( # <compiler> <store> <root> <dir>
   local n=0 laid= owed= d of word log=$2/engine3/$3/laying.log
   for d in "$TREE"/packages/*/.avra-cache "$TREE"/packages/*/.avra-cache/tool/*; do
     d=${d%/.avra-cache}; case $d in */run-*) continue ;; esac; [ -d "$d" ] || continue
-    for of in build check; do
+    # a check's is `check` in a store of an older compiler: a name nothing is kept under owes nothing
+    for of in build check checked; do
       n=$((n + 1)); : > "$log"
       TMPDIR=$4 AVRA_MACHINE_STORE_DIR=$2 "$1" --graph-aside $of "$d" > /dev/null 2>&1 < /dev/null
       left_alone "TMPDIR=$4" || return 1
