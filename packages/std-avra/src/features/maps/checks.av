@@ -1,8 +1,9 @@
-//! MAPS' TYPING LAW: a map, and a set, files by a type of key: said where the type is written, and where it is learned of
-//! what a literal or a call holds.
+//! MAPS' TYPING LAW: a map, and a set, files by a type of key: said where the type is written, where a type that holds one
+//! is filled, and where it is learned of what a literal or a call holds.
 //!
-//! COST: one read of the key of each map and set type written, and of the type of each map literal and of each call that
-//! makes one; one pass over the definition's written types where a literal's keys are refused.
+//! COST: one read of the key of each map and set type written, of the parts of each declared type written with arguments, and of the
+//! type of each map literal and of each call that makes one; one pass over the definition's written types where a literal's keys are refused.
+use @std.engine.marks.{whole}
 use avra.{
     AvraPostfix,
     AvraTy_atom,
@@ -11,20 +12,32 @@ use avra.{
     parse_avra_rule_id_ty_atom,
 }
 use called.{AvraTypedFile as CalledFile}
-use keyed.{AvraLaying as KeyedLaying}
+use features.maps.voices.{instance_unkeyed}
+use items.{avra_shown}
+use keyed.{AvraLaying as KeyedLaying, KEYED}
 use laws.{AvraFault, law}
-use layouts.{MAP}
 use type_names.{type_opens, type_written}
 use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
-use @std.syntax.{SyntaxHead, SyntaxType}
-
-/// The types that file what they hold by a key.
-const KEYED: List<SyntaxHead> = [MAP, SyntaxHead.Named("Set", [])]
+use @std.syntax.{SyntaxHead, SyntaxType, head_named, made_type}
 
 /// The map or set type written at `e` of `t`, its keys no type of key.
 @law(parse_avra_rule_id_ty_atom)
 fn type_unkeyed(t: AvraTypedFile, e: int) -> List<AvraFault> { t.unkeyed_at(e, t.keyed_written(e)) }
+
+/// The declared type written at `e` of `t` with arguments that make the keys of a map or a set it holds no type of key.
+@law(parse_avra_rule_id_ty_atom)
+@whole("a type files by what every part of it files by")
+fn filled_unkeyed(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let of? = t.filled_written(e) else { return [] }
+    let laying = t.seen.laying()
+    let key? = laying.key_unfiled(of) else { return [] }
+    let why? = laying.key_refused(key) else { return [] }
+    // one an argument holds is said of the argument, and one no argument gives where the type is declared
+    let texts = made_type(of.head()!, of.args().map((_a) -> made_type(head_named("string"))))
+    if of.args().any((a) -> laying.key_unfiled(a) != null) || laying.key_unfiled(texts) != null { return [] }
+    [AvraFault { at: e, voice: instance_unkeyed(avra_shown(of), key, why) }]
+}
 
 /// The map literal at `e` of `t`, its keys no type of key.
 @law(parse_avra_rule_id_map)
@@ -38,16 +51,36 @@ fn made_unkeyed(t: AvraTypedFile, e: int) -> List<AvraFault> {
 }
 
 impl AvraTypedFile {
+    /// The type the atom at `e` writes with its arguments, present where it may be absent; none where it writes none, or its
+    /// head is none that is `asked`.
+    fn argued(e: int, asked: fn(SyntaxHead) -> bool) -> SyntaxType? {
+        let a = AvraTy_atom { tree: self.meant.tree, at: e }
+        let name? = a.name() else { return null }
+        if a.targs() == null || !asked(self.head(name)) { return null }
+        let ty = type_written(self, self.meant.tree, e)
+        if ty.nullable() { ty.args()[0] } else { ty }
+    }
+
+    /// The declared type the atom at `e` writes with its arguments; none for any other, nor for one an argument of which names
+    /// a type parameter, which waits on what fills it.
+    fn filled_written(e: int) -> SyntaxType? {
+        let read? = self.argued(e, (h) -> !KEYED.contains(h) && self.seen.any(h, it.lays)) else { return null }
+        if read.heads().any((h) -> type_opens(self, e, h)) { null } else { read }
+    }
+
     /// The map or set type the atom at `e` writes with its arguments; none for any other, nor for one whose keys are of a type
     /// parameter, which wait on what fills it.
     fn keyed_written(e: int) -> SyntaxType? {
-        let tree = self.meant.tree
-        let a = AvraTy_atom { tree: tree, at: e }
-        let name? = a.name() else { return null }
-        if a.targs() == null || !KEYED.contains(self.head(name)) { return null }
-        let ty = type_written(self, tree, e)
-        let read = if ty.nullable() { ty.args()[0] } else { ty }
+        let read? = self.argued(e, (h) -> KEYED.contains(h)) else { return null }
         if (read.args().first()?.heads() ?? []).any((h) -> type_opens(self, e, h)) { null } else { read }
+    }
+
+    /// Whether the atom at `n` writes the map or set type `of`, or a declared type whose filling makes the keys of `of`.
+    @whole("a type files by what every part of it files by")
+    fn writes_unkeyed(n: int, of: SyntaxType) -> bool {
+        if self.keyed_written(n) == of { return true }
+        let filled? = self.filled_written(n) else { return false }
+        self.seen.laying().key_unfiled(filled) == of.args().first()
     }
 
     /// The fault of the map or the set made at `e`, whose keys are no type of key; none where this definition writes its
@@ -58,7 +91,7 @@ impl AvraTypedFile {
         if broken.is_empty() { return broken }
         let tree = self.meant.tree
         let written = (0..tree.count()).any(
-            (n) -> tree.rule_of(n) == parse_avra_rule_id_ty_atom && self.keyed_written(n) == of,
+            (n) -> tree.rule_of(n) == parse_avra_rule_id_ty_atom && self.writes_unkeyed(n, of),
         )
         if written { [] } else { broken }
     }

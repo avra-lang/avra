@@ -4,7 +4,8 @@
 //! replaced or written over is linked again.
 use @std.avra.host.{AvraHost}
 use @std.avra.c_read.{comes_with_compiler}
-use @std.avra.items.{AvraPackageFile}
+use @std.avra.imports.{is_spec}
+use @std.avra.items.{AvraPackageFile, AvraSourceFile}
 use @std.avra.features.manifest.holes.{HOT_LEAVES, environment, hole_empty, hole_filled}
 use @std.avra.features.manifest.kinds.{whole_hole}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
@@ -16,6 +17,8 @@ use @std.avra.code_hash.{RUNTIME, runtime_c}
 use @std.avra.packages_read.{AvraPackage as ReadPackage}
 use @std.c.{CLibrary, CLinkage, CPackage, CRefusal, CUnit, CWay, defined_twice}
 use @std.c.clang.{Clang}
+use @std.c.object.{units_owed}
+use @std.engine.vouched.{EngineVouch}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EngineLocation, EnginePlace, file_standing}
@@ -24,6 +27,8 @@ use @std.engine.marks.{question}
 use @std.engine.ran.{LEVEL_OPENED}
 use @std.io.{IoError, make_dirs, read_bytes, write_text}
 use @std.link.{LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
+use @std.link.gnu.{gnu_link}
+use @std.link.linker.{links_by}
 use @std.link.module.{MODULE_LIBRARIES, module_tools}
 use @std.link.units.{LinkUnit}
 use @std.link.unlinked.{unlinked}
@@ -39,6 +44,7 @@ use @std.native.{
 use @std.path.{file_name, joined_path}
 use @std.process.at_once.{cores_at_once}
 use @std.test.{HostKind}
+use @std.text.{text_before}
 use c_beside.{c_begun, c_ended}
 use asked.{LONE, LONE_MADE}
 use consts.{consts_stopped}
@@ -81,7 +87,8 @@ impl ImageRefusal {
 }
 
 /// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
-/// them, and the packages it stands in, whose C it links. Each file's units are a question of their own.
+/// them, and the packages it stands in, whose C it links, by name: the order files ask for them in says nothing. Each file's
+/// units are a question of their own.
 @Encoded
 type ImageParts = {
     entry: string,
@@ -194,7 +201,7 @@ fn parts_made(package: string, entry: string, on: AvraHost?) -> Result<ImagePart
     ImageParts {
         entry: entry,
         homes: r.homes.map(it.home),
-        packages: r.packages(),
+        packages: r.packages().sorted_by(text_before),
         hosted: me.hosted_body_names(entry, on),
         asks: r.hosted.contains(LEVEL_OPENED),
         waits: r.waits,
@@ -381,7 +388,8 @@ fn twin_image(package: string, entry: string) -> EngineLocation {
 fn made_in(package: string) -> EnginePlace { EnginePlace.Package(if package == LONE { LONE_MADE } else { package }) }
 
 /// The name of the image of `kind` of `package`'s program beginning at `entry`: the package's for its own program, a lone file's
-/// stem, and any other's path, a file of specs say. A name's own `.` is spelled `%2E`, so no two files of a package are one. A
+/// stem, and any other's path, a file of specs say. A name's own `.` is spelled `~2E`, so no two files of a package are one: a
+/// `%` is a digit of its own choosing to LLVM's linker, which so names what it drafts. A
 /// page's module says that it is one, and stands beside the program of this machine.
 fn image_name(package: string, entry: string, kind: LinkKind) -> string {
     let own = match program_entry(package) { .Ok(e) -> e == entry, .Err(_) -> false }
@@ -389,8 +397,9 @@ fn image_name(package: string, entry: string, kind: LinkKind) -> string {
         own -> package
         package == LONE -> stem_of(entry)
         _ -> (entry.strip_suffix(".av") ?? entry)
-            .replace("%", "%25")
-            .replace(".", "%2E")
+            .replace("~", "~7E")
+            .replace("%", "~25")
+            .replace(".", "~2E")
             .replace("/", ".")
     }
     match kind { .Module -> "${name}.wasm", .Release or .Instrumented or .Development -> name }
@@ -430,6 +439,7 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
             parts: homes.concat(chunks),
             words: linked.words,
             libraries: libraries,
+            of_tests: kind == LinkKind.Development && tests_share() && is_spec(AvraSourceFile.Written(entry)),
             alone: alone_words(kind),
             around: stopped(
                 link_print(
@@ -441,6 +451,9 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
         },
     )
 }
+
+/// Whether the tests of a package share a library on this machine: where a name's first body is the one every caller reads.
+export fn tests_share() -> bool { HostKind.here() == HostKind.Elf }
 
 /// The words an image of `kind` that is one file is linked by: a page's module leaves open what its page calls — the program,
 /// the rows a page reads what it is handed by, and the table a page finds a fn in — and each host fn says so itself.
@@ -531,14 +544,23 @@ const BUILD: string = "build"
 /// A print of what a link reads beside its units, the same wherever this machine keeps it: `held`, what its words are and
 /// hold, then each library `packages` name and what every file it may be found as holds, and clang.
 fn link_print(held: List<string>, packages: List<string>, way: CWay) -> Result<string, string> {
-    let clang = match Clang.found(way) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
     let named = ["-l${l}" for p in packages for l in filled(p, AvraManifestRead.LinkLibs)?]
     let files = [f for p in packages for f in library_files(p)?]
+    let by = if way.target.wasm() {
+        match Clang.found(way) { .Ok(c) -> c.version, .Err(e) -> { fail e.describe().message } }
+    } else {
+        links_by(
+            held
+                .filter(it.starts_with("-"))
+                .concat(["-L${d}" for p in packages for d in filled(p, AvraManifestRead.LinkSearch)?])
+                .concat(named),
+        )?
+    }
     .Ok(
         held
             .concat(named)
             .concat(files.map((f) -> "${file_name(f)} ${library_held(f)?.spelled() ?? "none"}"))
-            .concat([clang.version])
+            .concat([by])
             .join("\n"),
     )
 }
@@ -567,6 +589,9 @@ fn link_words(
         packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
     )
     if twice != null { fail ImageRefusal.Stopped(twice!.describe().message) }
+    unshipped_told(
+        packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
+    )
     let archives = [a for p in packages for a in archive(p, way)?].concat(
         [runtime_archive(kind.instrumented, way)?],
     )
@@ -576,6 +601,20 @@ fn link_words(
             words: plain.concat(archives.map(it.path)),
             held: plain.concat([hash_of_words(a.high, a.low).spelled() for a in archives]),
         },
+    )
+}
+
+/// Says, where this is a release, which C of `all` that comes with it is compiled here since it did not ship in the form asked for: what a
+/// release brings wants no C compiler, so one at work on it is a fault of the release.
+fn unshipped_told(all: List<CPackage>) {
+    if (gnu_link() catch null) == null { return }
+    let owed = in_force().vouched_answer(
+        EngineVouch.Unanswered,
+        () -> units_owed(all.filter(it.way.ships()).flat_map((c) -> c.units())),
+    )
+    let first? = owed.first() else { return }
+    eprintln(
+        "avra3: `${first.path()}` of `${first.file.place.package() ?? ""}` did not ship compiled in the form this build asks for${if owed.length == 1 { "" } else { ", nor ${owed.length - 1} files more" }}: the C compiler here makes them",
     )
 }
 
@@ -602,6 +641,11 @@ fn runtime_archive(instruments: bool, way: CWay) -> Result<CLibrary, ImageRefusa
         .Ok(lib) -> .Ok(lib),
         .Err(e) -> .Err(c_unbuilt("the runtime's C", e)),
     }
+}
+
+/// The runtime's C as a finished image links it, made: all the C that comes with the compiler which a development image does not make too.
+export fn finished_c_made() -> Result<string, string> {
+    match runtime_archive(false, CWay {}) { .Ok(lib) -> .Ok(lib.path), .Err(e) -> .Err(e.told()) }
 }
 
 /// What is said where the C `what` names did not build as `e` says: unfit where clang refused a file, else stopped.

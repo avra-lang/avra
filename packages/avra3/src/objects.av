@@ -32,7 +32,6 @@ use @std.engine.ran.{row_unit}
 use @std.engine.marks.{input, question, together, whole}
 use @std.engine.says_places.{says_places}
 use @std.engine.sums.{summed}
-use @std.io.{env}
 use @std.ir.{BoxKind, Ins, Layout, Reg, RtKind, RtSig, Static, StaticBox, body_symbol, extern_row}
 use @std.link.{LinkKind}
 use @std.link.units.{LinkUnit, LinkedUnits}
@@ -43,22 +42,20 @@ use @std.native.{
     TakenSeats,
     emit_bitcode,
     emit_index,
-    emitter,
     loops_laid_in,
     loops_viewed,
     memory,
     none_taken,
     object_of_bitcode,
-    probed,
     ran_told,
-    redundancy_rows,
-    still_of,
     taken_entry,
     writes_no_cell,
 }
 use @std.process.at_once.{cores_at_once}
 use carried.{CARRIED_SIZE, carried_by}
+use emits.{emission}
 use full.{ended_where_full}
+use profiled.{profiled}
 use quiet.{NotingChange, noting_changed}
 use quiet_module.{CarriedPrint, aside_in, changes_in, laid_print, quiet_module}
 use seconds.{GivenFn, given_in, seconds_beside, takes_beside, unit_takes}
@@ -96,12 +93,21 @@ const SMALLEST: int = -1
 /// for no optimizer; a file that stands alone is as fast as it can be made.
 export fn level(kind: ObjectKind) -> int { match kind.image { .Release or .Instrumented -> 2, .Module -> SMALLEST, .Development -> 0 } }
 
-/// How many fns a module of an optimized image holds: each module optimizes anew the bodies it carries, so a compiler costs
-/// LLVM 407 s of processor time at one and 233 at fifty.
-const MODULE_FNS: int = 50
+/// How many fns a module of an image optimized for speed holds: a module is what an edit makes again, and each optimizes
+/// anew the bodies it carries.
+const MODULE_FNS: int = 10
+
+/// How many a page's module holds: a page is fetched, so its octets come before what an edit of it makes again.
+const PAGE_FNS: int = 50
 
 /// How many units of a file are asked together for an image of `kind`: a module's, where the image is optimized.
-fn run_most(kind: ObjectKind) -> int { if level(kind) == 0 { UNIT_RUN } else { MODULE_FNS } }
+fn run_most(kind: ObjectKind) -> int {
+    match kind.image {
+        .Release or .Instrumented -> MODULE_FNS,
+        .Module -> PAGE_FNS,
+        .Development -> UNIT_RUN,
+    }
+}
 
 /// The units `h` by the module each is compiled in for an image of `kind`: each alone where nothing is optimized, so an edit
 /// makes its own fn's object and no other; else all of them, a run being a module.
@@ -372,10 +378,6 @@ fn face_of(unit: AvraUnit) -> UnitFace {
 /// Whether a call of `unit` is quiet, as its body and its face both say it: it writes no cell, and no host calls it.
 fn unit_still(unit: AvraUnit) -> bool { !unit.hosted_fn && writes_no_cell(unit.layouts, unit.ins) }
 
-/// What emits a unit here, and how the environment has it: asked each run, as another compiler asks of the same store.
-@input
-export fn emission() -> int { emitter() }
-
 /// Each of the units `h` made for an image of `kind`: none where it hears what their spot does not name, so every program
 /// that reaches the same units of a file asks one question.
 @question
@@ -515,11 +517,11 @@ export fn objects_ahead(
     units
 }
 
-/// The objects of `modules`, each its units, that may not stand worked out by up to `cores` processes, the largest first; one
-/// or two are left to who asks them, so an edit of one body forks nothing.
+/// The objects of `modules`, each its units, that may not stand worked out by up to `cores` processes, the largest first; left
+/// to who asks them where they are worth no more than one, so an edit of a short body forks nothing.
 export fn owed_across(modules: List<List<ProgramUnit>>, kind: ObjectKind, cores: int) {
     let owed = in_force().unsettled(modules, (units) -> unit_objects_question(units, kind))
-    if owed.length <= LEFT_MOST { return }
+    if owed.length < 2 { return }
     let weighed = owed.length <= WEIGHED_MOST
     let asks = owed.map(
         (units) -> AvraPieceAhead {
@@ -527,16 +529,18 @@ export fn owed_across(modules: List<List<ProgramUnit>>, kind: ObjectKind, cores:
             cost: if weighed { units.map((u) -> u.size(kind)).sum() } else { 0 },
         },
     )
-    let sizes = asks.map(it.cost)
-    let beside = sizes.sum() - sizes.max()!
-    largest_first(
-        unit_objects_definition(),
-        asks,
-        if weighed { [cores, 1 + beside / core_worth(kind)].min()! } else { cores },
-    )
+    let across = if weighed { cores_worth(asks.map(it.cost), kind, cores) } else { cores }
+    if across > 1 { largest_first(unit_objects_definition(), asks, across) }
 }
 
-/// How many owed objects at most the asking process makes itself.
+/// How many processes of `cores` the modules of `sizes` instructions are worth in an image of `kind`: one, and one more for as
+/// much beside the largest as pays for it.
+fn cores_worth(sizes: List<int>, kind: ObjectKind, cores: int) -> int {
+    let beside = sizes.sum() - (sizes.max() ?? 0)
+    [cores, sizes.length, 1 + beside / core_worth(kind)].min()!
+}
+
+/// How many owed pieces at most the asking process makes itself, where none is weighed.
 export const LEFT_MOST: int = 2
 
 /// Past how many owed objects none is weighed: there is work for every core.
@@ -818,21 +822,6 @@ fn still_named(l: Lowered, m: UnitModule) -> List<int> {
     let reached = walked(own.flat_map(named), (n) -> named(held.get(n)!))
     m.carried.filter((p) -> reached.has(l.fns[p].name))
 }
-
-/// `l` with the probes a profile asks for: `AVRA_PROFILE=redundancy` brackets every direct call (std-native's redundancy.av).
-fn profiled(l: Lowered) -> Lowered {
-    if profile() != REDUNDANCY { return l }
-    let still = still_of(l.fns)
-    l with { fns: l.fns.map(probed(it, still)), entry: probed(l.entry, still), externs: l.externs.concat(redundancy_rows()) }
-}
-
-/// The profile this build carries: asked each run, so a build under another is another build.
-@input
-fn profile() -> string? { env(PROFILE) }
-
-/// What says which profile a build carries, and the one it names.
-const PROFILE: string = "AVRA_PROFILE"
-const REDUNDANCY: string = "redundancy"
 
 /// EVERY CODE HASH THE PROGRAM ASKS, each a fn of its own answering it, in one object: an edit moves the hash of all that
 /// reaches it, and this object alone for them.

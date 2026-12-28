@@ -1,0 +1,44 @@
+// The words of a link under GNU's C library, written here: what starts and ends it, what clang's words are to lld, and what is refused.
+use @std.test.{case_dir, same, write_file}
+use @std.link.gnu.{GnuLink}
+
+/// How a machine whose C library stands in a directory of this case's own links.
+fn laid() -> GnuLink {
+    write_file("${case_dir()}/libz.so", "")
+    GnuLink { emulation: "aarch64linux", loader: "/lib/ld.so", system: case_dir(), llvm: "/llvm", print: "" }
+}
+
+/// The words of a link of `own` and `words`, the directory of the C library's files as `C`; or why there are none.
+fn said(own: List<string>, words: List<string>) -> string {
+    match laid().words("out", own, words) {
+        .Ok(w) -> w.join(" ").replace(case_dir(), "C"),
+        .Err(why) -> "refused: ${why.replace(case_dir(), "C")}",
+    }
+}
+
+spec "link/gnu" {
+    then "a program starts by the C library's own, and names its loader" {
+        same(
+            said(["@/objects"], ["-w", "-Wl,--gc-sections", "/a.a", "-lz", "-rdynamic"]),
+            "--hash-style=gnu --eh-frame-hdr -m aarch64linux -o out -pie -dynamic-linker /lib/ld.so C/Scrt1.o C/crti.o /llvm/begin.o -LC -L/usr/lib @/objects --gc-sections /a.a -lz --export-dynamic /llvm/builtins.a /llvm/unwind.a -lc /llvm/builtins.a /llvm/unwind.a /llvm/end.o C/crtn.o",
+        )
+    }
+    then "a library has neither, and what clang is told as one word is several" {
+        same(
+            said(["-soname=s"], ["-shared", "-w", "-Wl,-z,defs"]),
+            "--hash-style=gnu --eh-frame-hdr -m aarch64linux -o out -shared C/crti.o /llvm/begin.o -LC -L/usr/lib -soname=s -z defs /llvm/builtins.a /llvm/unwind.a -lc /llvm/builtins.a /llvm/unwind.a /llvm/end.o C/crtn.o",
+        )
+    }
+    then "a library that stands nowhere is refused by its name and where it was looked for" {
+        same(
+            said([], ["-lnone"]),
+            "refused: the library `none` stands nowhere here: not in C, /usr/lib",
+        )
+    }
+    then "a word of a C compiler's own is refused by itself" {
+        same(
+            said([], ["-fsanitize=address"]),
+            "refused: the word `-fsanitize=address` is a C compiler's, and a link without one does not read it",
+        )
+    }
+}

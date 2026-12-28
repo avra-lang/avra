@@ -1,0 +1,77 @@
+// Arms met one by one: a value, a `null` and a variant of `Result` join as the `Result` the answer wants, whichever is
+// met first.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_verbs}
+use types.{mistyped_in, prelude_layer}
+
+/// The variants the prelude gives `Result`.
+const RESULT_VERBS: string = "@variant\nfn Ok<T, E>(r: Result<T, E>, value: T) -> Result<T, E> {}\n@variant\nfn Err<T, E>(r: Result<T, E>, error: E) -> Result<T, E> {}"
+
+/// What the file `text`, of the record `R`, is refused.
+fn said(text: string) -> string {
+    mistyped_in(
+        "type R = { n: int }\n${text}\n",
+        [prelude_layer(prelude_verbs({"verbs/Result.av": RESULT_VERBS}))],
+    )
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+/// What a fn answering `Result<R?, string>` with `body` is refused.
+fn answered(body: string) -> string { said("fn f(k: int) -> Result<R?, string> { ${body} }") }
+
+spec "an answer that may be absent, or fail" {
+    then "takes a value and `.Ok(null)` as arms, either first" {
+        all_of(
+            [
+                same(answered("if k == 0 { .Ok(null) } else { R { n: k } }"), ""),
+                same(answered("if k == 0 { R { n: k } } else { .Ok(null) }"), ""),
+                same(answered("if k == 0 { R { n: k } } else { .Ok(R { n: 1 }) }"), ""),
+            ],
+        )
+    }
+    then "takes a `null` beside a value and a failure, whichever is first" {
+        all_of(
+            [
+                same(
+                    answered(
+                        "match k { 0 -> .Ok(null), 1 -> R { n: k }, 2 -> .Err(\"a\"), _ -> null }",
+                    ),
+                    "",
+                ),
+                same(answered("match k { 0 -> null, 1 -> R { n: 1 }, _ -> .Err(\"a\") }"), ""),
+                same(answered("match k { 0 -> .Err(\"a\"), 1 -> R { n: 1 }, _ -> null }"), ""),
+                same(answered("if k == 0 { null } else { .Ok(R { n: 1 }) }"), ""),
+            ],
+        )
+    }
+    then "takes no value of another type" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type Q = { q: int }\nfn f(k: int) -> Result<R?, string> { if k == 0 { R { n: k } } else { .Ok(Q { q: 1 }) } }",
+                    ),
+                    "`.Ok` takes `R` here, and this is `Q`",
+                ),
+                same(
+                    said(
+                        "type Q = { q: int }\nfn f(k: int) -> Result<R?, string> { if k == 0 { Q { q: k } } else { .Ok(null) } }",
+                    ),
+                    "this is `Q`, and `R` is wanted here — the two cannot be one",
+                ),
+            ],
+        )
+    }
+}
+
+spec "an enum with an `Ok` of its own" {
+    then "is what its arms are, beside a `null`" {
+        same(
+            said(
+                "enum E {\n    Ok(n: int)\n    Bad\n}\nfn f(k: int) -> E? { if k == 0 { null } else { .Ok(1) } }",
+            ),
+            "",
+        )
+    }
+}

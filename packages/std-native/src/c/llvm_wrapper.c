@@ -520,18 +520,20 @@ int64_t avra_llvm_emit_modes(void) {
         (avra_llvm_inlines_runtime() << 3);
 }
 
-// THE C AN OBJECT IS WRITTEN BY: this file and each header of ours it includes, as they stood when it was
-// compiled. A dependency rule names an embedded file, so an edit of one compiles this again.
+// THE C AN OBJECT IS WRITTEN BY, as it stood when it was compiled: this file and its header, and, as text of its
+// own, how values lie. A dependency rule names an embedded file, so an edit of one compiles this again.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
 static const unsigned char emitting_c[] = {
 #embed "llvm_wrapper.c"
     ,
 #embed "llvm_wrapper.h"
-    ,
+}, layouts[] = {
 #embed "../../../../runtime/avra_box.h"
+    , 0
 };
 #pragma clang diagnostic pop
+const void* avra_llvm_layouts(void) { return layouts; }
 
 // `h` and the `len` octets at `p` as one number, eight octets a step.
 static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
@@ -547,18 +549,15 @@ static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
 
 enum { HOST_TRIPLE = 512 };
 
-// WHAT EMITS AN OBJECT FOR `triple`, as one number: the C above, the hot leaves it inlines, the LLVM linked, the
-// machine it is written for, and the ways the environment chooses. Never the whole compiler, whose other code no
-// object reads.
+// WHAT EMITS AN OBJECT FOR `triple`, as one number, but how values lie: the C above, the hot leaves it inlines, the
+// LLVM linked, the machine it is written for, and the ways the environment chooses.
 int64_t avra_llvm_emitter_for(const char* triple) {
     unsigned version[3];
     LLVMGetVersion(&version[0], &version[1], &version[2]);
-    int64_t modes = avra_llvm_emit_modes();
-    uint64_t h = folded(0, emitting_c, sizeof emitting_c);
+    uint64_t h = folded(avra_llvm_emit_modes(), emitting_c, sizeof emitting_c);
     h = folded(h, avra_hot_bc, avra_hot_bc_len);
     h = folded(h, (const unsigned char*)version, sizeof version);
-    h = folded(h, (const unsigned char*)triple, strlen(triple));
-    return (int64_t)folded(h, (const unsigned char*)&modes, sizeof modes);
+    return (int64_t)folded(h, (const unsigned char*)triple, strlen(triple));
 }
 
 // The machine a module that names none is written for, as LLVM names it, with no LLVM loaded: what its headers say, but

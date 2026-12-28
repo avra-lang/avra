@@ -1,7 +1,8 @@
 //! THE SYSTEM'S LINKER, RUN STRAIGHT. Clang knows which linker links here and every word it is given: the machine it links
 //! for, the files a program starts by, where each library stands. Knowing it takes clang longer to start than a small link
 //! takes, so it is asked once, by a link it only tells, and the linker is run by what it told, each link's own words in
-//! their place.
+//! their place. Under GNU's C library, where a release brings what that takes, the words are written here (gnu.av) and lld is run in
+//! this process, so no clang is asked.
 //!
 //! COST: one start of clang for each set of words a machine links by, kept until clang, a file it named or what it reads of
 //! the environment moves; then the linker's own run and nothing beside it.
@@ -16,6 +17,9 @@ use @std.io.{env}
 use @std.meta.{source}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Output, Tool, cmd, tool_at}
+use @std.test.{HostKind}
+use gnu.{gnu_link}
+use inside.{lld_where_it_stands}
 
 /// The linker clang runs for a link, and its words: what the link alone gives stands in them by name (`given`).
 @Encoded
@@ -84,14 +88,40 @@ impl Linker {
 }
 
 /// The file `out` linked: `own` the linker's own words for this link alone, each file it reads among them, and `words` what
-/// clang is told of any link of its kind. By clang itself for Apple's systems, and where it tells no linker.
+/// clang is told of any link of its kind. By words written here where they can be; else as clang tells them, and by clang itself for
+/// Apple's systems and where it tells no linker.
 export fn linked_by(out: string, own: List<string>, words: List<string>) -> Result<string, string> {
-    let c = clang_found()?
+    let why = match own_words(out, own, words) {
+        .Ok(w) -> {
+            if lld_where_it_stands(out, w, words.filter(is_file))? { return .Ok("") }
+            null
+        },
+        .Err(why) -> why,
+    }
+    let c = match clang_found() { .Ok(c) -> c, .Err(none) -> { fail why ?? none } }
     if c.apple { return by_clang(c, out, own, words) }
     let files = words.filter(is_file)
     let asked = words.map((w) -> if is_file(w) { file_word(files.index_of(w)) } else { w })
     let l? = linker(asked) else { return by_clang(c, out, own, words) }
     ran(tool_at("ld", l.path), l.given(out, own, files))
+}
+
+/// lld's words for that link, written here; refused where it goes by clang, and with why it must where that is no matter of course.
+fn own_words(out: string, own: List<string>, words: List<string>) -> Result<List<string>, string?> {
+    if HostKind.here() == HostKind.MachO { return .Err(null) }
+    match gnu_link() {
+        .Ok(null) -> .Err(null),
+        .Ok(g) -> match g!.words(out, own, words) { .Ok(w) -> .Ok(w), .Err(why) -> .Err(why) },
+        .Err(why) -> .Err(why),
+    }
+}
+
+/// What links this machine's programs by `words`, as one print: how it is done here, else clang by what it says it is.
+export fn links_by(words: List<string>) -> Result<string, string> {
+    match own_words("", [], words) {
+        .Ok(_) -> .Ok(((gnu_link()?)!).print),
+        .Err(why) -> match clang_found() { .Ok(c) -> .Ok(c.version), .Err(none) -> .Err(why ?? none) },
+    }
 }
 
 /// It by clang, handed the linker's own words one by one; a list of files it opens itself.

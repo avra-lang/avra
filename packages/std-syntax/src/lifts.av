@@ -1,0 +1,91 @@
+//! A VALUE PASSED THROUGH A LIFT: a type that takes any value as one of its own (`Result`, by its ok side) takes an arm of a
+//! join too, whichever arm is met first; what the join held stays only assumed behind the lift, so a later `null` widens it.
+//!
+//! COST: one read of the few lifts a language declares, where two constructors differ.
+use terms.{SyntaxLift, SyntaxMismatch}
+use types.{NULLABLE, SyntaxHead}
+use typed_reads.{SyntaxRelating}
+
+impl SyntaxSolving {
+    /// The first lift into the constructor `head`; none where nothing lifts into it.
+    fn lift_into(head: SyntaxHead) -> SyntaxLift? { self.terms.facts.lifts.find(it.into.head() == head) }
+
+    /// Whether `have`, of `want`'s own constructor with parts still to be learned, may fill `want` as it is or lifted
+    /// through `l` into it, what `l` lifts from being of that constructor too — a `Result` filling a `Result` whose ok side
+    /// is a `Result` — so which it does waits until those parts are known.
+    fn lift_open(have: int, want: int, l: SyntaxLift) -> bool {
+        let at = l.into.args().index_of(l.from)
+        if at < 0 || !self.holds_unknown(have) || !self.terms.agrees(have, want) { return false }
+        let from = self.terms.arguments(want)[at]
+        self.terms.head(from) != null && self.terms.agrees(have, from)
+    }
+
+    /// Whether the fit `l`, waiting on a lift, can be decided now: its value is known, past every part that leaves the
+    /// lift open.
+    fn lift_ripe(l: SyntaxLater) -> bool {
+        if !self.told(l.have) { return false }
+        let w? = self.terms.head(l.want) else { return true }
+        let into? = self.lift_into(w) else { return true }
+        into.direct || !self.lift_open(l.have, l.want, into)
+    }
+
+    /// How `have` fills `want` through the lift `l` into its constructor: `want` made what `l` lifts into — a clash where
+    /// its arguments cannot be — and `have` filling what `l` lifts from. The seat
+    /// itself follows a `have` only assumed, never what it lifts.
+    mut fn lifted(e: int, have: int, want: int, l: SyntaxLift) -> SyntaxMismatch? {
+        let vars: Cell<Map<string, int>> = Cell.new({})
+        if self.terms.unified(self.terms.instance(l.into.term(), vars), want) != null { return self.terms.met(have, want) }
+        if l.holds != "" {
+            self.relating.push(
+                SyntaxRelating {
+                    at: e,
+                    relation: l.holds,
+                    have: have,
+                    of: self.terms.arguments(want).first() ?? want,
+                },
+            )
+        }
+        self.fitted(e, have, self.terms.instance(l.from.term(), vars), true, false)
+    }
+
+    /// Where a lift reaches the constructor `head` from any type, the assumed seat `want` re-housed as what the lift lifts
+    /// into, what it held the lifted value — the join through the lift: `string` and then a `Result<string, E>` join as
+    /// the `Result`, and each seat it filled filled by that. Whether it was.
+    mut fn joined_through(head: SyntaxHead, want: int) -> bool {
+        let l? = self.lift_into(head) else { return false }
+        let from? = match l.from.term() { .Var(name) -> name, _ -> null } else { return false }
+        let held = self.terms.moved_out(want)
+        self.terms.assume(held)
+        let vars: Cell<Map<string, int>> = Cell.new({from: held})
+        self.terms.rehoused(want, self.terms.instance(l.into.term(), vars))
+        self.followed(want)
+        true
+    }
+
+    /// The member named `name` of the type slot `s` at `e`, where `s` was only assumed from what filled it first and a
+    /// lift's type declares the member: `s` widened through that lift — a join still hearing its arms, as a nullable
+    /// widens one. None where `s` is known for certain or no lift's type declares it.
+    mut fn lifted_member(e: int, s: int, name: string, called: bool) -> int? {
+        if !self.terms.is_assumed(s) { return null }
+        let into? = self
+            .terms
+            .facts
+            .lifts
+            .map(it.into.head())
+            .filter(it != null)
+            .map(it!)
+            .find((h) -> !self.terms.facts.members(h, name).is_empty()) else {
+            return null
+        }
+        if !self.joined_through(into, s) { return null }
+        self.member_of(e, s, name, called)
+    }
+
+    /// The fit `l`, whose value is asked for a member before what it is is known, made one with its seat: a join so far only
+    /// absent is absent behind the lift.
+    mut fn seated_whole(l: SyntaxLater) -> SyntaxMismatch? {
+        let head? = self.terms.head(l.want) else { return self.terms.unified(l.have, l.want) }
+        if self.terms.head(l.have) == NULLABLE && head != NULLABLE && self.terms.is_assumed(l.have) { let _ = self.joined_through(head, l.have) }
+        self.terms.unified(l.have, l.want)
+    }
+}

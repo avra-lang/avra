@@ -1,0 +1,202 @@
+// The tests of a package share the library their images stand on, and each says what it says standing on its own: one the
+// other's library answers otherwise than its own does, each in its turn and both at once.
+use image.{tests_share}
+use tested.{TestStand, standing}
+use @std.engine.hash.{hash}
+use @std.io.{list_dir, read_bytes}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{case_dir, same, write_file}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+/// A library that asks each program for a host fn, keeps what the program marks, wears a type of the program's own, and traps.
+const LIB: List<string> = [
+    "use @std.meta.{Named}",
+    "",
+    "extern fn p_answer(n: int) -> int",
+    "",
+    "export fn answered(n: int) -> int { p_answer(n) + 1 }",
+    "",
+    "export fn kept_here(_f: Named) {}",
+    "",
+    "type Kept = { name: string }",
+    "",
+    "@kept_here",
+    "fn always() {}",
+    "",
+    "collect kept: List<Kept> = @kept_here in closure as Kept { name: it.name } by it.name",
+    "",
+    "export fn told() -> string { kept.map(it.name).join(\" \") }",
+    "",
+    "export trait Said { fn said() -> string }",
+    "",
+    "export fn twice<T: Said>(v: T) -> string { \"\${v.said()} \${v.said()}\" }",
+    "",
+    "export fn third(xs: List<int>, at: int) -> int { xs[at] }",
+]
+
+/// A test that answers the host fn with `times` as much, marks `mark` and has its own `Own`.
+fn test_of(times: int, mark: string) -> string {
+    [
+        "use @std.cli.{argv}",
+        "use lib.{Said, answered, kept_here, third, told, twice}",
+        "",
+        "extern fn p_answer(n: int) -> int { n * ${times} }",
+        "",
+        "@kept_here",
+        "fn ${mark}() {}",
+        "",
+        "type Own = { n: int }",
+        "",
+        "impl Said for Own { fn said() -> string { \"${mark} \${self.n * ${times}}\" } }",
+        "",
+        "let _ = println(\"\${answered(10)}, \${told()}, \${twice(Own { n: 1 })}, \${third([1, 2, 3], argv().length)}\")",
+    ].join("\n")
+}
+
+/// A test that answers no host fn: its library is another.
+const ASKS_NONE: string = "use plain.{plain}\n\nlet _ = println(plain())\n"
+
+/// A test that says it has begun, then waits for a file named `go`, and asks its library only after.
+// LICENSED waits_law: the program inside waits for the file, and looks for it by the clock until it stands
+const WAITS: string = "use @std.io.{exists}\nuse @std.time.{Clock, ms, sleep}\nuse plain.{plain}\n\nlet _ = println(\"begun\")\nwhile !exists(\"go\") { sleep(ms(5), Clock.Host) }\nlet _ = println(plain())\n"
+
+/// How many libraries `n` tests linked alike stand on.
+fn libraries_of(n: int) -> int { if tests_share() { 1 } else { n } }
+
+/// The package `p` and its tests, under `root`.
+type Shared = { root: string, by: TestStand }
+
+impl Shared {
+    static fn laid() -> Shared {
+        let s = Shared { root: case_dir(), by: standing() }
+        s.write("avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
+        s.write("src/lib.av", LIB.join("\n"))
+        s.write("src/plain.av", "export fn plain() -> string { \"plain\" }\n")
+        s.write("src/tests/a_spec.av", test_of(2, "ann"))
+        s.write("src/tests/b_spec.av", test_of(3, "bob"))
+        s.write("src/tests/c_spec.av", ASKS_NONE)
+        s
+    }
+
+    fn write(path: string, text: string) { write_file("${self.root}/${path}", text) }
+
+    /// What the shell says of `line`, `$K` the compiler, its place in the directory of the case left out.
+    fn sh(line: string) -> string {
+        let t = tool("sh") catch e -> { return e.describe().message }
+        let env = inherited()
+            .with_var(STD_ROOT, self.by.std)
+            .with_var("AVRA_MACHINE_STORE_DIR", "${self.root}/store")
+            .with_var("K", self.by.compiler)
+        let o = (cmd(t, ["-c", "cd ${self.root} && { ${line}; } 2>&1"]) with { env: env }).outcome() catch e -> { return e.describe().message }
+        o.out.stdout.replace(self.root, "").trim()
+    }
+
+    /// The tests `names` built one after another; or what the compiler said where one was not.
+    fn built(names: List<string>) -> string {
+        names.map((n) -> self.sh("$K src/tests/${n}_spec.av >said 2>&1 || cat said")).join("")
+    }
+
+    /// What the test `n` says, and what its trap says past the end of its list: its count and its clock left out.
+    fn says(n: string) -> string {
+        self.sh(
+            "(build/src.tests.${n}_spec; build/src.tests.${n}_spec 1 2 3 4) 2>&1 | grep -vE ' passed$| s$'",
+        )
+    }
+
+    /// The program file of the test `n`, by its octets.
+    fn image(n: string) -> string { hash(read_bytes("${self.root}/build/src.tests.${n}_spec") catch { "".bytes() }).spelled() }
+
+    /// How many libraries stand.
+    fn libraries() -> int { (list_dir("${self.root}/build") catch []).filter(it.contains(".standing.")).length }
+}
+
+spec "the tests of a package on one library" {
+    then "each says its own, whichever was built first, and is the same program file" {
+        let one = Shared.laid()
+        let other = Shared.laid()
+        let refused = "${one.built(["a", "b"])}${other.built(["b", "a"])}"
+        same(
+            "${refused}${one.libraries()} ${other.libraries()}\n${one.says("a")}\n${one.says("b")}\n${one.image("a") == other.image("a")} ${one.image("b") == other.image("b")}",
+            "${libraries_of(2)} ${libraries_of(2)}\n${other.says("a")}\n${other.says("b")}\ntrue true",
+        )
+    }
+
+    then "a host fn, what is marked, an instance and a trap are the test's own" {
+        let s = Shared.laid()
+        let refused = s.built(["a", "b"])
+        let a = s.says("a").split("\n")
+        let b = s.says("b").split("\n")
+        same(
+            "${refused}${a[0]}\n${b[0]}\n${b.join("\n").contains("index 4 is out of bounds (length 3)")}",
+            "21, always ann, ann 2 ann 2, 1\n31, always bob, bob 3 bob 3, 1\ntrue",
+        )
+    }
+
+    then "two that ask for the same C, each in its own order, stand on one" {
+        let s = Shared.laid()
+        let asks = "\n\nlet _ = println(\"\${exists(\"/\")} \${tool(\"sh\") is .Ok(_)}\")\n"
+        let io = "use @std.io.{exists}"
+        let process = "use @std.process.{tool}"
+        s.write("src/tests/a_spec.av", "${io}\n${process}${asks}")
+        s.write("src/tests/b_spec.av", "${process}\n${io}${asks}")
+        let refused = s.built(["a", "b"])
+        same(
+            "${refused}${s.libraries()}\n${s.says("a")}\n${s.says("b")}",
+            "${libraries_of(2)}\ntrue true\ntrue true\ntrue true\ntrue true",
+        )
+    }
+
+    then "one that links otherwise has a library of its own, and one no test stands on is cleared" {
+        let s = Shared.laid()
+        let refused = s.built(["a", "b", "c"])
+        let laid = s.libraries()
+        for n in ["a", "b"] { s.write("src/tests/${n}_spec.av", "${ASKS_NONE}let _ = println(\"${n}\")\n") }
+        let again = s.built(["a", "b"])
+        for n in ["a", "b"] { s.write("src/tests/${n}_spec.av", "${ASKS_NONE}let _ = println(\"${n}${n}\")\n") }
+        let last = s.built(["a", "b"])
+        same(
+            "${refused}${again}${last}${laid} ${s.libraries()}, ${s.says("a").replace("\n", " ")}",
+            "${libraries_of(2) + 1} ${libraries_of(3)}, plain aa plain aa",
+        )
+    }
+
+    then "one that runs while its build is gone ends as it began, and the next start names what is missing and what to do" {
+        let s = Shared.laid()
+        s.write("src/tests/a_spec.av", WAITS)
+        let refused = s.built(["a"])
+        let ran = s.sh(
+            "(build/src.tests.a_spec >ran 2>&1 &); until grep -q begun ran; do sleep 0.01; done; mkdir away; mv build/*.standing.* away; >go; until grep -q passed ran; do sleep 0.01; done; head -2 ran",
+        )
+        let next = s.sh("build/src.tests.a_spec")
+        same(
+            "${refused}${ran}\n${!tests_share() || next.contains("/tests.-") || next.starts_with("tests.-")} ${next.contains("it runs only where it was built")} ${next.contains("link=whole")}",
+            "begun\nplain\ntrue true true",
+        )
+    }
+
+    then "a source whose name holds a `.`, a `~` and a `%` is built and runs" {
+        let s = Shared.laid()
+        s.write("src/tests/d.e~f%g_spec.av", ASKS_NONE)
+        same(
+            s.sh(
+                "$K 'src/tests/d.e~f%g_spec.av' >said 2>&1 || cat said; 'build/src.tests.d~2Ee~7Ef~25g_spec' | head -1",
+            ),
+            "plain",
+        )
+    }
+
+    then "two built at once are each their own, and a library that is gone is laid again" {
+        let s = Shared.laid()
+        let at_once = "($K src/tests/a_spec.av >said.a 2>&1 || cat said.a) & ($K src/tests/b_spec.av >said.b 2>&1 || cat said.b) & wait"
+        let refused = s.sh(at_once)
+        let first = "${s.says("a").split("\n")[0]}; ${s.says("b").split("\n")[0]}"
+        let gone = s.sh("mkdir away; mv build/tests.* away; echo")
+        let again = s.sh(at_once)
+        same(
+            "${refused}${gone}${again}${first}\n${s.says("a").split("\n")[0]}; ${s.says("b").split("\n")[0]}",
+            "21, always ann, ann 2 ann 2, 1; 31, always bob, bob 3 bob 3, 1\n21, always ann, ann 2 ann 2, 1; 31, always bob, bob 3 bob 3, 1",
+        )
+    }
+}

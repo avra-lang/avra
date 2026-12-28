@@ -1,7 +1,9 @@
 //! THE ANSWERS THAT SHIP WITH THIS COMPILER, MADE BY IT (std-engine's shipped.av says how they are taken, packed.av which they are). A program that
 //! reaches most of std is built over an empty store, and what that learned is cut to what builds of the other programs of the short list
-//! look for (`packages/avra3/shipping`): each reads its std elsewhere, as a user's does, and the pack is done once none of them misses any.
+//! look for (`packages/pack`, which ships, and those under its `tried`): each reads its std elsewhere, as a user's does, and the pack is done once none of them misses any.
 //! NO PACK IS MADE THAT LOST A RECORD: the store it is cut from is looked over first, and the pack once it is done, by a store begun from it.
+//! ITS C SHIPS IN BOTH FORMS, a development image's and a finished one's, so neither wants a C compiler where it is taken: the run that ships
+//! makes both, and the pack is tried by a finished build too.
 //! It begins from the kinds the pack before it shipped, so it is mostly done at the first look.
 use @std.engine.frontier.{EngineCompaction}
 use @std.engine.hash.{EngineHashes}
@@ -12,11 +14,12 @@ use @std.engine.print.{own_print}
 use @std.engine.shipped.{CUT, HOLDING, MADE_BY, begun_from, shipped_dir}
 use @std.engine.store.{EnginePath, disk_store, store_under}
 use @std.engine.engine.{Engine}
-use @std.io.{list_dir, make_dirs, removed_tree, renamed, text_at, write_text}
+use @std.io.{env, list_dir, make_dirs, removed_tree, renamed, text_at, write_text}
 use @std.path.{dir_of, file_name, joined_path}
 use @std.process.{Command, Env, Exit, this_program, tool}
 use @std.text.{lines, text_before}
 use @std.time.{secs}
+use image.{STANDS_ALONE, finished_c_made}
 use work.{ALONE, BUILT, STD_PACK, STORE}
 use std_root.{STD_ROOT}
 use whole.{StoreFound, pack_found}
@@ -25,7 +28,10 @@ use whole.{StoreFound, pack_found}
 export const SHIPS: string = "link=shipped"
 
 /// The program of the short list whose last run ships: the others are what it is tried on.
-const WHOLE: string = "all"
+const WHOLE: string = "pack"
+
+/// Where the others lie, below it.
+const TRIED: string = "pack/tried"
 
 /// How often the pack is cut at most: each time, a kind of record more ships, and what one hides the next look finds.
 const LOOKS_MOST: int = 12
@@ -36,12 +42,24 @@ const BUILD_SECS: int = 600
 /// The file of what ships that names, a line each, the kinds of record it was cut to.
 const KINDS: string = "kinds"
 
-/// A program of the short list, and what is asked of it.
-type ProgramAsked = { program: string, verb: string }
+/// A program of the short list, and what is asked of it: the words after its directory.
+type ProgramAsked = { program: string, verb: string, words: List<string> = [] }
+
+/// What tells the build that ships to make its C in both forms, by being set.
+export const BOTH_FORMS: string = "AVRA_BOTH_C_FORMS"
+
+/// The one program of the short list a finished image is made of too, a small one: what it looks for of C, all look for.
+const FINISHED: ProgramAsked = ProgramAsked { program: "one", verb: "build", words: [STANDS_ALONE] }
 
 /// A pack being made: `std`, the std packages it is made of, the runtime beside them; `at`, the directory all of it is done in; `root`, what this compiler
 /// calls the root of its store.
 type Packing = { std: string, at: string, root: string }
+
+/// `image`, what a build made, and beside it the C of a finished image where this is the run that ships.
+export fn with_both_forms(image: string) -> Result<string, string> {
+    if env(BOTH_FORMS) == "1" { let _ = finished_c_made()? }
+    .Ok(image)
+}
 
 /// What ships with this compiler made (`shipping_made`) and told: the status of the build that asked.
 export fn shipping_told(std: string) -> int {
@@ -67,7 +85,7 @@ fn shipping_made(std: string) -> Result<string, string> {
     let work = Packing { std: std, at: at, root: file_name(store_under(at, STORE).of) }
     copied(std, work.elsewhere())?
     copied(joined_path(dir_of(std), "runtime"), joined_path(dir_of(work.elsewhere()), "runtime"))?
-    work.asked("build", WHOLE, "whole", std)?
+    work.asked(ProgramAsked { program: WHOLE, verb: "build" }, "whole", std)?
     let said = work.cut(own, lines(text_at(joined_path(pack, KINDS)) ?? ""))?
     let _ = removed_tree(pack) catch e -> { fail e.describe().message }
     let _ = renamed(work.pack(), pack) catch e -> { fail e.describe().message }
@@ -85,21 +103,26 @@ impl Packing {
     /// The store under the directory `named` here.
     fn store(named: string) -> EnginePath { EnginePath(joined_path(self.at, "${named}/${STORE}/${self.root}")) }
 
-    /// The program `program` of the short list, copied to where none stood, built or checked, as `verb` says, over the store
-    /// under `named`, its std under `std`.
-    fn asked(verb: string, program: string, named: string, std: string) -> Result<string, string> {
+    /// The program `a` names, copied to where none stood, built or checked as it says over the store under `named`, its std under `std`.
+    fn asked(a: ProgramAsked, named: string, std: string) -> Result<string, string> {
+        let program = a.program
+        let verb = a.verb
         let here = joined_path(self.at, "program")
         emptied(here)?
         let root = joined_path(here, program)
-        copied(joined_path(self.std, "avra3/shipping/${program}"), root)?
+        copied(
+            joined_path(self.std, if program == WHOLE { WHOLE } else { "${TRIED}/${program}" }),
+            root,
+        )?
         let job = Command {
             tool: this_program(),
-            args: [verb, root],
+            args: [verb, root].concat(a.words),
             env: Env
                 .Inherit([])
                 .with_var(STD_ROOT, std)
                 .with_var(STORE_PLACE, joined_path(self.at, named))
-                .with_var(ALONE, "1"),
+                .with_var(ALONE, "1")
+                .with_var(BOTH_FORMS, if program == WHOLE { "1" } else { "" }),
             timeout: secs(BUILD_SECS),
         }
         match job.outcome() {
@@ -166,11 +189,12 @@ impl Packing {
         string,
     > {
         mut all: List<EngineRecordKind> = []
-        let listed = list_dir(joined_path(self.std, "avra3/shipping")) catch e -> { fail e.describe().message }
-        for a in [ProgramAsked { program: p, verb: v } for p in listed if p != WHOLE for v in ["build", "check"]] {
+        let listed = list_dir(joined_path(self.std, TRIED)) catch e -> { fail e.describe().message }
+        for a in [ProgramAsked { program: p, verb: v } for p in listed for v in ["build", "check"]]
+            .concat([FINISHED]) {
             emptied(joined_path(self.at, "run/${STORE}"))?
             if !(begun_from(self.pack(), STORE, self.store("run"), own) is .Taken(_)) { fail "a store does not begin from the pack" }
-            self.asked(a.verb, a.program, "run", self.elsewhere())?
+            self.asked(a, "run", self.elsewhere())?
             let run = disk_store(self.store("run"))
             all = all.concat(job.kinds_missed(holds, run))
             run.closed()
