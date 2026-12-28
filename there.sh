@@ -504,7 +504,7 @@ leaned() { # <compiler> <root> <dir>
   alone "$3" env AVRA_MACHINE_STORE_DIR="$3" "$1" --collect --force --less
   du -scm "$3/engine3/$2/blobs" "$3/engine3/$2/segments" | tail -n 1 | cut -f1
 }
-# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, linked whole and as a development
+# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, checked, linked whole and as a development
 # build, whose objects an edit's build links; and of each package the lanes ask most of one spec, the one of the whole package
 # where it has it, else the first; and each tool that runs a generator for the compiler's build. A tool's build is kept by where
 # the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
@@ -517,11 +517,11 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
     built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
     specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
-    built packages/avra3 packages/avra3 link=whole
-    built packages/avra3 packages/avra3
+    built packages/avra3 packages/avra3 link=whole; built packages/avra3 packages/avra3
     cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
     HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
     built packages/avra3 packages/avra3
+    built check-of-packages/avra3 check packages/avra3
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue
       s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
