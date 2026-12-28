@@ -1,12 +1,13 @@
 //! CONSTS' LOWERING: a const as a unit of its own, the read that folds or keeps it, its sites, and the consts a top-level
 //! declaration names.
-use @std.ir.{BoxKind, Ins, Layout, Reg, Static, read_by_row}
+use @std.ir.{BoxKind, Layout, Reg, Static, read_by_row}
 use @std.syntax.{SyntaxLowered, SyntaxTree, SyntaxType}
 use calls.{AvraCallSite}
 use features.consts.folds.{AvraFold, folded_of}
 use features.consts.inside.{AvraLowering as InsideLowering}
 use items.{AvraSymbol, declared_instance, statements}
 use lowers.{AvraLowering, AvraSiting, AvraUnit, lowering, not_one, resolving}
+use kernel.{AvraLowering as KernelLowering}
 
 /// Each top-level const and asset of `t`, each named instance at its top — exported or its file's own — and each
 /// collect, by the node of its name: its name.
@@ -73,10 +74,10 @@ export impl AvraLowering {
     /// value of no one word its parts, read out of the box they lie in.
     fn folded(e: int, f: AvraFold, l: Layout) -> Reg? {
         match f {
-            .Int(v) -> self.minted(l, (r) -> Ins.ConstInt(r, v)),
-            .Bool(v) -> self.minted(l, (r) -> Ins.ConstBool(r, v)),
-            .Float(bits) -> self.minted(l, (r) -> Ins.ConstFloat(r, bits)),
-            .Text(t) -> self.minted(l, (r) -> Ins.ConstStr(r, t)),
+            .Int(v) -> if l is .Word { self.word(v) } else { self.zero(l) },
+            .Bool(v) -> self.truth(v),
+            .Float(bits) -> self.real(bits),
+            .Text(t) -> self.spelled_const(t),
             .Laid(data, by) -> self.data_read(e, data, by, l),
             .Held(data, by) -> self.read_back(e, self.data_read(e, data, by, Layout.Boxed(BoxKind.List)), l),
         }
@@ -109,7 +110,7 @@ export impl AvraLowering {
     /// The data `data` laid down in this body once, of layout `l`: its address.
     fn laid_static(data: Static, l: Layout) -> Reg {
         if !self.laid_statics.get().any(it.name == data.name) { self.laid_statics.push(data) }
-        self.minted(l, (r) -> Ins.StaticAddr(r, data.name))
+        self.data_at(data.name, l)
     }
 
     /// Whether the name at the node `n` is a const's, this definition's own or another's, which holds a fn and declares none.

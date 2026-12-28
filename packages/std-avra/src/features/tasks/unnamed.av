@@ -9,7 +9,7 @@
 //!
 //! COST: a definition making none, or only named ones, pays the sweep that found none. A value tended pays one list, a
 //! push a task, and one call as it ends.
-use @std.ir.{Ins, Layout, Level, Operation, Reg}
+use @std.ir.{Layout, Operation, Reg}
 use @std.syntax.{FN, NO_KIND, SyntaxHead, SyntaxKind, SyntaxType}
 use avra.{
     AvraAssign,
@@ -44,6 +44,7 @@ use feature.{CLOSES_ROLE, VALUED_ROLE}
 use features.tasks.lowers.{AvraLowering as TasksLowering}
 use handed.{makers_of}
 use layouts.{DYN_HEAD}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraEnding, AvraLowering, enclosing, played}
 use names.{AVRA_SCOPING}
 use tasks_held.{AvraJoined, AvraLaying as TasksLaying}
@@ -319,33 +320,35 @@ export impl AvraLowering {
     /// holds then ended; an exit or an unwind through it ends them as `end` says.
     fn let_go(kids: Reg, end: AvraTaskEnd, made: fn() -> Reg?) -> Reg? {
         let left = AvraJoined { task: kids, many: true, cut: end.owned, alone: !end.cut }
-        self.ins.push(Ins.ScopeEnter(Level.Application))
-        let cleanup = self.trap_cleanup((cx) -> cx.settled(left))
-        let v = self.framed(
-            false,
+        let v = self.scoped(
             () -> {
-                self.ending(AvraEnding.Joined(left, cleanup))
-                let given = made()
-                self.first_unended()
-                given
+                let cleanup = self.trap_cleanup((cx) -> cx.settled(left))
+                let v = self.framed(
+                    false,
+                    () -> {
+                        self.ending(AvraEnding.Joined(left, cleanup))
+                        let given = made()
+                        self.first_unended()
+                        given
+                    },
+                )
+                self.retired(cleanup)
+                if end.dropped || end.unread { null } else { v }
             },
         )
-        self.retired(cleanup)
-        let given = if end.dropped || end.unread || v == null || self.held_layout(v!) is .Void { null } else { v }
-        self.ins.push(Ins.ScopeExit(given))
         let after = left with { alone: true }
         if end.dropped {
             self.joined_where_ended(after)
             return null
         }
         self.settled(after)
-        if end.unread { null } else { v }
+        v
     }
 
     /// `task`, made by the `spawn` `e`, kept by the value being made where no name holds it.
     fn tended_by(e: int, task: Reg) {
         let kids? = self.tended?.tasks?.list_of(e) else { return }
-        self.ins.push(Ins.CallRtVoid("avra_tasks_push", [kids, task]))
+        self.row_run("avra_tasks_push", [kids, task])
     }
 
     /// The task of the producer `v`, which the node `e` answers, kept by the value being made.
@@ -364,25 +367,19 @@ export impl AvraLowering {
             (cx) -> {
                 let count = cx.length_of(kids)
                 let none = cx.word(0)
-                let some = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, count, none))
+                let some = cx.operated(Operation.Gt, count, none)
                 let again = cx.chosen(
                     Layout.Truth,
                     some,
                     (inner) -> {
                         let one = inner.word(1)
-                        let at = inner.minted(
-                            Layout.Word,
-                            (r) -> Ins.Bin(r, Operation.Sub, count, one),
-                        )
+                        let at = inner.operated(Operation.Sub, count, one)
                         let last? = inner.slot_at(e, kids, at, inner.held_layout(work)) else { return null }
-                        inner.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, last, work))
+                        inner.operated(Operation.Eq, last, work)
                     },
                     (inner) -> inner.truth(false),
                 )
-                cx.void_unless(
-                    again,
-                    (inner) -> inner.ins.push(Ins.CallRtVoid("avra_tasks_push", [kids, work])),
-                )
+                cx.void_unless(again, (inner) -> inner.row_run("avra_tasks_push", [kids, work]))
             },
         )
     }

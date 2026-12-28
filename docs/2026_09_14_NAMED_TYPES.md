@@ -257,6 +257,13 @@ operand adopts the other side's name — the same law as 4.3, at an
 operand seat — so `id + 1` and `id == 5` read straight. `==`/`!=`
 follow the same rule.
 
+A literal has no type until a want lands on it (4.3), and two values
+of one named type answer that type, so literals alone are an `N`
+wherever `N(1) + N(2)` is one: `let r: N = 1 + 2`. The rule is the
+same for every operator, and never wider than what two values of the
+name are allowed. A held `int` anywhere in it — a name, a const, a
+call's answer — is refused, with the wrap.
+
 THE OTHER SIDE DECIDES WHICH REFUSAL IS TRUE, and there are three:
 
 | the other operand | the refusal |

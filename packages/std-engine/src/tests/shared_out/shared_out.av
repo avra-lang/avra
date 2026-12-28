@@ -21,8 +21,10 @@ extern fn unsetenv(name: string) -> i32
 @Encoded
 type Number = { n: int }
 
-/// How many parts the whole has: far more than are worth cores.
-const PARTS: int = 2 * WORTH_CORES
+/// How many parts the whole has, and how long working one piece out is played to take: half of them are worth cores.
+const PARTS: int = 12000
+
+const PIECE_TAKES: int = 2 * WORTH_CORES / PARTS
 
 fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: n }.saved() }.keyed() }
 
@@ -42,8 +44,8 @@ fn part() -> EngineDefinition { defined("part", (e, i) -> 2 * told(e, "piece", i
 
 /// A whole of `PARTS` parts, each over a piece: the pieces below `moved` read one input, and only the last of them answers
 /// otherwise by more than whether it is odd. The whole ran `begun` times, and calls `chosen` once it chose to
-/// hand its parts out.
-fn definitions(holds: int, moved: int, begun: Cell<int>, chosen: fn() -> void) -> List<
+/// hand its parts out; `spent` is how long its pieces took here.
+fn definitions(holds: int, moved: int, begun: Cell<int>, spent: Cell<int>, chosen: fn() -> void) -> List<
     EngineDefinition,
 > {
     [
@@ -57,6 +59,7 @@ fn definitions(holds: int, moved: int, begun: Cell<int>, chosen: fn() -> void) -
         defined(
             "piece",
             (e, i) -> {
+                spent.set(spent.get() + PIECE_TAKES)
                 if i >= moved { return i }
                 let held = told(e, "input", 0)
                 i + if i == moved - 1 { held } else { held % 2 }
@@ -91,14 +94,22 @@ fn built(
     alone: bool = false,
     cost: int? = null,
     leaves: bool = false,
+    least: int = 0,
 ) -> string {
     let begun = Cell.new(0)
     let idle_now = Cell.new(idle)
+    let spent = Cell.new(0)
     let chosen = () -> { if leaves { idle_now.set(0) } }
-    let e = Engine.opened(disk_store(EnginePath(path)), definitions(holds, moved, begun, chosen))
-    e.works_alone.set(alone)
-    e.cores_idle.set(() -> idle_now.get())
+    let e = Engine.opened(
+        disk_store(EnginePath(path)),
+        definitions(holds, moved, begun, spent, chosen),
+    )
+    e.sharing.alone.set(alone)
+    e.sharing.idle.set(() -> idle_now.get())
+    e.sharing.since.set(0)
+    e.sharing.spent.set(() -> spent.get())
     e.wave_cost.set(cost)
+    e.sharing.least.set(least)
     if ordered { e.by_the_order() } else { e.by_the_walk() }
     e.resumed("w")
     let said = told(e, "whole", 0)
@@ -140,6 +151,11 @@ for cost in [0, 1000000000000] {
         "a wave costs ${if cost == 0 { "nothing" } else { "more" }}: ${built(path, 3, PARTS, true, cost: cost)}",
     )
 }
+let small_path = "${run_base()}/small"
+let _ = built(small_path, 1, PARTS, true)
+println(
+    "a wave spares too little: ${built(small_path, 3, PARTS, true, cost: 0, least: 1000000000000)}",
+)
 let left_path = "${run_base()}/leaves"
 let _ = built(left_path, 1, PARTS, true)
 println("none idle once the whole chose: ${built(left_path, 3, PARTS, true, leaves: true)}")

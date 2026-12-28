@@ -3,7 +3,7 @@
 //! is taken — its names bound, its body run, the loop left. With none ready an `else` lets the world run and answers;
 //! without one every live arm is filed and the task rests, and what wakes it is only a hint: the next turn scans again.
 use fitted.mod.{made_args}
-use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
+use @std.ir.{BoxKind, Layout, Operation, Reg}
 use @std.syntax.{NULLABLE, SyntaxLowered, SyntaxType, made_type}
 use avra.{AvraPostfix, AvraSel_arm}
 use instance_owed.{AvraLowering as OwedLowering}
@@ -12,6 +12,7 @@ use field_reads.{AvraLowering as FieldsLowering}
 use members_known.{AvraLayers as KnownLayers}
 use layouts.{avra_layout}
 use fitted.filled.{AvraAnswers, AvraLowering as FilledLowering}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering, AvraSubject, lowering, rows}
 use types.{INTERVAL, TAKEN, unwaited}
 use features.select.voices.{unwaitable}
@@ -51,8 +52,7 @@ fn selected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if waits.length + others.length != arms.length { return null }
     let w = cx.answers_of(e)
     let l = w.l
-    let answer = if l is .Void { null } else { cx.minted(l, (r) -> Ins.Alloca(r)) }
-    if answer != null { cx.ins.push(Ins.Store(answer!, cx.zero(l))) }
+    let answer = if l is .Void { null } else { cx.cell_unfilled(l) }
     let s = Scanning {
         e: e,
         waits: waits,
@@ -61,13 +61,14 @@ fn selected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         answers: w,
         fair: fair,
     }
-    cx.loop_start()
-    cx.ins.push(Ins.LoopCond(cx.truth(true)))
-    let site = cx.spelled_const(SITE)
-    cx.parked(e, cx.row_called("avra_wait_enter", [site], Layout.Word))
-    if fair { cx.scanned_fair(s) } else { cx.scanned_from(s, 0) }
-    cx.loop_end()
-    w.handed(cx.answered_by(l, answer))
+    cx.endless(
+        () -> {
+            let site = cx.spelled_const(SITE)
+            cx.parked(e, cx.row_called("avra_wait_enter", [site], Layout.Word))
+            if fair { cx.scanned_fair(s) } else { cx.scanned_from(s, 0) }
+        },
+    )
+    w.handed(cx.answered_by(answer))
 }
 
 impl AvraLowering {
@@ -145,7 +146,7 @@ impl AvraLowering {
         if !self.type_marked(ty, INTERVAL) { return self.field_read(node, read, ty, AT, Layout.Word) }
         let ns? = self.field_read(node, read, ty, SPAN, Layout.Word) else { return null }
         let now? = self.row_called("avra_now_ns", [], Layout.Word) else { return null }
-        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, now, ns))
+        self.operated(Operation.Add, now, ns)
     }
 
     /// The head `node`, of `ty`, read under the guard `live`: a false guard reads none.
@@ -166,8 +167,7 @@ impl AvraLowering {
 
     /// A cell of layout `l` seeded with `v`.
     fn cell_of(l: Layout, v: Reg) -> Reg {
-        let c = self.minted(l, (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(c, v))
+        let c = self.stood(v)
         c
     }
 
@@ -176,7 +176,7 @@ impl AvraLowering {
     fn scanned_fair(s: Scanning) {
         let stamp = self.row_called("avra_stamp_next", [], Layout.Word) ?? self.word(0)
         let count = self.word(s.waits.length)
-        let start = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Mod, stamp, count))
+        let start = self.operated(Operation.Mod, stamp, count)
         self.scanned_fair_pass(s, start, 0, true)
     }
 
@@ -189,10 +189,7 @@ impl AvraLowering {
         }
         let w = s.waits[j]
         let mine = self.word(j)
-        let in_pass = self.minted(
-            Layout.Truth,
-            (r) -> Ins.Bin(r, if first { Operation.Ge } else { Operation.Lt }, mine, start),
-        )
+        let in_pass = self.operated(if first { Operation.Ge } else { Operation.Lt }, mine, start)
         let here = self.chosen(Layout.Truth, in_pass, (x) -> x.arm_ready(w), (x) -> x.truth(false))
         self.void_region(
             here,
@@ -236,14 +233,14 @@ impl AvraLowering {
     /// Whether `r` is no zero word.
     fn nonzero(r: Reg) -> Reg {
         let none = self.word(0)
-        self.minted(Layout.Truth, (t) -> Ins.Bin(t, Operation.Ne, r, none))
+        self.operated(Operation.Ne, r, none)
     }
 
     /// A LIST ARM FIRES FOR THE MEMBER THAT ANSWERED FIRST — the least stamp, never the lowest index; a member still
     /// running, or cancelled, reads no stamp. The pick is left in its cell: the member's index, or -1.
     fn first_answered(w: Waiting) -> Reg {
         let pick = w.pick!
-        self.ins.push(Ins.Store(pick, self.word(0 - 1)))
+        self.cell_put(pick, self.word(0 - 1))
         let least = self.cell_of(Layout.Word, self.word(0))
         let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return self.truth(false) }
         self.looped(
@@ -252,19 +249,19 @@ impl AvraLowering {
             (cx, at) -> {
                 let member = cx.element_walked(w.node, w.head, at, el) ?? cx.word(0)
                 let since = cx.row_called("avra_task_since", [member], Layout.Word)!
-                let seen = cx.minted(Layout.Word, (r) -> Ins.Load(r, least))
+                let seen = cx.cell_read(least)
                 cx.void_when(
                     cx.earlier(since, seen),
                     (inner) -> {
-                        inner.ins.push(Ins.Store(least, since))
-                        inner.ins.push(Ins.Store(pick, at))
+                        inner.cell_put(least, since)
+                        inner.cell_put(pick, at)
                     },
                 )
             },
         )
-        let picked = self.minted(Layout.Word, (r) -> Ins.Load(r, pick))
+        let picked = self.cell_read(pick)
         let floor = self.word(0)
-        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, picked, floor))
+        self.operated(Operation.Ge, picked, floor)
     }
 
     /// Whether the stamp `since` is an answer's, and before `least`, the least seen so far — zero where none is.
@@ -274,12 +271,12 @@ impl AvraLowering {
             self.nonzero(since),
             (x) -> {
                 let none = x.word(0)
-                let first = x.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, least, none))
+                let first = x.operated(Operation.Eq, least, none)
                 x.chosen(
                     Layout.Truth,
                     first,
                     (y) -> y.truth(true),
-                    (y) -> y.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Lt, since, least)),
+                    (y) -> y.operated(Operation.Lt, since, least),
                 )
             },
             (x) -> x.truth(false),
@@ -298,7 +295,7 @@ impl AvraLowering {
         match w.kind {
             .Task -> self.bound_to(w.bound, self.awaited(w.node, w.head, self.binder_layout(w.bound))),
             .Tasks -> {
-                let at = self.minted(Layout.Word, (r) -> Ins.Load(r, w.pick!))
+                let at = self.cell_read(w.pick!)
                 let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return }
                 let member = self.element_walked(w.node, w.head, at, el)
                 self.bound_to(w.index, at)
@@ -383,10 +380,7 @@ impl AvraLowering {
                         let member = cx.element_walked(w.node, w.head, at, el) ?? cx.word(0)
                         let done = cx.row_called("avra_task_done", [member], Layout.Word)!
                         let zero = cx.word(0)
-                        let runs = cx.minted(
-                            Layout.Truth,
-                            (r) -> Ins.Bin(r, Operation.Eq, done, zero),
-                        )
+                        let runs = cx.operated(Operation.Eq, done, zero)
                         cx.void_when(
                             runs,
                             (inner) -> {
@@ -409,8 +403,8 @@ impl AvraLowering {
             [d! for d in [bound] if d != null],
             (cx) -> cx.arm(SyntaxLowered.Nodes([body]), s.answers),
         ) ?? self.zero(s.answers.l)
-        if s.answer != null && !(s.answers.l is .Void) { self.ins.push(Ins.Store(s.answer!, v)) }
-        self.ins.push(Ins.LoopJump(0, false))
+        if s.answer != null && !(s.answers.l is .Void) { self.cell_put(s.answer!, v) }
+        self.turn_left(0, false)
     }
 }
 

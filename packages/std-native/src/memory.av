@@ -33,9 +33,10 @@ use @std.ir.{
     rt_reusing_twin,
     rt_moving_twin,
     opens_region,
+    runs_body,
     may_unwind,
 }
-use brackets.{closes, level_span, opens, turns}
+use brackets.{closes, leaves, level_span, opens, turns}
 use let_go.{slots_let_go}
 use opened_from.{lists_opened}
 use parts_taken.{parts_taken}
@@ -172,6 +173,7 @@ fn immortal_regs(count: int, ins: List<Ins>) -> List<bool> {
 /// only once its matching `OnceCommit` has already made that answer
 /// immortal (runtime's `avra_once_slot_commit`), and the null case
 /// costs nothing either way — retain and release both no-op on it.
+// a kind left out is counted as any box is: a cost, never a wrong count
 fn immortal_dst(i: Ins) -> Reg? {
     match i { .ConstStr(d, _) or .StaticAddr(d, _) or .OnceRead(d, _) -> d, rest -> null }
 }
@@ -185,6 +187,7 @@ fn immortal_rc_op(i: Ins, immortal: List<bool>) -> bool {
     match i {
         .Retain(r) -> immortal[r.index],
         .Release(rs) -> rs.all(immortal[it.index]),
+        // only a count is ever dropped
         rest -> false,
     }
 }
@@ -760,12 +763,12 @@ fn region_exit(ins: List<Ins>, k: int) -> int {
 /// `read_outlives`) whatever it is handed — all but a QUIET one, which the
 /// scan steps past (`leaves_or_changes`).
 fn changes_cell(defs: List<int>, ins: List<Ins>, i: Ins, slot: Reg, identity: bool) -> bool {
-    if i is .Load { return false }
     match i {
+        .Load(_, _) -> false,
         .CallRt(_, callee, args) -> writes_arg(callee, args, slot),
         .CallRtVoid(callee, args) -> writes_arg(callee, args, slot) || aliased_write(defs, ins, callee, args, slot),
         .Call(_, _, args) or .CallPtr(_, _, args) -> identity || reads_reg(i, slot) || hands_opened(defs, ins, args, slot),
-        rest -> reads_reg(i, slot),
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> reads_reg(i, slot),
     }
 }
 
@@ -839,6 +842,7 @@ fn reads_part(i: Ins) -> bool {
     match i {
         .Extract(_, _, _) -> true,
         .CallRt(_, callee, _) -> rt_lends(callee) && rt_aliased_seats(callee).is_empty(),
+        // a kind left out is read as the box itself, which holds it for longer
         rest -> false,
     }
 }
@@ -870,7 +874,7 @@ fn cell_roots(defs: List<int>, ins: List<Ins>, r: Reg) -> List<Reg> {
 /// exact test still runs at every position this reaches; under-inclusive
 /// would skip a real barrier, which `barrier_positions` must never do.
 fn barrier_kind(i: Ins) -> bool {
-    opens(i) || closes(i) || turns(i) || calls(i) || !(i is .Load) && reads_some(i)
+    opens(i) || closes(i) || turns(i) || runs_body(i) || !(i is .Load) && reads_some(i)
 }
 
 /// WHETHER `i` IS A CALL NO CELL CHANGES ACROSS: a `.Call` by name of a body that writes no cell
@@ -894,8 +898,7 @@ fn quiet_call(barriers: Barriers, i: Ins) -> bool {
 /// false, a call that may write any cell.
 export fn writes_no_cell(layouts: List<Layout>, ins: List<Ins>) -> bool {
     // the cheap refusals first, naming no row: most bodies call a user fn
-    if ins.is_empty() ||
-        ins.any(it is .Call || it is .CallPtr || it is .FnAddr || it is .OnceCommit) {
+    if ins.is_empty() || ins.any(runs_body(it) || it is .FnAddr || it is .OnceCommit) {
         return false
     }
     if layouts.any(may_run(it)) { return false }
@@ -903,7 +906,7 @@ export fn writes_no_cell(layouts: List<Layout>, ins: List<Ins>) -> bool {
     for i in ins {
         let still = match i {
             .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> quiet_row(callee, args.length),
-            rest -> true,
+            .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> true,
         }
         if !still { return false }
         if i is .Store { stores = true }
@@ -973,11 +976,6 @@ impl StillNames {
 /// Whether the body `b` writes no cell: read of its instructions, or the bit a stub carries.
 fn still_body(b: Body) -> bool { !b.hosted && (b.writes_no_cell || writes_no_cell(b.layouts, b.ins)) }
 
-/// Whether `i` runs a user callee, which may reach any `Cell`.
-fn calls(i: Ins) -> bool {
-    match i { .Call(_, _, _) or .CallPtr(_, _, _) -> true, rest -> false }
-}
-
 /// THE NEXT BARRIER AT OR AFTER EACH POSITION, once per function body —
 /// `ins.length` past the last one. A scan for one fixed `slot` jumps
 /// straight to `next_barrier[p]` instead of visiting `p, p+1, p+2, …`:
@@ -1009,13 +1007,10 @@ fn ends_life(i: Ins) -> bool {
 /// The uses that give a value UPWARD — out of its scope, into a
 /// cell, or into an aggregate. A borrow that escapes must own.
 fn gives_upward(i: Ins) -> bool {
-    i is .ScopeExit ||
-        i is .ArmEnd ||
-        i is .RegionEnd ||
-        i is .RetVal ||
-        i is .FnExit ||
-        i is .Store ||
-        i is .Pack
+    match i {
+        .ScopeExit(_) or .ArmEnd(_) or .RegionEnd(_, _) or .RetVal(_) or .FnExit(_) or .Store(_, _) or .Pack(_, _) -> true,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .Alloca(_) or .Load(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> false,
+    }
 }
 
 /// WHETHER THE CALL HANDED `handed` MAY FREE WHAT `ar` RIDES. A callee reaches what it is handed, what its closure caught
@@ -1233,8 +1228,7 @@ fn managed_dst(layouts: List<Layout>, i: Ins) -> Reg? {
 /// A store of a managed value takes a twin that marks the cell as holding a box, so every box a value reaches is found
 /// by its marks, a literal's too.
 fn owned_form(twins: List<bool>, layouts: List<Layout>, at: int, i: Ins) -> Ins {
-    // a pre-filter — the caller's dispatch is exhaustive
-    // over Ins; this rewrite touches only the runtime call shapes
+    // the caller's own dispatch names every kind; this rewrite touches a row's call alone
     match i {
         .CallRtVoid(callee, args) -> {
             let twin: string? = rt_owned_twin(callee)
@@ -1647,6 +1641,7 @@ impl Lives {
         let close = match self.ins[k] {
             .RegionEnd(_, _) -> k,
             .ArmEnd(_) -> region_exit(self.ins, k),
+            // the path ends at an arm's close or at none
             rest -> { return false },
         }
         self.death[r.index] < close
@@ -1687,7 +1682,7 @@ impl Lives {
             if reads_any(i, family) || leaves_loops(i, loops) { return null }
             let walks_out = blocks && depth == 0 && i is .ScopeExit
             if walks_out { out = out + 1 }
-            if !walks_out && depth == 0 && (closes(i) || turns(i) || i is .LoopJump || i is .FnExit) {
+            if !walks_out && depth == 0 && (closes(i) || turns(i) || leaves(i)) {
                 return PathStop { at: k, out: out }
             }
             if opens(i) { depth = depth + 1 }
@@ -1818,7 +1813,7 @@ impl Lives {
         mut k = at + 1
         while k < self.ins.length {
             let i = self.ins[k]
-            if opens(i) || closes(i) || turns(i) || i is .FnExit || i is .LoopJump { return false }
+            if opens(i) || closes(i) || turns(i) || leaves(i) { return false }
             if reads_reg(i, slot) { return stores_into(i, slot) }
             k = k + 1
         }
@@ -1881,6 +1876,7 @@ fn stored_value(i: Ins) -> Reg? {
 
 /// What an arm's close yields.
 fn arm_gives(i: Ins) -> Reg {
+    // asked at an arm's close, which these two are
     match i { .ArmEnd(gives) or .RegionEnd(_, gives) -> gives, rest -> Reg { index: 0 - 1 } }
 }
 
@@ -2060,7 +2056,7 @@ fn tail_step(ins: List<Ins>, k: int, blocks: bool) -> TailStep {
     let i = ins[k]
     if leaves_loops(i, 0) { return TailStep.Never }
     if blocks && i is .ScopeExit { return TailStep.Next(k + 1, 1) }
-    if closes(i) || turns(i) || i is .LoopJump || i is .FnExit { return TailStep.Here }
+    if closes(i) || turns(i) || leaves(i) { return TailStep.Here }
     if !opens(i) { return TailStep.Next(k + 1, 0) }
     region_past(ins, k)
 }
@@ -2175,7 +2171,7 @@ fn paired_ahead(placed: List<Ins>, k: int, i: Ins) -> bool {
     for j in k + 1..placed.length {
         let next = placed[j]
         if released_regs(next).any(same_reg(it, r)) { return true }
-        if opens(next) || closes(next) || turns(next) || calls(next) { return false }
+        if opens(next) || closes(next) || turns(next) || runs_body(next) { return false }
     }
     false
 }

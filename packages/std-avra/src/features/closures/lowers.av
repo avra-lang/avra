@@ -1,13 +1,14 @@
 //! CLOSURES' LOWERING: the closure unit and its box, what a lambda catches and reads back from the box, calls through a
 //! closure value, and where a call site inside a closure stands under the site of the closure itself.
 use fitted.mod.{AvraArgs}
-use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.ir.{Layout, Reg}
 use @std.syntax.{SyntaxLowered}
 use avra.{AvraParam, AvraSeat, parse_avra_rule_id_ident}
 use calls.{AvraCallSite}
 use instance_owed.{AvraLowering as OwedLowering}
 use items.{AvraSymbol}
 use layouts.{SHARED, avra_layout, avra_seat_writes}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{
     AvraLowering,
     AvraSiting,
@@ -48,7 +49,7 @@ export impl AvraLowering {
     /// The cells of the seats of the closure `e`, over `params`, that its fn type writes through and that ride in registers, in
     /// seat order: a caller reads each back beside the answer, whether the closure writes it or not.
     fn seats_answered(e: int, params: List<int>) -> List<Reg> {
-        [self.seat_answered(Reg { index: i + 1 }, params.get(i)) for i, writes in avra_seat_writes(self.type_of(e)) if writes && hands_back(self.held_layout(Reg { index: i + 1 }), writes)]
+        [self.seat_answered(Reg { index: i + 1 }, params.get(i)) for i, writes in avra_seat_writes(self.fn_type_of(e)) if writes && hands_back(self.held_layout(Reg { index: i + 1 }), writes)]
     }
 
     /// The cell the seat `v` is handed back from: the one its writes land in where `p` marks it `mut`, else one holding it as
@@ -69,7 +70,7 @@ export impl AvraLowering {
     /// among them: the record, seated; none where it is `offering` nothing.
     fn offer_seated(e: int, offering: List<int>?) -> Reg? {
         if offering == null { return null }
-        let s? = self.type_of(e).args().first() else { return null }
+        let s? = self.fn_type_of(e).args().first() else { return null }
         let l? = avra_layout(s, self.laying) else { return null }
         self.seated(l)
     }
@@ -78,7 +79,7 @@ export impl AvraLowering {
     /// field read a binder, at the binder's own layout.
     fn offer_bound(e: int, offering: List<int>, taken: Reg?) {
         let r? = taken else { return }
-        let s = self.type_of(e).args()[0]
+        let s = self.fn_type_of(e).args()[0]
         let t = self.file.meant.tree
         for p in offering {
             let b? = t.nodes_in(p).find((c) -> t.rule_of(c) == parse_avra_rule_id_ident) else { continue }
@@ -127,7 +128,7 @@ export impl AvraLowering {
     /// method.
     fn receiver_now() -> Reg? {
         let cell? = self.receiver_cell else { return self.me }
-        self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell))
+        self.cell_read(cell)
     }
 
     /// This body, its receiver the `self` among `caught` it read, where it caught one.
@@ -174,7 +175,7 @@ export impl AvraLowering {
     /// The closure `f` called with `args`, answering in layout `l`: its code, from its box's first slot, handed the box first.
     fn applied(e: int, f: Reg, args: AvraArgs, l: Layout) -> Reg? {
         let code? = self.slot(e, f, 0, Layout.Word) else { return null }
-        let v = self.minted(l, (r) -> Ins.CallPtr(r, code, args.behind(f).xs))
+        let v = self.code_called(code, args.behind(f).xs, l)
         tested_value(self, e, v)
     }
 

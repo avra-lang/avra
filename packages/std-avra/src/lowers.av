@@ -10,7 +10,6 @@ use @std.ir.{
     BoxKind,
     Ins,
     Layout,
-    Level,
     MapKeys,
     Operation,
     Reg,
@@ -23,10 +22,13 @@ use @std.ir.{
     StaticBox,
     UnOp,
     alpha_table,
+    body_symbol,
     dst_of,
     flag_scheduled,
     hosted_symbol,
     inout_row,
+    listed,
+    region_end,
     remapped,
     rt_sig_of,
     rt_waits,
@@ -130,6 +132,7 @@ use features.members.lowers.{AvraLowering as MembersLowering}
 use defaults.{AvraLowering as DefaultsLowering}
 use field_cells.{AvraCells, AvraLowering as CellsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
+use kernel.{AvraLowering as KernelLowering}
 use lent.{AvraGiven as LentGiven}
 use fn_values.{AvraLowering as FnValuesLowering}
 use features.members.receivers.{AvraLowering as ReceiversLowering, AvraPathFrom, AvraReceiverPlace}
@@ -188,6 +191,7 @@ use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 use state_reads.{AvraLowering as StateReadsLowering}
 use features.lists.plans.{AvraLowering as PlansLowering}
 use told.{rendered}
+use kernel.{AvraOpened, entry_ins}
 use items.{
     LISTED,
     AvraItemKind,
@@ -339,8 +343,10 @@ export type AvraLowering = {
     absences: Cell<Map<int, bool>>,
     /// The body's open frames, innermost last: what each block deferred, and where a loop begins.
     frames: Cell<List<AvraFrame>>,
-    /// How many loops stand open where the next instruction lands.
-    loops: Cell<int>,
+    /// What stands open where the next instruction lands, innermost last.
+    open: Cell<List<AvraOpened>>,
+    /// What each exit of this body answers in, once one is written.
+    leaves: Cell<Layout?>,
     /// Each fn lowered, in the order its declaration was reached.
     units: Cell<List<AvraUnit>>,
     /// What could not be lowered: where, and the words saying why.
@@ -767,7 +773,8 @@ fn started_typed(
             attempted: Cell.new({}),
             absences: Cell.new({}),
             frames: list_cell(),
-            loops: Cell.new(0),
+            open: list_cell(),
+            leaves: Cell.new(null),
             laying: declared.laying(),
             layouts: list_cell(),
             ins: list_cell(),
@@ -827,6 +834,7 @@ impl AvraLowering {
 
     /// What the file lowered to.
     fn done() -> AvraLowered {
+        self.all_ended()
         AvraLowered {
             ins: self.ins.get(),
             layouts: self.layouts.get(),
@@ -906,9 +914,7 @@ export fn entry_unit(first: AvraLowered) -> AvraUnit {
         symbol: AvraSymbol { head: null },
         seats: [],
         answer: ENTRY_ANSWER,
-        ins: [Ins.ScopeEnter(Level.Application)]
-            .concat(first.ins)
-            .concat([Ins.ScopeExit(null), Ins.Ret(0)]),
+        ins: entry_ins(first.ins),
         layouts: first.layouts,
         refused: first.refused,
         asked: first.asked,
@@ -961,7 +967,7 @@ fn reached_from(start: AvraUnit, units: List<AvraUnit>) -> List<AvraUnit> {
 }
 
 /// The unit `i` reaches by name: the fn a call names, or whose code it takes the address of.
-fn callee_of(i: Ins) -> List<string> { match i { .Call(_, f, _) or .FnAddr(_, f) -> [f], rest -> [] } }
+fn callee_of(i: Ins) -> List<string> { listed(body_symbol(i)) }
 
 /// The head of `@std/meta`'s `code_hash`.
 export const CODE_HASH_HEAD: SyntaxHead = avra_head("code_hash", META, "")
@@ -1198,21 +1204,12 @@ impl AvraLowering {
         match op {
             .Eq -> {
                 let p = self.present(v, nullable)
-                self.minted(Layout.Truth, (r) -> Ins.Un(r, UnOp.Not, p))
+                self.unary(UnOp.Not, p)
             },
             .Ne -> self.present(v, nullable),
             .Add or .Sub or .Mul or .Div or .Mod or .Lt or .Le or .Gt or .Ge or .And or .Or or .BitAnd or .BitOr or .BitXor or .Shl or .Shr -> self.refuse(e, null_operand(op.symbol())),
         }
     }
-
-    /// Part `i` of the packed value `v`.
-    fn part(v: Reg, i: int) -> Reg {
-        let l = self.held_layout(v).parts()[i]
-        self.minted(l, (r) -> Ins.Extract(r, v, i))
-    }
-
-    /// Every part of the packed value `v`, in order.
-    fn parts(v: Reg) -> List<Reg> { [self.part(v, i) for i in 0..self.held_layout(v).parts().length] }
 
     /// Whether `v` holds a value: a pair's flag, a tag that is not the spare one, a pointer that is not null — and a value
     /// of no nullable type always.
@@ -1224,15 +1221,15 @@ impl AvraLowering {
             .Tagged(_) -> {
                 let tag = self.part(v, 0)
                 let spare = self.word(ABSENT_TAG)
-                self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, tag, spare))
+                self.operated(Operation.Ne, tag, spare)
             },
             .Word -> {
                 let spare = self.word(ABSENT_TAG)
-                self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, v, spare))
+                self.operated(Operation.Ne, v, spare)
             },
             .Boxed(_) or .Bare -> {
                 let none = self.zero(l)
-                self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, v, none))
+                self.operated(Operation.Ne, v, none)
             },
             .Void or .Truth or .Real or .Fields(_) -> self.truth(true),
         }
@@ -1247,58 +1244,11 @@ impl AvraLowering {
         }
     }
 
-    /// The absence of a nullable laid out `l`: a null pointer, a spare tag, or a pair whose flag is false.
-    fn absent(l: Layout) -> Reg {
-        match l {
-            .Maybe(inner) -> {
-                let flag = self.truth(false)
-                let held = self.zero(inner)
-                self.minted(l, (r) -> Ins.Pack(r, [flag, held]))
-            },
-            .Tagged(_) -> {
-                let tag = self.word(ABSENT_TAG)
-                let held = self.word(0)
-                self.minted(l, (r) -> Ins.Pack(r, [tag, held]))
-            },
-            .Word -> self.word(ABSENT_TAG),
-            .Void or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) -> self.minted(l, (r) -> Ins.ConstInt(r, 0)),
-        }
-    }
-
-    /// The zero of layout `l`: each field's zero, a value enum's spare tag beside a zero word.
-    fn zero(l: Layout) -> Reg {
-        match l {
-            .Tagged(_) or .Maybe(_) -> self.absent(l),
-            .Fields(fields) -> {
-                let parts = fields.map(self.zero)
-                self.minted(l, (r) -> Ins.Pack(r, parts))
-            },
-            .Truth -> self.truth(false),
-            .Real -> self.minted(l, (r) -> Ins.ConstFloat(r, 0)),
-            .Void or .Word or .Boxed(_) or .Bare -> self.minted(l, (r) -> Ins.ConstInt(r, 0)),
-        }
-    }
-
-    /// A word holding `n`.
-    fn word(n: int) -> Reg { self.minted(Layout.Word, (r) -> Ins.ConstInt(r, n)) }
-
     /// The name of the rule node `e` is; a token or an error is "this node".
     fn rule_name(e: int) -> string {
         let r? = self.file.meant.tree.rule_of(e) else { return "this node" }
         self.lowering.names.at(r)
     }
-
-    /// A register holding the truth `b`.
-    fn truth(b: bool) -> Reg { self.minted(Layout.Truth, (r) -> Ins.ConstBool(r, b)) }
-
-    /// A register holding the text `s`; none where `s` is empty, which joins to nothing.
-    fn text_const(s: string) -> Reg? { if s.is_empty() { null } else { self.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.ConstStr(r, s)) } }
-
-    /// The text `s` as a constant, empty text among them.
-    fn spelled_const(s: string) -> Reg { self.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.ConstStr(r, s)) }
-
-    /// A register holding nothing: the value of what answers no value.
-    fn nothing() -> Reg { self.minted(Layout.Void, (r) -> Ins.ConstInt(r, 0)) }
 
     /// The next register, holding what a caller passed: it emits nothing.
     fn seated(l: Layout) -> Reg {
@@ -1502,7 +1452,7 @@ impl AvraLowering {
     /// That call made, with no test after it.
     fn call_made(e: int, symbol: AvraSymbol, args: AvraArgs, l: Layout, written: string?) -> Reg {
         self.asked_for(e, symbol, written)
-        self.minted(l, (r) -> Ins.Call(r, symbol.spelled(), args.xs))
+        self.fn_called(symbol, args.xs, l)
     }
 
     /// Whether a call reaching `c` asks for a fn's code hash: `@std/meta`'s `code_hash`, which the program answers.
@@ -1595,7 +1545,7 @@ impl AvraLowering {
                 let off? = self.slot_of(fields, i) else { return self.unlaid_before(e, t, i) }
                 let box? = self.gathered_past(e, v, AvraCells { at: off }, SHARED) else { return null }
                 let zero = self.zero(SHARED)
-                let has = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, box, zero))
+                let has = self.operated(Operation.Ne, box, zero)
                 let cell? = self.chosen_or_fail(
                     SHARED,
                     has,
@@ -1621,7 +1571,7 @@ impl AvraLowering {
     fn code_hashed(e: int, given: List<int>, l: Layout) -> Reg? {
         let target? = (if given.length == 1 { self.hashable(given[0]) } else { null }) else { return self.refuse_typed(e, unhashable()) }
         self.asked_for(e, target)
-        let hash = self.minted(l, (r) -> Ins.ConstStr(r, ""))
+        let hash = self.spelled_const("")
         self.relocations.push(AvraRelocation { reg: hash, target: target })
         hash
     }
@@ -1714,15 +1664,6 @@ impl AvraLowering {
     /// The kind a value of `t` crosses to C as: the width it names, else what its layout is to C.
     fn crossing(t: SyntaxType) -> RtKind? { crossing_kind(t, self.laying) }
 
-    /// A call of the runtime row `row` with `xs`, answering in layout `l` — nothing where `l` is void.
-    fn row_called(row: string, xs: List<Reg>, l: Layout) -> Reg? {
-        if l is .Void {
-            self.ins.push(Ins.CallRtVoid(row, xs))
-            return null
-        }
-        self.minted(l, (r) -> Ins.CallRt(r, row, xs))
-    }
-
     /// The field `i` of `fields`, read from `me`, a record of their owner: what a `with` keeps, a `state` one the box it stands in.
     fn field_kept(e: int, me: Reg, fields: AvraFields, i: int) -> Reg? {
         if fields.stated_at(i) { return self.slot_read(e, me, fields, i, SHARED) }
@@ -1767,7 +1708,7 @@ impl AvraLowering {
             read.push(r)
             next = next.on(p.cells())
         }
-        self.minted(l, (r) -> Ins.Pack(r, read))
+        self.packed(l, read)
     }
 
     /// The element `i` of the list `xs` of `l`, bounds-checked.
@@ -1787,7 +1728,7 @@ impl AvraLowering {
     /// The first cell of the element at `i` of a list of elements laid out `l`.
     fn strided(i: Reg, l: Layout) -> Reg {
         let k = self.word(l.cells())
-        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Mul, i, k))
+        self.operated(Operation.Mul, i, k)
     }
 
     /// How many elements of `l` the list `xs` holds: its cells over `l`'s stride.
@@ -1800,7 +1741,7 @@ impl AvraLowering {
     fn elements_in(xs: Reg, l: Layout) -> Reg {
         if l.one_cell() { return self.length_of(xs) }
         let k = self.word(l.cells())
-        self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_stride_len", [xs, k]))
+        self.row_read("avra_stride_len", [xs, k], Layout.Word)
     }
 
     /// Slot `at` of the box `me`, read as `l`: see `slot_at`.
@@ -1812,12 +1753,9 @@ impl AvraLowering {
         match l {
             .Word or .Truth or .Real or .Bare or .Boxed(_) -> self.row_called("avra_slot_get", [me, i], l),
             .Maybe(inner) -> {
-                let present = self.minted(
-                    Layout.Truth,
-                    (r) -> Ins.CallRt(r, "avra_slot_present", [me, i]),
-                )
-                let held = self.minted(inner, (r) -> Ins.CallRt(r, "avra_slot_get", [me, i]))
-                self.minted(l, (r) -> Ins.Pack(r, [present, held]))
+                let present = self.row_read("avra_slot_present", [me, i], Layout.Truth)
+                let held = self.row_read("avra_slot_get", [me, i], inner)
+                self.packed(l, [present, held])
             },
             .Void -> self.nothing(),
             .Fields(_) or .Tagged(_) -> self.refuse(e, unslotted()),
@@ -1863,13 +1801,6 @@ impl AvraLowering {
         }
     }
 
-    /// The value `v` stood in a cell of its own: the address its words stand at, for a row to read them there.
-    fn stood(v: Reg) -> Reg {
-        let cell = self.minted(self.held_layout(v), (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(cell, v))
-        cell
-    }
-
     /// A record of the type `t`, laid out `l`, made of `given`, in the order `t` declares them, each filling its field: packed
     /// into registers where it is flat, the field itself where it is flat over one, a box of one slot a field where it is not.
     fn made_record(e: int, l: Layout, given: List<AvraValue>, t: SyntaxType) -> Reg? {
@@ -1877,7 +1808,7 @@ impl AvraLowering {
         let held? = self.fitted(e, seats, given) else { return null }
         let values = held.xs
         match l {
-            .Fields(_) -> self.minted(l, (r) -> Ins.Pack(r, values)),
+            .Fields(_) -> self.packed(l, values),
             .Boxed(_) -> self.ending_record(e, l, values, t),
             .Word or .Truth or .Real or .Bare or .Tagged(_) or .Maybe(_) -> values[0],
             .Void -> self.unlaid_at(e, t),
@@ -1912,13 +1843,11 @@ impl AvraLowering {
         match l {
             .Tagged(counted) -> {
                 let tag = self.part(v, 0)
-                self.ins.push(Ins.CallRtVoid("avra_array_push", [box, tag]))
+                self.row_run("avra_array_push", [box, tag])
                 let counts = self.word(counted)
-                self.ins.push(
-                    Ins.CallRtVoid("avra_array_push_tagged", [box, self.part(v, 1), tag, counts]),
-                )
+                self.row_run("avra_array_push_tagged", [box, self.part(v, 1), tag, counts])
             },
-            .Void -> self.ins.push(Ins.CallRtVoid("avra_array_push", [box, self.word(0)])),
+            .Void -> self.row_run("avra_array_push", [box, self.word(0)]),
             .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Maybe(_) -> if l.one_cell() {
                 let _ = self.crossed(e, "avra_array_push", [box], v, "avra_array_push_maybe")
             } else {
@@ -1936,17 +1865,15 @@ impl AvraLowering {
         match l {
             .Tagged(counted) -> {
                 let tag = self.part(v, 0)
-                self.ins.push(Ins.CallRtVoid("avra_slot_put", [box, self.cell_past(at), tag]))
+                self.row_run("avra_slot_put", [box, self.cell_past(at), tag])
                 let word = self.part(v, 1)
                 let counts = self.word(counted)
-                self.ins.push(
-                    Ins.CallRtVoid(
-                        "avra_slot_set_tagged",
-                        [box, self.cell_past(at.on(1)), word, tag, counts],
-                    ),
+                self.row_run(
+                    "avra_slot_set_tagged",
+                    [box, self.cell_past(at.on(1)), word, tag, counts],
                 )
             },
-            .Void -> self.ins.push(Ins.CallRtVoid("avra_slot_put", [box, self.cell_past(at), self.word(0)])),
+            .Void -> self.row_run("avra_slot_put", [box, self.cell_past(at), self.word(0)]),
             .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Maybe(_) -> if l.one_cell() {
                 let _ = self.crossed(
                     e,
@@ -2152,20 +2079,21 @@ impl AvraLowering {
     /// left through it, or a trap inside it unwinds past it.
     fn while_lent(call: fn() -> Reg?) -> Reg? {
         if self.lending.is_empty() { return call() }
-        self.ins.push(Ins.ScopeEnter(Level.Application))
-        let _ = self.trap_cleanup((cx) -> { for d in cx.lending { cx.lent_marked(d, false) } })
-        for d in self.lending { self.lent_marked(d, true) }
-        let v = self.framed(
-            false,
+        self.scoped(
             () -> {
-                for d in self.lending { self.ending(AvraEnding.Lent(d)) }
-                call()
+                let _ = self.trap_cleanup(
+                    (cx) -> { for d in cx.lending { cx.lent_marked(d, false) } },
+                )
+                for d in self.lending { self.lent_marked(d, true) }
+                self.framed(
+                    false,
+                    () -> {
+                        for d in self.lending { self.ending(AvraEnding.Lent(d)) }
+                        call()
+                    },
+                )
             },
         )
-        self.ins.push(
-            Ins.ScopeExit(if v == null || self.held_layout(v!) is .Void { null } else { v }),
-        )
-        v
     }
 
     /// The `state` binding `d` marked lent, or not, in its box.
@@ -2310,23 +2238,6 @@ impl AvraLowering {
         kept.put(n, v)
         v
     }
-
-    /// A register of layout `l`, minted and defined by `i` — the mint law held where it is made: an operand minted while
-    /// `i` is built is the compiler's defect, said.
-    fn minted(l: Layout, i: fn(Reg) -> Ins) -> Reg {
-        let r = Reg { index: self.layouts.get().length }
-        self.layouts.push(l)
-        let made = i(r)
-        if self.layouts.get().length != r.index + 1 { self.refused.push(voiced_at(null, minted_late())) }
-        if l is .Bare && absent_const(made) { self.absences.put(r.index, true) }
-        self.ins.push(made)
-        r
-    }
-}
-
-/// Whether `i` mints the constant zero: the one a bare register holds as `null`.
-fn absent_const(i: Ins) -> bool {
-    match i { .ConstInt(_, v) -> v == 0, rest -> false }
 }
 
 /// The names of the fns `t` declares with no body: the host defines each.
@@ -2781,8 +2692,8 @@ impl AvraLowering {
                 self.ran(pending[i], failure)
             }
             let landing? = f.landing else { continue }
-            let ended = self.minted(Layout.Word, (r) -> Ins.CallRt(r, WITHIN_END, [landing.scope]))
-            self.ins.push(Ins.Store(landing.landed, ended))
+            let ended = self.row_read(WITHIN_END, [landing.scope], Layout.Word)
+            self.cell_put(landing.landed, ended)
         }
         self.frames.set(frames)
     }
@@ -2793,7 +2704,7 @@ impl AvraLowering {
             .Restored -> { let _ = self.row_called(RESTORE, [], Layout.Void) },
             .Entered(entered) -> {
                 let none = self.word(0)
-                let left = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, entered, none))
+                let left = self.operated(Operation.Ne, entered, none)
                 self.void_when(
                     left,
                     (inner) -> { let _ = inner.row_called(RESTORE, [], Layout.Void) },
@@ -2813,8 +2724,8 @@ impl AvraLowering {
     /// under: where that is the frame in force, nothing is entered; else it is, and the innermost frame takes it back.
     fn entered_under(e: int, closure: Reg, body: fn(AvraLowering) -> Reg?) -> Reg? {
         let carried? = self.slot(e, closure, FRAME_SLOT, Layout.Word) else { return null }
-        let now = self.minted(Layout.Word, (r) -> Ins.FlagRead(r, RtFlag.Frame))
-        let same = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, carried, now))
+        let now = self.flagged(RtFlag.Frame)
+        let same = self.operated(Operation.Eq, carried, now)
         let entered = self.chosen(
             Layout.Word,
             same,
@@ -2946,10 +2857,9 @@ impl AvraLowering {
     ) -> Reg? {
         let cx = self.fresh() with { definer: named, exits: l }
         for s in seats { let _ = cx.seated(s) }
-        cx.ins.push(Ins.ScopeEnter(Level.Application))
+        cx.body_opened()
         let given = body(cx) ?? cx.zero(l)
-        cx.ins.push(Ins.ScopeExit(given))
-        cx.ins.push(Ins.RetVal(given))
+        cx.body_answers(given)
         self.units.push(cx.unit(named, seats, l, once: once))
         null
     }
@@ -2959,7 +2869,7 @@ impl AvraLowering {
     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
     fn fresh() -> AvraLowering {
         let none: Map<int, Reg> = {}
-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), numbered: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, seat_fill: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
+        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), numbered: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), open: list_cell(), leaves: Cell.new(null), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, seat_fill: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
     }
 
     /// Each binding `names` holds, its lowering reached.
@@ -3035,7 +2945,7 @@ impl AvraLowering {
         let subject = if arms.is_empty() { null } else { arms_seat_of(body, e) }
         if !arms.is_empty() && subject == null { return null }
         let seats = body.layouts.get()
-        body.ins.push(Ins.ScopeEnter(Level.Application))
+        body.body_opened()
         let keeping = body with { receiver_cell: body.receiver_kept(named), seats_kept: if caught == null { body.seats_kept_here(named, params) } else { body.seats_answered(e, params) } }
         let held = caught ?? []
         for i, d in held { body.caught_read(d, closure!, held.take(i), caught_from(carries), self) }
@@ -3071,8 +2981,7 @@ impl AvraLowering {
         let made = if owed != null && body.held_layout(given) is .Void && !(owed! is .Void) { body.zero(owed!) } else { given }
         inside.acted_last()
         let gives = keeping.handed_out(made)
-        body.ins.push(Ins.ScopeExit(gives))
-        body.ins.push(Ins.RetVal(gives))
+        body.body_answers(gives)
         self.units.push(body.unit_marked(e, named, closure, params, seats, gives, once))
         null
     }
@@ -3109,7 +3018,7 @@ impl AvraLowering {
             return self.gathered(d, box!, 0, self.laid(d)?)
         }
         let cell? = self.cells.get().get(d) else { return self.bound.get().get(d) }
-        self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell))
+        self.cell_read(cell)
     }
 
     /// The variants of the language's own type `head`, each the fn the prelude marks one, in the order it declares them.
@@ -3217,8 +3126,8 @@ impl AvraLowering {
         let xs = args.xs
         let out = [i for i, _x in xs if writes.get(i) ?? false]
         if out.is_empty() { return self.row_verb(e, row, args, l) }
-        let slots = out.map((i) -> self.minted(self.held_layout(xs[i]), (r) -> Ins.Alloca(r)))
-        for k, i in out { self.ins.push(Ins.Store(slots[k], xs[i])) }
+        let slots = out.map((i) -> self.cell_made(self.held_layout(xs[i])))
+        for k, i in out { self.cell_put(slots[k], xs[i]) }
         let v = self.row_verb(
             e,
             row,
@@ -3231,10 +3140,7 @@ impl AvraLowering {
                 self.wrote(
                     e,
                     at!,
-                    self.widened(
-                        self.minted(self.held_layout(xs[i]), (r) -> Ins.Load(r, slots[k])),
-                        self.seat_width(row, i),
-                    ),
+                    self.widened(self.cell_read(slots[k]), self.seat_width(row, i)),
                     back: true,
                 )
             }
@@ -3272,9 +3178,6 @@ impl AvraLowering {
         v
     }
 
-    /// The flag `flag` read in place: one load, no call.
-    fn flagged(flag: RtFlag) -> Reg { self.minted(Layout.Truth, (r) -> Ins.FlagRead(r, flag)) }
-
     /// A loop's back edge: where the scheduler's tick stands, let the tasks run and hear a cancel. An `@unbroken` body
     /// carries none.
     fn tick_check(e: int) {
@@ -3290,22 +3193,10 @@ impl AvraLowering {
         )
     }
 
-    /// A loop opened: its start emitted, one more standing open.
-    fn loop_start() {
-        self.ins.push(Ins.LoopStart)
-        self.loops.set(self.loops.get() + 1)
-    }
-
-    /// The innermost loop closed: its end emitted, one fewer standing open.
-    fn loop_end() {
-        self.ins.push(Ins.LoopEnd)
-        self.loops.set(self.loops.get() - 1)
-    }
-
-    /// What the cell `answer` holds, a value of layout `l`; nothing where the body answers nothing and no cell was made.
-    fn answered_by(l: Layout, answer: Reg?) -> Reg {
+    /// What the cell `answer` holds; nothing where the body answers nothing and no cell was made.
+    fn answered_by(answer: Reg?) -> Reg {
         let cell? = answer else { return self.nothing() }
-        self.minted(l, (r) -> Ins.Load(r, cell))
+        self.cell_read(cell)
     }
 
     /// The layout an exit of this body answers: its answer's; the program entry's where it is a file's own run, which no
@@ -3345,8 +3236,8 @@ impl AvraLowering {
     fn crossed(e: int, row: string, lead: List<Reg>, v: Reg, flagged: string) -> Reg? {
         let l = self.held_layout(v)
         match l.crossing() {
-            .Whole -> self.ins.push(Ins.CallRtVoid(row, lead.concat([v]))),
-            .Flagged -> self.ins.push(Ins.CallRtVoid(flagged, lead.concat(self.parts(v)))),
+            .Whole -> self.row_run(row, lead.concat([v])),
+            .Flagged -> self.row_run(flagged, lead.concat(self.parts(v))),
             .Refused -> { return self.refuse(e, uncrossed(l.spelled())) },
         }
         null
@@ -3354,68 +3245,21 @@ impl AvraLowering {
 
     /// A loop counting from `from` up to `to`, `body` run each turn in a scope of its own, handed the count.
     fn looped(from: Reg, to: Reg, body: fn(AvraLowering, Reg)) {
-        let at = self.minted(Layout.Word, (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(at, from))
-        self.loop_start()
-        let here = self.minted(Layout.Word, (r) -> Ins.Load(r, at))
-        self.ins.push(
-            Ins.LoopCond(self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Lt, here, to))),
+        let at = self.stood(from)
+        self.looping(
+            () -> self.cell_read(at),
+            (here) -> self.operated(Operation.Lt, here, to),
+            (here) -> {
+                let one = self.word(1)
+                self.cell_put(at, self.operated(Operation.Add, here, one))
+                let _ = self.scoped(
+                    () -> {
+                        body(self, here)
+                        null
+                    },
+                )
+            },
         )
-        let one = self.word(1)
-        self.ins.push(
-            Ins.Store(at, self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, here, one))),
-        )
-        self.ins.push(Ins.ScopeEnter(Level.Application))
-        body(self, here)
-        self.ins.push(Ins.ScopeExit(null))
-        self.loop_end()
-    }
-
-    /// The value of layout `l` that `taken` answers where `held` is true, else what `otherwise` answers — each asked only
-    /// in its arm, the answer minted after both. The one value region.
-    fn chosen(
-        l: Layout,
-        held: Reg,
-        taken: fn(AvraLowering) -> Reg?,
-        otherwise: fn(AvraLowering) -> Reg?,
-    ) -> Reg {
-        self.ins.push(Ins.IfStart(held))
-        self.ins.push(Ins.ArmEnd(self.arm_laid(taken(self), l)))
-        let other = self.arm_laid(otherwise(self), l)
-        self.minted(l, (r) -> Ins.RegionEnd(r, other))
-    }
-
-    /// What an arm of a region laid out `l` answers: `v`, laid out so — any other layout but a box's in a bare address's seat
-    /// is the compiler's own defect, said — or `l`'s zero where the arm answers nothing.
-    fn arm_laid(v: Reg?, l: Layout) -> Reg {
-        let given? = v else { return self.zero(l) }
-        let held = self.held_layout(given)
-        if !held.same(l) && !(l is .Bare && held.pointer()) { self.refused.push(voiced_at(null, arm_unlaid(held, l))) }
-        given
-    }
-
-    /// The value of layout `l` the arm of the tag `selector` holds answers, each asked only in its arm: arm `i` for
-    /// `tags[i]`, the arm past the last for every other tag — one jump.
-    fn switched(selector: Reg, tags: List<int>, l: Layout, arm: fn(AvraLowering, int) -> Reg?) -> Reg {
-        self.ins.push(Ins.SwitchStart(selector, tags))
-        for i in 0..tags.length { self.ins.push(Ins.ArmEnd(self.arm_laid(arm(self, i), l))) }
-        let last = self.arm_laid(arm(self, tags.length), l)
-        self.minted(l, (r) -> Ins.RegionEnd(r, last))
-    }
-
-    /// `chosen` whose arms may refuse: a null from either fails the whole value rather than answering a zero.
-    fn chosen_or_fail(
-        l: Layout,
-        held: Reg,
-        taken: fn(AvraLowering) -> Reg?,
-        otherwise: fn(AvraLowering) -> Reg?,
-    ) -> Reg? {
-        self.ins.push(Ins.IfStart(held))
-        let picked? = taken(self) else { return null }
-        self.ins.push(Ins.ArmEnd(self.arm_laid(picked, l)))
-        let other? = otherwise(self) else { return null }
-        let last = self.arm_laid(other, l)
-        self.minted(l, (r) -> Ins.RegionEnd(r, last))
     }
 
     /// `body` run where `held` holds.
@@ -3430,52 +3274,39 @@ impl AvraLowering {
     /// `body` run where `held` is false, a region that answers nothing.
     fn void_unless(held: Reg, body: fn(AvraLowering)) { self.void_region(held, (_cx) -> {}, body) }
 
-    /// `taken` run where `held` is true and `otherwise` where it is false, a region that answers nothing.
-    fn void_region(held: Reg, taken: fn(AvraLowering), otherwise: fn(AvraLowering)) {
-        self.ins.push(Ins.IfStart(held))
-        taken(self)
-        self.ins.push(Ins.ArmEnd(self.word(0)))
-        otherwise(self)
-        let skipped = self.word(0)
-        let _ = self.minted(Layout.Word, (r) -> Ins.RegionEnd(r, skipped))
-    }
-
     /// The values of the map `m`, each laid out `l`, in insertion order: one cell each, which the row `read` answers, else
     /// each across its `cells()`.
     fn values_of(m: Reg, l: Layout, read: string = "avra_map_vals") -> Reg {
         if l.one_cell() {
-            return self.minted(Layout.Boxed(BoxKind.List), (r) -> Ins.CallRt(r, read, [m]))
+            return self.row_read(read, [m], Layout.Boxed(BoxKind.List))
         }
         let stride = self.word(l.cells())
-        self.minted(
-            Layout.Boxed(BoxKind.List),
-            (r) -> Ins.CallRt(r, "avra_map_vals_cells", [m, stride]),
-        )
+        self.row_read("avra_map_vals_cells", [m, stride], Layout.Boxed(BoxKind.List))
     }
 
     /// The length of the list `xs`.
-    fn length_of(xs: Reg) -> Reg { self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_array_len", [xs])) }
+    fn length_of(xs: Reg) -> Reg { self.row_read("avra_array_len", [xs], Layout.Word) }
 
     /// The layout of the pronoun the argument `e` binds: its closure's one seat.
     fn pronoun_layout(e: int) -> Layout? {
-        let seats = avra_seats(self.type_of(e))
+        let seats = avra_seats(self.fn_type_of(e))
         if seats.length == 1 { avra_layout(seats[0], self.laying) } else { null }
     }
 
-    /// The type the fn node `e` answers: its type's last part; none where it has none yet.
-    fn answer_of(e: int) -> SyntaxType? { avra_answer(self.type_of(e)) }
+    /// The type the fn node `e` answers: its fn type's last part; none where it has none yet.
+    fn answer_of(e: int) -> SyntaxType? { avra_answer(self.fn_type_of(e)) }
 
     /// Whether the `Result` value `v` is ok: its tag is `Ok`'s.
     fn ok_tagged(e: int, v: Reg) -> Reg? {
         let tag? = self.tag_of(e, v) else { return null }
         let ok = self.word(0)
-        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, tag, ok))
+        self.operated(Operation.Eq, tag, ok)
     }
 
     /// What the `Result` value `v` carries, laid out `l`: a value enum's second part, a box's slots after its tag.
     fn result_value(e: int, v: Reg, l: Layout) -> Reg? {
         match self.held_layout(v) {
-            .Tagged(_) -> self.minted(l, (r) -> Ins.Extract(r, v, 1)),
+            .Tagged(_) -> self.word_beside(v, l),
             .Boxed(_) -> self.gathered(e, v, 1, l),
             .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> self.refuse(e, untagged(self.held_layout(v).spelled())),
         }
@@ -3488,7 +3319,7 @@ impl AvraLowering {
     /// so the runtime reads the key by its shape — the cells a key laid inline fills, and nothing for text or words.
     fn shaped(keys: MapKeys, key: Layout) -> List<Reg> {
         match keys {
-            .Composite -> [self.minted(Layout.Bare, (r) -> Ins.ConstInt(r, 0))],
+            .Composite -> [self.absent(Layout.Bare)],
             .Cells or .Plain -> [self.word(key.cells())],
             .Text or .Words -> [],
         }
@@ -3571,7 +3402,7 @@ impl AvraLowering {
             .Tagged(_) -> {
                 let t = self.variant_word(head, name, tag)
                 let carried = payloads.first() ?? self.word(0)
-                self.minted(l, (r) -> Ins.Pack(r, [t, carried]))
+                self.packed(l, [t, carried])
             },
             .Boxed(_) -> self.boxed_record(e, l, [self.variant_word(head, name, tag)].concat(payloads)),
             .Void or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> self.refuse(e, unread_member(head, name)),
@@ -4708,13 +4539,8 @@ export fn without_ticks(ins: List<Ins>) -> List<Ins> {
     mut i = 0
     while i < ins.length {
         let is_tick = match ins[i] { .FlagRead(_, flag) -> flag_scheduled(flag), rest -> false }
-        let end = if is_tick { tick_region_end(ins, i) } else { null }
-        if end != null {
-            i = end! + 1
-        } else {
-            out.push(ins[i])
-            i = i + 1
-        }
+        if !is_tick { out.push(ins[i]) }
+        i = if is_tick { region_end(ins, i + 1) + 1 } else { i + 1 }
     }
     out
 }
@@ -4731,25 +4557,6 @@ export fn without_ticks_unit(u: AvraUnit) -> AvraUnit {
         layouts.push(u.layouts[defined.index])
     }
     u with { ins: [remapped(i, shifted) for i in kept], layouts: layouts, relocations: u.relocations.map((r) -> r.renumbered(shifted)), numbered: u.numbered.map((n) -> n.renumbered(shifted)), forced: u.forced.map((r) -> r.renumbered(shifted)) }
-}
-
-/// Where the region a tick check opens after its tick read at `at` closes: its `IfStart` through the matching
-/// `RegionEnd`.
-fn tick_region_end(ins: List<Ins>, at: int) -> int? {
-    if at + 1 >= ins.length { return null }
-    mut depth = 0
-    mut i = at + 1
-    while i < ins.length {
-        let opening = match ins[i] { .IfStart(_) or .SwitchStart(_, _) -> true, rest -> false }
-        let closing = match ins[i] { .RegionEnd(_, _) -> true, rest -> false }
-        if opening { depth = depth + 1 }
-        if closing {
-            depth = depth - 1
-            if depth == 0 { return i }
-        }
-        i = i + 1
-    }
-    null
 }
 
 /// The first runtime row the instructions of `ins` in `span` call that parks with no unwind test after it — but those
@@ -4793,8 +4600,9 @@ fn lent_test(cx: AvraLowering, d: int, box: Reg, met: string) -> Reg? {
     let lent? = cx.slot(d, box, l.cells(), Layout.Truth) else { return null }
     cx.void_when(
         lent,
-        (inner) -> inner.ins.push(
-            Ins.CallRtVoid("avra_trap", [inner.spelled_const(lent_reached(inner.text_of(d), met))]),
+        (inner) -> inner.row_run(
+            "avra_trap",
+            [inner.spelled_const(lent_reached(inner.text_of(d), met))],
         ),
     )
     null
@@ -4887,22 +4695,6 @@ fn by_filling(v: AvraVoice) -> AvraVoice { if v.cause is .Law { v with { cause: 
 
 /// What `v` says of a program that reached lowering: a law it breaks is one no law of typing said, which is the compiler's fault.
 export fn let_through(v: AvraVoice) -> AvraVoice { if v.cause is .Law { v with { cause: AvraCause.LetThrough } } else { v } }
-
-/// A register is defined in the order it was minted: operands first, the answer last.
-fn minted_late() -> AvraVoice {
-    AvraVoice {
-        said: "a register was minted while the instruction answering in an earlier one was built — an operand is minted first, the answer last",
-        cause: AvraCause.Defect,
-    }
-}
-
-/// Every arm of a region answers in the region's own layout.
-fn arm_unlaid(held: Layout, l: Layout) -> AvraVoice {
-    AvraVoice {
-        said: "an arm answers `${held.spelled()}` in a region laid out `${l.spelled()}` — each arm answers in the region's own layout",
-        cause: AvraCause.Defect,
-    }
-}
 
 /// A rule waiting in a runtime row its mark does not name is the compiler's own defect: whether a fn parks is read off
 /// the marks.
@@ -5052,11 +4844,8 @@ impl AvraFields {
 /// The key `k` staged in the map `map`, which lays its keys inline: its cells appended past the map's keys and written
 /// there, answering where they begin — the key a keyed row of the map is handed.
 fn key_staged(cx: AvraLowering, e: int, map: Reg, k: Reg) -> Reg? {
-    let base = cx.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_map_c_stage", [map]))
-    let cells = cx.minted(
-        Layout.Boxed(BoxKind.List),
-        (r) -> Ins.CallRt(r, "avra_map_key_cells", [map]),
-    )
+    let base = cx.row_read("avra_map_c_stage", [map], Layout.Word)
+    let cells = cx.row_read("avra_map_key_cells", [map], Layout.Boxed(BoxKind.List))
     cx.laid_past(e, cells, AvraCells { base: base }, k)
     base
 }
@@ -5071,12 +4860,7 @@ export fn closed_box(
     framed: bool,
 ) -> Reg? {
     let cells = 2 + values.map((v) -> cx.held_layout(v).cells()).sum()
-    let made = if framed {
-        cx.minted(l, (r) -> Ins.FrameBox(r, cells))
-    } else {
-        let room = cx.word(cells)
-        cx.minted(l, (r) -> Ins.CallRt(r, "avra_array_sized", [room]))
-    }
+    let made = cx.box_sized(l, cells, framed)
     cx.laid_in(e, made, addr)
     let _ = cx.row_called("avra_ctx_frame_pushed", [made], Layout.Void)
     for v in values { cx.laid_in(e, made, v) }
@@ -5086,12 +4870,7 @@ export fn closed_box(
 /// What `boxed_record` makes.
 fn filled_box(cx: AvraLowering, e: int, l: Layout, values: List<Reg>, framed: bool) -> Reg? {
     let cells = values.map((v) -> cx.held_layout(v).cells()).sum()
-    let made = if framed {
-        cx.minted(l, (r) -> Ins.FrameBox(r, cells))
-    } else {
-        let room = cx.word(cells)
-        cx.minted(l, (r) -> Ins.CallRt(r, "avra_array_sized", [room]))
-    }
+    let made = cx.box_sized(l, cells, framed)
     for v in values { cx.laid_in(e, made, v) }
     made
 }
@@ -5236,7 +5015,7 @@ impl AvraLowering {
     fn payload(e: int, s: AvraScrutinee, i: int, l: Layout) -> Reg? {
         let v = s.value
         match self.held_layout(v) {
-            .Tagged(_) -> if i == 0 { self.minted(l, (r) -> Ins.Extract(r, v, 1)) } else { self.refuse(e, untagged("tagged")) },
+            .Tagged(_) -> if i == 0 { self.word_beside(v, l) } else { self.refuse(e, untagged("tagged")) },
             .Boxed(_) -> {
                 let at? = self.payload_slot(s.parts, i) else {
                     let part = s.parts.take(i).find((p) -> self.layout_of(p) == null)
@@ -5413,14 +5192,6 @@ fn slot_of(name: string, bound: List<string>) -> AvraDoing {
     AvraDoing.Slot(at)
 }
 
-/// The layout an operation answers in: a truth for a comparison, else a word.
-fn operated(op: Operation) -> Layout {
-    match op {
-        .Eq or .Ne or .Lt or .Le or .Gt or .Ge or .And or .Or -> Layout.Truth,
-        .Add or .Sub or .Mul or .Div or .Mod or .BitAnd or .BitOr or .BitXor or .Shl or .Shr -> Layout.Word,
-    }
-}
-
 impl AvraLowering {
     /// The form `p` emitted for the member call `c`, `slots` the values bound around it.
     fn did(c: AvraMemberCall, p: AvraDoing, slots: List<Reg>) -> Reg? {
@@ -5436,7 +5207,7 @@ impl AvraLowering {
             .Bin(op, left, right) -> {
                 let a? = self.did(c, left, slots) else { return null }
                 let b? = self.did(c, right, slots) else { return null }
-                self.minted(operated(op), (r) -> Ins.Bin(r, op, a, b))
+                self.operated(op, a, b)
             },
             .Bound(values, body) -> {
                 let more? = self.bound_slots(c, values, slots) else { return null }
@@ -5510,25 +5281,18 @@ const INT_RANGE: List<AvraIntBound> = table<AvraIntBound> {
 /// The call `c` of a verb the machine does, lowered by its work `w`: see `AvraMachineWork`.
 fn machine_worked(cx: AvraLowering, c: AvraMemberCall, w: AvraMachineWork) -> Reg? {
     match w {
-        .Wrapping(op) -> cx.minted(c.l, (r) -> Ins.Bin(r, op, c.args.at(0), c.args.at(1))),
+        .Wrapping(op) -> cx.operated(op, c.args.at(0), c.args.at(1)),
         .Checked(op, row) -> {
-            let over = cx.minted(
-                Layout.Word,
-                (r) -> Ins.CallRt(r, row, [c.args.at(0), c.args.at(1)]),
-            )
+            let over = cx.row_read(row, [c.args.at(0), c.args.at(1)], Layout.Word)
             let zero = cx.word(0)
             cx.chosen(
                 c.l,
-                cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, over, zero)),
+                cx.operated(Operation.Ne, over, zero),
                 (x) -> x.absent(c.l),
-                (x) -> x.holding(
-                    c.e,
-                    x.minted(Layout.Word, (r) -> Ins.Bin(r, op, c.args.at(0), c.args.at(1))),
-                    c.l,
-                ),
+                (x) -> x.holding(c.e, x.operated(op, c.args.at(0), c.args.at(1)), c.l),
             )
         },
-        .Converted(op) -> cx.minted(c.l, (r) -> Ins.Un(r, op, c.args.at(0))),
+        .Converted(op) -> cx.unary(op, c.args.at(0)),
         .Rounded(mode) -> cx.rounded(c, mode, INT_RANGE),
     }
 }
@@ -5540,13 +5304,13 @@ impl AvraLowering {
         let x = c.args.at(0)
         let whole = self.type_of(c.e)
         let b? = bounds.first() else {
-            let made = self.minted(Layout.Word, (r) -> Ins.Un(r, UnOp.ToInt(mode), x))
+            let made = self.unary(UnOp.ToInt(mode), x)
             return self.fit(AvraValue { at: c.e, reg: made, own: whole.args()[0] }, whole)?.reg
         }
-        let edge = if b.bound == null { x } else { self.minted(Layout.Real, (r) -> Ins.ConstFloat(r, b.bound!)) }
+        let edge = if b.bound == null { x } else { self.real(b.bound!) }
         self.chosen(
             c.l,
-            self.minted(Layout.Truth, (r) -> Ins.Bin(r, b.op, x, edge)),
+            self.operated(b.op, x, edge),
             (i) -> i.int_refused(c.e, whole, b.refusal, if b.carries { [x] } else { [] }),
             (i) -> i.rounded(c, mode, bounds.drop(1)),
         )
@@ -5621,14 +5385,8 @@ impl AvraLowering {
             )
         }
         let stride = self.word(l.cells())
-        let at = self.minted(
-            Layout.Word,
-            (r) -> Ins.CallRt(r, keys.row("avra_map_claim"), [map, k, stride]),
-        )
-        let cells = self.minted(
-            Layout.Boxed(BoxKind.List),
-            (r) -> Ins.CallRt(r, "avra_map_cells", [map]),
-        )
+        let at = self.row_read(keys.row("avra_map_claim"), [map, k, stride], Layout.Word)
+        let cells = self.row_read("avra_map_cells", [map], Layout.Boxed(BoxKind.List))
         self.laid_past(e, cells, AvraCells { base: at }, v)
         null
     }
@@ -5767,13 +5525,10 @@ export fn on_call_none() -> AvraOnCall {
 
 impl AvraLowering {
     fn list_made(l: Layout, elem: Layout, room: Reg) -> Reg {
-        self.minted(
+        self.row_read(
+            if packs(elem) { "avra_array_sized_words" } else { "avra_array_sized" },
+            [room],
             l,
-            (r) -> Ins.CallRt(
-                r,
-                if packs(elem) { "avra_array_sized_words" } else { "avra_array_sized" },
-                [room],
-            ),
         )
     }
 }
@@ -5804,7 +5559,7 @@ impl AvraLowering {
         let callee? = self.reached(e) else { return null }
         let symbol = self.lambda_at(self.definer, e)
         if self.first_filed(symbol) && !self.eta_filed(e, symbol, receiver, t, name, callee) { return null }
-        let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, symbol.spelled()))
+        let addr = self.code_of(symbol)
         self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr, me])
     }
 
@@ -5939,10 +5694,10 @@ impl AvraLowering {
     fn answered_back(v: Reg) -> Reg {
         let kept = [c! for c in [self.receiver_cell] if c != null].concat(self.seats_kept)
         if kept.is_empty() { return v }
-        let backs = kept.map((c) -> self.minted(self.held_layout(c), (r) -> Ins.Load(r, c)))
+        let backs = kept.map(self.cell_read)
         let all = if self.held_layout(v) is .Void { backs } else { [v].concat(backs) }
         if all.length == 1 { return all[0] }
-        self.minted(Layout.Fields(all.map(self.held_layout)), (r) -> Ins.Pack(r, all))
+        self.packed(Layout.Fields(all.map(self.held_layout)), all)
     }
 
     /// A call `call` makes, handed `xs` — those `writes` marks written through — answering in layout `l`: each seat that
@@ -6048,8 +5803,7 @@ impl AvraLowering {
 
     /// The cell the binding `d`, a seat holding `v`, is kept in from here on: `v` stored there first.
     fn seat_kept(d: int, v: Reg) -> Reg {
-        let cell = self.minted(self.held_layout(v), (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(cell, v))
+        let cell = self.stood(v)
         self.cells.put(d, cell)
         cell
     }
@@ -6062,9 +5816,7 @@ impl AvraLowering {
         let name? = named.member else { return null }
         let l = self.held_layout(me)
         if l.pointer() || !self.writes_receiver(head, name) { return null }
-        let cell = self.minted(l, (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(cell, me))
-        cell
+        self.stood(me)
     }
 }
 
@@ -6079,11 +5831,6 @@ impl AvraLowering {
 
 /// What a program says as it stops where a `state` is met while a call writes it.
 fn lent_reached(name: string, met: string) -> string { "`${name}` is ${met} while a call writes it" }
-
-impl AvraLowering {
-    /// The payload of the value enum `v` read as the box its variant carries: a pointer, as a `match` reads it.
-    fn boxed_payload(v: Reg) -> Reg { self.minted(Layout.Boxed(BoxKind.Union), (r) -> Ins.Extract(r, v, 1)) }
-}
 
 /// The kind a value of `t` crosses to C as, over the types `laying` names: its C width, else its layout's word.
 export fn crossing_kind(t: SyntaxType, laying: AvraLaying) -> RtKind? {

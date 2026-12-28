@@ -1,6 +1,6 @@
 //! TASKS' LOWERING: `spawn`, `.await`, `channel`, `produce` and `yield`, over `@std/task`'s `open_channel`, and an await whose cancel is caught.
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue, made_args}
-use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.ir.{BoxKind, Layout, Reg}
 use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxTree, SyntaxType, made_type, void_type}
 use avra.{
     AvraAwait_catch,
@@ -18,6 +18,7 @@ use field_reads.{AvraLowering as FieldsLowering}
 use handed.{reader_of}
 use members_known.{AvraLayers as KnownLayers}
 use layouts.{avra_answer, avra_layout, language_layout}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{
     AWAITED,
     AvraCarried,
@@ -78,7 +79,7 @@ fn produced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         ending: AvraLastAct { does: close_producer },
     ) else { return null }
     let l? = language_layout(TASK) else { return cx.unlaid_at(e, whole) }
-    let work = cx.minted(l, (r) -> Ins.CallRt(r, "avra_task_spawn", [task]))
+    let work = cx.row_read("avra_task_spawn", [task], l)
     task_called(cx, e, "produced", whole, [ch, work])
 }
 
@@ -140,9 +141,9 @@ export impl AvraLowering {
         let l? = avra_layout(seat, self.laying) else { return self.unlaid_at(e, seat) }
         let code = self.placed(TASK) with { args: made.args(), into: seat }
         if self.first_filed(code) { self.task_turning_filed(e, code, made, seat) }
-        let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, code.spelled()))
+        let addr = self.code_of(code)
         let body? = self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr, task]) else { return null }
-        self.minted(l, (r) -> Ins.CallRt(r, "avra_task_spawn", [body]))
+        self.row_read("avra_task_spawn", [body], l)
     }
 
     /// The unit `code` such a task runs: the task its closure caught owned and joined, its answer made what `seat`'s is.
@@ -152,7 +153,7 @@ export impl AvraLowering {
         let body = self.fresh() with { definer: code, me: null, answer: into, tasking: e }
         let closure = body.seated(Layout.Boxed(BoxKind.Closure))
         let seats = body.layouts.get()
-        body.ins.push(Ins.ScopeEnter(Level.Application))
+        body.body_opened()
         let answered = body.framed(
             false,
             () -> {
@@ -165,22 +166,19 @@ export impl AvraLowering {
             },
         )
         let cell = body.handed_out(answered ?? body.nothing())
-        body.ins.push(Ins.ScopeExit(cell))
-        body.ins.push(Ins.RetVal(cell))
+        body.body_answers(cell)
         self.units.push(body.unit(code, seats, body.held_layout(cell)))
     }
 
     /// The tasks `j` names joined.
     fn settled(j: AvraJoined) {
-        let held = if j.celled { self.minted(self.held_layout(j.task), (r) -> Ins.Load(r, j.task)) } else { j.task }
+        let held = if j.celled { self.cell_read(j.task) } else { j.task }
         if j.alone {
-            self.ins.push(
-                Ins.CallRtVoid(TASKS_RELEASED, [held, self.word(if j.cut { 1 } else { 0 })]),
-            )
+            self.row_run(TASKS_RELEASED, [held, self.word(if j.cut { 1 } else { 0 })])
             return
         }
         if j.cut { self.cancelled_all(held) }
-        self.ins.push(Ins.CallRtVoid(if j.many { SETTLE_ALL } else { SETTLE }, [held]))
+        self.row_run(if j.many { SETTLE_ALL } else { SETTLE }, [held])
     }
 
     /// Each task of the list `tasks` cancelled, none joined.
@@ -191,7 +189,7 @@ export impl AvraLowering {
             (cx, here) -> {
                 let l? = language_layout(TASK) else { return }
                 let task? = cx.slot_at(0, tasks, here, l) else { return }
-                cx.ins.push(Ins.CallRtVoid(CANCEL, [task]))
+                cx.row_run(CANCEL, [task])
             },
         )
     }
@@ -219,7 +217,7 @@ export impl AvraLowering {
     /// frame ends: cancelled first, and one a type of its own ends (`defer`) only where nothing else holds it by then.
     fn owner_joining(r: Reg, t: SyntaxType, celled: bool) {
         let owner? = self.owner_of(t) else { return }
-        let held = if celled { self.minted(self.held_layout(r), (at) -> Ins.Load(at, r)) } else { r }
+        let held = if celled { self.cell_read(r) } else { r }
         let kids? = self.tasks_listed() else { return }
         self.work_kept(0, held, owner, kids)
         self.joined_where_ended(
@@ -260,7 +258,7 @@ export impl AvraLowering {
             return r
         }
         let kids? = self.tasks_listed() else { return r }
-        self.ins.push(Ins.CallRtVoid("avra_tasks_push", [kids, r]))
+        self.row_run("avra_tasks_push", [kids, r])
         self.joined_where_ended(AvraJoined { task: kids, many: true, alone: true })
         self.slot_at(d, kids, self.word(0), self.held_layout(r)) ?? r
     }
@@ -298,18 +296,22 @@ export impl AvraLowering {
         let f? = self.field_read(source, v, walked, pulled, fl) else { return null }
         let ans? = avra_answer(ft) else { return self.unlaid_at(source, ft) }
         let item_layout? = avra_layout(ans, self.laying) else { return self.unlaid_at(source, ans) }
-        self.loop_start()
-        self.ins.push(Ins.LoopCond(self.truth(true)))
-        self.ins.push(Ins.ScopeEnter(Level.Application))
-        let item? = self.applied(source, f, made_args([]), item_layout) else { return null }
-        let _ = self.tested_after(source, true, "walks a source", null)
-        let ok = self.present(item, true)
-        self.void_unless(ok, (inner) -> inner.ins.push(Ins.LoopJump(0, false)))
-        if names.length > 0 { self.bound.put(names[names.length - 1], self.held_in(item)) }
-        body(self)
-        self.ins.push(Ins.ScopeExit(null))
-        self.tick_check(source)
-        self.loop_end()
+        self.endless(
+            () -> {
+                let _ = self.scoped(
+                    () -> {
+                        let item? = self.applied(source, f, made_args([]), item_layout) else { return null }
+                        let _ = self.tested_after(source, true, "walks a source", null)
+                        let ok = self.present(item, true)
+                        self.void_unless(ok, (inner) -> inner.turn_left(0, false))
+                        if names.length > 0 { self.bound.put(names[names.length - 1], self.held_in(item)) }
+                        body(self)
+                        null
+                    },
+                )
+                self.tick_check(source)
+            },
+        )
         null
     }
 }
@@ -391,7 +393,7 @@ impl AvraLowering {
 fn spawned(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let body? = cx.closed(e, [], args[0], tasked: true) else { return null }
     let l? = cx.laid(e) else { return null }
-    let task = cx.minted(l, (r) -> Ins.CallRt(r, "avra_task_spawn", [body]))
+    let task = cx.row_read("avra_task_spawn", [body], l)
     cx.tended_by(e, task)
     task
 }

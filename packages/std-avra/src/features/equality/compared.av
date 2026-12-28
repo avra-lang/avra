@@ -3,7 +3,7 @@
 //! theirs — which knows each part before it runs: words first, a text by its row, a box inside by its own type's comparer. The runtime reads two boxes by their marks alone only
 //! where the type is not known, or holds a `state`.
 use @std.engine.marks.{whole}
-use @std.ir.{Ins, Layout, Operation, Reg, UnOp}
+use @std.ir.{BoxKind, Layout, Operation, Reg, UnOp}
 use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType, head_named}
 use features.equality.lowers.{sameness}
 use features.equality.voices.{unalike_said, uncompared}
@@ -20,6 +20,9 @@ const ALIKE: SyntaxHead = head_named("alike")
 
 /// The row that reads two boxes alike by the marks of their cells.
 const SHAPE_ROW: string = "avra_shape_same"
+
+/// The box a value enum's payload word is, where its variant carries one.
+const CARRIED_BOX: Layout = Layout.Boxed(BoxKind.Union)
 
 /// A value inside a box: its type, its layout, and the cell it begins at.
 type AvraBoxPart = { type: SyntaxType, layout: Layout, at: int }
@@ -95,8 +98,8 @@ export impl AvraLowering {
     /// also joins two texts by `+`. Where `a` is a nullable, `b` may be what one holds, as a pattern's literal is.
     fn compared(e: int, op: Operation, a: Reg, b: Reg, t: SyntaxType) -> Reg? {
         let held = self.held_layout(a)
-        if held.scalar() { return self.minted(Layout.Truth, (r) -> Ins.Bin(r, op, a, b)) }
-        if texts(held) && op == Operation.Add { return self.minted(held, (r) -> Ins.CallRt(r, "avra_str_concat", [a, b])) }
+        if held.scalar() { return self.operated(op, a, b) }
+        if texts(held) && op == Operation.Add { return self.row_read("avra_str_concat", [a, b], held) }
         if !(op == Operation.Eq || op == Operation.Ne) { return self.refuse(e, unscalar(op.symbol(), held.spelled())) }
         let other? = self.holding(e, b, held) else { return null }
         let same? = self.same_value(e, a, other, t) else { return null }
@@ -137,19 +140,19 @@ export impl AvraLowering {
     }
 
     /// Whether the words `a` and `b` are one.
-    fn same_words(a: Reg, b: Reg) -> Reg { self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, a, b)) }
+    fn same_words(a: Reg, b: Reg) -> Reg { self.operated(Operation.Eq, a, b) }
 
     /// Whether `held` is false.
-    fn negated(held: Reg) -> Reg { self.minted(Layout.Truth, (r) -> Ins.Un(r, UnOp.Not, held)) }
+    fn negated(held: Reg) -> Reg { self.unary(UnOp.Not, held) }
 
     /// Whether `held` holds and what `next` answers does, asked only where `held` does.
     fn both(held: Reg, next: fn(AvraLowering) -> Reg?) -> Reg { self.chosen(Layout.Truth, held, next, (c) -> c.truth(false)) }
 
     /// Whether the boxes `a` and `b` read alike by the runtime row `row`.
     fn row_same(row: string, a: Reg, b: Reg) -> Reg {
-        let found = self.minted(Layout.Word, (r) -> Ins.CallRt(r, row, [a, b]))
+        let found = self.row_read(row, [a, b], Layout.Word)
         let none = self.word(0)
-        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, found, none))
+        self.operated(Operation.Ne, found, none)
     }
 
     /// Whether the parts of `a` and `b`, held in registers, from `i` on are each one value.
@@ -168,7 +171,11 @@ export impl AvraLowering {
             (c) -> c.chosen(
                 Layout.Truth,
                 c.carries_box(tag, counted),
-                (d) -> d.row_same(SHAPE_ROW, d.boxed_payload(a), d.boxed_payload(b)),
+                (d) -> d.row_same(
+                    SHAPE_ROW,
+                    d.word_beside(a, CARRIED_BOX),
+                    d.word_beside(b, CARRIED_BOX),
+                ),
                 (d) -> d.same_words(d.part(a, 1), d.part(b, 1)),
             ),
         )
@@ -199,7 +206,7 @@ export impl AvraLowering {
                 unanswered: voiced_at(self.spanned(e), unanswerable("==")),
             },
         )
-        self.minted(Layout.Truth, (r) -> Ins.Call(r, symbol.spelled(), [a, b]))
+        self.fn_called(symbol, [a, b], Layout.Truth)
     }
 
     /// The two seats this body was handed, where it takes two.
@@ -279,6 +286,6 @@ export impl AvraLowering {
     /// The part `part` of `v`: its cells in a box, a value enum's one payload beside its tag.
     fn part_held(e: int, part: AvraBoxPart, v: Reg) -> Reg? {
         if self.held_layout(v).pointer() { return self.gathered(e, v, part.at, part.layout) }
-        self.minted(part.layout, (r) -> Ins.Extract(r, v, 1))
+        self.word_beside(v, part.layout)
     }
 }

@@ -6,7 +6,7 @@
 //! its own (`kept_place`), and what a `dyn` box or a closure carries (`carried_place`). Every other place is a step from one.
 //!
 //! COST: the reads and the opened boxes along the path, each once; a place is no instruction by itself.
-use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.ir.{Layout, Operation, Reg}
 use @std.meta.{sealed}
 use @std.syntax.{SyntaxType}
 use avra.{AvraStep}
@@ -18,6 +18,7 @@ use field_cells.{AvraCells, AvraLowering as CellsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
 use items.{AvraCause, AvraVoice, avra_shown}
 use layouts.{SHARED, avra_element_type, avra_layout}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering}
 use members_known.{field_unsaid}
 use nullables.{AvraLowering as NullablesLowering}
@@ -143,14 +144,14 @@ export impl AvraLowering {
     fn box_opened(at: AvraPlace, l: Layout) -> AvraPlace {
         let kept? = at.cell else {
             let cell = self.cell_past(at.at)
-            let child = self.minted(l, (r) -> Ins.CallRt(r, "avra_slot_unique", [at.box!, cell]))
+            let child = self.row_read("avra_slot_unique", [at.box!, cell], l)
             return AvraPlace { box: child, t: at.t }
         }
-        let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
-        let part = self.minted(l, (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(part, self.part_read(whole, at.parts, l)))
-        let child = self.minted(l, (r) -> Ins.CallRt(r, "avra_cell_unique", [part]))
-        self.ins.push(Ins.Store(kept, self.rebuilt(whole, at.parts, child)))
+        let whole = self.cell_read(kept)
+        let part = self.cell_made(l)
+        self.cell_put(part, self.part_read(whole, at.parts, l))
+        let child = self.row_read("avra_cell_unique", [part], l)
+        self.cell_put(kept, self.rebuilt(whole, at.parts, child))
         AvraPlace { box: child, t: at.t }
     }
 
@@ -173,10 +174,7 @@ export impl AvraLowering {
             }
             if f.stated() {
                 if at.cell != null {
-                    let whole = self.minted(
-                        self.held_layout(at.cell!),
-                        (r) -> Ins.Load(r, at.cell!),
-                    )
+                    let whole = self.cell_read(at.cell!)
                     let box = self.part_along(whole, at.parts.concat(self.field_part(at.t, f.name)))
                     return AvraPlace { box: box, t: t, stated: true }
                 }
@@ -184,7 +182,7 @@ export impl AvraLowering {
                 let box? = self.gathered_past(s.at, at.box!, from, SHARED) else { return null }
                 if self.seeded_field(at.t, f) {
                     let zero = self.zero(SHARED)
-                    let has = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, box, zero))
+                    let has = self.operated(Operation.Ne, box, zero)
                     let cell = self.chosen(
                         SHARED,
                         has,
@@ -222,9 +220,9 @@ export impl AvraLowering {
             self.laid_past(e, at.box!, at.at, held)
             return
         }
-        let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
+        let whole = self.cell_read(kept)
         let held? = as_kept(self.held_layout(self.part_along(whole, at.parts))) else { return }
-        self.ins.push(Ins.Store(kept, self.rebuilt(whole, at.parts, held)))
+        self.cell_put(kept, self.rebuilt(whole, at.parts, held))
     }
 
     /// Refused: the node `n` names no place a write reaches.
@@ -237,7 +235,7 @@ export impl AvraLowering {
     /// in its box.
     fn place_value(e: int, at: AvraPlace, l: Layout) -> Reg? {
         let kept? = at.cell else { return self.gathered_past(e, at.box!, at.at, l) }
-        let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
+        let whole = self.cell_read(kept)
         self.part_read(whole, at.parts, l)
     }
 }
@@ -247,7 +245,7 @@ impl AvraLowering {
     fn in_cell(cell: Reg, t: SyntaxType, opening: bool) -> AvraPlace {
         let l = self.held_layout(cell)
         if !opening || !l.pointer() { return AvraPlace { cell: cell, t: t } }
-        AvraPlace { box: self.minted(l, (r) -> Ins.CallRt(r, "avra_cell_unique", [cell])), t: t }
+        AvraPlace { box: self.row_read("avra_cell_unique", [cell], l), t: t }
     }
 
     /// The value `v` with the part the parts `parts` reach in turn made `by`.
@@ -255,7 +253,7 @@ impl AvraLowering {
         let i? = parts.first() else { return by }
         let held = self.parts(v)
         let made = [if j == i { self.rebuilt(p, parts.drop(1), by) } else { p } for j, p in held]
-        self.minted(self.held_layout(v), (r) -> Ins.Pack(r, made))
+        self.packed(self.held_layout(v), made)
     }
 
     /// Refused: the step at `n` names a field a value of the type `t` has none of.

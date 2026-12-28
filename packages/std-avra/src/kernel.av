@@ -1,0 +1,621 @@
+//! THE INSTRUCTIONS A RULE ASKS FOR BY WHAT THEY WORK ON. A rule names an operation and its values; how the answer is laid
+//! out follows from both here, and values the machine cannot take together are refused as the build's own fault, so a rule
+//! can neither name a layout its operation does not answer in nor compare an address with a number.
+//!
+//! WHO WRITES AN INSTRUCTION: each family held here is built here alone, and `tests/raw_ins_spec` finds one built elsewhere.
+//!
+//! WHAT IT CANNOT SEE: a condition a rule works out once, before its loop, is asked of the same value each turn. `while flag`
+//! is rightly so, so it is the rule that hands `looping_while` what asks, and never what was asked.
+//!
+//! COST: one instruction an operation, as written out.
+use @std.ir.{
+    ABSENT_TAG,
+    BoxKind,
+    Ins,
+    Layout,
+    Level,
+    Operation,
+    Reg,
+    RtFlag,
+    RtKind,
+    RtSig,
+    flag_layout,
+    UnOp,
+    rt_sig_of,
+    un_symbol,
+}
+use items.{AvraCause, AvraSymbol, AvraVoice, voiced_at}
+use lowers.{AvraLowering}
+
+/// What stands open in a body being lowered: a scope, a region's arm, a loop whose condition is being asked, or one of its turns.
+/// Each is ended before what it was opened in.
+export enum AvraOpened {
+    Scope
+    Arm
+    Asking
+    Turn
+}
+
+export impl AvraLowering {
+    /// What the operation `op` answers of `a` and `b`: a truth where it compares, else one more of what they are.
+    fn operated(op: Operation, a: Reg, b: Reg) -> Reg {
+        let l = self.held_layout(a)
+        let other = self.held_layout(b)
+        if !taken_together(op, l, other) { self.refused.push(voiced_at(null, apart(op, l, other))) }
+        self.minted(if compares(op) { Layout.Truth } else { l }, (r) -> Ins.Bin(r, op, a, b))
+    }
+
+    /// What the operation `op` answers of `v`: a truth turned, a fraction made a whole number, or one made a fraction.
+    fn unary(op: UnOp, v: Reg) -> Reg {
+        let l = self.held_layout(v)
+        if !worked_on(op).same(l) { self.refused.push(voiced_at(null, untaken(op, l))) }
+        self.minted(worked_into(op), (r) -> Ins.Un(r, op, v))
+    }
+
+    /// A word holding `n`.
+    fn word(n: int) -> Reg { self.minted(Layout.Word, (r) -> Ins.ConstInt(r, n)) }
+
+    /// A register holding the truth `b`.
+    fn truth(b: bool) -> Reg { self.minted(Layout.Truth, (r) -> Ins.ConstBool(r, b)) }
+
+    /// A register holding the fraction whose octets are `bits`.
+    fn real(bits: int) -> Reg { self.minted(Layout.Real, (r) -> Ins.ConstFloat(r, bits)) }
+
+    /// A register holding the text `s`; none where `s` is empty, which joins to nothing.
+    fn text_const(s: string) -> Reg? { if s.is_empty() { null } else { self.spelled_const(s) } }
+
+    /// The text `s` as a constant, empty text among them.
+    fn spelled_const(s: string) -> Reg { self.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.ConstStr(r, s)) }
+
+    /// A register holding nothing: the value of what answers no value.
+    fn nothing() -> Reg { self.minted(Layout.Void, (r) -> Ins.ConstInt(r, 0)) }
+
+    /// The address of the code of `f`, one word.
+    fn code_of(f: AvraSymbol) -> Reg { self.minted(Layout.Word, (r) -> Ins.FnAddr(r, f.spelled())) }
+
+    /// The address of the data laid down as `name`, a value of layout `l`.
+    fn data_at(name: string, l: Layout) -> Reg { self.minted(l, (r) -> Ins.StaticAddr(r, name)) }
+
+    /// The value of layout `l` made of `parts`, each laid out as the part it is.
+    fn packed(l: Layout, parts: List<Reg>) -> Reg {
+        let held = parts.map(self.held_layout)
+        if !parted(l, held) { self.refused.push(voiced_at(null, parts_apart(l, held))) }
+        self.minted(l, (r) -> Ins.Pack(r, parts))
+    }
+
+    /// Part `i` of the packed value `v`.
+    fn part(v: Reg, i: int) -> Reg {
+        let l = self.held_layout(v).parts()[i]
+        self.minted(l, (r) -> Ins.Extract(r, v, i))
+    }
+
+    /// Every part of the packed value `v`, in order.
+    fn parts(v: Reg) -> List<Reg> { [self.part(v, i) for i in 0..self.held_layout(v).parts().length] }
+
+    /// The word a value enum `v` carries beside its tag, read as `l`: what its variant says it is.
+    fn word_beside(v: Reg, l: Layout) -> Reg { self.minted(l, (r) -> Ins.Extract(r, v, 1)) }
+
+    /// The absence of a nullable laid out `l`: a null pointer, a spare tag, or a pair whose flag is false.
+    fn absent(l: Layout) -> Reg {
+        match l {
+            .Maybe(inner) -> {
+                let flag = self.truth(false)
+                let held = self.zero(inner)
+                self.packed(l, [flag, held])
+            },
+            .Tagged(_) -> {
+                let tag = self.word(ABSENT_TAG)
+                let held = self.word(0)
+                self.packed(l, [tag, held])
+            },
+            .Word -> self.word(ABSENT_TAG),
+            .Void or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) -> self.minted(l, (r) -> Ins.ConstInt(r, 0)),
+        }
+    }
+
+    /// The zero of layout `l`: each field's zero, a value enum's spare tag beside a zero word.
+    fn zero(l: Layout) -> Reg {
+        match l {
+            .Tagged(_) or .Maybe(_) -> self.absent(l),
+            .Fields(fields) -> {
+                let parts = fields.map(self.zero)
+                self.packed(l, parts)
+            },
+            .Truth -> self.truth(false),
+            .Real -> self.real(0),
+            .Void or .Word or .Boxed(_) or .Bare -> self.minted(l, (r) -> Ins.ConstInt(r, 0)),
+        }
+    }
+
+    /// What the runtime row `row` answers of `xs`, laid out `l`.
+    fn row_read(row: string, xs: List<Reg>, l: Layout) -> Reg {
+        self.row_held(row, xs, l)
+        self.minted(l, (r) -> Ins.CallRt(r, row, xs))
+    }
+
+    /// The runtime row `row` run over `xs` for what it does alone.
+    fn row_run(row: string, xs: List<Reg>) {
+        self.row_held(row, xs, Layout.Void)
+        self.ins.push(Ins.CallRtVoid(row, xs))
+    }
+
+    /// A call of the runtime row `row` with `xs`, answering in layout `l` — nothing where `l` is void.
+    fn row_called(row: string, xs: List<Reg>, l: Layout) -> Reg? {
+        if l is .Void {
+            self.row_run(row, xs)
+            return null
+        }
+        self.row_read(row, xs, l)
+    }
+
+    /// What the fn `f` answers of `xs`, laid out `l`.
+    fn fn_called(f: AvraSymbol, xs: List<Reg>, l: Layout) -> Reg {
+        let name = f.spelled()
+        if self.hosts.contains(name) { self.refused.push(voiced_at(null, hosted_as_fn(name))) }
+        self.minted(l, (r) -> Ins.Call(r, name, xs))
+    }
+
+    /// What the code at the address `code` answers of `xs`, laid out `l`: the first of them the box it was read from.
+    fn code_called(code: Reg, xs: List<Reg>, l: Layout) -> Reg {
+        self.turns_on("a call of code", code, Layout.Word)
+        let box = if xs.is_empty() { null } else { self.held_layout(xs[0]) }
+        if box == null || !box!.pointer() { self.refused.push(voiced_at(null, code_unboxed(box))) }
+        self.minted(l, (r) -> Ins.CallPtr(r, code, xs))
+    }
+
+    /// The flag `flag` read in place, laid out as the runtime keeps it: one load, no call.
+    fn flagged(flag: RtFlag) -> Reg { self.minted(flag_layout(flag), (r) -> Ins.FlagRead(r, flag)) }
+
+    /// A box laid out `l` of `cells` cells, none filled yet: in the frame where it is `framed`, whose end it does not outlive.
+    fn box_sized(l: Layout, cells: int, framed: bool) -> Reg {
+        if !framed {
+            let room = self.word(cells)
+            return self.row_read("avra_array_sized", [room], l)
+        }
+        if !l.pointer() { self.refused.push(voiced_at(null, unboxed("a box in the frame", l))) }
+        self.minted(l, (r) -> Ins.FrameBox(r, cells))
+    }
+
+    /// The elements of the list `xs` from `lo` up to `hi`, each across `cells` cells, read where they lie.
+    fn list_viewed(xs: Reg, lo: Reg, hi: Reg, cells: int) -> Reg {
+        let l = self.held_layout(xs)
+        if !l.pointer() { self.refused.push(voiced_at(null, unboxed("a view of a list", l))) }
+        self.turns_on("a view's start", lo, Layout.Word)
+        self.turns_on("a view's end", hi, Layout.Word)
+        self.minted(l, (r) -> Ins.FrameView(r, xs, lo, hi, cells))
+    }
+
+    /// The cell this body's own slot named `name` holds, null until one is put there.
+    fn slot_kept(name: string) -> Reg { self.minted(Layout.Boxed(BoxKind.List), (r) -> Ins.OnceRead(r, name)) }
+
+    /// `cell` held in the slot named `name` for the process, where it holds none.
+    fn slot_filled(name: string, cell: Reg) {
+        let l = self.held_layout(cell)
+        if !l.pointer() { self.refused.push(voiced_at(null, unboxed("what a slot keeps", l))) }
+        self.ins.push(Ins.OnceCommit(name, cell))
+    }
+
+    /// A cell of its own for a value laid out `l`, nothing put there yet.
+    fn cell_made(l: Layout) -> Reg { self.minted(l, (r) -> Ins.Alloca(r)) }
+
+    /// A cell of its own holding nothing of the layout `l`, for a write to come that may not be reached.
+    fn cell_unfilled(l: Layout) -> Reg {
+        let cell = self.cell_made(l)
+        self.cell_put(cell, self.zero(l))
+        cell
+    }
+
+    /// The value `v` stood in a cell of its own: the address its words stand at.
+    fn stood(v: Reg) -> Reg {
+        let cell = self.cell_made(self.held_layout(v))
+        self.cell_put(cell, v)
+        cell
+    }
+
+    /// What the cell `cell` holds.
+    fn cell_read(cell: Reg) -> Reg { self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell)) }
+
+    /// `v` put in the cell `cell`, made for values laid out as it is.
+    fn cell_put(cell: Reg, v: Reg) {
+        let made = self.held_layout(cell)
+        let l = self.held_layout(v)
+        if !(made.pointer() && l.pointer() || made.same(l)) { self.refused.push(voiced_at(null, cell_apart(made, l))) }
+        self.ins.push(Ins.Store(cell, v))
+    }
+
+    /// What `made` answers, lowered in a scope of its own, whose end lets go of all it made but that.
+    fn scoped(made: fn() -> Reg?) -> Reg? {
+        self.opens(Ins.ScopeEnter(Level.Application), AvraOpened.Scope)
+        let v = made()
+        self.closes(AvraOpened.Scope)
+        self.ins.push(
+            Ins.ScopeExit(if v == null || self.held_layout(v!) is .Void { null } else { v }),
+        )
+        v
+    }
+
+    /// This body begun: the scope whose end, as it answers, lets go of all it made.
+    fn body_opened() { self.opens(Ins.ScopeEnter(Level.Application), AvraOpened.Scope) }
+
+    /// This body answering `back`, its scope ended.
+    fn body_answers(back: Reg) {
+        self.answers_alike(back)
+        self.closes(AvraOpened.Scope)
+        self.ins.push(Ins.ScopeExit(back))
+        self.all_ended()
+        self.ins.push(Ins.RetVal(back))
+    }
+
+    /// This body left here answering `back`, whatever stands open.
+    fn body_left(back: Reg) {
+        self.answers_alike(back)
+        self.leaves.set(self.held_layout(back))
+        self.ins.push(Ins.FnExit(back))
+    }
+
+    /// Nothing stands open where this body ends.
+    fn all_ended() {
+        let last? = self.open.get().last() else { return }
+        self.refused.push(voiced_at(null, left_open("body", last)))
+    }
+
+    /// A loop: `read` and then `more` of it asked at the head of each turn, `turn` run while `more` holds, both handed what
+    /// was read. What the two make is made anew each turn, and let go before the turn begins.
+    fn looping(read: fn() -> Reg, more: fn(Reg) -> Reg, turn: fn(Reg)) {
+        self.opens(Ins.LoopStart, AvraOpened.Asking)
+        let seen = read()
+        self.turn_begun(more(seen))
+        turn(seen)
+        self.loop_closed()
+    }
+
+    /// A loop run while what `asked` answers holds; one whose condition could not be lowered runs no turn.
+    fn looping_while(asked: fn() -> Reg?, turn: fn()) {
+        self.opens(Ins.LoopStart, AvraOpened.Asking)
+        let more = asked()
+        self.turn_begun(more ?? self.truth(false))
+        if more != null { turn() }
+        self.loop_closed()
+    }
+
+    /// A loop nothing but a jump ends.
+    fn endless(turn: fn()) { self.looping_while(() -> self.truth(true), turn) }
+
+    /// How many loops stand open here, one whose condition is being asked among them.
+    fn loops_open() -> int { self.open.get().filter((o) -> o is .Asking || o is .Turn).length }
+
+    /// The turn of the loop `outward` loops out ended early: its next begun where `again`, else the loop left.
+    fn turn_left(outward: int, again: bool) {
+        let open = self.loops_open()
+        if outward < 0 || outward >= open { self.refused.push(voiced_at(null, jumped_past(outward, open))) }
+        self.ins.push(Ins.LoopJump(outward, again))
+    }
+
+    /// The value of layout `l` that `taken` answers where `held` is true, else what `otherwise` answers — each asked only
+    /// in its arm, the answer minted after both. The one value region.
+    fn chosen(
+        l: Layout,
+        held: Reg,
+        taken: fn(AvraLowering) -> Reg?,
+        otherwise: fn(AvraLowering) -> Reg?,
+    ) -> Reg {
+        self.forked(held)
+        self.arm_ended(self.arm_laid(taken(self), l))
+        self.region_ended(l, self.arm_laid(otherwise(self), l))
+    }
+
+    /// The value of layout `l` the arm of the tag `selector` holds answers, each asked only in its arm: arm `i` for
+    /// `tags[i]`, the arm past the last for every other tag — one jump.
+    fn switched(selector: Reg, tags: List<int>, l: Layout, arm: fn(AvraLowering, int) -> Reg?) -> Reg {
+        self.turns_on("a region of many arms", selector, Layout.Word)
+        self.opens(Ins.SwitchStart(selector, tags), AvraOpened.Arm)
+        for i in 0..tags.length { self.arm_ended(self.arm_laid(arm(self, i), l)) }
+        self.region_ended(l, self.arm_laid(arm(self, tags.length), l))
+    }
+
+    /// `chosen` whose arms may refuse: a null from either fails the whole value rather than answering a zero.
+    fn chosen_or_fail(
+        l: Layout,
+        held: Reg,
+        taken: fn(AvraLowering) -> Reg?,
+        otherwise: fn(AvraLowering) -> Reg?,
+    ) -> Reg? {
+        self.forked(held)
+        let picked = taken(self)
+        self.arm_ended(self.arm_laid(picked, l))
+        let other = if picked == null { null } else { otherwise(self) }
+        let v = self.region_ended(l, self.arm_laid(other, l))
+        if picked == null || other == null { null } else { v }
+    }
+
+    /// `taken` run where `held` is true and `otherwise` where it is false, a region that answers nothing.
+    fn void_region(held: Reg, taken: fn(AvraLowering), otherwise: fn(AvraLowering)) {
+        self.forked(held)
+        taken(self)
+        self.arm_ended(self.word(0))
+        otherwise(self)
+        let _ = self.region_ended(Layout.Word, self.word(0))
+    }
+
+    /// A cleanup a trap's unwind runs from here to its scope's end, `run` its one entry — normal flow skips it; answers
+    /// the id an exit that runs the entry itself retires it by.
+    fn trap_cleanup(run: fn(AvraLowering)) -> int {
+        let id = self.ins.get().length
+        self.opens(Ins.Cleanup(id), AvraOpened.Scope)
+        run(self)
+        self.closes(AvraOpened.Scope)
+        self.ins.push(Ins.ScopeExit(null))
+        id
+    }
+
+    /// The cleanup `id` retired: an exit about to run its entry itself.
+    fn retired(id: int) {
+        self.ins.push(Ins.Cleanup(id))
+        self.ins.push(Ins.ScopeExit(null))
+    }
+}
+
+/// What a program's entry runs: `first` in a scope of its own, then its status answered.
+export fn entry_ins(first: List<Ins>) -> List<Ins> {
+    [Ins.ScopeEnter(Level.Application)].concat(first).concat([Ins.ScopeExit(null), Ins.Ret(0)])
+}
+
+/// The text `s` as a constant held in `at`: what a body already lowered has restated in it.
+export fn text_ins(at: Reg, s: string) -> Ins { Ins.ConstStr(at, s) }
+
+/// The word `n` as a constant held in `at`: what a body already lowered has put in its place.
+export fn word_ins(at: Reg, n: int) -> Ins { Ins.ConstInt(at, n) }
+
+/// The fn named `name`, which takes nothing, called for what `at` holds after.
+export fn call_ins(at: Reg, name: string) -> Ins { Ins.Call(at, name, []) }
+
+/// What a unit answering the data laid down as `name` runs, its address held in `at`.
+export fn data_ins(at: Reg, name: string) -> List<Ins> { [Ins.StaticAddr(at, name), Ins.RetVal(at)] }
+
+impl AvraLowering {
+    /// A register of layout `l`, minted and defined by `i` — the mint law held where it is made: an operand minted while
+    /// `i` is built is the compiler's defect, said.
+    fn minted(l: Layout, i: fn(Reg) -> Ins) -> Reg {
+        let r = Reg { index: self.layouts.get().length }
+        self.layouts.push(l)
+        let made = i(r)
+        if self.layouts.get().length != r.index + 1 { self.refused.push(voiced_at(null, minted_late())) }
+        if l is .Bare && absent_const(made) { self.absences.put(r.index, true) }
+        self.ins.push(made)
+        r
+    }
+
+    /// Holds that `back` lies as what every exit of this body before it answered.
+    fn answers_alike(back: Reg) {
+        let before? = self.leaves.get() else { return }
+        let l = self.held_layout(back)
+        if !(before.same(l) || before.pointer() && l.pointer()) { self.refused.push(voiced_at(null, left_apart(before, l))) }
+    }
+
+    /// Holds a call of the runtime row `row` to what the row says of itself: a value for each seat, and an answer read as
+    /// what the row gives — one its caller is to let go never dropped. A fn C defines says nothing here.
+    fn row_held(row: string, xs: List<Reg>, l: Layout) {
+        let sig? = rt_sig_of(row) else { return }
+        if xs.length != sig.params.length { self.refused.push(voiced_at(null, seats_apart(row, xs.length, sig.params.length))) }
+        if !answers(sig, l) { self.refused.push(voiced_at(null, answer_apart(row, l))) }
+    }
+
+    /// `i` written, `what` standing open from it on.
+    fn opens(i: Ins, what: AvraOpened) {
+        self.ins.push(i)
+        self.open.push(what)
+    }
+
+    /// Holds that what was opened last is `what`. Anything still open inside it is said once, and stands open no more.
+    fn innermost(what: AvraOpened) {
+        let open = self.open.get()
+        let last = open.last()
+        if last != null && last! == what { return }
+        self.refused.push(voiced_at(null, left_open(opened_word(what), last)))
+        let at = [i for i, o in open if o == what].last() ?? open.length
+        self.open.set(open.take(at).concat([what]))
+    }
+
+    /// `what` ended: it stands open no more.
+    fn closes(what: AvraOpened) {
+        self.innermost(what)
+        let open = self.open.get()
+        self.open.set(open.take(open.length - 1))
+    }
+
+    /// The condition of the loop being asked settled as `more`: what was made to ask it is let go here, each turn, and the
+    /// turn begins.
+    fn turn_begun(more: Reg) {
+        self.closes(AvraOpened.Asking)
+        self.turns_on("a loop's condition", more, Layout.Truth)
+        self.opens(Ins.LoopCond(more), AvraOpened.Turn)
+    }
+
+    /// The innermost loop's turn ended, and the loop with it.
+    fn loop_closed() {
+        self.closes(AvraOpened.Turn)
+        self.ins.push(Ins.LoopEnd)
+    }
+
+    /// A region of two arms opened on `held`.
+    fn forked(held: Reg) {
+        self.turns_on("a region of two arms", held, Layout.Truth)
+        self.opens(Ins.IfStart(held), AvraOpened.Arm)
+    }
+
+    /// An arm that is not its region's last ended, answering `v`.
+    fn arm_ended(v: Reg) {
+        self.innermost(AvraOpened.Arm)
+        self.ins.push(Ins.ArmEnd(v))
+    }
+
+    /// A region's last arm ended answering `v`, and the region with it: what its arms answer, laid out `l`.
+    fn region_ended(l: Layout, v: Reg) -> Reg {
+        self.closes(AvraOpened.Arm)
+        self.minted(l, (r) -> Ins.RegionEnd(r, v))
+    }
+
+    /// What an arm of a region laid out `l` answers: `v`, laid out so — any other layout but a box's in a bare address's seat
+    /// is the compiler's own defect, said — or `l`'s zero where the arm answers nothing.
+    fn arm_laid(v: Reg?, l: Layout) -> Reg {
+        let given? = v else { return self.zero(l) }
+        let held = self.held_layout(given)
+        if !held.same(l) && !(l is .Bare && held.pointer()) { self.refused.push(voiced_at(null, arm_unlaid(held, l))) }
+        given
+    }
+
+    /// Holds that `v`, which `what` turns on, is laid out `l`.
+    fn turns_on(what: string, v: Reg, l: Layout) {
+        let held = self.held_layout(v)
+        if !held.same(l) { self.refused.push(voiced_at(null, turned_on(what, held, l))) }
+    }
+}
+
+/// Whether a value laid out `l` is what the row `sig` answers: for nothing, that its answer is no one's to let go. A row
+/// with a twin that owns its answer hands out a cell's word, which is whatever the cell holds.
+fn answers(sig: RtSig, l: Layout) -> bool {
+    if l is .Void { return !sig.owns_result }
+    let k? = l.rt_kind() else { return false }
+    k == held_as(sig.ret) || sig.ret is .I64 && sig.has_owned_twin
+}
+
+/// What a value C answers as `k` is held as here: a whole number of any width is one word.
+fn held_as(k: RtKind) -> RtKind {
+    match k { .I64 or .I32 or .U32 -> RtKind.I64, .F64 or .Ptr or .Void -> k }
+}
+
+/// Whether `op` answers whether something holds of its two values.
+fn compares(op: Operation) -> bool {
+    match op {
+        .Eq or .Ne or .Lt or .Le or .Gt or .Ge or .And or .Or -> true,
+        .Add or .Sub or .Mul or .Div or .Mod or .BitAnd or .BitOr or .BitXor or .Shl or .Shr -> false,
+    }
+}
+
+/// Whether the machine takes values laid out `a` and `b` together in `op`: two numbers or truths of one kind, or two
+/// addresses asked whether they are one.
+fn taken_together(op: Operation, a: Layout, b: Layout) -> bool {
+    if a.pointer() && b.pointer() { op == Operation.Eq || op == Operation.Ne } else { a.scalar() && a.same(b) }
+}
+
+/// Whether values laid out `held` make one of `l`: one for each of its parts, laid out as it — the word an enum carries
+/// beside its tag being any one word, and an address any other.
+fn parted(l: Layout, held: List<Layout>) -> bool {
+    let parts = l.parts()
+    held.length == parts.length && (0..held.length).all((i) -> stands_as(l, parts[i], held[i]))
+}
+
+/// Whether a value laid out `h` stands as the part `p` of one of `l`.
+fn stands_as(l: Layout, p: Layout, h: Layout) -> bool { p.same(h) || h.pointer() && p.pointer() || l is .Tagged(_) && h.rt_kind() != null }
+
+/// What `op` works on.
+fn worked_on(op: UnOp) -> Layout {
+    match op { .Not -> Layout.Truth, .ToInt(_) -> Layout.Real, .ToFloat -> Layout.Word }
+}
+
+/// What `op` answers in.
+fn worked_into(op: UnOp) -> Layout {
+    match op { .Not -> Layout.Truth, .ToInt(_) -> Layout.Word, .ToFloat -> Layout.Real }
+}
+
+/// An operation of one value takes what it works on.
+fn untaken(op: UnOp, l: Layout) -> AvraVoice {
+    AvraVoice { said: "`${un_symbol(op)}` takes a `${l.spelled()}`, which it does not work on — an operation takes the one kind of value it is of", cause: AvraCause.Defect }
+}
+
+/// A packed value is made of its own parts.
+fn parts_apart(l: Layout, held: List<Layout>) -> AvraVoice {
+    AvraVoice { said: "a `${l.spelled()}` is made of ${held.map(it.spelled()).join(", ")} — a value is made of its parts, each laid out as that part is", cause: AvraCause.Defect }
+}
+
+/// A runtime row takes one value for each of its seats.
+fn seats_apart(row: string, given: int, seats: int) -> AvraVoice {
+    AvraVoice { said: "`${row}` is called with ${given}, and has ${seats} seats — a runtime row takes one value a seat", cause: AvraCause.Defect }
+}
+
+/// A runtime row's answer is read as what the row gives, and one its caller is to let go is held.
+fn answer_apart(row: string, l: Layout) -> AvraVoice {
+    AvraVoice { said: "`${row}` is read as a `${l.spelled()}`, which it does not answer — a row's answer is held as what the row gives", cause: AvraCause.Defect }
+}
+
+/// A cell holds values of the one layout it was made for.
+fn cell_apart(made: Layout, l: Layout) -> AvraVoice {
+    AvraVoice { said: "a `${l.spelled()}` is put in a cell made for a `${made.spelled()}` — a cell holds values laid out as it was made", cause: AvraCause.Defect }
+}
+
+/// Whether `i` mints the constant zero: the one a bare register holds as `null`.
+fn absent_const(i: Ins) -> bool {
+    match i { .ConstInt(_, v) -> v == 0, rest -> false }
+}
+
+/// A register is defined in the order it was minted: operands first, the answer last.
+fn minted_late() -> AvraVoice {
+    AvraVoice {
+        said: "a register was minted while the instruction answering in an earlier one was built — an operand is minted first, the answer last",
+        cause: AvraCause.Defect,
+    }
+}
+
+/// A body answers in one layout, whichever way it is left.
+fn left_apart(before: Layout, l: Layout) -> AvraVoice {
+    AvraVoice { said: "a body is left answering a `${l.spelled()}`, and before that a `${before.spelled()}` — it answers in one layout, whichever way it is left", cause: AvraCause.Defect }
+}
+
+/// A fn the host defines has no body in the program.
+fn hosted_as_fn(name: string) -> AvraVoice {
+    AvraVoice { said: "`${name}` is called as a fn of the program, and the host defines it — it is asked as a row, held to its seats and its answer", cause: AvraCause.Defect }
+}
+
+/// Code read from a box is handed the box first.
+fn code_unboxed(l: Layout?) -> AvraVoice {
+    AvraVoice { said: "code read from a box is handed ${if l == null { "nothing" } else { "a `${l!.spelled()}`" }} first — it is handed the box it was read from", cause: AvraCause.Defect }
+}
+
+/// What lies behind an address is a box.
+fn unboxed(what: string, l: Layout) -> AvraVoice {
+    AvraVoice { said: "${what} is laid out `${l.spelled()}`, which is no address of a box", cause: AvraCause.Defect }
+}
+
+/// Every arm of a region answers in the region's own layout.
+fn arm_unlaid(held: Layout, l: Layout) -> AvraVoice {
+    AvraVoice {
+        said: "an arm answers `${held.spelled()}` in a region laid out `${l.spelled()}` — each arm answers in the region's own layout",
+        cause: AvraCause.Defect,
+    }
+}
+
+/// What is opened is ended before what it was opened in.
+fn left_open(ended: string, open: AvraOpened?) -> AvraVoice {
+    AvraVoice {
+        said: "a ${ended} ends where ${if open == null { "nothing stands open" } else { "a ${opened_word(open!)} stands open in it" }} — what is opened is ended before what it was opened in",
+        cause: AvraCause.Defect,
+    }
+}
+
+/// What a voice calls what stands open.
+fn opened_word(o: AvraOpened) -> string {
+    match o {
+        .Scope -> "scope",
+        .Arm -> "region's arm",
+        .Asking -> "loop's condition",
+        .Turn -> "loop's turn",
+    }
+}
+
+/// A region or a loop turns on a value of one layout.
+fn turned_on(what: string, held: Layout, l: Layout) -> AvraVoice {
+    AvraVoice { said: "${what} is asked of a `${held.spelled()}` — it turns on a `${l.spelled()}`", cause: AvraCause.Defect }
+}
+
+/// A jump ends a turn of a loop it stands in.
+fn jumped_past(outward: int, open: int) -> AvraVoice {
+    AvraVoice { said: "a jump ends the turn of a loop ${outward} loops out, and ${open} stand open — it ends a turn it stands in", cause: AvraCause.Defect }
+}
+
+/// An operation takes two values the machine holds alike.
+fn apart(op: Operation, a: Layout, b: Layout) -> AvraVoice {
+    AvraVoice {
+        said: "`${op.symbol()}` is built over a `${a.spelled()}` and a `${b.spelled()}` — an operation takes two numbers of one kind, or asks whether two addresses are one",
+        cause: AvraCause.Defect,
+    }
+}

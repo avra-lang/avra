@@ -10,10 +10,45 @@
 //! go of one writes to its page, so each core would come to hold all of them again.
 use @std.engine.drafts.{drafts_standing}
 use @std.engine.store.{EngineStore}
+use @std.engine.work.{EngineCpuMicros, cpu_spent}
 use @std.io.{this_process}
-use @std.process.at_once.{cores_at_once, cores_here, enough_idle, jobs_given, jobs_taken}
+use @std.process.at_once.{
+    cores_at_once,
+    cores_here,
+    cores_idle,
+    enough_idle,
+    jobs_given,
+    jobs_taken,
+    works_alone,
+}
 use @std.process.spent.{memory_live}
 use @std.time.{now_ns}
+
+/// When what one process owes comes to be worth cores: whether it works everything out itself, how many cores stand idle, and the
+/// processor time it has spent, each played by a spec; what it had spent as it began, whether it was found worth them, how many
+/// questions it had worked out when the machine was last looked at (`shares_by_now`), and the least a wave is to spare.
+export type EngineSharing = {
+    alone: Cell<bool>,
+    idle: Cell<fn() -> int>,
+    spent: Cell<fn() -> EngineCpuMicros>,
+    since: Cell<EngineCpuMicros>,
+    worth: Cell<bool>,
+    looked: Cell<int>,
+    least: Cell<EngineCpuMicros>,
+}
+
+/// Nothing owed yet.
+export fn sharing_begun() -> EngineSharing {
+    EngineSharing {
+        alone: Cell.new(works_alone()),
+        idle: Cell.new(cores_idle),
+        spent: Cell.new(cpu_spent),
+        since: Cell.new(cpu_spent()),
+        worth: Cell.new(false),
+        looked: Cell.new(0),
+        least: Cell.new(WAVE_SPARES),
+    }
+}
 
 impl Engine {
     /// The answers to `questions`, each of the query `of` defines, worked out ahead across up to `cores` processes, then read in order.
@@ -57,11 +92,16 @@ impl Engine {
         jobs_given(lent)
     }
 
-    /// Whether so many questions were worked out in this process that a list of others is worth its cores: counted, never timed.
+    /// Whether this process worked so long that a list of what else is owed is worth its cores. Once it did, it stays so.
     fn worth_cores() -> bool {
         let was = ran_aside()
         defer ran_again(was)
-        !self.works_alone.get() && self.done.get().length >= WORTH_CORES
+        let sharing = self.sharing
+        if !sharing.worth.get() {
+            let spent = sharing.spent.get()
+            sharing.worth.set(spent() - sharing.since.get() >= WORTH_CORES)
+        }
+        sharing.worth.get() && !sharing.alone.get()
     }
 
     /// Whether a list is to be shared out now: `cores_spare` finds more than this process for it. ASKED AT EACH LIST, so a
@@ -77,8 +117,8 @@ impl Engine {
     /// between two looks nothing is shared.
     fn shares_by_now() -> bool {
         let done = self.done.get().length
-        if done < self.idle_asked.get() + LOOK_EACH { return false }
-        self.idle_asked.set(done)
+        if done < self.sharing.looked.get() + LOOK_EACH { return false }
+        self.sharing.looked.set(done)
         self.shares_now()
     }
 
@@ -97,7 +137,7 @@ impl Engine {
 
     /// How many cores stand idle at this moment.
     fn idle() -> int {
-        let asked = self.cores_idle.get()
+        let asked = self.sharing.idle.get()
         asked()
     }
 
@@ -119,11 +159,11 @@ impl Engine {
         )
     }
 
-    /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs: by how long what each waits for took
-    /// when it was last worked out, one that several wait for told once. What no process timed is thought long, and so is all
-    /// before a first wave was timed here.
+    /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs, and no less than one is to spare:
+    /// by how long what each waits for took when it was last worked out, one that several wait for told once. What no process
+    /// timed is thought long.
     fn worth_wave(owed: List<EngineAsk>, cores: int) -> bool {
-        let cost? = self.wave_cost.get() else { return true }
+        let least = [self.wave_cost.get() ?? 0, self.sharing.least.get()].max()!
         mut told: Set<EngineHash> = Set.new()
         mut spared = 0
         for q in owed {
@@ -132,7 +172,7 @@ impl Engine {
             told.add(waits)
             let micros? = self.trace_last(waits)?.micros else { return true }
             spared = spared + micros * (cores - 1) / cores
-            if spared > cost { return true }
+            if spared > least { return true }
         }
         false
     }
@@ -160,9 +200,9 @@ impl Engine {
     /// Whether `place`, which reads what is owed at `read`, is gone rather than have it worked out here: it hands it to cores.
     fn left_to_cores(place: int, read: int) -> bool {
         let graph = self.graph.get()
-        if !self.worth_cores() ||
-            !graph.owed.told(read) ||
+        if !graph.owed.told(read) ||
             !self.hands_out(place) ||
+            !self.worth_cores() ||
             !self.shares_by_now() { return false }
         graph.lost(place)
         true
@@ -256,9 +296,13 @@ const CORES_READ_BACK: string = "the cores' answers read back"
 
 const CORES_JOINED: string = "the cores' work folded in"
 
-/// How many questions one process works out before others are worth cores: what most edits owe is fewer, and is done sooner
-/// than cores are begun.
-export const WORTH_CORES: int = 6000
+/// How long one process works before what else is owed is worth cores: what most edits owe is less, and is done sooner than cores
+/// are begun; and a round handed out asks after every piece it goes to, most of which stand after an edit to a few files.
+export const WORTH_CORES: EngineCpuMicros = 3000000
+
+/// The least a wave is to spare, whatever beginning one cost here: a core works out more than the questions it takes, so the waves of a
+/// small edit that held under a third of a second of work took longer together than that work.
+const WAVE_SPARES: EngineCpuMicros = 250000
 
 /// How many questions are worked out between two looks at what the machine has idle: a look costs some ten microseconds.
 const LOOK_EACH: int = 64

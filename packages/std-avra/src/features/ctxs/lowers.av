@@ -1,11 +1,12 @@
 //! CTXS' LOWERING: a context's default unit, its set for a block, its read, their sites and the unknown-context voice.
 use @std.engine.hash.{hash}
-use @std.ir.{BoxKind, HeardKind, Ins, Layout, Operation, Reg, RtFlag, heard_code}
+use @std.ir.{BoxKind, HeardKind, Layout, Operation, Reg, RtFlag, heard_code}
 use @std.syntax.{SyntaxLowered, SyntaxLowering, SyntaxTree, SyntaxType}
 use avra.{AvraCtx_, parse_avra_rule_id_ctx_, parse_avra_rule_id_quote_}
 use calls.{AvraCallSite, AvraResolved}
 use items.{AvraCause, AvraSaid, AvraSymbol, AvraVoice, avra_shown, voiced_at}
 use field_reads.{AvraLowering as FieldsLowering}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{
     AvraEnding,
     AvraFields,
@@ -123,8 +124,8 @@ fn under_mark(cx: AvraLowering, mark: string) -> bool {
 /// heard holds. One load of the runtime's word tested; the filing is the cold path.
 fn heard(cx: AvraLowering, key: int, set: Reg, kind: HeardKind) {
     let none = cx.word(0)
-    let now = cx.minted(Layout.Word, (r) -> Ins.FlagRead(r, RtFlag.Heard))
-    let open = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, now, none))
+    let now = cx.flagged(RtFlag.Heard)
+    let open = cx.operated(Operation.Ne, now, none)
     cx.void_when(
         open,
         (inner) -> {
@@ -145,8 +146,8 @@ fn context_list_word(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, depth: int
     let et? = t.args().first() else { return null }
     let el? = avra_layout(et, cx.laying) else { return null }
     if !cx.telling().tells(et, el, depth + 1) { return null }
-    let at = cx.minted(Layout.Word, (r) -> Ins.Alloca(r))
-    cx.ins.push(Ins.Store(at, cx.word(CONTEXT_SEED)))
+    let at = cx.cell_made(Layout.Word)
+    cx.cell_put(at, cx.word(CONTEXT_SEED))
     let to = cx.length_of(v)
     cx.looped(
         cx.word(0),
@@ -154,7 +155,7 @@ fn context_list_word(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, depth: int
         (inner, here) -> {
             let elem? = inner.element_walked(e, v, here, el) else { return }
             let w? = context_word(inner, e, elem, et, el, depth + 1) else { return }
-            let cur = inner.minted(Layout.Word, (r) -> Ins.Load(r, at))
+            let cur = inner.cell_read(at)
             let mixed? = inner.row_called(
                 "avra_key_mix",
                 [cur, w, inner.word(CONTEXT_SEED)],
@@ -162,10 +163,10 @@ fn context_list_word(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, depth: int
             ) else {
                 return
             }
-            inner.ins.push(Ins.Store(at, mixed))
+            inner.cell_put(at, mixed)
         },
     )
-    cx.minted(Layout.Word, (r) -> Ins.Load(r, at))
+    cx.cell_read(at)
 }
 
 fn context_mix(cx: AvraLowering, h: Reg, part: Reg) -> Reg {

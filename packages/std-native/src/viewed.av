@@ -21,9 +21,11 @@ use @std.ir.{
     Reg,
     ViewUse,
     dst_of,
+    hosted_symbol,
     reads_of,
     remapped,
     rt_sig_of,
+    runs_body,
 }
 use memory.{Owing}
 
@@ -66,6 +68,7 @@ export fn loop_spans(ins: List<Ins>) -> Map<int, LoopSpan> {
                 let l = open.pop() with { to: at }
                 out.set(l.from, l)
             },
+            // a loop is begun, asked and ended by these three alone
             rest -> {},
         }
     }
@@ -91,10 +94,8 @@ fn last_reads(b: Body) -> List<int> {
 
 /// How `i` meets the list in its first seat, where it is a row's call; whole for anything else.
 export fn row_meets(i: Ins) -> Meets {
-    match i {
-        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> rt_sig_of(callee)?.meets ?? Meets.Whole,
-        rest -> Meets.Whole,
-    }
+    let callee? = hosted_symbol(i) else { return Meets.Whole }
+    rt_sig_of(callee)?.meets ?? Meets.Whole
 }
 
 /// The cell `i` reads its answer from, opened or as it stands.
@@ -102,6 +103,7 @@ fn cell_met(i: Ins) -> Reg? {
     match i {
         .Load(_, cell) -> cell,
         .CallRt(_, callee, args) -> if opens_cell(callee) { args.first() } else { null },
+        // a cell left out is read as it is written
         rest -> null,
     }
 }
@@ -113,34 +115,25 @@ fn lets_go(i: Ins) -> bool {
     match i {
         .Release(_) -> true,
         .CallRtVoid(callee, _) -> rt_sig_of(callee)?.host is .CellRelease,
-        rest -> false,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Ret(_) or .Owed(_, _) -> false,
     }
 }
 
 /// Whether `i` runs code this body does not show.
 fn runs_unseen(i: Ins) -> bool {
-    match i {
-        .Call(_, _, _) or .CallPtr(_, _, _) -> true,
-        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {
-            let sig? = rt_sig_of(callee) else { return true }
-            sig.waits || !(sig.reach is .Pure)
-        },
-        rest -> false,
-    }
+    let callee? = hosted_symbol(i) else { return runs_body(i) }
+    let sig? = rt_sig_of(callee) else { return true }
+    sig.waits || !(sig.reach is .Pure)
 }
 
 /// Whether `i` is a row that writes a box in any other way than one cell in place.
 fn writes_whole(i: Ins) -> bool {
-    match i {
-        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {
-            let sig? = rt_sig_of(callee) else { return false }
-            sig.writes.any(it) &&
-                sig.meets == Meets.Whole &&
-                !(sig.host is .CellUnique) &&
-                !(sig.host is .CellRelease)
-        },
-        rest -> false,
-    }
+    let callee? = hosted_symbol(i) else { return false }
+    let sig? = rt_sig_of(callee) else { return false }
+    sig.writes.any(it) &&
+        sig.meets == Meets.Whole &&
+        !(sig.host is .CellUnique) &&
+        !(sig.host is .CellRelease)
 }
 
 /// A body being laid again: the old one and what is known of it, the new one so far, and the new register each old one
@@ -206,6 +199,7 @@ impl Relaying {
             },
             .LoopStart -> self.past.push(0),
             .LoopEnd -> { let _ = self.past.pop() },
+            // laid as it is above; these alone tell the reader where it stands
             rest -> {},
         }
     }
@@ -369,6 +363,7 @@ impl Relaying {
                 !sig.writes.any(it) && !sig.aliases.any(it)
             },
             .Call(_, _, _) or .CallPtr(_, _, _) -> true,
+            // a list answered by anything else is not opened
             rest -> false,
         }
     }

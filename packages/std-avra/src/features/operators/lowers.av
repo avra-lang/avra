@@ -1,11 +1,12 @@
 //! WHAT AN OPERATOR LOWERS TO: `&&` and `||` as regions, the right side asked only where the left does not decide, and every other operator over two registers.
-use @std.ir.{Ins, Layout, Operation, Reg, Slot, StaticBox}
+use @std.ir.{Layout, Operation, Reg, Slot, StaticBox}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use items.{AvraVoice}
 use asked.{AvraLowering as AskedLowering}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use literals.{least_of}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering, lowering, not_one, settling, unscalar}
 use nullables.{AvraLowering as NullablesLowering}
 use type_reads.{AvraLowering as TypeReadsLowering}
@@ -37,11 +38,7 @@ fn bin(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         let y? = cx.fit(AvraValue { at: right, reg: b, own: cx.lowered_type(right) }, met)?.reg else { return null }
         return cx.compared(e, op, x, y, met)
     }
-    let held = cx.held_layout(a)
-    if held.scalar() {
-        let l? = cx.laid(e) else { return null }
-        return cx.minted(l, (r) -> Ins.Bin(r, op, a, b))
-    }
+    if cx.held_layout(a).scalar() { return cx.operated(op, a, b) }
     cx.compared(e, op, a, b, ta)
 }
 
@@ -75,18 +72,18 @@ const SIGN: int = 1 << 63
 fn negate(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     match negate_settled(cx, e, args, cx.type_of(e), list_cell()) ?? Slot.Null {
         .Int(n) -> { return cx.word(n) },
-        .Float(bits) -> { return cx.minted(Layout.Real, (r) -> Ins.ConstFloat(r, bits)) },
+        .Float(bits) -> { return cx.real(bits) },
         rest -> {},
     }
     let v? = cx.operand(e, args[0]) else { return null }
     match cx.held_layout(v) {
         .Word -> {
             let zero = cx.word(0)
-            cx.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, zero, v))
+            cx.operated(Operation.Sub, zero, v)
         },
         .Real -> {
-            let minus_one = cx.minted(Layout.Real, (r) -> Ins.ConstFloat(r, MINUS_ONE))
-            cx.minted(Layout.Real, (r) -> Ins.Bin(r, Operation.Mul, v, minus_one))
+            let minus_one = cx.real(MINUS_ONE)
+            cx.operated(Operation.Mul, v, minus_one)
         },
         .Void or .Truth or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> cx.refuse(e, unscalar("-", cx.held_layout(v).spelled())),
     }

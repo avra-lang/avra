@@ -26,6 +26,7 @@ use filling.{AvraLowering as FillingLowering}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use nullables.{AvraLowering as NullablesLowering}
 use features.maps.voices.{instance_unkeyed}
+use kernel.{AvraLowering as KernelLowering}
 use made_names.{AvraData}
 use lowers.{
     AvraLowering,
@@ -113,6 +114,7 @@ fn depth_after(i: Ins, depth: int) -> int? {
         .IfStart(_) or .SwitchStart(_, _) or .LoopStart -> depth + 1,
         .RegionEnd(_, _) or .LoopEnd -> if depth == 0 { null } else { depth - 1 },
         .ArmEnd(_) -> if depth == 0 { null } else { depth },
+        // a scope is no way past a read: whatever runs in it runs where it stands
         rest -> depth,
     }
 }
@@ -155,7 +157,7 @@ fn map_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let zero = cx.word(0)
     cx.chosen(
         c.l,
-        cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero)),
+        cx.operated(Operation.Ge, probe, zero),
         (x) -> {
             let found? = x.value_found(c.e, c.args.at(0), probe, held) else { return null }
             x.holding(c.e, found, c.l)
@@ -177,12 +179,9 @@ fn map_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 fn map_has(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
     let k? = cx.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return null }
-    let probe = cx.minted(
-        Layout.Word,
-        (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.args.at(0), k]),
-    )
+    let probe = cx.row_read(keys.row("avra_map_slot"), [c.args.at(0), k], Layout.Word)
     let zero = cx.word(0)
-    cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero))
+    cx.operated(Operation.Ge, probe, zero)
 }
 
 /// `m.remove(k)`: the value `m` held under `k`, present where the map's one probe finds it — then filed no more.
@@ -191,12 +190,9 @@ fn map_remove(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
     let held? = cx.value_layout(c.e, c.receiver) else { return null }
     let k? = cx.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return null }
-    let probe = cx.minted(
-        Layout.Word,
-        (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.args.at(0), k]),
-    )
+    let probe = cx.row_read(keys.row("avra_map_slot"), [c.args.at(0), k], Layout.Word)
     let zero = cx.word(0)
-    let found = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero))
+    let found = cx.operated(Operation.Ge, probe, zero)
     let was = cx.chosen(
         c.l,
         found,
@@ -243,33 +239,27 @@ export impl AvraLowering {
     /// The value of layout `l` the map `map` holds at the slot `probe` found: a lone value by the map's own row, any
     /// other from its cells in the map's values, the slot times its stride on.
     fn value_found(e: int, map: Reg, probe: Reg, l: Layout) -> Reg? {
-        if l.lone() { return self.minted(l, (r) -> Ins.CallRt(r, "avra_map_value_at", [map, probe])) }
+        if l.lone() { return self.row_read("avra_map_value_at", [map, probe], l) }
         let stride = self.word(l.cells())
-        let at = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Mul, probe, stride))
-        let cells = self.minted(
-            Layout.Boxed(BoxKind.List),
-            (r) -> Ins.CallRt(r, "avra_map_cells", [map]),
-        )
+        let at = self.operated(Operation.Mul, probe, stride)
+        let cells = self.row_read("avra_map_cells", [map], Layout.Boxed(BoxKind.List))
         self.gathered_past(e, cells, AvraCells { base: at }, l)
     }
 
     /// The key `k` the slot `probe` found taken out of the map `map` filing keys by `keys`, with its value of layout `l`.
     fn value_dropped(keys: MapKeys, map: Reg, k: Reg, probe: Reg, l: Layout) {
         if l.lone() {
-            self.ins.push(Ins.CallRtVoid(keys.row("avra_map_remove_at"), [map, k, probe]))
+            self.row_run(keys.row("avra_map_remove_at"), [map, k, probe])
             return
         }
         let stride = self.word(l.cells())
-        self.ins.push(Ins.CallRtVoid(keys.row("avra_map_remove_cells_at"), [map, k, probe, stride]))
+        self.row_run(keys.row("avra_map_remove_cells_at"), [map, k, probe, stride])
     }
 
     /// The slot word the map read `c` of a map filing keys by `keys` probes for, kept for the next of the same key.
     fn probe_made(c: AvraMemberCall, keys: MapKeys) -> Reg? {
         let k? = self.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return null }
-        let word = self.minted(
-            Layout.Word,
-            (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.args.at(0), k]),
-        )
+        let word = self.row_read(keys.row("avra_map_slot"), [c.args.at(0), k], Layout.Word)
         self.probed(c.e, word)
         word
     }
@@ -293,7 +283,7 @@ export impl AvraLowering {
                 let sig? = rt_sig_of(row) else { return false }
                 !sig.waits && !sig.writes.any(it)
             },
-            rest -> true,
+            .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> true,
         }
     }
 

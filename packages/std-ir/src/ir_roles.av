@@ -4,8 +4,8 @@
 //! is an operand in declaration order, which is the whole of
 //! `reads_of`. `@seats` are an Avra call's arguments (a runtime row's
 //! are its registry's, not seats), `@body` the symbol of a body a
-//! call ENTERS, `@code` a body's address taken as a value, `@host` a
-//! hosted fn's name.
+//! call ENTERS, `@code` a body's address taken as a value, `@symbol`
+//! any other name of the program's own, `@host` a hosted fn's name.
 //!
 //! `reads_reg`/`reads_some` are `reads_of`'s ALLOCATION-FREE siblings —
 //! the same operands, asked "is one of them `r`"/"is there one at all"
@@ -141,11 +141,35 @@ trait Roles {
             }
          },
             ),
+            made(
+                t,
+                quote {
+            export fn symbols_of_role(i: ${t}) -> List<string> {
+                match i { ${[arm(v, quote { [${..symbols(v)}] }) for v in t.variants]} }
+            }
+         },
+            ),
+            made(
+                t,
+                quote {
+            export fn resymbolled_role(i: ${t}, s: fn(string) -> string) -> ${t} {
+                match i { ${[if symbols(v).is_empty() { arm(v, quote { i }) } else { remade(v, renamed) } for v in t.variants]} }
+            }
+         },
+            ),
+            made(
+                t,
+                quote {
+            export fn remapped_role(i: ${t}, m: fn(Reg) -> Reg) -> ${t} {
+                match i { ${[remade(v, renumbered) for v in t.variants]} }
+            }
+         },
+            ),
         ]
     }
 
     /// The words this derive reads off a payload.
-    static fn marks(t: MetaType) -> List<string> { ["dst", "seats", "body", "code", "host", "owns", "view", "lent"] }
+    static fn marks(t: MetaType) -> List<string> { ["dst", "seats", "body", "code", "symbol", "host", "owns", "view", "lent"] }
 }
 
 fn made(t: MetaType, code: Decls) -> Directive {
@@ -191,6 +215,35 @@ fn arm(v: MetaVariant, value: Code) -> Arms {
     quote { .${v}(${binders(v)}) -> ${value} }
 }
 
+/// An arm making its variant anew, each payload as `of` says it.
+fn remade(v: MetaVariant, of: fn(Field, string) -> Code) -> Arms {
+    if v.fields.is_empty() { return arm(v, quote { i }) }
+    let bs = binders(v)
+    arm(v, quote { .${v}(${..[of(f, bs[j]) for j, f in v.fields]}) })
+}
+
+/// Whether payload `f` names a symbol of the program's own.
+fn symbolic(f: Field) -> bool { ["body", "code", "symbol"].any((word) -> wears(f, word)) }
+
+/// The symbols `v` names.
+fn symbols(v: MetaVariant) -> List<Code> {
+    let bs = binders(v)
+    [name(bs[j]) for j, f in v.fields if symbolic(f)]
+}
+
+/// Payload `f` with a symbol passed through `s`.
+fn renamed(f: Field, b: string) -> Code { if symbolic(f) { quote { s(${name(b)}) } } else { name(b) } }
+
+/// Payload `f` with each register it holds passed through `m`.
+fn renumbered(f: Field, b: string) -> Code {
+    by_shape(
+        f,
+        quote { m(${name(b)}) },
+        quote { [m(r) for r in ${name(b)}] },
+        quote { if ${name(b)} == null { null } else { m(${name(b)}!) } },
+    ) ?? name(b)
+}
+
 /// The payload that HOLDS `word`, or absence when none does — the
 /// FIRST, because a role is a singleton and the arms above answer one
 /// payload.
@@ -220,16 +273,20 @@ fn read_at(defines: int?, j: int) -> bool {
     defines == null || defines! != j
 }
 
-/// One payload's registers as an expression, or absence when it holds
-/// none — asked of the payload's SHAPE, never of the words it was
-/// written with.
-fn operand(f: Field, b: string) -> Code? {
-    if reg_kind(f.kind) { return quote { [${name(b)}] } }
+/// What is said of payload `f` by how it holds registers: `one` alone, `many` as a list, or `maybe` one; null where it
+/// holds none. Asked of the payload's SHAPE, never of the words it was written with.
+fn by_shape(f: Field, one: Code, many: Code, maybe: Code) -> Code? {
+    if reg_kind(f.kind) { return one }
     match f.kind {
-        .List(elem) -> reg_list(elem, b),
-        .Opt(inner) -> reg_opt(inner, b),
+        .List(elem) -> if reg_kind(elem) { many } else { null },
+        .Opt(inner) -> if reg_kind(inner) { maybe } else { null },
         .Int or .Float or .Bool or .Str or .Ptr or .Void or .Named(_, _) or .Cell(_) or .Map(_, _) or .Result(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) or .Bytes -> null,
     }
+}
+
+/// One payload's registers as a list, or absence when it holds none.
+fn operand(f: Field, b: string) -> Code? {
+    by_shape(f, quote { [${name(b)}] }, name(b), quote { listed(${name(b)}) })
 }
 
 /// THE ONE PLACE THAT SAYS WHAT A REGISTER IS, and it asks the SHAPE:
@@ -241,40 +298,16 @@ fn reg_kind(k: Kind) -> bool {
     }
 }
 
-/// A `List<Reg>` payload IS the operands it holds; any other list
-/// holds none.
-fn reg_list(elem: Kind, b: string) -> Code? {
-    if !reg_kind(elem) { return null }
-    name(b)
-}
-
-/// A `Reg?` payload is ONE operand or NONE — the absent case, which
-/// is why it flattens and never forces.
-fn reg_opt(inner: Kind, b: string) -> Code? {
-    if !reg_kind(inner) { return null }
-    quote { listed(${name(b)}) }
-}
-
 /// `operand`'s PREDICATE twin: the same payload, asked whether it IS
 /// `r` instead of collected into a list — so `reads_reg` answers with
 /// no `List<Reg>` built on either side of the generated code.
 fn reg_pred(f: Field, b: string) -> Code? {
-    if reg_kind(f.kind) { return quote { same_reg(${name(b)}, r) } }
-    match f.kind {
-        .List(elem) -> reg_list_pred(elem, b),
-        .Opt(inner) -> reg_opt_pred(inner, b),
-        .Int or .Float or .Bool or .Str or .Ptr or .Void or .Named(_, _) or .Cell(_) or .Map(_, _) or .Result(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) or .Bytes -> null,
-    }
-}
-
-fn reg_list_pred(elem: Kind, b: string) -> Code? {
-    if !reg_kind(elem) { return null }
-    quote { ${name(b)}.any(same_reg(it, r)) }
-}
-
-fn reg_opt_pred(inner: Kind, b: string) -> Code? {
-    if !reg_kind(inner) { return null }
-    quote { ${name(b)} != null && same_reg(${name(b)}!, r) }
+    by_shape(
+        f,
+        quote { same_reg(${name(b)}, r) },
+        quote { ${name(b)}.any(same_reg(it, r)) },
+        quote { ${name(b)} != null && same_reg(${name(b)}!, r) },
+    )
 }
 
 /// `operands`' predicate twin.

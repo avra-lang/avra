@@ -1,9 +1,10 @@
 //! CELLS' LOWERING: a `mut` cell, the `Cell` members, and the slot a cell holds.
-use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.ir.{BoxKind, Layout, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use field_cells.{AvraCells, AvraLowering as CellsLowering}
 use fitted.mod.{AvraLowering as FittedLowering}
 use layouts.{LIST, MAP, avra_layout}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering, AvraMemberCall, lowering, not_one, rows, verb, written_in_place}
 use tasks_held.{task_unheld}
 
@@ -15,8 +16,7 @@ fn cell(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let v? = cx.valued_operand(e, args[1], cx.type_of(d)) else { return null }
     if cx.laying.unowned(cx.type_of(d)) { return cx.refuse(d, task_unheld(cx.type_of(d))) }
     let held? = cx.named_held(d, v) else { return null }
-    let c = cx.minted(cx.layout_of(d)!, (r) -> Ins.Alloca(r))
-    cx.ins.push(Ins.Store(c, held))
+    let c = cx.stood(held)
     cx.cells.put(d, c)
     cx.joining(c, cx.type_of(d), celled: true)
     cx.kept_to_end(c, cx.type_of(d), celled: true)
@@ -44,7 +44,7 @@ fn cell_new(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let cell? = cx.boxed_record(c.e, c.l, [v]) else { return null }
     if written_in_place(held) {
         let at = cx.word(0)
-        let _ = cx.minted(held, (r) -> Ins.CallRt(r, "avra_owned_slot_unshared", [cell, at]))
+        let _ = cx.row_read("avra_owned_slot_unshared", [cell, at], held)
     }
     cell
 }
@@ -96,7 +96,7 @@ impl AvraLowering {
             return null
         }
         let at = self.word(0)
-        let opened = self.minted(l, (r) -> Ins.CallRt(r, "avra_slot_unique", [c.args.at(0), at]))
+        let opened = self.row_read("avra_slot_unique", [c.args.at(0), at], l)
         c with { args: c.args.on(opened), receiver: held }
     }
 }
@@ -120,12 +120,9 @@ impl AvraLowering {
             .Maybe(inner) -> {
                 if !l.one_cell() { return self.parts_taken(e, xs, at, l, l.parts()) }
                 let cell = self.cell_past(at)
-                let present = self.minted(
-                    Layout.Truth,
-                    (r) -> Ins.CallRt(r, "avra_slot_present", [xs, cell]),
-                )
+                let present = self.row_read("avra_slot_present", [xs, cell], Layout.Truth)
                 let v? = self.taken_past(e, xs, at, inner) else { return null }
-                self.minted(l, (r) -> Ins.Pack(r, [present, v]))
+                self.packed(l, [present, v])
             },
             .Void or .Word or .Truth or .Real or .Bare -> self.gathered_past(e, xs, at, l),
         }
@@ -134,14 +131,14 @@ impl AvraLowering {
     /// The value enum of layout `l` tagged `tag`, which `at` holds, its payload after it taken as `word` says it is.
     fn payload_taken(e: int, xs: Reg, at: AvraCells, l: Layout, tag: Reg, word: Layout) -> Reg? {
         let held? = self.taken_past(e, xs, at.on(1), word) else { return null }
-        self.minted(l, (r) -> Ins.Pack(r, [tag, held]))
+        self.packed(l, [tag, held])
     }
 
     /// The value of layout `l` whose `parts` stand one after another from `at`, each taken.
     fn parts_taken(e: int, xs: Reg, at: AvraCells, l: Layout, parts: List<Layout>) -> Reg? {
         let taken = [self.taken_past(e, xs, at.on(parts.take(i).map(it.cells()).sum()), p) for i, p in parts]
         if taken.any(it == null) { return null }
-        self.minted(l, (r) -> Ins.Pack(r, taken.map(it!)))
+        self.packed(l, taken.map(it!))
     }
 
     /// The layout of what a cell of the type written `cell` holds; none where that type has none yet.

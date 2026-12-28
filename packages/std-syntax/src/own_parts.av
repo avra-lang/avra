@@ -1,7 +1,7 @@
 //! A NAME'S TYPE IS SETTLED WHERE ITS VALUE IS MADE: a seat a name is handed to later never widens what the name holds. So
 //! where the seat takes a wider type, a literal read through a name (`let dogs = [rex]`), or the part of one, waits for what
 //! it is made of to say it, and the value fills the seat by what it is. What a member read gives (`dogs.filter(old)`) waits
-//! the same way for the value it is read of.
+//! the same way for the value it is read of, a name's or one written there (`[rex, bo].filter(old)`).
 //!
 //! So does a name a binder gives (`for d in dogs`, `.Ok(d)`, `let d? = …`), whose binder is met after the body that reads it.
 //!
@@ -21,6 +21,25 @@ use types.{FN, NULLABLE, UNION}
 type SyntaxOwnPart = { at: int, have: int, want: int, value: int, seat: int, held: bool }
 
 impl SyntaxSolving {
+    /// What each node's rule says, in the order they are written, but for those `templated`.
+    mut fn each_said(templated: List<bool>, defaults: List<SyntaxHead>) {
+        mut named: Map<int, bool> = {}
+        for n in self.names { named.set(n, true) }
+        for e in (0..self.slots.length).filter((e) -> !templated[e]) {
+            if named.has(e) { self.own_typed(e) }
+            self.each(e, .Says, defaults)
+        }
+    }
+
+    /// The name read at `e`, its own type before anything here reads it, where it holds a literal of one: a held value is no
+    /// literal, so nothing beside it says what it is.
+    mut fn own_typed(e: int) {
+        let s = self.slots[e]
+        if self.terms.head(s) != null { return }
+        let own? = self.literals.find((l) -> self.terms.root(l.slot) == self.terms.root(s))?.own else { return }
+        self.joined(e, s, self.terms.made(own, []))
+    }
+
     /// Whether `have`, of the value `value` that fills `seat` at `e`, is left to its own value before it meets `want`: kept, where
     /// it is.
     mut fn left_to_value(e: int, have: int, want: int, value: int, seat: int) -> bool {
@@ -28,12 +47,18 @@ impl SyntaxSolving {
         let from = self.flowing_into(have)
         let over = self.holds_name(want)
         let of_name = self.named_whole(e, from) || self.named_whole(e, value)
-        let named = (self.read_by_name(e, have) || self.read_by_name(e, from)) &&
-            (!over || of_name) &&
-            self.yet_said(from, over)
-        if !named && (self.beneath || !self.given_by_member(have)) { return false }
+        let named = (self.read_by_name(e, have) || self.read_by_name(e, from)) && (!over || of_name)
+        let kept = (named || self.read_by_member(e, from)) && self.yet_said(from, over)
+        if !kept && (self.beneath || !self.given_by_member(have)) { return false }
         self.own_parts.push(
-            SyntaxOwnPart { at: e, have: have, want: want, value: value, seat: seat, held: named },
+            SyntaxOwnPart {
+                at: e,
+                have: have,
+                want: want,
+                value: value,
+                seat: seat,
+                held: named && kept,
+            },
         )
         true
     }
@@ -96,6 +121,19 @@ impl SyntaxSolving {
         )
     }
 
+    /// Whether the class of `t` stands in the type of a value a member is read of at the node `e` or within it.
+    mut fn read_by_member(e: int, t: int) -> bool {
+        let at = self.terms.root(t)
+        for n in e - self.tree.size(e) + 1..e + 1 {
+            for c in self.holding[n] {
+                for r in c.left.receivers().concat(c.right.receivers()) {
+                    if self.sided(n, r).any((s) -> self.names_part(s, at)) { return true }
+                }
+            }
+        }
+        false
+    }
+
     /// Whether the class of `t` is the whole type of a name read at the node `e` or within it.
     fn named_whole(e: int, t: int) -> bool {
         let at = self.terms.root(t)
@@ -143,7 +181,7 @@ impl SyntaxSolving {
     }
 
     /// Each part whose values are of two types, which has no type of its own, met with the seat's before the first of them says
-    /// it.
+    /// it: once what is written is read, and once what a member gives has said its parts.
     mut fn mixed_parts_met() {
         if self.own_parts.is_empty() { return }
         mut literal: Map<int, SyntaxHead> = {}
@@ -185,6 +223,7 @@ impl SyntaxSolving {
         if said.is_empty() { return false }
         self.own_parts = self.own_parts.filter((p) -> !said.contains(p))
         for p in said { self.own_part_met(p) }
+        self.mixed_parts_met()
         true
     }
 

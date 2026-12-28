@@ -4,12 +4,13 @@
 //! its seat holds it has no way in.
 //!
 //! COST: a fit an item; a run whose items stand as the list reads them already is joined whole.
-use @std.ir.{Ins, Layout, MapKeys, Operation, Reg}
+use @std.ir.{Layout, MapKeys, Operation, Reg}
 use @std.syntax.{SyntaxType}
 use features.maps.lowers.{AvraLowering as MapsLowering}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use held_as.{AvraLaying as HeldLaying}
 use layouts.{avra_element_type, avra_layout}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering, packs, placed_reframed, placed_seat}
 
 /// A list being filled: its register, the type of its items, and how one is laid out. One that `waits` is the cell that
@@ -48,17 +49,17 @@ export impl AvraLowering {
     fn filled(into: AvraListing) -> Reg {
         if !into.waits { return into.list }
         self.made_once(into, (cx, l) -> cx.first_made(l, into))
-        self.minted(self.held_layout(into.list), (r) -> Ins.Load(r, into.list))
+        self.cell_read(into.list)
     }
 
     /// The cell of `into`, a list that waits, given what `make` makes, handed how the list is laid out, where it holds none.
     fn made_once(into: AvraListing, make: fn(AvraLowering, Layout) -> Reg) {
         let l = self.held_layout(into.list)
-        let held = self.minted(l, (r) -> Ins.Load(r, into.list))
+        let held = self.cell_read(into.list)
         let none = self.zero(l)
         self.void_when(
-            self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, held, none)),
-            (cx) -> cx.ins.push(Ins.Store(into.list, make(cx, l))),
+            self.operated(Operation.Eq, held, none),
+            (cx) -> cx.cell_put(into.list, make(cx, l)),
         )
     }
 
@@ -70,13 +71,13 @@ export impl AvraLowering {
         let turns? = into.turns else { return self.list_made(l, into.element, few) }
         self.chosen(
             l,
-            self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, turns, few)),
+            self.operated(Operation.Gt, turns, few),
             (cx) -> {
                 let most = cx.word(MOST_ROOM)
-                let past = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, turns, most))
+                let past = cx.operated(Operation.Gt, turns, most)
                 let room = cx.chosen(Layout.Word, past, (_q) -> most, (_q) -> turns)
                 let row = if packs(into.element) { "avra_array_reserved_words" } else { "avra_array_reserved" }
-                cx.minted(l, (r) -> Ins.CallRt(r, row, [room]))
+                cx.row_read(row, [room], l)
             },
             (cx) -> cx.list_made(l, into.element, few),
         )
@@ -93,10 +94,10 @@ export impl AvraLowering {
     /// A list that waits goes on waiting where `v` holds none.
     fn items_put(into: AvraListing, v: AvraValue) -> bool {
         if into.waits {
-            let length = self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_array_len", [v.reg]))
+            let length = self.row_read("avra_array_len", [v.reg], Layout.Word)
             let zero = self.word(0)
             self.void_when(
-                self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, length, zero)),
+                self.operated(Operation.Gt, length, zero),
                 (cx) -> {
                     let _ = cx.items_put(into with { list: cx.filled(into), waits: false }, v)
                 },
@@ -105,7 +106,7 @@ export impl AvraLowering {
         }
         let own? = avra_element_type(v.own, self.laying) else { return self.unlaid_at(v.at, v.own) != null }
         if !self.laying.stands_as(own, into.of, true, []) { return each_put(self, into, v, own, false) }
-        self.ins.push(Ins.CallRtVoid("avra_array_extend", [into.list, v.reg]))
+        self.row_run("avra_array_extend", [into.list, v.reg])
         true
     }
 
@@ -136,7 +137,7 @@ export impl AvraLowering {
             return null
         }
         let sized = [room].concat(self.shaped(keys, key))
-        let made = self.minted(l, (r) -> Ins.CallRt(r, keys.row("avra_map_sized"), sized))
+        let made = self.row_read(keys.row("avra_map_sized"), sized, l)
         AvraMapping { map: made, keys: keys, named: t.args()[0], of: t.args()[1], key: key, value: value }
     }
 

@@ -9,7 +9,7 @@
 //!
 //! COST: one cell of the value's own box, and no box more. A type that writes no `defer` pays nothing.
 use @std.engine.marks.{whole}
-use @std.ir.{Ins, Layout, Reg}
+use @std.ir.{Layout, Reg}
 use @std.syntax.{FN, SyntaxHead, SyntaxLowered, SyntaxType}
 use avra.{AvraDeferral}
 use exits.{AvraFailure, SHIELD_ENTER, SHIELD_LEAVE}
@@ -18,6 +18,7 @@ use features.defers.voices.{ending_copied}
 use items.{AvraLaid, AvraSymbol, AvraVoice, avra_shown}
 use kept.{kept_read}
 use layouts.{AvraLaying, SHARED, avra_answer, avra_payloads}
+use kernel.{AvraLowering as KernelLowering, call_ins}
 use lowers.{AvraEnding, AvraLowering, AvraUnit, lowering, not_one, state_kept}
 
 export impl AvraLaying {
@@ -69,7 +70,7 @@ export fn leaving(first: AvraUnit, states: List<AvraSymbol>) -> AvraUnit {
     if states.is_empty() { return first }
     let base = first.layouts.length
     let at = first.ins.find_index((i) -> i is .Ret) ?? first.ins.length
-    let left = [Ins.Call(Reg { index: base + i }, states[states.length - 1 - i].spelled(), []) for i in 0..states.length]
+    let left = [call_ins(Reg { index: base + i }, states[states.length - 1 - i].spelled()) for i in 0..states.length]
     first with { ins: [..first.ins.take(at), ..left, ..first.ins.drop(at)], layouts: first.layouts.concat([Layout.Word for _s in states]) }
 }
 
@@ -80,7 +81,7 @@ fn value_ended(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
     let d = AvraDeferral { tree: cx.file.meant.tree, at: at }
     let work? = d.later()?.at ?? d.body()?.at else { return cx.refuse(e, not_one(0)) }
-    cx.ins.push(Ins.CallRtVoid(SHIELD_ENTER, []))
+    cx.row_run(SHIELD_ENTER, [])
     let _ = cx.framed(
         false,
         () -> {
@@ -88,7 +89,7 @@ fn value_ended(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             null
         },
     )
-    cx.ins.push(Ins.CallRtVoid(SHIELD_LEAVE, []))
+    cx.row_run(SHIELD_LEAVE, [])
     cx.truth(true)
 }
 
@@ -111,9 +112,9 @@ export impl AvraLowering {
         let made = self.laying.seen(t)
         let unit = self.record_instanced(made.head()!, made.args()) with { field: ENDED }
         self.asked_for(e, unit)
-        let code = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, unit.spelled()))
+        let code = self.code_of(unit)
         let box? = self.boxed_record(e, l, values.concat([code])) else { return null }
-        self.ins.push(Ins.CallRtVoid("avra_box_ends", [box]))
+        self.row_run("avra_box_ends", [box])
         box
     }
 
@@ -195,9 +196,7 @@ export impl AvraLowering {
         let left? = self.slot(e, box, l.cells(), Layout.Truth) else { return }
         self.void_when(
             left,
-            (cx) -> cx.ins.push(
-                Ins.CallRtVoid("avra_trap", [cx.spelled_const(state_left(cx.text_of(d)))]),
-            ),
+            (cx) -> cx.row_run("avra_trap", [cx.spelled_const(state_left(cx.text_of(d)))]),
         )
     }
 
@@ -218,8 +217,8 @@ export impl AvraLowering {
     /// What `cell` holds let go here: one a `mut` name writes read once more first, so no earlier read of it took it.
     fn kept_gone(cell: Reg, celled: bool) {
         let l = self.held_layout(cell)
-        if celled { let _ = self.minted(l, (r) -> Ins.Load(r, cell)) }
-        self.ins.push(Ins.Store(cell, self.zero(l)))
+        if celled { let _ = self.cell_read(cell) }
+        self.cell_put(cell, self.zero(l))
     }
 
     /// Whether a value of `t`, made at `e` of the fields of one of `from`, is refused: what `from` ends by would end by a

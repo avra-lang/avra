@@ -1,10 +1,11 @@
 //! WITHIN'S LOWERING: the one region fn, `bounded`, and what it reads of its limit and its failure.
-use @std.ir.{BoxKind, Ins, Layout, Level, Operation, Reg}
+use @std.ir.{BoxKind, Layout, Operation, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use layouts.{RESULT_HEAD, avra_layout}
 use fitted.filled.{AvraLowering as FilledLowering, to_seat}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use placing.{AvraReceived}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLanding, AvraLowering, WITHIN_END, lowering, not_one, rows}
 use features.within.voices.{deadline_unread, unmeasured}
 use unwinds.{AvraLowering as Unwinds}
@@ -30,34 +31,41 @@ fn bounded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let kept? = avra_layout(carried, cx.laying) else { return cx.unlaid_at(e, carried) }
     let limit? = cx.lowered(limit_node) else { return null }
     let millis? = millis(cx, e, limit, cx.type_of(limit_node)) else { return null }
-    let answer = if kept is .Void { null } else { cx.minted(kept, (r) -> Ins.Alloca(r)) }
-    if answer != null { cx.ins.push(Ins.Store(answer!, cx.zero(kept))) }
-    let landed = cx.minted(Layout.Word, (r) -> Ins.Alloca(r))
-    cx.ins.push(Ins.Store(landed, cx.word(0)))
+    let answer = if kept is .Void { null } else { cx.cell_unfilled(kept) }
+    let landed = cx.cell_made(Layout.Word)
+    cx.cell_put(landed, cx.word(0))
     let from = cx.ins.get().length
-    cx.loop_start()
-    cx.ins.push(Ins.LoopCond(cx.truth(true)))
-    cx.ins.push(Ins.ScopeEnter(Level.Application))
-    let scope = cx.minted(Layout.Word, (r) -> Ins.CallRt(r, WITHIN, [millis]))
-    let landing = AvraLanding { scope: scope, landed: landed, depth: cx.loops.get() }
-    let inside = cx with { cleaning: null }
-    let body = cx.nodes(args[1])
-    let v = inside.framed(
-        false,
-        () -> inside.run_through(
-            body,
-            if failing.is_empty() { to_seat(carried) } else { failing.map(it.args()[0]) },
-        ),
-        landing: landing,
+    cx.endless(
+        () -> {
+            let _ = cx.scoped(
+                () -> {
+                    let scope = cx.row_read(WITHIN, [millis], Layout.Word)
+                    let landing = AvraLanding {
+                        scope: scope,
+                        landed: landed,
+                        depth: cx.loops_open(),
+                    }
+                    let inside = cx with { cleaning: null }
+                    let body = cx.nodes(args[1])
+                    let v = inside.framed(
+                        false,
+                        () -> inside.run_through(
+                            body,
+                            if failing.is_empty() { to_seat(carried) } else { failing.map(it.args()[0]) },
+                        ),
+                        landing: landing,
+                    )
+                    if v != null && answer != null { cx.cell_put(answer!, v!) }
+                    cx.turn_left(0, false)
+                    null
+                },
+            )
+        },
     )
-    if v != null && answer != null { cx.ins.push(Ins.Store(answer!, v!)) }
-    cx.ins.push(Ins.LoopJump(0, false))
-    cx.ins.push(Ins.ScopeExit(null))
-    cx.loop_end()
     if cx.cleaning == null { let _ = cx.tested_after(e, cx.tests_since(from), "runs a `within`", null) }
-    let ran = cx.minted(Layout.Word, (r) -> Ins.Load(r, landed))
+    let ran = cx.cell_read(landed)
     let none = cx.word(0)
-    let late = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, ran, none))
+    let late = cx.operated(Operation.Ne, ran, none)
     let failed? = whole.args().get(1) else { return cx.unlaid_at(e, whole) }
     if avra_layout(failed, cx.laying) == null { return cx.refuse(e, deadline_unread()) }
     let made = cx.chosen(
@@ -67,10 +75,8 @@ fn bounded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             let made? = timed_out(out, e, whole, limit) else { return out.zero(l) }
             out.fit(AvraValue { at: e, reg: made, own: whole }, into)?.reg ?? out.zero(l)
         },
-        (done) -> done.fit(
-            AvraValue { at: e, reg: done.answered_by(kept, answer), own: carried },
-            into,
-        )?.reg ?? done.zero(l),
+        (done) -> done.fit(AvraValue { at: e, reg: done.answered_by(answer), own: carried }, into)?.reg ?? done
+            .zero(l),
     )
     if failing.is_empty() { return made }
     cx.seat_fill!.filled.set(true)

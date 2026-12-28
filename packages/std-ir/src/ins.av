@@ -173,7 +173,7 @@ export enum Ins {
     /// address and the memory pass owes it nothing. The one constant
     /// that aims at a pointer register, and it is a name, never a
     /// number.
-    StaticAddr(@dst dst: Reg, sym: string)
+    StaticAddr(@dst dst: Reg, @symbol sym: string)
     /// A `once fn`'s own persistent slot, READ: the pointer it
     /// holds, null until the first successful `OnceCommit` for this
     /// symbol, thereafter the immortal answer, forever. One load
@@ -182,13 +182,13 @@ export enum Ins {
     /// `StaticAddr` reads by, memory.av's `immortal_dst`): the only
     /// value this ever answers non-null is one `OnceCommit` already
     /// made immortal.
-    OnceRead(@dst dst: Reg, sym: string)
+    OnceRead(@dst dst: Reg, @symbol sym: string)
     /// The slot's first write, settled exactly as the runtime's keyed
     /// table always has been — a later commit for the same symbol is
     /// a no-op, and every `OnceRead` after this one answers whichever
     /// value won. `value` is BORROWED, as a runtime row's seats are:
     /// the commit takes its own reference.
-    OnceCommit(sym: string, value: Reg)
+    OnceCommit(@symbol sym: string, value: Reg)
     /// A runtime FLAG, READ in place: one load of a cell the runtime
     /// writes, with no call, answering as the flag's own layout says
     /// (`flag_layout`): a byte's bit as a truth, a word as a word. The
@@ -277,87 +277,6 @@ export enum Ins {
 /// written above another, of an instruction or of what one holds, moves no digest. `fingerprint`'s strong twin, for
 /// identities that outlive the process.
 export fn digest_ins(d: Digest, i: Ins) -> Digest { digest_bytes(d, i.saved()) }
-
-/// `i` WITH EVERY REGISTER PASSED THROUGH `m` — every `Reg`-typed
-/// payload, destination and operands alike, one arm per variant
-/// (compiler.refusal_assembled's registry: a new instruction owes this arm or the rewrite
-/// is silently incomplete). The ONE fn two callers share for an
-/// ALPHA-RENAMED comparison: fold `[remapped(i, m).fingerprint() for
-/// i in ins]` over a register-renumbering `m` and two bodies that
-/// differ only in which numbers their registers happened to mint
-/// compare equal.
-export fn remapped(i: Ins, m: fn(Reg) -> Reg) -> Ins {
-    match i {
-        .ConstInt(dst, v) -> Ins.ConstInt(m(dst), v),
-        .ConstFloat(dst, bits) -> Ins.ConstFloat(m(dst), bits),
-        .ConstStr(dst, s) -> Ins.ConstStr(m(dst), s),
-        .ConstBool(dst, v) -> Ins.ConstBool(m(dst), v),
-        .Bin(dst, op, a, b) -> Ins.Bin(m(dst), op, m(a), m(b)),
-        .Un(dst, op, src) -> Ins.Un(m(dst), op, m(src)),
-        .CallRtVoid(callee, args) -> Ins.CallRtVoid(callee, [m(x) for x in args]),
-        .CallRt(dst, callee, args) -> Ins.CallRt(m(dst), callee, [m(x) for x in args]),
-        .FrameBox(dst, room) -> Ins.FrameBox(m(dst), room),
-        .FrameView(dst, list, lo, hi, cells) -> Ins.FrameView(m(dst), m(list), m(lo), m(hi), cells),
-        .Viewed(dst, box, need) -> Ins.Viewed(m(dst), m(box), need),
-        .Pack(dst, elems) -> Ins.Pack(m(dst), [m(x) for x in elems]),
-        .Extract(dst, src, at) -> Ins.Extract(m(dst), m(src), at),
-        .FnAddr(dst, sym) -> Ins.FnAddr(m(dst), sym),
-        .StaticAddr(dst, sym) -> Ins.StaticAddr(m(dst), sym),
-        .OnceRead(dst, sym) -> Ins.OnceRead(m(dst), sym),
-        .OnceCommit(sym, value) -> Ins.OnceCommit(sym, m(value)),
-        .FlagRead(dst, flag) -> Ins.FlagRead(m(dst), flag),
-        .ScopeEnter(tier) -> Ins.ScopeEnter(tier),
-        .Cleanup(id) -> Ins.Cleanup(id),
-        .ScopeExit(gives) -> Ins.ScopeExit(remapped_opt(gives, m)),
-        .IfStart(cond) -> Ins.IfStart(m(cond)),
-        .SwitchStart(selector, cases) -> Ins.SwitchStart(m(selector), cases),
-        .ArmEnd(gives) -> Ins.ArmEnd(m(gives)),
-        .RegionEnd(dst, gives) -> Ins.RegionEnd(m(dst), m(gives)),
-        .Call(dst, callee, args) -> Ins.Call(m(dst), callee, [m(x) for x in args]),
-        .CallPtr(dst, f, args) -> Ins.CallPtr(m(dst), m(f), [m(x) for x in args]),
-        .RetVal(r) -> Ins.RetVal(m(r)),
-        .FnExit(gives) -> Ins.FnExit(m(gives)),
-        .Alloca(dst) -> Ins.Alloca(m(dst)),
-        .Load(dst, slot) -> Ins.Load(m(dst), m(slot)),
-        .Store(slot, src) -> Ins.Store(m(slot), m(src)),
-        .LoopStart -> Ins.LoopStart,
-        .LoopCond(c) -> Ins.LoopCond(m(c)),
-        .LoopEnd -> Ins.LoopEnd,
-        .LoopJump(outward, again) -> Ins.LoopJump(outward, again),
-        .Retain(r) -> Ins.Retain(m(r)),
-        .Release(rs) -> Ins.Release([m(r) for r in rs]),
-        .Owed(rs, cells) -> Ins.Owed([m(r) for r in rs], [m(c) for c in cells]),
-        .Ret(code) -> Ins.Ret(code),
-    }
-}
-
-/// `i` WITH EVERY SYMBOL IT NAMES PASSED THROUGH `s` — a callee, a fn
-/// address, a once slot, a static; registers and runtime rows stand.
-/// `remapped`'s sibling, one arm per variant for the same reason: a
-/// rewrite that misses a variant compares two bodies wrongly.
-export fn resymbolled(i: Ins, s: fn(string) -> string) -> Ins {
-    match i {
-        .FnAddr(dst, sym) -> Ins.FnAddr(dst, s(sym)),
-        .StaticAddr(dst, sym) -> Ins.StaticAddr(dst, s(sym)),
-        .OnceRead(dst, sym) -> Ins.OnceRead(dst, s(sym)),
-        .OnceCommit(sym, value) -> Ins.OnceCommit(s(sym), value),
-        .Call(dst, callee, args) -> Ins.Call(dst, s(callee), args),
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> i,
-    }
-}
-
-/// The symbols `i` names — `resymbolled`'s read.
-export fn symbols_of(i: Ins) -> List<string> {
-    match i {
-        .FnAddr(_, sym) or .StaticAddr(_, sym) or .OnceRead(_, sym) or .OnceCommit(sym, _) or .Call(_, sym, _) -> [sym],
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> [],
-    }
-}
-
-fn remapped_opt(r: Reg?, m: fn(Reg) -> Reg) -> Reg? {
-    if r == null { return null }
-    m(r!)
-}
 
 /// `ins`, WITH EVERY `Un(dst, Not, c)` THAT FEEDS THE `IfStart`
 /// RIGHT AFTER IT — AND NOWHERE ELSE — REWRITTEN TO TEST `c`
@@ -492,9 +411,9 @@ fn arm1_end(ins: List<Ins>, if_at: int) -> int {
 export fn stands_through(ins: List<Ins>, from: int) -> bool {
     mut depth = 0
     for step in ins.drop(from) {
-        if opens_region(step) || step is .LoopStart || step is .ScopeEnter { depth = depth + 1 }
+        if nesting(step) is .Opens { depth = depth + 1 }
         if step is .ArmEnd && depth == 0 { return false }
-        if closes_region(step) || step is .LoopEnd || step is .ScopeExit {
+        if nesting(step) is .Closes {
             if depth == 0 { return false }
             depth = depth - 1
         }
@@ -691,6 +610,29 @@ export fn static_syms(statics: List<Static>) -> List<string> {
     )
 }
 
+/// What an instruction does to the nesting of the body it stands in: it opens a bracket, turns one from a part of it to the
+/// next, closes one, or leaves for a place further out. `Within` does none of it, and neither does a body's own end.
+export enum Nesting { Opens, Turns, Closes, Leaves, Within }
+
+/// What `i` does to the nesting.
+export fn nesting(i: Ins) -> Nesting {
+    match i {
+        .ScopeEnter(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .LoopStart -> Nesting.Opens,
+        .ArmEnd(_) or .LoopCond(_) -> Nesting.Turns,
+        .ScopeExit(_) or .RegionEnd(_, _) or .LoopEnd -> Nesting.Closes,
+        .FnExit(_) or .LoopJump(_, _) -> Nesting.Leaves,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> Nesting.Within,
+    }
+}
+
+/// Whether `i` runs a body of the program's, by its name or by an address.
+export fn runs_body(i: Ins) -> bool {
+    match i {
+        .Call(_, _, _) or .CallPtr(_, _, _) -> true,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> false,
+    }
+}
+
 /// Which instructions BRACKET a region — kept beside the enum, like
 /// every fact about it, so no consumer re-derives the list.
 export fn opens_region(i: Ins) -> bool {
@@ -709,99 +651,11 @@ export fn same_reg(a: Reg, b: Reg) -> bool {
     a.index == b.index
 }
 
-/// `a` and `b` STRUCTURALLY EQUAL — the actual proof behind a
-/// fingerprint match. Every fingerprint bottoms out in an un-keyed
-/// rolling hash (core/fp.av), so two fingerprints agreeing is a claim two
-/// DIFFERENT instruction lists can make; this walks the values
-/// themselves. Like `fingerprint()` and `remapped()`, it answers by
-/// variant with no catch-all on `a` — a new `Ins` variant owes this
-/// arm too, or the proof silently favours "equal" for the case
-/// nobody wrote. The inner match against `b` is a PROJECTION (one
-/// variant answers, `rest` is honestly false for every other one,
-/// present or future) rather than a second registry: a different
-/// variant is never equal, so its answer needs no update when `Ins`
-/// grows.
-// LICENSED compiler.trait_family: an instruction may carry a float, and `==` refuses a float inside a value
-export fn same_ins(a: Ins, b: Ins) -> bool {
-    match a {
-        .ConstInt(d1, v1) -> match b { .ConstInt(d2, v2) -> same_reg(d1, d2) && v1 == v2, rest -> false },
-        .ConstFloat(d1, v1) -> match b { .ConstFloat(d2, v2) -> same_reg(d1, d2) && v1 == v2, rest -> false },
-        .ConstStr(d1, s1) -> match b { .ConstStr(d2, s2) -> same_reg(d1, d2) && s1 == s2, rest -> false },
-        .ConstBool(d1, v1) -> match b { .ConstBool(d2, v2) -> same_reg(d1, d2) && v1 == v2, rest -> false },
-        .Bin(d1, op1, l1, r1) -> match b {
-            .Bin(d2, op2, l2, r2) -> same_reg(d1, d2) && op1 == op2 && same_reg(l1, l2) && same_reg(r1, r2),
-            rest -> false,
-        },
-        .Un(d1, op1, s1) -> match b {
-            .Un(d2, op2, s2) -> same_reg(d1, d2) && op1 == op2 && same_reg(s1, s2),
-            rest -> false,
-        },
-        .CallRtVoid(c1, args1) -> match b { .CallRtVoid(c2, args2) -> c1 == c2 && args1 == args2, rest -> false },
-        .CallRt(d1, c1, args1) -> match b {
-            .CallRt(d2, c2, args2) -> same_reg(d1, d2) && c1 == c2 && args1 == args2,
-            rest -> false,
-        },
-        .FrameBox(d1, r1) -> match b { .FrameBox(d2, r2) -> same_reg(d1, d2) && r1 == r2, rest -> false },
-        .FrameView(d1, l1, f1, t1, c1) -> match b {
-            .FrameView(d2, l2, f2, t2, c2) -> same_reg(d1, d2) && same_reg(l1, l2) && same_reg(f1, f2) && same_reg(t1, t2) && c1 == c2,
-            rest -> false,
-        },
-        .Viewed(d1, b1, u1) -> match b {
-            .Viewed(d2, b2, u2) -> same_reg(d1, d2) && same_reg(b1, b2) && u1 == u2,
-            rest -> false,
-        },
-        .Pack(d1, e1) -> match b { .Pack(d2, e2) -> same_reg(d1, d2) && e1 == e2, rest -> false },
-        .Extract(d1, s1, at1) -> match b {
-            .Extract(d2, s2, at2) -> same_reg(d1, d2) && same_reg(s1, s2) && at1 == at2,
-            rest -> false,
-        },
-        .FnAddr(d1, s1) -> match b { .FnAddr(d2, s2) -> same_reg(d1, d2) && s1 == s2, rest -> false },
-        .StaticAddr(d1, s1) -> match b { .StaticAddr(d2, s2) -> same_reg(d1, d2) && s1 == s2, rest -> false },
-        .OnceRead(d1, s1) -> match b { .OnceRead(d2, s2) -> same_reg(d1, d2) && s1 == s2, rest -> false },
-        .OnceCommit(s1, v1) -> match b { .OnceCommit(s2, v2) -> s1 == s2 && same_reg(v1, v2), rest -> false },
-        .FlagRead(d1, f1) -> match b { .FlagRead(d2, f2) -> same_reg(d1, d2) && f1 == f2, rest -> false },
-        .ScopeEnter(t1) -> match b { .ScopeEnter(t2) -> t1 == t2, rest -> false },
-        .Cleanup(i1) -> match b { .Cleanup(i2) -> i1 == i2, rest -> false },
-        .ScopeExit(g1) -> match b { .ScopeExit(g2) -> g1 == g2, rest -> false },
-        .IfStart(c1) -> match b { .IfStart(c2) -> same_reg(c1, c2), rest -> false },
-        .SwitchStart(s1, cs1) -> match b { .SwitchStart(s2, cs2) -> same_reg(s1, s2) && cs1 == cs2, rest -> false },
-        .ArmEnd(g1) -> match b { .ArmEnd(g2) -> same_reg(g1, g2), rest -> false },
-        .RegionEnd(d1, g1) -> match b { .RegionEnd(d2, g2) -> same_reg(d1, d2) && same_reg(g1, g2), rest -> false },
-        .Call(d1, c1, args1) -> match b {
-            .Call(d2, c2, args2) -> same_reg(d1, d2) && c1 == c2 && args1 == args2,
-            rest -> false,
-        },
-        .CallPtr(d1, f1, args1) -> match b {
-            .CallPtr(d2, f2, args2) -> same_reg(d1, d2) && same_reg(f1, f2) && args1 == args2,
-            rest -> false,
-        },
-        .RetVal(r1) -> match b { .RetVal(r2) -> same_reg(r1, r2), rest -> false },
-        .FnExit(g1) -> match b { .FnExit(g2) -> same_reg(g1, g2), rest -> false },
-        .Alloca(d1) -> match b { .Alloca(d2) -> same_reg(d1, d2), rest -> false },
-        .Load(d1, s1) -> match b { .Load(d2, s2) -> same_reg(d1, d2) && same_reg(s1, s2), rest -> false },
-        .Store(s1, v1) -> match b { .Store(s2, v2) -> same_reg(s1, s2) && same_reg(v1, v2), rest -> false },
-        .LoopStart -> match b { .LoopStart -> true, rest -> false },
-        .LoopCond(c1) -> match b { .LoopCond(c2) -> same_reg(c1, c2), rest -> false },
-        .LoopEnd -> match b { .LoopEnd -> true, rest -> false },
-        .LoopJump(o1, a1) -> match b { .LoopJump(o2, a2) -> o1 == o2 && a1 == a2, rest -> false },
-        .Retain(r1) -> match b { .Retain(r2) -> same_reg(r1, r2), rest -> false },
-        .Release(rs1) -> match b {
-            .Release(rs2) -> rs1.length == rs2.length && (0..rs1.length).all((k: int) -> same_reg(rs1[k], rs2[k])),
-            rest -> false,
-        },
-        .Owed(rs1, cells1) -> match b { .Owed(rs2, cells2) -> rs1 == rs2 && cells1 == cells2, rest -> false },
-        .Ret(c1) -> match b { .Ret(c2) -> c1 == c2, rest -> false },
-    }
-}
+/// `a` and `b` equal in every part: the proof behind two fingerprints that agree, which two different instructions may.
+export fn same_ins(a: Ins, b: Ins) -> bool { a == b }
 
-/// Two alpha-renamed instruction lists, STRUCTURALLY. Their fingerprints
-/// compare by `==` as a cheap pre-filter; a hash match proves
-/// nothing on its own, so `same_ir` (compiler/rule_proof.av) never
-/// calls a rewrite proved without this walk agreeing too.
-// LICENSED compiler.trait_family: element by element through `same_ins`, whose float `==` refuses
-export fn same_ins_list(a: List<Ins>, b: List<Ins>) -> bool {
-    a.length == b.length && [i for i in 0..a.length].all(same_ins(a[it], b[it]))
-}
+/// Two alpha-renamed instruction lists, equal in every part.
+export fn same_ins_list(a: List<Ins>, b: List<Ins>) -> bool { a == b }
 
 /// A slot in a runtime signature — the CallRt contract's currency,
 /// and an extern seat's machine WIDTH.
@@ -1361,6 +1215,16 @@ export fn call_symbol(i: Ins) -> string? { call_symbol_role(i) }
 /// the emitter's closure law.
 export fn body_symbol(i: Ins) -> string? { body_symbol_role(i) }
 
+/// The symbols of the program's own that `i` names: a callee, a fn's address, a once slot, a static. A runtime row is none.
+export fn symbols_of(i: Ins) -> List<string> { symbols_of_role(i) }
+
+/// `i` with each of `symbols_of` passed through `s`.
+export fn resymbolled(i: Ins, s: fn(string) -> string) -> Ins { resymbolled_role(i, s) }
+
+/// `i` with every register passed through `m`, the one it defines and each it reads: two bodies that differ only in
+/// how their registers are numbered are one under the `m` that numbers both alike (`alpha_renamed`).
+export fn remapped(i: Ins, m: fn(Reg) -> Reg) -> Ins { remapped_role(i, m) }
+
 /// THE HOSTED FN a step calls — the runtime's rows and the program's
 /// own externs share one call shape, so they share one projection.
 /// Every name here must be a declared row.
@@ -1471,7 +1335,7 @@ export fn may_unwind(i: Ins) -> bool {
     match i {
         .Call(_, _, _) or .CallPtr(_, _, _) or .CallRt(_, _, _) or .CallRtVoid(_, _) or .OnceCommit(_, _) -> true,
         .Bin(_, op, _, _) -> op == Operation.Div || op == Operation.Mod || op == Operation.Shl || op == Operation.Shr,
-        rest -> false,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Un(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> false,
     }
 }
 

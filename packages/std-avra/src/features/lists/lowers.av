@@ -1,15 +1,15 @@
 //! WHAT A LIST LOWERS TO: a literal and a comprehension, and its verbs.
-use @std.ir.{Ins, Layout, Level, Operation, Reg, Slot, Static, StaticBox}
+use @std.ir.{BoxKind, Layout, Operation, Reg, Slot, Static, StaticBox}
 use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use avra.{AvraComp}
-use features.lists.voices.{unpopped}
 use members_known.{AvraLayers as KnownLayers}
 use layouts.{avra_element, avra_element_type}
 use field_cells.{AvraCells}
 use filling.{AvraLowering as FillingLowering}
 use fitted.mod.{AvraLowering as FittedLowering}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{
     AvraComprehending,
     AvraLowering,
@@ -47,7 +47,7 @@ fn listed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if !parts.is_empty() {
         let c = AvraComprehending { parts: parts, element: cx.nodes(args[0])[0] }
         let into = cx with { wanted: avra_element_type(t, cx.laying) }
-        return if parts.length == 1 && cx.turns_known(parts[0]) { into.turns_listed(e, t, c) } else { into.kept_listed(e, t, l, c) }
+        return if parts.length == 1 && cx.turns_known(parts[0]) { into.turns_listed(e, t, c) } else { into.kept_listed(e, t, c) }
     }
     let filling? = cx.listing_begun(e, t, cx.word(cx.nodes(args[0]).length)) else { return null }
     let into = cx with { listing: filling, wanted: filling.of }
@@ -152,10 +152,7 @@ fn list_length(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 fn list_slice(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let elem? = cx.element_of(c) else { return null }
     if cx.in_frame.contains(c.e) {
-        return cx.minted(
-            c.l,
-            (r) -> Ins.FrameView(r, c.args.at(0), c.args.at(1), c.args.at(2), elem.cells()),
-        )
+        return cx.list_viewed(c.args.at(0), c.args.at(1), c.args.at(2), elem.cells())
     }
     cx.sliced(c.args.at(0), c.args.at(1), c.args.at(2), elem, c.l)
 }
@@ -184,14 +181,14 @@ fn list_index_of(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.index_in(c) }
 fn list_contains(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let at? = cx.index_in(c) else { return null }
     let zero = cx.word(0)
-    cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, at, zero))
+    cx.operated(Operation.Ge, at, zero)
 }
 
 export impl AvraLowering {
     /// The empty list laid out `l` of elements laid out `elem`: the binary's own, one for lists of words and one for lists
     /// of boxes, which the first write through any holder of it opens.
     fn empty_list(l: Layout, elem: Layout) -> Reg {
-        if packs(elem) { return self.minted(l, (r) -> Ins.CallRt(r, "avra_array_empty_words", [])) }
+        if packs(elem) { return self.row_read("avra_array_empty_words", [], l) }
         self.laid_static(
             Static { name: AvraData.NoBoxes.named(""), boxes: [StaticBox.Slots([])] },
             l,
@@ -215,20 +212,20 @@ export impl AvraLowering {
 
     /// The first index from `from` up to `to` at which `found` holds, else -1 — the count ends at the first.
     fn first_index(from: Reg, to: Reg, found: fn(AvraLowering, Reg) -> Reg) -> Reg {
-        let first = self.minted(Layout.Word, (r) -> Ins.Alloca(r))
-        self.ins.push(Ins.Store(first, self.word(-1)))
+        let first = self.cell_made(Layout.Word)
+        self.cell_put(first, self.word(-1))
         self.looped(
             from,
             to,
             (cx, here) -> cx.void_when(
                 found(cx, here),
                 (inner) -> {
-                    inner.ins.push(Ins.Store(first, here))
-                    inner.ins.push(Ins.LoopJump(0, false))
+                    inner.cell_put(first, here)
+                    inner.turn_left(0, false)
                 },
             ),
         )
-        self.minted(Layout.Word, (r) -> Ins.Load(r, first))
+        self.cell_read(first)
     }
 
     /// The one element of the list literal `source` is; none where it is another value, holds more or fewer, or spreads one.
@@ -250,11 +247,13 @@ export impl AvraLowering {
         let given? = (self with { wanted: t }).valued_node(item, t) else { return null }
         let v? = self.laid_fit(given, t, l) else { return null }
         let into = self.roomed((x, listed, elem) -> x.list_made(listed, elem, x.word(1)))
-        into.ins.push(Ins.ScopeEnter(Level.Application))
-        into.bound.put(name, v)
-        (into with { repeated: into.repeated + 1 }).comprehended()
-        into.ins.push(Ins.ScopeExit(null))
-        null
+        into.scoped(
+            () -> {
+                into.bound.put(name, v)
+                (into with { repeated: into.repeated + 1 }).comprehended()
+                null
+            },
+        )
     }
 
     /// The comprehension's parts still to lower, each inside the one before; its element pushed inside the last.
@@ -271,24 +270,47 @@ export impl AvraLowering {
     /// several fields each taken from the end, the last first, then packed in order.
     fn popped(e: int, xs: Reg, l: Layout) -> Reg? {
         match l {
-            .Word or .Truth or .Real -> self.row_called("avra_array_pop", [xs], l),
+            .Word or .Truth or .Real or .Bare -> self.row_called("avra_array_pop", [xs], l),
             .Boxed(_) -> self.row_called("avra_array_pop_owned", [xs], l),
             .Fields(_) -> self.popped_parts(e, xs, l),
             .Maybe(inner) -> {
                 if !l.one_cell() { return self.popped_parts(e, xs, l) }
-                let there = self.minted(
-                    Layout.Truth,
-                    (r) -> Ins.CallRt(r, "avra_array_last_present", [xs]),
-                )
+                let there = self.row_read("avra_array_last_present", [xs], Layout.Truth)
                 let held? = self.popped(e, xs, inner) else { return null }
-                self.minted(l, (r) -> Ins.Pack(r, [there, held]))
+                self.packed(l, [there, held])
             },
+            .Tagged(counted) -> self.popped_variant(e, xs, l, counted),
             .Void -> {
                 let _ = self.popped(e, xs, Layout.Word)
                 self.nothing()
             },
-            .Bare or .Tagged(_) -> self.refuse(e, unpopped()),
         }
+    }
+
+    /// The last value of an enum laid out `l` the list `xs` holds, taken off it: its tag is read before its payload is taken,
+    /// since the tag says, by `counted`, whether that is a box.
+    fn popped_variant(e: int, xs: Reg, l: Layout, counted: int) -> Reg? {
+        let _ = self.row_read("avra_array_last_present", [xs], Layout.Truth)
+        let tag? = self.slot_at(
+            e,
+            xs,
+            self.cell_past(AvraCells { base: self.length_of(xs), at: -2 }),
+            Layout.Word,
+        ) else { return null }
+        let v? = self.chosen_or_fail(
+            l,
+            self.carries_box(tag, counted),
+            (c) -> c.payload_popped(e, xs, l, tag, Layout.Boxed(BoxKind.Union)),
+            (c) -> c.payload_popped(e, xs, l, tag, Layout.Word),
+        ) else { return null }
+        let _ = self.popped(e, xs, Layout.Word)
+        v
+    }
+
+    /// The value of an enum laid out `l` tagged `tag`, its payload taken off the end of `xs` as `word` says it is.
+    fn payload_popped(e: int, xs: Reg, l: Layout, tag: Reg, word: Layout) -> Reg? {
+        let held? = self.popped(e, xs, word) else { return null }
+        self.packed(l, [tag, held])
     }
 
     /// The last value laid out `l`, of several cells, the list `xs` holds, each part taken off it from the end.
@@ -296,10 +318,7 @@ export impl AvraLowering {
         let parts = l.parts()
         let last_first = [self.popped(e, xs, parts[parts.length - 1 - j]) for j in 0..parts.length]
         if last_first.any(it == null) { return null }
-        self.minted(
-            l,
-            (r) -> Ins.Pack(r, [last_first[parts.length - 1 - j]! for j in 0..parts.length]),
-        )
+        self.packed(l, [last_first[parts.length - 1 - j]! for j in 0..parts.length])
     }
 
     /// The index of the first element of the list `c` asks equal to the value it hands, else -1 — elements compared by
@@ -335,27 +354,20 @@ export impl AvraLowering {
         room.made.get().first()?.list
     }
 
-    /// The list of the comprehension `c`, of the type `t` laid out `l`: held in a cell, where the first element kept makes
+    /// The list of the comprehension `c`, of the type `t`: held in a cell, where the first element kept makes
     /// it, and the empty one where none was; the room its elements never took given back.
-    fn kept_listed(e: int, t: SyntaxType, l: Layout, c: AvraComprehending) -> Reg? {
-        self.ins.push(Ins.ScopeEnter(Level.Application))
-        let made = self.listing_made(
-            e,
-            t,
-            (cx, listed, _q) -> cx.minted(listed, (r) -> Ins.Alloca(r)),
+    fn kept_listed(e: int, t: SyntaxType, c: AvraComprehending) -> Reg? {
+        self.scoped(
+            () -> {
+                let made? = self.listing_made(e, t, (cx, listed, _q) -> cx.cell_made(listed)) else { return null }
+                let into = made with { waits: true }
+                (self with { listing: into, comprehending: c }).comprehended()
+                self.made_once(into, (cx, listed) -> cx.empty_list(listed, into.element))
+                let full = self.cell_read(into.list)
+                self.row_run("avra_array_fit", [full])
+                self.cell_read(into.list)
+            },
         )
-        if made == null {
-            self.ins.push(Ins.ScopeExit(null))
-            return null
-        }
-        let into = made! with { waits: true }
-        (self with { listing: into, comprehending: c }).comprehended()
-        self.made_once(into, (cx, listed) -> cx.empty_list(listed, into.element))
-        let full = self.minted(l, (r) -> Ins.Load(r, into.list))
-        self.ins.push(Ins.CallRtVoid("avra_array_fit", [full]))
-        let kept = self.minted(l, (r) -> Ins.Load(r, into.list))
-        self.ins.push(Ins.ScopeExit(kept))
-        kept
     }
 
     /// The context the turns from `from` up to `to` of a comprehension's walk are lowered in: its list made with room for
@@ -364,17 +376,17 @@ export impl AvraLowering {
         if self.comprehending?.room != null { return self.roomed((x, l, elem) -> x.turns_roomed(from, to, l, elem)) }
         let into? = self.listing else { return self }
         if !into.waits { return self }
-        let turns = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, to, from))
+        let turns = self.operated(Operation.Sub, to, from)
         self with { listing: into with { turns: turns } }
     }
 
     /// A list with room for each turn from `from` up to `to`; the empty one where there is none.
     fn turns_roomed(from: Reg, to: Reg, l: Layout, elem: Layout) -> Reg {
-        let turns = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, to, from))
+        let turns = self.operated(Operation.Sub, to, from)
         let zero = self.word(0)
         self.chosen(
             l,
-            self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, turns, zero)),
+            self.operated(Operation.Gt, turns, zero),
             (cx) -> cx.list_made(l, elem, turns),
             (cx) -> cx.empty_list(l, elem),
         )

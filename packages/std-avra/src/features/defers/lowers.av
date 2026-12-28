@@ -4,11 +4,12 @@
 //! `errdefer` runs there as well; an exit that runs the body itself retires the cleanup first (`ran`), so each runs once.
 //! Table-driven unwinding (Itanium C++ ABI, Exception Handling §1; LLVM's `invoke`/`landingpad cleanup`): a path that
 //! does not trap pays no instruction, only unwind-table bytes.
-use @std.ir.{Ins, Reg}
+use @std.ir.{Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use exits.{AvraFailure}
 use features.defers.voices.{defer_unbounded}
 use layouts.{RESULT_HEAD}
+use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraEnding, AvraLowering, lowering, not_one}
 use type_reads.{AvraLowering as TypeReadsLowering}
 
@@ -65,7 +66,7 @@ export impl AvraLowering {
     fn its_own(v: Reg) -> Reg {
         if !self.held_layout(v).pointer() { return v }
         let cell = self.stood(v)
-        self.minted(self.held_layout(v), (r) -> Ins.CallRt(r, "avra_cell_unique", [cell]))
+        self.row_read("avra_cell_unique", [cell], self.held_layout(v))
     }
 
     /// This body where a deferred one runs — an `errdefer`'s where `failing` — each binding among `held` read as it
@@ -94,22 +95,6 @@ export impl AvraLowering {
             .Always -> { let _ = self.lowered(node) },
             .Unless(ok) -> self.void_unless(ok, (inner) -> { let _ = inner.lowered(node) }),
         }
-    }
-
-    /// A cleanup a trap's unwind runs from here to its scope's end, `run` its one entry — normal flow skips it; answers
-    /// the id an exit that runs the entry itself retires it by.
-    fn trap_cleanup(run: fn(AvraLowering)) -> int {
-        let id = self.ins.get().length
-        self.ins.push(Ins.Cleanup(id))
-        run(self)
-        self.ins.push(Ins.ScopeExit(null))
-        id
-    }
-
-    /// The cleanup `id` retired: an exit about to run its entry itself.
-    fn retired(id: int) {
-        self.ins.push(Ins.Cleanup(id))
-        self.ins.push(Ins.ScopeExit(null))
     }
 
     /// How an exit answering `v`, of the type `t`, at the node `e`, fails: where a deferred body waits on failure and `t`
