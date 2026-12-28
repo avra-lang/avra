@@ -197,28 +197,6 @@ impl EngineLaid {
     fn place_of(key: EngineHash) -> int? { place_by_slot(self.slots, self.keys, key) }
 }
 
-/// Numbers below 2^32, two to a word.
-type EngineHalves = { words: Cell<List<int>> = Cell.new([]), count: Cell<int> = Cell.new(0) }
-
-/// The bits a number takes.
-const HALF: int = 4294967295
-
-impl EngineHalves {
-    fn at(i: int) -> int { (self.words.get()[i >> 1] >> ((i & 1) << 5)) & HALF }
-
-    fn push(n: int) {
-        let i = self.count.get()
-        if i & 1 == 0 { self.words.push(n) } else { self.words.set_at(i >> 1, self.words.get()[i >> 1] | (n << 32)) }
-        self.count.set(i + 1)
-    }
-
-    /// The `i`th made `n`.
-    fn set_at(i: int, n: int) {
-        let shift = (i & 1) << 5
-        self.words.set_at(i >> 1, (self.words.get()[i >> 1] & (HALF << 32 - shift)) | (n << shift))
-    }
-}
-
 /// What places learned they read, in one run of STRETCHES: each a place, how many it read, and each of those in order. A
 /// place that reads otherwise has a new stretch at the end, and the one before it is dead.
 type EngineStretches = { run: EngineHalves = EngineHalves {}, dead: Cell<int> = Cell.new(0) }
@@ -304,54 +282,6 @@ fn none_apart(_was: EngineHash, _readers: List<int>) -> EnginePlaces { EnginePla
 
 /// What a process learned of one place: `stretch` is where what it read stands, none where the columns say it already.
 type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
-
-/// The questions new to the columns, each key's words: the `i`th is known by `slots`, where it stands as `i + 1` at the first
-/// free slot from its low word on. At most half the slots are taken.
-type EngineFresh = {
-    highs: Cell<List<int>> = Cell.new([]),
-    lows: Cell<List<int>> = Cell.new([]),
-    slots: Cell<EngineHalves> = Cell.new(free_slots(64)),
-}
-
-/// `count` slots, a power of two, every one free.
-fn free_slots(count: int) -> EngineHalves { EngineHalves { words: Cell.new([0 for _i in 0..count / 2]), count: Cell.new(count) } }
-
-impl EngineFresh {
-    fn count() -> int { self.highs.get().length }
-
-    fn key(i: int) -> EngineHash { hash_of_words(self.highs.get()[i], self.lows.get()[i]) }
-
-    /// Which is `key`; none where none is.
-    fn index_of(key: EngineHash) -> int? {
-        let i = self.slots.get().at(self.slot_of(key)) - 1
-        if i < 0 { null } else { i }
-    }
-
-    /// The slot that says which is `key`, or the free one that would.
-    fn slot_of(key: EngineHash) -> int {
-        let slots = self.slots.get()
-        let last = slots.count.get() - 1
-        mut at = key.low & last
-        while true {
-            let i = slots.at(at) - 1
-            if i < 0 || self.lows.get()[i] == key.low && self.highs.get()[i] == key.high { return at }
-            at = at + 1 & last
-        }
-        at
-    }
-
-    /// `key`, which none is yet, put last.
-    fn put(key: EngineHash) {
-        if (self.count() + 1) * 2 > self.slots.get().count.get() {
-            self.slots.set(free_slots(self.slots.get().count.get() * 2))
-            for i in 0..self.count() { self.slots.get().set_at(self.slot_of(self.key(i)), i + 1) }
-        }
-        let at = self.slot_of(key)
-        self.highs.push(key.high)
-        self.lows.push(key.low)
-        self.slots.get().set_at(at, self.count())
-    }
-}
 
 /// What a process learned of places, a column for each thing, in the order it learned them: which is a place's, counted from 1,
 /// `rows` says.
@@ -884,8 +814,10 @@ impl EngineGraph {
         self.answers_moved.push(EngineAnswerMoved { place: place, readers: first })
     }
 
-    /// What was walked and what moved forgotten: a forked process counts its own alone.
-    fn walk_forgotten() {
+    /// This process forked with it: the questions it learns of are known by a table of its own, and what was walked and what
+    /// moved is its own alone.
+    fn forked() {
+        self.fresh.forked()
         self.walked_places.set(0)
         self.walked_edges.set(0)
         self.walked_noted.set([])

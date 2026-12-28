@@ -1,0 +1,82 @@
+//! THE QUESTIONS A GRAPH'S COLUMNS DO NOT HOLD, numbered in the order they came, and found by key.
+//!
+//! A FORKED PROCESS PUTS WHERE IT WAS GIVEN NOTHING: a key's slot lies anywhere in the table, so a put into the one it was forked
+//! with copies a page of it. It leaves that one as it is, and what it puts is in a table of its own, asked first.
+use @std.engine.hash.{EngineHash, hash_of_words}
+
+/// Each key's words: the `i`th is known by a table, where it stands as `i + 1` at the first free slot from its low word on. At
+/// most half the slots of a table are taken.
+type EngineFresh = {
+    highs: Cell<List<int>> = Cell.new([]),
+    lows: Cell<List<int>> = Cell.new([]),
+    /// The table that knows those from the `from`th on.
+    slots: Cell<EngineHalves> = Cell.new(free_slots(LEAST_SLOTS)),
+    from: Cell<int> = Cell.new(0),
+    /// The tables that know those before, one for each fork between this process and the first: none is written.
+    under: Cell<List<EngineHalves>> = Cell.new([]),
+}
+
+/// The slots a table begins with.
+const LEAST_SLOTS: int = 64
+
+/// `count` slots, a power of two, every one free.
+fn free_slots(count: int) -> EngineHalves { EngineHalves { words: Cell.new([0 for _i in 0..count / 2]), count: Cell.new(count) } }
+
+impl EngineFresh {
+    fn count() -> int { self.highs.get().length }
+
+    fn key(i: int) -> EngineHash { hash_of_words(self.highs.get()[i], self.lows.get()[i]) }
+
+    /// Which is `key`; none where none is.
+    fn index_of(key: EngineHash) -> int? {
+        let own = self.known_by(self.slots.get(), key)
+        if own != null || self.from.get() == 0 { return own }
+        for slots in self.under.get() {
+            let i = self.known_by(slots, key)
+            if i != null { return i }
+        }
+        null
+    }
+
+    /// Which is `key`, by what `slots` knows alone.
+    fn known_by(slots: EngineHalves, key: EngineHash) -> int? {
+        let i = slots.at(self.slot_of(slots, key)) - 1
+        if i < 0 { null } else { i }
+    }
+
+    /// The slot of `slots` that says which is `key`, or the free one that would.
+    fn slot_of(slots: EngineHalves, key: EngineHash) -> int {
+        let last = slots.count.get() - 1
+        mut at = key.low & last
+        while true {
+            let i = slots.at(at) - 1
+            if i < 0 || self.lows.get()[i] == key.low && self.highs.get()[i] == key.high { return at }
+            at = at + 1 & last
+        }
+        at
+    }
+
+    /// `key`, which none is yet, put last.
+    fn put(key: EngineHash) {
+        if (self.count() - self.from.get() + 1) * 2 > self.slots.get().count.get() { self.widened() }
+        let slots = self.slots.get()
+        let at = self.slot_of(slots, key)
+        self.highs.push(key.high)
+        self.lows.push(key.low)
+        slots.set_at(at, self.count())
+    }
+
+    /// The table laid anew in twice the slots.
+    fn widened() {
+        let slots = free_slots(self.slots.get().count.get() * 2)
+        for i in self.from.get()..self.count() { slots.set_at(self.slot_of(slots, self.key(i)), i + 1) }
+        self.slots.set(slots)
+    }
+
+    /// This process forked with these: what it puts from here on is known by a table of its own.
+    fn forked() {
+        self.under.push(self.slots.get())
+        self.slots.set(free_slots(LEAST_SLOTS))
+        self.from.set(self.count())
+    }
+}

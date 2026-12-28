@@ -1,4 +1,4 @@
-/* THE LINKER IN THIS PROCESS: lld, loaded beside the LLVM the compiler loads, so a link that takes a few objects spends
+/* THE LINKER IN THIS PROCESS: lld, carried by the compiler or loaded beside the LLVM it loads, so a link that takes a few objects spends
    no time starting a program. `words` is a file of one word a line, run as lld's Mach-O or ELF driver; what it says goes
    to the file `said`. 0 linked, 1 refused, 2 no lld stands here. */
 #include <dlfcn.h>
@@ -16,8 +16,8 @@ typedef bool (*LldDriver)(LldWords, void*, void*, bool, bool);
 typedef struct { int flavor; LldDriver link; } LldDriverDef;
 typedef struct { const LldDriverDef* data; size_t length; } LldDrivers;
 typedef struct { int code; bool again; } LldResult;
-typedef LldResult (*LldMain)(LldWords, void*, void*, LldDrivers);
-typedef void* (*LldStream)(void);
+#define LLD_MAIN "_ZN3lld7lldMainEN4llvm8ArrayRefIPKcEERNS0_11raw_ostreamES6_NS1_INS_9DriverDefEEE"
+#define LLD_ERRS "_ZN4llvm4errsEv"
 
 #ifdef __APPLE__
 #define LLD_SUFFIX ".dylib"
@@ -25,19 +25,36 @@ typedef void* (*LldStream)(void);
 #define LLD_FLAVOR 4
 #define LLD_NAME "ld64.lld"
 #define LLD_FLAVOR_LIB "liblldMachO"
+#define LLD_NAMED(name) __asm__("_" name)
 #else
 #define LLD_SUFFIX ".so"
 #define LLD_DRIVER "_ZN3lld3elf4linkEN4llvm8ArrayRefIPKcEERNS1_11raw_ostreamES7_bb"
 #define LLD_FLAVOR 1
 #define LLD_NAME "ld.lld"
 #define LLD_FLAVOR_LIB "liblldELF"
+#define LLD_NAMED(name) __asm__(name)
 #endif
+
+static bool lld_spent;
+
+#ifdef AVRA_LLVM_INSIDE
+
+/* lld as this image carries it. */
+extern LldResult lld_main(LldWords, void*, void*, LldDrivers) LLD_NAMED(LLD_MAIN);
+extern bool lld_driver(LldWords, void*, void*, bool, bool) LLD_NAMED(LLD_DRIVER);
+extern void* lld_errs(void) LLD_NAMED(LLD_ERRS);
+
+static int lld_loaded(void) { return 1; }
+
+#else
+
+typedef LldResult (*LldMain)(LldWords, void*, void*, LldDrivers);
+typedef void* (*LldStream)(void);
 
 static LldMain lld_main;
 static LldDriver lld_driver;
 static LldStream lld_errs;
 static int lld_tried;
-static bool lld_spent;
 
 /* `name` loaded from the first of the directories lld stands in beside the LLVM the compiler was built for. */
 static void* lld_opened(const char* name) {
@@ -63,12 +80,14 @@ static int lld_loaded(void) {
     void* common = lld_opened("liblldCommon");
     void* flavor = lld_opened(LLD_FLAVOR_LIB);
     if (!common || !flavor) return 0;
-    lld_main = (LldMain)dlsym(common, "_ZN3lld7lldMainEN4llvm8ArrayRefIPKcEERNS0_11raw_ostreamES6_NS1_INS_9DriverDefEEE");
+    lld_main = (LldMain)dlsym(common, LLD_MAIN);
     lld_driver = (LldDriver)dlsym(flavor, LLD_DRIVER);
-    lld_errs = (LldStream)dlsym(shared, "_ZN4llvm4errsEv");
+    lld_errs = (LldStream)dlsym(shared, LLD_ERRS);
     if (!lld_driver || !lld_errs) lld_main = NULL;
     return lld_main != NULL;
 }
+
+#endif
 
 int64_t avra_link_lld(const char* words, const char* said) {
     if (lld_spent || !lld_loaded()) return 2;

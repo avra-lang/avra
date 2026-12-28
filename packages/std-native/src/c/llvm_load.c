@@ -7,6 +7,9 @@
 #include <llvm-c/Core.h>
 #include <llvm/Config/llvm-config.h>
 
+// A compiler that carries LLVM calls it by LLVM's own names: nothing here stands between.
+#ifndef AVRA_LLVM_INSIDE
+
 #ifndef AVRA_LLVM_PREFIX
 #define AVRA_LLVM_PREFIX ""
 #endif
@@ -157,3 +160,4 @@ __attribute__((used, visibility("hidden"))) void avra_llvm_load(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, filled);
 }
+#endif

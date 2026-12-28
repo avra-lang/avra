@@ -1,0 +1,51 @@
+//! HOW VALUES LIE IN MEMORY, stated once in runtime/avra_box.h: the code a compiler writes reads each cell where that header
+//! put it when the compiler was built, and a program's runtime where its own copy does.
+use rounded_emit.{c_octets}
+
+/// The header, as this compiler was built with it.
+export once fn layouts() -> Bytes { c_octets(avra_llvm_layouts()) }
+
+/// The names of what `known` states of how values lie that `stated`, another copy of the header, says otherwise or not at
+/// all. What `stated` alone says is no fault: a runtime reads what older code lays.
+export fn layouts_unmet(known: Bytes, stated: Bytes) -> List<string> {
+    if known == stated { return [] }
+    let there = layout_facts(stated.text_lossy())
+    [name for name, said in layout_facts(known.text_lossy()) if there.get(name) != said]
+}
+
+/// Each fact the header `text` states, by its name: a word's value, a struct's parts, the type of a fn it is handed. Its
+/// comments state none, nor do its own fns, which read what the others lay.
+fn layout_facts(text: string) -> Map<string, string> {
+    let lines = text.split("\n").map((l) -> worded(l.split("//").first() ?? ""))
+    let code = worded(lines.filter(!it.starts_with("#")).join(" "))
+    mut facts: Map<string, string> = {}
+    for l in lines.filter(it.starts_with("#define ")) {
+        let words = l.split(" ").drop(1)
+        facts.set(words[0], words.drop(1).join(" "))
+    }
+    for run in code.split("enum { ").drop(1) {
+        for at, word in before(run, "}").split(",") {
+            let parts = word.split("=").map(it.trim())
+            facts.set(parts[0], if parts.length > 1 { parts[1] } else { "${at}" })
+        }
+    }
+    for shape in code.split("typedef ").drop(1) {
+        if shape.starts_with("struct ") {
+            facts.set(before(after(shape, "}"), ";").trim(), before(shape, "}"))
+        } else {
+            facts.set(before(after(shape, "(*"), ")"), before(shape, ";"))
+        }
+    }
+    facts
+}
+
+/// `text`, one space between its words and none about them.
+fn worded(text: string) -> string { text.split(" ").filter(!it.is_empty()).join(" ") }
+
+/// What stands in `text` before the first `mark`: all of it where none does.
+fn before(text: string, mark: string) -> string { text.split(mark).first() ?? "" }
+
+/// What stands in `text` after the first `mark`: nothing where none does.
+fn after(text: string, mark: string) -> string { text.split(mark).drop(1).join(mark) }
+
+extern fn avra_llvm_layouts() -> ptr

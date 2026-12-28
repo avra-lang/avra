@@ -1,0 +1,63 @@
+//! THE LINKER IN THIS PROCESS: lld, where the compiler carries it or it stands beside the LLVM it loads. It opens no file but those its
+//! words name, and takes machine code alone: of bitcode lld makes code by an optimiser the compiler carries no part of.
+use @std.io.{cleared, draft_name, read_text, this_process, write_bytes}
+use @std.path.{file_name}
+use @std.test.{HostKind}
+use elf.{is_elf}
+use flags.{LinkFlags}
+use macho.{is_macho}
+use octets.{begins, parts_read}
+
+/// lld run in this process with `words`, as `lld_where_it_stands` runs it; refused where none stands too.
+export fn lld(near: string, words: List<string>, read: List<string>) -> Result<string, string> { if lld_where_it_stands(near, words, read)? { .Ok("") } else { .Err("no lld stands where LLVM_PREFIX and LLD_PREFIX say") } }
+
+/// Whether lld stands in this process, fit for a link, and then it run with `words`, its drafts beside `near`; refused where it refuses
+/// them, or where one of `read`, the files that hold code, holds no machine code.
+export fn lld_where_it_stands(near: string, words: List<string>, read: List<string>) -> Result<
+    bool,
+    string,
+> {
+    let other = read.find((f) -> !machine_code(f))
+    if other != null { fail "`${file_name(other!)}` holds no machine code, and the linker in this process reads nothing else" }
+    let said = drafted("${near}.said")
+    let made = written_aside(
+        "${near}.words",
+        [LinkFlags.given(HostKind.here()), ..words].map("${it}\n").join("").bytes(),
+        (listed) -> match avra_link_lld(listed, said) {
+            0 -> .Ok(true),
+            2 -> .Ok(false),
+            rest -> .Err("lld refused: ${(read_text(said) catch "").trim()}"),
+        },
+    )
+    cleared(said)
+    made
+}
+
+/// Whether the file at `path` holds machine code: an object or a library of either format, or an archive of what C compiled to.
+fn machine_code(path: string) -> bool {
+    let head? = parts_read(path, (f) -> f.within(0, if f.length < HEAD { f.length } else { HEAD })) else { return false }
+    is_elf(head) || is_macho(head) || begins(head, ARCHIVE, 7)
+}
+
+/// How much of a file is read to tell what it is: more than the header of either format.
+const HEAD: int = 128
+
+/// What an archive begins with: `!<arch>`.
+const ARCHIVE: List<int> = [33, 60, 97, 114, 99, 104, 62]
+
+/// This process's draft of the file at `path`, beside it.
+export fn drafted(path: string) -> string { draft_name(path, this_process(), 0) }
+
+/// `act` given a file of this process's own beside `near` that holds `octets`, gone after.
+export fn written_aside<T>(near: string, octets: Bytes, act: fn(string) -> Result<T, string>) -> Result<
+    T,
+    string,
+> {
+    let at = drafted(near)
+    let _ = write_bytes(at, octets) catch e -> { fail e.describe().message }
+    let made = act(at)
+    cleared(at)
+    made
+}
+
+extern fn avra_link_lld(words: string, said: string) -> int

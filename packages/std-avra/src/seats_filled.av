@@ -17,9 +17,9 @@ use types.{AvraTypedFile}
 export type AvraFilling = { value: int, seat: string, writes: bool, states: bool }
 
 /// An argument as another seat of its call meets it: the seat it fills, whether that seat writes through it, the place it
-/// reaches — none where it is no place — how it is written, and whether its value rides a box: the one kind of value a
-/// write through another seat could reach, a value laid out whole being the seat's own copy.
-export type AvraHand = { seat: string, writes: bool, reach: AvraAccess?, text: string, boxed: bool }
+/// reaches — none where it is no place — how it is written, and whether its value rides a box a write reaches into: the one
+/// kind another seat could change, a value laid out whole, a text and octets being the seat's own.
+export type AvraHand = { seat: string, writes: bool, reach: AvraAccess?, text: string, within: bool }
 
 /// A place: where it starts, and each step along it.
 export type AvraAccess = { root: AvraAccessRoot, steps: List<AvraAccessStep> }
@@ -53,13 +53,13 @@ export impl AvraAccess {
     fn within(o: AvraAccess) -> bool { self.steps.length > o.steps.length && self.overlaps(o) }
 }
 
-/// The first of `hands` that writes through a place another of them reaches in a box, and that other: what a write through
-/// the one could change under the other. None where each place written is one hand's alone.
+/// The first of `hands` that writes through a place another of them reaches in a box a write changes, and that other: what a
+/// write through the one could change under the other. None where each place written is one hand's alone.
 export fn handed_twice(hands: List<AvraHand>) -> List<AvraHand> {
     for i, w in hands {
         if !w.writes { continue }
         let r? = w.reach else { continue }
-        for j, o in hands { if j != i && o.boxed && o.reach?.overlaps(r) ?? false { return [w, o] } }
+        for j, o in hands { if j != i && o.within && o.reach?.overlaps(r) ?? false { return [w, o] } }
     }
     []
 }
@@ -127,21 +127,21 @@ export impl AvraTypedFile {
             writes: true,
             reach: self.reach_of(p!),
             text: tree.text_of(p!.root) + p!.steps.map(tree.text_of).join(""),
-            boxed: self.boxed(self.stepped_type(p!.steps.last() ?? p!.root, p!.held)),
+            within: self.written_within(self.stepped_type(p!.steps.last() ?? p!.root, p!.held)),
         } for p in [mine] if p != null]
         let args = [AvraHand {
             seat: g.seat,
             writes: g.writes,
             reach: self.reach_of(self.path_at(g.value)),
             text: tree.text_of(g.value),
-            boxed: self.boxed(self.typed.type_at(g.value)),
+            within: self.written_within(self.typed.type_at(g.value)),
         } for g in given]
         let carried = [AvraHand {
             seat: g.seat,
             writes: false,
             reach: AvraAccess { root: access_root(r), steps: [] },
             text: r.reference.name,
-            boxed: true,
+            within: true,
         } for g in given for r in self.states_carried(g.value)]
         first.concat(args).concat(carried)
     }
@@ -166,8 +166,8 @@ impl AvraTypedFile {
         seats_read(t, c.called?.scheme?.seats ?? [])
     }
 
-    /// Whether a value of the type `t` rides a box: not one whose type only a filling settles.
-    fn boxed(t: SyntaxType) -> bool { avra_layout(t, self.seen.laying())?.pointer() ?? false }
+    /// Whether a value of the type `t` rides a box a write reaches into: not one whose type only a filling settles.
+    fn written_within(t: SyntaxType) -> bool { avra_layout(t, self.seen.laying())?.written_within() ?? false }
 
     /// Where a place starting at the node `n` starts; none where it is neither a name nor `self`.
     fn reach_start(n: int) -> AvraAccessRoot? {

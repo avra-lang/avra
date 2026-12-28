@@ -1,0 +1,112 @@
+//! A LINK UNDER GNU'S C LIBRARY, ITS WORDS WRITTEN HERE: what a program starts and ends by, how it is loaded and what it is linked with
+//! are the same for every link of a machine, so no clang is asked for them and none need stand. The library's own files are the
+//! system's, where its development package puts them; the four beside them are LLVM's, which come with a release in this package's
+//! `llvm`, their licence among them. Where those four do not stand, as in a checkout, a link goes by clang.
+use @std.c.system.{own_system}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, in_force}
+use @std.engine.files.{EnginePlace, file_octets, file_standing}
+use @std.engine.hash.{hash}
+use @std.engine.marks.{question}
+use @std.io.{env, exists}
+
+/// A machine linked for: the system's name for it, lld's, and the loader a program names.
+type GnuMachine = { system: string, emulation: string, loader: string }
+
+const GNU_MACHINES: List<GnuMachine> = table<GnuMachine> {
+    system              | emulation      | loader
+    "aarch64-linux-gnu" | "aarch64linux" | "/lib/ld-linux-aarch64.so.1"
+    "x86_64-linux-gnu"  | "elf_x86_64"   | "/lib64/ld-linux-x86-64.so.2"
+}
+
+/// How this machine links: for which `emulation`, by which `loader`, the directory `system` the C library's files stand in and `llvm`,
+/// LLVM's four; `print` is all of it that a link holds.
+@Encoded
+export type GnuLink = { emulation: string, loader: string, system: string, llvm: string, print: string }
+
+/// LLVM's four, by what they are here.
+const BEGINS: string = "begin.o"
+const ENDS: string = "end.o"
+const BUILTINS: string = "builtins.a"
+const UNWINDER: string = "unwind.a"
+
+/// Where the C library's files lie: by the machine's name on Debian's systems, by the width of a word on Fedora's.
+fn system_places(system: string) -> List<string> { ["/usr/lib/${system}", "/usr/lib64"] }
+
+/// How this machine links; none where LLVM's four do not stand, and why not where the C library's own do not.
+@question
+export fn gnu_link() -> Result<GnuLink?, string> {
+    let here = EnginePlace.Package("@std/link")
+    let four = [file_octets(here.at("llvm/${f}")) for f in [BEGINS, ENDS, BUILTINS, UNWINDER]]
+    if four.any(it == null) { return .Ok(null) }
+    let system? = own_system() else { fail NO_LIBRARY }
+    let machine? = GNU_MACHINES.find(it.system == system.name) else { return .Ok(null) }
+    let dir? = system_places(system.name).find(
+        (d) -> ["Scrt1.o", "crti.o", "crtn.o"].all(
+            (f) -> file_standing(EnginePlace.Machine.at("${d}/${f}")) != null,
+        ),
+    ) else { fail NO_LIBRARY }
+    .Ok(
+        GnuLink {
+            emulation: machine.emulation,
+            loader: machine.loader,
+            system: dir,
+            llvm: in_force().on_disk(here.at("llvm"))!,
+            print: "${system.name} ${system.version} ${four.map(hash(it!).spelled()).join(" ")}",
+        },
+    )
+}
+
+/// Why nothing is linked where the C library's development files do not stand.
+const NO_LIBRARY: string = "a program is linked with the system's C library, and its development files do not stand here: install `libc6-dev` on Debian or Ubuntu, `glibc-devel` on Fedora"
+
+impl GnuLink {
+    /// lld's words for a link that makes `out`: `own`, its own words for this link alone, then `words`, as clang is told them. Refused
+    /// where one is none of those read here, or names a library that stands nowhere.
+    fn words(out: string, own: List<string>, words: List<string>) -> Result<List<string>, string> {
+        let shared = words.contains("-shared")
+        let told = [w for word in words for w in lld_words(word)?]
+        let dirs = told
+            .filter(it.starts_with("-L"))
+            .map((w) -> w.substring(2, w.length))
+            .concat((env("LIBRARY_PATH") ?? "").split(":").filter(!it.is_empty()))
+            .concat([self.system, "/usr/lib"])
+        let absent = told.find(
+            (w) -> w.starts_with("-l") && !stands_in(dirs, w.substring(2, w.length)),
+        )
+        if absent != null { fail "the library `${absent!.substring(2, absent!.length)}` stands nowhere here: not in ${dirs.join(", ")}" }
+        let held = ["${self.llvm}/${BUILTINS}", "${self.llvm}/${UNWINDER}"]
+        .Ok(
+            ["--hash-style=gnu", "--eh-frame-hdr", "-m", self.emulation, "-o", out]
+                .concat(
+                    if shared { ["-shared"] } else { ["-pie", "-dynamic-linker", self.loader, "${self.system}/Scrt1.o"] },
+                )
+                .concat(["${self.system}/crti.o", "${self.llvm}/${BEGINS}"])
+                .concat(dirs.map("-L${it}"))
+                .concat(own)
+                .concat(told.filter(!it.starts_with("-L")))
+                .concat(held)
+                .concat(["-lc"])
+                .concat(held)
+                .concat(["${self.llvm}/${ENDS}", "${self.system}/crtn.o"]),
+        )
+    }
+}
+
+/// What clang's word `word` is to lld, refused where it is none of those a link here is given.
+fn lld_words(word: string) -> Result<List<string>, string> {
+    if word.starts_with("-Wl,") { return .Ok(word.substring(4, word.length).split(",")) }
+    if word.starts_with("/") || word.starts_with("-l") || word.starts_with("-L") { return .Ok([word]) }
+    match word {
+        "-shared" or "-w" or "-fPIC" -> .Ok([]),
+        "-rdynamic" -> .Ok(["--export-dynamic"]),
+        "-pthread" -> .Ok(["-lpthread"]),
+        other -> .Err("the word `${other}` is a C compiler's, and a link without one does not read it"),
+    }
+}
+
+/// Whether the library `name`, as `-l` names it, stands in one of `dirs`.
+fn stands_in(dirs: List<string>, name: string) -> bool {
+    let files = if name.starts_with(":") { [name.substring(1, name.length)] } else { ["lib${name}.so", "lib${name}.a"] }
+    dirs.any((d) -> files.any((f) -> exists("${d}/${f}")))
+}

@@ -1,25 +1,45 @@
 //! WHAT AN INSTANCE RESTS ON: a generic's definition is read under the layers of its own file, and under them the homes of
 //! what it is filled with, down to the last type those are laid out by. The walk asks each type for the types it is laid out
 //! by and nothing more of it, so a field of a type met before moves no instance that only holds it.
-use @std.engine.marks.{question}
+use @std.engine.marks.{question, whole}
 use @std.syntax.{SyntaxHead}
 use homes.{PRELUDE}
-use items.{AvraHome, avra_home_of}
+use items.{AvraHome, AvraSourceFile, avra_home_of}
 use lowers.{AvraInstanced}
 use package.{AvraPackage}
 use types.{AvraLayerKey, AvraLayers, AvraTypeEntry}
 
 export impl AvraPackage {
-    /// The layers `seen` a generic's definition reads, and under them what its instance is filled with: each type they do
-    /// not declare read where it is at home, and each type its fields, payloads or shape name in turn — what laying it out
-    /// reads — one head at a time, so an instance rests on the types it reaches alone.
-    fn over_homes(seen: AvraLayers, instance: AvraInstanced?) -> AvraLayers {
+    /// The layers `seen` the definition made of the item texts `texts` of `file` reads, and under them the homes of what its
+    /// instance is filled with: it rests on which homes those are, and on no step of the walk to them.
+    fn over_homes(
+        seen: AvraLayers,
+        file: AvraSourceFile,
+        texts: List<string>,
+        instance: AvraInstanced?,
+    ) -> AvraLayers {
         let types = (instance?.filling ?? []).concat(
             if instance == null || instance!.self_type == null { [] } else { [instance!.self_type!] },
         )
-        mut layers = seen
+        let heads = types.flat_map(it.heads()).distinct()
+        if heads.is_empty() { return seen }
+        self
+            .homes_walked(file, texts, heads)
+            .fold(seen, (layers, at) -> layers.over(home_layer(at)))
+    }
+
+    /// The homes the definition made of the item texts `texts` of `file` reads beside its own layers where it is filled with
+    /// the types `heads`: each type those layers do not declare read where it is at home, and each type its fields, payloads
+    /// or shape name in turn — what laying it out reads — one head at a time.
+    @question
+    @whole("a definition is read under every type it is filled with")
+    fn homes_walked(file: AvraSourceFile, texts: List<string>, heads: List<SyntaxHead>) -> List<
+        AvraHome,
+    > {
+        mut layers = self.layers_for(file, self.names_read(file, texts))
+        mut homes: List<AvraHome> = []
         mut met: List<SyntaxHead> = []
-        mut next = types.flat_map(it.heads())
+        mut next = heads
         while !next.is_empty() {
             let h = next[0]
             next = next.drop(1)
@@ -29,12 +49,13 @@ export impl AvraPackage {
             if !layers.any(h, declares_layout) {
                 let at? = home else { continue }
                 layers = layers.over(home_layer(at))
+                homes.push(at)
             }
             next = next.concat(
                 if home == null || home!.package == PRELUDE { laid_heads(layers, h) } else { AvraPackage { name: home!.package }.laid_by(home!.dir, h) },
             )
         }
-        layers
+        homes
     }
 
     /// The types the declaration of `h`, at home in the directory `dir`, lays its value out by, each once: those that have a
