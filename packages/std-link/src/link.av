@@ -32,6 +32,7 @@ use @std.test.{HostKind}
 use @std.text.{bytes_builder}
 use elf.{elf_symbols, is_elf}
 use file.{alone}
+use kept_library.{libraries_kept}
 use flags.{LinkFlags}
 use inside.{drafted, lld, written_aside}
 use laid.{laid_program}
@@ -101,6 +102,8 @@ export enum LinkMade {
     Beside(units: List<string>)
     /// These units beside the library its directory's tests share.
     Taken(units: List<string>)
+    /// These units beside the library a put left in the store.
+    Copied(units: List<string>)
 }
 
 impl LinkMade {
@@ -110,6 +113,7 @@ impl LinkMade {
             .Whole -> "one file",
             .Laid(reason) -> "laid: ${reason.told()}",
             .Taken(units) -> "begun beside the tests' library, its own: ${units.join(", ")}",
+            .Copied(units) -> "begun beside the library the store holds, otherwise in it: ${units.join(", ")}",
             .Beside([]) -> "nothing moved since it was laid",
             .Beside(units) -> "moved since it was laid: ${units.join(", ")}",
         }
@@ -119,7 +123,7 @@ impl LinkMade {
 /// The development image that stands: what its standing file was linked around and from, that file's print, and which file it is;
 /// and the print its moved file is named by.
 @Encoded
-type ImageStanding = { around: EngineHash, linked: EngineHash, print: string, standing: int, moved: string }
+export type ImageStanding = { around: EngineHash, linked: EngineHash, print: string, standing: int, moved: string }
 
 /// The units that stand beside a standing file.
 @Encoded
@@ -190,7 +194,7 @@ impl ImageStanding {
 
 /// An image being linked, where it stands on this machine, what its standing file is named after, and the hash of all it is
 /// linked around.
-type LinkedImage = { ask: LinkAsk, path: string, library: string, around: EngineHash }
+export type LinkedImage = { ask: LinkAsk, path: string, library: string, around: EngineHash }
 
 impl LinkedImage {
     static fn of(ask: LinkAsk) -> Result<LinkedImage, string> {
@@ -213,13 +217,15 @@ impl LinkedImage {
             .Development -> !self.interposes(),
         }
         if whole { return e.step("the program linked whole", () -> self.whole()) }
-        match e.step("what moved linked beside the library", () -> self.beside()) {
+        let made = match e.step("what moved linked beside the library", () -> self.beside()) {
             .Ok(made) -> .Ok(made),
-            .Err(reason) -> self.taken() ?? e.step(
+            .Err(reason) -> self.taken() ?? self.taken_kept() ?? e.step(
                 "the library linked whole: ${reason.told()}",
                 () -> self.laid(reason),
             ),
         }
+        if libraries_kept() && made is .Ok { self.library_left() }
+        made
     }
 
     /// Whether this system's loader can put one body in place of another: its objects are of the format this one loads.
@@ -280,9 +286,8 @@ impl LinkedImage {
     /// The standing file laid, nothing beside it yet, and the image made to start it.
     fn laid(reason: LaidReason) -> Result<LinkMade, string> {
         let next = self.prepared()?
-        if self.ask.of_tests { in_force().left(self.library_at(next)) }
+        if self.ask.of_tests { self.library_shared(next) }
         self.begun(next, [])?
-        if self.ask.of_tests { in_force().store.name(self.shared_key(), in_force().store.kept(next.saved())) }
         .Ok(LinkMade.Laid(reason))
     }
 
@@ -591,6 +596,12 @@ impl LinkedImage {
     /// The name the store tells the library laid last by.
     fn shared_key() -> EngineHash { hash("the library of ${self.library} around ${self.around.spelled()}".bytes()) }
 
+    /// The library of `next`, just laid here, told to the directory's other tests.
+    fn library_shared(next: ImageStanding) {
+        in_force().left(self.library_at(next))
+        in_force().store.name(self.shared_key(), in_force().store.kept(next.saved()))
+    }
+
     /// The image begun beside the library its directory's tests laid last around the same: none where that is gone, where too
     /// much is its own, or where it does not link so. Its own units stand first, so each name is its own wherever it is read.
     fn taken() -> Result<LinkMade, string>? {
@@ -673,7 +684,7 @@ const STANDING: string = ".standing"
 const MOVED: string = ".moved"
 
 /// The standing file by its name alone: what moved is linked beside it, and loads the standing file by that name.
-const HOLLOW: string = ".hollow"
+export const HOLLOW: string = ".hollow"
 
 /// An image of tests stands on the library of this print: an empty file, so a library no image's names is cleared.
 const MARK: string = ".on"
@@ -694,7 +705,7 @@ const LAYING: string = ".laying"
 /// What a library's file ends in here.
 fn library() -> string { LinkFlags.library(HostKind.here()) }
 
-fn file_of(image: string, print: string, kind: string) -> string { "${image}-${print}${kind}${library()}" }
+export fn file_of(image: string, print: string, kind: string) -> string { "${image}-${print}${kind}${library()}" }
 
 /// The print the file `f` beside the image `image` is named with; none where it is no file of that image. A print holds no
 /// dash, so a file of an image whose name begins with this one's is not taken for it.
@@ -709,7 +720,10 @@ fn beside_program(path: string) -> string { "@executable_path/${path.substring(d
 
 /// The file at `path` as `link` writes it, published whole. A linker signs a file by the name it writes it under, so it
 /// writes under the file's own, in a directory of this process beside it: the same objects are the same octets.
-fn linked_over(path: string, link: fn(string) -> Result<string, string>) -> Result<string, string> {
+export fn linked_over(path: string, link: fn(string) -> Result<string, string>) -> Result<
+    string,
+    string,
+> {
     let dir = drafted(path)
     let _ = make_dirs(dir) catch e -> { fail e.describe().message }
     let out = joined_path(dir, file_name(path))
@@ -721,10 +735,10 @@ fn linked_over(path: string, link: fn(string) -> Result<string, string>) -> Resu
 fn moved_over(draft: string, path: string) -> Result<string, string> { renamed(draft, path) catch e -> { fail e.describe().message } }
 
 /// How many units may stand beside a standing file before it is laid again.
-const MOVED_UNITS: int = 64
+export const MOVED_UNITS: int = 64
 
 /// How many units of its own an image of tests may begin with beside a library another laid.
-const OWN_UNITS: int = 256
+export const OWN_UNITS: int = 256
 
 // ── The linker ──
 
@@ -911,7 +925,7 @@ fn standing_symbols_kept(standing: string) {
 }
 
 /// The name the store tells what the standing file at `standing` defines and is given under.
-fn standing_symbols_key(standing: string) -> EngineHash { hash("names standing in ${standing}".bytes()) }
+export fn standing_symbols_key(standing: string) -> EngineHash { hash("names standing in ${standing}".bytes()) }
 
 /// The external symbols of `file`, of either format.
 fn object_symbols(file: FileParts) -> ObjectSymbols? { macho_symbols(file) ?? elf_symbols(file) }

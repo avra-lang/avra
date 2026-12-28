@@ -7,7 +7,7 @@
 use @std.engine.marks.{question}
 use @std.syntax.{SyntaxPiece}
 use avra.{AvraAnnotation, AvraStmt}
-use declarations.{AvraRefusal}
+use declarations.{AvraRefusal, AvraRefusedIn}
 use features.annotations.generated.{
     AvraAskWay,
     AvraGenerated,
@@ -21,6 +21,7 @@ use features.annotations.marks.{generators_named, marks_of}
 use features.annotations.meta_literal.{annotation_word}
 use features.annotations.recipes.{AvraAnswerRecipe}
 use features.annotations.voices.{ANNOTATIONS_UNCLAIMED, ANNOTATIONS_UNGATHERED}
+use imports.{ITSELF}
 use items.{
     AvraFace,
     AvraGeneratorCall,
@@ -36,14 +37,14 @@ use items.{
 }
 use marked.{member_marks}
 use package.{AvraPackage, AvraPart}
-use package_laws.{package_law}
+use package_laws.{AvraPackage as LawsPackage, package_law}
 
 /// A trait's own static fn that answers the words its `derive` reads.
 const CLAIMS: string = "marks"
 
 /// How the words a trait's `marks` answers are written: one a line.
 const WORDS_WRITTEN: AvraAnswerRecipe = AvraAnswerRecipe {
-    woven: "Woven { text: made.join(\"\\n\") }",
+    unwoven: "Unwoven.Text(Woven { text: made.join(\"\\n\") })",
 }
 
 /// The words of a declaration's members its file binds to nothing, and the traits it derives, by name.
@@ -58,10 +59,15 @@ fn annotations_asked(p: AvraPackage, part: AvraPart) -> List<AvraRefusal> {
     let judged = judging.filter((f) -> !p.judgements_asked(f).is_empty())
     let asks = judged.flat_map(p.judgements_asked).concat(marked.flat_map(p.claims_asked))
     if !asks.is_empty() { answered_together(asks) }
-    let files = p.files_read(part)
-    let said = (f: AvraSourceFile, s: AvraSaid) -> p.refused_within(files.index_of(f) ?? 0, f, s)
-    [said(f, s) for f in judged for s in p.judged_refused(f)].concat(
-        [said(f, s) for f in marked for s in p.unclaimed_in(f)],
+    let said = (f: AvraSourceFile, s: AvraSaid) -> AvraRefusedIn {
+        file: f,
+        refused: p.refused_within(ITSELF, f, s),
+    }
+    p.refused_among(
+        part,
+        [said(f, s) for f in judged for s in p.judged_refused(f)].concat(
+            [said(f, s) for f in marked for s in p.unclaimed_in(f)],
+        ),
     )
 }
 
@@ -132,8 +138,9 @@ export impl AvraPackage {
         let face? = self.trait_worn(file, name) else { return null }
         let read = (face.marks.get(READS_WORD) ?? []).map(it.word())
         let ask? = self.claims_ask(file, u, name) else { return read }
-        match ask.made() {
-            .Made(texts) -> read.concat(texts.flat_map(it.text.split("\n"))),
+        let made = ask.made()
+        match made {
+            .Made(_) or .Told(_) -> read.concat(ask.texts().flat_map(it.split("\n"))),
             .Unrun or .Refused(_) or .Failed(_) or .Worldly(_, _) or .Stopped(_) or .Overran(_) -> null,
         }
     }

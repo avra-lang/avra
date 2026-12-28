@@ -25,7 +25,7 @@ use @std.engine.marks.{by_key, least, question, whole}
 use @std.engine.says_places.{says_places}
 use @std.engine.rows.{fact, grain}
 use @std.path.{joined_path}
-use beside.{AvraProgramReach, causes_first}
+use beside.{AvraProgramReach, causes_first, whole_only}
 use definers.{gathered_symbols}
 use avra.{
     AVRA,
@@ -400,12 +400,15 @@ impl AvraPackage {
     /// This package's files: each written, and a companion of each whose items make declarations for each module its
     /// generators are taken from — what its annotations and its instances make, read as one more file of its directory.
     @question
-    fn sources() -> List<AvraSourceFile> { self.with_companions(self.listed()) }
+    fn sources() -> List<AvraSourceFile> { self.files_in(WHOLE_PACKAGE) }
 
     /// The files of the parts `parts` of this package, written and made, in the order its parts are named: what a
     /// reader standing where it reads those parts reads of it wholesale.
+    fn files_in(parts: List<AvraPart>) -> List<AvraSourceFile> { parts.flat_map(self.part_files) }
+
+    /// The files of the part `part` of this package, each part's one answer for every reader of it.
     @question
-    fn files_in(parts: List<AvraPart>) -> List<AvraSourceFile> { self.read_with_made(parts, self.written_in) }
+    fn part_files(part: AvraPart) -> List<AvraSourceFile> { self.with_made(part, self.written_in(part)) }
 
     /// The part of this package the file or directory at `path` stands in, one directory of its tests apart from every other.
     fn part_at(path: string) -> AvraPart {
@@ -436,18 +439,9 @@ impl AvraPackage {
     /// The files a file of the part `part` of this package reads.
     fn files_read(part: AvraPart) -> List<AvraSourceFile> { self.files_in(self.parts_under(part)) }
 
-    /// The files `written` says stand in each of the parts `parts`, and what is made of them. The tests a generators' tool
+    /// The files `written` of the part `part`, and what is made of them. The tests a generators' tool
     /// reaches are read as written alone, what is made of them being what it makes; one that reads consts makes none of it.
-    fn read_with_made(parts: List<AvraPart>, written: fn(AvraPart) -> List<AvraSourceFile>) -> List<
-        AvraSourceFile,
-    > {
-        let reached = parts.filter(it.reached()).flat_map(written)
-        self
-            .with_companions(parts.filter(!it.reached()).flat_map(written))
-            .concat(
-                if !reached.is_empty() && for_consts() { self.with_companions(reached) } else { reached },
-            )
-    }
+    fn with_made(part: AvraPart, written: List<AvraSourceFile>) -> List<AvraSourceFile> { if part.reached() && !for_consts() { written } else { self.with_companions(written) } }
 
     /// The written files of the part `part` of this package.
     @question
@@ -1131,7 +1125,7 @@ impl AvraPackage {
             .concat(self.tests_textless())
             .concat(self.laws_placed(AvraPart.Tests))
             .concat(self.said_at_items(self.reads_refused(), AvraPart.Tests))
-            .concat(self.typed_placed(self.sources()))
+            .concat(whole_only(self.unread_placed(), self.typed_placed(self.sources())))
             .concat(self.companions_unreached([AvraPart.Package]))
             .concat(self.unsettled_placed(self.consts_unsettled()))
             .concat(self.unmade_beneath())
@@ -1141,19 +1135,25 @@ impl AvraPackage {
     /// The files of the program whose entry is the written file `entry` that are its own source: every written file of
     /// its package's library, and the entry — a test beside it is a program of its own, and what a generator makes of a
     /// file is the generator's, said where it is reached.
-    fn own_sources(entry: AvraSourceFile) -> List<AvraSourceFile> {
+    fn own_sources(entry: AvraSourceFile) -> List<AvraSourceFile> { self.written_in(AvraPart.Package).concat(self.own_beside(entry)) }
+
+    /// Those of them that stand outside the library: the entry, where it is a test.
+    fn own_beside(entry: AvraSourceFile) -> List<AvraSourceFile> {
         let ep = entry.path()
-        [f for part in self.parts_at(ep) for f in self.written_in(part) if part == AvraPart.Package || f.path() == ep || ep.ends_with("/${f.path()}")]
+        [f for part in self.parts_at(ep) if part != AvraPart.Package for f in self.written_in(part) if f.path() == ep || ep.ends_with("/${f.path()}")]
     }
+
+    /// What `said` says of each of the files `files`, where it stands.
+    fn placed_each(files: List<AvraSourceFile>, said: fn(AvraSourceFile) -> List<AvraSaid>) -> List<
+        AvraPlacedSaid,
+    > { [self.placed_said(f, s) for f in files for s in said(f)] }
 
     /// `s`, said in the file `f`.
     fn placed_said(f: AvraSourceFile, s: AvraSaid) -> AvraPlacedSaid { AvraPlacedSaid { file: self.in_package(f), voice: s.voice, span: s.span } }
 
     /// Each mistake typing finds in the files `files` of this package, said where it stands — in a definition anything
     /// reaches or not.
-    fn typed_placed(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> {
-        [self.placed_said(f, s) for f in files for s in self.mistyped(f).concat(self.broken_in(f))]
-    }
+    fn typed_placed(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> { self.placed_each(files, (f) -> self.mistyped(f).concat(self.broken_in(f))) }
 
     /// What a build of the program whose entry is this package's file at `path` warns of, as a reader reads it: all of its
     /// package's own source, whether the program reaches it or not, and nothing of a package it depends on. Read of what the
@@ -1425,7 +1425,7 @@ impl AvraPackage {
     /// The written files `written` that stand in the parts `parts`, and what is made of them, as `files_in` tells them.
     fn among(parts: List<AvraPart>, written: List<AvraSourceFile>) -> List<AvraSourceFile> {
         let root = self.source_root()
-        self.read_with_made(parts, (part) -> written.filter((f) -> part.holds(f, root)))
+        parts.flat_map((part) -> self.with_made(part, written.filter((f) -> part.holds(f, root))))
     }
 
     /// How a place's declarations are read where the parts `parts` of this package are: over no file, so what is read of a
@@ -1844,16 +1844,6 @@ impl AvraPackage {
             .Bool(v) -> AvraMarkArg.Written("${v}"),
             .Float(_) or .Laid(_, _) or .Held(_, _) -> a,
         }
-    }
-
-    /// This package and every package the program whose entry is its file at `entry` imports, and those each one's
-    /// library imports in turn, each once — this one first.
-    @question
-    fn linked_packages(entry: string?) -> List<string> {
-        walked(
-            [self.name],
-            (p) -> AvraPackage { name: p }.packages_imported(self.linked_files(p, entry)),
-        ).keys()
     }
 
     /// What the program whose entry is this package's file at `entry` reads of the package `p`: this one's

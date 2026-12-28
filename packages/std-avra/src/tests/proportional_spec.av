@@ -10,6 +10,7 @@ use @std.engine.store.disk.{disk_store}
 use @std.io.{env}
 use @std.syntax.{SyntaxHead}
 use @std.test.{same}
+use features.externs.hosts.{AvraPackage as HostsPackage}
 use features.state.named.{AvraPackage as StatesPackage}
 use package.{AvraPackage, AvraPart, AvraSources}
 
@@ -48,6 +49,10 @@ const GROWS: List<string> = []
 /// The questions an edit makes read more in a larger package to come to the answer they had, however few of them are
 /// worked, each under its edit: each is owed a question that reads what the edit touched. None is added here.
 const READS_GROW: List<string> = []
+
+/// The questions a program of a new directory of tests asks that read more in a larger library, however little of it the
+/// program names: each is owed one answer a library. None is added here.
+const NEW_DIRECTORY_GROWS: List<string> = []
 
 /// The file `i`: a type, its method and two fns, one of them calling the file before.
 fn chained_file(i: int) -> string {
@@ -195,6 +200,42 @@ fn counted(rows: List<EngineMoved>, count: fn(EngineMoved) -> int) -> Map<string
 fn past_owed(grew: List<string>, owed: List<string>) -> string {
     [q for q in grew if !owed.contains(q)]
         .concat(["${q} grows no more: strike it" for q in owed if !grew.contains(q)])
+        .join("; ")
+}
+
+/// The most reads one question of each query makes for the first program of the directory `src/tests/b`, once one of
+/// `src/tests/a` stands, in a library of `files` files: each names its first file alone.
+fn reads_anew(files: int) -> Map<string, int> {
+    let w = World.of(files)
+    ctx engine = w.engine
+    let tests = ["src/tests/a/a.av", "src/tests/b/b.av"]
+    for t in tests {
+        ctx.engine.buffered(
+            EnginePlace.Package(P.name).at(t),
+            "use m0.{f0}\nextern fn far() -> int\nlet _ = f0(1)\n",
+        )
+    }
+    P.list(AvraSources { root: "src", paths: w.paths().concat(tests) })
+    let first = asked_whole(tests[0])
+    let before = ctx.engine.done.get().length
+    let second = asked_whole(tests[1])
+    if "${first} ${second}" != "far far" { return {"${first} ${second}": files} }
+    mut out: Map<string, int> = {}
+    for q in ctx.engine.done.get().drop(before) {
+        let word = query_word(q.question.query)
+        out.set(word, [out.get(word) ?? 0, ctx.engine.why(q)?.reads?.length ?? 0].max() ?? 0)
+    }
+    out
+}
+
+/// All a build asks of the program at `path`: what it is refused for, else what it leaves to the host.
+fn asked_whole(path: string) -> string {
+    let parts = P.parts_at(path)
+    P
+        .program_refused(path, null)
+        .concat(P.hosted(parts))
+        .concat(P.hosted_body_rows_parts(parts, null).values().map(it.name))
+        .concat(P.hosted_body_symbols_parts(parts, null).map(it.spelled()))
         .join("; ")
 }
 
@@ -362,5 +403,8 @@ spec "work is proportional to the change" {
     then "nor does one in a package that drives the engine beside its questions" {
         let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(driving(4), e)], [reads_again(driving(12), e)])]
         same("${driving(4).judged()} ${past_owed(grew, READS_GROW)}", "0 ")
+    }
+    then "a program of a new directory of tests reads no more of a library of four times the files, but what is owed" {
+        same(past_owed(grown([reads_anew(4)], [reads_anew(16)]), NEW_DIRECTORY_GROWS), "")
     }
 }

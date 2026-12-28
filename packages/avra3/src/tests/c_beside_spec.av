@@ -7,7 +7,7 @@ use @std.io.{list_dir, read_text, this_process}
 use @std.process.{cmd, inherited, tool, tool_from_env}
 use @std.test.{awaited, case_dir, must, same, write_file}
 use @std.text.{repeat}
-use @std.time.{now_ms}
+use @std.time.{Clock, ms, now_ms, sleep}
 use std_root.{STD_ROOT}
 
 /// A program, the package of C it may call, and the clang its builds run.
@@ -25,6 +25,10 @@ const GENERATED: string = "use @o.q.{n}\nuse @std.derive.{Show}\nuse @std.meta.{
 /// which a second one of the same C would begin.
 const HELD: int = 1200
 const SLOW: int = 60
+
+/// How many a compile is held for that the case itself lets go on once what it waits for stands: ten minutes, past which a build
+/// that makes no tool is told as one.
+const UNTIL_TOLD: int = 12000
 
 /// How much text makes a file long to compile, as a build reckons it, and how much does not.
 const LONG: int = 1000000
@@ -103,11 +107,16 @@ impl CProgram {
         (list_dir(at) catch []).filter((t) -> !(list_dir("${at}/${t}/build") catch []).is_empty()).length
     }
 
-    /// What `words` over the empty store `store` makes of the program, its long C held until two tools stand, and how many stood
-    /// by then.
+    /// What `words` over the empty store `store` makes of the program, its long C held until two tools stand or it is made
+    /// without them, and how many stood by then.
     fn made_held(words: List<string>, store: string) -> string {
-        let making = spawn self.ran(self.at.compiler, words.concat(["${self.root}/p"]), store)
-        let _ = awaited(() -> self.tools() >= 2)
+        let ended = Cell.new(false)
+        let making = spawn {
+            let made = self.ran(self.at.compiler, words.concat(["${self.root}/p"]), store)
+            ended.set(true)
+            made
+        }
+        while self.tools() < 2 && !ended.get() { sleep(ms(20), Clock.Host) }
         let stood = self.tools()
         let held = self.compiles()
         write_file(self.free(), "")
@@ -215,7 +224,7 @@ spec "the C of a package, begun beside its build" {
         same("${p.two_built()} | ${p.compiles()}", "7 7 | begun 1, at work 0, ended 1")
     }
     then "a long one holds up no tool, and tools built at once over an empty store compile the runtime's C once between them" {
-        let p = CProgram.laid()
+        let p = CProgram.laid(UNTIL_TOLD)
         p.written(GENERATED, 7, LONG)
         same(
             "${p.made_held(["build"], "store")} | ${p.runtimes()}",

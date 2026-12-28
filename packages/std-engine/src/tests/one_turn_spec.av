@@ -1,0 +1,77 @@
+// A question one process at a time works out is worked out once: whoever has the turn next finds what the one before it kept, however
+// short its work, and however soon after the last look another store began to write.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.hash.{hash}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.process.{cmd, tool}
+use @std.test.{case_dir, must}
+
+@Encoded
+type Count = { n: int }
+
+fn asking(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: Count { n: 0 }.saved() }.keyed() }
+
+/// `query`, worked out by `run`.
+fn defined(query: string, run: fn(Engine) -> int, one_process: bool = false) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        one_process: one_process,
+        run: (e, _a) -> Count { n: run(e) }.saved(),
+    }
+}
+
+/// How often `made` ran, asked for by a question still at work and then by another engine over the same disk.
+fn runs_of_two(at: string) -> int {
+    let runs = Cell.new(0)
+    let made = defined(
+        "made",
+        (_e) -> {
+            runs.set(runs.get() + 1)
+            7
+        },
+        true,
+    )
+    let one = Engine.opened(
+        disk_store(EnginePath(at)),
+        [
+            made,
+            defined(
+                "asks",
+                (e) -> {
+                    let _ = e.asked(asking("made"))
+                    let other = Engine.opened(disk_store(EnginePath(at)), [made])
+                    let _ = other.asked(asking("made"))
+                    1
+                },
+            ),
+        ],
+    )
+    let _ = one.asked(asking("asks"))
+    runs.get()
+}
+
+/// The directory of segments under `at` told changed at one same time, as two changes within one tick of the clock are.
+fn told_one_time(at: string) { let _ = must(cmd(must(tool("touch")), ["-t", "203801010000", "${at}/segments"]).outcome()) }
+
+/// Whether a store finds what another began to write in the tick it last looked in.
+fn found_in_one_tick(at: string) -> bool {
+    let looks = disk_store(EnginePath(at))
+    let _ = looks.kept("first".bytes())
+    told_one_time(at)
+    looks.refreshed()
+    let writes = disk_store(EnginePath(at))
+    let _ = writes.kept("second".bytes())
+    told_one_time(at)
+    looks.refreshed()
+    looks.contains(hash("second".bytes()))
+}
+
+spec "a turn at a question" {
+    then "is told of before it ends, though what asked is still at work" { runs_of_two("${case_dir()}/told") == 1 }
+    then "finds what another store began to write in the tick of the last look" { found_in_one_tick("${case_dir()}/tick") }
+}

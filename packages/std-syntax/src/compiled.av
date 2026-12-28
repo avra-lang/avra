@@ -6,7 +6,7 @@ use @std.meta.{Decls, Directive, Named, Stmts, declares, name, settled}
 use @std.text.{ascii_lower}
 use parser.{SyntaxRules}
 use numbers.{RULES_FROM, SyntaxKind, rule_kinds, text_numbers, token_kinds}
-use set.{SyntaxSet, distinct_lists}
+use set.{SyntaxSet}
 use steps.{SyntaxFoldAt, SyntaxStep}
 use syntax.{syntax}
 use views.{codes}
@@ -31,8 +31,10 @@ type SyntaxCompiling = {
     /// The number of each token, by its place; and of each rule's code, by the rule's.
     tokens: List<SyntaxKind>,
     bodies: List<SyntaxKind>,
-    /// The places each set holds, and what names it.
-    sets: Map<List<int>, int>,
+    /// Each place of a token, in the order of the tokens' numbers.
+    ordered: List<int>,
+    /// Each set, and what names it.
+    sets: Map<SyntaxSet, int>,
     /// Each choice's jump table, once, and what names the one a text says.
     jumps: List<SyntaxJump>,
     choices: Map<string, int>,
@@ -47,10 +49,11 @@ impl syntax {
     fn compiled_rules(site: Named) -> List<Directive> {
         let p? = self.grammar() catch null else { return [] }
         let steps = p.rules.flat_map(it.within())
-        let sets = distinct_lists(steps.flat_map(it.sets()).map(it.members()))
+        let sets = steps.flat_map(it.sets()).distinct()
         let rows = self.kind_rows()
         let tokens = token_kinds(rows.map(it.name), rows.map(it.trivia))
-        let jumps = [jump_of(tokens, k!) for s in steps for k in [s.choice_firsts()] if k != null]
+        let ordered = [i for i in 0..tokens.length].sorted_by_key(tokens[it].of)
+        let jumps = [jump_of(tokens, ordered, k!) for s in steps for k in [s.choice_firsts()] if k != null]
             .distinct()
         let named = self.kinds_named()
         let c = SyntaxCompiling {
@@ -61,7 +64,8 @@ impl syntax {
             prefix: "parse_${ascii_lower(self.name)}",
             tokens: tokens,
             bodies: rule_kinds(p.names),
-            sets: named_by(sets, (s) -> numbers_at(tokens, s).map("${it}").join(" ")),
+            ordered: ordered,
+            sets: named_by(sets, (s) -> numbers_in(tokens, ordered, s).map("${it}").join(" ")),
             jumps: jumps,
             choices: named_by(jumps.map(it.text()), (t) -> t),
             folds: [f! for s in steps for f in [s.fold_at()] if f != null],
@@ -78,19 +82,20 @@ fn named_by<T>(xs: List<T>, text: fn(T) -> string) -> Map<T, int> {
     out
 }
 
-/// The numbers of the tokens at `places`, in order, `tokens` each token's.
-fn numbers_at(tokens: List<SyntaxKind>, places: List<int>) -> List<int> { places.map(tokens[it].of).sorted() }
+/// The numbers of the tokens of `set`, in order: `tokens` each token's, `ordered` their places in that order.
+fn numbers_in(tokens: List<SyntaxKind>, ordered: List<int>, set: SyntaxSet) -> List<int> { [tokens[p].of for p in ordered if set.has(p)] }
 
-/// Which branch each token starts in a choice whose branches start at the places `firsts`: the first that it starts.
-fn jump_of(tokens: List<SyntaxKind>, firsts: List<List<int>>) -> SyntaxJump {
-    mut branch: Map<int, int> = {}
-    for b, places in firsts {
-        for p in places {
-            if !branch.has(tokens[p].of) { branch.set(tokens[p].of, b) }
-        }
+/// Which branch each token starts in a choice whose branches start with `firsts`: the first that it starts, the tokens
+/// in the order `ordered` has their places in.
+fn jump_of(tokens: List<SyntaxKind>, ordered: List<int>, firsts: List<SyntaxSet>) -> SyntaxJump {
+    mut starts: List<int> = []
+    mut branches: List<int> = []
+    for p in ordered {
+        let b? = firsts.find_index(it.has(p)) else { continue }
+        starts.push(tokens[p].of)
+        branches.push(b)
     }
-    let starts = branch.keys().sorted()
-    SyntaxJump { starts: starts, branches: starts.map((k) -> branch.get(k)!) }
+    SyntaxJump { starts: starts, branches: branches }
 }
 
 impl SyntaxJump {
@@ -125,9 +130,9 @@ impl SyntaxCompiling {
         ]
             .concat(
                 [declares(
-                    self.set_named(s),
+                    self.set(s),
                     site.at,
-                    quote { const ${self.set_named(s)}: SyntaxSet = set_of([..${codes(numbers_at(self.tokens, s))}], ${RULES_FROM}) },
+                    quote { const ${self.set(s)}: SyntaxSet = set_of([..${codes(numbers_in(self.tokens, self.ordered, s))}], ${RULES_FROM}) },
                 ) for s in self.sets.keys()],
             )
             .concat(self.jumps.map((j) -> self.jump_table(j, site)))
@@ -199,10 +204,7 @@ impl SyntaxCompiling {
     }
 
     /// The const a set is.
-    fn set(s: SyntaxSet) -> string { self.set_named(s.members()) }
-
-    /// The const the set of the tokens at the places `kinds` is.
-    fn set_named(kinds: List<int>) -> string { "${self.prefix}_set${self.sets.get(kinds)!}" }
+    fn set(s: SyntaxSet) -> string { "${self.prefix}_set${self.sets.get(s)!}" }
 
     /// The name of a fold's `part`: its fn, its tiers, which bind to the right — one fold a rule.
     fn fold_name(f: SyntaxFoldAt, part: string) -> string { "${self.prefix}_${part}_${self.spelled(f.rule)}" }
@@ -302,7 +304,7 @@ impl SyntaxCompiling {
     fn chosen(branches: List<SyntaxStep>, firsts: List<SyntaxSet>, empty: bool, decision: int) -> List<
         Stmts,
     > {
-        let starting = jump_of(self.tokens, firsts.map(it.members()))
+        let starting = jump_of(self.tokens, self.ordered, firsts)
         let own = decision - self.p.froms[self.rule].decision
         let taken = "taken${self.choices.get(starting.text())!}_${if decision < 0 { 0 } else { own + 1 }}"
         let whole = branches.find_index(it.whole()) ?? -1

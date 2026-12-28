@@ -2,13 +2,24 @@
 //! lists reads, wherever it is written inside it, as the parameter of the nearest binder that lists it — never as the
 //! name alone. So two fns of one definition each writing `T` write two types, each bound as its own fn says, and an
 //! impl's parameter is bound as its type's parameter at that place is. A trait's own parameters stay their names':
-//! `Self` reads them so in every trait's defaults.
+//! `Self` reads them so in every trait's defaults. `Self` read as a value is, in a trait, the type that takes it, and in an
+//! impl the type it is for.
 use @std.engine.encoding.{Encoded}
-use @std.syntax.{SyntaxBinder, SyntaxHead, SyntaxTree, SyntaxType, UNION, made_type}
-use avra.{AvraDecl, AvraFn_, AvraImpl_, AvraTparam, AvraTparams}
+use @std.syntax.{SyntaxBinder, SyntaxHead, SyntaxTree, SyntaxType, UNION, kind_set, made_type}
+use avra.{
+    AvraDecl,
+    AvraFn_,
+    AvraImpl_,
+    AvraPrimary,
+    AvraTparam,
+    AvraTparams,
+    parse_avra_rule_id_primary,
+}
 use features.generics.bounds.{bounds_in}
 use items.{
     AvraScheme,
+    SELF,
+    SELF_TYPE,
     avra_spelled,
     fns_held,
     impl_params,
@@ -31,9 +42,10 @@ export type AvraBinder = {
     bounded: List<List<SyntaxType>> = [],
 }
 
-/// The binders of a definition's tree, each before any it stands within.
+/// The binders of a definition's tree, each before any it stands within, and the type `Self` reads as where it is written as a
+/// value: a trait's own, whatever takes it, or the one its impl is for.
 @Encoded
-export type AvraBinders = { binders: List<AvraBinder> = [] }
+export type AvraBinders = { binders: List<AvraBinder> = [], itself: SyntaxType? = null }
 
 impl AvraBinder {
     /// The head its parameter `name` is.
@@ -66,7 +78,7 @@ impl AvraBinders {
     /// The layer the definition reads its type parameters in: each binder's own, with every trait that bounds it — a
     /// bound parameter known whole, with the members its traits declare and no other — and one a union bounds as a name
     /// standing over that union, read by its members.
-    fn declared() -> AvraDeclaredTypes { if self.binders.is_empty() { AvraDeclaredTypes {} } else { self.bound_layer() } }
+    fn declared() -> AvraDeclaredTypes { if self.binders.is_empty() && self.itself == null { AvraDeclaredTypes {} } else { self.bound_layer() } }
 
     /// What `declared` answers where a type parameter is bound. COST: no other definition comes here, so an edit of it types
     /// the generic ones again alone.
@@ -88,7 +100,15 @@ impl AvraBinders {
             shapes: shapes,
             whole: bounded.keys().concat(shapes.keys()),
             parameters: [b.head(p) for b in self.binders for p in b.params],
+            owned: self.selves(true),
+            aliases: self.selves(false),
         }
+    }
+
+    /// `Self` over the type it reads as, where that is a trait's own as `open` asks; nothing where it is not.
+    fn selves(open: bool) -> Map<SyntaxHead, AvraScheme> {
+        let t? = self.itself else { return {} }
+        if (t.head() == SELF_TYPE) == open { {SELF_TYPE: AvraScheme { ty: t, names: [] }} } else { {} }
     }
 }
 
@@ -98,7 +118,28 @@ impl AvraBinders {
 export fn binders_in(t: SyntaxTree, seen: AvraLayers, head: fn(string) -> SyntaxHead) -> AvraBinders {
     AvraBinders {
         binders: [b for s in statements(t) for d in [s.decl()] if d != null for b in statement_binders(t, d!, seen, head)],
+        itself: if self_valued(t) { statements(t).find_map((s) -> itself_in(t, s.decl(), seen, head)) } else { null },
     }
+}
+
+/// Whether `t` writes `Self` as a value.
+fn self_valued(t: SyntaxTree) -> bool {
+    t
+        .marked(kind_set([parse_avra_rule_id_primary]))
+        .any((n) -> AvraPrimary { tree: t, at: n }.name() == SELF)
+}
+
+/// The type `Self` is in the declaration `d`: in a trait, `Self`; in an impl, the type it is for, over what it writes, or over
+/// that type's own parameters where it writes none. None in any other.
+fn itself_in(t: SyntaxTree, d: AvraDecl?, seen: AvraLayers, head: fn(string) -> SyntaxHead) -> SyntaxType? {
+    if d?.trait_() != null { return made_type(SELF_TYPE) }
+    let i? = d?.impl_() else { return null }
+    let n? = i.target() ?? i.head() else { return null }
+    let bound = impl_binder(t, d!.at, i, seen, head)
+    let placed = bound?.placing({}) ?? {}
+    let own = written_scheme(avra_spelled(t, n.at).respelled((w) -> placed.get(w) ?? head(w)), [])
+        .ty
+    if bound == null || !own.args().is_empty() { own } else { made_type(own.head()!, bound!.params.map((p) -> made_type(bound!.head(p)))) }
 }
 
 /// The binders the declaration `d` holds: each of its fns', then its own.

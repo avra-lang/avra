@@ -1,0 +1,243 @@
+//! CODE TAKEN APART BY A QUOTE: `match c { quote { ${a} + ${b} } -> … }` over code in hand. The compiler lays beside a quote's
+//! text how it groups, so what a hole stands for is found where the quote was written, never by reading the text again:
+//! it is a stretch of the very template, its names still its writer's.
+//!
+//! LIMITS: text made code by hand, `name("a + b")`, is one word, and so is code read off a declaration, a field's default or a
+//! fn's body; and two pieces of code of the same words, grouped alike, are
+//! the same code, `{}` as a map and as a block among them.
+
+/// A quote in pattern position, as the code matched is asked for it: a word, a hole — `run` where it stands for the rest of
+/// a list — or what is grouped, `a + b * 2` being `a`, `+` and the group `b * 2`; a chain groups from its left.
+export enum Piece {
+    Word(text: string)
+    Hole(name: string, run: bool)
+    Group(parts: List<Piece>)
+}
+
+impl Piece {
+    /// The names of its holes, each once, in the order first met.
+    fn names() -> List<string> {
+        match self {
+            .Word(_) -> [],
+            .Hole(name, _) -> [name],
+            .Group(parts) -> parts.flat_map(it.names()).distinct(),
+        }
+    }
+}
+
+/// Code a quote takes apart: each hole's part is code again, to match or to fill a hole with.
+impl Quotable for Code {
+    fn quoted_parts(shape: Piece) -> List<Code>? {
+        let sides = sides_of(self.node)
+        mut bound: Map<string, Node> = {}
+        if sides.length != 1 || !met(shape, sides[0].at, bound) { return null }
+        [Code { node: bound.get(n)! } for n in shape.names()]
+    }
+}
+
+/// A part of code: the node it stands in, and where in the node's grouping; a node with none is one word, or nothing.
+type CodeAt = { node: Node, groups: List<int>, at: int }
+
+/// A part beside others, and the octets it takes of the text they stand in.
+type CodeSide = { at: CodeAt, from: int, to: int }
+
+/// What `node` holds side by side: one part where it is one piece of code.
+fn sides_of(node: Node) -> List<CodeSide> {
+    match node {
+        .Grouped(groups, made) -> when {
+            !groups.is_empty() -> sides_within(made, groups, 0, groups.length)
+            made is .Template(_, _, _, []) -> sides_of(made)
+            _ -> [alone(node)]
+        },
+        .Template(_, _, parts, fills) -> [s for k, p in parts for s in sides_of(Node.Name(p)).concat(if k < fills.length { sides_of(fills[k]) } else { [] })],
+        .Many(items) -> items.flat_map(sides_of(it)),
+        .Name(t) -> if t.trim().is_empty() { [] } else { [alone(Node.Name(t.trim()))] },
+        .Text(_) or .Int(_) or .Float(_) or .Bool(_) or .Interp(_, _) -> [alone(node)],
+    }
+}
+
+/// The node `n` as the one thing there is.
+fn alone(n: Node) -> CodeSide { CodeSide { at: CodeAt { node: n, groups: [], at: 0 }, from: 0, to: 0 } }
+
+/// What `node` groups, laid by hand of whole pieces side by side: from its left, so all but its last piece are one. Nothing where it
+/// is laid so by no one.
+fn sides_by_hand(node: Node) -> List<CodeSide> {
+    match node {
+        .Grouped([], .Template(_, _, parts, fills)) -> {
+            let last = fills.length - 1
+            if last < 2 { return sides_of(node.ungrouped()) }
+            let before = Node.Grouped(
+                [],
+                .Template("", 0, parts.take(last).concat([""]), fills.take(last)),
+            )
+            [alone(before), alone(.Name(parts[last].trim()))].concat(sides_of(fills[last]))
+        },
+        _ -> [],
+    }
+}
+
+/// What the grouping `groups` of `node` says stands side by side from its entry `from` up to `to`: a hole is what fills it.
+fn sides_within(node: Node, groups: List<int>, from: int, to: int) -> List<CodeSide> {
+    mut out: List<CodeSide> = []
+    mut i = from
+    while i < to {
+        let at = groups[i]
+        if groups[i + 1] < 0 {
+            for s in sides_of(filled(node, -groups[i + 1] - 1)) { out.push(CodeSide { at: s.at, from: at, to: at + 1 }) }
+        } else {
+            out.push(
+                CodeSide {
+                    at: CodeAt { node: node, groups: groups, at: i },
+                    from: at,
+                    to: groups[i + 1],
+                },
+            )
+        }
+        i = past(groups, i)
+    }
+    out
+}
+
+/// The entry of `groups` after the one at `i` and all it holds.
+fn past(groups: List<int>, i: int) -> int {
+    mut next = i + 2
+    while next < groups.length && groups[next] < groups[i + 1] { next = next + 2 }
+    next
+}
+
+/// What fills the hole `k` of the template `node`.
+fn filled(node: Node, k: int) -> Node {
+    match node { .Template(_, _, _, fills) -> fills[k], other -> other }
+}
+
+impl CodeAt {
+    /// What it groups; nothing where it is one word.
+    fn inside() -> List<CodeSide> { if self.groups.is_empty() { sides_by_hand(self.node) } else { sides_within(self.node, self.groups, self.at + 2, past(self.groups, self.at)) } }
+
+    /// It as a node of its own.
+    fn code() -> Node { if self.groups.is_empty() { self.node } else { stretch(self.node, self.groups, self.groups[self.at], self.groups[self.at + 1]) } }
+
+    /// Its words, in order.
+    fn words() -> List<string> {
+        let inside = self.inside()
+        if inside.is_empty() { [self.code().text().trim()] } else { inside.flat_map(it.at.words()) }
+    }
+}
+
+/// The octets `from` up to `to` of the template `node`, as a template of its own: its holes, its grouping and its home kept.
+fn stretch(node: Node, groups: List<int>, from: int, to: int) -> Node {
+    match node {
+        .Template(file, at, parts, fills) -> cut_out(file, at, parts, fills, groups, from, to),
+        other -> other,
+    }
+}
+
+/// The octets `from` up to `to` of a template's `parts`, as a template of its own.
+fn cut_out(
+    file: string,
+    at: int,
+    parts: List<string>,
+    fills: List<Node>,
+    groups: List<int>,
+    from: int,
+    to: int,
+) -> Node {
+    mut texts: List<string> = []
+    mut held: List<Node> = []
+    mut first = 0
+    mut begins = 0
+    for k, p in parts {
+        let ends = begins + p.length
+        if from <= ends && begins <= to {
+            if texts.is_empty() { first = k } else { held.push(fills[k - 1]) }
+            texts.push(p.substring([from - begins, 0].max()!, [to - begins, p.length].min()!))
+        }
+        begins = ends + 1
+    }
+    mut grouped: List<int> = []
+    for i in 0..groups.length / 2 {
+        let begin = groups[2 * i]
+        let end = groups[2 * i + 1]
+        if begin < from || begin >= to || end > to { continue }
+        grouped.push(begin - from)
+        grouped.push(if end < 0 { end + first } else { end - from })
+    }
+    .Grouped(grouped, .Template(file, if first == 0 { at + from } else { at }, texts, held))
+}
+
+/// Whether `code` is of the shape `shape`, what each hole stands for bound in `bound`.
+fn met(shape: Piece, code: CodeAt, mut bound: Map<string, Node>) -> bool {
+    match shape {
+        .Word(text) -> code.inside().is_empty() && code.words() == [text],
+        .Hole(name, run) -> binds(name, if run { run_of(code) } else { code.code() }, bound),
+        .Group(parts) -> all_met(parts, code, bound),
+    }
+}
+
+/// Whether what `code` groups is of the shapes `written`: one each, but for a hole that stands for the rest of its list.
+fn all_met(written: List<Piece>, code: CodeAt, mut bound: Map<string, Node>) -> bool {
+    let inside = code.inside()
+    let parts = if inside.length == written.length - 2 { comma_apart(written) } else { written }
+    let run = parts.find_index(it is .Hole(_, true))
+    let before = run ?? parts.length
+    let after = if run == null { 0 } else { parts.length - before - 1 }
+    if inside.length < before + after || run == null && inside.length != before { return false }
+    let rest = inside.length - after
+    for i in 0..before {
+        if !met(parts[i], inside[i].at, bound) { return false }
+    }
+    for i in 0..after {
+        if !met(parts[before + 1 + i], inside[rest + i].at, bound) { return false }
+    }
+    match parts.get(before) {
+        .Hole(name, _) -> binds(name, together(code, inside, before, rest), bound),
+        others -> true,
+    }
+}
+
+/// `parts` without the comma beside the hole that stands for the rest of their list: a list that has no rest writes none, as a
+/// quote filled with nothing there does.
+fn comma_apart(parts: List<Piece>) -> List<Piece> {
+    let run? = parts.find_index(it is .Hole(_, true)) else { return parts }
+    let comma = [run - 1, run + 1].find((i) -> i >= 0 && i < parts.length && parts[i] is .Word(","))
+    [p for i, p in parts if i != comma]
+}
+
+/// The entries `from` up to `to` of what `code` groups, `inside`, as one node: what a hole that stands for a stretch of a list binds.
+fn together(code: CodeAt, inside: List<CodeSide>, from: int, to: int) -> Node {
+    if from == to { return Node.Name("") }
+    if to - from == 1 { return run_of(inside[from].at) }
+    // one hole may hold more of the list than the stretch does
+    let shared = (i: int) -> i > 0 && i < inside.length && inside[i - 1].from == inside[i].from
+    if !code.groups.is_empty() && !shared(from) && !shared(to) { return stretch(code.node, code.groups, inside[from].from, inside[to - 1].to) }
+    Node.Template(
+        "",
+        0,
+        [""].concat([" " for _i in from + 1..to]).concat([""]),
+        [inside[i].at.code() for i in from..to],
+    )
+}
+
+/// `code` where a list goes on: what it lists, side by side, where it is a list; else itself.
+fn run_of(code: CodeAt) -> Node {
+    if !code.inside().any(it.at.words() == [","]) { return code.code() }
+    match code.code() { .Grouped(groups, made) -> .Grouped(groups.drop(2), made), other -> other }
+}
+
+/// Binds `name` to `node` in `bound`: whether it was unbound, or bound to the same code.
+fn binds(name: string, node: Node, mut bound: Map<string, Node>) -> bool {
+    let was? = bound.get(name) else {
+        bound.set(name, node)
+        return true
+    }
+    words_of(was) == words_of(node)
+}
+
+fn words_of(node: Node) -> List<string> { sides_of(node).flat_map(it.at.words()) }
+
+impl Node {
+    /// It without how its text groups.
+    fn ungrouped() -> Node {
+        match self { .Grouped(_, made) -> made, other -> other }
+    }
+}

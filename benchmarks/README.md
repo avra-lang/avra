@@ -217,6 +217,9 @@ read_floats_ms = { at = 3.56, task = "avra-35ol.215.2" }
 is at its target the line itself is refused, so what is owed only shrinks. Never raise a
 target or an `at` to fit.
 
+Two sides are timed over the same work: a part that makes something big hands it to the clock (`told_of`), or Avra lets
+go of it at its last read, inside the clock, where Rust does at the end of its fn.
+
 ### The G1 target against Go
 
 A `--gate` keeps the C floor AND judges each Avra row of the tasks against **Go's row

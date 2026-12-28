@@ -3,8 +3,9 @@
 //! meant tree, never of a file typed, so no lowering asks typing and brings a derived type back empty.
 use @std.engine.marks.{question}
 use @std.syntax.{SyntaxHead, SyntaxTree}
-use avra.{AvraBlock, AvraFn_, parse_avra_rule_id_ty}
+use avra.{AvraBlock, AvraFn_, AvraPrimary, parse_avra_rule_id_primary, parse_avra_rule_id_ty}
 use items.{
+    SELF,
     AvraSymbol,
     avra_home_of,
     avra_spelled,
@@ -44,16 +45,28 @@ fn fn_named(b: AvraBlock?, name: string) -> AvraFn_? {
     null
 }
 
-/// The places among `params` each type the body of `f` writes names, once each: none for a fn with no body.
+/// The places among `params` each type the body of `f` writes names, once each: none for a fn with no body, and a type it leaves unwritten
+/// names none.
 fn body_reads(f: AvraFn_, params: List<string>) -> List<int> {
     let b? = f.block() else { return [] }
     let t = b.tree
-    [i for x in (b.at - t.size(b.at) + 1)..(b.at + 1) if t.rule_of(x) == parse_avra_rule_id_ty for i in written_scheme(avra_spelled(t, x, params), params).ty.params()]
+    [i for x in (b.at - t.size(b.at) + 1)..(b.at + 1) if t.rule_of(x) == parse_avra_rule_id_ty for i in written_scheme(avra_spelled(t, x, params), params).ty.params() if i < params.length]
         .distinct()
 }
 
+/// Whether the body of `f` writes `Self`.
+fn names_self(f: AvraFn_) -> bool {
+    let b? = f.block() else { return false }
+    let t = b.tree
+    ((b.at - t.size(b.at) + 1)..(b.at + 1)).any(
+        (x) -> t.rule_of(x) == parse_avra_rule_id_primary &&
+            AvraPrimary { tree: t, at: x }.name() == SELF,
+    )
+}
+
 /// The body-read places of the static `symbol` a file's meant tree `t` declares, each name it writes placed by `placed` and a
-/// type where `types` says so; null where `t` declares no such member (so the caller may ask another file).
+/// type where `types` says so. `Self` is each parameter of the type an impl is for, and in a trait one past the trait's own. Null
+/// where `t` declares no such member (so the caller may ask another file).
 export fn local_body_reads(
     t: SyntaxTree,
     symbol: AvraSymbol,
@@ -67,13 +80,15 @@ export fn local_body_reads(
         let tr = decl.trait_()
         if tr != null && tr.name() == owner {
             let f? = fn_named(tr.block(), name) else { continue }
-            return body_reads(f, params_of(tr.tparams()))
+            let params = params_of(tr.tparams())
+            return body_reads(f, params).concat(if names_self(f) { [params.length] } else { [] })
         }
         let i? = decl.impl_() else { continue }
         let i_owner = (i.target() ?? i.head())?.ident()?.written() ?? ""
         if i_owner != owner || impl_instance_at(t, i.at, placed, types) != symbol.on { continue }
         let f? = fn_named(i.block(), name) else { continue }
-        return body_reads(f, impl_bound(i, types))
+        let bound = impl_bound(i, types)
+        return if names_self(f) { [k for k, _p in bound] } else { body_reads(f, bound) }
     }
     null
 }

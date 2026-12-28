@@ -2,7 +2,8 @@
 use @std.cli.{argv}
 use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.files.{EnginePlace}
-use @std.engine.marks.{definitions}
+use @std.engine.hash.{hash}
+use @std.engine.marks.{definitions, input, question}
 use @std.engine.store.{EnginePath, disk_store}
 use @std.io.{
     env,
@@ -18,10 +19,11 @@ use @std.io.{
 }
 use @std.link.{LINK_PACKAGE, LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
 use @std.link.flags.{LinkFlags}
+use @std.link.kept_library.{KEPT_BY, libraries_kept}
 use @std.link.units.{LinkUnit}
 use @std.test.{HostKind, write_file, must}
 use @std.path.{joined_path}
-use @std.process.{Env, Exit, cmd, parallel, this_program, tool_at}
+use @std.process.{Env, EnvPair, Exit, cmd, parallel, this_program, tool_at}
 use @std.time.{secs}
 
 /// A unit's C: its name, its text, its language, how hard it is compiled, and the fns it defines where they are not the one
@@ -253,7 +255,8 @@ fn elsewhere(out: string) {
     println("  elsewhere: ${ran("${out}.d/out", [])}")
 }
 
-/// Seventy units and what adds them, each `by` more.
+/// Seventy units and what adds them, each `by` more, beside data that makes their library a file of its own in the store: what is
+/// short lies among others there, and is let go only when most of them are.
 fn many(by: int) -> List<Unit> {
     let names = (0..70).map("u${it}")
     [
@@ -261,7 +264,9 @@ fn many(by: int) -> List<Unit> {
             "return ${names.map("${it}(n)").join(" + ")};",
             names.map("int ${it}(int);").join(" "),
         ),
-    ].concat(names.map((n) -> unit(n, "return n + ${by};")))
+    ]
+        .concat(names.map((n) -> unit(n, "return n + ${by};")))
+        .concat([unit("data", "static char held[1 << 20] = { 1 }; return held[n];")])
 }
 
 /// The image laid again, where it is owed: what it says then.
@@ -288,6 +293,43 @@ fn at_once(_out: string) {
         "  at once: ${[o for o in said if o.exit == Exit.Clean].length} done, ${beside(".standing${library_end()}").length} standing file, more than two moved: ${beside(".moved${library_end()}").length > 2}",
     )
 }
+
+/// The program linked by a put for each of `words`, in a process and a tree of its own: the library each left there.
+fn put(words: List<string>) -> List<Bytes> {
+    [put_by(w) for w in words]
+}
+
+fn put_by(w: string) -> Bytes {
+    must(
+        parallel(
+            [
+                cmd(this_program(), [w, base()]) with { env: Env.Inherit([EnvPair { name: KEPT_BY, value: "1" }]) },
+            ],
+            1,
+        ),
+    )
+    let left = [must(read_bytes(f)) for f in beside(".standing${library_end()}")].first() ?? ""
+        .bytes()
+    fresh_tree()
+    left
+}
+
+/// Puts that each lay a library of their own, the store then compacted, nobody else in it: whose of them it holds.
+fn puts_compacted() {
+    println("puts one after another, and the store compacted")
+    must(make_dirs(base()))
+    let left = put([MANY, MOVED, AGAIN])
+    let e = opened()
+    let went = e.compacted() != null
+    println(
+        "  compacted: ${went}, holds the library of each put: ${left.map((b) -> "${e.store.contains(hash(b))}").join(", ")}",
+    )
+    e.closed()
+    let _ = must(removed_tree(base()))
+}
+
+/// Each file of the image gone, the store left.
+fn fresh_tree() { for f in list_dir(base()) catch [] { if f.starts_with("out") { let _ = must(remove(joined_path(base(), f))) } } }
 
 /// The image beside this one, whose name begins with this one's.
 const OTHER: string = "out-b"
@@ -326,15 +368,42 @@ const LAYS: string = "lays"
 
 const WHOLE: string = "whole"
 
+const MORE: string = "more"
+
+const MANY: string = "many"
+
+const MOVED: string = "moved"
+
+const AGAIN: string = "again"
+
 /// The image linked by a process of its own: with the body `word` names, whole, or laid again.
 fn one_of_many(word: string) {
     let at = EnginePlace.Package("program").at(if word == OTHER { OTHER } else { "out" })
-    let _ = opened().answering(() -> done(word, asked(step_of(word)) with { at: at }))
+    let e = opened()
+    let _ = e.answering(
+        () -> if libraries_kept() { put_linked() } else { done(word, asked(step_of(word)) with { at: at }) },
+    )
+    if libraries_kept() {
+        e.kept_frontier("program")
+        e.closed()
+    }
 }
+
+/// What the put this process is one of links.
+@input
+fn word_put() -> string { argv()[0] }
+
+/// Whether it was linked, by a question as a build's is: what that question holds, its trace holds after it.
+@question
+fn put_linked() -> bool { done(word_put(), asked(step_of(word_put()))) }
 
 fn step_of(word: string) -> Step {
     if word == WHOLE { return Step { units: [answer("return 1;")], kind: LinkKind.Release } }
     if word == OTHER { return step([answer("return 70;")]) }
+    if word == MANY { return step(many(0)) }
+    if word == MOVED { return step(many(1)) }
+    if word == AGAIN { return step(many(2)) }
+    if word == MORE { return step([answer("return one(n);", ONE), unit("one", "return 9;")]) }
     step([answer("return ${if word == LAYS { "2" } else { word }};")])
 }
 
@@ -344,7 +413,12 @@ fn done(word: string, ask: LinkAsk) -> bool {
     match linked_image(ask) { .Ok(_) -> true, .Err(_) -> false }
 }
 
-if argv().length == 2 { one_of_many(argv()[0]) } else { for c in cases() { linked(c) } }
+if argv().length == 2 {
+    one_of_many(argv()[0])
+} else {
+    for c in cases() { linked(c) }
+    puts_compacted()
+}
 
 fn cases() -> List<Case> {
     [
@@ -563,6 +637,39 @@ fn cases() -> List<Case> {
         Case {
             said: "two images of one directory at once, and two links of one image by turns",
             steps: [step([answer("return 1;")]), Step { units: [answer("return 2;")], before: in_turn }],
+        },
+        Case {
+            said: "a tree with no library of its own, beside the one a put kept and the next one left",
+            steps: [
+                Step { units: [answer("return 4;")], before: (_out) -> { let _ = put(["3", "4"]) } },
+                Step { units: [answer("return 5;")], before: (_out) -> fresh_tree() },
+                step([answer("return 6;")]),
+            ],
+        },
+        Case {
+            said: "a tree that asks for no unit the library a put kept holds",
+            steps: [Step { units: [answer("return 4;")], before: (_out) -> { let _ = put([MORE]) } }],
+        },
+        Case {
+            said: "a tree linked around another library than the put's",
+            steps: [
+                Step {
+                    units: [answer("return 4;")],
+                    library: "return n;",
+                    before: (_out) -> { let _ = put(["4"]) },
+                },
+            ],
+        },
+        Case {
+            said: "a library a put laid anew, much having moved",
+            steps: [Step { units: many(1), before: (_out) -> { let _ = put([MANY, MOVED]) } }],
+        },
+        Case {
+            said: "a library no put kept",
+            steps: [
+                step([answer("return 4;")]),
+                Step { units: [answer("return 4;")], before: (_out) -> fresh_tree() },
+            ],
         },
         Case {
             said: "many at one image",

@@ -177,7 +177,8 @@ trunk_grown() { # <commit> <dir> <root>
 # the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
 # one build by a copy that ends in <word> asks for all of them. A FN ADDED AND CALLED asks what no build of the tree as it stands does, some
 # 5,000 questions, so one is put at the end of FN_IN, under a name of <word>'s, and taken back: whoever adds the first finds them, and a build that asks
-# after what is packed adds another, which would work them all again were they let go of. It fails at the first that does not build.
+# after what is packed adds another, which would work them all again were they let go of. Each image leaves its library in the store, for a tree
+# that has none of its own; one that looks whether a root holds all (`held`) asks as a lane does. It fails at the first that does not build.
 FN_IN=packages/avra3/src/objects.av
 pooled_built() { # <compiler> <dir> <scratch> <word>
   mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" FN_IN="$FN_IN" HELD_BY_ALL="$SETTINGS" bash -c '
@@ -185,6 +186,7 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
     cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
+    [ "$HELD_WORD" = held ] || export AVRA_LIBRARIES_KEPT=1
     built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
     specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
     built packages/avra3 packages/avra3 link=whole

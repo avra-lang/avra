@@ -17,12 +17,27 @@ export fn code_operand(c: Code) -> Node { one_value(c.node) }
 export fn chained(items: List<Code>, by: string) -> Code {
     if items.length < 2 { return items.first() ?? Code { node: Node.Name("") } }
     let between = items.drop(1).map((_i) -> " ${by} ")
-    Code { node: Node.Template("", 0, [""].concat(between).concat([""]), items.map(code_operand)) }
+    Code {
+        node: side_by_side(
+            Node.Template("", 0, [""].concat(between).concat([""]), items.map(code_operand)),
+        )
+    }
+}
+
+/// The template `made`, by hand of whole pieces, as one piece: it groups from its left, `a && b && c` being `a && b`, then `c`.
+fn side_by_side(made: Node) -> Node { .Grouped([], made) }
+
+/// Code, one after another where a list of it stands: a call's arguments, a list's elements, a payload — each its own
+/// node, so a template among them keeps the runs of its own text; one that holds nothing is a run that holds nothing.
+@fills(HoleSeat.Run)
+export fn code_run(xs: List<Code>) -> Node {
+    if xs.is_empty() { return Node.Name("") }
+    Node.Template("", 0, [""].concat([", " for _x in xs.drop(1)]).concat([""]), xs.map(it.node))
 }
 
 /// The node `n` as one operand: in parentheses where it is more than one word, so nothing beside it takes a part of it.
 fn one_value(n: Node) -> Node {
-    let text = match n {
+    let text = match n.ungrouped() {
         .Template(_, _, parts, fills) -> {
             let written = parts.join("_").trim()
             // a hole alone is what fills it
@@ -32,12 +47,12 @@ fn one_value(n: Node) -> Node {
         .Name(t) -> t.trim(),
         .Int(v) -> "${v}",
         .Float(v) -> "${v}",
-        .Text(_) or .Bool(_) or .Interp(_, _) or .Many(_) -> return n,
+        .Text(_) or .Bool(_) or .Interp(_, _) or .Many(_) or .Grouped(_, _) -> return n,
     }
     if stands_whole(text, false) { return n }
     // a comment that ends its text would take the closing parenthesis
     let close = if (text.split("\n").last() ?? "").contains("//") { "\n)" } else { ")" }
-    .Template("", 0, ["(", close], [n])
+    side_by_side(.Template("", 0, ["(", close], [n]))
 }
 
 /// Whether outside its brackets `text` is of names, numbers and the dots between them — a name, a number, a call, a path —

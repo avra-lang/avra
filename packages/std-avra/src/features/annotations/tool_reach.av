@@ -3,6 +3,7 @@
 //! files with the items it reads of each, and its print a sum over them (`@std/engine`'s `summed`): an edit works out its
 //! own file's part and the few runs that part stands in, once for every tool that takes it. A name is read of more than a tool
 //! runs, so its build says which fns its program reached: of any other the print holds the face alone.
+use @std.bits.{BitSet, bits_of}
 use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{EngineHash, hash}
 use @std.engine.marks.{question, whole}
@@ -81,17 +82,21 @@ enum AvraToolStep {
 }
 
 /// How much of a fn a tool takes.
-@Encoded
 enum AvraToolTake {
     Whole
     Face
     Nothing
 }
 
-/// What a tool takes of a file: its imports and the items `items`, or every item where that is none; and how much of each
-/// fn each item holds, all of every one where that is none.
+/// How much of each fn of a file a tool takes, the fns told by their places among those its items hold, in order: the words of the set
+/// taken whole, and of the set taken by their faces.
 @Encoded
-type AvraToolPart = { file: AvraPackageFile, items: List<AvraItemName>?, takes: List<List<AvraToolTake>>? = null }
+type AvraToolTakes = { whole: List<int>, faced: List<int> }
+
+/// What a tool takes of a file: its imports and the items `items`, or every item where that is none; and how much of each
+/// fn they hold, all of every one where that is none.
+@Encoded
+type AvraToolPart = { file: AvraPackageFile, items: List<AvraItemName>?, takes: AvraToolTakes? = null }
 
 /// WHAT A TOOL'S PROGRAM REACHED, as its build says it: the names asked of each file its code stands in, and each of its calls
 /// that comes to the world.
@@ -325,10 +330,28 @@ impl AvraToolHeld {
     }
 }
 
+/// `takes`, one a fn in its place.
+fn takes_of(takes: List<AvraToolTake>) -> AvraToolTakes {
+    let set = (of: AvraToolTake) -> bits_of([at for at, t in takes if t == of], takes.length).words
+    AvraToolTakes { whole: set(AvraToolTake.Whole), faced: set(AvraToolTake.Face) }
+}
+
+impl AvraToolTakes {
+    /// What it takes of the fn at `at`.
+    fn take(at: int) -> AvraToolTake {
+        when {
+            BitSet { words: self.whole }.has(at) -> AvraToolTake.Whole
+            BitSet { words: self.faced }.has(at) -> AvraToolTake.Face
+            _ -> AvraToolTake.Nothing
+        }
+    }
+}
+
 impl AvraToolItem {
-    /// The prints of what it holds, each of its fns as `takes` takes it by place, all of every one where that is none.
-    fn prints(takes: List<AvraToolTake>?) -> List<string> {
-        let fns = [p! for at, f in self.fns for p in [f.taken(if takes == null { AvraToolTake.Whole } else { takes![at] })] if p != null]
+    /// The prints of what it holds, each of its fns as `takes` takes it, the first of them at `from`; all of every one where that is
+    /// none.
+    fn prints(takes: AvraToolTakes?, from: int) -> List<string> {
+        let fns = [p! for at, f in self.fns for p in [f.taken(takes?.take(from + at) ?? AvraToolTake.Whole)] if p != null]
         if self.beside == null { fns } else { [self.beside!].concat(fns) }
     }
 }
@@ -338,8 +361,13 @@ impl AvraToolPart {
     @question
     fn print() -> EngineHash {
         let taken = self.taken_items()
-        let held = [p for at, i in tool_file_items(self.file.package, self.file.file) if i.import != null || (taken?.has(at) ?? true) for p in i.prints(if self.takes == null { null } else { self.takes![at] })]
-        hash([self.file.shown()].concat(held).join("\n").bytes())
+        mut held = [self.file.shown()]
+        mut from = 0
+        for at, i in tool_file_items(self.file.package, self.file.file) {
+            if i.import != null || (taken?.has(at) ?? true) { held.extend(i.prints(self.takes, from)) }
+            from = from + i.fns.length
+        }
+        hash(held.join("\n").bytes())
     }
 
     /// Where in its file each item it takes stands: none where it takes every one.
@@ -362,7 +390,7 @@ impl AvraToolPart {
             alone.has(f.name) -> AvraToolTake.Nothing
             _ -> AvraToolTake.Face
         }
-        self with { takes: tool_file_fns(self.file.package, self.file.file).map((fns) -> fns.map(take)) }
+        self with { takes: takes_of(tool_file_fns(self.file.package, self.file.file).flat_map((fns) -> fns.map(take))) }
     }
 
     /// Each name an item of its file answers to, and whether it takes one of that name.
@@ -706,7 +734,9 @@ impl AvraPackage {
         out
     }
 
-    /// What the program at `path` reached, as a tool's build says it, but its own files: its calls tell of those.
+    /// What the program at `path` reached, as a tool's build says it, but its own files: its calls tell of those. An edit
+    /// inside a body moves none of it, so it stands and no home is read for it.
+    @question
     fn tool_reached(path: string) -> AvraToolReached {
         AvraToolReached {
             files: [AvraToolReachedFile {

@@ -878,6 +878,8 @@ export enum Node {
     Interp(parts: List<string>, holes: List<Node>)
     /// several in one seat — arms, declarations, statements, binders
     Many(items: List<Node>)
+    /// a template and how its text groups, as pieces.av reads it: from its left, where it says nothing
+    Grouped(groups: List<int>, made: Node)
 }
 
 impl Node {
@@ -919,6 +921,7 @@ impl Node {
                 )
             },
             .Many(items) -> many_joined(items.map(it.pieces())),
+            .Grouped(_, made) -> made.pieces(),
             .Name(_) or .Text(_) or .Int(_) or .Float(_) or .Bool(_) -> [WovenPiece { text: self.leaf_text() }],
         }
     }
@@ -931,7 +934,7 @@ impl Node {
             .Int(v) -> int_spelled(v),
             .Float(bits) -> "${bits}",
             .Bool(b) -> "${b}",
-            .Template(_, _, _, _) or .Interp(_, _) or .Many(_) -> "",
+            .Template(_, _, _, _) or .Interp(_, _) or .Many(_) or .Grouped(_, _) -> "",
         }
     }
 }
@@ -966,46 +969,6 @@ fn opens(c: int) -> bool { c == 40 || c == 91 || c == 123 }
 /// Whether the code point `c` closes a bracket.
 fn closes(c: int) -> bool { c == 41 || c == 93 || c == 125 }
 
-/// `parts` with one separator beside each run that holds nothing taken out — the comma before it, else the one after:
-/// a run carries its own commas, so `f(a, ${..xs}, b)` over no `xs` reads `f(a, b)`.
-fn separated(parts: List<string>, fills: List<Node>) -> List<string> {
-    [unseparated(p, k, parts, fills) for k, p in parts]
-}
-
-/// The part `p` at `k` of `parts`, without the comma it ends in where the run after it holds nothing, and without the
-/// comma it starts with where the run before it holds nothing and the part before that keeps its own.
-fn unseparated(p: string, k: int, parts: List<string>, fills: List<Node>) -> string {
-    let after = k < fills.length && empty_run(fills[k]) && p.trim().ends_with(",")
-    let before = k > 0 &&
-        empty_run(fills[k - 1]) &&
-        !parts[k - 1].trim().ends_with(",") &&
-        p.trim().starts_with(",")
-    let tail = if after { p.substring(0, kept_length(p) - 1) } else { p }
-    if before { unled(tail.substring(first_kept(tail) + 1, tail.length)) } else { tail }
-}
-
-/// The length of `p` without the spacing it ends in.
-fn kept_length(p: string) -> int {
-    mut n = p.length
-    while n > 0 && spacing(p.char_code(n - 1)) { n = n - 1 }
-    n
-}
-
-/// `p` without the spacing it starts with.
-fn unled(p: string) -> string { p.substring(first_kept(p), p.length) }
-
-/// Where the first octet of `p` that is no spacing stands; its length where none is.
-fn first_kept(p: string) -> int { (0..p.length).find((i) -> !spacing(p.char_code(i))) ?? p.length }
-
-/// Whether the octet `c` is a space, a tab or a line's end.
-fn spacing(c: int) -> bool { blank(c) || c == 10 || c == 13 }
-
-/// The spaces and tabs the last line of `text` begins with — the `.` keeps an empty last line, which `split` drops.
-fn last_lead(text: string) -> string {
-    let line = (text + ".").split("\n").last() ?? ""
-    line.substring(0, lead(line))
-}
-
 /// An EXPRESSION template — what `quote { a + b }` answers.
 export type Code = { node: Node }
 /// A STATEMENT template — `quote { let a = 1 }`.
@@ -1028,22 +991,27 @@ export type Format = { node: Node }
 impl Code {
     fn text() -> string { self.node.text() }
     fn woven() -> Woven { self.node.woven() }
+    fn unwoven() -> Unwoven { Unwoven.Tree(self.node) }
 }
 impl Stmts {
     fn text() -> string { self.node.text() }
     fn woven() -> Woven { self.node.woven() }
+    fn unwoven() -> Unwoven { Unwoven.Tree(self.node) }
 }
 impl Rewrite {
     fn text() -> string { self.node.text() }
     fn woven() -> Woven { self.node.woven() }
+    fn unwoven() -> Unwoven { Unwoven.Tree(self.node) }
 }
 impl Arms {
     fn text() -> string { self.node.text() }
     fn woven() -> Woven { self.node.woven() }
+    fn unwoven() -> Unwoven { Unwoven.Tree(self.node) }
 }
 impl Decls {
     fn text() -> string { self.node.text() }
     fn woven() -> Woven { self.node.woven() }
+    fn unwoven() -> Unwoven { Unwoven.Tree(self.node) }
 }
 
 /// An identifier as code — a read of the name, where a bare string
@@ -1120,13 +1088,6 @@ export fn names_node(texts: List<string>) -> Node { Node.Many([Node.Name(t) for 
 /// Names, one after another where a list of them stands: a call's arguments, a pattern's payload.
 @fills(HoleSeat.Run, HoleSeat.Expression)
 export fn names_run(texts: List<string>) -> Node { Node.Name(texts.join(", ")) }
-/// Code, one after another where a list of it stands: a call's arguments, a list's elements, a payload — each its own
-/// node, so a template among them keeps the runs of its own text; one that holds nothing is a run that holds nothing.
-@fills(HoleSeat.Run)
-export fn code_run(xs: List<Code>) -> Node {
-    if xs.is_empty() { return Node.Name("") }
-    Node.Template("", 0, [""].concat([", " for _x in xs.drop(1)]).concat([""]), xs.map(it.node))
-}
 @fills(HoleSeat.Statement)
 export fn code_nodes(xs: List<Code>) -> Node { Node.Many([x.node for x in xs]) }
 @fills(HoleSeat.Statement)
@@ -1204,10 +1165,20 @@ impl Directive {
     fn text() -> string { self.woven().text }
 
     /// The declarations it makes, as source beside the runs of it its templates spell.
-    fn woven() -> Woven {
-        (self.source?.woven() ?? Woven { text: "" })
-            .inserted(0, if self.wraps { "@wraps\n" } else { "" })
-            .inserted(0, if self.twin == "" { "" } else { "@twins\nfn ${self.twin}() {}\n" })
+    fn woven() -> Woven { self.unwoven().woven() }
+
+    /// The declarations it makes, still to weave.
+    fn unwoven() -> Unwoven {
+        let marks = [
+            if self.twin == "" { "" } else { "@twins\nfn ${self.twin}() {}\n" },
+            if self.wraps { "@wraps\n" } else { "" },
+        ]
+        Unwoven.Joined(
+            [Unwoven.Text(Woven { text: marks.join("") })].concat(
+                if self.source == null { [] } else { [self.source!.unwoven()] },
+            ),
+            "",
+        )
     }
 }
 

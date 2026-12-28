@@ -47,6 +47,7 @@
 
 #include "avra_box.h"
 #include "avra_cores.h"
+#include "std_engine_times.h"
 
 int avra_lock_taken(int fd, int how, int again);
 void avra_lock_ended(int fd);
@@ -527,30 +528,6 @@ static void segment_scanned(Store* s, int64_t i) {
     s->scanned_octets += at - g->scanned;
     g->scanned = at;
     borrowed_closed(g);
-}
-
-/* Whether the process that made the file `name` is gone: a name begins with it. */
-static int maker_gone(const char* name) {
-    pid_t by = (pid_t)strtol(name, NULL, 10);
-    return by <= 0 || (kill(by, 0) != 0 && errno == ESRCH);
-}
-
-/* When the file or directory of `st` was last changed. */
-static struct timespec changed_at(const struct stat* st) {
-#ifdef __APPLE__
-    return st->st_mtimespec;
-#else
-    return st->st_mtim;
-#endif
-}
-
-/* How many seconds a segment that ends in no whole record stands unwritten before nobody is taken to be copying it in. */
-enum { TORN_STANDS = 3600 };
-
-/* Whether nobody writes the file open at `fd` any more, whoever holds it. */
-static int unwritten_since(int fd) {
-    struct stat st;
-    return fstat(fd, &st) == 0 && time(NULL) - changed_at(&st).tv_sec > TORN_STANDS;
 }
 
 /* Segment `i` read past what the tiers cover, and whether its writer is gone: one that wrote locks it while it lives.
@@ -1506,7 +1483,7 @@ int64_t avra_engine_store_refreshed(void* p) {
     if (stat(s->segments_dir, &st) != 0) return 0;
     struct timespec changed = changed_at(&st);
     if (changed.tv_sec != s->listed.tv_sec || changed.tv_nsec != s->listed.tv_nsec) {
-        s->listed = changed;
+        s->listed = time_past(changed) ? changed : (struct timespec){ 0 };
         return taken_in(s);
     }
     int64_t before = s->fresh.used;
