@@ -106,7 +106,7 @@ at_tree() {
 }
 # What this script may be told, which a command begun as root is told too, by name: a command line is read by every process
 # here and logged, so no value goes on one. No secret is among them: what needs one reads it where `secret` does.
-TOLD_ON=HOME,WARM_OVER,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_PACKS_MOST,WARM_SETTLED_S,WARM_HELD_S
+TOLD_ON=HOME,WARM_OVER,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_PACKS_MOST,WARM_SETTLED_S,WARM_HELD_S,WARM_ASKED_S
 # What root starts a command by to run as this user again.
 AS_ME=(setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups)
 # The command run as this user where <dir> stands at $TREE.
@@ -365,8 +365,8 @@ POOL_RELEASE=warm-trunk
 POOL_PART=${WARM_POOL_PART:-128m}; POOL_AT_ONCE=8; POOL_KEPT=3; POOL_AHEAD=6; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}; MOVES="--speed-limit 1000 --speed-time ${WARM_STILL_S:-30}"
 # How many seconds a put waits for the writers of a store to end.
 export SETTLED_S=${WARM_SETTLED_S:-60}
-# How many seconds a compiler is given to build itself from the root about to be put, which holds all it needs or is refused.
-HELD_S=${WARM_HELD_S:-300}
+# How many seconds a job of a store is given to end, and a compiler to build itself from the root about to be put, which holds all it needs or is refused.
+HELD_S=${WARM_HELD_S:-300}; ASKED_S=${WARM_ASKED_S:-$HELD_S}
 secret() {
   [ -z "${!1}" ] || { echo "${!1}"; return 0; }
   local p; p=$(pgrep -o -u "$(id -u)" -f "$W/boot.sh") || return 1
