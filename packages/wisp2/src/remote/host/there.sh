@@ -1356,7 +1356,7 @@ case $1 in
   trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
-  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
+  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;;
   store-beside) store_beside "$2" "$3" "${4:-}" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
   store_based) store_based "$2" ;;

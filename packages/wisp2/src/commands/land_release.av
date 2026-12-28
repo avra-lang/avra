@@ -1,0 +1,208 @@
+//! A LANDING'S RELEASE IS MADE AND TRIED AFTER IT, and holds nothing up: once its compiler is put and its table is made, a runner makes the release of the trunk's head and installs it on bare systems (`remote/host/release.sh`). A red one is told on the
+//! landing's task. It is given out to nobody: the pool keeps the last ones, encrypted.
+//!
+//! A ROW OR A LANDING'S TABLE COMES FIRST: none is begun while fewer than `FREE_LEAST` runners are free.
+//!
+//! ONE AT A TIME, AND THE NEWEST ALONE: whoever makes one goes on to the landing that came meanwhile, so another that finds it at work
+//! leaves it that, and one no runner has taken up yet gives way to a newer. A landing that moved nothing a release holds has none made.
+use @std.hash.{blake3_hex}
+use @std.io.{text_at}
+use @std.path.{joined_path}
+use @std.process.{Exit, this_program}
+use @std.time.{Duration, mins, now_ns, secs, sleep}
+use commands.children.{room_for}
+use commands.land_apart.{apart_named, ended_there, ended_told}
+use commands.land_debt.{last_landing}
+use commands.land_folder.{checkout_at, folder_gone}
+use commands.land_table.{task_told}
+use commands.steps.{git_told_over}
+use remote.asked.{UNREACHED, status_of}
+use remote.github.{RemoteStanding}
+use remote.locks.{lock_let_go, lock_taken}
+use remote.placing.{runner_free}
+use remote.room.{RemoteRoom}
+use remote.wire.{RemoteStatus}
+use runs.commit.{WispCommit}
+use runs.unkept.{kept_or_told}
+
+/// The task a release is made for.
+const TASK = "avra-35ol.222.8"
+
+/// Where it is kept which release was last tried here and what came of it, under the main checkout.
+const KEPT = "build/remote/release"
+
+/// How long one may take before another process may make the next, in seconds: longer than a runner is asked for and its work together.
+const MAKING_MOST_S = 14400
+
+/// How long a runner that is free is asked for, and how long lies between two askings.
+const ASKS: Duration = mins(120)
+const BETWEEN: Duration = secs(60)
+
+/// How many runners are free where one is taken for a release: what a row or a landing's table is given.
+const FREE_LEAST = 20
+
+/// What the runner said of it, brought home in the tree it was asked from.
+const SAID = "release.said"
+
+/// What came of the release of one commit.
+export enum Released {
+    /// It was tried on every system it is for, and `said` is what was said of that last.
+    Green(said: string)
+    /// It was not made, or went wrong on a system: `said` says where.
+    Red(said: string)
+    /// A newer landing stands, so nobody wants it.
+    Passed
+    /// It was not begun, or nobody heard what came of it.
+    Untried(why: string)
+}
+
+/// The key of the release of the commit `tip` of the repository at `tree`, by all that goes into one.
+export fn release_key(tree: string, tip: WispCommit) -> Result<string, string> { .Ok(release_key_of((git_told_over(tree, ["ls-tree", "-r", tip.of])?).split("\n"))) }
+
+/// That of the files `listed`, each as `git ls-tree` says it.
+export fn release_key_of(listed: List<string>) -> string {
+    blake3_hex(listed.filter((l) -> is_held(l.split("\t").last() ?? "")).join("\n").bytes())
+        .substring(0, 16)
+}
+
+/// Whether the file at `path` goes into a release: the compiler's and its libraries' sources, and what lays it and tries it.
+fn is_held(path: string) -> bool {
+    HELD.any((p) -> path.starts_with(p)) && !path.contains("/tests/")
+}
+
+const HELD = ["runtime/", "packages/std-", "packages/avra3/", "packages/pack/"]
+
+/// The release of the last landing on the trunk of the checkout at `tree`, and then of each that came meanwhile, made and tried where
+/// what it holds moved; what is red is told on `task`.
+export fn released_after(tree: string, task: string) {
+    let kept = joined_path(tree, KEPT)
+    let lock = "${kept}/lock"
+    mut done: WispCommit? = null
+    while true {
+        let last? = last_landing(tree) else { return }
+        if last.after == done { return }
+        match lock_taken(lock, MAKING_MOST_S) {
+            .Taken -> {},
+            .Held -> {
+                println("    a release is being made, and that of ${last.after.short()} after it")
+                return
+            },
+            .Unable(why) -> {
+                println("    !! NO RELEASE IS MADE of ${last.after.short()}: ${why}")
+                return
+            },
+        }
+        let said = released(
+            "${kept}/tried",
+            release_key(tree, last.after) catch "",
+            (key) -> made_and_tried(tree, last.after, key),
+            (why) -> red_told(task, why),
+        )
+        lock_let_go(lock)
+        if !said.is_empty() { println("    the release of ${last.after.short()}: ${said}") }
+        done = last.after
+    }
+}
+
+/// That a release is red said on `task`, and in the log where that could not be told.
+fn red_told(task: string, why: string) {
+    if task_told(
+        task,
+        "THE RELEASE OF THIS LANDING DID NOT COME OUT GREEN, which holds nothing up: ${why}",
+    ) is .Err(untold) {
+        println("    !! ${task} WAS NOT TOLD that its release is red: ${untold}")
+    }
+}
+
+/// What is said of the release `key` once `makes` came to one, and nothing where the file `kept` says that very one was tried before; one
+/// that was tried is written there, and a red one told by `tells`.
+export fn released(
+    kept: string,
+    key: string,
+    makes: fn(string) -> Released,
+    tells: fn(string) -> void,
+) -> string {
+    if key.is_empty() { return "!! NOT MADE: git does not say what goes into it" }
+    if (text_at(kept) ?? "").trim() == key { return "" }
+    match makes(key) {
+        .Green(said) -> {
+            let _ = kept_or_told(kept, "${key}\n")
+            said
+        },
+        .Red(said) -> {
+            let _ = kept_or_told(kept, "${key}\n")
+            tells(said)
+            "!! ${said}"
+        },
+        .Passed -> "a newer landing stands, whose own is made instead",
+        .Untried(why) -> "!! NOT TRIED, so the next landing has it made: ${why}",
+    }
+}
+
+/// The release `key` of the commit `tip` made and tried from a tree of its own, once enough runners are free: none is waited for in a
+/// queue, so no row and no table waits for the one it takes.
+fn made_and_tried(tree: string, tip: WispCommit, key: string) -> Released {
+    let place = apart_named("release")
+    let _ = checkout_at(tree, place, tip) catch why -> { return .Untried(why) }
+    let began = now_ns()
+    let came = asked_until(
+        () -> if spares_one(standing_now()) { asked_once(place, key) } else { null },
+        () -> last_landing(tree)?.after != tip,
+        () -> now_ns() - began < ASKS.ns,
+        () -> { sleep(BETWEEN) },
+    )
+    folder_gone(tree, place)
+    came
+}
+
+/// How each runner that is up stands; none where that is not told.
+fn standing_now() -> List<RemoteStatus?> {
+    let up = RemoteStanding.now() catch { return [] }
+    room_for(up.names.length)
+    let asked = [spawn status_of(n) for n in up.names]
+    [a.await for a in asked]
+}
+
+/// Whether so many of the runners that stand as `statuses` say are free that a release may take one.
+export fn spares_one(statuses: List<RemoteStatus?>) -> bool { statuses.filter(runner_free(it, .Whole)).length >= FREE_LEAST }
+
+/// What `asks` came to, asked again after `waits` where too few runners were free, while there `is_time` and it is not `passed`.
+export fn asked_until(
+    asks: fn() -> Released?,
+    passed: fn() -> bool,
+    is_time: fn() -> bool,
+    waits: fn() -> void,
+) -> Released {
+    while true {
+        if passed() { return .Passed }
+        let came? = asks() else {
+            if !is_time() { return .Untried("fewer than ${FREE_LEAST} runners were free all the while") }
+            waits()
+            continue
+        }
+        return came
+    }
+    .Passed
+}
+
+/// What one asking from the tree at `place` came to; nothing where the last free one was taken meanwhile.
+fn asked_once(place: string, key: string) -> Released? {
+    let words = ["remote", "run", "--whole", "--at-once", "--verbose", TASK, release_line(key)]
+    let ended = ended_there(place, this_program(), words) catch why -> { return .Untried(why) }
+    released_by(ended, text_at(joined_path(place, SAID)) ?? "")
+}
+
+/// What a runner does for it, its words left for whoever asked.
+export fn release_line(key: string) -> string { "set -o pipefail; bash packages/wisp2/src/remote/host/there.sh release-tried ${key} 2>&1 | tee ${SAID}" }
+
+/// What a run that `ended` so came to, by the words `said` it brought home: the runner's own last word, with each check that went wrong.
+export fn released_by(ended: Exit, said: string) -> Released? {
+    let lines = said.trim().split("\n")
+    let last = lines.last() ?? ""
+    if ended == Exit.Clean && last.starts_with("green: ") { return .Green(last) }
+    if ended == Exit.Code(UNREACHED.of) { return null }
+    if last.starts_with("RED: ") { return .Red([last, ..lines.filter(it.starts_with("WRONG"))].join("; ")) }
+    .Untried(
+        if ended == Exit.Clean { "it ended well and said no verdict" } else { "${ended_told(ended)}; it said last: ${last}" },
+    )
+}

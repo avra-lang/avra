@@ -1,5 +1,8 @@
 # THE POOL'S PACKS: a part of there.sh in a file of its own. A tree's there.sh reads it from beside itself; the one a runner starts with holds
 # it (`remote/publish.av`), so a runner is given no file more.
+# Whoever reads this file alone has no there.sh to say where it stands.
+SELF=${SELF:-$BASH_SOURCE}
+. "${SELF%/*}/release.sh" || { echo "packs.sh: its part release.sh cannot be read, so it answers nothing" >&2; exit 1; }
 # Of how many packs a root is made at the most before the next put is whole, which their size mostly says first; and how long a part that nothing names is taken for one of a put under way, in seconds.
 PACKS_MOST=${WARM_PACKS_MOST:-16}; PART_UNNAMED_S=3600
 # What each pack laid here brought, by its name.

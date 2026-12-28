@@ -1,0 +1,125 @@
+// A landing's release as a runner makes it: `host/release.sh` as there.sh runs it, over a tree whose install scripts only note what they are
+// given and a pool that is a folder.
+use @std.io.{list_dir, make_dirs}
+use @std.test.{must, same, write_file}
+
+/// A runner called `name` whose tree has install scripts: the one that makes a release ends by `$MADE`, and leaves an LLVM only where none
+/// stands signed by the key it is given; the one that tries it says `$TRIED` last and ends by `$BARE`.
+fn release_bench(name: string) -> string {
+    let at = laid_bench(name)
+    let install = "${at}/tree/packages/avra3/install"
+    must(make_dirs(install))
+    write_file("${at}/tree/runtime/a.c", "of the tree")
+    write_file(
+        "${install}/make.sh",
+        [
+            "TREE='packages runtime'",
+            "[ -f \"\${0%/packages/*}/runtime/a.c\" ] || exit 9",
+            "mkdir -p \$4/llvm \$4/newest",
+            "if cmp -s \$2 \$4/llvm/l1.tar.zst.sig; then echo the LLVM stood; else echo an LLVM was made; echo llvm > \$4/llvm/l1.tar.zst; cp \$2 \$4/llvm/l1.tar.zst.sig; fi",
+            "[ \"\${MADE:-0}\" = 0 ] || exit \$MADE",
+            "echo size 77 > \$4/newest/linux.list; echo of \$1 > \$4/install.sh",
+        ].join("\n"),
+    )
+    write_file(
+        "${install}/bare.sh",
+        "[ -f \$1/install.sh ] || exit 9; echo \"\${TRIED:-6 systems of 6 tried whole, 0 checks went wrong}\"; exit \${BARE:-0}",
+    )
+    at
+}
+
+/// What the runner at `at` says to `release-tried <key>` over `pool`, told `told` beside, and how it ended.
+fn released_there(at: string, pool: string, key: string, told: string = "") -> string {
+    there_all(
+        at,
+        "release-tried ${key}; echo by \$?",
+        "${by_pool(pool)}export DOCKER=false ${told}; ",
+    ).trim()
+}
+
+/// The names `pool` holds, the time taken out of none: a release's is its key.
+fn pool_of(pool: string) -> string { by_sh("ls ${pool} | paste -sd' ' -").trim() }
+
+/// The name the pool gives the LLVM of the bench: a key of what make.sh calls it.
+const LAID_BASE = "base-2804bad6fe94a55f.0"
+
+/// What an `openssl` that does not encrypt does: it fails, it hands on what it was given, and it says nothing and ends well.
+const UNENCRYPTED = ["exit 1", "cat", "cat > /dev/null"]
+
+/// What puts an `openssl` before the runner's at `at` that does `how` in place of encrypting.
+fn without_cipher(at: string, how: string) -> string {
+    write_file(
+        "${at}/bin/openssl",
+        "#!/bin/bash\nif [ \"\$1\" = enc ] && [ \"\$2\" != -d ]; then ${how}; else PATH=\${PATH#*:} exec openssl \"\$@\"; fi\n",
+    )
+    let _ = by_sh("chmod +x ${at}/bin/openssl")
+    "PATH=${at}/bin:\$PATH"
+}
+
+/// The files `pool` holds in its asset `name`, once it is decrypted.
+fn holds(pool: string, name: string) -> string {
+    bash(
+        "WARM_PACK_KEY=bench openssl enc -d -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY < ${pool}/${name} | tar tf - | grep -v '/\$' | sort | paste -sd' ' -",
+    ).trim()
+}
+
+spec "wisp2/remote, the release of a landing" {
+    given "a runner whose pool keeps none yet" {
+        let pool = pool_dir("release")
+        let at = release_bench("release-one")
+        let first = released_there(at, pool, "k1")
+        then "makes the LLVM and the release, tries it, says it is given out to nobody and ends well" {
+            same(
+                "${first.contains("an LLVM was made")} ${first.contains("green: 6 systems of 6 tried whole, 0 checks went wrong; 77 octets of k1, signed by the pool's own key and given out to nobody")} ${first.ends_with("by 0")}",
+                "true true true",
+            )
+        }
+        let stood = "${pool_of(pool)}; ${bash("grep -lE 'llvm|of k1' ${pool}/* | wc -l").trim()}"
+        then "leaves both in the pool, neither of which says what it holds, in its name or in itself" {
+            same(stood, "after-k1.0 ${LAID_BASE}; 0")
+        }
+        let keys = "${holds(pool, LAID_BASE)}; ${holds(pool, "after-k1.0")}"
+        then "the key that signs lies in the encrypted one of the LLVM alone" {
+            same(
+                keys,
+                "key.pem out/llvm/l1.tar.zst out/llvm/l1.tar.zst.sig; out/install.sh out/newest/linux.list out/tried",
+            )
+        }
+        let left = (list_dir("${at}/own") catch []).length
+        then "keeps nothing of it on the runner" { left == 0 }
+        let _ = by_sh("sleep 1")
+        let second = released_there(release_bench("release-two"), pool, "k2")
+        then "and another runner makes no second LLVM, since the key it is signed by came with it" { second.contains("the LLVM stood") && !second.contains("an LLVM was made") }
+        let _ = by_sh("sleep 1")
+        let red = released_there(
+            at,
+            pool,
+            "k3",
+            "BARE=1 TRIED='5 systems of 6 tried whole, 1 checks went wrong'",
+        )
+        then "one that is red says so last and ends so, and is kept for whoever looks" {
+            same(
+                "${red.contains("RED: 5 systems of 6 tried whole, 1 checks went wrong; 77 octets of k3")} ${red.ends_with("by 1")}",
+                "true true",
+            )
+        }
+        let two = pool_of(pool)
+        then "and only the last two stay" { same(two, "after-k2.0 after-k3.0 ${LAID_BASE}") }
+        for how in UNENCRYPTED {
+            let said = released_there(at, pool, "k5", without_cipher(at, how))
+            then "and one that was not encrypted is laid nowhere, is red by that, and what stood stays" {
+                same(
+                    "${said.contains("WRONG after-k5 was not encrypted, so it is laid nowhere")} ${said.contains("RED: ")} ${said.ends_with("by 1")} ${pool_of(pool)}",
+                    "true true true after-k2.0 after-k3.0 ${LAID_BASE}",
+                )
+            }
+        }
+        let none = released_there(at, pool, "k4", "MADE=1")
+        then "and where none was made that is said, and what stood stays" {
+            same(
+                "${none.contains("RED: no release was made of k4")} ${none.ends_with("by 1")} ${pool_of(pool)}",
+                "true true after-k2.0 after-k3.0 ${LAID_BASE}",
+            )
+        }
+    }
+}
