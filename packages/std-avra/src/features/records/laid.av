@@ -1,37 +1,72 @@
-//! WHAT FIELDS ARE WRITTEN INTO: a record's literal, a row of a table and a `with` each make a record, so a type that is
-//! laid out as anything else takes none.
+//! WHAT FIELDS ARE NAMED OF: a record's literal, a row of a table and a `with` each make a record, and a record's pattern
+//! takes one apart. A type that is laid out as anything else has no fields to name, nor has a name over a record: it is a
+//! type of its own, and its record is spelled by the record's own name.
 //!
-//! COST: one probe of how the type of each such value is laid out.
+//! COST: one probe of how the type of each such value is laid out; of one laid out as no record, what it stands over.
 use @std.syntax.{SyntaxType, head_named}
-use avra.{AvraStep, parse_avra_rule_id_record, parse_avra_rule_id_step}
-use items.{AvraCause}
+use avra.{
+    AvraStep,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_record_pattern,
+    parse_avra_rule_id_step,
+}
+use features.records.voices.{copied_of_other, fields_of_other}
+use items.{AvraVoice}
 use layouts.{LANGUAGE_TYPES}
 use laws.{AvraFault, law}
-use lowers.{unlaid}
 use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 
-/// The literal at `e` of `t`, of a type that is no record.
-@law(parse_avra_rule_id_record)
-fn literal_unlaid(t: AvraTypedFile, e: int) -> List<AvraFault> { t.unrecorded(e, t.typed.type_at(e)) }
+/// The literal at `e` of `t`, a statement of its own or not, of a type that is no record.
+@law(parse_avra_rule_id_record, parse_avra_rule_id_instance)
+fn literal_unlaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.unrecorded(e, t.typed.type_at(e), (names, over) -> fields_of_other(names, over, "fills"))
+}
+
+/// The pattern at `e` of `t`, taking apart by the name of a type that is no record.
+@law(parse_avra_rule_id_record_pattern)
+fn pattern_unlaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.unrecorded(e, t.typed.type_at(e), (names, over) -> fields_of_other(names, over, "takes"))
+}
 
 /// The `with` at `e` of `t`, over a value that is no record.
 @law(parse_avra_rule_id_step)
 fn update_unlaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if AvraStep { tree: t.meant.tree, at: e }.withed() == null { return [] }
     let before? = t.beside(e) else { return [] }
-    t.unrecorded(e, t.typed.type_at(before))
+    t.unrecorded(e, t.typed.type_at(before), copied_of_other)
 }
 
 impl AvraTypedFile {
-    /// The fault at `e` of fields written into a value of the type `ty`: none where it is a record, or where nothing read
-    /// here says how it is laid out.
-    fn unrecorded(e: int, ty: SyntaxType) -> List<AvraFault> {
+    /// The fault at `e` of fields named of the type `ty`, as `voice` says it of the names `ty` wears and the record they
+    /// stand over: none where it is a record, or where nothing read here says how it is laid out.
+    fn unrecorded(e: int, ty: SyntaxType, voice: fn(List<SyntaxType>, SyntaxType?) -> AvraVoice) -> List<
+        AvraFault,
+    > {
         let head? = ty.head() else { return [] }
-        let other = self.seen.lays_enum(head) ||
-            (!self.seen.lays_record(head) &&
-                LANGUAGE_TYPES.has(head.name()) &&
-                head == head_named(head.name()))
-        if other { [AvraFault { at: e, voice: unlaid(ty) with { cause: AvraCause.Law } }] } else { [] }
+        if self.seen.lays_record(head) { return [] }
+        let names = self.names_worn(ty, [])
+        let other = !names.is_empty() ||
+            self.seen.lays_enum(head) ||
+            LANGUAGE_TYPES.has(head.name()) && head == head_named(head.name())
+        if !other { return [] }
+        let over = self.seen.laying().seen(ty)
+        let recorded = over.head() != null && self.seen.lays_record(over.head()!)
+        [
+            AvraFault {
+                at: e,
+                voice: voice(
+                    if names.is_empty() { [ty] } else { names },
+                    if recorded { over } else { null },
+                ),
+            },
+        ]
+    }
+
+    /// Each name `ty` wears over what it stands over, outermost first, past `met`: none where it is no name's.
+    fn names_worn(ty: SyntaxType, met: List<SyntaxType>) -> List<SyntaxType> {
+        let under? = self.seen.laying().opened(ty) else { return met }
+        if met.contains(ty) { met } else { self.names_worn(under, met.concat([ty])) }
     }
 }

@@ -1,0 +1,52 @@
+// The keeper that has one task make a value is linked where two tasks could make it apart, and nowhere else.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use homes.{KEPT_SHARED}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+/// A module whose fn loops, and what `read` answers of the value `kept` that `declared` makes by it.
+fn looped(declared: string) -> string { "fn turned() -> int {\n    mut i = 0\n    while i < 3 { i = i + 1 }\n    i\n}\n${declared}\n" }
+
+/// Values a loop's tick may let two tasks make at once, each its own: a cell, a `state`, and a `once fn`'s.
+const APART: List<string> = [
+    "const kept: Cell<int> = Cell.new(turned())\nexport fn read() -> int { kept.get() }",
+    "state kept: int = turned()\nexport fn read() -> int { kept }",
+    "once fn kept() -> List<int> { [turned()] }\nexport fn read() -> int { kept().length }",
+]
+
+/// A const two tasks make alike.
+const ALIKE: string = "const kept: List<int> = [turned()]\nexport fn read() -> int { kept.length }"
+
+/// A program that has one task, and one that spawns another.
+const ONE: string = "let _ = read()\n"
+const MANY: string = "fn other() -> int { read() }\nlet t = spawn other()\nlet _ = t.await\n"
+
+/// Whether the program `main`, beside a module of `declared`, stands, links a scheduler, and links the keeper.
+fn linked(declared: string, main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/lib.av"), looped(declared))
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), "use lib.{read}\n${main}")
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/lib.av", "src/main.av"] })
+    let r = p.reached("src/main.av", null)
+    let units = [p.unit_read("src/main.av", at, null).unit for h in r.homes for at in p.reached_in("src/main.av", h.home, null)]
+    let keeps = units.any((u) -> u.symbol.head?.name() == KEPT_SHARED)
+    "stands ${r.stands}, scheduler ${r.waits}, keeper ${keeps}"
+}
+
+spec "the keeper a program links" {
+    then "makes a value two tasks could make apart, where the program links a scheduler" {
+        all_of([same(linked(d, MANY), "stands true, scheduler true, keeper true") for d in APART])
+    }
+    then "is no part of a program that links none" {
+        all_of([same(linked(d, ONE), "stands true, scheduler false, keeper false") for d in APART])
+    }
+    then "is no part of one whose tasks can only make the value alike" {
+        same(linked(ALIKE, MANY), "stands true, scheduler true, keeper false")
+    }
+}

@@ -1,0 +1,63 @@
+//! proves: a producer ends with the last value that holds its source, whatever that value is: a closure, a `dyn`, a slot emptied
+//! or written over. No type names a producer there, and no block holds its task.
+use @std.task.{Source}
+use @std.time.{ms, secs, sleep}
+
+state ended: int = 0
+state slot: Source<int>? = null
+
+fn feed() -> Source<int> {
+    produce<int>(0) {
+        defer { ended = ended + 1 }
+        yield 1
+        sleep(secs(60))
+    }
+}
+
+fn first(s: Source<int>) -> int { s.next() ?? 0 }
+
+trait Named {
+    fn id() -> int
+}
+type Holds = { s: Source<int> }
+impl Named for Holds {
+    fn id() -> int { first(self.s) }
+}
+fn as_dyn() -> dyn Named { Holds { s: feed() } }
+fn as_dyns() -> List<dyn Named> { [as_dyn(), as_dyn()] }
+fn closed() -> fn() -> int {
+    let s = feed()
+    () -> first(s)
+}
+
+/// How many producers `run` left ended once every task had its turn.
+fn left(run: fn() -> int) -> string {
+    ended = 0
+    let got = run()
+    sleep(ms(5))
+    "got ${got}, ended ${ended}"
+}
+
+println("closure: ${left(() -> closed()())}")
+println("dyn: ${left(() -> as_dyn().id())}")
+println("dyns: ${left(() -> as_dyns().map(it.id()).fold(0, (a, n) -> a + n))}")
+println(
+    "emptied: ${left(
+        () -> {
+            slot = feed()
+            let got = first(slot!)
+            slot = null
+            got
+        },
+    )}",
+)
+println(
+    "written over: ${left(
+        () -> {
+            slot = feed()
+            slot = feed()
+            slot = null
+            0
+        },
+    )}",
+)

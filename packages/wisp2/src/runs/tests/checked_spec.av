@@ -7,9 +7,11 @@ use @std.test.{must, same, write_file}
 use commands.steps.{printed, run_of}
 use measure.kept.{MeasureBook}
 use runs.checked.{store_linked}
+use runs.counted.{WispCounted}
 use runs.developed.{DEVELOPED_TURNS}
-use runs.landing.{WispLandingRun, WispLandingSide}
+use runs.landing.{WispLanded, WispLandingRun, WispLandingSide}
 use runs.landing_places.{LANDING_PLACES}
+use runs.second_copy.{copies_judged}
 use runs.workload.{WispPath}
 
 /// A stand-in for a compiler: it says beside its store what it was asked, and how many of the files the edits are made in hold an edit.
@@ -179,5 +181,57 @@ spec "the development builds of a landing's table" {
             .trim()
         let left = must(list_dir(joined_path(at, "after.pooled"))).length
         same("${why}${said("before")}\n${said("after")}\n${left}", "${all}\n${all}\n0")
+    }
+}
+
+/// A check of a library edit that ran `ran` instructions of its own; one that was not counted where none is given.
+fn library_check(ran: int?) -> WispLanded {
+    WispLanded {
+        side: .After,
+        edit: .Library,
+        took: 1,
+        peak: null,
+        done: null,
+        counted: if ran == null { null } else { WispCounted { ran: ran! * 2, own: ran!, cpu: 1, faults: 0 } },
+    }
+}
+
+/// Whether each row holds where the checks in the second copy ran `second` and those in the first `first`.
+fn copies_held(second: List<int?>, first: List<int?>) -> string {
+    copies_judged(second.map(library_check(it)), first.map(library_check(it)))
+        .map((r) -> "${r.row()} ${r.held()}")
+        .join("; ")
+}
+
+spec "a library edit in a second copy of the tree" {
+    then "is held to a twentieth more than in the first, whatever the first check of each ran" {
+        let told = "second copy first there, library changed true; second copy first back, library changed true"
+        same(
+            [
+                copies_held([14952, 5011, 5020], [7602, 5004, 5011]),
+                copies_held([14952, 6969, 7144], [6102, 4954, 4960]),
+            ].join("\n"),
+            "second copy, library changed true; ${told}\nsecond copy, library changed false; ${told}",
+        )
+    }
+    then "is refused where nothing was counted" {
+        copies_held([null, null, null], [null, null, null]).starts_with(
+            "second copy, library changed false",
+        )
+    }
+    then "is made and taken back in each copy over one store, which is let go of, and the first is left as it stood" {
+        let at = bench("copies")
+        let run = laid(at) with { home: joined_path(at, "before") }
+        let why = if run.copies_checked(run.after) is .Err(e) { e } else { "" }
+        let said = (text_at(joined_path(at, "after.store.copies.said")) ?? "nothing").trim()
+        same(
+            "${why}${said.split("\n").join(", ")} ${exists(joined_path(at, "after.store.copies"))}",
+            "${["check 1, check 0" for _n in 0..6].join(", ")} false",
+        )
+    }
+    then "is asked nowhere where the stores began with nothing" {
+        let run = laid(bench("copies-none"))
+        (run.copies_checked(run.after) catch why -> []).is_empty() &&
+            !exists(joined_path(run.after.at, "../after.store.copies.said"))
     }
 }

@@ -12,6 +12,7 @@ use @std.derive.{Words}
 use @std.meta.{derive, registry}
 use @std.relation.engine.{Table}
 use widths.{Widths}
+use flags.{RtFlag}
 use @std.relation.{codec}
 use ir.{listed, stable_word}
 
@@ -49,15 +50,6 @@ export fn rounding_code(r: Rounding) -> int {
 @derive(Saved)
 export enum UnOp { Not, ToInt(Rounding), ToFloat }
 
-/// A byte the runtime keeps about the running task, which compiled code
-/// reads in place: its unwind bit, and the tick the source sets so a
-/// checked back-edge can hear time passed.
-@registry
-@codec
-@Encoded
-@derive(Saved)
-export enum RtFlag { Unwinding, Tick, Frame, Heard }
-
 /// WHAT A LIST OPENED ONCE IS MET FOR, and so what must hold of it. `Read`: that it is there. `Set`: that a cell of it
 /// may be written with nothing to tell — it is no static data, no site observes it, and the cell keeps no mark. `Own`:
 /// that, and that one reference alone holds it.
@@ -69,27 +61,6 @@ export enum ViewUse { Read, Set, Own }
 
 /// The use's word in the IR's text.
 export fn view_word(u: ViewUse) -> string { match u { .Read -> "read", .Set -> "set", .Own -> "own" } }
-
-/// The runtime's own name for the flag's cell.
-export fn flag_symbol(f: RtFlag) -> string {
-    match f {
-        .Unwinding -> "avra_unwinding",
-        .Tick -> "avra_tick",
-        .Frame -> "avra_ctx_now",
-        .Heard -> "avra_ctx_heard_now",
-    }
-}
-
-/// The flag's word in the IR's text.
-export fn flag_word(f: RtFlag) -> string {
-    match f { .Unwinding -> "unwinding", .Tick -> "tick", .Frame -> "frame", .Heard -> "heard" }
-}
-
-/// What a read of the flag answers: a byte's bit as a truth, or the running task's frame as the word
-/// it is.
-export fn flag_layout(f: RtFlag) -> Layout {
-    match f { .Unwinding or .Tick -> Layout.Truth, .Frame or .Heard -> Layout.Word }
-}
 
 /// How the runtime tells a context's value apart where a running query hears it read — `avra_ctx_heard`'s second
 /// seat: by its word, by its text, or not at all.
@@ -302,74 +273,10 @@ export enum Ins {
     Owed(rs: List<Reg>, cells: List<Reg>)
 }
 
-/// `i` absorbed into `d` WHOLE — its variant, every number and every
-/// text, each sequence folded with its length — so two instructions
-/// that differ anywhere digest apart. `fingerprint`'s strong twin, for
+/// `i` absorbed into `d` WHOLE, as its saved octets — so two instructions that differ anywhere digest apart, and a variant
+/// written above another, of an instruction or of what one holds, moves no digest. `fingerprint`'s strong twin, for
 /// identities that outlive the process.
-export fn digest_ins(d: Digest, i: Ins) -> Digest {
-    let w = ins_words(i)
-    let numbers = w.ints.fold(
-        digest_int(digest_int(d, w.tag), w.ints.length),
-        (acc, n) -> digest_int(acc, n),
-    )
-    w.texts.fold(digest_int(numbers, w.texts.length), (acc, t) -> digest_text(acc, t))
-}
-
-/// An instruction's payload as words: its tag, its numbers (a register
-/// by its index, a list by its length then its members), its texts.
-type InsWords = { tag: int, ints: List<int>, texts: List<string> }
-
-fn ins_words(i: Ins) -> InsWords {
-    match i {
-        .ConstInt(dst, v) -> InsWords { tag: 0, ints: [dst.index, v], texts: [] },
-        .ConstFloat(dst, bits) -> InsWords { tag: 1, ints: [dst.index, bits], texts: [] },
-        .ConstStr(dst, s) -> InsWords { tag: 2, ints: [dst.index], texts: [s] },
-        .ConstBool(dst, v) -> InsWords { tag: 3, ints: [dst.index, if v { 1 } else { 0 }], texts: [] },
-        .Bin(dst, op, a, b) -> InsWords { tag: 4, ints: [dst.index, stable_word(op), a.index, b.index], texts: [] },
-        .Un(dst, op, src) -> InsWords { tag: 5, ints: [dst.index, stable_word(op), src.index], texts: [] },
-        .CallRtVoid(callee, args) -> InsWords { tag: 6, ints: indices(args), texts: [callee] },
-        .CallRt(dst, callee, args) -> InsWords { tag: 7, ints: [dst.index].concat(indices(args)), texts: [callee] },
-        .FrameBox(dst, room) -> InsWords { tag: 36, ints: [dst.index, room], texts: [] },
-        .FrameView(dst, list, lo, hi, cells) -> InsWords { tag: 38, ints: [dst.index, list.index, lo.index, hi.index, cells], texts: [] },
-        .Viewed(dst, box, need) -> InsWords { tag: 37, ints: [dst.index, box.index, stable_word(need)], texts: [] },
-        .Pack(dst, elems) -> InsWords { tag: 8, ints: [dst.index].concat(indices(elems)), texts: [] },
-        .Extract(dst, src, at) -> InsWords { tag: 9, ints: [dst.index, src.index, at], texts: [] },
-        .FnAddr(dst, sym) -> InsWords { tag: 10, ints: [dst.index], texts: [sym] },
-        .StaticAddr(dst, sym) -> InsWords { tag: 11, ints: [dst.index], texts: [sym] },
-        .OnceRead(dst, sym) -> InsWords { tag: 31, ints: [dst.index], texts: [sym] },
-        .OnceCommit(sym, value) -> InsWords { tag: 32, ints: [value.index], texts: [sym] },
-        .FlagRead(dst, flag) -> InsWords { tag: 34, ints: [dst.index, stable_word(flag)], texts: [] },
-        .ScopeEnter(tier) -> InsWords { tag: 12, ints: [stable_word(tier)], texts: [] },
-        .Cleanup(id) -> InsWords { tag: 35, ints: [id], texts: [] },
-        .ScopeExit(gives) -> InsWords { tag: 13, ints: if gives == null { [0] } else { [1, gives!.index] }, texts: [] },
-        .IfStart(cond) -> InsWords { tag: 14, ints: [cond.index], texts: [] },
-        .SwitchStart(selector, cases) -> InsWords { tag: 15, ints: [selector.index, cases.length].concat(cases), texts: [] },
-        .ArmEnd(gives) -> InsWords { tag: 16, ints: [gives.index], texts: [] },
-        .RegionEnd(dst, gives) -> InsWords { tag: 17, ints: [dst.index, gives.index], texts: [] },
-        .Call(dst, callee, args) -> InsWords { tag: 18, ints: [dst.index].concat(indices(args)), texts: [callee] },
-        .CallPtr(dst, f, args) -> InsWords { tag: 19, ints: [dst.index, f.index].concat(indices(args)), texts: [] },
-        .RetVal(r) -> InsWords { tag: 20, ints: [r.index], texts: [] },
-        .FnExit(gives) -> InsWords { tag: 21, ints: [gives.index], texts: [] },
-        .Alloca(dst) -> InsWords { tag: 22, ints: [dst.index], texts: [] },
-        .Load(dst, slot) -> InsWords { tag: 23, ints: [dst.index, slot.index], texts: [] },
-        .Store(slot, src) -> InsWords { tag: 24, ints: [slot.index, src.index], texts: [] },
-        .LoopStart -> InsWords { tag: 25, ints: [], texts: [] },
-        .LoopCond(c) -> InsWords { tag: 26, ints: [c.index], texts: [] },
-        .LoopEnd -> InsWords { tag: 27, ints: [], texts: [] },
-        .LoopJump(outward, again) -> InsWords { tag: 33, ints: [outward, if again { 1 } else { 0 }], texts: [] },
-        .Retain(r) -> InsWords { tag: 28, ints: [r.index], texts: [] },
-        .Release(rs) -> InsWords { tag: 29, ints: [r.index for r in rs], texts: [] },
-        .Owed(rs, cells) -> InsWords {
-            tag: 38,
-            ints: [rs.length].concat(indices(rs)).concat(indices(cells)),
-            texts: [],
-        },
-        .Ret(code) -> InsWords { tag: 30, ints: [code], texts: [] },
-    }
-}
-
-/// A register list as its length, then each index — one fixed arity.
-fn indices(rs: List<Reg>) -> List<int> { [rs.length].concat([r.index for r in rs]) }
+export fn digest_ins(d: Digest, i: Ins) -> Digest { digest_bytes(d, i.saved()) }
 
 /// `i` WITH EVERY REGISTER PASSED THROUGH `m` — every `Reg`-typed
 /// payload, destination and operands alike, one arm per variant
@@ -905,11 +812,7 @@ export fn same_ins_list(a: List<Ins>, b: List<Ins>) -> bool {
 /// compiler narrows at the argument and widens the answer with the
 /// sign the width names. A width word is a type NOWHERE else.
 ///
-/// APPEND-ONLY: a new kind goes at the END — the integer widths did,
-/// then `F64` when a float VALUE arrived to construct it. `F32` is
-/// the same edit again the day a seat needs it.
-/// Nothing reads the ordinal today; the rule is here so that if
-/// anything ever does, it inherits an order that never moved.
+/// A kind is kept by its name, so where one stands among the others says nothing.
 ///
 /// A new variant owes FOUR consumers, all in language/llvm.av, and
 /// the vocabulary check refuses a catch-all OR an `is .Variant` test at any

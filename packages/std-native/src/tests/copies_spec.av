@@ -1,0 +1,59 @@
+// A module holds a copy of each fn another object holds, for its callers to take in: one too long for any is told to every
+// pass of LLVM as one to leave alone, and one short enough is not.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.path.{joined_path}
+use @std.test.{must, same}
+use llvm.{Written, emit_index, emit_mode}
+use native.{Body, Lowered}
+use owned.{Owned}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+/// A fn that adds its seat to a sum `times` times.
+fn adding(name: string, times: int) -> Body {
+    Body {
+        name: name,
+        gives: null,
+        ins: [Ins.Bin(r(i + 1), Operation.Add, r(i), r(0)) for i in 0..times].concat(
+            [Ins.RetVal(r(times))],
+        ),
+        layouts: [Layout.Word for _i in 0..times + 1],
+        seats: [Layout.Word],
+        answer: Layout.Word,
+    }
+}
+
+/// Of the fns `own`, `short` and `long`, those left alone in the module that defines the first and holds a copy of the others.
+fn alone(short: int, long: int) -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-copies-${this_process()}.ll")
+    let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
+    let l = Lowered {
+        fns: [adding("own", 200), adding("short", short), adding("long", long)],
+        entry: entry,
+        externs: [],
+        statics: [],
+    }
+    let failure = emit_mode(
+        l,
+        emit_index(l),
+        path,
+        Owned.At([0], false),
+        Written.Text,
+        BuildTarget.Host,
+        [1, 2],
+    )
+    if failure != null { return "FAILED: ${failure!}" }
+    let lines = (read_text(path) catch { "" }).split("\n")
+    must(remove(path))
+    let groups = lines
+        .filter((l) -> l.starts_with("attributes #") && l.contains("optnone"))
+        .map(it.split(" ")[1])
+    [n for n in ["own", "short", "long"] for l in lines if l.starts_with("define ") && l.contains("${n}(") && groups.any((g) -> l.contains(" ${g} "))]
+        .join(" ")
+}
+
+spec "a copy of another object's fn" {
+    then "too long for a caller to take in is left alone, and neither a shorter one is nor the module's own fn" { same(alone(39, 40), "long") }
+}

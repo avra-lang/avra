@@ -1,8 +1,14 @@
 //! TASKS' LOWERING: `spawn`, `.await`, `channel`, `produce` and `yield`, over `@std/task`'s `open_channel`, and an await whose cancel is caught.
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue, made_args}
 use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
-use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, made_type, void_type}
-use avra.{AvraAwait_catch, AvraStmt}
+use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxTree, SyntaxType, made_type, void_type}
+use avra.{
+    AvraAwait_catch,
+    AvraSel_arm,
+    AvraStmt,
+    parse_avra_rule_id_sel_arm,
+    parse_avra_rule_id_step,
+}
 use calls.{AvraCallSite}
 use exits.{AvraLastAct, AvraLowering as ExitsLowering}
 use task_rows.{CANCEL, SETTLE, SETTLE_ALL, TASKS_RELEASED}
@@ -43,27 +49,26 @@ fn channel_open(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         let got? = cx.operand(e, args[0]) else { return null }
         got
     }
-    opened(cx, e, whole, cap)
+    task_called(cx, e, "open_channel", whole, [cap])
 }
 
-/// `produce<T>(cap) { body }`: a channel whose source carries the task running `body` with its sink, closing it when the
-/// body ends — the task held in the source's `work`, so the block binding the source settles it.
+/// `produce<T>(cap) { body }`: the source of a channel, fed by the task running `body` with its sink, which it closes when
+/// the body ends. The three steps are `@std/task`'s own.
 @lowering
 fn produced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let whole = cx.type_of(e)
     let elem? = whole.args().first() else { return cx.unlaid_at(e, whole) }
     let source_head? = whole.head() else { return cx.unlaid_at(e, whole) }
-    let channel_type = made_type(SyntaxHead.Named("Channel", source_head.home()), [elem])
+    let own = (name: string) -> made_type(SyntaxHead.Named(name, source_head.home()), [elem])
     let cap: Reg = if cx.nodes(args[0]).is_empty() {
         cx.word(0)
     } else {
         let got? = cx.operand(e, args[0]) else { return null }
         got
     }
-    let ch? = opened(cx, e, channel_type, cap) else { return null }
-    let sink_type? = cx.field_type(channel_type, "sink") else { return cx.unlaid_at(e, channel_type) }
-    let sink_layout? = avra_layout(sink_type, cx.laying) else { return cx.unlaid_at(e, sink_type) }
-    let sink? = cx.field_read(e, ch, channel_type, "sink", sink_layout) else { return null }
+    let ch? = task_called(cx, e, "fresh", own("Ch"), [cap]) else { return null }
+    let sink_type = own("Sink")
+    let sink? = task_called(cx, e, "sink_of", sink_type, [ch]) else { return null }
     let task? = cx.closed(
         e,
         [],
@@ -72,25 +77,9 @@ fn produced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         extra: [AvraCarried { ty: sink_type, value: sink }],
         ending: AvraLastAct { does: close_producer },
     ) else { return null }
-    let source_type? = cx.field_type(channel_type, "source") else { return cx.unlaid_at(e, channel_type) }
-    let source_layout? = avra_layout(source_type, cx.laying) else { return cx.unlaid_at(e, source_type) }
-    let source? = cx.field_read(e, ch, channel_type, "source", source_layout) else { return null }
-    let sf? = cx.fields(source_type) else { return cx.unlaid_at(e, source_type) }
-    let work_at = sf.names.index_of("work")
-    if work_at < 0 { return cx.unlaid_at(e, source_type) }
-    let work_type? = sf.type_at(work_at) else { return cx.unlaid_at(e, source_type) }
-    let work_layout? = avra_layout(work_type, cx.laying) else { return cx.unlaid_at(e, work_type) }
-    let work = cx.minted(work_layout, (r) -> Ins.CallRt(r, "avra_task_spawn", [task]))
-    mut values: List<Reg> = []
-    for i in 0..sf.names.length {
-        if i == work_at {
-            values.push(work)
-        } else {
-            let kept? = cx.field_kept(e, source, sf, i) else { return null }
-            values.push(kept)
-        }
-    }
-    cx.own_record(e, source_layout, values, source_type)
+    let l? = language_layout(TASK) else { return cx.unlaid_at(e, whole) }
+    let work = cx.minted(l, (r) -> Ins.CallRt(r, "avra_task_spawn", [task]))
+    task_called(cx, e, "produced", whole, [ch, work])
 }
 
 /// `yield value`: `send` into the producer's sink; a send that parks tests whether the producer was cancelled.
@@ -113,18 +102,17 @@ fn close_producer(cx: AvraLowering) {
     let _ = sink_called(cx, at, sink.ty, sink.value, "close", [])
 }
 
-/// `@std/task`'s `open_channel<T>` over the element `whole` holds, with `cap`.
-fn opened(cx: AvraLowering, e: int, whole: SyntaxType, cap: Reg) -> Reg? {
+/// `@std/task`'s generic fn `name`, over the element the type `whole` it answers holds, called with `xs`.
+fn task_called(cx: AvraLowering, e: int, name: string, whole: SyntaxType, xs: List<Reg>) -> Reg? {
     let head? = whole.head() else { return cx.unlaid_at(e, whole) }
     let elem? = whole.args().first() else { return cx.unlaid_at(e, whole) }
-    let open_head = SyntaxHead.Named("open_channel", head.home())
-    let open_name = cx.placed(open_head)
-    let open = open_name with { args: [elem] }
+    let placed = cx.placed(SyntaxHead.Named(name, head.home()))
+    let symbol = placed with { args: [elem] }
     cx.on_call.instances.push(
-        AvraInstanced { name: open_name, symbol: open, filling: [elem], names: ["'T"] },
+        AvraInstanced { name: placed, symbol: symbol, filling: [elem], names: ["'T"] },
     )
     let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
-    cx.called(e, open, made_args([cap]), l, "open_channel")
+    cx.called(e, symbol, made_args(xs), l, name)
 }
 
 /// The closure field `name` of the sink type `sink_type`, called with `xs`.
@@ -185,18 +173,6 @@ export impl AvraLowering {
     /// The tasks `j` names joined.
     fn settled(j: AvraJoined) {
         let held = if j.celled { self.minted(self.held_layout(j.task), (r) -> Ins.Load(r, j.task)) } else { j.task }
-        if j.owner != null && j.work != null {
-            let work? = self.field_read(0, held, j.owner!, "work", j.work!) else { return }
-            let live = self.present(work, true)
-            self.void_when(
-                live,
-                (cx) -> {
-                    cx.ins.push(Ins.CallRtVoid(CANCEL, [work]))
-                    cx.ins.push(Ins.CallRtVoid(SETTLE, [work]))
-                },
-            )
-            return
-        }
         if j.alone {
             self.ins.push(
                 Ins.CallRtVoid(TASKS_RELEASED, [held, self.word(if j.cut { 1 } else { 0 })]),
@@ -223,8 +199,36 @@ export impl AvraLowering {
     /// The owner a value of `t` is, seen through each name it wears: the type marked `@owns`; none where it is none.
     fn owner_of(t: SyntaxType) -> SyntaxType? { self.declared.wearer(t, OWNS) }
 
-    /// How the field `work` of the owner `owner` is laid out.
-    fn work_layout(owner: SyntaxType) -> Layout? { avra_layout(self.field_type(owner, "work")?, self.laying) }
+    /// The task the owner `v`, a value of `owner`, holds in its field `work`, or that what it holds there does; an absent one
+    /// where it holds none.
+    fn work_of(e: int, v: Reg, owner: SyntaxType) -> Reg? {
+        let t? = self.field_type(owner, "work") else { return self.unlaid_at(e, owner) }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let held? = self.field_read(e, v, owner, "work", l) else { return null }
+        let under? = self.owner_of(if t.nullable() { t.args()[0] } else { t }) else { return held }
+        let task? = language_layout(TASK) else { return self.unlaid_at(e, owner) }
+        self.chosen(
+            task,
+            self.present(held, t.nullable()),
+            (cx) -> cx.work_of(e, held, under),
+            (cx) -> cx.absent(task),
+        )
+    }
+
+    /// The owner `r`, a value of `t` — or the cell holding one, where `celled` — whose task is joined where the innermost
+    /// frame ends: cancelled first, and one a type of its own ends (`defer`) only where nothing else holds it by then.
+    fn owner_joining(r: Reg, t: SyntaxType, celled: bool) {
+        let owner? = self.owner_of(t) else { return }
+        let held = if celled { self.minted(self.held_layout(r), (at) -> Ins.Load(at, r)) } else { r }
+        let kids? = self.tasks_listed() else { return }
+        self.work_kept(0, held, owner, kids)
+        self.joined_where_ended(
+            AvraJoined { task: kids, many: true, cut: true, alone: self.laying.bears_ended(owner) },
+        )
+    }
+
+    /// A list of tasks a frame keeps to end, empty yet.
+    fn tasks_listed() -> Reg? { self.row_called("avra_array_sized", [self.word(TASKS_ROOM)], Layout.Boxed(BoxKind.List)) }
 
     /// The tasks `j` names joined where the innermost frame ends — and where a trap unwinds past, cancelled and joined
     /// there first: a block that fails cancels its children and joins them (docs/2026_09_22_FIBERS_DESIGN.md §0).
@@ -242,16 +246,27 @@ export impl AvraLowering {
     /// `r`, a value of `t` — or the cell holding one, where `celled` — joined where the innermost frame ends where it
     /// holds tasks.
     fn joining(r: Reg, t: SyntaxType, celled: bool = false) {
-        let many? = self.laying.tasks_held(t) else {
-            let owner? = self.owner_of(t) else { return }
-            let wl? = self.work_layout(owner) else { return }
-            self.joined_where_ended(
-                AvraJoined { task: r, many: false, celled: celled, owner: owner, work: wl },
-            )
-            return
-        }
+        let many? = self.laying.tasks_held(t) else { return self.owner_joining(r, t, celled) }
         self.joined_where_ended(AvraJoined { task: r, many: many, celled: celled })
     }
+
+    /// What the name `d` reads, bound to `r`: `r`, joined where the innermost frame ends where it holds tasks. A task
+    /// handed on by its name may be an owner's by then, whose it is to end: a list holds it for the name, so that end can
+    /// tell whether anything else does, and the name reads it there.
+    fn named_joining(r: Reg, d: int) -> Reg {
+        let t = self.type_of(d)
+        if t.nullable() || self.laying.tasks_held(t) != false || !self.hands_on(d) {
+            self.joining(r, t)
+            return r
+        }
+        let kids? = self.tasks_listed() else { return r }
+        self.ins.push(Ins.CallRtVoid("avra_tasks_push", [kids, r]))
+        self.joined_where_ended(AvraJoined { task: kids, many: true, alone: true })
+        self.slot_at(d, kids, self.word(0), self.held_layout(r)) ?? r
+    }
+
+    /// Whether a read of the name `d` hands its value on.
+    fn hands_on(d: int) -> bool { self.reads.any((r) -> r.value == d && goes_on(self.file.meant.tree, r.key)) }
 
     /// What the statement `s` left, `v`: where it is an expression standing alone that no `collect` gathers, the tasks
     /// it holds joined where the innermost frame ends — a task nothing binds is its block's, but where `s` ends the block
@@ -401,4 +416,14 @@ fn tasks_new(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 }
 
 /// The tasks a new owner has room for before it sheds the ones that ended.
-export const TASKS_ROOM: int = 4
+const TASKS_ROOM: int = 4
+
+/// Whether the value of the node `n` of `t` goes on to what stands around it: not where a member of it is asked, as
+/// `t.await` does, nor where an arm of a `select` waits for it.
+fn goes_on(t: SyntaxTree, n: int) -> bool {
+    let p? = t.around(n) else { return true }
+    if t.rule_of(p) == parse_avra_rule_id_sel_arm && AvraSel_arm { tree: t, at: p }.head()?.at == n { return false }
+    let parts = t.nodes_in(p)
+    if parts.is_empty() || parts == [n] { return goes_on(t, p) }
+    parts[0] != n || t.rule_of(parts[1]) != parse_avra_rule_id_step
+}

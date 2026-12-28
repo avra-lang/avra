@@ -6774,7 +6774,7 @@ const char* avra_main_cancelled_words(int64_t by) {
 }
 
 __attribute__((noinline, cold))
-static int32_t main_cancelled(void) {
+int32_t avra_main_cancelled(void) {
     int64_t by = avra_main_asker - 1;
     fflush(stdout);
     fputs("avra: ", stderr);
@@ -6783,14 +6783,7 @@ static int32_t main_cancelled(void) {
     return 1;
 }
 
-void avra_slots_ended(AvraTaskLocal* own) {
-    for (int i = 0; i < AVRA_TASK_SLOTS; i++) { avra_rc_release(own->slot[i]); own->slot[i] = NULL; }
-}
-
-int32_t avra_main_ended(int32_t code) {
-    avra_slots_ended(&avra_main_local);
-    return __builtin_expect(avra_main_asker != 0, 0) ? main_cancelled() : code;
-}
+void avra_slots_ended(AvraTaskLocal* own) { avra_slots_let_go(own); }
 
 __attribute__((noinline, cold, noreturn))
 static void slot_refused(void) { avra_trap(WORDS("a task has four slots, and this is none of them")); }

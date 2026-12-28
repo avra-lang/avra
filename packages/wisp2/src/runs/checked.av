@@ -28,6 +28,9 @@ const SETTLED_WITHIN: string = "20"
 /// The edits whose check is held: the one after a wide edit reads what builds left, and has no check here.
 const CHECK_PLACES: List<WispLandingPlace> = [p for p in LANDING_PLACES if p.edit != .AfterWide]
 
+/// The checks of a side as they begin: it over their own store, and those made where nothing changed.
+type WispChecking = { own: WispLandingSide, still: List<WispLanded> }
+
 /// A store at `at` begun as links to all that the one at `from` answered, which nothing asked over it writes to.
 export fn store_linked(from: WispPath, at: WispPath) -> Result<bool, string> {
     let by = "${at}.by"
@@ -42,26 +45,35 @@ impl WispLandingRun {
     /// The after's checks held to `book`. The before checks too where one is past its ceiling, since what it is past as well is not
     /// of this change.
     fn checks(book: MeasureBook) -> Result<List<MeasureJudged>, string> {
-        let after = self.checks_by(.After, self.after)?
+        let began = self.checks_begun(.After, self.after)?
+        let copies = self.copies_checked(began.own)?
+        let after = self.checks_by(.After, began)?
         let alone = ceilings_judged(after, book, .CheckCeiling)
-        if alone.all(it.held()) { return .Ok(alone) }
-        let before = self.checks_by(.Before, self.before) catch why -> {
+        if alone.all(it.held()) { return .Ok(alone.concat(copies)) }
+        let before = self.before_checked() catch why -> {
             println("  the before does not check it: ${first_refusal(why)}")
             []
         }
-        .Ok(ceilings_judged(after.concat(before), book, .CheckCeiling))
+        .Ok(ceilings_judged(after.concat(before), book, .CheckCeiling).concat(copies))
     }
 
-    /// The checks of `side`, which is `own`, where nothing changed and after each edit, over a store of their own that is let go of.
-    fn checks_by(side: WispSide, own: WispLandingSide) -> Result<List<WispLanded>, string> {
+    fn before_checked() -> Result<List<WispLanded>, string> { self.checks_by(.Before, self.checks_begun(.Before, self.before)?) }
+
+    /// The checks of `side`, which is `own`, begun over a store of their own.
+    fn checks_begun(side: WispSide, own: WispLandingSide) -> Result<WispChecking, string> {
         let apart = own with { store: "${own.store}.checks" }
         store_linked(own.store, apart.store)?
         // the first reads what only a build asked, and is no edit's
         let _ = self.checked(side, apart, .First)?
         let still = [self.checked(side, apart, .Nothing)? for _n in 0..CHECK_TURNS]
-        let edited = [c for p in CHECK_PLACES for c in self.checked_at(side, apart, p)?]
-        gone(apart.store)?
-        let all = still.concat(edited)
+        .Ok(WispChecking { own: apart, still: still })
+    }
+
+    /// The checks of `side` as they `began`, and those after each edit; their store is let go of.
+    fn checks_by(side: WispSide, began: WispChecking) -> Result<List<WispLanded>, string> {
+        let edited = [c for p in CHECK_PLACES for c in self.checked_at(side, began.own, p)?]
+        gone(began.own.store)?
+        let all = began.still.concat(edited)
         .Ok([least_checked(all.filter(it.edit == e)) for e in all.map(it.edit).distinct()])
     }
 
@@ -132,4 +144,4 @@ impl WispLandingRun {
 }
 
 /// The one of `turns` that ran the least of its own, or took the least where nothing was counted.
-fn least_checked(turns: List<WispLanded>) -> WispLanded { turns.sorted_by_key((b) -> b.counted?.own ?? b.took)[0] }
+export fn least_checked(turns: List<WispLanded>) -> WispLanded { turns.sorted_by_key((b) -> b.counted?.own ?? b.took)[0] }

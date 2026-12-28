@@ -7,7 +7,8 @@
 #                                             LIMIT how many seconds a check or a build may take (60)
 # WHAT A CASE OWES is its own file's word, the old compiler's, unless tools/laws/ruled.tsv rules it: case, owes (prints, warns,
 # traps, refuses, build, which a build refuses and no check can, or dropped, which is not judged), what (the print, `|` for a
-# line's end, what a trap says, or the law a warning or a refusal wears), why.
+# line's end, what a trap says, or the law a warning or a refusal wears), why, and where, for a refusal told at another place
+# than the old compiler's: <file>:<line>, the case's own where none is written.
 # A row's columns, a tab between:
 #   1 case   2 owes: refuses, build, warns, traps, prints, or lacks (the case's own files are not whole)   3 the law owed
 #   4 where, <file>:<line>
@@ -83,7 +84,7 @@ judge() {
     else
         owes=prints
     fi
-    owes=${ruling:-$owes}; [ "$ruling" = refuses ] && law=$(ruled "$name" 3)
+    owes=${ruling:-$owes}; [ "$ruling" = refuses ] && { law=$(ruled "$name" 3); where=$(ruled "$name" 5); place=${where:-$place}; }
     case $owes in prints|traps)
         if [ "$built" = 0 ]; then
             (cd "$app" && timeout 30 ${page:+node --no-warnings --experimental-wasm-jspi "$root/tools/wasm-node.mjs"} "$(head -1 "$at/image")" > "$at/ran" 2>&1 < /dev/null); ran=$?

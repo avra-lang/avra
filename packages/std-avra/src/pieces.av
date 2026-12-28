@@ -3,12 +3,20 @@
 //! moves nothing that names it.
 use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{EngineHash, hash}
-use @std.ir.{Ins, hosted_symbol, rt_links}
+use @std.ir.{Ins, RtFlag, hosted_symbol, rt_links}
 use features.ctxs.mod.{CONTEXT_READ}
 use features.defers.members.{LEFT}
 use features.externs.hosts.{left_to_host}
 use items.{AvraSpan, AvraSymbol}
-use lowers.{AvraInstanceCall, AvraInstanced, AvraNameCalled, AvraPiece, AvraUnit, called_by}
+use lowers.{
+    AvraInstanceCall,
+    AvraInstanced,
+    AvraNameCalled,
+    AvraPiece,
+    AvraUnit,
+    called_by,
+    without_ticks,
+}
 use package.{asked_by}
 
 /// A unit as a link knows it, sixteen octets long: the hash of the name its symbol spells, which no two share.
@@ -24,10 +32,10 @@ export fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes
 export enum AvraUnitPart { Own, Named(AvraUnitId) }
 
 /// A unit without its code: which it is, the units its code calls, those it asks, whether anything in it is refused,
-/// whether it calls a row of the scheduler's, the units a program that reaches it runs once its entry is done, among those it calls, and whether it is its
+/// whether it calls a row of the scheduler's, the units its code calls in a program that links a scheduler alone, the units a program that reaches it runs once its entry is done, among those it calls, and whether it is its
 /// definition's own (`AvraUnitPart`).
 @Encoded
-export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool, waits: bool = false, leaves: List<AvraSymbol> = [], own: bool = false }
+export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool, waits: bool = false, tasked: List<AvraUnitId> = [], leaves: List<AvraSymbol> = [], own: bool = false }
 
 /// What a definition asks of a program: the symbol declaring each fn its code asks and each instance it wants, the calls
 /// an instance of a generic makes of one, its units without their code, each fn it leaves to the host, by name, with
@@ -57,15 +65,30 @@ impl AvraUnit {
             s.dispatched == null
     }
 
+    /// The units its code calls whatever program links it, by name.
+    fn called_always() -> List<string> {
+        called_by(
+            if self.ins.any(reads_tasks) { self with { ins: without_ticks(self.ins) } } else { self },
+        )
+    }
+
+    /// Those it calls in a program that links a scheduler, and in no other.
+    fn called_tasked() -> List<AvraUnitId> {
+        if !self.ins.any(reads_tasks) { return [] }
+        let always = self.called_always()
+        [unit_id(n) for n in called_by(self).distinct() if !always.contains(n)]
+    }
+
     /// It without its code, `own` where it is its definition's own.
     fn without_code(own: bool) -> AvraUnitCalls {
         let leaves = [a.symbol for a in self.asked if a.symbol.field == LEFT]
         AvraUnitCalls {
             id: unit_id(self.symbol.spelled()),
-            calls: called_by(self).concat(leaves.map(it.spelled())).distinct().map(unit_id),
+            calls: self.called_always().concat(leaves.map(it.spelled())).distinct().map(unit_id),
             asks: ids_asked(self.asked),
             refused: !self.refused.is_empty(),
             waits: self.ins.any(row_waits),
+            tasked: self.called_tasked(),
             leaves: leaves,
             own: own,
         }
@@ -127,6 +150,9 @@ export fn ids_asked(asked: List<AvraNameCalled>) -> List<AvraUnitId> { asked.map
 
 /// Whether `i` reads what a caller set in force.
 export fn reads_context(i: Ins) -> bool { hosted_symbol(i) == CONTEXT_READ }
+
+/// Whether `i` asks if the program links a scheduler.
+fn reads_tasks(i: Ins) -> bool { match i { .FlagRead(_, flag) -> flag == RtFlag.Tasks, rest -> false } }
 
 /// Whether `i` calls a runtime row that is the scheduler's.
 export fn row_waits(i: Ins) -> bool {

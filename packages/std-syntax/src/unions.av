@@ -76,6 +76,38 @@ impl SyntaxSolving {
         members.filter((m) -> self.stands_over(m, own))
     }
 
+    /// Each literal, the term its default types: the left of each default that holds, a list's over what it lists as a number's.
+    mut fn literals_of() -> List<SyntaxLiteral> {
+        [SyntaxLiteral { slot: s, head: c.default_head() } for e in 0..self.tree.count() for c in self.holding[e] if c.pass == SyntaxPass.Defaults && !c.defaults_open() for s in self.sided(e, c.left)]
+    }
+
+    /// Whether `s` stands for a literal, its type still to be taken.
+    fn is_literal(s: int) -> bool { self.literals.any((l) -> self.terms.root(l.slot) == self.terms.root(s)) }
+
+    /// Whether `have` is the slot of a value spelled out, and `want` a name standing over its type. A name bound to one shares
+    /// its type and is no such value, so the node is asked, never the type.
+    fn spelled_over(have: int, want: int) -> bool {
+        let own? = self.terms.head(have) else { return false }
+        self.terms.head(want) != own &&
+            self.stands_over(want, own) &&
+            self.spelled.any((e) -> self.alone_as(e, have))
+    }
+
+    /// Whether `slot` is the node `e`'s, or one's around it that holds it alone and is of its type (`(P { x: 1 })`).
+    fn alone_as(e: int, slot: int) -> bool {
+        if self.slots[e] == slot { return true }
+        let at? = self.rule_node_around(e) else { return false }
+        self.operands(at).length == 1 &&
+            self.terms.root(self.slots[at]) == self.terms.root(self.slots[e]) &&
+            self.alone_as(at, slot)
+    }
+
+    /// The nearest node of a rule around `e`; none where `e` stands in none.
+    fn rule_node_around(e: int) -> int? {
+        let at? = self.tree.around(e) else { return null }
+        if self.tree.rule_of(at) == null { self.rule_node_around(at) } else { at }
+    }
+
     /// Whether the type `t` is a name standing over `own`, or over a union a value of `own` is a member of, through each name.
     fn stands_over(t: int, own: SyntaxHead?) -> bool {
         let shape = self.terms.seen(t, null)
@@ -158,12 +190,13 @@ impl SyntaxSolving {
         []
     }
 
-    /// What waits to fill what, as it stands now: kept until the next constraint is judged. Nothing is drawn where no value
-    /// awaits a named type.
+    /// What waits to fill what, as it stands now: kept until the next constraint is judged. A value read by its name awaits no
+    /// named type, and nothing is drawn where none does.
     mut fn drawn_beside() -> SyntaxDrawn {
         let named = self
             .expected
-            .concat(self.own_parts.map((p) -> waiting(p.at, p.have, p.want)))
+            .filter((x) -> !self.named_whole(x.at, x.have))
+            .concat([waiting(p.at, p.have, p.want) for p in self.own_parts if !p.held])
             .concat(self.beside.joins)
             .filter((x) -> self.members_of(self.present(x.want)).any((m) -> self.is_named(m)))
         let kept = (t: int) -> self.terms.root(self.present(t))
@@ -178,10 +211,11 @@ impl SyntaxSolving {
         drawn
     }
 
-    /// Each value that waits to fill another, or to flow into it, with that other.
+    /// Each value that waits to fill another, or to flow into it, with that other: a read of what may be absent hands on what it
+    /// holds, name and all.
     mut fn fits_waiting() -> List<SyntaxLater> {
-        let fills = self.pending.filter((p) -> p.constraint.mark == SyntaxMark.Fills)
-        [waiting(p.at, h, w) for p in fills for h in self.sided(p.at, p.constraint.left) for w in self.sided(p.at, p.constraint.right)]
+        let fills = self.pending.filter((p) -> p.constraint.mark.fills())
+        [waiting(p.at, h, w) for p in fills for h in self.sided(p.at, p.constraint.left) for w in self.sided(p.at, p.constraint.right) if p.constraint.mark == SyntaxMark.Fills || self.terms.head(w) == NULLABLE]
             .concat(self.later)
             .concat(self.flows)
     }

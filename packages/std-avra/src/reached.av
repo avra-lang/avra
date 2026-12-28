@@ -6,7 +6,7 @@ use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{engine, in_force}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.marks.{by_key, parallel, question}
-use @std.ir.{Ins, RtFlag}
+use @std.ir.{Ins, flag_scheduled}
 use @std.process.at_once.{cores_at_once}
 use ahead.{AvraPieceAhead, largest_first, text_length}
 use beside.{AvraProgramReach}
@@ -324,9 +324,9 @@ impl AvraHomeRuns {
     }
 }
 
-/// Whether `i` reads the scheduler's tick.
+/// Whether `i` reads a flag a program that links no scheduler never holds.
 fn reads_tick(i: Ins) -> bool {
-    match i { .FlagRead(_, flag) -> flag == RtFlag.Tick, rest -> false }
+    match i { .FlagRead(_, flag) -> flag_scheduled(flag), rest -> false }
 }
 
 /// A unit a symbol's code reaches: the definition it is of, over which instance, which of that one's units it is, and the
@@ -381,8 +381,10 @@ impl AvraPackage {
     @question
     fn entry_calls(path: string) -> AvraEntryCalls {
         let p = self.entry_piece(path)
+        let u = entry_unit(p.lowered)
         AvraEntryCalls {
-            calls: called_by(entry_unit(p.lowered)).distinct().map(unit_id),
+            calls: u.called_always().distinct().map(unit_id),
+            tasked: u.called_tasked(),
             piece: p.without_code(),
             own: ids_asked(p.lowered.asked),
             waits: p.lowered.ins.any(row_waits),
@@ -535,14 +537,14 @@ impl AvraPackage {
         let calls = units.answering_all(entry.calls)
         let base = units.reached_from(calls)
         let hosts = hosts_kept(self.hosted_body_symbols(path, on), units, base)?
-        let took = if hosts.is_empty() { base } else { units.reached_from(calls.concat(hosts)) }
+        let first = if hosts.is_empty() { base } else { units.reached_from(calls.concat(hosts)) }
+        let waits = entry.waits || first.any((u) -> units.waits(u))
+        let took = if waits { units.reached_tasked(first, units.answering_all(entry.tasked))? } else { first }
         mut unanswered = entry.own.filter((id) -> units.answering(id) == null).length
         mut refused = if entry.piece.refused { 1 } else { 0 }
-        mut waits = entry.waits
         mut leaves: List<AvraSymbol> = []
         for u in took {
             unanswered = unanswered + units.unanswered(u)
-            waits = waits || units.waits(u)
             let said? = units.said(u)? else { continue }
             if said.refused { refused = refused + 1 }
             leaves.extend(said.leaves)
@@ -659,7 +661,7 @@ impl AvraPackage {
 
     /// The word of each of `reached_in`, which says the run it is asked in (`cut_runs`): worked out where those moved.
     @question
-    fn reached_words(path: string, home: AvraPackageFile, on: AvraHost?) -> List<int> { self.reached_in(path, home, on).map((at) -> hash(at.saved()).high) }
+    fn reached_words(path: string, home: AvraPackageFile, on: AvraHost?) -> List<int> { self.reached_in(path, home, on).map(named_word) }
 
     /// The files the program at `path` reaches a unit of, in the order it first reaches each: `reached` told without its
     /// units.
@@ -919,10 +921,10 @@ export fn units_by_name(p: AvraPiece, at: AvraUnitAt) -> Map<string, AvraUnitAt>
 /// The unit `part` of a program's entry.
 export fn entry_at(part: AvraUnitPart) -> AvraUnitAt { AvraUnitAt { asked: AvraSymbol { head: null }, instance: null, part: part } }
 
-/// What a program's entry asks: the units its own code calls, those it asks, its file's units, and whether its own code
+/// What a program's entry asks: the units its own code calls, those it calls where the program links a scheduler, those it asks, its file's units, and whether its own code
 /// calls a row of the scheduler's.
 @Encoded
-export type AvraEntryCalls = { calls: List<AvraUnitId>, own: List<AvraUnitId>, piece: AvraPieceCalls, waits: bool }
+export type AvraEntryCalls = { calls: List<AvraUnitId>, tasked: List<AvraUnitId>, own: List<AvraUnitId>, piece: AvraPieceCalls, waits: bool }
 
 /// What is said of a program that does not stand for `f`, where building it said nothing of why.
 export fn fall_said(f: AvraFall) -> AvraVoice {
@@ -944,4 +946,10 @@ fn answered_twice(name: string, first: string, second: string) -> AvraVoice {
         cause: AvraCause.Defect,
         kind: voice_kind("reached.answered"),
     }
+}
+
+/// The word of the names `at` goes by: its definition's, its instance's, and which of that one's units it is.
+fn named_word(at: AvraUnitAt) -> int {
+    let part = match at.part { .Own -> "", .Named(id) -> id.of.spelled() }
+    hash("${at.asked.spelled()} ${at.instance?.symbol?.spelled() ?? ""} ${part}".bytes()).high
 }

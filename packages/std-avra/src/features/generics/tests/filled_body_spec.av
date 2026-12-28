@@ -1,0 +1,128 @@
+// A trait's own fn is held to what fills the trait where it is called or boxed, by a check as by a build.
+use @std.test.{all_of, same}
+use tests.prelude_support.{checked_beside, said_by_check}
+
+/// A program whose trait `Two<T>` writes the fn `both`, filled with a record nothing shows, and what uses it.
+fn using(both: string, use_: string) -> string {
+    [
+        "trait S { fn s() -> string }",
+        "fn bound<U: S>(x: U) -> string { x.s() }",
+        "fn worded(x: string) -> int { x.length }",
+        "type D = { v: int, w: int }",
+        "type H = { d: D, n: int }",
+        "trait Two<T> {",
+        "    fn got() -> T",
+        "    fn both() -> ${both}",
+        "}",
+        "impl Two<D> for H { fn got() -> D { self.d } }",
+        "let h = H { d: D { v: 1, w: 2 }, n: 1 }",
+        use_,
+    ].join("\n")
+}
+
+/// What a check says of a call of `both`, written `both`.
+fn called(both: string) -> string { said_by_check(using(both, "let _q = h.both()")) }
+
+/// A body showing a value of the trait's parameter.
+const SHOWN: string = "string { \"\${self.got()}\" }"
+
+spec "a trait's own fn, told of what fills it" {
+    then "each thing its body does with a value of the parameter is refused where the type cannot do it, and one no type does in the body" {
+        all_of(
+            [
+                same(called(SHOWN), "12:10 str_lit.unshown"),
+                same(called("string { \"\${[self.got()]}\" }"), "8:30 str_lit.unshown_shape"),
+                same(called("string { self.got().s() }"), "12:10 member.absent"),
+                same(called("int { [x for x in self.got()].length }"), "12:10 loop.unwalked"),
+                same(
+                    called("int { self.got()(1) }"),
+                    "12:10 this is called, and it is `D` — only a fn is called",
+                ),
+                same(
+                    called("int { worded(self.got()) }"),
+                    "12:10 this is `fn() -> D`, and `fn() -> string` is wanted here — the two cannot be one",
+                ),
+                same(
+                    called("string { [self.got()].join(\"\") }"),
+                    "12:10 this is `D`, and `string` is wanted here — the two cannot be one",
+                ),
+            ],
+        )
+    }
+    then "and each it does with `Self`" {
+        all_of(
+            [
+                same(called("string { \"\${self}\" }"), "12:10 str_lit.unshown"),
+                same(called("string { bound(self) }"), "12:10 generics.bound_unmet"),
+                same(called("string { self.s() }"), "12:10 generics.bound_unmet"),
+            ],
+        )
+    }
+    then "a value boxed takes it, called or not, and a call through a bound is the call that fills it" {
+        all_of(
+            [
+                same(said_by_check(using(SHOWN, "let _b: dyn Two<D> = h")), "12:22 str_lit.unshown"),
+                same(
+                    said_by_check(
+                        using(SHOWN, "fn made(h: H) -> List<dyn Two<D>> { [h] }\nlet _q = made(h)"),
+                    ),
+                    "12:38 str_lit.unshown",
+                ),
+                same(
+                    said_by_check(
+                        using(
+                            SHOWN,
+                            "fn go<A, X: Two<A>>(x: X, _a: A) -> string { x.both() }\nlet _q = go(h, h.d)",
+                        ),
+                    ),
+                    "13:10 str_lit.unshown",
+                ),
+            ],
+        )
+    }
+    then "a static read off `Self` is refused where it stands, called or not, and a method read off `self` is not" {
+        all_of(
+            [
+                same(
+                    said_by_check(
+                        "trait Two {\n    static fn got() -> int\n    static fn both() -> int { Self.got() }\n}",
+                    ),
+                    "3:35 generics.self_static",
+                ),
+                same(
+                    said_by_check(
+                        "trait Two {\n    fn got() -> int\n    fn both() -> int { self.got() }\n}",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "one nothing calls or boxes is refused nothing, nor one its type writes itself" {
+        all_of(
+            [
+                same(said_by_check(using(SHOWN, "let _q = h.got()")), "none"),
+                same(
+                    said_by_check(
+                        "type D = { v: int, w: int }\ntrait Two<T> {\n    fn got() -> T\n    fn both() -> string { \"\${self.got()}\" }\n}\nimpl Two<D> for D {\n    fn got() -> D { self }\n    fn both() -> string { \"own\" }\n}\nprintln(D { v: 1, w: 2 }.both())",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "what many calls of it meet is told once, by the call, the type and the line that asks" {
+        let said = checked_beside(
+            using(SHOWN, "let _q = [h.both(), h.both()]\nfn other(h: H) -> string { h.both() }"),
+        )
+        all_of(
+            [
+                same("${said.length}", "1"),
+                same(
+                    said[0].voice.labels.map(it.said).join("; "),
+                    "`both`, which `H` takes of `Two<D>`, asks it here",
+                ),
+            ],
+        )
+    }
+}

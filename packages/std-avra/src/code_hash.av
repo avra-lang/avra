@@ -14,6 +14,7 @@ use @std.engine.sums.{hash_joined, summed}
 use @std.graph.{components}
 use @std.text.{text_before}
 use calls.{called_name}
+use homes.{AvraPackage as HomedPackage}
 use host.{AvraHost}
 use items.{AvraPackageFile, AvraSourceFile, AvraSymbol}
 use @std.ir.{
@@ -22,7 +23,6 @@ use @std.ir.{
     Static,
     blake_key,
     digest_bytes,
-    digest_ins,
     digest_int,
     digest_key,
     digest_text,
@@ -33,7 +33,7 @@ use @std.ir.{
     static_syms,
     symbols_of,
 }
-use lowers.{AvraBuilt, AvraInstanced, AvraRelocation, AvraUnit, called_by}
+use lowers.{AvraBuilt, AvraInstanced, AvraUnit, called_by}
 use features.manifest.package.{AvraPackage as ManifestPackage}
 use features.manifest.shape.{AvraManifestRead, MANIFEST}
 use features.externs.hosts.{AvraPackage as HostsPackage}
@@ -41,6 +41,7 @@ use parks.{worldly}
 use package.{AvraDefiner, AvraPackage, AvraPart}
 use pieces.{AvraUnitId, AvraUnitPart, unit_id}
 use reached.{AvraHomeUnits, AvraUnitAt, AvraUnitBeneath, AvraUnitSpot}
+use registered.{AvraRelocation, digest_named}
 use walks.{way_to}
 
 /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
@@ -82,10 +83,8 @@ impl AvraUnit {
             .map(it.spelled())
             .concat([self.answer?.spelled() ?? "none"])
             .fold(new_digest(), digest_text)
-        let code = self.ins.fold(
-            laid,
-            (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))),
-        )
+        let ins = self.ins.map((i) -> resymbolled(i, (s) -> taken_out(s, units, statics)))
+        let code = digest_named(laid, ins, self.numbered)
         let called = self.calls_c()
         let foreign = if called.is_empty() { "" } else { " c ${c_beneath(package, called, hosts).join(" ")}" }
         AvraOwnCode {
@@ -629,7 +628,8 @@ impl AvraPackage {
 
     /// Each fn of the entry of the program at `path` that it asks the code hash of and that calls code of another file which comes
     /// to the world; what the entry's own fns read is the program's, and none of theirs. What is called through a value is reached
-    /// as what is called by name, since a fn's address and a `dyn` box's table name the units they hold.
+    /// as what is called by name, since a fn's address and a `dyn` box's table name the units they hold. What keeps a value
+    /// (`keeps`) is not walked.
     fn worldly(path: string, on: AvraHost?) -> List<AvraWorldly> {
         let homes = self.homes_reached(path, on)
         let told = homes.map((h) -> self.names_reached(path, on, h).units)
@@ -644,6 +644,7 @@ impl AvraPackage {
         mut called: Map<AvraUnitId, AvraUnitNames> = {}
         mut named: Map<AvraUnitId, AvraUnitNames> = {}
         for j, units in told {
+            if AvraPackage { name: homes[j].package }.keeps(homes[j].file) { continue }
             for u in units {
                 if homes[j] != entry { named.set(u.unit, u) } else if calls.contains(u.unit) { called.set(u.unit, u) }
             }

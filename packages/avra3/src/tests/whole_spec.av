@@ -1,0 +1,119 @@
+//! WHAT SHIPS IS ALL IT WAS CUT TO: no pack is made of a store that lost a record, and one that lost its own is refused by itself.
+use shipping.{Packing}
+use std_root.{STD_ROOT}
+use tested.{standing}
+use whole.{StoreFound, pack_found, pack_judged}
+use work.{ALONE, STORE}
+use @std.engine.engine.{Engine}
+use @std.engine.marks.{definitions}
+use @std.engine.packed.{EngineRecordKind}
+use @std.engine.placed.{STORE_PLACE}
+use @std.engine.print.{own_print}
+use @std.engine.shipped.{CUT, HOLDING, MADE_BY}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{exists, link, list_dir, make_dirs, read_bytes, renamed}
+use @std.process.{cmd, minimal, tool_at}
+use @std.test.{case_dir, must, same, write_file}
+
+/// A program built twice over the store `whole` of this file, an edit between the two, so what the second keeps rests on what the first wrote.
+once fn built() -> string {
+    let by = standing()
+    let given = minimal()
+        .with_var("HOME", case_dir())
+        .with_var(STD_ROOT, by.std)
+        .with_var(ALONE, "1")
+        .with_var(STORE_PLACE, "${case_dir()}/whole")
+    let root = "${case_dir()}/p"
+    write_file("${root}/avra.toml", "[package]\nname = \"@std/pack\"\nversion = \"0.0.1\"\n")
+    for n in 1..3 {
+        write_file("${root}/src/main.av", "fn one() -> int { ${n} }\n\nprintln(\"\${one()}\")\n")
+        let _ = must(
+            (cmd(tool_at("avra3", by.compiler), ["build", root]) with { env: given }).run(),
+        )
+    }
+    let whole = "${case_dir()}/whole/${STORE}"
+    "${whole}/${must(list_dir(whole))[0]}"
+}
+
+/// The files of the store at `from` that `given` lets through, linked to `into`.
+fn laid(from: string, into: string, given: fn(string) -> bool) {
+    for d in HOLDING {
+        let _ = must(make_dirs("${into}/${d}"))
+        for n in must(list_dir("${from}/${d}")) { if given("${d}/${n}") { let _ = must(link("${from}/${d}/${n}", "${into}/${d}/${n}")) } }
+    }
+}
+
+/// The segments of that store, the longest first: the first holds the run itself, the next only records it reaches.
+fn segments_of(store: string) -> List<string> {
+    must(list_dir("${store}/segments"))
+        .sorted_by_key(0 - must(read_bytes("${store}/segments/${it}")).length)
+        .map("segments/${it}")
+}
+
+/// What the making says of that store without `gone`, and whether a pack was laid.
+fn cut_without(name: string, gone: string) -> string {
+    let store = built()
+    let work = Packing {
+        std: standing().std,
+        at: "${case_dir()}/${name}",
+        root: store.split("/").last()!,
+    }
+    laid(store, work.store("whole").of, (f) -> f != gone)
+    let said = match work.cut("me", []) { .Ok(s) -> s, .Err(why) -> why }
+    "${said.starts_with("the store it is cut from is not whole: ")} ${said.contains(" records it reaches lie nowhere")} ${said.contains("the run that ships does not stand in it")} ${exists(work.pack())}"
+}
+
+/// That store cut to what always ships and laid as this process's pack, named `name`: where it lies.
+fn pack(name: string) -> string {
+    let at = "${case_dir()}/${name}"
+    let kinds: Map<EngineRecordKind, bool> = {}
+    let store = disk_store(EnginePath("${at}/${STORE}"))
+    let whole = disk_store(EnginePath(built()))
+    let packed = Engine.opened(whole, definitions()).looked_over().packed_into(store, kinds)
+    packed.holds.freed()
+    whole.closed()
+    store.closed()
+    write_file("${at}/${MADE_BY}", own_print() ?? "")
+    write_file("${at}/${CUT}", must(pack_found(at, aside(name))).cut_to())
+    at
+}
+
+/// Where a pack named `name` is looked at.
+fn aside(name: string) -> EnginePath { EnginePath("${case_dir()}/judged/${name}") }
+
+/// What is said of the pack at `at`: its refusal's first words, or that it was cut without some records and lost none.
+fn told(at: string) -> string {
+    match pack_judged(at, aside("told")) {
+        .Ok(said) -> if said.contains(" 0 records kept frontiers reach lie nowhere") &&
+            said.contains(" more it began without") { "whole" } else { said },
+        .Err(why) -> "refused: ${why}",
+    }
+}
+
+spec "what ships with a compiler, looked at by itself" {
+    then "is whole, and says how many records it was cut without" { same(told(pack("whole-pack")), "whole") }
+    then "is refused with its segments gone, though no record of it is left to name them" {
+        let at = pack("bare-pack")
+        let _ = must(renamed("${at}/${STORE}/segments", "${at}/gone"))
+        same(
+            "${told(at).starts_with("refused: 0 records lie in it, and it was cut without 0, where it was made so that ")}",
+            "true",
+        )
+    }
+    then "is refused where it does not say what it was cut to" {
+        let at = pack("untold-pack")
+        let _ = must(renamed("${at}/${CUT}", "${at}/gone"))
+        same("${told(at).starts_with("refused: it does not say what it was cut to")}", "true")
+    }
+}
+
+spec "a store that lost a record" {
+    then "is cut to no pack, whether its run stands without them or went too" {
+        let segments = segments_of(built())
+        same(
+            "${cut_without("records", segments[1])}, ${cut_without("run", segments[0])}",
+            "true true true false, true false true false",
+        )
+    }
+    then "and is one that stands where it lost none" { same("${StoreFound.at(EnginePath(built())).whole.stands()}", "true") }
+}

@@ -5,9 +5,11 @@
 //!
 //! So does a name a binder gives (`for d in dogs`, `.Ok(d)`, `let d? = …`), whose binder is met after the body that reads it.
 //!
-//! WHAT NO VALUE SAYS, THE SEAT DOES: the part of an empty list, what a literal fn takes, and the name a literal goes by
-//! where the seat's part is a name standing over the literal's type. So does a list whose items are of two types, which has
-//! none of its own. And a value made right in the seat takes the seat's.
+//! A NAME OVER A TYPE IS SUCH A WIDER SEAT: a literal made right in it is of the name, one a `let` holds is of its own type,
+//! which the name refuses.
+//!
+//! WHAT NO VALUE SAYS, THE SEAT DOES: the part of an empty list, and what a literal fn takes. So does a list whose items
+//! are of two types, which has none of its own. And a value made right in the seat takes the seat's.
 //!
 //! COST: nothing where each part is known when it is met, or the seat's part is no wider type; else one walk of the names
 //! read in the value and one of the nodes, for the one that makes it.
@@ -15,8 +17,8 @@ use notation.{SyntaxMark}
 use types.{FN, NULLABLE, UNION}
 
 /// What fills a seat at node `at`, or a part of it, `have`, waiting for its own value to meet the seat or its part, `want`;
-/// and the two whole types, for whoever says why they do not fit.
-type SyntaxOwnPart = { at: int, have: int, want: int, value: int, seat: int }
+/// the two whole types, for whoever says why they do not fit; and whether a name holds the value (`held`).
+type SyntaxOwnPart = { at: int, have: int, want: int, value: int, seat: int, held: bool }
 
 impl SyntaxSolving {
     /// Whether `have`, of the value `value` that fills `seat` at `e`, is left to its own value before it meets `want`: kept, where
@@ -24,11 +26,14 @@ impl SyntaxSolving {
     mut fn left_to_value(e: int, have: int, want: int, value: int, seat: int) -> bool {
         if self.terms.head(have) != null || self.terms.is_refused(have) || !self.widens(want) { return false }
         let from = self.flowing_into(have)
+        let over = self.holds_name(want)
+        let of_name = self.named_whole(e, from) || self.named_whole(e, value)
         let named = (self.read_by_name(e, have) || self.read_by_name(e, from)) &&
-            self.yet_said(from)
+            (!over || of_name) &&
+            self.yet_said(from, over)
         if !named && (self.beneath || !self.given_by_member(have)) { return false }
         self.own_parts.push(
-            SyntaxOwnPart { at: e, have: have, want: want, value: value, seat: seat },
+            SyntaxOwnPart { at: e, have: have, want: want, value: value, seat: seat, held: named },
         )
         true
     }
@@ -66,12 +71,19 @@ impl SyntaxSolving {
         false
     }
 
-    /// Whether a value of another type fills the type `want`, or some part of it, made a wider one there. A fn's own parts
-    /// aside: a literal fn takes them from the seat.
+    /// Whether `want`, or some part of it, is a name standing over a type, a fn's own parts aside.
+    fn holds_name(want: int) -> bool {
+        self.is_named(want) ||
+            self.terms.head(want) != FN && self.terms.arguments(want).any(self.holds_name)
+    }
+
+    /// Whether a value of another type fills the type `want`, or some part of it, made a wider one there, or a literal alone
+    /// does, as it does a name. A fn's own parts aside: a literal fn takes them from the seat.
     fn widens(want: int) -> bool {
         let head? = self.terms.head(want) else { return false }
         if head == NULLABLE { return self.terms.head(self.terms.arguments(want)[0]) != FN }
         head == UNION ||
+            self.is_named(want) ||
             self.lift_into(head) != null ||
             head != FN && self.terms.arguments(want).any(self.widens)
     }
@@ -84,11 +96,20 @@ impl SyntaxSolving {
         )
     }
 
-    /// Whether something is still to say what the open class of `t` is: a value that fills it by the rule of the node that
-    /// makes it, what such a node, a literal, holds, or, for a part, a literal or a node waiting whose type it is.
-    mut fn yet_said(t: int) -> bool {
+    /// Whether the class of `t` is the whole type of a name read at the node `e` or within it.
+    fn named_whole(e: int, t: int) -> bool {
         let at = self.terms.root(t)
-        if self.beneath &&
+        self.names.any(
+            (n) -> n > e - self.tree.size(e) && n <= e && self.terms.root(self.slots[n]) == at,
+        )
+    }
+
+    /// Whether something is still to say what the open class of `t` is: a value that fills it by the rule of the node that
+    /// makes it, what such a node, a literal, holds, or, for a part or what meets a name (`named`), a literal
+    /// or a node waiting whose type it is.
+    mut fn yet_said(t: int, named: bool) -> bool {
+        let at = self.terms.root(t)
+        if (self.beneath || named) &&
             (self.literals.any((l) -> !l.given.get() && self.terms.root(l.slot) == at) ||
                 self.pending.any((p) -> self.terms.root(self.slots[p.at]) == at)) { return true }
         self.binder_says(at) || !self.fillings(at).is_empty()
@@ -153,11 +174,13 @@ impl SyntaxSolving {
         )
     }
 
-    /// Each of what was left to its own value that it has said by now, met with the seat's: whether any was. What nothing will
-    /// say once no more can be learned (`last`) is the seat's.
+    /// Each of what was left to its own value that it has said by now, whole where it meets a name, met with the seat's:
+    /// whether any was. What nothing will say once no more can be learned (`last`) is the seat's.
     mut fn own_parts_met(last: bool) -> bool {
         let said = self.own_parts.filter(
-            (p) -> last || self.told(p.have) || self.is_absence(p.have),
+            (p) -> last ||
+                self.told(p.have) && !(self.is_named(p.want) && self.holds_unknown(p.have)) ||
+                self.is_absence(p.have),
         )
         if said.is_empty() { return false }
         self.own_parts = self.own_parts.filter((p) -> !said.contains(p))

@@ -172,6 +172,8 @@ export type SyntaxTyping = {
     spellings: SyntaxByOperator<string>,
     /// For each rule, whether its node holding nothing takes its type from what reads it.
     vacant: SyntaxKindSet,
+    /// For each rule, whether its node is a value spelled out, which fills a name standing over its type.
+    spelled_out: SyntaxKindSet,
     /// For each rule, the hops reaching the binders a function literal of it may take a record's members by; none where
     /// it takes none so.
     offers: SyntaxByKind<List<List<SyntaxPath>>>,
@@ -196,6 +198,10 @@ export type SyntaxTyped = {
     terms: SyntaxTerms,
     slots: List<int>,
     misses: List<SyntaxMiss>,
+    /// Each relation a lift asked, as solving asked it.
+    relating: List<SyntaxRelating> = [],
+    /// Whether something was left untold for a type no declaration tells of.
+    untold: bool = false,
     absent: List<SyntaxAbsent> = [],
     unfit: List<SyntaxUnfit> = [],
     seats: Map<int, int> = {},
@@ -229,10 +235,6 @@ type SyntaxUndecided = { at: int, receiver: int, name: string, fits: List<int>, 
 /// A value filling a seat whose relation the facts refuse: where, the relation, the value's type and what the seat holds, as
 /// a voice says them and as they are, and the value's place among the arguments of the call `at` where it is one.
 export type SyntaxUnrelated = { at: int, relation: string, type: string, of: string, have: SyntaxType, want: SyntaxType, given: int? = null }
-
-/// A relation a lift asks at the node `at`: of what fills its seat, and of what the seat holds — the seat itself where it
-/// holds nothing.
-type SyntaxRelating = { at: int, relation: string, have: int, of: int, given: int? = null }
 
 /// A function literal whose binders may take a record's members by name: where it stands, and its binders' names.
 type SyntaxOffer = { at: int, binders: List<int>, names: List<string> }
@@ -278,6 +280,7 @@ impl syntax {
             tests: k.presence_tests(self.rules),
             spellings: k.operator_spellings(self.rules),
             vacant: k.rules_where(self.rules.map(it.vacant)),
+            spelled_out: k.rules_where(self.rules.map(it.spelled_out)),
             offers: k.by_rule(self.rules.map((r) -> k.dotted(r, r.offers, self.rules))),
         }
     }
@@ -672,6 +675,7 @@ impl SyntaxTree {
         solving.holding = [solving.constraints_at(e, typing).filter((c) -> solving.applies(e, c)) for e in 0..self.count()]
         solving.read = solving.reads(written, typing)
         solving.literals = solving.literals_of()
+        solving.spelled = self.marked(typing.spelled_out)
         let templated = self.templated(typing)
         for e in solving.binders.keys() { if !templated[e] { solving.members_declared(e) } }
         for e in 0..self.count() { if !templated[e] { solving.each(e, .Says, typing.defaults) } }
@@ -697,6 +701,8 @@ impl SyntaxTree {
             terms: solving.terms,
             slots: [solving.views.get(e) ?? s for e, s in solving.slots],
             misses: solving.misses,
+            untold: solving.terms.untold.get(),
+            relating: solving.relating,
             absent: [SyntaxAbsent {
                 at: a.at,
                 type: solving.terms.voiced(a.slot),
@@ -851,6 +857,8 @@ type SyntaxSolving = {
     givens: List<SyntaxParamGiven> = [],
     /// Each literal its rule gives a default: a value of a type of its own, whatever seat it fills.
     literals: List<SyntaxLiteral> = [],
+    /// Each value spelled out under the type it writes.
+    spelled: List<int> = [],
     /// Values not yet known that fill a seat a lift reaches: each fitted once known, or made the seat itself where a member
     /// of it waits and nothing else can tell it.
     lifting: List<SyntaxLater> = [],
@@ -1166,6 +1174,7 @@ impl SyntaxSolving {
             self.terms.facts.shapes(w!) != null {
             return self.fitted(e, have, self.terms.shaped(want, null), declared)
         }
+        if self.spelled_over(have, want) { return self.fitted(e, have, self.terms.shaped(want, null), declared) }
         if self.waits(have, want) { return self.waited(e, have, want, declared, false) }
         if w == NULLABLE && h != NULLABLE {
             return self.fitted(e, have, self.terms.arguments(want)[0], declared, false)
@@ -1406,14 +1415,6 @@ impl SyntaxSolving {
         true
     }
 
-    /// Each literal, the term its default types: the left of each default that holds, a list's over what it lists as a number's.
-    mut fn literals_of() -> List<SyntaxLiteral> {
-        [SyntaxLiteral { slot: s, head: c.default_head() } for e in 0..self.tree.count() for c in self.holding[e] if c.pass == SyntaxPass.Defaults && !c.defaults_open() for s in self.sided(e, c.left)]
-    }
-
-    /// Whether `s` stands for a literal, its type still to be taken.
-    fn is_literal(s: int) -> bool { self.literals.any((l) -> self.terms.root(l.slot) == self.terms.root(s)) }
-
     /// The fn the term `f` holds as a value holds it, every seat one that is handed: a seat taking the rest of a call's
     /// arguments (`*<List<T>>`) takes that list itself, and one with a default is as one with none, since only a call of the
     /// fn by its own name gathers the rest, or fills a seat left off; any other term itself.
@@ -1511,7 +1512,7 @@ impl SyntaxSolving {
         let shape = self.terms.shaped(slot, null)
         if shape != slot { return if self.terms.head(shape) == UNION { self.member_taken(e, slot, given, defaults) } else { self.defaulted(e, shape, given, defaults) } }
         if self.lift_into(head) != null { return self.filled(e, given, slot) }
-        if self.terms.is_refused(slot) { return }
+        if self.terms.is_refused(slot) { return self.terms.untold.set(true) }
         if head == NULLABLE {
             let held = self.terms.arguments(slot)[0]
             return if self.terms.head(held) != null { self.defaulted(e, held, given, defaults) }
@@ -1527,7 +1528,7 @@ impl SyntaxSolving {
             if self.member_named(slot, given) || !named { self.filled(e, given, slot) }
             return
         }
-        if defaults.contains(head) || head == FN || self.terms.facts.known(head) { self.missed(e, self.terms.met(given, slot)) }
+        if defaults.contains(head) || head == FN || self.terms.facts.known(head) { self.missed(e, self.terms.met(given, slot)) } else { self.terms.untold.set(true) }
     }
 
     /// The default `given` checked against the seat `slot` it meets, of its own constructor: each argument it leaves open
@@ -2187,32 +2188,6 @@ impl SyntaxSolving {
         }
         if !self.joined_through(into, s) { return null }
         self.member_of(e, s, name, called)
-    }
-}
-
-impl SyntaxTyped {
-    /// The type node `e` holds, written.
-    fn type_of(e: int) -> string { self.terms.spelled(self.slots[e]) }
-
-    /// The constructor node `e` holds; none while it is open.
-    fn head_of(e: int) -> SyntaxHead? { self.terms.head(self.slots[e]) }
-
-    /// Whether node `e` holds a refused value: one a constraint refused, or made of one — said once, never again.
-    fn refused(e: int) -> bool { self.terms.is_refused(self.slots[e]) }
-
-    /// The type of the seat node `e` fills, written; none where it fills none.
-    fn seat_of(e: int) -> string? {
-        let s? = self.seats.get(e) else { return null }
-        self.terms.spelled(s)
-    }
-
-    /// The type node `e` holds, each class still open a parameter.
-    fn type_at(e: int) -> SyntaxType { self.terms.grounded(self.slots[e]) }
-
-    /// The type of the seat node `e` fills; none where it fills none.
-    fn seat_at(e: int) -> SyntaxType? {
-        let s? = self.seats.get(e) else { return null }
-        self.terms.grounded(s)
     }
 }
 

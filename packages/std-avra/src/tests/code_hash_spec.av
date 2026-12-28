@@ -7,7 +7,7 @@ use @std.engine.store.{memory_store}
 use @std.ir.{Ins}
 use items.{AvraSourceFile, AvraSymbol, META}
 use package.{AvraPackage, AvraSources}
-use @std.test.{case_files, same}
+use @std.test.{case_files, facts, same}
 
 /// `@std/meta`'s `code_hash`, as the program reads it.
 const META_TEXT: string = "export fn code_hash<F>(_f: F) -> string? { null }\n"
@@ -389,4 +389,45 @@ spec "code_beneath — what a fn does, no program asking" {
         )
     }
     then "one that reaches a refused body is told by no key" { same(beneath("fn g() -> int { missing }\n\nfn f() -> int { g() }\n"), "none") }
+}
+
+/// A program asking the hash of `f`, whose body is `does`, over the enum `E` of the variants `variants`.
+fn over_enum(variants: string, does: string) -> string {
+    "enum E { ${variants} }\n\nfn f(n: int) -> int { ${does} }\n\nlet _ = code_hash(f)\n"
+}
+
+/// Whether `f`, whose body is `does`, hashes alike over the variants `before` and over `after`.
+fn over_variants(before: string, after: string, does: string) -> string { alike(over_enum(before, does), over_enum(after, does)) }
+
+spec "code hash — a variant is said by its name" {
+    then "one written above it, or it put elsewhere, moves no fn that makes or matches it, whatever the enum carries" {
+        let bare = "match if n > 0 { E.B } else { E.A } { .B -> n, rest -> 0 }"
+        let worded = "match if n > 0 { E.B(n) } else { E.A } { .B(k) -> k, rest -> 0 }"
+        let boxed = "match if n > 0 { E.B(n, \"b\") } else { E.A } { .B(k, _s) -> k, rest -> 0 }"
+        facts(
+            {
+                "a word": over_variants("A, B", "Z, B, A", bare) == "alike",
+                "a tag beside its word": over_variants("A, B(n: int)", "Z, B(n: int), A", worded) == "alike",
+                "a box": over_variants("A, B(n: int, s: string)", "Z, B(n: int, s: string), A", boxed) == "alike",
+            },
+        )
+    }
+    then "another variant made or matched moves it" {
+        let made = (v: string) -> over_enum(
+            "A, B, C",
+            "match if n > 0 { E.${v} } else { E.A } { .C -> n, rest -> 0 }",
+        )
+        let met = (v: string) -> over_enum(
+            "A, B, C",
+            "match if n > 0 { E.B } else { E.A } { .${v} -> n, rest -> 0 }",
+        )
+        same("${alike(made("B"), made("C"))} ${alike(met("B"), met("C"))}", "apart apart")
+    }
+    then "a fn that reads a variant's place moves with the order, and with a variant written above" {
+        let does = "(if n > 0 { E.B } else { E.A }).ordinal"
+        same(
+            "${over_variants("A, B", "B, A", does)} ${over_variants("A, B", "Z, A, B", does)}",
+            "apart apart",
+        )
+    }
 }

@@ -4,6 +4,7 @@
 //! object itself is found by its bitcode, so a module that emits alike, in this program or another, is compiled once.
 use @std.avra.ahead.{AvraPieceAhead, largest_first}
 use @std.avra.code_hash.{c_beneath, hash_fn}
+use @std.avra.field_cells.{AvraUnit as CellsUnit}
 use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
 use @std.avra.features.consts.lowers.{AvraUnit as ConstsUnit}
 use @std.avra.features.consts.package.{AvraPackage as ConstsPackage}
@@ -249,7 +250,7 @@ impl ProgramUnit {
     fn code() -> UnitCode? {
         let r? = self.read() else { return null }
         UnitCode {
-            unit: r.unit.hashes_called().traps_named(),
+            unit: r.unit.hashes_called().traps_named().fields_placed(),
             named: r.named,
             hashes: r.unit.relocations.map((h) -> hash_fn(h.hashed())),
         }
@@ -576,7 +577,9 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
     let gives = given_in(m, held)
     let alone = places.length == 1 && m.carried.is_empty() && level(kind) == 0
     let prints = if alone || !kind.noted { null } else { [(body_print(units[i])?)! for i in places] }
-    let together = bitcode_of(m, kind)?
+    let own = held[0].own.unit
+    let together = bitcode_of(if alone { numbers_apart(m, own) } else { m }, kind)?
+    let word = if alone { own.names_word(together.print.high) } else { together.print.high }
     let object = compiled(together, kind)?
     for k, i in places {
         let unit = held[k].own.unit
@@ -586,7 +589,7 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
             UnitMade {
                 name: if units[i].at == null { ENTRY } else { unit.symbol.spelled() },
                 object: object,
-                print: laid_print(prints?.get(k) ?? together.print.high, laid),
+                print: laid_print(prints?.get(k) ?? word, laid),
                 calls: unit.calls_c(),
                 reads: units[i].data_read(unit).concat(laid.flat_map(it.reads)).distinct_by(it.spelled()),
                 lays: unit.lays(),
@@ -614,25 +617,58 @@ export fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<str
     out
 }
 
-/// A word of the code the unit `u` is before any other is laid into it: its own body's bitcode, written out of a module of its own.
-/// Its passes read no more of what it calls than a face says, in this module or in the one linked, so its code is one code
-/// in both, and a neighbour's edit asks nothing here. None where it hears what its spot does not name.
+/// A word of the code the unit `u` is before any other is laid into it, each variant by its name: its own body's bitcode, out
+/// of a module of its own. Its passes read no more of what it calls than a face says, in this module or the one linked, so its
+/// code is one in both, and a neighbour's edit asks nothing here. None where it hears what its spot does not name.
 @question
 fn body_print(u: ProgramUnit) -> Result<int?, string> {
     let own? = u.heard() else { return .Ok(null) }
     let w? = u.holding(own, []) else { return .Ok(null) }
-    .Ok(
-        (bitcode_of(
-            module_of([w], takes_beside([w]), u.at == null, ObjectKind.developed()),
-            ObjectKind.developed(),
-        )?)
-            .print
-            .high,
+    let m = module_of([w], takes_beside([w]), u.at == null, ObjectKind.developed())
+    let b = bitcode_of(numbers_apart(m, own.unit), ObjectKind.developed())?
+    .Ok(own.unit.names_word(b.print.high))
+}
+
+/// `m`, a module of the unit `own` alone, saying each number of its body by its place: one a register holds as another place's
+/// number is left as it is written.
+fn numbers_apart(m: UnitModule, own: AvraUnit) -> UnitModule {
+    let places = own.number_places()
+    if places.is_empty() { return m }
+    let name = own.symbol.spelled()
+    let told = (b: Body) -> b.name == name || b.name == ENTRY
+    let held = m
+        .lowered
+        .fns
+        .concat([m.lowered.entry])
+        .filter(told)
+        .flat_map((b) -> numbers_held(b, places))
+    mut of: Map<int, int> = {}
+    for h in held { if !of.has(h.place) { of.set(h.place, h.number) } }
+    mut later: Map<int, int> = {}
+    for h in held { if of.get(h.place) == h.number { later.set(h.at, h.place) } }
+    let apart = (b: Body) -> if told(b) { b with { later: later } } else { b }
+    m with { lowered: m.lowered with { fns: m.lowered.fns.map(apart), entry: apart(m.lowered.entry) }, numbers: [of.get(i) ?? 0 for i in 0..(places.values().max() ?? -1) + 1] }
+}
+
+/// A register holding a number, and the place the number is told by.
+type NumberHeld = { at: int, place: int, number: int }
+
+/// Each register of `b` that holds a number told by one of `places`.
+fn numbers_held(b: Body, places: Map<int, int>) -> List<NumberHeld> {
+    b.ins.filter_map(
+        (i) -> match i {
+            .ConstInt(dst, n) -> {
+                let place? = places.get(dst.index) else { return null }
+                NumberHeld { at: dst.index, place: place, number: n }
+            },
+            rest -> null,
+        },
     )
 }
 
-/// A module's bitcode, held in memory by the process that wrote it, and what it is known by.
-type UnitBitcode = { octets: Bytes, print: EngineHash }
+/// A module's bitcode, held in memory by the process that wrote it, and what it is known by; and the numbers it holds by their
+/// place alone.
+type UnitBitcode = { octets: Bytes, print: EngineHash, numbers: List<int> }
 
 /// The module `m` written as bitcode for the machine an image of `kind` runs on, the bodies at `carried` beside its own; read of what writes it, so another writer writes it anew.
 fn bitcode_of(m: UnitModule, kind: ObjectKind) -> Result<UnitBitcode, string> {
@@ -644,7 +680,7 @@ fn bitcode_of(m: UnitModule, kind: ObjectKind) -> Result<UnitBitcode, string> {
         kind.image.target(),
         m.carried,
     ) catch why -> { fail unkept(why) }
-    .Ok(UnitBitcode { octets: octets, print: hash(octets) })
+    .Ok(UnitBitcode { octets: octets, print: hash(octets), numbers: m.numbers })
 }
 
 /// The object of the module `m` for an image of `kind`, its bitcode compiled where no other module wrote the same.
@@ -653,11 +689,17 @@ export fn object_of(m: UnitModule, kind: ObjectKind) -> Result<UnitObject, strin
 /// The object of the bitcode `b` for an image of `kind`, compiled where nothing alike was: the bitcode says its own machine.
 fn compiled(b: UnitBitcode, kind: ObjectKind) -> Result<UnitObject, string> {
     let opt = level(kind)
-    let h = hash("${b.print.spelled()} ${opt} ${emission()}".bytes())
+    let h = hash(
+        ["${b.print.spelled()} ${opt} ${emission()}", ..b.numbers.map((n) -> "${n}")]
+            .join(" ")
+            .bytes(),
+    )
     let print = UnitPrint { high: h.high, low: h.low }
     // the bitcode stands for this moment alone, so its question is never one another reads: this one read what it is
     // made of, and holds the object itself
-    staged().set(StagedBitcode { octets: b.octets, target: kind.image.target() })
+    staged().set(
+        StagedBitcode { octets: b.octets, target: kind.image.target(), numbers: b.numbers },
+    )
     let made = in_force().vouched_answer(.Content, () -> module_object(print, opt))
     staged().set(NOTHING_STAGED)
     let object = made?
@@ -672,8 +714,8 @@ fn unkept(why: string) -> string {
 }
 
 /// A module as the back end reads it: its units' own bodies, the bodies they carry, and every other those name by its face
-/// alone; which of them it defines, and where those it carries stand.
-export type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
+/// alone; which of them it defines, and where those it carries stand; and the numbers it says by their place, each in its own.
+export type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int>, numbers: List<int> = [] }
 
 /// The module of `units`, a body two of them carry in it once, and one that is another's own not carried; where `entry`, of
 /// a program's entry alone, and where `second`, of the one unit's second entry in its place. An optimized one has laid in it,
@@ -973,7 +1015,7 @@ export fn stub_of(f: UnitFace) -> Body {
 fn module_object(print: UnitPrint, opt: int) -> Result<UnitObject, string> {
     let object = draft_of("unit.o")
     let bitcode = staged().get()
-    let failure = object_of_bitcode(bitcode.octets, object, opt, bitcode.target)
+    let failure = object_of_bitcode(bitcode.octets, object, opt, bitcode.target, bitcode.numbers)
     if failure != null {
         ended_where_full(object)
         fail unkept(failure!)
@@ -982,10 +1024,14 @@ fn module_object(print: UnitPrint, opt: int) -> Result<UnitObject, string> {
     UnitObject { high: blob.high, low: blob.low }
 }
 
-/// The bitcode of the module this process compiles now, and the machine it is for, while its object is asked; none between
-/// two.
-type StagedBitcode = { octets: Bytes, target: BuildTarget }
+/// The bitcode of the module this process compiles now, the machine it is for and its numbers, while its object is asked; none
+/// between two.
+type StagedBitcode = { octets: Bytes, target: BuildTarget, numbers: List<int> }
 
-const NOTHING_STAGED: StagedBitcode = StagedBitcode { octets: "".bytes(), target: BuildTarget.Host }
+const NOTHING_STAGED: StagedBitcode = StagedBitcode {
+    octets: "".bytes(),
+    target: BuildTarget.Host,
+    numbers: [],
+}
 
 once fn staged() -> Cell<StagedBitcode> { Cell.new(NOTHING_STAGED) }

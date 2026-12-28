@@ -6,8 +6,9 @@ use lowers.{AvraBuilt, avra_lowered}
 use tests.prelude_support.{checked_beside, prelude_built}
 use tests.unwind_spec.{tested}
 
-/// The smallest `@std/task` the tasks feature reads: Sink, Source and Channel, and `open_channel`.
-const TASK: string = "export type Sink<T> = { send: fn(T) -> bool, close: fn() -> void }\n@owns\nexport type Source<T> = { next: fn() -> T?, taken: fn() -> T?, work: Task<bool>? = null }\nexport type Channel<T> = { sink: Sink<T>, source: Source<T> }\nexport fn open_channel<T>(cap: int) -> Channel<T> { while true { } }\n"
+/// The smallest `@std/task` the tasks feature reads: Sink, Source and Channel, what feeds a source, `open_channel`, and the
+/// three steps of a `produce`.
+const TASK: string = "export type Sink<T> = { send: fn(T) -> bool, close: fn() -> void }\n@owns\nexport type Source<T> = { next: fn() -> T?, taken: fn() -> T?, work: Feeding? = null }\n@owns\nexport type Feeding = {\n    work: Task<bool>,\n    defer unread(self.work)\n}\nfn unread(_work: Task<bool>) { }\nexport type Channel<T> = { sink: Sink<T>, source: Source<T> }\nexport fn open_channel<T>(cap: int) -> Channel<T> { while true { } }\nexport type Ch<T> = { of: List<T> }\nexport fn fresh<T>(cap: int) -> Ch<T> { while true { } }\nexport fn sink_of<T>(st: Ch<T>) -> Sink<T> { while true { } }\nexport fn produced<T>(st: Ch<T>, work: Task<bool>) -> Source<T> { while true { } }\n"
 
 /// A `@supply` type with its four members.
 const SUPPLY_TYPE: string = "@supply\ntype S = { ready: fn() -> bool, taken: fn() -> int?, arm: fn(int) -> void, ended: fn() -> bool }\n"
@@ -66,18 +67,19 @@ spec "tasks — channel, produce and yield" {
         all_of(
             [
                 same("${b.refused.length}", "0"),
-                same("${calls.any((c) -> c.contains("open_channel"))}", "true"),
+                same("${calls.any((c) -> c.contains("fresh"))}", "true"),
                 same("${calls.contains("avra_task_spawn")}", "true"),
                 same("${calls.filter(it == "call_closure").length >= 2}", "true"),
             ],
         )
     }
-    then "an @owns source settles with cancel then settle" {
+    then "a source's task is let go where its block ends: cancelled and joined where nothing else holds it, as the block ends or a trap unwinds past it" {
         let b = task_built("use @std.task.{Source}\nlet _s = produce<int>(0) {\n    yield 1\n}\n")
         let calls = called_names(b.entry.ins)
-        let cancelled = calls.find_index(it == "avra_task_cancel") ?? -1
-        let joined = calls.find_index(it == "avra_task_settle") ?? -1
-        all_of([same("${cancelled >= 0}", "true"), same("${joined > cancelled}", "true")])
+        same(
+            calls.filter(it.starts_with("avra_task")).join(" "),
+            "avra_task_spawn avra_tasks_push avra_tasks_release avra_tasks_release",
+        )
     }
     then "yield outside produce is refused as tasks.yield_unenclosed" {
         same(task_kinds("yield 1"), "tasks.yield_unenclosed")

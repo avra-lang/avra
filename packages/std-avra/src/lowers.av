@@ -24,6 +24,7 @@ use @std.ir.{
     UnOp,
     alpha_table,
     dst_of,
+    flag_scheduled,
     hosted_symbol,
     inout_row,
     remapped,
@@ -70,7 +71,7 @@ use avra.{
 }
 use grammar.literal.{PINNED_ROLE}
 use imports.{is_spec}
-use names.{AVRA_SCOPING, names_broken, unbrought, undefined, use_line}
+use names.{AVRA_SCOPING, called_said, names_broken, unanswerable, undefined, use_line}
 use tabled.{uneven_rows}
 use walks.{walked}
 use feature.{CLOSES_ROLE, NUMBERS_ROLE, RECEIVER_ROLE}
@@ -121,7 +122,7 @@ use features.defers.ended.{AvraLaying as EndedLaying, AvraLowering as EndedLower
 use task_rows.{settle_rows}
 use features.tasks.unnamed.{AvraLowering as UnnamedLowering, AvraTended}
 use features.tasks.voices.{task_outlives}
-use unwinds.{AvraLowering as Unwinds, TICK}
+use unwinds.{AvraLowering as Unwinds, AvraRunning, TICK}
 use features.ctxs.mod.{CONTEXT_ROLE, CONTEXT_SET_ROLE}
 use features.ctxs.voices.{context_called}
 use features.consts.folds.{AvraFold}
@@ -130,6 +131,7 @@ use features.consts.lowers.{AvraLowering as ConstsLowering, consts_in}
 use features.asset.lowers.{AvraLowering as AssetLowering, embed_unplaced, is_embed, is_provided}
 use features.members.lowers.{AvraLowering as MembersLowering}
 use defaults.{AvraLowering as DefaultsLowering}
+use field_cells.{AvraCells, AvraLowering as CellsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
 use lent.{AvraGiven as LentGiven}
 use fn_values.{AvraLowering as FnValuesLowering}
@@ -174,6 +176,8 @@ use features.declarations.voices.{FIELD_AND_METHOD}
 use features.quotes.voices.{quote_homeless}
 use meta_value.{AvraLowering as MetaLowering, AvraMetaValue}
 use features.unions.apart.{AvraLowering as ApartLowering}
+use features.enums.numbers.{AvraLowering as NumbersLowering}
+use registered.{AvraForcedRead, AvraNumbered, AvraRelocation}
 use features.unions.lowers.{AvraLowering as UnionLowering}
 use features.generics.lowers.{AvraGenericFn as InstancedFn, AvraLowering as GenericsLowering}
 use features.generics.binders.{AvraBinders}
@@ -353,6 +357,8 @@ export type AvraLowering = {
     laid_statics: Cell<List<Static>>,
     /// The constants the body holds a place for, each answered once the program is lowered.
     relocations: Cell<List<AvraRelocation>>,
+    /// The variants the body holds the number of, and the enums whose order it reads.
+    numbered: Cell<List<AvraNumbered>>,
     /// The forced reads the body traps at, in order, their places beside the code.
     forced: Cell<List<AvraForcedRead>>,
     /// The map probes the body's reads made, in order: what a write of the key a read found reuses.
@@ -448,9 +454,8 @@ export type AvraLowering = {
     roots: List<int>? = null,
     /// What the fn a symbol names reads at paint time, its callees folded in.
     structural: fn(AvraSymbol) -> AvraFrameReads = no_frame_reads,
-    /// Whether the body a symbol names may leave at a cancel, and whether it reaches a wait of its own (unwinds.av).
-    parks: fn(AvraSymbol) -> bool = (_s) -> true,
-    waits: fn(AvraSymbol) -> bool = (_s) -> true,
+    /// What the body a symbol names may do as it runs.
+    running: AvraRunning = AvraRunning {},
     /// Whether the program reaches a task or a deadline (a `spawn` or a `within`): only then can an unwind happen.
     armed: bool = false,
     /// The lambdas that carry the frame of contexts they were made under, by node: each whose body can read one.
@@ -462,18 +467,7 @@ export type AvraLowering = {
 /// One fn lowered: its name, each seat's layout (its first registers), its answer's, its instructions, each register's
 /// layout, whether the process runs it `once`, which seats it `writes` through, and the const `inside` a fn it works out.
 @Encoded
-export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], forced: List<AvraForcedRead> = [], hosted_fn: bool = false, once: bool = false, writes: List<bool> = [], inside: AvraConstInside? = null }
-
-/// A constant a unit's code holds a place for, answered once the whole program is lowered: the code hash of the fn
-/// `target`. Kept by the register its constant defines, never by where the constant stands, so no pass that moves
-/// instructions moves what it answers.
-@Encoded
-export type AvraRelocation = { reg: Reg, target: AvraSymbol }
-
-/// A forced read a unit traps at, one an item in the order of its code: where it is written in its definition's text, and
-/// the register naming the unit where it traps. No code holds a place, so a line written above one moves none.
-@Encoded
-export type AvraForcedRead = { at: AvraSpan, unit: Reg }
+export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], numbered: List<AvraNumbered> = [], forced: List<AvraForcedRead> = [], hosted_fn: bool = false, once: bool = false, writes: List<bool> = [], inside: AvraConstInside? = null }
 
 /// What `text` lowered to: its top-level instructions, each fn it declares, and what could not be lowered.
 /// The row the host answers one fn by: the kind each seat crosses to C as, and the answer's.
@@ -481,7 +475,7 @@ export type AvraForcedRead = { at: AvraSpan, unit: Reg }
 export type AvraHostRow = { name: string, seats: List<RtKind>, answer: RtKind }
 
 @Encoded
-export type AvraLowered = { ins: List<Ins>, layouts: List<Layout>, units: List<AvraUnit>, refused: List<AvraSaid>, asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], statics: List<Static> = [], relocations: List<AvraRelocation> = [], forced: List<AvraForcedRead> = [] }
+export type AvraLowered = { ins: List<Ins>, layouts: List<Layout>, units: List<AvraUnit>, refused: List<AvraSaid>, asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], statics: List<Static> = [], relocations: List<AvraRelocation> = [], numbered: List<AvraNumbered> = [], forced: List<AvraForcedRead> = [] }
 
 /// The value a step is taken on: the node it stands for, and its register once lowered — or the place it is read from as
 /// the step begins.
@@ -515,7 +509,7 @@ export fn avra_lowered(
             layers: layered(layers),
             hosts: hosts,
             known: (n) -> known.contains(n),
-            waits: (_s) -> false,
+            running: AvraRunning { waits: (_s) -> false },
         },
         on_call_none(),
     )
@@ -635,9 +629,8 @@ export type AvraPieceSeen = {
     plans: fn(SyntaxHead, string) -> AvraTypeMember? = (_h, _f) -> null,
     /// What the fn a symbol names reads at paint time, its callees folded in.
     structural: fn(AvraSymbol) -> AvraFrameReads = no_frame_reads,
-    /// Whether the body a symbol names may leave at a cancel, and whether it reaches a wait of its own.
-    parks: fn(AvraSymbol) -> bool = (_s) -> true,
-    waits: fn(AvraSymbol) -> bool = (_s) -> true,
+    /// What the body a symbol names may do as it runs.
+    running: AvraRunning = AvraRunning {},
 }
 
 /// A definition lowered: what it lowered to, and each instance its calls want.
@@ -754,8 +747,7 @@ fn started_typed(
             folds: seen.folds,
             default_read: seen.default_read,
             structural: seen.structural,
-            parks: seen.parks,
-            waits: seen.waits,
+            running: seen.running,
             module_fns: seen.module_fns,
             package_fns: seen.package_fns,
             linked_fns: seen.linked_fns,
@@ -789,6 +781,7 @@ fn started_typed(
             hosted: list_cell(),
             laid_statics: list_cell(),
             relocations: list_cell(),
+            numbered: list_cell(),
             forced: list_cell(),
             probes: list_cell(),
             refused: list_cell(),
@@ -830,6 +823,7 @@ impl AvraLowering {
             hosted: self.hosted.get(),
             statics: self.laid_statics.get(),
             relocations: self.relocations.get(),
+            numbered: self.numbered.get(),
             forced: self.forced.get(),
             once: once,
         }
@@ -846,6 +840,7 @@ impl AvraLowering {
             hosted: self.hosted.get(),
             statics: self.laid_statics.get(),
             relocations: self.relocations.get(),
+            numbered: self.numbered.get(),
             forced: self.forced.get(),
         }
     }
@@ -924,6 +919,7 @@ export fn entry_unit(first: AvraLowered) -> AvraUnit {
         hosted: first.hosted,
         statics: first.statics,
         relocations: first.relocations,
+        numbered: first.numbered,
         forced: first.forced,
         once: true,
     }
@@ -1503,20 +1499,29 @@ impl AvraLowering {
     /// A call of the fn `symbol` with `args`, answering in layout `l`: the host's by its row, any other by its spelling —
     /// asked, so a symbol no fn answers refuses at `e`.
     fn called(e: int, symbol: AvraSymbol, args: AvraArgs, l: Layout, written: string? = null) -> Reg? {
-        let name = symbol.spelled()
-        if self.hosts.contains(name) { return self.row_verb(e, name, args, l, written) }
-        self.asked.push(
-            AvraNameCalled {
-                symbol: symbol,
-                unanswered: voiced_at(self.spanned(e), unanswerable(written ?? name)),
-            },
-        )
+        if self.hosts.contains(symbol.spelled()) { return self.row_verb(e, symbol.spelled(), args, l, written) }
         self.tested_after(
             e,
             self.leaves(symbol),
-            "calls `${written ?? name}`",
-            self.minted(l, (r) -> Ins.Call(r, name, args.xs)),
+            called_said(symbol, written),
+            self.call_made(e, symbol, args, l, written),
         )
+    }
+
+    /// `symbol` asked of the program for the node `e`, which calls it by the word `written`: whoever reads its unit has it lowered.
+    fn asked_for(e: int, symbol: AvraSymbol, written: string? = null) {
+        self.asked.push(
+            AvraNameCalled {
+                symbol: symbol,
+                unanswered: voiced_at(self.spanned(e), unanswerable(written ?? symbol.spelled())),
+            },
+        )
+    }
+
+    /// That call made, with no test after it.
+    fn call_made(e: int, symbol: AvraSymbol, args: AvraArgs, l: Layout, written: string?) -> Reg {
+        self.asked_for(e, symbol, written)
+        self.minted(l, (r) -> Ins.Call(r, symbol.spelled(), args.xs))
     }
 
     /// Whether a call reaching `c` asks for a fn's code hash: `@std/meta`'s `code_hash`, which the program answers.
@@ -1607,14 +1612,14 @@ impl AvraLowering {
         for i in 0..fields.names.length {
             if self.seeded_field(t, fields.homes[i]) {
                 let off? = self.slot_of(fields, i) else { return self.unlaid_before(e, t, i) }
-                let box? = self.gathered_past(e, v, null, off, SHARED) else { return null }
+                let box? = self.gathered_past(e, v, AvraCells { at: off }, SHARED) else { return null }
                 let zero = self.zero(SHARED)
                 let has = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, box, zero))
                 let cell? = self.chosen_or_fail(
                     SHARED,
                     has,
                     (cx) -> box,
-                    (cx) -> cx.seed_cell(e, t, fields.homes[i], v, null, off),
+                    (cx) -> cx.seed_cell(e, t, fields.homes[i], v, AvraCells { at: off }),
                 ) else { return null }
                 let _ = cell
             }
@@ -1634,12 +1639,7 @@ impl AvraLowering {
     /// lowered — `f` asked, so it is lowered too.
     fn code_hashed(e: int, given: List<int>, l: Layout) -> Reg? {
         let target? = (if given.length == 1 { self.hashable(given[0]) } else { null }) else { return self.refuse_typed(e, unhashable()) }
-        self.asked.push(
-            AvraNameCalled {
-                symbol: target,
-                unanswered: voiced_at(self.spanned(e), unanswerable(target.spelled())),
-            },
-        )
+        self.asked_for(e, target)
         let hash = self.minted(l, (r) -> Ins.ConstStr(r, ""))
         self.relocations.push(AvraRelocation { reg: hash, target: target })
         hash
@@ -1774,28 +1774,20 @@ impl AvraLowering {
 
     /// The value laid out `l` that the box `me` holds from cell `at` on, as `laid_in` lays it there: one cell read whole,
     /// else each part from where the parts before it end, packed.
-    fn gathered(e: int, me: Reg, at: int, l: Layout) -> Reg? { self.gathered_past(e, me, null, at, l) }
+    fn gathered(e: int, me: Reg, at: int, l: Layout) -> Reg? { self.gathered_past(e, me, AvraCells { at: at }, l) }
 
-    /// `gathered` from cell `at` past the cell `base`, a register — from `at` itself where there is none.
-    fn gathered_past(e: int, me: Reg, base: Reg?, at: int, l: Layout) -> Reg? {
+    /// `gathered` from the cell `at` names.
+    fn gathered_past(e: int, me: Reg, at: AvraCells, l: Layout) -> Reg? {
         if l is .Void { return self.nothing() }
-        if l.one_cell() { return self.slot_at(e, me, self.cell_past(base, at), l) }
+        if l.one_cell() { return self.slot_at(e, me, self.cell_past(at), l) }
         mut next = at
         mut read: List<Reg> = []
         for p in l.parts() {
-            let r? = self.gathered_past(e, me, base, next, p) else { return null }
+            let r? = self.gathered_past(e, me, next, p) else { return null }
             read.push(r)
-            next = next + p.cells()
+            next = next.on(p.cells())
         }
         self.minted(l, (r) -> Ins.Pack(r, read))
-    }
-
-    /// The cell `at` past the cell `base`: `at` itself where there is no `base`, `base` itself at none past it.
-    fn cell_past(base: Reg?, at: int) -> Reg {
-        let from? = base else { return self.word(at) }
-        if at == 0 { return from }
-        let by = self.word(at)
-        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, from, by))
     }
 
     /// The element `i` of the list `xs` of `l`, bounds-checked: one cell read whole, else its `cells()` from `i` times
@@ -1816,7 +1808,7 @@ impl AvraLowering {
     /// memory pass holds one its loop writes. One cell, or its cells at the stride.
     fn element_walked(e: int, xs: Reg, here: Reg, l: Layout) -> Reg? {
         if l.one_cell() { return self.slot_at(e, xs, here, l) }
-        self.gathered_past(e, xs, self.strided(here, l), 0, l)
+        self.gathered_past(e, xs, AvraCells { base: self.strided(here, l) }, l)
     }
 
     /// The first cell of the element at `i` of a list of elements laid out `l`.
@@ -1965,40 +1957,38 @@ impl AvraLowering {
     }
 
     /// `v` written into the box `box` from cell `at` on, across its `cells()`, as `laid_in` lays it there.
-    fn laid_at(e: int, box: Reg, at: int, v: Reg) { self.laid_past(e, box, null, at, v) }
+    fn laid_at(e: int, box: Reg, at: int, v: Reg) { self.laid_past(e, box, AvraCells { at: at }, v) }
 
-    /// `laid_at` from cell `at` past the cell `base`, a register — from `at` itself where there is none.
-    fn laid_past(e: int, box: Reg, base: Reg?, at: int, v: Reg) {
+    /// `laid_at` from the cell `at` names.
+    fn laid_past(e: int, box: Reg, at: AvraCells, v: Reg) {
         let l = self.held_layout(v)
         match l {
             .Tagged(counted) -> {
                 let tag = self.part(v, 0)
-                self.ins.push(Ins.CallRtVoid("avra_slot_put", [box, self.cell_past(base, at), tag]))
+                self.ins.push(Ins.CallRtVoid("avra_slot_put", [box, self.cell_past(at), tag]))
                 let word = self.part(v, 1)
                 let counts = self.word(counted)
                 self.ins.push(
                     Ins.CallRtVoid(
                         "avra_slot_set_tagged",
-                        [box, self.cell_past(base, at + 1), word, tag, counts],
+                        [box, self.cell_past(at.on(1)), word, tag, counts],
                     ),
                 )
             },
-            .Void -> self.ins.push(
-                Ins.CallRtVoid("avra_slot_put", [box, self.cell_past(base, at), self.word(0)]),
-            ),
+            .Void -> self.ins.push(Ins.CallRtVoid("avra_slot_put", [box, self.cell_past(at), self.word(0)])),
             .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Maybe(_) -> if l.one_cell() {
                 let _ = self.crossed(
                     e,
                     "avra_slot_put",
-                    [box, self.cell_past(base, at)],
+                    [box, self.cell_past(at)],
                     v,
                     "avra_slot_set_maybe",
                 )
             } else {
                 mut next = at
                 for p in self.parts(v) {
-                    self.laid_past(e, box, base, next, p)
-                    next = next + self.held_layout(p).cells()
+                    self.laid_past(e, box, next, p)
+                    next = next.on(self.held_layout(p).cells())
                 }
             },
         }
@@ -2902,8 +2892,7 @@ impl AvraLowering {
         for d in self.nodes(names) {
             if self.laying.unowned(self.type_of(d)) { return self.refuse(d, task_unheld(self.type_of(d))) }
             let held? = self.named_held(d, v) else { return null }
-            self.bound.put(d, held)
-            self.joining(held, self.type_of(d))
+            self.bound.put(d, self.named_joining(held, d))
             self.kept_to_end(held, self.type_of(d))
         }
         v.reg
@@ -2976,15 +2965,22 @@ impl AvraLowering {
         stands_through(ins, at + 1)
     }
 
-    /// A body of its own with no seats, filed as `named`, answering in layout `l` what `body` answers — its zero where
+    /// A body of its own, its seats laid `seats`, filed as `named`, answering in layout `l` what `body` answers — its zero where
     /// it answers nothing — run `once` where every read of it goes by the answer kept.
-    fn unit_filed(named: AvraSymbol, l: Layout, body: fn(AvraLowering) -> Reg?, once: bool = false) -> Reg? {
+    fn unit_filed(
+        named: AvraSymbol,
+        l: Layout,
+        body: fn(AvraLowering) -> Reg?,
+        seats: List<Layout> = [],
+        once: bool = false,
+    ) -> Reg? {
         let cx = self.fresh() with { definer: named, exits: l }
+        for s in seats { let _ = cx.seated(s) }
         cx.ins.push(Ins.ScopeEnter(Level.Application))
         let given = body(cx) ?? cx.zero(l)
         cx.ins.push(Ins.ScopeExit(given))
         cx.ins.push(Ins.RetVal(given))
-        self.units.push(cx.unit(named, [], l, once: once))
+        self.units.push(cx.unit(named, seats, l, once: once))
         null
     }
 }
@@ -2993,7 +2989,7 @@ impl AvraLowering {
     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
     fn fresh() -> AvraLowering {
         let none: Map<int, Reg> = {}
-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, seat_fill: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
+        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), numbered: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, seat_fill: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
     }
 
     /// Each binding `names` holds, its lowering reached.
@@ -3683,13 +3679,13 @@ impl AvraLowering {
         let held? = self.fitted(e, self.payload_seats(written, tag), given) else { return null }
         let payloads = held.xs
         match l {
-            .Word -> self.word(tag),
+            .Word -> self.variant_word(head, name, tag),
             .Tagged(_) -> {
-                let t = self.word(tag)
+                let t = self.variant_word(head, name, tag)
                 let carried = payloads.first() ?? self.word(0)
                 self.minted(l, (r) -> Ins.Pack(r, [t, carried]))
             },
-            .Boxed(_) -> self.boxed_record(e, l, [self.word(tag)].concat(payloads)),
+            .Boxed(_) -> self.boxed_record(e, l, [self.variant_word(head, name, tag)].concat(payloads)),
             .Void or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> self.refuse(e, unread_member(head, name)),
         }
     }
@@ -4817,13 +4813,13 @@ fn own_at(span: AvraRuled, inner: List<AvraRuled>) -> List<int> {
     [i for k, lo in starts for i in lo..ends[k]]
 }
 
-/// `ins` without the scheduler tick check at any `while` back edge: the read of the tick, the region under it and its
-/// unwind test, whole.
+/// `ins` as a program that links no scheduler holds them: with no read of a flag that is one's (`flag_scheduled`), nor the
+/// region under it.
 export fn without_ticks(ins: List<Ins>) -> List<Ins> {
     mut out: List<Ins> = []
     mut i = 0
     while i < ins.length {
-        let is_tick = match ins[i] { .FlagRead(_, flag) -> flag == RtFlag.Tick, rest -> false }
+        let is_tick = match ins[i] { .FlagRead(_, flag) -> flag_scheduled(flag), rest -> false }
         let end = if is_tick { tick_region_end(ins, i) } else { null }
         if end != null {
             i = end! + 1
@@ -4835,7 +4831,7 @@ export fn without_ticks(ins: List<Ins>) -> List<Ins> {
     out
 }
 
-/// The unit `u` without its loop tick checks, its registers renumbered densely in the order the remaining
+/// The unit `u` as such a program holds it, its registers renumbered densely in the order the remaining
 /// instructions define them — the IR's one numbering law.
 export fn without_ticks_unit(u: AvraUnit) -> AvraUnit {
     let kept = without_ticks(u.ins)
@@ -4846,7 +4842,7 @@ export fn without_ticks_unit(u: AvraUnit) -> AvraUnit {
         let defined? = dst_of(i) else { continue }
         layouts.push(u.layouts[defined.index])
     }
-    u with { ins: [remapped(i, shifted) for i in kept], layouts: layouts, relocations: [AvraRelocation { reg: shifted(r.reg), target: r.target } for r in u.relocations], forced: [r with { unit: shifted(r.unit) } for r in u.forced] }
+    u with { ins: [remapped(i, shifted) for i in kept], layouts: layouts, relocations: u.relocations.map((r) -> r.renumbered(shifted)), numbered: u.numbered.map((n) -> n.renumbered(shifted)), forced: u.forced.map((r) -> r.renumbered(shifted)) }
 }
 
 /// Where the region a tick check opens after its tick read at `at` closes: its `IfStart` through the matching
@@ -5072,15 +5068,6 @@ export fn unscalar(s: string, l: string) -> AvraVoice {
 /// Only `==` and `!=` read an absence.
 export fn null_operand(s: string) -> AvraVoice { NULLABLE_COMPARED.said({"s": s}) }
 
-/// A name called is answered by a fn.
-export fn unanswerable(name: string) -> AvraVoice {
-    AvraVoice {
-        said: "`${name}` is called, and no fn of that name lowers here",
-        help: unbrought(name),
-        cause: AvraCause.Follows,
-    }
-}
-
 /// A member no value of the type `head` is read by.
 export fn unread_member(head: SyntaxHead?, name: string) -> AvraVoice {
     AvraVoice { said: "a value of `${head?.name() ?? ""}` has no member `${name}`", cause: AvraCause.Follows }
@@ -5195,7 +5182,7 @@ fn key_staged(cx: AvraLowering, e: int, map: Reg, k: Reg) -> Reg? {
         Layout.Boxed(BoxKind.List),
         (r) -> Ins.CallRt(r, "avra_map_key_cells", [map]),
     )
-    cx.laid_past(e, cells, base, 0, k)
+    cx.laid_past(e, cells, AvraCells { base: base }, k)
     base
 }
 
@@ -5767,7 +5754,7 @@ impl AvraLowering {
             Layout.Boxed(BoxKind.List),
             (r) -> Ins.CallRt(r, "avra_map_cells", [map]),
         )
-        self.laid_past(e, cells, at, 0, v)
+        self.laid_past(e, cells, AvraCells { base: at }, v)
         null
     }
 }

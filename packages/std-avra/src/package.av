@@ -44,7 +44,6 @@ use generator.{AvraGenerator}
 use tabled.{tabled_at}
 use worded.{AvraMeantRules, REF, expanded_fill, expansion_key, grammar_read, worded_at}
 use @std.relation.engine.{list_cell}
-use @std.text.{LineStarts, line_starts}
 use lowers.{
     AvraBuilt,
     AvraBuiltSaid,
@@ -116,7 +115,6 @@ use features.consts.unsettled.{AvraPackage as UnsettledPackage}
 use unwritten.{AvraPackage as UnwrittenPackage}
 use features.components.default_reads.{AvraPackage as DefaultReadsPackage}
 use features.generics.read_over.{AvraPackage as ReadOverPackage}
-use source_window.{columns, window}
 use features.components.slots.{AvraPackage as SlotsPackage}
 use features.components.{
     AvraComponentNames,
@@ -150,6 +148,7 @@ use imports.{
     unscoped,
 }
 use features.annotations.marks.{AvraMarkArg, COMPOSES, DERIVE, moved_aside, moved_key}
+use filled_body.{AvraPackage as FilledPackage}
 use homes.{PRELUDE}
 use host.{AvraHost}
 use items.{
@@ -182,7 +181,7 @@ use items.{
     read_tree,
 }
 use tasks_held.{AvraLaying as TasksLaying}
-use told.{headline, help_line, rendered}
+use told.{avra_told, headline, help_line, rendered}
 use layer_index.{
     AvraFaceOutline,
     AvraFacesFrom,
@@ -203,7 +202,7 @@ use settle.{for_consts}
 use walks.{walked}
 use passing.{AvraPackage as PassingPackage}
 use seats_kept.{AvraPackage as SeatsPackage}
-use unwinds.{AvraPackage as UnwindsPackage}
+use unwinds.{AvraPackage as UnwindsPackage, AvraRunning}
 use instance_homes.{AvraPackage as HomesPackage, home_directory, home_layer}
 use aliases.{unaliased}
 use types.{
@@ -1719,7 +1718,7 @@ impl AvraPackage {
         let own = self.resolution_around(file, texts, instance)
         let over = if instance == null { own } else { self.resolution(file, texts, instance) }
         avra_piece(
-            self.lowering_read(file, texts),
+            self.filling_read(file, texts, instance),
             self.piece_seen(file, texts, instance, linking, (s) -> self.structural_reads(s), item),
             instance,
             own,
@@ -1767,25 +1766,26 @@ impl AvraPackage {
     @question
     fn resolution(file: AvraSourceFile, texts: List<string>, instance: AvraInstanced?) -> AvraResolution {
         avra_resolution(
-            self.lowering_read(file, texts),
+            self.filling_read(file, texts, instance),
             self.piece_seen(file, texts, instance, null, no_frame_reads),
             instance,
             if instance == null { null } else { self.resolution_around(file, texts, instance) },
         )
     }
 
-    /// The call sites of the definition `d` of the file `file` — `instance` over its filling — filed as rows of
-    /// `Calls`, each where it stands in the file: how many.
+    /// The call sites of the definition the file `file` writes as `texts` — `instance` over its filling — filed as rows of
+    /// `Calls`, each where it stands in that text, so a definition put above it files none again: how many.
     @question
-    fn resolved(file: AvraSourceFile, d: AvraDefinition, instance: AvraInstanced?) -> int {
-        let sites = self.resolution(file, d.texts, instance).sites
+    @whole("a definition is its texts: one of them moved is another definition")
+    fn sites_filed(file: AvraSourceFile, texts: List<string>, instance: AvraInstanced?) -> int {
+        let sites = self.resolution(file, texts, instance).sites
         for s in sites {
             let callee? = s.resolved.reaches() else { continue }
             for reached in callee.named() {
                 fact(
                     Calls {
                         caller: s.caller,
-                        site: if s.span == null { null } else { moved(s.span!, d) },
+                        site: s.span,
                         callee: reached,
                         received: s.resolved.on.received(),
                     },
@@ -1798,7 +1798,7 @@ impl AvraPackage {
     /// The call sites of every definition of the file `file` standing alone, filed as rows of `Calls`: how many.
     @question
     fn calls_filed_in(file: AvraSourceFile) -> int {
-        [self.resolved(file, d, null) for i, d in self.item_definitions(file) if stands_alone(i.declared.kind)]
+        [self.sites_filed(file, d.texts, null) for i, d in self.item_definitions(file) if stands_alone(i.declared.kind)]
             .sum()
     }
 
@@ -1863,8 +1863,7 @@ impl AvraPackage {
             embed: (rel: string) -> self.embed_text(file, rel),
             plans: (h: SyntaxHead, f: string) -> self.plan_lookup(file, h, f),
             structural: structural,
-            parks: self.parks,
-            waits: self.waits,
+            running: AvraRunning { parks: self.parks, waits: self.waits, runs_out: self.runs_out },
         }
     }
 
@@ -2082,7 +2081,7 @@ impl AvraPackage {
             self.piece(entry, top.texts, null, self.linked_closure(path), true, null),
             top,
         )
-        let _ = self.resolved(entry, top, null)
+        let _ = self.sites_filed(entry, top.texts, null)
         let work = AvraWork {
             package: self.name,
             parts: self.parts_linked(path),
@@ -2108,7 +2107,7 @@ impl AvraPackage {
             let owner = AvraPackage { name: d.package }
             let made = owner.instance_definition(d, a.instance)
             let p = owner.linked_piece(d, a.instance, self.gathered_for(path, d))
-            let _ = owner.resolved(d.file, made, a.instance)
+            let _ = owner.sites_filed(d.file, made.texts, a.instance)
             work.take(symbol, placed_in_file(p, made), d.in_package())
             todo.extend(asked_by(p))
             if judged.judges_now(work.calls.get().length, widest_wanted(p.wanted)) { work.judge() }
@@ -2749,27 +2748,6 @@ impl AvraPlacedSaid {
     }
 }
 
-/// A refusal `voice` at `span` in `text`, named `at`, as a reader reads it: where it stands, its kind and words, the
-/// lines it stands on with carets, each label's own lines, and its help.
-export fn avra_told(text: string, at: string, span: AvraSpan, voice: AvraVoice) -> string {
-    let lines = line_starts(text)
-    let labels = voice
-        .labels
-        .map(
-            (l) -> "\n  ${at}:${line_column(text, lines, l.span.from)}: ${l.said}${window(text, lines, l.span)}",
-        )
-        .join("")
-    "${at}:${line_column(text, lines, span.from)}: ${headline(voice)}${window(text, lines, span)}${labels}${help_line(voice)}"
-}
-
-/// Where offset `at` stands in `text`, as `line:column`, both counted from 1; the column a terminal draws it in, each
-/// tab reaching the next stop of four.
-export fn line_column(text: string, lines: LineStarts, at: int) -> string {
-    let where = if at < 0 { 0 } else if at > text.length { text.length } else { at }
-    let i = lines.line_of(where)
-    "${i + 1}:${columns(text.substring(lines.starts[i], where)) + 1}"
-}
-
 /// A program being worked out: the definitions it can ask, the files its units stand in, what it has asked and
 /// lowered, the calls its instances make of generics, and what it refuses.
 type AvraWork = {
@@ -2939,7 +2917,9 @@ fn said_in_order(told: List<AvraDefinitionTold>, words: fn(AvraDefinitionSaid) -
 export fn moved_said(s: AvraSaid, d: AvraDefinition) -> AvraSaid {
     AvraSaid {
         span: moved(s.span, d),
-        voice: s.voice with { labels: s.voice.labels.map((l) -> l with { span: moved(l.span, d) }) },
+        voice: s.voice with { labels: s.voice.labels.map(
+            (l) -> if l.home == null { l with { span: moved(l.span, d) } } else { l },
+        ) },
     }
 }
 

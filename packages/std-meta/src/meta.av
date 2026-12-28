@@ -918,7 +918,7 @@ impl Node {
                     ),
                 )
             },
-            .Many(items) -> items.map(it.pieces()).fold([], many_joined),
+            .Many(items) -> many_joined(items.map(it.pieces())),
             .Name(_) or .Text(_) or .Int(_) or .Float(_) or .Bool(_) -> [WovenPiece { text: self.leaf_text() }],
         }
     }
@@ -934,174 +934,6 @@ impl Node {
             .Template(_, _, _, _) or .Interp(_, _) or .Many(_) -> "",
         }
     }
-}
-
-/// The file a template was written in, as the compiler names it: where the names its own text spells are read.
-export type TemplateHome = string
-
-/// A stretch of made text a template's own text spells, its octets `from` up to `to`: its names are read in `home`.
-export type TemplateRun = { from: int, to: int, home: TemplateHome }
-
-/// Made text beside the runs of it templates spell: a name in a run is read where its template was written, any other
-/// where the text lands. A run is told by the weave alone, never recovered from the text.
-export type Woven = { text: string, runs: List<TemplateRun> = [] }
-
-/// A piece of made text: a template's own, where `home` names one, else a fill's.
-type WovenPiece = { text: string, home: TemplateHome? = null }
-
-impl Woven {
-    /// It as pieces: each run, and each stretch between runs.
-    fn pieces() -> List<WovenPiece> {
-        mut out: List<WovenPiece> = []
-        mut at = 0
-        for r in self.runs {
-            out.push(WovenPiece { text: self.text.substring(at, r.from) })
-            out.push(WovenPiece { text: self.text.substring(r.from, r.to), home: r.home })
-            at = r.to
-        }
-        out.concat([WovenPiece { text: self.text.substring(at, self.text.length) }])
-    }
-
-    /// It standing where a file's items do, as `dedented` lays a text, each run moved with its text.
-    fn dedented() -> Woven { pieces_woven(dedented_pieces(self.pieces())) }
-
-    /// It with `text` put in at the octet `at`, a run standing across `at` cut in two around it.
-    fn inserted(at: int, text: string) -> Woven {
-        let n = text.length
-        let runs = [p with { from: if p.from >= at { p.from + n } else { p.from }, to: if p.to > at { p.to + n } else { p.to } } for r in self.runs for p in split_at(r, at)]
-        Woven {
-            text: self.text.substring(0, at) + text + self.text.substring(at, self.text.length),
-            runs: runs,
-        }
-    }
-
-    /// It with the octets `from` up to `to` made `text`.
-    fn replaced(from: int, to: int, text: string) -> Woven {
-        pieces_woven(cut_pieces(self.pieces(), [WovenCut { from: from, to: to }])).inserted(
-            from,
-            text,
-        )
-    }
-
-    /// Its runs as the literal `runs_read` reads: what a tool writes beside the text it made.
-    fn runs_written() -> string {
-        "[${self.runs.map((r) -> "Run { from: ${r.from}, to: ${r.to}, home: ${quoted(r.home.of)} }").join(", ")}]"
-    }
-}
-
-/// The run `r` cut in two around the octet `at` where it stands across it; else `r` alone.
-fn split_at(r: TemplateRun, at: int) -> List<TemplateRun> {
-    if r.from < at && at < r.to { [r with { to: at }, r with { from: at }] } else { [r] }
-}
-
-/// The texts `ws` one after another, `between` between each two, each run kept with its text.
-export fn woven_joined(ws: List<Woven>, between: string) -> Woven {
-    pieces_woven(
-        [p for i, w in ws for p in if i == 0 { [] } else { [WovenPiece { text: between }] }.concat(w.pieces())],
-    )
-}
-
-/// The pieces `ps` as one text, each run of one home in a row one run.
-fn pieces_woven(ps: List<WovenPiece>) -> Woven {
-    mut runs: List<TemplateRun> = []
-    mut at = 0
-    for p in ps {
-        let to = at + p.text.length
-        if p.home != null && !p.text.is_empty() {
-            let last = runs.last()
-            if last != null && last!.to == at && last!.home == p.home! { runs.set(runs.length - 1, last! with { to: to }) } else { runs.push(TemplateRun { from: at, to: to, home: p.home! }) }
-        }
-        at = to
-    }
-    Woven { text: ps.map(it.text).join(""), runs: runs }
-}
-
-/// Runs of pieces with fills between each pair — the runs are one longer — each fill's lines after its first indented
-/// as the line its hole stands on.
-fn woven_pieces(parts: List<WovenPiece>, fills: List<List<WovenPiece>>) -> List<WovenPiece> {
-    mut out: List<WovenPiece> = [parts[0]]
-    mut text = parts[0].text
-    for j, fill in fills {
-        let lead = last_lead(text)
-        let led = fill.map((p) -> p with { text: p.text.replace("\n", "\n" + lead) })
-        out = out.concat(led).concat([parts[j + 1]])
-        text = text + led.map(it.text).join("") + parts[j + 1].text
-    }
-    out
-}
-
-/// The pieces `out` with the pieces `next` of one more item of a run after them: on a line of its own, a lone comma
-/// joined to the item before.
-fn many_joined(out: List<WovenPiece>, next: List<WovenPiece>) -> List<WovenPiece> {
-    let joined = out.map(it.text).join("")
-    if joined.is_empty() { return next }
-    if next.map(it.text).join("") == "," { return trimmed_pieces(out).concat(next) }
-    out.concat([WovenPiece { text: "\n" }]).concat(next)
-}
-
-/// The pieces `ps` without the spacing their text begins and ends with.
-fn trimmed_pieces(ps: List<WovenPiece>) -> List<WovenPiece> {
-    let text = ps.map(it.text).join("")
-    let from = first_kept(text)
-    cut_pieces(
-        ps,
-        [
-            WovenCut { from: 0, to: from },
-            WovenCut { from: wider(from, kept_length(text)), to: text.length },
-        ],
-    )
-}
-
-/// The pieces `ps` laid as `dedented` lays their text: cut where it cuts, so each run keeps what it spelled.
-fn dedented_pieces(ps: List<WovenPiece>) -> List<WovenPiece> { cut_pieces(ps, dedent_cuts(ps.map(it.text).join(""))) }
-
-/// A stretch of a text to take out: its octets `from` up to `to`.
-type WovenCut = { from: int, to: int }
-
-/// What `dedented` takes out of `text`, in order: the spacing it begins and ends with, each blank line after its first
-/// whole, and the indent the lines after its first share.
-fn dedent_cuts(text: string) -> List<WovenCut> {
-    let from = first_kept(text)
-    let to = wider(from, kept_length(text))
-    let breaks = if text.contains("\n") { [i for i in from..to if text.char_code(i) == 10] } else { [] }
-    let ended = [WovenCut { from: b + 1, to: breaks.get(k + 1) ?? to } for k, b in breaks]
-    let indent = ended
-        .filter((l) -> !text.substring(l.from, l.to).trim().is_empty())
-        .map((l) -> lead(text.substring(l.from, l.to)))
-        .min() ?? 0
-    [WovenCut { from: 0, to: from }]
-        .concat(
-            ended.map(
-                (l) -> if text.substring(l.from, l.to).trim().is_empty() { l } else { l with { to: l.from + indent } },
-            ),
-        )
-        .concat([WovenCut { from: to, to: text.length }])
-}
-
-/// The pieces `ps` with the stretches `cuts` of their text, in order and apart, taken out, and each piece left empty
-/// dropped.
-fn cut_pieces(ps: List<WovenPiece>, cuts: List<WovenCut>) -> List<WovenPiece> {
-    mut out: List<WovenPiece> = []
-    mut at = 0
-    // the first cut that ends past the pieces taken: those before it cross none of the rest
-    mut first = 0
-    for p in ps {
-        let end = at + p.text.length
-        while first < cuts.length && cuts[first].to <= at { first = first + 1 }
-        mut kept: List<string> = []
-        mut from = at
-        mut k = first
-        while k < cuts.length && cuts[k].from < end {
-            if cuts[k].from > from { kept.push(p.text.substring(from - at, cuts[k].from - at)) }
-            from = wider(from, cuts[k].to)
-            k = k + 1
-        }
-        if from < end { kept.push(p.text.substring(from - at, end - at)) }
-        let text = kept.join("")
-        if !text.is_empty() { out.push(p with { text: text }) }
-        at = end
-    }
-    out
 }
 
 /// The members the fn or the type `text` declares; any other declaration has none a seat takes, and ends its generator.
@@ -1153,7 +985,11 @@ fn unseparated(p: string, k: int, parts: List<string>, fills: List<Node>) -> str
 }
 
 /// The length of `p` without the spacing it ends in.
-fn kept_length(p: string) -> int { p.length - ((0..p.length).find((k) -> !spacing(p.char_code(p.length - 1 - k))) ?? p.length) }
+fn kept_length(p: string) -> int {
+    mut n = p.length
+    while n > 0 && spacing(p.char_code(n - 1)) { n = n - 1 }
+    n
+}
 
 /// `p` without the spacing it starts with.
 fn unled(p: string) -> string { p.substring(first_kept(p), p.length) }

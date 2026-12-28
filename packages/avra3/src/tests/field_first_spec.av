@@ -1,0 +1,103 @@
+// A field put first in a record: every fn that names another field of it keeps its code, and the program built over what
+// stood reads and writes each field where it is now.
+use tested.{standing}
+use work.{placed}
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.link.{LinkKind}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, same, write_file}
+use image.{image}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+
+/// Records one within the other, one over a type it is given, one of fields of two cells, and what makes them.
+const LIB: string = "export type Inner = { x: int, y: int? }\n\nexport type Face = { a: int, b: string, inner: Inner, c: int = 9 }\n\nexport type Open<T> = { of: T, n: int }\n\nexport fn face(n: int) -> Face { Face { a: n, b: \"b\${n}\", inner: Inner { x: n * 10, y: n } } }\n\nexport fn open(n: int) -> Open<int?> { Open { of: n, n: n + 1 } }\n"
+
+/// What reads and writes one field, by a name, by a path, through a list and by `with`; each in a file of its own beside it.
+const USES: string = "use lib.{Face, Inner, Open}\n\nexport fn read(f: Face) -> string { \"\${f.a} \${f.b} \${f.inner.x} \${f.inner.y ?? 0} \${f.c}\" }\n\nexport fn wrote(f: Face) -> Face {\n    mut g = f\n    g.inner.y = 5\n    g.inner.x = g.inner.x + 1\n    g.c = g.a + 1\n    g\n}\n\nexport fn given(f: Face) -> Face { f with { b: \"w\", c: 4 } }\n\nexport fn listed(fs: List<Face>, i: int) -> int { fs[i].inner.x + fs[i].c }\n\nexport fn written(fs: List<Face>, i: int) -> string {\n    mut gs = fs\n    gs[i].inner.y = null\n    gs[i].b = \"l\"\n    gs.map(read).join(\", \")\n}\n\nexport fn opened(o: Open<int?>) -> int { (o.of ?? 0) + o.n }\n"
+
+const MAIN: string = "use lib.{face, open}\nuse uses.{given, listed, opened, read, written, wrote}\n\nlet fs = [face(1), face(2)]\nprintln(read(fs[0]))\nprintln(read(wrote(fs[1])))\nprintln(read(given(fs[1])))\nprintln(\"\${listed(fs, 1)} \${opened(open(3))}\")\nprintln(written(fs, 1))\nprintln(read(fs[1]))\n"
+
+const TOLD: string = "1 b1 10 1 9\n2 b2 21 5 3\n2 w 20 2 4\n29 7\n1 b1 10 1 9, 2 l 20 0 9\n2 b2 20 2 9"
+
+/// The program at `root` built over `store` for `kind`: how many fns of `src/uses.av` it lowers, and what it prints.
+fn built(root: string, store: EngineMemoryStore, kind: LinkKind) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let _ = placed(root, standing().std) catch why -> { return "not placed: ${why}" }
+    let at = image("p", "src/main.av", kind) catch why -> { return why.told() }
+    let lowered = [q for q in ctx.engine.done.get() if q.question.query.ends_with(".piece") && ctx.engine.named(q).contains("src/uses.av")]
+        .length
+    let said = match cmd(tool_at("p", in_force().on_disk(at) ?? ""), []).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> "did not run",
+    }
+    "${lowered}: ${said}"
+}
+
+/// The program built for `kind`, then over the same store with its records as each of `turns` makes them: what each build but the
+/// first says.
+fn turned(kind: LinkKind, turns: List<fn(string) -> string>) -> string {
+    let root = case_dir()
+    for path, text in {
+        "avra.toml": MANIFEST,
+        "src/main.av": MAIN,
+        "src/uses.av": USES,
+        "src/lib.av": LIB,
+    } { write_file("${root}/${path}", text) }
+    let store = memory_store()
+    let first = built(root, store, kind)
+    if first != "6: ${TOLD}" { return "at first ${first}" }
+    turns
+        .map(
+            (edit) -> {
+                write_file("${root}/src/lib.av", edit(LIB))
+                built(root, store, kind)
+            },
+        )
+        .join("\n")
+}
+
+/// The program built for `kind`, then again with `edit` made in its records.
+fn edited(kind: LinkKind, edit: fn(string) -> string) -> string { turned(kind, [edit]) }
+
+fn fields_first(t: string) -> string {
+    t
+        .replace("Inner = { ", "Inner = { on: bool = true, ")
+        .replace("Face = { ", "Face = { size: int? = 7, ")
+}
+
+spec "a field put first in a record" {
+    then "lowers no fn that names another, and each reads and writes its own" { same(edited(LinkKind.Development, fields_first), "0: ${TOLD}") }
+    then "and so where the image is optimized" { same(edited(LinkKind.Release, fields_first), "0: ${TOLD}") }
+    then "and so once it is taken out again, and put back: no object of another place is served" {
+        same(
+            turned(LinkKind.Development, [fields_first, (t) -> t, fields_first]),
+            ["0: ${TOLD}", "0: ${TOLD}", "0: ${TOLD}"].join("\n"),
+        )
+    }
+    then "and so where two change places" {
+        same(
+            edited(
+                LinkKind.Development,
+                (t) -> t.replace(
+                    "a: int, b: string, inner: Inner,",
+                    "b: string, a: int, inner: Inner,",
+                ),
+            ),
+            "0: ${TOLD}",
+        )
+    }
+    then "but what reads past a field its type is given is lowered again" {
+        same(
+            edited(
+                LinkKind.Development,
+                (t) -> t.replace("Open<T> = { of: T, ", "Open<T> = { on: bool = true, of: T, "),
+            ),
+            "1: ${TOLD}",
+        )
+    }
+}

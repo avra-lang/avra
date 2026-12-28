@@ -372,6 +372,8 @@ void avra_run_hooks_end(void);
 // The settings an EVALUATED leg reads, as the native one does: how many
 // schedules to run, the schedule the i-th run uses, and whether a run's
 // clock is virtual.
+int64_t avra_whole_above_zero(const char* name, const char* value);
+int64_t avra_whole_setting(const char* name, int64_t least, int64_t fallback);
 int64_t avra_sched_runs_wanted(void);
 int64_t avra_sched_schedule_at(int64_t i);
 int64_t avra_case_clock_virtual(void);

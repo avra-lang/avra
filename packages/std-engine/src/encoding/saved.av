@@ -21,6 +21,7 @@ use @std.meta.{
     refuse,
     type_named,
 }
+use @std.text.words.{by_word, word_of, worded_alike}
 
 /// A value with a byte form: `saved()`, `written(w)`, `viewed_as(v)`, `from_saved(bytes)`, `<field>_in(v)`, and
 /// `<field>_node(v)`, the node a field that is no word points at, read where it lies. `saved_form()` says how the type lies,
@@ -30,6 +31,8 @@ export trait Encoded {
     static fn derive(t: MetaType) -> Declared {
         let unsaved = [unsavable(t.name, f) for f in t.fields.concat(t.variants.flat_map(it.fields)) if shape(f.kind) == null]
         if !unsaved.is_empty() { return nothing_made(unsaved) }
+        let twice = worded_alike(t.variants.map(it.name))
+        if twice != null { return nothing_made([one_word_refused(t.name, twice)]) }
         Declared { made: [beside(t, quote { impl ${spelled(t, t.params)} { ${methods(t)} } })] }
     }
 }
@@ -159,19 +162,22 @@ export fn form_said(kinds: List<Kind>, head: string = "") -> Stmts {
 /// A part of a declared type: a field, a payload, or the shape it stands over.
 export type Part = { label: string, kind: Kind }
 
-/// Each part of `t`, in the order it lies: what a name stands over says whether a list of it is packed.
+/// The variants of `t` by the word each is kept by: the order they are written in says nothing of how one lies, and moves no
+/// code that keeps or reads one.
+fn worded(t: MetaType) -> List<Variant> { by_word(t.variants, (v) -> v.name) }
+
+/// Each part of `t`, in the order it lies, a variant's under its name: what a name stands over says whether a list of it is packed.
 export fn parts_of(t: MetaType) -> List<Part> {
     [Part { label: if shape(o!)?.packs() ?? false { "packed over" } else { "over" }, kind: o! } for o in [t.shape_over()] if o != null]
         .concat([Part { label: f.name, kind: f.kind } for f in t.fields])
-        .concat(
-            [Part { label: "${v.name}.${f.name}", kind: f.kind } for v in t.variants for f in v.fields],
-        )
+        .concat([Part { label: "${v.name}.${f.name}", kind: f.kind } for v in worded(t) for f in v.fields])
 }
 
-/// How `t` itself is laid out: its name, its cases, and each part by its name and kind. Two parts of one kind that trade
-/// places lie otherwise, and no octet of a value tells it.
+/// How `t` itself is laid out: its name, its cases by name in whatever order they are written, and each part by its name
+/// and kind. Two parts of one kind that trade places lie otherwise, and no octet of a value tells it.
 fn type_line(t: MetaType) -> string {
-    "${t.name} ${t.variants.map(it.name).join(" ")}: ${["${p.label} ${p.kind.spelled()}" for p in parts_of(t)].join(", ")}"
+    let cases = if t.variants.is_empty() { "" } else { "by name ${worded(t).map(it.name).join(" ")}" }
+    "${t.name} ${cases}: ${["${p.label} ${p.kind.spelled()}" for p in parts_of(t)].join(", ")}"
 }
 
 /// Each declared type a value of `kind` may hold a value of, in order: a parameter no field holds says only what it names.
@@ -349,7 +355,7 @@ fn reader_seats(p: string) -> List<Decls> {
     ]
 }
 
-/// A record writes its fields, then itself; an enum writes its variant's payload, then the variant tagged by its place.
+/// A record writes its fields, then itself; an enum writes its variant's payload, then the variant by the word of its name.
 fn written_body(t: MetaType) -> Stmts {
     if t.variants.is_empty() {
         return quote {
@@ -357,11 +363,12 @@ fn written_body(t: MetaType) -> Stmts {
             w.record(${t.fields.length})
         }
     }
-    let arms: List<Arms> = [variant_written(v, tag) for tag, v in t.variants]
+    let arms: List<Arms> = worded(t).map(variant_written)
     quote { match self { ${arms} } }
 }
 
-fn variant_written(v: Variant, tag: int) -> Arms {
+fn variant_written(v: Variant) -> Arms {
+    let tag = word_of(v.name)
     if v.fields.is_empty() { return quote { .${v} -> w.variant(${tag}, 0) } }
     quote {
         .${v}(${[f.name for f in v.fields]}) -> {
@@ -377,7 +384,7 @@ fn read_body(t: MetaType) -> Stmts {
         let inits = [quote { R { ${f.name}: ${field_read(f, at)} } } for at, f in t.fields]
         return statement(quote { ${t} { ..${inits} } })
     }
-    let arms: List<Arms> = [variant_read(t, v, tag) for tag, v in t.variants]
+    let arms: List<Arms> = worded(t).map((v) -> variant_read(t, v))
     quote {
         let read: ${spelled(t, t.params)} = match v.header()? {
             ${arms}
@@ -387,7 +394,8 @@ fn read_body(t: MetaType) -> Stmts {
     }
 }
 
-fn variant_read(t: MetaType, v: Variant, tag: int) -> Arms {
+fn variant_read(t: MetaType, v: Variant) -> Arms {
+    let tag = word_of(v.name)
     if v.fields.is_empty() { return quote { ${tag} -> ${name(t.name)}.${v.name} } }
     quote { ${tag} -> ${name(t.name)}.${v.name}(..${[field_read(f, at + 1) for at, f in v.fields]}) }
 }
@@ -401,6 +409,12 @@ fn fields_written(fields: List<Field>, value: fn(Field) -> Code) -> List<Stmts> 
 fn field_read(f: Field, at: int) -> Code { shape(f.kind)!.read(quote { v }, Code { node: int_node(at) }, 0) }
 
 fn unsavable(type_name: string, f: Field) -> Diagnostic { refuse("`${type_name}.${f.name}` holds a `${f.kind.spelled()}`, which has no byte form") }
+
+fn one_word_refused(type_name: string, variant: string) -> Diagnostic {
+    refuse(
+        "`${type_name}.${variant}` is kept by the word of its name, which is another variant's word too: name one of them otherwise",
+    )
+}
 
 // ── What generated code calls ──
 

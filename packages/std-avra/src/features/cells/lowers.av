@@ -1,6 +1,7 @@
 //! CELLS' LOWERING: a `mut` cell, the `Cell` members, and the slot a cell holds.
 use @std.ir.{BoxKind, Ins, Layout, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
+use field_cells.{AvraCells, AvraLowering as CellsLowering}
 use fitted.mod.{AvraLowering as FittedLowering}
 use layouts.{LIST, MAP, avra_layout}
 use lowers.{AvraLowering, AvraMemberCall, lowering, not_one, rows, verb, written_in_place}
@@ -31,7 +32,7 @@ fn cell_taken_at(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     if elem is .Boxed(_) { return cx.row_called("avra_slot_taken", [held.args.at(0), held.args.at(1)], c.l) }
     cx.index_bounded(c.e, held.args.at(0), held.args.at(1), elem)
     let from = if elem.one_cell() { held.args.at(1) } else { cx.strided(held.args.at(1), elem) }
-    cx.taken_past(c.e, held.args.at(0), from, 0, elem)
+    cx.taken_past(c.e, held.args.at(0), AvraCells { base: from }, elem)
 }
 
 /// `Cell.new(v)`: a one-slot box holding `v` — a list or map it holds parted from its other holders, so the cell's writes
@@ -101,44 +102,44 @@ impl AvraLowering {
 }
 
 impl AvraLowering {
-    /// The value of layout `l` at the cell `at` past the cell `base` of the list `xs`: each box in it handed out and its
+    /// The value of layout `l` at the cell `at` names of the list `xs`: each box in it handed out and its
     /// slot left empty, each word read where it stands.
-    fn taken_past(e: int, xs: Reg, base: Reg, at: int, l: Layout) -> Reg? {
+    fn taken_past(e: int, xs: Reg, at: AvraCells, l: Layout) -> Reg? {
         match l {
-            .Boxed(_) -> self.row_called("avra_slot_taken", [xs, self.cell_past(base, at)], l),
+            .Boxed(_) -> self.row_called("avra_slot_taken", [xs, self.cell_past(at)], l),
             .Tagged(counted) -> {
-                let tag? = self.gathered_past(e, xs, base, at, Layout.Word) else { return null }
+                let tag? = self.gathered_past(e, xs, at, Layout.Word) else { return null }
                 self.chosen_or_fail(
                     l,
                     self.carries_box(tag, counted),
-                    (c) -> c.payload_taken(e, xs, base, at, l, tag, Layout.Boxed(BoxKind.Union)),
-                    (c) -> c.payload_taken(e, xs, base, at, l, tag, Layout.Word),
+                    (c) -> c.payload_taken(e, xs, at, l, tag, Layout.Boxed(BoxKind.Union)),
+                    (c) -> c.payload_taken(e, xs, at, l, tag, Layout.Word),
                 )
             },
-            .Fields(parts) -> self.parts_taken(e, xs, base, at, l, parts),
+            .Fields(parts) -> self.parts_taken(e, xs, at, l, parts),
             .Maybe(inner) -> {
-                if !l.one_cell() { return self.parts_taken(e, xs, base, at, l, l.parts()) }
-                let cell = self.cell_past(base, at)
+                if !l.one_cell() { return self.parts_taken(e, xs, at, l, l.parts()) }
+                let cell = self.cell_past(at)
                 let present = self.minted(
                     Layout.Truth,
                     (r) -> Ins.CallRt(r, "avra_slot_present", [xs, cell]),
                 )
-                let v? = self.taken_past(e, xs, base, at, inner) else { return null }
+                let v? = self.taken_past(e, xs, at, inner) else { return null }
                 self.minted(l, (r) -> Ins.Pack(r, [present, v]))
             },
-            .Void or .Word or .Truth or .Real or .Bare -> self.gathered_past(e, xs, base, at, l),
+            .Void or .Word or .Truth or .Real or .Bare -> self.gathered_past(e, xs, at, l),
         }
     }
 
     /// The value enum of layout `l` tagged `tag`, which `at` holds, its payload after it taken as `word` says it is.
-    fn payload_taken(e: int, xs: Reg, base: Reg, at: int, l: Layout, tag: Reg, word: Layout) -> Reg? {
-        let held? = self.taken_past(e, xs, base, at + 1, word) else { return null }
+    fn payload_taken(e: int, xs: Reg, at: AvraCells, l: Layout, tag: Reg, word: Layout) -> Reg? {
+        let held? = self.taken_past(e, xs, at.on(1), word) else { return null }
         self.minted(l, (r) -> Ins.Pack(r, [tag, held]))
     }
 
     /// The value of layout `l` whose `parts` stand one after another from `at`, each taken.
-    fn parts_taken(e: int, xs: Reg, base: Reg, at: int, l: Layout, parts: List<Layout>) -> Reg? {
-        let taken = [self.taken_past(e, xs, base, at + parts.take(i).map(it.cells()).sum(), p) for i, p in parts]
+    fn parts_taken(e: int, xs: Reg, at: AvraCells, l: Layout, parts: List<Layout>) -> Reg? {
+        let taken = [self.taken_past(e, xs, at.on(parts.take(i).map(it.cells()).sum()), p) for i, p in parts]
         if taken.any(it == null) { return null }
         self.minted(l, (r) -> Ins.Pack(r, taken.map(it!)))
     }

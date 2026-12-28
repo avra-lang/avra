@@ -22,6 +22,11 @@ fn generator(reads: string) -> string {
         "impl Reads for ByEnv { fn read() -> string { env(self.name) ?? \"none\" } }",
         "fn held(read: fn(string) -> string?) -> string { read(\"HOLE\") ?? \"none\" }",
         "fn boxed(r: dyn Reads) -> string { r.read() }",
+        "type ByName = { name: string }",
+        "impl Reads for ByName { fn read() -> string { self.name } }",
+        "once fn kept() -> string { \"kept\" }",
+        "export once fn kept_boxed() -> string { boxed(ByName { name: \"kept\" }) }",
+        "export once fn kept_clock() -> string { \"\${now_ms()}\" }",
         "export fn seen(t: Type) -> Declared {",
         "    let said = ${reads}",
         "    let told = \"\${t.name}_seen\"",
@@ -32,8 +37,17 @@ fn generator(reads: string) -> string {
     ].join("\n")
 }
 
-/// What a check says a program's generator comes to, where it lays down what `reads` says; "0 refused" where it is run.
-fn checked(reads: string) -> string {
+/// The program of one type its generator marks.
+const MARKED: string = "use seen.{seen}\n\n@seen\ntype T = { n: int }\n\nprintln(T_seen())\n"
+
+/// The program whose const asks for a declaration and reads `reads` of the generator's module.
+fn asking(reads: string) -> string {
+    "use @std.meta.{type_named}\nuse seen.{${reads}}\n\ntype T = { n: int }\n\nconst C: string = \"\${type_named(\"T\")?.name ?? \"\"} \${${reads}()}\"\n\nprintln(C)\n"
+}
+
+/// What a check says a program's generator, or its const, comes to, where the generator lays down what `reads` says and the
+/// program is `main`; "0 refused" where it is run.
+fn checked(reads: string, main: string = MARKED) -> string {
     let root = "/tmp/avra3-world-${this_process()}-${now_ms()}"
     let _ = make_dirs("${root}/src") catch ""
     let _ = write_text(
@@ -41,10 +55,7 @@ fn checked(reads: string) -> string {
         "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
     ) catch ""
     let _ = write_text("${root}/src/seen.av", generator(reads)) catch ""
-    let _ = write_text(
-        "${root}/src/main.av",
-        "use seen.{seen}\n\n@seen\ntype T = { n: int }\n\nprintln(T_seen())\n",
-    ) catch ""
+    let _ = write_text("${root}/src/main.av", main) catch ""
     let c = cmd(tool_at("avra3", standing().compiler), ["check", root]) with { env: inherited().with_var(STD_ROOT, standing().std) }
     let said = match c.outcome() {
         .Ok(o) -> "${o.out.stdout}${o.out.stderr}",
@@ -73,6 +84,21 @@ spec "generators — one that comes to the world" {
         )
     }
     then "one that reads the clock is refused" { same(checked("\"\${now_ms()}\""), "comes to `avra_now_ns`, by `now_ms`") }
+}
+
+spec "generators — one that reads a value kept for the process" {
+    then "is run where what makes the value reads nothing of the world, whether or not another task may run meanwhile" {
+        same("${checked("kept()")} / ${checked("kept_boxed()")}", "0 refused / 0 refused")
+    }
+    then "is refused where what makes it does, and the way is told" {
+        same(checked("kept_clock()"), "comes to `avra_now_ns`, by `kept_clock`, then `now_ms`")
+    }
+    then "a const that asks for a declaration is held to the same" {
+        same(
+            "${checked("t.name", asking("kept_boxed"))} / ${checked("t.name", asking("kept_clock"))}",
+            "0 refused / comes to `avra_now_ns`, by `kept_clock`, then `now_ms`",
+        )
+    }
 }
 
 spec "generators — the environment a tool is run in" {

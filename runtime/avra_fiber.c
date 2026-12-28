@@ -463,19 +463,6 @@ static void trace_settle(void) {
     g_flow_trace = 1;
 }
 
-// A SETTING IS A WHOLE NUMBER ABOVE ZERO, or a trap names it.
-static int64_t whole_above_zero(const char* name, const char* value) {
-    char* end = NULL;
-    errno = 0;
-    long long n = *value >= '0' && *value <= '9' ? strtoll(value, &end, 10) : 0;
-    if (!end || *end != 0 || errno != 0 || n <= 0) {
-        char words[200];
-        avra_fmt(words, sizeof words, "%s is `%s` — it is a whole number above zero", name, value);
-        avra_trap(words);
-    }
-    return (int64_t)n;
-}
-
 // THE TICK'S TWO SETTINGS, read once beside the trace flag so a running
 // program pays no `getenv`. AVRA_TICK_US is the source's period; a
 // spinning `while` holds its core at most that long. AVRA_TIMER_TURNS
@@ -484,9 +471,9 @@ static int64_t whole_above_zero(const char* name, const char* value) {
 SETTLED_AT_LOAD
 static void tick_settle(void) {
     const char* us = getenv(AVRA_SET_TICK_US);
-    if (us && *us) avra_tick_us = whole_above_zero(AVRA_SET_TICK_US, us);
+    if (us && *us) avra_tick_us = avra_whole_above_zero(AVRA_SET_TICK_US, us);
     const char* turns = getenv(AVRA_SET_TIMER_TURNS);
-    if (turns && *turns) g_timer_turns = whole_above_zero(AVRA_SET_TIMER_TURNS, turns);
+    if (turns && *turns) g_timer_turns = avra_whole_above_zero(AVRA_SET_TIMER_TURNS, turns);
 }
 
 #define TRACING __builtin_expect(g_flow_trace, 0)
@@ -2646,6 +2633,24 @@ void avra_task_settle(void* task) {
     task_awaited(task, 1);
 }
 
+// The program ends once each task it cancelled has: one no block had to join
+// still runs what it deferred.
+static void cancelled_awaited(void) {
+    for (Fiber* f = g_all; f;) {
+        void* task = f == g_current || !f->cancel_by || f->state == FIBER_DONE ? NULL : f->task;
+        if (!task) { f = f->all_next; continue; }
+        avra_rc_retain(task);
+        task_awaited(task, 1);
+        avra_rc_release(task);
+        f = g_all;
+    }
+}
+
+int32_t avra_main_ended(int32_t code) {
+    cancelled_awaited();
+    return avra_main_verdict(code);
+}
+
 // A FULL OWNER SHEDS ITS FINISHED TASKS before it grows: each is
 // joined (its answer released) and dropped, the live ones keep their
 // order, and the owner is left at least half empty — so a push costs
@@ -3729,19 +3734,6 @@ static int64_t g_sched_only = -1;
 static int g_sched_settled = 0;
 static int g_any_chose = 0;
 
-static int64_t whole_setting(const char* name, int64_t least, int64_t fallback) {
-    const char* said = getenv(name);
-    if (!said || !*said) return fallback;
-    char* end = NULL;
-    long long n = strtoll(said, &end, 10);
-    if (*end != 0 || n < least) {
-        char words[160];
-        avra_fmt(words, sizeof words, "%s takes a whole number%s", name, least > 0 ? " above zero" : "");
-        avra_trap(words);
-    }
-    return n;
-}
-
 // A CASE RUNS ON THE VIRTUAL CLOCK unless `AVRA_CLOCK=real` says the
 // wall's: a sleep in it takes no time, and a wait on the world still
 // takes the world's (`make clock-holds`).
@@ -3790,8 +3782,8 @@ static void path_settled(void) {
 
 static void schedules_settled(void) {
     if (g_sched_settled) return;
-    g_sched_runs = whole_setting(SCHED_RUNS_SETTING, 1, SCHED_RUNS_DEFAULT);
-    g_sched_only = whole_setting(SCHED_SEED_SETTING, 0, -1);
+    g_sched_runs = avra_whole_setting(SCHED_RUNS_SETTING, 1, SCHED_RUNS_DEFAULT);
+    g_sched_only = avra_whole_setting(SCHED_SEED_SETTING, 0, -1);
     path_settled();
     case_clock_settled();
     g_sched_settled = 1;

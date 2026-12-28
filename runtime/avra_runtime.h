@@ -43,6 +43,9 @@ typedef struct { void* slot[AVRA_TASK_SLOTS]; int64_t id; int64_t clock_asks; in
 extern AvraTaskLocal avra_main_local __attribute__((visibility("hidden")));
 extern AvraTaskLocal* avra_task_local __attribute__((visibility("hidden")));
 void avra_slots_ended(AvraTaskLocal* own); // what an ended task carried, let go: the program's own run is one
+static inline void avra_slots_let_go(AvraTaskLocal* own) {
+    for (int i = 0; i < AVRA_TASK_SLOTS; i++) { avra_rc_release(own->slot[i]); own->slot[i] = 0; }
+}
 // THE RUNNING TASK'S UNWIND BIT: set where a cancel meets a cancel
 // point, and read after every call that may reach one. A switch saves
 // it into the task it leaves and loads the next task's.
@@ -59,6 +62,11 @@ const char* avra_main_cancelled_words(int64_t by);
 // The program's own run ended and answered `code`: the code — or,
 // cancelled, one line on stderr and 1. A verdict; 2 is a trap's.
 int32_t avra_main_ended(int32_t code);
+int32_t avra_main_cancelled(void);
+static inline int32_t avra_main_verdict(int32_t code) {
+    avra_slots_let_go(&avra_main_local);
+    return __builtin_expect(avra_main_asker != 0, 0) ? avra_main_cancelled() : code;
+}
 
 // The schedule the case in flight runs under, or -1; a trap says it.
 // In path mode, the order it walks, spelled so a trap can replay it.

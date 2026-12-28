@@ -14,6 +14,7 @@ use features.bindings.voices.{unstored}
 use features.bounds.lowers.{AvraLowering as BoundsLowering}
 use features.members.receivers.{AvraLowering as ReceiversLowering}
 use features.unwraps.places.{AvraLowering as HeldLowering}
+use field_cells.{AvraCells, AvraLowering as CellsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
 use items.{AvraCause, AvraVoice, avra_shown}
 use layouts.{SHARED, avra_element_type, avra_layout}
@@ -24,22 +25,22 @@ use paths.{AvraLowering as PathsLowering, reaches_held, takes_held}
 use state_reads.{AvraLowering as StateReadsLowering}
 use stepped.{AvraLowering as SteppedLowering}
 
-/// Where a write along a path lands: in a box, opened, at the cells from `at` past `base` — or, where the path is
+/// Where a write along a path lands: in a box, opened, at the cells from `at` — or, where the path is
 /// still inside a value held in registers, in the cell keeping that value, at the parts `parts` reach in turn — the type
 /// of what stands there, and the nullable the box keeps it `within`, where a test found it present.
 @sealed
-export type AvraPlace = { box: Reg? = null, base: Reg? = null, at: int = 0, cell: Reg? = null, parts: List<int> = [], t: SyntaxType, stated: bool = false, within: Layout? = null }
+export type AvraPlace = { box: Reg? = null, at: AvraCells = AvraCells {}, cell: Reg? = null, parts: List<int> = [], t: SyntaxType, stated: bool = false, within: Layout? = null }
 
 export impl AvraPlace {
     /// This place read as what it holds, a `t`.
     fn holding(t: SyntaxType) -> AvraPlace { self with { t: t, stated: false } }
 
     /// The place of the `t` this one's box holds from its cell `i` on.
-    fn in_box(i: int, t: SyntaxType) -> AvraPlace { AvraPlace { box: self.box, at: i, t: t } }
+    fn in_box(i: int, t: SyntaxType) -> AvraPlace { AvraPlace { box: self.box, at: AvraCells { at: i }, t: t } }
 
     /// The place of the part `i` of what stands here, `cells` cells past its first.
     fn part_past(i: int, cells: int) -> AvraPlace {
-        if self.cell != null { self with { parts: self.parts.concat([i]) } } else { self with { at: self.at + cells, within: null } }
+        if self.cell != null { self with { parts: self.parts.concat([i]) } } else { self with { at: self.at.on(cells), within: null } }
     }
 
     /// This place, whose cells still keep what stands there within the nullable laid out `l`: a write puts it back as that.
@@ -117,11 +118,11 @@ export impl AvraLowering {
     /// stands. Any other box is a value some binding may hold too, and is refused.
     fn carried_place(e: int, box: Reg, i: int, t: SyntaxType) -> AvraPlace {
         if !carrying(self.held_layout(box)) { let _ = self.refuse(e, uncarried(avra_shown(t))) }
-        AvraPlace { box: box, at: i, t: t }
+        AvraPlace { box: box, at: AvraCells { at: i }, t: t }
     }
 
     /// The place in the box standing at `at`, laid out `l`, as it lies: nothing opened.
-    fn box_reached(e: int, at: AvraPlace, l: Layout) -> AvraPlace { AvraPlace { box: self.slot(e, at.box!, at.at, l) ?? self.nothing(), t: at.t } }
+    fn box_reached(e: int, at: AvraPlace, l: Layout) -> AvraPlace { AvraPlace { box: self.gathered_past(e, at.box!, at.at, l) ?? self.nothing(), t: at.t } }
 
     /// The place the step `s` reaches from `at`: a field of the record there, an element of the list there, or what the
     /// nullable there holds — opened as a box of its own where `opening` and it is one.
@@ -141,7 +142,7 @@ export impl AvraLowering {
     /// made the one copy its cell's value holds.
     fn box_opened(at: AvraPlace, l: Layout) -> AvraPlace {
         let kept? = at.cell else {
-            let cell = self.cell_past(at.base, at.at)
+            let cell = self.cell_past(at.at)
             let child = self.minted(l, (r) -> Ins.CallRt(r, "avra_slot_unique", [at.box!, cell]))
             return AvraPlace { box: child, t: at.t }
         }
@@ -176,17 +177,11 @@ export impl AvraLowering {
                         self.held_layout(at.cell!),
                         (r) -> Ins.Load(r, at.cell!),
                     )
-                    let box = self.part_along(
-                        whole,
-                        at.parts.concat(self.field_part(at.t, place.index)),
-                    )
+                    let box = self.part_along(whole, at.parts.concat(self.field_part(at.t, f.name)))
                     return AvraPlace { box: box, t: t, stated: true }
                 }
-                let off? = self.laying.cells_before(place, at.t) else {
-                    let _ = self.unlaid_before(s.at, at.t, place.index)
-                    return null
-                }
-                let box? = self.gathered_past(s.at, at.box!, at.base, at.at + off, SHARED) else { return null }
+                let from? = self.field_cells(s.at, at.t, place, at.at) else { return null }
+                let box? = self.gathered_past(s.at, at.box!, from, SHARED) else { return null }
                 if self.seeded_field(at.t, f) {
                     let zero = self.zero(SHARED)
                     let has = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, box, zero))
@@ -194,18 +189,15 @@ export impl AvraLowering {
                         SHARED,
                         has,
                         (cx) -> box,
-                        (cx) -> cx.seed_cell(s.at, at.t, f, at.box!, at.base, at.at + off),
+                        (cx) -> cx.seed_cell(s.at, at.t, f, at.box!, from),
                     )
                     return AvraPlace { box: cell, t: t, stated: true }
                 }
                 return AvraPlace { box: box, t: t, stated: true }
             }
-            if at.cell != null { return at with { parts: at.parts.concat(self.field_part(at.t, place.index)), t: t, stated: false } }
-            let off? = self.laying.cells_before(place, at.t) else {
-                let _ = self.unlaid_before(s.at, at.t, place.index)
-                return null
-            }
-            return at with { at: at.at + off, t: t, stated: false }
+            if at.cell != null { return at with { parts: at.parts.concat(self.field_part(at.t, f.name)), t: t, stated: false } }
+            let from? = self.field_cells(s.at, at.t, place, at.at) else { return null }
+            return at with { at: from, t: t, stated: false }
         }
         let index? = s.expr() else { return self.unplaced(s.at) }
         let element? = avra_element_type(at.t, self.laying) else { return self.unplaced(s.at) }
@@ -216,7 +208,7 @@ export impl AvraLowering {
         let list? = at.box else { return self.unplaced(s.at) }
         let i? = self.path_read(index.at) else { return null }
         self.index_bounded(s.at, list, i, l)
-        AvraPlace { box: list, base: self.strided(i, l), t: element }
+        AvraPlace { box: list, at: AvraCells { base: self.strided(i, l) }, t: element }
     }
 
     /// `v` written at the place `at`: laid across its cells in its box, or made the part of its cell's value the place
@@ -227,7 +219,7 @@ export impl AvraLowering {
         let as_kept = (l: Layout) -> if widens && !self.held_layout(v).same(l) { self.holding(e, v, l) } else { self.lying(e, v, l) }
         let kept? = at.cell else {
             let held? = as_kept(at.within ?? self.held_layout(v)) else { return }
-            self.laid_past(e, at.box!, at.base, at.at, held)
+            self.laid_past(e, at.box!, at.at, held)
             return
         }
         let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
@@ -244,7 +236,7 @@ export impl AvraLowering {
     /// The value standing at the place `at`, laid out `l`: the part of its cell's value it names, or what its cells hold
     /// in its box.
     fn place_value(e: int, at: AvraPlace, l: Layout) -> Reg? {
-        let kept? = at.cell else { return self.gathered_past(e, at.box!, at.base, at.at, l) }
+        let kept? = at.cell else { return self.gathered_past(e, at.box!, at.at, l) }
         let whole = self.minted(self.held_layout(kept), (r) -> Ins.Load(r, kept))
         self.part_read(whole, at.parts, l)
     }

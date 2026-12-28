@@ -1,0 +1,81 @@
+//! WHERE A FIELD STANDS IS SAID BY THE OBJECT, NEVER BY THE CODE THAT READS IT. What reads or writes a field of a boxed record
+//! holds a word for its cell, noted by the field's name; the number is put in where the object is made. So a field put first
+//! in a record lowers nothing that names another field of it, and each object holding a number that moved is made anew.
+//!
+//! What lowers by the number still: a field past one whose cells the record's arguments decide, a record held in registers,
+//! which code takes apart by place, and what makes a record or goes through all of it.
+use @std.engine.encoding.{Encoded}
+use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.syntax.{SyntaxHead, SyntaxType}
+use field_reads.{AvraLowering as FieldsLowering}
+use laid_reads.{field_at_home}
+use layouts.{AvraFieldMember}
+use lowers.{AvraLowering, AvraUnit}
+use registered.{AvraNumbered}
+
+/// The field `name` of the record `of`.
+@Encoded
+export type AvraFieldOf = { of: SyntaxHead, name: string }
+
+/// A cell of a box: `at` past the cell the register `base` holds, where there is one, and past where each of the fields
+/// `fields` begins in its own record.
+export type AvraCells = { base: Reg? = null, at: int = 0, fields: List<AvraFieldOf> = [] }
+
+export impl AvraCells {
+    /// `n` cells on.
+    fn on(n: int) -> AvraCells { self with { at: self.at + n } }
+}
+
+export impl AvraFieldOf {
+    /// The cells before it in a value of its record, which every value of it lays alike.
+    fn cells() -> int { field_at_home(self.of, self.name)!.at!.cells! }
+}
+
+export impl AvraLowering {
+    /// The field `f` of a value of the record `owner` that begins at `c`: where it begins, by its name where each value of
+    /// `owner` lays it alike; refused at `e` where a field before it has no layout yet.
+    fn field_cells(e: int, owner: SyntaxType, f: AvraFieldMember, c: AvraCells) -> AvraCells? {
+        if f.alike { return c with { fields: c.fields.concat([AvraFieldOf { of: owner.head()!, name: f.field.name }]) } }
+        let at = self.field_place(owner, f.field.name)!
+        let past? = self.laying.cells_before(at, owner) else {
+            let _ = self.unlaid_before(e, owner, at.index)
+            return null
+        }
+        c.on(past)
+    }
+
+    /// The cell `c`, as a word: the register it is past where nothing is past that.
+    fn cell_past(c: AvraCells) -> Reg {
+        let base? = c.base else { return self.cell_word(c) }
+        if c.at == 0 && c.fields.is_empty() { return base }
+        let by = self.cell_word(c)
+        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, base, by))
+    }
+
+    /// What `c` is past its register, as a word: none yet where a field's place is part of it.
+    fn cell_word(c: AvraCells) -> Reg {
+        if c.fields.is_empty() { return self.word(c.at) }
+        let r = self.word(UNPLACED)
+        let said = "${c.fields.map((f) -> "${f.of.placed()}.${f.name}").join(" ")} ${c.at}"
+        self.numbered.push(AvraNumbered { at: r, said: said, fields: c.fields, on: c.at })
+        r
+    }
+}
+
+/// The word of a cell no object has placed yet: a cell no box has.
+const UNPLACED: int = -1
+
+export impl AvraUnit {
+    /// It with each cell of a field it reads or writes as the number it is now: the code a program runs.
+    fn fields_placed() -> AvraUnit {
+        mut placed: Map<int, int> = {}
+        for n in self.numbered { if n.at != null && !n.fields.is_empty() { placed.set(n.at!.index, n.on + n.fields.map(it.cells()).sum()) } }
+        if placed.is_empty() { return self }
+        self with { ins: self.ins.map((i) -> cell_placed(i, placed)) }
+    }
+}
+
+/// `i`, where it is the word of a cell, as the number `placed` holds for its register.
+fn cell_placed(i: Ins, placed: Map<int, int>) -> Ins {
+    match i { .ConstInt(dst, n) -> Ins.ConstInt(dst, placed.get(dst.index) ?? n), rest -> i }
+}

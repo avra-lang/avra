@@ -29,6 +29,14 @@ use readings.{AVRA_LOWERING}
 /// The row a loop's back edge hears a cancel in.
 export const TICK: string = "avra_tick_cold"
 
+/// What the body a symbol names may do as it runs, as the package lowering a call of it reads it: leave at a cancel, reach a wait of its
+/// own, and come round to itself. Each may, where no package says.
+export type AvraRunning = {
+    parks: fn(AvraSymbol) -> bool = (_s) -> true,
+    waits: fn(AvraSymbol) -> bool = (_s) -> true,
+    runs_out: fn(AvraSymbol) -> bool = (_s) -> false,
+}
+
 /// The row `row` waited in at the node `at`.
 @Encoded
 type AvraWaitAt = { at: int, row: string }
@@ -73,6 +81,14 @@ export impl AvraPackage {
     fn waits(symbol: AvraSymbol) -> bool {
         let w = self.waits_and_calls(symbol)
         w.rows.any(it != TICK) || w.any_run((r) -> AvraPackage { name: r.package }.waits(r.symbol))
+    }
+
+    /// Whether the body `symbol` names, as this package reads it, never comes round to itself: each body it runs is named, and none leads
+    /// back to one on the way to it. One beneath which any goes round is not known to.
+    @least
+    fn runs_out(symbol: AvraSymbol) -> bool {
+        let w = self.waits_and_calls(symbol)
+        !w.runs_unnamed() && !w.any_run((r) -> !AvraPackage { name: r.package }.runs_out(r.symbol))
     }
 
     /// What the body `asked` names waits in and calls: that fn's own nodes, or its whole definition's where it is no fn. An
@@ -192,11 +208,14 @@ fn rule_waits(t: SyntaxTree) -> List<AvraWaitAt> {
 
 export impl AvraLowering {
     /// Whether a cancel may cut the body `symbol` names where it runs here.
-    fn hears(symbol: AvraSymbol) -> bool { self.armed && (self.parks)(body_of(symbol)) }
+    fn hears(symbol: AvraSymbol) -> bool { self.armed && (self.running.parks)(body_of(symbol)) }
+
+    /// Whether the body `symbol` names may ask for its own answer while it is worked out.
+    fn may_come_round(symbol: AvraSymbol) -> bool { !(self.running.runs_out)(body_of(symbol)) }
 
     /// Whether a call of `symbol` is tested for a cancel its body left at: in a deferred body, for a wait of its own alone.
     fn leaves(symbol: AvraSymbol) -> bool {
-        if self.cleaning == null { self.hears(symbol) } else { (self.waits)(body_of(symbol)) }
+        if self.cleaning == null { self.hears(symbol) } else { (self.running.waits)(body_of(symbol)) }
     }
 
     /// Whether the body tests for an unwind anywhere from its instruction `from` on: where it tests nowhere, none can begin there.
@@ -217,7 +236,7 @@ export impl AvraLowering {
             !own.lambdas.is_empty() ||
                 own.value ||
                 own.dispatched != null ||
-                (self.parks)(body_of(own))
+                (self.running.parks)(body_of(own))
         } else {
             RUN_AS_VALUES.contains(own.head)
         }

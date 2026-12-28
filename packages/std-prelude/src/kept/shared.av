@@ -1,0 +1,101 @@
+//! WHAT ONE TASK WORKS OUT FOR ALL: a `once fn`'s answer, a const, a module `state` and a context's default are each
+//! worked out once and kept for the process. Where working one out may let another task run, the compiler has it made
+//! here: one task makes it, and whoever asks meanwhile waits for that task and takes what it kept.
+//!
+//! A run that left at a cancel or a trap kept nothing, and the cancel or the trap is its own task's: the next to ask
+//! makes it anew. One who waits is cut by a cancel as at any join, and the making goes on without them. Makings that ask
+//! for one another in a ring trap at the ask that closes it.
+//!
+//! COST: a map read, and a join where another task is at it, at the first ask of each body alone; every later ask is a load.
+extern fn avra_once_get(name: string) -> List<int>?
+extern fn avra_own_pid() -> int
+extern fn avra_task_id() -> int
+extern fn avra_task_pending() -> List<int>
+extern fn avra_task_answer(task: List<int>, answer: List<int>)
+extern fn avra_task_join_caught(task: List<int>) -> List<int>?
+extern fn avra_trap(message: string)
+
+/// A value being made: the task making it, the process that task began it in, and what ends once it is made or left.
+type Making = { by: int, process: int, over: List<int> }
+
+/// The values being made now, by the name each is kept under.
+state makings: Map<string, Making> = {}
+
+/// The name each task that waits for a making waits for, by the task.
+state waiting: Map<int, string> = {}
+
+/// The names of those made by a run that lets no other task run.
+state alone: Map<string, bool> = {}
+
+/// The cell the process keeps under `name`: the one kept, else the one `make` keeps, run by one task at a time.
+export fn kept_shared(name: string, make: fn() -> List<int>) -> List<int> {
+    while true {
+        let at? = making(name) else { break }
+        awaited(name, at)
+    }
+    let kept = avra_once_get(name)
+    if kept != null { return kept! }
+    let over = avra_task_pending()
+    makings.set(name, Making { by: avra_task_id(), process: avra_own_pid(), over: over })
+    defer made(name, over)
+    make()
+}
+
+/// The cell the process keeps under `name`, made by a `make` that lets no other task run: none waits for it, and one that
+/// asks for itself is told so.
+export fn kept_alone(name: string, make: fn() -> List<int>) -> List<int> {
+    if alone.has(name) { avra_trap(asks_round([name])) }
+    let kept = avra_once_get(name)
+    if kept != null { return kept! }
+    alone.set(name, true)
+    defer made_alone(name)
+    make()
+}
+
+/// Waits until the making `at` of `name` ends, unless what it waits for comes round to the running task.
+fn awaited(name: string, at: Making) {
+    let own = avra_task_id()
+    let round = ring(name, at, own)
+    if !round.is_empty() { avra_trap(asks_round(round)) }
+    waiting.set(own, name)
+    defer waited(own)
+    let _ = avra_task_join_caught(at.over)
+}
+
+/// The names from `name` on, each waited for by the task at the one before, where the last is made by the task `own`; none
+/// where a task on the way waits for no making. No ring stands without `own`: the ask that would have closed it trapped.
+fn ring(name: string, at: Making, own: int) -> List<string> {
+    mut names = [name]
+    mut by = at.by
+    while by != own {
+        let next? = waiting.get(by) else { return [] }
+        let made? = making(next) else { return [] }
+        names.push(next)
+        by = made.by
+    }
+    names
+}
+
+/// The making of `name` going on. A forked process keeps the task that forked it alone, so one begun before by any other
+/// has no maker here.
+fn making(name: string) -> Making? {
+    let at? = makings.get(name) else { return null }
+    if at.process == avra_own_pid() || at.by == avra_task_id() { at } else { null }
+}
+
+fn made_alone(name: string) { let _ = alone.remove(name) }
+
+fn waited(own: int) { let _ = waiting.remove(own) }
+
+fn made(name: string, over: List<int>) {
+    if makings.get(name)?.by == avra_task_id() { let _ = makings.remove(name) }
+    avra_task_answer(over, [])
+}
+
+fn asks_round(names: List<string>) -> string {
+    let said = names.map("`${it.split("@")[0]}`")
+    if said.length == 1 {
+        return "${said[0]} asks for its own answer while that answer is worked out: it can never have one"
+    }
+    "${said.join(", ")} ask for one another's answers while each is worked out: none can ever have one"
+}

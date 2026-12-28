@@ -1,14 +1,31 @@
 //! WHAT THE PROCESS KEEPS: a `once fn`'s answer, a const that does not fold, a module `state`'s box and a context's default
 //! are each worked out by the first body that asks and kept under a name for every ask after.
 //!
+//! ONE TASK WORKS IT OUT: a `once fn`'s answer, and any value whose making may let another task run, is made by `@std/prelude`'s
+//! `kept/shared.av`: whoever asks meanwhile waits for that task and takes what it kept, and a making that asks for itself
+//! traps in its own words. Any other is made where it is asked, a `once fn`'s too where nothing its body
+//! runs leads back to it. A const compared by value whose making waits nowhere is any other: two tasks that a loop's tick
+//! lets both make it make equal values, and the first is kept. A program that links no scheduler has one task, so
+//! it holds nothing of that keeper.
+//!
 //! COST: one load and one test an ask, once a body holds it; the first ask of each body is one row called.
-use @std.ir.{BoxKind, Ins, Layout, Reg}
-use @std.syntax.{SyntaxType}
+use @std.ir.{BoxKind, Ins, Layout, Reg, RtFlag}
+use @std.syntax.{SyntaxHead, SyntaxType, head_named, made_type}
 use fitted.mod.{made_args}
+use homes.{KEPT_ALONE, KEPT_SHARED}
 use items.{AvraSymbol}
 use kept.{kept_read, kept_written}
-use layouts.{avra_layout}
+use layouts.{LIST, avra_layout}
 use lowers.{AvraLowering}
+use names.{called_said}
+
+/// The cell a kept value stands in, as a type: a list, read as the value it holds by its layout alone.
+const CELL: SyntaxType = made_type(LIST, [made_type(head_named("int"))])
+
+/// The prelude's making of a value by one task for all who ask, and of one no other task can ask for meanwhile. What the
+/// prelude declares is named with no home.
+const BY_SHARED: SyntaxHead = head_named(KEPT_SHARED)
+const BY_ALONE: SyntaxHead = head_named(KEPT_ALONE)
 
 export impl AvraLowering {
     /// The `once fn` filed as `named`, at `e`, answering `answer`: a body of its own that answers what its first run
@@ -27,38 +44,100 @@ export impl AvraLowering {
         )
     }
 
-    /// What the body `body` answers, in layout `l`, at `e`: the value kept for the process as `kept`, else its first run's.
-    fn kept_answer(e: int, kept: string, body: AvraSymbol, l: Layout) -> Reg? {
-        let cell? = self.kept_cell(e, kept, body, l) else { return null }
+    /// What the body `body` answers, in layout `l`, at `e`: the value kept for the process as `kept`, else its first run's. It
+    /// is `plain` where any two runs of `body` answer the same.
+    fn kept_answer(e: int, kept: string, body: AvraSymbol, l: Layout, plain: bool = false) -> Reg? {
+        let cell? = self.kept_cell(e, kept, body, l, plain: plain) else { return null }
         self.read_back(e, cell, l)
     }
 
     /// The cell kept for the process under the name `kept`, holding what `body` answers in layout `l`: the one this body's
     /// own slot holds — a load — else the one the process keeps, held in the slot for every read after. `written` is the
     /// name a refusal says `body` by.
-    fn kept_cell(e: int, kept: string, body: AvraSymbol, l: Layout, written: string? = null) -> Reg? {
+    fn kept_cell(
+        e: int,
+        kept: string,
+        body: AvraSymbol,
+        l: Layout,
+        written: string? = null,
+        plain: bool = false,
+    ) -> Reg? {
         let cell = Layout.Boxed(BoxKind.List)
         let held = self.minted(cell, (r) -> Ins.OnceRead(r, kept))
         self.chosen(
             cell,
             self.present(held, true),
             (_cx) -> held,
-            (cx) -> cx.kept_first(e, kept, body, l, written),
+            (cx) -> cx.kept_first(e, kept, body, l, written, plain),
         )
     }
 
     /// The cell the process keeps under the name `kept`, else one made and kept — and held in this body's slot.
-    fn kept_first(e: int, kept: string, body: AvraSymbol, l: Layout, written: string?) -> Reg? {
+    fn kept_first(e: int, kept: string, body: AvraSymbol, l: Layout, written: string?, plain: bool) -> Reg? {
+        if self.hears(body) && !(plain && !(self.running.waits)(body)) {
+            self.void_region(
+                self.flagged(RtFlag.Tasks),
+                (cx) -> { let _ = cx.kept_by(BY_SHARED, e, kept, body, l, written) },
+                (_cx) -> {},
+            )
+        }
+        let round = body.ran && self.may_come_round(body)
+        let got? = (if round { self.kept_by(BY_ALONE, e, kept, body, l, written) } else { self.kept_here(e, kept, body, l, written) }) else { return null }
+        self.ins.push(Ins.OnceCommit(kept, got))
+        got
+    }
+
+    /// That cell, made here where none is kept.
+    fn kept_here(e: int, kept: string, body: AvraSymbol, l: Layout, written: string?) -> Reg? {
         let name = self.spelled_const(kept)
         let was? = kept_read(self, name) else { return null }
-        let got = self.chosen(
+        self.chosen(
             Layout.Boxed(BoxKind.List),
             self.present(was, true),
             (_cx) -> was,
             (cx) -> cx.kept_made(e, name, body, l, written),
         )
-        self.ins.push(Ins.OnceCommit(kept, got))
-        got
+    }
+
+    /// That cell, made by the prelude's `keeper`, handed the making as a closure, its code a unit filed once however many bodies ask.
+    fn kept_by(
+        keeper: SyntaxHead,
+        e: int,
+        kept: string,
+        body: AvraSymbol,
+        l: Layout,
+        written: string?,
+    ) -> Reg? {
+        let cell = Layout.Boxed(BoxKind.List)
+        let code = body with { value: true }
+        if self.first_filed(code) {
+            let _ = self.unit_filed(
+                code,
+                cell,
+                (cx) -> (cx with { answer: CELL }).kept_made(
+                    e,
+                    cx.spelled_const(kept),
+                    body,
+                    l,
+                    written,
+                ),
+                seats: [Layout.Boxed(BoxKind.Closure)],
+            )
+        }
+        let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, code.spelled()))
+        let make? = self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr]) else { return null }
+        self.tested_after(
+            e,
+            self.leaves(body),
+            called_said(body, written),
+            self.call_made(
+                e,
+                self.placed(keeper),
+                made_args([self.spelled_const(kept), make]),
+                cell,
+                written,
+            ),
+        )
     }
 
     /// A cell holding what `body` answers at `e`, kept for the process under the name `name` holds. A run that left at a

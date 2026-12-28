@@ -76,6 +76,8 @@ type Emit = {
     rt: Map<string, RtSig>,
     // whether each box a row mints is counted by its type (AVRA_CENSUS_TYPES)
     census: bool,
+    /// The place of each register whose number stands by it.
+    later: Map<int, int>,
     /// The unit the body notes that it is, where it notes what runs.
     unit: string? = null,
     // under the census, the tags of the boxes the body mints, by register (frame_census.av, strided_census.av)
@@ -408,31 +410,6 @@ fn bitcode_octets(m: ptr) -> Bytes {
     octets
 }
 
-/// The module `bitcode` spells, read into `lc`: none where it spells none.
-fn module_of_bitcode(bitcode: Bytes, lc: ptr) -> ptr? {
-    if bitcode.length == 0 { return null }
-    let held = LLVMCreateMemoryBufferWithMemoryRange(bitcode, bitcode.length, "unit", 0)
-    mut m: ptr? = null
-    let refused = LLVMParseBitcodeInContext2(lc, held, m)
-    LLVMDisposeMemoryBuffer(held)
-    if refused == 0 { m } else { null }
-}
-
-/// The object at `path`, compiled in this process from `bitcode` at clang's level `opt` for `target`: none where it was
-/// written, else why not.
-export fn object_of_bitcode(bitcode: Bytes, path: string, opt: int, target: BuildTarget) -> string? {
-    let lc = avra_llvm_context_create()
-    let m? = module_of_bitcode(bitcode, lc) else {
-        avra_llvm_context_dispose(lc)
-        return "`${path}` was handed no bitcode"
-    }
-    let ready = () -> {
-        if target.wasm() { floors_held(lc, m) }
-        true
-    }
-    if avra_llvm_object_made(m, lc, path, opt, target.triple(), ready) == 0 { null } else { "cannot write `${path}`" }
-}
-
 /// The link option that drops code nothing reaches: Mach-O drops by
 /// atom, ELF by section — and every definition is emitted in one of its own.
 export fn unreached_dropped() -> string {
@@ -585,7 +562,7 @@ fn emit_mode(
             tables,
         )
         if failure != null { return failure }
-        if bd.taken_of == null { avra_llvm_set_available_externally(f) } else { LLVMSetLinkage(f, INTERNAL) }
+        if bd.taken_of == null { copied(lc, f) } else { LLVMSetLinkage(f, INTERNAL) }
     }
     if which.carries_entry() {
         let failure: string? = emit_entry(lc, m, b, l, rt, target, verified)
@@ -812,6 +789,7 @@ fn emit_body(
         fn_val: f,
         layouts: bd.layouts,
         vals: vals,
+        later: bd.later,
         frames: [],
         loops: [],
         ins: bd.ins,

@@ -1,0 +1,64 @@
+// proves: a run that trapped answered nothing: it keeps nothing, the trap is its own task's alone, and one of those who
+// waited for it runs the body anew
+use @std.meta.{contained}
+use @std.time.{ms, sleep}
+
+state trapped: int = 0
+
+once fn boom() -> Cell<int> {
+    trapped = trapped + 1
+    let mine = trapped
+    sleep(ms(20))
+    let xs = [1]
+    Cell.new(if mine == 1 { xs[4] } else { mine })
+}
+
+fn asks_boom() -> int { boom().get() }
+
+fn guarded() -> string { match contained(asks_boom) { .Ok(v) -> "ok ${v}", .Err(_) -> "trapped" } }
+
+state answered: int = 0
+
+fn told_boom() -> int {
+    let v = boom().get()
+    answered = answered + 1
+    v
+}
+
+/// Goes on after its trap: whoever waited has its answer by then, though this task has not ended.
+fn lives_on() -> string {
+    let was = guarded()
+    sleep(ms(500))
+    "${was}, ${answered} answered"
+}
+
+/// `boom` asked again by a `defer` while the trap of its own first run unwinds.
+once fn late() -> Cell<int> {
+    trapped = trapped + 1
+    let xs = [1]
+    Cell.new(if trapped == 3 { xs[4] } else { trapped })
+}
+
+fn outer() -> int {
+    defer { log = log.concat(["deferred ${late().get()}"]) }
+    late().get()
+}
+
+state log: List<string> = []
+
+fn traps() -> string {
+    let first = spawn lives_on()
+    sleep(ms(5))
+    let others = [spawn told_boom() for _i in 0..3]
+    let was = first.await
+    let got = ["${t.await}" for t in others]
+    "${was}: ${got.join(" ")}, runs ${trapped}"
+}
+
+fn unwound() -> string {
+    let was = match contained(outer) { .Ok(v) -> "ok ${v}", .Err(_) -> "trapped" }
+    "${was}, ${log.join(" ")}"
+}
+
+let all = [traps(), unwound()]
+all.join(" | ")

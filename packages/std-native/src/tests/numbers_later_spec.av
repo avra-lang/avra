@@ -1,0 +1,76 @@
+// A number a module's bitcode holds by its place: the bitcode is one whatever the number is, and the object is the one the
+// number written there makes, octet by octet.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_bytes, remove, this_process}
+use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.path.{joined_path}
+use @std.test.{same, must}
+use llvm.{emit_bitcode, emit_index}
+use objects_made.{object_of_bitcode}
+use owned.{Owned}
+use native.{Body, Lowered}
+
+fn at(index: int) -> Reg { Reg { index: index } }
+
+/// The bitcode of a body that compares its seat with `n`, and `n` with zero, and answers the seat and `n` added where both say
+/// alike, else `n`: its number held by a place where `later`.
+fn written(n: int, later: bool) -> Bytes {
+    let word = Layout.Word
+    let body = Body {
+        name: "numbered",
+        gives: null,
+        ins: [
+            Ins.ConstInt(at(1), n),
+            Ins.ConstInt(at(2), 0),
+            Ins.Bin(at(3), Operation.Eq, at(1), at(2)),
+            Ins.Bin(at(4), Operation.Eq, at(0), at(1)),
+            Ins.Bin(at(5), Operation.Eq, at(3), at(4)),
+            Ins.IfStart(at(5)),
+            Ins.Bin(at(6), Operation.Add, at(0), at(1)),
+            Ins.ArmEnd(at(6)),
+            Ins.RegionEnd(at(7), at(1)),
+            Ins.RetVal(at(7)),
+        ],
+        layouts: [word, word, word, Layout.Truth, Layout.Truth, Layout.Truth, word, word],
+        seats: [word],
+        answer: word,
+        later: if later { {1: 0} } else { {} },
+    }
+    let l = Lowered {
+        fns: [body],
+        entry: Body { name: "main", gives: null, ins: [] },
+        externs: [],
+        statics: [],
+    }
+    emit_bitcode(l, emit_index(l), Owned.At([0], false), BuildTarget.Host) catch why -> { "FAILED: ${why}".bytes() }
+}
+
+/// The object of `bitcode` at the level `opt`, its places filled with `numbers`.
+fn object(bitcode: Bytes, opt: int, numbers: List<int>) -> Bytes {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-later-${this_process()}.o")
+    let failure = object_of_bitcode(bitcode, path, opt, BuildTarget.Host, numbers)
+    if failure != null { return "FAILED: ${failure!}".bytes() }
+    let made = read_bytes(path) catch { return "no object".bytes() }
+    must(remove(path))
+    made
+}
+
+spec "llvm — a number filled in where the object is made" {
+    then "the bitcode is one whatever the number is, where a number written there makes another" {
+        same(
+            "${written(3, true) == written(9, true)} ${written(3, false) == written(9, false)}",
+            "true false",
+        )
+    }
+    for n in [0, 7, -1] {
+        for opt in [0, 2] {
+            then "the object of ${n} at the level ${opt} is the one the number written there makes" {
+                let filled = object(written(5, true), opt, [n])
+                same(
+                    "${filled == object(written(n, false), opt, [])} ${filled.length > 100}",
+                    "true true",
+                )
+            }
+        }
+    }
+}
