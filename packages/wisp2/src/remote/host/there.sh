@@ -559,15 +559,14 @@ headed() { pool_names | cut -d' ' -f2 | grep -qx "trunk-$1.landed" || pool_up <(
 # A TREE'S OWN COMPILER, put by the runner that has it and laid by every other. It goes up under a name of its own, and only once
 # it stands there whole is it named: `own-<key>.whole`, by the key of what it is built from and how, says `<name> <sha256> <which>
 # <by>`: the octets under that name, which compiler of the tree it is (first, second, or settled:<LLVM>:<commit>, a proof's), and the one that built it. So one
-# whose put was cut short is never found. As many as OWN_KEPT stay, the newest, and an unnamed one an hour.
+# whose put was cut short is never found. As many as OWN_KEPT stay, the newest, and an unnamed one an hour (pool_swept).
 OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-10}
 # What the pool says of <key>'s compiler; nothing where it has none.
 own_told() { pool_down "own-$1.whole" | awk 'NF == 4'; }
 # The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s, the <which> of its tree: its sha256 after
-# `stands`, or after `other` where the pool holds another file of that key; then, of a settled one alone, since many wait for the
-# others, lines of their own: what answers it let go of, or that nothing old could be.
+# `stands`, or after `other` where the pool holds another file of that key. A landing waits for it, so nothing old is looked for here.
 own_up() { # <key> <which> [<kept>]
-  local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there untold=
+  local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there
   [ -x "$d/avra3" ] || { echo "own-up $key: it does not stand here as $d" >&2; return 1; }
   pool_there || { echo "own-up $key: this runner's boot holds no pool" >&2; return 1; }
   sum=$(sha256sum "$d/avra3" | cut -d' ' -f1)
@@ -576,11 +575,10 @@ own_up() { # <key> <which> [<kept>]
   if [ -z "$(own_told "$key")" ]; then
     n=own-$key.$(date +%s)-$$; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
     ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n" && echo "$n $sum $which ${by:-unknown}" > "$w" && { pool_up "$w" "own-$key.whole" || pool_off "$n"; }
-    [ "${which%%:*}" != settled ] || if pool_told "$w" sized; then own_stale "$w" | while read -r n; do pool_off "$n"; done; untold=$(answers_let_go "$w"); else untold=$UNTOLD; fi
     find "$w" -delete
   fi
   read -r _ there _ <<< "$(own_told "$key")"; [ -n "$there" ] || { echo "own-up $key: it did not go up" >&2; return 1; }
-  if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi; [ -z "$untold" ] || echo "$untold"
+  if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi
 }
 # Of the pool's names in <file>, the newest first, those of a tree's own compiler that go: first what names one of more than OWN_KEPT,
 # then what is named by none, once it is no put that goes on. Answers handed on are none of them (answers_let_go).
@@ -601,10 +599,10 @@ answers_let_go() { # <file>
     if pool_off "$n"; then echo "let go of $n, $octets octets"; else echo "$n, $octets octets, is past its time and was not let go of here"; fi
   done
 }
-# That by a list read for it, where no put has read one.
+# That, and the compilers that go, by one list of the pool.
 pool_swept() {
-  local w; pool_there || return 0; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/swept.XXXXXX")
-  if pool_told "$w" sized; then answers_let_go "$w"; else echo "$UNTOLD"; fi; find "$w" -delete
+  local w old; pool_there || return 0; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/swept.XXXXXX")
+  if pool_told "$w" sized; then own_stale "$w" > "$w.own"; mapfile -t old < "$w.own"; pool_off "${old[@]}"; answers_let_go "$w"; else echo "$UNTOLD"; fi; find "$w" "$w.own" -delete 2>/dev/null
 }
 # What the pool holds of the compiler it calls <name>, as <file>; it fails unless its octets are <sha256>'s.
 own_got() { # <name> <sha256> <file>

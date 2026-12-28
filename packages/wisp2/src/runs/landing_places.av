@@ -9,7 +9,7 @@ use runs.workload.{WispPath}
 
 /// An edit of the compiler's own tree: the file from the tree's root, the text it follows, what is put after that text, and
 /// what is put at the file's end. `undone` is what the build once it is taken back is held as; none where that is held to nothing.
-/// `between` is another edit of the file, made and taken back before the last turn that is held.
+/// `between` is another edit of the file, made and taken back before the last turn that is held, and a row of its own.
 type WispLandingPlace = {
     edit: WispEdit,
     file: WispPath,
@@ -20,8 +20,8 @@ type WispLandingPlace = {
     between: WispPut? = null,
 }
 
-/// What is put after some text of a file.
-type WispPut = { after: WispSource, more: WispSource }
+/// An edit that puts something after some text of a file.
+type WispPut = { edit: WispEdit, after: WispSource, more: WispSource }
 
 /// The fn an edit adds.
 const ADDED: string = "landing_added"
@@ -64,7 +64,11 @@ const LANDING_PLACES: List<WispLandingPlace> = [
         more: "\n    fn landing_added() -> int { 0 }\n",
         appended: "",
         undone: .MethodUndone,
-        between: WispPut { after: "export fn avra_span(s: SyntaxSpan?", more: ", _w: int = 0" },
+        between: WispPut {
+            edit: .Signature,
+            after: "export fn avra_span(s: SyntaxSpan?",
+            more: ", _landing_added: int = 0",
+        },
     },
     WispLandingPlace {
         edit: .AfterWide,
@@ -75,21 +79,24 @@ const LANDING_PLACES: List<WispLandingPlace> = [
     },
 ]
 
-/// What was built or checked after an edit, and once it was undone, where that is held to something.
-type WispPlaced = { made: List<WispLanded>, undone: List<WispLanded> }
+/// What was built or checked after an edit, and once it was undone, where that is held to something; and after the edit that came
+/// between, where one did.
+type WispPlaced = { made: List<WispLanded>, undone: List<WispLanded>, between: List<WispLanded> = [] }
 
 /// What of `turns`, one place's, an edit undone is held by: all but the first, which finds nothing an earlier one left.
 fn undone_held(turns: List<WispPlaced>) -> List<WispLanded> { turns.drop(1).flat_map(it.undone) }
+
+/// `edits`, each with the one that comes between two of its own behind it: a row each.
+fn edits_told(edits: List<WispEdit>) -> List<WispEdit> { [t for e in edits for t in [e].concat([p.between!.edit for p in LANDING_PLACES if p.edit == e && p.between != null])] }
 
 impl WispLandingPlace {
     /// How many times over it is made and undone where one that is held by the edit alone is `least` times.
     fn turns(least: int) -> int { if self.undone == null { least } else { least + 1 } }
 
-    /// `stood` with the edit made that comes between two of its own; none where no such is.
-    fn between_in(stood: WispSource) -> Result<WispSource?, string> {
-        let put? = self.between else { return .Ok(null) }
-        if !stood.contains(put.after) { fail "${self.edit.word()}: ${self.file} holds no `${put.after}`" }
-        .Ok(stood.replace(put.after, "${put.after}${put.more}"))
+    /// `stood` with `put`, the edit that comes between two of its own, made `times` times over.
+    fn between_in(put: WispPut, stood: WispSource, times: int) -> Result<WispSource, string> {
+        if !stood.contains(put.after) { fail "${put.edit.word()}: ${self.file} holds no `${put.after}`" }
+        .Ok(stood.replace(put.after, "${put.after}${over(put.more, times)}"))
     }
 
     /// The builds or checks `back`, made once it was taken back, as what they are held as; none where they are held to nothing.
@@ -97,11 +104,17 @@ impl WispLandingPlace {
 
     /// `stood` with what it puts there put `times` times over, each fn it adds under a name of its own.
     fn edited(stood: WispSource, times: int) -> WispSource {
-        let over = (text: WispSource) -> [text.replace(ADDED, "${ADDED}${t}") for t in 0..times]
-            .join("")
-        "${stood.replace(self.after, "${self.after}${over(self.more)}")}${over(self.appended)}"
+        "${stood.replace(self.after, "${self.after}${over(self.more, times)}")}${over(self.appended, times)}"
     }
 
-    /// It as a line under the table.
-    fn told() -> string { "${pad_right(self.edit.word(), 26)} ${self.file}: `${self.after}` + `${self.more.trim()}`" }
+    /// It as a line under the table, and the edit that comes between as another.
+    fn told() -> List<string> {
+        let line = (edit: WispEdit, after: WispSource, more: WispSource) -> "${pad_right(edit.word(), 26)} ${self.file}: `${after}` + `${more.trim()}`"
+        let own = [line(self.edit, self.after, self.more)]
+        let put? = self.between else { return own }
+        own.concat([line(put.edit, put.after, put.more)])
+    }
 }
+
+/// `text` `times` times over, each name an edit adds one of its own.
+fn over(text: WispSource, times: int) -> WispSource { [text.replace(ADDED, "${ADDED}${t}") for t in 0..times].join("") }

@@ -563,11 +563,15 @@ impl WispLandingRun {
             costs,
         )
         if refused_rows(clocks.map(it.gated()), costs).is_empty() {
-            return .Ok(
+            return self.between_too(
                 WispRowsMade {
                     built: first[0].made.concat(best_of(undone_held(turns))),
                     rows: clocks.concat(counts),
                 },
+                place,
+                stood,
+                turns,
+                costs,
             )
         }
         println(
@@ -575,11 +579,15 @@ impl WispLandingRun {
         )
         let all = turns.concat([self.placed(place, stood, n + 1)? for n in turns.length..READINGS])
         let built = middle_of(all.flat_map(it.made))
-        .Ok(
+        self.between_too(
             WispRowsMade {
                 built: built.concat(best_of(undone_held(all))),
                 rows: refusals_said(landing_judged(built).filter(!it.is_settled()), costs).concat(counts),
             },
+            place,
+            stood,
+            all,
+            costs,
         )
     }
 
@@ -647,17 +655,49 @@ impl WispLandingRun {
     /// The builds after `place`'s text is put in `times` times over, which no build before saw; then the change undone and
     /// built by both again. The after builds first where `times` is even.
     fn placed(place: WispLandingPlace, stood: WispSource, times: int) -> Result<WispPlaced, string> {
-        let between = if times == place.turns(1) { place.between_in(stood)? } else { null }
-        if between != null {
-            self.built_as(place, between!)?
-            self.built_as(place, stood, undone: true)?
-        }
+        let put = if times == place.turns(1) { place.between } else { null }
+        let between = if put == null { [] } else { self.built_between(place, put!, stood, 1)? }
         self.written(place.file, place.edited(stood, times))?
         let turned = times % 2 == 0
         let made = self.both(place.edit, turned: turned)?
         self.written(place.file, stood)?
         let back = self.both(place.edit, undone: true, turned: turned)?
-        .Ok(WispPlaced { made: made, undone: place.undone_of(back) })
+        .Ok(WispPlaced { made: made, undone: place.undone_of(back), between: between })
+    }
+
+    /// The builds after `put` was made in `place`'s file `times` times over, which is taken back and built by both again.
+    fn built_between(place: WispLandingPlace, put: WispPut, stood: WispSource, times: int) -> Result<
+        List<WispLanded>,
+        string,
+    > {
+        self.written(place.file, place.between_in(put, stood, times)?)?
+        let made = self.both(put.edit, turned: times % 2 == 0)?
+        self.written(place.file, stood)?
+        self.both(put.edit, undone: true)?
+        .Ok(made)
+    }
+
+    /// `rows`, and those of the edit that came between two of `place`'s in `turns`, judged as an edit made once is.
+    fn between_too(
+        rows: WispRowsMade,
+        place: WispLandingPlace,
+        stood: WispSource,
+        turns: List<WispPlaced>,
+        costs: List<WispCost>,
+    ) -> Result<WispRowsMade, string> {
+        let put? = place.between else { return .Ok(rows) }
+        let apart = self.read_again(
+            put.edit,
+            costs,
+            turns.flat_map(it.between),
+            () -> self.built_between(place, put, stood, 2),
+        )?
+        .Ok(
+            WispRowsMade {
+                built: rows.built.concat(apart.built),
+                rows: rows.rows.concat(apart.rows),
+            },
+        )
     }
 
     /// `file` made `text` in both sides' trees, and as old in both as a build knows a file by its times.
@@ -933,7 +973,7 @@ export fn landing_table(built: List<WispLanded>) -> string {
     let head = "      ${pad_right("edit, built optimized", 26)} ${pad_left("before", 9)} ${pad_left("after", 9)} ${pad_left("before", 10)} ${pad_left("after", 10)}"
     [head]
         .concat(
-            ["      ${pad_right(e.word(), 26)} ${pad_left(if b.refused == null { seconds(b.took) } else { "-" }, 9)} ${pad_left(seconds(a.took), 9)} ${pad_left(megabytes(b.peak), 10)} ${pad_left(megabytes(a.peak), 10)}" for e in LANDING_EDITS for b in built.filter(it.side == .Before && it.edit == e).take(1) for a in built.filter(it.side == .After && it.edit == e).take(1)],
+            ["      ${pad_right(e.word(), 26)} ${pad_left(if b.refused == null { seconds(b.took) } else { "-" }, 9)} ${pad_left(seconds(a.took), 9)} ${pad_left(megabytes(b.peak), 10)} ${pad_left(megabytes(a.peak), 10)}" for e in edits_told(LANDING_EDITS) for b in built.filter(it.side == .Before && it.edit == e).take(1) for a in built.filter(it.side == .After && it.edit == e).take(1)],
         )
         .concat(
             unprofiled_told(
@@ -942,7 +982,7 @@ export fn landing_table(built: List<WispLanded>) -> string {
             ),
         )
         .concat(["      edits"])
-        .concat(LANDING_PLACES.map("      ${it.told()}"))
+        .concat(LANDING_PLACES.flat_map(it.told()).map("      ${it}"))
         .concat(
             [
                 "      ${pad_right(WispEdit.NewFolder.word(), 26)} the tree as it stands, beside its own",
