@@ -1,7 +1,9 @@
 // What is promised to a landing is one list for all its seekers: said once for them all, asked in turns, and given back by the last.
 use @std.test.{same}
+use @std.time.{ms, sleep}
 use remote.github.{RemoteName}
 use remote.promises.{LandingPromises, promised_of}
+use remote.queue_sweep.{sweeping}
 use remote.wire.{RemoteLaneId}
 
 /// The runners `p<n>` for each `n` of `ns`.
@@ -23,6 +25,19 @@ fn promises(at: Cell<int>, asked: Cell<List<string>>, refuse: List<string> = [])
 
 const LANE = RemoteLaneId("l")
 
+/// A runner's next place, promised to `to` until `until_ms`, and what it says to a lane that asks for it at `now`.
+type NextPlace = { to: Cell<string> = Cell.new(""), until_ms: Cell<int> = Cell.new(0) }
+
+impl NextPlace {
+    fn promised(lane: RemoteLaneId, now: int, within_s: int) -> bool {
+        self.to.set(lane.of)
+        self.until_ms.set(now + within_s * 1000)
+        true
+    }
+
+    fn told(lane: string, now: int) -> string { if self.to.get() == lane || now >= self.until_ms.get() { "given" } else { "full" } }
+}
+
 spec "the places promised to a landing" {
     then "are the next ones of all that have one to give, however many" {
         same(
@@ -39,7 +54,7 @@ spec "the places promised to a landing" {
         let one = p.said(LANE, runners([1, 2, 3]))
         let two = p.said(LANE, runners([1, 2, 3]))
         let first = asked.get().join(", ")
-        then "are asked for by one of them for both" { same("${one} ${two} ${first}", "true false p1 60, p2 60, p3 60") }
+        then "are asked for by one of them for both" { same("${one} ${two} ${first}", "true false p1 90, p2 90, p3 90") }
         at.set(21000)
         let again = p.said(LANE, runners([4]))
         let later = named(p.on.get())
@@ -56,6 +71,49 @@ spec "the places promised to a landing" {
         let anew = p.said(LANE, runners([5]))
         then "are said at once for the next that waits" { anew }
         then "and kept by nobody where the last seeker went while they were asked" { same(named(p.on.get()), "") }
+    }
+    given "one place, a landing's seeker whose turn takes minutes and two lanes that ask meanwhile" {
+        let at = Cell.new(0)
+        let place = NextPlace {}
+        let p = LandingPromises {
+            gives: (_n, lane, s) -> place.promised(lane, at.get(), s),
+            clock: () -> at.get(),
+        }
+        let asks = (now: int) -> {
+            at.set(now)
+            "${place.told("u", now)} ${place.told("v", now)} ${place.told("l", now)}"
+        }
+        p.entered()
+        let _ = p.said(LANE, runners([1]))
+        let meanwhile = [s for s in 1..300].filter(
+            (s) -> {
+                at.set(s * 1000)
+                let _ = p.renewed(LANE)
+                asks(s * 1000) != "full full given"
+            },
+        )
+        then "is the landing's however long that turn takes" { meanwhile.is_empty() }
+        then "is a lane's a while after the landing is gone and says nothing more" { same(asks(300000 + 90000), "given given given") }
+        let _ = p.said(LANE, runners([1]))
+        p.left(LANE)
+        then "is a lane's at once where the landing has all it asked for" { same(asks(390000), "given given given") }
+    }
+    given "a seeker that takes no turn" {
+        let at = Cell.new(0)
+        let asked: Cell<List<string>> = Cell.new([])
+        let p = promises(at, asked) with { looked_ms: 1 }
+        p.entered()
+        let _ = p.said(LANE, runners([1]))
+        sweeping(
+            () -> p.stand(LANE),
+            () -> {
+                while asked.get().length < 3 {
+                    at.set(at.get() + 1000)
+                    sleep(ms(2))
+                }
+            },
+        )
+        then "has them said again beside it" { same(asked.get().take(3).join(", "), "p1 90, p1 90, p1 90") }
     }
     given "more of them than a seeker asks in one turn" {
         let p = promises(Cell.new(0), Cell.new([]))

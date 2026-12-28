@@ -1,7 +1,8 @@
 //! WHAT IS PROMISED TO A LANDING: the next place on every runner that has the room and is taken, for as long as one of its seekers looks for a
 //! place, so no lane that asks meanwhile is given one before it. What runs there goes on. One list for the whole landing: a
-//! seeker that found its place leaves the others what they wait for, and the last to go gives all of it back.
-use @std.time.{now_ms}
+//! seeker that found its place leaves the others what they wait for, and the last to go gives all of it back. They are said again beside the
+//! seekers, however long one's turn takes, so they end when no seeker is left, or a while after the landing's process is gone.
+use @std.time.{ms, now_ms, sleep}
 use remote.github.{RemoteName}
 use remote.runner.{Runner}
 use remote.wire.{RemoteLaneId}
@@ -10,9 +11,14 @@ use remote.wire.{RemoteLaneId}
 export const PROMISED_ASKED = 8
 
 /// How long a promise stands, in seconds, and how often it is said again, in milliseconds.
-const PROMISED_S = 60
+const PROMISED_S = 90
 
 const PROMISED_AGAIN_MS = 20000
+
+/// After how long with no seeker's turn they are said again beside them, and how often that is looked at, in milliseconds.
+const PROMISED_LATE_MS = 30000
+
+const PROMISED_LOOKED_MS = 1000
 
 /// How long giving promises back may take, in seconds: one not given back ends by itself.
 export const PROMISED_BACK_S = 5
@@ -37,6 +43,7 @@ export fn promised_of(names: List<RemoteName>, gives: fn(RemoteName) -> bool) ->
 export type LandingPromises = {
     gives: fn(RemoteName, RemoteLaneId, int) -> bool = promised_by,
     clock: fn() -> int = now_ms,
+    looked_ms: int = PROMISED_LOOKED_MS,
     on: Cell<List<RemoteName>> = Cell.new([]),
     // when they were last said, none before the first
     said_ms: Cell<int?> = Cell.new(null),
@@ -76,6 +83,20 @@ impl LandingPromises {
         // the last seeker may have gone while they were asked: what came after that ends by itself
         if self.seekers.get() > 0 { self.on.set(mine) }
         true
+    }
+
+    /// Those promised to `lane` said again where no seeker's turn came to it for a while. Whether they were.
+    fn renewed(lane: RemoteLaneId) -> bool {
+        let before? = self.said_ms.get() else { return false }
+        self.clock() - before >= PROMISED_LATE_MS && self.said(lane, [])
+    }
+
+    /// Them kept up for `lane` until this is ended.
+    fn stand(lane: RemoteLaneId) {
+        while true {
+            sleep(ms(self.looked_ms))
+            let _ = self.renewed(lane)
+        }
     }
 
     /// The runners a seeker asks in its turn, each seeker going on where the one before it ended.

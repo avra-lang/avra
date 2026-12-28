@@ -4,6 +4,7 @@ use @std.io.{env, make_dirs, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
 use @std.test.{AWAITED, same, write_file, must}
+use @std.text.{parse_int}
 use remote.net.{pipe_script, reaper_script, shared_config, socket_named}
 
 /// A bench of this spec's own under `build/masters-spec`.
@@ -42,8 +43,11 @@ fn ssh_config(host: string, at: string, shared: List<string>) -> string {
 fn words_of(said: string) -> string { said.split("\n").flat_map((l) -> l.split(" ")).filter(!it.is_empty()).join(" ") }
 
 /// A home `at` that reaches `count` runners `r1`, `r2`, …, every one this machine's own sshd, by a stand-in for the pipe: what
-/// each case starts of it carries `at` in its words.
-fn reached_home(at: string, count: int) -> string {
+/// each case starts of it carries `at` in its words. Its sshd listens as this ends, at the first port from `from` that nobody has, which
+/// its pid file says: it goes on in the background before it knows. Where none is named, that is one by the shell's own number, below
+/// those a connection of this machine is given.
+fn reached_home(at: string, count: int, from: int? = null) -> string {
+    let port = if from == null { "\$((20000 + \$\$ % 10000))" } else { "${from!}" }
     must(make_dirs(joined_path(at, "bin")))
     write_file(joined_path(at, "pipe.sh"), pipe_script(at))
     // waits until as many as it is told run through a connection
@@ -64,7 +68,7 @@ fn reached_home(at: string, count: int) -> string {
         write_file(joined_path(at, "r${i}.conf"), ssh_config("r${i}", at, shared))
     }
     sh(
-        "cd '${at}' && chmod 700 . && chmod +x bin/dumbpipe asked && ssh-keygen -q -t ed25519 -N '' -f key && ssh-keygen -q -t ed25519 -N '' -f host && cp key.pub authorized && chmod 600 authorized && port=\$((20000 + \$\$ % 20000)) && echo \$port > port && printf '%s\\n' \"Port \$port\" 'ListenAddress 127.0.0.1' 'HostKey ${at}/host' 'AuthorizedKeysFile ${at}/authorized' 'PidFile ${at}/sshd.pid' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'UsePAM no' 'StrictModes no' 'MaxSessions 256' 'MaxStartups 100:30:300' > sshd.conf && /usr/sbin/sshd -f '${at}/sshd.conf' -E '${at}/sshd.log' && echo stands",
+        "cd '${at}' && chmod 700 . && chmod +x bin/dumbpipe asked && ssh-keygen -q -t ed25519 -N '' -f key && ssh-keygen -q -t ed25519 -N '' -f host && cp key.pub authorized && chmod 600 authorized && printf '%s\\n' 'ListenAddress 127.0.0.1' 'HostKey ${at}/host' 'AuthorizedKeysFile ${at}/authorized' 'PidFile ${at}/sshd.pid' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'UsePAM no' 'StrictModes no' 'MaxSessions 256' 'MaxStartups 100:30:300' > sshd.conf && port=${port} && until [ -s sshd.pid ]; do : > sshd.log; /usr/sbin/sshd -f '${at}/sshd.conf' -p \$port -E '${at}/sshd.log' && awaited \"sshd at \$port\" \"[ -s sshd.pid ] || grep -q 'annot bind' sshd.log\" || exit 1; echo \$port > port; port=\$((port + 1)); done && echo stands",
     ).trim()
 }
 
@@ -83,6 +87,20 @@ fn let_go(at: string) {
 }
 
 spec "the connections of every driver on this machine" {
+    given "a home that begins at a port another already has" {
+        let one = bench("port-one")
+        let two = bench("port-two")
+        let _ = reached_home(one, 1)
+        let port_of = (at: string) -> parse_int(sh("cat '${at}/port'").trim()) ?? 0
+        let stood = reached_home(two, 1, port_of(one))
+        let answered = sh(
+            "cd '${two}'; PATH='${two}/bin':\$PATH ssh -F r1.conf w echo r1 </dev/null",
+        ).trim()
+        let past = port_of(two) > port_of(one)
+        let_go(one)
+        let_go(two)
+        then "listens at the next that is free, and answers there" { same("${stood} ${answered} ${past}", "stands r1 true") }
+    }
     given "thirty drivers that each ask forty runners" {
         let at = bench("share")
         let stood = reached_home(at, 40)

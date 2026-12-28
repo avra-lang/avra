@@ -1,11 +1,37 @@
 // What a spec reads from disk is read from this package's root, wherever the run was asked from; a read of what is not
 // there ends the spec, naming it.
-use @std.test.{Child, facts}
+use @std.io.{is_dir}
+use @std.test.{Child, HostKind, facts}
+
+/// Every spec under the directory `at` of this package.
+fn specs_under(at: string) -> List<string> {
+    package_names(at).flat_map(
+        (n) -> {
+            let path = "${at}/${n}"
+            if is_dir(path) { specs_under(path) } else if n.ends_with("_spec.av") { [path] } else { [] }
+        },
+    )
+}
+
+/// Those of the specs `paths` whose `.needs` names no directory of the tree.
+fn unmarked(paths: List<string>) -> string { paths.filter((p) -> HostKind.reads(p).is_empty()).join(" ") }
+
+/// Whether the spec whose text is `text` finds what it reads by listing a directory: any file laid there may turn it red.
+fn lists_files(text: string) -> bool { ["package_names(", "list_dir("].any((verb) -> text.contains(verb)) }
 
 spec "package files" {
     then "a file of this package is read from its root" { package_text("avra.toml").contains("name        = \"@std/avra\"") }
     then "a directory of this package is listed from its root" { package_names("src/tests").contains("package_files_spec.av") }
     then "a sibling package is read beside this one" { package_text("../std-prelude/src/prelude.av").contains("fn println") }
+    then "a spec that lists the tree's files says so in its `.needs`, so a landing runs it before the others" {
+        let listing = specs_under("src").filter((p) -> lists_files(package_text(p)))
+        facts(
+            {
+                "finds this one": listing.contains("src/tests/package_files_spec.av"),
+                "no mark beside: ${unmarked(listing)}": unmarked(listing).is_empty(),
+            },
+        )
+    }
     then "a file that is not there ends the spec, naming it" {
         let ended = Child
             .forked(() -> { let _ = package_text("../no-such-package/src/x.av") })

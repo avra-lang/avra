@@ -446,15 +446,18 @@ impl RemoteSeeker {
         if there != null { return .Ok(there!) }
         if self.at_once { fail "no place now on ${self.only?.of ?? "any runner"}" }
         self.asks()?
-        if self.goes_first() { landing_promises().entered() }
+        if !self.goes_first() { return sweeping(sweep_queue, () -> self.waited()) }
+        let promises = landing_promises()
+        promises.entered()
         defer {
-            if self.goes_first() {
-                match within secs(PROMISED_BACK_S) { landing_promises().left(self.lane.id) } {
-                    .Ok(_) or .Err(_) -> {},
-                }
+            match within secs(PROMISED_BACK_S) { promises.left(self.lane.id) } {
+                .Ok(_) or .Err(_) -> {},
             }
         }
-        sweeping(sweep_queue, () -> self.waited())
+        sweeping(
+            () -> promises.stand(self.lane.id),
+            () -> sweeping(sweep_queue, () -> self.waited()),
+        )
     }
 
     /// Whether it looks for a runner of its own for a landing, which goes before the new runs of lanes.
@@ -793,7 +796,8 @@ impl RemoteSeeker {
             let runner = Runner.named(name)?
             if !self.asked_now(runner) { continue }
             self.taken.push(name)
-            let seat = match self.seated(runner, true) {
+            // a landing's lane has runs on many: it waits for none of them while another may be free
+            let seat = match self.seated(runner, !self.goes_first()) {
                 .Ok(seat) -> seat,
                 .Err(why) -> {
                     self.unask(name)

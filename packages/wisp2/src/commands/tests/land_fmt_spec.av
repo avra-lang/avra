@@ -1,0 +1,83 @@
+// The sources a landing changes, held to their canonical text here where the trunk's compiler is this tree's too.
+use @std.io.{env, make_dirs, removed_tree}
+use @std.test.{must, same}
+use commands.land_fmt.{fmt_held, sources_changed}
+use commands.steps.{printed, run_of}
+
+/// A repository in which a branch made `edits`, seen as `seen` sees it: its compiler is all of `packages/c`, and what holds a source ends by
+/// `status` where one says `ragged`.
+fn changed_by(mark: string, edits: string, seen: fn(string) -> string, status: int = 1) -> string {
+    let at = "${env("PWD") ?? "."}/build/fmt-spec/${mark}"
+    must(removed_tree(at))
+    must(make_dirs(at))
+    let script = [
+        "cd '${at}'",
+        "git init -q --initial-branch=trunk",
+        "git config user.email s@example.com",
+        "git config user.name S",
+        "mkdir -p tools/lib packages/c packages/t",
+        "echo 'grep ^packages/c/ || :' > tools/compiler-sources.sh",
+        "echo 'grep -l ragged \"$@\" >&2 || exit 0; exit ${status}' > tools/lib/avra3_fmt.sh",
+        "echo laid > packages/c/one.av && echo laid > packages/t/one.av && echo laid two > packages/t/two.av",
+        "git add -A && git commit -q -m one && git checkout -q -b lane",
+        edits,
+        "git add -A && git commit -q -m two",
+    ].join(" && ")
+    let _ = must(printed(must(run_of("sh", ["-c", script]))))
+    let said = seen(at)
+    must(removed_tree(at))
+    said
+}
+
+/// What the row in the tree at `at` says of its sources.
+fn held(at: string) -> string {
+    match fmt_held(at, "trunk") {
+        .Ok(said) -> if said.is_empty() { "holds" } else { "told ${said}" },
+        .Err(why) -> "refused ${why}",
+    }
+}
+
+spec "the sources a landing changes, held to their canonical text" {
+    then "one that is not is refused, by its name" {
+        same(
+            changed_by("ragged", "echo ragged > packages/t/one.av", held),
+            "refused a source it changes is not as `avra3 fmt` prints it:\n    packages/t/one.av",
+        )
+    }
+    then "a tree whose changed sources all are holds, whatever else stands there" {
+        same(
+            changed_by(
+                "laid",
+                "echo laid again > packages/t/one.av && echo ragged > packages/t/note",
+                held,
+            ),
+            "holds",
+        )
+    }
+    then "a tree that makes its own compiler is left to that one" {
+        same(
+            changed_by(
+                "own",
+                "echo ragged > packages/t/one.av && echo new > packages/c/one.av",
+                held,
+            ),
+            "holds",
+        )
+    }
+    then "where no compiler could say, that is told and refuses nothing" {
+        same(
+            changed_by("none", "echo ragged > packages/t/one.av", held, 2),
+            "told !! NO SOURCE WAS HELD TO ITS CANONICAL TEXT: packages/t/one.av",
+        )
+    }
+    then "a source that went is not asked of, and one that came is" {
+        same(
+            changed_by(
+                "gone",
+                "mv packages/t/two.av packages/t/three.av && echo x > packages/t/note",
+                (at) -> must(sources_changed(at, "trunk", "HEAD")).join(" "),
+            ),
+            "packages/t/three.av",
+        )
+    }
+}

@@ -19,24 +19,25 @@ fn alone_over(store: string, words: List<string>) -> string {
     must((cmd(tool_at("avra3", at.compiler), words) with { env: env }).outcome()).out.stdout.trim()
 }
 
-/// The root of the store in `store` that a program was built over twice, an edit between the two, so some of it is to leave.
-fn edited_over(store: string) -> string {
+/// The root of the store in `store` that a program was built over, a file lying in it that nothing reaches: whatever the build left dead,
+/// something is to leave.
+fn left_over(store: string) -> string {
     let root = "${case_dir()}/p"
     write_file(
         "${root}/avra.toml",
         "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
     )
-    for n in 1..3 {
-        write_file("${root}/src/main.av", "fn one() -> int { ${n} }\n\nprintln(\"\${one()}\")\n")
-        let _ = alone_over(store, [root])
-    }
-    "${store}/engine3/${(list_dir("${store}/engine3") catch []).first() ?? "none"}"
+    write_file("${root}/src/main.av", "println(\"1\")\n")
+    let _ = alone_over(store, [root])
+    let stood = "${store}/engine3/${(list_dir("${store}/engine3") catch []).first() ?? "none"}"
+    write_file("${stood}/blobs/00000000000000010000000000000002", "left")
+    stood
 }
 
 spec "the store's own job" {
     then "ends where its store was cleared away while it waits for a build that stands, though its folder was written in again" {
         let store = "${case_dir()}/store"
-        let root = edited_over(store)
+        let root = left_over(store)
         let stands = disk_store(EnginePath(root))
         let job = spawn alone_over(store, ["--collect", "--force"])
         let waits = awaited(() -> exists("${root}/leaving/2"))
@@ -45,9 +46,10 @@ spec "the store's own job" {
         write_file("${root}/used", "0")
         let said = job.await
         stands.closed()
+        let ended = if said.contains("it was cleared away meanwhile") { "as cleared away" } else { said }
         same(
-            "${waits} ${said.contains("it was cleared away meanwhile")} ${exists("${root}/standing")}",
-            "true true false",
+            "waits ${waits}, ended <${ended}>, stands ${exists("${root}/standing")}",
+            "waits true, ended <as cleared away>, stands false",
         )
     }
 }

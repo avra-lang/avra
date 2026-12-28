@@ -1,0 +1,47 @@
+//! EVERY SOURCE A LANDING CHANGES IS AS `avra3 fmt` PRINTS IT, by the compiler of the very tree that lands: here before anything runs, where that
+//! is the trunk's, and where the tree makes its own, by that one as soon as it stands, beside its check of every package
+//! (`commands/land_proof.av`). Which sources are held, and what is said of one, is `tools/lib/avra3_fmt.sh`'s alone.
+use @std.process.{Exit}
+use commands.children.{bounded}
+use commands.steps.{printed, run_of}
+
+/// What holds sources to their canonical text, from a tree's root.
+export const FORMATTED = "sh tools/lib/avra3_fmt.sh"
+
+/// The sources the commit `tip` changed since it parted from `base`, in the repository at `at`: each that still stands.
+export fn sources_changed(at: string, base: string, tip: string) -> Result<List<string>, string> {
+    let words = [
+        "-C",
+        at,
+        "diff",
+        "--name-only",
+        "--diff-filter=d",
+        "${base}...${tip}",
+        "--",
+        "*.av",
+    ]
+    .Ok((printed(run_of("git", words)?)?).split("\n").filter(!it.is_empty()))
+}
+
+/// Whether one of `paths` is a source of the compiler of the tree at `at`, which then prints by its own.
+export fn makes_compiler(at: string, paths: List<string>) -> Result<bool, string> {
+    if paths.is_empty() { return .Ok(false) }
+    let asked = run_of("sh", ["${at}/tools/compiler-sources.sh", "filter", at])?
+    .Ok(!(printed(asked with { stdin: .Text(paths.join("\n") + "\n") })?).trim().is_empty())
+}
+
+/// The sources changed since `base` in the tree at `at` held to their canonical text by the trunk's compiler, where that is this tree's too: refused
+/// where one is not, and what is to be known where no compiler could say. Empty where all are, or where the tree's own is to say it.
+export fn fmt_held(at: string, base: string) -> Result<string, string> {
+    let paths = sources_changed(at, base, "HEAD")?
+    if paths.is_empty() || makes_compiler(at, paths)? { return .Ok("") }
+    let asked = run_of("sh", ["-c", "cd \"$0\" && ${FORMATTED} \"$@\"", at].concat(paths))?
+    let o = match bounded(asked) { .Ok(o) -> o, .Err(e) -> { fail e.describe().message } }
+    match o.exit {
+        .Clean -> .Ok(""),
+        .Code(1) -> .Err(
+            "a source it changes is not as `avra3 fmt` prints it:\n    ${o.out.stderr.trim().split("\n").join("\n    ")}",
+        ),
+        .Code(_) or .Signal(_, _) -> .Ok("!! NO SOURCE WAS HELD TO ITS CANONICAL TEXT: ${o.out.stderr.trim()}"),
+    }
+}
