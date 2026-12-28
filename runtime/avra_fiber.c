@@ -1792,13 +1792,18 @@ static void ages_noted(int64_t now);
 // comes back, and set to the top of a fresh task's at its first run.
 #define HOSTED_STACK ((size_t)256 << 10)
 
-// THE FLOOR OF A STACK IS A CANARY, checked at every handover: the first
-// words of the block read as they were written, or the task overran its
-// stack. Frames that live in linear memory are few (a call's depth is the
-// engine's, and its limit is a RangeError the host speaks as this same
-// overflow); a check on every fn's entry would cost a call-heavy program
-// more than it saves.
+// A FRAME OF THE PROGRAM'S IS HELD TO THE STACK'S FLOOR (avra_stack.h) as it
+// is entered, and a call's depth is the engine's, whose limit is a RangeError
+// the host speaks as this same overflow. A frame of the runtime's own asks
+// nothing: the first words of the block are a canary, read at every handover,
+// and one that is not as it was written was overrun by such a frame.
 #define HOSTED_CANARY 0xC0DEF00Du
+
+// The thread stands on the stack of `f` again, at `sp`.
+static inline void stack_stood(const Fiber* f, void* sp) {
+    shadow_set(sp);
+    avra_stack_floor = avra_stack_floor_of(f->base);
+}
 
 // `sp` is the top of the task's shadow stack, `base` what the heap gave.
 static void fiber_bound(Fiber* f) {
@@ -1813,14 +1818,14 @@ static void fiber_bound(Fiber* f) {
 static inline void canary_held(const Fiber* f) {
     if (!f->base) return;
     const uint32_t* c = (const uint32_t*)f->base;
-    if (__builtin_expect(c[0] != HOSTED_CANARY || c[1] != HOSTED_CANARY || c[2] != HOSTED_CANARY || c[3] != HOSTED_CANARY, 0)) avra_trap("a task's stack overflowed");
+    if (__builtin_expect(c[0] != HOSTED_CANARY || c[1] != HOSTED_CANARY || c[2] != HOSTED_CANARY || c[3] != HOSTED_CANARY, 0)) avra_trap("a task's stack overflowed, by a frame of the runtime's");
 }
 
 static void host_idle(int64_t timeout_ns) {
     void* mine = shadow_get();
     hosted_settled();
     avra_host_idle(timeout_ns, (void*)avra_asyncify_buffer);
-    shadow_set(mine);
+    stack_stood(g_current, mine);
 }
 
 static inline void fiber_switched(Fiber* self, Fiber* next) {
@@ -1831,7 +1836,7 @@ static inline void fiber_switched(Fiber* self, Fiber* next) {
     canary_held(self);
     hosted_settled();
     avra_host_switch(self, next, self->state == FIBER_DONE, (void*)avra_task_entry, (void*)avra_asyncify_buffer);
-    shadow_set(mine);
+    stack_stood(self, mine);
 }
 
 // THE FALLBACK HOST'S BUFFERS: a host that unwinds a task's frames instead of
@@ -1845,7 +1850,7 @@ void* avra_asyncify_buffer(int bytes) {
 // The host starts a fresh task here, on the stack it made for it; the first
 // thing it does is stand on the task's shadow stack.
 void avra_task_entry(void) {
-    shadow_set(g_current->sp);
+    stack_stood(g_current, g_current->sp);
     fiber_start();
 }
 #else
@@ -3363,16 +3368,6 @@ static size_t g_runs = 0;
 static int run_deadlocked(void) { return g_vnext_asking && g_runs > 0; }
 static size_t g_runs_cap = 0;
 
-// RUN HOOKS: a package that keeps process-global state a run can leave behind (a database
-// driver's connections) registers a begin/end pair, so what an evaluated run opened dies with it.
-#define RUN_HOOKS 16
-static struct { void (*begins)(void); void (*ends)(void); } g_run_hooks[RUN_HOOKS];
-static int g_run_hook_count = 0;
-
-void avra_run_hook(void (*begins)(void), void (*ends)(void)) {
-    if (g_run_hook_count < RUN_HOOKS) { g_run_hooks[g_run_hook_count].begins = begins; g_run_hooks[g_run_hook_count++].ends = ends; }
-}
-
 void avra_sched_run_begins(void) {
     if (g_runs == g_runs_cap) {
         g_runs_cap = g_runs_cap ? g_runs_cap * 2 : 8;
@@ -3383,12 +3378,12 @@ void avra_sched_run_begins(void) {
     g_seeded = 0;
     __atomic_store_n(&avra_tick, 0, __ATOMIC_RELAXED);
     avra_clock_run_begins();
-    for (int i = 0; i < g_run_hook_count; i++) g_run_hooks[i].begins();
+    avra_run_hooks_begin();
 }
 
 void avra_sched_run_ends(void) {
     if (g_runs == 0) avra_trap("defect: a run's schedule ended that never began");
-    for (int i = g_run_hook_count - 1; i >= 0; i--) g_run_hooks[i].ends();
+    avra_run_hooks_end();
     Schedule outer = g_outer_schedules[--g_runs];
     g_seeded = outer.seeded;
     g_schedule = outer.schedule;

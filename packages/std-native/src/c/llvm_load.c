@@ -23,7 +23,8 @@
     X(LLVMBuildMemSet) X(LLVMBuildMul) X(LLVMBuildNot) X(LLVMBuildOr) X(LLVMBuildPhi) X(LLVMBuildPtrToInt) \
     X(LLVMBuildResume) X(LLVMBuildRet) X(LLVMBuildRetVoid) X(LLVMBuildSDiv) X(LLVMBuildSelect) X(LLVMBuildSExt) \
     X(LLVMBuildShl) X(LLVMBuildSIToFP) X(LLVMBuildSRem) X(LLVMBuildStore) X(LLVMBuildStructGEP2) X(LLVMBuildSub) \
-    X(LLVMBuildSwitch) X(LLVMBuildTrunc) X(LLVMBuildUDiv) X(LLVMBuildUnreachable) X(LLVMBuildXor) X(LLVMBuildZExt) \
+    X(LLVMBuildSwitch) X(LLVMBuildTrunc) X(LLVMBuildUDiv) X(LLVMBuildUnreachable) X(LLVMBuildXor) X(LLVMBuildZExt) X(LLVMGetAllocatedType) \
+    X(LLVMInsertBasicBlockInContext) X(LLVMInsertIntoBuilder) X(LLVMInstructionRemoveFromParent) X(LLVMIsAAllocaInst) \
     X(LLVMConstArray2) X(LLVMConstInBoundsGEP2) X(LLVMConstInt) X(LLVMConstIntGetSExtValue) X(LLVMConstIntGetZExtValue) \
     X(LLVMConstNull) X(LLVMConstPointerNull) X(LLVMConstPtrToInt) X(LLVMConstReal) X(LLVMConstStringInContext) \
     X(LLVMConstStringInContext2) X(LLVMConstStructInContext) X(LLVMContextCreate) X(LLVMContextDispose) \

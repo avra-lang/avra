@@ -1,0 +1,112 @@
+// A question the order asks ahead of its asker that cannot be worked out: said as a defect, and the walk answers all the same.
+// `least` asks `other` and then `lamp`; `other` asks `least` back, and `page` only where that said "lit" last. Out of a record
+// that joins the turns of a climb, `page` is asked before `lamp`, though a lamp that is out leaves nobody to ask it.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.meta.{contained}
+use @std.test.{same}
+
+/// What stands outside: whether the lamp is lit, and what the page holds, which is none once it is gone.
+type LampBook = { lamp: Cell<bool>, page: Cell<string?> }
+
+fn lamp_ask(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn lamp_said(e: Engine, query: string) -> string { e.asked(lamp_ask(query)).text() ?? "" }
+
+fn lamp_definition(query: string, input: bool, run: fn(Engine) -> string) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: input,
+        run: (e, _a) -> run(e).bytes(),
+        cycle: (_e, _a) -> "out".bytes(),
+        fixpoint: query == "least" || query == "other",
+    }
+}
+
+fn lamp_definitions(book: LampBook) -> List<EngineDefinition> {
+    [
+        lamp_definition("lamp_kept", true, (_e) -> if book.lamp.get() { "lit" } else { "out" }),
+        lamp_definition("page_kept", true, (_e) -> book.page.get() ?? "none"),
+        lamp_definition("lamp", false, (e) -> lamp_said(e, "lamp_kept")),
+        lamp_definition("page", false, (e) -> page_read(lamp_said(e, "page_kept"))),
+        lamp_definition(
+            "other",
+            false,
+            (e) -> if lamp_said(e, "least") == "lit" { lamp_said(e, "page") } else { "out" },
+        ),
+        lamp_definition(
+            "least",
+            false,
+            (e) -> {
+                let first = lamp_said(e, "other")
+                let second = lamp_said(e, "lamp")
+                if first == "lit" { first } else { second }
+            },
+        ),
+    ]
+}
+
+fn page_read(kept: string) -> string {
+    if kept == "none" { avra_trap("the page is gone") }
+    kept
+}
+
+extern fn avra_trap(message: string)
+
+/// What `least` answers in a run of its own over what `store` kept, and how many defects it said.
+fn lamp_run(store: EngineMemoryStore, book: LampBook) -> string {
+    let e = Engine.opened(store, lamp_definitions(book))
+    e.by_the_order()
+    e.resumed("w")
+    let said = lamp_said(e, "least")
+    e.kept_frontier("w")
+    "${said} ${e.graph.get().owed.trapped.get().length}"
+}
+
+/// A store whose last run found the lamp lit and the page there, and the book it read, both gone since.
+type LampOut = { store: EngineMemoryStore, book: LampBook, first: string }
+
+fn lamp_put_out() -> LampOut {
+    let book = LampBook { lamp: Cell.new(true), page: Cell.new("lit") }
+    let store = memory_store()
+    let first = lamp_run(store, book)
+    book.lamp.set(false)
+    book.page.set(null)
+    LampOut { store: store, book: book, first: first }
+}
+
+spec "what the order asks that nothing asks any more" {
+    then "is said once where it cannot be worked out, answered right, and said no more by the next run" {
+        let at = lamp_put_out()
+        same(
+            "${at.first} | ${lamp_run(at.store, at.book)} | ${lamp_run(at.store, at.book)}",
+            "lit 0 | out 1 | out 0",
+        )
+    }
+    then "names the question, why it could not be, and that the build goes on" {
+        let at = lamp_put_out()
+        let e = Engine.opened(at.store, lamp_definitions(at.book))
+        e.by_the_order()
+        e.resumed("w")
+        let _ = lamp_said(e, "least")
+        let words = e.graph.get().owed.trapped.get().first() ?? ""
+        same(
+            "${words.contains("page")} ${words.contains("the page is gone")} ${words.contains("the build goes on")}",
+            "true true true",
+        )
+    }
+}
+
+spec "what its asker asks that cannot be worked out" {
+    then "stops the run, asked ahead or not" {
+        let at = lamp_put_out()
+        at.book.lamp.set(true)
+        same(
+            match contained(() -> lamp_run(at.store, at.book)) { .Ok(s) -> s, .Err(why) -> why },
+            "the page is gone",
+        )
+    }
+}

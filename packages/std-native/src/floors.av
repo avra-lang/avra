@@ -1,0 +1,91 @@
+//! A PAGE'S STACK HAS NO GUARD PAGE UNDER IT, so each fn that keeps a frame in the module's memory holds it to the stack's
+//! floor before it writes a word there: one that would lie lower ends the run in the runtime's words (runtime/avra_stack.c).
+//! It is asked of a module the optimizer is done with, which is when what a fn keeps in memory is known; a fn that keeps
+//! nothing there pays nothing.
+
+/// The lowest address a frame may take on the stack that runs, and what ends a run whose frame would lie lower.
+const FLOOR: string = "avra_stack_floor"
+const OVERFLOWED: string = "avra_stack_overflowed"
+
+/// The most one slot of a frame is moved by to stand aligned.
+const ALIGNED_BY: int = 16
+
+/// Each fn of `m`, a page's module of the context `lc`, held to its stack's floor.
+fn floors_held(lc: ptr, m: ptr) {
+    let b = avra_llvm_create_builder(lc)
+    mut at = LLVMGetFirstFunction(m)
+    while at != null {
+        if LLVMIsDeclaration(at!) == 0 { floor_held(lc, m, b, at!) }
+        at = LLVMGetNextFunction(at!)
+    }
+    avra_llvm_dispose_builder(b)
+}
+
+/// The fn `f`, begun by a block that takes its frame and goes on only where the whole of it stands above the floor.
+fn floor_held(lc: ptr, m: ptr, b: ptr, f: ptr) {
+    let body = LLVMGetEntryBasicBlock(f)
+    let slots = slots_of(body)
+    if slots.is_empty() { return }
+    avra_llvm_position_at_end(b, LLVMInsertBasicBlockInContext(lc, body, "floor"))
+    for slot in slots {
+        LLVMInstructionRemoveFromParent(slot)
+        LLVMInsertIntoBuilder(b, slot)
+    }
+    // any slot stands within the frame's size of its lowest word
+    let lowest = above(lc, b, floor_now(lc, m, b), frame_size(m, slots))
+    let over = avra_llvm_append_basic_block(lc, f, "over")
+    let _ = avra_llvm_build_cond_br(
+        b,
+        avra_llvm_build_icmp(b, INT_ULT, slots[0], lowest, "under"),
+        over,
+        body,
+    )
+    avra_llvm_position_at_end(b, over)
+    let _ = called(b, runtime_fn(m, OVERFLOWED, avra_llvm_void_type(lc), []), [], "")
+    let _ = avra_llvm_build_unreachable(b)
+}
+
+/// What a fn that begins at `body` keeps in memory: the optimizer leaves each slot where the fn begins.
+fn slots_of(body: ptr) -> List<ptr> {
+    mut out: List<ptr> = []
+    mut at = LLVMGetFirstInstruction(body)
+    while at != null {
+        if LLVMIsAAllocaInst(at!) != null { out.push(at!) }
+        at = LLVMGetNextInstruction(at!)
+    }
+    out
+}
+
+/// The most octets a frame of `slots` takes.
+fn frame_size(m: ptr, slots: List<ptr>) -> int {
+    let sizes = LLVMGetModuleDataLayout(m)
+    slots.fold(0, (sum, s) -> sum + slot_size(sizes, s))
+}
+
+/// The most octets `slot` takes of its frame, and what stands it aligned.
+fn slot_size(sizes: ptr, slot: ptr) -> int {
+    ALIGNED_BY +
+        LLVMABISizeOfType(sizes, LLVMGetAllocatedType(slot)) * avra_llvm_const_int_sext(
+            LLVMGetOperand(slot, 0),
+        )
+}
+
+/// The floor of the stack that runs, read where `b` stands.
+fn floor_now(lc: ptr, m: ptr, b: ptr) -> ptr {
+    let address = avra_llvm_pointer_type(lc)
+    avra_llvm_build_load(
+        b,
+        address,
+        LLVMGetNamedGlobal(m, FLOOR) ?? LLVMAddGlobal(m, address, FLOOR),
+        "floor",
+    )
+}
+
+/// The address `octets` above `at`.
+fn above(lc: ptr, b: ptr, at: ptr, octets: int) -> ptr {
+    let steps = avra_llvm_value_array_new(1)
+    avra_llvm_value_array_set(steps, 0, avra_llvm_const_int(avra_llvm_int32_type(lc), octets, 0))
+    let out = LLVMBuildInBoundsGEP2(b, avra_llvm_int8_type(lc), at, steps, 1, "")
+    avra_llvm_value_array_free(steps)
+    out
+}

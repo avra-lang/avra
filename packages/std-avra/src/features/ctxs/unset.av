@@ -25,7 +25,7 @@ use features.ctxs.lowers.{context_named}
 use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use parks.{AvraReach}
 use features.ctxs.voices.{context_required}
-use imports.{ITSELF, in_tests, refusal_at}
+use imports.{ITSELF, refusal_at}
 use items.{
     AvraItemKind,
     AvraSaid,
@@ -40,11 +40,11 @@ use items.{
 use layouts.{DYN_HEAD, LIST}
 use lowers.{played}
 use names.{AVRA_SCOPING}
-use package.{AvraPackage, AvraPart, defining, moved, part_of, parts_under}
+use package.{AvraPackage, AvraPart, defining, moved}
 use packages_read.{AvraPackage as ReadPackage}
 use package_laws.{file_law}
-use types.{AvraFileRead, PLACED_MARK, module_dir}
-use tests_reached.{AvraPackage as TestsReachedPackage}
+use types.{AvraFileRead, PLACED_MARK}
+use importing.{AvraPackage as ImportingPackage}
 use readings.{AVRA_LOWERING}
 
 /// What a body calls: a fn a declaration names, or a method of a trait through a `dyn` box.
@@ -78,10 +78,6 @@ type AvraContextFill = { at: int, value: SyntaxType, seat: SyntaxType }
 /// A body reached: what it does, the contexts set around the calls that reach it, those calls by name, and the box the
 /// last `dyn` one of them was made through.
 type AvraContextAt = { use: AvraContextUse, set: List<SyntaxHead>, route: List<string>, through: AvraContextBox? = null }
-
-/// A context a test declares, and the directory it stands in.
-@Encoded
-export type AvraContextHomed = { dir: string, context: SyntaxHead }
 
 /// A context read with nothing setting it: how it is reached, and the box it is reached through, where it is by one.
 export type AvraContextUnset = { context: SyntaxHead, route: List<string>, through: AvraContextBox? }
@@ -144,22 +140,31 @@ export impl AvraPackage {
     /// Each context declared with no default that the program the file `file` runs may read: those of the libraries it reads,
     /// and of its own package's tests those standing in a directory it reaches.
     fn contexts_owed_at(file: AvraSourceFile) -> List<SyntaxHead> {
-        let owed = self.contexts_owed(part_of(file.path()))
-        let tests = if in_tests(file.path()) { self.contexts_of_tests() } else { [] }
-        if tests.is_empty() { return owed }
-        let reached = self.test_dirs_reached(module_dir(file.path(), self.source_root()))
-        owed.concat([c.context for c in tests if reached.contains(c.dir)])
+        self
+            .contexts_owed()
+            .concat(
+                self
+                    .parts_at(file.path())
+                    .filter(it != AvraPart.Package)
+                    .flat_map(self.contexts_of_tests),
+            )
+            .distinct()
     }
 
-    /// Each context declared with no default in the library of a package a file of the part `part` of this one reads, itself among them.
+    /// Each context declared with no default in the library of a package this one's library reads, itself among them.
     @question
-    fn contexts_owed(part: AvraPart) -> List<SyntaxHead> { self.program_packages(parts_under(part)).flat_map((p) -> p.contexts_undefaulted()) }
+    fn contexts_owed() -> List<SyntaxHead> { self.program_packages([AvraPart.Package]).flat_map((p) -> p.contexts_undefaulted()) }
 
-    /// Each context declared with no default in this package's tests, and the directory it stands in.
+    /// Each context declared with no default in the part `part` of this package's tests, and what each other package a file of it
+    /// reads owes.
     @question
-    fn contexts_of_tests() -> List<AvraContextHomed> {
-        let root = self.source_root()
-        [AvraContextHomed { dir: module_dir(f.path(), root), context: c } for f in self.files_in([AvraPart.Tests]) for c in self.undefaulted_in(f)]
+    fn contexts_of_tests(part: AvraPart) -> List<SyntaxHead> {
+        let read = self.read_with(part).filter(it != self.name)
+        self
+            .files_in([part])
+            .flat_map(self.undefaulted_in)
+            .concat(read.flat_map((p) -> AvraPackage { name: p }.contexts_owed()))
+            .distinct()
     }
 
     /// Each context this package's library, written and made, declares with no default.

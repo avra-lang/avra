@@ -1,32 +1,40 @@
 //! WHAT A GATHERED BLOCK CONTRIBUTES, held here alone: its lowering lays these values, its law judges them, and a value
 //! an instance's block gathers is seated as each.
-use @std.syntax.{SyntaxKind, SyntaxLowering, SyntaxNear, SyntaxTree}
-use avra.{
-    AvraStmt,
-    parse_avra_rule_id_assign,
-    parse_avra_rule_id_block,
-    parse_avra_rule_id_control,
-    parse_avra_rule_id_deferral,
-    parse_avra_rule_id_gathered,
-    parse_avra_rule_id_stmt,
-}
-use features.ctxs.mod.{CONTEXT_SET_ROLE}
+use @std.syntax.{SyntaxLowering, SyntaxNear, SyntaxTree}
+use avra.{AvraStmt, parse_avra_rule_id_block, parse_avra_rule_id_gathered, parse_avra_rule_id_stmt}
+use feature.{VALUELESS_ROLE}
 use grammar.stated.{LOOP_ROLE}
 use lowers.{played}
 use readings.{AVRA_LOWERING, AVRA_TYPING}
 
-/// The values what stands under `n` of `t` gathers, each where it is written: no assignment, no exit, nothing put off.
+/// The values what stands under `n` of `t` gathers, each where it is written: no exit among them.
 export fn gathered_values(t: SyntaxTree, n: int) -> List<int> { leaves_under(t, AVRA_LOWERING, null, n).filter((v) -> gives_value(t, v)) }
 
-/// Whether the leaf `v` of `t` is a value: no assignment, no exit, nothing put off.
-export fn gives_value(t: SyntaxTree, v: int) -> bool { !UNGIVING.contains(t.rule_of(v)!) && !AVRA_TYPING.leaving.at(t.rule_of(v)!).exits }
+/// Whether the leaf `v` of `t` is a value: no exit is.
+export fn gives_value(t: SyntaxTree, v: int) -> bool { !AVRA_TYPING.leaving.at(t.rule_of(v)!).exits }
 
-/// The rules of a statement that leaves no value.
-const UNGIVING: List<SyntaxKind> = [
-    parse_avra_rule_id_assign,
-    parse_avra_rule_id_control,
-    parse_avra_rule_id_deferral,
-]
+/// Whether what stands at `n` of `t` leaves one value whichever way it runs: a block of one statement leaves what that does,
+/// and a choice that always runs an arm what each arm does. A loop, a block of several and a choice that may run no arm
+/// leave none or many.
+export fn leaves_one(t: SyntaxTree, n: int) -> bool {
+    let r? = t.rule_of(n) else { return false }
+    let held = t.nodes_in(n)
+    if r == parse_avra_rule_id_stmt {
+        let plain? = AvraStmt { tree: t, at: n }.plain() else { return false }
+        return leaves_one(t, plain.at)
+    }
+    if r == parse_avra_rule_id_block { return held.length == 1 && leaves_one(t, held[0]) }
+    if played(t, AVRA_LOWERING, n, LOOP_ROLE) { return false }
+    let way = AVRA_TYPING.leaving.at(r)
+    let among = t.along_any(n, way.among)
+    if !among.is_empty() {
+        let runs_one = way.needs.is_empty() || way.needs.any((h) -> !t.hopped(n, h).is_empty())
+        return runs_one && among.all((c) -> leaves_one(t, c))
+    }
+    let runs = t.along_any(n, way.runs)
+    if !runs.is_empty() { return runs.all((c) -> leaves_one(t, c)) }
+    if held.length == 1 && t.lowering_at(n, AVRA_LOWERING, null) == null { leaves_one(t, held[0]) } else { !played(t, AVRA_LOWERING, n, VALUELESS_ROLE) }
+}
 
 /// WHAT A STATEMENT CONTRIBUTES to the list gathering it: the value it answers, once — or, where it holds statements,
 /// chooses among arms or repeats a block, what each statement or arm that runs contributes — and nothing where it names,
@@ -37,9 +45,7 @@ export fn leaves_under(t: SyntaxTree, l: SyntaxLowering, near: SyntaxNear?, n: i
     let under = (c: int) -> leaves_under(t, l, near, c)
     if r == parse_avra_rule_id_stmt {
         let plain? = AvraStmt { tree: t, at: n }.plain() else { return [] }
-        return if plain.let_() != null ||
-            plain.state_() != null ||
-            t.nodes_in(plain.at).any((c) -> played(t, l, c, CONTEXT_SET_ROLE)) { [] } else { under(plain.at) }
+        return under(plain.at)
     }
     let way = AVRA_TYPING.leaving.at(r)
     let runs = if played(t, l, n, LOOP_ROLE) {
@@ -49,5 +55,6 @@ export fn leaves_under(t: SyntaxTree, l: SyntaxLowering, near: SyntaxNear?, n: i
     }
     if !runs.is_empty() || r == parse_avra_rule_id_block { return runs.flat_map(under) }
     let held = t.nodes_in(n)
-    if held.length == 1 && t.lowering_at(n, l, near) == null { under(held[0]) } else { [n] }
+    if held.length == 1 && t.lowering_at(n, l, near) == null { return under(held[0]) }
+    if played(t, l, n, VALUELESS_ROLE) { [] } else { [n] }
 }

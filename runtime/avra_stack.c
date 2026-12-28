@@ -9,8 +9,30 @@
 int (*avra_task_guard_holds)(uintptr_t at) = 0;
 
 #if defined(__wasm32__)
-// A hosted stack is the host's own, with its own limit and its own trap.
+#include "avra_runtime.h"
+
+// A hosted stack is the host's own, with its own limit and its own trap; what a frame keeps in memory is on ours.
 void avra_stack_watched(void) {}
+
+extern char __stack_low[];
+
+// Six times the deepest chain of the runtime's frames on the pages there are: an index past a list, told with its place.
+#define RUNTIME_FRAMES 16384
+
+char* avra_stack_floor = __stack_low + RUNTIME_FRAMES;
+
+char* avra_stack_floor_of(const void* low) { return (low ? (char*)low : __stack_low) + RUNTIME_FRAMES; }
+
+// A frame of the program's that would lie under the floor ends the run, as a guard page does: said from the floor up, and
+// by no guard contained.
+__attribute__((noinline, cold, noreturn))
+void avra_stack_overflowed(void) {
+    const char* words = avra_stack_floor == avra_stack_floor_of(NULL) ? "the program's own stack overflowed" : "a task's stack overflowed";
+    __asm__ volatile(".globaltype __stack_pointer, i32\n\tlocal.get %0\n\tglobal.set __stack_pointer" ::"r"(avra_stack_floor));
+    avra_guard_chain = NULL;
+    avra_trap(words);
+    __builtin_unreachable();
+}
 #else
 #include <pthread.h>
 #include <signal.h>

@@ -12,7 +12,15 @@ use @std.syntax.{
     rule,
     shape,
 }
-use feature.{CLOSES_ROLE, RECEIVER_ROLE, language_feature}
+use feature.{
+    ARMING_ROLE,
+    CLOSES_ROLE,
+    FILLS_ROLE,
+    RECEIVER_ROLE,
+    UNHEARD_ROLE,
+    VALUELESS_ROLE,
+    language_feature,
+}
 use features.block.mod.{EXITS}
 
 /// The role a node that runs what it holds again and again plays.
@@ -50,6 +58,8 @@ export language_feature core_stated {
     }
     rule let_ {
         exported: true
+        plays: [VALUELESS_ROLE]
+        denies: [UNHEARD_ROLE]
         shape: shape { ("let" | mutable:"mut") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" (trail / block))?) }
         leaving: ["block", "trail"]
         defines: ["bound"]
@@ -75,11 +85,14 @@ export language_feature core_stated {
     }
     rule control {
         exported: true
+        denies: [VALUELESS_ROLE]
         shape: shape { for_ | while_ | yield_ | deferral }
     }
     /// An `if`: the names a pattern its condition asks binds are seen through it, and bound in its `then`.
     rule if_ {
         exported: true
+        denies: [UNHEARD_ROLE, ARMING_ROLE]
+        plays: [FILLS_ROLE]
         shape: shape { "if" ("let" bindable "?" "=")? (expr - trail - led - led_headed - typed_headed) then:block ("else" (otherwise:block / elif:if_))? }
         scope: true
         narrows: SyntaxNarrows { test: "expr", yes: "then", no: "otherwise" }
@@ -94,12 +107,12 @@ export language_feature core_stated {
         ]
         lowers: [lower { branch(expr, then, otherwise, elif) }]
     }
-    rule for_ { exported: true, plays: [LOOP_ROLE], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail - led - led_headed - typed_headed) block }, scope: true, defines: ["bound", "also"], apart: ["bound", "also"], seen_past: ["expr"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
+    rule for_ { exported: true, plays: [LOOP_ROLE, UNHEARD_ROLE, VALUELESS_ROLE], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail - led - led_headed - typed_headed) block }, scope: true, defines: ["bound", "also"], apart: ["bound", "also"], seen_past: ["expr"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
     rule jump { exported: true, shape: shape { ("break" | again:"continue") name? }, refers: ["name"], exits: true, within: [LOOP_ROLE], ends: SyntaxEnds { nearest: "loop", past: "answers", unless: "again" }, strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
     /// A loop answers nothing; a `while true` that no `break` ends leaves, and stands where any value does.
     rule while_ {
         exported: true
-        plays: [LOOP_ROLE]
+        plays: [LOOP_ROLE, UNHEARD_ROLE, VALUELESS_ROLE]
         shape: shape { "while" (endless:"true" block / (expr - trail - led - led_headed - typed_headed) block) }
         scope: true
         narrows: SyntaxNarrows { test: "expr", yes: "block" }
@@ -112,7 +125,7 @@ export language_feature core_stated {
     /// task, answering what it is a task of.
     rule spawn_ {
         exported: true
-        plays: ["answers", CLOSES_ROLE]
+        plays: ["answers", CLOSES_ROLE, ARMING_ROLE]
         shape: shape { "spawn" expr }
         types: [
             constraint { return_.expr <: R },
@@ -123,10 +136,11 @@ export language_feature core_stated {
         ]
         lowers: [lower { spawned(expr) }]
     }
-    rule return_ { exported: true, shape: shape { "return" expr? }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS, lowers: [lower { leave(expr) }] }
-    rule fail_ { shape: shape { "fail" expr }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS }
+    rule return_ { exported: true, denies: [ARMING_ROLE], shape: shape { "return" expr? }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS, lowers: [lower { leave(expr) }] }
+    rule fail_ { denies: [ARMING_ROLE], shape: shape { "fail" expr }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS }
     rule assign {
         exported: true
+        plays: [VALUELESS_ROLE]
         shape: shape { expr (set:"=" value:expr)? }
         writes: SyntaxWrites { place: "expr", when: "set" }
         types: [

@@ -1858,8 +1858,9 @@ static void landings_read(LLVMModuleRef m) {
 // bitcode, then the native target's code generator, at clang's level 0..3.
 // Atomic as the writers above — a temp, then rename. Answers 0, or 1 with the
 // reason on stderr. It touches its module's context and nothing shared, so a
-// worker runs it.
-static int object_written(LLVMModuleRef m, const char* path, int64_t level, const char* wanted) {
+// worker runs it. `ready` is a fn of Avra's, asked once the optimizer is done with
+// the module and before its code is generated; NULL where there is none.
+static int object_written(LLVMModuleRef m, const char* path, int64_t level, const char* wanted, void* ready) {
     char tmp[4096];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp)) return 1;
     // THE CALLER'S TARGET WINS: it is what the module was built for, so the
@@ -1938,6 +1939,7 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
         landings_read(m);
     }
     if (!failed && !off_host) sectioned_by_definition(m);
+    if (!failed && ready) failed = !((int64_t (*)(void*))(uintptr_t)((AvraArray*)ready)->data[0])(ready);
     double g0 = emit_timed() ? clock_seconds(CLOCK_THREAD_CPUTIME_ID) : 0;
     LLVMMemoryBufferRef object = NULL;
     if (!failed && LLVMTargetMachineEmitToMemoryBuffer(tm, m, LLVMObjectFile, &error, &object)) {
@@ -1989,7 +1991,7 @@ static void module_handed(LLVMModuleRef m) {
     module_opened = -1;
 }
 
-typedef struct EmitJob { LLVMModuleRef m; LLVMContextRef lc; char* path; int64_t level; char* target; struct EmitJob* next; } EmitJob;
+typedef struct EmitJob { LLVMModuleRef m; LLVMContextRef lc; char* path; int64_t level; char* target; void* ready; struct EmitJob* next; } EmitJob;
 
 static pthread_mutex_t emit_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t emit_work = PTHREAD_COND_INITIALIZER;
@@ -2016,7 +2018,7 @@ static void* emit_worker(void* unused) {
         emit_active++;
         pthread_cond_signal(&emit_room);
         pthread_mutex_unlock(&emit_mu);
-        int bad = object_written(j->m, j->path, j->level, j->target);
+        int bad = object_written(j->m, j->path, j->level, j->target, j->ready);
         LLVMContextDispose(j->lc);
         free(j->path);
         free(j->target);
@@ -2052,7 +2054,7 @@ static void emit_fork_ready(void) { pthread_atfork(emit_fork_prepared, emit_fork
 // Answers 0, or 1 when the module could not be handed over — it is disposed
 // all the same. `target` names the triple this module was built for, and
 // overrides the module's own only when it names none.
-int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target) {
+static int64_t handed_over(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target, void* ready) {
     // the module carries its target already; the argument lets a caller name
     // one for a module that does not, and never overrides what is set
     if (target && *target && (!LLVMGetTarget(m) || !*LLVMGetTarget(m))) avra_llvm_set_module_target(m, target);
@@ -2060,7 +2062,7 @@ int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc,
     char* kept = j ? strdup(path) : NULL;
     char* held = (j && target && *target) ? strdup(target) : NULL;
     if (!kept || (target && *target && !held)) { free(kept); free(held); free(j); LLVMContextDispose(lc); return 1; }
-    *j = (EmitJob){ m, lc, kept, level, held, NULL };
+    *j = (EmitJob){ m, lc, kept, level, held, ready, NULL };
     if (emit_timed()) module_handed(m);
     double w0 = emit_timed() ? clock_seconds(CLOCK_MONOTONIC) : 0;
     pthread_mutex_lock(&emit_mu);
@@ -2077,7 +2079,7 @@ int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc,
     }
     if (emit_workers == 0) {
         pthread_mutex_unlock(&emit_mu);
-        int bad = object_written(m, kept, level, target);
+        int bad = object_written(m, kept, level, target, ready);
         LLVMContextDispose(lc);
         free(kept);
         free(held);
@@ -2094,6 +2096,10 @@ int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc,
     return 0;
 }
 
+int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target) {
+    return handed_over(m, lc, path, level, workers, target, NULL);
+}
+
 // EVERY MODULE HANDED OVER, WRITTEN: waits for the workers, and answers how
 // many objects were NOT written — counted once, so the next build starts at none.
 int64_t avra_llvm_objects_unwritten(void) {
@@ -2108,6 +2114,12 @@ int64_t avra_llvm_objects_unwritten(void) {
     }
     pthread_mutex_unlock(&emit_mu);
     return failed;
+}
+
+// ONE MODULE, WRITTEN, for a caller that waits: it stands still until the object is, so `ready` may touch its heap from
+// the worker's thread. Answers how many objects were not written.
+int64_t avra_llvm_object_made(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, const char* target, void* ready) {
+    return handed_over(m, lc, path, level, 1, target, ready) + avra_llvm_objects_unwritten();
 }
 
 int64_t avra_llvm_verify_module_print(LLVMModuleRef m) {
@@ -2235,26 +2247,3 @@ int64_t avra_file_placed(const char* from, const char* to) {
 const char* avra_llvm_prefix_at(void) { return AVRA_LLVM_PREFIX; }
 
 int64_t avra_llvm_prefix_length(void) { return (int64_t)strlen(AVRA_LLVM_PREFIX); }
-
-// A BODY THAT NOTES IT RAN: its first act hands the runtime its unit's id cell, a private word of this module, zero
-// until the runtime names the unit by `name` once (avra_units.c), and the name. The call is to a hot leaf.
-void avra_llvm_unit_note(LLVMBuilderRef b, LLVMModuleRef m, const char* name) {
-    LLVMContextRef ctx = LLVMGetModuleContext(m);
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
-    LLVMValueRef cell = LLVMAddGlobal(m, i32, "");
-    LLVMSetInitializer(cell, LLVMConstInt(i32, 0, 0));
-    LLVMSetLinkage(cell, LLVMPrivateLinkage);
-    LLVMValueRef text = LLVMConstStringInContext2(ctx, name, strlen(name), 0);
-    LLVMValueRef held = LLVMAddGlobal(m, LLVMTypeOf(text), "");
-    LLVMSetInitializer(held, text);
-    LLVMSetGlobalConstant(held, 1);
-    LLVMSetLinkage(held, LLVMPrivateLinkage);
-    LLVMSetUnnamedAddress(held, LLVMGlobalUnnamedAddr);
-    LLVMTypeRef params[2] = { ptr, ptr };
-    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), params, 2, 0);
-    LLVMValueRef f = LLVMGetNamedFunction(m, "avra_unit_ran");
-    if (!f) f = LLVMAddFunction(m, "avra_unit_ran", fty);
-    LLVMValueRef args[2] = { cell, held };
-    LLVMBuildCall2(b, fty, f, args, 2, "");
-}

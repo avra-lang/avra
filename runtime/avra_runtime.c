@@ -686,7 +686,7 @@ static int64_t g_sample_nth = 100;
 static void rc_history(void* p);
 
 static void acc_site(void* site, int64_t bytes, int64_t count) {
-    if (site == NULL || site == FRAMED_SITE) return;
+    if (!AVRA_INSTRUMENTS || site == NULL || site == FRAMED_SITE) return;
     Site* s = site_of(site);
     if (s == NULL) {
         if (count > 0) g_sites_unfiled += count;
@@ -967,13 +967,15 @@ static void acc_settled(void) {
 #if AVRA_INSTRUMENTS
     g_acc_on = avra_set_mem_stats();
 #endif
-    g_acc_pid = acc_process();
-    if (g_acc_on) atexit(acc_report);
-    else if (avra_set_mem_told()) { unsetenv(AVRA_SET_MEM_TOLD); atexit(live_said); }
-    const char* dump = getenv(AVRA_SET_MEM_DUMP_AT);
-    if (g_acc_on && dump && *dump) g_dump_at = (int64_t)avra_number(dump, 10) << 20;
-    const char* wide = getenv(AVRA_SET_MEM_WIDE);
-    if (wide && *wide) g_wide_cells = (int64_t)avra_number(wide, 10);
+    if (AVRA_INSTRUMENTS) {
+        g_acc_pid = acc_process();
+        if (g_acc_on) atexit(acc_report);
+        else if (avra_set_mem_told()) { unsetenv(AVRA_SET_MEM_TOLD); atexit(live_said); }
+        const char* dump = getenv(AVRA_SET_MEM_DUMP_AT);
+        if (g_acc_on && dump && *dump) g_dump_at = (int64_t)avra_number(dump, 10) << 20;
+        const char* wide = getenv(AVRA_SET_MEM_WIDE);
+        if (wide && *wide) g_wide_cells = (int64_t)avra_number(wide, 10);
+    }
 #if AVRA_MEASURES_MEMORY
     const char* ceiling = getenv(AVRA_SET_MEM_CEILING_MB);
     if (ceiling && *ceiling) g_mem_ceiling = (int64_t)avra_number(ceiling, 10) << 20;
@@ -1910,14 +1912,6 @@ static void rc_guard_init(void) {
 #else
 // The word a program's inlined leaves read (the compiler carries them built with instruments): here it is always off.
 const int avra_rc_guard_off __asm__(AVRA_LABEL(avra_rc_guard_on)) = 0;
-#endif
-#if !AVRA_INSTRUMENTS && !defined(__wasm32__)
-// An instrument asked of a program that carries none is told, and the program runs on; a page has no environment to ask by.
-__attribute__((constructor))
-static void uninstrumented_told(void) {
-    if (avra_set_rc_guard() || avra_set_mem_stats() || avra_set_alias_log() || avra_set_map_stats() || getenv(AVRA_SET_HASH_SEED))
-        avra_say("avra: this finished program carries none of the runtime's instruments: a development build has them, or one made `--instruments`\n");
-}
 #endif
 static void* g_chain[64];
 static int g_chain_len = 0;
@@ -7770,6 +7764,7 @@ void avra_args_init(int64_t argc, char** argv) {
     // here gets the default back (posix_spawn's SETSIGDEF).
     signal(SIGPIPE, SIG_IGN);
     avra_stack_watched();
+    avra_instruments_told();
 }
 
 int64_t avra_selfhost_argc(void) {

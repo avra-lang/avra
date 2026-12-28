@@ -5,20 +5,23 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{by_hand, by_key, question, whole}
 use @std.syntax.{SyntaxHead, SyntaxType}
 use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
+use file_faces.{AvraPackage as FileFacesPackage}
 use items.{AvraSourceFile, AvraTypeMember, SELF_TYPE}
 use layer_index.{
+    AvraFacesFrom,
     AvraHeadRow,
     AvraHeadSources,
-    AvraNameRows,
+    AvraLedTo,
+    AvraNameHeld,
     beyond_names,
     carried_names,
-    file_rows,
     layer_keys,
-    names_index,
+    led_to,
+    rows_held,
     taken_index,
 }
-use package.{AvraPackage, AvraTypesAt}
-use types.{AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry, AvraWant}
+use package.{AvraPackage, AvraPart, AvraTypesAt}
+use types.{AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry, AvraWant, wanted_after}
 
 /// The layer `layer` of a file declares a head, `entry` what it says of it: at `places`, or, where the layer is held whole,
 /// in it.
@@ -42,7 +45,7 @@ impl AvraFileStack {
     fn place(i: int, h: SyntaxHead) -> AvraTypesAt? {
         let s? = self.at(i, h) else { return null }
         let places? = s.places else { return AvraTypesAt.Layer(self.keys[i]) }
-        AvraTypesAt.Places(places, self.keys[i].parts())
+        AvraTypesAt.Places(places, self.keys[i].parts(self.package))
     }
 
     fn entry(i: int, h: SyntaxHead) -> AvraTypeEntry {
@@ -100,7 +103,11 @@ export impl AvraPackage {
     fn sources_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? {
         let row? = self.row_in(key, h) else { return null }
         if h == SELF_TYPE || !row.beside_traits { return row.at }
-        let filled = row.at.faces.flat_map((p) -> self.fills_at(p, h, key.parts())).distinct()
+        let filled = row
+            .at
+            .faces
+            .flat_map((p) -> self.fills_at(p, h, self.parts_telling(p, key.parts(self))))
+            .distinct()
         row.at with { contracts: filled.flat_map((t) -> self.rows_named(key, t).flat_map(it.traits)).distinct() }
     }
 
@@ -110,41 +117,63 @@ export impl AvraPackage {
     /// What the index layer `key` says of the heads named `name`; nothing where the layer is held whole.
     fn rows_named(key: AvraLayerKey, name: string) -> List<AvraHeadRow> {
         match key {
-            .Taken(file) -> self.index_file_at(file, name)?.taken ?? [],
-            .Carried(file) -> self.index_file_at(file, name)?.carried ?? [],
-            .Beyond(dir) -> self.index_beyond_at(dir, name) ?? [],
+            .Taken(file) -> self.index_file_at(file, name) ?? [],
+            .Carried(file) -> self.rows_of_held(name, self.names_carried_at(file, name), key.parts(self)),
+            .Beyond(dir) -> self.rows_of_held(name, self.names_beyond_at(dir, name), key.parts(self)),
             .Own(_) or .Directory(_) or .Prelude or .Verbs -> [],
         }
     }
 
-    /// What the file `file` imports, and where the types the names it takes are written in stand, by name: read from the names
-    /// its imports take, so an edit inside a declaration moves nothing.
+    /// The rows of the name `name` in a layer of the parts `parts` that holds `held` of it: each place's outlines are one answer
+    /// for every file led there.
+    fn rows_of_held(name: string, held: AvraNameHeld?, parts: List<AvraPart>) -> List<AvraHeadRow> {
+        if held == null {
+            []
+        } else {
+            rows_held(
+                name,
+                held!,
+                (p) -> self.outlines_at_at(p, self.parts_telling(p, parts), name) ?? [],
+            )
+        }
+    }
+
+    /// Where what the file `file` imports stands, by name: read from the names its imports take, so an edit inside a declaration
+    /// moves nothing.
     @question
     @by_key
-    fn index_file(file: AvraSourceFile) -> Map<string, AvraNameRows> {
-        let r = self.reading(parts_at(file.path()))
-        let imports = self.imports_placed(file)
-        file_rows(taken_index(file, imports, r), names_index(self.names_carried(file), r))
+    fn index_file(file: AvraSourceFile) -> Map<string, List<AvraHeadRow>> {
+        taken_index(file, self.imports_placed(file), self.reading(self.parts_at(file.path())))
+            .by_name()
     }
 
     /// Each name what the file `file` imports leads to: a declaration that names another they led to already moves none.
     @question
-    fn names_carried(file: AvraSourceFile) -> List<AvraWant> {
-        let r = self.reading(parts_at(file.path()))
-        let imports = self.imports_placed(file)
-        carried_names(imports, taken_index(file, imports, r), r)
+    @by_key
+    fn names_carried(file: AvraSourceFile) -> Map<string, AvraNameHeld> {
+        carried_names(
+            self.imports_placed(file),
+            (h) -> self.row_in(AvraLayerKey.Taken(file), h)?.at,
+            self.reading(self.parts_at(file.path())),
+        )
     }
 
-    /// Where what the declarations of the directory `dir` reach beyond it stands, by name: one answer for every file of it.
+    /// What the declarations of `w`, wanted where the parts `parts` of this package are read, lead to.
     @question
-    @by_key
-    fn index_beyond(dir: string) -> Map<string, List<AvraHeadRow>> { names_index(self.names_beyond(dir), self.reading_places(parts_at(dir))).by_name() }
+    fn wants_after(w: AvraWant, parts: List<AvraPart>) -> AvraLedTo {
+        led_to(
+            w,
+            wanted_after(w, (p, n) -> self.named_from(p, n, parts)),
+            self.outlines_at_whole(AvraFacesFrom.Declared(w), parts).values().flatten(),
+        )
+    }
 
     /// Each name the declarations of the directory `dir` lead to beyond it.
     @question
+    @by_key
     @by_hand("the names its files lead to start one walk, so no file has a part of the answer")
-    fn names_beyond(dir: string) -> List<AvraWant> {
-        let parts = parts_at(dir)
+    fn names_beyond(dir: string) -> Map<string, AvraNameHeld> {
+        let parts = self.parts_at(dir)
         beyond_names(
             dir,
             self.among(parts, self.standing_in(dir)).flat_map(self.leads_in),

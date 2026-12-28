@@ -365,10 +365,13 @@ void avra_case_schedules_said(void);
 // on the root under a case's schedules and clock, each one's output held
 // to `expected`; the first that prints otherwise is said on stdout.
 int64_t avra_program_verdict(int64_t code, const char* label, const char* expected);
+// What a package does as a run of its host's begins and as it ends (avra_run_hooks.c).
+void avra_run_hook(void (*begins)(void), void (*ends)(void));
+void avra_run_hooks_begin(void);
+void avra_run_hooks_end(void);
 // The settings an EVALUATED leg reads, as the native one does: how many
 // schedules to run, the schedule the i-th run uses, and whether a run's
 // clock is virtual.
-void avra_run_hook(void (*begins)(void), void (*ends)(void));
 int64_t avra_sched_runs_wanted(void);
 int64_t avra_sched_schedule_at(int64_t i);
 int64_t avra_case_clock_virtual(void);

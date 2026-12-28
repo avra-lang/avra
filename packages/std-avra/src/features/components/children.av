@@ -17,10 +17,7 @@ use @std.syntax.{
 }
 use avra.{
     AVRA,
-    AvraIf_,
     AvraStmt,
-    parse_avra_rule_id_braced,
-    parse_avra_rule_id_if_,
     parse_avra_rule_id_init,
     parse_avra_rule_id_list,
     parse_avra_rule_id_made,
@@ -35,7 +32,7 @@ use avra.{
 use layouts.{DYN_HEAD, LIST, avra_element_type, avra_field_type}
 use items.{DEFAULT, avra_shown}
 use holes.{AvraHoleWanted, holes_parsed, inside_quote, placeholder}
-use leaves.{gathered_values}
+use leaves.{gathered_values, leaves_one}
 use fields_given.{AvraChildAt, AvraRecordPlacing, member_stmt, written_as_fn}
 use instance_owed.{AvraLowering as OwedLowering}
 use laws.{AvraFault}
@@ -326,7 +323,7 @@ export fn slots_filled(
     for e in 0..t.count() {
         let owner? = owner_of(t, e) else { continue }
         if inside_quote(t, e) { continue }
-        let bare = [n for n in t.nodes_in(e) if GIVES.contains(t.rule_of(n) ?? NO_KIND) for p in [member_stmt(t, n)?.plain()] if p != null for i in [p!.instance()] if i != null]
+        let bare = [n for n in t.nodes_in(e) for p in [member_stmt(t, n)?.plain()] if p != null for i in [p!.instance()] if i != null]
         if bare.is_empty() { continue }
         let word? = instance_word(t, owner) else { continue }
         let owner_head = heads(word)
@@ -349,9 +346,6 @@ export fn slots_filled(
     for n in outer { first.set(n, fills.get(n)!) }
     slots_filled(m.replaced(first), heads, has_slot)
 }
-
-/// The rules a block's part is read as: an instance's member, a record's init.
-const GIVES: List<SyntaxKind> = [parse_avra_rule_id_member, parse_avra_rule_id_init]
 
 /// The node of the rule `rule` a named slot fill rewrites to, its block's statements a hole.
 @question
@@ -386,7 +380,9 @@ export fn children_wanted(
             let s = single_child(t, n)
             let values = if s == null { gathered_children(t, n) } else { gathered_values(t, s!) }
             let one = field_of(values.first() ?? n)
-            let whole = s != null && values.all((v) -> field_of(v) == one)
+            let whole = s != null &&
+                leaves_one(t, s!) &&
+                values.all((v) -> field_of(v) == one && t.rule_of(v) != parse_avra_rule_id_list)
             for v in if whole { [s!] } else { values } {
                 let field? = if whole { one } else { field_of(v) } else { continue }
                 let rule = if whole { parse_avra_rule_id_stmt } else { parse_avra_rule_id_primary }
@@ -427,51 +423,21 @@ fn owns_children(t: SyntaxTree, e: int) -> bool { t.rule_of(e) == parse_avra_rul
 const CHILD: string = "child"
 
 /// The statement of the member or init `n` of `t` where it is one value standing as a child: an expression alone, an instance
-/// among them, no list, block, binding, assignment or setting.
+/// among them, no binding, assignment or setting.
 fn single_child(t: SyntaxTree, n: int) -> int? {
-    if !GIVES.contains(t.rule_of(n) ?? NO_KIND) { return null }
     let s? = t.nodes_in(n).find((c) -> t.rule_of(c) == parse_avra_rule_id_stmt) else { return null }
     let a? = AvraStmt { tree: t, at: s }.plain()?.assign() else { return null }
-    if a.set() != null { return null }
-    mut at = a.expr()?.at ?? -1
-    while at >= 0 {
-        let rule = t.rule_of(at) ?? NO_KIND
-        if owns_children(t, at) { return s }
-        if GATHERED.contains(rule) { return null }
-        if rule == parse_avra_rule_id_if_ && if_gathers(t, at) { return null }
-        let kids = t.nodes_in(at)
-        at = if kids.length == 1 { kids[0] } else { -1 }
-    }
-    s
+    if a.set() == null { s } else { null }
 }
 
 /// The values the member or init `n` of `t` gathers, each where it stands: what its loop, list, block or branches leave;
 /// none of an instance written alone.
 fn gathered_children(t: SyntaxTree, n: int) -> List<int> {
-    if !GIVES.contains(t.rule_of(n) ?? NO_KIND) { return [] }
     let s? = t.nodes_in(n).find((c) -> t.rule_of(c) == parse_avra_rule_id_stmt) else { return [] }
     let plain? = AvraStmt { tree: t, at: s }.plain() else { return [] }
     if plain.instance() != null || plain.assign()?.set() != null { return [] }
     gathered_values(t, s).filter((v) -> plain.control() != null || !owns_children(t, v))
 }
-
-/// Whether the `if` at `at` gathers its children rather than being one: through any `elif` chain, a branch holds
-/// more than one statement, or no `otherwise` branch ends it.
-fn if_gathers(t: SyntaxTree, at: int) -> bool {
-    let v = AvraIf_ { tree: t, at: at }
-    if (v.then()?.stmt()?.length ?? 0) > 1 { return true }
-    let other = v.otherwise()
-    if other != null { return other!.stmt().length > 1 }
-    let next? = v.elif() else { return true }
-    if_gathers(t, next.at)
-}
-
-/// The rules of what holds several children, or a setting: a list, a block.
-const GATHERED: List<SyntaxKind> = [
-    parse_avra_rule_id_list,
-    parse_avra_rule_id_braced,
-    parse_avra_rule_id_settings,
-]
 
 /// The `wanted` node a child of the field `field` stands in, its statement or its value, as `rule` says, a hole, and a
 /// `run` where it is a list written there: parsed once a field.

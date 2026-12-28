@@ -13,6 +13,8 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 // `-`, into a buffer cut at `cap`, or whole onto stderr.
 void avra_fmt(char* out, size_t cap, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 void avra_say(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// Whoever asked an instrument of a program that carries none is told so (avra_instruments.c).
+void avra_instruments_told(void);
 // A number as an env flag spells it; base 0 reads its own prefix.
 unsigned long long avra_number(const char* s, unsigned base);
 void avra_rc_retain(void* p);

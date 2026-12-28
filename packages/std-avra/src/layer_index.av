@@ -25,6 +25,7 @@ use types.{
     narrowed,
     owned_head,
     reads_types,
+    wanted_after,
 }
 use walks.{walked}
 
@@ -88,17 +89,6 @@ export type AvraHeadRow = {
 /// A layer by where its declarations stand: a row for each head, in the order first declared.
 export type AvraLayerIndex = { rows: Map<SyntaxHead, AvraHeadRow> }
 
-/// What the two layers only a file reads say of the heads of one name: what its imports take, and what they carry it to.
-@Encoded
-export type AvraNameRows = { taken: List<AvraHeadRow> = [], carried: List<AvraHeadRow> = [] }
-
-/// The index `taken` and the index `carried` of one file, by name.
-export fn file_rows(taken: AvraLayerIndex, carried: AvraLayerIndex) -> Map<string, AvraNameRows> {
-    mut by = taken.by_name().map_values((rows) -> AvraNameRows { taken: rows })
-    for n, rows in carried.by_name() { by.set(n, (by.get(n) ?? AvraNameRows {}) with { carried: rows }) }
-    by
-}
-
 impl AvraLayerIndex {
     /// Its rows by the name of their head: what is read of a name rests on no other.
     fn by_name() -> Map<string, List<AvraHeadRow>> { self.rows.values().grouped_by(it.head.name()) }
@@ -158,9 +148,12 @@ export fn outlines_of(surfaces: List<AvraSurface>) -> List<AvraFaceOutline> {
 fn indexed(read: List<AvraOutlinedAt>) -> AvraLayerIndex {
     let traits = traits_among(read)
     mut rows = read.grouped_by(it.outline.head).map_values((all) -> row_of(all, !traits.is_empty()))
-    if !traits.is_empty() { rows.set(SELF_TYPE, AvraHeadRow { head: SELF_TYPE, at: AvraHeadSources { faces: traits } }) }
+    if !traits.is_empty() { rows.set(SELF_TYPE, self_row(traits)) }
     AvraLayerIndex { rows: rows }
 }
+
+/// The row of `Self` in a layer whose traits stand at `traits`.
+fn self_row(traits: List<AvraFacesFrom>) -> AvraHeadRow { AvraHeadRow { head: SELF_TYPE, at: AvraHeadSources { faces: traits } } }
 
 /// Each place of `read` a trait stands at.
 fn traits_among(read: List<AvraOutlinedAt>) -> List<AvraFacesFrom> { read.filter(it.outline.trait).map(it.from).distinct() }
@@ -193,13 +186,15 @@ export fn taken_index(file: AvraSourceFile, imports: List<AvraImportHeads>, r: A
     indexed(read).hiding(imports.flat_map(it.heads))
 }
 
-/// The names the types the names `imports` take, `taken`, are written in lead to, reading as `r` reads: found in their own
-/// package, to the closure.
-export fn carried_names(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r: AvraReading) -> List<
-    AvraWant,
-> {
+/// The names the types the names `imports` take, each standing where `taken` says, are written in lead to, reading as `r`
+/// reads: found in their own package, to the closure.
+export fn carried_names(
+    imports: List<AvraImportHeads>,
+    taken: fn(SyntaxHead) -> AvraHeadSources?,
+    r: AvraReading,
+) -> Map<string, AvraNameHeld> {
     names_reached(
-        [AvraWant { package: b.import.package, name: w } for b in imports for h in b.heads for w in r.words(taken.at(h), h)]
+        [AvraWant { package: b.import.package, name: w } for b in imports for h in b.heads for w in r.words(taken(h), h)]
             .concat(
                 avra_standing().map((h) -> AvraWant { package: h.home().first(), name: h.name() }),
             ),
@@ -210,7 +205,10 @@ export fn carried_names(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r
 /// The names the declarations of the files of the directory `dir` lead to beyond it, reading as `r` reads: each type
 /// their expansions, shapes and members name that the directory does not declare, followed as the file naming it reads it,
 /// to the closure — so a file reads a sibling's type through to what its fields hold, as the sibling's own file does.
-export fn beyond_names(dir: string, leads: List<AvraLead>, r: AvraReading) -> List<AvraWant> {
+export fn beyond_names(dir: string, leads: List<AvraLead>, r: AvraReading) -> Map<
+    string,
+    AvraNameHeld,
+> {
     names_reached([l.want for l in leads if !(r.answered)(dir, l.head)], r)
 }
 
@@ -225,21 +223,68 @@ export fn leads_of(s: AvraSurface) -> List<AvraLead> {
 }
 
 /// The names `wants` by name, those of one name by their package.
-export fn wants_ordered(wants: List<AvraWant>) -> List<AvraWant> {
-    wants.sorted_by(
-        (a, b) -> if a.name == b.name { text_before(a.package ?? "", b.package ?? "") } else { text_before(a.name, b.name) },
-    )
+export fn wants_ordered(wants: List<AvraWant>) -> List<AvraWant> { wants.sorted_by(want_before) }
+
+fn want_before(a: AvraWant, b: AvraWant) -> bool { if a.name == b.name { text_before(a.package ?? "", b.package ?? "") } else { text_before(a.name, b.name) } }
+
+/// What the declarations of the name `want` lead to: each name they are written in, the name of each head they declare
+/// something of — a trait's, each type an impl beside it fills it for — and whether one of them is a trait.
+@Encoded
+export type AvraLedTo = { want: AvraWant, names: List<AvraWant>, declares: List<string>, trait: bool }
+
+/// What a layer holds of one name: where what declares a head of that name is wanted, and whether the layer declares a trait.
+/// Under `Self`, every trait of the layer. What stands there is asked by whoever reads the name, so a layer holds no copy of it.
+@Encoded
+export type AvraNameHeld = { wants: List<AvraWant>, beside_traits: bool }
+
+/// What the declarations of the name `want`, written in the names `names`, lead to, `outlines` what they say of themselves.
+export fn led_to(want: AvraWant, names: List<AvraWant>, outlines: List<AvraFaceOutline>) -> AvraLedTo {
+    AvraLedTo { want: want, names: names, declares: outlines.map(it.head.name()).distinct(), trait: outlines.any(it.trait) }
+}
+
+impl AvraReading {
+    /// What the declarations of `w` lead to.
+    fn led(w: AvraWant) -> AvraLedTo {
+        (self.led_to)(w) ?? led_to(
+            w,
+            wanted_after(w, self.declared),
+            self.outlines(AvraFacesFrom.Declared(w)),
+        )
+    }
 }
 
 /// The names the type declarations the names `start` wanted reach go by: a type's own, then each type its expansion, shape or
 /// members name. One walk, each package's name once, and in their own order, so the way they were reached moves no answer.
-fn names_reached(start: List<AvraWant>, r: AvraReading) -> List<AvraWant> { wants_ordered(walked(start, r.wants).keys()) }
-
-/// Where the declarations of the names `names` stand, reading as `r` reads.
-export fn names_index(names: List<AvraWant>, r: AvraReading) -> AvraLayerIndex {
-    indexed(
-        [AvraOutlinedAt { from: p, outline: o } for w in names for p in [AvraFacesFrom.Declared(w)] for o in r.outlines(p)],
+fn names_reached(start: List<AvraWant>, r: AvraReading) -> Map<string, AvraNameHeld> {
+    let led: Cell<List<AvraLedTo>> = Cell.new([])
+    let _ = walked(
+        start,
+        (w) -> {
+            let to = r.led(w)
+            led.push(to)
+            to.names
+        },
     )
+    let ordered = led.get().sorted_by((a, b) -> want_before(a.want, b.want))
+    let traits = ordered.filter(it.trait).map(it.want)
+    mut by: Map<string, List<AvraWant>> = {}
+    for l in ordered { for n in l.declares { by.set(n, (by.get(n) ?? []).concat([l.want])) } }
+    if !traits.is_empty() { by.set(SELF_TYPE.name(), traits) }
+    by.map_values((ws) -> AvraNameHeld { wants: ws, beside_traits: !traits.is_empty() })
+}
+
+/// The rows of the name `name` in a layer that holds `held` of it, `outlines` what a place declares of the heads of that name.
+export fn rows_held(
+    name: string,
+    held: AvraNameHeld,
+    outlines: fn(AvraFacesFrom) -> List<AvraFaceOutline>,
+) -> List<AvraHeadRow> {
+    let places = held.wants.map((w) -> AvraFacesFrom.Declared(w))
+    if name == SELF_TYPE.name() { return [self_row(places)] }
+    [AvraOutlinedAt { from: p, outline: o } for p in places for o in outlines(p)]
+        .grouped_by(it.outline.head)
+        .values()
+        .map((all) -> row_of(all, held.beside_traits))
 }
 
 /// What the declarations of `h` standing at `at` declare of it, reading as `r` reads: its own faces, typed by the traits

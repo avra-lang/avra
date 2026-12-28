@@ -15,15 +15,39 @@ const PROGRAMS: List<string> = ["avra3", "wisp2"]
 /// How a file names a package of the toolchain's.
 const STD: string = "@std."
 
-/// A source file, read by the front end: its text, and what it declares and imports.
-type Source = { text: string, items: List<AvraItem> }
+/// Where the names the compiler makes are spelled: a symbol's, the part that says its package, the end of a fn's
+/// second entry, and every other.
+@source
+const SPELL_NAMES: List<string> = [
+    "../std-avra/src/items.av",
+    "../std-avra/src/homes.av",
+    "../std-avra/src/made_names.av",
+    "../std-native/src/takes.av",
+]
 
-fn source_of(text: string) -> Source { Source { text: text, items: read_tree(parsed(text)).items } }
+/// A source file, read by the front end: its path, its text, and what it declares and imports.
+type Source = { path: string, text: string, items: List<AvraItem> }
+
+fn source_of(path: string, text: string) -> Source { Source { path: path, text: text, items: read_tree(parsed(text)).items } }
+
+/// Whether `text` writes a name of the compiler's own: a `~` at a text's start or behind a hole, a word after it.
+fn makes_a_name(text: string) -> bool {
+    let parts = text.split("~")
+    (1..parts.length).any(
+        (i) -> (parts[i - 1].ends_with("\"") || parts[i - 1].ends_with("}")) && worded(parts[i]),
+    )
+}
+
+/// Whether `text` begins with a small letter, or a hole.
+fn worded(text: string) -> bool {
+    text.starts_with("\${") ||
+        !text.is_empty() && text.bytes().at(0) >= 97 && text.bytes().at(0) <= 122
+}
 
 /// Each source file of the packages `from` and of every one those import, their tests left out.
 fn held(from: List<string>, seen: List<string> = []) -> List<Source> {
     if from.is_empty() { return [] }
-    let own = [source_of(package_text(p)) for d in from for p in sources_in("../${d}/src")]
+    let own = [source_of(p, package_text(p)) for d in from for p in sources_in("../${d}/src")]
     let known = seen.concat(from)
     let next = [d for s in own for d in s.imported() if !known.contains(d) && exists("../${d}/src")]
         .distinct()
@@ -94,9 +118,25 @@ spec "nothing hand-kept" {
     then "a table of names written out is the one source of what it says" {
         same([n for s in held(PROGRAMS) for n in s.unsourced()].join(", "), "")
     }
+    then "a name the compiler makes is spelled where such names are, and nowhere else" {
+        same(
+            [s.path for s in held(["avra3"]) if !SPELL_NAMES.contains(s.path) && makes_a_name(s.text)]
+                .join(", "),
+            "",
+        )
+    }
+    then "a made name is told from a path and a mark" {
+        same(
+            ["\"~as<\"", "\"\${by}~\${n}\"", "\"\${dir}/~\"", "\"~/x\"", "\"~\"", "// about ~ten"]
+                .map("${makes_a_name(it)}")
+                .join(" "),
+            "true true false false false false",
+        )
+    }
     then "a table written out is found, and one derived or marked is not" {
         same(
             source_of(
+                "a.av",
                 "const A: List<string> = [\"x\"]\nconst B: List<string> = [..A, \"y\"]\nconst D: List<string> = [x for x in A]\n@source\nconst C: Map<string, int> = {\"c\": 1}",
             )
                 .unsourced()
@@ -111,6 +151,7 @@ spec "nothing hand-kept" {
     }
     then "a list of an enum's every variant is found, marked or not, and one of some of them or made by the enum is not" {
         let planted = source_of(
+            "a.av",
             "enum E { X, Y }\nconst A: List<E> = [.X, .Y]\n@source\nconst B: List<E> = [\n    E.Y,\n    E.X,\n]\nconst C: List<E> = [.X]\nconst D: List<E> = E.all()",
         )
         same(planted.rosters(planted.enums()).join(", "), "A, B")

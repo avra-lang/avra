@@ -17,15 +17,14 @@ use features.ctxs.tellable.{AvraTellable}
 use features.ctxs.unset.{AvraPackage as UnsetPackage, unset_from}
 use features.ctxs.voices.{context_untold}
 use file_faces.{AvraPackage as FacesPackage}
-use imports.{ITSELF, in_tests, refusal_at}
+use imports.{ITSELF, refusal_at}
 use items.{AvraItemKind, AvraSourceFile}
 use laid_reads.{AvraPackage as LaidPackage}
 use layouts.{avra_layout}
-use package.{AvraPackage, AvraPart, defining, part_of, parts_under}
+use package.{AvraPackage, AvraPart, defining}
 use package_laws.{file_law}
 use packages_read.{AvraPackage as ReadPackage}
-use tests_reached.{AvraPackage as TestsReachedPackage}
-use types.{module_dir}
+use importing.{AvraPackage as ImportingPackage}
 
 /// A context nothing tells apart, and its type.
 @Encoded
@@ -46,18 +45,32 @@ export impl AvraPackage {
     /// Each context nothing tells apart that a fn of the file `file` may read by name: those of the libraries it reads, and of its
     /// own package's tests those standing in a directory it reaches.
     fn contexts_untold_at(file: AvraSourceFile) -> List<AvraUntold> {
-        let untold = self.contexts_untold(part_of(file.path()))
-        if !in_tests(file.path()) { return untold }
-        let root = self.source_root()
-        let reached = self.test_dirs_reached(module_dir(file.path(), root))
-        untold.concat(
-            [c for f in self.files_in([AvraPart.Tests]) if reached.contains(module_dir(f.path(), root)) for c in self.untold_in(f)],
-        )
+        self
+            .contexts_untold()
+            .concat(
+                self
+                    .parts_at(file.path())
+                    .filter(it != AvraPart.Package)
+                    .flat_map(self.untold_of_tests),
+            )
+            .distinct()
     }
 
-    /// Each context the library of a package a file of the part `part` of this one reads declares, itself among them, that nothing tells apart.
+    /// Each context the library of a package this one's library reads declares, itself among them, that nothing tells apart.
     @question
-    fn contexts_untold(part: AvraPart) -> List<AvraUntold> { self.program_packages(parts_under(part)).flat_map((p) -> p.own_contexts_untold()) }
+    fn contexts_untold() -> List<AvraUntold> { self.program_packages([AvraPart.Package]).flat_map((p) -> p.own_contexts_untold()) }
+
+    /// Each context the part `part` of this package's tests declares that nothing tells apart, and each another package a file of it
+    /// reads does.
+    @question
+    fn untold_of_tests(part: AvraPart) -> List<AvraUntold> {
+        let read = self.read_with(part).filter(it != self.name)
+        self
+            .files_in([part])
+            .flat_map(self.untold_in)
+            .concat(read.flat_map((p) -> AvraPackage { name: p }.contexts_untold()))
+            .distinct()
+    }
 
     /// Each context this package's library, written and made, declares that nothing tells apart: asked of the files that declare one.
     @question

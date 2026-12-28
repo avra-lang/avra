@@ -131,3 +131,80 @@ spec "package — its library listed apart from its tests" {
         same(checked_after("src/tests/a_spec.av", null), "built +0 []  []")
     }
 }
+
+/// What does not read as Avra where a file declares: what it declares cannot be known.
+const TORN: string = "export fn half( -> int { 3 }\n"
+
+/// What a build of the test at `path` refuses, none where it stands, with each of `files`, a path then its text, beside the program.
+fn test_refused(path: string, files: Map<string, string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.place("p", laid_beside(files))
+    let said = P.program_refused(path, null)
+    if said.is_empty() { "stands" } else { said.join(" / ") }
+}
+
+/// The program laid, a test of it that names no spec, and `files` beside them.
+fn laid_beside(files: Map<string, string>) -> string {
+    let root = program_laid()
+    write_file("${root}/src/tests/a.av", "use a.{f}\n\nlet _ = f()\n")
+    for path, text in files { write_file("${root}/${path}", text) }
+    root
+}
+
+/// Each question a build of `src/tests/a.av` works out that is asked of a test it does not reach, in another directory.
+fn asked_afar() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.place(
+        "p",
+        laid_beside({"src/inner/tests/far.av": "fn far() -> int { 3 }\n\nlet _ = far()\n"}),
+    )
+    let stands = P.program_refused("src/tests/a.av", null).is_empty()
+    let asked = [q.question.query for q in ctx.engine.done.get() if q.question.arguments.text_lossy().contains("tests/far")]
+    "${if stands { "stands" } else { "refused" }} [${asked.distinct().join(" ")}]"
+}
+
+/// A test that breaks a law over its directory: one name declared twice.
+const TWICE: string = "fn g() -> int { 1 }\nfn g() -> int { 2 }\n\nlet _ = g()\n"
+
+/// Whether a test of the text `text` is refused where it is built alone, and where its package is checked.
+fn own_and_checked(text: string) -> string {
+    let files = {"src/tests/b.av": text}
+    let own = test_refused("src/tests/b.av", files) == "stands"
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.place("p", laid_beside(files))
+    [own, P.refused().is_empty()].map((s) -> if s { "stands" } else { "refused" }).join(" ")
+}
+
+spec "package — a test built alone" {
+    then "nothing is asked of a test it does not reach" { same(asked_afar(), "stands []") }
+    then "one that does not read stops no other, in its directory or another" {
+        let torn = {"src/tests/b.av": TORN, "src/inner/tests/c.av": TORN}
+        same(test_refused("src/tests/a.av", torn), "stands")
+    }
+    then "one that does not read is refused by its own build, and by a check" { same(own_and_checked(TORN), "refused refused") }
+    then "one that reads a name only a file beside it that does not read may declare hears of that file" {
+        let said = test_refused(
+            "src/tests/c.av",
+            {"src/tests/b.av": TORN, "src/tests/c.av": "let _ = half()\n"},
+        )
+        same(if said.contains("tests/b.av") { "of it" } else { said }, "of it")
+    }
+    then "a law one breaks is told by its own build and a check, and by none beside it" {
+        same(
+            "${test_refused("src/tests/a.av", {"src/tests/b.av": TWICE})} ${own_and_checked(TWICE)}",
+            "stands refused refused",
+        )
+    }
+    then "a member it gives a type of the library is found by it, and by none that does not reach it" {
+        let files = {
+            "src/box.av": "export type Box = { n: int }\n",
+            "src/tests/support/boxes.av": "use box.{Box}\n\nexport impl Box {\n    fn twice() -> int { self.n * 2 }\n}\n",
+            "src/tests/d.av": "use box.{Box}\nuse tests.support.boxes.{Box as Boxes}\n\nlet _ = Box { n: 2 }.twice()\n",
+            "src/tests/deep/e.av": "use box.{Box}\n\nlet _ = Box { n: 2 }.twice()\n",
+        }
+        same(
+            "${test_refused("src/tests/d.av", files)} ${test_refused("src/tests/deep/e.av", files) != "stands"}",
+            "stands true",
+        )
+    }
+}

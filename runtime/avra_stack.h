@@ -21,6 +21,14 @@ static inline void* shadow_get(void) {
 }
 
 static inline void shadow_set(void* p) { __asm__ volatile("local.get %0\n\tglobal.set __stack_pointer" ::"r"(p)); }
+
+// NO PAGE GUARDS A STACK IN A MODULE'S MEMORY, so each fn of the program's holds the frame it takes there to this floor
+// before it writes a word (@std/native's floors.av). It is the running stack's: whoever hands the thread over sets it.
+extern char* avra_stack_floor;
+
+// The floor of the stack whose lowest address is `low`, the program's own where that is NULL: what is under it is left to
+// the runtime's own frames.
+char* avra_stack_floor_of(const void* low);
 #endif
 
 #endif

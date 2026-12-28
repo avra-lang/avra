@@ -12,13 +12,8 @@ use @std.syntax.{
     SyntaxTree,
     is_trivia,
 }
-use avra.{
-    AVRA,
-    parse_avra_rule_id_const_,
-    parse_avra_rule_id_produce_,
-    parse_avra_rule_id_spawn_,
-    parse_avra_rule_id_within_,
-}
+use avra.{AVRA, parse_avra_rule_id_const_}
+use feature.{ARMING_ROLE}
 use imports.{is_spec}
 use items.{AvraDeclared, AvraSourceFile, AvraSpan, avra_span, statements}
 use package.{
@@ -33,6 +28,7 @@ use package.{
     piece_text,
     stands_alone_piece,
 }
+use readings.{AVRA_LOWERING}
 
 /// What a file of specs ends by: the fn the package of tests passes on that runs every part the file kept.
 const SPECS_END: string = "specs_ended()"
@@ -46,11 +42,10 @@ export type AvraCuts = { items: List<SyntaxItem>, arms: bool, consts: bool }
 const BY_METHODS: int = 4096
 
 /// The rules that begin a task or a deadline.
-const ARMING: List<SyntaxKind> = [
-    parse_avra_rule_id_spawn_,
-    parse_avra_rule_id_produce_,
-    parse_avra_rule_id_within_,
-]
+once fn arming_rules() -> List<SyntaxKind> {
+    let plays = AVRA_LOWERING.plays
+    plays.places.kinds.filter((k) -> plays.at(k).contains(ARMING_ROLE))
+}
 
 /// How many nodes of `t`, the tree of `text`, stand by one of `rules`: a name, a text or a comment of the word a rule opens
 /// with is no such node, and a text without that word holds none.
@@ -75,7 +70,7 @@ export impl AvraPackage {
         let pieces = AVRA.read_items(text, words, (t) -> self.item_tree(t, words))
         AvraCuts {
             items: pieces.map(it.item),
-            arms: pieces.any((p) -> standing_by(ARMING, piece_text(text, p), p.tree) > 0),
+            arms: pieces.any((p) -> standing_by(arming_rules(), piece_text(text, p), p.tree) > 0),
             consts: pieces.any((p) -> holds_const(piece_text(text, p), p.tree)),
         }
     }
@@ -144,13 +139,24 @@ export impl AvraPackage {
 
     /// The texts of the definition `d` names: kept apart from where they begin, so an edit above it moves nothing that
     /// reads its code.
-    fn definition_texts(d: AvraDefiner) -> List<string> { self.texts_apart_at(d.file, d.item)! }
+    fn definition_texts(d: AvraDefiner) -> List<string> {
+        let texts? = self.texts_apart_at(d.file, d.item) else {
+            definition_gone(d)
+            return []
+        }
+        texts
+    }
 
     /// The texts of each definition of the file `file`, read by one definition.
     @question
     @by_key
     fn texts_apart(file: AvraSourceFile) -> Map<AvraItemName, List<string>> { self.item_definitions(file).map_values(it.texts) }
 }
+
+/// The code of `d` was asked for, which its file holds no more: whoever asks of a definition is told of it by that file.
+fn definition_gone(d: AvraDefiner) { avra_trap("`${d.item.shown()}` is no definition of ${d.file.path()} any more") }
+
+extern fn avra_trap(message: string)
 
 /// What the methods of each of the items `items` of a file are known by there, `written[i]` the names the `i`th writes, in
 /// order: each by what its block is of, its own name and which it is of those so named over every block of the same, so

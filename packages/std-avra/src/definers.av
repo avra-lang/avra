@@ -6,8 +6,12 @@ use @std.engine.marks.{by_hand, by_key, question}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedParts}
 use @std.syntax.{SyntaxHead}
-use items.{AvraItemKind, AvraSourceFile, AvraSymbol}
-use package.{AvraDefiner, AvraItemName, AvraPackage, AvraPart, declared_symbols, part_of}
+use features.collected.dispatch.{dispatched_names}
+use features.collects.lowers.{AvraGathered}
+use items.{AvraFace, AvraItemKind, AvraSourceFile, AvraSurface, AvraSymbol}
+use layouts.{avra_defaulted, avra_seats}
+use package.{AvraDefiner, AvraItemName, AvraPackage, AvraPart, part_of}
+use verbs.{AvraVerbFile}
 
 /// A symbol the item `item` of a file declares.
 @Encoded
@@ -69,5 +73,54 @@ export impl AvraPackage {
             item: if i.face.declared.kind == AvraItemKind.Impl { i.methods[k] } else { i.item },
             symbol: s,
         } for i in self.faced_items(file) for k, s in declared_symbols(self.moved_face(file, i.face), placed, verbs, self.name)]
+    }
+}
+
+/// The symbols a collect gathers of the face `f`, gathered as `g`: a type's own head, once, its value being the type
+/// itself, and a declaration it does not read named so too; any other's as `declared_symbols` reads it.
+export fn gathered_symbols(
+    g: AvraGathered,
+    f: AvraFace,
+    placed: AvraSurface,
+    verbs: AvraVerbFile?,
+    package: string,
+) -> List<AvraSymbol> {
+    if !g.by_head() { return declared_symbols(f, placed, verbs, package) }
+    let name? = f.declared.name else { return [] }
+    [AvraSymbol { head: placed.head(name), package: package }]
+}
+
+/// The symbols the face `f` of a file of `package` declares, read as `placed`: a fn's or a const's head, a
+/// verb's after its type's with the instance it is for; each method after its type's; a type's defaults under its own; each fn of a trait that is static,
+/// has a body or writes a default after the trait's. An impl's head reads each type `placed` names as one.
+export fn declared_symbols(
+    face: AvraFace,
+    placed: AvraSurface,
+    verbs: AvraVerbFile?,
+    package: string,
+) -> List<AvraSymbol> {
+    let f = face.seeing(placed.renamed.has)
+    let name? = f.declared.name else { return [] }
+    let declared = (head: SyntaxHead) -> AvraSymbol { head: head, package: package }
+    match f.declared.kind {
+        .Fn or .Const or .Context or .Instance or .Collect or .State -> [
+            if verbs != null { declared(verbs!.owner) with { member: name, on: verbs!.member(f)?.instance() ?? [] } } else { declared(placed.head(name)) },
+        ],
+        .Impl -> f.members.map(
+            (m) -> declared(placed.head(name)) with { member: m.name, on: m.instance().map(it.respelled(placed.renamed)), filled: (f.fills?.args ?? []).map((a) -> a.respelled(placed.renamed)) },
+        ),
+        .Trait -> f
+            .members
+            .filter(
+                (m) -> m.on_type ||
+                    m.bodied ||
+                    avra_seats(m.scheme.ty).any((s) -> avra_defaulted(s) != null),
+            )
+            .map((m) -> declared(placed.head(name)) with { member: m.name }),
+        .Type or .Component -> if f.members.any(it.defaulted) { [declared(placed.head(name))] } else { [] }.concat(
+            [declared(placed.head(name)) with { member: m.name } for m in f.members if m.bodied],
+        ),
+        .Enum -> dispatched_names(placed, name).map((m) -> declared(placed.head(name)) with { member: m }),
+        .Grammar or .Use or .Statement -> [],
     }
 }
