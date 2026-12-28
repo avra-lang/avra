@@ -1,0 +1,101 @@
+// Which place of a landing's line takes the laws of its tree, and when.
+use @std.test.{HostKind, same}
+use remote.dealing.{LineFile, LinePackage, LineSeat, RemoteLine}
+use remote.github.{RemoteName}
+use remote.hand.{HandTest}
+use remote.lane.{RemoteLane}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{RemoteRound}
+use remote.runner.{Runner}
+use remote.wire.{RemoteLaneId}
+
+/// A package whose files are laws or not as `laws` says, each expected to take `ms`, and its first on a runner `first_s` seconds more.
+fn package(name: string, laws: List<bool>, ms: int, first_s: int = 0) -> LinePackage {
+    LinePackage {
+        name: name,
+        files: laws.length,
+        first_ms: first_s * 1000,
+        left: Cell.new(
+            [LineFile { at: i, ms: ms, law: law, test: HandTest { dir: ".", line: "true" } } for i, law in laws],
+        ),
+        hears: (_at, _t) -> .Ok(true),
+        lost: (_at, _r) -> {},
+        unmet: (_at, _why) -> {},
+        elsewhere: (_at, _h) -> {},
+    }
+}
+
+fn runner(name: string) -> Runner { Runner { name: RemoteName(name), home: "." } }
+
+/// A line of `packages` held by p1 and p2.
+fn line_of(packages: List<LinePackage>) -> RemoteLine {
+    let line = RemoteLine {}
+    for p in packages { line.enters(p) }
+    line.seated(runner("p1"))
+    line.seated(runner("p2"))
+    line
+}
+
+/// The files `line` gives the runners `on`, one after another.
+fn takes(line: RemoteLine, on: List<string>) -> string {
+    on
+        .map(
+            (r) -> {
+                let t? = line.taken(LineSeat { runner: runner(r), host: HostKind.Elf, log: "" }, 3) else { return "none" }
+                "${t.package.name}${t.file.at}"
+            },
+        )
+        .join(" ")
+}
+
+spec "the laws of a tree" {
+    then "are taken before what every other package has, however long that lasts" {
+        let line = line_of(
+            [package("long", [false, false], 90000), package("laws", [true, false], 1000)],
+        )
+        same(takes(line, ["p1", "p2"]), "laws0 long0")
+    }
+    then "stay with the runners that open their package where it is dear to begin" {
+        let line = line_of(
+            [package("dear", [true, false], 1000, 300), package("laws", [true], 1000)],
+        )
+        same(takes(line, ["p1", "p2"]), "laws0 dear0")
+    }
+}
+
+spec "a place beside other lanes" {
+    then "takes laws alone, and is owed nothing once none is left" {
+        let line = line_of(
+            [package("long", [false], 90000), package("laws", [true, true, false], 1000)],
+        )
+        let beside = line.laws_beside()
+        let before = beside.left_ms(1)
+        beside.seated(runner("s1"))
+        let took = takes(beside, ["s1"])
+        let _ = beside.packages.get()[1].stood("s1")
+        same(
+            "${before}: ${took} ${takes(beside, ["s1", "s1"])}, ${beside.left_ms(1)} left, ${beside.unmet().length} unmet; ${takes(line, ["p1"])}",
+            "2000: laws0 laws1 none, 0 left, 0 unmet; long0",
+        )
+    }
+    then "takes none of a package that is dear to begin" {
+        let beside = line_of([package("dear", [true], 1000, 300)]).laws_beside()
+        same("${beside.left_ms(1)}", "0")
+    }
+    then "is counted as no runner of the line" {
+        let line = line_of([package("laws", [true], 1000)])
+        line.laws_beside().seated(runner("s1"))
+        same(line.seats.get().keys().join(" "), "p1 p2")
+    }
+    then "builds no compiler there" {
+        let round = RemoteRound {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Maker,
+            store: RemoteStore.Shared,
+            package: "p",
+            files: [],
+        }
+        let beside = round with { room: RemoteRoom.Share }
+        same("${round.may_build(runner("s1"))} ${beside.may_build(runner("s1"))}", "true false")
+    }
+}

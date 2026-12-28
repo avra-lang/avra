@@ -1,6 +1,7 @@
 //! A LANDING'S SUITES: each package's tests judged by the tree's own compiler, in one line of files over the landing's runners.
 use remote.dealing.{RemoteLine}
 use remote.github.{RemoteName}
+use remote.laws.{LAWS_FROM, LAW_PLACES}
 use remote.package_tests.{RemotePackage}
 use remote.room.{RemoteStore}
 use remote.round.{RemoteRound, capped_runners}
@@ -70,11 +71,22 @@ export fn line_judged(
     match RemoteRound.of(RemotePackage("avra3"), RemoteStore.Shared) {
         .Err(why) -> line.ended.set(why),
         .Ok(first) -> {
-            let shared = first with { files: [], line: line, taken: taken, most: runners, retries: retries, own: own, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
+            let shared = first with { files: [], line: line, taken: taken, most: runners + LAW_PLACES, retries: retries, own: own, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
             let round = shared with { store: line_store(shared) }
             let handing = spawn answers_handed(round)
+            let over: Cell<bool> = Cell.new(false)
+            let laws = [spawn round.laws_judged(LAWS_FROM + k, over) for k in 0..LAW_PLACES]
             // how it ended stands in the line
-            let _ = (round with { plan: round.planned(runners) }).manned(runners) catch why -> why
+            let ended = (round with { plan: round.planned(runners) }).manned(runners)
+            over.set(true)
+            for l in laws {
+                if ended is .Err { l.cancel() }
+                let told = l.await catch _c -> .Ok("")
+                match told {
+                    .Ok(_) -> {},
+                    .Err(why) -> println("    the place for the laws ended: ${why}"),
+                }
+            }
             handing.cancel()
             let _ = handing.await catch _c -> 0
         },

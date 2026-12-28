@@ -11,7 +11,7 @@
 //! answers, question by question: a wrong answer kept is found there though the program made of it came out alike. The two halves
 //! run on two machines at once too: `kept`, which hands out the compiler that makes itself and the graph of its build, and
 //! `empty`, which begins from nothing at once. With `--until-other`, `kept` ends at the first compiler that is another than the one given,
-//! and what goes on by that is asked by whoever began it.
+//! and what goes on by that is asked with `--made-here`: the third is held to the second there too, whichever of the three a run began by.
 use @std.cli.{CliResult, Runnable, arg, command, flag, option}
 use @std.io.{exists}
 use @std.path.{joined_path}
@@ -102,14 +102,18 @@ export const AGREEMENTS: List<ProveRow> = table<ProveRow> {
 
 export command prove {
     description: "Is the compiler right: does every way of building a program come to the same one?"
-    flags: [until_other]
+    flags: [until_other, made_here]
     options: [compiler, leaves, hands, graph_of]
     args: [checks]
     run: ProveCmd {}
 }
 
 export flag until_other {
-    description: "with the check `kept`: ended once the compiler it made is another than the one given, which another machine goes on by"
+    description: "with the check `kept`: ended once the compiler it made is another than the one given, which another run goes on by"
+}
+
+export flag made_here {
+    description: "the compiler given is the first this tree's own made of it, so what it makes must make itself: nothing is judged once more"
 }
 
 export option leaves {
@@ -170,6 +174,7 @@ impl Runnable for ProveCmd {
                 args.option("leaves"),
                 args.option("hands"),
                 args.has_flag("until_other"),
+                args.has_flag("made_here"),
             ),
         )
     }
@@ -201,10 +206,19 @@ fn proven_here(
     leaves: WispPath,
     hands: WispPath,
     until_other: bool,
+    made_here: bool,
 ) -> Result<string, string> {
     if !leaves.is_empty() && exists(leaves) { fail "${leaves} stands already: a store that began empty is left there" }
     if !hands.is_empty() && exists(hands) { fail "${hands} stands already: what is handed out is left there" }
-    proven(rows, given, tree_root()?, named_or_none(leaves), named_or_none(hands), until_other)
+    proven(
+        rows,
+        given,
+        tree_root()?,
+        named_or_none(leaves),
+        named_or_none(hands),
+        until_other,
+        made_here,
+    )
 }
 
 /// The compiler `given` and the graph the machine's store keeps of the package at `package`, from the tree's root, left in `hands`,
@@ -228,12 +242,19 @@ export fn proven(
     leaves: WispPath? = null,
     hands: WispPath? = null,
     until_other: bool = false,
+    made_here: bool = false,
 ) -> Result<string, string> {
     let makes = rows.any(it.by_name())
     if makes && given.contains("${PROVED}/") { fail "${given} stands where the compilers made are left: copy it elsewhere first" }
     let who = judged_of(given, tree)?
     if makes { gone(joined_path(tree, PROVED))? }
-    let bench = ProveBench { given: given, tree: tree, leaves: leaves, until_other: until_other }
+    let bench = ProveBench {
+        given: given,
+        tree: tree,
+        leaves: leaves,
+        until_other: until_other,
+        made_here: made_here,
+    }
     let said = bench.proven(rows, who)?
     if makes {
         bench.peaks_left()
@@ -290,12 +311,12 @@ impl ProveRow {
     }
 
     /// How many builds it compared, every one the same program both ways; else each that is not. Where the first compiler
-    /// made is not the second, it is judged once more, of the second and the third.
+    /// made is not the second, it is judged once more, of the second and the third; where the one given is that first, those are what is judged.
     fn judged(bench: ProveBench) -> Result<int, string> {
         let one = bench.runs(self, self.one, self.edits)?
         if bench.until_other && bench.made_other() {
             println(
-                "    ${made_path(1)} is another compiler than the one given: another machine builds by it",
+                "    ${made_path(1)} is another compiler than the one given: another run builds by it",
             )
             return .Ok(one.length)
         }
@@ -304,7 +325,7 @@ impl ProveRow {
         if pairs.is_empty() { fail "nothing was built" }
         let apart = [self.told_apart(p) for p in pairs if p.one != p.other]
         if apart.is_empty() { return .Ok(pairs.length) }
-        if self.one.by == .Given && self.other.by == .Made(1) {
+        if !bench.made_here && self.one.by == .Given && self.other.by == .Made(1) {
             let after = self with { one: self.other, other: self.other with { by: ProveBuilder.Made(2) } }
             return after.judged(bench)
         }
@@ -374,7 +395,7 @@ impl ProveWay {
 }
 
 /// The builds of a run of the command, each made once however many rows read it.
-type ProveBench = { given: WispPath, tree: WispPath, leaves: WispPath? = null, until_other: bool = false, ran: Cell<List<ProveRan>> = Cell.new([]) }
+type ProveBench = { given: WispPath, tree: WispPath, leaves: WispPath? = null, until_other: bool = false, made_here: bool = false, ran: Cell<List<ProveRan>> = Cell.new([]) }
 
 /// The builds of `programs` made one way by the `nth` compiler made, 0 the given one.
 type ProveRan = { programs: WispWorkload, nth: int, way: ProveWay, edits: List<WispEdit>, runs: List<WispRun> }

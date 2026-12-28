@@ -32,13 +32,22 @@ fn stand_in(fault: string) -> string {
 fn came_to(words: List<string>, fault: string) -> string { in_scratch((tree) -> came_to_in(tree, words, fault)) }
 
 /// The same in the tree at `tree`.
-fn came_to_in(tree: string, words: List<string>, fault: string, until_other: bool = false) -> string {
+fn came_to_in(
+    tree: string,
+    words: List<string>,
+    fault: string,
+    until_other: bool = false,
+    made_here: bool = false,
+) -> string {
     let at = joined_path(tree, joined_path(STANDS, "${words[0]}-${fault.length}"))
     must(make_dirs(joined_path(tree, STANDS)))
     write_file(at, stand_in(fault))
     must(printed(run_of("chmod", ["+x", at]) catch { return "no chmod" }))
     let rows = [r for r in asked_for(words, 0) catch { return "no row" } if r.programs != .Written]
-    match proven(rows, at, tree, until_other: until_other) { .Ok(_) -> "", .Err(why) -> why }
+    match proven(rows, at, tree, until_other: until_other, made_here: made_here) {
+        .Ok(_) -> "",
+        .Err(why) -> why,
+    }
 }
 
 /// What `f` answers of a tree of the case's own, made empty and let go after: the cases run at once, so none builds where
@@ -61,11 +70,12 @@ fn compiler_came_in(
     own: string,
     check: string = "compiler",
     until_other: bool = false,
+    made_here: bool = false,
 ) -> string {
     must(make_dirs(joined_path(tree, "packages/avra3/src")))
     write_file(joined_path(tree, "packages/avra3/avra.toml"), "")
     write_file(joined_path(tree, "packages/avra3/src/main.av"), stand_in(own))
-    came_to_in(tree, [check], fault, until_other)
+    came_to_in(tree, [check], fault, until_other, made_here)
 }
 
 /// How many lines the file at `path` holds.
@@ -113,6 +123,8 @@ const TAKEN_FROM_TOOL: string = "was=\$store/\$(cksum <\$made.next | tr ' ' -); 
 const OLDER: string = "echo \"# an older one\" >>\$made.next"
 /// What it makes turns on what it is itself, so no two in a row are the same.
 const NEVER_SETTLED: string = "echo \"# by \$(cksum <\$0)\" >>\$made.next"
+/// What the first makes is another, and what that makes another again, which makes itself.
+const SETTLED_LATE: string = "echo '# one' >>\$made.next; grep -q '^# one\$' \$0 && echo '# two' >>\$made.next"
 /// It makes another program where nothing is kept.
 const FRESH_TOLD: string = "[ -z \"\$(ls \$store)\" ] && echo \"# nothing kept\" >>\$made.next"
 
@@ -191,6 +203,21 @@ spec "the agreements, each shown its fault" {
             },
         )
         same("${made(OLDER)}, ${made(NO_FAULT)}", "true false, true true")
+    }
+    then "a tree comes to one verdict whether its proof begins by the compiler given or by the first that one made, over what is kept and over nothing" {
+        let came = (own: string, check: string, made_here: bool) -> {
+            let given = if made_here { own } else { NO_FAULT }
+            let said = in_scratch(
+                (tree) -> compiler_came_in(tree, given, own, check, made_here: made_here),
+            )
+            if said.is_empty() { "holds" } else if said.contains("are not the same program") { "refused" } else { said }
+        }
+        let each = (own: string) -> [came(own, check, here) for check in ["kept", "empty"] for here in [false, true]]
+            .join(" ")
+        same(
+            "${each(OLDER)}; ${each(SETTLED_LATE)}",
+            "holds holds holds holds; refused refused refused refused",
+        )
     }
     then "each compiler made is left, with what its build said beside it" {
         in_scratch(

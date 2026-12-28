@@ -43,7 +43,7 @@ export const BEGUN = 3
 /// A file nobody has: its place among its package's own, what it is expected to take in milliseconds, how a runner runs it,
 /// the one host it runs on, where it has one, and the tools it needs there.
 /// and how many MB its build held last, 0 where none was told.
-export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null, needs: List<string> = [], mb: int = 0 }
+export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null, law: bool = false, needs: List<string> = [], mb: int = 0 }
 
 /// A file taken and not told of: the runner that has it, when it was given it, from when on it is late, and what stands at it there,
 /// where that runner was asked.
@@ -160,6 +160,9 @@ export type RemoteLine = {
     // whether the answers of those are handed on, and the runners held for it, by name
     hands: bool = false,
     seats: Cell<Map<string, Runner>> = Cell.new({}),
+    // whether it gives the laws alone, and the runners held for those beside other lanes
+    laws: bool = false,
+    laws_on: Cell<Map<string, Runner>> = Cell.new({}),
     openers: LineOpeners = LineOpeners {},
     needs: LineNeeds = LineNeeds {},
     // what its runners begin from, worked out ahead
@@ -450,7 +453,10 @@ impl RemoteLine {
     /// The packages with files nobody has, that `runner` has the tools of where one is named.
     fn waiting(runner: string? = null) -> List<LinePackage> {
         if self.refused() { return [] }
-        self.packages.get().filter((p) -> p.left.get().any((f) -> self.fits(f, runner)))
+        self
+            .packages
+            .get()
+            .filter((p) -> p.left.get().any((f) -> self.gives(p, f) && self.fits(f, runner)))
     }
 
     /// The package a free place on `runner` takes a file of, `width` places there; on one more runner, where that is none. One that stood
@@ -496,15 +502,17 @@ impl RemoteLine {
         let on? = runner else { return of(waiting) }
         if self.hurried.get().contains(on) { return of(waiting) }
         let free = waiting.filter((p) -> !self.finds_soon(p, on) && !self.waits_ahead(p, on))
-        let tried = self
-            .openers
-            .tried(
-                free.filter((p) -> self.handed_there(p, on, now) == null),
-                self.alike,
-                self.packages.get(),
-                on,
-                self.seats.get().length + self.asked.get().length,
-                !self.files_at(on).is_empty(),
+        let ready = free.filter((p) -> self.handed_there(p, on, now) == null)
+        let tried = [self.lawful(ready, on, now)]
+            .concat(
+                self.openers.tried(
+                    ready,
+                    self.alike,
+                    self.packages.get(),
+                    on,
+                    self.seats.get().length + self.asked.get().length,
+                    !self.files_at(on).is_empty(),
+                ),
             )
             .concat([free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms())])
         for some in tried {
@@ -615,7 +623,7 @@ impl RemoteLine {
             let wanted = self.handed().filter(!it.is_cheap() && !it.left.get().is_empty())
             for p in wanted {
                 let on? = p.to_put() else { continue }
-                let runner? = self.seats.get().get(on) else { continue }
+                let runner? = self.seats.get().get(on) ?? self.laws_on.get().get(on) else { continue }
                 p.put_from(runner, handing)
             }
             for p in wanted {
@@ -635,7 +643,8 @@ impl RemoteLine {
     /// What is left to do on one more runner, in milliseconds: nothing where one would end the line no sooner.
     fn left_ms(width: int) -> int {
         if !self.has_next(null, width) { return 0 }
-        [(self.waiting().map((p) -> p.left.get().map(it.ms).sum() ?? 0)).sum() ?? 0, 1].max()!
+        [[f.ms for p in self.waiting() for f in p.left.get() if self.gives(p, f)].sum() ?? 0, 1]
+            .max()!
     }
 
     /// Whether one more runner is to be asked for, `width` places on each: there are files nobody has, and
@@ -657,10 +666,7 @@ impl RemoteLine {
         let on = seat.runner.name.of
         while true {
             let package? = self.next(on, width) else { return self.begun_again(on, width) }
-            let file? = package
-                .left
-                .get()
-                .find((f) -> self.fits(f, on) && self.has_memory(package, f, on)) else { return null }
+            let file? = self.next_file(package, on) else { return null }
             package.left.set(package.left.get().filter(it.at != file.at))
             if file.host != null && file.host != seat.host {
                 package.elsewhere(file.at, seat.host)
