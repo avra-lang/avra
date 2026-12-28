@@ -1,0 +1,33 @@
+//! WHAT A BUILD THAT IS LATE STANDS AT, as Linux tells it of each process: how much of the processor it and what it began took,
+//! and what those that wait sleep in. A machine that has no `/proc` tells nothing.
+use @std.io.{list_dir, text_at}
+use @std.text.{parse_int}
+
+/// One process: its state's letter, and the hundredths of a second of processor it and its ended children took.
+export type Standing = { state: string, ticks: int }
+
+/// What `/proc/<pid>/stat` says; none where that is no process's. The name before its closing bracket may hold anything.
+export fn standing_in(stat: string) -> Standing? {
+    let words = (stat.split(") ").last() ?? "").split(" ")
+    if words.length < 15 { return null }
+    Standing { state: words[0], ticks: words.drop(11).take(4).map(parse_int(it) ?? 0).sum() }
+}
+
+/// The process `pid` and every one it began that stands.
+fn begun_by(pid: int) -> List<int> {
+    let threads = list_dir("/proc/${pid}/task") catch []
+    let own = [n! for t in threads for w in (text_at("/proc/${pid}/task/${t}/children") ?? "").split(" ") for n in [parse_int(w.trim())] if n != null]
+    [pid].concat(own.flat_map((p) -> begun_by(p)))
+}
+
+/// What the process `pid` and those under it stand at, in words that follow a clause; nothing where the machine does not say.
+export fn stands_at(pid: int) -> string {
+    let all = begun_by(pid)
+    let told = [s! for p in all for s in [standing_in(text_at("/proc/${p}/stat") ?? "")] if s != null]
+    if told.is_empty() { return "" }
+    let asleep = [at for p in all for at in [(text_at("/proc/${p}/wchan") ?? "").trim()] if at != "" && at != "0"]
+    let waits = asleep.distinct().map((at) -> "${asleep.filter(it == at).length} in ${at}")
+    let running = told.filter(it.state == "R").length
+    let on = if waits.is_empty() { "" } else { ", waiting on ${waits.join(", ")}" }
+    ", ${told.map(it.ticks).sum() / 100} s of processor, ${told.length} standing, ${running} running${on}"
+}
