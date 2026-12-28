@@ -11,9 +11,11 @@ use remote.placing.{
     RemoteDial,
     WHOLE_DISK_MB,
     free_dials,
+    held_from,
     left_to_whole,
     needed_disk_mb,
     not_placeable,
+    not_sooner,
     runner_free,
     spares_table,
     spent_disk,
@@ -160,25 +162,23 @@ fn dialed_within(name: RemoteName, room: RemoteRoom, lane: RemoteLaneId, limit_m
         .Err(_) -> { return RemoteDial { name: name, free: false, at_ms: 0 } },
     }
     let status = runner.status_within(ms(limit_ms))
-    if spent_disk(status, room) && runner.clearing(status?.disk_mb ?? 0) { return RemoteDial { name: name, free: false, at_ms: now_ms() } }
+    let not_free = RemoteDial {
+        name: name,
+        free: false,
+        at_ms: now_ms(),
+        swift: status?.is_swift() ?? false,
+        held: if status == null { "" } else { held_from(status!, room, lane) },
+    }
+    if spent_disk(status, room) && runner.clearing(status?.disk_mb ?? 0) { return not_free }
     if spent_disk(status, room) && end_taken(ended_last(), now_ms()) {
         let why = "${name.of} had ${status?.disk_mb ?? 0} MB of disk left, ${needed_disk_mb(room, status?.floor_mb)} wanted, and no lane on it for ${(status?.idle_s ?? 0) / 60} minutes, so it was ended for another"
         if runner.stop() == null {
             runner.said(why)
             let _ = kept_or_told(ended_note(runner.home, name), why)
         }
-        return RemoteDial { name: name, free: false, at_ms: now_ms() }
+        return not_free
     }
-    RemoteDial {
-        name: name,
-        free: runner_free(status, room, null, lane),
-        at_ms: now_ms(),
-        roomy: status != null && not_placeable(status, room).is_empty(),
-        wide: runner_free(status, RemoteRoom.Whole, null, lane),
-        mine: status?.promised == lane.of,
-        pace: status?.pace() ?? 1,
-        spare: !room.is_whole() || spares_table(status),
-    }
+    not_free with { free: runner_free(status, room, null, lane), roomy: status != null && not_placeable(status, room).is_empty(), wide: runner_free(status, RemoteRoom.Whole, null, lane), mine: status?.promised == lane.of, pace: status?.pace() ?? 1, spare: !room.is_whole() || spares_table(status) }
 }
 
 impl Runner {
@@ -346,8 +346,8 @@ export type RemoteSeeker = {
     left: fn() -> int = () -> 1,
     // how many runners its round has or looks for
     beside: Cell<int> = Cell.new(0),
-    // those with the room when they were dialled last
-    roomy: Cell<List<RemoteName>> = Cell.new([]),
+    // what each said that was dialled last
+    dials: Cell<List<RemoteDial>> = Cell.new([]),
 }
 
 impl RemoteSeeker {
@@ -366,6 +366,7 @@ impl RemoteSeeker {
         self.beside.set(self.beside.get() + 1)
         asks_for(self.lane.id.of)
         let seat = self.sought()
+        if self.by_kind() && seat is .Ok(s) { self.tell(not_sooner(s.runner.name, self.dials.get())) }
         if seat is .Err { self.beside.set(self.beside.get() - 1) }
         seat
     }
@@ -463,7 +464,11 @@ impl RemoteSeeker {
     fn promised_place() -> Result<RemoteSeat?, string> {
         if !self.goes_first() { return .Ok(null) }
         let promises = landing_promises()
-        let roomy = self.roomy.get().filter((n) -> self.may(n))
+        let dials = self.dials.get()
+        let roomy = swift_first(
+            dials.filter((d) -> d.roomy && self.may(d.name)).map(it.name),
+            dials,
+        )
         if promises.said(self.lane.id, roomy) && !promises.on.get().is_empty() {
             self.tell(
                 "the next place on ${promises.on.get().map(it.of).join(", ")} is this landing's",
@@ -747,7 +752,7 @@ impl RemoteSeeker {
             sleep(ms(20))
         }
         for task in tasks { task.cancel() }
-        self.roomy.set(swift_first(answers.get().filter(it.roomy).map(it.name), answers.get()))
+        self.dials.set(answers.get())
         .Ok(seat)
     }
 
@@ -964,7 +969,7 @@ impl RemoteSeeker {
         let answers: Cell<List<RemoteDial>> = Cell.new([])
         let tasks = [spawn dial_into(n, self.room, self.lane.id, answers) for n in names]
         for t in tasks { t.await }
-        self.roomy.set(swift_first(answers.get().filter(it.roomy).map(it.name), answers.get()))
+        self.dials.set(answers.get())
         eprintln(
             "remote: ${waits_told(self.room, self.only, answers.get(), names.length, waited / 60)}",
         )
@@ -972,7 +977,7 @@ impl RemoteSeeker {
 
     /// A word about the wait, said once.
     fn tell(what: string) {
-        if self.told.get() == what { return }
+        if what.is_empty() || self.told.get() == what { return }
         self.told.set(what)
         if !hushed() { eprintln("remote: ${what}") }
     }

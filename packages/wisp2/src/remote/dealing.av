@@ -57,8 +57,9 @@ export type LineSeat = { runner: Runner, host: HostKind, log: string }
 /// A file told of: by whom, and whether it was its package's first on that runner.
 export type LineTold = { told: HandTold, seat: LineSeat, first: bool }
 
-/// A package's answers on a runner: whether they stand there, and when its first file is expected to have worked them out.
-export type LineStand = { stands: bool, due_ms: int }
+/// A package's answers on a runner: whether they stand there, and when its first file, which began at `since_ms`, is expected to have
+/// worked them out.
+export type LineStand = { stands: bool, due_ms: int, since_ms: int? = null }
 
 /// A package in the line, by its files still to take, the longest first. `hears` is told of each file by its place, and says
 /// whether that was a verdict: false where the runner had no room for it. `lost` is told of one without a verdict in `BEGUN`
@@ -91,6 +92,8 @@ export type LinePackage = {
     put: Cell<LinePut?> = Cell.new(null),
     unput: Cell<List<string>> = Cell.new([]),
     unlaid: Cell<List<string>> = Cell.new([]),
+    // the longest any runner of the line took to work them out, in milliseconds
+    slowest_ms: Cell<int> = Cell.new(0),
     // when it came into the line, until its first file is taken
     came_ms: Cell<int?> = Cell.new(null),
 }
@@ -254,7 +257,7 @@ impl LinePackage {
         let here = if runner == null { null } else { self.stands.get().get(runner!) }
         let left = LineLeft {
             ms: self.left.get().map(it.ms),
-            first_ms: self.first_ms,
+            first_ms: self.first_at(now),
             stands: self.stands.get().values().map((s) -> until(s)),
             here: if here == null { null } else { until(here!) },
         }
@@ -262,8 +265,16 @@ impl LinePackage {
         left with { beside_ms: [(all.sum() ?? 0) / [all.length, 1].max()! - left.share_ms(), 0].max()! }
     }
 
+    /// What its first file on one more runner takes beyond its own time, as it looks at `now`: what was reckoned, or as long as one of this
+    /// line took or is at it.
+    fn first_at(now: int) -> int {
+        let at_it = [now - s.since_ms! for s in self.stands.get().values() if !s.stands && s.since_ms != null]
+        [self.first_ms, self.slowest_ms.get(), ..at_it].max()!
+    }
+
     /// Its answers stand on `runner`.
     fn stood(runner: string) {
+        self.slowest_ms.set(self.first_at(now_ms()))
         self.stands.put(runner, LineStand { stands: true, due_ms: 0 })
         if self.built_ms.get() == null { self.built_ms.set(now_ms()) }
     }
@@ -275,7 +286,7 @@ impl LinePackage {
     }
 
     /// What its next file takes on a runner that has none of its answers, in milliseconds.
-    fn alone_ms() -> int { self.first_ms + (self.left.get().first()?.ms ?? 0) }
+    fn alone_ms() -> int { self.first_at(now_ms()) + (self.left.get().first()?.ms ?? 0) }
 
     /// When its answers are expected on every runner: once put, once built on one that can put them, or once the first file is built.
     /// None where nobody is to hand them on.
@@ -662,15 +673,16 @@ impl RemoteLine {
     fn taken_on(runner: string, package: LinePackage, file: LineFile, width: int) -> LineTaken {
         let now = now_ms()
         let stand = package.stands.get().get(runner)
+        let first_ms = package.first_at(now)
         if package.stands.get().is_empty() { package.begun_ms.set(now) }
         if stand == null {
             package.stands.put(
                 runner,
-                LineStand { stands: false, due_ms: now + package.first_ms + file.ms },
+                LineStand { stands: false, due_ms: now + first_ms + file.ms, since_ms: now },
             )
         }
         let before = [r.file.ms for p in self.packages.get() for _at, all in p.running.get() for r in all if r.on == runner]
-        let built = if stand == null { package.first_ms } else if stand!.stands { 0 } else { [stand!.due_ms - now, 0].max()! }
+        let built = if stand == null { first_ms } else if stand!.stands { 0 } else { [stand!.due_ms - now, 0].max()! }
         let has = LineRunning {
             on: runner,
             file: file,
