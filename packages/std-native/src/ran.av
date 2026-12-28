@@ -1,8 +1,12 @@
 //! WHAT RAN, NOTED: where the program an image is of asks it, or may between edits, every body tells, as it is entered,
-//! which unit of code it is — the back end's first act in it hands the runtime its unit's id cell and its name (`unit_noted`), and the runtime
-//! notes the id in the set of the question being worked out, if any is (runtime/avra_units.c). A hot leaf: a body
-//! entered outside every question pays a load and a test. A body that reads a value the process keeps — a const's, a
-//! `once fn`'s, a context's default, an entry's named instance — notes that value's unit too, at each read (`kept_noted`).
+//! which unit of code it is: the back end's first act in it hands the runtime its unit's id cell and its name, and the
+//! runtime notes the id in the set of the question being worked out, if any is (runtime/avra_units.c). In an optimized
+//! image a short body tests first whether that question has it noted, and calls nothing where it has (`unit_noted_once`).
+//! A body that reads a value the process keeps, which is a const's, a `once fn`'s, a context's default or an entry's named
+//! instance, notes that value's unit too, at each read (`kept_noted`).
+
+/// How many instructions a body has at most that tests its note in line.
+const TESTED_LONG: int = 56
 
 /// `b` noting first that its unit ran, and each row it asks a const's map for: none for a body with no code.
 export fn ran_noted(b: Body) -> Body { b with { noted: !b.ins.is_empty(), notes_rows: true } }
@@ -33,16 +37,67 @@ impl Emit {
         if unit != me { self.unit_noted(unit) }
     }
 
-    /// The note that `unit` ran, laid here: a call that hands no unwind on, so a body laid into a frame that owes needs no
-    /// way out of it. Its cell is a word of this module's own, zero until the runtime names the unit by the text beside it.
+    /// The note that `unit` ran, laid here: it hands no unwind on, so a body laid into a frame that owes needs no way out
+    /// of it. Its cell is a word of this module's own, zero until the runtime names the unit by the text beside it. An
+    /// optimized body of at most `TESTED_LONG` instructions tests first whether it is noted: a short one is entered most, and
+    /// a long one gains less than the room its test takes. The test opens blocks, so it is laid past every box of the frame,
+    /// which the first block alone may hold.
     fn unit_noted(unit: string) {
+        if self.in_line && self.ins.length <= TESTED_LONG {
+            self.unit_noted_once(unit)
+        } else {
+            let _ = self.note_called(self.note_cell(1), unit)
+        }
+    }
+
+    /// The note that `unit` ran, tested here first: beside its id the cell holds the level it was noted in last, so a body
+    /// entered again for one question calls nothing. A level's number is no other's, and what was noted in one stays noted
+    /// there. While no question is worked out the number is zero, and the runtime, called, notes nothing.
+    fn unit_noted_once(unit: string) {
+        let word = avra_llvm_int32_type(self.lc)
+        let cell = self.note_cell(2)
+        let steps = avra_llvm_value_array_new(1)
+        avra_llvm_value_array_set(
+            steps,
+            0,
+            avra_llvm_const_int(avra_llvm_int64_type(self.lc), 1, 0),
+        )
+        let last = LLVMBuildInBoundsGEP2(self.b, word, cell, steps, 1, "last")
+        avra_llvm_value_array_free(steps)
+        let level = avra_llvm_build_load(
+            self.b,
+            word,
+            avra_llvm_runtime_byte(self.m, UNITS_NOTED),
+            "level",
+        )
+        let was = avra_llvm_build_load(self.b, word, last, "was")
+        let first = avra_llvm_append_basic_block(self.lc, self.fn_val, "first")
+        let noted = avra_llvm_append_basic_block(self.lc, self.fn_val, "noted")
+        avra_llvm_build_cond_br(
+            self.b,
+            avra_llvm_build_icmp(self.b, INT_NE, level, was, "new"),
+            first,
+            noted,
+        )
+        avra_llvm_position_at_end(self.b, first)
+        said_of(self.lc, self.note_called(cell, unit), ["cold"])
+        avra_llvm_build_store(self.b, level, last)
+        avra_llvm_build_br(self.b, noted)
+        avra_llvm_position_at_end(self.b, noted)
+    }
+
+    /// A cell of this module's own that a unit's id is kept in, `words` long, each zero.
+    fn note_cell(words: int) -> ptr { private_global(self.m, LLVMConstNull(LLVMArrayType2(avra_llvm_int32_type(self.lc), words))) }
+
+    /// The runtime told, by `cell`, that `unit` ran, by the fn answered: a call that hands no unwind on.
+    fn note_called(cell: ptr, unit: string) -> ptr {
         let address = avra_llvm_pointer_type(self.lc)
-        let cell = private_global(self.m, LLVMConstNull(avra_llvm_int32_type(self.lc)))
         let named = private_global(self.m, LLVMConstStringInContext2(self.lc, unit, unit.length, 0))
         LLVMSetGlobalConstant(named, 1)
         LLVMSetUnnamedAddress(named, ADDRESS_UNREAD)
         let f = runtime_fn(self.m, UNIT_RAN, avra_llvm_void_type(self.lc), [address, address])
         let _ = called(self.b, f, [cell, named], "")
         if avra_llvm_is_nounwind(f) == 0 { said_of(self.lc, f, ["nounwind"]) }
+        f
     }
 }

@@ -2,6 +2,7 @@
 //! `reversed` or `zip` written in a walk's head answers how to walk what it was called on, and no list is made for it.
 use @std.ir.{BoxKind, Layout, Operation, Reg}
 use homes.{PRELUDE}
+use joined.{AvraLowering as JoinedLowering}
 use members_known.{AvraLayers as KnownLayers}
 use layouts.{AvraWalk, AvraWalkSource, LIST, avra_walk}
 use features.loops.voices.{LOOP_ZIP_HEAD}
@@ -26,12 +27,14 @@ const ZIP: string = "zip"
 
 export impl AvraLowering {
     /// The value of node `source` walked, each turn binding `names` — an index or key first where there are two, the
-    /// element last — then `body` run in a scope of its own, in the context `room` makes once the turns are known.
+    /// element last — then `body` run in a scope of its own, in the context `room` makes once the turns are known; `turned`
+    /// the nodes it lowers each turn.
     fn walked(
         names: List<int>,
         source: int,
         body: fn(AvraLowering),
         room: fn(AvraLowering, AvraWalkSource) -> AvraLowering = (cx, _s) -> cx,
+        turned: List<int> = [],
     ) -> Reg? {
         let walked = self.type_of(source)
         let supply = self.declared.wearer(walked, SUPPLY)
@@ -49,30 +52,34 @@ export impl AvraLowering {
         let laid = [self.laid(d) for d in names]
         if laid.any(it == null) { return null }
         let s? = self.source_walked(source, call, how, laid[0]!, laid[laid.length - 1]!) else { return null }
-        room(self, s).looped(
+        let turn = (inner: AvraLowering, here: Reg) -> {
+            let at = if s.last == null {
+                here
+            } else {
+                inner.operated(Operation.Sub, s.last!, here)
+            }
+            for i, d in names {
+                let last = i == names.length - 1
+                let read = if last { s.items } else { s.keys }
+                let place = if last { at } else { here }
+                let held = if last && s.octets != null {
+                    inner.octet_walked(s.octets!, place)
+                } else if read == null {
+                    place
+                } else {
+                    inner.element_walked(source, read!, place, laid[i]!) ?? place
+                }
+                inner.bound.put(d, held)
+            }
+            body(inner with { repeated: inner.repeated + 1 })
+        }
+        let loop = self.file.meant.tree.around(source) ?? source
+        room(self, s).searched_over(
+            loop,
+            turned,
             s.from,
             s.to,
-            (inner, here) -> {
-                let at = if s.last == null {
-                    here
-                } else {
-                    inner.operated(Operation.Sub, s.last!, here)
-                }
-                for i, d in names {
-                    let last = i == names.length - 1
-                    let read = if last { s.items } else { s.keys }
-                    let place = if last { at } else { here }
-                    let held = if last && s.octets != null {
-                        inner.octet_walked(s.octets!, place)
-                    } else if read == null {
-                        place
-                    } else {
-                        inner.element_walked(source, read!, place, laid[i]!) ?? place
-                    }
-                    inner.bound.put(d, held)
-                }
-                body(inner with { repeated: inner.repeated + 1 })
-            },
+            (cx) -> cx.looped(s.from, s.to, turn),
         )
         null
     }

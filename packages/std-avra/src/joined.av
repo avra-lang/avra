@@ -1,0 +1,257 @@
+//! LISTS SEARCHED IN A LOOP, JOINED: `xs.contains(x)` on every turn of a walk reads `xs` whole each time. Where the walk's
+//! turns and the list's length say it pays, the first search files the list's elements in a set and every search of the
+//! walk asks the set.
+//!
+//! THE TECHNIQUE: a hash join in place of a nested loop (Shapiro, "Join Processing in Database Systems with Large Main
+//! Memories", TODS 1986), chosen as the loop is met, when both counts are known.
+//!
+//! THE LAW IT RESTS ON: a list is joined only where every turn would read the same one — a name the walk neither binds nor
+//! may write, or fields of one, each step quiet (plans.av) — and where its elements are keys, which a set tells apart as
+//! `==` does. A search a closure makes, one whose list the loop makes, and one in a `while` scan as written.
+//!
+//! COST: a walk that scans pays one product and one compare, and nothing a turn: its body is lowered twice where it is
+//! short. A longer body is lowered once, and asks one bit a search.
+use @std.ir.{BoxKind, Layout, MapKeys, Operation, Reg}
+use @std.syntax.{SyntaxHead, made_type}
+use avra.{AvraPostfix, parse_avra_rule_id_postfix}
+use features.equality.compared.{AvraLowering as ComparedLowering}
+use features.lists.plans.{AvraLowering as PlansLowering}
+use features.maps.lowers.{AvraLowering as MapsLowering}
+use field_reads.{AvraLowering as FieldsLowering}
+use filling.{AvraLowering as FillingLowering}
+use feature.{CLOSES_ROLE}
+use kernel.{AvraLowering as KernelLowering}
+use layouts.{avra_element_type, avra_layout}
+use looped.{turned_by}
+use lowers.{AvraLowering, AvraMemberCall, enclosing, played}
+
+/// What a scan of a list and a set of it cost, by how the set files an element. A walk whose searches times the list's
+/// length are no more than `least` always scans. Past that the set is made where the scans cost twice what it does, an
+/// element compared by a scan the unit: `made` for each element filed, `asked` for each search.
+///
+/// `least` is where the first list wins, so that the many loops that never pay are told so by one product and one compare;
+/// `made` and `asked` are instructions counted beside a scan's, over lists of 4 to 1,000 elements (avra-vvmd.5).
+type AvraJoinCost = { least: int, made: int, asked: int }
+
+/// The cost of a join whose set files its elements by `keys`.
+fn join_cost(keys: MapKeys) -> AvraJoinCost {
+    match keys {
+        .Words -> AvraJoinCost { least: 2048, made: 60, asked: 12 },
+        .Text -> AvraJoinCost { least: 512, made: 10, asked: 4 },
+        .Composite or .Cells or .Plain -> AvraJoinCost { least: 2048, made: 63, asked: 28 },
+    }
+}
+
+/// The most nodes a body lowered twice holds. A search in a body asks one bit, one instruction; a body of more nodes than
+/// this runs a hundred on a turn, so the bit is one in a hundred of it and a second copy buys nothing worth its size.
+const LAID_TWICE: int = 400
+
+/// A search of a list on each turn of a walk: its call, the list as every turn reads it, and that list's node.
+type AvraSearchedTurn = { call: int, path: AvraPostfix, list: int }
+
+/// A search joined: its call, the list, whether a set of it pays — always, where none is named — how the set files an
+/// element laid out `item`, and the cell the set waits in once its walk has begun.
+export type AvraSearchJoined = { call: int, list: Reg, pays: Reg?, keys: MapKeys, item: Layout, set: Reg? = null }
+
+export impl AvraLowering {
+    /// The turns of the loop `loop` from `from` up to `to`, run by `run`, each running the nodes `turned`: every list they
+    /// search that is joined readied before the first.
+    fn searched_over(loop: int, turned: List<int>, from: Reg, to: Reg, run: fn(AvraLowering)) {
+        let searched = turned.flat_map((n) -> self.searched_turns(n, [loop, ..turned]))
+        if searched.is_empty() {
+            run(self)
+            return
+        }
+        let turns = self.operated(Operation.Sub, to, from)
+        let joined = [j! for s in searched for j in [self.weighed(s, turns)] if j != null]
+        when {
+            joined.is_empty() -> run(self)
+            self.lowered_twice(turned) -> {
+                let sure = if joined.length == 1 { [joined[0] with { pays: null }] } else { joined }
+                let bits = joined.map(it.pays!)
+                self.void_region(
+                    bits.drop(1).fold(bits[0], (any, b) -> self.either(any, b)),
+                    (cx) -> cx.apart().sets_kept(sure, run),
+                    run,
+                )
+            }
+            _ -> self.sets_kept(joined, run)
+        }
+    }
+
+    /// The turns `run` lowers, in a scope that ends the sets the searches `joined` make: each waits in a cell for the first.
+    fn sets_kept(joined: List<AvraSearchJoined>, run: fn(AvraLowering)) {
+        let l = Layout.Boxed(BoxKind.Map)
+        let _ = self.scoped(
+            () -> {
+                let kept = [j with { set: self.cell_unfilled(l) } for j in joined]
+                run(self with { joined: self.joined.concat(kept) })
+                null
+            },
+        )
+    }
+
+    /// Whether the list the call `c` is made on holds what it hands, asked of the set the loop around it keeps; none where
+    /// it joins no list.
+    fn asked_joined(c: AvraMemberCall, scan: fn(AvraLowering) -> Reg?) -> Reg? {
+        let j? = self.joined.find((j) -> j.call == c.e) else { return scan(self) }
+        if !self.held_layout(c.args.at(1)).same(j.item) { return scan(self) }
+        let ask = (cx: AvraLowering) -> cx.set_asked(c.e, j, c.args.at(1))
+        if j.pays == null { ask(self) } else { self.chosen_or_fail(c.l, j.pays!, ask, scan) }
+    }
+
+    /// This body with what it holds by node its own, so what one lowering of a node makes is read by no other.
+    fn apart() -> AvraLowering {
+        self with { bound: Cell.new(self.bound.get()), cells: Cell.new(self.cells.get()), shared: Cell.new(self.shared.get()), held_tests: Cell.new(self.held_tests.get()), name_cells: Cell.new(self.name_cells.get()), attempted: Cell.new(self.attempted.get()) }
+    }
+
+    /// Whether `a` or `b` holds.
+    fn either(a: Reg, b: Reg) -> Reg { self.chosen(Layout.Truth, a, (cx) -> cx.truth(true), (_cx) -> b) }
+
+    /// Whether the nodes a turn runs are few, and hold no loop and no closure: what is lowered twice is short, and names
+    /// no fn of its own.
+    fn lowered_twice(turned: List<int>) -> bool {
+        let t = self.file.meant.tree
+        turned.map((n) -> t.size(n)).sum() <= LAID_TWICE &&
+            !turned.any(
+                (n) -> (n - t.size(n) + 1..n + 1).any(
+                    (x) -> self.is_closure(x) || t.nodes_in(x).any((k) -> turned_by(t, x, k)),
+                ),
+            )
+    }
+
+    /// Whether the node `n` is a closure: a lambda, or an argument its pronoun makes one.
+    fn is_closure(n: int) -> bool { self.pronouns.has(n) || played(self.file.meant.tree, self.lowering, n, CLOSES_ROLE) }
+
+    /// Each search under the node `n`, run once on a turn of the loop the nodes `region` are, of a list every turn reads the
+    /// same.
+    fn searched_turns(n: int, region: List<int>) -> List<AvraSearchedTurn> {
+        let t = self.file.meant.tree
+        [s! for x in n - t.size(n) + 1..n + 1 if t.rule_of(x) == parse_avra_rule_id_postfix for s in [self.searched_turn(x, n, region)] if s != null]
+    }
+
+    /// The search the path at `x` ends in, as `searched_turns` says; none where it ends in none.
+    fn searched_turn(x: int, n: int, region: List<int>) -> AvraSearchedTurn? {
+        let t = self.file.meant.tree
+        let path = AvraPostfix { tree: t, at: x }
+        let steps = path.step()
+        if steps.length < 2 || steps[steps.length - 1].argument().length != 1 { return null }
+        let call = steps[steps.length - 1].at
+        let list = if steps.length == 2 { self.root_of(path)! } else { steps[steps.length - 3].at }
+        if !self.calls_contains(list, call) || !self.steady_path(path, steps.length - 2, region) { return null }
+        let around = [x, ..enclosing(t, x).take_while(it != n), n]
+        if around.any(self.is_closure) ||
+            (1..around.length).any((i) -> turned_by(t, around[i], around[i - 1])) { return null }
+        AvraSearchedTurn { call: call, path: path, list: list }
+    }
+
+    /// Whether the first `taken` steps of the path `p` read the same value on every turn of the loop the nodes `region` are:
+    /// fields of a name bound outside it that nothing may write.
+    fn steady_path(p: AvraPostfix, taken: int, region: List<int>) -> bool {
+        let t = self.file.meant.tree
+        let root? = self.root_of(p) else { return false }
+        let bound = self.reads_receiver(root) || self.binds(root)
+        bound &&
+            !self
+                .within(root)
+                .any(
+                    (x) -> self.rewritable(x) ||
+                        region.any(
+                            (n) -> n - t.size(n) < (self.reads.get(x) ?? -1) &&
+                                (self.reads.get(x) ?? -1) <= n,
+                        ),
+                ) &&
+            self.quiet_steps(p, taken)
+    }
+
+    /// The search `s` weighed: its list read, and whether a set of it pays over `turns` asked; none where its elements are
+    /// no keys.
+    fn weighed(s: AvraSearchedTurn, turns: Reg) -> AvraSearchJoined? {
+        let own = self.read_type(s.list)
+        let element? = avra_element_type(own, self.laying) else { return null }
+        let set = made_type(SyntaxHead.Named("Set", []), [element])
+        if self.laying.key_refused(element) != null { return null }
+        let keys? = self.filed_keys(set) else { return null }
+        let item? = self.key_layout(set) else { return null }
+        let list? = self.list_before(s) else { return null }
+        AvraSearchJoined {
+            call: s.call,
+            list: list,
+            pays: self.paid(join_cost(keys), turns, self.elements_in(list, item)),
+            keys: keys,
+            item: item,
+        }
+    }
+
+    /// The list the search `s` is made on, read before the loop.
+    fn list_before(s: AvraSearchedTurn) -> Reg? {
+        let root? = self.root_of(s.path) else { return null }
+        let steps = s.path.step()
+        mut at = root
+        let first? = self.lowered(root) else { return null }
+        mut held = first
+        for step in steps.take(steps.length - 2) {
+            let l? = avra_layout(self.read_type(step.at), self.laying) else { return null }
+            let read? = self.field_read(
+                step.at,
+                held,
+                self.read_type(at),
+                step.named()!.written(),
+                l,
+            ) else { return null }
+            held = read
+            at = step.at
+        }
+        held
+    }
+
+    /// Whether a set of a list of `length` elements pays over `turns` searches, as `cost` counts them.
+    fn paid(cost: AvraJoinCost, turns: Reg, length: Reg) -> Reg {
+        let read = self.operated(Operation.Mul, turns, length)
+        let least = self.word(cost.least)
+        self.chosen(
+            Layout.Truth,
+            self.operated(Operation.Gt, read, least),
+            (cx) -> {
+                let made = cx.operated(Operation.Mul, length, cx.word(2 * cost.made))
+                let asked = cx.operated(Operation.Mul, turns, cx.word(2 * cost.asked))
+                let whole = cx.operated(Operation.Add, made, asked)
+                cx.operated(Operation.Gt, read, whole)
+            },
+            (cx) -> cx.truth(false),
+        )
+    }
+
+    /// Whether the set of `j` holds `x`, the set made first where no search has asked it.
+    fn set_asked(e: int, j: AvraSearchJoined, x: Reg) -> Reg? {
+        let l = Layout.Boxed(BoxKind.Map)
+        let held = self.cell_read(j.set!)
+        let none = self.zero(l)
+        self.void_when(
+            self.operated(Operation.Eq, held, none),
+            (cx) -> cx.cell_put(j.set!, cx.set_filed(e, j)),
+        )
+        let set = self.cell_read(j.set!)
+        let k? = self.key_filed(e, j.keys, set, x) else { return null }
+        self.row_called(j.keys.row("avra_map_has"), [set, k], Layout.Truth)
+    }
+
+    /// A set of what the list of `j` holds.
+    fn set_filed(e: int, j: AvraSearchJoined) -> Reg {
+        let from = self.word(0)
+        let to = self.elements_in(j.list, j.item)
+        let room = [to].concat(self.shaped(j.keys, j.item))
+        let set = self.row_read(j.keys.row("avra_map_sized"), room, Layout.Boxed(BoxKind.Map))
+        self.looped(
+            from,
+            to,
+            (cx, here) -> {
+                let y? = cx.element_walked(e, j.list, here, j.item) else { return }
+                let wide = cx.word(0)
+                let k? = cx.key_filed(e, j.keys, set, y) else { return }
+                let _ = cx.row_read(j.keys.row("avra_map_claim"), [set, k, wide], Layout.Word)
+            },
+        )
+        set
+    }
+}

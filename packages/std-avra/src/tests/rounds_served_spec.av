@@ -1,0 +1,119 @@
+// A program never walked takes the rounds the last one's walk asked, and answers what it does from nothing: whatever else
+// those rounds hold, whichever program went before, and whatever went from the library since.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+/// A program that calls the fns `calls` numbers of a drawn library.
+fn caller_text(calls: List<int>) -> string {
+    "${calls.map((j) -> "use m${j}.{f${j}}\n").join("")}\nlet _ = ${calls.map((j) -> "f${j}(3)").join(" + ")}\n"
+}
+
+/// The files of the drawn library `files`, and the program at `entry` that calls the fns `calls` numbers, last.
+fn library_called(files: List<int>, entry: string, calls: List<int>) -> List<string> {
+    library_texts(files).concat([entry, caller_text(calls)])
+}
+
+/// What is wrong with any of `edits` programs drawn from `seed`, each new and walked after the one before it, a file of the
+/// library drawn anew between them: a new engine answers otherwise.
+fn served_apart(seed: int, edits: int) -> List<string> {
+    let numbers = rounds_drawn(seed, DRAWN_FILES + 3 * edits)
+    mut files = numbers.take(DRAWN_FILES)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    mut wrong: List<string> = []
+    for e in 0..edits {
+        let n = numbers[DRAWN_FILES + 3 * e]
+        let program = library_called(
+            files,
+            "src/p${e}.av",
+            calls_drawn(n).concat([n % DRAWN_FILES]).distinct(),
+        )
+        let r = reached_of(program)
+        if !r.stands { wrong.push("seed ${seed}, program ${e}: it does not stand") }
+        if r.saved() != reached_anew(program) { wrong.push("seed ${seed}, program ${e}: another answer from nothing") }
+        files[numbers[DRAWN_FILES + 3 * e + 1] % DRAWN_FILES] = numbers[DRAWN_FILES + 3 * e + 2]
+    }
+    wrong
+}
+
+/// A library file with a fn each of two programs calls, one that `more` alone does, and the file of one that calls all.
+const SHARED: string = "export fn both(x: int) -> int { x }\n\nexport fn more(x: int) -> int { x + 1 }\n"
+
+const BOTH: string = "use shared.{both}\n\nlet _ = both(1)\n"
+
+const MORE: string = "use shared.{both, more}\n\nlet _ = both(1) + more(1)\n"
+
+/// A generic, and a fn that asks it over a type of its own.
+const BOXED: string = "fn boxed<T>(x: T) -> List<T> { [x] }\n\ntype Kept = { a: int }\n\nexport fn both() -> int { boxed(Kept { a: 1 }).length }\n\n"
+
+const BOTH_BOXED: string = "use shared.{both}\n\nlet _ = both()\n"
+
+const MORE_BOXED: string = "use shared.{both, more}\n\nlet _ = both() + more()\n"
+
+/// `served_library` over `SHARED`.
+fn served_after(first: string, next: string, shared: string) -> string { served_library(SHARED, first, next, shared) }
+
+/// The program `next` walked after the program `first` over the library `was`, and again once the library is `shared`: whether
+/// each answers what it does from nothing, and how many rounds were worked for each.
+fn served_library(was: string, first: string, next: string, shared: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = reached_of(["src/shared.av", was, "src/first.av", first])
+    [was, shared].map((library) -> walked_over(library, next)).join(", ")
+}
+
+/// The program `next` walked over the library `library` by the engine in force: whether it answers what it does from nothing,
+/// and how many rounds were worked for it.
+fn walked_over(library: string, next: string) -> string {
+    let program = ["src/shared.av", library, "src/second.av", next]
+    let standing = ctx.engine.worked().length
+    let whole = reached_of(program).saved() == reached_anew(program)
+    "${whole} ${ctx.engine.worked().drop(standing).filter(it.ends_with("round_gone")).length}"
+}
+
+/// The program `next` walked first once the library, `was` as the program `first` was walked, is `now`.
+fn served_edited(was: string, first: string, now: string, next: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = reached_of(["src/shared.av", was, "src/first.av", first])
+    walked_over(now, next)
+}
+
+/// A library of two fns, the bodies `both` and `more` theirs, and one either may call.
+fn library_bodied(both: string, more: string) -> string {
+    "export fn both(x: int) -> int { ${both} }\n\nexport fn more(x: int) -> int { ${more} }\n\nfn beneath(x: int) -> int { x }\n"
+}
+
+spec "rounds — a program served by the last one's" {
+    then "answers what it does from nothing, over programs and libraries drawn at random" { same([1, 7, 42].flat_map((s) -> served_apart(s, 12)).join("\n"), "") }
+    then "works no round where the last one's holds more, and stands where what more it held is gone" {
+        same(served_after(MORE, BOTH, "export fn both(x: int) -> int { x }\n"), "true 0, true 1")
+    }
+    then "takes no round that holds an instance it does not ask, whose type may be gone" {
+        same(
+            served_library(
+                "${BOXED}type Gone = { a: int }\n\nexport fn more() -> int { boxed(Gone { a: 1 }).length }\n",
+                MORE_BOXED,
+                BOTH_BOXED,
+                BOXED,
+            ),
+            "true 1, true 1",
+        )
+    }
+    then "takes no round that holds a fn edited to call another since, its own or one beside it" {
+        let was = library_bodied("x", "x + 1")
+        same(
+            [
+                served_edited(was, MORE, library_bodied("beneath(x)", "x + 1"), BOTH),
+                served_edited(was, MORE, library_bodied("x", "beneath(x)"), BOTH),
+                served_edited(was, MORE, was, BOTH),
+            ].join(", "),
+            "true 2, true 1, true 0",
+        )
+    }
+    then "works the one definition the last one did not go to" {
+        same(
+            served_after(BOTH, MORE, "${SHARED}\nexport fn other() -> int { 1 }\n"),
+            "true 1, true 0",
+        )
+    }
+}

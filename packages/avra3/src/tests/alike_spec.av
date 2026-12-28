@@ -11,6 +11,9 @@ use std_root.{STD_ROOT}
 /// A program that links C of a package's own beside the runtime's, and has units enough for every core.
 const MAIN: string = "use @std.cli.{argv}\nuse @std.path.{joined_path}\n\ntype Pair = { a: int, b: string }\n\nfn paired(n: int) -> Pair { Pair { a: n, b: joined_path(\"x\", \"\${n}\") } }\n\nprintln([paired(n) for n in [1, 2, 3]].map(\"\${it.a} \${it.b}\").join(\", \") + \" \${argv().length}\")\n"
 
+/// A library file two programs call, each of some fns the other does not.
+const SHARED: string = "fn beneath(x: int) -> int { x * 3 }\n\nexport fn both(x: int) -> int { x }\n\nexport fn left(x: int) -> int { beneath(x) + 1 }\n\nexport fn right(x: int) -> int { x - 1 }\n"
+
 /// Where the builds stand, and what makes them.
 type Built = { root: string, by: TestStand }
 
@@ -24,6 +27,22 @@ impl Built {
         write_file("${dir}/avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
         write_file("${dir}/src/main.av", main)
         self.after(["build", dir].concat(words), at, store, cores)
+    }
+
+    /// The image that stands alone of the program that calls the fns `calls` of `SHARED`, a package of its own at `at` whose entry is
+    /// the file `entry`, built into the store `store`.
+    fn calling(at: string, store: string, entry: string, calls: List<string>) -> string {
+        let dir = self.dir(at)
+        write_file(
+            "${dir}/avra.toml",
+            "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/${entry}.av\"\n",
+        )
+        write_file("${dir}/src/shared.av", SHARED)
+        write_file(
+            "${dir}/src/${entry}.av",
+            "use shared.{${calls.join(", ")}}\n\nprintln(\"${calls.map("\${${it}(1)}").join(" ")}\")\n",
+        )
+        image_in(self.after(["build", dir, STANDS_ALONE], at, store, 4))
     }
 
     /// Where the program at `at` stands.
@@ -85,6 +104,20 @@ spec "two builds of one program leave the same image" {
             // the system's linker makes this one, and it names the library it stands on and no program
             .MachO -> same(moved, first)
         }
+    }
+
+    then "of one program after another over one library, in either order" {
+        let b = Built.laid()
+        let lefts = ["both", "left"]
+        let rights = ["both", "right"]
+        let left = b.calling("one", "left first", "l", lefts)
+        let right_after = b.calling("two", "left first", "r", rights)
+        let right = b.calling("three", "right first", "r", rights)
+        let left_after = b.calling("four", "right first", "l", lefts)
+        same(
+            "${left_after}\n${right_after}\ntwo images: ${left != right && left.starts_with(IMAGE)}",
+            "${left}\n${right}\ntwo images: true",
+        )
     }
 
     then "of one that stands alone" {
