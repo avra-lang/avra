@@ -106,7 +106,7 @@ at_tree() {
 }
 # What this script may be told, which a command begun as root is told too, by name: a command line is read by every process
 # here and logged, so no value goes on one. No secret is among them: what needs one reads it where `secret` does.
-TOLD_ON=HOME,WARM_OVER,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_PACKS_MOST,WARM_SETTLED_S,WARM_HELD_S
+TOLD_ON=HOME,WARM_OVER,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_PACKS_MOST,WARM_SETTLED_S,WARM_HELD_S,WARM_ASKED_S
 # What root starts a command by to run as this user again.
 AS_ME=(setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups)
 # The command run as this user where <dir> stands at $TREE.
@@ -365,8 +365,8 @@ POOL_RELEASE=warm-trunk
 POOL_PART=${WARM_POOL_PART:-128m}; POOL_AT_ONCE=8; POOL_KEPT=3; POOL_AHEAD=6; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}; MOVES="--speed-limit 1000 --speed-time ${WARM_STILL_S:-30}"
 # How many seconds a put waits for the writers of a store to end.
 export SETTLED_S=${WARM_SETTLED_S:-60}
-# How many seconds a compiler is given to build itself from the root about to be put, which holds all it needs or is refused.
-HELD_S=${WARM_HELD_S:-300}
+# How many seconds a job of a store is given to end, and a compiler to build itself from the root about to be put, which holds all it needs or is refused.
+HELD_S=${WARM_HELD_S:-300}; ASKED_S=${WARM_ASKED_S:-$HELD_S}
 secret() {
   [ -z "${!1}" ] || { echo "${!1}"; return 0; }
   local p; p=$(pgrep -o -u "$(id -u)" -f "$W/boot.sh") || return 1
@@ -893,18 +893,21 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
     specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
     built packages/avra3 packages/avra3 link=whole
+    # the longest of them goes on beside the rest: it reads nothing of packages/avra3, where a fn is added, and the two hold 4 GB. Whatever
+    # fails, it is waited for: it writes the store its caller empties
+    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( built check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
     if [ -f "$FN_IN" ]; then
-      cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"" EXIT
+      cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"; wait" EXIT
       printf "\nfn added_%s() -> int { called_%s() }\n\nfn called_%s() -> int { 0 }\n" "$HELD_WORD" "$HELD_WORD" "$HELD_WORD" >> "$FN_IN"
       built a-fn-added-to-packages/avra3 packages/avra3 link=whole
-      cp -p "$HELD_AT/stood" "$FN_IN"; trap - EXIT; built packages/avra3 packages/avra3 link=whole
+      cp -p "$HELD_AT/stood" "$FN_IN"; trap wait EXIT; built packages/avra3 packages/avra3 link=whole
     fi
     built packages/avra3 packages/avra3
     cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
     HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
     built packages/avra3 packages/avra3
     built check-of-packages/avra3 check packages/avra3
-    [ ! -d packages/std-avra/src ] || built check-of-packages/std-avra check packages/std-avra
+    [ -z "${checks:-}" ] || { wait "$checks"; s=$?; cat "$HELD_AT/checked"; [ $s = 0 ] || exit 1; }
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue
       s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
@@ -918,14 +921,14 @@ packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *bu
 # build is missing works out a hundred thousand.
 WORKED_MOST=${WARM_WORKED_MOST:-2000}
 # Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
-# within HELD_S found too little. A command over many programs says a count for each process, and all are added. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
+# within ASKED_S found too little. A command over many programs says a count for each process, and all are added. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
 # ten dearest. It ends by 2 where a build of it failed, which says nothing of what the store holds.
 held_whole() { # <compiler> <root> <dir>
-  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS FN_IN); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
+  alone "$3" timeout "$ASKED_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS FN_IN); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
   held_told "$?" "$WORKED_MOST" < "$3/held.log"
 }
 held_told() { # <status> <most>
-  awk -v status="$1" -v most="$2" -v secs="$HELD_S" '
+  awk -v status="$1" -v most="$2" -v secs="$ASKED_S" '
     function told() { if (name != "") { printf "%s%s worked out %d", (said++ ? "; " : "asked again: "), name, worked; if (worked > most) { short = 1; dear = dear "\n" name " worked out " worked " questions again, most of them:" rows } } }
     /^== / { told(); name = $2; worked = 0; rows = ""; n = 0; on = 0; next }
     / worked +found +again +query/ { on = 1; next }
