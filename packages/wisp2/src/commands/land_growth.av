@@ -1,10 +1,13 @@
 //! WHICH FILES NEVER GROW (CODING_GUIDELINES §15): a file too large to be read whole takes a line only for one that leaves it, and what is a
 //! language feature's stands beside the feature, not in the stages all share. A tree is judged beside the trunk it parts from, over what the
 //! compiler and its tools are made of, by the one definition of that (`tools/compiler-sources.sh`): a file is held by standing there, and
-//! none is named.
+//! none is named. That definition leaves out what tests them, so a spec is asked for as the source it would be: it may not grow either once
+//! it is too large, and is no stage.
+use @std.cli.{flag}
 use @std.text.{parse_int}
 use @std.time.{wall_secs}
 use commands.steps.{printed, run_of}
+use remote.trunk.{TRUNK}
 
 /// How many lines a file may hold on the trunk and still grow.
 const MOST_LINES = 1000
@@ -34,6 +37,44 @@ export fn growth_held(at: string, base: string, tip: string, now: int = wall_sec
     if grown.is_empty() { return .Ok("") }
     let words = "it grows what never grows (CODING_GUIDELINES §15):\n    ${grown.join("\n    ")}"
     if now < REFUSED_FROM { .Ok("!! TOLD FOR NOW, AND SOON REFUSED: ${words}") } else { .Err(words) }
+}
+
+export flag land_growth {
+    name: "growth"
+    description: "whether a landing would refuse the commits given, or the one here, for what they grow: judged on this machine, beside --base"
+}
+
+/// The commits `asked`, the one here where none is, held each to what it may not grow beside the trunk commit `base`, the trunk's last
+/// where none is named: every one that is refused is said.
+export fn growth_asked(base: string, asked: List<string>) -> Result<string, string> {
+    let beside = if base.is_empty() { TRUNK } else { base }
+    growths_told(
+        if asked.is_empty() { ["HEAD"] } else { asked },
+        (tip) -> growth_held(".", beside, tip),
+    )
+}
+
+/// What the rule came to for one commit asked of.
+type GrowthAsked = { tip: string, came: Result<string, string> }
+
+impl GrowthAsked {
+    fn told() -> string {
+        match self.came {
+            .Ok(words) -> "${self.tip}: ${if words.is_empty() { "it grows nothing that never grows" } else { words }}",
+            .Err(why) -> "${self.tip}: ${why}",
+        }
+    }
+}
+
+/// What `held` answers of each of `tips`, a line each, refused where it refuses one of them.
+export fn growths_told(tips: List<string>, held: fn(string) -> Result<string, string>) -> Result<
+    string,
+    string,
+> {
+    let judged = [GrowthAsked { tip: tip, came: held(tip) } for tip in tips]
+    let refused = judged.filter(it.came is .Err(_))
+    if !refused.is_empty() { fail refused.map(it.told()).join("\n    ") }
+    .Ok(judged.map(it.told()).join("\n  "))
 }
 
 /// Each growth of `tip` beside where it parts from `base`, in words, over those of the files it moved that `held` keeps.
@@ -81,7 +122,11 @@ export fn stages_grown(files: List<MovedFile>, staged: List<string>, causes: Lis
 fn stage_lines(f: MovedFile, package: string) -> int { (if is_stage(f.path, package) { f.has } else { 0 }) - (if is_stage(f.was, package) { f.had } else { 0 }) }
 
 /// Whether the file at `path` is one of the stages of `package`.
-fn is_stage(path: string, package: string) -> bool { path.starts_with("packages/${package}/src/") && !path.contains("/src/features/") }
+fn is_stage(path: string, package: string) -> bool {
+    path.starts_with("packages/${package}/src/") &&
+        !path.contains("/src/features/") &&
+        !path.contains("/tests/")
+}
 
 /// The files of `moved` that grow, in words.
 fn grown_most(moved: List<MovedFile>) -> string { [f.path.split("/").last()! + " +${f.has - f.had}" for f in moved if f.has > f.had].join(", ") }
@@ -102,11 +147,17 @@ fn cause_in(line: string) -> Result<StageCause, string> {
     .Ok(StageCause { package: words[0], lines: lines, why: why })
 }
 
-/// Those of `paths` that the compiler or its tools are made of, in the tree at `root`.
-fn held_of(root: string, paths: List<string>) -> Result<List<string>, string> {
+/// The path a source file that tests others would have as one of them; any other file's own.
+fn as_source(path: string) -> string { if path.ends_with(".av") { path.split("/").filter(it != "tests").join("/") } else { path } }
+
+/// Those of `paths` that the compiler or its tools are made of or tested by, in the tree at `root`.
+export fn held_of(root: string, paths: List<string>) -> Result<List<string>, string> {
     let words = ["${root}/tools/compiler-sources.sh", "filter", root, TOOL]
-    let said = printed(run_of("sh", words)? with { stdin: .Text(paths.join("\n") + "\n") })?
-    .Ok(said.split("\n").filter(!it.is_empty()))
+    let said = printed(
+        run_of("sh", words)? with { stdin: .Text(paths.map(as_source(it)).join("\n") + "\n") },
+    )?
+    let sources = said.split("\n")
+    .Ok(paths.filter((p) -> !p.is_empty() && sources.contains(as_source(p))))
 }
 
 /// How many of `paths` git is asked of by name; of more, it is asked of the whole tree.
