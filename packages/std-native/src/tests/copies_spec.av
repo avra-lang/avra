@@ -25,12 +25,28 @@ fn adding(name: string, times: int) -> Body {
     }
 }
 
+/// A fn that calls `long` once, in a loop where `looped`, and after one where not.
+fn calling(looped: bool) -> Body {
+    let turn = [Ins.LoopStart, Ins.ConstBool(r(1), true), Ins.LoopCond(r(1))]
+    let left = [Ins.LoopJump(0, false), Ins.LoopEnd]
+    let call = Ins.Call(r(2), "long", [r(0)])
+    Body {
+        name: "own",
+        gives: null,
+        ins: if looped { turn.concat([call]).concat(left) } else { turn.concat(left).concat([call]) }
+            .concat([Ins.RetVal(r(0))]),
+        layouts: [Layout.Word, Layout.Truth, Layout.Word],
+        seats: [Layout.Word],
+        answer: Layout.Word,
+    }
+}
+
 /// Of the fns `own`, `short` and `long`, those left alone in the module that defines the first and holds a copy of the others.
-fn alone(short: int, long: int) -> string {
+fn alone(short: int, long: int, own: Body = adding("own", 200)) -> string {
     let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-copies-${this_process()}.ll")
     let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
     let l = Lowered {
-        fns: [adding("own", 200), adding("short", short), adding("long", long)],
+        fns: [own, adding("short", short), adding("long", long)],
         entry: entry,
         externs: [],
         statics: [],
@@ -56,4 +72,11 @@ fn alone(short: int, long: int) -> string {
 
 spec "a copy of another object's fn" {
     then "too long for a caller to take in is left alone, and neither a shorter one is nor the module's own fn" { same(alone(39, 40), "long") }
+    then "may be longer where a loop calls it, and no longer where it is called past the loop's end" {
+        same(
+            "in one: ${alone(39, 49, calling(true))}; past it: ${alone(39, 49, calling(false))}",
+            "in one: ; past it: long",
+        )
+    }
+    then "too long for that is left alone in a loop too" { same(alone(39, 50, calling(true)), "long") }
 }

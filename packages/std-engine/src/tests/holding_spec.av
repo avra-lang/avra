@@ -1,0 +1,140 @@
+//! WHAT A STORE HOLDS AT MOST IS TOLD BY ITS BUILDS, so its job weighs it only where that may owe a compaction. Each build is a
+//! fresh engine over the store in a directory of the case's own, and keeps one big blob of the words its input holds.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.hash.{EngineHash}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.test.{Answer, case_dir, same}
+
+/// The words a build is of: set from outside, as an editor sets a buffer.
+fn source() -> EngineAsk { EngineQuestion { query: "source", arguments: "".bytes() }.keyed() }
+
+/// The blob made of them, by its spelled name.
+fn made() -> EngineAsk { EngineQuestion { query: "made", arguments: "".bytes() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "source",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> "".bytes(),
+        },
+        EngineDefinition {
+            query: "made",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> Made { blob: e.kept(big(e.asked(source()).length)) }.saved(),
+        },
+    ]
+}
+
+/// What is made: the blob kept beside it.
+@Encoded
+type Made = { blob: EngineHash }
+
+/// A big blob's octets, one for each `seed`.
+fn big(seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..100000].bytes()! }
+
+/// What `body` answers over a store directory of the case's own.
+fn in_dir<A: Answer>(case: string, body: fn(EnginePath) -> A) -> A { body(EnginePath("${case_dir()}/${case}")) }
+
+/// One build of `words`, its frontier kept as `name`, and the store compacted after where `compact`.
+fn built(dir: EnginePath, name: string, words: string, compact: bool = false) {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed(name)
+    e.set(source(), words.bytes())
+    let _ = e.asked(made())
+    e.kept_frontier(name)
+    if compact { let _ = e.compacted() }
+    store.closed()
+}
+
+/// The store's job in `dir` asked whether a compaction is owed: whether it weighed the store to say so, and whether one is.
+fn job_asked(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let owed = Engine.opened(store, definitions()).compaction_owed()
+    "${if owed.octets == null { "told" } else { "weighed" }} ${owed.owed()}"
+}
+
+/// Whether the store in `dir` is told to hold at least what it weighs, and speaks for each of its segments.
+fn told_enough(dir: EnginePath) -> bool {
+    let store = disk_store(dir)
+    defer store.closed()
+    let most? = Engine.opened(store, definitions()).holding() else { return false }
+    most.octets >= store.octets() && most.segments >= store.segments()
+}
+
+/// The store in `dir` compacted, `held` frontiers beside in it, and one of it let go of since.
+fn let_go_after(dir: EnginePath, held: int = 4) {
+    for i in 0..held { built(dir, "n${i}", words_of(100 + i)) }
+    built(dir, "p", words_of(5), compact: true)
+    for n in [6, 7] { built(dir, "p", words_of(n)) }
+}
+
+spec "what a store holds at most is told by its builds" {
+    then "the job weighs a store that let go of something only once it may hold twice what it kept, and then as often as that grows" {
+        in_dir(
+            "told_most",
+            (dir) -> {
+                let_go_after(dir, held: 20)
+                let said = [job_said(dir, i) for i in 8..36]
+                // a dot for each build after which it was not weighed, a w where it was, a W where that owed a compaction
+                same(
+                    said
+                        .join(" ")
+                        .replace("told false", ".")
+                        .replace("weighed false", "w")
+                        .replace("weighed true", "W"),
+                    ". . . . . w . . . . w . . w . w . w w w w w w W W W W W",
+                )
+            },
+        )
+    }
+    then "no build leaves a store holding more than was told" {
+        in_dir(
+            "told_enough",
+            (dir) -> {
+                let_go_after(dir)
+                let enough = [enough_after(dir, i) for i in 8..14]
+                same(enough.map("${it}").join(" "), "true true true true true true")
+            },
+        )
+    }
+    then "what a build that died wrote and never told is weighed, once" {
+        in_dir(
+            "died_untold",
+            (dir) -> {
+                let_go_after(dir)
+                let before = job_asked(dir)
+                let died = disk_store(dir)
+                let _ = died.kept(big(77))
+                died.closed()
+                let enough = told_enough(dir)
+                same(
+                    "${before}, ${enough}, ${job_asked(dir)}, ${told_enough(dir)}, ${job_asked(dir)}",
+                    "told false, false, weighed false, true, told false",
+                )
+            },
+        )
+    }
+}
+
+/// So many words that no other count gives the same blob.
+fn words_of(n: int) -> string { ["w" for _i in 0..n].join("") }
+
+/// What the job says after a build that kept the `n`th blob.
+fn job_said(dir: EnginePath, n: int) -> string {
+    built(dir, "p", words_of(n))
+    job_asked(dir)
+}
+
+/// Whether enough is told after a build that kept the `n`th blob.
+fn enough_after(dir: EnginePath, n: int) -> bool {
+    built(dir, "p", words_of(n))
+    told_enough(dir)
+}

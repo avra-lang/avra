@@ -7,10 +7,59 @@
 use @std.ir.{Ins, Reg, reads_of, rt_sig_of}
 use brackets.{closes, opens, turns}
 
-/// A push into a box whose room is known: the cell it writes, the room the box was made with, whether the box keeps a mark
-/// a cell, and whether the box's length is told here or by the next push, no instruction between being one that could
-/// see it untold.
-export type Fill = { cell: int, room: int, marks: bool, told: bool = true }
+/// A push into a box whose room is known: the cell it writes, the room the box was made with, the marks it writes, and
+/// whether the box's length is told here or by the next push, no instruction between being one that could see it untold.
+///
+/// The marks are those of the cells up to this one that no push has written yet, null for one its own push writes since
+/// only the machine knows it: a push whose length is untold leaves its mark to the next, but for one that fills up a word.
+export type Fill = { cell: int, room: int, marks: List<int?>, told: bool = true }
+
+/// What a mark says of its cell (runtime/avra_box.h).
+export const MARK_OWNED: int = 1
+
+/// A store of the marks of `octets` cells from `cell` on, as one number.
+export type MarkStore = { cell: int, octets: int, value: int }
+
+/// How many marks one store may hold, the most first.
+const MARKS_AT_ONCE: List<int> = [8, 4, 2, 1]
+
+impl Fill {
+    /// The stores that write its marks, each at a place its size divides; no store of a clear mark where the box was made
+    /// with every mark `cleared`.
+    export fn mark_stores(cleared: bool) -> List<MarkStore> {
+        let first = self.cell + 1 - self.marks.length
+        mut out: List<MarkStore> = []
+        mut at = 0
+        while at < self.marks.length {
+            let owed = self.marks.slice(at, self.marks.length)
+            let octets = MARKS_AT_ONCE.find(
+                (n) -> (first + at) % n == 0 && at_once(owed, n, cleared),
+            )
+            if octets != null {
+                out.push(
+                    MarkStore {
+                        cell: first + at,
+                        octets: octets!,
+                        value: as_one(owed.slice(0, octets!)),
+                    },
+                )
+            }
+            at = at + (octets ?? 1)
+        }
+        out
+    }
+}
+
+/// Whether one store writes the first `n` of `marks`: each is known, and where they are `cleared` neither its first nor its
+/// second half is written for nothing.
+fn at_once(marks: List<int?>, n: int, cleared: bool) -> bool {
+    if marks.length < n || marks.slice(0, n).any(it == null) { return false }
+    if !cleared { return true }
+    if n == 1 { marks[0] != 0 } else { marks.slice(0, n / 2).any(it != 0) && marks.slice(n / 2, n).any(it != 0) }
+}
+
+/// `marks` as one number, the first in its lowest octet, as every machine here lays a word.
+fn as_one(marks: List<int?>) -> int { marks.reversed().fold(0, (v, m) -> v * 256 + (m ?? 0)) }
 
 /// How a push fills one cell.
 export enum FillKind {
@@ -42,13 +91,25 @@ export fn fill_kind(i: Ins) -> FillKind? {
     }
 }
 
+/// The mark the push `i` leaves, where it is the same whatever is pushed.
+fn mark_of(i: Ins) -> int? {
+    let callee? = match i { .CallRtVoid(callee, _) -> callee, rest -> null } else { return null }
+    let sig? = rt_sig_of(callee) else { return null }
+    if !(sig.host is .ArrayPush) { return null }
+    match sig.takes {
+        .Never -> if sig.keeps.any(it) { MARK_OWNED } else { 0 },
+        .Always(_) or .Present(_, _) -> MARK_OWNED,
+        .Counted(_, _, _) -> null,
+    }
+}
+
 /// The runtime's rows that make a list of a room: one that keeps a mark a cell, and one of plain words, which keeps none.
 const SIZED: string = "avra_array_sized"
 const SIZED_WORDS: string = "avra_array_sized_words"
 
-/// A box known so far: its room, whether it keeps marks, the stretch of code that made it, how many cells are filled, and
-/// where the push of the last stands.
-type Filling = { room: int, marks: bool, within: int, filled: int = 0, last: int = -1 }
+/// A box known so far: its room, whether it keeps marks, the stretch of code that made it, how many cells are filled,
+/// where the push of the last stands, and the marks that one writes.
+type Filling = { room: int, marks: bool, within: int, filled: int = 0, last: int = -1, owed: List<int?> = [] }
 
 /// A body walked so far.
 type Filled = {
@@ -111,11 +172,20 @@ impl Filled {
         if box.within != self.stretches.last() ||
             box.filled >= box.room ||
             !box.marks && !kind.plain() { return false }
-        if box.last > self.seen { self.fills.set(box.last, self.fills.get(box.last)! with { told: false }) }
-        self.fills.set(at, Fill { cell: box.filled, room: box.room, marks: box.marks })
+        let untold = box.last > self.seen
+        let joined = untold && box.filled % MARKS_AT_ONCE[0] != 0
+        if untold {
+            let before = self.fills.get(box.last)!
+            self.fills.set(
+                box.last,
+                before with { told: false, marks: if joined { [] } else { before.marks } },
+            )
+        }
+        let owed = if !box.marks { [] } else { (if joined { box.owed } else { [] }).concat([mark_of(i)]) }
+        self.fills.set(at, Fill { cell: box.filled, room: box.room, marks: owed })
         // a box pushed onto another is that one's from here on
         for r in seats.drop(1) { let _ = self.boxes.remove(r.index) }
-        self.boxes.set(seats[0].index, box with { filled: box.filled + 1, last: at })
+        self.boxes.set(seats[0].index, box with { filled: box.filled + 1, last: at, owed: owed })
         true
     }
 }

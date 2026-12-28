@@ -32,8 +32,8 @@ const BOOT_CLOCK_END: int = 1000000000000
 type EngineLastRun = { name: string, layout: string, at_ms: int }
 
 /// What a store holds against what it held when it was last told whole: its octets and segments, and those it held then. Its
-/// octets are not weighed, and none, where it let go of nothing since and its disk has room: all of them are kept, so they
-/// owe it nothing.
+/// octets are not weighed, and none, where they owe it nothing and its disk has room: it let go of nothing since, or its
+/// builds told that it cannot hold `OUTGROWN` times what it did (`EngineHolding`).
 export type EngineOwed = {
     octets: int?,
     kept_octets: int,
@@ -73,17 +73,92 @@ type EngineCompacted = { octets: int }
 @root_form
 type EngineCompactedSegments = { segments: int }
 
+/// THE MOST A STORE MAY HOLD, told by who writes: to weigh it is a look at each file of it. It is what it was last weighed at,
+/// with all its builds told since, and `segments` is how many of its segments that speaks for. More of them standing were
+/// written by a build that died before it told, so the store is weighed anew. It names no root: a store that lacks it is weighed
+/// once, so it empties none. Laid otherwise, it is to be kept under another name.
+@Encoded
+type EngineHolding = { octets: int, segments: int }
+
+/// How much a process writes before it tells of it again, in octets, once it told of its segment: each has so much told of it
+/// ahead, so what it leaves untold is told all the same, and a build of a thousand questions tells some few times.
+const UNTOLD_LEAST: int = 262144
+
 impl Engine {
+    /// What this process wrote since it last told so, told where it is much, or the first: to be asked in turn. A store never
+    /// weighed is told nothing.
+    fn written_told() {
+        let untold? = self.store.untold() else { return }
+        let wrote = untold.wrote.most_held()
+        if !untold.first && wrote < UNTOLD_LEAST { return }
+        let was? = self.holding() else { return }
+        self.holding_told(
+            EngineHolding {
+                octets: was.octets + wrote + if untold.first { UNTOLD_LEAST } else { 0 },
+                segments: was.segments + if untold.first { 1 } else { 0 },
+            },
+        )
+    }
+
+    /// What the store was last told to hold at most; none where it was never weighed.
+    fn holding() -> EngineHolding? { EngineHolding.from_saved(self.named_blob(holding_key())?) }
+
+    fn holding_told(now: EngineHolding) {
+        self.store.told()
+        self.store.name(holding_key(), self.store.kept(now.saved()))
+    }
+
+    /// The octets the store holds, weighed, and told as the most it holds with what others told meanwhile. This process's own
+    /// segment, where it writes none yet, is made as it tells.
+    fn weighed() -> int {
+        let was = self.holding()
+        let segments = self.store.segments() + if self.store.wrote().records == 0 { 1 } else { 0 }
+        let octets = self.store.octets()
+        self.store.in_turn(
+            () -> {
+                if self.store.untold() == null { return }
+                let now = self.holding()
+                let since = was != null && now != null
+                self.holding_told(
+                    EngineHolding {
+                        octets: octets + UNTOLD_LEAST + if since { now!.octets - was!.octets } else { 0 },
+                        segments: segments + if since { now!.segments - was!.segments } else { 0 },
+                    },
+                )
+            },
+        )
+        octets
+    }
+
+    /// Whether the store's builds told that it holds under `OUTGROWN` times what it kept, each segment of it spoken for.
+    fn told_under() -> bool {
+        let most? = self.holding() else { return false }
+        most.octets < OUTGROWN * self.compacted_octets() && self.store.segments() <= most.segments
+    }
+
     /// Whether a frontier was let go of since the store was last told whole; none where nobody told.
     fn let_go_of() -> bool? {
         let told? = self.store.named(let_go_key()) else { return null }
         told != self.store.named(compacted_key())
     }
 
+    /// What the store holds told as what is kept of it, `went` the first frontier of it let go of, none where all is kept.
+    fn held_told(went: EngineHash?) {
+        self.told_whole(went: went)
+        // each keep adds segments, so those a compaction kept stand as the measure
+        if went != null && self.store.named(standing_key()) == null { self.segments_told() }
+    }
+
     /// What the store holds now told as what is kept of it, `went` a frontier among it that is kept no more already.
     fn told_whole(went: EngineHash? = null) {
-        let held = self.store.kept(EngineCompacted { octets: self.store.octets() }.saved())
+        let octets = self.store.octets()
+        let held = self.store.kept(EngineCompacted { octets: octets }.saved())
         self.store.name(compacted_key(), held)
+        if self.store.untold() != null {
+            self.holding_told(
+                EngineHolding { octets: octets + UNTOLD_LEAST, segments: self.store.segments() },
+            )
+        }
         self.store.name(let_go_key(), went ?? held)
     }
 
@@ -114,7 +189,7 @@ impl Engine {
         let room = self.store.room()
         let short = if room < 0 { 0 } else { [spare - room, 0].max()! }
         EngineOwed {
-            octets: if short == 0 && self.let_go_of() == false { null } else { self.store.octets() },
+            octets: if short == 0 && (self.let_go_of() == false || self.told_under()) { null } else { self.weighed() },
             kept_octets: self.compacted_octets(),
             segments: self.store.segments(),
             kept_segments: self.compacted_segments(),
@@ -242,6 +317,9 @@ fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
 /// The name the time before which programs were let go of for their room is kept under. It stands through a compaction, which
 /// leaves what is dead where most beside it lives: a program let go of stays so until it runs again.
 export fn let_go_before_key() -> EngineHash { hash("let go of before".bytes()) }
+
+/// The name the most the store may hold is kept under.
+fn holding_key() -> EngineHash { hash("holding".bytes()) }
 
 /// The name how many segments the store kept at its last compaction is kept under.
 fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }

@@ -77,6 +77,29 @@ spec "a list a loop reads stands still" {
     }
     then "beside a seat the fn may write through" { same(still(reading(SEAT, writes: [false, true])), "1") }
     then "where a box the fn is lent holds it" { same(still(reading(FIRST, [cell_read(FIRST, RECORD)], [LIST])), "1") }
+    then "where a slot holds it that the loop only reads, fetched before the loop or by a turn" {
+        let load = Ins.Load(r(FIRST), r(CELL))
+        let anew = turned([], [load, cell_read(FIRST + 1, FIRST)], [LIST, Layout.Word])
+        same("${still(reading(FIRST, [load], [LIST]))} ${still(anew)}", "1 1")
+    }
+    then "where a turn reads it as a field of a record that does, or of one a field of that holds" {
+        let one = turned(
+            [],
+            [cell_read(FIRST, RECORD), cell_read(FIRST + 1, FIRST)],
+            [LIST, Layout.Word],
+        )
+        let two = turned(
+            [],
+            [cell_read(FIRST, RECORD), cell_read(FIRST + 1, FIRST), cell_read(FIRST + 2, FIRST + 1)],
+            [Layout.Boxed(BoxKind.Record), LIST, Layout.Word],
+        )
+        let way = (b: Body) -> still_lists(b)
+            .values()
+            .flatten()
+            .map("${it.from.index}: ${it.fields.length}")
+            .join(" ")
+        same("${way(one)}, ${way(two)}", "1: 1, 1: 2")
+    }
     then "through the outermost loop it does so" {
         let b = turned(
             [],
@@ -99,7 +122,60 @@ spec "a list may be written as a loop reads it" {
         same("${still(reading(SEAT, writes: [true, false]))} ${still(held)}", "0 0")
     }
     then "where nobody says what the fn may write" { same(still(reading(SEAT, writes: [])), "0") }
-    then "where it is read out of a cell" { same(still(reading(FIRST, [Ins.Load(r(FIRST), r(CELL))], [LIST])), "0") }
+    then "where the loop stores in the slot that holds it, empties it, or opens its box" {
+        let load = Ins.Load(r(FIRST), r(CELL))
+        let met = (i: Ins) -> "${still(turned([load], [cell_read(FIRST + 1, FIRST), i], [LIST, Layout.Word, LIST]))}${still(turned([], [load, cell_read(FIRST + 1, FIRST), i], [LIST, Layout.Word, LIST]))}"
+        same(
+            [
+                Ins.Store(r(CELL), r(SEAT)),
+                Ins.CallRtVoid("avra_cell_forget", [r(CELL)]),
+                Ins.CallRt(r(FIRST + 2), "avra_cell_unique", [r(CELL)]),
+            ]
+                .map(met(it))
+                .join(" "),
+            "00 00 00",
+        )
+    }
+    then "where the loop writes a box opened out of that slot before it" {
+        let b = turned(
+            [Ins.CallRt(r(FIRST), "avra_cell_unique", [r(CELL)])],
+            [
+                Ins.Load(r(FIRST + 1), r(CELL)),
+                cell_read(FIRST + 2, FIRST + 1),
+                Ins.CallRtVoid("avra_array_push", [r(FIRST), r(AT)]),
+            ],
+            [LIST, LIST, Layout.Word],
+        )
+        same(still(b), "0")
+    }
+    then "where it is a field of a record the loop writes, of one the turn makes, of one the fn may write through, or of no known place" {
+        let field = [cell_read(FIRST, RECORD), cell_read(FIRST + 1, FIRST)]
+        let written = turned(
+            [],
+            field.concat([Ins.CallRtVoid("avra_slot_set", [r(RECORD), r(AT), r(AT)])]),
+            [LIST, Layout.Word],
+        )
+        let made = turned(
+            [],
+            [
+                Ins.Call(r(FIRST + 2), "made", []),
+                cell_read(FIRST, FIRST + 2),
+                cell_read(FIRST + 1, FIRST),
+            ],
+            [LIST, Layout.Word, Layout.Boxed(BoxKind.Record)],
+        )
+        let lent = turned([], field, [LIST, Layout.Word], [false, true])
+        let anywhere = turned(
+            [],
+            [
+                called(FIRST + 2),
+                Ins.CallRt(r(FIRST), "avra_slot_get", [r(RECORD), r(FIRST + 2)]),
+                cell_read(FIRST + 1, FIRST),
+            ],
+            [LIST, Layout.Word, Layout.Word],
+        )
+        same([written, made, lent, anywhere].map(still(it)).join(" "), "0 0 0 0")
+    }
     then "where the loop writes it, or the box that holds it" {
         let write = (box) -> Ins.CallRtVoid("avra_slot_set", [r(box), r(AT), r(AT)])
         let list = turned([], [cell_read(FIRST, SEAT), write(SEAT)], [Layout.Word])
@@ -147,6 +223,14 @@ spec "a loop is laid by a list that stands still" {
     then "its cells' place fetched before the loop, and each cell read by it" {
         let b = reading(SEAT)
         same("${told(b, ["cells = load"])} ${told(b, ["call", "avra_slot_get"])}", "1 0")
+    }
+    then "and that place found by the record it is a field of, where a turn reads it anew" {
+        let b = turned(
+            [],
+            [cell_read(FIRST, RECORD), cell_read(FIRST + 1, FIRST)],
+            [LIST, Layout.Word],
+        )
+        same("${told(b, ["cells = load"])} ${told(b, ["br i1", "label %on"])}", "1 1")
     }
     then "its length fetched there too, and an index held to it" {
         let b = turned(

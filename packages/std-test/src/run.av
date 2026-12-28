@@ -25,16 +25,15 @@ const SETUP: int = 4 * LIMIT
 export type Run = { only: List<List<string>> = [], limit: int = LIMIT, setup: int = SETUP, orders: int? = null }
 
 /// A part under way: its path, the child that runs it, which of its orders that is, and a group's folder.
-type Running = { part: Part, path: List<string>, child: Child, order: int = 0, first: int? = null, folder: string? = null }
+type Running = { part: Part, path: List<string>, child: Child, order: int = 0, schedule: int = 0, first: int? = null, folder: string? = null }
 
 impl Running {
     /// What it came to, its process ended: a failure in any order but the first says how that order is run again.
     fn came_to(e: Ended) -> List<Outcome> {
         let outcomes = outcomes_of(self.path, e)
-        let schedule = avra_sched_schedule_at(self.order)
-        if !(self.part is .Case) || schedule < 1 { return outcomes }
+        if !(self.part is .Case) || self.schedule < 1 { return outcomes }
         [match o.verdict {
-            .Failed(why) -> o with { verdict: Verdict.Failed(why.concat([replayed(schedule)])) },
+            .Failed(why) -> o with { verdict: Verdict.Failed(why.concat([replayed(self.schedule)])) },
             .Held or .Elsewhere -> o,
         } for o in outcomes]
     }
@@ -89,11 +88,16 @@ impl Run {
     fn started(part: Part, at: List<string>, order: int = 0) -> Running {
         let path = at.concat([part.name()])
         match part {
-            .Case(_name, run) -> Running {
-                part: part,
-                path: path,
-                child: Child.case(self.limit, () -> case_told(run, order)),
-                order: order,
+            .Case(_name, run) -> {
+                // a run told how many orders takes them from the first, whatever one its own process is told of
+                let schedule = if self.orders == null { avra_sched_schedule_at(order) } else { order }
+                Running {
+                    part: part,
+                    path: path,
+                    child: Child.case(self.limit, () -> case_told(run, schedule)),
+                    order: order,
+                    schedule: schedule,
+                }
             },
             .Group(_name, parts) -> {
                 let folder = group_folder()
@@ -114,9 +118,9 @@ fn all_along(a: List<string>, b: List<string>) -> bool {
 }
 
 /// What a case's own process does: it runs, its tasks taken in the order the schedule draws, and tells what it came to.
-fn case_told(run: fn() -> Verdict, order: int) {
+fn case_told(run: fn() -> Verdict, schedule: int) {
     case_begun()
-    avra_sched_seed(avra_sched_schedule_at(order))
+    avra_sched_seed(schedule)
     let verdict = letting_go(run)
     Child.tell(told_of(verdict, avra_sched_settle()))
 }

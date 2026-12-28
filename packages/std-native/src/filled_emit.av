@@ -1,11 +1,11 @@
-//! A PUSH WHOSE CELL IS KNOWN, as the machine meets it (filled.av): the word stored where the cell lies, its mark where it
-//! has one, a list's new length where the push tells it. A list is made with its cells right behind it and their marks
-//! behind those (runtime/avra_box.h), every mark clear; a record is its cells, then their marks, each its filler's to write.
+//! A PUSH WHOSE CELL IS KNOWN, as the machine meets it (filled.av): the word stored where the cell lies, the marks the push
+//! writes, as few stores as hold them, and a list's new length where the push tells it. A list is made with its cells right
+//! behind it and their marks behind those (runtime/avra_box.h), every mark clear; a record is its cells, then their marks,
+//! each its filler's to write.
 use @std.ir.{Reg}
-use filled.{Fill}
+use filled.{Fill, MARK_OWNED}
 
 /// What a mark says of its cell (runtime/avra_box.h).
-const MARK_OWNED: int = 1
 const MARK_ABSENT: int = 2
 const MARK_FRAME: int = 4
 
@@ -60,14 +60,9 @@ impl Emit {
                 if counts { let _ = self.call("avra_rc_retain", [self.address_of(held)]) }
             },
             rest -> match row.takes {
-                .Never -> self.cell_filled(
-                    args[0],
-                    fill,
-                    seats[1],
-                    if row.keeps.any(it) { self.word(MARK_OWNED) } else { null },
-                ),
+                .Never -> self.cell_filled(args[0], fill, seats[1], null),
                 .Always(_) or .Present(_, _) -> {
-                    self.cell_filled(args[0], fill, seats[1], self.word(MARK_OWNED))
+                    self.cell_filled(args[0], fill, seats[1], null)
                     let _ = self.call("avra_rc_retain", [seats[1]])
                 },
                 .Counted(_, tag, counted) -> {
@@ -87,26 +82,24 @@ impl Emit {
         true
     }
 
-    /// `held` in the cell `fill` names of the box `r`, its mark `mark` where it wears one, and a list's length where it is told.
+    /// `held` in the cell `fill` names of the box `r`, its mark `mark` where only the machine knows it, the marks `fill` owes, and
+    /// a list's length where it is told.
     fn cell_filled(r: Reg, fill: Fill, held: ptr, mark: ptr?) {
         let box = self.vals[r.index]
         let record = record_box(self.layouts[r.index])
         let word = avra_llvm_int64_type(self.lc)
         let p = avra_llvm_pointer_type(self.lc)
-        let octet = avra_llvm_int8_type(self.lc)
         let cells = if record { box } else { self.stepped_to(self.struct_of([word, word, p, p, p]), box, [self.word(1)]) }
         let _ = avra_llvm_build_store(
             self.b,
             self.word_of(held),
             self.stepped_to(word, cells, [self.word(fill.cell)]),
         )
-        if record || mark != null && fill.marks {
+        let owed = fill.mark_stores(!record)
+        if mark != null || !owed.is_empty() {
             let marks = self.stepped_to(word, cells, [self.word(fill.room)])
-            let _ = avra_llvm_build_store(
-                self.b,
-                avra_llvm_build_trunc(self.b, mark ?? self.word(MARK_WORD), octet, "mark"),
-                self.stepped_to(octet, marks, [self.word(fill.cell)]),
-            )
+            if mark != null { self.marked(marks, fill.cell, 1, mark!) }
+            for s in owed { self.marked(marks, s.cell, s.octets, self.word(s.value)) }
         }
         if fill.told && !record {
             let _ = avra_llvm_build_store(
@@ -115,6 +108,13 @@ impl Emit {
                 self.list_part(box, LIST_LENGTH),
             )
         }
+    }
+
+    /// The low `octets` of `v` as the marks from `cell` on.
+    fn marked(marks: ptr, cell: int, octets: int, v: ptr) {
+        let at = self.stepped_to(avra_llvm_int8_type(self.lc), marks, [self.word(cell)])
+        let wide = LLVMIntTypeInContext(self.lc, octets * 8)
+        let _ = avra_llvm_build_store(self.b, avra_llvm_build_trunc(self.b, v, wide, "marks"), at)
     }
 
     /// `v` where the word `there` is one, and nothing where it is none.

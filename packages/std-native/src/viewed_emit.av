@@ -36,31 +36,45 @@ impl Emit {
         )
         avra_llvm_position_at_end(self.b, looked)
         let _ = avra_llvm_build_cond_br(self.b, self.may_open(list, need), opened, met)
-        let open = self.fetched(list, opened, met, [before, looked])
+        let open = self.fetched(list, box, opened, met, [before, looked])
         self.define(self.merged([none, none, box], [before, looked, opened]))
         self.opened.set(dst.index, open)
     }
 
-    /// `list`, which stands still through the loop that starts here, open for the whole of it.
-    mut fn still_opened(list: Reg) {
-        let box = self.vals[list.index]
-        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
-        let opened = avra_llvm_append_basic_block(self.lc, self.fn_val, "opened")
+    /// The list of `l`, which stands still through the loop that starts here, open for the whole of it: of no cells where it,
+    /// or a record on the way to it, is not there.
+    mut fn still_opened(l: StillList) {
         let met = avra_llvm_append_basic_block(self.lc, self.fn_val, "met")
+        mut box = self.vals[l.from.index]
+        if l.in_slot { box = self.loaded_ptr(box) }
+        mut past: List<ptr> = []
+        for k in l.fields {
+            let on = avra_llvm_append_basic_block(self.lc, self.fn_val, "on")
+            past.push(self.passed_absent(box, on, met))
+            avra_llvm_position_at_end(self.b, on)
+            box = self.loaded_ptr(self.cell_place(box, self.word(k)))
+        }
+        let opened = avra_llvm_append_basic_block(self.lc, self.fn_val, "opened")
+        past.push(self.passed_absent(box, opened, met))
+        self.opened.set(l.list.index, self.fetched(l.list, box, opened, met, past))
+    }
+
+    /// On to `there` where `box` is a box, else to `met`; the block that asks.
+    fn passed_absent(box: ptr, there: ptr, met: ptr) -> ptr {
+        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
         let before = avra_llvm_get_insert_block(self.b)
         let _ = avra_llvm_build_cond_br(
             self.b,
             avra_llvm_build_icmp(self.b, INT_NE, box, none, "there"),
-            opened,
+            there,
             met,
         )
-        self.opened.set(list.index, self.fetched(list, opened, met, [before]))
+        before
     }
 
-    /// The list or record `list` as the block `opened` fetches it on its way to `met`, where it leaves off; one of no cells
-    /// as `met` is come to from each of `past`.
-    mut fn fetched(list: Reg, opened: ptr, met: ptr, past: List<ptr>) -> OpenList {
-        let box = self.vals[list.index]
+    /// The list or record `list`, whose box is `box`, as the block `opened` fetches it on its way to `met`, where it leaves
+    /// off; one of no cells as `met` is come to from each of `past`.
+    mut fn fetched(list: Reg, box: ptr, opened: ptr, met: ptr, past: List<ptr>) -> OpenList {
         avra_llvm_position_at_end(self.b, opened)
         // a record's cells are its box, and no row asks how many it has
         let record = record_box(self.layouts[list.index])

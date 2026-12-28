@@ -3,10 +3,14 @@
 //! opened once, where the loop starts, as a loop that writes a list in place opens it (viewed.av).
 //!
 //! WHAT IS KNOWN TO STAND STILL: a list that stood before the loop, held by this body, or lent by a caller who holds it
-//! for the whole call; and a list read out of such a box. Whoever else writes it finds a second holder and copies it
-//! first, so it neither grows nor ends. A seat the body may write through is the caller's own place and is not known,
-//! nor is one nobody says the marks of; nor a list the loop itself writes or opens to write.
-use @std.ir.{BoxKind, Ins, Layout, Meets, Reg, ViewUse, rt_owns, rt_writes}
+//! for the whole call; one a slot holds that the loop only reads, for a slot is handed to nobody; and a list read out of
+//! such a box. Whoever else writes it finds a second holder and copies it first, so it neither grows nor ends. A seat the
+//! body may write through is the caller's own place and is not known, nor is one nobody says the marks of; nor a list the
+//! loop itself writes or opens to write.
+//!
+//! A turn may fetch such a list anew, out of its slot or as a field of a record that stands still: the same list each
+//! time, so it is fetched before the loop as well, and opened there.
+use @std.ir.{BoxKind, Ins, Layout, Meets, Reg, ViewUse, rt_owns, rt_sig_of}
 use native.{written_mark}
 use viewed.{loop_spans, made_places, row_meets}
 
@@ -16,23 +20,46 @@ const READS: string = "avra_slot_get"
 /// How deep a list may stand in boxes read one out of another.
 const DEEPEST: int = 4
 
+/// A list a loop opens, and the way to it from what stands before the loop: the box `from`, or the one the slot `from` holds,
+/// then a field of each record on the way.
+export type StillList = { list: Reg, from: Reg, in_slot: bool = false, fields: List<int> = [] }
+
 /// The lists of `b` each loop opens, by where the loop starts: the outermost one the list stands still through.
-export fn still_lists(b: Body) -> Map<int, List<Reg>> {
-    if b.once || !b.ins.any(it is .LoopStart) { return {} }
-    let by = StillReader { body: b, made_at: made_places(b), written: written_at(b.ins) }
+export fn still_lists(b: Body) -> Map<int, List<StillList>> {
+    let reads = if b.once { [] } else { loop_reads(b) }
+    if reads.is_empty() { return {} }
+    let made_at = made_places(b)
+    let by = StillReader { body: b, made_at: made_at, written: written_at(b.ins, made_at) }
     let spans = loop_spans(b.ins)
-    mut out: Map<int, List<Reg>> = {}
+    mut out: Map<int, List<StillList>> = {}
+    for r in reads {
+        if r.loops.any((o) -> (out.get(o) ?? []).any((l) -> l.list == r.list)) { continue }
+        for from in r.loops {
+            let way? = by.way(r.list, from, spans.get(from)!.to) else { continue }
+            out.set(from, (out.get(from) ?? []).concat([way]))
+            break
+        }
+    }
+    out
+}
+
+/// A list read in a loop, and where each loop round the read starts, the outermost first.
+type LoopRead = { list: Reg, loops: List<int> }
+
+/// The lists `b` reads the length or a cell of in a loop, a read each.
+fn loop_reads(b: Body) -> List<LoopRead> {
+    mut out: List<LoopRead> = []
     mut open: List<int> = []
     for at, i in b.ins {
         match i {
             .LoopStart -> open.push(at),
             .LoopEnd -> { let _ = open.pop() },
             .CallRt(_, _, args) -> {
-                if open.is_empty() || !reads_place(row_meets(i)) { continue }
-                let list = args[0]
-                let from? = open.find((o) -> by.stands(list, o, spans.get(o)!.to)) else { continue }
-                let lists = out.get(from) ?? []
-                if !lists.contains(list) { out.set(from, lists.concat([list])) }
+                let list? = args.first() else { continue }
+                if open.is_empty() ||
+                    b.layouts[list.index] != Layout.Boxed(BoxKind.List) ||
+                    !reads_place(row_meets(i)) { continue }
+                out.push(LoopRead { list: list, loops: open })
             },
             // a list not told of here is opened at each read, as written
             rest -> {},
@@ -50,21 +77,55 @@ fn reads_place(how: Meets) -> bool {
 type StillReader = { body: Body, made_at: List<int>, written: Map<int, List<int>> }
 
 impl StillReader {
-    /// Whether the list `r` stands still through the loop from `from` to `to`.
-    fn stands(r: Reg, from: int, to: int) -> bool {
-        self.body.layouts[r.index] == Layout.Boxed(BoxKind.List) &&
-            self.made_at[r.index] < from &&
-            self.held(r, from, to, DEEPEST)
+    /// The way to the list `r` where it stands still through the loop from `from` to `to`; none where it does not.
+    fn way(r: Reg, from: int, to: int) -> StillList? {
+        let way? = self.way_to(r, from, to, DEEPEST) else { return null }
+        way with { list: r }
     }
+
+    /// The way to the box `r`, made before the loop or fetched anew in a turn out of what stands still.
+    fn way_to(r: Reg, from: int, to: int, deep: int) -> StillList? {
+        if self.made_at[r.index] < from {
+            return if self.held(r, from, to, deep) { StillList { list: r, from: r } } else { null }
+        }
+        if self.writes_between(r, from, to) { return null }
+        match self.body.ins[self.made_at[r.index]] {
+            .Load(_, slot) -> if self.made_at[slot.index] < from && !self.writes_between(slot, from, to) {
+                StillList { list: r, from: slot, in_slot: true }
+            } else {
+                null
+            },
+            .CallRt(_, callee, args) -> {
+                if deep == 0 ||
+                    callee != READS ||
+                    self.body.layouts[args[0].index] != Layout.Boxed(BoxKind.Record) { return null }
+                let field? = self.word_of(args[1]) else { return null }
+                let way? = self.way_to(args[0], from, to, deep - 1) else { return null }
+                way with { fields: way.fields.concat([field]) }
+            },
+            rest -> null,
+        }
+    }
+
+    /// The word `r` is, where it is written out.
+    fn word_of(r: Reg) -> int? {
+        let at = self.made_at[r.index]
+        if at < 0 { return null }
+        match self.body.ins[at] { .ConstInt(_, n) -> n, rest -> null }
+    }
+
+    /// Whether `r` is written between: its box, or, where it is a slot, what it holds.
+    fn writes_between(r: Reg, from: int, to: int) -> bool { (self.written.get(r.index) ?? []).any(it > from && it < to) }
 
     /// Whether `r` is held for as long as the loop runs, by this body or by a box it holds, and the loop writes neither:
     /// so whoever else writes it copies it first.
     fn held(r: Reg, from: int, to: int, deep: int) -> bool {
-        if (self.written.get(r.index) ?? []).any(it > from && it < to) { return false }
+        if self.writes_between(r, from, to) { return false }
         let at = self.made_at[r.index]
         if at < 0 { return !written_mark(self.body.marks, r.index) }
         match self.body.ins[at] {
             .Call(_, _, _) or .CallPtr(_, _, _) or .RegionEnd(_, _) -> true,
+            .Load(_, slot) -> !self.writes_between(slot, at, to),
             .CallRt(_, callee, args) -> rt_owns(callee) || deep > 0 && callee == READS && self.held(args[0], from, to, deep - 1),
             // a box not known to be held is opened at each read
             rest -> false,
@@ -72,17 +133,37 @@ impl StillReader {
     }
 }
 
-/// Where `ins` write a box or open it to be written, by the register they do so by.
-fn written_at(ins: List<Ins>) -> Map<int, List<int>> {
+/// Where `ins` write a box or open it to be written, by the register they do so by and by what that was opened from; and
+/// where they store in a slot.
+fn written_at(ins: List<Ins>, made_at: List<int>) -> Map<int, List<int>> {
     mut out: Map<int, List<int>> = {}
-    for at, i in ins { for r in written_by(i) { out.set(r.index, (out.get(r.index) ?? []).concat([at])) } }
+    for at, i in ins {
+        mut now = written_by(i)
+        while !now.is_empty() {
+            for r in now { out.set(r.index, (out.get(r.index) ?? []).concat([at])) }
+            now = now
+                .filter(made_at[it.index] >= 0)
+                .flat_map((r) -> taken_by(ins[made_at[r.index]]))
+        }
+    }
     out
 }
 
-/// The boxes `i` writes or opens to be written.
+/// What `i` opens to be written, or the slot it loads, where it answers either.
+fn taken_by(i: Ins) -> List<Reg> {
+    match i { .CallRt(_, _, _) -> written_by(i), .Load(_, slot) -> [slot], rest -> [] }
+}
+
+/// The boxes `i` writes or opens to be written, and the slot it stores in. A slot's box is let go where its scope ends,
+/// past which no turn comes.
 fn written_by(i: Ins) -> List<Reg> {
     match i {
-        .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> [a for j, a in args if rt_writes(callee, j)],
+        .Store(slot, _) -> [slot],
+        .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> {
+            let row? = rt_sig_of(callee) else { return [] }
+            if row.writes.is_empty() || row.host is .CellRelease { return [] }
+            [a for j, a in args if j < row.writes.length && row.writes[j]]
+        },
         .Viewed(_, box, need) -> if need == ViewUse.Read { [] } else { [box] },
         .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) or .Owed(_, _) -> [],
     }

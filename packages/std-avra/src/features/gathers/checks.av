@@ -2,15 +2,17 @@
 //! is one the block's list takes. And a `collect` of a value that is neither a block nor a list.
 //!
 //! COST: one walk of each `collect` block's statements, and one read of the type of each value they leave.
-use @std.syntax.{NO_KIND, SyntaxKind, SyntaxTree}
+use @std.syntax.{NO_KIND, SyntaxKind, SyntaxMiss, SyntaxTree}
 use avra.{
     AvraCollected,
+    AvraGathered,
     parse_avra_rule_id_block,
     parse_avra_rule_id_collected,
     parse_avra_rule_id_gathered,
+    parse_avra_rule_id_list,
     parse_avra_rule_id_map,
 }
-use features.gathers.voices.{GATHERS_BLOCKLESS, empty_left}
+use features.gathers.voices.{GATHERS_BLOCKLESS, GATHERS_NESTED, empty_left}
 use leaves.{leaves_under}
 use held_as.{AvraLayers}
 use laws.{AvraFault, AvraTelling, law}
@@ -66,6 +68,29 @@ fn gathered_otherwise(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let block? = AvraCollected { tree: tree, at: e }.block() else { return [] }
     let element? = avra_element_type(t.typed.type_at(e), laying) else { return [] }
     [AvraFault { at: n, voice: apart! } for n in leaves_under(tree, AVRA_LOWERING, null, block.at) for item in [avra_element_type(t.typed.type_at(n), laying)] if item != null for apart in [t.seen.held_within(item!, element)] if apart != null]
+}
+
+/// The clash `m` of `t`, where it is a list written inside a list a `collect` of lists gathers: said as what the outer one is
+/// there. None for any other clash.
+export fn nested_said(t: AvraTypedFile, m: SyntaxMiss) -> AvraFault? {
+    let tree = t.meant.tree
+    let own? = tree
+        .subtree(m.at)
+        .find(
+            (n) -> tree.rule_of(n) == parse_avra_rule_id_list &&
+                tree.span_of(n) == tree.span_of(m.at),
+        ) else { return null }
+    let around = enclosing(tree, own)
+    let gathered? = around.find((n) -> tree.rule_of(n) == parse_avra_rule_id_gathered) else { return null }
+    let block? = around.find((n) -> tree.rule_of(n) == parse_avra_rule_id_collected) else { return null }
+    let lists = around
+        .take_while(it != gathered)
+        .filter((n) -> tree.rule_of(n) == parse_avra_rule_id_list)
+    if AvraGathered { tree: tree, at: gathered }.run() == null || lists.length != 1 { return null }
+    let laying = t.seen.laying()
+    let item? = avra_element_type(t.typed.type_at(block), laying) else { return null }
+    if avra_element_type(item, laying) == null { return null }
+    AvraFault { at: m.at, voice: GATHERS_NESTED.said({}) }
 }
 
 export impl AvraPackage {

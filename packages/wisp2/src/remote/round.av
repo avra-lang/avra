@@ -29,6 +29,7 @@ use remote.package_tests.{
     TIMED_OUT,
     judging_line,
     packages_from,
+    scheduled,
 }
 use remote.pool.{POOL, RemoteSeeker, warm_runners}
 use remote.pool_grown.{grown_for, want_enter, want_leave}
@@ -47,7 +48,15 @@ use remote.spec_verdict.{
     spec_run,
     told_green,
 }
-use remote.timings.{begun_key, first_learnt, mb_key, parsed_timings, timing_key, timing_path}
+use remote.timings.{
+    begun_key,
+    choosing_key,
+    first_learnt,
+    mb_key,
+    parsed_timings,
+    timing_key,
+    timing_path,
+}
 use remote.told_to_end.{EndEar}
 use remote.tree.{RemoteTree}
 use remote.trunk.{TrunkFollow, engine_edits}
@@ -353,7 +362,7 @@ impl RemoteRound {
         // Each worker's run holds two two-stage pipes (what it says and what it errors), and short commands need seats too.
         room_for(runners * 4 + 16)
         let short = runners - self.plan.kept_to()
-        if short > 0 {
+        if short > 0 && !self.line.waits_for_none() {
             want_enter(short)
             grown_for(short)
         }
@@ -506,6 +515,12 @@ impl RemoteRound {
         self.said_line(ran, took_ns, on)
     }
 
+    /// How many cases of `file` had a choice of which task goes on, as its run said.
+    fn cases_choosing(file: string) -> int {
+        let run? = self.done.get().find(it.file == file) else { return 0 }
+        said_at(joined_path(self.lane.root, run.log)).choosing()
+    }
+
     /// How long this round's files took kept as their last times, for the next round's order, its runners and what it says
     /// it should take.
     fn record_timings() {
@@ -515,6 +530,10 @@ impl RemoteRound {
         for file, told in self.told_of.get() {
             // one that did not build says nothing of how long it takes
             if !(self.done.get().find(it.file == file)?.verdict?.ran() ?? false) { continue }
+            let choosing = self.cases_choosing(file)
+            // under a schedule any loop is a choice, whatever its tasks
+            if self.line.schedule == null &&
+                (choosing > 0 || measured.has(choosing_key(self.package.of, file))) { measured.set(choosing_key(self.package.of, file), choosing) }
             let key = timing_key(self.package.of, file, JUDGE, self.plan.held)
             let known = measured.get(key)
             // what it found nobody had worked out is the package's, and kept apart
@@ -591,7 +610,7 @@ impl RemoteRound {
         } else {
             ""
         }
-        "${guard}${file.reads()}${judging_line(file.entry(self.package), file.is_program(), packages, compiler, !self.is_near())}"
+        "${guard}${scheduled(self.line.schedule)}${file.reads()}${judging_line(file.entry(self.package), file.is_program(), packages, compiler, !self.is_near())}"
     }
 
     /// The avra3 that judges, from a directory whose way to `packages/` is `packages`.
@@ -863,7 +882,7 @@ impl RemoteRound {
                     token: self.token,
                     follow: self.follow,
                     only: self.on,
-                    at_once: self.on != null,
+                    at_once: self.on != null || self.line.waits_for_none(),
                     left: () -> self.left_ms(),
                     beside: self.at_it,
                 },

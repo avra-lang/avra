@@ -6,8 +6,14 @@
 //! its name, until it is green over the trunk or over the tree that lands, or a line says why:
 //! `Look: <package> <file> | <why>`. One that was never run is said as that, is no green, and is owed until it has run,
 //! whatever lands meanwhile.
-use @std.io.{text_at}
+//!
+//! A FILE WHOSE CASES CHOOSE WHICH TASK GOES ON is looked at too under a schedule after each landing, the next of them in turn, so what
+//! turns on that order is found by one that says its schedule. A schedule waits for the one before it to have run whole. It takes
+//! runners that stand free alone, asks for none, and begins no file while a row runs: what it did not come to stays owed. A red under a schedule is run
+//! under it once more first, since one schedule gives one order, and a second verdict is the machine's.
+use @std.io.{cleared, list_dir, text_at, this_process}
 use @std.path.{joined_path}
+use remote.pool_grown.{is_alive}
 use remote.spec_verdict.{is_verdict}
 use remote.spec_key.{SpecLook, look_told}
 use runs.commit.{WispTree}
@@ -94,6 +100,14 @@ impl LandLooks {
         came.filter((l) -> l.word is .Red || !anew.contains(l.of))
     }
 
+    /// What is owed of the files `choosing` once those of the tree `tip` are the trunk's: each under the schedule after the last;
+    /// nothing while any is still owed under one.
+    fn scheduled(tip: WispTree, choosing: List<SpecLook>) -> List<LandLook> {
+        if self.standing(.Owed).any(it.schedule != null) { return [] }
+        let next = (self.said.map(it.of.schedule ?? 0).max() ?? 0) + 1
+        [LandLook { word: .Owed, tree: tip, of: f with { schedule: next } } for f in choosing]
+    }
+
     fn is_mended(file: SpecLook, tip: WispTree) -> bool { self.said.any((l) -> l.word is .Mended && l.of == file && l.tree == tip) }
 
     /// What is said as the files `tip`, landed with the words `messages`, become the trunk's, whose row put `off` some: each of those is
@@ -121,14 +135,28 @@ fn explained(messages: string) -> List<string> {
 /// Why nothing lands on a trunk whose files `red` were; empty where none was.
 export fn looks_refusal(red: List<SpecLook>) -> string {
     if red.is_empty() { return "" }
-    let each = ["    ${f.told()}: green over all it reads, and red as it was looked at again\n        ${LOOK} ${f.told()} | <why>" for f in red]
+    let each = ["    ${f.told()}: ${red_words(f)}\n        ${LOOK} ${f.told()} | <why>" for f in red]
     "${red.length} FILE(S) OF THE TRUNK ANSWER BOTH WAYS OVER ONE TREE, SO NOTHING LANDS ON IT:\n${each.join("\n")}\n    each is paid by that line in what lands, or by `wisp2 land <task> --looks` where it comes out green: on the trunk checkout, or in the tree that mends it"
+}
+
+/// How `f`, which was green over all it reads, was red.
+fn red_words(f: SpecLook) -> string {
+    if f.schedule == null { "green over all it reads, and red as it was looked at again" } else { "red twice as each case's tasks were taken in order by schedule ${f.schedule!}: AVRA_SCHED_SEED=${f.schedule!} runs it so" }
 }
 
 /// What is said of the files `owed`, which `begins` has run apart from this; nothing where there are none.
 export fn unlooked_told(owed: List<SpecLook>, begins: fn() -> string) -> string {
     if owed.is_empty() { return "" }
-    "!! ${owed.length} FILE(S) WERE NOT LOOKED AT AGAIN YET, so nobody knows that they are green still: ${owed.map(it.told()).join(", ")}; ${begins()}"
+    "!! ${owed.length} FILE(S) WERE NOT LOOKED AT AGAIN YET, so nobody knows that they are green still: ${owed_words(owed)}; ${begins()}"
+}
+
+/// The files `owed` by name, those under a schedule by how many they are.
+fn owed_words(owed: List<SpecLook>) -> string {
+    by_schedule(owed)
+        .map(
+            (g) -> if g.schedule == null { g.files.map(it.told()).join(", ") } else { "${g.files.length} under schedule ${g.schedule!}" },
+        )
+        .join(", ")
 }
 
 /// What the runs `runs` of `package` over the files `tree` came to, where those are the `trunk`'s or a tree's that would mend it, `err`
@@ -140,12 +168,13 @@ export fn looked(
     tree: WispTree,
     trunk: bool,
     err: fn(SpecRun) -> string,
+    schedule: int? = null,
 ) -> List<LandLook> {
     let green = if trunk { LookWord.Green } else { LookWord.Mended }
     [LandLook {
         word: if r.verdict.is_green() { green } else { .Red },
         tree: tree,
-        of: SpecLook { package: package, file: r.file },
+        of: SpecLook { package: package, file: r.file, schedule: schedule },
     } for r in runs if is_verdict(r, err(r)) && (trunk || r.verdict.is_green())]
 }
 
@@ -155,6 +184,34 @@ export fn by_package(asked: List<SpecLook>) -> Map<string, List<string>> {
     for f in asked { all.set(f.package, (all.get(f.package) ?? []).concat([f.file])) }
     all
 }
+
+/// The files `asked` by the schedule each is asked under, those as they stand first.
+export fn by_schedule(asked: List<SpecLook>) -> List<ScheduledLooks> {
+    [ScheduledLooks { schedule: s, files: asked.filter(it.schedule == s) } for s in asked.map(it.schedule).distinct().sorted_by_key((s) -> s ?? 0)]
+}
+
+/// Files looked at under one schedule, or as they stand.
+export type ScheduledLooks = { schedule: int?, files: List<SpecLook> }
+
+/// What is said of the files `red` under a schedule that were green as they ran under it again.
+export fn not_twice_told(red: List<LandLook>, again: List<LandLook>) -> string {
+    let once = red.filter((l) -> again.any(it.of == l.of && !(it.word is .Red)))
+    if once.is_empty() { return "" }
+    "!! RED ONCE AND GREEN ONCE UNDER ONE SCHEDULE, so what turned it is no order of its tasks: ${once.map(it.of.told()).join(", ")}"
+}
+
+/// Where each row that runs stands by its process, from the main checkout's root.
+const ROWS: WispPath = "build/remote/rows"
+
+fn row_at(main: WispPath, pid: string) -> WispPath { joined_path(joined_path(main, ROWS), pid) }
+
+/// Said in the main checkout `main`: this process runs a row.
+export fn row_begun(main: WispPath) { let _ = kept_or_told(row_at(main, "${this_process()}"), "") }
+
+export fn row_ended(main: WispPath) { cleared(row_at(main, "${this_process()}")) }
+
+/// Whether a row runs there; one whose process is gone does not.
+export fn row_runs(main: WispPath) -> bool { (list_dir(joined_path(main, ROWS)) catch { [] }).any((pid) -> is_alive(pid)) }
 
 /// The files `off` left in the tree at `root` by its row.
 export fn put_off_at(root: WispPath, off: List<SpecLook>) { let _ = kept_or_told(joined_path(root, PUT_OFF), off.map("${it.told()}\n").join("")) }

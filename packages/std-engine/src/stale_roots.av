@@ -1,7 +1,12 @@
 //! ROOTS NOBODY USES. A machine's store holds a root a form of what is kept, or a compiler that says no form: another
 //! form's is never opened again once its compilers are gone, so none of them clears it. The job of the root in use lets go of each
-//! one beside it that was used last `UNUSED_SECS` ago, and `PRESSED_SECS` ago where its disk is short (`kept_for`).
+//! one beside it that was used last `UNUSED_SECS` ago.
 //! One that does not say when it was used is dated as it is met: a compiler that says nothing takes the date off as it opens it.
+//!
+//! AND WHERE THE DISK IS SHORT NO AGE KEEPS A ROOT. Compilers made one after another fill a disk within a day, a root each. Where
+//! fewer than `ROOTS_ROOM` octets stand free, the ones unused longest go first, as many as held what is missing: never the job's
+//! own, nor the `ROOTS_KEPT` used last beside it, so a disk that is short whatever is done keeps those. What a root held is told by
+//! its files, since a disk may say later than now that they are free.
 //!
 //! A DATE LETS GO OF NOTHING IN USE. Every open store holds its root's `standing` shared for as long as it is open, whichever
 //! compiler opened it, so a root goes only once that file is held alone, never waited for. It is given a name no compiler opens
@@ -11,27 +16,45 @@
 //! AND ONLY A STORE GOES: a directory of its own, never a link, that holds the file its opens lock and the segments its records lie in. Whatever else wears a
 //! root's name is neither dated nor moved.
 use @std.engine.store.{EnginePath, marked_used, used_at}
-use @std.io.{is_dir, is_file, link_kind, list_dir, opened_for_append, removed_tree, renamed}
+use @std.io.{
+    is_dir,
+    is_file,
+    link_kind,
+    list_dir,
+    open_beneath,
+    opened_for_append,
+    removed_tree,
+    renamed,
+}
 use @std.path.{file_name, dir_of, joined_path}
 use @std.time.{wall_secs}
 
 /// How long what nobody uses is kept: fourteen days.
 export const UNUSED_SECS: int = 1209600
 
-/// How long it is kept where the disk is short, a program of the store itself too: a day.
+/// How long a program of the store itself is kept where the disk is short: a day.
 export const PRESSED_SECS: int = 86400
 
 /// How many octets of its disk stand free, or it is short: two gigabytes.
 export const ROOM_LEAST: int = 2000000000
 
-/// How long what nobody uses is kept on a disk with `room` octets free, less than none where nobody could say.
-export fn kept_for(room: int) -> int { if room >= 0 && room < ROOM_LEAST { PRESSED_SECS } else { UNUSED_SECS } }
+/// How many octets of its disk stand free, or roots go whatever their age: eight gigabytes.
+export const ROOTS_ROOM: int = 8000000000
+
+/// How many roots beside a job's own stay on a disk however short, the ones used last.
+export const ROOTS_KEPT: int = 2
+
+/// The roots a disk that was short had go: how many, and the octets they held.
+export type EngineRootsWent = { count: int, octets: int }
 
 /// The file of a root each open store holds shared.
 export const STANDING: string = "standing"
 
 /// The directory of a root its records lie in.
 const SEGMENTS: string = "segments"
+
+/// The directory of a root its larger blobs lie in, a file each.
+const BLOBS: string = "blobs"
 
 /// What a root let go of is named by, before its own name, until all of it is gone.
 export const GONE: string = "gone-"
@@ -41,14 +64,50 @@ export const GONE: string = "gone-"
 export fn stale_roots_let_go(own: EnginePath, unused: int = UNUSED_SECS) -> int {
     let at = dir_of(own.of)
     let names = list_dir(at) catch _ -> []
-    let beside = [joined_path(at, n) for n in names if n != file_name(own.of) && names_a_root(n)]
-        .filter(is_a_store(it))
-    for root in beside { if used_at(root) == null { marked_used(root) } }
+    let beside = roots_beside(own)
     // LICENSED input.clock: how long since a root was used, read only to let go of it
     let before = wall_secs() - unused
     let left = [joined_path(at, n) for n in names if n.starts_with(GONE)]
     beside.filter((root) -> unused_since(root, before) && let_go(root, before)).length +
         left.filter((gone) -> held_alone(gone, () -> removed_tree(gone) is .Ok(_))).length
+}
+
+/// The roots beside the one at `own`, each with a date: one that said nothing is dated now.
+fn roots_beside(own: EnginePath) -> List<string> {
+    let at = dir_of(own.of)
+    let names = list_dir(at) catch _ -> []
+    let beside = [joined_path(at, n) for n in names if n != file_name(own.of) && names_a_root(n)]
+        .filter(is_a_store(it))
+    for root in beside { if used_at(root) == null { marked_used(root) } }
+    beside
+}
+
+/// Roots beside the one at `own` let go of until `missing` octets were held by those that went, the one unused longest first, and
+/// what went. One that is open stands, and the next goes in its place.
+export fn pressed_roots_let_go(own: EnginePath, missing: int) -> EngineRootsWent {
+    let oldest = roots_beside(own).sorted_by_key(used_at(it) ?? 0)
+    mut went = EngineRootsWent { count: 0, octets: 0 }
+    for root in oldest.take([oldest.length - ROOTS_KEPT, 0].max()!) {
+        if went.octets >= missing { return went }
+        let held = octets_held(root)
+        if let_go(root, (used_at(root) ?? 0) + 1) {
+            went = EngineRootsWent { count: went.count + 1, octets: went.octets + held }
+        }
+    }
+    went
+}
+
+/// The octets of the files the root at `root` keeps its records and blobs in.
+fn octets_held(root: string) -> int {
+    [size_in(root, "${part}/${n}") for part in [SEGMENTS, BLOBS] for n in list_dir(joined_path(root, part)) catch _ -> []]
+        .sum()
+}
+
+/// How many octets the file `name` of `root` holds; none where it went meanwhile.
+fn size_in(root: string, name: string) -> int {
+    let file = open_beneath(root, name) catch _ -> { return 0 }
+    file.close()
+    file.size
 }
 
 /// Whether the root at `root` says it was last used before `before`.

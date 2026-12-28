@@ -11,17 +11,17 @@
 //! it, which holds the next landing a table measures (`commands/land_debt.av`), as does a file that was green and is looked at again
 //! (`commands/land_looks.av`).
 use @std.cli.{CliResult, Runnable, arg, argv, command, flag, option}
-use @std.io.{env, is_file, make_dirs, text_at}
+use @std.io.{make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
-use @std.process.{Exit, Streams, cmd, inherited, this_program}
+use @std.process.{this_program}
 use @std.text.{parse_int}
-use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep, wall_secs}
+use @std.time.{duration_text, ms, now_ms, sleep, wall_secs}
 use commands.backup.{backup_begun, last_backup}
 use commands.children.{bounded}
 use commands.land_ahead.{row_asked}
 use commands.land_client.{by_trunk_client}
 use commands.land_copies.{last_copies}
-use commands.land_apart.{apart_named, ended_told, ran_apart, runs_ended}
+use commands.land_apart.{apart_named, runs_ended}
 use commands.land_debt.{
     LANDS,
     LandDebt,
@@ -35,20 +35,10 @@ use commands.land_fmt.{fmt_held, sources_changed}
 use commands.land_growth.{growth_asked, growth_held, land_growth}
 use commands.land_halves.{LandProofAt, begun_again, proof_seated}
 use commands.land_held.{row_held, row_kept}
+use commands.land_looking.{looks_begun, looks_here, looks_of_trunk}
 use commands.land_kept.{LandKept, land_kept, proof_cleared, row_lock, still_told}
 use commands.land_locks.{locks_told}
-use commands.land_looks.{
-    by_package,
-    looked,
-    looks_at,
-    looks_lock,
-    looks_refusal,
-    looks_said,
-    put_off_at,
-    put_off_in,
-    unlooked_told,
-    LandLook,
-}
+use commands.land_looks.{looks_at, looks_refusal, looks_said, put_off_at, row_begun, row_ended}
 use commands.land_mac.{put_and_ready}
 use commands.land_owed.{LandOwed, suites_owed}
 use commands.land_own_way.{client_owed, land_own_way, own_way_here, own_way_judged}
@@ -59,7 +49,7 @@ use commands.land_row.{row_over}
 use commands.land_said.{LandClock, every_refusal, unsaid_told}
 use commands.land_suite.{suite_run}
 use commands.land_tree_client.{LandTreeClient}
-use commands.land_seed.{seed_owed, seed_told, seed_tried}
+use commands.land_seed.{seed_owed, seed_told}
 use commands.land_table.{
     TABLE_MOST_S,
     ceilings_line,
@@ -76,7 +66,7 @@ use commands.land_table.{
     trunk_under,
 }
 use commands.owed_lists.{owed_at, owed_growth}
-use commands.steps.{git_told, printed, run_of, told, tree_over, tree_root}
+use commands.steps.{git_told, run_of, told, tree_over, tree_root}
 use remote.ahead.{LineAhead}
 use remote.dealing.{RemoteLine}
 use remote.github.{RemoteName, pack_told}
@@ -85,18 +75,16 @@ use remote.known.{commits_tree, commits_tree_judged, main_checkout}
 use remote.landing_suites.{LandSuite, landing_own, line_judged, settled_key}
 use remote.lane.{RemoteLane}
 use remote.locks.{alone_at, lock_let_go}
-use remote.package_tests.{RemotePackage}
 use remote.pool.{COMING_S, POOL, landing_announced, lands_here}
 use remote.progress.{progress_line, twice_told, watch_progress}
 use remote.round.{rounds_out}
 use remote.runner.{Runner}
 use remote.spec_key.{SpecLook}
-use remote.timings.{timing_path}
+use remote.timings.{files_choosing, parsed_timings, timing_path}
 use remote.trunk.{TRUNK}
-use remote.wait.{detach}
 use runs.commit.{WispCommit, WispTree}
 use runs.unkept.{added_or_told}
-use runs.verdict.{SpecRun, counted}
+use runs.verdict.{counted}
 
 /// What a git command came to, both streams kept.
 type GitOut = { ok: bool, out: string, err: string }
@@ -477,6 +465,8 @@ fn land_composed(
     println("    ${named_first(main, files, WispCommit(tip))}")
     println("    ${backup_begun(tree)}\n    ${table_begun(tree, task)}")
     looks_said(main, looks_at(main).landed(files, messages, off))
+    let choosing = files_choosing(parsed_timings(text_at(timing_path()) ?? ""))
+    looks_said(main, looks_at(main).scheduled(files, choosing))
     if !looks_at(main).standing(.Owed).is_empty() || seed_owed(main) { println("    ${looks_begun(tree, task)}") }
     if !refreshed.ok {
         fail "landed ${short(base)}..${short(tip)} on ${TRUNK}, but the working tree could not be refreshed: ${refreshed.err.trim()}"
@@ -550,80 +540,6 @@ fn red_looks(main: string, tree: string, base: string, tip: string) -> Result<bo
     .Ok(true)
 }
 
-/// The files the trunk owes a look begun apart from this command, and where their words will stand.
-fn looks_begun(tree: string, task: string) -> string {
-    match detach(this_program(), ["land", task, "--looks"], tree, null) {
-        .Ok(log) -> "the files put off are looked at again in the background, and one that is red holds the next landing: ${log}",
-        .Err(why) -> "!! NOBODY LOOKS AT THE FILES PUT OFF, so they stay owed: ${why}",
-    }
-}
-
-/// Every file the trunk owes a look, and every one red there, run over it from a tree of its own: one who looks at a time.
-fn looks_of_trunk() -> Result<string, string> {
-    let tree = tree_root()?
-    let main = main_checkout(tree)?
-    let lock = looks_lock(main)
-    let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
-    alone_at(lock, "another looks at them now; it is waited for", TABLE_MOST_S)?
-    let tip = WispCommit(git_told(["rev-parse", "${TRUNK}^{commit}"])?)
-    let said = if owes_look(main) {
-        ran_apart(tree, "looks", tip, ["land", "looks", "--looks"]) catch why -> why
-    } else {
-        ""
-    }
-    lock_let_go(lock)
-    seed_tried(main, tip)
-    let red = looks_refusal(looks_at(main).standing(.Red))
-    let owed = unlooked_told(looks_at(main).standing(.Owed), () -> said)
-    let why = every_refusal([red, owed])
-    if why.is_empty() { .Ok("no file of the trunk that was green is owed a look, and none came out red") } else { .Err(why) }
-}
-
-/// Whether the trunk owes any.
-fn owes_look(main: string) -> bool {
-    let looks = looks_at(main)
-    !looks.standing(.Owed).concat(looks.standing(.Red)).is_empty()
-}
-
-/// How many runners look at once, beside a put, a table and every lane.
-export const LOOK_RUNNERS = 4
-
-/// The files red on the trunk run over the commit here, and where that is the trunk's, those it owes a look as well: what each came
-/// to is said in the main checkout. One the trunk has no more is asked for no longer.
-fn looks_here() -> Result<string, string> {
-    let lane = RemoteLane.here()?
-    let main = main_checkout()?
-    let tree = commits_tree_judged(lane.root)?
-    let tip = git_told(["rev-parse", "HEAD"])?
-    let trunk = git_told(["rev-parse", "${TRUNK}^{commit}"])? == tip
-    let looks = looks_at(main)
-    let asked = looks.standing(.Red).concat(if trunk { looks.standing(.Owed) } else { [] })
-    let stands = (f: SpecLook) -> is_file(
-        joined_path(lane.root, "${RemotePackage(f.package).dir()}/${f.file}"),
-    )
-    if trunk {
-        looks_said(
-            main,
-            [LandLook { word: .Passed, tree: tree, of: f } for f in asked if !stands(f)],
-        )
-    }
-    let left = by_package(asked.filter(stands(it)))
-    if left.is_empty() { return .Ok("no file is to be looked at again") }
-    let suites = suites_judged(
-        LandOwed { names: left.keys(), files: left.values().map(it.length), changed: 0, alike: {} },
-        tip,
-        tip,
-        LOOK_RUNNERS,
-        PROOF_MINUTES * 60 * 1000,
-        looks: left,
-    )
-    if suites.expired { println("    ${runs_ended(lane)}") }
-    let err = (r: SpecRun) -> text_at(joined_path(joined_path(lane.root, r.log), "err")) ?? ""
-    let came = [l for s in suites.each for l in looked(s.package.of, s.runs, tree, trunk, err)]
-    looks_said(main, looks_at(main).still(looks.said.length, came))
-    if suites.refused.is_empty() { .Ok(suites.said) } else { .Err(suites.refused) }
-}
-
 /// The proof cap when `--cap` is not given, in minutes: where the tree changes the code a compiler makes, it builds itself two or
 /// three times in a row, eight to ten minutes each over nothing, and a wait for runners comes before.
 export const PROOF_MINUTES = 60
@@ -646,6 +562,8 @@ fn land_row(args: CliResult) -> Result<string, string> {
     )?
     let held = row_kept(main, ".", tree, beside)
     if held != null { return .Ok(held!.told()) }
+    row_begun(main)
+    defer row_ended(main)
     let cap = cap_ms(args.option("cap"))?
     let budget = runner_budget(args.option("runners"))?
     let clock = LandClock {}
@@ -769,7 +687,7 @@ fn suites_alone(asked: string, runners: string, minutes: string) -> Result<strin
 
 /// What the suites of a landing came to: what is said where all hold, all that is refused, whether their time ran out, each that was
 /// judged, and the files green before that are to be looked at again.
-type LandSuites = {
+export type LandSuites = {
     said: string,
     refused: string,
     expired: bool,
@@ -778,7 +696,8 @@ type LandSuites = {
 }
 
 /// Every suite of `owed` run, each beside the trunk's own verdict, over `budget` runners at the most, or of each package the files
-/// `looks` alone, judged by themselves: one that is red ends no other. A shared progress line is said every 30 s, and what still runs at `cap` is stopped.
+/// `looks` alone, judged by themselves: one that is red ends no other. Each case takes its tasks in order by `schedule` where there is
+/// one, and no file is begun while `gives_way`. A shared progress line is said every 30 s, and what still runs at `cap` is stopped.
 export fn suites_judged(
     owed: LandOwed,
     base: string,
@@ -790,6 +709,8 @@ export fn suites_judged(
     ahead: LineAhead? = null,
     taken: Cell<List<RemoteName>> = Cell.new([]),
     over: fn() -> string? = () -> null,
+    schedule: int? = null,
+    gives_way: fn() -> bool = () -> false,
 ) -> LandSuites {
     let names = owed.names
     if names.is_empty() {
@@ -817,6 +738,8 @@ export fn suites_judged(
         coming: Cell.new(names),
         alike: owed.alike,
         looks: looks,
+        schedule: schedule,
+        refused: gives_way,
         most: across,
         ahead: ahead,
         landed: (land_kept(".", WispCommit(base)) catch null)?.landed() ?? "",

@@ -3,6 +3,7 @@
 //! that gathered would show. Run it with `AVRA_MEM_STATS=1` and read the
 //! peak — a window and a piece, never the body.
 use @std.net.{Conn, NetError, listen, connect, timely}
+use @std.test.{must}
 use @std.time.{secs}
 use @std.http.frame.{limits, no_bytes}
 use @std.http.http.{Request, Unrouted, Response, Stream, Pulled, text}
@@ -209,17 +210,24 @@ fn data_octets(fs: List<Frame>, id: int) -> int {
 
 fn least(a: int, b: int) -> int { if a < b { a } else { b } }
 
-fn shown() -> Result<string, NetError> {
-    let l = listen("127.0.0.1", 0)?
-    let s = served(l, () -> App { pulled: Cell.new(0) }, limits(), timing()) { app, q -> answer(app, q) }
-    spawn s.run(cores: 1)
-    defer s.stop()
-    let c = connect("127.0.0.1", l.port, secs(2))?
-    defer { let _ = c.close() }
+/// What one connection to `port` tells of a download and an upload.
+fn moved(port: int) -> Result<string, NetError> {
+    let c = connect("127.0.0.1", port, secs(2))?
+    defer must(c.close())
     c.write(preface.concat(frame_bytes(.Settings, 0, 0, no_bytes)))?
     let down = downloaded(c)?
     let up = uploaded(c)?
     .Ok("${down}\n${up}")
+}
+
+fn shown() -> Result<string, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let s = served(l, () -> App { pulled: Cell.new(0) }, limits(), timing()) { app, q -> answer(app, q) }
+    let run = spawn s.run(cores: 1)
+    let told = moved(l.port)
+    s.stop()
+    let _ = run.await?
+    told
 }
 
 match shown() { .Ok(t) -> t, .Err(e) -> "failed: ${e.describe().message}" }
