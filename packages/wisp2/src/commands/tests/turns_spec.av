@@ -1,0 +1,72 @@
+// A turn is had by one: `tools/lib/turn.sh`, which every script of the tree takes its turns by.
+use @std.test.{must, same, write_file}
+use @std.io.{env, make_dirs, removed_tree}
+use @std.path.{joined_path}
+
+/// A folder of its own for the case `name`, holding nothing.
+fn place(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/turns-spec/${name}")
+    must(removed_tree(at))
+    must(make_dirs("${at}/bin"))
+    at
+}
+
+/// What `line` says in the shell, the turns' own words read first.
+fn turned(line: string) -> string { sh(". ../../tools/lib/turn.sh; ${line}").trim() }
+
+/// The lines under `paths` that make a folder and expect it may stand already: whoever wins by that has no turn on a runner.
+fn won_by_folder(paths: string) -> string {
+    "grep -rnoE 'mkdir +[^-][^;&|]*2>' ${paths} -I --include='*' --exclude-dir=build --exclude-dir=tests --exclude-dir=kept | sed -E 's/:[0-9]+:.*//' | LC_ALL=C sort | uniq -c | awk '{ print $2, $1 }'"
+}
+
+/// Those that stand: the turn itself; the boot loop's word that a runner's scripts are being changed, which one process alone writes; and
+/// the client's build lock, made by one asker at a time under a file lock, with its sweep, which ends only what is dead, however many sweep.
+const STANDING = "../../packages/wisp2/src/remote/host/boot.sh 1\n../../packages/wisp2/src/remote/net.av 2\n../../tools/lib/turn.sh 1"
+
+spec "a turn between processes" {
+    given "two that ask, where mkdir says to both that it made the folder" {
+        let at = place("two")
+        write_file("${at}/bin/mkdir", "#!/bin/sh\n/bin/mkdir \"$@\" 2>/dev/null\nexit 0\n")
+        then "is one's alone" {
+            same(
+                turned(
+                    "chmod +x ${at}/bin/mkdir; PATH=${at}/bin:$PATH; turn_taken ${at}/t 0 && echo had; sh -c '. ../../tools/lib/turn.sh; turn_taken ${at}/t 0 && echo had too || echo not'",
+                ),
+                "had\nnot",
+            )
+        }
+    }
+    given "a turn let go of, and one whose holder is gone" {
+        let at = place("again")
+        then "is had by the next, and nothing of the one before is left" {
+            same(
+                turned(
+                    "turn_taken ${at}/t 0 && turn_over ${at}/t && turn_taken ${at}/t 0 && echo again; : & p=$!; wait $p; echo $p > ${at}/t/pid; turn_taken ${at}/t 1 && echo cleared; [ \"$(cat ${at}/t/pid)\" = $$ ] && ls ${at}",
+                ),
+                "again\ncleared\nbin\nt",
+            )
+        }
+    }
+    given "a script that ends at its first failure" {
+        let at = place("strict")
+        then "goes on past a turn let go of twice" { same(turned("set -eu; turn_over ${at}/t; turn_over ${at}/t; echo on"), "on") }
+    }
+    given "the scripts of the tree" {
+        then "take no turn by a folder they made but those that stand, each with its reason" {
+            same(
+                sh(
+                    won_by_folder(
+                        "../../tools ../../.github ../../bootstrap ../../wisp ../../wisp2 ../../packages/*/src",
+                    ),
+                ).trim(),
+                STANDING,
+            )
+        }
+        let at = place("found")
+        write_file(
+            "${at}/a.sh",
+            "if mkdir \"$l\" 2>/dev/null; then :; fi\nmkdir -p x 2>/dev/null\nmkdir \"$d/parts\"\nuntil mkdir $l 2> /dev/null; do :; done\n",
+        )
+        then "and one that does is found, where a folder made for itself is not" { same(sh(won_by_folder(at)).trim(), "${at}/a.sh 2") }
+    }
+}

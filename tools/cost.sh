@@ -24,6 +24,7 @@
 # A FILE IS READ ONLY ONCE IT IS OLDER THAN THE STAMP WINDOW (io.stamp withholds a stamp from a path
 # changed in the last two seconds), so what a run stamps never depends on how fast it began.
 . "$(dirname "$0")/lib/scratch.sh"
+. "$(dirname "$0")/lib/turn.sh"
 set -eu
 verdict=
 cause=
@@ -174,12 +175,8 @@ if [ -n "$uncounted" ]; then
         *) place="$root/build/cost-place" ;;
     esac
 fi
-if ! mkdir "$place.held" 2> /dev/null; then
-    holder=$(cat "$place.held/pid" 2> /dev/null || :)
-    if [ -n "$holder" ] && kill -0 "$holder" 2> /dev/null; then echo "cost: run $holder measures in $place"; exit 1; fi
-fi
-echo $$ > "$place.held/pid"
-scratch_also 'find "$place.held" -delete 2> /dev/null || :'
+turn_taken "$place.held" 6 || { echo "cost: run $(cat "$place.held/pid" 2> /dev/null) measures in $place"; exit 1; }
+scratch_also 'turn_over "$place.held"'
 [ ! -e "$place" ] || find "$place" -delete
 src=$place/src
 mkdir -p "$src/build"

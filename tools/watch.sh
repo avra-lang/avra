@@ -52,6 +52,7 @@
 # stdin so a hand-built one can prove this by construction.
 . "$(dirname "$0")/lib/scratch.sh"
 . "$(dirname "$0")/lib/avra_settings.sh"
+. "$(dirname "$0")/lib/turn.sh"
 tree_pids() {
     awk -v root="$1" '$2 == root { print $1 }'
 }
@@ -540,7 +541,7 @@ fi
 # KEEPS THE OLD PATH, so a worktree still running the one-slot script
 # contends for it and the two exclude each other during a rollout.
 # AND THE SLOTS ARE ENTERED IN ARRIVAL ORDER, because N slots taken by
-# `mkdir` alone is still a race: a lane running back-to-back steps
+# whoever is first is still a race: a lane running back-to-back steps
 # re-takes a slot before a waiting lane's next poll, and one lane lost
 # 161 times while queueing correctly. A waiter takes a TICKET above
 # every ticket outstanding and tries the slots only when no older
@@ -575,8 +576,7 @@ qdir=$lock.q
 mkdir -p "$qdir"
 last=$(ls "$qdir" 2>/dev/null | sort -n | tail -1)
 mine=$(( ${last:--1} + 1 ))
-while ! mkdir "$qdir/$mine" 2>/dev/null; do mine=$(( mine + 1 )); done
-echo $$ > "$qdir/$mine/pid"
+while ! turn_claimed "$qdir/$mine"; do mine=$(( mine + 1 )); done
 # Until a slot is held, the trap clears the TICKET alone: `$lock` still
 # names slot 1, and removing it here would free another lane's slot.
 # A SIGNAL TRAP THAT NEVER EXITS IS NOT A HANDLER, IT IS A DETOUR: a
@@ -627,9 +627,9 @@ while [ -z "$held" ]; do
         while [ "$n" -le "$limit" ]; do
             [ "$n" = 1 ] && cand="$lock" || cand="$lock.$n"
             if [ "$n" -gt 1 ] && [ -z "$slots" ] && ! memory_admits; then break; fi
-            if mkdir "$cand" 2>/dev/null; then held="$cand"; break; fi
+            if turn_claimed "$cand"; then held="$cand"; break; fi
             if holder_gone "$cand"; then
-                rm -rf "$cand"
+                turn_over "$cand"
                 continue
             fi
             n=$(( n + 1 ))
@@ -659,10 +659,9 @@ rm -rf "$qdir/$mine"
 # and unwatched — ONE HEAVY PROCESS AT A TIME held only as long as
 # nobody presses Ctrl-C. `pid` is unset until `"$@" &` runs below, so
 # the INT/TERM handler kills the tree only once there is one.
-scratch_also 'rm -rf "$lock"'
+scratch_also 'turn_over "$lock"'
 # LICENSED scratch_law: the machine lock's own release and words before the exit
-trap '[ -n "$pid" ] && tree_kill "$pid"; rm -rf "$lock"; echo "watch: signalled — the guarded tree was killed, the lock released" >&2; exit 143' INT TERM
-echo $$ > "$lock/pid"
+trap '[ -n "$pid" ] && tree_kill "$pid"; turn_over "$lock"; echo "watch: signalled — the guarded tree was killed, the lock released" >&2; exit 143' INT TERM
 printf '%s\n' "$*" > "$lock/cmd"
 while :; do
     said=$(start_floor_said)

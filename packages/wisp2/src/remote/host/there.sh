@@ -238,10 +238,10 @@ trunk_awaited() { # <lane>
   done
 }
 # What a line is told of its compiler before it begins, on stderr: how long it waited for the trunk's, and that it is given
-# the saved one, which is days old, where no compiler of the trunk stands.
+# the saved one, which is days old, where no compiler of the trunk stands, or none.
 given_said() {
   [ -z "$waited" ] || echo "remote: waited $waited s for the trunk's compiler"
-  [ ! -s "$TRUNKS/asked" ] || case "$(given_told)" in saved*) echo "remote: GIVEN THE SAVED COMPILER, $(($(given_told | cut -d' ' -f2) / 86400)) days old: the trunk's $(cut -c1-10 "$TRUNKS/asked") does not stand here ($(trunk_head "$(cat "$TRUNKS/asked")" | cut -d' ' -f1))" ;; esac
+  [ ! -s "$TRUNKS/asked" ] || case "$(given_told)" in saved*) echo "remote: GIVEN THE SAVED COMPILER, $(($(given_told | cut -d' ' -f2) / 86400)) days old: the trunk's $(cut -c1-10 "$TRUNKS/asked") does not stand here ($(trunk_head "$(cat "$TRUNKS/asked")" | cut -d' ' -f1))" ;; '') echo "remote: NO COMPILER STANDS HERE: neither the trunk's $(cut -c1-10 "$TRUNKS/asked") nor a saved one" ;; esac
 }
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
@@ -252,11 +252,11 @@ equipped() {
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ] || ! cmp -s "$f" "$t"; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
-# Whether the compiler <lane> is given starts here and has a store to write, asked once of each compiler. Where it does not, every
-# one a line starts ends by 2 while the line may end by 0, so no line is begun here again and the next asks another runner. A text
-# is a spec's stand-in and not judged.
+# Whether the compiler <lane> is given starts here and has a store to write, asked once of each compiler but a text, a spec's stand-in.
+# Where it does not, or none stands or is on its way, a line may end by 0 though it did nothing: none is begun here again.
 able() {
-  local c=$LANES/$1/.warm-bin/avra3 id why; [ -x "$c" ] && ! grep -Iq . "$c" || return 0
+  local c=$LANES/$1/.warm-bin/avra3 id why; [ -x "$c" ] || [ ! -s "$TRUNKS/asked" ] || case $(trunk_head "$(cat "$TRUNKS/asked")") in Building|Put) ;; *) echo "no compiler stands here, neither the trunk's nor a saved one" >> "$W/boot.log"; touch "$W/leaving"; return 1 ;; esac
+  [ -x "$c" ] && ! grep -Iq . "$c" || return 0
   id=$(stat -c "%Y %s" "$c"); [ "$(cat "$W/able" 2>/dev/null)" != "$id" ] || return 0
   why=$( (eval "$SETTINGS"; mkdir -p "$AVRA_MACHINE_STORE_DIR" && [ -w "$AVRA_MACHINE_STORE_DIR" ] && "$c" --version) 2>&1) && { echo "$id" > "$W/able"; return 0; }
   echo "the compiler given here does not start: $why" >> "$W/boot.log"; touch "$W/leaving"; return 1

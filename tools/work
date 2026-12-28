@@ -12,6 +12,7 @@ set -eu
 tools=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$tools/.." && pwd)
 . "$tools/lib/scratch.sh"
+. "$tools/lib/turn.sh"
 # a scratch every command may make its own under, gone however the run ends
 scratch_dir work_tmp
 
@@ -166,11 +167,11 @@ main_compiler() {
     git -C "$repo" fetch -q origin main || die "main-compiler: could not fetch origin/main"
     sha=$(git -C "$repo" rev-parse origin/main)
     waited=0
-    until mkdir "$lock" 2>/dev/null; do
+    until turn_claimed "$lock"; do
         holder=$(cat "$lock/pid" 2>/dev/null || :)
         [ -n "$holder" ] || { sleep 1; holder=$(cat "$lock/pid" 2>/dev/null || :); }
         if [ -z "$holder" ] || ! kill -0 "$holder" 2>/dev/null; then
-            find "$lock" -delete 2>/dev/null
+            turn_over "$lock"
             continue
         fi
         [ "$waited" -lt "${AVRA_MAINC_WAIT_S:-300}" ] || { echo "work: main-compiler: pid $holder is still building — run it again" >&2; return 75; }
@@ -178,8 +179,7 @@ main_compiler() {
         sleep 5
         waited=$((waited + 5))
     done
-    echo $$ > "$lock/pid"
-    scratch_also 'find "$lock" -delete 2>/dev/null'
+    scratch_also 'turn_over "$lock"'
     [ -e "$mt/.git" ] || git -C "$repo" worktree add -q --detach "$mt" "$sha" || die "main-compiler: no tree at $mt"
     git -C "$mt" checkout -q --detach "$sha" || die "main-compiler: $mt cannot stand at $sha"
     h=$(compiler_hash "$mt")
