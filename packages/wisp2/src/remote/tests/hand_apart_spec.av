@@ -3,6 +3,7 @@
 use @std.io.{make_dirs, removed_tree, text_at}
 use @std.path.{dir_of}
 use @std.test.{HostKind, must, same, write_file}
+use @std.text.{parse_int}
 use remote.hand.{
     HAND_BUILDS,
     HAND_END,
@@ -125,9 +126,46 @@ spec "a test that reads past what its verdict is kept by" {
                 .map((t) -> "${t.status} ${t.apart} ${t.untraced} ${t.tried_ms > 0}")
                 .join(", "),
             if apart {
-                "0 2 1 true, 0 2 1 false, 1 2 1 false, 1 2 1 true"
+                "0 2 1 true, 0 2 1 false, 1 2 1 false, 1 2 0 true"
             } else {
                 "0 0 0 false, 0 0 0 false, 1 0 0 false, 1 0 0 false"
+            },
+        )
+    }
+    then "is green by its run with no trace where the traced one does not end in its time, and what it asks for is not known then" {
+        let there = tree("trace-slow")
+        for d in ["packages/p", "packages/s/src"] { must(make_dirs("${there}/${d}")) }
+        write_file("${there}/packages/s/src/there.sh", "words")
+        let slow = HandTest {
+            dir: "packages/p",
+            line: "\$${HAND_RUNS} bash -c 'cat ../s/src/there.sh && if grep -q \"TracerPid:.*[1-9]\" /proc/self/status 2>/dev/null; then exec sleep 90; fi'",
+            found: "packages/p",
+        }
+        let t = told_at(hand_told(ran(there, [slow], 1, trace_more_s: 2)), 0)
+        must(removed_tree(there))
+        same(
+            "${t.status} ${t.apart} ${t.untraced} '${t.asked}' ${text(t.out)} ${t.took_ms() < 2000} ${t.traced_ms >= 2000 && t.traced_ms < 60000} ${t.tried_ms >= t.traced_ms}",
+            if apart { "0 2 1 '' words true true true" } else { "0 0 0 '' words true false true" },
+        )
+    }
+    then "is told red at once where it is red with nothing hidden, never traced, with how long each try took" {
+        let there = tree("red-twice")
+        must(make_dirs("${there}/packages/p"))
+        let red = HandTest { dir: "packages/p", line: "\$${HAND_RUNS} false", found: "packages/p" }
+        let all = hand_told(ran(there, [red, red with { past: true }], 1))
+        must(removed_tree(there))
+        // how many seconds is the machine's
+        let words = [0, 1].map(
+            (i) -> [w for w in text(told_at(all, i).err).split(" ") if parse_int(w) == null]
+                .join(" ")
+                .trim(),
+        )
+        same(
+            "${told_at(all, 0).status} ${told_at(all, 0).traced_ms}: ${words[0]}; ${told_at(all, 1).status} ${told_at(all, 1).traced_ms > 0}: ${words[1]}",
+            if apart {
+                "1 0: its tries took s with what its key leaves out hidden, s bare; 1 true: its tries took s traced, s bare"
+            } else {
+                "1 0: ; 1 false: "
             },
         )
     }
@@ -223,6 +261,7 @@ spec "a test that reads past what its verdict is kept by" {
             },
         )
     }
+    // what an inner hand asks for under the outer one's trace is no tree's: `!`
     then "may begin a watched run of its own: that one is told whole, and nothing of the outer one's settings" {
         let there = tree("within")
         let laid = ["packages/p/here", "packages/q/src/tests/words"]
@@ -256,7 +295,7 @@ spec "a test that reads past what its verdict is kept by" {
         must(removed_tree(there))
         same(
             "${told_at(told, 0).status} ${told_at(told, 0).apart} ${told_at(told, 0).asked}; ${inner.status} ${inner.apart} ${inner.asked}; ${text(told_at(told, 1).out).trim()}; ${told_at(told, 2).status} ${tries}",
-            if apart { "0 2 ; 0 2 packages/q/src/tests; 0; 1 2" } else { "0 0 ; 0 0 ; 0; 1 1" },
+            if apart { "0 2 !; 0 2 packages/q/src/tests; 0; 1 2" } else { "0 0 ; 0 0 ; 0; 1 1" },
         )
     }
     then "says what its runner is, the same for each" {
