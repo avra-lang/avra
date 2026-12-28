@@ -2,15 +2,22 @@
 use @std.io.{is_dir}
 use @std.process.{cmd, tool_at}
 use @std.test.{case_dir, must, same}
-use runs.own_memory.{held_watched, own_octets}
+use @std.time.{Duration, ms}
+use runs.edit.{WispEdit}
+use runs.landing.{WispLanded, WispSide}
+use runs.own_memory.{EDIT_LOOKED, held_told, held_watched, own_judged, own_octets}
 
 type Seen = { mb: int, said: string }
 
 /// What the shell line `line` was seen to hold of its own, in megabytes, and how it ended.
-fn seen(line: string) -> Seen {
+fn seen(line: string, looked: Duration = ms(200)) -> Seen {
     let most: Cell<int> = Cell.new(0)
     let ended = must(
-        held_watched(cmd(tool_at("bash", "/bin/bash"), ["-c", line]) with { cwd: case_dir() }, most),
+        held_watched(
+            cmd(tool_at("bash", "/bin/bash"), ["-c", line]) with { cwd: case_dir() },
+            most,
+            looked,
+        ),
     )
     Seen { mb: most.get() / 1048576, said: "${ended.out.stdout.trim()} ${ended.exit is .Clean}" }
 }
@@ -33,5 +40,45 @@ spec "what a program holds of its own" {
         let one = seen(mapped)
         then "leaves the file's pages out" { !is_dir("/proc/self") || one.mb < 60 }
         then "though it read them all" { same(one.said, "200 true") }
+    }
+    given "one that holds 60 MB for a tenth of a second" {
+        let line = "perl -e '\$x = \"a\" x (60 << 20); select(undef, undef, undef, 0.1)'"
+        then "is seen by the looks a build after an edit is given" { !is_dir("/proc/self") || seen(line, EDIT_LOOKED).mb >= 60 }
+    }
+}
+
+/// A build by `side` that held `own` octets of its own and `whole` with the files it maps.
+fn held_by(side: WispSide, own: int?, whole: int, edit: WispEdit = .Body) -> WispLanded { WispLanded { side: side, edit: edit, took: 1, peak: whole, done: null, own: own } }
+
+/// So many megabytes.
+fn mb(n: int) -> int { n * 1000000 }
+
+/// Whether the after's own is held, beside a before of 100 MB that mapped 600.
+fn own_held(own: int?, whole: int) -> string {
+    own_judged([held_by(.Before, mb(100), mb(700)), held_by(.After, own, whole)])
+        .map((r) -> "${r.row()} ${r.held()}")
+        .join("; ")
+}
+
+spec "what a build after an edit held, in a landing's table" {
+    then "is not refused for a large file it maps" { same(own_held(mb(104), mb(1700)), "own memory, body changed true") }
+    then "is refused for a tenth and ten megabytes more of its own, however little it maps" {
+        same(
+            "${own_held(mb(120), mb(300))}; ${own_held(mb(121), mb(300))}",
+            "own memory, body changed true; own memory, body changed false",
+        )
+    }
+    then "is refused where one of the two was not read, and has no row where neither was" {
+        same(
+            "${own_held(null, mb(300))}|${own_judged([held_by(.Before, null, 1), held_by(.After, null, 1)]).length}",
+            "own memory, body changed false|0",
+        )
+    }
+    then "is no row of the build from nothing" { own_judged([held_by(.Before, 1, 1, .First), held_by(.After, mb(99), 1, .First)]).is_empty() }
+    then "tells both beside each other" {
+        same(
+            "${held_told(mb(110), mb(1152))}; ${held_told(null, mb(1152))}",
+            "held at most 110.0 MB of its own, 1152.0 MB with the files it maps; held at most 1152.0 MB with the files it maps",
+        )
     }
 }

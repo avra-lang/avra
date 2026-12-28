@@ -53,7 +53,7 @@ use runs.commit.{WispCommit, compiler_made, compiler_of}
 use runs.counted.{WispCounted, counted_at, counted_into, counts_here}
 use runs.edit.{WispEdit, WispSource}
 use runs.graphs.{WispGraphs, wide_told}
-use runs.peak.{peak_told}
+use runs.own_memory.{EDIT_LOOKED, held_told, held_watched, own_judged}
 use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
 use runs.turns.{by_later_turns, by_turns, in_turns}
 use runs.unkept.{gone, not_kept}
@@ -106,7 +106,8 @@ export enum WispSide {
 
 /// One build of the compiler's tree: by which side, after which edit, how long it took, and the exact peak its own work record
 /// names, never a sample; none where the build left no readable record. `refused` is what the compiler said first where it built
-/// nothing, which only the before may: what lands may mend what it could not read. `counted` is what it ran, where the machine counts.
+/// nothing, which only the before may: what lands may mend what it could not read. `counted` is what it ran, where the machine counts;
+/// `own` the most one of its processes was seen to hold of its own, where the system says it.
 export type WispLanded = {
     side: WispSide,
     edit: WispEdit,
@@ -115,6 +116,7 @@ export type WispLanded = {
     done: EngineWorkDone?,
     refused: string? = null,
     counted: WispCounted? = null,
+    own: WispOctets? = null,
 }
 
 /// The exact peak a build's work record names, none where it names none.
@@ -719,17 +721,20 @@ impl WispLandingRun {
             println("  the store of the ${side.word()} is read first: ${megabytes(read)}")
         }
         let asked = leaving_work(over.asked(words), package)
+        let seen: Cell<int> = Cell.new(0)
         let built = ended(
             "the compiler, ${edit.word()}, by the ${side.word()}: it did not build",
             if self.counts { counted_into(asked, counting)? } else { asked },
+            (c) -> if edit == .First { held_watched(c, seen) } else { held_watched(c, seen, EDIT_LOOKED) },
         )?
+        let held = if seen.get() == 0 { null } else { seen.get() }
         let done = work_in(package)
         let took = took_of(built.took_ms, done)
         let counted = if self.counts { counted_at(counting) } else { null }
         // a build may leave a clean-up of the store running, which the next build would share the machine with
         let rested = over.rested("the store of the ${side.word()}")?
         println(
-            "  ${built_told(edit, undone, side)} ${pad_left(seconds(took), 9)}, its store at rest ${seconds(rested.took_ms)} later, ${peak_told(done)}${if counted == null { "" } else { ", ${counted!.told()}" }}",
+            "  ${built_told(edit, undone, side)} ${pad_left(seconds(took), 9)}, its store at rest ${seconds(rested.took_ms)} later, ${held_told(held, peak_in(done))}${if counted == null { "" } else { ", ${counted!.told()}" }}",
         )
         .Ok(
             WispLanded {
@@ -739,6 +744,7 @@ impl WispLandingRun {
                 peak: peak_in(done),
                 done: done,
                 counted: counted,
+                own: held,
             },
         )
     }
@@ -891,6 +897,7 @@ export fn landing_judged(built: List<WispLanded>, again: bool = false) -> List<M
         by: if b.refused == null { b.took } else { null },
         unmatched: if b.refused == null { null } else { "the before built nothing: ${b.refused!}" },
     } for a in afters for b in built.filter(it.side == .Before && it.edit == a.edit).take(1)]
+        .concat(own_judged(built))
         .concat(profile_rows(built, again))
 }
 

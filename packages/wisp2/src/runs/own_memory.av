@@ -4,9 +4,17 @@ use @std.io.{list_dir, text_at}
 use @std.process.{Command, Outcome, ProcessError, Ready}
 use @std.text.{parse_int}
 use @std.time.{Duration, ms, now_ms, secs, sleep}
+use measure.limit.{MeasureJudged, MeasureLimit}
+use measure.reading.{MeasureReading, MeasureSeat, octets_told}
+use runs.landing.{WispLanded}
+use runs.way.{WispOctets}
 
 /// How often it is looked at.
 const LOOKED: Duration = ms(200)
+
+/// The same of a build after an edit, which is over in a few hundred milliseconds: closer, and the build takes and runs what it does
+/// where nobody looks.
+export const EDIT_LOOKED: Duration = ms(2)
 
 /// The octets the process that `status` tells of, as the system words it, holds of its own; none where it says none.
 export fn own_octets(status: string) -> int? {
@@ -25,21 +33,60 @@ fn with_children(pid: int) -> List<int> {
 /// What the one of `pid` and those beneath it that holds the most holds of its own now, in octets; 0 where the system does not say.
 fn own_now(pid: int) -> int { [own_octets(text_at("/proc/${p}/status") ?? "") ?? 0 for p in with_children(pid)].max() ?? 0 }
 
-/// `asked` run to its end, `most` then the most any one of its processes was seen to hold of its own.
-export fn held_watched(asked: Command, most: Cell<int>) -> Result<Outcome, ProcessError> {
+/// `asked` run to its end, `most` then the most any one of its processes was seen to hold of its own, `looked` at so often.
+export fn held_watched(asked: Command, most: Cell<int>, looked: Duration = LOOKED) -> Result<
+    Outcome,
+    ProcessError,
+> {
     let began = now_ms()
     mut child = asked.start(Ready.Started, secs(10))?
     let pid = child.pid()
-    let watching = spawn watched(pid, most)
+    let watching = spawn watched(pid, most, looked)
     let ended = child.wait(asked.timeout)
     watching.cancel()
     .Ok((ended?) with { took_ms: now_ms() - began })
 }
 
 /// `most` kept as the most seen of `pid`, until this is cancelled.
-fn watched(pid: int, most: Cell<int>) {
+fn watched(pid: int, most: Cell<int>, looked: Duration) {
     while true {
-        sleep(LOOKED)
+        sleep(looked)
         most.set([most.get(), own_now(pid)].max()!)
+    }
+}
+
+/// The most a build after an edit may hold of its own beside the before's: a tenth more, and the room a small one moves by.
+const OWN_LIMIT: MeasureLimit = .Beside(110, 10000000)
+
+/// What a build held: `own`, and beside it the `whole` with the files it maps; nothing of what was not read.
+export fn held_told(own: WispOctets?, whole: WispOctets?) -> string {
+    let mine = if own == null { [] } else { ["${octets_told(own!)} of its own"] }
+    let all = if whole == null { [] } else { ["${octets_told(whole!)} with the files it maps"] }
+    let said = mine.concat(all)
+    if said.is_empty() { "what it held was not read" } else { "held at most ${said.join(", ")}" }
+}
+
+/// Each edit's after build held to what the before's held of its own, and told beside what both held with the files they map. No row
+/// where the system says neither, or where the before built nothing; the build from nothing has a ceiling of its own.
+export fn own_judged(built: List<WispLanded>) -> List<MeasureJudged> {
+    [own_row(a, b) for a in built if a.side == .After && a.edit != .First for b in built.filter(it.side == .Before && it.edit == a.edit).take(1) if b.refused == null && (a.own != null || b.own != null)]
+}
+
+fn own_row(after: WispLanded, before: WispLanded) -> MeasureJudged {
+    let whole = (b: WispLanded) -> if b.peak == null { "not read" } else { octets_told(b.peak!) }
+    MeasureJudged {
+        reading: MeasureReading {
+            seat: MeasureSeat {
+                of: .OwnMemory,
+                program: "the compiler",
+                edit: after.edit,
+                what: "with the files it maps ${whole(after)} beside ${whole(before)}, held to nothing",
+            },
+            amount: after.own ?? 0,
+            idle: true,
+        },
+        limit: OWN_LIMIT,
+        by: before.own,
+        unmatched: if after.own == null || before.own == null { "what one of the two held of its own was not read" } else { null },
     }
 }
