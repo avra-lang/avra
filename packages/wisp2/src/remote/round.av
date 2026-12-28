@@ -47,7 +47,7 @@ use remote.spec_verdict.{
     spec_run,
     told_green,
 }
-use remote.timings.{alone_key, begun_key, first_learnt, parsed_timings, timing_key, timing_path}
+use remote.timings.{begun_key, first_learnt, mb_key, parsed_timings, timing_key, timing_path}
 use remote.told_to_end.{EndEar}
 use remote.tree.{RemoteTree}
 use remote.trunk.{TrunkFollow, engine_edits}
@@ -141,8 +141,8 @@ export type RemoteRound = {
     told_of: Cell<Map<string, HandTold>> = Cell.new({}),
     // whether what a file missed of all its key leaves out was told: a package says it once
     missed: Cell<bool> = Cell.new(false),
-    // the files this round that a runner had no room for among others, or that ran out their time
-    crowded: Cell<List<string>> = Cell.new([]),
+    // how many MB each build of this round held, by the key they are kept under
+    held_mb: Cell<Map<string, int>> = Cell.new({}),
     compiler_ms: Cell<int> = Cell.new(0),
     // the per-file lines and what was kept, said as it goes; false keeps the answer to its compact verdict
     verbose: bool = false,
@@ -169,8 +169,8 @@ type RoundPlan = {
     asked: int = 1,
     ms: Map<string, int> = {},
     moved: List<string> = [],
-    // the files a runner builds with no other beside them
-    alone: List<string> = [],
+    // how many MB each file's build held last, by its path, and that of the first on a runner under none
+    mb: Map<string, int> = {},
     // what the first file on a runner is expected to take beyond its own time, in milliseconds
     first_ms: int = 0,
 }
@@ -234,7 +234,7 @@ impl RemoteRound {
         let owed = if known == 0 { self.files } else { self.files.filter((f) -> !told.any(it.file == f.file.of)) }
         if owed.is_empty() { return self.judged() }
         let plan = (self with { files: owed }).planned(most)
-        let round = self with { plan: plan, files: timed_order(owed, plan.ms, plan.alone), line: if self.shares { self.line } else { self.own_line() } }
+        let round = self with { plan: plan, files: timed_order(owed, plan.ms), line: if self.shares { self.line } else { self.own_line() } }
         // however it ends, what it knows by then is kept
         defer { kept_at_end("what ${self.package.of} came to", () -> round.kept_or_later()) }
         if self.progress { println("  ${round.expected()}") }
@@ -301,11 +301,13 @@ impl RemoteRound {
             name: self.package.of,
             files: files.length,
             first_ms: self.plan.first_ms,
+            first_mb: self.plan.mb.get("") ?? 0,
             left: Cell.new(
                 [LineFile {
                     at: i,
                     ms: expected_ms(f.file.of, self.plan.ms),
-                    test: self.test_of(f) with { alone: self.alone || self.plan.alone.contains(f.file.of) },
+                    test: self.test_of(f) with { alone: self.alone },
+                    mb: self.plan.mb.get(f.file.of) ?? 0,
                     host: f.host,
                     needs: f.needs,
                 } for i, f in files],
@@ -403,11 +405,12 @@ impl RemoteRound {
         let elsewhere: List<RemoteName?> = [null]
         let kept = if warm.first()?.builds ?? true { names } else { elsewhere.concat(names) }
         let on = kept.take(runners)
-        let alone = [f.file.of for f in self.files if measured.has(alone_key(self.package.of, f.file.of, JUDGE))]
+        mut mb: Map<string, int> = {}
+        for of in self.files.map(it.file.of).concat([""]) { mb.set(of, measured.get(mb_key(self.package.of, of, JUDGE)) ?? 0) }
         let first = measured.get(begun_key(self.package.of, JUDGE, held)) ?? measured.get(
             begun_key(self.package.of, JUDGE, !held),
         )
-        RoundPlan { on: on, held: held, runners: runners, asked: most, ms: ms, moved: moved, alone: alone, first_ms: first ?? ms.values().max() ?? UNTIMED_MS }
+        RoundPlan { on: on, held: held, runners: runners, asked: most, ms: ms, moved: moved, mb: mb, first_ms: first ?? ms.values().max() ?? UNTIMED_MS }
     }
 
     /// The room this round asks of a runner that is `elected` to build the tree's own avra3, or that judges by the one another
@@ -525,7 +528,7 @@ impl RemoteRound {
         let begun = begun_key(self.package.of, JUDGE, self.plan.held)
         let first = first_learnt(measured.get(begun), self.firsts.get().values())
         if first != null { measured.set(begun, first!) }
-        for file in self.crowded.get() { measured.set(alone_key(self.package.of, file, JUDGE), 1) }
+        for key, mb in self.held_mb.get() { measured.set(key, mb) }
         let _ = kept_or_told(path, ["${k}\t${v}" for k, v in measured].join("\n") + "\n")
     }
 
@@ -760,7 +763,10 @@ impl RemoteRound {
                 "  ${self.package.of} ${file.file.of} was ended for memory after ${duration_text(t.took_ms())} on ${runner.name.of}",
             )
         }
-        if t.again > 0 || short || ran.status == TIMED_OUT { self.crowded.push(file.file.of) }
+        if t.peak_mb > 0 {
+            let key = mb_key(self.package.of, if told.first { "" } else { file.file.of }, JUDGE)
+            self.held_mb.put(key, [self.held_mb.get().get(key) ?? 0, t.peak_mb].max()!)
+        }
         self.told(
             ran with { host: told.seat.host, on: runner.name.of },
             t.took_ms() * 1000000,
@@ -943,14 +949,10 @@ export fn capped_runners(n: int) -> int { [n, POOL.length].min() ?? POOL.length 
 /// `files` the longest first by what each is expected to take, `ms` by its path; those never timed before them, as they
 /// stand, since any of them may be the longest (LPT; Graham 1969). Before all of them those that read the tree's sources: any
 /// piece laid may turn one red, and it is told minutes before the rest.
-export fn timed_order(files: List<RemoteTest>, ms: Map<string, int>, alone: List<string> = []) -> List<
-    RemoteTest,
-> {
+export fn timed_order(files: List<RemoteTest>, ms: Map<string, int>) -> List<RemoteTest> {
     let early = files.filter((f) -> !f.reads.is_empty())
-    let others = files.filter((f) -> f.reads.is_empty())
-    let rest = others.filter((f) -> !alone.contains(f.file.of))
+    let rest = files.filter((f) -> f.reads.is_empty())
     early
-        .concat(others.filter((f) -> alone.contains(f.file.of)))
         .concat(rest.filter((f) -> !ms.has(f.file.of)))
         .concat(rest.filter((f) -> ms.has(f.file.of)).sorted_by_key((f) -> -(ms.get(f.file.of) ?? 0)))
 }

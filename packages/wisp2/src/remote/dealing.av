@@ -28,6 +28,7 @@ use remote.hand.{
 }
 use remote.job.{RemoteEars, RemoteJob}
 use remote.late.{late_at}
+use remote.memory.{ceiling_for}
 use remote.needed.{LineNeeds}
 use remote.openers.{LineOpeners}
 use remote.places.{PlaceWait, PlacesWaited}
@@ -41,11 +42,13 @@ export const BEGUN = 3
 
 /// A file nobody has: its place among its package's own, what it is expected to take in milliseconds, how a runner runs it,
 /// the one host it runs on, where it has one, and the tools it needs there.
-export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null, needs: List<string> = [] }
+/// and how many MB its build held last, 0 where none was told.
+export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null, needs: List<string> = [], mb: int = 0 }
 
 /// A file taken and not told of: the runner that has it, when it was given it, from when on it is late, and what stands at it there,
 /// where that runner was asked.
-export type LineRunning = { on: string, file: LineFile, since_ms: int, late_ms: int, doing: string = "" }
+/// and how many MB its build is held to want, 0 once it is built.
+export type LineRunning = { on: string, file: LineFile, since_ms: int, late_ms: int, doing: string = "", mb: int = 0 }
 
 /// A file red on one runner while another still has it, and until when that one is waited for.
 type LineRed = { file: LineFile, told: LineTold, until_ms: int }
@@ -68,6 +71,8 @@ export type LinePackage = {
     files: int,
     // what its first file on a runner is expected to take beyond its own time, in milliseconds
     first_ms: int,
+    // how many MB that one's build held last, 0 where none was told
+    first_mb: int = 0,
     left: Cell<List<LineFile>>,
     hears: fn(int, LineTold) -> Result<bool, string>,
     lost: fn(int, Runner) -> void,
@@ -480,7 +485,7 @@ impl RemoteLine {
     /// alone before they are expected.
     fn chosen(runner: string?, width: int) -> LinePackage? {
         let now = now_ms()
-        let waiting = self.waiting(runner)
+        let waiting = self.roomy(self.waiting(runner), runner)
         let owed = owed_by(waiting)
         let of = (all: List<LinePackage>) -> {
             let at? = next_of([self.left_for(p, runner, now, owed) for p in all], width) else { return null }
@@ -650,7 +655,10 @@ impl RemoteLine {
         let on = seat.runner.name.of
         while true {
             let package? = self.next(on, width) else { return self.begun_again(on, width) }
-            let file? = package.left.get().find((f) -> self.fits(f, on)) else { return null }
+            let file? = package
+                .left
+                .get()
+                .find((f) -> self.fits(f, on) && self.has_memory(package, f, on)) else { return null }
             package.left.set(package.left.get().filter(it.at != file.at))
             if file.host != null && file.host != seat.host {
                 package.elsewhere(file.at, seat.host)
@@ -672,6 +680,7 @@ impl RemoteLine {
         let now = now_ms()
         let stand = package.stands.get().get(runner)
         let first_ms = package.first_at(now)
+        let mb = package.wants_mb(file, runner)
         if package.stands.get().is_empty() { package.begun_ms.set(now) }
         if stand == null {
             package.stands.put(
@@ -686,11 +695,13 @@ impl RemoteLine {
             file: file,
             since_ms: now,
             late_ms: late_at(now, built + (before.sum() ?? 0) / width + file.ms),
+            mb: mb,
         }
+        let given = file with { test: file.test with { ceiling_mb: ceiling_for(mb) } }
         package.running.put(file.at, package.on_runners(file.at).concat([has]))
         LineTaken {
             package: package,
-            file: self.ahead?.timed(runner, package.name, file) ?? file,
+            file: self.ahead?.timed(runner, package.name, given) ?? given,
             first: stand == null,
         }
     }
@@ -730,7 +741,8 @@ impl RemoteLine {
                 read = whole
                 for at in built_told(fresh) {
                     let taken? = on.get(at) else { continue }
-                    taken.package.stood(seat.runner.name.of)
+                    taken.package.built(taken.file.at, seat.runner.name.of)
+                    if taken.first { taken.package.stood(seat.runner.name.of) }
                 }
                 for d in doing_told(fresh) {
                     let taken? = on.get(d.at) else { continue }
@@ -791,12 +803,11 @@ impl RemoteLine {
         if end { .Ok(!full) } else { .Ok(false) }
     }
 
-    /// The files a runner on `seat` that has `on` is owed now: none while one of them is built alone, since no other begins before
-    /// that one is told.
+    /// The files a runner on `seat` that has `on` is owed now.
     fn owed(on: List<LineFile>, seat: LineSeat, width: int) -> List<LineTaken> {
         mut has = on
         mut all: List<LineTaken> = []
-        while !has.any(it.test.alone) && is_owed(has.map(it.ms), width) {
+        while is_owed(has.map(it.ms), width) {
             let t? = self.taken(seat, width) else { return all }
             has.push(t.file)
             all.push(t)
@@ -859,7 +870,7 @@ impl RemoteLine {
             sleep(ms(PLACES_LOOKED_MS))
             let now = now_ms()
             let on = self.files_at(runner)
-            let free = if on.any(it.file.test.alone) { width - 1 } else { width - on.length }
+            let free = width - on.length
             if free > 0 { self.places.add(self.waits_for(runner, on, width), free, now - last) }
             last = now
         }
@@ -874,9 +885,9 @@ impl RemoteLine {
     /// What a place of `runner` that has none of the files `on` waits for.
     fn waits_for(runner: string, on: List<LineRunning>, width: int) -> PlaceWait {
         if !self.equipped.get().contains(runner) { return .Compiler }
-        if on.any(it.file.test.alone) { return .Alone }
         let waiting = self.waiting(runner)
         if waiting.is_empty() { return if self.coming.get().is_empty() { .Nothing } else { .Coming } }
+        if self.roomy(waiting, runner).is_empty() { return .Beside }
         if self.chosen(runner, width) != null { return .Given }
         if waiting.any((p) -> self.waits_ahead(p, runner)) { return if self.ahead?.is_made() == true { .Making } else { .Laying } }
         if waiting.any(
@@ -964,7 +975,7 @@ export fn fullness(worked: int, held: int, waited: List<int>) -> string {
 }
 
 /// The lines that give the files of `on`, each by its place in the run.
-fn entries(on: Map<int, LineTaken>) -> string { "\n${[hand_entry(at, t.file.test, t.first) for at, t in on].join("")}" }
+fn entries(on: Map<int, LineTaken>) -> string { "\n${[hand_entry(at, t.file.test) for at, t in on].join("")}" }
 
 /// `said` given to the run `job` to read. One that did not come is given again, and one that came twice is read once.
 fn gave(job: RemoteJob, said: string) {

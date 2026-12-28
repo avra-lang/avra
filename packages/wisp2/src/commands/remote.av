@@ -5,7 +5,7 @@
 //!
 //!     wisp2 remote run <task> "<line>"           the line, in this tree, there; its words and its status
 //!     wisp2 remote test <task> <package> [--runners n] [--here] [--beside <log>] [--wait]
-//!                                                a package's specs and program tests, dealt to the runners that hold the trunk's
+//!                                                a package's specs and program tests, named by it or by its path, dealt to the runners that hold the trunk's
 //!                                                answers, as many as pay for themselves and no more than n, or run by this machine;
 //!                                                a file that counts no case did not run, and is never green
 //!     wisp2 remote test <task> <package> <file>... a near run: those files alone, by the trunk's compiler, which knows the library
@@ -55,7 +55,7 @@ use remote.placing.{has_disk}
 use remote.pool.{POOL, RemoteSeeker, ending_said}
 use remote.net.{run_called}
 use remote.room.{RemoteRoom, RemoteStore}
-use remote.package_tests.{RemotePackage}
+use remote.package_tests.{TestsAsked}
 use remote.round.{RemoteRound}
 use remote.runner.{Runner}
 use remote.save.{saved as saved_tree}
@@ -117,19 +117,26 @@ impl Runnable for RemoteCmd {
                     follow,
                 ),
             ),
-            .Test -> ended_by_remote(
-                args,
-                (store, follow) -> tested(
-                    words,
-                    store,
-                    if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
-                    args.option("beside"),
-                    args.has_flag("own_compiler"),
-                    args.has_flag("fixed_point"),
-                    verbose,
-                    follow,
-                ),
-            ),
+            .Test -> {
+                // held to the tree before anything is begun, so a wrong word is heard where it was given
+                let asked = tests_asked(words) catch why -> {
+                    eprintln("remote test: ${why}")
+                    return REFUSED
+                }
+                ended_by_remote(
+                    args,
+                    (store, follow) -> tested(
+                        asked,
+                        store,
+                        if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
+                        args.option("beside"),
+                        args.has_flag("own_compiler"),
+                        args.has_flag("fixed_point"),
+                        verbose,
+                        follow,
+                    ),
+                )
+            },
             .Wait -> waited(words),
             .Cancel -> told("remote cancel", "what this lane runs, stopped", () -> cancelled(words)),
             .List -> if args.has_flag("copies") {
@@ -381,9 +388,12 @@ fn ran(
 /// The most runners `asked` names: every one of the pool where it is empty, and none a number of them where it is no number.
 fn most_runners(asked: string) -> int { if asked.is_empty() { POOL.length } else { parse_int(asked) ?? 0 } }
 
-/// The tests of the package `words` name, over `count` runners at the most, or here where that is none; verbose where asked.
+/// What `words` ask of the tree this is run in.
+fn tests_asked(words: List<string>) -> Result<TestsAsked, string> { TestsAsked.read(words, (RemoteLane.here()?).root) }
+
+/// The tests `asked`, over `count` runners at the most, or here where that is none; verbose where asked.
 fn tested(
-    words: List<string>,
+    asked: TestsAsked,
     store: RemoteStore,
     count: int?,
     beside: string,
@@ -394,19 +404,12 @@ fn tested(
 ) -> CmdEnd {
     if verbose { println("\n  ✦ remote test  a package's tests, over runners\n") }
     let began = now_ns()
-    let errand = RemoteErrand.read(words) catch why -> {
-        if verbose { println("  ✗ ${why}\n") }
-        return CmdEnd {
-            status: 1,
-            message: test_report(words.first() ?? "", 1, NO_RUNS, [], wake_log(), why),
-        }
-    }
-    let package = errand.words.first() ?? ""
-    let round = RemoteRound.of(RemotePackage(package), store) catch why -> {
+    let package = asked.package.of
+    let round = RemoteRound.of(asked.package, store) catch why -> {
         if verbose { println("  ✗ ${why}\n") }
         return CmdEnd { status: 1, message: test_report(package, 1, NO_RUNS, [], wake_log(), why) }
     }
-    let named = errand.words.drop(1)
+    let named = asked.named
     let round = (if named.is_empty() { .Ok(round) } else { round.named(named) }) catch why -> {
         if verbose { println("  ✗ ${why}\n") }
         return CmdEnd { status: 1, message: test_report(package, 1, NO_RUNS, [], wake_log(), why) }

@@ -14,6 +14,10 @@ const STORE_TOLD: string = "AVRA_MACHINE_STORE_DIR"
 /// Where a system shows each process that stands; a Mac shows none.
 const PROCESSES: WispPath = "/proc"
 
+/// Where a process's `stat` line says how much memory it has, and where its environment ends, counted past its name.
+const MEMORY_AT: int = 20
+const ENVIRONMENT_ENDS_AT: int = 48
+
 /// How often it is looked, and how far apart: a minute in all, where a job takes seconds.
 const REST_LOOKS: int = 600
 
@@ -21,22 +25,38 @@ const REST_LOOKED: Duration = ms(100)
 
 /// Whether no process is over the store at `store` any more, after `looks` at the most. A job stands before the one that started it ends,
 /// so each look sees one of the two but where the first ends or the second begins while it is taken: two in a row are to find none.
-export fn store_at_rest(store: WispPath, looks: int = REST_LOOKS, apart: Duration = REST_LOOKED) -> bool {
+export fn store_at_rest(
+    store: WispPath,
+    looks: int = REST_LOOKS,
+    apart: Duration = REST_LOOKED,
+    processes: WispPath = PROCESSES,
+) -> bool {
     for _look in 0..looks {
-        if unheld(store) { return true }
+        if unheld(store, processes) { return true }
         sleep(apart)
     }
-    unheld(store)
+    unheld(store, processes)
 }
 
-fn unheld(store: WispPath) -> bool { holders(store).is_empty() && holders(store).is_empty() }
+fn unheld(store: WispPath, processes: WispPath) -> bool { holders(store, processes).is_empty() && holders(store, processes).is_empty() }
 
-/// The processes that were told `store` as theirs: those of another user and those that have ended tell nothing.
-fn holders(store: WispPath) -> List<string> {
+/// The processes that were told `store` as theirs, and those that may have been and cannot say yet: those of another user and those that
+/// have ended tell nothing.
+fn holders(store: WispPath, processes: WispPath) -> List<string> {
     let told = "${STORE_TOLD}=${store}"
-    (list_dir(PROCESSES) catch []).filter(
-        (p) -> (text_at("${PROCESSES}/${p}/environ") ?? "").split(from_codepoint(0)).contains(told),
+    (list_dir(processes) catch []).filter(
+        (p) -> {
+            let said? = text_at("${processes}/${p}/environ") else { return false }
+            if said.is_empty() { becomes_another(text_at("${processes}/${p}/stat") ?? "") } else { said.split(from_codepoint(0)).contains(told) }
+        },
     )
+}
+
+/// Whether the process whose `stat` line is `told` is between two programs: it has memory, and its environment stands nowhere in it yet.
+/// One that has ended has no memory, nor has a thread of the system's own.
+fn becomes_another(told: string) -> bool {
+    let words = (told.split(") ").last() ?? "").trim().split(" ")
+    (words.get(MEMORY_AT) ?? "0") != "0" && words.get(ENVIRONMENT_ENDS_AT) == "0"
 }
 
 impl WispLandingSide {

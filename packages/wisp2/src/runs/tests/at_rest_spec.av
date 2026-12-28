@@ -1,7 +1,8 @@
 // A side's store left at rest: each process that has it from the build that started it is waited for, and another store's is not.
-use @std.io.{exists, is_dir}
+use @std.io.{exists, is_dir, make_dirs, write_text}
 use @std.process.{Child, Ready, Streams, cmd, inherited, tool}
 use @std.test.{case_dir, must, same}
+use @std.text.{repeat}
 use @std.time.{ms, secs}
 use runs.at_rest.{store_at_rest}
 use runs.unkept.{gone}
@@ -21,12 +22,33 @@ fn job(store: string, script: string) -> Child {
     )
 }
 
-/// Whether the store at `own` is at rest at the first look, and once a job over the one at `at` was stopped.
-fn rested(own: string, at: string) -> string {
+/// Whether the store at `own` is at rest within `looks` while a job over the one at `at` goes on, and once that was stopped.
+fn rested(own: string, at: string, looks: int) -> string {
     mut over = job(at, GOES_ON)
-    let first = store_at_rest(own, looks: 0)
+    let first = store_at_rest(own, looks: looks)
     let _ = over.stop()
     "${first} ${store_at_rest(own)}"
+}
+
+/// Whether the store "s" is at rest beside one process, whose environment reads empty, with `memory` and an environment that
+/// ends at `ends`: laid by hand as a system shows it.
+fn rests_beside(memory: string, ends: string) -> bool {
+    let shown = case_dir()
+    let one = "${shown}/71"
+    must(make_dirs(one))
+    must(write_text("${one}/environ", ""))
+    must(
+        write_text(
+            "${one}/stat",
+            "71 (a (b) c) R ${repeat("1 ", 19)}${memory} ${repeat("1 ", 27)}${ends} 0",
+        ),
+    )
+    store_at_rest("s", looks: 0, processes: shown)
+}
+
+spec "a process whose environment reads empty" {
+    then "may hold the store while it goes from one program to the next" { same("${rests_beside("4096", "0")}", "false") }
+    then "holds none where it was given an empty one, or has ended" { same("${rests_beside("4096", "8192")} ${rests_beside("0", "0")}", "true true") }
 }
 
 // only a system that shows whose store a process is over has any of this
@@ -34,7 +56,7 @@ if is_dir("/proc/self") {
     spec "a store with a job beside its builds" {
         then "is at rest once that has ended, and not before" {
             let at = "${case_dir()}/ends"
-            same(rested(at, at), "false true")
+            same(rested(at, at, looks: 0), "false true")
         }
         then "is waited for while the job goes on" {
             let at = "${case_dir()}/counts"
@@ -48,7 +70,7 @@ if is_dir("/proc/self") {
             let _ = over.stop()
             same("${there}", "false")
         }
-        then "waits for no other store's, though its name begins alike" { same(rested("${case_dir()}/own", "${case_dir()}/own.checks"), "true true") }
+        then "waits for no other store's, though its name begins alike" { same(rested("${case_dir()}/own", "${case_dir()}/own.checks", looks: 100), "true true") }
     }
     spec "a store whose laying has just ended" {
         then "is let go of at once, for the job that laying started has ended as well" {

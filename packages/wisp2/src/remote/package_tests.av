@@ -1,12 +1,14 @@
 //! A PACKAGE'S TESTS: its files of specs and the programs a proof stands beside, and the compiler that judges them.
-use @std.io.{cleared, is_file, read_bytes, text_at}
-use @std.path.{dir_of, joined_path, relative_path}
+use @std.io.{cleared, is_file, list_dir, read_bytes, text_at}
+use @std.path.{dir_of, joined_path, normalized, relative_path}
 use @std.test.{HostKind, PROOF_KINDS}
 use @std.time.{now_ns}
+use @std.validate.{nearest}
 use commands.steps.{git_said}
 use remote.hand.{HAND_BUILDS, HAND_RUNS, HAND_TIMED, made_mark}
 use remote.lane.{RemoteLane}
 use remote.round.{RemoteSized}
+use remote.task.{RemoteErrand, RemoteTask}
 use runs.commit.{WispCommit}
 
 /// A package by its directory under `packages/`, and a file of one by its path in that.
@@ -91,7 +93,43 @@ export const SPEC_SECS = 900
 
 export const SPEC_BUILD_SECS = 2400
 
+/// What a test was asked of, held to the tree: the task it serves, a package that is there, and words that each name a file of its tests.
+export type TestsAsked = { task: RemoteTask, package: RemotePackage, named: List<string> }
+
+impl TestsAsked {
+    /// What `words` ask of the tree at `root`.
+    static fn read(words: List<string>, root: string) -> Result<TestsAsked, string> {
+        let errand = RemoteErrand.read(words)?
+        let package = RemotePackage.asked(errand.words.first() ?? "", root)?
+        let named = errand.words.drop(1)
+        let _ = package.named(package.tests(root)?, named)?
+        .Ok(TestsAsked { task: errand.task, package: package, named: named })
+    }
+}
+
 impl RemotePackage {
+    /// The package of the tree at `root` that `word` names, or whose directory it is the path of.
+    static fn asked(word: string, root: string) -> Result<RemotePackage, string> {
+        let path = normalized(word)
+        let inside = path.strip_prefix("${root}/") ?? path
+        let name = inside.strip_prefix("packages/") ?? inside
+        let stands = (n: string) -> !n.starts_with(".") &&
+            is_file(joined_path(root, "packages/${n}/avra.toml"))
+        if stands(name) { return .Ok(RemotePackage(name)) }
+        let held = list_dir(joined_path(root, "packages")) catch e -> { fail e.describe().message }
+        let names = held.filter(stands)
+        let near = names.find(it.ends_with("-${name}")) ?? nearest(name, names)
+        fail "no package is `${word}`: ${if near == null { "it is named as its folder under packages/ is" } else { "`${near!}` is the nearest" }}"
+    }
+
+    /// Those of its tests `files` that `words` name, each by its path or a part of that; refused where one names none.
+    fn named(files: List<RemoteTest>, words: List<string>) -> Result<List<RemoteTest>, string> {
+        let names = (f: RemoteTest, word: string) -> "${self.dir()}/${f.file.of}".contains(word)
+        let lost = words.filter((w) -> !files.any((f) -> names(f, w)))
+        if !lost.is_empty() { fail "no test of ${self.of} is named by ${lost.join(", ")}" }
+        .Ok(files.filter((f) -> words.any((w) -> names(f, w))))
+    }
+
     fn dir() -> string { "packages/${self.of}" }
 
     /// Its tests in the tree at `root`, by what git lists of it.
@@ -129,7 +167,7 @@ impl RemotePackage {
         for f in listed {
             if !f.is_empty() && is_file(joined_path(root, f)) { files.set(program_of(f), true) }
         }
-        if files.is_empty() { fail "`${self.of}` has no test: name a package under packages/" }
+        if files.is_empty() { fail "`${self.of}` has no test" }
         let sized = [RemoteSized {
             test: RemoteTest {
                 file: RemoteSpecFile(relative_path(self.dir(), f)),
