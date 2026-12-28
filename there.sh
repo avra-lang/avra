@@ -504,54 +504,6 @@ leaned() { # <compiler> <root> <dir>
   alone "$3" env AVRA_MACHINE_STORE_DIR="$3" "$1" --collect --force --less
   du -scm "$3/engine3/$2/blobs" "$3/engine3/$2/segments" | tail -n 1 | cut -f1
 }
-# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, checked, linked whole and as a development
-# build, whose objects an edit's build links; and of each package the lanes ask most of one spec, the one of the whole package
-# where it has it, else the first; and each tool that runs a generator for the compiler's build. A tool's build is kept by where
-# the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
-# one build by a copy that ends in <word> asks for all of them. It fails at the first that does not build.
-pooled_built() { # <compiler> <dir> <scratch> <word>
-  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" HELD_BY_ALL="$SETTINGS" bash -c '
-    eval "$HELD_BY_ALL"
-    [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
-    cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
-    export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
-    built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
-    specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
-    built packages/avra3 packages/avra3 link=whole; built packages/avra3 packages/avra3
-    cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
-    HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
-    built packages/avra3 packages/avra3
-    built check-of-packages/avra3 check packages/avra3
-    for p in std-avra std-engine wisp2; do
-      [ -d "packages/$p/src" ] || continue
-      s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
-      built "$s" "$1/$s"
-    done' pooled_built "$TREE"
-}
-# The packages of the tree at $TREE whose kept build a compaction, by the words on stdin, let go whole; a tool of one is none.
-packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *build $TREE/packages/\([^/]*\)\$|\1|p" | paste -sd ' ' -; }
-# How many questions a build with nothing edited may still work out from a packed root: an object is asked outside every kept
-# build, so a compaction keeps none of the few hundred a test image has, and each takes milliseconds. A package whose own kept
-# build is missing works out a hundred thousand.
-WORKED_MOST=${WARM_WORKED_MOST:-2000}
-# Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
-# within HELD_S found too little. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
-# ten dearest. It ends by 2 where a build of it failed, which says nothing of what the store holds.
-held_whole() { # <compiler> <root> <dir>
-  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
-  held_told "$?" "$WORKED_MOST" < "$3/held.log"
-}
-held_told() { # <status> <most>
-  awk -v status="$1" -v most="$2" -v secs="$HELD_S" '
-    function told() { if (name != "") { printf "%s%s worked out %d", (said++ ? "; " : "asked again: "), name, worked; if (worked > most) { short = 1; dear = dear "\n" name " worked out " worked " questions again, most of them:" rows } } }
-    /^== / { told(); name = $2; worked = 0; rows = ""; n = 0; on = 0; next }
-    / worked +found +again +query/ { on = 1; next }
-    on && $2 ~ /%$/ && n < 10 { n++; rows = rows "\n  " $0; next }
-    / CPU s / { on = 0 }
-    /^[0-9]+ questions worked out/ { worked = $1 }
-    { last = $0 }
-    END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit status == 124 ? 1 : 2 } if (short) { print substr(dear, 2); exit 1 } }'
-}
 # The commits the pool's list <file>, newest first, holds a root of that was the trunk's head, by when each root was put: a mark
 # is made whenever a client first asks, so an older commit's may be the younger.
 pool_landed() { awk '{ all[++n] = $0; has[$0] } END { for (i = 1; i <= n; i++) if (all[i] ~ /^trunk-[^.]*$/ && (all[i] ".landed") in has) print substr(all[i], 7) }' "$1"; }
@@ -916,6 +868,64 @@ trunk_grown() { # <commit> <dir> <root>
   stepped "sent, asked again and verified"; cat "$w/held"; echo "$steps"
   echo "ready $mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s, the last of $(wc -l < "$w/chain") packs: $root"
 }
+# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, checked, linked whole and as a development
+# build, whose objects an edit's build links; and of each package the lanes ask most of one spec, the one of the whole package
+# where it has it, else the first; and each tool that runs a generator for the compiler's build. A tool's build is kept by where
+# the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
+# one build by a copy that ends in <word> asks for all of them. A FN ADDED AND CALLED asks what no build of the tree as it stands does, some
+# 5,000 questions, so one is put at the end of FN_IN, under a name of <word>'s, and taken back: whoever adds the first finds them, and a build that asks
+# after what is packed adds another, which would work them all again were they let go of. It fails at the first that does not build.
+FN_IN=packages/avra3/src/objects.av
+pooled_built() { # <compiler> <dir> <scratch> <word>
+  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" FN_IN="$FN_IN" HELD_BY_ALL="$SETTINGS" bash -c '
+    eval "$HELD_BY_ALL"
+    [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
+    cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
+    export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
+    built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
+    specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
+    built packages/avra3 packages/avra3 link=whole
+    if [ -f "$FN_IN" ]; then
+      cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"" EXIT
+      printf "\nfn added_%s() -> int { called_%s() }\n\nfn called_%s() -> int { 0 }\n" "$HELD_WORD" "$HELD_WORD" "$HELD_WORD" >> "$FN_IN"
+      built a-fn-added-to-packages/avra3 packages/avra3 link=whole
+      cp -p "$HELD_AT/stood" "$FN_IN"; trap - EXIT; built packages/avra3 packages/avra3 link=whole
+    fi
+    built packages/avra3 packages/avra3
+    cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
+    HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
+    built packages/avra3 packages/avra3
+    built check-of-packages/avra3 check packages/avra3
+    for p in std-avra std-engine wisp2; do
+      [ -d "packages/$p/src" ] || continue
+      s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
+      built "$s" "$1/$s"
+    done' pooled_built "$TREE"
+}
+# The packages of the tree at $TREE whose kept build a compaction, by the words on stdin, let go whole; a tool of one is none.
+packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *build $TREE/packages/\([^/]*\)\$|\1|p" | paste -sd ' ' -; }
+# How many questions a build with nothing edited may still work out from a packed root: an object is asked outside every kept
+# build, so a compaction keeps none of the few hundred a test image has, and each takes milliseconds. A package whose own kept
+# build is missing works out a hundred thousand.
+WORKED_MOST=${WARM_WORKED_MOST:-2000}
+# Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
+# within HELD_S found too little. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
+# ten dearest. It ends by 2 where a build of it failed, which says nothing of what the store holds.
+held_whole() { # <compiler> <root> <dir>
+  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS FN_IN); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
+  held_told "$?" "$WORKED_MOST" < "$3/held.log"
+}
+held_told() { # <status> <most>
+  awk -v status="$1" -v most="$2" -v secs="$HELD_S" '
+    function told() { if (name != "") { printf "%s%s worked out %d", (said++ ? "; " : "asked again: "), name, worked; if (worked > most) { short = 1; dear = dear "\n" name " worked out " worked " questions again, most of them:" rows } } }
+    /^== / { told(); name = $2; worked = 0; rows = ""; n = 0; on = 0; next }
+    / worked +found +again +query/ { on = 1; next }
+    on && $2 ~ /%$/ && n < 10 { n++; rows = rows "\n  " $0; next }
+    / CPU s / { on = 0 }
+    /^[0-9]+ questions worked out/ { worked = $1 }
+    { last = $0 }
+    END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit status == 124 ? 1 : 2 } if (short) { print substr(dear, 2); exit 1 } }'
+}
 # What a put of <commit> begins by, in its caller's names: its compiler at $t, the store root $root that opens, and the folder $w to work in.
 put_begun() { # <commit> [<avra3>]
   local verb=${FUNCNAME[1]//_/-}
@@ -928,23 +938,25 @@ put_begun() { # <commit> [<avra3>]
   root=$(root_of "$t/avra3"); [ -n "$root" ] || { echo "$verb $c: its compiler names no store root" >&2; return 1; }
   t0=$(date +%s); step_at=$t0; steps=; mkdir -p "$TEMP" "$STORE/engine3/$root"; w=$(mktemp -d "$TEMP/put.XXXXXX"); cp "$t/avra3" "$w/avra3"
 }
-# Every graph the store <store> keeps a build of the tree at $TREE by laid in columns anew by <compiler> where that is owed, the tools' among them, whose builds
-# start no job for it: what the runs since learned over a graph is played back by each run after them, and past a share of it an edit
+# Every graph the store <store> keeps a build or a check of the tree at $TREE by laid in columns anew by <compiler> where that is owed, the tools' among them, whose builds start
+# no job for it: what the runs since learned over a graph is played back by each run after them, and past a share of it an edit
 # walks the whole. <dir> is a scratch of the caller's. A build whose program
 # stands no more is let go of by the compaction, so those that stand are all. Said: how many, and which were laid; it fails, naming it, where one is owed it still.
 graphs_laid() ( # <compiler> <store> <root> <dir>
   # a compaction owed after each is not begun meanwhile: the caller compacts what it takes of the store
   exec 9>> "$2/engine3/$3/job"; flock -ns 9 || :
-  local n=0 laid= owed= d word log=$2/engine3/$3/laying.log
+  local n=0 laid= owed= d of word log=$2/engine3/$3/laying.log
   for d in "$TREE"/packages/*/.avra-cache "$TREE"/packages/*/.avra-cache/tool/*; do
     d=${d%/.avra-cache}; case $d in */run-*) continue ;; esac; [ -d "$d" ] || continue
-    n=$((n + 1)); : > "$log"
-    TMPDIR=$4 AVRA_MACHINE_STORE_DIR=$2 "$1" --graph-aside build "$d" > /dev/null 2>&1 < /dev/null
-    left_alone "TMPDIR=$4" || return 1
-    word=$(cat "$log")
-    case $word in laid) laid="$laid ${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed ${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
+    for of in build check; do
+      n=$((n + 1)); : > "$log"
+      TMPDIR=$4 AVRA_MACHINE_STORE_DIR=$2 "$1" --graph-aside $of "$d" > /dev/null 2>&1 < /dev/null
+      left_alone "TMPDIR=$4" || return 1
+      word=$(cat "$log")
+      case $word in laid) laid="$laid $of:${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed $of:${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
+    done
   done
-  [ -z "$owed" ] || { echo "a graph is still dear to play back, so each build that takes it up would walk the whole:$owed" >&2; return 1; }
+  [ -z "$owed" ] || { echo "a graph is still dear to play back, so each run that takes it up would walk the whole:$owed" >&2; return 1; }
   echo "graphs: $n, laid anew $(wc -w <<< "$laid" | tr -d ' ')${laid:+:$laid}; none is owed it"
 )
 # What the asking run's store added to the packs it was begun with, sent as one pack more beside them that nobody names yet: `ready`. It
@@ -1013,6 +1025,36 @@ trunk_put() { # <commit> [<avra3> [<word>]]
   # this runner's own root holds it only where it was put from there and nothing was compacted for it: else it is brought as any is
   [ "$STORE" != "$own" ] || ! { echo "- $root"; cat "$w/new"; } > "$w/names" || ! linked_whole "$w/names" "$own" 2>/dev/null || pack_known "$t" "$w/chain" "$root" "$w/new"
   echo "$mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s: $root"; emptied "$w"
+}
+# THE PACK OF A PROOF GOES ON ONCE THAT HAS ENDED, by itself. <dir> is where the proof keeps what it came to, and all it answered stands there
+# as `ahead`. The run that began it may end and another begin meanwhile: it works over a copy of the tree and a /tmp of its own, and holds
+# `ahead.lock` until it is through. What did not go up is begun once more, over what was built for it. `ahead.ended` says how it ended.
+trunk_ahead() { # <commit> <avra3> <dir> <word>
+  local c=$1 d word=$4 t s=1 n over=(); d=$(readlink -f "$3"); t=$d/ahead.tmp
+  find "$d/ahead.begun" "$d/ahead.ended" -delete 2>/dev/null; mkdir -p "$t/tree" "$t/$SHARED_TMP" && cp -p "$2" "$t/avra3" || return 1
+  if lays_tree; then
+    find "$TREE" -mindepth 1 -maxdepth 1 ! -name build ! -name .git -exec cp -Rp {} "$t/tree/" ';' || return 1
+    mkdir -p "$t/tree/build"; over=(env PUT_OVER=1)
+  fi
+  : > "$d/ahead.begun"
+  for n in 1 2; do
+    OWN_TMP=$t in_tree "$t/tree" "${over[@]}" env PATH="$PATH" TMPDIR="$t" AVRA_MACHINE_STORE_DIR="$d/ahead" bash "$SELF" trunk-put "$c" "$t/avra3" "$word" && { s=0; break; }
+  done
+  emptied "$t"; echo "$s" > "$d/ahead.ended"; return "$s"
+}
+# How that stands in <dir>: `none` was begun, or it is `going`, or `up` or `failed` and its last words.
+ahead_at() { # <dir>
+  if [ ! -e "$1/ahead.lock" ]; then echo none
+  elif ! perl -MFcntl=:flock -e 'open my $f, "<", shift or exit 1; exit !flock $f, LOCK_SH | LOCK_NB' "$1/ahead.lock"; then echo going
+  elif [ "$(cat "$1/ahead.ended" 2>/dev/null)" = 0 ]; then echo "up $(tail -n 1 "$1/ahead.said" 2>/dev/null)"
+  else echo "failed $(tail -n 2 "$1/ahead.said" 2>/dev/null | tr '\n' ' ')"; fi
+}
+# Whoever goes on from what stands in <dir> waits for that, AHEAD_S at the most, and hears how it stands where any was begun.
+AHEAD_S=${WARM_AHEAD_S:-900}
+ahead_awaited() { # <dir>
+  local n=0 at; at=$(ahead_at "$1")
+  while [ "$at" = going ] && [ "$n" -lt "$AHEAD_S" ]; do sleep 1; n=$((n + 1)); at=$(ahead_at "$1"); done
+  [ "$at" = none ] || echo "    the pack of what the proof answered, waited for $n s: $at"
 }
 # What the pool holds as <as>'s told as <commit>'s too, whose claim goes: the packs stay under the names they were put by. It fails, and
 # names nothing, where a part of one is there no more.
@@ -1722,7 +1764,7 @@ counted() { # <verb> <words...>
 0 0 trunk-first trunk_first store_first stores stores_looked
 0 1 roomy roomy_held stop
 1 1 answers-off cancel checked_own compiler compilers-shared ended files made own-down save store-have store-put took
-1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried
+1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried ahead-at ahead-awaited
 1 2 answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
@@ -1732,7 +1774,7 @@ counted() { # <verb> <words...>
 2 999 cancel-named
 3 3 begins check follow linked_line put_back set_by store_anew store-warm-save store-warm-save-key store-warm-save-locked
 3 4 answers-down place
-4 4 body
+4 4 body trunk-ahead trunk_ahead
 4 5 level level_locked
 6 7 go go_own
 END
@@ -1798,10 +1840,14 @@ case $1 in
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
   trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;;
+  trunk-ahead) with_lock "$4/ahead.lock" "$SELF" trunk_ahead "$2" "$3" "$4" "$5" ;;
+  trunk_ahead) trunk_ahead "$2" "$3" "$4" "$5" ;;
   store-beside) store_beside "$2" "$3" "${4:-}" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
   store_based) store_based "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
+  ahead-at) ahead_at "$STORE/wisp2-build/$2" ;;
+  ahead-awaited) ahead_awaited "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
