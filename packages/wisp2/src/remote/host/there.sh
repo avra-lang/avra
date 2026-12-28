@@ -504,54 +504,6 @@ leaned() { # <compiler> <root> <dir>
   alone "$3" env AVRA_MACHINE_STORE_DIR="$3" "$1" --collect --force --less
   du -scm "$3/engine3/$2/blobs" "$3/engine3/$2/segments" | tail -n 1 | cut -f1
 }
-# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, checked, linked whole and as a development
-# build, whose objects an edit's build links; and of each package the lanes ask most of one spec, the one of the whole package
-# where it has it, else the first; and each tool that runs a generator for the compiler's build. A tool's build is kept by where
-# the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
-# one build by a copy that ends in <word> asks for all of them. It fails at the first that does not build.
-pooled_built() { # <compiler> <dir> <scratch> <word>
-  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" HELD_BY_ALL="$SETTINGS" bash -c '
-    eval "$HELD_BY_ALL"
-    [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
-    cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
-    export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
-    built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
-    specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
-    built packages/avra3 packages/avra3 link=whole; built packages/avra3 packages/avra3
-    cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
-    HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
-    built packages/avra3 packages/avra3
-    built check-of-packages/avra3 check packages/avra3
-    for p in std-avra std-engine wisp2; do
-      [ -d "packages/$p/src" ] || continue
-      s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
-      built "$s" "$1/$s"
-    done' pooled_built "$TREE"
-}
-# The packages of the tree at $TREE whose kept build a compaction, by the words on stdin, let go whole; a tool of one is none.
-packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *build $TREE/packages/\([^/]*\)\$|\1|p" | paste -sd ' ' -; }
-# How many questions a build with nothing edited may still work out from a packed root: an object is asked outside every kept
-# build, so a compaction keeps none of the few hundred a test image has, and each takes milliseconds. A package whose own kept
-# build is missing works out a hundred thousand.
-WORKED_MOST=${WARM_WORKED_MOST:-2000}
-# Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
-# within HELD_S found too little. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
-# ten dearest. It ends by 2 where a build of it failed, which says nothing of what the store holds.
-held_whole() { # <compiler> <root> <dir>
-  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
-  held_told "$?" "$WORKED_MOST" < "$3/held.log"
-}
-held_told() { # <status> <most>
-  awk -v status="$1" -v most="$2" -v secs="$HELD_S" '
-    function told() { if (name != "") { printf "%s%s worked out %d", (said++ ? "; " : "asked again: "), name, worked; if (worked > most) { short = 1; dear = dear "\n" name " worked out " worked " questions again, most of them:" rows } } }
-    /^== / { told(); name = $2; worked = 0; rows = ""; n = 0; on = 0; next }
-    / worked +found +again +query/ { on = 1; next }
-    on && $2 ~ /%$/ && n < 10 { n++; rows = rows "\n  " $0; next }
-    / CPU s / { on = 0 }
-    /^[0-9]+ questions worked out/ { worked = $1 }
-    { last = $0 }
-    END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit status == 124 ? 1 : 2 } if (short) { print substr(dear, 2); exit 1 } }'
-}
 # The commits the pool's list <file>, newest first, holds a root of that was the trunk's head, by when each root was put: a mark
 # is made whenever a client first asks, so an older commit's may be the younger.
 pool_landed() { awk '{ all[++n] = $0; has[$0] } END { for (i = 1; i <= n; i++) if (all[i] ~ /^trunk-[^.]*$/ && (all[i] ".landed") in has) print substr(all[i], 7) }' "$1"; }
@@ -1357,10 +1309,14 @@ case $1 in
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
   trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;;
+  trunk-ahead) with_lock "$4/ahead.lock" "$SELF" trunk_ahead "$2" "$3" "$4" "$5" ;;
+  trunk_ahead) trunk_ahead "$2" "$3" "$4" "$5" ;;
   store-beside) store_beside "$2" "$3" "${4:-}" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
   store_based) store_based "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
+  ahead-at) ahead_at "$STORE/wisp2-build/$2" ;;
+  ahead-awaited) ahead_awaited "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;

@@ -13,7 +13,7 @@ counted() { # <verb> <words...>
 0 0 trunk-first trunk_first store_first stores stores_looked
 0 1 roomy roomy_held stop
 1 1 answers-off cancel checked_own compiler compilers-shared ended files made own-down save store-have store-put took
-1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried
+1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried ahead-at ahead-awaited
 1 2 answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
@@ -23,7 +23,7 @@ counted() { # <verb> <words...>
 2 999 cancel-named
 3 3 begins check follow linked_line put_back set_by store_anew store-warm-save store-warm-save-key store-warm-save-locked
 3 4 answers-down place
-4 4 body
+4 4 body trunk-ahead trunk_ahead
 4 5 level level_locked
 6 7 go go_own
 END
