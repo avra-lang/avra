@@ -1,9 +1,10 @@
 // `./conjure` does all of its work with one LLVM: its own clang alone, of its library's version, and no older than the one
 // that wrote the seed.
-use @std.io.{env, exists, read_text, removed_tree}
+use @std.io.{env, exists, make_dirs, read_text, removed_tree, write_text}
 use @std.path.{joined_path}
 use @std.process.{cmd, inherited, tool_at}
-use @std.test.{must, same}
+use @std.test.{facts, must, same}
+use commands.seed.{leaves_apart}
 
 /// The tree a machine is laid in, `conjure` at its root: its LLVM under `llvm`, another clang on its PATH, and a seed of one
 /// file of C and one of code. The LLVM's clang keeps what it is asked and makes a program; the other leaves a mark.
@@ -17,6 +18,7 @@ cat > \$AT/llvm/bin/clang <<EOS
 #!/bin/sh
 [ \"\\\$1\" != --version ] || { echo clang version \$CLANG; exit 0; }
 echo asked >> \$AT/asked
+echo \"\\\${PWD##*/} \\\$*\" >> \$AT/words
 while [ \"\\\$1\" ]; do [ \"\\\$1\" != -o ] || to=\\\$2; shift; done
 printf '#!/bin/sh\\necho made\\n' > \\\$to
 chmod +x \\\$to
@@ -25,13 +27,13 @@ EOS
 chmod +x \$AT/llvm/bin/* \$AT/path/*
 [ \"\$CLANG\" ] || chmod -x \$AT/llvm/bin/clang
 : > \$AT/seed/avra3/seed-0.ll
-printf 'llvm\\t%s\\nobject\\ta.c\\t-O2\\n' \$WROTE > \$AT/seed/avra3/recipe
+printf 'llvm\\t%s\\nbitcode\\tinclude/hot.c\\t-Iinclude\\t-I{llvm}/include\\t-O2\\nobject\\ta.c\\t-O2\\n' \$WROTE > \$AT/seed/avra3/recipe
 tar cf \$AT/seed/avra3/c.tar -C \$AT/llvm include
 tar cf \$AT/seed.tar -C \$AT/seed avra3
 export PATH=\$AT/path:\$PATH
 \$AT/conjure seed"
 
-type Conjured = { said: string, clean: bool, asked: int, strayed: bool }
+type Conjured = { at: string, said: string, clean: bool, asked: int, strayed: bool }
 
 /// What `./conjure seed` does on a machine whose LLVM's library is of `library` and its clang of `clang`, over a seed the LLVM
 /// `wrote` wrote, and, where `machine` is said, where `uname` says that. Its LLVM has no clang where `clang` is empty.
@@ -50,19 +52,42 @@ fn conjured(name: string, library: string, clang: string, wrote: string, machine
     let sh = cmd(tool_at("sh", "/bin/sh"), ["-c", LAID]) with { env: told }
     match sh.outcome() {
         .Ok(o) -> Conjured {
+            at: at,
             said: o.out.stdout + o.out.stderr,
             clean: o.exit is .Clean,
             asked: (read_text("${at}/asked") catch _ -> "").split("\n").length,
             strayed: exists("${at}/strayed"),
         },
-        .Err(e) -> Conjured { said: e.describe().message, clean: false, asked: -1, strayed: false },
+        .Err(e) -> Conjured { at: at, said: e.describe().message, clean: false, asked: -1, strayed: false },
     }
 }
 
 spec "the LLVM conjure makes a compiler with" {
     then "is one: its own clang compiles the C and the code and links them, and the PATH's is asked nothing" {
         let c = conjured("one", "22.1.2", "22.1.2", "22.1.2")
-        same("${c.clean} ${c.asked} ${c.strayed}", "true 3 false")
+        same("${c.clean} ${c.asked} ${c.strayed}", "true 4 false")
+    }
+    then "makes the bitcode where its file stands and by its own name, which its octets hold, each directory of the kit found from there" {
+        let c = conjured("leaves", "22.1.2", "22.1.2", "22.1.2")
+        let kit = "${c.at}/build/conjure/kit/avra3"
+        same(
+            must(read_text("${c.at}/words")).split("\n").filter(it.contains("hot.c")).join(""),
+            "include -w -c -I${kit}/include -I${c.at}/llvm/include -O2 -o ${kit}/hot.bc hot.c",
+        )
+    }
+    then "is refused a seed whose leaves are not those of the compiler that wrote it, and one that laid none" {
+        let at = joined_path(env("PWD") ?? ".", "build/conjure-spec/apart")
+        must(make_dirs(at))
+        for name, text in {"own": "leaves", "same": "leaves", "other": "leavez"} { must(write_text("${at}/${name}", text)) }
+        facts(
+            {
+                "alike": leaves_apart("${at}/own", "${at}/same").is_empty(),
+                "another": leaves_apart("${at}/own", "${at}/other").contains(
+                    "other hot leaves than the compiler that wrote it",
+                ),
+                "none": leaves_apart("${at}/own", "${at}/none").contains("are not at ${at}/none"),
+            },
+        )
     }
     then "is refused where its clang is of another version than its library, both named, and nothing is compiled" {
         let c = conjured("two", "22.1.2", "21.1.8", "21.1.8")

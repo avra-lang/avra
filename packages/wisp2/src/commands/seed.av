@@ -1,9 +1,9 @@
 //! `wisp2 seed` — the seed refreshed: one file that makes avra3 where no compiler stands. Its part, under `avra3/`, holds the
 //! compiler's own code, a copy of the C that code links, and how each file of it is compiled, read off a compiler
 //! that stands, so an edit of today's C never breaks a clone. `--links` asks of one compiler whether the seed it
-//! would write links and runs, and moves nothing the tree keeps.
+//! would write links and runs, and whether it emits as that one does, and moves nothing the tree keeps.
 use @std.cli.{CliResult, Runnable, command, flag}
-use @std.io.{env, exists, make_dirs, renamed, write_text}
+use @std.io.{env, exists, make_dirs, read_bytes, renamed, write_text}
 use @std.path.{joined_path}
 use @std.process.{Command, cmd, inherited, tool_at}
 use @std.time.{secs}
@@ -57,31 +57,59 @@ fn laid(tree: string, by: WispPath, seed: WispPath) -> Result<string, string> {
     step("pack", () -> packed(seed))
 }
 
+/// Where conjure lays the hot leaves a seed's compiler inlines into what it emits.
+const LEAVES = "build/conjure/kit/${AVRA3}/hot.bc"
+
+/// Why the hot leaves at `seeds` are not those at `own`, which the compiler that wrote the seed holds; empty where they are, octet for
+/// octet. What emits code is told by them, so a seed with others makes a compiler that says another emitted it.
+export fn leaves_apart(own: string, seeds: string) -> string {
+    let kept? = read_bytes(own) catch _ -> null else { return "the compiler's own hot leaves are not at ${own}" }
+    let made? = read_bytes(seeds) catch _ -> null else { return "the seed's hot leaves are not at ${seeds}" }
+    if kept == made { "" } else { "the seed inlines other hot leaves than the compiler that wrote it: ${seeds} is not ${own}" }
+}
+
 /// The seed the compiler at `given` writes, of itself alone, linked and run where nothing the tree keeps is touched.
 fn linked(given: WispPath) -> Result<string, string> {
     let tree = tree_root()?
     let by = standing_compiler(tree, given)?
     let _ = laid(tree, by, LINKED)?
+    // a seed kept from before lays no leaves to read
+    gone(LINKED_CACHE)?
     let conjured = cmd(tool_at("conjure", "./conjure"), ["seed"]) with { env: inherited()
         .with_var("AVRA_SEED", LINKED)
         .with_var("AVRA_CACHE_DIR", LINKED_CACHE)
         .with_var("NO_COLOR", "1"), timeout: secs(600) }
     let said = step("link", () -> printed(conjured))?
     println(said)
+    let _ = step(
+        "leaves",
+        () -> {
+            let apart = leaves_apart(told_of(files_of(by)?, HOT_LEAVES), LEAVES)
+            if apart.is_empty() { .Ok(LEAVES) } else { .Err(apart) }
+        },
+    )?
     "the seed ${by} writes links, and runs"
+}
+
+/// What tells the C of the compiler where its hot leaves stand.
+const HOT_LEAVES = "AVRA_HOT_LEAVES"
+
+/// The C the compiler at `by` links of itself, each file and how it is compiled.
+fn files_of(by: WispPath) -> Result<List<CompiledFile>, string> {
+    let said = printed(read_by(by, ["c", "--json", OF_AVRA3]))?
+    match Compiled.from_json_text("{\"files\":${said}}") {
+        .Ok(c) -> .Ok(c.files),
+        .Err(e) -> .Err("the compiler's answer does not read: ${e.describe().message}"),
+    }
 }
 
 /// The recipe kept in the kit: the directories of C it names.
 fn recipe_kept(tree: string, by: WispPath) -> Result<List<string>, string> {
-    let said = printed(read_by(by, ["c", "--json", OF_AVRA3]))?
-    let files = match Compiled.from_json_text("{\"files\":${said}}") {
-        .Ok(c) -> c.files,
-        .Err(e) -> { fail "the compiler's answer does not read: ${e.describe().message}" },
-    }
+    let files = files_of(by)?
     if files.is_empty() { fail "the compiler names no C of its own, so this would be a seed with none" }
     let llvm = told_of(files, "AVRA_LLVM_PREFIX")
     let holes = [
-        Hole { path: told_of(files, "AVRA_HOT_LEAVES"), name: "hot" },
+        Hole { path: told_of(files, HOT_LEAVES), name: "hot" },
         Hole { path: llvm, name: "llvm" },
     ]
     let version = printed(
