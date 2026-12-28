@@ -1,47 +1,62 @@
-// A side's store left at rest: a job that lays a graph of its tree is waited for, and another tree's is not.
-use @std.process.{Child, Ready, cmd, inherited, tool}
+// A side's store left at rest: each process that has it from the build that started it is waited for, and another store's is not.
+use @std.io.{exists, is_dir}
+use @std.process.{Child, Ready, Streams, cmd, inherited, tool}
 use @std.test.{case_dir, must, same}
 use @std.time.{ms, secs}
-use runs.at_rest.{graphs_at_rest}
+use runs.at_rest.{store_at_rest}
+use runs.unkept.{gone}
 
-/// What such a stand-in does until it is stopped, and what it does for a while: it counts, and ends.
+/// What a job does until it is stopped, and what it does for a while: it counts, and ends.
 const GOES_ON: string = "tail -f /dev/null; :"
 const COUNTS: string = "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"
 
-/// A process told by its words as the job is that lays the graph of a tool beneath `at`, and does `script`.
-fn laying(at: string, script: string) -> Child {
+/// A laying as it ends: it starts the store's own job, which writes files into the store for a while, and waits for nothing.
+const LAID: string = "sh -c 'mkdir -p \"$AVRA_MACHINE_STORE_DIR/blobs\"; i=0; while [ $i -lt 100000 ]; do i=$((i+1)); if [ $((i%100)) = 0 ]; then : > \"$AVRA_MACHINE_STORE_DIR/blobs/$i\"; fi; done' avra3 --collect-aside &"
+
+/// A process that does `script` over the store at `store`, named by no word of its own.
+fn job(store: string, script: string) -> Child {
     must(
-        (cmd(
-            must(tool("sh")),
-            ["-c", script, "avra3", "--graph-aside", "build", "${at}/packages/avra3/tool"],
-        ) with { env: inherited() }).start(Ready.Started, secs(5)),
+        (cmd(must(tool("sh")), ["-c", script]) with { env: inherited().with_var("AVRA_MACHINE_STORE_DIR", store), streams: Streams.Dropped })
+            .start(Ready.Started, secs(5)),
     )
 }
 
-/// Whether the tree at `own` is at rest at the first look, and once a job that laid the graph of `at` was stopped.
+/// Whether the store at `own` is at rest at the first look, and once a job over the one at `at` was stopped.
 fn rested(own: string, at: string) -> string {
-    mut job = laying(at, GOES_ON)
-    let first = must(graphs_at_rest(own, looks: 0))
-    let _ = job.stop()
-    "${first} ${must(graphs_at_rest(own))}"
+    mut over = job(at, GOES_ON)
+    let first = store_at_rest(own, looks: 0)
+    let _ = over.stop()
+    "${first} ${store_at_rest(own)}"
 }
 
-spec "a side whose graph is laid beside it" {
-    then "is at rest once the job that lays it has ended, and not before" {
-        let at = "${case_dir()}/ends"
-        same(rested(at, at), "false true")
+// only a system that shows whose store a process is over has any of this
+if is_dir("/proc/self") {
+    spec "a store with a job beside its builds" {
+        then "is at rest once that has ended, and not before" {
+            let at = "${case_dir()}/ends"
+            same(rested(at, at), "false true")
+        }
+        then "is waited for while the job goes on" {
+            let at = "${case_dir()}/counts"
+            let _job = job(at, COUNTS)
+            same("${store_at_rest(at)}", "true")
+        }
+        then "is waited for no longer than it is given" {
+            let at = "${case_dir()}/goes-on"
+            mut over = job(at, GOES_ON)
+            let there = store_at_rest(at, looks: 2, apart: ms(10))
+            let _ = over.stop()
+            same("${there}", "false")
+        }
+        then "waits for no other store's, though its name begins alike" { same(rested("${case_dir()}/own", "${case_dir()}/own.checks"), "true true") }
     }
-    then "is waited for while the job goes on" {
-        let at = "${case_dir()}/counts"
-        let _job = laying(at, COUNTS)
-        same("${must(graphs_at_rest(at))}", "true")
+    spec "a store whose laying has just ended" {
+        then "is let go of at once, for the job that laying started has ended as well" {
+            let at = "${case_dir()}/laid"
+            let _laying = job(at, LAID)
+            let rest = store_at_rest(at)
+            let written = exists("${at}/blobs/100000")
+            same("${rest} ${written} ${must(gone(at))}", "true true true")
+        }
     }
-    then "is waited for no longer than it is given" {
-        let at = "${case_dir()}/goes-on"
-        mut job = laying(at, GOES_ON)
-        let there = must(graphs_at_rest(at, looks: 2, apart: ms(10)))
-        let _ = job.stop()
-        same("${there}", "false")
-    }
-    then "waits for no other tree's" { same(rested("${case_dir()}/own", "${case_dir()}/other"), "true true") }
 }
