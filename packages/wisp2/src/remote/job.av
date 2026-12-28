@@ -79,8 +79,23 @@ export fn unbegun_told(id: string, words: string, again: bool, found: bool = fal
     "the run ${id} never began (${why})${if again { "; begun again on a new connection" } else { "" }}"
 }
 
-/// The last line of `said` that says anything.
-export fn last_word(said: string) -> string { said.split("\n").map(it.trim()).filter(!it.is_empty()).last() ?? "" }
+/// The last two lines of `said` that say anything: ssh says why in one and what it could not do for that in the next.
+export fn last_words(said: string) -> string {
+    let lines = said.split("\n").map(it.trim()).filter(!it.is_empty())
+    lines.drop([lines.length - 2, 0].max()!).join("; ")
+}
+
+/// What runs the first line of what it is given, which holds a run's own in base64, and leaves that the rest. A run's line may be of any length,
+/// and an argument that ends just below a multiple of 8 KB leaves a shared connection no room to be handed its streams in.
+const BY_FIRST_LINE = "IFS= read -r line && printf %s \"\$line\" | base64 -d > \"\$0.given\" && exec bash \"\$0.given\""
+
+/// What a run is asked for by, in base64, and what it is given to read.
+export type RemoteCarried = { asked: string, given: string }
+
+/// How a run of `line`, which reads `given`, is asked for: by as many octets whatever its line.
+export fn line_carried(line: string, given: string) -> RemoteCarried {
+    RemoteCarried { asked: base64(BY_FIRST_LINE.bytes()), given: "${base64(line.bytes())}\n${given}" }
+}
 
 /// How often the rest of what an ended run said is asked for where the connection is lost.
 const REST_ASKED = 5
@@ -195,6 +210,7 @@ impl RemoteJob {
         RemoteBegun,
         string,
     > {
+        let carried = line_carried(line, self.given)
         let go = self.runner.there(
             [
                 "go",
@@ -202,11 +218,11 @@ impl RemoteJob {
                 self.id.of,
                 dir,
                 room.word(),
-                base64(line.bytes()),
+                carried.asked,
                 self.token.of,
                 self.store.word(),
             ],
-        )? with { stdin: .Text(self.given) }
+        )? with { stdin: .Text(carried.given) }
         let finished: Cell<bool> = Cell.new(false)
         let aside = spawn self.heard(RemoteVoice.Err, null, ears)
         let hearing = spawn self.heard_marked(
@@ -295,7 +311,7 @@ impl RemoteJob {
         let heard = sunk(c, sink, self.file(what))?
         let first = heard.stages[0]
         let ended = status(first.exit)
-        let word = last_word(first.out.stderr)
+        let word = last_words(first.out.stderr)
         // both of its voices are heard, and one that says nothing hides no word of the other's
         if ended == LOST && !word.is_empty() { self.words.set(word) }
         .Ok(ended)

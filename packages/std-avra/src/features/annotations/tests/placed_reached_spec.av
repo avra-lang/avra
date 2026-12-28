@@ -1,0 +1,52 @@
+// Where a generator's refusal stands that names a place in a type its site reaches: in that type, where the asking file
+// declares it, and at the site where another file does.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, generating, per_ask}
+use features.annotations.refused.{AvraProblem}
+use items.{AvraSpan}
+use package.{AvraPackage, AvraSources}
+
+const META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nexport type Diagnostic = { message: string }\n\nimpl Declares for Directive {}\n"
+
+const GEN: string = "use @std.meta.{Diagnostic, Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn law(_t: Type) -> List<Diagnostic> { [] }\n"
+
+const FAR: string = "export type F = { n: int }\n"
+
+/// A type marked `mark`, one it reaches beside it and one in another file.
+fn site(mark: string) -> string {
+    "use @q.gen.{${mark}}\nuse far.{F}\n\ntype U = { n: int }\n\n@${mark}\ntype T = { k: U, f: F }\n\nlet _ = 1\n"
+}
+
+/// The package `name` standing in the engine here, holding `files`.
+fn standing(name: string, files: Map<string, string>) {
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package(name).at(path), text) }
+    AvraPackage { name: name }.list(AvraSources { root: "src", paths: files.keys() })
+}
+
+/// The file and the text from which each refusal of the type marked `mark` stands, that refusing the first field of the type `of`.
+fn placed(of: string, mark: string = "gen") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (_a) -> AvraGenerated.Refused(
+            [AvraProblem { said: "no", file: of, at: AvraSpan { from: 11, to: 12 } }],
+        ),
+    )
+    standing("@std.meta", {"src/meta.av": META})
+    standing("@q.gen", {"src/gen.av": GEN})
+    standing("app", {"src/far.av": FAR, "src/main.av": site(mark)})
+    AvraPackage { name: "app" }
+        .checked()
+        .map((s) -> "${s.file.shown()} ${site(mark).substring(s.span.from, s.span.from + 4)}")
+        .join("; ")
+}
+
+spec "a refusal naming a place in a type its site reaches" {
+    then "stands there" { same(placed("app/src/main.av U"), "app/src/main.av n: i") }
+    then "stands there where a law refuses it" { same(placed("app/src/main.av U", "law"), "app/src/main.av n: i") }
+    then "stands at the site where another file declares the type" { same(placed("app/src/far.av F"), "app/src/main.av @gen") }
+    then "stands at the site where nothing declares it" { same(placed("app/src/main.av V"), "app/src/main.av @gen") }
+}

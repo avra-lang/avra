@@ -69,7 +69,7 @@ use @std.process.{
     tool,
 }
 use @std.process.spent.{ProcessSpent, spent_by_now}
-use @std.time.{ms, secs, sleep, wall_secs}
+use @std.time.{Duration, ms, secs, sleep, wall_secs}
 use reads.{reads_written}
 use times.{BuildTimes}
 use std_root.{PRELUDE_DIR, std_over}
@@ -364,7 +364,7 @@ export fn laid_aside(dir: string) -> int {
 /// trap's among them, go to the store's log, never to the streams of the build that started it.
 export fn collected(said: bool, less: bool = false, force: bool = false) -> int {
     let at = machine_store(STORE)
-    match if said { job_awaited(at) } else { EngineDiskStore.job_taken(at) } {
+    match if said { job_awaited(() -> EngineDiskStore.job_taken(at)) } else { EngineDiskStore.job_taken(at) } {
         .Here -> {},
         .NoStore -> { return refused(said, no_store(at)) },
         .Runs(process) -> { return refused(said, still_running(at, process)) },
@@ -411,15 +411,28 @@ export fn collected(said: bool, less: bool = false, force: bool = false) -> int 
     }
 }
 
-/// Who has the job of the store at `at` once no other process runs it, or after `JOB_AWAITED` looks for that.
-fn job_awaited(at: EnginePath) -> EngineJobHeld {
+/// Who has a store's job once no other process runs it, or after `JOB_AWAITED` looks for that, each by `taken`. One that took it and has
+/// not said who it is yet is waited for as well, for `JOB_UNNAMED` looks in a row: at the lowest priority it writes its number late.
+export fn job_awaited(taken: fn() -> EngineJobHeld, apart: Duration = ms(JOB_LOOKED)) -> EngineJobHeld {
+    mut held = taken()
+    mut unnamed = 0
     for _look in 0..JOB_AWAITED {
-        let held = EngineDiskStore.job_taken(at)
-        if !(held is .Runs(_)) { return held }
-        sleep(ms(JOB_LOOKED))
+        match held {
+            .Here or .NoStore -> { return held },
+            .Runs(_) -> { unnamed = 0 },
+            .Withheld -> {
+                unnamed = unnamed + 1
+                if unnamed > JOB_UNNAMED { return held }
+            },
+        }
+        sleep(apart)
+        held = taken()
     }
-    EngineDiskStore.job_taken(at)
+    held
 }
+
+/// How many looks in a row a process may have the job and not say who it is, before it is told as one that runs none.
+export const JOB_UNNAMED: int = 100
 
 /// Whether a compaction is owed, as the store's own judge says: status 0 where one is owed, 1 where none is, saying what
 /// stands against what the last compaction kept.

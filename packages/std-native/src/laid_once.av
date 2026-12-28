@@ -1,0 +1,86 @@
+//! A BOX SEVERAL MODULES LAY ALIKE LIES ONCE IN AN IMAGE. It is named by what it holds, its kind with it, and each such name is
+//! one definition the linker keeps and drops where nothing reads it. A box that holds a map, or a fn's address, stays its
+//! module's own: a map's index is written at its first lookup, and an address may be of a fn no other module sees. A list's
+//! cells are never written: a write opens a copy, and one into the binary's own data traps. A text has no such name, whose
+//! symbol weighs what the text does: a linker merges the short ones by itself.
+use @std.hash.{blake3_hex}
+use @std.ir.{Slot, Static, StaticBox}
+
+/// LLVMLinkOnceODRLinkage and LLVMHiddenVisibility (llvm-c/Core.h): each module may lay it, all alike, and no other image
+/// sees it.
+const ONE_OF_ALIKE: int = 3
+const HIDDEN: int = 1
+
+/// LLVMAnyComdatSelectionKind (llvm-c/Comdat.h): the linker keeps whichever it meets first.
+const KEEPS_ANY: int = 0
+
+/// The digits of a box's hash its name holds: 128 bits.
+const NAME_DIGITS: int = 32
+
+/// The boxes of `statics` this module lays, each made the image's one of its name. The module reads them by address by now,
+/// so a name may change.
+fn once_in_image(m: ptr, statics: List<Static>, which: Owned, wasm: bool) {
+    let grouped = wasm || avra_llvm_drops_by_atom() == 0
+    for st in statics {
+        if !st.elsewhere {
+            let names = box_contents(st.boxes)
+            for j in 0..if which.shares(st) { names.length - 1 } else { names.length } {
+                if names[j] != null { box_once(m, box_name(st, j), names[j]!, grouped) }
+            }
+        }
+    }
+}
+
+/// The box laid as `own` made the image's one of the name `name`; or let go for the one this module laid of it before.
+/// It has a group of its own where the linker reads groups.
+fn box_once(m: ptr, own: string, name: string, grouped: bool) {
+    let g? = LLVMGetNamedGlobal(m, own) else { return }
+    let before = LLVMGetNamedGlobal(m, name)
+    if before != null {
+        LLVMReplaceAllUsesWith(g, before!)
+        LLVMDeleteGlobal(g)
+        return
+    }
+    LLVMSetValueName2(g, name, name.length)
+    LLVMSetLinkage(g, ONE_OF_ALIKE)
+    LLVMSetVisibility(g, HIDDEN)
+    if !grouped { return }
+    let group = LLVMGetOrInsertComdat(m, name)
+    LLVMSetComdatSelectionKind(group, KEEPS_ANY)
+    LLVMSetComdat(g, group)
+}
+
+/// The name each of `boxes` has by what it holds, a box it holds by that one's name; none for one that stays its module's.
+fn box_contents(boxes: List<StaticBox>) -> List<string?> {
+    boxes.fold([], (names: List<string?>, b) -> [..names, box_content(b, names)])
+}
+
+fn box_content(b: StaticBox, names: List<string?>) -> string? {
+    let said? = match b {
+        .Slots(cells) -> cells_said("list", cells, names),
+        .Cells(cells) -> cells_said("cells", cells, names),
+        .Octets(o) -> "octets ${o.length} ${blake3_hex(o)}",
+        .Table(_, _, _) -> null,
+    } else { return null }
+    ".box.${blake3_hex(said.bytes()).substring(0, NAME_DIGITS)}"
+}
+
+/// A box of the kind `kind` told by its cells in order; none where one keeps it to its module.
+fn cells_said(kind: string, cells: List<Slot>, names: List<string?>) -> string? {
+    let said = cells.filter_map(cell_said(it, names))
+    if said.length < cells.length { null } else { "${kind} ${said.join(" ")}" }
+}
+
+/// What the cell `c` holds, no two alike: a text behind its length; none for a fn's address or a box that has no name.
+fn cell_said(c: Slot, names: List<string?>) -> string? {
+    match c {
+        .Int(n) -> "i${n}",
+        .Float(bits) -> "f${bits}",
+        .Bool(v) -> "b${v}",
+        .Text(s) -> "t${s.length}:${s}",
+        .Box(at) -> names[at],
+        .Null -> "null",
+        .Absent -> "absent",
+        .Code(_) -> null,
+    }
+}

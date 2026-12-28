@@ -1053,13 +1053,13 @@ static LLVMValueRef headered_global(LLVMModuleRef m, LLVMValueRef init, const ch
 }
 
 // A text constant: the header says STATIC and carries the LENGTH,
-// so `.length` on a literal is a load. THE LENGTH IS HANDED IN, never
-// measured: a settled string holds a NUL all the way, and `strlen`
-// would end the constant at it while the evaluator kept the rest.
+// so `.length` on a literal is a load. THE LENGTH IS HANDED IN: a text may hold a NUL. Its octets
+// end where sixteen divide them, a size a linker merges when it is short.
 LLVMValueRef avra_llvm_global_text(LLVMModuleRef m, const char* s, int64_t len, const char* name) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
-    LLVMValueRef fields[2] = { header_const(ctx, KIND_STATIC, (uint32_t)len), LLVMConstStringInContext(ctx, s, (unsigned)len, 0) };
-    return headered_global(m, LLVMConstStructInContext(ctx, fields, 2, 0), name, 1);
+    LLVMValueRef rest = LLVMConstNull(LLVMArrayType2(LLVMInt8TypeInContext(ctx), (uint64_t)(15 - (len & 15))));
+    LLVMValueRef fields[3] = { header_const(ctx, KIND_STATIC, (uint32_t)len), LLVMConstStringInContext(ctx, s, (unsigned)len, 0), rest };
+    return headered_global(m, LLVMConstStructInContext(ctx, fields, 3, 0), name, 1);
 }
 
 LLVMValueRef avra_llvm_build_text(LLVMBuilderRef b, const char* s, int64_t len, const char* name) {

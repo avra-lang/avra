@@ -1,0 +1,76 @@
+// What two files write alike lies once in an optimized image, and a copy one of them writes to is its own, in either image.
+use tested.{standing}
+use @std.io.{read_bytes}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{case_dir, same, write_file}
+use std_root.{STD_ROOT}
+
+/// A text short enough for a linker to merge.
+const SAID: string = "said by both"
+
+/// The fns of one file, their names ending in `of`: the two lists it lays, one that grows its copy, one that writes into it.
+fn laying(of: string) -> string {
+    [
+        "export fn said_${of}() -> List<string> { [\"${SAID}\", \"b\", \"c\"] }",
+        "export fn none_${of}() -> List<string> { [] }",
+        "export fn grown_${of}(n: int) -> List<string> {",
+        "    mut xs = said_${of}()",
+        "    for i in 0..n { xs.push(\"${of}\${i}\") }",
+        "    xs",
+        "}",
+        "export fn written_${of}(at: int) -> List<string> {",
+        "    mut xs = said_${of}()",
+        "    xs[at] = \"${of}\"",
+        "    xs",
+        "}",
+        "export fn filled_${of}() -> List<string> {",
+        "    mut xs = none_${of}()",
+        "    xs.push(\"${of}\")",
+        "    xs",
+        "}",
+        "",
+    ].join("\n")
+}
+
+/// What the program says of them: each file's lists once the other wrote to its copy.
+fn telling() -> string {
+    [
+        "let all = (xs: List<string>) -> xs.join(\"-\")",
+        "let tail = (xs: List<string>) -> all(xs.drop(1))",
+        "println(\"\${tail(grown_a(2))} \${tail(written_b(2))} \${all(filled_a())} \${all(filled_b())}\")",
+        "println(\"\${tail(said_a())} \${tail(said_b())} \${none_a().length} \${none_b().length}\")",
+        "",
+    ].join("\n")
+}
+
+/// What the program of both files writes, built with `words`; beside how many times its image holds the text both say.
+fn told(name: string, words: List<string>) -> List<string> {
+    let at = standing()
+    let root = "${case_dir()}/${name}"
+    write_file(
+        "${root}/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
+    )
+    write_file("${root}/src/beside.av", laying("b"))
+    write_file(
+        "${root}/src/main.av",
+        "use beside.{said_b, none_b, written_b, filled_b}\n${laying("a")}${telling()}",
+    )
+    let env = inherited().with_var(STD_ROOT, at.std)
+    let made = (cmd(tool_at("avra3", at.compiler), [root].concat(words)) with { env: env })
+        .outcome() catch e -> { return [e.describe().message] }
+    if !(made.exit is .Clean) { return [made.out.stderr] }
+    let ran = cmd(tool_at("p", "${root}/build/p"), []).run() catch e -> { return [e.describe().message] }
+    let image = read_bytes("${root}/build/p") catch e -> { return [e.describe().message] }
+    [ran.stdout.trim(), "${image.text_lossy().split(SAID).length - 1}"]
+}
+
+/// What each file reads once the other wrote to its copy.
+const APART: string = "b-c-a0-a1 b-b a b\nb-c b-c 0 0"
+
+spec "a list two files lay alike" {
+    let shipped = told("shipped", ["--release"])
+    then "is written to in a copy of its own where the image is optimized" { same(shipped[0], APART) }
+    then "and holds one text for both, which lies once" { same(shipped[1], "1") }
+    then "is written to in a copy of its own where the image runs between edits" { same(told("developed", [])[0], APART) }
+}

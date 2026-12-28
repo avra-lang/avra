@@ -1,0 +1,65 @@
+// What several modules lay alike is one definition by what it holds, in an optimized module: each box here is laid beside
+// another, and the module's globals are read.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, MapKeys, Reg, Slot, Static, StaticBox}
+use @std.path.{joined_path}
+use @std.test.{must, same}
+use llvm.{Written, emit_index, emit_mode}
+use native.{Body, Lowered}
+use owned.{Owned}
+
+/// The module that reads each of `boxes`, the last box of a static of its own: how many globals it holds that a
+/// linker keeps one of, and how many are its own.
+fn laid(boxes: List<List<StaticBox>>, optimized: bool = true) -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-laid-once-${this_process()}.ll")
+    let list = Layout.Boxed(BoxKind.List)
+    let reads = Body {
+        name: "reads",
+        gives: null,
+        ins: [Ins.StaticAddr(Reg { index: i }, "s${i}") for i in 0..boxes.length].concat(
+            [Ins.ConstStr(Reg { index: boxes.length }, ""), Ins.RetVal(Reg { index: boxes.length })],
+        ),
+        layouts: [list for _b in boxes].concat([Layout.Boxed(BoxKind.Text)]),
+        answer: Layout.Boxed(BoxKind.Text),
+    }
+    let l = Lowered {
+        fns: [reads],
+        entry: Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void },
+        externs: [],
+        statics: [Static { name: "s${i}", boxes: b } for i, b in boxes],
+        in_line: optimized,
+    }
+    let failure = emit_mode(
+        l,
+        emit_index(l),
+        path,
+        Owned.At([0], false),
+        Written.Text,
+        BuildTarget.Host,
+    )
+    if failure != null { return "FAILED: ${failure!}" }
+    let globals = (read_text(path) catch { "" }).split("\n").filter(it.starts_with("@"))
+    must(remove(path))
+    "${globals.filter(it.contains("linkonce_odr hidden")).length} ${globals.filter(it.contains(" private ")).length}"
+}
+
+fn words(ns: List<int>) -> StaticBox { StaticBox.Slots([Slot.Int(n) for n in ns]) }
+
+spec "what an optimized module lays" {
+    then "is the image's one of its name: a list, and a text is its own" { same(laid([[words([1, 2])]]), "1 1") }
+    then "is laid once for two that hold the same" { same(laid([[words([1, 2])], [words([1, 2])]]), "1 1") }
+    then "is two where they hold others" { same(laid([[words([1, 2])], [words([1, 3])]]), "2 1") }
+    then "is two where they are alike in all but their kind" {
+        same(laid([[words([1, 2])], [StaticBox.Cells([Slot.Int(1), Slot.Int(2)])]]), "2 1")
+    }
+    then "is told by the boxes it holds, each once" {
+        let holds = (n: int) -> [words([n]), StaticBox.Slots([Slot.Box(0)])]
+        same("${laid([holds(1), holds(1)])}, ${laid([holds(1), holds(2)])}", "2 1, 4 1")
+    }
+    then "stays its own where a map is in it, whose index is written at its first lookup" {
+        let map = StaticBox.Table(MapKeys.Words, [Slot.Int(1)], [Slot.Int(2)])
+        same("${laid([[map]])}, ${laid([[map, StaticBox.Slots([Slot.Box(0)])]])}", "0 4, 0 5")
+    }
+    then "and in a module that runs between edits" { same(laid([[words([1, 2])]], false), "0 2") }
+}
