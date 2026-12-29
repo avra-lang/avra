@@ -1,0 +1,125 @@
+//! WHAT AN ANNOTATION WRITES IS DATA where each argument is a literal of its seat: its ask hands it to the generator's one call,
+//! so another text or number written, or one more annotation, is the tool that stands. An argument that is no literal is
+//! source, and a call of its own.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.meta.{source}
+use @std.syntax.{SyntaxType}
+use avra.{parsed}
+use features.annotations.generated.{
+    AvraGeneratorAsk,
+    AvraGeneratorNamed,
+    AvraToolCall,
+    call_written,
+}
+use features.annotations.laws.{AvraPackage as LawsPackage, AvraWornFn}
+use items.{AvraGeneratorCall, lone_primary, statements}
+use layouts.{avra_defaulted, rest_seat}
+use package.{AvraPackage}
+
+/// What a literal handed over as data is read as.
+@Encoded
+export enum AvraDatum {
+    Text
+    Whole
+    Truth
+}
+
+impl AvraDatum {
+    /// The read of the ask's argument at `i` that answers it.
+    fn read(i: int) -> string {
+        let at = "ask.args[${i}]"
+        match self { .Text -> "${at}.text()", .Whole -> "${at}.int()", .Truth -> "${at}.truth()" }
+    }
+
+    /// Whether the argument `a` is one literal of it.
+    fn holds(a: string) -> bool {
+        let written = statements(parsed(a))
+        let p? = if written.length == 1 { lone_primary(written[0].tree, written[0].at) } else { null } else { return false }
+        match self {
+            .Text -> p.str() != null && !a.contains("\${"),
+            .Whole -> p.number() != null &&
+                a.length < 19 &&
+                (0..a.length).all((i) -> a.char_code(i) >= 48 && a.char_code(i) <= 57),
+            .Truth -> a == "true" || a == "false",
+        }
+    }
+}
+
+/// The seats a generator's written arguments fill, each as data, and how many of them its annotation must write.
+@Encoded
+export type AvraDataSeats = { kinds: List<AvraDatum>, least: int }
+
+impl AvraDataSeats {
+    /// They as text, which tells a call by them from another.
+    fn shown() -> string { "${self.least} of ${self.kinds.map(it.read(0)).join(" ")}" }
+
+    /// Whether `arguments` fill them.
+    fn hold(arguments: List<string>) -> bool {
+        arguments.length >= self.least &&
+            arguments.length <= self.kinds.length &&
+            (0..arguments.length).all((i) -> self.kinds[i].holds(arguments[i]))
+    }
+
+    /// The call `called`, handed `handed` and then as many arguments as its ask wrote.
+    fn called(called: string, handed: List<string>) -> string {
+        let past = (n: int) -> "${called}(${handed.concat((0..n).map((i) -> self.kinds[i].read(i))).join(", ")})"
+        let most = self.kinds.length
+        if self.least == most { return past(most) }
+        "match ask.args.length { ${(self.least..most).map((n) -> "${n} -> ${past(n)}, ").join("")}_ -> ${past(most)} }"
+    }
+}
+
+/// What each type an argument may be a literal of is read as, by its name.
+@source
+const DATA: Map<string, AvraDatum> = {
+    "string": AvraDatum.Text,
+    "int": AvraDatum.Whole,
+    "bool": AvraDatum.Truth,
+}
+
+impl AvraWornFn {
+    /// Its seats past the declaration, as data fills them: up to the first no literal does. None where that one must be filled.
+    fn data_seats() -> AvraDataSeats? {
+        let past = self.seats.drop(1)
+        let kind = (s: SyntaxType) -> DATA.get(self.handed(s)?.plain() ?? "")
+        let upto = [
+            rest_seat(past) ?? past.length,
+            past.find_index(kind(it) == null) ?? past.length,
+        ].min()!
+        let least = (0..past.length)
+            .filter((i) -> avra_defaulted(past[i]) == null && rest_seat(past) != i)
+            .last()
+        let must = if least == null { 0 } else { least! + 1 }
+        if must > upto { return null }
+        AvraDataSeats { kinds: past.take(upto).map(kind(it)!), least: must }
+    }
+}
+
+impl AvraPackage {
+    /// What an annotation of the generator `g` of this package writes past the declaration, as data: none where that is nothing, or
+    /// a literal fills no seat of it. Asked by its name, so no other item of its module wakes who asks.
+    @question
+    fn data_seats_of(g: AvraGeneratorNamed) -> AvraDataSeats? {
+        let worn? = self
+            .module_files(g.module.path.join("."))
+            .find_map((f) -> self.worn_at(f, g.name, g.name)) else { return null }
+        let seats? = worn.data_seats() else { return null }
+        if seats.kinds.is_empty() { null } else { seats }
+    }
+}
+
+/// Whether the call `c` is handed what its annotation writes: the generator itself, and no other fn of it.
+fn takes_data(c: AvraGeneratorCall) -> bool {
+    match c { .Named -> true, .Member(name) -> name == DERIVE, .Instanced(_) -> false }
+}
+
+/// The call the ask `ask` makes: its generator's one call where its arguments are data; else as its site writes it.
+export fn call_asked(ask: AvraGeneratorAsk) -> AvraToolCall? {
+    let written? = call_written(ask) else { return null }
+    if written.lift != null || !ask.uses.is_empty() || !takes_data(ask.call) { return written }
+    let seats? = AvraPackage { name: written.generator.module.package }.data_seats_of(
+        written.generator,
+    ) else { return written }
+    if seats.hold(ask.arguments) { written with { arguments: [], seats: seats } } else { written }
+}

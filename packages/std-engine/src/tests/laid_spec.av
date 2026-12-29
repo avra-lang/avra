@@ -3,10 +3,10 @@
 use @std.engine.encoding.{Encoded, viewed}
 use @std.engine.ran.{code_print}
 use @std.engine.frontier.{EngineHeld}
-use @std.engine.graph.{EngineGraph, EngineLaid, laid_columns}
+use @std.engine.graph.{EngineColumns, EngineGraph, EngineLaid, laid_columns}
 use @std.engine.hash.{hash, hash_of_words}
 use @std.engine.asks.{EngineAsk}
-use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, EngineRead, engine}
 use @std.engine.files.{EnginePlace, file_text}
 use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
 use @std.io.{make_dirs, read_text}
@@ -104,7 +104,7 @@ spec "the prelude's sorted_by_key and ok" {
 fn laid_held(held: List<EngineHeld>, cut: int = 0) -> EngineLaid? {
     let graph = EngineGraph {}
     for h in held { graph.answer_learned(h.key, h.answer, []) }
-    let bytes = graph.folded((_key, _answer) -> true).columns.saved()
+    let bytes = graph.folded((_key, _answer) -> true).columns
     laid_columns(hash(bytes), viewed(bytes.slice(0, bytes.length - cut)).ok()?).ok()
 }
 
@@ -596,7 +596,7 @@ fn grown(dir: EnginePath, from: int, to: int, beside: bool = false) -> string {
 
 /// How many questions the first run lays: two of them, each with the code it ran for its one read, are
 /// what a run may play back each time.
-const GROWN: int = 420
+const GROWN: int = 525
 
 /// The run `k`: the first asks `GROWN`, each after it the next one. The run `k` plays back the k - 1 learned since those were
 /// laid, each once a run, k (k - 1) / 2 in all: 5 for each, against 3 for each laid.
@@ -623,17 +623,17 @@ fn runs_told(runs: List<string>, word: string) -> string {
 spec "a frontier whose graph is played back run after run" {
     then "is owed laying once a run plays back more than a share of it, and laid by a run only where no job laid it" {
         let dir = EnginePath("${case_dir()}/grown")
-        let runs = [grown_run(dir, k) for k in 0..35]
+        let runs = [grown_run(dir, k) for k in 0..39]
         same(
             "anew ${runs_told(runs, "anew")}, played ${runs_told(runs, "played")}, owed ${runs.filter(it.starts_with("owed")).length}",
-            "anew 0 33, played 1 2 34, owed 30",
+            "anew 0 37, played 1 2 38, owed 34",
         )
     }
     then "is laid by no run while another process lays it" {
         let dir = EnginePath("${case_dir()}/beside")
-        let _ = [grown_run(dir, k) for k in 0..33]
-        let beside = grown(dir, GROWN + 32, GROWN + 33, beside: true)
-        let alone = grown(dir, GROWN + 33, GROWN + 34)
+        let _ = [grown_run(dir, k) for k in 0..37]
+        let beside = grown(dir, GROWN + 36, GROWN + 37, beside: true)
+        let alone = grown(dir, GROWN + 37, GROWN + 38)
         same("${beside} | ${alone}", "beside 1 | anew 1")
     }
     then "is laid aside only once owed, and what it held stands in the next run, played back no more" {
@@ -738,7 +738,38 @@ fn aside_told(dir: EnginePath, meanwhile: fn() -> bool) -> string {
     told
 }
 
-/// How many questions the first run of these lays: a share of thirty of them is more than one run may move of any graph.
+/// One process that resumes, asks `wides` and keeps: what it says of the graphs it began from and kept.
+fn graphs_said(dir: EnginePath, wides: List<int>) -> List<string> {
+    let store = disk_store(dir)
+    let e = wide_engine(store)
+    e.resumed("w")
+    for i in wides { let _ = e.asked(wide(i, 2)) }
+    e.kept_frontier("w")
+    let said = e.graphs_told("w").replace("the graph begun from: ", "").split("; kept now: ")
+    store.closed()
+    said
+}
+
+spec "the graphs a timed run tells" {
+    then "are the one the run before it kept, what was learned over it since it was laid, and its own" {
+        let dir = EnginePath("${case_dir()}/told")
+        let _ = wide_run(dir, GROWN, [], 0)
+        let first = graphs_said(dir, [0])
+        let second = graphs_said(dir, [1])
+        same(
+            "${first[0].ends_with(", 0 places learned since it was laid")} ${second[0].starts_with("${first[1]}, ")} ${second[0].contains(", 0 places")} ${second[1] == first[1]}",
+            "true true false false",
+        )
+    }
+    then "are none where nothing was kept before" {
+        same(
+            graphs_said(EnginePath("${case_dir()}/none"), [0])[0],
+            "none, 0 places learned since it was laid",
+        )
+    }
+}
+
+/// How many questions the first run of these lays: five that read 600 of them are played back under a tenth of it, and six are not.
 const BROAD: int = 36000
 
 spec "what a run pays to take a graph up again" {
@@ -754,43 +785,52 @@ spec "what a run pays to take a graph up again" {
             "played played owed, laid, named true, played",
         )
     }
-    then "is owed laying sooner where one run moved it than where many did, and is still owed after a run that moved little" {
+    then "is owed laying by all that is played back, whether one run moved it or many, and is still owed after a run that moved little" {
         let laid = (name: string, runs: List<List<int>>) -> {
             let dir = EnginePath("${case_dir()}/${name}")
             let _ = wide_run(dir, BROAD, [], 0)
             runs.map((wides) -> wide_run(dir, 0, wides, 600)).join(" ")
         }
         same(
-            "${laid("one", [[0, 1, 2], [0]])} | ${laid("many", [[0], [1], [2]])}",
-            "owed owed | played played played",
+            "${laid("one", [[0, 1, 2, 3, 4], [5], [0]])} | ${laid("many", [[0], [1], [2], [3], [4], [5], [0]])}",
+            "played owed owed | played played played played played owed owed",
         )
     }
 }
 
-/// What a process over the store at `dir` takes of the layings told as owed there, all of them.
-fn owed_taken(dir: EnginePath) -> string {
+/// The laying a process of its own finds owed first in the store at `dir`, which it then begins where `begins`.
+fn owed_first(dir: EnginePath, begins: bool = true) -> string {
     let store = disk_store(dir)
     let e = wide_engine(store)
-    let first = e.laying_owed_taken()
-    let second = e.laying_owed_taken()
-    let third = e.laying_owed_taken()
+    let first = e.laying_owed()
+    if begins && first != null { e.laying_owed_begun(first!.name, first!.root) }
     store.closed()
-    [first, second, third]
-        .map((o) -> if o == null { "none" } else { "${o!.name} at ${o!.root}" })
-        .join(", ")
+    if first == null { "none" } else { "${first!.name} at ${first!.root}" }
 }
 
+/// Those it finds one after another, three times.
+fn owed_taken(dir: EnginePath) -> string { [owed_first(dir) for _n in 0..3].join(", ") }
+
 /// Processes of their own that each tell one laying as owed in the store at `dir`.
-fn owed_told(dir: EnginePath, all: List<string>) {
+fn owed_told(dir: EnginePath, all: List<string>, first: bool = false) {
     for name in all {
         let store = disk_store(dir)
-        wide_engine(store).laying_owed_told(name, "/${name}")
+        wide_engine(store).laying_owed_told(name, "/${name}", first: first)
         store.closed()
     }
 }
 
-spec "a laying told as owed by a process that starts no job" {
-    then "is taken by another process, each once and in the order they were told, though one was told twice" {
+spec "a laying told as owed" {
+    then "is owed until its job has begun, and one a person waits for comes before the others" {
+        let dir = EnginePath("${case_dir()}/begun")
+        owed_told(dir, ["tool", "own"])
+        owed_told(dir, ["own"], first: true)
+        same(
+            "${owed_first(dir, begins: false)} | ${owed_taken(dir)}",
+            "own at /own | own at /own, tool at /tool, none",
+        )
+    }
+    then "is found by another process, each once and in the order they were told, though one was told twice" {
         let dir = EnginePath("${case_dir()}/owed")
         let before = owed_taken(dir)
         owed_told(dir, ["tool", "other", "tool"])
@@ -950,6 +990,27 @@ spec "a long chain of reads" {
         same(
             "${first} | ${next} | ${moved}",
             "20000 worked, 20001 | 1 worked, 20001 | 20000 worked, 20002",
+        )
+    }
+}
+
+spec "a graph laid in columns" {
+    then "tells each place's reads and readers by number, in order, and its octets are those of its columns" {
+        let graph = EngineGraph {}
+        let key = (n: int) -> hash_of_words(n, n)
+        for reads in [[1], [2, 1], [3, 1], [4, 2, 3, 2]] {
+            graph.answer_learned(
+                key(reads[0]),
+                key(reads[0] * 10),
+                reads.drop(1).map(EngineRead { question: key(it), saw: key(it * 10) }),
+            )
+        }
+        let bytes = graph.folded((_key, _answer) -> true).columns
+        let laid = EngineColumns.from_saved(bytes)!
+        let told = (column: List<int>) -> column.map("${it}").join(" ")
+        same(
+            "${told(laid.keys)} | ${told(laid.read_starts)} | ${told(laid.reads)} | ${told(laid.reader_starts)} | ${told(laid.readers)} | ${told(laid.askers)} | ${laid.saved() == bytes}",
+            "1 1 2 2 3 3 4 4 | 0 0 1 2 5 | 0 0 1 2 1 | 0 2 4 5 5 | 1 2 3 3 3 | 1 3 3 -1 | true",
         )
     }
 }

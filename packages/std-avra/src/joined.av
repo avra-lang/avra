@@ -51,22 +51,27 @@ type AvraSearchedTurn = { call: int, path: AvraPostfix, list: int }
 
 /// A search joined: its call, the list, whether a set of it pays — always, where none is named — how the set files an
 /// element laid out `item`, and the cell the set waits in once its walk has begun.
-export type AvraSearchJoined = { call: int, list: Reg, pays: Reg?, keys: MapKeys, item: Layout, set: Reg? = null }
+export type AvraSearchJoined = { call: int, list: Reg, pays: Reg?, keys: MapKeys, item: Layout, set: Reg? = null, rider: bool = false }
 
 export impl AvraLowering {
     /// The turns of the loop `loop` from `from` up to `to`, run by `run`, each running the nodes `turned`: every list they
     /// search that is joined readied before the first.
     fn searched_over(loop: int, turned: List<int>, from: Reg, to: Reg, run: fn(AvraLowering)) {
         let searched = turned.flat_map((n) -> self.searched_turns(n, [loop, ..turned]))
-        if searched.is_empty() {
+        let rider = if turned.any((n) -> self.calls_rider(n)) { self.ridden_at!.rider } else { null }
+        let handed = if rider == null { [] } else { rider!.outer.searched_turns(rider!.value, [rider!.at]) }
+        if searched.is_empty() && handed.is_empty() {
             run(self)
             return
         }
         let turns = self.operated(Operation.Sub, to, from)
-        let joined = [j! for s in searched for j in [self.weighed(s, turns)] if j != null]
+        let joined = [j! for s in searched for j in [self.weighed(s, turns)] if j != null].concat(
+            [j! with { rider: true } for s in handed for j in [rider!.outer.weighed(s, turns)] if j != null],
+        )
         when {
             joined.is_empty() -> run(self)
-            self.lowered_twice(turned) -> {
+            self.lowered_twice(turned) &&
+                (rider == null || rider!.outer.lowered_twice([rider!.value])) -> {
                 let sure = if joined.length == 1 { [joined[0] with { pays: null }] } else { joined }
                 let bits = joined.map(it.pays!)
                 self.void_region(
@@ -77,6 +82,13 @@ export impl AvraLowering {
             }
             _ -> self.sets_kept(joined, run)
         }
+    }
+
+    /// Whether a turn that runs the node `n` calls the lambda this body was handed, no loop around it having readied it.
+    fn calls_rider(n: int) -> bool {
+        let r? = self.ridden_at?.rider else { return false }
+        !self.joined.any(it.rider) &&
+            (n - self.file.meant.tree.size(n) + 1..n + 1).any((x) -> self.reads.get(x) == r.held)
     }
 
     /// The turns `run` lowers, in a scope that ends the sets the searches `joined` make: each waits in a cell for the first.
@@ -94,7 +106,7 @@ export impl AvraLowering {
     /// Whether the list the call `c` is made on holds what it hands, asked of the set the loop around it keeps; none where
     /// it joins no list.
     fn asked_joined(c: AvraMemberCall, scan: fn(AvraLowering) -> Reg?) -> Reg? {
-        let j? = self.joined.find((j) -> j.call == c.e) else { return scan(self) }
+        let j? = self.joined.find((j) -> !j.rider && j.call == c.e) else { return scan(self) }
         if !self.held_layout(c.args.at(1)).same(j.item) { return scan(self) }
         let ask = (cx: AvraLowering) -> cx.set_asked(c.e, j, c.args.at(1))
         if j.pays == null { ask(self) } else { self.chosen_or_fail(c.l, j.pays!, ask, scan) }

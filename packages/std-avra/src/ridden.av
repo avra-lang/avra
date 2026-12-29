@@ -1,0 +1,216 @@
+//! A BODY LOWERED WHERE IT IS CALLED: a fn whose body is one comprehension, handed a lambda written at the call, is lowered in
+//! its caller's body, and so is the lambda where the comprehension calls it. What one body reads of another — a list a
+//! lambda searches on every turn of its callee's walk (joined.av) — is then in one body.
+//!
+//! COST: such a call is as long as the comprehension it runs, and an edit of the fn lowers its callers anew.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use avra.{AvraStep, parse_avra_rule_id_step}
+use @std.ir.{Reg}
+use @std.syntax.{SyntaxSpan, SyntaxTree, SyntaxType}
+use names.{avra_resolved}
+use standing.{nodes_standing}
+use features.closures.lowers.{AvraLowering as ClosureLowering}
+use features.consts.read.{postfix_at}
+use features.generics.lowers.{AvraLowering as GenericsLowering}
+use filled_body.{AvraPackage as FilledPackage}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use calls.{AvraCallee}
+use cuts.{AvraPackage as CutsPackage}
+use framed_args.{AvraLowering as FramedLowering}
+use items.{AvraSymbol}
+use joined.{AvraLowering as JoinedLowering}
+use kernel.{AvraLowering as KernelLowering}
+use lowers.{AvraInstanced, AvraLowering, no_frame_reads, on_call_none, started_typed}
+use package.{AvraPackage, defining}
+use readings.{AVRA_TYPING}
+use placing.{AvraReceived}
+
+/// A fn that rides: its node, the node of the comprehension it answers, its receiver's name and the name its last seat holds
+/// the lambda under.
+@Encoded
+export type AvraRiding = { fn_at: int, value: int, me: int, lambda: int }
+
+/// A lambda written at a call that rides: the name its callee holds it under, the body it is written in, the node that makes
+/// it, its seats and its value.
+export type AvraRider = { held: int, outer: AvraLowering, at: int, params: List<int>, value: int }
+
+export impl AvraPackage {
+    /// How the fn `symbol` names, as this package reads it, rides: its body one comprehension over two plain seats, the last
+    /// of them only called; none for any other.
+    @question
+    fn riding(symbol: AvraSymbol) -> AvraRiding? {
+        let d? = defining(symbol, self.name).first() else { return null }
+        let owner = AvraPackage { name: d.package }
+        let t = owner.typed_file(d.file, owner.definition_texts(d)).meant.tree
+        let f? = owner.fn_of(d, symbol, t) else { return null }
+        if f.implied { return null }
+        let seats = f.f.param()
+        if seats.length != 2 ||
+            seats.any(it.rest() != null || it.writes() != null || it.lazily() != null) { return null }
+        let body = f.f.block()?.stmt() ?? []
+        if body.length != 1 { return null }
+        let value? = body[0].plain()?.at else { return null }
+        let p? = postfix_at(t, value) else { return null }
+        if !p.step().is_empty() || (p.primary()?.list()?.comp() ?? []).is_empty() { return null }
+        let me? = seats[0].bound()?.at else { return null }
+        let lambda? = seats[1].bound()?.at else { return null }
+        if self.seat_escapes(symbol, 1, false, false) || !called_once(t, lambda) { return null }
+        AvraRiding { fn_at: f.f.at, value: value, me: me, lambda: lambda }
+    }
+
+    /// The definition the instance `w` is of, as this package reads it, ready to lower over `w`'s filling.
+    fn ridden_ready(w: AvraInstanced) -> AvraLowering? {
+        let d? = defining(w.name, self.name).first() else { return null }
+        let owner = AvraPackage { name: d.package }
+        let texts = owner.definition_texts(d)
+        let instance = if w.filling.is_empty() { null } else { w }
+        let started = started_typed(
+            owner.filling_read(d.file, texts, instance),
+            owner.piece_seen(d.file, texts, instance, null, no_frame_reads, d.item),
+            on_call_none(),
+            [],
+        )
+        let cx? = started.cx else { return null }
+        (cx with { filling: w.filling, param_names: w.param_names(), self_type: w.self_type, instance: w.symbol, instancing: w })
+            .resolved_by(owner.resolution(d.file, texts, instance))
+    }
+}
+
+export impl AvraLowering {
+    /// How the call of `callee` handed `given` rides, with the lambda it hands; none where it is lowered as a call.
+    fn rides(callee: AvraCallee?, given: List<int>) -> AvraRide? {
+        if self.ridden_at != null || given.length != 1 || self.argument_name(given[0]) != null { return null }
+        let symbol? = callee?.defined() else { return null }
+        let n? = self.made_there(given[0], false) else { return null }
+        let r? = self.rider_at(n) else { return null }
+        let how? = (self.rides_by.how)(symbol) else { return null }
+        AvraRide { how: how, rider: r with { held: how.lambda } }
+    }
+
+    /// The lambda the node `n` makes, where its body answers from its end alone.
+    fn rider_at(n: int) -> AvraRider? {
+        if self.carrying.contains(n) || (self.file.types.offered.get(n) ?? false) { return null }
+        let call? = self.lowering_of(n) else { return null }
+        let pronoun = self.pronouns.has(n)
+        if !pronoun && call.verb != "closure" { return null }
+        let values = self.nodes(call.args[if pronoun { 0 } else { 1 }])
+        if values.length != 1 || self.leaves_early(values[0]) { return null }
+        AvraRider { held: -1, outer: self, at: n, params: if pronoun { [] } else { self.nodes(call.args[0]) }, value: values[0] }
+    }
+
+    /// Whether anything under the node `n` may leave the body it stands in before its end.
+    fn leaves_early(n: int) -> bool {
+        let t = self.file.meant.tree
+        (n - t.size(n) + 1..n + 1).any(
+            (x) -> {
+                let r? = t.rule_of(x) else { return false }
+                if r != parse_avra_rule_id_step { return AVRA_TYPING.leaving.at(r).exits }
+                let s = AvraStep { tree: t, at: x }
+                s.awaited() != null || s.tried() != null
+            },
+        )
+    }
+
+    /// The call at `e` of the method `name` on the value `me` the node `at` computes, handed `given`, ridden as `ride` says.
+    fn member_ridden(
+        e: int,
+        ride: AvraRide,
+        me: Reg?,
+        at: int,
+        name: string,
+        given: List<int>,
+        asked: SyntaxType?,
+        callee: AvraCallee,
+    ) -> Reg? {
+        let held? = me else { return null }
+        let own = self.read_as(self.type_of(at), name)
+        let declared? = self.member_on(own, name, e, asked) else { return null }
+        let symbol = callee.defined()!
+        let seats = [self.read_as(self.written_type(at), name)]
+            .concat(given.map(self.written_type))
+            .concat([self.answer_written(e)])
+        let r = AvraReceived { me: held, type: own, seats: seats, given: given, asked: asked }
+        let filed = symbol with { filled: declared.filled, package: declared.package ?? symbol.package }
+        self.answering(
+            e,
+            (_l) -> self.ridden(
+                e,
+                ride,
+                held,
+                (cx) -> cx.declared_reach(
+                    e,
+                    r,
+                    declared,
+                    filed,
+                    name,
+                    [0],
+                    [AvraValue { at: e, reg: held, own: own }],
+                ).symbol,
+            ),
+        )
+    }
+
+    /// The call at `e` of the fn the node `at` names, handed the value `given` before its lambda, ridden as `ride` says.
+    fn fn_ridden(e: int, ride: AvraRide, at: int, seats: List<SyntaxType>, given: int) -> Reg? {
+        let held? = self.seated_args(seats, [given], [0]) else { return null }
+        self.ridden(e, ride, held[0].reg, (cx) -> cx.instanced(at, cx.text_of(at)))
+    }
+
+    /// The call at `e` ridden as `ride` says, `me` its first argument and `reached` what names the instance it is of.
+    fn ridden(e: int, ride: AvraRide, me: Reg, reached: fn(AvraLowering) -> AvraSymbol) -> Reg? {
+        let wanted = on_call_none()
+        let _ = reached(self with { on_call: wanted })
+        let w? = wanted.instances.get().last() else { return null }
+        let ready? = (self.rides_by.ready)(w) else { return null }
+        let body = ready.writing_into(self) with { definer: self.lambda_at(self.definer, e), ridden_at: AvraRiddenAt { at: self.spanned(e), rider: ride.rider }, tended: null }
+        body.bound.put(ride.how.me, me)
+        body.lowered(ride.how.value)
+    }
+
+    /// The lambda `r`, called with `xs` in the body that rides: its value.
+    fn rider_ran(r: AvraRider, xs: List<Reg>) -> Reg? {
+        let o = r.outer
+        let into = o.apart()
+        let here = o.fresh().writing_into(o) with { bound: into.bound, cells: into.cells, shared: into.shared, held_tests: into.held_tests, name_cells: into.name_cells, attempted: into.attempted, reaching: o.reaching, lending: o.lending, written_seats: o.written_seats, instance: o.instance, receiver_cell: o.receiver_cell, me: o.me, caught_here: o.caught_here, repeated: self.repeated, definer: o.lambda_at(o.definer, r.at), ridden_at: o.ridden_at, joined: o.joined.concat([j with { rider: false } for j in self.joined if j.rider]) }
+        if r.params.is_empty() { here.bound.put(r.at, xs[0]) }
+        for i, p in r.params { here.bound.put(here.seat_named(p)!, xs[i]) }
+        let seat? = here.answer_of(r.at) else { return null }
+        let v? = (here with { wanted: seat }).valued_node(r.value, seat) else { return null }
+        here.fit(v, seat)?.reg
+    }
+
+    /// This body with what it emits, and what stands open as it does, `o`'s.
+    fn writing_into(o: AvraLowering) -> AvraLowering {
+        self with { layouts: o.layouts, ins: o.ins, spans: o.spans, refused: o.refused, asked: o.asked, hosted: o.hosted, laid_statics: o.laid_statics, relocations: o.relocations, numbered: o.numbered, forced: o.forced, probes: o.probes, absences: o.absences, frames: o.frames, open: o.open, leaves: o.leaves, units: o.units, on_call: o.on_call, repeated: o.repeated, answer: o.answer, exits: o.exit_layout(), tasking: o.tasking, sinking: o.sinking, last_act: o.last_act, cleaning: o.cleaning, tended: o.tended, armed: o.armed, seats_kept: o.seats_kept, receiver_cell: o.receiver_cell }
+    }
+}
+
+/// A call that rides: how its callee does, and the lambda it hands.
+export type AvraRide = { how: AvraRiding, rider: AvraRider }
+
+/// Where a body lowered in its caller's stands: the place of its call, and the lambda it was handed.
+export type AvraRiddenAt = { at: SyntaxSpan?, rider: AvraRider }
+
+/// What a body asks of the fns that ride: how the one a symbol names does, and an instance of it ready to be lowered; none
+/// for any other.
+export type AvraRides = {
+    how: fn(AvraSymbol) -> AvraRiding? = (_s) -> null,
+    ready: fn(AvraInstanced) -> AvraLowering? = (_w) -> null,
+}
+
+/// Whether the definition `t` reads the name `d` once, to call it: a lambda read twice would be lowered twice, and one
+/// handed on is a value.
+fn called_once(t: SyntaxTree, d: int) -> bool {
+    let resolved = avra_resolved(t)
+    let reads = [r.reference.at for r in resolved if r.definition == d]
+    reads.length == 1 &&
+        nodes_standing(t, resolved).callees.any((c) -> c >= 0 && stands_as(t, c, reads[0]))
+}
+
+/// Whether the node `n` of `t` is the name read at `read` and no more.
+fn stands_as(t: SyntaxTree, n: int, read: int) -> bool {
+    let inner = t.lone_node(n)
+    if inner != null { return n == read || stands_as(t, inner!, read) }
+    t.nodes_in(n).is_empty() && read <= n && read > n - t.size(n)
+}

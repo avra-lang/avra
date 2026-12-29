@@ -12,7 +12,7 @@
 //! that read through another engine — is UNSURE: touched, it is gone, for its reads alone cannot say it stands.
 use @std.engine.encoding.{EngineBroken, EngineInts, EngineView, Encoded}
 use @std.engine.hash.{EngineHash, hash_of_words}
-use @std.engine.key_slots.{key_slots, place_by_slot, slots_for, words_paired}
+use @std.engine.key_slots.{place_by_slot, slots_for}
 
 /// A graph laid in columns, an item a place: each question's key and answer, what it read, who read it, and how it was
 /// left. A key and an answer are two words side by side, and `slots` says where each key lies (key_slots.av).
@@ -291,7 +291,7 @@ type EngineKnowns = {
     highs: Cell<List<int>> = Cell.new([]),
     lows: Cell<List<int>> = Cell.new([]),
     /// Where each place's stretch begins, counted from 1, over a bit that says its reads alone say it stands.
-    rests: Cell<List<int>> = Cell.new([]),
+    rests: EngineHalves = EngineHalves {},
 }
 
 impl EngineKnowns {
@@ -299,15 +299,15 @@ impl EngineKnowns {
 
     fn answers(row: int, answer: EngineHash) -> bool { self.lows.get()[row - 1] == answer.low && self.highs.get()[row - 1] == answer.high }
 
-    fn sure(row: int) -> bool { self.rests.get()[row - 1] & 1 == 1 }
+    fn sure(row: int) -> bool { self.rests.at(row - 1) & 1 == 1 }
 
     /// Where the stretch of the place in `row` begins; none where it has none.
     fn stretch(row: int) -> int? {
-        let begins = self.rests.get()[row - 1] >> 1
+        let begins = self.rests.at(row - 1) >> 1
         if begins == 0 { null } else { begins - 1 }
     }
 
-    fn stretch_moved(row: int, to: int) { self.rests.set_at(row - 1, (to + 1 << 1) | (self.rests.get()[row - 1] & 1)) }
+    fn stretch_moved(row: int, to: int) { self.rests.set_at(row - 1, (to + 1 << 1) | (self.rests.at(row - 1) & 1)) }
 
     fn put(known: EngineKnown) {
         let rests = ((known.stretch ?? -1) + 1 << 1) | if known.sure { 1 } else { 0 }
@@ -358,9 +358,9 @@ export type EngineGraph = {
     /// place reads the columns where they lie.
     revisions: Cell<Map<int, EngineRevs>> = Cell.new({}),
     /// The revision each fresh place's answer hash last changed at, by place after the columns' end.
-    fresh_changed: Cell<List<int>> = Cell.new([]),
+    fresh_changed: EngineHalves = EngineHalves {},
     /// The revision each fresh place's reads were last verified at, by place after the columns' end.
-    fresh_verified: Cell<List<int>> = Cell.new([]),
+    fresh_verified: EngineHalves = EngineHalves {},
     /// How much of what stands over the columns was resumed with them: never news to whoever keeps them again.
     resumed: int = 0,
     /// Places and read edges walked by propagation and settling in this process.
@@ -472,9 +472,9 @@ impl EngineGraph {
             }
             return self.laid!.changed_at.at(place)
         }
-        let held = self.fresh_changed.get()
+        let held = self.fresh_changed
         let at = place - self.laid_count()
-        if at < held.length { held[at] } else { 0 }
+        if at < held.count.get() { held.at(at) } else { 0 }
     }
 
     /// The revision `place`'s reads were last verified at: its overlay where edited, the columns where it resumed, its
@@ -488,9 +488,9 @@ impl EngineGraph {
             }
             return self.laid!.verified_at.at(place)
         }
-        let held = self.fresh_verified.get()
+        let held = self.fresh_verified
         let at = place - self.laid_count()
-        if at < held.length { held[at] } else { 0 }
+        if at < held.count.get() { held.at(at) } else { 0 }
     }
 
     /// `place`'s two revisions written together: over the columns into the sparse overlay, or into the fresh run.
@@ -501,7 +501,7 @@ impl EngineGraph {
             return
         }
         let at = place - laid
-        while self.fresh_changed.get().length <= at {
+        while self.fresh_changed.count.get() <= at {
             self.fresh_changed.push(0)
             self.fresh_verified.push(0)
         }
@@ -893,115 +893,4 @@ impl EngineGraph {
         laid.answer_at(node.place) != node.answer ||
             node.sure != (laid.marks.at(node.place) == SURE)
     }
-
-    /// The graph laid in columns anew, `kept` saying which answers may be kept: each place that holds one, and all it
-    /// rests on, numbered in DEMAND ORDER — the order each finished in when what nobody reads was asked — so a place stands
-    /// after all it read. What was suspect is suspect still, and one gone, where what rests on it is held, says what it
-    /// answered last and what it read: a move beneath it tells what rests on it. One in doubt that nothing kept rests on is let
-    /// go where nobody asked it from outside: a question no build comes to any more, its traces the store's to answer by. Where
-    /// the order decides, such a one is in doubt no longer than any other, and goes whether it stands or not.
-    fn folded(kept: fn(EngineHash, EngineHash) -> bool, revision: int = 0) -> EngineFolded {
-        let held = EnginePlaces {}
-        for place in self.held() { if kept(self.key_at(place), self.answered_at(place)!) { let _ = held.put(place) } }
-        let first = self.from_outside(held, revision)
-        let rooted = self.owed.decides.get() && !first.is_empty()
-        let asked = EnginePlaces {}
-        asked.put_all(first)
-        let come_to = EnginePlaces {}
-        for place in held.listed() { if asked.has(place) || !rooted && !self.suspects.has(place) { let _ = come_to.put(place) } }
-        let demand = self.demand_order(come_to, first)
-        let order = demand.order
-        mut at = [-1 for _p in 0..self.count()]
-        for i, place in order { at.set(place, i) }
-        let keys = words_paired(order.length, (i) -> self.key_at(order[i]))
-        let down = EngineRuns {
-            starts: self.read_starts(order),
-            items: [at[self.read_at(p, i)] for p in order for i in 0..self.read_count(p)],
-        }
-        let up = runs_turned(down)
-        EngineFolded {
-            columns: EngineColumns {
-                keys: keys,
-                answers: words_paired(order.length, (i) -> self.answered_at(order[i])),
-                marks: [if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
-                read_starts: down.starts,
-                reads: down.items,
-                reader_starts: up.starts,
-                readers: up.items,
-                slots: key_slots(keys),
-                askers: [if a < 0 { -1 } else { at[a] } for a in demand.askers],
-                unsure: [i for i, p in order if self.answered(p) && !self.sure_at(p)],
-                changed_at: [self.changed_of(p) for p in order],
-                verified_at: [self.verified_of(p) for p in order],
-            },
-            suspects: [i for i, p in order if self.suspects.has(p)],
-            gone: [i for i, p in order if !held.has(p) && self.answered(p)],
-        }
-    }
-
-    /// Where the reads of each of `order` begin, laid end to end, and where the last's end.
-    fn read_starts(order: List<int>) -> List<int> {
-        mut starts = [0]
-        for i, p in order { starts.push(starts[i] + self.read_count(p)) }
-        starts
-    }
-
-    /// Each of `held` and all it rests on, in the order they finish when `first` is asked, then what no other of them read, in
-    /// place order, then whatever a cycle keeps from being met so.
-    fn demand_order(held: EnginePlaces, first: List<int>) -> EngineDemand {
-        let all = held.listed()
-        let read = EnginePlaces {}
-        for p in all { for r in self.reads_of(p) { if r != p { let _ = read.put(r) } } }
-        let met = EnginePlaces {}
-        mut order: List<int> = []
-        mut askers: List<int> = []
-        for start in first.concat([p for p in all if !read.has(p)]).concat(all) {
-            if !met.put(start) { continue }
-            mut asking = [start]
-            mut taken = [0]
-            while !asking.is_empty() {
-                let top = asking.length - 1
-                let i = taken[top]
-                if i == self.read_count(asking[top]) {
-                    order.push(asking.pop())
-                    let _ = taken.pop()
-                    askers.push(asking.last() ?? -1)
-                    continue
-                }
-                taken.set(top, i + 1)
-                let r = self.read_at(asking[top], i)
-                if !met.put(r) { continue }
-                asking.push(r)
-                taken.push(0)
-            }
-        }
-        EngineDemand { order: order, askers: askers }
-    }
-}
-
-/// Places in demand order, and beside each the place that asked it first; -1 where none did.
-type EngineDemand = { order: List<int>, askers: List<int> }
-
-/// A graph laid anew, and the places suspect and gone in it.
-export type EngineFolded = { columns: EngineColumns, suspects: List<int>, gone: List<int> }
-
-/// Runs laid end to end: where each starts, the last's end after them, and every item.
-type EngineRuns = { starts: List<int>, items: List<int> }
-
-/// `runs` turned round: the run of `x` is each run that holds `x`, in order.
-fn runs_turned(runs: EngineRuns) -> EngineRuns {
-    let count = runs.starts.length - 1
-    mut starts = [0 for _i in 0..count + 1]
-    for x in runs.items { starts.set(x + 1, starts[x + 1] + 1) }
-    for i in 0..count { starts.set(i + 1, starts[i + 1] + starts[i]) }
-    mut filled = starts
-    mut items = [0 for _x in runs.items]
-    for run in 0..count {
-        for i in runs.starts[run]..runs.starts[run + 1] {
-            let x = runs.items[i]
-            items.set(filled[x], run)
-            filled.set(x, filled[x] + 1)
-        }
-    }
-    EngineRuns { starts: starts, items: items }
 }

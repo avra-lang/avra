@@ -1,0 +1,107 @@
+// Which calls are lowered in their caller's body: told by a search of the lambda's, which asks a set only where the walk it
+// is made on every turn of is in the same body. And what an edit of the fn called makes anew.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.ir.{Ins}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{prelude_built}
+
+/// Where `call` runs in a program over two lists `xs` and `ys` that declares `fns`: its caller's body asks the set only where the
+/// call was lowered there.
+fn runs(call: string, fns: string = "") -> string {
+    let asks = prelude_built(
+        "let xs = [1, 2]\nlet ys = [2, 3]\n${fns}\nprintln(\"\${${call}.length}\")\n",
+    ).entry.ins.any((i) -> match i { .CallRt(_, f, _) -> f == "avra_map_w_has", rest -> false })
+    if asks { "in its caller" } else { "called" }
+}
+
+spec "ridden — a fn whose body is one comprehension, handed a lambda written at the call" {
+    then "`filter`" { same(runs("xs.filter((x) -> ys.contains(x))"), "in its caller") }
+    then "`map`" { same(runs("xs.map((x) -> ys.contains(x))"), "in its caller") }
+    then "a lambda of several statements" {
+        same(runs("xs.filter((x) -> {\n    let y = x + 1\n    ys.contains(y)\n})"), "in its caller")
+    }
+    then "a fn of the program's own" {
+        same(
+            runs(
+                "kept(xs, (x) -> ys.contains(x))",
+                "fn kept<T>(vs: List<T>, f: fn(T) -> bool) -> List<T> { [v for v in vs if f(v)] }",
+            ),
+            "in its caller",
+        )
+    }
+}
+
+spec "ridden — what is called as written" {
+    then "a lambda held by a name" { same(runs("xs.filter(f)", "let f = (x: int) -> ys.contains(x)"), "called") }
+    then "a lambda its fn calls twice" {
+        same(
+            runs(
+                "both(xs, (x) -> ys.contains(x))",
+                "fn both(vs: List<int>, f: fn(int) -> bool) -> List<bool> { [f(v) for v in vs if f(v)] }",
+            ),
+            "called",
+        )
+    }
+    then "a lambda its fn hands on" {
+        same(
+            runs(
+                "each_of([xs], (x) -> ys.contains(x))",
+                "fn each_of(vs: List<List<int>>, f: fn(int) -> bool) -> List<List<int>> { [v.filter(f) for v in vs] }",
+            ),
+            "called",
+        )
+    }
+    then "a lambda that returns before its end" {
+        same(
+            runs("xs.filter((x) -> {\n    if x == 1 { return true }\n    ys.contains(x)\n})"),
+            "called",
+        )
+    }
+    then "a fn that does more than one comprehension" {
+        same(
+            runs(
+                "kept(xs, (x) -> ys.contains(x))",
+                "fn kept(vs: List<int>, f: fn(int) -> bool) -> List<int> {\n    let few = vs.slice(0, 1)\n    [v for v in few if f(v)]\n}",
+            ),
+            "called",
+        )
+    }
+}
+
+const H: AvraPackage = AvraPackage { name: "h" }
+
+fn placed(path: string, text: string) { ctx.engine.buffered(EnginePlace.Package("h").at(path), text) }
+
+/// The fn called, whose body is `body`.
+fn called(body: string) {
+    placed(
+        "src/kept.av",
+        "export fn kept(xs: List<int>, f: fn(int) -> bool) -> List<int> { ${body} }\n",
+    )
+}
+
+/// How many pieces a program of three fns lowers at first, and how many once the body of the fn two of them call has moved: one
+/// hands it a lambda written there, one a fn it was handed, and one calls it nowhere.
+fn made_anew() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    placed(
+        "src/main.av",
+        "use kept.{kept}\n\nfn lambda(xs: List<int>) -> List<int> { kept(xs, (x) -> x > 1) }\n\nfn handed(xs: List<int>, f: fn(int) -> bool) -> List<int> { kept(xs, f) }\n\nfn apart(n: int) -> int { n + 1 }\n\nlet _ = lambda([1])\nlet _ = handed([1], (x) -> x > 2)\nlet _ = apart(1)\n",
+    )
+    called("[x for x in xs if f(x)]")
+    H.list(AvraSources { root: "src", paths: ["src/main.av", "src/kept.av"] })
+    let refused = H.program_refused("src/main.av", null).join("; ")
+    let first = ctx.engine.worked()
+    called("[x for x in xs if !f(x)]")
+    let again = H.program_refused("src/main.av", null).join("; ")
+    let pieces = [w.filter(it.ends_with(".piece")).length for w in [first, ctx.engine.worked().drop(first.length)]]
+    "${refused}${again}${pieces[0]} then ${pieces[1]}"
+}
+
+spec "ridden — an edit of the fn called" {
+    then "makes anew the fn, and of its callers the one its body was lowered in" { same(made_anew(), "5 then 2") }
+}

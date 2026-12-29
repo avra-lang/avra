@@ -1,0 +1,403 @@
+//! A CALL WHOSE FN ONLY WRAPS WHAT IT IS HANDED IS DATA. A fn whose body is one value made of its seats and of literals, and
+//! a field's default that is a literal, come to the same value wherever they are asked over data: so a table each row of
+//! which calls such a fn, or leaves such a field off, is the binary's own data as one written out is.
+//!
+//! What the body comes to is told from the instructions it lowers to, so a fn is read as it is written and no shape of one is
+//! listed here: a body holding any other work is called, which is always right. None is read that calls anything, so
+//! reading one comes back to none.
+//!
+//!
+//! A BODY OF NO SEATS THAT ONLY LAYS A VALUE OUT IS THAT DATA, whatever it is written as: a const, a collect or a fn, its
+//! rows holding enums that carry values, absences or fns. It is read whole, so nothing makes its value as the program runs.
+//!
+//! COST: one question a fn called over data, answered from its own text; its unit is asked only where that says it wraps.
+//! A body of no seats is read once, up to its first instruction that is other work.
+use @std.engine.marks.{question}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, Static, StaticBox, static_code_syms}
+use @std.syntax.{SyntaxLowered, SyntaxTree, SyntaxType}
+use avra.{
+    AvraParam,
+    AvraPostfix,
+    AvraStep,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_step,
+}
+use feature.{CLOSES_ROLE}
+use features.consts.folds.{AvraFold, folded_of}
+use features.consts.package.{AvraPackage as ConstsPackage}
+use items.{AvraSourceFile, AvraSymbol, seat_names, statements}
+use kernel.{data_ins}
+use lowers.{AvraLowering, AvraStepAt, AvraUnit, played, settling}
+use made_names.{AvraData}
+use meta_value.{box_laid}
+use package.{AvraDefiner, AvraPackage}
+use readings.{AVRA_LOWERING}
+use settle.{AvraPackage as SettlingPackage}
+
+/// Whether what stands at `at` of `t` calls nothing and makes no closure — and, where it is `bare`, makes no record. A step
+/// that `makes` a variant calls nothing.
+fn calls_nothing(t: SyntaxTree, at: int, bare: bool, makes: fn(AvraStep) -> bool) -> bool {
+    !t
+        .subtree(at)
+        .any(
+            (n) -> t.rule_of(n) == parse_avra_rule_id_step &&
+                    passes(AvraStep { tree: t, at: n }) &&
+                    !makes(AvraStep { tree: t, at: n }) ||
+                played(t, AVRA_LOWERING, n, CLOSES_ROLE) ||
+                bare &&
+                    [parse_avra_rule_id_record, parse_avra_rule_id_instance].contains(
+                        t.rule_of(n) ?? -1,
+                    ),
+        )
+}
+
+/// Whether the step `s` calls what it is taken on.
+fn passes(s: AvraStep) -> bool { s.called() != null || s.asked() != null || !s.trail().is_empty() }
+
+/// Where in `t`, the tree of a declaration, the default stands that its field `field`, else its seat `seat`, is written with.
+fn default_in(t: SyntaxTree, field: string?, seat: int?) -> int? {
+    let d? = statements(t).first()?.decl() else { return null }
+    if field == null { return d.fn_()?.param()?.get(seat ?? -1)?.expr()?.at }
+    let held = d.type_()?.record_type()?.field()?.find(it.word()?.written() == field)?.expr()
+    held?.at ?? d.component_()?.cmember()?.find(it.word()?.written() == field)?.expr()?.at
+}
+
+/// An enum and a variant of it, as a program writes the two.
+type AvraVariantWritten = { of: string, name: string }
+
+/// The variant the call `s` makes, as `Choice.some(x)` writes it; none where it calls anything else.
+fn variant_written(s: AvraStep) -> AvraVariantWritten? {
+    let p = AvraPostfix { tree: s.tree, at: s.tree.around(s.at) ?? s.at }
+    let on? = p.primary() else { return null }
+    let steps = p.step()
+    if s.called() == null || !s.trail().is_empty() || steps.get(1)?.at != s.at { return null }
+    let name? = steps[0].named()?.written() else { return null }
+    if steps[0].dot() == null { return null }
+    AvraVariantWritten { of: s.tree.text_of(on.at), name: name }
+}
+
+/// Whether the seat `p` holds what it is handed and nothing else: no list of the rest, no `lazy` one, none written through.
+fn takes_it(p: AvraParam) -> bool {
+    p.rest() == null &&
+        p.lazily() == null &&
+        p.shared() == null &&
+        p.held() == null &&
+        p.writes() == null &&
+        p.solo() == null
+}
+
+export impl AvraPackage {
+    /// Whether the fn `d` of this package makes one value of its seats and calls nothing.
+    @question
+    fn only_wraps(d: AvraDefiner) -> bool {
+        let t? = self.meant_tree(d) else { return false }
+        let f? = statements(t).first()?.decl()?.fn_() else { return false }
+        let body? = f.block() else { return false }
+        let seats = seat_names(f)
+        f.tparams() == null &&
+            f.param().all(takes_it(it)) &&
+            body.stmt().length == 1 &&
+            calls_nothing(
+                t,
+                body.at,
+                false,
+                (s) -> !seats.contains(variant_written(s)?.of ?? "") &&
+                    self.makes_variant(d.file, s),
+            )
+    }
+
+    /// Whether the step `s` of the file `file` of this package makes a variant of an enum: `Choice.some(x)`.
+    fn makes_variant(file: AvraSourceFile, s: AvraStep) -> bool {
+        let v? = variant_written(s) else { return false }
+        let h = self.head_in(file, v.of)
+        let laid? = self.standings(file, h).find_map((at) -> self.layer_layout(at, h).laid) else { return false }
+        match laid { .Enum(_, _, names) -> names.contains(v.name), .Record(_, _, _, _, _) -> false }
+    }
+
+    /// The tree the definition `d` of this package means.
+    fn meant_tree(d: AvraDefiner) -> SyntaxTree? {
+        let text? = self.definition_texts(d).first() else { return null }
+        self.meant_item(d.file, text).tree
+    }
+
+    /// Whether the default of `d` of this package — of its field `field`, else of its seat `seat` — makes one value and calls
+    /// nothing. It makes no record, whose own defaults may come back to it.
+    @question
+    fn default_wraps(d: AvraDefiner, field: string?, seat: int?) -> bool {
+        let t? = self.meant_tree(d) else { return false }
+        let at? = default_in(t, field, seat) else { return false }
+        calls_nothing(t, at, true, (s) -> self.makes_variant(d.file, s))
+    }
+
+    /// The unit of the fn or the field's default `symbol` names, which `d` of this package declares, where it only wraps.
+    fn wrapping(d: AvraDefiner, symbol: AvraSymbol) -> AvraFold? {
+        if !symbol.args.is_empty() { return null }
+        let called = symbol.field == null && symbol.defaulted == null
+        let wraps = if called { self.only_wraps(d) } else { self.default_wraps(d, symbol.field, symbol.defaulted) }
+        if !wraps { return null }
+        let u? = self.const_unit(d, symbol) else { return null }
+        AvraFold.Wraps(u)
+    }
+}
+
+/// A body read over data: the cells the value in each register fills, and each box it is still filling.
+type AvraDataBody = {
+    unit: AvraUnit,
+    folds: fn(AvraSymbol) -> AvraFold?,
+    /// Whether the data is laid by the body's own unit, beside the code of each fn it holds.
+    own: bool,
+    boxes: Cell<List<StaticBox>>,
+    held: Cell<Map<int, List<Slot>>>,
+    filling: Cell<Map<int, Cell<List<Slot>>>>,
+}
+
+/// The cells of what the body `u` answers over the data `given`, one a seat, each box it needs laid in `boxes`; none where
+/// it does any work but make a value of them, the fns it calls among it. What `folds` says a call of a symbol comes to. A
+/// fn's code is filed beside the body that holds it, so only the body's `own` unit lays the address of one.
+fn answered_over(
+    u: AvraUnit,
+    given: List<Slot>,
+    boxes: Cell<List<StaticBox>>,
+    folds: fn(AvraSymbol) -> AvraFold?,
+    own: bool = false,
+) -> List<Slot>? {
+    if !u.refused.is_empty() ||
+        !u.relocations.is_empty() ||
+        u.writes.any(it) ||
+        u.seats.length != given.length { return null }
+    let b = AvraDataBody {
+        unit: u,
+        folds: folds,
+        own: own,
+        boxes: boxes,
+        held: Cell.new({}),
+        filling: Cell.new({}),
+    }
+    for i, s in given { b.held.put(i, [s]) }
+    for i in u.ins {
+        if i is .RetVal(r) { return b.value(r) }
+        if !b.took(i) { return null }
+    }
+    null
+}
+
+impl AvraDataBody {
+    /// The layout of what `r` holds.
+    fn layout(r: Reg) -> Layout { self.unit.layouts[r.index] }
+
+    /// `cells` held in `r`.
+    fn holds(r: Reg, cells: List<Slot>) -> bool {
+        self.held.put(r.index, cells)
+        true
+    }
+
+    /// The cells of what `r` holds, a box it was filling laid; none where nothing it was given says.
+    fn value(r: Reg) -> List<Slot>? {
+        let known = self.held.get().get(r.index)
+        if known != null { return known }
+        let cells? = self.filling.get().get(r.index) else { return null }
+        self.boxes.push(box_laid(self.layout(r), cells.get()))
+        let at = [Slot.Box(self.boxes.get().length - 1)]
+        self.held.put(r.index, at)
+        at
+    }
+
+    /// Whether `i` makes a value of data, which is then held.
+    fn took(i: Ins) -> bool {
+        match i {
+            .ScopeEnter(_) or .ScopeExit(_) -> true,
+            .ConstInt(r, v) -> self.numbered(r, v),
+            .ConstBool(r, v) -> self.holds(r, [Slot.Bool(v)]),
+            .ConstFloat(r, bits) -> self.holds(r, [Slot.Float(bits)]),
+            .ConstStr(r, s) -> self.holds(r, [Slot.Text(s)]),
+            .StaticAddr(r, name) -> self.laid(r, name),
+            .FnAddr(r, code) -> self.own && self.holds(r, [Slot.Code(code)]),
+            .Call(r, name, args) -> self.called(r, name, args),
+            .Pack(r, parts) -> self.packed(r, parts),
+            .Extract(r, v, at) -> self.parted(r, v, at),
+            .CallRt(r, row, _) -> self.begun(r, row),
+            .CallRtVoid(row, args) -> self.filled(row, args),
+            // any other work is done where the call stands
+            rest -> false,
+        }
+    }
+
+    /// The number `v` in `r`: nothing, where a pointer is held as nought.
+    fn numbered(r: Reg, v: int) -> bool {
+        match self.layout(r) {
+            .Word -> self.holds(r, [Slot.Int(v)]),
+            .Boxed(_) or .Bare -> v == 0 && self.holds(r, [Slot.Null]),
+            .Void or .Truth or .Real or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// The data the body lays as `name`, laid here for `r`: none a const lays, which is read by its name.
+    fn laid(r: Reg, name: string) -> bool {
+        let data? = self.unit.statics.find(it.name == name && !it.elsewhere) else { return false }
+        if !self.own && !static_code_syms(data.boxes).is_empty() { return false }
+        let past = self.boxes.get().length
+        for b in data.boxes { self.boxes.push(b.moved_on(past)) }
+        self.holds(r, [Slot.Box(self.boxes.get().length - 1)])
+    }
+
+    /// The fn named `name` called with `args`, in `r`, where it only wraps them.
+    fn called(r: Reg, name: string, args: List<Reg>) -> bool {
+        let symbol? = self.unit.asked.map(it.symbol).find(it.spelled() == name) else { return false }
+        let given = args.map(self.value)
+        if given.any(it == null || it!.length != 1) { return false }
+        let fold? = (self.folds)(symbol) else { return false }
+        match fold {
+            .Wraps(u) -> {
+                let cells? = answered_over(u, given.map(it![0]), self.boxes, self.folds) else { return false }
+                self.holds(r, cells)
+            },
+            rest -> false,
+        }
+    }
+
+    /// The registers `parts` side by side in `r`: a nullable of one cell what it holds, or its absence.
+    fn packed(r: Reg, parts: List<Reg>) -> bool {
+        let cells = parts.map(self.value)
+        if cells.any(it == null) { return false }
+        match self.layout(r) {
+            .Maybe(_) -> {
+                if !self.layout(r).one_cell() { return self.holds(r, cells.flat_map(it!)) }
+                match cells[0]!.first() ?? Slot.Null {
+                    .Bool(there) -> self.holds(r, if there { cells[1]! } else { [Slot.Absent] }),
+                    rest -> false,
+                }
+            },
+            .Fields(_) or .Tagged(_) -> self.holds(r, cells.flat_map(it!)),
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare -> false,
+        }
+    }
+
+    /// Part `at` of what `v` holds, in `r`: of a nullable of one cell whether it is there, or what it holds.
+    fn parted(r: Reg, v: Reg, at: int) -> bool {
+        let cells? = self.value(v) else { return false }
+        let l = self.layout(v)
+        if l.one_cell() {
+            let there = !(cells[0] is .Absent)
+            return self.holds(
+                r,
+                if at == 0 { [Slot.Bool(there)] } else if there { cells } else { [Slot.Int(0)] },
+            )
+        }
+        let parts = l.parts()
+        self.holds(r, cells.drop(parts.take(at).map(it.cells()).sum()).take(parts[at].cells()))
+    }
+
+    /// Whether the row `row` begins in `r` a box that data can be: a record's, a list's, an enum's or a fn value's. A
+    /// cell is one its holders share, so each call makes its own.
+    fn begun(r: Reg, row: string) -> bool {
+        match self.layout(r) {
+            .Boxed(.Record) or .Boxed(.List) or .Boxed(.Slot) or .Boxed(.Enum) or .Boxed(.Closure) -> {
+                match row {
+                    "avra_array_sized" or "avra_array_sized_words" or "avra_array_empty_words" -> {
+                        self.filling.put(r.index, Cell.new([]))
+                        true
+                    },
+                    other -> false,
+                }
+            },
+            rest -> false,
+        }
+    }
+
+    /// Whether the row `row` puts what its second register holds at the end of the box its first is filling.
+    fn filled(row: string, args: List<Reg>) -> bool {
+        let box? = args.first() else { return false }
+        if self.held.get().has(box.index) { return false }
+        let into? = self.filling.get().get(box.index) else { return false }
+        let given = args.drop(1).map(self.value)
+        if given.any(it == null) { return false }
+        let cells? = match row {
+            "avra_array_push" -> given[0]!,
+            "avra_array_push_maybe" -> match given[0]![0] {
+                .Bool(there) -> if there { given[1]! } else { [Slot.Absent] },
+                rest -> null,
+            },
+            "avra_array_push_tagged" -> self.carried(given.map(it![0])),
+            other -> null,
+        } else { return false }
+        for c in cells { into.push(c) }
+        true
+    }
+
+    /// The word a value enum carries, its tag and which tags carry a box after it, as the row that pushes them is handed them:
+    /// it, where whether it is a box is what its tag says.
+    fn carried(given: List<Slot>) -> List<Slot>? {
+        match given {
+            [word, .Int(tag), .Int(counted)] -> {
+                let boxed = match word {
+                    .Text(_) or .Box(_) or .Null -> true,
+                    .Int(_) or .Float(_) or .Bool(_) or .Absent or .Code(_) -> false,
+                }
+                if boxed == (tag >= 0 && (counted >> tag) & 1 == 1) { [word] } else { null }
+            },
+            rest -> null,
+        }
+    }
+}
+
+export impl AvraUnit {
+    /// It, where it takes no seat and does no work but lay a value out, as the binary's own data and the read of it. One that
+    /// is that already, or whose value stands in no box of its own, stays as it is. A variant's number stands in data as the
+    /// word it is. `folds` says what a call of a symbol comes to.
+    fn laid_whole(folds: fn(AvraSymbol) -> AvraFold?) -> AvraUnit {
+        let l? = self.answer else { return self }
+        if !(l is .Boxed) ||
+            !self.seats.is_empty() ||
+            !self.refused.is_empty() ||
+            !self.relocations.is_empty() ||
+            self.numbered.any(it.at == null || !it.fields.is_empty()) ||
+            !self.forced.is_empty() ||
+            folded_of(self) != null { return self }
+        let boxes: Cell<List<StaticBox>> = Cell.new([])
+        let cells = answered_over(self, [], boxes, folds, own: true)
+        if cells != [Slot.Box(boxes.get().length - 1)] || boxes.get().is_empty() { return self }
+        let data = Static {
+            name: AvraData.Answered.named(self.symbol.spelled()),
+            boxes: boxes.get(),
+        }
+        self with { ins: data_ins(Reg { index: 0 }, data.name), layouts: [l], statics: [data], numbered: [] }
+    }
+}
+
+export impl AvraLowering {
+    /// The cells of what the fn or the field's default `symbol` answers over the data `given`, each box it needs laid in
+    /// `boxes`; none where it does more than wrap them.
+    fn wrapped(symbol: AvraSymbol, given: List<Slot>, boxes: Cell<List<StaticBox>>) -> List<Slot>? {
+        let fold? = (self.folds)(symbol) else { return null }
+        match fold { .Wraps(u) -> answered_over(u, given, boxes, self.folds), rest -> null }
+    }
+}
+
+/// `f(a, b)`, each argument data and `f` a fn that only wraps them: what it answers. A value that ends by a body, or keys a
+/// row, is made at its call.
+@settling("apply")
+fn wrapped_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let head? = cx.nodes(args[0]).first() else { return null }
+    let steps = cx.nodes(args[1])
+    if steps.length != 1 ||
+        cx.row_key != null ||
+        !cx.typed_as(e, want) ||
+        cx.laying.bears_ended(want) { return null }
+    let step = AvraStep { tree: cx.file.meant.tree, at: steps[0] }
+    if step.called() == null || step.named() != null || !step.trail().is_empty() { return null }
+    let symbol? = match cx.fn_callee(AvraStepAt { node: head, held: false }).callee {
+        .Ok(.Defined(s)) -> s,
+        rest -> null,
+    } else { return null }
+    let given = [if a.label() == null && a.spread() == null { cx.data_slot(a.at, cx.type_of(cx.argument_value(a.at)), boxes) } else { null } for a in step.argument()]
+    if given.any(it == null) { return null }
+    let cells? = cx.wrapped(symbol, given.map(it!), boxes) else { return null }
+    if cells.length == 1 { cells[0] } else { null }
+}

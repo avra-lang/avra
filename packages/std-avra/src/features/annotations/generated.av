@@ -33,6 +33,7 @@ use declarations.{AvraRefusal, declared_name}
 use imports.{ITSELF, modules_of, refusal_at}
 use features.annotations.asked_ahead.{fresh_told, made_together}
 use features.annotations.bodies.{bodiless}
+use features.annotations.data_seats.{AvraDataSeats, call_asked}
 use features.annotations.instance_shapes.{AvraInstanceHanded}
 use features.annotations.laws.{DIAGNOSTIC}
 use features.annotations.marks.{
@@ -1397,9 +1398,8 @@ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string? 
 /// The variable naming the file a tool reads its asks from.
 export const TOOL_ASKS: string = "AVRA_TOOL_ASKS"
 
-/// The variable naming the file a tool writes the code each of its calls reaches to, a line each: one it names none by
-/// reads its asks.
-export const TOOL_CODES: string = "AVRA_TOOL_CODES"
+/// The fn of a tool that reads its asks and writes what each is answered: its code is a part of every call's.
+export const TOOL_ASKED: string = "asked"
 
 /// The fn `named` of a tool that reads the const `local` as `l` says: its value, written; or, where `l` asks, whether
 /// working it out asked for a declaration, a stop of it none of the tool's.
@@ -1423,13 +1423,13 @@ export fn asks_text(asks: List<AvraGeneratorAsk>, calls: List<AvraToolCall>, ans
 }
 
 /// An ask as a tool is told it: its call, as that call's text, its file and what it hands.
-export type AvraAskValues = { call: string, file: string, hands: AvraHanded }
+export type AvraAskValues = { call: string, file: string, hands: AvraHanded, args: List<string> = [] }
 
 /// The ask `ask` as its tool is told it, handed `handed`; none where no tool can print it.
 fn ask_values(ask: AvraGeneratorAsk, handed: AvraHanded?) -> AvraAskValues? {
     let c? = call_of(ask) else { return null }
     let hands? = handed else { return null }
-    AvraAskValues { call: c.shown(), file: ask.file, hands: hands }
+    AvraAskValues { call: c.shown(), file: ask.file, hands: hands, args: if c.seats == null { [] } else { ask.arguments } }
 }
 
 /// THE TEXT A TOOL READS ITS ASKS FROM: `asks` as a tool over `calls` reads them, each answered in its `tool_answer` under
@@ -1466,7 +1466,7 @@ fn ask_worded(ask: AvraAskValues?, calls: List<string>, f: AvraToolAnswer, place
     let a? = ask else { return null }
     let at? = calls.find_index(it == a.call) else { return null }
     let hands = a.hands
-    "Ask { call: ${at}, file: ${quoted(a.file)}, site: ${hands.site}, types: [${hands.types.map((t) -> "${places.types.get(t.literal)!}").join(", ")}], keys: [${hands.keys.join(", ")}], fns: [${hands.fns.map((g) -> "${places.fns.get(g)!}").join(", ")}], made: ${quoted(f.made)}, refused: ${quoted(f.refused)} }"
+    "Ask { call: ${at}, ${if a.args.is_empty() { "" } else { "args: [${a.args.join(", ")}], " }}file: ${quoted(a.file)}, site: ${hands.site}, types: [${hands.types.map((t) -> "${places.types.get(t.literal)!}").join(", ")}], keys: [${hands.keys.join(", ")}], fns: [${hands.fns.map((g) -> "${places.fns.get(g)!}").join(", ")}], made: ${quoted(f.made)}, refused: ${quoted(f.refused)} }"
 }
 
 /// One way a tool calls a generator: the generator, how it is called and answers, what its first seat takes, and the
@@ -1485,6 +1485,8 @@ export type AvraToolCall = {
     arguments: List<string>,
     /// Each name its arguments take of a module.
     uses: List<AvraLiftUse> = [],
+    /// The seats what an ask writes fills as data; none where the call is written with its arguments.
+    seats: AvraDataSeats? = null,
 }
 
 /// A call a tool holds, whatever is asked of it: the tool, as an ask names its own (`AvraGeneratorAsk.tool`), the call, and
@@ -1513,7 +1515,7 @@ fn call_of(ask: AvraGeneratorAsk) -> AvraToolCall? { ask.tool_call() }
 impl AvraGeneratorAsk {
     /// The call it makes, read from its site once: none where no tool can print what it answers.
     @question
-    fn tool_call() -> AvraToolCall? { call_read(self) }
+    fn tool_call() -> AvraToolCall? { call_asked(self) }
 
     /// That call as its tool holds it; none where no tool can print the ask.
     fn held() -> AvraCallHeld? {
@@ -1540,8 +1542,8 @@ impl AvraGeneratorAsk {
     }
 }
 
-/// The call the ask `ask` makes, read from its site; a const's reads none.
-fn call_read(ask: AvraGeneratorAsk) -> AvraToolCall? {
+/// The call the ask `ask` makes, as its site writes it; a const reads none.
+export fn call_written(ask: AvraGeneratorAsk) -> AvraToolCall? {
     if ask.lift != null {
         return AvraToolCall {
             generator: generator_of(ask),
@@ -1578,7 +1580,7 @@ impl AvraToolCall {
         let l = self.lift
         if l != null { return "${self.generator.shown()} const ${hash(l!.saved()).spelled()}" }
         let args = self.takes.handed().concat(self.arguments.map(quoted)).join(", ")
-        "${self.generator.shown()} ${self.call.spelled(self.generator.name)}(${args}) ${quoted(self.answer)} ${self.many} ${recipe_key(self.recipe)}"
+        "${self.generator.shown()} ${self.call.spelled(self.generator.name)}(${args}) ${quoted(self.answer)} ${self.many} ${recipe_key(self.recipe)}${if self.seats == null { "" } else { " ${self.seats!.shown()}" }}"
     }
 
     /// The name of its fn in a tool: its own whatever else the tool holds, so a call added or gone leaves every other's words.
@@ -1595,7 +1597,7 @@ impl AvraToolCall {
         }
         let body = self
             .call
-            .lines(local, self.takes.handed(), self.arguments)
+            .lines(local, self.takes.handed(), self.arguments, self.seats)
             .concat(refusal_lines(self.many, recipe))
             .concat(["    .Ok(${made_unwoven(self.many, recipe)})"])
         "fn ${named}(ask: Asked) -> ${ANSWERED} {\n${body.join("\n")}\n}"
@@ -1630,9 +1632,9 @@ export fn calls_made(asks: List<AvraGeneratorAsk>) -> List<AvraToolCall> {
 /// A call beside the text that tells it from another and orders it.
 type AvraKeyedCall = { shown: string, call: AvraToolCall }
 
-/// The program over the calls `calls`: asked their codes, it writes of each the code hash of its call and that of how it is
-/// asked and answered; else it reads its asks one at a time, hands `@std.meta` the types an ask's site reaches and the fns
-/// its annotations name, and writes what its call answers — each type name asked for first — before it reads the next.
+/// The program over the calls `calls`: it reads its asks one at a time, hands `@std.meta` the types an ask's site reaches and
+/// the fns its annotations name, and writes what its call answers — each type name asked for first — before it reads the
+/// next. It names the code hash of each call and of how it is asked and answered, which its build tells its maker (`own_codes`).
 export fn calls_program(calls: List<AvraToolCall>) -> string {
     let generators = calls.map(it.generator).distinct_by(it.shown())
     let lifts = [l! for c in calls for l in [c.lift] if l != null]
@@ -1679,7 +1681,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
         "",
         TOOL_ANSWERED,
         "",
-        "fn asked(at: string, calls: List<fn(Asked) -> ${ANSWERED}>) {",
+        "fn ${TOOL_ASKED}(at: string, calls: List<fn(Asked) -> ${ANSWERED}>, _codes: List<string?>) {",
         "    let written = read_text(at) catch e -> {",
         "        avra_trap(e.describe().message)",
         "        \"\"",
@@ -1694,12 +1696,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
         "    }",
         "}",
         "",
-        "fn coded(call: string?, way: string?) -> string { if call == null || way == null { \"\" } else { \"\${call!} \${way!}\" } }",
-        "",
-        "let codes = env(\"${TOOL_CODES}\")",
-        "if codes == null { asked(env(\"${TOOL_ASKS}\")!, [${named.join(", ")}]) } else {",
-        "    let _ = write_text(codes!, [${named.map((n) -> "coded(code_hash(${n}), code_hash(asked))").join(", ")}].join(\"\\n\")) catch \"\"",
-        "}",
+        "${TOOL_ASKED}(env(\"${TOOL_ASKS}\")!, [${named.join(", ")}], [${named.concat([TOOL_ASKED]).map((n) -> "code_hash(${n})").join(", ")}])",
         "",
     ].join("\n")
 }

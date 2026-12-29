@@ -6,12 +6,13 @@ use @std.avra.code_hash.{RUNTIME, runtime_c}
 use @std.avra.features.annotations.generated.{generating}
 use @std.avra.features.annotations.refused.{refusal_told}
 use @std.avra.features.annotations.shown.{AvraPackage as ShownPackage}
-use @std.avra.features.annotations.tool_reach.{reached_told}
+use @std.avra.features.annotations.tool_reach.{told_maker}
 use asked.{BuildAsked, told_at}
 use collection_bound.{CollectionBound, bound_begun, over_within, stands_by, stood_by, unfit_now}
 use generators.{in_tool, runner, tool_kind, tool_package}
 use @std.c.object.{objects_of}
 use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.live.{LAST_MOST}
 use @std.engine.events.{EngineBeat, unwatched, watched}
 use @std.engine.laid_aside.{EngineLaidAside}
 use @std.engine.work.{WORK_AS, WORK_FILE, child_work}
@@ -42,6 +43,7 @@ use @std.io.{
 use @std.link.{LINK_PACKAGE, LinkKind}
 use c_beside.{c_left, c_stopped, early_units}
 use full.{command_store}
+use objects.{host_beside}
 use laying_room.{
     LAYING_BEGUN,
     after_overtaken,
@@ -103,7 +105,7 @@ export fn built(
     if reads != null { let _ = reads_written(reads!, me.name, entry, kind) catch e -> { fail e.describe().message } }
     match made {
         .Ok(at) -> {
-            reached_told(me.name, entry)
+            told_maker(me.name, entry, host_beside(kind))
             for w in me.program_warned(entry) { warn(w) }
             .Ok(in_force().on_disk(at)!)
         },
@@ -227,7 +229,7 @@ export fn over_store<T>(
     )
     let answer = in_force().step("the command's own work, between its questions", asked)
     asking.set(false)
-    in_force().eased()
+    in_force().eased(LAST_MOST)
     beside_heard()
     in_force().step(
         "what it learned kept",
@@ -239,20 +241,17 @@ export fn over_store<T>(
         ),
     )
     in_force().step("the store's last job read", () -> last_job_told())
-    if times != null { last_laying_told() }
+    if times != null {
+        last_laying_told()
+        eprintln(in_force().graphs_told(kept, root))
+    }
     in_force().step(
         "the next job started aside",
         () -> {
+            // told before its job starts, so whoever waits for the store to be at rest finds it owed or being laid
+            if in_force().laying.get() == .Owed && (in_tool() || starts_jobs()) { in_force().laying_owed_told(kept, root, first: !in_tool()) }
             // whoever lays a graph starts the job after it
-            if laid_now() { return }
-            let owed = in_force().laying.get() == .Owed
-            if owed && in_tool() {
-                in_force().laying_owed_told(kept, root)
-            } else if owed {
-                started_aside([GRAPH_ASIDE, kept, root], NICE)
-            } else {
-                started_after(aside())
-            }
+            if !laid_now() { started_after(aside()) }
         },
     )
     in_force().step("what it did kept", () -> ended())
@@ -365,11 +364,12 @@ export fn laid_aside(dir: string) -> int {
 }
 
 /// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what
-/// it did said where `said`. Said, it first waits for the job another process runs, so a status of 0 says the store is at
-/// rest; where the job is withheld, or runs on past `JOB_AWAITED`, it is 1. Unsaid, once the job is its own, its words, a
-/// trap's among them, go to the store's log, never to the streams of the build that started it.
+/// it did said where `said`. Said, it first waits for each graph that is owed or laid, and for the job another process runs, so a
+/// status of 0 says the store is at rest; where one of them goes on past its time, or the job is withheld, it is 1. Unsaid, once
+/// the job is its own, its words, a trap's among them, go to the store's log, never to the streams of the build that started it.
 export fn collected(said: bool, less: bool = false, force: bool = false) -> int {
     let at = machine_store(STORE)
+    if said && !graphs_laid(at) { return refused(said, laid_on(at)) }
     match if said { job_awaited(() -> EngineDiskStore.job_taken(at)) } else { EngineDiskStore.job_taken(at) } {
         .Here -> {},
         .NoStore -> { return refused(said, no_store(at)) },
@@ -437,6 +437,48 @@ export fn job_awaited(taken: fn() -> EngineJobHeld, apart: Duration = ms(JOB_LOO
     }
     held
 }
+
+/// Whether no graph of the store at `at` is owed or laid any more, those waited for that are.
+fn graphs_laid(at: EnginePath) -> bool {
+    if !exists(at.of) { return true }
+    let store = disk_store(at)
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(store, definitions())
+    let over = layings_over(
+        () -> {
+            in_force().store.refreshed()
+            starts_jobs() && in_force().laying_owed() != null
+        },
+        () -> laid_now(at),
+        () -> { let _ = started_owed() },
+        () -> sleep(ms(JOB_LOOKED)),
+    )
+    store.closed()
+    over
+}
+
+/// Whether no graph is `owed` or `laid`, looked at until that is so, `LAID_AWAITED` times at the most. One owed that nobody lays for
+/// `LAID_UNBEGUN` looks in a row is begun here: the process that was to lay it is gone.
+export fn layings_over(owed: fn() -> bool, laid: fn() -> bool, begin: fn(), rest: fn()) -> bool {
+    mut unbegun = 0
+    for _look in 0..LAID_AWAITED {
+        // owed again after: a job overtaken by a run tells its graph as owed before it ends
+        if !owed() && !laid() && !owed() { return true }
+        unbegun = if laid() { 0 } else { unbegun + 1 }
+        if unbegun == LAID_UNBEGUN {
+            begin()
+            unbegun = 0
+        }
+        rest()
+    }
+    false
+}
+
+/// How many times it is looked whether graphs are owed or laid still: a minute, where laying one takes seconds.
+export const LAID_AWAITED: int = 600
+
+/// How many looks in a row a graph may be owed and nobody lay it.
+export const LAID_UNBEGUN: int = 20
 
 /// How many looks in a row a process may have the job and not say who it is, before it is told as one that runs none.
 export const JOB_UNNAMED: int = 100
@@ -678,10 +720,10 @@ export fn c_compiled(std: string, package: string, dir: string) -> int {
 }
 
 /// The frontier `kept` of the program at `dir` laid in columns anew, and named where no run kept it meanwhile: status 0
-/// where it was, 1 where it was not. One such job a store at a time: one overtaken by a run that kept much meanwhile ends and
-/// starts the next, which lays what that run kept and is told how many in a row were `overtaken` before it; where the machine has no room for it, the next run asks again. After it come
-/// those the builds of tools told as owed, one after another. The store's
-/// compaction comes after the last, never beside it.
+/// where it was, 1 where it was not. One such job a store at a time, and what it lays is told as owed until it has begun: one overtaken
+/// by a run that kept much meanwhile tells it again and starts the next, which lays what that run kept and is told how many in a row were
+/// `overtaken` before it; where the machine has no room for it, the next run asks again. After it come the others told as owed, one after
+/// another. The store's compaction comes after the last, never beside it.
 export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int {
     let at = machine_store(STORE)
     if !exists(at.of) { return 1 }
@@ -691,6 +733,7 @@ export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int
     let store = disk_store(at)
     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
     ctx engine = Engine.opened(store, definitions())
+    in_force().laying_owed_begun(kept, dir)
     let aside = in_force().laid_aside(kept, root: dir, room: laying_fits_now)
     let named = match aside {
         .Laid(at, now) -> in_force().aside_named(at, now),
@@ -698,8 +741,13 @@ export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int
     }
     laying_said(dir, laying_told(aside, named, overtaken))
     let again = !named && (aside is .Laid || aside is .Overtaken)
+    if again { in_force().laying_owed_told(kept, dir, first: true) }
     let _ = turn.closed() catch 0
-    if again { started_aside([GRAPH_ASIDE, kept, dir, "--${OVERTAKEN}", "${overtaken + 1}"], NICE) } else { started_after([COLLECT_ASIDE]) }
+    if again && starts_jobs() {
+        started_aside([GRAPH_ASIDE, kept, dir, "--${OVERTAKEN}", "${overtaken + 1}"], NICE)
+    } else {
+        started_after([COLLECT_ASIDE])
+    }
     store.closed()
     if named { 0 } else { 1 }
 }
@@ -735,14 +783,14 @@ const NICEST: int = 19
 /// seconds, two edits paid at this one, five at 5 and seven at 10.
 const NICE: int = 0
 
-/// The job that comes after a build or a laying that owes none itself: the next graph the build of a tool told as owed, else `job`.
+/// The job that comes after a build or a laying: the next graph told as owed laid, else `job`.
 fn started_after(job: List<string>) {
     if starts_jobs() && !started_owed() { started_aside(job, NICEST) }
 }
 
-/// The next graph told as owed laid beside this process; whether one was.
+/// The next graph told as owed laid beside this process, by a job that takes it off once it has begun; whether one was.
 fn started_owed() -> bool {
-    let next? = in_force().laying_owed_taken() else { return false }
+    let next? = in_force().laying_owed() else { return false }
     started_aside([GRAPH_ASIDE, next.name, next.root], NICE)
     true
 }
@@ -802,6 +850,10 @@ fn not_known(what: string) -> string {
 
 fn far_less(now: int, before: int) -> string {
     "the store is not compacted: what its kept builds hold fell from ${before} answers to ${now}. Where that is meant, run `avra3 ${COLLECT} ${COLLECT_LESS}`"
+}
+
+fn laid_on(at: EnginePath) -> string {
+    "the store is not at rest: a graph of it is owed or laid still after ${LAID_AWAITED * JOB_LOOKED / 1000} s, and ${at.of}/laying.log says what its job said last"
 }
 
 fn laid_still() -> string { "the store is not compacted: another process lays a graph of it still, and the next job goes on from what is kept" }

@@ -33,7 +33,14 @@ export trait Encoded {
         if !unsaved.is_empty() { return nothing_made(unsaved) }
         let twice = worded_alike(t.variants.map(it.name))
         if twice != null { return nothing_made([one_word_refused(t.name, twice)]) }
-        Declared { made: [beside(t, quote { impl ${spelled(t, t.params)} { ${methods(t)} } })] }
+        let laid = quote { impl ${spelled(t, t.params)} { ${methods(t)} } }
+        let made = if is_shared(t) {
+            quote { ${laid}
+            ${shared_table(t)} }
+        } else {
+            laid
+        }
+        Declared { made: [beside(t, made)] }
     }
 }
 
@@ -309,21 +316,25 @@ impl SavedShape {
 /// whole, and each field read alone.
 fn methods(t: MetaType) -> Decls {
     let params = params_held(t)
+    let shared = is_shared(t)
     let kept = quote {
         fn written(w: EngineWriter, ..${params.map(writer_seat)}) { ${written_body(t)} }
 
-        static fn viewed_as(v: EngineView, ..${params.flat_map(reader_seats)}) -> Result<${spelled(t, t.params)}, EngineBroken> {
+        static fn ${if shared { READ_APART } else { "viewed_as" }}(v: EngineView, ..${params.flat_map(reader_seats)}) -> Result<${spelled(t, t.params)}, EngineBroken> {
             ${read_body(t)}
         }
     }
     if !t.params.is_empty() { return kept }
     let readers = [quote {
-        static fn ${"${f.name}_in"}(v: EngineView) -> Result<${f.ty}, EngineBroken> { ${field_read(f, at)} }
+        static fn ${"${f.name}_in"}(v: EngineView) -> Result<${f.ty}, EngineBroken> { ${field_read(t, f, at)} }
 
         static fn ${"${f.name}_node"}(v: EngineView) -> Result<EngineView, EngineBroken> { v.child(${at}) }
     } for at, f in t.fields]
+    let reading = if shared { shared_reading(t) } else { quote {} }
     quote {
         ${kept}
+
+        ${reading}
 
         fn saved() -> Bytes {
             let w = writer()
@@ -381,7 +392,7 @@ fn variant_written(v: Variant) -> Arms {
 /// A record reads each field from its slot; an enum reads its tag, then its variant's payload from the slots after.
 fn read_body(t: MetaType) -> Stmts {
     if t.variants.is_empty() {
-        let inits = [quote { R { ${f.name}: ${field_read(f, at)} } } for at, f in t.fields]
+        let inits = [quote { R { ${f.name}: ${field_read(t, f, at)} } } for at, f in t.fields]
         return statement(quote { ${t} { ..${inits} } })
     }
     let arms: List<Arms> = worded(t).map((v) -> variant_read(t, v))
@@ -397,7 +408,7 @@ fn read_body(t: MetaType) -> Stmts {
 fn variant_read(t: MetaType, v: Variant) -> Arms {
     let tag = word_of(v.name)
     if v.fields.is_empty() { return quote { ${tag} -> ${name(t.name)}.${v.name} } }
-    quote { ${tag} -> ${name(t.name)}.${v.name}(..${[field_read(f, at + 1) for at, f in v.fields]}) }
+    quote { ${tag} -> ${name(t.name)}.${v.name}(..${[field_read(t, f, at + 1) for at, f in v.fields]}) }
 }
 
 /// Statements writing each field, its value spelled by `value`.
@@ -405,8 +416,12 @@ fn fields_written(fields: List<Field>, value: fn(Field) -> Code) -> List<Stmts> 
     [as_stmts(shape(f.kind)!.written(value(f), quote { w }, 0).node) for f in fields]
 }
 
-/// Code reading field `f` from slot `at` of the view `v`.
-fn field_read(f: Field, at: int) -> Code { shape(f.kind)!.read(quote { v }, Code { node: int_node(at) }, 0) }
+/// Code reading field `f` of `t` from slot `at` of the view `v`.
+fn field_read(t: MetaType, f: Field, at: int) -> Code {
+    let slot = Code { node: int_node(at) }
+    let one? = shared_apart(t, f.kind) else { return shape(f.kind)!.read(quote { v }, slot, 0) }
+    quote { ${name(one)}.${READ_APART}(v.child(${slot})?)? }
+}
 
 fn unsavable(type_name: string, f: Field) -> Diagnostic { refuse("`${type_name}.${f.name}` holds a `${f.kind.spelled()}`, which has no byte form") }
 

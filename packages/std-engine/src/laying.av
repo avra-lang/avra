@@ -1,0 +1,160 @@
+//! A GRAPH LAID IN COLUMNS ANEW. Each column is written from the graph where it stands, one after another, and only what
+//! places are numbered by is held beside them: a build's largest moment is this one, where everything it knows still stands.
+use @std.engine.encoding.{EngineWriter, writer}
+use @std.engine.hash.{EngineHash}
+
+/// A graph laid anew, the octets of its `EngineColumns`, and the places suspect and gone in it.
+export type EngineFolded = { columns: Bytes, suspects: List<int>, gone: List<int> }
+
+impl EngineGraph {
+    /// The graph laid in columns anew, `kept` saying which answers may be kept: each place that holds one, and all it
+    /// rests on, numbered in DEMAND ORDER — the order each finished in when what nobody reads was asked — so a place stands
+    /// after all it read. What was suspect is suspect still, and one gone, where what rests on it is held, says what it
+    /// answered last and what it read: a move beneath it tells what rests on it. One in doubt that nothing kept rests on is let
+    /// go where nobody asked it from outside: a question no build comes to any more, its traces the store's to answer by. Where
+    /// the order decides, such a one is in doubt no longer than any other, and goes whether it stands or not.
+    fn folded(kept: fn(EngineHash, EngineHash) -> bool, revision: int = 0) -> EngineFolded {
+        let held = EnginePlaces {}
+        for place in self.held() { if kept(self.key_at(place), self.answered_at(place)!) { let _ = held.put(place) } }
+        let first = self.from_outside(held, revision)
+        let rooted = self.owed.decides.get() && !first.is_empty()
+        let asked = EnginePlaces {}
+        asked.put_all(first)
+        let come_to = EnginePlaces {}
+        for place in held.listed() { if asked.has(place) || !rooted && !self.suspects.has(place) { let _ = come_to.put(place) } }
+        let demand = self.demand_order(come_to, first)
+        let order = demand.order
+        EngineFolded {
+            columns: self.columns_written(demand),
+            suspects: [i for i, p in order if self.suspects.has(p)],
+            gone: [i for i, p in order if !held.has(p) && self.answered(p)],
+        }
+    }
+
+    /// The octets of the `EngineColumns` that lay the places of `demand` in its order, each column in the order declared.
+    fn columns_written(demand: EngineDemand) -> Bytes {
+        let order = demand.order
+        let at = zero_halves(self.count())
+        for i, place in order { at.set_at(place, i) }
+        let w = writer()
+        w.hashes(order, (p) -> self.key_at(p))
+        w.hashes(order, (p) -> self.answered_at(p))
+        w.column(
+            order,
+            (p) -> if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE },
+        )
+        w.starts(order, (p) -> self.read_count(p))
+        mut reads = 0
+        for p in order {
+            for i in 0..self.read_count(p) { w.int(at.at(self.read_at(p, i))) }
+            reads = reads + self.read_count(p)
+        }
+        w.packed(reads)
+        self.readers_written(w, order, at, reads)
+        w.halves(key_slots(order.length, (i) -> self.key_at(order[i]).low))
+        w.column(demand.askers, (a) -> if a < 0 { -1 } else { at.at(a) })
+        let unsure = [i for i, p in order if self.answered(p) && !self.sure_at(p)]
+        w.column(unsure, (i) -> i)
+        w.column(order, (p) -> self.changed_of(p))
+        w.column(order, (p) -> self.verified_of(p))
+        w.record(COLUMNS)
+        w.finished()
+    }
+
+    /// The `reads` reads of the places `order`, each numbered by `at`, turned round and written: where the readers of each place
+    /// begin, the last's end after them; then every reader, those of one place in order.
+    fn readers_written(w: EngineWriter, order: List<int>, at: EngineHalves, reads: int) {
+        let ends = zero_halves(order.length + 1)
+        for p in order {
+            for i in 0..self.read_count(p) {
+                let x = at.at(self.read_at(p, i))
+                ends.set_at(x, ends.at(x) + 1)
+            }
+        }
+        for x in 0..order.length { ends.set_at(x + 1, ends.at(x + 1) + ends.at(x)) }
+        let readers = zero_halves(reads)
+        for back in 1..order.length + 1 {
+            let run = order.length - back
+            for i in 0..self.read_count(order[run]) {
+                let x = at.at(self.read_at(order[run], i))
+                ends.set_at(x, ends.at(x) - 1)
+                readers.set_at(ends.at(x), run)
+            }
+        }
+        w.halves(ends)
+        w.halves(readers)
+    }
+
+    /// Each of `held` and all it rests on, in the order they finish when `first` is asked, then what no other of them read, in
+    /// place order, then whatever a cycle keeps from being met so.
+    fn demand_order(held: EnginePlaces, first: List<int>) -> EngineDemand {
+        let all = held.listed()
+        let read = EnginePlaces {}
+        for p in all { for r in self.reads_of(p) { if r != p { let _ = read.put(r) } } }
+        let met = EnginePlaces {}
+        mut order: List<int> = []
+        mut askers: List<int> = []
+        for start in first.concat([p for p in all if !read.has(p)]).concat(all) {
+            if !met.put(start) { continue }
+            mut asking = [start]
+            mut taken = [0]
+            while !asking.is_empty() {
+                let top = asking.length - 1
+                let i = taken[top]
+                if i == self.read_count(asking[top]) {
+                    order.push(asking.pop())
+                    let _ = taken.pop()
+                    askers.push(asking.last() ?? -1)
+                    continue
+                }
+                taken.set(top, i + 1)
+                let r = self.read_at(asking[top], i)
+                if !met.put(r) { continue }
+                asking.push(r)
+                taken.push(0)
+            }
+        }
+        EngineDemand { order: order, askers: askers }
+    }
+}
+
+/// Places in demand order, and beside each the place that asked it first; -1 where none did.
+type EngineDemand = { order: List<int>, askers: List<int> }
+
+/// How many columns there are.
+const COLUMNS: int = 12
+
+impl EngineWriter {
+    /// A packed list of what `says` of each of `xs`.
+    fn column(xs: List<int>, says: fn(int) -> int) {
+        for x in xs { self.int(says(x)) }
+        self.packed(xs.length)
+    }
+
+    /// A packed list of the two words of the hash `says` tells of each of `places`, zeros where it tells none.
+    fn hashes(places: List<int>, says: fn(int) -> EngineHash?) {
+        for p in places {
+            let h = says(p)
+            self.int(h?.high ?? 0)
+            self.int(h?.low ?? 0)
+        }
+        self.packed(places.length * 2)
+    }
+
+    /// A packed list of where the runs of `places` begin, laid end to end, each as long as `long` says, and where the last ends.
+    fn starts(places: List<int>, long: fn(int) -> int) {
+        mut start = 0
+        self.int(0)
+        for p in places {
+            start = start + long(p)
+            self.int(start)
+        }
+        self.packed(places.length + 1)
+    }
+
+    /// A packed list of `all`.
+    fn halves(all: EngineHalves) {
+        for i in 0..all.count.get() { self.int(all.at(i)) }
+        self.packed(all.count.get())
+    }
+}

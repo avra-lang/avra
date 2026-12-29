@@ -14,7 +14,7 @@ use @std.avra.features.annotations.generated.{
     AvraToolCall,
     AvraToolCode,
     TOOL_ASKS,
-    TOOL_CODES,
+    TOOL_ASKED,
     asks_text,
     asks_worded,
     call_shown,
@@ -30,7 +30,7 @@ use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.code_hash.{AvraWorldly}
 use @std.avra.features.annotations.tool_answer.{AvraToolAnswer, tool_answer}
 use @std.avra.features.annotations.tool_reach.{
-    AvraToolReached,
+    AvraToolTold,
     REACHED_FILE,
     reached_at,
     reached_cleared,
@@ -45,6 +45,7 @@ use @std.io.{
     AppendFile,
     cleared,
     env,
+    identity,
     make_dirs,
     opened_for_append,
     read_bytes,
@@ -203,6 +204,8 @@ type ToolMaker = {
     begun: Cell<List<ToolBegun>> = Cell.new([]),
     /// Each image built that is not kept yet: what keeps it is known once the answers it made are.
     images: Cell<List<ToolImaged>> = Cell.new([]),
+    /// The program each tool built in this run stands as, by what it is built as: none is built twice.
+    stood: Cell<Map<string, string>> = Cell.new({}),
 }
 
 impl ToolMaker {
@@ -285,7 +288,7 @@ impl ToolMaker {
         )
         let plans = [match tool {
             .Ok(o) -> match turns[dirs.index_of(o.dir)] {
-                .Ok(_) -> match self.standing(o) {
+                .Ok(_) -> match self.stood_here(o) ?? self.standing(o) {
                     v? -> ToolPlan.Ended(ToolBuild.Standing(v)),
                     null -> self.written(o),
                 },
@@ -294,7 +297,7 @@ impl ToolMaker {
             .Err(build) -> ToolPlan.Ended(build),
         } for tool in tools]
         let builds = self.built_as(plans)
-        for i, build in builds { if plans[i].command() != null { self.built(tools[i], build) } }
+        for i, build in builds { self.built(tools[i], build, plans[i].command() != null) }
         let answer = run(builds)
         for turn in turns {
             match turn { .Ok(t) -> t.ended(), .Err(_) -> {} }
@@ -336,12 +339,21 @@ impl ToolMaker {
         for b in built { tool_built(b) }
     }
 
-    /// The build of `tool` ended as `build`: the image it left is told as it stands in its turn, to be kept.
-    fn built(tool: Result<ToolOwed, ToolBuild>, build: ToolBuild) {
+    /// The program `tool` was built as in this run, where it lies there still.
+    fn stood_here(tool: ToolOwed) -> string? {
+        let binary = self.stood.get().get(tool.stands_as())?
+        if identity(binary) == null { null } else { binary }
+    }
+
+    /// The build of `tool` ended as `build`, `now` where it was only now built: what this run built stands for whoever asks
+    /// it next, and the image it left is told as it stands in its turn, to be kept.
+    fn built(tool: Result<ToolOwed, ToolBuild>, build: ToolBuild, now: bool) {
         let o? = owed(tool).first() else { return }
-        let kept? = self.kept_as(o) else { return }
         match build {
             .Standing(binary) -> {
+                if now { self.stood.put(o.stands_as(), binary) }
+                if self.stood_here(o) == null { return }
+                let kept? = self.kept_as(o) else { return }
                 let imaged? = kept.imaged(binary, o.shared) else { return }
                 self.images.push(imaged)
             },
@@ -420,8 +432,8 @@ impl ToolMaker {
         )
     }
 
-    /// The code each of `calls` reaches, in order, each package's calls said by a tool of their own: none where that tool
-    /// does not stand.
+    /// The code each of `calls` reaches, in order, each package's calls held by a tool of their own, whose build told them:
+    /// none where that tool does not stand.
     fn codes(calls: List<AvraToolCall>) -> List<AvraToolCode?> {
         let package = (c: AvraToolCall) -> c.generator.module.package
         let packages = calls.map(package).distinct()
@@ -434,35 +446,21 @@ impl ToolMaker {
         ) for i, own in held]
         let said = self.in_turn(
             tools.map((t) -> .Ok(t)),
-            (builds) -> [ToolSaid { codes: self.codes_said(build), reached: tools[i].reached() } for i, build in builds],
+            (builds) -> [if build is .Standing { tools[i].told() } else { null } for i, build in builds],
         )
         calls.map(
             (c) -> {
                 let at = packages.index_of(package(c))
-                let code? = said[at].codes.get(held[at].index_of(c)) else { return null }
-                if code.is_empty() { return null }
+                let told? = said[at] else { return null }
+                let code? = told.codes.get(c.local()) else { return null }
+                let way? = told.codes.get(TOOL_ASKED) else { return null }
                 AvraToolCode {
-                    code: code,
-                    reached: said[at].reached,
+                    code: "${code} ${way}",
+                    reached: told.reached,
                     calling: held[at].flat_map(it.modules()).distinct_by(it.shown()),
                 }
             },
         )
-    }
-
-    /// The code each call of the tool `build` made reaches, as it says them: none where it does not stand or says none.
-    fn codes_said(build: ToolBuild) -> List<string> {
-        let binary = match build {
-            .Standing(binary) -> binary,
-            .Refused(_) or .Stopped(_) -> { return [] },
-        }
-        let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
-        let _ = make_dirs(dir) catch { return [] }
-        let at = "${dir}/codes"
-        let ran = tool_run(binary, TOOL_CODES, at)
-        let said = if waited_aloud(EngineWaited.Tools, "a generator's tool", () -> ran.run()) is .Ok { read_text(at) catch "" } else { "" }
-        cleared(dir)
-        said.split("\n")
     }
 
     /// What the tool `binary` makes of each ask of `g`, in order: its asks and its answers in a directory of this process's
@@ -557,21 +555,21 @@ type ToolOwed = {
 }
 
 impl ToolOwed {
+    /// What its build is of: where it stands, what it is made of, and whether that build runs generators.
+    fn stands_as() -> string { "${self.dir} ${hash("${self.manifest}\n${self.program}".bytes()).spelled()} ${self.generated}" }
+
     /// Whether its program lies where it stands, as it would be written.
     fn lies() -> bool {
         (read_text("${self.dir}/src/main.av") catch "") == self.program &&
             (read_text("${self.dir}/avra.toml") catch "") == self.manifest
     }
 
-    /// What its program reached, where its build said it.
-    fn reached() -> AvraToolReached? { AvraToolReached.from_saved(read_bytes(reached_at(self.dir)) catch { return null }) }
+    /// What its build told of its program, where it told it.
+    fn told() -> AvraToolTold? { AvraToolTold.from_saved(read_bytes(reached_at(self.dir)) catch { return null }) }
 }
 
 /// The tool `t` is, where it is one.
 fn owed(t: Result<ToolOwed, ToolBuild>) -> List<ToolOwed> { match t { .Ok(o) -> [o], .Err(_) -> [] } }
-
-/// What a tool said of its calls: the code each reaches, and what its program did.
-type ToolSaid = { codes: List<string>, reached: AvraToolReached? }
 
 /// A tool's build, before it runs: the command, the file it tells a refusal to and what it is named by; or how it ended.
 enum ToolPlan {
@@ -724,7 +722,7 @@ fn tool_run(binary: string, named: string, path: string) -> Command { run_alone(
 export fn run_alone(binary: string) -> Command { cmd(tool_at("tool", binary), []) with { env: alone(), own_group: false, timeout: secs(WAIT_SECS) } }
 
 /// Each call of the tool `owed` that comes to the world, as its build said.
-fn worldly_of(owed: Result<ToolOwed, ToolBuild>) -> List<AvraWorldly> { match owed { .Ok(o) -> o.reached()?.worldly ?? [], .Err(_) -> [] } }
+fn worldly_of(owed: Result<ToolOwed, ToolBuild>) -> List<AvraWorldly> { match owed { .Ok(o) -> o.told()?.reached?.worldly ?? [], .Err(_) -> [] } }
 
 /// The environment a tool is run in: its memory's ceiling and nothing else of its maker's — an answer is kept, and no
 /// variable is among what it rests on.

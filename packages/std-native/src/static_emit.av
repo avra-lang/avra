@@ -21,11 +21,25 @@ fn emit_static(lc: ptr, m: ptr, st: Static, shared: bool) {
     if shared { avra_llvm_static_shared(m, mangled(st.name)) }
 }
 
+/// The name the box `j` of `st` is laid under: the static's own where it is the root, and one for all of the module where it
+/// holds nothing, which a write to a holder of it opens as it does any.
 fn box_name(st: Static, j: int) -> string {
-    if j == st.boxes.length - 1 { mangled(st.name) } else { "${mangled(st.name)}\$${j}" }
+    if j == st.boxes.length - 1 { return mangled(st.name) }
+    let empty = nothing_held(st.boxes[j])
+    if empty == null { "${mangled(st.name)}\$${j}" } else { "avra_nothing_held_${empty!}" }
+}
+
+/// Which box of nothing `b` is: a list's, or a map's by the class of its keys; none for one that holds anything.
+fn nothing_held(b: StaticBox) -> string? {
+    match b {
+        .Slots(cells) -> if cells.is_empty() { "list" } else { null },
+        .Table(by, keys, _) -> if keys.is_empty() { "map_${by.static_class()!}" } else { null },
+        .Cells(_) or .Octets(_) -> null,
+    }
 }
 
 fn emit_box(lc: ptr, m: ptr, name: string, st: Static, b: StaticBox) {
+    if nothing_held(b) != null && LLVMGetNamedGlobal(m, name) != null { return }
     match b {
         .Slots(cells) -> { let _ = static_array(lc, m, name, st, cells) },
         .Cells(cells) -> { let _ = static_array(lc, m, name, st, cells, true) },

@@ -1,0 +1,121 @@
+// A program as it is built and run writes a trace `avra3 trace` reads: who waits for whom, and what wakes each. A program that
+// runs lists its tasks when asked.
+use tested.{TestStand, standing}
+use traced.live.{listing_of}
+use traced.read.{read_trace}
+use traced.told.{shape}
+use @std.io.{read_text}
+use @std.process.{Command, cmd, inherited, tool_at}
+use @std.test.{case_dir, same, write_file}
+use @std.time.{secs}
+use std_root.{STD_ROOT}
+
+/// A generic fn that spawns, in a file that is not the program's own.
+const HELPERS: string = "/// Two of `x`, made by a task.\nexport fn twice<T>(x: T) -> List<T> {\n    let t = spawn [x, x]\n    t.await\n}\n"
+
+/// A program that joins a task that joins another, one the timer answers and one a task answers, tasks a generic fn spawns, and
+/// that waits on its input while a task sleeps: a task says so, which runs no sooner than it waits.
+const PROGRAM: string = "use helpers.{twice}\nuse @std.time.{ms, now_ns, sleep}\n\nextern fn avra_wait_fd(fd: int, writable: int, arm: int, member: int)\nextern fn avra_wait_park() -> int\nextern fn avra_task_at(at_ns: int) -> ptr\nextern fn avra_task_pending() -> ptr\nextern fn avra_task_answer(t: ptr, v: List<int>)\nextern fn avra_task_join(t: ptr) -> ptr\nextern fn avra_array_sized(n: int) -> List<int>\n\nfn slept(wait: int) -> int {\n    sleep(ms(wait))\n    wait\n}\n\nlet a = spawn slept(3)\nlet b = spawn { a.await + 1 }\nlet joined = b.await\nlet _ = avra_task_join(avra_task_at(now_ns() + 3000000))\nlet pending = avra_task_pending()\nlet answerer = spawn {\n    avra_task_answer(pending, avra_array_sized(1))\n    7\n}\nlet _ = avra_task_join(pending)\nlet pair = twice(3)\nlet words = twice(\"a\")\nlet last = spawn slept(500)\nlet _ = spawn println(\"waits\")\navra_wait_fd(0, 0, 1, 2)\nlet _ = avra_wait_park()\nprintln(\"\${joined} \${answerer.await} \${pair.length} \${words.join(\"\")} \${last.await}\")\n"
+
+/// What the trace of it says.
+fn traced() -> string {
+    [
+        "the program's own run",
+        "  joins task 2",
+        "  woken by task 2 on 0:0",
+        "  joins a task nothing runs",
+        "  woken by the timer on 0:0",
+        "  joins a task nothing runs",
+        "  woken by task 3 on 0:0",
+        "  joins task 4",
+        "  woken by task 4 on 0:0",
+        "  joins task 5",
+        "  woken by task 5 on 0:0",
+        "  waits on fd:r as 1:2",
+        "  woken by the poller on 1:2",
+        "  joins task 6",
+        "  woken by task 6 on 0:0",
+        "task 1",
+        "  spawned",
+        "  waits on at as 0:0",
+        "  woken by the timer on 0:0",
+        "  ends",
+        "task 2",
+        "  spawned",
+        "  joins task 1",
+        "  woken by task 1 on 0:0",
+        "  ends",
+        "task 3",
+        "  spawned",
+        "  ends",
+        "task 4",
+        "  spawned",
+        "  ends",
+        "task 5",
+        "  spawned",
+        "  ends",
+        "task 6",
+        "  spawned",
+        "  waits on at as 0:0",
+        "  woken by the timer on 0:0",
+        "  ends",
+        "task 7",
+        "  spawned",
+        "  ends",
+    ].join("\n")
+}
+
+/// The program's directory, and what builds it.
+type Tracing = { dir: string, at: TestStand }
+
+impl Tracing {
+    static fn laid() -> Tracing {
+        let t = Tracing { dir: case_dir(), at: standing() }
+        write_file("${t.dir}/avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
+        write_file("${t.dir}/src/helpers.av", HELPERS)
+        t
+    }
+
+    /// The image of the program whose own file is `main`, or why there is none.
+    fn built(main: string) -> Result<string, string> {
+        write_file("${self.dir}/src/main.av", main)
+        let build = cmd(tool_at("avra3", self.at.compiler), ["build", self.dir]) with { env: inherited().with_var(STD_ROOT, self.at.std) }
+        let o = build.outcome() catch { fail "no build ran" }
+        if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err("not built: ${o.out.stderr}") }
+    }
+
+    /// That image's run, its trace written.
+    fn running(image: string) -> Command { cmd(tool_at("p", image), []) with { env: inherited().with_var("AVRA_FLOW_TRACE", self.trace()) } }
+
+    fn trace() -> string { "${self.dir}/run.trace" }
+
+    /// The shape of the trace a run of the program writes, each line that is no event after it; why there is none.
+    fn shaped(main: string) -> string {
+        let image = self.built(main) catch why -> { return why }
+        let _ = (self.running(image) with { stdin: .Text("x\n") }).run() catch e -> { return "did not run: ${e.describe().message}" }
+        let r = read_trace(read_text(self.trace()) catch "")
+        [shape(r.events).trim(), ..r.strays].join("\n")
+    }
+
+    /// What the program says of its tasks while it waits on its input.
+    fn listed() -> string {
+        let image = self.built(PROGRAM) catch why -> { return why }
+        mut child = (self.running(image) with { stdin: .Open }).start(.Line("waits"), secs(20)) catch e -> { return "did not start: ${e.describe().message}" }
+        let said = listing_of(child.pid()) catch why -> why
+        let _ = child.stop()
+        said
+    }
+}
+
+spec "a program's own trace" {
+    then "it says who waited for whom, and what woke each" { same(Tracing.laid().shaped(PROGRAM), traced()) }
+    then "a program that waits on its input lists that wait, and draws it" {
+        let said = Tracing.laid().listed()
+        let missed = [
+            "the program's own run: listed by process ",
+            "waits on fd:r:0 as 1:2",
+            "the program's own run -> descriptor 0 (readable)",
+        ].filter((w) -> !said.contains(w))
+        same(if missed.is_empty() { "" } else { said }, "")
+    }
+}

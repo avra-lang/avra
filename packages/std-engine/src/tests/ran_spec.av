@@ -20,6 +20,7 @@ use ran.{
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
 use @std.engine.hash.{EngineHash}
+use @std.engine.moved.{CODE_MOVED, LET_GO, RAN_LOST, READ_AGAIN, READ_LOST}
 use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.engine.unit_list.{EngineUnits}
 use @std.test.{same}
@@ -28,8 +29,17 @@ use @std.test.{same}
 type Word = { word: string }
 
 /// A compiler: the print of the units `mid`, `side` and `rare` and of the engine's own that open and close a question, how many units
-/// its table tells ahead of them, and what `mid` puts after what it read.
-type Compiler = { mid: int = 1, side: int = 1, rare: int = 1, engine: int = 1, ahead: int = 0, suffix: string = "" }
+/// its table tells ahead of them, and what `mid` puts after what it read; what `leaf` is stamped by, and whether `top` reads `mid`.
+type Compiler = {
+    mid: int = 1,
+    side: int = 1,
+    rare: int = 1,
+    engine: int = 1,
+    ahead: int = 0,
+    suffix: string = "",
+    stamp: int = 1,
+    reads_mid: bool = true,
+}
 
 fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
 
@@ -40,7 +50,7 @@ fn definitions(c: Compiler) -> List<EngineDefinition> {
             body_print: code_print("1"),
             input: true,
             run: (_e, _a) -> Word { word: "leaf" }.saved(),
-            stamp: (_e, _a) -> 1,
+            stamp: (_e, _a) -> c.stamp,
         },
         EngineDefinition {
             query: "mid",
@@ -57,7 +67,9 @@ fn definitions(c: Compiler) -> List<EngineDefinition> {
             query: "top",
             body_print: code_print("1"),
             input: false,
-            run: (_e, _a) -> Word { word: "top ${Word.from_saved(asked(plain("mid")))!.word}" }.saved(),
+            run: (_e, _a) -> Word {
+                word: if c.reads_mid { "top ${Word.from_saved(asked(plain("mid")))!.word}" } else { "top" },
+            }.saved(),
         },
         EngineDefinition {
             query: "side",
@@ -106,6 +118,25 @@ fn ran_by(store: EngineMemoryStore, c: Compiler, by: EngineImage, resume: bool) 
 }
 
 const A: Compiler = Compiler {}
+
+/// Why each question `c` worked out again was, after `A` answered them all and `lost` let go of what it does in the store.
+fn whys_of(c: Compiler, lost: fn(EngineMemoryStore, Engine) -> void = (_s, _e) -> {}) -> string {
+    let store = memory_store()
+    {
+        ctx engine = Engine.opened(store, definitions(A))
+        ctx.engine.image_played(image(A))
+        for q in ["top", "side"] { let _ = asked(plain(q)) }
+        lost(store, ctx.engine)
+    }
+    ctx engine = Engine.opened(store, definitions(c))
+    ctx.engine.image_played(image(c))
+    ctx.engine.timed_by_cpu()
+    for q in ["top", "side"] { let _ = asked(plain(q)) }
+    let rows = ctx.engine.work_here(0).moved
+    ["${r.of} <- ${r.by}" for q in ["leaf", "mid", "side", "top"] for r in rows if r.of == q].join(
+        "; ",
+    )
+}
 
 /// Whether `places`, told and read back, stand where just those are held, and fail with any one of them not, and in a list that
 /// ends before the last.
@@ -350,6 +381,34 @@ fn turned_ran(store: EngineMemoryStore, turned: bool, query: string) -> string {
     )
     let said = Word.from_saved(asked(plain(query)))!.word
     "${said} | ${ctx.engine.worked().filter(it != "leaf" && !it.starts_with("@std")).join(" ")}"
+}
+
+spec "why a question was worked out again where no read of it moved" {
+    then "nothing is told where all stands" { same(whys_of(A), "") }
+    then "its code moved, and that alone is said" {
+        same(whys_of(Compiler { mid: 2 }), "mid <- ${CODE_MOVED}")
+    }
+    then "one of the world is read again, and is no code and no answer let go" {
+        same(whys_of(Compiler { stamp: 2 }), "leaf <- ${READ_AGAIN}")
+    }
+    then "its answer was let go of" {
+        same(whys_of(A, (s, e) -> s.let_go(e.asked_hash(plain("side")))), "side <- ${LET_GO}")
+    }
+    then "what it ran was let go of" {
+        let said = whys_of(
+            A,
+            (s, _e) -> s.blobs.set(
+                s.blobs.get().filter((b) -> EngineQuestion.from_saved(b.value)?.query != RAN),
+            ),
+        )
+        same(said, ["leaf", "mid", "side", "top"].map("${it} <- ${RAN_LOST}").join("; "))
+    }
+    then "it read one that is known no more" {
+        same(
+            whys_of(Compiler { reads_mid: false }, (s, _e) -> s.let_go(plain("mid").key)),
+            "top <- ${READ_LOST}",
+        )
+    }
 }
 
 spec "what a question ran — its code before what it read" {

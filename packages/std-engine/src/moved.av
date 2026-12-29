@@ -28,12 +28,33 @@ export type EngineMoved = {
 /// What sets a row apart.
 type EngineMovedAt = { of: string, by: string }
 
+/// What a question had before it is worked out again: its newest trace, none where it was never answered, and what the store let go
+/// of that it rests on.
+type EngineWas = { trace: EngineTrace?, lost: string? }
+
 /// A question worked out for the first time: nothing it read moved, for it had read nothing.
 export const FIRST_WORKED: string = "worked for the first time"
 
-/// A question no read of whose newest trace is known to answer otherwise: the code it ran moved, or the store let go of what
-/// it answered.
-export const CODE_MOVED: string = "its code, or an answer let go"
+/// A question no read of which is known to answer otherwise, and what it ran is not all of this image.
+export const CODE_MOVED: string = "its code"
+
+/// A question of which the store let go what it ran, so nobody can say that this image is all of it.
+export const RAN_LOST: string = "what it ran, let go of"
+
+/// A question of the world that is read again: whether what lies there moved is told by its answer alone.
+export const READ_AGAIN: string = "read again where it lies"
+
+/// A question whose answer the store let go of.
+export const LET_GO: string = "its answer, let go of"
+
+/// A question that read one nobody can say the answer of now.
+export const READ_LOST: string = "a read that is known no more"
+
+/// A question that read the rows at a place, and others stand there.
+export const ROWS_MOVED: string = "the rows at a place"
+
+/// A question whose code, reads and answer all stand as it left them: its trace was not found, or could not be followed when it was asked.
+export const NOTHING_MOVED: string = "nothing that moved"
 
 /// What came of the questions worked out: how many were for the first time, whatever another process keeps of them; and of the
 /// rest, how many answered as they had and how many did not. The three add up to every one.
@@ -104,24 +125,60 @@ impl Engine {
         self.asked_through(moved)
     }
 
-    /// A working of the question known as `key`, of the query `of`, counted: `before` is its newest trace, none where it was
-    /// never answered, `reads` what it read now, `same` whether it answered as it had, `micros` its own time. What a question
-    /// ran is the engine's own reading, and under none.
+    /// What the question known as `key` had, asked before it is worked out.
+    fn was_of(key: EngineHash) -> EngineWas {
+        let trace? = self.trace_last(key) else { return EngineWas { trace: null, lost: null } }
+        EngineWas { trace: trace, lost: self.lost_of(trace) }
+    }
+
+    /// What the store let go of that the question of `before`, its newest trace, rests on: asked before it is worked out, which keeps both
+    /// again.
+    fn lost_of(before: EngineTrace) -> string? {
+        let ran? = before.reads().last() else { return if self.store.contains(before.answer) { null } else { LET_GO } }
+        if ran.saw.of_ran() && !self.store.contains(ran.question) { return RAN_LOST }
+        if self.store.contains(before.answer) { null } else { LET_GO }
+    }
+
+    /// Why the question of `before`, its newest trace, was worked out where none of the reads it made then is known to answer
+    /// otherwise, having read `reads` now: `input` says that it is of the world, `lost` what the store had let go of.
+    fn why_unmoved(before: EngineTrace, reads: List<EngineRead>, input: bool, lost: string?) -> string {
+        let was = before.reads()
+        if lost == RAN_LOST { return RAN_LOST }
+        let ran = was.find((r) -> r.saw.of_ran() && !self.set_stands(r.question))
+        if ran != null {
+            let list = self.set_told(ran!.question)?.list
+            return if list != null && !self.store.contains(list!) { RAN_LOST } else { CODE_MOVED }
+        }
+        if input { return READ_AGAIN }
+        if lost != null { return lost! }
+        mut now: Map<EngineHash, bool> = {}
+        for r in reads { now.set(r.question, true) }
+        if was.any(
+            (r) -> !r.saw.of_ran() && !now.has(r.question) && self.held_answer(r.question) == null,
+        ) { return READ_LOST }
+        NOTHING_MOVED
+    }
+
+    /// A working of the question known as `key`, which `by` answers, counted: `was` is what it had, none where nobody asked, `reads`
+    /// what it read now, `same` whether it answered as it had, `micros` its own time. What a question ran is the engine's own
+    /// reading, and under none.
     fn moved_counted(
         key: EngineHash,
-        of: string,
-        before: EngineTrace?,
+        by: EngineDefinition,
+        was: EngineWas?,
         reads: List<EngineRead>,
         same: bool,
         micros: EngineCpuMicros,
     ) {
+        let of = by.query
         if of == RAN { return }
+        let before = was?.trace
         let read = self.why_worked(before, reads)
-        let by = if before == null { FIRST_WORKED } else if read == null { CODE_MOVED } else { self.question_known(read!)?.question?.query ?? CODE_MOVED }
+        let why = if before == null { FIRST_WORKED } else if read == null { self.why_unmoved(before!, reads, by.input, was?.lost) } else if is_place_key(read!) { ROWS_MOVED } else { self.question_known(read!)?.question?.query ?? READ_LOST }
         self.moved_joined(
             EngineMoved {
                 of: of,
-                by: by,
+                by: why,
                 worked: 1,
                 same: if same { 1 } else { 0 },
                 micros: micros,

@@ -1,0 +1,123 @@
+// A table whose rows call a fn that only wraps what it is handed, or leave fields to their defaults, is the binary's own data.
+use @std.test.{same}
+use tests.unwind_spec.{unit_tested}
+
+/// Whether the const `ROWS`, written `rows` of the type `row`, is `data` to a fn that reads it, or `made` as the program runs;
+/// `declared` stands beside it.
+fn reads(row: string, rows: string, declared: string) -> string {
+    let called = unit_tested(
+        "${declared}\nconst ROWS: List<${row}> = [${rows}]\nfn f() -> int { ROWS.length }\nlet _ = f()\n",
+        "f",
+    )
+    if called == "avra_array_len" { "data" } else if called.contains("avra_once_get") { "made" } else { called }
+}
+
+const NAMED: string = "type Kind = { word: string }\nfn kind(word: string) -> Kind { Kind { word: word } }\ntype Row = { kind: Kind, n: int }"
+
+spec "consts — a row whose field calls a fn" {
+    then "that only wraps a literal is data" {
+        same(
+            reads("Row", "Row { kind: kind(\"a\"), n: 1 }, Row { n: 2, kind: kind(\"b\") }", NAMED),
+            "data",
+        )
+    }
+    then "that puts literals of its own beside its seats, or a wrapped value inside another, is data" {
+        let declared = "type Kind = { word: string, at: List<int> }\ntype Row = { kind: Kind, n: int }\nfn row(word: string, n: int) -> Row { Row { kind: Kind { word: word, at: [1, 2] }, n: n } }"
+        same(reads("Row", "row(\"a\", 1), row(\"b\", 2)", declared), "data")
+    }
+    then "that works anything out, or calls another, is made as the program runs" {
+        let worked = "type Row = { word: string }\nfn row(word: string) -> Row { Row { word: word + \"!\" } }"
+        let calling = "${NAMED}\nfn row(word: string) -> Row { Row { kind: kind(word), n: 1 } }"
+        same(
+            [reads("Row", "row(\"a\")", worked), reads("Row", "row(\"a\")", calling)].join(" "),
+            "made made",
+        )
+    }
+    then "that makes a cell is called at each row, since its holders share that one" {
+        let declared = "type Row = { held: Cell<int> }\nfn row(n: int) -> Row { Row { held: Cell.new(n) } }"
+        same(reads("Row", "row(1), row(1)", declared), "made")
+    }
+    then "that takes the rest of what it is handed as a list is called" {
+        let declared = "type Row = { all: List<int> }\nfn row(..all: List<int>) -> Row { Row { all: all } }"
+        same(
+            [reads("Row", "row(1)", declared), reads("Row", "row(..[1, 2])", declared)].join(" "),
+            "made made",
+        )
+    }
+    then "whose argument is worked out is made as the program runs" {
+        same(reads("Row", "Row { kind: kind(\"a\" + \"b\"), n: 1 }", NAMED), "made")
+    }
+}
+
+/// `Row` with a field of each default a literal is, beside the one its rows write.
+const LEFT: string = "enum Mark {\n    One\n    Two\n}\ntype Row = { n: int, word: string = \"p\", mark: Mark? = null, at: int? = null, name: string? = null, by: Map<string, string> = {}, all: List<string> = [], on: bool = true }"
+
+spec "consts — a row that leaves a field to its default" {
+    then "is data where the default is a literal, an absence or nothing held" {
+        same(reads("Row", "Row { n: 1 }, Row { n: 2, word: \"q\" }", LEFT), "data")
+    }
+    then "is data where it writes the empty list or map itself" {
+        same(reads("Row", "Row { n: 1, by: {}, all: [] }", LEFT), "data")
+    }
+    then "is made as the program runs where the default calls, or reads the row" {
+        let calls = "fn one() -> int { 1 }\ntype Row = { n: int, at: int = one() }"
+        let itself = "type Row = { n: int, word: string, at: int = self.n }"
+        same(
+            [reads("Row", "Row { n: 1 }", calls), reads("Row", "Row { n: 1, word: \"\" }", itself)]
+                .join(" "),
+            "made made",
+        )
+    }
+    then "whose default makes a record that leaves off another is answered, and is no circle" {
+        let declared = "type In = { a: int = 1, s: string = \"\" }\ntype Row = { n: int, held: In = In {} }"
+        same(reads("Row", "Row { n: 1 }", declared), "made")
+    }
+}
+
+/// Whether what `called` answers, `declared` beside it, is `data` to a fn that reads it, or `made` as the program runs.
+fn answers(declared: string, called: string) -> string {
+    let said = unit_tested(declared, called)
+    if said == "" { "data" } else { "made by ${said}" }
+}
+
+const CARRYING: string = "enum Takes {\n    Never\n    Always(seat: int)\n    Named(seat: int, by: string)\n}\nenum Within {\n    Nowhere\n    At(by: string)\n    Past(n: int)\n}\ntype Row = { name: string, takes: Takes = Takes.Never, within: Within = Within.Nowhere, maybe: Within? = null, far: int? = null, counts: List<int> = [], words: List<string> = [] }"
+
+spec "consts — a body of no seats that only lays a value out" {
+    then "is data where its rows hold enums that carry values" {
+        same(
+            reads(
+                "Row",
+                "Row { name: \"a\", takes: Takes.Always(2), within: Within.At(\"b\") }, Row { name: \"c\", takes: Takes.Named(1, \"d\"), maybe: Within.Past(3), far: 4 }",
+                CARRYING,
+            ),
+            "data",
+        )
+    }
+    then "is data where it is a fn" {
+        let body = "fn rows() -> List<Row> {\n    let all: List<Row> = [Row { name: \"a\", takes: Takes.Always(2) }]\n    all\n}\nlet _ = rows().length\n"
+        same(answers("${CARRYING}\n${body}", "rows"), "data")
+    }
+    then "is data where a component's instance is, its fields left off among them" {
+        let text = "enum Shape {\n    Word(text: string)\n    Both(a: Shape, b: Shape)\n}\nfn word(text: string) -> Shape { Shape.Word(text) }\ncomponent rule {\n    name: string\n    shape: Shape\n    params: List<string> = []\n    short: string? = null\n    held: bool = false\n}\nrule one { name: \"a\", shape: Shape.Both(word(\"b\"), word(\"c\")) }\nfn f() -> string { one.name }\nlet _ = f()\n"
+        same(answers(text, "one"), "data")
+    }
+    then "is data where its rows hold fns" {
+        let declared = "type Rule = { name: string, run: fn(int) -> int }\nfn twice(n: int) -> int { n + n }"
+        same(reads("Rule", "Rule { name: \"a\", run: twice }", declared), "data")
+    }
+    then "is made as the program runs where it holds a cell, or works anything out, or tells anything" {
+        let cell = "type Held = { at: Cell<int>, name: string }\nfn held() -> Held { Held { at: Cell.new(1), name: \"a\" } }\nlet _ = held().name\n"
+        let joined = "fn rows() -> List<string> { [\"a\" + \"b\"] }\nlet _ = rows().length\n"
+        let told = "fn rows() -> List<string> {\n    println(\"a\")\n    [\"a\"]\n}\nlet _ = rows().length\n"
+        same(
+            [
+                answers(cell, "held") != "data",
+                answers(joined, "rows") != "data",
+                answers(told, "rows") != "data",
+            ]
+                .map("${it}")
+                .join(" "),
+            "true true true",
+        )
+    }
+}

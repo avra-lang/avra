@@ -100,6 +100,8 @@ use tasks_held.{AvraJoined, AvraLaying as TasksLaying, task_unheld}
 use unsaid.{AvraLowering as UnsaidLowering}
 use fitted.mod.{AvraArgs, AvraLowering as FittedLowering, AvraValue, made_args, own_values}
 use joined.{AvraSearchJoined}
+use ridden.{AvraLowering as RiddenLowering, AvraRiddenAt, AvraRides}
+use crossed.{crossing_kind, host_row_of}
 use filling.{AvraListing, AvraLowering as FillingLowering, AvraMapping}
 use placed.mod.{AvraLowering as PlacedLowering, AvraPlace}
 use placing.{AvraLowering as PlacingLowering, AvraReceived}
@@ -140,7 +142,6 @@ use layouts.{
     AvraWalk,
     DYN_HEAD,
     LIST,
-    WIDTHS,
     LANGUAGE_TYPES,
     avra_element,
     avra_field_layout,
@@ -154,7 +155,6 @@ use layouts.{
     avra_defaulted,
     avra_valued,
     avra_seat_writes,
-    avra_seat_writes_through,
     avra_seat_states,
     avra_unmarked,
     avra_seats,
@@ -283,6 +283,8 @@ export type AvraLowering = {
     /// Whether the fn a symbol names may keep the fn value its argument at a place holds past the call — `received`
     /// where the call hands the receiver first.
     seat_escapes: fn(AvraSymbol, int, bool, bool) -> bool = (_s, _at, _received, _on) -> true,
+    /// What this body asks of the fns lowered where they are called (ridden.av).
+    rides_by: AvraRides = AvraRides {},
     /// The seats the fn a symbol names is read over any type of their trait at; none where none is.
     read_over: fn(AvraSymbol) -> AvraReadOver? = (_s) -> null,
     /// The text of the file an `embed` literal names beside the definition's file, or why none can be read.
@@ -415,6 +417,8 @@ export type AvraLowering = {
     mapping: AvraMapping? = null,
     /// The lists the loops around this node search that a set answers for.
     joined: List<AvraSearchJoined> = [],
+    /// Where this body is a fn's lowered in its caller's: its call, and the lambda it was handed.
+    ridden_at: AvraRiddenAt? = null,
     /// Inside a list comprehension, its parts still to lower and its element.
     comprehending: AvraComprehending? = null,
     /// Inside a walk's head that ends in a call saying how to walk, that call.
@@ -517,7 +521,7 @@ export fn avra_lowered(
 }
 
 /// A file made ready to lower, or what refuses it first.
-type AvraStarted = { cx: AvraLowering?, refused: List<AvraSaid> = [] }
+export type AvraStarted = { cx: AvraLowering?, refused: List<AvraSaid> = [] }
 
 /// One definition lowered, its tree and types `typed`, under what it sees `seen`:
 /// `instance` a generic member of it lowered over its filling, none for the definition itself. Its units, and each
@@ -616,6 +620,8 @@ export type AvraPieceSeen = {
     /// Whether the fn a symbol names may keep the fn value its argument at a place holds past the call — `received`
     /// where the call hands the receiver first.
     seat_escapes: fn(AvraSymbol, int, bool, bool) -> bool = (_s, _at, _received, _on) -> true,
+    /// What this body asks of the fns lowered where they are called (ridden.av).
+    rides_by: AvraRides = AvraRides {},
     /// The seats the fn a symbol names is read over any type of their trait at; none where none is.
     read_over: fn(AvraSymbol) -> AvraReadOver? = (_s) -> null,
     /// The text of the file an `embed` literal names beside the definition's file, or why none can be read.
@@ -652,7 +658,7 @@ fn lowered_none(refused: List<AvraSaid>) -> AvraLowered { AvraLowered { ins: [],
 /// The file typed as `typed` made ready to lower into the registry `wanted`: refused where it does not read, names
 /// what `known` does not, or does not type — save a file of verbs, `owner` the type its fns belong to, whose bodiless
 /// fns the compiler answers. `said` is what the gate said of it, where it was asked already.
-fn started_typed(
+export fn started_typed(
     typed: AvraTypedRead,
     seen: AvraPieceSeen,
     wanted: AvraOnCall,
@@ -713,6 +719,7 @@ fn started_typed(
             package_fns: seen.package_fns,
             linked_fns: seen.linked_fns,
             seat_escapes: seen.seat_escapes,
+            rides_by: seen.rides_by,
             read_over: seen.read_over,
             embed: seen.embed,
             plans: seen.plans,
@@ -2461,9 +2468,8 @@ impl AvraLowering {
     }
 }
 
-// THE BINARY'S OWN DATA: a value written out whole — literals, and lists of them — is laid down once as an immortal
-// static, and every evaluation reads its address. A write opens it first (the runtime clones an immortal box), so the
-// data is never written.
+// THE BINARY'S OWN DATA: a value written out whole is laid down once as an immortal static, and every evaluation reads its
+// address. A write opens it first (the runtime clones an immortal box), so the data is never written.
 
 /// What lays the value under a node its lowering names down as data: its mark, and its fn — the slot the value takes
 /// under the type wanted, each box it needs laid first; none where the value is not written out whole.
@@ -2489,8 +2495,9 @@ impl AvraLowering {
         }
         let seat = self.file.types.seats[e]
         if seat != null && !self.typed_as(e, self.instance_type(seat!)) { return null }
-        let s? = settlers.find(it.mark.args == [call.verb]) else { return null }
-        (s.run)(self, e, call.args, want, boxes)
+        settlers
+            .filter(it.mark.args == [call.verb])
+            .find_map((s) -> (s.run)(self, e, call.args, want, boxes))
     }
 
     /// Whether node `e` is a value of the type `want`, or of what that is a name of.
@@ -3326,17 +3333,6 @@ impl AvraLowering {
     }
 }
 
-impl AvraLowering {
-    /// What a quote in this body is homed under: the declaration around it; a closure at the top level stands in no
-    /// named declaration, so its own symbol homes it, in the package its file stands in.
-    fn quote_definer() -> AvraSymbol? {
-        let definer? = self.definer else { return null }
-        if definer.head != null { return definer }
-        if definer.lambdas.is_empty() { return null }
-        definer with { package: definer.package ?? self.package }
-    }
-}
-
 /// A parameter: the next register, holding what the caller passed, bound to its name — it emits nothing.
 @lowering
 fn seat(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
@@ -3485,6 +3481,8 @@ fn callee_called(
     if callee is .Closure && at.held == null && at.late == null && !cx.root_primed(at.node) { return null }
     let framing = cx.framed_args(callee, given, placed, false, writes.any(it))
     let over = cx.callee_over(at.node, callee, seats, given, placed)
+    let ride = if over.symbol != null || given.length != 2 || placed != [0, 1] { null } else { cx.rides(callee, given.drop(1)) }
+    if ride != null { return cx.fn_ridden(e, ride!, at.node, over.seats, given[0]) }
     let xs? = (cx with { in_frame: framing, as_own: over.kept }).seated_args(
         over.seats,
         given,
@@ -3606,6 +3604,19 @@ fn method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         () -> cx.member_on(received_as, name, e, asked),
         nodes,
     )
+    let ride = if over.symbol != null { null } else { cx.rides(resolved.reaches(), nodes) }
+    if ride != null {
+        return cx.member_ridden(
+            e,
+            ride!,
+            early ?? inner.subject_value(at),
+            at.node,
+            name,
+            nodes,
+            asked,
+            resolved.reaches()!,
+        )
+    }
     let xs? = (inner with { in_frame: framing, as_own: over.kept }).handed(
         nodes,
         seated.writes,
@@ -5703,18 +5714,3 @@ impl AvraLowering {
 
 /// What a program says as it stops where a `state` is met while a call writes it.
 fn lent_reached(name: string, met: string) -> string { "`${name}` is ${met} while a call writes it" }
-
-/// The kind a value of `t` crosses to C as, over the types `laying` names: its C width, else its layout's word.
-export fn crossing_kind(t: SyntaxType, laying: AvraLaying) -> RtKind? {
-    WIDTHS.get(t.head()?.plain() ?? "")?.kind ?? avra_layout(t, laying)?.rt_kind()
-}
-
-/// The row a host fn `name` of signature `t` crosses to C by: every seat and the answer one word, none where not.
-export fn host_row_of(name: string, t: SyntaxType, laying: AvraLaying) -> AvraHostRow? {
-    let seats = avra_seats(t).map(
-        (s) -> if avra_seat_writes_through(s) { RtKind.Ptr } else { crossing_kind(avra_valued(avra_unmarked(s)), laying) },
-    )
-    let answer? = crossing_kind(avra_answer(t)!, laying) else { return null }
-    if seats.any(it == null) { return null }
-    AvraHostRow { name: name, seats: seats.map(it!), answer: answer }
-}

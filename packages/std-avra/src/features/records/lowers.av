@@ -1,15 +1,61 @@
 //! WHAT A RECORD LOWERS TO: written whole, or as another with some of its fields given.
-use @std.ir.{Reg}
-use @std.syntax.{SyntaxLowered}
-use avra.{AvraRecord_type}
+use @std.ir.{Reg, Slot, StaticBox}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use avra.{AvraInit, AvraRecord_type}
 use calls.{AvraCallSite}
-use lowers.{AvraLowering, AvraSiting, lowering, resolving, unstepped}
+use defaults.{AvraLowering as DefaultsLowering}
+use layouts.{avra_layout}
+use lowers.{AvraLowering, AvraSiting, lowering, resolving, settling, unstepped}
+use meta_value.{box_laid}
 use updated.{AvraLowering as UpdatedLowering}
 
-/// A record literal: each field's value in the order its inits are written, then each field it leaves off its default,
-/// then the record made of them.
+/// A record literal: the binary's own data where it is written out whole; else each field's value in the order its inits are
+/// written, then each field it leaves off its default, then the record made of them.
 @lowering
-fn recorded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.record_given(e, cx.type_of(e), cx.settings_of(e, args[0])) }
+fn recorded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let l = cx.layout_of(e)
+    let data = if l == null { null } else { cx.laid_down(e, l!) }
+    data ?? cx.record_given(e, cx.type_of(e), cx.settings_of(e, args[0]))
+}
+
+/// A record literal, each field it writes data and each it leaves off a default that is: its box, each field's slot as its
+/// type lays them. One that keeps a `state`, ends by a body or wears a row's key is made, and one laid in registers takes no box.
+@settling("recorded")
+fn record_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let inits = cx.nodes(cx.settings_of(e, args[0]))
+    if cx.row_key != null || !cx.typed_as(e, want) || cx.laying.ends(want) { return null }
+    let l? = avra_layout(want, cx.laying) else { return null }
+    if !(l is .Boxed) { return null }
+    let fields? = cx.fields(want) else { return null }
+    let count = fields.names.length
+    if (0..count).any((i) -> fields.stated_at(i)) { return null }
+    mut values: Map<string, int> = {}
+    for n in inits {
+        let init = AvraInit { tree: cx.file.meant.tree, at: n }
+        let name? = init.word() else { return null }
+        let value? = init.expr() else { return null }
+        values.set(name.written(), value.at)
+    }
+    mut cells: List<Slot> = []
+    for i in 0..count {
+        let at? = values.get(fields.names[i]) else {
+            let off? = cx.default_settled(e, fields, i, boxes) else { return null }
+            cells = cells.concat(off)
+            continue
+        }
+        let of? = fields.type_at(i) else { return null }
+        let cell? = cx.data_slot(at, of, boxes) else { return null }
+        cells.push(cell)
+    }
+    boxes.push(box_laid(l, cells))
+    Slot.Box(boxes.get().length - 1)
+}
 
 /// `r with { f: v }`: a record of `r`'s type, each field an init gives its value and every other read from `r`.
 @lowering

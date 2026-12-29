@@ -18,6 +18,7 @@ use code_hash.{AvraWorldly, c_linked}
 use declarations.{declared_name}
 use features.annotations.answering.{ANSWERING}
 use features.annotations.generated.{calls_program}
+use host.{AvraHost}
 use homes.{KEPT_ALONE, KEPT_MODULE, KEPT_SHARED, PRELUDE}
 use imports.{modules_of}
 use items.{
@@ -34,6 +35,7 @@ use items.{
 }
 use cuts.{names_in_order}
 use names.{names_in}
+use pieces.{unit_id}
 use package.{AvraItemName, AvraPackage, AvraPart}
 use tool_site.{tool_site_name}
 use walks.{walked}
@@ -102,6 +104,11 @@ type AvraToolPart = { file: AvraPackageFile, items: List<AvraItemName>?, takes: 
 /// that comes to the world.
 @Encoded
 export type AvraToolReached = { files: List<AvraToolReachedFile>, worldly: List<AvraWorldly> = [] }
+
+/// WHAT THE BUILD OF A TOOL TELLS ITS MAKER: what its program reached, and the code of each fn the program declares and asks
+/// the hash of, by the fn's name.
+@Encoded
+export type AvraToolTold = { reached: AvraToolReached, codes: Map<string, string> }
 
 /// The names a tool's program asks of one file, a method's among them.
 @Encoded
@@ -747,6 +754,20 @@ impl AvraPackage {
             worldly: self.worldly(path, null),
         }
     }
+
+    /// The code of each fn the program at `path` declares and asks the hash of, by its name: what `code_hash` answers of it in
+    /// that program, run beside `on`.
+    fn own_codes(path: string, on: AvraHost?) -> Map<string, string> {
+        let file = AvraSourceFile.Written(path)
+        let codes = self.code_hashes(path, on)
+        mut out: Map<string, string> = {}
+        for n in self.item_names(file) {
+            let name? = n.declared.name else { continue }
+            let code? = codes.get(unit_id(self.symbol_in(file, name).spelled())) else { continue }
+            out.set(name, code)
+        }
+        out
+    }
 }
 
 /// The variable naming the file a tool's build tells what its program reached to.
@@ -760,14 +781,16 @@ export fn reached_cleared(dir: string) -> string {
     at
 }
 
-/// Where the build of the tool at `dir` tells what its program reached.
+/// Where the build of the tool at `dir` tells its maker of its program.
 export fn reached_at(dir: string) -> string { "${dir}/reached" }
 
-/// What the program of `package` at `path` reached, told to the file the tool's maker named for it: nothing where none is
-/// named.
-export fn reached_told(package: string, path: string) {
+/// What the program of `package` at `path`, run beside `on`, reached and the code of its fns, told to the file the tool's
+/// maker named for it: nothing where none is named.
+export fn told_maker(package: string, path: string, on: AvraHost?) {
     let to? = env(REACHED_FILE) else { return }
-    let _ = write_bytes(to, AvraPackage { name: package }.tool_reached(path).saved()) catch ""
+    let me = AvraPackage { name: package }
+    let told = AvraToolTold { reached: me.tool_reached(path), codes: me.own_codes(path, on) }
+    let _ = write_bytes(to, told.saved()) catch ""
 }
 
 /// The packages every tool reads beside its generators': each a tool's program imports with no call in it, and the

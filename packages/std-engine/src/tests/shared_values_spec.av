@@ -1,0 +1,50 @@
+// What `@shared` promises: equal values read back from two answers are one, and each still reads as it was written.
+use @std.engine.encoding.{Encoded, held_once, shared, shared_one}
+use @std.test.{same}
+
+@shared
+@Encoded
+enum Head {
+    None
+    Named(name: string, home: List<string>)
+}
+
+@Encoded
+type Holder = { at: int, head: Head, rest: List<Head> }
+
+fn holder(at: int, name: string) -> Holder { Holder { at: at, head: Head.Named(name, ["std", name]), rest: [Head.None, Head.Named("x${at}", [])] } }
+
+fn read(h: Holder) -> Holder { Holder.from_saved(h.saved())! }
+
+@held_once
+@Encoded
+type Once = { at: int, head: Head, more: List<Head> }
+
+spec "values read back as one" {
+    then "a type held once by its own reader reads as it was written" {
+        let o = Once { at: 4, head: Head.Named("n", ["h"]), more: [Head.None] }
+        same("${Once.from_saved(o.saved())! == o}", "true")
+    }
+    then "each reads as it was written, whatever was read before it" {
+        same(
+            [read(holder(1, "a")), read(holder(2, "a")), read(holder(1, "b"))]
+                .map((h) -> "${h == holder(h.at, h.head.said())}")
+                .join(" "),
+            "true true true",
+        )
+    }
+    then "the first of all that are equal is the one held" {
+        let held: Cell<Map<string, List<string>>> = Cell.new({})
+        let first = shared_one(held, "a", "a" + "b")
+        same(
+            "${first} ${shared_one(held, "a", "ab")} ${shared_one(held, "a", "ac")} ${held.get().get("a")!.join(",")}",
+            "ab ab ac ab,ac",
+        )
+    }
+}
+
+impl Head {
+    fn shared_by() -> string { self.said() }
+
+    fn said() -> string { match self { .None -> "", .Named(n, _) -> n } }
+}
