@@ -6,6 +6,10 @@
 //! on one origin. It is TOLD THE PAGE'S FILES — the module, where the glue
 //! stands, every file the page fetches (`AVRA_PAGE_*`, what `app_page`
 //! reads) — and run again when they move, so the page it draws names them.
+//! ITS PORT IS A NUMBER, and between two runs of it any process may take
+//! that: dev takes the port itself before each run, and moves to another
+//! where it cannot, or where the server ended before it listened. A SERVER
+//! THAT ENDS BY ITSELF is told, with how it ended, and waits for a save.
 use commands.compiled.{manifest_word, package_built}
 use @std.io.{is_dir}
 use @std.http_message.message.{Header, Method}
@@ -14,23 +18,39 @@ use @std.http.route.{Route, Reach}
 use @std.http.fetch.{Payload, fetch, options, Redirects}
 use @std.http.frame.{Chunker, Decoded, chunker, limits, unchunked}
 use @std.http.http.{Pulled, Stream}
-use @std.net.{Conn}
-use @std.net.{listen, connect}
+use @std.net.{Bell, Conn, NetError, connect, listen}
 use @std.path.{joined_path, normalized}
-use @std.process.{Tool, Child, Env, EnvPair, Ready, cmd, tool_at}
+use @std.process.{Tool, Child, Env, EnvPair, Exit, Ready, cmd, exit_text, tool_at}
 use @std.text.{ascii_lower, parse_int}
 use @std.time.{Clock, ms, secs, sleep, host_ms}
 
 /// The server child of one page: its package, the build it runs, the port it
 /// is told, the child running now, and what its build read when it last ran.
+/// `turned` rings at each start and each stop of it.
 export type Backend = {
     root: string,
     compiler: Tool,
-    port: int,
+    port: Cell<int>,
     child: Cell<Child?>,
     watched: Cell<List<Watched>>,
     binary: Cell<string>,
     page: Cell<List<EnvPair>>,
+    turned: Bell = Bell {},
+    // whether the child running now is through with its start, whether its end is waited for, and how it ended by itself; empty where it did not
+    minded: Cell<bool> = Cell.new(false),
+    waited: Cell<bool> = Cell.new(false),
+    ended: Cell<string> = Cell.new(""),
+}
+
+/// How a server's start went.
+enum Begun {
+    Up
+    /// Nothing listens, and it runs.
+    Silent
+    /// It ended before it listened.
+    Ended(how: Exit)
+    /// It was stopped, or another run in its place.
+    Passed
 }
 
 /// The server the page at `page_root` names, nothing built yet — absent when
@@ -40,12 +60,10 @@ export fn backend_of(page_root: string, compiler: Tool) -> Result<Backend?, stri
     let named? = manifest_word(page_root, "dev", "server") else { return .Ok(null) }
     let root = normalized(joined_path(page_root, named))
     if !is_dir(root) { return .Err(no_server_package(named, root)) }
-    let door = match listen("127.0.0.1", 0) {
-        .Ok(l) -> l,
+    let port = match free_port(0) {
+        .Ok(p) -> p,
         .Err(e) -> { return .Err(no_server_port(e.describe().message)) },
     }
-    let port = door.port
-    door.dropped()
     let none: List<Watched> = []
     let idle: Child? = null
     let no_page: List<EnvPair> = []
@@ -53,7 +71,7 @@ export fn backend_of(page_root: string, compiler: Tool) -> Result<Backend?, stri
         Backend {
             root: root,
             compiler: compiler,
-            port: port,
+            port: Cell.new(port),
             child: Cell.new(idle),
             watched: Cell.new(none),
             binary: Cell.new(""),
@@ -91,21 +109,123 @@ impl Backend {
         true
     }
 
-    /// The child that ran stopped, and `binary` run in its place on the
-    /// server's port, its own words reaching the terminal. The port is
-    /// waited on, so the first request after a build finds it listening.
+    /// The child that ran stopped, and `binary` run in its place, its own
+    /// words reaching the terminal. It is waited for, so the first request
+    /// after a build finds it listening; one that ends before that is run
+    /// once more, on another port.
     fn restarted(binary: string) {
-        self.stopped()
         self.binary.set(binary)
-        let run = cmd(tool_at("server", binary), []) with { env: Env.Inherit([EnvPair { name: "PORT", value: "${self.port}" }].concat(self.page.get())), streams: .Inherited }
+        for again in [true, false] {
+            self.stopped()
+            self.ended.set("")
+            if !self.has_port() { return }
+            let c? = self.started(binary) else { return }
+            match self.begun(c) {
+                .Up -> { return self.stands(true) },
+                .Silent -> { return self.stands(false) },
+                .Passed -> { return },
+                .Ended(how) -> {
+                    self.ends(server_unheard(self.root, self.port.get(), exit_text(how), again))
+                    self.port.set(0)
+                },
+            }
+        }
+    }
+
+    /// Whether its port is one it can listen on: the one it had, or another where that is taken.
+    fn has_port() -> bool {
+        match freed(self.port.get()) {
+            .Ok(p) -> {
+                self.port.set(p)
+                true
+            },
+            .Err(e) -> {
+                eprintln(no_server_port(e.describe().message))
+                false
+            },
+        }
+    }
+
+    /// `binary` run on the server's port, nothing waited for; none where it does not run.
+    fn started(binary: string) -> Child? {
+        let run = cmd(tool_at("server", binary), []) with { env: Env.Inherit([EnvPair { name: "PORT", value: "${self.port.get()}" }].concat(self.page.get())), streams: .Inherited }
         // LICENSED input.live_process: the server dev runs is a child, and no compile answer reads it
         match run.start(Ready.Started, secs(5)) {
             .Ok(c) -> {
                 self.child.set(c)
-                println(server_line(self.root, self.port, self.listening()))
+                c
             },
-            .Err(e) -> eprintln(server_failed(self.root, e.describe().message)),
+            .Err(e) -> {
+                eprintln(server_failed(self.root, e.describe().message))
+                null
+            },
         }
+    }
+
+    /// How the start of `c` went, within five seconds of the host's time.
+    fn begun(c: Child) -> Begun {
+        let turn = self.turned.rings()
+        // LICENSED input.clock: how long dev waits for its server is timing, never an input of what is built
+        let deadline = host_ms() + LISTENS_WITHIN_MS
+        // LICENSED input.clock: how long dev waits for its server is timing, never an input of what is built
+        while host_ms() < deadline {
+            let answers = self.answers()
+            if self.turned.rings() != turn { return .Passed }
+            // what answers for one that ended is another's
+            if !c.is_alive() { return .Ended(exit_of(c)) }
+            if answers { return .Up }
+            sleep(ms(50), clock: Clock.Host)
+        }
+        .Silent
+    }
+
+    /// The child running now is through with its start, `up` where it listens, and its end is waited for from now.
+    fn stands(up: bool) {
+        println(server_line(self.root, self.port.get(), up))
+        self.minded.set(true)
+        self.turned.ring()
+    }
+
+    /// The child running now ended by itself, which is said in `words`.
+    fn ends(words: string) {
+        let idle: Child? = null
+        self.child.set(idle)
+        self.minded.set(false)
+        self.ended.set(words)
+        eprintln(words)
+    }
+
+    /// `works` done until `stop` while each server that runs is waited on, and the one left stopped after.
+    export fn kept_while(stop: Task<bool>, works: fn(Task<bool>) -> void) {
+        let keeping = spawn self.kept()
+        works(stop)
+        self.stopped()
+        keeping.cancel()
+        let _ = keeping.await catch _c -> false
+    }
+
+    /// The child whose end is to be waited for, none while one starts.
+    fn standing() -> Child? { if self.minded.get() { self.child.get() } else { null } }
+
+    /// Each server that runs waited on, one after another, for ever. One that ended by itself is told; where its port is another's
+    /// by then, it could not have listened, and is run again.
+    fn kept() -> bool {
+        while true {
+            let turn = self.turned.rings()
+            let c? = self.standing() else {
+                self.turned.rested(secs(3600), seen: turn)
+                continue
+            }
+            self.waited.set(true)
+            let alone = self.ends_alone(c, turn)
+            self.waited.set(false)
+            if !alone || self.turned.rings() != turn { continue }
+            self.ends(server_ended(self.root, exit_text(exit_of(c))))
+            let had = self.port.get()
+            let anothers = (freed(had) catch _e -> 0) != had
+            if anothers && self.turned.rings() == turn { self.restarted(self.binary.get()) }
+        }
+        true
     }
 
     /// The server told the page's files, and run again with them when they
@@ -124,32 +244,61 @@ impl Backend {
         r
     }
 
+    /// Whether `c` ended before its turn, `turn`, was over.
+    fn ends_alone(c: Child, turn: int) -> bool {
+        let ending = spawn ended_alone(c)
+        let passing = spawn self.passed(turn)
+        let alone = select {
+            ending -> true
+            passing -> false
+        }
+        ending.cancel()
+        passing.cancel()
+        alone
+    }
+
+    /// Waits until the server is stopped or started again after `turn`.
+    fn passed(turn: int) -> bool {
+        while self.turned.rings() == turn { self.turned.rested(secs(3600), seen: turn) }
+        true
+    }
+
     /// Whether the server's port takes a connection within five seconds of
     /// the host's time — a server's start is the host's, whatever clock runs.
+    /// None is waited for where the server ended by itself.
     fn listening() -> bool {
         // LICENSED input.clock: how long dev waits for its server is timing, never an input of what is built
-        let deadline = host_ms() + 5000
+        let deadline = host_ms() + LISTENS_WITHIN_MS
         // LICENSED input.clock: how long dev waits for its server is timing, never an input of what is built
-        while host_ms() < deadline {
-            // LICENSED input.live_process: whether dev's server listens yet, which no compile answer reads
-            match connect("127.0.0.1", self.port, ms(200)) {
-                .Ok(c) -> {
-                    c.dropped()
-                    return true
-                },
-                .Err(_) -> sleep(ms(50), clock: Clock.Host),
-            }
+        while self.ended.get() == "" && host_ms() < deadline {
+            if self.answers() { return true }
+            sleep(ms(50), clock: Clock.Host)
         }
         false
     }
 
-    /// The child stopped, when one runs.
+    /// Whether the server's port takes a connection now.
+    fn answers() -> bool {
+        // LICENSED input.live_process: whether dev's server listens yet, which no compile answer reads
+        match connect("127.0.0.1", self.port.get(), ms(200)) {
+            .Ok(c) -> {
+                c.dropped()
+                true
+            },
+            .Err(_) -> false,
+        }
+    }
+
+    /// The child stopped, when one runs: the wait for its end lets go of it first.
     fn stopped() {
+        self.minded.set(false)
+        self.turned.ring()
         let c? = self.child.get() else { return }
-        mut running = Child { stage: c.stage, command: c.command }
-        let _ = running.stop()
         let idle: Child? = null
         self.child.set(idle)
+        while self.waited.get() { sleep(ms(1), clock: Clock.Host) }
+        mut running = c
+        let _ = running.stop()
     }
 
     /// `q` sent on to the server as it came, and its answer sent back as it
@@ -158,14 +307,17 @@ impl Backend {
     /// is a 502 saying so.
     fn forward(q: Request<Unrouted>) -> Response {
         if wants_events(q) {
-            let first = relayed(self.port, self.root, q)
-            return if first.status == 502 && self.listening() { relayed(self.port, self.root, q) } else { first }
+            let first = relayed(self.port.get(), self.root, q)
+            return if first.status == 502 && self.listening() { relayed(self.port.get(), self.root, q) } else { first }
         }
         match self.sent(q) {
             .Ok(r) -> r,
-            .Err(why) -> if self.listening() { self.sent(q) catch text(502, not_answered(self.root, why)) } else { text(502, not_answered(self.root, why)) },
+            .Err(why) -> if self.listening() { self.sent(q) catch text(502, self.unanswered(why)) } else { text(502, self.unanswered(why)) },
         }
     }
+
+    /// Why the server answered nothing: how it ended where it did so by itself, else `why`.
+    fn unanswered(why: string) -> string { if self.ended.get() == "" { not_answered(self.root, why) } else { self.ended.get() } }
 
     /// `q` sent on to the server once: its answer, or why none came.
     fn sent(q: Request<Unrouted>) -> Result<Response, string> {
@@ -174,7 +326,12 @@ impl Backend {
         let payload = if body.length == 0 { Payload.Empty } else { Payload.Octets(body, q.header("content-type") ?? "application/octet-stream") }
         let options_sent = options() with { headers: [h for h in fields_of(q) if passes(h.name)], redirects: Redirects.Stop }
         // LICENSED input.live_process: a request dev forwards to its server, which no compile answer reads
-        match fetch(q.method(), "http://127.0.0.1:${self.port}${target}", payload, options_sent) {
+        match fetch(
+            q.method(),
+            "http://127.0.0.1:${self.port.get()}${target}",
+            payload,
+            options_sent,
+        ) {
             .Ok(a) -> .Ok(
                 Response {
                     status: a.status,
@@ -201,6 +358,45 @@ impl Backend {
                 } for m in methods()],
             )
     }
+}
+
+/// How long the port of a server that ended is waited for, in milliseconds.
+const FREED_WITHIN_MS: int = 1000
+
+/// How long a server is waited for until it listens, in milliseconds.
+const LISTENS_WITHIN_MS: int = 5000
+
+/// The loopback port `wanted`, taken and let go: it was free a moment ago. Any that is, where `wanted` is 0.
+fn free_port(wanted: int) -> Result<int, NetError> {
+    let door = listen("127.0.0.1", wanted)?
+    defer door.dropped()
+    door.port
+}
+
+/// The loopback port `wanted` once it is free, or another where it is not within `FREED_WITHIN_MS`: a server on several cores is
+/// several processes, and the last of them lets go of its port after the first has ended.
+fn freed(wanted: int) -> Result<int, NetError> {
+    // LICENSED input.clock: how long dev waits for its server is timing, never an input of what is built
+    let deadline = host_ms() + FREED_WITHIN_MS
+    // LICENSED input.clock: how long dev waits for its server is timing, never an input of what is built
+    while host_ms() < deadline {
+        if free_port(wanted) is .Ok(p) { return .Ok(p) }
+        sleep(ms(5), clock: Clock.Host)
+    }
+    free_port(0)
+}
+
+/// Waits until `c` ends, and lets go of it where the wait is cancelled.
+fn ended_alone(c: Child) -> bool {
+    mut running = c
+    while running.is_alive() { let _ = running.pump(60000) }
+    true
+}
+
+/// How `c`, which is gone, ended.
+fn exit_of(c: Child) -> Exit {
+    mut gone = c
+    gone.stop()
 }
 
 /// A request for an event stream sent on to the server and its answer relayed AS IT COMES: the
@@ -276,6 +472,12 @@ fn no_server_package(named: string, root: string) -> string {
 fn no_server_port(why: string) -> string { "dev: no loopback port could be taken for the server (${why})" }
 
 fn server_failed(root: string, why: string) -> string { "dev: the server ${root} did not start — ${why}" }
+
+fn server_unheard(root: string, port: int, how: string, again: bool) -> string {
+    "dev: the server ${root} ended ${how} before it listened on 127.0.0.1:${port}, its own words above — ${if again { "it is run once more, on another port" } else { "a save builds and runs it again" }}"
+}
+
+fn server_ended(root: string, how: string) -> string { "dev: the server ${root} ended by itself, ${how}, its own words above — a save builds and runs it again" }
 
 fn server_line(root: string, port: int, up: bool) -> string {
     if up { "dev: server ${root} runs on 127.0.0.1:${port}" } else { "dev: server ${root} started, and nothing listens on 127.0.0.1:${port} — its program serves on the `PORT` it is told" }

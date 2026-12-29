@@ -1,0 +1,226 @@
+//! `avra dev`'s server and its port: what stands where the port is another's as one server follows another, and what is told of
+//! a server that ends by itself. The compiler is runs.av's.
+use @std.http.body.{Body}
+use @std.http.fetch.{Payload, fetch, get, options}
+use @std.http.frame.{framed, limits}
+use @std.http.http.{Request, Unrouted}
+use @std.http_message.message.{Method}
+use @std.io.{exists}
+use @std.net.{Listener, listen}
+use @std.process.{Child, cmd, tool}
+use @std.test.{awaited, case_dir, must, same, write_file}
+use @std.time.{Clock, ms, sleep}
+use commands.dev_backend.{Backend, backend_of}
+
+/// The server of a page that names one saying `words`, built and running.
+fn serving(words: string) -> Backend {
+    let root = "${case_dir()}/taken"
+    write_file(
+        "${root}/avra.toml",
+        "[package]\nname = \"taken\"\nversion = \"0.1.0\"\n\n[dev]\nserver = \"server\"\n",
+    )
+    write_file(
+        "${root}/server/avra.toml",
+        "[package]\nname = \"taken_server\"\nversion = \"0.1.0\"\n",
+    )
+    write_file(
+        "${root}/server/src/main.av",
+        "use @std.http.route.{get, post}\nuse @std.process.{Exit, exit}\nuse @std.http.server.{server}\n\nserver api {\n    get \"/hello\" { _req -> \"${words}\" }\n    get \"/end\" { _req -> {\n        exit(Exit.Code(3))\n        \"\"\n    } }\n    post \"/end\" { _req -> {\n        exit(Exit.Code(3))\n        \"\"\n    } }\n}\nlet ran = api.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n",
+    )
+    let b = must(backend_of(root, compiler()))!
+    let _ = b.turn()
+    b
+}
+
+/// What a GET of the server's `/hello` is answered, or why nothing answers.
+fn hello(b: Backend) -> string {
+    match get("http://127.0.0.1:${b.port.get()}/hello") {
+        .Ok(a) -> "${a.status} ${a.body.text() ?? "?"}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// A GET of `target` as the server frames it.
+fn request_for(target: string) -> Request<Unrouted>? {
+    let raw = "GET ${target} HTTP/1.1\r\nHost: h\r\n\r\n".bytes()
+    match framed(raw, 0, 0, limits()) {
+        .Complete(head) -> Request { raw: raw, head: head, body: Body.Empty, peer: "t", params: Unrouted {} },
+        .Partial or .Refused(_) -> null,
+    }
+}
+
+/// What a request the page sends on for `target` is answered.
+fn asked(b: Backend, target: string) -> string {
+    let q? = request_for(target) else { return "no request" }
+    let r = b.forward(q)
+    "${r.status} ${r.body.text() ?? "?"}"
+}
+
+/// The port `port` taken, as soon as whoever holds it has let go.
+fn taken(port: int) -> Listener {
+    let _ = awaited(() -> let_go(port))
+    must(listen("127.0.0.1", port))
+}
+
+/// Whether nobody holds `port` now.
+fn let_go(port: int) -> bool {
+    match listen("127.0.0.1", port) {
+        .Ok(l) -> {
+            l.dropped()
+            true
+        },
+        .Err(_) -> false,
+    }
+}
+
+/// What the server answers before and after its port was taken between two runs of it.
+fn swapped() -> string {
+    let b = serving("one")
+    let before = hello(b)
+    let was = b.port.get()
+    b.stopped()
+    let taker = taken(was)
+    b.restarted(b.binary.get())
+    // the one that took it goes as it came, and nobody listens there
+    must(taker.close())
+    let after = hello(b)
+    b.stopped()
+    "${before}; ${after}; ${if b.port.get() == was { "the same port" } else { "another" }}"
+}
+
+/// What the server answers whose processes outlive its first one, which dev stops, by 300 ms, and so hold its port.
+fn lingered() -> string {
+    let b = serving("one")
+    let good = b.binary.get()
+    let left = "${b.root}/left"
+    write_file(left, "#!/bin/sh\n(trap '' TERM; exec ${good}) &\nwait\n")
+    let _ = must(cmd(must(tool("chmod")), ["+x", left]).run())
+    let was = b.port.get()
+    b.restarted(left)
+    let before = hello(b)
+    let ends = spawn ended_later("http://127.0.0.1:${was}/end", b.child)
+    b.restarted(good)
+    let _ = ends.await
+    let after = hello(b)
+    b.stopped()
+    "${before}; ${after}; ${if b.port.get() == was { "the same port" } else { "another" }}"
+}
+
+/// The server at `url` asked to end 300 ms after dev let go of it.
+fn ended_later(url: string, child: Cell<Child?>) -> bool {
+    let _ = awaited(() -> child.get() == null)
+    // LICENSED waits_law: how long the old processes outlive their first is what is tested, so the time itself is meant
+    sleep(ms(300), clock: Clock.Host)
+    // it ends as it is asked, so it may answer nothing; a POST is sent once, and never reaches the one that follows
+    fetch(Method.Post, url, Payload.Empty, options()) is .Ok(_)
+}
+
+/// What the server answers whose port another process took while it started: that one answers for it until the server has ended.
+fn outrun() -> string {
+    let b = serving("one")
+    let once = "${b.root}/slow"
+    write_file(
+        once,
+        // LICENSED waits_law: the server lives two seconds without listening, long enough for another process to be found on its port
+        "#!/bin/sh\nif [ ! -e ${once}.ran ]; then : > ${once}.ran; sleep 2; exit 7; fi\nexec ${b.binary.get()}\n",
+    )
+    let _ = must(cmd(must(tool("chmod")), ["+x", once]).run())
+    let said: Cell<string> = Cell.new("")
+    let works = (_stop: Task<bool>) -> {
+        let taker = spawn taken_after("${once}.ran", b.port)
+        b.restarted(once)
+        said.set(until_said(b, "200 one"))
+        must((taker.await).close())
+    }
+    b.kept_while(spawn unstopped(), works)
+    said.get()
+}
+
+/// The port of a server taken once `mark` stands.
+fn taken_after(mark: string, port: Cell<int>) -> Listener {
+    let _ = awaited(() -> exists(mark))
+    taken(port.get())
+}
+
+/// What a request the page sends on is answered once that says `want`, or in the end where it never does.
+fn until_said(b: Backend, want: string) -> string {
+    let _ = awaited(() -> asked(b, "/hello").contains(want))
+    asked(b, "/hello")
+}
+
+/// What the server answers where the first run of it ends before it listens, as one does whose port was taken under it.
+fn again() -> string {
+    let b = serving("one")
+    let once = "${b.root}/once"
+    write_file(
+        once,
+        "#!/bin/sh\nif [ ! -e ${once}.ran ]; then : > ${once}.ran; exit 7; fi\nexec ${b.binary.get()}\n",
+    )
+    let _ = must(cmd(must(tool("chmod")), ["+x", once]).run())
+    let was = b.port.get()
+    b.restarted(once)
+    let after = hello(b)
+    b.stopped()
+    "${after}; ${if b.port.get() == was { "the same port" } else { "another" }}"
+}
+
+/// What a request is answered whose server never listens, and one more after a server that does took its place.
+fn never() -> string {
+    let b = serving("one")
+    let good = b.binary.get()
+    b.restarted("/bin/false")
+    let refused = asked(b, "/hello")
+    b.restarted(good)
+    let after = hello(b)
+    b.stopped()
+    "${refused}; ${after}"
+}
+
+/// The stop that is never asked for here.
+fn unstopped() -> bool { true }
+
+/// What a request is answered once the server ended by itself while it served, dev minding it.
+fn left() -> string {
+    let b = serving("one")
+    let said: Cell<string> = Cell.new("")
+    let told = (_stop: Task<bool>) -> {
+        // the server ends as it is asked, so whether it answers says nothing
+        let _ = asked(b, "/end")
+        said.set(until_said(b, "ended by itself"))
+    }
+    b.kept_while(spawn unstopped(), told)
+    said.get()
+}
+
+spec "avra dev — the server's port" {
+    given "a port another process takes as one server follows another" {
+        then "the server that follows answers all the same" { same(swapped(), "200 one; 200 one; another") }
+    }
+    given "a server whose processes outlive its first one" {
+        then "the server that follows waits for the port and answers on it" { same(lingered(), "200 one; 200 one; the same port") }
+    }
+    given "a port another process takes while the server starts" {
+        then "the server is run once more and answers" { same(outrun(), "200 one") }
+    }
+    given "a server that ends before it listens" {
+        then "is run once more, on another port" { same(again(), "200 one; another") }
+    }
+}
+
+spec "avra dev — a server that ends" {
+    given "one that never listens" {
+        then "is told with how it ended, and a save has the next one answer" {
+            let told = never()
+            told.starts_with("502 dev: the server ") &&
+                told.contains(" ended with code 1 before it listened on 127.0.0.1:") &&
+                told.ends_with("; 200 one")
+        }
+    }
+    given "one that ends while it serves" {
+        then "is told with how it ended" {
+            let told = left()
+            told.starts_with("502 dev: the server ") &&
+                told.contains(" ended by itself, with code 2")
+        }
+    }
+}
