@@ -18,6 +18,8 @@ export -f api
 QURL="https://github.com/$REPO"
 qgit() { GIT_TERMINAL_PROMPT=0 git --git-dir="$W/q.git" -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' "$@"; }
 queue_up() { mkdir -p "$W/q.git"; [ -d "$W/q.git/objects" ] || git init -q --bare "$W/q.git"; }
+# The requests under warmq/ in the order they are taken: those that have a client made first, since a row waits for each.
+asked_in_line() { awk '$2 ~ /^refs\/heads\/warmq\// { sub(/^refs\/heads\/warmq\//, "", $2); print ($2 !~ /^wisp2-maker-/), $2 }' "$W/q.next" | sort -s -k1,1 | cut -d' ' -f2; }
 # A request under warmq/ is taken by the first runner that asks, which reserves the place and writes its name under warmc/.
 pull_work() {
   [ ! -e "$W/leaving" ] && [ ! -e "$W/ending" ] && [ ! -e "$W/down" ] && [ ! -e "$W/save" ] || return 0
@@ -26,7 +28,7 @@ pull_work() {
   grep -q 'refs/heads/warmq/' "$W/q.next" || return 0
   awk '$2 ~ /^refs\/heads\/warmc\// { sub(/^refs\/heads\/warmc\//, "", $2); print $2 }' "$W/q.next" > "$W/q.claimed"
   me=${NAME#warm/}
-  awk '$2 ~ /^refs\/heads\/warmq\// { sub(/^refs\/heads\/warmq\//, "", $2); print $2 }' "$W/q.next" | while read -r key; do
+  asked_in_line | while read -r key; do
     grep -qxF "$key" "$W/q.claimed" && continue
     lane=${key%%/*}; rest=${key#*/}; room=${rest%%/*}; rest=${rest#*/}; token=${rest%%/*}
     told=$(bash "$W/there.sh" level "$lane" 0 "$token" "$room" 2>/dev/null) || continue
@@ -39,9 +41,11 @@ pull_work() {
     fi
   done
 }
-# Whether the runner is between runs: no live run, no place claimed for one about to begin, no save or ending in flight.
+# Whether the runner goes on: no save or ending in flight.
+host_stays() { [ ! -e "$W/ending" ] && [ ! -e "$W/down" ] && [ ! -e "$W/leaving" ] && [ ! -e "$W/save" ]; }
+# Whether it is between runs too: no live run, no place claimed for one about to begin.
 host_idle() {
-  [ ! -e "$W/ending" ] && [ ! -e "$W/down" ] && [ ! -e "$W/leaving" ] && [ ! -e "$W/save" ] || return 1
+  host_stays || return 1
   [ -z "$(ls "$W"/live 2>/dev/null)" ] || return 1
   for f in "$W"/claims/*/*; do
     [ -f "$f" ] || continue
@@ -50,57 +54,44 @@ host_idle() {
   done
   return 0
 }
+# The protocol the there.sh at <file> speaks, whatever swap is on its way.
+host_speaks() { WARM_SWAPPING_SELF=1 bash "$1" protocol 2>/dev/null | tr -d '[:space:]'; }
 
-# Refresh a standing runner's host scripts in place from the published warm-runner commit, between runs, checked by
-# commit: scripts and PACK come from that commit's tree, parse first, and swap in only if the runner is still idle.
+# A standing runner's scripts renewed from the commit published as warm-runner, checked before any is swapped. Each version of there.sh
+# stands in a folder of its own and the one called is a link, moved at once: a run ends by the version it began by, so a busy runner is
+# renewed too. Only where the two versions speak different protocols does it wait until nothing runs.
 host_refresh() {
-  host_idle || return 0
+  host_stays || return 0
   queue_up
-  local new old T f
+  local new T
   new=$(qgit ls-remote "$QURL" "refs/heads/warm-runner" 2>/dev/null | awk 'NR==1{print $1}')
-  old=$(cat "$W/host_commit" 2>/dev/null)
-  [ -n "$new" ] && [ "$new" != "$old" ] || return 0
+  [ -n "$new" ] && [ "$new" != "$(cat "$W/host_commit" 2>/dev/null)" ] || return 0
   qgit fetch -q "$QURL" "+refs/heads/warm-runner:refs/heads/warm-runner" 2>/dev/null || return 0
-  T="$W/host.next"; rm -rf "$T"; mkdir -p "$T" || return 0
-  for f in boot.sh there.sh disk.sh PACK; do
-    qgit show "${new}:${f}" > "$T/$f" 2>/dev/null || { rm -rf "$T"; return 0; }
-  done
-  bash -n "$T/boot.sh" "$T/there.sh" "$T/disk.sh" 2>/dev/null || { rm -rf "$T"; said "host ${new:0:10}: its scripts did not parse, kept ${old:0:10}"; return 0; }
-  mkdir "$W/swapping" 2>/dev/null || { rm -rf "$T"; return 0; }
-  if ! host_idle; then rm -rf "$T"; rmdir "$W/swapping" 2>/dev/null; return 0; fi
-  local P="$W/host.prev" ok=1 proto
-  rm -rf "$P"; mkdir -p "$P" || { rm -rf "$T"; rmdir "$W/swapping" 2>/dev/null; return 0; }
-  for f in boot.sh there.sh disk.sh PACK; do
-    [ ! -e "$W/$f" ] || mv "$W/$f" "$P/$f" || ok=0
-  done
-  for f in there.sh disk.sh PACK boot.sh; do
-    [ "$ok" = 1 ] && { mv "$T/$f" "$W/$f" || ok=0; }
-  done
-  rm -rf "$T"
-  if [ "$ok" = 1 ]; then
-    proto=$(WARM_SWAPPING_SELF=1 bash "$W/there.sh" protocol 2>/dev/null | tr -d '[:space:]')
-    case "$proto" in '' | *[!0-9]*) ok=0; said "host ${new:0:10}: there.sh does not answer a protocol number" ;; esac
-    if [ "$ok" = 1 ] && ! WARM_SWAPPING_SELF=1 bash "$W/there.sh" up >/dev/null 2>&1; then
-      ok=0; said "host ${new:0:10}: there.sh up refused"
-    fi
-    if [ "$ok" = 1 ] && ! awk 'NF==2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+/{yes=1} END{exit !yes}' "$W/PACK" 2>/dev/null; then
-      ok=0; said "host ${new:0:10}: PACK is not a saved-disk pointer"
-    fi
+  T=$(mktemp -d "$W/host.XXXXXX") || return 0
+  host_renewed "$new" "$T"
+  find "$T" -delete
+}
+host_renewed() { # <commit> <folder>
+  local new=$1 T=$2 f why= apart=
+  for f in boot.sh there.sh disk.sh PACK; do qgit show "${new}:${f}" > "$T/$f" 2>/dev/null || return 0; done
+  if ! bash -n "$T/boot.sh" "$T/there.sh" "$T/disk.sh" 2>/dev/null; then why="its scripts did not parse"
+  else
+    case $(host_speaks "$T/there.sh") in '' | *[!0-9]*) why="there.sh does not answer a protocol number" ;; esac
+    [ -n "$why" ] || WARM_SWAPPING_SELF=1 bash "$T/there.sh" up >/dev/null 2>&1 || why="there.sh up refused"
+    [ -n "$why" ] || awk 'NF==2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+/{yes=1} END{exit !yes}' "$T/PACK" || why="PACK is not a saved-disk pointer"
   fi
-  if [ "$ok" = 1 ]; then
-    rm -rf "$P"
-    printf '%s\n' "$new" > "$W/host_commit"
-    rmdir "$W/swapping" 2>/dev/null
-    said "host refreshed in place to ${new:0:10}"
-    return 0
+  [ -z "$why" ] || { said "host ${new:0:10}: $why, kept $(cut -c1-10 "$W/host_commit" 2>/dev/null)"; return 0; }
+  if [ "$(host_speaks "$T/there.sh")" != "$(host_speaks "$W/there.sh")" ]; then
+    # what is called meanwhile waits for the swap
+    host_idle && mkdir "$W/swapping" 2>/dev/null || return 0
+    apart=1
   fi
-  for f in boot.sh there.sh disk.sh PACK; do
-    if [ -e "$P/$f" ]; then mv "$P/$f" "$W/$f" || true; else rm -f "$W/$f"; fi
-  done
-  rm -rf "$P"
-  printf '%s\n' "${old:-}" > "$W/host_commit"
-  rmdir "$W/swapping" 2>/dev/null
-  said "host ${new:0:10}: self-check failed, kept ${old:0:10}"
+  if { [ -z "$apart" ] || host_idle; } && mkdir -p "$W/host" &&
+    { [ -d "$W/host/$new" ] || { mkdir "$T/one" && mv "$T/there.sh" "$T/one/" && mv "$T/one" "$W/host/$new"; }; } &&
+    ln -s "host/$new/there.sh" "$T/link" && mv -f "$T/link" "$W/there.sh" && mv -f "$T/disk.sh" "$T/PACK" "$T/boot.sh" "$W/"; then
+    printf '%s\n' "$new" > "$W/host_commit"; said "host refreshed in place to ${new:0:10}"
+  fi
+  [ -z "$apart" ] || find "$W/swapping" -delete
 }
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
 # The least MB of free disk a runner serves with, as `there.sh` says it; one under it once no run is live lets go of what it can,

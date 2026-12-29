@@ -1,0 +1,76 @@
+// A client is made in a minute and rows wait for each, so its maker has the next place there is: past what is promised to a landing, and
+// before every lane, by the runner that gives it and by the client that asks.
+use @std.io.{cleared, env, make_dirs}
+use @std.test.{same}
+use @std.time.{now_ns}
+use commands.steps.{printed, run_of}
+use remote.github.{RemoteName}
+use remote.lane.{RemoteLane}
+use remote.placing.{promised_away}
+use remote.pool.{RemoteSeeker}
+use remote.room.{RemoteRoom}
+use remote.wire.{CLIENT_MAKER, RemoteLaneId, RemoteStatus}
+
+const MAKER = "${CLIENT_MAKER}-1a2b3c4d"
+const LANE = "lane-1a2b3c4d"
+
+/// What bash prints for `line` with those of `fns` that the runner's `script` has, over a folder of its own as `W`.
+fn runner_says(script: string, fns: List<string>, line: string) -> string {
+    let at = "${env("PWD") ?? "."}/build/client-first/${now_ns()}"
+    defer cleared(at)
+    let _ = make_dirs(at) catch e -> { return e.describe().message }
+    let taken = fns.map((f) -> "/^${f}() .*}$/p; /^${f}() {[^}]*$/,/^}/p").join("; ")
+    let run = run_of(
+        "bash",
+        ["-c", "eval \"$(sed -n '${taken}' src/remote/host/${script})\"; W=${at}; ${line}"],
+    ) catch why -> { return why }
+    printed(run) catch why -> why
+}
+
+/// What a runner that is promised to a landing says to a place asked by `lane` while `beside` is there.
+fn asked_by(lane: string, beside: string = "") -> string {
+    runner_says(
+        "there.sh",
+        ["promised", "promise", "crowded", "refused"],
+        "ROOM=1; said() { echo \"$1\"; }; held() { echo '${beside}'; }; promise landing 60 >/dev/null; if refused ${lane} 7 share; then echo given; fi",
+    )
+}
+
+fn goes_first(lane: string, only: RemoteName? = null) -> bool {
+    RemoteSeeker {
+        lane: RemoteLane { id: RemoteLaneId(lane), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        only: only,
+    }.goes_first()
+}
+
+spec "the maker of a client" {
+    then "is given a place that is promised to a landing, as no lane is" { same("${asked_by(MAKER).trim()} ${asked_by(LANE).trim()}", "given Full") }
+    then "is given none beside a run that stands" { same(asked_by(MAKER, "landing whole 1 1").trim(), "Full") }
+    then "is the first a runner takes from the queue, the lanes after it in their order" {
+        same(
+            runner_says(
+                "boot.sh",
+                ["asked_in_line"],
+                "printf '1\\trefs/heads/%s\\n' warmq/b/share/1/1 warmc/a/share/1/1 warmq/${MAKER}/share/1/1 warmq/c/whole/1/1 > $W/q.next; asked_in_line",
+            ).trim(),
+            "${MAKER}/share/1/1\nb/share/1/1\nc/whole/1/1",
+        )
+    }
+    then "sees such a runner as free to it, and has the next place on every other kept for it" {
+        let status = RemoteStatus {
+            lanes: [],
+            free_mb: 1,
+            disk_mb: null,
+            load: "0",
+            left_s: null,
+            leaving: false,
+            promised: "landing",
+        }
+        let away = (lane: string) -> promised_away(status, RemoteLaneId(lane))
+        same(
+            "${away(MAKER)} ${away(LANE)} ${goes_first(MAKER)} ${goes_first(LANE)} ${goes_first(MAKER, RemoteName("p1"))}",
+            "false true true false false",
+        )
+    }
+}
