@@ -2,12 +2,13 @@
 //! closure value, and where a call site inside a closure stands under the site of the closure itself.
 use fitted.mod.{AvraArgs}
 use @std.ir.{Layout, Reg}
-use @std.syntax.{SyntaxLowered}
+use @std.syntax.{FN, SyntaxLowered, SyntaxType}
 use avra.{AvraParam, AvraSeat, parse_avra_rule_id_ident}
 use calls.{AvraCallSite}
 use instance_owed.{AvraLowering as OwedLowering}
-use items.{AvraSymbol}
-use layouts.{SHARED, avra_layout, avra_seat_writes}
+use features.closures.voices.{closure_misread}
+use items.{AvraSymbol, AvraVoice, avra_shown}
+use layouts.{SHARED, avra_layout, avra_seat_writes, avra_unmarked}
 use kernel.{AvraLowering as KernelLowering}
 use ridden.{AvraLowering as RiddenLowering}
 use lowers.{
@@ -40,11 +41,38 @@ fn pronounced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if cx.pronouns.has(e) { cx.closed(e, [], args[0], pronoun: true) } else { cx.operand(e, args[0]) }
 }
 
+/// Why a closure whose binders are of the types `binders` cannot be called as a fn of `seats`: it was typed by another
+/// closure's reading, and would read what it is handed as what it is not. One whose binders are `taken` from its one seat's
+/// members has that seat alone; any other has a binder a seat, each of its type. None where the two agree, or a type is open.
+export fn seats_strange(binders: List<SyntaxType>, seats: List<SyntaxType>, taken: bool) -> AvraVoice? {
+    let wanted = if taken { 1 } else { binders.length }
+    if seats.length != wanted { return closure_misread("${wanted} seat(s)", "${seats.length}") }
+    if taken { return null }
+    [closure_misread("`${avra_shown(b)}`", "`${avra_shown(s)}`") for i, b in binders for s in [avra_unmarked(seats[i])] if !b.open() && !s.open() && avra_unmarked(b) != s]
+        .first()
+}
+
 export impl AvraLowering {
+    /// Why the closure `e` over `params`, its binders `taken` from its one seat's members or not, is misread: none where it is
+    /// read as typing left it, binds nothing and so reads nothing, or is typed as no fn.
+    fn closure_strange(e: int, params: List<int>, taken: bool) -> AvraVoice? {
+        let t = self.fn_type_of(e)
+        if t.head() != FN || params.is_empty() { return null }
+        seats_strange(
+            params.map((p) -> self.type_of(self.seat_named(p) ?? p)),
+            t.args().take(t.args().length - 1),
+            taken,
+        )
+    }
+
     /// The binders the closure `e` over `params` takes its one seat's members by, as typing found it offered them; none
-    /// where it takes its seats as written.
+    /// where it takes its seats as written. It is held to the fn it is typed as, so none
+    /// reads what it is handed as what it is not.
     fn offering_of(e: int, params: List<int>) -> List<int>? {
-        if self.file.types.offered.get(e) ?? false { params } else { null }
+        let taken = self.file.types.offered.get(e) ?? false
+        let strange = self.closure_strange(e, params, taken)
+        if strange != null { let _ = self.refuse(e, strange!) }
+        if taken { params } else { null }
     }
 
     /// The cells of the seats of the closure `e`, over `params`, that its fn type writes through and that ride in registers, in

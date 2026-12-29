@@ -1,7 +1,8 @@
 // The offer: a lambda whose binders write no type and each name a member of the one record its seat holds takes those
 // members by name — its one seat that record.
-use @std.test.{same}
-use tests.prelude_support.{prelude_built}
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built, prelude_verbs}
+use types.{mistyped_in, prelude_layer}
 
 /// A record, and a fn handing one to the fn it is given.
 const PAIRED: string = "type P = { a: int, b: string }\n\nfn run(f: fn(P) -> int) -> int { f(P { a: 1, b: \"xy\" }) }\n\n"
@@ -19,4 +20,73 @@ spec "offer — what is not offered" {
     then "one binder naming no member is the record" { same(refused_in("let _ = run((p) -> p.a)\n"), "") }
     then "`it` is the record" { same(refused_in("let _ = [P { a: 1, b: \"x\" }].map(it.a).length\n"), "") }
     then "a binder that writes its type takes its seat as written" { same(refused_in("let _ = run((p: P) -> p.a)\n"), "") }
+}
+
+/// A fn handing a record to one that may fail, whose answer alone says `T`.
+const FAILING: string = "type P = { a: int, b: string }\n\nfn may<T>(f: fn(P) -> Result<T, string>) -> T? { null }\n\nfn failed() -> Result<string, string> { .Err(\"a\") }\n\n"
+
+/// The variants the prelude gives `Result`.
+const OK_AND_ERR: string = "@variant\nfn Ok<T, E>(r: Result<T, E>, value: T) -> Result<T, E> {}\n@variant\nfn Err<T, E>(r: Result<T, E>, error: E) -> Result<T, E> {}"
+
+/// What the program `FAILING` then `main` refuses.
+fn failing(main: string) -> string {
+    mistyped_in(FAILING + main, [prelude_layer(prelude_verbs({"verbs/Result.av": OK_AND_ERR}))])
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+spec "offer — a lambda whose seat answers a `Result`" {
+    then "its answer is the ok side" {
+        all_of(
+            [
+                same(failing("let n: int? = may((a) -> a)\n"), ""),
+                same(failing("let n: int? = may((a) -> 204)\n"), ""),
+                same(failing("let n: string? = may((a, b) -> b)\n"), ""),
+            ],
+        )
+    }
+    then "and it may hand a failure on" { same(failing("let n: string? = may((b) -> failed()?)\n"), "") }
+    then "an answer that is no ok side is refused" {
+        same(
+            failing("let n: int? = may((a) -> \"x\")\n"),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "offer — a binder whose use says its type" {
+    then "still names a member" {
+        all_of(
+            [
+                same(refused_in("let _ = run((a) -> P { a: a, b: \"\" }.a)\n"), ""),
+                same(failing("let n: P? = may((a) -> P { a: a, b: \"\" })\n"), ""),
+            ],
+        )
+    }
+    then "is the record where its use is of the record, though a member has its name" {
+        let whole = "fn whole(p: P) -> int { p.a }\n"
+        all_of(
+            [
+                same(refused_in("${whole}let _ = run((a) -> whole(a))\n"), ""),
+                same(
+                    refused_in(
+                        "${whole}let _ = [P { a: 1, b: \"\" }].map((a) -> whole(a)).length\n",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "is refused where the member is of another" {
+        same(
+            refused_in("let _ = run((b) -> P { a: b, b: \"\" }.a)\n"),
+            "this is `fn(int) -> int`, and `fn(P) -> int` is wanted here — the two cannot be one",
+        )
+    }
+    then "one written of the member's type takes its seat as written" {
+        same(
+            refused_in("let _ = run((a: int) -> a)\n"),
+            "this is `fn(int) -> int`, and `fn(P) -> int` is wanted here — the two cannot be one",
+        )
+    }
 }

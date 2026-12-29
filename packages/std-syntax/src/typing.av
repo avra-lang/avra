@@ -1285,8 +1285,12 @@ impl SyntaxSolving {
     /// takes, so it is filled the other way — and the answer fills the answer wanted; a fn with seats past those wanted
     /// fills it only where each of them is defaulted, as each past a seat that takes the rest is.
     mut fn fn_fitted(e: int, have: int, haves: List<int>, wants: List<int>) -> bool {
-        let offer = self.offer_of(have)
-        if offer != null && self.offers_into(offer!, haves, wants) { return self.offer_fitted(e, offer!, haves, wants) }
+        let offer = self.offer_of(have, haves)
+        if offer != null && self.offers_into(offer!, haves, wants) {
+            if !self.offer_fitted(e, offer!, haves, wants) { return false }
+            self.terms.rehoused(have, self.terms.made(FN, [wants[0], haves.last()!]))
+            return true
+        }
         if wants.any((w) -> self.named_seat(w) != null) || self.spreads_fixed(haves, wants) { return self.named_fitted(e, haves, wants) }
         let seats = haves.length - 1
         let given = wants.length - 1
@@ -1316,42 +1320,46 @@ impl SyntaxSolving {
         fits
     }
 
-    /// The function literal `e`, where its rule names binders it may take a record's members by: filed by its slot's term,
-    /// with each binder's name, so a fill of it can ask.
+    /// The function literal `e`, where its rule names binders it may take a record's members by, each written as its name
+    /// alone: filed by its slot's term, with each binder's name, so a fill of it can ask.
     mut fn offer_at(e: int, typing: SyntaxTyping) {
         let hops = typing.offers.get_any(self.tree.rule_of(e)) ?? []
         if hops.is_empty() { return }
-        let binders = hops.fold(
-            [e],
-            (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)],
-        )
+        let holders = self.tree.along_hops(e, hops.take(hops.length - 1), self.near)
+        if hops.length > 1 && holders.any((h) -> self.tree.lone_node(h) == null) { return }
+        let binders = [b for h in holders for b in self.reached(h, hops.last()!)]
         self.offering.set(
             self.slots[e],
             SyntaxOffer { at: e, binders: binders, names: binders.map((b) -> self.tree.text_of(b)) },
         )
     }
 
-    /// The literal whose type `have` is, where its binders may take a record's members by name.
-    fn offer_of(have: int) -> SyntaxOffer? {
+    /// The literal of seats and answer `haves` whose type `have` is, where its binders may take a record's members by name:
+    /// its seats are its binders' still. Two literals one seat takes are of one type, so one of no binder is the first of them
+    /// not yet taken by name.
+    fn offer_of(have: int, haves: List<int>) -> SyntaxOffer? {
         let root = self.terms.root(have)
-        [o for k, o in self.offering if self.terms.root(k) == root].first()
+        let seats = haves.take(haves.length - 1).map((s) -> self.terms.root(s))
+        let own = [o for k, o in self.offering if self.terms.root(k) == root && o.binders.map((b) -> self.terms.root(self.slots[b])) == seats]
+        own.find((o) -> !self.offered.contains(o.at)) ?? own.first()
     }
 
-    /// Whether the literal `o`, of seats and answer `haves`, takes the members of the one seat of `wants` by name: no
-    /// binder a type written, and each binder naming a member of that seat's type — or, of two binders or more where the
-    /// type is known whole, one at least, the rest then absent members. A literal naming nothing takes no member of a record.
+    /// Whether the literal `o`, of seats and answer `haves`, takes the members of the one seat of `wants` by name: each
+    /// binder naming a member of that seat's type — or, of two binders or more where the type is known whole, one at least, the
+    /// rest then absent members. What a binder's use says of it is no type written, but one used as the record itself is
+    /// the record. A literal naming nothing takes no member of a record.
     fn offers_into(o: SyntaxOffer, haves: List<int>, wants: List<int>) -> bool {
-        if wants.length != 2 || haves.length - 1 != o.names.length { return false }
-        if haves.take(o.names.length).any((s) -> self.terms.head(s) != null) { return false }
+        if wants.length != 2 { return false }
         let head? = self.terms.head(wants[0]) else { return false }
         if o.names.is_empty() { return self.terms.facts.record(head) }
+        if o.names.length == 1 && self.terms.head(haves[0]) == head && !self.offered.contains(o.at) { return false }
         let named = o.names.filter((n) -> self.terms.facts.members(head, n).any(it.property)).length
         named == o.names.length ||
             o.names.length > 1 && named > 0 && self.terms.facts.complete(head)
     }
 
     /// The literal `o`, of seats and answer `haves`, filling the one seat of `wants` by its members: each binder the
-    /// member it names, and its answer the answer wanted. The literal is a function of that one seat after.
+    /// member it names, and its answer the answer wanted.
     mut fn offer_fitted(e: int, o: SyntaxOffer, haves: List<int>, wants: List<int>) -> bool {
         let head = self.terms.head(wants[0])!
         for i, n in o.names {
@@ -1363,7 +1371,6 @@ impl SyntaxSolving {
         }
         if self.answer_fitted(e, haves.last()!, wants.last()!) != null { return false }
         if !self.offered.contains(o.at) { self.offered.push(o.at) }
-        self.terms.rehoused(self.slots[o.at], self.terms.made(FN, [wants[0], haves.last()!]))
         true
     }
 
@@ -1446,16 +1453,12 @@ impl SyntaxSolving {
             return self.defaulted(e, slot, given, defaults)
         }
         if head == self.terms.head(given) {
-            let offer = self.offer_of(slot)
-            if offer != null &&
-                self.offers_into(offer!, self.terms.arguments(given), self.terms.arguments(slot)) {
-                let _ = self.offer_fitted(
-                    e,
-                    offer!,
-                    self.terms.arguments(given),
-                    self.terms.arguments(slot),
-                )
-                return
+            let haves = self.terms.arguments(given)
+            let wants = self.terms.arguments(slot)
+            let offer = self.offer_of(slot, haves)
+            if offer != null && self.offers_into(offer!, haves, wants) {
+                if self.terms.head(haves.last()!) == null { let _ = self.terms.unified(haves.last()!, wants.last()!) }
+                return if !self.offer_fitted(e, offer!, haves, wants) { self.missed(e, self.terms.met(given, slot)) }
             }
             self.checked_by(given, slot)
             return self.filled(e, given, slot)
@@ -1561,10 +1564,7 @@ impl SyntaxSolving {
     mut fn pinned(at: int, holder: int, params: List<int>, typing: SyntaxTyping) {
         let hops = typing.pinning.get_any(self.tree.rule_of(holder)) ?? []
         if hops.is_empty() { return }
-        let written = hops.fold(
-            [holder],
-            (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)],
-        )
+        let written = self.tree.along_hops(holder, hops, self.near)
         for i, t in written { if i < params.length { self.joined(t, params[i], self.written(t)) } }
     }
 
@@ -2090,11 +2090,7 @@ impl SyntaxSolving {
         self.giving(chosen.params, m.given)
         let hops = self.pinning.get_any(self.tree.rule_of(e)) ?? []
         if !hops.is_empty() && !m.params.is_empty() {
-            let written = hops.fold(
-                [e],
-                (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)],
-            )
-            for i, at in written {
+            for i, at in self.tree.along_hops(e, hops, self.near) {
                 if i < m.params.length {
                     let slot = chosen.params.get(m.params[i]) ?? -1
                     if slot >= 0 { self.joined(at, slot, self.written(at)) }
