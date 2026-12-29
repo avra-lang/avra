@@ -3,6 +3,7 @@
 use @std.io.{is_file, make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.process.{this_program}
+use @std.test.{HostKind}
 use @std.time.{secs, sleep}
 use commands.land.{LandSuites, PROOF_MINUTES, suites_judged}
 use commands.land_apart.{ran_apart, runs_ended}
@@ -93,7 +94,12 @@ export fn looks_here() -> Result<string, string> {
             [LandLook { word: .Passed, tree: tree, of: f } for f in asked if !stands(f)],
         )
     }
-    let groups = by_schedule(asked.filter(stands(it)))
+    let groups = by_schedule(
+        asked.filter(stands(it)),
+        (f) -> HostKind.after_landing(
+            joined_path(lane.root, "${RemotePackage(f.package).dir()}/${f.file}"),
+        ),
+    )
     if groups.is_empty() { return .Ok("no file is to be looked at again") }
     let at = LooksAt { lane: lane, main: main, tree: tree, tip: tip, trunk: trunk }
     let each = [at.looked_at(g, looks.said.length) for g in groups]
@@ -105,18 +111,18 @@ export fn looks_here() -> Result<string, string> {
 type LooksAt = { lane: RemoteLane, main: string, tree: WispTree, tip: string, trunk: bool }
 
 impl LooksAt {
-    /// The files of `group` run, and what each came to said, but for one owed anew since `begun` lines were. One red under a schedule is
-    /// run under it once more, and what that comes to is said in its place.
+    /// The files of `group` run, and what each came to said, but for one owed anew since `begun` lines were. One red of a
+    /// group that waits is run once more, and what that comes to is said in its place.
     fn looked_at(group: ScheduledLooks, begun: int) -> LandSuites {
-        let first = self.ran(group.files, group.schedule)
+        let first = self.ran(group.files, group)
         let came = self.came(first, group.schedule)
-        let red = if group.schedule == null || !self.trunk { [] } else { came.filter(it.word is .Red) }
+        let red = if !group.waits || !self.trunk { [] } else { came.filter(it.word is .Red) }
         looks_said(
             self.main,
             looks_at(self.main).still(begun, came.filter((l) -> !red.contains(l))),
         )
         if red.is_empty() { return first }
-        let second = self.ran(red.map(it.of), group.schedule)
+        let second = self.ran(red.map(it.of), group)
         let again = self.came(second, group.schedule)
         looks_said(self.main, looks_at(self.main).still(begun, again))
         let turned = not_twice_told(red, again)
@@ -124,29 +130,29 @@ impl LooksAt {
         second
     }
 
-    /// `files` run, those under a schedule over runners as they stand free: what found none is asked for again until a row runs, `SPARE_TURNS`
+    /// `files` of `group` run, those of one that waits over runners as they stand free: what found none is asked for again until a row runs, `SPARE_TURNS`
     /// times at the most.
-    fn ran(files: List<SpecLook>, schedule: int?) -> LandSuites {
-        mut suites = self.ran_once(files, schedule)
-        if schedule == null || !self.trunk { return suites }
+    fn ran(files: List<SpecLook>, group: ScheduledLooks) -> LandSuites {
+        mut suites = self.ran_once(files, group)
+        if !group.waits || !self.trunk { return suites }
         for _turn in 1..SPARE_TURNS {
             let left = unrun(files, suites.each)
             if left.is_empty() || row_runs(self.main) { break }
             sleep(secs(SPARE_S))
-            let more = self.ran_once(left, schedule)
+            let more = self.ran_once(left, group)
             suites = more with { each: suites.each.concat(more.each) }
         }
         let left = unrun(files, suites.each).length
         if left > 0 {
             println(
-                "    ${left} of ${files.length} file(s) not run under schedule ${schedule!}, as a row runs or no runner stands free: they stay owed",
+                "    ${left} of ${files.length} file(s) not run${if group.schedule == null { "" } else { " under schedule ${group.schedule!}" }}, as a row runs or no runner stands free: they stay owed",
             )
         }
         suites
     }
 
-    /// `files` run in one line: one under a schedule is not begun while a row runs.
-    fn ran_once(files: List<SpecLook>, schedule: int?) -> LandSuites {
+    /// `files` of `group` run in one line: one of a group that waits is not begun while a row runs.
+    fn ran_once(files: List<SpecLook>, group: ScheduledLooks) -> LandSuites {
         let left = by_package(files)
         let suites = suites_judged(
             LandOwed {
@@ -160,8 +166,8 @@ impl LooksAt {
             LOOK_RUNNERS,
             PROOF_MINUTES * 60 * 1000,
             looks: left,
-            schedule: schedule,
-            gives_way: () -> schedule != null && self.trunk && row_runs(self.main),
+            schedule: group.schedule,
+            gives_way: () -> group.waits && self.trunk && row_runs(self.main),
         )
         if suites.expired { println("    ${runs_ended(self.lane)}") }
         suites
