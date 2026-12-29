@@ -8,6 +8,7 @@ use @std.ir.{Ins}
 use items.{AvraSourceFile, AvraSymbol, META}
 use code_widths.{AvraPackage as WidthsPackage}
 use package.{AvraPackage, AvraSources}
+use pieces.{unit_id}
 use @std.test.{case_files, facts, same}
 
 /// `@std/meta`'s `code_hash`, as the program reads it.
@@ -179,7 +180,38 @@ fn digest_reads() -> string {
     "${if reads <= FILES + runs.length { "one each" } else { "${reads} of ${FILES} files in ${runs.length} runs" }}, ${if was == now { "stood" } else { "moved" }}, ${worked("digests_reached", before).length}"
 }
 
+/// How long the hash is that the image of a program answers of each fn asked, the entry's own first, then a file's it calls,
+/// where its package's manifest says `tool` of it.
+fn answered_by_image(tool: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(
+        EnginePlace.Package("p").at("avra.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n${tool}",
+    )
+    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    real_prelude_listed()
+    let entry = listed_from(
+        [
+            "src/m.av",
+            "use @std.meta.{code_hash}\n\nfn g() -> int { 1 }\n\nexport fn told() -> string { code_hash(g) ?? \"\" }\n",
+            "src/main.av",
+            "use @std.meta.{code_hash}\nuse m.{told}\n\nfn f() -> int { 2 }\n\nlet _ = \"\${code_hash(f) ?? \"\"}\${told()}\"\n",
+        ],
+    ).last()!
+    let own = P.entry_read(entry, null).unit.relocations.map((r) -> unit_id(r.target.spelled()))
+    let answered = P.codes_answered(entry, null)
+    let others = [h for of, h in answered if !own.contains(of)]
+    "${own.map((of) -> "${answered.get(of)?.length ?? -1}").join(" ")}, ${others.map("${it.length}").join(" ")}"
+}
+
 spec "code hash — answered by the program" {
+    then "a tool's image answers nothing of what its own program asks, which its build tells, and any other answers all" {
+        same(
+            "${answered_by_image("")} / ${answered_by_image("\n[tool]\nas_site = true\n")}",
+            "64, 64 / 0, 64",
+        )
+    }
     then "a declared fn's hash is answered as text" {
         same(
             "${hashed("fn f(n: int) -> int { n + 1 }\n\nlet _ = code_hash(f)\n").split(" ")[0].length}",

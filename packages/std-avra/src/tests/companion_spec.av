@@ -10,6 +10,7 @@ use features.annotations.generated.{AvraGenerated, AvraMade, AvraTemplateRun, ge
 use package.{AvraPackage, AvraSources}
 use tests.prelude_support.{real_prelude_listed}
 use homes.{PRELUDE}
+use items.{AvraModulePath, AvraSourceFile}
 
 /// `@std.meta` as a generator reads it: a directive declares.
 const MADE_META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
@@ -302,4 +303,67 @@ spec "companion — a name of its generator's module it does not read" {
     then "an import added to that file works it no more" { same(companions_again("src/gen.av", "use @std.meta.{Declares}\n${HELPED_GEN}"), "0") }
 
     then "a file added to that module works it no more" { same(companions_again("src/more.av", "fn more() -> int { 2 }\n"), "0") }
+}
+
+/// What stands where a name is respelled in what the generator makes of the annotated type, being `made`, all of it its template's own text:
+/// its file and the site's each declare `helped` and `W`.
+fn respelled_of(made: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> gen_made(made))
+    let theirs = "\nfn helped() -> int { 7 }\n\ntype W = { a: int }\n"
+    let p = sites_listed({"src/t.av": MADE_T + theirs}, {"src/gen.av": MADE_GEN + theirs})
+    let c = p.companion(
+        AvraSourceFile.Written("src/t.av"),
+        AvraModulePath { package: "@q.gen", path: [] },
+    )
+    c.respelled.map((r) -> c.made.substring(r.at, r.at + r.name.length)).join(" ")
+}
+
+spec "companion — what one made declaration gives another" {
+    then "a name none of them declares is its template's file's" {
+        same(
+            respelled_of(
+                "impl W {\n    fn m() -> int { helped() }\n}\n\nimpl T {\n    fn further() -> int { helped() }\n}\n",
+            ),
+            "W helped helped",
+        )
+    }
+    then "a fn made beside its reader is the companion's own" {
+        same(
+            respelled_of(
+                "impl T {\n    fn n() -> int { helped() }\n}\n\nfn helped() -> int { 3 }\n",
+            ),
+            "",
+        )
+    }
+    then "a type made beside its `impl` is the companion's own" { same(respelled_of("impl W {\n    fn m() -> int { 1 }\n}\n\ntype W = { b: int }\n"), "") }
+}
+
+/// The items whose names are found again where a field of the first of the two types that ask is renamed.
+fn names_found_again() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (a) -> gen_made(
+            "export type ${if a.site.contains("type T") { "V" } else { "X" }} = { of: ${if a.site.contains("moved") { "int" } else { "string" }} }\n\nexport type Still${if a.site.contains("type T") { "V" } else { "X" }} = { of: int }\n",
+        ),
+    )
+    let both = MADE_T + "\n@gen\nexport type U = { k: int }\n"
+    let p = sites_listed({"src/t.av": both}, {"src/gen.av": MADE_GEN})
+    let made = () -> p.companion(
+        AvraSourceFile.Written("src/t.av"),
+        AvraModulePath { package: "@q.gen", path: [] },
+    ).made
+    let found = () -> ctx.engine.worked().filter(it.ends_with(".made_item_names")).length
+    let first = made()
+    let before = found()
+    ctx.engine.buffered(
+        EnginePlace.Package("p").at("src/t.av"),
+        both.replace("type T = { k", "type T = { moved"),
+    )
+    if made() == first { return "nothing was made anew" }
+    "${before} found, ${found() - before} again"
+}
+
+spec "companion — an edit that moves one made declaration" {
+    then "finds the names of that one again" { same(names_found_again(), "4 found, 1 again") }
 }

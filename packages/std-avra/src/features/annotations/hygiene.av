@@ -9,9 +9,9 @@
 //! Wand, POPL 1987). A person is shown the written name, never a key: a refusal in a companion is told over the text
 //! as made, its places and its words read back from the keys.
 //!
-//! COST: per companion, one parse and one resolve of its text, and for each name a run reads one lookup of where its
-//! template reads it and one of whether the site's module declares it — linear in the text, never a read of every name
-//! that module declares; a companion whose site hides no name its runs read is its made text.
+//! COST: one parse and one resolve of each item made whose text moved, never of the companion whole; and for each
+//! name read in runs of one template's file, one lookup of where that template reads it and one of whether the site's
+//! module declares it. A companion whose site hides no name its runs read is its made text.
 //!
 //! THE STRONGER FORM, NOT TAKEN: the tool writing the encoded `Node` tree, so the compiler weaves it — every name of a
 //! template apart from every fill by construction, no run told across the tool's crossing. It owes a codec for `Node`
@@ -19,10 +19,10 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{in_force}
 use @std.engine.marks.{question, whole}
-use @std.meta.{TemplateHome, Woven}
+use @std.meta.{Woven}
 use @std.syntax.{SyntaxTree}
 use @std.text.{codepoints}
-use avra.{NAME_MORE, NAME_PAST, parsed_with}
+use avra.{AVRA, NAME_MORE, NAME_PAST, parsed_with}
 use avra_text.{grammars_declared}
 use declarations.{AvraRefusal}
 use features.annotations.voices.{companion_unreached, homeless_template}
@@ -39,7 +39,7 @@ use items.{
     declared_by,
     statements,
 }
-use names.{AvraNamed, avra_resolved}
+use names.{AVRA_SCOPING, AvraNamed, avra_resolved}
 use package.{
     AvraPackage,
     AvraPart,
@@ -84,6 +84,21 @@ type AvraHidden = { at: int, name: string, key: string, scoped: AvraScoped }
 /// written in, its key, whether the site's module declares it, where that template reads it, and whether it is a mark over a
 /// declaration, which is told as it is read and never respelled.
 type AvraRunName = { at: int, name: string, home: string, key: string, declared: bool, read: AvraTemplateRead, mark: bool }
+
+/// The names of one item of a made text: those its outermost level gives what stands beside it, what it declares, each
+/// name it reads and does not itself bind, the type and the trait each `impl` of it names, which its head reads and no
+/// body does, and each mark it wears.
+@Encoded
+type AvraMadeNames = {
+    gives: List<string>,
+    declares: List<string>,
+    reads: List<AvraNamed>,
+    heads: List<AvraNamed>,
+    worn: List<AvraNamed>,
+}
+
+/// A name a made text reads, or wears as a mark.
+type AvraMadeRead = { named: AvraNamed, mark: bool }
 
 /// Where a template's own text reads a name: by the import or declaration of the file it was written in; from nowhere,
 /// the name being the companion's own; its home package not imported by the generators' written files (`Unreached`); or
@@ -217,41 +232,56 @@ export impl AvraPackage {
 
     /// Each name the text `made` of the companion of `file` reads, or wears as a mark, in a run of a template written elsewhere, in order:
     /// where it stands, its template's file, its key, whether the site's module declares it, and where that template
-    /// reads it. The runs stand in order and apart, as the names do, so one pass meets each name with its run.
+    /// reads it, the last three told once a name of a home. The runs stand in order and apart, as the names do, so one pass
+    /// meets each name with its run.
     fn run_names(file: AvraSourceFile, from: AvraModulePath, made: Woven) -> List<AvraRunName> {
-        let runs = made.runs.map(
-            (r) -> r with { home: TemplateHome(self.home_placed(from, r.home.of)) },
-        )
         let own = self.in_package(file).shown()
-        let homes = runs.map(it.home.of).distinct()
-        let t = parsed_with(made.text, self.words(file).concat(grammars_declared(made.text)))
-        let worn = marks_written(t)
-        mut marks: Map<int, bool> = {}
-        for m in worn { marks.set(m.span.from, true) }
+        let homes = made.runs.map(it.home.of).distinct()
+        let placed = homes.map((h) -> self.home_placed(from, h))
+        let numbered = placed.distinct()
+        mut told: Map<string, AvraRunName> = {}
         mut out: List<AvraRunName> = []
         mut next = 0
-        for n in names_read(t).concat(worn).sorted_by_key(it.span.from) {
-            let name = n.name
-            let at = n.span
-            while next < runs.length && runs[next].to < at.to { next = next + 1 }
-            if next == runs.length { break }
-            let run = runs[next]
-            if at.from < run.from { continue }
-            if run.home.of == own { continue }
-            out.push(
-                AvraRunName {
-                    at: at.from,
-                    name: name,
-                    home: run.home.of,
-                    key: companion_key(name, homes.index_of(run.home.of) ?? 0),
-                    declared: self.site_declares(file, name),
-                    read: self.template_read(file, from, run.home.of, name),
-                    mark: marks.has(at.from),
-                },
-            )
+        for r in self.made_reads(made.text, self.words(file).concat(grammars_declared(made.text))) {
+            let n = r.named
+            while next < made.runs.length && made.runs[next].to < n.span.to { next = next + 1 }
+            let run? = made.runs.get(next) else { break }
+            if n.span.from < run.from { continue }
+            let home = placed[homes.index_of(run.home.of)]
+            if home == own { continue }
+            let key = companion_key(n.name, numbered.index_of(home))
+            let known = told.get(key) ?? AvraRunName {
+                at: 0,
+                name: n.name,
+                home: home,
+                key: key,
+                declared: self.site_declares(file, n.name),
+                read: self.template_read(file, from, home, n.name),
+                mark: false,
+            }
+            told.set(key, known)
+            out.push(known with { at: n.span.from, mark: r.mark })
         }
         out
     }
+
+    /// Each name the made text `text`, read with the block words `words`, reads and does not itself bind, and each mark it
+    /// wears, in the order they stand: found an item at a time, so a declaration made as it was is read again by nobody.
+    fn made_reads(text: string, words: List<string>) -> List<AvraMadeRead> {
+        let cut = AVRA
+            .read_items(text, words, (t) -> self.item_tree(t, words))
+            .map((p) -> AvraSpan { from: p.item.from, to: p.item.to })
+        let cuts = if cut.is_empty() { [AvraSpan { from: 0, to: text.length }] } else { cut }
+        let found = cuts.map((c) -> self.made_item_names(text.substring(c.from, c.to), words))
+        let given = named_once(found.flat_map(it.gives))
+        let declared = named_once(found.flat_map(it.declares))
+        [r with { named: r.named.moved(c.from) } for i, c in cuts for r in found[i].made_reads(given, declared)]
+    }
+
+    /// The names of an item of a made text.
+    @question
+    @whole("block words come and go with the grammars a file reads, and one that does cuts every text again")
+    fn made_item_names(text: string, words: List<string>) -> AvraMadeNames { names_of(self.item_tree(text, words)) }
 
     /// The home `home` a tool of the generators' module `from` spelled, as a package is named here: a tool reads a package no
     /// `use` names by its own name under a name of the tools' (`tool_site_name`); any other home itself.
@@ -315,15 +345,60 @@ fn site_home(p: string, home: string) -> string? {
     "${p}/${rest}"
 }
 
-/// Each name the text of the tree `t` reads and does not itself bind: each reference, and the type and the trait each
-/// `impl` names, which its head reads and no body does.
+/// Each name the text of the tree `t` reads and does not itself bind, in the order they stand.
 fn names_read(t: SyntaxTree) -> List<AvraNamed> {
-    let own = [d.name! for s in statements(t) for d in [declared_by(s)] if d.kind != .Impl && d.name != null]
-    let heads = [n! for s in statements(t) for i in [s.decl()?.impl_()] if i != null for h in [i!.head(), i!.target()] for n in [h?.ident()] if n != null && !own.contains(n!.written())]
-    [AvraNamed { name: r.reference.name, span: AvraSpan { from: at!.from, to: at!.to } } for r in avra_resolved(t) if !r.implicit && r.definition < 0 for at in [t.span_of(r.reference.at)] if at != null]
-        .concat(
-            [AvraNamed { name: n.written(), span: AvraSpan { from: at!.from, to: at!.to } } for n in heads for at in [t.span_of(n.at)] if at != null],
-        )
+    let names = names_of(t)
+    names.read_past({}, named_once(names.declares))
+}
+
+/// The names of the text the tree `t` holds.
+fn names_of(t: SyntaxTree) -> AvraMadeNames {
+    AvraMadeNames {
+        gives: t.outermost(AVRA_SCOPING),
+        declares: [d.name! for s in statements(t) for d in [declared_by(s)] if d.kind != .Impl && d.name != null],
+        reads: [AvraNamed { name: r.reference.name, span: at! } for r in avra_resolved(t) if !r.implicit && r.definition < 0 for at in [span_at(t, r.reference.at)] if at != null],
+        heads: [AvraNamed { name: n!.written(), span: at! } for s in statements(t) for i in [s.decl()?.impl_()] if i != null for h in [i!.head(), i!.target()] for n in [h?.ident()] if n != null for at in [span_at(t, n!.at)] if at != null],
+        worn: marks_written(t),
+    }
+}
+
+impl AvraMadeNames {
+    /// Each name it reads that nothing beside it answers, in the order they stand: neither a name of `given`, what each
+    /// item of its text gives the others, nor, of an `impl`'s head, one of `declared`.
+    fn read_past(given: Map<string, bool>, declared: Map<string, bool>) -> List<AvraNamed> {
+        self
+            .reads
+            .filter((n) -> !given.has(n.name))
+            .concat(self.heads.filter((n) -> !declared.has(n.name)))
+            .sorted_by_key(it.span.from)
+    }
+
+    /// Those, and each mark it wears, in the order they stand.
+    fn made_reads(given: Map<string, bool>, declared: Map<string, bool>) -> List<AvraMadeRead> {
+        self
+            .read_past(given, declared)
+            .map((n) -> AvraMadeRead { named: n, mark: false })
+            .concat(self.worn.map((n) -> AvraMadeRead { named: n, mark: true }))
+            .sorted_by_key(it.named.span.from)
+    }
+}
+
+impl AvraNamed {
+    /// It, `by` octets on.
+    fn moved(by: int) -> AvraNamed { self with { span: AvraSpan { from: self.span.from + by, to: self.span.to + by } } }
+}
+
+/// Where the node `at` of the tree `t` stands in its text; none for one of no octets.
+fn span_at(t: SyntaxTree, at: int) -> AvraSpan? {
+    let s? = t.span_of(at) else { return null }
+    AvraSpan { from: s.from, to: s.to }
+}
+
+/// The names `names`, each once, as what is asked by name.
+fn named_once(names: List<string>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for n in names { out.set(n, true) }
+    out
 }
 
 /// Each mark a statement of the tree `t` wears, by its word, and where that stands with its `@`.
@@ -352,11 +427,7 @@ fn companion_key(name: string, at: int) -> string { "${name}\$h${at}" }
 
 /// Each name the value written as `text` reads, `words` the block words its file reads, in the order they stand.
 export fn value_names(text: string, words: List<string>) -> List<AvraNamed> {
-    names_read(parsed_with(VALUE_OF + text, words))
-        .map(
-            (n) -> n with { span: AvraSpan { from: n.span.from - VALUE_OF.length, to: n.span.to - VALUE_OF.length } },
-        )
-        .sorted_by_key(it.span.from)
+    names_read(parsed_with(VALUE_OF + text, words)).map(it.moved(-VALUE_OF.length))
 }
 
 /// What a value stands after, read as a statement: a const no writer names.

@@ -7350,16 +7350,6 @@ int64_t avra_str_index_of(const char* s, const char* needle) {
     return at ? (int64_t)(at - s) : -1;
 }
 
-// UTF-8 characters, not bytes: continuation bytes (10xxxxxx) belong
-// to the character before them. What alignment measures.
-int64_t avra_str_codepoint_count(const char* s) {
-    int64_t n = 0;
-    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
-        if ((*p & 0xC0) != 0x80) n++;
-    }
-    return n;
-}
-
 // The byte at `i` as a code — a trap past the text, worded like a
 // list's. The bound is the header's length: a scan that reads
 // every byte costs one load per byte.
@@ -7970,31 +7960,6 @@ const char* avra_selfhost_read_file(const char* path) {
     return text;
 }
 
-// The text written whole, through a sibling temp file named for
-// this process and a rename, so a reader never sees a half-written
-// file and two writers never share a temp. 0 done, -errno refused.
-static int64_t write_whole(const char* path, const char* content) {
-    size_t n = strlen(path);
-    char* tmp = (char*)had(malloc(n + 32));
-    memcpy(tmp, path, n);
-    avra_fmt(tmp + n, 32, ".tmpav%010lld", (long long)getpid());
-    FILE* f = fopen(tmp, "wb");
-    if (!f) { int64_t e = -errno; free(tmp); return e; }
-    // the HEADER's length, never strlen: a text may hold NUL bytes, and
-    // a write that stopped at the first one would truncate in silence
-    size_t len = str_len(content);
-    int64_t status = fwrite(content, 1, len, f) == len ? 0 : -EIO;
-    if (fclose(f) != 0 && status == 0) status = -errno;
-    if (status == 0 && rename(tmp, path) != 0) status = -errno;
-    if (status != 0) remove(tmp);
-    free(tmp);
-    return status;
-}
-
-int64_t avra_selfhost_write_file(const char* path, const char* content) {
-    return write_whole(path, content) == 0;
-}
-
 // ── Streams, and the ONE directory listing ──────────────────────
 // What is left of the io substrate after @std/io took its own C. A
 // package opens, stats, makes and removes; only LISTING stays, because
@@ -8252,29 +8217,6 @@ int64_t avra_io_list(const char* path) {
     return token;
 }
 
-// Every directory along the path made; one already standing is fine,
-// a FILE standing where a directory must is -ENOTDIR.
-static int64_t mkdir_all(const char* path) {
-    size_t n = strlen(path);
-    if (n == 0) return -ENOENT;
-    if (n >= 4096) return -ENAMETOOLONG;
-    char buf[4096];
-    memcpy(buf, path, n + 1);
-    for (size_t i = 1; i <= n; i++) {
-        if (buf[i] != '/' && buf[i] != '\0') continue;
-        char saved = buf[i];
-        buf[i] = '\0';
-        if (mkdir(buf, 0755) != 0) {
-            if (errno != EEXIST) return -errno;
-            struct stat st;
-            if (stat(buf, &st) != 0) return -errno;
-            if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
-        }
-        buf[i] = saved;
-    }
-    return 0;
-}
-
 // ── The process's own life ──────────────────────────────────────
 // What was the PROCESS section is @std/process's own C now
 // (packages/std-process/src/c/std_process.c): the spawn table, the
@@ -8466,28 +8408,6 @@ int64_t avra_exec_self(void* args) {
 }
 
 #endif
-
-// Every directory along the path made, 1 when the whole path stands.
-int64_t avra_mkdir_p(const char* path) {
-    return mkdir_all(path) == 0;
-}
-
-// The directory's entries, newline-joined, in the order the host
-// lists them; "" for a directory that cannot be read. Owned.
-const char* avra_host_list_dir(const char* path) {
-    DIR* d = opendir(path);
-    if (!d) return str_owned("", 0);
-    void* names = avra_array_new();
-    struct dirent* e;
-    while ((e = readdir(d)) != NULL) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-        push_fresh_text(names, e->d_name, strlen(e->d_name));
-    }
-    closedir(d);
-    const char* joined = avra_str_join(names, "\n");
-    avra_rc_release(names);
-    return joined;
-}
 
 // THE CAPTURE: between avra_capture_begin and avra_capture_end, fd 1
 // is a temp file — a child process's output lands there too — and

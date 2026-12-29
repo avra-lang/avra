@@ -6,6 +6,9 @@
 //! WHO WROTE THE OCTETS AND WHO READS THEM MAY BE TWO VERSIONS OF THIS PACKAGE: the first is the one a program names, the
 //! second the compiler's own. So they begin with one value of every shape as their writer tells it (`shapes_told`), and
 //! octets that begin otherwise are read as nothing. No shape is written down apart from the writing of it.
+//!
+//! A QUOTE'S OWN TEXT IS TOLD ONCE in one telling, and by its number wherever the quote stands again: a generator makes few
+//! quotes many times over.
 
 /// What a generator answered: a tree still to weave; a text its own type wove; or several, `between` each two.
 export enum Unwoven {
@@ -34,20 +37,18 @@ impl Unwoven {
         }
     }
 
-    /// It written onto `out`.
-    fn told_to(out: Cell<List<string>>) {
+    /// It written onto `to`.
+    fn told_to(to: Telling) {
         match self {
-            .Tree(n) -> n.told_to(out),
+            .Tree(n) -> n.told_to(to),
             .Text(w) -> {
-                out.push("W")
-                text_to(out, w.text)
-                text_to(out, runs_telling(w.runs))
+                to.text("W", w.text)
+                to.text("", runs_telling(w.runs))
             },
             .Joined(items, between) -> {
-                out.push("J")
-                text_to(out, between)
-                out.push("${items.length};")
-                for i in items { i.told_to(out) }
+                to.text("J", between)
+                to.said("${items.length};")
+                for i in items { i.told_to(to) }
             },
         }
     }
@@ -57,17 +58,27 @@ impl Unwoven {
 export enum UntoldBy { Version, Damage }
 
 /// `made` as `unwoven_told` reads it: every shape once, then a letter for its kind and each text it holds after its length.
-/// The generator stops here where a fill would be taken in part.
-export fn unwoven_telling(made: Unwoven) -> string {
+/// The generator stops here where a fill would be taken in part. Every quote is told whole: what a compiler that knows no
+/// `unwoven_telling_once` reads.
+export fn unwoven_telling(made: Unwoven) -> string { telling_of(made, false) }
+
+/// It, a quote that stands again told by its number.
+export fn unwoven_telling_once(made: Unwoven) -> string { telling_of(made, true) }
+
+fn telling_of(made: Unwoven, again: bool) -> string {
     made.held()
-    shapes_told() + octets_of(made)
+    heads_told()[if again { 0 } else { 1 }] + octets_of(made, again)
 }
 
 /// What `text` tells.
 export fn unwoven_told(text: string) -> Result<Unwoven, UntoldBy> {
-    let head = shapes_told()
-    if !text.starts_with(head) { return .Err(if head.starts_with(text) { UntoldBy.Damage } else { UntoldBy.Version }) }
-    let r = ToldReading { text: text, at: Cell.new(head.length) }
+    let heads = heads_told()
+    let head? = heads.find((h) -> text.starts_with(h)) else {
+        return .Err(
+            if heads.any((h) -> h.starts_with(text)) { UntoldBy.Damage } else { UntoldBy.Version },
+        )
+    }
+    let r = ToldReading { text: text, at: Cell.new(head.length), quotes: Cell.new([]) }
     let made? = r.unwoven(DEEPEST) else { return .Err(UntoldBy.Damage) }
     if r.at.get() == text.length { .Ok(made) } else { .Err(UntoldBy.Damage) }
 }
@@ -79,8 +90,8 @@ const LEAST: int = -9223372036854775807 - 1
 const DEEPEST: int = 4000
 
 /// One value of every shape, told: no two of its texts, and no two of its counts side by side, are alike, so a seat added,
-/// moved or read as another tells it otherwise.
-once fn shapes_told() -> string {
+/// moved or read as another tells it otherwise. Where `again`, a quote that stands again among them.
+fn shapes_told(again: bool) -> string {
     let leaves = [Node.Name("n"), Node.Text("tt"), Node.Int(-3), Node.Float(4), Node.Bool(true)]
     let template = Node.Template(
         "file",
@@ -97,72 +108,113 @@ once fn shapes_told() -> string {
                         runs: [TemplateRun { from: 1, to: 3, home: TemplateHome("home") }],
                     },
                 ),
-                Unwoven.Tree(template),
-            ],
+            ].concat(
+                if again { [Unwoven.Tree(template), Unwoven.Tree(template)] } else { [Unwoven.Tree(template)] },
+            ),
             ", ",
         ),
+        again,
     )
 }
 
-fn octets_of(made: Unwoven) -> string {
-    let out: Cell<List<string>> = Cell.new([])
-    made.told_to(out)
-    out.get().join("")
+/// What told octets begin with: where a quote that stands again is told by its number, and where each is told whole.
+once fn heads_told() -> List<string> { [shapes_told(true), shapes_told(false)] }
+
+fn octets_of(made: Unwoven, again: bool) -> string {
+    let to = Telling { again: again, out: Cell.new([]), quotes: Cell.new([]), placed: Cell.new({}) }
+    made.told_to(to)
+    to.out.get().join("")
+}
+
+/// A quote as it was told: the file it is written in and its own text, about its holes.
+type ToldQuote = { file: string, parts: List<string> }
+
+impl ToldQuote {
+    fn is_of(file: string, parts: List<string>) -> bool { self.file == file && self.parts == parts }
+}
+
+/// What is told so far: its pieces, each quote in the order first told, and the numbers of those of one place and length; and
+/// whether a quote is told by its number where it stands again.
+type Telling = {
+    out: Cell<List<string>>,
+    quotes: Cell<List<ToldQuote>>,
+    placed: Cell<Map<int, List<int>>>,
+    again: bool,
+}
+
+/// How far apart the places of two quotes keep them in `Telling.placed`. Which are found together says nothing of what is
+/// told: each is known by its own words.
+const QUOTE_APART: int = 4096
+
+impl Telling {
+    fn said(t: string) { self.out.push(t) }
+
+    /// `t` after its length, behind the letter `kind`.
+    fn text(kind: string, t: string) { self.out.push("${kind}${t.length};${t}") }
+
+    fn texts(kind: string, ts: List<string>) {
+        self.out.push("${kind}${ts.length};")
+        for t in ts { self.text("", t) }
+    }
+
+    fn nodes(ns: List<Node>) {
+        self.out.push("${ns.length};")
+        for n in ns { n.told_to(self) }
+    }
+
+    /// The text `parts` of the quote at `at` in `file`: its number where it was told.
+    fn quoted(file: string, at: int, parts: List<string>) {
+        if !self.again {
+            self.quoted_whole(file, parts)
+            return
+        }
+        let place = at * QUOTE_APART + parts.length
+        let near = self.placed.get().get(place) ?? []
+        let told = near.find((i) -> self.quotes.get()[i].is_of(file, parts))
+        if told != null {
+            self.out.push("R${told!};")
+            return
+        }
+        self.placed.put(place, near.concat([self.quotes.get().length]))
+        self.quotes.push(ToldQuote { file: file, parts: parts })
+        self.quoted_whole(file, parts)
+    }
+
+    fn quoted_whole(file: string, parts: List<string>) {
+        self.text("T", file)
+        self.texts("", parts)
+    }
 }
 
 impl Node {
-    /// It written onto `out`.
-    fn told_to(out: Cell<List<string>>) {
+    /// It written onto `to`.
+    fn told_to(to: Telling) {
         match self {
-            .Template(file, _, parts, fills) -> {
-                out.push("T")
-                text_to(out, file)
-                texts_to(out, parts)
-                nodes_to(out, fills)
+            .Template(file, at, parts, fills) -> {
+                to.quoted(file, at, parts)
+                to.nodes(fills)
             },
             .Interp(parts, holes) -> {
-                out.push("H")
-                texts_to(out, parts)
-                nodes_to(out, holes)
+                to.texts("H", parts)
+                to.nodes(holes)
             },
             .Many(items) -> {
-                out.push("M")
-                nodes_to(out, items)
+                to.said("M")
+                to.nodes(items)
             },
-            .Grouped(_, made) -> made.told_to(out),
-            .Name(t) -> {
-                out.push("N")
-                text_to(out, t)
-            },
-            .Text(t) -> {
-                out.push("S")
-                text_to(out, t)
-            },
-            .Int(v) -> out.push("I${v};"),
-            .Float(bits) -> out.push("F${bits};"),
-            .Bool(b) -> out.push(if b { "B1;" } else { "B0;" }),
+            .Grouped(_, made) -> made.told_to(to),
+            .Name(t) -> to.text("N", t),
+            .Text(t) -> to.text("S", t),
+            .Int(v) -> to.said("I${v};"),
+            .Float(bits) -> to.said("F${bits};"),
+            .Bool(b) -> to.said(if b { "B1;" } else { "B0;" }),
         }
     }
 }
 
-fn text_to(out: Cell<List<string>>, t: string) {
-    out.push("${t.length};")
-    out.push(t)
-}
-
-fn texts_to(out: Cell<List<string>>, ts: List<string>) {
-    out.push("${ts.length};")
-    for t in ts { text_to(out, t) }
-}
-
-fn nodes_to(out: Cell<List<string>>, ns: List<Node>) {
-    out.push("${ns.length};")
-    for n in ns { n.told_to(out) }
-}
-
 /// Where a reading of told octets stands. Whatever they hold, it answers none and never ends the program: no count, no
-/// length and no depth is taken at its word.
-type ToldReading = { text: string, at: Cell<int> }
+/// length and no depth is taken at its word. `quotes` are those read so far, in order.
+type ToldReading = { text: string, at: Cell<int>, quotes: Cell<List<ToldQuote>> }
 
 impl ToldReading {
     /// The letter here; none at the end.
@@ -204,8 +256,13 @@ impl ToldReading {
             84 -> {
                 let file? = self.a_text() else { return null }
                 let parts? = self.texts() else { return null }
-                let fills? = self.nodes(deep) else { return null }
-                if parts.length == fills.length + 1 { Node.Template(file, 0, parts, fills) } else { null }
+                let q = ToldQuote { file: file, parts: parts }
+                self.quotes.push(q)
+                self.quoted(q, deep)
+            },
+            82 -> {
+                let q? = self.quotes.get().get(self.number() ?? -1) else { return null }
+                self.quoted(q, deep)
             },
             72 -> {
                 let parts? = self.texts() else { return null }
@@ -238,6 +295,12 @@ impl ToldReading {
             },
             _ -> null,
         }
+    }
+
+    /// The template of the quote `q` over the fills here.
+    fn quoted(q: ToldQuote, deep: int) -> Node? {
+        let fills? = self.nodes(deep) else { return null }
+        if q.parts.length == fills.length + 1 { Node.Template(q.file, 0, q.parts, fills) } else { null }
     }
 
     fn texts() -> List<string>? { self.many(() -> self.a_text()) }
