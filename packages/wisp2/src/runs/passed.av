@@ -35,13 +35,19 @@ const PACKAGES: string = " packages, "
 
 const COUNTED: string = " refused"
 
-/// The sources of the package at `package`, from the tree's root, that a check which ended so refused, each once; none where it came to no
-/// end, or refused more than it names a source of that package for.
-export fn refused_of(o: Outcome, package: WispPath) -> List<WispPath>? {
-    if !(o.exit is .Code(1)) { return null }
+/// What a check of a package refused, named from the tree's root, each once; or `why` that is not known.
+export type WispRefusedBy = { files: List<WispPath>, why: string = "" }
+
+/// What a check of the package at `package` refused that ended as `o`: not known where it came to no end, or refused more than it names a
+/// source of that package for.
+export fn refused_of(o: Outcome, package: WispPath) -> WispRefusedBy {
+    let unknown = (why: string) -> WispRefusedBy { files: [], why: why }
+    if !(o.exit is .Code(1)) { return unknown("it ended by no refusal of its own") }
     let own = "${package_told(package)}/"
     let named = [f! for l in o.out.stdout.split("\n") for f in [if l.starts_with(own) && !l.contains(WARNED) { source_named(l, package) } else { null }] if f != null]
-    if named.is_empty() || refusals_counted(o.out.stderr) != named.length { null } else { named.distinct() }
+    let counted? = refusals_counted(o.out.stderr) else { return unknown("it came to no count") }
+    if counted != named.length || named.is_empty() { return unknown("it counts ${counted} refused and names ${named.length} of ${package}") }
+    WispRefusedBy { files: named.distinct() }
 }
 
 /// What a refusal calls the package that stands at `package`.
@@ -57,9 +63,19 @@ fn refusals_counted(said: string) -> int? {
     parse_int(part.split(" ")[0])
 }
 
+/// Why `o`, a check by the before of the package at `package`, is no check of what `change` left: empty where it refused nothing but what that
+/// wrote.
+export fn uncounted_for(o: Outcome, package: WispPath, change: WispChange?) -> string {
+    let refused = refused_of(o, package)
+    if !refused.why.is_empty() { return refused.why }
+    let between? = change else { return "the sources of the commit before do not stand here, so nobody knows what the change wrote" }
+    let alike = refused.files.filter((f) -> !between.wrote(f))
+    if alike.is_empty() { "" } else { "it refuses what both commits hold alike: ${alike.join(", ")}" }
+}
+
 impl WispLandingRun {
     /// The check `asked` by `side` of its package, `own.checks`, run to its end: by the before, one that refused only what the change wrote is a
-    /// good one, and `tells` which those are.
+    /// good one, and `tells` which those are; one that refused else says why it is none.
     fn checked_to_end(
         side: WispSide,
         own: WispLandingSide,
@@ -67,28 +83,25 @@ impl WispLandingRun {
         asked: Command,
         tells: bool,
     ) -> Result<Outcome, string> {
-        ended(
+        let why = Cell.new("")
+        let ran = ended(
             failure,
             asked,
             (c) -> match c.outcome() {
-                .Ok(o) -> .Ok(
-                    if side == .Before && self.passes(o, own.checks, tells) { o with { exit: Exit.Clean } } else { o },
-                ),
+                .Ok(o) -> {
+                    if side == .After || o.exit is .Clean { return .Ok(o) }
+                    why.set(uncounted_for(o, own.checks, self.change))
+                    if !why.get().is_empty() { return .Ok(o) }
+                    if tells {
+                        println(
+                            "  the before refuses what this change wrote, and its check of ${own.checks} counts: ${refused_of(o, own.checks).files.join(", ")}",
+                        )
+                    }
+                    .Ok(o with { exit: Exit.Clean })
+                },
                 .Err(e) -> .Err(e),
             },
         )
-    }
-
-    /// Whether `o`, a check by the before of the package at `package`, refused nothing but what the change wrote; which that is, where it `tells`.
-    fn passes(o: Outcome, package: WispPath, tells: bool) -> bool {
-        let change? = self.change else { return false }
-        let refused = refused_of(o, package) ?? []
-        if refused.is_empty() || !refused.all((f) -> change.wrote(f)) { return false }
-        if tells {
-            println(
-                "  the before refuses what this change wrote, and its check of ${package} counts: ${refused.join(", ")}",
-            )
-        }
-        true
+        ran catch said -> { fail if why.get().is_empty() { said } else { "${said}\nit counts for no check: ${why.get()}" } }
     }
 }

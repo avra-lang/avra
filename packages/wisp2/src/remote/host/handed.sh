@@ -95,15 +95,22 @@ answers_down() { # <name> <root> <mb> <store>
   STORE=$o/store root_met "$w" "$2" "$$" && mv "$w/handed" "$o/handed.names" || { emptied "$w"; echo "answers-down $1: it could not be laid" >&2; return 1; }
   emptied "$w"; echo laid
 }
-# What this store keeps packed as <key> put for one runner of the proof that made it: told as the name it went up by, its sha256 and its MB.
+# All this store keeps as <key>, packed: the compiler and what it answered, where that stands beside it. Whoever was handed it hands on the same.
+kept_whole() { # <key>
+  local d=$STORE/wisp2-build/$1
+  if [ -f "$d/avra3.tgz" ]; then cat "$d/avra3.tgz"
+  elif [ -d "$d/engine3" ]; then ( set -o pipefail; tar cf - -C "$d" avra3 engine3 | gzip -1 )
+  else ( set -o pipefail; tar cf - -C "$d" avra3 | gzip -1 ); fi
+}
+# What this store keeps as <key> put for one runner of the proof that made it: told as the name it went up by, its sha256 and its MB.
 pack_up() { # <key>
-  local w f=$STORE/wisp2-build/$1/avra3.tgz n
+  local w n
   n=handed.$(date +%s)-$$-answers
   pool_there || { echo "pack-up $1: this runner's boot holds no pool" >&2; return 1; }
-  [ -f "$f" ] || { echo "pack-up $1: it is not kept packed here" >&2; return 1; }
+  [ -x "$STORE/wisp2-build/$1/avra3" ] || { echo "pack-up $1: it is not kept here" >&2; return 1; }
   mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/pack.XXXXXX")
-  penc < "$f" > "$w/pack" && pool_up "$w/pack" "$n" || { emptied "$w"; echo "pack-up $1: it did not go up" >&2; return 1; }
-  emptied "$w"; echo "{\"name\":\"$n\",\"sum\":\"$(sha256sum "$f" | cut -d' ' -f1)\",\"mb\":$(($(stat -c %s "$f") >> 20))}"
+  kept_whole "$1" > "$w/whole" && penc < "$w/whole" > "$w/pack" && pool_up "$w/pack" "$n" || { emptied "$w"; echo "pack-up $1: it did not go up" >&2; return 1; }
+  echo "{\"name\":\"$n\",\"sum\":\"$(sha256sum "$w/whole" | cut -d' ' -f1)\",\"mb\":$(($(stat -c %s "$w/whole") >> 20))}"; emptied "$w"
 }
 # What pack_up put as <name> laid in this store as <key>: `laid`. It fails, and lays nothing, unless its octets are <sha256>'s.
 pack_down() { # <key> <name> <sha256>

@@ -1134,7 +1134,7 @@ compilers_shared() { # <dir>
 # does, is made as it is asked for.
 store_get() { # <key> <name>
   local d=$STORE/wisp2-build/$1
-  if [ "$2" = avra3.tgz ] && [ ! -f "$d/$2" ]; then ( set -o pipefail; tar cf - -C "$d" avra3 | gzip -1 ); else cat "$d/$2"; fi
+  if [ "$2" = avra3.tgz ]; then kept_whole "$1"; else cat "$d/$2"; fi
 }
 # <key>'s compiler build put in the official store from a tar on stdin. Each failing step says what failed on stderr, with
 # the key and the disk's room where a write failed, so the driver can say why the compiler did not arrive.
