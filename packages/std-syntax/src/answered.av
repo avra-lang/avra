@@ -1,0 +1,95 @@
+//! WHAT A VALUE'S RULE SAYS OF ITS VALUE: a rule typed as whichever rule stands in it — a primary, an operand alone — takes each
+//! of those to be a value. So each says its own type and what it lowers to, or holds one node and hands that on in turn. One
+//! that says neither still parses, and typing lets through what nothing can be made of: the grammar is refused.
+use notation.{SyntaxWritten}
+use shape.{SyntaxShape}
+use syntax.{rule, syntax}
+
+impl syntax {
+    /// Why a rule whose value another hands on has none: nothing says its type, or nothing says what it lowers to.
+    fn answer_refusals() -> List<string> {
+        let rules = self.rules.map(it.name)
+        let made = self.rules.filter(!it.lowers.is_empty()).map(it.name)
+        let handed = self
+            .rules
+            .filter((r) -> hands_on(r) && alternatives(r.shape).any((n) -> made.contains(n)))
+            .flat_map((r) -> alternatives(r.shape))
+            .distinct()
+        [why for r in self.rules if handed.contains(r.name) && stands_as_value(r) for why in unanswered(r, rules)]
+    }
+}
+
+/// Whether a node of `r` is asked for a value where one is wanted: none that is gone by then, none that is the hole of a
+/// template, and none that spells a type, which its language refuses there.
+fn stands_as_value(r: rule) -> bool {
+    let names_type = r.spells != null && !r.spells!.learned
+    !r.replaced && !r.unquoted && !names_type
+}
+
+/// Whether a node of `r` is whichever node stands in it: `r` is typed as one of its parts, and no lowering of it stands for
+/// every node. One whose every part lowers to nothing is a type's, which is no value.
+fn hands_on(r: rule) -> bool {
+    let parts = r.shape.refs()
+    r.types.any((c) -> own_type(c) && parts.contains(c.right.word() ?? "")) && !lowers_whole(r)
+}
+
+/// Whether `c` says what its own node is.
+fn own_type(c: SyntaxWritten) -> bool { c.left.word() == "it" }
+
+/// Whether a lowering of `r` stands for each node of it, whatever it holds.
+fn lowers_whole(r: rule) -> bool { r.lowers.any((l) -> l.when.is_empty() && l.unless.is_empty()) }
+
+/// The names that may each stand alone for the whole of `s`.
+fn alternatives(s: SyntaxShape) -> List<string> {
+    match s {
+        .Ref(name) -> [name],
+        .Choice(branches, _) -> branches.flat_map(alternatives),
+        .Label(_, item) -> alternatives(item),
+        .Without(item, _) -> alternatives(item),
+        .Lit(_) or .Seq(_) or .Many(_) or .Maybe(_) or .Sep(_, _, _) or .Fold(_, _) -> [],
+    }
+}
+
+/// What is wrong with what `r`, a value another rule hands on, says of its value, among the rules `rules`.
+fn unanswered(r: rule, rules: List<string>) -> List<string> {
+    let own = r.types.filter(own_type)
+    // what leaves its body answers nothing, so it is of any type
+    let typed = r.exits ||
+        own.is_empty() ||
+        own.any((c) -> !c.right.variable() || met_again(c, r.types))
+    let lowered = !r.lowers.is_empty() || most(r.shape, rules) <= 1
+    (if typed { [] } else { [untyped_value(r.name)] }).concat(
+        if lowered { [] } else { [unlowered_value(r.name)] },
+    )
+}
+
+/// Whether another constraint of `types` names the variable `c` types its node by.
+fn met_again(c: SyntaxWritten, types: List<SyntaxWritten>) -> bool {
+    let v = c.right.names()
+    types.any(
+        (t) -> !own_type(t) && t.left.names().concat(t.right.names()).any((n) -> v.contains(n)),
+    )
+}
+
+/// How many nodes a node of the shape `s` may hold at the most, two standing for any number: each of `rules` is one, a token none,
+/// and an operation what its operator lowers to.
+fn most(s: SyntaxShape, rules: List<string>) -> int {
+    match s {
+        .Lit(_) -> 0,
+        .Ref(name) -> if rules.contains(name) { 1 } else { 0 },
+        .Seq(items) -> items.map((i) -> most(i, rules)).sum(),
+        .Choice(branches, _) -> branches.map((b) -> most(b, rules)).max() ?? 0,
+        .Many(item) -> most(item, rules) * 2,
+        .Sep(item, _, _) -> most(item, rules) * 2,
+        .Maybe(item) -> most(item, rules),
+        .Label(_, item) -> most(item, rules),
+        .Without(item, _) -> most(item, rules),
+        .Fold(operand, _) -> most(operand, rules),
+    }
+}
+
+// ── voices ──
+
+fn untyped_value(r: string) -> string { "nothing says the type of `${r}`, and it stands where a value does — give its `it` a type its parts say" }
+
+fn unlowered_value(r: string) -> string { "`${r}` stands where a value does and may hold more than one node, and nothing says what it lowers to — give it `lowers`" }

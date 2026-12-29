@@ -187,9 +187,7 @@ trunk_grown() { # <commit> <dir> <root>
   local c=$1 w=$2 root=$3 mb check pack
   mb=$(added_mb "$STORE/engine3/$root")
   ! sed 1d "$STORE/based" | packs_due "$mb" || { echo "trunk-ready $c: $mb MB are new, too much for a pack beside the others: a whole one is to be put" >&2; return 1; }
-  pooled_built "$w/avra3" "$STORE" "$w/scratch" put > "$w/built.log" 2>&1 || { tail -n 5 "$w/built.log" >&2; echo "trunk-ready $c: what its root is to hold does not build at $TREE" >&2; return 1; }
-  left_alone "TMPDIR=$w/scratch" || { echo "trunk-ready $c: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
-  graphs_laid "$w/avra3" "$STORE" "$root" "$w/scratch" || { echo "trunk-ready $c: not sent" >&2; return 1; }
+  put_built "trunk-ready $c" "$w/avra3" "$STORE" "$root" "$w" || return 1
   stepped "what it is to hold built"
   SETTLED_S=ended settled "$root" "$w" || { echo "trunk-ready $c: its root could not be linked" >&2; return 1; }
   added_names "$w/engine3/$root" > "$w/new"
@@ -224,7 +222,7 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     # a table has the compiler before a change check the tree after it: what it refuses there is for the table to judge, and one that came to
     # its count has filled the store
     judged() {
-      [ "$HELD_WORD" = landing ] || { built "$@"; return; }
+      [ -n "${WARM_PUT_LETS:-}" ] || { built "$@"; return; }
       echo "== $1"; shift; local s=0; "$HELD_BY" "$@" --time > "$HELD_AT/judged-${2##*/}" 2>&1 || s=$?; cat "$HELD_AT/judged-${2##*/}"
       [ $s = 0 ] || { [ $s = 1 ] && grep -q "^[0-9]* packages, .* refused" "$HELD_AT/judged-${2##*/}"; } || exit 1
     }
@@ -341,16 +339,27 @@ trunk_name() { # <commit> [<word> <sha256>]
   emptied "$w"; return $s
 }
 # A <word> has it end as `trunk_ready` does: sent, and named by nobody.
+# All that a put holds of the tree at $TREE worked out by <compiler> over <root> of the store <store>, its jobs ended, since a segment one
+# of them still writes is a build the root does not hold, and its graphs laid. <dir> is a scratch of the caller's; <as> says what failed.
+put_built() { # <as> <compiler> <store> <root> <dir>
+  pooled_built "$2" "$3" "$5/scratch" put > "$5/built.log" 2>&1 || { tail -n 5 "$5/built.log" >&2; echo "$1: what its root is to hold does not build at $TREE" >&2; return 1; }
+  left_alone "TMPDIR=$5/scratch" || { echo "$1: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
+  graphs_laid "$2" "$3" "$4" "$5/scratch" || { echo "$1: its graphs are not laid" >&2; return 1; }
+}
+# The store <store> filled as a put fills the one it packs, and compacted as that is: EACH SIDE OF A LANDING'S TABLE IS FILLED BY THIS, so
+# none reads how its store came to be.
+store_filled() { # <as> <compiler> <store> <dir>
+  local root; root=$(root_of "$2"); [ -n "$root" ] || { echo "$1: its compiler names no store root" >&2; return 1; }
+  put_built "$1" "$2" "$3" "$root" "$4" || return 1; emptied "$4/scratch"
+  leaned "$2" "$root" "$3" > "$4/leaned" || { echo "$1: its store was not compacted" >&2; return 1; }
+}
 trunk_put() { # <commit> [<avra3> [<word>]]
   if ! over_copy; then over_run trunk_put "$@"; return; fi
   local c=$1 t=$TRUNKS/$1 root w s mb was t0 lost check pack own=$STORE
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
   put_begun "$@" || return 1
   # what the pool is to hold is built here first, so no script that asks for a put can leave it out
-  pooled_built "$t/avra3" "$STORE" "$w/scratch" put > "$w/built.log" 2>&1 || { tail -n 5 "$w/built.log" >&2; emptied "$w"; echo "trunk-put $c: what its root is to hold does not build at $TREE" >&2; return 1; }
-  # its jobs still write what those builds worked out: a segment left out now is a build the root does not hold
-  left_alone "TMPDIR=$w/scratch" || { emptied "$w"; echo "trunk-put $c: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
-  graphs_laid "$t/avra3" "$STORE" "$root" "$w/scratch" || { emptied "$w"; echo "trunk-put $c: not put" >&2; return 1; }
+  put_built "trunk-put $c" "$t/avra3" "$STORE" "$root" "$w" || { emptied "$w"; return 1; }
   stepped "what it is to hold built"
   # no other lane writes a store of the asking run's own, so whoever still does is waited for
   [ "$STORE" = "$own" ] || SETTLED_S=ended

@@ -12,7 +12,8 @@
 //!                                                already; what asks for the tree's own goes on by it, and the verdict says which
 //!                                                judged. A file is named by a part of its path; --own-compiler has all of them by it
 //!     wisp2 remote wait <run-id|log>             block on a run that left the terminal, and print only its verdict
-//!     wisp2 remote cancel [<run-id|log>]         that run stopped, or all this lane runs where none is named, and which they were
+//!     wisp2 remote cancel <run-id|log>           that run stopped, or all this lane runs by `--all`, and which they were; with neither it
+//!                                                stops none and says what stands
 //!     wisp2 remote list                          the runners that stand, who runs on each and what is free
 //!     wisp2 remote save                          this tree made the one a new lane starts as, for every later start
 //!     wisp2 remote stop --on <name>              a runner ended, unless another lane runs on it
@@ -44,7 +45,7 @@ use commands.children.{room_for}
 use commands.remote_options.{RemoteVerb, unheeded}
 use commands.steps.{printed, tenths, told, tree_root}
 use remote.by_trunk.{NearRan}
-use remote.asked.{LISTED_WITHIN, RemoteAsked, lane_ended, status_of}
+use remote.asked.{LISTED_WITHIN, RemoteAsked, cancel_unclear, lane_ended, lane_runs, status_of}
 use remote.github.{RemoteName, RemoteStanding}
 use remote.copies.{copies_root, copies_told, stale_now}
 use remote.publish.{RemoteHost}
@@ -138,7 +139,11 @@ impl Runnable for RemoteCmd {
                 )
             },
             .Wait -> waited(words),
-            .Cancel -> told("remote cancel", "what this lane runs, stopped", () -> cancelled(words)),
+            .Cancel -> told(
+                "remote cancel",
+                "what this lane runs, stopped",
+                () -> cancelled(words, args.has_flag("all")),
+            ),
             .List -> if args.has_flag("copies") {
                 told(
                     "remote list",
@@ -166,7 +171,7 @@ impl Runnable for RemoteCmd {
 }
 
 export command remote {
-    description: "Run on a warm GitHub runner, with this tree's files as they stand: run <task> \"<line>\", test <task> <package>, wait <run-id|log>, cancel [<run-id|log>], list, save, stop, publish"
+    description: "Run on a warm GitHub runner, with this tree's files as they stand: run <task> \"<line>\", test <task> <package>, wait <run-id|log>, cancel <run-id|log> or --all, list, save, stop, publish"
     flags: [
         whole,
         at_once,
@@ -179,6 +184,7 @@ export command remote {
         wait,
         behind,
         copies,
+        all,
     ]
     options: [on, with_commit, runners, beside]
     args: [verb, line]
@@ -221,6 +227,10 @@ export flag fixed_point {
 
 export flag copies {
     description: "with list: this tool's own built copies here that nothing used for a day, which its clean-up lets go of; none is removed"
+}
+
+export flag all {
+    description: "with cancel: every run of this tree, here and on every runner"
 }
 
 export flag here {
@@ -510,8 +520,13 @@ fn described(s: RemoteStatus, mine: RemoteLane) -> string {
     "${pad_right("${s.free_mb / 1024} GB memory", 14)}${pad_right(disk, 12)}load ${pad_right(s.load, 7)}${pad_right(rest, 14)}${held}"
 }
 
-/// The run the first of `words` names stopped, or every run of this lane where there is none, on whichever runners hold one.
-fn cancelled(words: List<string>) -> Result<string, string> { lane_ended(RemoteLane.here()?, run_called(words.first() ?? "")) }
+/// The run the first of `words` names stopped, or every run of this lane where `all` are asked for, on whichever runners hold one.
+fn cancelled(words: List<string>, all: bool) -> Result<string, string> {
+    let lane = RemoteLane.here()?
+    let name = run_called((words.first() ?? "").trim())
+    if all != name.is_empty() { fail cancel_unclear(name, lane_runs(lane)?) }
+    lane_ended(lane, name)
+}
 
 /// This tree made the one a new lane starts as, and what stands on the runner put by.
 fn saved(follow: TrunkFollow) -> Result<string, string> { saved_tree(RemoteLane.here()?, follow) }

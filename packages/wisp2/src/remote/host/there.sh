@@ -508,9 +508,8 @@ trunk_left() { # <kept>
   emptied "$d"; mkdir -p "$d/store"; cp -p "$k/avra3" "$d/avra3"; step_at=$(date +%s); steps=
   STORE=$k/store SETTLED_S=ended settled "$root" "$d/store" || { echo "trunk-left: what the proof answered could not be linked" >&2; return 1; }
   stepped linked
-  pooled_built "$d/avra3" "$d/store" "$d/scratch" put > "$d/built.log" 2>&1 || { tail -n 5 "$d/built.log" >&2; echo "trunk-left: what its root is to hold does not build at $TREE" >&2; return 1; }
-  left_alone "TMPDIR=$d/scratch" || { echo "trunk-left: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
-  emptied "$d/scratch"; stepped "what a put holds built"; echo "$steps"
+  store_filled trunk-left "$d/avra3" "$d/store" "$d" || return 1
+  stepped "what a put holds built"; echo "$steps"
 }
 headed() { pool_names | cut -d' ' -f2 | grep -qx "trunk-$1.landed" || pool_up <(echo "$1") "trunk-$1.landed"; } # <commit>
 # A TREE'S OWN COMPILER, put by the runner that has it and laid by every other. It goes up under a name of its own, and only once
@@ -1232,7 +1231,7 @@ case $1 in
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" "${3:-}" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk-met) trunk_held .claim.lock "$SELF" trunk_claimed "$2" met ;;
   trunk_claimed) trunk_claimed "$2" "${3:-}" ;;
-  pooled_built) mkdir -p "$TEMP"; pooled_built "$2" "$STORE" "$TEMP/built" "$3" ;;
+  store-filled) mkdir -p "$TEMP/filled"; store_filled store-filled "$2" "$STORE" "$TEMP/filled" ;;
   linked_beside) linked_beside "$2" "$3" ;;
   linked_line) linked_line "$2" "$3" "$4" ;;
   store_anew) store_anew "$2" "$3" "$4" ;;

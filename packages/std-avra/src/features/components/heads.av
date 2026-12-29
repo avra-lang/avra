@@ -2,20 +2,21 @@
 //! answer off the tree. A name after the word of a component with a head seat is that head — `counter id { key: id }`
 //! reads `id` and binds nothing — and after a headless one's word the name its instance binds, `command run { … }`. A
 //! block after the word alone is the instance's block, never a trailing block handed to a call: `group { item "a" }`.
-use @std.syntax.{SyntaxFill, SyntaxMeant, SyntaxTree}
+use @std.syntax.{SyntaxFill, SyntaxKind, SyntaxMeant, SyntaxTree}
 use avra.{
     AvraComponent_,
-    AvraInstance,
-    AvraMade,
     AvraPostfix,
     AvraStep,
+    AvraTyped_headed,
     parse_avra_rule_id_component_,
-    parse_avra_rule_id_instance,
     parse_avra_rule_id_led,
     parse_avra_rule_id_made,
     parse_avra_rule_id_postfix,
     parse_avra_rule_id_trail,
+    parse_avra_rule_id_typed_headed,
 }
+use fields_given.{instance_name}
+use names.{AVRA_SCOPING}
 use worded.{keyed_reading, standing_within}
 
 /// What a tree's instances are read by: whether a name is a component with a head seat, and whether it is one at all.
@@ -33,17 +34,22 @@ export fn heads_read(m: SyntaxMeant, names: AvraComponentNames) -> SyntaxMeant {
         blocked(t, e).any(instanced) ||
         headed_postfix(t, e).any(headed) ||
         headed_call(t, e).any(headed)]
-    if found.is_empty() { m } else { heads_read(led_again(m, found), names) }
+    if !found.is_empty() { return heads_read(led_again(m, found), names) }
+    let named = [e for e in 0..t.count() if typed_name(t, e).any((n) -> instanced(n) && !headed(n))]
+    if named.is_empty() { m } else { heads_read(read_again(m, named, parse_avra_rule_id_made), names) }
 }
 
-/// `m` with each node `found` names read again as an instance led by its head or its block — the outer alone where one
-/// stands in another, for the inner is found again in what the outer reads as.
-export fn led_again(m: SyntaxMeant, found: List<int>) -> SyntaxMeant {
+/// `m` with each node `found` names read again as an instance led by its head or its block.
+export fn led_again(m: SyntaxMeant, found: List<int>) -> SyntaxMeant { read_again(m, found, parse_avra_rule_id_led) }
+
+/// `m` with each node `found` names read again as the rule `rule` — the outer alone where one stands in another, for the inner
+/// is found again in what the outer reads as.
+fn read_again(m: SyntaxMeant, found: List<int>, rule: SyntaxKind) -> SyntaxMeant {
     let t = m.tree
     let outer = found.filter((e) -> !found.any((p) -> p > e && p - t.size(p) < e))
     mut fills: Map<int, SyntaxFill> = {}
     for e in outer {
-        let made = keyed_reading(t, e, parse_avra_rule_id_led)
+        let made = keyed_reading(t, e, rule)
         // a key read as its marker moves what stands after it
         let stands = if made.text == t.text_of(e) { standing_within(t, e, made) } else { [] }
         fills.set(e, SyntaxFill { tree: made, stands_for: stands })
@@ -53,17 +59,17 @@ export fn led_again(m: SyntaxMeant, found: List<int>) -> SyntaxMeant {
 
 /// The component word of the node `e` of `t`, where it is an instance written with a name after that word.
 fn named_head(t: SyntaxTree, e: int) -> List<string> {
-    when {
-        t.rule_of(e) == parse_avra_rule_id_instance -> {
-            let i = AvraInstance { tree: t, at: e }
-            if i.bound() == null { [] } else { [i.name()].filter(it != null).map(it!) }
-        }
-        t.rule_of(e) == parse_avra_rule_id_made -> {
-            let i = AvraMade { tree: t, at: e }
-            if i.ident() == null { [] } else { [i.name()].filter(it != null).map(it!) }
-        }
-        _ -> []
-    }
+    if instance_name(t, e) == null { return [] }
+    t.named(e, AVRA_SCOPING.refers).take(1).map(it.name)
+}
+
+/// The component word of the node `e` of `t`, where it is one over written type arguments with a bare name after them, which
+/// the grammar reads as its head: `tray<int> a { … }`.
+fn typed_name(t: SyntaxTree, e: int) -> List<string> {
+    if t.rule_of(e) != parse_avra_rule_id_typed_headed { return [] }
+    let i = AvraTyped_headed { tree: t, at: e }
+    if i.head()?.bare() == null || !i.init().is_empty() { return [] }
+    [i.name()].filter(it != null).map(it!)
 }
 
 /// The name of the node `e` of `t`, where it is a bare name followed by a block alone.

@@ -67,7 +67,8 @@ const APP_PLACES: List<WispLandingPlace> = [
 export const APP_EDITS: List<WispEdit> = [.Nothing, .Body, .FnLast, .FileAdded, .Field]
 
 /// What `side`'s compiler came to after `edit` of the program called `name`: how long it took, and what it `ran` itself and the `kernel`
-/// for it, none where the machine counts nothing. `refused` is what it said first where it built nothing; `held` is its limit.
+/// for it, none where the machine counts nothing. `refused` is what it said first where it built nothing; `held` is its limit, `learned` how many
+/// places its graph had learned since it was laid.
 export type WispAppBuilt = {
     of: MeasureOf = .UsersApp,
     program: WispProgram = "a user's app",
@@ -79,13 +80,14 @@ export type WispAppBuilt = {
     kernel: MeasureAmount? = null,
     refused: string? = null,
     held: MeasureLimit = APP_LIMIT,
+    learned: int? = null,
 }
 
 impl WispAppBuilt {
     /// It on the screen.
     fn told() -> string {
         if self.ran == null { return "uncounted in ${self.took} ms" }
-        "${self.of.told(self.ran!)} instructions and ${self.of.told(self.kernel ?? 0)} of the kernel's in ${self.took} ms"
+        "${self.of.told(self.ran!)} instructions and ${self.of.told(self.kernel ?? 0)} of the kernel's in ${self.took} ms${learned_told(self.learned)}"
     }
 
     /// It with what `counted` says it came to; as it is where nothing was counted.
@@ -111,7 +113,7 @@ fn app_row(before: WispAppBuilt, after: WispAppBuilt) -> MeasureJudged {
                 of: after.of,
                 program: after.program,
                 edit: after.edit,
-                what: "${if after.name.is_empty() { "" } else { "${after.name}, " }}${after.took} ms, by the before ${before.took}",
+                what: "${if after.name.is_empty() { "" } else { "${after.name}, " }}${after.took} ms, by the before ${before.took}${if after.learned == null { "" } else { ", ${learned_beside(after.learned, before.learned)}" }}",
                 name: after.name,
             },
             amount: after.ran ?? 0,
@@ -146,9 +148,10 @@ impl WispLanding {
     fn apps_landed() -> Result<WispLandingMade, string> {
         let costs = costs_in(self.because)?
         let tree = tree_root()?
-        let run = (self.both_laid(tree, emptied_at(tree)?, builds: false)?) with { counts: counts_here() }
+        let run = (self.both_laid(tree, emptied_at(tree)?)?) with { counts: counts_here() }
         let made_by = run.made_by()?
-        if made_by.is_one() { return .Ok(made_by) }
+        if made_by.is_one() && !self.checks_itself() { return .Ok(made_by) }
+        println("  ${run.filled_told()}")
         let apps = step("a user's app, built by both and judged", () -> run.apps_judged(costs))?
         let firsts = step(
             "a first check, by both over their own std packages",
@@ -158,7 +161,9 @@ impl WispLanding {
             "development builds of the compiler's own tree, by both and judged",
             () -> run.developed_judged(costs),
         )?
-        .Ok(made_by with { rows: apps.concat(firsts).concat(developed), pooled: run.pooled })
+        .Ok(
+            made_by with { rows: self.held_level(apps.concat(firsts).concat(developed), costs), pooled: run.pooled },
+        )
     }
 }
 

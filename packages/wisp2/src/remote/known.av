@@ -10,7 +10,7 @@ use remote.job.{RemoteEars, RemoteJob}
 use remote.package_tests.{JUDGE, RemotePackage, judging_way}
 use remote.round.{JUDGED_FILE, RUNNERS_HOST, RemoteRound, sidecar_name}
 use remote.round_words.{missed_words, unlaid_words, untraced_words}
-use remote.runner.{Runner}
+use remote.runner.{Runner, own_stored_path}
 use remote.spec_key.{
     GreenOwing,
     LLVM_SAID,
@@ -48,6 +48,16 @@ use runs.verdict.{
 /// The path of the trunk's stored compiler of `trunk` on a runner: built there once per sha by the official store.
 export fn trunk_stored_path(trunk: WispCommit) -> string { compiler_kept_path(trunk) }
 
+/// The compiler a commit's own run is judged by: its path on a runner, and what it says it is, empty where it said
+/// nothing.
+export type BaseCompiler = { by: string, is: string }
+
+/// Where the key of the first compiler of the tree `tree` is written, from the main checkout's root.
+fn first_path(tree: WispTree) -> string { "${kept_of(tree)}/first" }
+
+/// Whether git in the tree at `root` says that `commit` has not landed; false where it cannot say.
+fn apart_from_trunk(root: string, commit: WispCommit) -> bool { (git_said_over(root, ["rev-list", "--count", "${TRUNK}..${commit.of}"]) ?? "0") != "0" }
+
 impl RemoteRound {
     /// What the compiler that judged this round is, by its logs: one identity across runners, none where none said.
     fn compiler_identity() -> Result<string, string> {
@@ -65,19 +75,20 @@ impl RemoteRound {
         .Ok(seen[0])
     }
 
-    /// The compiler identity the trunk's own run is judged by, from one runner before its kept log is chosen.
-    fn trunk_compiler(trunk: WispCommit) -> Result<string, string> {
+    /// The compiler the trunk's own run is judged by, from one runner before its kept log is chosen.
+    fn trunk_compiler(trunk: WispCommit) -> Result<BaseCompiler, string> {
         let probe = self with { files: [], token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "" }
         let runner = probe.acquire()?
         let found = probe.probed(trunk, runner)
         runner.left(self.lane.id, probe.token)
-        kept_compiler(found?)
+        let known = found?
+        .Ok(known with { is: kept_compiler(known.is)? })
     }
 
-    /// The sidecar identity a probe run of `trunk` on `runner` writes, none where the runner went: the trunk's stored
-    /// compiler of that commit, built there once per sha.
-    fn probed(trunk: WispCommit, runner: Runner) -> Result<string?, string> {
-        let _ = runner.trunk_had(
+    /// The compiler that `trunk` is judged by on `runner`, standing there, and as what a probe run of it says it is.
+    fn probed(trunk: WispCommit, runner: Runner) -> Result<BaseCompiler, string> {
+        let by = self.base_compiler(
+            runner,
             trunk,
             () -> {
                 let _ = runner.place(self.lane.id, self.token, self.room) catch _e -> null
@@ -86,25 +97,69 @@ impl RemoteRound {
         )?
         let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
         let sidecar = sidecar_name(job.id.of)
-        let command = "sha256sum \"${trunk_stored_path(trunk)}\" | cut -c1-12 > \"${sidecar}\""
-        if job.ran(".", command, self.room, RemoteEars.Log)? == null { return .Ok(null) }
-        .Ok(job.sidecar(sidecar))
+        let command = "sha256sum \"${by}\" | cut -c1-12 > \"${sidecar}\""
+        if job.ran(".", command, self.room, RemoteEars.Log)? == null { return .Ok(BaseCompiler { by: by, is: "" }) }
+        .Ok(BaseCompiler { by: by, is: job.sidecar(sidecar) ?? "" })
     }
 
-    /// The trunk's commit `over` on `runner` as this round judges it: its compiler standing, and its sources
+    /// The path on `runner` of the compiler that `trunk` is judged by, once it stands there: the first compiler of its tree, which its own
+    /// row had made, where the pool lays it; else the trunk's, waited for. Refused at once where `trunk` has not landed, since nobody
+    /// makes the trunk's compiler of such a commit.
+    fn base_compiler(runner: Runner, trunk: WispCommit, holds: fn() -> int) -> Result<
+        string,
+        string,
+    > {
+        let key = self.first_of(trunk)
+        if !key.is_empty() && runner.own_laid(key) { return .Ok(own_stored_path(key)) }
+        if apart_from_trunk(self.lane.root, trunk) {
+            let why = if key.is_empty() { "no row says which compiler its own is" } else { "the pool does not lay ${key}, the one its own row had made" }
+            fail "no compiler of ${trunk.short()} comes: it has not landed, and ${why}"
+        }
+        let _ = runner.trunk_had(trunk, holds)?
+        .Ok(trunk_stored_path(trunk))
+    }
+
+    /// The key of the first compiler of `trunk`'s tree, as its own row wrote it down; empty where none did.
+    fn first_of(trunk: WispCommit) -> string {
+        let tree? = git_said_over(
+            self.lane.root,
+            ["rev-parse", "--verify", "--quiet", "${trunk.of}^{tree}"],
+        ) else { return "" }
+        let main = main_checkout(self.lane.root) catch _ -> { return "" }
+        (text_at(joined_path(main, first_path(WispTree(tree)))) ?? "").trim()
+    }
+
+    /// The key of this tree's first compiler written beside what is known of the tree: whoever stands on it is judged beside it by that one.
+    fn first_written() {
+        let tree? = tree_stood_on(self.lane.root) else { return }
+        let key = self.compiler_key() catch _ -> { return }
+        let main = main_checkout(self.lane.root) catch _ -> { return }
+        let _ = kept_or_told(joined_path(main, first_path(tree)), key)
+    }
+
+    /// The trunk's commit `over` on `runner` as this round judges it: the compiler it is judged by standing, and its sources
     /// sent. False where the runner is gone.
     fn over_stands(runner: Runner, over: WispCommit) -> Result<bool, string> {
-        if self.by == trunk_stored_path(over) { let _ = runner.trunk_had(over)? }
+        let key = self.first_of(over)
+        if self.by == trunk_stored_path(over) {
+            let _ = runner.trunk_had(over)?
+        } else if self.by == own_stored_path(key) && !runner.own_laid(key) {
+            fail "the pool does not lay ${key}, the compiler ${over.short()} is judged by"
+        }
         (RemoteJob.on(runner, self.lane)? with { token: self.token }).sent(over, self.room)
     }
 
-    /// A round of the trunk `trunk`'s own sources over those of `asked` it has, for judging this package's files beside it.
-    fn trunk_round(trunk: WispCommit, asked: List<string>) -> Result<RemoteRound, string> {
+    /// A round of the trunk `trunk`'s own sources over those of `asked` it has, for judging this package's files beside it by the
+    /// compiler at `by`.
+    fn trunk_round(trunk: WispCommit, asked: List<string>, by: string) -> Result<
+        RemoteRound,
+        string,
+    > {
         let files = (self.package.tests_at(trunk, self.lane.root)?).filter(
             (f) -> asked.contains(f.file.of),
         )
         .Ok(
-            self with { files: files, token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "", by: trunk_stored_path(trunk) },
+            self with { files: files, token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "", by: by },
         )
     }
 
@@ -384,12 +439,12 @@ impl RemoteRound {
             return .Ok(known)
         }
         let compiler = self.trunk_compiler(trunk)?
-        let path = joined_path(main, trunk_kept_path(tree, compiler, host, self.package))
+        let path = joined_path(main, trunk_kept_path(tree, compiler.is, host, self.package))
 
         let kept = SpecLog(text_at(path) ?? "")
         let before = runs_in(kept, path)
         let owed = untold(asked, before)
-        mut over = self.trunk_round(trunk, owed)?
+        mut over = self.trunk_round(trunk, owed, compiler.by)?
         if over.files.is_empty() {
             if self.verbose { println("  the trunk's own: ${path}") }
             return .Ok(before)
@@ -404,14 +459,14 @@ impl RemoteRound {
             println(
                 "  the trunk's own run of ${self.package.of} did not end (${why}); running it once more",
             )
-            over = self.trunk_round(trunk, owed)?
+            over = self.trunk_round(trunk, owed, compiler.by)?
             why = match over.ran_alone(count) { .Ok(_) -> "", .Err(w) -> w }
         }
         if over.done.get().length < over.files.length {
             fail "the trunk's own run of ${self.package.of} did not end twice: ${why}"
         }
         let ran = over.compiler_identity()?
-        if ran != compiler { fail "the trunk's own run of ${self.package.of} was judged by ${ran}, and its compiler identity said ${compiler}" }
+        if ran != compiler.is { fail "the trunk's own run of ${self.package.of} was judged by ${ran}, and its compiler identity said ${compiler.is}" }
         // a compile that stands is silent; only a run whose passing files must count says something of each
         let silent = over
             .done

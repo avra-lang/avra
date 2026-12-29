@@ -6,10 +6,15 @@ use @std.text.{pad_right}
 use commands.steps.{printed, run_of}
 use runs.cost.{WispCost}
 use runs.edit.{WispEdit, WispSource}
+use runs.learned.{learned_told}
 use runs.workload.{WispPath}
 
-/// The most a build where nothing changed runs over a graph just laid, in instructions: 230 to 320 million there, and 1400 and more
-/// where a proof's whole builds are played back over an older one.
+/// The most places a graph just laid had learned: a tree put twice leaves 4500, a few edits short of having it laid, so one side's was
+/// laid between two rows and the other's was not.
+const LEARNED_MOST: int = 1000
+
+/// The most a build where nothing changed runs over a graph just laid, in instructions, where its compiler does not say what that
+/// graph had learned: 230 to 320 million there, and 1400 and more where a proof's whole builds are played back over an older one.
 const LAID_MOST: int = 500000000
 
 /// How many edits at the most are made to have the graphs laid: a side that is not by then is judged as it is, and told.
@@ -22,6 +27,9 @@ const LAID_FROM: int = 2
 export const WIDE_TYPE: WispSource = "AvraItemName"
 const WIDE_NAME: WispSource = "AvraItemNameWide"
 
+/// The turn of the wide edit that has both graphs laid, whose name for the type no row's turn gives it.
+const WIDE_LAYS: int = 9
+
 /// How many small edits are made after the wide one before the one that is read, each a text no other row makes: the first of them
 /// find the graph as the wide edit left it, and it is laid beside them.
 const WIDE_BEFORE: int = 2
@@ -32,20 +40,29 @@ const WIDE_FROM: int = 8
 /// The wide edit, and what is made before the row after it, as a line under the table.
 export fn wide_told() -> string { "${pad_right(WispEdit.Wide.word(), 26)} `${WIDE_TYPE}`, wherever it is named; the row after it is read once that is taken back and ${WIDE_BEFORE} bodies changed" }
 
-/// What nothing changed came to on each side that built it, in instructions, none where the machine counts none: as the stores were
-/// `found`, and `now`, `turns` edits later.
-export type WispGraphs = { found: List<int?>, now: List<int?>, turns: int }
+/// What nothing changed came to on a side: what it `ran`, in instructions, none where the machine counts none; and how many places the
+/// graph it began from had `learned`, none where the compiler does not say it.
+export type WispGraph = { ran: int?, learned: int? = null }
+
+impl WispGraph {
+    /// Whether it is just laid.
+    fn is_laid() -> bool { if self.learned == null { self.ran != null && self.ran! <= LAID_MOST } else { self.learned! <= LEARNED_MOST } }
+
+    /// It in words.
+    fn told() -> string { "${if self.ran == null { "uncounted" } else { "${self.ran! / 1000000} M instructions" }}${learned_told(self.learned)}" }
+}
+
+/// The graph of each side that built, as the stores were `found`, and `now`, `turns` edits later.
+export type WispGraphs = { found: List<WispGraph>, now: List<WispGraph>, turns: int }
 
 impl WispGraphs {
     /// Whether every side plays back a graph just laid.
-    fn are_laid() -> bool { self.now.all((n) -> n != null && n! <= LAID_MOST) }
+    fn are_laid() -> bool { self.now.all((g) -> g.is_laid()) }
 
     /// It as a line of the screen.
     fn told() -> string {
-        let of = (all: List<int?>) -> all
-            .map((n) -> if n == null { "uncounted" } else { "${n! / 1000000} M" })
-            .join(" and ")
-        let came = "nothing changed ran ${of(self.found)} instructions, and ${of(self.now)} after ${self.turns} edits of both that no row reads"
+        let of = (all: List<WispGraph>) -> all.map(it.told()).join(" and ")
+        let came = "nothing changed ran ${of(self.found)}; and ${of(self.now)} after ${self.turns} edits of both that no row reads"
         if self.are_laid() { "both stores play back a graph just laid: ${came}" } else { "!! NOT SEEN THAT BOTH STORES PLAY BACK A GRAPH JUST LAID, so a clock below may be the store's: ${came}" }
     }
 }
@@ -53,7 +70,7 @@ impl WispGraphs {
 /// The graphs of two stores laid: `edits` made and built by both, each another, until nothing changed, as `plays` it, is as little work
 /// in each as over one just laid, `LAID_TURNS` times at the most.
 export fn graphs_laid(
-    plays: fn() -> Result<List<int?>, string>,
+    plays: fn() -> Result<List<WispGraph>, string>,
     edits: fn(int) -> Result<bool, string>,
 ) -> Result<WispGraphs, string> {
     let found = plays()?
@@ -85,12 +102,22 @@ impl WispLandingRun {
         let _ = apart.both(.First)?
         let place = LANDING_PLACES[0]
         let stood = apart.before.text(place.file)?
+        let named = files_naming(apart.before.at)?
         let graphs = graphs_laid(
-            () -> .Ok([b.counted?.ran for b in apart.both(.Nothing)? if b.refused == null]),
-            (turn) -> apart.built_as(place, place.edited(stood, LAID_FROM + turn)),
+            () -> .Ok(
+                [WispGraph { ran: b.counted?.ran, learned: b.learned } for b in apart.both(.Nothing)? if b.refused == null],
+            ),
+            // the wide one first: it tells a graph enough that the store owes laying it, where a small one tells it some twenty places
+            (turn) -> if turn == 1 { apart.widely_built(named) } else { apart.built_as(place, place.edited(stood, LAID_FROM + turn)) },
         )?
         if graphs.turns > 0 { apart.built_as(place, stood, undone: true)? }
         .Ok(graphs)
+    }
+
+    /// The wide type renamed in the files `named` of both sides, by a name no row gives it, built, taken back and built again.
+    fn widely_built(named: List<WispPath>) -> Result<bool, string> {
+        let _ = self.renamed(named, WIDE_LAYS)?
+        .Ok(true)
     }
 
     /// What both sides build after the wide type is renamed wherever this tree names it, and the rows of that.
