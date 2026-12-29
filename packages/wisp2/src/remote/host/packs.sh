@@ -221,11 +221,18 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
     [ "$HELD_WORD" = held ] || export AVRA_LIBRARIES_KEPT=1
     built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
+    # a table has the compiler before a change check the tree after it: what it refuses there is for the table to judge, and one that came to
+    # its count has filled the store
+    judged() {
+      [ "$HELD_WORD" = landing ] || { built "$@"; return; }
+      echo "== $1"; shift; local s=0; "$HELD_BY" "$@" --time > "$HELD_AT/judged-${2##*/}" 2>&1 || s=$?; cat "$HELD_AT/judged-${2##*/}"
+      [ $s = 0 ] || { [ $s = 1 ] && grep -q "^[0-9]* packages, .* refused" "$HELD_AT/judged-${2##*/}"; } || exit 1
+    }
     specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
     built packages/avra3 packages/avra3 link=whole
     # the longest of them goes on beside the rest: it reads nothing of packages/avra3, where a fn is added, and the two hold 4 GB. Whatever
     # fails, it is waited for: it writes the store its caller empties
-    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( built check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
+    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( judged check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
     if [ -f "$FN_IN" ]; then
       cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"; wait" EXIT
       printf "\nfn added_%s() -> int { called_%s() }\n\nfn called_%s() -> int { 0 }\n" "$HELD_WORD" "$HELD_WORD" "$HELD_WORD" >> "$FN_IN"
@@ -236,7 +243,7 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
     HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
     built packages/avra3 packages/avra3
-    built check-of-packages/avra3 check packages/avra3
+    judged check-of-packages/avra3 check packages/avra3
     [ -z "${checks:-}" ] || { wait "$checks"; s=$?; cat "$HELD_AT/checked"; [ $s = 0 ] || exit 1; }
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue

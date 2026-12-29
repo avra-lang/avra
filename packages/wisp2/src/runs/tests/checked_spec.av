@@ -12,6 +12,7 @@ use runs.developed.{DEVELOPED_TIMES, DEVELOPED_TURNS}
 use runs.landing.{WispLanded, WispLandingRun, WispLandingSide}
 use runs.landing_places.{LANDING_PLACES, WispLandingPlace, WispPlaced}
 use runs.library_checked.{LIBRARY_PLACES, library_judged}
+use runs.passed.{WispChange}
 use runs.second_copy.{copies_judged}
 use runs.switched.{SWITCHED_LEAST, SWITCHED_TURNS}
 use runs.workload.{WispPath}
@@ -326,6 +327,64 @@ spec "a small edit checked in the compiler's library" {
         same(
             "${why}${said("before")}\n${said("after")}\n${exists(joined_path(at, "after.store.library"))}",
             "${all}\n${all}\nfalse",
+        )
+    }
+}
+
+/// What the checks of a small edit in the library come to where `side`'s compiler `says` what it refuses, `counted` of them, of a landing that
+/// wrote `src/new.av` and left `src/old.av` as it was: nothing, or the first line of why there are none.
+fn refusing(name: string, side: string, says: List<string>, counted: int?) -> string {
+    let at = bench(name)
+    for of in ["was", "now"] { write_file(joined_path(at, "${of}/packages/std-avra/src/old.av"), "fn old() {}\n") }
+    write_file(joined_path(at, "now/packages/std-avra/src/new.av"), "fn new() {}\n")
+    let ends = if counted == null { "" } else { "echo '65 packages, 9 files, 9 unbroken, ${counted!} refused, 6 refused as meant, 3 warned — 1 ms, 0 worked' >&2\n" }
+    let by = joined_path(at, "refusing")
+    write_file(by, "${STAND_IN}${says.map((s) -> "echo '${s}'\n").join("")}${ends}exit 1\n")
+    must(printed(must(run_of("chmod", ["+x", by]))))
+    let both = laid(at) with { change: WispChange { before: joined_path(at, "was"), after: joined_path(at, "now") } }
+    let run = if side == "before" { both with { before: both.before with { compiler: by } } } else { both with { after: both.after with { compiler: by } } }
+    match run.library_checks() {
+        .Ok(rows) -> "${rows.length} rows",
+        .Err(why) -> why.split("\n")[0],
+    }
+}
+
+const NEW_REFUSED: string = "@std.avra/src/new.av:3:1: x is not defined"
+
+const OLD_REFUSED: string = "@std.avra/src/old.av:3:1: error[calls.unfit]: it takes no x"
+
+spec "a check by the compiler before a change, of the tree after it" {
+    then "counts where all it refuses is what the change wrote, a warning of the rest beside it" {
+        same(
+            refusing(
+                "wrote",
+                "before",
+                [
+                    NEW_REFUSED,
+                    "  = help: declare it",
+                    NEW_REFUSED,
+                    "@std.avra/src/old.av:1:1: warning[absence.compared]: always so",
+                ],
+                2,
+            ),
+            "4 rows",
+        )
+    }
+    then "is none where it refuses a source both commits hold alike, names fewer than it counts, or comes to no count" {
+        let failed = "the compiler, first build, by the before: it did not check"
+        same(
+            [
+                refusing("alike", "before", [NEW_REFUSED, OLD_REFUSED], 2),
+                refusing("fewer", "before", [NEW_REFUSED], 2),
+                refusing("cut", "before", [NEW_REFUSED], null),
+            ].join("; "),
+            "${failed}; ${failed}; ${failed}",
+        )
+    }
+    then "is held by the after to nothing it refuses" {
+        same(
+            refusing("after", "after", [NEW_REFUSED], 1),
+            "the compiler, first build, by the after: it did not check",
         )
     }
 }
