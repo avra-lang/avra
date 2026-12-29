@@ -52,6 +52,7 @@ use @std.native.{
 }
 use @std.process.at_once.{cores_at_once}
 use carried.{CARRIED_SIZE, carried_by}
+use code_words.{NumbersPlaced, code_word}
 use cores_worth.{WEIGHED_MOST, cores_worth}
 use emits.{emission}
 use profiled.{profiled}
@@ -576,10 +577,14 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
     // a process drafts one module at a time, so each unit's own is gone before the module's is written
     let gives = given_in(m, held)
     let alone = places.length == 1 && m.carried.is_empty() && level(kind) == 0
-    let prints = if alone || !kind.noted { null } else { [(body_print(units[i])?)! for i in places] }
-    let own = held[0].own.unit
-    let together = bitcode_of(if alone { numbers_apart(m, own) } else { m }, kind)?
-    let word = if alone { own.names_word(together.print.high) } else { together.print.high }
+    let prints = if level(kind) == 0 {
+        [code_word(m.own_body(k), w.own.unit) for k, w in held]
+    } else if kind.noted {
+        [(body_print(units[i])?)! for i in places]
+    } else {
+        null
+    }
+    let together = bitcode_of(if alone { numbers_apart(m, held[0].own.unit) } else { m }, kind)?
     let object = compiled(together, kind)?
     for k, i in places {
         let unit = held[k].own.unit
@@ -589,7 +594,7 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
             UnitMade {
                 name: if units[i].at == null { ENTRY } else { unit.symbol.spelled() },
                 object: object,
-                print: laid_print(prints?.get(k) ?? word, laid),
+                print: laid_print(prints?.get(k) ?? together.print.high, laid),
                 calls: unit.calls_c(),
                 reads: units[i].data_read(unit).concat(laid.flat_map(it.reads)).distinct_by(it.spelled()),
                 lays: unit.lays(),
@@ -617,16 +622,15 @@ export fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<str
     out
 }
 
-/// A word of the code the unit `u` is before any other is laid into it, each variant by its name: its own body's bitcode, out
-/// of a module of its own. Its passes read no more of what it calls than a face says, in this module or the one linked, so its
-/// code is one in both, and a neighbour's edit asks nothing here. None where it hears what its spot does not name.
+/// A word of the code the unit `u` is before any other is laid into it (`code_word`), out of a module of its own. Its passes read no more of what it
+/// calls than a face says, in this module or the one linked, so its code is one in both, and a neighbour's edit asks nothing here.
+/// None where it hears what its spot does not name.
 @question
 fn body_print(u: ProgramUnit) -> Result<int?, string> {
     let own? = u.heard() else { return .Ok(null) }
     let w? = u.holding(own, []) else { return .Ok(null) }
     let m = module_of([w], takes_beside([w]), u.at == null, ObjectKind.developed())
-    let b = bitcode_of(numbers_apart(m, own.unit), ObjectKind.developed())?
-    .Ok(own.unit.names_word(b.print.high))
+    .Ok(code_word(m.own_body(0), own.unit))
 }
 
 /// `m`, a module of the unit `own` alone, saying each number of its body by its place: one a register holds as another place's
@@ -636,34 +640,10 @@ fn numbers_apart(m: UnitModule, own: AvraUnit) -> UnitModule {
     if places.is_empty() { return m }
     let name = own.symbol.spelled()
     let told = (b: Body) -> b.name == name || b.name == ENTRY
-    let held = m
-        .lowered
-        .fns
-        .concat([m.lowered.entry])
-        .filter(told)
-        .flat_map((b) -> numbers_held(b, places))
-    mut of: Map<int, int> = {}
-    for h in held { if !of.has(h.place) { of.set(h.place, h.number) } }
-    mut later: Map<int, int> = {}
-    for h in held { if of.get(h.place) == h.number { later.set(h.at, h.place) } }
-    let apart = (b: Body) -> if told(b) { b with { later: later } } else { b }
-    m with { lowered: m.lowered with { fns: m.lowered.fns.map(apart), entry: apart(m.lowered.entry) }, numbers: [of.get(i) ?? 0 for i in 0..(places.values().max() ?? -1) + 1] }
-}
-
-/// A register holding a number, and the place the number is told by.
-type NumberHeld = { at: int, place: int, number: int }
-
-/// Each register of `b` that holds a number told by one of `places`.
-fn numbers_held(b: Body, places: Map<int, int>) -> List<NumberHeld> {
-    b.ins.filter_map(
-        (i) -> match i {
-            .ConstInt(dst, n) -> {
-                let place? = places.get(dst.index) else { return null }
-                NumberHeld { at: dst.index, place: place, number: n }
-            },
-            rest -> null,
-        },
-    )
+    let held = m.lowered.fns.concat([m.lowered.entry]).filter(told)
+    let placed = NumbersPlaced.of(held, places)
+    let apart = (b: Body) -> if told(b) { b with { later: placed.later } } else { b }
+    m with { lowered: m.lowered with { fns: m.lowered.fns.map(apart), entry: apart(m.lowered.entry) }, numbers: [placed.numbers.get(i) ?? 0 for i in 0..(places.values().max() ?? -1) + 1] }
 }
 
 /// A module's bitcode, held in memory by the process that wrote it, and what it is known by; and the numbers it holds by their
@@ -716,6 +696,14 @@ fn unkept(why: string) -> string {
 /// A module as the back end reads it: its units' own bodies, the bodies they carry, and every other those name by its face
 /// alone; which of them it defines, and where those it carries stand; and the numbers it says by their place, each in its own.
 export type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int>, numbers: List<int> = [] }
+
+impl UnitModule {
+    /// The body of the unit at `k` of those it was made of: the entry where it was made of a program's.
+    fn own_body(k: int) -> Body {
+        let entry = match self.owned { .At(_, entry) -> entry, rest -> false }
+        if entry { self.lowered.entry } else { self.lowered.fns[k] }
+    }
+}
 
 /// The module of `units`, a body two of them carry in it once, and one that is another's own not carried; where `entry`, of
 /// a program's entry alone, and where `second`, of the one unit's second entry in its place. An optimized one has laid in it,

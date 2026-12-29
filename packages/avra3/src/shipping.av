@@ -4,14 +4,15 @@
 //! NO PACK IS MADE THAT LOST A RECORD: the store it is cut from is looked over first, and the pack once it is done, by a store begun from it.
 //! ITS C SHIPS IN BOTH FORMS, a development image's and a finished one's, so neither wants a C compiler where it is taken: the run that ships
 //! makes both, and the pack is tried by a finished build too.
-//! It begins from the kinds the pack before it shipped, so it is mostly done at the first look.
+//! It begins from the kinds the pack before it shipped, so it is mostly done at the first look. Each run answers as the release this
+//! compiler is once the pack lies beside it (std-engine's `released_as`), so what ships is what it asks for then.
 use @std.engine.frontier.{EngineCompaction}
 use @std.engine.hash.{EngineHashes}
 use @std.engine.marks.{definitions}
 use @std.engine.packed.{EnginePacked, EngineRecordKind}
 use @std.engine.placed.{STORE_PLACE}
 use @std.engine.print.{own_print}
-use @std.engine.shipped.{CUT, HOLDING, MADE_BY, begun_from, shipped_dir}
+use @std.engine.shipped.{CUT, HOLDING, MADE_BY, SHIPPING, begun_from, shipped_dir}
 use @std.engine.store.{EnginePath, disk_store, store_under}
 use @std.engine.engine.{Engine}
 use @std.io.{env, list_dir, make_dirs, removed_tree, renamed, text_at, write_text}
@@ -52,8 +53,8 @@ export const BOTH_FORMS: string = "AVRA_BOTH_C_FORMS"
 const FINISHED: ProgramAsked = ProgramAsked { program: "one", verb: "build", words: [STANDS_ALONE] }
 
 /// A pack being made: `std`, the std packages it is made of, the runtime beside them; `at`, the directory all of it is done in; `root`, what this compiler
-/// calls the root of its store.
-type Packing = { std: string, at: string, root: string }
+/// calls the root of its store; `own`, its print.
+type Packing = { std: string, at: string, root: string, own: string }
 
 /// `image`, what a build made, and beside it the C of a finished image where this is the run that ships.
 export fn with_both_forms(image: string) -> Result<string, string> {
@@ -82,11 +83,11 @@ fn shipping_made(std: string) -> Result<string, string> {
     let own? = own_print() else { fail "this compiler cannot read its own binary" }
     let at = "${pack}.making"
     emptied(at)?
-    let work = Packing { std: std, at: at, root: file_name(store_under(at, STORE).of) }
+    let work = Packing { std: std, at: at, root: file_name(store_under(at, STORE).of), own: own }
     copied(std, work.elsewhere())?
     copied(joined_path(dir_of(std), "runtime"), joined_path(dir_of(work.elsewhere()), "runtime"))?
     work.asked(ProgramAsked { program: WHOLE, verb: "build" }, "whole", std)?
-    let said = work.cut(own, lines(text_at(joined_path(pack, KINDS)) ?? ""))?
+    let said = work.cut(lines(text_at(joined_path(pack, KINDS)) ?? ""))?
     let _ = removed_tree(pack) catch e -> { fail e.describe().message }
     let _ = renamed(work.pack(), pack) catch e -> { fail e.describe().message }
     let _ = removed_tree(at) catch _ -> at
@@ -122,6 +123,7 @@ impl Packing {
                 .with_var(STD_ROOT, std)
                 .with_var(STORE_PLACE, joined_path(self.at, named))
                 .with_var(ALONE, "1")
+                .with_var(SHIPPING, self.own)
                 .with_var(BOTH_FORMS, if program == WHOLE { "1" } else { "" }),
             timeout: secs(BUILD_SECS),
         }
@@ -132,7 +134,7 @@ impl Packing {
     }
 
     /// The whole store cut to `kinds` and to each kind a program of the short list still misses, until none does: how much ships.
-    fn cut(own: string, kinds: List<string>) -> Result<string, string> {
+    fn cut(kinds: List<string>) -> Result<string, string> {
         let store = disk_store(self.store("whole"))
         let whole = Engine.opened(store, definitions())
         let job = whole.looked_over()
@@ -141,8 +143,8 @@ impl Packing {
         mut ships: Map<EngineRecordKind, bool> = {}
         for k in kinds { ships.set(EngineRecordKind(k), true) }
         for look in 1..LOOKS_MOST + 1 {
-            let packed = self.laid(job, ships, own)?
-            let missed = self.missed(job, packed.holds, own)?
+            let packed = self.laid(job, ships)?
+            let missed = self.missed(job, packed.holds)?
             packed.holds.freed()
             if missed.is_empty() {
                 written(
@@ -165,7 +167,7 @@ impl Packing {
     }
 
     /// The pack laid with what ships of the whole store: the directories of a store that hold its records, and whose they are.
-    fn laid(job: EngineCompaction, ships: Map<EngineRecordKind, bool>, own: string) -> Result<
+    fn laid(job: EngineCompaction, ships: Map<EngineRecordKind, bool>) -> Result<
         EnginePacked,
         string,
     > {
@@ -179,21 +181,18 @@ impl Packing {
         if lost > 0 { fail "${lost} records of what ships were not kept" }
         emptied(joined_path(self.pack(), STORE))?
         for d in HOLDING { let _ = renamed(joined_path(into.of, d), joined_path(self.pack(), "${STORE}/${d}")) catch e -> { fail e.describe().message } }
-        written(joined_path(self.pack(), MADE_BY), own)?
+        written(joined_path(self.pack(), MADE_BY), self.own)?
         .Ok(packed)
     }
 
     /// Each kind of record a build or a check of some program of the short list, over a store begun from the pack that `holds` what it holds, made again.
-    fn missed(job: EngineCompaction, holds: EngineHashes, own: string) -> Result<
-        List<EngineRecordKind>,
-        string,
-    > {
+    fn missed(job: EngineCompaction, holds: EngineHashes) -> Result<List<EngineRecordKind>, string> {
         mut all: List<EngineRecordKind> = []
         let listed = list_dir(joined_path(self.std, TRIED)) catch e -> { fail e.describe().message }
         for a in [ProgramAsked { program: p, verb: v } for p in listed for v in ["build", "check"]]
             .concat([FINISHED]) {
             emptied(joined_path(self.at, "run/${STORE}"))?
-            if !(begun_from(self.pack(), STORE, self.store("run"), own) is .Taken(_)) { fail "a store does not begin from the pack" }
+            if !(begun_from(self.pack(), STORE, self.store("run"), self.own) is .Taken(_)) { fail "a store does not begin from the pack" }
             self.asked(a, "run", self.elsewhere())?
             let run = disk_store(self.store("run"))
             all = all.concat(job.kinds_missed(holds, run))

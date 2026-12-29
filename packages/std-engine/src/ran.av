@@ -19,6 +19,7 @@ use @std.bits.{bits_of}
 use @std.engine.encoding.{Encoded, EngineBroken, EngineInts, EngineView, viewed, viewed_at}
 use @std.engine.hash.{EngineHash, hash}
 use @std.engine.print.{own_print, unnamed_print}
+use @std.engine.shipped.{released_as}
 use @std.engine.unit_list.{EngineUnits}
 use @std.meta.{sealed}
 use @std.text.{nul_at}
@@ -81,10 +82,11 @@ type EngineRan = { list: EngineHash?, places: Bytes, codes: List<string>, query:
 @root_form
 type EnginePrintList = { words: List<int> }
 
-/// The units of an image, by chunk: the word each ends with, how many it holds, and the key their prints are kept under.
+/// The units of an image, by chunk: the word each ends with, how many it holds, and the key their prints are kept under; and
+/// the release that runs them (`released_as`), whose list holds no unit of another's.
 @Encoded
 @root_form
-type EngineUnitRuns = { ends: List<int>, counts: List<int>, kept: List<EngineHash> }
+type EngineUnitRuns = { ends: List<int>, counts: List<int>, kept: List<EngineHash>, release: string = "" }
 
 /// A chunk of an image's units as the image lays it: the word each is found by, least first; the key their prints are kept
 /// under; and those.
@@ -188,19 +190,21 @@ export fn units_laid(units: EngineUnits) -> Bytes {
 /// order, the key those are kept under, and the place of its first among them all.
 type EngineImageRun = { names: EngineInts, prints: EngineInts, kept: EngineHash, first: int }
 
-/// An image's code: its units, by chunk; how many they are; the list of its chunks, as a store keeps it, and the key that is
+/// An image's code: its units, by chunk, and the release that runs them; how many they are; the list of its chunks, as a store keeps it, and the key that is
 /// kept under, which names the image; and whether those are every unit that runs — so one it does not hold is code no print
 /// tells — or only the units a spec plays, the rest none of what it tells.
 export type EngineImage = {
     runs: List<EngineImageRun>,
+    release: string,
     count: int,
     listed: Bytes,
     print: EngineHash,
     every: bool,
 }
 
-/// The image whose units the chunks `laid` tell, in order, `every` saying whether those are every unit that runs.
-fn image_of(laid: List<EngineView>, every: bool) -> EngineImage {
+/// The image whose units the chunks `laid` tell, in order, `every` saying whether those are every unit that runs, run by the
+/// release `release`.
+fn image_of(laid: List<EngineView>, every: bool, release: string) -> EngineImage {
     mut runs: List<EngineImageRun> = []
     mut count = 0
     for v in laid {
@@ -220,13 +224,18 @@ fn image_of(laid: List<EngineView>, every: bool) -> EngineImage {
         ends: runs.map((r) -> r.names.at(r.names.length - 1)),
         counts: runs.map((r) -> r.names.length),
         kept: runs.map(it.kept),
+        release: release,
     }.saved()
-    EngineImage { runs: runs, count: count, listed: listed, print: hash(listed), every: every }
+    EngineImage { runs: runs, release: release, count: count, listed: listed, print: hash(listed), every: every }
 }
 
-/// The image whose units' code `print_of` prints, `every` as `image_of` reads it.
-export fn engine_image(print_of: Map<string, int>, every: bool = true) -> EngineImage {
-    image_of(units_of(print_of).ordered().cut().map((c) -> viewed(units_laid(c)).ok()!), every)
+/// The image whose units' code `print_of` prints, `every` and `release` as `image_of` reads them.
+export fn engine_image(print_of: Map<string, int>, every: bool = true, release: string = "") -> EngineImage {
+    image_of(
+        units_of(print_of).ordered().cut().map((c) -> viewed(units_laid(c)).ok()!),
+        every,
+        release,
+    )
 }
 
 /// The first of `count` chunks whose end, as `end_at` tells it, is no lesser than `word`: `count` where each is.
@@ -344,7 +353,7 @@ once fn own_image() -> Cell<EngineImage?> {
         chunks.push(viewed_at(at!, avra_bytes_len(at!), null).ok()!)
         at = avra_engine_unit_chunk(chunks.length)
     }
-    Cell.new(if chunks.is_empty() { null } else { image_of(chunks, true) })
+    Cell.new(if chunks.is_empty() { null } else { image_of(chunks, true, released_as()) })
 }
 
 /// The name of the unit numbered `id`, as octets.
@@ -444,11 +453,12 @@ impl Engine {
         codes.all((c) -> prints.has(c))
     }
 
-    /// Which units of the list kept as `list` are this image's; none where the store lost it.
+    /// Which units of the list kept as `list` are this image's; none where the store lost it, or another release ran them.
     fn list_held(list: EngineHash) -> EngineRunsHeld? {
         let known = self.units_held.get().get(list)
         if known != null { return known }
         let runs? = self.runs_listed(list) else { return null }
+        if runs.release != (self.running_image()?.release ?? "") { return null }
         mut mine: Map<EngineHash, bool> = {}
         for r in self.running_image()?.runs ?? [] { mine.set(r.kept, true) }
         mut ends: List<int> = []
