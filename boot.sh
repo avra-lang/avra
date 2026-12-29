@@ -377,6 +377,8 @@ sshd_up & s=$!; pipe_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
 linking &
+# the LLVM a compiler carries, brought beside the runs: a line that wants it waits for it, and one that does not never does
+{ bash "$W/there.sh" llvm-laid > /dev/null 2> "$W/llvm.log"; said "$(tail -n 1 "$W/llvm.log")"; } &
 # a debugger for a trap's backtrace: lldb as the LLVM the system carries names it, and gdb, fetched beside the runs;
 # none waits for it
 debuggers() {

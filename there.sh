@@ -575,6 +575,9 @@ SELF=${SELF:-$BASH_SOURCE}
 #   release-tried <key>   the release of the tree the asking run stands in, by that tree's install/make.sh, tried on bare systems by its
 #                         install/bare.sh and put in the pool as <key>'s: 0 where every system was tried whole and nothing went wrong.
 #                         Where the pool holds <key>'s, what came of that is said again, and none is made
+#   llvm-laid [<by>]      the LLVM a compiler carries, made of its source by the install/llvm.sh whose sha256 begins by <by>, this script's own
+#                         where none is said, laid here from the pool where it does not stand: the folder it lies in. It fails, and names
+#                         it, where the pool has none that comes whole: no other LLVM is laid in its place
 # IT IS GIVEN OUT TO NOBODY. The pool keeps it encrypted, and it is signed by a key of the pool's own, which no installer a user has
 # knows. That key is made with the LLVM it signs too and kept beside it, so an LLVM is made once for as long as its script stands.
 # A name in the pool says that it is an `after-` or the `base-` it is made over, and a key: the pool's names are for all to read.
@@ -595,6 +598,29 @@ release_up() { # <name> <begin> <kept> <dir> <what...>
   part_up "$dir" "$name" 0 || { echo "WRONG $name did not go up"; return 1; }
   pool_off $(pool_names | cut -d' ' -f2 | grep "^$begin" | tail -n +$((kept + 1)))
 }
+# THE LLVM A COMPILER CARRIES, as the pool holds it and as it is laid: `llvm-<processor>-<by>`, by the first 16 of the sha256 of the install/llvm.sh that
+# made it, the trunk's here. Each release that is made offers its own, sealed as a pack is, with the sha256 of what is inside; the two newest stay.
+LLVM_BY=13afba4b151ac6e8; LLVMS=${LANES%/*}/llvm; LLVMS_KEPT=2
+llvm_name() { echo "llvm-$(uname -m)-${1:-$LLVM_BY}"; } # [<by>]
+llvm_up() { # <archive> <llvm.sh> <scratch>
+  local n; n=$(llvm_name "$(sha256sum "$2" | cut -c1-16)"); ! pool_names | cut -d' ' -f2 | grep -qxF "$n.0" || return 0
+  mkdir "$3/llvm" && ln "$1" "$3/llvm/archive" && sha256sum < "$1" | cut -d' ' -f1 > "$3/llvm/sha256" && release_up "$n" "llvm-$(uname -m)-" "$LLVMS_KEPT" "$3/llvm" archive sha256 && echo "$n: put in the pool"
+}
+llvm_laid() { # [<by>]
+  local d; d=$LLVMS/$(llvm_name "${1:-}"); mkdir -p "$LLVMS"
+  [ -d "$d" ] || with_lock "$LLVMS/lock" "$SELF" llvm-brought "${d##*/}" >&2 || return 1
+  echo "$d"
+}
+llvm_brought() ( # <name>
+  [ ! -d "$LLVMS/$1" ] || exit 0
+  pool_there || { echo "$1: this runner's boot holds no pool"; exit 1; }
+  t0=$(date +%s%N); since() { echo $((($(date +%s%N) - t0) / 1000000)); }; w=$(mktemp -d "$LLVMS/next.XXXXXX"); trap 'emptied "$w"' EXIT
+  release_down "$1" "$w" && [ "$(sha256sum < "$w/archive" | cut -d' ' -f1)" = "$(cat "$w/sha256")" ] || { echo "$1: the pool has none that comes whole, and no other LLVM is laid for it"; exit 1; }
+  came=$(since); ( set -o pipefail; zstd -dcq --long=27 "$w/archive" | tar xf - -C "$w" ) && [ -f "$w/llvm/lib/libavra_llvm.a" ] || { echo "$1: what the pool holds is no LLVM to carry"; exit 1; }
+  mv -T "$w/llvm" "$LLVMS/$1" || exit 1
+  ls -dt "$LLVMS"/llvm-* | tail -n +$((LLVMS_KEPT + 1)) | while read -r d; do emptied "$d"; done
+  echo "$1: laid in $(since) ms, of which $came to bring and open it"
+)
 # What came of <key>'s, as whoever tried it said last, with each check that went wrong; it fails where the pool holds no word of it.
 release_known() { # <key> <dir>
   pool_names | cut -d' ' -f2 | grep -qxF "after-$1.0" && mkdir "$2/known" && release_down "after-$1" "$2/known" && [ -s "$2/known/out/verdict" ] || return 1
@@ -623,6 +649,7 @@ release_tried() { # <key>
   made=$(cd "$w/out/llvm" 2>/dev/null && ls -t -- *.sig 2>/dev/null | head -n 1)
   base=base-$(printf %s "${made%%.tar*}" | sha256sum | cut -c1-16)
   if [ -n "$made" ] && [ "$base" != "$had" ]; then release_up "$base" base- 1 "$w" key.pem "out/llvm/${made%.sig}" "out/llvm/$made"; fi
+  [ -z "$made" ] || llvm_up "$w/out/llvm/${made%.sig}" "$w/tree/$install/llvm.sh" "$w"
   [ $s = 0 ] || { echo "RED: no release was made of $key"; return 1; }
   sh "$w/tree/$install/bare.sh" "$w/out" 2>&1 | tee "$w/out/tried"; s=${PIPESTATUS[0]}
   release_word "$s" "$w" "$key" > "$w/out/verdict"
@@ -849,11 +876,18 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
     [ "$HELD_WORD" = held ] || export AVRA_LIBRARIES_KEPT=1
     built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
+    # a table has the compiler before a change check the tree after it: what it refuses there is for the table to judge, and one that came to
+    # its count has filled the store
+    judged() {
+      [ "$HELD_WORD" = landing ] || { built "$@"; return; }
+      echo "== $1"; shift; local s=0; "$HELD_BY" "$@" --time > "$HELD_AT/judged-${2##*/}" 2>&1 || s=$?; cat "$HELD_AT/judged-${2##*/}"
+      [ $s = 0 ] || { [ $s = 1 ] && grep -q "^[0-9]* packages, .* refused" "$HELD_AT/judged-${2##*/}"; } || exit 1
+    }
     specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
     built packages/avra3 packages/avra3 link=whole
     # the longest of them goes on beside the rest: it reads nothing of packages/avra3, where a fn is added, and the two hold 4 GB. Whatever
     # fails, it is waited for: it writes the store its caller empties
-    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( built check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
+    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( judged check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
     if [ -f "$FN_IN" ]; then
       cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"; wait" EXIT
       printf "\nfn added_%s() -> int { called_%s() }\n\nfn called_%s() -> int { 0 }\n" "$HELD_WORD" "$HELD_WORD" "$HELD_WORD" >> "$FN_IN"
@@ -864,7 +898,7 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     cp "$HELD_BY" "$HELD_AT/other"; printf "\n# %s\n" "$HELD_WORD" >> "$HELD_AT/other"
     HELD_BY=$HELD_AT/other built tools-of-packages/avra3 packages/avra3
     built packages/avra3 packages/avra3
-    built check-of-packages/avra3 check packages/avra3
+    judged check-of-packages/avra3 check packages/avra3
     [ -z "${checks:-}" ] || { wait "$checks"; s=$?; cat "$HELD_AT/checked"; [ $s = 0 ] || exit 1; }
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue
@@ -1870,9 +1904,9 @@ counted() { # <verb> <words...>
   done <<'END'
 0 0 up tight stands-down stands_down roomy-asked tmp-left host protocol floor keeps settings free status pool-swept place-lines
 0 0 trunk-first trunk_first store_first stores stores_looked
-0 1 roomy roomy_held stop
+0 1 roomy roomy_held stop llvm-laid
 1 1 answers-off cancel checked_own compiler compilers-shared ended files made own-down pack-up save store-have store-put took
-1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried ahead-at ahead-awaited
+1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried llvm-brought ahead-at ahead-awaited
 1 2 answers-sent answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
@@ -1949,7 +1983,7 @@ case $1 in
   trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
-  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;;
+  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;; llvm-laid) llvm_laid "${2:-}" ;;
   trunk-ahead) with_lock "$4/ahead.lock" "$SELF" trunk_ahead "$2" "$3" "$4" "$5" ;;
   trunk_ahead) trunk_ahead "$2" "$3" "$4" "$5" ;;
   store-beside) store_beside "$2" "$3" "${4:-}" ;;
@@ -1957,7 +1991,7 @@ case $1 in
   store_based) store_based "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
   ahead-at) ahead_at "$STORE/wisp2-build/$2" ;;
-  ahead-awaited) ahead_awaited "$2" ;;
+  ahead-awaited) ahead_awaited "$2" ;; llvm-brought) llvm_brought "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
