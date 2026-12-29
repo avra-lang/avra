@@ -134,8 +134,8 @@ over_tree() { # <dir> <command...>
 SHARED_TMP=avra-$UID
 # Where runs left what they wrote to /tmp before it was each its own, and how many minutes what nobody holds or writes stands there.
 MACHINE_TMP=${WARM_TMP:-/tmp}; TMP_MINUTES=${WARM_TMP_MINUTES:-120}; LEFT_MINUTES=${WARM_LEFT_MINUTES:-30}
-# This script, wherever it is run from: what a run calls back into stands elsewhere.
-case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
+# This script, wherever it is run from, and by its own version's name: a run calls back into the one it began by, whatever stands by then.
+[ ! -L "$0" ] || exec bash "$(readlink -f "$0")" "$@"; case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=1; KEPT=120; SHARE_LEFT=300; WHOLE_LEFT=1800
 # How long a named store nothing uses stands, and a compiler's own root under a machine store no process marked used.
@@ -902,8 +902,9 @@ graphs_laid() ( # <compiler> <store> <root> <dir>
       n=$((n + 1)); : > "$log"
       TMPDIR=$4 AVRA_MACHINE_STORE_DIR=$2 "$1" --graph-aside $of "$d" > /dev/null 2>&1 < /dev/null
       left_alone "TMPDIR=$4" || return 1
-      word=$(cat "$log")
-      case $word in laid) laid="$laid $of:${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed $of:${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
+      # a tool's is the second line, and the one line there is of an older compiler
+      case $d in */.avra-cache/tool/*) word=$(sed -n 2p "$log") ;; *) word=$(sed -n 1p "$log") ;; esac; word=${word:-$(cat "$log")}
+      case $word in laid|"laid, after "*) laid="$laid $of:${d#"$TREE"/packages/}" ;; *"none is owed"*) ;; *) owed="$owed $of:${d#"$TREE"/packages/}: ${word:-it said nothing};" ;; esac
     done
   done
   [ -z "$owed" ] || { echo "a graph is still dear to play back, so each run that takes it up would walk the whole:$owed" >&2; return 1; }
@@ -1711,7 +1712,7 @@ promise() { # <lane> <seconds>
   local to; to=$(promised); [ -z "$to" ] || [ "$to" = "$1" ] || { said Full; return 0; }
   echo "$1 $(($(date +%s) + $2))" > "$W/promised.next" && mv "$W/promised.next" "$W/promised" && said Same
 }
-# What a place request would be told before anything is kept: `Full` where leaving or no room, `Busy` for another round of the lane.
+# What a place request would be told before anything is kept: `Full` where leaving, no room or promised to another, which holds no client's maker; `Busy` for another round of the lane.
 refused() { # <lane> <token> <room>
   [ ! -e "$W/leaving" ] || { said Full; return 1; }
   all=$(held)
@@ -1720,7 +1721,7 @@ refused() { # <lane> <token> <room>
     $1 == l && $4 != t && rb($4) != rb(t) { f = 1 }
     END { exit !f }' && { said Busy; return 1; }
   echo "$all" | crowded "$1" "$3" && { said Full; return 1; }
-  to=$(promised); [ -z "$to" ] || [ "$to" = "$1" ] || echo "$all" | awk -v l="$1" '$1 == l { f = 1 } END { exit !f }' || { said Full; return 1; }
+  case $1 in wisp2-maker-*) to= ;; *) to=$(promised) ;; esac; [ -z "$to" ] || [ "$to" = "$1" ] || echo "$all" | awk -v l="$1" '$1 == l { f = 1 } END { exit !f }' || { said Full; return 1; }
   return 0
 }
 placed() { # <lane> <token> <room>
