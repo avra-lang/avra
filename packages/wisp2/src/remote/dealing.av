@@ -89,15 +89,7 @@ export type LinePackage = {
     settled: Cell<Map<int, string>> = Cell.new({}),
     tries: Cell<Map<int, int>> = Cell.new({}),
     ended: Cell<int> = Cell.new(0),
-    // when a first file of it was begun with its answers nowhere, when one was built, and when they were put where every runner can lay
-    // them, and as what; the runners that could not put them, and those they did not come to
-    begun_ms: Cell<int?> = Cell.new(null),
-    built_ms: Cell<int?> = Cell.new(null),
-    put_ms: Cell<int?> = Cell.new(null),
-    put: Cell<LinePut?> = Cell.new(null),
-    unput: Cell<List<string>> = Cell.new([]),
-    unlaid: Cell<List<string>> = Cell.new([]),
-    // the longest any runner of the line took to work them out, in milliseconds
+    // the longest any runner of the line took to work out its answers, in milliseconds
     slowest_ms: Cell<int> = Cell.new(0),
     // when it came into the line, until its first file is taken
     came_ms: Cell<int?> = Cell.new(null),
@@ -109,9 +101,6 @@ export type LinePut = { name: string, root: string, mb: int }
 
 /// What `said` tells was put; none where it tells of none.
 export fn line_put(said: string) -> LinePut? { LinePut.from_json_text(said) catch null }
-
-/// How answers go from the runner they stand on to another: put, none where they were not; and laid, whether they came.
-export type LineHanding = { puts: fn(Runner) -> LinePut?, lays: fn(Runner, LinePut) -> bool }
 
 /// How long a held runner may stand idle while files wait, in milliseconds.
 const IDLE_MS = 60000
@@ -154,8 +143,7 @@ export type RemoteLine = {
     refused: fn() -> bool = () -> false,
     // the packages each is built of mostly the same sources as
     alike: Map<string, List<string>> = {},
-    // whether the answers of those are handed on, and the runners held for it, by name
-    hands: bool = false,
+    // the runners the line holds, by name
     seats: Cell<Map<string, Runner>> = Cell.new({}),
     // whether it gives the laws alone, and the runners held for those beside other lanes
     laws: bool = false,
@@ -282,7 +270,6 @@ impl LinePackage {
     fn stood(runner: string) {
         self.slowest_ms.set(self.first_at(now_ms()))
         self.stands.put(runner, LineStand { stands: true, due_ms: 0 })
-        if self.built_ms.get() == null { self.built_ms.set(now_ms()) }
     }
 
     /// The runners that have the `at`th file.
@@ -376,8 +363,7 @@ impl RemoteLine {
             self.files_at(runner).is_empty()
     }
 
-    /// That one by what each package waits for: one whose answers are handed there is taken last, and only where its file ends there
-    /// alone before they are expected.
+    /// That one by what each package waits for.
     fn chosen(runner: string?, width: int) -> LinePackage? {
         let now = now_ms()
         let waiting = self.roomy(self.waiting(runner), runner)
@@ -389,19 +375,16 @@ impl RemoteLine {
         let on? = runner else { return of(waiting) }
         if self.hurried.get().contains(on) { return of(waiting) }
         let free = waiting.filter((p) -> !self.finds_soon(p, on) && !self.waits_ahead(p, on))
-        let ready = free.filter((p) -> self.handed_there(p, on, now) == null)
-        let tried = [self.lawful(ready, on, now)]
-            .concat(
-                self.openers.tried(
-                    ready,
-                    self.alike,
-                    self.packages.get(),
-                    on,
-                    self.seats.get().length + self.asked.get().length,
-                    !self.files_at(on).is_empty(),
-                ),
-            )
-            .concat([free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms())])
+        let tried = [self.lawful(free, on, now)].concat(
+            self.openers.tried(
+                free,
+                self.alike,
+                self.packages.get(),
+                on,
+                self.seats.get().length + self.asked.get().length,
+                !self.files_at(on).is_empty(),
+            ),
+        )
         for some in tried {
             let p? = of(some) else { continue }
             return p
@@ -462,12 +445,7 @@ impl RemoteLine {
         !self.coming.get().is_empty() ||
             !self.unmet().is_empty() ||
             !self.hurried.get().contains(runner) &&
-                self
-                    .waiting(runner)
-                    .any(
-                        (p) -> self.waits_ahead(p, runner) ||
-                            self.handed_there(p, runner, now_ms()) != null,
-                    )
+                self.waiting(runner).any((p) -> self.waits_ahead(p, runner))
     }
 
     /// What is left to do on one more runner, in milliseconds: nothing where one would end the line no sooner.
@@ -517,7 +495,6 @@ impl RemoteLine {
         let stand = package.stands.get().get(runner)
         let first_ms = package.first_at(now)
         let mb = package.wants_mb(file, runner)
-        if package.stands.get().is_empty() { package.begun_ms.set(now) }
         if stand == null {
             package.stands.put(
                 runner,
@@ -749,7 +726,6 @@ impl RemoteLine {
         if waiting.any(
             (p) -> self.finds_soon(p, runner) || p.stands.get().get(runner)?.stands == false,
         ) { return .First }
-        if waiting.any((p) -> self.handed_there(p, runner, now_ms()) != null) { return .Answers }
         .Unpaid
     }
 
@@ -792,7 +768,6 @@ impl RemoteLine {
     fn told() -> string {
         fullness(self.worked_ms.get(), self.held_ms.get(), self.waited.get()) +
             "; ${self.places.told(self.worked_ms.get(), self.held_ms.get())}" +
-            self.refusals() +
             self.again_told() +
             self.traced_told() +
             (self.ahead?.told() ?? "")
