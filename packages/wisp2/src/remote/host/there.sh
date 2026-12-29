@@ -106,7 +106,7 @@ at_tree() {
 }
 # What this script may be told, which a command begun as root is told too, by name: a command line is read by every process
 # here and logged, so no value goes on one. No secret is among them: what needs one reads it where `secret` does.
-TOLD_ON=HOME,WARM_OVER,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_PACKS_MOST,WARM_SETTLED_S,WARM_HELD_S,WARM_ASKED_S
+TOLD_ON=HOME,WARM_OVER,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_PACKS_MOST,WARM_SETTLED_S,WARM_TOLD_S,WARM_STALLED_S,WARM_HELD_S,WARM_ASKED_S
 # What root starts a command by to run as this user again.
 AS_ME=(setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups)
 # The command run as this user where <dir> stands at $TREE.
@@ -333,7 +333,7 @@ POOL_RELEASE=warm-trunk
 # most MB of a root it takes; how long a claim to one stands, and how often it is asked after, in seconds; what ends an ask that stands still.
 POOL_PART=${WARM_POOL_PART:-128m}; POOL_AT_ONCE=8; POOL_KEPT=3; POOL_AHEAD=6; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}; MOVES="--speed-limit 1000 --speed-time ${WARM_STILL_S:-30}"
 # How many seconds a put waits for the writers of a store to end.
-export SETTLED_S=${WARM_SETTLED_S:-60}
+export SETTLED_S=${WARM_SETTLED_S:-60} TOLD_S=${WARM_TOLD_S:-10} STALLED_S=${WARM_STALLED_S:-300}
 # How many seconds a job of a store is given to end, and a compiler to build itself from the root about to be put, which holds all it needs or is refused.
 HELD_S=${WARM_HELD_S:-300}; ASKED_S=${WARM_ASKED_S:-$HELD_S}
 secret() {
@@ -518,7 +518,7 @@ trunk_left() { # <kept>
   [ -x "$k/avra3" ] && [ -d "$k/store/engine3" ] || { echo "trunk-left: no proof stands at $k" >&2; return 1; }
   root=$(root_of "$k/avra3"); [ -n "$root" ] || { echo "trunk-left: the compiler at $k names no store root" >&2; return 1; }
   emptied "$d"; mkdir -p "$d/store"; cp -p "$k/avra3" "$d/avra3"; step_at=$(date +%s); steps=
-  STORE=$k/store SETTLED_S=$HELD_S settled "$root" "$d/store" || { echo "trunk-left: what the proof answered could not be linked" >&2; return 1; }
+  STORE=$k/store SETTLED_S=ended settled "$root" "$d/store" || { echo "trunk-left: what the proof answered could not be linked" >&2; return 1; }
   stepped linked
   pooled_built "$d/avra3" "$d/store" "$d/scratch" put > "$d/built.log" 2>&1 || { tail -n 5 "$d/built.log" >&2; echo "trunk-left: what its root is to hold does not build at $TREE" >&2; return 1; }
   left_alone "TMPDIR=$d/scratch" || { echo "trunk-left: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }

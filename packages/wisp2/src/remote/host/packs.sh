@@ -59,21 +59,54 @@ pack_known() { # <dir> <chain> <root> <names>
   chain_names "$3" < "$2" > "$1/pooled.names"; cp "$2" "$1/pooled"
 }
 # The files of the store root <root> that are whole for good linked into the store <dir>, which takes no room, no sweep
-# letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S: one held longer is
-# left out, and told on stderr with who writes it. A file two stores hold is written by neither again, so it may be written by none.
+# letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S, or as long as it works where that is
+# `ended`: one is left out whose writer is gone while what that began keeps the lock, or has stood still for STALLED_S, the segment no longer
+# and no processor time used by it or by what it began. Who is waited for past TOLD_S is told on stderr, and what is left out and why.
+# A file two stores hold is written by neither again, so it may be written by none.
 # The index's tiers are left out: a store reads the segments no tier covers as it opens, and writes a tier of its own.
 settled() { # <root> <dir>
   perl -MFcntl=:flock -e '
     my ($store, $root, $out) = @ARGV; my $d = "$store/engine3/$root"; my $to = "$out/engine3/$root"; my @held;
+    my $ended = $ENV{SETTLED_S} eq "ended"; my $began = time; my $tells = $began + $ENV{TOLD_S}; my ($looked, %seen, %gone, %left) = (0);
+    # who locks each of the files and lives: the file, the process and its command
+    sub lockers {
+      my %at = map { (stat $_)[1] => $_ } @_; open my $l, "<", "/proc/locks" or return;
+      map { my ($p, $i) = (split)[4, 5]; my $f = /WRITE/ && $at{(split /:/, $i)[2]}; my $c = ""; if ($f && open my $h, "<", "/proc/$p/cmdline") { local $/; ($c = <$h> // "") =~ tr/\0/ / } $c ? [$f, $p, $c] : () } <$l>;
+    }
+    sub writers { join "; ", map { "$$_[1] $$_[2]" } lockers(@_) }
+    # the processor time of each process, and which one began it
+    sub worked {
+      my (%by, %used);
+      for (glob "/proc/[0-9]*/stat") { open my $h, "<", $_ or next; (<$h> // "") =~ /^(\d+) .*\) \S (\d+) (?:\S+ ){9}(\d+) (\d+) (\d+) (\d+) / or next; $by{$1} = $2; $used{$1} = $3 + $4 + $5 + $6 }
+      delete $used{$$}; return (\%by, \%used);
+    }
+    # what <pid> and all it began have used
+    sub used_by { my ($p, $by, $used) = @_; join " ", map { my $q = $_; $q = $$by{$q} while $q && $q != $p; $q ? "$_:$$used{$_}" : () } sort keys %$used }
+    # one turn of the wait for who locks the files; whether any is worth another
+    sub waits_for {
+      select undef, undef, undef, 0.2; my $now = time;
+      if ($now != $looked) {
+        $looked = $now; my @who = lockers(@_); my @worked = worked(); my %lives = map { $$_[0] => 1 } @who;
+        for my $f (@_) { if ($lives{$f}) { delete $gone{$f} } elsif ($now - ($gone{$f} //= $now) > 1) { $left{$f} = "who locked it is gone" } }
+        for (@who) {
+          my ($f, $p, $c) = @$_; my $as = (-s $f // 0) . " " . used_by($p, @worked); my $was = $seen{"$p $f"};
+          if (!$was || $$was[0] ne $as) { $seen{"$p $f"} = [$as, $now] } elsif ($now - $$was[1] >= $ENV{STALLED_S}) { $left{$f} = "who writes it stood still for $ENV{STALLED_S} s: $p $c" }
+        }
+        if (@who && $now >= $tells) { $tells = $now + 60; print STDERR "waited ", $now - $began, " s so far for who writes the store: ", join("; ", map { "$$_[1] $$_[2]" } @who), "\n" }
+      }
+      return grep { !$left{$_} } @_;
+    }
     my ($newest) = sort { $b <=> $a } grep { /^\d+$/ } map { s{.*/}{}r } glob "$d/leaving/*";
-    for my $f ("$d/standing", defined $newest ? "$d/leaving/$newest" : ()) { open my $h, "<", $f or next; flock $h, LOCK_SH; push @held, $h }
+    for my $f ("$d/standing", defined $newest ? "$d/leaving/$newest" : ()) {
+      open my $h, "<", $f or next; push @held, $h;
+      until (flock $h, LOCK_SH | LOCK_NB) { waits_for($f) or print(STDERR "goes on without the lock of $f: $left{$f}\n"), last }
+    }
     sub linked { my ($f, $as) = @_; chmod((stat $f)[2] & 07555, $f) or die "$f: $!\n"; link $f, "$to/$as" or die "$f: $!\n" }
     mkdir $_ for $out, "$out/engine3", $to, "$to/segments", "$to/blobs";
-    my $until = time + $ENV{SETTLED_S}; my %written;
+    my $until = $ended || time + $ENV{SETTLED_S}; my %written;
     sub held_by_writer { my $f = shift; open my $h, "<", $f or return 0; return !flock $h, LOCK_SH | LOCK_NB }
-    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || time >= $until; select undef, undef, undef, 0.2 }
-    sub writers { my %at = map { (stat $_)[1] => 1 } @_; open my $l, "<", "/proc/locks" or return ""; join "; ", map { my ($p, $i) = (split)[4, 5]; my $c = ""; if (/WRITE/ && $at{(split /:/, $i)[2]} && open my $h, "<", "/proc/$p/cmdline") { local $/; ($c = <$h> // "") =~ tr/\0/ / } $c ? "$p $c" : () } <$l> }
-    print STDERR scalar(keys %written), " segment(s) still written left out after $ENV{SETTLED_S} s: ", writers(keys %written), "\n" if %written;
+    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || !$ended && time >= $until || !waits_for(keys %written) && $ended }
+    print STDERR scalar(keys %written), " segment(s) still written left out", $ended ? ": " . join("; ", map { $left{$_} // () } sort keys %written) : " after $ENV{SETTLED_S} s: " . writers(keys %written), "\n" if %written;
     for my $k ("segments", "blobs") { opendir my $in, "$d/$k" or next; for (sort readdir $in) {
       next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
       linked($f, "$k/$_") } }' "$STORE" "$@"
@@ -91,9 +124,9 @@ store_based() { # <dir>
   fi
 }
 # The store <dir> begun as links to all the store <store> answered: what is asked over it adds nothing to that one. What is still being
-# written is waited for <secs>, and as long as any job of a store where none are said.
+# written is waited for <secs>, and as long as its writer lives where none are said.
 store_beside() { # <store> <dir> [<secs>]
-  local r; mkdir -p "$2"; for r in "$1"/engine3/*/; do r=${r%/}; STORE=$1 SETTLED_S=${3:-$HELD_S} settled "${r##*/}" "$2" || return 1; done
+  local r; mkdir -p "$2"; for r in "$1"/engine3/*/; do r=${r%/}; STORE=$1 SETTLED_S=${3:-ended} settled "${r##*/}" "$2" || return 1; done
 }
 # Whether the pool holds every part of the packs on stdin.
 packs_stand() { local l; l=$(pool_names | cut -d' ' -f2); awk 'NR == FNR { has[$1]; next } { for (i = 0; i < $2; i++) if (!(($1 "." i) in has)) exit 1 }' <(echo "$l") -; }
@@ -158,7 +191,7 @@ trunk_grown() { # <commit> <dir> <root>
   left_alone "TMPDIR=$w/scratch" || { echo "trunk-ready $c: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
   graphs_laid "$w/avra3" "$STORE" "$root" "$w/scratch" || { echo "trunk-ready $c: not sent" >&2; return 1; }
   stepped "what it is to hold built"
-  SETTLED_S=$HELD_S settled "$root" "$w" || { echo "trunk-ready $c: its root could not be linked" >&2; return 1; }
+  SETTLED_S=ended settled "$root" "$w" || { echo "trunk-ready $c: its root could not be linked" >&2; return 1; }
   added_names "$w/engine3/$root" > "$w/new"
   mb=$(added_mb "$w/engine3/$root")
   ! sed 1d "$STORE/based" | packs_due "$mb" || { echo "trunk-ready $c: $mb MB are new, too much for a pack beside the others: a whole one is to be put" >&2; return 1; }
@@ -312,8 +345,8 @@ trunk_put() { # <commit> [<avra3> [<word>]]
   left_alone "TMPDIR=$w/scratch" || { emptied "$w"; echo "trunk-put $c: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
   graphs_laid "$t/avra3" "$STORE" "$root" "$w/scratch" || { emptied "$w"; echo "trunk-put $c: not put" >&2; return 1; }
   stepped "what it is to hold built"
-  # no other lane writes a store of the asking run's own, so whoever still does is waited for as long as a job is
-  [ "$STORE" = "$own" ] || SETTLED_S=$HELD_S
+  # no other lane writes a store of the asking run's own, so whoever still does is waited for
+  [ "$STORE" = "$own" ] || SETTLED_S=ended
   was=$(du -sm "$STORE/engine3/$root" | cut -f1)
   settled "$root" "$w" && leaned "$t/avra3" "$root" "$w" > "$w/leaned" || { emptied "$w"; echo "trunk-put $c: its root could not be linked and compacted" >&2; return 1; }
   mb=$(tail -n 1 "$w/leaned"); echo "of $was MB: $(head -n 1 "$w/leaned")"
