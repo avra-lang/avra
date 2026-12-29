@@ -1215,7 +1215,7 @@ case $1 in
   trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
-  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;;
+  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" ;; llvm-laid) llvm_laid "${2:-}" ;;
   trunk-ahead) with_lock "$4/ahead.lock" "$SELF" trunk_ahead "$2" "$3" "$4" "$5" ;;
   trunk_ahead) trunk_ahead "$2" "$3" "$4" "$5" ;;
   store-beside) store_beside "$2" "$3" "${4:-}" ;;
@@ -1223,7 +1223,7 @@ case $1 in
   store_based) store_based "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
   ahead-at) ahead_at "$STORE/wisp2-build/$2" ;;
-  ahead-awaited) ahead_awaited "$2" ;;
+  ahead-awaited) ahead_awaited "$2" ;; llvm-brought) llvm_brought "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
