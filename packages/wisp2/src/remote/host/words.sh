@@ -14,7 +14,7 @@ counted() { # <verb> <words...>
 0 1 roomy roomy_held stop
 1 1 answers-off cancel checked_own compiler compilers-shared ended files made own-down pack-up save store-have store-put took
 1 1 store-based store_based trunk trunk-headed trunk-left trunk_left trunk-met trunk_later trunk_locked trunk_built release-tried ahead-at ahead-awaited
-1 2 answers-up trunk-make trunk_claimed trunk_got
+1 2 answers-sent answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
 2 2 linked_beside pooled_built store-clean store-get store-warm-take store-warm-restore

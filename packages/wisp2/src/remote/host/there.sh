@@ -435,18 +435,6 @@ linked_beside() { # <dir> <root>
 }
 # The newest list of what a trunk's root <root> was laid here as; nothing where none was laid.
 names_of() { ls -t "$TRUNKS"/*/pooled.names 2>/dev/null | while read -r n; do [ "$(head -n 1 "$n" | cut -d' ' -f2)" != "$1" ] || { echo "$n"; break; }; done; }
-# The own store <dir> of a landing's line given links to the trunk's root as the pool laid it here and to nothing else, so all that
-# lies beyond it is what the line worked out. Where no list of that root stands it begins as one beside does. Its `root` says which one the
-# line's own compiler opens, which is another where that keeps answers in another form than the trunk's.
-begun_line() { # <dir>
-  local r n k=$STORE/wisp2-build/${1##*/line-}/avra3
-  if [ ! -s "$1/root" ] && [ -x "$k" ]; then
-    r=$(root_of "$k"); [ -z "$r" ] || { mkdir -p "$1/store/engine3/$r/segments" "$1/store/engine3/$r/blobs" && echo "$r" > "$1/root"; }
-  fi
-  [ ! -s "$1/over" ] || return 0
-  r=$(root_of "$(given)"); n=$(names_of "$r")
-  [ -n "$n" ] && [ ! -e "$1/store/engine3/$r/beside" ] && with_lock "$1/said" "$SELF" linked_line "$1" "$r" "$n" || begun_beside "$1"
-}
 # What a run holds as long as it lasts, over a store that is let go of whole: the machine's own, or <dir>'s, a landing's line's. It is
 # the store's own job, so none of its builds sweeps the disk.
 unswept() { # <store> <dir>
@@ -553,7 +541,7 @@ own_up() { # <key> <which> [<kept>]
 # then what is named by none, once it is no put that goes on. Answers handed on are none of them (answers_let_go).
 own_stale() {
   awk -v kept="$OWN_KEPT" -v old=$(($(date +%s) - OWN_UNNAMED_S)) '!/^own-/ { next } { k = $1; sub(/[.].*/, "", k); part = substr($1, length(k) + 2) }
-    part ~ /-answers$/ { next }
+    part ~ /-answers([.][0-9]+)?$/ { next }
     part == "whole" { if (++n <= kept) stays[k] = 1; else print $1; next } { of[$1] = k; at[$1] = part + 0 }
     END { for (p in of) if (!(of[p] in stays) && at[p] < old) print p }' "$1"
 }
@@ -1207,7 +1195,7 @@ case $1 in
   compilers-shared) compilers_shared "$2" ;;
   own-up) own_up "$2" "$3" "${4:-}" ;;
   own-is) own_is "$2" "$3" ;;
-  answers-up) answers_up "$2" "${3:-}" ;;
+  answers-up|answers-sent) answers_${1#*-} "$2" "${3:-}" ;;
   pack-up) pack_up "$2" ;;
   pack-down) pack_down "$2" "$3" "$4" ;;
   answers-off) answers_off "$2" ;;
