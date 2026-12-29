@@ -2,10 +2,13 @@
 //! its caller's body, and so is the lambda where the comprehension calls it. What one body reads of another — a list a
 //! lambda searches on every turn of its callee's walk (joined.av) — is then in one body.
 //!
+//! A body laid so answers from its end alone: one that may be left before it (left_early.av) is called, or its failure would leave
+//! the body it was laid in. avra3's tests/bodies_laid_spec.av builds one program both ways, laid and called, and holds them alike.
+//!
 //! COST: such a call is as long as the comprehension it runs, and an edit of the fn lowers its callers anew.
 use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{question}
-use avra.{AvraStep, parse_avra_rule_id_step}
+use @std.engine.marks.{input, question}
+use @std.io.{env}
 use @std.ir.{Reg}
 use @std.syntax.{SyntaxSpan, SyntaxTree, SyntaxType}
 use names.{avra_resolved}
@@ -18,12 +21,13 @@ use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use calls.{AvraCallee}
 use cuts.{AvraPackage as CutsPackage}
 use framed_args.{AvraLowering as FramedLowering}
+use stepped.{AvraLowering as SteppedLowering}
 use items.{AvraSymbol}
 use joined.{AvraLowering as JoinedLowering}
 use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraInstanced, AvraLowering, no_frame_reads, on_call_none, started_typed}
 use package.{AvraPackage, defining}
-use readings.{AVRA_TYPING}
+use left_early.{AvraFileRead as LeftFile}
 use placing.{AvraReceived}
 
 /// A fn that rides: its node, the node of the comprehension it answers, its receiver's name and the name its last seat holds
@@ -40,9 +44,11 @@ export impl AvraPackage {
     /// of them only called; none for any other.
     @question
     fn riding(symbol: AvraSymbol) -> AvraRiding? {
+        if !bodies_laid() { return null }
         let d? = defining(symbol, self.name).first() else { return null }
         let owner = AvraPackage { name: d.package }
-        let t = owner.typed_file(d.file, owner.definition_texts(d)).meant.tree
+        let file = owner.typed_file(d.file, owner.definition_texts(d))
+        let t = file.meant.tree
         let f? = owner.fn_of(d, symbol, t) else { return null }
         if f.implied { return null }
         let seats = f.f.param()
@@ -55,7 +61,9 @@ export impl AvraPackage {
         if !p.step().is_empty() || (p.primary()?.list()?.comp() ?? []).is_empty() { return null }
         let me? = seats[0].bound()?.at else { return null }
         let lambda? = seats[1].bound()?.at else { return null }
-        if self.seat_escapes(symbol, 1, false, false) || !called_once(t, lambda) { return null }
+        if self.seat_escapes(symbol, 1, false, false) ||
+            !called_once(t, lambda) ||
+            file.left_early(value, (_n) -> true) { return null }
         AvraRiding { fn_at: f.f.at, value: value, me: me, lambda: lambda }
     }
 
@@ -77,17 +85,19 @@ export impl AvraPackage {
     }
 }
 
-/// Whether any call rides. None does while a lambda laid in its caller's body may leave that body by its own failure
-/// (avra-35ol.57.259): each is lowered as the call it is written as.
-export const RIDING: bool = false
+/// What says that every call is lowered as the call it is written as, and the word it says it by: how a test reads one program
+/// both ways, laid and called.
+export const BODIES: string = "AVRA_BODIES"
+export const CALLED: string = "called"
+
+/// Whether a body may be laid where it is called.
+@input
+fn bodies_laid() -> bool { env(BODIES) != CALLED }
 
 export impl AvraLowering {
     /// How the call of `callee` handed `given` rides, with the lambda it hands; none where it is lowered as a call.
     fn rides(callee: AvraCallee?, given: List<int>) -> AvraRide? {
-        if !RIDING ||
-            self.ridden_at != null ||
-            given.length != 1 ||
-            self.argument_name(given[0]) != null { return null }
+        if self.ridden_at != null || given.length != 1 || self.argument_name(given[0]) != null { return null }
         let symbol? = callee?.defined() else { return null }
         let n? = self.made_there(given[0], false) else { return null }
         let r? = self.rider_at(n) else { return null }
@@ -102,21 +112,8 @@ export impl AvraLowering {
         let pronoun = self.pronouns.has(n)
         if !pronoun && call.verb != "closure" { return null }
         let values = self.nodes(call.args[if pronoun { 0 } else { 1 }])
-        if values.length != 1 || self.leaves_early(values[0]) { return null }
+        if values.length != 1 || self.file.left_early(values[0], self.holds_failure) { return null }
         AvraRider { held: -1, outer: self, at: n, params: if pronoun { [] } else { self.nodes(call.args[0]) }, value: values[0] }
-    }
-
-    /// Whether anything under the node `n` may leave the body it stands in before its end.
-    fn leaves_early(n: int) -> bool {
-        let t = self.file.meant.tree
-        (n - t.size(n) + 1..n + 1).any(
-            (x) -> {
-                let r? = t.rule_of(x) else { return false }
-                if r != parse_avra_rule_id_step { return AVRA_TYPING.leaving.at(r).exits }
-                let s = AvraStep { tree: t, at: x }
-                s.awaited() != null || s.tried() != null
-            },
-        )
     }
 
     /// The call at `e` of the method `name` on the value `me` the node `at` computes, handed `given`, ridden as `ride` says.
@@ -172,7 +169,9 @@ export impl AvraLowering {
         let ready? = (self.rides_by.ready)(w) else { return null }
         let body = ready.writing_into(self) with { definer: self.lambda_at(self.definer, e), ridden_at: AvraRiddenAt { at: self.spanned(e), rider: ride.rider }, tended: null }
         body.bound.put(ride.how.me, me)
-        body.lowered(ride.how.value)
+        let seat = self.answer_type(e)
+        let v? = (body with { wanted: seat }).valued_node(ride.how.value, seat) else { return null }
+        body.fit(v, seat)?.reg
     }
 
     /// The lambda `r`, called with `xs` in the body that rides: its value.
@@ -187,9 +186,10 @@ export impl AvraLowering {
         here.fit(v, seat)?.reg
     }
 
-    /// This body with what it emits, and what stands open as it does, `o`'s.
+    /// This body with what it emits, and what stands open as it does, `o`'s. It answers from its end alone, so nothing in it
+    /// reads what `o` answers: what would leave it is refused, never `o` left.
     fn writing_into(o: AvraLowering) -> AvraLowering {
-        self with { layouts: o.layouts, ins: o.ins, spans: o.spans, refused: o.refused, asked: o.asked, hosted: o.hosted, laid_statics: o.laid_statics, relocations: o.relocations, numbered: o.numbered, forced: o.forced, probes: o.probes, absences: o.absences, frames: o.frames, open: o.open, leaves: o.leaves, units: o.units, on_call: o.on_call, repeated: o.repeated, answer: o.answer, exits: o.exit_layout(), tasking: o.tasking, sinking: o.sinking, last_act: o.last_act, cleaning: o.cleaning, tended: o.tended, armed: o.armed, seats_kept: o.seats_kept, receiver_cell: o.receiver_cell }
+        self with { layouts: o.layouts, ins: o.ins, spans: o.spans, refused: o.refused, asked: o.asked, hosted: o.hosted, laid_statics: o.laid_statics, relocations: o.relocations, numbered: o.numbered, forced: o.forced, probes: o.probes, absences: o.absences, frames: o.frames, open: o.open, leaves: o.leaves, units: o.units, on_call: o.on_call, repeated: o.repeated, answer: null, exits: o.exit_layout(), tasking: o.tasking, sinking: o.sinking, last_act: o.last_act, cleaning: o.cleaning, tended: o.tended, armed: o.armed, seats_kept: o.seats_kept, receiver_cell: o.receiver_cell }
     }
 }
 
