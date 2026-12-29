@@ -73,14 +73,24 @@ spec "what a program gathers of its own package" {
     }
 }
 
+/// The file that gathers each fn marked `@kept`.
+const GATHERS: string = "type Held = { name: string }\n\ncollect xs: List<Held> = @kept in closure as Held { name: it.name } by it.name\n"
+
 /// Whether the tests at `one` and `other` gather in one closure, and what each of them gathers, by name: `marked` of the package's
-/// tests marked, and its library's one fn.
-fn gathering_alike(one: string, other: string, marked: List<string>) -> string {
+/// tests marked, and its library's one fn; the library gathers what is marked where it `gathers`.
+fn gathering_alike(one: string, other: string, marked: List<string>, gathers: bool = true) -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
     listed(
-        ["src/a.av", "src/tests/b_spec.av", "src/tests/c_spec.av", "src/m/tests/d_spec.av"],
+        [
+            "src/a.av",
+            "src/k.av",
+            "src/tests/b_spec.av",
+            "src/tests/c_spec.av",
+            "src/m/tests/d_spec.av",
+        ],
         ["src/a.av"].concat(marked),
     )
+    if gathers { ctx.engine.buffered(EnginePlace.Package("p").at("src/k.av"), GATHERS) }
     let alike = P.linked_closure(one) == P.linked_closure(other)
     let told = (entry: string) -> P
         .linked_fns("kept", P.linked_closure(entry))
@@ -103,6 +113,46 @@ spec "the closure two tests gather in" {
         same(
             gathering_alike("src/tests/b_spec.av", "src/tests/c_spec.av", ["src/tests/c_spec.av"]),
             "two: a / a c",
+        )
+    }
+    then "is one still where a test wears a mark that nothing gathers" {
+        same(
+            gathering_alike(
+                "src/tests/b_spec.av",
+                "src/tests/c_spec.av",
+                ["src/tests/c_spec.av"],
+                false,
+            ),
+            "one: a / a",
+        )
+    }
+}
+
+/// The packages the library of `p` and its test link, in order: the library reads `q` and `s`, `q` reads `t` and `r`, and the test
+/// reads what `read` names.
+fn linked_in_order(read: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed(["src/a.av", "src/tests/b_spec.av"], [])
+    let texts = {
+        "p": "use @std.q.a.{a}\nuse @std.s.a.{a as b}\n",
+        "@std.q": "use @std.t.a.{a as b}\nuse @std.r.a.{a as c}\n\nexport fn a() -> int { 1 }\n",
+        "@std.s": "export fn a() -> int { 1 }\n",
+        "@std.t": "export fn a() -> int { 1 }\n",
+        "@std.r": "export fn a() -> int { 1 }\n",
+    }
+    for name, text in texts {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/a.av"), text)
+        if name != P.name { AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/a.av"] }) }
+    }
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/tests/b_spec.av"), read)
+    P.linked_closure("src/tests/b_spec.av").packages.join(" ")
+}
+
+spec "the packages a test gathers in" {
+    then "stand as its library links them, whatever it reads itself" {
+        same(
+            "${linked_in_order("")} / ${linked_in_order("use @std.r.a.{a}\n")}",
+            "p @std.q @std.s @std.t @std.r @std.test / p @std.q @std.s @std.t @std.r @std.test",
         )
     }
 }

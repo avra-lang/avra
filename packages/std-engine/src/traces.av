@@ -1,7 +1,7 @@
 //! WHICH TRACES OF A QUESTION ARE KEPT: the `KEPT_TRACES` last used, kept or found. A world gone back to between one try
 //! and the next is found by the same traces each time, so they stay whatever was tried since. One found in the first half
 //! of its list stays where it lies, so a question pays a write at most once in half a list of answers it did not keep.
-use @std.engine.encoding.{EngineBroken, EngineView, viewed}
+use @std.engine.encoding.{EngineBroken, EngineInts, EngineView}
 use @std.engine.hash.{EngineHash}
 
 /// How many traces a question keeps.
@@ -14,25 +14,44 @@ const UNTOLD_MOST: int = 64
 const TOLD_AT_ONCE: int = 20000
 
 impl Engine {
-    /// The first trace kept for the question known as `key` that `taken` takes and whose every read still answers what it
-    /// saw, WHAT IT RAN BEFORE ALL ELSE: while its code stands, each read it is asked for in turn is one its body would ask
-    /// for now, those before it answering as they did. Once its code moved it may read nothing of the kind, and asking one
-    /// could come back to the question looked at, so none of them is asked, and none read out of the store. One whose reads
+    /// The first trace kept for the question known as `key` that `taken` takes, whose every read still answers what it saw
+    /// and that is `whole`, WHAT IT RAN BEFORE ALL ELSE: while its code stands, each read it is asked for in turn is one its
+    /// body would ask for now, those before it answering as they did. Once its code moved it may read nothing of the kind,
+    /// and asking one could come back to the question looked at, so none of them is asked. Each is looked up once and read
+    /// where it lies, and what it answers by is looked for last: most hold no more by an early read. One whose reads
     /// `gives_up` ends holds no more (`reads_hold`).
     fn trace_holding(
         key: EngineHash,
-        taken: fn(EngineTrace) -> bool,
+        taken: fn(EngineView) -> bool,
+        whole: fn(EngineTrace) -> bool,
         gives_up: fn() -> bool = () -> false,
     ) -> EngineTrace? {
         for i, h in self.traces_named(key) {
-            if !self.code_stands(h) { continue }
-            let t? = self.trace_at(h) else { continue }
-            if taken(t) && self.reads_hold(key, t, gives_up) {
+            let laid? = self.trace_laid(h) else {
+                self.traces_gone.put(h, true)
+                continue
+            }
+            if !self.code_stood(laid) || !taken(laid) || !self.reads_hold(key, laid, gives_up) { continue }
+            let t? = EngineTrace.viewed_as(laid).ok() else { continue }
+            if whole(t) {
                 if i >= KEPT_TRACES / 2 { let _ = self.trace_first(key, h, 0) }
                 return t
             }
         }
         null
+    }
+
+    /// Whether what the trace kept as `h` ran is all of this image; not of one the store lost.
+    fn code_stands(h: EngineHash) -> bool {
+        let laid? = self.trace_laid(h) else { return false }
+        self.code_stood(laid)
+    }
+
+    /// Whether what the trace `laid` ran, the last it read, is all of this image, that read alone looked at; so too of one
+    /// that read nothing or whose code nothing noted.
+    fn code_stood(laid: EngineView) -> bool {
+        let ran = last_read(laid) catch { return false }
+        ran == null || !ran!.saw.of_ran() || self.set_stands(ran!.question)
     }
 
     /// The blobs of the traces kept for the question known as `key`, newest first, those kept here and not named yet among them.
@@ -45,7 +64,7 @@ impl Engine {
     /// Those the store names, newest first: the one its name tells, or each of the list it tells; none where neither lies here.
     fn kept_traces(key: EngineHash) -> List<EngineHash>? {
         let told = self.store.named(traces_key(key))?
-        let laid = viewed(self.store.blob(told)?).ok()?
+        let laid = self.laid_whole(told)?
         if EngineTraces.only_node(laid).ok() == null { EngineTraces.newest_in(laid).ok() } else { [told] }
     }
 
@@ -63,7 +82,7 @@ impl Engine {
     }
 
     /// The trace kept as `h`, where it lies; none where the store lost it, or keeps a list of traces as `h`.
-    fn trace_laid(h: EngineHash) -> EngineView? { EngineTraces.only_node(viewed(self.store.blob(h)?).ok()?).ok() }
+    fn trace_laid(h: EngineHash) -> EngineView? { EngineTraces.only_node(self.laid_whole(h)?).ok() }
 
     /// The trace kept as `h`, read out.
     fn trace_at(h: EngineHash) -> EngineTrace? { EngineTrace.viewed_as(self.trace_laid(h)?).ok() }
@@ -97,6 +116,7 @@ impl Engine {
     /// any more, or it took `micros` worth telling another process of.
     fn trace_first(key: EngineHash, h: EngineHash, micros: int) -> EngineHash? {
         let before = self.traces_named(key).first()
+        without(self.traces_gone, [h])
         if before != h { self.untold.put(key, beside_first([h], self.untold.get().get(key) ?? [])) }
         if self.frames.get().is_empty() ||
             micros >= TOLD_AT_ONCE ||
@@ -123,7 +143,7 @@ impl Engine {
 
     /// Every trace kept here and not named yet named in the store, first of its question's and beside every one another
     /// process named since: the lists are read and named in one turn, so of two that work one question out at once each
-    /// finds its own again. What the store lost is named no more. Owed before a frontier is named, whose rows are read from
+    /// finds its own again. What a look found lost is named no more. Owed before a frontier is named, whose rows are read from
     /// the traces; where nothing is being worked out any more; before this process forks; and before its engine is closed
     /// or left to its process.
     fn traces_told() {
@@ -133,7 +153,9 @@ impl Engine {
         self.store.in_turn(
             () -> {
                 for key, here in untold {
-                    let others = self.traces_named(key).filter((h) -> self.store.contains(h))
+                    let others = self
+                        .traces_named(key)
+                        .filter((h) -> !self.traces_gone.get().has(h))
                     let all = beside_first(here, others)
                     self.store.name(
                         traces_key(key),
@@ -155,10 +177,19 @@ fn beside_first(first: List<EngineHash>, others: List<EngineHash>) -> List<Engin
     first.concat(others.filter((h) -> !first.contains(h))).take(KEPT_TRACES)
 }
 
+/// The words of what the trace `laid` read, where they lie.
+fn reads_in(laid: EngineView) -> Result<EngineInts, EngineBroken> { (EngineTrace.read_node(laid)?).ints() }
+
 /// The last read of the trace `laid`, that one alone read out; none where it read nothing.
 fn last_read(laid: EngineView) -> Result<EngineRead?, EngineBroken> {
-    let words = (EngineTrace.read_node(laid)?).ints()?
+    let words = reads_in(laid)?
     .Ok(
         if words.length == 0 { null } else { read_among((i) -> words.at(i), words.length - READ_WORDS) },
     )
+}
+
+/// Whether the trace `laid` kept the stamp `now`.
+fn stamped_as(laid: EngineView, now: int) -> bool {
+    let stamp = EngineTrace.stamp_in(laid) catch { return false }
+    stamp == now
 }

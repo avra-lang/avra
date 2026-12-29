@@ -4,7 +4,7 @@ use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
-use @std.test.{same}
+use @std.test.{all_of, same}
 use avra.{AVRA}
 use items.{AvraSourceFile}
 use package.{AvraPackage, AvraSources}
@@ -113,6 +113,136 @@ spec "expand — a template's laws" {
             ),
             "`bare`'s `expand` answers one `quote { … }`, which each instance becomes where it stands, and this answers anything else",
         )
+    }
+}
+
+/// Components whose templates read settings: `held` one, `sum` two, the second with a default that reads the first, and
+/// `told` one as a pattern.
+const SET: string = "use @std.meta.{Code}\n\ncomponent held {\n    n: int\n    fn expand() -> Code { quote { \${self.n} } }\n}\n\ncomponent sum {\n    a: int\n    b: int = self.a + 1\n    fn expand() -> Code { quote { \${self.a} * \${self.b} } }\n}\n\ncomponent told {\n    n: int\n    of: int\n    fn expand() -> Code { quote { match \${self.n} { \${self.of} -> 1, _ -> 2 } } }\n}\n\n"
+
+/// What the program `main` refuses, after `SET`.
+fn set_refused(main: string) -> string { refused_with(SET + main) }
+
+/// Why `written`, in an instance of `held`, has no place in its template.
+fn unformed(written: string) -> string { "`${written}` has no place in `held`'s template: an instance fills it with one head, settings by name and statements" }
+
+spec "expand — an instance's settings" {
+    then "fill the fields they name, one left out by its default, one the block fills by its statements" {
+        same(
+            set_refused(
+                "let _a = held { n: 1 }\nlet _b = sum { a: 2 }\nlet _c = sum { a: 2, b: 3 }\nlet _d = held { 4 }\nlet _e = told { n: 1, of: 2 }\n",
+            ),
+            "",
+        )
+    }
+    then "are held to what the template makes of them" {
+        same("${set_refused("let a = held { n: 1 }\nlet b: string = a\n") == ""}", "false")
+    }
+    then "that name no field the template reads are refused" {
+        same(
+            set_refused("let a = held { m: 1 }\n"),
+            "`m` fills nothing here: `held`'s template reads `n`",
+        )
+    }
+    then "that leave out a field no default fills are refused" {
+        all_of(
+            [
+                same(
+                    set_refused("let a = held {}\n"),
+                    "`held`'s template reads `n`, which this instance leaves out and no default fills",
+                ),
+                same(
+                    set_refused("let a = sum { b: 1 }\n"),
+                    "`sum`'s template reads `a`, which this instance leaves out and no default fills",
+                ),
+            ],
+        )
+    }
+    then "that stand where a pattern does and are none are refused" {
+        all_of(
+            [
+                same(
+                    set_refused("let a = told { n: 1, of: 1 + 2 }\n"),
+                    "`of` stands as a pattern in `told`'s template, and `1 + 2` is none",
+                ),
+                same(
+                    set_refused("let two = 2\nlet a = told { n: 1, of: two }\n"),
+                    "`of` stands as a pattern in `told`'s template, and `two` is none",
+                ),
+            ],
+        )
+    }
+    then "beside a block nothing is left for are refused by what the block writes" {
+        same(
+            set_refused("let a = held { n: 1\n 2 }\n"),
+            "`2` fills nothing here: `held`'s template reads `n`",
+        )
+    }
+    then "are no spread and no type argument" {
+        all_of(
+            [
+                same(
+                    set_refused("type N = { n: int }\nlet m = N { n: 1 }\nlet a = held { ..m }\n"),
+                    unformed("..m"),
+                ),
+                same(set_refused("let a = held<int> { n: 1 }\n"), unformed("<int>")),
+            ],
+        )
+    }
+    then "beside a head no hole reads are refused by the head" {
+        same(
+            set_refused("let a = held 7 { n: 1 }\n"),
+            "`7` fills nothing here: `held`'s template reads `n`",
+        )
+    }
+    then "whose default reads a field written after it are refused at the component" {
+        same(
+            refused_with(
+                "use @std.meta.{Code}\n\ncomponent late {\n    a: int = self.b\n    b: int = 1\n    fn expand() -> Code { quote { \${self.a} + \${self.b} } }\n}\n",
+            ),
+            "`a`'s default reads `self.b`, which is written after it — a default reads only the fields before it",
+        )
+    }
+}
+
+spec "expand — a named instance" {
+    then "is its copy by that name, in its file, in a fn's body and in every file that reads it" {
+        same(
+            rooted_told(
+                {
+                    "src/lib.av": SET.replace("component held", "export component held") +
+                        "export held two { n: 2 }\nexport fn twice() -> int {\n    held four { n: 4 }\n    two + four\n}\n",
+                    "src/main.av": "use lib.{two}\n\nlet _n: int = two + 1\n",
+                },
+            ),
+            "",
+        )
+    }
+    then "is made as the program runs, so it reads the world and what a call hands its fn, as no const may" {
+        same(
+            rooted_told(
+                {
+                    "src/lib.av": SET.replace("component held", "export component held") +
+                        "extern fn avra_now_ns() -> int\nexport held two { n: avra_now_ns() }\nheld three { n: avra_now_ns() }\nexport fn after(m: int) -> int {\n    held four { n: m }\n    held five { n: avra_now_ns() }\n    two + three + four + five\n}\n",
+                },
+            ),
+            "",
+        )
+    }
+    then "wears its copy's type, never its component's" {
+        same(
+            "${rooted_told({"src/lib.av": SET + "export held two { n: 2 }\n", "src/main.av": "use lib.{two}\n\nlet n: string = two\n"}).contains("this is `int`, and `string` is wanted here")}",
+            "true",
+        )
+    }
+    then "is refused by name for what it writes, as any is" {
+        same(
+            set_refused("held two { m: 2 }\n"),
+            "`m` fills nothing here: `held`'s template reads `n`",
+        )
+    }
+    then "written where a value stands binds nothing" {
+        same(set_refused("let a = held two { n: 2 }\n"), unformed("two"))
     }
 }
 

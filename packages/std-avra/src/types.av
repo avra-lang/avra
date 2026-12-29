@@ -37,15 +37,10 @@ use @std.syntax.{
 use avra.{AVRA, meant_of, parsed}
 use features.block.marks.{MUST_USE}
 use features.trailing_block.checks.{typed_bare_trails}
-use features.closures.checks.{called_said}
-use features.failures.types.{failure_functions, unhanded_said}
-use features.gathers.checks.{nested_said}
-use features.absence.checks.{maybe_absent_said}
-use features.loops.checks.{unfit_said}
-use features.str_lit.shows.{AvraTypedFile as ShownFile, SHOWN_AS}
+use features.failures.types.{failure_functions}
+use features.str_lit.shows.{SHOWN_AS}
 use features.str_lit.voices.{hole_unshown}
 use features.loops.voices.{unwalked}
-use features.members.checks.{absences_said, received_said}
 use features.declarations.twice.{declared_twice}
 use features.generics.binders.{AvraBinders, binders_in, opens_in, own_bounds}
 use features.dyn.types.{IMPL, impl_relation}
@@ -53,9 +48,7 @@ use features.keys.types.{KEYED, key_lift, key_relation}
 use features.refs.types.{NAMES, names_relation}
 use held_as.{HELD, held_relation}
 use marked.{method_marks}
-use features.maps.voices.{vacancy}
 use features.failures.left.{AvraTypedFile as LeavingFile}
-use features.unions.checks.{either_said}
 use features.sealed.types.{SEALED, WORKED, worked_rows}
 use @std.meta.{source}
 use @std.derive.{parted_by_key}
@@ -96,17 +89,17 @@ use features.generics.fillings.{AvraFillings, AvraTypedFile as FillingFile}
 use laws.{AvraFault, AvraOwed, AvraTypedFile as JudgedFile, avra_laws, avra_warnings}
 use features.consts.const_patterns.{const_patterns}
 use features.components.declared.{heads_beside}
-use features.components.types.{GATHERING, gathered_functions, headless_said}
+use features.components.types.{GATHERING, gathered_functions}
 use features.collected.dispatch.{dispatched_members, impls_headed}
 use features.collected.expand.{gathered_laid, gathered_members, gathered_types, gathered_variants}
-use rule_members.{AvraLayers as RuleLayers, rule_read}
+use rule_members.{AvraLayers as RuleLayers}
 use names.{AVRA_SCOPING, OWNED, avra_resolved, language_params}
 use own_names.{named_as_values, owner_read, signed_in, unwritten_in}
 use called.{AvraCallRead}
-use clashes.{clash_said}
 use fields_given.{AvraMaking}
 use features.absence.voices.{uncaught_type, unpassing, untried_type}
 use seat_marks.{PROMISING}
+use unsolved.{AvraTypedFile as UnsolvedFile}
 use standing.{AvraNodesStanding, nodes_standing}
 use features.select.voices.{SELECT_UNWAITED}
 use layouts.{
@@ -184,7 +177,7 @@ export const REF_HEAD: SyntaxHead = SyntaxHead.Named("Ref", [])
 export type AvraRelation = { holds: fn(AvraLayers, SyntaxType, SyntaxType) -> bool?, voice: fn(AvraLayers, SyntaxUnrelated) -> AvraVoice }
 
 /// Each relation a fill asks, by its name: a `dyn` seat's impl, the declaration a `Ref` names, a key, what a value holds.
-once fn avra_relations() -> Map<string, AvraRelation> {
+export once fn avra_relations() -> Map<string, AvraRelation> {
     {IMPL: impl_relation(), NAMES: names_relation(), KEYED: key_relation(), HELD: held_relation()}
 }
 
@@ -263,7 +256,7 @@ export type AvraDeclaredTypes = {
     bounds: Map<SyntaxHead, List<List<SyntaxType>>> = {},
     /// A definition's own type parameters, by name: types it names that no declaration does.
     parameters: List<SyntaxHead> = [],
-    /// Each type, enum and trait more than one written file declares, itself or through a generator, by head: those files.
+    /// Each type, enum, trait and const declared twice, itself or through a generator, by head: the written files that do.
     twice: Map<SyntaxHead, List<AvraSourceFile>> = {},
 }
 
@@ -423,7 +416,7 @@ export type AvraTypeEntry = {
     generated: bool = false,
     unread: bool = false,
     trait: bool = false,
-    /// The written files declaring it a type, where more than one does: which of them a name reads cannot be told.
+    /// The written files declaring it, a type or a const, where it is declared twice: which a name reads cannot be told.
     twice: List<AvraSourceFile> = [],
     /// The marks the language reads of it.
     type_marks: AvraTypeMarks = AvraTypeMarks {},
@@ -557,12 +550,12 @@ impl AvraLayers {
     /// The names of the parameters of the type `h`: none where it takes none.
     fn params_of(h: SyntaxHead) -> List<string> { self.answered(h, (e) -> e.params) ?? [] }
 
-    /// Whether the signature `s` is a named instance's that leaves off an argument its component takes: its own value says
-    /// what that is, and never the default beside it.
+    /// Whether the signature `s` is a named instance's whose own value says its type: one that leaves off an argument its
+    /// component takes, never the default beside it, and one that is a copy of its component's template.
     fn left_off(s: AvraScheme) -> bool {
         let wrote? = s.wrote else { return false }
         let head? = s.ty.head() else { return false }
-        wrote < self.params_of(head).length
+        wrote < self.params_of(head).length || self.templated(head)
     }
 
     /// The traits bounding each parameter of the type `h`, by place: none where none is bound.
@@ -1367,24 +1360,6 @@ impl AvraDeclaredTypes {
 
 // ── voices ──
 
-/// Two members told apart by their receivers where those differ, else by their seats.
-fn undecided(name: string, t: string, receivers: List<string>, members: List<string>) -> AvraVoice {
-    let one = receivers.all(it == receivers[0]) && members.length == receivers.length
-    let each = if one {
-        members.map("`${it}`").join(" and ")
-    } else {
-        receivers.map((r) -> "`${r}`").join(" and of ")
-    }
-    AvraVoice {
-        said: if one {
-            "`${name}` is ${members.length} verbs of `${receivers[0]}`, ${each}, and this value — ${t} — says which of neither"
-        } else {
-            "`${name}` is a verb of ${each}, and this value — ${t} — says which of neither"
-        },
-        help: "say which type this value is, so one `${name}` takes it — `let v: ${receivers[0]} = …`",
-    }
-}
-
 /// What is said of a type one binder does not walk: the paired walk's law where it walks as key and value, else what
 /// a `for` walks.
 export fn unwaited(head: string) -> AvraVoice { SELECT_UNWAITED.said({"head": head}) }
@@ -1576,35 +1551,6 @@ export type AvraTypes = {
 }
 
 impl AvraTypedFile {
-    /// What solving this file found that cannot be: types met that cannot be one, a member lacked, a function of types or a
-    /// relation refused, a read that fits two members, an empty value nothing gives a type.
-    fn unsolved() -> List<AvraFault> {
-        let typed = self.typed
-        [received_said(self, m) ?? either_said(m) ?? unhanded_said(self, m) ?? called_said(self, m) ?? nested_said(
-            self,
-            m,
-        ) ?? clash_said(self, m) for m in typed.misses if !self.torn(m.at)]
-            .concat(absences_said(self, typed.absent.filter(!rule_read(it.name) && !it.of.nullable())))
-            .concat(maybe_absent_said(self, typed.absent))
-            .concat(headless_said(typed.absent))
-            .concat(
-                [AvraFault {
-                    at: u.at,
-                    voice: if u.function == SHOWN_AS { self.unshown(u.at, u.type) } else { unfit_said(self, u) },
-                } for u in self.unfitted()],
-            )
-            .concat(
-                [AvraFault {
-                    at: self.argument_at(u.at, u.given) ?? u.at,
-                    voice: (avra_relations().get(u.relation)!.voice)(self.seen, u),
-                } for u in typed.unrelated.distinct_by((u) -> "${u.at} ${u.given ?? -1} ${u.relation}")],
-            )
-            .concat(
-                [AvraFault { at: a.at, voice: undecided(a.name, a.type, a.receivers, a.members) } for a in typed.ambiguous],
-            )
-            .concat([AvraFault { at: v, voice: vacancy() } for v in typed.vacant])
-    }
-
     /// This typed file, settled: what its types are, never how they were solved.
     fn settled() -> AvraTypes {
         let faults = self.broken(avra_laws())

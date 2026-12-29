@@ -110,20 +110,78 @@ export type EngineLeft = { learned: List<int> = [], suspects: List<int> = [], go
 
 impl EngineLeft {
     fn is_empty() -> bool { self.learned.is_empty() && self.suspects.is_empty() && self.gone.is_empty() }
-
-    /// What left by this or by `next`.
-    fn and(next: EngineLeft) -> EngineLeft {
-        EngineLeft {
-            learned: self.learned.concat(next.learned).distinct(),
-            suspects: self.suspects.concat(next.suspects).distinct(),
-            gone: self.gone.concat(next.gone).distinct(),
-        }
-    }
 }
 
 /// What an over changed since one before: what it adds, and what left.
 @Encoded
 export type EngineOverMoved = { added: EngineOver, left: EngineLeft }
+
+/// What moves did to one set of places: those they put in and left in, and those of what they rest on that they took out.
+type EngineSetMoved = { added: List<int>, left: List<int> }
+
+/// What the `moves`, the oldest first, come to as one, each made over all before it. EACH PLACE IS LOOKED AT ONCE A MOVE THAT NAMES IT,
+/// however many there are: the last that does says how it stands.
+export fn moved_at_once(moves: List<EngineOverMoved>) -> EngineOverMoved {
+    if moves.length == 1 { return moves[0] }
+    let suspects = set_moved(moves.map(it.added.suspects), moves.map(it.left.suspects))
+    let gone = set_moved(moves.map(it.added.gone), moves.map(it.left.gone))
+    let learned = EnginePlaces {}
+    let nodes = newest_first(
+        moves.length,
+        (at) -> {
+            let kept = [n for n in moves[at].added.learned if learned.put(n.place)]
+            learned.put_all(moves[at].left.learned)
+            kept
+        },
+    )
+    let unlearned = EnginePlaces {}
+    EngineOverMoved {
+        added: EngineOver {
+            fresh: moves.flat_map(it.added.fresh),
+            learned: nodes,
+            suspects: suspects.added,
+            gone: gone.added,
+        },
+        left: EngineLeft {
+            learned: [p for m in moves for p in m.left.learned if unlearned.put(p)],
+            suspects: suspects.left,
+            gone: gone.left,
+        },
+    }
+}
+
+/// What `n` moves put in a set that no later one took out or put in again: `kept` answers what of the move `at` that is, asked from the
+/// newest on, and it is told from the oldest on.
+fn newest_first<T>(n: int, kept: fn(int) -> List<T>) -> List<T> {
+    let all = [kept(n - 1 - i) for i in 0..n]
+    [x for i in 0..n for x in all[n - 1 - i]]
+}
+
+/// What moves did to one set, each having `added` those that were out and `left` those that were in. So one first named as added was in
+/// nothing they rest on, and has not left it; and one that left and came back is where it was, which is said by neither.
+fn set_moved(added: List<List<int>>, left: List<List<int>>) -> EngineSetMoved {
+    let said = EnginePlaces {}
+    let named = EnginePlaces {}
+    let came = newest_first(
+        added.length,
+        (at) -> {
+            let kept = [p for p in added[at] if said.put(p)]
+            said.put_all(left[at])
+            kept
+        },
+    )
+    let went = [p for at in 0..left.length for p in first_named(named, left[at], added[at])]
+    let back = placed(came)
+    let gone = placed(went)
+    EngineSetMoved { added: [p for p in came if !gone.has(p)], left: [p for p in went if !back.has(p)] }
+}
+
+/// Those of `left` nothing `named` before; both they and `added` are named then.
+fn first_named(named: EnginePlaces, left: List<int>, added: List<int>) -> List<int> {
+    let first = [p for p in left if named.put(p)]
+    named.put_all(added)
+    first
+}
 
 /// Whether two nodes say the same of a place, their revisions apart.
 fn same_node(a: EngineNode, b: EngineNode) -> bool {

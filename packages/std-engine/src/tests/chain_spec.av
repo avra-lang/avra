@@ -7,7 +7,7 @@ use @std.engine.asks.{EngineAsk}
 use @std.engine.chain.{EngineChainAt}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
 use @std.engine.frontier_names.{besides_key}
-use @std.engine.graph.{EngineLeft, EngineNode, EngineOver, EngineOverMoved}
+use @std.engine.graph.{EngineLeft, EngineNode, EngineOver, EngineOverMoved, moved_at_once}
 use @std.engine.hash.{EngineHash, hash}
 use @std.engine.layouts.{LAYOUT}
 use @std.engine.store.{EnginePath, disk_store, memory_store}
@@ -251,20 +251,36 @@ fn spelled_over(over: EngineOver) -> string {
     "${over.fresh.map(it.spelled()).join(" ")} | ${nodes.map((n) -> "${n.place}:${n.answer.spelled()}").join(" ")} | ${listed(over.suspects)} | ${listed(over.gone)}"
 }
 
-/// `a` then `b`, over whatever `a` lies over.
-fn both_moved(a: EngineOverMoved, b: EngineOverMoved) -> EngineOverMoved { EngineOverMoved { added: a.added.then(b), left: a.left.and(b.left) } }
+/// What moved at each turn from `from` to `to`.
+fn moves(from: int, to: int) -> List<EngineOverMoved> { [known_at(t + 1).since(known_at(t))! for t in from..to] }
 
 spec "what moved, and what moved after it" {
     then "taken together they come to what each laid after the other does, from every turn and over every run of turns" {
-        let nothing = EngineOverMoved { added: EngineOver {}, left: EngineLeft {} }
         same(
-            ["${from} to ${to}" for from in 0..12 for to in from..12 for all in [
-                [known_at(t + 1).since(known_at(t))! for t in from..to].fold(
-                    nothing,
-                    (a, b) -> both_moved(a, b),
-                ),
-            ] if spelled_over(known_at(from).then(all)) != spelled_over(known_at(to))].join(", "),
+            ["${from} to ${to}" for from in 0..12 for to in from + 1..12 if spelled_over(known_at(from).then(moved_at_once(moves(from, to)))) != spelled_over(known_at(to))]
+                .join(", "),
             "",
+        )
+    }
+    then "and so do some of them taken together first, whichever" {
+        same(
+            ["${at}" for at in 1..8 if spelled_over(
+                known_at(0).then(
+                    moved_at_once([moved_at_once(moves(0, at)), moved_at_once(moves(at, 8))]),
+                ),
+            ) != spelled_over(known_at(8))].join(", "),
+            "",
+        )
+    }
+    then "one put in and taken out between them is told by none, nor is one taken out and put in again" {
+        let put = (suspects: List<int>, left: List<int>) -> EngineOverMoved {
+            added: EngineOver { suspects: suspects },
+            left: EngineLeft { suspects: left },
+        }
+        let all = moved_at_once([put([1, 2, 3], [8, 9]), put([4], [1, 2]), put([2, 9], [])])
+        same(
+            "${all.added.suspects.map("${it}").join(" ")} | ${all.left.suspects.map("${it}").join(" ")}",
+            "3 4 2 | 8",
         )
     }
 }

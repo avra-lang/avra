@@ -27,12 +27,13 @@ use @std.engine.graph.{
     EngineOverMoved,
     graph_over,
     laid_columns,
+    moved_at_once,
 }
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
 use @std.engine.layouts.{LAYOUT, LAYOUTS, TAKEN_UP_NO_MORE, UNCHAINED}
 use @std.engine.trace_names.{EngineStoreFound}
 use @std.engine.outgrown.{let_go_before_key}
-use @std.engine.roots.{EngineOutside}
+use @std.engine.roots.{EngineOutside, outsides_joined}
 use @std.engine.store.{COPY_MOST, EngineStore, EngineSwept}
 use @std.io.{exists, is_dir, list_dir, real_path}
 use @std.path.{joined_path, normalized, relative_path}
@@ -1139,27 +1140,23 @@ fn held_marked(
 impl EngineFrontier {
     /// This with the link `next` laid over it.
     fn under(next: EngineFrontierLink) -> EngineFrontier {
-        next.frontier with { over: self.over.then(EngineOverMoved { added: next.frontier.over, left: next.left }), inputs: stamped_over(self.inputs, next) }
+        next.frontier with { over: self.over.then(EngineOverMoved { added: next.frontier.over, left: next.left }), inputs: stamped_over(self.inputs, [next]) }
     }
 }
 
-impl EngineFrontierLink {
-    /// This, then `next` over it, as one link: laid over what this rests on, it says what both do.
-    fn then(next: EngineFrontierLink) -> EngineFrontierLink {
-        mut asked: Map<EngineHash, EngineInputAsked> = {}
-        for link in [self, next] { asked_told(asked, link) }
-        let frontier = self.frontier.under(next)
-        next with { frontier: frontier, left: self.left.and(next.left), unstamped: self.unstamped.concat(next.unstamped).distinct(), asked: asked_columns(frontier.inputs, asked), outside: self.outside.then(next.outside).each_once() }
-    }
-}
-
-/// The links whose bodies are `bodies`, the oldest first, as one link; none where one is not to be read. FOLDED FROM THE
-/// NEWEST: an older link is as large as all above it or larger, so each is walked about twice however many there are.
+/// The links whose bodies are `bodies`, the oldest first, as one link; none where one is not to be read. All at once: what a place, an
+/// input or a root came to is what the last link that names it says.
 fn links_folded(bodies: List<Bytes>) -> EngineFrontierLink? {
-    let last = bodies.length - 1
-    mut all = EngineFrontierLink.from_saved(bodies[last])?
-    for i in 1..bodies.length { all = (EngineFrontierLink.from_saved(bodies[last - i])?).then(all) }
-    all
+    let links = [EngineFrontierLink.from_saved(b)? for b in bodies]
+    let newest = links.last()!
+    if links.length == 1 { return newest }
+    let moved = moved_at_once(
+        [EngineOverMoved { added: l.frontier.over, left: l.left } for l in links],
+    )
+    mut asked: Map<EngineHash, EngineInputAsked> = {}
+    for l in links { asked_told(asked, l) }
+    let inputs = stamped_over([], links)
+    newest with { frontier: newest.frontier with { over: moved.added, inputs: inputs }, left: moved.left, unstamped: links.flat_map(it.unstamped).distinct(), asked: asked_columns(inputs, asked), outside: outsides_joined([links[links.length - 1 - i].outside for i in 0..links.length]).each_once() }
 }
 
 /// Them as the body of one link.
@@ -1175,12 +1172,14 @@ fn besides_merged(bodies: List<Bytes>) -> Bytes? {
     EngineBesides { all: told.values() }.saved()
 }
 
-/// The inputs `inputs`, then what the link `next` stamped anew and no longer holds.
-fn stamped_over(inputs: List<EngineStamped>, next: EngineFrontierLink) -> List<EngineStamped> {
+/// The inputs `inputs`, then what each of `links`, the oldest first, stamped anew and no longer holds.
+fn stamped_over(inputs: List<EngineStamped>, links: List<EngineFrontierLink>) -> List<EngineStamped> {
     mut out: Map<EngineHash, EngineStamped> = {}
     for s in inputs { out.set(s.key, s) }
-    for k in next.unstamped { out.remove(k) }
-    for s in next.frontier.inputs { out.set(s.key, s) }
+    for l in links {
+        for k in l.unstamped { out.remove(k) }
+        for s in l.frontier.inputs { out.set(s.key, s) }
+    }
     out.values()
 }
 

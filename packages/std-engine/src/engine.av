@@ -4,7 +4,7 @@
 //! reads, and its new trace goes first. A read is checked by asking it in turn, so a read that ran again and answered
 //! the same still matches, and a revert finds the trace it left. A question asked again while it is worked out is a
 //! CYCLE: each question on it answers the cycle value it declares, whichever was asked first, or the cycle is a defect.
-use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
+use @std.engine.encoding.{EngineBroken, EngineView, Encoded}
 use @std.engine.graph.{EngineGraph}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.parallel.{EngineSharing, sharing_begun}
@@ -152,6 +152,8 @@ export type Engine = {
     sharing: EngineSharing = sharing_begun(),
     /// The traces kept here for each question that the store does not name yet, newest first.
     untold: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
+    /// The traces a question names that lay nowhere when they were looked for: named no more once it is told again.
+    traces_gone: Cell<Map<EngineHash, bool>> = Cell.new({}),
     /// Where the graph has each question answered with nothing run: found by a trace that holds, or put in doubt and found as
     /// it was. What answered it is read from the store where it is asked for: a run holds no trace but the one it looks at.
     stood: Cell<List<int>> = Cell.new([]),
@@ -615,15 +617,7 @@ impl Engine {
         if definition.body_print == null { return null }
         if !definition.input { return self.trace_kept_whole(q.key, definition) }
         let now? = (definition.stamp)(self, q.question.arguments) else { return null }
-        self.trace_holding(q.key, (t) -> t.stamp == now)
-    }
-
-    /// Whether what the trace kept as `h` ran, the last it read, is all of this image, that read alone looked at; so too of
-    /// one that read nothing or whose code nothing noted, and of none the store lost.
-    fn code_stands(h: EngineHash) -> bool {
-        let laid? = self.trace_laid(h) else { return false }
-        let ran = last_read(laid) catch { return false }
-        ran == null || !ran!.saw.of_ran() || self.set_stands(ran!.question)
+        self.trace_holding(q.key, (laid) -> stamped_as(laid, now), (_t) -> true)
     }
 
     /// Whether the read `r`, of the question that stands at `place`, still answers what it saw. One of a question being

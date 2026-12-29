@@ -22,7 +22,7 @@
 //! and the file that copies the outer template reads the inner one's by that key, whether it can name it or not.
 //!
 //! NOT TAKEN: a `Format` head one template hands on to another, which is a record by then and no text; a head seat past
-//! the first; type arguments or a setting on an instance.
+//! the first; type arguments on an instance.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{by_key, question}
 use @std.syntax.{SyntaxFill, SyntaxKind, SyntaxMeant, SyntaxSpan, SyntaxTree}
@@ -32,24 +32,29 @@ use avra.{
     AvraComponent_,
     AvraHole,
     AvraMade,
+    AvraMember,
     AvraPostfix,
     AvraQuote_,
-    AvraRecord,
     parse_avra_rule_id_assign,
     parse_avra_rule_id_block,
     parse_avra_rule_id_braced,
     parse_avra_rule_id_component_,
+    parse_avra_rule_id_const_,
+    parse_avra_rule_id_expr,
     parse_avra_rule_id_hole,
     parse_avra_rule_id_ident,
     parse_avra_rule_id_init,
+    parse_avra_rule_id_instance,
     parse_avra_rule_id_made,
     parse_avra_rule_id_member,
     parse_avra_rule_id_param,
+    parse_avra_rule_id_pattern,
     parse_avra_rule_id_plain,
     parse_avra_rule_id_postfix,
     parse_avra_rule_id_primary,
     parse_avra_rule_id_quote_,
     parse_avra_rule_id_record,
+    parse_avra_rule_id_self_,
     parse_avra_rule_id_settings,
     parse_avra_rule_id_stmt,
     parse_avra_rule_id_str,
@@ -62,29 +67,51 @@ use declarations.{AvraRefusal}
 use feature.{EXPAND}
 use features.components.heads.{led_again}
 use features.components.instances.{placed_instance}
-use features.components.voices.{expand_untemplated, hole_unread}
+use features.components.voices.{
+    copy_bound,
+    copy_format,
+    copy_headed,
+    copy_member,
+    copy_pattern,
+    copy_typed,
+    copy_unread,
+    copy_unset,
+    expand_untemplated,
+    hole_unread,
+}
 use holes.{AvraHoleWanted, holes_parsed, placeholder}
 use imports.{ITSELF, brought_by, refusal_at}
-use items.{META, AvraFace, AvraImport, AvraItemKind, AvraSourceFile, AvraVoice, decoded}
+use items.{META, AvraFace, AvraImport, AvraItemKind, AvraSourceFile, AvraVoice, decoded, statements}
 use names.{avra_resolved}
 use package.{AvraPackage, AvraScoped, import_home, keyed_import, keyed_imports}
 use package_laws.{file_law}
 use passing.{AvraPackage as PassingPackage}
-use worded.{expansion_key, key_marker, keys_placed}
+use worded.{expansion_key, key_marker, keys_placed, text_written}
+
+/// A stretch of a template's text as an instance's copy holds it: where the block that fills it writes seats, where it
+/// writes none, and where the instance gives `field` as a setting, by the placeholder `hole`; the same three ways where no
+/// field fills it.
+@Encoded
+export type AvraTemplateText = { field: string, seated: string, bare: string, set: string, hole: string }
 
 /// A component's template as its instances copy it: its quote over a `$field` hole for each field it reads, each name
-/// it reads respelled to its key — `seated` where an instance's block writes seats, `bare` where it writes none.
+/// it reads respelled to its key.
 @Encoded
 export type AvraTemplate = {
-    seated: string,
-    bare: string,
+    text: List<AvraTemplateText>,
     /// The head seat an instance's head fills; none where the quote reads none.
     head: string? = null,
+    /// Whether the component declares a head seat at all, so an instance may write a head its template reads or not.
+    headed: bool = false,
     /// Whether the head seat is `@std/meta`'s `Format`: an instance's head is a text, and the record it names is read in
     /// its place — minted beside the instance's file, by its key.
     formatted: bool = false,
-    /// The fields an instance's block fills: each the quote reads that no head seat is.
+    /// The fields an instance's block and its settings fill: each the quote reads that no head seat is.
     blocks: List<string> = [],
+    /// What each of `blocks` declared with a default stands for where an instance leaves it out.
+    defaults: Map<string, List<AvraTemplateText>> = {},
+    /// Those of `blocks` that hold code, which a block of no statements fills too.
+    coded: List<string> = [],
     /// The keys the quote's names are respelled to, the `i`th written as `key_marker(i)` until the copy is parsed.
     keys: List<string> = [],
     /// What an instance's file takes the quote's names by: each by its key, from where the quote reads it.
@@ -107,17 +134,27 @@ type AvraQuoting = { quoted: AvraQuoted? = null, refused: AvraVoice? = null }
 
 /// A component's quote as its declaration writes it: the component's word, the quote's statements as written, the head
 /// seats it declares in order, the type each is written with, and its other fields.
-type AvraQuoted = { owner: string, inner: string, heads: List<string>, head_types: List<string>, fields: List<string> }
+type AvraQuoted = { owner: string, inner: string, heads: List<string>, head_types: List<string>, fields: List<AvraQuotedField> }
 
-/// One stretch of a quote rewritten: what it becomes where an instance's block writes seats, and where it writes none.
-type AvraQuoteEdit = { from: int, to: int, seated: string, bare: string }
+/// A field a component declares: its name, the type it is written with, and the value it holds where an instance leaves it
+/// out.
+type AvraQuotedField = { name: string, ty: string, otherwise: string? }
 
-/// What an instance writes: its head, where it writes one, and its block's seats and statements, each with what stands
-/// between them.
-export type AvraWritten = { head: int?, seats: List<int>, body: List<int> }
+/// One stretch of a quote rewritten, and what it becomes.
+type AvraQuoteEdit = { from: int, to: int, text: AvraTemplateText }
+
+/// What an instance writes: its head, where it writes one, its block's seats and statements, each with what stands
+/// between them, the value of each field it gives as a setting, and the name it binds.
+export type AvraWritten = { head: int?, seats: List<int>, body: List<int>, set: Map<string, int> = {}, bound: int? = null }
+
+/// The hole a named instance's copy binds its name at.
+const NAMED: string = "instance__name"
 
 /// The `@std/meta` type a component's head seat reads a pattern as.
 const FORMAT: string = "Format"
+
+/// The `@std/meta` type of a field that holds code.
+const CODE: string = "Code"
 
 /// Each component a file declares whose `expand` makes no template.
 @file_law
@@ -271,8 +308,15 @@ export impl AvraPackage {
     fn heads_formatted(file: AvraSourceFile) -> List<string> {
         let words = self.templates_read(file)
         if !words.values().any(it.formatted) { return [] }
-        let copied = words.values().map((t) -> t.opened(t.bare, parse_avra_rule_id_postfix))
-        [p! for t in self.item_trees(file).concat(copied) for e in 0..t.count() if placed_instance(t, e) for w in [word_at(t, e)] if w != null for template in [words.get(w!)] if template != null && template!.formatted for written in [instance_written(t, e)] if written != null for h in [written!.head] if h != null for p in [pattern_of(t, h!)] if p != null]
+        let copied = words
+            .values()
+            .map(
+                (t) -> t.opened(
+                    t.text_for(AvraWritten { head: null, seats: [], body: [] }),
+                    parse_avra_rule_id_postfix,
+                ),
+            )
+        [p! for t in self.item_trees(file).concat(copied) for e in 0..t.count() if placed_instance(t, e) for w in [word_at(t, e)] if w != null for template in [words.get(w!)] if template != null && template!.formatted for h in [head_written(t, e)] if h != null for p in [pattern_of(t, h!)] if p != null]
             .distinct()
     }
 
@@ -301,13 +345,11 @@ export fn instances_expanded(
     at
 }
 
-/// `m` with each block of statements after the word of a template alone, written where a value stands, read as that
+/// `m` with each block after the word of a template alone, written where a value stands, read as that
 /// word's instance: a component with a template is no record, so what reads as a literal of one is its instance.
 fn blocks_led(m: SyntaxMeant, words: Map<string, AvraTemplate>) -> SyntaxMeant {
     let t = m.tree
-    let found = [e for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_record &&
-        words.has(word_at(t, e) ?? "") &&
-        (AvraRecord { tree: t, at: e }).init().all((i) -> i.stmt() != null)]
+    let found = [e for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_record && words.has(word_at(t, e) ?? "")]
     if found.is_empty() { m } else { blocks_led(led_again(m, found), words) }
 }
 
@@ -342,18 +384,29 @@ fn template_parsed(
     blocks: List<string>,
     keys: List<string>,
 ) -> SyntaxTree {
-    let t = holes_parsed("(${text})", rule, holes_wanted(heads, blocks))
+    let t = holes_parsed(text, rule, holes_wanted(heads, blocks))
     t.respelled(keys_placed(t, keys))
 }
 
-/// The holes a template over the head `heads` and the blocks `blocks` fills.
+/// The holes a template over the head `heads` and the blocks `blocks` fills, and the one a named copy is bound at.
 fn holes_wanted(heads: List<string>, blocks: List<string>) -> List<AvraHoleWanted> {
     heads
         .map((h) -> AvraHoleWanted { name: h, rules: [parse_avra_rule_id_primary] })
+        .concat([AvraHoleWanted { name: NAMED, rules: [parse_avra_rule_id_ident] }])
         .concat(blocks.map((b) -> AvraHoleWanted { name: b, rules: STATEMENTS }))
         .concat(
             blocks.map(
                 (b) -> AvraHoleWanted { name: seats_of(b), rules: [parse_avra_rule_id_param] },
+            ),
+        )
+        .concat(
+            blocks.map(
+                (b) -> AvraHoleWanted { name: value_of(b), rules: [parse_avra_rule_id_expr] },
+            ),
+        )
+        .concat(
+            blocks.map(
+                (b) -> AvraHoleWanted { name: matched_of(b), rules: [parse_avra_rule_id_pattern] },
             ),
         )
 }
@@ -364,83 +417,173 @@ export const STATEMENTS: List<SyntaxKind> = [
     parse_avra_rule_id_stmt,
     parse_avra_rule_id_member,
     parse_avra_rule_id_init,
+    parse_avra_rule_id_instance,
 ]
 
-/// The word the instance `e` of `t` is written with.
-fn word_at(t: SyntaxTree, e: int) -> string? {
+/// The word the instance `e` of `t` is written with, as its file reads it: a template's by its key.
+export fn word_at(t: SyntaxTree, e: int) -> string? {
     let word? = t.children(e).find((c) -> t.kind(c) == parse_avra_token_id_name) else { return null }
     t.token_text(t.place(word))
 }
 
+/// The word the instance `e` of `t` is written with, as its writer spells it.
+export fn owner_at(t: SyntaxTree, e: int) -> string { text_written(t, t.children(e).find((c) -> t.kind(c) == parse_avra_token_id_name) ?? e) }
+
+/// The head the instance `e` of `t` writes; none where it writes none, or no part of a template.
+fn head_written(t: SyntaxTree, e: int) -> int? {
+    match instance_written(t, e, "") { .Ok(w) -> w.head, .Err(_) -> null }
+}
+
 impl AvraTemplate {
+    /// What the instance `e` of `t` fills this template with; why it is no copy of it, where it writes what no hole takes
+    /// or leaves a hole with nothing to take.
+    fn taken(t: SyntaxTree, e: int) -> Result<AvraWritten, AvraVoice> {
+        let owner = owner_at(t, e)
+        let w = instance_written(t, e, owner)?
+        if self.head != null && w.head == null { fail copy_unset(owner, self.head!) }
+        if !self.headed && w.head != null { fail copy_unread(owner, text_written(t, w.head!), self.blocks) }
+        if self.formatted && pattern_of(t, w.head!) == null { fail copy_format(owner, text_written(t, w.head!)) }
+        for field, value in w.set {
+            if !self.blocks.contains(field) { fail copy_unread(owner, field, self.blocks) }
+            if self.matches(field) && matching(t, value) == null { fail copy_pattern(owner, field, text_written(t, value)) }
+        }
+        let left = self.blocks.filter((f) -> !w.set.has(f))
+        if !w.body.is_empty() {
+            if left.is_empty() { fail copy_unread(owner, text_written(t, w.body.last()!), self.blocks) }
+            return .Ok(w)
+        }
+        let owed = left.find(
+            (f) -> !self.defaults.has(f) && (!w.set.is_empty() || !self.coded.contains(f)),
+        )
+        if owed != null { fail copy_unset(owner, owed!) }
+        .Ok(w)
+    }
+
+    /// Whether the field `field` stands where a pattern does.
+    fn matches(field: string) -> bool { self.text.any(it.set.contains(placeholder(matched_of(field)))) }
+
     /// What the instance `e` of `t` stands for: this template, its holes filled by what the instance writes, in the
-    /// place it stands — a statement's value or an operand. None where it writes what no hole takes: type arguments, a
-    /// setting, a head where this template reads none.
+    /// place it stands — a statement's value or an operand. None where it is no copy of it.
     fn instantiated(t: SyntaxTree, e: int, minted: fn(string) -> string) -> SyntaxFill? {
-        let w? = instance_written(t, e) else { return null }
+        let w = match self.taken(t, e) { .Ok(taken) -> taken, .Err(_) -> { return null } }
         mut bound: Map<string, List<int>> = {}
-        mut written = if w.seats.is_empty() { self.bare } else { self.seated }
+        mut written = self.text_for(w)
         if self.head != null {
-            let head? = w.head else { return null }
             if self.formatted {
-                let pattern? = pattern_of(t, head) else { return null }
-                written = written.split(placeholder(self.head!)).join(minted(pattern))
+                written = written.replace(placeholder(self.head!), minted(pattern_of(t, w.head!)!))
             } else {
-                bound.set(self.head!, [head])
+                bound.set(self.head!, [w.head!])
             }
         }
         for b in self.blocks {
             bound.set(b, w.body)
             bound.set(seats_of(b), w.seats)
+            let value? = w.set.get(b) else { continue }
+            bound.set(value_of(b), [value])
+            bound.set(matched_of(b), [matching(t, value) ?? value])
         }
-        let around = t.around(e)
-        let rule = if around != null && t.rule_of(around!) == parse_avra_rule_id_plain { parse_avra_rule_id_assign } else { parse_avra_rule_id_postfix }
-        AVRA.instantiated(self.opened(written, rule), t, e, bound)
+        if w.bound != null { bound.set(NAMED, [w.bound!]) }
+        AVRA.instantiated(self.opened(written, copied_as(t, e, w.bound != null)), t, e, bound)
     }
 
-    /// Its text `written` as an instance standing where a node of the rule `rule` stands holds it, its holes open.
+    /// Its text as an instance that writes `w` copies it.
+    fn text_for(w: AvraWritten) -> string { self.told_for(self.text, w) }
+
+    /// The stretches `text` as an instance that writes `w` copies them, a field it leaves out standing for its default.
+    fn told_for(text: List<AvraTemplateText>, w: AvraWritten) -> string {
+        text
+            .map(
+                (x) -> when {
+                    w.set.has(x.field) -> x.set
+                    w.body.is_empty() && self.defaults.has(x.field) -> x.set.replace(
+                        x.hole,
+                        self.told_for(self.defaults.get(x.field)!, w),
+                    )
+                    w.seats.is_empty() -> x.bare
+                    _ -> x.seated
+                },
+            )
+            .join("")
+    }
+
+    /// Its text `written` as an instance standing where a node of the rule `rule` stands holds it, its holes open: a
+    /// named one's a const, which every file reads by the name.
     fn opened(written: string, rule: SyntaxKind) -> SyntaxTree {
         let heads = if self.formatted || self.head == null { [] } else { [self.head!] }
-        template_parsed(written, rule, heads, self.blocks, self.keys)
+        let text = if rule == parse_avra_rule_id_const_ { "const ${placeholder(NAMED)} = (${written})" } else { "(${written})" }
+        template_parsed(text, rule, heads, self.blocks, self.keys)
     }
 }
 
-/// What the instance `e` of `t` writes; none where it writes type arguments, a name it binds, or a setting.
-fn instance_written(t: SyntaxTree, e: int) -> AvraWritten? {
+/// The rule the copy of the instance `e` of `t` stands as: a const where it is `named`, a statement's value where it is
+/// one, else an operand.
+fn copied_as(t: SyntaxTree, e: int, named: bool) -> SyntaxKind {
+    let around? = t.around(e) else { return parse_avra_rule_id_postfix }
+    when {
+        named -> parse_avra_rule_id_const_
+        t.rule_of(around) == parse_avra_rule_id_plain -> parse_avra_rule_id_assign
+        _ -> parse_avra_rule_id_postfix
+    }
+}
+
+/// What the instance `e` of `t`, written `owner`, writes; why it is no copy of a template, where it writes type arguments,
+/// a name where no statement binds one, a head that is more than one operand, or a member that is neither a setting nor a
+/// statement.
+fn instance_written(t: SyntaxTree, e: int, owner: string) -> Result<AvraWritten, AvraVoice> {
     let nodes = t.nodes_in(e)
-    if nodes.any(
-        (n) -> t.rule_of(n) == parse_avra_rule_id_targs || t.rule_of(n) == parse_avra_rule_id_ident,
-    ) { return null }
-    let heads = nodes.filter((n) -> t.rule_of(n) != parse_avra_rule_id_settings)
-    if heads.length > 1 { return null }
-    mut head: int? = null
-    if !heads.is_empty() {
-        let value? = operand(t, heads[0]) else { return null }
-        head = value
+    let typed = nodes.find((n) -> t.rule_of(n) == parse_avra_rule_id_targs)
+    if typed != null { fail copy_typed(owner, text_written(t, typed!)) }
+    let bound = nodes.find((n) -> t.rule_of(n) == parse_avra_rule_id_ident)
+    if bound != null && t.rule_of(e) != parse_avra_rule_id_instance { fail copy_bound(owner, text_written(t, bound!)) }
+    let heads = nodes.filter((n) -> n != bound && t.rule_of(n) != parse_avra_rule_id_settings)
+    let head = if heads.length == 1 { operand(t, heads[0]) } else { null }
+    if !heads.is_empty() && head == null { fail copy_headed(owner, text_written(t, heads[0])) }
+    let settings? = nodes.find((n) -> t.rule_of(n) == parse_avra_rule_id_settings) else { return .Ok(AvraWritten { head: head, seats: [], body: [], bound: bound }) }
+    match settings_read(t, settings) {
+        .Ok(w) -> .Ok(w with { head: head, bound: bound }),
+        .Err(member) -> { fail copy_member(owner, text_written(t, member)) },
     }
-    let settings? = nodes.find((n) -> t.rule_of(n) == parse_avra_rule_id_settings) else { return AvraWritten { head: head, seats: [], body: [] } }
-    let written? = settings_written(t, settings) else { return null }
-    written with { head: head }
 }
 
-/// What the settings `settings` of `t` write: the seats its block names before `->`, and each statement it holds; none
-/// where a member is no statement.
+/// What the settings `settings` of `t` write, where every member is a statement; none where one is not.
 export fn settings_written(t: SyntaxTree, settings: int) -> AvraWritten? {
+    match settings_read(t, settings) {
+        .Ok(w) -> if w.set.is_empty() { w } else { null },
+        .Err(_) -> null,
+    }
+}
+
+/// What the settings `settings` of `t` write: the seats its block names before `->`, each statement it holds and each field
+/// it gives; the first member that is neither, where one is.
+fn settings_read(t: SyntaxTree, settings: int) -> Result<AvraWritten, int> {
     let kids = t.children(settings)
     let seats = [i for i, k in kids if t.rule_of(k) == parse_avra_rule_id_ident]
     let members = [i for i, k in kids if t.rule_of(k) == parse_avra_rule_id_member]
     mut body: List<int> = []
+    mut set: Map<string, int> = {}
     if !members.is_empty() {
         for k in kids.slice(members[0], members.last()! + 1) {
             if t.rule_of(k) != parse_avra_rule_id_member {
                 body.push(k)
                 continue
             }
-            let stmt? = t.nodes_in(k).find((n) -> t.rule_of(n) == parse_avra_rule_id_stmt) else { return null }
+            let m = AvraMember { tree: t, at: k }
+            if m.word() != null && m.expr() != null {
+                set.set(m.word()!.written(), m.expr()!.at)
+                continue
+            }
+            let stmt? = t.nodes_in(k).find((n) -> t.rule_of(n) == parse_avra_rule_id_stmt) else { fail k }
             body.push(stmt)
         }
     }
-    AvraWritten { head: null, seats: if seats.is_empty() { [] } else { kids.slice(seats[0], seats.last()! + 1) }, body: body }
+    .Ok(
+        AvraWritten {
+            head: null,
+            seats: if seats.is_empty() { [] } else { kids.slice(seats[0], seats.last()! + 1) },
+            body: if body.any((b) -> t.rule_of(b) == parse_avra_rule_id_stmt) { body } else { [] },
+            set: set,
+        },
+    )
 }
 
 /// The node a head's hole, standing for a primary, takes for the head `e` of `t`: itself, or the one node its single node
@@ -454,6 +597,23 @@ fn operand(t: SyntaxTree, e: int) -> int? {
     }
     at
 }
+
+/// The entry a pattern's hole takes for the setting `e` of `t`: itself, or the one its single children lead to that a
+/// pattern derives; none where none does, nor for a bare name, which a pattern would bind anew.
+fn matching(t: SyntaxTree, e: int) -> int? {
+    mut at = e
+    while !AVRA.derives(parse_avra_rule_id_pattern, t.kind(at)) {
+        let kids = t.children(at).filter((c) -> t.rule_of(c) != null || t.significant_at(c))
+        if kids.length != 1 { return null }
+        at = kids[0]
+    }
+    if t.kind(at) == parse_avra_token_id_name { null } else { at }
+}
+
+/// The hole a setting of `field` fills where its template reads a value, and where it reads a pattern.
+fn value_of(field: string) -> string { "${field}__value" }
+
+fn matched_of(field: string) -> string { "${field}__pattern" }
 
 /// The hole a block's seats fill, beside the hole `field` its statements fill.
 fn seats_of(field: string) -> string { "${field}__seats" }
@@ -483,7 +643,11 @@ fn quote_of(text: string) -> AvraQuoting {
             inner: text.substring(first.from, last.to),
             heads: [b!.written() for p in c.param() for b in [p.bound()] if b != null],
             head_types: [if p.ty() == null { "" } else { t.text_of(p.ty()!.at) } for p in c.param() if p.bound() != null],
-            fields: [w!.written() for m in c.cmember() for w in [m.word()] if w != null && m.ty() != null],
+            fields: [AvraQuotedField {
+                name: w!.written(),
+                ty: t.text_of(m.ty()!.at),
+                otherwise: if m.expr() == null { null } else { t.text_of(m.expr()!.at) },
+            } for m in c.cmember() for w in [m.word()] if w != null && m.ty() != null],
         },
     }
 }
@@ -495,6 +659,8 @@ fn templated(q: AvraQuoted, home: string, scope: fn(string) -> AvraScoped?) -> A
     let u = parsed(q.inner)
     let holes = [h for h in 0..u.count() if u.rule_of(h) == parse_avra_rule_id_hole]
     let spans = [s! for h in holes for s in [u.span_of(h)] if s != null]
+    let stmts = statements(u)
+    let whole = if stmts.length == 1 { stmts[0].at } else { -1 }
     mut edits: List<AvraQuoteEdit> = []
     mut head: string? = null
     mut formatted = false
@@ -503,7 +669,7 @@ fn templated(q: AvraQuoted, home: string, scope: fn(string) -> AvraScoped?) -> A
         let s? = u.span_of(h) else { continue }
         let field? = self_field(u, h) else {
             return AvraExpand {
-                refused: hole_unread(q.owner, u.text_of(h), q.heads.first() ?? q.fields.first() ?? ""),
+                refused: hole_unread(q.owner, u.text_of(h), q.heads.first() ?? q.fields.first()?.name ?? ""),
             }
         }
         if q.heads.contains(field) {
@@ -517,26 +683,117 @@ fn templated(q: AvraQuoted, home: string, scope: fn(string) -> AvraScoped?) -> A
             if led != null { edits.push(spanned(SyntaxSpan { from: led!.to, to: led!.to }, ")", ")")) }
             continue
         }
-        if !q.fields.contains(field) {
+        if !q.fields.any(it.name == field) {
             return AvraExpand {
-                refused: hole_unread(q.owner, u.text_of(h), q.fields.first() ?? ""),
+                refused: hole_unread(q.owner, u.text_of(h), q.fields.first()?.name ?? ""),
             }
         }
         if !blocks.contains(field) { blocks.push(field) }
         let statements = "\n${placeholder(field)}\n"
         let called = "fn() { ${statements} }()"
-        let alone = statement_of(u, h)
+        let found = statement_of(u, h)
+        // a quote of one hole is a value, and a hole for statements stands in none
+        let alone = if found == whole { null } else { found }
         let valued = if alone == null { null } else { braced_alone(u, alone!) }
+        let hole = set_hole(u, h, field)
+        let set = set_text(u, h, hole)
         edits.push(
             when {
-                valued != null -> spanned(u.span_of(valued!) ?? s, called, called)
-                alone != null -> spanned(s, statements, statements)
-                _ -> spanned(s, "fn(${placeholder(seats_of(field))}) { ${statements} }", called)
+                valued != null -> filled(u.span_of(valued!) ?? s, field, called, called, set, hole)
+                alone != null -> filled(s, field, statements, statements, set, hole)
+                _ -> filled(
+                    s,
+                    field,
+                    "fn(${placeholder(seats_of(field))}) { ${statements} }",
+                    called,
+                    set,
+                    hole,
+                )
             },
         )
     }
     mut keyed: List<AvraScoped> = []
     mut keys: List<string> = []
+    let written = edits.concat(names_keyed(u, spans, home, scope, keys, keyed))
+    mut defaults: Map<string, List<AvraTemplateText>> = {}
+    mut next = 0
+    while next < blocks.length {
+        let i = q.fields.find_index(it.name == blocks[next])!
+        next = next + 1
+        let otherwise? = q.fields[i].otherwise else { continue }
+        let d = AVRA.parsed_as(otherwise, parse_avra_rule_id_expr)
+        let reads = [e for e in 0..d.count() if d.rule_of(e) == parse_avra_rule_id_self_]
+        mut made: List<AvraQuoteEdit> = []
+        for e in reads {
+            let read? = read_of_self(d, e) else {
+                return AvraExpand {
+                    refused: hole_unread(q.owner, d.text_of(e), q.fields.first()?.name ?? ""),
+                }
+            }
+            let s = SyntaxSpan { from: d.span_of(e)!.from, to: read.to }
+            if q.heads.contains(read.name) && (head == null || head! == read.name) {
+                head = read.name
+                made.push(spanned(s, placeholder(read.name), placeholder(read.name)))
+                continue
+            }
+            let j? = q.fields.find_index(it.name == read.name) else {
+                return AvraExpand {
+                    refused: hole_unread(q.owner, d.text_of(e), q.fields.first()?.name ?? ""),
+                }
+            }
+            // refused where it is written, as any component's default is
+            if j >= i { return AvraExpand {} }
+            if !blocks.contains(read.name) { blocks.push(read.name) }
+            let called = "fn() {\n${placeholder(read.name)}\n}()"
+            made.push(
+                filled(
+                    s,
+                    read.name,
+                    called,
+                    called,
+                    "(${placeholder(value_of(read.name))})",
+                    placeholder(value_of(read.name)),
+                ),
+            )
+        }
+        let spans = made.map((x) -> SyntaxSpan { from: x.from, to: x.to })
+        defaults.set(
+            q.fields[i].name,
+            rewritten(
+                otherwise,
+                in_order(made.concat(names_keyed(d, spans, home, scope, keys, keyed))),
+            ),
+        )
+    }
+    AvraExpand {
+        template: AvraTemplate {
+            text: rewritten(q.inner, in_order(written)),
+            head: head,
+            headed: !q.heads.is_empty(),
+            blocks: blocks,
+            defaults: defaults,
+            coded: [f.name for f in q.fields if scope(f.ty)?.from?.package == META && scope(f.ty)?.name == CODE],
+            formatted: formatted,
+            keys: keys,
+            imports: keyed_imports(keyed, (s) -> expansion_key(home, s.local)),
+        },
+    }
+}
+
+/// `edits` in the order they stand, one a place.
+fn in_order(edits: List<AvraQuoteEdit>) -> List<AvraQuoteEdit> { edits.distinct_by(it.from).sorted_by_key(it.from) }
+
+/// Each name the template code `u` of the module `home` reads outside the stretches `spans`, respelled to its key: `keys`
+/// gains each key first met, and `keyed` where `scope` says each name another declaration gives is taken from.
+fn names_keyed(
+    u: SyntaxTree,
+    spans: List<SyntaxSpan>,
+    home: string,
+    scope: fn(string) -> AvraScoped?,
+    mut keys: List<string>,
+    mut keyed: List<AvraScoped>,
+) -> List<AvraQuoteEdit> {
+    mut edits: List<AvraQuoteEdit> = []
     for r in avra_resolved(u) {
         if r.implicit { continue }
         let at? = u.span_of(r.reference.at) else { continue }
@@ -554,18 +811,18 @@ fn templated(q: AvraQuoted, home: string, scope: fn(string) -> AvraScoped?) -> A
         edits.push(renamed(at, marker))
         keyed.push(taken)
     }
-    let made = edits.distinct_by(it.from).sorted_by_key(it.from)
-    AvraExpand {
-        template: AvraTemplate {
-            seated: rewritten(q.inner, made, true),
-            bare: rewritten(q.inner, made, false),
-            head: head,
-            blocks: blocks,
-            formatted: formatted,
-            keys: keys,
-            imports: keyed_imports(keyed, (s) -> expansion_key(home, s.local)),
-        },
-    }
+    edits
+}
+
+/// A read of `self` in a default: the member it reads, and where its name ends.
+type AvraSelfRead = { name: string, to: int }
+
+/// What the `self` at `e` of `t` reads of its instance; none where it reads it whole.
+fn read_of_self(t: SyntaxTree, e: int) -> AvraSelfRead? {
+    let path? = t.around(t.around(e) ?? e) else { return null }
+    if t.rule_of(path) != parse_avra_rule_id_postfix { return null }
+    let named? = (AvraPostfix { tree: t, at: path }).step().first()?.named() else { return null }
+    AvraSelfRead { name: named.written(), to: t.span_of(named.at)!.to }
 }
 
 /// The text the head `head` of `t` writes, where it is a text literal; none where it is anything else.
@@ -578,19 +835,35 @@ fn pattern_of(t: SyntaxTree, head: int) -> string? {
 /// A name standing at `at` respelled to `marker`.
 fn renamed(at: SyntaxSpan, marker: string) -> AvraQuoteEdit { spanned(at, marker, marker) }
 
-/// The text `text` with each of `edits`, in order and apart, made: as an instance's block writes seats where `seated`.
-fn rewritten(text: string, edits: List<AvraQuoteEdit>, seated: bool) -> string {
-    mut out: List<string> = []
+/// The placeholder a setting of `field` fills at the hole `h` of `t`: a pattern's where the hole is one, else a value's.
+fn set_hole(t: SyntaxTree, h: int, field: string) -> string {
+    placeholder(
+        if whole_of(t, h, parse_avra_rule_id_pattern) == null { value_of(field) } else { matched_of(field) },
+    )
+}
+
+/// The placeholder `hole` as it stands at the hole `h` of `t`: in parentheses where that is part of an operation.
+fn set_text(t: SyntaxTree, h: int, hole: string) -> string {
+    if whole_of(t, h, parse_avra_rule_id_pattern) == null &&
+        whole_of(t, h, parse_avra_rule_id_expr) == null { "(${hole})" } else { hole }
+}
+
+/// The text `text` with each of `edits`, in order and apart, made.
+fn rewritten(text: string, edits: List<AvraQuoteEdit>) -> List<AvraTemplateText> {
+    mut out: List<AvraTemplateText> = []
     mut at = 0
     for e in edits {
         if e.from < at { continue }
-        out.push(text.substring(at, e.from))
-        out.push(if seated { e.seated } else { e.bare })
+        out.push(as_written(text.substring(at, e.from)))
+        out.push(e.text)
         at = e.to
     }
-    out.push(text.substring(at, text.length))
-    out.join("")
+    out.push(as_written(text.substring(at, text.length)))
+    out
 }
+
+/// A stretch no field fills.
+fn as_written(text: string) -> AvraTemplateText { AvraTemplateText { field: "", seated: text, bare: text, set: text, hole: "" } }
 
 /// Each name the imports `imports` take by a key, by that key.
 fn keys_joined(imports: List<AvraImport>) -> Map<string, string> {
@@ -625,11 +898,14 @@ fn down_to(t: SyntaxTree, e: int, rule: SyntaxKind) -> int? {
 
 /// The statement the node `e` of `t` is whole: the one each node around it, up to it, spans what `e` spans; none where
 /// `e` is part of one.
-fn statement_of(t: SyntaxTree, e: int) -> int? {
+fn statement_of(t: SyntaxTree, e: int) -> int? { whole_of(t, e, parse_avra_rule_id_stmt) }
+
+/// The innermost node of the rule `rule` the node `e` of `t` is the whole of; none where it is of none.
+fn whole_of(t: SyntaxTree, e: int, rule: SyntaxKind) -> int? {
     let span = t.span_of(e)
     mut up = t.around(e)
     while up != null && t.span_of(up!) == span {
-        if t.rule_of(up!) == parse_avra_rule_id_stmt { return up }
+        if t.rule_of(up!) == rule { return up }
         up = t.around(up!)
     }
     null
@@ -675,4 +951,10 @@ fn braced_alone(t: SyntaxTree, s: int) -> int? {
 }
 
 /// A stretch `at` of a quote rewritten as `seated` where an instance's block writes seats, else as `bare`.
-fn spanned(at: SyntaxSpan, seated: string, bare: string) -> AvraQuoteEdit { AvraQuoteEdit { from: at.from, to: at.to, seated: seated, bare: bare } }
+fn spanned(at: SyntaxSpan, seated: string, bare: string) -> AvraQuoteEdit { filled(at, "", seated, bare, bare, "") }
+
+/// A stretch `at` of a quote the field `field` fills: its block with seats or without, or its setting, whose placeholder
+/// is `hole`.
+fn filled(at: SyntaxSpan, field: string, seated: string, bare: string, set: string, hole: string) -> AvraQuoteEdit {
+    AvraQuoteEdit { from: at.from, to: at.to, text: AvraTemplateText { field: field, seated: seated, bare: bare, set: set, hole: hole } }
+}

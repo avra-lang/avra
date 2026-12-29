@@ -7,6 +7,7 @@ use features.consts.folds.{AvraFold, folded_of}
 use features.consts.voices.{wraps_read}
 use features.consts.wraps.{AvraUnit as WrapsUnit}
 use features.consts.inside.{AvraLowering as InsideLowering}
+use features.consts.package.{const_of, instance_copied}
 use items.{AvraSymbol, declared_instance, statements}
 use lowers.{AvraLowering, AvraSiting, AvraUnit, lowering, not_one, resolving}
 use kernel.{AvraLowering as KernelLowering}
@@ -16,7 +17,7 @@ use kernel.{AvraLowering as KernelLowering}
 export fn consts_in(t: SyntaxTree) -> Map<int, string> {
     mut out: Map<int, string> = {}
     for s in statements(t) {
-        let n? = s.decl()?.const_()?.ident() ?? s.decl()?.asset_()?.ident() ?? declared_instance(s)?.bound() ?? s
+        let n? = const_of(s)?.ident() ?? s.decl()?.asset_()?.ident() ?? declared_instance(s)?.bound() ?? s
             .decl()?.collect_()?.ident() else { continue }
         out.set(n.at, n.written())
     }
@@ -24,15 +25,17 @@ export fn consts_in(t: SyntaxTree) -> Map<int, string> {
 }
 
 /// A const: one a file declares at its top a body of its own with no seats, answering its value — read by calling it; one
-/// of a fn's body, which may read what that body binds, its value bound to its name as a `let` binds it.
+/// of a fn's body, which may read what that body binds, its value bound to its name as a `let` binds it. A copy of a named
+/// instance the file's own run makes is made at its place, as the instance is.
 @lowering
 fn constant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if !cx.declares(args[0]) {
-        cx.filed_alone(e, cx.text(args[0]))
+        if !instance_copied(cx.file.source, cx.file.meant, e) { cx.filed_alone(e, cx.text(args[0])) }
         return cx.valued_as(e, args[0], args[1])
     }
     let named = cx.filing(cx.text(args[0]))
     let d? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    cx.read_where_written(d, cx.text(args[0]))
     let _ = cx.filed(e, named, [], args[1], true, once: true, holds: cx.type_of(d))
     cx.laid_for_readers(named)
     null
@@ -57,6 +60,14 @@ export impl AvraLowering {
     /// A read at `e` of the const `name`, of layout `l`: the constant it folds to, else its value — built once for the
     /// process, as a `once fn`'s is.
     fn const_read(e: int, name: string, l: Layout) -> Reg? { self.symbol_read(e, self.named(name), l, self.type_of(e)) }
+
+    /// The value of `name` made no later than here, where it is written at `e`: a named instance the file's own run makes, that
+    /// no `export` writes.
+    fn read_where_written(e: int, name: string) {
+        if !self.entry || !self.loose.values().any(it == name) { return }
+        let l? = self.laid(e) else { return }
+        let _ = self.const_read(e, name, l)
+    }
 
     /// A read at `e` of the const `s`, of layout `l`, wherever it is declared: the constant it folds to, else its value —
     /// built once for the process. It is of the type `of`.

@@ -1,0 +1,129 @@
+// WHAT A REFUSAL SAYS IS WORKED OUT WHERE THERE IS ONE. Each fn a question runs is a part of its key, so a refusal's words held by
+// a fn that runs over a program with no mistake ask every file again for each word added to them. So what types, resolves
+// and lowers such a program runs no fn that holds any: each stands in a fn of its own, run once the refusal is found. A law
+// is a fn of the nodes of its rule and speaks for itself. The sources of `@std/avra` are read by its own front end.
+use @std.engine.ran.{units_entered}
+use @std.io.{read_text}
+use @std.syntax.{SyntaxTree}
+use @std.test.{must, same}
+use @std.avra.avra.{
+    AvraFn_,
+    AvraImpl_,
+    AvraStep,
+    parse_avra_rule_id_annotation,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_impl_,
+    parse_avra_rule_id_step,
+    parsed,
+}
+use @std.avra.lowers.{AvraPieceSeen, avra_piece, avra_resolution, enclosing}
+use @std.avra.types.{layered, typed_in}
+use tests.sources.{sources}
+
+/// The verb of a voice's row that says it, and the type of what is said.
+const SAYS: string = "said"
+
+const VOICE: string = "AvraVoice {"
+
+/// The marks of a law.
+const LAW_MARKS: List<string> = ["@law(", "@role_law(", "@warning("]
+
+/// A program with no mistake: a type and an impl of its own, a trait and one that fills it, an enum chosen over, a value that
+/// may be absent, a closure, a type standing over another, a loop, a `return`, and each called.
+const CLEAN: string = "type N = int\n\ntype P = { x: int, y: int? = null }\n\ntrait Shown {\n    fn shown() -> string\n}\n\nimpl P {\n    fn sum(by: int = 1) -> int { self.x + (self.y ?? by) }\n}\n\nimpl Shown for P {\n    fn shown() -> string { \"\${self.x}\" }\n}\n\nenum E { A(n: int), B }\n\nfn chosen(e: E) -> int {\n    match e {\n        .A(n) -> n,\n        .B -> 0,\n    }\n}\n\nfn first(xs: List<int>) -> int {\n    for x in xs { if x > 1 { return x } }\n    0\n}\n\nfn held<T>(v: T, f: fn(T) -> int) -> int { f(v) }\n\nlet p = P { x: 1 }\nlet v = first([1, 2]) + chosen(E.A(3)) + held(p, (q) -> q.x) + p.sum() + (p.y ?? 0)\n"
+
+/// What typing and lowering a text ran, and what they refused it for.
+type Run = { units: List<string>, refused: List<string> }
+
+/// `text` typed, each of its sites decided and it lowered.
+fn run_over(text: string) -> Run {
+    let refused: Cell<List<string>> = Cell.new([])
+    let units = units_entered(
+        () -> {
+            let typed = typed_in(text, []).as_read()
+            let seen = AvraPieceSeen { layers: layered([]), hosts: [] }
+            let own = avra_resolution(typed, seen, null)
+            let piece = avra_piece(typed, seen, null, own, own, [])
+            refused.set(typed.file.types.said.concat(piece.lowered.refused).map(it.voice.said))
+        },
+    )
+    Run { units: units, refused: refused.get() }
+}
+
+/// Whether the node `n` of `t` makes a refusal's words: a voice written out, or a row's said.
+fn worded(t: SyntaxTree, n: int) -> bool {
+    let from = t.span_of(n)?.from ?? 0
+    if t.text.substring(from, from + VOICE.length) == VOICE { return true }
+    if t.rule_of(n) != parse_avra_rule_id_step ||
+        AvraStep { tree: t, at: n }.named()?.written() != SAYS { return false }
+    let path? = t.around(n) else { return false }
+    let of = t.text_of(path).split(".").first() ?? ""
+    !of.is_empty() && spelled_as_const(of)
+}
+
+/// Whether `word` is spelled as a const is: capitals, digits and `_`.
+fn spelled_as_const(word: string) -> bool {
+    let octets = word.bytes()
+    (0..octets.length).all((i) -> octets.at(i) <= 90 || octets.at(i) == 95)
+}
+
+/// The unit the fn at `f` of `t`, a file of the module `module`, is lowered to; none for a law's.
+fn unit_of(t: SyntaxTree, f: int, module: string) -> string? {
+    let around = enclosing(t, f)
+    let laws = around.any(
+        (x) -> t
+            .children(x)
+            .any(
+                (c) -> t.rule_of(c) == parse_avra_rule_id_annotation &&
+                    LAW_MARKS.any((m) -> t.text_of(c).starts_with(m)),
+            ),
+    )
+    if laws { return null }
+    let name = AvraFn_ { tree: t, at: f }.word()?.written() ?? ""
+    let i? = around.find((x) -> t.rule_of(x) == parse_avra_rule_id_impl_) else { return "${name}@@std.avra/${module}" }
+    let of = AvraImpl_ { tree: t, at: i }
+    "${(of.target() ?? of.head())?.ident()?.written() ?? ""}@@std.avra/::${name}"
+}
+
+/// Each unit that holds a refusal's words in the file `text` of the module `module`.
+fn holding(text: string, module: string = "") -> List<string> {
+    if !text.contains(".${SAYS}(") && !text.contains(VOICE) { return [] }
+    let t = parsed(text)
+    [u! for n in 0..t.count() if worded(t, n) for f in [enclosing(t, n).find((x) -> t.rule_of(x) == parse_avra_rule_id_fn_)] if f != null for u in [unit_of(t, f!, module)] if u != null]
+        .distinct()
+}
+
+/// The module the file `path` of `@std/avra` stands in.
+fn module_of(path: string) -> string {
+    let parts = path.split("/src/").last()!.split("/")
+    parts.take(parts.length - 1).join("/")
+}
+
+spec "a refusal's words stand apart from what looks for it" {
+    then "what a program with no mistake runs holds none" {
+        let run = run_over(CLEAN)
+        let held = sources().flat_map((p) -> holding(must(read_text(p)), module_of(p)))
+        same(
+            "${run.refused.join(", ")}|${run.units.contains("AvraTypedFile@@std.avra/::unsolved")} ${held.length > 100}|${held.filter((u) -> run.units.contains(u)).join(", ")}",
+            "|true true|",
+        )
+    }
+    then "a program that breaks a law runs the fn that holds its words" {
+        let held = sources().flat_map((p) -> holding(must(read_text(p)), module_of(p)))
+        same("${run_over("fn f() -> int { \"a\" }\n").units.any((u) -> held.contains(u))}", "true")
+    }
+    then "a voice written out and a row said are found, by the fn or the member that holds them, and a law's are its own" {
+        same(
+            [
+                "fn a() -> AvraVoice { AvraVoice { said: \"no\" } }",
+                "impl AvraTypedFile {\n    fn a() -> AvraVoice { ROW.said({}) }\n}",
+                "fn a() { [1].map((x) -> ROW.said({})) }",
+                "@law(1)\nfn a() { ROW.said({}) }",
+                "fn a(row: AvraVoiceRow) { row.said({}) }",
+            ]
+                .map((x) -> holding(x, "m").join(" "))
+                .join("|"),
+            "a@@std.avra/m|AvraTypedFile@@std.avra/::a|a@@std.avra/m||",
+        )
+    }
+}

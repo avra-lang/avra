@@ -1,11 +1,11 @@
-//! A STATIC'S TYPE IS FILLED BY ITS CALL: a static of a generic type whose body reads a parameter of it is called where the
-//! call says what that parameter is. A trait's own static whose body writes `Self` is called on a type that takes it, never off
-//! the trait's name.
+//! A STATIC'S TYPE IS FILLED WHERE IT IS READ: a static of a generic type whose body reads a parameter of it is called, or read
+//! as a value, where that says what the parameter is. A trait's own static whose body writes `Self` is read off a type that
+//! takes it, never off the trait's name.
 //!
-//! COST: one read of the called static's scheme a call, by typing; its body only where a call leaves a parameter of it unsaid,
+//! COST: one read of the static's scheme a call or a read off a type's name, by typing; its body only where a call leaves a parameter of it unsaid,
 //! which almost none does.
 use @std.syntax.{param_word}
-use avra.{AvraPrimary, parse_avra_rule_id_step}
+use avra.{AvraPostfix, AvraPrimary, AvraStep, parse_avra_rule_id_step}
 use called.{AvraTypedFile as CalledFile}
 use features.generics.reads.{AvraPackage as ReadsPackage}
 use features.generics.voices.{self_unfilled}
@@ -19,16 +19,16 @@ use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 use voices.{static_unfilled}
 
-/// Each parameter of its type the static the step `e` of `t` calls is left without: neither a seat nor its answer names it, and
+/// Each parameter of its type the static the step `e` of `t` calls or reads is left without: neither a seat nor its answer names it, and
 /// no type argument written there fills it. Its package knows whether its body reads one.
 @law(parse_avra_rule_id_step)
 fn static_unsaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
-    let m? = t.call_read(e).member?.member else { return [] }
+    let m? = t.call_read(e).member?.member ?? read_uncalled(t, e) else { return [] }
     if !m.on_type || m.default_of != null { return [] }
     let left = unsaid(m)
     let of_self = m.bodied && m.received_by_self()
     if left.is_empty() && !of_self { return [] }
-    let subject = t.beside(t.callee_of(e)!)!
+    let subject = t.beside(t.callee_of(e) ?? e)!
     let head? = t.type_named_at(subject) else { return [] }
     let written = AvraPrimary { tree: t.meant.tree, at: subject }.generic()?.targs()?.targ()?.length ?? 0
     [AvraFault {
@@ -50,7 +50,7 @@ fn static_unsaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
     )
 }
 
-/// Each static the definition `d` calls whose body reads a parameter the call leaves unsaid, told of the first.
+/// Each static the definition `d` calls or reads whose body reads a parameter left unsaid there, told of the first.
 @reach_law
 fn statics_unfilled(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> {
     let left = d.read.types.owed.filter(it.told is .Unfilled)
@@ -59,6 +59,17 @@ fn statics_unfilled(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> {
     [o.said for o in left for s in [sites.find(it.node == o.by)] if s?.resolved?.reaches()?.bodies()?.any(
         (f) -> f.member != null && p.body_reads_of(f).any((i) -> o.told == AvraTelling.Unfilled(i)),
     ) ?? false].distinct_by((s) -> "${s.span.from} ${s.span.to}")
+}
+
+/// The static the step `e` of `t` reads off a type's own name and does not call; none elsewhere.
+fn read_uncalled(t: AvraTypedFile, e: int) -> AvraTypeMember? {
+    let subject? = t.beside(e) else { return null }
+    if t.callee_of(e) != null || t.beside(subject) != null { return null }
+    let name? = AvraStep { tree: t.meant.tree, at: e }.named()?.written() else { return null }
+    let head? = t.type_named_at(subject) else { return null }
+    let after = AvraPostfix { tree: t.meant.tree, at: t.around(e)! }.step().get(1)
+    if after != null && t.callee_of(after!.at) == e { return null }
+    t.seen.members_of(head, name).find(it.on_type)
 }
 
 /// The place of each parameter of the static `m` that neither a seat of it nor its answer names.
