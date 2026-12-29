@@ -10,7 +10,8 @@
 #                                                              # left here for that commit or for one after it of the same sources
 #
 # IT ASKS UNDER A NAME OF ITS OWN: from one folder of the store that holds those sources and reads the tree's own commits, so the
-# asking waits for no run of the lane's, only for another of its kind on its way: a client never waits for a compiler.
+# asking waits for no run of the lane's, only for another of its kind on its way: a client never waits for a compiler. Who asked first is served
+# first, a landing or a row (WISP2_ASKS_FOR=landing) before anyone else.
 PARTS=client-parts.tar.gz TASK=avra-35ol.343.3
 # How many seconds the runners have to answer at all, and one of them to take the asking up, which may await the trunk's compiler. An asking
 # before this one has as long, and what it is made in.
@@ -63,7 +64,8 @@ asked() { # <store> <folder> <path ...>
     ask=$(asker "$store")
     [ -n "$ask" ] || refused "none is kept here to ask a runner by"
     . tools/lib/turn.sh
-    turn_taken "$maker.lock" "$TURN_S" || refused "another has been on its way for $((TURN_S / 60)) minutes"
+    [ "${WISP2_ASKS_FOR:-}" = landing ] && rank=0 || rank=1
+    turn_in_order "$maker.lock" "$TURN_S" "$rank" || refused "another has been on its way for $((TURN_S / 60)) minutes"
     asking=
     trap 'let_go; cleared; turn_over "$maker.lock"' EXIT
     trap 'exit 130' INT TERM

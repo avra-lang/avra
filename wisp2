@@ -13,7 +13,8 @@
 # NOBODY WAITS THERE FOR A NEW ONE BUT WHO IS JUDGED BY IT: the main checkout goes on by the client it used last while the new one is made
 # beside, once. A landing or a row waits for its own, as does who says WISP2_OWN=1; WISP2_OWN=beside has it made and waits for nothing.
 # A ROW BEGINS AT ONCE, by the main checkout's: its tree's own is made beside, and judges what it has otherwise (`land_own_way.av`). Where its
-# tree says anew how a row goes (`ROW_GOES`), it waits for its own.
+# tree says anew how a row goes (`ROW_GOES`), it goes by one made of the same tool, whichever tree that was made for: it waits for that where it is
+# being made, and has its own made where there is none.
 #
 # WHO JUDGES MAY MAKE IT BY ANOTHER COMPILER THAN THE TREE'S, WISP2_BY, and keep it, with all that compiler answers, in a store beside the one
 # it works on, WISP2_STORE: what is judged is then the only thing the judged store holds.
@@ -164,11 +165,16 @@ tool_print() (
 # What says how a row goes: this shim, its landing's own files, and the words a test may say of itself.
 ROW_GOES='^(wisp2|packages/wisp2/src/commands/land[^/]*\.av|packages/std-test/src/host\.av) '
 
-# Whether the call is a row, and nothing the tools printed as $1 and $2 have otherwise says how one goes.
-row_by_main() { # <print> <print> <word ...>
-    case $3:" $* " in land:*" --row "*) ;; *) return 1 ;; esac
-    ! printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort | uniq -u | grep -Eq "$ROW_GOES"
-}
+# Whether the call is a row.
+row_asked() { case ${1:-}:" $* " in land:*" --row "*) ;; *) return 1 ;; esac; }
+
+# Whether it is, and nothing the tools printed as $1 and $2 have otherwise says how one goes.
+row_by_main() ( # <print> <print> <word ...>
+    mine=$1 theirs=$2
+    shift 2
+    row_asked "$@" || exit 1
+    ! printf '%s\n%s\n' "$mine" "$theirs" | LC_ALL=C sort | uniq -u | grep -Eq "$ROW_GOES"
+)
 
 main=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 case $main in */.git) main=${main%/.git} ;; *) main= ;; esac
@@ -194,13 +200,20 @@ cache=
 [ -z "$key" ] || cache="$store/wisp2-build/$key"
 
 # The client begun in the shell's place, from where it was called: how long its own asking waited for a runner is nothing to what it asks for.
-goes() { unset WISP2_ANSWERS_S WISP2_TAKEN_UP_S WISP2_OWN; cd "${from:-$own}" && exec "$@"; }
+goes() { unset WISP2_ANSWERS_S WISP2_TAKEN_UP_S WISP2_OWN WISP2_ASKS_FOR; cd "${from:-$own}" && exec "$@"; }
 
 # The kept copy in the folder $1 marked as used now, then whether it stands: marked first, so a clean-up that took it away is seen here.
 kept() {
     [ -n "$1" ] || return 1
     { printf 'used\n' > "$1/used"; } 2>/dev/null
     [ -x "$1/wisp2" ]
+}
+
+# Where the client made last of this very tool lies, a link named by the digest of it, whatever std packages and compiler it was made with. None
+# where the tool cannot be told.
+tool_at() {
+    [ -n "${mine:-}" ] || mine=$(tool_print "$own")
+    [ -z "$mine" ] || printf '%s/wisp2-tools/%s\n' "$store" "$(printf '%s\n' "$mine" | digest_of)"
 }
 
 # The key of the client the main checkout used last, written where it is another.
@@ -271,10 +284,25 @@ fi
 # Take the key's turn, or wait for the lane that holds it to place the build. One made beside waits for no turn: another makes it.
 turn_s=900
 [ "${WISP2_OWN:-}" != making ] || turn_s=0
-locked=
-trap '[ -z "$locked" ] || turn_over "$locked"' EXIT
+locked= tool= tool_locked=
+turns_over() {
+    [ -z "$locked" ] || turn_over "$locked"
+    [ -z "$tool_locked" ] || turn_over "$tool_locked"
+    [ -z "$tool" ] || rmdir "${tool%/*}" 2>/dev/null
+    locked= tool_locked=
+}
+trap turns_over EXIT
 if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ]; then
     mkdir -p "$store/wisp2-build" 2>/dev/null || cache=
+fi
+# A row goes by the client of this tool that stands or is being made; whoever else makes one says that it does, and waits for nobody.
+if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ] && tool=$(tool_at) && [ -n "$tool" ] && mkdir -p "${tool%/*}" 2>/dev/null; then
+    [ "${WISP2_OWN:-}" != 1 ] && row_asked "$@" && row=1 || row=
+    turn_taken "$tool.lock" "$([ -n "$row" ] && echo "$turn_s" || echo 0)" "$tool/wisp2" && tool_locked=$tool.lock
+    if [ -n "$row" ] && kept "$tool"; then
+        turns_over
+        goes "$(cd -P "$tool" && pwd)/wisp2" "$@"
+    fi
 fi
 if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ]; then
     turn_taken "$cache.lock" "$turn_s" "$cache/wisp2"
@@ -288,6 +316,7 @@ if [ -n "$locked" ] && [ ! -x "$cache/wisp2" ]; then
     tmp="$store/wisp2-build/.tmp.$$"
     rm -rf "$tmp"
     if asked_for; then
+        [ "${1:-}" != land ] || export WISP2_ASKS_FOR=landing
         of=$(sources_digest)
         mkdir -p "$tmp" && sh tools/wisp2-client.sh laid "$store" "$tmp" $(source_paths) || { status=$?; rm -rf "$tmp"; exit $status; }
         if [ "$(sources_digest)" != "$of" ]; then
@@ -305,11 +334,11 @@ if [ -n "$locked" ] && [ ! -x "$cache/wisp2" ]; then
     if [ -x "$tmp/wisp2" ]; then
         chmod +x "$tmp/wisp2"
         mv "$tmp" "$cache" 2>/dev/null
+        [ -z "$tool" ] || ln -sfn "$cache" "$tool" 2>/dev/null
     fi
     rm -rf "$tmp"
 fi
-[ -z "$locked" ] || turn_over "$locked"
-locked=
+turns_over
 if kept "$cache"; then
     used_now
     goes "$cache/wisp2" "$@"
