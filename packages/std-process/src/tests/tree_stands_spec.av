@@ -1,0 +1,49 @@
+//! What a stop leaves of a child's tree, where a process of it goes on after the first has ended.
+use @std.process.{Child, Ready, Signal, cmd, signalled, tool}
+use @std.test.{awaited, must, same}
+use @std.text.{parse_int}
+use @std.time.{Duration, host_ms, ms, secs}
+
+/// A child, and the number of a process of its tree.
+type Led = { child: Child, left: int }
+
+/// A shell that ends as soon as it is told to, and a process of its tree that lives `lasts` seconds and heeds no such word.
+fn led(lasts: int, grace: Duration) -> Led {
+    let script = "(trap '' TERM; exec sleep ${lasts}) & echo \"left \$!\"; wait"
+    let c = must(
+        (cmd(must(tool("sh")), ["-c", script]) with { stop_grace: grace }).start(
+            Ready.Line("left "),
+            secs(10),
+        ),
+    )
+    let said = c.said().stdout.trim().split(" ").last() ?? ""
+    Led { child: c, left: parse_int(said)! }
+}
+
+fn runs(pid: int) -> bool { !(signalled(pid, Signal.Urgent) is .NoProcess) }
+
+/// Whether the process left ran before the stop and after it, and how the shell ended.
+fn waited_for() -> string {
+    let l = led(1, secs(20))
+    mut c = l.child
+    let before = runs(l.left)
+    let began = host_ms()
+    let _ = c.stop()
+    "${before} ${runs(l.left)}, ${if host_ms() - began < 15000 { "once it had gone" } else { "after the whole grace" }}"
+}
+
+fn ended_by_force() -> string {
+    let l = led(600, ms(300))
+    mut c = l.child
+    let _ = c.stop()
+    "${awaited(() -> !runs(l.left))}"
+}
+
+spec "a stop of a child that leads a group" {
+    given "a process of its tree that goes on for a second" {
+        then "answers once that has gone too" { same(waited_for(), "true false, once it had gone") }
+    }
+    given "a process of its tree that heeds no word to end" {
+        then "ends it by force past the grace" { same(ended_by_force(), "true") }
+    }
+}

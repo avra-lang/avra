@@ -2,10 +2,11 @@
 //! `to_text` writes one back compact, `pretty` with two-space
 //! indents. An object keeps its fields in order — a list of `Field`,
 //! never a map, so what is written reads back the same. A number
-//! spelled as an integer is an `Int`, and one with a fraction or an
-//! exponent is a `Float`; RFC 8259's grammar is the whole door, so a
+//! spelled as an integer is an `Int` where an int holds it, and any other
+//! a `Float`: the float nearest it. Each fills a float alike
+//! (`whole_float`); RFC 8259's grammar is the whole door, so a
 //! leading zero, a bare point and a `+` are refused, and a number
-//! past what its kind holds is refused by name rather than rounded to
+//! past the largest float is refused by name rather than rounded to
 //! infinity. Strings decode every escape, `\uXXXX` and surrogate
 //! pairs included. Every refusal is a `JsonError` that says where.
 //! A document nests at most `MAX_DEPTH` deep. `@json`, in the `codec`
@@ -81,9 +82,9 @@ impl Json {
         match self { .Int(n) -> n, rest -> null }
     }
 
-    /// A number spelled with a fraction or an exponent.
+    /// A number, whichever way it is spelled.
     fn float() -> float? {
-        match self { .Float(x) -> x, rest -> null }
+        match self { .Float(x) -> x, .Int(n) -> whole_float(n), rest -> null }
     }
 
     fn truth() -> bool? {
@@ -108,6 +109,11 @@ impl Json {
         [f.key for f in self.fields()]
     }
 }
+
+/// The float a whole number `n` is where a float is wanted: JSON has one kind of number, and a writer drops the point of one that
+/// is whole. Past 2^53 not every int is a float, and the nearest is taken, as it is of a fraction's digits: who asks for a
+/// float asks for that. No float fills an int, `2.0` neither. Every typed reader goes by this.
+export fn whole_float(n: int) -> float { n.float() }
 
 // ── Writing ─────────────────────────────────────────────────────
 
@@ -207,7 +213,6 @@ export enum JsonError {
     BadEscape(at: int)
     LeadingZero(at: int)
     Trailing(at: int)
-    Overflow(at: int)
     PastFloat(at: int)
     TooDeep(at: int)
 }
@@ -220,7 +225,6 @@ impl Error for JsonError {
             .BadEscape(at) -> info("json.bad_escape", "the escape at byte ${at} names nothing"),
             .LeadingZero(at) -> info("json.leading_zero", "the number at byte ${at} has a leading zero"),
             .Trailing(at) -> info("json.trailing", "text goes on past the value, at byte ${at}"),
-            .Overflow(at) -> info("json.overflow", "the integer at byte ${at} does not fit an int"),
             .PastFloat(at) -> info("json.past_float", "the number at byte ${at} is past the largest float"),
             .TooDeep(at) -> info(
                 "json.too_deep",
@@ -374,7 +378,6 @@ export enum Cause {
     ControlInString
     BadEscape
     LeadingZero
-    Overflow
     PastFloat
     TooDeep
     BadCharacter
@@ -462,10 +465,12 @@ export fn text_of(text: string, b: Bytes, i: int, end: int) -> string {
 }
 
 /// Past the integer at `i` — a number with no fraction and no
-/// exponent; -1 for any other.
+/// exponent, which an int holds; -1 for any other.
 export fn int_end(b: Bytes, i: int) -> int {
     let end = number_end(b, i)
-    if end < 0 || b.run(if b.at(i) == 45 { i + 1 } else { i }, digits) != end { -1 } else { end }
+    if end < 0 { return -1 }
+    let from = if b.at(i) == 45 { i + 1 } else { i }
+    if b.run(from, digits) != end || end - from >= 19 && !fits(b, i, end) { -1 } else { end }
 }
 
 /// Nineteen digits or more: whether they fit, as `parse_int` reads
@@ -486,9 +491,8 @@ export fn int_of(text: string, b: Bytes, i: int, end: int) -> int {
 }
 
 /// Past the number at `i` — `-`? an integer part with no leading zero, then
-/// a fraction and an exponent each optional — or -1, and `why` says how. An
-/// integer past what an int holds is refused; a float's RANGE is its
-/// reader's to judge (`parse_float`).
+/// a fraction and an exponent each optional — or -1, and `why` says how. A
+/// float's RANGE is its reader's to judge (`parse_float`).
 export fn number_end(b: Bytes, i: int, why: Explain? = null) -> int {
     let from = if i < b.length && b.at(i) == 45 { i + 1 } else { i }
     let whole = b.run(from, digits)
@@ -506,10 +510,7 @@ export fn number_end(b: Bytes, i: int, why: Explain? = null) -> int {
         if exp == signed { return refused(why, Cause.WantsDigitInExponent, signed) }
         end = exp
     }
-    if end == whole {
-        if whole - from >= 19 && !fits(b, i, end) { return refused(why, Cause.Overflow, i) }
-        return end
-    }
+    if end == whole && whole - from < 19 { return end }
     let judged? = why else { return end }
     if !judged.floats(b.slice(i, end).text() ?? "") { return refused(why, Cause.PastFloat, i) }
     end
@@ -627,6 +628,8 @@ export fn value_at(text: string, at: int) -> Json {
 /// The text as one JSON value, whitespace around it allowed. The scanner
 /// validates it first; what passes is built without a second check, and
 /// what does not is scanned again for the words and the offset.
+/// A whole number no int holds is read as the float nearest it, so its last
+/// digits are lost, and writing the value back writes that float.
 export fn parse(text: string) -> Result<Json, JsonError> {
     let b = text.bytes()
     let from = space(b, 0)
@@ -672,7 +675,6 @@ fn explained(b: Bytes, from: int) -> JsonError {
         .ControlInString -> JsonError.Unexpected(r.at, "a control character inside a string"),
         .BadEscape -> JsonError.BadEscape(r.at),
         .LeadingZero -> JsonError.LeadingZero(r.at),
-        .Overflow -> JsonError.Overflow(r.at),
         .PastFloat -> JsonError.PastFloat(r.at),
         .TooDeep -> JsonError.TooDeep(r.at),
         .BadCharacter -> JsonError.Unexpected(r.at, quoted(character_at(b, r.at))),

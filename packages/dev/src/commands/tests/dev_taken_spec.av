@@ -1,13 +1,12 @@
 //! `avra dev`'s server and its port: what stands where the port is another's as one server follows another, and what is told of
 //! a server that ends by itself. The compiler is runs.av's.
 use @std.http.body.{Body}
-use @std.http.fetch.{Payload, fetch, get, options}
+use @std.http.fetch.{get}
 use @std.http.frame.{framed, limits}
 use @std.http.http.{Request, Unrouted}
-use @std.http_message.message.{Method}
 use @std.io.{exists}
 use @std.net.{Listener, listen}
-use @std.process.{Child, cmd, tool}
+use @std.process.{cmd, tool}
 use @std.test.{awaited, case_dir, must, same, write_file}
 use @std.time.{Clock, ms, sleep}
 use commands.dev_backend.{Backend, backend_of}
@@ -25,7 +24,7 @@ fn serving(words: string) -> Backend {
     )
     write_file(
         "${root}/server/src/main.av",
-        "use @std.http.route.{get, post}\nuse @std.process.{Exit, exit}\nuse @std.http.server.{server}\n\nserver api {\n    get \"/hello\" { _req -> \"${words}\" }\n    get \"/end\" { _req -> {\n        exit(Exit.Code(3))\n        \"\"\n    } }\n    post \"/end\" { _req -> {\n        exit(Exit.Code(3))\n        \"\"\n    } }\n}\nlet ran = api.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n",
+        "use @std.http.route.{get}\nuse @std.process.{Exit, exit}\nuse @std.http.server.{server}\n\nserver api {\n    get \"/hello\" { _req -> \"${words}\" }\n    get \"/end\" { _req -> {\n        exit(Exit.Code(3))\n        \"\"\n    } }\n}\nlet ran = api.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n",
     )
     let b = must(backend_of(root, compiler()))!
     let _ = b.turn()
@@ -93,26 +92,19 @@ fn lingered() -> string {
     let b = serving("one")
     let good = b.binary.get()
     let left = "${b.root}/left"
-    write_file(left, "#!/bin/sh\n(trap '' TERM; exec ${good}) &\nwait\n")
+    write_file(
+        left,
+        // LICENSED waits_law: how long the old processes outlive their first is what is tested, so the time itself is meant
+        "#!/bin/sh\n(trap '' TERM; exec ${good}) &\nserver=\$!\n(trap '' TERM; while kill -0 \$\$ 2>/dev/null; do sleep 0.02; done; sleep 0.3; kill -9 \$server) &\nwait\n",
+    )
     let _ = must(cmd(must(tool("chmod")), ["+x", left]).run())
     let was = b.port.get()
     b.restarted(left)
     let before = hello(b)
-    let ends = spawn ended_later("http://127.0.0.1:${was}/end", b.child)
     b.restarted(good)
-    let _ = ends.await
     let after = hello(b)
     b.stopped()
     "${before}; ${after}; ${if b.port.get() == was { "the same port" } else { "another" }}"
-}
-
-/// The server at `url` asked to end 300 ms after dev let go of it.
-fn ended_later(url: string, child: Cell<Child?>) -> bool {
-    let _ = awaited(() -> child.get() == null)
-    // LICENSED waits_law: how long the old processes outlive their first is what is tested, so the time itself is meant
-    sleep(ms(300), clock: Clock.Host)
-    // it ends as it is asked, so it may answer nothing; a POST is sent once, and never reaches the one that follows
-    fetch(Method.Post, url, Payload.Empty, options()) is .Ok(_)
 }
 
 /// What the server answers whose port another process took while it started: that one answers for it until the server has ended.

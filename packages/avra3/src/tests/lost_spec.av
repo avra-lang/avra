@@ -8,8 +8,8 @@ use work.{placed}
 use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.hash.{EngineHash}
 use @std.engine.marks.{definitions}
-use @std.engine.store.{EngineMemoryStore, memory_store}
-use @std.io.{removed_tree}
+use @std.engine.store.{EngineMemoryStore, EnginePath, disk_store, memory_store}
+use @std.io.{exists, remove, removed_tree}
 use @std.avra.package.{AvraPackage}
 use @std.link.{LinkAsk, LinkKind}
 use @std.process.{cmd, tool_at}
@@ -72,6 +72,43 @@ spec "avra3 — a store that lost some of what a program links" {
             "42 42 true",
         )
     }
+}
+
+/// How many fns each of two files has, so the part each is of its program is a file of its own in the store.
+const LONG: int = 1600
+
+/// What a program of two such files prints, linked where the files of both parts went once its link was told of them; and
+/// how many went.
+fn linked_without_parts() -> string {
+    let long = (name: string) -> "${["fn f${i}(n: int) -> int { if n > ${i} { f${i}(n - 1) } else { n } }\n" for i in 0..LONG].join("")}export fn ${name}(n: int) -> int { n + ${["f${i}(0)" for i in 0..LONG].join(" + ")} }\n"
+    let root = case_files(
+        {
+            "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+            "src/lib.av": long("one"),
+            "src/more.av": long("two"),
+            "src/main.av": "use lib.{one}\nuse more.{two}\n\nprintln(\"\${one(40) + two(2)}\")\n",
+        },
+    )
+    let dir = EnginePath("${root}/store")
+    let store = disk_store(dir)
+    ctx engine = Engine.opened(store, definitions())
+    let e = in_force()
+    e.resumed("p")
+    let _ = placed(root, standing().std) catch why -> { return "not placed: ${why}" }
+    let ask = image_ask("p", "src/main.av", LinkKind.Development) catch why -> { return why.told() }
+    let files = ask.parts.map((h) -> "${dir.of}/blobs/${h.spelled()}").filter((f) -> exists(f))
+    for f in files { must(remove(f)) }
+    let at = image("p", "src/main.av", LinkKind.Development) catch why -> { return why.told() }
+    let said = match cmd(tool_at("p", e.on_disk(at) ?? ""), []).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> "did not run",
+    }
+    store.closed()
+    "${said} ${files.length}"
+}
+
+spec "avra3 — a store whose files went while a program was built over it" {
+    then "two files' parts gone as it links are made again" { same(linked_without_parts(), "42 2") }
 }
 
 /// The blobs that tell the units of the file `home` of that program, or of its own where none is named.

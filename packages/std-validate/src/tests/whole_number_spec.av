@@ -1,0 +1,100 @@
+// A whole number fills a float, whoever read it: JSON straight from its text and through a tree, TOML, and the text of a
+// query, a form or a variable. No float fills an int.
+use @std.meta.{derive}
+use @std.validate.{Coercion, Decode, Issues, Keyed, Value, from_json, from_keyed, from_toml}
+use @std.test.{same}
+
+@derive(Decode)
+type Entry = { amount: float }
+
+@derive(Decode)
+type Counted = { amount: int }
+
+/// `amount` written `n`, read as a float by each reader.
+fn floats(n: string) -> List<string> {
+    [
+        float_said(Entry.from_json("{\"amount\":${n}}", Coercion.Strict)),
+        float_said(Entry.from_json("{\"amount\":${n}}", Coercion.Lax)),
+        float_said(Entry.decode(json(n), Coercion.Strict)),
+        float_said(Entry.decode(toml(n), Coercion.Strict)),
+        float_said(Entry.decode(sent(n), Coercion.Lax)),
+    ]
+}
+
+/// `amount` written `n`, read as an int by each reader.
+fn ints(n: string) -> List<string> {
+    [
+        int_said(Counted.from_json("{\"amount\":${n}}", Coercion.Strict)),
+        int_said(Counted.from_json("{\"amount\":${n}}", Coercion.Lax)),
+        int_said(Counted.decode(json(n), Coercion.Strict)),
+        int_said(Counted.decode(toml(n), Coercion.Strict)),
+        int_said(Counted.decode(sent(n), Coercion.Lax)),
+    ]
+}
+
+fn json(n: string) -> Value { from_json("{\"amount\":${n}}") catch Value.Null }
+
+fn toml(n: string) -> Value { from_toml("amount = ${n}\n") catch Value.Null }
+
+fn sent(n: string) -> Value { from_keyed([Keyed { key: "amount", text: n }]) }
+
+fn float_said(r: Result<Entry, Issues>) -> string {
+    match r { .Ok(e) -> "${e.amount}", .Err(e) -> refused(e) }
+}
+
+fn int_said(r: Result<Counted, Issues>) -> string {
+    match r { .Ok(c) -> "${c.amount}", .Err(e) -> refused(e) }
+}
+
+fn refused(e: Issues) -> string { [i.path.text() + " " + i.rule for i in e.all].join(", ") }
+
+/// What every reader answered where they agree, else each one's.
+fn agreed(said: List<string>) -> string {
+    if said.all(it == said[0]) { said[0] } else { said.join(" | ") }
+}
+
+spec "std/validate — a whole number where a float is wanted" {
+    then "it is that float, by every reader" {
+        same(
+            [agreed(floats(n)) for n in ["210", "0", "-3", "2.5", "1e3"]].join(", "),
+            "210.0, 0.0, -3.0, 2.5, 1000.0",
+        )
+    }
+
+    then "one a float cannot hold exactly is the float nearest it" {
+        same(
+            [agreed(floats(n)) for n in ["9007199254740992", "9007199254740993", "-9007199254740993"]]
+                .join(", "),
+            "9007199254740992.0, 9007199254740992.0, -9007199254740992.0",
+        )
+    }
+
+    then "one no int holds is the float nearest it, from JSON and from text; TOML's integers end at 64 bits" {
+        same(
+            float_said(Entry.from_json("{\"amount\":99999999999999999999}", Coercion.Strict)) +
+                " " +
+                float_said(Entry.decode(json("99999999999999999999"), Coercion.Strict)) +
+                " " +
+                float_said(Entry.decode(sent("99999999999999999999"), Coercion.Lax)),
+            "100000000000000000000.0 100000000000000000000.0 100000000000000000000.0",
+        )
+    }
+
+    then "and it is no int" {
+        same(
+            int_said(Counted.from_json("{\"amount\":99999999999999999999}", Coercion.Strict)) +
+                ", " +
+                int_said(Counted.decode(json("99999999999999999999"), Coercion.Strict)),
+            "amount type, amount type",
+        )
+    }
+
+    then "a float where an int is wanted is refused, a whole one too" {
+        same(
+            [agreed(ints(n)) for n in ["2.0", "2.5", "1e3"]].join(", "),
+            "amount type, amount type, amount type",
+        )
+    }
+
+    then "an int is an int" { same(agreed(ints("210")), "210") }
+}
