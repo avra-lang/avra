@@ -1,10 +1,10 @@
-//! A RECORD'S BOX, AS THE MACHINE HOLDS IT (runtime/avra_box.h's `KIND_CELLS`): its cells at once after the header, then a
-//! mark each. It is made at its count and never grows, so each cell stands at a place known here, and every row that reads
+//! A BOX OF CELLS, AS THE MACHINE HOLDS IT (runtime/avra_box.h's `KIND_CELLS`), a record's or an enum's payload: its cells
+//! at once after the header, then a mark each. It is made at its count and never grows, so each cell stands at a place known here, and every row that reads
 //! or writes one is laid where it is called, as filled_emit.av lays those that fill it: the runtime's own fns walk a list.
 //!
 //! A cell that holds a box is marked as owning it from the moment it is filled, so what a write of a box lets go is what
 //! stood there; one that holds a word is never marked. A nullable's cell and a value enum's word say which by their mark.
-use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.ir.{Ins, Layout, Reg, cells_box}
 
 /// A box of cells' kind, and what its header's length holds a cell: a word and its mark. A frame's own box holds two more.
 const KIND_CELLS: int = 6
@@ -26,33 +26,30 @@ const MARK_WORD: int = 0
 const KIND_FLAGS: int = 65280
 const HEADER_LENGTH: int = 3
 
-/// Whether `l` is a record's box.
-fn record_box(l: Layout) -> bool { l == Layout.Boxed(BoxKind.Record) }
-
 /// The storage a framed box of layout `l` and `room` cells takes, in cells past the list's struct.
 fn framed_cells(l: Layout, room: int) -> int {
-    if !record_box(l) { return room }
+    if !cells_box(l) { return room }
     if room > STRUCT_CELLS { room - STRUCT_CELLS } else { 0 }
 }
 
 impl Emit {
-    /// Whether the row `callee` was laid here by what it is handed: an opened list, a map, a record.
+    /// Whether the row `callee` was laid here by what it is handed: an opened list, a map, a box of cells.
     mut fn apart(dst: Reg?, callee: string, args: List<Reg>) -> bool {
         dst == null && self.filled_row(callee, args) ||
             self.opened_row(dst, callee, args) ||
             self.mapped_row(dst, callee, args) ||
-            self.record_row(dst, callee, args)
+            self.cells_row(dst, callee, args)
     }
 
-    /// The row `callee` laid here, where it makes, reads or writes a record; whether it was. A push whose cell filled.av does not
-    /// know is refused.
-    mut fn record_row(dst: Reg?, callee: string, args: List<Reg>) -> bool {
-        if callee == "avra_array_sized" && dst != null && record_box(self.layouts[dst!.index]) {
+    /// The row `callee` laid here, where it makes, reads or writes a box of cells; whether it was. A push whose cell filled.av
+    /// does not know is refused.
+    mut fn cells_row(dst: Reg?, callee: string, args: List<Reg>) -> bool {
+        if callee == "avra_array_sized" && dst != null && cells_box(self.layouts[dst!.index]) {
             self.define(self.call("avra_cells_made", [self.vals[args[0].index]]))
             return true
         }
         let record? = args.first() else { return false }
-        if !record_box(self.layouts[record.index]) || !cell_row(callee) { return false }
+        if !cells_box(self.layouts[record.index]) || !cell_row(callee) { return false }
         let box = self.vals[record.index]
         let seats = self.rt_args(callee, args)
         when {
@@ -103,7 +100,7 @@ impl Emit {
             callee == "avra_array_opened_reusing" -> self.define(self.box_opened(box)),
             _ -> {
                 let _ = self.wrecked(
-                    "`${callee}` is handed a record, whose cells it does not know",
+                    "`${callee}` is handed a box of cells, whose cells it does not know",
                     box,
                 )
             },
@@ -111,10 +108,10 @@ impl Emit {
         true
     }
 
-    /// The frame's own box of `room` cells laid in `mem`, counted once: a record's, or any other a list's.
+    /// The frame's own box of `room` cells laid in `mem`, counted once: a box of cells, or a list's.
     mut fn framed_box(dst: Reg, mem: ptr, room: int) {
         avra_llvm_build_frame_left(self.b, self.m, mem)
-        if !record_box(self.layouts[dst.index]) {
+        if !cells_box(self.layouts[dst.index]) {
             self.define(self.list_framed(mem, room))
             return
         }
@@ -174,7 +171,7 @@ impl Emit {
         held
     }
 
-    /// The record `box` opened, one count of it taken: itself where that was the only one, else a copy.
+    /// The box of cells `box` opened, one count of it taken: itself where that was the only one, else a copy.
     mut fn box_opened(box: ptr) -> ptr {
         let _ = avra_llvm_build_store(self.b, box, self.opening!)
         self.call("avra_cell_unique", [self.opening!])
@@ -252,10 +249,10 @@ impl Emit {
     fn held_word(present: ptr, v: ptr) -> ptr { self.kept_if(self.widened(self.compared(INT_NE, present, self.word(0))), v) }
 }
 
-/// Whether `i` opens a record.
-fn opens_record(i: Ins, layouts: List<Layout>) -> bool {
+/// Whether `i` opens a box of cells.
+fn opens_cells(i: Ins, layouts: List<Layout>) -> bool {
     match i {
-        .CallRt(dst, callee, _) -> callee.starts_with("avra_array_opened") && record_box(layouts[dst.index]),
+        .CallRt(dst, callee, _) -> callee.starts_with("avra_array_opened") && cells_box(layouts[dst.index]),
         rest -> false,
     }
 }
