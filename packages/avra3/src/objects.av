@@ -22,6 +22,7 @@ use @std.avra.reached.{
     AvraUnitSpot,
     UNIT_RUN,
 }
+use @std.avra.unit_sets.{AvraUnitSet, said_of_all}
 use @std.avra.walks.{walked}
 use @std.c.{BuildTarget}
 use @std.engine.encoding.{Encoded}
@@ -399,56 +400,85 @@ export fn home_linked(package: string, entry: string, home: AvraPackageFile, kin
     )
 }
 
-/// The units of the file `home` that program links as one part of it (std-link's `LinkedProgram`), which this holds.
-@question
-fn home_part(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
-    EngineHash,
-    string,
-> {
-    let units = [u.linked() for u in home_linked(package, entry, home, kind)?]
-    .Ok(in_force().kept(LinkedUnits { units: units }.saved()))
+/// What a link reads of the units of a file: the blob of the part they are of it (std-link's `LinkedProgram`), their names, a line
+/// each, and the fns whose second entry they give a value to.
+@Encoded
+export type HomeTold = { part: EngineHash, listed: string, gives: List<GivenFn> = [] }
+
+/// What a link reads of `units`, the question asking keeping the part they are.
+fn home_read(units: List<UnitMade>) -> HomeTold {
+    HomeTold {
+        part: in_force().kept(LinkedUnits { units: units.map(it.linked()) }.saved()),
+        listed: units.map(it.name + "\n").join(""),
+        gives: units.flat_map(it.gives),
+    }
 }
 
-/// The part each of the files `homes` is of that program, in order.
+/// Each of the units `s` made for an image of `kind`; none where one hears more than a set says.
+export fn set_made(s: AvraUnitSet, kind: ObjectKind) -> Result<List<UnitMade>?, string> {
+    let h? = s.runs(run_most(kind)) else { return .Ok(null) }
+    .Ok(said_of_all(h.told((o) -> home_made(o, kind))?))
+}
+
+/// What a link reads of the units `s` made for an image of `kind`; none where one hears more than a set says.
 @question
-export fn homes_parts(
-    package: string,
-    entry: string,
-    homes: List<AvraPackageFile>,
-    kind: ObjectKind,
-) -> Result<List<EngineHash>, string> {
+export fn set_told(s: AvraUnitSet, kind: ObjectKind) -> Result<HomeTold?, string> {
+    let units? = set_made(s, kind)? else { return .Ok(null) }
+    .Ok(home_read(units))
+}
+
+/// What the link of that program reads of the units of the file `home`.
+@question
+fn home_told(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
+    HomeTold,
+    string,
+> { .Ok(home_read(home_linked(package, entry, home, kind)?)) }
+
+/// What the link of that program reads of the units `s` it reaches: told of the set, and by the program where one hears more.
+export fn reached_told(package: string, entry: string, s: AvraUnitSet, kind: ObjectKind) -> Result<
+    HomeTold,
+    string,
+> {
+    let shared = set_told(s, kind)?
+    if shared != null { .Ok(shared!) } else { home_told(package, entry, s.home, kind) }
+}
+
+/// Whether what `reached_told` reads of `s` was looked at from here and stands.
+fn told_held(package: string, entry: string, s: AvraUnitSet, kind: ObjectKind) -> bool {
+    if !in_force().held_here(set_told_question(s, kind)) { return false }
+    let shared = set_told(s, kind) catch { return false }
+    shared != null || in_force().held_here(home_told_question(package, entry, s.home, kind))
+}
+
+/// The part each file of `sets` is of that program, in order.
+@question
+export fn homes_parts(package: string, entry: string, sets: List<AvraUnitSet>, kind: ObjectKind) -> Result<
+    List<EngineHash>,
+    string,
+> {
     summed(
-        homes,
-        (h) -> h.shown(),
-        (h) -> .Ok([home_part(package, entry, h, kind)?]),
+        sets,
+        (s) -> s.home.shown(),
+        (s) -> .Ok([(reached_told(package, entry, s, kind)?).part]),
         (run) -> homes_parts(package, entry, run, kind),
         (parts) -> .Ok([p for held in parts for p in held?]),
     )
 }
 
-/// The names of the units the files `homes` of that program link, a line each, in order.
+/// The names of the units of `sets` that program links, a line each, in order.
 @question
-export fn homes_listed(
-    package: string,
-    entry: string,
-    homes: List<AvraPackageFile>,
-    kind: ObjectKind,
-) -> Result<string, string> {
+export fn homes_listed(package: string, entry: string, sets: List<AvraUnitSet>, kind: ObjectKind) -> Result<
+    string,
+    string,
+> {
     summed(
-        homes,
-        (h) -> h.shown(),
-        (h) -> home_listed(package, entry, h, kind),
+        sets,
+        (s) -> s.home.shown(),
+        (s) -> .Ok((reached_told(package, entry, s, kind)?).listed),
         (run) -> homes_listed(package, entry, run, kind),
         (texts) -> .Ok([t? for t in texts].join("")),
     )
 }
-
-/// Those of the file `home` alone.
-@question
-fn home_listed(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
-    string,
-    string,
-> { .Ok((home_linked(package, entry, home, kind)?).map(it.name + "\n").join("")) }
 
 /// The row of the table of units of each unit of the file `home` that program links.
 export fn rows_linked(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
@@ -465,7 +495,17 @@ export fn rows_of(units: List<UnitMade>, home: string, package: string, entry: s
     UnitRow,
 > {
     let me = AvraPackage { name: package }
-    let hosts = if units.all(it.calls.is_empty()) { {} } else { me.host_fns(me.parts_at(entry)) }
+    rows_beside(
+        units,
+        home,
+        if units.all(it.calls.is_empty()) { {} } else { me.host_fns(me.parts_at(entry)) },
+    )
+}
+
+/// The rows of `units`, of the package `home`, `hosts` the packages that answer the C they call.
+export fn rows_beside(units: List<UnitMade>, home: string, hosts: Map<string, List<string>>) -> List<
+    UnitRow,
+> {
     units.flat_map(
         (u) -> {
             let beneath = c_beneath(home, u.calls, hosts).concat(
@@ -488,33 +528,29 @@ fn table_rows(u: UnitMade, home: string) -> List<UnitRow> {
         .map((r) -> UnitRow { key: row_unit(laid.spelled(), r.key), print: r.print })
 }
 
-/// The objects of the files `homes` of that program worked out at once: at each spot its units are asked at in turn, of a
+/// The objects of the units `sets` of that program worked out at once: at each spot its units are asked at in turn, of a
 /// file an edit moved, each that does not stand, the largest module first; then its entry's. A file held from before is
 /// asked whether it stands, and no more is looked at of one that does; one not held is not asked, which would make its
 /// objects here, one after another. Answers what it looked at.
-export fn objects_ahead(
-    package: string,
-    entry: string,
-    homes: List<AvraPackageFile>,
-    kind: ObjectKind,
-) -> List<AvraHomeRuns> {
+export fn objects_ahead(package: string, entry: string, sets: List<AvraUnitSet>, kind: ObjectKind) -> List<
+    AvraUnitSet,
+> {
     let cores = cores_at_once()
     if cores < 2 { return [] }
     let me = AvraPackage { name: package }
-    let units = homes
-        .filter((home) -> !in_force().held_here(home_linked_question(package, entry, home, kind)))
-        .map((home) -> me.home_units(entry, home, kind.on(), run_most(kind)))
+    let owed = sets.filter((s) -> !told_held(package, entry, s, kind))
+    let units = owed.map((s) -> me.home_units(entry, s.home, kind.on(), run_most(kind)))
     mut open = units
     for spot in me.unit_spot(entry, kind.on()).turns() {
         let asked = open
             .flat_map((h) -> h.asked_at(spot))
             .filter((h) -> !in_force().held_here(home_made_question(h, kind)))
         owed_across(asked.flat_map((h) -> modules_of(h, kind)), kind, cores)
-        open = [h.without(h.told_at(spot, (o) -> home_made(o, kind)) catch { return units }) for h in open]
+        open = [h.without(h.told_at(spot, (o) -> home_made(o, kind)) catch { return owed }) for h in open]
     }
     let own = [[unit_at(package, entry, at, kind.on())] for h in units for at in h.units if at.asked.head == null]
     owed_across(own.concat([[entry_program(package, entry, kind.on())]]), kind, cores)
-    units
+    owed
 }
 
 /// The objects of `modules`, each its units, that may not stand worked out by up to `cores` processes, the largest first, by their
