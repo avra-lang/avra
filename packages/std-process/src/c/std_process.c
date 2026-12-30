@@ -183,6 +183,7 @@ void avra_clock_hold(int64_t by);
 pid_t avra_reaped(pid_t pid, int* status, int options);
 int64_t avra_instructions_run(void);
 void avra_mem_settle(void);
+void avra_mem_let_go(void);
 // A descriptor about to close: whoever the scheduler has parked on it
 // is woken, and its watch is forgotten before the number is reused.
 void avra_fiber_fd_closing(int64_t fd);

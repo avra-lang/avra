@@ -20,8 +20,7 @@ unsigned long long avra_number(const char* s, unsigned base);
 void avra_rc_retain(void* p);
 void avra_rc_release(void* p);
 void* avra_array_sized(int64_t n);
-// A sized box laid in storage its maker's frame holds; the frame's end, for each it holds.
-void* avra_array_framed(void* mem, int64_t n);
+// A frame's end, for each box laid in it.
 void avra_frame_left(void* mem);
 void* avra_array_reserved(int64_t n);
 void* avra_array_reserved_words(int64_t n);

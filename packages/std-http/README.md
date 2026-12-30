@@ -12,7 +12,7 @@ export server app {
     get "/ideas/{id}" { req -> "idea " + req.params.id }
 }
 
-let _ = app.run()
+println(match app.run() { .Ok(n) -> "served ${n}", .Err(e) -> e.describe().message })
 ```
 
 ## Modules

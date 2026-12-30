@@ -1,0 +1,53 @@
+// Where a program's forced reads are written is asked a definition at a time, once for every program that reads it.
+use objects.{ObjectKind}
+use places.{places_object}
+use tested.{standing}
+use work.{placed}
+use @std.avra.package.{AvraPackage}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{case_dir, must, same, write_file}
+
+let _ = standing()
+
+const LIB: string = "export fn first(x: int?) -> int { x! }\nexport fn second(x: int?) -> int { x! + 1 }\nexport fn third(x: int?) -> int { x! + 2 }\nexport fn plain(x: int) -> int { x * 2 }\n"
+
+/// How many definitions the table of places of the program at `entry` works out the forced reads of, over `store`.
+fn worked_out(root: string, entry: string, store: EngineMemoryStore) -> int {
+    ctx engine = Engine.opened(store, definitions())
+    must(placed(root, standing().std, (me) -> me.parts_at(entry)))
+    let homes = AvraPackage { name: "p" }.reached(entry, null).homes.map(it.home)
+    must(places_object("p", entry, homes, ObjectKind.developed()))
+    ctx.engine.worked().filter(it.ends_with("forced_in")).length
+}
+
+/// Two programs of one package, built over one store, the first again with a fn written above what it reads, and with the
+/// body of a fn that forces no read edited: what each works out.
+fn told_by_turns() -> string {
+    let root = case_dir()
+    let store = memory_store()
+    let lib = (text: string) -> write_file("${root}/src/lib.av", text)
+    write_file("${root}/avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
+    write_file(
+        "${root}/src/main.av",
+        "use lib.{first, plain, second}\nlet _a = first(1) + second(2) + plain(3)\n",
+    )
+    write_file(
+        "${root}/src/other.av",
+        "use lib.{plain, second, third}\nlet _a = second(1) + third(2) + plain(3)\n",
+    )
+    lib(LIB)
+    let one = worked_out(root, "src/main.av", store)
+    let other = worked_out(root, "src/other.av", store)
+    lib("export fn above() -> int { 4 }\n${LIB}")
+    let lower = worked_out(root, "src/main.av", store)
+    lib(LIB.replace("x * 2", "x * 3"))
+    "${one} ${other} ${lower} ${worked_out(root, "src/main.av", store)}"
+}
+
+spec "places — what a program works out of where its forced reads are written" {
+    then "is each definition that forces one and no program asked before, whatever fn is written above it" {
+        same(told_by_turns(), "2 1 0 0")
+    }
+}

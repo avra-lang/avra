@@ -67,9 +67,9 @@ use lowers.{
     no_frame_reads,
 }
 use code_hash.{code_hashes_answered}
-use gate.{folded, gate_refused, unread_in, unread_of}
+use gate.{folded, gate_refused, unread_of}
 use calls.{AvraCallSite, AvraCallee, AvraResolution, Calls, Reads}
-use cuts.{method_definitions, methods_cut, methods_in_order, names_in_order}
+use cuts.{item_alone, method_definitions, methods_cut, methods_in_order, names_in_order}
 use features.ctxs.package.{AvraPackage as CtxsPackage}
 use features.asset.embed.{embed_read, embed_spot}
 use features.asset.voices.{EMBED_UNDECLARED}
@@ -206,6 +206,7 @@ use seats_kept.{AvraPackage as SeatsPackage}
 use unwinds.{AvraPackage as UnwindsPackage, AvraRunning}
 use instance_homes.{AvraPackage as HomesPackage, home_directory, home_layer}
 use aliases.{unaliased}
+use narrowed.{narrowed}
 use types.{
     directory_of,
     surface_contracted,
@@ -218,7 +219,6 @@ use types.{
     typed_read,
     AvraReading,
     typed_under,
-    narrowed,
     module_dir,
     module_in,
     module_of,
@@ -1289,7 +1289,7 @@ impl AvraPackage {
     }
 
     /// What is declared of `h` at `at`, and of what types it there.
-    fn declared_there(at: AvraTypesAt, h: SyntaxHead) -> AvraDeclaredTypes {
+    fn declared_whole(at: AvraTypesAt, h: SyntaxHead) -> AvraDeclaredTypes {
         match at {
             .Layer(key) -> self.layer_for(key, h),
             .Places(places, parts) -> self.placed_types(places, h, parts),
@@ -1308,7 +1308,7 @@ impl AvraPackage {
 
     fn named_in(key: AvraLayerKey, h: SyntaxHead, n: string) -> List<AvraTypeMember> {
         let at? = self.standing(key, h) else { return [] }
-        self.layer_named(at, h, n)
+        self.layer_named(at, h, n, self.layer_entry(at, h).scattered)
     }
 
     fn membership_in(key: AvraLayerKey, h: SyntaxHead) -> Map<string, List<AvraTypeMember>> {
@@ -1333,17 +1333,13 @@ impl AvraPackage {
 
     /// What is declared of the head `h` at `at`: one question for each head a definition reads.
     @question
-    fn layer_entry(at: AvraTypesAt, h: SyntaxHead) -> AvraTypeEntry { self.declared_there(at, h).entry(h) }
-
-    /// The members the declarations at `at` give the head `h` by the name `n`, none as much as some: a member come, gone or
-    /// moved moves what asks that name of that type alone.
-    fn layer_named(at: AvraTypesAt, h: SyntaxHead, n: string) -> List<AvraTypeMember> { self.layer_membership_at(at, h, n) ?? [] }
+    fn layer_entry(at: AvraTypesAt, h: SyntaxHead) -> AvraTypeEntry { self.declared_there(at, h).entry(h) with { scattered: self.scattered(at, h) } }
 
     /// Every member the declarations at `at` give the head `h`, by name.
     @question
     @by_key
     @whole("a dispatch and a `dyn`'s table are what a type's members are together")
-    fn layer_membership(at: AvraTypesAt, h: SyntaxHead) -> Map<string, List<AvraTypeMember>> { self.declared_there(at, h).membership(h) }
+    fn layer_membership(at: AvraTypesAt, h: SyntaxHead) -> Map<string, List<AvraTypeMember>> { self.declared_whole(at, h).membership(h) }
 
     /// The head of each impl of the trait `of` for the head `h` standing at `at`: one answer a trait, so an impl come or gone moves
     /// what asks for that trait alone.
@@ -1548,11 +1544,11 @@ impl AvraPackage {
     /// Each definition of the file `file`: each item that stands alone, an impl's each method one, then its statements
     /// together, then each impl its methods leave something of unread, whole.
     fn definitions(file: AvraSourceFile) -> List<AvraDefinition> {
-        let top = self.top_level(file)
+        let top = self.statements(file)
         let text = self.text(file)
-        [d for i, d in self.item_definitions(file) if stands_alone(i.declared.kind)]
+        [d for i, d in self.item_definitions_whole(file) if stands_alone(i.declared.kind)]
             .concat(if top.texts.is_empty() { [] } else { [top] })
-            .concat([definition_of(text, [p]) for p in self.pieces(file) if cut_short(p)])
+            .concat(self.left_unread(file).short.map((c) -> item_alone(text, c)))
     }
 
     /// The file `file` cut into its items, each read by its own text.
@@ -1568,13 +1564,7 @@ impl AvraPackage {
 
     /// What the file `file` does not read: its items' failures, where each stands in the file, one diagnostic for each
     /// mistake — an item no call reaches among them — or why it gives no text at all.
-    @question
-    fn unread(file: AvraSourceFile) -> List<AvraSaid> {
-        let text? = self.text_of(file) else { return self.textless(file) }
-        folded(
-            [u with { said: moved_said(u.said, definition_of(text, [p])) } for p in self.pieces(file) for u in unread_in(p.tree)],
-        )
-    }
+    fn unread(file: AvraSourceFile) -> List<AvraSaid> { folded(self.left_unread(file).failed) }
 
     /// What each item of the file `file` offers, item by item.
     fn item_faces(file: AvraSourceFile) -> List<List<AvraFace>> { self.offered(file).by_item() }
@@ -1707,7 +1697,7 @@ impl AvraPackage {
     /// The call sites of every definition of the file `file` standing alone, filed as rows of `Calls`: how many.
     @question
     fn calls_filed_in(file: AvraSourceFile) -> int {
-        [self.sites_filed(file, d.texts, null) for i, d in self.item_definitions(file) if stands_alone(i.declared.kind)]
+        [self.sites_filed(file, d.texts, null) for i, d in self.item_definitions_whole(file) if stands_alone(i.declared.kind)]
             .sum()
     }
 
@@ -2019,7 +2009,7 @@ impl AvraPackage {
     }
 
     /// The definition `d` names, read from its file as it stands now.
-    fn definition(d: AvraDefiner) -> AvraDefinition { self.item_definitions(d.file).get(d.item)! }
+    fn definition(d: AvraDefiner) -> AvraDefinition { self.item_definitions_at(d.file, d.item)! }
 
     /// The text of each item of the file `file`, an impl whole, read by one item: an edit in an item moves no other's.
     @question
@@ -2039,13 +2029,13 @@ impl AvraPackage {
         [AvraFacedItem { item: names[at], face: f, methods: methods[at] } for at, faces in items for f in faces]
     }
 
-    /// Where the item `item` of the file `file` stands among its items, a method where its impl does: the first where none is
-    /// known so.
+    /// Where the item `item` of the file `file` stands among its items, a method where its impl does, else first.
     fn item_place(file: AvraSourceFile, item: AvraItemName) -> int { self.faced_items(file).find_index((i) -> i.item == item || i.methods.contains(item)) ?? 0 }
 
-    /// Each item of the file `file` as a definition of its own, an impl's each method one: the file cut once for every
-    /// definition it holds.
+    /// Each item of the file `file` as a definition of its own, an impl's each method one, asked of an item at a time.
     @question
+    @by_key
+    @whole("a file's items are typed, told and laid side by side")
     @says_places("each definition is told with where its texts begin")
     fn item_definitions(file: AvraSourceFile) -> Map<AvraItemName, AvraDefinition> {
         let names = self.item_names(file)
@@ -2067,7 +2057,7 @@ impl AvraPackage {
     /// Each definition of the file `file` the place `s` of it stands in: each method of an impl where it is the impl's head.
     fn definers_holding(file: AvraSourceFile, s: AvraSpan) -> List<AvraDefiner> {
         let lazy = self.owner(file) != null
-        [AvraDefiner { package: self.name, file: file, item: item, lazy: lazy } for item, d in self.item_definitions(file) if d.holds(s)]
+        [AvraDefiner { package: self.name, file: file, item: item, lazy: lazy } for item, d in self.item_definitions_whole(file) if d.holds(s)]
     }
 
     /// What each item of the file `file` is known by there, in order.
@@ -2253,18 +2243,9 @@ export fn laid_end_to_end(texts: List<string>, froms: List<int>) -> AvraDefiniti
     AvraDefinition { texts: texts, segments: segments }
 }
 
-/// Whether the methods of the impl the piece `p` holds leave something of it unread: a member that is no method, or two
-/// methods of one name.
-fn cut_short(p: SyntaxPiece) -> bool {
-    let cut? = methods_cut(p.tree) else { return false }
-    let members = statements(p.tree)[0].decl()?.impl_()?.block()?.stmt() ?? []
-    members.length > cut.methods.length ||
-        cut.methods.map(it.name).distinct().length < cut.methods.length
-}
-
 /// A file's pieces gathered into the definitions typed apart, by index: each piece that declares alone, then every
 /// statement together as the program's one body.
-fn definitions_of(pieces: List<SyntaxPiece>) -> List<List<int>> {
+export fn definitions_of(pieces: List<SyntaxPiece>) -> List<List<int>> {
     let alone = [k for k, p in pieces if stands_alone_piece(p)]
     let program = [k for k in 0..pieces.length if !alone.contains(k)]
     alone.map([it]).concat(if program.is_empty() { [] } else { [program] })

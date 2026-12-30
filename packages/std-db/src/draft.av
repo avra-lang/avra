@@ -1,0 +1,119 @@
+//! THE DRAFT: what a create is handed — a model's row before the store has set its key and its times, each link in it
+//! carried as the parent's key.
+use @std.meta.{
+    Type,
+    Field,
+    Kind,
+    Directive,
+    Code,
+    Decls,
+    name,
+    literal,
+    type_exported,
+    flat_made,
+    declares,
+}
+use @std.sqlite.{Db}
+use @std.validate.{decoder}
+use db.{column_of, is_mark, link_target, linking, nullable, shape_ok, written_fields}
+use error.{ModelError, linked}
+use scope.{Where}
+
+/// The record a create takes: `Todo`'s is `TodoDraft`, exported exactly when its model is.
+export fn draft_name(t: Type) -> string { "${t.name}Draft" }
+
+/// The fields a create is handed: every column but the key and the ones the store sets.
+fn drafted_fields(t: Type) -> List<Field> { [f for f in written_fields(t) if !is_mark(f, "soft_delete")] }
+
+/// The draft as the validate derive reads it: the drafted fields, each with its own rules. The
+/// model's own rules judge the whole row, so they run where the draft becomes one, at its insert.
+fn draft_of(read: Type) -> Type {
+    read with { name: draft_name(read), fields: [carried(f) for f in drafted_fields(read)], annotations: [] }
+}
+
+/// A field as a body carries it: a link by its parent's key, under the column that holds it.
+fn carried(f: Field) -> Field {
+    if link_target(f) == null { return f }
+    let optional = nullable(f.kind)
+    f with { name: column_of(f), ty: if optional { "int?" } else { "int" }, kind: if optional { Kind.Opt(Kind.Int) } else { Kind.Int }, marks: [], annotations: [] }
+}
+
+/// The model's draft, declared beside it: none for a shape the derive refuses.
+export fn drafts(t: Type, read: Type) -> List<Directive> {
+    if !shape_ok(t) { return [] }
+    [declares(draft_name(t), t.at, drafted(t, read))]
+}
+
+/// The draft declared, read by the model's field rules, and stored as a row of the model.
+fn drafted(t: Type, read: Type) -> Decls {
+    let d = draft_of(read)
+    quote {
+        ${draft_type(d, type_exported(t.module, t.name) != null)}
+        ${decoder(d)}
+        impl ${draft_name(t)} {
+            /// The draft stored as a new row within `scope` (none: unheld), by the model's own
+            /// rules: the row the database holds, its key the one it named.
+            fn insert(db: Db, scope: Where? = null) -> Result<${t}, ModelError> {
+                let row = ${if linking(t) { quote { self.in_row(db)? } } else { draft_row(t) }}
+                row.in_scope(scope).insert(db)
+            }
+
+            ${linked_row(t)}
+        }
+    }
+}
+
+/// The row a draft that carries keys becomes, each parent read by its key.
+fn linked_row(t: Type) -> List<Decls> {
+    if !linking(t) { return [] }
+    [
+        quote {
+        /// The row this draft would be, its parents read; a key that names no row is refused.
+        fn in_row(db: Db) -> Result<${t}, ModelError> { ${draft_row(t)} }
+    },
+    ]
+}
+
+fn draft_type(d: Type, exported: bool) -> Decls {
+    let fields = [draft_field(f) for f in d.fields]
+    if exported { return quote { export type ${d.name} = { ..${fields} } } }
+    quote { type ${d.name} = { ..${fields} } }
+}
+
+/// One drafted field as the draft declares it, its default kept.
+fn draft_field(f: Field) -> Decls {
+    if f.default == null { return quote { type _ = { ${f.name}: ${f.ty} } } }
+    quote { type _ = { ${f.name}: ${f.ty} = ${f.default!} } }
+}
+
+/// The row a draft becomes: its own fields, and the store's own left to the insert.
+fn draft_row(t: Type) -> Code {
+    let inits = [assigned_init(f) for f in t.fields if assigned(f)].concat(
+        [drafted_init(f) for f in drafted_fields(t)],
+    )
+    quote { ${t} { ..${inits} } }
+}
+
+fn drafted_init(f: Field) -> Code {
+    let parent? = link_target(f) else { return quote { Init { ${f.name}: self.${f.name} } } }
+    let key = column_of(f)
+    if nullable(f.kind) {
+        return quote { Init { ${f.name}: match self.${key} { null -> null, k? -> linked(${name(parent)}.find(db, k), ${literal(key)}, ${literal(parent)})? } } }
+    }
+    quote { Init { ${f.name}: linked(${name(parent)}.find(db, self.${key}), ${literal(key)}, ${literal(parent)})? } }
+}
+
+/// A field the store sets: the key, and an `@auto` stamp or a `@soft_delete` mark that declares
+/// no default. The insert binds none of them from the row and answers what it stored.
+fn assigned(f: Field) -> bool { f.name == "id" || !f.defaulted && (is_mark(f, "auto") || is_mark(f, "soft_delete")) }
+
+/// What an assigned field holds until the insert answers the stored row: nothing it reads.
+fn assigned_init(f: Field) -> Code { quote { Init { ${f.name}: ${unstored(f.kind)} } } }
+
+fn unstored(k: Kind) -> Code {
+    match k {
+        .Opt(_) -> quote { null },
+        .Named(n, _) -> flat_made(n, quote { 0 }),
+        rest -> quote { 0 },
+    }
+}

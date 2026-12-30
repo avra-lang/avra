@@ -2,7 +2,7 @@
 //! and the columns the store sets, its defaults kept and its fields' rules
 //! its own. Storing one answers the row the database holds, named by the
 //! key the database chose; a body that names a key is no draft.
-use @std.db.{model}
+use @std.db.{Many, model}
 use @std.db.error.{ModelError, modeled}
 use @std.sqlite.{Db}
 use @std.sqlite.error.{SqlError}
@@ -32,8 +32,16 @@ type Jot = {
     @soft_delete removed_at: int? = null,
 }
 
+@model
+type Shelf = { id: int = 0, name: string, @via(shelf) tomes: Many<Tome> = Many {} }
+
+@model
+type Tome = { id: int = 0, @length(min: 1) title: string, shelf: Shelf, lent_from: Shelf? = null }
+
 fn seeded() -> Result<Db, SqlError> {
     let db = Db.memory()?
+    Shelf.create_table(db)?
+    Tome.create_table(db)?
     Keyonly.create_table(db)?
     Note.create_table(db)?
     Jot.create_table(db)?
@@ -75,11 +83,38 @@ fn refused_at_insert(d: JotDraft) -> Result<string, ModelError> {
     match d.insert(db) { .Ok(_) -> "landed", .Err(e) -> said(e.issues()) }
 }
 
+/// A tome stored from a body, as its title and the shelves it stands on; or what refused it.
+fn shelved(body: string) -> Result<string, ModelError> {
+    let db = modeled(seeded())?
+    ShelfDraft { name: "low" }.insert(db)?
+    let d = TomeDraft.from_json(body) catch issues -> { return .Ok(said(issues)) }
+    match d.insert(db) {
+        .Ok(t) -> "${t.id} ${t.title} ${t.shelf.name} ${t.lent_from?.name ?? "-"}",
+        .Err(e) -> said(e.issues()),
+    }
+}
+
 spec "std/db a model's draft" {
     given "a model that holds nothing but its key" {
         then "its draft is empty, and each one stored is a new key" { (keys_only() catch _ -> "") == "1 2" }
         then "an empty body is its draft" { KeyonlyDraft.from_json("{}") is .Ok }
         then "a private model's draft is this file's own" { (titled() catch _ -> "") == "mine" }
+    }
+    given "a model that links to another" {
+        then "its draft carries the parent's key, and the row stored holds the parent" {
+            (shelved("{\"title\":\"a\",\"shelf_id\":1}") catch _ -> "") == "1 a low -"
+        }
+        then "an optional link is a key too" {
+            (shelved("{\"title\":\"a\",\"shelf_id\":1,\"lent_from_id\":1}") catch _ -> "") == "1 a low low"
+        }
+        then "a key that names no row is refused at the key" {
+            (shelved("{\"title\":\"a\",\"shelf_id\":9}") catch _ -> "") == "shelf_id linked" &&
+                (shelved("{\"title\":\"a\",\"shelf_id\":1,\"lent_from_id\":9}") catch _ -> "") == "lent_from_id linked"
+        }
+        then "a body naming no key, or the link itself, is no draft" {
+            (shelved("{\"title\":\"a\"}") catch _ -> "") == "shelf_id required" &&
+                (shelved("{\"title\":\"a\",\"shelf_id\":1,\"shelf\":1}") catch _ -> "") == "shelf unknown"
+        }
     }
     given "a model with rules, defaults and columns the store sets" {
         then "a draft takes the fields it leaves out as their defaults" { read("{\"text\":\"a\"}") == "a - 3" }

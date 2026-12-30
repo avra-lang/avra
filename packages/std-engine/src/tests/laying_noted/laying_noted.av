@@ -1,0 +1,45 @@
+// What a timed build says one process held is no lower than what another process sees it hold while its graph is laid, the
+// moment whose memory comes and goes within one step.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine}
+use @std.engine.hash.{hash}
+use @std.engine.store.{memory_store}
+use @std.io.{read_text, this_process, write_text}
+use @std.process.{Child, ProcessError, Ready, cmd, tool}
+use @std.process.spent.{memory_held}
+use @std.text.{parse_int}
+use @std.test.{must}
+use @std.time.{secs}
+
+/// How many places the graph holds: enough that its laying is megabytes.
+const PLACES: int = 200000
+
+/// How much of what the watcher saw at most is to be told, in hundredths: it looks between the engine's own looks too.
+const TOLD: int = 95
+
+/// Says `ready`, then looks at what the process `$1` holds of its own till its input ends, and says the most, in pages.
+const WATCH: string = "most=0; echo ready; while [ ! -s \"$2\" ]; do read whole held shared rest < /proc/$1/statm; own=$((held - shared)); [ $own -gt $most ] && most=$own; done; echo $((most * $(getconf PAGESIZE)))"
+
+/// The most a watcher saw this process hold of its own while `work` ran.
+fn seen_during(work: fn()) -> Result<int, ProcessError> {
+    let done = "/tmp/laying_noted.${this_process()}"
+    must(write_text(done, ""))
+    mut watcher: Child = cmd(tool("sh")?, ["-c", WATCH, "sh", "${this_process()}", done]).start(
+        Ready.Line("ready"),
+        secs(20),
+    )?
+    work()
+    must(write_text(done, "done"))
+    let said = watcher.wait(secs(20))?.out.stdout
+    parse_int(said.trim().split("\n").last() ?? "") ?? 0
+}
+
+let e = Engine.opened(memory_store(), [])
+e.timed_by_cpu()
+let graph = e.graph.get()
+for i in 0..PLACES { graph.answer_learned(hash("asked ${i}".bytes()), hash("told ${i}".bytes()), []) }
+let before = memory_held()
+let seen = seen_during(() -> { let _ = e.folded_now() }) catch _ -> 0
+let told = e.work_here(0).own_octets
+let enough = seen > 0 && told * 100 >= seen * TOLD
+if enough && told > before { "told no less than was seen" } else { "told ${told}, seen ${seen}, held before ${before}" }

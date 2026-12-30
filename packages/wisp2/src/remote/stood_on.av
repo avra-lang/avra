@@ -1,0 +1,65 @@
+//! THE COMPILER A TREE IS JUDGED BY IS THAT OF THE TRUNK IT STANDS ON. A newer one may ask the library for a name that tree has not, and a
+//! run by it fails minutes later and proves nothing. The pool keeps the last few landed ones; where it holds the tree's no more, the run goes on
+//! by the newest, and is told so before it begins.
+use @std.path.{joined_path}
+use commands.steps.{git_said_over, printed, run_of}
+use remote.compiler_key.{asked_once}
+use remote.known.{base_of}
+use remote.runner.{Runner}
+use remote.trunk.{TRUNK, TrunkStanding}
+use remote.wire.{RemoteLaneId}
+use runs.commit.{WispCommit}
+
+/// The trunk's commit whose compiler the tree at `root` is judged by, `head` being the trunk's last: the newest landed one whose compiler is
+/// made of the sources that the commit it stands on has, since the pool names a compiler by that one. It is `head` where none moved since.
+export fn compiler_stood_on(head: WispCommit, root: string = ".") -> WispCommit {
+    let base? = base_of(root) else { return head }
+    if base == head { return head }
+    let named = asked_once(
+        "compiler of ${base.of} by ${head.of} in ${root}",
+        () -> .Ok(newest_alike(root, base, head).of),
+    ) catch { return base }
+    WispCommit(named[0])
+}
+
+/// The newest landed commit of the trunk from `base` to `head` before any that moved a source of the compiler; `base` where none is.
+fn newest_alike(root: string, base: WispCommit, head: WispCommit) -> WispCommit {
+    let of? = compiler_paths(root) else { return base }
+    let past = "${base.of}..${head.of}"
+    let moved? = git_said_over(root, ["rev-list", "--reverse", past, "--"].concat(of)) else { return base }
+    if moved.is_empty() { return head }
+    let alike = (git_said_over(root, ["rev-list", "${base.of}..${moved.split("\n")[0]}^"]) ?? "")
+        .split("\n")
+    let landed = (git_said_over(root, ["log", "-g", "--format=%H", "refs/heads/${TRUNK}", "--"]) ?? "")
+        .split("\n")
+    WispCommit(landed.find((c) -> !c.is_empty() && alike.contains(c)) ?? base.of)
+}
+
+/// What git is told to look at for the compiler's sources in the tree at `root`: all of its packages but their tests.
+fn compiler_paths(root: string) -> List<string>? {
+    let said = printed(
+        run_of("sh", [joined_path(root, "tools/compiler-sources.sh"), "roots", root]) catch { return null },
+    ) catch { return null }
+    said.trim().split("\n").concat([":(exclude,glob)**/tests/**"])
+}
+
+impl Runner {
+    /// The compiler of `base`, the trunk's commit the tree of `lane` stands on, asked for here and waited for while the pool lays it; it is
+    /// built by nobody. Why a line of that lane is not given it; nothing where it is.
+    fn lacks_base(base: WispCommit, lane: RemoteLaneId) -> Result<string?, string> {
+        let met = self.trunk_asked(base, lane: lane)?
+        let begun = if met.head is .Missing { (self.base_begun(base)?).over(met) } else { met }
+        let standing = if begun.awaits(base) && !(begun.head is .Missing) { (self.trunk_awaited(base, lane)?).over(begun) } else { begun }
+        if standing.gives(base) { return .Ok(null) }
+        .Ok(base_lacked(standing))
+    }
+}
+
+/// Why a runner that answers `standing` of a tree's base does not give its compiler.
+fn base_lacked(standing: TrunkStanding) -> string {
+    match standing.head {
+        .Missing -> "the pool holds it no more",
+        .Unknown -> "this runner's scripts know of none but the newest",
+        .Stands or .Building or .Put or .Failed(_) -> "it did not come",
+    }
+}

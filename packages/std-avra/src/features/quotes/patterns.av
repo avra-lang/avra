@@ -1,11 +1,13 @@
 //! A QUOTE IN PATTERN POSITION, READ: the meaning stage writes it as its shape, the text it holds, before the list of the
 //! names its holes bind, so scoping, typing and lowering read a list taken apart and nothing of quotes; and a shape read
 //! back as the template code is taken apart by, each hole standing for the rule of the grammar it is the whole of.
+use @std.engine.encoding.{Encoded}
 use @std.meta.{quoted, source}
 use @std.syntax.{SyntaxCodeShape, SyntaxFill, SyntaxKind, SyntaxMeant, SyntaxTree}
 use avra.{
     AVRA,
     AvraQuote_pattern,
+    parse_avra_rule_id_code_pattern,
     parse_avra_rule_id_hole,
     parse_avra_rule_id_named_hole,
     parse_avra_rule_id_pattern,
@@ -17,8 +19,14 @@ use avra.{
 use items.{decoded}
 use names.{AVRA_SCOPING}
 
-/// The kind of the token a quote opens with.
-const QUOTE_WORD: SyntaxKind = AVRA.lexicon.kind_of(AVRA.lexicon.names.index_of("\"quote\""))
+/// The kinds of the tokens a pattern of code opens with.
+const OPENERS: List<SyntaxKind> = [AVRA.lexicon.kind_of(AVRA.lexicon.names.index_of("\"${w}\"")) for w in ["quote", "pattern"]]
+
+/// The rules a pattern of code is written by.
+export const WRITTEN_BY: List<SyntaxKind> = [
+    parse_avra_rule_id_quote_,
+    parse_avra_rule_id_code_pattern,
+]
 
 /// A quote read as a pattern: its shape, the names its holes bind, each once in the order first met, and the first hole that
 /// binds nothing, where one does.
@@ -26,10 +34,10 @@ export type QuoteRead = { shape: string, names: List<string>, stray: string? = n
 
 /// `m` with each quote that is a pattern read as its shape and its names. One with a hole that binds nothing is marked
 /// so, that hole its shape, for its law to say. A template's own patterns are the program's it makes, and stand as
-/// written. A tree none of whose tokens is the word is itself.
+/// written. A tree none of whose tokens opens one is itself.
 export fn quotes_patterned(m: SyntaxMeant) -> SyntaxMeant {
     let t = m.tree
-    if !t.lexed.kinds.contains(QUOTE_WORD) { return m }
+    if !OPENERS.any((k) -> t.lexed.kinds.contains(k)) { return m }
     let found = quotes_matched(t)
     if found.is_empty() { return m }
     let templated = t.quoted(AVRA_SCOPING)
@@ -52,7 +60,7 @@ export fn quotes_patterned(m: SyntaxMeant) -> SyntaxMeant {
 
 /// The quote each pattern of `t` that is one is.
 fn quotes_matched(t: SyntaxTree) -> List<int> {
-    [q for q in 0..t.count() if t.rule_of(q) == parse_avra_rule_id_quote_ &&
+    [q for q in 0..t.count() if WRITTEN_BY.any((k) -> t.rule_of(q) == k) &&
         t.rule_of(t.around(q) ?? 0) == parse_avra_rule_id_pattern]
 }
 
@@ -67,9 +75,9 @@ export fn quote_read(t: SyntaxTree, q: int) -> QuoteRead {
     }
 }
 
-/// A hole of a quote: its node, as written, the name in it, whether it stands for the stretch of a list, and whether it
-/// binds — one name, standing for a whole word.
-export type QuoteHole = { at: int, written: string, name: string, run: bool, binds: bool }
+/// A hole of a quote: its node, as written, the name in it, the type written with it, whether it stands for the stretch of a
+/// list, and whether it binds — one name, standing for a whole word.
+export type QuoteHole = { at: int, written: string, name: string, ty: string, run: bool, binds: bool }
 
 /// The holes of the quote `q` of `t`, in the order they stand, none of another's.
 export fn quote_holes(t: SyntaxTree, q: int) -> List<QuoteHole> {
@@ -81,15 +89,16 @@ export fn quote_holes(t: SyntaxTree, q: int) -> List<QuoteHole> {
         if s.from < past { continue }
         past = s.to
         let written = t.text_of(h)
-        let inner = written.substring(2, written.length - 1).trim()
-        let run = inner.starts_with("..")
-        let name = if run { inner.substring(2, inner.length) } else { inner }
+        // what it holds, then its type where one is written
+        let parts = [t.text_of(n).trim() for n in t.nodes_in(h)]
+        let name = parts.first() ?? ""
         out.push(
             QuoteHole {
                 at: h,
                 written: written,
                 name: name,
-                run: run,
+                ty: if parts.length > 1 { parts[1] } else { "" },
+                run: written.substring(2, written.length).trim().starts_with(".."),
                 binds: named(name) && !embedded(t.text, s.from, s.to),
             },
         )
@@ -101,21 +110,27 @@ export fn quote_holes(t: SyntaxTree, q: int) -> List<QuoteHole> {
 @source
 export const CHAINS: List<string> = ["postfix", "ty_atom"]
 
+/// A shape code is taken apart by, and the type each hole written with one asks of what stands there, by the hole's name.
+@Encoded
+export type AvraShape = { code: SyntaxCodeShape, types: Map<string, string> }
+
 /// The shape `text`, the text a quote holds, as code is taken apart by it.
-export fn code_shape(text: string) -> SyntaxCodeShape {
+export fn code_shape(text: string) -> AvraShape {
     let read = parsed("let shape = quote { ${text} }")
     let part = quote_holes(read, quote_in(read)).filter(
         (h) -> held_in_part(read, standing(read, h.at)),
     )
     let t = if part.is_empty() { read } else { parsed(worded_in(read, part)) }
     mut at: Map<int, string> = {}
+    mut types: Map<string, string> = {}
+    for h in quote_holes(t, quote_in(t)).concat(part) { if h.ty != "" { types.set(h.name, h.ty) } }
     for h in quote_holes(t, quote_in(t)) { at.set(standing(t, h.at), h.name + if h.run { "..." } else { "" }) }
     for e in 0..t.count() {
         let i = [i for i, h in part if t.text_of(e) == word_of(i)].first()
         if i != null && t.rule_of(e) == null { at.set(standing(t, e), part[i!].name) }
     }
     let holed = AVRA.holed(t, at)
-    AVRA.shaped(holed, holed.nodes_in(quote_in(holed)).first() ?? holed.root(), CHAINS)
+    AvraShape { code: AVRA.shaped(holed, holed.nodes_in(quote_in(holed)).first() ?? holed.root(), CHAINS), types: types }
 }
 
 /// Whether the grammar writes the hole that stands at `n` of `t` where code has a name, by a reading of its own: one that is
@@ -165,6 +180,9 @@ export fn quote_source(text: string) -> QuoteSource {
     QuoteSource { tree: t, at: quote_in(t) }
 }
 
+/// The first hole of the quote `q` of `t` written with a type, as written.
+export fn typed_hole(t: SyntaxTree, q: int) -> string? { quote_holes(t, q).find(it.ty != "")?.written }
+
 /// The first quote of `t`.
 fn quote_in(t: SyntaxTree) -> int { (0..t.count()).find((e) -> t.rule_of(e) == parse_avra_rule_id_quote_)! }
 
@@ -202,4 +220,4 @@ fn named(s: string) -> bool {
 fn embedded(text: string, from: int, to: int) -> bool { from > 0 && worded(text.char_code(from - 1)) || to < text.length && worded(text.char_code(to)) }
 
 /// Whether the octet `c` stands in a name.
-fn worded(c: int) -> bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 }
+export fn worded(c: int) -> bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 }

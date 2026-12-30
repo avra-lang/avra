@@ -1,0 +1,104 @@
+// A type many files write is read a file at a time: it is what it would be written whole, and a method moved in one of them
+// is gathered again from that file alone, and moves nothing else that is read of the type.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use items.{AvraSourceFile}
+use lowers.{AvraBuilt}
+use package.{AvraSources}
+use types.{AvraLayerKey}
+
+/// A record, an enum whose variants carry something, and a trait that answers for what fills it.
+const APART_LIB: string = "export type Box = { n: int, of: Inner }\n\nexport type Inner = { deep: int }\n\nexport enum Kind {\n    A\n    B(Box)\n    C(int, int)\n}\n\nexport trait Tr {\n    fn seven() -> int { 7 }\n}\n"
+
+const APART_MAIN: AvraSourceFile = AvraSourceFile.Written("src/main.av")
+
+/// The names of the files that each give `Box` and `Kind` a method.
+const APART: List<string> = ["m0", "m1", "m2", "m3", "m4", "m5"]
+
+/// What the file `m` gives them, and after it `more`.
+fn apart_file(m: string, more: string) -> string { "use lib.{Box, Kind}\n\nexport impl Box {\n    fn ${m}() -> int { self.n + self.of.deep }\n${more}}\n\nexport impl Kind {\n    fn of_${m}() -> int { match self { .A -> 0, .B(b) -> b.${m}(), .C(x, y) -> x + y } }\n}\n" }
+
+/// Those files, `m3` giving `Box` what `more` writes too, one filling the trait and giving a fn of the type itself, one
+/// of another directory that holds a `Kind` it takes by no import, and an entry that asks for all of it.
+fn apart_files(more: string) -> Map<string, string> {
+    mut files = {
+        "src/lib.av": APART_LIB,
+        "src/filled.av": "use lib.{Box, Inner, Tr}\n\nexport impl Tr for Box {}\n\nexport impl Box {\n    static fn made(n: int) -> Box { Box { n: n, of: Inner { deep: 1 } } }\n}\n",
+        "src/holds.av": "use lib.{Box, Kind}\n\nexport type Held = { n: int, kind: Kind }\n\nexport fn held(n: int) -> Held { Held { n: n, kind: Kind.B(Box.made(n)) } }\n",
+        "src/far/beside.av": "use holds.{held}\n\nexport fn beside() -> int {\n    let all = [h.kind for h in [held(1), held(2)]]\n    let first = all[0]\n    first.of_m0() + all[1].of_m1()\n}\n",
+        "src/main.av": "use far.{beside}\nuse lib.{Box, Kind}\n\nfn told(k: Kind) -> int { ${APART.map((m) -> "k.of_${m}()").join(" + ")} }\n\nlet _ = told(Kind.B(Box.made(2))) + told(Kind.C(1, 2)) + told(Kind.A) + Box.made(3).seven() + beside()\n",
+    }
+    for m in APART { files.set("src/${m}.av", apart_file(m, if m == "m3" { more } else { "" })) }
+    files
+}
+
+/// The program of those files.
+fn apart_built(more: string) -> AvraBuilt {
+    let files = apart_files(more)
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    APP.list(AvraSources { root: "src", paths: files.keys() })
+    APP.program("src/main.av")
+}
+
+fn apart_fresh(more: string) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    apart_built(more)
+}
+
+/// What is refused of the program `b`; "nothing" where all of it reads.
+fn apart_refused(b: AvraBuilt) -> string { if b.refused.is_empty() { "nothing" } else { b.refused.map(it.shown()).distinct().join(" / ") } }
+
+/// How many files' members are gathered again, how often what the type is beside its methods is, and how many definitions
+/// are typed, once `m3` writes `after` where it wrote `before`; "stale" where a new engine builds another program.
+fn apart_edited(before: string, after: string) -> string {
+    let cold = apart_fresh(after)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    if !apart_built(before).refused.is_empty() { return "the program is refused" }
+    let standing = ctx.engine.done.get().length
+    let warm = apart_built(after)
+    let again = ctx.engine.done.get().drop(standing).map(it.question.query)
+    let counts = ["members_in", "types_outlined", "typed_file"].map(
+        (q) -> "${again.filter(it.ends_with(".${q}")).length}",
+    )
+    "${counts.join(" ")}${if warm.saved() == cold.saved() { "" } else { ", stale" }}, refused: ${apart_refused(warm)}"
+}
+
+/// Each thing said of `Box` and `Kind` otherwise where it is read apart than where all its files are read together, as the file
+/// of another directory asks; "read together" where one is not read apart.
+fn apart_differs() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = apart_built("")
+    let key = AvraLayerKey.Home("src/far/beside.av")
+    let tr = APP.head_in(APART_MAIN, "Tr")
+    [said for n in ["Box", "Kind"] for h in [APP.head_in(APART_MAIN, n)] for at in [APP.standing(key, h)!] for whole in [APP.declared_whole(at, h)] for said in [
+        if APP.scattered(at, h) { null } else { "${n} read together" },
+        if APP.layer_entry(at, h) == whole.entry(h) with { scattered: true } { null } else { "${n}'s entry" },
+        if APP.layer_layout(at, h) == whole.layout(h) { null } else { "${n}'s layout" },
+        if APP.layer_filled(at, h) == whole.filled(h) &&
+            APP.layer_fills(at, h, tr) == whole.fills(h, tr) { null } else { "${n}'s traits" },
+        if whole
+            .membership(h)
+            .keys()
+            .all((m) -> APP.layer_named(at, h, m, true) == whole.named(h, m)) { null } else { "${n}'s members" },
+    ] if said != null]
+        .map(it ?? "")
+        .join(", ")
+}
+
+spec "a type many files write" {
+    then "is read apart as it is read whole" { same(apart_differs(), "") }
+
+    then "is laid out, filled and read as its declaration says" { same(apart_refused(apart_fresh("")), "nothing") }
+
+    then "that has a method more is gathered again from the file that writes it, and is what it was beside" { same(apart_edited("", "    fn more() -> int { 1 }\n"), "1 0 1, refused: nothing") }
+
+    then "whose method takes another seat is gathered again from that file, and is what it was beside" {
+        same(
+            apart_edited("    fn more() -> int { 1 }\n", "    fn more(by: int) -> int { by }\n"),
+            "1 0 1, refused: nothing",
+        )
+    }
+}

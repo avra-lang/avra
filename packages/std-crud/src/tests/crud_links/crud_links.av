@@ -1,0 +1,69 @@
+// proves: `@crud` serves models that link to one another — a link is written and answered as its parent's key,
+// under the column that holds it; a key that names no row is 422 at the key, an optional link may be null, and a
+// change answers the row as it stands after
+use @std.crud.{crud}
+use @std.db.{Many}
+use @std.http.client.{Answer}
+use @std.http.fetch.{Fetched, Payload, delete, get, patch, post}
+use @std.http.route.{group}
+use @std.http.server.{server}
+use @std.json.{parse}
+use @std.sqlite.{Db}
+use @std.test.{must}
+
+@crud
+type Author = {
+    id: int = 0,
+    name: string,
+    @via(author) books: Many<Book> = Many {},
+}
+
+@crud
+type Book = {
+    id: int = 0,
+    title: string,
+    author: Author,
+    editor: Author? = null,
+}
+
+/// An answer's status and what it carries.
+fn said(asked: Fetched) -> string {
+    let a = must(asked)
+    "${a.status}|${a.body.text() ?? "?"}"
+}
+
+fn json(text: string) -> Payload { .Json(must(parse(text))) }
+
+fn shown() -> string {
+    let db = must(Db.memory())
+    must(Author.create_table(db))
+    must(Book.create_table(db))
+    server app {
+        port: 0
+        group "/authors" { Author.routes(db) }
+        group "/books" { Book.routes(db) }
+    }
+    let s = must(app.listening())
+    spawn must(s.run(1))
+    defer s.stop()
+    let at = "http://127.0.0.1:${s.listener.port}"
+    let lines = [
+        said(post("${at}/authors", json("{\"name\":\"ann\"}"))),
+        said(post("${at}/authors", json("{\"name\":\"bo\"}"))),
+        said(post("${at}/books", json("{\"title\":\"one\",\"author_id\":1}"))),
+        said(post("${at}/books", json("{\"title\":\"two\",\"author_id\":1,\"editor_id\":2}"))),
+        said(post("${at}/books", json("{\"title\":\"lost\",\"author_id\":9}"))),
+        said(post("${at}/books", json("{\"title\":\"lost\",\"author_id\":1,\"editor_id\":9}"))),
+        said(post("${at}/books", json("{\"title\":\"none\"}"))),
+        said(patch("${at}/books/1", json("{\"title\":\"uno\",\"author_id\":2}"))),
+        said(patch("${at}/books/1", json("{\"title\":\"uno\",\"author_id\":9}"))),
+        said(patch("${at}/books/9", json("{\"title\":\"uno\",\"author_id\":2}"))),
+        said(get("${at}/books")),
+        said(delete("${at}/authors/1")),
+        said(delete("${at}/books/2")),
+        said(delete("${at}/authors/1")),
+    ]
+    lines.join("\n")
+}
+
+shown()

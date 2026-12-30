@@ -1,0 +1,331 @@
+//! LINTS READ: a lint is `@std/meta`'s `lint` named at the top of a file, and what a
+//! check needs of it — the shape its `before` is, what its `where` asks, the text its `after` writes, its `///` — is read off
+//! the file that writes it, no other opened, and nothing of it runs.
+//!
+//! A check's own lints are its package's; those every check asks are `@std/lints`', one kept answer: a package rests on what
+//! they say, and an edit to how they are written moves none.
+//!
+//! COST: none where a package imports no `@std/meta` and no shared lints lie beside it; else what a file imports, asked already, says
+//! whether it may write a lint; those files alone are read, each lint's item by itself, so one changed is read again alone.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.meta.{Named}
+use @std.syntax.{SyntaxCodeShape, SyntaxHead, SyntaxKind, SyntaxTree, head_named}
+use avra.{
+    AVRA,
+    AvraPostfix,
+    AvraStmt,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_quote_,
+    parsed,
+}
+use features.quotes.code.{AvraCode}
+use features.quotes.patterns.{WRITTEN_BY, AvraShape, code_shape, quote_read, worded}
+use imports.{brought_by}
+use items.{META, AvraSourceFile, declared_instance, docs_led, statements}
+use layouts.{LANGUAGE_TYPES}
+use package.{AvraPackage}
+use placement.{feature_rule}
+
+/// Marks a fn as what answers a word a lint asks of code, by the fn's name: of the code, given its arguments' code.
+@feature_rule
+export fn lint_word(_f: Named) {}
+
+/// A word a lint may ask of code, and what answers it.
+type AvraLintWord = { name: string, holds: fn(AvraCode, List<AvraCode>) -> bool }
+
+/// Every word the language's features answer.
+export collect lint_words: List<AvraLintWord> = @lint_word in closure as AvraLintWord { name: it.name, holds: it } by it.name
+
+/// What a lint asks of code its pattern met, before it speaks.
+@Encoded
+export enum AvraLintAsk {
+    Always(holds: bool)
+    /// The word `word`, of what the hole `of` stands for, given what each hole of `args` does.
+    Word(word: string, of: string, args: List<string>)
+    Not(ask: AvraLintAsk)
+    Both(left: AvraLintAsk, right: AvraLintAsk)
+    Either(left: AvraLintAsk, right: AvraLintAsk)
+}
+
+/// A lint: its name, the module that declares it, its shape as written and as code is taken apart by it, the head of each
+/// type a hole of it is written with, what must hold there, what to write in its place, where something is, and its words.
+/// A text names a hole as the shape does, `${name}`.
+@Encoded
+export type AvraLint = {
+    name: string,
+    module: string,
+    shape: string,
+    finds: AvraShape,
+    heads: Map<string, SyntaxHead>,
+    where: AvraLintAsk,
+    writes: string?,
+    says: string,
+    /// Each word its shape writes itself: all of them stand in any text code of the shape does.
+    words: List<string>,
+}
+
+/// The name `@std/meta` gives the component a lint is an instance of.
+export const LINT: string = "lint"
+
+/// The package of the lints every check asks.
+export const LINTS: string = "@std.lints"
+
+export impl AvraPackage {
+    /// The lints a check of this package asks: its own, then those it is given.
+    @question
+    fn lints_asked() -> List<AvraLint> {
+        self
+            .lints_declared()
+            .concat(if self.name == LINTS { [] } else { AvraPackage { name: LINTS }.lints_shared() })
+    }
+
+    /// The lints this package shares with every other: its own, as one answer.
+    @question
+    fn lints_shared() -> List<AvraLint> { self.lints_declared() }
+
+    /// The lints this package's own files declare, in order: none where it imports no `@std/meta`, nor of a file that
+    /// writes no instance.
+    fn lints_declared() -> List<AvraLint> {
+        if !self.imported().contains(META) { return [] }
+        self.listed().filter((f) -> self.writes_lints(f)).flat_map((f) -> self.lints_of(f))
+    }
+
+    /// Whether the file `file` may write a lint: it imports the word, as what it imports already tells.
+    fn writes_lints(file: AvraSourceFile) -> bool { self.importing(file).watched.contains(LINT) }
+
+    /// The lints the file `file` declares.
+    @question
+    fn lints_of(file: AvraSourceFile) -> List<AvraLint> { self.lints_written(file).flat_map((w) -> match w.lint { l? -> [l], null -> [] }) }
+
+    /// Each lint the file `file` writes, by the item it is.
+    fn lints_written(file: AvraSourceFile) -> List<AvraLintWritten> {
+        let named = [i for i, f in self.faces(file) if f.instance != null && self.names_lint(file, f.instance!)]
+        if named.is_empty() { return [] }
+        let source = self.head_tree(file)
+        let items = statements(source)
+        named.map(
+            (i) -> {
+                let words = docs_led(source, items[i].at)
+                    .map((s) -> source.text.substring(s.from + 3, s.to).trim())
+                    .join(" ")
+                let settings = lint_settings(source, items[i])
+                let read = lint_read(
+                    source,
+                    settings,
+                    self.faces(file)[i].declared.name ?? "",
+                    self.module_words(file).join("."),
+                    words,
+                    (w) -> if LANGUAGE_TYPES.has(w) { head_named(w) } else { self.head_in(file, w) },
+                )
+                AvraLintWritten { item: i, lint: read, asks: read == null && pattern_of(source, settings) != null, worded: words != "" }
+            },
+        )
+    }
+
+    /// Whether the file `file` reads `word` as `@std/meta`'s `lint`.
+    fn names_lint(file: AvraSourceFile, word: string) -> bool {
+        let i? = brought_by(self.faces(file)).get(word) else { return false }
+        i.package == META && i.original(word) == LINT
+    }
+}
+
+/// A lint as its file writes it: the item it is, the lint read, whether it is none because its `where` asks what no
+/// check answers, and whether a `///` leads it.
+export type AvraLintWritten = { item: int, lint: AvraLint?, asks: bool, worded: bool }
+
+/// The value each setting of the lint the statement `s` of `t` declares is given, by its name.
+fn lint_settings(t: SyntaxTree, s: AvraStmt) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for m in declared_instance(s)?.settings()?.member() ?? [] {
+        let word? = m.word()?.written() else { continue }
+        let given? = m.expr() else { continue }
+        out.set(word, given.at)
+    }
+    out
+}
+
+/// The code the setting `at` of `t` writes, by one of the rules `rules`: none where it is anything else.
+fn code_given(t: SyntaxTree, at: int?, rules: List<SyntaxKind>) -> int? {
+    let e? = at else { return null }
+    (e - t.size(e) + 1..e + 1).find(
+        (x) -> rules.any(it == t.rule_of(x)) && t.span_of(x) == t.span_of(e),
+    )
+}
+
+/// The pattern the settings `settings` of `t` give as `before`.
+fn pattern_of(t: SyntaxTree, settings: Map<string, int>) -> int? {
+    code_given(t, settings.get(BEFORE), WRITTEN_BY)
+}
+
+/// The lint named `name` of the module `module` whose words are `says`, read off its settings `settings` in `t`; none where
+/// it writes no pattern, or its `where` asks what no check answers. `head` reads a type's name as its file does.
+fn lint_read(
+    t: SyntaxTree,
+    settings: Map<string, int>,
+    name: string,
+    module: string,
+    says: string,
+    head: fn(string) -> SyntaxHead,
+) -> AvraLint? {
+    let q? = pattern_of(t, settings) else { return null }
+    let guard = settings.get(WHERE)
+    let asks? = (if guard == null { AvraLintAsk.Always(true) } else { ask_read(t, guard!) }) else { return null }
+    let shape = quote_read(t, q).shape
+    let finds = code_shape(shape)
+    mut heads: Map<string, SyntaxHead> = {}
+    for n, ty in finds.types { heads.set(n, head(ty)) }
+    let made = code_given(t, settings.get(AFTER), [parse_avra_rule_id_quote_])
+    AvraLint {
+        name: name,
+        module: module,
+        shape: shape,
+        finds: finds,
+        heads: heads,
+        where: asks,
+        writes: if made == null { null } else { quote_read(t, made!).shape },
+        says: says,
+        words: fixed_words(finds.code),
+    }
+}
+
+/// The settings of `@std/meta`'s `lint`.
+const BEFORE: string = "before"
+
+const AFTER: string = "after"
+
+const WHERE: string = "where"
+
+/// Each word the shape `shape` writes itself, once: a name, a number or a text; no sign, which may be spaced or left out, and
+/// no hole's own name, which is written `$`.
+fn fixed_words(shape: SyntaxCodeShape) -> List<string> {
+    let t = shape.tree
+    [w for e in shape.root - t.size(shape.root) + 1..shape.root + 1 for w in [match t.entry(e) { .Token(_, place) -> t.token_text(place), rest -> "" }] if !w.starts_with("\$") && (0..w.length).any((i) -> worded(w.char_code(i)))]
+        .distinct()
+}
+
+/// What the node `e` of `t` asks: words of holes, joined by `&&`, `||` and `!`; none where it is anything else.
+fn ask_read(t: SyntaxTree, e: int) -> AvraLintAsk? {
+    let written = t.text_of(e)
+    if written == "true" { return AvraLintAsk.Always(true) }
+    if written == "false" { return AvraLintAsk.Always(false) }
+    if t.rule_of(e) == parse_avra_rule_id_postfix &&
+        !AvraPostfix { tree: t, at: e }.step().is_empty() { return word_read(t, e) }
+    let signs = t
+        .children(e)
+        .filter((c) -> t.rule_of(c) == null)
+        .map((c) -> t.token_text(t.place(c)))
+    let kids = t.nodes_in(e)
+    if kids.length == 1 {
+        let inner? = ask_read(t, kids[0]) else { return null }
+        return if signs.contains("!") { AvraLintAsk.Not(inner) } else { inner }
+    }
+    if kids.length != 2 { return null }
+    let left? = ask_read(t, kids[0]) else { return null }
+    let right? = ask_read(t, kids[1]) else { return null }
+    when {
+        signs.contains("&&") -> AvraLintAsk.Both(left, right)
+        signs.contains("||") -> AvraLintAsk.Either(left, right)
+        _ -> null
+    }
+}
+
+/// The word the chain `e` of `t` asks of a hole: `xs.word()`, each argument a hole's name.
+fn word_read(t: SyntaxTree, e: int) -> AvraLintAsk? {
+    let chain = AvraPostfix { tree: t, at: e }
+    let of? = chain.primary()?.name() else { return null }
+    let steps = chain.step()
+    if steps.length != 2 || steps[1].called() == null { return null }
+    let word? = steps[0].named()?.written() else { return null }
+    if !lint_words.any(it.name == word) { return null }
+    AvraLintAsk.Word(word, of, steps[1].argument().map((a) -> t.text_of(a.at)))
+}
+
+export impl AvraLintAsk {
+    /// Whether it holds where the holes stand for `parts`.
+    fn met(parts: Map<string, AvraCode>) -> bool {
+        match self {
+            .Always(holds) -> holds,
+            .Not(ask) -> !ask.met(parts),
+            .Both(left, right) -> left.met(parts) && right.met(parts),
+            .Either(left, right) -> left.met(parts) || right.met(parts),
+            .Word(word, of, args) -> {
+                let code? = parts.get(of) else { return false }
+                let w? = lint_words.find(it.name == word) else { return false }
+                (w.holds)(code, args.flat_map((a) -> match parts.get(a) { c? -> [c], null -> [] }))
+            },
+        }
+    }
+}
+
+export impl AvraLint {
+    /// Whether code of its shape may stand in `text`: every word it writes does.
+    fn may_stand(text: string) -> bool { self.words.all((w) -> text.contains(w)) }
+
+    /// Whether a check finds this lint in code written as `text` is, each hole of it a name: in a fn's body, or as an arm.
+    fn meets_text(text: string) -> bool {
+        let ends = AVRA.ends_at(self.finds.code)
+        [text, "match held {\n${text}\n}"]
+            .map(named_code)
+            .any(
+                (t) -> (0..t.count()).any(
+                    (e) -> t.kind(e) == ends && AVRA.taken(self.finds.code, t, e) != null,
+                ),
+            )
+    }
+
+    /// The first member it names, in what it finds or in what it writes, that nothing has: of a hole whose type it says,
+    /// one `has` knows none of in that type; of anything else, one `seen` says no type has.
+    fn member_absent(has: fn(SyntaxHead, string) -> bool, seen: fn(string) -> bool) -> AvraLintMember? {
+        for text in [self.shape, self.writes ?? ""] {
+            let t = named_code(text)
+            for e in 0..t.count() {
+                if t.rule_of(e) != parse_avra_rule_id_postfix { continue }
+                let chain = AvraPostfix { tree: t, at: e }
+                let hole = chain.primary()?.name() ?? ""
+                for i, s in chain.step() {
+                    let word? = s.named()?.written() else { continue }
+                    let head = if i == 0 { self.heads.get(hole) } else { null }
+                    if head != null && !has(head!, word) { return AvraLintMember { ty: self.finds.types.get(hole), name: word } }
+                    if head == null && !seen(word) { return AvraLintMember { ty: null, name: word } }
+                }
+            }
+        }
+        null
+    }
+}
+
+/// A member a lint names that nothing has, and the type it says has it, where it says one.
+export type AvraLintMember = { ty: string?, name: string }
+
+/// The program whose body is `text`, each hole in it the name it has.
+fn named_code(text: string) -> SyntaxTree {
+    mut names: Map<string, string> = {}
+    for n in holes_named(text) { names.set(n, n) }
+    parsed("fn code() {\n${filled_once(text, names)}\n}")
+}
+
+/// The name in each hole `text` writes, in order, one named twice twice: a hole's type and its `..` are no part of it.
+export fn holes_named(text: string) -> List<string> { text.split("\${").drop(1).map((s) -> hole_name(s.substring(0, s.index_of("}")))) }
+
+/// The name the hole written `inner` holds.
+fn hole_name(inner: string) -> string {
+    let held = if inner.starts_with("..") { inner.substring(2, inner.length) } else { inner }
+    (held.split(":").first() ?? "").trim()
+}
+
+/// `text` with each hole replaced by what `texts` gives its name, read once: a hole in what is given stands as it is.
+export fn filled_once(text: string, texts: Map<string, string>) -> string {
+    let parts = text.split("\${")
+    parts
+        .drop(1)
+        .fold(
+            parts.first() ?? "",
+            (out, s) -> {
+                let end = s.index_of("}")
+                out +
+                    (texts.get(hole_name(s.substring(0, end))) ?? "") +
+                    s.substring(end + 1, s.length)
+            },
+        )
+}

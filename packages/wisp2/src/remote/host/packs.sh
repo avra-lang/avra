@@ -435,8 +435,8 @@ trunk_unpacked() { # <told> <dir> [only]
 # Whether a line here would be given a compiler older than LATE_S while the pool holds <commit>'s, which is laid in seconds: what kept it
 # from here is a fault, and a line judged by one so old is judged wrong.
 LATE_S=${WARM_LATE_S:-10800}
-given_late() { # <commit>
-  local g; g=$(given); [ -x "$g" ] && [ ! -x "$TRUNKS/$1/avra3" ] && [ $(($(date +%s) - $(stat -c %Y "$g"))) -gt "$LATE_S" ] && pool_has "$1"
+given_late() { # <commit> [<lane>]
+  local g; g=$(given "${2:-}"); [ -x "$g" ] && [ ! -x "$TRUNKS/$1/avra3" ] && [ $(($(date +%s) - $(stat -c %Y "$g"))) -gt "$LATE_S" ] && pool_has "$1"
 }
 # The store <dir> gone in one step for whoever looks for it, and then what it held: a run that begins as it goes finds it whole or not at all.
 # LET_GO says its name.

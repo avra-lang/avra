@@ -1,0 +1,359 @@
+//! WHAT LINTS FIND: code of a lint's shape, where what it asks holds, said by a check and never by a build. What a lint
+//! writes in its place is offered only where that types as the code it replaces, holds the same parts, and reads each as
+//! often: so what it offers is the same program, and elsewhere its words are said alone.
+//!
+//! A lint is asked of a text that holds every word it writes, and filed under the kind of entry its shape ends at. An item
+//! that may hold one is walked as it is written, once for every lint, and a definition is read as it means, and typed, only
+//! where one of them holds a shape. What they find is one answer, over one a directory.
+//!
+//! COST: nothing with no lint asked, and one kept answer read where nothing moved; else a search of a file's text for each word a lint writes, and of each item's for those
+//! the file holds; then one look-up an entry of an item that may hold one, and one match a lint standing there. What a lint would write is typed by itself, each part a value of the type it has
+//! where it stands, once for the same types in a file; the item it lands in is read again and never typed. Tree patterns with holes, as Coccinelle's
+//! (Padioleau, Lawall, Hansen, Muller, "Documenting and automating collateral evolutions in Linux device drivers", EuroSys
+//! 2008), found by the kind each ends at.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question, whole}
+use @std.path.{dir_of}
+use @std.syntax.{SyntaxHead, SyntaxKind, SyntaxSpan, SyntaxTree, SyntaxType, head_named}
+use @std.text.{line_starts}
+use avra.{AVRA}
+use features.quotes.code.{AvraCode, place_ending}
+use features.quotes.patterns.{code_shape}
+use items.{
+    AvraSaid,
+    AvraScheme,
+    AvraSourceFile,
+    AvraSpan,
+    AvraVoice,
+    AvraWeight,
+    avra_shown,
+    voice_kind,
+}
+use features.quotes.lints.{
+    AvraLintAsk,
+    AvraLint,
+    AvraPackage as LintsPackage,
+    filled_once,
+    holes_named,
+}
+use features.quotes.lint_sites.{sited}
+use names.{AVRA_SCOPING}
+use package.{AvraPackage, AvraPlacedSaid, definition_of, definitions_of, moved_said}
+use types.{AvraDeclaredTypes, typed_under}
+
+/// What a lint found, and what to write in its place, where something is.
+@Encoded
+export type AvraLintFound = { said: AvraSaid, becomes: string?, owner: string? = null }
+
+/// What a lint found as a reader finds it, and as a check prints it: every fault's own form, then what to write there on a
+/// line of its own; `owner` the declaration it is in. The print is kept with the finding, so a check with nothing moved opens no
+/// file to draw it.
+@Encoded
+export type AvraLintPlaced = { said: AvraPlacedSaid, becomes: string?, owner: string?, told: string }
+
+export impl AvraLintPlaced {
+    /// The lint that found it, by its kind.
+    fn kind() -> string { self.said.voice.kind?.word ?? "" }
+
+    /// It as the refusal it is in a package that lists what it owes.
+    fn refusal() -> AvraLintPlaced {
+        let voice = self.said.voice with { weight: AvraWeight.Refusal }
+        lint_placed(self.said with { voice: voice }, self.becomes, self.owner)
+    }
+}
+
+/// What `said` says where it stands, `becomes` what to write there.
+fn lint_placed(said: AvraPlacedSaid, becomes: string?, owner: string?) -> AvraLintPlaced {
+    AvraLintPlaced {
+        said: said,
+        becomes: becomes,
+        owner: owner,
+        told: said.told() + if becomes == null { "" } else { "\n  = fix: write `${becomes!}`" },
+    }
+}
+
+export impl AvraPackage {
+    /// What the lints find in this package's own files, each where it stands: one answer, which a check with nothing moved
+    /// reads whole and asks no file of.
+    @question
+    fn linted() -> List<AvraLintPlaced> {
+        if self.lints_asked().is_empty() { return [] }
+        self
+            .listed()
+            .grouped_by(dir_of(it.path()))
+            .values()
+            .flat_map((files) -> self.linted_among(files))
+    }
+
+    /// What the lints find in the files `files`, which stand in one directory: an edit asks again of its own alone.
+    @question
+    @whole("a directory's files are one listing: what is found in each is a kept answer of its own")
+    fn linted_among(files: List<AvraSourceFile>) -> List<AvraLintPlaced> { files.flat_map((f) -> self.linted_of(f)) }
+
+    /// What the lints find in the file `file`, definition by definition, each drawn where it stands: an edit draws again
+    /// its own file's alone.
+    @question
+    fn linted_of(file: AvraSourceFile) -> List<AvraLintPlaced> {
+        let text = self.text(file)
+        let asked = self.lints_asked().filter(it.may_stand(text))
+        if asked.is_empty() { return [] }
+        let pieces = self.pieces(file)
+        let holds = pieces.map(
+            (p) -> !lints_met(p.tree, asked.filter(it.may_stand(p.tree.text))).is_empty(),
+        )
+        if !holds.any(it) { return [] }
+        let found = [x with { said: moved_said(x.said, d) } for g in definitions_of(pieces) if g.any((i) -> holds[i]) for d in [definition_of(text, g.map(pieces[it]))] for x in self.linted_in(file, d.texts)]
+        let lines = line_starts(text)
+        [lint_placed(self.placed_said(file, s!.said), s!.becomes, s!.owner) for x in found for s in [sited(x, text, lines, pieces)] if s != null]
+    }
+
+    /// What the lints find in the definition made of the item texts `texts` of the file `file`: its types, as they are
+    /// kept, are read only where a shape stands in it. In one typing refuses, each says it could not judge.
+    @question
+    @whole("a definition is judged as it is typed: all its items at once")
+    fn linted_in(file: AvraSourceFile, texts: List<string>) -> List<AvraLintFound> {
+        let t = self.meant_reading(file, texts).tree
+        let met = lints_met(t, self.lints_asked().filter((l) -> texts.any((x) -> l.may_stand(x))))
+        if met.is_empty() { return [] }
+        let read = self.typed_file(file, texts)
+        let known = read.types.said.is_empty()
+        let code = (e: int) -> AvraCode {
+            file: read,
+            members: (h, n) -> self.file_layers(file).members_of(h, n),
+            at: place_ending(t, e),
+        }
+        [f! for m in met for f in [
+            if known { self.found(file, texts, m.lint, code(m.at)) } else { m.lint.unjudged(code(m.at)) },
+        ] if f != null]
+    }
+
+    /// What `lint` finds of `code`, whose shape is its own: none where something it asks does not hold, and its words
+    /// alone where what it writes is not the program it stands for.
+    fn found(file: AvraSourceFile, texts: List<string>, lint: AvraLint, code: AvraCode) -> AvraLintFound? {
+        let taken? = AVRA.taken(lint.finds.code, code.tree(), code.ends()) else { return null }
+        mut parts: Map<string, AvraCode> = {}
+        for name, at in taken { parts.set(name, code with { at: at }) }
+        if lint.untyped(parts) { return lint.unjudged(code) }
+        if !lint.typed_as(parts) || !lint.where.met(parts) { return null }
+        let span? = code.written_span() else { return null }
+        let said = AvraSaid { span: span, voice: lint.voice() }
+        let alone = AvraLintFound { said: said, becomes: null }
+        let writes? = lint.writes else { return alone }
+        // a write lands in the code found, and not in a value made in its place
+        if code.stands_written() { return null }
+        mut held: Map<string, string> = {}
+        for name, part in parts { held.set(name, part.text()) }
+        let becomes = filled_once(writes, held)
+        if !self.reads_written(file, texts, span, becomes, writes, code, held) { return alone }
+        let binder = if self.binders(file, texts).declared().parameters.is_empty() { [] } else { texts }
+        if !self.typed_written(
+            file,
+            writes,
+            parts.keys(),
+            parts.values().map(it.type()),
+            parts.entries().filter(it.value.stands_written()).map(it.key),
+            code.type(),
+            binder,
+        ) { return alone }
+        if lint.reads_alike(parts) { alone with { becomes: becomes } } else { alone }
+    }
+
+    /// Whether `becomes`, written at `span` of the definition of `texts`, reads there as `writes` does, holding the parts
+    /// `held` where it names them.
+    fn reads_written(
+        file: AvraSourceFile,
+        texts: List<string>,
+        span: AvraSpan,
+        becomes: string,
+        writes: string,
+        code: AvraCode,
+        held: Map<string, string>,
+    ) -> bool {
+        let put? = spliced(texts, span, becomes) else { return false }
+        let t = self.item_tree(put.text, self.words(file))
+        if t.broken() { return false }
+        let shape = code_shape(writes).code
+        // a hole alone is whatever it held, so what stands there whole is it
+        let alone = held.keys().any((n) -> writes == "\${${n}}")
+        [e for e in 0..t.count() if t.rule_of(e) != null &&
+            t.span_of(e)?.to == put.span.to &&
+            t.span_of(place_ending(t, e)[0])?.from == put.span.from].any(
+            (e) -> {
+                if alone { return true }
+                let parts? = AVRA.taken(shape, t, e) else { return false }
+                parts.keys().all((n) -> code.text_at(t, parts.get(n)!) == held.get(n))
+            },
+        )
+    }
+
+    /// Whether `writes` is of the type `want` in the file `file`, the hole each of `names` names a value of the type beside it
+    /// in `types`, one `writable` names a place that may be written; `binder` the definition whose type parameters those
+    /// types may name, none where it has none.
+    @question
+    @whole("a fix is typed as one expression, over all its holes at once")
+    fn typed_written(
+        file: AvraSourceFile,
+        writes: string,
+        names: List<string>,
+        types: List<SyntaxType>,
+        writable: List<string>,
+        want: SyntaxType,
+        binder: List<string>,
+    ) -> bool {
+        mut worded: Map<string, string> = {}
+        mut signed: Map<SyntaxHead, AvraScheme> = {}
+        for i, n in names {
+            worded.set(n, "held_${n}")
+            signed.set(
+                head_named("held_${n}"),
+                AvraScheme { ty: types[i], names: [], held: true, shared: writable.contains(n) },
+            )
+        }
+        let texts = ["${AS_VALUE}${filled_once(writes, worded)})"]
+        let read = self.names_read(file, texts)
+        let own = self.definition_types(file, binder, read)
+        let t = self.reading_tree(file, texts)
+        let typed = typed_under(
+            t,
+            self.meant_in(file, t),
+            own,
+            own.over(self.layers_for(file, read)).under(AvraDeclaredTypes { signatures: signed }),
+            (n) -> if signed.has(head_named(n)) { head_named(n) } else { self.head_in(file, n) },
+            self.binders(file, binder),
+            self.file_home(file),
+        )
+        let said = typed.settled().said
+        let m = typed.meant.tree
+        if t.broken() || !said.is_empty() { return false }
+        let whole = SyntaxSpan { from: AS_VALUE.length, to: texts[0].length - 1 }
+        (0..m.count()).any(
+            (e) -> m.rule_of(e) != null && m.span_of(e) == whole && typed.typed.type_at(e) == want,
+        )
+    }
+
+    /// Why some lint this package shares is asked of nothing: a file of it writes more than can be read.
+    @question
+    fn lints_unasked() -> List<string> {
+        self
+            .listed()
+            .flat_map(
+                (f) -> {
+                    let wrote = self.faces(f).filter(it.instance != null).length
+                    let read = self.lints_of(f).length
+                    if read == wrote {
+                        []
+                    } else {
+                        [
+                            "`${f.path()}` of `${self.name}` writes ${wrote} lints and ${read} can be read: no check asks the others",
+                        ]
+                    }
+                },
+            )
+    }
+}
+
+/// What stands before a fix typed by itself, a `)` after it: a name holds it, so it is read as a value.
+const AS_VALUE: string = "let _held = ("
+
+/// A lint, and the entry whose code is of its shape.
+type AvraLintMet = { lint: AvraLint, at: int }
+
+/// Each of `lints` under the kind of entry its shape ends at.
+fn lints_filed(lints: List<AvraLint>) -> Map<SyntaxKind, List<AvraLint>> { lints.grouped_by((l) -> AVRA.ends_at(l.finds.code)) }
+
+/// Each entry of `t` that is of the shape of one of `lints`, by one walk of it, each entry asking those alone whose shape
+/// ends at its kind: none in a template, whose code is judged where it lands.
+fn lints_met(t: SyntaxTree, lints: List<AvraLint>) -> List<AvraLintMet> {
+    if lints.is_empty() { return [] }
+    let ending = lints_filed(lints)
+    let met = [AvraLintMet { lint: l, at: e } for e in 0..t.count() for l in ending.get(t.kind(e)) ?? [] if AVRA.taken(l.finds.code, t, e) != null]
+    if met.is_empty() || t.marked(AVRA_SCOPING.rules.opaque).is_empty() { return met }
+    let quoted = t.quoted(AVRA_SCOPING)
+    met.filter((m) -> !quoted[m.at])
+}
+
+export impl AvraLint {
+    /// What it says, by its module's last word and its own name.
+    fn voice() -> AvraVoice {
+        AvraVoice {
+            said: self.says,
+            kind: voice_kind("${self.module.split(".").last() ?? ""}.${self.name}"),
+            weight: AvraWeight.Idiom,
+        }
+    }
+
+    /// What it says of `code`, whose shape is its own, in a definition not all of whose types are known: that it could not
+    /// judge, unless what is known already says it is none of its own.
+    fn unjudged(code: AvraCode) -> AvraLintFound? {
+        let taken? = AVRA.taken(self.finds.code, code.tree(), code.ends()) else { return null }
+        for n, head in self.heads {
+            let known = (code with { at: taken.get(n) ?? code.at }).type().head()
+            if known != null && known != head { return null }
+        }
+        let span? = code.written_span() else { return null }
+        let voice = self.voice() with { said: "`${self.name}` cannot judge this: a type it reads is not known here", help: "mend what is refused in this definition, then check again" }
+        AvraLintFound { said: AvraSaid { span: span, voice: voice }, becomes: null }
+    }
+
+    /// Whether what a hole written with a type stands for is of no known type.
+    fn untyped(parts: Map<string, AvraCode>) -> bool {
+        self
+            .heads
+            .keys()
+            .any(
+                (n) -> {
+                    let part? = parts.get(n) else { return false }
+                    part.type().head() == null && !part.type().is_param()
+                },
+            )
+    }
+
+    /// Whether each hole written with a type stands for a value of it.
+    fn typed_as(parts: Map<string, AvraCode>) -> bool {
+        self
+            .finds
+            .types
+            .keys()
+            .all(
+                (n) -> {
+                    let part? = parts.get(n) else { return false }
+                    let written = self.finds.types.get(n)!
+                    if written.contains("<") { avra_shown(part.type()) == written } else { part.type().head() == self.heads.get(n) }
+                },
+            )
+    }
+
+    /// Whether what a hole stands for is read as often in what this writes as in what it finds, or reads alike however
+    /// often.
+    fn reads_alike(parts: Map<string, AvraCode>) -> bool {
+        let before = holes_named(self.shape)
+        let after = holes_named(self.writes ?? "")
+        parts
+            .keys()
+            .all(
+                (n) -> before.filter((b) -> b == n).length == after.filter((a) -> a == n).length ||
+                    parts.get(n)!.reads_steady(),
+            )
+    }
+}
+
+/// An item as it would be written, and where in it the change stands.
+type AvraLintWrite = { text: string, span: AvraSpan }
+
+/// The one of `texts`, read one after another a line apart, that holds `span`, with `becomes` in its place; none where none
+/// holds the whole of it.
+fn spliced(texts: List<string>, span: AvraSpan, becomes: string) -> AvraLintWrite? {
+    mut at = 0
+    for t in texts {
+        let from = span.from - at
+        let to = span.to - at
+        if from >= 0 && to <= t.length {
+            return AvraLintWrite {
+                text: t.substring(0, from) + becomes + t.substring(to, t.length),
+                span: AvraSpan { from: from, to: from + becomes.length },
+            }
+        }
+        at = at + t.length + 1
+    }
+    null
+}

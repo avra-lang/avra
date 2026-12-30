@@ -1,7 +1,7 @@
 //! A PIECE WITHOUT ITS CODE: what a definition asks of a program, and which of its units each is — its own, or the one so
 //! named, never its place among them. What walks a program reads these alone, so an edit that calls what it called before
 //! moves nothing that names it.
-use @std.engine.encoding.{Encoded}
+use @std.engine.encoding.{EngineBroken, EngineView, Encoded}
 use @std.engine.hash.{EngineHash, hash}
 use @std.ir.{Ins, RtFlag, hosted_symbol, rt_links}
 use features.ctxs.mod.{CONTEXT_READ}
@@ -52,19 +52,23 @@ export type AvraPieceCalls = {
     astray: bool = false,
 }
 
-impl AvraUnit {
-    /// Whether its name is a declaration's own: no closure's, no default's, and nothing made to carry or to call one.
+export impl AvraSymbol {
+    /// Whether it is a declaration's own name: no closure's, no default's, and nothing made to carry or to call one.
     fn undivided() -> bool {
-        let s = self.symbol
-        s.lambdas.is_empty() &&
-            !s.value &&
-            !s.ran &&
-            s.into == null &&
-            s.defaulted == null &&
-            s.field == null &&
-            s.dispatched == null
+        self.lambdas.is_empty() &&
+            !self.value &&
+            !self.ran &&
+            self.into == null &&
+            self.defaulted == null &&
+            self.field == null &&
+            self.dispatched == null
     }
 
+    /// Which unit of its definition the one of this name is, `alone` where the definition has one unit of its own name.
+    fn part(alone: bool) -> AvraUnitPart { if alone && self.undivided() { AvraUnitPart.Own } else { AvraUnitPart.Named(unit_id(self.spelled())) } }
+}
+
+impl AvraUnit {
     /// The units its code calls whatever program links it, by name.
     fn called_always() -> List<string> {
         called_by(
@@ -95,24 +99,31 @@ impl AvraUnit {
     }
 }
 
-impl AvraUnitCalls {
-    /// Which of its definition's units it is.
-    fn part() -> AvraUnitPart { if self.own { AvraUnitPart.Own } else { AvraUnitPart.Named(self.id) } }
+/// Which unit of the definition whose `AvraPieceCalls` lie at `calls` is `id`, each unit's name read alone; none where none is.
+export fn part_lying(calls: EngineView, id: AvraUnitId) -> Result<AvraUnitPart?, EngineBroken> {
+    let units = AvraPieceCalls.units_node(calls)?
+    for i in 0..units.header()? {
+        let u = units.child(i + 1)?
+        if AvraUnitCalls.id_in(u)? == id {
+            return .Ok(
+                if AvraUnitCalls.own_in(u)? { AvraUnitPart.Own } else { AvraUnitPart.Named(id) },
+            )
+        }
+    }
+    .Ok(null)
 }
 
 impl AvraPiece {
     /// The one unit of its definition's own name: none where none is, or several are.
     fn own() -> AvraUnit? {
-        let named = self.lowered.units.filter(it.undivided())
+        let named = self.lowered.units.filter(it.symbol.undivided())
         if named.length == 1 { named[0] } else { null }
     }
 
     /// Which unit each of its units is, in order.
     fn parts() -> List<AvraUnitPart> {
         let alone = self.own() != null
-        self.lowered.units.map(
-            (u) -> if alone && u.undivided() { AvraUnitPart.Own } else { AvraUnitPart.Named(unit_id(u.symbol.spelled())) },
-        )
+        self.lowered.units.map(it.symbol.part(alone))
     }
 
     /// The unit `part` of it, one of `parts`.
@@ -138,7 +149,7 @@ impl AvraPiece {
             asks: asked_by(self).map((s) -> s.declaring()).distinct_by(it.spelled()),
             wanted: self.wanted,
             grows: self.calls.map((c) -> c with { span: AvraSpan { from: 0, to: 0 } }),
-            units: self.lowered.units.map((u) -> u.without_code(alone && u.undivided())),
+            units: self.lowered.units.map((u) -> u.without_code(alone && u.symbol.undivided())),
             hosted: left_to_host(self.lowered, self.lowered.units),
             refused: !self.lowered.refused.is_empty(),
         }

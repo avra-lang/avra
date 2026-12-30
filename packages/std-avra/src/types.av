@@ -411,6 +411,8 @@ export type AvraTypeEntry = {
     bounds: List<List<SyntaxType>>? = null,
     /// Whether it is a type parameter of the definition the layer is read in.
     parameter: bool = false,
+    /// Whether its members are read a file at a time (members_apart.av).
+    scattered: bool = false,
     hidden: bool = false,
     whole: bool = false,
     generated: bool = false,
@@ -874,9 +876,7 @@ impl AvraReading {
     fn faces(p: AvraFacesFrom) -> List<AvraSurface> {
         match p {
             .Taken(package, path, name, opens) -> (self.offered)(AvraImport { path: path, names: [name], package: package }, opens),
-            .Declared(w) -> (self.declared)(w.package, w.name).filter(
-                (s) -> s.faces.any((f) -> followed(f, w.name) == null && reads_types(f)),
-            ),
+            .Declared(w) -> declaring_types((self.declared)(w.package, w.name), w.name),
         }
     }
 
@@ -942,6 +942,10 @@ fn followed(f: AvraFace, name: string) -> AvraWant? {
     AvraWant { package: i.package, name: i.original(name) }
 }
 
+/// Those of `surfaces` holding a declaration of the name `name` that says anything of a type, one another package declares
+/// aside.
+export fn declaring_types(surfaces: List<AvraSurface>, name: string) -> List<AvraSurface> { surfaces.filter((s) -> s.faces.any((f) -> followed(f, name) == null && reads_types(f))) }
+
 /// The declarations of the files read as `surfaces`, by name: each a surface of its one face — what a file declares,
 /// and what it imports from another package, under the name it takes it by — its file's renames kept.
 export fn declarations_by_name(surfaces: List<AvraSurface>) -> Map<string, List<AvraSurface>> {
@@ -963,36 +967,6 @@ export fn face_names(f: AvraFace) -> List<string> {
 /// A surface filed under a name.
 type AvraNamedSurface = { name: string, surface: AvraSurface }
 
-/// `s` holding the faces `faces` alone, and the spellings of the names they write alone: so a face read apart from its file
-/// carries nothing an item elsewhere in it moves.
-export fn narrowed(s: AvraSurface, faces: List<AvraFace>) -> AvraSurface {
-    let words = faces.flat_map(face_words)
-    mut renamed: Map<string, SyntaxHead> = {}
-    for n, h in s.renamed { if words.contains(n) { renamed.set(n, h) } }
-    s with { faces: faces, renamed: renamed }
-}
-
-/// Each name the face `f` writes in its declaration: its own, the trait it fills, every type it, its fields' defaults and
-/// its fill are written in, and each mark it or a member of it wears.
-fn face_words(f: AvraFace) -> List<string> {
-    let written = [t! for t in [f.fills?.receiver].concat(f.defaults) if t != null]
-        .concat(types_written(f))
-        .concat(f.fills?.args ?? [])
-    let own = [f.declared.name, f.fills?.trait_name]
-    [h.name() for t in written for h in t.heads()]
-        .concat([n! for n in own if n != null])
-        .concat(f.marks.keys())
-        .concat(f.members.flat_map(it.marks.keys()))
-}
-
-/// Each type the face `f` is written in: its signature, expansion, shape and members, each with what its parameters default
-/// to and are bound by, and the trait each parameter of a type is bound by.
-fn types_written(f: AvraFace) -> List<SyntaxType> {
-    [s! for s in [f.signature, f.expands, f.shape] if s != null]
-        .concat(f.members.map(it.scheme))
-        .flat_map(it.written_in())
-        .concat(f.bounded.map((b) -> made_type(head_named(b.trait_name), b.args)))
-}
 /// `s` with only the faces `keep` keeps.
 fn kept(s: AvraSurface, keep: fn(AvraFace) -> bool) -> AvraSurface { s with { faces: s.faces.filter(keep) } }
 

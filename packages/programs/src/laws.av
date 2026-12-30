@@ -1,0 +1,79 @@
+//! THE CASES OF THE LAWS, JUDGED BY THE COMPILER THAT JUDGES THESE SPECS: `tools/laws/sweep.sh` builds and runs each, and
+//! `tools/laws/standing.tsv` names those that are not right today: the case, how each is wrong in the words of `tools/laws/count.sh`,
+//! and the task that holds it. A case that is wrong in no line of it, or worse than its line says, is told here.
+//!
+//! COST: a check and a build of each case of a share, as its group is set up. So no landing's row runs these: each file is one
+//! share, and its `.needs` says it is judged once the trunk has moved.
+use programs.{HERE}
+use @std.io.{env, text_at}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{case_dir}
+
+/// How many files share the cases.
+export const CASE_SHARES: int = 12
+
+/// Each case that is not right today, and the ways it is not.
+export const STANDING: string = "../../tools/laws/standing.tsv"
+
+/// How many cases a share judges at once.
+const AT_ONCE: int = 4
+
+/// How many seconds a check or a build of one case may take.
+const CASE_SECS: int = 100
+
+/// How a case is told that is right, and one a check or a build of which was ended at `CASE_SECS`.
+const RIGHT: string = "right"
+const LATE: string = "late"
+
+/// A case as it was judged: its name, how it is wrong, and what was said of it.
+export type Judged = { at: string, how: string, said: string }
+
+/// The ways a mistake is told wrong, each beside those that are better than it.
+const BETTER: Map<string, List<string>> = {
+    "through": ["else", "astray", "built", "taken"],
+    "else": ["astray"],
+}
+
+/// Those of `found` that are worse than the lines `standing` say of them, each as it is told.
+export fn worse(found: List<Judged>, standing: string) -> List<string> {
+    let lines = rows(standing)
+    let known = (name: string) -> (lines.find(it[0] == name)?.get(1) ?? RIGHT).split(" ")
+    let unlined = found.filter(
+        (w) -> w.how != RIGHT &&
+            !known(w.at).any((k) -> k == w.how || (BETTER.get(k) ?? []).contains(w.how)),
+    )
+    unlined.map(
+        (w) -> if w.how == LATE { "${w.at}: not judged, a check or a build of it took over ${CASE_SECS} s" } else { "${w.at}: ${w.how}, and `${STANDING}` lets it be ${known(w.at).join(" and ")}: ${w.said}" },
+    )
+}
+
+/// Those of `found` that are right and have a line in `standing`, which may go.
+export fn mended(found: List<Judged>, standing: string) -> List<string> {
+    let lined = rows(standing).map(it[0])
+    found.filter((w) -> w.how == RIGHT && lined.contains(w.at)).map(it.at)
+}
+
+/// The cells of each line of `text`.
+export fn rows(text: string) -> List<List<string>> { [l.split("\t") for l in text.split("\n") if !l.is_empty()] }
+
+/// What the share `share` of the cases comes to: each case worse than its line, or why the share was not judged; nothing where all is
+/// as it stands.
+export fn share_told(share: int) -> string {
+    let compiler? = env("AVRA_COMPILER") else { return "not judged: no compiler is named" }
+    let out = case_dir()
+    let around = inherited()
+        .with_var("AVRA3", compiler)
+        .with_var("SHARE", "${share}/${CASE_SHARES}")
+        .with_var("JOBS", "${AT_ONCE}")
+        .with_var("LIMIT", "${CASE_SECS}")
+    let laws = joined_path(HERE, "tools/laws")
+    let ran = (words: List<string>) -> (cmd(tool_at("sh", "/bin/sh"), words) with { env: around })
+        .run()
+    let _ = ran(["${laws}/sweep.sh", out]) catch e -> { return "not judged: ${e.describe().message}" }
+    let told = ran(["${laws}/count.sh", "${out}/rows.tsv", "each"]) catch e -> { return "not judged: ${e.describe().message}" }
+    let found = [Judged { at: r[0], how: r.get(1) ?? "", said: r.get(2) ?? "" } for r in rows(told.stdout)]
+    let standing = text_at(STANDING) ?? ""
+    for at in mended(found, standing) { println("${at} is right: its line in `${STANDING}` may go") }
+    worse(found, standing).join("\n")
+}

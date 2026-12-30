@@ -1,0 +1,148 @@
+//! A WAY OF ITS OWN. The graph is laid with one asker for each place, the first that asked it. What several programs read has its way through
+//! whichever was laid first, and for each other no way leads to it, though it asks it too. So where one is owed and no way leads to
+//! it from what this run asks from outside, a way is looked for up through all that read it, until one is met that was laid
+//! under what is asked. The way is known from then on, for whatever else is owed along it. Where all that read it were looked at and none
+//! was, what is asked does not rest on it, nor on any met: it waits, and nobody is told.
+use @std.engine.graph.{EngineGraph}
+
+/// How many readers are looked at for one way.
+const WAY_MOST: int = 4000
+
+/// All the ways together may look at one part in so many of what the order may.
+const WAYS_SHARE: int = 8
+
+/// The ways found `to` one place asked: who asks each place on them; the first place laid under it; the
+/// places it does not rest on, all that rest on each among them; and those with too much over them to say. What one look for a way has `seen`, empty between two.
+export type EngineWays = {
+    to: Cell<int> = Cell.new(-1),
+    first: Cell<int> = Cell.new(0),
+    by: Cell<Map<int, int>> = Cell.new({}),
+    apart: EnginePlaces = EnginePlaces {},
+    wide: EnginePlaces = EnginePlaces {},
+    seen: EnginePlaces = EnginePlaces {},
+    spent: Cell<int> = Cell.new(0),
+}
+
+impl EngineWays {
+    /// The way down from `top` known: it asks the one at `at` of `met`, and that the one at the same place of `asks`, down to the first.
+    fn known(top: int, at: int, met: List<int>, asks: List<int>) {
+        mut asker = top
+        mut i = at
+        while asker != met[0] {
+            self.by.put(met[i], asker)
+            asker = met[i]
+            i = asks[i]
+        }
+    }
+
+    /// `place` read `reads` now. Where it is not apart and one of them is, none is known to be any more.
+    fn learned(place: int, reads: List<int>) {
+        if !self.apart.has(place) && reads.any((r) -> self.apart.has(r)) { self.apart.empty() }
+    }
+}
+
+/// What one look for a way came to, and each place it met.
+type EngineLookedUp = { way: EngineWay, met: List<int> }
+
+/// What is known of the way from one owed to what is asked.
+enum EngineWay {
+    Found
+    Apart
+    Unknown
+}
+
+impl EngineGraph {
+    /// Who asks `place` where `asked` is: by the way found, or as it was laid. None is -1.
+    fn asker_to(place: int, asked: int) -> int {
+        let ways = self.owed.ways
+        let found = if ways.to.get() == asked { ways.by.get().get(place) } else { null }
+        found ?? self.laid!.askers.at(place)
+    }
+
+    /// Whether the way of `place` as it was laid leads to `asked`.
+    fn laid_under(place: int, asked: int) -> bool {
+        mut above = place
+        while above >= 0 && above < asked { above = self.laid!.askers.at(above) }
+        above == asked
+    }
+
+    /// Whether a way leads from `place` to `asked`: as it was laid, or by what was found.
+    fn led_to(place: int, asked: int) -> bool {
+        mut above = place
+        while above >= 0 && above < asked { above = self.asker_to(above, asked) }
+        above == asked
+    }
+
+    /// The ways to `asked`, none found yet where the last were to another. What was laid under it stands right before it.
+    fn ways_to(asked: int) -> EngineWays {
+        let ways = self.owed.ways
+        if ways.to.get() == asked { return ways }
+        mut first = 0
+        mut last = asked
+        while first < last {
+            let middle = (first + last) / 2
+            if self.laid_under(middle, asked) { last = middle } else { first = middle + 1 }
+        }
+        ways.to.set(asked)
+        ways.first.set(first)
+        ways.by.set({})
+        ways.apart.empty()
+        ways.wide.empty()
+        ways
+    }
+
+    /// The way from the owed `place` to `asked`, asked from outside, as it is looked for now.
+    fn way_found(place: int, asked: int) -> EngineWay {
+        if !self.owed.open.get().is_empty() ||
+            place >= asked ||
+            asked >= self.laid_count() ||
+            self.led_to(place, asked) { return .Unknown }
+        let ways = self.ways_to(asked)
+        if ways.apart.has(place) { return .Apart }
+        if ways.wide.has(place) || ways.spent.get() * WAYS_SHARE > self.looks_most() { return .Unknown }
+        let up = self.looked_up(place, asked, ways)
+        for m in up.met { ways.seen.drop(m) }
+        match up.way {
+            .Found -> {},
+            .Apart -> ways.apart.put_all(up.met),
+            .Unknown -> { let _ = ways.wide.put(place) },
+        }
+        up.way
+    }
+
+    /// The way from `place` to `asked` looked for up through all that read it, each `ways` has `seen` told in what it met.
+    fn looked_up(place: int, asked: int, ways: EngineWays) -> EngineLookedUp {
+        let turn = self.turn_of(asked)
+        // each met, and which of them it asks
+        mut met = [place]
+        mut asks = [0]
+        ways.seen.put(place)
+        mut at = 0
+        mut spent = 0
+        // one learned over the columns has no asker to be led by
+        mut beyond = false
+        while at < met.length && spent < WAY_MOST {
+            let readers = self.readers_of(met[at])
+            spent = spent + readers.length + 1
+            if !self.looked(readers.length + 1) { return EngineLookedUp { way: .Unknown, met: met } }
+            for r in readers {
+                if ways.seen.has(r) || ways.apart.has(r) || self.turn_of(r) > turn { continue }
+                if r > asked {
+                    beyond = true
+                    continue
+                }
+                if ways.by.get().has(r) || r >= ways.first.get() && self.laid_under(r, asked) {
+                    ways.known(r, at, met, asks)
+                    ways.spent.set(ways.spent.get() + spent)
+                    return EngineLookedUp { way: .Found, met: met }
+                }
+                met.push(r)
+                asks.push(at)
+                ways.seen.put(r)
+            }
+            at = at + 1
+        }
+        ways.spent.set(ways.spent.get() + spent)
+        EngineLookedUp { way: if beyond || at < met.length { .Unknown } else { .Apart }, met: met }
+    }
+}

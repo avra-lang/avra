@@ -1,0 +1,75 @@
+//! WHERE A LINT'S FINDING STANDS, as a writer accepts it: `// LICENSED <module>.<lint>: why` right above its line, or above
+//! the statement it is in, accepts that one. A package that keeps an `owed.toml`, be it empty, has every other refused, but in
+//! the declarations the list names under the lint; one that keeps none is only told. A name listed under a lint that finds
+//! nothing in it is refused, so a list only shrinks.
+//!
+//! COST: none where nothing is found; else a finding reads the lines above it and its own item's tree, and the list is read
+//! once a package.
+use @std.engine.files.{file_text}
+use @std.syntax.{SyntaxPiece, SyntaxTree}
+use @std.text.{LineStarts}
+use avra.{AvraFn_, parse_avra_rule_id_fn_, parse_avra_rule_id_stmt}
+use items.{AvraItemKind, AvraSaid, AvraSpan, read_tree}
+use owed.{OWED, AvraPackage as OwingPackage}
+use package.{AvraPackage}
+use voices.{avra_voice}
+use features.quotes.lint_findings.{AvraLintFound, AvraLintPlaced}
+
+/// What a lint found, `x`, with the declaration it is in, of the item of `pieces` it stands in; none where a licence stands
+/// for it over its line, or over the statement holding it.
+export fn sited(x: AvraLintFound, text: string, lines: LineStarts, pieces: List<SyntaxPiece>) -> AvraLintFound? {
+    let at = x.said.span.from
+    let p? = pieces.find((p) -> p.item.from <= at && at < p.item.to) else { return x }
+    let inside = at - p.item.from
+    let held = nodes_over(p.tree, inside).find((e) -> p.tree.rule_of(e) == parse_avra_rule_id_stmt)
+    let begins = if held == null { at } else { p.item.from + p.tree.span_of(held!)!.from }
+    let kind = x.said.voice.kind?.word ?? ""
+    if [at, begins].any((o) -> licence_over(text, lines, lines.line_of(o), kind)) { return null }
+    x with { owner: owner_over(p.tree, inside) }
+}
+
+/// Whether the run of licences right above the line `line` of `text` holds one for `kind`, its reason written.
+fn licence_over(text: string, lines: LineStarts, line: int, kind: string) -> bool {
+    if line == 0 { return false }
+    let written = text.substring(lines.starts[line - 1], lines.starts[line]).trim()
+    if !written.starts_with(LICENCE) { return false }
+    let own = "${LICENCE}${kind}:"
+    if written.starts_with(own) && written.length > own.length { return true }
+    licence_over(text, lines, line - 1, kind)
+}
+
+/// What a licence begins with.
+const LICENCE: string = "// LICENSED "
+
+/// The nodes of `t` that hold the offset `at`, innermost first.
+fn nodes_over(t: SyntaxTree, at: int) -> List<int> {
+    [e for e in 0..t.count() if t.rule_of(e) != null for s in [t.span_of(e)] if s != null && s!.from <= at && at < s!.to]
+}
+
+/// The declaration of the item tree `t` that holds the offset `at`, as a list of what is owed names it: a method after its
+/// type; none for a statement of the program.
+fn owner_over(t: SyntaxTree, at: int) -> string? {
+    let over = nodes_over(t, at)
+    let named = read_tree(t).items.first()?.face?.declared
+    if named?.kind != AvraItemKind.Impl { return named?.name }
+    let method? = over.filter((e) -> t.rule_of(e) == parse_avra_rule_id_fn_).last() else { return named?.name }
+    "${named?.name ?? ""}.${AvraFn_ { tree: t, at: method }.word()?.written() ?? ""}"
+}
+
+export impl AvraPackage {
+    /// Whether this package lists what it owes, be the list empty: what a lint finds in it is refused then, and told alone in
+    /// any other, so a lint new to a package breaks no build of it.
+    fn lints_refuse() -> bool { file_text(self.file(OWED)) != null }
+
+    /// Those of `found` this package does not owe.
+    fn unowed(found: List<AvraLintPlaced>) -> List<AvraLintPlaced> {
+        if found.is_empty() { return [] }
+        let owing = self.owing()
+        found.filter((f) -> !owing.any((o) -> o.name == f.owner && o.law == f.kind()))
+    }
+
+    /// Each name this package owes under a lint that finds nothing in it: a law's own names are the law's to refuse.
+    fn lints_paid(found: List<AvraLintPlaced>) -> List<AvraSaid> {
+        [AvraSaid { span: AvraSpan { from: 0, to: 0 }, voice: o.idle() } for o in self.owing() if avra_voice(o.law) == null && !found.any((f) -> f.owner == o.name && f.kind() == o.law)]
+    }
+}

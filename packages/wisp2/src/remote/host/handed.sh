@@ -20,7 +20,7 @@ answers_let_go() { # <file>
 # The own store <dir> of a landing's line given links to the trunk's root as the pool laid it here and to nothing else, so all that
 # lies beyond it is what the line worked out. Where no list of that root stands it begins as one beside does. Its `root` says which one the
 # line's own compiler opens, which is another where that keeps answers in another form than the trunk's.
-begun_line() { # <dir>
+begun_line() { # <dir> <lane>
   local r n k=$STORE/wisp2-build/${1##*/line-}/avra3
   if [ ! -s "$1/root" ] && [ -x "$k" ]; then
     r=$(root_of "$k"); [ -z "$r" ] || { mkdir -p "$1/store/engine3/$r/segments" "$1/store/engine3/$r/blobs" && echo "$r" > "$1/root"; }
@@ -30,8 +30,8 @@ begun_line() { # <dir>
     # its root was let go of for room, so what is said of it holds no more
     find "$1" -maxdepth 1 \( -name over -o -name names -o -name handed.names \) -delete
   fi
-  r=$(root_of "$(given)"); n=$(names_of "$r")
-  [ -n "$n" ] && [ ! -e "$1/store/engine3/$r/beside" ] && with_lock "$1/said" "$SELF" linked_line "$1" "$r" "$n" || begun_beside "$1"
+  r=$(root_of "$(given "$2")"); n=$(names_of "$r")
+  [ -n "$n" ] && [ ! -e "$1/store/engine3/$r/beside" ] && with_lock "$1/said" "$SELF" linked_line "$1" "$r" "$n" || begun_beside "$1" "$2"
 }
 # What the line's store <store> holds beyond the trunk's root it was begun from, all of it worked out by that line, put for every
 # runner of it, and told as the name it went up by, its root and its MB. A segment still written is left out after ANSWERS_S. It is

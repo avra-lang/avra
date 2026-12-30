@@ -5,8 +5,13 @@
 //! of each package, through one door, `AvraPackage.checked`, and reads no definition of its own. Each package is judged
 //! in an engine of its own (`apart`), its generators' runner standing around the whole of that run.
 use @std.avra.features.annotations.generated.{AvraRunner, generating}
+use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.shape.{MANIFEST}
 use @std.avra.homes.{PRELUDE}
+use @std.avra.items.{AvraSpan}
+use @std.avra.features.quotes.lint_findings.{AvraLintPlaced, AvraPackage as LintingPackage}
+use @std.avra.features.quotes.lint_sites.{AvraPackage as SitedPackage}
+use @std.avra.features.quotes.lints.{LINTS}
 use @std.avra.package.{AvraPackage, SOURCES, VERBS}
 use @std.engine.apart.{apart}
 use @std.engine.deal.{EngineDeal}
@@ -17,7 +22,7 @@ use @std.engine.store.{EngineStore}
 use asked.{lone_placed, manifest_home, stands_nowhere, told_at}
 use runtime_fit.{runtime_fitting}
 use work.{BEAT_MS, BETWEEN_TWO, absolute, floor_placed, kept_then_laid, kept_wrong}
-use @std.io.{exists, is_dir, is_file, list_dir}
+use @std.io.{exists, is_dir, is_file, list_dir, read_text, write_text}
 use @std.path.{dir_of, joined_path}
 use @std.process.spent.{spent_by_now}
 use @std.time.{now_ms}
@@ -39,6 +44,9 @@ export type CheckReport = {
     said: List<string>,
     meant: int,
     warned: List<string>,
+    /// What the lints found, each as told, and each place one has something to write.
+    linted: List<string>,
+    offered: List<CheckOffer>,
     packages: int,
     files: int,
     unbroken: int,
@@ -52,7 +60,7 @@ export type CheckReport = {
 impl CheckReport {
     /// This report as one line.
     fn summary() -> string {
-        "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused${if self.meant == 0 { "" } else { ", ${self.meant} refused as meant" }}${if self.warned.is_empty() { "" } else { ", ${self.warned.length} warned" }} — ${self.ms} ms, ${self.worked} worked"
+        "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused${if self.meant == 0 { "" } else { ", ${self.meant} refused as meant" }}${if self.warned.is_empty() { "" } else { ", ${self.warned.length} warned" }}${if self.linted.is_empty() { "" } else { ", ${self.linted.length} linted" }} — ${self.ms} ms, ${self.worked} worked"
     }
 
     /// The exact counts `--counts` says: the packages and files judged, how many read unbroken, how many refused, how
@@ -62,11 +70,51 @@ impl CheckReport {
     }
 }
 
+/// What a lint offers: the file, where in it, and what to write there.
+export type CheckOffer = { at: string, span: AvraSpan, text: string }
+
+/// The files `offers` are for, each written with those of them that stand apart, the first at a place taken: how many were
+/// written, and each file that could not be.
+export fn offers_written(offers: List<CheckOffer>) -> Result<int, string> {
+    mut wrote = 0
+    for file, own in offers.grouped_by(it.at) {
+        let text = read_text(file) catch { fail unwritten(file) }
+        mut out = ""
+        mut at = 0
+        for o in own.sorted_by_key((o) -> o.span.from) {
+            if o.span.from < at { continue }
+            out = out + text.substring(at, o.span.from) + o.text
+            at = o.span.to
+            wrote = wrote + 1
+        }
+        match write_text(file, out + text.substring(at, text.length)) {
+            .Ok(_) -> {},
+            .Err(_) -> { fail unwritten(file) },
+        }
+    }
+    .Ok(wrote)
+}
+
+fn unwritten(file: string) -> string { "${file} cannot be written" }
+
+/// The offers of what lints found in the package at `root`.
+fn offered(root: string, found: List<AvraLintPlaced>) -> List<CheckOffer> {
+    [CheckOffer {
+        at: joined_path(root, f.said.file.file.path()),
+        span: f.said.span,
+        text: f.becomes!,
+    } for f in found if f.becomes != null]
+}
+
 /// What one package came to.
 type CheckedPackage = {
     said: List<string>,
     meant: int = 0,
     warned: List<string>,
+    linted: List<string>,
+    offered: List<CheckOffer>,
+    /// Why some of the lints every check asks is asked of nothing.
+    unasked: List<string>,
     files: int,
     unbroken: int,
     worked: int,
@@ -163,9 +211,11 @@ export fn checked_at(
     )
     let each = match deal { .Listed -> last_first(found), .Reversed -> found }
     CheckReport {
-        said: each.flat_map(it.said),
+        said: each.flat_map(it.unasked).distinct().concat(each.flat_map(it.said)),
         meant: each.map(it.meant).sum(),
         warned: each.flat_map(it.warned),
+        linted: each.flat_map(it.linted),
+        offered: each.flat_map(it.offered),
         packages: roots.length,
         files: each.map(it.files).sum(),
         unbroken: each.map(it.unbroken).sum(),
@@ -282,9 +332,11 @@ fn checked_lone(
         lays,
     )
     CheckReport {
-        said: each.flat_map(it.said),
+        said: each.flat_map(it.unasked).distinct().concat(each.flat_map(it.said)),
         meant: each.map(it.meant).sum(),
         warned: each.flat_map(it.warned),
+        linted: each.flat_map(it.linted),
+        offered: each.flat_map(it.offered),
         packages: 1,
         files: each.map(it.files).sum(),
         unbroken: each.map(it.unbroken).sum(),
@@ -297,13 +349,18 @@ fn checked_lone(
 /// The lone file `file` judged in the engine in force.
 fn checked_lone_one(file: string, std: string) -> CheckedPackage {
     let p = lone_placed(file, std)
+    lints_beside(p, std)
     in_force().kept_places_left()
     let before = in_force().worked().length
     let said = p.checked().map(it.told())
     let warned = p.warned_whole().concat(p.links_warned()).map(it.told())
+    let linted = p.linted()
     CheckedPackage {
+        unasked: AvraPackage { name: LINTS }.lints_unasked(),
         said: said,
         warned: warned,
+        linted: linted.map(it.told),
+        offered: offered(dir_of(file), linted),
         files: p.listed().length,
         unbroken: p.unbroken(),
         worked: in_force().worked().length - before,
@@ -318,19 +375,32 @@ fn checked_one(root: string, std: string) -> CheckedPackage {
     let p = AvraPackage.lying_at(named_at(root) ?? root.split("/").last() ?? root, root)
     for n in sources_at(root) { p.admit(n) }
     p.place_reached(std)
+    lints_beside(p, std)
     in_force().kept_places_left()
     let before = in_force().worked().length
     let held = held_to_words(root, p.name, p.checked())
     let warned = p.warned_whole().concat(p.links_warned()).map(it.told())
+    let found = p.linted()
+    let standing = p.unowed(found)
+    let refused = if p.lints_refuse() { standing.map(it.refusal().told) } else { [] }
     CheckedPackage {
-        said: held.said,
+        unasked: AvraPackage { name: LINTS }.lints_unasked(),
+        said: held.said.concat(refused).concat(p.manifest_placed(p.lints_paid(found)).map(it.told())),
         meant: held.meant,
         warned: warned,
+        linted: if refused.is_empty() { standing.map(it.told) } else { [] },
+        offered: offered(root, standing),
         files: p.listed().length,
         unbroken: p.unbroken(),
         worked: in_force().worked().length - before,
         wrong: kept_answers_wrong(),
     }
+}
+
+/// Places the lints every check asks beside `p`, alone: a lint is read off its own file.
+fn lints_beside(p: AvraPackage, std: string) {
+    let at = joined_path(std, LINTS_DIR)
+    if p.name != LINTS && is_dir(at) { let _ = AvraPackage.lying_at(LINTS, at) }
 }
 
 /// Each kept answer sampled again that is not what it was kept as, as a person reads it.
@@ -340,6 +410,9 @@ fn kept_answers_wrong() -> List<string> { in_force().audited(AUDITED, AUDIT_MS).
 const AUDITED: int = 1
 
 const AUDIT_MS: int = 30
+
+/// The package of the lints every check asks, under the std root.
+const LINTS_DIR: string = "std-lints"
 
 /// Every directory at or below `dir` holding a manifest, `dir` among them: hidden directories and build output never
 /// entered.

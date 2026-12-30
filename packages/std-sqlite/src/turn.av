@@ -71,6 +71,7 @@ impl Turn {
     /// Whether this task has the turn, taken where nobody has it. Where another does, `waited` is asked next.
     fn got() -> bool {
         let me = avra_task_id()
+        if self.owner.get() != avra_sqlite_pid() { self.crossed(me) }
         if self.holder.get() == nobody { self.holder.set(me) }
         self.holder.get() == me
     }
@@ -112,7 +113,6 @@ impl Turn {
     /// is given. The one that passes it on names the next holder, so no task that asks later comes between.
     fn waited(patience: int? = null) -> Result<int, SqlError> {
         let limit = patience ?? self.patience.get()
-        if self.owner.get() != avra_sqlite_pid() { return self.taken_anew() }
         if ctx.turn_of == self.holder.get() { fail held_above(self.holder.get()) }
         if limit > 0 {
             avra_wait_gate(self.lined(), 0, avra_task_id())
@@ -127,13 +127,14 @@ impl Turn {
         0
     }
 
-    /// The turn taken in a process its holder was not copied into.
-    fn taken_anew() -> Result<int, SqlError> {
+    /// This process's own turn from its first asking on: a fork copies the task that forked alone, so the turn is still
+    /// that one's where it had it, and nobody's where another did.
+    fn crossed(me: int) {
         self.owner.set(avra_sqlite_pid())
         self.line.set(null)
+        if self.holder.get() == me { return }
         self.kept.set(0)
-        self.holder.set(avra_task_id())
-        0
+        self.holder.set(nobody)
     }
 
     /// Where the others wait.

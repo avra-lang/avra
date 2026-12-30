@@ -1,56 +1,99 @@
 //! WHAT A MODULE CARRIES TO INLINE beside the units it defines, and what stands one call past that.
-use @std.native.{CodeReached, codes_handed}
-use objects.{CarriedUnit, ObjectKind, ProgramUnit, UnitCode, body_of, level, unit_face}
+use @std.engine.marks.{question}
+use @std.native.{CodeReached, called_in_line, codes_handed, emit_index, never_taken_in}
+use emits.{emission}
+use objects.{CarriedUnit, ObjectKind, ProgramUnit, UnitCode, body_of, level, module_made, unit_face}
 use quiet.{called_in}
+use seconds.{takes_beside, unit_takes}
 
 /// The small bodies a unit carries, and those one call `past` them, which its module defines none of.
 export type UnitRiders = { carried: List<CarriedUnit>, past: List<CarriedUnit> }
 
-/// THE UNITS THE MODULE OF `u`, whose code is `own`, CARRIES TO INLINE, as a link would import them: each small one it
-/// calls, or hands as a closure to one it carries, and each small one those do, out to `CARRIED_DEPTH` calls and
-/// `CARRIED_MOST` units. Each is still defined in its own module alone, so an edit of one emits anew what carries it, and
-/// the program runs as fast as one module. None where nothing is optimized: no call is inlined there, and an edit emits its
-/// own unit alone; and none where its own body runs once, which no inlining pays for. No list where one hears what the spot
-/// of `u` does not name. Those one call past them, as many again at most, are told beside them for its print alone, but one that
-/// hears what the spot does not name.
+/// THE UNITS THE MODULE OF `u`, whose code is `own`, CARRIES TO INLINE, as a link would import them: each small one it calls,
+/// or hands as a closure to one it carries, and each small one those do, out to `CARRIED_DEPTH` calls and `CARRIED_MOST`
+/// units; one too long to be taken in is carried only where a call of it may be laid in line. Each is still defined in its own
+/// module alone, so an edit of one emits anew what carries it, and the program runs as fast as one module. None where nothing
+/// is optimized: no call is inlined there, and an edit emits its own unit alone; and none where its own body runs once, which
+/// no inlining pays for. No list where one hears what the spot of `u` does not name. Those one call past them, as many again
+/// at most, are told beside them for its print alone, but one that hears what the spot does not name; none where an image of
+/// `kind` notes nothing, for there nobody reads that print.
 export fn carried_by(u: ProgramUnit, own: UnitCode, kind: ObjectKind) -> UnitRiders? {
     if level(kind) == 0 || body_of(own.unit).once { return UnitRiders { carried: [], past: [] } }
     mut taken: List<CarriedUnit> = []
     mut past: List<CarriedUnit> = []
     mut seen: Map<string, bool> = {}
     seen.set(own.unit.symbol.spelled(), true)
-    mut rides: Map<string, bool> = {}
+    mut rides: Map<string, UnitCode> = {}
+    mut in_line: Map<string, bool> = {}
     mut layer = [own]
     for depth in 0..CARRIED_DEPTH + 1 {
         mut next: List<UnitCode> = []
         for c in layer {
+            let deep = in_line.has(c.unit.symbol.spelled())
+            let here = if deep { [] } else { called_in_line(c.unit.ins) }
             for r in called_in(c.unit)
                 .map((n) -> CodeReached { code: n })
                 .concat(codes_handed(c.unit.ins)) {
                 let n = r.code
-                if seen.has(n) || r.to != null && !rides.has(r.to!) { continue }
-                seen.set(n, true)
+                if r.to != null && !rides.has(r.to!) { continue }
+                let laid = deep || r.to != null || here.contains(n)
+                if seen.has(n) {
+                    // one met before it was known to be laid in line is met again, for what it calls may be laid with it
+                    let held = rides.get(n)
+                    if held == null || !laid || in_line.has(n) { continue }
+                    in_line.set(n, true)
+                    next.push(held!)
+                    continue
+                }
                 let at? = c.named.get(n) else { continue }
                 let called = u.beside(at)
                 if depth == CARRIED_DEPTH || taken.length >= CARRIED_MOST {
+                    if !kind.noted { return UnitRiders { carried: taken, past: past } }
                     if past.length >= CARRIED_MOST { return UnitRiders { carried: taken, past: past } }
-                    if called.told(unit_face)?.rides ?? false {
+                    seen.set(n, true)
+                    if rides_along(called, laid, kind) ?? false {
                         let code = called.told((c) -> c.heard())
                         if code != null { past.push(CarriedUnit { by: called, code: code! }) }
                     }
                     continue
                 }
-                let face? = called.told(unit_face) else { return null }
-                if !face.rides { continue }
+                let along? = rides_along(called, laid, kind) else { return null }
+                if !along { continue }
+                seen.set(n, true)
+                if laid { in_line.set(n, true) }
                 let code? = called.told((c) -> c.heard()) else { return null }
                 taken.push(CarriedUnit { by: called, code: code })
-                rides.set(n, true)
+                rides.set(n, code)
                 next.push(code)
             }
         }
         layer = next
     }
     UnitRiders { carried: taken, past: past }
+}
+
+/// Whether `u` may ride along in an image of `kind`: it is small, and not too long to be taken in but where it may be `laid` where
+/// it is called, before LLVM counts it. None where it hears what its spot does not name.
+fn rides_along(u: ProgramUnit, laid: bool, kind: ObjectKind) -> bool? {
+    let face? = u.told(unit_face) else { return null }
+    if !face.rides { return false }
+    if laid { return true }
+    let long? = u.told((c) -> long_written(c, kind)) else { return null }
+    !long
+}
+
+/// Whether the body of `u`, written alone for an image of `kind`, is too long for any caller to take in: a word of it alone, so
+/// an edit that leaves it moves nothing of who calls it. One with a second entry is not, for a caller's module lays that one
+/// however long it is; nor is one that cannot be written, whoever writes it saying why. None where it hears what its spot does
+/// not name.
+@question
+fn long_written(u: ProgramUnit, kind: ObjectKind) -> bool? {
+    let _ = emission()
+    let own? = u.heard() else { return null }
+    if unit_takes(own.unit).any(it) { return false }
+    let w? = u.holding(own, []) else { return null }
+    let m = module_made([w], takes_beside([w]), u.at == null, kind)
+    never_taken_in(m.lowered, emit_index(m.lowered), m.owned, kind.image.target()) catch _why -> false
 }
 
 /// How many calls deep, how many bodies, and how many instructions a body a unit carries may be.

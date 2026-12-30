@@ -1,26 +1,14 @@
 //! `@std/db` — a record type IS the schema. `@model` reads a
 //! declaration's fields (their names, their shapes, their marks) and
 //! answers the table DDL and the typed CRUD that agree with it —
-//! never a second, hand-kept schema description. It answers both the
-//! generated code AND the declaration's own contract in one `Declared`
-//! value: `made` is the `impl`, `problems` is every way the shape
-//! breaks the model law, spoken at the declaration itself.
-//!
-//!     use @std.db.{model}
-//!     use @std.sqlite.{Db}
-//!
-//!     @model
-//!     type User = {
-//!         id: int = 0
-//!         @unique email: string
-//!         name: string
-//!     }
+//! never a second, hand-kept schema description.
 //!
 //! Every model's FIRST field is `id: int = 0` — the primary key SQLite
 //! mints, held in the type itself so a found row and an inserted one
-//! are the same shape. A model that holds no link also declares its
+//! are the same shape. A model also declares its
 //! DRAFT, `UserDraft`: what a create is handed — every field but the key
-//! and the columns the store sets, defaults and field rules kept, read
+//! and the columns the store sets, defaults and field rules kept, a link
+//! by its key under its column's name (`author_id`), read
 //! from a body by the same rules — and a draft's `insert(db)` answers
 //! the row the database holds, under the key it named.
 //!
@@ -39,10 +27,6 @@
 //! `@index(absent: done_at) due` the rows whose `done_at` is null,
 //! `present: done_at` the rest. Every index ends in the row's key, so
 //! `@index(absent: done_at) board` walks a board's open rows in key order.
-//!
-//! Stands ALONE with `@std/meta`, per CLAUDE.md's derive-isolation law
-//! — the file that types this trait must not also carry code the
-//! annotated file's own names could shadow.
 use @std.meta.{
     Type,
     Field,
@@ -58,7 +42,6 @@ use @std.meta.{
     name,
     literal,
     type_named,
-    type_exported,
     stored_scalar,
     flat,
     flat_field,
@@ -115,16 +98,18 @@ use @std.validate.{
 }
 use @std.time.{now}
 use apply.{MigrationEntry, MigrateError, claim_table, grown, lifted}
+use draft.{drafts}
 use reads.{read_noted}
 use shape.{ColumnFacts, Index, Only, Shape, create_sql, index_line, quoted, shape_text}
 use scope.{Where, scope_clause, scope_text, scope_args}
-use error.{ModelError, UniqueField, or_attributed, or_invalid, modeled, parent_of, removed}
+use error.{ModelError, UniqueField, linked, or_attributed, or_invalid, modeled, parent_of, removed}
 
 /// The phantom a one-to-many relation is held as. `cards: Many<Card>`
 /// stores nothing: the derive reads the rows through the child's own link
 /// (`board.cards(db)`), so the field only says which children a parent has.
 export type Many<T> = {}
 
+/// What `@model` derives of a record: its table, and the reads and writes of its rows.
 export trait Model {
     static fn derive(t: Type) -> List<Directive> {
         let read = stripped(t, claimed(t))
@@ -143,13 +128,6 @@ export trait Model {
     static fn marks(t: Type) -> List<string> { ["unique", "index", "soft_delete", "auto", "cascade", "set_null", "via", "renamed_from"] }
 }
 
-/// `@model` — the library's own name for `@derive(Model)`, so the
-/// declaration reads as what it is rather than a trait a reader has
-/// to look up. `made` is the generated `impl`, built even over a
-/// shape `problems` refuses (the `impl` it builds may be one nothing
-/// should call, but it never traps the compiler on a shape it was
-/// never built for) — `problems` is what actually stops the build,
-/// spoken as real diagnostics at the declaration itself.
 /// `@unique(a, b, …)` on a `@model` type: no two rows hold the same values in those fields together —
 /// a key over several columns, declared on the model itself. Its fields are the type's own, named
 /// bare and checked where they're written; each must be a column the model stores, and named once.
@@ -181,6 +159,24 @@ fn model_keys(t: Type) -> List<List<string>> { [a.args for a in t.annotations if
 /// Whether a word declares an index: `@unique` or `@index`.
 fn indexing(word: string) -> bool { word == "unique" || word == "index" }
 
+/// A record as a table: `@model` gives it `create_table`, `find` and `all`, a value of it `insert`, `update` and `remove`, and
+/// refuses, where the record is written, a shape no table has.
+///
+/// ```avra
+/// use @std.db.{model}
+/// use @std.db.error.{ModelError, modeled}
+/// use @std.sqlite.{Db}
+///
+/// @model
+/// type User = { id: int = 0, @unique email: string, name: string }
+///
+/// fn renamed(db: Db) -> Result<User, ModelError> {
+///     let _ = modeled(User.create_table(db))?
+///     let user = User { email: "ada@example.com", name: "Ada" }.insert(db)?
+///     let _ = (user with { name: "Ada L" }).update(db)?
+///     modeled(User.find(db, user.id))? ?? user
+/// }
+/// ```
 export fn model(t: Type) -> Declared {
     Declared { made: Model.derive(t), problems: shape_problems(t) }
 }
@@ -193,6 +189,7 @@ fn shape_problems(t: Type) -> List<Diagnostic> {
     [soft_delete_kind(f) for f in t.fields if is_mark(f, "soft_delete") && !nullable_int(f.kind)]
         .concat([auto_kind(f) for f in t.fields if is_mark(f, "auto") && !plain_int(f.kind)])
         .concat([not_stored(f) for f in t.fields if unheld(f)])
+        .concat([many_unlinked(t, f) for f in t.fields if is_many(f) && !linked_back(t, f)])
         .concat(
             [p for f in non_id_fields(t) for m in f.marks if indexing(m.name) for p in mark_problems(t, f, m)],
         )
@@ -313,6 +310,17 @@ fn not_stored(f: Field) -> Diagnostic {
     }
 }
 
+fn many_unlinked(t: Type, f: Field) -> Diagnostic {
+    let child = many_child(f) ?? f.ty
+    let ours = links_back(t, f) ?? []
+    refuse_as_at(
+        "many_unlinked",
+        f.at,
+        "`${f.name}` holds the rows of `${child}` linked to `${t.name}` by one link, and `${child}` declares ${if ours.is_empty() { "none" } else { ours.map("`${it}`").join(" and ") }}",
+        if ours.is_empty() { "declare the link on `${child}`: a field of type `${t.name}`" } else { "say which: `@via(${ours[0]}) ${f.name}: ${f.ty}`" },
+    )
+}
+
 /// A flat type whose one value is itself nullable: absence would be spelled
 /// twice, by the field and by the value inside it.
 fn flat_over_nullable(k: Kind) -> bool {
@@ -336,7 +344,8 @@ fn unstored_record(k: Kind) -> bool {
 /// The name of a `@model` record, or null when the name is not one.
 fn link_target_name(n: string) -> string? {
     let t? = type_named(n) else { return null }
-    if t.annotations.any(marks(it, model)) { return n }
+    // a type served by another library's mark is a model too
+    if t.annotations.any(marks(it, model) || it.name == "crud") { return n }
     null
 }
 
@@ -397,7 +406,7 @@ fn is_int_kind(k: Kind) -> bool {
 /// shape it was never built for. `shape_problems` is what SPEAKS the
 /// refusal; this is what stops a second, silent, unrelated pile of
 /// errors from speaking over it.
-fn shape_ok(t: Type) -> bool { t.variants.is_empty() && has_id_field(t) && shape_problems(t).is_empty() }
+export fn shape_ok(t: Type) -> bool { t.variants.is_empty() && has_id_field(t) && shape_problems(t).is_empty() }
 
 /// The annotations a model owns — its marks and its own — which are no
 /// rule of the validation it brings.
@@ -409,89 +418,16 @@ fn checks(t: Type) -> Decls {
     checker(t)
 }
 
-/// The type read from a body by the same rules: one door in. A model that
-/// holds links has no whole wire shape yet: its link travels as a key and
-/// the parent is fetched after, which the body alone cannot do, so it
-/// derives no decoder until the key-carrying projection exists.
+/// The type read from a body by the same rules: one door in. A model in
+/// a relation has none: its link travels as a key and the parent is read
+/// after, so a body is its draft (`in_row`), never a whole row.
 fn decodes(t: Type) -> Decls {
     if !decoded(t) { return quote { impl ${t} { } } }
     decoder(t)
 }
 
-/// Whether the model is read from a body: a shape the model law takes, holding no link.
-fn decoded(t: Type) -> bool { shape_ok(t) && !t.fields.any(link_target(it) != null || is_many(it)) }
-
-// ── The draft: what a create is handed. ──
-
-/// The record a create takes: `Todo`'s is `TodoDraft`, exported exactly when its model is.
-export fn draft_name(t: Type) -> string { "${t.name}Draft" }
-
-/// The fields a create is handed: every column but the key and the ones the store sets.
-fn drafted_fields(t: Type) -> List<Field> { [f for f in written_fields(t) if !is_mark(f, "soft_delete")] }
-
-/// The draft as the validate derive reads it: the drafted fields, each with its own rules. The
-/// model's own rules judge the whole row, so they run where the draft becomes one, at its insert.
-fn draft_of(read: Type) -> Type { read with { name: draft_name(read), fields: drafted_fields(read), annotations: [] } }
-
-/// The model's draft, declared beside it: none for a model no body is read as.
-fn drafts(t: Type, read: Type) -> List<Directive> {
-    if !decoded(t) { return [] }
-    [declares(draft_name(t), t.at, drafted(t, read))]
-}
-
-/// The draft declared, read by the model's field rules, and stored as a row of the model.
-fn drafted(t: Type, read: Type) -> Decls {
-    let d = draft_of(read)
-    quote {
-        ${draft_type(d, type_exported(t.module, t.name) != null)}
-        ${decoder(d)}
-        impl ${draft_name(t)} {
-            /// The draft stored as a new row within `scope` (none: unheld), by the model's own
-            /// rules: the row the database holds, its key the one it named.
-            fn insert(db: Db, scope: Where? = null) -> Result<${t}, ModelError> {
-                let row = ${draft_row(t)}
-                row.in_scope(scope).insert(db)
-            }
-        }
-    }
-}
-
-fn draft_type(d: Type, exported: bool) -> Decls {
-    let fields = [draft_field(f) for f in d.fields]
-    if exported { return quote { export type ${d.name} = { ..${fields} } } }
-    quote { type ${d.name} = { ..${fields} } }
-}
-
-/// One drafted field as the draft declares it, its default kept.
-fn draft_field(f: Field) -> Decls {
-    if f.default == null { return quote { type _ = { ${f.name}: ${f.ty} } } }
-    quote { type _ = { ${f.name}: ${f.ty} = ${f.default!} } }
-}
-
-/// The row a draft becomes: its own fields, and the store's own left to the insert.
-fn draft_row(t: Type) -> Code {
-    let inits = [assigned_init(f) for f in t.fields if assigned(f)].concat(
-        [drafted_init(f) for f in drafted_fields(t)],
-    )
-    quote { ${t} { ..${inits} } }
-}
-
-fn drafted_init(f: Field) -> Code { quote { Init { ${f.name}: self.${f.name} } } }
-
-/// A field the store sets: the key, and an `@auto` stamp or a `@soft_delete` mark that declares
-/// no default. The insert binds none of them from the row and answers what it stored.
-fn assigned(f: Field) -> bool { f.name == "id" || !f.defaulted && (is_mark(f, "auto") || is_mark(f, "soft_delete")) }
-
-/// What an assigned field holds until the insert answers the stored row: nothing it reads.
-fn assigned_init(f: Field) -> Code { quote { Init { ${f.name}: ${unstored(f.kind)} } } }
-
-fn unstored(k: Kind) -> Code {
-    match k {
-        .Opt(_) -> quote { null },
-        .Named(n, _) -> flat_made(n, quote { 0 }),
-        rest -> quote { 0 },
-    }
-}
+/// Whether a body is read as the whole row: a shape the model law takes, in no relation.
+fn decoded(t: Type) -> bool { shape_ok(t) && !linking(t) }
 
 fn generated(t: Type) -> Decls {
     if !shape_ok(t) { return quote { impl ${t} { } } }
@@ -580,7 +516,7 @@ fn generated(t: Type) -> Decls {
 
 /// The columns a request writes: every one but the key and the ones the
 /// database sets.
-fn written_fields(t: Type) -> List<Field> { [f for f in non_id_fields(t) if !is_mark(f, "auto") && !is_many(f)] }
+export fn written_fields(t: Type) -> List<Field> { [f for f in non_id_fields(t) if !is_mark(f, "auto") && !is_many(f)] }
 
 /// The columns an insert writes: the written ones, and each `@auto` column, which
 /// is bound from the program's clock rather than left to a SQL default.
@@ -591,7 +527,7 @@ fn inserted_fields(t: Type) -> List<Field> { [f for f in non_id_fields(t) if !is
 // the other end: no column, an accessor over the child's link. ──
 
 /// The model a link field points at, null for any other field.
-fn link_target(f: Field) -> string? {
+export fn link_target(f: Field) -> string? {
     match f.kind {
         .Named(n, args) or .Opt(.Named(n, args)) -> if n != "Many" && args.is_empty() { link_target_name(n) } else { null },
         rest -> null,
@@ -600,7 +536,14 @@ fn link_target(f: Field) -> string? {
 
 fn links(t: Type) -> List<Field> { [f for f in t.fields if link_target(f) != null] }
 
-fn is_many(f: Field) -> bool {
+/// Whether a model stands in a relation, at either end: a body is then its draft alone, never a whole row.
+export fn linking(t: Type) -> bool { t.fields.any(is_link(it) || is_many(it)) }
+
+/// Whether a field is a link to another model.
+export fn is_link(f: Field) -> bool { link_target(f) != null }
+
+/// Whether a field is the other end of a link, which no column holds.
+export fn is_many(f: Field) -> bool {
     match f.kind { .Named(n, args) -> n == "Many" && args.length == 1, rest -> false }
 }
 
@@ -608,7 +551,7 @@ fn is_many(f: Field) -> bool {
 fn stored(t: Type) -> List<Field> { [f for f in t.fields if !is_many(f)] }
 
 /// The column a field is stored in: a link's key, else the field's own name.
-fn column_of(f: Field) -> string {
+export fn column_of(f: Field) -> string {
     if link_target(f) != null { return "${f.name}_id" }
     f.name
 }
@@ -623,7 +566,7 @@ fn cache_stmt(f: Field) -> Stmts {
     }
 }
 
-fn is_mark(f: Field, word: string) -> bool { f.marks.any(it.name == word) }
+export fn is_mark(f: Field, word: string) -> bool { f.marks.any(it.name == word) }
 
 fn soft_field(t: Type) -> Field? { t.fields.find(is_mark(it, "soft_delete")) }
 
@@ -684,7 +627,7 @@ fn param_default(f: Field) -> Code {
 /// The columns whose `where` seat is a generated filter enum.
 fn filtered_fields(t: Type) -> List<Field> { if shape_ok(t) { [f for f in t.fields if nullable(f.kind)] } else { [] } }
 
-fn nullable(k: Kind) -> bool {
+export fn nullable(k: Kind) -> bool {
     match k { .Opt(_) -> true, rest -> false }
 }
 
@@ -806,10 +749,22 @@ fn old_name(f: Field) -> string? {
 fn inverse_link(t: Type, f: Field) -> string? {
     let via = f.marks.find(it.name == "via")
     if via != null && !via!.args.is_empty() { return via!.args[0] }
+    let ours = links_back(t, f) ?? []
+    if ours.length == 1 { ours[0] } else { null }
+}
+
+/// The links to this model the child of the `Many` `f` declares; none known where no type stands by its name.
+fn links_back(t: Type, f: Field) -> List<string>? {
     let child? = many_child(f) else { return null }
     let declared? = type_named(child) else { return null }
-    let ours = [g.name for g in declared.fields if link_target(g) == t.name]
-    if ours.length == 1 { ours[0] } else { null }
+    [g.name for g in declared.fields if link_target(g) == t.name]
+}
+
+/// Whether the `Many` `f` is told which link of its child leads back here: a child no type stands for is refused at its name.
+fn linked_back(t: Type, f: Field) -> bool {
+    let ours? = links_back(t, f) else { return true }
+    let link? = inverse_link(t, f) else { return false }
+    ours.contains(link)
 }
 
 /// The `Many` fields whose children go when this row does: the child's

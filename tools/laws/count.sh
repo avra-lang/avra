@@ -3,17 +3,18 @@
 # is what the sweep wrote beside it, the rulings of tools/laws/ruled.tsv among them. The figures, then the names under each, with the task
 # that holds it: an open case is named by its task, any other is held by the task tools/laws/owed.tsv gives its law.
 #   sh tools/laws/count.sh <rows.tsv>
+#   sh tools/laws/count.sh <rows.tsv> each    each case, how it is not right, and what was said of it, a tab between; the word `right` where it is
 set -eu
 holding=$(cd "$(dirname "$0")" && pwd)/owed.tsv
-awk -F'\t' -v owing="$holding" '
+awk -F'\t' -v each="${2:-}" -v owing="$holding" '
     # the task that holds the case: its own name says it, or its law does
     function held(name) {
         if (name !~ /^open:/) return ($3 in holds) ? holds[$3] : "nobody"
         sub(/^open:/, "", name); sub(/\.[^.]*$/, "", name); return name
     }
     BEGIN { while ((getline text < owing) > 0) { split(text, f, "\t"); holds[f[1]] = f[2] } }
-    function told(kind) { list[kind] = list[kind] "\n  " $1 "  " held($1) (kind == "good" ? "  " $11 : "  " $3); n[kind]++ }
-    { owed[$2]++ }
+    function told(kind) { wrong[$1] = 1; if (each != "") print $1 "\t" kind "\t" $11; list[kind] = list[kind] "\n  " $1 "  " held($1) (kind == "good" ? "  " $11 : "  " $3); n[kind]++ }
+    { owed[$2]++; at[NR] = $1 }
     $13 == "failed" { told("failed") }
     $2 == "lacks" { told("lacks"); next }
     $5 == 124 || $7 == 124 { told("late"); next }
@@ -23,6 +24,7 @@ awk -F'\t' -v owing="$holding" '
     $9 == "same" { right++; next }
     { told("good") }
     END {
+        if (each != "") { for (i = 1; i <= NR; i++) if (!wrong[at[i]]) print at[i] "\tright\t"; exit }
         printf "%d cases\n", NR
         printf "good programs: %d of %d right\n", right, owed["prints"] + owed["traps"]
         printf "programs with a mistake: %d of %d refused by their own law where they stand, %d by it at another line, %d for something else, %d let through\n", refused, owed["refuses"], n["astray"], n["else"], n["through"]

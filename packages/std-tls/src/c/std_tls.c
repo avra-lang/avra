@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mbedtls_common.h"
+#include "pk_internal.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/ssl_ticket.h"
 #include "mbedtls/x509_crt.h"
@@ -349,6 +351,9 @@ int64_t avra_tls_config_identity(int64_t cfg, const unsigned char* chain, int64_
     if (!rc) rc = mbedtls_x509_crt_parse(&id->chain, tc, (size_t)chain_n + 1);
     if (!rc && chain_bytes(&id->chain) > TLS_CHAIN_MAX) rc = TLS_ERR_CHAIN;
     if (!rc && mbedtls_pk_parse_key(&id->key, tk, (size_t)key_n + 1, NULL, 0)) rc = TLS_ERR_KEY;
+    /* The engine's PKCS#8 reader (mbedtls_pk_parse_key_pkcs8_unencrypted_der, 4.1.1) leaves an
+       RSA key's public half empty, and the pair check reads it; one already there stays. */
+    if (!rc && mbedtls_pk_set_pubkey_from_prv(&id->key)) rc = TLS_ERR_KEY;
     if (!rc && mbedtls_pk_check_pair(&id->chain.pk, &id->key)) rc = TLS_ERR_PAIR;
     if (!rc) rc = mbedtls_ssl_conf_own_cert(&c->conf, &id->chain, &id->key);
     if (tk) mbedtls_platform_zeroize(tk, (size_t)key_n + 1);

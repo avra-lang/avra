@@ -3,9 +3,12 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
-use @std.engine.frontier_names.{OTHER_IMAGES, other_keys}
+use @std.engine.frontier_names.{OTHER_IMAGES, frontier_key, other_keys}
 use @std.engine.ran.{code_print, engine_image, unit_ran}
+use @std.engine.shipped.{HOLDING}
 use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{exists, is_dir, link, list_dir, make_dirs}
+use @std.path.{joined_path}
 use @std.test.{all_of, case_dir, same}
 
 @Encoded
@@ -39,26 +42,68 @@ fn definitions() -> List<EngineDefinition> {
     ]
 }
 
+/// Whose graph a run's words `said` say it began from: its own compiler's, another's, or none's.
+fn begun_word(said: string) -> string {
+    if said.contains("begun from: none, ") { "none" } else { if said.contains(" of another compiler's, ") { "other" } else { "own" } }
+}
+
 /// One build by the compiler `code` over the store in `dir`, compacted after where `compact`: `own` where it started from a
-/// frontier it kept itself, `other` from another's, `none` from none; then what it worked out, inputs apart.
-fn built(dir: EnginePath, code: int, compact: bool = false) -> string {
+/// frontier it kept itself, `other` from another's, `none` from none; then what it worked out, inputs apart. Built of the program
+/// `p` at `root`, where one is named.
+fn built(dir: EnginePath, code: int, compact: bool = false, root: string? = null) -> string {
+    let program = if root == null { null } else { "p" }
     let store = disk_store(dir)
     ctx engine = Engine.opened(store, definitions())
     ctx.engine.image_played(engine_image({"code": 100 + code}, false))
-    ctx.engine.resumed("w")
-    let up = ctx.engine.chain_taken.get()
-    let from = if up == null { "none" } else { if up!.image == ctx.engine.running_image()!.print { "own" } else { "other" } }
+    ctx.engine.resumed("w", root: root, program: program)
+    let from = begun_word(ctx.engine.graphs_told("w", root))
     let _ = asked(plain("top"))
-    ctx.engine.kept_frontier("w")
+    ctx.engine.kept_frontier("w", root: root, program: program)
     if compact { let _ = ctx.engine.compacted() }
     let worked = ctx.engine.worked().filter(it == "top" || it == "mid")
     store.closed()
     [from].concat(worked).join(" ")
 }
 
+/// What a build of the compiler `code` says stood to begin from, the graph there called g; `own` where it says none of it.
+fn stood_word(dir: EnginePath, code: int) -> string {
+    let store = disk_store(dir)
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.image_played(engine_image({"code": 100 + code}, false))
+    let stood = ctx.engine.graphs_standing("w")
+    ctx.engine.resumed("w")
+    let said = ctx.engine.graphs_told("w", stood: stood).split("what stood to begin from: ")
+    let last = (store.named(frontier_key("w"))?.spelled() ?? "").substring(0, 8)
+    store.closed()
+    if said.length < 2 { "own" } else { said[1].replace(last, "g") }
+}
+
 /// What `body` answers over a store directory of the case's own.
 fn in_dir(case: string, body: fn(EnginePath) -> string) -> string {
     body(EnginePath("${case_dir()}/${case}"))
+}
+
+/// All the store in `from` holds laid in the one in `into` too, a name of both left as it is.
+fn laid_into(from: EnginePath, into: EnginePath) {
+    for d in HOLDING.filter((d) -> is_dir(joined_path(from.of, d))) {
+        let _ = make_dirs(joined_path(into.of, d)).ok()!
+        for n in list_dir(joined_path(from.of, d)).ok()!
+            .filter((n) -> !exists(joined_path(into.of, "${d}/${n}"))) {
+            let _ = link(joined_path(from.of, "${d}/${n}"), joined_path(into.of, "${d}/${n}")).ok()!
+        }
+    }
+}
+
+/// Two stores begun from one the compiler 2 built over: 1 builds over the one and 2, after it, over the other, which learns
+/// nothing and names its graph anew. One laid in the other, what `next` starts from there.
+fn joined(d: EnginePath, next: int) -> string {
+    let one = EnginePath("${d.of}/one")
+    let other = EnginePath("${d.of}/other")
+    let _ = built(one, 2)
+    laid_into(one, other)
+    let before = [built(one, 1), built(other, 2)]
+    laid_into(one, other)
+    [..before, built(other, next)].join(" | ")
 }
 
 /// The builds of the compilers `codes`, one after another.
@@ -71,7 +116,7 @@ spec "a compiler starts where it stopped" {
             "none top mid | own | other top mid | own | own",
         )
     }
-    then "after as many others as a program keeps it does, and after one more it takes the last" {
+    then "after as many others as a program keeps it does, and after one more until a compaction, which leaves it the last" {
         all_of(
             [
                 same(
@@ -80,6 +125,13 @@ spec "a compiler starts where it stopped" {
                 ),
                 same(
                     in_dir("four", (d) -> builds(d, [1, 2, 3, 4, 5, 1])),
+                    "none top mid | other top mid | other top mid | other top mid | other top mid | own",
+                ),
+                same(
+                    in_dir(
+                        "swept",
+                        (d) -> "${builds(d, [1, 2, 3, 4])} | ${built(d, 5, true)} | ${built(d, 1)}",
+                    ),
                     "none top mid | other top mid | other top mid | other top mid | other top mid | other",
                 ),
             ],
@@ -104,6 +156,35 @@ spec "a compiler starts where it stopped" {
                 },
             ),
             "true true",
+        )
+    }
+    then "from what it kept of the program elsewhere, before what another kept at the very place" {
+        same(
+            in_dir(
+                "elsewhere",
+                (d) -> [
+                    built(d, 1, root: "/a"),
+                    built(d, 2, root: "/b"),
+                    built(d, 2, root: "/a"),
+                    built(d, 1, root: "/b"),
+                ].join(" | "),
+            ),
+            "none top mid | other top mid | own | own",
+        )
+    }
+    then "over two stores laid together, whichever named its own last" {
+        same(
+            [in_dir("joined-${c}", (d) -> joined(d, c)) for c in 1..3].join(" / "),
+            "other top mid | own | own / other top mid | own | own",
+        )
+    }
+    then "and one that has to begin from another's says what stood, and that none was its own" {
+        same(
+            in_dir(
+                "stood",
+                (d) -> "${built(d, 1)} | ${stood_word(d, 2)} | ${built(d, 2)} | ${stood_word(d, 2)}",
+            ),
+            "none top mid | w: g of another compiler's, its own none | other top mid | own",
         )
     }
     then "a compaction keeps what each of them holds" {

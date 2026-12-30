@@ -10,6 +10,7 @@ use commands.steps.{git_said_over, printed, tenths, tree_root}
 use remote.github.{RemoteName}
 use remote.room.{RemoteStore}
 use remote.runner.{Runner}
+use remote.stood_on.{compiler_stood_on}
 use remote.wait.{one_line}
 use remote.wire.{RemoteLaneId}
 use runs.commit.{WispCommit}
@@ -226,6 +227,8 @@ export type TrunkFollow = {
     given: Cell<Map<string, string>> = Cell.new({}),
     // the end of the build's log where a runner refused this run, or why it was ended for every runner
     refused: Cell<string> = Cell.new(""),
+    // how whoever began the run is told what it must know before it begins, however little else is said
+    tells: fn(string) = (words) -> eprintln("remote: ${words}"),
 }
 
 /// Why a runner is left out of a run, and whether the pool had no compiler of the trunk to give it.
@@ -346,13 +349,38 @@ const AWAITED_WITHIN = 135
 const LOG_LINES = 8
 
 impl Runner {
+    /// The compiler of the trunk that the tree here stands on asked after for `lane`, and the head's where that is the one, or where it is not to be had.
+    fn trunk_followed(lane: RemoteLaneId, follow: TrunkFollow) -> Result<TrunkLack?, string> {
+        let head = WispCommit.called(TRUNK) catch _e -> { return .Ok(null) }
+        self.base_followed(compiler_stood_on(head), head, lane, follow)
+    }
+
+    /// That of `base` for `lane`, and nothing more where it is given; else that of `head`, which the run is told of before it begins.
+    fn base_followed(base: WispCommit, head: WispCommit, lane: RemoteLaneId, follow: TrunkFollow) -> Result<
+        TrunkLack?,
+        string,
+    > {
+        if base != head {
+            let lacked? = self.lacks_base(base, lane)? else { return .Ok(null) }
+            let words = "gives the newest compiler, of ${head.short()}, and not that of ${base.short()}, which this tree stands on: ${lacked}. It may ask for a name this tree has not; a rebase mends that"
+            // the runners of one run say the same, and the first of them is heard
+            if !follow.given.get().values().contains(words) { follow.tells("${self.name.of} ${words}") }
+            follow.given.put(self.name.of, words)
+        }
+        self.head_followed(head, lane, follow)
+    }
+
     /// The trunk head's compiler asked after for `lane`, and begun beside the run where it is missing: waited for where the
     /// pool holds it, since it is laid in seconds, and never where it has to be built, its lines given the one built before
     /// until the head's stands. Refused where it did not build, unless `follow` goes on behind. What this runner lacks for a run
-    /// to go on here, if anything; nothing where git here knows no trunk.
-    fn trunk_followed(lane: RemoteLaneId, follow: TrunkFollow) -> Result<TrunkLack?, string> {
-        let head = WispCommit.called(TRUNK) catch _e -> { return .Ok(null) }
-        let met = self.trunk_asked(head)?
+    /// to go on here, if anything.
+    fn head_followed(head: WispCommit, lane: RemoteLaneId, follow: TrunkFollow) -> Result<
+        TrunkLack?,
+        string,
+    > {
+        let told = self.trunk_asked(head, lane: lane)?
+        // a runner whose scripts take no lane answers without one
+        let met = if told.head is .Unknown { self.trunk_asked(head)? } else { told }
         if met.head is .Missing { let _ = self.trunk_begun(head)? }
         let standing = if met.awaits(head) { (self.trunk_awaited(head, lane)?).over(met) } else { met }
         let lack = follow.lacks(standing, head, self.name)
@@ -364,16 +392,21 @@ impl Runner {
     /// The compiler of `head`, which does not stand here, begun: laid from the pool, or once another put it there; its sources, some
     /// 18 MB, are sent only where nobody builds it or puts it, so where this runner does.
     fn trunk_begun(head: WispCommit) -> Result<string, string> {
-        let met = trunk_standing_of(
-            printed(
-                self.there(["trunk-met", head.of])? with { timeout: secs(ASKED_WITHIN), drain_grace: ms(0) },
-            ) catch "",
-        )
+        let met = self.trunk_met([head.of])?
         if !(met.head is .Missing) && !(met.head is .Unknown) { return .Ok("") }
         let sources = head.archived()?
         printed(
             self.there(["trunk-make", head.of, "${sources.length}"])? with { stdin: .Text(sources) },
         )
+    }
+
+    /// How the compiler of `base` stands, a commit some tree stands on and not the head, laid from the pool where that holds it.
+    fn base_begun(base: WispCommit) -> Result<TrunkStanding, string> { self.trunk_met([base.of, "base"]) }
+
+    /// What this runner answers to `trunk-met` and `words`.
+    fn trunk_met(words: List<string>) -> Result<TrunkStanding, string> {
+        let asked = self.there(["trunk-met"].concat(words))? with { timeout: secs(ASKED_WITHIN), drain_grace: ms(0) }
+        .Ok(trunk_standing_of(printed(asked) catch ""))
     }
 
     /// How `head`'s compiler stands once it is laid from the pool, the place of `lane` held meanwhile, and how long that
@@ -401,13 +434,16 @@ impl Runner {
         }.comes()
     }
 
-    /// How the trunk's compiler of `head` stands here, and what a line is given; a host that refuses the ask predates it,
-    /// so its words are unknown rather than a refusal of the run.
-    fn trunk_asked(head: WispCommit, limit: Duration = secs(ASKED_WITHIN)) -> Result<
-        TrunkStanding,
-        string,
-    > {
-        let asked = self.there(["trunk", head.of])? with { timeout: limit, drain_grace: ms(0) }
+    /// How the trunk's compiler of `head` stands here, and what a line is given, one of `lane` where that is named, which asks for it from then
+    /// on; a host that refuses the ask predates it, so its words are unknown rather than a refusal of the run.
+    fn trunk_asked(
+        head: WispCommit,
+        limit: Duration = secs(ASKED_WITHIN),
+        lane: RemoteLaneId? = null,
+    ) -> Result<TrunkStanding, string> {
+        let asked = self.there(
+            ["trunk", head.of].concat(if lane == null { [] } else { [lane!.of] }),
+        )? with { timeout: limit, drain_grace: ms(0) }
         .Ok(trunk_standing_of(printed(asked) catch ""))
     }
 

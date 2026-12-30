@@ -1172,200 +1172,15 @@ static void* zeroed(size_t n, size_t size) {
     return p;
 }
 
-// THE SLABS: every box and every cell buffer of up to SLAB_MAX bytes lives in a page of SLAB_PAGE
-// bytes whose blocks are all one size. A page hands out a block it got back first, then the next of
-// its untouched end; a freed block goes back to its own page, found by masking its address. So the
-// blocks a phase makes together lie together, and a page reuses what it freed while those lines are
-// warm — a free list across the whole heap hands out a cold line per block. A page with no block in
-// use goes to ONE pool every size draws from, and past SLAB_POOL_KEEP pooled pages a page's memory
-// goes back to the system (its address stays reserved, and refills on touch): a cascade that frees a
-// phase's boxes leaves at most that much held. The pages are cut from one reserved range, so whether a
-// block is a slab's is a compare, never a read of memory it may not own.
-#define SLAB_PAGE ((size_t)1 << 16)
-#define SLAB_MAX 1024
-#define SLAB_SIZES (SLAB_MAX / 16 + 1)
-#define SLAB_HEAD 64
-#define SLAB_RESERVE ((size_t)1 << 37)
-#define SLAB_POOL_KEEP 256
+#include "avra_slabs.h"
 
-#if AVRA_SLABS
-typedef struct SlabPage {
-    struct SlabPage* next;
-    struct SlabPage* prev;
-    void* free;
-    uint32_t size;
-    uint32_t used;
-    uint32_t bump;
-    uint32_t open;
-} SlabPage;
-
-static char* g_slab_base = NULL;
-static char* g_slab_top = NULL;
-static char* g_slab_end = NULL;
-// Per size, the pages with a block to hand out, the one handing out first.
-static SlabPage* g_slab_open[SLAB_SIZES];
-// The pooled pages: those still holding their memory first, then those given back.
-static SlabPage* g_slab_pool = NULL;
-static int64_t g_slab_pooled = 0;
-static SlabPage* g_slab_bare = NULL;
-
-static inline int is_slab(const void* p) {
-    return (const char*)p >= g_slab_base && (const char*)p < g_slab_top;
-}
-
-static inline SlabPage* slab_page_of(const void* p) {
-    return (SlabPage*)((uintptr_t)p & ~(uintptr_t)(SLAB_PAGE - 1));
-}
-
-// Whether the range was asked for and refused at every size: the small blocks are then malloc's.
-static int g_slab_refused = 0;
-
-// The range the pages are cut from, the largest the machine grants from SLAB_RESERVE down to a
-// gigabyte. A process whose address space is bounded — under valgrind, or a ulimit — gets a smaller
-// range, or none: the small blocks are then malloc's, which the range compare already tells apart.
-// The range starts on a huge page and asks for huge pages where the system grants them on request,
-// so a process faults its slabs in, and the system frees them at its end, a huge page at a time; a
-// page handed back (`slab_relieve`) is still 64 KB, the huge page around it split.
-#define SLAB_ALIGN ((size_t)1 << 21)
-static void slab_reserve(void) {
-    for (size_t want = SLAB_RESERVE; want >= ((size_t)1 << 30); want >>= 1) {
-        void* r = mmap(NULL, want + SLAB_ALIGN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (r == MAP_FAILED) continue;
-        g_slab_base = (char*)(((uintptr_t)r + SLAB_ALIGN - 1) & ~(uintptr_t)(SLAB_ALIGN - 1));
-        g_slab_top = g_slab_base;
-        g_slab_end = g_slab_base + want;
-#ifdef MADV_HUGEPAGE
-        (void)madvise(g_slab_base, want, MADV_HUGEPAGE);
+// All that lies free given back to the system. It reads every slab with room, so it is asked between two phases.
+void avra_mem_let_go(void) {
+#if AVRA_MEASURES_MEMORY
+    slab_holes_given();
+    mem_relieved();
 #endif
-        return;
-    }
-    g_slab_refused = 1;
 }
-
-static void slab_open(SlabPage* pg, size_t idx) {
-    pg->prev = NULL;
-    pg->next = g_slab_open[idx];
-    if (pg->next) pg->next->prev = pg;
-    g_slab_open[idx] = pg;
-    pg->open = 1;
-}
-
-static void slab_close(SlabPage* pg, size_t idx) {
-    if (pg->prev) pg->prev->next = pg->next; else g_slab_open[idx] = pg->next;
-    if (pg->next) pg->next->prev = pg->prev;
-    pg->next = pg->prev = NULL;
-    pg->open = 0;
-}
-
-// A page for blocks of `size` bytes: a pooled one, else one more from the range; absent where the
-// range was refused or is spent, and the block is malloc's.
-static SlabPage* slab_page(uint32_t size) {
-    SlabPage* pg;
-    if (g_slab_pool) {
-        pg = g_slab_pool;
-        g_slab_pool = pg->next;
-        g_slab_pooled--;
-    } else if (g_slab_bare) {
-        pg = g_slab_bare;
-        g_slab_bare = pg->next;
-        mem_ceiling_check((int64_t)SLAB_PAGE);
-        g_slab_held += (int64_t)SLAB_PAGE;
-    } else {
-        if (g_slab_base == NULL && !g_slab_refused) slab_reserve();
-        if (g_slab_refused || g_slab_top + SLAB_PAGE > g_slab_end) return NULL;
-        mem_ceiling_check((int64_t)SLAB_PAGE);
-        pg = (SlabPage*)g_slab_top;
-        g_slab_top += SLAB_PAGE;
-        g_slab_held += (int64_t)SLAB_PAGE;
-    }
-    pg->free = NULL;
-    pg->size = size;
-    pg->used = 0;
-    pg->bump = SLAB_HEAD;
-    return pg;
-}
-
-// A page with no block in use, pooled; past the pool's keep, its memory goes back first.
-static void slab_pooled(SlabPage* pg) {
-    if (g_slab_pooled >= SLAB_POOL_KEEP) {
-        madvise(pg, SLAB_PAGE, MADV_DONTNEED);
-        g_slab_held -= (int64_t)SLAB_PAGE;
-        pg->next = g_slab_bare;
-        g_slab_bare = pg;
-        return;
-    }
-    pg->next = g_slab_pool;
-    g_slab_pool = pg;
-    g_slab_pooled++;
-}
-
-// Every pooled page's memory given back: the pool is asked to let go.
-static inline void slab_relieve(void) {
-    while (g_slab_pool) {
-        SlabPage* pg = g_slab_pool;
-        g_slab_pool = pg->next;
-        madvise(pg, SLAB_PAGE, MADV_DONTNEED);
-        g_slab_held -= (int64_t)SLAB_PAGE;
-        pg->next = g_slab_bare;
-        g_slab_bare = pg;
-    }
-    g_slab_pooled = 0;
-}
-
-// A block of at least `bytes` (at most SLAB_MAX), 16-aligned.
-static void* slab_alloc(size_t bytes) {
-    size_t idx = (bytes + 15) >> 4;
-    SlabPage* pg = g_slab_open[idx];
-    for (;;) {
-        if (pg == NULL) {
-            pg = slab_page((uint32_t)(idx << 4));
-            if (pg == NULL) return fresh(bytes);
-            slab_open(pg, idx);
-        }
-        void* b = pg->free;
-        if (b) {
-            pg->free = *(void**)b;
-        } else if (pg->bump + pg->size <= SLAB_PAGE) {
-            b = (char*)pg + pg->bump;
-            pg->bump += pg->size;
-        } else {
-            slab_close(pg, idx);
-            pg = g_slab_open[idx];
-            continue;
-        }
-        pg->used++;
-        return b;
-    }
-}
-
-// A page whose last block just came back, or that was full and has room again: pooled, or opened
-// to its size. Out of line, so a free that leaves its page as it was keeps no frame.
-__attribute__((noinline))
-static void slab_page_changed(SlabPage* pg) {
-    size_t idx = pg->size >> 4;
-    if (pg->used == 0 && !(g_slab_open[idx] == pg && pg->next == NULL)) {
-        if (pg->open) slab_close(pg, idx);
-        slab_pooled(pg);
-    } else if (!pg->open) {
-        slab_open(pg, idx);
-    }
-}
-
-static void slab_free(void* b) {
-    SlabPage* pg = slab_page_of(b);
-    *(void**)b = pg->free;
-    pg->free = b;
-    pg->used--;
-    if (__builtin_expect(pg->used == 0 || !pg->open, 0)) slab_page_changed(pg);
-}
-
-// A block's size as its allocator gave it.
-static size_t slab_block(const void* b) { return slab_page_of(b)->size; }
-#else
-static inline int is_slab(const void* p) { (void)p; return 0; }
-static inline size_t slab_block(const void* b) { (void)b; return 0; }
-static inline void slab_relieve(void) {}
-#endif
 
 #ifdef AVRA_CENSUS
 // THE QUIET MARK (`avra_census_quiet`): a box made while it is open, or cloned or moved from a
@@ -2723,27 +2538,6 @@ void* avra_array_new(void) { return array_made(0, AVRA_CALLER(), 0); }
 // same shapes, with no marks.
 void* avra_array_sized_words(int64_t n) { return array_made(n < 0 ? 0 : n, AVRA_CALLER(), 1); }
 
-// A FRAMED BOX: `avra_array_sized`'s box laid in `mem`, storage its maker's frame holds — the header, the AvraArray,
-// then `n` cells and their marks, 16-aligned — so making it allocates nothing. It counts, fills and dies as a sized box
-// does; only its storage differs: `site` says so, and its death frees none. The backend makes one only where nothing
-// that holds it outlives the frame.
-void* avra_array_framed(void* mem, int64_t n) {
-    Header* h = (Header*)mem;
-    if (__builtin_expect(rc_guarded(), 0)) framed_outlived(h, "its storage is laid again", AVRA_CALLER());
-    h->tag = AVRA_TAG;
-    h->kind_word = KIND_ARRAY;
-    h->rc = 1;
-    h->len = (uint32_t)(sizeof(AvraArray) + buf_bytes(n, 0));
-    AvraArray* a = (AvraArray*)(h + 1);
-    a->cap = n;
-    a->data = (int64_t*)(a + 1);
-    a->len = 0;
-    array_marks(a, 0);
-    memset(a->marks, 0, (size_t)n);
-    a->site = FRAMED_SITE;
-    return a;
-}
-
 // THE FRAME'S END, for each framed box it holds: under the guard, a box still alive there has a count that outlives
 // its storage — a dangling box the next frame overwrites — and that traps, naming the frame that made it.
 void avra_frame_left(void* mem) {
@@ -3805,14 +3599,6 @@ void avra_slot_put_moved(void* arr, int64_t i, void* v) {
     if (avra_packed((AvraArray*)arr)) packed_marked();
     avra_slot_put(arr, i, (int64_t)(uintptr_t)v);
     ((AvraArray*)arr)->marks[i] = MARK_OWNED;
-}
-
-// avra_slot_put into a box the turn's log must stamp first: logged,
-// then the leaf's write, whose log test now answers no.
-__attribute__((noinline, cold))
-void avra_slot_put_logged(void* arr, int64_t i, int64_t v) {
-    avra_box_changed(arr);
-    avra_slot_put(arr, i, v);
 }
 
 // A write landed in the binary's own data.

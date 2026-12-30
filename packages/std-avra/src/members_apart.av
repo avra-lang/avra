@@ -1,0 +1,159 @@
+//! A TYPE'S MEMBERS WHERE MANY FILES WRITE THEM: each file's its own answer, typed by the traits its declarations fill, and
+//! a name's read through a union of them by key. So a member moved in one file is gathered again from that file alone, and
+//! moves what asks its name alone; what a type is beside its methods is read apart from them. A type few files write is
+//! gathered whole, which costs less than a union of it.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_key, question}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists}
+use @std.syntax.{SyntaxHead}
+use items.{AvraItemKind, AvraSourceFile, AvraSurface, AvraTypeMember, SELF_TYPE}
+use layer_index.{AvraFacesFrom, types_by_traits, types_kept}
+use package.{AvraPackage, AvraPart, AvraTypesAt}
+use narrowed.{narrowed}
+use types.{AvraDeclaredTypes, AvraWant, declaring_types, reads_types}
+
+/// The most files whose members of a type are gathered whole.
+const GATHERED_WHOLE: int = 4
+
+/// The declarations of the head `head` in the files of the parts `parts` of a package.
+@Encoded
+export type AvraMembersOf = { head: SyntaxHead, parts: List<AvraPart> }
+
+/// Those of them the file `file` holds.
+@Encoded
+export type AvraMembersIn = { file: AvraSourceFile, of: AvraMembersOf }
+
+/// The declarations of a head one file holds, without its methods, and whether they give it any member.
+@Encoded
+type AvraOutlinedIn = { surfaces: List<AvraSurface>, gives: bool }
+
+/// The declarations read as `s`, each `impl` without the methods only what asks their names reads. A declaration of any other
+/// kind stands whole: a type is laid out by its members.
+fn outlined(s: AvraSurface) -> AvraSurface {
+    narrowed(
+        s,
+        s.faces.map(
+            (f) -> if f.declared.kind == AvraItemKind.Impl { f with { members: f.members.filter(it.property || it.on_type || it.seated) } } else { f },
+        ),
+    )
+}
+
+/// A package, and what of it is asked.
+type AvraMembersHome = { package: AvraPackage, of: AvraMembersOf }
+
+export impl AvraPackage {
+    /// Whether the members the declarations at `at` give the head `h` are read a file at a time: more files than are gathered
+    /// whole hold them, in one package, and none is a collected enum's, whose members are what its directory gathers.
+    fn scattered(at: AvraTypesAt, h: SyntaxHead) -> bool {
+        let home? = self.members_home(at, h) else { return false }
+        if home.package.files_naming(home.of.parts, h.name()).length <= GATHERED_WHOLE { return false }
+        !(home.package.outlines_at_at(
+            AvraFacesFrom.Declared(AvraWant { package: null, name: h.name() }),
+            home.of.parts,
+            h.name(),
+        ) ?? []).any(it.collects)
+    }
+
+    /// The members the declarations at `at` give the head `h` by the name `n`, none as much as some, by whether they are
+    /// `scattered`: a member come, gone or moved moves what asks that name of that type alone.
+    fn layer_named(at: AvraTypesAt, h: SyntaxHead, n: string, scattered: bool = false) -> List<
+        AvraTypeMember,
+    > { if scattered { self.scattered_named(at, h, n) } else { self.layer_membership_at(at, h, n) ?? [] } }
+
+    /// The members named `n` the declarations at `at` give the head `h`, which are `scattered`.
+    fn scattered_named(at: AvraTypesAt, h: SyntaxHead, n: string) -> List<AvraTypeMember> {
+        let home? = self.members_home(at, h) else { return [] }
+        home.package.members_by_file_at(home.of, n) ?? []
+    }
+
+    /// The package holding the declarations at `at` of the head `h`, and its parts read; none where one package does not.
+    fn members_home(at: AvraTypesAt, h: SyntaxHead) -> AvraMembersHome? {
+        match at {
+            .Layer(_) -> null,
+            .Places(places, parts) -> {
+                if h == SELF_TYPE || places.faces.length != 1 { return null }
+                match places.faces[0] {
+                    .Taken(_, _, _, _) -> null,
+                    .Declared(w) -> self.members_wanted(w, h, parts),
+                }
+            },
+        }
+    }
+
+    /// What `members_home` answers of the declarations wanted as `w`.
+    fn members_wanted(w: AvraWant, h: SyntaxHead, parts: List<AvraPart>) -> AvraMembersHome? {
+        if w.name != h.name() { return null }
+        let p = w.package ?? self.name
+        let read = if p == self.name { self.parts_naming(AvraWant { package: null, name: w.name }, parts) } else { self.parts_for(p, parts) }
+        AvraMembersHome { package: AvraPackage { name: p }, of: AvraMembersOf { head: h, parts: read } }
+    }
+
+    /// The members the files of this package give a head, by name, each file's after those of the files before it.
+    @question
+    @union_by_key(AvraPackage.members_in)
+    fn members_by_file(of: AvraMembersOf) -> EngineKeyedLists<AvraMembersIn, string, AvraTypeMember> {
+        EngineKeyedLists {
+            parts: self
+                .files_naming(of.parts, of.head.name())
+                .map((f) -> AvraMembersIn { file: f, of: of })
+        }
+    }
+
+    /// The members one file gives a head, by name.
+    @question
+    @by_key
+    fn members_in(t: AvraMembersIn) -> Map<string, List<AvraTypeMember>> {
+        types_by_traits(self.faces_in(t), t.of.head, self.reading_places(t.of.parts)).membership(
+            t.of.head,
+        )
+    }
+
+    /// The declarations one file holds of a head, each apart.
+    fn faces_in(t: AvraMembersIn) -> List<AvraSurface> {
+        let s? = self.file_faces(t.file).at(t.of.head.name()) else { return [] }
+        types_kept(
+            declaring_types(s.faces.map((f) -> narrowed(s, [f])), t.of.head.name()),
+            t.of.head,
+        )
+    }
+
+    /// Those, each without the methods it writes: none of an `impl` that writes nothing else.
+    @question
+    fn outlined_in(t: AvraMembersIn) -> AvraOutlinedIn {
+        let own = self.faces_in(t)
+        AvraOutlinedIn {
+            surfaces: own.map(outlined).filter((s) -> s.torn || s.faces.any(reads_types(it))),
+            gives: own.any((s) -> s.faces.any(!it.members.is_empty())),
+        }
+    }
+
+    /// What the files of this package declare of a head beside its methods, and that it has members where one gives it any: an
+    /// edit of a method moves none of it.
+    @question
+    fn types_outlined(of: AvraMembersOf) -> AvraDeclaredTypes {
+        let told = self
+            .files_naming(of.parts, of.head.name())
+            .map((f) -> self.outlined_in(AvraMembersIn { file: f, of: of }))
+        let read = types_by_traits(
+            told.flat_map(it.surfaces),
+            of.head,
+            self.reading_places(of.parts),
+        )
+        if read.members.has(of.head) || !told.any(it.gives) { return read }
+        mut members = read.members
+        members.set(of.head, {})
+        read with { members: members }
+    }
+
+    /// What is declared of `h` at `at`, and of what types it there: without its methods where they are read a file at a time.
+    fn declared_there(at: AvraTypesAt, h: SyntaxHead) -> AvraDeclaredTypes { self.scattered_outline(at, h) ?? self.declared_whole(at, h) }
+
+    /// What the declarations at `at` declare of `h` beside its methods, where they are `scattered`; else null.
+    fn scattered_outline(at: AvraTypesAt, h: SyntaxHead) -> AvraDeclaredTypes? {
+        if !self.scattered(at, h) { return null }
+        let home? = self.members_home(at, h) else { return null }
+        let read = home.package.types_outlined(home.of)
+        if at.apart()?.hidden ?? false { read with { hidden: read.hidden.concat([h]) } } else { read }
+    }
+}

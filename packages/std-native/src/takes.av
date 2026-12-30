@@ -1,21 +1,23 @@
 //! A SECOND ENTRY THAT TAKES WHAT IT IS HANDED. A parameter is borrowed: the caller keeps it standing, so a body that
-//! updates it copies it, whoever else holds it. A fn that hands a parameter, on its every way there, to a row that writes in
-//! place a box it holds alone has a second entry in an optimized module: the same code, whose seat takes the caller's
-//! reference, so a value that ends at the call is the body's alone and is written where it stands. A call that gives such a
-//! seat its value enters there; one that keeps it enters the fn, and pays what it always did.
+//! updates it copies it, and one that keeps it counts it, whoever else holds it. A fn that hands a parameter, on its every way
+//! there, to a row that writes in place a box it holds alone, or to one that keeps it, has a second entry in an optimized
+//! module: the same code, whose seat takes the caller's reference, so a value that ends at the call is the body's alone, written
+//! where it stands and kept at no count. A call that gives such a seat its value enters there; one that keeps it enters the fn,
+//! and pays what it always did.
 //!
 //! Which seats take is read of the body's own instructions before the memory pass, so it is one word for the entry and for
 //! every caller, and moves only with the body. An entry is made for the call that asks for it: a fn nobody gives a value to
 //! has none. One a module carries for its own calls is that module's alone, and no other's to link.
-use @std.ir.{Ins, Layout, Reg, dst_of, reads_of, rt_reusing_twin}
+use @std.ir.{Ins, Layout, Reg, dst_of, reads_of, rt_keeps, rt_owned_twin, rt_reusing_twin}
 use brackets.{closes, opens}
 use native.{Body, SeatMark, written_mark}
 use opened_from.{lists_opened}
 
 /// Whether `b` takes what each of its seats is handed; nothing where it takes none. A seat is taken where the last read of
 /// it hands it to such a row, in the fn's own scope and in none within it, and what the fn ends with where it traps reads
-/// nothing. It asks no other body, so a fn that calls itself is read as any other.
-export fn seats_taken(b: Body) -> List<bool> {
+/// nothing. It asks no other body, so a fn that calls itself is read as any other. A seat that is kept saves two counts a call and no
+/// copy, so only a fn laid in where it is called, `laid_in`, takes one.
+export fn seats_taken(b: Body, laid_in: bool = true) -> List<bool> {
     if !b.seats.any(it.counted()) ||
         b.ins.is_empty() ||
         !(b.ins[0] is .ScopeEnter) ||
@@ -26,7 +28,11 @@ export fn seats_taken(b: Body) -> List<bool> {
     for i in ins {
         if closes(i) { depth = depth - 1 }
         for r in reads_of(i) {
-            if r.index < taken.length { taken[r.index] = depth == 1 && b.seats[r.index].counted() && updates(i, r) }
+            if r.index < taken.length {
+                taken[r.index] = depth == 1 &&
+                    b.seats[r.index].counted() &&
+                    (updates(i, r) || laid_in && keeps(i, r))
+            }
         }
         if opens(i) { depth = depth + 1 }
     }
@@ -70,6 +76,14 @@ export fn taken_entry(b: Body, takes: List<bool>) -> Body {
 fn updates(i: Ins, r: Reg) -> bool {
     match i {
         .CallRt(_, callee, args) -> args.length > 1 && args[0] == r && rt_reusing_twin(callee) != null,
+        rest -> false,
+    }
+}
+
+/// Whether `i` hands `r` to a row that keeps it, itself or as its twin for a counted box does: a field filled, an element put.
+fn keeps(i: Ins, r: Reg) -> bool {
+    match i {
+        .CallRtVoid(callee, args) -> args.last() == r && rt_keeps(rt_owned_twin(callee) ?? callee, args.length - 1),
         rest -> false,
     }
 }

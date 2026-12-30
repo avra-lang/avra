@@ -118,7 +118,6 @@ __attribute__((noreturn)) void avra_seat_static(void);
 void avra_push_grown(void* arr, int64_t v);
 void avra_push_owned_grown(void* arr, void* v);
 void avra_push_moved_grown(void* arr, void* v);
-void avra_slot_put_logged(void* arr, int64_t i, int64_t v);
 void avra_slot_put_flagged(void* arr, int64_t i, int64_t v);
 void avra_box_written(void* box);
 void* avra_cells_made(int64_t n);

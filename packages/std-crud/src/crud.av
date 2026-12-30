@@ -7,16 +7,36 @@
 //! which answers a `Mounted` — routes mounted like any other, in a `group` or a
 //! `server`:
 //!
-//!     @crud
-//!     type Todo = { id: int = 0, title: string, done: bool = false }
+//! ```avra
+//! use @std.crud.{crud}
+//! use @std.http.route.{group}
+//! use @std.http.server.{ServeError, server}
+//! use @std.sqlite.{Db}
+//! use @std.test.{must}
 //!
-//!     server app { port: 8080
+//! @crud
+//! type Todo = { id: int = 0, title: string, done: bool = false }
+//!
+//! fn served(db: Db) -> Result<int, ServeError> {
+//!     server app {
+//!         port: 8080
 //!         group "/todos" { Todo.routes(db) }
 //!     }
+//!     app.run()
+//! }
+//!
+//! let db = must(Db.open("todo.db"))
+//! let _ = must(Todo.create_table(db))
+//! println(match served(db) { .Ok(n) -> "served ${n}", .Err(e) -> e.describe().message })
+//! ```
 //!
 //! The doors are also data, for a caller that holds no database: `Todo.paths("/todos")` answers the method and
 //! path of each door as a `Routes<Todo, TodoDraft>` (`@std/http_message`), page-safe — two scalars per door and no
 //! handler. A create is handed the model's draft (`@std/db`), never a row with a key.
+//!
+//! A model that links to another is served by its key, under the column that holds it: `author: Author` is
+//! `"author_id": 3` in a body and in an answer, a key that names no row is 422 at `author_id`, and a `Many` is not
+//! served — its rows are the child's own doors.
 //!
 //! A `@soft_delete` model also gets `GET /trash` and `POST /{id}/restore`, and
 //! its remove keeps the row. Stands ALONE with `@std/meta` and `@std/db`, per
@@ -34,7 +54,7 @@ use @std.meta.{
     beside,
     Kind,
 }
-use @std.db.{draft_name, model}
+use @std.db.{column_of, draft_name, is_link, is_many, linking, model}
 use @std.db.scope.{Where}
 use @std.http.route.{Mounted}
 use @std.http_message.route.{Routes}
@@ -52,6 +72,7 @@ use routes.{
     found,
     made,
     changed,
+    redrafted,
     dropped,
     revived,
     ledger,
@@ -63,13 +84,16 @@ export fn crud(t: Type) -> Declared {
     let base = model(t)
     Declared {
         made: base.made.concat([beside(t, doors(t))]),
-        problems: base.problems.concat([unshown(f) for f in t.fields if shown(f) == null]),
+        problems: base.problems.concat([unshown(f) for f in served(t) if shown(f) == null]),
     }
 }
 
+/// The fields a row is served with: every one a column holds.
+fn served(t: Type) -> List<Field> { [f for f in t.fields if !is_many(f)] }
+
 fn doors(t: Type) -> Decls {
-    if t.fields.any(shown(it) == null) { return quote { impl ${t} { } } }
-    let entries = [entry_code(f) for f in t.fields]
+    if served(t).any(shown(it) == null) { return quote { impl ${t} { } } }
+    let entries = [entry_code(f) for f in served(t)]
     quote {
         impl ${t} {
             /// The row as JSON, every field under its own name.
@@ -91,11 +115,7 @@ fn doors(t: Type) -> Decls {
                             (d: ${draft_name(t)}) -> d.insert(held.get(), scope),
                             (r: ${t}) -> r.crud_json(),
                         ),
-                        update: (scope: Where?, id: int, body: string) -> changed(
-                            ${name(t.name)}.from_json(body),
-                            (r: ${t}) -> (r with { id: id }).in_scope(scope).update(held.get(), scope),
-                            (r: ${t}) -> (r with { id: id }).crud_json(),
-                        ),
+                        update: ${update_code(t)},
                         remove: (scope: Where?, id: int) -> dropped(${name(t.name)}.find(held.get(), id, scope), (r: ${t}) -> r.remove(held.get(), scope)),
                         trash: ${trash_code(t)},
                         restore: ${restore_code(t)},
@@ -108,6 +128,28 @@ fn doors(t: Type) -> Decls {
                 )
             }
         }
+    }
+}
+
+/// The update door: a whole row read from the body, or where the model stands in a relation its draft, whose keys are read as rows.
+fn update_code(t: Type) -> Code {
+    if linking(t) {
+        return quote {
+            (scope: Where?, id: int, body: string) -> redrafted(
+                ${name(draft_name(t))}.from_json(body),
+                (d: ${draft_name(t)}) -> d.in_row(held.get()),
+                (r: ${t}) -> (r with { id: id }).in_scope(scope).update(held.get(), scope),
+                () -> ${name(t.name)}.find(held.get(), id, scope),
+                (r: ${t}) -> r.crud_json(),
+            )
+        }
+    }
+    quote {
+        (scope: Where?, id: int, body: string) -> changed(
+            ${name(t.name)}.from_json(body),
+            (r: ${t}) -> (r with { id: id }).in_scope(scope).update(held.get(), scope),
+            (r: ${t}) -> (r with { id: id }).crud_json(),
+        )
     }
 }
 
@@ -135,11 +177,14 @@ fn restore_code(t: Type) -> Code {
     }
 }
 
-/// One field of the row as a JSON member, under its own name.
-fn entry_code(f: Field) -> Code { quote { entry(${literal(f.name)}, ${shown(f)!}) } }
+/// One field of the row as a JSON member, under its column's name.
+fn entry_code(f: Field) -> Code { quote { entry(${literal(column_of(f))}, ${shown(f)!}) } }
 
 /// The field's value as JSON; absent for a kind JSON has no plain word for.
 fn shown(f: Field) -> Code? {
+    if is_link(f) {
+        return if f.kind is .Opt { quote { jint_opt(self.${f.name}?.id) } } else { quote { jint(self.${f.name}.id) } }
+    }
     match f.kind {
         .Int -> quote { jint(self.${f.name}) },
         .Str -> quote { jstr(self.${f.name}) },
@@ -157,7 +202,7 @@ fn unshown(f: Field) -> Diagnostic {
     refuse_as_at(
         "unserved_field",
         f.at,
-        "`@crud` serves a field that is a number, text or a flag, or one of those optional, and `${f.name}` is none of them",
+        "`@crud` serves a field that is a number, text, a flag or a link to another model, or one of those optional, and `${f.name}` is none of them",
         "leave `${f.name}` out of the served model, or serve the row through a type of your own",
     )
 }

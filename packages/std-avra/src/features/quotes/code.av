@@ -1,0 +1,169 @@
+//! CODE IN HAND: a place in a definition as its typing was kept, and what the
+//! compiler knows of it: its type, whether it reads alike twice, whether it is written.
+//!
+//! A place is the entries of the meant tree it is made of, side by side: one node, or the chain up to one of its steps
+//! (`p.sets` in `p.sets[0]`), which the grammar writes in one row.
+use @std.syntax.{SyntaxHead, SyntaxKind, SyntaxSpan, SyntaxTree, SyntaxType}
+use avra.{
+    AVRA,
+    AvraAssign,
+    AvraPostfix,
+    AvraPrimary,
+    AvraStep,
+    parse_avra_rule_id_argument,
+    parse_avra_rule_id_assign,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_step,
+}
+use items.{AvraSpan, AvraTypeMember}
+use layouts.{avra_seat_writes}
+use readings.{AVRA_LOWERING}
+use standing.{written_at}
+use types.{AvraFileRead}
+
+/// A place in a definition: the definition as its typing was kept, what gives the members of a type by name, and the
+/// entries it is made of.
+export type AvraCode = {
+    file: AvraFileRead,
+    members: fn(SyntaxHead, string) -> List<AvraTypeMember>,
+    at: List<int>,
+}
+
+/// The place of `t` that ends at the entry `e`: the chain up to it where it is a step, else that node.
+export fn place_ending(t: SyntaxTree, e: int) -> List<int> {
+    if t.rule_of(e) != parse_avra_rule_id_step { return [e] }
+    t.nodes_in(t.around(e)!).filter(it <= e)
+}
+
+export impl AvraCode {
+    /// The definition's meant tree.
+    fn tree() -> SyntaxTree { self.file.meant.tree }
+
+    /// The entry it ends at.
+    fn ends() -> int { self.at.last()! }
+
+    /// Its text, as it is meant.
+    fn text() -> string { self.text_at(self.tree(), self.at) }
+
+    /// The text of the entries `at` of `t`, side by side.
+    fn text_at(t: SyntaxTree, at: List<int>) -> string {
+        let from? = t.span_of(at[0]) else { return "" }
+        let to? = t.span_of(at.last()!) else { return "" }
+        t.text.substring(from.from, to.to)
+    }
+
+    /// Where it was written, where the text that stands there is this code: none where a sugar or a template made it.
+    fn written_span() -> AvraSpan? {
+        let near = self.tree().near()
+        let at = (e: int) -> written_at(self.file.source, self.file.meant, AVRA_LOWERING, near, e)
+        let from? = at(self.at[0]) else { return null }
+        let to? = at(self.ends()) else { return null }
+        if self.file.source.text.substring(from.from, to.to) != self.text() { return null }
+        AvraSpan { from: from.from, to: to.to }
+    }
+
+    /// Where it stands in the meant text.
+    fn span() -> SyntaxSpan? {
+        let t = self.tree()
+        let from? = t.span_of(self.at[0]) else { return null }
+        let to? = t.span_of(self.ends()) else { return null }
+        SyntaxSpan { from: from.from, to: to.to }
+    }
+
+    /// The type of its value.
+    fn type() -> SyntaxType { self.file.types.at[self.ends()] }
+
+    /// Whether reading it twice is reading it once: names, fields and elements read, and nothing called or made.
+    fn reads_steady() -> bool {
+        let t = self.tree()
+        self
+            .within()
+            .all(
+                (e) -> match t.rule_of(e) {
+                    r? -> r != parse_avra_rule_id_primary && r != parse_avra_rule_id_step ||
+                        self.reads_alone(r, e)
+                    null -> true
+                },
+            )
+    }
+
+    /// Every entry it holds.
+    fn within() -> List<int> {
+        let t = self.tree()
+        self.at.flat_map((e) -> [x for x in e - t.size(e) + 1..e + 1])
+    }
+
+    /// Whether the node `e` of the rule `r`, the head of a chain or a step of one, only reads.
+    fn reads_alone(r: SyntaxKind, e: int) -> bool {
+        let t = self.tree()
+        if r == parse_avra_rule_id_primary {
+            let p = AvraPrimary { tree: t, at: e }
+            return p.name() != null ||
+                p.self_() != null ||
+                p.pronoun() != null ||
+                p.number() != null
+        }
+        let s = AvraStep { tree: t, at: e }
+        s.dot() != null && s.named() != null || s.expr() != null || s.forced() != null
+    }
+
+    /// Whether what stands here is written: assigned, changed by a method called on it or on a part of it, or handed to a
+    /// call that writes a seat.
+    fn stands_written() -> bool {
+        let t = self.tree()
+        let chain? = t.around(self.ends()) else { return false }
+        if t.rule_of(chain) != parse_avra_rule_id_postfix { return self.standing_written(self.ends()) }
+        mut from = self.ends()
+        for s in AvraPostfix { tree: t, at: chain }.step().filter(it.at > self.ends()) {
+            if s.called() != null || !s.trail().is_empty() { return self.method_writes(from) }
+            if s.named() == null && s.expr() == null && s.forced() == null { return false }
+            from = s.at
+        }
+        self.standing_written(chain)
+    }
+
+    /// Whether the method the step `named` of a chain names writes what it is called on: any of its name where the type
+    /// has more than one.
+    fn method_writes(named: int) -> bool {
+        let t = self.tree()
+        let word? = AvraStep { tree: t, at: named }.named()?.written() else { return false }
+        let on? = t.nodes_in(t.around(named)!).filter(it < named).last() else { return false }
+        let head? = self.file.types.at[on].head() else { return false }
+        (self.members)(head, word).any(it.writes)
+    }
+
+    /// Whether the whole value the node `e` is stands where it is written: at an assignment's left, or as an argument of a
+    /// call that writes a seat.
+    fn standing_written(e: int) -> bool {
+        let t = self.tree()
+        let whole = t.span_of(e)
+        mut top = e
+        while true {
+            let up? = t.around(top) else { return false }
+            if t.span_of(up) != whole { break }
+            top = up
+        }
+        let around = t.around(top)!
+        if t.rule_of(around) == parse_avra_rule_id_assign {
+            let a = AvraAssign { tree: t, at: around }
+            return a.set() != null && a.expr()?.at == top
+        }
+        if t.rule_of(top) != parse_avra_rule_id_argument &&
+            t.rule_of(around) != parse_avra_rule_id_argument { return false }
+        let call? = [x for x in top..t.count() if t.rule_of(x) == parse_avra_rule_id_step && x - t.size(x) < e]
+            .first() else { return false }
+        let callee? = t.nodes_in(t.around(call)!).filter(it < call).last() else { return false }
+        avra_seat_writes(self.file.types.at[callee]).any(it) || self.seats_written(callee)
+    }
+
+    /// Whether the method the step `named` names writes a seat past what it is called on.
+    fn seats_written(named: int) -> bool {
+        let t = self.tree()
+        if t.rule_of(named) != parse_avra_rule_id_step { return false }
+        let word? = AvraStep { tree: t, at: named }.named()?.written() else { return false }
+        let on? = t.nodes_in(t.around(named)!).filter(it < named).last() else { return false }
+        let head? = self.file.types.at[on].head() else { return false }
+        (self.members)(head, word).any((m) -> avra_seat_writes(m.scheme.ty).drop(1).any(it))
+    }
+}

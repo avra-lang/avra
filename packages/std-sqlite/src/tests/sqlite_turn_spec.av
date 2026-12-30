@@ -73,10 +73,12 @@ fn stepped_when_gone() -> Result<string, SqlError> {
     "${said} holds ${held} ${other.await} | ${rows(db)?}"
 }
 
-/// A read by hand, row by row, while another task asks the same text and then writes.
-fn read_by_rows() -> Result<string, SqlError> {
+/// A read by hand, row by row, while another task asks the same text and then writes. `forked`: the connection
+/// was last used by another process, as a server's is where each of its cores first asks.
+fn read_by_rows(forked: bool = false) -> Result<string, SqlError> {
     let db = made(5000)?
     for w in ["a", "b", "c"] { let _ = put(db, w) }
+    if forked { db.turn.owner.set(0) }
     let every = sql("SELECT who FROM t ORDER BY rowid")
     let s = prepared(db, every)?
     let first = if s.step()? { s.text_at(0)? } else { "none" }
@@ -231,7 +233,8 @@ fn kept_over_two() -> Result<string, SqlError> {
     let b = spawn two(db, "b")
     let _ = a.await?
     let _ = b.await?
-    rows(db)
+    let said = rows(db)?
+    if said == "a a b b" || said == "b b a a" { "each whole" } else { said }
 }
 
 fn refused_at_once() -> Result<string, SqlError> {
@@ -252,6 +255,9 @@ spec "a transaction is its task's" {
     }
     then "a read by rows keeps its statement to the last one, and the others are told theirs whole" {
         same(read_by_rows() catch "failed", "a b c | a b c | put")
+    }
+    then "and so in a process forked since the connection was last used" {
+        same(read_by_rows(forked: true) catch "failed", "a b c | a b c | put")
     }
     then "a read ended by finalizing its statement lets the connection go" {
         same(read_finalized() catch "failed", "put | a late")
@@ -288,5 +294,7 @@ spec "the turn is let go" {
     then "where the database ends the transaction itself" {
         same(ended_by_the_database() catch "failed", "undone put holds false | one other")
     }
-    then "after two statements, where it was kept for both" { same(kept_over_two() catch "failed", "a a b b") }
+    then "after two statements, where it was kept for both, whichever task came first" {
+        same(kept_over_two() catch "failed", "each whole")
+    }
 }

@@ -4,7 +4,9 @@
 # <out>/said/<case>. A case with a file `target` is built for a page, and prints what node prints of its module.
 # `sh tools/laws/count.sh <out>/rows.tsv` counts them, and `sh tools/laws/table.sh <out>/rows.tsv` makes the ledger's tables of them.
 #   sh tools/laws/sweep.sh <out> [pattern]      AVRA3 names the compiler, JOBS how many cases at once (3),
-#                                             LIMIT how many seconds a check or a build may take (60)
+#                                             LIMIT how many seconds a check or a build may take (60),
+#                                             SHARE=<i>/<n> takes every n-th case from the i-th on, so n sweeps judge each once
+# It ends well only where each case it took has its row.
 # WHAT A CASE OWES is its own file's word, the old compiler's, unless tools/laws/ruled.tsv rules it: case, owes (prints, warns,
 # traps, refuses, build, which a build refuses and no check can, or dropped, which is not judged), what (the print, `|` for a
 # line's end, what a trap says, or the law a warning or a refusal wears), why, and where, for a refusal told at another place
@@ -67,7 +69,7 @@ judge() {
     name=$1; out=$2
     case $name in wit:*) from=$root/tools/laws/witnesses/${name#wit:} ;; open:*) from=$root/tools/laws/open/${name#open:} ;; *) from=$root/tools/program-refusals/$name ;; esac
     at=$(mktemp -d "$work/XXXXXX"); app=$at/app; cp -R "$from" "$app"; said=$out/said/$name; placed "$app"
-    ruling=$(ruled "$name" 2); [ "$ruling" = dropped ] && return
+    ruling=$(ruled "$name" 2)
     lacks=$(lacking "$app" "$name")
     if [ -n "$lacks" ]; then printf '%s\tlacks\t%s\t-\t-\t\t-\t\t-\t-\t%s\n' "$name" "${name#*:}" "the case names a package that does not stand with it: $lacks" >> "$out/rows.tsv"; return; fi
     timeout "${LIMIT:-60}" "$AVRA3" check "$app" > "$at/check" 2>&1 < /dev/null; checked=$?
@@ -117,6 +119,8 @@ out=$1; pattern=${2:-.}; mkdir -p "$out/said"; out=$(cd "$out" && pwd); : > "$ou
 work=$(mktemp -d); trap 'find "$work" -depth -delete' EXIT
 . "$root/tools/lib/cases.sh"
 { cases_in "$root/tools/program-refusals"; ls "$root/tools/laws/witnesses" | sed 's/^/wit:/'; ls "$root/tools/laws/open" | sed 's/^/open:/'; } | grep -E -e "$pattern" |
-    xargs -P "${JOBS:-3}" -I{} sh "$0" --one {} "$out" "$work"
+    awk -F'\t' -v share="${SHARE:-1/1}" 'BEGIN { split(share, s, "/") } NR == FNR { if ($2 == "dropped") dropped[$1]; next } !($0 in dropped) && n++ % s[2] == s[1] - 1' "$root/tools/laws/ruled.tsv" - > "$work/cases"
+xargs -P "${JOBS:-3}" -I{} sh "$0" --one {} "$out" "$work" < "$work/cases"
 sort -o "$out/rows.tsv" "$out/rows.tsv"
 echo "swept $(wc -l < "$out/rows.tsv") cases by $(readlink -f "$(command -v "$AVRA3")"), $(date -r "$(readlink -f "$(command -v "$AVRA3")")" '+%F %H:%M' 2>/dev/null)"
+[ "$(cut -f1 "$out/rows.tsv" | sort -u | wc -l)" -eq "$(wc -l < "$work/cases")" ] || { echo "sweep: $(wc -l < "$work/cases") cases were taken, and not each has its row" >&2; exit 1; }

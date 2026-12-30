@@ -396,13 +396,11 @@ export fn emit_bitcode(
     imported: List<int> = [],
 ) -> Result<Bytes, string> {
     let made: Cell<Bytes> = Cell.new("".bytes())
-    let failure = emit_mode(l, ix, "", which, Written.Bitcode(made), target, imported)
+    let read = (m: ptr) -> made.set(buffer_octets(LLVMWriteBitcodeToMemoryBuffer(m)))
+    let failure = emit_mode(l, ix, "", which, Written.Read(read), target, imported)
     if failure != null { fail failure! }
     .Ok(made.get())
 }
-
-/// The octets of the module `m` as bitcode.
-fn bitcode_octets(m: ptr) -> Bytes { buffer_octets(LLVMWriteBitcodeToMemoryBuffer(m)) }
 
 /// The link option that drops code nothing reaches: Mach-O drops by
 /// atom, ELF by section — and every definition is emitted in one of its own.
@@ -451,9 +449,9 @@ export fn inlines_runtime() -> bool { avra_llvm_inlines_runtime() != 0 }
 /// the same code, so a kept object's key holds it.
 export fn emitter() -> int { avra_llvm_emitter() }
 
-/// What a module is written as. An `Object`'s module leaves with its context,
-/// for a worker to write and dispose.
-enum Written { Text, Bitcode(made: Cell<Bytes>), Object(opt: int, workers: int) }
+/// What a module is written as, `Read` where it is read as it stands and goes. An `Object`'s module leaves
+/// with its context, for a worker to write and dispose.
+enum Written { Text, Read(by: fn(ptr)), Object(opt: int, workers: int) }
 
 /// A program with a symbol nothing declares — a DEFECT, in its own words.
 export fn not_closed(missing: string) -> string {
@@ -557,8 +555,8 @@ fn emit_mode(
     avra_llvm_dispose_builder(b)
     let written = match form {
         .Text -> avra_llvm_print_module_to_file(m, path),
-        .Bitcode(made) -> {
-            made.set(bitcode_octets(m))
+        .Read(by) -> {
+            by(m)
             0
         },
         .Object(opt, workers) -> avra_llvm_emit_object_later_targeted(m, lc, path, opt, workers, triple),

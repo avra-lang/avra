@@ -6,6 +6,7 @@
 // a client that names no host. The fixtures below are signed by the
 // test authority in @std.tls.testing and are good for nothing else.
 use @std.io.{read_bytes}
+use @std.meta.{embed}
 use @std.tls.{Config, TlsError, client_config, server_config, anchored, roots_path}
 use @std.tls.testing.{localhost_ca, localhost_chain, localhost_key, trusting_localhost}
 
@@ -105,6 +106,71 @@ fn expired_key() -> Bytes {
     )
 }
 
+/// A root that signed itself with SHA-1, as many of the oldest in use did.
+const SHA1_ROOT: string = embed("certs/sha1_root.pem")
+
+/// A localhost leaf holding an RSA key, signed by `SHA1_ROOT` with SHA-256.
+const RSA_LEAF: string = embed("certs/rsa_leaf.pem")
+
+/// The same leaf, signed by `SHA1_ROOT` with SHA-1.
+const RSA_LEAF_SHA1: string = embed("certs/rsa_leaf_sha1.pem")
+
+/// The same leaf, signed by another key under `SHA1_ROOT`'s name.
+const RSA_LEAF_IMPOSTOR: string = embed("certs/rsa_leaf_impostor.pem")
+
+/// The same leaf under a middle certificate `SHA1_ROOT` signed, sent with it: signed with SHA-256, with SHA-1, and
+/// with SHA-256 but expired on 2021-01-01.
+const MIDDLE_GOOD: string = embed("certs/middle_good.pem")
+
+const MIDDLE_SHA1: string = embed("certs/middle_sha1.pem")
+
+const MIDDLE_EXPIRED: string = embed("certs/middle_expired.pem")
+
+/// The key of each of these leaves.
+const RSA_LEAF_KEY: string = embed("certs/rsa_leaf.key")
+
+/// That key as openssl writes one by default, under `BEGIN PRIVATE KEY`, and another's.
+const RSA_LEAF_KEY_PKCS8: string = embed("certs/rsa_leaf_pkcs8.key")
+
+const RSA_STRANGER_KEY_PKCS8: string = embed("certs/rsa_stranger_pkcs8.key")
+
+/// `localhost_key`, which is under `BEGIN PRIVATE KEY`, under `BEGIN EC PRIVATE KEY`.
+const LOCALHOST_KEY_SEC1: string = embed("certs/localhost_sec1.key")
+
+/// What a server says of `key` for `leaf`, or a trusting client's verdict on it.
+fn keyed(leaf: string, key: string) -> string {
+    match served(leaf.bytes(), key.bytes()) {
+        .Ok(sc) -> verdict(anchored("${SHA1_ROOT}\n${localhost_ca().text() ?? ""}".bytes()), sc, "localhost"),
+        .Err(e) -> e.describe().message.split(": ").last() ?? "",
+    }
+}
+
+/// What a client trusting `SHA1_ROOT` alone says of a server presenting `leaf`.
+fn asked_rsa(leaf: string, host: string) -> string {
+    match served(leaf.bytes(), RSA_LEAF_KEY.bytes()) {
+        .Ok(sc) -> verdict(anchored(SHA1_ROOT.bytes()), sc, host),
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// An RSA server and a client that trusts its root, on TLS 1.3.
+fn rsa_on_newest() -> Result<bool, TlsError> {
+    let p = paired(
+        anchored(SHA1_ROOT.bytes())?,
+        served(RSA_LEAF.bytes(), RSA_LEAF_KEY.bytes())?,
+        "localhost",
+    )?
+    shaken(p)? && p.c.version() == 772
+}
+
+/// How many certificates the system's bundle holds, and how many of them are anchors.
+fn system_roots_read() -> Result<string, TlsError> {
+    let bundle = read_bytes(roots_path() ?? "") catch "".bytes()
+    let held = (bundle.text_lossy().split("-----BEGIN CERTIFICATE-----").length) - 1
+    let c = anchored(localhost_ca())?
+    .Ok("${held > 0} ${held - c.trusting(bundle)?}")
+}
+
 /// A server presenting localhost first, then the wildcard.
 fn named_server() -> Result<Config, TlsError> {
     let s = server_config()?
@@ -170,9 +236,14 @@ fn lapsed(host: string) -> string {
     "${host}'s certificate is not trusted: The certificate validity has expired"
 }
 
+fn words_of(r: Result<string, TlsError>) -> string {
+    match r { .Ok(s) -> s, .Err(e) -> e.describe().message }
+}
+
 spec "std.tls certificates" {
     given "a client's default trust" {
         then "the system's bundle is found and loaded" { passes(system_roots_load()) }
+        then "no certificate of the system's bundle is passed over" { words_of(system_roots_read()) == "true 0" }
         then "the system's anchors do not include the test authority" {
             asked_system("localhost") == unsigned("localhost")
         }
@@ -188,6 +259,41 @@ spec "std.tls certificates" {
         }
         then "a wildcard does not cover its own parent" {
             asked_named("example.test") == misnamed("example.test")
+        }
+    }
+    given "a server holding an RSA key, under a root that signed itself with SHA-1" {
+        then "is verified, on TLS 1.3" { passes(rsa_on_newest()) }
+        then "a host it does not name is refused" { asked_rsa(RSA_LEAF, "example.com") == misnamed("example.com") }
+        then "a leaf signed with SHA-1 is refused" {
+            asked_rsa(RSA_LEAF_SHA1, "localhost").starts_with(
+                "localhost's certificate is not trusted: ",
+            )
+        }
+        then "is verified through a middle certificate, and refused where SHA-1 signed that one or it is out of date" {
+            asked_rsa(MIDDLE_GOOD, "localhost") == "<ok>" &&
+                asked_rsa(MIDDLE_SHA1, "localhost").starts_with(
+                    "localhost's certificate is not trusted: ",
+                ) &&
+                asked_rsa(MIDDLE_EXPIRED, "localhost") == lapsed("localhost")
+        }
+        then "a leaf another key signed under the root's name is refused" {
+            asked_rsa(RSA_LEAF_IMPOSTOR, "localhost") == unsigned("localhost")
+        }
+        then "a client that does not trust the root refuses it" {
+            asked_of(RSA_LEAF.bytes(), RSA_LEAF_KEY.bytes(), "localhost") == unsigned("localhost")
+        }
+    }
+    given "a server's private key, under each heading it is written with" {
+        then "an RSA one is taken as BEGIN RSA PRIVATE KEY" { keyed(RSA_LEAF, RSA_LEAF_KEY) == "<ok>" }
+        then "an RSA one is taken as BEGIN PRIVATE KEY" { keyed(RSA_LEAF, RSA_LEAF_KEY_PKCS8) == "<ok>" }
+        then "an elliptic one is taken as BEGIN EC PRIVATE KEY" {
+            keyed(localhost_chain().text() ?? "", LOCALHOST_KEY_SEC1) == "<ok>"
+        }
+        then "an elliptic one is taken as BEGIN PRIVATE KEY" {
+            keyed(localhost_chain().text() ?? "", localhost_key().text() ?? "") == "<ok>"
+        }
+        then "another RSA key is refused" {
+            keyed(RSA_LEAF, RSA_STRANGER_KEY_PKCS8) == "a private key that is not its certificate's"
         }
     }
     given "what a client verifies" {

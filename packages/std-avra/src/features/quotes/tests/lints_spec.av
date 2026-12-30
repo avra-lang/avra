@@ -1,0 +1,508 @@
+// A lint is a pattern of code and what to write in its place, read by a check and never run: what its pattern names is read
+// by its `where` and its `after`, and what it offers is typed where it stands, or its words are said alone.
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.quotes.lint_findings.{AvraPackage as LintingPackage}
+use features.quotes.lints.{AvraPackage as LintsPackage}
+use package.{AvraPackage, AvraSources}
+use tests.package_files.{package_text}
+use tests.prelude_support.{prelude_built, real_prelude_listed}
+
+/// `@std/meta` as a package reads it.
+const META: string = "@std.meta"
+
+const USE: string = "use @std.meta.{lint}\n\n"
+
+/// The owner's form: a pattern whose hole says its type, and what to write.
+const LAST: string = "/// A list already has a word for its last element.\nlint last_index {\n    before: pattern { \${xs: List}[\${xs}.length - 1] }\n    after: quote { \${xs}.last()! }\n}\n"
+
+/// One with no `after`: its words, and no fix.
+const WORDS_ALONE: string = "/// A list already has a word for its last element.\nlint last_index {\n    before: pattern { \${xs: List}[\${xs}.length - 1] }\n}\n"
+
+/// One that asks before it speaks.
+const ASKING: string = "/// A list already has a word for its last element.\nlint last_index {\n    before: pattern { \${xs: List}[\${xs}.length - 1] }\n    after: quote { \${xs}.last()! }\n    where: xs.steady()\n}\n"
+
+/// One whose `before` names what is written elsewhere.
+const ELSEWHERE: string = "const HELD: string = \"xs\"\n\n/// Its words.\nlint last_index {\n    before: HELD\n}\n"
+
+/// The package whose file `lints.av` says `lints` and whose file `main.av` says `text`: what it refuses, then what its lints
+/// find, each with what it offers.
+fn told(lints: string, text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    let files = ["meta", "rule", "asks", "lint"].map("src/${it}.av")
+    for f in files { ctx.engine.buffered(EnginePlace.Package(META).at(f), package_text("../std-meta/${f}")) }
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: files })
+    AvraPackage { name: "@std.lints" }.list(AvraSources { root: "src", paths: [] })
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/lints.av"), USE + lints)
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), text)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/lints.av", "src/main.av"] })
+    let refused = p.checked().map(it.voice.said)
+    refused
+        .concat(
+            p
+                .linted()
+                .map(
+                    (f) -> "${f.said.voice.kind?.word ?? ""}: ${f.said.voice.said} -> ${f.becomes ?? "-"}",
+                ),
+        )
+        .join("; ")
+}
+
+const SAID: string = "lints.last_index: A list already has a word for its last element."
+
+spec "lints — the form" {
+    then "a pattern and what to write: said, with the fix" {
+        same(
+            told(LAST, "fn f(names: List<string>) -> string { names[names.length - 1] }\n"),
+            "${SAID} -> names.last()!",
+        )
+    }
+    then "with no `after`: said, and nothing offered" {
+        same(
+            told(WORDS_ALONE, "fn f(names: List<string>) -> string { names[names.length - 1] }\n"),
+            "${SAID} -> -",
+        )
+    }
+    then "with a `where`: said only where it holds" {
+        all_of(
+            [
+                same(
+                    told(
+                        ASKING,
+                        "fn f(names: List<string>) -> string { names[names.length - 1] }\n",
+                    ),
+                    "${SAID} -> names.last()!",
+                ),
+                same(
+                    told(
+                        ASKING,
+                        "fn g() -> List<int> { [1] }\n\nfn f() -> int { g()[g().length - 1] }\n",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "lints — what is found" {
+    then "a hole's type is held to: a map's entry counted to is no list's" {
+        same(
+            told(
+                LAST,
+                "fn f(m: Map<int, string>) -> string? { m.get(m.length - 1) }\n\nfn g(a: List<int>, b: List<int>) -> int { a[b.length - 1] }\n",
+            ),
+            "",
+        )
+    }
+    then "what would call twice is said, and its fix is the writer's" {
+        same(
+            told(LAST, "fn g() -> List<int> { [1] }\n\nfn f() -> int { g()[g().length - 1] }\n"),
+            "${SAID} -> -",
+        )
+    }
+    then "it is found however it is spaced: over lines, and with a comment inside" {
+        all_of(
+            [
+                same(
+                    told(LAST, "fn f(names: List<string>) -> string { names[names . length-1] }\n"),
+                    "${SAID} -> names.last()!",
+                ),
+                same(
+                    told(
+                        LAST,
+                        "fn f(names: List<string>) -> string {\n    names[\n        names.length // all of them\n            - 1\n    ]\n}\n",
+                    ),
+                    "${SAID} -> names.last()!",
+                ),
+                same(
+                    told(
+                        LAST,
+                        "fn f(names: List<string>) -> int { names.length - 2 }\n\nfn g(names: List<string>) -> string { names[names.length - 1] }\n",
+                    ),
+                    "${SAID} -> names.last()!",
+                ),
+            ],
+        )
+    }
+    then "a place written is not what the fix reads, so nothing is said" {
+        all_of(
+            [
+                same(told(LAST, "fn f(mut a: List<int>) { a[a.length - 1] = 2 }\n"), ""),
+                same(
+                    told(
+                        LAST,
+                        "type P = { x: int }\n\nfn f(mut a: List<P>) { a[a.length - 1].x = 2 }\n",
+                    ),
+                    "",
+                ),
+                same(told(LAST, "fn f(mut a: List<List<int>>) { a[a.length - 1].push(2) }\n"), ""),
+                same(
+                    told(
+                        LAST,
+                        "fn g(mut a: List<int>) { a.push(1) }\n\nfn f(mut a: List<List<int>>) { g(a[a.length - 1]) }\n",
+                    ),
+                    "",
+                ),
+                same(
+                    told(LAST, "fn f(a: List<List<int>>) -> int { a[a.length - 1].length }\n"),
+                    "${SAID} -> a.last()!",
+                ),
+            ],
+        )
+    }
+    then "each in a chain, a program's own statement and a method's body" {
+        same(
+            told(
+                LAST,
+                "type P = { sets: List<List<int>> }\n\nimpl P {\n    fn at() -> int { self.sets[self.sets.length - 1][0] }\n}\n\nlet xs = [1, 2]\nprintln(\"\${xs[xs.length - 1]}\")\n",
+            ),
+            "${SAID} -> self.sets.last()!; ${SAID} -> xs.last()!",
+        )
+    }
+    then "where a type is not known it says it could not judge, unless what is known says enough" {
+        same(
+            told(
+                LAST,
+                "fn f(names: List<string>) -> string {\n    let n: int = \"a\"\n    names[names.length - 1]\n}\n",
+            )
+                .split("; ")
+                .last() ?? "",
+            "lints.last_index: `last_index` cannot judge this: a type it reads is not known here -> -",
+        )
+    }
+    then "a lint does not find itself, nor a quote" {
+        same(
+            told(
+                LAST,
+                "use @std.meta.{Code}\n\nfn f(a: Code) -> Code { quote { \${a}[\${a}.length - 1] } }\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lints — a lint written wrong" {
+    then "a name no hole defines is not defined, at the lint" {
+        same(
+            told(LAST.replace("{ \${xs}.last", "{ \${ys}.last"), "let _a = 1\n"),
+            "`ys` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "one with no `///` is refused" {
+        same(
+            told(LAST.split("\n").drop(1).join("\n"), "let _a = 1\n"),
+            "a lint's `///` is what is said where it finds something, and this one has none",
+        )
+    }
+    then "a `before` written elsewhere is refused" {
+        same(
+            told(ELSEWHERE, "let _a = 1\n"),
+            "`before` stands as a pattern in `lint`'s template, and `HELD` is none",
+        )
+    }
+    then "a `where` no check answers is refused" {
+        same(
+            told(ASKING.replace("xs.steady()", "1 == 1"), "let _a = 1\n"),
+            "a lint's `where` is read by the check, never run: it joins what is asked of its holes by `&&`, `||` and `!`",
+        )
+    }
+}
+
+/// What the program `text` refuses.
+fn refused(text: string) -> string { prelude_built(text).refused.map(it.voice.said).join("; ") }
+
+spec "lints — one that could never speak, or never be done" {
+    then "a member its type has none of, in what it finds or writes" {
+        all_of(
+            [
+                same(
+                    told(LAST.replace(".length", ".lenght"), "let _a = 1\n"),
+                    "`List` has no `lenght`, so this lint would never speak",
+                ),
+                same(
+                    told(LAST.replace(".last()", ".lst()"), "let _a = 1\n"),
+                    "`List` has no `lst`, so this lint would never speak",
+                ),
+                same(
+                    told(
+                        LAST.replace("xs: List", "xs").replace(".length", ".lenght"),
+                        "let _a = 1\n",
+                    ),
+                    "no type in sight of this lint has a `lenght`, so it would never speak",
+                ),
+                same(told(LAST.replace("xs: List", "xs"), "let _a = 1\n"), ""),
+            ],
+        )
+    }
+    then "one that finds what it writes" {
+        same(
+            told(LAST.replace("\${xs}.last()!", "[\${xs}[\${xs}.length - 1]][0]"), "let _a = 1\n"),
+            "`last_index` finds what it writes, so its fix is never done",
+        )
+    }
+}
+
+spec "`pattern` stays a name" {
+    then "a value compared before a block: `if r == pattern { … }`" {
+        same(
+            refused(
+                "fn f(r: int, pattern: int) -> bool {\n    mut saw = false\n    if r == pattern { saw = true }\n    saw\n}\n",
+            ),
+            "",
+        )
+    }
+    then "a field read before a block: `if r.pattern { … }`" {
+        same(
+            refused(
+                "type R = { pattern: bool }\n\nfn f(r: R) -> int {\n    if r.pattern { return 1 }\n    0\n}\n",
+            ),
+            "",
+        )
+    }
+    then "a field read before arms: `match row.pattern { … }`" {
+        same(
+            refused(
+                "type R = { pattern: int }\n\nfn f(row: R) -> int {\n    match row.pattern {\n        1 -> 2,\n        _ -> 0,\n    }\n}\n",
+            ),
+            "",
+        )
+    }
+    then "an instance's own name, bare and with settings: `rule pattern { … }`, `piece pattern { home: … }`" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "component rule { n: int = 0 }\n\ncomponent rules { each: List<rule> }\n\nrules all {\n    rule pattern { n: 1 }\n    rule other {}\n}\n\nlet _a = all.each.length\n",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "component piece {\n    name: string\n    home: string\n}\n\ncomponent owed { pieces: List<piece> }\n\nowed held {\n    piece pattern { home: \"patterns\" }\n}\n\nlet _a = held.pieces.length\n",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "a call, a local and a named argument" {
+        same(
+            refused(
+                "fn pattern(pattern: int) -> int { pattern + 1 }\n\nfn f() -> int {\n    let g = pattern(pattern: 1)\n    g\n}\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lints — those every check asks" {
+    then "read off its own file, `@std/meta` nowhere to be read" {
+        same(unasked(LAST), "")
+    }
+    then "one a check cannot read is said, never left out in silence" {
+        same(
+            unasked(ELSEWHERE),
+            "`src/lists.av` of `@std.lints` writes 1 lints and 0 can be read: no check asks the others",
+        )
+    }
+}
+
+/// Which lints the shared file `lints` writes that no check asks, nothing of `@std/meta` placed.
+fn unasked(lints: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("@std.lints").at("src/lists.av"), USE + lints)
+    let shared = AvraPackage { name: "@std.lints" }
+    shared.list(AvraSources { root: "src", paths: ["src/lists.av"] })
+    shared.lints_unasked().join("; ")
+}
+
+/// The lints the text `lints` writes, those every check asks in the engine in force.
+fn lints_shipped(lints: string) {
+    let files = ["meta", "rule", "asks", "lint"].map("src/${it}.av")
+    for f in files { in_force().buffered(EnginePlace.Package(META).at(f), package_text("../std-meta/${f}")) }
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: files })
+    in_force().buffered(EnginePlace.Package("@std.lints").at("src/lists.av"), USE + lints)
+    AvraPackage { name: "@std.lints" }.list(AvraSources { root: "src", paths: ["src/lists.av"] })
+}
+
+/// What a package of one file, which reads `text`, finds by the shared lints `lints`, and how many files are looked at.
+fn found_given(lints: string, text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    lints_shipped(lints)
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), text)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let found = p.linted().map((f) -> "${f.said.voice.said} -> ${f.becomes ?? "-"}").join("; ")
+    "${found} | linted_of ${ctx.engine.worked().filter(it.ends_with(".linted_of")).length}"
+}
+
+spec "lints — given a package that imports none" {
+    then "found by what they say, with no `@std/meta` in sight" {
+        same(
+            found_given(LAST, "fn f(names: List<string>) -> string { names[names.length - 1] }\n"),
+            "A list already has a word for its last element. -> names.last()! | linted_of 1",
+        )
+    }
+    then "given none, no file is looked at" {
+        same(
+            found_given("", "fn f(names: List<string>) -> string { names[names.length - 1] }\n"),
+            " | linted_of 0",
+        )
+    }
+}
+
+/// One whose fix binds looser than what it replaces.
+const LOOSER: string = "/// Counted to none.\nlint emptied {\n    before: pattern { \${xs: List}.is_empty() }\n    after: quote { \${xs}.length == 0 }\n}\n"
+
+spec "lints — what is written in its place" {
+    then "of another type than what it replaces: said, and nothing offered" {
+        same(
+            told(
+                LAST.replace(".last()!", ".first()"),
+                "fn f(names: List<string>) -> string { names[names.length - 1] }\n",
+            ),
+            "${SAID} -> -",
+        )
+    }
+    then "at one site its fix types and at another not: said at both, offered at the one" {
+        same(
+            told(
+                "/// Its words.\nlint paired {\n    before: pattern { [\${a}, \${b}].length }\n    after: quote { \${a} + \${b} }\n}\n",
+                "fn f(a: int, b: int) -> int { [a, b].length }\n\nfn g(a: string, b: string) -> int { [a, b].length }\n",
+            ),
+            "lints.paired: Its words. -> a + b; lints.paired: Its words. -> -",
+        )
+    }
+    then "over a type parameter, in the definition that binds it" {
+        same(
+            told(LAST, "fn f<T>(xs: List<T>) -> T { xs[xs.length - 1] }\n"),
+            "${SAID} -> xs.last()!",
+        )
+    }
+    then "read otherwise where it lands: offered only where it stands whole" {
+        all_of(
+            [
+                same(
+                    told(LOOSER, "fn f(xs: List<int>) -> bool { xs.is_empty() }\n"),
+                    "lints.emptied: Counted to none. -> xs.length == 0",
+                ),
+                same(
+                    told(LOOSER, "fn f(xs: List<int>) -> bool { !xs.is_empty() }\n"),
+                    "lints.emptied: Counted to none. -> -",
+                ),
+            ],
+        )
+    }
+    then "each list of one type asks its type once, and no definition is typed for it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        lints_shipped(LAST)
+        ctx.engine.buffered(
+            EnginePlace.Package("p").at("src/main.av"),
+            "fn f(a: List<int>) -> int { a[a.length - 1] }\n\nfn g(b: List<int>, c: List<int>) -> int { b[b.length - 1] + c[c.length - 1] }\n",
+        )
+        let p = AvraPackage { name: "p" }
+        p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let found = p.linted().length
+        let asked = (q: string) -> "${q} ${ctx.engine.worked().filter(it.ends_with(".${q}")).length}"
+        same(
+            "found ${found}, ${asked("typed_written")}, ${asked("typed_file")}",
+            "found 3, typed_written 1, typed_file 2",
+        )
+    }
+}
+
+spec "lints — what an edit asks again" {
+    then "the one definition whose body moved, of the one file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        let files = ["meta", "rule", "asks", "lint"].map("src/${it}.av")
+        for f in files { ctx.engine.buffered(EnginePlace.Package(META).at(f), package_text("../std-meta/${f}")) }
+        AvraPackage { name: META }.list(AvraSources { root: "src", paths: files })
+        AvraPackage { name: "@std.lints" }.list(AvraSources { root: "src", paths: [] })
+        let main = EnginePlace.Package("p").at("src/main.av")
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/lints.av"), USE + LAST)
+        ctx.engine.buffered(
+            main,
+            "fn f(a: List<int>, b: List<int>) -> int { a[a.length - 1] }\n\nfn g(a: List<int>, b: List<int>) -> int { b[b.length - 1] }\n",
+        )
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/other.av"), "fn h() -> int { 3 }\n")
+        let p = AvraPackage { name: "p" }
+        p.list(AvraSources { root: "src", paths: ["src/lints.av", "src/main.av", "src/other.av"] })
+        let _ = p.linted()
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(
+            main,
+            "fn f(a: List<int>, b: List<int>) -> int { a[a.length - 1] }\n\nfn g(a: List<int>, b: List<int>) -> int { 4 + b[b.length - 1] }\n",
+        )
+        let _ = p.linted()
+        let again = ctx.engine.worked().drop(before)
+        same(
+            ["linted_of", "linted_in", "lints_of", "lints_asked", "typed_file", "typed_written"]
+                .map((q) -> "${q} ${again.filter(it.ends_with(".${q}")).length}")
+                .join(", "),
+            "linted_of 1, linted_in 1, lints_of 0, lints_asked 0, typed_file 1, typed_written 0",
+        )
+    }
+}
+
+spec "lints — a whole statement is a pattern" {
+    then "an `if` that answers, where it stands last and where it is held" {
+        all_of(
+            [
+                same(
+                    told(CHOSEN, "fn f(a: int) -> bool { if a > 9 { true } else { false } }\n"),
+                    "lints.chosen: Its words. -> a > 9",
+                ),
+                same(
+                    told(
+                        CHOSEN,
+                        "fn f(a: int) -> bool {\n    let b = if a > 9 { true } else { false }\n    !b\n}\n",
+                    ),
+                    "lints.chosen: Its words. -> a > 9",
+                ),
+            ],
+        )
+    }
+    then "a `for`, its body with it" {
+        same(
+            told(
+                PUSHED,
+                "fn f(a: List<int>) -> List<int> {\n    mut out: List<int> = []\n    for n in a { out.push(n) }\n    out\n}\n",
+            ),
+            "lints.pushed: Its words. -> out.extend(a)",
+        )
+    }
+    then "an arm, where it stands in a `match`" {
+        same(
+            told(
+                "/// Its words.\nlint nothing {\n    before: pattern { 0 -> \${x} }\n}\n",
+                "fn f(a: int) -> int {\n    match a {\n        0 -> 5\n        _ -> 6\n    }\n}\n",
+            ),
+            "lints.nothing: Its words. -> -",
+        )
+    }
+    then "one that does not find its own `before` is refused" {
+        same(
+            told(
+                "/// Its words.\nlint anything {\n    before: pattern { \${x} }\n}\n",
+                "let _a = 1\n",
+            ),
+            "`anything` does not find the code its own `before` writes, so it would never speak",
+        )
+    }
+}
+
+/// An `if` that says again what it asks.
+const CHOSEN: string = "/// Its words.\nlint chosen {\n    before: pattern { if \${c} { true } else { false } }\n    after: quote { \${c} }\n}\n"
+
+/// A loop that pushes what it walks.
+const PUSHED: string = "/// Its words.\nlint pushed {\n    before: pattern { for \${x} in \${xs: List} { \${out: List}.push(\${x}) } }\n    after: quote { \${out}.extend(\${xs}) }\n}\n"

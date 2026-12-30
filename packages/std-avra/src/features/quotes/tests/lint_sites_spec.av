@@ -1,0 +1,96 @@
+// A finding is accepted by a licence over its line or its statement, or by its declaration's name on the package's list of
+// what it owes, which only shrinks.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.quotes.lint_findings.{AvraPackage as LintingPackage}
+use features.quotes.lint_sites.{AvraPackage as SitedPackage}
+use features.quotes.lints.{AvraPackage as LintsPackage}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+const LAST: string = "use @std.meta.{lint}\n\n/// A list has a word for it.\nlint last_index {\n    before: pattern { \${xs: List}[\${xs}.length - 1] }\n}\n"
+
+/// The declarations the program `text` holds a finding in that it does not owe by the list `owed`, then what it owes for
+/// nothing.
+fn standing(text: string, owed: string = "") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("@std.lints").at("src/lists.av"), LAST)
+    AvraPackage { name: "@std.lints" }.list(AvraSources { root: "src", paths: ["src/lists.av"] })
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), text)
+    ctx.engine.buffered(EnginePlace.Package("p").at("owed.toml"), owed)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let found = p.linted()
+    p
+        .unowed(found)
+        .map(it.owner ?? "the program")
+        .concat(p.lints_paid(found).map(it.voice.said))
+        .join("; ")
+}
+
+const ONE: string = "fn last(xs: List<int>) -> int {\n    xs[xs.length - 1]\n}\n"
+
+/// `ONE` with `line` over the line that is found.
+fn over(line: string) -> string { ONE.replace("    xs[", "    ${line}\n    xs[") }
+
+spec "lint sites — a licence" {
+    then "with none, the declaration it is in" { same(standing(ONE), "last") }
+    then "over its line, for that lint, with its reason" {
+        same(standing(over("// LICENSED lists.last_index: held on purpose")), "")
+    }
+    then "one of a run of licences" {
+        same(
+            standing(
+                over(
+                    "// LICENSED lists.last_index: held on purpose\n    // LICENSED other.law: too",
+                ),
+            ),
+            "",
+        )
+    }
+    then "with no reason, or for another lint, or a line apart, it is none" {
+        same(
+            [
+                "// LICENSED lists.last_index:",
+                "// LICENSED lists.other: why",
+                "// LICENSED lists.last_index: why\n    // as said",
+            ]
+                .map((l) -> standing(over(l)))
+                .join("; "),
+            "last; last; last",
+        )
+    }
+    then "over the statement that holds it, lines above" {
+        same(
+            standing(
+                "fn last(xs: List<int>) -> int {\n    // LICENSED lists.last_index: held on purpose\n    let a = [\n        xs[xs.length - 1],\n    ]\n    a[0]\n}\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lint sites — what a package owes" {
+    then "a declaration listed under the lint is not said" { same(standing(ONE, "[lists]\nlast_index = [\"last\"]\n"), "") }
+    then "a method is listed after its type, and a statement of the program by nothing" {
+        same(
+            standing(
+                "type P = { xs: List<int> }\n\nimpl P {\n    fn last() -> int { self.xs[self.xs.length - 1] }\n}\n\nlet xs = [1]\nlet _a = xs[xs.length - 1]\n",
+            ),
+            "P.last; the program",
+        )
+    }
+    then "a name in which the lint finds nothing is refused" {
+        same(
+            standing(
+                "fn last(xs: List<int>) -> int { xs.last()! }\n",
+                "[lists]\nlast_index = [\"last\"]\n",
+            ),
+            "`owed.toml` lists `last` under `lists.last_index`, and nothing of that name in this package breaks it",
+        )
+    }
+}

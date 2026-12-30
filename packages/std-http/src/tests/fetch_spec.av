@@ -23,6 +23,7 @@ use @std.http.fetch.{
     delete,
     fetch,
     options,
+    own_agent,
     send,
 }
 use @std.http_message.message.{Body, Header, Request}
@@ -45,6 +46,17 @@ fn ft_server() -> Result<Server<App>, ClientError> {
             )
         },
     )
+}
+
+/// The `user-agent` a server heard, one a request, from requests under `asked`; "-" for none.
+fn ft_agents(asked: List<Options>) -> string {
+    let l? = (ft_lifted(listen("127.0.0.1", 0)) catch null) else { return "no server" }
+    let s = served(l, () -> App { hits: Cell.new(0) }, limits(), timing()) { _app, q -> text(200, q.header("user-agent") ?? "-") }
+    spawn must(s.run(cores: 1))
+    defer s.stop()
+    let shared = pool()
+    defer must(within secs(5) { shared.close_all() })
+    [ft_body(fetch(.Get, ft_url(s, "/"), .Empty, o with { pool: shared })) for o in asked].join(" ")
 }
 
 fn ft_url(s: Server<App>, path: string) -> string { "http://127.0.0.1:${s.listener.port}${path}" }
@@ -187,6 +199,21 @@ spec "@std.http fetch" {
         }
         then "a stream is sent chunked and arrives whole" {
             ft_seen("/s", ft_streamed).starts_with("POST|/s|ababab|text/plain|")
+        }
+    }
+    given "the name a request goes by" {
+        then "is the toolchain's and its version's, unless the options name another, name none, or the caller's headers do" {
+            ft_agents(
+                [
+                    Options {},
+                    Options { agent: "asker/2" },
+                    Options { agent: null },
+                    Options { headers: [Header { name: "User-Agent", value: "mine/3" }] },
+                ],
+            ) == "${own_agent} asker/2 - mine/3"
+        }
+        then "states a version of three numbers" {
+            own_agent.starts_with("avra/") && own_agent.split(".").length == 3
         }
     }
     given "the pool" {

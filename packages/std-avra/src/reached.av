@@ -48,7 +48,7 @@ use package.{
 }
 use package_laws.{AvraPackage as LawsPackage}
 use tests_reached.{AvraPackage as TestsReachedPackage}
-use pieces.{AvraPieceCalls, AvraUnitId, AvraUnitPart, unit_id}
+use pieces.{AvraPieceCalls, AvraUnitId, AvraUnitPart, part_lying, unit_id}
 use round_walk.{AvraClosure, AvraWalkUnits, many_of, walk_units}
 use rounds.{AvraClosureSite, AvraReachedHome, AvraRoundFrom, AvraWalked, unit_part_of}
 
@@ -200,14 +200,6 @@ impl AvraUnitSpot {
         AvraUnitRead { unit: u, named: named }
     }
 
-    /// Where each forced read of the unit `at` is written in its definition; none where it hears what this does not name.
-    fn forced(at: AvraUnitAt) -> AvraForcedIn? {
-        let by? = self.reader(at) else { return null }
-        let u? = self.unit(at) else { return null }
-        let d? = defining_in(at.asked, by.package, by.parts).first() else { return null }
-        AvraPackage { name: d.package }.forced_places(u, d, at.instance)
-    }
-
     /// The definition the unit `at` is of, lowered, read in the program `by`; none where nothing there answers it.
     fn piece(by: AvraUnitProgram, at: AvraUnitAt) -> AvraPiece? {
         let d? = defining_in(at.asked, by.package, by.parts).first() else { return null }
@@ -354,7 +346,22 @@ export impl AvraPackage {
         linking: AvraLinkedClosure?,
         id: AvraUnitId,
     ) -> AvraUnitPart? {
-        self.linked_calls(d, instance, linking).units.find(it.id == id)?.part()
+        if self.laid_apart(d) {
+            let s = self.const_symbol(d)
+            return if unit_id(s.spelled()) == id { s.part(true) } else { null }
+        }
+        self.part_written(d, instance, linking, id)
+    }
+
+    /// `unit_part` of the definition as it is written.
+    fn part_written(
+        d: AvraDefiner,
+        instance: AvraInstanced?,
+        linking: AvraLinkedClosure?,
+        id: AvraUnitId,
+    ) -> AvraUnitPart? {
+        let calls = AvraPackage_piece_calls_question(self, d, instance, linking)
+        in_force().read_in_place(() -> part_lying(in_force().asked_in_place(calls)?, id))
     }
 
     /// The definition `d` of this package lowered, a collect `in closure` gathering in the program whose entry `linking` names.
@@ -487,8 +494,7 @@ export impl AvraPackage {
                     instance: s.instance,
                     part: unit_part_of(units.part_name(u)),
                     names: units.calls(u).filter_map((v) -> placed.get(v)),
-                    settled: i > 0 &&
-                        AvraPackage { name: s.definer.package }.settled_piece(s.definer) != null,
+                    settled: i > 0 && AvraPackage { name: s.definer.package }.laid_apart(s.definer),
                 },
             )
         }
@@ -790,34 +796,56 @@ export impl AvraPackage {
         }
     }
 
-    /// The forced reads of `u`, lowered as `instance` of the definition `d` of this package, by where each is written in the
-    /// texts of `d`.
-    fn forced_places(u: AvraUnit, d: AvraDefiner, instance: AvraInstanced?) -> AvraForcedIn {
+    /// WHERE THE UNITS OF THE DEFINITION `d` OF THIS PACKAGE FORCE A READ, `instance` of it where it lowers one: each that does,
+    /// by which it is. No program is part of it, and no place in a file, so every program reads one answer and a fn written
+    /// above moves none.
+    ///
+    /// THE TECHNIQUE: each fn's table of places beside the fn, counted from its own start, joined as a program is linked (Go's
+    /// pclntab: Cox, "Go 1.2 Runtime Symbol Information", 2013; DWARF's line table, a section a fn).
+    @question
+    @by_key
+    fn forced_in(d: AvraDefiner, instance: AvraInstanced?, linking: AvraLinkedClosure?) -> Map<
+        AvraUnitPart,
+        AvraForcedIn,
+    > {
         let read = self.instance_read(d, instance)
-        let own = u.forced.map(it.at)
-        AvraForcedIn { unit: u.symbol.spelled(), at: if read == null { own } else { own.map(moved(it, read!)) }, of: d }
+        self
+            .linked_piece(d, instance, linking)
+            .by_part(
+                (u) -> AvraForcedIn {
+                    unit: u.symbol.spelled(),
+                    at: u.forced.map((f) -> if read == null { f.at } else { moved(f.at, read!) }),
+                    of: d,
+                },
+            )
+            .filter((e) -> !e.value.at.is_empty())
     }
 
-    /// Where each forced read of each of the units `ats` of the program at `path` is written: its entry's own code where one
-    /// names none.
-    fn units_forced(path: string, ats: List<AvraUnitAt?>, on: AvraHost?) -> List<AvraForcedIn> {
-        let of = ats.map(
-            (at) -> if at?.asked?.head == null { null } else { defining_in(at!.asked, self.name, self.parts_linked(path)).first() },
+    /// Where each forced read of each of the units `ats` of the program at `path` is written, its entry's own code where one
+    /// names none: none for a unit of a definition that forces no read.
+    fn units_forced(path: string, ats: List<AvraUnitAt?>, on: AvraHost?) -> List<AvraForcedIn?> {
+        ats.map(
+            (at) -> if at?.asked?.head == null { self.entry_forced(path, at, on) } else { self.unit_forced(path, at!) },
         )
-        let top = if of.any(it == null) { self.statements(AvraSourceFile.Written(path)) } else { null }
-        mut out: List<AvraForcedIn> = []
-        for i, at in ats {
-            let u = if at == null { self.entry_read(path, on).unit } else { self.unit_read(path, at!, on).unit }
-            let d = of[i]
-            let own = () -> AvraForcedIn {
-                unit: u.symbol.spelled(),
-                at: u.forced.map((f) -> moved(f.at, top!)),
-            }
-            out.push(
-                if d == null { own() } else { AvraPackage { name: d!.package }.forced_places(u, d!, at?.instance) },
-            )
-        }
-        out
+    }
+
+    /// Those of the unit `at` of the entry at `path`, its own code where it is none.
+    fn entry_forced(path: string, at: AvraUnitAt?, on: AvraHost?) -> AvraForcedIn {
+        let u = if at == null { self.entry_read(path, on).unit } else { self.unit_read(path, at!, on).unit }
+        if u.forced.is_empty() { return AvraForcedIn { unit: u.symbol.spelled(), at: [] } }
+        let top = self.statements(AvraSourceFile.Written(path))
+        AvraForcedIn { unit: u.symbol.spelled(), at: u.forced.map((f) -> moved(f.at, top)) }
+    }
+
+    /// Those of the unit `at` of a definition the program at `path` reads.
+    fn unit_forced(path: string, at: AvraUnitAt) -> AvraForcedIn? {
+        let d = defining_in(at.asked, self.name, self.parts_linked(path)).first()!
+        AvraPackage { name: d.package }.forced_in_at(
+            d,
+            at.instance,
+            self.gathering_for(path, at.gathers),
+            at.part,
+        )
     }
 
     /// What the unit `at` of the program at `path` stands in, lowered: its definition, or the entry's own top level.

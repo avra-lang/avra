@@ -79,6 +79,8 @@ export type EnginePending = {
     unrepeated: Cell<bool> = Cell.new(false),
     /// What the runs before asked so, and at which revision last, as the frontier taken up says.
     outside_before: Cell<EngineOutside> = Cell.new(EngineOutside {}),
+    /// The ways found to what is asked, where none was laid.
+    ways: EngineWays = EngineWays {},
     /// Whether what is asked now is only whether an answer stands.
     inquiring: Cell<bool> = Cell.new(false),
 }
@@ -587,7 +589,7 @@ impl EngineGraph {
         while above != asked {
             if above >= laid.count { return .Doubted }
             let child = above
-            above = laid.askers.at(child)
+            above = self.asker_to(child, asked)
             if above < 0 { return .Doubted }
             if self.owed.waiting.has(above) && !self.owed.is_open(above) {
                 under = above
@@ -609,7 +611,7 @@ impl EngineGraph {
         mut above = place
         while above != asked {
             let child = above
-            above = self.laid!.askers.at(child)
+            above = self.asker_to(child, asked)
             first = self.unsure_before(above, child, place) ?? first
         }
         first
@@ -684,7 +686,7 @@ impl EngineGraph {
     }
 
     /// The owed `p`, that nothing is sure to ask where `place` is asked, and each set aside for what it would ask: in doubt where
-    /// `place` may rest on it. Answers those it does not rest on.
+    /// `place` may rest on it, but owed again where a way to it is found now. Answers those it does not rest on.
     fn parted(place: int, p: int, sought: Cell<EngineSought>) -> List<int> {
         mut open = [p]
         mut elsewhere: List<int> = []
@@ -692,12 +694,14 @@ impl EngineGraph {
         while !open.is_empty() {
             let o = open.pop()
             for a in self.owed.aside_taken(o) { if self.owed.waiting.has(a.place) { open.push(a.place) } }
-            if self.may_rest_on(place, o, sought) {
-                self.left_in_doubt(o)
-                doubted = true
-                sought.set(sought.get().owed_more())
-            } else {
-                elsewhere.push(o)
+            match if self.may_rest_on(place, o, sought) { self.way_found(o, place) } else { EngineWay.Apart } {
+                .Apart -> elsewhere.push(o),
+                .Found -> self.owed_again([o]),
+                .Unknown -> {
+                    self.left_in_doubt(o)
+                    doubted = true
+                    sought.set(sought.get().owed_more())
+                },
             }
         }
         // what read one in doubt is owed now, and may have its turn before all that was looked for since
@@ -771,7 +775,7 @@ impl Engine {
                     graph.owed_again(elsewhere)
                     elsewhere = []
                     self.asked_ahead(p, () -> self.turn_taken(p, place))
-                    sought.set(EngineSought {})
+                    sought.set(sought.get().owed_more())
                 },
                 .Aside(under) -> {
                     // one `place` was found not to rest on is not asked for it: nothing waits for what that one asks
@@ -781,7 +785,7 @@ impl Engine {
                     graph.owed_again(elsewhere.concat([p]))
                     elsewhere = []
                     self.asked_ahead(first, () -> self.asked_whole(graph.key_at(first)))
-                    sought.set(EngineSought {})
+                    sought.set(sought.get().owed_more())
                     // on a cycle it is never trusted
                     if !owed.trusted.has(first) && graph.turn_under(p, place) is .After(_) { graph.left_in_doubt(p) }
                 },

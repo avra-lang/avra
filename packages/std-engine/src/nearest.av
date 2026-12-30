@@ -7,6 +7,7 @@
 use @std.engine.asks.{EngineAsk}
 use @std.engine.chain.{EngineChainAt}
 use @std.engine.hash.{EngineHash}
+use @std.engine.laid_aside.{ANOTHERS, shown}
 use @std.engine.layouts.{LAYOUT}
 use @std.path.{joined_path, normalized}
 use @std.time.{wall_secs}
@@ -27,26 +28,45 @@ type AskedAnew = { key: EngineHash, now: EngineAnew }
 /// An input run beside every graph: what it answers, and its stamp where that was the same before and after.
 type EngineInputRead = { ask: EngineAsk, stamp: int?, run: EngineRun, answer: EngineHash }
 
+/// A name frontiers are kept under, and the place of the program whose own it is: none for one that checkouts share.
+type EnginePlaced = { name: string, root: string? }
+
 /// The inputs of a graph begun from: those nothing told of, those whose stamp moved, and those nobody here can tell of.
 type EngineInputsMoved = { untold: List<EngineHash>, stamps: List<EngineHash>, gone: List<EngineHash> }
 
 /// How many of the inputs `reads` tells do not answer as they stand in `up`: every other is as it was, so an edit is told by what it read.
-fn inputs_moved(up: EngineBegun, reads: Map<EngineHash, EngineInputRead>) -> int { reads.filter((e) -> e.value.answer != up.graph.answer_held(e.key)).length }
+/// One `up` stamps and holds no answer of, since its graph was laid when nothing asked it any more, is none of them.
+fn inputs_moved(up: EngineBegun, reads: Map<EngineHash, EngineInputRead>) -> int {
+    reads.filter(
+        (e) -> {
+            let held = up.graph.answer_held(e.key)
+            held != null && held != e.value.answer
+        },
+    ).length
+}
 
 impl Engine {
     /// `was`, the last frontier `name`, about to be replaced, among those left beside it where it is another image's, another
     /// folder's — not `own`, this program's last where it stands — or what a switch moved away from; and the one this run began
-    /// from among them no more. To be asked in turn.
+    /// from among them no more, nor `own` where this image kept it: what comes of this run stands for it. To be asked in turn.
     fn others_told(name: string, was: EngineHash, own: EngineHash?) {
         let up = self.chain_taken.get()
-        let left = [h! for h in [
-            if was != own || self.image_of(was) != self.running_image()?.print { was } else { null },
-            up?.left,
-        ] if h != null]
+        let mine = self.running_image()?.print
+        let left = [h! for h in [if was != own || self.image_of(was) != mine { was } else { null }, up?.left] if h != null]
         if left.is_empty() { return }
         let begun = up?.at?.blob
-        let others = left.concat(self.others(name).filter((h) -> h != begun && h != own)).distinct()
+        let replaced = if own != null && self.image_of(own!) == mine { own } else { null }
+        let others = left
+            .concat(self.others(name).filter((h) -> h != begun && h != replaced))
+            .distinct()
         for i, h in others.take(OTHER_IMAGES) { self.store.name(other_key(name, i), h) }
+    }
+
+    /// `now` named the last frontier `name`, and this image's last.
+    fn last_named(name: string, now: EngineHash) {
+        self.store.name(frontier_key(name), now)
+        let mine = self.running_image()?.print
+        if mine != null { self.store.name(own_key(name, mine!), now) }
     }
 
     /// The frontiers left beside the last of `name`, the newest first.
@@ -99,7 +119,7 @@ impl Engine {
             .distinct()
             .filter((h) -> self.image_of(h!) == mine)
         mut nearest: EngineBegun? = null
-        mut least = self.inputs_apart(up, up, reads)
+        mut least = inputs_moved(up, reads)
         for h in left {
             let one? = self.whole_at(self.held_begun(h!)) else { continue }
             let apart = self.inputs_apart(one, up, reads)
@@ -111,13 +131,15 @@ impl Engine {
         nearest
     }
 
-    /// How many inputs of `one` do not answer as they answer now, told by `reads` and else as they stand in `up`, and how many of
-    /// `up` it does not hold: one of a smaller program has few that could differ, and lacks what the rest rests on.
+    /// How many inputs of `one` do not answer as they answer now, told by `reads` and else as they stand in `up`, and how many `up`
+    /// holds an answer of it does not: one of a smaller program has few that could differ, and lacks what the rest rests on.
     fn inputs_apart(one: EngineBegun, up: EngineBegun, reads: Map<EngineHash, EngineInputRead>) -> int {
         one.taken.frontier.inputs.filter(
                 (s) -> one.graph.answer_held(s.key) != (reads.get(s.key)?.answer ?? up.graph.answer_held(s.key)),
             ).length +
-            up.taken.frontier.inputs.filter((s) -> one.graph.answer_held(s.key) == null).length
+            up.taken.frontier.inputs.filter(
+                (s) -> one.graph.answer_held(s.key) == null && up.graph.answer_held(s.key) != null,
+            ).length
     }
 
     /// Each of `keys` read as it stands now; one nobody here can ask, or whose run asks others, is not among them.
@@ -218,6 +240,14 @@ impl Engine {
         .Stands
     }
 
+    /// The first of `names` under which this image kept a frontier that stands whole here, that frontier: whichever name holds it, it
+    /// rests on this image's own code, so none another image kept is begun from before it.
+    fn begun_own(names: List<EnginePlaced>) -> EngineBegun? {
+        names.find_map(
+            (n) -> if self.own_kept(n.name) == null { null } else { self.begun_whole(n.name, n.root) },
+        )
+    }
+
     /// The frontier `name`, whole in this store, to start from; none where none is kept, or it is not whole.
     fn begun_whole(name: string, root: string?) -> EngineBegun? {
         self.whole_at(self.begun_at(name, root)?)
@@ -264,11 +294,32 @@ impl Engine {
     }
 
     /// The frontier `name` this image kept last; `last` where that is it, or it kept none that stands.
-    fn own_or(name: string, last: EngineHash) -> EngineHash {
-        let others = self.others(name)
-        if others.is_empty() { return last }
-        let mine? = self.running_image()?.print else { return last }
-        if self.image_of(last) == mine { return last }
-        others.find((h) -> self.image_of(h) == mine) ?? last
+    fn own_or(name: string, last: EngineHash) -> EngineHash { self.own_kept(name) ?? last }
+
+    /// What a run of the program at `root` may begin from as it stands now, by each name it looks under: the last kept there, by
+    /// whom, and this image's own.
+    fn graphs_standing(
+        name: string,
+        root: string? = null,
+        program: string? = null,
+        kind: string? = null,
+    ) -> string {
+        let mine = self.running_image()?.print
+        [frontier_named(name, root), ..frontiers_shared(name, program, kind)]
+            .map(
+                (n) -> {
+                    let last = self.store.named(frontier_key(n))
+                    let by = if last == null || self.image_of(last!) == mine { "" } else { ANOTHERS }
+                    "${n}: ${shown(last)}${by}, its own ${shown(self.own_kept(n))}"
+                },
+            )
+            .join("; ")
+    }
+
+    /// The frontier `name` this image kept last: what it named so itself, else of those kept under it; none where none stands.
+    fn own_kept(name: string) -> EngineHash? {
+        let mine? = self.running_image()?.print else { return null }
+        let named = [h! for k in [own_key(name, mine), frontier_key(name)] for h in [self.store.named(k)] if h != null]
+        [..named, ..self.others(name)].find((h) -> self.image_of(h) == mine)
     }
 }

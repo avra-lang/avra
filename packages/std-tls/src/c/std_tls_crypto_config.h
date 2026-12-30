@@ -34,6 +34,13 @@
 #define PSA_WANT_ALG_HKDF_EXPAND 1
 #define PSA_WANT_ALG_TLS12_PRF 1
 
+/* SHA-1 by name alone: a certificate that says it is read, so a root
+ * that signed itself with it is an anchor — a root's own signature is
+ * never checked. It is given to an accelerator there is none of, so no
+ * code hashes with it and nothing signed with it verifies. */
+#define PSA_WANT_ALG_SHA_1 1
+#define MBEDTLS_PSA_ACCEL_ALG_SHA_1
+
 /* key types the handshake imports, derives and generates */
 #define PSA_WANT_KEY_TYPE_DERIVE 1
 #define PSA_WANT_KEY_TYPE_HMAC 1

@@ -27,6 +27,10 @@
 #define MBEDTLS_X509_USE_C
 #define MBEDTLS_X509_CRT_PARSE_C
 
+/* RSA-PSS, offered and read: TLS 1.3 takes no other signature from a
+ * server holding an RSA key (RFC 8446 §4.2.3). */
+#define MBEDTLS_X509_RSASSA_PSS_SUPPORT
+
 #define MBEDTLS_ERROR_C
 
 #endif

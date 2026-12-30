@@ -164,8 +164,8 @@ fn begun_first(began: bool, rooted: bool = false) -> string {
 
 spec "a first build that begins some of its work before it is asked" {
     then "leaves the graph an edit is settled in as one that began none does" { same(begun_first(true), begun_first(false)) }
-    then "would leave what the edit rests on under roots no later build asks, were they roots" {
-        same(begun_first(true, rooted: true), "78001: 3 worked, 1 asked 0 aside 3 left, 41 roots")
+    then "has what the edit rests on asked in its turn, though laid under roots no later build asks" {
+        same(begun_first(true, rooted: true), "78001: 3 worked, 3 asked 1 aside 0 left, 41 roots")
     }
 }
 
@@ -768,4 +768,139 @@ spec "a place of many reads undecided" {
 
 spec "a place too wide to look under" {
     then "may rest on the owed one, and is looked under once" { same("${looks_under_too_wide()}", "294") }
+}
+
+/// What an edit of what every program reads comes to, where the last of `count` programs is asked and all were laid in one graph.
+type EditBeside = { said: int, looks: int, worked: int, left: int }
+
+/// Each program has questions of its own over the shared ones.
+fn edited_beside(count: int) -> EditBeside {
+    let holds = Cell.new([0 for _i in 0..LEAVES])
+    let store = memory_store()
+    let asked = definitions(holds)
+        .filter((d) -> d.query == "input" || d.query == "parity")
+        .concat(
+            [
+                defined("shared", (e, i) -> 10 * i + told(e, "parity", i)),
+                defined("own", (e, n) -> n + told(e, "shared", n % 100)),
+                defined("whole", (e, k) -> [told(e, "own", 100 * k + i) for i in 0..LEAVES].sum()),
+            ],
+        )
+    let before = Engine.opened(store, asked)
+    before.by_the_order()
+    let _ = [told(before, "whole", k) for k in 0..count]
+    before.kept_frontier("w")
+    holds.set_at(3, 1)
+    let e = Engine.opened(store, asked)
+    e.by_the_order()
+    e.resumed("w")
+    let owed = e.graph.get().owed
+    owed.looks.set(0)
+    let said = told(e, "whole", count - 1) - LEAVES * 100 * (count - 1)
+    EditBeside {
+        said: said,
+        looks: owed.looks.get(),
+        worked: e.worked().length,
+        left: owed.left.get(),
+    }
+}
+
+spec "an edit of what several programs read, one of them asked" {
+    then "looks at two more places for each other program, the one of its own that read what moved" {
+        same("${edited_beside(50).looks - edited_beside(5).looks}", "90")
+    }
+    then "works out what the one asked rests on, and leaves nothing in doubt" {
+        same(
+            [edited_beside(k) for k in [1, 5, 50]]
+                .map("${it.said}: ${it.worked} worked, ${it.left} left")
+                .join("\n"),
+            ["8581: 5 worked, 0 left" for _k in 0..3].join("\n"),
+        )
+    }
+}
+
+/// One build of several programs' store: what the shared leaf holds by then, and which programs are asked.
+type BuildAmong = { holds: int, asked: List<int> }
+
+/// How many programs share the leaf, and what each reads beside it: more than is looked at under one place.
+const PROGRAMS_AMONG: int = 4
+const CALM_READS: int = 320
+
+/// The programs over one leaf that holds `holds`. Each reads what is shared by a question of its own, but the last: it asks for
+/// it itself, and not where the leaf is 9, so what is shared is left in doubt there, and what reads it told of that alone.
+fn programs_among(holds: Cell<List<int>>) -> List<EngineDefinition> {
+    definitions(holds)
+        .filter((d) -> d.query == "input" || d.query == "parity")
+        .concat(
+            [
+                defined("calm", (_e, n) -> n % 5),
+                defined("shared", (e, i) -> 10 * i + told(e, "parity", i)),
+                defined("own", (e, k) -> k + told(e, "shared", 3)),
+                defined(
+                    "spared",
+                    (e, i) -> if told(e, "parity", i) == 9 { 7 } else { told(e, "shared", i) },
+                ),
+                defined(
+                    "among",
+                    (e, k) -> [told(e, "calm", 1000 * k + i) for i in 0..CALM_READS].sum() +
+                        if k == PROGRAMS_AMONG - 1 { told(e, "spared", 3) } else { told(e, "own", k) },
+                ),
+            ],
+        )
+}
+
+/// What each program asked answered in each of `builds`, all over one store and each resumed from the one before it, or `alone`:
+/// each over a store of its own that holds nothing.
+fn built_among(builds: List<BuildAmong>, alone: bool) -> string {
+    let holds = Cell.new([0 for _i in 0..LEAVES])
+    mut store = memory_store()
+    let first = Engine.opened(store, programs_among(holds))
+    first.by_the_order()
+    let _ = [told(first, "among", k) for k in 0..PROGRAMS_AMONG]
+    first.kept_frontier("w")
+    mut said: List<string> = []
+    for b in builds {
+        holds.set_at(3, b.holds)
+        if alone { store = memory_store() }
+        let e = Engine.opened(store, programs_among(holds))
+        e.by_the_order()
+        if !alone { e.resumed("w") }
+        said.push("${b.holds} " + b.asked.map((k) -> "${k}=${told(e, "among", k)}").join(" "))
+        e.kept_frontier("w")
+    }
+    said.join("; ")
+}
+
+/// Builds in a row, `seed` saying what the leaf holds in each and which programs are asked.
+fn builds_among(seed: int) -> List<BuildAmong> {
+    mut n = seed
+    mut builds: List<BuildAmong> = []
+    for _b in 0..12 {
+        n = (n * 1103515245 + 12345) % 2147483648
+        let drawn = n / 65536
+        builds.push(
+            BuildAmong {
+                holds: [0, 1, 1, 9][drawn % 4],
+                asked: [k for k in 0..PROGRAMS_AMONG if (drawn / 4 & drawn / 64 >> k) & 1 == 1 || k == drawn / 1024 % PROGRAMS_AMONG],
+            },
+        )
+    }
+    builds
+}
+
+spec "an edit taken back, over a store of several programs" {
+    let last = PROGRAMS_AMONG - 1
+    let back = [
+        BuildAmong { holds: 9, asked: [last] },
+        BuildAmong { holds: 9, asked: [0] },
+        BuildAmong { holds: 0, asked: [last] },
+        BuildAmong { holds: 0, asked: [1, 0] },
+        BuildAmong { holds: 9, asked: [last, 2] },
+        BuildAmong { holds: 0, asked: [2] },
+    ]
+    then "answers what the sources say, whichever program was built between" { same(built_among(back, false), built_among(back, true)) }
+    then "answers what the sources say in every order of edits and programs drawn" {
+        let wrong = [s for s in 1..41 if built_among(builds_among(s), false) != built_among(builds_among(s), true)]
+        same(wrong.map("${it}").join(" "), "")
+    }
 }

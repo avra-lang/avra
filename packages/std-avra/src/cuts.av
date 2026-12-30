@@ -14,6 +14,7 @@ use @std.syntax.{
 }
 use avra.{AVRA, parse_avra_rule_id_const_}
 use feature.{ARMING_ROLE}
+use gate.{AvraUnread, unread_in}
 use imports.{is_spec}
 use items.{AvraDeclared, AvraSourceFile, AvraSpan, avra_span, statements}
 use package.{
@@ -25,6 +26,7 @@ use package.{
     definition_of,
     laid_end_to_end,
     loose_instance_piece,
+    moved_said,
     piece_text,
     stands_alone_piece,
 }
@@ -37,6 +39,11 @@ const SPECS_END: string = "specs_ended()"
 /// const inside it.
 @Encoded
 export type AvraCuts = { items: List<SyntaxItem>, arms: bool, consts: bool }
+
+/// What a file leaves unread: each failure to read an item of it, where it stands in the file, or why it gives no text at
+/// all, and each impl its methods leave something of.
+@Encoded
+export type AvraLeftUnread = { failed: List<AvraUnread>, short: List<SyntaxItem> }
 
 /// The least text an impl is read of by its methods: a shorter one reads whole sooner than it is laid out.
 const BY_METHODS: int = 4096
@@ -60,6 +67,18 @@ fn holds_const(text: string, t: SyntaxTree) -> bool {
     n > 1 || n == 1 && !statements(t).any(it.decl()?.const_() != null)
 }
 
+/// The item `c` of the file written `text`, as one definition.
+export fn item_alone(text: string, c: SyntaxItem) -> AvraDefinition { laid_end_to_end([text.substring(c.from, c.to)], [c.from]) }
+
+/// Whether the methods of the impl whose tree is `t` leave something of it unread: a member that is no method, or two
+/// methods of one name.
+fn cut_short(t: SyntaxTree) -> bool {
+    let cut? = methods_cut(t) else { return false }
+    let members = statements(t)[0].decl()?.impl_()?.block()?.stmt() ?? []
+    members.length > cut.methods.length ||
+        cut.methods.map(it.name).distinct().length < cut.methods.length
+}
+
 export impl AvraPackage {
     /// Where each item of the file `file` lies, read with the block words `words`, none where it cuts into none, and what
     /// their trees say of the whole. The one place a whole file is lexed, so a file nobody edited is lexed by nobody.
@@ -72,6 +91,23 @@ export impl AvraPackage {
             items: pieces.map(it.item),
             arms: pieces.any((p) -> standing_by(arming_rules(), piece_text(text, p), p.tree) > 0),
             consts: pieces.any((p) -> holds_const(piece_text(text, p), p.tree)),
+        }
+    }
+
+    /// What the file `file` leaves unread, its items' trees read once for whoever asks.
+    @question
+    @says_places("a failure to read is told where it stands")
+    fn left_unread(file: AvraSourceFile) -> AvraLeftUnread {
+        let text? = self.text_of(file) else {
+            return AvraLeftUnread {
+                failed: self.textless(file).map((s) -> AvraUnread { said: s }),
+                short: [],
+            }
+        }
+        let pieces = self.pieces(file)
+        AvraLeftUnread {
+            failed: [u with { said: moved_said(u.said, item_alone(text, p.item)) } for p in pieces for u in unread_in(p.tree)],
+            short: pieces.filter(cut_short(it.tree)).map(it.item),
         }
     }
 
@@ -150,7 +186,7 @@ export impl AvraPackage {
     /// The texts of each definition of the file `file`, read by one definition.
     @question
     @by_key
-    fn texts_apart(file: AvraSourceFile) -> Map<AvraItemName, List<string>> { self.item_definitions(file).map_values(it.texts) }
+    fn texts_apart(file: AvraSourceFile) -> Map<AvraItemName, List<string>> { self.item_definitions_whole(file).map_values(it.texts) }
 }
 
 /// The code of `d` was asked for, which its file holds no more: whoever asks of a definition is told of it by that file.
