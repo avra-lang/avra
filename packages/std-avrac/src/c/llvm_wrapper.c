@@ -1933,7 +1933,7 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
         landings_read(m);
     }
     if (!failed && !off_host) sectioned_by_definition(m);
-    if (!failed && ready) failed = !((int64_t (*)(void*))(uintptr_t)((AvraArray*)ready)->data[0])(ready);
+    if (!failed && ready) failed = !((int64_t (*)(void*))(uintptr_t)avra_cells_of(ready).data[0])(ready);
     double g0 = emit_timed() ? clock_seconds(CLOCK_THREAD_CPUTIME_ID) : 0;
     LLVMMemoryBufferRef object = NULL;
     if (!failed && LLVMTargetMachineEmitToMemoryBuffer(tm, m, LLVMObjectFile, &error, &object)) {

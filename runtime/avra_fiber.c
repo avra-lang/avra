@@ -575,7 +575,7 @@ static const char* site_in(const AvraSiteRow* rows, size_t n, const void* code) 
 // Where a task's body was written — the row that names its entry, in the
 // image's own table or any layer's — or NULL for code no row names.
 static const char* site_of(void* body) {
-    const void* code = (const void*)(uintptr_t)((AvraArray*)body)->data[0];
+    const void* code = (const void*)(uintptr_t)avra_cells_of(body).data[0];
     const char* found = NULL;
 #if defined(__APPLE__)
     for (uint32_t i = 0, images = _dyld_image_count(); i < images && !found; i++) {
@@ -595,7 +595,7 @@ static void traced_site(const Fiber* f, const char* site, const void* code);
 __attribute__((noinline, cold))
 static void traced_spawn(const Fiber* f, void* body) {
     traced_fiber("spawn", f, (long long)id_of(g_current));
-    traced_site(f, site_of(body), (const void*)(uintptr_t)((AvraArray*)body)->data[0]);
+    traced_site(f, site_of(body), (const void*)(uintptr_t)avra_cells_of(body).data[0]);
 }
 
 // A task's site, said once: its source line, or — for code that
@@ -1894,7 +1894,7 @@ __attribute__((noinline, cold, noreturn, visibility("hidden"), used))
 void avra_fiber_overflowed(const Fiber* f) {
     char words[160];
     void* body = f->task ? (void*)(uintptr_t)task_cells(f->task)[TASK_BODY] : NULL;
-    void* site = body ? (void*)(uintptr_t)((AvraArray*)body)->data[0] : NULL;
+    void* site = body ? (void*)(uintptr_t)avra_cells_of(body).data[0] : NULL;
     avra_fmt(words, sizeof words, "a task's stack overflowed into its neighbour — caught at a switch (task %lld, spawned at %p)", (long long)id_of(f), site);
     avra_trap(words);
 }
@@ -2484,7 +2484,7 @@ static void fiber_start(void) {
     Fiber* self = g_current;
     void* task = self->task;
     void* body = (void*)(uintptr_t)task_cells(task)[TASK_BODY];
-    TaskCode code = (TaskCode)(uintptr_t)((AvraArray*)body)->data[0];
+    TaskCode code = (TaskCode)(uintptr_t)avra_cells_of(body).data[0];
     void* answer = code(body);
     int64_t* cells = task_cells(task);
     cells[TASK_ANSWER] = (int64_t)(uintptr_t)answer;
@@ -3485,7 +3485,7 @@ static void task_said(FILE* out, Numbered no, const Fiber* f) {
     void* body = (void*)(uintptr_t)task_cells(f->task)[TASK_BODY];
     const char* site = site_of(body);
     if (site) fprintf(out, " spawned at %s,", site);
-    else fprintf(out, " spawned at %p,", (void*)(uintptr_t)((AvraArray*)body)->data[0]);
+    else fprintf(out, " spawned at %p,", (void*)(uintptr_t)avra_cells_of(body).data[0]);
 }
 
 // What a task is doing: ready, or each thing it waits on.
@@ -4204,7 +4204,7 @@ static void task_listed(FILE* out, const Fiber* f, int64_t now) {
     if (f != &g_main && id != 0) fprintf(out, "ts=%lld %s id=%lld\n", (long long)now, f->virtual ? "spawn-at" : "spawn", id);
     const char* site = f->virtual ? f->site : f != &g_main ? site_of((void*)(uintptr_t)task_cells(f->task)[TASK_BODY]) : NULL;
     if (site) fprintf(out, "ts=%lld site id=%lld %s\n", (long long)now, id, site);
-    else if (!f->virtual && f != &g_main) fprintf(out, "ts=%lld site id=%lld %p\n", (long long)now, id, (void*)(uintptr_t)((AvraArray*)task_cells(f->task)[TASK_BODY])->data[0]);
+    else if (!f->virtual && f != &g_main) fprintf(out, "ts=%lld site id=%lld %p\n", (long long)now, id, (void*)(uintptr_t)avra_cells_of((void*)(uintptr_t)task_cells(f->task)[TASK_BODY]).data[0]);
     if (f->joining) {
         const Fiber* on = (const Fiber*)(uintptr_t)task_cells(f->joining)[TASK_FIBER];
         if (on) fprintf(out, "ts=%lld join id=%lld on=%lld\n", (long long)now, id, (long long)id_of(on));

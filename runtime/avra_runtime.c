@@ -2265,7 +2265,7 @@ static int64_t guard_called(GuardCode code, void* on) {
     return 1;
 }
 
-int64_t avra_guard_run(void* body) { return guard_called((GuardCode)(uintptr_t)((AvraArray*)body)->data[0], body); }
+int64_t avra_guard_run(void* body) { return guard_called((GuardCode)(uintptr_t)avra_cells_of(body).data[0], body); }
 
 // A box's end: its unit run over it, a box of cells from here on, then the box let go. A trap the unit raises stops
 // nothing under way: the innermost run this task opened owes it once done, and with none the process dies.
@@ -6952,14 +6952,14 @@ void avra_ctx_frame_pushed(void* box) {
 // copy, `frame` in that slot, marked, and the rest its own. The caller
 // holds a reference to what it answers.
 void* avra_ctx_reframed(void* box, int64_t at, void* frame) {
-    AvraArray* a = (AvraArray*)box;
-    if (at < 0 || a->len <= at || avra_packed(a) || !(a->marks[at] & MARK_FRAME)) return slot_retained(box);
-    if ((void*)(uintptr_t)a->data[at] == frame) return slot_retained(box);
-    AvraArray* copy = (AvraArray*)array_clone(a);
-    if (copy->marks[at] & MARK_OWNED) avra_rc_release((void*)(uintptr_t)copy->data[at]);
+    AvraArray a = avra_cells_of(box);
+    if (at < 0 || a.len <= at || avra_packed(&a) || !(a.marks[at] & MARK_FRAME) || (void*)(uintptr_t)a.data[at] == frame) return slot_retained(box);
+    void* copy = KIND_SHAPE(avra_kind((Header*)box - 1)) == KIND_CELLS ? cells_clone(box) : array_clone((AvraArray*)box);
+    a = avra_cells_of(copy);
+    if (a.marks[at] & MARK_OWNED) avra_rc_release((void*)(uintptr_t)a.data[at]);
     avra_rc_retain(frame);
-    copy->data[at] = (int64_t)(uintptr_t)frame;
-    copy->marks[at] = MARK_FRAME | (frame ? MARK_OWNED : 0);
+    a.data[at] = (int64_t)(uintptr_t)frame;
+    a.marks[at] = MARK_FRAME | (frame ? MARK_OWNED : 0);
     return copy;
 }
 
