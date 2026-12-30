@@ -4,8 +4,19 @@
 use @std.text.{repeat}
 use green.{SyntaxSpan, SyntaxTree}
 use lexicon.{SyntaxTokenId}
+use numbers.{SyntaxByKind, unsaid}
 use parser.{SyntaxParser}
 use syntax.{syntax}
+use views.{SyntaxPath}
+
+/// What a language says of names: the words each token that reads one would read, were they not kept, and the parts each rule
+/// defines one by. Nothing where a parser is made of no language.
+export type SyntaxNaming = { runs: Map<string, List<SyntaxTokenId>> = {}, defines: SyntaxByKind<List<SyntaxPath>> = unsaid() }
+
+impl syntax {
+    /// What this language says of names.
+    fn naming() -> SyntaxNaming { SyntaxNaming { runs: self.keyword_runs(), defines: self.defining() } }
+}
 
 /// A word the language keeps: the token entry it is, its text, and the token that would read it were it not kept.
 type SyntaxKeptWord = { at: int, word: string, run: string }
@@ -13,65 +24,56 @@ type SyntaxKeptWord = { at: int, word: string, run: string }
 impl SyntaxParser {
     /// What is said where the failure `e` of `t`, wanting one of `expected`, stands at a word the language keeps where a name
     /// would: the word is none. None where it stands at no such word.
-    fn kept(lang: syntax, t: SyntaxTree, e: int, expected: List<int>) -> string? {
-        let k? = self.kept_by(lang, t, e, expected) else { return null }
+    fn kept(t: SyntaxTree, e: int, expected: List<int>) -> string? {
+        let k? = self.kept_by(t, e, expected) else { return null }
         kept_word(k.word, k.run)
     }
 
     /// The word the language keeps that the failure `e` of `t` stands at where a name would; none where it stands at none.
-    fn kept_at(lang: syntax, t: SyntaxTree, e: int) -> string? { self.kept_word_of(lang, t, e)?.word }
+    fn kept_at(t: SyntaxTree, e: int) -> string? { self.kept_word_of(t, e)?.word }
 
     /// Where the failure `e` of `t` is told: at the kept word it stands at where a name would, else where it stands.
-    fn told_at(lang: syntax, t: SyntaxTree, e: int) -> SyntaxSpan? {
-        let k? = self.kept_word_of(lang, t, e) else { return t.stand_of(e) }
+    fn told_at(t: SyntaxTree, e: int) -> SyntaxSpan? {
+        let k? = self.kept_word_of(t, e) else { return t.stand_of(e) }
         t.span_of(k.at)
     }
 
     /// `kept_by`, of what `e` itself wanted.
-    fn kept_word_of(lang: syntax, t: SyntaxTree, e: int) -> SyntaxKeptWord? { self.kept_by(lang, t, e, self.lexicon.placed(t.expected(e))) }
+    fn kept_word_of(t: SyntaxTree, e: int) -> SyntaxKeptWord? { self.kept_by(t, e, self.lexicon.placed(t.expected(e))) }
 
     /// The kept word the failure `e` of `t` met, where one of `expected` would read it or a name be bound there; else the one
     /// it stands after, a name being bound there.
-    fn kept_by(lang: syntax, t: SyntaxTree, e: int, expected: List<int>) -> SyntaxKeptWord? {
-        let runs = lang.keyword_runs()
+    fn kept_by(t: SyntaxTree, e: int, expected: List<int>) -> SyntaxKeptWord? {
         let wanted = expected.map(self.lexicon.names[it])
-        let met = self.kept_entry(runs, wanted, t, t.met_at(e))
-        if met != null && (wanted.contains(met!.run) || self.binds_at(lang, t, met!.at)) { return met }
+        let met = self.kept_entry(wanted, t, t.met_at(e))
+        if met != null && (wanted.contains(met!.run) || self.binds_at(t, met!.at)) { return met }
         let after = self.kept_entry(
-            runs,
             wanted,
             t,
             (0..e - t.size(e) + 1).filter(t.significant_at).last(),
         )
-        if after != null && self.binds_at(lang, t, after!.at) { after } else { null }
+        if after != null && self.binds_at(t, after!.at) { after } else { null }
     }
 
-    /// The token entry `at` of `t` as the kept word it is, `runs` the words each token that reads a name would read, one `wanted`
-    /// first; none where it is none.
-    fn kept_entry(
-        runs: Map<string, List<SyntaxTokenId>>,
-        wanted: List<string>,
-        t: SyntaxTree,
-        at: int?,
-    ) -> SyntaxKeptWord? {
+    /// The token entry `at` of `t` as the kept word it is, read by a token `wanted` where one of them would read it; none where it is none.
+    fn kept_entry(wanted: List<string>, t: SyntaxTree, at: int?) -> SyntaxKeptWord? {
         let e? = at else { return null }
         let kind = self.lexicon.numbers.place(t.kind(e))
-        let fits = [n for n, words in runs if words.contains(kind)]
+        let fits = [n for n, words in self.naming.runs if words.contains(kind)]
         let run? = fits.find((n) -> wanted.contains(n)) ?? fits.first() else { return null }
         SyntaxKeptWord { at: e, word: t.token_text(t.place(e)), run: run }
     }
 
     /// Whether a plain name in place of the token entry `found` of `t` would be bound there.
-    fn binds_at(lang: syntax, t: SyntaxTree, found: int) -> bool {
+    fn binds_at(t: SyntaxTree, found: int) -> bool {
         let span? = t.span_of(found) else { return false }
         let name = repeat(PLAIN, span.to - span.from)
         let named = self.parsed(
             "${t.text.substring(0, span.from)}${name}${t.text.substring(span.to, t.text.length)}",
         )
-        let defines = lang.defining()
         (0..named.count()).any(
             (e) -> named
-                .named(e, defines)
+                .named(e, self.naming.defines)
                 .any((n) -> n.name == name && named.span_of(n.at)?.from == span.from),
         )
     }
