@@ -1,0 +1,116 @@
+//! A FLOAT WRITTEN WITH SO MANY DECIMALS. Every finite float is a whole number over a power of two, and so has an end when
+//! it is written in tens: `m / 2^k` is `m × 5^k / 10^k`. All its digits are worked, and the cut is judged on them.
+extern fn avra_float_to_bits(value: float) -> int
+
+/// Format a number, a float, with two decimals, or as many as `places` says. It is rounded to them and written with exactly that many:
+/// `fixed(3.14159, 2)` is `3.14`, and 0 writes no point.
+///
+/// ```avra
+/// use @std.text.{fixed}
+///
+/// let price = 1234.5
+/// println("total: ${fixed(price, 2)}")
+/// println("${fixed(99.95, 0)}%")
+/// ```
+///
+/// Rounded to the nearest, by the value the float truly holds, and a true half to the even digit, as C, Python and Rust
+/// write it: `fixed(0.125, 2)` is `0.12`, and `fixed(1.005, 2)` is `1.00`, as the float written 1.005 holds a little
+/// less. A negative number keeps its sign where nothing else of it is left, `-0.00`. However large or tiny, a number is
+/// written in full and never with an exponent. Infinity and what is no number are `inf`, `-inf` and `nan`, as `"${x}"`
+/// writes them. Fewer places than none are none.
+export fn fixed(x: float, places: int) -> string {
+    if x - x != 0.0 { return "${x}" }
+    let bits = avra_float_to_bits(x)
+    let wanted = if places > 0 { places } else { 0 }
+    let whole = rounded_at(decimal_of(bits), wanted)
+    let digits = repeat("0", wanted + 1 - whole.length) + whole
+    let point = digits.length - wanted
+    let sign = if bits < 0 { "-" } else { "" }
+    let tail = if wanted == 0 { "" } else { "." + digits.substring(point, digits.length) }
+    "${sign}${digits.substring(0, point)}${tail}"
+}
+
+/// A number written in tens: `digits` over ten to the power `places`.
+type Decimal = { digits: string, places: int }
+
+/// The float of `bits`, less its sign, to its last digit.
+fn decimal_of(bits: int) -> Decimal {
+    let power = (bits >> FRACTION_BITS) & EXPONENTS
+    let fraction = bits & ((1 << FRACTION_BITS) - 1)
+    // a float under the least power has no bit before its fraction, and is over that same power
+    mut of = if power == 0 { fraction } else { fraction | (1 << FRACTION_BITS) }
+    mut over = LEAST_POWER - if power == 0 { 1 } else { power }
+    while of != 0 && of & 1 == 0 {
+        of = of >> 1
+        over = over - 1
+    }
+    if of == 0 { return Decimal { digits: "0", places: 0 } }
+    if over > 0 { Decimal { digits: times_power(of, 5, over), places: over } } else { Decimal { digits: times_power(of, 2, -over), places: 0 } }
+}
+
+/// The digits of `of` times `base` to the power `n`.
+fn times_power(of: int, base: int, n: int) -> string {
+    // nine digits a limb, the lowest first
+    mut limbs = [of % LIMB, of / LIMB % LIMB, of / LIMB / LIMB]
+    mut left = n
+    while left > 0 {
+        // the most of the power that one limb times it, and what is carried, still fit a word
+        let step = if left < POWER_STEP { left } else { POWER_STEP }
+        let by = (0..step).fold(1, (p, _i) -> p * base)
+        mut carried = 0
+        for i in 0..limbs.length {
+            let now = limbs[i] * by + carried
+            limbs[i] = now % LIMB
+            carried = now / LIMB
+        }
+        while carried > 0 {
+            limbs.push(carried % LIMB)
+            carried = carried / LIMB
+        }
+        left = left - step
+    }
+    let written = [nine_digits(limb) for limb in limbs.reversed()].join("")
+    written.substring(
+        (0..written.length).find((i) -> written.char_code(i) != ZERO) ?? written.length,
+        written.length,
+    )
+}
+
+fn nine_digits(limb: int) -> string { "${LIMB + limb}".substring(1, LIMB_DIGITS + 1) }
+
+/// `d` rounded half to even at `wanted` places, as the digits of what it is over ten to that power.
+fn rounded_at(d: Decimal, wanted: int) -> string {
+    if d.places <= wanted { return d.digits + repeat("0", wanted - d.places) }
+    // a zero before them, so there is a digit for what is carried and one to judge the half by
+    let all = repeat("0", d.places - wanted + 1 - d.digits.length) + d.digits
+    let at = all.length - (d.places - wanted)
+    let kept = all.substring(0, at)
+    let first = all.char_code(at)
+    let past = (at + 1..all.length).any((i) -> all.char_code(i) != ZERO)
+    let odd = kept.char_code(at - 1) % 2 == 1
+    if first > FIVE || first == FIVE && (past || odd) { one_more(kept) } else { kept }
+}
+
+/// The number `digits` spells, and one.
+fn one_more(digits: string) -> string {
+    let at? = (0..digits.length).find((i) -> digits.char_code(digits.length - 1 - i) != NINE) else {
+        return "1" + repeat("0", digits.length)
+    }
+    let place = digits.length - 1 - at
+    "${digits.substring(0, place)}${digits.char_code(place) - ZERO + 1}${repeat("0", at)}"
+}
+
+/// How a float's word is laid (IEEE 754): its fraction, the powers above it, and what a power is counted from, the
+/// fraction's own bits among it.
+const FRACTION_BITS: int = 52
+const EXPONENTS: int = 2047
+const LEAST_POWER: int = 1075
+
+const LIMB: int = 1000000000
+const LIMB_DIGITS: int = 9
+const POWER_STEP: int = 13
+
+/// The digits judged by, as text holds them.
+const ZERO: int = 48
+const FIVE: int = 53
+const NINE: int = 57

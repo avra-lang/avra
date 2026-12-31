@@ -1,0 +1,104 @@
+// A file copied: its octets and who may use it, whole or not at all, and a refusal by the path it is about.
+use @std.io.{
+    IoError,
+    copy_file,
+    exists,
+    list_dir,
+    make_dirs,
+    read_bytes,
+    read_text,
+    write_bytes,
+    write_text,
+}
+use @std.process.{cmd, tool_at}
+use @std.test.{all_of, case_dir, must, same}
+
+/// The mode of the file at `path` as `ls` writes it: its first ten letters.
+fn mode_of(path: string) -> string { must(cmd(tool_at("ls", "/bin/ls"), ["-ld", path]).run()).stdout.substring(0, 10) }
+
+fn moded(path: string, mode: string) { let _ = must(cmd(tool_at("chmod", "/bin/chmod"), [mode, path]).run()) }
+
+fn told(r: Result<string, IoError>) -> string { match r { .Ok(at) -> "ok: ${at}", .Err(why) -> why.describe().message } }
+
+spec "std/io a file copied" {
+    then "stands whole under the new name, which is answered, and the first is left" {
+        let d = case_dir()
+        must(write_text("${d}/a", "milk"))
+        all_of(
+            [
+                same(told(copy_file("${d}/a", "${d}/b")), "ok: ${d}/b"),
+                same(must(list_dir(d)).map(must(read_text("${d}/${it}"))).join(" "), "milk milk"),
+            ],
+        )
+    }
+    then "takes the place of what stood there, longer or not" {
+        let d = case_dir()
+        must(write_text("${d}/a", "new"))
+        must(write_text("${d}/b", "what stood before"))
+        must(copy_file("${d}/a", "${d}/b"))
+        must(read_text("${d}/b")) == "new"
+    }
+    then "keeps octets that are no text, over more than one chunk, and an empty file" {
+        let d = case_dir()
+        let long = [[i * 7 & 255 for i in 0..1048577].bytes()!, [0, 255].bytes()!].bytes()
+        must(write_bytes("${d}/long", long))
+        must(write_text("${d}/none", ""))
+        must(copy_file("${d}/long", "${d}/long2"))
+        must(copy_file("${d}/none", "${d}/none2"))
+        must(read_bytes("${d}/long2")) == long && must(read_bytes("${d}/none2")).is_empty()
+    }
+    then "is run, read and written by whom the first was, whatever stood there" {
+        let d = case_dir()
+        must(write_text("${d}/a", "x"))
+        must(write_text("${d}/b", "y"))
+        let modes = ["755", "600", "444", "666", "4755", "2711"].map(
+            (mode) -> {
+                moded("${d}/a", mode)
+                must(copy_file("${d}/a", "${d}/b"))
+                mode_of("${d}/b")
+            },
+        )
+        same(modes.join(" "), "-rwxr-xr-x -rw------- -r--r--r-- -rw-rw-rw- -rwxr-xr-x -rwx--x--x")
+    }
+    then "onto itself is itself" {
+        let d = case_dir()
+        must(write_text("${d}/a", "milk"))
+        must(copy_file("${d}/a", "${d}/a"))
+        must(read_text("${d}/a")) == "milk"
+    }
+    then "a source or a folder that is not there is told by its own name, and nothing is left" {
+        let d = case_dir()
+        must(write_text("${d}/a", "x"))
+        all_of(
+            [
+                same(told(copy_file("${d}/gone", "${d}/b")), "`${d}/gone` does not exist"),
+                same(told(copy_file("${d}/a", "${d}/no/b")), "`${d}/no/b` does not exist"),
+                same(must(list_dir(d)).join(" "), "a"),
+            ],
+        )
+    }
+    then "the folder is made where that is asked, and not where the source is gone" {
+        let d = case_dir()
+        must(write_text("${d}/a", "x"))
+        let lost = told(copy_file("${d}/gone", "${d}/m/b", makes_dirs: true))
+        let unmade = !exists("${d}/m")
+        must(copy_file("${d}/a", "${d}/n/o/b", makes_dirs: true))
+        lost == "`${d}/gone` does not exist" && unmade && must(read_text("${d}/n/o/b")) == "x"
+    }
+    then "a directory is refused at either end, and what could not be copied leaves nothing" {
+        let d = case_dir()
+        must(make_dirs("${d}/dir/full"))
+        must(write_text("${d}/a", "x"))
+        all_of(
+            [
+                same(told(copy_file("${d}/dir", "${d}/b")), "`${d}/dir` is a directory"),
+                same(told(copy_file("${d}/a", "${d}/dir")), "`${d}/dir` is a directory"),
+                same(must(list_dir(d)).join(" "), "a dir"),
+            ],
+        )
+    }
+    then "a path holding a NUL is refused at either end" {
+        let nul = [47, 0, 120].bytes()!.text()!
+        copy_file(nul, "x") is .Err(.Holed(_, _)) && copy_file("${case_dir()}/gone", nul) is .Err
+    }
+}

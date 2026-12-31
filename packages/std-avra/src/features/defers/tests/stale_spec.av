@@ -1,0 +1,185 @@
+// A deferred body that reads what is written after it, before it runs, is warned of at the read; what is asked as the body
+// runs, what is written once it ran, and a place no write reaches are not.
+use @std.test.{all_of, same}
+use laws.{AvraTypedFile as JudgedFile, avra_warnings}
+use tests.prelude_support.{warned_by_check}
+use types.{typed_in}
+
+/// What `body` is refused for, then each place it is warned at and what the first label of it points to.
+fn told(body: string) -> string {
+    let text = "type R = { n: int, m: int, xs: List<int>, c: Cell<int> }\nimpl R {\n    fn told() { }\n    mut fn grown() { self.n = 1 }\n}\nfn say(n: int) { }\nfn grown(mut xs: List<int>) { xs.push(1) }\nfn risky() -> Result<int, string> { .Ok(1) }\n${body}"
+    let t = typed_in(text)
+    let warned = t
+        .warned(avra_warnings())
+        .map(
+            (s) -> "${text.substring(s.span.from, s.span.to)} by ${s.voice.labels.map((l) -> text.substring(l.span.from, l.span.to)).join(", ")}",
+        )
+    "${t.settled().said.map(it.voice.said).join(" / ")}|${warned.join(" / ")}"
+}
+
+spec "a deferred body that reads what is written after it" {
+    then "is warned at a name, in a call, a block and an `errdefer`" {
+        all_of(
+            [
+                same(told("fn f() {\n    mut n = 0\n    defer say(n)\n    n = 7\n}"), "|n by n"),
+                same(
+                    told(
+                        "fn f() {\n    mut lives = false\n    defer { if !lives { say(1) } }\n    say(2)\n    lives = true\n}",
+                    ),
+                    "|lives by lives",
+                ),
+                same(
+                    told(
+                        "fn f() -> Result<int, string> {\n    mut n = 0\n    errdefer say(n)\n    n = 7\n    risky()\n}",
+                    ),
+                    "|n by n",
+                ),
+                same(
+                    told(
+                        "fn f() {\n    mut n = 0\n    defer { let g = () -> say(n)\n        g() }\n    n = 7\n}",
+                    ),
+                    "|n by n",
+                ),
+            ],
+        )
+    }
+    then "is warned once a place" {
+        same(
+            told(
+                "fn f() {\n    mut n = 0\n    mut m = 0\n    defer { say(n)\n        say(n)\n        say(m) }\n    n = 1\n    n = 2\n    m = 3\n}",
+            ),
+            "|n by n / m by m",
+        )
+    }
+    then "is warned of a write in a nested block, a loop, a branch and a guard" {
+        all_of(
+            [
+                same(
+                    told(
+                        "fn f() {\n    mut n = 0\n    defer say(n)\n    for i in 0..3 { if i > 1 { n = i } }\n}",
+                    ),
+                    "|n by n",
+                ),
+                same(
+                    told(
+                        "fn f(x: int?) {\n    mut n = 0\n    defer say(n)\n    let y? = x else {\n        n = 1\n        return\n    }\n    say(y)\n}",
+                    ),
+                    "|n by n",
+                ),
+                same(
+                    told(
+                        "fn f() {\n    for i in 0..3 {\n        mut n = i\n        defer say(n)\n        n = n + 1\n    }\n}",
+                    ),
+                    "|n by n",
+                ),
+            ],
+        )
+    }
+    then "is warned of a field, an element and what holds them" {
+        all_of(
+            [
+                same(told("fn f(mut r: R) {\n    defer say(r.n)\n    r.n = 1\n}"), "|.n by r.n"),
+                same(told("fn f(mut r: R) {\n    defer r.told()\n    r.n = 1\n}"), "|r by r.n"),
+                same(
+                    told("fn f() {\n    mut xs = [1]\n    defer say(xs[0])\n    xs[0] = 2\n}"),
+                    "|[0] by xs[0]",
+                ),
+                same(
+                    told(
+                        "impl R {\n    mut fn f() {\n        defer self.told()\n        self.n = 2\n    }\n}",
+                    ),
+                    "|self by self.n",
+                ),
+            ],
+        )
+    }
+    then "is warned of a list pushed to and a map set, a `Cell` beside them asked as the body runs" {
+        same(
+            warned_by_check(
+                "fn say(n: int) { }\nfn f() {\n    mut xs = [1]\n    defer say(xs.length)\n    xs.push(1)\n}\nfn g() {\n    mut m: Map<string, int> = {}\n    let c = Cell.new([1])\n    defer say(c.get().length)\n    defer say(m.length)\n    m.set(\"a\", 1)\n    c.push(2)\n}\nf()\ng()\n",
+            ),
+            "4:15 defers.stale / 11:15 defers.stale",
+        )
+    }
+    then "is warned of a call that writes it: a list handed to a seat" {
+        all_of(
+            [
+                same(
+                    told("fn f() {\n    mut xs = [1]\n    defer say(xs.length)\n    grown(xs)\n}"),
+                    "|xs by xs",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a deferred body warned of nothing" {
+    then "reads what no write follows, or one past the statements it stands among" {
+        all_of(
+            [
+                same(told("fn f() {\n    mut n = 0\n    n = 7\n    defer say(n)\n}"), "|"),
+                same(
+                    told("fn f() {\n    mut n = 0\n    if true { defer say(n) }\n    n = 7\n}"),
+                    "|",
+                ),
+                same(
+                    told(
+                        "fn f() {\n    mut n = 0\n    while n < 4 {\n        n = n + 1\n        defer say(n)\n    }\n}",
+                    ),
+                    "|",
+                ),
+            ],
+        )
+    }
+    then "reads a record a method or a fn writes some field of: which is not known" {
+        all_of(
+            [
+                same(told("fn f(mut r: R) {\n    defer say(r.n)\n    r.grown()\n}"), "|"),
+                same(
+                    told(
+                        "fn some(mut r: R) { r.m = 1 }\nfn f(mut r: R) {\n    defer say(r.n)\n    some(r)\n}",
+                    ),
+                    "|",
+                ),
+            ],
+        )
+    }
+    then "asks a `Cell` or a `state` as it runs" {
+        all_of(
+            [
+                same(
+                    told(
+                        "fn f() {\n    let n = Cell.new(0)\n    defer say(n.get())\n    n.set(7)\n}",
+                    ),
+                    "|",
+                ),
+                same(
+                    told(
+                        "fn f(mut r: R) {\n    defer say(r.c.get())\n    r.c.set(7)\n    r.n = 1\n}",
+                    ),
+                    "|",
+                ),
+                same(told("fn f() {\n    state n = 0\n    defer say(n)\n    n = 7\n}"), "|"),
+            ],
+        )
+    }
+    then "reads another field, a name of its own, or the old value by a name" {
+        all_of(
+            [
+                same(told("fn f(mut r: R) {\n    defer say(r.n)\n    r.m = 1\n}"), "|"),
+                same(
+                    told(
+                        "fn f() {\n    mut n = 0\n    defer { mut n = 1\n        n = 2\n        say(n) }\n    n = 7\n}",
+                    ),
+                    "|",
+                ),
+                same(
+                    told(
+                        "fn f() {\n    mut n = 0\n    let before = n\n    defer say(before)\n    n = 7\n}",
+                    ),
+                    "|",
+                ),
+            ],
+        )
+    }
+}

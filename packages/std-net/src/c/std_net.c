@@ -83,7 +83,7 @@ static void net_armed(void) {
 static int net_int(int64_t x) { return x > INT_MAX ? INT_MAX : x < INT_MIN ? INT_MIN : (int)x; }
 
 // Nonblocking and CLOEXEC, keeping the descriptor's other flags.
-static int64_t net_prepared(int fd) {
+int64_t net_prepared(int fd) {
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -errno;
     return 0;

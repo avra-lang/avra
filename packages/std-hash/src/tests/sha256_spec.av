@@ -1,0 +1,68 @@
+// SHA-256 against NIST's own examples (FIPS 180-4's, and the byte vectors of CAVP), whole and in parts.
+use @std.hash.{sha256, sha256_hasher, sha256_hex}
+use @std.test.{same}
+use @std.text.{hex, repeat, unhex}
+
+type Shown = { of: Bytes, digest: string }
+
+fn shown() -> List<Shown> {
+    [
+        Shown {
+            of: "".bytes(),
+            digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        },
+        Shown {
+            of: "abc".bytes(),
+            digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        },
+        Shown {
+            of: "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes(),
+            digest: "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        },
+        Shown {
+            of: "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+                .bytes(),
+            digest: "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+        },
+        Shown {
+            of: unhex("d3")!,
+            digest: "28969cdfa74a12c82f3bad960b0b000aca2ac329deea5c2328ebc6f2ba9802c1",
+        },
+        Shown {
+            of: unhex("11af")!,
+            digest: "5ca7133fa735326081558ac312c620eeca9970d1e70a4b95533d956f072d1f98",
+        },
+    ]
+}
+
+/// The digest of `b` seen `n` octets at a time.
+fn parted(b: Bytes, n: int) -> string {
+    (0..(b.length + n - 1) / n)
+        .fold(sha256_hasher(), (h, i) -> h.update(b.slice(i * n, least(i * n + n, b.length))))
+        .digest_hex()
+}
+
+fn least(a: int, b: int) -> int { if a < b { a } else { b } }
+
+spec "sha256" {
+    then "comes to what NIST's examples come to" { same(shown().map(sha256_hex(it.of)).join("\n"), shown().map(it.digest).join("\n")) }
+    then "a million letters, as FIPS 180-4 has them" {
+        sha256_hex(repeat("a", 1000000).bytes()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    }
+    then "is the same of an input in parts, wherever a block and its ending fall" {
+        let wrong = ["${n} by ${by}" for n in 0..200 for by in [1, 7, 63, 64, 65, 130] if parted([i % 251 for i in 0..n].bytes()!, by) != sha256_hex([i % 251 for i in 0..n].bytes()!)]
+        same(wrong.join(", "), "")
+    }
+    then "is 32 octets, and its hex those" {
+        sha256("abc".bytes()).length == 32 &&
+            hex(sha256("abc".bytes())) == sha256_hex("abc".bytes())
+    }
+    then "a hasher stands once it has told, and a copy goes its own way" {
+        let ab = sha256_hasher().update("ab".bytes())
+        let before = ab.digest_hex()
+        let abc = ab.update("c".bytes())
+        before == sha256_hex("ab".bytes()) &&
+            ab.digest_hex() == before &&
+            abc.digest_hex() == sha256_hex("abc".bytes())
+    }
+}

@@ -2,16 +2,19 @@
 //! program already declares: the route table gives every method and
 //! path, a route's holes its path parameters, and a `@json` record its
 //! schema (`T.json_schema()`, and `T.json_schemas()` for the records
-//! it reads). Nothing is written twice, so the document cannot drift
-//! from the server.
+//! it reads), what its fields' rules allow in it. Nothing is written twice, so the document cannot drift
+//! from the server. What only a handler knows — the status it answers, the
+//! query it reads, who it lets in — `described` says beside the route.
 //!
 //!     let api = Api {
 //!         title: "Ideas",
 //!         version: "1.0.0",
 //!         operations: described(operations(routes), Operation {
 //!             method: .Post, pattern: "/ideas",
-//!             body: Idea.json_schema(), answers: Idea.json_schema(), schemas: Idea.json_schemas(),
+//!             body: Idea.json_schema(), status: 201, answers: Idea.json_schema(), schemas: Idea.json_schemas(),
+//!             others: [Answer { status: 409 }], security: ["session"],
 //!         }),
+//!         schemes: [Scheme { name: "session", by: Credential.Cookie("sid") }],
 //!     }
 //!     let docs = served_at("/openapi.json", api)
 //!
@@ -20,23 +23,50 @@
 use @std.http_message.message.{Header, Method}
 use @std.json.{Json, Field, field, to_text}
 use @std.http.route.{Route, Reach, fixed}
-use @std.http.http.{Request, Unrouted, Response}
+use @std.http.holes.{Hole, INT, by_name, holes_in}
+use @std.http.http.{Request, Unrouted, Response, reason}
 
-/// A document: its title and version, and its operations.
-export type Api = { title: string, version: string, summary: string? = null, operations: List<Operation> }
+/// A document: its title and version, its operations, and the schemes an operation's `security` names.
+export type Api = { title: string, version: string, summary: string? = null, operations: List<Operation>, schemes: List<Scheme> = [] }
+
+/// A way a request says who asks, by the name an operation's `security` gives it.
+export type Scheme = { name: string, by: Credential }
+
+/// Where a request carries who asks.
+export enum Credential {
+    /// `authorization: Bearer …`
+    Bearer
+    /// `authorization: Basic …`
+    Basic
+    /// The header of this name.
+    Header(name: string)
+    /// The cookie of this name.
+    Cookie(name: string)
+}
 
 /// One operation: the method and route pattern it answers, and what it
-/// takes and answers when a record describes them — each a JSON Schema,
-/// with `schemas` the records those schemas reference.
+/// takes and answers when a record describes them, each a JSON Schema:
+/// `query` the record its query is read as, a parameter for each field;
+/// `status` what it answers when it goes well, with `answers`; `others`
+/// what else it may answer; `security` the schemes any one of which lets a
+/// request in; and `schemas` the records all of those reference.
 export type Operation = {
     method: Method,
     pattern: string,
     reach: Reach = Reach.Width,
     summary: string? = null,
+    query: Json? = null,
     body: Json? = null,
+    status: int = 200,
     answers: Json? = null,
+    others: List<Answer> = [],
+    security: List<string> = [],
     schemas: Json? = null,
 }
+
+/// One more answer an operation may give: its status, what it says of itself, its status's own words where it says nothing,
+/// and the schema of its JSON.
+export type Answer = { status: int, says: string? = null, schema: Json? = null }
 
 /// Every operation a route table declares, bare: its method, its path
 /// and the parameters its holes bind.
@@ -66,7 +96,10 @@ export fn openapi(api: Api) -> Json {
             field("openapi", Json.Str("3.1.0")),
             field("info", info_of(api)),
             field("paths", Json.Obj([field(p, path_item(p, ops)) for p in unique])),
-            field("components", Json.Obj([field("schemas", Json.Obj(schemas_of(ops)))])),
+            field(
+                "components",
+                Json.Obj([field("schemas", Json.Obj(schemas_of(ops)))].concat(schemes_of(api))),
+            ),
         ],
     )
 }
@@ -101,19 +134,58 @@ fn path_item(p: string, ops: List<Operation>) -> Json {
 fn operation_of(o: Operation) -> Json {
     Json.Obj(
         text_field("summary", o.summary)
-            .concat([field("parameters", Json.Arr([parameter(n) for n in holes_of(o)]))])
+            .concat(
+                [
+                    field(
+                        "parameters",
+                        Json.Arr(
+                            [path_parameter(h) for h in holes_of(o)].concat(query_parameters(o)),
+                        ),
+                    ),
+                ],
+            )
             .concat(json_field("requestBody", request_body(o.body)))
-            .concat([field("responses", responses(o.answers))]),
+            .concat([field("responses", responses(o))])
+            .concat(
+                if o.security.is_empty() {
+                    []
+                } else {
+                    [
+                        field(
+                            "security",
+                            Json.Arr([Json.Obj([field(s, Json.Arr([]))]) for s in o.security]),
+                        ),
+                    ]
+                },
+            ),
     )
 }
 
-fn parameter(name: string) -> Json {
+/// A path's hole as a parameter: always there, and of the type the router reads it as. A type of the program's own crosses
+/// a path as text, as it does in a JSON body.
+fn path_parameter(h: Hole) -> Json {
+    parameter(
+        h.name,
+        "path",
+        true,
+        Json.Obj([field("type", Json.Str(if h.ty == INT { "integer" } else { "string" }))]),
+    )
+}
+
+/// The fields of the record a query is read as: one is required where its record requires it and nothing stands for it.
+fn query_parameters(o: Operation) -> List<Json> {
+    let read? = o.query else { return [] }
+    let owed = [r.text() ?? "" for r in read.member("required").items()]
+    [parameter(p.key, "query", owed.contains(p.key) && p.value.get("default") == null, p.value) for p in read.member("properties").fields()]
+}
+
+fn parameter(name: string, place: string, required: bool, schema: Json) -> Json {
     Json.Obj(
         [
             field("name", Json.Str(name)),
-            field("in", Json.Str("path")),
-            field("required", Json.Bool(true)),
-            field("schema", Json.Obj([field("type", Json.Str("string"))])),
+            field("in", Json.Str(place)),
+            field("required", Json.Bool(required)),
+            field("schema", schema),
         ],
     )
 }
@@ -136,12 +208,40 @@ fn json_field(key: string, v: Json?) -> List<Field> {
     [field(key, j)]
 }
 
-/// The answers: a 200, carrying `schema` as JSON when one is described.
-fn responses(schema: Json?) -> Json {
-    let described = [field("description", Json.Str("OK"))]
-    let s? = schema else { return Json.Obj([field("200", Json.Obj(described))]) }
-    Json.Obj([field("200", Json.Obj(described.concat([field("content", json_content(s))])))])
+/// The answers by status: what it answers when it goes well, then each other.
+fn responses(o: Operation) -> Json {
+    Json.Obj(
+        [answer_field(a) for a in [Answer { status: o.status, schema: o.answers }].concat(o.others)],
+    )
 }
+
+fn answer_field(a: Answer) -> Field {
+    let said = [field("description", Json.Str(a.says ?? reason(a.status)))]
+    field("${a.status}", Json.Obj(said.concat(json_field("content", content_of(a.schema)))))
+}
+
+fn content_of(schema: Json?) -> Json? {
+    let s? = schema else { return null }
+    json_content(s)
+}
+
+/// The document's security schemes, where it names any.
+fn schemes_of(api: Api) -> List<Field> {
+    if api.schemes.is_empty() { return [] }
+    [field("securitySchemes", Json.Obj([field(s.name, scheme_of(s.by)) for s in api.schemes]))]
+}
+
+fn scheme_of(by: Credential) -> Json {
+    let said = match by {
+        .Bearer -> [field("type", Json.Str("http")), field("scheme", Json.Str("bearer"))],
+        .Basic -> [field("type", Json.Str("http")), field("scheme", Json.Str("basic"))],
+        .Header(name) -> key_in("header", name),
+        .Cookie(name) -> key_in("cookie", name),
+    }
+    Json.Obj(said)
+}
+
+fn key_in(place: string, name: string) -> List<Field> { [field("type", Json.Str("apiKey")), field("in", Json.Str(place)), field("name", Json.Str(name))] }
 
 fn json_content(schema: Json) -> Json { Json.Obj([field("application/json", Json.Obj([field("schema", schema)]))]) }
 
@@ -154,24 +254,15 @@ fn schemas_of(ops: List<Operation>) -> List<Field> {
 
 // ── Paths ───────────────────────────────────────────────────────
 
-/// A route pattern as an OpenAPI path: a greedy hole's `...` dropped,
-/// a literal pattern as it is.
+/// A route pattern as an OpenAPI path: each hole its name alone, a literal pattern as it is.
 fn path_of(o: Operation) -> string {
-    match o.reach { .Literal -> o.pattern, .Width or .Rest -> o.pattern.replace("...}", "}") }
+    match o.reach { .Literal -> o.pattern, .Width or .Rest -> by_name(o.pattern) }
 }
 
-/// The names a pattern's holes bind, in order, wherever in a segment
-/// they sit — none for a literal pattern.
-fn holes_of(o: Operation) -> List<string> {
-    match o.reach {
-        .Literal -> [],
-        .Width or .Rest -> [hole_name(piece) for j, piece in o.pattern.split("{") if j > 0 && piece.contains("}")],
-    }
+/// The holes a pattern binds, in order — none for a literal pattern.
+fn holes_of(o: Operation) -> List<Hole> {
+    match o.reach { .Literal -> [], .Width or .Rest -> holes_in(o.pattern) }
 }
-
-/// The name a hole binds: what follows its `{` up to its `}`, a greedy
-/// mark dropped.
-fn hole_name(piece: string) -> string { piece.substring(0, piece.index_of("}")).replace("...", "") }
 
 /// OpenAPI's word for a method, or null for one it has no field for.
 fn word_of(m: Method) -> string? {

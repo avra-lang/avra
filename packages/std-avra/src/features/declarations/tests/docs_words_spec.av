@@ -1,11 +1,12 @@
 //! What is found by words: which declarations, which first, and what an edit moves.
-use @std.engine.engine.{Engine, engine}
+use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.files.{EnginePlace}
+use @std.engine.frontier_names.{frontier_of}
 use @std.engine.marks.{definitions}
-use @std.engine.store.{memory_store}
-use @std.test.{all_of, same}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store, memory_store}
+use @std.test.{all_of, case_dir, same}
 use features.declarations.docs_found.{AvraDocsLooked, AvraDocsShelf}
-use features.declarations.docs_words.{docs_words_at, words_of}
+use features.declarations.docs_words.{AvraDocsLooked as WordsLooked, docs_words_at, words_of}
 use package.{AvraPackage, AvraSources}
 
 /// Each package there is, the one stood in and one it names, its files by their paths.
@@ -35,6 +36,40 @@ fn worded(asked: string) -> string {
     AvraDocsShelf { own: "app" }.worded(asked).map(it.address()).join(" ")
 }
 
+/// What a look at `asked` finds first, over `kept`, by the program `program`, begun from its own last look, or from the one that ships; and of how
+/// many files it keeps the words.
+fn looked(kept: EngineDiskStore, program: string, asked: string) -> string {
+    ctx engine = Engine.opened(kept, definitions())
+    let e = in_force()
+    e.by_the_order()
+    e.resumed("docs", root: "/${program}", floor: frontier_of("docs", "first"))
+    laid()
+    for near in [AvraDocsLooked.One("app"), AvraDocsLooked.Beside("app")] { near.asked_for_next() }
+    let shelf = AvraDocsShelf { own: "app" }
+    let found = if asked.contains(" ") { shelf.worded(asked).map(it.address()) } else { shelf.named(AvraDocsLooked.One("app"), asked).map(it.address()) }
+    e.kept_frontier("docs", root: "/${program}", program: program)
+    let own = e.begun_whole(frontier_of("docs", program), null)!.graph
+    let words = own
+        .held()
+        .filter((p) -> (e.query_known(own.key_at(p)) ?? "").contains("docs_words_in"))
+    "${found.first() ?? "nothing"}, ${words.length}"
+}
+
+spec "a look for words after a look at a name" {
+    then "finds those of every file kept, though the look at the name began from what ships" {
+        let kept = disk_store(EnginePath("${case_dir()}/store"))
+        defer kept.closed()
+        let ships = looked(kept, "first", "bakes cookie")
+        let _ = Engine.opened(kept, definitions()).undated()!
+        same(
+            [ships, looked(kept, "second", "Eater"), looked(kept, "second", "bakes cookie")].join(
+                "; ",
+            ),
+            "app.bake, 3; app.Eater, 3; app.bake, 3",
+        )
+    }
+}
+
 spec "the words of a text" {
     then "are a name's parts and a sentence's words in small letters, but the commonest" {
         all_of(
@@ -51,12 +86,14 @@ spec "the words of a text" {
 }
 
 spec "what words find" {
-    then "is first what is called just so, then what has them in its name, and one's own before another's" {
-        same(worded("cookie"), "@far.lib.cookie app.SignedCookie app.bake @far.lib.bake")
+    then "is first what has them in its name, what says more of them before what says less, and one's own before another's" {
+        same(worded("cookie"), "app.SignedCookie @far.lib.cookie app.bake @far.lib.bake")
     }
     then "is before all what holds each of them" { same(worded("bakes cookie").split(" ").take(2).join(" "), "app.bake @far.lib.bake") }
     then "is by a word's beginning, or with an ending it has not" {
-        all_of([same(worded("appet"), "app.Eater"), same(worded("hungrys"), "app.Eater")])
+        all_of(
+            [same(worded("appet").split(" ")[0], "app.Eater"), same(worded("hungrys"), "app.Eater")],
+        )
     }
     then "is never a private name of a test's, or nothing where no word is any" {
         all_of(
@@ -67,6 +104,56 @@ spec "what words find" {
                 same(worded(""), ""),
             ],
         )
+    }
+}
+
+spec "what stands first of what answers alike" {
+    /// What `asked` finds where the package stood in holds `files`, the best first.
+    let found = (files: Map<string, string>, asked: string) -> {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+        AvraPackage { name: "app" }.list(AvraSources { root: "src", paths: files.keys() })
+        AvraDocsShelf { own: "app" }.worded(asked).map(it.address()).join(" ")
+    }
+    then "is what its doc says first, before what a long doc says in passing" {
+        same(
+            found(
+                {
+                    "src/a.av": "/// Cuts a stream. The current one, and each at its time, as it comes.\nexport fn cut() {}\n\n/// The current time.\nexport fn now() {}\n",
+                },
+                "current time",
+            ),
+            "app.now app.cut",
+        )
+    }
+    then "is a fn a type is given, under the type; what a trait asks of it is the trait's to tell" {
+        same(
+            found(
+                {
+                    "src/a.av": "export type Moment = { at: int }\n\nexport trait Told {\n    /// Told in words.\n    fn told() -> string\n}\n\nimpl Moment {\n    /// The date, told.\n    fn iso() -> string { \"\" }\n}\n\nimpl Told for Moment {\n    /// The date, told so.\n    fn told() -> string { \"\" }\n}\n\ntype Hidden = { at: int }\n",
+                },
+                "date",
+            ),
+            "app.Moment.iso",
+        )
+    }
+    then "is found by a word its own name is short for" {
+        same(found({"src/a.av": "export fn env() {}\n"}, "environment"), "app.env")
+    }
+    then "is what more of the shelf's other packages bring in" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid()
+        ctx.engine.buffered(
+            EnginePlace.Package("@far.lib").at("src/lib.av"),
+            "export fn left_open() {}\n\nexport fn right_open() {}\n",
+        )
+        let first = () -> AvraDocsShelf { own: "app" }.worded("open")[0].address()
+        let before = first()
+        ctx.engine.buffered(
+            EnginePlace.Package("app").at("src/b.av"),
+            "use @far.lib.{right_open}\n",
+        )
+        same("${before} then ${first()}", "@far.lib.left_open then @far.lib.right_open")
     }
 }
 
@@ -81,7 +168,7 @@ spec "an edit, and the words" {
         ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), "export fn apply() {}\n")
         same(
             "${before} then ${stands("ap")} | ${stands("ba")}",
-            "src/b.av:appetite | src/a.av:bake src/a.av:bakes src/b.av:baked then src/a.av:apply src/b.av:appetite | src/b.av:baked",
+            "src/a.av:app src/b.av:app src/b.av:appetite | src/a.av:bake src/a.av:bakes src/b.av:baked then src/a.av:apply src/a.av:app src/b.av:app src/b.av:appetite | src/b.av:baked",
         )
     }
 }

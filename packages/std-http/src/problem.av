@@ -3,7 +3,7 @@
 use @std.http_message.message.{Header}
 use @std.json.{Field, Json, field, to_text}
 use codings.{weight}
-use http.{Request, Response, media_of, reason, status}
+use http.{Request, Response, media_of, reason, declined}
 
 /// `code` in the problem form: its `title`, its status, then what `more` it says.
 export fn problem_of(code: int, title: string, more: List<Field> = []) -> Response {
@@ -18,15 +18,40 @@ export fn problem_of(code: int, title: string, more: List<Field> = []) -> Respon
     }
 }
 
-/// `q` refused with `code`: the problem form where its asker takes JSON, a bare status where not.
-export fn refusal<P>(q: Request<P>, code: int) -> Response { if takes_json(q) { problem_of(code, reason(code)) } else { status(code) } }
+/// `q` refused with `code`.
+export fn refusal<P>(q: Request<P>, code: int) -> Response { in_form(q, declined(code)) }
 
-/// Whether the asker of `q` takes JSON: one that names nothing it accepts takes anything (RFC 9110 §12.5.1).
-export fn takes_json<P>(q: Request<P>) -> bool {
-    let said? = q.header("accept") else { return true }
-    said.split(",").any((m) -> json_range(media_of(m)) && weight(m) > 0)
+/// `r` as the asker of `q` reads it: a refusal of the library's own in the problem form where the asker takes JSON, its words
+/// the `detail` and its fields kept. What a program answered is as it was written, and so is a refusal whose body a layer rewrote.
+export fn in_form<P>(q: Request<P>, r: Response) -> Response {
+    let words? = r.refused else { return r }
+    if r.body != words.bytes() || !takes_json(q) { return r }
+    let said = problem_of(
+        r.status,
+        reason(r.status),
+        if words.is_empty() { [] } else { [field("detail", Json.Str(words))] },
+    )
+    said with { headers: said.headers.concat([h for h in r.headers if !h.named("content-type")]) }
 }
 
-fn json_range(m: Bytes) -> bool { json_ranges.any((r) -> m.ieq_at(0, m.length, r)) }
+/// Whether the asker of `q` takes JSON, and wants no page more: one that names nothing it accepts takes anything
+/// (RFC 9110 §12.5.1), and a browser names a page before the rest.
+export fn takes_json<P>(q: Request<P>) -> bool {
+    let said? = q.header("accept") else { return true }
+    let json = wanted(said, json_ranges)
+    json > 0 && json >= wanted(said, page_ranges)
+}
+
+/// How much `accept` wants what `ranges` name, in thousandths: the most it says of any of them.
+fn wanted(accept: string, ranges: List<Bytes>) -> int {
+    accept
+        .split(",")
+        .filter((m) -> among(ranges, media_of(m)))
+        .fold(0, (most, m) -> if weight(m) > most { weight(m) } else { most })
+}
+
+fn among(ranges: List<Bytes>, m: Bytes) -> bool { ranges.any((r) -> m.ieq_at(0, m.length, r)) }
 
 const json_ranges: List<Bytes> = [w.bytes() for w in ["application/json", "application/problem+json", "application/*", "*/*"]]
+
+const page_ranges: List<Bytes> = [w.bytes() for w in ["text/html", "application/xhtml+xml"]]

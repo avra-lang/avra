@@ -1,0 +1,64 @@
+//! What a generator makes of a type, told in the docs as the type's own: on its page where the type is one's own, and wherever a member is
+//! asked for by name.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, AvraMade, AvraTemplateRun, generating, per_ask}
+use features.declarations.docs_found.{AvraDocsFound, AvraDocsShelf}
+use package.{AvraPackage, AvraSources}
+
+/// A generator, what it is written with, and a package with a type it is put on; and a program beside that package.
+const WORLD: Map<string, string> = {
+    "@std.meta": "export trait Declares {}\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nimpl Directive { fn woven() -> string { self.name } }\n\nexport type Type = { name: string }\n",
+    "@q.a": "use @std.meta.{Directive, Type}\n\nexport type Key = { id: int }\n\nexport fn kept(t: Type) -> Directive { Directive { name: t.name } }\n",
+    "shelf": "use @q.a.{kept}\n\n@kept\nexport type Book = { id: int }\n\nimpl Book { fn own() {} }\n\ntype Key = { here: bool }\n",
+    "app": "",
+}
+
+/// What the generator makes of `Book`.
+const MADE: string = "impl Book {\n    /// The one kept as `id`.\n    fn find(id: Key) -> int { 1 }\n}\n"
+
+/// What `asked` finds from the package `own`: each member it holds, its owner before it, or that none is.
+fn found(own: string, asked: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (_a) -> AvraGenerated.Made(
+            [
+                AvraMade {
+                    text: MADE,
+                    runs: [AvraTemplateRun { from: 10, to: MADE.length, home: "@q.a/src/a.av" }],
+                },
+            ],
+        ),
+    )
+    for name, text in WORLD {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/a.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    }
+    let dependency = "[package]\nname = \"app\"\n\n[dependencies]\n\"shelf\" = { path = \"../shelf\" }\n"
+    ctx.engine.buffered(EnginePlace.Package("app").at("avra.toml"), dependency)
+    match (AvraDocsShelf { own: own }).found(asked) {
+        .Here(named, _, _) -> named.flat_map(it.members()).map(it.name).join(" "),
+        .Members(held) -> held
+            .map((m) -> "${m.address()}: ${m.member.signature}: ${m.member.doc.join(" ")}")
+            .join("; "),
+        .Lacking(owner, member, holds) -> "${owner} lacks ${member}: ${holds.join(" ")}",
+        rest -> "none",
+    }
+}
+
+spec "what a generator makes of a type" {
+    then "is a member of it by name, one's own type or another package's" {
+        same(
+            ["shelf", "app"].map((own) -> found(own, "Book.find")).join(" / "),
+            "shelf.Book.find: fn find(id: Key) -> int: The one kept as `id`. / shelf.Book.find: fn find(id: Key) -> int: The one kept as `id`.",
+        )
+    }
+    then "is written as its maker wrote it, whatever its file calls what it brings in" { same("${found("shelf", "Book.find").contains("\$")}", "false") }
+    then "stands on the page of one's own type, and is asked of no generator for another's" {
+        same("${found("shelf", "Book")} / ${found("app", "Book")}", "id own find / id own")
+    }
+    then "is said among what a type has where it has not what was asked" { same(found("app", "Book.fnd"), "Book lacks fnd: id own find") }
+}

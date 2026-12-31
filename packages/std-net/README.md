@@ -18,7 +18,7 @@ fn dialed() -> Result<int, NetError> {
 
 ## Surface
 
-All of it is in `src/net.av`, imported as `@std.net`.
+All of it is imported as `@std.net`.
 
 | Export | What it is |
 |---|---|
@@ -42,6 +42,7 @@ All of it is in `src/net.av`, imported as `@std.net`.
 | `Bell`, `bell()` | A doorbell tasks park on: `bell()` opens one its owner holds until `close`; `Bell {}` opens with its first waiter and closes behind its last. |
 | `listen(host, port)` | A listener on one named interface. Port 0 is the kernel's choice. |
 | `listen_all(port)` | A listener on every interface. |
+| `handed()` | The listening socket this program was started with, as systemd hands one; null where it was handed none. |
 | `connect(host, port, timeout, admission)` | A connection made within `timeout`, across every resolved address `admission` admits (default `.Anywhere`). |
 | `poller()` | A new readiness queue. |
 

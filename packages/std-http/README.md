@@ -53,6 +53,7 @@ The six the sections below detail are `frame`, `http`, `query`, `route`,
 | `h2` | HTTP/2 — the framer and the connection (RFC 9113), over `Bytes`. |
 | `hpack` | HPACK — header compression for HTTP/2 (RFC 7541), over `Bytes`. |
 | `h2_serve` | A stream is a request: the fields a stream carried, spelled as one. |
+| `replacing` | A page, no code: a running server replaced with no request lost, under systemd or by hand. |
 
 ### `frame`
 
@@ -151,7 +152,7 @@ The six the sections below detail are `frame`, `http`, `query`, `route`,
 
 | Export | What it is |
 |---|---|
-| `server` | Component: `server app { get "/" { … } }`. It listens on a written `port`, else `PORT` from the environment, else 8080; a `PORT` that is no port is refused. `listening()` binds it, `run()` serves it. |
+| `server` | Component: `server app { get "/" { … } }`. It listens on a written `port`, else `PORT` from the environment, else 8080; a `PORT` that is no port is refused. `listening()` binds it, `run()` serves it. `run(on: socket)` serves on one bound already, and binds none. |
 | `layer` | Component: `layer auth { req, next -> … }`, a fn every request passes through. |
 | `Timing` | The deadlines: `handshake`, `head`, `body`, `idle`, `requests`; and `handshakes`, the TLS handshakes a core runs at once (past them a connection is closed before its opener runs). |
 | `timing()` | The default deadlines. |

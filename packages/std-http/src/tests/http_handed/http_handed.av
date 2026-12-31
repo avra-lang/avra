@@ -1,0 +1,100 @@
+//! proves: a server started with a socket another program holds serves on that one and binds none of its own; clients that hang up
+//! in mid-answer end nothing; one that connects between two servers is answered by the second; and a program whose variables name
+//! another process is handed nothing, so its server binds its own port
+use @std.cli.{argv}
+use @std.http.route.{get}
+use @std.http.server.{server}
+use @std.io.{env}
+use @std.net.{Conn, connect, handed, listen, timely}
+use @std.process.{Child, Env, Exit, Ready, cmd, this_program, tool}
+use @std.task.{Sig}
+use @std.test.{awaited, must}
+use @std.text.{parse_int, repeat}
+use @std.time.{ms, secs, sleep}
+
+extern fn dup(fd: i32) -> i32
+
+/// More than a connection's buffers hold, so an answer is still being written when its client goes.
+const LONG: int = 20000000
+
+server app {
+    port: parse_int(env("OWN") ?? "")
+    get "/who" { _req -> argv().first() ?? "" }
+    get "/long" { _req -> repeat("x", LONG) }
+}
+
+/// This program begun again as the server `who`, whose own port is `own`: handed the socket `fd` where one is given, else one
+/// another process is.
+fn begun(who: string, own: int, fd: int?) -> Child {
+    let hands = if fd == null { "LISTEN_PID=1" } else { "LISTEN_PID=\$\$" }
+    let line = "exec 3<&${fd ?? 0}; ${hands} LISTEN_FDS=1 OWN=${own} exec \"\$0\" ${who}"
+    let c = cmd(must(tool("bash")), ["-c", line, this_program().path])
+    must((c with { env: Env.Inherit([]) }).start(Ready.Started, secs(5)))
+}
+
+fn asking(port: int, path: string) -> Conn {
+    let c = must(connect("127.0.0.1", port, secs(5)))
+    must(c.write("GET ${path} HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n".bytes()))
+    c
+}
+
+/// The body `c` is answered.
+fn answered(c: Conn) -> string {
+    defer c.dropped()
+    mut got = "".bytes()
+    while true {
+        let b? = match timely(within secs(8) { c.read(65536) }) { .Ok(b) -> b, .Err(_) -> null } else { break }
+        got = got.concat(b)
+    }
+    (got.text() ?? "").split("\r\n\r\n").last() ?? ""
+}
+
+/// How a server told to stop ends.
+fn told(mut c: Child) -> string {
+    c.relayed(Sig.Term)
+    match must(c.wait(secs(20))).exit {
+        .Clean -> "clean",
+        .Code(n) -> "status ${n}",
+        .Signal(n, _) -> "ended by signal ${n}",
+    }
+}
+
+/// A port nothing listens on.
+fn free() -> int {
+    let l = must(listen("127.0.0.1", 0))
+    must(l.close())
+}
+
+fn shown() {
+    let held = must(listen("127.0.0.1", 0))
+    let fd = dup(held.fd)
+    mut first = begun("first", held.port, fd)
+    println("handed: ${answered(asking(held.port, "/who"))}")
+    for _i in 0..20 {
+        let c = asking(held.port, "/long")
+        let _ = must(c.read(1000))
+        // its end said first: a write that finds it gone is then a broken pipe, never a reset
+        must(c.shutdown_write())
+        c.dropped()
+    }
+    sleep(ms(200))
+    println("after 20 hung up: ${answered(asking(held.port, "/who"))}")
+    println("stopped: ${told(first)}")
+    let between = asking(held.port, "/who")
+    mut second = begun("second", held.port, fd)
+    println("asked between them: ${answered(between)}")
+    println("stopped: ${told(second)}")
+    let own = free()
+    mut third = begun("third", own, null)
+    let up = awaited(
+        () -> {
+            let c? = match connect("127.0.0.1", own, secs(1)) { .Ok(c) -> c, .Err(_) -> null } else { return false }
+            c.dropped()
+            true
+        },
+    )
+    println("its own port: ${up} ${answered(asking(own, "/who"))}")
+    println("stopped: ${told(third)}")
+}
+
+if argv().is_empty() { shown() } else { let _ = must(app.run(on: must(handed()))) }

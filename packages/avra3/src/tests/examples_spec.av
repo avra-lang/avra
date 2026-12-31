@@ -1,11 +1,12 @@
-// What std's docs show as an example is a program: each block a doc opens with ```avra is written to a package of its own and
-// checked whole, over the std it ships in.
+// An example a doc shows is a test of the package that shows it: judged, run where it says what it answers, refused where it
+// says so, and told at the line of the doc where it is wrong. Every example std's docs show is judged here whole.
 use tested.{standing}
 use std_root.{STD_ROOT}
+use @std.avra.features.declarations.shown.{AvraShown}
+use @std.avra.package.{AvraPackage}
 use @std.engine.engine.{Engine, engine}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
-use @std.avra.package.{AvraPackage, AvraPart}
 use @std.io.{is_file, list_dir}
 use @std.path.{joined_path}
 use @std.process.{cmd, inherited, tool_at}
@@ -14,95 +15,113 @@ use @std.text.{text_before}
 
 let _ = standing()
 
-/// A program a doc shows, and the file that shows it.
-type Example = { shown_by: string, text: string }
-
-/// What a doc opens an example with, and what ends it.
-const OPENS: string = "```avra"
-const ENDS: string = "```"
-
 /// What the directory of a std package is named by.
 const STD_DIR: string = "std-"
 
-/// What a line of a doc says, less its mark; none where `line` is of no doc.
-fn doc_said(line: string) -> string? {
-    let written = line.trim()
-    let said? = written.strip_prefix("///") ?? written.strip_prefix("//!") else { return null }
-    said.strip_prefix(" ") ?? said
+/// What the compiler under test prints asked `args`.
+fn told(args: List<string>) -> string {
+    let at = standing()
+    let ran = must(
+        (cmd(tool_at("avra3", at.compiler), args) with { env: inherited().with_var(STD_ROOT, at.std) })
+            .outcome(),
+    )
+    ran.out.stdout + ran.out.stderr
 }
 
-/// The examples the docs of `text` show.
-fn examples(text: string) -> List<string> {
-    mut out: List<string> = []
-    mut open: List<string>? = null
-    for line in text.split("\n") {
-        let said = doc_said(line)
-        if open == null {
-            if said == OPENS { open = [] }
-            continue
-        }
-        if said == null || said == ENDS {
-            out.push(open!.join("\n") + "\n")
-            open = null
-            continue
-        }
-        open = open!.concat([said!])
-    }
-    out
-}
-
-/// The directories of std's packages under `std`, less what names them all, in the order they lie.
+/// The directories of std's packages under `std`, in the order they lie.
 fn std_dirs(std: string) -> List<string> {
     must(list_dir(std))
         .filter((d) -> d.starts_with(STD_DIR) && is_file("${std}/${d}/avra.toml"))
         .sorted_by(text_before)
 }
 
-/// Every example the docs of the package lying at `${std}/${dir}` show, less its tests'.
-fn shown_in(std: string, dir: string) -> List<Example> {
-    let p = AvraPackage.lying_at("@${dir.replace("std-", "std.")}", joined_path(std, dir))
-    [Example {
-        shown_by: "${dir.replace("-", "_")}_${f.path().replace("/", "_").replace(".av", "")}_${i}",
-        text: x,
-    } for f in p.written_in(AvraPart.Package) for i, x in examples(p.text(f))]
-}
+/// A program a doc of std shows, and what it is laid as here.
+type Laid = { name: string, shown: AvraShown }
 
 /// Every example std's docs show.
-fn shown() -> List<Example> {
+fn std_shown() -> List<Laid> {
     ctx engine = Engine.opened(memory_store(), definitions())
-    std_dirs(standing().std).flat_map((d) -> shown_in(standing().std, d))
+    [Laid { name: "${d.replace("-", "_")}_${i}", shown: s } for d in std_dirs(standing().std) for i, s in AvraPackage.lying_at("@${d.replace("std-", "std.")}", joined_path(standing().std, d)).shown()]
 }
 
-spec "the examples std's docs show" {
-    then "are found where a doc opens one, whatever stands round it" {
-        all_of(
-            [
-                same(
-                    examples("//! ```avra\n//! let a = 1\n//!\n//!     a\n//! ```\n").join("|"),
-                    "let a = 1\n\n    a\n",
-                ),
-                same(examples("/// ```\n/// a table\n/// ```\nfn f() {}\n").join("|"), ""),
-            ],
+/// A package whose docs show one example of each outcome that holds, and one of each way to be wrong.
+const SHOWS: string = [
+    "//! ```avra answers 3",
+    "//! use @t.shows.{more}",
+    "//!",
+    "//! println(\"\${more(2)}\")",
+    "//! ```",
+    "",
+    "/// One more.",
+    "///",
+    "/// ```avra answers 4",
+    "/// use @t.shows.{more}",
+    "/// println(\"\${more(2)}\")",
+    "/// ```",
+    "///",
+    "/// ```avra refuses bindings.unread",
+    "/// let n = 1",
+    "/// ```",
+    "///",
+    "/// ```avra refuses member.absent",
+    "/// let n = 1",
+    "/// ```",
+    "///",
+    "/// ```avra refuses member.absent",
+    "/// println(\"one\")",
+    "/// ```",
+    "///",
+    "/// ```avra gives 3",
+    "/// println(\"3\")",
+    "/// ```",
+    "///",
+    "/// ```avra",
+    "/// let n = 1",
+    "/// ```",
+    "///",
+    "/// ```avra",
+    "/// println(\"one\")",
+    "/// ```",
+    "export fn more(n: int) -> int { n + 1 }",
+    "",
+].join("\n")
+
+/// What a test of it says of them.
+const WRONG: string = [
+    "FAIL src/shows.av:9: the example its doc shows",
+    "line 1: its doc says `4`, and it printed `3`",
+    "FAIL src/shows.av:18: the example its doc shows says it is refused for `member.absent`, and is for another cause",
+    "FAIL src/shows.av:22: the example its doc shows says it is refused for `member.absent`, and nothing refuses it",
+    "FAIL src/shows.av:26: the example its doc shows says no outcome by `gives 3`: write `answers <what it prints>`, `refuses <kind>`, or nothing where it is only to build",
+    "FAIL src/shows.av:30: the example its doc shows is refused",
+    "5 failed, 3 passed in @t.shows",
+].join("\n")
+
+spec "the examples docs show" {
+    then "are tests of the package that shows them, each wrong one told at its line" {
+        let root = case_dir()
+        write_file("${root}/avra.toml", "[package]\nname = \"@t/shows\"\nversion = \"0.0.1\"\n")
+        write_file("${root}/src/shows.av", SHOWS)
+        same(
+            told(["test", root])
+                .split("\n")
+                .map(it.trim())
+                .filter(
+                    it.contains("src/shows.av:") ||
+                        it.contains("its doc says") ||
+                        it.contains(" passed"),
+                )
+                .join("\n"),
+            WRONG,
         )
     }
-    then "each check whole, with nothing refused" {
-        let root = case_dir()
-        let all = shown()
-        for x in all {
-            write_file(
-                "${root}/${x.shown_by}/avra.toml",
-                "[package]\nname = \"@t/${x.shown_by}\"\nversion = \"0.0.1\"\n",
-            )
-            let at = if x.text.contains("\nspec ") { "tests/shown_spec.av" } else { "main.av" }
-            write_file("${root}/${x.shown_by}/src/${at}", x.text)
-        }
-        let at = standing()
-        let check = cmd(tool_at("avra3", at.compiler), ["check", root]) with { env: inherited().with_var(STD_ROOT, at.std) }
-        let ran = must(check.outcome())
-        let told = ran.out.stdout + ran.out.stderr
+    then "of the guide's pages each answers what it says" {
         same(
-            "${all.length >= 15} ${told.contains("${all.length} packages, ")} ${told.contains(" 0 refused")} ${told.split("\n").filter(it.contains(": error[") || it.starts_with("@t.")).join("\n")}",
-            "true true true ",
+            told(["test", joined_path(standing().std, "std-guide")])
+                .split("\n")
+                .filter(it.contains(" passed"))
+                .join("\n"),
+            "0 failed, 12 passed in @std.guide",
         )
     }
 }

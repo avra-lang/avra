@@ -82,8 +82,8 @@ use http.{
     within_length,
     completes,
 }
-use problem.{refusal}
-use wire.{Transport, WireError, Secure, let_go, plainly, said_all, wire_timely}
+use problem.{in_form, refusal}
+use wire.{Transport, WireError, Secure, let_go, plainly, said_all, stopped, wire_timely}
 use route.{Route, RouteFault, Routes, compiled, dispatch, gathered, route_faults, told}
 use contained.{going_on, went_through}
 use drain.{Drain, undrained}
@@ -177,8 +177,10 @@ export fn served<A>(
 
 // ── A server as a declaration ───────────────────────────────────
 
-/// Routes served at an address: `port`, else `PORT` of the environment, else 8080; over TLS where `tls` is set (`over_tls` of
-/// `@std/https`). A route written first answers first, and a layer written first is outermost.
+/// An HTTP server: routes served at an address, started by `run`. Its port is `port`, else `PORT` of the environment, else 8080;
+/// over TLS where `tls` is set (`over_tls` of `@std/https`). A route written first answers first, and a layer written first is outermost.
+///
+/// To stop, restart, upgrade or replace a running server and lose no request, under systemd or by hand: `avra docs @std.http.replacing`.
 ///
 /// ```avra
 /// use @std.http.route.{get}
@@ -244,11 +246,11 @@ impl server {
     /// This server bound and ready: its routes compiled once into the
     /// table every connection dispatches through. A table with a fault
     /// never binds.
-    fn listening() -> Result<Server<Stateless>, ServeError> {
+    fn listening(on: Listener? = null) -> Result<Server<Stateless>, ServeError> {
         let all = gathered(self.routes)
         let found = route_faults(all)
         if !found.is_empty() { return .Err(.Routes(found)) }
-        let l = match self.bound() { .Ok(l) -> l, .Err(e) -> { return .Err(.Net(e)) } }
+        let l = on ?? match self.bound() { .Ok(l) -> l, .Err(e) -> { return .Err(.Net(e)) } }
         let routed = compiled(all)
         let handled = through(self.layers, (q: Request<Unrouted>) -> dispatch(routed, q))
         let plain = served(l, () -> Stateless {}, limits(), timing()) { _none, q -> handled(q) }
@@ -256,10 +258,10 @@ impl server {
         .Ok(plain.secured(opener))
     }
 
-    /// Listens and serves on every core until stopped; answers how many
-    /// connections it took.
-    fn run() -> Result<int, ServeError> {
-        match (self.listening()?).run() { .Ok(n) -> .Ok(n), .Err(e) -> .Err(.Net(e)) }
+    /// Listens and serves on every core until stopped; answers how many connections it took. It serves `on` where one is given,
+    /// a socket bound already, and binds none of its own.
+    fn run(on: Listener? = null) -> Result<int, ServeError> {
+        match (self.listening(on)?).run() { .Ok(n) -> .Ok(n), .Err(e) -> .Err(.Net(e)) }
     }
 }
 
@@ -302,9 +304,13 @@ impl Server {
     /// A server that was stopped serves nothing: `run` answers 0 at once, so a stop that arrives before the
     /// task running it has started is a clean end, never an error. To serve again, listen again.
     fn run(cores: int = every_core()) -> Result<int, NetError> {
+        // heard before any core can answer, so a stop as early as the first answer is a stop
+        let told = spawn self.told(cores)
+        defer told.cancel()
+        sleep(ms(0))
         // a stopped listener's number may be another descriptor's now
         if self.drain.asked.get() { return .Ok(0) }
-        if cores == 1 { return self.alone() }
+        if cores == 1 { return self.accepting(self.make()) }
         let g = avra_cores_group(cores)
         if g < 0 { return .Err(NetError { verb: "run", subject: "on ${cores} cores", errno: 0 - g }) }
         let core = avra_cores_fork(g, self.listener.live("run")?)
@@ -452,7 +458,7 @@ impl Serving {
         if l.closing || awaits_preface(l) { return false }
         match framed(l.buf, 0, l.scanned, self.limits) {
             .Partial -> waited(l),
-            .Refused(why) -> refused(l, status_of(why)),
+            .Refused(why) -> refused(l, status(status_of(why))),
             .Complete(head) -> {
                 l.scanned = 0
                 self.answered(l, head)
@@ -493,7 +499,7 @@ impl Serving {
             .Close -> self.replied(l, unswitched(sent), head, body, "".bytes(), false),
             .Refuse(code) -> {
                 released(sent)
-                refused(l, code)
+                refused(l, refusal(q, code))
             },
             .Gone -> {
                 released(sent)
@@ -948,7 +954,7 @@ impl Serving {
     /// connection cannot serve, or none where the handler trapped: the
     /// application then stands as it did before `q`.
     fn answer(q: Request<Unrouted>, scheme: Bytes?, secured: bool) -> Response? {
-        if misdirected(scheme, secured) { return status(421) }
+        if misdirected(scheme, secured) { return refusal(q, 421) }
         let app = self.app
         let handle = self.handle
         let said: Cell<Response?> = Cell.new(null)
@@ -961,7 +967,7 @@ impl Serving {
                 true
             },
         )
-        if whole { going_on(q, said.get()!) } else { null }
+        if whole { going_on(q, in_form(q, said.get()!)) } else { null }
     }
 }
 
@@ -1090,17 +1096,6 @@ fn breach_of(e: WireError) -> H2Error? {
     match e { .Secure(_) -> .Protocol, .Net(_) or .Reset -> null }
 }
 
-/// Whether a transport verb failed only because its deadline passed.
-fn timed_out(e: WireError) -> bool {
-    match e { .Net(n) -> n.timed_out(), .Secure(_) or .Reset -> false }
-}
-
-/// Whether a read was woken by a stop's interrupt — the drain, never
-/// the peer's silence.
-fn stopped(e: WireError) -> bool {
-    match e { .Net(n) -> n.interrupted(), .Secure(_) or .Reset -> false }
-}
-
 /// Every pour's producer released: the link is going.
 fn unpoured(ps: List<Pour>) { for p in ps { p.stream.ended() } }
 
@@ -1128,10 +1123,10 @@ fn waited(mut l: Link) -> bool {
     false
 }
 
-/// A refused request: its status, `connection: close`, and no more
+/// A refused request: `r`, `connection: close`, and no more
 /// requests read from this connection.
-fn refused(mut l: Link, code: int) -> bool {
-    l.out = l.out.concat(wire(status(code), false, 1))
+fn refused(mut l: Link, r: Response) -> bool {
+    l.out = l.out.concat(wire(r, false, 1))
     l.closing = true
     l.buf = "".bytes()
     true

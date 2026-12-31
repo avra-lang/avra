@@ -3,6 +3,7 @@
 //! programs until P4: the native run is the truth (MEANING, lane TEST).
 use @std.avra.features.annotations.generated.{generating}
 use @std.avra.features.annotations.refused.{refusal_told}
+use @std.avra.features.declarations.shown.{AvraShown}
 use @std.avra.package.{AvraPackage, WHOLE_PACKAGE}
 use @std.avra.tested.{AvraHeldTest}
 use @std.avra.tests_library.{AvraPackage as TestsLibraryPackage}
@@ -44,6 +45,7 @@ use image.{
     tests_library_laid,
     tests_library_owed,
 }
+use shown.{example_laid, examples_of}
 use std_root.{STD_ROOT}
 
 /// The package whose C tests link, and its name a `use` spells.
@@ -141,12 +143,13 @@ fn held_in(asked: BuildAsked, std: string, word: string) -> Result<TestsRun, str
 /// What the tests of `package` came to: how many cases failed, and how many passed.
 export type TestsRun = { package: string, failed: int, passed: int }
 
-/// Every test of `package` that goes by `word`, all made and then all run: what they came to, every failure said on stdout in
-/// the listing's order. A package with no test going by `word` is refused.
+/// Every test of `package` that goes by `word`, and every example its docs show, all made and then all run: what they came to,
+/// every failure said on stdout in the listing's order. A package with no test going by `word` is refused.
 export fn tests_held(package: AvraPackage, word: string, std: string) -> Result<TestsRun, string> {
     let held = if package.name == LONE { package.own_tests() } else { package.tests() }
     let tests = held.filter(it.goes_by(word))
-    if tests.is_empty() { fail untested(package.name, word) }
+    let shown = examples_of(package, word)
+    if tests.is_empty() && shown.is_empty() { fail untested(package.name, word) }
     let _ = AvraPackage.lying_at(TESTS_C, joined_path(std, "std-test"))
     for p, of in tests.grouped_by(it.package) { p.place_reached(std, of.flat_map((t) -> p.parts_at(t.path)).distinct()) }
     in_force().kept_places_left()
@@ -157,7 +160,9 @@ export fn tests_held(package: AvraPackage, word: string, std: string) -> Result<
     let failed = Cell.new(0)
     let passed = Cell.new(0)
     for theirs in tests.grouped_by(it.package.name).values() { made_ahead(theirs, std) }
-    let made = [test_made(t, std) for t in tests]
+    let made = [test_made(t, std) for t in tests].concat(
+        [example_made(package, s, std) for s in shown],
+    )
     run_at_once(
         made,
         (one) -> {
@@ -274,19 +279,75 @@ fn image_owed_by(t: AvraHeldTest, std: string, run: fn(TestImage) -> Tally) -> T
         return .Told(failed_one("`${t.package.name}` stands nowhere"))
     }
     if HostKind.elsewhere(joined_path(root, t.path)) { return .Told(not_here(t.path)) }
-    let program = if t.package.name == LONE { joined_path(root, t.path) } else { root }
-    ctx generating = runner(told_at(program), std)
-    let at = match test_image(t.package.name, t.path) {
-        .Ok(location) -> location,
+    match image_to_run(t.package, t.path, root, std) {
+        .Ok(image) -> .Owed(() -> run(image)),
         .Err(why) -> {
             refusal_told(why.refused())
-            return .Told(failed_one(why.told()))
+            .Told(failed_one(why.told()))
         },
     }
-    let binary? = in_force().on_disk(at) else { return .Told(failed_one("no image stood for `${t.path}`")) }
-    let stand = TestStand { compiler: this_program().path, std: absolute(std) }
-    let image = TestImage { binary: binary, root: root, stand: stand }
-    .Owed(() -> run(image))
+}
+
+/// The image of the test at `path` of `package`, which lies at `root`, its package placed under `std`.
+fn image_to_run(package: AvraPackage, path: string, root: string, std: string) -> Result<
+    TestImage,
+    ImageRefusal,
+> {
+    let program = if package.name == LONE { joined_path(root, path) } else { root }
+    ctx generating = runner(told_at(program), std)
+    let at = test_image(package.name, path)?
+    let binary? = in_force().on_disk(at) else { fail ImageRefusal.Stopped("no image stood for `${path}`") }
+    .Ok(
+        TestImage {
+            binary: binary,
+            root: root,
+            stand: TestStand { compiler: this_program().path, std: absolute(std) },
+        },
+    )
+}
+
+/// The example `shown`, which a doc of `package` shows, made: judged as a check judges it, and owed a run where it says what it
+/// answers or holds specs.
+fn example_made(package: AvraPackage, shown: AvraShown, std: string) -> TestMade {
+    in_force().eased()
+    let at = "${shown.address()}: the example its doc shows"
+    if shown.outcome is .Unsaid(words) {
+        return .Told(
+            failed_one(
+                "${at} says no outcome by `${words}`: write `answers <what it prints>`, `refuses <kind>`, or nothing where it is only to build",
+            ),
+        )
+    }
+    let laid? = example_laid(package, shown, std) else { return .Told(failed_one("${at} could not be laid")) }
+    let root? = in_force().on_disk(laid.package.file("")) else { return .Told(failed_one("${at} stands nowhere")) }
+    ctx generating = runner(told_at(root), std)
+    let refused = laid.package.checked().map(it.told())
+    if shown.outcome is .Refuses(kind) { return .Told(refused_as(at, kind, refused)) }
+    if !refused.is_empty() { return .Told(failed_one("${at} is refused\n${refused.join("\n")}")) }
+    let answer = if shown.outcome is .Answers(text) { text } else { null }
+    if answer == null && !laid.specs() { return .Told(HELD_ONE) }
+    match image_to_run(laid.package, laid.path, root, std) {
+        .Err(why) -> .Told(failed_one("${at} does not build\n${why.told()}")),
+        .Ok(image) -> if answer == null {
+            .Owed(() -> spec_run(at, image))
+        } else {
+            let proof = Proof { kind: .Expected, text: answer!, held_by: "its doc" }
+            .Owed(() -> program_run(at, proof, image with { apart: true }))
+        },
+    }
+}
+
+/// What the example at `at`, which says it is refused for `kind`, came to, `refused` what a check says of it.
+fn refused_as(at: string, kind: string, refused: List<string>) -> Tally {
+    when {
+        refused.is_empty() -> failed_one(
+            "${at} says it is refused for `${kind}`, and nothing refuses it",
+        )
+        refused.any(it.contains("error[${kind}]")) -> HELD_ONE
+        _ -> failed_one(
+            "${at} says it is refused for `${kind}`, and is for another cause\n${refused.join("\n")}",
+        )
+    }
 }
 
 /// Why the test at `path` fails where its run gave no end of its own: it did not start, or was stopped at its limit.
@@ -333,8 +394,9 @@ export fn standing() -> TestStand {
     told!
 }
 
-/// A test's image at `binary`, run from `root` and told it stands at `stand`.
-type TestImage = { binary: string, root: string, stand: TestStand }
+/// A test's image at `binary`, run from `root` and told it stands at `stand`. Where it runs `apart`, each run of it as a program is
+/// from the run's own scratch folder.
+type TestImage = { binary: string, root: string, stand: TestStand, apart: bool = false }
 
 impl TestImage {
     /// What a run of it as a file of specs is told: all its caller has, and where it stands.
@@ -342,8 +404,13 @@ impl TestImage {
 
     /// A run of it as a program, asked by `asked` what it is to tell: in an environment and a scratch folder of its own.
     fn alone(asked: fn(Env) -> Env) -> Result<ProgramRun, ProcessError> {
-        let own = self.stand.told(minimal().passing(HANDED_ON), self.root)
-        in_folder((at) -> ran(self.program(asked(own.with_var("TMPDIR", at)))))
+        let given = minimal().passing(HANDED_ON)
+        in_folder(
+            (at) -> {
+                let here = if self.apart { self with { root: at } } else { self }
+                ran(here.program(asked(here.stand.told(given, here.root).with_var("TMPDIR", at))))
+            },
+        )
     }
 
     /// What runs it as a file of specs, for as long as its parts take.
@@ -445,6 +512,9 @@ fn program_tally(path: string, judged: Verdict, run: ProgramRun, makers: List<st
 
 /// The program at `path`, which proves another host: neither passed nor failed.
 fn not_here(path: string) -> Tally { Tally { failed: 0, passed: 0, loud: ["not this host ${path}"] } }
+
+/// One case that held.
+const HELD_ONE: Tally = Tally { failed: 0, passed: 1, loud: [] }
 
 /// One failed case, saying `why`.
 fn failed_one(why: string) -> Tally { Tally { failed: 1, passed: 0, loud: ["FAIL ${why}"] } }
