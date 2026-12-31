@@ -3,7 +3,7 @@
 // and leaves none behind.
 use @std.test.{case_dir}
 use @std.queue.{Delivery, HomeError, Order, Terms, key}
-use @std.sqlite.{Db, OpenConfig, sql}
+use @std.sqlite.{Db, Journal, OpenConfig, sql}
 use @std.time.{Time, ms, sleep}
 use fault.{homed}
 use queue_store.{Store, Sync, eased, open_logged, store_home_with}
@@ -196,8 +196,13 @@ fn send_after_unraised_level(path: string) -> Result<bool, HomeError> {
     left == 1 && sync_of(db)? == 2
 }
 
+/// A file kept in SQLite's classic journal.
+fn classic(path: string) -> Result<Db, HomeError> {
+    homed(Db.open_with(OpenConfig.config_at(path) with { journal: Journal.Rollback }))
+}
+
 fn journal_syncs_every_commit(path: string) -> Result<bool, HomeError> {
-    levels_through(homed(Db.open(path))?)? == "2 2 2 2"
+    levels_through(classic(path)?)? == "2 2 2 2"
 }
 
 fn on_checkpoint_syncs_the_log_less(path: string) -> Result<bool, HomeError> {
@@ -213,7 +218,7 @@ fn on_checkpoint_syncs_the_log_less(path: string) -> Result<bool, HomeError> {
 }
 
 fn on_checkpoint_asks_a_log(path: string) -> Result<bool, HomeError> {
-    let db = homed(Db.open(path))?
+    let db = classic(path)?
     match store_home_with<int>(db, "jobs", terms(60000, Order.fifo), int_wire(), Sync.on_checkpoint) {
         .Err(.Refused(why)) -> why.contains("write-ahead log") && why.contains("`delete`"),
         rest -> false,

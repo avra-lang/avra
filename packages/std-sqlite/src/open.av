@@ -27,13 +27,15 @@ use c.{
 use stmt.{Stmt}
 use turn.{Turn, free_turn}
 
-/// How a database file is journaled. `Keep` leaves it as it is: a new file is SQLite's classic rollback
-/// journal, an existing one stays in whatever it was. `Wal` asks for a write-ahead log, which lets readers and
-/// the writer proceed together; its `-wal` and `-shm` files travel with the database, and its shared-memory
-/// state belongs to the PROCESS that opened the file, so the cores' fork closes every connection and each
-/// process reopens its own. `Rollback` asks for the classic journal, which converts a file back. The journal is a
-/// property of the FILE and persists, which is why only an explicit ask changes it, and a switch SQLite refuses
-/// (another connection holds a lock) leaves the file as it was and the open succeeds: ask `journal` which holds.
+/// How a database file is journaled. `Keep` leaves a file that stands in whatever it is, and a file this connection
+/// makes, or finds empty, begins as `Wal`. `Wal` asks for a write-ahead log: readers and the writer proceed together,
+/// and a commit is one flush. Two more files, `-wal` and `-shm`, stand beside the database while any connection has it
+/// open: the newest commits are in the first, so a plain copy of the database file alone lacks them, and `VACUUM INTO`
+/// writes a whole one. The last connection to close folds them in and takes them away. `Rollback` asks for SQLite's
+/// classic journal: one file at rest, some four flushes a commit, and a reader and the writer shut each other out. The
+/// journal is a property of the FILE and persists. A switch SQLite refuses (another connection holds a lock) leaves the
+/// file as it was, and a disk that can't share memory between processes, which the log needs, keeps the classic
+/// journal; the open succeeds either way: ask `journal` which holds.
 export enum Journal { Keep, Wal, Rollback }
 
 /// What a commit that answered survives. The level is the CONNECTION's, never the file's: every connection is
@@ -367,7 +369,9 @@ extern fn avra_sqlite_foreign(db: ptr) -> int
 
 impl Db {
     /// A database at a path, opened for reading and writing and created
-    /// if it is not there.
+    /// if it is not there. A new one is kept in a write-ahead log: while it
+    /// is open two more files, `-wal` and `-shm`, stand beside it and belong
+    /// to it (`Journal`). `Journal.Rollback` asks for the one-file journal.
     static fn open(path: string) -> Result<Db, SqlError> { Db.open_with(OpenConfig.config_at(path)) }
 
     /// The same file, read only. A missing file is a failure rather than
@@ -564,7 +568,7 @@ extern fn avra_sqlite_sleeps_held()
 /// object even for a FAILED open — its header says so — so a driver
 /// that closes only on success leaks one per failure, and the leak is
 /// invisible because the caller has an error in hand.
-fn opened(c: OpenConfig) -> Result<Db, SqlError> {
+fn connected(c: OpenConfig) -> Result<Db, SqlError> {
     let flags = c.flags_of()
     let path = c.path
     avra_sqlite_sleeps_held()
@@ -573,7 +577,7 @@ fn opened(c: OpenConfig) -> Result<Db, SqlError> {
     if rc != 0 { fail closing(handle, rc) }
     if handle == null { fail SqlError.refused(Cause.CantOpen, "SQLite answered success and no handle") }
     avra_sqlite_opened(handle!)
-    let db = Db {
+    Db {
         raw: Cell.new(handle),
         home: Cell.new(
             Home {
@@ -587,17 +591,34 @@ fn opened(c: OpenConfig) -> Result<Db, SqlError> {
         ),
         turn: free_turn(c.busy),
     }
+}
+
+/// A connection `c` asks for, its file read once, its journal and its durability set.
+fn opened(c: OpenConfig) -> Result<Db, SqlError> {
+    let db = connected(c)?
     let fault: SqlError? = patient(db, c.busy) ?? unreadable(db)
     if fault != null {
         let _ = db.close()
         fail fault!
     }
-    let _ = journaled(db, c)
+    if !journaled(db, c) {
+        let _ = db.close()
+        return unshared(c)
+    }
     let unset: SqlError? = pressed(db, c.durability)
     db.forget()
     if unset == null { return db }
     let _ = db.close()
     fail unset!
+}
+
+/// The file opened in the classic journal, its disk not giving processes the memory they share over a log. A connection
+/// that holds it alone needs none, and takes it out of the log first.
+fn unshared(c: OpenConfig) -> Result<Db, SqlError> {
+    let alone = connected(c)?
+    let _ = switched(alone, "locking_mode = exclusive") && switched(alone, "journal_mode = delete")
+    let _ = alone.close()
+    opened(c with { journal: .Rollback })
 }
 
 /// The operating system process holding a connection: a fork gives every core its own.
@@ -606,7 +627,7 @@ export fn current_process() -> int { avra_sqlite_pid() }
 /// How long a core's connection waits on a lock another core holds: the
 /// cores of one server write one file, so a held lock is contention, not
 /// an error.
-fn patient(db: Db, wait: int) -> SqlError? {
+export fn patient(db: Db, wait: int) -> SqlError? {
     let handle: ptr? = db.live()
     if handle == null { return connection_closed }
     let rc = sqlite3_busy_timeout(handle, wait)
@@ -620,14 +641,39 @@ fn patient(db: Db, wait: int) -> SqlError? {
     }
 }
 
-/// The journal `c` asks for, set on a file this connection may write. A switch SQLite refuses leaves the
-/// file as it was, and the connection stays open: nothing the caller asked for is lost by the file keeping
-/// the journal it had.
-fn journaled(db: Db, c: OpenConfig) -> SqlError? {
-    if c.path == ":memory:" || c.mode is .ReadOnly { return null }
-    let word = match c.journal { .Keep -> { return null }, .Wal -> "wal", .Rollback -> "delete" }
-    match db.prepare("PRAGMA journal_mode = ${word}") { .Ok(s) -> ran(s), .Err(e) -> e }
+/// The journal `c` asks for, set on a file this connection may write; none asked for, a new file's is the log. A
+/// switch SQLite refuses leaves the file as it was, and the connection stays open: nothing the caller asked for is
+/// lost by the file keeping the journal it had. False where the file is in the log now and can't be
+/// read there.
+fn journaled(db: Db, c: OpenConfig) -> bool {
+    if c.path == ":memory:" || c.mode is .ReadOnly { return true }
+    match c.journal {
+        .Keep -> !is_new(db) || logged(db),
+        .Wal -> logged(db),
+        .Rollback -> {
+            let _ = switched(db, "journal_mode = delete")
+            true
+        },
+    }
 }
+
+/// Whether the file holds nothing yet: no page was ever written to it.
+fn is_new(db: Db) -> bool {
+    match db.one_now(sql("PRAGMA page_count")) {
+        .Ok(row) -> (row.int(0) catch 1) == 0,
+        .Err(_) -> false,
+    }
+}
+
+/// The file kept in a write-ahead log, and whether it can be read there; one another connection holds is.
+fn logged(db: Db) -> bool {
+    let _ = switched(db, "journal_mode = wal")
+    let fault? = unreadable(db) else { return true }
+    fault.cause is .Busy
+}
+
+/// Whether SQLite took the setting `to`; one it would not take leaves the file as it was.
+fn switched(db: Db, to: string) -> bool { word_now(db, "PRAGMA ${to}") is .Ok }
 
 /// The connection set to commit as `d`, and the level remembered so a reopened handle is set again. The sync
 /// level is always stated, never left to the library's default; the drive's flush is restated only when it

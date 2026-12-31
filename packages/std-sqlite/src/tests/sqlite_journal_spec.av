@@ -1,7 +1,10 @@
-// The journal of a file is the caller's to ask for, never changed under them: a plain open keeps the file as it is,
-// `Wal` and `Rollback` are explicit, and a switch SQLite refuses leaves the file as it was with the open succeeding.
-use @std.test.{case_dir, must}
+// The journal of a file is the caller's to ask for, never changed under them: a plain open keeps a file that stands as
+// it is and begins a new one with a write-ahead log, `Wal` and `Rollback` are explicit, and a switch SQLite refuses, or a
+// disk without shared memory, leaves the classic journal with the open succeeding.
+use @std.io.{exists, read_bytes, write_bytes}
+use @std.test.{case_dir, must, same}
 use @std.sqlite.open.{Db, Journal, OpenConfig}
+use @std.sqlite.error.{SqlError}
 use @std.sqlite.sql.{sql}
 
 /// A connection to `name` under the base, with the journal asked for.
@@ -23,7 +26,13 @@ fn word(r: Result<Db, string>) -> string {
 /// A file made and left in the journal `first` asked for, then opened again asking `second`.
 fn reopened(name: string, first: Journal, second: Journal) -> string {
     let made = opened(name, first)
-    let _ = match made { .Ok(db) -> db.close(), .Err(_) -> 0 }
+    let _ = match made {
+        .Ok(db) -> {
+            must(db.run(sql("create table t (v)")))
+            db.close()
+        },
+        .Err(_) -> 0,
+    }
     word(opened(name, second))
 }
 
@@ -41,9 +50,60 @@ fn opened_while_locked(asked: Journal) -> string {
     }
 }
 
+/// The one value `text` reads, or why it can't.
+fn shown(db: Db, text: string) -> string {
+    match db.scalar(sql(text)) { .Ok(v) -> "${v.int() catch -1}", .Err(e) -> e.message }
+}
+
+/// The operating system's own second name for a path, that may lead nowhere.
+extern fn symlink(to: string, at: string) -> i32
+
+/// A new file whose shared memory can't be made, a link that leads nowhere standing in its place; its journal, and a row through it.
+fn unshared(asked: Journal) -> string {
+    let _ = symlink("/nowhere/at/all", "${case_dir()}/unshared.db-shm")
+    match opened("unshared", asked) {
+        .Ok(db) -> {
+            let row = db.exec("create table t (v); insert into t values (7)")
+            let n = shown(db, "select v from t")
+            let wrote = if row is .Ok { "written" } else { "refused" }
+            "${word(.Ok(db))} ${wrote} ${n}"
+        },
+        .Err(m) -> m,
+    }
+}
+
+fn count_in(path: string) -> string {
+    match Db.open(path) { .Ok(db) -> shown(db, "select count(*) from t"), .Err(e) -> e.message }
+}
+
+/// What a copy of the file alone holds while it is open, what `VACUUM INTO` writes, and the files left at the close.
+fn copied() -> Result<string, SqlError> {
+    let at = "${case_dir()}/copied"
+    let db = Db.open("${at}.db")?
+    let _ = db.exec("create table t (v); insert into t values (1)")?
+    let bytes = read_bytes("${at}.db") catch e -> { return e.describe().message }
+    let _ = write_bytes("${at}_plain.db", bytes) catch e -> { return e.describe().message }
+    let _ = db.exec("vacuum into '${at}_whole.db'")?
+    let _ = db.close()
+    let left = if exists("${at}.db-wal") { "two files" } else { "one file" }
+    "${count_in("${at}_plain.db")} | ${count_in("${at}_whole.db")} | ${left}"
+}
+
 spec "std/sqlite journal" {
     given "a new file opened plainly" {
-        then "is SQLite's classic journal" { word(opened("plain", .Keep)) == "delete" }
+        then "is kept in a write-ahead log" { word(opened("plain", .Keep)) == "wal" }
+    }
+    given "a new file asked for Rollback" {
+        then "is SQLite's classic journal" { word(opened("asked", .Rollback)) == "delete" }
+    }
+    given "a disk that can't share memory" {
+        then "a new file has the classic journal, and works" { same(unshared(.Keep), "delete written 7") }
+        then "so has one asked for Wal" { same(unshared(.Wal), "delete written 7") }
+    }
+    given "a copy made while the database is open" {
+        then "the file alone lacks what the log holds, VACUUM INTO is whole, and a close leaves one file" {
+            same(copied() catch e -> e.message, "SQL logic error | 1 | one file")
+        }
     }
     given "a file asked for Wal" {
         then "is kept in a write-ahead log" { word(opened("wal", .Wal)) == "wal" }

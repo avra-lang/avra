@@ -4,8 +4,9 @@ use @std.engine.asks.{EngineAsk}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
 use @std.engine.ran.{code_print}
-use @std.engine.store.{EngineMemoryStore, memory_store}
-use @std.test.{same}
+use @std.engine.store.{EnginePath, EngineStore, disk_store, memory_store, reads_into, reads_told}
+use @std.io.{write_text}
+use @std.test.{case_dir, must, same}
 
 @Encoded
 type Words = { words: string }
@@ -28,12 +29,13 @@ fn defined(query: string, run: fn(Engine) -> string, input: bool = false) -> Eng
 }
 
 /// An engine over `store` whose one input says `source`.
-fn over(store: EngineMemoryStore, source: string) -> Engine {
+fn over(store: dyn EngineStore, source: string) -> Engine {
     let e = Engine.opened(
         store,
         [
             defined("source", (_e) -> "", input: true),
             defined("plain", (_e) -> "plain"),
+            defined("over", (e) -> "over ${words(e, "plain")}"),
             defined("sneaky", (e) -> words(e, "source") + unsaid().get()),
             defined(
                 "beside",
@@ -78,5 +80,22 @@ spec "an audit" {
         let next = over(store, "b")
         let _ = "${words(next, "sneaky")}${words(next, "plain")}${words(next, "plain", "2")}"
         same("${wrong.contains("sneaky false")} | ${told(next)}", "true | plain true, plain true")
+    }
+    then "tells nobody what it reads of its store" {
+        let store = EnginePath("${case_dir()}/store")
+        let first = over(disk_store(store), "a")
+        let _ = words(first, "over")
+        first.closed()
+        let at = "${case_dir()}/reads"
+        must(write_text(at, ""))
+        let next = over(disk_store(store, reads: reads_into(at)), "a")
+        defer next.closed()
+        let _ = words(next, "over")
+        let before = reads_told(at)
+        defer before.freed()
+        let held = told(next).contains("over true")
+        let after = reads_told(at)
+        defer after.freed()
+        same("${held}; ${before.count() > 0} ${after.count() - before.count()}", "true; true 0")
     }
 }

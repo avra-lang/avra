@@ -1,0 +1,137 @@
+//! A PROGRAM BEGUN FROM WHAT SHIPS: it stands on what another program answered elsewhere, hears each input that says otherwise where it
+//! stands, and keeps only what it came to; what it never asked is asked anew by whoever comes to it later.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine, in_force}
+use @std.engine.files.{EnginePlace, file_text}
+use @std.engine.frontier_names.{frontier_named, frontier_of}
+use @std.engine.marks.{definitions, question}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+use @std.io.{make_dirs, stamp, write_text}
+use @std.test.{awaited, case_dir, must, same}
+
+/// What the file `name` says.
+@question
+fn waiting_said(name: string) -> string { file_text(EnginePlace.Package("here").at(name)) ?? "none" }
+
+/// The same, asked through another question.
+@question
+fn waiting_above(name: string) -> string { "${waiting_said(name)}!" }
+
+/// The file `name` says `text`, and is old enough that a stamp tells it.
+fn waiting_told(name: string, text: string) {
+    let at = "${case_dir()}/${name}"
+    must(write_text(at, text))
+    let _ = awaited(() -> stamp(at) != null)
+}
+
+/// Two files there, "one" and "two", asked by a run whose last ships; elsewhere they say `a` and `b`.
+fn waiting_shipped(kept: EngineDiskStore, a: string, b: string) {
+    must(make_dirs("${case_dir()}/here"))
+    must(make_dirs("${case_dir()}/there"))
+    waiting_told("here/a", "one")
+    waiting_told("here/b", "two")
+    waiting_kept(kept)
+    let _ = Engine.opened(kept, definitions()).undated()!
+    waiting_told("there/a", a)
+    waiting_told("there/b", b)
+}
+
+/// The files `names` asked by a program elsewhere, begun from its own last run, or from what ships where it has none: what each says, how many
+/// answers it worked out, and how many of them it keeps. Where files are asked `after`, it kept before it asks them.
+fn waiting_run(kept: EngineDiskStore, names: List<string>, after: List<string> = []) -> string {
+    ctx engine = Engine.opened(kept, definitions())
+    let e = in_force()
+    e.by_the_order()
+    let at = "${case_dir()}/there"
+    e.resumed("run", root: at, floor: frontier_of("run", "first"))
+    e.place("here", at)
+    let first = [waiting_above(n) for n in names]
+    if !after.is_empty() { e.kept_frontier("run", root: at) }
+    let said = first.concat([waiting_above(n) for n in after]).join(" ")
+    e.kept_frontier("run", root: at)
+    let own = e.begun_whole(frontier_named("run", at), at)!
+    let keeps = own
+        .graph
+        .held()
+        .filter((p) -> (e.query_known(own.graph.key_at(p)) ?? "").contains("waiting_above"))
+    "${said}, ${e.worked().length} worked out, ${keeps.length} kept"
+}
+
+/// A run over `kept` that asks both files, kept as the last of the program `first`.
+fn waiting_kept(kept: EngineDiskStore) {
+    ctx engine = Engine.opened(kept, definitions())
+    let e = in_force()
+    let at = "${case_dir()}/here"
+    e.place("here", at)
+    let _ = [waiting_above(n) for n in ["a", "b"]]
+    e.kept_frontier("run", root: at, program: "first")
+}
+
+/// What a run over `kept` hears of a tally that says `says` and is stamped nought whatever it says: begun from what ships, where that
+/// is asked, and else kept as the last of the program `first`.
+fn waiting_tallied(kept: EngineDiskStore, says: string, ships: bool) -> string {
+    let e = Engine.opened(
+        kept,
+        [
+            EngineDefinition {
+                query: "tally",
+                body_print: code_print("1"),
+                input: true,
+                run: (_e, _a) -> says.bytes(),
+                stamp: (_e, _a) -> 0,
+            },
+            EngineDefinition {
+                query: "tallied",
+                body_print: code_print("1"),
+                input: false,
+                run: (e, _a) -> "${e.asked(tally_asked("tally")).text_lossy()}!".bytes(),
+            },
+        ],
+    )
+    e.by_the_order()
+    let at = "${case_dir()}/${says}"
+    if ships { e.resumed("run", root: at, floor: frontier_of("run", "first")) }
+    let said = e.asked(tally_asked("tallied")).text_lossy()
+    if !ships { e.kept_frontier("run", root: at, program: "first") }
+    said
+}
+
+fn tally_asked(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+spec "a program begun from what ships" {
+    then "works out nothing above a file that says the same, and hears one that does not" {
+        let kept = disk_store(EnginePath("${case_dir()}/store"))
+        defer kept.closed()
+        waiting_shipped(kept, "one", "four")
+        same(waiting_run(kept, ["a", "b"]), "one! four!, 4 worked out, 2 kept")
+    }
+
+    then "keeps what it came to and no more, and the run after it asks the rest anew" {
+        let kept = disk_store(EnginePath("${case_dir()}/store"))
+        defer kept.closed()
+        waiting_shipped(kept, "three", "four")
+        let first = waiting_run(kept, ["a"])
+        let again = waiting_run(kept, ["a"])
+        waiting_told("there/b", "five")
+        same(
+            [first, again, waiting_run(kept, ["a", "b"])].join("; "),
+            "three!, 3 worked out, 1 kept; three!, 0 worked out, 1 kept; three! five!, 3 worked out, 2 kept",
+        )
+    }
+
+    then "hears what it did not ask before it kept" {
+        let kept = disk_store(EnginePath("${case_dir()}/store"))
+        defer kept.closed()
+        waiting_shipped(kept, "one", "four")
+        same(waiting_run(kept, ["a"], ["b"]), "one! four!, 4 worked out, 2 kept")
+    }
+
+    then "asks an input again where its stamp is the least there is, for what ships holds no stamp" {
+        let kept = disk_store(EnginePath("${case_dir()}/store"))
+        defer kept.closed()
+        let before = waiting_tallied(kept, "one", false)
+        let _ = Engine.opened(kept, []).undated()!
+        same("${before} ${waiting_tallied(kept, "two", true)}", "one! two!")
+    }
+}

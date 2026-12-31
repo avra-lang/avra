@@ -5,6 +5,7 @@ use @std.engine.ran.{code_print}
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, EngineTraces, traces_key}
 use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.engine.wall.{EngineWaited}
 use @std.test.{same}
 
 @Encoded
@@ -61,6 +62,9 @@ const FEW: int = 10
 
 fn part(n: int) -> EngineAsk { EngineQuestion { query: "part", arguments: "${n}".bytes() }.keyed() }
 
+/// A part answers what it is asked.
+fn part_said() -> EngineDefinition { EngineDefinition { query: "part", body_print: code_print("1"), input: false, run: (_e, a) -> a } }
+
 /// How many of the parts have traces the store of `e` names.
 fn parts_named(e: Engine) -> int { [n for n in 0..PARTS if e.store.named(traces_key(part(n).key)) != null].length }
 
@@ -77,13 +81,7 @@ fn named_by_then() -> List<int> {
             Said { said: "whole" }.saved()
         },
     }
-    let each = EngineDefinition {
-        query: "part",
-        body_print: code_print("1"),
-        input: false,
-        run: (_e, a) -> a,
-    }
-    let e = Engine.opened(memory_store(), [whole, each])
+    let e = Engine.opened(memory_store(), [whole, part_said()])
     let _ = e.asked(asking("whole"))
     [midway.get(), parts_named(e)]
 }
@@ -91,13 +89,7 @@ fn named_by_then() -> List<int> {
 /// How many parts have traces the store names once a run no question asked for has ended, its engine still open: fewer than are
 /// named together, each asked by none but that run.
 fn named_past_vouched() -> int {
-    let each = EngineDefinition {
-        query: "part",
-        body_print: code_print("1"),
-        input: false,
-        run: (_e, a) -> a,
-    }
-    let e = Engine.opened(memory_store(), [each])
+    let e = Engine.opened(memory_store(), [part_said()])
     e.vouched(() -> { for n in 0..FEW { let _ = e.asked(part(n)) } })
     parts_named(e)
 }
@@ -194,6 +186,24 @@ fn named_with_one_gone() -> List<string> {
     ["${before}", "${after.length}", "${after.filter((h) -> h == gone).length}"]
 }
 
+/// How many parts have traces the store names, few enough to wait for others, where the question that asked them waits on `on`.
+fn named_waiting(on: EngineWaited) -> int {
+    let named = Cell.new(0)
+    let whole = EngineDefinition {
+        query: "whole",
+        body_print: code_print("1"),
+        input: false,
+        run: (e, _a) -> {
+            for n in 0..FEW { let _ = e.asked(part(n)) }
+            e.waited(on, () -> named.set(parts_named(e)))
+            Said { said: "all" }.saved()
+        },
+    }
+    let e = Engine.opened(memory_store(), [whole, part_said()])
+    let _ = e.asked(asking("whole"))
+    named.get()
+}
+
 spec "a question told anew" {
     then "answers what it was told last, no trace of what it said before kept" { same(told_twice(), "1 two two 0") }
 }
@@ -215,6 +225,12 @@ spec "the traces a question keeps" {
     then "those of its parts are named many at once, and every one by the time it is answered" {
         let named = named_by_then()
         same("${named[0] > 0 && named[0] < PARTS} ${named[1]}", "true ${PARTS}")
+    }
+    then "those of its parts are named before a child build is waited for, and wait on where a program is that asks nothing of the store" {
+        same(
+            "${named_waiting(EngineWaited.ChildBuilds)} ${named_waiting(EngineWaited.Tools)}",
+            "${FEW} 0",
+        )
     }
     then "a world gone back to after each of twenty others is found each time" {
         let store = memory_store()

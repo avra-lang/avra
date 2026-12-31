@@ -7,6 +7,7 @@ use @std.engine.stale_roots.{STANDING}
 use @std.io.{exists, list_dir, make_dirs, opened_for_append}
 use @std.meta.{sealed}
 use @std.path.{joined_path}
+use @std.time.{now}
 use @std.engine.wrote.{EngineUntold, EngineWrote}
 
 /// Who has a store's own job.
@@ -43,19 +44,25 @@ export type EngineDiskStore = {
     /// What hears of a write there was no room for, held aside by then: never in a forked core, whose asker meets it too.
     full: fn(EngineDiskFull) = (_f) -> {},
     least_free: int = LEAST_FREE,
+    /// When a name is written, in nanoseconds of the machine's clock.
+    clock: fn() -> int = () -> now().ns,
     /// Whether this process is a core forked over the store.
     core: Cell<bool> = Cell.new(false),
     /// What this process wrote as it last told of it, and whether it told of the segment it writes.
     told_of: Cell<EngineWrote> = Cell.new(EngineWrote {}),
     segment_told: Cell<bool> = Cell.new(false),
+    /// Who hears what is read of it; none where nobody asked.
+    reads: EngineReads? = null,
 }
 
 /// The store in `dir`, made where none stands; `full` hears of each write its disk has no room for. One that could not be
-/// made keeps nothing, and tells that at each write.
+/// made keeps nothing, and tells that at each write. `clock` says when each name is written: the newest of a key wins; `reads` hears what is read.
 export fn disk_store(
     dir: EnginePath,
     full: fn(EngineDiskFull) = (_f) -> {},
     least_free: int = LEAST_FREE,
+    clock: fn() -> int = () -> now().ns,
+    reads: EngineReads? = reads_asked(),
 ) -> EngineDiskStore {
     let _ = make_dirs(dir.of) catch _ -> dir.of
     EngineDiskStore {
@@ -65,6 +72,8 @@ export fn disk_store(
         holds: Cell.new(0),
         full: full,
         least_free: least_free,
+        clock: clock,
+        reads: reads,
     }
 }
 
@@ -83,6 +92,8 @@ type EngineLies = { at: ptr, length: int, box: Bytes? }
 const BIG_BLOB: int = 65536
 
 impl EngineStore for EngineDiskStore {
+    fn unheard(body: fn()) { if self.reads == null { body() } else { self.reads!.unheard(body) } }
+
     fn held() { self.holds.set(self.holds.get() + 1) }
 
     fn unheld() {
@@ -110,6 +121,7 @@ impl EngineStore for EngineDiskStore {
 
     fn contains(h: EngineHash) -> bool {
         if self.confirmed.get().has(h) { return true }
+        self.told_read(h)
         let kept = avra_engine_store_contains(self.live(), h.high, h.low) == 0 ||
             self.aside.contains(h)
         if kept { self.confirmed.put(h, true) }
@@ -126,6 +138,8 @@ impl EngineStore for EngineDiskStore {
 
     fn kept(bytes: Bytes) -> EngineHash {
         let h = hash(bytes)
+        // one that stands is looked at and not written: whoever works an answer out beside another reads what the other does
+        if self.reads != null && self.recorded(h) { self.told_read(h) }
         if avra_engine_store_put(self.live(), h.high, h.low, bytes, bytes.length, BIG_BLOB) < 0 {
             let held = self.aside.kept(bytes)
             self.refused_for(bytes.length)
@@ -145,7 +159,14 @@ impl EngineStore for EngineDiskStore {
             refreshed_used(self.dir.of)
             return
         }
-        if avra_engine_store_name(self.live(), key.high, key.low, value.high, value.low) < 0 {
+        if avra_engine_store_name(
+            self.live(),
+            key.high,
+            key.low,
+            value.high,
+            value.low,
+            (self.clock)(),
+        ) < 0 {
             self.aside.name(key, value)
             self.refused_for(NAMED_OCTETS)
         } else if self.aside.named(key) != null {
@@ -203,6 +224,7 @@ impl EngineStore for EngineDiskStore {
 
     fn placed(h: EngineHash) -> EnginePlaced {
         if self.aside.blob(h) != null { return self.aside.placed(h) }
+        self.told_read(h)
         let refused = self.lease_refused(h)
         if refused != null { return EnginePlaced.Unleased(refused!) }
         let placing = avra_engine_store_placed(self.live(), h.high, h.low)
@@ -369,6 +391,7 @@ impl EngineDiskStore {
 
     /// The hash `key` names on disk, or none.
     fn named_on_disk(key: EngineHash) -> EngineHash? {
+        self.told_read(key)
         let at? = avra_engine_store_named(self.live(), key.high, key.low) else { return null }
         let words = avra_bytes_adopted(at, 16)
         hash_of_words(avra_engine_word_at(words, 0), avra_engine_word_at(words, 8))
@@ -376,6 +399,7 @@ impl EngineDiskStore {
 
     /// Where the blob `h` lies, in a segment or in a file of its own, mapped; none where the store does not hold it.
     fn lies(h: EngineHash) -> EngineLies? {
+        self.told_read(h)
         let at = avra_engine_store_got(self.live(), h.high, h.low)
         let length = avra_engine_store_got_length()
         if at != null { return EngineLies { at: at!, length: length, box: null } }
@@ -387,6 +411,9 @@ impl EngineDiskStore {
         ) else { return null }
         EngineLies { at: file.at, length: file.length, box: file.box }
     }
+
+    /// The record of `h` read, told where somebody asked.
+    fn told_read(h: EngineHash) { self.reads?.tell(h) }
 
     /// How many times a lookup opened or read a file rather than its mapping.
     fn io_reads() -> int { avra_engine_store_io_reads(self.live()) }
@@ -511,7 +538,14 @@ extern fn avra_engine_store_fresh_count(s: ptr) -> int
 extern fn avra_engine_store_scanned_octets(s: ptr) -> int
 extern fn avra_engine_store_merge_slots(s: ptr) -> int
 extern fn avra_engine_store_merge_steps(s: ptr) -> int
-extern fn avra_engine_store_name(s: ptr, high: int, low: int, named_high: int, named_low: int) -> int
+extern fn avra_engine_store_name(
+    s: ptr,
+    high: int,
+    low: int,
+    named_high: int,
+    named_low: int,
+    written: int,
+) -> int
 extern fn avra_engine_word_at(b: Bytes, at: int) -> int
 extern fn avra_engine_store_forked(s: ptr)
 extern fn avra_engine_store_refreshed(s: ptr) -> int

@@ -11,14 +11,13 @@ use @std.process.{
     Stdin,
     Tool,
     cmd,
-    parallel,
     tool,
     tool_at,
     tool_from_env,
 }
-use @std.engine.engine.{engine, in_force, not_kept}
+use @std.engine.engine.{engine, not_kept}
 use @std.engine.files.{EnginePlace, file_standing}
-use @std.engine.wall.{EngineWaited}
+use @std.engine.tool_waits.{outcome, outcomes}
 use @std.engine.marks.{input, question}
 use @std.process.at_once.{processes_at_once}
 use @std.io.{env, exists, stamp}
@@ -69,11 +68,8 @@ impl Clang {
     /// What clang says of each ask, in order, as many at once as may run (`processes_at_once`); `of` is the file
     /// an ask is about, named where clang does not finish.
     fn says(asks: List<Ask>, of: fn(int) -> string) -> List<Result<Said, CRefusal>> {
-        match in_force().waited(
-            EngineWaited.Tools,
-            () -> parallel([self.command(a) for a in asks], processes_at_once()),
-        ) {
-            .Ok(outcomes) -> [finished(o, of(i)) for i, o in outcomes],
+        match outcomes([self.command(a) for a in asks], processes_at_once()) {
+            .Ok(ends) -> [finished(o, of(i)) for i, o in ends],
             .Err(e) -> [.Err(CRefusal.Stopped(of(i), unfinished(e))) for i, _a in asks],
         }
     }
@@ -94,8 +90,9 @@ impl Clang {
     fn archived(paths: List<string>, to: string) -> CRefusal? {
         let beside = joined_path(dir_of(self.tool.path), "llvm-ar")
         let ar? = self.reader(if stands(beside) { beside } else { "ar" }) else { return CRefusal.Stopped(to, NO_ARCHIVER) }
-        match (cmd(ar, ["rcs", to].concat(paths)) with { env: minimal().with_var("ZERO_AR_DATE", "1") })
-            .outcome() {
+        match outcome(
+            cmd(ar, ["rcs", to].concat(paths)) with { env: minimal().with_var("ZERO_AR_DATE", "1") },
+        ) {
             .Ok(o) -> if o.exit is .Clean { null } else { refused(to, o.out.stderr) },
             .Err(e) -> CRefusal.Stopped(to, unfinished(e)),
         }
@@ -233,7 +230,7 @@ fn version_said(path: string, by: string) -> string? {
     let stamped = binary_stamp(by)
     if stamped == null { not_kept() }
     // LICENSED input.tool_run: a tool's own version, kept by the stamp of the binary it reads
-    match cmd(tool_at(file_name(path), path), ["--version"]).outcome() {
+    match outcome(cmd(tool_at(file_name(path), path), ["--version"])) {
         .Ok(o) -> if o.out.stdout.is_empty() { "${stamped ?? 0}" } else { o.out.stdout },
         .Err(_) -> {
             not_kept()

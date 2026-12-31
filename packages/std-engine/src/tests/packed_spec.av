@@ -1,0 +1,133 @@
+//! THE ORDER WHAT SHIPS LIES IN: what other programs read of it first, the rest by what is asked, the same each time it is laid.
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.hash.{EngineHashes, hashes}
+use @std.engine.marks.{definitions, question}
+use @std.engine.packed.{EngineRecordKind, EngineShipping}
+use @std.engine.store.{EnginePath, disk_store, reads_into, reads_told}
+use @std.io.{list_dir, read_bytes, write_text}
+use @std.test.{case_dir, must, same}
+
+/// A text of its own for each `n`.
+@question
+fn packed_text(n: int) -> string { "<answer ${n}>" }
+
+/// The store `whole` of this case, a program's last run in it, which asked ten such questions.
+fn packed_whole() -> EnginePath {
+    let at = EnginePath("${case_dir()}/whole")
+    let kept = disk_store(at)
+    defer kept.closed()
+    ctx engine = Engine.opened(kept, definitions())
+    let e = in_force()
+    let _ = [packed_text(n).length for n in 0..10]
+    e.kept_frontier("run", root: null, program: "first")
+    at
+}
+
+/// That store's whole pack laid as the store `into`, each of `read` the answers a program read, marked in that order: the octets of its one segment.
+fn packed_laid(whole: EnginePath, into: string, read: List<List<int>>) -> Bytes {
+    packed_by(
+        whole,
+        into,
+        true,
+        (job) -> read.map(
+            (ns) -> {
+                let set = hashes()
+                for n in ns {
+                    job.records_told(
+                        (_kind, h, _always) -> {
+                            if (job.marked.engine.store.blob(h)?.text_lossy() ?? "").contains(
+                                "<answer ${n}>",
+                            ) { set.mark(h) }
+                        },
+                    )
+                }
+                set
+            },
+        ),
+    )
+}
+
+/// That store cut to its answers, or whole where `every` kind ships, and laid as the store `into`, `read` telling what each program read: the
+/// octets of its one segment.
+fn packed_by(
+    whole: EnginePath,
+    into: string,
+    every: bool,
+    read: fn(EngineShipping) -> List<EngineHashes>,
+) -> Bytes {
+    let store = disk_store(whole)
+    defer store.closed()
+    let job = Engine.opened(store, definitions()).undated()!
+    let kinds: Cell<Map<EngineRecordKind, bool>> = Cell.new({})
+    let marked = read(job)
+    if every { job.records_told((kind, _h, _always) -> kinds.put(kind, true)) }
+    let pack = disk_store(EnginePath("${case_dir()}/${into}"), clock: () -> 0)
+    job.packed_into(pack, kinds.get(), marked).holds.freed()
+    pack.closed()
+    for set in marked { set.freed() }
+    let segments = "${case_dir()}/${into}/segments"
+    must(read_bytes("${segments}/${must(list_dir(segments))[0]}"))
+}
+
+/// What a program read that made anew each record `job` cuts.
+fn cut_made(job: EngineShipping) -> List<EngineHashes> {
+    let set = hashes()
+    job.records_told((_kind, h, always) -> { if !always { set.mark(h) } })
+    [set]
+}
+
+/// The numbers of the texts in `segment`, in the order they lie.
+fn packed_order(segment: Bytes) -> List<int> {
+    let said = segment.text_lossy()
+    [n for n in 0..10].sorted_by_key((n) -> said.index_of("<answer ${n}>") ?? 0)
+}
+
+spec "the order what ships lies in" {
+    then "is the same octets each time, in whatever order what lies first was marked" {
+        let whole = packed_whole()
+        let once = packed_laid(whole, "p1", [[7, 3, 5]])
+        let again = packed_laid(whole, "p2", [[5, 7, 3]])
+        same("${once == again}", "true")
+    }
+    then "is the same whether or not a program made a record it was cut without" {
+        let whole = packed_whole()
+        let unmade = packed_by(whole, "p4", false, (_job) -> [])
+        let made = packed_by(whole, "p5", false, cut_made)
+        same("${unmade == made}", "true")
+    }
+    then "is what every program read first, then what one did, then the rest by what is asked" {
+        let order = packed_order(packed_laid(packed_whole(), "p3", [[7, 3], [9, 7], [7, 9, 1]]))
+        same(
+            "${order.take(2).map("${it}").join(" ")}, ${order.drop(2).take(2).sorted_by((a, b) -> a < b).map("${it}").join(" ")}, ${order.drop(4).map("${it}").join(" ")}",
+            "7 9, 1 3, 0 2 4 5 6 8",
+        )
+    }
+}
+
+spec "what is read of a store" {
+    then "is told once each, to a file somebody named" {
+        let at = "${case_dir()}/reads"
+        must(write_text(at, ""))
+        let store = disk_store(EnginePath("${case_dir()}/told"), reads: reads_into(at))
+        defer store.closed()
+        let read = store.kept("read".bytes())
+        let unread = store.kept("unread".bytes())
+        for _i in 0..3 { let _ = store.blob(read) }
+        let told = reads_told(at)
+        defer told.freed()
+        same("${told.count()} ${told.has(read)} ${told.has(unread)}", "1 true false")
+    }
+    then "is told of what stood there already and is kept again" {
+        let at = "${case_dir()}/reads"
+        must(write_text(at, ""))
+        let first = disk_store(EnginePath("${case_dir()}/told"))
+        let answer = first.kept("answer".bytes())
+        first.closed()
+        let store = disk_store(EnginePath("${case_dir()}/told"), reads: reads_into(at))
+        defer store.closed()
+        let _ = store.kept("answer".bytes())
+        let told = reads_told(at)
+        defer told.freed()
+        same("${told.count()} ${told.has(answer)}", "1 true")
+    }
+}

@@ -4,14 +4,16 @@ use std_root.{STD_ROOT}
 use tested.{standing}
 use work.{ALONE, STORE}
 use @std.engine.engine.{Engine}
+use @std.engine.hash.{hash}
 use @std.engine.marks.{definitions}
-use @std.engine.packed.{EngineRecordKind}
+use @std.engine.packed.{EnginePacked, EngineRecordKind, EngineShipping}
 use @std.engine.placed.{STORE_PLACE}
 use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
-use @std.io.{list_dir, make_dirs}
+use @std.io.{list_dir, make_dirs, read_bytes}
 use @std.path.{dir_of}
 use @std.process.{cmd, minimal, tool, tool_at}
 use @std.test.{case_dir, must, same, write_file}
+use @std.text.{text_before}
 
 /// The program `name` of this case, its source `source`: where it stands.
 fn program(name: string, source: string) -> string {
@@ -22,13 +24,14 @@ fn program(name: string, source: string) -> string {
 }
 
 /// What the compiler this test was made by says of the program at `at`, asked to `verb` it over the store `store` of this case, its std
-/// packages under `std` or its own; the lines that count what was done, and where it was put, apart.
+/// packages under `std` or its own, on one core as what ships is made; the lines that count what was done, and where it was put, apart.
 fn said(verb: string, at: string, store: string, std: string? = null) -> string {
     let by = standing()
     let given = minimal()
         .with_var("HOME", case_dir())
         .with_var(STD_ROOT, std ?? by.std)
         .with_var(ALONE, "1")
+        .with_var("AVRA_WORK_AHEAD_CORES", "1")
         .with_var(STORE_PLACE, "${case_dir()}/${store}")
     match (cmd(tool_at("avra3", by.compiler), [verb, at]) with { env: given }).outcome() {
         .Ok(o) -> [l for l in (o.out.stdout + o.out.stderr).split("\n") if !l.contains(" worked") && !l.is_empty()]
@@ -37,18 +40,43 @@ fn said(verb: string, at: string, store: string, std: string? = null) -> string 
     }
 }
 
-/// The store `named` of this case, whose compiler calls its root `root`.
-fn opened_at(named: string, root: string) -> EngineDiskStore { disk_store(EnginePath("${case_dir()}/${named}/${STORE}/${root}")) }
+/// Where the store `named` of this case lies, whose compiler calls its root `root`.
+fn store_at(named: string, root: string) -> EnginePath { EnginePath("${case_dir()}/${named}/${STORE}/${root}") }
+
+/// That store, opened.
+fn opened_at(named: string, root: string) -> EngineDiskStore { disk_store(store_at(named, root)) }
+
+/// What ships of the store `whole` of this case, whose compiler calls its root `root`.
+fn ships(whole: string, root: string) -> EngineShipping { Engine.opened(opened_at(whole, root), definitions()).undated()! }
+
+/// `job` cut to no kind of record but what always ships, as the store `into` of this case, which tells no time.
+fn laid(job: EngineShipping, into: string, root: string) -> EnginePacked {
+    let kinds: Map<EngineRecordKind, bool> = {}
+    let pack = disk_store(store_at(into, root), clock: () -> 0)
+    defer pack.closed()
+    job.packed_into(pack, kinds)
+}
+
+/// The root the compiler this test was made by names the store `whole` of this case.
+fn root_of(whole: string) -> string { must(list_dir("${case_dir()}/${whole}/${STORE}"))[0] }
+
+/// What a pack made of the std packages of a place `named` for this case is, by its octets: the program it is made of built from nothing there.
+fn octets_of(named: string) -> string {
+    let _ = said("build", program("@std/pack", MORE), "whole-${named}", std_of(named, {"more": 7}))
+    let root = root_of("whole-${named}")
+    let _ = laid(ships("whole-${named}", root), "pack-${named}", root)
+    let at = "${case_dir()}/pack-${named}/${STORE}/${root}"
+    [hash(must(read_bytes("${at}/${d}/${n}"))).spelled() for d in ["segments", "blobs"] for n in must(list_dir("${at}/${d}"))]
+        .sorted_by(text_before)
+        .join(" ")
+}
 
 /// The store `whole` of this case cut to no kind of record but what always ships, as the store `into`: how many kinds of record a program at
 /// `at`, built over it with its std under `std` or this test's own, had to make again.
 fn cut(whole: string, into: string, at: string, std: string? = null) -> int {
-    let root = must(list_dir("${case_dir()}/${whole}/${STORE}"))[0]
-    let kinds: Map<EngineRecordKind, bool> = {}
-    let job = Engine.opened(opened_at(whole, root), definitions()).compacting()
-    let pack = opened_at(into, root)
-    let packed = job.packed_into(pack, kinds)
-    pack.closed()
+    let root = root_of(whole)
+    let job = ships(whole, root)
+    let packed = laid(job, into, root)
     let _ = said("build", at, into, std)
     let run = opened_at(into, root)
     defer run.closed()
@@ -85,6 +113,13 @@ const MORE: string = "use @std.text.{more}\n\nprintln(\"\${more()}\")\n"
 const MOST: string = "use @std.text.{most}\n\nprintln(\"\${most()}\")\n"
 
 const MISTAKEN: string = "use @std.text.{parse_int, unhex}\n\n/// Half of what `s` says.\nfn half(s: string) -> int { parse_int(s) / 2 }\n\nlet n: string = half(\"4\")\nprintln(\"\${nowhere} \${unhex(3)}\")\n"
+
+spec "what ships with a compiler" {
+    then "is the same octets however often it is made, and wherever the std packages lie" {
+        let first = octets_of("first")
+        same("${first == octets_of("second")} ${first.is_empty()}", "true false")
+    }
+}
 
 spec "a program begun from what ships with its compiler" {
     then "is told by a check and by a build what it is told over an empty store, though all but the answers was left out" {

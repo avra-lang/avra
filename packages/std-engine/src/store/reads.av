@@ -1,0 +1,56 @@
+//! WHAT IS READ OF A STORE, told by the processes that read it where who started them asks: what ships with a compiler is laid with
+//! what other programs read of it first. Each record is told once a process, a line each, by the two words it is known by.
+use @std.engine.hash.{EngineHash, EngineHashes, hash_of_words, hashes}
+use @std.io.{AppendFile, env, opened_for_append, text_at}
+use @std.text.{lines, parse_int}
+
+/// The setting that names the file a process tells what it reads of its store in.
+export const READS_TOLD: string = "AVRA_STORE_READS"
+
+/// What this process told of its reads, and where; a process forked over it goes on with a copy of its own.
+export type EngineReads = {
+    by: AppendFile,
+    told: EngineHashes,
+    /// Whether what is read now is told.
+    heard: Cell<bool> = Cell.new(true),
+}
+
+/// Where this process tells its reads; none where nobody asks.
+export fn reads_asked() -> EngineReads? {
+    // LICENSED input.asked: who hears what was read, never what an answer holds
+    let at = env(READS_TOLD) ?? ""
+    if at.is_empty() { null } else { reads_into(at) }
+}
+
+/// What is told in the file at `at`; none where it cannot be written.
+export fn reads_into(at: string) -> EngineReads? {
+    let by = opened_for_append(at) catch _ -> { return null }
+    EngineReads { by: by, told: hashes() }
+}
+
+impl EngineReads {
+    /// `body` run, nothing it reads told.
+    fn unheard(body: fn()) {
+        let heard = self.heard.get()
+        self.heard.set(false)
+        defer self.heard.set(heard)
+        body()
+    }
+
+    /// The record known as `h` told, once.
+    fn tell(h: EngineHash) {
+        if !self.heard.get() || self.told.has(h) { return }
+        self.told.mark(h)
+        let _ = self.by.write("${h.high} ${h.low}\n".bytes()) catch _ -> 0
+    }
+}
+
+/// What the file at `at` tells was read, marked: a set to be freed by who asked.
+export fn reads_told(at: string) -> EngineHashes {
+    let told = hashes()
+    for l in lines(text_at(at) ?? "") {
+        let words = l.split(" ").map(parse_int(it))
+        if words.length == 2 && !words.any(it == null) { told.mark(hash_of_words(words[0]!, words[1]!)) }
+    }
+    told
+}

@@ -151,16 +151,17 @@ fn cell(r: Row, i: int) -> Result<SqlValue, SqlError> {
 }
 
 impl Db {
-    /// A statement that answers no rows, run to its change count.
-    /// Refuses a row-yielding statement, more than one statement, and
-    /// text holding none — `prepare`'s own laws, unchanged by binding.
-    fn run(s: Sql) -> Result<int, SqlError> {
-        defer self.left()
-        if !self.turn.got() { let _ = self.turn.waited()? }
-        self.run_now(s)
+    /// The statement kept under `text`, prepared and kept where this connection has not seen it before.
+    fn kept(text: string) -> Result<Stmt, SqlError> {
+        let held? = self.cached(text) else {
+            let stmt = self.prepare(text)?
+            self.remember(text, stmt)
+            return stmt
+        }
+        held
     }
 
-    /// `run` by the task whose turn it is: it waits for nobody, so what a
+    /// `Db.run` (`line.av`) by the task whose turn it is: it waits for nobody, so what a
     /// `defer` puts back it may put back with this.
     fn run_now(s: Sql) -> Result<int, SqlError> {
         let stmt = made_ready(self, s)?
@@ -252,16 +253,8 @@ export fn prepared(db: Db, s: Sql) -> Result<Stmt, SqlError> {
 
 /// `prepared` by the task whose turn it is.
 fn made_ready(db: Db, s: Sql) -> Result<Stmt, SqlError> {
-    let stmt = db.cached(s.text) ?? freshly_cached(db, s.text)?
+    let stmt = db.kept(s.text)?
     let _ = bound(stmt, s.values)?
-    stmt
-}
-
-/// A statement this connection has not seen before: `prepare`d, and
-/// kept for the next call.
-fn freshly_cached(db: Db, text: string) -> Result<Stmt, SqlError> {
-    let stmt = db.prepare(text)?
-    db.remember(text, stmt)
     stmt
 }
 

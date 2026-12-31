@@ -3,11 +3,17 @@
 //!
 //! WHICH THOSE ARE, OTHER PROGRAMS TELL. One begun from the pack works out again what it looked for in vain, and keeps it. So a record
 //! that its store holds and the whole store does, and the pack does not, names a kind that ships from then on, every record of it.
+//! And what they read of it lies first, side by side: a disk hands over what lies near what was read of it, so a program begun from it reads little else.
 //! The pack is whole once a run of each of them finds all it looks for: then each does over it what it does over the whole store.
+use @std.engine.by_read.{EngineApart}
+use @std.engine.engine.{Engine}
+use @std.engine.frontier.{EngineCompaction}
 use @std.engine.hash.{EngineHash, EngineHashes, hashes}
+use @std.engine.layouts.{LAYOUT}
 use @std.engine.ran.{RAN}
 use @std.engine.short.{short_told}
 use @std.engine.store.{EngineDiskStore}
+use @std.text.{text_before}
 
 /// What a record tells of the questions of one query, spelled with it: a kind of record ships whole or not at all.
 export type EngineRecordKind = string
@@ -19,82 +25,161 @@ const LONG: int = 2000000
 /// records its frontiers reach were left out.
 export type EnginePacked = { blobs: int, names: int, octets: int, left: int, holds: EngineHashes }
 
+/// The frontiers `names` of a store and all they reach marked, nothing any other root reaches: what ships is taken of it.
+export type EngineShipping = { names: List<string>, marked: EngineCompaction }
+
 impl EngineCompaction {
-    /// Each record that tells of a question some frontier of this store holds told to `f`: its kind, what it is known by, and whether it
-    /// ships whatever is missed.
-    fn records_told(f: fn(EngineRecordKind, EngineHash, bool)) {
-        let e = self.engine
-        self.asked.each(
-            (key) -> {
-                let query? = e.question_known(key)?.question?.query else { return }
-                if query == RAN { return }
-                f(EngineRecordKind("question ${query}"), key, false)
-                let of_traces = EngineRecordKind("traces ${query}")
-                let told? = e.store.named(traces_key(key)) else { return }
-                f(of_traces, traces_key(key), false)
-                f(of_traces, told, false)
-                for h in e.kept_traces(key) ?? [] {
-                    let t? = e.trace_at(h) else { continue }
-                    f(of_traces, h, false)
-                    f(
-                        EngineRecordKind("answers ${query}"),
-                        t.answer,
-                        query != FILE_TEXT && query != FILE_OCTETS,
-                    )
-                    for b in t.kept {
-                        f(
-                            EngineRecordKind("beside ${query}"),
-                            b,
-                            (e.store.blob(b)?.length ?? 0) < LONG,
-                        )
-                    }
-                }
+    /// The frontier `name`, kept as `h`, and all it reaches marked, and nothing any other root reaches.
+    fn met_alone(name: string, h: EngineHash) {
+        self.reached.mark(frontier_key(name))
+        let fresh = hashes()
+        self.frontier_met(
+            EngineRoot { key: frontier_key(name), name: name, layout: LAYOUT },
+            h,
+            fresh,
+        )
+        fresh.each(
+            (k) -> {
+                self.traces_met(k)
+                self.asked.mark(k)
             },
+        )
+        fresh.freed()
+    }
+}
+
+/// What a record is known by, and the text it is put in order by.
+type EngineInOrder = { by: string, key: EngineHash }
+
+/// What `all` are known by, in that order.
+fn put_in_order(all: List<EngineInOrder>) -> List<EngineHash> { all.sorted_by((a, b) -> text_before(a.by, b.by)).map(it.key) }
+
+/// Those of `all` that a program read, each a set of `read`: what every one of them did, and so will the next, then what fewer did, those of the
+/// same ones side by side, by hash.
+fn read_order(all: List<EngineHash>, read: List<EngineHashes>) -> List<EngineHash> {
+    put_in_order(
+        [EngineInOrder {
+            by: "${["1" for b in by if !b].join("")} ${by.map(if it { "0" } else { "1" }).join("")} ${h.spelled()}",
+            key: h,
+        } for h in all for by in [read.map((set) -> set.has(h))] if by.any(it)],
+    )
+}
+
+impl EngineShipping {
+    /// Each record that tells of a question one of the frontiers holds told to `f`: its kind, what it is known by, and whether it
+    /// ships whatever is missed. The questions are those of `keys`, in their order, or all in none.
+    fn records_told(f: fn(EngineRecordKind, EngineHash, bool), keys: List<EngineHash>? = null) {
+        let e = self.marked.engine
+        for key in keys ?? self.marked.asked.listed() {
+            let query? = e.query_known(key) else { continue }
+            if query == RAN { continue }
+            f(EngineRecordKind("question ${query}"), key, false)
+            let of_traces = EngineRecordKind("traces ${query}")
+            let told? = e.store.named(traces_key(key)) else { continue }
+            f(of_traces, traces_key(key), false)
+            f(of_traces, told, false)
+            for h in e.kept_traces(key) ?? [] {
+                let t? = e.trace_at(h) else { continue }
+                f(of_traces, h, false)
+                f(
+                    EngineRecordKind("answers ${query}"),
+                    t.answer,
+                    query != FILE_TEXT && query != FILE_OCTETS,
+                )
+                for b in t.kept {
+                    f(EngineRecordKind("beside ${query}"), b, (e.store.blob(b)?.length ?? 0) < LONG)
+                }
+            }
+        }
+    }
+
+    /// Each question one of the frontiers holds, by what it asks.
+    fn asked_in_order() -> List<EngineHash> {
+        put_in_order(
+            [EngineInOrder {
+                by: "${q?.query ?? ""} ${q?.arguments?.text_lossy() ?? ""} ${k.spelled()}",
+                key: k,
+            } for k in self.marked.asked.listed() for q in [self.marked.engine.question_known(k)?.question]],
         )
     }
 
-    /// What the frontiers reach kept in `pack` too, but the records of questions of a kind that is not among `kinds`: `pack` is told each of those.
-    fn packed_into(pack: EngineDiskStore, kinds: Map<EngineRecordKind, bool>) -> EnginePacked {
+    /// Each record they reach, some more than once, in the order it is laid: what programs read, each a set of `read`, then what tells of each question beside what
+    /// tells of those that ask nearly the same, since a program that reads one reads the next, then the rest.
+    fn in_order(read: List<EngineHashes>) -> List<EngineHash> {
+        // the order a set tells its marks in is that of their marking where two share a slot
+        let all = self.marked.reached.listed().sorted_by_key(it.high)
+        let asked: Cell<List<EngineHash>> = Cell.new([])
+        self.records_told(
+            (_kind, h, _always) -> { if self.marked.reached.has(h) { asked.push(h) } },
+            self.asked_in_order(),
+        )
+        [read_order(all, read), asked.get(), all].flatten()
+    }
+
+    /// What they reach kept in `pack` too, what programs read of it, each a set of `read`, before all else, and they listed there, but the records of questions of a kind that
+    /// is not among `kinds`: `pack` is told each of those.
+    /// Of the questions told `apart`, where some are, what they answered ships, and else only what was read. No keeper is told: whoever
+    /// begins from it first is the first to keep it.
+    fn packed_into(
+        pack: EngineDiskStore,
+        kinds: Map<EngineRecordKind, bool>,
+        read: List<EngineHashes> = [],
+        apart: EngineApart? = null,
+    ) -> EnginePacked {
         let without = hashes()
         let ships = hashes()
         self.records_told(
             (kind, h, always) -> if always || kinds.has(kind) { ships.mark(h) } else { without.mark(h) },
+            self.asked_beside(apart),
         )
+        if apart != null {
+            self.records_told(
+                (_kind, h, always) -> if always || apart!.reads(h) { ships.mark(h) } else { without.mark(h) },
+                apart!.keys,
+            )
+        }
         let holds = hashes()
-        let left: Cell<List<EngineHash>> = Cell.new([])
-        let blobs = Cell.new(0)
-        let names = Cell.new(0)
-        let octets = Cell.new(0)
-        self.reached.each(
-            (h) -> {
-                if without.has(h) && !ships.has(h) {
-                    left.push(h)
-                    return
-                }
-                holds.mark(h)
-                let blob = self.engine.store.blob(h)
-                if blob != null {
-                    let _ = pack.kept(blob!)
-                    blobs.set(blobs.get() + 1)
-                    octets.set(octets.get() + blob!.length)
-                }
-                let named = self.engine.store.named(h)
-                if named != null {
-                    pack.name(h, named!)
-                    names.set(names.get() + 1)
-                }
-            },
-        )
-        for set in [without, ships] { set.freed() }
-        short_told(pack, left.get())
-        EnginePacked { left: left.get().length, blobs: blobs.get(), names: names.get(), octets: octets.get(), holds: holds }
+        mut blobs = 0
+        mut names = 0
+        mut octets = 0
+        mut left: List<EngineHash> = []
+        let laid = hashes()
+        for h in self.in_order(read) {
+            if laid.has(h) { continue }
+            laid.mark(h)
+            if without.has(h) && !ships.has(h) {
+                left.push(h)
+                continue
+            }
+            holds.mark(h)
+            // a name read as a blob is its record, when it was written with it
+            let named = self.marked.engine.store.named(h)
+            if named != null {
+                pack.name(h, named!)
+                names = names + 1
+                continue
+            }
+            let blob? = self.marked.engine.store.blob(h) else { continue }
+            let _ = pack.kept(blob)
+            blobs = blobs + 1
+            octets = octets + blob.length
+        }
+        for set in [without, ships, laid] { set.freed() }
+        let of_pack = Engine.opened(pack, [])
+        for n in self.names { of_pack.frontier_listed(n) }
+        short_told(pack, left)
+        EnginePacked { left: left.length, blobs: blobs, names: names, octets: octets, holds: holds }
     }
 
-    /// Each kind of record that `run`, the store of a run begun from a pack that `holds` what it holds, made again though this store has it.
-    fn kinds_missed(holds: EngineHashes, run: EngineDiskStore) -> List<EngineRecordKind> {
+    /// Each kind of record that `run`, the store of a run begun from a pack that `holds` what it holds, made again
+    /// though this store has it; of the questions `keys` alone, where they are given.
+    fn kinds_missed(holds: EngineHashes, run: EngineDiskStore, keys: List<EngineHash>? = null) -> List<
+        EngineRecordKind,
+    > {
         let missed: Cell<Map<EngineRecordKind, bool>> = Cell.new({})
         self.records_told(
             (kind, h, _always) -> { if !holds.has(h) && run.recorded(h) { missed.put(kind, true) } },
+            keys,
         )
         missed.get().keys()
     }

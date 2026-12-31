@@ -15,6 +15,7 @@
 use @std.meta.{identity}
 use error.{Cause, SqlError, Waiting}
 use c.{sqlite3_get_autocommit}
+use line.{Asked}
 
 extern fn avra_task_id() -> int
 extern fn avra_now_ns() -> int
@@ -42,6 +43,8 @@ export type Turn = {
     holder: Cell<int>,
     /// Where the others wait, first come first; made by the first to wait.
     line: Cell<List<int>?>,
+    /// The writes those who wait asked for, in the order they came; see `line.av`.
+    asked: Cell<List<Asked>> = Cell.new([]),
     /// How many times over its holder keeps the turn from one statement to the next.
     kept: Cell<int>,
     /// How long a task waits, in milliseconds.
@@ -132,10 +135,14 @@ impl Turn {
     fn crossed(me: int) {
         self.owner.set(avra_sqlite_pid())
         self.line.set(null)
+        self.asked.set([])
         if self.holder.get() == me { return }
         self.kept.set(0)
         self.holder.set(nobody)
     }
+
+    /// The write `task` asked for, asked for no more.
+    fn unasked(task: int) { self.asked.set(self.asked.get().filter(it.task != task)) }
 
     /// Where the others wait.
     fn lined() -> List<int> {
@@ -143,6 +150,12 @@ impl Turn {
         self.line.set(line)
         line
     }
+}
+
+/// This task alone set aside for `ns` nanoseconds; for none, the others that can run do so first.
+export fn stood_aside(ns: int) {
+    avra_wait_until(avra_now_ns() + ns, 1, 0)
+    let _ = avra_wait_park()
 }
 
 // ── The voices ──────────────────────────────────────────────────

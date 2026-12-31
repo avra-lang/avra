@@ -1,0 +1,296 @@
+// Writes that wait for one connection are committed together: each keeps its place, its own answer and its own rowid,
+// one that fails fails alone, and a power cut before the commit is whole leaves none of them.
+use @std.io.{read_bytes, write_bytes}
+use @std.sqlite.error.{SqlError}
+use @std.sqlite.open.{Db, OpenConfig}
+use @std.sqlite.sql.{sql}
+use @std.test.{case_dir, same}
+use @std.time.{ms, sleep}
+
+/// A new file of one table that takes each name once, and a child whose parent is looked for at the commit.
+fn made(name: string) -> Result<Db, SqlError> {
+    let db = Db.open("${case_dir()}/${name}.db")?
+    let _ = db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT NOT NULL UNIQUE)")?
+    let _ = db.exec(
+        "CREATE TABLE child (of INTEGER REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)",
+    )?
+    let _ = db.exec("PRAGMA foreign_keys = on")?
+    db
+}
+
+/// `text` run by itself: its rowid, or the kind it was refused with.
+fn did(db: Db, text: string) -> string {
+    match db.run(sql(text)) { .Ok(_) -> "${db.last_insert_rowid()}", .Err(e) -> e.cause.kind() }
+}
+
+fn put(who: string) -> string { "INSERT INTO t (who) VALUES ('${who}')" }
+
+fn rows(db: Db) -> Result<string, SqlError> {
+    [r.text(0)? for r in db.all(sql("SELECT who FROM t ORDER BY id"))?].join(" ")
+}
+
+/// What each of `texts` was told, all asked by tasks of their own while this one has the connection, and the rows then.
+/// Each is a statement the connection has seen, as an app's writes are.
+fn told(db: Db, texts: List<string>) -> Result<string, SqlError> {
+    for t in texts { let _ = db.kept(t)? }
+    told_unseen(db, texts)
+}
+
+/// `told`, with none of them seen before.
+fn told_unseen(db: Db, texts: List<string>) -> Result<string, SqlError> {
+    let _ = db.begin()?
+    let asked = [spawn did(db, t) for t in texts]
+    sleep(ms(5))
+    let _ = db.commit()?
+    let said = [a.await for a in asked].join(" ")
+    "${said} | ${rows(db)?}"
+}
+
+fn told_of(name: string, texts: List<string>) -> string {
+    match made(name) { .Ok(db) -> told(db, texts) catch e -> e.message, .Err(e) -> e.message }
+}
+
+/// The rows of a copy of the file and its log as `cut` octets short of the log's end leave them.
+fn after_a_cut(db: Db, name: string, cut: int) -> Result<string, SqlError> {
+    let from = "${case_dir()}/${name}.db"
+    let to = "${case_dir()}/${name}_${cut}.db"
+    let log = read_bytes("${from}-wal") catch e -> { return e.describe().message }
+    let _ = write_bytes(to, read_bytes(from) catch e -> { return e.describe().message }) catch e -> { return e.describe().message }
+    let _ = write_bytes("${to}-wal", log.slice(0, log.length - cut)) catch e -> { return e.describe().message }
+    rows(Db.open(to)?)
+}
+
+/// One row kept by itself and three kept together; then what stands where the power goes before the last octet is
+/// written, and after it.
+fn crashed() -> Result<string, SqlError> {
+    let db = made("crashed")?
+    let _ = did(db, put("before"))
+    let _ = told(db, [put("a"), put("b"), put("c")])?
+    "${after_a_cut(db, "crashed", 1)?} | ${after_a_cut(db, "crashed", 0)?}"
+}
+
+/// A waiter cancelled before its write was taken in.
+fn cancelled() -> Result<string, SqlError> {
+    let db = made("cancelled")?
+    for w in ["a", "b", "c"] { let _ = db.kept(put(w))? }
+    let _ = db.begin()?
+    let a = spawn did(db, put("a"))
+    let b = spawn did(db, put("b"))
+    let c = spawn did(db, put("c"))
+    sleep(ms(5))
+    b.cancel()
+    let _ = db.commit()?
+    "${a.await} ${c.await} | ${rows(db)?}"
+}
+
+fn slept() -> string {
+    sleep(ms(5))
+    "ran"
+}
+
+/// A counter kept by a trigger beside `t`, that itself refuses the name `odd`.
+fn counting(name: string) -> Result<Db, SqlError> {
+    let db = made(name)?
+    let _ = db.exec("CREATE TABLE seen (who TEXT)")?
+    let _ = db.exec(
+        "CREATE TRIGGER marks AFTER INSERT ON t BEGIN INSERT INTO seen VALUES (new.who); SELECT RAISE(ABORT, 'odd') WHERE new.who = 'odd'; END",
+    )?
+    db
+}
+
+/// A write whose trigger fails after a write of its own, between two that hold.
+fn beside_a_trigger() -> Result<string, SqlError> {
+    let db = counting("trigger")?
+    let said = told(db, [put("a"), put("odd"), put("c")])?
+    let seen = [r.text(0)? for r in db.all(sql("SELECT who FROM seen"))?].join(" ")
+    "${said} | ${seen}"
+}
+
+fn counted(db: Db, text: string) -> string {
+    match db.run(sql(text)) { .Ok(n) -> "${n}", .Err(e) -> e.cause.kind() }
+}
+
+/// How many rows each of three writes that waited together changed.
+fn counts() -> Result<string, SqlError> {
+    let db = made("counts")?
+    for w in ["a", "b", "c"] { let _ = did(db, put(w)) }
+    let _ = db.begin()?
+    let all = spawn counted(db, "UPDATE t SET who = who || '1'")
+    let none = spawn counted(db, "DELETE FROM t WHERE who = 'z'")
+    let two = spawn counted(db, "DELETE FROM t WHERE id > 1")
+    sleep(ms(5))
+    let _ = db.commit()?
+    "${all.await} ${none.await} ${two.await}"
+}
+
+/// Three writes of which the second finds the disk full: SQLite ends the whole transaction there.
+fn full() -> Result<string, SqlError> {
+    let db = made("full")?
+    let _ = db.exec("PRAGMA max_page_count = 12")?
+    told(db, [put("a"), "INSERT INTO t (who) VALUES (hex(zeroblob(200000)))", put("c")])
+}
+
+/// Two writes in the old journal, committed while another connection reads for longer than they wait.
+fn commit_refused() -> Result<string, SqlError> {
+    let asked = OpenConfig.config_at("${case_dir()}/refused.db") with { journal: .Rollback, busy: 50 }
+    let db = Db.open_with(asked)?
+    let _ = db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT NOT NULL UNIQUE)")?
+    let _ = did(db, put("before"))
+    for w in ["a", "b"] { let _ = db.kept(put(w))? }
+    let reader = Db.open_with(asked)?
+    let _ = db.keep_turn()?
+    let a = spawn did(db, put("a"))
+    let b = spawn did(db, put("b"))
+    sleep(ms(5))
+    let _ = reader.exec("BEGIN")?
+    let _ = rows(reader)?
+    db.end_turn()
+    let said = "${a.await} ${b.await}"
+    let _ = reader.exec("COMMIT")?
+    "${said} | ${did(db, put("c"))} | ${rows(db)?}"
+}
+
+/// What each write was told, and whether it stood for another connection the moment it was.
+fn stood_when_told(db: Db, other: Db, who: string) -> string {
+    let said = did(db, "INSERT INTO t (who) VALUES ('${who}')")
+    let there = match other.scalar(sql("SELECT count(*) FROM t WHERE who = ?1", [.Text(who)])) {
+        .Ok(n) -> "${n.int() catch -1}",
+        .Err(e) -> e.message,
+    }
+    "${said}:${there}"
+}
+
+/// Two writes with one between them whose trigger ends the whole transaction: nobody is told of what was then lost.
+fn told_once() -> Result<string, SqlError> {
+    let db = made("once")?
+    let _ = db.exec(
+        "CREATE TRIGGER ends BEFORE INSERT ON t WHEN new.who = 'odd' BEGIN SELECT RAISE(ROLLBACK, 'odd'); END",
+    )?
+    let other = Db.open("${case_dir()}/once.db")?
+    for w in ["a", "odd", "c"] { let _ = db.kept(put(w))? }
+    let _ = db.begin()?
+    let asked = [spawn stood_when_told(db, other, w) for w in ["a", "odd", "c"]]
+    sleep(ms(5))
+    let _ = db.commit()?
+    let said = [a.await for a in asked].join(" ")
+    "${said} | ${rows(db)?}"
+}
+
+/// A setting that SQLite drops inside a transaction, asked for by a task that waits between two writes.
+fn setting_kept() -> Result<string, SqlError> {
+    let db = made("setting")?
+    let said = told_unseen(db, [put("a"), "PRAGMA foreign_keys = off", put("c")])?
+    "${said} | ${db.scalar(sql("PRAGMA foreign_keys"))?.int()?}"
+}
+
+fn undone_by_hand(db: Db) -> Result<string, SqlError> {
+    let _ = db.run(sql("BEGIN IMMEDIATE"))?
+    let _ = db.run(sql(put("lost")))?
+    sleep(ms(2))
+    let _ = db.run(sql("ROLLBACK"))?
+    "lost"
+}
+
+/// A transaction begun and ended by its statements, between two writes that wait.
+fn by_hand() -> Result<string, SqlError> {
+    let db = made("by_hand")?
+    for t in ["BEGIN IMMEDIATE", put("a"), put("c")] { let _ = db.kept(t)? }
+    let _ = db.begin()?
+    let a = spawn did(db, put("a"))
+    let hand = spawn undone_by_hand(db)
+    let c = spawn did(db, put("c"))
+    sleep(ms(5))
+    let _ = db.commit()?
+    let said = hand.await?
+    "${a.await} ${said} ${c.await} | ${rows(db)?}"
+}
+
+/// Two writes that wait while another connection holds the file for longer than they wait, and one after it let go.
+fn held_elsewhere() -> Result<string, SqlError> {
+    let db = made("held")?
+    let brief = Db.open_with(OpenConfig.config_at("${case_dir()}/held.db") with { busy: 50 })?
+    for w in ["a", "b"] { let _ = brief.kept(put(w))? }
+    let _ = db.begin()?
+    let a = spawn did(brief, put("a"))
+    let b = spawn did(brief, put("b"))
+    let others = spawn slept()
+    let ran = others.await
+    let said = "${ran} ${a.await} ${b.await}"
+    let _ = db.commit()?
+    "${said} | ${did(brief, put("c"))} | ${rows(db)?}"
+}
+
+spec "writes that wait together" {
+    then "are run in the order they were asked, each told its own rowid" {
+        same(told_of("order", [put("a"), put("b"), put("c")]), "1 2 3 | a b c")
+    }
+    then "one that breaks a rule fails, and the others are kept" {
+        same(
+            told_of("failing", [put("a"), put("a"), put("c")]),
+            "1 sqlite.constraint.unique 2 | a c",
+        )
+    }
+    then "one that ends the transaction itself fails, and the others are kept" {
+        same(
+            told_of("ending", [put("a"), "INSERT OR ROLLBACK INTO t (who) VALUES ('a')", put("c")]),
+            "1 sqlite.constraint.unique 2 | a c",
+        )
+    }
+    then "one the commit refuses fails, and the others are kept" {
+        same(
+            told_of("deferred", [put("a"), "INSERT INTO child VALUES (99)", put("c")]),
+            "1 sqlite.constraint.foreign_key 2 | a c",
+        )
+    }
+    then "one that no transaction may hold is run by itself" {
+        same(told_of("alone", [put("a"), "VACUUM", put("c")]), "1 1 2 | a c")
+    }
+    then "are all lost or all kept by a power cut" {
+        same(crashed() catch e -> e.message, "before | before a b c")
+    }
+    then "one cancelled while it waits is not written" { same(cancelled() catch e -> e.message, "1 2 | a c") }
+    then "one whose trigger fails leaves nothing of the trigger's either" {
+        same(beside_a_trigger() catch e -> e.message, "1 sqlite.constraint.trigger 2 | a c | a c")
+    }
+    then "each answers how many rows it changed itself" { same(counts() catch e -> e.message, "3 0 2") }
+    then "one that finds the disk full fails, and the others are kept" {
+        same(full() catch e -> e.message, "1 sqlite.full 2 | a c")
+    }
+    then "are each told, where the commit they share is refused, and none is kept" {
+        same(commit_refused() catch e -> e.message, "sqlite.busy sqlite.busy | 2 | before c")
+    }
+    then "one that keeps what it did before it failed keeps it, as it would by itself" {
+        same(
+            told_of(
+                "partly",
+                [put("a"), "INSERT OR FAIL INTO t (who) VALUES ('b'), ('a'), ('d')", put("c")],
+            ),
+            "1 sqlite.constraint.unique 3 | a b c",
+        )
+    }
+    then "one whose trigger ends the transaction fails, and each other stands once and before it is told" {
+        same(told_once() catch e -> e.message, "1:1 sqlite.constraint.trigger:0 2:1 | a c")
+    }
+    then "a setting among them is set" { same(setting_kept() catch e -> e.message, "1 1 2 | a c | 0") }
+    then "a savepoint, a file attached and a write that answers rows are run by themselves" {
+        same(
+            told_of(
+                "apart",
+                [
+                    put("a"),
+                    "ATTACH ':memory:' AS side",
+                    put("b"),
+                    "INSERT INTO t (who) VALUES ('r') RETURNING id",
+                    put("c"),
+                ],
+            ),
+            "1 1 2 sqlite.rows_discarded 3 | a b c",
+        )
+    }
+    then "a BEGIN by hand begins its own task's transaction, and the others wait it out" {
+        same(by_hand() catch e -> e.message, "1 lost 2 | a c")
+    }
+    then "are refused where another connection holds the file for longer than they wait" {
+        same(held_elsewhere() catch e -> e.message, "ran sqlite.busy sqlite.busy | 1 | c")
+    }
+}

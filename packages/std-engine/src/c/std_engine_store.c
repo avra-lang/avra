@@ -1439,12 +1439,9 @@ void avra_engine_store_close(void* p) {
 }
 
 /* A NAME: a hash that names another, the newest naming winning. Its record holds the named hash's two words and when it
-   was written: after the one it replaces, whatever the clock says. */
+   was written, as its writer says: after the one it replaces, whatever that is. */
 
-int64_t avra_engine_store_name(void* p, int64_t high, int64_t low, int64_t named_high, int64_t named_low) {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    int64_t written = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+int64_t avra_engine_store_name(void* p, int64_t high, int64_t low, int64_t named_high, int64_t named_low, int64_t written) {
     Slot was;
     if (found(p, low, &was) && written_of(p, was) >= written) written = written_of(p, was) + 1;
     int64_t body[3] = { named_high, named_low, written };

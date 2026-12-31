@@ -1,7 +1,7 @@
 //! BLOCK'S LOWERING: declarations lower no code, statements lower in order in a frame of their own, a program runs its
 //! statements and writes its last value as text, and a `return` settles every open scope at its exit.
 use @std.ir.{BoxKind, Layout, Reg}
-use @std.syntax.{SyntaxLowered, SyntaxType}
+use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
 use avra.{AvraStmt}
 use exits.{AvraFailure, AvraLowering as ExitsLowering}
 use items.{AvraVoice}
@@ -23,16 +23,20 @@ fn declared(_cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { nu
 @lowering
 export fn sequence(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let stmts = cx.nodes(args[0])
-    let answers = cx.answering == e && !((cx.layout_of(e) ?? Layout.Void) is .Void)
+    let answers = cx.answering == e &&
+        cx.answer != void_type() &&
+        !((cx.layout_of(e) ?? Layout.Void) is .Void)
     let seat = cx.seat_around(e)
     let v = cx.framed(
         false,
-        () -> {
-            let last? = stmts.last() else { return null }
-            for s in stmts.take(stmts.length - 1) { let _ = cx.left_owned(s, cx.lowered(s)) }
-            if !seat.is_empty() { return cx.made_through(last, seat) }
-            if answers { cx.lowered(last) } else { cx.left_owned(last, cx.lowered(last), e) }
-        },
+        () -> cx.run_each(
+            stmts,
+            (last) -> when {
+                !seat.is_empty() -> cx.made_through(last, seat)
+                answers -> cx.lowered(last)
+                _ -> cx.left_owned(last, cx.lowered(last), e)
+            },
+        ),
         if cx.answering == e { e } else { null },
         seat.last(),
     )
@@ -49,7 +53,7 @@ fn program_run(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     cx.framed(
         false,
         () -> {
-            let v = nodes.fold(null, (_last: Reg?, s) -> cx.lowered(s))
+            let v = cx.run_each(nodes, (last) -> cx.left_owned(last, cx.lowered(last)))
             cx.tail_shown(nodes.last(), v)
             v
         },
