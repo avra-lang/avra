@@ -47,6 +47,58 @@ fn laid_by(at: string, script: string) -> string {
 /// Whether nothing stands in the home of the bench `at`.
 fn is_bare(at: string) -> bool { by_sh("ls ${at}/home/bin 2>/dev/null").trim().is_empty() }
 
+/// What says this machine is a Mac of release `at` under the bench `bench`, to a script that asks: its names alone, its tools this machine's.
+fn mac_named(bench: string, release: string) {
+    write_file(
+        "${bench}/bin/uname",
+        "#!/bin/sh\ncase \"$1\" in -m) echo arm64 ;; *) echo Darwin ;; esac\n",
+    )
+    write_file("${bench}/bin/sw_vers", "#!/bin/sh\necho ${release}\n")
+    let _ = bash("chmod +x ${bench}/bin/uname ${bench}/bin/sw_vers")
+}
+
+/// The bench called `name` with its release made one for a Mac of release 15.0 or later, signed by its first key.
+fn mac_bench(name: string) -> string {
+    let at = signed_bench(name)
+    let _ = bash(
+        [
+            "set -e; tar cf - -C ${at}/in . | xz > ${at}/made/r1/m.tar.xz; find ${at}/made/newest -type f -delete",
+            "printf '%s\n' 'release r1' 'machine macos-arm64' 'made 1' 'macos 15.0' 'archive r1/m.tar.xz' 'size 9' \"sha256 $(sha256sum < ${at}/made/r1/m.tar.xz | cut -d' ' -f1)\" 'laid 9' > ${at}/made/newest/macos-arm64.list",
+        ].join("\n"),
+    )
+    mac_named(at, "15.6.1")
+    must(if signed_by(at, "a") == "by 0" { .Ok(0) } else { .Err("the bench is not signed") })
+    at
+}
+
+spec "avra3/install, a Mac's release" {
+    given "one signed by the same key in SSH's form" {
+        let at = mac_bench("mac")
+        let first = laid_by(at, "${at}/made/install.sh")
+        then "is laid by what a Mac comes with" {
+            same(
+                "${first.contains("avra r1 is installed")} ${first.ends_with("by 0")}",
+                "true true",
+            )
+        }
+        let _ = by_sh("cp ${at}/made/install.sh ${at}/by_a.sh")
+        let other = signed_by(at, "b")
+        let refused = laid_by(at, "${at}/by_a.sh")
+        then "and refused where another key signed it" {
+            same(
+                "${other} ${refused.contains("is not signed by the key this installer trusts")} ${refused.ends_with("by 1")}",
+                "by 0 true true",
+            )
+        }
+        let _ = signed_by(at, "a")
+        mac_named(at, "14.7")
+        let old = laid_by(at, "${at}/by_a.sh")
+        then "and on an older macOS than it is for" {
+            same("${old.contains("avra needs macOS 15.0 or later, and this Mac has 14.7")}", "true")
+        }
+    }
+}
+
 spec "avra3/install, who a release is believed from" {
     given "a release signed by one key" {
         let at = signed_bench("signed")

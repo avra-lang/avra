@@ -1,7 +1,7 @@
 //! THE SYSTEM SHIPPED C IS FOR: the machine and its C library by one name, and the least version of that library, or of Apple's
 //! system, an object of it holds on. An object that ships is kept by whether this machine's system serves it and by nothing else: any clang
 //! here answers the same, and an older system or another machine compiles its own. Under GNU's C library its own header says which it is, so
-//! no clang is asked, and none need stand; elsewhere the machine's own clang is.
+//! no clang is asked, and none need stand; nor is one of a Mac, which says its release itself. Elsewhere the machine's own clang is.
 //!
 //! COST: a header read, or one run of clang over an empty file for each clang, kept until it, a header it read or what it reads of the environment
 //! moves.
@@ -13,7 +13,7 @@ use @std.engine.marks.{input, question}
 use @std.engine.vouched.{EngineVouch}
 use @std.meta.{source}
 use @std.text.{parse_int}
-use clang.{Ask, Clang, clang_path, clang_stamped, variable}
+use clang.{Ask, Clang, MAC_RELEASE, clang_path, clang_stamped, variable}
 use draft.{taken_text}
 use named.{named_by_rule}
 use page_library.{page_library}
@@ -62,27 +62,50 @@ export fn by_tools<T>(way: CWay, run: fn() -> T) -> T {
 /// The clang that makes what `way` asks, so read.
 export fn clang_for(way: CWay) -> Result<Clang, CRefusal> { by_tools(way, () -> Clang.found(way)) }
 
-/// The system this process runs on, where it is Linux under GNU's C library and that library's headers stand: what they say, and what
-/// machine this program is code for.
+/// The system this process runs on, for the machine its program is code for: Linux under GNU's C library where that library's headers
+/// stand, by what they say, or macOS, by the release it says it is; none for any other.
 @question
 export fn own_system() -> CSystem? {
-    let features? = file_octets(EnginePlace.Machine.at(FEATURES)) else { return null }
-    let machine? = MACHINES.find(it.elf == own_machine()) else { return null }
-    gnu_said(features.text_lossy(), machine.name)
+    let code? = own_machine() else { return null }
+    let machine? = MACHINES.find(it.elf == code || it.macho == code) else { return null }
+    let features = file_octets(EnginePlace.Machine.at(FEATURES))
+    if features != null { return gnu_said(features!.text_lossy(), machine.name) }
+    let release? = file_octets(EnginePlace.Machine.at(MAC_RELEASE)) else { return null }
+    mac_said(release.text_lossy(), variable("MACOSX_DEPLOYMENT_TARGET"), machine.name)
 }
+
+/// macOS on `machine`, by the release `asked` names, as clang reads it, else by the one its own file `release` says; none where neither
+/// says one.
+export fn mac_said(release: string, asked: string?, machine: string) -> CSystem? {
+    let own = release.split("<key>ProductVersion</key>").last()!.split("<string>")
+    let said = if (asked ?? "").is_empty() { if own.length < 2 { "" } else { own[1].split("<")[0] } } else { asked! }
+    let parts = said.split(".").map(parse_int(it))
+    if parts.is_empty() || parts.any(it == null) { return null }
+    let at = (i: int) -> if i < parts.length { parts[i]! } else { 0 }
+    CSystem { name: "${machine}${MACOS}", version: at(0) * 10000 + at(1) * 100 + at(2) }
+}
+
+/// What the name of a Mac's system ends in, after its machine's.
+export const MACOS: string = "-apple-macos"
 
 /// Where GNU's C library says which version of it stands.
 const FEATURES: string = "/usr/include/features.h"
 
-/// The machine this process's own program is code for, as an ELF file's header numbers them; none where it is no such file.
+/// The machine this process's own program is code for, as the header of an ELF file or of a Mach-O one numbers them.
 @input
 fn own_machine() -> int? {
-    let own? = avra_mmap_open("/proc/self/exe") else { return null }
+    let own? = avra_mmap_open("/proc/self/exe") ?? avra_mmap_open(avra_self_path()) else { return null }
     defer avra_mmap_close(own)
     if avra_mmap_len(own) < 20 { return null }
-    let said = avra_mmap_slice(own, 18, 20)
-    said.at(0) | (said.at(1) << 8)
+    let said = avra_mmap_slice(own, 0, 20)
+    if said.at(0) != MACH_O { return said.at(18) | (said.at(19) << 8) }
+    said.at(4) | (said.at(5) << 8) | (said.at(6) << 16) | (said.at(7) << 24)
 }
+
+/// What a 64-bit Mach-O file begins with, and no ELF one.
+const MACH_O: int = 207
+
+extern fn avra_self_path() -> string
 
 extern fn avra_mmap_open(path: string) -> ptr?
 
@@ -138,7 +161,7 @@ export fn system_said(defined: string) -> CSystem? {
     let number = (name: string) -> parse_int(by.get(name) ?? "")
     if by.has("__linux__") { return gnu_said(defined, machine.name) }
     let version? = number("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__") else { return null }
-    CSystem { name: "${machine.name}-apple-macos", version: version }
+    CSystem { name: "${machine.name}${MACOS}", version: version }
 }
 
 /// GNU's C library of the version `defined` says, for `machine`; none where it says none.
@@ -149,13 +172,13 @@ fn gnu_said(defined: string, machine: string) -> CSystem? {
     CSystem { name: "${machine}-linux-gnu", version: major * 1000 + minor }
 }
 
-/// A machine objects ship for, the macro clang defines on it alone, and its number in an ELF file's header.
-type CMachine = { macro: string, name: string, elf: int }
+/// A machine objects ship for, the macro clang defines on it alone, and its number in an ELF file's header and in a Mach-O one's.
+type CMachine = { macro: string, name: string, elf: int, macho: int }
 
 /// The machines objects ship for.
 const MACHINES: List<CMachine> = [
-    CMachine { macro: "__AARCH64EL__", name: "aarch64", elf: 183 },
-    CMachine { macro: "__x86_64__", name: "x86_64", elf: 62 },
+    CMachine { macro: "__AARCH64EL__", name: "aarch64", elf: 183, macho: 16777228 },
+    CMachine { macro: "__x86_64__", name: "x86_64", elf: 62, macho: 16777223 },
 ]
 
 /// What each macro of `defined` stands for, up to its first space or tab.

@@ -1,0 +1,109 @@
+// An option given more than once: a `variadic` one gathers every value in the order given, any other is refused with
+// both its values named.
+use @std.cli.{cli, command, option, arg, Runnable, CliResult, CliError, parse, command_help}
+
+type Quiet = {}
+
+impl Runnable for Quiet {
+    fn run(args: CliResult) -> int { args.options_of("where").length }
+}
+
+command rows {
+    description: "Show rows"
+    option where {
+        short: "w"
+        description: "keep the rows that match"
+        variadic: true
+    }
+    option columns {
+        description: "what to show"
+        default: "all"
+        variadic: true
+    }
+    option by {
+        short: "b"
+        description: "group by"
+        default: "day"
+    }
+    arg files { variadic: true }
+    run: Quiet {}
+}
+
+command book {
+    commands: [rows]
+    run: Quiet {}
+}
+
+fn app() -> cli {
+    cli {
+        name: "tally"
+        commands: [rows, book]
+    }
+}
+
+fn read(words: List<string>) -> CliResult {
+    parse(app(), words) catch CliResult { command: "?", flags: [], options: {}, args: {}, rest: [] }
+}
+
+fn where_of(words: List<string>) -> string { read(words).options_of("where").join("|") }
+
+fn said(words: List<string>) -> string {
+    match parse(app(), words) { .Ok(_) -> "read", .Err(e) -> e.describe().message }
+}
+
+spec "std/cli — an option given more than once" {
+    given "one declared variadic" {
+        then "every value is answered, in the order given" { where_of(["rows", "--where", "b", "x", "--where", "a", "--where", "b"]) == "b|a|b" }
+        then "`=`, a word apart and the short form are gathered as one" { where_of(["rows", "--where=k=1", "--where", "k=2", "-w", "k=3", "-w=k=4"]) == "k=1|k=2|k=3|k=4" }
+        then "an empty value is a value" { read(["rows", "--where=", "--where", "a"]).options_of("where").length == 2 }
+        then "it takes no word after `--`" {
+            let p = read(["rows", "--where", "a", "--", "--where", "b"])
+            p.options_of("where").join("|") == "a" && p.args_of("files").join("|") == "--where|b"
+        }
+        then "a last one without its value is refused" { said(["rows", "--where", "a", "--where"]) == "`rows`'s `--where` needs a value" }
+        then "omitted, it is empty, or its default alone" {
+            let p = read(["rows"])
+            p.options_of("where").is_empty() &&
+                p.options_of("columns").join("|") == "all" &&
+                !p.has_option("columns")
+        }
+        then "given, its default does not join in" { read(["rows", "--columns", "a", "--columns", "b"]).options_of("columns").join("|") == "a|b" }
+        then "a sub-command gathers its own" { where_of(["book", "rows", "--where", "a", "--where=b"]) == "a|b" }
+        then "before the sub-command it belongs to, it is refused" { said(["book", "--where", "a", "rows", "--where", "b"]) == "`book` takes no command `--where`" }
+        then "the command is run with them" { app().run_argv(["rows", "--where", "a", "--where", "b"]) == 2 }
+    }
+    given "any other" {
+        then "twice is refused, naming it and both values" { said(["rows", "--by", "zz", "--by", "a"]) == "`--by` is given twice, `zz` and `a`: give it once" }
+        then "however each is spelled" { said(["rows", "--by=zz", "x", "-b", "a"]) == "`--by` is given twice, `zz` and `a`: give it once" }
+        then "the same value twice, or an empty one first, is refused too" {
+            said(["rows", "--by", "a", "--by", "a"]) == "`--by` is given twice, `a` and `a`: give it once" &&
+                said(["rows", "--by=", "--by=a"]) == "`--by` is given twice, `` and `a`: give it once"
+        }
+        then "in a sub-command too, and the run answers 2" {
+            said(["book", "rows", "--by", "a", "--by", "b"]) == "`--by` is given twice, `a` and `b`: give it once" &&
+                app().run_argv(["rows", "--by", "a", "--by", "b"]) == 2
+        }
+        then "once, over its default, it is read" { read(["rows", "--by", "a"]).option("by") == "a" && read(["rows"]).option("by") == "day" }
+    }
+    given "each read as the other" {
+        then "answers as a name never declared does" {
+            let p = read(["rows", "--where", "a", "--by", "b"])
+            p.option("where") == p.option("never") && p.options_of("by") == p.options_of("never")
+        }
+    }
+    then "the help says which may be given more than once" {
+        command_help(app(), rows) == [
+            "usage: tally rows [--where <value>]... [--columns <value>]... [--by <value>] [files...]",
+            "",
+            "Show rows",
+            "",
+            "options:",
+            "  -w, --where <value>  keep the rows that match (may be given more than once)",
+            "  --columns <value>    what to show (may be given more than once) (default: all)",
+            "  -b, --by <value>     group by (default: day)",
+            "",
+            "args:",
+            "  files  ",
+        ].join("\n")
+    }
+}

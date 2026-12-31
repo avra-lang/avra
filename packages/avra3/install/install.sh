@@ -51,12 +51,20 @@ standing() {
 machine() {
     case $(uname -m) in
         aarch64 | arm64) cpu=arm64 ;;
-        x86_64 | amd64) cpu=x86_64 ;;
+        x86_64 | amd64)
+            cpu=x86_64
+            # a shell of Intel's on Apple's processor says it is Intel's
+            [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ] || cpu=arm64
+            ;;
         *) fail "no release is made for a $(uname -m)" "a release is made for arm64 and x86_64" ;;
     esac
     case $(uname -s) in
         Linux) ;;
-        Darwin) printf 'macos-%s' $cpu; return ;;
+        Darwin)
+            [ $cpu = arm64 ] || fail "no release is made for a Mac of Intel's" "a release is made for Macs of Apple's own processors"
+            printf 'macos-%s' $cpu
+            return
+            ;;
         *) fail "no release is made for $(uname -s)" "a release is made for Linux and macOS" ;;
     esac
     [ -n "$(glibc)" ] || fail "this Linux has no glibc, which avra is linked to" "use a Linux that has it: Ubuntu, Debian or Fedora"
@@ -66,22 +74,23 @@ machine() {
 # The version of this machine's glibc; nothing where it has none.
 glibc() { getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2; }
 
+mac() { [ "$(uname -s)" = Darwin ]; }
+
 # The words that add `$@` to this system.
 adds() {
     if command -v apt-get >/dev/null; then say "sudo apt-get install --no-install-recommends $*"
     elif command -v dnf >/dev/null; then say "sudo dnf install $*"
-    elif command -v brew >/dev/null; then say "brew install $*"
     else say "install $*"; fi
 }
 
 # What this machine lacks, looked for at once: told now where the list cannot be fetched without it, else once the list says
-# that the release runs here at all.
+# that the release runs here at all. A Mac comes with all of it.
 needs() {
     lacks=
-    for t in curl openssl tar zstd; do command -v $t >/dev/null || lacks="$lacks $t"; done
-    # what a program is linked with: the C library's development files, and on macOS its clang
-    if [ "$(uname -s)" = Darwin ]; then command -v "${CC:-clang}" >/dev/null || lacks="$lacks clang"
-    elif [ ! -e /usr/include/features.h ]; then
+    if mac; then by=ssh-keygen; else by=zstd; fi
+    for t in curl openssl tar $by; do command -v $t >/dev/null || lacks="$lacks $t"; done
+    # what a program is linked with: the C library's development files
+    if ! mac && [ ! -e /usr/include/features.h ]; then
         if command -v dnf >/dev/null; then lacks="$lacks glibc-devel"; else lacks="$lacks libc6-dev"; fi
     fi
     # the authorities an https address is held to: without its recommended packages, apt's curl comes with none
@@ -135,20 +144,33 @@ unsigned() { fail "the list of \`$FROM\` is not signed by the key this installer
 
 held_key() { printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$KEY" '-----END PUBLIC KEY-----'; }
 
-# This machine's openssl held to what checks a signature of this kind: macOS's own reads no such key, and one before 3.0 no list.
+# This machine's openssl held to what checks a signature of this kind: one before 3.0 reads no list.
 signature_read() {
     held_key | openssl pkey -pubin -noout 2>/dev/null && openssl pkeyutl -help 2>&1 | grep -q -e -rawin ||
         fail "$(openssl version) cannot check avra's signature, which takes OpenSSL 3.0 or later" "run \`$(adds openssl)\`, and have it found before that one"
 }
 
+# Whether the key signed the list, by the signature beside it that this machine reads: a Mac's own openssl reads no key of this kind, and
+# its ssh-keygen does, in SSH's form.
+signed() {
+    if mac; then
+        blob=$({ printf '\0\0\0\013ssh-ed25519\0\0\0\040'; printf '%s\n' "$KEY" | openssl base64 -d -A | tail -c 32; } | openssl base64 -A)
+        printf 'avra namespaces="avra" ssh-ed25519 %s\n' "$blob" >"$NEW/key"
+        ssh-keygen -Y verify -f "$NEW/key" -I avra -n avra -s "$NEW/list.sig" <"$NEW/list" >/dev/null 2>&1
+    else
+        signature_read
+        held_key >"$NEW/key"
+        openssl pkeyutl -verify -pubin -inkey "$NEW/key" -rawin -in "$NEW/list" -sigfile "$NEW/list.sig" >/dev/null 2>&1
+    fi
+}
+
 # The list of the release `$1` for this machine, held to its signature.
 listed() {
+    if mac; then kind=sshsig; else kind=sig; fi
     fetched "$1/$MACHINE.list" "$NEW/list"
-    fetched "$1/$MACHINE.list.sig" "$NEW/list.sig"
+    fetched "$1/$MACHINE.list.$kind" "$NEW/list.sig"
     runs_here
-    signature_read
-    held_key >"$NEW/key"
-    openssl pkeyutl -verify -pubin -inkey "$NEW/key" -rawin -in "$NEW/list" -sigfile "$NEW/list.sig" >/dev/null 2>&1 || unsigned
+    signed || unsigned
     RELEASE=$(told release)
     [ "$(told machine)" = "$MACHINE" ] || fail "the list is $(told machine)'s, and this machine is $MACHINE" "run this again; say so to avra if it stays"
     case $RELEASE in '' | .* | */* | *[!A-Za-z0-9._-]*) fail "the list names no release" "run this again; say so to avra if it stays" ;; esac
@@ -159,19 +181,24 @@ listed() {
         fail "what is offered as the newest, $RELEASE, is older than what stands" "name it to have it all the same: \`sh install.sh $RELEASE\`"
 }
 
-# The listed release held to this machine's glibc: it runs on the one it was made on, which its list names, and on later ones.
+# The listed release held to this machine's glibc, or to its macOS: it runs on the one it was made for, which its list names, and on later ones.
 # Before the signature is, since an older system's openssl reads none: a list not yet trusted can do no more here than refuse, and one
 # that says anything but a version there is no list of avra's.
 runs_here() {
-    oldest=$(told glibc)
+    if mac; then
+        oldest=$(told macos) here=$(sw_vers -productVersion) wants="macOS $(told macos) or later, and this Mac has"
+        help="update it in System Settings, under General"
+    else
+        oldest=$(told glibc) here=$(glibc) wants="glibc $(told glibc) or later, and this Linux has"
+        help="use a later system: Ubuntu 22.04 has 2.35, Debian 12 has 2.36"
+    fi
     case $oldest in
         '') return ;;
         *[!0-9.]* | .* | *. | *.*.*) unsigned ;;
         *.*) ;;
         *) unsigned ;;
     esac
-    [ "$(printf '%s\n%s\n' "$oldest" "$(glibc)" | sort -V | head -1)" = "$oldest" ] ||
-        fail "avra needs glibc $oldest or later, and this Linux has $(glibc)" "use a later system: Ubuntu 22.04 has 2.35, Debian 12 has 2.36"
+    [ "$(printf '%s\n%s\n' "$oldest" "$here" | sort -V | head -1)" = "$oldest" ] || fail "avra needs $wants $here" "$help"
 }
 
 # The archive of the listed release, held to its sum and unpacked aside.
@@ -185,7 +212,7 @@ unpacked() {
         fail "the archive is not the one its list tells of: $(wc -c <"$NEW/archive" | tr -d ' ') octets of $(told size), or others" "run this again; say so to avra if it stays"
     mkdir "$NEW/laid"
     # held here and not in a file: the disk that is full takes no word of it
-    why=$({ zstd -dc --long=27 "$NEW/archive" | tar -xf - -C "$NEW/laid"; } 2>&1) ||
+    why=$({ if mac; then tar -xf "$NEW/archive" -C "$NEW/laid"; else zstd -dc --long=27 "$NEW/archive" | tar -xf - -C "$NEW/laid"; fi; } 2>&1) ||
         fail "the archive did not unpack: $(printf '%s\n' "$why" | head -n 1)" "see that the disk of \`$HOME_AT\` has room, then run this again"
     [ -x "$NEW/laid/bin/avra" ] || fail "no program may be run from the disk of \`$HOME_AT\`" "name another disk by AVRA_HOME, or have that one mounted without \`noexec\`"
     cp "$NEW/list" "$NEW/laid/list" && printf '%s\n' "$KEY" >"$NEW/laid/key" && printf '%s\n' "$GIVEN" >"$NEW/laid/from" || fail "\`$HOME_AT\` cannot be written" "see that its disk has room, then run this again"

@@ -5,7 +5,7 @@
 #   sh bare.sh <what release.sh left> [<image>...]
 #
 # Each check says one line, `ok` or `WRONG`; the last line says how many systems were tried whole and how many checks went
-# wrong. DOCKER names what runs a container, `docker` where it is not said; SERVED the address a release is served at, where
+# wrong. On a Mac the one system is the machine itself, nobody's own, whose compilers were moved away before. DOCKER names what runs a container, `docker` where it is not said; SERVED the address a release is served at, where
 # another holds this one's own. The pages built there are run by the node of the machine that tries. A store that is not whole
 # is kept in the folder beside the release whose name is the release's and `.stores`.
 set -u
@@ -35,10 +35,20 @@ ASKED=8312
 
 rows() { printf '%s\n' "$1" | sed -e '/^$/d' -e 's/ *| */|/'; }
 
+mac() { [ "$(uname -s)" = Darwin ]; }
+# What a Mac has not, by the perl it comes with.
+if mac; then
+    timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+    ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+else
+    ms() { echo $(($(date +%s%N) / 1000000)); }
+fi
+
 # ---- on the machine that tries
 
 # The systems of the table, or those of them that `$@` names.
 asked() {
+    if mac; then echo 'this Mac|is installed'; return; fi
     rows "$SYSTEMS" | while IFS='|' read -r image must; do
         case " ${*:-$image} " in *" $image "*) echo "$image|$must" ;; esac
     done
@@ -57,12 +67,23 @@ tried() {
     ls "$made"/newest/*.list >/dev/null 2>&1 || { echo "no finished release stands in $made" >&2; exit 2; }
     mkdir -p "$stores"
     said=$(mktemp) pages=$(mktemp -d)
-    server=$($docker run -d --rm --network host -v "$made:/served:ro" busybox httpd -f -p "$SERVED" -h /served) || exit 2
-    trap '$docker kill "$server" >/dev/null; rm -rf "$said" "$pages"' EXIT
+    if mac; then
+        node "$tree/packages/avra3/install/serve.mjs" "$made" "$SERVED" &
+        server=$! ends=kill
+    else
+        server=$($docker run -d --rm --network host -v "$made:/served:ro" busybox httpd -f -p "$SERVED" -h /served) || exit 2
+        ends="$docker kill"
+    fi
+    trap '$ends "$server" >/dev/null; rm -rf "$said" "$pages"' EXIT
     serves "$made" || { echo "$SERVED does not serve what stands in $made: another server stands there" >&2; exit 2; }
     asked "$@" | while IFS='|' read -r image must; do
-        timeout 600 $docker run --rm --network host -e "SERVED=$SERVED" -v "$tree:/tree:ro" -v "$stores:/stores" -v "$pages:/pages" "$image" \
-            sh /tree/packages/avra3/install/bare.sh inside "$must" 2>&1 </dev/null
+        if mac; then
+            timeout 1200 env -i "PATH=/usr/bin:/bin:/usr/sbin:/sbin" "HOME=$(mktemp -d)" "TREE=$tree" "STORES=$stores" "PAGES=$pages" "NEAR=${NEAR:-}" "SERVED=$SERVED" \
+                sh "$0" inside "$must" 2>&1 </dev/null
+        else
+            timeout 600 $docker run --rm --network host -e "SERVED=$SERVED" -v "$tree:/tree:ro" -v "$stores:/stores" -v "$pages:/pages" "$image" \
+                sh /tree/packages/avra3/install/bare.sh inside "$must" 2>&1 </dev/null
+        fi
         paged
     done | tee "$said"
     find "$stores" -maxdepth 0 -empty -delete
@@ -88,6 +109,9 @@ paged() {
 
 # ---- inside one of them
 
+# where what it is handed stands
+TREE=${TREE:-/tree} STORES=${STORES:-/stores} PAGES=${PAGES:-/pages}
+
 ok() { echo "ok    $1"; }
 # `$1` went wrong, and what was said of it.
 wrong() {
@@ -110,7 +134,6 @@ well() {
     shift
     if "$@" >/tmp/said 2>&1; then ok "$what"; else wrong "$what"; fi
 }
-ms() { echo $(($(date +%s%N) / 1000000)); }
 
 # What the installer asks for, and nothing beside it.
 needed() {
@@ -122,6 +145,14 @@ needed() {
 }
 
 no_compiler() {
+    if mac; then
+        # a Mac with no tool of Apple's has these names still, and each asks for the tools and does nothing
+        for t in clang cc ld swiftc xcrun; do ! "/usr/bin/$t" --version || echo "/usr/bin/$t compiles"; done >/tmp/said 2>/dev/null
+        for t in brew gcc-14 ld.lld ld64.lld; do command -v $t; done >>/tmp/said
+        ! xcode-select -p >>/tmp/said 2>/dev/null || echo "Apple's tools stand there" >>/tmp/said
+        if [ -s /tmp/said ]; then wrong "a compiler stands here"; else ok "no compiler and none of Apple's tools stand here"; fi
+        return
+    fi
     {
         for t in clang gcc cc ld.lld; do command -v $t; done
         find /usr/lib /usr/lib64 -name 'crtbegin*' -o -name libgcc.a 2>/dev/null
@@ -178,9 +209,9 @@ hello() {
 
 programs() {
     rows "$PROGRAMS" | while IFS='|' read -r name from; do
-        package "$name" "/tree/$from/$name.av"
-        prints "$name" "/tree/$from/$name.expected"
-        prints "$name" "/tree/$from/$name.expected" link=whole
+        package "$name" "$TREE/$from/$name.av"
+        prints "$name" "$TREE/$from/$name.expected"
+        prints "$name" "$TREE/$from/$name.expected" link=whole
     done
 }
 
@@ -258,7 +289,7 @@ dev() {
 # A web app as a user writes one — a login, two linked records in SQLite, forms, a JSON API, tests of its own — tested, built as
 # one file, visited, and told to stop.
 library() {
-    cp -R /tree/packages/avra3/install/library /tmp/library
+    cp -R "$TREE/packages/avra3/install/library" /tmp/library
     well "the library's own tests" "$AVRA" test /tmp/library
     if ! "$AVRA" build /tmp/library link=whole >/tmp/built 2>/tmp/said; then
         wrong "the library does not build"
@@ -276,7 +307,7 @@ library() {
 
 # A command-line tool as a user writes one: it reads JSON and asks an https address, built as one file.
 ledger() {
-    cp -R /tree/packages/avra3/install/ledger /tmp/ledger
+    cp -R "$TREE/packages/avra3/install/ledger" /tmp/ledger
     if ! "$AVRA" build /tmp/ledger link=whole >/tmp/built 2>/tmp/said; then
         wrong "the ledger does not build"
         return
@@ -295,7 +326,7 @@ with_c() {
         ! grep -q '^include *=.*${' "$p/avra.toml" || continue
         grep -q '^\[lib\]' "$p/avra.toml" || continue
         lib=$p/$(sed -n '/^\[lib\]/,/^\[/s/^path *= *"\(.*\)"/\1/p' "$p/avra.toml")
-        name=$(sed -n -e 's/^export \(once \)\{0,1\}\(fn\|type\|enum\|trait\|component\) \([A-Za-z_0-9]*\).*/\3/p' -e 's/^export use .*{\([A-Za-z_0-9]*\).*/\1/p' "$lib" | head -1)
+        name=$(sed -nE -e 's/^export (once )?(fn|type|enum|trait|component) ([A-Za-z_0-9]*).*/\3/p' -e 's/^export use .*\{([A-Za-z_0-9]*).*/\1/p' "$lib" | head -1)
         reached=$((reached + 1))
         printf 'use @std.%s.{%s}\n\nprintln("reached")\n' "${p#std-}" "$name" >/tmp/reached.av
         echo reached >/tmp/reached.expected
@@ -310,7 +341,7 @@ with_c() {
 # The page of the package `$1` built, as it is between edits and as it is given out, and left for the machine that tries to run: it prints
 # what the file `$2` holds.
 page() {
-    cp "$2" "/pages/$1.expected"
+    cp "$2" "$PAGES/$1.expected"
     for way in developed --release; do
         began=$(ms) word=$way
         [ $way != developed ] || word=
@@ -320,16 +351,42 @@ page() {
             ok "$1's page, $way: built in $took ms, $(wc -c <"$made") octets"
         fi
         for m in "$made" "${made%.wasm}.asyncify.wasm"; do
-            [ ! -f "$m" ] || cp "$m" "/pages/$1.$way.$(basename "$m" | cut -d. -f2-)"
+            [ ! -f "$m" ] || cp "$m" "$PAGES/$1.$way.$(basename "$m" | cut -d. -f2-)"
         done
     done
 }
 paged_programs() {
+    # what a user who begins with a page waits for: a store that holds nothing yet
+    began=$(ms)
+    if AVRA_MACHINE_STORE_DIR=$(mktemp -d) "$AVRA" build /tmp/hello --target wasm >/tmp/built 2>/tmp/said; then
+        ok "a first page over an empty store: built in $(($(ms) - began)) ms"
+    else
+        wrong "a first page over an empty store does not build"
+    fi
     page hello /tmp/hello.expected
     printf 'let t = spawn { 41 + 1 }\nprintln("${t.await}")\n' >/tmp/waits.av
     echo 42 >/tmp/waits.expected
     package waits /tmp/waits.av
     page waits /tmp/waits.expected
+}
+
+# A program over a library of a user's own, laid where `$NEAR` says, which stands on another that has a name the system has too: each name is
+# the one its own library gives. One that no library has is refused by its name, however the program is built.
+over_libraries() {
+    printf 'extern fn near() -> i32\nextern fn getpagesize() -> i32\n\nprintln("${near()} ${getpagesize() > 4095}")\n' >/tmp/over.av
+    echo "2 true" >/tmp/over.expected
+    package over /tmp/over.av
+    printf '\n[link]\nsearch = ["%s"]\nlibs = ["near"]\n' "$NEAR" >>/tmp/over/avra.toml
+    prints over /tmp/over.expected
+    prints over /tmp/over.expected link=whole
+    echo 'println("${near()} ${getpagesize() > 4095} ${nowhere_at_all()}")' | cat /tmp/over/src/main.av - >/tmp/nowhere.av
+    sed -i '' -e '1s/^/extern fn nowhere_at_all() -> i32\n/' /tmp/nowhere.av
+    cp /tmp/nowhere.av /tmp/over/src/main.av
+    for way in '' link=whole; do
+        if ! "$AVRA" build /tmp/over $way >/tmp/said 2>&1 && grep -q nowhere_at_all /tmp/said; then ok "a name no library has is refused${way:+, $way}"; else
+            wrong "a name no library has is not refused${way:+, $way}"
+        fi
+    done
 }
 
 # C of a package's own takes a C compiler, and is refused by its file's name where none stands.
@@ -349,17 +406,23 @@ c_refused() {
 store_whole() {
     if "$AVRA" --verify >/tmp/said 2>&1; then ok "its store is whole"; return; fi
     wrong "its store is whole"
-    cp -R "$HOME/.avra/shared-store" "/stores/$ID-$VERSION_ID" && echo "        it is kept as $ID-$VERSION_ID"
+    cp -R "$HOME/.avra/shared-store" "$STORES/$ID-$VERSION_ID" && echo "        it is kept as $ID-$VERSION_ID"
     sleep 20
     if "$AVRA" --verify >/tmp/said 2>&1; then echo "        asked again 20 s later, it is whole"; else sed 's/^/        20 s later: /' /tmp/said; fi
 }
 
 inside() {
-    . /etc/os-release
+    if mac; then
+        ID=macos VERSION_ID=$(sw_vers -productVersion)
+        PRETTY_NAME="macOS $VERSION_ID"
+    else
+        . /etc/os-release
+        export HOME=/root DEBIAN_FRONTEND=noninteractive
+    fi
     echo "=== $PRETTY_NAME, $(uname -m)"
-    export HOME=/root LC_ALL=C DEBIAN_FRONTEND=noninteractive
+    export LC_ALL=C
     AVRA=$HOME/.avra/bin/avra
-    well "what the installer asks for" needed
+    mac || well "what the installer asks for" needed
     no_compiler
     installed "$1"
     if [ -x "$AVRA" ]; then
@@ -374,6 +437,7 @@ inside() {
         ledger
         paged_programs
         c_refused
+        [ -z "${NEAR:-}" ] || over_libraries
         store_whole
     fi
     echo "ended $PRETTY_NAME"

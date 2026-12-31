@@ -8,7 +8,7 @@
 //! an app is written as the tree it is:
 //!
 //! ```avra
-//! use @std.cli.{CliResult, Runnable, arg, cli, command, flag}
+//! use @std.cli.{CliResult, Runnable, arg, cli, command, flag, option}
 //!
 //! type Greet = {}
 //!
@@ -16,6 +16,7 @@
 //!     fn run(args: CliResult) -> int {
 //!         let name = args.args.get("name") ?? "you"
 //!         println(if args.has_flag("loud") { "HELLO ${name}" } else { "hello ${name}" })
+//!         for other in args.options_of("also") { println("and ${other}") }
 //!         0
 //!     }
 //! }
@@ -24,6 +25,7 @@
 //!     command greet {
 //!         description: "say hello"
 //!         flag loud { short: "l", description: "in capitals" }
+//!         option also { description: "someone else to greet", variadic: true }
 //!         arg name { required: true }
 //!         run: Greet {}
 //!     }
@@ -38,6 +40,11 @@
 //! answers 0 clean, the command's code, or 2 for a line it could
 //! not read. A flag or option is declared as it is typed
 //! (`--time`, `-t`); it is asked for by its plain name (`time`).
+//!
+//! An option is given once, and a line that gives it twice is refused.
+//! One that takes several says `variadic: true`, as an argument does,
+//! and `options_of` answers its values in the order given: here
+//! `app greet --also ann --also bo eve`.
 export use reader.{Reader}
 use @std.errors.{Error, ErrorInfo, info}
 use @std.text.{pad_right}
@@ -58,7 +65,8 @@ export component flag {
 }
 
 /// A command line option, a named value: `--name v`, `--name=v` or `-s v`; `default` stands
-/// when the line omits it. `form` is how the help writes it when another
+/// when the line omits it. A `variadic` one may be given several times, and `options_of` answers every value in
+/// the order given; any other given twice is refused. `form` is how the help writes it when another
 /// reader owns its grammar (a config's `--name=<value>`); empty is
 /// `--name <value>`.
 export component option {
@@ -66,6 +74,7 @@ export component option {
     short: string = ""
     description: string = ""
     default: string = ""
+    variadic: bool = false
     form: string = ""
 }
 
@@ -110,12 +119,13 @@ export component cli {
 // ── What the line said ──────────────────────────────────────────
 
 /// A parsed line, by the declaration's plain names: the flags present, every
-/// option (defaults filled), the positionals, and a variadic's rest.
+/// option (defaults filled), the values of each variadic one under `lists`, the positionals, and a variadic's rest.
 export type CliResult = {
     command: string,
     subcommands: List<string> = [],
     flags: List<string>,
     options: Map<string, string>,
+    lists: Map<string, List<string>> = {},
     given_options: List<string> = [],
     args: Map<string, string>,
     rest: List<string>,
@@ -137,10 +147,14 @@ impl CliResult {
     }
 
     /// The option's value — its default when the line omitted it, ""
-    /// for a name the command never declared.
+    /// for a name the command never declared, or declared `variadic`.
     fn option(name: string) -> string {
         self.options.get(plain(name)) ?? ""
     }
+
+    /// A variadic option's values in the order given: its default alone, or none, when the line omitted it, and none
+    /// for a name the command never declared, or declared without `variadic`.
+    fn options_of(name: string) -> List<string> { self.lists.get(plain(name)) ?? [] }
 
     /// The positional's value, "" when absent.
     fn arg(name: string) -> string {
@@ -184,6 +198,7 @@ export enum CliError {
     UnknownCommand(name: string)
     UnknownFlag(command: string, token: string)
     MissingValue(command: string, option: string)
+    RepeatedOption(command: string, option: string, first: string, second: string)
     MissingArg(command: string, arg: string)
     ExtraArg(command: string, token: string)
     MissingCommand(command: string)
@@ -196,6 +211,10 @@ impl Error for CliError {
             .UnknownCommand(n) -> info("cli.unknown_command", unknown_command_text(n)),
             .UnknownFlag(c, t) -> info("cli.unknown_flag", "`${c}` takes no `${t}`"),
             .MissingValue(c, o) -> info("cli.missing_value", "`${c}`'s `${spelled(o)}` needs a value"),
+            .RepeatedOption(_, o, a, b) -> info(
+                "cli.repeated_option",
+                "`${spelled(o)}` is given twice, `${a}` and `${b}`: give it once",
+            ),
             .MissingArg(c, a) -> info("cli.missing_arg", "`${c}` needs its `${a}`"),
             .ExtraArg(c, t) -> info("cli.extra_arg", "`${c}` does not take `${t}`"),
             .MissingCommand(c) -> info("cli.missing_command", "`${c}` needs a command"),
@@ -215,7 +234,7 @@ fn unknown_command_text(name: string) -> string {
 fn blamed(e: CliError) -> string? {
     match e {
         .UnknownCommand(_) -> null,
-        .UnknownFlag(c, _) or .MissingValue(c, _) or .MissingArg(c, _) or .ExtraArg(c, _) or .MissingCommand(c) or .UnknownSubcommand(c, _) -> c,
+        .UnknownFlag(c, _) or .MissingValue(c, _) or .RepeatedOption(c, _, _, _) or .MissingArg(c, _) or .ExtraArg(c, _) or .MissingCommand(c) or .UnknownSubcommand(c, _) -> c,
     }
 }
 
@@ -241,17 +260,7 @@ fn descend(top: string, meta: command, words: List<string>, below: List<string>)
 > {
     if meta.commands.is_empty() {
         let line = read_line(meta, words)?
-        return .Ok(
-            CliResult {
-                command: top,
-                subcommands: below,
-                flags: line.flags,
-                options: line.options,
-                given_options: line.given_options,
-                args: line.args,
-                rest: line.rest,
-            },
-        )
+        return .Ok(line with { command: top, subcommands: below })
     }
     let name = words.first() ?? ""
     if name == "" { fail CliError.MissingCommand(meta.name) }
@@ -262,7 +271,7 @@ fn descend(top: string, meta: command, words: List<string>, below: List<string>)
 /// One token's meaning against a declaration.
 enum Token {
     Flag(name: string)
-    Option(name: string, inline: string?)
+    Option(declared: option, inline: string?)
     Word(text: string)
     Unknown(text: string)
 }
@@ -272,6 +281,7 @@ enum Token {
 fn read_line(meta: command, words: List<string>) -> Result<CliResult, CliError> {
     mut flags: List<string> = []
     mut options: Map<string, string> = {}
+    mut lists: Map<string, List<string>> = {}
     mut given_options: List<string> = []
     mut positional: List<string> = []
     mut options_over = false
@@ -287,14 +297,17 @@ fn read_line(meta: command, words: List<string>) -> Result<CliResult, CliError> 
                 .Flag(name) -> flags.push(name),
                 .Word(text) -> positional.push(text),
                 .Unknown(text) -> { fail CliError.UnknownFlag(meta.name, text) },
-                .Option(name, inline) -> {
+                .Option(o, inline) -> {
+                    let name = plain(o.name)
+                    if inline == null { i = i + 1 }
+                    let value? = inline ?? words.get(i) else { fail CliError.MissingValue(meta.name, name) }
                     given_options.push(name)
-                    if inline == null {
-                        if i + 1 >= words.length { fail CliError.MissingValue(meta.name, name) }
-                        i = i + 1
-                        options.set(name, words[i])
+                    if o.variadic {
+                        lists.set(name, (lists.get(name) ?? []).concat([value]))
+                    } else if let first? = options.get(name) {
+                        fail CliError.RepeatedOption(meta.name, name, first, value)
                     } else {
-                        options.set(name, inline!)
+                        options.set(name, value)
                     }
                 },
             }
@@ -302,13 +315,19 @@ fn read_line(meta: command, words: List<string>) -> Result<CliResult, CliError> 
         i = i + 1
     }
     for o in meta.options {
-        if options.get(plain(o.name)) == null { options.set(plain(o.name), o.default) }
+        let name = plain(o.name)
+        if o.variadic {
+            if lists.get(name) == null && o.default != "" { lists.set(name, [o.default]) }
+        } else if options.get(name) == null {
+            options.set(name, o.default)
+        }
     }
     let bound = bind_positionals(meta, positional)?
     CliResult {
         command: meta.name,
         flags: flags,
         options: options,
+        lists: lists,
         given_options: given_options,
         args: bound.named,
         rest: bound.rest,
@@ -350,8 +369,8 @@ fn classified(meta: command, w: string, options_over: bool) -> Token {
     let eq = w.index_of("=")
     let head = if eq < 0 { w } else { w.substring(0, eq) }
     let option? = meta.options.find(names_option(it, head)) else { return Token.Unknown(w) }
-    if eq < 0 { return Token.Option(plain(option.name), null) }
-    Token.Option(plain(option.name), w.substring(eq + 1, w.length))
+    if eq < 0 { return Token.Option(option, null) }
+    Token.Option(option, w.substring(eq + 1, w.length))
 }
 
 fn names_flag(f: flag, w: string) -> bool {
@@ -417,7 +436,8 @@ export fn command_help(app: cli, meta: command, parents: List<string> = []) -> s
 fn usage_of(app: cli, meta: command, parents: List<string>) -> string {
     let name = [app.name].concat(parents).concat([meta.name]).join(" ")
     let flags = [" [${spelled(f.name)}]" for f in meta.flags].join("")
-    let options = [" [${option_written(o)}]" for o in meta.options].join("")
+    let options = [" [${option_written(o)}]${if o.variadic { "..." } else { "" }}" for o in meta.options]
+        .join("")
     let commands = if meta.commands.is_empty() { "" } else { " <command>" }
     let args = [" ${arg_word(a)}" for a in meta.args].join("")
     "usage: ${name}${commands}${flags}${options}${args}"
@@ -457,8 +477,9 @@ fn option_spelling(o: option) -> string {
 fn option_written(o: option) -> string { if o.form == "" { "${spelled(o.name)} <value>" } else { o.form } }
 
 fn option_words(o: option) -> string {
-    if o.default.length == 0 { return o.description }
-    "${o.description} (default: ${o.default})"
+    let words = if o.variadic { "${o.description} (may be given more than once)" } else { o.description }
+    if o.default.length == 0 { return words }
+    "${words} (default: ${o.default})"
 }
 
 fn args_help(meta: command) -> List<string> {

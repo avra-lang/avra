@@ -1,0 +1,70 @@
+// The words of a link for a Mac, written here: what it is made for, what clang's words are to lld, and what is refused.
+use @std.link.apple.{AppleLink}
+use @std.test.{case_dir, same, write_file}
+
+/// The words of a link of `own` and `words` on a Mac of release 15.0, this case's directory as `C`; or why there are none.
+fn said(own: List<string>, words: List<string>) -> string {
+    write_file("${case_dir()}/libz.dylib", "")
+    let link = AppleLink {
+        machine: "arm64",
+        release: "15.0",
+        system: "/empty",
+        stub: STUB,
+        print: "",
+    }
+    match link.words("out", "/stub", own, words.map(it.replace("C/", "${case_dir()}/"))) {
+        .Ok(w) -> w.join(" ").replace(case_dir(), "C"),
+        .Err(why) -> "refused: ${why.replace(case_dir(), "C")}",
+    }
+}
+
+const HEAD: string = "-arch arm64 -platform_version macos 15.0 15.0 --error-limit=0 -o out"
+
+/// A stub that says no name.
+const STUB: string = "--- !tapi-tbd\ninstall-name: 'x'\n...\n"
+
+spec "link/apple" {
+    then "the system's library is said to have the names taken of it, and no other" {
+        let link = AppleLink {
+            machine: "arm64",
+            release: "15.0",
+            system: "/empty",
+            stub: STUB,
+            print: "",
+        }
+        same(
+            "${link.naming([])}${link.naming(["_a", "_b"])}",
+            "${STUB}--- !tapi-tbd\ninstall-name: 'x'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ '_a', '_b' ]\n...\n",
+        )
+    }
+    then "a program names what it is made for, and the C library by its stub alone" {
+        same(
+            said(
+                ["@/objects"],
+                ["-w", "-Wl,-dead_strip", "/a.a", "-lm", "-ldl", "-lpthread", "-pthread"],
+            ),
+            "${HEAD} @/objects -w -dead_strip /a.a /stub",
+        )
+    }
+    then "a library is one, and a library it names is looked for where it is told" {
+        same(
+            said(
+                ["-install_name", "s"],
+                ["-dynamiclib", "-Wl,-unexported_symbol,__Z*", "-LC/", "-lz"],
+            ),
+            "${HEAD} -LC/ -install_name s -dylib -unexported_symbol __Z* -lz /stub",
+        )
+    }
+    then "one that stands nowhere is refused by its name and where it was looked for" {
+        same(
+            said([], ["-LC/", "-lnone"]),
+            "refused: the library `none` stands nowhere here: not in C/",
+        )
+    }
+    then "a word of a C compiler's own is refused by itself" {
+        same(
+            said([], ["-framework"]),
+            "refused: the word `-framework` is a C compiler's, and a link without one does not read it",
+        )
+    }
+}

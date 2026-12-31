@@ -1,0 +1,117 @@
+//! proves: a server stopped under writes on many cores, and one stopped with its cores idle, leaves every row it answered for in the
+//! database's file, whichever core lets go last: the file copied alone, before anything opens it again, holds what the database
+//! does. One stopped while another process reads the file from before the last writes waits for it a moment and no longer, ends as
+//! ever, and the next to open it finds every row.
+use @std.http.http.{text}
+use @std.http.route.{post}
+use @std.http.server.{Server, Stateless, server}
+use @std.io.{copy_file, env, exists, write_text}
+use @std.net.{NetError}
+use @std.process.{cmd, exit_text, inherited, this_program}
+use @std.sqlite.{Db, sql}
+use @std.test.{must}
+use @std.time.{Duration, ms, now_ms, secs, sleep}
+use tests.support.{asked, count, dir, opened, refused}
+
+/// The file this program reads when it is the other process.
+const READS: string = "CORES_STOP_WHOLE_READS"
+/// How long the other process keeps its read.
+const READ_FOR: Duration = secs(6)
+
+fn added(db: Db) -> string {
+    match db.run(sql("INSERT INTO rows (who) VALUES (0)")) {
+        .Ok(_) -> "added",
+        .Err(e) -> e.message,
+    }
+}
+
+fn wrote(port: int) -> bool { asked(port, "POST") is .Ok(said) && said == "added" }
+
+/// Rows written one request after another until the server is gone: how many were answered for.
+fn writes(port: int) -> int {
+    mut n = 0
+    while wrote(port) { n = n + 1 }
+    n
+}
+
+/// Rows written by twelve clients of a server on 8 cores that adds one a request, and the server stopped: under the writes, or
+/// `idle`, once they are done.
+fn stopped(up: Server<Stateless>, idle: bool) -> int {
+    let ran = spawn up.run(8)
+    let port = up.listener.port
+    let clients = [spawn if idle { [i for i in 0..4 if wrote(port)].length } else { writes(port) } for _i in 0..12]
+    if !idle { sleep(ms(200)) }
+    let few = if idle { [t.await for t in clients] } else { [] }
+    up.stop()
+    must(ran.await)
+    let answered = if idle { few } else { [t.await for t in clients] }
+    answered.fold(0, (sum, n) -> sum + n)
+}
+
+/// A server that adds a row a request to the database at `path`.
+fn serving(path: string) -> Result<Server<Stateless>, NetError> {
+    let db = opened(path)?
+    server app {
+        port: 0
+        post "/" { _req -> text(200, added(db)) }
+    }
+    match app.listening() { .Ok(s) -> .Ok(s), .Err(e) -> .Err(refused(e.describe().message)) }
+}
+
+/// What a stop left, `whole` or in words: whether the file alone holds each row answered for, and all the database does.
+fn left(idle: bool) -> Result<string, NetError> {
+    let at = dir()
+    let answered = stopped(serving("${at}/rows.db")?, idle)
+    must(copy_file("${at}/rows.db", "${at}/alone.db"))
+    let alone = count(must(Db.open("${at}/alone.db")))
+    let whole = count(must(Db.open("${at}/rows.db")))
+    if answered > 0 && alone == whole && whole == "${answered}" { return .Ok("whole") }
+    .Ok("${answered} answered, ${alone} in the file alone of ${whole}")
+}
+
+/// `n` stops, and what was amiss in each that was not whole.
+fn rounds(n: int, idle: bool) -> Result<string, NetError> {
+    let found = [left(idle)? for _i in 0..n]
+    let torn = [f for f in found if f != "whole"]
+    .Ok("${n - torn.length} of ${n} whole ${torn.join("; ")}".trim())
+}
+
+/// This process reads the database at `path` and keeps what it saw a while.
+fn reads(path: string) {
+    let db = must(Db.open(path))
+    let _ = must(db.begin_read())
+    let _ = count(db)
+    must(write_text("${path}.read", ""))
+    sleep(READ_FOR)
+}
+
+/// A server stopped as another process reads the file from before its last writes.
+fn read_beside() -> Result<string, NetError> {
+    let path = "${dir()}/rows.db"
+    let up = serving(path)?
+    let other = spawn (cmd(this_program(), []) with { env: inherited().with_var(READS, path) })
+        .outcome()
+    while !exists("${path}.read") { sleep(ms(10)) }
+    let ran = spawn up.run(8)
+    let answered = [i for i in 0..30 if wrote(up.listener.port)].length
+    let from = now_ms()
+    up.stop()
+    let ended = ran.await is .Ok
+    let took = now_ms() - from
+    let there = count(must(Db.open(path)))
+    let reader = match other.await { .Ok(o) -> exit_text(o.exit), .Err(e) -> e.describe().message }
+    .Ok(
+        "ended ${ended}, in time ${took < 3000}, ${there} of ${answered} there, the reader ${reader}",
+    )
+}
+
+fn shown() -> Result<string, NetError> {
+    .Ok(
+        "under writes: ${rounds(20, false)?}\nidle: ${rounds(60, true)?}\nread beside: ${read_beside()?}",
+    )
+}
+
+match env(READS) {
+    path? -> reads(path),
+    null -> println(match shown() { .Ok(t) -> t, .Err(e) -> "failed: ${e.describe().message}" }),
+}

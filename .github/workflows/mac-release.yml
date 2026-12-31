@@ -1,0 +1,110 @@
+# A Mac's release, made and tried by GitHub's own Macs: LLVM and lld (packages/avra3/install/llvm.sh), the release (make.sh), and a trial of
+# it on a Mac whose compilers and Apple's tools are moved away (bare.sh). It reads the tree, holds no secret and gives nothing out: each job
+# hands on by GitHub's cache alone, and the key that signs is one made for the run, so no installer trusts what it makes.
+name: mac-release
+
+on:
+  push:
+    branches: [mac-release]
+
+concurrency:
+  group: mac-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  llvm:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - &tree
+        name: the pushed tree
+        run: |
+          git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch -q --depth 1 origin "$GITHUB_SHA" && git checkout -q FETCH_HEAD
+      - &llvm
+        id: kept
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: kept
+          key: mac-llvm-${{ hashFiles('packages/avra3/install/llvm.sh') }}
+      - name: what it is made with
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; df -h /; /usr/bin/clang --version; xcrun --show-sdk-version
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install -q llvm@22 lld@22 cmake ninja zstd
+          df -h /
+      - name: LLVM and lld, held to the sha256 the tree names
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          PATH="$(brew --prefix llvm@22)/bin:$(brew --prefix lld@22)/bin:$PATH"
+          sh packages/avra3/install/llvm.sh "$PWD/kept"
+      # one made is kept though the tree names another: its sha256 is what the tree is then to name
+      - name: kept for the runs after
+        if: always() && steps.kept.outputs.cache-hit != 'true' && hashFiles('kept/*.zst') != ''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: kept
+          key: ${{ steps.kept.outputs.cache-primary-key }}
+
+  release:
+    needs: llvm
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - *tree
+      - *llvm
+      - name: what it is made with
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install -q llvm@22 lld@22 cmake ninja zstd xz openssl@3
+      - name: the release
+        run: |
+          mkdir -p out && mv kept out/llvm
+          "$(brew --prefix openssl@3)/bin/openssl" genpkey -algorithm ed25519 -out "$RUNNER_TEMP/key.pem"
+          sh packages/avra3/install/make.sh "mac-${GITHUB_SHA:0:10}" "$RUNNER_TEMP/key.pem" http://127.0.0.1:8099 out
+          mv out/llvm "$RUNNER_TEMP/" && shasum -a 256 out/*/*.tar.xz
+      # for the trial, which has no compiler: `near` stands on `far`, which has a name the system has too
+      - name: two libraries of a user's own
+        run: |
+          sudo mkdir -p /Users/Shared/near && sudo chown "$USER" /Users/Shared/near && cd /Users/Shared/near
+          echo 'int getpagesize(void) { return 7; } int far(void) { return 1; }' >far.c
+          echo 'int far(void); int near(void) { return far() + 1; }' >near.c
+          export MACOSX_DEPLOYMENT_TARGET=15.0
+          clang -dynamiclib far.c -o libfar.dylib -install_name "$PWD/libfar.dylib"
+          clang -dynamiclib near.c -L. -lfar -o libnear.dylib -install_name "$PWD/libnear.dylib"
+          mkdir "$GITHUB_WORKSPACE/out/near" && mv ./*.dylib "$GITHUB_WORKSPACE/out/near/"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: out
+          key: mac-release-${{ github.sha }}
+
+  bare:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15, macos-26]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 45
+    steps:
+      - *tree
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: out
+          key: mac-release-${{ github.sha }}
+          fail-on-cache-miss: true
+      # the pages it makes are run by a node that stands beside no compiler
+      - name: a Mac with no compiler and none of Apple's tools
+        run: |
+          cp -R "$(ls -d "$RUNNER_TOOL_CACHE"/node/24*/arm64 | tail -1)" "$RUNNER_TEMP/node"
+          aside=/Users/aside; sudo mkdir -p $aside
+          for d in /Applications/Xcode*.app /Library/Developer/CommandLineTools /opt/homebrew /usr/local/bin /var/db/xcode_select_link; do
+            if [ -e "$d" ] || [ -L "$d" ]; then sudo mv "$d" "$aside/$(basename "$d").$RANDOM"; fi
+          done
+          ls /Applications /Library/Developer || true
+      - name: the release tried
+        run: |
+          sudo cp -R out/near /Users/Shared/near
+          env -u DEVELOPER_DIR NEAR=/Users/Shared/near PATH="$RUNNER_TEMP/node/bin:/usr/bin:/bin:/usr/sbin:/sbin" sh packages/avra3/install/bare.sh out

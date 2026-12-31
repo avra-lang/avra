@@ -2,7 +2,7 @@
 //! for, the files a program starts by, where each library stands. Knowing it takes clang longer to start than a small link
 //! takes, so it is asked once, by a link it only tells, and the linker is run by what it told, each link's own words in
 //! their place. Under GNU's C library, where a release brings what that takes, the words are written here (gnu.av) and lld is run in
-//! this process, so no clang is asked.
+//! this process, so no clang is asked; for a Mac, apple.av writes them.
 //!
 //! COST: one start of clang for each set of words a machine links by, kept until clang, a file it named or what it reads of
 //! the environment moves; then the linker's own run and nothing beside it.
@@ -18,7 +18,9 @@ use @std.meta.{source}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Output, Tool, cmd, tool_at}
 use @std.test.{HostKind}
+use apple.{apple_link}
 use gnu.{gnu_link}
+use file.{is_file}
 use inside.{lld_where_it_stands}
 
 /// The linker clang runs for a link, and its words: what the link alone gives stands in them by name (`given`).
@@ -33,9 +35,6 @@ const OWN: string = "-l${MADE}"
 
 /// What the file at the place `i` is told as.
 fn file_word(i: int) -> string { "${OWN}.${i}" }
-
-/// Whether `word` is a file the link reads, an archive say: where it lies says nothing of how one links.
-fn is_file(word: string) -> bool { word.starts_with("/") }
 
 /// THE LINKER of a link clang reads `words` of, each file among them told by its place. It holds each file it is told
 /// of, and the directory beside each, where another toolchain would stand; none where clang tells no linker.
@@ -91,6 +90,8 @@ impl Linker {
 /// clang is told of any link of its kind. By words written here where they can be; else as clang tells them, and by clang itself for
 /// Apple's systems and where it tells no linker.
 export fn linked_by(out: string, own: List<string>, words: List<string>) -> Result<string, string> {
+    let mac = apple_link()
+    if mac != null { return mac!.linked(out, own, words) }
     let why = match own_words(out, own, words) {
         .Ok(w) -> {
             if lld_where_it_stands(out, w, words.filter(is_file))? { return .Ok("") }
@@ -118,6 +119,11 @@ fn own_words(out: string, own: List<string>, words: List<string>) -> Result<List
 
 /// What links this machine's programs by `words`, as one print: how it is done here, else clang by what it says it is.
 export fn links_by(words: List<string>) -> Result<string, string> {
+    let mac = apple_link()
+    if mac != null {
+        mac!.words("", mac!.system, [], words)?
+        return .Ok(mac!.print)
+    }
     match own_words("", [], words) {
         .Ok(_) -> .Ok(((gnu_link()?)!).print),
         .Err(why) -> match clang_found() { .Ok(c) -> .Ok(c.version), .Err(none) -> .Err(why ?? none) },
@@ -128,12 +134,6 @@ export fn links_by(words: List<string>) -> Result<string, string> {
 fn by_clang(c: Clang, out: string, own: List<string>, words: List<string>) -> Result<string, string> {
     let handed = own.flat_map((w) -> if w.starts_with("@/") { [w] } else { ["-Xlinker", w] })
     ran(c.tool, fast_words(c).concat(handed).concat(["-o", out]).concat(words))
-}
-
-/// `words` run by clang.
-export fn clang(words: List<string>) -> Result<string, string> {
-    let c = clang_found()?
-    ran(c.tool, fast_words(c).concat(words))
 }
 
 fn clang_found() -> Result<Clang, string> { match Clang.found(CWay {}) { .Ok(c) -> .Ok(c), .Err(e) -> .Err(e.describe().message) } }

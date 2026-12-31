@@ -1,0 +1,63 @@
+//! proves: `vacuum into` copies a database whole while another process writes it: each copy is sound, holds every row written before
+//! it began and none twice, and the writer is refused nothing
+use @std.io.{env, exists, make_dirs, removed_tree, write_text}
+use @std.process.{cmd, inherited, this_program}
+use @std.sqlite.{Db, sql}
+use @std.sqlite.error.{SqlError}
+use @std.test.{must}
+use @std.time.{ms, now_ms, sleep, stamp}
+
+/// The file this program writes when it is the other process.
+const WRITES: string = "COPIED_LIVE_WRITES"
+
+/// Rows written, each a commit, until a file says enough, then how many.
+fn writes(path: string) {
+    let db = must(Db.open(path))
+    let until = now_ms() + 30000
+    mut n = 0
+    while !exists("${path}.enough") && now_ms() < until {
+        must(db.run(sql("insert into t values (?)").args([.Int(n)])))
+        n = n + 1
+    }
+    println("wrote ${n > 0}, all there ${must(rows(path)) == n}")
+}
+
+fn number(db: Db, of: string) -> Result<int, SqlError> { (db.scalar(sql(of))?).int() }
+
+fn rows(path: string) -> Result<int, SqlError> {
+    let db = Db.open(path)?
+    defer { let _ = db.close() }
+    number(db, "select count(*) from t")
+}
+
+/// Whether the copy at `to`, made now, is sound, holds the numbers from 0 on with none left out, and no fewer than were there.
+fn copied(db: Db, to: string) -> Result<bool, SqlError> {
+    let before = number(db, "select count(*) from t")?
+    let _ = db.run(sql("vacuum into ?").args([.Text(to)]))?
+    let copy = Db.open(to)?
+    defer { let _ = copy.close() }
+    let sound = (copy.scalar(sql("pragma integrity_check"))?).text()? == "ok"
+    let held = number(copy, "select count(*) from t")?
+    sound &&
+        held >= before &&
+        held == number(copy, "select count(distinct v) from t")? &&
+        held == number(copy, "select max(v) + 1 from t")?
+}
+
+fn looked() {
+    let at = "/tmp/avra-copied-live-${stamp()}"
+    must(make_dirs(at))
+    defer { let _ = removed_tree(at) catch "" }
+    let path = "${at}/live.db"
+    let db = must(Db.open(path))
+    must(db.exec("create table t (v)"))
+    let other = spawn (cmd(this_program(), []) with { env: inherited().with_var(WRITES, path) })
+        .outcome()
+    while must(number(db, "select count(*) from t")) == 0 { sleep(ms(5)) }
+    let whole = [i for i in 0..10 if must(copied(db, "${at}/copy${i}.db"))]
+    must(write_text("${path}.enough", ""))
+    println("${whole.length} of 10 whole")
+    println(must(other.await).out.stdout.trim())
+}
+
+match env(WRITES) { path? -> writes(path), null -> looked() }

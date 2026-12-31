@@ -13,7 +13,7 @@
 //! it parenthesises the propagation: `(write_text(p, t)?).length`.
 use @std.errors.{Error, ErrorInfo, info}
 use @std.path.{dir_of}
-use @std.text.{from_codepoints, nul_at, parse_int}
+use @std.text.{from_codepoints, nul_at, parse_int, with_room}
 
 // THIS PACKAGE'S OWN C (src/c/std_io.c) — every one answers an int: a
 // status, a descriptor, a handle, a kind, or a negative errno — but a path
@@ -321,19 +321,18 @@ export fn open_beneath(root: string, rel: string) -> Result<Opened, IoError> {
 
 impl Opened {
     /// At most `n` octets from offset `from` — fewer only at the file's
-    /// end.
+    /// end. What one landing holds is answered as it landed; a longer
+    /// span fills one buffer with room for it.
     fn span(from: int, n: int) -> Result<Bytes, IoError> {
         done("", avra_io_seek(self.fd, from))?
-        mut parts: List<Bytes> = []
-        mut left = n
-        while left > 0 {
-            let token = done("", avra_fd_read(self.fd, min_of(left, chunk())))?
-            if token == 0 { return parts.bytes() }
-            let got = avra_fd_taken(token)
-            left = left - got.length
-            parts.push(got)
+        let stands = min_of(n, self.size - from)
+        mut held = if stands > chunk() { with_room(stands) } else { "".bytes() }
+        while held.length < n {
+            let token = done("", avra_fd_read(self.fd, min_of(n - held.length, chunk())))?
+            if token == 0 { break }
+            held = held.concat(avra_fd_taken(token))
         }
-        parts.bytes()
+        .Ok(held)
     }
 
     /// The whole file as text, from its start: a file that is not UTF-8
