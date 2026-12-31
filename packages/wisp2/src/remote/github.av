@@ -22,12 +22,12 @@ export const HOST_BRANCH = "warm-runner"
 /// The key that alone may write the runners' branches, in the home of the machine that holds it.
 const WRITER: WispPath = ".avra/warm/writer"
 
-/// git's words that push `ref` of the repository at `root` to a branch of the runners', under `options`: by the key at `writer`,
+/// git's words that push `refs` of the repository at `root` to a branch of the runners', under `options`: by the key at `writer`,
 /// to the repository as that key names it, and by the origin's own way in where no key stands.
-export fn writer_words(root: WispPath, writer: WispPath, options: List<string>, ref: string) -> List<
+export fn writer_words(root: WispPath, writer: WispPath, options: List<string>, refs: List<string>) -> List<
     string,
 > {
-    if writer.is_empty() { return ["-C", root, "push", "-q", ..options, "origin", ref] }
+    if writer.is_empty() { return ["-C", root, "push", "-q", ..options, "origin", ..refs] }
     let ssh = "core.sshCommand=ssh -F /dev/null -i '${writer}' -o IdentitiesOnly=yes -o BatchMode=yes"
     [
         "-C",
@@ -38,14 +38,17 @@ export fn writer_words(root: WispPath, writer: WispPath, options: List<string>, 
         "-q",
         ..options,
         "git@github.com:${OWNER}/${REPOSITORY}.git",
-        ref,
+        ..refs,
     ]
 }
 
 /// That push, by the key where this machine holds it.
-export fn writer_push(root: WispPath, options: List<string>, ref: string) -> Result<Command, string> {
+export fn writer_push(root: WispPath, options: List<string>, refs: List<string>) -> Result<
+    Command,
+    string,
+> {
     let writer = joined_path(env("HOME") ?? "", WRITER)
-    run_of("git", writer_words(root, if exists(writer) { writer } else { "" }, options, ref))
+    run_of("git", writer_words(root, if exists(writer) { writer } else { "" }, options, refs))
 }
 
 /// What a runner is called: one stands under a name at a time.
@@ -58,6 +61,46 @@ export type RemoteCommit = string
 export enum RemoteStart {
     Pushed
     Taken
+}
+
+/// What asking for the start of `name` came to, or why it was refused.
+export type StartAsked = { name: RemoteName, came: Result<RemoteStart, string> }
+
+impl StartAsked {
+    /// Why it was refused; none where it was not.
+    fn refused() -> List<string> { match self.came { .Ok(_) -> [], .Err(why) -> [why] } }
+}
+
+/// What asking for each of `names` in one push came to, by `said`, the line git printed of each; `why` where it printed none.
+export fn starts_told(names: List<RemoteName>, said: string, why: string) -> List<StartAsked> {
+    let lines = said.split("\n").map(it.split("\t")).filter(it.length == 3)
+    [StartAsked { name: n, came: start_told(lines.find(it[1].ends_with(":${n.ref()}")), why) } for n in names]
+}
+
+/// That of one name, by git's mark and words of it.
+fn start_told(line: List<string>?, why: string) -> Result<RemoteStart, string> {
+    let told? = line else { return .Err(why) }
+    if told[0] == "*" { return .Ok(.Pushed) }
+    if told[0] == "=" || start_taken(told[2]) { .Ok(.Taken) } else { .Err(told[2]) }
+}
+
+/// Every one of `names` asked to start from `starts` in one push, so that all of them boot at once: a name that stands, or that another
+/// caller's push took first, is `.Taken`, and each is refused alone.
+export fn starts_pushed(names: List<RemoteName>, starts: RemoteCommit) -> List<StartAsked> {
+    pushed_all(names, starts) catch why -> { return [StartAsked { name: n, came: .Err(why) } for n in names] }
+}
+
+fn pushed_all(names: List<RemoteName>, starts: RemoteCommit) -> Result<List<StartAsked>, string> {
+    let root = queue_root()?
+    let fetched = fetched_start(root, starts)?
+    RemoteStanding.moved()
+    let leases = ["--force-with-lease=${n.ref()}:" for n in names]
+    let o = bounded(
+        writer_push(root, ["--porcelain", "-v", ..leases], ["${fetched}:${n.ref()}" for n in names])?,
+    ) catch e -> { fail e.describe().message }
+    let at = runs_file() catch { "" }
+    if !at.is_empty() { let _ = kept_or_told(at, "0\n") }
+    .Ok(starts_told(names, o.out.stdout, o.out.stderr))
 }
 
 @json
@@ -303,6 +346,32 @@ export fn warm_runs_from(said: string) -> List<WarmRun> {
     runs
 }
 
+/// The `warm-runner` commit fetched once per start this driver was told about, never once per worker asking.
+fn fetched_start(root: string, starts: RemoteCommit) -> Result<string, string> {
+    in_turn(
+        start_fetch_busy(),
+        () -> {
+            if start_fetched().get() != starts.of {
+                let _ = printed(
+                    run_of(
+                        "git",
+                        [
+                            "-C",
+                            root,
+                            "fetch",
+                            "-q",
+                            "origin",
+                            "+refs/heads/${HOST_BRANCH}:refs/warm/start",
+                        ],
+                    )?,
+                )?
+                start_fetched().set(starts.of)
+            }
+            .Ok("refs/warm/start")
+        },
+    )
+}
+
 /// How long GitHub may keep a run queued before it is said, in seconds.
 const QUEUED_SAID_S = 120
 
@@ -331,6 +400,9 @@ export fn warm_may_start(runs: List<WarmRun>, name: RemoteName) -> bool {
 }
 
 impl RemoteName {
+    /// The branch it stands by.
+    fn ref() -> string { "refs/heads/warm/${self.of}" }
+
     /// A runner of this name asked for, beginning with `starts`, by git's own push: one that stands already is no push,
     /// a name with a run already queued or in progress is never pushed again, and a push another caller's lease beat is
     /// told as `.Taken`, so the seeker moves on to another runner instead of waiting out this one. A reading GitHub
@@ -339,44 +411,7 @@ impl RemoteName {
     fn started(starts: RemoteCommit) -> Result<RemoteStart, string> {
         let runs = warm_runs_now() catch { [] }
         if !warm_may_start(runs, self) { return .Ok(.Taken) }
-        let root = queue_root()?
-        let fetched = self.fetched_start(root, starts)?
-        RemoteStanding.moved()
-        let lease = "--force-with-lease=refs/heads/warm/${self.of}:"
-        match printed(writer_push(root, [lease], "${fetched}:refs/heads/warm/${self.of}")?) {
-            .Ok(_) -> {
-                let at = runs_file() catch { "" }
-                if !at.is_empty() { let _ = kept_or_told(at, "0\n") }
-                return .Ok(.Pushed)
-            },
-            .Err(why) -> if start_taken(why) { .Ok(.Taken) } else { .Err(why) },
-        }
-    }
-
-    /// The `warm-runner` commit fetched once per start this driver was told about, never once per worker asking.
-    fn fetched_start(root: string, starts: RemoteCommit) -> Result<string, string> {
-        in_turn(
-            start_fetch_busy(),
-            () -> {
-                if start_fetched().get() != starts.of {
-                    let _ = printed(
-                        run_of(
-                            "git",
-                            [
-                                "-C",
-                                root,
-                                "fetch",
-                                "-q",
-                                "origin",
-                                "+refs/heads/${HOST_BRANCH}:refs/warm/start",
-                            ],
-                        )?,
-                    )?
-                    start_fetched().set(starts.of)
-                }
-                .Ok("refs/warm/start")
-            },
-        )
+        starts_pushed([self], starts)[0].came
     }
 
     /// `forgotten`, for its silence: but one whose run GitHub has only queued is no silent runner and keeps its place in that

@@ -1,6 +1,5 @@
 //! WHICH RUNNER: the lane's own where it stands and has room, else another that has, else one more started, else waited
 //! for. A place is taken on the runner, which alone knows who it holds, so no table is kept of who is where.
-use @std.io.{cleared, text_at}
 use @std.path.{joined_path}
 use @std.time.{ms, now_ms, now_ns, secs, sleep, wall_secs}
 use commands.children.{room_for}
@@ -13,7 +12,6 @@ use remote.placing.{
     free_dials,
     held_from,
     left_to_whole,
-    needed_disk_mb,
     not_placeable,
     not_sooner,
     runner_free,
@@ -21,7 +19,7 @@ use remote.placing.{
     spent_disk,
     swift_first,
 }
-use remote.pool_grown.{grown, start_claim}
+use remote.pool_grown.{standing_first, starts_taken}
 use remote.promises.{PROMISED_BACK_S, landing_promises}
 use remote.pull.{claim_of, release, submit}
 use remote.queue_sweep.{sweep_queue, sweeping}
@@ -151,9 +149,6 @@ export fn stale_told(answered: int?, host: string) -> string {
     "speaks host protocol ${answered!}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)})"
 }
 
-/// Where this machine keeps why it ended the runner `name`, for the lanes that had it last.
-fn ended_note(home: string, name: RemoteName) -> string { joined_path(home, "ended/${name.of}") }
-
 /// One direct status dial to `name`, bounded by DIRECT_DIAL_MS: free only when it answered free; when it answered tells
 /// the first-answer race.
 fn dialed_within(name: RemoteName, room: RemoteRoom, lane: RemoteLaneId, limit_ms: int) -> RemoteDial {
@@ -169,12 +164,13 @@ fn dialed_within(name: RemoteName, room: RemoteRoom, lane: RemoteLaneId, limit_m
         swift: status?.is_swift() ?? false,
         held: if status == null { "" } else { held_from(status!, room, lane) },
     }
-    if spent_disk(status, room) && runner.clearing(status?.disk_mb ?? 0) { return not_free }
-    if spent_disk(status, room) && end_taken(ended_last(), now_ms()) {
-        let why = "${name.of} had ${status?.disk_mb ?? 0} MB of disk left, ${needed_disk_mb(room, status?.floor_mb)} wanted, and no lane on it for ${(status?.idle_s ?? 0) / 60} minutes, so it was ended for another"
-        if runner.stop() == null {
+    if spent_disk(status) && runner.clearing(status?.disk_mb ?? 0) { return not_free }
+    if spent_disk(status) && end_taken(ended_last(), now_ms()) {
+        let why = "${name.of} had ${status?.disk_mb ?? 0} MB of disk left, ${WHOLE_DISK_MB} wanted, and no lane on it for ${(status?.idle_s ?? 0) / 60} minutes, so it was ended for another"
+        if runner.stands_down() {
             runner.said(why)
-            let _ = kept_or_told(ended_note(runner.home, name), why)
+            runner.ended_for(why)
+            RemoteStanding.moved()
         }
         return not_free
     }
@@ -540,12 +536,9 @@ impl RemoteSeeker {
                 }
                 self.reap(now)
                 let more = self.wanted().find((n) -> self.may(n) && !now.has(n))
-                if self.only == null {
-                    // Demand outgrew what stands: fill the pool, all starts in parallel, and wait for the queue's claim.
-                    if more != null { grown() } else { self.tell("every runner is taken; waiting for a place") }
-                } else if more == null {
+                if more == null {
                     self.tell("every runner is taken; waiting for a place")
-                } else {
+                } else if self.only != null {
                     self.taken.push(more!)
                     let seat: RemoteSeat? = self.begun(more!, now.starts) catch why -> {
                         self.unask(more!)
@@ -692,17 +685,17 @@ impl RemoteSeeker {
             .Ok(standing) -> standing,
             .Err(_) -> { return .Ok(null) },
         }
-        let names = self
-            .lane
-            .order_for(self.worker, self.wanted())
-            .filter((n) -> now.has(n) && self.may(n))
+        let names = standing_first(
+            self.lane.order_for(self.worker, self.wanted()).filter((n) -> now.has(n) && self.may(n)),
+            self.lane.home,
+        )
         if !hushed() {
             eprintln(
                 "remote: direct names ${names.length} of wanted ${self.wanted().length}, standing ${now.names.length}",
             )
         }
         if home != null && !now.has(home!) {
-            let why = text_at(ended_note(self.lane.home, home!))
+            let why = (Runner.named(home!)?).ended_told(self.lane.id)
             if why != null { self.tell("${why!.trim()}: what this lane left there is gone") }
         }
         if names.is_empty() { return .Ok(null) }
@@ -915,7 +908,7 @@ impl RemoteSeeker {
     fn begun(name: RemoteName, starts: RemoteCommit) -> Result<RemoteSeat?, string> {
         let runner = Runner.named(name)?
         let began = now_ms()
-        if !start_claim(name, now_ms()) { return .Ok(null) }
+        if starts_taken(runner.home, [name]).is_empty() { return .Ok(null) }
         runner.said("is starting")
         let asked = name.started(starts)?
         if asked is .Taken {
