@@ -1,0 +1,145 @@
+// The case a page shows a name used by: the shortest that stands alone, from the package's specs, or from what a release holds of them.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.declarations.docs_cases.{CASES, case_shown, cases_written}
+use features.declarations.docs_found.{AvraDocsLooked, docs_in}
+use homes.{PRELUDE}
+use items.{TEST}
+use package.{AvraPackage, AvraSources}
+
+const LIB: string = "/// Shuts.\nexport fn shut(n: int) -> int { n }\n\nexport fn locked() -> bool { true }\n\nexport fn lone() {}\n\nexport type Key = { of: int }\n\n/// Turns.\n///\n/// ```avra\n/// turned()\n/// ```\nexport fn turned() {}\n\nfn kept() {}\n"
+
+const DEEP: string = "export fn oiled(n: int) -> int { n }\n\nexport fn worn(n: int) -> int { n }\n"
+
+const SPEC: string = [
+    "use lib.{shut, locked as is_locked, turned, kept, Key}",
+    "use worn.{oiled, worn}",
+    "use top.{topped}",
+    "use @far.off.{far}",
+    "",
+    "const DOOR: int = 4",
+    "",
+    "spec \"a door\" {",
+    "    then \"shuts\" { shut(DOOR) == 4 }",
+    "    then \"shuts by a number too\" { shut(400) == 400 }",
+    "    given \"a key\" {",
+    "        let n = 2",
+    "        then \"n\" { shut(n) == 2 }",
+    "        then \"is oiled as well as any other door is\" { shut(oiled(2)) == 2 }",
+    "        then \"keeps what oiled says\" {",
+    "            let k = Key { of: oiled(2) }",
+    "            \"\${k.of}\" == \"2\"",
+    "        }",
+    "        then \"is Key, worn far\" { far(Key { of: oiled(3) }) == 3 }",
+    "        then \"by its text\" { same(\"\${worn(1)}\", \"1\") }",
+    "        then \"t\" { topped() == 1 }",
+    "        then \"a\" { kept() == null }",
+    "        then \"b\" { is_locked() }",
+    "        then \"c\" { turned() == null }",
+    "    }",
+    "}",
+    "",
+].join("\n")
+
+/// The package `app`, its files `files`, beside a prelude and a library of tests that declare what a case may read.
+fn laid(files: Map<string, string>) {
+    let world: Map<string, Map<string, string>> = {
+        "app": files,
+        PRELUDE: {"src/prelude.av": "export fn println(s: string) {}\n"},
+        TEST: {
+            "src/test.av": "export use part.{spec, given, then, same}\n",
+            "src/part/part.av": "export fn spec() {}\n\nexport fn given() {}\n\nexport fn then() {}\n\nexport fn same() {}\n",
+        },
+    }
+    for name, held in world {
+        for path, text in held { ctx.engine.buffered(EnginePlace.Package(name).at(path), text) }
+        AvraPackage { name: name }.list(
+            AvraSources { root: "src", paths: held.keys().filter(it.ends_with(".av")) },
+        )
+    }
+}
+
+/// The lines the page of `name` shows it used by.
+fn shown(name: string) -> string {
+    let d? = AvraDocsLooked
+        .One("app")
+        .files()
+        .flat_map((f) -> docs_in(f).declared)
+        .find(it.name == name) else { return "no ${name}" }
+    let c? = case_shown("app", d) else { return "none" }
+    c.uses.concat(c.lines).join("\n")
+}
+
+const SOURCES: Map<string, string> = {
+    "src/top.av": "export fn topped() -> int { 1 }\n",
+    "src/lib/lib.av": LIB,
+    "src/worn/worn.av": DEEP,
+}
+
+const SHUT: string = "use @app.lib.{shut}\nthen \"shuts by a number too\" { shut(400) == 400 }"
+
+spec "the case a page shows" {
+    then "is the shortest that reads nothing beside it, with what brings in the names it reads" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid({..SOURCES, "src/tests/a_spec.av": SPEC})
+        all_of(
+            [
+                same(shown("shut"), SHUT.replace("@app", "app")),
+                same(
+                    shown("locked"),
+                    "use app.lib.{locked as is_locked}\nthen \"b\" { is_locked() }",
+                ),
+                same(
+                    shown("oiled"),
+                    "use app.lib.{shut}\nuse app.worn.{oiled}\nthen \"is oiled as well as any other door is\" { shut(oiled(2)) == 2 }",
+                ),
+                same(
+                    shown("worn"),
+                    "use app.worn.{worn}\nthen \"by its text\" { same(\"\${worn(1)}\", \"1\") }",
+                ),
+            ],
+        )
+    }
+    then "is none where no case shows the name, its doc shows a program, or it is kept" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid({..SOURCES, "src/tests/a_spec.av": SPEC})
+        same(["lone", "turned", "kept"].map(shown).join(" "), "none none none")
+    }
+    then "is none where each case is about another name, or brings in more than one beside it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid({..SOURCES, "src/tests/a_spec.av": SPEC})
+        same(shown("Key"), "none")
+    }
+    then "is one about the name where the file or its spec is called by it" {
+        let by = (path: string, title: string) -> {
+            ctx engine = Engine.opened(memory_store(), definitions())
+            laid(
+                {
+                    ..SOURCES,
+                    path: "use worn.{oiled, worn}\n\nspec \"${title}\" {\n    then \"a\" { worn(oiled(1)) == 1 }\n}\n",
+                },
+            )
+            if shown("oiled") == "none" { "none" } else { "shown" }
+        }
+        same(
+            [
+                by("src/tests/a_spec.av", "it"),
+                by("src/tests/oiled_far_spec.av", "it"),
+                by("src/tests/a_spec.av", "oiled, twice"),
+            ].join(" "),
+            "none shown shown",
+        )
+    }
+    then "is what a release holds of the specs, where it holds none" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid({..SOURCES, "src/tests/a_spec.av": SPEC})
+        let held = cases_written("app") ?? ""
+        let before = ["shut", "locked", "oiled", "Key", "lone"].map(shown)
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid({..SOURCES, CASES: held})
+        same(["shut", "locked", "oiled", "Key", "lone"].map(shown).join("\n"), before.join("\n"))
+    }
+}

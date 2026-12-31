@@ -1,5 +1,6 @@
 //! DOCUMENTATION AS A READER READS IT, in Markdown: what an address names, and what the compiler says of a mistake. The facts are the
 //! store's; this words them.
+use @std.avra.features.declarations.docs_cases.{AvraDocsCase, case_shown}
 use @std.avra.features.declarations.docs_found.{
     LIKE,
     AvraDocsFile,
@@ -17,6 +18,7 @@ use @std.avra.features.declarations.documented.{
     AvraDocumentedMember,
     first_said,
 }
+use @std.avra.features.declarations.shown.{AvraShownOutcome, OPENS, outcome_of}
 use @std.avra.features.manifest.kinds.{AvraManifestKind}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.read.{AvraManifestTool, rows_in}
@@ -31,7 +33,7 @@ use @std.avra.package.{AvraPackage}
 use @std.avra.package_names.{AvraPackageName}
 use @std.avra.spelling.{named_few, nearest_first, slips_of}
 use @std.avra.voices.{AvraVoiceRow, avra_voice, avra_voices}
-use @std.json.{Json, field, to_text}
+use @std.json.{Field, Json, field, to_text}
 use @std.path.{dir_of, stem_of}
 use @std.process.{ProcessError, Tool, tool, tool_from_env}
 use @std.text.{text_before}
@@ -42,6 +44,9 @@ const LINED: int = 40
 
 /// How many names a page says of one module or file.
 const NAMED: int = 16
+
+/// What ends a program a doc shows.
+const FENCE: string = "```"
 
 /// The columns a page keeps to.
 const COLUMNS: int = 100
@@ -115,7 +120,7 @@ export fn page_told(me: AvraPackage) -> List<string> {
     let opening = opening_words(me, files)
     let tools = me.manifest().tools()
     ["# ${me.name}", ""]
-        .concat(if opening.is_empty() { [] } else { opening.concat([""]) })
+        .concat(if opening.is_empty() { [] } else { held_told(opening).concat([""]) })
         .concat(shared_told(me.name, files, opening))
         .concat(
             if tools.is_empty() { [] } else { ["## Programs it may run", ""].concat(tools.map(tool_told)) },
@@ -138,7 +143,7 @@ fn module_told(m: AvraDocsModule) -> List<string> {
     if m.files.length != 1 { return ["# ${named}", ""].concat(shared_told(named, m.files, [])) }
     let words = m.files[0].docs.words
     ["# ${named}", ""]
-        .concat(if words.is_empty() { [] } else { words.concat([""]) })
+        .concat(if words.is_empty() { [] } else { held_told(words).concat([""]) })
         .concat(lines_told(shared(m.files[0])))
 }
 
@@ -202,8 +207,41 @@ fn declaration_told(t: AvraDocsTold, own: AvraPackageName?) -> List<string> {
     let body = if d.members.is_empty() { [d.signature] } else { ["${d.signature} {"].concat(d.members.flat_map((m) -> member_told(m, "    "))).concat(["}"]) }
     ["# ${d.name}", ""]
         .concat(coded(brought.concat(d.marks).concat(body)))
-        .concat(if d.doc.is_empty() { [] } else { d.doc.concat([""]) })
+        .concat(if d.doc.is_empty() { [] } else { held_told(d.doc).concat([""]) })
+        .concat(case_told(case_shown(t.package, d)))
         .concat(t.impls.filter(!it.methods.is_empty()).flat_map(impl_told))
+}
+
+/// The case `c` that shows a name used, in a file of specs as a reader writes one; nothing where none does.
+fn case_told(c: AvraDocsCase?) -> List<string> {
+    if c == null { return [] }
+    ["Used so, by a case of its package's specs:", ""].concat(coded([..c!.uses, "", ..c!.lines]))
+}
+
+/// The doc `doc`, and after each program it shows what `avra test` holds that program to.
+fn held_told(doc: List<string>) -> List<string> {
+    mut out: List<string> = []
+    mut held: string? = null
+    for l in doc {
+        out.push(l)
+        if held != null && l == FENCE {
+            out.push("(${held!})")
+            held = null
+        }
+        let words = l.strip_prefix(OPENS)
+        if words != null { held = held_to(outcome_of(words!)) }
+    }
+    out
+}
+
+/// What a program that says it comes to `outcome` is held to.
+fn held_to(outcome: AvraShownOutcome) -> string {
+    match outcome {
+        .Builds -> "`avra test` holds it to build",
+        .Answers(text) -> "`avra test` runs it, and holds it to print `${text}`",
+        .Refuses(kind) -> "`avra test` holds it to be refused, `${kind}`",
+        .Unsaid(_) -> "no test holds it: its fence says no outcome",
+    }
 }
 
 /// The module a `use` in the package `own` finds `t` in: its own is named from its sources, any other by its package first.
@@ -416,8 +454,19 @@ fn declared_json(package: AvraPackageName, d: AvraDocumented, impls: List<AvraDo
             field("package", Json.Str(package)),
             field("members", Json.Arr(d.members.concat(d.parts).map(written_json))),
             field("fns", Json.Arr(impls.flat_map(it.methods).map(written_json))),
-        ],
+        ].concat(case_json(case_shown(package, d))),
     )
+}
+
+/// The case `c` that shows a name used, as a field: the lines that bring in what it reads, and its own; none where none does.
+fn case_json(c: AvraDocsCase?) -> List<Field> {
+    if c == null { return [] }
+    [
+        field(
+            "case",
+            Json.Obj([field("uses", prose_json(c!.uses)), field("lines", prose_json(c!.lines))]),
+        ),
+    ]
 }
 
 /// A member under the address of what holds it.

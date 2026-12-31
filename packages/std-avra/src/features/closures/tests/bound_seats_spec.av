@@ -1,0 +1,157 @@
+// EVERY SEAT TAKES A VALUE BY WHATEVER NAME IT WAS BOUND: a value named by a pattern, a loop, a `catch`, a lambda or a `let`
+// fills a seat its type fits, one with a default and one with none alike, whatever that type is.
+use @std.test.{same}
+use tests.prelude_support.{checked_beside, said_by_check}
+
+/// A type a seat is of, what stands in a defaulted seat of it where nothing is handed, and whether that may be absent.
+type Of = { of: string, left: string, absent: bool = false }
+
+const TYPES: List<Of> = [
+    Of { of: "L?", left: "null", absent: true },
+    Of { of: "int?", left: "null", absent: true },
+    Of { of: "string?", left: "null", absent: true },
+    Of { of: "List<int>?", left: "null", absent: true },
+    Of { of: "Maybe?", left: "null", absent: true },
+    Of { of: "L", left: "L { n: 9 }" },
+    Of { of: "Result<int, string>", left: ".Ok(9)" },
+    Of { of: "int or string", left: "9" },
+    Of { of: "dyn Told", left: "L { n: 9 }" },
+    Of { of: "fn(int) -> int", left: "(x) -> x" },
+]
+
+/// Each way a value is bound to the name `s`, `USE` standing where the name is read: a fn's body, given the value as `v`.
+const BINDERS: List<string> = [
+    "let s = made(v)\n    USE",
+    "match handed(v) { .Ok(s) -> USE, .Err(_) -> 0 }",
+    "match handed(v) {\n        .Ok(s) -> { USE }\n        .Err(_) -> 0\n    }",
+    "match failed(v) { .Ok(_) -> 0, .Err(s) -> USE }",
+    "match wrapped(v) { .One(s) -> USE, .None -> 0 }",
+    "match boxed(v) { H { s } -> USE }",
+    "match listed(v) { [s] -> USE, _ -> 0 }",
+    "match nested(v) { .Ok(H { s }) -> USE, .Err(_) -> 0 }",
+    "if handed(v) is .Ok(s) { USE } else { 0 }",
+    "if wrapped(v) is .One(s) { USE } else { 0 }",
+    "let H { s } = boxed(v)\n    USE",
+    "let s = handed(v) catch _ -> return 0\n    USE",
+    "for s in listed(v) { return USE }\n    0",
+    "[USE for s in listed(v)].length",
+    "failed(v) catch s -> USE",
+    "listed(v).map((s) -> USE).length",
+    "through(v) { s -> USE }",
+]
+
+/// Each seat the name `s` is handed to.
+const SEATS: List<string> = [
+    "plain(s)",
+    "left(s)",
+    "left(on: s)",
+    "second(1, s)",
+    "second(on: s)",
+    "past(1, 2, on: s)",
+    "beside(\"g\", s)",
+    "plain(kept(s))",
+    "L { n: 1 }.shown(s)",
+    "L.stood(s)",
+    "plain(F { on: s }.on)",
+    "plain(D { on: s }.on)",
+    "plain((D {} with { on: s }).on)",
+    "gathered(s)",
+    "wide(E.One(s))",
+    "held()(s)",
+]
+
+/// Seats of a type parameter that may be absent, handed the name `s`.
+const OPEN_SEATS: List<string> = ["plain(open(s))", "plain(open_left(s))"]
+
+/// What every fn of the table reads, over a value of `t`.
+fn beneath(t: Of) -> string {
+    let seat = "on: ${t.of} = ${t.left}"
+    [
+        "alias Maybe = string?",
+        "trait Told { fn told() -> int }",
+        "type L = { n: int }",
+        "impl Told for L { fn told() -> int { self.n } }",
+        "type H = { s: ${t.of} }",
+        "type F = { on: ${t.of} }",
+        "type D = { ${seat} }",
+        "enum E { One(s: ${t.of}), None }",
+        "impl L {\n    fn shown(${seat}) -> int { self.n }\n    static fn stood(${seat}) -> int { 1 }\n}",
+        "fn plain(on: ${t.of}) -> int { 1 }",
+        "fn left(${seat}) -> int { 1 }",
+        "fn second(a: int = 1, ${seat}) -> int { a }",
+        "fn past(..xs: List<int>, ${seat}) -> int { xs.length }",
+        "fn beside<U>(more: U, ${seat}) -> int { 1 }",
+        "fn kept(${seat}) -> ${t.of} { on }",
+        "fn open<U>(on: U?) -> U? { on }",
+        "fn open_left<U>(on: U? = null) -> U? { on }",
+        "fn gathered(..on: List<${t.of}>) -> int { on.length }",
+        "fn wide(on: E) -> int { 1 }",
+        "fn held() -> fn(${t.of}) -> int { plain }",
+        "fn made(v: ${t.of}) -> ${t.of} { v }",
+        "fn handed(v: ${t.of}) -> Result<${t.of}, string> { .Ok(v) }",
+        "fn failed(v: ${t.of}) -> Result<int, ${t.of}> { .Err(v) }",
+        "fn wrapped(v: ${t.of}) -> E { E.One(v) }",
+        "fn boxed(v: ${t.of}) -> H { H { s: v } }",
+        "fn nested(v: ${t.of}) -> Result<H, string> { .Ok(H { s: v }) }",
+        "fn listed(v: ${t.of}) -> List<${t.of}> { [v] }",
+        "fn through(v: ${t.of}, f: fn(${t.of}) -> int) -> int { f(v) }",
+    ].join("\n")
+}
+
+/// The binder `b` of a value of `of`, its name handed to the seat `s`, past the name of the fn it is.
+fn cell(of: string, b: string, s: string) -> string { "(v: ${of}) -> int {\n    ${b.replace("USE", s)}\n}" }
+
+/// Every binder over every seat, each a fn of its own, over a value of `t`.
+fn grid(t: Of) -> string {
+    let seats = if t.absent { SEATS.concat(OPEN_SEATS) } else { SEATS }
+    let cells = [cell(t.of, b, s) for b in BINDERS for s in seats]
+    "${beneath(t)}\n${["fn at_${i}${c}" for i, c in cells].join("\n")}\n"
+}
+
+/// Each binder and seat of the table over a seat of `t` that a check does not refuse where the value bound is of `given`.
+fn taken(t: Of, given: string) -> string {
+    let wide = beneath(t with { of: given })
+    let makers = wide.substring(wide.index_of("fn made("), wide.length)
+    let sure = beneath(t)
+    let held = sure
+        .substring(0, sure.index_of("fn made("))
+        .replace("type H = { s: ${t.of} }", "type H = { s: ${given} }")
+    let named = makers.replace("-> E { E.One(v) }", "-> G { G.One(v) }")
+    let head = "${held}enum G { One(s: ${given}), None }\n${named}\n"
+    let cells = [cell(given, b, s) for b in BINDERS for s in SEATS]
+    mut text = head
+    mut ends: List<int> = []
+    for i, c in cells {
+        text = "${text}fn at_${i}${c}\n"
+        ends.push(text.length)
+    }
+    let refused = checked_beside(text).map((s) -> s.span.from)
+    [cells[i] for i in 0..cells.length if !refused.any((r) -> r < ends[i] && r >= if i == 0 { head.length } else { ends[i - 1] })]
+        .join("\n")
+}
+
+spec "a seat takes a value by whatever name it was bound" {
+    then "no binder is refused at any seat of its type, by a check" {
+        same([t.of for t in TYPES if said_by_check(grid(t)) != "none"].join(", "), "")
+    }
+    then "a value that may be absent is refused at every seat that is not, by whatever name it was bound" {
+        same(
+            "${taken(Of { of: "L", left: "L { n: 9 }" }, "L?")}${taken(Of { of: "int", left: "9" }, "int?")}",
+            "",
+        )
+    }
+    then "a value of another type is refused at every seat, by whatever name it was bound" {
+        same(taken(Of { of: "string", left: "\"d\"" }, "int"), "")
+    }
+    then "it is refused once, where it is handed over, and as what it is" {
+        let said = (seat: string) -> checked_beside(
+            "type L = { n: int }\nfn maybe() -> Result<L?, string> { .Ok(null) }\nfn plain(on: L) -> int { on.n }\nfn left(on: L = L { n: 9 }) -> int { on.n }\nfn at() -> int { match maybe() { .Ok(s) -> ${seat}, .Err(_) -> 0 } }\n",
+        )
+            .map((s) -> "${s.voice.said}")
+            .join(" / ")
+        same(
+            "${said("plain(s)")}\n${said("left(s)")}",
+            "this is `L?`, and `L` is wanted here — the two cannot be one\nthis is `L?`, and `L` is wanted here — the two cannot be one",
+        )
+    }
+}

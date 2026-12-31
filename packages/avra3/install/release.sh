@@ -36,9 +36,10 @@ fi
 # as it stands, with no key and no address in it: the archive is one, whoever signs its list
 cp "$here/install.sh" "$laid/install.sh"
 
-# the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships
+# the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships; what its docs show
+# of its specs, which it holds none of, is read in the checkout
 cp -R "$tree/packages/pack" "$tree/packages/dev" "$laid/packages/"
-AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages" link=shipped
+AVRA_MACHINE_STORE_DIR="$laid/store" AVRA_STD_SPECS="$tree/packages" "$laid/bin/avra" build "$laid/packages" link=shipped
 # the dev server, which `avra dev` runs, stands beside the compiler; AVRA_ALONE: nothing writes to the store once it is built
 cp "$(AVRA_ALONE=1 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages/dev" link=whole | tail -1)" "$laid/bin/avra-dev"
 rm -rf "$laid/store" "$laid/packages/pack" "$laid/packages/dev"
