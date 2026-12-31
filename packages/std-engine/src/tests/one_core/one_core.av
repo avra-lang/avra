@@ -1,0 +1,115 @@
+// What each question of a wave reads of a whole package is worked out by one core, while every other waits for it and takes what it
+// kept; and a core that has the turn at it gives it up before it waits for anything, so one that has what it waits for, and asks for
+// the same, is never waited for in vain.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.engine.turn.{EngineTurns}
+use @std.engine.wall.{EngineWaited}
+use @std.io.{opened_for_append, removed_tree, this_process}
+use @std.test.{must}
+use @std.time.{ms, now_ms, sleep}
+
+extern fn setenv(name: string, value: string, over: i32) -> i32
+
+extern fn unsetenv(name: string) -> i32
+
+@Encoded
+type Number = { n: int }
+
+/// How many cores there are, each handed one piece, and how many parts the whole has.
+const CORES: int = 4
+
+const PARTS: int = 20
+
+fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: n }.saved() }.keyed() }
+
+fn told(e: Engine, query: string, n: int) -> int { Number.from_saved(e.asked(asking(query, n)))!.n }
+
+fn defined(query: string, run: fn(Engine, int) -> int) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Number { n: run(e, Number.from_saved(a)!.n) }.saved(),
+    }
+}
+
+/// Pieces that each read a whole of `PARTS` slow parts, worked out in the turn `turns` over the store at `path`: whether each is
+/// right, and how often the whole and its parts were worked out in every process together.
+fn shared_whole(path: string, turns: EngineTurns) -> string {
+    let part = defined(
+        "part",
+        (_e, i) -> {
+            sleep(ms(10))
+            i
+        },
+    )
+    let whole = defined(
+        "whole",
+        (e, _n) -> (0..PARTS).fold(0, (sum, i) -> sum + told(e, "part", i)),
+    ) with { turns: turns }
+    let piece = defined("piece", (e, n) -> n + told(e, "whole", 0))
+    let e = Engine.opened(disk_store(EnginePath(path)), [part, whole, piece])
+    e.sharing.alone.set(false)
+    e.sharing.least.set(0)
+    e.worked_ahead(piece, [asking("piece", n) for n in 0..CORES], CORES)
+    let right = (0..CORES).all(told(e, "piece", it) == it + PARTS * (PARTS - 1) / 2)
+    let done = e.work_done()
+    let times = (query: string) -> done.find(it.of == query)?.computed ?? 0
+    "${if right { "right" } else { "WRONG" }}, forked ${e.waves.get()}, the whole ${if times("whole") == 1 { "once" } else { "again" }}, its parts ${if times("part") == PARTS { "once" } else { "again" }}"
+}
+
+/// Two pieces over the store at `path`: one asks for the whole, which waits for a file as it is worked out; the other has that file by
+/// then, and asks for the whole before it lets go of it. Whether both are answered.
+fn held_across(path: string) -> string {
+    let file = "${path}.held"
+    let has = Cell.new(false)
+    let whole = defined(
+        "whole",
+        (e, _n) -> {
+            sleep(ms(200))
+            if !has.get() {
+                e.waited(
+                    EngineWaited.Tools,
+                    () -> {
+                        let lock = must(opened_for_append(file))
+                        let _ = must(lock.held())
+                        let _ = must(lock.closed())
+                    },
+                )
+            }
+            7
+        },
+    ) with { turns: EngineTurns.Core }
+    let piece = defined(
+        "piece",
+        (e, n) -> {
+            if n == 0 { return told(e, "whole", 0) }
+            sleep(ms(50))
+            let lock = must(opened_for_append(file))
+            let _ = must(lock.held())
+            has.set(true)
+            let answer = told(e, "whole", 0)
+            let _ = must(lock.closed())
+            answer + n
+        },
+    )
+    let e = Engine.opened(disk_store(EnginePath(path)), [whole, piece])
+    e.sharing.alone.set(false)
+    e.sharing.least.set(0)
+    e.worked_ahead(piece, [asking("piece", n) for n in 0..2], 2)
+    "${told(e, "piece", 0)} ${told(e, "piece", 1)}, forked ${e.waves.get()}"
+}
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-one-core-${this_process()}-${now_ms()}" }
+
+let _ = setenv("AVRA_WORK_AHEAD_CORES", "${CORES}", 1)
+let _ = unsetenv("AVRA_JOBS")
+println("in nobody's turn: ${shared_whole("${run_base()}/none", EngineTurns.None)}")
+println("in a core's turn: ${shared_whole("${run_base()}/core", EngineTurns.Core)}")
+println("waiting for who waits: ${held_across("${run_base()}/held")}")
+let _ = must(removed_tree(run_base()))

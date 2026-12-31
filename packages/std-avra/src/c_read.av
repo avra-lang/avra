@@ -9,15 +9,16 @@ use @std.c.{CDecl, CPackage, CRefusal, CWay}
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.ir.{rt_sig_of}
+use c_untold.{AvraCUntold}
 use features.manifest.holes.{environment, hole_filled}
 use features.manifest.shape.{AvraManifestRead}
 use items.{AvraSourceFile}
 use package.{AvraPackage, STD_PREFIX}
 
 /// What a package's C declares of the fns its files leave to C, and each header of it that could not be read, and why.
-/// `named` says its manifest names the headers, so a fn none of them declares is known to none.
+/// `named` says its manifest names the headers, so a fn none of them declares is known to none. `untold` is why its C was read by nobody.
 @Encoded
-export type AvraCRead = { declared: List<CDecl> = [], unread: Map<string, string> = {}, named: bool = false }
+export type AvraCRead = { declared: List<CDecl> = [], unread: Map<string, string> = {}, named: bool = false, untold: AvraCUntold? = null }
 
 /// What is known of a fn left to C: what C declares it, that no header named declares it, or nothing.
 export enum AvraCSaid {
@@ -42,8 +43,8 @@ export impl AvraPackage {
     /// The fns the file `f` leaves to C: each it leaves to the host but the runtime's own, which its row holds.
     fn left_to_c(f: AvraSourceFile) -> List<string> { self.hosts(f).filter(rt_sig_of(it) == null) }
 
-    /// What this package's C declares of the fns its files leave to C: nothing where no C compiler stands, or its manifest
-    /// names what this machine does not set.
+    /// What this package's C declares of the fns its files leave to C: nothing where no C compiler reads it, or its manifest
+    /// names what this machine does not set. The C that comes with the compiler ships compiled, and wants none.
     @question
     fn c_read() -> AvraCRead {
         let names = self.sources().flat_map(self.left_to_c).distinct()
@@ -56,7 +57,16 @@ export impl AvraPackage {
         for word in if said.is_empty() { c.files().filter(it.ends_with(".c")) } else { said } {
             match c.declared(word, names) {
                 .Ok(found) -> { declared = declared.concat(found) },
-                .Err(.NoClang) -> { return AvraCRead {} },
+                .Err(.NoClang) -> {
+                    return AvraCRead {
+                        untold: if way.shipped { null } else { AvraCUntold.Absent(word) },
+                    }
+                },
+                .Err(.Unasked(clang, why)) -> {
+                    return AvraCRead {
+                        untold: AvraCUntold.Fails(CRefusal.Unasked(clang, why).describe().message),
+                    }
+                },
                 .Err(e) -> { unread.set(word, e.describe().message) },
             }
         }

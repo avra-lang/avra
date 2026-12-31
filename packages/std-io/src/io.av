@@ -1,6 +1,7 @@
 //! @std.io — the host's streams, files and environment, as values.
 //!
-//! Printing is the prelude's (`println`/`eprintln`, no `use`). A file
+//! Printing is the prelude's (`println`/`eprintln`, no `use`); octets go
+//! to the standard output by `stdout.write(bytes)`. A file
 //! is read whole (`read_text`) or written whole (`write_text` — through a sibling
 //! temp file and a rename, so a reader never sees half of it). A
 //! directory is listed in byte order (`list_dir`), made along its
@@ -83,8 +84,42 @@ extern fn avra_fd_write(fd: int, bytes: Bytes, from: int) -> int
 extern fn avra_utf8_bad_at(b: Bytes) -> int
 extern fn avra_host_env(name: string) -> string
 extern fn avra_errno_text(err: int) -> string
+extern fn avra_errno_again() -> int
+extern fn avra_fiber_park_fd(fd: int, writable: int, timeout_ms: int) -> int
 
 // ── Streams ─────────────────────────────────────────────────────
+
+/// A stream this process was handed by whoever started it, by its descriptor.
+export type Stream = { name: string, fd: int }
+
+/// The standard output, for octets: `stdout.write(bytes)` writes bytes to stdout as they are — an image, a tar, text with
+/// no line's end after it — in order with the lines `println` prints there.
+export const stdout: Stream = Stream { name: "the standard output", fd: 1 }
+
+/// The standard error, for octets, in order with the lines `eprintln` prints there.
+export const stderr: Stream = Stream { name: "the standard error", fd: 2 }
+
+impl Stream {
+    /// Write `bytes` to this stream, stdout or stderr, whole and as they are: `stdout.write(octets)` for binary,
+    /// `stdout.write("text".bytes())` to print text without a newline. Answers how many went, once the host has them all,
+    /// waiting while a slow reader leaves no room. Where the reader is gone the host ends the
+    /// program, as it does one that prints a line; a program that lets that signal pass is told so here.
+    ///
+    /// Nothing is held back by a printed line — each is with the host once `println` returns — so what is written after one
+    /// stands after it.
+    fn write(bytes: Bytes) -> Result<int, IoError> {
+        mut at = 0
+        while at < bytes.length {
+            let put = avra_fd_write(self.fd, bytes, at)
+            if put == 0 - avra_errno_again() {
+                let _ = avra_fiber_park_fd(self.fd, 1, -1)
+            } else {
+                at = at + done(self.name, put)?
+            }
+        }
+        at
+    }
+}
 
 // ── Refusals ────────────────────────────────────────────────────
 

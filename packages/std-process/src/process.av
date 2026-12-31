@@ -13,7 +13,7 @@
 //! An exit is a VERDICT, never a count: `run()` judges it by
 //! `ok_exits`, `outcome()` reads it. No verb here takes a command
 //! string, so there is no shell to inject.
-use @std.time.{Duration, host_ms, now_ns, secs}
+use @std.time.{Duration, host_ms, ms, now_ns, secs}
 use @std.errors.{Error, ErrorInfo, info}
 use @std.text.{nul_at}
 use @std.io.{env}
@@ -747,13 +747,8 @@ impl Command {
 
 impl Child {
     /// One turn of the pump. Answers whether the child is gone AND both
-    /// ends are at EOF.
-    mut fn pump(ms: int) -> bool { self.took(ticked(self.stage, ms)) }
-
-    /// The pump's turn for a CLEANUP: the wait held in the row, which no
-    /// `within` the cleanup writes may cut short of the child's end — a
-    /// cut between TERM and KILL leaves the child running.
-    mut fn pump_held(ms: int) -> bool { self.took(held(self.stage, ms)) }
+    /// ends are at EOF. Of a child that is, nothing more comes: no turn waits for it.
+    mut fn pump(ms: int) -> bool { self.done() || self.took(ticked(self.stage, ms)) }
 
     /// The stage as a turn left it; whether the child is done.
     mut fn took(t: Stage) -> bool {
@@ -796,14 +791,14 @@ impl Child {
         mut errs = 0
         while true {
             let gone = self.pump(asked_within(ready, left(deadline)))
-            if self.satisfied(ready, outs, errs) { return host_ms() - began }
+            if self.satisfied(ready, outs, errs, deadline) { return host_ms() - began }
             if capped(self.stage) { fail self.stopped_over() }
             outs = self.stage.out.count()
             errs = self.stage.err.count()
             waited = host_ms() - began
             if gone && !(ready is .Exit) || host_ms() >= deadline {
                 let partial = self.said()
-                self.stop()
+                self.seen_off()
                 fail ProcessError.NotReady(waited, partial)
             }
         }
@@ -813,18 +808,20 @@ impl Child {
     /// The child stopped for having said more than its command's bound, and why.
     mut fn stopped_over() -> ProcessError {
         let why = broken(self.command, self.stage with { truncated: true })
-        self.stop()
+        self.seen_off()
         why
     }
 
     /// Whether the sign shows. A line is looked for in what landed from the `outs`-th and `errs`-th landing on: the
-    /// ones before were looked through.
-    fn satisfied(ready: Ready, outs: int, errs: int) -> bool {
+    /// ones before were looked through. A probe has what is left until `deadline` to answer.
+    fn satisfied(ready: Ready, outs: int, errs: int, deadline: int) -> bool {
         match ready {
             .Started -> true,
             .Exit -> avra_proc_reap(self.stage.h) != 0,
             .Line(p) -> self.stage.out.shows(p.bytes(), outs) || self.stage.err.shows(p.bytes(), errs),
-            .Exec(probe) -> probe_clean(probe),
+            .Exec(probe) -> probe_clean(
+                probe with { timeout: ms(sooner(timeout_ms(probe.timeout), left(deadline))) },
+            ),
         }
     }
 
@@ -878,7 +875,7 @@ impl Child {
         if capped(self.stage) { fail self.stopped_over() }
         if !gone {
             let partial = self.said() with { truncated: true }
-            self.stop()
+            self.seen_off()
             fail ProcessError.TimedOut(deadline, partial)
         }
         self.ended_with(began)
@@ -888,29 +885,6 @@ impl Child {
     /// front of a child stands between it and nobody.
     fn relayed(s: Sig) {
         let _ = avra_proc_relay(self.stage.h, sig_kind(s))
-    }
-
-    /// The child ended: TERM to its tree, `stop_grace`, then KILL — and
-    /// the exit it met. The handle is released.
-    mut fn stop() -> Exit {
-        if self.ended != null { return self.ended!.exit }
-        let began = host_ms()
-        let _ = avra_proc_signal(self.stage.h, sigterm, 1)
-        self.until_gone(self.command.stop_grace.ms())
-        if self.tree_stands() {
-            let _ = avra_proc_signal(self.stage.h, sigkill, 1)
-            self.until_gone(self.command.stop_grace.ms())
-        }
-        self.ended_with(began).exit
-    }
-
-    /// Ticks until the child is reaped and its tree gone, or `ms` pass.
-    mut fn until_gone(ms: int) {
-        let deadline = host_ms() + ms
-        let _ = self.pump_held(0)
-        while self.tree_stands() && host_ms() < deadline {
-            let _ = self.pump_held(self.rested(left(deadline)))
-        }
     }
 
     fn pid() -> int {
@@ -1231,7 +1205,7 @@ fn graced(s: Stage, waited: bool, grace_ms: int) -> Stage {
 /// drain happened to land. Everything readable is swept here, once,
 /// before `stopped` can be answered; a caller only ever sees a gone
 /// child whose streams are dry.
-fn ticked(s: Stage, ms: int) -> Stage { turned(s, heard_within(s.h, ms)) }
+fn ticked(s: Stage, ms: int) -> Stage { turned(s, heard_within(s, ms)) }
 
 /// A turn whose wait holds the thread in the row: a cleanup's.
 fn held(s: Stage, ms: int) -> Stage { turned(s, avra_proc_ready(s.h, ms)) }
@@ -1246,22 +1220,29 @@ fn turned(s: Stage, ready: int) -> Stage {
 /// WHAT IS READY, heard within `ms` (-1: until something is). Asked at
 /// once; when nothing is, the task PARKS in the scheduler on the
 /// stage's watched descriptors and its deadline, so the wait ends at
-/// its first event and every other task runs while it lasts. A stage
-/// whose end no descriptor announces waits in the row, which bounds
-/// that wait itself.
-fn heard_within(h: int, ms: int) -> int {
-    let now = avra_proc_ready(h, 0)
-    if stirred(now) || ms == 0 { return now }
-    let fds = [avra_proc_watched(h, w) for w in 0..4]
-    if avra_proc_unheard(h) != 0 || fds.all(it < 0) { return avra_proc_ready(h, ms) }
-    parked_on(fds, ms)
-    avra_proc_ready(h, 0)
+/// its first event and every other task runs while it lasts. A child
+/// whose end no descriptor announces is asked for it every `turn_ms`.
+fn heard_within(s: Stage, ms: int) -> int {
+    let now = avra_proc_ready(s.h, 0)
+    if stirred(s, now) || ms == 0 { return now }
+    let unheard = avra_proc_unheard(s.h) != 0
+    if unheard && avra_proc_reap(s.h) != 0 { return now }
+    let rest = if unheard { sooner(ms, turn_ms) } else { ms }
+    let fds = [if w == 0 && !s.owes() { -1 } else { avra_proc_watched(s.h, w) } for w in 0..4]
+    if rest < 0 && fds.all(it < 0) { return now }
+    parked_on(fds, rest)
+    avra_proc_ready(s.h, 0)
 }
 
-/// Whether a stream is ready — a child already gone stirs nothing, so
+impl Stage {
+    /// Whether its child is owed stdin. One owed none can be written to at any time, which is no event.
+    fn owes() -> bool { self.fed < self.feed.length }
+}
+
+/// Whether a stream the stage waits for is ready — a child already gone stirs nothing, so
 /// its standing bit never ends a wait.
-fn stirred(ready: int) -> bool {
-    has_bit(ready, ready_out) || has_bit(ready, ready_err) || has_bit(ready, ready_in)
+fn stirred(s: Stage, ready: int) -> bool {
+    has_bit(ready, ready_out) || has_bit(ready, ready_err) || s.owes() && has_bit(ready, ready_in)
 }
 
 /// The task parked until a watched descriptor turns ready or `ms`
@@ -1348,13 +1329,13 @@ fn left(deadline: int) -> int {
     if now >= deadline { 0 } else { deadline - now }
 }
 
+/// The shorter of two waits, where one below zero has no end.
+fn sooner(a: int, b: int) -> int { if a < 0 || b >= 0 && b < a { b } else { a } }
+
 /// A wait for a sign, as long as the sign lets it be: a probe is asked
 /// again every `probe_ms`, every other sign is an event the wait hears.
 fn asked_within(ready: Ready, ms: int) -> int {
-    match ready {
-        .Started or .Exit or .Line(_) -> ms,
-        .Exec(_) -> if ms < 0 || ms > probe_ms { probe_ms } else { ms },
-    }
+    match ready { .Started or .Exit or .Line(_) -> ms, .Exec(_) -> sooner(ms, probe_ms) }
 }
 
 /// Past its deadline, which is asked BEFORE any poll.
@@ -1390,7 +1371,7 @@ fn grace(s: Stage, grace_ms: int) -> Stage {
     // the whole floor for every command that had no holder at all.
     // Both questions, in the order they answer: is there time left,
     // and is anyone left to use it.
-    while host_ms() < until && still_held(g) {
+    while host_ms() < until && still_held(g) && !capped(g) {
         g = swept(ticked(g, left(until)))
     }
     let last = swept(g)

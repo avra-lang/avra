@@ -8,9 +8,29 @@ use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
 export const EXTERNS_SEAT: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("externs.seat"),
     law: "\${what} of `\${name}` is `\${ty}`, which C cannot read",
-    help: "C reads a word (`int`, `bool`, `float`, a width as `i32`), `string`, `Bytes`, `ptr`, one of those or none (`ptr?`), or a fn over words — pass a record's or a list's parts one at a time",
+    help: "C reads a word (`int`, `bool`, `float`, a width as `i32`), `string`, `Bytes`, `ptr`, or one of those or none (`ptr?`) — pass a record's or a list's parts one at a time",
     witness: "extern fn take(xs: List<int>)\n",
-    golden: "witness.av:1:20: error[externs.seat]: seat `xs` of `take` is `List<int>`, which C cannot read\n   |\n 1 | extern fn take(xs: List<int>)\n   |                    ^^^^^^^^^\n  = help: C reads a word (`int`, `bool`, `float`, a width as `i32`), `string`, `Bytes`, `ptr`, one of those or none (`ptr?`), or a fn over words — pass a record's or a list's parts one at a time",
+    golden: "witness.av:1:20: error[externs.seat]: seat `xs` of `take` is `List<int>`, which C cannot read\n   |\n 1 | extern fn take(xs: List<int>)\n   |                    ^^^^^^^^^\n  = help: C reads a word (`int`, `bool`, `float`, a width as `i32`), `string`, `Bytes`, `ptr`, or one of those or none (`ptr?`) — pass a record's or a list's parts one at a time",
+}
+
+/// An Avra fn is a box: its code beside what it closes over, called with that box. C calls an address and nothing beside it.
+@voice
+export const EXTERNS_CALLBACK: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("externs.callback"),
+    law: "seat `\${seat}` of `\${name}` is `\${ty}`, and no fn crosses to C or from it: Avra calls one with what it closes over, C by its address alone",
+    help: "\${fix}",
+    witness: "extern fn each(n: int, step: fn(int) -> int)\n",
+    golden: "witness.av:1:30: error[externs.callback]: seat `step` of `each` is `fn(int) -> int`, and no fn crosses to C or from it: Avra calls one with what it closes over, C by its address alone\n   |\n 1 | extern fn each(n: int, step: fn(int) -> int)\n   |                              ^^^^^^^^^^^^^^\n  = help: give C a fn it knows by name: write `extern fn step(…) { … }`, with a body, in the program's own package, and have a C file under its `src/c/` hand `step` to `each`",
+}
+
+/// What C hands a fn is a value: a cell of its own it hands by address, which a `ptr` holds.
+@voice
+export const EXTERNS_KEPT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("externs.kept"),
+    law: "seat `\${seat}` of `\${name}` is `mut`, and C calls `\${name}`: no write of its reaches C",
+    help: "drop `mut` and answer the new value, or take C's own address as `ptr`",
+    witness: "extern fn next(mut n: i32) -> int { n }\n",
+    golden: "witness.av:1:23: error[externs.kept]: seat `n` of `next` is `mut`, and C calls `next`: no write of its reaches C\n   |\n 1 | extern fn next(mut n: i32) -> int { n }\n   |                       ^^^\n  = help: drop `mut` and answer the new value, or take C's own address as `ptr`",
 }
 
 /// C declares its seats by place, and the names an `extern fn` writes are its reader's.
@@ -267,6 +287,19 @@ export fn extern_taken(name: string, owner: string) -> AvraVoice { EXTERNS_TAKEN
 
 /// Why C cannot read the seat `seat` of `name`, a `ty`.
 export fn extern_seat(seat: string, name: string, ty: string) -> AvraVoice { EXTERNS_SEAT.said({"what": "seat `${seat}`", "name": name, "ty": ty}) }
+
+/// Why the seat `seat` of `name`, a fn type `ty`, crosses in no way, and what does the same: `hosted` where C calls `name`.
+export fn extern_callback(seat: string, name: string, ty: string, hosted: bool) -> AvraVoice {
+    let fix = if hosted {
+        "take C's fn as `ptr`, and have a C file under this package's `src/c/` call it"
+    } else {
+        "give C a fn it knows by name: write `extern fn ${seat}(…) { … }`, with a body, in the program's own package, and have a C file under its `src/c/` hand `${seat}` to `${name}`"
+    }
+    EXTERNS_CALLBACK.said({"seat": seat, "name": name, "ty": ty, "fix": fix})
+}
+
+/// Why the seat `seat` of `name`, a fn C calls, is no `mut` one.
+export fn extern_kept(seat: string, name: string) -> AvraVoice { EXTERNS_KEPT.said({"seat": seat, "name": name}) }
 
 /// Why C cannot make the `ty` `name` answers.
 export fn extern_answer(name: string, ty: string) -> AvraVoice { EXTERNS_ANSWER.said({"name": name, "ty": ty}) }

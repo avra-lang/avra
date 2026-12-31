@@ -1,0 +1,72 @@
+// What a check says of a package's C by the clang that stands: one that refuses a word it is given is told as the fault it is, never
+// the header's; none at all is told too, where a build would need one; and a header is read by no word an older clang does not know.
+// By the compiler this test was made by, `CC` naming the machine's own clang behind a script, or nothing.
+use tested.{TestStand, standing}
+use @std.process.{cmd, inherited, tool, tool_from_env}
+use @std.test.{case_dir, must, write_file}
+use std_root.{STD_ROOT}
+
+/// What a check of a package under `header` says and whether it ends clean, `CC` naming a clang that runs `script` before it is
+/// itself; none where `script` is null.
+fn checked(header: string, script: string?) -> string {
+    let root = case_dir()
+    let at = standing()
+    let real = tool_from_env("CC", "clang").ok()?.path ?? "clang"
+    let clang = "${root}/clang"
+    if script != null {
+        write_file(
+            clang,
+            "#!/bin/sh\n[ \"$*\" = --version ] && exec ${real} --version\n${script!}\nexec ${real} \"$@\"\n",
+        )
+        let _ = must((cmd(must(tool("chmod")), ["755", clang])).run())
+    }
+    let dir = "${root}/p"
+    write_file(
+        "${dir}/avra.toml",
+        "[package]\nname = \"@o/p\"\nversion = \"0.0.1\"\n${if header.is_empty() { "" } else { "\n[link]\nheaders = [\"${header}\"]\n" }}",
+    )
+    write_file(
+        "${dir}/src/main.av",
+        "extern fn own_n(n: i32) -> i32\n\nprintln(\"\${own_n(1)}\")\n",
+    )
+    write_file("${dir}/src/c/n.h", "int own_n(int n);\n")
+    write_file("${dir}/src/c/bad.h", "int own_n(int n;\n")
+    write_file("${dir}/src/c/n.c", "int own_n(int n) { return n; }\n")
+    let env = inherited()
+        .with_var(STD_ROOT, at.std)
+        .with_var("CC", clang)
+        .with_var("AVRA_JOBS", "")
+        .with_var("AVRA_MACHINE_STORE_DIR", "${root}/store")
+    let o = must((cmd(must(tool(at.compiler)), ["check", dir]) with { env: env }).outcome())
+    let said = "${o.out.stdout}${o.out.stderr}"
+    "${if o.exit is .Clean { "clean" } else { "refused" }}: ${KINDS.filter((k) -> said.contains(k)).join(", ")}"
+}
+
+/// What a check may say of a package's C.
+const KINDS: List<string> = [
+    "warning[manifest.compiler_absent]",
+    "error[manifest.compiler_fails]",
+    "warning[manifest.compiler_fails]",
+    "error[manifest.header_unread]",
+    "unknown argument: '-ast-dump'",
+]
+
+/// A clang that knows no word `word`, as one says so.
+fn knows_no(word: string) -> string { "for a in \"$@\"; do [ \"$a\" = ${word} ] && { echo \"error: unknown argument: '${word}'\" >&2; exit 1; }; done" }
+
+spec "a package's C, by the clang that stands" {
+    then "a header is read by a clang that cannot skip a body" {
+        checked("src/c/n.h", knows_no("-skip-function-bodies")) == "clean: "
+    }
+    then "a clang that refuses a word it is given is what is told" {
+        checked("src/c/n.h", knows_no("-ast-dump")) == "refused: error[manifest.compiler_fails], unknown argument: '-ast-dump'"
+    }
+    then "and is warned of where no header is named" {
+        checked("", knows_no("-ast-dump")) == "clean: warning[manifest.compiler_fails], unknown argument: '-ast-dump'"
+    }
+    then "a header with a fault is what is told" { checked("src/c/bad.h", "") == "refused: error[manifest.header_unread]" }
+    then "where no clang stands a check says so of a header" {
+        checked("src/c/n.h", null) == "clean: warning[manifest.compiler_absent]"
+    }
+    then "and of a C file no header names" { checked("", null) == "clean: warning[manifest.compiler_absent]" }
+}

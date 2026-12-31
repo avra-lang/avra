@@ -4,6 +4,7 @@
 //!
 //! One that ended and that nobody has reaped still counts as one of the group. The machine's first process reaps it; where that
 //! one reaps nothing, as in a container begun without an init, a stop takes its whole grace.
+use @std.time.{host_ms}
 
 /// How long a wait for the tree of a child that is gone rests between two looks, in milliseconds.
 const TREE_LOOK_MS: int = 2
@@ -17,4 +18,41 @@ impl Child {
 
     /// How long a wait of at most `ms` rests: to the child's own end, else to the next look at what it left.
     fn rested(ms: int) -> int { if avra_proc_reap(self.stage.h) == 0 || ms < TREE_LOOK_MS { ms } else { TREE_LOOK_MS } }
+
+    /// The child ended: TERM to its tree, `stop_grace`, then KILL — and
+    /// the exit it met. The handle is released. Its turns hold the thread, so a cleanup may
+    /// call it: a cut between TERM and KILL would leave the child running.
+    mut fn stop() -> Exit { self.ending(held) }
+
+    /// The child ended as `stop` ends it, every other task running while it goes: for a caller
+    /// that stops the child itself where a cut takes it out of here.
+    mut fn seen_off() -> Exit { self.ending(ticked) }
+
+    /// The tree told, seen gone by turns of `turn`, and the child's ending taken.
+    mut fn ending(turn: fn(Stage, int) -> Stage) -> Exit {
+        if self.ended != null { return self.ended!.exit }
+        let began = host_ms()
+        let _ = avra_proc_signal(self.stage.h, sigterm, 1)
+        self.unheeded()
+        self.until_gone(self.command.stop_grace.ms(), turn)
+        if self.tree_stands() {
+            let _ = avra_proc_signal(self.stage.h, sigkill, 1)
+            self.until_gone(self.command.stop_grace.ms(), turn)
+        }
+        self.ended_with(began).exit
+    }
+
+    /// The streams nobody writes or reads any more let go: one left open would be ready at every look, and no wait would rest.
+    fn unheeded() {
+        let _ = avra_proc_shut(self.stage.h, 0)
+        if self.stage.out.over(self.stage.cap) { let _ = avra_proc_shut(self.stage.h, 1) }
+        if self.stage.err.over(self.stage.cap) { let _ = avra_proc_shut(self.stage.h, 2) }
+    }
+
+    /// Turns until the child is reaped and its tree gone, or `ms` pass.
+    mut fn until_gone(ms: int, turn: fn(Stage, int) -> Stage) {
+        let deadline = host_ms() + ms
+        self.stage = turn(self.stage, 0)
+        while self.tree_stands() && host_ms() < deadline { self.stage = turn(self.stage, self.rested(left(deadline))) }
+    }
 }
