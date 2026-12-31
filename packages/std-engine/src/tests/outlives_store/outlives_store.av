@@ -1,0 +1,65 @@
+// A core that outlives the process that forked it, as one of a build that was killed, writes a blob a sweep lets go of meanwhile: no
+// record is left whose file is gone.
+use @std.test.{write_file, must}
+use @std.engine.hash.{hashes_of}
+use @std.engine.store.{COPY_MOST, EngineDiskStore, EnginePath, disk_store}
+use @std.io.{exists, removed_tree, this_process}
+use @std.time.{now_ms}
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-outlives-${this_process()}-${now_ms()}" }
+
+/// A blob of its own file.
+fn big() -> Bytes { [i % 251 for i in 0..70000].bytes()! }
+
+/// The sweep `s` began taken on, nothing kept, until it is to be told anew what is where `once`, or can do no more: whether it was asked.
+fn swept_on(s: EngineDiskStore, once: bool) -> bool {
+    for _n in 0..100 {
+        match s.swept() {
+            .More -> {}
+            .Moved -> {
+                s.kept_through(hashes_of([]))
+                if once { return true }
+            }
+            .Done(_) or .Stands or .Unkept or .Short(_) -> { return false }
+        }
+    }
+    false
+}
+
+let dir = EnginePath("${run_base()}/store")
+let store = disk_store(dir)
+let group = avra_cores_group(1)
+let core = avra_cores_fork(group, -1)
+if core == 0 {
+    store.forked()
+    write_file("${run_base()}/begun", "")
+    while !exists("${run_base()}/go") { let _ = avra_fiber_park_fd(avra_cores_stop_fd(group), 0, 5) }
+    let _ = store.kept(big())
+    let _ = avra_cores_leave(group, core, 0, 0)
+}
+while !exists("${run_base()}/begun") { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, 0), 0, 5) }
+store.closed()
+let other = disk_store(dir)
+let _ = other.kept(big())
+other.closed()
+let sweep = disk_store(dir)
+sweep.sweeping(0, COPY_MOST)
+sweep.kept_through(hashes_of([]))
+let listed = swept_on(sweep, true)
+write_file("${run_base()}/go", "")
+while avra_cores_heard(group, 0) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, 0), 0, 50) }
+let _ = swept_on(sweep, false)
+sweep.closed()
+let after = disk_store(dir)
+println("listed to leave: ${listed}; blobs lost: ${after.lost_files().length}")
+after.closed()
+let _ = must(removed_tree(run_base()))
+
+extern fn avra_cores_group(count: int) -> int
+extern fn avra_cores_fork(group: int, serving: int) -> int
+extern fn avra_cores_leave(group: int, core: int, accepted: int, err: int) -> int
+extern fn avra_cores_stop_fd(group: int) -> int
+extern fn avra_cores_end_fd(group: int, core: int) -> int
+extern fn avra_cores_heard(group: int, core: int) -> int
+extern fn avra_fiber_park_fd(fd: int, events: int, timeout_ms: int) -> int

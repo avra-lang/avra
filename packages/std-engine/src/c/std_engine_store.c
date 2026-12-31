@@ -1206,8 +1206,8 @@ static Slot* table_slot(const Table* t, int64_t low) {
     return NULL;
 }
 
-/* The lock a blob's file is let go under, and taken up again under: its descriptor, or -1. */
-static int files_turn(Store* s) { return lock_taken(s->dir, "leaving/files", LOCK_EX); }
+/* The lock a blob's file is let go under, taken up again under, and recorded under: its descriptor, or -1. */
+static int files_turn(Store* s, int how) { return lock_taken(s->dir, "leaving/files", how); }
 
 /* The file of (high, low), which a list before this store's number says leaves, taken up again: said in every such list, so
    the sweep that comes to it lets it stand. */
@@ -1216,7 +1216,7 @@ static void file_taken_up(Store* s, int64_t high, int64_t low) {
     if (!at || !(at->at & 1)) return;
     char line[40];
     snprintf(line, sizeof line, "r %016llx%016llx\n", (unsigned long long)high, (unsigned long long)low);
-    int turn = files_turn(s);
+    int turn = files_turn(s, LOCK_EX);
     int64_t *all, count = numbers(s, &all);
     int said = turn >= 0;
     for (int64_t i = 0; i < count && all[i] < s->number; i++) if (list_written(s, all[i], line, 35) != 0 && errno != ENOENT) said = 0;
@@ -1262,6 +1262,16 @@ static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64
     return 0;
 }
 
+/* THE ONE WAY A RECORD OF A BLOB'S OWN FILE IS LAID: the file standing, under the turn no sweep lets one go in, shared by all who write. So a
+   file goes only where each record of it is known to have gone. 0, 1 where the file went before its turn, or -1. */
+static int file_recorded(Store* s, int64_t high, int64_t low, int64_t n) {
+    char file[1100];
+    blob_path(s, high, low, file, sizeof file);
+    int turn = files_turn(s, LOCK_SH), r = turn < 0 ? -1 : !file_whole(file, n) ? 1 : appended(s, high, low, NULL, n, OWN_FILE);
+    lock_let_go(turn);
+    return r;
+}
+
 static int64_t taken_in(Store* s);
 
 /* The hash of no octets. */
@@ -1274,9 +1284,8 @@ static int header_means(const uint8_t* record, int64_t high, int64_t low) {
     return word(record + 8) == high && word(record + 16) == low && (record_length(record) > 0 || ((uint64_t)high == EMPTY_HASH[0] && (uint64_t)low == EMPTY_HASH[1]));
 }
 
-/* Where the record of (high, low) lies, mapped: 0 where the store holds none to be read. One in a segment that left is
-   written again in this store's own, so what this store names outlives it; one whose segment went is looked for again in
-   what the sweep that took it wrote. */
+/* Where the record of (high, low) lies, mapped: 0 where none can be read. One in a segment that left is written again in this store's own, a
+   blob's file taken up first, so what this store names outlives it; one whose segment went is looked for in what the sweep that took it wrote. */
 static int record_found(Store* s, int64_t high, int64_t low, Slot* at) {
     for (int again = 0; again < 2;) {
         if (!found(s, low, at)) return 0;
@@ -1285,7 +1294,10 @@ static int record_found(Store* s, int64_t high, int64_t low, Slot* at) {
             if (!header_means(g->map + slot_offset(*at), high, low)) { slot_let_go(s, *at); continue; }
             if (!g->left || s->sweeping) return 1;
             const uint8_t* record = g->map + slot_offset(*at);
-            if (appended(s, high, low, record + HEADER, record_length(record), record_kind(record)) != 0) return 0;
+            int64_t n = record_length(record);
+            int laid = record_kind(record) != OWN_FILE ? appended(s, high, low, record + HEADER, n, record_kind(record))
+                                                       : file_stands(s, high, low, n) ? file_recorded(s, high, low, n) : -1;
+            if (laid != 0) return 0;
             return found(s, low, at) && record_mapped(&s->segments[slot_segment(*at)], slot_offset(*at));
         }
         if (segment_size(g) >= 0) return 0;
@@ -1314,8 +1326,9 @@ int64_t avra_engine_store_put(void* p, int64_t high, int64_t low, const uint8_t*
     if (avra_engine_store_contains(p, high, low) == 0) return 0;
     if (n < big) return appended(s, high, low, b, n, IN_SEGMENT);
     if (!s->sweeping) file_taken_up(s, high, low);
-    if (blob_written(s, high, low, b, n) != 0) return -1;
-    return appended(s, high, low, NULL, n, OWN_FILE);
+    int r = 1;
+    for (int tries = 0; r == 1 && tries < 4; tries++) r = blob_written(s, high, low, b, n) != 0 ? -1 : file_recorded(s, high, low, n);
+    return r == 0 ? 0 : -1;
 }
 
 static int64_t got_length, got_kind;
@@ -1912,10 +1925,11 @@ static int64_t files_left(Store* s) {
     return r == 0 ? count : -1;
 }
 
-/* Every file the list of `n` says leaves, and no build took up again, let go: none a record still names, the segments of `n` gone by
-   now. One whose segment leaves under a later number goes by the list of that one. A build takes one up under the lock held here. */
-static void files_gone(Store* s, int64_t n) {
-    int turn = files_turn(s);
+/* Every file the list of `n` says leaves, and no build took up again, let go: none a record still names, the segments of `n` gone by now and
+   what was written since taken in, by a process that holds no number too. One whose segment leaves under a later number goes by the list of
+   that one. A build takes one up, and records one, under the lock held here. How much was taken in. */
+static int64_t files_gone(Store* s, int64_t n) {
+    int turn = files_turn(s, LOCK_EX);
     int64_t length, high, low;
     char* list = turn < 0 ? NULL : list_read(s, n, &length);
     Table said = { 0 };
@@ -1923,6 +1937,7 @@ static void files_gone(Store* s, int64_t n) {
         *end = 0;
         if ((*line == 'b' || *line == 'r') && named_hash(line + 2, &high, &low)) table_put(NULL, &said, (Slot){ low, (line - list) << 1 | (*line == 'b') });
     }
+    int64_t since = said.used ? taken_in(s) : 0;
     for (int64_t i = 0; i < said.capacity; i++) {
         const Slot* v = &said.slots[i];
         Slot stands;
@@ -1935,6 +1950,7 @@ static void files_gone(Store* s, int64_t n) {
     free(said.slots);
     free(list);
     lock_let_go(turn);
+    return since;
 }
 
 /* What the number `n` lists let go: no store is open that was opened before it was listed, and what those that were kept
@@ -1965,12 +1981,13 @@ static int64_t number_let_go(Store* s, int64_t n) {
     }
     free(all);
     if (r != SWEPT) return r;
-    files_gone(s, n);
+    int64_t since = files_gone(s, n);
     char file[1100];
     number_path(s, n, file, sizeof file);
     unlink(file);
     gathered_bounded(s);
-    return MORE;
+    if (since) marks_begun(s);
+    return since ? MOVED : MORE;
 }
 
 /* How many of a tier's slots are of segments that stand, and whether it holds as many slots as it says: one a disk lost a
@@ -2305,100 +2322,6 @@ void avra_engine_store_leases_kept(void* p) {
     s->live_count = s->counted = s->absent = s->unknown = 0;
     for (int64_t i = avra_engine_store_leases(p) - 1; i >= 0; i--)
         if (!unrecorded(s, s->leased[i * 2 + 1])) avra_engine_store_kept_anew(s, s->leased[i * 2], s->leased[i * 2 + 1]);
-}
-
-/* A MEMORY STORE'S FILES: a directory of its own under the machine's temporary directory, its `owner.lock` locked while
-   its process lives. It goes when the store closes or the process exits, and a store opening one first collects every
-   such directory whose owner is gone. A forked copy of the process owns none of them: they are forgotten in the copy as
-   it is made, so only the process that made one removes it. */
-
-typedef struct { char* dir; int lock; } Scratch;
-
-static Scratch* scratches = NULL;
-static int64_t scratch_count = 0;
-
-/* The directory `dir` gone, with the files it holds. */
-static void scratch_removed(const char* dir) {
-    DIR* d = opendir(dir);
-    if (d) {
-        struct dirent* e;
-        while ((e = readdir(d))) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-            char file[1100];
-            snprintf(file, sizeof file, "%s/%s", dir, e->d_name);
-            unlink(file);
-        }
-        closedir(d);
-    }
-    rmdir(dir);
-}
-
-/* Every directory this process still holds, gone as it exits. */
-static void scratches_removed(void) {
-    for (int64_t i = 0; i < scratch_count; i++) scratch_removed(scratches[i].dir);
-}
-
-/* Every directory this process holds forgotten, none removed: what a forked copy holds as it is made. */
-static void scratches_forgotten(void) {
-    for (int64_t i = 0; i < scratch_count; i++) close(scratches[i].lock), free(scratches[i].dir);
-    scratch_count = 0;
-}
-
-/* Every memory store's directory under `tmp` whose owner is gone, collected. The names are read whole before any is
-   removed: a directory changed while it is read may skip an entry that stands. */
-static void gone_owners_collected(const char* tmp) {
-    DIR* d = opendir(tmp);
-    if (!d) return;
-    char** names = NULL;
-    int64_t count = 0;
-    struct dirent* e;
-    while ((e = readdir(d))) {
-        if (strncmp(e->d_name, "avra-engine-", 12) != 0) continue;
-        names = realloc(names, (size_t)(count + 1) * sizeof(char*));
-        names[count++] = strdup(e->d_name);
-    }
-    closedir(d);
-    for (int64_t i = 0; i < count; i++) {
-        char dir[1100], lock[1200];
-        snprintf(dir, sizeof dir, "%s/%s", tmp, names[i]);
-        snprintf(lock, sizeof lock, "%s/owner.lock", dir);
-        int fd = file_opened(lock, O_RDONLY);
-        if (fd >= 0) {
-            if (owner_gone(fd)) scratch_removed(dir);
-            close(fd);
-        }
-        free(names[i]);
-    }
-    free(names);
-}
-
-/* The directory `dir` made this process's own, under `tmp`, every directory there whose owner is gone collected
-   first: 0, or -1 where it cannot be made or locked. */
-int64_t avra_engine_scratch_opened(const char* tmp, const char* dir) {
-    gone_owners_collected(tmp);
-    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return -1;
-    char lock[1200];
-    snprintf(lock, sizeof lock, "%s/owner.lock", dir);
-    int fd = file_opened(lock, O_RDONLY | O_CREAT);
-    if (fd < 0) return -1;
-    flock(fd, LOCK_EX);
-    static int armed = 0;
-    if (!armed) armed = atexit(scratches_removed) == 0 && pthread_atfork(NULL, NULL, scratches_forgotten) == 0;
-    scratches = realloc(scratches, (size_t)(scratch_count + 1) * sizeof(Scratch));
-    scratches[scratch_count++] = (Scratch){ strdup(dir), fd };
-    return 0;
-}
-
-/* The directory `dir` gone now, and no longer this process's. */
-void avra_engine_scratch_closed(const char* dir) {
-    for (int64_t i = 0; i < scratch_count; i++) {
-        if (strcmp(scratches[i].dir, dir) != 0) continue;
-        scratch_removed(dir);
-        close(scratches[i].lock);
-        free(scratches[i].dir);
-        scratches[i] = scratches[--scratch_count];
-        return;
-    }
 }
 
 /* The process the job's file names, 0 where it names none that lives. */
