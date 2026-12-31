@@ -1,7 +1,7 @@
 //! BLOCK'S TYPING CHECKS: a value stands where something answers it. A fn that says no answer answers nothing, so its body
 //! ends in none and its `return`s name none, where one that answers names a value at each; arms that answer nothing hold no
 //! value, and a `catch`'s answer what the value before it does — each would be dropped where it stands, and nobody told.
-use @std.syntax.{FN, SyntaxTree, SyntaxType, void_type}
+use @std.syntax.{FN, SyntaxKind, SyntaxTree, SyntaxType, void_type}
 use avra.{
     AvraArrow,
     AvraAwait_catch,
@@ -24,7 +24,11 @@ use avra.{
     parse_avra_rule_id_fn_,
     parse_avra_rule_id_gathered,
     parse_avra_rule_id_if_,
+    parse_avra_rule_id_init,
     parse_avra_rule_id_lambda,
+    parse_avra_rule_id_member,
+    parse_avra_rule_id_stmt,
+    parse_avra_rule_id_wanted,
     parse_avra_rule_id_let_,
     parse_avra_rule_id_match_,
     parse_avra_rule_id_program,
@@ -100,7 +104,7 @@ fn arms_unanswered(t: AvraTypedFile, e: int) -> List<AvraFault> {
 /// Each value the statements at `e` of `t` drop, that is read: one that may be a failure, or one its type or its fn marks so.
 @law(parse_avra_rule_id_block, parse_avra_rule_id_program, parse_avra_rule_id_trail)
 fn drops_unread(t: AvraTypedFile, e: int) -> List<AvraFault> {
-    [AvraFault { at: v!, voice: said! } for s in t.dropping(e) for v in [t.tail_value(s)] if v != null for said in [t.read_owed(v!)] if said != null && !t.gathered_at(v!, s)]
+    [AvraFault { at: v!, voice: said! } for s in t.dropping(e) for v in [t.tail_value(s)] if v != null for said in [t.read_owed(v!)] if said != null && !t.gathered_at(v!)]
 }
 
 /// The value the closure at `e` of `t` answers a seat that takes none, of a type whose values are read: the seat's caller hears
@@ -152,7 +156,7 @@ fn catch_unheld(t: AvraTypedFile, e: int) -> List<AvraFault> {
     [dropped(v, if bare { catch_unanswered(tree.text_of(v)) } else { catch_silent(kept) })]
 }
 
-impl AvraTypedFile {
+export impl AvraTypedFile {
     /// The statements at `e` whose values nothing reads: each but the last, and the last where what holds them answers
     /// nothing — a program, a loop, a branch alone, a block handed to a seat that answers nothing; a fn's says so itself. A
     /// declaration is no value.
@@ -171,12 +175,16 @@ impl AvraTypedFile {
         if answer != null && nothing(answer!) { held } else { held.take(held.length - 1) }
     }
 
-    /// Whether the value `v`, which the statement `s` leaves, is one a `collect` block gathers.
-    fn gathered_at(v: int, s: int) -> bool {
+    /// Whether the value `v` is one a block of its own fn gathers, a `collect`'s or a component instance's, however many blocks
+    /// and arms stand between. An instance gathers what its statements leave, never what a setting of it holds.
+    fn gathered_at(v: int) -> bool {
         let tree = self.meant.tree
-        [s, v, ..enclosing(tree, v).take_while(it != s)].any(
-            (n) -> tree.rule_of(n) == parse_avra_rule_id_gathered,
-        )
+        let up = [v, ..enclosing(tree, v).take_while(!closing(tree, it))]
+        up.any((n) -> tree.rule_of(n) == parse_avra_rule_id_gathered) ||
+            up.any(
+                (n) -> tree.rule_of(n) == parse_avra_rule_id_stmt &&
+                    SETTING.contains(tree.rule_of(tree.around(n) ?? n)!),
+            )
     }
 
     /// Whether the `let` `l` binds a name that says nothing reads it, and nothing does.
@@ -331,4 +339,21 @@ fn branch_bodies(c: AvraIf_) -> List<int?> { [c.then()?.at, c.otherwise()?.at, c
 fn caught_bodies(c: AvraCatch_) -> List<int?> {
     let arms? = c.arms() else { return [(c.handled() ?? c.fallback())?.at] }
     arms.arm().map((a) -> a.body()?.at)
+}
+
+/// The rules of what an instance's block holds: a setting, or a statement whose values it gathers.
+const SETTING: List<SyntaxKind> = [
+    parse_avra_rule_id_member,
+    parse_avra_rule_id_init,
+    parse_avra_rule_id_wanted,
+]
+
+/// Whether the node `n` of `t` holds the body of a fn, whose values are its own.
+fn closing(t: SyntaxTree, n: int) -> bool {
+    [
+        parse_avra_rule_id_fn_,
+        parse_avra_rule_id_lambda,
+        parse_avra_rule_id_arrow,
+        parse_avra_rule_id_trail,
+    ].any(it == t.rule_of(n))
 }

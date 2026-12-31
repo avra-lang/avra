@@ -2,10 +2,11 @@
 //! program read or made again.
 use @std.engine.by_read.{EngineApart}
 use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.frontier_names.{frontier_key, frontier_of}
 use @std.engine.hash.{EngineHash, EngineHashes, hashes}
-use @std.engine.marks.{definitions, question}
+use @std.engine.marks.{definitions, input, question}
 use @std.engine.packed.{EngineRecordKind, EngineShipping}
-use @std.engine.store.{EnginePath, disk_store}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
 use @std.test.{case_dir, same}
 
 /// A text of its own for each `n`.
@@ -13,13 +14,16 @@ use @std.test.{case_dir, same}
 fn by_read_text(n: int) -> string { "<answer ${n}>" }
 
 /// A program's run over the store `whole` of this case, which asks the first `count` such questions.
-fn by_read_run(count: int) {
+fn by_read_run(count: int) { by_read_ran("first", 0, count) }
+
+/// A run of the program `program` over that store, which asks those from `lo` to `hi`.
+fn by_read_ran(program: string, lo: int, hi: int) {
     let kept = disk_store(EnginePath("${case_dir()}/whole"))
     defer kept.closed()
     ctx engine = Engine.opened(kept, definitions())
     let e = in_force()
-    let _ = [by_read_text(n).length for n in 0..count]
-    e.kept_frontier("run", root: null, program: "first")
+    let _ = [by_read_text(n).length for n in lo..hi]
+    e.kept_frontier("run", root: null, program: program)
 }
 
 /// Of the questions `keys` of `job`, how many answers and how many other records the pack holds that is laid as the store `into`: every kind
@@ -71,6 +75,101 @@ spec "what is told apart" {
         same(
             "${keys.length} questions: ${ships.join("; ")}",
             "5 questions: 5 answers and 20 others; 5 answers and 8 others; 5 answers and 0 others",
+        )
+    }
+}
+
+/// Of how many texts what ships holds what answered them, of three programs' runs, the first's, the second's and the third's, where one began from the
+/// first's and read the record that tells of the text numbered `of`.
+fn by_read_begun(of: int) -> string {
+    for i, p in ["one", "two", "three"] { by_read_ran(p, i * 3, i * 3 + 4) }
+    let store = disk_store(EnginePath("${case_dir()}/whole"))
+    defer store.closed()
+    let job = Engine.opened(store, definitions()).undated()!
+    let read = hashes()
+    defer read.freed()
+    for n in job.names.filter((n) -> n.contains("one")) { read.mark(store.named(frontier_key(n))!) }
+    read.mark(by_read_text_question(of).key)
+    let ships = job.begun_from([read], whole: job.names)!
+    let told = (n: int) -> {
+        let key = by_read_text_question(n).key
+        ships.marked.asked.has(key) &&
+            (ships.marked.engine.kept_traces(key) ?? []).any(
+                (h) -> ships.marked.reached.has(ships.marked.engine.trace_at(h)!.answer),
+            )
+    }
+    [0..3, 4..6, 7..10].map((ns) -> "${ns.filter((n) -> told(n)).length}").join(" ")
+}
+
+spec "which runs ship" {
+    then "are those a program began from" { same(by_read_begun(1), "3 0 0") }
+    then "and of another the question a program read of" { same(by_read_begun(5), "3 1 0") }
+    then "and no other question" { same(by_read_begun(8), "3 0 1") }
+    then "are none where nobody began from any" {
+        by_read_run(3)
+        let store = disk_store(EnginePath("${case_dir()}/whole"))
+        defer store.closed()
+        same(
+            "${Engine.opened(store, definitions()).undated()!.begun_from([], whole: []) == null}",
+            "true",
+        )
+    }
+}
+
+/// What the world says of every `n`.
+once fn by_read_word_said() -> Cell<List<string>> { Cell.new(["word"]) }
+
+@input
+fn by_read_word(n: int) -> string { "${by_read_word_said().get()[0]} ${n}" }
+
+@question
+fn by_read_between(n: int) -> string { "<${by_read_word(n)}>" }
+
+@question
+fn by_read_page(n: int) -> string { "page of ${by_read_between(n)}" }
+
+/// Another program over the store `store`, begun from what the first asked: the page of 1, and what it works out.
+fn by_read_next(store: EngineDiskStore) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let e = in_force()
+    e.resumed("run", program: "other", floor: frontier_of("run", "first"))
+    let page = by_read_page(1)
+    "${page}: ${e.worked().filter(it.contains("by_read_")).map(it.split(":").last()!).join(", ")}"
+}
+
+spec "a run told by what is read of it alone" {
+    then "says of the questions between what is read and the world nothing, answers as before, and is worked again where the world moved" {
+        by_read_word_said().set(["word"])
+        let at = EnginePath("${case_dir()}/whole")
+        let first = disk_store(at)
+        {
+            ctx engine = Engine.opened(first, definitions())
+            let _ = [by_read_page(n).length for n in 0..3]
+            in_force().kept_frontier("run", root: null, program: "first")
+        }
+        first.closed()
+        let store = disk_store(at)
+        defer store.closed()
+        let job = Engine.opened(store, definitions()).undated()!
+        let read = hashes()
+        defer read.freed()
+        for n in job.names { read.mark(store.named(frontier_key(n))!) }
+        read.mark(by_read_page_question(1).key)
+        let told = (whole: List<string>) -> {
+            let asked = job.begun_from([read], whole: whole)!.marked.asked
+            ["${[0, 1, 2].filter((n) -> asked.has(q(n))).length}" for q in [
+                (n: int) -> by_read_page_question(n).key,
+                (n: int) -> by_read_between_question(n).key,
+                (n: int) -> by_read_word_question(n).key,
+            ]].join(" ")
+        }
+        let whole = told(job.names)
+        let alone = told([])
+        let next = by_read_next(store)
+        by_read_word_said().set(["other"])
+        same(
+            "${whole}; ${alone}\n${next}\n${by_read_next(store)}",
+            "3 3 3; 3 0 3\npage of <word 1>: by_read_word\npage of <other 1>: by_read_word, by_read_between, by_read_page",
         )
     }
 }

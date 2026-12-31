@@ -1,0 +1,170 @@
+// A line that only works a value out is refused where nobody reads it: a value always, a call only where its fn is known to do
+// nothing else.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+
+/// What a check says of the program `text`, each at the text it stands at.
+fn said(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), text)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    t
+        .checked()
+        .map(
+            (s) -> "${text.substring(s.span.from, s.span.to).split("\n")[0]}: ${s.voice.kind?.word ?? s.voice.said}",
+        )
+        .join(" / ")
+}
+
+/// What is said of `line` where it stands alone in a fn, `beside` declared beside it.
+fn alone(line: string, beside: string = "") -> string {
+    said(
+        "${beside}\nfn f(n: int, s: string) -> int {\n    ${line}\n    n\n}\nlet _ = f(1, \"a\")\n",
+    )
+}
+
+/// `line`, refused as a value.
+fn value(line: string) -> string { "${line}: block.value_alone" }
+
+/// `line`, refused as an answer.
+fn answer(line: string) -> string { "${line}: block.answer_alone" }
+
+const TWICE: string = "fn twice(n: int) -> int { n * 2 }"
+const TRAP: string = "extern fn avra_trap(s: string)"
+
+spec "block — a value alone on its line" {
+    then "a comparison, an operator, a literal, a name, a field" {
+        let lines = [
+            "n == 2",
+            "n + 1",
+            "!(n == 1)",
+            "-n",
+            "n > 0 && n < 9",
+            "7",
+            "\"a\"",
+            "true",
+            "n",
+        ]
+        same(lines.map((l) -> alone(l)).join("\n"), lines.map(value).join("\n"))
+    }
+    then "a field, and the name of a fn nobody calls" {
+        same(
+            "${said("type P = { x: int }\nfn f(p: P) -> int {\n    p.x\n    1\n}\nlet _ = f(P { x: 1 })\n")}, ${alone("twice", TWICE)}",
+            "${value("p.x")}, ${value("twice")}",
+        )
+    }
+    then "each arm of an `if` nobody reads" {
+        same(
+            alone("if n > 1 { n == 3 } else { n == 4 }"),
+            "${value("n == 3")} / ${value("n == 4")}",
+        )
+    }
+    then "not a literal or a name that stands for its type beside a call, or behind a `catch`" {
+        let asks = "extern fn host_asks(n: int) -> int\nfn risky(n: int) -> Result<int, string> { if host_asks(n) > 1 { .Err(\"a\") } else { .Ok(1) } }"
+        same(
+            "${alone("if n > 1 { host_asks(n) } else { 0 }", asks)}${alone("risky(n) catch _ -> 0", asks)}",
+            "",
+        )
+    }
+    then "not a child a component gathers, under a loop and an arm" {
+        same(
+            said(
+                "component both {\n    items: List<int>\n}\nfn item(n: int) -> int { n }\nlet b = both {\n    for n in [1, 9] { if n > 7 { item(n) } else { n } }\n}\nprintln(\"\${b.items.length}\")\n"
+                    .replace("println(", "let _ = ("),
+            ),
+            "",
+        )
+    }
+    then "a program's line, but its last, which it shows" { same(said("let k = 1\nk == 2\nk == 3\n"), value("k == 2")) }
+    then "not what a `let _` drops, nor a block's last" {
+        same(
+            "${alone("let _ = n == 2")}${alone("let _ = if n > 1 { n == 3 } else { n == 4 }")}",
+            "",
+        )
+    }
+}
+
+spec "block — a branch's last line, its choice where an answer is wanted" {
+    let told = (body: string) -> said("fn f(n: int) -> string {\n    ${body}\n}\nlet _ = f(1)\n")
+        .split(" / ")
+        .map((x) -> if x.contains("block.value_alone") { x } else { "type" })
+        .join(" / ")
+    then "an `if` with no `else` is told of its type alone" { same(told("if n < 0 { \"minus\" }"), "type") }
+    then "an `else if` with no last `else`, and an `if` within a branch" {
+        same(
+            "${told("if n < 0 { \"minus\" } else if n > 0 { \"plus\" }")}, ${told("if n < 0 { if n < 9 { \"far\" } } else { \"plus\" }")}",
+            "type, type",
+        )
+    }
+    then "an arm of a `match`, and a branch bound by a `let`" {
+        same(
+            "${told("match n { 0 -> { if n < 9 { \"none\" } }, _ -> \"some\" }")}, ${told("let x: string = if n < 0 { \"minus\" }\n    x")}",
+            "type, type",
+        )
+    }
+    then "one that stands as a statement drops it, in a loop and in a fn that answers nothing too" {
+        same(
+            [
+                told("if n < 0 { \"minus\" }\n    \"plus\""),
+                told("if n < 0 { \"minus\" } else if n > 0 { \"plus\" }\n    \"none\""),
+                told("for i in 0..n { if i < 9 { \"minus\" } }\n    \"plus\""),
+                said("fn g(n: int) { if n < 0 { \"minus\" } }\ng(1)\n"),
+            ].join("\n"),
+            [
+                value("\"minus\""),
+                "${value("\"plus\"")} / ${value("\"minus\"")}",
+                value("\"minus\""),
+                value("\"minus\""),
+            ].join("\n"),
+        )
+    }
+}
+
+spec "block — an answer alone on its line" {
+    then "of a fn, a method, a generic one, and one that calls such" {
+        same(
+            [
+                alone("twice(n)", TWICE),
+                alone(
+                    "P { x: n }.up()",
+                    "type P = { x: int }\nimpl P {\n    fn up() -> int { self.x + 1 }\n}",
+                ),
+                alone("own(n)", "fn own<T>(v: T) -> T { v }"),
+                alone("more(n)", "${TWICE}\nfn more(n: int) -> int { twice(n) + 1 }"),
+                alone("down(n)", "fn down(n: int) -> int { if n < 1 { 0 } else { down(n - 1) } }"),
+            ].join("\n"),
+            ["twice(n)", "P { x: n }.up()", "own(n)", "more(n)", "down(n)"].map(answer).join("\n"),
+        )
+    }
+    then "never of one that may do more" {
+        same(
+            [
+                alone(
+                    "asks(n)",
+                    "extern fn host_asks(n: int) -> int\nfn asks(n: int) -> int { host_asks(n) }",
+                ),
+                alone(
+                    "counted()",
+                    "state count: int = 0\nfn counted() -> int {\n    count = count + 1\n    count\n}",
+                ),
+                alone(
+                    "held(n)",
+                    "${TRAP}\nfn held(n: int) -> int {\n    if n < 0 { avra_trap(\"below\") }\n    n\n}",
+                ),
+                alone("ran(() -> 1)", "fn ran(g: fn() -> int) -> int { g() }"),
+                alone(
+                    "ran(H { g: () -> 1 })",
+                    "type H = { g: fn() -> int }\nfn ran(h: H) -> int { (h.g)() }",
+                ),
+                alone("names()", "once fn names() -> List<string> { [\"a\"] }"),
+                alone("let _ = twice(n)", TWICE),
+            ].join(""),
+            "",
+        )
+    }
+}

@@ -1,0 +1,173 @@
+//! A VALUE THAT STANDS ALONE: a line that only works a value out does nothing where nobody reads it — a comparison, an
+//! operator, a literal or a name, and a call of a fn that is known to do nothing else. A call that may do more is never judged.
+//!
+//! COST: one look at each statement's own node; of a call, what its fn reaches, asked only where no seat of it writes.
+use @std.ir.{RtHost, RtKind, rt_sig_of}
+use @std.engine.marks.{least}
+use @std.syntax.{FN, SyntaxKind}
+use answered.{AvraTypedFile as AnsweredFile, value_leaves, value_ways}
+use avra.{
+    AvraStep,
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_catch_,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_deferral,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_str,
+    parse_avra_rule_id_test,
+    parse_avra_rule_id_trail,
+    parse_avra_rule_id_unary,
+}
+use bodies.{AvraTypedFile as BodiesTyped}
+use called.{AvraTypedFile as CalledFile}
+use features.block.checks.{AvraTypedFile as BlockChecks}
+use features.block.voices.{answer_alone, value_alone}
+use file_faces.{AvraPackage as FacesPackage}
+use items.{AvraSaid, AvraSymbol}
+use lowers.{enclosing}
+use layouts.{avra_seats}
+use calls.{AvraCallee}
+use laws.{AvraFault, AvraTelling, law}
+use package.{AvraPackage, defining}
+use package_laws.{AvraReaching, reach_law}
+use parks.{AvraPackage as ParksPackage, AvraReach, body_calls, body_calls_of, body_reaches}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The rules of what is worked out by an operator, and of a text.
+const WORKED: List<SyntaxKind> = [
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_test,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_unary,
+    parse_avra_rule_id_str,
+]
+
+/// Each value the statements at `e` of `t` work out and drop, said where it is made. A program answers its last line.
+@law(parse_avra_rule_id_block, parse_avra_rule_id_program, parse_avra_rule_id_trail)
+fn stands_alone(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let answered = if tree.rule_of(e) == parse_avra_rule_id_program { tree.nodes_in(e).last() } else { null }
+    [f for s in t.dropping(e) if s != answered && t.meant.as_written(s) && !t.wanted(s) for f in t.left_alone(s)]
+}
+
+/// Each call the definition `d` leaves standing alone whose fn only works its answer out.
+@reach_law
+fn answers_alone(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> {
+    let owed = d.read.types.owed.filter(it.told == AvraTelling.Answers)
+    if owed.is_empty() { return [] }
+    let sites = p.resolution(d.file, d.texts, null).sites
+    [o.said for o in owed for c in [sites.find(it.node == o.by)?.resolved?.reaches()] if c != null && !p.callee_reaches_out(c) && !p.callee_acts(c!)]
+}
+
+impl AvraTypedFile {
+    /// Whether the statement `s` is the last line of a branch, however deep, whose choice stands where an answer is wanted: what
+    /// keeps the choice from answering is what is wrong there, and `s` is no value dropped. The place alone is asked, never what
+    /// the choice answers.
+    fn wanted(s: int) -> bool {
+        let whole = self.whole_of(s)
+        let up? = self.around(whole) else { return false }
+        let r = self.meant.tree.rule_of(up)
+        when {
+            self.meant.tree.rule_of(whole) == parse_avra_rule_id_block -> !self.block_dropped(whole)
+            r == parse_avra_rule_id_block ||
+                r == parse_avra_rule_id_program ||
+                r == parse_avra_rule_id_deferral -> false
+            self.is_fn(up) -> self.meant.tree.nodes_in(up).last() == whole &&
+                !self.answers_nothing(up)
+            _ -> true
+        }
+    }
+
+    /// The outermost node whose value is the one `n` makes.
+    fn whole_of(n: int) -> int {
+        let up? = self.around(n) else { return n }
+        if value_ways(self.meant.tree, up).contains(n) { self.whole_of(up) } else { n }
+    }
+
+    /// Each value the statement `s`, read by nobody, leaves standing alone. A literal or a name beside a value whose making may do
+    /// something, or that a `catch` falls back to, stands for its type and is none.
+    fn left_alone(s: int) -> List<AvraFault> {
+        let tree = self.meant.tree
+        let leaves = value_leaves(tree, s).filter((v) -> self.valued(v) && !self.gathered_at(v))
+        let owed = leaves.map((v) -> if self.read_owed(v) == null { self.alone(v) } else { null })
+        let beside = owed.any(it?.told != AvraTelling.Beside) ||
+            leaves.any((v) -> self.caught_at(v, s))
+        [f! for i, f in owed if f != null && !(beside && self.bare(leaves[i]))]
+    }
+
+    /// Whether the value `v`, which the statement `s` leaves, is one a `catch` answers.
+    fn caught_at(v: int, s: int) -> bool {
+        enclosing(self.meant.tree, v)
+            .take_while(it != s)
+            .any((n) -> self.meant.tree.rule_of(n) == parse_avra_rule_id_catch_)
+    }
+
+    /// Whether the node `v` is a literal or a name, and works nothing out.
+    fn bare(v: int) -> bool {
+        let held = self.meant.tree.nodes_in(v)
+        held.is_empty() || held.length == 1 && self.bare(held[0])
+    }
+
+    /// Why the value the node `v` makes is not left standing alone; none where making it may do something.
+    fn alone(v: int) -> AvraFault? {
+        let tree = self.meant.tree
+        let worked = AvraFault { at: v, voice: value_alone(tree.text_of(v)) }
+        let r = tree.rule_of(v)
+        if WORKED.any(it == r) { return worked }
+        if r == parse_avra_rule_id_primary { return if tree.nodes_in(v).is_empty() { worked } else { null } }
+        if r != parse_avra_rule_id_postfix { return null }
+        let step? = tree.nodes_in(v).last() else { return worked }
+        if tree.rule_of(step) != parse_avra_rule_id_step { return self.alone(step) }
+        let s = AvraStep { tree: tree, at: step }
+        if s.called() != null { return self.call_alone(v, step) }
+        if s.named() != null && s.trail().is_empty() { worked } else { null }
+    }
+
+    /// The call at `step`, the last of the path `v`, left to its package to judge: none where a seat of it writes, or takes
+    /// a fn, which it may run.
+    fn call_alone(v: int, step: int) -> AvraFault? {
+        let read = self.call_read(step)
+        let name? = read.called?.name else { return null }
+        let callee? = self.callee_of(step) else { return null }
+        if read.writes() ||
+            (read.member?.writes ?? false) ||
+            avra_seats(self.typed.type_at(callee)).any(it.head() == FN) { return null }
+        AvraFault { at: v, voice: answer_alone(name), told: AvraTelling.Answers, by: step }
+    }
+}
+
+export impl AvraPackage {
+    /// Whether the fn `symbol` does what its answer does not say, all of it inside the program: it stops it, waits, or keeps
+    /// what it answers for whoever asks next.
+    @least
+    fn acts(symbol: AvraSymbol) -> bool {
+        let d? = defining(symbol, self.name).first() else { return true }
+        let owner = AvraPackage { name: d.package }
+        if owner.faces(d.file).any((f) -> f.once && f.declared == d.item.declared) { return true }
+        body_reaches(
+            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
+            (b) -> b.rows.any(row_acts),
+            (r) -> AvraPackage { name: r.package }.acts(r.symbol),
+        )
+    }
+
+    /// Whether a call reaching `c` does, as `acts` says of the fn it runs.
+    fn callee_acts(c: AvraCallee) -> bool {
+        body_reaches(
+            body_calls([c], self.name, false),
+            (b) -> b.rows.any(row_acts),
+            (r) -> AvraPackage { name: r.package }.acts(r.symbol),
+        )
+    }
+}
+
+/// Whether the row `r` is called for more than its answer: it traps, waits, or answers nothing and writes no seat to show for it.
+fn row_acts(r: string) -> bool {
+    let s? = rt_sig_of(r) else { return true }
+    s.host == RtHost.Trap || s.waits || s.ret == RtKind.Void && !s.writes.contains(true)
+}

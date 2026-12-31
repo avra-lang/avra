@@ -4,6 +4,7 @@
 //! COST: a look at what keeps each call's answer, and one at each file the image is.
 use @std.avra.features.annotations.generated.{AvraToolCall}
 use @std.avra.features.annotations.tool_reach.{reached_at}
+use @std.avra.features.annotations.whole_calls.{AvraPackage as WholePackage}
 use @std.avra.package.{AvraPackage}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{in_force, not_kept}
@@ -49,6 +50,13 @@ fn tool_parts(_of: ToolShared) -> List<ToolPart>? {
     null
 }
 
+/// Each call the whole tool of the package `_package` holds; none is known but by who built it (`whole_kept`).
+@question
+fn tool_whole(_package: string) -> List<AvraToolCall>? {
+    not_kept()
+    null
+}
+
 /// Where the program lies that the tool `_of` was built as; none is known but by who built it (`tool_built`). WHICH files it is,
 /// and who made them, it reads and does not answer: two machines answer it alike.
 @question
@@ -72,7 +80,30 @@ export fn tool_standing(of: ToolBuilt) -> string? {
 export fn tool_kept(of: ToolBuilt?) -> bool {
     let o? = of else { return false }
     in_force().defined(tool_parts_definition())
-    !(in_force().kept_traces(tool_parts_question(o.shared()).key) ?? []).is_empty()
+    in_force().ever_kept(tool_parts_question(o.shared()).key)
+}
+
+/// Each call the whole tool of the package `package` holds, where the store keeps one and the package declares what it did.
+export fn whole_calls(package: string) -> List<AvraToolCall>? {
+    in_force().defined(tool_whole_definition())
+    if !in_force().stands(tool_whole_question(package)) { return null }
+    in_force().vouched_answer(EngineVouch.Unanswered, () -> tool_whole(package))
+}
+
+/// The whole tool of the package `package` told to whatever program asks one of its generators: it holds every call the package declares.
+export fn whole_kept(package: string) {
+    in_force().defined(tool_whole_definition())
+    let q = tool_whole_question(package)
+    in_force().settled(q, () -> tool_whole_answer(AvraPackage { name: package }.calls_declared()))
+    in_force().rooted(q)
+}
+
+/// Whether the store keeps an image of the tool `of` as it is now: nothing is worked out to say so.
+export fn tool_ready(of: ToolBuilt?) -> bool {
+    let o? = of else { return false }
+    tool_kept(o) &&
+        o.calls.all(it.code_stands()) &&
+        in_force().stands(tool_parts_question(o.shared()))
 }
 
 /// The code of each call of the tool `of` worked out, where the store ever kept its image: what tells whether that image is one
@@ -113,7 +144,12 @@ export fn tool_built(built: ToolImaged) {
     let of = built.of
     // a shared tool holds calls this program never asks, and is kept all the same
     if built.shared { of.known() }
-    if !of.calls.all(it.code_stands()) || !built.files.all((f) -> of.identity(f.at) == f.identity) { return }
+    let moved = built.files.find((f) -> of.identity(f.at) != f.identity)
+    if moved != null {
+        eprintln(image_dropped(of, moved!.at))
+        return
+    }
+    if !of.calls.all(it.code_stands()) { return }
     in_force().defined(tool_image_definition())
     in_force().settled(
         tool_image_question(of),
@@ -125,6 +161,9 @@ export fn tool_built(built: ToolImaged) {
     )
     if built.shared { image_shared(built) }
 }
+
+/// What is said of the image of the tool `of`, not kept since the file at `at` is another than its build left.
+fn image_dropped(of: ToolBuilt, at: string) -> string { "avra3: the tool in `${of.dir}` is built again by the next to ask it: `${at}` was written over before it was kept" }
 
 /// The files of the image `built` kept in the store, for whatever program asks its tool.
 fn image_shared(built: ToolImaged) {

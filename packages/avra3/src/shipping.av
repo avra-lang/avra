@@ -23,7 +23,7 @@ use @std.process.{Command, Env, Exit, this_program, tool}
 use @std.text.{parse_int, text_before}
 use @std.time.{secs}
 use image.{STANDS_ALONE, shipped_c_made, shipped_c_stands}
-use work.{ALONE, BUILT, STD_PACK, STORE}
+use work.{ALONE, BUILT, STD_PACK, STORE, std_floor}
 use std_root.{STD_ROOT}
 use whole.{StoreFound, pack_found}
 
@@ -48,12 +48,19 @@ const BUILD_SECS: int = 600
 /// The file of what ships that names, a line each, the kinds of record it was cut to.
 const KINDS: string = "kinds"
 
-/// A program of the short list, and what is asked of it: the words after its directory, the file it is built without, and what is done of std's C.
-type ProgramAsked = { program: string, verb: string, words: List<string> = [], without: string? = null, of_c: string = "" }
+/// A program of the short list, and what is asked of it: the words after its directory, the file it is built without, what is done of std's C,
+/// and, asked for its docs, the name they are asked of.
+type ProgramAsked = { program: string, verb: string, words: List<string> = [], without: string? = null, of_c: string = "", of: string? = null }
 
 impl ProgramAsked {
     /// What the file of what it read is named.
-    fn named() -> string { [self.program, self.verb, ..self.words].join("-") }
+    fn named() -> string {
+        [self.program, self.verb, ..(if self.of == null { [] } else { [self.of!] }), ..self.words]
+            .join("-")
+    }
+
+    /// What the compiler is told, the program at `root`.
+    fn line(root: string) -> List<string> { if self.of == null { [self.verb, root, ..self.words] } else { [self.verb, self.of!, "--dir", root, ..self.words] } }
 }
 
 /// What tells a build to make all the C that ships (`C_MADE`), or to be refused where any is owed (`C_STANDS`).
@@ -63,8 +70,19 @@ const C_MADE: string = "1"
 
 const C_STANDS: string = "stands"
 
+/// What tells a build to make the whole tool of each package whose generators it asks, by being set: the one that ships does, and those the
+/// pack is tried on, so each works out again what the pack lacks of them.
+export const WHOLE_TOOLS: string = "AVRA_WHOLE_TOOLS"
+
 /// The one program of the short list a finished image is made of too, a small one: what it looks for of C, all look for.
 const FINISHED: ProgramAsked = ProgramAsked { program: "one", verb: "build", words: [STANDS_ALONE] }
+
+/// What `program` is asked of the docs: a name std has, one nothing has, which reads every name there is, and words its docs say.
+fn docs_asked(program: string) -> List<ProgramAsked> {
+    ["Session", "Sesion", "signed cookie"].map(
+        (n) -> ProgramAsked { program: program, verb: "docs", of: n },
+    )
+}
 
 /// Where a store keeps its records, and what each file there ends in (std_engine_store.c).
 const SEGMENTS: string = "segments"
@@ -117,6 +135,7 @@ fn shipping_made(std: string) -> Result<string, string> {
     let ships = ProgramAsked { program: WHOLE, verb: "build", of_c: C_MADE }
     work.asked(ships with { without: APART }, "whole", std)?
     let before = work.held()
+    for d in docs_asked(WHOLE) { let _ = work.asked(d, "whole", std)? }
     work.asked(ships, "whole", std)?
     let said = work.cut(before)?
     before.freed()
@@ -151,7 +170,7 @@ impl Packing {
         if a.without != null { let _ = remove(joined_path(root, a.without!)) catch e -> { fail e.describe().message } }
         let job = Command {
             tool: this_program(),
-            args: [verb, root].concat(a.words),
+            args: a.line(root),
             env: Env
                 .Inherit([])
                 .with_var(STD_ROOT, std)
@@ -159,6 +178,7 @@ impl Packing {
                 .with_var(ALONE, "1")
                 .with_var(SHIPPING, self.own)
                 .with_var(BOTH_FORMS, a.of_c)
+                .with_var(WHOLE_TOOLS, "1")
                 .with_var("AVRA_WORK_AHEAD_CORES", "1")
                 .with_var(
                     READS_TOLD,
@@ -167,7 +187,7 @@ impl Packing {
             timeout: secs(BUILD_SECS),
         }
         match job.outcome() {
-            .Ok(o) -> if o.exit is .Clean { .Ok(o.out.stdout) } else { .Err("the ${verb} of `${program}` failed: ${o.out.stderr.trim()}") },
+            .Ok(o) -> if o.exit is .Clean || (a.of != null && o.exit is .Code(1)) { .Ok(o.out.stdout) } else { .Err("the ${verb} of `${program}` failed: ${o.out.stderr.trim()}") },
             .Err(e) -> .Err("the ${verb} of `${program}` failed: ${e.describe().message}"),
         }
     }
@@ -205,7 +225,7 @@ impl Packing {
             made_again.freed()
             if missed.nothing() && read == null {
                 read = self.reads_of()?
-                let begun? = all.begun_from(read!) else { fail "none of what it was tried on began from it" }
+                let begun? = all.begun_from(read!, whole: [std_floor()]) else { fail "none of what it was tried on began from it" }
                 job = begun
                 keys = job.asked_since(before)
                 continue
@@ -281,7 +301,8 @@ impl Packing {
         mut apart: List<EngineHash> = []
         let listed = list_dir(joined_path(self.std, TRIED)) catch e -> { fail e.describe().message }
         for a in [ProgramAsked { program: p, verb: v } for p in listed for v in ["build", "check"]]
-            .concat([FINISHED]) {
+            .concat([FINISHED])
+            .concat(docs_asked("one")) {
             self.over_pack(a)?
             let run = disk_store(self.store("run"))
             kinds = kinds.concat(job.kinds_missed(holds, run, beside))

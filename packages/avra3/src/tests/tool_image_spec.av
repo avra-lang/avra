@@ -1,8 +1,9 @@
 // A tool that stands is run as it was built: an ask that moved starts no compiler, and a tool whose judge moved, or whose
 // image is gone or written over, is built again with nothing said of it to who asked.
+use shipping.{WHOLE_TOOLS}
 use std_root.{STD_ROOT}
 use tested.{standing}
-use @std.io.{append_bytes, identity, list_dir, remove, renamed}
+use @std.io.{append_bytes, identity, list_dir, make_dirs, remove, renamed}
 use @std.path.{dir_of}
 use @std.process.{cmd, inherited, tool, tool_at}
 use @std.test.{in_folder, must, same, write_file}
@@ -130,11 +131,20 @@ fn parted() -> string {
     )
 }
 
-/// How many builds of a generator's tool a check of a package from nothing begins, as its times tell.
-fn builds_begun() -> string {
+/// How many builds of a generator's tool a check of a package from nothing begins, as its times tell: its cache lies
+/// `elsewhere` by a link where that is so.
+fn builds_begun(elsewhere: bool = false) -> string {
     in_folder(
         (at) -> {
             let root = "${at}/p"
+            if elsewhere {
+                write_file("${at}/far/off/kept", "")
+                let _ = must(make_dirs(root))
+                let _ = must(
+                    cmd(tool_at("ln", "/bin/ln"), ["-s", "${at}/far/off", "${root}/.avra-cache"])
+                        .outcome(),
+                )
+            }
             write_file("${root}/avra.toml", MANIFEST)
             write_file("${root}/src/judge.av", "use @std.meta.{Type}\n${COUNTED}")
             write_file(
@@ -195,6 +205,54 @@ once fn two_programs() -> List<Checked> {
     )
 }
 
+/// Two generators of one package, each making a fn of its own name.
+const MAKERS: string = "use @std.meta.{Directive, Type, declares}\nexport fn counted(t: Type) -> List<Directive> { [declares(t.name, t.at, quote { fn count_of() -> int { \${t.variants.length} } })] }\nexport fn doubled(t: Type) -> List<Directive> { [declares(t.name, t.at, quote { fn double_of() -> int { \${t.variants.length * 2} } })] }\n"
+
+/// What the program at `root` prints, run over the store under `store`, the whole tool of each package made where `whole` says so.
+fn printed(root: string, store: string, whole: string) -> string {
+    match (cmd(tool_at("avra", standing().compiler), ["run", root]) with { env: inherited()
+        .with_var(STD_ROOT, standing().std)
+        .with_var("AVRA_MACHINE_STORE_DIR", store)
+        .with_var(WHOLE_TOOLS, whole) }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { o.out.stdout.trim() } else { "${o.out.stdout}\n${o.out.stderr}" },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What two programs say that each ask another of those over one store, the first told to make the whole tool, and whether each built one.
+once fn two_makers() -> List<Checked> {
+    in_folder(
+        (at) -> {
+            write_file(
+                "${at}/makers/avra.toml",
+                "[package]\nname = \"@some/makers\"\nversion = \"0.0.1\"\n",
+            )
+            write_file("${at}/makers/src/lib.av", MAKERS)
+            [["counted", "count_of", "1"], ["doubled", "double_of", ""]].map(
+                (asks) -> {
+                    let root = "${at}/${asks[0]}"
+                    write_file(
+                        "${root}/avra.toml",
+                        "[package]\nname = \"${asks[0]}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"${asks[0]}\"\npath = \"src/main.av\"\n\n[dependencies]\n\"@some/makers\" = { path = \"../makers\" }\n",
+                    )
+                    write_file(
+                        "${root}/src/main.av",
+                        "use @some.makers.{${asks[0]}}\n@${asks[0]}\nenum Tone { A, B, C }\nprintln(\"\${${asks[1]}()}\")\n",
+                    )
+                    let said = printed(root, "${at}/store", asks[2])
+                    let tools = list_dir("${root}/.avra-cache/tool") catch []
+                    Checked {
+                        said: said,
+                        built: tools.any(
+                            (d) -> identity("${root}/.avra-cache/tool/${d}/src/main.av") != null,
+                        ),
+                    }
+                },
+            )
+        },
+    )
+}
+
 /// What the program that writes a `part` is refused.
 fn unlabelled(part: string, built: bool) -> string { "with_${part}/src/view.av:2:${24 + part.length}: error[component.checked]: a ${part} says no label, built: ${built}" }
 
@@ -214,6 +272,7 @@ spec "a judge's tool that stands" {
 
 spec "a generator whose code is asked before its answer" {
     then "has its tool built once in a run" { same(builds_begun(), "child builds: 1") }
+    then "has it built though the cache of its package is a link elsewhere" { same(builds_begun(true), "child builds: 1") }
 }
 
 spec "the tool of a component's package" {
@@ -221,6 +280,15 @@ spec "the tool of a component's package" {
         same(
             two_programs().map((c) -> "${c.said}, built: ${c.built}").join(" / "),
             "${unlabelled("tray", true)} / ${unlabelled("lid", false)}",
+        )
+    }
+}
+
+spec "the whole tool of a package" {
+    then "answers a program that asks what the one it was made for never did, and that one builds no tool" {
+        same(
+            two_makers().map((c) -> "${c.said}, built: ${c.built}").join(" / "),
+            "3, built: true / 6, built: false",
         )
     }
 }
