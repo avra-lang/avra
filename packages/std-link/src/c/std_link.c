@@ -42,6 +42,11 @@ static bool lld_spent;
 
 #ifdef AVRA_LLVM_INSIDE
 
+#ifdef __APPLE__
+/* It is C++, whose library is the system's own. */
+__asm__(".linker_option \"-lc++\"");
+#endif
+
 /* lld as this image carries it. */
 extern LldResult lld_main(LldWords, void*, void*, LldDrivers) LLD_NAMED(LLD_MAIN);
 extern bool lld_driver(LldWords, void*, void*, bool, bool) LLD_NAMED(LLD_DRIVER);

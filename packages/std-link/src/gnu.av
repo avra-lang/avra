@@ -66,15 +66,7 @@ impl GnuLink {
     fn words(out: string, own: List<string>, words: List<string>) -> Result<List<string>, string> {
         let shared = words.contains("-shared")
         let told = [w for word in words for w in lld_words(word)?]
-        let dirs = told
-            .filter(it.starts_with("-L"))
-            .map((w) -> w.substring(2, w.length))
-            .concat((env("LIBRARY_PATH") ?? "").split(":").filter(!it.is_empty()))
-            .concat([self.system, "/usr/lib"])
-        let absent = told.find(
-            (w) -> w.starts_with("-l") && !stands_in(dirs, w.substring(2, w.length)),
-        )
-        if absent != null { fail "the library `${absent!.substring(2, absent!.length)}` stands nowhere here: not in ${dirs.join(", ")}" }
+        let dirs = searched(told, [self.system, "/usr/lib"], [".so"])?
         let held = ["${self.llvm}/${BUILTINS}", "${self.llvm}/${UNWINDER}"]
         .Ok(
             ["--hash-style=gnu", "--eh-frame-hdr", "-m", self.emulation, "-o", out]
@@ -108,8 +100,26 @@ export fn lld_words(word: string) -> Result<List<string>, string> {
     }
 }
 
+/// Where a link told `told` looks for its libraries, `own` last; refused where one it names stands in none, shared, its name ending in
+/// one of `shared`, or archived.
+export fn searched(told: List<string>, own: List<string>, shared: List<string>) -> Result<
+    List<string>,
+    string,
+> {
+    let dirs = told
+        .filter(it.starts_with("-L"))
+        .map((w) -> w.substring(2, w.length))
+        .concat((env("LIBRARY_PATH") ?? "").split(":").filter(!it.is_empty()))
+        .concat(own)
+    let absent = told.find(
+        (w) -> w.starts_with("-l") && !stands_in(dirs, w.substring(2, w.length), shared),
+    )
+    if absent != null { fail "the library `${absent!.substring(2, absent!.length)}` stands nowhere here: not in ${dirs.join(", ")}" }
+    .Ok(dirs)
+}
+
 /// Whether the library `name`, as `-l` names it, stands in one of `dirs`.
-fn stands_in(dirs: List<string>, name: string) -> bool {
-    let files = if name.starts_with(":") { [name.substring(1, name.length)] } else { ["lib${name}.so", "lib${name}.a"] }
+fn stands_in(dirs: List<string>, name: string, shared: List<string>) -> bool {
+    let files = if name.starts_with(":") { [name.substring(1, name.length)] } else { shared.concat([".a"]).map((s) -> "lib${name}${s}") }
     dirs.any((d) -> files.any((f) -> exists("${d}/${f}")))
 }

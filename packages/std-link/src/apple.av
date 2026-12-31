@@ -1,0 +1,143 @@
+//! A LINK FOR A MAC, ITS WORDS WRITTEN HERE: a Mac's C library is one its every program loads, and starts and ends a program itself, so a
+//! link takes none of Apple's files. It names that library by a stub, as Apple's own tools do: which names it has, and no code. Ours says
+//! those a program here has taken of it; one that takes another is told so by lld, the library this machine runs on is asked whether it has
+//! that name, and the link is run again over the stub that says so too. So each name is bound to the library that gives it, never to
+//! whichever has one like it, and one that nothing has is lld's to refuse. lld signs what it makes, as a Mac asks of every program. Where no
+//! release stands, as in a checkout, a link goes by clang.
+//!
+//! COST: one link, and a second where a program takes a name no program here took before.
+use @std.c.page_library.{page_library}
+use @std.c.system.{MACOS, own_system}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, in_force}
+use @std.engine.files.{EnginePlace, file_text}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{question}
+use @std.meta.{source}
+use @std.text.{text_before}
+use file.{is_file}
+use gnu.{lld_words, searched}
+use inside.{lld, written_aside}
+use unlinked.{unlinked}
+
+/// How this machine links: for which `machine`, as lld calls it, from which `release` of its system on; `system` is where a stub that says no
+/// name stands, `stub` its text, and `print` all of it that a link holds.
+@Encoded
+export type AppleLink = { machine: string, release: string, system: string, stub: string, print: string }
+
+/// That stub, of this package.
+const STUB: string = "src/start/libSystem.tbd"
+
+/// Where it stands on this disk.
+export fn apple_stub() -> string { in_force().on_disk(EnginePlace.Package("@std/link").at(STUB))! }
+
+/// How this machine links; none where it is no Mac, or no release stands here.
+@question
+export fn apple_link() -> AppleLink? {
+    if page_library() == null { return null }
+    let system? = own_system() else { return null }
+    let machine? = system.name.strip_suffix(MACOS) else { return null }
+    let release = "${system.version / 10000}.${system.version / 100 % 100}"
+    let stub = file_text(EnginePlace.Package("@std/link").at(STUB)) ?? ""
+    AppleLink {
+        machine: if machine == "aarch64" { "arm64" } else { machine },
+        release: release,
+        system: apple_stub(),
+        stub: stub,
+        print: "${system.name} ${release} ${stub}",
+    }
+}
+
+/// The libraries C knows by names of their own that are all one on a Mac.
+@source
+const ONE_LIBRARY: List<string> = ["-lc", "-lm", "-ldl", "-lpthread"]
+
+impl AppleLink {
+    /// lld's words for what a file is made for.
+    fn head() -> List<string> { ["-arch", self.machine, "-platform_version", "macos", self.release, self.release] }
+
+    /// The same for a file that stands beside a program and takes of it: a name none of its own files defines is the loader's to find.
+    export fn beside_words() -> List<string> { self.head().concat(["-undefined", "dynamic_lookup"]) }
+
+    /// lld's words for a link over the stub at `system` that makes `out`: `own`, its own words for this link alone, then `words`, as clang is
+    /// told them. Refused where one is none of those read here, or names a library that stands nowhere.
+    export fn words(out: string, system: string, own: List<string>, words: List<string>) -> Result<
+        List<string>,
+        string,
+    > {
+        let told = [w for word in words for w in apple_words(word)? if !ONE_LIBRARY.contains(w)]
+        let dirs = searched(told, [], [".dylib", ".tbd"])?
+        .Ok(
+            self
+                .head()
+                .concat(["--error-limit=0", "-o", out])
+                .concat(dirs.map("-L${it}"))
+                .concat(own)
+                .concat(told.filter(!it.starts_with("-L")))
+                .concat([system]),
+        )
+    }
+
+    /// `out` linked so, by lld in this process, each name of the system's that a program here first takes asked of the system.
+    export fn linked(out: string, own: List<string>, words: List<string>) -> Result<string, string> {
+        let taken = self.taken()
+        let said = match self.linked_over(taken, out, own, words) {
+            .Ok(o) -> { return .Ok(o) },
+            .Err(said) -> said,
+        }
+        let found = unlinked(said, false).names.filter(system_has(it))
+        if found.is_empty() { fail said }
+        let all = taken.concat(found).sorted_by(text_before)
+        in_force().store.name(self.taken_key(), in_force().store.kept(all.join("\n").bytes()))
+        self.linked_over(all, out, own, words)
+    }
+
+    /// `out` linked over a stub that says the names `taken`.
+    fn linked_over(taken: List<string>, out: string, own: List<string>, words: List<string>) -> Result<
+        string,
+        string,
+    > {
+        written_aside(
+            "${out}.system.tbd",
+            self.naming(taken).bytes(),
+            (system) -> lld(out, self.words(out, system, own, words)?, words.filter(is_file)),
+        )
+    }
+
+    /// The stub's text where the system is said to have the names `taken`.
+    export fn naming(taken: List<string>) -> string {
+        if taken.is_empty() { return self.stub }
+        let targets = "targets: [ ${self.machine}-macos ]"
+        self.stub.replace(
+            "\n...",
+            "\nexports:\n  - ${targets}\n    symbols: [ ${taken.map("'${it}'").join(", ")} ]\n...",
+        )
+    }
+
+    /// The names programs linked here took of the system so far, as this machine's store remembers them.
+    fn taken() -> List<string> {
+        let told? = in_force().named_blob(self.taken_key()) else { return [] }
+        told.text_lossy().split("\n")
+    }
+
+    fn taken_key() -> EngineHash { hash("names taken of the system ${self.print}".bytes()) }
+}
+
+/// What clang's word `word` is to lld for a Mac, refused where it is none of those a link here is given.
+fn apple_words(word: string) -> Result<List<string>, string> {
+    match word {
+        "-dynamiclib" or "-shared" -> .Ok(["-dylib"]),
+        "-rdynamic" -> .Ok(["-export_dynamic"]),
+        "-w" -> .Ok([word]),
+        other -> lld_words(other),
+    }
+}
+
+/// Whether the library every program of a Mac loads has the name `symbol`, as an object spells it.
+fn system_has(symbol: string) -> bool {
+    let library? = dlopen("/usr/lib/libSystem.B.dylib", 1) else { return false }
+    dlsym(library, symbol.strip_prefix("_") ?? symbol) != null
+}
+
+extern fn dlopen(path: string, how: i32) -> ptr?
+extern fn dlsym(library: ptr, name: string) -> ptr?

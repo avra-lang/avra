@@ -5,10 +5,11 @@
 #
 # <compiler> is an image with everything inside, <tree> the checkout it was made of, <private key> an Ed25519 key's file,
 # <from> the address install.sh is to fetch from. In <out> it leaves install.sh, and <release>/ and newest/ with the list
-# and its signature, the archive beside the first. On Linux LLVM_PREFIX says where LLVM's start files, builtins and unwinder stand, which
-# a program is linked with where the release is laid (packages/std-link/src/gnu.av), and its `page` holds what a page's module is made with
-# (packages/std-link/src/module.av).
+# and its signature, the archive beside the first. LLVM_PREFIX's `page` holds what a page's module is made with
+# (packages/std-link/src/module.av); on Linux it says too where LLVM's start files, builtins and unwinder stand, which a program is linked
+# with where the release is laid (packages/std-link/src/gnu.av). On a Mac MACOSX_DEPLOYMENT_TARGET is the oldest macOS it is for.
 set -eu
+MOST_PACKED=58000000
 compiler=$1 tree=$2 release=$3 key=$4 from=$5 out=$6
 here=$(cd "$(dirname "$0")" && pwd)
 laid=$(mktemp -d)
@@ -30,31 +31,39 @@ if [ $system = linux ]; then
     cp -L "$(of clang_rt.crtend .o)" "$near/end.o"
     cp -L "$(of libclang_rt.builtins .a)" "$near/builtins.a"
     cp -L "$LLVM_PREFIX/lib/libunwind.a" "$near/unwind.a"
-    mkdir "$laid/packages/std-link/page"
-    for f in include lib wasm-opt LICENSE.TXT; do cp -R "$LLVM_PREFIX/page/$f" "$laid/packages/std-link/page/"; done
 fi
+mkdir "$laid/packages/std-link/page"
+for f in include lib wasm-opt LICENSE.TXT; do cp -R "$LLVM_PREFIX/page/$f" "$laid/packages/std-link/page/"; done
 # as it stands, with no key and no address in it: the archive is one, whoever signs its list
 cp "$here/install.sh" "$laid/install.sh"
 
 # the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships
 cp -R "$tree/packages/pack" "$tree/packages/dev" "$laid/packages/"
 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages" link=shipped
+# std's answers are most of what a user waits for, so they are held to a weight, packed
+packed=$(tar -cf - -C "$laid/bin" avra.pack | zstd -T0 "${LEVEL:--19}" --long=27 -q | wc -c | tr -d ' ')
+echo "std's answers: $packed octets packed, of at most $MOST_PACKED"
+[ "$packed" -le $MOST_PACKED ] || { echo "release.sh: std's answers are heavier than a release may carry" >&2; exit 1; }
 # the dev server, which `avra dev` runs, stands beside the compiler; AVRA_ALONE: nothing writes to the store once it is built
 cp "$(AVRA_ALONE=1 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages/dev" link=whole | tail -1)" "$laid/bin/avra-dev"
 rm -rf "$laid/store" "$laid/packages/pack" "$laid/packages/dev"
 
-# the oldest C library it runs on, and its C stands compiled for, is the one it is made on
-oldest=
-[ $system != linux ] || oldest="glibc $(getconf GNU_LIBC_VERSION | cut -d' ' -f2)
-"
-archive=$release/$machine.tar.zst
-tar -cf - -C "$laid" . | zstd -T0 "${LEVEL:--19}" --long=27 -q >"$out/$archive"
+# The oldest system it runs on, and its C stands compiled for: on Linux the C library it is made on. Each is packed as its own system
+# unpacks it, and a Mac brings no zstd.
+if [ $system = linux ]; then
+    oldest="glibc $(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" archive=$release/$machine.tar.zst
+    tar -cf - -C "$laid" . | zstd -T0 "${LEVEL:--19}" --long=27 -q >"$out/$archive"
+else
+    oldest="macos $MACOSX_DEPLOYMENT_TARGET" archive=$release/$machine.tar.xz
+    COPYFILE_DISABLE=1 tar -cf - -C "$laid" . | xz -T0 "${LEVEL:--9}" >"$out/$archive"
+fi
 list=$out/$release/$machine.list
 cat >"$list" <<END
 release $release
 machine $machine
 made $(date +%s)
-${oldest}archive $archive
+$oldest
+archive $archive
 size $(wc -c <"$out/$archive" | tr -d ' ')
 sha256 $(openssl dgst -sha256 -r "$out/$archive" | cut -d' ' -f1)
 laid $(($(du -sk "$laid" | cut -f1) * 1024))
