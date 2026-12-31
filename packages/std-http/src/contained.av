@@ -1,0 +1,46 @@
+//! contained.av — A REQUEST THAT TRAPS IS ITS OWN: the asker hears 500, the log its words and which request it was, and every
+//! other request goes on. What it held is let go as its frames unwind, and the tasks it spawned are ended.
+use @std.meta.{guarded}
+use http.{Pulled, Request, Response, Stream, Unrouted, Upgrade}
+
+/// Whether `run` went through for `q`; where it trapped, which request it was and the trap's words are told on standard error.
+export fn went_through(q: Request<Unrouted>, run: fn() -> bool) -> bool {
+    let words? = guarded(run) else { return true }
+    eprintln("avra: the request `${named(q)}` trapped: ${words}")
+    false
+}
+
+/// What `run` answers for `q`, or none where it trapped.
+fn contained_for<T>(q: Request<Unrouted>, run: fn() -> T) -> T? {
+    let done: Cell<T?> = Cell.new(null)
+    let whole = went_through(
+        q,
+        () -> {
+            done.set(run())
+            true
+        },
+    )
+    if whole { done.get() } else { null }
+}
+
+/// `r`, what it goes on to do for `q` held to that request as its handler was: a stream that traps breaks off, and an
+/// upgrade that traps ends its connection.
+export fn going_on(q: Request<Unrouted>, r: Response) -> Response {
+    if r.stream == null && r.upgrade == null { return r }
+    r with { stream: streamed(q, r.stream), upgrade: upgraded(q, r.upgrade) }
+}
+
+fn streamed(q: Request<Unrouted>, of: Stream?) -> Stream? {
+    let s? = of else { return null }
+    s with { pull: () -> contained_for(q, s.pull) ?? Pulled.Failed, ended: () -> { let _ = contained_for(q, () -> { s.ended() }) } }
+}
+
+fn upgraded(q: Request<Unrouted>, of: Upgrade?) -> Upgrade? {
+    let u? = of else { return null }
+    Upgrade { run: (c, rest) -> { let _ = contained_for(q, () -> { u.run(c, rest) }) } }
+}
+
+/// `q` as the log names it: its method and path, never its query, which may carry what no log should.
+fn named(q: Request<Unrouted>) -> string {
+    "${q.raw.slice(q.head.verb.lo, q.head.verb.hi).text() ?? "?"} ${q.path()?.text() ?? "?"}"
+}

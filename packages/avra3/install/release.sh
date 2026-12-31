@@ -48,14 +48,21 @@ echo "std's answers: $packed octets packed, of at most $MOST_PACKED"
 cp "$(AVRA_ALONE=1 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages/dev" link=whole | tail -1)" "$laid/bin/avra-dev"
 rm -rf "$laid/store" "$laid/packages/pack" "$laid/packages/dev"
 
+# One order of the files, whatever the directory lists: the directories, what is alike together, by how its name ends, and the pack's own
+# last, by name. A tenth smaller than in the directory's order at -19, and an install reads it back as fast, through the same window.
+ordered() (
+    cd "$laid" && export LC_ALL=C && find . -type d | sort
+    find . ! -type d ! -path './bin/avra.pack/*' | awk -F/ '{ end = $NF; if (!sub(/.*[.]/, "", end)) end = ""; print end "\t" $0 }' | sort | cut -f2-
+    find ./bin/avra.pack ! -type d | sort
+)
 # The oldest system it runs on, and its C stands compiled for: on Linux the C library it is made on. Each is packed as its own system
 # unpacks it, and a Mac brings no zstd.
 if [ $system = linux ]; then
     oldest="glibc $(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" archive=$release/$machine.tar.zst
-    tar -cf - -C "$laid" . | zstd -T0 "${LEVEL:--19}" --long=27 -q >"$out/$archive"
+    ordered | tar --no-recursion -cf - -C "$laid" -T - | zstd -T0 ${LEVEL:---ultra -22} --long=27 -q >"$out/$archive"
 else
     oldest="macos $MACOSX_DEPLOYMENT_TARGET" archive=$release/$machine.tar.xz
-    COPYFILE_DISABLE=1 tar -cf - -C "$laid" . | xz -T0 "${LEVEL:--9}" >"$out/$archive"
+    ordered | COPYFILE_DISABLE=1 tar --no-recursion -cf - -C "$laid" -T - | xz -T0 ${LEVEL:---lzma2=preset=9,dict=128MiB} >"$out/$archive"
 fi
 list=$out/$release/$machine.list
 cat >"$list" <<END

@@ -6,13 +6,18 @@ and a client. It sits on `@std/net`.
 ```avra
 use @std.http.route.{get}
 use @std.http.server.{server}
+use @std.process.{Exit, exit}
 
 export server app {
     get "/health" { _req -> "ok" }
     get "/ideas/{id}" { req -> "idea " + req.params.id }
 }
 
-println(match app.run() { .Ok(n) -> "served ${n}", .Err(e) -> e.describe().message })
+let ran = app.run()
+if ran is .Err(e) {
+    eprintln(e.describe().message)
+    exit(Exit.Code(1))
+}
 ```
 
 ## Modules
@@ -191,7 +196,9 @@ The six the sections below detail are `frame`, `http`, `query`, `route`,
   answers `.Repeated`, never a side.
 - **State.** Each core makes its own app. A plain field is one
   connection's copy; state shared across a core's connections lives in a
-  `Cell`. A core that crashes stops the server.
+  `Cell`. A request that traps is answered 500 and its connection closed, its
+  words on standard error; every other goes on. A core that ends any other
+  way stops the server.
 - **C.** This package has no C. `@std/net`'s README states the borrowed
   argument law its C follows.
 

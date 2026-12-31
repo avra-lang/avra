@@ -1,7 +1,7 @@
 #!/bin/bash
 # fill.sh: this commit's pack, unsigned, from its clone alone: its compiler, shown to build itself to the same file, and a
-# store that holds that build and std-engine's suite. The clone, the store and the cache stand outside every home folder,
-# since pack.sh refuses a pack that names one.
+# store that holds that build, std-engine's suite and what the programs of std-avra's share. The clone, the store and the
+# cache stand outside every home folder, since pack.sh refuses a pack that names one.
 #   AVRA_MACHINE_STORE_DIR=<store> AVRA_CACHE_DIR=<cache> bash bootstrap/linux/fill.sh <empty directory> [seed]
 set -euo pipefail; HERE=$(cd "$(dirname "$0")" && pwd); OUT=$(realpath "$1")
 : "${AVRA_MACHINE_STORE_DIR:?}" "${AVRA_CACHE_DIR:?}"
@@ -25,5 +25,9 @@ fi
 # The suite is run for what it leaves in the store; whether it passes was the landing's to judge.
 "$OWN" test packages/std-engine > build/cloud/fill.log 2>&1 || true
 grep -aE "^FAIL|got =|want =|TRAP|trapped" build/cloud/fill.log | head -n 60 | cut -c1-300 || true
+grep -a "passed in" build/cloud/fill.log | tail -n 1 || true
+# One small spec file of std-avra reaches its library whole, which every program of its suite is made over: its laws read,
+# its definitions typed, its objects made. The rest of each is a test's own, and a machine makes it for the tests it runs.
+"$OWN" test packages/std-avra absence_spec > build/cloud/fill.log 2>&1 || true
 grep -a "passed in" build/cloud/fill.log | tail -n 1 || true
 bash "$HERE/pack.sh" "$OWN" "$OUT"

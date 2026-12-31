@@ -213,6 +213,7 @@ site() {
 use @std.http.http.{Response, header_pair, text}
 use @std.http.route.{get}
 use @std.http.server.{server}
+use @std.process.{Exit, exit}
 
 fn page() -> Response {
     text(200, "<html><body><h1>$1</h1></body></html>") with { headers: [header_pair("content-type", "text/html")] }
@@ -223,7 +224,10 @@ server app {
 }
 
 let ran = app.run()
-if ran is .Err(e) { eprintln(e.describe().message) }
+if ran is .Err(e) {
+    eprintln(e.describe().message)
+    exit(Exit.Code(1))
+}
 END
 }
 
@@ -342,6 +346,13 @@ page() {
     done
 }
 paged_programs() {
+    # what a user who begins with a page waits for: a store that holds nothing yet
+    began=$(ms)
+    if AVRA_MACHINE_STORE_DIR=$(mktemp -d) "$AVRA" build /tmp/hello --target wasm >/tmp/built 2>/tmp/said; then
+        ok "a first page over an empty store: built in $(($(ms) - began)) ms"
+    else
+        wrong "a first page over an empty store does not build"
+    fi
     page hello /tmp/hello.expected
     printf 'let t = spawn { 41 + 1 }\nprintln("${t.await}")\n' >/tmp/waits.av
     echo 42 >/tmp/waits.expected

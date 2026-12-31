@@ -15,7 +15,8 @@
 use @std.meta.{identity}
 use error.{Cause, SqlError, Waiting}
 use c.{sqlite3_get_autocommit}
-use line.{Asked}
+use line.{Asked, uncut}
+use @std.time.{secs}
 
 extern fn avra_task_id() -> int
 extern fn avra_now_ns() -> int
@@ -25,12 +26,16 @@ extern fn avra_gate_claim(gate: List<int>) -> int
 extern fn avra_wait_gate(gate: List<int>, arm: int, member: int)
 extern fn avra_wait_until(at_ns: int, arm: int, member: int)
 extern fn avra_wait_park() -> int
+extern fn avra_wait_enter(site: string) -> int
 
 /// No task: what a gate nobody waits at answers.
 const nobody: int = -1
 
 /// The longest wait, in milliseconds: thirty years, which no clock's count of nanoseconds runs out of.
 const longest: int = 1000000000000
+
+/// What `waited` answers a task whose write another took in, where it answers 0 to one whose turn it is.
+export const taken_in: int = 2
 
 /// The task whose turn the running code was begun in: a task begun there
 /// can't wait for that turn to pass, since its holder may be waiting for
@@ -45,6 +50,8 @@ export type Turn = {
     line: Cell<List<int>?>,
     /// The writes those who wait asked for, in the order they came; see `line.av`.
     asked: Cell<List<Asked>> = Cell.new([]),
+    /// Those of them that one transaction took in, whose tasks have the next turns: to be told, or to run them after all.
+    owed: Cell<List<Asked>> = Cell.new([]),
     /// How many times over its holder keeps the turn from one statement to the next.
     kept: Cell<int>,
     /// How long a task waits, in milliseconds.
@@ -97,11 +104,24 @@ impl Turn {
     /// `passed` by the task that has it.
     fn handed_on() {
         self.kept.set(0)
+        if !self.owed.get().is_empty() { return self.paid() }
         let line? = self.line.get() else {
             self.holder.set(nobody)
             return
         }
         self.holder.set(avra_gate_claim(line))
+    }
+
+    /// The turn given to the first it is owed to. That one waits for nothing else, so it runs, and passes it on.
+    fn paid() {
+        uncut(
+            () -> {
+                let next = self.owed.get()[0]
+                self.owed.set(self.owed.get().drop(1))
+                self.holder.set(next.task)
+                let _ = next.rung()
+            },
+        )
     }
 
     /// What a statement on `conn` ends with: the turn passed on, unless this task keeps it or its transaction stands
@@ -113,8 +133,9 @@ impl Turn {
     }
 
     /// The turn another task has, waited for no longer than `patience` milliseconds, the connection's own where none
-    /// is given. The one that passes it on names the next holder, so no task that asks later comes between.
-    fn waited(patience: int? = null) -> Result<int, SqlError> {
+    /// is given. The one that passes it on names the next holder, so no task that asks later comes between. A wait for
+    /// the write `asks` ends too where another task takes that in: it answers `taken_in`.
+    fn waited(patience: int? = null, asks: Asked? = null) -> Result<int, SqlError> {
         let limit = patience ?? self.patience.get()
         if ctx.turn_of == self.holder.get() { fail held_above(self.holder.get()) }
         if limit > 0 {
@@ -124,10 +145,37 @@ impl Turn {
                 1,
                 0,
             )
-            let _ = avra_wait_park()
+            if asks != null { avra_wait_gate(asks!.stood(), taken_in, 0) }
+            if avra_wait_park() >> 32 == taken_in { return taken_in }
         }
         if !self.got() { fail held_by(self.holder.get(), limit) }
+        self.heard()
         0
+    }
+
+    /// A cancel of this task heard, where one came once the turn was on its way to it: the turn is passed on, and
+    /// nothing is run.
+    fn heard() {
+        let lives = Cell.new(false)
+        defer { if !lives.get() { self.passed() } }
+        let _ = avra_wait_enter("a turn on a connection")
+        lives.set(true)
+    }
+
+    /// The turn that is owed to this task once its write `mine`, that another took in, is told of or is its own to run
+    /// after all. It comes whatever happens there, so a cancel does not end this wait.
+    fn told(mine: Asked) {
+        uncut(
+            () -> {
+                while !self.mine() {
+                    let _ = within secs(60) {
+                        avra_wait_gate(mine.stood(), 0, 0)
+                        avra_wait_park()
+                    } catch _ -> 0
+                }
+            },
+        )
+        if mine.said.get() == null { self.heard() }
     }
 
     /// This process's own turn from its first asking on: a fork copies the task that forked alone, so the turn is still
@@ -136,19 +184,41 @@ impl Turn {
         self.owner.set(avra_sqlite_pid())
         self.line.set(null)
         self.asked.set([])
+        self.owed.set([])
         if self.holder.get() == me { return }
         self.kept.set(0)
         self.holder.set(nobody)
     }
 
     /// The write `task` asked for, asked for no more.
-    fn unasked(task: int) { self.asked.set(self.asked.get().filter(it.task != task)) }
+    fn unasked(task: int) {
+        if self.asked.get().length == 1 {
+            self.asked.set([])
+        } else {
+            uncut(() -> self.asked.set(self.asked.get().filter(it.task != task)))
+        }
+    }
 
     /// Where the others wait.
     fn lined() -> List<int> {
         let line = self.line.get() ?? avra_gate_new()
         self.line.set(line)
         line
+    }
+}
+
+impl Asked {
+    /// Where its task waits.
+    fn stood() -> List<int> {
+        let place = self.place.get() ?? avra_gate_new()
+        self.place.set(place)
+        place
+    }
+
+    /// Whether its task waited there, and does no more.
+    fn rung() -> bool {
+        let place? = self.place.get() else { return false }
+        avra_gate_claim(place) >= 0
     }
 }
 

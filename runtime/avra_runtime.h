@@ -104,6 +104,10 @@ void avra_slot_put_moved(void* arr, int64_t i, void* v);
 // its end, or 1 when a trap on this task ended it, the trap's words being
 // `avra_guard_words` (owned text) and the writes the body made standing.
 int64_t avra_guard_run(void* body);
+// The same over any `code`, handed `on`.
+typedef _Bool (*GuardCode)(void*);
+int64_t avra_guard_called(GuardCode code, void* on);
+int avra_guard_stands(void);
 // Whether a trap this task's guard caught is unwinding toward it: a frame it passes cancels the tasks it holds as it
 // joins them. Cold: a caller asks only where a guard stands (`avra_guard_chain` not null).
 int avra_trap_unwinding(void);

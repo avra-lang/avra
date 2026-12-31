@@ -230,6 +230,7 @@ enum { HELD = 4 };
 // A claim is another party's (CLAIMED) or the task's OWN: an arm it
 // found ready as it armed, which promised nothing to anyone.
 enum { CLAIMED = 1, CLAIMED_OWN = 2 };
+enum { GUARDED = 1, TRAPPED = 2 };
 struct Fiber {
     void* sp;               // the saved stack top while switched out; NULL until first run
     uintptr_t floor;        // a saved stack top below this has left the stack; 0 for main
@@ -252,6 +253,7 @@ struct Fiber {
     uint8_t interrupted;    // whether the last descriptor park ended by an interrupt
     uint8_t unwinding;      // the unwind bit while switched out (`avra_unwinding` while running)
     uint8_t shield_depth;   // `defer`s running under a shield: calls are not cut between them
+    uint8_t guarded;        // the body runs under a guard of the task's own: GUARDED, then TRAPPED where it caught
     uint8_t shield_saved;   // the unwind bit the outermost shield bracket saved
     uint8_t wide;           // a case's own task: it runs on the wide stack
     uint8_t own_turns;      // parks that answered its own claim since it last asked the world
@@ -291,7 +293,8 @@ enum { TASK_FIBER = GATE_CELLS, TASK_BODY, TASK_ANSWER, TASK_AT, TASK_END, TASK_
 // The unwind frames a task has passed: sixteen on the record, the
 // middle dropped and counted once they fill.
 enum { UNWIND_CAP = AVRA_UNWIND_CAP, TASK_FRAMES_N = TASK_FRAMES + UNWIND_CAP, TASK_DROPPED, TASK_CELLS };
-enum { END_LIVE, END_ANSWERED, END_CANCELLED };
+// A task that TRAPPED holds the trap's words where its answer would stand, until one that joins it has HEARD them.
+enum { END_LIVE, END_ANSWERED, END_CANCELLED, END_TRAPPED, END_HEARD };
 
 static int64_t* task_cells(void* task) { return ((AvraArray*)task)->data; }
 
@@ -2472,6 +2475,27 @@ static AvraUnwind* task_unwind(void) {
 
 __attribute__((constructor)) static void unwind_hooked(void) { avra_unwind_running = task_unwind; }
 
+// A TASK SPAWNED UNDER A GUARD RUNS UNDER ONE: its trap unwinds its own frames, then is told to whoever joins it, so a trap
+// anywhere below a guarded run reaches that run. Not on a page, where a guarded run stands apart from the frames that wait.
+typedef struct { void* body; void* answer; } GuardedBody;
+
+static _Bool guarded_body(void* on) {
+    GuardedBody* g = on;
+    g->answer = ((TaskCode)(uintptr_t)((AvraArray*)g->body)->data[0])(g->body);
+    return 1;
+}
+
+// What the body answered, or the words it trapped with, `self` marked so.
+__attribute__((noinline, cold))
+static void* guarded_answer(Fiber* self, void* body) {
+    GuardedBody g = { body, NULL };
+    if (!avra_guard_called(guarded_body, &g)) return g.answer;
+    avra_rc_release(g.answer);
+    self->guarded = TRAPPED;
+    avra_unwinding = 1;
+    return (void*)avra_guard_words();
+}
+
 // Where every new fiber begins: run the body, keep its answer, wake
 // whoever waits on it, and hand the thread on for good.
 #if AVRA_HOSTED
@@ -2485,14 +2509,14 @@ static void fiber_start(void) {
     void* task = self->task;
     void* body = (void*)(uintptr_t)task_cells(task)[TASK_BODY];
     TaskCode code = (TaskCode)(uintptr_t)((AvraArray*)body)->data[0];
-    void* answer = code(body);
+    void* answer = self->guarded ? guarded_answer(self, body) : code(body);
     int64_t* cells = task_cells(task);
     cells[TASK_ANSWER] = (int64_t)(uintptr_t)answer;
     cells[TASK_FIBER] = 0;
     // A BODY THAT COMES BACK UNWINDING LEFT AT A CANCEL POINT: it ended
     // cancelled, and a join reads no answer of its. WHO ASKED is the
     // standing request; a body that answered names itself.
-    cells[TASK_END] = avra_unwinding ? END_CANCELLED : END_ANSWERED;
+    cells[TASK_END] = !avra_unwinding ? END_ANSWERED : self->guarded == TRAPPED ? END_TRAPPED : END_CANCELLED;
     cells[TASK_BY] = avra_unwinding ? asker_of(self) : id_of(self);
     cells[TASK_SINCE] = avra_unwinding ? 0 : ++g_stamp;
     gate_opened(task, id_of(self));
@@ -2521,6 +2545,9 @@ void* avra_task_spawn(void* body) {
     void* task = task_made(f, body);
     f->task = task;
     scope_inherited(f, g_current);
+#ifndef __wasm__
+    if (__builtin_expect(avra_guard_chain != NULL, 0)) f->guarded = avra_guard_stands() ? GUARDED : 0;
+#endif
     avra_rc_retain(task);                       // the running fiber's own reference
     if (TRACING) traced_spawn(f, body);
     ready_push(f);
@@ -2585,6 +2612,22 @@ static int64_t* task_awaited(void* task, int deaf) {
 __attribute__((noinline, cold, noreturn))
 static void join_refused(void) { avra_trap("a join takes a task that answers, and this one was cancelled"); }
 
+// A TRAPPED TASK'S JOINER TRAPS WITH ITS WORDS, each that asks its answer.
+__attribute__((noinline, cold, noreturn))
+static void trap_joined(int64_t* cells) {
+    cells[TASK_END] = END_HEARD;
+    avra_trap((const char*)(uintptr_t)cells[TASK_ANSWER]);
+}
+
+// The scope that owns a trapped task nobody heard ends: the scope traps, or where it is leaving already — by a trap of its
+// own, or a cancel — the words go to the log, since one trap is all it can raise.
+__attribute__((noinline, cold))
+static void trap_settled(int64_t* cells) {
+    if (!avra_unwinding && g_current->cancel_by == 0 && !avra_trap_unwinding()) trap_joined(cells);
+    cells[TASK_END] = END_HEARD;
+    fprintf(stderr, "avra: a task trapped, and its scope was ending already: %s\n", (const char*)(uintptr_t)cells[TASK_ANSWER]);
+}
+
 // A JOIN IS A CANCEL POINT: a cancel the caller's own asker left cuts
 // the park, the bit the after-call test reads is set, and no answer is
 // handed back. A TASK THAT ENDED CANCELLED HAS NO ANSWER, AND ITS
@@ -2597,7 +2640,8 @@ static void join_refused(void) { avra_trap("a join takes a task that answers, an
 void* avra_task_join(void* task) {
     int64_t* cells = task_awaited(task, 0);
     if (avra_unwinding) return NULL;
-    if (cells[TASK_END] == END_CANCELLED) {
+    if (cells[TASK_END] != END_ANSWERED) {
+        if (cells[TASK_END] >= END_TRAPPED) trap_joined(cells);
         if (g_current->shield_depth) join_refused();
         cancel_passed(g_current, cells[TASK_BY]);
         cancel_met();
@@ -2615,6 +2659,7 @@ void* avra_task_join(void* task) {
 void* avra_task_join_caught(void* task) {
     int64_t* cells = task_awaited(task, 0);
     if (!cells[GATE_OPEN]) return NULL;
+    if (cells[TASK_END] >= END_TRAPPED && !avra_unwinding) trap_joined(cells);
     if (cells[TASK_END] != END_CANCELLED) return NULL;
     void* box = avra_array_sized(2);
     avra_array_push(box, cells[TASK_BY]);
@@ -2630,7 +2675,9 @@ void* avra_task_join_caught(void* task) {
 void avra_task_settle(void* task) {
     if (!task) return;
     if (g_current->cancel_by != 0 || (avra_guard_chain != NULL && avra_trap_unwinding())) task_cancelled(task, id_of(g_current));
-    task_awaited(task, 1);
+    if (!task_cells(task)[GATE_OPEN]) task_awaited(task, 1);
+    int64_t* cells = task_cells(task);
+    if (__builtin_expect(cells[TASK_END] == END_TRAPPED, 0)) trap_settled(cells);
 }
 
 // The program ends once each task it cancelled has: one no block had to join
@@ -2640,7 +2687,7 @@ static void cancelled_awaited(void) {
         void* task = f == g_current || !f->cancel_by || f->state == FIBER_DONE ? NULL : f->task;
         if (!task) { f = f->all_next; continue; }
         avra_rc_retain(task);
-        task_awaited(task, 1);
+        avra_task_settle(task);
         avra_rc_release(task);
         f = g_all;
     }
@@ -2659,7 +2706,8 @@ static void tasks_shed(AvraArray* a) {
     int64_t kept = 0;
     for (int64_t i = 0; i < a->len; i++) {
         void* t = (void*)(uintptr_t)a->data[i];
-        if (task_cells(t)[GATE_OPEN]) {
+        // a trap nobody heard is its owner's end to raise, never a push's
+        if (task_cells(t)[GATE_OPEN] && task_cells(t)[TASK_END] != END_TRAPPED) {
             avra_task_settle(t);
             avra_rc_release(t);
             continue;
@@ -2693,9 +2741,10 @@ void avra_tasks_release(void* list, int64_t cancelled) {
         for (int64_t i = a->len; i-- > 0;) {
             void* task = (void*)(uintptr_t)a->data[i];
             int alone = !task_cells(task)[GATE_OPEN] && ((const Header*)task - 1)->rc == 2;
+            int unheard = task_cells(task)[TASK_END] == END_TRAPPED && ((const Header*)task - 1)->rc == 1;
             if (alone && cancelled) avra_task_cancel(task);
             if (!join) continue;
-            if (alone) avra_task_settle(task);
+            if (alone || unheard) avra_task_settle(task);
             a->len = i;
             avra_rc_release(task);
         }
@@ -3340,80 +3389,7 @@ static void clock_turned(void) { poll_counted(); }
 // The timer window's length, for a test that asserts its bound.
 int64_t avra_sched_timer_turns(void) { return g_timer_turns; }
 
-// ── The seeded order ────────────────────────────────────────────
-
-void avra_sched_seed(int64_t schedule) {
-    g_seeded = 1;
-    g_schedule = schedule;
-    g_seed_state = (uint64_t)schedule;
-    g_choices = 0;
-    g_path_last_len = 0;
-    // NO SOURCE, AND THE TICK IS HELD: every checked back-edge takes
-    // its cold side, where the turn is drawn from the schedule.
-    __atomic_store_n(&avra_tick, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&avra_tick_wanted, 0, __ATOMIC_RELAXED);
-    g_timer_until = 0;
-    poll_counted();
-}
-
-// The first unseeded switch after it finds the poller's count spent and
-// sets it again. IN PATH MODE the walk moves to the next order here, so
-// a caller reads exhaustion before it asks for another.
-int64_t avra_sched_settle(void) {
-    g_seeded = 0;
-    __atomic_store_n(&avra_tick, 0, __ATOMIC_RELAXED);
-    if (g_path_mode == PATH_ENUM) path_step();
-    return g_choices;
-}
-
-// A run inside a run keeps the outer schedule whole, to put it back.
-typedef struct { int seeded; int64_t schedule; uint64_t state; int64_t choices; uint8_t tick; } Schedule;
-static Schedule* g_outer_schedules = NULL;
-static size_t g_runs = 0;
-static int run_deadlocked(void) { return g_vnext_asking && g_runs > 0; }
-static size_t g_runs_cap = 0;
-
-void avra_sched_run_begins(void) {
-    if (g_runs == g_runs_cap) {
-        g_runs_cap = g_runs_cap ? g_runs_cap * 2 : 8;
-        g_outer_schedules = realloc(g_outer_schedules, g_runs_cap * sizeof(Schedule));
-        if (!g_outer_schedules) avra_trap("the scheduler ran out of memory for a run's schedule");
-    }
-    g_outer_schedules[g_runs++] = (Schedule){ g_seeded, g_schedule, g_seed_state, g_choices, avra_tick };
-    g_seeded = 0;
-    __atomic_store_n(&avra_tick, 0, __ATOMIC_RELAXED);
-    avra_clock_run_begins();
-    avra_run_hooks_begin();
-}
-
-void avra_sched_run_ends(void) {
-    if (g_runs == 0) avra_trap("defect: a run's schedule ended that never began");
-    avra_run_hooks_end();
-    Schedule outer = g_outer_schedules[--g_runs];
-    g_seeded = outer.seeded;
-    g_schedule = outer.schedule;
-    g_seed_state = outer.state;
-    g_choices = outer.choices;
-    __atomic_store_n(&avra_tick, outer.tick, __ATOMIC_RELAXED);
-    // THE RUN'S SOURCE STANDS DOWN: an evaluated run's tasks are gone,
-    // and the host's own stand again exactly as they stood.
-    if (!pinned()) avra_tick_stood_down();
-    // THE SCHEDULE IS PUT BACK BEFORE THE CLOCK: ending the clock's run
-    // asks the switch whether it is pinned, which reads the schedule —
-    // the outer one, or the next switches run on the inner run's pin.
-    avra_clock_run_ends();
-}
-
-// THE TRIPWIRE: a run evaluated inside its host shares the host's one
-// scheduler — its timer heap, its poller. Its first task row asks here:
-// a host timer or descriptor waiter filed beside a run that will wait
-// would be fired by the run's clock, or would hide the run's deadlock.
-void avra_sched_guest_waits(void) {
-    if (g_runs == 0 || (g_timers_len == 0 && g_parked_fds == 0)) return;
-    char words[200];
-    avra_fmt(words, sizeof words, "a program waits inside a host that is itself waiting (%lld timer(s), %lld descriptor waiter(s) filed) — the two share one scheduler, so its clock would fire the host's timers", (long long)g_timers_len, (long long)g_parked_fds);
-    avra_trap(words);
-}
+#include "avra_order.h"
 
 #if AVRA_HOSTED
 // ── What a hosted scheduler does not carry ──────────────────────

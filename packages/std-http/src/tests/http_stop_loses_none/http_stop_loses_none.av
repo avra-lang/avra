@@ -1,0 +1,91 @@
+//! proves: a stop answers the request on its way — on a connection it had accepted that sent nothing yet, and on one still
+//! waiting in the queue — with `connection: close`; one that never sends is closed within the moment it is given, not the drain
+use @std.test.{must}
+use @std.http.frame.{limits}
+use @std.http.http.{text}
+use @std.http.server.{Server, Timing, served}
+use @std.io.{env_or, remove, write_text}
+use @std.net.{Conn, NetError, connect, listen, timely}
+use @std.process.{cmd, tool}
+use @std.time.{Duration, ms, now_ms, now_ns, secs, sleep}
+
+type App = {}
+
+fn read_out(c: Conn) -> string {
+    mut got = "".bytes()
+    while true {
+        let r = timely(within secs(8) { c.read(65536) })
+        let b? = match r { .Ok(b) -> b, .Err(_) -> null } else { break }
+        got = got.concat(b)
+    }
+    got.text() ?? "?"
+}
+
+fn told(got: string) -> string { "${got.starts_with("HTTP/1.1 200")} ${got.contains("connection: close")} ${got.ends_with("whole")}" }
+
+/// The core kept from every other task for `d`, as work with no wait in it does.
+fn busy(d: Duration) {
+    let until = now_ms() + d.ms()
+    while now_ms() < until { let _ = 0 }
+}
+
+/// A server that `stop` ends as it answers `/last`, once `mark` is written and the core kept a while.
+fn serving(stop: Cell<fn() -> void>, mark: string) -> Result<Server<App>, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let s = served(l, () -> App {}, limits(), Timing { drain: secs(20) }) { _app, q ->
+        if q.target() == "/last" {
+            must(write_text(mark, ""))
+            busy(ms(1500))
+            let stops = stop.get()
+            stops()
+        }
+        text(200, "whole")
+    }
+    stop.set(() -> { s.stop() })
+    .Ok(s)
+}
+
+fn accepted() -> Result<string, NetError> {
+    let stop: Cell<fn() -> void> = Cell.new(() -> {})
+    defer stop.set(() -> {})
+    let s = serving(stop, "")?
+    let run = spawn s.run(cores: 1)
+    let late = connect("127.0.0.1", s.listener.port, secs(2))?
+    defer late.dropped()
+    let silent = connect("127.0.0.1", s.listener.port, secs(2))?
+    defer silent.dropped()
+    sleep(ms(50))
+    let at = now_ms()
+    s.stop()
+    sleep(ms(300))
+    late.write("GET / HTTP/1.1\r\nhost: a\r\n\r\n".bytes())?
+    let got = told(read_out(late))
+    let quiet = read_out(silent)
+    let took = now_ms() - at
+    .Ok(
+        "accepted: ${got}\nsilent: ${quiet == ""} ${took >= 1000 && took < 8000}\nrun ${run.await?}",
+    )
+}
+
+/// A client of another process that connects while the server's one core is busy with the request that stops it.
+fn queued() -> Result<string, NetError> {
+    let stop: Cell<fn() -> void> = Cell.new(() -> {})
+    defer stop.set(() -> {})
+    let mark = "${env_or("TMPDIR", "/tmp")}/avra-http-stop-${now_ns()}"
+    defer { let _ = remove(mark) catch "" }
+    let s = serving(stop, mark)?
+    let run = spawn s.run(cores: 1)
+    let bash = match tool("bash") { .Ok(t) -> t, .Err(e) -> { return .Ok(e.describe().message) } }
+    let line = "until [ -e ${mark} ]; do sleep 0.05; done; exec 3<>/dev/tcp/127.0.0.1/${s.listener.port}; printf 'GET / HTTP/1.1\\r\\nhost: a\\r\\n\\r\\n' >&3; cat <&3"
+    let other = spawn cmd(bash, ["-c", line]).outcome()
+    let last = connect("127.0.0.1", s.listener.port, secs(2))?
+    defer last.dropped()
+    last.write("GET /last HTTP/1.1\r\nhost: a\r\n\r\n".bytes())?
+    let first = told(read_out(last))
+    let got = match other.await { .Ok(o) -> told(o.out.stdout), .Err(e) -> e.describe().message }
+    .Ok("the one that stops it: ${first}\nqueued: ${got}\nrun ${run.await?}")
+}
+
+fn shown() -> Result<string, NetError> { .Ok("${accepted()?}\n${queued()?}") }
+
+match shown() { .Ok(t) -> t, .Err(e) -> "failed: ${e.describe().message}" }

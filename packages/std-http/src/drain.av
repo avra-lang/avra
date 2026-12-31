@@ -1,0 +1,98 @@
+//! drain.av — WHAT A STOP LEAVES A CONNECTION: the clock its waits end by, who is woken to hear of it, and the moment a
+//! connection that has asked nothing yet is given.
+use @std.net.{Bell, Conn}
+use @std.time.{Duration, ms, now_ms, secs}
+
+/// The moment a new connection's first request is given to arrive once a stop was asked: it crosses the stop on the wire,
+/// and a client whose first segment was lost sends it again within a second.
+const first_request: Duration = secs(2)
+
+/// What a stop tells this process's connections: that it was asked,
+/// the clock readings it was asked at and every wait ends by, which
+/// connections are parked
+/// reading, by descriptor, so the stop can wake them, the bells tasks are
+/// parked on, which it rouses, and whether this process accepts, with the
+/// connections the stop took from the queue for it.
+export type Drain = {
+    asked: Cell<bool>,
+    since: Cell<int>,
+    ends: Cell<int>,
+    reading: Cell<List<bool>>,
+    bells: Cell<List<Bell?>>,
+    accepting: Cell<bool>,
+    queued: Cell<List<Conn>>,
+}
+
+/// A drain no stop has asked for.
+export fn undrained() -> Drain {
+    let reading: Cell<List<bool>> = Cell.new([])
+    let bells: Cell<List<Bell?>> = Cell.new([])
+    let queued: Cell<List<Conn>> = Cell.new([])
+    Drain {
+        asked: Cell.new(false),
+        since: Cell.new(0),
+        ends: Cell.new(0),
+        reading: reading,
+        bells: bells,
+        accepting: Cell.new(false),
+        queued: queued,
+    }
+}
+
+impl Drain {
+    /// The drain asked for, ending `limit` from now: the first asking's clock stands.
+    fn begun(limit: Duration) {
+        if self.asked.get() { return }
+        self.since.set(now_ms())
+        self.ends.set(now_ms() + limit.ms())
+        self.asked.set(true)
+    }
+
+    /// How long, in ms, a connection opened at `opened` that has sent nothing yet may still take to begin its first request.
+    fn first_left(opened: int) -> int {
+        let from = if opened > self.since.get() { opened } else { self.since.get() }
+        self.clipped(from + first_request.ms() - now_ms())
+    }
+
+    /// A wait of `wait` ms, ended by the drain once a stop was asked.
+    fn clipped(wait: int) -> int {
+        if !self.asked.get() { return wait }
+        let left = self.ends.get() - now_ms()
+        when {
+            left < 0 -> 0
+            left < wait -> left
+            _ -> wait
+        }
+    }
+
+    /// `wait` — none, when null — cut to what the drain has left once a
+    /// stop was asked.
+    fn bounding(wait: Duration?) -> Duration? {
+        if !self.asked.get() { return wait }
+        ms(self.clipped(wait?.ms() ?? self.ends.get() - now_ms()))
+    }
+
+    /// Whether a stop's drain still has time: a read it cut short is
+    /// read again, under what is left.
+    fn running() -> bool { self.asked.get() && self.ends.get() > now_ms() }
+
+    /// Whether the connection on `fd` is parked reading, filed by its
+    /// descriptor for a stop to wake.
+    fn parked(fd: int, now: bool) {
+        while self.reading.get().length <= fd { self.reading.push(false) }
+        self.reading.set_at(fd, now)
+    }
+
+    /// A connection's bell, filed for its life so a stop rouses whoever
+    /// is parked on it: the place it was filed at, a free one taken
+    /// first.
+    fn filed(b: Bell) -> int {
+        let free = self.bells.get().find_index(it == null) ?? self.bells.get().length
+        if free == self.bells.get().length { self.bells.push(null) }
+        self.bells.set_at(free, b)
+        free
+    }
+
+    /// The connection whose bell is filed at `place` has ended.
+    fn unfiled(place: int) { self.bells.set_at(place, null) }
+}

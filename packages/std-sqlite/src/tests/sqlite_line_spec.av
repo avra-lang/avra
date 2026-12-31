@@ -5,6 +5,7 @@ use @std.sqlite.error.{SqlError}
 use @std.sqlite.open.{Db, OpenConfig}
 use @std.sqlite.sql.{sql}
 use @std.test.{case_dir, same}
+use @std.text.{parse_int}
 use @std.time.{ms, sleep}
 
 /// A new file of one table that takes each name once, and a child whose parent is looked for at the commit.
@@ -39,9 +40,8 @@ fn told(db: Db, texts: List<string>) -> Result<string, SqlError> {
 /// `told`, with none of them seen before.
 fn told_unseen(db: Db, texts: List<string>) -> Result<string, SqlError> {
     let _ = db.begin()?
-    let asked = [spawn did(db, t) for t in texts]
-    sleep(ms(5))
-    let _ = db.commit()?
+    let asked = [spawn did(behind(i + 1, db), t) for i, t in texts.enumerate()]
+    let _ = behind(texts.length + 1, db).commit()?
     let said = [a.await for a in asked].join(" ")
     "${said} | ${rows(db)?}"
 }
@@ -75,12 +75,53 @@ fn cancelled() -> Result<string, SqlError> {
     for w in ["a", "b", "c"] { let _ = db.kept(put(w))? }
     let _ = db.begin()?
     let a = spawn did(db, put("a"))
-    let b = spawn did(db, put("b"))
-    let c = spawn did(db, put("c"))
-    sleep(ms(5))
+    let b = spawn did(behind(2, db), put("b"))
+    let c = spawn did(behind(3, db), put("c"))
+    let _ = behind(4, db)
     b.cancel()
     let _ = db.commit()?
     "${a.await} ${c.await} | ${rows(db)?}"
+}
+
+/// Three writes of tasks of their own that wait together, the one at `cut` cancelled `turns` turns of the others
+/// after they may run: whose row does not stand as its task was told, or `told` where each does.
+fn fate(name: string, second: string, cut: int, turns: int) -> Result<string, SqlError> {
+    let db = made(name)?
+    let _ = did(db, put("z"))
+    let texts = [put("a"), second, put("c")]
+    for t in texts { let _ = db.kept(t)? }
+    let _ = db.begin()?
+    let asked = [spawn did(behind(i + 1, db), t) for i, t in texts.enumerate()]
+    let _ = behind(4, db).commit()?
+    for _i in 0..turns { sleep(ms(0)) }
+    asked[cut].cancel()
+    let said = [t.await catch _ -> "cancelled" for t in asked]
+    let there = rows(db)?.split(" ")
+    let wrong = ["${w} ${said[i]} after ${turns}" for i, w in ["a", "b", "c"].enumerate() if there.contains(w) != (parse_int(said[i]) != null)]
+    if wrong.is_empty() { "told" } else { wrong.join(", ") }
+}
+
+/// `fate` of each of three writes cancelled, sooner and later; `second` is what the one in the middle asks.
+fn fates(name: string, second: string) -> string {
+    [fate("${name}_${cut}_${n}", second, cut, n) catch e -> e.message for cut in 0..3 for n in 0..5]
+        .filter(it != "told")
+        .join("; ")
+}
+
+/// A write whose wait reached its limit as the turn was let go: whether its row stands as it was told.
+fn at_its_limit() -> Result<string, SqlError> {
+    let db = made("limit")?
+    for w in ["a", "b"] { let _ = db.kept(put(w))? }
+    let _ = db.begin()?
+    let a = spawn did(db, put("a"))
+    let _ = behind(2, db)
+    db.turn.patience.set(20)
+    let b = spawn did(db, put("b"))
+    let _ = behind(3, db)
+    sleep(ms(20))
+    let _ = db.commit()?
+    let said = b.await
+    "${a.await} ${rows(db)? == (if said == "sqlite.busy" { "a" } else { "a b" })}"
 }
 
 fn slept() -> string {
@@ -116,10 +157,9 @@ fn counts() -> Result<string, SqlError> {
     for w in ["a", "b", "c"] { let _ = did(db, put(w)) }
     let _ = db.begin()?
     let all = spawn counted(db, "UPDATE t SET who = who || '1'")
-    let none = spawn counted(db, "DELETE FROM t WHERE who = 'z'")
-    let two = spawn counted(db, "DELETE FROM t WHERE id > 1")
-    sleep(ms(5))
-    let _ = db.commit()?
+    let none = spawn counted(behind(2, db), "DELETE FROM t WHERE who = 'z'")
+    let two = spawn counted(behind(3, db), "DELETE FROM t WHERE id > 1")
+    let _ = behind(4, db).commit()?
     "${all.await} ${none.await} ${two.await}"
 }
 
@@ -140,8 +180,8 @@ fn commit_refused() -> Result<string, SqlError> {
     let reader = Db.open_with(asked)?
     let _ = db.keep_turn()?
     let a = spawn did(db, put("a"))
-    let b = spawn did(db, put("b"))
-    sleep(ms(5))
+    let b = spawn did(behind(2, db), put("b"))
+    let _ = behind(3, db)
     let _ = reader.exec("BEGIN")?
     let _ = rows(reader)?
     db.end_turn()
@@ -169,9 +209,8 @@ fn told_once() -> Result<string, SqlError> {
     let other = Db.open("${case_dir()}/once.db")?
     for w in ["a", "odd", "c"] { let _ = db.kept(put(w))? }
     let _ = db.begin()?
-    let asked = [spawn stood_when_told(db, other, w) for w in ["a", "odd", "c"]]
-    sleep(ms(5))
-    let _ = db.commit()?
+    let asked = [spawn stood_when_told(behind(i + 1, db), other, w) for i, w in ["a", "odd", "c"].enumerate()]
+    let _ = behind(4, db).commit()?
     let said = [a.await for a in asked].join(" ")
     "${said} | ${rows(db)?}"
 }
@@ -197,10 +236,9 @@ fn by_hand() -> Result<string, SqlError> {
     for t in ["BEGIN IMMEDIATE", put("a"), put("c")] { let _ = db.kept(t)? }
     let _ = db.begin()?
     let a = spawn did(db, put("a"))
-    let hand = spawn undone_by_hand(db)
-    let c = spawn did(db, put("c"))
-    sleep(ms(5))
-    let _ = db.commit()?
+    let hand = spawn undone_by_hand(behind(2, db))
+    let c = spawn did(behind(3, db), put("c"))
+    let _ = behind(4, db).commit()?
     let said = hand.await?
     "${a.await} ${said} ${c.await} | ${rows(db)?}"
 }
@@ -212,7 +250,7 @@ fn held_elsewhere() -> Result<string, SqlError> {
     for w in ["a", "b"] { let _ = brief.kept(put(w))? }
     let _ = db.begin()?
     let a = spawn did(brief, put("a"))
-    let b = spawn did(brief, put("b"))
+    let b = spawn did(behind(1, brief), put("b"))
     let others = spawn slept()
     let ran = others.await
     let said = "${ran} ${a.await} ${b.await}"
@@ -249,6 +287,13 @@ spec "writes that wait together" {
         same(crashed() catch e -> e.message, "before | before a b c")
     }
     then "one cancelled while it waits is not written" { same(cancelled() catch e -> e.message, "1 2 | a c") }
+    then "each stands as its task was told, whichever is cancelled and whenever" { same(fates("cut", put("b")), "") }
+    then "and so where one of them ends the transaction, and the others are run by themselves" {
+        same(fates("cut_ending", "INSERT OR ROLLBACK INTO t (who) VALUES ('z')"), "")
+    }
+    then "and so where its wait reaches its limit as the turn is let go" {
+        same(at_its_limit() catch e -> e.message, "1 true")
+    }
     then "one whose trigger fails leaves nothing of the trigger's either" {
         same(beside_a_trigger() catch e -> e.message, "1 sqlite.constraint.trigger 2 | a c | a c")
     }

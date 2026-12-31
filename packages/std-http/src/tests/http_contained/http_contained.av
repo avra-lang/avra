@@ -1,0 +1,151 @@
+//! proves: a request whose handler traps — by an index, a `!` on none, a division by none, in a transaction, in a task it spawned —
+//! is answered 500 with nothing of the trap in it and its connection closed, while a request beside it is answered whole; what
+//! it held is let go, the application stands as before it, a stream that traps breaks off, and `run` ends as it would have
+use @std.test.{must}
+use @std.http.frame.{limits, no_bytes}
+use @std.http.h2.{h2_client}
+use @std.http.hpack.{header_field}
+use @std.http.http.{Pulled, Request, Response, Stream, Unrouted, Upgrade, status, text}
+use @std.http.server.{Server, served, timing}
+use @std.net.{Conn, NetError, connect, listen, timely}
+use @std.sqlite.{Db, sql}
+use @std.time.{ms, secs, sleep}
+use tests.support.{count, dir, opened, undated}
+
+/// A plain field is a connection's own.
+type App = { asked: int }
+
+fn indexed(xs: List<int>, at: int) -> int { xs[at] }
+fn shared(n: int, among: int) -> int { n / among }
+
+fn idles(ended: Cell<int>) -> int {
+    defer { ended.set(ended.get() + 1) }
+    sleep(secs(600))
+    0
+}
+
+fn none_there(at: int) -> int? { if at > 9 { at } else { null } }
+
+fn in_transaction(db: Db) -> int {
+    must(db.begin())
+    defer db.finish()
+    must(db.run(sql("INSERT INTO rows (who) VALUES (1)")))
+    indexed([], 4)
+}
+
+fn in_task(ended: Cell<int>) -> int {
+    let beside = spawn idles(ended)
+    let t = spawn indexed([1], 7)
+    t.await + beside.await
+}
+
+fn left_task(ended: Cell<int>) -> int {
+    let _beside = spawn idles(ended)
+    let _t = spawn indexed([1], 8)
+    sleep(ms(5))
+    indexed([1], 9)
+}
+
+fn piece(n: Cell<int>) -> Pulled {
+    n.set(n.get() + 1)
+    Pulled.Data("${indexed([7], n.get() - 1)}".bytes())
+}
+
+fn answered(mut app: App, db: Db, ended: Cell<int>, q: Request<Unrouted>) -> Response {
+    app.asked = app.asked + 1
+    let n = match q.target() ?? "?" {
+        "/index" -> indexed([1, 2, 3], 7),
+        "/none" -> none_there(3)!,
+        "/zero" -> shared(app.asked, 0),
+        "/transaction" -> in_transaction(db),
+        "/task" -> in_task(ended),
+        "/left" -> left_task(ended),
+        "/slow" -> {
+            sleep(ms(150))
+            app.asked
+        },
+        "/stream" -> {
+            let sent = Cell.new(0)
+            return status(200) with { stream: Stream { pull: () -> piece(sent) } }
+        },
+        "/upgrade" -> {
+            return status(101).with_header("upgrade", "x") with { upgrade: Upgrade { run: (_c, _rest) -> { let _ = indexed([], 1) } } }
+        },
+        _ -> app.asked,
+    }
+    text(200, "${n}")
+}
+
+fn read_out(c: Conn) -> string {
+    mut got = "".bytes()
+    while true {
+        let r = timely(within secs(2) { c.read(65536) })
+        let b? = match r { .Ok(b) -> b, .Err(_) -> null } else { break }
+        got = got.concat(b)
+    }
+    undated(got.text() ?? "?").replace("\r\n", "/")
+}
+
+/// Everything `head` is answered on a connection of its own, which the server ends.
+fn asked(port: int, head: string) -> Result<string, NetError> {
+    let c = connect("127.0.0.1", port, secs(2))?
+    defer c.dropped()
+    c.write("${head}\r\nhost: a\r\n\r\n".bytes())?
+    .Ok(read_out(c))
+}
+
+/// `paths` asked at once on one HTTP/2 connection: each stream's status.
+fn asked_h2(port: int, paths: List<string>) -> Result<string, NetError> {
+    let c = connect("127.0.0.1", port, secs(2))?
+    defer c.dropped()
+    mut h = h2_client(limits())
+    for p in paths {
+        let _ = h.ask(
+            [
+                header_field(":method", "GET"),
+                header_field(":scheme", "http"),
+                header_field(":path", p),
+                header_field(":authority", "a"),
+            ],
+            no_bytes,
+        )
+    }
+    c.write(h.drained())?
+    mut got = no_bytes
+    mut at = 0
+    mut heads: Map<int, string> = {}
+    while heads.length < paths.length {
+        let r = timely(within secs(2) { c.read(65536) })
+        let b? = match r { .Ok(b) -> b, .Err(_) -> null } else { break }
+        got = got.concat(b)
+        at = h.fed(got, at)
+        for x in h.taken() { heads.set(x.stream, x.fields.find(it.name == ":status".bytes())?.value?.text() ?? "?") }
+        c.write(h.drained())?
+    }
+    .Ok([heads.get(1 + 2 * i) ?? "none" for i in 0..paths.length].join(" "))
+}
+
+fn shown() -> Result<List<string>, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let db = opened("${dir()}/rows.db")?
+    let ended = Cell.new(0)
+    let s = served(l, () -> App { asked: 0 }, limits(), timing()) { mut app, q -> answered(app, db, ended, q) }
+    let run = spawn s.run(cores: 1)
+    let beside = spawn asked(l.port, "GET /slow HTTP/1.1\r\nconnection: close")
+    let crashed = ["${p}: ${asked(l.port, "GET /${p} HTTP/1.1")?}" for p in ["index", "none", "zero", "transaction", "task", "left", "stream"]]
+    let more = [
+        "upgrade: ${asked(l.port, "GET /upgrade HTTP/1.1\r\nconnection: upgrade\r\nupgrade: x")?}",
+        "taking no JSON: ${asked(l.port, "GET /index HTTP/1.1\r\naccept: text/html")?}",
+        "a body, and one behind it: ${asked(l.port, "POST /index HTTP/1.1\r\ncontent-length: 40\r\nhost: a\r\n\r\n0123456789012345678901234567890123456789GET /after HTTP/1.1")?}",
+        "one before it: ${asked(l.port, "GET / HTTP/1.1\r\nhost: a\r\n\r\nGET /index HTTP/1.1")?}",
+        "beside: ${beside.await?}",
+        "streams: ${asked_h2(l.port, ["/slow", "/index", "/task", "/"])?}",
+        "a write after: ${match db.run(sql("INSERT INTO rows (who) VALUES (2)")) { .Ok(_) -> count(db), .Err(e) -> e.message }}",
+        "after: ${asked(l.port, "GET / HTTP/1.1\r\nconnection: close")?}",
+        "tasks ended: ${ended.get()}",
+    ]
+    s.stop()
+    .Ok(crashed.concat(more).concat(["served ${run.await?}"]))
+}
+
+match shown() { .Ok(t) -> t.join("\n"), .Err(e) -> "failed: ${e.describe().message}" }
