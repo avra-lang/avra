@@ -1,0 +1,168 @@
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index ed0cc1abcf..ccf4af6b44 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -25,7 +25,7 @@ use @std.avra.generated.{
+ }
+ use @std.avra.package.{MANIFEST, manifest_named, tool_rows}
+ use image.{STANDS_ALONE}
+-use @std.io.{env, make_dirs, read_text, removed_tree, this_process, write_text}
++use @std.io.{env, make_dirs, read_text, removed_tree, stamp, this_process, write_text}
+ use @std.path.{joined_path}
+ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+ use @std.engine.hash.{hash}
+@@ -55,9 +55,18 @@ export fn runner(root: string, std: string) -> AvraRunner? {
+     AvraRunner {
+         run: (asks, known) -> maker.made(asks, known),
+         codes: (calls) -> maker.codes(calls),
++        maker: compiler_here,
+     }
+ }
+ 
++/// This compiler, by where it stands and its file's stamp: another built in its place is another. None where it has no stamp
++/// to tell it by.
++fn compiler_here() -> string? {
++    let at = this_program().path
++    let stamped? = stamp(at) else { return null }
++    "${at} ${stamped}"
++}
++
+ /// Set in a tool's own build: it runs no generator.
+ const IN_TOOL: string = "AVRA_IN_TOOL"
+ 
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 27a63f223f..d78b79be60 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -135,6 +135,9 @@ export type AvraRunner = {
+     /// The code each of the calls handed over reaches in a tool, as one hash each: none for a call whose tool does not
+     /// stand.
+     codes: fn(List<AvraToolCall>) -> List<string?>,
++    /// Which compiler builds the tools: what a refusal of a tool's source rests on beside the source; none where it cannot
++    /// be told.
++    maker: fn() -> string? = () -> "",
+ }
+ 
+ /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
+@@ -145,6 +148,15 @@ export ctx generating: AvraRunner? = null
+ @input
+ export fn generators_run() -> bool { ctx.generating != null }
+ 
++/// Which compiler builds this process's tools: asked each process and kept by its value, never by where the compiler stands
++/// — a path kept as a question's argument would be asked of the compiler before this one, which has not moved. None where it
++/// cannot be told.
++@input
++fn tools_maker() -> string? {
++    let runner? = ctx.generating else { return "" }
++    (runner.maker)()
++}
++
+ /// A runner that answers each ask alone by `one`, and says no call's code.
+ export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
+     AvraRunner { run: (asks, _known) -> asks.map(one), codes: (calls) -> calls.map((_c) -> null) }
+@@ -986,9 +998,15 @@ fn written_arguments(site: string, name: string) -> List<string> {
+     [w.written() for s in statements(parsed(site)) for a in s.annotation() if a.at_name() == "@${name}" for w in a.argument() ?? []]
+ }
+ 
+-/// `answer`, read as this run's alone where it is a stop: a fault of the run is asked again next run, never kept.
++/// `answer`, read as this run's alone where it is a stop: a fault of the run is asked again next run, never kept. A failure
++/// rests on the compiler that built the tool too, so another compiler asks again; on one that cannot be told, none stands.
+ fn kept_or_run(answer: AvraGenerated) -> AvraGenerated {
+-    if answer.stopped() { not_kept() }
++    let stands = match answer {
++        .Made(_) or .Unrun -> true,
++        .Failed(_) -> tools_maker() != null,
++        .Stopped(_) -> false,
++    }
++    if !stands { not_kept() }
+     answer
+ }
+ 
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 09d6c5e872..7fdfb7e99e 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -36,7 +36,9 @@ const TRAIT_GEN_TEXT: string = "use @std.meta.{Directive, Type}\n\nexport trait
+ const T_TRAIT_TEXT: string = "use @q.gen.{Gen}\n\n@Gen\nexport type T = { k: int }\n"
+ 
+ /// What the stub runner makes of any annotated item: one method of `T`.
+-fn made(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made(["impl T {\n    fn n() -> int { self.k + 1 }\n}\n"]) }
++fn made(_a: AvraGeneratorAsk) -> AvraGenerated { made_answer() }
++
++fn made_answer() -> AvraGenerated { AvraGenerated.Made(["impl T {\n    fn n() -> int { self.k + 1 }\n}\n"]) }
+ 
+ /// `@std.meta`, `@q.gen` written as `gen` and `app` listed in the engine here, `app`'s entry written as `main` and its
+ /// annotated type as `t`.
+@@ -70,7 +72,8 @@ fn made_read_by(n: int) -> string {
+     let companion = AvraSourceFile.Made("src/t.av", AvraModulePath { package: "@q.gen", path: [] })
+     let faces = APP.item_faces(companion).length
+     let definitions = APP.item_definitions(companion).length
+-    let readers = ctx.engine.done
++    let readers = ctx.engine
++        .done
+         .get()
+         .filter(it.query.ends_with("AvraPackage.made"))
+         .flat_map((q) -> ctx.engine.read_by(q))
+@@ -130,7 +133,10 @@ spec "generated — a declaring annotation's items" {
+         ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), body(2))
+         let _ = APP.checked()
+         let again = ctx.engine.worked().drop(before).map(it.split(".").last()!)
+-        same("laws ${again.filter(it == "laws_placed").length}, surfaces ${again.filter(it == "surface").length}", "laws 0, surfaces 1")
++        same(
++            "laws ${again.filter(it == "laws_placed").length}, surfaces ${again.filter(it == "surface").length}",
++            "laws 0, surfaces 1",
++        )
+     }
+     then "a companion's text is made once, however many of its items are read" {
+         all_of(
+@@ -755,6 +761,50 @@ spec "generated — a generator is known by the code its call reaches" {
+     then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
+ }
+ 
++/// How often a generator runs for the compiler `next` where the compiler `a` ran it first over the same store and it answered
++/// `answer`, its tool saying its call reaches the code `said` — none where the source of the tool was refused. No `next` is a
++/// compiler that cannot be told, both times.
++fn run_again(next: string?, said: string?, answer: AvraGenerated) -> string {
++    let store = memory_store()
++    let runs = Cell.new(0)
++    let built_by = (maker: string?) -> {
++        ctx engine = Engine.opened(store, definitions())
++        ctx generating = AvraRunner {
++            run: (asks, _known) -> {
++                runs.set(runs.get() + 1)
++                asks.map((_a) -> answer)
++            },
++            codes: (calls) -> calls.map((_c) -> said),
++            maker: () -> maker,
++        }
++        let _ = main_built()
++    }
++    built_by(if next == null { null } else { "a" })
++    let first = runs.get()
++    built_by(next)
++    "${first} then ${runs.get() - first}"
++}
++
++spec "generated — a refusal names its compiler" {
++    then "one a compiler kept is asked again by another, and never again by itself" {
++        let refused = AvraGenerated.Failed("its tool does not build")
++        same(
++            "${run_again("b", null, refused)}, ${run_again("a", null, refused)}",
++            "1 then 1, 1 then 0",
++        )
++    }
++    then "one of a compiler that cannot be told is asked again by the next run" {
++        same(run_again(null, null, AvraGenerated.Failed("its tool does not build")), "1 then 1")
++    }
++    then "what a tool made is asked again by neither" {
++        let standing = made_answer()
++        same(
++            "${run_again("b", "code", standing)}, ${run_again("a", "code", standing)}",
++            "1 then 0, 1 then 0",
++        )
++    }
++}
++
+ /// What a generator makes of an item where it makes nothing.
+ fn nothing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([]) }
+ 

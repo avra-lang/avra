@@ -1,0 +1,255 @@
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 100fae6..4c59b17 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -4,7 +4,7 @@
+ //! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
+ //! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+-use @std.c.{CPackage}
++use @std.c.{CPackage, CWay}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+ use @std.engine.marks.{question}
+@@ -25,7 +25,7 @@ use @std.ir.{
+     symbols_of,
+ }
+ use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
+-use package.{AvraPackage}
++use package.{AvraPackage, AvraPart, parts_at}
+ use reached.{AvraUnitId, unit_id}
+ 
+ /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+@@ -37,18 +37,20 @@ export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
+ export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
+ 
+ impl AvraUnit {
+-    /// Its own code and which unit it is, standing in the package `package`.
+-    fn named_code(package: string) -> AvraNamedCode {
++    /// Its own code and which unit it is, standing in the package `package`, `hosts` the packages leaving each
++    /// fn to the host.
++    fn named_code(package: string, hosts: Map<string, List<string>>) -> AvraNamedCode {
+         AvraNamedCode {
+             unit: unit_id(self.symbol.spelled()),
+-            code: self.own_code(package),
++            code: self.own_code(package, hosts),
+             targets: self.relocations.map(it.hashed()).distinct_by(it.of.spelled()),
+         }
+     }
+ 
+-    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C of `package` where it
+-    /// calls into it.
+-    fn own_code(package: string) -> AvraOwnCode {
++    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C answering what it
++    /// calls of a package's own: `package`'s, and that of each `hosts` says leaves one of them to the host too, since the C
++    /// may lie beside either.
++    fn own_code(package: string, hosts: Map<string, List<string>>) -> AvraOwnCode {
+         mut units: Map<string, bool> = {}
+         for n in called_by(self) { units.set(n, true) }
+         mut statics: Map<string, Static> = {}
+@@ -61,7 +63,9 @@ impl AvraUnit {
+         let code = self
+             .ins
+             .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))))
+-        let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_held()}" } else { "" }
++        let called = self.calls_c()
++        let beside = [package].concat(called.flat_map((f) -> hosts.get(f) ?? [])).distinct()
++        let foreign = if called.is_empty() { "" } else { " c ${beside.map((p) -> AvraPackage { name: p }.c_print()).join(" ")}" }
+         AvraOwnCode {
+             key: "${digest_key(code)}${foreign}",
+             refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+@@ -69,6 +73,9 @@ impl AvraUnit {
+         }
+     }
+ 
++    /// The fns C answers that it calls, each once.
++    fn calls_c() -> List<string> { self.ins.flat_map(called_in_c).distinct() }
++
+     /// It with each constant it holds a place for answered by the code hash its relocation names, as `hash` says it.
+     fn hashes_answered(hash: fn(AvraUnitId) -> string) -> AvraUnit {
+         if self.relocations.is_empty() { return self }
+@@ -128,11 +135,11 @@ fn refs_of(s: string, units: Map<string, bool>, statics: Map<string, Static>) ->
+     if st.debug { [] } else { static_code_syms(st.boxes).filter((c) -> units.has(c)) }
+ }
+ 
+-/// Whether `i` calls a fn C answers that is no runtime row: a package's own.
+-fn calls_into_c(i: Ins) -> bool {
++/// The fn C answers that `i` calls where it is no runtime row: a package's own.
++fn called_in_c(i: Ins) -> List<string> {
+     match i {
+-        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> rt_sig_of(callee) == null,
+-        rest -> false,
++        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> if rt_sig_of(callee) == null { [callee] } else { [] },
++        rest -> [],
+     }
+ }
+ 
+@@ -189,13 +196,17 @@ fn cycle_hashes(
+ }
+ 
+ /// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+-/// entry stands in no home.
+-export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
++/// entry stands in no home and reads its parts `parts`.
++export fn code_hashes_answered(b: AvraBuilt, package: string, parts: List<AvraPart>) -> AvraBuilt {
+     let all = b.units.concat([b.entry])
+     if all.all(it.relocations.is_empty()) { return b }
++    let hosts = AvraPackage { name: package }.hosts_called(all, parts)
+     let hashes = hashes_of(
+         all
+-            .map((u) -> u.named_code(if u.home == null { package } else { b.homes[u.home!].package })),
++            .map(
++                (u) -> u
++                    .named_code(if u.home == null { package } else { b.homes[u.home!].package }, hosts),
++            ),
+     )
+     let hash = (t: AvraUnitId) -> hashes.get(t)!
+     b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+@@ -206,17 +217,44 @@ impl AvraPackage {
+     @question
+     fn c_held() -> string { CPackage { name: self.name }.held() }
+ 
++    /// What this package's own C is made from, as one print: every file of it, and the way its manifest has it
++    /// compiled; nothing where it holds no C.
++    @question
++    fn c_print() -> string {
++        if CPackage { name: self.name }.units().is_empty() { return "" }
++        let way = CWay { include: self.link_row("include"), defines: self.link_row("defines") }
++        "${self.c_held()} ${hash(way.words(false).join("\n").bytes()).spelled()}"
++    }
++
++    /// Which packages leave each fn to the host, among those a reader of the parts `parts` of this package reads.
++    @question
++    fn host_fns(parts: List<AvraPart>) -> Map<string, List<string>> {
++        mut out: Map<string, List<string>> = {}
++        for p in self.reached_written(parts) {
++            for f in AvraPackage { name: p }
++                .hosted(if p == self.name { parts } else { [AvraPart.Package] })
++                .distinct() { out.set(f, (out.get(f) ?? []).concat([p])) }
++        }
++        out
++    }
++
++    /// `host_fns`, for `units`: asked only where one of them calls a fn C answers.
++    fn hosts_called(units: List<AvraUnit>, parts: List<AvraPart>) -> Map<string, List<string>> { if units.all(it.calls_c().is_empty()) { {} } else { self.host_fns(parts) } }
++
+     /// The own code of each unit of the file `home` the program at `path` reaches.
+     @question
+     fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
+-        self
+-            .reached_in(path, home)
+-            .map((at) -> self.unit_read(path, at).unit.named_code(home.package))
++        let units = self.reached_in(path, home).map((at) -> self.unit_read(path, at).unit)
++        let hosts = self.hosts_called(units, parts_at(path))
++        units.map((u) -> u.named_code(home.package, hosts))
+     }
+ 
+     /// The own code of the entry of the program at `path`.
+     @question
+-    fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
++    fn entry_code(path: string) -> AvraNamedCode {
++        let unit = self.entry_read(path).unit
++        unit.named_code(self.name, self.hosts_called([unit], parts_at(path)))
++    }
+ 
+     /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
+     /// and read one at a time through `code_hashed`.
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 6cdd844..e8ac06f 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -359,6 +359,14 @@ impl AvraPackage {
+     @question
+     fn library() -> List<AvraSourceFile> { self.sources().filter((f) -> !in_tests(f.path()) && !self.is_bin(f.path())) }
+ 
++    /// The words this package's manifest gives `key` under `[link]`, as written: none where it gives none.
++    @question
++    fn link_row(key: string) -> List<string> {
++        let text? = file_text(self.file(MANIFEST)) else { return [] }
++        let row? = parse_toml(text).entries.find((e) -> e.section == LINK && e.key == key) else { return [] }
++        match row.value { .Strs(words) -> words, rest -> [] }
++    }
++
+     /// Whether the file at `path` is the program the manifest's `[bin]` names.
+     fn is_bin(path: string) -> bool { self.bin_path() == path }
+ 
+@@ -2255,6 +2263,9 @@ const NAME: string = "name"
+ /// The manifest's section naming the packages a package reads.
+ const DEPENDENCIES: string = "dependencies"
+ 
++/// The manifest's section saying what a package links and how its C is compiled.
++const LINK: string = "link"
++
+ /// The manifest's section naming a package's own program.
+ const BIN: string = "bin"
+ 
+@@ -2520,6 +2531,7 @@ impl AvraWork {
+         code_hashes_answered(
+             made with { refused: [s for i, s in refused if refused.index_of(s) == i], homes: homes },
+             self.package,
++            self.parts,
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/tests/code_hash_spec.av b/packages/std-avra/src/tests/code_hash_spec.av
+index ba58b70..11487a9 100644
+--- a/packages/std-avra/src/tests/code_hash_spec.av
++++ b/packages/std-avra/src/tests/code_hash_spec.av
+@@ -4,6 +4,8 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
++use @std.io.{make_dirs, removed_tree, this_process, write_text}
++use @std.time.{now_ms}
+ use @std.ir.{Ins}
+ use items.{META}
+ use package.{AvraPackage, AvraSources}
+@@ -59,6 +61,34 @@ fn alike(a: string, b: string) -> string {
+     if x == y { "alike" } else { "apart" }
+ }
+ 
++/// The hash of a fn of the program's own that calls `q_answer`, which the package `@q.lib` leaves to the host: its C says
++/// `c`, compiled under `defines`.
++fn over_lib(c: int, defines: string) -> string {
++    let dir = "/tmp/avra-code-hash-${this_process()}-${now_ms()}"
++    let _ = make_dirs("${dir}/src/c")
++    let _ = write_text("${dir}/src/c/lib.c", "int q_answer(void) { return ${c} + A; }\n")
++    let _ = write_text(
++        "${dir}/avra.toml",
++        "[package]\nname = \"@q/lib\"\n\n[link]\ndefines = [\"${defines}\"]\n",
++    )
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
++    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
++    ctx.engine.place("@q.lib", dir)
++    ctx.engine
++        .buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), "export extern fn q_answer() -> int\n")
++    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
++    real_prelude_listed()
++    let b = built_from(
++        [
++            "src/main.av",
++            "use @std.meta.{code_hash}\nuse @q.lib.{q_answer}\n\nfn f() -> int { q_answer() }\n\nlet h = code_hash(f)\n",
++        ],
++    )
++    let _ = removed_tree(dir)
++    "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")}${b.refused.map(it.voice.said).join(" / ")}"
++}
++
+ spec "code hash — answered by the program" {
+     then "a declared fn's hash is answered as text" {
+         same(
+@@ -120,6 +150,13 @@ spec "code hash — answered by the program" {
+             "alike",
+         )
+     }
++    then "another package's C is part of it where that package answers what the fn calls: its text, and what it is compiled by" {
++        let first = over_lib(1, "A=1")
++        same(
++            "${first.length} ${over_lib(1, "A=1") == first} ${over_lib(2, "A=1") == first} ${over_lib(1, "A=2") == first}",
++            "64 true false false",
++        )
++    }
+     then "a recursion hashes" {
+         same(
+             alike(

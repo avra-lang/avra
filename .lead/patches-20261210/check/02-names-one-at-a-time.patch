@@ -1,0 +1,521 @@
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index a1e65fd997..e9b1773ccf 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -149,8 +149,8 @@ export type AvraLowering = {
+     pronouns: Map<int, bool>,
+     /// The declared types the file is typed against: its own first, then each layer.
+     declared: AvraLayers = layered([]),
+-    /// The head each name the file takes from elsewhere is declared by.
+-    renamed: Map<string, SyntaxHead> = {},
++    /// The head each name the file writes is declared by.
++    heads: fn(string) -> SyntaxHead = head_named,
+     /// The fns the file moves aside: a wrapper a derive made takes each name, and its written definition is filed past
+     /// a `\$`.
+     moved: List<string> = [],
+@@ -327,7 +327,7 @@ export fn avra_lowered(
+ ) -> AvraLowered {
+     let started = started_typed(
+         typed_in(text, layers).as_read(),
+-        AvraPieceSeen { layers: layered(layers), hosts: hosts, known: known },
++        AvraPieceSeen { layers: layered(layers), hosts: hosts, known: (n) -> known.contains(n) },
+         on_call_none(),
+     )
+     let cx? = started.cx else { return AvraLowered { ins: [], layouts: [], units: [], refused: started.refused } }
+@@ -345,16 +345,14 @@ type AvraStarted = { cx: AvraLowering?, refused: List<AvraSaid> = [] }
+ /// found, `typed` — the gate every definition passes, lowered or not.
+ export fn gate_refused(
+     t: SyntaxTree,
+-    known: List<string>?,
++    known: fn(string) -> bool,
+     aloft: List<string>,
+     contexts: List<string>,
+     typed: List<AvraSaid>,
+ ) -> List<AvraSaid> {
+     let unread = unread_of(t)
+     if !unread.is_empty() { return unread }
+-    names_said(t, (name) -> known == null || known!.contains(name), aloft)
+-        .concat(contexts_unknown(t, contexts))
+-        .concat(typed)
++    names_said(t, known, aloft).concat(contexts_unknown(t, contexts)).concat(typed)
+ }
+ 
+ /// One definition lowered, its tree and types `typed`, under what it sees `seen`:
+@@ -409,14 +407,14 @@ export fn avra_piece(
+ }
+ 
+ /// What a definition is lowered under: the types its file sees, the fns the host defines, the type its fns belong to
+-/// where it is a file of the prelude's verbs, the names its package knows — none where they cannot be known — and the
++/// where it is a file of the prelude's verbs, whether a name is known beyond it — asked of each name it reads — and the
+ /// top-level run-time bindings of its file, which a fn body never reads.
+ export type AvraPieceSeen = {
+     layers: AvraLayers,
+     hosts: List<string>,
+     fills: List<AvraHoleFill> = [],
+     owner: SyntaxHead? = null,
+-    known: List<string>? = null,
++    known: fn(string) -> bool = (_n) -> true,
+     aloft: List<string> = [],
+     /// The fns the file moves aside, each its definition filed under its moved name.
+     moved: List<string> = [],
+@@ -523,7 +521,7 @@ fn started_typed(typed: AvraTypedRead, seen: AvraPieceSeen, wanted: AvraOnCall)
+             pronouns: marked_in(resolved, pronoun_of),
+             declarations: marked_in(resolved, declaration_of),
+             declared: declared,
+-            renamed: typed.renamed,
++            heads: typed.head,
+             moved: seen.moved,
+             here: seen.here,
+             package: seen.package,
+@@ -1213,7 +1211,7 @@ impl AvraLowering {
+     }
+ 
+     /// The head the name `word` this file writes is declared by: the one thing it names, wherever it is read.
+-    fn head(word: string) -> SyntaxHead { self.renamed.get(word) ?? head_named(word) }
++    fn head(word: string) -> SyntaxHead { (self.heads)(word) }
+ 
+     /// The head an `impl` whose type is written first at `named` is for, the name read as this file reads it; none where
+     /// it names none.
+diff --git a/packages/std-avra/src/names.av b/packages/std-avra/src/names.av
+index 3807f6f402..e85a38e63a 100644
+--- a/packages/std-avra/src/names.av
++++ b/packages/std-avra/src/names.av
+@@ -42,13 +42,13 @@ export fn undefined_of(
+ }
+ 
+ /// Whether a name comes from outside the tree `t`'s scopes: its own items or imports, the language's own types, or
+-/// `outside`.
++/// `outside`, asked only of a name neither answers.
+ fn answered(t: SyntaxTree, outside: fn(string) -> bool) -> fn(string) -> bool {
+     mut own: Map<string, bool> = {}
+     for i in read_tree(t).items {
+         for name in i.face.brings.concat([i.face.declared.name ?? ""]) { own.set(name, true) }
+     }
+-    (name) -> outside(name) || OWNED.contains(name) || own.has(name)
++    (name) -> own.has(name) || OWNED.contains(name) || outside(name)
+ }
+ 
+ /// Each top-level run-time binding `text` reads in a fn body that nothing past the floor answers.
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 8817f7ecb2..332b3dae2c 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -994,15 +994,47 @@ impl AvraPackage {
+         !self.listing().paths.is_empty() || dir_entries(self.file("")) != null
+     }
+ 
+-    /// Every name the files of the parts `parts` of this package declare, and those it is given from outside; none where
+-    /// what they declare cannot be known — a head of one of them does not parse, or a generator one asks did not make
+-    /// what it declares.
++    /// Whether what the files of the parts `parts` of this package declare can be known: each head of them parses, and
++    /// each generator one asks made what it declares.
+     @question
+-    fn names(parts: List<AvraPart>) -> List<string>? {
+-        let surfaces = self.files_in(parts).map(self.marked)
+-        if surfaces.any(it.torn) || parts.flat_map(self.written_in).any((p) -> !self.all_made(p)) { return null }
+-        [n! for f in surfaces for face in f.faces for n in [face.declared.name] if n != null]
+-            .concat(self.listing().outside)
++    fn knowable(parts: List<AvraPart>) -> bool {
++        !self.files_in(parts).any((f) -> self.marked(f).torn) &&
++            parts.flat_map(self.written_in).all(self.all_made)
++    }
++
++    /// Every name the library of this package declares, and those it is given from outside: read whole by `offers` alone.
++    @question
++    fn names() -> Map<string, bool> { self.names_in(self.files_in([AvraPart.Package])) }
++
++    /// Whether the library of this package offers the name `name` to a package that sees it whole: no where what it
++    /// declares cannot be known.
++    @question
++    fn offers(name: string) -> bool { self.knowable([AvraPart.Package]) && self.names().has(name) }
++
++    /// Every name the module `module` declares, each file read as its marks leave it — a fn a derive wraps under its moved
++    /// name — and those the package is given from outside: read whole by `module_knows` alone.
++    @question
++    fn module_names(module: string) -> Map<string, bool> {
++        let root = self.listing().root
++        self.names_in(self.sources().filter(module_of(it.path(), root) == module))
++    }
++
++    /// Whether the module `module` knows the name `name`: one answer a name, no as much as yes, so a name declared or
++    /// taken away moves what reads that name alone.
++    @question
++    fn module_knows(module: string, name: string) -> bool { self.module_names(module).has(name) }
++
++    /// Every name the files `files` declare, and those the package is given from outside.
++    fn names_in(files: List<AvraSourceFile>) -> Map<string, bool> {
++        mut out: Map<string, bool> = {}
++        for f in files {
++            for face in self.marked(f).faces {
++                let n = face.declared.name
++                if n != null { out.set(n!, true) }
++            }
++        }
++        for n in self.listing().outside { out.set(n, true) }
++        out
+     }
+ 
+     /// What the file `file` sees declared of types — its package's, its imports' and the prelude's — read one head at
+@@ -1045,10 +1077,6 @@ impl AvraPackage {
+     @question
+     fn own_types(file: AvraSourceFile) -> AvraDeclaredTypes { declared_types([self.placed(file)]) }
+ 
+-    /// The head each name the file `file` takes from elsewhere is declared by.
+-    @question
+-    fn renamed_in(file: AvraSourceFile) -> Map<string, SyntaxHead> { self.placed(file).renamed }
+-
+     /// What the file `file` alone sees declared of types: read from surfaces alone, so an edit inside an item moves
+     /// nothing.
+     @question
+@@ -1181,7 +1209,7 @@ impl AvraPackage {
+         typed_read(
+             self.typed_file(file, texts),
+             self.definition_types(file, texts, self.names_read(file, texts)),
+-            self.renamed_in(file),
++            (n) -> self.head_in(file, n),
+         )
+     }
+ 
+@@ -1373,7 +1401,7 @@ impl AvraPackage {
+                 .concat(self.beneath().flat_map(it.hosted([AvraPart.Package]))),
+             fills: AvraPackage { name: META }.hole_fills(),
+             owner: self.owner(file),
+-            known: self.known(file),
++            known: (n) -> self.knows(file, n),
+             aloft: self.aloft(file),
+             moved: self.moved(file),
+             here: file,
+@@ -1550,20 +1578,21 @@ impl AvraPackage {
+         if self.listing().verbs.contains(file.path()) { head_named(verb_owner(file.path(), "")) } else { null }
+     }
+ 
+-    /// Every name a definition of the file `file` may read from beyond it: its module's, each file read as its marks
+-    /// leave it — a fn a derive wraps under its moved name — what the file brings, what the package is given from
+-    /// outside, and the prelude's — none where what the package declares cannot be known.
++    /// Whether a definition of the file `file` may read the name `name` from beyond it: one its module declares, one the
++    /// file brings, or one the prelude declares — and any, where what the package declares cannot be known.
++    @question
++    fn knows(file: AvraSourceFile, name: string) -> bool {
++        !self.knowable(parts_at(file.path())) ||
++            self.brought(file).contains(name) ||
++            self.module_knows(module_of(file.path(), self.listing().root), name) ||
++            self.beneath().any(it.offers(name))
++    }
++
++    /// The names the imports of the file `file` bring, and each it reads under another.
+     @question
+-    fn known(file: AvraSourceFile) -> List<string>? {
+-        if self.names(parts_at(file.path())) == null { return null }
+-        let src = self.listing()
+-        let module = module_of(file.path(), src.root)
++    fn brought(file: AvraSourceFile) -> List<string> {
+         let s = self.surface(file)
+-        [n! for p in self.sources() if module_of(p.path(), src.root) == module for f in self.marked(p).faces for n in [f.declared.name] if n != null]
+-            .concat(src.outside)
+-            .concat([b for f in s.faces for b in f.brings])
+-            .concat(s.renamed.keys())
+-            .concat(self.beneath().flat_map((b) -> b.names([AvraPart.Package]) ?? []))
++        s.faces.flat_map(it.brings).concat(s.renamed.keys())
+     }
+ 
+     /// The run-time bindings of the file `file`'s top level that a fn body of it reads: what no body sees.
+@@ -1622,7 +1651,7 @@ impl AvraPackage {
+         if self.owner(file) != null || !unread_of(t).is_empty() { return [] }
+         gate_refused(
+             t,
+-            self.known(file),
++            (n) -> self.knows(file, n),
+             self.aloft(file),
+             self.contexts_seen(file),
+             self.typed_items(file, texts).said,
+@@ -1906,7 +1935,7 @@ impl AvraPackage {
+             self.meant_in(file, t),
+             own,
+             own.over(self.layers_for(file, names)),
+-            self.renamed_in(file),
++            (n) -> self.head_in(file, n),
+         )
+     }
+ 
+diff --git a/packages/std-avra/src/tests/package_spec.av b/packages/std-avra/src/tests/package_spec.av
+index a77a73870f..193339e924 100644
+--- a/packages/std-avra/src/tests/package_spec.av
++++ b/packages/std-avra/src/tests/package_spec.av
+@@ -16,7 +16,7 @@ fn file(path: string) -> EngineLocation { EnginePlace.Package("p").at(path) }
+ const SOURCES: AvraSources = AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] }
+ 
+ /// The questions about the whole package: what an edit inside one file should leave standing.
+-const WIDE: List<string> = ["laws_placed", "names"]
++const WIDE: List<string> = ["laws_placed", "module_names"]
+ 
+ /// What `s` says, after the file it stands in and the item of it, by their places.
+ fn at_item(s: AvraPlacedSaid) -> string { "${at_place(s)}: ${s.voice.said}" }
+@@ -52,9 +52,9 @@ spec "package — remembered" {
+         same(
+             [first, inside, offered].join("\n"),
+             [
+-                "clean — laws_placed, names, names",
++                "clean — laws_placed",
+                 "clean — none package-wide",
+-                "0#0: `b` keeps `f` private — laws_placed, names",
++                "0#0: `b` keeps `f` private — laws_placed",
+             ]
+                 .join("\n"),
+         )
+@@ -78,7 +78,7 @@ spec "package — attacked" {
+         ctx.engine.buffered(file("src/b.av"), "fn f() {}\nfn (")
+         same(
+             "${private.split(" — ")[0]} / ${judged(ctx.engine)}",
+-            "0#0: `b` keeps `f` private / 1#1: expected \")\" — laws_placed, names",
++            "0#0: `b` keeps `f` private / 1#1: expected \")\" — laws_placed",
+         )
+     }
+     then "a package of no files, and a file that is nowhere, are clean" {
+@@ -147,7 +147,7 @@ spec "package — names" {
+         ctx.engine.buffered(file("src/b.av"), "export fn f() {}\nfn h() {}")
+         same(
+             "${missing} / ${judged(ctx.engine)}",
+-            "0#1: `h` is not defined / clean — laws_placed, names",
++            "0#1: `h` is not defined / clean — laws_placed, module_names",
+         )
+     }
+ }
+@@ -769,3 +769,58 @@ spec "package — one answer a file, whoever asks" {
+         same("${P.checked().length}", "2")
+     }
+ }
++
++/// Each question worked again, by its last word, once the file `a` holds `text` and every file is judged and lowered.
++fn woken(e: Engine, text: string) -> List<string> {
++    e.buffered(file("src/a.av"), text)
++    let before = e.worked().length
++    for f in P.sources() {
++        let _ = P.file_refused(f)
++        let _ = P.pieces_lowered(f)
++    }
++    e.worked().drop(before).map(it.split(".").last()!)
++}
++
++/// How many definitions the questions `again` judged, and how many they lowered.
++fn definitions_of(again: List<string>) -> string {
++    "${again.filter(it == "definition_refused").length} judged, ${again.filter(it == "piece").length} lowered"
++}
++
++/// The most questions a fn nothing reads may work in a module of three files: it only goes down.
++const UNREAD_WORKS: int = 0
++
++spec "package — a name is asked one at a time" {
++    then "a fn added or taken away wakes itself and who reads its name, and no other definition of its module" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx.engine.buffered(file("src/b.av"), "fn two() -> int { one() }\n")
++        ctx.engine.buffered(file("src/c.av"), "fn three() -> int { extra() }\n")
++        P.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av", "src/c.av"] })
++        let one = "fn one() -> int { 1 }\n"
++        let last = "fn last() -> int { 4 }\n"
++        let _ = woken(ctx.engine, "${one}${last}")
++        let missed = P.file_refused(source_at("src/c.av")).length
++        let unread = woken(ctx.engine, "${one}fn quiet() -> int { 2 }\n${last}")
++        let read = woken(ctx.engine, "${one}fn extra() -> int { 3 }\n${last}")
++        let answered = P.file_refused(source_at("src/c.av")).length
++        let gone = woken(ctx.engine, "${one}${last}")
++        all_of(
++            [
++                same(
++                    [
++                        definitions_of(unread),
++                        definitions_of(read),
++                        definitions_of(gone),
++                        "${missed} ${answered} ${P.file_refused(source_at("src/c.av")).length}",
++                    ]
++                        .join("\n"),
++                    ["1 judged, 1 lowered", "2 judged, 2 lowered", "0 judged, 0 lowered", "1 0 1"]
++                        .join("\n"),
++                ),
++                same(
++                    if unread.length <= UNREAD_WORKS { "" } else { "${unread.length} worked: ${unread.join(" ")}" },
++                    "",
++                ),
++            ],
++        )
++    }
++}
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 618ba5d32a..2a4025f6a8 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -380,13 +380,13 @@ impl AvraLayers {
+         }
+     }
+ 
+-    /// What the solver knows of the types they declare, each name a file takes from elsewhere read as `renamed` says.
+-    fn facts(renamed: Map<string, SyntaxHead>) -> SyntaxTypeFacts {
++    /// What the solver knows of the types they declare, each name a file writes read as the head `head` gives it.
++    fn facts(head: fn(string) -> SyntaxHead) -> SyntaxTypeFacts {
+         SyntaxTypeFacts {
+             aliases: (n) -> solver_shape(answered(self, n, (e) -> e.alias) ?? width(n)),
+             shapes: (n) -> solver_shape(answered(self, n, (e) -> e.shape)),
+             given: (n) -> answered(self, n, (e) -> e.defaults) ?? [],
+-            renamed: renamed,
++            placed: (n) -> head(n),
+             marking: MARKS,
+             free_members: true,
+             functions: (n) -> avra_functions().get(n)?.rows ?? [],
+@@ -410,7 +410,7 @@ impl AvraLayers {
+             open: (t) -> self.any(t, it.generated),
+             bears: (t) -> t == DYN_HEAD,
+             shown: told,
+-            refused: (n) -> self.hides(renamed.get(n) ?? head_named(n)),
++            refused: (n) -> self.hides(head(n)),
+             unseen: (h) -> !self.names_type(h),
+         }
+     }
+@@ -1133,8 +1133,8 @@ export type AvraTypedFile = {
+     typed: SyntaxTyped,
+     /// What the file itself declares of types, read one head at a time.
+     own: AvraLayers,
+-    /// The head each name the file takes from elsewhere is declared by.
+-    renamed: Map<string, SyntaxHead>,
++    /// The head each name the file writes is declared by.
++    head: fn(string) -> SyntaxHead,
+     /// Each reference of the meant tree and the definition it reads.
+     resolved: List<SyntaxResolved>,
+ }
+@@ -1159,19 +1159,19 @@ export fn typed_meant(
+ ) -> AvraTypedFile {
+     let surface = placed ?? read_tree(t).surface().unmarked()
+     let own = layered([bounds_of(read_tree(t).items, surface.head), declared_types([surface])])
+-    typed_under(t, meant, own, own.over(layers), surface.renamed)
++    typed_under(t, meant, own, own.over(layers), surface.head)
+ }
+ 
+ /// The tree `t`, whose sugars rewritten are `meant`, typed under the declared types `seen`, nearest first — the file's
+-/// own `own` among them — each name it takes from elsewhere read as `renamed` says.
++/// own `own` among them — each name it writes read as the head `head` gives it, asked one name at a time.
+ export fn typed_under(
+     t: SyntaxTree,
+     meant: SyntaxMeant,
+     own: AvraLayers,
+     seen: AvraLayers,
+-    renamed: Map<string, SyntaxHead>,
++    head: fn(string) -> SyntaxHead,
+ ) -> AvraTypedFile {
+-    let signed = (name: string) -> seen.signature(renamed.get(name) ?? head_named(name))
++    let signed = (name: string) -> seen.signature(head(name))
+     let found = meant.tree.resolved(AVRA_SCOPING)
+     AvraTypedFile {
+         source: t,
+@@ -1182,11 +1182,11 @@ export fn typed_under(
+                 AVRA_SCOPING,
+                 avra_typing(),
+                 (n) -> signed(n)?.ty,
+-                seen.facts(renamed) with { seats: (n) -> signed(n)?.seats ?? [] },
++                seen.facts(head) with { seats: (n) -> signed(n)?.seats ?? [] },
+                 resolved: found,
+             ),
+         own: own,
+-        renamed: renamed,
++        head: head,
+         resolved: found,
+     }
+ }
+@@ -1316,29 +1316,29 @@ impl AvraTypedFile {
+     fn file_read() -> AvraFileRead { AvraFileRead { source: self.source, meant: self.meant, types: self.settled() } }
+ 
+     /// This typed file as a definition's lowering reads it.
+-    fn as_read() -> AvraTypedRead { typed_read(self.file_read(), self.own, self.renamed) }
++    fn as_read() -> AvraTypedRead { typed_read(self.file_read(), self.own, self.head) }
+ }
+ 
+ /// A file as lowering reads it: the tree parsed, what it means, and what typing settled of it.
+ @Encoded
+ export type AvraFileRead = { source: SyntaxTree, meant: SyntaxMeant, types: AvraTypes }
+ 
+-/// A definition as its lowering reads it: the file read, the types it declares itself, the head each name it takes from
+-/// elsewhere is declared by, and each reference its meant tree makes with the definition it reads.
++/// A definition as its lowering reads it: the file read, the types it declares itself, the head each name it
++/// writes is declared by, and each reference its meant tree makes with the definition it reads.
+ export type AvraTypedRead = {
+     file: AvraFileRead,
+     own: AvraLayers,
+-    renamed: Map<string, SyntaxHead>,
++    head: fn(string) -> SyntaxHead,
+     resolved: List<SyntaxResolved>,
+ }
+ 
+-/// The definition `file` reads, typed under its own declared types `own` and each name it takes from elsewhere read as
+-/// `renamed` says, as its lowering reads it.
+-export fn typed_read(file: AvraFileRead, own: AvraLayers, renamed: Map<string, SyntaxHead>) -> AvraTypedRead {
++/// The definition `file` reads, typed under its own declared types `own` and each name it writes read as the
++/// head `head` gives it, as its lowering reads it.
++export fn typed_read(file: AvraFileRead, own: AvraLayers, head: fn(string) -> SyntaxHead) -> AvraTypedRead {
+     AvraTypedRead {
+         file: file,
+         own: own,
+-        renamed: renamed,
++        head: head,
+         resolved: file.meant.tree.resolved(AVRA_SCOPING),
+     }
+ }
+diff --git a/packages/std-syntax/src/terms.av b/packages/std-syntax/src/terms.av
+index dc52e26dd6..b0cb6c6d19 100644
+--- a/packages/std-syntax/src/terms.av
++++ b/packages/std-syntax/src/terms.av
+@@ -40,7 +40,9 @@ export type SyntaxTypeFacts = {
+     functions: fn(string) -> List<SyntaxRow> = (_name) -> [],
+     /// Each parameter's default type, by place, of the type named so: an argument left off is that type.
+     given: fn(SyntaxHead) -> List<SyntaxType?> = (_head) -> [],
+-    renamed: Map<string, SyntaxHead> = {},
++    /// The head each name the file being typed writes is declared by, asked one name at a time; none where it stands for
++    /// itself.
++    placed: fn(string) -> SyntaxHead? = (_name) -> null,
+     /// The marks that make a type of their own over what they mark (`dyn View` is `dyn<View>`); any other mark is read
+     /// through.
+     marking: List<string> = [],
+@@ -505,12 +507,12 @@ impl SyntaxTermWritten {
+         }
+     }
+ 
+-    /// It as the file that wrote it names each type: a name it takes by another name read as that one.
+-    fn respelled(renamed: Map<string, SyntaxHead>) -> SyntaxTermWritten {
++    /// It as the file that wrote it names each type: each name read as the head `placed` gives it, else as itself.
++    fn respelled(placed: fn(string) -> SyntaxHead?) -> SyntaxTermWritten {
+         match self {
+-            .Made(head, args) -> .Made(renamed.get(head.plain() ?? "") ?? head, args.map(it.respelled(renamed))),
+-            .Nullable(inner) -> .Nullable(inner.respelled(renamed)),
+-            .Marked(mark, inner) -> .Marked(mark, inner.respelled(renamed)),
++            .Made(head, args) -> .Made(head.placed_by(placed), args.map(it.respelled(placed))),
++            .Nullable(inner) -> .Nullable(inner.respelled(placed)),
++            .Marked(mark, inner) -> .Marked(mark, inner.respelled(placed)),
+             .Var(_) or .Spread(_) -> self,
+         }
+     }
+diff --git a/packages/std-syntax/src/types.av b/packages/std-syntax/src/types.av
+index 94e3a22387..bf3fced2b8 100644
+--- a/packages/std-syntax/src/types.av
++++ b/packages/std-syntax/src/types.av
+@@ -48,6 +48,12 @@ impl SyntaxHead {
+     fn plain() -> string? {
+         match self { .Named(name, home) -> if home.is_empty() { name } else { null }, _ -> null }
+     }
++
++    /// The head `placed` gives it where it is a name standing nowhere and one is given; any other head is itself.
++    fn placed_by(placed: fn(string) -> SyntaxHead?) -> SyntaxHead {
++        let name? = self.plain() else { return self }
++        placed(name) ?? self
++    }
+ }
+ 
+ /// The head a written word names: the notation's own mark, else the word standing nowhere.
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index 7e158d3c60..173abfc845 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -1643,7 +1643,7 @@ impl SyntaxSolving {
+     /// The type the text of node `e` writes, as its file names each type: refused where it names one no declaration the
+     /// program reads names, so what meets it is said nowhere — the name is said where it is written.
+     fn written(e: int) -> int {
+-        let t = self.tree.spelled(e, self.spelling).respelled(self.terms.facts.renamed)
++        let t = self.tree.spelled(e, self.spelling).respelled(self.terms.facts.placed)
+         let s = self.terms.instance(t, self.vars, "${e}")
+         if t.made().any(self.terms.facts.unseen) { self.terms.refuse(s) }
+         s

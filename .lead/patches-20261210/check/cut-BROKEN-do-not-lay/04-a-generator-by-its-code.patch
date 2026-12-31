@@ -1,0 +1,1603 @@
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index 65ccd71..bc6214f 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -1,30 +1,49 @@
+-//! A GENERATOR RUN FOR REAL: what each annotation's fn makes of the item it marks, worked out by one tool for every ask
+-//! handed over at once — a program beside the store whose entry calls each generator on its site's `@std.meta` literal —
+-//! built by this compiler in a child and run, its output what each made, apart. A tool that stops part way is run again
+-//! from the ask after the one it stopped at, and one whose source the compiler refuses is split in two, each half built
+-//! again — so a refusal is only ever said of the ask at fault, never of one that stood beside it. A build stopped by
+-//! anything else is no ask's fault: every ask it held stops alike.
++//! A GENERATOR RUN FOR REAL: what each annotation's fn makes of the item it marks, worked out by a tool — a program of
++//! one package's generators, built by this compiler in a child — that reads its asks as data as it runs and writes what
++//! each made, apart. The program holds every call the build makes of those generators, so an item edited asks the same
++//! program again. A tool that stops part way is run again from the ask after the one it stopped at; one whose source the
++//! compiler refuses is built again a call at a time, so a refusal is only ever said of the asks making the call at fault.
++//! A build stopped by anything else is no ask's fault: every ask it held stops alike. A tool stands in its maker's
++//! process group, so what stops a build's group stops the tools it started.
+ use @std.avra.generated.{
+     AvraGeneratorAsk,
+     AvraGenerated,
+     AvraRunner,
+     AvraToolAnswer,
++    AvraToolCall,
+     REFUSAL_FILE,
+-    batch_entry,
++    TOOL_ASKS,
++    TOOL_CODES,
++    asks_text,
++    call_shown,
++    calls_program,
+     printable,
+     refusal_cleared,
+     tool_answer,
++    tool_program,
+     unbuilt,
+ }
+ use @std.avra.package.{MANIFEST, manifest_named, tool_rows}
+-use @std.io.{env, make_dirs, read_text, write_text}
++use @std.io.{env, make_dirs, read_text, removed_tree, this_process, write_text}
+ use @std.path.{joined_path}
+ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+ use @std.engine.hash.{hash}
+-use @std.process.{Env, Output, ProcessError, cmd, inherited, this_program, tool_at}
++use @std.process.{
++    Command,
++    Env,
++    Outcome,
++    Output,
++    ProcessError,
++    cmd,
++    inherited,
++    parallel,
++    this_program,
++    tool_at,
++}
++use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
+ 
+-/// The runner the package at `root` answers its generators by, over the std root `std`: one tool for the asks handed
+-/// over at once — none inside a tool, whose own build uses what is written alone, so no tool asks for one.
++/// The runner the package at `root` answers its generators by, over the std root `std`: a tool for each package whose
++/// generators are asked — none inside a tool, whose own build uses what is written alone, so no tool asks for one.
+ export fn runner(root: string, std: string) -> AvraRunner? {
+     if env(IN_TOOL) != null { return null }
+     let maker = ToolMaker {
+@@ -32,7 +51,10 @@ export fn runner(root: string, std: string) -> AvraRunner? {
+         own: manifest_named(read_text(joined_path(root, MANIFEST)) catch "") ?? "",
+         std: std,
+     }
+-    AvraRunner { run: (asks) -> maker.made(asks) }
++    AvraRunner {
++        run: (asks, known) -> maker.made(asks, known),
++        codes: (calls) -> maker.codes(calls),
++    }
+ }
+ 
+ /// Set in a tool's own build: it runs no generator.
+@@ -45,57 +67,153 @@ export const STD_ROOT: string = "AVRA_STD"
+ type ToolMaker = { root: string, own: string, std: string }
+ 
+ impl ToolMaker {
+-    /// What each of `asks` makes, in order: one tool for every ask a tool can print, else one each; an ask no tool can
+-    /// print is said alone.
+-    fn made(asks: List<AvraGeneratorAsk>) -> List<AvraGenerated> {
+-        let answers = self.batched(asks.filter(printable))
+-        mut next = 0
+-        mut out: List<AvraGenerated> = []
+-        for a in asks {
+-            if printable(a) {
+-                out.push(answers[next])
+-                next = next + 1
+-            } else {
+-                out.push(AvraGenerated.Failed(no_site(a.name)))
+-            }
+-        }
+-        out
++    /// What each of `asks` makes, in order: each package's generators asked of a tool of their own, which holds every
++    /// call the asks `known` make of them; an ask no tool can print fails with the others its annotation names.
++    fn made(asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk>) -> List<AvraGenerated> {
++        grouped(
++            asks,
++            (a) -> if printable(a) { a.package } else { "@${a.name}" },
++            (groups) -> self
++                .answered(
++                    groups
++                        .map(
++                            (own) -> ToolAsks {
++                                asks: own,
++                                known: own
++                                    .concat(
++                                        known
++                                            .filter(
++                                                (a) -> a.package == own[0].package &&
++                                                    printable(a) &&
++                                                    printable(own[0]),
++                                            ),
++                                    ),
++                            },
++                        ),
++                ),
++        )
+     }
+ 
+-    /// What each of `asks` makes: one tool for them all — where it stops short, the asks after the one it stopped at
+-    /// asked of a tool of their own; where its source is refused and it holds more than one ask, each half asked again.
+-    fn batched(asks: List<AvraGeneratorAsk>) -> List<AvraGenerated> {
+-        if asks.is_empty() { return [] }
+-        let made? = self.tool_made(asks) else {
+-            let half = asks.length / 2
+-            return self.batched(asks.take(half)).concat(self.batched(asks.drop(half)))
+-        }
+-        made.concat(self.batched(asks.drop(made.length)))
++    /// What each ask of each of `groups` makes, its tools built at once: where a tool's source is refused, each call asked
++    /// of a tool of its own, and one alone fails in the refusal's words.
++    fn answered(groups: List<ToolAsks>) -> List<List<AvraGenerated>> {
++        [match build {
++            .Standing(binary) -> self.ran(binary, groups[i]),
++            .Stopped(why) -> groups[i].asks.map((_a) -> AvraGenerated.Stopped(why)),
++            .Refused(why) -> if groups[i].calls() == 1 { groups[i].asks.map((_a) -> AvraGenerated.Failed(why)) } else { self.apart(groups[i].asks) },
++        } for i, build in self.built(groups)]
++    }
++
++    /// What each of `asks` makes, each call they make asked of a tool of its own.
++    fn apart(asks: List<AvraGeneratorAsk>) -> List<AvraGenerated> {
++        grouped(
++            asks,
++            call_shown,
++            (groups) -> self.answered(groups.map((own) -> ToolAsks { asks: own, known: own })),
++        )
++    }
++
++    /// The tools of `groups`, in order, as many built at once as the machine's budget lends.
++    fn built(groups: List<ToolAsks>) -> List<ToolBuild> {
++        self.built_as(groups.map((g) -> self.planned(g)))
+     }
+ 
+-    /// What the tool over `asks` makes, one answer an ask from the first: one that stops part way answers each ask it
+-    /// printed and the one it stopped at, stopped in its own words. A tool whose build is stopped — it cannot be written,
+-    /// its build cannot start or ends for any cause but a refusal of its source — stops every ask alike. None where its
+-    /// source is refused and it holds more than one ask — which of them is at fault is not yet known; one alone fails.
+-    fn tool_made(asks: List<AvraGeneratorAsk>) -> List<AvraGenerated>? {
+-        let named = asks.map(it.name).distinct().join(", @")
+-        let dir = "${self.root}/.avra-cache/tool/${tool_print(asks)}"
+-        let answers = "${dir}/answers"
+-        let entry? = batch_entry(asks, answers) else { return placed(asks, AvraGenerated.Failed(no_site(named))) }
+-        let _ = make_dirs("${dir}/src") catch { return placed(asks, AvraGenerated.Stopped(unwritable(dir))) }
+-        let _ = make_dirs(answers) catch { return placed(asks, AvraGenerated.Stopped(unwritable(answers))) }
+-        let files = (0..asks.length).map((i) -> tool_answer(answers, i))
+-        for f in files { f.cleared() }
+-        let _ = write_text("${dir}/avra.toml", self.manifest(asks.map(it.package))) catch { return placed(asks, AvraGenerated.Stopped(unwritable(dir))) }
+-        let _ = write_text("${dir}/src/main.av", entry) catch { return placed(asks, AvraGenerated.Stopped(unwritable(dir))) }
++    /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends.
++    fn built_as(plans: List<ToolPlan>) -> List<ToolBuild> {
++        let ready = [i for i, p in plans if p.command() != null]
++        let lent = jobs_taken([processes_at_once(), ready.length].min()! - 1)
++        let ran = parallel(ready.map((i) -> plans[i].command()!), lent + 1)
++        jobs_given(lent)
++        [match p {
++            .Ended(build) -> build,
++            .Ready(_command, refusal, named) -> match ran {
++                .Ok(outs) -> build_ended(outs[ready.index_of(i)], refusal, named),
++                .Err(e) -> ToolBuild.Stopped(unrun(named, e.describe().message)),
++            },
++        } for i, p in plans]
++    }
++
++    /// The build of the tool answering `g`, its program written in a directory of its own, named by what it holds; how it
++    /// ended, where none can be started.
++    fn planned(g: ToolAsks) -> ToolPlan {
++        let named = g.asks.map(it.name).distinct().join(", @")
++        if !g.asks.all(printable) { return ToolPlan.Ended(ToolBuild.Refused(no_site(named))) }
++        self.planned_as(tool_program(g.known), g.asks.map(it.package), named)
++    }
++
++    /// The build of the tool `program` is, over generators the packages `generating` declare, named by `named`.
++    fn planned_as(program: string, generating: List<string>, named: string) -> ToolPlan {
++        let manifest = self.manifest(generating)
++        let dir = "${self.root}/.avra-cache/tool/${hash("${manifest}\n${program}".bytes()).spelled()}"
++        let _ = make_dirs("${dir}/src") catch { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
++        if !stands_as("${dir}/avra.toml", manifest) || !stands_as("${dir}/src/main.av", program) { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
+         let refusal = refusal_cleared(dir)
+-        let build = cmd(this_program(), [dir]) with { env: tool_env(dir, self.std).with_var(REFUSAL_FILE, refusal) }
+-        let binary = match build.run() {
+-            .Ok(out) -> out.stdout.trim(),
+-            .Err(.Failed(_, out)) -> { return placed(asks, unbuilt(refusal, out.stderr, (w) -> unrun(named, w))) },
+-            .Err(e) -> { return placed(asks, AvraGenerated.Stopped(unrun(named, e.describe().message))) },
++        ToolPlan
++            .Ready(
++                cmd(this_program(), [dir]) with { env: tool_env(dir, self.std).with_var(REFUSAL_FILE, refusal), own_group: false },
++                refusal,
++                named,
++            )
++    }
++
++    /// The code each of `calls` reaches, in order, each package's calls said by a tool of their own: none where that tool
++    /// does not stand.
++    fn codes(calls: List<AvraToolCall>) -> List<string?> {
++        let package = (c: AvraToolCall) -> c.generator.module.package
++        let packages = calls.map(package).distinct()
++        let held = packages.map((p) -> calls.filter((c) -> package(c) == p))
++        let builds = self
++            .built_as(
++                [self
++                    .planned_as(
++                        calls_program(own),
++                        [packages[i]],
++                        own.map(it.generator.name).distinct().join(", @"),
++                    ) for i, own in held],
++            )
++        let said = [self.codes_said(build) for build in builds]
++        calls
++            .map(
++                (c) -> {
++                    let at = packages.index_of(package(c))
++                    said[at].get(held[at].index_of(c))
++                },
++            )
++    }
++
++    /// The code each call of the tool `build` made reaches, as it says them: none where it does not stand or says none.
++    fn codes_said(build: ToolBuild) -> List<string> {
++        let binary = match build {
++            .Standing(binary) -> binary,
++            .Refused(_) or .Stopped(_) -> { return [] },
++        }
++        let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
++        let _ = make_dirs(dir) catch { return [] }
++        let at = "${dir}/codes"
++        let ran = cmd(tool_at("tool", binary), []) with { env: untraced().with_var(TOOL_CODES, at), own_group: false }
++        let said = if ran.run() is .Ok { read_text(at) catch "" } else { "" }
++        let _ = removed_tree(dir)
++        said.split("\n")
++    }
++
++    /// What the tool `binary` makes of each ask of `g`, in order, run again from the ask after each one it stops at: its
++    /// asks and its answers in a directory of this process's own, so two builds over one tool never read each other's.
++    fn ran(binary: string, g: ToolAsks) -> List<AvraGenerated> {
++        let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
++        let written = "${dir}/asks"
++        mut out: List<AvraGenerated> = []
++        while out.length < g.asks.length {
++            let left = g.asks.drop(out.length)
++            let files = (0..left.length).map((i) -> tool_answer(dir, i))
++            for f in files { f.cleared() }
++            let handed = make_dirs(dir) is .Ok &&
++                write_text(written, asks_text(left, g.known, dir)) is .Ok
++            if !handed { return out.concat(left.map((_a) -> AvraGenerated.Stopped(unwritable(dir)))) }
++            let run = cmd(tool_at("tool", binary), []) with { env: untraced().with_var(TOOL_ASKS, written), own_group: false }
++            out = out.concat(tool_ran(left, run.run(), files))
+         }
+-        tool_ran(asks, (cmd(tool_at("tool", binary), []) with { env: untraced() }).run(), files)
++        let _ = removed_tree(dir)
++        out
+     }
+ 
+     /// The tool's manifest: its program; the packages whose sites it runs generators for, which it reads as those sites
+@@ -112,6 +230,61 @@ impl ToolMaker {
+     }
+ }
+ 
++/// Asks one tool answers, and every ask whose call its program holds, `asks` among them.
++type ToolAsks = { asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk> }
++
++impl ToolAsks {
++    /// How many calls its program holds.
++    fn calls() -> int { self.known.map(call_shown).distinct().length }
++}
++
++/// A tool's build, before it runs: the command, the file it tells a refusal to and what it is named by; or how it ended.
++enum ToolPlan {
++    Ready(command: Command, refusal: string, named: string)
++    Ended(build: ToolBuild)
++}
++
++impl ToolPlan {
++    /// The command that builds it; none where it ended before one.
++    fn command() -> Command? {
++        match self { .Ready(command, _, _) -> command, .Ended(_) -> null }
++    }
++}
++
++/// How a tool's build ended: the program it made, the compiler's refusal of its source, or what stood in its way.
++enum ToolBuild {
++    Standing(binary: string)
++    Refused(why: string)
++    Stopped(why: string)
++}
++
++/// How the build that ended as `o` ended, a refusal told to `refusal`, its generators named by `named`.
++fn build_ended(o: Outcome, refusal: string, named: string) -> ToolBuild {
++    if o.exit is .Clean { return ToolBuild.Standing(o.out.stdout.trim()) }
++    let why = unbuilt(refusal, o.out.stderr, (w) -> unrun(named, w))
++    if why.stopped() { ToolBuild.Stopped(why.failure()!) } else { ToolBuild.Refused(why.failure()!) }
++}
++
++/// What each of `asks` makes, in order, the asks `key` names alike one group, every group handed to `answered` at once.
++fn grouped(
++    asks: List<AvraGeneratorAsk>,
++    key: fn(AvraGeneratorAsk) -> string,
++    answered: fn(List<List<AvraGeneratorAsk>>) -> List<List<AvraGenerated>>,
++) -> List<AvraGenerated> {
++    let keys = asks.map(key)
++    let groups = keys.distinct().map((k) -> [i for i, own in keys if own == k])
++    let out = Cell.new(asks.map((_a) -> AvraGenerated.Unrun))
++    for g, answers in answered(groups.map((places) -> places.map((i) -> asks[i]))) { for j, made in answers { out.set_at(groups[g][j], made) } }
++    out.get()
++}
++
++/// Whether the file at `path` holds `text`, written there only where it held another: a program asked again is the file
++/// it was, so its build reads nothing as moved.
++fn stands_as(path: string, text: string) -> bool {
++    if (read_text(path) catch "") == text { return true }
++    write_text(path, text) is .Ok
++}
++
+ /// What the tool made of `asks`, run as `ran`, one answer an ask from the first: each ask it answered in its files
+ /// `files` — all of them where it ran to its end — and where it stopped short, the one it stopped at stopped in the
+ /// tool's own words. An ask answers only once its answer is written whole.
+@@ -144,17 +317,6 @@ fn untraced() -> Env { inherited().with_var(TRACE_SWITCH, TRACE_OFF) }
+ /// where it stands.
+ fn tool_env(dir: string, std: string) -> Env { untraced().with_var("AVRA_CWD", dir).with_var(IN_TOOL, "1").with_var(STD_ROOT, std) }
+ 
+-/// `answer` as the answers of `asks`: a stopped one is the run's, so every ask stops alike; a failed one is placed at one
+-/// ask alone — none for more, whose fault is not yet placed.
+-fn placed(asks: List<AvraGeneratorAsk>, answer: AvraGenerated) -> List<AvraGenerated>? {
+-    if answer.stopped() { return asks.map((_a) -> answer) }
+-    if asks.length != 1 { return null }
+-    [answer]
+-}
+-
+-/// What names the tool over `asks`: each ask as it is written, in order — one directory for each batch, whoever asks it.
+-fn tool_print(asks: List<AvraGeneratorAsk>) -> string { hash(asks.map((a) -> hash(a.saved()).spelled()).join("").bytes()).spelled() }
+-
+ /// A package name as a manifest spells it: `@scope/name`.
+ fn spelled_package(dotted: string) -> string { dotted.replace(".", "/") }
+ 
+diff --git a/packages/avra3/src/tests/generators_spec.av b/packages/avra3/src/tests/generators_spec.av
+index 9cff028..840c15f 100644
+--- a/packages/avra3/src/tests/generators_spec.av
++++ b/packages/avra3/src/tests/generators_spec.av
+@@ -139,8 +139,9 @@ spec "generators — a run that cannot make its tool" {
+     then "a tool directory that cannot be written stops every ask alike, once, its batch never split" {
+         let root = "${run_base()}-file"
+         let _ = write_text(root, "not a directory")
++        let asks = [ask_of("a"), ask_of("b"), ask_of("c"), ask_of("d")]
+         let said = ToolMaker { root: root, own: "@q.gen", std: "/the/std" }
+-            .made([ask_of("a"), ask_of("b"), ask_of("c"), ask_of("d")])
++            .made(asks, asks)
+             .map((m) -> m.failure() ?? "made")
+             .distinct()
+         let _ = removed_tree(root)
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index cf4d5fb..8b02621 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -11,6 +11,7 @@ use @std.engine.marks.{input, question}
+ use @std.io.{env, exists, read_text, remove, write_text}
+ use @std.meta.{dedented, source}
+ use @std.syntax.{SyntaxHead, SyntaxType}
++use @std.text.{text_before}
+ use avra.{AVRA, grammars_declared, parsed, parsed_with}
+ use declarations.{AvraRefusal, declared_name}
+ use imports.{modules_of, refusal_at}
+@@ -37,11 +38,13 @@ use items.{
+ }
+ use layouts.{avra_payloads}
+ use meta_literal.{
++    AvraSiteSeat,
+     AvraSiteTypes,
+     annotation_word,
+     annotations_written,
+     quoted,
+     site_literal,
++    site_seat,
+     site_types,
+ }
+ use package.{AvraPackage, AvraPart, part_of}
+@@ -125,8 +128,14 @@ impl AvraGenerated {
+ @Encoded
+ type AvraItemAsk = { at: int, ask: AvraGeneratorAsk }
+ 
+-/// What runs a build's generators: the asks handed over, answered at once and in order.
+-export type AvraRunner = { run: fn(List<AvraGeneratorAsk>) -> List<AvraGenerated> }
++/// What runs a build's generators: the asks handed over, answered at once and in order, beside every ask the build knows
++/// — those that stand among them, so one program answers them whichever of them an edit asks again.
++export type AvraRunner = {
++    run: fn(List<AvraGeneratorAsk>, List<AvraGeneratorAsk>) -> List<AvraGenerated>,
++    /// The code each of the calls handed over reaches in a tool, as one hash each: none for a call whose tool does not
++    /// stand.
++    codes: fn(List<AvraToolCall>) -> List<string?>,
++}
+ 
+ /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
+ export ctx generating: AvraRunner? = null
+@@ -136,25 +145,27 @@ export ctx generating: AvraRunner? = null
+ @input
+ export fn generators_run() -> bool { ctx.generating != null }
+ 
+-/// A runner that answers each ask alone by `one`.
+-export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner { AvraRunner { run: (asks) -> asks.map(one) } }
++/// A runner that answers each ask alone by `one`, and says no call's code.
++export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
++    AvraRunner { run: (asks, _known) -> asks.map(one), codes: (calls) -> calls.map((_c) -> null) }
++}
+ 
+ impl AvraGeneratorAsk {
+     /// What its generator makes of its item: a tool's answer for it alone — or the answer a batch it was asked in
+-    /// settled under it — asked again when its generator's package or `@std.meta` moves; nothing where no runner stands.
++    /// settled under it — asked again when the code its call reaches moves; nothing where no runner stands.
+     @question
+     fn made() -> AvraGenerated {
+         if !self.makers_read() { return AvraGenerated.Unrun }
+         kept_or_run(
+-            (ctx.generating!.run)([self]).first() ?? AvraGenerated.Stopped(unanswered(0, 1)),
++            (ctx.generating!.run)([self], [self]).first() ?? AvraGenerated.Stopped(unanswered(0, 1)),
+         )
+     }
+ 
+-    /// Whether a runner stands, having read what its generator is made of — its package's written files and
+-    /// `@std.meta`'s: what `made` reads before any tool runs, wherever its answer is made.
++    /// Whether a runner stands, having read the code its call reaches: what `made` reads before any tool runs, wherever
++    /// its answer is made.
+     fn makers_read() -> bool {
+         if !generators_run() { return false }
+-        for p in [self.package, META].distinct() { let _ = AvraPackage { name: p }.written_print() }
++        let _ = call_of(self)?.code()
+         true
+     }
+ 
+@@ -177,15 +188,62 @@ impl AvraGeneratorAsk {
+ export fn generated_ahead(asks: List<AvraGeneratorAsk>) {
+     if !generators_run() { return }
+     in_force().defined(AvraGeneratorAsk_made_definition())
+-    let open = asks
+-        .distinct_by((a) -> AvraGeneratorAsk_made_question(a).key().spelled())
+-        .filter((a) -> !in_force().stands(AvraGeneratorAsk_made_question(a)))
++    let known = asks.distinct_by((a) -> AvraGeneratorAsk_made_question(a).key().spelled())
++    codes_ahead(calls_made(known))
++    let open = known.filter((a) -> !in_force().stands(AvraGeneratorAsk_made_question(a)))
+     if open.is_empty() { return }
+-    let made = (ctx.generating!.run)(open)
++    let made = (ctx.generating!.run)(open, known)
+     for i, a in open { a.settled(made.get(i) ?? AvraGenerated.Stopped(unanswered(i, open.length))) }
+ }
+ 
++impl AvraToolCall {
++    /// The code the call reaches in a tool, as one hash: worked out again where a written file of a package its tool may
++    /// read moves, and the hash it was where that moved nothing the call reaches — no line's place among what it says.
++    /// Where no tool says it, what those files hold.
++    @question
++    fn code() -> string { self.code_or_read((ctx.generating!.codes)([self]).first() ?? null) }
++
++    /// `said`, else what the written files its tool may read hold: both read alike, so what is kept reads the same files.
++    fn code_or_read(said: string?) -> string {
++        let read = AvraPackage { name: self.generator.module.package }.tool_print()
++        said ?? read
++    }
++
++    /// `code` settled as what a tool over many calls said, `said`.
++    fn code_settled(said: string?) {
++        in_force()
++            .settled(
++                AvraToolCall_code_question(self),
++                () -> AvraToolCall_code_answer(self.code_or_read(said)),
++            )
++    }
++}
++
++/// The code each of `calls` reaches, worked out by one run before any is read: those that do not stand.
++fn codes_ahead(calls: List<AvraToolCall>) {
++    in_force().defined(AvraToolCall_code_definition())
++    let open = calls.filter((c) -> !in_force().stands(AvraToolCall_code_question(c)))
++    if open.is_empty() { return }
++    let said = (ctx.generating!.codes)(open)
++    for i, c in open { c.code_settled(said.get(i) ?? null) }
++}
++
+ impl AvraPackage {
++    /// What the written files a tool running this package's generators may read hold, as one print.
++    @question
++    fn tool_print() -> string {
++        hash(
++            [self.name, META]
++                .distinct()
++                .flat_map((p) -> AvraPackage { name: p }.reached_written([AvraPart.Package]))
++                .distinct()
++                .map((p) -> "${p} ${AvraPackage { name: p }.written_print()}")
++                .join("\n")
++                .bytes(),
++        )
++            .spelled()
++    }
++
+     /// What each generator the file `file` asks makes, in the order it asks them: each asked of its own.
+     @question
+     fn made(file: AvraSourceFile) -> List<AvraGenerated> { self.asks(file).map(it.ask.made()) }
+@@ -650,49 +708,194 @@ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string?
+         .join("\n")
+ }
+ 
++/// The variable naming the file a tool reads its asks from.
++export const TOOL_ASKS: string = "AVRA_TOOL_ASKS"
++
++/// The variable naming the file a tool writes the code each of its calls reaches to, a line each: one it names none by
++/// reads its asks.
++export const TOOL_CODES: string = "AVRA_TOOL_CODES"
++
++/// The program of a tool holding every call the asks `known` make, whatever it is then asked: one of them asked again is
++/// the same program asked again.
++export fn tool_program(known: List<AvraGeneratorAsk>) -> string { calls_program(calls_made(known)) }
++
++/// The asks `asks` as the program over `known`, `asks` among them, reads them, each answered in its `tool_answer` under
++/// `answers`; an ask no tool can print is left off.
++export fn asks_text(asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk>, answers: string) -> string {
++    let calls = calls_made(known)
++    [w! for i, a in asks for w in [ask_written(a, calls, tool_answer(answers, i))] if w != null]
++        .join("\n")
++}
++
++/// One way a tool calls a generator: the generator, how it is called and answers, what its first seat takes, and the
++/// arguments its annotation writes after it — source, so they are the program's.
++@Encoded
++export type AvraToolCall = {
++    generator: AvraGeneratorNamed,
++    call: AvraGeneratorCall,
++    answer: string,
++    many: bool,
++    takes: AvraSiteSeat,
++    arguments: List<string>,
++}
++
++/// The call the ask `ask` makes; none where no tool can print what it answers.
++fn call_of(ask: AvraGeneratorAsk) -> AvraToolCall? {
++    let takes? = site_seat(ask.site) else { return null }
++    let answer? = ask.answer else { return null }
++    if answer != avra_head(answer.name(), META, "") || !MADE_TEXT.has(answer.name()) { return null }
++    AvraToolCall {
++        generator: generator_of(ask),
++        call: ask.call,
++        answer: answer.name(),
++        many: ask.many,
++        takes: takes,
++        arguments: ask.arguments,
++    }
++}
++
++impl AvraToolCall {
++    /// The call as text: what tells it from another, and what orders a tool's calls whatever order its asks come in.
++    fn shown() -> string {
++        "${self.generator.shown()} ${self.call.spelled(self.generator.name)}(${["site.${self.takes.reads()}"].concat(self.arguments).join(", ")}) ${self.answer} ${self.many}"
++    }
++
++    /// The fn `call_<i>` of a tool: the generator, imported as `local`, called on the site handed over: what it made as
++    /// source, or what it refused.
++    fn as_fn(i: int, local: string) -> string {
++        let call = "    let made = ${self.call.spelled(local)}(${["site.${self.takes.reads()}"].concat(self.arguments).join(", ")})"
++        let body = [call]
++            .concat(refusal_lines(self.answer, self.many))
++            .concat(["    .Ok(${made_text(self.answer, self.many)})"])
++        "fn call_${i}(site: AskedSite) -> Result<string, string> {\n${body.join("\n")}\n}"
++    }
++}
++
++/// The call the ask `ask` makes, as text: asks of one call are answered by one fn of a tool, so a refusal of it is
++/// theirs alike. Empty where no tool can print the ask.
++export fn call_shown(ask: AvraGeneratorAsk) -> string { call_of(ask)?.shown() ?? "" }
++
++/// Each call the asks `asks` make, once, in the order of their texts.
++fn calls_made(asks: List<AvraGeneratorAsk>) -> List<AvraToolCall> {
++    mut out: List<AvraToolCall> = []
++    for c in [c! for a in asks for c in [call_of(a)] if c != null].distinct_by(it.shown()) {
++        out = out
++            .inserted(out.find_index((o) -> text_before(c.shown(), o.shown())) ?? out.length, c)
++    }
++    out
++}
++
++/// The program over the calls `calls`: asked their codes, it writes the code hash of each; else it reads its asks one at a
++/// time, hands the runtime the types an ask's site reaches and the fns its annotations name, and writes what its call
++/// answers before it reads the next.
++export fn calls_program(calls: List<AvraToolCall>) -> string {
++    let generators = calls.map(it.generator).distinct_by(it.shown())
++    [
++        "use @std.io.{env, read_text, write_text}",
++        "use @std.meta.{Annotation, Asked, AskedSite, Field, Fn, Kind, Mark, Named, Param, Seat, Type, Variant, asks_in, code_hash}",
++        "use @std.errors.{Loc}",
++        [generator_import(g, "g${i}") for i, g in generators].join("\n"),
++        "",
++        "extern fn avra_types_given(types: List<Type>)",
++        "extern fn avra_fns_given(keys: List<string>, fns: List<Fn>)",
++        "extern fn avra_trap(message: string)",
++        "",
++        [c.as_fn(i, "g${generators.index_of(c.generator)}") for i, c in calls].join("\n\n"),
++        "",
++        "fn made(ask: Asked) -> Result<string, string> {",
++        "    avra_types_given(ask.types)",
++        "    avra_fns_given(ask.keys, ask.fns)",
++        "    match ask.call {",
++        (0..calls.length).map((i) -> "        ${i} -> call_${i}(ask.site)").join("\n"),
++        "        _ -> .Err(\"this tool holds no call \${ask.call}\")",
++        "    }",
++        "}",
++        "",
++        TOOL_ANSWERED,
++        "",
++        "fn asked(at: string) {",
++        "    let written = read_text(at) catch e -> {",
++        "        avra_trap(e.describe().message)",
++        "        \"\"",
++        "    }",
++        "    let asks = asks_in(written)",
++        "    while asks.more() {",
++        "        let ask = asks.next()",
++        "        answered(ask.made, ask.refused, made(ask))",
++        "    }",
++        "}",
++        "",
++        "let codes = env(\"${TOOL_CODES}\")",
++        "if codes == null { asked(env(\"${TOOL_ASKS}\")!) } else {",
++        "    let _ = write_text(codes!, [${(0..calls.length).map((i) -> "code_hash(call_${i}) ?? \"\"").join(", ")}].join(\"\\n\")) catch \"\"",
++        "}",
++        "",
++    ]
++        .join("\n")
++}
++
++/// The ask `ask` as the text a tool over `calls` reads, answered in `f`; none where no call of them answers it.
++fn ask_written(ask: AvraGeneratorAsk, calls: List<AvraToolCall>, f: AvraToolAnswer) -> string? {
++    let c? = call_of(ask) else { return null }
++    let hands? = handed_by(ask) else { return null }
++    let at? = calls.find_index(it.shown() == c.shown()) else { return null }
++    "Ask { call: ${at}, file: ${quoted(ask.file)}, site: ${hands.site}, types: [${hands.types.join(", ")}], keys: [${hands.keys.join(", ")}], fns: [${hands.fns.join(", ")}], made: ${quoted(f.made)}, refused: ${quoted(f.refused)} }"
++}
++
++/// What an ask hands its tool, as `@std.meta` literals: its site, the types it reaches, and the fns its annotations name
++/// beside their identities.
++type AvraHanded = { site: string, types: List<string>, keys: List<string>, fns: List<string> }
++
++/// What the ask `ask` hands its tool, each type name read through the aliases its reach declares; none where its site is
++/// no declaration a generator reads.
++fn handed_by(ask: AvraGeneratorAsk) -> AvraHanded? {
++    let reading = site_types(ask.types.map(it.text))
++    let site? = site_literal(ask.site, ask.owner, reading with { home: ask.home, keys: ask.keys }) else { return null }
++    let literal = (s: AvraSited) -> site_literal(
++        s.text,
++        null,
++        reading with { home: s.home, keys: s.keys },
++    )
++    let fns = ask.fns.map((g) -> literal(g.sited))
++    AvraHanded {
++        site: site,
++        types: [l! for t in ask.types for l in [literal(t)] if l != null],
++        keys: [quoted(g.key.spelled()) for j, g in ask.fns if fns[j] != null],
++        fns: [l! for l in fns if l != null],
++    }
++}
++
++/// What a generator answered, `made`, as source: an expression over its `@std.meta` type `answer`, each of a list where
++/// `many`.
++fn made_text(answer: string, many: bool) -> string {
++    let one = MADE_TEXT.get(answer)!
++    if many { "made.map((made) -> ${one}).join(\"\\n\\n\")" } else { one }
++}
++
+ /// The line of a tool that writes what the ask at `at` answers to its files `f`.
+ fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.made)}, ${quoted(f.refused)}, made_${at}())" }
+ 
+ /// Whether a tool can print what the generator `ask` names makes: its site is a declaration a generator reads, and its
+ /// answer a `@std.meta` declaration read as source.
+-export fn printable(ask: AvraGeneratorAsk) -> bool { made_fn(0, ask, "g") != null }
++export fn printable(ask: AvraGeneratorAsk) -> bool { call_of(ask) != null && handed_by(ask) != null }
+ 
+ /// The fn `made_<i>` of a tool: the types its site reaches and the fns its annotations name handed to the runtime —
+ /// this ask's alone, so two asks whose types share a name never read each other's — then the generator `ask` names,
+ /// imported as `local`, called on its site's literal — placed in its file, which names what a generator makes of it
+ /// apart — each type name read through the aliases its reach declares: what it made as source, or what it refused.
+ fn made_fn(i: int, ask: AvraGeneratorAsk, local: string) -> string? {
+-    let reading = site_types(ask.types.map(it.text))
+-    let written? = site_literal(
+-        ask.site,
+-        ask.owner,
+-        reading with { home: ask.home, keys: ask.keys },
+-    ) else { return null }
+-    let site = if ask.file.is_empty() { written } else { "(${written}) with { at: Loc { file: \"${ask.file}\", lo: 0, hi: 0 } }" }
+-    let answer? = ask.answer else { return null }
+-    if answer != avra_head(answer.name(), META, "") { return null }
+-    let one? = MADE_TEXT.get(answer.name()) else { return null }
+-    let text = if ask.many { "made.map((made) -> ${one}).join(\"\\n\\n\")" } else { one }
+-    let types = [l! for t in ask.types for l in [site_literal(t.text, null, reading with { home: t.home, keys: t.keys })] if l != null]
+-    let fns = ask
+-        .fns
+-        .map(
+-            (g) -> site_literal(
+-                g.sited.text,
+-                null,
+-                reading with { home: g.sited.home, keys: g.sited.keys },
+-            ),
+-        )
+-    let keys = [quoted(g.key.spelled()) for j, g in ask.fns if fns[j] != null]
++    let hands? = handed_by(ask) else { return null }
++    let c? = call_of(ask) else { return null }
++    let site = if ask.file.is_empty() { hands.site } else { "(${hands.site}) with { at: Loc { file: \"${ask.file}\", lo: 0, hi: 0 } }" }
+     let given = [
+-        "    avra_types_given([${types.join(", ")}])",
+-        "    avra_fns_given([${keys.join(", ")}], [${[l! for l in fns if l != null].join(", ")}])",
++        "    avra_types_given([${hands.types.join(", ")}])",
++        "    avra_fns_given([${hands.keys.join(", ")}], [${hands.fns.join(", ")}])",
+     ]
+     let call = "    let made = ${ask.call.spelled(local)}(${[site].concat(ask.arguments).join(", ")})"
+     let body = given
+         .concat([call])
+-        .concat(refusal_lines(answer.name(), ask.many))
+-        .concat(["    .Ok(${text})"])
++        .concat(refusal_lines(c.answer, c.many))
++        .concat(["    .Ok(${made_text(c.answer, c.many)})"])
+     "fn made_${i}() -> Result<string, string> {\n${body.join("\n")}\n}"
+ }
+ 
+@@ -710,13 +913,22 @@ fn refusal_lines(name: string, many: bool) -> List<string> {
+ }
+ 
+ /// The `use` that brings the generator `ask` names into a tool as `local`: two generators of one name stand apart.
+-fn import_of(ask: AvraGeneratorAsk, local: string) -> string { "use ${source_of(ask).shown()}.{${ask.name} as ${local}}" }
++fn import_of(ask: AvraGeneratorAsk, local: string) -> string { generator_import(generator_of(ask), local) }
++
++/// The `use` that brings the generator `g` into a tool as `local`.
++fn generator_import(g: AvraGeneratorNamed, local: string) -> string { "use ${g.module.shown()}.{${g.name} as ${local}}" }
+ 
+ /// The generator `ask` names: its module and its name.
+ fn generator_of(ask: AvraGeneratorAsk) -> AvraGeneratorNamed { AvraGeneratorNamed { module: source_of(ask), name: ask.name } }
+ 
+ /// A generator, by the module it is imported from and its name there.
+-type AvraGeneratorNamed = { module: AvraModulePath, name: string }
++@Encoded
++export type AvraGeneratorNamed = { module: AvraModulePath, name: string }
++
++impl AvraGeneratorNamed {
++    /// It as text: its module, then its name.
++    fn shown() -> string { "${self.module.shown()} ${self.name}" }
++}
+ 
+ /// The module the generator `ask` names is imported from.
+ fn source_of(ask: AvraGeneratorAsk) -> AvraModulePath { AvraModulePath { package: ask.package, path: ask.module } }
+diff --git a/packages/std-avra/src/meta_literal.av b/packages/std-avra/src/meta_literal.av
+index 32062bf..cbdbf46 100644
+--- a/packages/std-avra/src/meta_literal.av
++++ b/packages/std-avra/src/meta_literal.av
+@@ -2,6 +2,7 @@
+ //! literal in its own entry, so no value crosses between the compiler and the tool: each record, enum and fn spells
+ //! the `@std.meta` records that make it, each type as its `Kind` and the words that kind spells — an alias the type
+ //! it stands for.
++use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{EngineHash}
+ use avra.{
+     AVRA,
+@@ -44,6 +45,31 @@ export fn site_literal(text: string, owner: string? = null, types: AvraSiteTypes
+     statements(parsed(text)).find_map((s) -> types.stmt_literal(s, owner))
+ }
+ 
++/// What a generator's first seat takes: the `@std.meta` record a site's literal is.
++@Encoded
++export enum AvraSiteSeat {
++    Type
++    Fn
++    Named
++}
++
++impl AvraSiteSeat {
++    /// The read of `@std.meta`'s `AskedSite` that answers it.
++    fn reads() -> string {
++        match self { .Type -> "as_type()", .Fn -> "as_fn()", .Named -> "as_named()" }
++    }
++}
++
++/// The seat the first declaration written in `text` fills; none where it declares nothing.
++export fn site_seat(text: string) -> AvraSiteSeat? { statements(parsed(text)).find_map(stmt_seat) }
++
++/// The seat the statement `s` fills; none where it declares nothing.
++fn stmt_seat(s: AvraStmt) -> AvraSiteSeat? {
++    if s.plain()?.instance() ?? s.decl()?.instance() != null { return AvraSiteSeat.Named }
++    let d? = s.decl() else { return null }
++    if d.fn_() == null { AvraSiteSeat.Type } else { AvraSiteSeat.Fn }
++}
++
+ /// The `@std.meta` value the declaration `d` is, as source: a record's or an enum's `Type`, a fn's `Fn`; none for any other.
+ export fn decl_literal(d: AvraDecl, owner: string? = null) -> string? { AvraSiteTypes {}.decl_literal(d, owner) }
+ 
+diff --git a/packages/std-avra/src/tests/asks_spec.av b/packages/std-avra/src/tests/asks_spec.av
+new file mode 100644
+index 0000000..7629040
+--- /dev/null
++++ b/packages/std-avra/src/tests/asks_spec.av
+@@ -0,0 +1,264 @@
++// A generator's asks as data: what a tool reads of a site's literal is what the compiler reads the same literal as.
++use @std.errors.{Loc}
++use @std.meta.{Annotation, Asked, Field, Fn, Kind, Mark, Param, Seat, Type, asks_in}
++use @std.test.{same}
++use generated.{AvraGeneratorAsk, AvraSited, asks_text, tool_program}
++use items.{AvraGeneratorCall, avra_head}
++
++/// Every part of `k`, its variants told apart where their words are not: a match with no rest, so a `Kind` `@std/meta`
++/// grows is a case here before this builds.
++fn kind(k: Kind) -> string {
++    match k {
++        .Int -> "Int",
++        .Float -> "Float",
++        .Bool -> "Bool",
++        .Str -> "Str",
++        .Ptr -> "Ptr",
++        .Void -> "Void",
++        .Bytes -> "Bytes",
++        .List(e) -> "List(${kind(e)})",
++        .Cell(e) -> "Cell(${kind(e)})",
++        .Opt(e) -> "Opt(${kind(e)})",
++        .Map(a, b) -> "Map(${kind(a)}, ${kind(b)})",
++        .Result(a, b) -> "Result(${kind(a)}, ${kind(b)})",
++        .Named(n, args) -> "Named(${n}, [${args.map(kind).join(", ")}])",
++        .Fn(seats, a) -> "Fn([${seats.map((s) -> "${kind(s.kind)} ${s.mutable} ${s.settled}").join(", ")}], ${kind(a)})",
++        .Dyn(n) -> "Dyn(${n})",
++        .Var(n) -> "Var(${n})",
++        .Unspelled(t) -> "Unspelled(${t})",
++    }
++}
++
++fn marks(ms: List<Mark>) -> string { ms.map((m) -> "@${m.name}(${m.args.join(", ")}) ${m.key}").join(" ") }
++
++fn annotations(xs: List<Annotation>) -> string { xs.map((a) -> "@${a.name}(${a.args.join(", ")}) ${a.key}").join(" ") }
++
++fn fields(fs: List<Field>) -> string {
++    fs
++        .map((f) -> "${f.name}: ${f.ty} ${kind(f.kind)} ${f.defaulted} [${marks(f.marks)}] [${annotations(f.annotations)}]")
++        .join("; ")
++}
++
++fn place(at: Loc?) -> string { if at == null { "nowhere" } else { "${at!.file ?? "-"} ${at!.lo} ${at!.hi}" } }
++
++/// Every part a site's literal writes of `t`.
++fn type_shown(t: Type) -> string {
++    let variants = t
++        .variants
++        .map((v) -> "${v.name}(${v.payload.join(", ")}) {${fields(v.fields)}} [${marks(v.marks)}] [${annotations(v.annotations)}]")
++    "${t.name}<${t.params.join(", ")}> in ${t.module} ${t.exported} at ${place(t.at)} {${fields(t.fields)}} ${variants.join(" | ")} [${annotations(t.annotations)}]"
++}
++
++/// Every part a site's literal writes of `f`.
++fn fn_shown(f: Fn) -> string {
++    let seats = f.params.map((p) -> "${p.name}: ${p.ty} ${p.mutable} ${p.settled} ${kind(p.kind)}")
++    "${f.owner ?? "-"}.${f.name}(${seats.join(", ")}) -> ${f.answer} ${kind(f.answers)} at ${place(f.at)} [${annotations(f.annotations)}]"
++}
++
++/// The one ask whose site is the literal `site`, read as a tool reads it.
++fn read(site: string, file: string = "") -> Asked {
++    asks_in("Ask { call: 0, file: \"${file}\", site: ${site}, types: [], keys: [], fns: [], made: \"m\", refused: \"r\" }").next()
++}
++
++/// The `Kind` the literal `written` is read as.
++fn kind_read(written: string) -> string {
++    kind(read("Type { name: \"T\", fields: [Field { name: \"k\", ty: ${written}.spelled(), at: null, kind: ${written}, defaulted: false }], variants: [], at: null, module: \"\", exported: true, params: [] }")
++        .site
++        .as_type()
++        .fields[0]
++        .kind)
++}
++
++/// The ask of the generator `name` over the item written as `site`.
++fn ask(name: string, site: string, arguments: List<string> = []) -> AvraGeneratorAsk {
++    AvraGeneratorAsk {
++        package: "@q.gen",
++        name: name,
++        site: site,
++        module: ["gen"],
++        answer: avra_head("Directive", "@std.meta", ""),
++        call: AvraGeneratorCall.Named,
++        arguments: arguments,
++        file: "app/src/t.av",
++    }
++}
++
++spec "asks — a literal read as the compiler reads it" {
++    then "every `Kind` there is" {
++        same(
++            [
++                kind_read("Kind.Int"),
++                kind_read("Kind.Float"),
++                kind_read("Kind.Bool"),
++                kind_read("Kind.Str"),
++                kind_read("Kind.Ptr"),
++                kind_read("Kind.Void"),
++                kind_read("Kind.Bytes"),
++                kind_read("Kind.List(Kind.Int)"),
++                kind_read("Kind.Cell(Kind.Int)"),
++                kind_read("Kind.Opt(Kind.Int)"),
++                kind_read("Kind.Map(Kind.Str, Kind.Int)"),
++                kind_read("Kind.Result(Kind.Int, Kind.Str)"),
++                kind_read("Kind.Named(\"N\", [Kind.Int, Kind.Str])"),
++                kind_read("Kind.Fn([Seat { kind: Kind.Int, mutable: true, settled: false }], Kind.Void)"),
++                kind_read("Kind.Dyn(\"D\")"),
++                kind_read("Kind.Var(\"V\")"),
++                kind_read("Kind.Unspelled(\"\")"),
++            ]
++                .join("\n"),
++            [
++                Kind.Int,
++                Kind.Float,
++                Kind.Bool,
++                Kind.Str,
++                Kind.Ptr,
++                Kind.Void,
++                Kind.Bytes,
++                Kind.List(Kind.Int),
++                Kind.Cell(Kind.Int),
++                Kind.Opt(Kind.Int),
++                Kind.Map(Kind.Str, Kind.Int),
++                Kind.Result(Kind.Int, Kind.Str),
++                Kind.Named("N", [Kind.Int, Kind.Str]),
++                Kind.Fn([Seat { kind: Kind.Int, mutable: true, settled: false }], Kind.Void),
++                Kind.Dyn("D"),
++                Kind.Var("V"),
++                Kind.Unspelled(""),
++            ]
++                .map(kind)
++                .join("\n"),
++        )
++    }
++    then "a record carrying marks, annotations, a default and its file" {
++        same(
++            type_shown(
++                read(
++                    "Type { name: \"T\", fields: [Field { name: \"k\", ty: Kind.Opt(Kind.Int).spelled(), at: null, kind: Kind.Opt(Kind.Int), defaulted: true, marks: [Mark { name: \"m\", args: [\"a\", \"b\"], at: null, key: \"1f\" }], annotations: [Annotation { name: \"m\", args: [\"a\", \"b\"], at: null, key: \"1f\" }] }], variants: [], at: null, module: \"@q.a\", exported: true, params: [\"P\"], annotations: [Annotation { name: \"gen\", args: [], at: null }] }",
++                    "app/src/t.av",
++                )
++                    .site
++                    .as_type(),
++            ),
++            type_shown(
++                Type {
++                    name: "T",
++                    fields: [
++                        Field {
++                            name: "k",
++                            ty: Kind.Opt(Kind.Int).spelled(),
++                            at: null,
++                            kind: Kind.Opt(Kind.Int),
++                            defaulted: true,
++                            marks: [Mark { name: "m", args: ["a", "b"], at: null, key: "1f" }],
++                            annotations: [Annotation { name: "m", args: ["a", "b"], at: null, key: "1f" }],
++                        },
++                    ],
++                    variants: [],
++                    at: Loc { file: "app/src/t.av", lo: 0, hi: 0 },
++                    module: "@q.a",
++                    exported: true,
++                    params: ["P"],
++                    annotations: [Annotation { name: "gen", args: [], at: null }],
++                },
++            ),
++        )
++    }
++    then "a method, its owner and its seats" {
++        same(
++            fn_shown(
++                read("Fn { name: \"f\", params: [Param { name: \"a\", ty: Kind.Int.spelled(), mutable: true, settled: false, at: null, kind: Kind.Int }], answer: Kind.Void.spelled(), at: null, answers: Kind.Void, owner: \"O\" }")
++                    .site
++                    .as_fn(),
++            ),
++            fn_shown(
++                Fn {
++                    name: "f",
++                    params: [
++                        Param {
++                            name: "a",
++                            ty: Kind.Int.spelled(),
++                            mutable: true,
++                            settled: false,
++                            at: null,
++                            kind: Kind.Int,
++                        },
++                    ],
++                    answer: Kind.Void.spelled(),
++                    at: null,
++                    answers: Kind.Void,
++                    owner: "O",
++                },
++            ),
++        )
++    }
++    then "a text's quotes and backslashes, its last one among them, an empty text and a line end" {
++        let texts = ["", "\\", "a\\", "\"", "\\\"", "\\\\n", "{ ], \"x\" }", "a\nb"]
++        let written = texts
++            .map((t) -> "\"${t.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
++            .join(", ")
++        same(
++            read("Type { name: \"T\", fields: [], variants: [], at: null, module: \"\", exported: true, params: [${written}] }")
++                .site
++                .as_type()
++                .params
++                .join("|"),
++            texts.join("|"),
++        )
++    }
++}
++
++spec "asks — what the compiler writes, a tool reads" {
++    then "an enum's and a generic record's literals, each in its file, one ask at a time" {
++        let asks = [
++            ask("gen", "@gen\nenum E {\n    A\n    B(n: int, string)\n}\n"),
++            ask("gen", "@gen\ntype B<T> = { v: T, m: Map<string, List<T>> = {} }\n"),
++        ]
++        let read = asks_in(asks_text(asks, asks, "/answers"))
++        mut out: List<string> = []
++        while read.more() {
++            let a = read.next()
++            let t = a.site.as_type()
++            out.push("${a.made} ${t.name} ${place(t.at)} ${t.variants.map((v) -> "${v.name}:${v.payload.join(",")}").join(" ")}${fields(t.fields)}")
++        }
++        same(
++            out.join("\n"),
++            "/answers/0.made E app/src/t.av 0 0 A: B:int,string\n/answers/1.made B app/src/t.av 0 0 v: T Var(T) false [] []; m: Map<string, List<T>> Map(Str, List(Var(T))) true [] []",
++        )
++    }
++    then "a type an ask reaches is that ask's alone, though another's shares its name" {
++        let asks = [
++            ask("gen", "@gen\ntype A = { t: Tree }") with { types: [AvraSited { text: "type Tree = { rec: int }", home: "@q.a" }] },
++            ask("gen", "@gen\ntype B = { t: Tree }") with { types: [AvraSited { text: "enum Tree { Leaf(n: int) }", home: "@q.b" }] },
++        ]
++        let read = asks_in(asks_text(asks, asks, "/answers"))
++        let one = read.next()
++        let two = read.next()
++        same(
++            "${one.types.map((t) -> "${t.module} ${t.fields.length}").join("")} | ${two.types.map((t) -> "${t.module} ${t.variants.length}").join("")}",
++            "@q.a 1 | @q.b 1",
++        )
++    }
++}
++
++spec "asks — one program, whatever it is asked" {
++    then "an item edited, or the asks met in another order, is the same program" {
++        let a = ask("gen", "@gen\ntype T = { k: int }")
++        let b = ask("other", "@other\nfn f() {}")
++        let edited = a with { site: "@gen\ntype T = { k: int, n: string }" }
++        same("${tool_program([a, b]) == tool_program([b, edited])}", "true")
++    }
++    then "another argument, or a site of another shape, is another call, so another program" {
++        let a = ask("gen", "@gen\ntype T = { k: int }")
++        same(
++            "${tool_program([a]) == tool_program([ask("gen", "@gen\ntype T = { k: int }", ["\"w\""])])} ${tool_program([a]) == tool_program([ask("gen", "@gen\nfn f() {}")])}",
++            "false false",
++        )
++    }
++    then "two calls of one generator bring it in once" {
++        let program = tool_program([ask("gen", "@gen\ntype T = {}"), ask("gen", "@gen\ntype T = {}", ["\"w\""])])
++        same(
++            program.split("\n").filter((l) -> l.starts_with("use @q") || l.contains("let made")).map(it.trim()).join(" | "),
++            "use @q.gen.gen.{gen as g0} | let made = g0(site.as_type()) | let made = g0(site.as_type(), \"w\")",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/tests/code_hash_spec.av b/packages/std-avra/src/tests/code_hash_spec.av
+index ed57f33..d9199bb 100644
+--- a/packages/std-avra/src/tests/code_hash_spec.av
++++ b/packages/std-avra/src/tests/code_hash_spec.av
+@@ -43,6 +43,15 @@ spec "code hash — answered by the program" {
+             "64",
+         )
+     }
++    then "an edit to a fn it never calls moves nothing" {
++        same(
++            alike(
++                "fn f(n: int) -> int { n + 1 }\n\nfn g() -> int { 1 }\n\nlet h = code_hash(f)\nlet k = g()\n",
++                "fn g() -> int { 22 }\n\nfn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\nlet k = g()\n",
++            ),
++            "alike",
++        )
++    }
+     then "an edit to the fn's body moves it" {
+         same(
+             alike(
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 3db4a60..27fd94e 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -683,13 +683,37 @@ const DEP_MAIN: string = "use @q.dep.{D}\n\nlet v = D { k: 1 }.k\n"
+ /// between.
+ fn hearing(heard: Cell<List<string>>, answer: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
+     AvraRunner {
+-        run: (asks) -> {
++        run: (asks, _known) -> {
+             heard.set(heard.get().concat([asks.map(it.file).join(",")]))
+             asks.map(answer)
+         },
++        codes: (calls) -> calls.map((_c) -> null),
+     }
+ }
+ 
++/// What `app` asks its generators again once `@q.gen` holds one fn more, its tool saying its call reaches the code
++/// `before` before the edit and `after` after it.
++fn asked_again(before: string?, after: string?) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let said: Cell<string?> = Cell.new(before)
++    ctx generating = AvraRunner {
++        run: (asks, _known) -> asks.map(made),
++        codes: (calls) -> calls.map((_c) -> said.get()),
++    }
++    listed(MAIN_TEXT)
++    APP.made_ahead([AvraPart.Package])
++    said.set(after)
++    ctx.engine
++        .buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), "${GEN_TEXT}\nfn more() -> int { 1 }\n")
++    generators_asked(() -> APP.made_ahead([AvraPart.Package]))
++}
++
++spec "generated — a generator is known by the code its call reaches" {
++    then "an edit to its package that moves none of that code asks it nothing" { same(asked_again("a", "a"), "0 asked") }
++    then "an edit that moves that code asks it again" { same(asked_again("a", "b"), "1 asked") }
++    then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
++}
++
+ /// What a generator makes of an item where it makes nothing.
+ fn nothing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([]) }
+ 
+diff --git a/packages/std-meta/src/asks.av b/packages/std-meta/src/asks.av
+new file mode 100644
+index 0000000..8eba7ed
+--- /dev/null
++++ b/packages/std-meta/src/asks.av
+@@ -0,0 +1,457 @@
++//! A GENERATOR'S ASKS, READ AS DATA. The compiler writes the declaration a generator reads as a `@std.meta` literal, in
++//! the source it would be compiled from; a generator's tool reads that text here as it runs, so one compiled tool answers
++//! every ask. The literal is the one form: what reads here as a value is what the compiler reads the same text as.
++//!
++//! A FIELD A LITERAL LEAVES OFF IS ITS DEFAULT, as in source; one no record here holds stops the tool, naming it, so a
++//! compiler writing more than this package reads is never half read.
++use @std.errors.{Loc}
++
++extern fn avra_trap(message: string)
++
++/// The declaration a generator is asked of, as its first seat takes it.
++export enum AskedSite {
++    Type(of: Type)
++    Fn(of: Fn)
++    Named(of: Named)
++}
++
++impl AskedSite {
++    /// The record, enum or component asked of.
++    fn as_type() -> Type {
++        match self {
++            .Type(t) -> t,
++            .Fn(_) or .Named(_) -> {
++                avra_trap(misplaced("Type"))
++                self.as_type()
++            },
++        }
++    }
++
++    /// The fn asked of.
++    fn as_fn() -> Fn {
++        match self {
++            .Fn(f) -> f,
++            .Type(_) or .Named(_) -> {
++                avra_trap(misplaced("Fn"))
++                self.as_fn()
++            },
++        }
++    }
++
++    /// The instance asked of.
++    fn as_named() -> Named {
++        match self {
++            .Named(n) -> n,
++            .Type(_) or .Fn(_) -> {
++                avra_trap(misplaced("Named"))
++                self.as_named()
++            },
++        }
++    }
++}
++
++/// One ask of a generator: which of the tool's calls answers it, the file its site stands in, the site, what `type_named`
++/// and `decl` answer while it runs, and the files its answer is written to.
++export type Asked = {
++    call: int,
++    site: AskedSite,
++    types: List<Type>,
++    keys: List<string>,
++    fns: List<Fn>,
++    made: string,
++    refused: string,
++}
++
++/// The asks written in a text, read one at a time, so an ask that stops a tool leaves those before it answered.
++export type Asks = { text: string, at: Cell<int> }
++
++/// The asks written in `text`.
++export fn asks_in(text: string) -> Asks { Asks { text: text, at: Cell.new(0) } }
++
++/// A literal as read: a word (`true`, `null`, a number), a text, a list, a record by its name, or a variant by its name.
++enum Literal {
++    Word(of: string)
++    Text(of: string)
++    Run(of: List<Literal>)
++    Record(name: string, fields: Map<string, Literal>)
++    Variant(name: string, args: List<Literal>)
++}
++
++impl Asks {
++    /// Whether an ask is left to read.
++    fn more() -> bool {
++        self.spaced()
++        self.at.get() < self.text.length
++    }
++
++    /// The next ask.
++    fn next() -> Asked {
++        let l = self.literal()
++        let f = l.fields_of("Ask", ["call", "file", "site", "types", "keys", "fns", "made", "refused"])
++        Asked {
++            call: f.needed("call").int(),
++            site: f.needed("site").site(f.needed("file").text()),
++            types: f.needed("types").run().map((t) -> t.type_()),
++            keys: f.needed("keys").run().map((k) -> k.text()),
++            fns: f.needed("fns").run().map((g) -> g.fn_()),
++            made: f.needed("made").text(),
++            refused: f.needed("refused").text(),
++        }
++    }
++
++    /// The literal standing next.
++    fn literal() -> Literal {
++        if self.took(QUOTE) { return Literal.Text(self.quoted()) }
++        if self.took(LIST_OPENS) { return Literal.Run(self.items(LIST_CLOSES)) }
++        let word = self.word()
++        if self.took(RECORD_OPENS) { return Literal.Record(word, self.fields()) }
++        if self.took(DOT) { return self.variant() }
++        Literal.Word(word)
++    }
++
++    /// The variant whose enum's name and dot were read, or the words it spells where `.spelled()` follows it.
++    fn variant() -> Literal {
++        let name = self.word()
++        let made = Literal.Variant(name, if self.took(ARGS_OPEN) { self.items(ARGS_CLOSE) } else { [] })
++        if !self.took(DOT) { return made }
++        let verb = self.word()
++        if verb != "spelled" || !self.took(ARGS_OPEN) || !self.took(ARGS_CLOSE) { avra_trap(self.unread("`spelled()`")) }
++        Literal.Text(made.kind().spelled())
++    }
++
++    /// The literals up to `closes`, a comma after each but the last.
++    fn items(closes: int) -> List<Literal> {
++        mut out: List<Literal> = []
++        while !self.took(closes) {
++            out.push(self.literal())
++            self.parted(closes)
++        }
++        out
++    }
++
++    /// The fields of a record whose `{` was read, by their names.
++    fn fields() -> Map<string, Literal> {
++        mut out: Map<string, Literal> = {}
++        while !self.took(RECORD_CLOSES) {
++            let name = self.word()
++            if !self.took(COLON) { avra_trap(self.unread("`:`")) }
++            out.set(name, self.literal())
++            self.parted(RECORD_CLOSES)
++        }
++        out
++    }
++
++    /// The comma between two of a run read past; one that closes by `closes` needs none.
++    fn parted(closes: int) {
++        if self.took(COMMA) { return }
++        self.spaced()
++        if self.octet() != closes { avra_trap(self.unread("`,`")) }
++    }
++
++    /// The text whose opening quote was read, up to its closing one.
++    fn quoted() -> string {
++        let from = self.at.get()
++        while self.octet() != QUOTE {
++            if self.octet() == ENDED { avra_trap(self.unread("a closing quote")) }
++            self.stepped(if self.octet() == ESCAPE { 2 } else { 1 })
++        }
++        let written = self.text.substring(from, self.at.get())
++        self.stepped(1)
++        unescaped(written)
++    }
++
++    /// The word or number standing next: never an empty one.
++    fn word() -> string {
++        self.spaced()
++        let from = self.at.get()
++        while worded(self.octet()) { self.stepped(1) }
++        if self.at.get() == from { avra_trap(self.unread("a literal")) }
++        self.text.substring(from, self.at.get())
++    }
++
++    /// Whether `c` stands next, read past where it does.
++    fn took(c: int) -> bool {
++        self.spaced()
++        if self.octet() != c { return false }
++        self.stepped(1)
++        true
++    }
++
++    /// The blanks and line ends standing next read past.
++    fn spaced() { while blank(self.octet()) || self.octet() == LINE_END { self.stepped(1) } }
++
++    fn stepped(by: int) { self.at.set(self.at.get() + by) }
++
++    /// The octet standing next: `ENDED` past the last.
++    fn octet() -> int { if self.at.get() < self.text.length { self.text.char_code(self.at.get()) } else { ENDED } }
++
++    fn unread(wanted: string) -> string { "a generator's asks do not read at octet ${self.at.get()}: ${wanted} is wanted" }
++}
++
++impl Literal {
++    /// The fields of the record `name`, each one of `known`.
++    fn fields_of(name: string, known: List<string>) -> LiteralFields {
++        match self {
++            .Record(n, fields) -> {
++                if n != name { avra_trap(misplaced(name)) }
++                let other = fields.keys().find((k) -> !known.contains(k))
++                if other != null { avra_trap("a generator's asks give `${name}` a field `${other!}`, which this `@std/meta` does not read") }
++                LiteralFields { record: name, of: fields }
++            },
++            .Word(_) or .Text(_) or .Run(_) or .Variant(_, _) -> {
++                avra_trap(misplaced(name))
++                LiteralFields { record: name, of: {} }
++            },
++        }
++    }
++
++    fn text() -> string {
++        match self {
++            .Text(t) -> t,
++            .Word(_) or .Run(_) or .Record(_, _) or .Variant(_, _) -> {
++                avra_trap(misplaced("a text"))
++                ""
++            },
++        }
++    }
++
++    fn run() -> List<Literal> {
++        match self {
++            .Run(items) -> items,
++            .Word(_) or .Text(_) or .Record(_, _) or .Variant(_, _) -> {
++                avra_trap(misplaced("a list"))
++                []
++            },
++        }
++    }
++
++    fn word() -> string {
++        match self {
++            .Word(w) -> w,
++            .Text(_) or .Run(_) or .Record(_, _) or .Variant(_, _) -> {
++                avra_trap(misplaced("a word"))
++                ""
++            },
++        }
++    }
++
++    fn flag() -> bool {
++        let w = self.word()
++        if w != "true" && w != "false" { avra_trap(misplaced("a bool")) }
++        w == "true"
++    }
++
++    fn int() -> int {
++        let w = self.word()
++        if !(0..w.length).all((i) -> digit(w.char_code(i))) { avra_trap(misplaced("a number")) }
++        (0..w.length).fold(0, (n, i) -> n * 10 + w.char_code(i) - ZERO)
++    }
++
++    /// The declaration a generator is asked of, standing in `file` where one is named.
++    fn site(file: string) -> AskedSite {
++        let at = if file.is_empty() { null } else { Loc { file: file, lo: 0, hi: 0 } }
++        match self.record() {
++            "Fn" -> AskedSite.Fn(self.fn_() with { at: at })
++            "Named" -> AskedSite.Named(self.named() with { at: at })
++            _ -> AskedSite.Type(self.type_() with { at: at })
++        }
++    }
++
++    /// The record this names; empty where it is none.
++    fn record() -> string {
++        match self { .Record(name, _) -> name, .Word(_) or .Text(_) or .Run(_) or .Variant(_, _) -> "" }
++    }
++
++    fn named() -> Named { Named { name: self.fields_of("Named", ["name", "at"]).needed("name").text(), at: null } }
++
++    fn type_() -> Type {
++        let f = self.fields_of(
++            "Type",
++            ["name", "fields", "variants", "at", "module", "exported", "params", "annotations"],
++        )
++        Type {
++            name: f.needed("name").text(),
++            fields: f.needed("fields").run().map((x) -> x.field()),
++            variants: f.needed("variants").run().map((x) -> x.variant()),
++            at: null,
++            module: f.needed("module").text(),
++            exported: f.needed("exported").flag(),
++            params: f.needed("params").run().map((x) -> x.text()),
++            annotations: f.run("annotations").map((x) -> x.annotation()),
++        }
++    }
++
++    fn field() -> Field {
++        let f = self.fields_of(
++            "Field",
++            ["name", "ty", "at", "kind", "defaulted", "marks", "annotations"],
++        )
++        Field {
++            name: f.needed("name").text(),
++            ty: f.needed("ty").text(),
++            at: null,
++            kind: f.needed("kind").kind(),
++            defaulted: f.needed("defaulted").flag(),
++            marks: f.run("marks").map((x) -> x.mark()),
++            annotations: f.run("annotations").map((x) -> x.annotation()),
++        }
++    }
++
++    fn variant() -> Variant {
++        let f = self.fields_of("Variant", ["name", "payload", "at", "fields", "marks", "annotations"])
++        Variant {
++            name: f.needed("name").text(),
++            payload: f.needed("payload").run().map((x) -> x.text()),
++            at: null,
++            fields: f.needed("fields").run().map((x) -> x.field()),
++            marks: f.run("marks").map((x) -> x.mark()),
++            annotations: f.run("annotations").map((x) -> x.annotation()),
++        }
++    }
++
++    fn fn_() -> Fn {
++        let f = self.fields_of(
++            "Fn",
++            ["name", "params", "answer", "at", "answers", "owner", "annotations"],
++        )
++        Fn {
++            name: f.needed("name").text(),
++            params: f.needed("params").run().map((x) -> x.param()),
++            answer: f.needed("answer").text(),
++            at: null,
++            answers: f.needed("answers").kind(),
++            owner: f.of.get("owner")?.text(),
++            annotations: f.run("annotations").map((x) -> x.annotation()),
++        }
++    }
++
++    fn param() -> Param {
++        let f = self.fields_of("Param", ["name", "ty", "mutable", "settled", "at", "kind"])
++        Param {
++            name: f.needed("name").text(),
++            ty: f.needed("ty").text(),
++            mutable: f.needed("mutable").flag(),
++            settled: f.needed("settled").flag(),
++            at: null,
++            kind: f.needed("kind").kind(),
++        }
++    }
++
++    fn seat() -> Seat {
++        let f = self.fields_of("Seat", ["kind", "mutable", "settled"])
++        Seat {
++            kind: f.needed("kind").kind(),
++            mutable: f.needed("mutable").flag(),
++            settled: f.needed("settled").flag(),
++        }
++    }
++
++    fn mark() -> Mark {
++        let f = self.fields_of("Mark", ["name", "args", "at", "key"])
++        Mark { name: f.needed("name").text(), args: f.texts("args"), at: null, key: f.of.get("key")?.text() ?? "" }
++    }
++
++    fn annotation() -> Annotation {
++        let f = self.fields_of("Annotation", ["name", "args", "at", "key"])
++        Annotation { name: f.needed("name").text(), args: f.texts("args"), at: null, key: f.of.get("key")?.text() ?? "" }
++    }
++
++    /// The `Kind` a variant names, over its arguments.
++    fn kind() -> Kind {
++        match self {
++            .Variant(name, args) -> kind_named(name, args),
++            .Word(_) or .Text(_) or .Run(_) or .Record(_, _) -> kind_named("", []),
++        }
++    }
++}
++
++/// The `Kind` the variant `name` is over `args`, as its literal writes them.
++fn kind_named(name: string, args: List<Literal>) -> Kind {
++    match name {
++        "Int" -> Kind.Int
++        "Float" -> Kind.Float
++        "Bool" -> Kind.Bool
++        "Str" -> Kind.Str
++        "Ptr" -> Kind.Ptr
++        "Void" -> Kind.Void
++        "Bytes" -> Kind.Bytes
++        "List" -> Kind.List(args[0].kind())
++        "Cell" -> Kind.Cell(args[0].kind())
++        "Opt" -> Kind.Opt(args[0].kind())
++        "Map" -> Kind.Map(args[0].kind(), args[1].kind())
++        "Result" -> Kind.Result(args[0].kind(), args[1].kind())
++        "Named" -> Kind.Named(args[0].text(), args[1].run().map((k) -> k.kind()))
++        "Fn" -> Kind.Fn(args[0].run().map((s) -> s.seat()), args[1].kind())
++        "Dyn" -> Kind.Dyn(args[0].text())
++        "Var" -> Kind.Var(args[0].text())
++        "Unspelled" -> Kind.Unspelled(args[0].text())
++        _ -> {
++            avra_trap("a generator's asks name a `Kind` `${name}`, which this `@std/meta` does not read")
++            Kind.Void
++        }
++    }
++}
++
++/// A record's fields as read, beside its name.
++type LiteralFields = { record: string, of: Map<string, Literal> }
++
++impl LiteralFields {
++    /// The field `name`, which every literal of its record writes.
++    fn needed(name: string) -> Literal {
++        let l = self.of.get(name)
++        if l == null { avra_trap("a generator's asks leave `${name}` off a `${self.record}`") }
++        l!
++    }
++
++    /// The list the field `name` is: empty where its literal leaves it off.
++    fn run(name: string) -> List<Literal> { self.of.get(name)?.run() ?? [] }
++
++    /// The texts the field `name` lists.
++    fn texts(name: string) -> List<string> { self.run(name).map((x) -> x.text()) }
++}
++
++/// `written`, the inside of a quoted text, with each `\"` and `\\` the one octet it stands for. The `.` keeps a text's
++/// last part where it is empty, which `split` drops.
++fn unescaped(written: string) -> string {
++    if !written.contains("\\") { return written }
++    let read = (written + ".").split("\\\\").map((part) -> part.replace("\\\"", "\"")).join("\\")
++    read.substring(0, read.length - 1)
++}
++
++/// What is said of a literal standing where `wanted` is read.
++fn misplaced(wanted: string) -> string { "a generator's asks hold another value where `${wanted}` is read" }
++
++/// Whether the octet `c` stands in a word or a number.
++fn worded(c: int) -> bool { digit(c) || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
++
++/// Whether the octet `c` is a digit.
++fn digit(c: int) -> bool { c >= ZERO && c <= 57 }
++
++/// What `octet` answers past the end.
++const ENDED: int = -1
++
++const LINE_END: int = 10
++
++const QUOTE: int = 34
++
++const ARGS_OPEN: int = 40
++
++const ARGS_CLOSE: int = 41
++
++const COMMA: int = 44
++
++const DOT: int = 46
++
++const ZERO: int = 48
++
++const COLON: int = 58
++
++const LIST_OPENS: int = 91
++
++const ESCAPE: int = 92
++
++const LIST_CLOSES: int = 93
++
++const RECORD_OPENS: int = 123
++
++const RECORD_CLOSES: int = 125

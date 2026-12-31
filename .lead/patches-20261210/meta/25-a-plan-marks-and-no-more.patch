@@ -1,0 +1,665 @@
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 1a825b9..3c7b74f 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -23,7 +23,7 @@ use image.{RUNTIME, STANDS_ALONE, image, laid_again, objects_owed_ahead, outgrow
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+ use @std.process.spent.{spent_by_now}
+-use @std.time.{ms, secs, sleep, wall_secs}
++use @std.time.{ms, secs, sleep}
+ use times.{BuildTimes}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+@@ -214,15 +214,15 @@ fn collection_told() -> int {
+     let store = disk_store(machine_store(STORE))
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(store, definitions())
+-    let now = wall_secs()
+-    for f in in_force().frontiers_told() {
+-        let holds = if f.lost { "not to be read, its record or the one it rests on is gone" } else { "${f.answers} answers" }
+-        let lacks = if f.missing > 0 { ", ${f.missing} of them nowhere" } else { "" }
++    let job = in_force().compacting()
++    let strange = job.strange.get()
++    if strange != null { return told(true, not_known(strange!)) }
++    for name, answers in job.standing.get() { println("${name}: ${answers} answers") }
++    for f in job.lost.get() {
+         println(
+-            "${f.name}: ${holds}, reaches ${f.reaches} records${lacks}, laid as `${f.layout}`, kept ${kept_ago(now, f.kept_ms)}",
++            "${f.name}: let go whole, since ${f.missing} of the ${f.reaches} records it reaches lie nowhere",
+         )
+     }
+-    let _ = in_force().compacting()
+     let plan = store.sweep_planned()
+     let megabytes = [n / 1000000 for n in [plan.found.live, plan.found.dead, plan.copies, plan.frees]]
+     println(
+@@ -235,12 +235,6 @@ fn collection_told() -> int {
+     0
+ }
+ 
+-/// How long before `now`, in seconds of the wall clock, something was kept at `at_ms`: one told by a boot's clock says not.
+-fn kept_ago(now: int, at_ms: int) -> string {
+-    let minutes = (now - at_ms / 1000) / 60
+-    if at_ms < 1000000000000 { "at a time not told" } else { "${minutes} min ago" }
+-}
+-
+ /// Why the job stood back, said where `said`; a disk too full is said always, so the next build hears of it: status 0.
+ fn stood_back(said: bool, why: EngineStoodBack) -> int {
+     match why {
+@@ -267,8 +261,9 @@ fn verified() -> int {
+     let _ = in_force().compacting()
+     let absent = store.absent()
+     let lost = store.lost_files()
++    let kept_lost = if lost == 0 { 0 } else { store.kept_files_lost() }
+     println(
+-        "${at.of}: ${lost} blobs recorded whose file is gone, ${store.kept_files_lost()} of them kept; ${store.stray_files()} files no record names; ${absent} records kept frontiers reach lie nowhere",
++        "${at.of}: ${lost} blobs recorded whose file is gone, ${kept_lost} of them kept; ${store.stray_files()} files no record names; ${absent} records kept frontiers reach lie nowhere",
+     )
+     for f in if absent > 0 { in_force().frontiers_told() } else { [] } {
+         if f.missing > 0 {
+diff --git a/packages/std-engine/src/c/std_engine_hashes.c b/packages/std-engine/src/c/std_engine_hashes.c
+index ee20860..c4e82ef 100644
+--- a/packages/std-engine/src/c/std_engine_hashes.c
++++ b/packages/std-engine/src/c/std_engine_hashes.c
+@@ -1,5 +1,7 @@
+-/* A SET OF HASHES: 16-byte slots under open addressing, grown at half full. An all-zero slot is empty, so the
+-   all-zero hash is held by a flag of its own and walked at index `cap`. */
++/* A SET OF HASHES: 16-byte slots under open addressing, grown at three quarters full. An all-zero slot is empty, so the
++   all-zero hash is held by a flag of its own and walked at index `cap`.
++   A hash is put by its low word, as the store's tables put it, and the set is walked by `walked_at`: so what is looked up
++   as the set is walked goes over each of those tables once, a block after a block, however many slots it has. */
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -7,7 +9,7 @@
+ typedef struct { uint64_t* slots; int64_t cap, count, zero; } Hashes;
+ 
+ static int64_t spot(const Hashes* m, uint64_t high, uint64_t low) {
+-    int64_t i = (int64_t)((low ^ (high * 0x9E3779B97F4A7C15ull)) & (uint64_t)(m->cap - 1));
++    int64_t i = (int64_t)(low & (uint64_t)(m->cap - 1));
+     while (m->slots[2 * i] | m->slots[2 * i + 1]) {
+         if (m->slots[2 * i] == high && m->slots[2 * i + 1] == low) return i;
+         i = (i + 1) & (m->cap - 1);
+@@ -15,6 +17,17 @@ static int64_t spot(const Hashes* m, uint64_t high, uint64_t low) {
+     return i;
+ }
+ 
++/* How many slots lie together in the order a set is walked, as a power of two: 2 MB of a store's table. */
++enum { BLOCK = 16 };
++
++/* The slot walked `i`th: the slots of a block in turn, the blocks by their numbers' bits turned round. A table of fewer
++   slots takes the low bits of a slot for its own, so the sets' blocks that fall in one block of it are walked together. */
++static int64_t walked_at(const Hashes* m, int64_t i) {
++    int64_t block = 0;
++    for (int64_t left = i >> BLOCK, all = m->cap >> BLOCK; all > 1; all >>= 1, left >>= 1) block = block << 1 | (left & 1);
++    return block << BLOCK | (i & (((int64_t)1 << BLOCK) - 1));
++}
++
+ static void grown(Hashes* m) {
+     Hashes next = { calloc((size_t)m->cap * 4, sizeof(uint64_t)), m->cap * 2, m->count, m->zero };
+     if (!next.slots) abort();
+@@ -45,7 +58,7 @@ int64_t avra_engine_hashes_add(void* p, int64_t high, int64_t low) {
+         m->zero = 1;
+         return !was;
+     }
+-    if (2 * (m->count + 1) > m->cap) grown(m);
++    if (4 * (m->count + 1) > 3 * m->cap) grown(m);
+     int64_t at = spot(m, (uint64_t)high, (uint64_t)low);
+     if (m->slots[2 * at] | m->slots[2 * at + 1]) return 0;
+     m->slots[2 * at] = (uint64_t)high;
+@@ -73,21 +86,21 @@ int64_t avra_engine_hashes_count(void* p) {
+     return m->count + m->zero;
+ }
+ 
+-/* The first index at or past `i` holding a mark, `cap` for the all-zero hash; -1 past the last. */
++/* The first place of the walk at or past `i` holding a mark, `cap` for the all-zero hash; -1 past the last. */
+ int64_t avra_engine_hashes_next(void* p, int64_t i) {
+     Hashes* m = p;
+-    for (; i < m->cap; i++) if (m->slots[2 * i] | m->slots[2 * i + 1]) return i;
++    for (int64_t at; i < m->cap; i++) if (at = walked_at(m, i), m->slots[2 * at] | m->slots[2 * at + 1]) return i;
+     return i == m->cap && m->zero ? m->cap : -1;
+ }
+ 
+ int64_t avra_engine_hashes_high(void* p, int64_t i) {
+     Hashes* m = p;
+-    return i == m->cap ? 0 : (int64_t)m->slots[2 * i];
++    return i == m->cap ? 0 : (int64_t)m->slots[2 * walked_at(m, i)];
+ }
+ 
+ int64_t avra_engine_hashes_low(void* p, int64_t i) {
+     Hashes* m = p;
+-    return i == m->cap ? 0 : (int64_t)m->slots[2 * i + 1];
++    return i == m->cap ? 0 : (int64_t)m->slots[2 * walked_at(m, i) + 1];
+ }
+ 
+ void avra_engine_hashes_freed(void* p) {
+diff --git a/packages/std-engine/src/c/std_engine_store.c b/packages/std-engine/src/c/std_engine_store.c
+index d4f57d6..61aecf7 100644
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -86,6 +86,7 @@ typedef struct {
+     int settled, covered_settled; /* whether its writer is gone, and whether a tier covers it whole and says so */
+     int doomed, staged;           /* whether it is to go, and whether it is a copy not yet placed */
+     int unread;                   /* whether it stands and could not be opened */
++    int64_t marking, marked;      /* how far its records stood known when what is kept was last told, and the time before */
+     int64_t left;                 /* the number it is listed to leave under; 0 where it is listed under none */
+     pid_t opened_by;              /* the process whose descriptor `fd` is */
+ } Segment;
+@@ -114,6 +115,9 @@ typedef struct { int fd; char path[1100]; } Lease;
+ 
+ struct Leaves;
+ 
++/* A name and where its record lies; until all are told, where it is looked for (`looked_at`). */
++typedef struct { int64_t at, high, low; } Lying;
++
+ typedef struct {
+     char dir[900], segments_dir[1024], tiers_dir[1024];
+     Segment* segments;
+@@ -156,6 +160,8 @@ typedef struct {
+     int64_t unpaid;               /* the octets written again since what they were copied from was last let go */
+     int64_t swept, copied, dead_octets, live_octets;
+     Lease read, begun;            /* what its reader leased, and what it began from */
++    Lying* lying;                 /* names to be read in the order they lie */
++    int64_t lying_count, lying_room;
+     int64_t* leased;              /* what every live lease holds, as last read */
+     int64_t leased_count;
+     pid_t holder;                 /* the process whose own segment and lease these are */
+@@ -1344,6 +1350,7 @@ void avra_engine_store_close(void* p) {
+     free(s->fresh.slots);
+     free(s->going);
+     free(s->live);
++    free(s->lying);
+     free(s->leaves);
+     free(s->leased);
+     free(s->leaving.slots);
+@@ -1470,7 +1477,12 @@ static void marks_begun(Store* s) {
+     s->drained = drained_to(s);
+     taken_in(s);
+     leaving_met(s);
+-    for (int64_t i = 0; i < s->count; i++) s->segments[i].doomed = s->segments[i].left != 0;
++    for (int64_t i = 0; i < s->count; i++) {
++        Segment* g = &s->segments[i];
++        g->doomed = g->left != 0;
++        g->marked = g->marking;
++        g->marking = g->scanned;
++    }
+     s->live_count = s->unkept = s->unknown = s->copy_failed = s->counted = 0;
+ }
+ 
+@@ -1500,6 +1512,61 @@ void avra_engine_store_sweeping(void* p, int64_t spare, int64_t copy_most) {
+     marks_begun(s);
+ }
+ 
++/* Whether the name (high, low) was written since what is kept was told the time before this: told by where its record
++   lies, and no record read. A record written again lies where it is known to have stood. */
++int64_t avra_engine_store_named_since(void* p, int64_t high, int64_t low) {
++    Store* s = p;
++    Slot at;
++    return found(s, high, low, &at) && slot_offset(at) >= s->segments[slot_segment(at)].marked;
++}
++
++/* Where a name is looked for among others: by the block of a tier's table it falls in, the blocks by their numbers' bits
++   turned round, so every table is gone over once, whatever its size. */
++static int64_t looked_at(int64_t low) {
++    uint64_t of = (uint64_t)low;
++    return (int64_t)(__builtin_bitreverse64(of >> 16) | (of & 0xffff));
++}
++
++/* NAMES READ IN THE ORDER THEY LIE: each told, then all found and put in order, so a page of a segment is read once for
++   all of them on it. One no record stands of comes first. */
++void avra_engine_store_lying_told(void* p, int64_t high, int64_t low) {
++    Store* s = p;
++    if (s->lying_count == s->lying_room) {
++        s->lying = realloc(s->lying, (size_t)(s->lying_room = s->lying_room ? s->lying_room * 2 : 1024) * sizeof(Lying));
++        if (!s->lying) abort();
++    }
++    s->lying[s->lying_count++] = (Lying){ looked_at(low), high, low };
++}
++
++static int by_place(const void* a, const void* b) {
++    const Lying *x = a, *y = b;
++    return (x->at > y->at) - (x->at < y->at);
++}
++
++int64_t avra_engine_store_lying_ordered(void* p) {
++    Store* s = p;
++    if (!s->lying_count) return 0;
++    qsort(s->lying, (size_t)s->lying_count, sizeof(Lying), by_place);
++    for (int64_t i = 0; i < s->lying_count; i++) {
++        Lying* n = &s->lying[i];
++        Slot at;
++        n->at = found(s, n->high, n->low, &at) ? at.at : -1;
++    }
++    qsort(s->lying, (size_t)s->lying_count, sizeof(Lying), by_place);
++    return s->lying_count;
++}
++
++int64_t avra_engine_store_lying_high(void* p, int64_t i) { return ((Store*)p)->lying[i].high; }
++
++int64_t avra_engine_store_lying_low(void* p, int64_t i) { return ((Store*)p)->lying[i].low; }
++
++void avra_engine_store_lying_ended(void* p) {
++    Store* s = p;
++    free(s->lying);
++    s->lying = NULL;
++    s->lying_count = s->lying_room = 0;
++}
++
+ /* (high, low) kept through the sweep: 0, or -1 where no record of it is known. Nothing goes then until the index was read
+    again and what is kept told again; what is not known even so lies nowhere, so it has nothing to lose, and what asks
+    for it works it out again. */
+@@ -1768,6 +1835,9 @@ static int64_t written_again(Store* s, const Leaves* all, int64_t n) {
+     g->own = 0;
+     g->settled = 1;
+     if (r == 0) g->scanned = g->seen = g->length = segment_size(g);
++    int known = r == 0;
++    for (int64_t k = 0; k < n; k++) known &= s->segments[all[k].segment].marking >= s->segments[all[k].segment].scanned;
++    if (known) g->marking = g->length;
+     free(c.octets);
+     free(c.slots);
+     if (r != 0) return c.unread ? UNKEPT : REFUSED;
+@@ -2078,30 +2148,34 @@ int64_t avra_engine_store_turn_taken(void* p) {
+ 
+ void avra_engine_store_turn_ended(int64_t turn) { if (turn >= 0) flock((int)turn, LOCK_UN); }
+ 
++/* The big blobs met as a segment's records are gone over, each once, and how many have no file: only those kept where
++   `kept`. */
++typedef struct { Store* s; Table seen; int64_t lost, kept; } Lost;
++
++/* A big blob's record is a header and no more, so no other is read. */
++static int record_lost(void* with, Slot v, int64_t size) {
++    Lost* c = with;
++    Store* s = c->s;
++    int64_t kind, k = c->kept ? live_from(s, v.at) : 0, told = c->seen.used;
++    if (size != HEADER || (c->kept && (k == s->live_count || s->live[k] != v.at))) return 0;
++    if (pread(segment_fd(&s->segments[slot_segment(v)]), &kind, 8, slot_offset(v) + 8) != 8 || kind != OWN_FILE) return 0;
++    table_put(&c->seen, (Slot){ v.high, v.low, 0, 0 });
++    if (c->seen.used == told) return 0;
++    char file[1100];
++    blob_path(s, v.high, v.low, file, sizeof file);
++    c->lost += access(file, F_OK) != 0;
++    return 0;
++}
++
+ /* How many big blobs the segments standing record whose file is gone, only those last told to be kept where `kept`: of
+    these a whole store has none. Nothing is written. */
+ int64_t avra_engine_store_files_lost(void* p, int64_t kept) {
+     Store* s = p;
+     if (kept) live_counted(s);
+-    Table seen = { 0 };
+-    int64_t lost = 0;
+-    for (int64_t i = 0; i < s->count; i++) {
+-        Segment* g = &s->segments[i];
+-        segment_mapped(g);
+-        for (int64_t at = 0, size; !g->gone && (size = record_size(g, at)); at += size) {
+-            int64_t high = word(g->map + at + 16), low = word(g->map + at + 24), told = seen.used;
+-            if (word(g->map + at + 8) != OWN_FILE) continue;
+-            int64_t k = kept ? live_from(s, slot_at(i, at)) : 0;
+-            if (kept && (k == s->live_count || s->live[k] != slot_at(i, at))) continue;
+-            table_put(&seen, (Slot){ high, low, 0, 0 });
+-            if (seen.used == told) continue;
+-            char file[1100];
+-            blob_path(s, high, low, file, sizeof file);
+-            lost += access(file, F_OK) != 0;
+-        }
+-    }
+-    free(seen.slots);
+-    return lost;
++    Lost c = { .s = s, .kept = kept };
++    for (int64_t i = 0; i < s->count; i++) if (!s->segments[i].gone) records_gone_over(s, i, record_lost, &c);
++    free(c.seen.slots);
++    return c.lost;
+ }
+ 
+ /* The octets the files in `dir` hold. */
+diff --git a/packages/std-engine/src/flat_frontier.av b/packages/std-engine/src/flat_frontier.av
+index 2d7e53d..b8c4a82 100644
+--- a/packages/std-engine/src/flat_frontier.av
++++ b/packages/std-engine/src/flat_frontier.av
+@@ -1,9 +1,9 @@
+ //! A FRONTIER AS COMPILERS BEFORE THIS ONE KEPT IT: every answer held and every read's readers, listed, or what one
+ //! process changed over such a one. It is taken up by none here; a compaction reads it, so what it holds stands for the
+ //! compilers that kept it.
+-use @std.engine.encoding.{Encoded}
++use @std.engine.encoding.{Encoded, EngineBroken, EngineView}
+ use @std.engine.frontier.{EngineHeld, EnginePlacement, EngineStamped}
+-use @std.engine.hash.{EngineHash, EngineHashes}
++use @std.engine.hash.{EngineHash, EngineHashes, hashes}
+ 
+ @Encoded
+ export type EngineReaders = { read: EngineHash, by: List<EngineHash> }
+@@ -20,39 +20,67 @@ export type EngineFlatFrontier = {
+ 
+ impl Engine {
+     /// The flat frontier kept as `h`, and the one it rests on, marked: each blob, every question either knows, and what
+-    /// they hold together. How many answers that is; none where either lies here and is not to be read.
++    /// they hold together, each read where it lies. How many answers that is; none where either lies here and is not to be
++    /// read.
+     fn flat_reached(h: EngineHash, reached: EngineHashes, asked: EngineHashes, held: EngineHashes) -> int? {
+-        let f? = self.flat_saved(h) else { return self.flat_missing(h) }
+-        let base? = f.base else {
+-            self.layer_reached(h, f, f.held, reached, asked, held)
+-            return f.held.length
+-        }
+-        let under? = self.flat_saved(base) else { return self.flat_missing(base) }
+-        mut over: Map<EngineHash, bool> = {}
+-        for k in f.held.map(it.key).concat(f.gone) { over.set(k, true) }
+-        let left = [e for e in under.held if !over.has(e.key)]
+-        self.layer_reached(base, under, left, reached, asked, held)
+-        self.layer_reached(h, f, f.held, reached, asked, held)
+-        left.length + f.held.length
++        let f? = self.flat_lying(h) else { return self.flat_missing(h) }
++        let over = hashes()
++        let holds = self.flat_walked(h, f, over, reached, asked, held) catch null
++        over.freed()
++        holds
++    }
++
++    /// `flat_reached` over `f`, the view of the one kept as `h`: `over` takes what it says of the one it rests on.
++    fn flat_walked(
++        h: EngineHash,
++        f: EngineView,
++        over: EngineHashes,
++        reached: EngineHashes,
++        asked: EngineHashes,
++        held: EngineHashes,
++    ) -> Result<int?, EngineBroken> {
++        let base = EngineFlatFrontier.base_in(f)?
++        if base == null { return self.layer_reached(h, f, over, reached, asked, held)? }
++        let under? = self.flat_lying(base!) else { return self.flat_missing(base!) }
++        let known = EngineFlatFrontier.held_node(f)?
++        for i in 0..known.header()? { over.mark(EngineHeld.key_in(known.child(i + 1)?)?) }
++        let gone = EngineFlatFrontier.gone_node(f)?
++        for i in 0..gone.header()? { over.mark(EngineHash.viewed_as(gone.child(i + 1)?)?) }
++        let left = self.layer_reached(base!, under, over, reached, asked, held)?
++        over.cleared()
++        left + self.layer_reached(h, f, over, reached, asked, held)?
+     }
+ 
+-    /// What the flat frontier `f`, kept as `h`, reaches marked, `holds` the answers of it that stand.
++    /// What the flat frontier `f`, kept as `h`, reaches marked, but for what it holds of the questions `over`: how many
++    /// answers it holds beside those.
+     fn layer_reached(
+         h: EngineHash,
+-        f: EngineFlatFrontier,
+-        holds: List<EngineHeld>,
++        f: EngineView,
++        over: EngineHashes,
+         reached: EngineHashes,
+         asked: EngineHashes,
+         held: EngineHashes,
+-    ) {
++    ) -> Result<int, EngineBroken> {
+         reached.mark(h)
+-        for r in f.readers {
+-            reached.mark(r.read)
+-            for b in r.by { reached.mark(b) }
++        let readers = EngineFlatFrontier.readers_node(f)?
++        for i in 0..readers.header()? {
++            let r = readers.child(i + 1)?
++            reached.mark(EngineReaders.read_in(r)?)
++            let by = EngineReaders.by_node(r)?
++            for k in 0..by.header()? { reached.mark(EngineHash.viewed_as(by.child(k + 1)?)?) }
++        }
++        let inputs = EngineFlatFrontier.inputs_node(f)?
++        for i in 0..inputs.header()? { reached.mark(EngineStamped.key_in(inputs.child(i + 1)?)?) }
++        let all = EngineFlatFrontier.held_node(f)?
++        mut holds = 0
++        for i in 0..all.header()? {
++            let e = EngineHeld.viewed_as(all.child(i + 1)?)?
++            if over.has(e.key) { continue }
++            held_marked(e.key, e.answer, reached, asked, held)
++            holds = holds + 1
+         }
+-        for s in f.inputs { reached.mark(s.key) }
+-        for e in holds { held_marked(e.key, e.answer, reached, asked, held) }
+         self.besides_reached(h, reached, held)
++        holds
+     }
+ 
+     /// How many answers the frontier kept as `h`, which does not read, holds: nothing where it is gone, and none told
+@@ -61,10 +89,11 @@ impl Engine {
+ 
+     /// Whether the flat frontier kept as `h`, or the one it rests on, is not to be read.
+     fn flat_lost(h: EngineHash) -> bool {
+-        let f? = self.flat_saved(h) else { return true }
+-        let base? = f.base else { return false }
+-        self.flat_saved(base) == null
++        let f? = self.flat_lying(h) else { return true }
++        let base = EngineFlatFrontier.base_in(f) catch { return true }
++        base != null && self.flat_lying(base!) == null
+     }
+ 
+-    fn flat_saved(h: EngineHash) -> EngineFlatFrontier? { EngineFlatFrontier.from_saved(self.store.blob(h)?) }
++    /// The flat frontier kept as `h`, read where it lies; none where it is gone or no value lies there.
++    fn flat_lying(h: EngineHash) -> EngineView? { self.store.laid(h)?.ok() }
+ }
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index e53a1ad..13ceefc 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -300,8 +300,8 @@ impl Engine {
+         for b in [h, f.columns] { reached.mark(b) }
+         for s in f.inputs { reached.mark(s.key) }
+         for p in 0..graph.count() { reached.mark(graph.key_at(p)) }
+-        let holds = held_in(graph)
+-        for e in holds { held_marked(e.key, e.answer, reached, asked, held) }
++        let holds = graph.held()
++        for p in holds { held_marked(graph.key_at(p), graph.answered_at(p)!, reached, asked, held) }
+         for b in [h, f.columns] { self.besides_reached(b, reached, held) }
+         holds.length
+     }
+@@ -342,8 +342,15 @@ impl Engine {
+         true
+     }
+ 
++    /// `f` asked of each question of `asked`, in the order their traces' names lie in the store.
++    fn each_traced(asked: EngineHashes, f: fn(EngineHash)) {
++        // a key is turned into its traces' name and back by the same words
++        self.store.each_name(asked, (k) -> traces_key(k), (n) -> f(traces_key(n)))
++    }
++
+     /// Whether the traces of the question known as `key` are other than those marked in `reached`.
+     fn traces_moved(key: EngineHash, reached: EngineHashes) -> bool {
++        if !self.store.named_since(traces_key(key)) { return false }
+         let blob? = self.store.named(traces_key(key)) else { return false }
+         !reached.has(blob)
+     }
+@@ -388,7 +395,7 @@ impl Engine {
+         let asked = hashes()
+         let held = hashes()
+         let answers = [self.frontier_reached(h!, layout, reached, asked, held) ?? 0 for k in [frontier_key(name, layout), previous_key(name, layout)] for h in [self.store.named(k)] if h != null]
+-        asked.each((k) -> { let _ = self.traces_kept(k, held, reached) })
++        self.each_traced(asked, (k) -> { let _ = self.traces_kept(k, held, reached) })
+         let missing: Cell<int> = Cell.new(0)
+         reached.each((h) -> { if !self.store.recorded(h) { missing.set(missing.get() + 1) } })
+         let told = EngineFrontierTold {
+@@ -756,8 +763,9 @@ impl EngineCompaction {
+         }
+         for h in e.every_held() { held_marked(h.key, h.answer, self.reached, fresh, self.held) }
+         self.asked.each((k) -> { if e.traces_moved(k, self.reached) { self.traces_met(k) } })
+-        fresh
+-            .each(
++        e
++            .each_traced(
++                fresh,
+                 (k) -> {
+                     self.traces_met(k)
+                     self.asked.mark(k)
+diff --git a/packages/std-engine/src/store/disk.av b/packages/std-engine/src/store/disk.av
+index fdc3a47..1a4fd49 100644
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -155,6 +155,30 @@ impl EngineStore for EngineDiskStore {
+ 
+     fn recorded(h: EngineHash) -> bool { avra_engine_store_recorded(self.live(), h.high, h.low) == 1 }
+ 
++    fn named_since(key: EngineHash) -> bool {
++        self.aside.named(key) != null ||
++            avra_engine_store_named_since(self.live(), key.high, key.low) == 1
++    }
++
++    fn each_name(of: EngineHashes, name: fn(EngineHash) -> EngineHash, f: fn(EngineHash)) {
++        of
++            .each(
++                (h) -> {
++                    let n = name(h)
++                    avra_engine_store_lying_told(self.live(), n.high, n.low)
++                },
++            )
++        for i in 0..avra_engine_store_lying_ordered(self.live()) {
++            f(
++                hash_of_words(
++                    avra_engine_store_lying_high(self.live(), i),
++                    avra_engine_store_lying_low(self.live(), i),
++                ),
++            )
++        }
++        avra_engine_store_lying_ended(self.live())
++    }
++
+     /// Where what is kept cannot be written again nothing more goes, and the job stops, saying so.
+     fn swept() -> EngineSwept {
+         self.confirmed.set({})
+@@ -328,6 +352,18 @@ extern fn avra_engine_store_got_length() -> int
+ extern fn avra_engine_store_contains(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_placed(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_kept_anew(s: ptr, high: int, low: int) -> int
++
++extern fn avra_engine_store_named_since(s: ptr, high: int, low: int) -> int
++
++extern fn avra_engine_store_lying_told(s: ptr, high: int, low: int)
++
++extern fn avra_engine_store_lying_ordered(s: ptr) -> int
++
++extern fn avra_engine_store_lying_high(s: ptr, at: int) -> int
++
++extern fn avra_engine_store_lying_low(s: ptr, at: int) -> int
++
++extern fn avra_engine_store_lying_ended(s: ptr)
+ extern fn avra_engine_store_leases_kept(s: ptr)
+ extern fn avra_engine_store_leases(s: ptr) -> int
+ extern fn avra_engine_store_lease_high(s: ptr, at: int) -> int
+diff --git a/packages/std-engine/src/store/store.av b/packages/std-engine/src/store/store.av
+index bf07ce6..ede76a3 100644
+--- a/packages/std-engine/src/store/store.av
++++ b/packages/std-engine/src/store/store.av
+@@ -69,6 +69,13 @@ export trait EngineStore {
+     /// Whether a record of `h` stands here.
+     fn recorded(h: EngineHash) -> bool
+ 
++    /// Whether `key` was named, or may have been, since what is kept was told the time before this: no name read to say so.
++    fn named_since(key: EngineHash) -> bool
++
++    /// `f` asked of the name `name` gives each of `of`, in the order the names lie here, so what is read of one lies by
++    /// what is read of the next.
++    fn each_name(of: EngineHashes, name: fn(EngineHash) -> EngineHash, f: fn(EngineHash))
++
+     /// One step of the sweep, taken beside every other store and waiting for none.
+     fn swept() -> EngineSwept
+ 
+@@ -232,6 +239,10 @@ impl EngineStore for EngineMemoryStore {
+ 
+     fn recorded(h: EngineHash) -> bool { self.contains(h) }
+ 
++    fn named_since(_key: EngineHash) -> bool { true }
++
++    fn each_name(of: EngineHashes, name: fn(EngineHash) -> EngineHash, f: fn(EngineHash)) { of.each((h) -> f(name(h))) }
++
+     fn swept() -> EngineSwept { EngineSwept.Stands }
+ 
+     fn octets() -> int { self.blobs.get().values().fold(0, (n, b) -> n + b.length) }
+diff --git a/packages/std-engine/src/tests/hashes_spec.av b/packages/std-engine/src/tests/hashes_spec.av
+index 06bdb0b..c1e0cbd 100644
+--- a/packages/std-engine/src/tests/hashes_spec.av
++++ b/packages/std-engine/src/tests/hashes_spec.av
+@@ -22,6 +22,25 @@ spec "hashes — a set held in C" {
+         set.freed()
+         verdict
+     }
++    then "a set of more slots than are walked together gives each mark once" {
++        let set = hashes()
++        let many = 100000
++        for n in 0..many { set.mark(hash_of_words(n * 7919, n * 65537)) }
++        let walked: Cell<int> = Cell.new(0)
++        let again = hashes()
++        set
++            .each(
++                (h) -> {
++                    walked.set(walked.get() + 1)
++                    again.mark(h)
++                },
++            )
++        let verdict = facts(
++            {"walked once each": walked.get() == many, "each another": again.count() == many},
++        )
++        for s in [set, again] { s.freed() }
++        verdict
++    }
+     then "a pair is marked apart from its halves and from its reverse" {
+         let set = hashes()
+         let a = hash("a".bytes())
+diff --git a/packages/std-engine/src/tests/store_spec.av b/packages/std-engine/src/tests/store_spec.av
+index 27e8a44..22ef96b 100644
+--- a/packages/std-engine/src/tests/store_spec.av
++++ b/packages/std-engine/src/tests/store_spec.av
+@@ -1237,4 +1237,59 @@ spec "store — what a sweep writes again" {
+             },
+         )
+     }
++    then "disk: names are gone over in the order they were written, each once, one nobody wrote first" {
++        in_dir(
++            "lying",
++            (dir) -> {
++                let store = disk_store(dir)
++                let value = store.kept(octets(9))
++                let written = [hash("name ${i}".bytes()) for i in 0..50]
++                for n in written { store.name(n, value) }
++                let nobodys = hash("nobody's".bytes())
++                let met: Cell<List<EngineHash>> = Cell.new([])
++                store.each_name(hashes_of(written.concat([nobodys])), (n) -> n, (n) -> met.push(n))
++                store.closed()
++                facts(
++                    {
++                        "nobody's first": met.get().first() == nobodys,
++                        "the rest as written": met.get().drop(1) == written,
++                    },
++                )
++            },
++        )
++    }
++    then "disk: a name is told written since only where one was, though what it names was written again" {
++        in_dir(
++            "since",
++            (dir) -> {
++                let names = [hash("name ${i}".bytes()) for i in 0..3]
++                let first = disk_store(dir)
++                let value = first.kept(octets(9))
++                for n in names.take(2) { first.name(n, value) }
++                let _ = first.kept(octets(5000))
++                first.closed()
++                let sweep = disk_store(dir)
++                let told = () -> [if sweep.named_since(n) { "since" } else { "not" } for n in names]
++                    .join(" ")
++                let keep = hashes_of(names.concat([value]))
++                sweep.sweeping(0, COPY_MOST)
++                let began = told()
++                sweep.kept_through(keep)
++                mut steps = 0
++                while steps < 50 && !(sweep.swept() is .Moved) { steps = steps + 1 }
++                let again = told()
++                let beside = disk_store(dir)
++                beside.name(names[1], beside.kept(octets(7)))
++                beside.name(names[2], value)
++                sweep.refreshed()
++                let after = told()
++                beside.closed()
++                sweep.closed()
++                same(
++                    "${began}, ${steps < 50}, ${again}, ${after}",
++                    "since since not, true, not not not, not since since",
++                )
++            },
++        )
++    }
+ }

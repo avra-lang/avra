@@ -1,0 +1,1177 @@
+diff --git a/packages/avra3/src/tests/is_binding_spec.av b/packages/avra3/src/tests/is_binding_spec.av
+new file mode 100644
+index 0000000..c90969e
+--- /dev/null
++++ b/packages/avra3/src/tests/is_binding_spec.av
+@@ -0,0 +1,105 @@
++// Names an `is` binds, run: each is read exactly where its test is known to hold, as narrowing knows it. What each fn
++// answers is said beside the value that asks it.
++use @std.test.{same}
++
++enum BoundKind { AtMost(n: int), Within(lo: int, hi: int), Named(of: string), Free }
++
++fn over_three(k: BoundKind) -> bool { k is .AtMost(n) && n > 3 }
++
++fn unless_small(k: BoundKind) -> bool { !(k is .AtMost(n)) || n > 3 }
++
++/// Two tests and a guard between them, all three read in the arm.
++fn both(a: BoundKind, b: BoundKind) -> int {
++    if a is .AtMost(n) && n > 0 && b is .Within(lo, hi) && lo < n { n * 100 + lo * 10 + hi } else { -1 }
++}
++
++/// A name of a test asked second, in text a box holds.
++fn second(on: bool, k: BoundKind) -> string { if on && k is .Named(of) { "${of}!" } else { "none" } }
++
++fn past(k: BoundKind) -> int {
++    if !(k is .Within(lo, hi)) { return 0 }
++    let wide = hi - lo
++    wide + lo
++}
++
++/// Past an `if` that leaves on either of two failures: both names stand.
++fn past_both(a: BoundKind, b: BoundKind) -> int {
++    if !(a is .AtMost(n)) || !(b is .AtMost(m)) { return -1 }
++    n * 10 + m
++}
++
++fn otherwise(k: BoundKind) -> int { if !(k is .AtMost(n)) { 0 } else { n } }
++
++fn chained(k: BoundKind) -> int { if !(k is .AtMost(n)) { 0 } else if n > 3 { n } else { 1 } }
++
++/// The name of an inner test over one of the same name outside, and the outer again after.
++fn shadowed(a: BoundKind, b: BoundKind) -> int {
++    let n = 7
++    let inner = if a is .AtMost(n) { if b is .AtMost(n) { n } else { n * 10 } } else { n }
++    inner + n
++}
++
++/// A counter whose each turn makes a value of its own.
++fn counted(to: int) -> List<int> {
++    mut i = 0
++    mut out: List<int> = []
++    while made(i, to) is .AtMost(n) && n < to {
++        out.push(n)
++        i = i + 1
++    }
++    out
++}
++
++fn made(i: int, to: int) -> BoundKind { if i > to { BoundKind.Free } else { BoundKind.AtMost(i) } }
++
++/// A name read in a fn written in its region.
++fn caught(k: BoundKind) -> List<int> { if true && k is .AtMost(n) { [1, 2].map((x) -> x + n) } else { [] } }
++
++fn own_name(n: BoundKind) -> int { if n is .AtMost(n) { n } else { 0 } }
++
++fn narrowed(x: int?) -> int { if !(x != null) { 0 } else { x + 1 } }
++
++let five = BoundKind.AtMost(5)
++let one = BoundKind.AtMost(1)
++let span = BoundKind.Within(2, 8)
++
++spec "names of an `is`, run" {
++    then "right of `&&`, and of `||` where the test is refused" {
++        same([over_three(k) for k in [five, one, span]].join(" "), "true false false")
++        same([unless_small(k) for k in [five, one, span]].join(" "), "true false true")
++    }
++    then "in the arm, of a test asked first, later, and of a managed value" {
++        same(
++            [both(five, span), both(one, span), both(five, one), both(span, span)].join(" "),
++            "528 -1 -1 -1",
++        )
++        same(
++            [
++                second(true, BoundKind.Named("a")),
++                second(false, BoundKind.Named("a")),
++                second(true, one),
++            ]
++                .join(" "),
++            "a! none none",
++        )
++    }
++    then "past an `if` that leaves without it, one test and two" {
++        same([past(k) for k in [span, five]].join(" "), "8 0")
++        same(
++            [past_both(five, one), past_both(five, span), past_both(span, one)].join(" "),
++            "51 -1 -1",
++        )
++    }
++    then "in the `else` of a test refused, and in the `if` after it" {
++        same([otherwise(k) for k in [five, span]].join(" "), "5 0")
++        same([chained(k) for k in [five, one, span]].join(" "), "5 1 0")
++    }
++    then "the innermost of one name, and the outer one after" {
++        same([shadowed(five, one), shadowed(five, span), shadowed(span, one)].join(" "), "8 57 14")
++        same([own_name(k) for k in [five, span]].join(" "), "5 0")
++    }
++    then "each turn of a `while` its own" { same(counted(4).join(" "), "0 1 2 3") }
++    then "in a fn written where it is seen" { same(caught(five).join(" "), "6 7") }
++}
++
++spec "narrowing, through a `!`" { then "the other arm is where it is present" { same([narrowed(x) for x in [4, null]].join(" "), "5 0") } }
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index d591a9c..839051d 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -360,11 +360,11 @@ export syntax Avra {
+     }
+     rule if_ {
+         shape: shape { "if" (expr - trail) then:block ("else" (otherwise:block / elif:if_))? }
+-        narrows: SyntaxNarrows { test: "expr", yes: "then", no: "otherwise" }
+         chooses: SyntaxChooses {
+             among: ["then", "otherwise", "elif"],
+             needs: ["otherwise", "elif"],
+         }
++        narrows: SyntaxNarrows { test: "expr", yes: "then", no: ["otherwise", "elif"] }
+         types: [
+             constraint { expr = bool },
+             constraint { then <: it when otherwise },
+@@ -377,7 +377,7 @@ export syntax Avra {
+     }
+     rule for_ { plays: ["loop"], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail) block }, scope: true, defines: ["bound", "also"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
+     rule jump { shape: shape { ("break" | again:"continue") name? }, exits: true, within: ["loop"], strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
+-    rule while_ { plays: ["loop"], shape: shape { "while" (expr - trail) block }, types: [constraint { expr = bool }], lowers: [lower { loop(expr, block) }] }
++    rule while_ { plays: ["loop"], shape: shape { "while" (expr - trail) block }, narrows: SyntaxNarrows { test: "expr", yes: "block" }, types: [constraint { expr = bool }], lowers: [lower { loop(expr, block) }] }
+     rule within_ { shape: shape { "within" (expr - trail) block }, types: [constraint { it = Result<block, @std.time.TimedOut> }], lowers: [lower { bounded(expr, block) }] }
+     /// `spawn x`: a task of the whole expression after it.
+     rule spawn_ { plays: [CLOSES_ROLE], shape: shape { "spawn" expr }, types: [constraint { it = Task<expr> }], lowers: [lower { spawned(expr) }] }
+@@ -427,6 +427,7 @@ export syntax Avra {
+     rule binary { shape: fold(ref(test), LOOSE), types: [constraint { it = test unless operator }] }
+     rule test {
+         shape: shape { coalesced (asks:"is" either)? }
++        holds: ["either"]
+         types: [
+             constraint { it = coalesced unless asks },
+             constraint { it = bool when asks },
+@@ -438,6 +439,7 @@ export syntax Avra {
+     rule cell { shape: fold(ref(unary), TIERS.filter(!it.ops.contains("|"))), types: OPERAND }
+     rule unary {
+         shape: shape { (not:"!" | neg:"-" | gathered:"collect") unary | postfix }
++        negates: ["!"]
+         types: [
+             constraint { it = bool when not },
+             constraint { unary = bool when not },
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index e53c824..8824aef 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -32,6 +32,8 @@ use @std.relation.engine.{list_cell}
+ use @std.syntax.{
+     FN,
+     SyntaxHead,
++    SyntaxHolding,
++    SyntaxRegion,
+     head_named,
+     SyntaxLowerCall,
+     SyntaxNear,
+@@ -149,6 +151,8 @@ export type AvraLowering = {
+     spans: Cell<List<AvraRuled>>,
+     /// Each name read, by its node: the node of the definition it reads.
+     reads: Map<int, int>,
++    /// Where the tests each node decides by are known to hold, of those that bind names.
++    naming: Map<int, List<SyntaxHolding>>,
+     /// Each node a name is read at, whether this file resolves the name or another definition declares it.
+     named_at: Map<int, bool>,
+     /// Each node a pronoun binds — an argument `it` inside it reads.
+@@ -194,7 +198,7 @@ export type AvraLowering = {
+     /// Each binding whose lowering was reached, by its definition's node: one neither `bound` nor `cells` holds was
+     /// refused there, and a read of it says nothing more.
+     attempted: Cell<Map<int, bool>>,
+-    /// Each `is` that binds names, by the register its truth is in: what an `if` it decides binds.
++    /// Each `is` that binds names, by its node: what the regions it is known to hold over bind.
+     asking: Cell<Map<int, AvraAsked>>,
+     /// Each register holding the absence `null` mints: a pointer and `null` both lie bare, so the layout cannot tell them
+     /// apart, and `null` is the one constant a bare register holds.
+@@ -525,6 +529,11 @@ fn started_typed(typed: AvraTypedRead, seen: AvraPieceSeen, wanted: AvraOnCall)
+             verbs: avra_verbs(),
+             members: avra_member_verbs(),
+             reads: reads_in(resolved),
++            naming: file
++                .meant
++                .tree
++                .naming_tests(AVRA_SCOPING, file.meant.tree.enclosing(AVRA_SCOPING.rules.scope))
++                .grouped_by(it.by),
+             named_at: marked_in(resolved, read_at),
+             pronouns: marked_in(resolved, pronoun_of),
+             declarations: marked_in(resolved, declaration_of),
+@@ -2236,14 +2245,13 @@ fn coalesce(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ @lowering
+ fn logic(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let both = cx.text(args[0]) == "&&"
++    cx.keeps_asked(e, args[1], false)
+     let a? = cx.operand(e, args[1]) else { return null }
+-    cx
+-        .chosen(
+-            Layout.Truth,
+-            a,
+-            (c) -> if both { c.operand(e, args[2]) } else { c.truth(true) },
+-            (c) -> if both { c.truth(false) } else { c.operand(e, args[2]) },
+-        )
++    let other = (c: AvraLowering) -> {
++        c.binds_known(e, args[2])
++        c.operand(e, args[2])
++    }
++    if both { cx.chosen(Layout.Truth, a, other, (c) -> c.truth(false)) } else { cx.chosen(Layout.Truth, a, (c) -> c.truth(true), other) }
+ }
+ 
+ /// `return`: the fn left here, answering its value as the fn's answer, or nothing — every open scope settled at the exit.
+@@ -4045,7 +4053,7 @@ impl AvraLowering {
+     /// A read of `name` resolving to `d` that no binding holds: the fn declared there, as a value — refused where it is
+     /// generic or no fn is declared there.
+     fn declared_value(e: int, d: int, name: string) -> Reg? {
+-        let f? = self.fns.get(d) else { return self.refuse(e, if self.asks_binding(d) { unheld(name) } else { unbound(name) }) }
++        let f? = self.fns.get(d) else { return self.refuse(e, unbound(name)) }
+         if f.generic { self.refuse(e, generic_value(f.name)) } else { self.fn_value(e, f.name) }
+     }
+ 
+@@ -4257,19 +4265,17 @@ fn seat(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// its `else` — an arm absent, or a branch that answers nothing, answering nothing.
+ @lowering
+ fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
++    cx.keeps_asked(e, args[0], false)
+     let cond? = cx.operand(e, args[0]) else { return null }
+     let other = if cx.nodes(args[2]).is_empty() { args[3] } else { args[2] }
+     let l = if cx.nodes(other).is_empty() { Layout.Void } else { cx.layout_of(e) ?? Layout.Void }
+-    cx
+-        .chosen(
+-            l,
+-            cond,
+-            (x) -> {
+-                x.binds_asked(cond)
+-                x.arm(args[1], l, x.type_of(e))
+-            },
+-            (x) -> x.arm(other, l, x.type_of(e)),
+-        )
++    let arm = (at: SyntaxLowered) -> (x: AvraLowering) -> {
++        x.binds_known(e, at)
++        x.arm(at, l, x.type_of(e))
++    }
++    let made = cx.chosen(l, cond, arm(args[1]), arm(other))
++    cx.binds_after(e)
++    made
+ }
+ 
+ /// A loop: its condition asked each turn, its body run while it holds — the condition between `LoopStart` and
+@@ -4277,10 +4283,12 @@ fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ @lowering
+ @rows("avra_slot_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
+ fn loop(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
++    cx.keeps_asked(e, args[0], true)
+     cx.loop_start()
+     let more? = cx.operand(e, args[0]) else { return null }
+     cx.ins.push(Ins.LoopCond(more))
+     cx.ins.push(Ins.ScopeEnter(Level.Application))
++    cx.binds_known(e, args[1])
+     let _ = cx.framed(true, () -> cx.nodes(args[1]).fold(null, (_last: Reg?, n) -> cx.lowered(n)))
+     cx.ins.push(Ins.ScopeExit(null))
+     cx.loop_end()
+@@ -6188,7 +6196,7 @@ fn tested(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let asked? = AvraTest { tree: cx.file.meant.tree, at: e }.either() else { return cx.refuse(e, not_one(0)) }
+     let pat = asked.read()
+     let took = cx.takes(pat, v)
+-    if !pat.names(cx.file.meant.tree).is_empty() { cx.asking.put(took.index, AvraAsked { pat: pat, value: v }) }
++    if !pat.names(cx.file.meant.tree).is_empty() { cx.asks(e, pat, v) }
+     took
+ }
+ 
+@@ -6286,7 +6294,7 @@ impl AvraLowering {
+ type AvraPatPart = { pat: AvraPat, held: fn(AvraLowering) -> Reg? }
+ 
+ /// A pattern an `is` asked, and the value it asked: what an `if` it decides binds.
+-type AvraAsked = { pat: AvraPat, value: Reg }
++type AvraAsked = { pat: AvraPat, value: Reg, kept: bool = false }
+ 
+ /// Whether the pattern `p` takes `v`: held to the rows a pattern of any kind asks by.
+ @rows("avra_slot_get", "avra_array_get", "avra_array_len", "avra_bytes_eq", "avra_shape_same", "avra_slot_present", "avra_str_concat", "avra_streq", "avra_stride_at", "avra_stride_len")
+@@ -6327,14 +6335,22 @@ impl AvraLowering {
+     /// Whether `v` is `literal`, where there is one.
+     fn equals(e: int, v: Reg, literal: Reg?) -> Reg? { if literal == null { null } else { self.compared(e, Operation.Eq, v, literal!) } }
+ 
+-    /// The type of the value `p` meets: its own node's, or its first alternative's.
++    /// The type of the value `p` meets, a named type as the shape it stands over: its own node's, or its first
++    /// alternative's.
+     fn met_type(p: AvraPat) -> SyntaxType {
+         match p.asks {
+             .Or(ps) -> self.met_type(ps[0]),
+-            .Any or .Bound(_) or .Present(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Variant(_, _) or .Record(_) or .Listed(_, _, _, _) or .Unread(_) -> self.type_of(p.at),
++            .Any or .Bound(_) or .Present(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Variant(_, _) or .Record(_) or .Listed(_, _, _, _) or .Unread(_) -> self.shape_under(self.type_of(p.at)),
+         }
+     }
+ 
++    /// The type `t` stands over, through every name; `t` itself where it names no other.
++    fn shape_under(t: SyntaxType) -> SyntaxType {
++        let head? = t.head() else { return t }
++        let under? = self.laying.shape(head) else { return t }
++        self.shape_under(under)
++    }
++
+     /// Whether one of `ps` takes `v`, each asked only where the ones before do not.
+     fn takes_any(ps: List<AvraPat>, v: Reg) -> Reg {
+         let took = self.meets(ps[0], v)
+@@ -6529,14 +6545,48 @@ impl AvraLowering {
+             )
+     }
+ 
+-    /// Each name the `is` that made the truth `held` binds, bound where it holds.
+-    fn binds_asked(held: Reg) {
+-        let asked? = self.asking.get().get(held.index) else { return }
+-        self.binds_names(asked.pat, asked.value)
++    /// What `is` node `e` asked of `v`, filed for the regions it holds over: in the cell a node deciding by it made, if any.
++    fn asks(e: int, pat: AvraPat, v: Reg) {
++        let kept = self.asking.get().get(e)
++        if kept != null && kept!.kept { self.ins.push(Ins.Store(kept!.value, v)) } else { self.asking.put(e, AvraAsked { pat: pat, value: v }) }
+     }
+ 
+-    /// Whether the binding `d` is an `is`'s.
+-    fn asks_binding(d: int) -> bool { self.asking.get().values().any(it.pat.names(self.file.meant.tree).any(it.at == d)) }
++    /// A cell made ahead for the value of each `is` node `e` decides by, whose names a region of it reads, where the value
++    /// itself would not reach there: asked inside a region of the test `test`, or — `again` — asked anew each turn.
++    fn keeps_asked(e: int, test: SyntaxLowered, again: bool) {
++        let tree = self.file.meant.tree
++        for t in (self.naming.get(e) ?? []).flat_map(it.truths).distinct() {
++            if self.asking.get().get(t.at)?.kept ?? false ||
++                !again && self.nodes(test).any((n) -> tree.asked_first(n, t.at)) { continue }
++            let asked = AvraTest { tree: tree, at: t.at }
++            let either? = asked.either() else { continue }
++            let pat = either.read()
++            let l? = self.laid(asked.coalesced()?.at ?? t.at) else { continue }
++            let cell = self.minted(l, (r) -> Ins.Alloca(r))
++            self.ins.push(Ins.Store(cell, self.zero(l)))
++            self.asking.put(t.at, AvraAsked { pat: pat, value: cell, kept: true })
++        }
++    }
++
++    /// Each name the tests node `e` decides by bind where they are known to hold over the part `part`, bound there.
++    fn binds_known(e: int, part: SyntaxLowered) {
++        let parts = self.nodes(part)
++        self.binds_over(e, (g) -> g.after < 0 && parts.contains(g.within))
++    }
++
++    /// Each name the tests node `e` decides by bind where they are known to hold over what follows it, bound there.
++    fn binds_after(e: int) { self.binds_over(e, (g) -> g.after >= 0) }
++
++    fn binds_over(e: int, over: fn(SyntaxRegion) -> bool) {
++        for k in self.naming.get(e) ?? [] {
++            if !k.regions.any(over) { continue }
++            for t in k.truths {
++                let asked? = self.asking.get().get(t.at) else { continue }
++                let v = if asked.kept { self.minted(self.held_layout(asked.value), (r) -> Ins.Load(r, asked.value)) } else { asked.value }
++                self.binds_names(asked.pat, v)
++            }
++        }
++    }
+ }
+ 
+ /// What a program says where no arm of a `match` takes its value.
+@@ -6558,14 +6608,6 @@ fn untaken(pattern: string) -> AvraVoice {
+     }
+ }
+ 
+-/// A name an `is` binds stands where the `if` it decides is taken.
+-fn unheld(name: string) -> AvraVoice {
+-    AvraVoice {
+-        said: "`${name}` is bound by an `is`, which binds only where it is the whole condition of an `if`",
+-        help: "write `if x is .V(${name}) { … }`, or the `match`",
+-    }
+-}
+-
+ fn unarmed() -> AvraVoice { AvraVoice { said: "a pattern stands only in a `match`'s arm" } }
+ 
+ fn untagged(l: string) -> AvraVoice { AvraVoice { said: "a variant is read from an enum, and this value is laid out `${l}`" } }
+diff --git a/packages/std-avra/src/names.av b/packages/std-avra/src/names.av
+index b0dd362..5fd58ea 100644
+--- a/packages/std-avra/src/names.av
++++ b/packages/std-avra/src/names.av
+@@ -85,9 +85,10 @@ export fn names_said(t: SyntaxTree, known: fn(string) -> bool, aloft: List<strin
+     AvraSaid,
+ > {
+     let found = t.resolved(AVRA_SCOPING)
++    let tested = found.filter(it.untested).map(it.reference.name)
+     said_once(
+         undefined_of(t, known, found),
+-        (n) -> if aloft.contains(n.name) { floored(n) } else { undefined(n) },
++        (n) -> if aloft.contains(n.name) { floored(n) } else if tested.contains(n.name) { untested(n) } else { undefined(n) },
+     )
+         .concat([n.heard(twice(n)) for n in repeated_of(t)])
+         .concat([n.heard(floored(n)) for n in floored_of(t, known, found)])
+@@ -124,7 +125,7 @@ export fn astray_of(t: SyntaxTree) -> List<AvraSaid> {
+ /// Each part of the tree `t` that must leave and may be gone past — the `else` of a `let` that takes what may not be there.
+ fn passed_of(t: SyntaxTree) -> List<AvraSaid> {
+     let typing = avra_typing()
+-    [voiced_at(t.span_of(e), passed_by()) for e in t.unleft(typing.leaving, typing.opaque)]
++    [voiced_at(t.span_of(e), passed_by()) for e in t.unleft(typing.testing.leaving, typing.opaque)]
+ }
+ 
+ fn passed_by() -> AvraVoice {
+@@ -142,6 +143,14 @@ export fn undefined(n: AvraNamed) -> AvraVoice {
+     }
+ }
+ 
++/// A name an `is` binds is read where the test is known to hold.
++export fn untested(n: AvraNamed) -> AvraVoice {
++    AvraVoice {
++        said: "`${n.name}` is bound only where the test holds — right of its `&&`, in the body it opens, or past an `if` that leaves without it",
++        help: "read it there, or ask with a `match`",
++    }
++}
++
+ /// A name read again where it was said not to be defined.
+ fn read_again(name: string) -> string { "`${name}` is read here too" }
+ 
+diff --git a/packages/std-avra/src/tests/names_spec.av b/packages/std-avra/src/tests/names_spec.av
+index 606bf17..7b4cdec 100644
+--- a/packages/std-avra/src/tests/names_spec.av
++++ b/packages/std-avra/src/tests/names_spec.av
+@@ -1,7 +1,8 @@
+ // Whether every name a file reads is defined: each binding form seen through its own scope and nowhere else, a name
+ // nothing defines said where it stands, and a template's names left to the program it makes.
+ use @std.test.{same}
+-use names.{AvraNamed, astray_in, floored_in, repeated_in, undefined_in}
++use avra.{parsed}
++use names.{AvraNamed, astray_in, floored_in, names_said, repeated_in, undefined_in}
+ 
+ /// The names `text` reads that nothing defines, with where each starts; `outside` answers `print` alone.
+ fn missing(text: string) -> string {
+@@ -74,6 +75,43 @@ spec "names — and nowhere else" {
+     }
+ }
+ 
++spec "names — an `is`, where its test holds" {
++    let k = "enum K { A(n: int), B }\n"
++    then "right of `&&`, in the arm, in a loop, and past an `if` that leaves" {
++        same(
++            missing(
++                "${k}fn f(x: K) -> int {\n    if x is .A(n) && n > 1 { print(n) }\n    while x is .A(m) { print(m) }\n    if !(x is .A(o)) { return 0 }\n    o\n}",
++            ),
++            "none",
++        )
++    }
++    then "never on its left, across an `||`, under a lone `!`, or from the truth kept" {
++        for body in [
++            "n > 3 && x is .A(n)",
++            "x is .A(n) || n > 3",
++            "!(x is .A(n)) && n > 3",
++            "(if x is .A(n) { true } else { n > 3 })",
++        ] { same(missing("${k}fn f(x: K) -> bool { ${body} }").split("@")[0], "n") }
++        same(
++            missing("${k}fn f(x: K) -> int {\n    let b = x is .A(n)\n    if b { n } else { 0 }\n}")
++                .split("@")[0],
++            "n",
++        )
++    }
++    then "refused by the law, not as a name nobody wrote" {
++        same(
++            names_said(
++                parsed("enum K { A(n: int), B }\nfn f(x: K) -> bool { x is .A(n) || n > 3 }"),
++                (_n) -> false,
++                [],
++            )
++                .map(it.voice.said)
++                .join("; "),
++            "`n` is bound only where the test holds — right of its `&&`, in the body it opens, or past an `if` that leaves without it",
++        )
++    }
++}
++
+ spec "names — what is left alone" {
+     then "a field, a method, a named argument, a variant and a record literal's field names are no references" {
+         same(
+diff --git a/packages/std-avra/src/tests/patterns_spec.av b/packages/std-avra/src/tests/patterns_spec.av
+index e611f5d..7f21001 100644
+--- a/packages/std-avra/src/tests/patterns_spec.av
++++ b/packages/std-avra/src/tests/patterns_spec.av
+@@ -11,38 +11,41 @@ use types.{mistyped_in}
+ type PatternKind = { name: string, of: string, written: string, total: bool, binds: string? }
+ 
+ const KINDS: List<PatternKind> = table<PatternKind> {
+-    name              | of          | written                               | total | binds
+-    "variant"         | "C"         | ".Red(n)"                             | false | "n"
+-    "variant bare"    | "C"         | ".Red"                                | false | null
+-    "variant of 5"    | "C"         | ".Red(5)"                             | false | null
+-    "record"          | "Q"         | "Q { x: 3, z }"                       | false | "z"
+-    "record, all"     | "Q"         | "Q { x, .. }"                         | true  | "x"
+-    "list"            | "List<int>" | "[1, t]"                              | false | "t"
+-    "list, rest"      | "List<int>" | "[1, ..r]"                            | false | "r"
+-    "number"          | "int"       | "5"                                   | false | null
+-    "text"            | "string"    | "\"a\""                               | false | null
+-    "truth"           | "bool"      | "true"                                | false | null
+-    "falsehood"       | "bool"      | "false"                               | false | null
+-    "absence"         | "int?"      | "null"                                | false | null
+-    "presence"        | "int?"      | "p?"                                  | false | "p"
+-    "either"          | "int"       | "1 or 2"                              | false | null
+-    "either, names"   | "C"         | ".Red(n) or .Green(n)"                | false | "n"
+-    "either, deep"    | "Q"         | "Q { x: 1, z } or Q { x: 2, z }"      | false | "z"
+-    "variant or"      | "C"         | ".Red or .Green"                      | false | null
+-    "record, bare"    | "Q"         | "Q { x: 3, z: 9 }"                    | false | null
+-    "record, part"    | "Q"         | "Q { x: 3, .. }"                      | false | null
+-    "record, last"    | "Q"         | "Q { z: 9, .. }"                      | false | null
+-    "list, bare"      | "List<int>" | "[1, 8]"                              | false | null
+-    "list, start"     | "List<int>" | "[1, ..]"                             | false | null
+-    "list, end"       | "List<int>" | "[.., 8]"                             | false | null
+-    "list, empty"     | "List<int>" | "[]"                                  | false | null
+-    "named"           | "Id"        | "5"                                   | false | null
+-    "name"            | "int"       | "b"                                   | true  | "b"
+-    "word"            | "int"       | "_"                                   | true  | null
+-    "either of none"  | "T"         | ".One or .Two"                        | false | null
+-    "either of two"   | "T"         | ".One(a, b, _) or .Two(b, a, _)"      | false | "a"
+-    "either of three" | "T"         | ".One(a, b, c) or .Two(c, a, b)"      | false | "c"
+-    "either, its own" | "T"         | ".One(a, b, _) or .Two(_, a or a, b)" | false | "b"
++    name                | of          | written                               | total | binds
++    "variant"           | "C"         | ".Red(n)"                             | false | "n"
++    "variant bare"      | "C"         | ".Red"                                | false | null
++    "variant of 5"      | "C"         | ".Red(5)"                             | false | null
++    "record"            | "Q"         | "Q { x: 3, z }"                       | false | "z"
++    "record, all"       | "Q"         | "Q { x, .. }"                         | true  | "x"
++    "list"              | "List<int>" | "[1, t]"                              | false | "t"
++    "list, rest"        | "List<int>" | "[1, ..r]"                            | false | "r"
++    "number"            | "int"       | "5"                                   | false | null
++    "text"              | "string"    | "\"a\""                               | false | null
++    "truth"             | "bool"      | "true"                                | false | null
++    "falsehood"         | "bool"      | "false"                               | false | null
++    "absence"           | "int?"      | "null"                                | false | null
++    "presence"          | "int?"      | "p?"                                  | false | "p"
++    "presence, its own" | "int?"      | "v?"                                  | false | "v"
++    "either"            | "int"       | "1 or 2"                              | false | null
++    "either, names"     | "C"         | ".Red(n) or .Green(n)"                | false | "n"
++    "either, deep"      | "Q"         | "Q { x: 1, z } or Q { x: 2, z }"      | false | "z"
++    "variant or"        | "C"         | ".Red or .Green"                      | false | null
++    "record, bare"      | "Q"         | "Q { x: 3, z: 9 }"                    | false | null
++    "record, part"      | "Q"         | "Q { x: 3, .. }"                      | false | null
++    "record, last"      | "Q"         | "Q { z: 9, .. }"                      | false | null
++    "list, bare"        | "List<int>" | "[1, 8]"                              | false | null
++    "list, start"       | "List<int>" | "[1, ..]"                             | false | null
++    "list, end"         | "List<int>" | "[.., 8]"                             | false | null
++    "list, empty"       | "List<int>" | "[]"                                  | false | null
++    "named"             | "Id"        | "5"                                   | false | null
++    "named record"      | "Nq"        | "Nq { x: 3, .. }"                     | false | null
++    "named enum"        | "Ink"       | ".Red(1)"                             | false | null
++    "name"              | "int"       | "b"                                   | true  | "b"
++    "word"              | "int"       | "_"                                   | true  | null
++    "either of none"    | "T"         | ".One or .Two"                        | false | null
++    "either of two"     | "T"         | ".One(a, b, _) or .Two(b, a, _)"      | false | "a"
++    "either of three"   | "T"         | ".One(a, b, c) or .Two(c, a, b)"      | false | "c"
++    "either, its own"   | "T"         | ".One(a, b, _) or .Two(_, a or a, b)" | false | "b"
+ }
+ 
+ /// A place a pattern stands in: its name, the type around, how it is written around `@`, and whether a `let` takes it.
+@@ -72,7 +75,7 @@ fn cell(k: PatternKind, n: PatternNest, s: PatternSeat, written: string) -> stri
+     let name = k.binds
+     let answer = if name == null || written != k.written { "1" } else if name! == "r" { "r[0]" } else { name! }
+     let pattern = n.around.replace("@", written)
+-    "enum C { Red(n: int), Green(n: int), Blue }\nenum T { One(a: int, b: int, c: int), Two(a: int, b: int, c: int), Three(a: string, b: int, c: int) }\ntype Q = { x: int, z: int }\ntype Id = int\nenum V { One(w: ${k.of}), Zero }\ntype R = { a: ${k.of}, y: int }\nfn f(v: ${n.of.replace("@", k.of)}) -> int {\n    ${s.body.replace("@", pattern).replace("#", answer)}\n}"
++    "enum C { Red(n: int), Green(n: int), Blue }\nenum T { One(a: int, b: int, c: int), Two(a: int, b: int, c: int), Three(a: string, b: int, c: int) }\ntype Q = { x: int, z: int }\ntype Id = int\ntype Nq = Q\ntype Ink = C\nenum V { One(w: ${k.of}), Zero }\ntype R = { a: ${k.of}, y: int }\nfn f(v: ${n.of.replace("@", k.of)}) -> int {\n    ${s.body.replace("@", pattern).replace("#", answer)}\n}"
+ }
+ 
+ /// What lowering or typing `text` refuses, said.
+diff --git a/packages/std-syntax/src/holding.av b/packages/std-syntax/src/holding.av
+new file mode 100644
+index 0000000..8fd5134
+--- /dev/null
++++ b/packages/std-syntax/src/holding.av
+@@ -0,0 +1,175 @@
++//! WHERE A TEST HOLDS: a rule says which of its parts is a test and what is reached where it held and where it did not;
++//! an operator says whether it holds only where each operand does, or fails only where each does. From those, the one
++//! walk of what is known true, and over which nodes — what a name is narrowed by, and where a name a test binds is seen.
++use green.{SyntaxTree}
++use leaving.{SyntaxLeaving}
++use syntax.{rule, syntax}
++use views.{SyntaxKinds, SyntaxPath}
++
++/// What a rule's test narrows, as paths: the test, and the parts reached where it held and where it did not.
++export type SyntaxNarrowing = { test: List<SyntaxPath>, yes: List<SyntaxPath>, no: List<SyntaxPath> }
++
++/// How an operator tests: it holds where a place compared with the absence is present, or absent; it holds only where
++/// each operand does, or fails only where each does; or it holds where its one operand does not.
++export enum SyntaxPresence { Present, Absent, Both, Either, Not }
++
++/// An operator that tests, by its token's kind, and how.
++export type SyntaxTestRole = { op: int, tests: SyntaxPresence }
++
++/// What a language's rules say of tests.
++export type SyntaxTesting = {
++    /// For each rule, the test it holds and what it reaches; none where it holds none.
++    narrowing: List<SyntaxNarrowing?> = [],
++    /// For each rule, its operators that test, and how.
++    roles: List<List<SyntaxTestRole>> = [],
++    /// For each rule, how its node leaves the body around it.
++    leaving: List<SyntaxLeaving> = [],
++}
++
++/// A test known to have come out `held`, by its node.
++export type SyntaxTruth = { at: int, held: bool }
++
++/// What follows the node `after` in the node `within`, or the whole of `within` where `after` is -1.
++export type SyntaxRegion = { within: int, after: int = -1 }
++
++/// The tests known together, each region they are known over, and the node that says so.
++export type SyntaxHolding = { truths: List<SyntaxTruth>, regions: List<SyntaxRegion>, by: int = -1 }
++
++impl syntax {
++    /// What this language's rules say of tests.
++    fn testing() -> SyntaxTesting {
++        let k = self.kinds_named()
++        SyntaxTesting {
++            narrowing: self.rules.map(k.narrowing),
++            roles: self.rules.map(k.test_roles),
++            leaving: self.rules.map((r) -> k.leaving(r, self.rules)),
++        }
++    }
++}
++
++impl SyntaxKinds {
++    /// What `r`'s test narrows, its parts as paths; none where it names none.
++    fn narrowing(r: rule) -> SyntaxNarrowing? {
++        let n? = r.narrows else { return null }
++        SyntaxNarrowing {
++            test: self.paths(r, [n.test]),
++            yes: self.paths(r, [n.yes]),
++            no: self.paths(r, n.no),
++        }
++    }
++
++    /// The operators of `r` that test, and how.
++    fn test_roles(r: rule) -> List<SyntaxTestRole> {
++        let each = (ops: List<string>, tests: SyntaxPresence) -> self
++            .of(ops.map("\"${it}\""))
++            .map((k) -> SyntaxTestRole { op: k, tests: tests })
++        r
++            .shape
++            .tiers()
++            .flat_map(
++                (t) -> [
++                    each(t.present, .Present),
++                    each(t.absent, .Absent),
++                    each(t.both, .Both),
++                    each(t.either, .Either),
++                ]
++                    .flatten(),
++            )
++            .concat(each(r.negates, .Not))
++    }
++}
++
++impl SyntaxTree {
++    /// Every region tests are known over, `scopes` the nearest scope around each node.
++    fn holdings(h: SyntaxTesting, scopes: List<int>) -> List<SyntaxHolding> {
++        if h.narrowing.is_empty() { return [] }
++        [x for n in 0..self.count() for x in self.holdings_at(n, h, scopes) if !x.truths.is_empty() && !x.regions.is_empty()]
++    }
++
++    /// What node `n` makes known: by the test its rule holds, or by its left operand where it reads its right only where
++    /// the left held, or only where it failed.
++    fn holdings_at(n: int, h: SyntaxTesting, scopes: List<int>) -> List<SyntaxHolding> {
++        let r? = self.rule_of(n) else { return [] }
++        let w = h.narrowing[r]
++        if w != null {
++            let tests = self.along_any(n, w!.test)
++            return [SyntaxHolding {
++                truths: tests.flat_map((t) -> self.truths(t, held, h)),
++                regions: self.taken(n, w!, held, h, scopes),
++                by: n,
++            } for held in [true, false]]
++        }
++        let ops = self.nodes_in(n)
++        if ops.length != 2 { return [] }
++        let role? = self.test_role(n, h) else { return [] }
++        if role != SyntaxPresence.Both && role != SyntaxPresence.Either { return [] }
++        let held = role == SyntaxPresence.Both
++        [
++            SyntaxHolding {
++                truths: self.truths(ops[0], held, h),
++                regions: [SyntaxRegion { within: ops[1] }],
++                by: n,
++            },
++        ]
++    }
++
++    /// The tests known where the test `t` came out `held`, each the narrowest: through a node that is its one operand, to
++    /// each operand of an operation that says so of them all.
++    fn truths(t: int, held: bool, h: SyntaxTesting) -> List<SyntaxTruth> {
++        if self.rule_of(t) == null { return [] }
++        let ops = self.nodes_in(t)
++        let each = (v: bool) -> ops.flat_map((o) -> self.truths(o, v, h))
++        let role? = self.test_role(t, h) else { return if ops.length == 1 { each(held) } else { [SyntaxTruth { at: t, held: held }] } }
++        match role {
++            .Both -> if held { each(true) } else { [] },
++            .Either -> if held { [] } else { each(false) },
++            .Not -> each(!held),
++            .Present or .Absent -> [SyntaxTruth { at: t, held: held }],
++        }
++    }
++
++    /// What is reached where the test of `n`, narrowing by `w`, came out `held`: the parts it reaches so, and what follows
++    /// `n` in its scope where every part it reaches otherwise leaves — never past a node with no part for a test
++    /// that failed, which may end another way.
++    fn taken(n: int, w: SyntaxNarrowing, held: bool, h: SyntaxTesting, scopes: List<int>) -> List<
++        SyntaxRegion,
++    > {
++        let here = self.along_any(n, if held { w.yes } else { w.no })
++        let other = self.along_any(n, if held { w.no } else { w.yes })
++        let follows = !w.no.is_empty() &&
++            !other.is_empty() &&
++            other.all((o) -> self.leaves(h.leaving, o))
++        let around = if follows { self.scope_after(n, scopes) } else { -1 }
++        here
++            .map((c) -> SyntaxRegion { within: c })
++            .concat([SyntaxRegion { within: s, after: n } for s in [around] if s >= 0])
++    }
++
++    /// The nodes of the region `g`.
++    fn region(g: SyntaxRegion) -> List<int> { if g.after < 0 { self.subtree(g.within) } else { [e for e in g.after + 1..g.within] } }
++
++    /// The nearest scope around `n` holding more than what holds `n`, -1 where none does.
++    fn scope_after(n: int, scopes: List<int>) -> int {
++        mut s = scopes[n]
++        while s >= 0 && (n + 1..s).all((e) -> e - self.size(e) < n) { s = scopes[s] }
++        s
++    }
++
++    /// Whether the node `at` is asked before anything else of `n` is: the value it asks stands wherever `n` does.
++    fn asked_first(n: int, at: int) -> bool {
++        if n == at { return true }
++        let first? = self.nodes_in(n).first() else { return false }
++        self.asked_first(first, at)
++    }
++
++    /// How the operator of node `e` tests; none where it has none, or one that does not.
++    fn test_role(e: int, h: SyntaxTesting) -> SyntaxPresence? {
++        let roles = h.roles[self.rule_of(e)!]
++        if roles.is_empty() { return null }
++        let kinds = self.operator_kinds(e)
++        if kinds.length == 1 { roles.find(it.op == kinds[0])?.tests } else { null }
++    }
++
++    /// The nodes `paths` reach from node `e`.
++    fn along_any(e: int, paths: List<SyntaxPath>) -> List<int> { [x for p in paths for x in self.along(e, p)] }
++}
+diff --git a/packages/std-syntax/src/scoping.av b/packages/std-syntax/src/scoping.av
+index 48a6032..02360ac 100644
+--- a/packages/std-syntax/src/scoping.av
++++ b/packages/std-syntax/src/scoping.av
+@@ -6,12 +6,10 @@ use @std.engine.encoding.{Encoded}
+ use green.{SyntaxTree}
+ use shape.{SyntaxShape}
+ use notation.{SyntaxBindsIn}
++use holding.{SyntaxHolding, SyntaxTesting}
+ use syntax.{columns_of, rule, RuleColumns, syntax}
+ use views.{SyntaxKinds, SyntaxPath, slots_of}
+ 
+-/// What a rule's test narrows, as paths: the test, and the parts reached where it held and where it did not.
+-export type SyntaxNarrowing = { test: List<SyntaxPath>, yes: List<SyntaxPath>, no: List<SyntaxPath> }
+-
+ /// What a language's rules say about names, rule by rule: whether each opens a scope, and the paths its view reads its
+ /// defining parts and its referring parts by.
+ export type SyntaxScoping = {
+@@ -26,8 +24,9 @@ export type SyntaxScoping = {
+     binds_right: List<SyntaxBinding> = [],
+     /// What each rule binds in the nodes a part of it reaches, where its guards stand.
+     binds_in: List<List<SyntaxBoundIn>>,
+-    /// For each rule, the test it holds and what it reaches where that held: what the test defines is seen there too.
+-    tests: List<SyntaxNarrowing?> = [],
++    /// For each rule, the parts whose names are seen only where its node, a test, is known to hold.
++    holds: List<List<SyntaxPath>> = [],
++    testing: SyntaxTesting = SyntaxTesting {},
+ }
+ 
+ impl syntax {
+@@ -43,7 +42,8 @@ impl syntax {
+             within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+             binds_right: right_bound_by(k, self.rules),
+             binds_in: self.rules.map((r) -> r.binds_in.map((b) -> k.bound_in(r, b))),
+-            tests: self.rules.map(k.narrowing),
++            holds: self.rules.map((r) -> k.paths(r, r.holds)),
++            testing: self.testing(),
+         }
+     }
+ 
+@@ -111,13 +111,16 @@ impl SyntaxTree {
+         let sealer = self.enclosing(s.rules.seals)
+         let floor = self.floors_of(s)
+         let holder = self.enclosing(s.rules.after)
++        let asked = self
++            .owners([p for e in 0..self.count() if !opaque[e] for p in self.held_parts(e, s)])
+         let parts = [SyntaxScoped {
+             name: n.name,
+-            scope: inner[n.at],
++            scope: if tested { asked[n.at] } else { inner[n.at] },
+             at: n.at,
+             from: self.seen_past(e, inner[n.at], holder[e], inner, s),
+             runtime: self.flagged(e, s.rules.runtime),
+-        } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.defines)]
++            tested: tested,
++        } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.defines) for tested in [self.asked_at(n.at, asked, inner)]]
+             .concat(
+                 [SyntaxScoped { name: n.name, scope: inner[e], at: n.at, declared: true } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.names)],
+             )
+@@ -128,7 +131,7 @@ impl SyntaxTree {
+                 [SyntaxScoped { name: n, scope: b.at, at: b.at, implicit: true } for e in 0..self.count() if !opaque[e] for b in self.right_bound(e, s.binds_right) for n in b.names],
+             )
+             .concat([implicit(n, e) for i, e in self.bound.at for n in self.bound.of[i]])
+-            .concat(self.held_by_tests(s, inner, opaque))
++            .concat(self.held_by_tests(s, asked, inner, opaque))
+             .concat(self.implicit_in(s, opaque))
+         let defining = self
+             .owners([p.at for p in parts if !p.implicit && self.rule_of(p.at) != null])
+@@ -144,6 +147,7 @@ impl SyntaxTree {
+             implicit: d?.implicit ?? false,
+             declared: d?.declared ?? false,
+             floored: d == null && seen.any((c) -> self.floored_from(c, n.at, floor)),
++            untested: d == null && (defined.get(n.name) ?? []).any(it.tested),
+         } for n in refs if defining[n.at] < 0 for seen in [
+             (defined.get(n.name) ?? [])
+                 .filter(
+@@ -162,21 +166,33 @@ impl SyntaxTree {
+         if holder >= 0 && inner[holder] == scope { holder } else { -1 }
+     }
+ 
+-    /// Each name a test defines in its own scope, seen in what is reached where the test held: the `n` of
+-    /// `if v is .Red(n) { … }`.
+-    fn held_by_tests(s: SyntaxScoping, inner: List<int>, opaque: List<bool>) -> List<SyntaxScoped> {
+-        [SyntaxScoped { name: d.name, scope: y, at: d.at } for e in 0..self.count() if !opaque[e] for w in [self.test_at(s, e)] if w != null for t in self.along_any(e, w!.test) for x in self.subtree(t) if !opaque[x] for d in self.named(x, s.defines) if inner[d.at] == t for y in self.along_any(e, w!.yes)]
++    /// The parts of node `e` whose names are seen only where it is known to hold.
++    fn held_parts(e: int, s: SyntaxScoping) -> List<int> {
++        let r? = self.rule_of(e) else { return [] }
++        self.along_any(e, s.holds[r])
+     }
+ 
+-    /// The test node `e` holds and what it reaches by it; none where its rule tests nothing.
+-    fn test_at(s: SyntaxScoping, e: int) -> SyntaxNarrowing? {
+-        let r? = self.rule_of(e) else { return null }
+-        if r >= s.tests.length { return null }
+-        s.tests[r]
++    /// Whether the definition at `d` is a test's, `asked` the tested part holding each node: no scope stands between.
++    fn asked_at(d: int, asked: List<int>, inner: List<int>) -> bool { asked[d] >= 0 && inner[asked[d]] == inner[d] }
++
++    /// Where the tests whose own parts may name what they find are known to hold, `inner` the nearest scope around each node.
++    fn naming_tests(s: SyntaxScoping, inner: List<int>) -> List<SyntaxHolding> {
++        if !(0..self.count()).any((e) -> !self.held_parts(e, s).is_empty()) { return [] }
++        self
++            .holdings(s.testing, inner)
++            .map(
++                (k) -> k with { truths: k.truths.filter((t) -> t.held && !self.held_parts(t.at, s).is_empty()) },
++            )
++            .filter(!it.truths.is_empty())
+     }
+ 
+-    /// The nodes `paths` reach from node `e`.
+-    fn along_any(e: int, paths: List<SyntaxPath>) -> List<int> { [x for p in paths for x in self.along(e, p)] }
++    /// Each name a test defines, seen over each region the test is known to hold: the `n` of `x is .Red(n)`, in the arm an
++    /// `if` takes by it, right of an `&&`, and past an `if` that leaves where it does not.
++    fn held_by_tests(s: SyntaxScoping, asked: List<int>, inner: List<int>, opaque: List<bool>) -> List<
++        SyntaxScoped,
++    > {
++        [SyntaxScoped { name: d.name, scope: g.within, at: d.at, from: g.after, runtime: true } for k in self.naming_tests(s, inner) for t in k.truths if !opaque[t.at] for p in self.held_parts(t.at, s) for x in self.subtree(p) if !opaque[x] for d in self.named(x, s.defines) if asked[d.at] == p && self.asked_at(d.at, asked, inner) for g in k.regions]
++    }
+ 
+     /// For each node, the floor nearest it, or -1 for none: a hole is scoped by what stands outside its quote, so the
+     /// search passes from a hole to the quote holding it.
+@@ -316,6 +332,8 @@ type SyntaxScoped = {
+     implicit: bool = false,
+     declared: bool = false,
+     runtime: bool = false,
++    /// Whether a test defines it, seen here in the test alone.
++    tested: bool = false,
+ }
+ 
+ /// A tree's part in what floors hide: the names its floors stand over unanswered, and the run-time names its outermost
+@@ -332,6 +350,8 @@ export type SyntaxResolved = {
+     implicit: bool = false,
+     declared: bool = false,
+     floored: bool = false,
++    /// Whether it names what only a test binds, where the test is not known to hold.
++    untested: bool = false,
+ }
+ 
+ // ── voices ──
+diff --git a/packages/std-syntax/src/syntax.av b/packages/std-syntax/src/syntax.av
+index 7fef1e0..0266470 100644
+--- a/packages/std-syntax/src/syntax.av
++++ b/packages/std-syntax/src/syntax.av
+@@ -89,6 +89,10 @@ export component rule {
+     types: List<SyntaxWritten> = []
+     /// What a test its node holds narrows: a name the test finds present reads as what it holds there.
+     narrows: SyntaxNarrows? = null
++    /// Its operators that hold where their one operand does not.
++    negates: List<string> = []
++    /// The parts of its shape whose names are seen only where its node, a test, is known to hold.
++    @parts holds: List<string> = []
+     /// How its node spells a type; none where its node spells none.
+     spells: SyntaxSpells? = null
+     /// The part of its shape that is the language's absence, which a test compares a name with.
+@@ -115,8 +119,9 @@ export component rule {
+ /// or an arm's own `_`, dotted: with none of them a path passes them all by. None named: one always runs.
+ export type SyntaxChooses = { among: List<string>, needs: List<string> = [] }
+ 
+-/// The part holding a test, the part reached where it held, and the part reached where it did not.
+-export type SyntaxNarrows = { test: string, yes: string, no: string }
++/// The part holding a test, the part reached where it held, and the parts reached where it did not — none where what comes
++/// after may follow another ending.
++export type SyntaxNarrows = { test: string, yes: string, no: List<string> = [] }
+ 
+ /// How a node spells a type, each a part of its rule — dotted where it reaches through another rule's (`list.item`). A
+ /// node with `of` is the type that part spells — a union where it stands several times, unknown where it stands none;
+diff --git a/packages/std-syntax/src/tests/typing_spec.av b/packages/std-syntax/src/tests/typing_spec.av
+index d0b62aa..6a062f5 100644
+--- a/packages/std-syntax/src/tests/typing_spec.av
++++ b/packages/std-syntax/src/tests/typing_spec.av
+@@ -666,7 +666,7 @@ syntax Narrowed {
+     rule let_ { shape: shape { "let" bound:word "=" "maybe" }, defines: ["bound"], types: [constraint { bound = int? }] }
+     rule if_ {
+         shape: shape { "if" test "{" then:stmt* "}" ("else" "{" otherwise:stmt* "}")? }
+-        narrows: SyntaxNarrows { test: "test", yes: "then", no: "otherwise" }
++        narrows: SyntaxNarrows { test: "test", yes: "then", no: ["otherwise"] }
+     }
+     rule test { shape: fold(ref(atom), [left(["is", "isnt"], present: ["isnt"], absent: ["is"])]) }
+     rule atom { shape: shape { name:word | nil:"none" }, refers: ["name"], absence: "nil", types: [constraint { it = name }] }
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index e44b7c3..8feff63 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -8,7 +8,8 @@
+ use @std.meta.{source}
+ use green.{SyntaxTree}
+ use leaving.{SyntaxLeaving}
+-use scoping.{SyntaxNarrowing, SyntaxResolved, SyntaxScoping}
++use holding.{SyntaxHolding, SyntaxPresence, SyntaxTesting, SyntaxTruth}
++use scoping.{SyntaxResolved, SyntaxScoping}
+ use shape.{SyntaxShape, SyntaxTier}
+ use syntax.{rule, syntax}
+ use notation.{SPREAD, SyntaxMark, SyntaxNameWritten, SyntaxSideWritten, SyntaxWritten}
+@@ -143,20 +144,16 @@ export type SyntaxTyping = {
+     opaque: List<bool> = [],
+     /// For each rule, whether its node stands in a template yet is no part of it: a hole.
+     unquoted: List<bool> = [],
+-    /// For each rule, what a test it holds narrows; none where it narrows nothing.
+-    narrowing: List<SyntaxNarrowing?> = [],
++    /// Where the tests its rules hold are known.
++    testing: SyntaxTesting = SyntaxTesting {},
+     /// For each rule, the parts that are the language's absence.
+     absence: List<List<SyntaxPath>> = [],
+-    /// For each rule, how its node leaves the body around it.
+-    leaving: List<SyntaxLeaving> = [],
+     /// For each rule, where its node reads a place; none where it never does.
+     places: List<SyntaxPlacing?> = [],
+     /// For each rule, the place its node writes; none where it writes none.
+     writes: List<SyntaxWriting?> = [],
+     /// For each rule, how its node spells a type; none where it spells none.
+     spelling: List<SyntaxSpelling?> = [],
+-    /// Each operator that tests presence, and how.
+-    tests: Map<SyntaxOperatorKey, SyntaxPresence> = {},
+     /// For each rule, whether its node holding nothing takes its type from what reads it.
+     vacant: List<bool> = [],
+ }
+@@ -171,10 +168,6 @@ type SyntaxPlacing = { when: List<SyntaxPath>, unless: List<SyntaxPath> }
+ /// The place a node writes, as paths, and the parts that must stand for it to write.
+ type SyntaxWriting = { place: List<SyntaxPath>, when: List<SyntaxPath> }
+ 
+-/// How an operator tests presence: it holds where a place compared with the absence is present, or absent; or it
+-/// holds only where each operand does, or fails only where each does.
+-enum SyntaxPresence { Present, Absent, Both, Either }
+-
+ /// A tree typed: the terms, each node's term, the seat each value fills, and where a constraint could not hold.
+ export type SyntaxTyped = {
+     terms: SyntaxTerms,
+@@ -230,13 +223,11 @@ impl syntax {
+             within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+             opaque: self.rules.map(it.opaque),
+             unquoted: self.rules.map(it.unquoted),
+-            narrowing: self.rules.map(k.narrowing),
++            testing: self.testing(),
+             absence: self.rules.map((r) -> k.part(r, r.absence) ?? []),
+-            leaving: self.rules.map((r) -> k.leaving(r, self.rules)),
+             places: self.rules.map(k.placing),
+             writes: self.rules.map(k.writing),
+             spelling: self.rules.map((r) -> k.spelling(r, self.rules)),
+-            tests: k.presence_tests(self.rules),
+             vacant: self.rules.map(it.vacant),
+         }
+     }
+@@ -255,34 +246,6 @@ impl SyntaxKinds {
+         self.by_operator(rules, (r, t) -> t.types.map((w) -> self.constraint(r, w, rules)))
+     }
+ 
+-    /// What `r`'s test narrows, its parts as paths; none where it names none.
+-    fn narrowing(r: rule) -> SyntaxNarrowing? {
+-        let n? = r.narrows else { return null }
+-        SyntaxNarrowing {
+-            test: self.part(r, n.test) ?? [],
+-            yes: self.part(r, n.yes) ?? [],
+-            no: self.part(r, n.no) ?? [],
+-        }
+-    }
+-
+-    /// Each operator of `rules`' folds that tests presence, keyed as its typing is, and how it tests.
+-    fn presence_tests(rules: List<rule>) -> Map<SyntaxOperatorKey, SyntaxPresence> {
+-        mut out: Map<SyntaxOperatorKey, SyntaxPresence> = {}
+-        for i, r in rules {
+-            for t in r.shape.tiers() {
+-                let key = (op: string) -> SyntaxOperatorKey {
+-                    fold: i,
+-                    kinds: self.of(["\"${op}\""]),
+-                }
+-                for op in t.present { out.set(key(op), .Present) }
+-                for op in t.absent { out.set(key(op), .Absent) }
+-                for op in t.both { out.set(key(op), .Both) }
+-                for op in t.either { out.set(key(op), .Either) }
+-            }
+-        }
+-        out
+-    }
+-
+     /// Where `r`'s node reads a place, its parts as paths; none where it never does.
+     fn placing(r: rule) -> SyntaxPlacing? {
+         let p? = r.place else { return null }
+@@ -532,42 +495,29 @@ impl SyntaxTree {
+     fn narrowed(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
+         int,
+     > {
+-        if typing.tests.is_empty() { return [] }
++        if typing.testing.narrowing.is_empty() { return [] }
+         mut defs: Map<int, int> = {}
+         for r in found { if r.definition >= 0 && !r.implicit { defs.set(r.reference.at, r.definition) } }
+-        let scopes = self.enclosing(scoping.rules.scope)
+-        [e for n in 0..self.count() for g in self.guards_at(n, typing, scopes, defs) for e in self.read_in(g, typing, defs)]
++        let held = self.holdings(typing.testing, self.enclosing(scoping.rules.scope))
++        [e for k in held for g in self.guards_of(k, typing, defs) for e in self.read_in(g, typing, defs)]
+     }
+ 
+-    /// Each test node `n` holds over a region: a test its rule narrows by, or its left operand where it is an
+-    /// operation that reads its right only where the left holds, or only where it fails.
+-    fn guards_at(n: int, typing: SyntaxTyping, scopes: List<int>, defs: Map<int, int>) -> List<
+-        SyntaxHeld,
+-    > {
+-        let w = self.narrowing_at(typing, n)
+-        if w != null {
+-            return [SyntaxHeld { test: test, region: self.region(n, w!, test.present, typing, scopes) } for p in w!.test for t in self.along(n, p) for test in self.tested(t, typing, defs)]
+-        }
+-        let r? = self.rule_of(n) else { return [] }
+-        let role? = typing.tests.get(SyntaxOperatorKey { fold: r, kinds: self.operator_kinds(n) }) else { return [] }
+-        let ops = self.nodes_in(n)
+-        let holds? = match role { .Both -> true, .Either -> false, .Present or .Absent -> null } else {
+-            return []
+-        }
+-        if ops.length != 2 { return [] }
+-        [SyntaxHeld { test: t, region: self.subtree(ops[1]) } for t in self.tested(ops[0], typing, defs) if t.present == holds]
++    /// Each place the tests of `k` find present, over every node they are known over.
++    fn guards_of(k: SyntaxHolding, typing: SyntaxTyping, defs: Map<int, int>) -> List<SyntaxGuard> {
++        let places = [p! for t in k.truths for p in [self.found_present(t, typing, defs)] if p != null]
++        if places.is_empty() { return [] }
++        let region = k.regions.flat_map(self.region)
++        places.map((p) -> SyntaxGuard { place: p, region: region })
+     }
+ 
+-    /// The nodes a test at `n`, narrowing by `w`, holds over where it holds as `present` says: the part it reaches so,
+-    /// and what follows `n` in its scope where the other part leaves.
+-    fn region(n: int, w: SyntaxNarrowing, present: bool, typing: SyntaxTyping, scopes: List<int>) -> List<
+-        int,
+-    > {
+-        let held = [c for p in if present { w.yes } else { w.no } for c in self.along(n, p)]
+-        let other = [c for p in if present { w.no } else { w.yes } for c in self.along(n, p)]
+-        let follows = !other.is_empty() && other.all((o) -> self.leaves(typing.leaving, o))
+-        [e for h in held for e in self.subtree(h)]
+-            .concat([e for e in n + 1..self.rest_of(n, scopes) if follows])
++    /// The place the test `t` compares with the absence, where its coming out so says it is present.
++    fn found_present(t: SyntaxTruth, typing: SyntaxTyping, defs: Map<int, int>) -> SyntaxValuePlace? {
++        let role? = self.test_role(t.at, typing.testing) else { return null }
++        if role != if t.held { SyntaxPresence.Present } else { SyntaxPresence.Absent } { return null }
++        let ops = self.nodes_in(t.at)
++        if ops.length != 2 { return null }
++        let i? = [0, 1].find((k) -> self.absence_through(ops[1 - k], typing)) else { return null }
++        self.place_of(ops[i], typing, defs)
+     }
+ 
+     /// Node `h` and every node it holds.
+@@ -575,10 +525,10 @@ impl SyntaxTree {
+ 
+     /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads — none where the
+     /// region writes that place or a place holding it.
+-    fn read_in(g: SyntaxHeld, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
+-        if g.region.any((e) -> self.writes_over(e, g.test.place, typing, defs)) { return [] }
+-        if g.test.place.parts.is_empty() { return g.region.filter((e) -> defs.get(e) == g.test.place.definition) }
+-        let reads = g.region.filter((e) -> self.place_of(e, typing, defs) == g.test.place)
++    fn read_in(g: SyntaxGuard, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
++        if g.region.any((e) -> self.writes_over(e, g.place, typing, defs)) { return [] }
++        if g.place.parts.is_empty() { return g.region.filter((e) -> defs.get(e) == g.place.definition) }
++        let reads = g.region.filter((e) -> self.place_of(e, typing, defs) == g.place)
+         reads.filter((e) -> !reads.any((o) -> o - self.size(o) < e && e < o))
+     }
+ 
+@@ -592,48 +542,6 @@ impl SyntaxTree {
+             .any((t) -> self.place_of(t, typing, defs)?.holds(place) ?? false)
+     }
+ 
+-    /// Where the scope that holds what follows `n` ends: the nearest scope around it holding more than what holds `n`;
+-    /// none past `n` where none does.
+-    fn rest_of(n: int, scopes: List<int>) -> int {
+-        mut s = scopes[n]
+-        while s >= 0 && (n + 1..s).all((e) -> e - self.size(e) < n) { s = scopes[s] }
+-        if s < 0 { n + 1 } else { s }
+-    }
+-
+-    /// What node `n`'s rule says a test it holds narrows; none where it says nothing.
+-    fn narrowing_at(typing: SyntaxTyping, n: int) -> SyntaxNarrowing? {
+-        let r? = self.rule_of(n) else { return null }
+-        if r >= typing.narrowing.length { return null }
+-        typing.narrowing[r]
+-    }
+-
+-    /// The places test node `t` compares with the absence, and whether each holds where present: through a node that
+-    /// is its one operand, to an operation of a presence test — an operation that holds only where each operand does
+-    /// holding each one's present places, one that fails only where each does each one's absent places.
+-    fn tested(t: int, typing: SyntaxTyping, defs: Map<int, int>) -> List<SyntaxTest> {
+-        let r? = self.rule_of(t) else { return [] }
+-        let ops = self.nodes_in(t)
+-        let role? = typing.tests.get(SyntaxOperatorKey { fold: r, kinds: self.operator_kinds(t) }) else {
+-            return if ops.length == 1 { self.tested(ops[0], typing, defs) } else { [] }
+-        }
+-        if ops.length != 2 { return [] }
+-        match role {
+-            .Both -> [x for o in ops for x in self.tested(o, typing, defs) if x.present],
+-            .Either -> [x for o in ops for x in self.tested(o, typing, defs) if !x.present],
+-            .Present -> self.compared(ops, true, typing, defs),
+-            .Absent -> self.compared(ops, false, typing, defs),
+-        }
+-    }
+-
+-    /// The place one of `ops` reads, where the other is the absence, holding where present as `present` says.
+-    fn compared(ops: List<int>, present: bool, typing: SyntaxTyping, defs: Map<int, int>) -> List<
+-        SyntaxTest,
+-    > {
+-        let i? = [0, 1].find((k) -> self.absence_through(ops[1 - k], typing)) else { return [] }
+-        let place? = self.place_of(ops[i], typing, defs) else { return [] }
+-        [SyntaxTest { place: place, present: present }]
+-    }
+-
+     /// The place `o` reads: a name, by its definition; a node its rule says reads a place, that name's place then each
+     /// part after it, as written; through a node that is the one thing standing in the last. None where it reads none.
+     fn place_of(o: int, typing: SyntaxTyping, defs: Map<int, int>) -> SyntaxValuePlace? {
+@@ -703,7 +611,7 @@ impl SyntaxTree {
+             holders: self.holders(typing),
+             within: typing.within,
+             opaque: typing.opaque,
+-            leaving: typing.leaving,
++            leaving: typing.testing.leaving,
+             unquoted: typing.unquoted,
+             spelling: typing.spelling,
+         }
+@@ -936,9 +844,6 @@ type SyntaxLater = { at: int, have: int, want: int }
+ /// What node `e` waits on: `have` to meet `want` once it is known.
+ fn waiting(e: int, have: int, want: int) -> SyntaxLater { SyntaxLater { at: e, have: have, want: want } }
+ 
+-/// A test of presence: the place it compares with the absence, and whether it holds where present.
+-type SyntaxTest = { place: SyntaxValuePlace, present: bool }
+-
+ /// A place a value stands in: the definition its name reads, then each part read after it, as written.
+ type SyntaxValuePlace = { definition: int, parts: List<string> }
+ 
+@@ -949,8 +854,8 @@ impl SyntaxValuePlace {
+     }
+ }
+ 
+-/// A test found to hold over a region: what it tests, and the nodes it holds over.
+-type SyntaxHeld = { test: SyntaxTest, region: List<int> }
++/// A place found present over a region: the nodes it is known over.
++type SyntaxGuard = { place: SyntaxValuePlace, region: List<int> }
+ 
+ impl SyntaxSolving {
+     /// The node a parse's recovery built around its failure at entry `e` — the nearest rule's node holding it — made the

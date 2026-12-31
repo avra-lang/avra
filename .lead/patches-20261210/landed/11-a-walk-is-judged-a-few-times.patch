@@ -1,0 +1,515 @@
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index d182946..27a63f2 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -408,8 +408,7 @@ impl AvraPackage {
+     /// The modules the generators the file `file` asks are taken from, each once, in the order first asked: one
+     /// companion each.
+     fn made_sources(file: AvraSourceFile) -> List<AvraModulePath> {
+-        let sources = self.asks(file).map((a) -> self.ask_source(file, a))
+-        [s for i, s in sources if sources.index_of(s) == i]
++        self.asks(file).map((a) -> self.ask_source(file, a)).distinct_by(it.shown())
+     }
+ 
+     /// The module the generator the item ask `a` of the file `file` names is taken from: an annotation's fn's, an
+@@ -689,8 +688,7 @@ const TOOL_ANSWERED: string = "fn answered(made: string, refused: string, answer
+ /// before its generator runs. None where an ask's site is no declaration a generator reads, or its generator answers
+ /// nothing read as source.
+ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string? {
+-    let named = asks.map(generator_of)
+-    let gens = [g for i, g in named if named.index_of(g) == i]
++    let gens = asks.map(generator_of).distinct_by(it.shown())
+     let local = (a: AvraGeneratorAsk) -> "g${gens.index_of(generator_of(a))}"
+     let made = [made_fn(i, a, local(a)) for i, a in asks]
+     if made.any(it == null) { return null }
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index a040e94..b4cdf2a 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -396,6 +396,9 @@ impl AvraPackageFile {
+ export type AvraHome = { package: string, dir: string, file: AvraSourceFile? = null }
+ 
+ impl AvraHome {
++    /// It as a reader is shown it: its package, its directory, then the one file it is kept to where it is.
++    fn shown() -> string { [self.package, self.dir, self.file?.shown() ?? ""].filter(it != "").join("/") }
++
+     /// The module it is, dotted as a `use` names it: its directory.
+     fn module() -> string { self.dir.split("/").filter(it != "").join(".") }
+ 
+@@ -726,8 +729,8 @@ fn fns_of(b: AvraBlock?, receiver: SyntaxTermWritten, params: List<string>) -> L
+ /// Cell<List<T>>` binds `T`, `impl List<int>` none.
+ fn impl_params(i: AvraImpl_) -> List<string> {
+     let written = (i.target() ?? i.head())?.params()?.targ() ?? []
+-    let words = [w! for t in written for h in avra_spelled(t.tree, t.at).made() for w in [h.plain()] if w != null && !LANGUAGE_TYPES.has(w!)]
+-    [w for j, w in words if words.index_of(w) == j]
++    [w! for t in written for h in avra_spelled(t.tree, t.at).made() for w in [h.plain()] if w != null && !LANGUAGE_TYPES.has(w!)]
++        .distinct()
+ }
+ 
+ /// The receiver the impl `i`'s fns are members of: its type over its parameters, or `Self` where it names none.
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 4de0517..cd16906 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -865,7 +865,7 @@ impl AvraPackage {
+     fn filled_homes(seen: AvraLayers, instance: AvraInstanced?) -> List<AvraDeclaredTypes> {
+         let filling? = instance?.filling else { return [] }
+         let homes = [home! for t in filling.values() for h in t.heads() if !seen.any(h, (e) -> e.laid != null || e.shape != null || e.members != null) for home in [avra_home_of(h)] if home != null]
+-        [self.home_types(home) for i, home in homes if homes.index_of(home) == i]
++        homes.distinct_by(it.shown()).map(self.home_types)
+     }
+ 
+     /// What the package `home` names declares in the directory it names.
+@@ -1517,7 +1517,7 @@ impl AvraPackage {
+         let d? = defining(symbol, self.name).first() else { return null }
+         let owner = AvraPackage { name: d.package }
+         let u? = owner
+-            .piece(d.file, owner.definition(d).texts, null, null)
++            .piece(d.file, owner.definition_texts(d), null, null)
+             .lowered
+             .units
+             .find((u) -> u.symbol.spelled() == symbol.spelled()) else { return null }
+@@ -1588,11 +1588,12 @@ impl AvraPackage {
+     fn aloft(file: AvraSourceFile) -> List<string> {
+         let words = self.words(file)
+         let parts = self.item_texts(file, words).values().map((t) -> self.floor_parts(t, words))
+-        let bound = parts.flat_map(it.bound)
++        let bound = parts.flat_map(it.bound).grouped_by(it)
+         let own = [n for f in self.surface(file).faces for n in f.brings.concat([f.declared.name ?? ""])]
++            .grouped_by(it)
+         parts
+             .flat_map(it.under)
+-            .filter((n) -> bound.contains(n) && !own.contains(n) && !OWNED.contains(n))
++            .filter((n) -> bound.has(n) && !own.has(n) && !OWNED.contains(n))
+             .distinct()
+     }
+ 
+@@ -1664,6 +1665,7 @@ impl AvraPackage {
+             wrong: list_cell(),
+         }
+         for w in first.wanted { work.instances.put(w.symbol, w) }
++        let judged = unjudged()
+         mut todo = asked_by(first)
+         mut next = 0
+         while next < todo.length {
+@@ -1683,8 +1685,9 @@ impl AvraPackage {
+             let _ = owner.resolved(d.file, made, a.instance)
+             work.take(symbol, placed_in_file(p, made), d.in_package())
+             todo.extend(asked_by(p))
+-            if !p.calls.is_empty() { work.judge() }
++            if judged.judges_now(work.calls.get().length, p.wanted) { work.judge() }
+         }
++        work.judge()
+         work
+             .built(
+                 first.lowered,
+@@ -2359,7 +2362,7 @@ fn growths(c: AvraInstanceCall) -> List<AvraGrowth> {
+ 
+ /// The cycles the steps of `calls` stand on: each seat by its strongly connected component, so a step stands on a
+ /// cycle exactly where both its ends share one.
+-export fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
++fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
+     let steps = calls.flat_map(growths)
+     let out = steps.grouped_by(it.from)
+     components(steps.map(it.from), (at) -> (out.get(at) ?? []).map(it.to))
+@@ -2367,10 +2370,43 @@ export fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
+ 
+ /// Whether the call `c` grows a parameter on a cycle, `cycles` its steps' components: the steps back from what it fills
+ /// reach what it fills it from, so each instance along the cycle wants a wider one.
+-export fn looping(c: AvraInstanceCall, cycles: Map<AvraSeatOf, int>) -> bool {
++fn looping(c: AvraInstanceCall, cycles: Map<AvraSeatOf, int>) -> bool {
+     growths(c).any((g) -> g.grows && cycles.get(g.from) == cycles.get(g.to))
+ }
+ 
++/// Whether any of `calls` grows a parameter on a cycle of them, so what they want has no end.
++export fn endless(calls: List<AvraInstanceCall>) -> bool {
++    let cycles = cycles_of(calls)
++    calls.any((c) -> looping(c, cycles))
++}
++
++/// WHEN A WALK'S CALLS ARE JUDGED: at each of its first few, then each time they or the widest instance they want are
++/// twice what they were when last judged, and once at its end. A walk without end makes ever more calls, so it stops
++/// before it made twice those it had, and where each call doubles what it wants, at the first; one that ends is judged a
++/// few times whatever its length.
++export type AvraJudged = { calls: Cell<int>, width: Cell<int> }
++
++/// A walk nothing was judged of.
++export fn unjudged() -> AvraJudged { AvraJudged { calls: Cell.new(0), width: Cell.new(0) } }
++
++/// How many calls are judged one by one.
++const FEW_CALLS: int = 8
++
++impl AvraJudged {
++    /// Whether a walk that has made `calls` calls, the last of them wanting the instances `wanted`, is judged now; where it
++    /// is, what it had is noted, so it is judged next at twice that.
++    fn judges_now(calls: int, wanted: List<AvraInstanced>) -> bool {
++        if calls == self.calls.get() { return false }
++        let widest = [t.width() for v in wanted for t in v.filling.values()].max() ?? 0
++        let more = calls <= FEW_CALLS || calls >= 2 * self.calls.get()
++        let wider = widest >= 2 * self.width.get()
++        if !more && !wider { return false }
++        self.calls.set(calls)
++        if widest > self.width.get() { self.width.set(widest) }
++        true
++    }
++}
++
+ /// A generic called, on a cycle of calls back to itself, at a type wider than the one it was called at wants a new
+ /// instance for every one it lowers.
+ fn expansive(c: AvraInstanceCall) -> AvraVoice {
+@@ -2613,13 +2649,13 @@ fn enclosing(t: SyntaxTree, n: int) -> List<int> {
+ fn body_calls_of(r: AvraReach) -> AvraBodyCalls {
+     let d? = defining(r.symbol, r.package).first() else { return body_calls([], r.package, false) }
+     let owner = AvraPackage { name: d.package }
+-    let made = owner.definition(d)
+-    let sites = owner.resolution(d.file, made.texts, null).sites
++    let texts = owner.definition_texts(d)
++    let sites = owner.resolution(d.file, texts, null).sites
+     let own = sites.filter((s) -> s.caller?.spelled() == r.symbol.spelled())
+     body_calls(
+         own.map((s) -> s.resolved.reaches()),
+         d.package,
+-        owner.typed_items(d.file, made.texts).at.any((t) -> holds_tasks(t)),
++        owner.typed_items(d.file, texts).at.any((t) -> holds_tasks(t)),
+     )
+ }
+ 
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index 0e75f18..874ad6a 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -27,11 +27,11 @@ use package.{
+     AvraPlacedSaid,
+     asked_by,
+     asking_of,
+-    cycles_of,
+     defining_in,
+-    looping,
++    endless,
+     parts_at,
+     said_item,
++    unjudged,
+ }
+ use walks.{walked}
+ 
+@@ -199,6 +199,7 @@ impl AvraPackage {
+         mut instances: Map<AvraSymbol, AvraInstanced> = {}
+         mut asked: Map<AvraAsk, bool> = {}
+         mut stands = true
++        let judged = unjudged()
+         mut grows: List<AvraInstanceCall> = []
+         mut todo = entry.piece.asks
+         for w in entry.piece.wanted { instances.set(w.symbol, w) }
+@@ -233,12 +234,10 @@ impl AvraPackage {
+                 )
+             for v in calls.wanted { instances.set(v.symbol, v) }
+             todo.extend(calls.asks)
+-            if calls.grows.is_empty() { continue }
+             grows.extend(calls.grows)
+-            let cycles = cycles_of(grows)
+-            if grows.any((c) -> looping(c, cycles)) { return unstanding() }
++            if judged.judges_now(grows.length, calls.wanted) && endless(grows) { return unstanding() }
+         }
+-        if stands { self.linked(entry, taken) } else { unstanding() }
++        if stands && !endless(grows) { self.linked(entry, taken) } else { unstanding() }
+     }
+ 
+     /// What the symbol `symbol` asks of the program at `path`, the instances its walk wants so far `instances`: the
+@@ -300,20 +299,20 @@ impl AvraPackage {
+         if !entry.own.all((s) -> answered.has(s)) ||
+             entry.piece.refused ||
+             units.any((u) -> at(u).refused || !at(u).asks.all((s) -> answered.has(s))) { return unstanding() }
+-        mut places: Map<int, List<int>> = {}
+-        for u in units { places.set(u.piece, (places.get(u.piece) ?? []).concat([u.place])) }
+-        mut homes: Map<AvraPackageFile, List<AvraReachedPiece>> = {}
+-        for i, ks in places {
+-            let t = taken[i]
+-            homes
+-                .set(
+-                    t.home,
+-                    (homes.get(t.home) ?? [])
+-                        .concat([AvraReachedPiece { asked: t.asked, instance: t.instance, units: ks }]),
+-                )
+-        }
++        let pieces = units.grouped_by(it.piece)
++        let homes = pieces.keys().grouped_by(taken[it].home.shown())
+         AvraReached {
+-            homes: [AvraReachedHome { home: f, pieces: ps } for f, ps in homes],
++            homes: [AvraReachedHome {
++                home: taken[theirs[0]].home,
++                pieces: theirs
++                    .map(
++                        (i) -> AvraReachedPiece {
++                            asked: taken[i].asked,
++                            instance: taken[i].instance,
++                            units: pieces.get(i)!.map(it.place),
++                        },
++                    ),
++            } for theirs in homes.values()],
+             files: taken.map(it.home).distinct_by(it.shown()),
+             hosted: taken.flat_map(it.calls.hosted).distinct(),
+             stands: true,
+diff --git a/packages/std-avra/src/tests/reached_spec.av b/packages/std-avra/src/tests/reached_spec.av
+index b692c69..217221b 100644
+--- a/packages/std-avra/src/tests/reached_spec.av
++++ b/packages/std-avra/src/tests/reached_spec.av
+@@ -1,5 +1,9 @@
+ // What a build asks of a program is what the whole program says: the units it reaches, and each one's code — and an edit
+ // that calls what it called before walks nothing again.
++use lowers.{AvraInstanced}
++use items.{AvraSymbol}
++use package.{unjudged}
++use @std.syntax.{head_named, made_type}
+ use reached.{AvraUnitId}
+ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+@@ -110,4 +114,150 @@ spec "reached — the program a build asks" {
+             "true reached 0 piece_calls 0 unit_place 0 definition_texts 2",
+         )
+     }
++    then "an edit asks of the fn it moved alone whether it parks, and folds no const again" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let text = "const C: int = 4\nfn a() -> int { C }\nfn b() -> int { a() + 1 }\nfn c() -> int { b() + C }\nlet n = c()\n"
++        let entry = listed_from(["src/main.av", text]).last()!
++        let before = reached_shown(entry)
++        let count = (q: string) -> ctx.engine
++            .worked()
++            .filter(it.ends_with("AvraPackage.${q}"))
++            .length
++        let parks = count("parks")
++        let folds = count("const_fold")
++        ctx.engine
++            .buffered(EnginePlace.Package("p").at("src/main.av"), text.replace("+ 1", "+ 1 + 1"))
++        let after = reached_shown(entry)
++        same(
++            "${before == after} ${parks} ${count("parks") - parks} ${count("const_fold") - folds}",
++            "true 3 1 0",
++        )
++    }
++    then "generics wanting ever wider instances of one another do not stand, through a fn and through a method" {
++        let wide = (text: string) -> {
++            ctx engine = Engine.opened(memory_store(), definitions())
++            P.reached(listed_from(["src/main.av", text]).last()!).stands
++        }
++        let fns = wide(
++            "fn wrap<T>(x: T, n: int) -> int { if n == 0 { 0 } else { wrap([x], n - 1) } }\nlet v = wrap(1, 3)\n",
++        )
++        let method = wide(
++            "type B<T> = { x: T }\nimpl<T> B<T> {\n    fn deep(n: int) -> int { if n == 0 { 0 } else { B { x: self }.deep(n - 1) } }\n}\nlet v = B { x: 1 }.deep(3)\n",
++        )
++        let bounded = wide(
++            "fn one<T>(x: T) -> int { 1 }\nfn a<T>(x: T) -> int { one([x]) }\nlet v = a(1)\n",
++        )
++        same("${fns} ${method} ${bounded}", "false false true")
++    }
++    then "a walk that branches after a wide type stops by its calls, not by the width it would come to" {
++        same(
++            walk_shown(BRANCHING + chained(16, nested(10), "f(x, 3)")),
++            "does not stand, a few pieces: `f` calls itself at `A<T>`, wider than its own type argument — each instance would want a wider one, without end / `f` calls itself at `B<T>`, wider than its own type argument — each instance would want a wider one, without end",
++        )
++    }
++    then "a walk that doubles its width at each call after many calls stops by its width, not by how many it would make" {
++        same(
++            walk_shown(DOUBLING + chained(16, "1", "f(x, 3)")),
++            "does not stand, a few pieces: `f` calls itself at `P<T>`, wider than its own type argument — each instance would want a wider one, without end",
++        )
++    }
++    then "a long chain of calls at a type as wide, and one as long, stand" {
++        same(
++            "${walk_shown(chained(16, nested(40), "0"))} | ${walk_shown(chained(60, "1", "0"))}",
++            "stands, a few pieces:  | stands, a few pieces: ",
++        )
++    }
++    then "a walk of any length is judged a few times: at its first calls, and where its calls or its width double" {
++        let judged = unjudged()
++        let long = ["${n}" for n in 1..1001 if judged.judges_now(n, [wanting(1)])]
++        same(
++            "${long.join(" ")} / ${judged.judges_now(1001, [wanting(1)])} ${judged.judges_now(1002, [wanting(2)])} ${judged.judges_now(1003, [wanting(3)])} ${judged.judges_now(1004, [wanting(4)])} ${judged.judges_now(1004, [wanting(9)])}",
++            "1 2 3 4 5 6 7 8 16 32 64 128 256 512 / false true false true false",
++        )
++    }
++    then "an edit that makes a fn wait, or a const fold to another value, moves its callers' code as a fresh build has it" {
++        let fold = "const C: int = 4\nconst D: int = C + 1\nfn c() -> int { D + C }\nfn e() -> int { 7 }\nlet n = c() + e()\n"
++        same(
++            "${edited(WAITS, WAITS.replace("{ 1 }", NAPS))} | ${edited(WAITS.replace("{ 1 }", NAPS), WAITS)} | ${edited(fold, fold.replace("= 4", "= 5"))}",
++            "as fresh, moved: c@p/ b@p/ a@p/ | as fresh, moved: c@p/ b@p/ a@p/ | as fresh, moved: c@p/ D@p/",
++        )
++    }
++}
++
++/// An instance filled with a type `width` constructors deep.
++fn wanting(width: int) -> AvraInstanced {
++    let f = AvraSymbol { head: null }
++    AvraInstanced {
++        name: f,
++        symbol: f,
++        filling: {
++            head_named("T"): (1..width)
++                .fold(made_type(head_named("int")), (t, _n) -> made_type(head_named("List"), [t])),
++        },
++    }
++}
++
++/// A chain of `n` generics, each calling the next at its own parameter and the last answering `last`, over `value`.
++fn chained(n: int, value: string, last: string) -> string {
++    let links = ["fn g${i}<T>(x: T) -> int { ${if i + 1 == n { last } else { "g${i + 1}(x)" }} }" for i in 0..n]
++    "${links.join("\n")}\nlet v = g0(${value})\n"
++}
++
++/// A value of a type `n` constructors deep over `int`.
++fn nested(n: int) -> string { (0..n).fold("1", (v, _n) -> "[${v}]") }
++
++/// A chain at a type ten deep, its last calling a generic that makes two instances of itself for each it has, each one
++/// wider: a thousand stand before one is twice as wide.
++const BRANCHING: string = "type A<T> = { a: T }\ntype B<T> = { b: T }\nfn f<T>(x: T, n: int) -> int { if n == 0 { 0 } else { f(A { a: x }, n - 1) + f(B { b: x }, n - 1) } }\n"
++
++/// A chain of sixteen calls, its last calling a generic that wants itself twice as wide: sixty thousand wide before the
++/// calls are twice as many.
++const DOUBLING: string = "type P<T> = { a: T, b: T }\nfn f<T>(x: T, n: int) -> int { if n == 0 { 0 } else { f(P { a: x, b: x }, n - 1) } }\n"
++
++/// Whether the program `text` stands, whether its walk took but a few pieces, and what the whole program refuses.
++fn walk_shown(text: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let entry = listed_from(["src/main.av", text]).last()!
++    let stands = P.reached(entry).stands
++    let said = P.program(entry).refused.map(it.voice.said).join(" / ")
++    let pieces = ctx.engine.worked().filter(it.ends_with("AvraPackage.piece")).length
++    "${if stands { "stands" } else { "does not stand" }}, ${if pieces < 80 { "a few" } else { "${pieces}" }} pieces: ${said}"
++}
++
++/// Three fns each calling the one before, none waiting.
++const WAITS: string = "extern fn avra_fiber_sleep(ms: int)\nfn a() -> int { 1 }\nfn b() -> int { a() + 1 }\nfn c() -> int { b() }\nfn e() -> int { 7 }\nlet n = c() + e()\n"
++
++/// A body that waits.
++const NAPS: string = "{\n    avra_fiber_sleep(1)\n    1\n}"
++
++/// Each unit of the program `text`, built in the open engine, by its symbol: its whole code.
++fn units_of(text: string) -> Map<string, Bytes> {
++    let entry = listed_from(["src/main.av", text]).last()!
++    let r = P.reached(entry)
++    let hash = (t: AvraUnitId) -> P.code_hashed(entry, t)
++    mut out: Map<string, Bytes> = {}
++    for h in r.homes {
++        for at in P.reached_in(entry, h.home) {
++            let u = P.unit_read(entry, at).unit
++            out.set(u.symbol.spelled(), u.hashes_answered(hash).saved())
++        }
++    }
++    out
++}
++
++/// The program `before` built, then `after` over the answers it kept: whether each unit is what a fresh build of `after`
++/// makes, and the fns whose code the edit moved.
++fn edited(before: string, after: string) -> string {
++    let cold = fresh_units(after)
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let first = units_of(before)
++    let warm = units_of(after)
++    let fresh = warm.keys() == cold.keys() && warm.keys().all((k) -> warm.get(k) == cold.get(k))
++    "${if fresh { "as fresh" } else { "stale" }}, moved: ${warm.keys().filter((k) -> k != "" && first.get(k) != warm.get(k)).join(" ")}"
++}
++
++/// What a new engine makes of the program `text`.
++fn fresh_units(text: string) -> Map<string, Bytes> {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    units_of(text)
+ }
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 618ba5d..8edbe85 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -183,16 +183,12 @@ export fn declared_types(surfaces: List<AvraSurface>) -> AvraDeclaredTypes {
+     mut impls: Map<SyntaxHead, List<SyntaxHead>> = {}
+     mut traits: List<SyntaxHead> = []
+     mut generated: List<SyntaxHead> = []
+-    mut bounded: Map<SyntaxHead, List<SyntaxHead>> = {}
+     let contracts = contracts_of(surfaces)
+     for h in faces {
+         let f = h.face
+         let s = h.surface
+         let name = h.name
+-        if f.declared.kind == AvraItemKind.Trait {
+-            traits.push(name)
+-            bounded.set(SELF_TYPE, (bounded.get(SELF_TYPE) ?? []).concat([name]))
+-        }
++        if f.declared.kind == AvraItemKind.Trait { traits.push(name) }
+         if f.generates { generated.push(name) }
+         if f.fills != null { impls.set(name, (impls.get(name) ?? []).concat([s.head(f.fills!.trait_name)])) }
+         if !f.members.is_empty() {
+@@ -239,7 +235,7 @@ export fn declared_types(surfaces: List<AvraSurface>) -> AvraDeclaredTypes {
+         impls: impls,
+         hidden: [s.head(f.declared.name!) for s in surfaces if s.torn for f in s.faces if f.declared.name != null],
+         traits: traits,
+-        bounded: bounded,
++        bounded: if traits.is_empty() { {} } else { {SELF_TYPE: traits} },
+         generated: generated,
+     }
+ }
+diff --git a/packages/std-syntax/src/items.av b/packages/std-syntax/src/items.av
+index fb0e705..e3491ec 100644
+--- a/packages/std-syntax/src/items.av
++++ b/packages/std-syntax/src/items.av
+@@ -67,15 +67,15 @@ impl SyntaxParser {
+             let at = items[i].from
+             let place = kinds.length
+             let entry = cells.length
+-            kinds = kinds.concat(t.lexed.kinds)
+-            ends = ends.concat(t.lexed.ends.map(it + at))
+-            cells = cells
+-                .concat(
++            kinds.extend(t.lexed.kinds)
++            ends.extend(t.lexed.ends.map(it + at))
++            cells
++                .extend(
+                     [if t.kind(e) < t.rules_from { cell(t.kind(e), t.place(e) + place) } else { t.cells[e] } for e in 0..t.count() - 1],
+                 )
+-            notes = notes.after(entry, t.notes)
+-            labels = labels.after(entry, t.labels)
+-            bound = bound.after(entry, t.bound)
++            notes.extend(entry, t.notes)
++            labels.extend(entry, t.labels)
++            bound.extend(entry, t.bound)
+             if items[i].ended_by >= 0 {
+                 cells.push(cell(items[i].ended_by, kinds.length))
+                 kinds.push(items[i].ended_by)
+diff --git a/packages/std-syntax/src/sparse.av b/packages/std-syntax/src/sparse.av
+index eb80d6f..9f42340 100644
+--- a/packages/std-syntax/src/sparse.av
++++ b/packages/std-syntax/src/sparse.av
+@@ -46,12 +46,13 @@ impl SyntaxSparse<T> {
+         self.of = self.of.take(i).concat([v]).concat(self.of.drop(i))
+     }
+ 
+-    /// This table where the entries `start` to `end` were replaced by `sub`'s, each entry past them moved by `grown`.
+-    /// These entries with `more`'s after them, `more`'s each moved past the first `entry` entries.
+-    fn after(entry: int, more: SyntaxSparse<T>) -> SyntaxSparse<T> {
+-        SyntaxSparse { at: self.at.concat(more.at.map(it + entry)), of: self.of.concat(more.of) }
++    /// `more`'s entries filed after these, each moved past the first `entry` entries.
++    mut fn extend(entry: int, more: SyntaxSparse<T>) {
++        self.at.extend(more.at.map(it + entry))
++        self.of.extend(more.of)
+     }
+ 
++    /// This table where the entries `start` to `end` were replaced by `sub`'s, each entry past them moved by `grown`.
+     fn spliced(start: int, end: int, sub: SyntaxSparse<T>, grown: int) -> SyntaxSparse<T> {
+         let lo = self.before(start)
+         let hi = self.before(end + 1)
+diff --git a/packages/std-syntax/src/types.av b/packages/std-syntax/src/types.av
+index 94e3a22..482eaaf 100644
+--- a/packages/std-syntax/src/types.av
++++ b/packages/std-syntax/src/types.av
+@@ -208,6 +208,14 @@ impl SyntaxType {
+         }
+     }
+ 
++    /// How many constructors it is made of.
++    fn width() -> int {
++        match self.node() {
++            .Made(_, args) -> 1 + args.map(it.width()).sum(),
++            .Param(_) or .Spread(_) -> 0,
++        }
++    }
++
+     /// Whether a parameter stands anywhere in it.
+     fn open() -> bool {
+         match self.node() { .Param(_) or .Spread(_) -> true, .Made(_, args) -> args.any(it.open()) }

@@ -1,0 +1,532 @@
+avra-8sb5.10.294: a default a trait writes for a seat is filed under the trait, and every call takes it there.
+DRAFT, base c87853001d: 38 of its spec's 39 green at 17:43; the last mended since, not rerun. No compiler built with it.
+
+diff --git a/packages/std-avra/src/declarations.av b/packages/std-avra/src/declarations.av
+index 7371ddbb6c..0327b43ab3 100644
+--- a/packages/std-avra/src/declarations.av
++++ b/packages/std-avra/src/declarations.av
+@@ -5,6 +5,7 @@
+ use @std.engine.encoding.{Encoded}
+ use @std.path.{stem_of}
+ use items.{AvraFace, AvraSourceFile, AvraSpace, AvraSurface, AvraTypeMember, AvraVoice, read_file}
++use layouts.{avra_defaulted, avra_seats}
+ 
+ /// A source file: where it stands, and its text.
+ export type AvraFile = { path: string, text: string }
+@@ -40,6 +41,7 @@ export fn declarations_of(files: List<AvraSourceFile>, surfaces: List<AvraSurfac
+         names: names,
+         refusals: [r for n, sites in names for r in laws.broken(n, sites)]
+             .concat(misfilled(surfaces))
++            .concat(defaulted_twice(surfaces))
+             .concat(brought_twice(surfaces))
+             .concat(overlapped(surfaces))
+             .concat(laws.passed_twice()),
+@@ -229,6 +231,27 @@ fn misfilled(surfaces: List<AvraSurface>) -> List<AvraRefusal> {
+     } for i, s in surfaces for j, f in s.faces if f.fills != null for fill in [f.fills!] for t in [traits.get(fill.trait_name) ?? []] if !t.is_empty() && t[0].params.length != fill.args.length]
+ }
+ 
++/// Each method of an impl writing a default for a seat the trait it fills, one these files declare, writes one for.
++fn defaulted_twice(surfaces: List<AvraSurface>) -> List<AvraRefusal> {
++    let traits = [f for s in surfaces for f in s.faces if f.declared.kind == .Trait]
++        .grouped_by(it.declared.name ?? "")
++    [AvraRefusal { file: i, item: j, voice: second_default(fill.trait_name, m.name, m.scheme.seats[k]) } for i, s in surfaces for j, f in s.faces if f.fills != null for fill in [f.fills!] for t in (traits.get(fill.trait_name) ?? []).take(1) for m in f.members for c in t.members if c.name == m.name for k in seats_twice(m, c)]
++}
++
++/// The seats, by place, both the member `m` and the one `c` it fills write a default for.
++fn seats_twice(m: AvraTypeMember, c: AvraTypeMember) -> List<int> {
++    let seats = avra_seats(c.scheme.ty)
++    [k for k, s in avra_seats(m.scheme.ty) if avra_defaulted(s) != null && k < seats.length && avra_defaulted(seats[k]) != null]
++}
++
++/// A trait's member is a contract, the defaults of its seats with it.
++fn second_default(t: string, name: string, seat: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${seat}`'s default is `${t}.${name}`'s — an impl's method takes its trait's",
++        help: "drop this default: `${t}.${name}` writes the seat's for every impl",
++    }
++}
++
+ fn wrong_arity(t: string, takes: int, given: int) -> string { "`${t}` takes ${takes} type arguments, and this `impl` fills it with ${given}" }
+ 
+ fn overlapping(owner: string, name: string) -> AvraVoice {
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index a040e94cac..6915e5b632 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -686,6 +686,9 @@ export type AvraTypeMember = {
+     bodied: bool = false,
+     /// The trait whose default it is, where the type's impl writes none of its own.
+     default_of: SyntaxHead? = null,
++    /// The trait whose member of its name it fills, where an impl declares it: a seat that trait writes a default for takes
++    /// that default, whichever type's it is.
++    contract: SyntaxHead? = null,
+     /// Whether an `impl` or a trait declares it, so its receiver names the instance it is for.
+     impl_fn: bool = false,
+     /// The package of the `impl` that declares it, wherever its type is declared: none where no `impl` in a package does.
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 44e686ab7e..3b2dea8d8e 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -1661,8 +1661,9 @@ impl AvraLowering {
+     fn argument_value(n: int) -> int { AvraArgument { tree: self.file.meant.tree, at: n }.expr()?.at ?? n }
+ 
+     /// The values the seats `written` — named `names` — of the fn filed as `symbol` take at the call `e` of `given`:
+-    /// each argument of `xs` at the seat `at` places it, every other seat its default, run at the call. None where a
+-    /// seat has no layout, or no default — said here where an argument is named, the call's typing saying it where none is.
++    /// each argument of `xs` at the seat `at` places it, every other seat its default, run at the call — the member `m`'s
++    /// where it is one. None where a seat has no layout, or no default — said here where an argument is named, the call's
++    /// typing saying it where none is.
+     fn seats_filled(
+         e: int,
+         written: List<SyntaxType>,
+@@ -1671,21 +1672,42 @@ impl AvraLowering {
+         given: List<int>,
+         xs: List<Reg>,
+         at: List<int>,
++        m: AvraTypeMember? = null,
+     ) -> List<Reg>? {
+         let named = given.any((n) -> self.argument_name(n) != null)
+         let values = [if at.contains(j) {
+             xs[at.index_of(j)]
+         } else {
+             self
+-                .defaulted_at(e, s, names.get(j) ?? "#${j + 1}", named, symbol with { defaulted: j })
++                .defaulted_at(e, s, names.get(j) ?? "#${j + 1}", named, self.default_symbol(symbol, m, j))
+         } for j, s in written]
+         if values.any(it == null) { null } else { values.map(it!) }
+     }
+ 
+-    /// The default of the seat `seat`, named `name`, a call `e` leaves off, its unit `default` run there; none where it
+-    /// has no layout, or none is written — said where the call names an argument.
+-    fn defaulted_at(e: int, seat: SyntaxType, name: string, named: bool, default: AvraSymbol) -> Reg? {
++    /// The unit that is the default of the seat `j` of the fn `symbol`, the member `m` where it is one: beside the trait's
++    /// member where the contract `m` fills writes it, else beside `symbol`. None where it is the trait's over a type each
++    /// impl gives, which no one unit answers.
++    fn default_symbol(symbol: AvraSymbol, m: AvraTypeMember?, j: int) -> AvraSymbol? {
++        let own = symbol with { defaulted: j }
++        let t? = m?.contract else { return own }
++        let c? = self.members_named(t, m!.name).first() else { return own }
++        let s? = avra_seats(c.scheme.ty).drop(1).get(j) else { return own }
++        if avra_defaulted(s) == null { return own }
++        if self.over_impl(t, s) { null } else { self.placed(t) with { member: m!.name, defaulted: j } }
++    }
++
++    /// Whether the seat `s` the trait `t` writes is over a type each impl gives: its `Self`, a type parameter of its own,
++    /// or its fn's.
++    fn over_impl(t: SyntaxHead, s: SyntaxType) -> bool {
++        let params = (self.declared.first(t, it.params != null)?.params ?? []).map(head_named)
++        s.open() || s.heads().any(it == SELF_TYPE || params.contains(it))
++    }
++
++    /// The default of the seat `seat`, named `name`, a call `e` leaves off, its unit `unit` run there; none where it
++    /// has no layout, none is written — said where the call names an argument — or no unit answers it.
++    fn defaulted_at(e: int, seat: SyntaxType, name: string, named: bool, unit: AvraSymbol?) -> Reg? {
+         let t? = avra_defaulted(seat) else { return if named { self.refuse(e, unfilled_seat(name)) } else { null } }
++        let default? = unit else { return self.refuse(e, impl_typed_default(name)) }
+         let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+         self.called(e, default, [], l)
+     }
+@@ -3151,20 +3173,30 @@ impl AvraLowering {
+     /// Each of the seats `params` of the fn filed as `named` that is written with a default, filed as a unit of its own:
+     /// no seats, the default its answer — what a call leaving the seat off runs, so the default is evaluated at each
+     /// call, where the fn declares it.
+-    fn defaults_filed(named: AvraSymbol, params: List<int>) {
+-        for i, p in params {
+-            let given? = AvraParam { tree: self.file.meant.tree, at: p }.expr() else { continue }
+-            let _ = self
+-                .filed(
+-                    given.at,
+-                    named with { defaulted: i },
+-                    [],
+-                    SyntaxLowered.Nodes([given.at]),
+-                    true,
+-                    answer: self.type_of(p),
+-                    received: false,
+-                )
+-        }
++    fn defaults_filed(named: AvraSymbol, params: List<int>) { for i, p in params { self.default_filed(named, i, p) } }
++
++    /// The default the seat `p`, the `i`th of the fn filed as `named`, is written with, filed; nothing where it has none.
++    fn default_filed(named: AvraSymbol, i: int, p: int) {
++        let given? = AvraParam { tree: self.file.meant.tree, at: p }.expr() else { return }
++        let _ = self
++            .filed(
++                given.at,
++                named with { defaulted: i },
++                [],
++                SyntaxLowered.Nodes([given.at]),
++                true,
++                answer: self.type_of(p),
++                received: false,
++            )
++    }
++
++    /// Each default the trait being lowered writes for a seat of its fn `f`, filed beside that fn: what a call leaving the
++    /// seat off runs, whichever type's `f` it reaches. A seat over a type each impl gives files none.
++    fn contract_filed(f: AvraFn_) {
++        let word? = f.word()?.written() else { return }
++        let m? = self.members_named(self.impl_head!, word).first() else { return }
++        let seats = avra_seats(m.scheme.ty).drop(1)
++        for i, p in f.param() { if i < seats.length && !self.over_impl(self.impl_head!, seats[i]) { self.default_filed(self.symbol(word), i, p.at) } }
+     }
+ 
+     /// A unit filed under `named`: `params` bound to its seats — after its receiver's, inside an `impl`, where it is
+@@ -3233,6 +3265,12 @@ impl AvraLowering {
+         [s.at for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() for f in [s.decl()?.fn_()] if f != null && f!.statically() == null && f!.block() != null]
+     }
+ 
++    /// The fns of the block `body` stands for that write a default no unit of their own files: every fn of a trait but a
++    /// `static` one with a body.
++    fn contracts_in(body: SyntaxLowered) -> List<AvraFn_> {
++        [f! for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() for f in [s.decl()?.fn_()] if f != null && (f!.statically() == null || f!.block() == null) && f!.param().any(it.expr() != null)]
++    }
++
+     /// The holes of the quote `e`, in the order written: each that stands in no other hole of it — a hole around the
+     /// quote itself, which a quote nested in a hole has, is outside it.
+     fn holes_in(e: int) -> List<int> {
+@@ -4679,7 +4717,7 @@ impl AvraLowering {
+         let seats = avra_seats(m.scheme.ty).drop(1)
+         let placed? = self.placed_at(e, given, names) else { return null }
+         if xs.length < seats.length && m.scheme.ty.open() { return self.refuse(e, generic_left_off(name)) }
+-        let filled? = self.seats_filled(e, seats, names, symbol, given, xs, placed) else { return null }
++        let filled? = self.seats_filled(e, seats, names, symbol, given, xs, placed, m) else { return null }
+         self
+             .handing(
+                 e,
+@@ -4707,15 +4745,19 @@ impl AvraLowering {
+             .Verb(owner, n) -> self
+                 .verb_called(owner, n, AvraMemberCall { e: e, xs: [r.me].concat(xs), l: l, receiver: r.type }),
+             .Row(row) -> self.row_verb(e, row, [r.me].concat(xs), l),
+-            .Dispatched(_, at) -> self
+-                .handing(
+-                    e,
+-                    xs,
+-                    r.writes,
+-                    l,
+-                    (w) -> self.dispatched(e, r.me, at, xs, w),
+-                    (i) -> self.argument_place(r, i),
+-                ),
++            .Dispatched(head, at) -> {
++                let m? = self.members_named(head, name).first() else { return self.refuse(e, undeclared_method(head.name(), name)) }
++                let s? = self.method_seated(e, r, m with { contract: head }, self.placed(head) with { member: name }, xs) else { return null }
++                self
++                    .handing(
++                        e,
++                        s.xs,
++                        seats_written(m).drop(1),
++                        l,
++                        (w) -> self.dispatched(e, r.me, at, s.xs, w),
++                        (i) -> self.argument_place(r, s.placed.index_of(i)),
++                    )
++            },
+             .Context(_) -> self.refuse(e, context_called()),
+             .Closure -> {
+                 let f? = self.field_read(e, r.me, r.type, name, Layout.Boxed(BoxKind.Closure)) else { return null }
+@@ -4733,19 +4775,10 @@ impl AvraLowering {
+                 let declared? = self.member_on(r.type, name) else { return self.called(e, symbol, [r.me].concat(xs), l) }
+                 if declared.default_of != null {
+                     let instance = self.default_instanced(r.type, declared.default_of!, name)
+-                    return self
+-                        .received_call(
+-                            e,
+-                            instance,
+-                            [r.me].concat(xs),
+-                            l,
+-                            seats_written(declared),
+-                            (i) -> if i == 0 { self.receiver_place() } else { self.argument_place(r, i - 1) },
+-                        )
++                    let s? = self.method_seated(e, r, declared, instance, xs) else { return null }
++                    return self.method_run(e, r, declared, instance, s, l)
+                 }
+-                let placed? = (if r.given == null { [j for j in 0..xs.length] } else { self.placed_at(e, r.given!, declared.scheme.seats.drop(1)) }) else { return null }
+-                let seats = avra_seats(declared.scheme.ty).drop(1)
+-                if xs.length < seats.length && declared.scheme.ty.open() { return self.refuse(e, generic_left_off(name)) }
++                let placed? = self.method_placed(e, r, declared, xs) else { return null }
+                 let written = if declared.scheme.ty.open() {
+                     [r.seats[0]]
+                         .concat([r.seats[1 + placed.index_of(j)] for j in 0..xs.length])
+@@ -4755,20 +4788,75 @@ impl AvraLowering {
+                 }
+                 let instanced = self
+                     .instanced_as(symbol, declared.scheme, made_type(FN, written), e)
+-                let filled? = self
+-                    .seats_filled(e, seats, declared.scheme.seats.drop(1), instanced, r.given ?? [], xs, placed) else { return null }
+-                self
+-                    .received_call(
+-                        e,
+-                        instanced,
+-                        [r.me].concat(filled),
+-                        l,
+-                        seats_written(declared),
+-                        (i) -> if i == 0 { self.receiver_place() } else { self.argument_place(r, placed.index_of(i - 1)) },
+-                    )
++                let s? = self.method_filled(e, r, declared, instanced, xs, placed) else { return null }
++                self.method_run(e, r, declared, instanced, s, l)
+             },
+         }
+     }
++
++    /// The seat past the receiver each of `xs` fills of the method `m` called on `r` at `e`: none where one is refused, or
++    /// a generic's seat is left off, said there.
++    fn method_placed(e: int, r: AvraReceived, m: AvraTypeMember, xs: List<Reg>) -> List<int>? {
++        let placed? = (if r.given == null { [j for j in 0..xs.length] } else { self.placed_at(e, r.given!, m.scheme.seats.drop(1)) }) else { return null }
++        if xs.length < avra_seats(m.scheme.ty).length - 1 && m.scheme.ty.open() {
++            let _ = self.refuse(e, generic_left_off(m.name))
++            return null
++        }
++        placed
++    }
++
++    /// What every seat past the receiver of the method `m`, its unit `symbol`, takes: each of `xs` at the seat `placed`
++    /// gives it, every other its default.
++    fn method_filled(
++        e: int,
++        r: AvraReceived,
++        m: AvraTypeMember,
++        symbol: AvraSymbol,
++        xs: List<Reg>,
++        placed: List<int>,
++    ) -> AvraFilled? {
++        let seats = avra_seats(m.scheme.ty).drop(1)
++        let filled? = self
++            .seats_filled(e, seats, m.scheme.seats.drop(1), symbol, r.given ?? [], xs, placed, m) else { return null }
++        AvraFilled { xs: filled, placed: placed }
++    }
++
++    /// `method_filled`, each of `xs` placed as `method_placed` says.
++    fn method_seated(e: int, r: AvraReceived, m: AvraTypeMember, symbol: AvraSymbol, xs: List<Reg>) -> AvraFilled? {
++        let placed? = self.method_placed(e, r, m, xs) else { return null }
++        self.method_filled(e, r, m, symbol, xs, placed)
++    }
++
++    /// The method `m` run on `r` by its unit `symbol`, its seats taking `s`, answering in layout `l`.
++    fn method_run(
++        e: int,
++        r: AvraReceived,
++        m: AvraTypeMember,
++        symbol: AvraSymbol,
++        s: AvraFilled,
++        l: Layout,
++    ) -> Reg? {
++        self
++            .received_call(
++                e,
++                symbol,
++                [r.me].concat(s.xs),
++                l,
++                seats_written(m),
++                (i) -> if i == 0 { self.receiver_place() } else { self.argument_place(r, s.placed.index_of(i - 1)) },
++            )
++    }
++}
++
++/// What a method's seats past its receiver take, in order, and the seat each argument written fills.
++type AvraFilled = { xs: List<Reg>, placed: List<int> }
++
++/// A trait's default is one unit for every impl, so it has a type of its own.
++fn impl_typed_default(name: string) -> AvraVoice {
++    AvraVoice {
++        said: "the default of `${name}` is of a type each impl gives, and a trait's default is one value for them all",
++        help: "pass the seat",
++    }
+ }
+ 
+ /// `a?.f(…)`: the method `f` called on what `a` holds where it is present — its arguments lowered only there — its
+@@ -4992,13 +5080,14 @@ fn methods_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSi
+     cx.owned_by(e, args).sites_within(e, at)
+ }
+ 
+-/// A trait's sites: its `static fn`s', under its name.
++/// A trait's sites: its `static fn`s' and its defaults', and those of each default a seat writes, under its name.
+ @resolving("statics")
+ fn statics_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+     AvraCallSite,
+ > {
+     let inner = cx.owned_by(e, args)
+-    [c for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) for c in inner.sites_within(s, at)]
++    let seated = [c for f in cx.contracts_in(args[0]) if f.block() == null for p in f.param() for c in inner.sites_within(p.at, at with { definer: inner.symbol(f.word()?.written() ?? "") })]
++    [c for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) for c in inner.sites_within(s, at)].concat(seated)
+ }
+ 
+ /// A lambda's sites, filed under the closure it makes.
+@@ -5512,10 +5601,12 @@ fn methods(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ }
+ 
+ /// A trait: each `static fn` it declares, lowered under the trait's name, and each default it writes, filed as a
+-/// generic over the `Self` of each type that takes it — its other fns are what an impl takes, never units of their own.
++/// generic over the `Self` of each type that takes it — its other fns are what an impl takes, never units of their own,
++/// but for the defaults their seats write.
+ @lowering
+ fn statics(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let inner = cx.owned_by(e, args)
++    if cx.instance == null { for f in cx.contracts_in(args[0]) { inner.contract_filed(f) } }
+     for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) { let _ = inner.lowered(s) }
+     null
+ }
+@@ -7496,7 +7587,7 @@ impl AvraLowering {
+             let _ = self.refuse(e, written_through_dyn(trait_head.name(), name))
+             return null
+         }
+-        let seats = avra_seats(m.scheme.ty).drop(1)
++        let seats = avra_seats(m.scheme.ty).drop(1).map((s) -> avra_defaulted(s) ?? s)
+         let answer? = avra_answer(m.scheme.ty) else { return null }
+         let callee? = match self.member_callee(own, name).callee { .Ok(c) -> c, .Err(_) -> null } else { return null }
+         if !self.eta_filed(e, symbol, own, made_type(FN, seats.concat([answer])), name, callee) { return null }
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index befd1ce886..29947164ad 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -122,7 +122,7 @@ use items.{
+     parsed_file,
+     read_tree,
+ }
+-use layouts.{LIST}
++use layouts.{LIST, avra_defaulted, avra_seats}
+ use names.{AVRA_SCOPING, OWNED, names_said}
+ use walks.{walked}
+ use types.{
+@@ -2100,7 +2100,7 @@ impl AvraPackage {
+ 
+ /// The symbols the face `f` of a file of `package` declares, the file read as `placed`: a fn's or a const's head — after
+ /// `owner`'s in a file of verbs — each method of an impl or of a component's body after its type's, a type's defaults
+-/// under its own, and each `static fn` of a trait after the trait's.
++/// under its own, and each fn of a trait it writes a body, a seat's default or a `static` of after the trait's.
+ fn declared_symbols(f: AvraFace, placed: AvraSurface, owner: SyntaxHead?, package: string) -> List<
+     AvraSymbol,
+ > {
+@@ -2113,7 +2113,7 @@ fn declared_symbols(f: AvraFace, placed: AvraSurface, owner: SyntaxHead?, packag
+         .Impl -> f.members.map((m) -> declared(placed.head(name)) with { member: m.name, on: m.instance() }),
+         .Trait -> f
+             .members
+-            .filter(it.on_type || it.bodied)
++            .filter((m) -> m.on_type || m.bodied || avra_seats(m.scheme.ty).any(avra_defaulted(it) != null))
+             .map((m) -> declared(placed.head(name)) with { member: m.name }),
+         .Type or .Component -> if f.members.any(it.defaulted) { [declared(placed.head(name))] } else { [] }
+             .concat([declared(placed.head(name)) with { member: m.name } for m in f.members if m.bodied]),
+diff --git a/packages/std-avra/src/tests/seats_spec.av b/packages/std-avra/src/tests/seats_spec.av
+index 02cc2ee3c6..9aaef23649 100644
+--- a/packages/std-avra/src/tests/seats_spec.av
++++ b/packages/std-avra/src/tests/seats_spec.av
+@@ -26,6 +26,54 @@ fn units(text: string) -> string {
+     units_built(["src/main.av", text])
+ }
+ 
++/// A trait whose method leaves two seats a default, and a type filling it.
++const CONTRACT: string = "trait Greets {\n    fn greeting(name: int, mark: int = 5, n: int = 2) -> int\n}\n\ntype Dog = { age: int }\n\nimpl Greets for Dog {\n    fn greeting(name: int, mark: int, n: int) -> int { name + mark + n }\n}\n\n"
++
++spec "seats — a default a trait writes" {
++    then "fills the seat a call through the type leaves off, as the trait's own" {
++        same(
++            units("${CONTRACT}let v = Dog { age: 1 }.greeting(1)\n"),
++            "Greets@p/::greeting~default1 Greets@p/::greeting~default2 Dog@p/::greeting — ",
++        )
++    }
++    then "fills it through a bound, and through a `dyn` value" {
++        same(
++            "${said("${CONTRACT}fn f<G: Greets>(g: G) -> int { g.greeting(1) }\n\nlet v = f(Dog { age: 1 })\n")}|${said("${CONTRACT}fn f(g: dyn Greets) -> int { g.greeting(1) }\n\nlet v = f(Dog { age: 1 })\n")}",
++            "|",
++        )
++    }
++    then "fills the seats past one passed by its name" {
++        same(
++            units("${CONTRACT}let v = Dog { age: 1 }.greeting(n: 7, name: 1)\n"),
++            "Greets@p/::greeting~default1 Dog@p/::greeting — ",
++        )
++    }
++    then "fills a seat of a body the trait writes, and of a `static fn`" {
++        same(
++            "${said("trait T {\n    fn f(n: int = 3) -> int { n }\n}\n\ntype A = { a: int }\n\nimpl T for A {}\n\nlet v = A { a: 1 }.f()\n")}|${said("trait T {\n    static fn made(n: int = 4) -> int\n}\n\ntype A = { a: int }\n\nimpl T for A {\n    static fn made(n: int) -> int { n }\n}\n\nlet v = A.made()\n")}",
++            "|",
++        )
++    }
++    then "is the one default of its seat: an impl writing another is refused" {
++        same(
++            said("trait T {\n    fn f(n: int = 3) -> int\n}\n\ntype A = { a: int }\n\nimpl T for A {\n    fn f(n: int = 4) -> int { n }\n}\n\nlet v = A { a: 1 }.f()\n"),
++            "`n`'s default is `T.f`'s — an impl's method takes its trait's",
++        )
++    }
++    then "leaves the impl's own standing where the trait writes none" {
++        same(
++            units("trait T {\n    fn f(n: int) -> int\n}\n\ntype A = { a: int }\n\nimpl T for A {\n    fn f(n: int = 4) -> int { n }\n}\n\nlet v = A { a: 1 }.f()\n"),
++            "A@p/::f~default0 A@p/::f — ",
++        )
++    }
++    then "over a type each impl gives, the seat is passed" {
++        same(
++            said("trait T<V> {\n    fn f(v: V? = null) -> int\n}\n\ntype A = { a: int }\n\nimpl T<int> for A {\n    fn f(v: int?) -> int { v ?? 1 }\n}\n\nlet v = A { a: 1 }.f()\n"),
++            "the default of `v` is of a type each impl gives, and a trait's default is one value for them all",
++        )
++    }
++}
++
+ spec "seats — an argument passed by a name" {
+     then "at its seat, the call lowers" {
+         same(said("${DECLARED}let v = walked(2, pace: 4) + B { n: 1 }.plus(by: 2)\n"), "")
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 618ba5d32a..a5110d0b50 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -204,7 +204,7 @@ export fn declared_types(surfaces: List<AvraSurface>) -> AvraDeclaredTypes {
+                         f
+                             .members
+                             .map(
+-                                (m) -> spelled_member(contracted(m, f.fills, contracts), s.renamed) with { package: impl_package(f, s) },
++                                (m) -> spelled_member(contracted(m, f.fills, contracts, s), s.renamed) with { package: impl_package(f, s) },
+                             ),
+                     ),
+                 )
+@@ -1208,7 +1208,7 @@ impl AvraScheme {
+             if !names.contains("'${w}") { names.push("'${w}") }
+             fill.set(head_named(w), param_type(names.index_of("'${w}")))
+         }
+-        AvraScheme { ty: self.ty.substituted(fill), names: names }
++        self with { ty: self.ty.substituted(fill), names: names }
+     }
+ 
+     /// This scheme as the file that wrote it names each type, its renames `renamed`.
+@@ -1259,15 +1259,35 @@ fn contracts_of(surfaces: List<AvraSurface>) -> Map<string, AvraContract> {
+ 
+ /// The type of the member `m` of an impl filling `fills`: the trait's member of its name — the contract — its `Self`
+ /// read as the impl's receiver, its parameters as the arguments the impl fills them with, over the impl's own
+-/// parameters; `m`'s own where the trait declares none, or is filled with other than its arity.
+-fn contracted(m: AvraTypeMember, fills: AvraFill?, contracts: Map<string, AvraContract>) -> AvraTypeMember {
++/// parameters, a seat the trait writes no default for taking `m`'s; `m`'s own where the trait declares none, or is filled
++/// with other than its arity. The impl is written in the surface `s`.
++fn contracted(
++    m: AvraTypeMember,
++    fills: AvraFill?,
++    contracts: Map<string, AvraContract>,
++    s: AvraSurface,
++) -> AvraTypeMember {
+     let f? = fills else { return m }
+     let k? = contracts.get(f.trait_name) else { return m }
+     let c? = k.members.get(m.name) else { return m }
+     if k.params.length != f.args.length { return m }
+     mut fill: Map<SyntaxHead, SyntaxType> = {SELF_TYPE: f.receiver}
+     for i, p in k.params { fill.set(head_named(p), f.args[i]) }
+-    m with { scheme: (c.scheme with { ty: c.scheme.ty.substituted(fill) }).over(f.params), writes: c.writes }
++    m with {
++        scheme: (c.scheme with { ty: seats_defaulted(c.scheme.ty.substituted(fill), m.scheme.ty) }).over(f.params),
++        writes: c.writes,
++        contract: s.head(f.trait_name),
++    }
++}
++
++/// The fn type `t`, each seat it writes no default for defaulted where the seat of the fn type `own` there is.
++fn seats_defaulted(t: SyntaxType, own: SyntaxType) -> SyntaxType {
++    if t.head() != FN { return t }
++    let seats = avra_seats(own)
++    made_type(
++        FN,
++        [if i < seats.length && avra_defaulted(a) == null && avra_defaulted(seats[i]) != null { made_type(DEFAULTED, [a]) } else { a } for i, a in t.args()],
++    )
+ }
+ 
+ /// The member `m` as the file that wrote it names each type, its renames `renamed`.
+@@ -1448,5 +1468,5 @@ fn defaults_of(f: AvraFace, contracts: Map<string, AvraContract>, s: AvraSurface
+ > {
+     let fills? = f.fills else { return [] }
+     let k? = contracts.get(fills.trait_name) else { return [] }
+-    [spelled_member(contracted(m, f.fills, contracts), s.renamed) with { default_of: s.head(fills.trait_name) } for _n, m in k.members if m.bodied && !f.members.any(it.name == m.name)]
++    [spelled_member(contracted(m, f.fills, contracts, s), s.renamed) with { default_of: s.head(fills.trait_name) } for _n, m in k.members if m.bodied && !f.members.any(it.name == m.name)]
+ }

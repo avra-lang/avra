@@ -1,0 +1,95 @@
+diff --git a/packages/std-avra/src/declarations.av b/packages/std-avra/src/declarations.av
+index 0fa34b3..81cfadb 100644
+--- a/packages/std-avra/src/declarations.av
++++ b/packages/std-avra/src/declarations.av
+@@ -59,7 +59,8 @@ type AvraLaws = { files: List<AvraSourceFile>, surfaces: List<AvraSurface> }
+ 
+ impl AvraLaws {
+     /// The laws the sites of `name` break, within one namespace: each later declaration in a file that declared it already;
+-    /// and each exporting file of a module another file of it already exports the name from.
++    /// each exporting file of a module another file of it already exports the name from; and each written declaration of a
++    /// name a generator makes for another file of its module.
+     fn broken(name: string, sites: List<AvraSite>) -> List<AvraRefusal> {
+         let twice = [refused(s, declared_twice(name)) for i, s in sites if sites.take(i).any((e) -> e.file == s.file && self.space(e) == self.space(s))]
+         let exported = sites.filter((s) -> self.face(s).exported)
+@@ -72,7 +73,25 @@ impl AvraLaws {
+                         self.space(e) == self.space(s),
+                 ) ?? -1,
+         ] if j >= 0]
+-        twice.concat(shared)
++        let made = [AvraRefusal {
++            file: s.file,
++            item: s.item,
++            voice: made_too(name, self.files[g!.file].origin().shown()),
++        } for s in sites if !self.made(s) for g in [sites.find((e) -> self.made(e) && self.meets(e, s))] if g != null]
++        twice.concat(shared).concat(made)
++    }
++
++    /// Whether the item at `s` is one a generator made.
++    fn made(s: AvraSite) -> bool { self.files[s.file].made_by() != null }
++
++    /// Whether the made declaration at `e` and the written one at `s` are one name of one module, made for another file
++    /// than the one it is written in and not both exported, which is a law of its own: a file's readers cannot tell which
++    /// it means, since what a generator makes is kept apart from nothing.
++    fn meets(e: AvraSite, s: AvraSite) -> bool {
++        self.files[e.file].origin() != self.files[s.file] &&
++            self.module(e) == self.module(s) &&
++            self.space(e) == self.space(s) &&
++            !(self.face(e).exported && self.face(s).exported)
+     }
+ 
+     /// Each name a module exports from two files where one of them passes it on by `export use`, said at the later: an
+@@ -208,6 +227,13 @@ fn exported_twice(name: string, first: string) -> string {
+     "`${name}` is exported by two files of this module — `${first}` exports it already; an exported name is the module's one declaration"
+ }
+ 
++fn made_too(name: string, origin: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${name}` is declared here, and a generator makes `${name}` for `${origin}` in this module — a name a generator makes is the module's one declaration",
++        help: "give this one another name",
++    }
++}
++
+ fn imported_twice(name: string) -> AvraVoice {
+     AvraVoice {
+         said: "`${name}` is imported twice in this file",
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 27fd94e..45179b8 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -714,6 +714,35 @@ spec "generated — a generator is known by the code its call reaches" {
+     then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
+ }
+ 
++/// What `app` is refused once its other file declares `other`, its generator making `text` for `src/t.av`.
++fn met(text: string, other: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx generating = per_ask((_a) -> AvraGenerated.Made([text]))
++    listed("let v = 1\n")
++    ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), other)
++    APP.checked().map((s) -> "${s.file.shown()}: ${s.voice.said}").join(" / ")
++}
++
++spec "generated — a name a generator makes is its module's one declaration" {
++    then "another file of the module keeping that name private is refused at its own declaration" {
++        all_of(
++            [
++                same(
++                    met("export type Held = { n: int }\n", "type Held = { s: string }\n"),
++                    "app/src/other.av: `Held` is declared here, and a generator makes `Held` for `src/t.av` in this module — a name a generator makes is the module's one declaration",
++                ),
++                same(
++                    met("type Held = { n: int }\n", "export type Held = { s: string }\n"),
++                    "app/src/other.av: `Held` is declared here, and a generator makes `Held` for `src/t.av` in this module — a name a generator makes is the module's one declaration",
++                ),
++            ],
++        )
++    }
++    then "a name of another file stands beside what is made" {
++        same(met("export type Held = { n: int }\n", "type Kept = { s: string }\n"), "")
++    }
++}
++
+ /// What a generator makes of an item where it makes nothing.
+ fn nothing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([]) }
+ 

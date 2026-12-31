@@ -1,0 +1,315 @@
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 47b7504..b68eda4 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -59,6 +59,9 @@ export const ALTERNATIVES_ROLE: string = "alternatives"
+ /// The role a node making a closure of what it holds plays: a read inside one is caught.
+ export const CLOSES_ROLE: string = "closes"
+ 
++/// The role a node that runs what it holds again and again plays.
++export const LOOP_ROLE: string = "loop"
++
+ /// The role a fn written with its own name plays: what a closure and a datum inside it are named within.
+ export const NUMBERS_ROLE: string = "numbers"
+ 
+@@ -380,9 +383,9 @@ export syntax Avra {
+         ]
+         lowers: [lower { branch(expr, then, otherwise, elif) }]
+     }
+-    rule for_ { plays: ["loop"], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail) block }, scope: true, defines: ["bound", "also"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
+-    rule jump { shape: shape { ("break" | again:"continue") name? }, exits: true, within: ["loop"], strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
+-    rule while_ { plays: ["loop"], shape: shape { "while" (expr - trail) block }, types: [constraint { expr = bool }], lowers: [lower { loop(expr, block) }] }
++    rule for_ { plays: [LOOP_ROLE], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail) block }, scope: true, defines: ["bound", "also"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
++    rule jump { shape: shape { ("break" | again:"continue") name? }, exits: true, within: [LOOP_ROLE], strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
++    rule while_ { plays: [LOOP_ROLE], shape: shape { "while" (expr - trail) block }, types: [constraint { expr = bool }], lowers: [lower { loop(expr, block) }] }
+     rule within_ { shape: shape { "within" (expr - trail) block }, types: [constraint { it = Result<block, @std.time.TimedOut> }], lowers: [lower { bounded(expr, block) }] }
+     /// `spawn x`: a task of the whole expression after it.
+     rule spawn_ { plays: [CLOSES_ROLE], shape: shape { "spawn" expr }, types: [constraint { it = Task<expr> }], lowers: [lower { spawned(expr) }] }
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 52c56fc..8b164f2 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -31,6 +31,7 @@ use @std.meta.{Annotation, Named, source}
+ use @std.relation.engine.{list_cell}
+ use @std.syntax.{
+     FN,
++    SyntaxFound,
+     SyntaxHead,
+     head_named,
+     SyntaxLowerCall,
+@@ -62,6 +63,7 @@ use avra.{
+     AvraInstance,
+     ALTERNATIVES_ROLE,
+     CLOSES_ROLE,
++    LOOP_ROLE,
+     NUMBERS_ROLE,
+     CONTEXT_ROLE,
+     CONTEXT_SET_ROLE,
+@@ -98,6 +100,7 @@ use items.{
+     AvraSourceFile,
+     SELF_TYPE,
+     avra_lowering,
++    avra_typing,
+     META,
+     AvraMarkArg,
+     avra_head,
+@@ -144,6 +147,8 @@ export type AvraLowering = {
+     spans: Cell<List<AvraRuled>>,
+     /// Each name read, by its node: the node of the definition it reads.
+     reads: Map<int, int>,
++    /// What each test of the file finds present, worked out where a call first writes through a seat.
++    found_present: fn() -> List<SyntaxFound>,
+     /// Each node a name is read at, whether this file resolves the name or another definition declares it.
+     named_at: Map<int, bool>,
+     /// Each node a pronoun binds — an argument `it` inside it reads.
+@@ -518,6 +523,7 @@ fn started_typed(typed: AvraTypedRead, seen: AvraPieceSeen, wanted: AvraOnCall)
+             verbs: avra_verbs(),
+             members: avra_member_verbs(),
+             reads: reads_in(resolved),
++            found_present: found_once(file.meant.tree, resolved),
+             named_at: marked_in(resolved, read_at),
+             pronouns: marked_in(resolved, pronoun_of),
+             declarations: marked_in(resolved, declaration_of),
+@@ -1854,9 +1860,48 @@ impl AvraLowering {
+                 return false
+             }
+         }
++        for w in hands {
++            let read = if w.writes { self.read_past(e, w) } else { null }
++            if read != null {
++                let _ = self.refuse(read!, maybe_gone(self.text_of(read!), w))
++                return false
++            }
++        }
+         true
+     }
+ 
++    /// The first read found present of a place within the one the hand `w` reaches, where each test that found it may have
++    /// been made before the call `e` wrote there: none where one is made again after it.
++    fn read_past(e: int, w: AvraHand) -> int? {
++        let reach? = w.reach else { return null }
++        let found = (self.found_present)()
++        found
++            .flat_map(it.reads)
++            .find(
++                (r) -> self.reach_of(r)?.within(reach) ?? false &&
++                    !found
++                        .any(
++                            (f) -> f.reads.contains(r) &&
++                                !(f.from <= e && self.may_follow(e, r, f.from)),
++                        ),
++            )
++    }
++
++    /// Whether node `r`, in the region from `from` on, may run after node `e` there: it stands after it and no body around
++    /// `e` alone leaves first, or one loop of the region runs both again. What leaves a loop around `e` alone may still
++    /// reach `r`.
++    fn may_follow(e: int, r: int, from: int) -> bool {
++        let t = self.file.meant.tree
++        let holds = (n: int, x: int) -> n - t.size(n) < x && x <= n
++        let around = enclosing(t, e)
++        let loops = around
++            .filter((n) -> played(t, self.lowering, n, LOOP_ROLE) && from <= n - t.size(n) + 1)
++        if loops.any((n) -> holds(n, r)) { return true }
++        r > e &&
++            (!loops.is_empty() ||
++                !around.any((n) -> !holds(n, r) && t.leaves(avra_typing().leaving, n)))
++    }
++
+     /// The receiver a method that writes it is handed, the path `p` reaching it, laid out `l`, as the seat `self`.
+     fn receiver_hand(p: AvraPrefix, l: Layout?) -> AvraHand {
+         AvraHand {
+@@ -1977,6 +2022,17 @@ fn fns_in(t: SyntaxTree) -> Map<int, AvraDeclaredFn> {
+ /// A fn a file declares, as a read of its name finds it.
+ type AvraDeclaredFn = { name: string, generic: bool }
+ 
++/// What each test of `t`, its references resolved as `resolved`, finds present: worked out at the first ask, then kept.
++fn found_once(t: SyntaxTree, resolved: List<SyntaxResolved>) -> fn() -> List<SyntaxFound> {
++    let none: List<SyntaxFound>? = null
++    let held = Cell.new(none)
++    () -> held.get() ?? {
++        let found = t.found_present(avra_typing(), AVRA_SCOPING, resolved)
++        held.set(found)
++        found
++    }
++}
++
+ /// Each name `t` reads, by its node: the node of the definition it reads — a name no definition answers left out.
+ fn reads_in(resolved: List<SyntaxResolved>) -> Map<int, int> {
+     mut out: Map<int, int> = {}
+@@ -4813,6 +4869,8 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let held? = avra_layout(answer, cx.laying) else { return cx.unlaid_at(e, answer) }
+     let receiver? = avra_layout(owner, cx.laying) else { return cx.unlaid_at(e, owner) }
+     let callee? = cx.reached(e) else { return null }
++    let head? = owner.head() else { return cx.unlaid_at(e, owner) }
++    if !cx.exclusive(e, cx.nodes(args[1]), cx.received_seated(owner, head, name, cx.nodes(args[1]))) { return null }
+     let seats = [cx.written_type(at.node).args().first() ?? owner]
+         .concat(cx.nodes(args[1]).map(cx.written_type))
+         .concat([asked_read(cx.written_type(e), whole) ?? answer])
+@@ -7889,6 +7947,9 @@ impl AvraAccess {
+         let k = if self.steps.length < o.steps.length { self.steps.length } else { o.steps.length }
+         self.root == o.root && self.steps.take(k) == o.steps.take(k)
+     }
++
++    /// Whether this place stands within `o`, a part of what it holds.
++    fn within(o: AvraAccess) -> bool { self.steps.length > o.steps.length && self.overlaps(o) }
+ }
+ 
+ /// The first hand among `hands` but the one at `i` that holds a box reached from a place overlapping the one that one
+@@ -8404,6 +8465,14 @@ fn shared_writing_seat(w: AvraHand, o: AvraHand) -> AvraVoice {
+     }
+ }
+ 
++/// What a test found present holds until a call writes what holds it: `read`, past the write through the hand `w`.
++fn maybe_gone(read: string, w: AvraHand) -> AvraVoice {
++    AvraVoice {
++        said: "`${read}` was found present, and the seat `${w.seat}` may have written it since, through `${w.text}` — what a test finds holds until a call may write it",
++        help: "take it out before the call — `let held? = ${read} else { … }` — or test it again after",
++    }
++}
++
+ /// A method writes its receiver only where `mut fn` declares it.
+ fn unmarked_receiver(name: string) -> AvraVoice {
+     AvraVoice {
+diff --git a/packages/std-avra/src/tests/seats_spec.av b/packages/std-avra/src/tests/seats_spec.av
+index 02cc2ee..d96da71 100644
+--- a/packages/std-avra/src/tests/seats_spec.av
++++ b/packages/std-avra/src/tests/seats_spec.av
+@@ -239,3 +239,64 @@ spec "seats — a lambda writes no binding it caught" {
+         )
+     }
+ }
++
++/// A record whose field may be absent, what empties it through a seat and through `self`, and what reads the field.
++const EMPTIED: string = "type Held = { n: string?, m: string? }\n\nimpl Held {\n    mut fn clear() { self.n = null }\n\n    fn poured(mut to: Held) { to.n = self.n }\n\n    fn shown() -> string { \"\" }\n}\n\nfn emptied(mut h: Held) { h.n = null }\n\nfn read(mut t: string?) {}\n\nfn taken(x: string) -> int { 1 }\n\n"
++
++/// What a fn over `h`, its field `n` found present before `body` runs, is refused.
++fn past(body: string) -> string {
++    said(
++        "${EMPTIED}fn f(q: Held) -> int {\n    mut h = q\n    if h.n == null { return 0 }\n${body}\n}\n\nlet v = f(Held { n: \"a\", m: null })\n",
++    )
++}
++
++/// What reading `h.n` past a write through the seat `seat` refuses.
++fn gone(seat: string) -> string {
++    "`h.n` was found present, and the seat `${seat}` may have written it since, through `h` — what a test finds holds until a call may write it"
++}
++
++spec "seats — what a test found present holds until a call may write it" {
++    then "with no call between, or one that writes nothing of it, it holds" {
++        same(
++            "${past("    taken(h.n)")} / ${past("    let s = h.shown()\n    taken(h.n)")} / ${past("    let v = taken(h.n)\n    h.clear()\n    v")}",
++            " /  / ",
++        )
++    }
++    then "past a seat that writes, and past a `mut fn` of what holds it, it is refused" {
++        same(
++            "${past("    emptied(h)\n    taken(h.n)")} | ${past("    h.clear()\n    taken(h.n)")}",
++            "${gone("h")} | ${gone("self")}",
++        )
++    }
++    then "read before the call in a loop, it is read again after it" {
++        same(
++            past(
++                "    mut t = 0\n    for _i in 0..2 {\n        t = t + taken(h.n)\n        h.clear()\n    }\n    t",
++            ),
++            gone("self"),
++        )
++    }
++    then "a part that writes and leaves says nothing of what follows, and a `break` leaves its loop alone" {
++        same(
++            "${past("    if q.m == null {\n        h.clear()\n        return 1\n    }\n    taken(h.n)")} | ${past("    for _i in 0..2 {\n        h.clear()\n        break\n    }\n    taken(h.n)")}",
++            " | ${gone("self")}",
++        )
++    }
++    then "through `?.`, a seat that writes is told as any call's is" {
++        same(past("    let k: Held? = q\n    k?.poured(h)\n    taken(h.n)"), gone("to"))
++    }
++    then "tested again each turn, by a loop's own test, it holds in the turn" {
++        same(
++            past(
++                "    mut t = 0\n    for _i in 0..2 {\n        if h.n == null { break }\n        t = t + taken(h.n)\n        h.clear()\n    }\n    t",
++            ),
++            "",
++        )
++    }
++    then "a seat handed the place itself replaces nothing whole, so the place holds" {
++        same(past("    read(h.n)\n    taken(h.n)"), "")
++    }
++    then "in a lambda made while it stood, it is the value it was then" {
++        same(past("    let f = () -> taken(h.n)\n    h.clear()\n    f()"), "")
++    }
++}
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index cf6e4ce..3f48dd1 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -532,12 +532,17 @@ impl SyntaxTree {
+     /// them where the operation reads it; never where that part writes what was tested.
+     fn narrowed(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
+         int,
++    > { self.found_present(typing, scoping, found).flat_map(it.reads) }
++
++    /// The reads each test finds present, with the first node of the region it holds over.
++    fn found_present(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
++        SyntaxFound,
+     > {
+         if typing.tests.is_empty() { return [] }
+         mut defs: Map<int, int> = {}
+         for r in found { if r.definition >= 0 && !r.implicit { defs.set(r.reference.at, r.definition) } }
+         let scopes = self.enclosing(scoping.rules.scope)
+-        [e for n in 0..self.count() for g in self.guards_at(n, typing, scopes, defs) for e in self.read_in(g, typing, defs)]
++        [SyntaxFound { from: g.region.first() ?? n, reads: reads } for n in 0..self.count() for g in self.guards_at(n, typing, scopes, defs) for reads in [self.read_in(g, typing, defs)] if !reads.is_empty()]
+     }
+ 
+     /// Each test node `n` holds over a region: a test its rule narrows by, or its left operand where it is an
+@@ -575,12 +580,36 @@ impl SyntaxTree {
+     fn subtree(h: int) -> List<int> { [e for e in h - self.size(h) + 1..h + 1] }
+ 
+     /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads — none where the
+-    /// region writes that place or a place holding it.
++    /// region writes that place or a place holding it, and never the one a test compares with the absence.
+     fn read_in(g: SyntaxHeld, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
+         if g.region.any((e) -> self.writes_over(e, g.test.place, typing, defs)) { return [] }
+-        if g.test.place.parts.is_empty() { return g.region.filter((e) -> defs.get(e) == g.test.place.definition) }
++        if g.test.place.parts.is_empty() {
++            return g
++                .region
++                .filter((e) -> defs.get(e) == g.test.place.definition && !self.tested_there(e, typing))
++        }
+         let reads = g.region.filter((e) -> self.place_of(e, typing, defs) == g.test.place)
+-        reads.filter((e) -> !reads.any((o) -> o - self.size(o) < e && e < o))
++        reads
++            .filter(
++                (e) -> !reads.any((o) -> o - self.size(o) < e && e < o) &&
++                    !self.tested_there(e, typing),
++            )
++    }
++
++    /// Whether the read at `e` is what a presence test compares with the absence, through nodes each its one operand: a
++    /// test asks the place itself, whatever an earlier one found.
++    fn tested_there(e: int, typing: SyntaxTyping) -> bool {
++        let p? = self.around(e) else { return false }
++        let ops = self.nodes_in(p)
++        let role = typing
++            .tests
++            .get(SyntaxOperatorKey { fold: self.rule_of(p) ?? -1, kinds: self.operator_kinds(p) })
++        if role != null {
++            return (role! is .Present || role! is .Absent) &&
++                ops.length == 2 &&
++                ops.any((o) -> self.absence_through(o, typing))
++        }
++        self.significant(p).length == 1 && self.tested_there(p, typing)
+     }
+ 
+     /// Whether node `e` writes `place`, or a place holding it.
+@@ -946,6 +975,9 @@ impl SyntaxValuePlace {
+     }
+ }
+ 
++/// The reads a test finds present, and the first node of the region it holds over.
++export type SyntaxFound = { from: int, reads: List<int> }
++
+ /// A test found to hold over a region: what it tests, and the nodes it holds over.
+ type SyntaxHeld = { test: SyntaxTest, region: List<int> }
+ 

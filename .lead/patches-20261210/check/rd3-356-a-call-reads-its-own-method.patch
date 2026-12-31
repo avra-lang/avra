@@ -1,0 +1,151 @@
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index bf3f95994f..66c67b261b 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -3616,7 +3616,7 @@ impl AvraLowering {
+             .Ok(callee) -> self
+                 .method_on(
+                     e,
+-                    AvraReceived { me: limit, type: t, seats: t.args(), given: [] },
++                    AvraReceived { me: limit, type: t, seats: t.args(), given: null },
+                     callee,
+                     "ms",
+                     [],
+@@ -4725,7 +4725,7 @@ impl AvraLowering {
+         xs: List<Reg>,
+         l: Layout,
+     ) -> Reg? {
+-        let xs? = self.received_args(r, name, xs) else { return null }
++        let xs? = self.received_args(e, r, name, xs) else { return null }
+         match callee {
+             .Verb(owner, n) -> self
+                 .verb_called(owner, n, AvraMemberCall { e: e, xs: [r.me].concat(xs), l: l, receiver: r.type }),
+@@ -4770,9 +4770,12 @@ impl AvraLowering {
+                 let seats = avra_seats(declared.scheme.ty).drop(1)
+                 if xs.length < seats.length && declared.scheme.ty.open() { return self.refuse(e, generic_left_off(name)) }
+                 let written = if declared.scheme.ty.open() {
++                    let own = if r.given == null { null } else { self.member_seats(e, declared) }
+                     [r.seats[0]]
+-                        .concat([r.seats[1 + placed.index_of(j)] for j in 0..xs.length])
+-                        .concat([r.seats.last()!])
++                        .concat(
++                            own ?? [r.seats[1 + placed.index_of(j)] for j in 0..xs.length]
++                                .concat([r.seats.last()!]),
++                        )
+                 } else {
+                     r.seats
+                 }
+@@ -7707,15 +7710,31 @@ impl AvraLowering {
+ }
+ 
+ impl AvraLowering {
++    /// The seats past the receiver of the member `m` the call at `e` calls, then its answer, as that call reads them, each
++    /// type parameter of its own filled: what an argument's own type never tells, as a `3` a nullable seat takes. A call
++    /// lowers as a method only `when called, before.named` (`step`), so the node before it is the step naming the member,
++    /// through a `.` or a `?.`, and a pipe is written as that call; an argument stands under the call, never before it. None
++    /// where the member is not of a fn type there.
++    fn member_seats(e: int, m: AvraTypeMember) -> List<SyntaxType>? {
++        let before? = self.near.before_of(e).first() else { return null }
++        let whole = self.written_type(before)
++        let read = if whole.nullable() { whole.args()[0] } else { whole }
++        if read.head() != FN || read.args().length != m.scheme.ty.args().length - 1 { return null }
++        read.args()
++    }
++
+     /// The arguments `xs` of the member `name` called on `r`, each filling the seat that member takes it at, its type
+-    /// parameters read off the receiver — the one door a value passes to be stored by a verb, as by any fn — a field's
+-    /// closure fills its own seats when it is applied.
+-    fn received_args(r: AvraReceived, name: string, xs: List<Reg>) -> List<Reg>? {
++    /// parameters read off the receiver and the member as the call at `e` reads it — the one way a value is stored by a verb,
++    /// as by any fn — a field's closure fills its own seats when it is applied.
++    fn received_args(e: int, r: AvraReceived, name: string, xs: List<Reg>) -> List<Reg>? {
+         let given? = r.given else { return xs }
+         let m? = self.member_on(r.type, name) else { return xs }
+         if m.property { return xs }
+         let receiver? = avra_seats(m.scheme.ty).first() else { return xs }
+-        self.seated_by(m, avra_unmarked(receiver).matched(r.type), given, xs)
++        let written = self.member_seats(e, m)?.map(it.substituted(self.filling)) ?? []
++        let seats = if written.is_empty() { [] } else { m.scheme.ty.args().drop(1) }
++        let whole = made_type(FN, [avra_unmarked(receiver)].concat(seats))
++        self.seated_by(m, whole.matched(made_type(FN, [r.type].concat(written))), given, xs)
+     }
+ 
+     /// The arguments `xs`, given as the nodes `given`, of the static `name` of the type `head` called at `e`, each filling
+diff --git a/packages/std-avra/src/tests/verbs_spec.av b/packages/std-avra/src/tests/verbs_spec.av
+index 09f76c8800..856e140444 100644
+--- a/packages/std-avra/src/tests/verbs_spec.av
++++ b/packages/std-avra/src/tests/verbs_spec.av
+@@ -5,7 +5,7 @@ use @std.engine.files.{EngineLocation, EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+ use @std.ir.{Ins, Reg}
+-use @std.test.{same}
++use @std.test.{all_of, same}
+ use lowers.{AvraBuilt, AvraBuiltSaid, avra_lowered}
+ use package.{AvraPackage, AvraSources}
+ use types.{PRELUDE}
+@@ -24,6 +24,13 @@ fn worked(entry: string) -> string {
+     "${built.refused.map(it.voice.said).join(" / ")} | ${work.join(" ")}"
+ }
+ 
++/// What the program whose entry is `entry`, over the real prelude, refuses, then how many closures it makes to hand a fn to a
++/// seat that calls it with, or reads of it, another layout.
++fn adapters(entry: string) -> string {
++    let built = prelude_built(entry)
++    "${built.refused.map(it.voice.said).join(" / ")} | ${built.units.filter(it.symbol.adapts).length}"
++}
++
+ /// The machine work the instruction `i` does: its operation, its conversion or the row it calls; none for the rest.
+ fn work_of(i: Ins) -> List<string> {
+     match i {
+@@ -297,6 +304,50 @@ spec "programs — clean ones lower" {
+     }
+ }
+ 
++spec "verbs — a method's own type parameters" {
++    then "a lambda answering `int` into a fold over `int?` is adapted" {
++        let z = "let z: int? = null\n"
++        same(
++            [
++                "${z}let r = [3, 9].fold(z, (_a, x) -> x)\n",
++                "let r = [3, 9].fold(0, (a, x) -> a + x)\n",
++            ]
++                .map(adapters)
++                .join("; "),
++            " | 1;  | 0",
++        )
++    }
++    then "the instance is the one the call reads, whichever argument says it" {
++        let pair = "type P = { n: int }\nimpl P { fn last_of<A>(a: A, b: A) -> A { b } }\nlet z: int? = null\n"
++        let reached = (call: string) -> prelude_built("${pair}let r = P { n: 1 }.${call}\n")
++            .units
++            .map(it.symbol.spelled())
++            .filter(it.contains("last_of"))
++            .join(" ")
++        same(reached("last_of(3, z)"), reached("last_of(z, 3)"))
++    }
++    then "a fn of as many parts given first is the argument, never the member: after `.`, `?.` and a pipe" {
++        let kept = "type P = { n: int }\nimpl P { fn keep<A>(a: A) -> A { a } }\nfn said(n: int) -> string { \"\" }\nlet p: P? = P { n: 1 }\nlet q = p!\n"
++        let reached = (call: string) -> prelude_built("${kept}${call}\n")
++            .units
++            .map(it.symbol.spelled())
++            .filter(it.contains("keep"))
++            .join(" ")
++        let named = reached("let f: fn(int) -> string = p!.keep(said)")
++        all_of(
++            [
++                same(
++                    ["let r = p!.keep(said)", "let r = p?.keep(said)", "let r = said |> q.keep", "let r = said |> q.keep()"]
++                        .filter(reached(it) != named)
++                        .join("; "),
++                    "",
++                ),
++                same("${named.contains("fn<int, string>")}", "true"),
++            ],
++        )
++    }
++}
++
+ spec "voices — a refusal says the law once, in the program's words" {
+     then "a called member the language's own type lacks is said by typing, as a read of it is" {
+         same(

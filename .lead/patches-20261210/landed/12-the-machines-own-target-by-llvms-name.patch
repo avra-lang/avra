@@ -1,0 +1,120 @@
+--- a/packages/std-native/src/c/llvm_load.c
++++ b/packages/std-native/src/c/llvm_load.c
+@@ -11,7 +11,8 @@
+ #define AVRA_LLVM_PREFIX ""
+ #endif
+ 
+-// Every fn of LLVM's the package calls, on any platform. One missing here is a name the link finds nowhere; `held_by`
++// Every fn of LLVM's the package calls, on any platform. The machine's own target goes by the names LLVM gives it,
++// so each way of naming one lets it be read first. One missing here is a name the link finds nowhere; `held_by`
+ // refuses one LLVM does not hold.
+ #define LLVM_CALLED(X) \
+     X(LLVMABISizeOfType) X(LLVMAddAttributeAtIndex) X(LLVMAddCase) X(LLVMAddFunction) X(LLVMAddGlobal) X(LLVMAddIncoming) \
+@@ -42,8 +43,8 @@
+     X(LLVMGetOrInsertComdat) X(LLVMGetParam) X(LLVMGetParamTypes) X(LLVMGetReturnType) X(LLVMGetSection) X(LLVMGetTarget) \
+     X(LLVMGetTargetFromTriple) X(LLVMGetTypeContext) X(LLVMGetTypeKind) X(LLVMGetUndef) X(LLVMGetUnnamedAddress) \
+     X(LLVMGetValueName) X(LLVMGetValueName2) X(LLVMGlobalCopyAllMetadata) X(LLVMGlobalGetValueType) \
+-    X(LLVMGlobalSetMetadata) X(LLVMInitializeAArch64AsmPrinter) X(LLVMInitializeAArch64Target) \
+-    X(LLVMInitializeAArch64TargetInfo) X(LLVMInitializeAArch64TargetMC) X(LLVMInitializeWebAssemblyAsmPrinter) \
++    X(LLVMGlobalSetMetadata) X(LLVM_NATIVE_ASMPRINTER) X(LLVM_NATIVE_TARGET) \
++    X(LLVM_NATIVE_TARGETINFO) X(LLVM_NATIVE_TARGETMC) X(LLVMInitializeWebAssemblyAsmPrinter) \
+     X(LLVMInitializeWebAssemblyTarget) X(LLVMInitializeWebAssemblyTargetInfo) X(LLVMInitializeWebAssemblyTargetMC) \
+     X(LLVMInt1TypeInContext) X(LLVMInt32TypeInContext) X(LLVMInt64TypeInContext) X(LLVMInt8TypeInContext) \
+     X(LLVMIsABlockAddress) X(LLVMIsAConstantInt) X(LLVMIsAFunction) X(LLVMIsAGlobalValue) X(LLVMIsDeclaration) \
+@@ -72,13 +73,15 @@
+ 
+ // Where each fn stands: in `avra_llvm_first`, which loads LLVM and fills every one, until a call has been made.
+ void avra_llvm_first(void);
+-#define STANDS_AT(fn) __attribute__((used, visibility("hidden"))) void* at_##fn = (void*)avra_llvm_first;
++#define STANDS_AT(fn) STANDS_AT_(fn)
++#define STANDS_AT_(fn) __attribute__((used, visibility("hidden"))) void* at_##fn = (void*)avra_llvm_first;
+ LLVM_CALLED(STANDS_AT)
+ 
+ // Each fn under LLVM's own name, going to where it stands. The address of its place rides a register no argument is in, so
+ // the first call can be taken up again once it is filled.
+ #if defined(__aarch64__)
+-#define GOES_ON(fn) ".globl " NAMED(#fn) "\n" HIDDEN(#fn) ".p2align 2\n" NAMED(#fn) ":\n" \
++#define GOES_ON(fn) GOES_ON_(fn)
++#define GOES_ON_(fn) ".globl " NAMED(#fn) "\n" HIDDEN(#fn) ".p2align 2\n" NAMED(#fn) ":\n" \
+     ADDRESS("x17", "at_" #fn) "ldr x16, [x17]\n br x16\n"
+ __asm__(".text\n" LLVM_CALLED(GOES_ON)
+     ".globl " NAMED("avra_llvm_first") "\n" HIDDEN("avra_llvm_first") ".p2align 2\n" NAMED("avra_llvm_first") ":\n"
+@@ -90,7 +93,8 @@
+     "ldp x8, x17, [sp, #80]\n ldp x6, x7, [sp, #64]\n ldp x4, x5, [sp, #48]\n ldp x2, x3, [sp, #32]\n ldp x0, x1, [sp, #16]\n"
+     "ldp x29, x30, [sp], #224\n ldr x16, [x17]\n br x16\n");
+ #elif defined(__x86_64__)
+-#define GOES_ON(fn) ".globl " NAMED(#fn) "\n" HIDDEN(#fn) ".p2align 4\n" NAMED(#fn) ":\n" \
++#define GOES_ON(fn) GOES_ON_(fn)
++#define GOES_ON_(fn) ".globl " NAMED(#fn) "\n" HIDDEN(#fn) ".p2align 4\n" NAMED(#fn) ":\n" \
+     "leaq " NAMED("at_" #fn) "(%rip), %r11\n jmpq *(%r11)\n"
+ __asm__(".text\n" LLVM_CALLED(GOES_ON)
+     ".globl " NAMED("avra_llvm_first") "\n" HIDDEN("avra_llvm_first") ".p2align 4\n" NAMED("avra_llvm_first") ":\n"
+@@ -142,7 +146,8 @@
+     void* library = dlopen(SHARED_LLVM, RTLD_NOW | RTLD_LOCAL);
+     if (!library) unloadable(dlerror());
+     same_version(library);
+-#define FILLED(fn) __atomic_store_n(&at_##fn, held_by(library, #fn), __ATOMIC_RELEASE);
++#define FILLED(fn) FILLED_(fn)
++#define FILLED_(fn) __atomic_store_n(&at_##fn, held_by(library, #fn), __ATOMIC_RELEASE);
+     LLVM_CALLED(FILLED)
+ }
+ 
+diff --git a/packages/std-native/src/tests/llvm_load_spec.av b/packages/std-native/src/tests/llvm_load_spec.av
+index 1e40aab..a54ab0d 100644
+--- a/packages/std-native/src/tests/llvm_load_spec.av
++++ b/packages/std-native/src/tests/llvm_load_spec.av
+@@ -1,6 +1,6 @@
+ // LLVM is loaded by the first call into it: what that call carries arrives, however many make it at once, and an LLVM that
+ // cannot be used is refused in words.
+-use @std.io.{env, env_or, make_dirs, read_text, this_process, write_text}
++use @std.io.{env, env_or, make_dirs, this_process, write_text}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Exit, Outcome, Output, cmd, tool_at}
+ use @std.test.{same}
+@@ -99,31 +99,28 @@ fn same_version(at: string) -> bool { library_of(at, "LLVM_VERSION_MAJOR") }
+ 
+ fn no_library(_at: string) -> bool { true }
+ 
+-/// The names the loader lists.
++/// What stands before a fn's name in the name of its place in the loader.
++const PLACE: string = "at_"
++
++/// The names the loader lists, as its object holds a place for each: a name this machine's LLVM gives is spelled by a macro.
+ fn listed() -> List<string> {
+-    let text = read_text(LOADER) catch { return [] }
+-    [p.split(")")[0] for p in text.split(" X(").drop(1)]
++    [n.substring(PLACE.length, n.length) for n in symbols(LOADER, "-g") if n.starts_with(PLACE)]
+ }
+ 
+-/// The names of LLVM's the C that writes objects asks for — its object unoptimized, so what only another platform reaches
+-/// is among them — but the version, which the loader answers.
++/// The names of LLVM's the C that writes objects asks for, but the version, which the loader answers.
+ fn asked() -> List<string> {
+-    let object = joined_path(scratch("asked"), "writer.o")
++    [n for n in symbols("src/c/llvm_wrapper.c", "-u") if n.starts_with("LLVM") && n != "LLVMGetVersion"]
++}
++
++/// The names `nm` says under `which` of the object of `source` — unoptimized, so what only another platform reaches is among
++/// them; what clang said where it made none.
++fn symbols(source: string, which: string) -> List<string> {
++    let object = joined_path(scratch("symbols"), "made.o")
+     let made = clang(
+-        [
+-            "-O0",
+-            "-c",
+-            "src/c/llvm_wrapper.c",
+-            "-I../../runtime",
+-            "-DAVRA_HOT_LEAVES=\"none\"",
+-            "-o",
+-            object,
+-        ],
++        ["-O0", "-c", source, "-I../../runtime", "-DAVRA_HOT_LEAVES=\"none\"", "-o", object],
+     )
+     if !(made.exit is .Clean) { return [made.out.stderr] }
+-    let lines = finished(cmd(tool_at("nm", "/usr/bin/nm"), ["-u", object])).out.stdout.split("\n")
+-    let names = [unmarked(l.split(" ").last() ?? "") for l in lines]
+-    [n for n in names if n.starts_with("LLVM") && n != "LLVMGetVersion"]
++    [unmarked(l.split(" ").last() ?? "") for l in finished(cmd(tool_at("nm", "/usr/bin/nm"), [which, object])).out.stdout.split("\n")]
+ }
+ 
+ /// `name` as C spells it: Mach-O writes a `_` before each.

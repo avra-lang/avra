@@ -1,0 +1,167 @@
+diff --color -ru a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+--- a/packages/avra3/src/main.av	2026-12-11 01:04:49
++++ b/packages/avra3/src/main.av	2026-12-11 01:04:50
+@@ -215,8 +215,9 @@
+     let _ = in_force().compacting()
+     let absent = store.absent()
+     let lost = store.lost_files()
++    let kept_lost = if lost == 0 { 0 } else { store.kept_files_lost() }
+     println(
+-        "${at.of}: ${lost} blobs recorded whose file is gone, ${store.kept_files_lost()} of them kept; ${store.stray_files()} files no record names; ${absent} records kept frontiers reach lie nowhere",
++        "${at.of}: ${lost} blobs recorded whose file is gone, ${kept_lost} of them kept; ${store.stray_files()} files no record names; ${absent} records kept frontiers reach lie nowhere",
+     )
+     for f in if absent > 0 { in_force().frontiers_told() } else { [] } {
+         if f.missing > 0 {
+diff --color -ru a/packages/std-engine/src/c/std_engine_hashes.c b/packages/std-engine/src/c/std_engine_hashes.c
+--- a/packages/std-engine/src/c/std_engine_hashes.c	2026-12-11 01:04:49
++++ b/packages/std-engine/src/c/std_engine_hashes.c	2026-12-11 01:04:49
+@@ -1,5 +1,7 @@
+ /* A SET OF HASHES: 16-byte slots under open addressing, grown at half full. An all-zero slot is empty, so the
+-   all-zero hash is held by a flag of its own and walked at index `cap`. */
++   all-zero hash is held by a flag of its own and walked at index `cap`.
++   A hash is put by its low word, as the store's tables put it, and the set is walked by `walked_at`: so what is looked up
++   as the set is walked goes over each of those tables once, a block after a block, however many slots it has. */
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -7,7 +9,7 @@
+ typedef struct { uint64_t* slots; int64_t cap, count, zero; } Hashes;
+ 
+ static int64_t spot(const Hashes* m, uint64_t high, uint64_t low) {
+-    int64_t i = (int64_t)((low ^ (high * 0x9E3779B97F4A7C15ull)) & (uint64_t)(m->cap - 1));
++    int64_t i = (int64_t)(low & (uint64_t)(m->cap - 1));
+     while (m->slots[2 * i] | m->slots[2 * i + 1]) {
+         if (m->slots[2 * i] == high && m->slots[2 * i + 1] == low) return i;
+         i = (i + 1) & (m->cap - 1);
+@@ -15,6 +17,17 @@
+     return i;
+ }
+ 
++/* How many slots lie together in the order a set is walked, as a power of two: 2 MB of a store's table. */
++enum { BLOCK = 16 };
++
++/* The slot walked `i`th: the slots of a block in turn, the blocks by their numbers' bits turned round. A table of fewer
++   slots takes the low bits of a slot for its own, so the sets' blocks that fall in one block of it are walked together. */
++static int64_t walked_at(const Hashes* m, int64_t i) {
++    int64_t block = 0;
++    for (int64_t left = i >> BLOCK, all = m->cap >> BLOCK; all > 1; all >>= 1, left >>= 1) block = block << 1 | (left & 1);
++    return block << BLOCK | (i & (((int64_t)1 << BLOCK) - 1));
++}
++
+ static void grown(Hashes* m) {
+     Hashes next = { calloc((size_t)m->cap * 4, sizeof(uint64_t)), m->cap * 2, m->count, m->zero };
+     if (!next.slots) abort();
+@@ -73,21 +86,21 @@
+     return m->count + m->zero;
+ }
+ 
+-/* The first index at or past `i` holding a mark, `cap` for the all-zero hash; -1 past the last. */
++/* The first place of the walk at or past `i` holding a mark, `cap` for the all-zero hash; -1 past the last. */
+ int64_t avra_engine_hashes_next(void* p, int64_t i) {
+     Hashes* m = p;
+-    for (; i < m->cap; i++) if (m->slots[2 * i] | m->slots[2 * i + 1]) return i;
++    for (int64_t at; i < m->cap; i++) if (at = walked_at(m, i), m->slots[2 * at] | m->slots[2 * at + 1]) return i;
+     return i == m->cap && m->zero ? m->cap : -1;
+ }
+ 
+ int64_t avra_engine_hashes_high(void* p, int64_t i) {
+     Hashes* m = p;
+-    return i == m->cap ? 0 : (int64_t)m->slots[2 * i];
++    return i == m->cap ? 0 : (int64_t)m->slots[2 * walked_at(m, i)];
+ }
+ 
+ int64_t avra_engine_hashes_low(void* p, int64_t i) {
+     Hashes* m = p;
+-    return i == m->cap ? 0 : (int64_t)m->slots[2 * i + 1];
++    return i == m->cap ? 0 : (int64_t)m->slots[2 * walked_at(m, i) + 1];
+ }
+ 
+ void avra_engine_hashes_freed(void* p) {
+diff --color -ru a/packages/std-engine/src/c/std_engine_store.c b/packages/std-engine/src/c/std_engine_store.c
+--- a/packages/std-engine/src/c/std_engine_store.c	2026-12-11 01:04:49
++++ b/packages/std-engine/src/c/std_engine_store.c	2026-12-11 01:04:49
+@@ -2050,30 +2050,34 @@
+ 
+ void avra_engine_store_turn_ended(int64_t turn) { if (turn >= 0) flock((int)turn, LOCK_UN); }
+ 
++/* The big blobs met as a segment's records are gone over, each once, and how many have no file: only those kept where
++   `kept`. */
++typedef struct { Store* s; Table seen; int64_t lost, kept; } Lost;
++
++/* A big blob's record is a header and no more, so no other is read. */
++static int record_lost(void* with, Slot v, int64_t size) {
++    Lost* c = with;
++    Store* s = c->s;
++    int64_t kind, k = c->kept ? live_from(s, v.at) : 0, told = c->seen.used;
++    if (size != HEADER || (c->kept && (k == s->live_count || s->live[k] != v.at))) return 0;
++    if (pread(segment_fd(&s->segments[slot_segment(v)]), &kind, 8, slot_offset(v) + 8) != 8 || kind != OWN_FILE) return 0;
++    table_put(&c->seen, (Slot){ v.high, v.low, 0, 0 });
++    if (c->seen.used == told) return 0;
++    char file[1100];
++    blob_path(s, v.high, v.low, file, sizeof file);
++    c->lost += access(file, F_OK) != 0;
++    return 0;
++}
++
+ /* How many big blobs the segments standing record whose file is gone, only those last told to be kept where `kept`: of
+    these a whole store has none. Nothing is written. */
+ int64_t avra_engine_store_files_lost(void* p, int64_t kept) {
+     Store* s = p;
+     if (kept) live_counted(s);
+-    Table seen = { 0 };
+-    int64_t lost = 0;
+-    for (int64_t i = 0; i < s->count; i++) {
+-        Segment* g = &s->segments[i];
+-        segment_mapped(g);
+-        for (int64_t at = 0, size; !g->gone && (size = record_size(g, at)); at += size) {
+-            int64_t high = word(g->map + at + 16), low = word(g->map + at + 24), told = seen.used;
+-            if (word(g->map + at + 8) != OWN_FILE) continue;
+-            int64_t k = kept ? live_from(s, slot_at(i, at)) : 0;
+-            if (kept && (k == s->live_count || s->live[k] != slot_at(i, at))) continue;
+-            table_put(&seen, (Slot){ high, low, 0, 0 });
+-            if (seen.used == told) continue;
+-            char file[1100];
+-            blob_path(s, high, low, file, sizeof file);
+-            lost += access(file, F_OK) != 0;
+-        }
+-    }
+-    free(seen.slots);
+-    return lost;
++    Lost c = { .s = s, .kept = kept };
++    for (int64_t i = 0; i < s->count; i++) if (!s->segments[i].gone) records_gone_over(s, i, record_lost, &c);
++    free(c.seen.slots);
++    return c.lost;
+ }
+ 
+ /* The octets the files in `dir` hold. */
+diff --color -ru a/packages/std-engine/src/tests/hashes_spec.av b/packages/std-engine/src/tests/hashes_spec.av
+--- a/packages/std-engine/src/tests/hashes_spec.av	2026-12-11 01:04:50
++++ b/packages/std-engine/src/tests/hashes_spec.av	2026-12-11 01:04:50
+@@ -22,6 +22,27 @@
+         set.freed()
+         verdict
+     }
++    then "a set of more slots than are walked together gives each mark once" {
++        let set = hashes()
++        let many = 100000
++        for n in 0..many { set.mark(hash_of_words(n * 7919, n * 65537)) }
++        let walked: Cell<int> = Cell.new(0)
++        let again = hashes()
++        set.each(
++            (h) -> {
++                walked.set(walked.get() + 1)
++                again.mark(h)
++            },
++        )
++        let verdict = facts(
++            {
++                "walked once each": walked.get() == many,
++                "each another": again.count() == many,
++            },
++        )
++        for s in [set, again] { s.freed() }
++        verdict
++    }
+     then "a pair is marked apart from its halves and from its reverse" {
+         let set = hashes()
+         let a = hash("a".bytes())

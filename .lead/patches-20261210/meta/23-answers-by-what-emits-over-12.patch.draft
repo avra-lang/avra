@@ -1,0 +1,394 @@
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index 56eb51f..881af57 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -29,6 +29,7 @@ use @std.io.{env, make_dirs, read_text, removed_tree, this_process, write_text}
+ use @std.path.{joined_path}
+ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+ use @std.engine.hash.{hash}
++use @std.meta.{code_hash}
+ use @std.process.{
+     Command,
+     Env,
+@@ -44,9 +45,9 @@ use @std.process.{
+ use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
+ 
+ /// The runner the package at `root` answers its generators by, over the std root `std`, its tools built by the compiler
+-/// whose code `by` names: a tool for each package whose
++/// whose code `by` names, a program made of their code as `emits` says and what it answers read by the code here: a tool for each package whose
+ /// generators are asked — none inside a tool, whose own build uses what is written alone, so no tool asks for one.
+-export fn runner(root: string, std: string, by: string) -> AvraRunner? {
++export fn runner(root: string, std: string, by: string, emits: fn() -> string) -> AvraRunner? {
+     if env(IN_TOOL) != null { return null }
+     let maker = ToolMaker {
+         root: root,
+@@ -57,6 +58,7 @@ export fn runner(root: string, std: string, by: string) -> AvraRunner? {
+         by: by,
+         run: (asks, known) -> maker.made(asks, known),
+         codes: (calls) -> maker.codes(calls),
++        emits: () -> "${emits()} ${code_hash(tool_ran) ?? by}",
+     }
+ }
+ 
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 3bfb69c..551d24c 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -17,7 +17,15 @@ use @std.native.{host_kept_words, units_kept, unreached_dropped}
+ use @std.path.{joined_path}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{ProgramUnit, codes_object, hash_fns, home_objects, objects_ahead, unit_object}
++use objects.{
++    ProgramUnit,
++    codes_object,
++    emitted_by,
++    hash_fns,
++    home_objects,
++    objects_ahead,
++    unit_object,
++}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -48,6 +56,16 @@ type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<
+ @question
+ export fn image(package: string, kind: LinkKind) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package, kind)) }
+ 
++/// What the generators of `package`'s program owe, worked out at once.
++export fn generators_owed_ahead(package: string) {
++    let entry? = manifest_text(package, "bin", "path") else { return }
++    AvraPackage { name: package }.makers_ahead(parts_at(entry))
++}
++
++/// What makes a program of code here: what emits a unit, and the runtime each links.
++@question
++export fn programs_made_by() -> string { "${emitted_by()} ${runtime_c().held()}" }
++
+ /// The objects an image of `package`'s program owes, worked out at once where it is not held: whether a kept image stands
+ /// is told by asking what it read in order, which would make them one after another.
+ export fn objects_owed_ahead(package: string, kind: LinkKind) {
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index cc6ffc6..19a280b 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -19,7 +19,16 @@ use @std.engine.store.{
+ use @std.cli.{argv}
+ use @std.io.{env, read_text, write_text}
+ use @std.link.{LINK_PACKAGE, LinkKind}
+-use image.{RUNTIME, STANDS_ALONE, image, laid_again, objects_owed_ahead, outgrown}
++use image.{
++    RUNTIME,
++    STANDS_ALONE,
++    generators_owed_ahead,
++    image,
++    laid_again,
++    objects_owed_ahead,
++    outgrown,
++    programs_made_by,
++}
+ use @std.meta.{code_hash}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+@@ -32,6 +41,7 @@ use times.{BuildTimes}
+ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     let me = placed(dir, std)?
+     if shown != null { return .Ok(made_shown(shown!)) }
++    generators_owed_ahead(me.name)
+     objects_owed_ahead(me.name, link_kind())
+     match image(me.name, link_kind()) {
+         .Ok(at) -> .Ok(in_force().on_disk(at)!),
+@@ -128,7 +138,7 @@ fn over_store<T>(
+     }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     // its tools are built by all of this command, the runner among it, so they are named by the whole of it
+-    ctx generating = runner(dir, std, code_hash(ran) ?? "${now_ns()}")
++    ctx generating = runner(dir, std, code_hash(ran) ?? "${now_ns()}", programs_made_by)
+     in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
+     let answer = asked()
+     in_force()
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index 2c6f707..2cd14cf 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -14,6 +14,7 @@ use @std.engine.hash.{EngineHash, hash, hash_of_words}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, make_dirs, read_bytes, removed_tree, renamed, this_process}
+ use @std.ir.{BoxKind, Ins, Layout, Reg}
++use @std.meta.{code_hash}
+ use @std.native.{
+     Body,
+     Lowered,
+@@ -28,6 +29,7 @@ use @std.native.{
+ use @std.path.{joined_path}
+ use @std.process.at_once.{processes_at_once}
+ use @std.program.saved_derive.{Saved}
++use @std.time.{now_ns}
+ 
+ /// The level a unit's object is optimized at.
+ const OPT: int = 2
+@@ -189,14 +191,7 @@ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+ fn object_of(m: UnitModule) -> Result<UnitObject, string> {
+     let made_by = emission()
+     let draft = draft_of("unit.bc")
+-    let failure = emit_bitcode(
+-        m.lowered,
+-        emit_index(m.lowered),
+-        draft,
+-        m.owned,
+-        BuildTarget.Host,
+-        m.carried,
+-    )
++    let failure = written(m, draft)
+     if failure != null { fail unkept(failure!) }
+     // LICENSED input.tool_run: the bitcode this build wrote this moment, named by its own hash
+     let bytes = read_bytes(draft) catch { fail unkept("the bitcode at `${draft}` does not read") }
+@@ -212,15 +207,34 @@ fn object_of(m: UnitModule) -> Result<UnitObject, string> {
+     object
+ }
+ 
++/// WHAT EMITS A UNIT, as one print: the code that places a module's memory and writes it, the code that compiles that, both
++/// with all they reach, and what LLVM and the environment make of it. Another compiler that says it alike emits alike.
++@question
++export fn emitted_by() -> string {
++    let by = [code_hash(written), code_hash(compiled), code_hash(writes_no_cell)]
++    if by.any(it == null) { not_kept() }
++    "${by.map(it ?? "${now_ns()}").join(" ")} ${emission()}"
++}
++
++/// The module `m`, its memory placed, written as bitcode at `path`: why not, where it was not.
++fn written(m: UnitModule, path: string) -> string? {
++    let placed = memory(m.lowered)
++    let whole = placed with { fns: placed.fns.concat(m.named) }
++    emit_bitcode(whole, emit_index(whole), path, m.owned, BuildTarget.Host, m.carried)
++}
++
++/// The bitcode at `path` compiled to the object `object`: why not, where it was not.
++fn compiled(path: string, object: string) -> string? { object_of_bitcode(path, object, OPT, BuildTarget.Host) }
++
+ /// `why` an object was not made, never kept: what would lift it is nothing it read.
+ fn unkept(why: string) -> string {
+     not_kept()
+     why
+ }
+ 
+-/// A unit's module as the back end reads it: its own body, the bodies it carries, and every other it names by its face
+-/// alone; which of them it defines, and where those it carries stand.
+-type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
++/// A unit's module as the back end reads it: its own body and the bodies it carries, and every other it names, `named`, by
++/// its face alone; which of them it defines, and where those it carries stand.
++type UnitModule = { lowered: Lowered, named: List<Body> = [], owned: Owned, carried: List<int> }
+ 
+ fn module_of(u: ProgramUnit) -> UnitModule {
+     let own = u.heard()
+@@ -233,17 +247,15 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+     for c in codes { for n in c.hashes { if !stubs.has(n) { stubs.set(n, hash_body(n, [])) } } }
+     for c in codes { for n, at in c.named { if !stubs.has(n) { stubs.set(n, stub_of(unit_face(u.beside(at)))) } } }
+     let entry = u.at == null
+-    let placed = memory(
+-        Lowered {
++    let first = if entry { 0 } else { 1 }
++    UnitModule {
++        lowered: Lowered {
+             fns: if entry { bodies.drop(1) } else { bodies }.concat(stubs.values().drop(known)),
+             entry: if entry { bodies[0] with { name: ENTRY } } else { no_entry() },
+             externs: hosted_rows(codes.map(it.unit)),
+             statics: statics_of(codes.map(it.unit)),
+         },
+-    )
+-    let first = if entry { 0 } else { 1 }
+-    UnitModule {
+-        lowered: placed with { fns: placed.fns.concat(stubs.values().drop(known)) },
++        named: stubs.values().drop(known),
+         owned: if entry { Owned.At([], true) } else { Owned.At([0], false) },
+         carried: [first + i for i in 0..carried.length],
+     }
+@@ -256,7 +268,7 @@ export fn codes_object(package: string, entry: string) -> Result<UnitObject, str
+     let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry)]
+     object_of(
+         UnitModule {
+-            lowered: memory(Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] }),
++            lowered: Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] },
+             owned: Owned.At([i for i in 0..bodies.length], false),
+             carried: [],
+         },
+@@ -352,7 +364,7 @@ const CARRIED_SIZE: int = 64
+ @question
+ fn module_object(print: UnitPrint) -> Result<UnitObject, string> {
+     let object = draft_of("unit.o")
+-    let failure = object_of_bitcode(bitcode_at(print), object, OPT, BuildTarget.Host)
++    let failure = compiled(bitcode_at(print), object)
+     if failure != null { fail unkept(failure!) }
+     let blob? = in_force().kept_draft(object) else { fail unkept("the object at `${object}` was not kept") }
+     UnitObject { high: blob.high, low: blob.low }
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 36de7ae..da29c0e 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -134,9 +134,11 @@ export type AvraRunner = {
+     /// What builds its tools: another may build one that answers otherwise.
+     by: string,
+     run: fn(List<AvraGeneratorAsk>, List<AvraGeneratorAsk>) -> List<AvraGenerated>,
+-    /// The code each of the calls handed over reaches in a tool, as one hash each: none for a call whose tool does not
+-    /// stand.
++    /// The code each of the calls handed over reaches in a tool, and the code that hands it its asks, as hashes: none for
++    /// a call whose tool does not stand.
+     codes: fn(List<AvraToolCall>) -> List<string?>,
++    /// What makes a program of a tool's code: the same code made by another may do otherwise.
++    emits: fn() -> string = () -> "",
+ }
+ 
+ /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
+@@ -176,9 +178,17 @@ impl AvraGeneratorAsk {
+     fn makers_read() -> bool {
+         if !generators_run() { return false }
+         let _ = call_of(self)?.code()
++        let _ = self.handed()
+         true
+     }
+ 
++    /// What its tool is handed, as text: read by what it makes, so a compiler that writes it alike asks nothing again.
++    @question
++    fn handed() -> string {
++        let h? = handed_by(self) else { return "" }
++        [self.file, h.site].concat(h.types).concat(h.keys).concat(h.fns).join("\n")
++    }
++
+     /// `made` settled as `answer`, made beside other asks: written as `made` writes its own, read as `made` reads.
+     fn settled(answer: AvraGenerated) {
+         in_force()
+@@ -209,15 +219,18 @@ export fn generated_ahead(asks: List<AvraGeneratorAsk>) {
+ impl AvraToolCall {
+     /// The code the call reaches in a tool, as one hash: worked out again where a written file of a package its tool may
+     /// read moves, and the hash it was where that moved nothing the call reaches — no line's place among what it says.
+-    /// Where no tool says it, what those files hold. Beside it what builds the tool, so what one compiler's tool made is never
+-    /// read for another's.
++    /// Where no tool says it, what those files hold.
++    /// Beside it what makes a program of that code, so a tool that would do otherwise under another compiler is another's;
++    /// what no tool says the code of is the whole compiler's. Another compiler asks each again, and one that says it alike
++    /// moves nothing that read it.
+     @question
+     fn code() -> string { self.code_or_read((ctx.generating!.codes)([self]).first() ?? null) }
+ 
+     /// `said`, else what the written files its tool may read hold: both read alike, so what is kept reads the same files.
+     fn code_or_read(said: string?) -> string {
+         let read = AvraPackage { name: self.generator.module.package }.tool_print()
+-        "${generators_by()} ${said ?? read}"
++        let by = generators_by()
++        if said == null { "${by} ${read}" } else { "${(ctx.generating!.emits)()} ${said!}" }
+     }
+ 
+     /// `code` settled as what a tool over many calls said, `said`.
+@@ -264,9 +277,21 @@ impl AvraPackage {
+     /// The generators every file a reader of the parts `parts` of this package reads asks, worked out at once before any
+     /// companion is read: asks are read from written files alone, so all are known first.
+     fn made_ahead(parts: List<AvraPart>) {
+-        generated_ahead(
+-            [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f)],
+-        )
++        generated_ahead(self.asks_in(parts))
++    }
++
++    /// Each call those generators are asked by.
++    @question
++    fn calls_in(parts: List<AvraPart>) -> List<AvraToolCall> { calls_made(self.asks_in(parts)) }
++
++    /// What they ask, once each file's asks are read.
++    fn asks_in(parts: List<AvraPart>) -> List<AvraGeneratorAsk> { [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f)] }
++
++    /// `made_ahead` where the code of one of those calls may have moved: what a build reads of them stands or not is told
++    /// by asking each in turn, which would make them one after another.
++    fn makers_ahead(parts: List<AvraPart>) {
++        if generators_run() &&
++            self.calls_in(parts).any((c) -> !in_force().held_here(AvraToolCall_code_question(c))) { self.made_ahead(parts) }
+     }
+ 
+     /// Each package a reader of the parts `parts` of this package reads, the prelude among them, reached
+@@ -727,8 +752,8 @@ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string?
+ /// The variable naming the file a tool reads its asks from.
+ export const TOOL_ASKS: string = "AVRA_TOOL_ASKS"
+ 
+-/// The variable naming the file a tool writes the code each of its calls reaches to, a line each: one it names none by
+-/// reads its asks.
++/// The variable naming the file a tool writes the code each of its calls reaches to, a line each, the code that hands a
++/// call its ask beside it: one it names none by reads its asks.
+ export const TOOL_CODES: string = "AVRA_TOOL_CODES"
+ 
+ /// The program of a tool holding every call the asks `known` make, whatever it is then asked: one of them asked again is
+@@ -819,8 +844,6 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
+         [c.as_fn(i, "g${generators.index_of(c.generator)}") for i, c in calls].join("\n\n"),
+         "",
+         "fn made(ask: Asked) -> Result<string, string> {",
+-        "    avra_types_given(ask.types)",
+-        "    avra_fns_given(ask.keys, ask.fns)",
+         "    match ask.call {",
+         (0..calls.length).map((i) -> "        ${i} -> call_${i}(ask.site)").join("\n"),
+         "        _ -> .Err(\"this tool holds no call \${ask.call}\")",
+@@ -829,7 +852,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
+         "",
+         TOOL_ANSWERED,
+         "",
+-        "fn asked(at: string) {",
++        "fn asked(at: string, made: fn(Asked) -> Result<string, string>) {",
+         "    let written = read_text(at) catch e -> {",
+         "        avra_trap(e.describe().message)",
+         "        \"\"",
+@@ -837,13 +860,17 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
+         "    let asks = asks_in(written)",
+         "    while asks.more() {",
+         "        let ask = asks.next()",
++        "        avra_types_given(ask.types)",
++        "        avra_fns_given(ask.keys, ask.fns)",
+         "        answered(ask.made, ask.refused, made(ask))",
+         "    }",
+         "}",
+         "",
++        "fn said(call: string?, asked: string?) -> string { if call == null || asked == null { \"\" } else { \"\${call!} \${asked!}\" } }",
++        "",
+         "let codes = env(\"${TOOL_CODES}\")",
+-        "if codes == null { asked(env(\"${TOOL_ASKS}\")!) } else {",
+-        "    let _ = write_text(codes!, [${(0..calls.length).map((i) -> "code_hash(call_${i}) ?? \"\"").join(", ")}].join(\"\\n\")) catch \"\"",
++        "if codes == null { asked(env(\"${TOOL_ASKS}\")!, made) } else {",
++        "    let _ = write_text(codes!, [${(0..calls.length).map((i) -> "said(code_hash(call_${i}), code_hash(asked))").join(", ")}].join(\"\\n\")) catch \"\"",
+         "}",
+         "",
+     ]
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 3c1f3ba..6efd5be 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -794,6 +794,34 @@ spec "generated — a generator is known by the code its call reaches" {
+     then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
+ }
+ 
++/// How many asks and texts the generators of `app`'s program make in an engine of its own over `store`, by a runner a
++/// compiler `by` built that makes programs as `emits` says, each call's code `code`, making `made`.
++fn made_under(store: EngineMemoryStore, by: string, emits: string, code: string, made: string) -> string {
++    ctx engine = Engine.opened(store, definitions())
++    let heard: Cell<List<string>> = Cell.new([])
++    ctx generating = hearing(heard, (_a) -> AvraGenerated.Made([made])) with { by: by, codes: (calls) -> calls.map((_c) -> code), emits: () -> emits }
++    listed(MAIN_TEXT)
++    APP.makers_ahead([AvraPart.Package])
++    let texts = APP
++        .asks(AvraSourceFile.Written("src/t.av"))
++        .map(it.ask.made().texts().join(""))
++        .join(" ")
++    "${heard.get().length} ${texts}"
++}
++
++/// What a second compiler makes over the store a first one filled, the first making `type A`, the second `type B`.
++fn made_second(by: string, emits: string, code: string) -> string {
++    let store = memory_store()
++    let _ = made_under(store, "one", "e", "c", "type A = {}")
++    made_under(store, by, emits, code, "type B = {}")
++}
++
++spec "generated — what one compiler's tools made, read by another" {
++    then "another compiler that makes programs alike asks nothing again" { same(made_second("two", "e", "c"), "0 type A = {}") }
++    then "one that emits otherwise asks again" { same(made_second("two", "f", "c"), "1 type B = {}") }
++    then "one whose call reaches other code asks again" { same(made_second("two", "e", "d"), "1 type B = {}") }
++}
++
+ /// What a generator makes of an item where it makes nothing.
+ fn nothing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([]) }
+ 

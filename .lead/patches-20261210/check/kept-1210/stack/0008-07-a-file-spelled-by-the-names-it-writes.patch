@@ -1,0 +1,210 @@
+From c1635a1559a9f11bb44060c3b934655b55f1812a Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 15:41:05 -0800
+Subject: [PATCH 08/12] 07-a-file-spelled-by-the-names-it-writes
+
+---
+ packages/std-avra/src/names.av              | 23 ++++++++++
+ packages/std-avra/src/package.av            | 27 ++++++++++--
+ packages/std-avra/src/tests/package_spec.av | 48 +++++++++++++++++++++
+ packages/std-avra/src/types.av              | 23 +++++++---
+ 4 files changed, 112 insertions(+), 9 deletions(-)
+
+diff --git a/packages/std-avra/src/names.av b/packages/std-avra/src/names.av
+index e85a38e63a..87adccedbf 100644
+--- a/packages/std-avra/src/names.av
++++ b/packages/std-avra/src/names.av
+@@ -136,3 +136,26 @@ export fn floored(n: AvraNamed) -> AvraVoice {
+ 
+ /// The remedy for a name nothing answers: a declaration, or the `use` that brings one.
+ export fn unbrought(name: string) -> string { "declare `${name}`, or `use` the module that exports it" }
++
++/// Each name the source `text` may write, once: every run of the bytes a name is made of, and each part of one between
++/// its `$`s — wherever it stands, a text's holes among them, so it never misses one.
++export fn names_in(text: string) -> List<string> {
++    let b = text.bytes()
++    mut out: Map<string, bool> = {}
++    mut from = 0
++    for i in 0..b.length + 1 {
++        if i < b.length && name_byte(b.at(i)) { continue }
++        if i > from {
++            let run = text.substring(from, i)
++            out.set(run, true)
++            if run.contains("\$") { for part in run.split("\$") { out.set(part, true) } }
++        }
++        from = i + 1
++    }
++    out.keys()
++}
++
++/// Whether `b` is a byte of a name: a letter, a digit, `_`, the `$` a moved name holds, or any byte past ASCII.
++fn name_byte(b: int) -> bool {
++    b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 95 || b == 36 || b > 127
++}
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 4c30535a39..ca23e90f27 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -126,7 +126,7 @@ use items.{
+ }
+ use idioms.{AvraIdiomFound, AvraIdiomRows, avra_idioms}
+ use layouts.{LIST}
+-use names.{AVRA_SCOPING, OWNED}
++use names.{AVRA_SCOPING, OWNED, names_in}
+ use walks.{walked}
+ use types.{
+     directory_of,
+@@ -693,7 +693,21 @@ impl AvraPackage {
+ 
+     /// The file `file` as its package reads it, each type name it sees spelled as the one type it names.
+     @question
+-    fn placed(file: AvraSourceFile) -> AvraSurface { self.placing(self.marked(file), parts_at(file.path())) }
++    fn placed(file: AvraSourceFile) -> AvraSurface { placed_in(self.marked(file), self.naming(parts_at(file.path())), self.names_written(file)) }
++
++    /// Each name the file `file` may write, once: it stands where an edit writes no name the file did not.
++    @question
++    fn names_written(file: AvraSourceFile) -> List<string> {
++        self
++            .item_texts(file, self.words(file))
++            .values()
++            .flat_map((t) -> self.text_names(t))
++            .distinct()
++    }
++
++    /// Each name the item text `text` may write, once, kept by its text.
++    @question
++    fn text_names(text: string) -> List<string> { names_in(text) }
+ 
+     /// The surface `s`, of a file reading the parts `parts` of this package, with each type name it sees spelled as the
+     /// one type it names.
+@@ -1102,7 +1116,12 @@ impl AvraPackage {
+     fn by_name(parts: List<AvraPart>) -> Map<string, List<AvraFaceAt>> { faces_by_name(self.files_in(parts), self.placed) }
+ 
+     /// The declarations of the name `n` the files of the parts `parts` hold, each the surface of its one face.
+-    fn named(n: string, parts: List<AvraPart>) -> List<AvraSurface> { [faced(self.placed(a.file), a.at) for a in self.by_name(parts).get(n) ?? []] }
++    fn named(n: string, parts: List<AvraPart>) -> List<AvraSurface> { [faced(self.placed(a.file), a.at) for a in self.faces_named(n, parts)] }
++
++    /// Where the name `n` is declared in the files of the parts `parts`: one answer a name, so a name come or gone moves
++    /// what reads that name alone.
++    @question
++    fn faces_named(n: string, parts: List<AvraPart>) -> List<AvraFaceAt> { self.by_name(parts).get(n) ?? [] }
+ 
+     /// The declarations of the name `n` in the package `package` — this one where it names none — read where the parts
+     /// `parts` of this package are: another's files outside its tests.
+@@ -2003,7 +2022,7 @@ impl AvraPackage {
+     /// value's, typed in its own definition — none where no const of that name is declared so.
+     @question
+     fn unwritten(name: string, parts: List<AvraPart>) -> AvraScheme? {
+-        let declaring = (self.by_name(parts).get(name) ?? []).map(it.file)
++        let declaring = self.faces_named(name, parts).map(it.file)
+         for at in [f for i, f in declaring if declaring.index_of(f) == i] {
+             let pieces = self.pieces(at)
+             for i, faces in self.item_faces(at) {
+diff --git a/packages/std-avra/src/tests/package_spec.av b/packages/std-avra/src/tests/package_spec.av
+index 18896a48ae..c4f586eccd 100644
+--- a/packages/std-avra/src/tests/package_spec.av
++++ b/packages/std-avra/src/tests/package_spec.av
+@@ -832,3 +832,51 @@ spec "package — a name is asked one at a time" {
+         )
+     }
+ }
++
++spec "package — a file is spelled by the names it writes" {
++    then "a fn added beside a file that never writes its name moves nothing the file sees" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx.engine.buffered(file("src/b.av"), "fn two() -> int { one() }\n")
++        ctx.engine.buffered(file("src/c.av"), "fn three() -> int { extra() }\n")
++        P.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av", "src/c.av"] })
++        let one = "fn one() -> int { 1 }\n"
++        let _ = woken(ctx.engine, one)
++        let seen = (text: string) -> "${woken(ctx.engine, text).filter(it == "file_types").length}"
++        same(
++            [seen("${one}fn quiet() -> int { 2 }\n"), seen("${one}fn extra() -> int { 3 }\n")]
++                .join(" "),
++            "1 2",
++        )
++    }
++    then "a member a trait writes is read as the trait's file names its types, wherever it is filled" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx.engine
++            .buffered(
++                file("src/a.av"),
++                "export type Held = { n: int }\n\nexport trait Holds {\n    fn kept() -> Held\n    fn held() -> Held { self.kept() }\n}\n",
++            )
++        ctx.engine
++            .buffered(
++                file("src/b.av"),
++                "use m.k.{kept_of}\n\ntype B = { m: int }\n\nimpl Holds for B {\n    fn kept() -> Held { kept_of(self.m) }\n}\n",
++            )
++        ctx.engine
++            .buffered(
++                file("src/c.av"),
++                "type C = { b: B }\n\nimpl C {\n    fn n() -> int { self.b.held().n + self.b.kept().n }\n}\n",
++            )
++        ctx.engine
++            .buffered(
++                file("src/m/k.av"),
++                "use a.{Held}\n\nexport fn kept_of(n: int) -> Held { Held { n: n } }\n",
++            )
++        P
++            .list(
++                AvraSources {
++                    root: "src",
++                    paths: ["src/a.av", "src/b.av", "src/c.av", "src/m/k.av"],
++                },
++            )
++        same(P.checked().map(it.voice.said).join(" / "), "")
++    }
++}
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 5c80b606a6..4b53400b59 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -922,11 +922,21 @@ export fn passed_through(names: AvraNaming, passing: AvraPassing, seen: List<Avr
+ 
+ /// The surface `s` placed in its package: each name it can see spelled as the one thing it names wherever it is read —
+ /// what its own directory declares, else what it imports from a module, or what that module passes on by `export use` —
+-/// as `names` reads the packages.
+-export fn placed_in(s: AvraSurface, names: AvraNaming) -> AvraSurface {
++/// as `names` reads the packages. Where `written` is given, of its directory's names those alone and the ones it declares:
++/// a name come or gone beside it moves no file that never writes it.
++export fn placed_in(s: AvraSurface, names: AvraNaming, written: List<string>? = null) -> AvraSurface {
+     let home? = s.home else { return s }
+     let homed = (p: string) -> if p == PRELUDE { {} } else { (names.homes)(p) }
+-    let own = [AvraPlacing { local: n, name: n, home: h } for n, at in homed(home.package) for h in [at.find((x) -> x.dir == home.dir && (x.file == null || x.file == home.file))] if h != null]
++    let beside = homed(home.package)
++    let seen = if written == null {
++        beside.keys()
++    } else {
++        written!.concat([n! for f in s.faces for n in [f.declared.name] if n != null]).distinct()
++    }
++    let own = [AvraPlacing { local: n, name: n, home: h } for n in seen for h in [
++        (beside.get(n) ?? [])
++            .find((x) -> x.dir == home.dir && (x.file == null || x.file == home.file)),
++    ] if h != null]
+     let imported = [b for f in s.faces if f.import != null for b in brought(f.import!, f.brings, home, homed, names)]
+     mut spelled = s.renamed
+     for p in own.concat(imported) {
+@@ -1253,14 +1263,17 @@ fn unpassing(t: string) -> AvraVoice {
+ /// What a trait says of its members: its type parameters, and each member's type by its name.
+ type AvraContract = { params: List<string>, members: Map<string, AvraTypeMember> }
+ 
+-/// What each trait the surfaces declare says of its members, by the trait's name.
++/// What each trait the surfaces declare says of its members, by the trait's name: each type named as the trait's own file
++/// names it, its type parameters aside.
+ fn contracts_of(surfaces: List<AvraSurface>) -> Map<string, AvraContract> {
+     mut out: Map<string, AvraContract> = {}
+     for s in surfaces {
+         for f in s.faces {
+             if f.declared.kind != .Trait { continue }
+             mut ms: Map<string, AvraTypeMember> = {}
+-            for m in f.members { ms.set(m.name, m) }
++            mut renamed = s.renamed
++            for p in f.params { renamed.remove(p) }
++            for m in f.members { ms.set(m.name, spelled_member(m, renamed)) }
+             out.set(f.declared.name ?? "", AvraContract { params: f.params, members: ms })
+         }
+     }
+-- 
+2.55.0
+

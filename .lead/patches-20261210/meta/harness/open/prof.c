@@ -1,0 +1,3 @@
+#include SRC
+static double us(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*1e6+t.tv_nsec/1e3; }
+int main(int c,char**v){ (void)c; for(int r=0;r<4;r++){ Store*s=calloc(1,sizeof*s); snprintf(s->segments_dir,1024,"%s/segments",v[1]); snprintf(s->tiers_dir,1024,"%s/tiers",v[1]); double a=us(); tiers_opened(s); double b=us(); DIR*d=opendir(s->segments_dir); int n=0; struct dirent*e; while((e=readdir(d))) n++; closedir(d); double c1=us(); d=opendir(s->segments_dir); while((e=readdir(d))) if(ends_in(e->d_name,".seg")) segment_added(s,e->d_name,0); closedir(d); double d1=us(); segments_covered(s); double e1=us(); printf("tiers %.0f, list %.0f, list+add %.0f, covered %.0f us (%d)\n",b-a,c1-b,d1-c1,e1-d1,n);} }

@@ -1,0 +1,186 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 7da21e7618f..e3fd4e2a544 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -2,8 +2,7 @@
+ //! link does — the manifests, each unit's object, the C beside the program, the runtime, the words and the libraries they
+ //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
+ //! replaced or written over is linked again.
+-use @std.avra.{AvraBuilt, AvraUnit}
+-use @std.avra.code_hash.{AvraRecording}
++use @std.avra.items.{AvraPackageFile}
+ use @std.avra.package.{AvraPackage, MANIFEST}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+@@ -11,13 +10,13 @@ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine, in_force}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
+ use @std.engine.marks.{input, question}
+-use @std.io.{env, identity, make_dirs, renamed, write_text}
+-use @std.native.{Body, Lowered, emit_modes, host_kept_words, memory, units_kept, unreached_dropped}
++use @std.io.{env, make_dirs, renamed, write_text}
++use @std.native.{host_kept_words, units_kept, unreached_dropped}
+ use @std.path.{joined_path}
+-use @std.process.{Streams, cmd, this_program}
++use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{UnitObject, objects_of, this_build}
++use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, this_build, unit_object}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -37,24 +36,18 @@ impl ImageRefusal {
+     fn refused() -> string? { match self { .Refused(said) -> said, .Stopped(_) -> null } }
+ }
+ 
+-/// A unit as a link reads it: its name and its object.
++/// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
++/// them, and the packages it stands in, whose C it links. Each file's units are a question of their own.
+ @Encoded
+ @Saved
+-export type ImageUnit = { name: string, object: UnitObject }
+-
+-/// What a link reads of a program: its units in the order it reaches them, its entry last, and the packages it stands
+-/// in, whose C it links.
+-@Encoded
+-@Saved
+-type ImageParts = { units: List<ImageUnit>, packages: List<string> }
++type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<string> }
+ 
+ /// THE IMAGE of the program the package `package` names, and where it stands: linked beside there and moved over it, so a
+ /// binary standing there is replaced, never written through.
+ @question
+ export fn image(package: string) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package)) }
+ 
+-/// The objects and the packages a link of `package`'s program reads, apart from the link: a binary gone is linked again
+-/// from what stands, and an edit that compiles alike links nothing.
++/// What a link of `package`'s program reads, apart from its objects: an edit inside a body moves none of it.
+ @question
+ fn image_parts(package: string) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package)) }
+ 
+@@ -67,54 +60,46 @@ fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
+ 
+ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+     let me = AvraPackage { name: package }
+-    let bin? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
++    let entry? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
+     // what generators make is worked out at once; the program reads each answer it needs of it
+-    in_force().vouched(() -> me.made_ahead(bin))
+-    let program = me.recorded_program(bin, stopped(recording(package))?)
+-    if !program.refused.is_empty() { fail ImageRefusal.Refused(program.refused.map(it.placed(program.homes)).join("\n")) }
+-    let _ = emitter()
+-    let l = memory(lowered(program))
+-    let names = l.fns.concat([l.entry]).map(it.name)
+-    let objects = stopped(objects_of(l))?
+-    ImageParts {
+-        units: [ImageUnit { name: names[i], object: o } for i, o in objects],
+-        packages: program.packages(),
++    in_force()
++        .vouched(
++            () -> {
++                me.made_ahead(entry)
++                true
++            },
++        )
++    let refused = me.program_refused(entry)
++    if !refused.is_empty() { fail ImageRefusal.Refused(refused.join("\n")) }
++    let r = me.reached(entry)
++    if !r.stands {
++        fail ImageRefusal
++            .Stopped(
++                "internal compiler error: `${package}` reaches what does not stand, and nothing says why",
++            )
+     }
++    ImageParts { entry: entry, homes: r.homes.map(it.home), packages: r.packages }
+ }
+ 
+-/// What emits a unit: which compiler this is, and the ways its environment has it emit.
+-@Encoded
+-type Emitter = { compiler: int?, modes: int }
+-
+-/// What emits a unit here, read for what runs on cores whose code no question hears.
+-@input
+-fn emitter() -> Emitter { Emitter { compiler: identity(this_program().path), modes: emit_modes() } }
++/// The units `parts` links, each with its object, its entry last: every object not kept yet worked out at once first.
++fn linked_units(package: string, parts: ImageParts) -> Result<List<ImageUnit>, string> {
++    in_force()
++        .vouched(
++            () -> {
++                objects_ahead(package, parts.entry, parts.homes)
++                true
++            },
++        )
++    let entry = ProgramUnit { package: package, entry: parts.entry, at: null }
++    .Ok(
++        [u for h in parts.homes for u in home_objects(package, parts.entry, h)?]
++            .concat([ImageUnit { name: entry.name(), object: unit_object(entry)? }]),
++    )
++}
+ 
+ /// `r`, its failure a stop.
+ fn stopped<T>(r: Result<T, string>) -> Result<T, ImageRefusal> { match r { .Ok(t) -> .Ok(t), .Err(why) -> .Err(ImageRefusal.Stopped(why)) } }
+ 
+-/// The program as the back end reads it.
+-fn lowered(program: AvraBuilt) -> Lowered {
+-    Lowered {
+-        fns: program.units.map(body_of),
+-        entry: body_of(program.entry) with { name: "main" },
+-        externs: program.host_rows(),
+-        statics: program.statics(),
+-    }
+-}
+-
+-/// A unit as the back end reads a body: its seats the first registers, read by their layouts.
+-fn body_of(u: AvraUnit) -> Body {
+-    Body {
+-        name: u.symbol.spelled(),
+-        gives: null,
+-        ins: u.ins,
+-        layouts: u.layouts,
+-        seats: u.seats,
+-        answer: u.answer,
+-    }
+-}
+-
+ /// `package`'s program linked from its parts, each package's C and words, and the runtime.
+ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     let parts = image_parts(package)?
+@@ -122,17 +107,18 @@ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+     let out = joined_path(dir, package)
+-    // an object the store lost is let go with the answers that named it, so asked again the parts are made again
+-    let objects = objects_placed(parts) catch { stopped(objects_placed(image_parts(package)?))? }
++    // an object the store lost is let go with the answers that named it, so asked again the units are made again
++    let units = stopped(linked_units(package, parts))?
++    let objects = objects_placed(units) catch { stopped(objects_placed(stopped(linked_units(package, image_parts(package)?))?))? }
+     let _ = stopped(link(out, objects, stopped(link_words(package, parts.packages))?))?
+-    let _ = write_text("${out}.units", units_listed(parts.units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
++    let _ = write_text("${out}.units", units_listed(units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+     let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
+     in_force().left(at)
+     .Ok(at)
+ }
+ 
+-/// Each object of `parts` as a file of its own.
+-fn objects_placed(parts: ImageParts) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in parts.units]) }
++/// Each object of `units` as a file of its own.
++fn objects_placed(units: List<ImageUnit>) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in units]) }
+ 
+ /// The program's units but its entry, a line each, in the order it reaches them: what a build says it linked.
+ fn units_listed(units: List<ImageUnit>) -> string { units.take(units.length - 1).map(it.name + "\n").join("") }
+@@ -287,13 +273,3 @@ const HOT_LEAVES_FILE: string = "avra_hot.c"
+ 
+ /// The variable that names where the LLVM this build links stands.
+ const LLVM_PREFIX: string = "LLVM_PREFIX"
+-
+-/// Whether the program of the package `p` records the code each question runs — `[build] records = "ran"` — holding the
+-/// runtime's C where it does; refused where no C stands there.
+-fn recording(p: string) -> Result<AvraRecording, string> {
+-    if manifest_text(p, "build", "records") != "ran" { return .Ok(AvraRecording.Off) }
+-    let runtime = runtime_c()
+-    let empty = runtime.unfilled()
+-    if empty != null { fail empty!.describe().message }
+-    .Ok(AvraRecording.On(runtime.held()))
+-}

@@ -1,0 +1,875 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index e3fd4e2..c23c0f6 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -7,7 +7,7 @@ use @std.avra.package.{AvraPackage, MANIFEST}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.engine.{engine, in_force}
++use @std.engine.engine.{engine, in_force, not_kept}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, make_dirs, renamed, write_text}
+@@ -16,7 +16,7 @@ use @std.path.{joined_path}
+ use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, this_build, unit_object}
++use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, unit_object}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -54,7 +54,7 @@ fn image_parts(package: string) -> Result<ImageParts, ImageRefusal> { stop_unkep
+ /// `made`, asked again the next run where it is a stop: what would lift one is nothing it read.
+ fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
+     let stops = match made { .Ok(_) -> false, .Err(why) -> why.refused() == null }
+-    if stops { let _ = this_build() }
++    if stops { not_kept() }
+     made
+ }
+ 
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index 25b08dd..d367000 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -8,7 +8,7 @@ use @std.avra.reached.{AvraUnitAt}
+ use @std.c.{BuildTarget}
+ use @std.engine.drafts.{draft_of}
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.engine.{in_force}
++use @std.engine.engine.{in_force, not_kept}
+ use @std.engine.hash.{EngineHash, hash, hash_of_words}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, make_dirs, read_bytes, removed_tree, renamed, this_process}
+@@ -19,7 +19,7 @@ use @std.native.{
+     Owned,
+     emit_bitcode,
+     emit_index,
+-    emit_modes,
++    emitter,
+     memory,
+     object_of_bitcode,
+     writes_no_cell,
+@@ -27,7 +27,6 @@ use @std.native.{
+ use @std.path.{joined_path}
+ use @std.process.at_once.{processes_at_once}
+ use @std.program.saved_derive.{Saved}
+-use @std.time.{now_ns}
+ 
+ /// The level a unit's object is optimized at.
+ const OPT: int = 2
+@@ -129,9 +128,9 @@ fn unit_face(u: ProgramUnit) -> UnitFace {
+     }
+ }
+ 
+-/// How the environment has a unit emitted, asked each run.
++/// What emits a unit here, and how the environment has it: asked each run, as another compiler asks of the same store.
+ @input
+-fn emission() -> int { emit_modes() }
++fn emission() -> int { emitter() }
+ 
+ /// The units of the file `home` the program whose entry is the file `entry` of `package` links, each with its object.
+ @question
+@@ -147,9 +146,10 @@ fn units_in(package: string, entry: string, home: AvraPackageFile) -> List<Progr
+     [ProgramUnit { package: package, entry: entry, at: at } for at in AvraPackage { name: package }.reached_in(entry, home)]
+ }
+ 
+-/// The objects of the files `homes` of that program worked out at once, where a file's do not stand.
++/// The objects of the files `homes` of that program worked out at once: of a file an edit may have moved, each that does
++/// not stand. A file is never asked whether it stands, which would make its objects here, one after another.
+ export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageFile>) {
+-    let open = homes.filter((h) -> !in_force().stands(home_objects_question(package, entry, h)))
++    let open = homes.filter((h) -> !in_force().held_here(home_objects_question(package, entry, h)))
+     let units = [u for h in open for u in units_in(package, entry, h)]
+         .concat([ProgramUnit { package: package, entry: entry, at: null }])
+     in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
+@@ -172,7 +172,7 @@ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+     if failure != null { fail unkept(failure!) }
+     // LICENSED input.tool_run: the bitcode this build wrote this moment, named by its own hash
+     let bytes = read_bytes(draft) catch { fail unkept("the bitcode at `${draft}` does not read") }
+-    let h = hash("${hash(bytes).spelled()} ${OPT} ${emit_modes()}".bytes())
++    let h = hash("${hash(bytes).spelled()} ${OPT} ${emission()}".bytes())
+     let print = UnitPrint { high: h.high, low: h.low }
+     let _ = renamed(draft, bitcode_at(print)) catch { fail unkept("the bitcode at `${draft}` could not be named") }
+     // the bitcode stands for this moment alone, so its question is never one another reads: this one read what it is
+@@ -186,7 +186,7 @@ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+ 
+ /// `why` an object was not made, never kept: what would lift it is nothing it read.
+ fn unkept(why: string) -> string {
+-    let _ = this_build()
++    not_kept()
+     why
+ }
+ 
+@@ -302,11 +302,3 @@ fn bitcode_at(print: UnitPrint) -> string {
+     let _ = make_dirs(dir)
+     joined_path(dir, "${hash_of_words(print.high, print.low).spelled()}.${this_process()}.bc")
+ }
+-
+-/// A number no other build gives, so what reads it is asked again by the next one: what a stop reads, since what would
+-/// lift it is nothing it read.
+-@input
+-export fn this_build() -> int {
+-    // LICENSED input.clock: a number no other build gives, read only by what must never be kept
+-    now_ns()
+-}
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 52b0cec..60df45a 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -4,9 +4,8 @@
+ //! file's module declares, and the package reads it as it reads every other file. A companion reads its own
+ //! generators' module and no other's, so a name a quote writes reads where the quote was written. A generator's answer
+ //! is asked once per annotated item's text, through the runner in force; with none, the companion holds nothing.
+-use @std.c.{this_run}
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.engine.{in_force}
++use @std.engine.engine.{in_force, not_kept}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, exists, read_text, remove, write_text}
+@@ -775,7 +774,7 @@ fn written_arguments(site: string, name: string) -> List<string> {
+ 
+ /// `answer`, read as this run's alone where it is a stop: a fault of the run is asked again next run, never kept.
+ fn kept_or_run(answer: AvraGenerated) -> AvraGenerated {
+-    if answer.stopped() { let _ = this_run() }
++    if answer.stopped() { not_kept() }
+     answer
+ }
+ 
+diff --git a/packages/std-build/src/refusal.av b/packages/std-build/src/refusal.av
+index 9209cd3..eae780d 100644
+--- a/packages/std-build/src/refusal.av
++++ b/packages/std-build/src/refusal.av
+@@ -2,7 +2,7 @@
+ //! linker said, or what the machine refused to write or hold. Each is the writer's or the machine's to fix, so a build
+ //! says it and ends 1 — never a trap, which is the compiler blaming itself.
+ use @std.engine.encoding.{Encoded}
+-use @std.c.refusal.{this_run}
++use @std.engine.engine.{not_kept}
+ 
+ /// Why a build made no program, in the words of whoever refused it.
+ @Encoded
+@@ -53,7 +53,7 @@ impl BuildRefusal {
+ /// `r`, as a question answers it: read with a number no other run gives, so it is asked again next run — what would lift
+ /// it is nothing the question read.
+ fn this_run_only(r: BuildRefusal) -> BuildRefusal {
+-    let _ = this_run()
++    not_kept()
+     r
+ }
+ 
+diff --git a/packages/std-c/src/clang.av b/packages/std-c/src/clang.av
+index 801f72e..5df959d 100644
+--- a/packages/std-c/src/clang.av
++++ b/packages/std-c/src/clang.av
+@@ -16,11 +16,11 @@ use @std.process.{
+     tool_at,
+     tool_from_env,
+ }
+-use @std.engine.engine.{engine}
++use @std.engine.engine.{engine, not_kept}
+ use @std.engine.marks.{input, question}
+ use @std.process.at_once.{processes_at_once}
+ use @std.io.{exists, stamp}
+-use refusal.{CRefusal, refused, this_run}
++use refusal.{CRefusal, refused}
+ use way.{BuildTarget, CWay}
+ 
+ /// A C compiler of this machine, what it says it is, and whether the code asked of it is for Apple's systems:
+@@ -142,12 +142,12 @@ fn clang_path() -> string? {
+ /// again next run.
+ @question
+ fn clang_said(path: string, by: string) -> string? {
+-    if binary_stamp(by) == null { let _ = this_run() }
++    if binary_stamp(by) == null { not_kept() }
+     // LICENSED input.tool_run: clang's own version, kept by the stamp of the binary it reads
+     match cmd(tool_at("clang", path), ["--version"]).outcome() {
+         .Ok(o) -> o.out.stdout,
+         .Err(_) -> {
+-            let _ = this_run()
++            not_kept()
+             null
+         },
+     }
+diff --git a/packages/std-c/src/header.av b/packages/std-c/src/header.av
+index e2f349c..600f0e6 100644
+--- a/packages/std-c/src/header.av
++++ b/packages/std-c/src/header.av
+@@ -8,7 +8,7 @@
+ //!
+ //! THE DATA MODEL IS THE TARGET'S, AS CLANG SAYS IT (`-dM -E`), never a table's: wasm32's `long` is 32
+ //! bits and aarch64 Linux's `char` is unsigned.
+-use @std.engine.engine.{engine}
++use @std.engine.engine.{engine, not_kept}
+ use @std.engine.files.{file_octets, file_text}
+ use @std.engine.marks.{question}
+ use @std.text.{parse_int}
+@@ -16,7 +16,7 @@ use clang.{Ask, Clang}
+ use declared.{CDecl, DataModel, PROBE_MARK, c_decls, lp64, probes}
+ use package.{CPackage}
+ use named.{before, located, rooted}
+-use refusal.{CRefusal, faults, this_run}
++use refusal.{CRefusal, faults}
+ use way.{CWay}
+ 
+ impl CPackage {
+@@ -37,7 +37,7 @@ fn header_declared(package: CPackage, word: string, names: List<string>) -> Resu
+     CRefusal,
+ > {
+     let read = header_read(package, word, names)
+-    if read is .Err { let _ = this_run() }
++    if read is .Err { not_kept() }
+     read
+ }
+ 
+diff --git a/packages/std-c/src/library.av b/packages/std-c/src/library.av
+index a32c24c..e836e55 100644
+--- a/packages/std-c/src/library.av
++++ b/packages/std-c/src/library.av
+@@ -2,7 +2,7 @@
+ //! the engine, kept by the objects it is made of, and a blob of its store, so the same objects make one blob on every
+ //! checkout.
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.engine.{engine}
++use @std.engine.engine.{engine, not_kept}
+ use @std.engine.marks.{question}
+ use @std.meta.{sealed}
+ use @std.program.saved_derive.{Saved}
+@@ -10,7 +10,7 @@ use clang.{Ask, Clang}
+ use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again}
+ use @std.engine.drafts.{draft_of}
+ use object.{CObject, standing_paths}
+-use refusal.{CRefusal, this_run}
++use refusal.{CRefusal}
+ use way.{CWay}
+ 
+ /// What a program does with a library.
+@@ -61,7 +61,7 @@ fn library(k: CKept) -> CLibrary { CLibrary { path: k.path, high: k.blob.high, l
+ @question
+ fn library_made(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<CLibrary, CRefusal> {
+     let made = linked(objects, linkage, way)
+-    if made is .Err { let _ = this_run() }
++    if made is .Err { not_kept() }
+     made
+ }
+ 
+diff --git a/packages/std-c/src/object.av b/packages/std-c/src/object.av
+index 7fdf12d..838aab2 100644
+--- a/packages/std-c/src/object.av
++++ b/packages/std-c/src/object.av
+@@ -2,7 +2,7 @@
+ //! clang named and each place searched before one was found — so an edit of a header the unit includes asks it again,
+ //! and an edit of one it does not include asks nothing. The object is a blob of the engine's store, so every checkout
+ //! asking the same question over one store is answered the same object, and none compiles it twice.
+-use @std.engine.engine.{engine, in_force}
++use @std.engine.engine.{engine, in_force, not_kept}
+ use @std.engine.files.{file_octets}
+ use @std.engine.hash.{EngineHash, hash_of_words}
+ use @std.engine.marks.{question}
+@@ -14,7 +14,7 @@ use @std.process.at_once.{processes_at_once}
+ use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again, taken_text}
+ use @std.engine.drafts.{draft_of}
+ use named.{before, located, named_by_rule, rooted}
+-use refusal.{CRefusal, refused, this_run}
++use refusal.{CRefusal, refused}
+ use unit.{CUnit}
+ 
+ /// What a unit compiles to: where its object stands, and the blob it is in the engine's store. Sealed, so one comes
+@@ -56,7 +56,7 @@ fn object_of(k: CKept) -> CObject { CObject { path: k.path, high: k.blob.high, l
+ @question
+ fn unit_object(unit: CUnit) -> Result<CObject, CRefusal> {
+     let made = compiled(unit)
+-    if made is .Err { let _ = this_run() }
++    if made is .Err { not_kept() }
+     made
+ }
+ 
+diff --git a/packages/std-c/src/refusal.av b/packages/std-c/src/refusal.av
+index cd18b38..32fc2cc 100644
+--- a/packages/std-c/src/refusal.av
++++ b/packages/std-c/src/refusal.av
+@@ -3,12 +3,10 @@
+ use @std.derive.{Words}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine}
+-use @std.engine.marks.{input}
+ use @std.errors.{Error, ErrorInfo, info}
+ use @std.meta.{derive}
+ use @std.program.saved_derive.{Saved}
+ use @std.text.{parse_int}
+-use @std.time.{now_ns}
+ 
+ /// A place in a C file, counted from one, and what clang says of it.
+ @Encoded
+@@ -127,13 +125,5 @@ fn sentence(text: string) -> Sentence? {
+ /// What the first fault says; absent where there is none.
+ fn first_message(faults: List<CFault>) -> string? { faults.first()?.at?.message }
+ 
+-/// A number no other run gives, so what reads it is asked again every run: what a refusal reads, since what would lift
+-/// it is nothing it read.
+-@input
+-export fn this_run() -> int {
+-    // LICENSED input.clock: a number no other run gives, read only by what must never be kept
+-    now_ns()
+-}
+-
+ /// A package's directory as a refusal names it: its root is `./`.
+ fn dir_shown(d: string) -> string { if d.is_empty() { "`./`" } else { "`${d}/`" } }
+diff --git a/packages/std-c/src/symbols.av b/packages/std-c/src/symbols.av
+index 4d47986..6a1764e 100644
+--- a/packages/std-c/src/symbols.av
++++ b/packages/std-c/src/symbols.av
+@@ -1,10 +1,9 @@
+ //! WHAT OBJECTS DEFINE, by the names C gives them.
+-use @std.engine.engine.{engine}
++use @std.engine.engine.{engine, not_kept}
+ use @std.engine.marks.{question}
+ use @std.process.{cmd, tool}
+ use clang.{Clang}
+ use object.{CObject, standing_paths}
+-use refusal.{this_run}
+ use way.{CWay}
+ 
+ /// Every name `objects` define for another to use; absent where nothing here reads an object.
+@@ -19,7 +18,7 @@ export fn defined_by(objects: List<CObject>, way: CWay) -> List<string>? {
+ fn names_defined(objects: List<CObject>, way: CWay) -> List<string>? {
+     let clang = Clang.found(way) catch _e -> { return null }
+     let said? = symbols_said(objects) else {
+-        let _ = this_run()
++        not_kept()
+         return null
+     }
+     [n for line in said.split("\n") for n in defined_on(line, clang.apple)]
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index ec9d373..5c46bd1 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -155,6 +155,8 @@ export type Engine = {
+     /// The frontier this process resumed, read where it lies; and each key it held that this process let go of.
+     laid: Cell<EngineLaid?> = Cell.new(null),
+     unlaid: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    /// Each question held here whose answer is this run's alone, or rests on one that is.
++    fleeting: Cell<Map<EngineHash, bool>> = Cell.new({}),
+     set_inputs: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+     /// Each engine a question here has read through, its id by its identity: asked again, through `reading()`, whether
+     /// what was read still holds.
+@@ -244,7 +246,7 @@ impl Engine {
+         store.held()
+         Engine {
+             store: store,
+-            definitions: Cell.new(by_query(definitions.concat(file_inputs()).concat([ran_input()]))),
++            definitions: Cell.new(by_query(definitions.concat(file_inputs()).concat([ran_input(), this_run_input()]))),
+         }
+     }
+ 
+@@ -376,12 +378,17 @@ impl Engine {
+         let since = self.answer_known(key)
+         if since != null { return since! }
+         if standing == null { return self.worked_out(q, definition) }
+-        self.told(EngineEvent.Found(q))
+-        if !definition.input { self.found.push(EngineFound { question: q, trace: standing! }) }
+-        self.taken_up(q, definition, standing!, standing!.reads.map(it.question))
++        self.found_again(q, definition, standing!)
+         standing!.answer
+     }
+ 
++    /// `q` answered by `trace`, which its check found to hold.
++    fn found_again(q: EngineQuestion, definition: EngineDefinition, trace: EngineTrace) {
++        self.told(EngineEvent.Found(q))
++        if !definition.input { self.found.push(EngineFound { question: q, trace: trace }) }
++        self.taken_up(q, definition, trace, trace.reads.map(it.question))
++    }
++
+     /// What a climb that never ended left, let go: with nothing worked out, no cycle is open.
+     fn climb_forgotten() {
+         if !self.climbers.get().is_empty() { self.climbers.set({}) }
+@@ -418,6 +425,7 @@ impl Engine {
+         self.owned(key, trace.rows)
+         self.asks_learned(key, asked)
+         self.reads_learned(key, trace.reads)
++        self.fleeting_told(key, q.query == THIS_RUN || self.rests_on_run(trace.reads))
+         if definition.input {
+             self
+                 .stamped
+@@ -435,15 +443,34 @@ impl Engine {
+     }
+ 
+     /// Whether `q` answers without its body running: an answer held here, or a kept trace whose every read still answers
+-    /// what it saw. Nothing is worked out but the reads the check asks.
++    /// what it saw, taken up so asking `q` after looks at nothing. Nothing is worked out but the reads the check asks.
+     fn stands(q: EngineQuestion) -> bool {
+-        let key = q.key()
+-        let held = self.held_answer(key)
+-        if held != null && self.store.contains(held!) { return true }
++        if self.held_here(q) { return true }
+         let definition? = self.defining(q) else { return false }
+-        self.checked(key, () -> self.standing(q, definition)) != null
++        let found? = self.checked(q.key(), () -> self.standing(q, definition)) else { return false }
++        // the check may work `q` out: a read it asked again now asks `q`
++        if !self.held_here(q) { self.found_again(q, definition, found) }
++        true
+     }
+ 
++    /// Whether what `q` answers is held here, nothing looked at to tell: an edit lets go of all it may have moved.
++    fn held_here(q: EngineQuestion) -> bool {
++        let held = self.held_answer(q.key())
++        held != null && self.store.contains(held!)
++    }
++
++    /// Whether one of `reads` is of an answer this run's alone.
++    fn rests_on_run(reads: List<EngineRead>) -> bool {
++        !self.fleeting.get().is_empty() && reads.any((r) -> self.fleeting.get().get(r.question) ?? false)
++    }
++
++    /// The answer held of `key` told to be this run's alone, or any run's.
++    fn fleeting_told(key: EngineHash, alone: bool) { if alone || self.fleeting.get().has(key) { self.fleeting.put(key, alone) } }
++
++    /// What the question asking answers is this run's alone: what would change it is nothing it read — a tool that did
++    /// not run, a file that was not written — so the next run asks it again.
++    fn not_kept() { if !self.frames.get().is_empty() { let _ = self.asked_hash(this_run_question()) } }
++
+     /// `q` settled by `run` in place of its body, where it does not stand: an answer made beside others — one run over
+     /// many questions' work — kept under `q`'s own key, its trace what `run` reads. `run` reads what the body reads and
+     /// answers what it answers, so the trace holds exactly where the body's would, and asking `q` after finds it.
+@@ -604,6 +631,7 @@ impl Engine {
+             self.reader_learned(m.question, blob.turned())
+             self.reads_learned(blob.turned(), m.reads.filter(it.saw != ON_CYCLE))
+         }
++        self.fleeting_told(blob.turned(), cycle.members.any((m) -> self.rests_on_run(m.reads)))
+         self.held.put(blob.turned(), blob)
+         for m in cycle.members {
+             let made? = m.made else { continue }
+@@ -786,10 +814,10 @@ impl Engine {
+     }
+ 
+     /// What `run` answers, its reads and rows unrecorded: the question asking vouches that what `run` reads is covered by
+-    /// what it did record, so its answer is kept by that alone.
++    /// what it did record, so its answer is kept by that alone — and is this run's alone where a read of `run`'s was.
+     fn vouched<T>(run: fn() -> T) -> T {
+         let made: Cell<List<T>> = Cell.new([])
+-        let _ = self
++        let ran = self
+             .recorded(
+                 null,
+                 () -> {
+@@ -797,6 +825,7 @@ impl Engine {
+                     "".bytes()
+                 },
+             )
++        if self.rests_on_run(ran.reads) { self.not_kept() }
+         made.get()[0]
+     }
+ 
+@@ -828,10 +857,11 @@ impl Engine {
+         placing
+     }
+ 
+-    /// Each question held let go that names a blob the store lost: no trace of what is held of it is unbroken.
++    /// Each question held that keeps a blob the store lost let go, no trace of what is held of it unbroken — and all that
++    /// read one, which may name the blob and keep none.
+     fn lost_let_go() {
+         self
+-            .let_go(
++            .changed(
+                 [k for k, a in self.every_held() if !self.traces_of(k).newest.any((t) -> t.answer == a && self.unbroken(t))],
+             )
+     }
+@@ -1034,6 +1064,9 @@ export fn asked(q: EngineQuestion) -> Bytes { in_force().asked(q) }
+ /// made, so a definition made where another engine was in force would otherwise ask that one.
+ export fn in_force() -> Engine { working().get().last() ?? ctx.engine }
+ 
++/// What the question being worked out answers is this run's alone, asked again by the next (`Engine.not_kept`).
++export fn not_kept() { in_force().not_kept() }
++
+ /// The engines in this process that read through another or are read through, by id: held until each is closed, so no
+ /// engine holds another and two that read through each other are no cycle.
+ once fn reading() -> Cell<Map<int, Engine>> { Cell.new({}) }
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 467f735..79c7d77 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -14,11 +14,11 @@ impl Engine {
+     }
+ 
+     /// `questions` worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
+-    /// budget lends — so asking any of them after finds it worked out. Only what was never worked out is handed out,
+-    /// each once, and nothing forks for fewer than two: a warm build forks nothing. Largest first is the caller's order
+-    /// to give.
++    /// budget lends — so asking any of them after finds it worked out. Only what does not stand is handed out, each
++    /// once, and nothing forks for fewer than two: a warm build forks nothing. One that stands is held from here on, so
++    /// it is looked at once. Largest first is the caller's order to give.
+     fn worked_ahead(questions: List<EngineQuestion>, cores: int) {
+-        let open = questions.filter(self.unworked).distinct_by(it.key().spelled())
++        let open = questions.distinct_by(it.key().spelled()).filter((q) -> !self.stands(q))
+         let lent = jobs_taken([cores, open.length].min()! - 1)
+         if lent > 0 { self.worked_across(open, lent + 1) }
+         jobs_given(lent)
+diff --git a/packages/std-engine/src/tests/answering_spec.av b/packages/std-engine/src/tests/answering_spec.av
+index 13d159a..f84ddc0 100644
+--- a/packages/std-engine/src/tests/answering_spec.av
++++ b/packages/std-engine/src/tests/answering_spec.av
+@@ -11,7 +11,14 @@ use @std.engine.engine.{
+     engine_in_force,
+     engines_reading,
+ }
+-use @std.engine.store.{EnginePath, EngineStore, closed_store, disk_store, memory_store}
++use @std.engine.store.{
++    EnginePath,
++    EnginePlaced,
++    EngineStore,
++    closed_store,
++    disk_store,
++    memory_store,
++}
+ use @std.io.{env, removed_tree, this_process, write_bytes}
+ use @std.meta.{contained}
+ use @std.test.{same}
+@@ -33,7 +40,8 @@ fn asking(query: string, path: string) -> EngineQuestion { EngineQuestion { quer
+ once fn through() -> Cell<List<Engine>> { Cell.new([]) }
+ 
+ /// `word` is an input each case sets; `length` reads it; `through` asks `length` of the engine `through()` holds;
+-/// `broken` traps.
++/// `broken` traps; `tool` counts its runs, an answer its run's alone; `asking tool` asks it; `vouching` vouches for asking
++/// that; `maker` answers what names the blob it keeps, and `naming` answers the same and keeps none.
+ fn questions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+@@ -59,9 +67,56 @@ fn questions() -> List<EngineDefinition> {
+                 .answering(() -> asked(asking("length", Spot.from_saved(args)!.path))),
+         },
+         EngineDefinition { query: "broken", code: "1", input: false, run: (_e, _args) -> never() },
++        EngineDefinition {
++            query: "tool",
++            code: "1",
++            input: false,
++            run: (e, _args) -> {
++                e.not_kept()
++                tool_runs().set(tool_runs().get() + 1)
++                Count { n: tool_runs().get() }.saved()
++            },
++        },
++        EngineDefinition {
++            query: "asking tool",
++            code: "1",
++            input: false,
++            run: (e, args) -> {
++                let _ = e.asked(asking("tool", Spot.from_saved(args)!.path))
++                Count { n: 0 }.saved()
++            },
++        },
++        EngineDefinition {
++            query: "vouching",
++            code: "1",
++            input: false,
++            run: (e, args) -> {
++                let path = Spot.from_saved(args)!.path
++                let _ = e.vouched(() -> e.asked(asking("asking tool", path)))
++                Count { n: tool_runs().get() }.saved()
++            },
++        },
++        EngineDefinition {
++            query: "maker",
++            code: "1",
++            input: false,
++            run: (e, _args) -> e.kept(MADE.bytes()).saved(),
++        },
++        EngineDefinition {
++            query: "naming",
++            code: "1",
++            input: false,
++            run: (e, args) -> e.asked(asking("maker", Spot.from_saved(args)!.path)),
++        },
+     ]
+ }
+ 
++/// What `maker` makes beside its answer, which names it.
++const MADE: string = "an object"
++
++/// How many times `tool` ran in this process.
++once fn tool_runs() -> Cell<int> { Cell.new(0) }
++
+ /// Octets that are never there.
+ fn never() -> Bytes {
+     let none: Bytes? = null
+@@ -105,6 +160,28 @@ spec "engine — answering" {
+         store.blobs.set(blobs)
+         same("${counted(e, "length")}", "3")
+     }
++    then "what one run alone answers is asked again by the next, through a question asked and through one vouched for" {
++        let store = memory_store()
++        tool_runs().set(0)
++        let ran = [counted(Engine.opened(store, questions()), "vouching") for _i in 0..2]
++        let e = Engine.opened(store, questions())
++        same(
++            "${ran.map("${it}").join(" ")} ${counted(e, "vouching")} ${counted(e, "vouching")}",
++            "1 2 3 3",
++        )
++    }
++    then "a blob the store lost is made again for a question that names it and keeps none" {
++        let store = memory_store()
++        let e = Engine.opened(store, questions())
++        let _ = e.asked(asking("naming", "a"))
++        let made = hash(MADE.bytes())
++        mut blobs = store.blobs.get()
++        blobs.remove(made.spelled())
++        store.blobs.set(blobs)
++        let missed = e.placed(made)
++        let _ = e.asked(asking("naming", "a"))
++        same("${missed == EnginePlaced.Unheld} ${e.blob(made) != null}", "true true")
++    }
+     then "a frontier kept where the disk refuses lists no answer the disk does not hold" {
+         // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+         let file = "${env("TMPDIR") ?? "/tmp"}/avra-frontier-refusing-${this_process()}-${now_ms()}"
+diff --git a/packages/std-engine/src/tests/cores/cores.av b/packages/std-engine/src/tests/cores/cores.av
+index 8718d65..22c33a7 100644
+--- a/packages/std-engine/src/tests/cores/cores.av
++++ b/packages/std-engine/src/tests/cores/cores.av
+@@ -1,5 +1,6 @@
+ // Questions across cores: forked processes work them out into the shared store, and the asking process reads every
+-// answer back by its trace, working out nothing itself; each answer is the one a single core makes.
++// answer back by its trace, working out nothing itself; each answer is the one a single core makes. What an input's change
++// let go is worked out across cores again, as what never was.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.store.{EnginePath, disk_store, memory_store}
+@@ -14,15 +15,29 @@ fn primes_below(n: int) -> int { [k for k in 2..n if (2..k).all(it * it > k || k
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
++        EngineDefinition {
++            query: "more",
++            code: "1",
++            input: true,
++            run: (_e, _arguments) -> Number { n: 0 }.saved(),
++        },
+         EngineDefinition {
+             query: "primes",
+             code: "1",
+             input: false,
+-            run: (_e, arguments) -> Number { n: primes_below(Number.from_saved(arguments)!.n) }.saved(),
++            run: (e, arguments) -> Number {
++                n: primes_below(
++                    Number.from_saved(arguments)!.n + Number.from_saved(e.asked(more()))!.n,
++                ),
++            }
++                .saved(),
+         },
+     ]
+ }
+ 
++/// How many more than it was asked of each question looks at.
++fn more() -> EngineQuestion { EngineQuestion { query: "more", code: "1", arguments: "".bytes() } }
++
+ fn question(n: int) -> EngineQuestion { EngineQuestion { query: "primes", code: "1", arguments: Number { n: n }.saved() } }
+ 
+ /// This run's own directory.
+@@ -33,6 +48,12 @@ let across = Engine.opened(disk_store(EnginePath("${run_base()}/store")), defini
+ let answers = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
+ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).asked(q))!.n for q in questions]
+ println(
+-    "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().length}",
++    "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().filter(it == "primes").length}",
++)
++let before = across.worked().filter(it == "primes").length
++across.set(more(), Number { n: 500 }.saved())
++let again = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
++println(
++    "after an edit, each moved: ${[n > answers[i] for i, n in again].all(it)}; worked out by the asking process: ${across.worked().filter(it == "primes").length - before}",
+ )
+ let _ = removed_tree(run_base())
+diff --git a/packages/std-engine/src/tests/cores/cores.expected b/packages/std-engine/src/tests/cores/cores.expected
+index ae36a1b..49b2f4c 100644
+--- a/packages/std-engine/src/tests/cores/cores.expected
++++ b/packages/std-engine/src/tests/cores/cores.expected
+@@ -1 +1,2 @@
+ 40 answered across cores; each as one core answers: true; worked out by the asking process: 0
++after an edit, each moved: true; worked out by the asking process: 0
+diff --git a/packages/std-engine/src/this_run.av b/packages/std-engine/src/this_run.av
+new file mode 100644
+index 0000000..5e90a26
+--- /dev/null
++++ b/packages/std-engine/src/this_run.av
+@@ -0,0 +1,28 @@
++//! WHAT ONE RUN ALONE ANSWERS. An answer whose cause nothing it read would tell of again — a tool that failed, a file
++//! that would not be written — is asked again by the next run: it reads this input, which answers no two runs alike.
++use @std.engine.encoding.{Encoded}
++use @std.time.{now_ns}
++
++/// The query this run is asked by.
++export const THIS_RUN: string = "@std/engine this run"
++
++/// The layout its answer wears.
++const THIS_RUN_LAYOUT: string = "@std/engine this run 1"
++
++/// A number no other run gives.
++@Encoded
++type EngineThisRun = { began: int }
++
++/// The input: worked out once a process, and by every process again.
++export fn this_run_input() -> EngineDefinition {
++    EngineDefinition {
++        query: THIS_RUN,
++        code: THIS_RUN_LAYOUT,
++        input: true,
++        // LICENSED input.clock: a number no other run gives, read only by what must never be kept
++        run: (_e, _arguments) -> EngineThisRun { began: now_ns() }.saved(),
++    }
++}
++
++/// The question an answer of this run's alone reads.
++fn this_run_question() -> EngineQuestion { EngineQuestion { query: THIS_RUN, code: THIS_RUN_LAYOUT, arguments: "".bytes() } }
+diff --git a/packages/std-native/src/c/llvm_wrapper.c b/packages/std-native/src/c/llvm_wrapper.c
+index 54b9ed7..15207e2 100644
+--- a/packages/std-native/src/c/llvm_wrapper.c
++++ b/packages/std-native/src/c/llvm_wrapper.c
+@@ -523,13 +523,49 @@ static int stores_tracked(void) { return getenv("FORGE_TRACK_STORES") != NULL; }
+ 
+ // THE WAYS THIS PROCESS EMITS THAT ITS ENVIRONMENT CHOOSES, one bit each: frame pointers kept, boxes
+ // counted by type, stores tracked, the runtime's hot leaves inlined. Each makes another object of the
+-// same code, so an object's key holds them all (the build's `objects_salt`); read where each is read,
+-// so the key and the code agree.
+-int64_t avra_llvm_emit_modes(void) {
++// same code; read where each is read, so the key and the code agree.
++static int64_t emit_modes(void) {
+     return (int64_t)frame_pointers_wanted() | (avra_llvm_census_types() << 1) | ((int64_t)stores_tracked() << 2) |
+         (avra_llvm_inlines_runtime() << 3);
+ }
+ 
++// THE C AN OBJECT IS WRITTEN BY: this file and each header of ours it includes, as they stood when it was
++// compiled. A dependency rule names an embedded file, so an edit of one compiles this again.
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wc23-extensions"
++static const unsigned char emitting_c[] = {
++#embed "llvm_wrapper.c"
++    ,
++#embed "llvm_wrapper.h"
++    ,
++#embed "../../../../runtime/avra_box.h"
++};
++#pragma clang diagnostic pop
++
++// `h` and the `len` octets at `p` as one number, eight octets a step.
++static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
++    h = (h ^ len) * 0x9E3779B97F4A7C15u;
++    for (size_t i = 0; i < len; i += 8) {
++        uint64_t word = 0;
++        memcpy(&word, p + i, len - i < 8 ? len - i : 8);
++        h = (h ^ word) * 0x9E3779B97F4A7C15u;
++        h ^= h >> 32;
++    }
++    return h;
++}
++
++// WHAT EMITS AN OBJECT HERE, as one number: the C above, the hot leaves it inlines, the LLVM linked, and the
++// ways the environment chooses. Never the whole compiler, whose other code no object reads.
++int64_t avra_llvm_emitter(void) {
++    unsigned version[3];
++    LLVMGetVersion(&version[0], &version[1], &version[2]);
++    int64_t modes = emit_modes();
++    uint64_t h = folded(0, emitting_c, sizeof emitting_c);
++    h = folded(h, avra_hot_bc, avra_hot_bc_len);
++    h = folded(h, (const unsigned char*)version, sizeof version);
++    return (int64_t)folded(h, (const unsigned char*)&modes, sizeof modes);
++}
++
+ // THE CENSUS'S PER-SITE RECORDS (AvraCensusRow, avra_box.h). A counted site owns a record — what it
+ // counted, the bytes it was charged, what it counts, its label and the fn it stands in — and bumps it
+ // in place: no call and no table probe where it stands. A record carries the census's metadata kind,
+diff --git a/packages/std-native/src/c/llvm_wrapper.h b/packages/std-native/src/c/llvm_wrapper.h
+index 1372c36..d789075 100644
+--- a/packages/std-native/src/c/llvm_wrapper.h
++++ b/packages/std-native/src/c/llvm_wrapper.h
+@@ -40,7 +40,7 @@ void avra_llvm_set_nounwind(LLVMValueRef fn);
+ int avra_llvm_is_nounwind(LLVMValueRef fn);
+ void avra_llvm_set_site(LLVMValueRef fn, const char* site);
+ int64_t avra_llvm_census_types(void);
+-int64_t avra_llvm_emit_modes(void);
++int64_t avra_llvm_emitter(void);
+ void avra_llvm_build_census_box(LLVMBuilderRef b, LLVMModuleRef m, const char* label);
+ void avra_llvm_build_census_row(LLVMBuilderRef b, LLVMModuleRef m, const char* label);
+ LLVMValueRef avra_llvm_get_named_function(LLVMModuleRef m, const char* name);
+diff --git a/packages/std-native/src/llvm.av b/packages/std-native/src/llvm.av
+index 9e4998a..d2b3aa3 100644
+--- a/packages/std-native/src/llvm.av
++++ b/packages/std-native/src/llvm.av
+@@ -462,10 +462,11 @@ export fn objects_made() -> string? {
+ /// inlined (`AVRA_INLINE_RUNTIME=0` keeps them calls).
+ export fn inlines_runtime() -> bool { avra_llvm_inlines_runtime() != 0 }
+ 
+-/// The ways the objects this process writes are emitted that its environment chooses — frame
+-/// pointers kept, boxes counted by type, stores tracked — as one word: each makes another object of
++/// What emits the objects this process writes, as one number: the C that writes them, the runtime's
++/// layouts and hot leaves it writes by, the LLVM it links, and the ways its environment chooses —
++/// frame pointers kept, boxes counted by type, stores tracked. Another of any makes another object of
+ /// the same code, so a kept object's key holds it.
+-export fn emit_modes() -> int { avra_llvm_emit_modes() }
++export fn emitter() -> int { avra_llvm_emitter() }
+ 
+ /// What a module is written as. An `Object`'s module leaves with its context,
+ /// for a worker to write and dispose.
+diff --git a/packages/std-native/src/llvm_api.av b/packages/std-native/src/llvm_api.av
+index 6133d50..106754c 100644
+--- a/packages/std-native/src/llvm_api.av
++++ b/packages/std-native/src/llvm_api.av
+@@ -23,7 +23,7 @@ extern fn avra_llvm_add_function(m: ptr, name: string, fn_type: ptr) -> ptr
+ extern fn avra_llvm_set_weak_odr(fn_val: ptr)
+ extern fn avra_llvm_set_site(fn_val: ptr, site: string)
+ extern fn avra_llvm_census_types() -> int
+-extern fn avra_llvm_emit_modes() -> int
++extern fn avra_llvm_emitter() -> int
+ extern fn avra_llvm_drops_by_atom() -> int
+ extern fn avra_llvm_build_census_box(b: ptr, m: ptr, label: string)
+ extern fn avra_llvm_build_census_row(b: ptr, m: ptr, label: string)
+diff --git a/packages/std-native/src/tests/emitter_spec.av b/packages/std-native/src/tests/emitter_spec.av
+new file mode 100644
+index 0000000..f4dfe9d
+--- /dev/null
++++ b/packages/std-native/src/tests/emitter_spec.av
+@@ -0,0 +1,45 @@
++// What emits an object is known by the C that writes it: the number an object is named with folds that C as it was
++// compiled, so a header of ours it comes to include and does not fold would leave an object standing that another
++// layout wrote.
++use @std.io.{read_text}
++use @std.path.{joined_path}
++use @std.test.{same}
++
++const C: string = "src/c"
++
++const WRITER: string = "llvm_wrapper.c"
++
++/// Where the headers of ours stand: beside the C, else among the runtime's.
++const PLACES: List<string> = [C, "../../runtime"]
++
++/// The text of our file `name`; none where it is not ours.
++fn ours(name: string) -> string? {
++    for p in PLACES {
++        let text = read_text(joined_path(p, name)) catch { continue }
++        return text
++    }
++    null
++}
++
++/// What each line of `text` that begins with `word` names in quotes, its last part alone.
++fn quoted(text: string, word: string) -> List<string> {
++    [l.split("\"")[1].split("/").last()! for l in text.split("\n") if l.starts_with("${word} \"")]
++}
++
++/// `name` and each file of ours it includes, and they include, each once.
++fn included(name: string) -> List<string> {
++    mut met = [name]
++    mut next = 0
++    while next < met.length {
++        for n in quoted(ours(met[next]) ?? "", "#include") { if !met.contains(n) && ours(n) != null { met.push(n) } }
++        next = next + 1
++    }
++    met
++}
++
++spec "emitter — what names an object" {
++    then "every file of ours the C that writes objects is compiled from is folded into it" {
++        let folded = quoted(ours(WRITER)!, "#embed")
++        same([n for n in included(WRITER) if !folded.contains(n)].join(" "), "")
++    }
++}

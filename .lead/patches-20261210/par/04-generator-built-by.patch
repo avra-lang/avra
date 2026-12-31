@@ -1,0 +1,283 @@
+diff --git a/packages/avra2/src/commands/building.av b/packages/avra2/src/commands/building.av
+index 496c113d60d..4153814802e 100644
+--- a/packages/avra2/src/commands/building.av
++++ b/packages/avra2/src/commands/building.av
+@@ -64,7 +64,7 @@ fn built_over(
+     for listen in listening { ctx.engine.on_event(listen) }
+     let chosen: dyn BuildFront = if syntax { SyntaxFront { compiler: fronted } } else { fronted }
+     ctx front = chosen
+-    ctx generating = runner(root, fronted.disk.name)
++    ctx generating = runner(root, fronted.disk.name, this_compiler())
+     ctx.engine.place(fronted.disk.name, root)
+     ctx.engine.resumed(frontier, root: root)
+     let build = Build {
+diff --git a/packages/avra2/src/commands/companion.av b/packages/avra2/src/commands/companion.av
+index 852e03867da..010a1792952 100644
+--- a/packages/avra2/src/commands/companion.av
++++ b/packages/avra2/src/commands/companion.av
+@@ -11,7 +11,7 @@ use @std.cli.{CliResult, Runnable, arg, command}
+ use @std.engine.engine.{Engine, engine}
+ use @std.engine.store.{disk_store, machine_store}
+ use commands.building.{STORE, here_root}
+-use commands.generators.{runner}
++use commands.generators.{runner, this_compiler}
+ 
+ type Companion = {}
+ 
+@@ -24,7 +24,7 @@ impl Runnable for Companion {
+         }
+         // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+         ctx engine = Engine.opened(disk_store(machine_store(STORE)), build_definitions())
+-        ctx generating = runner(root, name)
++        ctx generating = runner(root, name, this_compiler())
+         let std = std_root()
+         if std != null { place_prelude(std!) }
+         let p = AvraPackage.lying_at(name, root)
+diff --git a/packages/avra2/src/commands/generators.av b/packages/avra2/src/commands/generators.av
+index 46476633f0e..ee4aaaf3457 100644
+--- a/packages/avra2/src/commands/generators.av
++++ b/packages/avra2/src/commands/generators.av
+@@ -14,15 +14,23 @@ use @std.avra.generated.{
+     unbuilt,
+ }
+ use @std.avra.package.{MANIFEST, tool_rows}
+-use @std.io.{env, make_dirs, read_text, write_text}
++use @std.engine.hash.{hash}
++use @std.io.{env, make_dirs, read_bytes, read_text, write_text}
+ use @std.path.{joined_path}
+ use @std.process.{cmd, inherited, this_program}
++use @std.time.{now_ns}
+ 
+ /// The runner a build here answers its generators by: a tool for each ask — and none inside a tool, whose own build
+ /// uses what is written alone, so no tool ever asks for one.
+-export fn runner(root: string, own: string) -> AvraRunner? {
++export fn runner(root: string, own: string, by: string) -> AvraRunner? {
+     if env(IN_TOOL) != null { return null }
+-    per_ask((ask) -> tool_made(root, own, ask))
++    per_ask((ask) -> tool_made(root, own, ask)) with { by: by }
++}
++
++/// What this compiler is, by its own bytes: a tool is built by it, so what one makes is read by no other.
++export fn this_compiler() -> string {
++    // LICENSED input.tool_run: the running program's own bytes, what its tools are built by
++    match read_bytes(this_program().path) { .Ok(octets) -> hash(octets).spelled(), .Err(_) -> "${now_ns()}" }
+ }
+ 
+ /// Set in a tool's own process: its build runs no generator.
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index 65ccd714d4c..122a7cc4fd2 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -23,16 +23,17 @@ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+ use @std.engine.hash.{hash}
+ use @std.process.{Env, Output, ProcessError, cmd, inherited, this_program, tool_at}
+ 
+-/// The runner the package at `root` answers its generators by, over the std root `std`: one tool for the asks handed
+-/// over at once — none inside a tool, whose own build uses what is written alone, so no tool asks for one.
+-export fn runner(root: string, std: string) -> AvraRunner? {
++/// The runner the package at `root` answers its generators by, over the std root `std`, its tools built by the compiler
++/// whose code `by` names: one tool for the asks handed over at once — none inside a tool, whose own build uses what is
++/// written alone, so no tool asks for one.
++export fn runner(root: string, std: string, by: string) -> AvraRunner? {
+     if env(IN_TOOL) != null { return null }
+     let maker = ToolMaker {
+         root: root,
+         own: manifest_named(read_text(joined_path(root, MANIFEST)) catch "") ?? "",
+         std: std,
+     }
+-    AvraRunner { run: (asks) -> maker.made(asks) }
++    AvraRunner { by: by, run: (asks) -> maker.made(asks) }
+ }
+ 
+ /// Set in a tool's own build: it runs no generator.
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 7f696a8550e..788f8da0588 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -11,9 +11,10 @@ use @std.engine.store.{disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text}
+ use image.{RUNTIME, image}
++use @std.meta.{code_hash}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+-use @std.time.{secs, sleep}
++use @std.time.{now_ns, secs, sleep}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+@@ -58,7 +59,8 @@ fn ran() -> int {
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+-    ctx generating = runner(dir, std)
++    // its tools are built by all of this command, the runner among it, so it is named by the whole of it
++    ctx generating = runner(dir, std, code_hash(ran) ?? "${now_ns()}")
+     in_force().resumed(BUILT, root: absolute(dir))
+     let answer = built(dir, std, if argv().get(1) == "--made" { argv().get(2) } else { null })
+     in_force().kept_frontier(BUILT, root: absolute(dir))
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 55b6c93db1d..f265abe8394 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -126,19 +126,20 @@ impl AvraGenerated {
+ @Encoded
+ type AvraItemAsk = { at: int, ask: AvraGeneratorAsk }
+ 
+-/// What runs a build's generators: the asks handed over, answered at once and in order.
+-export type AvraRunner = { run: fn(List<AvraGeneratorAsk>) -> List<AvraGenerated> }
++/// What runs a build's generators: the asks handed over, answered at once and in order, and `by`, what builds and runs
++/// the tools that answer them — another `by` may answer an ask otherwise, so an answer is never read past its own.
++export type AvraRunner = { by: string, run: fn(List<AvraGeneratorAsk>) -> List<AvraGenerated> }
+ 
+ /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
+ export ctx generating: AvraRunner? = null
+ 
+-/// Whether a runner stands in this process: asked each process and kept by its value, so what annotations make where
+-/// none ran is never read where one does.
++/// What builds and runs this process's generator tools, none where no runner stands: asked each process and kept by its
++/// value, so what annotations make where none ran, or where another compiler built the tool, is never read here.
+ @input
+-export fn generators_run() -> bool { ctx.generating != null }
++export fn generators_by() -> string? { ctx.generating?.by }
+ 
+ /// A runner that answers each ask alone by `one`.
+-export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner { AvraRunner { run: (asks) -> asks.map(one) } }
++export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner { AvraRunner { by: "", run: (asks) -> asks.map(one) } }
+ 
+ impl AvraGeneratorAsk {
+     /// What its generator makes of its item: a tool's answer for it alone — or the answer a batch it was asked in
+@@ -151,10 +152,10 @@ impl AvraGeneratorAsk {
+         )
+     }
+ 
+-    /// Whether a runner stands, having read what its generator is made of — its package's written files and
+-    /// `@std.meta`'s: what `made` reads before any tool runs, wherever its answer is made.
++    /// Whether a runner stands, having read what builds its tool and what its generator is made of — its package's
++    /// written files and `@std.meta`'s: what `made` reads before any tool runs, wherever its answer is made.
+     fn makers_read() -> bool {
+-        if !generators_run() { return false }
++        if generators_by() == null { return false }
+         for p in [self.package, META].distinct() { let _ = AvraPackage { name: p }.written_print() }
+         true
+     }
+@@ -176,7 +177,7 @@ impl AvraGeneratorAsk {
+ /// through the runner in force at once, and each answer is settled under its own ask — so asking one after finds it,
+ /// and an ask none of them named is worked out alone.
+ export fn generated_ahead(asks: List<AvraGeneratorAsk>) {
+-    if !generators_run() { return }
++    if generators_by() == null { return }
+     in_force().defined(AvraGeneratorAsk_made_definition())
+     let open = asks
+         .distinct_by((a) -> AvraGeneratorAsk_made_question(a).key().spelled())
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 3f44c57a389..8194d44a69b 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -8,7 +8,7 @@ use @std.ir.{Ins}
+ use @std.test.{all_of, same}
+ use @std.meta.{Decls, Directive, Node, Stmts, dedented}
+ use generated.{AvraGeneratorAsk, AvraGenerated, AvraRunner, generating, per_ask, tool_entry}
+-use items.{AvraGeneratorCall, AvraSymbol, avra_head}
++use items.{AvraGeneratorCall, AvraSourceFile, AvraSymbol, avra_head}
+ use lowers.{AvraBuilt}
+ use package.{AvraPackage, AvraSources}
+ 
+@@ -655,6 +655,32 @@ spec "generated — one store, two processes" {
+     }
+ }
+ 
++/// What the generators of `app`'s program make in an engine of its own over `store`, each answering `made`, by a runner
++/// whose tools the compiler `by` builds: the batches it was handed, then what was made.
++fn made_by(store: EngineMemoryStore, by: string, made: string) -> string {
++    ctx engine = Engine.opened(store, definitions())
++    let heard: Cell<List<string>> = Cell.new([])
++    ctx generating = hearing(heard, (_a) -> AvraGenerated.Made([made])) with { by: by }
++    listed(MAIN_TEXT)
++    APP.made_ahead("src/main.av")
++    let texts = APP
++        .asks(AvraSourceFile.Written("src/t.av"))
++        .map(it.ask.made().texts().join(""))
++        .join(" ")
++    "${heard.get().length} ${texts}"
++}
++
++spec "generated — one store, two compilers" {
++    then "what a tool one compiler built made is never another's answer: each asks its own, and finds it again" {
++        let store = memory_store()
++        same(
++            [made_by(store, "one", "type A = {}"), made_by(store, "two", "type B = {}"), made_by(store, "two", "type C = {}"), made_by(store, "one", "type C = {}")]
++                .join(" | "),
++            "1 type A = {} | 1 type B = {} | 0 type B = {} | 0 type A = {}",
++        )
++    }
++}
++
+ /// The text `i` spells as a constant: none where it spells none.
+ fn spelled_text(i: Ins) -> string? {
+     match i { .ConstStr(_, t) -> t, rest -> null }
+@@ -683,6 +709,7 @@ const DEP_MAIN: string = "use @q.dep.{D}\n\nlet v = D { k: 1 }.k\n"
+ /// between.
+ fn hearing(heard: Cell<List<string>>, answer: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
+     AvraRunner {
++        by: "",
+         run: (asks) -> {
+             heard.set(heard.get().concat([asks.map(it.file).join(",")]))
+             asks.map(answer)
+diff --git a/packages/std-c/src/clang.av b/packages/std-c/src/clang.av
+index 801f72e1503..aff157e8bba 100644
+--- a/packages/std-c/src/clang.av
++++ b/packages/std-c/src/clang.av
+@@ -75,7 +75,7 @@ impl Clang {
+     fn archived(paths: List<string>, to: string) -> CRefusal? {
+         let beside = joined_path(dir_of(self.tool.path), "llvm-ar")
+         let ar = match tool(if beside_stands(beside) { beside } else { "ar" }) {
+-            .Ok(t) -> t,
++            .Ok(t) -> path_tool(t.path) ?? t,
+             .Err(e) -> { return CRefusal.Stopped(to, unfinished(e)) },
+         }
+         match (cmd(ar, ["rcs", to].concat(paths)) with { env: minimal().with_var("ZERO_AR_DATE", "1") })
+@@ -153,6 +153,21 @@ fn clang_said(path: string, by: string) -> string? {
+     }
+ }
+ 
++/// Where the tool `name` stands, by the PATH or as a path of its own; absent where none does.
++@input
++fn tool_path(name: string) -> string? {
++    // LICENSED input.tool_run: where a tool stands, found as running it finds it
++    match tool(name) { .Ok(t) -> t.path, .Err(_) -> null }
++}
++
++/// The tool `name`, read by where it stands and by its binary's stamp, so what it says is asked again of another; one
++/// with no stamp to tell by is asked again each run. Absent where none stands.
++fn path_tool(name: string) -> Tool? {
++    let at? = tool_path(name) else { return null }
++    if binary_stamp(at) == null { let _ = this_run() }
++    tool_at(name, at)
++}
++
+ /// The stamp of the binary at `path`: none where there is no telling.
+ @input
+ fn binary_stamp(path: string) -> int? { stamp(path) }
+diff --git a/packages/std-c/src/symbols.av b/packages/std-c/src/symbols.av
+index e2441b4e56e..38ce8071c8e 100644
+--- a/packages/std-c/src/symbols.av
++++ b/packages/std-c/src/symbols.av
+@@ -1,7 +1,7 @@
+ //! WHAT OBJECTS DEFINE, by the names C gives them.
+ use @std.engine.engine.{engine}
+ use @std.engine.marks.{question}
+-use @std.process.{cmd, tool}
++use @std.process.{cmd}
+ use clang.{Clang}
+ use object.{CObject}
+ use refusal.{this_run}
+@@ -27,7 +27,7 @@ fn names_defined(objects: List<CObject>, way: CWay) -> List<string>? {
+ 
+ /// `nm` run over `objects`.
+ fn symbols_said(objects: List<CObject>) -> string? {
+-    let nm = match tool("nm") { .Ok(t) -> t, .Err(_) -> { return null } }
++    let nm? = path_tool("nm") else { return null }
+     // LICENSED input.tool_run: the symbols of objects named by everything they are made of
+     match (cmd(nm, ["-g"].concat(objects.map(it.path))) with { max_capture: 67108864 }).outcome() {
+         .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null },

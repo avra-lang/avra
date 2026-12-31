@@ -1,0 +1,1107 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index a2900d7..3f45cd0 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -43,9 +43,10 @@ impl ImageRefusal {
+ type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<string> }
+ 
+ /// THE IMAGE of the program the package `package` names, and where it stands: linked beside there and moved over it, so a
+-/// binary standing there is replaced, never written through.
++/// binary standing there is replaced, never written through. `counted`, it stands beside the plain one and records
++/// the work it does again (runtime/avra_rework.c).
+ @question
+-export fn image(package: string) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package)) }
++export fn image(package: string, counted: bool) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package, counted)) }
+ 
+ /// What a link of `package`'s program reads, apart from its objects: an edit inside a body moves none of it.
+ @question
+@@ -82,17 +83,17 @@ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+ }
+ 
+ /// The units `parts` links, each with its object, its entry last: every object not kept yet worked out at once first.
+-fn linked_units(package: string, parts: ImageParts) -> Result<List<ImageUnit>, string> {
++fn linked_units(package: string, parts: ImageParts, counted: bool) -> Result<List<ImageUnit>, string> {
+     in_force()
+         .vouched(
+             () -> {
+-                objects_ahead(package, parts.entry, parts.homes)
++                objects_ahead(package, parts.entry, parts.homes, counted)
+                 true
+             },
+         )
+-    let entry = ProgramUnit { package: package, entry: parts.entry, at: null }
++    let entry = ProgramUnit { package: package, entry: parts.entry, at: null, counted: counted }
+     .Ok(
+-        [u for h in parts.homes for u in home_objects(package, parts.entry, h)?]
++        [u for h in parts.homes for u in home_objects(package, parts.entry, h, counted)?]
+             .concat([ImageUnit { name: entry.name(), object: unit_object(entry)? }]),
+     )
+ }
+@@ -101,18 +102,19 @@ fn linked_units(package: string, parts: ImageParts) -> Result<List<ImageUnit>, s
+ fn stopped<T>(r: Result<T, string>) -> Result<T, ImageRefusal> { match r { .Ok(t) -> .Ok(t), .Err(why) -> .Err(ImageRefusal.Stopped(why)) } }
+ 
+ /// `package`'s program linked from its parts, each package's C and words, and the runtime.
+-fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
++fn linked(package: string, counted: bool) -> Result<EngineLocation, ImageRefusal> {
+     let parts = image_parts(package)?
+     let build = EnginePlace.Package(package).at(BUILD)
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+-    let out = joined_path(dir, package)
++    let name = if counted { "${package}.counted" } else { package }
++    let out = joined_path(dir, name)
+     // an object the store lost is let go with the answers that named it, so asked again the units are made again
+-    let units = stopped(linked_units(package, parts))?
+-    let objects = objects_placed(units) catch { stopped(objects_placed(stopped(linked_units(package, image_parts(package)?))?))? }
++    let units = stopped(linked_units(package, parts, counted))?
++    let objects = objects_placed(units) catch { stopped(objects_placed(stopped(linked_units(package, image_parts(package)?, counted))?))? }
+     let _ = stopped(link(out, objects, stopped(link_words(package, parts.packages))?))?
+     let _ = write_text("${out}.units", units_listed(units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+-    let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
++    let at = EnginePlace.Package(package).at(joined_path(BUILD, name))
+     in_force().left(at)
+     .Ok(at)
+ }
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index ee3ed5d..a930656 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -1,4 +1,4 @@
+-//! `avra3 <package> [--time] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
++//! `avra3 <package> [--time] [--counted] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
+ //! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+@@ -27,7 +27,7 @@ use times.{BuildTimes}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+-fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
++fn built(dir: string, std: string, shown: string?, counted: bool) -> Result<string, string> {
+     let manifest = read_text(joined_path(dir, MANIFEST)) catch ""
+     let name? = manifest_named(manifest) else { fail "`${dir}` holds no manifest naming a package" }
+     let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, "std-prelude"))
+@@ -35,7 +35,7 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
+     me.place_reached(std)
+     if shown != null { return .Ok(made_shown(shown!)) }
+-    match image(me.name) {
++    match image(me.name, counted) {
+         .Ok(at) -> .Ok(in_force().on_disk(at)!),
+         .Err(why) -> {
+             refusal_told(why.refused())
+@@ -57,9 +57,15 @@ fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { join
+ /// The word that asks a build to say where its time and memory went.
+ const TIME: string = "--time"
+ 
++/// The word that asks for a program that records the work it does again, built beside the plain one.
++const COUNTED: string = "--counted"
++
+ /// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+ const BUILT: string = "build"
+ 
++/// What a counted build keeps of its own, so neither lets go of what the other stands on.
++const COUNTED_BUILT: string = "build, counted"
++
+ /// The package at the first argument, else here, built over the store kept beside it, the store's own job started
+ /// aside after: its status. `--collect` runs that job here instead, saying what it did; `--collect-aside` runs it saying
+ /// nothing, as a build starts it.
+@@ -71,8 +77,10 @@ fn ran() -> int {
+     let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
+     let launched = spent_by_now()
+     times?.passed("the process started", launched)
+-    let words = argv().filter(it != TIME)
++    let words = argv().filter(it != TIME && it != COUNTED)
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
++    let counted = argv().contains(COUNTED)
++    let kept_as = if counted { COUNTED_BUILT } else { BUILT }
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+@@ -82,10 +90,10 @@ fn ran() -> int {
+     }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+-    in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
+-    let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
++    in_force().step("the last build taken up", () -> in_force().resumed(kept_as, root: absolute(dir)))
++    let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null }, counted)
+     in_force()
+-        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
++        .step("what it learned kept", () -> in_force().kept_frontier(kept_as, root: absolute(dir)))
+     last_job_told()
+     in_force().step("the store's clean-up started aside", () -> collect_aside())
+     if times != null { eprintln(times!.told()) }
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index d367000..b06cc91 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -15,13 +15,16 @@ use @std.io.{env, make_dirs, read_bytes, removed_tree, renamed, this_process}
+ use @std.ir.{Ins, Layout}
+ use @std.native.{
+     Body,
++    Counting,
+     Lowered,
+     Owned,
++    counted,
+     emit_bitcode,
+     emit_index,
+     emitter,
+     memory,
+     object_of_bitcode,
++    runs_itself,
+     writes_no_cell,
+ }
+ use @std.path.{joined_path}
+@@ -61,9 +64,10 @@ impl UnitObject {
+ @Saved
+ export type ImageUnit = { name: string, object: UnitObject }
+ 
+-/// A unit of the program whose entry is the file `entry` of the package `package`: the entry itself where `at` is none.
++/// A unit of the program whose entry is the file `entry` of the package `package`: the entry itself where `at` is none — emitted
++/// `counted` where the build asks what it does again.
+ @Encoded
+-export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt? }
++export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt?, counted: bool = false }
+ 
+ /// A unit as its callers read it: its name, its layouts, whether it writes no cell, and whether it is small enough to
+ /// ride along where it is called.
+@@ -73,10 +77,29 @@ type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: boo
+ /// A unit's code, each code hash it asks answered, and where each unit it names is.
+ type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
+ 
++impl UnitCode {
++    /// How a counted build counts it: a question's asker asks the engine, which counts its runs.
++    fn counting() -> Counting {
++        if self.named.values().any((at) -> at.asked.head?.name() == ASKER) {
++            Counting.Ask
++        } else if runs_itself(self.unit.ins) {
++            Counting.Run
++        } else {
++            Counting.Part
++        }
++    }
++}
++
++/// The fn of @std/engine every question's asker calls.
++const ASKER: string = "answered_defined"
++
+ impl ProgramUnit {
+     /// The unit `at` of the same program.
+     fn beside(at: AvraUnitAt) -> ProgramUnit { self with { at: at } }
+ 
++    /// It as a plain build reads it: its code is one, counted or not.
++    fn plain() -> ProgramUnit { self with { counted: false } }
++
+     /// Its code.
+     fn code() -> UnitCode {
+         let p = AvraPackage { name: self.package }
+@@ -89,12 +112,12 @@ impl ProgramUnit {
+ 
+     /// Its code, read through its print: code that came out alike is the same read.
+     fn heard() -> UnitCode {
+-        let _ = unit_print(self)
++        let _ = unit_print(self.plain())
+         in_force().vouched(() -> self.code())
+     }
+ 
+     /// What a link knows it by.
+-    fn name() -> string { if self.at == null { ENTRY } else { unit_face(self).name } }
++    fn name() -> string { if self.at == null { ENTRY } else { unit_face(self.plain()).name } }
+ }
+ 
+ /// What a program's entry is emitted and linked as.
+@@ -134,24 +157,24 @@ fn emission() -> int { emitter() }
+ 
+ /// The units of the file `home` the program whose entry is the file `entry` of `package` links, each with its object.
+ @question
+-export fn home_objects(package: string, entry: string, home: AvraPackageFile) -> Result<
++export fn home_objects(package: string, entry: string, home: AvraPackageFile, counted: bool) -> Result<
+     List<ImageUnit>,
+     string,
+ > {
+-    [ImageUnit { name: u.name(), object: unit_object(u)? } for u in units_in(package, entry, home)]
++    [ImageUnit { name: u.name(), object: unit_object(u)? } for u in units_in(package, entry, home, counted)]
+ }
+ 
+ /// The units of the file `home` that program links, in order.
+-fn units_in(package: string, entry: string, home: AvraPackageFile) -> List<ProgramUnit> {
+-    [ProgramUnit { package: package, entry: entry, at: at } for at in AvraPackage { name: package }.reached_in(entry, home)]
++fn units_in(package: string, entry: string, home: AvraPackageFile, counted: bool) -> List<ProgramUnit> {
++    [ProgramUnit { package: package, entry: entry, at: at, counted: counted } for at in AvraPackage { name: package }.reached_in(entry, home)]
+ }
+ 
+ /// The objects of the files `homes` of that program worked out at once: of a file an edit may have moved, each that does
+ /// not stand. A file is never asked whether it stands, which would make its objects here, one after another.
+-export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageFile>) {
+-    let open = homes.filter((h) -> !in_force().held_here(home_objects_question(package, entry, h)))
+-    let units = [u for h in open for u in units_in(package, entry, h)]
+-        .concat([ProgramUnit { package: package, entry: entry, at: null }])
++export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageFile>, counted: bool) {
++    let open = homes.filter((h) -> !in_force().held_here(home_objects_question(package, entry, h, counted)))
++    let units = [u for h in open for u in units_in(package, entry, h, counted)]
++        .concat([ProgramUnit { package: package, entry: entry, at: null, counted: counted }])
+     in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
+ }
+ 
+@@ -198,11 +221,11 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+     let own = u.heard()
+     let carried = carried_by(u, own)
+     let codes = [own].concat(carried)
+-    let bodies = codes.map((c) -> body_of(c.unit))
++    let bodies = codes.map((c) -> if u.counted { counted(body_of(c.unit), c.counting()) } else { body_of(c.unit) })
+     mut stubs: Map<string, Body> = {}
+     for b in bodies { stubs.set(b.name, b) }
+     let known = stubs.length
+-    for c in codes { for n, at in c.named { if !stubs.has(n) { stubs.set(n, stub_of(unit_face(u.beside(at)))) } } }
++    for c in codes { for n, at in c.named { if !stubs.has(n) { stubs.set(n, stub_of(unit_face(u.plain().beside(at)))) } } }
+     let entry = u.at == null
+     let nothing = Body { name: ENTRY, gives: null, ins: [] }
+     let placed = memory(
+@@ -261,7 +284,7 @@ fn carried_by(u: ProgramUnit, own: UnitCode) -> List<UnitCode> {
+                 if seen.get(n) ?? false { continue }
+                 seen.set(n, true)
+                 let at? = c.named.get(n) else { continue }
+-                let called = u.beside(at)
++                let called = u.plain().beside(at)
+                 if !unit_face(called).rides { continue }
+                 if taken.length >= CARRIED_MOST { return taken }
+                 let code = called.heard()
+diff --git a/packages/std-ir/src/rows.av b/packages/std-ir/src/rows.av
+index c2a73be..0b84e5b 100644
+--- a/packages/std-ir/src/rows.av
++++ b/packages/std-ir/src/rows.av
+@@ -72,6 +72,109 @@ export once fn rt_sigs() -> List<RtSig> {
+             reach: Reach.Pure,
+             boxes: [Box.Text],
+         },
++        // THE REWORK RECORDER (avra_rework.c): what a body built counted tells as it runs. It touches the recorder
++        // alone, which no answer reads, and no other body names one of these.
++        RtSig {
++            name: "avra_rework_open",
++            ret: RtKind.I64,
++            params: [RtKind.Ptr],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++            boxes: [Box.Text],
++        },
++        RtSig {
++            name: "avra_rework_ask",
++            ret: RtKind.I64,
++            params: [RtKind.Ptr],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++            boxes: [Box.Text],
++        },
++        RtSig {
++            name: "avra_rework_word",
++            ret: RtKind.Void,
++            params: [RtKind.I64, RtKind.I64],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_box",
++            ret: RtKind.Void,
++            params: [RtKind.I64, RtKind.Ptr],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_tagged",
++            ret: RtKind.Void,
++            params: [RtKind.I64, RtKind.I64, RtKind.I64, RtKind.I64],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_answer",
++            ret: RtKind.Void,
++            params: [RtKind.I64],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_close",
++            ret: RtKind.Void,
++            params: [RtKind.I64],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_born",
++            ret: RtKind.Void,
++            params: [RtKind.Ptr],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_read",
++            ret: RtKind.Void,
++            params: [RtKind.Ptr],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_wrote",
++            ret: RtKind.Void,
++            params: [RtKind.Ptr],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
++        RtSig {
++            name: "avra_rework_world",
++            ret: RtKind.Void,
++            params: [],
++            owns_result: false,
++            has_owned_twin: false,
++            host: RtHost.Unhosted,
++            reach: Reach.Pure,
++        },
+         // The census's quiet mark opened (1) or closed (0): what runs under it, and every box made
+         // under it, moves no count. A runtime without the census keeps no counts to hide.
+         RtSig {
+diff --git a/packages/std-native/src/c/llvm_load.c b/packages/std-native/src/c/llvm_load.c
+index 4f02938..d3ac213 100644
+--- a/packages/std-native/src/c/llvm_load.c
++++ b/packages/std-native/src/c/llvm_load.c
+@@ -18,7 +18,7 @@
+     X(LLVMAppendBasicBlockInContext) X(LLVMArrayType2) X(LLVMBuildAdd) X(LLVMBuildAlloca) X(LLVMBuildAnd) X(LLVMBuildAShr) \
+     X(LLVMBuildBitCast) X(LLVMBuildBr) X(LLVMBuildCall2) X(LLVMBuildCondBr) X(LLVMBuildExtractValue) X(LLVMBuildFAdd) \
+     X(LLVMBuildFCmp) X(LLVMBuildFDiv) X(LLVMBuildFMul) X(LLVMBuildFPToSI) X(LLVMBuildFSub) X(LLVMBuildICmp) \
+-    X(LLVMBuildInsertValue) X(LLVMBuildIntToPtr) X(LLVMBuildInvoke2) X(LLVMBuildLandingPad) X(LLVMBuildLoad2) \
++    X(LLVMBuildInBoundsGEP2) X(LLVMBuildInsertValue) X(LLVMBuildIntToPtr) X(LLVMBuildInvoke2) X(LLVMBuildLandingPad) X(LLVMBuildLoad2) \
+     X(LLVMBuildMemSet) X(LLVMBuildMul) X(LLVMBuildNot) X(LLVMBuildOr) X(LLVMBuildPhi) X(LLVMBuildPtrToInt) \
+     X(LLVMBuildResume) X(LLVMBuildRet) X(LLVMBuildRetVoid) X(LLVMBuildSDiv) X(LLVMBuildSelect) X(LLVMBuildSExt) \
+     X(LLVMBuildShl) X(LLVMBuildSIToFP) X(LLVMBuildSRem) X(LLVMBuildStore) X(LLVMBuildStructGEP2) X(LLVMBuildSub) \
+diff --git a/packages/std-native/src/counting.av b/packages/std-native/src/counting.av
+new file mode 100644
+index 0000000..7757f3f
+--- /dev/null
++++ b/packages/std-native/src/counting.av
+@@ -0,0 +1,164 @@
++//! A BODY COUNTED: what it does told to the rework recorder (runtime/avra_rework.c) as it runs — which fn it is and what
++//! it was handed, what it answered, each cell it makes, reads and writes, and each row it calls that reaches the world.
++//! A pass over instructions, taken only where a build asks for it: what a plain build emits never meets it.
++use @std.ir.{BoxKind, Ins, Layout, Reg, alpha_table, dst_of, remapped, rt_sig_of}
++use native.{Body}
++
++/// How a body stands to the recorder.
++export enum Counting {
++    /// A run of its own, judged by what it was handed.
++    Run
++    /// A question's asker: the engine counts its runs, and what they did is never its caller's.
++    Ask
++    /// Too small to be a run — no loop, no call: what it does is its caller's.
++    Part
++}
++
++/// The body `b` counted as `how` says.
++export fn counted(b: Body, how: Counting) -> Body {
++    if b.ins.is_empty() { return b }
++    let told = CountedBody { layouts: Cell.new(b.layouts), ins: Cell.new([]) }
++    let name = told.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.ConstStr(r, b.name))
++    let frame = match how {
++        .Run -> told.minted(Layout.Word, (r) -> Ins.CallRt(r, OPEN, [name])),
++        .Ask -> told.minted(Layout.Word, (r) -> Ins.CallRt(r, ASK, [name])),
++        .Part -> null,
++    }
++    if how is .Run { for i, l in b.seats { told.folded(frame!, Reg { index: i }, l) } }
++    for at, i in b.ins {
++        let gives = leaves(b.ins, at)
++        if frame != null && gives != null {
++            if how is .Run {
++                told.ins.push(Ins.CallRtVoid(ANSWER, [frame!]))
++                told.folded(frame!, gives!, b.layouts[gives!.index])
++            }
++            told.ins.push(Ins.CallRtVoid(CLOSE, [frame!]))
++        }
++        told.ins.push(i)
++        told.done_by(i)
++    }
++    told.dense(b)
++}
++
++/// Whether a body of the instructions `ins` is a run of its own: one that loops or calls a fn.
++export fn runs_itself(ins: List<Ins>) -> bool { ins.any(it is .LoopStart || it is .Call || it is .CallPtr) }
++
++/// What the body answers where the instruction at `at` begins to leave it: a return inside it, or its last scope's end
++/// before its last return; none anywhere else.
++fn leaves(ins: List<Ins>, at: int) -> Reg? {
++    match ins[at] {
++        .FnExit(gives) -> gives,
++        .ScopeExit(_) if at + 1 < ins.length -> returned(ins[at + 1]),
++        .RetVal(gives) -> if at > 0 && ins[at - 1] is .ScopeExit { null } else { gives },
++        rest -> null,
++    }
++}
++
++/// What the instruction `i` answers where it is a return; none for any other.
++fn returned(i: Ins) -> Reg? { match i { .RetVal(gives) -> gives, rest -> null } }
++
++/// A body as it is counted: each register's layout, and its instructions so far.
++type CountedBody = { layouts: Cell<List<Layout>>, ins: Cell<List<Ins>> }
++
++impl CountedBody {
++    /// The body `b` as counted, its registers numbered in the order they are defined, its seats first: the back end finds
++    /// them by it.
++    fn dense(b: Body) -> Body {
++        let was = self.layouts.get()
++        let ins = self.ins.get()
++        let seats = b.seats.length
++        let at = alpha_table(ins, seats)
++        b with {
++            ins: ins.map((i) -> remapped(i, (r) -> Reg { index: at.get("${r.index}") ?? r.index })),
++            layouts: was.take(seats).concat([was[d!.index] for d in ins.map(dst_of) if d != null]),
++        }
++    }
++
++    /// A new register laid out as `l`, defined by what `made` makes.
++    fn minted(l: Layout, made: fn(Reg) -> Ins) -> Reg {
++        let r = Reg { index: self.layouts.get().length }
++        self.layouts.push(l)
++        self.ins.push(made(r))
++        r
++    }
++
++    /// The value `v` laid out as `l` folded into the run of `frame`, part by part.
++    fn folded(frame: Reg, v: Reg, l: Layout) {
++        match l {
++            .Void -> {},
++            .Word or .Truth or .Real or .Bare -> self.ins.push(Ins.CallRtVoid(WORD, [frame, v])),
++            .Boxed(_) -> self.ins.push(Ins.CallRtVoid(BOX, [frame, v])),
++            .Tagged(counted) -> {
++                let tag = self.minted(Layout.Word, (r) -> Ins.Extract(r, v, 0))
++                let word = self.minted(Layout.Word, (r) -> Ins.Extract(r, v, 1))
++                let counts = self.minted(Layout.Word, (r) -> Ins.ConstInt(r, counted))
++                self.ins.push(Ins.CallRtVoid(TAGGED, [frame, tag, word, counts]))
++            },
++            .Fields(fields) -> { for at, f in fields { self.part_folded(frame, v, at, f) } },
++            .Maybe(value) -> {
++                self.part_folded(frame, v, 0, Layout.Truth)
++                self.part_folded(frame, v, 1, value)
++            },
++        }
++    }
++
++    /// Part `at` of the packed value `v`, laid out as `l`, folded into the run of `frame`.
++    fn part_folded(frame: Reg, v: Reg, at: int, l: Layout) {
++        if l is .Void { return }
++        let part = self.minted(l, (r) -> Ins.Extract(r, v, at))
++        self.folded(frame, part, l)
++    }
++
++    /// What the instruction `i` did to a cell or to the world, told.
++    fn done_by(i: Ins) {
++        match i {
++            .CallRt(dst, callee, args) -> {
++                self.called(callee, args)
++                if self.cell(dst) && MAKERS.contains(callee) { self.ins.push(Ins.CallRtVoid(BORN, [dst])) }
++            },
++            .CallRtVoid(callee, args) -> self.called(callee, args),
++            rest -> {},
++        }
++    }
++
++    /// What a call of the row `callee` with `args` did: a row of the world, or of no registry, did what nothing here sees.
++    fn called(callee: string, args: List<Reg>) {
++        let sig? = rt_sig_of(callee) else {
++            self.ins.push(Ins.CallRtVoid(WORLD, []))
++            return
++        }
++        if callee == CONTEXT_READ {
++            let none = self.minted(Layout.Bare, (r) -> Ins.ConstInt(r, 0))
++            self.ins.push(Ins.CallRtVoid(READ, [none]))
++            return
++        }
++        if sig.reach is .World { self.ins.push(Ins.CallRtVoid(WORLD, [])) }
++        for at, a in args {
++            if self.cell(a) { self.ins.push(Ins.CallRtVoid(if sig.writes.get(at) ?? false { WROTE } else { READ }, [a])) }
++        }
++    }
++
++    /// Whether `r` holds a cell.
++    fn cell(r: Reg) -> bool {
++        match self.layouts.get()[r.index] { .Boxed(box) -> box is .Cell, rest -> false }
++    }
++}
++
++/// The rows that make a cell.
++const MAKERS: List<string> = ["avra_array_sized", "avra_array_sized_words"]
++
++/// The row that reads a context: a cell of the frame in force.
++const CONTEXT_READ: string = "avra_ctx_read"
++
++/// The recorder's rows.
++const OPEN: string = "avra_rework_open"
++const ASK: string = "avra_rework_ask"
++const WORD: string = "avra_rework_word"
++const BOX: string = "avra_rework_box"
++const TAGGED: string = "avra_rework_tagged"
++const ANSWER: string = "avra_rework_answer"
++const CLOSE: string = "avra_rework_close"
++const BORN: string = "avra_rework_born"
++const READ: string = "avra_rework_read"
++const WROTE: string = "avra_rework_wrote"
++const WORLD: string = "avra_rework_world"
+diff --git a/packages/std-native/src/llvm_emit.av b/packages/std-native/src/llvm_emit.av
+index 0e873bf..119708b 100644
+--- a/packages/std-native/src/llvm_emit.av
++++ b/packages/std-native/src/llvm_emit.av
+@@ -28,7 +28,11 @@ const REAL_UNE: int = 14
+ const SIZED: Map<string, bool> = { "avra_array_sized": true, "avra_array_sized_words": false }
+ 
+ /// How a push keeps its word: as it is, as a reference of the box's own, or as the one it is handed.
+-enum Pushed { Plain Shared Moved }
++enum Pushed {
++    Plain
++    Shared
++    Moved
++}
+ 
+ const PUSHED: Map<string, Pushed> = {
+     "avra_array_push": Pushed.Plain,
+diff --git a/packages/std-native/src/tests/counting_spec.av b/packages/std-native/src/tests/counting_spec.av
+new file mode 100644
+index 0000000..b0171ff
+--- /dev/null
++++ b/packages/std-native/src/tests/counting_spec.av
+@@ -0,0 +1,31 @@
++// A body counted for the recorder: what the back end may emit of it.
++use @std.ir.{Ins, Layout, Operation, Reg, dst_of}
++use native.{Body}
++use counting.{Counting, counted}
++
++/// The registers `b` defines, in the order it defines them.
++fn defined(b: Body) -> string { b.ins.map(dst_of).filter(it != null).map("${it!.index}").join(" ") }
++
++/// `x + 3`, its seat `x` the first register.
++fn added() -> Body {
++    let three = Reg { index: 1 }
++    let sum = Reg { index: 2 }
++    Body {
++        name: "added",
++        gives: null,
++        ins: [Ins.ConstInt(three, 3), Ins.Bin(sum, Operation.Add, Reg { index: 0 }, three), Ins.RetVal(sum)],
++        layouts: [Layout.Word, Layout.Word, Layout.Word],
++        seats: [Layout.Word],
++        answer: Layout.Word,
++    }
++}
++
++spec "a counted body" {
++    then "defines its registers in their own order, seats first, each with its layout" {
++        let b = counted(added(), Counting.Run)
++        defined(b) == "1 2 3 4" && b.layouts.length == 5
++    }
++    then "answers the register it answered uncounted" {
++        match counted(added(), Counting.Run).ins.last()! { .RetVal(r) -> r.index == 4, rest -> false }
++    }
++}
+diff --git a/runtime/avra_rework.c b/runtime/avra_rework.c
+new file mode 100644
+index 0000000..3237560
+--- /dev/null
++++ b/runtime/avra_rework.c
+@@ -0,0 +1,458 @@
++// THE REWORK RECORDER. A program built counted says, entering a fn, which it is and what it was handed, and leaving, what
++// it answered; and it says each cell it makes, reads and writes, and each row it calls that reaches the world. So a run
++// of a fn is judged by what it did: one that read nothing older than itself but its arguments answers the same again;
++// one that read an older cell did the same again where its answer is the same too; one that wrote an older cell or
++// reached the world is not judged. A question is the engine's to count, so what it did is never its asker's.
++//
++// A run handed what an earlier run was handed is work done again: the outermost such run is charged its whole time, and
++// nothing inside it is told twice. A pass over a part of the arguments only suspects, so it lets every suspect stand by itself. No program built plainly names anything here, so none links it.
++//
++//   AVRA_REWORK=<path>       where it writes, `.<process>` after it; unset, it records nothing
++//   AVRA_REWORK_STEPS=<n>    how much of its arguments a run is told apart by, in words: 0 (unset) only
++//                            runs and time. Two runs told apart by a part of what they hold differ, so a pass over a part
++//                            says the most a fn can have done again, and -1, all of it, says what it did
++//   AVRA_REWORK_OF=<path>    an earlier pass's words: only the fns it says may have done 1% of the whole again are told apart
++//   AVRA_REWORK_FOR=<secs>   past it nothing more is recorded, and it says so
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include "avra_box.h"
++#include "avra_runtime.h"
++
++// A box's header bit: a cell this recorder saw made. A box made where it stood clears it with the rest of its word.
++#define CELL_SEEN 0x00000200u
++
++enum Class { SAME, ALIKE, UNJUDGED, CLASSES };
++
++typedef struct Fn {
++    const char* name;
++    struct Fn* next;
++    int told;                  // whether its runs are told apart by what they are handed
++    int64_t runs, whole, distinct;
++    int64_t own[CLASSES];
++    int64_t again, again_ns;   // filled as the words are written
++    struct Fn* by;
++    int64_t by_ns;
++} Fn;
++
++typedef struct {
++    Fn* fn;
++    uint64_t handed, answered;
++    int64_t began, inside, probing;  // when it began; the runs' time inside it; the recorder's time before it
++    int64_t serial, read, wrote;     // when it began among cells made; the oldest cell it read, and wrote
++    int64_t claims;
++    int asks, answering;
++} Frame;
++
++// A run told again: the fn, the one that called it, and its time.
++typedef struct { Fn* fn; Fn* by; int64_t ns, runs; } Claim;
++
++typedef struct { Fn* fn; uint64_t key; } Run;
++
++#define NONE INT64_MAX
++
++static int on, stopped;
++static const char* out_at;
++static int64_t steps, serial = 1, probing, started, limit_ns;
++static int picked;
++static Frame* frames;
++static int64_t depth, frame_room;
++static Claim* claims;
++static int64_t claim_count, claim_room;
++static Run* runs;
++static int64_t run_count, run_room;
++typedef struct { const char* at; Fn* fn; } Named;
++static Named* named;
++static int64_t named_count, named_room;
++enum { BUCKETS = 1 << 16 };
++static Fn* fns[BUCKETS];
++typedef struct { const void* cell; int64_t serial; } Born;
++static Born* born;
++static int64_t born_count, born_room;
++static pthread_t ours;
++
++static int64_t now_ns(void) {
++#ifdef __APPLE__
++    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
++#endif
++}
++
++static uint64_t mixed(uint64_t h, uint64_t w) {
++    h ^= w + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++    h *= 0xff51afd7ed558ccdull;
++    return h ^ (h >> 32);
++}
++
++static void* roomed(void* p, int64_t n, size_t each) {
++    p = realloc(p, (size_t)n * each);
++    if (!p) abort();
++    return p;
++}
++
++static Fn* fn_made(const char* name) {
++    uint64_t h = 0;
++    for (const char* c = name; *c; c++) h = mixed(h, (uint64_t)(unsigned char)*c);
++    Fn** at = &fns[h & (BUCKETS - 1)];
++    for (Fn* f = *at; f; f = f->next) if (strcmp(f->name, name) == 0) return f;
++    Fn* f = calloc(1, sizeof(Fn));
++    if (!f) abort();
++    f->name = strdup(name);
++    f->told = !picked;
++    f->next = *at;
++    return *at = f;
++}
++
++// The fn named by the constant at `name`, each module holding one of its own.
++static Fn* fn_at(const char* name) {
++    if ((named_count + 1) * 2 > named_room) {
++        int64_t room = named_room ? named_room * 2 : 1 << 15;
++        Named* grown = calloc((size_t)room, sizeof(Named));
++        if (!grown) abort();
++        for (int64_t i = 0; i < named_room; i++) {
++            if (!named[i].at) continue;
++            uint64_t at = mixed(0, (uint64_t)(uintptr_t)named[i].at) & (uint64_t)(room - 1);
++            while (grown[at].at) at = (at + 1) & (uint64_t)(room - 1);
++            grown[at] = named[i];
++        }
++        free(named);
++        named = grown;
++        named_room = room;
++    }
++    uint64_t at = mixed(0, (uint64_t)(uintptr_t)name) & (uint64_t)(named_room - 1);
++    while (named[at].at && named[at].at != name) at = (at + 1) & (uint64_t)(named_room - 1);
++    if (!named[at].at) {
++        named[at] = (Named){ name, fn_made(name) };
++        named_count++;
++    }
++    return named[at].fn;
++}
++
++static Header* cell_header(const void* p) {
++    Header* h = (Header*)p - 1;
++    return h->tag == AVRA_TAG ? h : NULL;
++}
++
++static Born* born_at(const void* cell) {
++    uint64_t at = mixed(0, (uint64_t)(uintptr_t)cell) & (uint64_t)(born_room - 1);
++    while (born[at].cell && born[at].cell != cell) at = (at + 1) & (uint64_t)(born_room - 1);
++    return &born[at];
++}
++
++// When the cell at `p` was made: before everything where this recorder did not see it.
++static int64_t cell_serial(const void* p) {
++    Header* h = p ? cell_header(p) : NULL;
++    if (!h || !((uint32_t)h->kind_word & CELL_SEEN) || !born_room) return 0;
++    return born_at(p)->serial;
++}
++
++static uint64_t octets_folded(uint64_t h, const unsigned char* at, uint32_t n, int64_t* left) {
++    h = mixed(h, n);
++    while (n > 0 && *left != 0) {
++        uint64_t w = 0;
++        uint32_t k = n < 8 ? n : 8;
++        memcpy(&w, at, k);
++        h = mixed(h, w);
++        at += k;
++        n -= k;
++        --*left;
++    }
++    return h;
++}
++
++// What the box at `p` holds folded into `h`, `left` words of it at most (below 0, no most): a cell, a handle and a box
++// this runtime did not make by where they stand, since what they hold may change under the same arguments.
++static uint64_t box_folded(uint64_t h, const void* p, int64_t* left) {
++    if (!p) return mixed(h, 0);
++    if (*left == 0) return h;
++    --*left;
++    const Header* head = cell_header(p);
++    if (!head || ((uint32_t)head->kind_word & CELL_SEEN)) return mixed(h, (uint64_t)(uintptr_t)p);
++    int32_t kind = avra_kind(head);
++    int32_t shape = kind == KIND_STATIC ? KIND_STR : KIND_SHAPE(kind);
++    if (shape == KIND_STR || shape == KIND_BYTES) return octets_folded(h, (const unsigned char*)p, head->len, left);
++    if (shape == KIND_MAP) {
++        const AvraMap* m = (const AvraMap*)p;
++        h = box_folded(mixed(h, 7), m->keys, left);
++        return box_folded(h, m->vals, left);
++    }
++    if (shape != KIND_ARRAY) return mixed(h, (uint64_t)(uintptr_t)p);
++    const AvraArray* a = (const AvraArray*)p;
++    h = mixed(h, (uint64_t)a->len);
++    for (int64_t i = 0; i < a->len && *left != 0; i++) {
++        uint8_t mark = avra_mark_at(a, i);
++        if (mark & MARK_ABSENT) h = mixed(h, 0xab5e47u);
++        else if (mark & MARK_OWNED) h = box_folded(h, (const void*)(uintptr_t)a->data[i], left);
++        else {
++            h = mixed(h, (uint64_t)a->data[i]);
++            --*left;
++        }
++    }
++    return h;
++}
++
++static int recording(void) { return on && pthread_equal(pthread_self(), ours); }
++
++static int64_t frame_opened(const char* name, int asks) {
++    if (!recording()) return -1;
++    int64_t t = now_ns();
++    if (limit_ns && t - started > limit_ns) {
++        stopped = 1;
++        on = 0;
++        return -1;
++    }
++    if (depth == frame_room) frames = roomed(frames, frame_room = frame_room ? frame_room * 2 : 1024, sizeof(Frame));
++    Fn* f = fn_at(name);
++    frames[depth] = (Frame){ .fn = f, .serial = ++serial, .read = NONE, .wrote = NONE, .claims = claim_count, .asks = asks };
++    int64_t after = now_ns();
++    probing += after - t;
++    frames[depth].probing = probing;
++    frames[depth].began = after;
++    return depth++;
++}
++
++// A fn entered by its name; and a question's asker, whose run the engine judges.
++int64_t avra_rework_open(const char* name) { return frame_opened(name, 0); }
++int64_t avra_rework_ask(const char* name) { return frame_opened(name, 1); }
++
++static uint64_t* folding(int64_t frame) {
++    if (frame < 0 || frame >= depth || steps == 0) return NULL;
++    Frame* f = &frames[frame];
++    if (!f->fn->told || f->asks) return NULL;
++    return f->answering ? &f->answered : &f->handed;
++}
++
++// A seat, or a part of the answer, folded into the run: a word as it is, a box by what it holds, an enum's word as its
++// tag says it rides.
++void avra_rework_word(int64_t frame, int64_t word) {
++    uint64_t* h = folding(frame);
++    if (h) *h = mixed(*h, (uint64_t)word);
++}
++
++void avra_rework_box(int64_t frame, const void* box) {
++    uint64_t* h = folding(frame);
++    if (!h) return;
++    int64_t t = now_ns(), left = steps;
++    *h = box_folded(*h, box, &left);
++    probing += now_ns() - t;
++}
++
++void avra_rework_tagged(int64_t frame, int64_t tag, int64_t word, int64_t counted) {
++    avra_rework_word(frame, tag);
++    if (tag >= 0 && tag < 64 && (counted >> tag) & 1) avra_rework_box(frame, (const void*)(uintptr_t)word);
++    else avra_rework_word(frame, word);
++}
++
++// What is folded from here on is the answer.
++void avra_rework_answer(int64_t frame) {
++    if (frame >= 0 && frame < depth) frames[frame].answering = 1;
++}
++
++static int run_seen(Fn* f, uint64_t key) {
++    if ((run_count + 1) * 2 > run_room) {
++        int64_t room = run_room ? run_room * 2 : 1 << 16;
++        Run* grown = calloc((size_t)room, sizeof(Run));
++        if (!grown) abort();
++        for (int64_t i = 0; i < run_room; i++) {
++            if (!runs[i].fn) continue;
++            uint64_t at = runs[i].key & (uint64_t)(room - 1);
++            while (grown[at].fn) at = (at + 1) & (uint64_t)(room - 1);
++            grown[at] = runs[i];
++        }
++        free(runs);
++        runs = grown;
++        run_room = room;
++    }
++    uint64_t at = key & (uint64_t)(run_room - 1);
++    while (runs[at].fn && (runs[at].fn != f || runs[at].key != key)) at = (at + 1) & (uint64_t)(run_room - 1);
++    if (runs[at].fn) return 1;
++    runs[at] = (Run){ f, key };
++    run_count++;
++    return 0;
++}
++
++static void claimed(int64_t from, Fn* f, Fn* by, int64_t ns) {
++    claim_count = from;
++    if (claim_count == claim_room) claims = roomed(claims, claim_room = claim_room ? claim_room * 2 : 4096, sizeof(Claim));
++    claims[claim_count++] = (Claim){ f, by, ns, 1 };
++}
++
++static void frame_left(int64_t now) {
++    Frame* f = &frames[--depth];
++    Frame* over = depth > 0 ? &frames[depth - 1] : NULL;
++    int64_t took = now - f->began - (probing - f->probing);
++    enum Class c = f->wrote < f->serial ? UNJUDGED : f->read < f->serial ? ALIKE : SAME;
++    f->fn->runs++;
++    f->fn->whole += took;
++    f->fn->own[f->asks ? SAME : c] += took - f->inside;
++    if (over) over->inside += took;
++    if (f->asks) return;
++    if (over) {
++        if (f->read < over->read) over->read = f->read;
++        if (f->wrote < over->wrote) over->wrote = f->wrote;
++    }
++    if (c == UNJUDGED || steps == 0 || !f->fn->told) return;
++    uint64_t key = mixed(mixed(f->handed, (uint64_t)(uintptr_t)f->fn), c == ALIKE ? f->answered | 1 : 0);
++    if (run_seen(f->fn, key)) claimed(steps < 0 ? f->claims : claim_count, f->fn, over ? over->fn : NULL, took);
++    else f->fn->distinct++;
++}
++
++// The run at `frame` left, and every one above it an unwind left without a word.
++void avra_rework_close(int64_t frame) {
++    if (frame < 0 || frame >= depth || !recording()) return;
++    int64_t t = now_ns();
++    while (depth > frame) frame_left(t);
++    probing += now_ns() - t;
++}
++
++// A cell made, read and written, and a row called that reaches the world.
++void avra_rework_born(void* cell) {
++    if (!recording() || !cell) return;
++    Header* h = cell_header(cell);
++    if (!h) return;
++    if ((born_count + 1) * 2 > born_room) {
++        Born* old = born;
++        int64_t room = born_room;
++        born_room = room ? room * 2 : 1 << 16;
++        born = calloc((size_t)born_room, sizeof(Born));
++        if (!born) abort();
++        for (int64_t i = 0; i < room; i++) if (old[i].cell) *born_at(old[i].cell) = old[i];
++        free(old);
++    }
++    Born* b = born_at(cell);
++    if (!b->cell) born_count++;
++    *b = (Born){ cell, ++serial };
++    h->kind_word = (int32_t)((uint32_t)h->kind_word | CELL_SEEN);
++}
++
++void avra_rework_read(const void* cell) {
++    if (!recording() || depth == 0) return;
++    Frame* f = &frames[depth - 1];
++    if (f->read == 0) return;
++    int64_t s = cell_serial(cell);
++    if (s < f->read) f->read = s;
++}
++
++void avra_rework_wrote(const void* cell) {
++    if (!recording() || depth == 0) return;
++    Frame* f = &frames[depth - 1];
++    if (f->wrote == 0) return;
++    int64_t s = cell_serial(cell);
++    if (s < f->wrote) f->wrote = s;
++}
++
++void avra_rework_world(void) {
++    if (recording() && depth > 0) frames[depth - 1].wrote = 0;
++}
++
++static int most_first(const void* a, const void* b) {
++    const Fn* x = *(Fn* const*)a;
++    const Fn* y = *(Fn* const*)b;
++    int64_t p = steps ? x->again_ns : x->whole, q = steps ? y->again_ns : y->whole;
++    return p != q ? (p < q ? 1 : -1) : strcmp(x->name, y->name);
++}
++
++static int by_pair(const void* a, const void* b) {
++    const Claim* x = a;
++    const Claim* y = b;
++    if (x->fn != y->fn) return x->fn < y->fn ? -1 : 1;
++    if (x->by != y->by) return x->by < y->by ? -1 : 1;
++    return 0;
++}
++
++// The words: what the whole came to, the unjudged first; then a line a fn, the most work done again first.
++static void said(void) {
++    if (!on && !stopped) return;
++    on = 0;
++    int64_t now = now_ns(), took = now - started - probing;
++    while (depth > 0) frame_left(now);
++    qsort(claims, (size_t)claim_count, sizeof(Claim), by_pair);
++    for (int64_t i = 0, j; i < claim_count; i = j) {
++        int64_t ns = 0, n = 0;
++        for (j = i; j < claim_count && claims[j].fn == claims[i].fn && claims[j].by == claims[i].by; j++) {
++            ns += claims[j].ns;
++            n += claims[j].runs;
++        }
++        Fn* f = claims[i].fn;
++        f->again_ns += ns;
++        f->again += n;
++        if (ns >= f->by_ns) {
++            f->by_ns = ns;
++            f->by = claims[i].by;
++        }
++    }
++    int64_t count = 0, of[CLASSES] = { 0 }, again = 0;
++    for (int i = 0; i < BUCKETS; i++) for (Fn* f = fns[i]; f; f = f->next) count++;
++    Fn** all = calloc((size_t)(count ? count : 1), sizeof(Fn*));
++    if (!all) abort();
++    count = 0;
++    for (int i = 0; i < BUCKETS; i++) {
++        for (Fn* f = fns[i]; f; f = f->next) {
++            if (!f->runs) continue;
++            all[count++] = f;
++            for (int c = 0; c < CLASSES; c++) of[c] += f->own[c];
++            again += f->again_ns;
++        }
++    }
++    qsort(all, (size_t)count, sizeof(Fn*), most_first);
++    char path[1200];
++    snprintf(path, sizeof path, "%s.%d", out_at, (int)getpid());
++    FILE* o = fopen(path, "w");
++    if (!o) return;
++    fprintf(o, "unjudged_us %lld\nsame_us %lld\nalike_us %lld\nagain_us %lld\nwhole_us %lld\nrecorder_us %lld\nstopped %d\nsteps %lld\n",
++            (long long)(of[UNJUDGED] / 1000), (long long)(of[SAME] / 1000), (long long)(of[ALIKE] / 1000), (long long)(again / 1000),
++            (long long)(took / 1000), (long long)(probing / 1000), stopped, (long long)steps);
++    for (int64_t i = 0; i < count; i++) {
++        Fn* f = all[i];
++        int64_t most = steps == 0 ? (f->runs > 1 ? f->whole : 0) : f->again_ns;
++        fprintf(o, "fn %lld %lld %lld %lld %lld %lld %s\t%s\n", (long long)(most / 1000), (long long)f->again, (long long)f->runs, (long long)f->distinct,
++                (long long)(f->whole / 1000), (long long)(f->own[UNJUDGED] / 1000), f->name, f->by ? f->by->name : "-");
++    }
++    fclose(o);
++}
++
++// The fns an earlier pass says may have done a hundredth of the whole again.
++static void picked_from(const char* path) {
++    FILE* o = fopen(path, "r");
++    if (!o) {
++        fprintf(stderr, "rework: no earlier pass at %s\n", path);
++        _exit(2);
++    }
++    picked = 1;
++    char* line = NULL;
++    size_t room = 0;
++    long long whole = 0, most, again, n, distinct, all, unjudged;
++    int at;
++    while (getline(&line, &room, o) > 0) {
++        long long w;
++        if (sscanf(line, "whole_us %lld", &w) == 1) whole = w;
++        if (sscanf(line, "fn %lld %lld %lld %lld %lld %lld %n", &most, &again, &n, &distinct, &all, &unjudged, &at) < 6) continue;
++        char* name = line + at;
++        name[strcspn(name, "\t\n")] = 0;
++        if (most * 100 >= whole && most > 0) fn_made(name)->told = 1;
++    }
++    free(line);
++    fclose(o);
++}
++
++static void __attribute__((constructor)) armed(void) {
++    out_at = getenv("AVRA_REWORK");
++    if (!out_at || !*out_at) return;
++    const char* s = getenv("AVRA_REWORK_STEPS");
++    const char* of = getenv("AVRA_REWORK_OF");
++    const char* most = getenv("AVRA_REWORK_FOR");
++    steps = s ? atoll(s) : 0;
++    limit_ns = most ? atoll(most) * 1000000000 : 0;
++    if (of && *of) picked_from(of);
++    ours = pthread_self();
++    started = now_ns();
++    on = 1;
++    atexit(said);
++}
+diff --git a/runtime/avra_runtime.h b/runtime/avra_runtime.h
+index 38dfe8d..32ed6fd 100644
+--- a/runtime/avra_runtime.h
++++ b/runtime/avra_runtime.h
+@@ -103,6 +103,18 @@ int64_t avra_mem_live(void);
+ int64_t avra_mem_owed(void);
+ // The census's quiet mark opened (1) or closed (0); marks nest.
+ void avra_census_quiet(int64_t on);
++// THE REWORK RECORDER (avra_rework.c): what a body built counted tells as it runs.
++int64_t avra_rework_open(const char* name);
++int64_t avra_rework_ask(const char* name);
++void avra_rework_word(int64_t frame, int64_t word);
++void avra_rework_box(int64_t frame, const void* box);
++void avra_rework_tagged(int64_t frame, int64_t tag, int64_t word, int64_t counted);
++void avra_rework_answer(int64_t frame);
++void avra_rework_close(int64_t frame);
++void avra_rework_born(void* cell);
++void avra_rework_read(const void* cell);
++void avra_rework_wrote(const void* cell);
++void avra_rework_world(void);
+ 
+ // THE CLOCK, ONE FOR THE PROCESS: every reader asks here. FLOWING it is
+ // the monotonic clock plus a skew; FROZEN it is one reading. VIRTUAL, it

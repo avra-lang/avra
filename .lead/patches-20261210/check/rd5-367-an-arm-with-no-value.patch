@@ -1,0 +1,175 @@
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 47b7504da1..5dbb2686af 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -109,6 +109,7 @@ const PATTERN_TESTS: List<SyntaxLowers> = [
+ 
+ /// A `for`'s binders: what its source walks — one binder an element of what one binder walks, two a key and an element.
+ const WALKED_BY_EXPR: List<SyntaxWritten> = [
++    constraint { it = void },
+     constraint { bound = alone(expr) unless also },
+     constraint { bound = key(expr) when also },
+     constraint { also = element(expr) when also },
+@@ -345,7 +346,7 @@ export syntax Avra {
+         ]
+         after: true
+         types: [
+-            constraint { it = X },
++            constraint { it = void },
+             constraint { bound = expr unless ty, present },
+             constraint { bound = ty },
+             constraint { expr <: ty unless present judged },
+@@ -364,7 +365,7 @@ export syntax Avra {
+         ]
+     }
+     rule if_ {
+-        shape: shape { "if" (expr - trail) then:block ("else" (otherwise:block / elif:if_))? }
++        shape: shape { "if" (expr - trail) (bare:hollow / then:block) ("else" (bare_else:hollow / otherwise:block / elif:if_))? }
+         narrows: SyntaxNarrows { test: "expr", yes: "then", no: "otherwise" }
+         chooses: SyntaxChooses {
+             among: ["then", "otherwise", "elif"],
+@@ -374,21 +375,36 @@ export syntax Avra {
+             constraint { expr = bool },
+             constraint { then <: it when otherwise },
+             constraint { then <: it when elif },
++            constraint { then <: it when bare_else },
++            constraint { bare <: it when otherwise },
++            constraint { bare <: it when elif },
++            constraint { bare <: it when bare_else },
+             constraint { otherwise <: it },
+             constraint { elif <: it },
+-            constraint { it = void unless otherwise, elif },
++            constraint { bare_else <: it },
++            constraint { it = void unless otherwise, elif, bare_else },
+         ]
+         lowers: [lower { branch(expr, then, otherwise, elif) }]
+     }
+     rule for_ { plays: ["loop"], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail) block }, scope: true, defines: ["bound", "also"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
+     rule jump { shape: shape { ("break" | again:"continue") name? }, exits: true, within: ["loop"], strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
+-    rule while_ { plays: ["loop"], shape: shape { "while" (expr - trail) block }, types: [constraint { expr = bool }], lowers: [lower { loop(expr, block) }] }
++    /// A loop answers nothing; `while true`, which ends only by leaving, stands where any value does.
++    rule while_ { plays: ["loop"], shape: shape { "while" (endless:"true" block / (expr - trail) block) }, types: [constraint { expr = bool }, constraint { it = void unless endless }], lowers: [lower { loop(expr, block) }] }
+     rule within_ { shape: shape { "within" (expr - trail) block }, types: [constraint { it = Result<block, @std.time.TimedOut> }], lowers: [lower { bounded(expr, block) }] }
+     /// `spawn x`: a task of the whole expression after it.
+     rule spawn_ { plays: [CLOSES_ROLE], shape: shape { "spawn" expr }, types: [constraint { it = Task<expr> }], lowers: [lower { spawned(expr) }] }
+     rule return_ { shape: shape { "return" expr? }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS, lowers: [lower { leave(expr) }] }
+     rule fail_ { shape: shape { "fail" expr }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS }
+-    rule assign { shape: shape { expr (set:"=" value:expr)? }, writes: SyntaxWrites { place: "expr", when: "set" }, types: [constraint { it = expr unless set }, constraint { value <: expr when set judged }], lowers: [lower { store(expr, value) when set }] }
++    rule assign {
++        shape: shape { expr (set:"=" value:expr)? }
++        writes: SyntaxWrites { place: "expr", when: "set" }
++        types: [
++            constraint { it = expr unless set },
++            constraint { it = void when set },
++            constraint { value <: expr when set judged },
++        ]
++        lowers: [lower { store(expr, value) when set }]
++    }
+     rule expr {
+         shape: shape { arrow / binary catch_? }
+         scope: true
+@@ -410,6 +426,8 @@ export syntax Avra {
+         ]
+         lowers: [lower { caught_by(arms, pattern, handled, fallback) }]
+     }
++    /// A branch that holds nothing: it answers nothing, so it fills no seat that wants a value.
++    rule hollow { shape: shape { "{" newline? "}" }, types: [constraint { it = void }], lowers: DECLARED }
+     rule block { shape: shape { "{" stmt % newline? "}" }, runs: ["stmt"], scope: true, types: [constraint { it = last }], lowers: SEQUENCE }
+     rule ty {
+         plays: ["HoleSeat.Type"]
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 10cf93790f..11a1670fea 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -4247,7 +4247,7 @@ fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ @rows("avra_slot_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
+ fn loop(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     cx.loop_start()
+-    let more? = cx.operand(e, args[0]) else { return null }
++    let more? = (if cx.nodes(args[0]).is_empty() { cx.truth(true) } else { cx.operand(e, args[0]) }) else { return null }
+     cx.ins.push(Ins.LoopCond(more))
+     cx.ins.push(Ins.ScopeEnter(Level.Application))
+     let _ = cx.framed(true, () -> cx.nodes(args[1]).fold(null, (_last: Reg?, n) -> cx.lowered(n)))
+diff --git a/packages/std-avra/src/tests/types_spec.av b/packages/std-avra/src/tests/types_spec.av
+index 0604bf360a..c3581ad4da 100644
+--- a/packages/std-avra/src/tests/types_spec.av
++++ b/packages/std-avra/src/tests/types_spec.av
+@@ -1,6 +1,6 @@
+ // Avra's types, declared on its rules: literals, names, lists, a for's binder, a condition — and nothing said where a
+ // type is not yet known.
+-use @std.test.{same}
++use @std.test.{all_of, same}
+ use @std.syntax.{SyntaxHead, head_named, made_type}
+ use types.{
+     typed_in,
+@@ -379,12 +379,12 @@ spec "types — `dyn` inside a type" {
+ }
+ 
+ spec "types — answers" {
+-    then "a fn's body fills its answer: a value of another type is refused, an `Ok` lifted, a statement tail unchecked" {
++    then "a fn's body fills its answer: a value of another type is refused, an `Ok` lifted, a statement tail no value" {
+         same(
+             said(
+                 "fn a() -> int {\n    \"x\"\n}\nfn b() -> Result<int, string> {\n    1\n}\nfn c() -> int {\n    let n = 1\n}",
+             ),
+-            "\"x\": this is `string`, and `int` is wanted here — the two cannot be one",
++            "{\n    let n = 1\n}: this is `void`, and `int` is wanted here — the two cannot be one / \"x\": this is `string`, and `int` is wanted here — the two cannot be one",
+         )
+     }
+ }
+@@ -2620,3 +2620,55 @@ spec "types — a named type's name, called" {
+         )
+     }
+ }
++
++spec "types — what ends in no value" {
++    then "is `void` where its value is read, and nothing where none reads it" {
++        let of = (arm: string) -> said(
++            "fn f(b: bool, mut m: int) -> int {\n    let x: int = if b {${arm}} else { 3 }\n    x\n}",
++        ) == "none"
++        let unread = (arm: string) -> said(
++            "fn f(b: bool, mut m: int) -> int {\n    if b {${arm}} else { 3 }\n    m\n}",
++        ) == "none"
++        let arms = [
++            "",
++            " let y = 3 ",
++            " for i in 0..3 { m = i } ",
++            " while m < 3 { m = 4 } ",
++            " m = 3 ",
++        ]
++        let whole = (body: string) -> said(
++            "fn x() -> bool { true }\nfn f(c: bool, d: bool) -> int {\n${body}\n}",
++        ) == "none"
++        all_of(
++            [
++                same(
++                    [
++                        "    while true && x() {}",
++                        "    while x() {}",
++                        "    while true {}",
++                        "    let n: int = if c {} else if d { 1 } else { 2 }\n    n",
++                        "    let n: int = if c { 1 } else if d {} else { 2 }\n    n",
++                        "    let n: int = if c { 1 } else {}\n    n",
++                        "    if c {} else if d { 1 }\n    3",
++                        "    let g: fn(int) -> void = (n) -> { for _i in 0..n {} }\n    3",
++                        "    let g: fn(int) -> int = (n) -> { for _i in 0..n {} }\n    3",
++                    ]
++                        .map(whole)
++                        .map("${it}")
++                        .join(" "),
++                    "false false true false false false true true false",
++                ),
++                same(
++                    [
++                        arms.map(of),
++                        arms.map(unread),
++                        [" while true { return 1 } ", " return 1 ", " 4 "].map(of),
++                    ]
++                        .map((group) -> group.map("${it}").join(" "))
++                        .join(" | "),
++                    "false false false false false | true true true true true | true true true",
++                ),
++            ],
++        )
++    }
++}

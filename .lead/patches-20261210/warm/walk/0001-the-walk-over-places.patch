@@ -1,0 +1,210 @@
+From 7bcaa39d5a15f2ed55558ef137a03b270a7cf8c7 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 20:52:44 -0800
+Subject: [PATCH 1/2] the walk over places
+
+---
+ packages/std-avra/src/code_hash.av | 114 +++++++++++++++++++----------
+ packages/std-graph/src/graph.av    |  22 ++++--
+ 2 files changed, 88 insertions(+), 48 deletions(-)
+
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 7582088d23..d3ce9f7912 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -6,9 +6,9 @@
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+ use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.hash.{hash}
++use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.marks.{question}
+-use @std.graph.{components}
++use @std.graph.{components_closed}
+ use items.{AvraPackageFile}
+ use @std.ir.{
+     Ins,
+@@ -177,58 +177,92 @@ fn static_key(st: Static) -> string {
+ /// the world: each unit those reach hashed once, over the hashes of the units it names — the units of one cycle together,
+ /// since each names the others.
+ fn hashes_of(codes: List<AvraNamedCode>) -> AvraCodeHashes {
+-    mut own: Map<AvraUnitId, AvraOwnCode> = {}
+-    for c in codes { if !own.has(c.unit) { own.set(c.unit, c.code) } }
+-    let targets = codes.flat_map(it.targets).distinct_by(it.of.spelled())
++    let targets = codes.flat_map(it.targets).distinct()
+     let consts = codes.filter(it.data != null)
+-    let cycles = components(targets.concat(consts.map(it.unit)), (n) -> own.get(n)?.refs ?? [])
+-    mut hashes: Map<AvraUnitId, string> = {}
+-    mut worldly: Map<AvraUnitId, bool> = {}
+-    // a cycle is numbered after every one its units lead into
+-    for _cycle, e in cycles.entries().grouped_by(it.value).entries().sorted_by_key(it.key) {
+-        let cycle = e.value.map(it.key)
+-        for n, h in cycle_hashes(cycle, own, hashes) { hashes.set(n, h) }
+-        if cycle.any((n) -> reaches_the_world(own.get(n), worldly)) { for n in cycle { worldly.set(n, true) } }
++    let walk = walk_of(codes, targets)
++    let at = (u: AvraUnitId) -> walk.places.get(u)!
++    mut hashes: List<EngineHash> = walk.own.map(it.hash)
++    mut worldly: List<bool> = walk.own.map(it.worldly)
++    // a cycle closes after every one its units lead into
++    for cycle in components_closed(
++        targets.concat(consts.map(it.unit)).map(at),
++        (n) -> walk.own[n].refs,
++    ) {
++        let told = cycle_hashes(cycle, walk.own, hashes)
++        let world = cycle.any((n) -> worldly[n] || walk.own[n].refs.any((r) -> worldly[r]))
++        for i, n in cycle {
++            hashes.set(n, told[i])
++            worldly.set(n, world)
++        }
+     }
+-    mut out: Map<AvraUnitId, string> = {}
+-    for t in targets { out.set(t, hashes.get(t)!) }
++    let said = (u: AvraUnitId) -> hashes[at(u)].spelled()
++    mut asked: Map<AvraUnitId, string> = {}
++    for t in targets { asked.set(t, said(t)) }
+     AvraCodeHashes {
+-        asked: out,
+-        consts: [AvraConstCode { unit: c.unit, code: hashes.get(c.unit)!, data: c.data! } for c in consts if !worldly.has(c.unit)],
++        asked: asked,
++        consts: [AvraConstCode { unit: c.unit, code: said(c.unit), data: c.data! } for c in consts if !worldly[at(c.unit)]],
++    }
++}
++
++/// A unit by its place in a walk: the hash of its own code, the places of the units it names, and whether it reads the
++/// world.
++type AvraPlacedCode = { hash: EngineHash, refs: List<int>, worldly: bool }
++
++/// Every unit of a program and each one those name, by its place.
++type AvraCodeWalk = { places: Map<AvraUnitId, int>, own: List<AvraPlacedCode> }
++
++/// The units `codes` and each they name, or that `targets` does, placed: one no code is known of is which it is, and may
++/// read the world.
++fn walk_of(codes: List<AvraNamedCode>, targets: List<AvraUnitId>) -> AvraCodeWalk {
++    mut places: Map<AvraUnitId, int> = {}
++    mut known: List<AvraOwnCode> = []
++    for c in codes {
++        if places.has(c.unit) { continue }
++        places.set(c.unit, known.length)
++        known.push(c.code)
+     }
++    for named in known.map(it.refs).concat([targets]) { for r in named { if !places.has(r) { places.set(r, places.length) } } }
++    let own = [AvraPlacedCode {
++        hash: hash(c.key.bytes()),
++        refs: c.refs.map((r) -> places.get(r)!),
++        worldly: c.worldly,
++    } for c in known]
++    let leaves = [AvraPlacedCode { hash: hash("leaf ${u.of.spelled()}".bytes()), refs: [], worldly: true } for u in places.keys().drop(known.length)]
++    AvraCodeWalk { places: places, own: own.concat(leaves) }
+ }
+ 
+-/// Whether the unit whose code is `own` reads the world, or names one of `worldly`: one no code is known of may.
+-fn reaches_the_world(own: AvraOwnCode?, worldly: Map<AvraUnitId, bool>) -> bool { own == null || own!.worldly || own!.refs.any((r) -> worldly.has(r)) }
++/// What a unit's hash is made of: its own, and each it names.
++@Encoded
++type AvraCodeFolded = { own: EngineHash, refs: List<EngineHash> }
+ 
+-/// The hash of each unit of the cycle `names`, `below` the hash of every unit they name beyond it: each told apart by its
++/// The hash of each unit of `cycle` among `own`, `below` the hash of every unit they name beyond it: each told apart by its
+ /// own code and those it names, as far as the cycle tells two apart, then held to what the whole cycle is.
+-fn cycle_hashes(
+-    names: List<AvraUnitId>,
+-    own: Map<AvraUnitId, AvraOwnCode>,
+-    below: Map<AvraUnitId, string>,
+-) -> Map<AvraUnitId, string> {
+-    mut told: Map<AvraUnitId, string> = {}
+-    for n in names { told.set(n, own.get(n)?.key ?? blake_key("leaf ${n.of.spelled()}")) }
++fn cycle_hashes(cycle: List<int>, own: List<AvraPlacedCode>, below: List<EngineHash>) -> List<
++    EngineHash,
++> {
++    let alone = cycle.length == 1 && !own[cycle[0]].refs.contains(cycle[0])
++    if alone { return [named_hash(own[cycle[0]], (r) -> below[r])] }
++    mut within: Map<int, int> = {}
++    for i, n in cycle { within.set(n, i) }
++    mut told = cycle.map((n) -> own[n].hash)
+     mut apart = 0
+-    while told.values().distinct().length > apart {
+-        apart = told.values().distinct().length
++    while told.distinct().length > apart {
++        apart = told.distinct().length
+         let last = told
+-        mut next: Map<AvraUnitId, string> = {}
+-        for n, key in last {
+-            let refs = own.get(n)?.refs ?? []
+-            next
+-                .set(n, blake_key("${key} ${refs.map((r) -> last.get(r) ?? below.get(r)!).join(",")}"))
++        let before = (r: int) -> {
++            let i? = within.get(r) else { return below[r] }
++            last[i]
+         }
+-        told = next
++        told = [named_hash(AvraPlacedCode { hash: last[i], refs: own[n].refs, worldly: false }, before) for i, n in cycle]
+     }
+-    if names.length == 1 { return told }
+-    let whole = told.values().sorted_by_key((h) -> hash(h.bytes()).high).join(",")
+-    mut out: Map<AvraUnitId, string> = {}
+-    for n, h in told { out.set(n, blake_key("${h} ${whole}")) }
+-    out
++    if cycle.length == 1 { return told }
++    let whole = told.sorted_by_key(it.high)
++    told.map((h) -> hash(AvraCodeFolded { own: h, refs: whole }.saved()))
+ }
+ 
++/// The hash of `u` and of the units it names, each as `said` says it.
++fn named_hash(u: AvraPlacedCode, said: fn(int) -> EngineHash) -> EngineHash { hash(AvraCodeFolded { own: u.hash, refs: u.refs.map(said) }.saved()) }
++
+ /// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+ /// entry stands in no home.
+ export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
+diff --git a/packages/std-graph/src/graph.av b/packages/std-graph/src/graph.av
+index 6d33ca7177..4d1f78a6ce 100644
+--- a/packages/std-graph/src/graph.av
++++ b/packages/std-graph/src/graph.av
+@@ -23,17 +23,22 @@ export fn reach<T>(roots: List<T>, next: fn(T) -> List<T>) -> Map<T, int> {
+ }
+ 
+ /// Every node `nodes` reach through `next`, with the strongly connected component it stands in: two nodes share one
+-/// exactly where each reaches the other, a node on no cycle standing alone. Components are numbered as they close, so
+-/// every component a node's edges lead into is numbered before its own. Tarjan's walk, linear in the nodes and edges it
+-/// meets, kept on stacks of its own so no depth bounds it.
++/// exactly where each reaches the other, a node on no cycle standing alone, numbered as they close.
+ export fn components<T>(nodes: List<T>, next: fn(T) -> List<T>) -> Map<T, int> {
++    mut parts: Map<T, int> = {}
++    for i, part in components_closed(nodes, next) { for n in part { parts.set(n, i) } }
++    parts
++}
++
++/// The strongly connected components of every node `nodes` reach through `next`, each as it closes: after every one its
++/// edges lead into. Tarjan's walk, linear in the nodes and edges it meets, kept on stacks of its own so no depth bounds it.
++export fn components_closed<T>(nodes: List<T>, next: fn(T) -> List<T>) -> List<List<T>> {
+     mut id: Map<T, int> = {}
+     mut named: List<T> = []
+     mut low: List<int> = []
+     mut held: List<int> = []
+     mut holding: List<bool> = []
+-    mut parts: Map<T, int> = {}
+-    mut closed = 0
++    mut closed: List<List<T>> = []
+     mut walking: List<int> = [-1]
+     mut edges: List<List<T>> = [nodes]
+     mut taken: List<int> = [0]
+@@ -66,13 +71,14 @@ export fn components<T>(nodes: List<T>, next: fn(T) -> List<T>) -> Map<T, int> {
+         let parent = walking.last()!
+         if parent >= 0 && low[v] < low[parent] { low.set(parent, low[v]) }
+         if low[v] != v { continue }
++        mut part: List<T> = []
+         mut w = -1
+         while w != v {
+             w = held.pop()
+             holding.set(w, false)
+-            parts.set(named[w], closed)
++            part.push(named[w])
+         }
+-        closed = closed + 1
++        closed.push(part)
+     }
+-    parts
++    closed
+ }
+-- 
+2.55.0
+

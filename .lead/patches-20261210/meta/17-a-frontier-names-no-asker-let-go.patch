@@ -1,0 +1,124 @@
+diff --color -ru a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+--- a/packages/std-engine/src/frontier.av	2026-12-11 01:48:13
++++ b/packages/std-engine/src/frontier.av	2026-12-11 01:48:13
+@@ -242,10 +242,10 @@
+ 
+     /// Everything this engine holds, as a frontier standing alone.
+     fn whole() -> EngineFrontier {
++        let held = [EngineHeld { key: k, answer: a } for k, a in self.every_held() if self.keeps(k, a)]
+         EngineFrontier {
+-            held: [EngineHeld { key: k, answer: a } for k, a in self.every_held() if self.keeps(k, a)]
+-                .sorted_by_key(it.key.high),
+-            readers: [EngineReaders { read: k, by: by } for k, by in self.every_reader()]
++            held: held.sorted_by_key(it.key.high),
++            readers: readers_standing(held, self.every_reader())
+                 .sorted_by_key(it.read.high),
+             inputs: self.stamped.get().values(),
+             places: self.placements(),
+@@ -868,6 +868,24 @@
+ const LAYOUTS: List<string> = [LAYOUT, "laid frontier "]
+ 
+ fn frontier_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}${name}".bytes()) }
++
++/// Of `readers`, each read's askers that stand: one whose answer is held, or one a held answer read, however many reads away.
++/// The second holds no answer where the disk refused it, and is still the only way a move below it is told to what read it.
++/// Any other was let go of, and an asker let go of is told nothing, so a frontier is no larger for what earlier compilers
++/// asked.
++fn readers_standing(held: List<EngineHeld>, readers: Map<EngineHash, List<EngineHash>>) -> List<EngineReaders> {
++    mut stands: Map<EngineHash, bool> = {}
++    for h in held { stands.set(h.key, true) }
++    mut between = readers.keys().filter((k) -> !stands.has(k))
++    mut found = true
++    while found {
++        let told = between.filter((k) -> (readers.get(k) ?? []).any((by) -> stands.has(by)))
++        for k in told { stands.set(k, true) }
++        between = between.filter((k) -> !stands.has(k))
++        found = !told.is_empty()
++    }
++    [EngineReaders { read: k, by: standing } for k, by in readers for standing in [by.filter((k) -> stands.has(k))] if !standing.is_empty()]
++}
+ 
+ /// The frontier `root` read where it lies: its answers and its readers, each found by halving.
+ fn laid_of(root: EngineView) -> Result<EngineLaid, EngineBroken> {
+diff --color -ru a/packages/std-engine/src/tests/laid_spec.av b/packages/std-engine/src/tests/laid_spec.av
+--- a/packages/std-engine/src/tests/laid_spec.av	2026-12-11 01:48:14
++++ b/packages/std-engine/src/tests/laid_spec.av	2026-12-11 01:48:14
+@@ -537,3 +537,78 @@
+         )
+     }
+ }
++
++/// One process over the store in `dir` whose cells are of code `code`: the source told `code`, every cell asked, the
++/// frontier kept, and how many askers it names and how many answers it holds.
++fn ran_coded(dir: EnginePath, code: string) -> string {
++    let store = disk_store(dir)
++    let coded = [if d.query == "cell" { d with { code: code } } else { d } for d in definitions()]
++    let e = Engine.opened(store, coded)
++    e.resumed("w")
++    e.set(source(), Words { words: code }.saved())
++    for i in 0..CELLS { let _ = e.asked(cell(i) with { code: code }) }
++    let kept = e.whole()
++    e.kept_frontier("w")
++    store.closed()
++    "${kept.readers.fold(0, (n, r) -> n + r.by.length)} askers of ${kept.readers.length}"
++}
++
++spec "a frontier one compiler after another keeps" {
++    then "names no asker an earlier compiler's answers were let go with" {
++        let dir = EnginePath("${run_base()}/coded")
++        let said = [ran_coded(dir, c) for c in ["1", "2", "3", "4"]]
++        let _ = removed_tree(run_base())
++        same(said.join(" | "), "10 askers of 1 | 10 askers of 1 | 10 askers of 1 | 10 askers of 1")
++    }
++}
++
++/// The first letter of the words at `path`, read of `long_words`: an answer kept though the one it read was refused.
++fn first_of_long(path: string) -> EngineQuestion { EngineQuestion { query: "first_of_long", code: "1", arguments: path.bytes() } }
++
++/// One process over the store in `dir` asking `first_of_long` of a file holding `words`, and `cells` cells before it keeps
++/// its frontier: what it answered, and whether it stands alone.
++fn ran_first(dir: EnginePath, words: string, refuses: bool, cells: int) -> string {
++    let path = "${dir.of}.txt"
++    let _ = make_dirs("${dir.of}/blobs")
++    let _ = write_text(path, words)
++    let store = disk_store(dir)
++    let e = Engine.opened(
++        store,
++        long_definitions()
++            .concat(
++                [
++                    EngineDefinition {
++                        query: "first_of_long",
++                        code: "1",
++                        input: false,
++                        run: (e, a) -> Words {
++                            words: Words.from_saved(e.asked(long_words(a.text()!)))!.words.substring(0, 1),
++                        }
++                            .saved(),
++                    },
++                ],
++            ),
++    )
++    e.resumed("w")
++    if refuses { let _ = chmod("${dir.of}/blobs", 365) }
++    let said = Words.from_saved(e.asked(first_of_long(path)))!.words
++    for i in 0..cells { let _ = e.asked(alike(i)) }
++    let alone = e.delta() == null
++    e.kept_frontier("w")
++    let _ = chmod("${dir.of}/blobs", 493)
++    store.closed()
++    "${said}${if alone { " alone" } else { "" }}"
++}
++
++spec "an answer held that read one the disk refused" {
++    then "is let go when the input below both moves, whatever was folded between" {
++        let dir = EnginePath("${run_base()}/between")
++        let said = [
++            ran_first(dir, "a", true, 0),
++            ran_first(dir, "a", false, CELLS),
++            ran_first(dir, "b", false, 0),
++        ]
++        let _ = removed_tree(run_base())
++        same(said.join(" | "), "a alone | a alone | b")
++    }
++}

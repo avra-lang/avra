@@ -1,0 +1,527 @@
+diff --git a/packages/avra3/src/tests/leaving_spec.av b/packages/avra3/src/tests/leaving_spec.av
+new file mode 100644
+index 0000000..5c89e8a
+--- /dev/null
++++ b/packages/avra3/src/tests/leaving_spec.av
+@@ -0,0 +1,95 @@
++// What leaves, run: each body every path through leaves, as the `else` of a `let` and past a test, over a value absent and
++// one that stands — the answer is the body's where it is absent, else what follows it.
++use @std.test.{same}
++
++enum LeftKind { A, B }
++
++fn by_match(x: int?, k: LeftKind) -> int {
++    let v? = x else { match k { .A -> { return -1 }, .B -> { return -2 } } }
++    v
++}
++
++fn by_if(x: int?, n: int) -> int {
++    let v? = x else { if n > 0 { return -1 } else if n == 0 { return -2 } else { return -3 } }
++    v
++}
++
++fn by_when(x: int?, n: int) -> int {
++    let v? = x else {
++        when {
++            n > 0 -> { return -1 }
++            _ -> { return -2 }
++        }
++    }
++    v
++}
++
++fn by_guard(x: int?, y: int?) -> int {
++    let v? = x else {
++        let w? = y else { return -1 }
++        return w
++    }
++    v
++}
++
++fn by_lambda(x: int?) -> int {
++    let v? = x else {
++        let f = (n: int) -> { return n - 5 }
++        return f(1)
++    }
++    v
++}
++
++fn by_walk(x: int?, xs: List<int>) -> int {
++    let v? = x else {
++        for n in xs { if n > 1 { return n } }
++        return -1
++    }
++    v
++}
++
++fn by_turn(xs: List<int?>) -> int {
++    mut sum = 0
++    for x in xs {
++        let v? = x else { if sum > 5 { break } else { continue } }
++        sum = sum + v
++    }
++    sum
++}
++
++fn past_match(x: string?, k: LeftKind) -> int {
++    if x == null { match k { .A -> { return -1 }, .B -> { return -2 } } }
++    x.length
++}
++
++fn past_if(x: string?, n: int) -> int {
++    if x == null { if n > 0 { return -1 } else { return -2 } }
++    x.length
++}
++
++fn fallen(x: int?, y: int?) -> int {
++    let v = x ?? { y ?? { return -1 } }
++    v
++}
++
++spec "leaving — run" {
++    then "a `match`, an `if` and a `when` whose every path leaves" {
++        same(
++            "${by_match(null, LeftKind.A)} ${by_match(null, LeftKind.B)} ${by_match(7, LeftKind.A)} ${by_if(null, 1)} ${by_if(null, 0)} ${by_if(null, -1)} ${by_if(7, 1)} ${by_when(null, 1)} ${by_when(null, 0)} ${by_when(7, 0)}",
++            "-1 -2 7 -1 -2 -3 7 -1 -2 7",
++        )
++    }
++    then "a guard in a guard, a lambda's own return, a walk that may end" {
++        same(
++            "${by_guard(null, null)} ${by_guard(null, 3)} ${by_guard(7, null)} ${by_lambda(null)} ${by_lambda(7)} ${by_walk(null, [1, 2])} ${by_walk(null, [])} ${by_walk(7, [])}",
++            "-1 3 7 -4 7 2 -1 7",
++        )
++    }
++    then "a loop's turn" { same("${by_turn([1, null, 2, 4, null, 9])}", "7") }
++    then "past a test" {
++        same(
++            "${past_match(null, LeftKind.A)} ${past_match(null, LeftKind.B)} ${past_match("seven", LeftKind.B)} ${past_if(null, 1)} ${past_if(null, 0)} ${past_if("seven", 1)} ${fallen(null, null)} ${fallen(null, 2)} ${fallen(1, null)}",
++            "-1 -2 5 -1 -2 5 -1 2 1",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 3ace0bb..7b977dd 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -4,6 +4,7 @@
+ //! holes, and a `grammar { … }` body is one token another language parses. Names the old lexer classified by what
+ //! surrounded them are `name`s here; the rules that want one decide by the tokens after it.
+ use @std.syntax.{
++    SyntaxChooses,
+     SyntaxLowers,
+     SyntaxNarrows,
+     SyntaxReads,
+@@ -334,6 +335,7 @@ export syntax Avra {
+     rule ctx_read { plays: [CONTEXT_ROLE], shape: shape { "ctx" "." name }, refers: ["name"], types: [constraint { it = name }], lowers: [lower { context_read(name) }] }
+     rule let_ {
+         shape: shape { ("let" | mutable:"mut" | "state") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" (trail / block))?) }
++        leaving: ["block", "trail"]
+         defines: ["bound"]
+         runtime: true
+         lowers: [
+@@ -364,6 +366,10 @@ export syntax Avra {
+     rule if_ {
+         shape: shape { "if" (expr - trail) then:block ("else" (otherwise:block / elif:if_))? }
+         narrows: SyntaxNarrows { test: "expr", yes: "then", no: "otherwise" }
++        chooses: SyntaxChooses {
++            among: ["then", "otherwise", "elif"],
++            needs: ["otherwise", "elif"],
++        }
+         types: [
+             constraint { expr = bool },
+             constraint { then <: it when otherwise },
+@@ -404,7 +410,7 @@ export syntax Avra {
+         ]
+         lowers: [lower { caught_by(arms, pattern, handled, fallback) }]
+     }
+-    rule block { shape: shape { "{" stmt % newline? "}" }, scope: true, types: [constraint { it = last }], lowers: SEQUENCE }
++    rule block { shape: shape { "{" stmt % newline? "}" }, runs: ["stmt"], scope: true, types: [constraint { it = last }], lowers: SEQUENCE }
+     rule ty {
+         plays: ["HoleSeat.Type"]
+         shape: shape { fnt:"fn" "(" fn_seat % ","? ")" ("->" answer:ty)? | dynamic:"dyn"? (name | hole name?) targs? nullable:"?"? }
+@@ -498,6 +504,8 @@ export syntax Avra {
+     rule trail {
+         plays: ["answers", CLOSES_ROLE]
+         shape: shape { "{" ((bound:name % "," "->")? stmt % newline? / arm % ("," | newline)?) "}" }
++        runs: ["stmt"]
++        chooses: SyntaxChooses { among: ["arm"] }
+         scope: true
+         defines: ["bound"]
+         types: [
+@@ -523,6 +531,7 @@ export syntax Avra {
+     rule primary {
+         plays: ["HoleSeat.Expression"]
+         shape: shape { (worded / made / generic / record / name) | (ctx_read / soft) | within_ | spawn_ | number | fraction | scaled | str | yes:"true" | no:"false" | nil:"null" | self_ | pronoun:"it" | (map / block) | "(" inner:expr ")" | list | quote_ | (named_hole call / hole) | dotted:"." word (payload:"(" argument % ","? ")")? | if_ | match_ | when_ | table_ | select_ | lambda | grammar_ }
++        runs: ["inner"]
+         absence: "nil"
+         refers: ["name", "soft", "pronoun"]
+         lowers: [
+@@ -620,10 +629,11 @@ export syntax Avra {
+     rule sel_arm { shape: shape { ("else" | "_" | ((bound:name ",")? (bound:name | "_") "in")? expr ("if" expr)?) "->" expr }, scope: true, defines: ["bound"] }
+     rule when_ {
+         shape: shape { "when" "{" when_arm % ("," | newline)? "}" }
++        chooses: SyntaxChooses { among: ["when_arm"], needs: ["when_arm.always"] }
+         types: [constraint { when_arm.body <: it }]
+         lowers: [lower { chose(when_arm) }]
+     }
+-    rule when_arm { shape: shape { ("_" | test:expr) "->" body:expr }, types: [constraint { test = bool }] }
++    rule when_arm { shape: shape { (always:"_" | test:expr) "->" body:expr }, runs: ["body"], types: [constraint { test = bool }] }
+     rule lambda {
+         shape: shape { "fn" "(" param % ","? ")" block }
+         plays: ["answers", CLOSES_ROLE]
+@@ -714,10 +724,11 @@ export syntax Avra {
+             constraint { bound = member(record_pattern, bound) },
+         ]
+     }
+-    rule match_ { shape: shape { "match" (expr - trail) arms }, types: [constraint { arms = fn<expr, it> }], lowers: [lower { matched(expr, arms) }] }
++    rule match_ { shape: shape { "match" (expr - trail) arms }, runs: ["arms"], types: [constraint { arms = fn<expr, it> }], lowers: [lower { matched(expr, arms) }] }
+     /// Arms over a value: a fn from what their patterns take to what their bodies answer.
+     rule arms {
+         shape: shape { "{" arm % ("," | newline)? "}" }
++        chooses: SyntaxChooses { among: ["arm"] }
+         covers: true
+         types: [
+             constraint { it = fn<P, A> },
+@@ -725,7 +736,7 @@ export syntax Avra {
+             constraint { arm.body <: A },
+         ]
+     }
+-    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* (("if" guard:expr)? "->" body:expr)? }, scope: true, lowers: [lower { armed(pattern, guard, body) }] }
++    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* (("if" guard:expr)? "->" body:expr)? }, runs: ["body"], scope: true, lowers: [lower { armed(pattern, guard, body) }] }
+     rule either { plays: [ALTERNATIVES_ROLE], shape: shape { pattern ("or" pattern)* }, types: [constraint { pattern = it }], lowers: [lower { either_taken(pattern) }] }
+     rule pattern { plays: ["HoleSeat.Name", "HoleSeat.Expression"], shape: shape { "." variant:word ("(" (either | soft | record_pattern) % ","? ")")? ("as" member:ident)? | hole "?"? | matched:quote_ | list_pattern | bound:name present:"?"? | number | text | any:"_" | none:"null" | yes:"true" | no:"false" }, defines: ["bound", "soft", "matched", "member"], types: PATTERN, lowers: PATTERN_TESTS }
+     // A test word before a text and a block is a call of what the file reads as that word: its `block`, handed the text and
+diff --git a/packages/std-avra/src/names.av b/packages/std-avra/src/names.av
+index 87adcce..b0dd362 100644
+--- a/packages/std-avra/src/names.av
++++ b/packages/std-avra/src/names.av
+@@ -10,7 +10,17 @@ use @std.syntax.{
+     unresolved_among,
+ }
+ use avra.{Avra, parsed}
+-use items.{AvraLabel, AvraSaid, AvraSpan, AvraVoice, SELF, read_tree, said_at}
++use items.{
++    AvraLabel,
++    AvraSaid,
++    AvraSpan,
++    AvraVoice,
++    SELF,
++    avra_typing,
++    read_tree,
++    said_at,
++    voiced_at,
++}
+ use layouts.{LANGUAGE_TYPES, RESULT, WIDTHS}
+ 
+ /// How Avra's rules scope names, settled where the program is built.
+@@ -82,6 +92,7 @@ export fn names_said(t: SyntaxTree, known: fn(string) -> bool, aloft: List<strin
+         .concat([n.heard(twice(n)) for n in repeated_of(t)])
+         .concat([n.heard(floored(n)) for n in floored_of(t, known, found)])
+         .concat(astray_of(t))
++        .concat(passed_of(t))
+ }
+ 
+ /// Each of the names `missing` said once, where it is first read, in `voice`'s words: one mistake, however often it is read
+@@ -102,11 +113,27 @@ fn located(t: SyntaxTree, n: SyntaxNamed) -> AvraNamed {
+ /// Each `return` or `fail` in `text` standing in nothing it can answer for, and each `break` or `continue` in no loop.
+ export fn astray_in(text: string) -> List<AvraSaid> { astray_of(parsed(text)) }
+ 
++/// Each `else` in `text` a path through it goes on past.
++export fn passed_in(text: string) -> List<AvraSaid> { passed_of(parsed(text)) }
++
+ /// Each node of the tree `t` standing within none of what its rule must stand within, said in its rule's words.
+ export fn astray_of(t: SyntaxTree) -> List<AvraSaid> {
+     [said_at(t.span_of(e), AVRA_SCOPING.rules.strays[t.rule_of(e)!]) for e in t.astray(AVRA_SCOPING)]
+ }
+ 
++/// Each part of the tree `t` that must leave and may be gone past — the `else` of a `let` that takes what may not be there.
++fn passed_of(t: SyntaxTree) -> List<AvraSaid> {
++    let typing = avra_typing()
++    [voiced_at(t.span_of(e), passed_by()) for e in t.unleft(typing.leaving, typing.opaque)]
++}
++
++fn passed_by() -> AvraVoice {
++    AvraVoice {
++        said: "a path through this `else` goes on past it, and the `let` holds nothing there",
++        help: "leave on every path: `return`, `fail`, `break` or `continue`",
++    }
++}
++
+ /// A name read is declared where it is read.
+ export fn undefined(n: AvraNamed) -> AvraVoice {
+     AvraVoice {
+diff --git a/packages/std-avra/src/tests/leaving_spec.av b/packages/std-avra/src/tests/leaving_spec.av
+new file mode 100644
+index 0000000..31097f5
+--- /dev/null
++++ b/packages/std-avra/src/tests/leaving_spec.av
+@@ -0,0 +1,89 @@
++// What leaves, by construct: a body every path through leaves holds nothing after it, so a `let` may take its `else`, a
++// test narrows past it, and a fn may end in it; a body a path may pass does none of the three.
++use @std.test.{same}
++use names.{passed_in}
++use types.{mistyped_in}
++
++/// A body: what it is made of, how it is written — over `x`, `y` and `k` that may be absent, `c`, `n` and `xs` — and whether every path
++/// through it leaves.
++type LeavingBody = { name: string, written: string, leaves: bool }
++
++const BODIES: List<LeavingBody> = table<LeavingBody> {
++    name                   | written                                                                                    | leaves
++    "return"               | "return 0"                                                                                 | true
++    "return, then more"    | "return 0\n    n"                                                                          | true
++    "nothing"              | ""                                                                                         | false
++    "a call"               | "held(n)"                                                                                  | false
++    "match, every arm"     | "match c { .A -> { return 0 }, .B -> { return 1 } }"                                       | true
++    "match, the last arm"  | "match c { .A -> held(n), .B -> { return 1 } }"                                            | false
++    "match, the first arm" | "match c { .A -> { return 1 }, .B -> held(n) }"                                            | false
++    "match in match"       | "match c { .A -> match c { .A -> { return 0 }, .B -> { return 1 } }, .B -> { return 2 } }" | true
++    "match in match, one"  | "match c { .A -> match c { .A -> held(n), .B -> { return 1 } }, .B -> { return 2 } }"      | false
++    "if, both"             | "if n > 0 { return 0 } else { return 1 }"                                                  | true
++    "if, no else"          | "if n > 0 { return 0 }"                                                                    | false
++    "if, the else"         | "if n > 0 { held(n) } else { return 1 }"                                                   | false
++    "if, the then"         | "if n > 0 { return 1 } else { held(n) }"                                                   | false
++    "else if, all"         | "if n > 0 { return 0 } else if n > 1 { return 1 } else { return 2 }"                       | true
++    "else if, no else"     | "if n > 0 { return 0 } else if n > 1 { return 1 }"                                         | false
++    "when, with `_`"       | "when { n > 0 -> { return 0 }, _ -> { return 1 } }"                                        | true
++    "when, no `_`"         | "when { n > 0 -> { return 0 } }"                                                           | false
++    "for"                  | "for i in xs { return i }"                                                                 | false
++    "while"                | "while n > 0 { return 0 }"                                                                 | false
++    "lambda"               | "let _ = () -> { return 5 }"                                                               | false
++    "lambda, bare"         | "let _ = (i: int) -> { return i }"                                                         | false
++    "??"                   | "let _ = y ?? { return 0 }"                                                                | false
++    "&&"                   | "let _ = n > 0 && { return 0 }"                                                            | false
++    "||"                   | "let _ = n > 0 || { return 0 }"                                                            | false
++    "catch"                | "let _ = failing(n) catch { return 0 }"                                                    | false
++    "within"               | "within ctx_span() { return 0 }"                                                           | false
++    "defer"                | "defer held(n)"                                                                            | false
++    "defer, a block"       | "defer { return 0 }"                                                                       | false
++    "spawn"                | "spawn { return 0 }"                                                                       | false
++    "quote"                | "quote { return 0 }"                                                                       | false
++    "fn, no seats"         | "fn() { return 0 }"                                                                        | false
++    "arrow, no seats"      | "() -> { return 0 }"                                                                       | false
++    "a guard, then return" | "let z? = y else { return 1 }\n    return z"                                               | true
++    "a guard alone"        | "let _z? = y else { return 1 }"                                                            | false
++    "a block"              | "{ return 0 }"                                                                             | true
++    "a block, held"        | "({ return 0 })"                                                                           | true
++}
++
++/// What each body stands in: the fn's own, or the body of a loop it may also leave.
++fn body_in(body: string, at: string) -> string {
++    "enum C { A, B }\n\nfn held(_n: int) {}\n\nfn failing(n: int) -> Result<int, int> { .Ok(n) }\n\nfn ctx_span() -> int { 1 }\n\nfn taken(n: int) -> int { n + 1 }\n\nfn f(x: int?, y: int?, c: C, n: int, xs: List<int>) -> int {\n    ${at.split("@").join(body)}\n}\n"
++}
++
++/// What is said of each body where it is judged to leave and does not, or the other way, by `passes`.
++fn misjudged(passes: fn(string) -> bool) -> string {
++    [b.name for b in BODIES if passes(b.written) == b.leaves].join(", ")
++}
++
++/// Whether a path through `body` goes past it as the `else` of a `let`.
++fn passes_else(body: string) -> bool { !passed_in(body_in(body, "let v? = x else {\n    @\n    }\n    v")).is_empty() }
++
++/// Whether a path through `body` goes past it as the `else` of a `let` that takes a list apart.
++fn passes_taken(body: string) -> bool { !passed_in(body_in(body, "let [v, ..] = xs else {\n    @\n    }\n    v")).is_empty() }
++
++/// Whether a name tested absent before `body` is still read as one that may be.
++fn passes_guard(body: string) -> bool {
++    !mistyped_in(body_in(body, "if x == null {\n    @\n    }\n    taken(x)")).is_empty()
++}
++
++spec "leaving — by construct" {
++    then "the `else` of a `let` is taken only where every path through it leaves" { same(misjudged(passes_else), "") }
++    then "the `else` of a `let` that takes a value apart is held to the same" { same(misjudged(passes_taken), "") }
++    then "a test narrows past its part only where every path through it leaves" { same(misjudged(passes_guard), "") }
++    then "a `break` and a `continue` leave as a `return` does" {
++        same(
++            ["break", "continue", "fail 1"]
++                .map(
++                    (b) -> "${passed_in("fn f(x: int?, xs: List<int>) -> Result<int, int> {\n    for i in xs {\n        let v? = x else { ${b} }\n    }\n    .Ok(0)\n}").length}",
++                )
++                .join(" "),
++            "0 0 0",
++        )
++    }
++    then "a template's `else` is judged where it lands" {
++        same("${passed_in("let q = quote { let v? = x else { \${body} } }").length}", "0")
++    }
++}
+diff --git a/packages/std-syntax/src/leaving.av b/packages/std-syntax/src/leaving.av
+new file mode 100644
+index 0000000..5434a7d
+--- /dev/null
++++ b/packages/std-syntax/src/leaving.av
+@@ -0,0 +1,54 @@
++// What leaves: a node leaves where every path through it does, so nothing after it in its body is reached past it. The one
++// rule a test's region, and a part that must leave, are judged by. A node no rule says this of is one that may be passed.
++use green.{SyntaxTree}
++use syntax.{rule}
++use views.{SyntaxKinds, SyntaxPath}
++
++/// How a node of a rule leaves: by standing, where one of the parts it runs does, or where each part it chooses among
++/// does — the parts as paths — and the part of it that must.
++export type SyntaxLeaving = {
++    exits: bool = false,
++    runs: List<SyntaxPath> = [],
++    among: List<SyntaxPath> = [],
++    /// The parts one of which must stand for one among `among` to run, each a run of hops; none where one always does.
++    needs: List<List<List<SyntaxPath>>> = [],
++    must: List<SyntaxPath> = [],
++}
++
++impl SyntaxKinds {
++    /// How a node of `r` leaves.
++    fn leaving(r: rule, rules: List<rule>) -> SyntaxLeaving {
++        SyntaxLeaving {
++            exits: r.exits,
++            runs: self.paths(r, r.runs),
++            among: self.paths(r, r.chooses?.among ?? []),
++            needs: (r.chooses?.needs ?? []).map((w) -> self.hops(r, w.split("."), rules)),
++            must: self.paths(r, r.leaving),
++        }
++    }
++}
++
++impl SyntaxTree {
++    /// Whether the node `o` leaves, each rule's way said by `ways`: every path through it does. A node of one node
++    /// and no token of its own leaves as that one does: `fn`, `spawn`, `defer` and `quote` each hold a word beside it.
++    fn leaves(ways: List<SyntaxLeaving>, o: int) -> bool {
++        let r? = self.rule_of(o) else { return false }
++        let w? = ways.get(r) else { return false }
++        if w.exits || self.along_any(o, w.runs).any((c) -> self.leaves(ways, c)) { return true }
++        let among = self.along_any(o, w.among)
++        if !among.is_empty() {
++            return (w.needs.is_empty() || w.needs.any((h) -> !self.hopped(o, h).is_empty())) &&
++                among.all((c) -> self.leaves(ways, c))
++        }
++        let held = self.significant(o)
++        held.length == 1 && self.leaves(ways, held[0])
++    }
++
++    /// Each part that must leave and may not, outside every template: what a template makes is judged where it lands.
++    fn unleft(ways: List<SyntaxLeaving>, opaque: List<bool>) -> List<int> {
++        let passed = [p for e in 0..self.count() for r in [self.rule_of(e)] if r != null && !ways[r!].must.is_empty() for p in self.along_any(e, ways[r!].must) if !self.leaves(ways, p)]
++        if passed.is_empty() { return [] }
++        let template = self.enclosing(opaque)
++        passed.filter((p) -> template[p] < 0)
++    }
++}
+diff --git a/packages/std-syntax/src/scoping.av b/packages/std-syntax/src/scoping.av
+index 8f125dc..1514a3d 100644
+--- a/packages/std-syntax/src/scoping.av
++++ b/packages/std-syntax/src/scoping.av
+@@ -146,6 +146,9 @@ impl SyntaxTree {
+         ] for d in [self.innermost_of(seen.filter((c) -> !self.floored_from(c, n.at, floor)))]]
+     }
+ 
++    /// The nodes `paths` reach from node `e`.
++    fn along_any(e: int, paths: List<SyntaxPath>) -> List<int> { [x for p in paths for x in self.along(e, p)] }
++
+     /// For each node, the floor nearest it, or -1 for none: a hole is scoped by what stands outside its quote, so the
+     /// search passes from a hole to the quote holding it.
+     fn floors_of(s: SyntaxScoping) -> List<int> {
+diff --git a/packages/std-syntax/src/syntax.av b/packages/std-syntax/src/syntax.av
+index c6cb8d8..7fef1e0 100644
+--- a/packages/std-syntax/src/syntax.av
++++ b/packages/std-syntax/src/syntax.av
+@@ -95,6 +95,12 @@ export component rule {
+     absence: string = ""
+     /// Whether its node leaves the body around it — what follows it there is never reached past it.
+     exits: bool = false
++    /// The parts that run wherever its node does: it leaves where one of them leaves.
++    runs: List<string> = []
++    /// The parts one of which runs, so that its node leaves where each that stands does.
++    chooses: SyntaxChooses? = null
++    /// The parts that must leave where they stand.
++    leaving: List<string> = []
+     /// Where its node reads a place a test may find present — a name, then parts of it: where the part `when` names
+     /// stands and the one `unless` names does not; never where none is said.
+     place: SyntaxReads? = null
+@@ -105,6 +111,10 @@ export component rule {
+     lowers: List<SyntaxLowers> = []
+ }
+ 
++/// The parts among which one runs, and the parts one of which must stand for that to be so — an `else`,
++/// or an arm's own `_`, dotted: with none of them a path passes them all by. None named: one always runs.
++export type SyntaxChooses = { among: List<string>, needs: List<string> = [] }
++
+ /// The part holding a test, the part reached where it held, and the part reached where it did not.
+ export type SyntaxNarrows = { test: string, yes: string, no: string }
+ 
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index 173abfc..cf6e4ce 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -7,6 +7,7 @@
+ //! and each clash is said at the node whose constraint could not hold.
+ use @std.meta.{source}
+ use green.{SyntaxTree}
++use leaving.{SyntaxLeaving}
+ use scoping.{SyntaxResolved, SyntaxScoping}
+ use shape.{SyntaxShape, SyntaxTier}
+ use syntax.{rule, syntax}
+@@ -146,8 +147,8 @@ export type SyntaxTyping = {
+     narrowing: List<SyntaxNarrowing?> = [],
+     /// For each rule, the parts that are the language's absence.
+     absence: List<List<SyntaxPath>> = [],
+-    /// For each rule, whether its node leaves the body around it.
+-    exits: List<bool> = [],
++    /// For each rule, how its node leaves the body around it.
++    leaving: List<SyntaxLeaving> = [],
+     /// For each rule, where its node reads a place; none where it never does.
+     places: List<SyntaxPlacing?> = [],
+     /// For each rule, the place its node writes; none where it writes none.
+@@ -232,7 +233,7 @@ impl syntax {
+             unquoted: self.rules.map(it.unquoted),
+             narrowing: self.rules.map(k.narrowing),
+             absence: self.rules.map((r) -> k.part(r, r.absence) ?? []),
+-            exits: self.rules.map(it.exits),
++            leaving: self.rules.map((r) -> k.leaving(r, self.rules)),
+             places: self.rules.map(k.placing),
+             writes: self.rules.map(k.writing),
+             spelling: self.rules.map((r) -> k.spelling(r, self.rules)),
+@@ -527,7 +528,7 @@ impl SyntaxTree {
+     }
+ 
+     /// The reads a test finds present where they stand: in the part its test reaches holding them so, and — where the
+-    /// other part only exits — in what follows the test in its scope; in an operation's right operand, as its left holds
++    /// other part leaves — in what follows the test in its scope; in an operation's right operand, as its left holds
+     /// them where the operation reads it; never where that part writes what was tested.
+     fn narrowed(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
+         int,
+@@ -559,13 +560,13 @@ impl SyntaxTree {
+     }
+ 
+     /// The nodes a test at `n`, narrowing by `w`, holds over where it holds as `present` says: the part it reaches so,
+-    /// and what follows `n` in its scope where the other part only exits.
++    /// and what follows `n` in its scope where the other part leaves.
+     fn region(n: int, w: SyntaxNarrowing, present: bool, typing: SyntaxTyping, scopes: List<int>) -> List<
+         int,
+     > {
+         let held = [c for p in if present { w.yes } else { w.no } for c in self.along(n, p)]
+         let other = [c for p in if present { w.no } else { w.yes } for c in self.along(n, p)]
+-        let follows = !other.is_empty() && other.all((o) -> self.exits_at(typing, o))
++        let follows = !other.is_empty() && other.all((o) -> self.leaves(typing.leaving, o))
+         [e for h in held for e in self.subtree(h)]
+             .concat([e for e in n + 1..self.rest_of(n, scopes) if follows])
+     }
+@@ -678,20 +679,6 @@ impl SyntaxTree {
+         ops.length == 1 && self.absence_through(ops[0], typing)
+     }
+ 
+-    /// Whether node `o` only exits: it exits, or the last node it holds does — and where `o` tests, the arm taken where
+-    /// the test holds exits too, so a test with no other arm never only exits.
+-    fn exits_at(typing: SyntaxTyping, o: int) -> bool {
+-        let r? = self.rule_of(o) else { return false }
+-        if typing.exits.get(r) ?? false { return true }
+-        let last? = self.nodes_in(o).last() else { return false }
+-        let w? = self.narrowing_at(typing, o) else { return self.exits_at(typing, last) }
+-        let taken = [c for p in w.yes for c in self.along(o, p)]
+-        !taken.is_empty() &&
+-            !taken.contains(last) &&
+-            taken.all((c) -> self.exits_at(typing, c)) &&
+-            self.exits_at(typing, last)
+-    }
+-
+     /// This tree typed by `typing`, each reference read as its definition by `scoping`.
+     fn typed(scoping: SyntaxScoping, typing: SyntaxTyping) -> SyntaxTyped { self.typed_with(scoping, typing, (_name) -> null) }
+ 

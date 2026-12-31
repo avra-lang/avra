@@ -1,0 +1,1265 @@
+diff --git a/benchmarks/engine-cycles/avra.toml b/benchmarks/engine-cycles/avra.toml
+new file mode 100644
+index 0000000..c7138d0
+--- /dev/null
++++ b/benchmarks/engine-cycles/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "engine-cycles"
++version = "0.0.1"
++
++[bin]
++name = "engine-cycles"
++path = "src/main.av"
+diff --git a/benchmarks/engine-cycles/src/main.av b/benchmarks/engine-cycles/src/main.av
+new file mode 100644
+index 0000000..a4f378f
+--- /dev/null
++++ b/benchmarks/engine-cycles/src/main.av
+@@ -0,0 +1,109 @@
++// Every graph of two questions that read each other, and 1,584 of three, through every edit of one of them, asked in
++// several orders: each answer solved least over a cycle held to what plain code answers, in the process that saw the
++// edit and in the next. About a minute. It says each wrong answer, and ends by a trap where there is one.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EngineStore, memory_store}
++
++@Encoded
++type Reaches = { yes: bool }
++
++extern fn avra_trap(message: string)
++
++/// The edges out of a node, as an editor sets them: names, spaced.
++fn edges(n: string) -> EngineQuestion { EngineQuestion { query: "edges", code: "1", arguments: n.bytes() } }
++
++/// Whether a node reaches `w` by the edges set.
++fn arrives(n: string) -> EngineQuestion { EngineQuestion { query: "arrives", code: "1", arguments: n.bytes() } }
++
++fn edited_definitions() -> List<EngineDefinition> {
++    [
++        EngineDefinition { query: "edges", code: "1", input: true, run: (_e, _a) -> "".bytes() },
++        EngineDefinition {
++            query: "arrives",
++            code: "1",
++            input: false,
++            run: (e, a) -> {
++                let n = a.text() ?? ""
++                let to = [t for t in (e.asked(edges(n)).text() ?? "").split(" ") if t != ""]
++                Reaches { yes: n == "w" || to.any((c) -> Reaches.from_saved(e.asked(arrives(c)))!.yes) }.saved()
++            },
++            cycle: (_e, _a) -> Reaches { yes: false }.saved(),
++            fixpoint: true,
++        },
++    ]
++}
++
++/// An engine over `store` whose edges are `set`.
++fn edged(set: Map<string, string>, store: dyn EngineStore = memory_store()) -> Engine {
++    let e = Engine.opened(store, edited_definitions())
++    e.set(edges("w"), "".bytes())
++    for n, to in set { e.set(edges(n), to.bytes()) }
++    e
++}
++
++/// Each of `asked` that `e` says arrives.
++fn arriving(e: Engine, asked: string) -> string { asked.split(" ").filter((n) -> Reaches.from_saved(e.asked(arrives(n)))!.yes).join(" ") }
++
++/// `before` with each of `edited` in its place.
++fn laid_over(before: Map<string, string>, edited: Map<string, string>) -> Map<string, string> {
++    mut out: Map<string, string> = {}
++    for set in [before, edited] { for n, to in set { out.set(n, to) } }
++    out
++}
++
++/// What arrives of `asked` by the edges `before`, then once `edited` is set over them: by the engine that answered
++/// before, and by another over its store.
++fn turned(before: Map<string, string>, edited: Map<string, string>, asked: string) -> string {
++    let store = memory_store()
++    let e = edged(before, store)
++    let first = arriving(e, asked)
++    for n, to in edited { e.set(edges(n), to.bytes()) }
++    "${first} | ${arriving(e, asked)} | ${arriving(edged(laid_over(before, edited), store), asked)}"
++}
++
++/// Every way out of a node: none, one of `to`, or two of them in order.
++fn outs(to: List<string>) -> List<string> { [""].concat(to).concat(["${x} ${y}" for x in to for y in to if x != y]) }
++
++/// What arrives of `asked`, worked out with no engine.
++fn arrived(set: Map<string, string>, asked: string) -> string {
++    mut met = ["w"]
++    for _i in 0..set.length { for n, to in set { if !met.contains(n) && to.split(" ").any((t) -> met.contains(t)) { met.push(n) } } }
++    asked.split(" ").filter((n) -> met.contains(n)).join(" ")
++}
++
++/// Each case whose answer after its edit is not plain code's: one that says yes for a no, and one no for a yes.
++fn searched(nodes: List<string>, ways: List<List<string>>, orders: List<string>) -> int {
++    let all = outs(nodes.concat(["w"]))
++    mut yes = 0
++    mut no = 0
++    mut looked = 0
++    for way in ways {
++        mut before: Map<string, string> = {}
++        for i, n in nodes { before.set(n, way[i]) }
++        for n in nodes {
++            for to in all {
++                for asked in orders {
++                    looked = looked + 1
++                    let parts = turned(before, {n: to}, asked).split(" | ")
++                    let want = arrived(laid_over(before, {n: to}), asked)
++                    for p, got in parts.drop(1) {
++                        if got.trim() == want { continue }
++                        let over = got.trim().length > want.length
++                        if over { yes = yes + 1 } else { no = no + 1 }
++                        if (if over { yes } else { no }) < 4 { println("${[ "${k}: ${before.get(k)!}" for k in nodes].join(", ")}; ${n} -> ${to}; asked ${asked}; process ${p}: `${got}`, true `${want}`") }
++                    }
++                }
++            }
++        }
++    }
++    println("looked at ${looked}: ${yes} yes for no, ${no} no for yes")
++    yes + no
++}
++
++let two = outs(["a", "b", "w"])
++let twos = searched(["a", "b"], [[x, y] for x in two for y in two], ["a b", "b a", "a", "b"])
++// the ways out of a question of three: none, each alone, some pairs
++let three = ["", "a", "b", "c", "a c", "b c", "c a", "c b", "a w", "b w", "c w", "w"]
++let threes = searched(["a", "b", "c"], [[x, y, z] for x in three for y in three for z in three if x != "a"], ["a b c", "c b a", "b", "a"])
++if twos + threes > 0 { avra_trap("an answer solved least is not what plain code answers") }
+diff --git a/packages/std-engine/src/derivation.av b/packages/std-engine/src/derivation.av
+index a0cecd9..471eed1 100644
+--- a/packages/std-engine/src/derivation.av
++++ b/packages/std-engine/src/derivation.av
+@@ -49,7 +49,8 @@ impl Engine {
+     /// The question known as `key` as a step: its answer held in this process, and what the trace that answered it read.
+     fn step_of(key: EngineHash) -> EngineStep? {
+         let answer? = self.held_answer(key) else { return null }
+-        let read = self.traces_of(key).newest.find(it.answer == answer)?.reads ?? []
++        let made = self.traces_of(key).newest.find(it.answer == answer)
++        let read = if made == null { [] } else { self.own_reads(key, made!) }
+         EngineStep {
+             question: key,
+             query: self.question_known(key)?.query ?? "",
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 215a4da..12fd182 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -65,6 +65,33 @@ impl EngineThrough {
+ const THROUGH_HIGH: int = 3170648339529170013
+ const THROUGH_LOW: int = 8813209372917360589
+ 
++/// A CYCLE AS ONE VALUE: the questions on it, each with what it answered and every read it made, in order, while the
++/// cycle was solved. Solved again from its bottom it goes the same way exactly while each read outside it answers the
++/// same, so it stands or falls whole: the trace of a question on it reads this and nothing else, and no trace comes
++/// round to itself.
++@Encoded
++type EngineCycle = { members: List<EngineMember> }
++
++/// A question on a cycle, its trace but for what it read — none where only an earlier turn of the climb met it — and its
++/// reads, one on the cycle `ON_CYCLE`.
++@Encoded
++type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
++
++/// What a read of a question on the same cycle saw: nothing final.
++const ON_CYCLE: EngineHash = EngineHash { high: 0, low: 0 }
++
++/// What the key of a cycle is turned by from its blob's hash: one no question's hash meets but by chance.
++const CYCLE_HIGH: int = 5160178934820913367
++const CYCLE_LOW: int = 2407516893345120981
++
++impl EngineHash {
++    /// The key the cycle kept as this blob is known by; and back.
++    fn turned() -> EngineHash { EngineHash { high: self.high ^ CYCLE_HIGH, low: self.low ^ CYCLE_LOW } }
++
++    /// The read of the cycle kept as this blob, which the trace of each question on it makes.
++    fn cycle_read() -> EngineRead { EngineRead { question: self.turned(), saw: self } }
++}
++
+ /// What a question answered, what it read to answer it, in order, the rows it wrote, and, for an input, the stamp of what
+ /// it read, how long working it out took, and the blobs it kept beside its answer, held while the trace is.
+ @Encoded
+@@ -136,13 +163,25 @@ export type Engine = {
+     serving: Cell<List<Engine>> = Cell.new([]),
+     /// Each engine that read through this one, by id: told, through `reading()`, the keys an input change let go.
+     watchers: Cell<List<int>> = Cell.new([]),
+-    /// The questions whose kept traces are being checked: a read of one is taken as holding, so a cycle's members stand
+-    /// or fall together by what they read outside it.
+-    checking: Cell<List<EngineChecking>> = Cell.new([]),
+-    /// The questions on a cycle still being worked out: each answers its cycle value.
+-    cycled: Cell<List<EngineHash>> = Cell.new([]),
++    /// The questions, and the cycles, whose kept traces are being checked, innermost last: nothing read of one holds, so
++    /// no answer stands on itself.
++    checking: Cell<List<EngineHash>> = Cell.new([]),
++    /// The questions answered on a cycle that is not closed: asked again, each answers that until the climb turns.
++    climbers: Cell<Map<EngineHash, EngineClimber>> = Cell.new({}),
++    /// Every group of climbers the open climb made, in the order made.
++    groups: Cell<List<EngineGroup>> = Cell.new([]),
++    /// Those of them that are part of no other, each climb's after those begun before it.
++    live: Cell<List<int>> = Cell.new([]),
++    /// The read that felled each kept cycle found fallen: while its question answers otherwise, the cycle stands for none
++    /// of its questions, and is not looked at again.
++    felled: Cell<Map<EngineHash, EngineRead>> = Cell.new({}),
++    /// Every run those questions made, of every turn of the climb, in the order they ended.
++    climbed: Cell<List<EngineClimbed>> = Cell.new([]),
+     /// Each fixpoint question a cycle met while it is worked out, and what it answers so far: met again, it answers that.
+     heads: Cell<Map<EngineHash, Bytes>> = Cell.new({}),
++    /// Each question an earlier turn of a climb ran, and the question climbing: what it answered then is what it answers
++    /// met again, and rests on reads of that climb, so whoever meets it is on the climbing one's cycle.
++    carried: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+     /// What was spent on what was worked out inside each question and step under way, innermost last.
+     inner: Cell<List<ProcessSpent>> = Cell.new([]),
+     /// Whether it is open: closed, it holds its store no more.
+@@ -161,8 +200,13 @@ type EngineFrame = {
+     kept: Cell<List<EngineHash>> = Cell.new([]),
+     /// The span of code it runs, while open.
+     ran: Cell<int?> = Cell.new(null),
++    /// The outermost frame being worked out that what it answers rests on; `UNRESTED` where it rests on none.
++    rests: Cell<int> = Cell.new(UNRESTED),
+ }
+ 
++/// What a frame rests on where no cycle holds it: past every frame.
++const UNRESTED: int = 9223372036854775807
++
+ impl EngineFrame {
+     /// The units that ran in its span of code, the span closed: none where none is open.
+     fn ran_ended() -> List<string> {
+@@ -171,6 +215,9 @@ impl EngineFrame {
+         ran_closed(token)
+     }
+ 
++    /// It rests on the frame `at`, where that is further out than what it rested on.
++    fn rested(at: int) { if at < self.rests.get() { self.rests.set(at) } }
++
+     /// The read of the question known as `key`, answering `answer`, recorded: a read of the answer just recorded for it
+     /// adds nothing.
+     fn read(key: EngineHash, answer: EngineHash) {
+@@ -180,8 +227,16 @@ impl EngineFrame {
+     }
+ }
+ 
+-/// A question whose kept traces are being checked: its key, and how many frames stood when its check began.
+-type EngineChecking = { question: EngineQuestion, key: EngineHash, depth: int }
++/// A question on a cycle that is not closed: what it answers while the outermost question it rests on climbs, the
++/// group it is of, and what it keeps once the cycle closes.
++type EngineClimber = { question: EngineQuestion, answer: EngineHash, group: int, run: EngineRun, micros: int }
++
++/// Climbers that rest on one frame, `rests`: the climb of the first began at the `since`th run; part of the group `into`
++/// once one whose climb held theirs rested further out.
++type EngineGroup = { since: int, rests: int, into: int? = null }
++
++/// The reads one run of a question on an open cycle made, in order, and whether it answered otherwise than it did when met.
++type EngineClimbed = { key: EngineHash, reads: List<EngineRead>, moved: bool }
+ 
+ impl Engine {
+     /// An engine over `store`, answering the queries `definitions` define.
+@@ -208,13 +263,47 @@ impl Engine {
+         answer
+     }
+ 
+-    /// The question asking, if any, records that it read the question known as `key`, answering `answer`.
++    /// The question asking, if any, records that it read the question known as `key`, answering `answer`; and, where that
++    /// is on a cycle not closed, that it is on it too.
+     fn read_noted(key: EngineHash, answer: EngineHash) {
+         let frame? = self.frames.get().last() else {
+             let around? = self.serving.get().last() else { return self.rooted.put(key, true) }
+             return around.read_through(self, key, answer)
+         }
+-        frame.read(key, answer)
++        if self.held_answer(key) != null { return frame.read(key, answer) }
++        let at? = self.open_at(key) else { return frame.read(key, answer) }
++        frame.rested(at)
++        frame.read(key, ON_CYCLE)
++    }
++
++    /// The outermost frame the question known as `key` rests on, while it is worked out or on a cycle not closed; none
++    /// where its answer is final.
++    fn open_at(key: EngineHash) -> int? {
++        let climbs = self.climber_rests(key)
++        if climbs != null { return climbs }
++        let at? = self.frames.get().find_index((f) -> f.key == key) else { return null }
++        least_of(at, self.carrier_rests(key) ?? at)
++    }
++
++    /// The frame the question that carried what `key` answered rests on, or the one that carried that, itself run by an
++    /// earlier turn alone.
++    fn carrier_rests(key: EngineHash) -> int? {
++        let by? = self.carried.get().get(key) else { return null }
++        self.open_at(by) ?? self.carrier_rests(by)
++    }
++
++    /// The frame the climber known as `key` rests on.
++    fn climber_rests(key: EngineHash) -> int? {
++        let c? = self.climbers.get().get(key) else { return null }
++        self.groups.get()[self.group_of(c.group)].rests
++    }
++
++    /// The group the group `at` is part of now.
++    fn group_of(at: int) -> int {
++        let into? = self.groups.get()[at].into else { return at }
++        let whole = self.group_of(into)
++        self.groups.set_at(at, self.groups.get()[at] with { into: whole })
++        whole
+     }
+ 
+     /// The question this engine is working out, if any, records that it read the question known as `key` of `other`,
+@@ -269,38 +358,65 @@ impl Engine {
+ 
+     /// The hash of `q`'s answer: held in this process, or a trace's that still holds, or worked out now. An answer the
+     /// store no longer contains is none of these, whatever held or kept it, so it is worked out again. What a question on
+-    /// a cycle answers while the cycle is still worked out is held by nothing: asked again, the cycle is met again — and
+-    /// met too where it is asked while its own traces are checked; one worked out while its traces were checked — the
+-    /// check reached it again through a cycle — answers that.
++    /// a cycle answers while the cycle is open is held by nothing.
+     fn answer_of(q: EngineQuestion) -> EngineHash { self.answered_by(q, (d) -> d) }
+ 
+     /// The hash of `q`'s answer as `answer_of` finds it, worked out — where nothing holds — under the definition `under`
+     /// makes of its query's own.
+     fn answered_by(q: EngineQuestion, under: fn(EngineDefinition) -> EngineDefinition) -> EngineHash {
+         let key = q.key()
+-        let held = self.held_answer(key)
+-        if held != null && self.store.contains(held!) { return held! }
+-        let checked = self.checking.get().find_index(it.key == key)
+-        if checked != null { return self.met_again(q, self.checked_route(checked!)).answer }
++        if self.frames.get().is_empty() { self.climb_forgotten() }
++        let known = self.answer_known(key)
++        if known != null { return known! }
++        let met = self.frames.get().find_index((f) -> f.key == key)
++        if met != null { return self.met_again(q, met!) }
+         let definition = under(self.definitions.get().get(q.query)!)
+-        let traces = self.traces_of(key)
+-        self
+-            .checking
+-            .push(EngineChecking { question: q, key: key, depth: self.frames.get().length })
+-        let candidate = self.standing(q, definition, traces)
+-        self.checking.set(self.checking.get().take(self.checking.get().length - 1))
+-        let since = self.held_answer(key)
+-        if since != null && self.store.contains(since!) { return since! }
+-        let standing = if candidate != null && self.store.contains(candidate!.answer) { candidate } else { null }
+-        if standing != null {
+-            self.told(EngineEvent.Found(q))
+-            if !definition.input { self.found.push(EngineFound { question: q, trace: standing! }) }
++        let standing = self.checked(key, () -> self.standing(q, definition))
++        // the check may work `q` out: a read it asked again now asks `q`
++        let since = self.answer_known(key)
++        if since != null { return since! }
++        if standing == null { return self.worked_out(q, definition) }
++        self.told(EngineEvent.Found(q))
++        if !definition.input { self.found.push(EngineFound { question: q, trace: standing! }) }
++        self.taken_up(q, definition, standing!, standing!.reads.map(it.question))
++        standing!.answer
++    }
++
++    /// What a climb that never ended left, let go: with nothing worked out, no cycle is open.
++    fn climb_forgotten() {
++        if !self.climbers.get().is_empty() { self.climbers.set({}) }
++        if !self.climbed.get().is_empty() { self.climbed.set([]) }
++        if !self.heads.get().is_empty() { self.heads.set({}) }
++        if !self.carried.get().is_empty() { self.carried.set({}) }
++        if !self.groups.get().is_empty() {
++            self.groups.set([])
++            self.live.set([])
+         }
+-        if standing != null { self.cycled.set(self.cycled.get().filter(it != key)) }
+-        let trace = standing ?? self.worked_out(q, definition)
+-        if self.cycled.get().contains(key) || self.under_head() { return trace.answer }
++    }
++
++    /// What the question known as `key` answers with nothing asked: what is held of it, where the store has it, or what
++    /// it answers on a cycle not closed.
++    fn answer_known(key: EngineHash) -> EngineHash? {
++        let held = self.held_answer(key)
++        if held != null && self.store.contains(held!) { held } else { self.climbers.get().get(key)?.answer }
++    }
++
++    /// What `check` finds of the kept traces of what is known as `key`, nothing read of it holding meanwhile; none where
++    /// they are being checked already, or where the store lost the answer found.
++    fn checked(key: EngineHash, check: fn() -> EngineTrace?) -> EngineTrace? {
++        if self.checking.get().contains(key) { return null }
++        self.checking.push(key)
++        let found = check()
++        self.checking.set(self.checking.get().take(self.checking.get().length - 1))
++        if found != null && self.store.contains(found!.answer) { found } else { null }
++    }
++
++    /// `trace` taken up as what `q`, which itself asked `asked`, answers: its answer held, its rows its own, and who it
++    /// asked and read learned.
++    fn taken_up(q: EngineQuestion, definition: EngineDefinition, trace: EngineTrace, asked: List<EngineHash>) {
++        let key = q.key()
+         self.owned(key, trace.rows)
+-        self.asks_learned(key, trace.reads.map(it.question))
++        self.asks_learned(key, asked)
+         self.reads_learned(key, trace.reads)
+         if definition.input {
+             self
+@@ -316,7 +432,6 @@ impl Engine {
+         }
+         self.held.put(key, trace.answer)
+         self.beside.put(key, trace.kept)
+-        trace.answer
+     }
+ 
+     /// Whether `q` answers without its body running: an answer held here, or a kept trace whose every read still answers
+@@ -326,12 +441,7 @@ impl Engine {
+         let held = self.held_answer(key)
+         if held != null && self.store.contains(held!) { return true }
+         let definition? = self.defining(q) else { return false }
+-        self
+-            .checking
+-            .push(EngineChecking { question: q, key: key, depth: self.frames.get().length })
+-        let found = self.standing(q, definition, self.traces_of(key))
+-        self.checking.set(self.checking.get().take(self.checking.get().length - 1))
+-        found != null && self.store.contains(found!.answer)
++        self.checked(key, () -> self.standing(q, definition)) != null
+     }
+ 
+     /// `q` settled by `run` in place of its body, where it does not stand: an answer made beside others — one run over
+@@ -343,22 +453,29 @@ impl Engine {
+ 
+     /// The trace that answers `q` without running it: a set input's value, a stamped input's trace whose stamp still
+     /// holds, or the newest trace whose every read still answers what it saw.
+-    fn standing(q: EngineQuestion, definition: EngineDefinition, traces: EngineTraces) -> EngineTrace? {
++    fn standing(q: EngineQuestion, definition: EngineDefinition) -> EngineTrace? {
+         let set = self.set_inputs.get().get(q.key())
+         if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
+         if q.code == null || definition.code != q.code { return null }
+-        if !definition.input { return traces.holding(self) }
++        if !definition.input { return self.traces_of(q.key()).holding(self) }
+         let now? = (definition.stamp)(self, q.arguments) else { return null }
+-        traces.newest.find(it.stamp == now)
++        self.traces_of(q.key()).newest.find(it.stamp == now)
+     }
+ 
+-    /// Whether the read `r` still answers what it saw: a read of a question being checked is taken as holding.
+-    fn holds(r: EngineRead) -> bool { self.checking.get().any(it.key == r.question) || self.current(r.question) == r.saw }
++    /// Whether the read `r` still answers what it saw. One of a question being checked or worked out, or on a cycle not
++    /// closed, does not: whoever reads it is on a cycle, and is worked out with it.
++    fn holds(r: EngineRead) -> bool {
++        let held = self.held_answer(r.question)
++        if held != null { return held! == r.saw }
++        if self.checking.get().contains(r.question) || self.open_at(r.question) != null { return false }
++        self.current(r.question) == r.saw && self.open_at(r.question) == null
++    }
+ 
+     /// The hash the question known as `key` answers now — a set input its value — none for one this engine can't ask
+     /// again: a query it doesn't know, or one whose code moved, so what it was asked is never read in another shape.
+     fn current(key: EngineHash) -> EngineHash? {
+         let held? = self.held_answer(key) ?? self.set_inputs.get().get(key) else {
++            if self.store.named(key) == key.turned() { return self.cycle_stood(key.turned()) }
+             let through = self.through_at(key)
+             if through != null { return self.partner(through!.engine)?.current(through!.question) }
+             let q? = EngineQuestion.from_saved(self.store.blob(key)?) else { return null }
+@@ -367,36 +484,41 @@ impl Engine {
+         held
+     }
+ 
+-    /// `q` run under `definition`, its answer and its new trace kept; the trace answers. A question on a cycle answers
+-    /// its cycle value, its trace keeping every read it made.
+-    fn worked_out(q: EngineQuestion, definition: EngineDefinition) -> EngineTrace {
++    /// `q` run under `definition`, its answer and its new trace kept; what it answers. One on a cycle is kept as its cycle
++    /// closes, at the outermost question of it: till then it is one of the climbers.
++    fn worked_out(q: EngineQuestion, definition: EngineDefinition) -> EngineHash {
+         let key = q.key()
+-        let met = self.frames.get().find_index((f) -> f.key == key)
+-        if met != null { return self.met_again(q, self.framed_route(met!)) }
++        let at = self.frames.get().length
++        // what the store lost is held no more: held, it would not be known as open
++        if self.held_answer(key) != null { self.let_go([key]) }
++        let since = self.climbed.get().length
+         self.done.push(q)
+         let began = self.begun()
+         let before = (definition.stamp)(self, q.arguments)
+-        let run = self.solved(q, definition)
+-        let cycled = self.cycled.get().contains(key)
+-        if cycled { self.cycled.set(self.cycled.get().filter(it != key)) }
+-        let trace = EngineTrace {
+-            answer: self
+-                .store
+-                .kept(if cycled && !definition.fixpoint { self.cycle_value(q)! } else { run.bytes }),
+-            reads: run.reads,
+-            rows: run.rows,
+-            stamp: if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null },
+-            micros: self.spent_here().since(began).micros,
+-            kept: run.kept,
++        let run = self.solved(q, definition, since)
++        let cycled = run.rests <= at
++        let answer = self
++            .store
++            .kept(if cycled && !definition.fixpoint { self.cycle_value(q)! } else { run.bytes })
++        let micros = self.spent_here().since(began).micros
++        if cycled {
++            let _ = self.store.kept(q.saved())
++            let group = self.grouped(since, run.rests)
++            self.climbers.put(key, EngineClimber { question: q, answer: answer, group: group, run: run, micros: micros })
++            if run.rests == at { self.cycle_closed(since, at) }
++        } else {
++            let stamp = if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null }
++            let trace = run.trace(answer, run.reads, micros) with { stamp: stamp }
++            let _ = self.store.kept(q.saved())
++            self.trace_kept(key, trace)
++            self.taken_up(q, definition, trace, trace.reads.map(it.question))
+         }
+-        let _ = self.store.kept(q.saved())
+-        self.trace_kept(key, trace)
+-        if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: trace.answer }) }
++        if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
+         let spent = self.spent_here().since(began)
+         let own = self.own_of(spent)
+         self.told(EngineEvent.Worked(q, spent, own))
+         if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
+-        trace
++        answer
+     }
+ 
+     /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since: the list
+@@ -411,52 +533,197 @@ impl Engine {
+             )
+     }
+ 
+-    /// `q` asked again while it is worked out or its traces are checked: a cycle of the questions on `route`, from `q` to
+-    /// the asker. Each answers its cycle value — `q` now, the rest as they finish or stand — or, where one declares none,
+-    /// the cycle is a defect.
+-    fn met_again(q: EngineQuestion, route: List<EngineQuestion>) -> EngineTrace {
+-        if route.any((m) -> self.cycle_value(m) == null) { cycle_defect(route) }
+-        for m in route { if !self.cycled.get().contains(m.key()) { self.cycled.push(m.key()) } }
+-        let so_far = self.heads.get().get(q.key())
+-        if so_far == null && self.defining(q)?.fixpoint == true { self.heads.put(q.key(), self.cycle_value(q)!) }
+-        EngineTrace {
+-            answer: self.store.kept(so_far ?? self.cycle_value(q)!),
+-            reads: [],
+-            rows: [],
+-            stamp: null,
++    /// The group of a question done with, its climb begun at the `since`th run, which rests on the frame `rests`: with it
++    /// every climber of that climb resting further in, for what those rest on rests there too.
++    fn grouped(since: int, rests: int) -> int {
++        let group = self.groups.get().length
++        self.groups.push(EngineGroup { since: since, rests: rests })
++        let beneath = self.live_since(since)
++        for g in beneath { if self.groups.get()[g].rests > rests { self.groups.set_at(g, self.groups.get()[g] with { into: group }) } }
++        self.live.extend(beneath.filter((g) -> self.groups.get()[g].into == null))
++        self.live.push(group)
++        group
++    }
++
++    /// The live groups whose climb began at the `since`th run or after, live no more.
++    fn live_since(since: int) -> List<int> {
++        let live = self.live.get()
++        mut at = live.length
++        while at > 0 && self.groups.get()[live[at - 1]].since >= since { at = at - 1 }
++        self.live.set(live.slice(0, at))
++        live.slice(at, live.length)
++    }
++
++    /// The runs of the climb from the `since`th on.
++    fn climbed_since(since: int) -> List<EngineClimbed> { self.climbed.get().slice(since, self.climbed.get().length) }
++
++    /// Each question the climb ran from the `since`th run on, a climber no more.
++    fn climbers_gone(since: int) {
++        let _ = self.live_since(since)
++        without(self.climbers, self.climbed_since(since))
++    }
++
++    /// The cycle whose runs began at `since` closed, its outermost question, worked out at the frame `at`, answered: kept
++    /// as one record of every read any turn of its climb made, which the trace of each question on it reads and nothing
++    /// else. A question only an earlier turn met is in the record, and answers nothing. One worked out meanwhile that rests
++    /// further out is on another cycle, still open.
++    fn cycle_closed(since: int, at: int) {
++        let beneath = self.climbed_since(since)
++        let runs = beneath.filter((run) -> self.climber_rests(run.key) ?? at >= at)
++        let beyond = beneath.filter((run) -> self.climber_rests(run.key) ?? at < at)
++        mut reads: Map<EngineHash, EngineFrame> = {}
++        for run in runs {
++            if !reads.has(run.key) { reads.set(run.key, EngineFrame { asking: null }) }
++            for r in run.reads { reads.get(run.key)!.read(r.question, r.saw) }
++        }
++        let closing = [c! for k in reads.keys() for c in [self.climbers.get().get(k)] if c != null]
++        without(self.climbers, runs)
++        without(self.heads, runs)
++        without(self.carried, runs)
++        self.climbed.set(self.climbed.get().slice(0, since).concat(beyond))
++        for g in self.live_since(since) {
++            let group = self.groups.get()[g]
++            if group.rests >= at { continue }
++            self.groups.set_at(g, group with { since: since })
++            self.live.push(g)
++        }
++        mut made: Map<EngineHash, EngineTrace> = {}
++        for c in closing { made.set(c.question.key(), c.run.trace(c.answer, [], c.micros)) }
++        let cycle = EngineCycle { members: [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads] }
++        let blob = self.store.kept(cycle.saved())
++        self.store.name(blob.turned(), blob)
++        for c in closing { self.trace_kept(c.question.key(), made.get(c.question.key())! with { reads: [blob.cycle_read()] }) }
++        self.cycle_held(cycle, blob)
++    }
++
++    /// `cycle`, kept as `blob`, held as standing, and each question on it answered by it: they stand together, where one
++    /// left to its older traces could answer as it did before it was on the cycle. So they are let go together too: the
++    /// cycle is known to read what any of them read outside it, and each of them, as each is known to read the cycle.
++    fn cycle_held(cycle: EngineCycle, blob: EngineHash) {
++        for m in cycle.members {
++            self.reader_learned(m.question, blob.turned())
++            self.reads_learned(blob.turned(), m.reads.filter(it.saw != ON_CYCLE))
++        }
++        self.held.put(blob.turned(), blob)
++        for m in cycle.members {
++            let made? = m.made else { continue }
++            let q = self.question_known(m.question)!
++            self.taken_up(q, self.defining(q)!, made with { reads: [blob.cycle_read()] }, m.reads.map(it.question))
+         }
+     }
+ 
+-    /// The questions worked out from frame `at` to the asker.
+-    fn framed_route(at: int) -> List<EngineQuestion> { [f.asking! for f in self.frames.get().drop(at) if f.asking != null] }
++    /// The cycle kept as `blob`.
++    fn cycle_kept(blob: EngineHash) -> EngineCycle? { EngineCycle.from_saved(self.store.blob(blob)?) }
++
++    /// The cycle kept as `blob`, where it stands: every read of every question on it outside it still answers what it
++    /// saw, looked at in the order the question being checked comes to each. One with a question being worked out does
++    /// not: what lies between is on a cycle with it now.
++    fn cycle_stood(blob: EngineHash) -> EngineHash? {
++        if self.moved(self.felled.get().get(blob)) { return null }
++        let cycle? = self.cycle_kept(blob) else { return null }
++        mut members: Map<EngineHash, EngineMember> = {}
++        for m in cycle.members { members.set(m.question, m) }
++        let asker = self.checking.get().last()
++        let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
++        if members.keys().any((k) -> self.open_at(k) != null) { return null }
++        self.checking.push(blob.turned())
++        let stands = self.member_stands(first, blob, members, Cell.new({}))
++        self.checking.set(self.checking.get().take(self.checking.get().length - 1))
++        if !stands { return null }
++        self.cycle_held(cycle, blob)
++        for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
++        blob
++    }
+ 
+-    /// The questions checked from the `at`th on, then those worked out since its check began, to the asker.
+-    fn checked_route(at: int) -> List<EngineQuestion> {
+-        let from = self.checking.get()[at]
+-        self.checking.get().drop(at).map(it.question).concat(self.framed_route(from.depth))
++    /// Whether the question of `members`, those of the cycle kept as `blob`, known as `key` would read what it read, and
++    /// so each it read on the cycle, none in `met` looked at again.
++    fn member_stands(
++        key: EngineHash,
++        blob: EngineHash,
++        members: Map<EngineHash, EngineMember>,
++        met: Cell<Map<EngineHash, bool>>,
++    ) -> bool {
++        if met.get().has(key) { return true }
++        met.put(key, true)
++        let member? = members.get(key) else { return false }
++        if !self.defines(key) { return false }
++        for r in member.reads {
++            let stands = if r.saw == ON_CYCLE { self.member_stands(r.question, blob, members, met) } else { self.holds(r) }
++            if !stands {
++                if r.saw != ON_CYCLE && self.moved(r) { self.felled.put(blob, r) }
++                return false
++            }
++        }
++        true
+     }
+ 
+-    /// `q` run under `definition`. A fixpoint question a cycle met while it ran is run again, answering what it answered
+-    /// last when met, until two runs agree: from its cycle value, the least answer every question on the cycle agrees
+-    /// with.
+-    fn solved(q: EngineQuestion, definition: EngineDefinition) -> EngineRun {
+-        mut run = self.recorded(q, () -> (definition.run)(self, q.arguments))
++    /// Whether the question of `r` is known now, with nothing asked, to answer otherwise than `r` saw.
++    fn moved(r: EngineRead?) -> bool {
++        let read? = r else { return false }
++        let now = self.held_answer(read.question) ?? self.set_inputs.get().get(read.question)
++        now != null && now! != read.saw
++    }
++
++    /// What the question known as `key` itself read where `trace` answered it: on a cycle, its own reads of the record
++    /// the trace names, each of the cycle with what that answered.
++    fn own_reads(key: EngineHash, trace: EngineTrace) -> List<EngineRead> {
++        let told? = trace.reads.first() else { return [] }
++        if told.saw.turned() != told.question { return trace.reads }
++        let members = self.cycle_kept(told.saw)?.members ?? []
++        let reads = members.find(it.question == key)?.reads ?? []
++        [if r.saw != ON_CYCLE { r } else { r with { saw: members.find((m) -> m.question == r.question)?.made?.answer ?? ON_CYCLE } } for r in reads]
++    }
++
++    /// `q` asked again while it is worked out at the frame `at`: a cycle of it and every question worked out since, each
++    /// declaring what it answers there, or the cycle is a defect. It answers what it answers so far.
++    fn met_again(q: EngineQuestion, at: int) -> EngineHash {
++        let route = [f.asking! for f in self.frames.get().drop(at) if f.asking != null]
++        if route.any((m) -> self.cycle_value(m) == null) { cycle_defect(route) }
++        let so_far = self.heads.get().get(q.key())
++        if so_far == null && self.defining(q)?.fixpoint == true { self.heads.put(q.key(), self.cycle_value(q)!) }
++        self.store.kept(so_far ?? self.cycle_value(q)!)
++    }
++
++    /// `q` run under `definition`, its first run on a cycle the `since`th. The outermost question of a cycle runs again
++    /// while a question the cycle met answered otherwise than it did when met: from the cycle values up, to the least
++    /// answers every question on it agrees with. One further in is not run again for its own sake, which would climb
++    /// beneath every turn of those around it. Each turn starts over what the last one worked out, knowing what each
++    /// question met answered last; the reads of all turns are kept, for the climb goes the same way only while they all
++    /// answer the same.
++    fn solved(q: EngineQuestion, definition: EngineDefinition, since: int) -> EngineRun {
++        let at = self.frames.get().length
++        mut run = self.climbed_by(q, definition, at)
+         mut turns = 0
+-        while self.heads.get().get(q.key()) != null && self.heads.get().get(q.key()) != run.bytes {
++        mut from = since
++        while run.rests == at && self.climb_moved(from, at) {
+             turns = turns + 1
+             if turns > LEAST_TURNS { unsettled_defect(q) }
+-            self.heads.put(q.key(), run.bytes)
+-            run = self.recorded(q, () -> (definition.run)(self, q.arguments))
++            for c in self.climbed_since(from) { if c.key != q.key() { self.carried.put(c.key, q.key()) } }
++            self.climbers_gone(from)
++            from = self.climbed.get().length
++            let again = self.climbed_by(q, definition, UNRESTED)
++            run = again with { rests: least_of(run.rests, again.rests) }
+         }
+-        if self.heads.get().has(q.key()) { self.heads.set(self.heads.get().filter(it.key != q.key())) }
+         run
+     }
+ 
+-    /// Whether a fixpoint question still being solved is being worked out beneath: what is answered now may rest on what
+-    /// it answers so far, so nothing is held.
+-    fn under_head() -> bool {
+-        let heads = self.heads.get()
+-        !heads.is_empty() && self.frames.get().any((f) -> f.key != null && heads.has(f.key!))
++    /// `q` run once. Resting on the frame `outermost` or one further out, its reads are among the climb's, and what it answers
++    /// is what it answers met again.
++    fn climbed_by(q: EngineQuestion, definition: EngineDefinition, outermost: int) -> EngineRun {
++        let key = q.key()
++        let run = self.recorded(q, () -> (definition.run)(self, q.arguments))
++        if run.rests > outermost { return run }
++        let met = self.heads.get().get(key)
++        let moved = met != null && met! != run.bytes
++        if moved { self.heads.put(key, run.bytes) }
++        self.climbed.push(EngineClimbed { key: key, reads: run.reads, moved: moved })
++        run
++    }
++
++    /// Whether a question the climb ran from the `from`th run on, on the cycle of the frame `at`, answered otherwise than
++    /// it did when met.
++    fn climb_moved(from: int, at: int) -> bool {
++        self.climbed_since(from).any((run) -> run.moved && (self.climber_rests(run.key) ?? at) >= at)
+     }
+ 
+     /// What `q` answers on a cycle: none where its query declares no cycle value.
+@@ -478,7 +745,10 @@ impl Engine {
+         defer self.framed_off()
+         let bytes = run()
+         for unit in frame.ran_ended() { let _ = self.asked_hash(ran_question(unit)) }
++        // what a vouched run rests on, the question around it does
++        if asking == null { self.frames.get().get(self.frames.get().length - 2)?.rested(frame.rests.get()) }
+         EngineRun {
++            rests: frame.rests.get(),
+             bytes: bytes,
+             reads: frame.reads.get(),
+             rows: frame.rows.get(),
+@@ -638,7 +908,14 @@ fn unread_defect() { avra_trap("the engine kept bytes that do not read back as w
+ extern fn avra_trap(message: string)
+ 
+ /// What a run answered, what it read, the rows it wrote, and the blobs it kept.
+-type EngineRun = { bytes: Bytes, reads: List<EngineRead>, rows: List<EngineFact>, kept: List<EngineHash> }
++type EngineRun = { bytes: Bytes, reads: List<EngineRead>, rows: List<EngineFact>, kept: List<EngineHash>, rests: int }
++
++impl EngineRun {
++    /// The trace of it: it answered `answer`, reading `reads`, `micros` long.
++    fn trace(answer: EngineHash, reads: List<EngineRead>, micros: int) -> EngineTrace {
++        EngineTrace { answer: answer, reads: reads, rows: self.rows, stamp: null, micros: micros, kept: self.kept }
++    }
++}
+ 
+ /// Each definition by the query it defines.
+ fn by_query(definitions: List<EngineDefinition>) -> Map<string, EngineDefinition> {
+@@ -778,6 +1055,18 @@ fn working_popped() {
+ /// grows settles within the height of its type's order, and one that does not is a definition's defect.
+ const LEAST_TURNS: int = 10000
+ 
++/// The question of each of `runs` taken out of `known`, in place.
++fn without<V>(known: Cell<Map<EngineHash, V>>, runs: List<EngineClimbed>) {
++    if known.get().is_empty() { return }
++    mut left = known.get()
++    known.set({})
++    for run in runs { let _ = left.remove(run.key) }
++    known.set(left)
++}
++
++/// The lesser of `a` and `b`.
++fn least_of(a: int, b: int) -> int { if b < a { b } else { a } }
++
+ fn unsettled_defect(q: EngineQuestion) {
+     avra_trap(
+         "`${q.query}` is solved least and its answer never settled: a least question's answer only grows as what it reads grows",
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index a3593ce..e27cb08 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -285,6 +285,15 @@ impl Engine {
+             if !held.has_pair(key, t.answer) { continue }
+             for h in t.kept { reached.mark(h) }
+             for r in t.reads { reached.mark(r.question) }
++            let cycle = t.reads.first()?.saw
++            // one record is every question's on the cycle: read once
++            if cycle != null && cycle!.turned() == t.reads[0].question && !reached.has(cycle!) {
++                reached.mark(cycle!)
++                for m in self.cycle_kept(cycle!)?.members ?? [] {
++                    reached.mark(m.question)
++                    for r in m.reads { reached.mark(r.question) }
++                }
++            }
+         }
+     }
+ 
+@@ -509,7 +518,7 @@ fn beside_before(before: Map<EngineHash, EngineBeside>, e: EngineHeld) -> List<E
+     if b.answer == e.answer { b.kept } else { [] }
+ }
+ 
+-fn frontier_key(name: string) -> EngineHash { hash("laid frontier ${name}".bytes()) }
++fn frontier_key(name: string) -> EngineHash { hash("laid frontier, cycles whole, ${name}".bytes()) }
+ 
+ /// The frontier `root` read where it lies: its answers and its readers, each found by halving.
+ fn laid_of(root: EngineView) -> Result<EngineLaid, EngineBroken> {
+@@ -527,7 +536,7 @@ fn frontier_named(name: string, root: string?) -> string {
+ }
+ 
+ /// The name the frontier kept under `name` before the last is kept under.
+-fn previous_key(name: string) -> EngineHash { hash("laid frontier before ${name}".bytes()) }
++fn previous_key(name: string) -> EngineHash { hash("laid frontier, cycles whole, before ${name}".bytes()) }
+ 
+ /// The name who keeps the frontier `name`, and when, is kept under.
+ fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes()) }
+diff --git a/packages/std-engine/src/tests/graph_spec.av b/packages/std-engine/src/tests/graph_spec.av
+new file mode 100644
+index 0000000..ef01f80
+--- /dev/null
++++ b/packages/std-engine/src/tests/graph_spec.av
+@@ -0,0 +1,194 @@
++// The graph of reads under attack: random questions over random inputs, each reading what its last read told it to, so
++// an edit makes reads vanish and others appear. After each edit, in one process or the next, its store compacted or
++// not, every answer is held to what plain code makes it, a fresh engine's and a trace-only one's too. Where no question
++// is on a cycle, nothing is worked out that the fresh engine was not asked, nor more than by one that knows only the
++// traces; a cycle is checked as one climb of it went, where a fresh engine may start from another of its questions.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.test.{same}
++
++@Encoded
++type Place = { i: int }
++
++@Encoded
++type Answer = { n: int }
++
++/// How a question reads: only those below it, so nothing meets itself; or any, a cycle solved least, or each question on
++/// it answering what it declares.
++enum Shape {
++    Below
++    Least
++    Declared
++}
++
++/// What a question on a cycle declares.
++const DECLARED: int = 2
++
++/// A world of `inputs` inputs and the questions over them up to `count`: what each input holds, and how often it was
++/// edited.
++type World = {
++    seed: int,
++    shape: Shape,
++    inputs: int,
++    count: int,
++    holds: Cell<List<int>>,
++    edits: Cell<List<int>>,
++    rolls: Cell<int> = Cell.new(0),
++}
++
++/// A number below `most`, made of `xs` alone.
++fn mixed(xs: List<int>, most: int) -> int {
++    let h = xs.fold(88172645463325252, (h, x) -> (h ^ x).wrapping_mul(1099511628211) ^ (h >> 29))
++    ((h ^ (h >> 32)) & 1073741823) % most
++}
++
++fn question(i: int, input: bool) -> EngineQuestion { EngineQuestion { query: if input { "input" } else { "node" }, code: "1", arguments: Place { i: i }.saved() } }
++
++impl World {
++    /// The next of this world's rolls, below `most`.
++    fn roll(most: int) -> int {
++        self.rolls.set(self.rolls.get() + 1)
++        mixed([self.seed, self.rolls.get(), 7], most)
++    }
++
++    fn asking(i: int) -> EngineQuestion { question(i, i < self.inputs) }
++
++    fn asked(e: Engine, i: int) -> int { Answer.from_saved(e.asked(self.asking(i)))!.n }
++
++    /// What question `i` answers, reading among the first `among`: each read chosen by what the one before answered.
++    fn chosen(e: Engine, i: int, among: int) -> int {
++        mut so_far = i
++        for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + self.asked(e, mixed([self.seed, i, s, so_far % 3], among)) + 1) % 1000003 }
++        so_far % 3
++    }
++
++    /// What question `i` answers where any reads any: whether one it reaches holds 1.
++    fn least(e: Engine, i: int) -> int {
++        if (0..1 + mixed([self.seed, i], 3)).any((k) -> self.asked(e, mixed([self.seed, i, k], self.count)) == 1) { 1 } else { 0 }
++    }
++
++    /// What question `i` answers.
++    fn ran(e: Engine, i: int) -> int {
++        match self.shape {
++            .Below -> self.chosen(e, i, i),
++            .Least -> self.least(e, i),
++            .Declared -> self.chosen(e, i, self.count),
++        }
++    }
++
++    /// What a question answers on a cycle; none where nothing is on one.
++    fn declared() -> int? { match self.shape { .Below -> null, .Least -> 0, .Declared -> DECLARED } }
++
++    fn definitions() -> List<EngineDefinition> {
++        let declared = self.declared()
++        [
++            EngineDefinition {
++                query: "input",
++                code: "1",
++                input: true,
++                run: (_e, a) -> Answer { n: self.holds.get()[Place.from_saved(a)!.i] }.saved(),
++                stamp: (_e, a) -> {
++                    let i = Place.from_saved(a)!.i
++                    if i % 3 == 0 { null } else { self.edits.get()[i] }
++                },
++            },
++            EngineDefinition {
++                query: "node",
++                code: "1",
++                input: false,
++                run: (e, a) -> Answer { n: self.ran(e, Place.from_saved(a)!.i) }.saved(),
++                cycle: (_e, _a) -> if declared == null { null } else { Answer { n: declared! }.saved() },
++                fixpoint: self.shape is .Least,
++            },
++        ]
++    }
++
++    /// What every question answers, worked out with no engine: each below from those under it; on cycles, from all 0
++    /// until nothing grows. None where a cycle answers what it declares, which only its reads tell.
++    fn truths() -> List<int>? {
++        if self.shape is .Declared { return null }
++        mut out = [if i < self.inputs { self.holds.get()[i] } else { 0 } for i in 0..self.count]
++        if self.shape is .Below {
++            for i in self.inputs..self.count {
++                mut so_far = i
++                for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + out[mixed([self.seed, i, s, so_far % 3], i)] + 1) % 1000003 }
++                out.set(i, so_far % 3)
++            }
++            return out
++        }
++        for _turn in 0..self.count {
++            for i in self.inputs..self.count {
++                if (0..1 + mixed([self.seed, i], 3)).any((k) -> out[mixed([self.seed, i, k], self.count)] == 1) { out.set(i, 1) }
++            }
++        }
++        out
++    }
++
++    /// Input `i` edited, to what it held or otherwise.
++    fn edited(i: int) {
++        self.holds.set_at(i, self.roll(if self.shape is .Least { 2 } else { 3 }))
++        self.edits.set_at(i, self.edits.get()[i] + 1)
++    }
++}
++
++/// `s`'s blobs and names, apart from it.
++fn copied(s: EngineMemoryStore) -> EngineMemoryStore { EngineMemoryStore { blobs: Cell.new(s.blobs.get()), names: Cell.new(s.names.get()) } }
++
++/// The questions `e` worked out since `from`, inputs apart, each spelled.
++fn worked_since(e: Engine, from: int) -> List<string> { ["${Place.from_saved(r.arguments)!.i}" for r in e.done.get().drop(from) if r.query == "node"] }
++
++/// What goes wrong over `turns` edits of the world `seed` makes: the first fault, spelled; none where nothing does.
++fn fault(seed: int, shape: Shape, turns: int) -> string? {
++    let inputs = 2 + seed % 5
++    let w = World {
++        seed: seed,
++        shape: shape,
++        inputs: inputs,
++        count: inputs + 5 + seed % 40,
++        holds: Cell.new([0 for _i in 0..inputs]),
++        edits: Cell.new([0 for _i in 0..inputs]),
++    }
++    let store = memory_store()
++    mut e = Engine.opened(store, w.definitions())
++    for turn in 0..turns {
++        let edited = [w.roll(inputs) for _k in 0..w.roll(3)]
++        for i in edited { w.edited(i) }
++        let next = w.roll(2) == 0
++        if next {
++            e.kept_frontier("w")
++            if w.roll(3) == 0 { let _ = e.compacted() }
++            e = Engine.opened(store, w.definitions())
++            e.resumed("w")
++        } else {
++            e.changed([w.asking(i).key() for i in edited])
++        }
++        let fresh = Engine.opened(memory_store(), w.definitions())
++        let traced = Engine.opened(copied(store), w.definitions())
++        let from = e.done.get().length
++        let truths = w.truths()
++        for _k in 0..1 + w.roll(3) {
++            let i = inputs + w.roll(w.count - inputs)
++            let told = [w.asked(x, i) for x in [e, fresh, traced]]
++            let truth = truths?.get(i) ?? told[1]
++            if told.any(it != truth) { return "seed ${seed} turn ${turn}: ${i} is ${truth}, answered ${told[0]}, afresh ${told[1]}, by traces ${told[2]}" }
++        }
++        let mine = worked_since(e, from)
++        let asked = worked_since(fresh, 0)
++        let extra = [q for q in mine if !asked.contains(q)]
++        if shape is .Below && !extra.is_empty() { return "seed ${seed} turn ${turn}: ${extra.join(" ")} worked out, never asked" }
++        let by_traces = worked_since(traced, 0)
++        if shape is .Below && mine.length > by_traces.length { return "seed ${seed} turn ${turn}: worked ${mine.join(" ")}, by traces ${by_traces.join(" ")}" }
++    }
++    null
++}
++
++/// The first three faults of `count` worlds of `shape`.
++fn faults(shape: Shape, count: int) -> string { [f! for seed in 0..count for f in [fault(seed, shape, 12)] if f != null].take(3).join("; ") }
++
++spec "the graph of reads, under random edits" {
++    then "questions whose reads appear and vanish answer as afresh, none worked out unasked, none worked out twice over" { same(faults(Shape.Below, 40), "") }
++    then "questions on cycles, solved least, answer as plain code does" { same(faults(Shape.Least, 40), "") }
++    then "questions on cycles that answer what they declare answer as afresh" { same(faults(Shape.Declared, 40), "") }
++    then "a question worked out while another of its cycle is checked, and read by none yet, is on that cycle still" { same([f! for seed in [428, 494] for f in [fault(seed, Shape.Declared, 12)] if f != null].join("; "), "") }
++}
+diff --git a/packages/std-engine/src/tests/laid_spec.av b/packages/std-engine/src/tests/laid_spec.av
+index e4916ef..c5b7ae8 100644
+--- a/packages/std-engine/src/tests/laid_spec.av
++++ b/packages/std-engine/src/tests/laid_spec.av
+@@ -283,7 +283,7 @@ spec "an input nothing stamps, resumed" {
+ fn kept_shape(dir: EnginePath) -> string {
+     let store = disk_store(dir)
+     let e = Engine.opened(store, definitions())
+-    let f = EngineFrontier.from_saved(e.named_blob(hash("laid frontier w".bytes()))!)!
++    let f = EngineFrontier.from_saved(e.named_blob(hash("laid frontier, cycles whole, w".bytes()))!)!
+     store.closed()
+     "${if f.base != null { "delta" } else { "whole" }} ${f.held.length}"
+ }
+diff --git a/packages/std-engine/src/tests/least_spec.av b/packages/std-engine/src/tests/least_spec.av
+index d28ded0..0ba3a30 100644
+--- a/packages/std-engine/src/tests/least_spec.av
++++ b/packages/std-engine/src/tests/least_spec.av
+@@ -2,7 +2,7 @@
+ // reaches one that waits, over a graph with cycles, asked from any node first.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+-use @std.engine.store.{memory_store}
++use @std.engine.store.{EngineStore, memory_store}
+ use @std.test.{same}
+ 
+ @Encoded
+@@ -83,3 +83,105 @@ spec "a question solved least under attack" {
+         )
+     }
+ }
++
++/// The edges out of a node, as an editor sets them: names, spaced.
++fn edges(n: string) -> EngineQuestion { EngineQuestion { query: "edges", code: "1", arguments: n.bytes() } }
++
++/// Whether a node reaches `w` by the edges set.
++fn arrives(n: string) -> EngineQuestion { EngineQuestion { query: "arrives", code: "1", arguments: n.bytes() } }
++
++fn edited_definitions() -> List<EngineDefinition> {
++    [
++        EngineDefinition { query: "edges", code: "1", input: true, run: (_e, _a) -> "".bytes() },
++        EngineDefinition {
++            query: "arrives",
++            code: "1",
++            input: false,
++            run: (e, a) -> {
++                let n = a.text() ?? ""
++                let to = [t for t in (e.asked(edges(n)).text() ?? "").split(" ") if t != ""]
++                Reaches { yes: n == "w" || to.any((c) -> Reaches.from_saved(e.asked(arrives(c)))!.yes) }.saved()
++            },
++            cycle: (_e, _a) -> Reaches { yes: false }.saved(),
++            fixpoint: true,
++        },
++    ]
++}
++
++/// An engine over `store` whose edges are `set`.
++fn edged(set: Map<string, string>, store: dyn EngineStore = memory_store()) -> Engine {
++    let e = Engine.opened(store, edited_definitions())
++    e.set(edges("w"), "".bytes())
++    for n, to in set { e.set(edges(n), to.bytes()) }
++    e
++}
++
++/// Each of `asked` that `e` says arrives.
++fn arriving(e: Engine, asked: string) -> string { asked.split(" ").filter((n) -> Reaches.from_saved(e.asked(arrives(n)))!.yes).join(" ") }
++
++/// `before` with each of `edited` in its place.
++fn laid_over(before: Map<string, string>, edited: Map<string, string>) -> Map<string, string> {
++    mut out: Map<string, string> = {}
++    for set in [before, edited] { for n, to in set { out.set(n, to) } }
++    out
++}
++
++/// What arrives of `asked` by the edges `before`, then once `edited` is set over them: by the engine that answered
++/// before, and by another over its store.
++fn turned(before: Map<string, string>, edited: Map<string, string>, asked: string) -> string {
++    let store = memory_store()
++    let e = edged(before, store)
++    let first = arriving(e, asked)
++    for n, to in edited { e.set(edges(n), to.bytes()) }
++    "${first} | ${arriving(e, asked)} | ${arriving(edged(laid_over(before, edited), store), asked)}"
++}
++
++/// Every way out of a node of two: none, one, or two in either order.
++const WAYS: List<string> = ["", "a", "b", "w", "a b", "a w", "b a", "b w", "w a", "w b"]
++
++/// What arrives of `asked` by the edges `set`, worked out with no engine.
++fn arrived(set: Map<string, string>, asked: string) -> string {
++    mut met = ["w"]
++    for _turn in 0..set.length { for n, to in set { if !met.contains(n) && to.split(" ").any((t) -> met.contains(t)) { met.push(n) } } }
++    asked.split(" ").filter((n) -> met.contains(n)).join(" ")
++}
++
++/// What goes wrong where `a` and `b` have the ways out `a` and `b`, one of them is given another, and `asked` is asked.
++fn astray(a: string, b: string, asked: string) -> List<string> {
++    let before = {"a": a, "b": b}
++    [
++        "${a}; ${b}; ${n} to ${to}: ${told}"
++        for n in ["a", "b"]
++        for to in WAYS
++        for edit in [{n: to}]
++        for told in [turned(before, edit, asked)]
++        for want in [arrived(laid_over(before, edit), asked)]
++        if told != "${arrived(before, asked)} | ${want} | ${want}"
++    ]
++}
++
++spec "a question solved least over a cycle, edited" {
++    then "each way two questions can read each other, through every edit of one, answers as plain code does" {
++        same([f for a in WAYS for b in WAYS for asked in ["a b", "b a"] for f in astray(a, b, asked)].take(3).join("\n"), "")
++    }
++    then "a question that comes to read a cycle's way out, asked after it, answers yes" { same(turned({"a": "", "b": "a w"}, {"a": "b"}, "b a"), "b | b a | b a") }
++    then "a cycle that loses its way out answers no at every member" { same(turned({"a": "b", "b": "a w"}, {"b": "a"}, "a b"), "a b |  | ") }
++    then "a cycle whose member lost its way out, asked from the other, answers no" { same(turned({"a": "b", "b": "a w"}, {"b": "a"}, "b a"), "b a |  | ") }
++    then "a cycle given a way out answers yes at every member" { same(turned({"a": "b", "b": "a"}, {"a": "b w"}, "a b"), " | a b | a b") }
++    then "a cycle given a way out at its far end answers yes at every member" { same(turned({"a": "b", "b": "c a", "c": "a"}, {"c": "a w"}, "a b c"), " | a b c | a b c") }
++    then "a cycle cut in two keeps the way out of one half only" { same(turned({"a": "b", "b": "a c", "c": "d a", "d": "c w"}, {"c": "d"}, "a b c d"), "a b c d | a b c d | a b c d") }
++    then "a way out behind two cycles, lost, is lost to both" { same(turned({"m": "n", "n": "m u", "u": "v", "v": "u w"}, {"v": "u"}, "m n u v"), "m n u v |  | ") }
++    then "an edit taken back answers as before, nothing worked out" {
++        let store = memory_store()
++        let _ = arriving(edged({"a": "b", "b": "a w"}, store), "a b")
++        let _ = arriving(edged({"a": "b", "b": "a"}, store), "a b")
++        let e = edged({"a": "b", "b": "a w"}, store)
++        same("${arriving(e, "a b")} ${e.worked().length}", "a b 0")
++    }
++    then "a cycle stands whole: a member asked after another stood answers from it" {
++        let store = memory_store()
++        let _ = arriving(edged({"a": "b", "b": "a w"}, store), "a b")
++        let e = edged({"a": "b", "b": "a w"}, store)
++        same("${arriving(e, "b")} ${arriving(e, "a")} ${e.worked().length}", "b a 0")
++    }
++}
+diff --git a/packages/std-engine/src/why.av b/packages/std-engine/src/why.av
+index 4fe8e88..474dc6b 100644
+--- a/packages/std-engine/src/why.av
++++ b/packages/std-engine/src/why.av
+@@ -12,7 +12,7 @@ export type EngineWhyRead = { read: EngineQuestion, moved: bool }
+ impl Engine {
+     /// Every question this engine knows to have read `q`'s answer.
+     fn read_by(q: EngineQuestion) -> List<EngineQuestion> {
+-        [r! for k in self.readers_known(q.key()) for r in [self.question_known(k)] if r != null]
++        [r! for reader in self.readers_known(q.key()) for k in if self.store.named(reader) == reader.turned() { self.readers_known(reader) } else { [reader] } for r in [self.question_known(k)] if r != null]
+     }
+ 
+     /// What `q`'s newest answer read, each read with whether it has moved since; none where `q` was never answered.
+@@ -20,7 +20,7 @@ impl Engine {
+         let trace? = self.traces_of(q.key()).newest.first() else { return null }
+         EngineWhy {
+             question: q,
+-            reads: [EngineWhyRead { read: read!, moved: self.current(r.question) != r.saw } for r in trace.reads for read in [self.question_known(r.question)] if read != null],
++            reads: [EngineWhyRead { read: read!, moved: self.current(r.question) != r.saw } for r in self.own_reads(q.key(), trace) for read in [self.question_known(r.question)] if read != null],
+         }
+     }
+ 
+@@ -28,7 +28,7 @@ impl Engine {
+     /// it holds no earlier trace.
+     fn moved_reads(q: EngineQuestion) -> List<EngineQuestion> {
+         let before? = self.traces_of(q.key()).newest.drop(1).first() else { return [] }
+-        [read! for r in before.reads if self.current(r.question) != r.saw for read in [self.question_known(r.question)] if read != null]
++        [read! for r in self.own_reads(q.key(), before) if self.current(r.question) != r.saw for read in [self.question_known(r.question)] if read != null]
+     }
+ 
+     /// What `q` answered, newest first, as far back as its kept traces reach: the history `why` can say an answer from.
+diff --git a/packages/std-avra/src/tests/unwind_spec.av b/packages/std-avra/src/tests/unwind_spec.av
+index c3d3960..ba17354 100644
+--- a/packages/std-avra/src/tests/unwind_spec.av
++++ b/packages/std-avra/src/tests/unwind_spec.av
+@@ -1,8 +1,13 @@
+ // An unwind test after a call: the running task's unwinding flag read, and the fn left where it is set — after a call
+ // whose callee can park, and after no other.
++use @std.engine.engine.{Engine, engine}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
+ use @std.ir.{Ins, Reg}
+ use @std.test.{same}
+ use lowers.{AvraUnit}
++use package.{AvraSources}
+ 
+ /// The calls the unit `u` makes, each followed by `?` where an unwind test reads the flag after it, `, ` between.
+ fn tested(u: AvraUnit) -> string {
+@@ -98,3 +103,55 @@ spec "unwind — an exit answers its unit's own layout" {
+         )
+     }
+ }
++
++const WAITS: string = "export fn leaf(x: int) -> int { x + 1 }\nexport fn waits() -> int {\n    let t = spawn leaf(1)\n    t.await\n}\n"
++const PING: string = "use pong.{pong}\nexport fn ping(n: int) -> int { if n == 0 { 0 } else { pong(n - 1) } }\n"
++const PONG: string = "use ping.{ping}\nuse waits.{leaf, waits}\nexport fn pong(n: int) -> int { if n == 0 { waits() } else { ping(n - 1) } }\n"
++const MAIN: string = "use ping.{ping}\nuse pong.{pong}\nlet a = ping(3)\nlet b = pong(3)\n"
++
++const PATHS: List<string> = ["src/waits.av", "src/ping.av", "src/pong.av", "src/main.av"]
++
++/// The program of the four files, its calls tested in the entry and in `ping` and `pong`, then what it refuses.
++fn calls_tested(texts: List<string>) -> string {
++    for i, path in PATHS { ctx.engine.buffered(EnginePlace.Package(APP.name).at(path), texts[i]) }
++    let built = APP.program("src/main.av")
++    let units = built.units.filter((u) -> u.symbol.head?.name() == "ping" || u.symbol.head?.name() == "pong")
++    "${[tested(u) for u in [built.entry].concat(units)].join(" | ")} — ${built.refused.map(it.voice.said).join(" / ")}"
++}
++
++/// An engine with the real prelude and the program's files listed.
++fn app_engine() -> Engine {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    real_prelude_listed()
++    APP.list(AvraSources { root: "src", paths: PATHS })
++    ctx.engine
++}
++
++/// What each of `turns` answers on the one engine, where it differs from what an engine that saw no other does.
++fn astray(turns: List<List<string>>) -> string {
++    ctx engine = app_engine()
++    let warm = [calls_tested(t) for t in turns]
++    [w for i, w in warm if w != afresh(turns[i])].join("\n")
++}
++
++/// What `texts` answers on an engine that saw nothing before.
++fn afresh(texts: List<string>) -> string {
++    ctx engine = app_engine()
++    calls_tested(texts)
++}
++
++spec "unwind — fns of two files that call each other, edited" {
++    then "both park while one reaches a wait" { same(afresh([WAITS, PING, PONG, MAIN]).split(" | ")[0], "ping?, pong?") }
++    then "neither parks once the wait is taken from the body, and both do once it is back" {
++        let calm = PONG.replace("waits()", "leaf(n)")
++        same(astray([[WAITS, PING, PONG, MAIN], [WAITS, PING, calm, MAIN], [WAITS, PING, PONG, MAIN]]), "")
++    }
++    then "an export taken away and given back answers as afresh each time" {
++        let hidden = WAITS.replace("export fn waits", "fn waits")
++        same(astray([[WAITS, PING, PONG, MAIN], [hidden, PING, PONG, MAIN], [WAITS, PING, PONG, MAIN]]), "")
++    }
++    then "a wait that comes to one of two fns that call each other comes to both" {
++        let calm = PONG.replace("waits()", "leaf(n)")
++        same(astray([[WAITS, PING, calm, MAIN], [WAITS, PING, PONG, MAIN]]), "")
++    }
++}

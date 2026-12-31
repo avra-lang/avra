@@ -1,0 +1,353 @@
+diff --git a/packages/avra2/src/commands/generators.av b/packages/avra2/src/commands/generators.av
+index 4647663..3e1f376 100644
+--- a/packages/avra2/src/commands/generators.av
++++ b/packages/avra2/src/commands/generators.av
+@@ -14,6 +14,7 @@ use @std.avra.generated.{
+     unbuilt,
+ }
+ use @std.avra.package.{MANIFEST, tool_rows}
++use @std.meta.{code_hash}
+ use @std.io.{env, make_dirs, read_text, write_text}
+ use @std.path.{joined_path}
+ use @std.process.{cmd, inherited, this_program}
+@@ -22,7 +23,7 @@ use @std.process.{cmd, inherited, this_program}
+ /// uses what is written alone, so no tool ever asks for one.
+ export fn runner(root: string, own: string) -> AvraRunner? {
+     if env(IN_TOOL) != null { return null }
+-    per_ask((ask) -> tool_made(root, own, ask))
++    per_ask((ask) -> tool_made(root, own, ask), code_hash(tool_made) ?? "")
+ }
+ 
+ /// Set in a tool's own process: its build runs no generator.
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index bc6214f..27b9792 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -24,6 +24,7 @@ use @std.avra.generated.{
+     unbuilt,
+ }
+ use @std.avra.package.{MANIFEST, manifest_named, tool_rows}
++use @std.meta.{code_hash}
+ use @std.io.{env, make_dirs, read_text, removed_tree, this_process, write_text}
+ use @std.path.{joined_path}
+ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+@@ -51,9 +52,15 @@ export fn runner(root: string, std: string) -> AvraRunner? {
+         own: manifest_named(read_text(joined_path(root, MANIFEST)) catch "") ?? "",
+         std: std,
+     }
++    running(maker, code_hash(running) ?? "")
++}
++
++/// The runner answering by the tools `maker` makes, whose code is known by `code`.
++fn running(maker: ToolMaker, code: string) -> AvraRunner {
+     AvraRunner {
+         run: (asks, known) -> maker.made(asks, known),
+         codes: (calls) -> maker.codes(calls),
++        code: code,
+     }
+ }
+ 
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index d182946..63b5873 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -135,65 +135,74 @@ export type AvraRunner = {
+     /// The code each of the calls handed over reaches in a tool, as one hash each: none for a call whose tool does not
+     /// stand.
+     codes: fn(List<AvraToolCall>) -> List<string?>,
++    /// What the code of `run` and `codes` is known by: they are called as values, so no question's own code names them.
++    code: string,
++}
++
++impl AvraRunner {
++    /// This runner, each ask of `made` answered by what is held of it there; asks not all held are run as before.
++    fn holding_made(made: Map<string, AvraGenerated>) -> AvraRunner {
++        self with { run: (asks, known) -> if asks.all((a) -> made.has(a.key())) { asks.map((a) -> made.get(a.key())!) } else { (self.run)(asks, known) } }
++    }
++
++    /// This runner, the code of each call of `said` what is held of it there, none where that says none; calls not all
++    /// held are asked as before.
++    fn holding_codes(said: Map<string, string?>) -> AvraRunner {
++        self with { codes: (calls) -> if calls.all((c) -> said.has(c.key())) { calls.map((c) -> said.get(c.key()) ?? null) } else { (self.codes)(calls) } }
++    }
+ }
+ 
+ /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
+ export ctx generating: AvraRunner? = null
+ 
+-/// Whether a runner stands in this process: asked each process and kept by its value, so what annotations make where
+-/// none ran is never read where one does.
++/// The code of the runner that stands in this process, none where none does: asked each process and kept by its value, so
++/// what annotations make where none ran, or where another did, is never read as what this one makes.
+ @input
+-export fn generators_run() -> bool { ctx.generating != null }
++export fn runner_code() -> string? { ctx.generating?.code }
+ 
+-/// A runner that answers each ask alone by `one`, and says no call's code.
+-export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
+-    AvraRunner { run: (asks, _known) -> asks.map(one), codes: (calls) -> calls.map((_c) -> null) }
++/// A runner that answers each ask alone by `one`, whose code is known by `code`, and says no call's code.
++export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated, code: string = "") -> AvraRunner {
++    AvraRunner {
++        run: (asks, _known) -> asks.map(one),
++        codes: (calls) -> calls.map((_c) -> null),
++        code: code,
++    }
+ }
+ 
+ impl AvraGeneratorAsk {
+-    /// What its generator makes of its item: a tool's answer for it alone — or the answer a batch it was asked in
+-    /// settled under it — asked again when the code its call reaches moves; nothing where no runner stands.
++    /// What its generator makes of its item: what the runner in force answers it, asked again when the runner's code or
++    /// the code its call reaches moves; nothing where no runner stands.
+     @question
+     fn made() -> AvraGenerated {
+-        if !self.makers_read() { return AvraGenerated.Unrun }
++        if runner_code() == null { return AvraGenerated.Unrun }
++        let _ = call_of(self)?.code()
+         kept_or_run(
+             (ctx.generating!.run)([self], [self]).first() ?? AvraGenerated.Stopped(unanswered(0, 1)),
+         )
+     }
+ 
+-    /// Whether a runner stands, having read the code its call reaches: what `made` reads before any tool runs, wherever
+-    /// its answer is made.
+-    fn makers_read() -> bool {
+-        if !generators_run() { return false }
+-        let _ = call_of(self)?.code()
+-        true
+-    }
+-
+-    /// `made` settled as `answer`, made beside other asks: written as `made` writes its own, read as `made` reads.
+-    fn settled(answer: AvraGenerated) {
+-        in_force()
+-            .settled(
+-                AvraGeneratorAsk_made_question(self),
+-                () -> {
+-                    let _ = self.makers_read()
+-                    AvraGeneratorAsk_made_answer(kept_or_run(answer))
+-                },
+-            )
+-    }
++    /// What tells it from any other ask.
++    fn key() -> string { AvraGeneratorAsk_made_question(self).key().spelled() }
+ }
+ 
+-/// What the generators `asks` name make, settled before anything reads it: the asks whose answer does not stand run
+-/// through the runner in force at once, and each answer is settled under its own ask — so asking one after finds it,
+-/// and an ask none of them named is worked out alone.
++/// What the generators `asks` name make, worked out before anything reads it: the asks whose answer does not stand run
++/// through the runner in force at once, then each asked of a runner holding what they made — so asking one after finds
++/// it, and an ask none of them named is worked out alone.
+ export fn generated_ahead(asks: List<AvraGeneratorAsk>) {
+-    if !generators_run() { return }
+-    in_force().defined(AvraGeneratorAsk_made_definition())
+-    let known = asks.distinct_by((a) -> AvraGeneratorAsk_made_question(a).key().spelled())
++    let runner? = ctx.generating else { return }
++    let known = asks.distinct_by(it.key())
+     codes_ahead(calls_made(known))
+-    let open = known.filter((a) -> !in_force().stands(AvraGeneratorAsk_made_question(a)))
++    let open = known
++        .filter(
++            (a) -> !in_force()
++                .stands(AvraGeneratorAsk_made_definition(), AvraGeneratorAsk_made_question(a)),
++        )
+     if open.is_empty() { return }
+-    let made = (ctx.generating!.run)(open, known)
+-    for i, a in open { a.settled(made.get(i) ?? AvraGenerated.Stopped(unanswered(i, open.length))) }
++    let made = (runner.run)(open, known)
++    mut held: Map<string, AvraGenerated> = {}
++    for i, a in open { held.set(a.key(), made.get(i) ?? AvraGenerated.Stopped(unanswered(i, open.length))) }
++    ctx generating = runner.holding_made(held)
++    for a in open { let _ = a.made() }
+ }
+ 
+ impl AvraToolCall {
+@@ -201,31 +210,29 @@ impl AvraToolCall {
+     /// read moves, and the hash it was where that moved nothing the call reaches — no line's place among what it says.
+     /// Where no tool says it, what those files hold.
+     @question
+-    fn code() -> string { self.code_or_read((ctx.generating!.codes)([self]).first() ?? null) }
+-
+-    /// `said`, else what the written files its tool may read hold: both read alike, so what is kept reads the same files.
+-    fn code_or_read(said: string?) -> string {
++    fn code() -> string {
++        let _ = runner_code()
++        // read whatever the tool says, so a file of them that moves asks it again
+         let read = AvraPackage { name: self.generator.module.package }.tool_print()
++        let said = (ctx.generating!.codes)([self]).first() ?? null
+         said ?? read
+     }
+ 
+-    /// `code` settled as what a tool over many calls said, `said`.
+-    fn code_settled(said: string?) {
+-        in_force()
+-            .settled(
+-                AvraToolCall_code_question(self),
+-                () -> AvraToolCall_code_answer(self.code_or_read(said)),
+-            )
+-    }
++    /// What tells it from any other call.
++    fn key() -> string { AvraToolCall_code_question(self).key().spelled() }
+ }
+ 
+ /// The code each of `calls` reaches, worked out by one run before any is read: those that do not stand.
+ fn codes_ahead(calls: List<AvraToolCall>) {
+-    in_force().defined(AvraToolCall_code_definition())
+-    let open = calls.filter((c) -> !in_force().stands(AvraToolCall_code_question(c)))
++    let runner? = ctx.generating else { return }
++    let open = calls
++        .filter((c) -> !in_force().stands(AvraToolCall_code_definition(), AvraToolCall_code_question(c)))
+     if open.is_empty() { return }
+-    let said = (ctx.generating!.codes)(open)
+-    for i, c in open { c.code_settled(said.get(i) ?? null) }
++    let said = (runner.codes)(open)
++    mut held: Map<string, string?> = {}
++    for i, c in open { held.set(c.key(), said.get(i) ?? null) }
++    ctx generating = runner.holding_codes(held)
++    for c in open { let _ = c.code() }
+ }
+ 
+ impl AvraPackage {
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 09d6c5e..3c9a7e4 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -70,7 +70,8 @@ fn made_read_by(n: int) -> string {
+     let companion = AvraSourceFile.Made("src/t.av", AvraModulePath { package: "@q.gen", path: [] })
+     let faces = APP.item_faces(companion).length
+     let definitions = APP.item_definitions(companion).length
+-    let readers = ctx.engine.done
++    let readers = ctx.engine
++        .done
+         .get()
+         .filter(it.query.ends_with("AvraPackage.made"))
+         .flat_map((q) -> ctx.engine.read_by(q))
+@@ -130,7 +131,10 @@ spec "generated — a declaring annotation's items" {
+         ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), body(2))
+         let _ = APP.checked()
+         let again = ctx.engine.worked().drop(before).map(it.split(".").last()!)
+-        same("laws ${again.filter(it == "laws_placed").length}, surfaces ${again.filter(it == "surface").length}", "laws 0, surfaces 1")
++        same(
++            "laws ${again.filter(it == "laws_placed").length}, surfaces ${again.filter(it == "surface").length}",
++            "laws 0, surfaces 1",
++        )
+     }
+     then "a companion's text is made once, however many of its items are read" {
+         all_of(
+@@ -729,6 +733,7 @@ fn hearing(heard: Cell<List<string>>, answer: fn(AvraGeneratorAsk) -> AvraGenera
+             asks.map(answer)
+         },
+         codes: (calls) -> calls.map((_c) -> null),
++        code: "",
+     }
+ }
+ 
+@@ -740,6 +745,7 @@ fn asked_again(before: string?, after: string?) -> string {
+     ctx generating = AvraRunner {
+         run: (asks, _known) -> asks.map(made),
+         codes: (calls) -> calls.map((_c) -> said.get()),
++        code: "",
+     }
+     listed(MAIN_TEXT)
+     APP.made_ahead([AvraPart.Package])
+@@ -755,6 +761,33 @@ spec "generated — a generator is known by the code its call reaches" {
+     then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
+ }
+ 
++/// What `app` asks its generators over `store`, their runner known by `code`, every ask at once where `ahead` says so.
++fn asked_over(store: EngineMemoryStore, code: string, ahead: bool) -> string {
++    ctx engine = Engine.opened(store, definitions())
++    ctx generating = per_ask(made, code)
++    listed(MAIN_TEXT)
++    generators_asked(
++        () -> {
++            if ahead { APP.made_ahead([AvraPart.Package]) }
++            let _ = APP.program("src/main.av")
++        },
++    )
++}
++
++/// What `app` asks its generators over one store, its runner known by each of `codes` in turn.
++fn asked_each(ahead: bool, codes: List<string>) -> string {
++    let store = memory_store()
++    codes.map((code) -> asked_over(store, code, ahead)).join(", ")
++}
++
++spec "generated — a runner is known by its code" {
++    then "what it made stands while its code does, and is asked again by one of another" {
++        all_of(
++            [same(asked_each(ahead, ["a", "a", "b", "a"]), "1 asked, 0 asked, 1 asked, 0 asked") for ahead in [true, false]],
++        )
++    }
++}
++
+ /// What a generator makes of an item where it makes nothing.
+ fn nothing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([]) }
+ 
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index b296ccc..43c1383 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -372,18 +372,14 @@ impl Engine {
+     /// The hash of `q`'s answer: held in this process, or a trace's that still holds, or worked out now. An answer the
+     /// store no longer contains is none of these, whatever held or kept it, so it is worked out again. What a question on
+     /// a cycle answers while the cycle is open is held by nothing.
+-    fn answer_of(q: EngineQuestion) -> EngineHash { self.answered_by(q, (d) -> d) }
+-
+-    /// The hash of `q`'s answer as `answer_of` finds it, worked out — where nothing holds — under the definition `under`
+-    /// makes of its query's own.
+-    fn answered_by(q: EngineQuestion, under: fn(EngineDefinition) -> EngineDefinition) -> EngineHash {
++    fn answer_of(q: EngineQuestion) -> EngineHash {
+         let key = q.key()
+         if self.frames.get().is_empty() { self.climb_forgotten() }
+         let known = self.answer_known(key)
+         if known != null { return known! }
+         let met = self.framed_at.get().get(key)
+         if met != null { return self.met_again(q, met!) }
+-        let definition = under(self.definition_of(q))
++        let definition = self.definition_of(q)
+         let standing = self.checked(key, () -> self.standing(q, definition))
+         // the check may work `q` out: a read it asked again now asks `q`
+         let since = self.answer_known(key)
+@@ -469,9 +465,10 @@ impl Engine {
+         self.beside.put(key, trace.kept)
+     }
+ 
+-    /// Whether `q` answers without its body running: an answer held here, or a kept trace whose every read still answers
++    /// Whether `q`, of the query `of` defines, answers without its body running: an answer held here, or a kept trace whose every read still answers
+     /// what it saw, taken up so asking `q` after looks at nothing. Nothing is worked out but the reads the check asks.
+-    fn stands(q: EngineQuestion) -> bool {
++    fn stands(of: EngineDefinition, q: EngineQuestion) -> bool {
++        self.defined(of)
+         if self.held_here(q) { return true }
+         let definition? = self.defining(q) else { return false }
+         let found? = self.checked(q.key(), () -> self.standing(q, definition)) else { return false }
+@@ -499,13 +496,6 @@ impl Engine {
+     /// not run, a file that was not written — so the next run asks it again.
+     fn not_kept() { if !self.frames.get().is_empty() { let _ = self.asked_hash(this_run_question()) } }
+ 
+-    /// `q` settled by `run` in place of its body, where it does not stand: an answer made beside others — one run over
+-    /// many questions' work — kept under `q`'s own key, its trace what `run` reads. `run` reads what the body reads and
+-    /// answers what it answers, so the trace holds exactly where the body's would, and asking `q` after finds it.
+-    fn settled(q: EngineQuestion, run: fn() -> Bytes) {
+-        let _ = self.answered_by(q, (d) -> d with { run: (_engine, _arguments) -> run() })
+-    }
+-
+     /// The trace that answers `q` without running it: a set input's value, a stamped input's trace whose stamp still
+     /// holds, or the newest trace whose every read still answers what it saw.
+     fn standing(q: EngineQuestion, definition: EngineDefinition) -> EngineTrace? {
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 643937e..e107aaf 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -20,8 +20,7 @@ impl Engine {
+     /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
+     /// let go by the next compaction, and worked out again after it.
+     fn worked_ahead(of: EngineDefinition, questions: List<EngineQuestion>, cores: int) {
+-        self.defined(of)
+-        let open = questions.distinct_by(it.key().spelled()).filter((q) -> !self.stands(q))
++        let open = questions.distinct_by(it.key().spelled()).filter((q) -> !self.stands(of, q))
+         let lent = jobs_taken([cores, open.length].min()! - 1)
+         if lent > 0 {
+             self.worked_across(open, lent + 1)

@@ -1,0 +1,272 @@
+From 68f04205dc63674040fa9c7e53549df185cf7ed2 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 15:42:28 -0800
+Subject: [PATCH 11/12] 11 a tool's codes are said by its build, and nothing is
+ linked
+
+---
+ packages/avra3/src/generators.av   | 43 ++++++++++++++----------------
+ packages/avra3/src/image.av        |  2 +-
+ packages/avra3/src/main.av         | 32 +++++++++++++---------
+ packages/std-avra/src/code_hash.av |  8 ++++++
+ packages/std-avra/src/generated.av | 12 +++------
+ 5 files changed, 51 insertions(+), 46 deletions(-)
+
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index bc6214f7bb..47daefaa6f 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -13,7 +13,6 @@ use @std.avra.generated.{
+     AvraToolCall,
+     REFUSAL_FILE,
+     TOOL_ASKS,
+-    TOOL_CODES,
+     asks_text,
+     call_shown,
+     calls_program,
+@@ -42,6 +41,9 @@ use @std.process.{
+ }
+ use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
+ 
++/// The word that asks for the code hash of each fn a program asks one of, and nothing linked.
++export const CODES: string = "--codes"
++
+ /// The runner the package at `root` answers its generators by, over the std root `std`: a tool for each package whose
+ /// generators are asked — none inside a tool, whose own build uses what is written alone, so no tool asks for one.
+ export fn runner(root: string, std: string) -> AvraRunner? {
+@@ -138,11 +140,17 @@ impl ToolMaker {
+     fn planned(g: ToolAsks) -> ToolPlan {
+         let named = g.asks.map(it.name).distinct().join(", @")
+         if !g.asks.all(printable) { return ToolPlan.Ended(ToolBuild.Refused(no_site(named))) }
+-        self.planned_as(tool_program(g.known), g.asks.map(it.package), named)
++        self.planned_as(tool_program(g.known), g.asks.map(it.package), named, [])
+     }
+ 
+-    /// The build of the tool `program` is, over generators the packages `generating` declare, named by `named`.
+-    fn planned_as(program: string, generating: List<string>, named: string) -> ToolPlan {
++    /// The build of the tool `program` is, over generators the packages `generating` declare, named by `named`, asked as
++    /// `words` say.
++    fn planned_as(
++        program: string,
++        generating: List<string>,
++        named: string,
++        words: List<string>,
++    ) -> ToolPlan {
+         let manifest = self.manifest(generating)
+         let dir = "${self.root}/.avra-cache/tool/${hash("${manifest}\n${program}".bytes()).spelled()}"
+         let _ = make_dirs("${dir}/src") catch { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
+@@ -150,14 +158,14 @@ impl ToolMaker {
+         let refusal = refusal_cleared(dir)
+         ToolPlan
+             .Ready(
+-                cmd(this_program(), [dir]) with { env: tool_env(dir, self.std).with_var(REFUSAL_FILE, refusal), own_group: false },
++                cmd(this_program(), [dir].concat(words)) with { env: tool_env(dir, self.std).with_var(REFUSAL_FILE, refusal), own_group: false },
+                 refusal,
+                 named,
+             )
+     }
+ 
+-    /// The code each of `calls` reaches, in order, each package's calls said by a tool of their own: none where that tool
+-    /// does not stand.
++    /// The code each of `calls` reaches, in order, each package's calls asked of the build of a tool of
++    /// their own, which says them and links nothing: none where its source is refused.
+     fn codes(calls: List<AvraToolCall>) -> List<string?> {
+         let package = (c: AvraToolCall) -> c.generator.module.package
+         let packages = calls.map(package).distinct()
+@@ -169,9 +177,10 @@ impl ToolMaker {
+                         calls_program(own),
+                         [packages[i]],
+                         own.map(it.generator.name).distinct().join(", @"),
++                        [CODES],
+                     ) for i, own in held],
+             )
+-        let said = [self.codes_said(build) for build in builds]
++        let said = [codes_said(build) for build in builds]
+         calls
+             .map(
+                 (c) -> {
+@@ -181,21 +190,6 @@ impl ToolMaker {
+             )
+     }
+ 
+-    /// The code each call of the tool `build` made reaches, as it says them: none where it does not stand or says none.
+-    fn codes_said(build: ToolBuild) -> List<string> {
+-        let binary = match build {
+-            .Standing(binary) -> binary,
+-            .Refused(_) or .Stopped(_) -> { return [] },
+-        }
+-        let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
+-        let _ = make_dirs(dir) catch { return [] }
+-        let at = "${dir}/codes"
+-        let ran = cmd(tool_at("tool", binary), []) with { env: untraced().with_var(TOOL_CODES, at), own_group: false }
+-        let said = if ran.run() is .Ok { read_text(at) catch "" } else { "" }
+-        let _ = removed_tree(dir)
+-        said.split("\n")
+-    }
+-
+     /// What the tool `binary` makes of each ask of `g`, in order, run again from the ask after each one it stops at: its
+     /// asks and its answers in a directory of this process's own, so two builds over one tool never read each other's.
+     fn ran(binary: string, g: ToolAsks) -> List<AvraGenerated> {
+@@ -265,6 +259,9 @@ fn build_ended(o: Outcome, refusal: string, named: string) -> ToolBuild {
+     if why.stopped() { ToolBuild.Stopped(why.failure()!) } else { ToolBuild.Refused(why.failure()!) }
+ }
+ 
++/// The code each call reaches, as the build `b` of their tool says them, a line each: none where it ended short.
++fn codes_said(b: ToolBuild) -> List<string> { match b { .Standing(said) -> said.split("\n"), .Refused(_) or .Stopped(_) -> [] } }
++
+ /// What each of `asks` makes, in order, the asks `key` names alike one group, every group handed to `answered` at once.
+ fn grouped(
+     asks: List<AvraGeneratorAsk>,
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index a2900d71fd..2bb12aad0a 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -218,7 +218,7 @@ fn rows(p: string, key: string) -> List<string> {
+ }
+ 
+ /// The text the package `p`'s manifest gives `key` under `[section]`.
+-fn manifest_text(p: string, section: string, key: string) -> string? {
++export fn manifest_text(p: string, section: string, key: string) -> string? {
+     let v? = manifest_value(p, section, key) else { return null }
+     match v { .Str(s) -> s, rest -> null }
+ }
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 23bb3733b1..1c9923265b 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -1,17 +1,17 @@
+-//! `avra3 <package> [--time] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
++//! `avra3 <package> [--time] [--made <package>/<path> | --codes]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
+ //! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+ use @std.avra.types.{PRELUDE}
+ use @std.avra.generated.{generating, refusal_told}
+-use generators.{STD_ROOT, runner}
++use generators.{CODES, STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+ use @std.engine.frontier.{EngineCompaction, EngineStoodBack}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text}
+-use image.{RUNTIME, image}
++use image.{RUNTIME, image, manifest_text}
+ use check.{CHECK, CheckAsk}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+@@ -19,12 +19,13 @@ use @std.process.spent.{spent_by_now}
+ use @std.time.{secs, sleep}
+ use times.{BuildTimes}
+ 
+-/// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+-/// make, as its companion reads.
+-fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
++/// The package's program at `dir` built — or, where `words` name a file as `<package>/<path>`, what that file's annotations
++/// make, as its companion reads; or, where `words` ask them, the code hash of each fn its entry asks one of, a line each.
++fn built(dir: string, std: string, words: List<string>) -> Result<string, string> {
+     let me = standing(dir, std)?
+     in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
+-    if shown != null { return .Ok(made_shown(shown!)) }
++    if words.get(0) == MADE && words.length > 1 { return .Ok(made_shown(words[1])) }
++    if words.get(0) == CODES { return codes_said(me) }
+     match image(me.name) {
+         .Ok(at) -> .Ok(in_force().on_disk(at)!),
+         .Err(why) -> {
+@@ -34,6 +35,13 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     }
+ }
+ 
++/// The code hash of each fn the entry of the program `me` names asks one of, a line each; why not, where none is said.
++fn codes_said(me: AvraPackage) -> Result<string, string> {
++    let entry? = manifest_text(me.name, "bin", "path") else { fail "`${me.name}` names no program" }
++    let said? = me.codes_asked(entry) else { fail me.program_refused(entry).join("\n") }
++    .Ok(said.join("\n"))
++}
++
+ /// What the annotations of the file `file`, written `<package>/<path>`, make: its companions' text, as one.
+ fn made_shown(file: string) -> string {
+     let at = file.index_of("/")
+@@ -47,6 +55,9 @@ fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { join
+ /// The word that asks a build, or a check, to say where its time and memory went.
+ const TIME: string = "--time"
+ 
++/// The word that asks what a file's annotations make.
++const MADE: string = "--made"
++
+ /// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+ const BUILT: string = "build"
+ 
+@@ -62,12 +73,7 @@ fn ran() -> int {
+     // LICENSED compiler.setting_read_by_hand: the shim's word for where the caller stands, no setting
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
+-    let answer = over_store(
+-        dir,
+-        std,
+-        BUILT,
+-        () -> built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null }),
+-    )
++    let answer = over_store(dir, std, BUILT, () -> built(dir, std, words.drop(1)))
+     match answer {
+         .Ok(out) -> {
+             println(out)
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 275e247c51..4013cf6fcd 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -210,6 +210,14 @@ impl AvraPackage {
+         )
+     }
+ 
++    /// The code hash of each fn the entry of the program at `path` asks one of, in the order it asks: none where a
++    /// source it reads is refused, or what it reaches does not stand.
++    fn codes_asked(path: string) -> List<string>? {
++        if !self.program_refused(path).is_empty() || !self.reached(path).stands { return null }
++        let hashes = self.code_hashes(path)
++        self.entry_code(path).targets.map(hashes.get(it)!)
++    }
++
+     /// The code hash of the fn `target` in the program at `path`.
+     @question
+     fn code_hashed(path: string, target: AvraUnitId) -> string { self.code_hashes(path).get(target)! }
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 847dc677af..9f566e3b72 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -736,10 +736,6 @@ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string?
+ /// The variable naming the file a tool reads its asks from.
+ export const TOOL_ASKS: string = "AVRA_TOOL_ASKS"
+ 
+-/// The variable naming the file a tool writes the code each of its calls reaches to, a line each: one it names none by
+-/// reads its asks.
+-export const TOOL_CODES: string = "AVRA_TOOL_CODES"
+-
+ /// The program of a tool holding every call the asks `known` make, whatever it is then asked: one of them asked again is
+ /// the same program asked again.
+ export fn tool_program(known: List<AvraGeneratorAsk>) -> string { calls_program(calls_made(known)) }
+@@ -810,7 +806,7 @@ fn calls_made(asks: List<AvraGeneratorAsk>) -> List<AvraToolCall> {
+     out
+ }
+ 
+-/// The program over the calls `calls`: asked their codes, it writes the code hash of each; else it reads its asks one at a
++/// The program over the calls `calls`: it names the code of each, which a build of it says, then reads its asks one at a
+ /// time, hands the runtime the types an ask's site reaches and the fns its annotations name, and writes what its call
+ /// answers before it reads the next.
+ export fn calls_program(calls: List<AvraToolCall>) -> string {
+@@ -850,10 +846,8 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
+         "    }",
+         "}",
+         "",
+-        "let codes = env(\"${TOOL_CODES}\")",
+-        "if codes == null { asked(env(\"${TOOL_ASKS}\")!) } else {",
+-        "    let _ = write_text(codes!, [${(0..calls.length).map((i) -> "code_hash(call_${i}) ?? \"\"").join(", ")}].join(\"\\n\")) catch \"\"",
+-        "}",
++        "let _ = [${(0..calls.length).map((i) -> "code_hash(call_${i})").join(", ")}]",
++        "asked(env(\"${TOOL_ASKS}\")!)",
+         "",
+     ]
+         .join("\n")
+-- 
+2.55.0
+

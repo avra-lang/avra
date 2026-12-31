@@ -1,0 +1,267 @@
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index 1deb503f5b..5df890a5d5 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -611,12 +611,15 @@ fn brought(u: AvraUse_) -> List<string> {
+ 
+ /// The type the name `d` declares is read as: a fn's, over its parameters' written types and its answer's (`void` where
+ /// it names none), its own type parameters variables; a const's, a context's or a collect's written type; a named
+-/// instance's component, over the types it is written with; none for any other declaration.
++/// instance's component, over the types it is written with; a named type's, itself;
++/// none for any other declaration.
+ fn signature_of(d: AvraDecl?) -> AvraScheme? {
+     let i = d?.instance()
+     if i?.bound() != null { return written_scheme(instance_term(i!), []) }
+     let e = d?.enum_()
+     if e != null { return written_scheme(owner_term(e!.ident()?.written(), e!.tparams()), []) }
++    let t = d?.type_()
++    if t != null && shape_of(t) != null { return written_scheme(owner_term(t!.ident()?.written(), t!.tparams()), []) }
+     let held = d?.ctx_()?.ty() ?? d?.collect_()?.ty()
+     if held != null { return written_scheme(ty_term(held!, []), []) }
+     let c? = d?.const_() else {
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 52c56fc389..10cf93790f 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -2958,11 +2958,15 @@ fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ }
+ 
+ /// A fn: a body of its own — its seats bound first, its block lowered, its block's value its answer where it declares one. A declaration
+-/// answers no register where it stands.
++/// answers no register where it stands. A verb written with no body is its seats' defaults alone: what a call of its row
++/// leaves off.
+ @lowering
+ @rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_once_get", "avra_once_set")
+ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    if cx.lazy && cx.holds_nothing(args[2]) { return null }
++    if cx.lazy && cx.holds_nothing(args[2]) {
++        if cx.instance != null { cx.defaults_filed(cx.filing(cx.text(args[0])), cx.nodes(args[1])) }
++        if cx.instance != null || !cx.nodes(args[1]).any(cx.seat_defaulted) { return null }
++    }
+     if cx.instance == null &&
+         (cx.lazy || !cx.nodes(args[5]).is_empty() || cx.generic_member(cx.text(args[0]))) {
+         cx
+@@ -3158,6 +3162,9 @@ impl AvraLowering {
+         if self.moved.contains(moved_key(self.impl_head?.name(), word)) { moved_aside(word) } else { word }
+     }
+ 
++    /// Whether the seat `p` is written with a default.
++    fn seat_defaulted(p: int) -> bool { AvraParam { tree: self.file.meant.tree, at: p }.expr() != null }
++
+     /// Each of the seats `params` of the fn filed as `named` that is written with a default, filed as a unit of its own:
+     /// no seats, the default its answer — what a call leaving the seat off runs, so the default is evaluated at each
+     /// call, where the fn declares it.
+@@ -4554,7 +4561,14 @@ impl AvraLowering {
+     /// computed there, or a binding of this definition's own — a host's row, or the fn declared under the name.
+     fn fn_callee(at: AvraStepAt) -> AvraResolved {
+         let name = self.text_of(at.node)
+-        let callee = if at.held || !self.names_only(at.node) || self.binds(at.node) {
++        let value = at.held || !self.names_only(at.node) || self.binds(at.node)
++        if value && self.calls_none(at.node) {
++            return AvraResolved {
++                on: .Named,
++                callee: .Err(no_fn(avra_shown(self.type_of(at.node)))),
++            }
++        }
++        let callee = if value {
+             AvraCallee.Closure
+         } else if self.hosts.contains(name) {
+             AvraCallee.Row(name)
+@@ -4564,6 +4578,12 @@ impl AvraLowering {
+         AvraResolved { on: .Named, callee: .Ok(callee) }
+     }
+ 
++    /// Whether the value node `e` computes is known to be no fn: it is laid out, and as no closure.
++    fn calls_none(e: int) -> bool {
++        let l? = avra_layout(self.type_of(e), self.laying) else { return false }
++        match l { .Boxed(.Closure) -> false, rest -> true }
++    }
++
+     /// What the method `name` called on the subject `at` reaches where `at` names a type: a verb or a static of it, or
+     /// the law a value's member breaks there; none where it is called on a value.
+     fn type_callee(at: AvraStepAt, name: string) -> AvraResolved? {
+@@ -4730,7 +4750,10 @@ impl AvraLowering {
+         match callee {
+             .Verb(owner, n) -> self
+                 .verb_called(owner, n, AvraMemberCall { e: e, xs: [r.me].concat(xs), l: l, receiver: r.type }),
+-            .Row(row) -> self.row_verb(e, row, [r.me].concat(xs), l),
++            .Row(row) -> {
++                let all? = self.row_filled(e, r, name, xs) else { return null }
++                self.row_verb(e, row, [r.me].concat(all), l)
++            },
+             .Dispatched(_, at) -> self
+                 .handing(
+                     e,
+@@ -5731,6 +5754,14 @@ fn refused_value() -> AvraVoice {
+     }
+ }
+ 
++/// A call of a value that is no fn.
++fn no_fn(t: string) -> AvraVoice {
++    AvraVoice {
++        said: "this is called, and it is `${t}` — only a fn is called",
++        help: "name a fn here, or read the value without `(…)`",
++    }
++}
++
+ /// A call the resolution reaches as a declared fn has that fn's signature.
+ fn unsigned(name: string) -> AvraVoice {
+     AvraVoice {
+@@ -7738,6 +7769,26 @@ impl AvraLowering {
+         self.seated_by(m, whole.matched(made_type(FN, [r.type].concat(written))), given, xs)
+     }
+ 
++    /// The arguments `xs` of the member `name` a row answers, called at `e` on `r`, then the default of each seat left off.
++    fn row_filled(e: int, r: AvraReceived, name: string, xs: List<Reg>) -> List<Reg>? {
++        let m? = self.member_on(r.type, name) else { return xs }
++        let seats = avra_seats(m.scheme.ty).drop(1)
++        if m.property || xs.length >= seats.length { return xs }
++        if m.scheme.ty.open() {
++            let _ = self.refuse(e, generic_left_off(name))
++            return null
++        }
++        let symbol = self
++            .instanced_as(
++                self.member_symbol(m.scheme.ty.args()[0].head()!, name, m.package),
++                m.scheme,
++                m.scheme.ty,
++                e,
++            )
++        self
++            .seats_filled(e, seats, m.scheme.seats.drop(1), symbol, r.given ?? [], xs, [i for i in 0..xs.length])
++    }
++
+     /// The arguments `xs`, given as the nodes `given`, of the static `name` of the type `head` called at `e`, each filling
+     /// the seat it takes them at, its type parameters read off what the call answers.
+     fn static_args(e: int, head: SyntaxHead, name: string, given: List<int>, xs: List<Reg>) -> List<
+diff --git a/packages/std-avra/src/tests/types_spec.av b/packages/std-avra/src/tests/types_spec.av
+index d5eee059dc..0604bf360a 100644
+--- a/packages/std-avra/src/tests/types_spec.av
++++ b/packages/std-avra/src/tests/types_spec.av
+@@ -2575,3 +2575,48 @@ spec "types — a join flows on as every arm makes it" {
+         )
+     }
+ }
++
++spec "types — a named type's name, called" {
++    then "converts its shape into it, and its answer is it wherever it lands" {
++        let count = "type Count = int\n"
++        same(
++            [
++                "let n: Count = Count(9)",
++                "let s: string = Count(9)",
++                "let i: int = Count(9)",
++                "let n = Count(\"a\")",
++                "fn f(n: Count) -> bool { n < Count(9) }",
++                "impl Count { static fn zero() -> Count { Count(0) } }\nlet s: string = Count(9)",
++            ]
++                .map((text) -> said("${count}${text}") == "none")
++                .map("${it}")
++                .join(" "),
++            "true false false false true false",
++        )
++    }
++    then "converts at its name alone: a value of the type is called as what it holds" {
++        let handler = "type Handler = fn(int) -> int\ntype Count = int\n"
++        same(
++            [
++                "fn f() -> int {\n    let h = Handler((x) -> x + 1)\n    h(5)\n}",
++                "fn f(h: Handler) -> Handler {\n    let g = Handler((x) -> x + 1)\n    h(5)\n}",
++                "fn f(h: Handler) -> int {\n    let g = Handler((x) -> h(x))\n    g(h(5))\n}",
++                "let n = 9 |> Count\nlet m: Count = n",
++            ]
++                .map((text) -> said("${handler}${text}") == "none")
++                .map("${it}")
++                .join(" "),
++            "true false true true",
++        )
++    }
++    then "converts over the arguments its type is written with" {
++        let rows = "type Rows<T> = List<T>\n"
++        same(
++            ["let r: Rows<int> = Rows([1, 2])", "let r: Rows<string> = Rows([1, 2])"]
++                .map((text) -> said("${rows}${text}") == "none")
++                .map("${it}")
++                .join(" "),
++            "true false",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/tests/verbs_spec.av b/packages/std-avra/src/tests/verbs_spec.av
+index 705f246a31..5a1f30286e 100644
+--- a/packages/std-avra/src/tests/verbs_spec.av
++++ b/packages/std-avra/src/tests/verbs_spec.av
+@@ -353,6 +353,18 @@ spec "verbs — a method's own type parameters" {
+     }
+ }
+ 
++spec "verbs — a call that cannot stand" {
++    then "of a value that is no fn is refused in the program's words, and of one that is one is not" {
++        same(
++            ["let k = 3\nlet n = k(1)\n", "let k = (x: int) -> x\nlet n = k(1)\n"]
++                .map(prelude_refused)
++                .join("; "),
++            "this is called, and it is `int` — only a fn is called; ",
++        )
++    }
++    then "of a row leaving off a seat with a default fills it" { same(prelude_refused("let n = \"AB\".char_code()\n"), "") }
++}
++
+ spec "voices — a refusal says the law once, in the program's words" {
+     then "a called member the language's own type lacks is said by typing, as a read of it is" {
+         same(
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index cf6e4ce5f3..412566d249 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -739,6 +739,8 @@ impl SyntaxTree {
+                 let read = solving.terms.instance_of(declared)
+                 let seats = facts.seats(r.reference.name)
+                 if !seats.is_empty() { solving.seat_names.set(read, seats) }
++                let named = facts.placed(r.reference.name) ?? head_named(r.reference.name)
++                if solving.terms.head(read) == named && facts.shapes(named) != null { solving.type_names.set(at, read) }
+                 solving.joined(at, solving.slots[at], read)
+             }
+         }
+@@ -861,6 +863,8 @@ type SyntaxSolving = {
+     outside: fn(string) -> SyntaxType? = (_name) -> null,
+     /// The name of each seat of a fn a declaration gives, by the term it was read as: a fn value names no seat.
+     seat_names: Map<int, List<string>> = {},
++    /// Each name node that reads a named type's own name, to the term read there: what a call of it converts into.
++    type_names: Map<int, int> = {},
+     /// Each node owning inner parts, and the nodes of the rules read as inner below it whose nearest owner it is.
+     owned: Map<int, List<int>> = {},
+     /// Each node's parent among the nodes of rules, where a constraint reads one.
+@@ -1109,11 +1113,15 @@ impl SyntaxSolving {
+                     c.mark == SyntaxMark.Matches -> self
+                         .joined(e, self.read_as(self.as_declared(l), r), r)
+                     c.fills() -> {
++                        let at = placed.get(i)
++                        let calls = c.mark == SyntaxMark.Reads &&
++                            at != null &&
++                            self.terms.head(r) == FN
+                         self.judging = c.judged
+                         self
+                             .filled(
+-                                if c.mark == SyntaxMark.Reads { e } else { placed.get(i) ?? e },
+-                                l,
++                                if c.mark == SyntaxMark.Reads { e } else { at ?? e },
++                                if calls { self.converting(at!, l) } else { l },
+                                 r,
+                                 c.mark == SyntaxMark.Reads,
+                                 c.right.seats(),
+@@ -1184,6 +1192,14 @@ impl SyntaxSolving {
+         if w == FN { self.seats_read(shaped) } else { shaped }
+     }
+ 
++    /// What the node `at`, its term `have`, is where a call reads it as a fn: a named type's own name, a fn from its shape
++    /// to it; `have` itself at any other node, a value of that type among them.
++    fn converting(at: int, have: int) -> int {
++        if self.type_names.is_empty() { return have }
++        let t? = self.tree.named_through(at, self.type_names) else { return have }
++        self.terms.made(FN, [self.terms.shaped(t, null), t])
++    }
++
+     /// The fn `f` as a call fills it: each seat that may write read as what it marks; `f` itself where none is marked.
+     fn seats_read(f: int) -> int {
+         if self.terms.head(f) != FN { return f }

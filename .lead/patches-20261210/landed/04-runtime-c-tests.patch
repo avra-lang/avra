@@ -1,0 +1,345 @@
+diff --git a/docs/2026_12_10_WISP2.md b/docs/2026_12_10_WISP2.md
+index 6b64a15635..c5cbea0e2d 100644
+--- a/docs/2026_12_10_WISP2.md
++++ b/docs/2026_12_10_WISP2.md
+@@ -77,6 +77,26 @@ Agreed 12-10 with the coordinator:
+ A compiler builds itself to the same octets. The first one made was written by the builder, so a change to what the compiler writes makes the second
+ another program, rightly: the third is then made, and must be the second. The last line says which compiler is the same as which.
+ 
++### `owed` asks for everything
++
++Agreed 12-11, not built. It runs every check, and what is kept by content says what moved: wisp works out no graph of imports.
++
++| Row | Who runs it | Runs again when |
++|---|---|---|
++| `fmt` | `avra3 fmt --check` | always: it reads every file |
++| `specs` | `avra3 test` on every package | the test's program is another file; avra3 knows |
++| `measure`, `prove` | their rows | the compiler made from this tree is another file than the builder |
++| `worlds` | the engine's random worlds, by a number | as any test |
++| `landing` | `prove large`, `prove compiler` | as `prove`, and only when asked by that word |
++
++1. `wisp2 owed` says the list and what each row hangs on. `wisp2 owed run` runs it, the cheapest first, and one that fails stops the rest.
++2. Tests known to fail are a list of `owed`, one line a test by its own name. One that newly fails, or that passes while listed, fails the run.
++3. A run that examined nothing fails. The last line says how many tests ran, how many were read back, and what it leaves out by name: the browser,
++   storyboard and HTTP/2 suites, until that work wakes. Nothing of them is deleted.
++4. A builder older than the trunk makes too much run, never too little.
++5. First `measure` stands and `avra3 test` has landed, and a test runs again when a file it read has changed: avra3 notes what a test opened.
++   Until then `affected` stays as it is. With `owed` go `affected`, `suites`, `preflight`, `gate_changed.sh` and `affected_packages.sh`.
++
+ ## What we had already decided, and this plan had missed (read 12-10)
+ 
+ From `2026_11_25_WISP.md`, its inventory, `2026_11_26_KEEPERS.md`, `2026_11_26_NO_PYTHON.md`, the 11-29 handoff, MEANING's list and the owner's words.
+diff --git a/packages/avra2/src/tests/check_spec.av b/packages/avra2/src/tests/check_spec.av
+index a53d7821c3..f90388d300 100644
+--- a/packages/avra2/src/tests/check_spec.av
++++ b/packages/avra2/src/tests/check_spec.av
+@@ -9,13 +9,16 @@ use commands.{CheckReport, checked_at}
+ /// The witness of two packages, one reaching the other, beside this package.
+ fn witness() -> string { "${Place.here().package()!.root}/../std-avra/witness/across" }
+ 
+-/// The witness copied into a directory of its own, so its store and its edits are this run's alone.
++/// The witness copied into a directory of its own under a name of its own, so its edits are this run's alone and nothing the
++/// machine's store holds answers for it.
+ fn copied() -> string {
+-    let dir = "${Place.here().package()!.root}/build/check_spec/${now_ms()}"
++    let run = now_ms()
++    let dir = "${Place.here().package()!.root}/build/check_spec/${run}"
+     for d in ["src", "lib/src"] { let _ = make_dirs("${dir}/${d}") }
+     for f in ["avra.toml", "src/main.av", "lib/avra.toml", "lib/src/lib.av"] {
+         let _ = write_text("${dir}/${f}", read_text("${witness()}/${f}") catch "")
+     }
++    edited(dir, "avra.toml", "name = \"across\"", "name = \"across${run}\"")
+     dir
+ }
+ 
+@@ -36,27 +39,40 @@ spec "check --syntax — one store for the tree" {
+     let body = checked_at(dir)
+     edited(dir, "src/main.av", "-> Meters { meters(length(m)) }", "-> Meters { 1 }")
+     let refused = checked_at(dir)
++    edited(dir, "src/main.av", "-> Meters { 1 }", "-> Meters { ) }")
++    let unread = checked_at(dir)
+ 
+     given "two packages, one reaching the other" {
+         then "a clean tree is judged whole and says nothing" {
+             same(counted(cold), "2 2 2 0")
+         }
+         then "a check over nothing new works nothing out" {
+-            same(again.worked, 0)
++            same("${again.worked}", "0")
+         }
+         then "a body edit works out some questions, fewer than a cold check" {
+-            same(body.worked > 0 && body.worked < cold.worked, true)
++            same("${body.worked > 0 && body.worked < cold.worked}", "true")
+         }
+-        then "a refused body is said once, in its own file, and that file alone reads broken" {
++        then "a mistyped file is refused once and still reads" {
+             all_of(
+                 [
+-                    same(counted(refused), "2 2 1 1"),
++                    same(counted(refused), "2 2 2 1"),
+                     same("${refused.said.all(it.contains("src/main.av"))}", "true"),
+                 ],
+             )
+         }
++        then "a file that does not read is refused, and counted out alone" {
++            all_of(
++                [
++                    same("${unread.files} ${unread.unbroken}", "2 1"),
++                    same(
++                        "${!unread.said.is_empty() && unread.said.all(it.contains("src/main.av"))}",
++                        "true",
++                    ),
++                ],
++            )
++        }
+         then "each check's kept answers hold when worked again" {
+-            same([cold, again, body, refused].all(it.held), true)
++            same("${[cold, again, body, refused, unread].all(it.held)}", "true")
+         }
+     }
+ }
+diff --git a/packages/cli/src/commands/compiler_front.av b/packages/cli/src/commands/compiler_front.av
+index 0bef87894b..19d1c6582f 100644
+--- a/packages/cli/src/commands/compiler_front.av
++++ b/packages/cli/src/commands/compiler_front.av
+@@ -10,7 +10,8 @@ use @std.avrac.compiler.{
+ }
+ use @std.avrac.compiler.lower.{Lowered}
+ use @std.build.front.{BuildFront}
+-use @std.build.plan.{BuildLinking, RUNTIME_C}
++use @std.build.plan.{BuildLinking}
++use @std.native.runtime.{RUNTIME_C}
+ use @std.engine.engine.{in_force}
+ use @std.engine.files.{EngineLocation, EnginePlace}
+ use @std.path.{joined_path}
+diff --git a/packages/cli/src/commands/tapes.av b/packages/cli/src/commands/tapes.av
+index 2beeba4bf4..377cfb933d 100644
+--- a/packages/cli/src/commands/tapes.av
++++ b/packages/cli/src/commands/tapes.av
+@@ -148,7 +148,6 @@ use @std.avrac.compiler.{
+     unhashed,
+     lowering_moved,
+     program_refused,
+-    entry_files,
+     digest_of_binary,
+     unnamed_print,
+     written_across,
+diff --git a/packages/std-build/src/plan.av b/packages/std-build/src/plan.av
+index 9cbe39258c..50014df599 100644
+--- a/packages/std-build/src/plan.av
++++ b/packages/std-build/src/plan.av
+@@ -11,6 +11,7 @@ use @std.engine.encoding.{Encoded}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, exists}
++use @std.native.runtime.{RUNTIME_C, runtime_c, target_way}
+ 
+ /// What the front end says of a program's link that no manifest says: its root package, the packages it links in the
+ /// order their words are said, the C compiler that links it, and the linker that compiler is told to run — the
+@@ -24,9 +25,6 @@ export type BuildLinking = { root: string, packages: List<string>, linker: strin
+ @Encoded
+ export type BuildPackageLink = { words: List<string>, way: CWay, names_symbols: bool = false, instruments: bool = false }
+ 
+-/// The place the runtime's C stands under.
+-export const RUNTIME_C: string = "@avra/runtime"
+-
+ /// What the front end says of the link of the program `entry` starts: asked each process, kept by its value.
+ @input
+ export fn program_linking(entry: EngineLocation) -> Result<BuildLinking, string> { ctx.front.linking(entry) }
+@@ -76,25 +74,6 @@ export fn package_link(p: string, root: bool, target: BuildTarget) -> BuildPacka
+     }
+ }
+ 
+-/// How C is compiled for `target`: for its octets on WebAssembly, for its speed elsewhere.
+-fn target_way(target: BuildTarget) -> CWay { CWay { target: target, size: target.wasm() } }
+-
+-/// THE RUNTIME'S C, which every program links, for `target`: each file told the digest of them all, which a compiler
+-/// keys what its compile-time runs answer by, and with no `instruments` carrying none.
+-fn runtime_c(target: BuildTarget, instruments: bool) -> CPackage {
+-    let way = target_way(target) with { include: ["."] }
+-    let held = CPackage { name: RUNTIME_C, way: way, directories: [""] }.held()
+-    let told = [
+-        "AVRA_RUNTIME_SOURCE_HIGH=0x${held.substring(0, 16)}ULL",
+-        "AVRA_RUNTIME_SOURCE_LOW=0x${held.substring(16, 32)}ULL",
+-    ]
+-    CPackage {
+-        name: RUNTIME_C,
+-        way: way with { defines: told.concat(if instruments { [] } else { ["AVRA_INSTRUMENTS=0"] }) },
+-        directories: if target.wasm() { [""] } else { ["", "host"] },
+-    }
+-}
+-
+ /// The runtime's members a link under `profile` pulls for its task stack: at no optimisation, whose frames keep every
+ /// value in a slot of their own, the member holding the deeper stack they need, by its marker; none otherwise.
+ fn stack_words(profile: BuildProfile) -> List<string> {
+diff --git a/packages/std-c/src/c_tests.av b/packages/std-c/src/c_tests.av
+new file mode 100644
+index 0000000000..54fde94498
+--- /dev/null
++++ b/packages/std-c/src/c_tests.av
+@@ -0,0 +1,50 @@
++//! THE C TESTS OF A PACKAGE: each file of a directory is a program of its own, which ends 0 or says what failed. They
++//! are compiled, linked and run here, and a spec of the package holds that none failed.
++//! A NEW TEST IS A FILE in that directory, and one that must be built another way stands in a directory of its own.
++use @std.io.{make_dirs, removed_tree, this_process}
++use @std.path.{file_name, joined_path}
++use @std.process.{Command, Env, Outcome, cmd, exit_text, inherited, pooled, tool_at, tool_from_env}
++use @std.time.{secs}
++use library.{CLinkage}
++use package.{CPackage}
++
++/// What came of a package's C tests: how many ran, and what each that failed said under its name.
++export type CTested = { ran: int, failed: List<string> }
++
++/// How long one test may run.
++const C_TEST_LIMIT: int = 60
++
++/// Where the tests of a run are linked; its own go with it.
++const RUNS: string = "/tmp/avra-c-tests-run"
++
++/// Every C test of `tests` linked with the C of `linked`, in that order, and run. It is refused where there is none: a
++/// directory that moved is no directory whose tests all pass.
++export fn c_tested(tests: CPackage, linked: List<CPackage>) -> Result<CTested, string> {
++    let units = tests.units()
++    if units.is_empty() { fail "no C test stands in ${tests.directories.join(", ")} of ${tests.name}" }
++    let archives = [match p.library(CLinkage.Linked) { .Ok(l) -> l.path, .Err(e) -> { fail e.describe().message } } for p in linked]
++    let cc = tool_from_env("CC", "clang") catch e -> { fail e.describe().message }
++    let at = joined_path(RUNS, "${this_process()}")
++    let _ = make_dirs(at) catch { fail "${at} could not be made" }
++    defer { let _ = removed_tree(at) }
++    let names = [file_name(u.file.path) for u in units]
++    let objects = [match o { .Ok(o) -> o.path, .Err(e) -> { fail e.describe().message } } for o in tests.objects()]
++    let links = [cmd(cc, [o].concat(archives).concat(["-lm", "-o", joined_path(at, names[i])])) with { env: inherited() } for i, o in objects]
++    for i, o in ended(links)? { if !(o.exit is .Clean) { fail "${names[i]} did not link: ${o.out.stderr}" } }
++    let ran = ended(
++        [cmd(tool_at(n, joined_path(at, n)), []) with { env: unslotted(), timeout: secs(C_TEST_LIMIT) } for n in names],
++    )?
++    .Ok(
++        CTested {
++            ran: ran.length,
++            failed: ["${names[i]}: ended ${exit_text(o.exit)}\n${o.out.stdout}${o.out.stderr}" for i, o in ran if !(o.exit is .Clean)],
++        },
++    )
++}
++
++/// What a test runs under: all this process does, but its place in the machine's memory pool. A run admitted there tells
++/// those it starts so, and a test of the pool told that would wait for nothing.
++fn unslotted() -> Env { inherited().with_var("AVRA_COMPILE_SLOT", "") }
++
++/// How each of `commands` ended, as many at once as the machine's memory allows.
++fn ended(commands: List<Command>) -> Result<List<Outcome>, string> { pooled(commands) catch e -> { fail e.describe().message } }
+diff --git a/packages/std-native/src/runtime.av b/packages/std-native/src/runtime.av
+new file mode 100644
+index 0000000000..f24424e1af
+--- /dev/null
++++ b/packages/std-native/src/runtime.av
+@@ -0,0 +1,24 @@
++//! THE RUNTIME'S C, which every program links.
++use @std.c.{BuildTarget, CPackage, CWay}
++
++/// The place it stands under.
++export const RUNTIME_C: string = "@avra/runtime"
++
++/// How C is compiled for `target`: for its octets on WebAssembly, for its speed elsewhere.
++export fn target_way(target: BuildTarget) -> CWay { CWay { target: target, size: target.wasm() } }
++
++/// It for `target`, told `defines` besides: each file told the digest of them all, which a compiler keys what its
++/// compile-time runs answer by, and with no `instruments` carrying none.
++export fn runtime_c(target: BuildTarget, instruments: bool, defines: List<string> = []) -> CPackage {
++    let way = target_way(target) with { include: ["."] }
++    let held = CPackage { name: RUNTIME_C, way: way, directories: [""] }.held()
++    let told = [
++        "AVRA_RUNTIME_SOURCE_HIGH=0x${held.substring(0, 16)}ULL",
++        "AVRA_RUNTIME_SOURCE_LOW=0x${held.substring(16, 32)}ULL",
++    ]
++    CPackage {
++        name: RUNTIME_C,
++        way: way with { defines: told.concat(if instruments { [] } else { ["AVRA_INSTRUMENTS=0"] }).concat(defines) },
++        directories: if target.wasm() { [""] } else { ["", "host"] },
++    }
++}
+diff --git a/packages/std-native/src/tests/runtime_c_spec.av b/packages/std-native/src/tests/runtime_c_spec.av
+new file mode 100644
+index 0000000000..d297ee7700
+--- /dev/null
++++ b/packages/std-native/src/tests/runtime_c_spec.av
+@@ -0,0 +1,59 @@
++// The C tests of the runtime, and those of the packages that have some: each is compiled, linked and run.
++use @std.c.{BuildTarget, CPackage, CWay}
++use @std.c.c_tests.{c_tested}
++use @std.engine.engine.{Engine, engine}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use @std.io.{env}
++use @std.path.{normalized}
++use runtime.{RUNTIME_C, runtime_c}
++
++/// The tree this package stands in, which a spec of it runs two directories beneath: whole, as a place is named.
++fn tree() -> string { normalized("${env("PWD") ?? "."}/../..") }
++
++/// What the tests in `directory` of `package` said that failed, linked with `linked` and compiled `way`; "" where all ended
++/// well.
++fn failing(package: string, directory: string, linked: List<CPackage>, way: CWay = CWay {}) -> string {
++    match c_tested(CPackage { name: package, way: way, directories: [directory] }, linked) {
++        .Ok(t) -> t.failed.join("\n"),
++        .Err(why) -> why,
++    }
++}
++
++/// The C of the package `name`.
++fn c_of(name: string, include: List<string> = []) -> CPackage { CPackage { name: name, way: CWay { include: include } } }
++
++/// The runtime as a program links it, told `defines` besides.
++fn plain(defines: List<string> = []) -> CPackage { runtime_c(BuildTarget.Host, true, defines) }
++
++/// An engine every package tested is placed in.
++fn placed() -> Engine {
++    let e = Engine.opened(memory_store(), definitions())
++    e.place(RUNTIME_C, "${tree()}/runtime")
++    for p in ["hash", "io", "process"] { e.place("@std/${p}", "${tree()}/packages/std-${p}") }
++    e
++}
++
++spec "the C tests of the runtime" {
++    ctx engine = placed()
++    let linked = failing(RUNTIME_C, "tests", [plain()])
++    let counting = failing(RUNTIME_C, "tests/census", [plain(["AVRA_CENSUS"])])
++    let beside_io = failing(RUNTIME_C, "tests/io", [c_of("@std/io", ["../../runtime"]), plain()])
++    then "each ends well beside the runtime a program links" { linked == "" }
++    then "each ends well beside one that counts" { counting == "" }
++    then "each ends well beside @std/io" { beside_io == "" }
++}
++
++spec "the C tests of a package" {
++    ctx engine = placed()
++    let hashed = failing(
++        "@std/hash",
++        "src/c/tests",
++        [c_of("@std/hash", ["vendor"]), plain()],
++        CWay { include: ["vendor"] },
++    )
++    let processed = failing("@std/process", "src/c/tests", [c_of("@std/process"), plain()])
++    then "@std/hash's end well" { hashed == "" }
++    then "@std/process's end well" { processed == "" }
++    then "a directory with none is refused, never passed" { failing("@std/hash", "src/nowhere", []).contains("no C test stands in src/nowhere") }
++}
+diff --git a/runtime/tests/census_quiet_test.c b/runtime/tests/census/census_quiet_test.c
+similarity index 99%
+rename from runtime/tests/census_quiet_test.c
+rename to runtime/tests/census/census_quiet_test.c
+index 98e8769151..dc76787323 100644
+--- a/runtime/tests/census_quiet_test.c
++++ b/runtime/tests/census/census_quiet_test.c
+@@ -9,7 +9,7 @@
+ #include <unistd.h>
+ #include <sys/wait.h>
+ 
+-#include "../avra_runtime.h"
++#include "../../avra_runtime.h"
+ 
+ void* avra_array_new(void);
+ void avra_array_push(void* arr, int64_t v);
+diff --git a/runtime/tests/io_fork_test.c b/runtime/tests/io/io_fork_test.c
+similarity index 100%
+rename from runtime/tests/io_fork_test.c
+rename to runtime/tests/io/io_fork_test.c

@@ -1,0 +1,2 @@
+L=$HOME/.avra/meta-lane; export AVRA_MACHINE_STORE_DIR=$HOME/.avra/shared-store LLVM_PREFIX=/opt/homebrew/opt/llvm AVRA_CXX_RUNTIME=c++ AVRA_SYS_SEARCH=/opt/homebrew/lib AVRA_HOT_LEAVES=1 AVRA_WORK_AHEAD_CORES=2 AVRA_STD=$L/th/packages
+$HOME/.avra/shared-builder $L/heirp 2>&1 | cut -c1-300 | head -40; echo "built $?"; B=$(find $L/heirp/build -type f -perm +111 -newer $L/heirp.sh | head -1); [ -n "$B" ] && { $B > $L/heirp.out 2>&1; echo "ran $?"; diff $L/heirp.out $L/th/packages/std-engine/src/tests/heir/heir.expected && echo "as expected"; }; echo HEIRP_DONE

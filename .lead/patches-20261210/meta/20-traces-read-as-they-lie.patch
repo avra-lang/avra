@@ -1,0 +1,286 @@
+diff --color -ru a/packages/std-engine/src/c/std_engine_store.c b/packages/std-engine/src/c/std_engine_store.c
+--- a/packages/std-engine/src/c/std_engine_store.c	2026-12-11 01:21:59
++++ b/packages/std-engine/src/c/std_engine_store.c	2026-12-11 01:21:59
+@@ -85,6 +85,7 @@
+     int settled, covered_settled; /* whether its writer is gone, and whether a tier covers it whole and says so */
+     int doomed, staged;           /* whether it is to go, and whether it is a copy not yet placed */
+     int unread;                   /* whether it stands and could not be opened */
++    int64_t marking, marked;      /* how far its records stood known when what is kept was last told, and the time before */
+     int64_t left;                 /* the number it is listed to leave under; 0 where it is listed under none */
+     pid_t opened_by;              /* the process whose descriptor `fd` is */
+ } Segment;
+@@ -113,6 +114,9 @@
+ 
+ struct Leaves;
+ 
++/* A name and where its record lies. */
++typedef struct { int64_t at, high, low; } Lying;
++
+ typedef struct {
+     char dir[900], segments_dir[1024], tiers_dir[1024];
+     Segment* segments;
+@@ -155,6 +159,8 @@
+     int64_t unpaid;               /* the octets written again since what they were copied from was last let go */
+     int64_t swept, copied, dead_octets, live_octets;
+     Lease read, begun;            /* what its reader leased, and what it began from */
++    Lying* lying;                 /* names to be read in the order they lie */
++    int64_t lying_count, lying_room;
+     int64_t* leased;              /* what every live lease holds, as last read */
+     int64_t leased_count;
+     pid_t holder;                 /* the process whose own segment and lease these are */
+@@ -1316,6 +1322,7 @@
+     free(s->fresh.slots);
+     free(s->going);
+     free(s->live);
++    free(s->lying);
+     free(s->leaves);
+     free(s->leased);
+     free(s->leaving.slots);
+@@ -1442,7 +1449,12 @@
+     s->drained = drained_to(s);
+     taken_in(s);
+     leaving_met(s);
+-    for (int64_t i = 0; i < s->count; i++) s->segments[i].doomed = s->segments[i].left != 0;
++    for (int64_t i = 0; i < s->count; i++) {
++        Segment* g = &s->segments[i];
++        g->doomed = g->left != 0;
++        g->marked = g->marking;
++        g->marking = g->scanned;
++    }
+     s->live_count = s->unkept = s->unknown = s->copy_failed = s->counted = 0;
+ }
+ 
+@@ -1472,6 +1484,48 @@
+     marks_begun(s);
+ }
+ 
++/* Whether the name (high, low) was written since what is kept was told the time before this: told by where its record
++   lies, and no record read. A record written again lies where it is known to have stood. */
++int64_t avra_engine_store_named_since(void* p, int64_t high, int64_t low) {
++    Store* s = p;
++    Slot at;
++    return found(s, high, low, &at) && slot_offset(at) >= s->segments[slot_segment(at)].marked;
++}
++
++/* NAMES READ IN THE ORDER THEY LIE: each told, then all put in order, so a page of a segment is read once for all of them
++   on it. One no record stands of comes first. */
++void avra_engine_store_lying_told(void* p, int64_t high, int64_t low) {
++    Store* s = p;
++    Slot at;
++    if (s->lying_count == s->lying_room) {
++        s->lying = realloc(s->lying, (size_t)(s->lying_room = s->lying_room ? s->lying_room * 2 : 1024) * sizeof(Lying));
++        if (!s->lying) abort();
++    }
++    s->lying[s->lying_count++] = (Lying){ found(s, high, low, &at) ? at.at : -1, high, low };
++}
++
++static int by_place(const void* a, const void* b) {
++    const Lying *x = a, *y = b;
++    return (x->at > y->at) - (x->at < y->at);
++}
++
++int64_t avra_engine_store_lying_ordered(void* p) {
++    Store* s = p;
++    if (s->lying_count) qsort(s->lying, (size_t)s->lying_count, sizeof(Lying), by_place);
++    return s->lying_count;
++}
++
++int64_t avra_engine_store_lying_high(void* p, int64_t i) { return ((Store*)p)->lying[i].high; }
++
++int64_t avra_engine_store_lying_low(void* p, int64_t i) { return ((Store*)p)->lying[i].low; }
++
++void avra_engine_store_lying_ended(void* p) {
++    Store* s = p;
++    free(s->lying);
++    s->lying = NULL;
++    s->lying_count = s->lying_room = 0;
++}
++
+ /* (high, low) kept through the sweep: 0, or -1 where no record of it is known. Nothing goes then until the index was read
+    again and what is kept told again; what is not known even so lies nowhere, so it has nothing to lose, and what asks
+    for it works it out again. */
+@@ -1740,6 +1794,9 @@
+     g->own = 0;
+     g->settled = 1;
+     if (r == 0) g->scanned = g->seen = g->length = segment_size(g);
++    int known = r == 0;
++    for (int64_t k = 0; k < n; k++) known &= s->segments[all[k].segment].marking >= s->segments[all[k].segment].scanned;
++    if (known) g->marking = g->length;
+     free(c.octets);
+     free(c.slots);
+     if (r != 0) return c.unread ? UNKEPT : REFUSED;
+diff --color -ru a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+--- a/packages/std-engine/src/frontier.av	2026-12-11 01:21:59
++++ b/packages/std-engine/src/frontier.av	2026-12-11 01:21:59
+@@ -400,8 +400,18 @@
+         true
+     }
+ 
++    /// `f` asked of each question of `asked`, in the order their traces' names lie in the store.
++    fn each_traced(asked: EngineHashes, f: fn(EngineHash)) {
++        let names = hashes()
++        asked.each((k) -> names.mark(traces_key(k)))
++        // a key is turned into its traces' name and back by the same words
++        self.store.each_name(names, (n) -> f(traces_key(n)))
++        names.freed()
++    }
++
+     /// Whether the traces of the question known as `key` are other than those marked in `reached`.
+     fn traces_moved(key: EngineHash, reached: EngineHashes) -> bool {
++        if !self.store.named_since(traces_key(key)) { return false }
+         let blob? = self.store.named(traces_key(key)) else { return false }
+         !reached.has(blob)
+     }
+@@ -446,7 +456,7 @@
+         let asked = hashes()
+         let held = hashes()
+         let answers = [self.frontier_reached(h!, reached, asked, held) ?? 0 for k in [frontier_key(name, layout), previous_key(name, layout)] for h in [self.store.named(k)] if h != null]
+-        asked.each((k) -> { let _ = self.traces_kept(k, held, reached) })
++        self.each_traced(asked, (k) -> { let _ = self.traces_kept(k, held, reached) })
+         let missing: Cell<int> = Cell.new(0)
+         reached.each((h) -> { if !self.store.recorded(h) { missing.set(missing.get() + 1) } })
+         let told = EngineFrontierTold {
+@@ -847,8 +857,9 @@
+         }
+         for k, a in e.every_held() { held_marked(k, a, self.reached, fresh, self.held) }
+         self.asked.each((k) -> { if e.traces_moved(k, self.reached) { self.traces_met(k) } })
+-        fresh
+-            .each(
++        e
++            .each_traced(
++                fresh,
+                 (k) -> {
+                     self.traces_met(k)
+                     self.asked.mark(k)
+diff --color -ru a/packages/std-engine/src/store/disk.av b/packages/std-engine/src/store/disk.av
+--- a/packages/std-engine/src/store/disk.av	2026-12-11 01:21:59
++++ b/packages/std-engine/src/store/disk.av	2026-12-11 01:21:59
+@@ -155,6 +155,23 @@
+ 
+     fn recorded(h: EngineHash) -> bool { avra_engine_store_recorded(self.live(), h.high, h.low) == 1 }
+ 
++    fn named_since(key: EngineHash) -> bool {
++        self.aside.named(key) != null || avra_engine_store_named_since(self.live(), key.high, key.low) == 1
++    }
++
++    fn each_name(names: EngineHashes, f: fn(EngineHash)) {
++        names.each((n) -> avra_engine_store_lying_told(self.live(), n.high, n.low))
++        for i in 0..avra_engine_store_lying_ordered(self.live()) {
++            f(
++                hash_of_words(
++                    avra_engine_store_lying_high(self.live(), i),
++                    avra_engine_store_lying_low(self.live(), i),
++                ),
++            )
++        }
++        avra_engine_store_lying_ended(self.live())
++    }
++
+     /// Where what is kept cannot be written again nothing more goes, and the job stops, saying so.
+     fn swept() -> EngineSwept {
+         self.confirmed.set({})
+@@ -328,6 +345,18 @@
+ extern fn avra_engine_store_contains(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_placed(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_kept_anew(s: ptr, high: int, low: int) -> int
++
++extern fn avra_engine_store_named_since(s: ptr, high: int, low: int) -> int
++
++extern fn avra_engine_store_lying_told(s: ptr, high: int, low: int)
++
++extern fn avra_engine_store_lying_ordered(s: ptr) -> int
++
++extern fn avra_engine_store_lying_high(s: ptr, at: int) -> int
++
++extern fn avra_engine_store_lying_low(s: ptr, at: int) -> int
++
++extern fn avra_engine_store_lying_ended(s: ptr)
+ extern fn avra_engine_store_leases_kept(s: ptr)
+ extern fn avra_engine_store_leases(s: ptr) -> int
+ extern fn avra_engine_store_lease_high(s: ptr, at: int) -> int
+diff --color -ru a/packages/std-engine/src/store/store.av b/packages/std-engine/src/store/store.av
+--- a/packages/std-engine/src/store/store.av	2026-12-11 01:21:59
++++ b/packages/std-engine/src/store/store.av	2026-12-11 01:21:59
+@@ -69,6 +69,12 @@
+     /// Whether a record of `h` stands here.
+     fn recorded(h: EngineHash) -> bool
+ 
++    /// Whether `key` was named, or may have been, since what is kept was told the time before this: no name read to say so.
++    fn named_since(key: EngineHash) -> bool
++
++    /// `f` asked of each of `names` in the order they lie here, so what is read of one lies by what is read of the next.
++    fn each_name(names: EngineHashes, f: fn(EngineHash))
++
+     /// One step of the sweep, taken beside every other store and waiting for none.
+     fn swept() -> EngineSwept
+ 
+@@ -231,6 +237,10 @@
+     fn looked() -> bool { true }
+ 
+     fn recorded(h: EngineHash) -> bool { self.contains(h) }
++
++    fn named_since(_key: EngineHash) -> bool { true }
++
++    fn each_name(names: EngineHashes, f: fn(EngineHash)) { names.each(f) }
+ 
+     fn swept() -> EngineSwept { EngineSwept.Stands }
+ 
+diff --color -ru a/packages/std-engine/src/tests/store_spec.av b/packages/std-engine/src/tests/store_spec.av
+--- a/packages/std-engine/src/tests/store_spec.av	2026-12-11 01:21:59
++++ b/packages/std-engine/src/tests/store_spec.av	2026-12-11 01:21:59
+@@ -1159,4 +1159,55 @@
+             },
+         )
+     }
++    then "disk: names are gone over in the order they were written, each once, one nobody wrote first" {
++        in_dir(
++            "lying",
++            (dir) -> {
++                let store = disk_store(dir)
++                let value = store.kept(octets(9))
++                let written = [hash("name ${i}".bytes()) for i in 0..50]
++                for n in written { store.name(n, value) }
++                let nobodys = hash("nobody's".bytes())
++                let met: Cell<List<EngineHash>> = Cell.new([])
++                store.each_name(hashes_of(written.concat([nobodys])), (n) -> met.push(n))
++                store.closed()
++                facts(
++                    {
++                        "nobody's first": met.get().first() == nobodys,
++                        "the rest as written": met.get().drop(1) == written,
++                    },
++                )
++            },
++        )
++    }
++    then "disk: a name is told written since only where one was, though what it names was written again" {
++        in_dir(
++            "since",
++            (dir) -> {
++                let names = [hash("name ${i}".bytes()) for i in 0..3]
++                let first = disk_store(dir)
++                let value = first.kept(octets(9))
++                for n in names.take(2) { first.name(n, value) }
++                let _ = first.kept(octets(5000))
++                first.closed()
++                let sweep = disk_store(dir)
++                let told = () -> [if sweep.named_since(n) { "since" } else { "not" } for n in names].join(" ")
++                let keep = hashes_of(names.concat([value]))
++                sweep.sweeping(0, COPY_MOST)
++                let began = told()
++                sweep.kept_through(keep)
++                mut steps = 0
++                while steps < 50 && !(sweep.swept() is .Moved) { steps = steps + 1 }
++                let again = told()
++                let beside = disk_store(dir)
++                beside.name(names[1], beside.kept(octets(7)))
++                beside.name(names[2], value)
++                sweep.refreshed()
++                let after = told()
++                beside.closed()
++                sweep.closed()
++                same("${began}, ${steps < 50}, ${again}, ${after}", "since since not, true, not not not, not since since")
++            },
++        )
++    }
+ }

@@ -1,0 +1,142 @@
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index d182946..9ff8f1d 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -186,7 +186,6 @@ impl AvraGeneratorAsk {
+ /// through the runner in force at once, and each answer is settled under its own ask — so asking one after finds it,
+ /// and an ask none of them named is worked out alone.
+ export fn generated_ahead(asks: List<AvraGeneratorAsk>) {
+-    if !generators_run() { return }
+     in_force().defined(AvraGeneratorAsk_made_definition())
+     let known = asks.distinct_by((a) -> AvraGeneratorAsk_made_question(a).key().spelled())
+     codes_ahead(calls_made(known))
+@@ -250,7 +249,9 @@ impl AvraPackage {
+ 
+     /// The generators every file a reader of the parts `parts` of this package reads asks, worked out at once before any
+     /// companion is read: asks are read from written files alone, so all are known first.
++    /// Nothing is read where no generator runs.
+     fn made_ahead(parts: List<AvraPart>) {
++        if !generators_run() { return }
+         generated_ahead(
+             [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f)],
+         )
+@@ -267,9 +268,9 @@ impl AvraPackage {
+     }
+ 
+     /// The written files a reader of the parts `parts` of this package reads of the package `p`: those parts of this one,
+-    /// another's files outside its tests.
++    /// another's library.
+     fn written_read(p: string, parts: List<AvraPart>) -> List<AvraSourceFile> {
+-        [f for part in if p == self.name { parts } else { [AvraPart.Package] } for f in AvraPackage { name: p }.written_in(part)]
++        if p == self.name { parts.flat_map(self.written_in) } else { AvraPackage { name: p }.library_written() }
+     }
+ 
+     /// What this package's written files hold, as one print: it moves where a text or a path of them does.
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 6cdd844..1cad29c 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -285,9 +285,9 @@ impl AvraPackage {
+     }
+ 
+     /// Places each package this one reaches where this run says it lies, nearest first: one its files import, where its
+-    /// manifest names it by a path, else a std package under `std_root`; then each of theirs, whether it was placed or
+-    /// stood there already, as a kept frontier places it — what it imports may have moved since. One nobody reached
+-    /// names a place for lies nowhere, wherever it lay before.
++    /// manifest names it by a path, else a std package under `std_root`; then each that one's library imports, whether it
++    /// was placed or stood there already, as a kept frontier places it — what it imports may have moved since. One nobody
++    /// reached names a place for lies nowhere, wherever it lay before.
+     fn place_reached(std_root: string?) {
+         mut met: Map<string, bool> = {}
+         met.set(self.name, true)
+@@ -298,7 +298,7 @@ impl AvraPackage {
+             for p in open {
+                 let here? = in_force().on_disk(p.file("")) else { continue }
+                 let rows = p.dependencies()
+-                for name in p.imported() {
++                for name in p.imported(p.name != self.name) {
+                     if met.has(name) { continue }
+                     let dir? = reached_dir(name, rows.get(name), here, std_root) else {
+                         nowhere.push(name)
+@@ -313,9 +313,9 @@ impl AvraPackage {
+         for name in nowhere { if !met.has(name) { in_force().unplaced(name) } }
+     }
+ 
+-    /// Each package a written file of this one imports, once.
++    /// Each package this one's written files — its library's alone where another package reaches it — import, once.
+     @question
+-    fn imported() -> List<string> { self.packages_imported(self.listed()) }
++    fn imported(reached: bool) -> List<string> { self.packages_imported(if reached { self.library_written() } else { self.listed() }) }
+ 
+     /// The files a caller names as this package's own that its sources' directory does not hold: an entry outside it.
+     @question
+@@ -357,7 +357,10 @@ impl AvraPackage {
+     /// What a program depending on this package reads of it: its sources but its tests and its `[bin]` — each a program
+     /// of its own — and their companions.
+     @question
+-    fn library() -> List<AvraSourceFile> { self.sources().filter((f) -> !in_tests(f.path()) && !self.is_bin(f.path())) }
++    fn library() -> List<AvraSourceFile> { self.with_companions(self.library_written()) }
++
++    /// The written files of this package's library: what a reader of it reads before any companion is made.
++    fn library_written() -> List<AvraSourceFile> { self.written_in(AvraPart.Package).filter((f) -> !self.is_bin(f.path())) }
+ 
+     /// Whether the file at `path` is the program the manifest's `[bin]` names.
+     fn is_bin(path: string) -> bool { self.bin_path() == path }
+diff --git a/packages/std-avra/src/tests/packages_spec.av b/packages/std-avra/src/tests/packages_spec.av
+index f44b629..cf21ebf 100644
+--- a/packages/std-avra/src/tests/packages_spec.av
++++ b/packages/std-avra/src/tests/packages_spec.av
+@@ -2,13 +2,13 @@
+ // instance are each lowered in the dependency, once in the engine whichever program asks, and two packages' private
+ // helpers of one name stay apart.
+ use @std.engine.engine.{Engine, engine}
+-use @std.engine.files.{EnginePlace}
++use @std.engine.files.{EnginePlace, file_text}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+ use @std.syntax.{head_named}
+ use @std.test.{same}
+ use items.{AvraSymbol}
+-use package.{AvraPackage, AvraSources, defining, reached_dir}
++use package.{AvraPackage, AvraPart, AvraSources, defining, reached_dir}
+ 
+ const LIB: AvraPackage = AvraPackage { name: "@x.lib" }
+ 
+@@ -467,6 +467,37 @@ spec "program — what a package reaches moves beneath one that stands" {
+     }
+ }
+ 
++/// Where `@w.deep` lies once a program of `@w.app` is placed, where the file `file` of the package `by` is all that imports it.
++fn placed_by(by: string, file: string) -> string {
++    let _ = gens_stood()
++    package_written(by, if by == "@w.app" { ["@w.gens"] } else { [] }, ["@w.gens=/w/gens", "@w.deep=/w/deep"])
++    let manifest = EnginePlace.Package(by).at("avra.toml")
++    ctx.engine.buffered(manifest, "${file_text(manifest)!}\n[bin]\npath = \"src/bin.av\"\n")
++    ctx.engine.buffered(EnginePlace.Package(by).at(file), "use @w.deep.m.{f}\n")
++    AvraPackage { name: by }.list(AvraSources { root: "src", paths: ["src/m.av", file] })
++    AvraPackage { name: "@w.app" }.place_reached(null)
++    where_lie(["@w.deep"])
++}
++
++spec "program — a package reached is its library" {
++    then "what a test or the program of a package reached imports is not placed; what its library imports is" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let library = placed_by("@w.gens", "src/more.av")
++        let test = placed_by("@w.gens", "src/tests/a_spec.av")
++        let bin = placed_by("@w.gens", "src/bin.av")
++        same("${library} ${test} ${bin}", "/w/deep - -")
++    }
++    then "what a test of the package built imports is placed" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(placed_by("@w.app", "src/tests/a_spec.av"), "/w/deep")
++    }
++    then "where no generator runs, no file is read for what it asks one" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        gens_stood().made_ahead([AvraPart.Package])
++        same("${ctx.engine.worked().filter(it.ends_with(".asks")).length}", "0")
++    }
++}
++
+ /// The package `@q/own` placed by its manifest's name and named as a `use` spells it: the name, the packages its
+ /// program stands in, its units and what it refuses.
+ fn own_program() -> string {

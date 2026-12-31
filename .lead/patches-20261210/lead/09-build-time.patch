@@ -1,0 +1,462 @@
+diff --git a/packages/avra2/src/commands/build.av b/packages/avra2/src/commands/build.av
+index f16f0dcbb6c..c0c5212d50b 100644
+--- a/packages/avra2/src/commands/build.av
++++ b/packages/avra2/src/commands/build.av
+@@ -50,7 +50,13 @@ fn worked_again(again: Cell<List<EngineQuestion>>, e: EngineEvent) {
+ }
+ 
+ /// The question `e` says was worked out; none where it was found standing.
+-fn worked_of(e: EngineEvent) -> EngineQuestion? { match e { .Worked(q, _micros, _own) -> q, .Found(_q) -> null } }
++fn worked_of(e: EngineEvent) -> EngineQuestion? {
++    match e {
++        .Worked(q, _spent, _own) -> q,
++        .Found(_q) -> null,
++        .Passed(_step, _spent, _own) -> null,
++    }
++}
+ 
+ /// Why `q` was worked out again: each read of its answer before that answers otherwise now.
+ fn said_why(q: EngineQuestion) {
+@@ -60,9 +66,11 @@ fn said_why(q: EngineQuestion) {
+ 
+ /// The time `e` says a query took, added to its query's.
+ fn spent_on(timed: Cell<Map<string, int>>, e: EngineEvent) {
+-    let micros = match e { .Worked(_q, m, _own) -> m, .Found(_q) -> 0 }
+-    let query = match e { .Worked(q, _micros, _own) -> q.query, .Found(q) -> q.query }
+-    if micros > 0 { timed.put(query, (timed.get().get(query) ?? 0) + micros) }
++    match e {
++        .Worked(q, spent, _own) -> timed.put(q.query, (timed.get().get(q.query) ?? 0) + spent.micros),
++        .Passed(step, spent, _own) -> timed.put(step, (timed.get().get(step) ?? 0) + spent.micros),
++        .Found(_q) -> null,
++    }
+ }
+ 
+ export command build {
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 66e8cab2006..132d0744eab 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -1,4 +1,4 @@
+-//! `avra3 <package> [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
++//! `avra3 <package> [--time] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
+ //! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+@@ -14,7 +14,9 @@ use @std.io.{env, read_text}
+ use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
++use @std.process.spent.{spent_by_now}
+ use @std.time.{secs, sleep}
++use times.{BuildTimes}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+@@ -45,6 +47,9 @@ fn made_shown(file: string) -> string {
+ /// `dir`, from the root where it is relative.
+ fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { joined_path(env("PWD") ?? ".", dir) } }
+ 
++/// The word that asks a build to say where its time and memory went.
++const TIME: string = "--time"
++
+ /// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+ const BUILT: string = "build"
+ 
+@@ -55,17 +60,27 @@ fn ran() -> int {
+     if argv().get(0) == COLLECT { return collected(true) }
+     if argv().get(0) == COLLECT_ASIDE { return collected(false) }
+     if argv().get(0) == VERIFY { return verified() }
+-    let dir = argv().get(0) ?? (env("AVRA_CWD") ?? ".")
++    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
++    let launched = spent_by_now()
++    times?.passed("the process started", launched)
++    let words = argv().filter(it != TIME)
++    let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
++    if times != null {
++        times!.passed("the store opened", spent_by_now().since(launched))
++        in_force().on_event((e) -> times!.heard(e))
++    }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+-    in_force().resumed(BUILT, root: absolute(dir))
+-    let answer = built(dir, std, if argv().get(1) == "--made" { argv().get(2) } else { null })
+-    in_force().kept_frontier(BUILT, root: absolute(dir))
++    in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
++    let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
++    in_force()
++        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
+     last_job_told()
+-    collect_aside()
++    in_force().step("the store's clean-up started aside", () -> collect_aside())
++    if times != null { eprintln(times!.told()) }
+     match answer {
+         .Ok(out) -> {
+             println(out)
+diff --git a/packages/avra3/src/times.av b/packages/avra3/src/times.av
+new file mode 100644
+index 00000000000..330ffac1ba4
+--- /dev/null
++++ b/packages/avra3/src/times.av
+@@ -0,0 +1,80 @@
++//! WHERE A BUILD'S TIME AND MEMORY GO: every step from the moment the system starts the process — its launch, the store
++//! opened, each question worked out, the link, what it keeps — each with its own time and how far it moved the memory
++//! held. Nothing here names a question: the engine tells each as it ends, so a new one is timed the day it is written.
++use @std.engine.events.{EngineEvent}
++use @std.process.spent.{ProcessSpent, spent_by_now}
++use @std.text.{pad_left}
++
++/// What a step spent of its own, over every time it ran.
++type BuildStep = { name: string, own: ProcessSpent, runs: int }
++
++/// The steps of this process so far, in the order each first ended, and how many answers were found standing.
++export type BuildTimes = { steps: Cell<Map<string, BuildStep>>, standing: Cell<int> }
++
++impl BuildTimes {
++    /// No step taken yet.
++    static fn none() -> BuildTimes { BuildTimes { steps: Cell.new({}), standing: Cell.new(0) } }
++
++    /// The step `name` ended, having spent `own`.
++    fn passed(name: string, own: ProcessSpent) {
++        let before = self.steps.get().get(name)
++        self
++            .steps
++            .put(
++                name,
++                BuildStep {
++                    name: name,
++                    own: if before == null { own } else { before!.own.plus(own) },
++                    runs: (before?.runs ?? 0) + 1,
++                },
++            )
++    }
++
++    /// What the engine did, counted.
++    fn heard(e: EngineEvent) {
++        match e {
++            .Worked(q, _spent, own) -> self.passed(q.query.split(":").last() ?? q.query, own),
++            .Passed(step, _spent, own) -> self.passed(step, own),
++            .Found(_q) -> self.standing.set(self.standing.get() + 1),
++        }
++    }
++
++    /// Every step, then what lies between them, then the whole.
++    fn told() -> string {
++        let whole = spent_by_now()
++        let steps = self.steps.get().values()
++        let between = steps.fold(whole, (left, s) -> left.since(s.own))
++        let least = steps.filter(it.own.micros < LEAST_SHOWN)
++        ["    time      memory   runs  step"]
++            .concat([row(s.own, s.runs, s.name) for s in steps if s.own.micros >= LEAST_SHOWN])
++            .concat(
++                [
++                    row(
++                        least.fold(NOTHING, (all, s) -> all.plus(s.own)),
++                        least.length,
++                        "steps under 0.1 ms, together",
++                    ),
++                    row(between, 1, "between the steps"),
++                    row(whole, 1, "the whole, ${self.standing.get()} answers found standing"),
++                ],
++            )
++            .join("\n")
++    }
++}
++
++/// The least time a step takes a row of its own for, in microseconds.
++const LEAST_SHOWN: int = 100
++
++const NOTHING: ProcessSpent = ProcessSpent { micros: 0, octets: 0 }
++
++/// One step's row.
++fn row(spent: ProcessSpent, runs: int, name: string) -> string {
++    "${pad_left(tenths(spent.micros, 1000), 8)} ms ${pad_left(tenths(spent.octets, 1048576), 7)} MB ${pad_left("${runs}", 6)}  ${name}"
++}
++
++/// `n` in units of `unit`, to one decimal.
++fn tenths(n: int, unit: int) -> string {
++    let whole = if n < 0 { 0 - n } else { n }
++    let t = (whole * 10 + unit / 2) / unit
++    "${if n < 0 && t > 0 { "-" } else { "" }}${t / 10}.${t % 10}"
++}
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index bfc1440a380..65fa2ee9536 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -8,6 +8,7 @@ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, Saved, saved_at, vi
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.store.{EnginePath, EnginePlaced, EngineStore, memory_store}
+ use @std.io.{env}
++use @std.process.spent.{ProcessSpent}
+ 
+ /// A question: its query, the hash of its code — none where no compiler answered it, and then what it answers is
+ /// never kept past this process — and its arguments' bytes.
+@@ -142,8 +143,8 @@ export type Engine = {
+     cycled: Cell<List<EngineHash>> = Cell.new([]),
+     /// Each fixpoint question a cycle met while it is worked out, and what it answers so far: met again, it answers that.
+     heads: Cell<Map<EngineHash, Bytes>> = Cell.new({}),
+-    /// The time of the questions worked out inside each question being worked out, innermost last.
+-    inner: Cell<List<int>> = Cell.new([]),
++    /// What was spent on what was worked out inside each question and step under way, innermost last.
++    inner: Cell<List<ProcessSpent>> = Cell.new([]),
+     /// Whether it is open: closed, it holds its store no more.
+     open: Cell<bool> = Cell.new(true),
+ }
+@@ -373,8 +374,7 @@ impl Engine {
+         let met = self.frames.get().find_index((f) -> f.key == key)
+         if met != null { return self.met_again(q, self.framed_route(met!)) }
+         self.done.push(q)
+-        self.inner.push(0)
+-        let began = micros_now()
++        let began = self.begun()
+         let before = (definition.stamp)(self, q.arguments)
+         let run = self.solved(q, definition)
+         let cycled = self.cycled.get().contains(key)
+@@ -386,28 +386,19 @@ impl Engine {
+             reads: run.reads,
+             rows: run.rows,
+             stamp: if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null },
+-            micros: micros_now() - began,
++            micros: self.spent_here().since(began).micros,
+             kept: run.kept,
+         }
+         let _ = self.store.kept(q.saved())
+         self.store.name(traces_key(key), self.store.kept(traces.with(trace).saved()))
+         if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: trace.answer }) }
+-        let own = self.own_time(trace.micros)
+-        self.told(EngineEvent.Worked(q, trace.micros, own))
+-        if traced() { eprintln("Q worked ${q.query} ${trace.micros} ${run.bytes.length} ${own}") }
++        let spent = self.spent_here().since(began)
++        let own = self.own_of(spent)
++        self.told(EngineEvent.Worked(q, spent, own))
++        if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
+         trace
+     }
+ 
+-    /// The own time of the question whose working out ends now, `micros` long: its time but the questions worked out
+-    /// inside it. Its frame is let go, and its time is the frame's around it.
+-    fn own_time(micros: int) -> int {
+-        let frames = self.inner.get()
+-        let around = frames.length - 1
+-        self.inner.set(frames.take(around))
+-        if around > 0 { self.inner.set_at(around - 1, frames[around - 1] + micros) }
+-        micros - (frames.last() ?? 0)
+-    }
+-
+     /// `q` asked again while it is worked out or its traces are checked: a cycle of the questions on `route`, from `q` to
+     /// the asker. Each answers its cycle value — `q` now, the rest as they finish or stand — or, where one declares none,
+     /// the cycle is a defect.
+diff --git a/packages/std-engine/src/events.av b/packages/std-engine/src/events.av
+index ecd1889d34e..20fc7f1bc8f 100644
+--- a/packages/std-engine/src/events.av
++++ b/packages/std-engine/src/events.av
+@@ -1,11 +1,14 @@
+ //! WHAT THE ENGINE DOES, AS IT HAPPENS: each question worked out and how long it took, each answered by a trace that held.
+ //! A command prints them, an editor draws them, and a build says where its time went from them alone.
++use @std.process.spent.{ProcessSpent, memory_held}
+ use @std.time.{now_ns}
+ 
+ /// One thing the engine did.
+ export enum EngineEvent {
+-    /// A question worked out, taking `micros` — the questions worked out inside it among them — `own` of it its own.
+-    Worked(question: EngineQuestion, micros: int, own: int)
++    /// A question worked out, taking `spent` — what was worked out inside it among it — `own` of it its own.
++    Worked(question: EngineQuestion, spent: ProcessSpent, own: ProcessSpent)
++    /// A step that is no question passed, taking `spent`, `own` of it its own.
++    Passed(step: string, spent: ProcessSpent, own: ProcessSpent)
+     /// A question answered by a trace that held, nothing run.
+     Found(question: EngineQuestion)
+ }
+@@ -14,9 +17,43 @@ impl Engine {
+     /// `listen` told every event from now on.
+     fn on_event(listen: fn(EngineEvent)) { self.listeners.push(listen) }
+ 
++    /// What `work` answers, told as the step `name`: a part of what this process does that is no question, taking time and
++    /// memory as one does.
++    fn step<T>(name: string, work: fn() -> T) -> T {
++        let began = self.begun()
++        let made = work()
++        let spent = self.spent_here().since(began)
++        self.told(EngineEvent.Passed(name, spent, self.own_of(spent)))
++        made
++    }
++
++    /// A question or a step begun: what was spent by now, and nothing yet inside it.
++    fn begun() -> ProcessSpent {
++        self.inner.push(NOTHING_SPENT)
++        self.spent_here()
++    }
++
++    /// What was spent by now; its memory read only where one listens.
++    fn spent_here() -> ProcessSpent {
++        ProcessSpent {
++            micros: now_ns() / 1000,
++            octets: if self.listeners.get().is_empty() { 0 } else { memory_held() },
++        }
++    }
++
++    /// What the question or step ending now spent of its own: `spent` but what was worked out inside it. Its frame is let
++    /// go, and all it spent is the frame's around it.
++    fn own_of(spent: ProcessSpent) -> ProcessSpent {
++        let frames = self.inner.get()
++        let around = frames.length - 1
++        self.inner.set(frames.take(around))
++        if around > 0 { self.inner.set_at(around - 1, frames[around - 1].plus(spent)) }
++        spent.since(frames.last() ?? NOTHING_SPENT)
++    }
++
+     /// Every listener told `e`.
+     fn told(e: EngineEvent) { for listen in self.listeners.get() { listen(e) } }
+ }
+ 
+-/// Now, in microseconds, as the engine times what it works out.
+-fn micros_now() -> int { now_ns() / 1000 }
++/// What a question or step spent before anything was worked out inside it.
++const NOTHING_SPENT: ProcessSpent = ProcessSpent { micros: 0, octets: 0 }
+diff --git a/packages/std-engine/src/tests/engine_spec.av b/packages/std-engine/src/tests/engine_spec.av
+index c6aec51a8c7..78c702b02ad 100644
+--- a/packages/std-engine/src/tests/engine_spec.av
++++ b/packages/std-engine/src/tests/engine_spec.av
+@@ -187,8 +187,9 @@ spec "engine — answers kept by what they read" {
+                 (ev) -> said
+                     .push(
+                         match ev {
+-                            .Worked(q, _micros, _own) -> "worked ${q.query}",
++                            .Worked(q, _spent, _own) -> "worked ${q.query}",
+                             .Found(q) -> "found ${q.query}",
++                            .Passed(step, _spent, _own) -> "passed ${step}",
+                         },
+                     ),
+             )
+@@ -202,8 +203,9 @@ spec "engine — answers kept by what they read" {
+         e
+             .on_event(
+                 (ev) -> match ev {
+-                    .Worked(_q, micros, own) -> times.push([micros, own]),
++                    .Worked(_q, spent, own) -> times.push([spent.micros, own.micros]),
+                     .Found(_q) -> times.push([]),
++                    .Passed(_step, _spent, _own) -> times.push([]),
+                 },
+             )
+         let _ = reported(e, "a")
+@@ -213,6 +215,26 @@ spec "engine — answers kept by what they read" {
+             "4 worked, none below zero: true, own times add up: true",
+         )
+     }
++    then "a step is told as a question is, and what is worked out inside it is none of its own" {
++        world().set({"a": "fig"})
++        let e = opened(memory_store())
++        let steps: Cell<List<List<int>>> = Cell.new([])
++        let asked: Cell<int> = Cell.new(0)
++        e
++            .on_event(
++                (ev) -> match ev {
++                    .Passed(_step, spent, own) -> steps.push([spent.micros, own.micros]),
++                    .Worked(_q, _spent, own) -> asked.set(asked.get() + own.micros),
++                    .Found(_q) -> asked.set(asked.get()),
++                },
++            )
++        let made = e.step("all of it", () -> reported(e, "a"))
++        let only = steps.get()[0]
++        same(
++            "${steps.length} step, its answer the question's: ${made == reported(e, "a")}, all but its own is the questions': ${only[0] - only[1] == asked.get()}",
++            "1 step, its answer the question's: true, all but its own is the questions': true",
++        )
++    }
+     then "an audit holds every honest answer, and names one that read what it never declared" {
+         world().set({"a": "fig"})
+         let store = memory_store()
+diff --git a/packages/std-process/src/c/std_process.c b/packages/std-process/src/c/std_process.c
+index dd8757826bb..ae31dae6b4d 100644
+--- a/packages/std-process/src/c/std_process.c
++++ b/packages/std-process/src/c/std_process.c
+@@ -853,3 +853,53 @@ int64_t avra_proc_jobs_given(int64_t count) {
+     }
+     return given;
+ }
++
++/* ── This process ─────────────────────────────────────────────────
++   How long ago the system started it, in microseconds — so the time before its first statement counts — and how many
++   octets of memory are its own now. 0 where the system does not say. */
++#if defined(__APPLE__)
++#include <libproc.h>
++#include <mach/mach.h>
++#include <sys/time.h>
++
++int64_t avra_proc_self_age_micros(void) {
++    struct proc_bsdinfo b;
++    struct timeval now;
++    if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &b, sizeof b) != (int)sizeof b || gettimeofday(&now, NULL) != 0) return 0;
++    return ((int64_t)now.tv_sec - (int64_t)b.pbi_start_tvsec) * 1000000 + ((int64_t)now.tv_usec - (int64_t)b.pbi_start_tvusec);
++}
++
++int64_t avra_proc_self_octets(void) {
++    task_vm_info_data_t v;
++    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
++    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return 0;
++    return (int64_t)v.phys_footprint;
++}
++#else
++#include <time.h>
++
++int64_t avra_proc_self_age_micros(void) {
++    long long started = 0;
++    char line[1024];
++    FILE* f = fopen("/proc/self/stat", "r");
++    if (!f) return 0;
++    size_t n = fread(line, 1, sizeof line - 1, f);
++    fclose(f);
++    line[n] = 0;
++    /* the name may hold any character, so the fields are counted from its last `)`: the start is the 20th after it */
++    const char* at = strrchr(line, ')');
++    for (int field = 0; at && field < 20; field++) at = strchr(at + 1, ' ');
++    struct timespec up;
++    if (!at || sscanf(at, "%lld", &started) != 1 || clock_gettime(CLOCK_BOOTTIME, &up) != 0) return 0;
++    return (int64_t)up.tv_sec * 1000000 + up.tv_nsec / 1000 - (int64_t)started * 1000000 / sysconf(_SC_CLK_TCK);
++}
++
++int64_t avra_proc_self_octets(void) {
++    long long whole = 0, held = 0, shared = 0;
++    FILE* f = fopen("/proc/self/statm", "r");
++    if (!f) return 0;
++    int read = fscanf(f, "%lld %lld %lld", &whole, &held, &shared);
++    fclose(f);
++    return read == 3 ? (int64_t)(held - shared) * sysconf(_SC_PAGESIZE) : 0;
++}
++#endif
+diff --git a/packages/std-process/src/spent.av b/packages/std-process/src/spent.av
+new file mode 100644
+index 00000000000..dbe0e8422ab
+--- /dev/null
++++ b/packages/std-process/src/spent.av
+@@ -0,0 +1,28 @@
++//! WHAT THIS PROCESS HAS SPENT: its time since the system started it, so what runs before its first statement counts, and
++//! the memory that is its own.
++
++/// Time gone and memory held, at one moment or between two.
++export type ProcessSpent = { micros: int, octets: int }
++
++impl ProcessSpent {
++    /// What was spent since `earlier`: memory given back counts below zero.
++    fn since(earlier: ProcessSpent) -> ProcessSpent {
++        ProcessSpent { micros: self.micros - earlier.micros, octets: self.octets - earlier.octets }
++    }
++
++    /// This and `other`, spent one after the other.
++    fn plus(other: ProcessSpent) -> ProcessSpent {
++        ProcessSpent { micros: self.micros + other.micros, octets: self.octets + other.octets }
++    }
++}
++
++/// What this process has spent by now.
++export fn spent_by_now() -> ProcessSpent {
++    ProcessSpent { micros: avra_proc_self_age_micros(), octets: memory_held() }
++}
++
++/// The octets of memory that are this process's own now.
++export fn memory_held() -> int { avra_proc_self_octets() }
++
++extern fn avra_proc_self_age_micros() -> int
++extern fn avra_proc_self_octets() -> int

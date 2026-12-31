@@ -1,0 +1,881 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+new file mode 100644
+index 00000000000..2a035833a76
+--- /dev/null
++++ b/packages/avra3/src/image.av
+@@ -0,0 +1,284 @@
++//! THE IMAGE OF A PROGRAM: the binary a build leaves, a question of the engine like any other. It reads everything the
++//! link does — the manifests, each unit's object, the C beside the program, the runtime, the words and the libraries they
++//! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
++//! replaced or written over is linked again.
++use @std.avra.{AvraBuilt, AvraUnit}
++use @std.avra.code_hash.{AvraRecording}
++use @std.avra.package.{AvraPackage, MANIFEST}
++use @std.c.{CLinkage, CPackage, CWay}
++use @std.c.clang.{Clang}
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{engine, in_force}
++use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
++use @std.engine.marks.{input, question}
++use @std.io.{env, identity, make_dirs, renamed, write_text}
++use @std.native.{Body, Lowered, emit_modes, memory, units_kept, unreached_dropped}
++use @std.path.{joined_path}
++use @std.process.{Streams, cmd, this_program}
++use @std.program.saved_derive.{Saved}
++use @std.toml.{TomlValue, parse_toml}
++use objects.{UnitObject, objects_of, this_build}
++
++/// Why a program has no image.
++@Encoded
++@Saved
++export enum ImageRefusal {
++    /// Its own source is refused, as a reader reads it.
++    Refused(said: string)
++    /// The build stopped at something no source says.
++    Stopped(why: string)
++}
++
++impl ImageRefusal {
++    /// What is said of it.
++    fn told() -> string { match self { .Refused(said) -> said, .Stopped(why) -> why } }
++
++    /// What its source is refused for; none where no source says it.
++    fn refused() -> string? { match self { .Refused(said) -> said, .Stopped(_) -> null } }
++}
++
++/// A unit as a link reads it: its name and its object.
++@Encoded
++@Saved
++export type ImageUnit = { name: string, object: UnitObject }
++
++/// What a link reads of a program: its units in the order it reaches them, its entry last, and the packages it stands
++/// in, whose C it links.
++@Encoded
++@Saved
++type ImageParts = { units: List<ImageUnit>, packages: List<string> }
++
++/// THE IMAGE of the program the package `package` names, and where it stands: linked beside there and moved over it, so a
++/// binary standing there is replaced, never written through.
++@question
++export fn image(package: string) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package)) }
++
++/// The objects and the packages a link of `package`'s program reads, apart from the link: a binary gone is linked again
++/// from what stands, and an edit that compiles alike links nothing.
++@question
++fn image_parts(package: string) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package)) }
++
++/// `made`, asked again the next run where it is a stop: what would lift one is nothing it read.
++fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
++    let stops = match made { .Ok(_) -> false, .Err(why) -> why.refused() == null }
++    if stops { let _ = this_build() }
++    made
++}
++
++fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
++    let me = AvraPackage { name: package }
++    let bin? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
++    // what generators make is worked out at once; the program reads each answer it needs of it
++    in_force().vouched(() -> me.made_ahead(bin))
++    let program = me.recorded_program(bin, stopped(recording(package))?)
++    if !program.refused.is_empty() { fail ImageRefusal.Refused(program.refused.map(it.placed(program.homes)).join("\n")) }
++    let _ = emitter()
++    let l = memory(lowered(program))
++    let names = l.fns.concat([l.entry]).map(it.name)
++    let objects = stopped(objects_of(l))?
++    ImageParts {
++        units: [ImageUnit { name: names[i], object: o } for i, o in objects],
++        packages: program.packages(),
++    }
++}
++
++/// What emits a unit: which compiler this is, and the ways its environment has it emit.
++@Encoded
++type Emitter = { compiler: int?, modes: int }
++
++/// What emits a unit here, read for what runs on cores whose code no question hears.
++@input
++fn emitter() -> Emitter { Emitter { compiler: identity(this_program().path), modes: emit_modes() } }
++
++/// `r`, its failure a stop.
++fn stopped<T>(r: Result<T, string>) -> Result<T, ImageRefusal> { match r { .Ok(t) -> .Ok(t), .Err(why) -> .Err(ImageRefusal.Stopped(why)) } }
++
++/// The program as the back end reads it.
++fn lowered(program: AvraBuilt) -> Lowered {
++    Lowered {
++        fns: program.units.map(body_of),
++        entry: body_of(program.entry) with { name: "main" },
++        externs: program.host_rows(),
++        statics: program.statics(),
++    }
++}
++
++/// A unit as the back end reads a body: its seats the first registers, read by their layouts.
++fn body_of(u: AvraUnit) -> Body {
++    Body {
++        name: u.symbol.spelled(),
++        gives: null,
++        ins: u.ins,
++        layouts: u.layouts,
++        seats: u.seats,
++        answer: u.answer,
++    }
++}
++
++/// `package`'s program linked from its parts, each package's C and words, and the runtime.
++fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
++    let parts = image_parts(package)?
++    let build = EnginePlace.Package(package).at(BUILD)
++    let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
++    let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
++    let out = joined_path(dir, package)
++    let objects = [stopped(o.placed())? for o in parts.units.map(it.object)]
++    let _ = stopped(link(out, objects, stopped(link_words(parts.packages))?))?
++    let _ = write_text("${out}.units", units_listed(parts.units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
++    let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
++    in_force().left(at)
++    .Ok(at)
++}
++
++/// The program's units but its entry, a line each, in the order it reaches them: what a build says it linked.
++fn units_listed(units: List<ImageUnit>) -> string { units.take(units.length - 1).map(it.name + "\n").join("") }
++
++/// Where a package's image stands, below where it lies.
++const BUILD: string = "build"
++
++/// The binary at `out` linked from `objects`, then `words`: what a link is, whole.
++fn link(out: string, objects: List<string>, words: List<string>) -> Result<string, string> {
++    let clang = match Clang.found(CWay {}) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
++    let args = ["-w", unreached_dropped(), "-o", "${out}.next", listed(objects, out)?]
++        .concat(units_kept())
++        .concat(words)
++    let ran = (cmd(clang.tool, args) with { streams: Streams.Inherited }).run()
++    match ran {
++        .Ok(_) -> {},
++        .Err(e) -> { fail "clang failed linking `${out}`: ${e.describe().message}" },
++    }
++    let _ = renamed("${out}.next", out) catch { fail "`${out}` could not be replaced" }
++    .Ok(out)
++}
++
++/// The response file clang reads `objects` from, each quoted on a line of its own beside `out`, named as clang takes it
++/// (`@path`): a program's objects outrun an argument list.
++fn listed(objects: List<string>, out: string) -> Result<string, string> {
++    let at = "${out}.objects"
++    let _ = write_text(at, objects.map((o) -> "\"${o}\"").join("\n")) catch { fail "`${at}` could not be written" }
++    .Ok("@${at}")
++}
++
++/// What a program standing in `packages` links past its objects: each package's C, the runtime, then each package's words.
++fn link_words(packages: List<string>) -> Result<List<string>, string> {
++    let archives = [a for p in packages for a in archive(p)?]
++    let words = [w for p in packages for w in manifest_words(p)?]
++    .Ok(archives.concat([runtime_archive()?]).concat(words))
++}
++
++/// The runtime's C, archived as every program links it.
++fn runtime_archive() -> Result<string, string> {
++    match runtime_c().library(CLinkage.Linked) {
++        .Ok(lib) -> .Ok(lib.path),
++        .Err(e) -> .Err("the runtime's C did not build: ${e.describe().message}"),
++    }
++}
++
++/// The name the runtime's C is placed under.
++export const RUNTIME: string = "@avra/runtime"
++
++fn runtime_c() -> CPackage { CPackage { name: RUNTIME, way: CWay { include: ["."] }, directories: ["", "host"] } }
++
++/// The archive of the package `p`'s own C, where it has any.
++fn archive(p: string) -> Result<List<string>, string> {
++    let c = CPackage {
++        name: p,
++        way: CWay { include: filled(p, "include")?, defines: filled(p, "defines")? },
++    }
++    if c.units().is_empty() { return .Ok([]) }
++    match c.library(CLinkage.Linked) {
++        .Ok(lib) -> .Ok([lib.path]),
++        .Err(e) -> .Err("the C of `${p}` did not build: ${e.describe().message}"),
++    }
++}
++
++/// What the package `p`'s manifest links into every program that reaches it, each file a library may be found as read.
++fn manifest_words(p: string) -> Result<List<string>, string> {
++    let search = filled(p, "search")?
++    let libs = filled(p, "libs")?
++    for d in search { for l in libs { for s in LIBRARY_SUFFIXES { let _ = file_standing(EnginePlace.Machine.at("${d}/lib${l}${s}")) } } }
++    .Ok(["-L${d}" for d in search].concat(["-l${l}" for l in libs]))
++}
++
++/// What a library's file may end in where a link looks for one.
++const LIBRARY_SUFFIXES: List<string> = [".tbd", ".dylib", ".so", ".a"]
++
++/// What the package `p`'s manifest gives `key` under `[section]`.
++fn manifest_value(p: string, section: string, key: string) -> TomlValue? {
++    let text = file_text(EnginePlace.Package(p).at(MANIFEST)) ?? ""
++    parse_toml(text).entries.find(it.section == section && it.key == key)?.value
++}
++
++/// The list the package `p`'s manifest gives `key` under `[link]`.
++fn rows(p: string, key: string) -> List<string> {
++    let v? = manifest_value(p, "link", key) else { return [] }
++    match v { .Strs(items) -> items, rest -> [] }
++}
++
++/// The text the package `p`'s manifest gives `key` under `[section]`.
++fn manifest_text(p: string, section: string, key: string) -> string? {
++    let v? = manifest_value(p, section, key) else { return null }
++    match v { .Str(s) -> s, rest -> null }
++}
++
++/// The list the package `p`'s manifest gives `key` under `[link]`, each `${NAME}` filled and a word that fills to
++/// nothing dropped; refused where a hole is filled by nothing.
++fn filled(p: string, key: string) -> Result<List<string>, string> {
++    .Ok([w for x in rows(p, key) for w in [hole_filled(x, p, key)?] if !w.is_empty()])
++}
++
++/// `word`, of the package `p`'s manifest under `key`, with its first `${NAME}` filled, then the rest.
++fn hole_filled(word: string, p: string, key: string) -> Result<string, string> {
++    let opens = word.index_of("\${")
++    if opens < 0 { return .Ok(word) }
++    let closes = word.index_of("}")
++    let value = hole_value(word.substring(opens + 2, closes), p, key)?
++    let rest = hole_filled(word.substring(closes + 1, word.length), p, key)?
++    .Ok(word.substring(0, opens) + value + rest)
++}
++
++/// What the hole `name` of the package `p`'s manifest under `key` is filled by: the runtime's hot leaves, which this
++/// build makes; any other, the environment — refused where nothing sets it.
++fn hole_value(name: string, p: string, key: string) -> Result<string, string> {
++    if name == HOT_LEAVES { return hot_leaves() }
++    let set? = environment(name) else { fail "the manifest of `${p}` names `\${${name}}` under `[link] ${key}`, and nothing sets it" }
++    .Ok(set)
++}
++
++/// What the environment sets `name` to: asked each run, so a build under another setting is another build.
++@input
++fn environment(name: string) -> string? { env(name) }
++
++/// THE RUNTIME'S HOT LEAVES, as bitcode a compiler embeds to inline into what it emits: `avra_hot.c`, made by the clang
++/// of the LLVM this build links, which reads the bitcode alike. Its path — refused where that clang makes none, so no
++/// compiler is built without them.
++fn hot_leaves() -> Result<string, string> {
++    let prefix? = environment(LLVM_PREFIX) else { fail "the runtime's hot leaves are made by the clang of `\${${LLVM_PREFIX}}`, and nothing sets it" }
++    let c = CPackage {
++        name: RUNTIME,
++        way: CWay { include: ["."], bitcode: true, clang: joined_path(prefix, "bin/clang") },
++    }
++    match c.unit(HOT_LEAVES_FILE).object() {
++        .Ok(o) -> .Ok(o.path),
++        .Err(e) -> .Err("the runtime's hot leaves did not build: ${e.describe().message}"),
++    }
++}
++
++/// The hole a manifest names the runtime's hot leaves by, and the file of the runtime that holds them.
++const HOT_LEAVES: string = "AVRA_HOT_LEAVES"
++
++const HOT_LEAVES_FILE: string = "avra_hot.c"
++
++/// The variable that names where the LLVM this build links stands.
++const LLVM_PREFIX: string = "LLVM_PREFIX"
++
++
++/// Whether the program of the package `p` records the code each question runs — `[build] records = "ran"` — holding the
++/// runtime's C where it does; refused where no C stands there.
++fn recording(p: string) -> Result<AvraRecording, string> {
++    if manifest_text(p, "build", "records") != "ran" { return .Ok(AvraRecording.Off) }
++    let runtime = runtime_c()
++    let empty = runtime.unfilled()
++    if empty != null { fail empty!.describe().message }
++    .Ok(AvraRecording.On(runtime.held()))
++}
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 1eca944a11b..7f696a8550e 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -1,53 +1,39 @@
+ //! `avra3 <package> [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
+ //! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
+-use @std.avra.{AvraBuilt, AvraUnit}
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+-use @std.avra.code_hash.{AvraRecording}
+ use @std.avra.types.{PRELUDE}
+ use @std.avra.generated.{generating, refusal_told}
+ use generators.{STD_ROOT, runner}
+-use @std.c.{CLinkage, CPackage, CWay}
+ use @std.engine.engine.{Engine, engine, in_force}
+-use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{disk_store, machine_store}
+ use @std.cli.{argv}
+-use @std.io.{env, make_dirs, read_text, renamed, write_text}
+-use @std.native.{Body, Lowered, memory, units_kept, unreached_dropped}
+-use objects.{objects_of}
++use @std.io.{env, read_text}
++use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+ use @std.time.{secs, sleep}
+-use @std.toml.{TomlValue, parse_toml}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     let manifest = read_text(joined_path(dir, MANIFEST)) catch ""
+     let name? = manifest_named(manifest) else { fail "`${dir}` holds no manifest naming a package" }
+-    let bin? = row(manifest, "bin", "path") else { fail "`${name}` names no `[bin] path`" }
+     let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, "std-prelude"))
+     let me = AvraPackage.lying_at(name, dir)
++    in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
+     me.place_reached(std)
+     if shown != null { return .Ok(made_shown(shown!)) }
+-    me.made_ahead(bin)
+-    let program = me.recorded_program(bin, recording(manifest, std)?)
+-    if !program.refused.is_empty() {
+-        let said = program.refused.map((s) -> s.placed(program.homes)).join("\n")
+-        refusal_told(said)
+-        fail said
++    match image(me.name) {
++        .Ok(at) -> .Ok(in_force().on_disk(at)!),
++        .Err(why) -> {
++            refusal_told(why.refused())
++            .Err(why.told())
++        },
+     }
+-    let build = joined_path(dir, "build")
+-    let _ = make_dirs(build) catch { fail "`${build}` could not be made" }
+-    let out = linked(program, objects_of(memory(lowered(program)))?, joined_path(build, name), std)?
+-    let _ = write_text("${out}.units", units_listed(program)) catch { fail "`${out}.units` could not be written" }
+-    out
+ }
+ 
+-/// Each unit the program links, a line each, in the order it reaches them: what a build says it linked.
+-fn units_listed(program: AvraBuilt) -> string { program.units.map(it.symbol.spelled() + "\n").join("") }
+-
+ /// What the annotations of the file `file`, written `<package>/<path>`, make: its companions' text, as one.
+ fn made_shown(file: string) -> string {
+     let at = file.index_of("/")
+@@ -55,164 +41,12 @@ fn made_shown(file: string) -> string {
+         .made_text(AvraSourceFile.Written(file.substring(at + 1, file.length)))
+ }
+ 
+-/// The program as the back end reads it.
+-fn lowered(program: AvraBuilt) -> Lowered {
+-    Lowered {
+-        fns: program.units.map(body_of),
+-        entry: body_of(program.entry) with { name: "main" },
+-        externs: program.host_rows(),
+-        statics: [s for u in [program.entry].concat(program.units) for s in u.statics].distinct_by(it.name),
+-    }
+-}
+-
+-/// A unit as the back end reads a body: its seats the first registers, read by their layouts.
+-fn body_of(u: AvraUnit) -> Body {
+-    Body {
+-        name: u.symbol.spelled(),
+-        gives: null,
+-        ins: u.ins,
+-        layouts: u.layouts,
+-        seats: u.seats,
+-        answer: u.answer,
+-    }
+-}
+-
+-/// The binary at `out`, linked from `objects`, each package's C and words, and the runtime: linked beside it and moved
+-/// over it, so a binary standing there is replaced, never written through.
+-fn linked(program: AvraBuilt, objects: List<string>, out: string, std: string) -> Result<
+-    string,
+-    string,
+-> {
+-    let packages = program.packages()
+-    let runtime = runtime_archive(joined_path(joined_path(std, ".."), "runtime"))?
+-    let archives = [a for p in packages for a in archive(p)?]
+-    let words = [w for p in packages for w in link_words(p)?]
+-    let clang = tool("clang") catch { fail "no `clang` on the PATH" }
+-    let ran = Command {
+-        tool: clang,
+-        args: ["-w", unreached_dropped(), "-o", "${out}.next"]
+-            .concat([listed(objects, out)?])
+-            .concat(units_kept())
+-            .concat(archives)
+-            .concat([runtime])
+-            .concat(words),
+-        env: Env.Inherit([]),
+-        streams: Streams.Inherited,
+-    }
+-        .run()
+-    match ran {
+-        .Ok(_) -> match renamed("${out}.next", out) {
+-            .Ok(at) -> .Ok(at),
+-            .Err(_) -> .Err("`${out}` could not be replaced"),
+-        },
+-        .Err(e) -> .Err("clang failed linking `${out}`: ${e.describe().message}"),
+-    }
+-}
+-
+-/// The response file clang reads `objects` from, each quoted on a line of its own beside `out`, named as clang takes it
+-/// (`@path`): a program's objects outrun an argument list.
+-fn listed(objects: List<string>, out: string) -> Result<string, string> {
+-    let at = "${out}.objects"
+-    let _ = write_text(at, objects.map((o) -> "\"${o}\"").join("\n")) catch { fail "`${at}` could not be written" }
+-    .Ok("@${at}")
+-}
+-
+-/// The runtime's C at `dir`, archived as every program links it.
+-fn runtime_archive(dir: string) -> Result<string, string> {
+-    match runtime_c(dir).library(CLinkage.Linked) {
+-        .Ok(lib) -> .Ok(lib.path),
+-        .Err(e) -> .Err("the runtime's C did not build: ${e.describe().message}"),
+-    }
+-}
+-
+ /// `dir`, from the root where it is relative.
+ fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { joined_path(env("PWD") ?? ".", dir) } }
+ 
+ /// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+ const BUILT: string = "build"
+ 
+-/// The name the runtime's C is placed under.
+-const RUNTIME: string = "@avra/runtime"
+-
+-/// The archive of the package `p`'s own C, where it has any.
+-fn archive(p: string) -> Result<List<string>, string> {
+-    let c = CPackage {
+-        name: p,
+-        way: CWay { include: filled(p, "include")?, defines: filled(p, "defines")? },
+-    }
+-    if c.units().is_empty() { return .Ok([]) }
+-    match c.library(CLinkage.Linked) {
+-        .Ok(lib) -> .Ok([lib.path]),
+-        .Err(e) -> .Err("the C of `${p}` did not build: ${e.describe().message}"),
+-    }
+-}
+-
+-/// What the package `p`'s manifest links into every program that reaches it.
+-fn link_words(p: string) -> Result<List<string>, string> {
+-    .Ok(["-L${d}" for d in filled(p, "search")?].concat(["-l${l}" for l in filled(p, "libs")?]))
+-}
+-
+-/// The list the package `p`'s manifest gives `key` under `[link]`.
+-fn rows(p: string, key: string) -> List<string> {
+-    let dir? = in_force().on_disk(EnginePlace.Package(p).at("")) else { return [] }
+-    let text = read_text(joined_path(dir, MANIFEST)) catch ""
+-    let e? = parse_toml(text).entries.find(it.section == "link" && it.key == key) else { return [] }
+-    match e.value { .Strs(items) -> items, rest -> [] }
+-}
+-
+-/// The text a manifest gives `key` under `[section]`.
+-fn row(text: string, section: string, key: string) -> string? {
+-    let e? = parse_toml(text).entries.find(it.section == section && it.key == key) else { return null }
+-    match e.value { .Str(s) -> s, rest -> null }
+-}
+-
+-/// The list the package `p`'s manifest gives `key` under `[link]`, each `${NAME}` filled and a word that fills to
+-/// nothing dropped; refused where a hole is filled by nothing.
+-fn filled(p: string, key: string) -> Result<List<string>, string> {
+-    .Ok([w for x in rows(p, key) for w in [hole_filled(x, p, key)?] if !w.is_empty()])
+-}
+-
+-/// `word`, of the package `p`'s manifest under `key`, with its first `${NAME}` filled, then the rest.
+-fn hole_filled(word: string, p: string, key: string) -> Result<string, string> {
+-    let opens = word.index_of("\${")
+-    if opens < 0 { return .Ok(word) }
+-    let closes = word.index_of("}")
+-    let value = hole_value(word.substring(opens + 2, closes), p, key)?
+-    let rest = hole_filled(word.substring(closes + 1, word.length), p, key)?
+-    .Ok(word.substring(0, opens) + value + rest)
+-}
+-
+-/// What the hole `name` of the package `p`'s manifest under `key` is filled by: the runtime's hot leaves, which this
+-/// build makes; any other, the environment — refused where nothing sets it.
+-fn hole_value(name: string, p: string, key: string) -> Result<string, string> {
+-    if name == HOT_LEAVES { return hot_leaves() }
+-    let set? = env(name) else { fail "the manifest of `${p}` names `\${${name}}` under `[link] ${key}`, and nothing sets it" }
+-    .Ok(set)
+-}
+-
+-/// THE RUNTIME'S HOT LEAVES, as bitcode a compiler embeds to inline into what it emits: `avra_hot.c`, made by the clang
+-/// of the LLVM this build links, which reads the bitcode alike. Its path — refused where that clang makes none, so no
+-/// compiler is built without them.
+-fn hot_leaves() -> Result<string, string> {
+-    let prefix? = env(LLVM_PREFIX) else { fail "the runtime's hot leaves are made by the clang of `\${${LLVM_PREFIX}}`, and nothing sets it" }
+-    let c = CPackage {
+-        name: RUNTIME,
+-        way: CWay { include: ["."], bitcode: true, clang: joined_path(prefix, "bin/clang") },
+-    }
+-    match c.unit(HOT_LEAVES_FILE).object() {
+-        .Ok(o) -> .Ok(o.path),
+-        .Err(e) -> .Err("the runtime's hot leaves did not build: ${e.describe().message}"),
+-    }
+-}
+-
+-/// The hole a manifest names the runtime's hot leaves by, and the file of the runtime that holds them.
+-const HOT_LEAVES: string = "AVRA_HOT_LEAVES"
+-
+-const HOT_LEAVES_FILE: string = "avra_hot.c"
+-
+-/// The variable that names where the LLVM this build links stands.
+-const LLVM_PREFIX: string = "LLVM_PREFIX"
+-
+ /// The package at the first argument, else here, built over the store kept beside it, the store's own job started
+ /// aside after: its status. `--collect` runs that job here instead, saying what it did; `--collect-aside` runs it saying
+ /// nothing, as a build starts it.
+@@ -322,19 +156,3 @@ const COLLECT_ASIDE: string = "--collect-aside"
+ const STORE: string = "engine3"
+ 
+ exit(Exit.Code(ran()))
+-
+-/// The runtime's C at `dir`, placed.
+-fn runtime_c(dir: string) -> CPackage {
+-    in_force().place(RUNTIME, dir)
+-    CPackage { name: RUNTIME, way: CWay { include: ["."] }, directories: ["", "host"] }
+-}
+-
+-/// Whether the program the manifest `manifest` names records the code each question runs — `[build] records = "ran"`
+-/// — holding the runtime's C beside `std` where it does; refused where no C stands there.
+-fn recording(manifest: string, std: string) -> Result<AvraRecording, string> {
+-    if row(manifest, "build", "records") != "ran" { return .Ok(AvraRecording.Off) }
+-    let runtime = runtime_c(joined_path(joined_path(std, ".."), "runtime"))
+-    let empty = runtime.unfilled()
+-    if empty != null { fail empty!.describe().message }
+-    .Ok(AvraRecording.On(runtime.held()))
+-}
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index 4979196d1c6..1d18f143820 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -1,12 +1,12 @@
+ //! A PROGRAM'S OBJECTS, ONE A UNIT: each unit's module is written as bitcode and named by it, and its object is a
+ //! question of the engine answered by a blob of its store. A unit whose code did not change is named alike, so its
+ //! object is compiled once and found every build after; an edit of one fn compiles one object.
+-use @std.c.{BuildTarget, this_run}
++use @std.c.{BuildTarget}
+ use @std.engine.drafts.{draft_of}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{in_force}
+-use @std.engine.hash.{hash, hash_of_words}
+-use @std.engine.marks.{question}
++use @std.engine.hash.{EngineHash, hash, hash_of_words}
++use @std.engine.marks.{input, question}
+ use @std.io.{env, exists, make_dirs, read_bytes, removed_tree, renamed, this_process}
+ use @std.ir.{Ins}
+ use @std.native.{
+@@ -23,6 +23,7 @@ use @std.native.{
+ use @std.path.{joined_path}
+ use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
+ use @std.program.saved_derive.{Saved}
++use @std.time.{now_ns}
+ 
+ /// The level a unit's object is optimized at.
+ const OPT: int = 2
+@@ -35,20 +36,40 @@ type ModulePrint = { high: int, low: int }
+ /// A unit's object, as the blob of the engine's store it is.
+ @Encoded
+ @Saved
+-type UnitObject = { high: int, low: int }
++export type UnitObject = { high: int, low: int }
++
++impl UnitObject {
++    /// The blob it is.
++    fn blob() -> EngineHash { hash_of_words(self.high, self.low) }
++
++    /// It placed as a file of its own: its path.
++    fn placed() -> Result<string, string> {
++        match in_force().placed(self.blob()) {
++            .At(at) -> .Ok(at.of),
++            .Unheld -> .Err("the store holds no object ${self.blob().spelled()}"),
++            .Unwritten -> .Err("the object ${self.blob().spelled()} could not be placed"),
++            .Unleased(why) -> .Err("the object ${self.blob().spelled()} is held by no lease: ${why}"),
++        }
++    }
++}
+ 
+-/// The program `l`'s objects, one a unit and one its entry, each placed as a file of its own: every unit's bitcode
++/// The program `l`'s objects, one a unit and one its entry: every unit's bitcode
+ /// written across the machine's cores and named, the objects not kept yet compiled as many at once as may run.
+-export fn objects_of(l: Lowered) -> Result<List<string>, string> {
++export fn objects_of(l: Lowered) -> Result<List<UnitObject>, string> {
+     let ix = emit_index(l)
+     let modules = [Owned.At([p], false) for p in 0..l.fns.length].concat([Owned.At([], true)])
+     let _ = staging()
+     across(modules.length, (at) -> drafted(l, ix, modules[at], at) == null)
+     let prints = [printed(l, ix, modules[at], at)? for at in 0..modules.length]
+-    let _ = in_force().all_asked(prints.map(unit_object_question(it)), processes_at_once())
+-    let placed = [placed_object(unit_object(p)?)? for p in prints]
++    in_force().worked_ahead(prints.map(unit_object_question(it)), processes_at_once())
++    let asked: Cell<List<Result<UnitObject, string>>> = Cell.new([])
++    // each object's bitcode stands for this build alone, so its question is never one another reads: the asker vouches
++    // it read what the bitcode is made of, and holds the object itself
++    in_force().vouched(() -> asked.set(prints.map(unit_object(it))))
++    let made = [o? for o in asked.get()]
++    for o in made { in_force().kept_too(o.blob()) }
+     let _ = removed_tree(staging())
+-    placed
++    made
+ }
+ 
+ /// `count` turns run across as many processes as the machine's budget lends, each turn taken by the first one free.
+@@ -159,22 +180,20 @@ fn unit_object(print: ModulePrint) -> Result<UnitObject, string> {
+     let object = draft_of("unit.o")
+     let failure = object_of_bitcode(bitcode_at(print), object, OPT, BuildTarget.Host)
+     if failure != null {
+-        let _ = this_run()
++        let _ = this_build()
+         fail failure!
+     }
+     let blob? = in_force().kept_draft(object) else {
+-        let _ = this_run()
++        let _ = this_build()
+         fail "the object at `${object}` was not kept"
+     }
+     UnitObject { high: blob.high, low: blob.low }
+ }
+ 
+-/// The object `o` placed as a file of its own: its path.
+-fn placed_object(o: UnitObject) -> Result<string, string> {
+-    match in_force().placed(hash_of_words(o.high, o.low)) {
+-        .At(at) -> .Ok(at.of),
+-        .Unheld -> .Err("the store holds no object ${hash_of_words(o.high, o.low).spelled()}"),
+-        .Unwritten -> .Err("the object ${hash_of_words(o.high, o.low).spelled()} could not be placed"),
+-        .Unleased(why) -> .Err("the object ${hash_of_words(o.high, o.low).spelled()} is held by no lease: ${why}"),
+-    }
++/// A number no other build gives, so what reads it is asked again by the next one: what a stop reads, since what would
++/// lift it is nothing it read.
++@input
++export fn this_build() -> int {
++    // LICENSED input.clock: a number no other build gives, read only by what must never be kept
++    now_ns()
+ }
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index c75052e8f99..187c49d6076 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -527,11 +527,17 @@ impl Engine {
+     /// One kept outside every question is held by nothing.
+     fn kept(bytes: Bytes) -> EngineHash {
+         let h = self.store.kept(bytes)
+-        let frame? = self.frames.get().last() else { return h }
+-        frame.kept.push(h)
++        self.kept_too(h)
+         h
+     }
+ 
++    /// The blob `h`, kept by another question, held by the question asking too: its answer names it, so it stands while
++    /// that answer does, whoever lets the other go.
++    fn kept_too(h: EngineHash) {
++        let frame? = self.frames.get().last() else { return }
++        frame.kept.push(h)
++    }
++
+     /// The blob `h` as a file of its own, for a tool that reads files, leased to this process until `placed_released`; or
+     /// why it is none.
+     fn placed(h: EngineHash) -> EnginePlaced { self.store.placed(h) }
+diff --git a/packages/std-engine/src/files.av b/packages/std-engine/src/files.av
+index 2e69c5a59ba..9f5defe7cdb 100644
+--- a/packages/std-engine/src/files.av
++++ b/packages/std-engine/src/files.av
+@@ -5,7 +5,7 @@
+ //! finds the stamp unmoved reads nothing.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+-use @std.io.{exists, is_dir, list_dir, read_bytes, read_text, stamp}
++use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, stamp}
+ use @std.meta.{code_hash}
+ 
+ /// Where files lie: a package, wherever this machine places it, or the machine's own file system.
+@@ -48,6 +48,10 @@ type EngineFileText = { text: string? }
+ @Encoded
+ type EngineFileOctets = { octets: Bytes? }
+ 
++/// Which file a question found standing: its identity, or none where no file stands.
++@Encoded
++type EngineFileStanding = { identity: int? }
++
+ /// What a listing of a directory found: its entries in byte order, or none where no directory stands.
+ @Encoded
+ type EngineListing = { entries: List<EngineEntry>? }
+@@ -61,6 +65,9 @@ const FILE_TEXT: string = "@std/engine file text"
+ /// The query a file's octets are asked by.
+ const FILE_OCTETS: string = "@std/engine file octets"
+ 
++/// The query which file stands at a path is asked by.
++const FILE_STANDING: string = "@std/engine file standing"
++
+ /// The query a directory's listing is asked by.
+ const DIR_LISTING: string = "@std/engine directory listing"
+ 
+@@ -70,6 +77,7 @@ export fn file_inputs() -> List<EngineDefinition> {
+         located_input(FILE_TEXT, (path) -> EngineFileText { text: text_at(path) }.saved()),
+         located_input(FILE_OCTETS, (path) -> EngineFileOctets { octets: octets_at(path) }.saved()),
+         located_input(DIR_LISTING, (path) -> EngineListing { entries: listing_at(path) }.saved()),
++        standing_input(),
+     ]
+ }
+ 
+@@ -86,6 +94,24 @@ fn located_input(query: string, read: fn(string?) -> Bytes) -> EngineDefinition
+     }
+ }
+ 
++/// The input `FILE_STANDING`: which file stands at a location, told by its identity however young it is, and never by a
++/// pin: what a build left is no part of what a release holds.
++fn standing_input() -> EngineDefinition {
++    EngineDefinition {
++        query: FILE_STANDING,
++        code: code_hash(standing_coded),
++        input: true,
++        run: (e, arguments) -> EngineFileStanding {
++            identity: of_located(arguments, (at) -> e.identity_of(at)),
++        }
++            .saved(),
++        stamp: (e, arguments) -> of_located(arguments, (at) -> e.identity_of(at) ?? ABSENT),
++    }
++}
++
++/// What `FILE_STANDING` reads back, apart from what the other inputs do: a location from its arguments, and its answer.
++fn standing_coded(arguments: Bytes, answer: Bytes) -> bool { located(arguments) != null && EngineFileStanding.from_saved(answer) != null }
++
+ /// The location an input's arguments name: none where they read back as none.
+ fn located(arguments: Bytes) -> EngineLocation? { EngineLocation.from_saved(arguments) }
+ 
+@@ -137,10 +163,23 @@ export fn file_octets(at: EngineLocation) -> Bytes? { EngineFileOctets.from_save
+ /// The entries of the directory at `at` in the engine in force, in byte order; none where no directory stands.
+ export fn dir_entries(at: EngineLocation) -> List<EngineEntry>? { EngineListing.from_saved(asked(located_question(DIR_LISTING, at)))!.entries }
+ 
++/// WHICH FILE STANDS at `at` in the engine in force, as a number no other file or version of it wears; none where none
++/// does: what a question reads of a file a tool opens for it, or of one it leaves behind (`left`).
++export fn file_standing(at: EngineLocation) -> int? { EngineFileStanding.from_saved(asked(standing_question(at)))!.identity }
++
++fn standing_question(at: EngineLocation) -> EngineQuestion { EngineQuestion { query: FILE_STANDING, code: code_hash(standing_coded), arguments: at.saved() } }
++
+ /// The question the input `query` is asked by of `at`.
+ fn located_question(query: string, at: EngineLocation) -> EngineQuestion { EngineQuestion { query: query, code: files_code(), arguments: at.saved() } }
+ 
+ impl Engine {
++    /// THE FILE AT `at` LEFT BY THE QUESTION ASKING, which wrote it whole just now: that question's answer holds while
++    /// that very file stands, and is worked out again where it is gone, replaced or written over.
++    fn left(at: EngineLocation) {
++        self.changed([standing_question(at).key()])
++        let _ = self.asked(standing_question(at))
++    }
++
+     /// The file at `at` holds `text`, as an editor's buffer says, whatever the disk holds: what read it is let go.
+     fn buffered(at: EngineLocation, text: string) { self.set(located_question(FILE_TEXT, at), EngineFileText { text: text }.saved()) }
+ 
+@@ -179,6 +218,9 @@ impl Engine {
+     /// every file of the machine.
+     fn pinned(package: string, by: string) { self.pins.put(package, by) }
+ 
++    /// The identity of the file standing at `at`; none where none does.
++    fn identity_of(at: EngineLocation) -> int? { identity(self.on_disk(at)?) }
++
+     /// The stamp of what stands at `at`: its package's pin where it is pinned, else the disk's, `ABSENT` where nothing
+     /// stands; none where its package is not placed.
+     fn stamp_of(at: EngineLocation) -> int? {
+diff --git a/packages/std-engine/src/tests/left_spec.av b/packages/std-engine/src/tests/left_spec.av
+new file mode 100644
+index 00000000000..93feeb326c2
+--- /dev/null
++++ b/packages/std-engine/src/tests/left_spec.av
+@@ -0,0 +1,102 @@
++// A question that leaves a file behind answers for that very file: it holds while the file stands as it was left, and
++// works again where it is gone, replaced, written over or asked of another checkout.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
++use @std.engine.files.{EnginePlace, file_standing}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.io.{exists, make_dirs, removed_tree, renamed, this_process, write_text}
++use @std.test.{same}
++use @std.time.{now_ms}
++
++@Encoded
++type Text = { text: string }
++
++/// This run's own directory, removed after each case.
++once fn run_base() -> string { "/tmp/avra-left-${this_process()}-${now_ms()}" }
++
++/// The question that writes `words` at `out` in the package `p`, and answers them.
++fn press(words: string) -> EngineQuestion { EngineQuestion { query: "press", code: "1", arguments: Text { text: words }.saved() } }
++
++fn definitions() -> List<EngineDefinition> {
++    [
++        EngineDefinition {
++            query: "press",
++            code: "1",
++            input: false,
++            run: (e, arguments) -> {
++                let at = EnginePlace.Package("p").at("out")
++                let _ = write_text("${e.on_disk(at)!}.next", Text.from_saved(arguments)!.text)
++                let _ = renamed("${e.on_disk(at)!}.next", e.on_disk(at)!)
++                e.left(at)
++                arguments
++            },
++        },
++    ]
++}
++
++/// `words` pressed at `root` by a new engine over `store` that resumes what the last one there held: whether it worked.
++fn pressed(store: EngineMemoryStore, root: string, words: string) -> string {
++    let _ = make_dirs(root)
++    ctx engine = Engine.opened(store, definitions())
++    ctx.engine.resumed("press", root)
++    ctx.engine.place("p", root)
++    let _ = asked(press(words))
++    ctx.engine.kept_frontier("press", root)
++    if ctx.engine.worked().contains("press") { "pressed" } else { "held" }
++}
++
++/// What two presses of `first` then `then_words` do, `between` run on the file the first left.
++fn twice(first: string, then_words: string, between: fn(string)) -> string {
++    let store = memory_store()
++    let root = "${run_base()}/one"
++    let a = pressed(store, root, first)
++    between("${root}/out")
++    let b = pressed(store, root, then_words)
++    let stands = exists("${root}/out")
++    let _ = removed_tree(run_base())
++    "${a}, ${b}, ${if stands { "stands" } else { "gone" }}"
++}
++
++spec "files — a file a question leaves" {
++    then "nothing moved, so it is held, however young the file" { same(twice("a", "a", (_at) -> {}), "pressed, held, stands") }
++    then "a file deleted is left again" { same(twice("a", "a", (at) -> { let _ = removed_tree(at) }), "pressed, pressed, stands") }
++    then "a file written over is left again" { same(twice("a", "a", (at) -> { let _ = write_text(at, "b") }), "pressed, pressed, stands") }
++    then "a file replaced by one holding the same is left again" {
++        same(
++            twice(
++                "a",
++                "a",
++                (at) -> {
++                    let _ = write_text("${at}.copy", "a")
++                    let _ = renamed("${at}.copy", at)
++                },
++            ),
++            "pressed, pressed, stands",
++        )
++    }
++    then "a reverted ask is left again: what stands is the other's" {
++        let store = memory_store()
++        let root = "${run_base()}/revert"
++        let said = [pressed(store, root, w) for w in ["a", "b", "a", "a"]].join(", ")
++        let _ = removed_tree(run_base())
++        same(said, "pressed, pressed, pressed, held")
++    }
++    then "another checkout over one store leaves its own, and neither undoes the other" {
++        let store = memory_store()
++        let said = [pressed(store, "${run_base()}/${c}", "a") for c in ["one", "two", "one", "two"]].join(", ")
++        let _ = removed_tree(run_base())
++        same(said, "pressed, pressed, held, held")
++    }
++    then "what stood before is never read for what was just left" {
++        let root = "${run_base()}/before"
++        let _ = make_dirs(root)
++        let _ = write_text("${root}/out", "old")
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx.engine.place("p", root)
++        let before = file_standing(EnginePlace.Package("p").at("out"))
++        let _ = asked(press("new"))
++        let after = file_standing(EnginePlace.Package("p").at("out"))
++        let _ = removed_tree(run_base())
++        same("${before != null && after != null && before != after}", "true")
++    }
++}

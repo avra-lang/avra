@@ -1,0 +1,252 @@
+diff --color -ruN nt-base/packages/avra3/src/times.av nt/packages/avra3/src/times.av
+--- nt-base/packages/avra3/src/times.av	2026-12-10 13:55:54
++++ nt/packages/avra3/src/times.av	2026-12-10 14:15:00
+@@ -48,6 +48,13 @@
+         ["    time      memory   runs  step"]
+             .concat([row(s.own, s.runs, s.name) for s in steps if s.own.micros >= LEAST_SHOWN])
+             .concat(
++                [row(
++                    ProcessSpent { micros: v.own_micros, octets: 0 },
++                    1,
++                    "a value made once, inside the steps above: ${v.name}",
++                ) for v in made_once() if v.own_micros >= LEAST_MADE],
++            )
++            .concat(
+                 [
+                     row(
+                         least.fold(NOTHING, (all, s) -> all.plus(s.own)),
+@@ -65,6 +72,9 @@
+ /// The least time a step takes a row of its own for, in microseconds.
+ const LEAST_SHOWN: int = 100
+ 
++/// The least time making a value once takes a row of its own for, in microseconds.
++const LEAST_MADE: int = 500
++
+ const NOTHING: ProcessSpent = ProcessSpent { micros: 0, octets: 0 }
+ 
+ /// One step's row.
+@@ -78,3 +88,13 @@
+     let t = (whole * 10 + unit / 2) / unit
+     "${if n < 0 && t > 0 { "-" } else { "" }}${t / 10}.${t % 10}"
+ }
++
++/// A value this process made once — a const no constant folds to, a `once fn` — and what making it took of its own.
++type MadeOnce = { name: string, own_micros: int }
++
++/// Every value this process has made once, in the order each was made.
++fn made_once() -> List<MadeOnce> { [MadeOnce { name: avra_once_name(i), own_micros: avra_once_own_ns(i) / 1000 } for i in 0..avra_once_count()] }
++
++extern fn avra_once_count() -> int
++extern fn avra_once_own_ns(at: int) -> int
++extern fn avra_once_name(at: int) -> string
+diff --color -ruN nt-base/packages/std-avra/src/package.av nt/packages/std-avra/src/package.av
+--- nt-base/packages/std-avra/src/package.av	2026-12-10 14:14:59
++++ nt/packages/std-avra/src/package.av	2026-12-10 14:15:00
+@@ -404,7 +404,7 @@
+     fn head(file: AvraSourceFile) -> List<AvraFace> {
+         let words = grammars_declared(self.text(file))
+         [i.face for _at, t in self.item_texts(file, words) for i in self.signature(t, words).items]
+-            .concat(if is_spec(file) { [lent([])] } else { [] })
++            .concat(tests_lent(file))
+     }
+ 
+     /// What a file of specs reads without writing a `use`: each name the package of tests passes on, but one the file
+@@ -1454,7 +1454,10 @@
+ 
+     /// Each package the file `file` of this package imports, once: an edit that moves no import asks no reader again.
+     @question
+-    fn packages_named(file: AvraSourceFile) -> List<string> { [i! for f in self.head(file) for i in [f.import?.package] if i != null].distinct() }
++    fn packages_named(file: AvraSourceFile) -> List<string> {
++        [i! for f in self.item_faces(file).flatten().concat(tests_lent(file)) for i in [f.import?.package] if i != null]
++            .distinct()
++    }
+ 
+     /// Whether the definition `d` of this package holds a collect `in closure`: what it gathers is the program's.
+     @question
+@@ -2555,6 +2558,9 @@
+ 
+ /// Whether `file` is a written file of specs.
+ export fn is_spec(file: AvraSourceFile) -> bool { file.made_by() == null && file.path().ends_with(SPEC_ENDING) }
++
++/// What the file `file` reads of the package of tests without writing it, no name taken: none but for a file of specs.
++fn tests_lent(file: AvraSourceFile) -> List<AvraFace> { if is_spec(file) { [lent([])] } else { [] } }
+ 
+ /// The `use` of the names `names` of the package of tests a file of specs reads unwritten.
+ fn lent(names: List<string>) -> AvraFace {
+diff --color -ruN nt-base/packages/std-bits/src/bits.av nt/packages/std-bits/src/bits.av
+--- nt-base/packages/std-bits/src/bits.av	2026-12-10 13:55:54
++++ nt/packages/std-bits/src/bits.av	2026-12-10 14:15:00
+@@ -1,8 +1,10 @@
+ //! A SET OF SMALL INTEGERS AS BITS: member `k` is bit `k & 63` of word `k >> 6`, so asking is a shift and a mask, and
+ //! a union, an intersection or a difference of sets of `n` members costs `n / 64` word operations however full they
+ //! are. The members read back in order, every empty word and empty octet skipped.
++use @std.engine.encoding.{Encoded}
+ 
+ /// A set of the integers below its width, a bit each.
++@Encoded
+ export type BitSet = { words: List<int> }
+ 
+ /// The empty set of integers below `width`.
+diff --color -ruN nt-base/packages/std-syntax/src/atn.av nt/packages/std-syntax/src/atn.av
+--- nt-base/packages/std-syntax/src/atn.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/atn.av	2026-12-10 14:15:00
+@@ -1,16 +1,19 @@
+ //! THE RULES AS ONE MACHINE: an augmented transition network, derived from the resolved steps — states joined by token
+ //! edges, empty edges and rule calls (a call goes to the rule's start and returns to the state after it). Prediction
+ //! simulates it on the real tokens (ALL(*), FRONT_END §21), so a choice reads exactly as far as its branches differ.
++use @std.engine.encoding.{Encoded}
+ use lexicon.{SyntaxTokenId}
+ use set.{SyntaxSet}
+ use steps.{SyntaxRuleId, SyntaxStep}
+ 
+ /// An edge: what it reads — a token kind, `EMPTY`, or a rule call (`CALL` less the rule) — and where it goes; for a
+ /// call, `to` is the state the call returns to.
++@Encoded
+ export type SyntaxEdge = { reads: int, to: int }
+ 
+ /// The network: each state's edges; whether each reads a token; the rule each rule's stop state ends, -1 for another;
+ /// each rule's start and the states its callers return to; and each decision's branches, as the state each begins at.
++@Encoded
+ export type SyntaxAtn = {
+     edges: List<List<SyntaxEdge>>,
+     reading: List<bool>,
+diff --color -ruN nt-base/packages/std-syntax/src/automaton.av nt/packages/std-syntax/src/automaton.av
+--- nt-base/packages/std-syntax/src/automaton.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/automaton.av	2026-12-10 14:15:00
+@@ -1,12 +1,14 @@
+ //! THE LEXICON'S AUTOMATON: every pattern of a language compiled into ONE deterministic automaton over byte classes, so
+ //! lexing reads one table entry a byte and never tries a pattern at a place. Its longest match and its ties are the
+ //! patterns' own: the longest token wins, and of two as long, the earlier kind — a literal before a declared token.
++use @std.engine.encoding.{Encoded}
+ use lexicon.{SyntaxTokenId}
+ use pattern.{SyntaxPattern}
+ use set.{set_of}
+ 
+ /// The automaton: each byte's class; for each state, the state each class leads to, row by row; whether each state
+ /// accepts, and the kind it accepts. State 0 is the dead state — nothing goes on from it — and lexing starts at 1.
++@Encoded
+ export type SyntaxDfa = {
+     classes: List<int>,
+     width: int,
+diff --color -ruN nt-base/packages/std-syntax/src/layout.av nt/packages/std-syntax/src/layout.av
+--- nt-base/packages/std-syntax/src/layout.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/layout.av	2026-12-10 14:15:00
+@@ -3,6 +3,7 @@
+ //! law is read off the rules: a bracket is a sequence opened and closed by literals; it is quiet where no break stands
+ //! at its own depth; a token goes on where no sequence can end right after it, or where it joins two parts — never
+ //! where it closes a bracket, though it joins too (`>` both compares and closes `List<int>`).
++use @std.engine.encoding.{Encoded}
+ use lexicon.{SyntaxLexed, SyntaxLexicon, SyntaxTokenId}
+ use parser.{SyntaxParser}
+ use set.{SyntaxSet}
+@@ -11,6 +12,7 @@
+ /// Per token kind: the closer an opener pairs with (-1 for none), whether an opener's contents hold no break at their
+ /// own depth, whether a line cannot end on the kind, whether a line can begin with it, and whether a deeper line
+ /// beginning with it goes on with the line before (the offside rule).
++@Encoded
+ export type SyntaxLayout = { closers: List<int>, quiet: List<bool>, goes_on: List<bool>, begins: List<bool>, deepens: List<bool> }
+ 
+ /// The layout `rules` over `lex` say: brackets, their quiet, and the tokens a line goes on after — none where the
+diff --color -ruN nt-base/packages/std-syntax/src/lexicon.av nt/packages/std-syntax/src/lexicon.av
+--- nt-base/packages/std-syntax/src/lexicon.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/lexicon.av	2026-12-10 14:15:00
+@@ -12,6 +12,7 @@
+ 
+ /// Every kind of token a language has: its literals first, so a literal wins a tie with a pattern (`true` is no name),
+ /// then its declared tokens' kinds; past those, the unknown byte and the end of the source.
++@Encoded
+ export type SyntaxLexicon = {
+     names: List<string>,
+     patterns: List<SyntaxPattern>,
+@@ -36,6 +37,7 @@
+ 
+ /// What a kind does to the holes of an interpolated text: nothing, opens one, goes on with its text after one and opens
+ /// the next, or ends its text.
++@Encoded
+ export enum SyntaxRole {
+     Plain
+     Opens
+@@ -145,6 +147,7 @@
+ }
+ 
+ /// A `balanced` token by its kind: the literal opening it, the one closing it, and the words it stands after.
++@Encoded
+ export type SyntaxRaw = { kind: SyntaxTokenId, open: SyntaxTokenId, close: SyntaxTokenId, after: List<SyntaxTokenId> }
+ 
+ /// The `balanced` token kind `k`'s row is, its literals found among `literals`; none for any other row.
+diff --color -ruN nt-base/packages/std-syntax/src/parser.av nt/packages/std-syntax/src/parser.av
+--- nt-base/packages/std-syntax/src/parser.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/parser.av	2026-12-10 14:15:00
+@@ -1,6 +1,7 @@
+ //! THE PARSER, DERIVED: a language's declaration made a lexicon and resolved rules, run by deciding on one token at a
+ //! time. It never stops: a token a rule wanted and didn't find is an `Error` node saying what was expected, and the
+ //! parse goes on, so every source — however broken — comes back as a tree that prints it again.
++use @std.engine.encoding.{Encoded}
+ use @std.graph.{reach}
+ use green.{SyntaxKind, SyntaxTree, cell}
+ use layout.{SyntaxLayout, layout_of}
+@@ -23,6 +24,7 @@
+ 
+ /// A language's parser: its lexicon, its rules resolved, the line law they say, and the network its decisions are
+ /// made in, with what they learned when it was made.
++@Encoded
+ export type SyntaxParser = {
+     lexicon: SyntaxLexicon,
+     rules: List<SyntaxStep>,
+diff --color -ruN nt-base/packages/std-syntax/src/pattern.av nt/packages/std-syntax/src/pattern.av
+--- nt-base/packages/std-syntax/src/pattern.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/pattern.av	2026-12-10 14:15:00
+@@ -1,6 +1,8 @@
+ //! A TOKEN'S PATTERN: what bytes make one token, as a value the lexer reads — never an expression to re-parse.
++use @std.engine.encoding.{Encoded}
+ 
+ /// What bytes make one token.
++@Encoded
+ export enum SyntaxPattern {
+     /// Exactly these bytes.
+     Exact(text: string)
+diff --color -ruN nt-base/packages/std-syntax/src/predict.av nt/packages/std-syntax/src/predict.av
+--- nt-base/packages/std-syntax/src/predict.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/predict.av	2026-12-10 14:15:00
+@@ -5,6 +5,7 @@
+ //! into, before their closure — so naming one sorts a handful; its closure is worked out once, when it is first left,
+ //! from closures remembered per configuration. A language's decisions are walked a few states deep when it is compiled
+ //! — every ambiguity met there is said to its author — and that much of the automaton ships, laid out flat.
++use @std.engine.encoding.{Encoded}
+ use @std.bits.{BitSet, bits_of}
+ use atn.{CALL, EMPTY, SyntaxAtn}
+ 
+@@ -13,6 +14,7 @@
+ /// `-(branch + 2)`, or `UNKNOWN` where it was not taken; each decision's first state, or its branch; each
+ /// return stack's top, the stack below and how deep it is, stack `i + 1` at `i` (0 is the empty stack); and each
+ /// ambiguity met, as its decision, the two branches and the tokens that reach it.
++@Encoded
+ export type SyntaxLook = {
+     kernels: List<List<int>>,
+     table: List<int>,
+diff --color -ruN nt-base/packages/std-syntax/src/steps.av nt/packages/std-syntax/src/steps.av
+--- nt-base/packages/std-syntax/src/steps.av	2026-12-10 13:55:54
++++ nt/packages/std-syntax/src/steps.av	2026-12-10 14:15:00
+@@ -1,5 +1,6 @@
+ //! A RULE RESOLVED: its shape with every literal and name made a token kind or a rule, and every place a choice is made
+ //! given the set of tokens that can start each way on — so the parser decides by looking at one token, never by trying.
++use @std.engine.encoding.{Encoded}
+ use lexicon.{SyntaxTokenId}
+ use set.{SyntaxSet, no_kinds, one_kind, set_of}
+ use shape.{SyntaxShape, SyntaxTier}
+@@ -8,6 +9,7 @@
+ export alias SyntaxRuleId = int
+ 
+ /// A shape resolved. Each set is what can start the way it guards.
++@Encoded
+ export enum SyntaxStep {
+     Token(id: SyntaxTokenId)
+     /// A rule called, `call` numbering the place among every call the rules make: where its network returns to.
+@@ -44,6 +46,7 @@
+ }
+ 
+ /// An operator read as several tokens standing side by side, nothing between: their kinds, and its tier.
++@Encoded
+ export type SyntaxJoin = { kinds: List<int>, tier: int }
+ 
+ /// The names a shape resolves against: each token kind's, by its kind, and the rules'.

@@ -1,0 +1,344 @@
+avra-8sb5.10.317: an instance is judged by its component's check. Over the runner's commits (lane, base 5057c537fe).
+Shown: j1 (same file, another file) refused rightly. Red: any export syntax, since std-syntax's check calls derived methods and a tool's build runs no generator.
+Waits on: a tool's build runs any generator but those being built for it (the chain handed down), or WORK's tools as questions.
+
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 9d1345b3b6..f88450bebd 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -248,11 +248,15 @@ impl AvraPackage {
+     @question
+     fn made(file: AvraSourceFile) -> List<AvraGenerated> { self.asks(file).map(it.ask.made()) }
+ 
+-    /// The generators every file a reader of the parts `parts` of this package reads asks, worked out at once before any
+-    /// companion is read: asks are read from written files alone, so all are known first.
++    /// What judging each instance the file `file` judges says, in the order it asks them.
++    @question
++    fn judged(file: AvraSourceFile) -> List<AvraGenerated> { self.judges(file).map(it.ask.made()) }
++
++    /// The generators every file a reader of the parts `parts` of this package reads asks, its instances' judges among
++    /// them, worked out at once before any companion is read: asks are read from written files alone, so all are known first.
+     fn made_ahead(parts: List<AvraPart>) {
+         generated_ahead(
+-            [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f)],
++            [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f).concat(AvraPackage { name: p }.judges(f))],
+         )
+     }
+ 
+@@ -298,10 +302,11 @@ impl AvraPackage {
+             ask: self.asked(file, s, n, text.substring(i.span.from, i.span.to)) with { types: self.types_reached(file, i.face) },
+         } for at, i in items if i.face.annotated && i.face.instance == null for n in generators_named(i.face.marks) if self.generator(file, s, n)]
+             .concat(
+-                [AvraItemAsk {
+-                    at: at,
+-                    ask: self.declares_asked(file, n!, text.substring(i.span.from, i.span.to)),
+-                } for at, i in items if i.face.instance != null && self.instances_declare(file, s, i.face.instance!) for n in [i.face.declared.name] if n != null],
++                self
++                    .instances_asking(file, DECLARES)
++                    .map(
++                        (a) -> a with { ask: a.ask with { answer: avra_head(DIRECTIVE, META, ""), call: AvraGeneratorCall.Member(DECLARES) } },
++                    ),
+             )
+             .concat(
+                 [AvraItemAsk {
+@@ -311,13 +316,34 @@ impl AvraPackage {
+             )
+     }
+ 
+-    /// Whether an instance of the component `word`, read in the file `file` whose surface is `s`, makes declarations:
+-    /// the component has a `declares` — or cannot be read.
+-    fn instances_declare(file: AvraSourceFile, s: AvraSurface, word: string) -> bool {
++    /// Each instance the file `file` exports whose component has a `check`, asked of it: what it says is refused at the
++    /// instance, and nothing it makes is read. Apart from `asks`, since a refused instance declares what it declares.
++    @question
++    fn judges(file: AvraSourceFile) -> List<AvraItemAsk> {
++        self
++            .instances_asking(file, CHECK)
++            .map(
++                (a) -> a with { ask: a.ask with { answer: avra_head(DIAGNOSTIC, META, ""), call: AvraGeneratorCall.Own(CHECK) } },
++            )
++    }
++
++    /// Each instance the file `file` exports whose component answers `method`, beside an ask of it.
++    fn instances_asking(file: AvraSourceFile, method: string) -> List<AvraItemAsk> {
++        let s = self.surface(file)
++        let text = self.text(file)
++        [AvraItemAsk {
++            at: at,
++            ask: self.instance_asked(file, n!, text.substring(i.span.from, i.span.to)),
++        } for at, i in self.read(file).items if i.face.instance != null && self.instances_answer(file, s, i.face.instance!, method) for n in [i.face.declared.name] if n != null]
++    }
++
++    /// Whether an instance of the component `word`, read in the file `file` whose surface is `s`, answers `method`: the
++    /// component has it — or cannot be read, which its `declares` alone is asked to say.
++    fn instances_answer(file: AvraSourceFile, s: AvraSurface, word: string, method: string) -> bool {
+         let a = self.annotation(file, s, word)
+         let c? = [f for p in a.files for f in a.owner.surface(p).faces if f.declared.kind == AvraItemKind.Component && f.declared.name == a.name]
+-            .first() else { return true }
+-        c.members.any(!it.property && it.name == DECLARES)
++            .first() else { return method == DECLARES }
++        c.members.any(!it.property && it.name == method)
+     }
+ 
+     /// The module the file `file` declares into, as the words a `use` names it by.
+@@ -329,17 +355,16 @@ impl AvraPackage {
+     /// stands in.
+     fn declared_home(file: AvraSourceFile) -> string { [self.name, module_of(file.path(), self.listing().root)].filter(it != "").join(".") }
+ 
+-    /// The `declares` of the instance `name` the file `file` holds, asked of the instance written as `site`: its
+-    /// component's, run on the instance itself, which the tool reads from the file's module.
+-    fn declares_asked(file: AvraSourceFile, name: string, site: string) -> AvraGeneratorAsk {
++    /// A method of the instance `name` the file `file` holds, written as `site`: its component's, run on the instance
++    /// itself, which the tool reads from the file's module — which method, and what it answers, its asker says.
++    fn instance_asked(file: AvraSourceFile, name: string, site: string) -> AvraGeneratorAsk {
+         AvraGeneratorAsk {
+             package: self.name,
+             name: name,
+             site: site,
+             module: self.module_words(file),
+-            answer: avra_head(DIRECTIVE, META, ""),
+             many: true,
+-            call: AvraGeneratorCall.Member(DECLARES),
++            call: AvraGeneratorCall.Named,
+             home: self.declared_home(file),
+             file: self.in_package(file).shown(),
+         }
+@@ -397,8 +422,9 @@ impl AvraPackage {
+     /// file alone, so an edit that moves no failure asks nothing package-wide again.
+     @question
+     fn unmade_in(f: int, file: AvraSourceFile) -> List<AvraRefusal> {
+-        let made = self.made(file)
+-        [refusal_at(f, a.at, unmade(said!)) for i, a in self.asks(file) for said in [made[i].failure()] if said != null]
++        let told = self.made(file).concat(self.judged(file))
++        let asks = self.asks(file).concat(self.judges(file))
++        [refusal_at(f, a.at, unmade(said!)) for i, a in asks for said in [told[i].failure()] if said != null && !(0..i).any((j) -> asks[j].at == a.at && told[j].failure() == said)]
+             .concat(self.unexported_in(f, file))
+     }
+ 
+@@ -406,7 +432,7 @@ impl AvraPackage {
+     /// the file's own run, which no generator reads.
+     fn unexported_in(f: int, file: AvraSourceFile) -> List<AvraRefusal> {
+         let s = self.surface(file)
+-        [refusal_at(f, at, unexported(i.face.instance!)) for at, i in self.read(file).items if i.face.instance != null && !i.face.exported && self.instances_declare(file, s, i.face.instance!)]
++        [refusal_at(f, at, unexported(i.face.instance!)) for at, i in self.read(file).items if i.face.instance != null && !i.face.exported && self.instances_answer(file, s, i.face.instance!, DECLARES)]
+     }
+ 
+     /// What the annotations of the file `file` make, as one text: each declaration made, in the order its item
+@@ -607,13 +633,15 @@ const MADE_TEXT: Map<string, string> = {
+     "Decls": "made.text()",
+     "Directive": "made.text()",
+     "Declared": "made.made.map(it.text()).join(\"\\n\\n\")",
++    "Diagnostic": "\"\"",
+ }
+ 
+ /// What an answer that can refuse says it refused, by the name of its answer's `@std.meta` type: an expression over the
+-/// answer, `made`, none where it refused nothing.
++/// answer, `made`, the list of what it refused.
+ @source
+ const MADE_REFUSED: Map<string, string> = {
+-    "Declared": "if made.problems.is_empty() { null } else { made.problems.map(it.message).join(\"\\n\") }",
++    "Declared": "made.problems.map(it.message)",
++    "Diagnostic": "if !made.warning { [[made.message, made.help ?? \"\"].filter(it != \"\").join(\"\\n\")] } else { [] }",
+ }
+ 
+ /// The program that runs the generator `ask` names over its site, alone, its answer written under `answers`.
+@@ -625,6 +653,12 @@ const DECLARES: string = "declares"
+ /// The `@std.meta` type a component's `declares` answers a list of.
+ const DIRECTIVE: string = "Directive"
+ 
++/// The method of a component that judges its instances.
++const CHECK: string = "check"
++
++/// The `@std.meta` type a component's `check` answers a list of.
++const DIAGNOSTIC: string = "Diagnostic"
++
+ /// Where a tool writes the answer to one ask: a file for what its generator made, another for what it refused. Which
+ /// file stands is the answer's kind, so no text of either is read to tell.
+ export type AvraToolAnswer = { made: string, refused: string }
+@@ -770,13 +804,16 @@ fn call_of(ask: AvraGeneratorAsk) -> AvraToolCall? {
+ impl AvraToolCall {
+     /// The call as text: what tells it from another, and what orders a tool's calls whatever order its asks come in.
+     fn shown() -> string {
+-        "${self.generator.shown()} ${self.call.spelled(self.generator.name)}(${["site.${self.takes.reads()}"].concat(self.arguments).join(", ")}) ${self.answer} ${self.many}"
++        "${self.generator.shown()} ${self.spelled(self.generator.name)} ${self.answer} ${self.many}"
+     }
+ 
++    /// The call as source: the generator taken by the name `local`, handed the site asked of.
++    fn spelled(local: string) -> string { self.call.spelled(local, "site.${self.takes.reads()}", self.arguments) }
++
+     /// The fn `call_<i>` of a tool: the generator, imported as `local`, called on the site handed over: what it made as
+     /// source, or what it refused.
+     fn as_fn(i: int, local: string) -> string {
+-        let call = "    let made = ${self.call.spelled(local)}(${["site.${self.takes.reads()}"].concat(self.arguments).join(", ")})"
++        let call = "    let made = ${self.spelled(local)}"
+         let body = [call]
+             .concat(refusal_lines(self.answer, self.many))
+             .concat(["    .Ok(${made_text(self.answer, self.many)})"])
+@@ -904,7 +941,7 @@ fn made_fn(i: int, ask: AvraGeneratorAsk, local: string) -> string? {
+         "    avra_types_given([${hands.types.join(", ")}])",
+         "    avra_fns_given([${hands.keys.join(", ")}], [${hands.fns.join(", ")}])",
+     ]
+-    let call = "    let made = ${ask.call.spelled(local)}(${[site].concat(ask.arguments).join(", ")})"
++    let call = "    let made = ${ask.call.spelled(local, site, ask.arguments)}"
+     let body = given
+         .concat([call])
+         .concat(refusal_lines(c.answer, c.many))
+@@ -916,13 +953,10 @@ fn made_fn(i: int, ask: AvraGeneratorAsk, local: string) -> string? {
+ /// each of a list where `many`; none where such an answer refuses nothing.
+ fn refusal_lines(name: string, many: bool) -> List<string> {
+     let r? = MADE_REFUSED.get(name) else { return [] }
+-    if many {
+-        return [
+-            "    let refused = made.map((made) -> ${r}).filter(it != null).map(it!)",
+-            "    if !refused.is_empty() { return .Err(refused.join(\"\\n\")) }",
+-        ]
+-    }
+-    ["    let refused = ${r}", "    if refused != null { return .Err(refused!) }"]
++    [
++        "    let refused = ${if many { "made.flat_map((made) -> ${r})" } else { r }}",
++        "    if !refused.is_empty() { return .Err(refused.join(\"\\n\")) }",
++    ]
+ }
+ 
+ /// The `use` that brings the generator `ask` names into a tool as `local`: two generators of one name stand apart.
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index a040e94cac..e019171d0c 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -362,12 +362,19 @@ impl AvraSourceFile {
+ export enum AvraGeneratorCall {
+     Named
+     Member(name: string)
++    /// The method of that name an instance answers of itself, handed nothing.
++    Own(name: string)
+ }
+ 
+ impl AvraGeneratorCall {
+-    /// The call, as source, of the generator taken by the name `local`.
+-    fn spelled(local: string) -> string {
+-        match self { .Named -> local, .Member(name) -> "${local}.${name}" }
++    /// The call, as source, of the generator taken by the name `local`, handed its site `site`, then `arguments`.
++    fn spelled(local: string, site: string, arguments: List<string>) -> string {
++        let handed = [site].concat(arguments).join(", ")
++        match self {
++            .Named -> "${local}(${handed})",
++            .Member(name) -> "${local}.${name}(${handed})",
++            .Own(name) -> "${local}.${name}()",
++        }
+     }
+ }
+ 
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 2f6c9731a0..fbd8f063b4 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -15,7 +15,7 @@ use package.{AvraPackage, AvraPart, AvraSources}
+ const GEN: AvraPackage = AvraPackage { name: "@q.gen" }
+ 
+ /// `@std.meta` as a generator reads it: a directive declares.
+-const META_TEXT: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nexport type Named = { name: string }\n"
++const META_TEXT: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nexport type Named = { name: string }\n\n\nexport type Diagnostic = { message: string }\n"
+ 
+ /// `@q.gen`: one generator, answering a directive.
+ const GEN_TEXT: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+@@ -51,6 +51,15 @@ fn listed(main: string, gen: string = GEN_TEXT, t: string = T_TEXT) {
+     APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av", "src/t.av"] })
+ }
+ 
++/// What `app` refuses where each judge answers the call it is asked by: `gen` the generators' module, `t` the file of the
++/// instance `M`.
++fn judged_told(gen: string, t: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx generating = per_ask((a) -> AvraGenerated.Failed("${a.name} ${a.call.spelled("M", "site", [])}"))
++    listed("use t.{M}\n\nlet w = M.word\n", gen: gen, t: t)
++    APP.program("src/main.av").refused.map((r) -> "${r.item} ${r.voice.said}").join(" / ")
++}
++
+ /// How many times `act` asked a generator, said.
+ fn generators_asked(act: fn()) -> string {
+     let before = ctx.engine.worked().length
+@@ -160,7 +169,7 @@ spec "generated — a declaring annotation's items" {
+         let heard: Cell<List<string>> = Cell.new([])
+         ctx generating = per_ask(
+             (a) -> {
+-                heard.set(heard.get().concat([a.call.spelled(a.name)]))
++                heard.set(heard.get().concat([a.call.spelled(a.name, "site", [])]))
+                 made(a)
+             },
+         )
+@@ -173,7 +182,7 @@ spec "generated — a declaring annotation's items" {
+         let heard: Cell<List<string>> = Cell.new([])
+         ctx generating = per_ask(
+             (a) -> {
+-                heard.set(heard.get().concat([a.call.spelled(a.name)]))
++                heard.set(heard.get().concat([a.call.spelled(a.name, "site", [])]))
+                 made(a)
+             },
+         )
+@@ -235,7 +244,7 @@ spec "generated — a declaring annotation's items" {
+     }
+     then "one that is not exported is refused, where it stands" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+-        ctx generating = per_ask((a) -> AvraGenerated.Failed("asked ${a.call.spelled(a.name)}"))
++        ctx generating = per_ask((a) -> AvraGenerated.Failed("asked ${a.call.spelled(a.name, "site", [])}"))
+         listed(
+             "use @q.gen.{maker}\n\nmaker M { word: \"m\" }\nlet w = M.word\n",
+             gen: "use @std.meta.{Directive, Named}\n\nexport component maker {\n    word: string = \"\"\n    fn declares(site: Named) -> List<Directive> { [] }\n}\n",
+@@ -245,9 +254,43 @@ spec "generated — a declaring annotation's items" {
+             "an instance of `maker` makes declarations, and only an exported instance does",
+         )
+     }
++    then "an instance is judged by its component's `check`, and what it says is refused at the instance" {
++        let declared = "use @std.meta.{Diagnostic}\n\nexport component judged {\n    word: string = \"\"\n    fn check() -> List<Diagnostic> { [] }\n}\n"
++        let instance = "export judged M { word: \"m\" }\n"
++        same(
++            judged_told(GEN_TEXT, "${declared}\n${instance}"),
++            "2 M M.check()",
++        )
++        same(
++            judged_told(declared, "use @q.gen.{judged}\n\n${instance}"),
++            "1 M M.check()",
++        )
++    }
++    then "a private instance stands, its `check` unasked" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx generating = per_ask((a) -> AvraGenerated.Failed("asked ${a.name}"))
++        listed(
++            "let n = 1\n",
++            t: "use @std.meta.{Diagnostic}\n\nexport component judged {\n    word: string = \"\"\n    fn check() -> List<Diagnostic> { [] }\n}\n\njudged P { word: \"p\" }\n",
++        )
++        same(APP.refused().map(it.voice.said).join(" / "), "")
++    }
++    then "what a judge says is all it answers: it makes nothing a companion reads" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx generating = per_ask((_a) -> AvraGenerated.Made(["export fn stray() -> int { 1 }"]))
++        listed(
++            "use t.{M}\n\nlet w = M.word\n",
++            gen: "use @std.meta.{Diagnostic}\n\nexport component judged {\n    word: string = \"\"\n    fn check() -> List<Diagnostic> { [] }\n}\n",
++            t: "use @q.gen.{judged}\n\nexport judged M { word: \"m\" }\n",
++        )
++        same(
++            "${APP.program("src/main.av").refused.length} ${APP.made_sources(AvraSourceFile.Written("src/t.av")).length}",
++            "0 0",
++        )
++    }
+     then "an instance of a component with no `declares` asks nothing" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+-        ctx generating = per_ask((a) -> AvraGenerated.Failed("asked ${a.call.spelled(a.name)}"))
++        ctx generating = per_ask((a) -> AvraGenerated.Failed("asked ${a.call.spelled(a.name, "site", [])}"))
+         listed(
+             "use t.{M}\n\nlet w = M.word\n",
+             gen: "export component plain {\n    word: string = \"\"\n}\n",
+diff --git a/packages/std-avra/src/tests/meta_literal_spec.av b/packages/std-avra/src/tests/meta_literal_spec.av
+index 295cdd2393..8c995fdbcb 100644
+--- a/packages/std-avra/src/tests/meta_literal_spec.av
++++ b/packages/std-avra/src/tests/meta_literal_spec.av
+@@ -232,7 +232,7 @@ spec "meta literal — a generator's tool" {
+         )!
+         same(
+             entry.split("\n").filter((l) -> l.contains("refused")).map(it.trim()).join(" | "),
+-            "let refused = if made.problems.is_empty() { null } else { made.problems.map(it.message).join(\"\\n\") } | if refused != null { return .Err(refused!) } | fn answered(made: string, refused: string, answer: Result<string, string>) { | .Err(said) -> { let _ = write_text(refused, said) catch \"\" } | answered(\"/answers/0.made\", \"/answers/0.refused\", made_0())",
++            "let refused = made.problems.map(it.message) | if !refused.is_empty() { return .Err(refused.join(\"\\n\")) } | fn answered(made: string, refused: string, answer: Result<string, string>) { | .Err(said) -> { let _ = write_text(refused, said) catch \"\" } | answered(\"/answers/0.made\", \"/answers/0.refused\", made_0())",
+         )
+     }
+     then "two asks of one batch whose types share a name are each handed their own, never each other's" {

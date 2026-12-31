@@ -1,0 +1,972 @@
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 7b20ec20e4..95b6df44e1 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -1,4 +1,4 @@
+-//! `avra3 <package> [--time] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
++//! `avra3 <package> [--time] [--why-work] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
+ //! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+@@ -16,14 +16,16 @@ use @std.engine.store.{
+     disk_store,
+     machine_store,
+ }
++use @std.engine.work.{EngineWorkDone, work_left_at}
+ use @std.cli.{argv}
+-use @std.io.{env, read_text, write_text}
++use @std.io.{env, make_dirs, read_text, remove, renamed, this_process, write_bytes, write_text}
+ use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+-use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
++use @std.process.{Command, Env, Exit, Ready, Streams, children_spent, exit, this_program, this_spent, tool}
+ use @std.process.spent.{spent_by_now}
+ use @std.time.{ms, secs, sleep, wall_secs}
+-use times.{BuildTimes}
++use times.{times_told}
++use why_work.{work_told}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+@@ -57,6 +59,9 @@ fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { join
+ /// The word that asks a build to say where its time and memory went.
+ const TIME: string = "--time"
+ 
++/// The word that asks a build to say which questions worked for nothing, and what woke them.
++const WHY_WORK: string = "--why-work"
++
+ /// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+ const BUILT: string = "build"
+ 
+@@ -68,18 +73,18 @@ fn ran() -> int {
+     if argv().get(0) == COLLECT { return collected(true, argv().get(1) == COLLECT_LESS) }
+     if argv().get(0) == COLLECT_ASIDE { return collected(false) }
+     if argv().get(0) == VERIFY { return verified() }
+-    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
++    let timed = argv().contains(TIME)
+     let launched = spent_by_now()
+-    times?.passed("the process started", launched)
+-    let words = argv().filter(it != TIME)
++    let words = argv().filter(it != TIME && it != WHY_WORK)
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
++    // what the build before did is gone before this one works, so what stands there after is this one's
++    let _ = remove(work_left_at(dir))
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+-    if times != null {
+-        times!.passed("the store opened", spent_by_now().since(launched))
+-        in_force().on_event((e) -> times!.heard(e))
+-    }
++    in_force().passed("the process started", launched)
++    in_force().passed("the store opened", spent_by_now().since(launched))
++    if timed { in_force().weighs() }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+     in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
+@@ -88,7 +93,14 @@ fn ran() -> int {
+         .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
+     last_job_told()
+     in_force().step("the store's clean-up started aside", () -> collect_aside())
+-    if times != null { eprintln(times!.told()) }
++    let work = in_force().work_done() with {
++        ended_well: answer is .Ok,
++        peak_octets: this_spent().peak_kb * 1024,
++        child_peak_octets: children_spent().peak_kb * 1024,
++    }
++    work_kept(dir, work)
++    if timed { eprintln(times_told(work, spent_by_now())) }
++    if argv().contains(WHY_WORK) { eprintln(work_told(work.all())) }
+     match answer {
+         .Ok(out) -> {
+             println(out)
+@@ -101,6 +113,15 @@ fn ran() -> int {
+     }
+ }
+ 
++/// What the build of the package at `dir` did left beside what it made; written aside and named
++/// whole, and a directory that takes no file leaves none.
++fn work_kept(dir: string, work: EngineWorkDone) {
++    let _ = make_dirs(joined_path(dir, "build"))
++    let aside = "${work_left_at(dir)}.${this_process()}"
++    let _ = write_bytes(aside, work.saved())
++    let _ = renamed(aside, work_left_at(dir))
++}
++
+ /// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what
+ /// it did said where `said`. Said, it first waits for the job another process runs, so a status of 0 says the store is at
+ /// rest; where the job is withheld, or runs on past `JOB_AWAITED`, it is 1. Unsaid, once the job is its own, its words, a
+diff --git a/packages/avra3/src/times.av b/packages/avra3/src/times.av
+index 330ffac1ba..1234236673 100644
+--- a/packages/avra3/src/times.av
++++ b/packages/avra3/src/times.av
+@@ -1,65 +1,35 @@
+ //! WHERE A BUILD'S TIME AND MEMORY GO: every step from the moment the system starts the process — its launch, the store
+ //! opened, each question worked out, the link, what it keeps — each with its own time and how far it moved the memory
+-//! held. Nothing here names a question: the engine tells each as it ends, so a new one is timed the day it is written.
+-use @std.engine.events.{EngineEvent}
+-use @std.process.spent.{ProcessSpent, spent_by_now}
++//! held, read off the engine's one record of its work. Nothing here names a question, so a new one is timed the day it is
++//! written.
++use @std.engine.work.{EngineWork, EngineWorkDone}
++use @std.process.spent.{ProcessSpent}
+ use @std.text.{pad_left}
+ 
+-/// What a step spent of its own, over every time it ran.
+-type BuildStep = { name: string, own: ProcessSpent, runs: int }
+-
+-/// The steps of this process so far, in the order each first ended, and how many answers were found standing.
+-export type BuildTimes = { steps: Cell<Map<string, BuildStep>>, standing: Cell<int> }
+-
+-impl BuildTimes {
+-    /// No step taken yet.
+-    static fn none() -> BuildTimes { BuildTimes { steps: Cell.new({}), standing: Cell.new(0) } }
+-
+-    /// The step `name` ended, having spent `own`.
+-    fn passed(name: string, own: ProcessSpent) {
+-        let before = self.steps.get().get(name)
+-        self
+-            .steps
+-            .put(
+-                name,
+-                BuildStep {
+-                    name: name,
+-                    own: if before == null { own } else { before!.own.plus(own) },
+-                    runs: (before?.runs ?? 0) + 1,
+-                },
+-            )
+-    }
+-
+-    /// What the engine did, counted.
+-    fn heard(e: EngineEvent) {
+-        match e {
+-            .Worked(q, _spent, own) -> self.passed(q.query.split(":").last() ?? q.query, own),
+-            .Passed(step, _spent, own) -> self.passed(step, own),
+-            .Found(_q) -> self.standing.set(self.standing.get() + 1),
+-        }
+-    }
++/// Every step this process did of `work`, what lies between them and the whole it spent, `whole`; then what its other
++/// cores worked out meanwhile, which is no part of that whole.
++export fn times_told(work: EngineWorkDone, whole: ProcessSpent) -> string {
++    let steps = work.here.filter(it.computed > 0)
++    let between = steps.fold(whole, (left, w) -> left.since(w.spent()))
++    ["    time      memory   runs  step"]
++        .concat(rows(steps))
++        .concat(
++            [
++                row(between, 1, "between the steps"),
++                row(whole, 1, "the whole, ${work.here.map(it.proved).sum()} answers found standing"),
++            ],
++        )
++        .concat(if work.ahead.is_empty() { [] } else { ["    on the other cores"].concat(rows(work.ahead.filter(it.computed > 0))) })
++        .join("\n")
++}
+ 
+-    /// Every step, then what lies between them, then the whole.
+-    fn told() -> string {
+-        let whole = spent_by_now()
+-        let steps = self.steps.get().values()
+-        let between = steps.fold(whole, (left, s) -> left.since(s.own))
+-        let least = steps.filter(it.own.micros < LEAST_SHOWN)
+-        ["    time      memory   runs  step"]
+-            .concat([row(s.own, s.runs, s.name) for s in steps if s.own.micros >= LEAST_SHOWN])
+-            .concat(
+-                [
+-                    row(
+-                        least.fold(NOTHING, (all, s) -> all.plus(s.own)),
+-                        least.length,
+-                        "steps under 0.1 ms, together",
+-                    ),
+-                    row(between, 1, "between the steps"),
+-                    row(whole, 1, "the whole, ${self.standing.get()} answers found standing"),
+-                ],
+-            )
+-            .join("\n")
+-    }
++/// A row for each of `steps` that took `LEAST_SHOWN`, and one for the rest together.
++fn rows(steps: List<EngineWork>) -> List<string> {
++    let least = steps.filter(it.micros < LEAST_SHOWN)
++    [row(w.spent(), w.computed, w.family()) for w in steps if w.micros >= LEAST_SHOWN]
++        .concat(
++            [row(least.fold(NOTHING, (all, w) -> all.plus(w.spent())), least.length, "steps under 0.1 ms, together")],
++        )
+ }
+ 
+ /// The least time a step takes a row of its own for, in microseconds.
+diff --git a/packages/avra3/src/why_work.av b/packages/avra3/src/why_work.av
+new file mode 100644
+index 0000000000..13145cee62
+--- /dev/null
++++ b/packages/avra3/src/why_work.av
+@@ -0,0 +1,62 @@
++//! WHY A BUILD WORKED: the questions that did the most for nothing, a kind of waste at a time, read off the engine's one
++//! record of its work — counts, so two builds of one program say the same on any machine. Nothing here names a question.
++use @std.engine.work.{EngineWork}
++use @std.text.{pad_left}
++
++/// A kind of waste: what it is, how much of it a question's record holds, and what else is said of one.
++type Waste = { name: string, of: fn(EngineWork) -> int, more: fn(EngineWork) -> string }
++
++/// Every kind, the dearest first.
++fn wastes() -> List<Waste> {
++    [
++        Waste { name: "worked out twice in this build", of: (w) -> w.recomputed, more: (w) -> "of ${w.computed} worked out" },
++        Waste {
++            name: "worked out, and the answer was the one it had",
++            of: (w) -> w.computed_same,
++            more: (w) -> "of ${w.computed} worked out, woken by ${woken(w)}",
++        },
++        Waste {
++            name: "kept answers looked at that had not moved",
++            of: (w) -> w.proved,
++            more: (w) -> "beside ${w.fallen} that had, ${w.reads_checked} reads checked",
++        },
++        Waste { name: "questions whose code is not what the build before ran", of: (w) -> w.code_moved, more: (_w) -> "" },
++        Waste { name: "the most reads one question made", of: (w) -> w.reads_most, more: (w) -> "${w.reads} over ${w.computed} worked out" },
++        Waste { name: "octets of answers and tables read back whole", of: (w) -> w.octets_owned, more: (_w) -> "" },
++    ]
++}
++
++/// What woke the questions `w` counts for nothing, the most often first.
++fn woken(w: EngineWork) -> string {
++    let by = [Woken { by: b, times: n } for b, n in w.woken].sorted_by_key(0 - it.times)
++    by.take(WOKEN_SHOWN).map("${family(it.by)} (${it.times})").join(", ") + if by.length > WOKEN_SHOWN { " and ${by.length - WOKEN_SHOWN} more" } else { "" }
++}
++
++type Woken = { by: string, times: int }
++
++/// How many of what woke a question are named.
++const WOKEN_SHOWN: int = 3
++
++/// The question `query` as a person reads it.
++fn family(query: string) -> string { EngineWork { of: query }.family() }
++
++/// The worst questions of each kind of waste in `work`; a kind with none says so.
++export fn work_told(work: List<EngineWork>) -> string { wastes().map(it.told(work)).join("\n\n") }
++
++impl Waste {
++    /// The kind's name, how much of it there was, and its worst questions, the most first.
++    fn told(work: List<EngineWork>) -> string {
++        let some = work.filter((w) -> (self.of)(w) > 0).sorted_by_key((w) -> 0 - (self.of)(w))
++        if some.is_empty() { return "${self.name}: none" }
++        let rest = some.drop(WORST_SHOWN)
++        [self.name]
++            .concat([row((self.of)(w), w.family(), (self.more)(w)) for w in some.take(WORST_SHOWN)])
++            .concat(if rest.is_empty() { [] } else { [row(rest.map((w) -> (self.of)(w)).sum(), "${rest.length} more", "")] })
++            .join("\n")
++    }
++}
++
++/// How many questions of a kind are named.
++const WORST_SHOWN: int = 6
++
++fn row(n: int, name: string, more: string) -> string { "${pad_left("${n}", 10)}  ${name}${if more == "" { "" } else { " — ${more}" }}" }
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 2a41613e99..9ad69eab61 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -109,13 +109,28 @@ type EngineTrace = {
+ type EngineTraces = { newest: List<EngineTrace> }
+ 
+ impl EngineTraces {
+-    /// The newest trace whose every read still answers what it saw, and whose every blob the store holds.
+-    fn holding(e: Engine) -> EngineTrace? { self.newest.find((t) -> t.reads.all((r) -> e.holds(r)) && e.unbroken(t)) }
++    /// The newest trace whose every read still answers what it saw, and whose every blob the store holds; how many reads
++    /// were checked to find it, and the read the newest trace fell by.
++    fn looked(e: Engine) -> EngineLooked {
++        mut checked = 0
++        mut felled: EngineHash? = null
++        for i, t in self.newest {
++            let at = (0..t.reads.length).find((r) -> !e.holds(t.reads[r]))
++            checked = checked + if at == null { t.reads.length } else { at! + 1 }
++            if at == null && e.unbroken(t) { return EngineLooked { stands: t, reads: checked } }
++            if i == 0 && at != null { felled = t.reads[at!].question }
++        }
++        EngineLooked { stands: null, reads: checked, felled: felled }
++    }
+ 
+     /// These traces with `t` first.
+     fn with(t: EngineTrace) -> EngineTraces { EngineTraces { newest: [t].concat(self.newest.filter(it != t)).take(KEPT_TRACES) } }
+ }
+ 
++/// What looking at a question's kept traces found: the one that stands, how many reads were checked to tell, and the
++/// question whose answer felled the newest, where one did.
++type EngineLooked = { stands: EngineTrace?, reads: int, felled: EngineHash? = null }
++
+ /// How many traces a question keeps.
+ const KEPT_TRACES: int = 8
+ 
+@@ -188,6 +203,17 @@ export type Engine = {
+     /// Each question an earlier turn of a climb ran, and the question climbing: what it answered then is what it answers
+     /// met again, and rests on reads of that climb, so whoever meets it is on the climbing one's cycle.
+     carried: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// What was done here for the questions of each query, and what this process's cores did ahead of it.
++    work: EngineWorkTable = EngineWorkTable {},
++    ahead: EngineWorkTable = EngineWorkTable {},
++    /// How many times this process forked cores.
++    waves: Cell<int> = Cell.new(0),
++    /// Each question whose newest answer fell when last looked at, and the question whose answer felled it.
++    fell: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// Each question worked out here since its answer was last let go.
++    computed: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    /// Whether the memory each question and step leaves held is read.
++    weighing: Cell<bool> = Cell.new(false),
+     /// What was spent on what was worked out inside each question and step under way, innermost last.
+     inner: Cell<List<ProcessSpent>> = Cell.new([]),
+     /// Whether it is open: closed, it holds its store no more.
+@@ -253,7 +279,11 @@ impl Engine {
+     }
+ 
+     /// The answer to `q`, its bytes; the question asking, if any, records that it read it.
+-    fn asked(q: EngineQuestion) -> Bytes { self.store.blob(self.asked_hash(q))! }
++    fn asked(q: EngineQuestion) -> Bytes {
++        let bytes = self.store.blob(self.asked_hash(q))!
++        self.work.tallied(q.query, (w) -> w.owned(bytes.length))
++        bytes
++    }
+ 
+     /// The hash of `q`'s answer; the question asking, if any, records that it read it.
+     fn asked_hash(q: EngineQuestion) -> EngineHash {
+@@ -501,9 +531,19 @@ impl Engine {
+         let set = self.set_inputs.get().get(q.key())
+         if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
+         if q.code == null || definition.code != q.code { return null }
+-        if !definition.input { return self.traces_of(q.key()).holding(self) }
+-        let now? = (definition.stamp)(self, q.arguments) else { return null }
+-        self.traces_of(q.key()).newest.find(it.stamp == now)
++        let key = q.key()
++        let kept = self.traces_of(key)
++        if kept.newest.is_empty() { return null }
++        let looked = if definition.input { self.stamp_looked(q, definition, kept) } else { kept.looked(self) }
++        self.work.tallied(q.query, (w) -> w.looked_at(looked.reads, looked.stands != null))
++        if looked.felled != null { self.fell.put(key, looked.felled!) }
++        looked.stands
++    }
++
++    /// What looking at the traces `kept` of the input `q` finds: the one of the stamp it wears now.
++    fn stamp_looked(q: EngineQuestion, definition: EngineDefinition, kept: EngineTraces) -> EngineLooked {
++        let now = (definition.stamp)(self, q.arguments)
++        EngineLooked { stands: if now == null { null } else { kept.newest.find(it.stamp == now) }, reads: 1 }
+     }
+ 
+     /// Whether the read `r` still answers what it saw. One of a question being checked or worked out, or on a cycle not
+@@ -565,28 +605,34 @@ impl Engine {
+             let stamp = if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null }
+             let trace = run.trace(answer, run.reads, micros) with { stamp: stamp }
+             let _ = self.store.kept(q.saved())
+-            self.trace_kept(key, trace)
++            self.trace_kept(key, q.query, trace)
+             self.taken_up(q, definition, trace, trace.reads.map(it.question))
+         }
+         if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
++        let spent = self.spent_here().since(began)
++        let own = self.own_of(spent)
++        let again = self.computed.get().has(key)
++        self.computed.put(key, true)
++        self.work.tallied(q.query, (w) -> w.computed_once(own, run.reads.length, again))
+         if self.timed() {
+-            let spent = self.spent_here().since(began)
+-            let own = self.own_of(spent)
+             self.told(EngineEvent.Worked(q, spent, own))
+             if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
+         }
+         answer
+     }
+ 
+-    /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since: the list
+-    /// is read and named in one turn, so of two that work one question out at once each finds its own again.
+-    fn trace_kept(key: EngineHash, trace: EngineTrace) {
++    /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since, and
++    /// counted for the query `of` where it answers as the newest did: the list is read and named in one turn, so of two
++    /// that work one question out at once each finds its own again.
++    fn trace_kept(key: EngineHash, of: string, trace: EngineTrace) {
+         self
+             .store
+             .in_turn(
+-                () -> self
+-                    .store
+-                    .name(traces_key(key), self.store.kept(self.traces_of(key).with(trace).saved())),
++                () -> {
++                    let before = self.traces_of(key)
++                    if before.newest.first()?.answer == trace.answer { self.work.tallied(of, (w) -> w.computed_alike(self.woken_by(key, of))) }
++                    self.store.name(traces_key(key), self.store.kept(before.with(trace).saved()))
++                },
+             )
+     }
+ 
+@@ -654,7 +700,7 @@ impl Engine {
+         self.store.name(blob.turned(), blob)
+         for c in closing {
+             self
+-                .trace_kept(c.question.key(), made.get(c.question.key())! with { reads: [blob.cycle_read()] })
++                .trace_kept(c.question.key(), c.question.query, made.get(c.question.key())! with { reads: [blob.cycle_read()] })
+         }
+         self.cycle_held(cycle, blob)
+     }
+@@ -699,7 +745,12 @@ impl Engine {
+         if !self
+             .while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
+         self.cycle_held(cycle, blob)
+-        for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
++        for m in cycle.members {
++            if m.made == null { continue }
++            let q = self.question_known(m.question)!
++            self.told(EngineEvent.Found(q))
++            self.work.tallied(q.query, (w) -> w.looked_at(m.reads.length, true))
++        }
+         blob
+     }
+ 
+@@ -949,6 +1000,8 @@ impl Engine {
+ 
+     /// What `gone` names let go of: held no more, here or in the frontier resumed.
+     fn let_go(gone: List<EngineHash>) {
++        self.work.tallied(LET_GO, (w) -> w.walked(self.held.get().length, 0))
++        without(self.computed, gone)
+         mut going: Map<EngineHash, bool> = {}
+         for k in gone {
+             going.set(k, true)
+@@ -974,6 +1027,9 @@ impl Engine {
+     fn ran_count(d: EngineDefinition) -> int { self.done.get().filter(it.query == d.query).length }
+ }
+ 
++/// What letting answers go is counted under: every answer this process holds is walked for it.
++const LET_GO: string = "answers let go"
++
+ /// A question asked while it is being worked out, the questions on `route` from it to the asker, where one of them
+ /// declares no cycle value: a defect of the asker — a build solves a cycle above the engine (a component's members to a
+ /// fixed point in one question), or each question on it declares what a cycle answers.
+@@ -1090,6 +1146,7 @@ export fn answer_saved<T>(
+ ) -> Saved<T> {
+     read_backs().set(read_backs().get() + 1)
+     let view = read_viewed(in_force().store.laid(answer)!, laid_as)
++    in_force().work.tallied(q.query, (w) -> w.owned(view.length))
+     if traced() { eprintln("Q read ${q.query} ${view.length}") }
+     saved_at(q.query, view, read)
+ }
+diff --git a/packages/std-engine/src/events.av b/packages/std-engine/src/events.av
+index adcec1a30f..d4cabb71d3 100644
+--- a/packages/std-engine/src/events.av
++++ b/packages/std-engine/src/events.av
+@@ -23,32 +23,41 @@ impl Engine {
+         let began = self.begun()
+         let made = work()
+         let spent = self.spent_here().since(began)
+-        self.told(EngineEvent.Passed(name, spent, self.own_of(spent)))
++        let own = self.own_of(spent)
++        self.passed(name, own)
++        self.told(EngineEvent.Passed(name, spent, own))
+         made
+     }
+ 
++    /// The step `name` passed, having spent `own` of its own: what `step` counts, and what passed before this engine stood.
++    fn passed(name: string, own: ProcessSpent) { self.work.tallied(name, (w) -> w.computed_once(own)) }
++
+     /// A question or a step begun: what was spent by now, and nothing yet inside it.
+     fn begun() -> ProcessSpent {
+-        if self.timed() { self.inner.push(NOTHING_SPENT) }
++        self.inner.push(NOTHING_SPENT)
+         self.spent_here()
+     }
+ 
++    /// The memory each question and step leaves held is read from now on.
++    fn weighs() { self.weighing.set(true) }
++
++    /// Whether it is: where asked, or where one listens.
++    fn weighed() -> bool { self.weighing.get() || !self.listeners.get().is_empty() }
++
+     /// Whether anyone is told what each question spends.
+     fn timed() -> bool { !self.listeners.get().is_empty() || traced() }
+ 
+-    /// What was spent by now; its memory read only where one listens.
++    /// What was spent by now; its memory read only where it is weighed.
+     fn spent_here() -> ProcessSpent {
+         ProcessSpent {
+             micros: now_ns() / 1000,
+-            octets: if self.listeners.get().is_empty() { 0 } else { memory_held() },
++            octets: if self.weighed() { memory_held() } else { 0 },
+         }
+     }
+ 
+     /// What the question or step ending now spent of its own: `spent` but what was worked out inside it. Its frame is let
+     /// go, and all it spent is the frame's around it.
+     fn own_of(spent: ProcessSpent) -> ProcessSpent {
+-        // begun before anyone listened, it kept no count
+-        if self.inner.get().is_empty() { return spent }
+         let inside = popped(self.inner)
+         let around = self.inner.get().length - 1
+         if around >= 0 { self.inner.set_at(around, self.inner.get()[around].plus(spent)) }
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index dd4be50bf7..74f32942cd 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -38,6 +38,16 @@ type EngineFrontier = {
+     gone: List<EngineHash> = [],
+ }
+ 
++impl EngineFrontier {
++    /// How many rows it holds.
++    fn rows() -> int { self.held.length + self.readers.length + self.inputs.length + self.gone.length }
++}
++
++/// What taking a frontier up and keeping one are counted under: their rows walked, the octets read and written.
++const FRONTIER_TAKEN_UP: string = "the frontier taken up"
++
++const FRONTIER_KEPT: string = "the frontier kept"
++
+ /// A package and the directory it lay in.
+ @Encoded
+ type EnginePlacement = { package: string, dir: string }
+@@ -163,8 +173,11 @@ impl Engine {
+ 
+     /// What this engine holds kept as the frontier `name`, kept by the program at `root`.
+     fn kept_as(name: string, root: string?) {
++        self.codes_kept(name)
+         let frontier = self.delta() ?? self.whole()
+-        let now = self.store.kept(frontier.saved())
++        let saved = frontier.saved()
++        self.work.tallied(FRONTIER_KEPT, (w) -> w.walked(frontier.rows(), saved.length))
++        let now = self.store.kept(saved)
+         if self.store.named(besides_key(now)) == null { self.besides_kept(now, frontier) }
+         let was = self.store.named(frontier_key(name))
+         if was != null && was != now { self.store.name(previous_key(name), was!) }
+@@ -530,6 +543,7 @@ impl Engine {
+     /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it: what it held is held again,
+     /// and what read an input whose stamp moved, or that this program cannot ask, is let go.
+     fn resumed(name: string, root: string? = null) {
++        self.codes_compared(frontier_named(name, root))
+         let blob? = self.begun_at(frontier_named(name, root), root) else { return }
+         let bytes? = self.store.blob(blob) else { return }
+         let top? = viewed(bytes).ok() else { return }
+@@ -537,6 +551,7 @@ impl Engine {
+         for p in EngineFrontier.places_in(top).ok() ?? [] { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
+         let kept = EngineFrontier.inputs_in(top).ok() ?? []
+         let asked = [self.defines(s.key) for s in kept]
++        self.work.tallied(FRONTIER_TAKEN_UP, (w) -> w.walked(kept.length, bytes.length))
+         let inputs = [s for i, s in kept if asked[i]]
+         self.laid.set(laid)
+         self.changed([s.key for i, s in kept if !asked[i]])
+@@ -577,6 +592,7 @@ impl Engine {
+         let base_root? = viewed(self.store.blob(base!)?).ok() else { return null }
+         let laid? = laid_of(base_root).ok() else { return null }
+         let delta? = EngineFrontier.viewed_as(root).ok() else { return null }
++        self.work.tallied(FRONTIER_TAKEN_UP, (w) -> w.walked(delta.rows(), 0))
+         for k in delta.gone { self.unlaid.put(k, true) }
+         for h in delta.held { self.held.put(h.key, h.answer) }
+         for b in self.besides_of(blob) { self.beside.put(b.key, b.kept) }
+@@ -606,7 +622,11 @@ impl Engine {
+     /// Whether the input `s` is as it was: the pin it rests on still held, else its stamp unmoved.
+     fn still(s: EngineStamped, held_pins: List<string>) -> bool {
+         if s.pin != null { return held_pins.contains(s.pin!) }
+-        s.stamp != null && self.stamp_now(s.key) == s.stamp
++        let q? = self.question_known(s.key) else { return false }
++        let now = (self.defining(q)?.stamp ?? unstamped)(self, q.arguments)
++        let same = now != null && now == s.stamp
++        self.work.tallied(q.query, (w) -> w.looked_at(1, same))
++        same
+     }
+ 
+     /// Whether the question known as `key` is one this engine asks again: its query known here, and its code this one's.
+@@ -617,12 +637,6 @@ impl Engine {
+         let q? = EngineQuestion.from_saved(bytes) else { return false }
+         self.defining(q) != null
+     }
+-
+-    /// The stamp of what the input known as `key` reads now.
+-    fn stamp_now(key: EngineHash) -> int? {
+-        let q? = EngineQuestion.from_saved(self.store.blob(key)?) else { return null }
+-        (self.defining(q)?.stamp ?? unstamped)(self, q.arguments)
+-    }
+ }
+ 
+ /// A COMPACTION OF AN ENGINE'S STORE: every hash reached, every question whose traces are marked, each pair of a question
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 3a32fe58d8..432aaf61d8 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -4,6 +4,7 @@
+ //! never worked out twice, and an answer is the same whichever core made it. How many cores run is the machine's one
+ //! budget's to say (`@std/process`'s `jobs_taken`), so cores inside a child inside a core never run past it.
+ use @std.engine.store.{EngineStore}
++use @std.io.{this_process}
+ use @std.process.at_once.{jobs_given, jobs_taken}
+ 
+ impl Engine {
+@@ -31,21 +32,27 @@ impl Engine {
+ 
+     /// Each of `questions` worked out by one of `cores` forked processes, into the store.
+     fn worked_across(questions: List<EngineQuestion>, cores: int) {
++        let wave = self.waves.get()
++        self.waves.set(wave + 1)
++        let process = this_process()
+         let group = avra_cores_group(cores)
+         if group < 0 { return }
+         let core = avra_cores_fork(group, -1)
+         if core < 0 { return }
+         if core < cores {
+             self.store.forked()
++            self.work_begun()
+             mut turn = avra_cores_claimed(group)
+             while turn < questions.length {
+                 let _ = self.answer_of(questions[turn])
+                 turn = avra_cores_claimed(group)
+             }
++            self.work_left(core_work_key(process, wave, core))
+             let _ = avra_cores_leave(group, core, 0, 0)
+         }
+         for c in 0..cores { while avra_cores_heard(group, c) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, c), 0, CORE_WAIT_MS) } }
+         self.store.refreshed()
++        for c in 0..cores { self.work_joined(core_work_key(process, wave, c)) }
+     }
+ }
+ 
+diff --git a/packages/std-engine/src/tests/cores/cores.av b/packages/std-engine/src/tests/cores/cores.av
+index 22c33a768a..247866085c 100644
+--- a/packages/std-engine/src/tests/cores/cores.av
++++ b/packages/std-engine/src/tests/cores/cores.av
+@@ -50,6 +50,9 @@ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).aske
+ println(
+     "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().filter(it == "primes").length}",
+ )
++println(
++    "counted on the cores: ${[w.computed for w in across.work_done().ahead if w.of == "primes"].sum()}; counted here: ${[w.computed for w in across.work_done().here if w.of == "primes"].sum()}",
++)
+ let before = across.worked().filter(it == "primes").length
+ across.set(more(), Number { n: 500 }.saved())
+ let again = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
+diff --git a/packages/std-engine/src/tests/cores/cores.expected b/packages/std-engine/src/tests/cores/cores.expected
+index 49b2f4cedb..18c58e1c97 100644
+--- a/packages/std-engine/src/tests/cores/cores.expected
++++ b/packages/std-engine/src/tests/cores/cores.expected
+@@ -1,2 +1,3 @@
+ 40 answered across cores; each as one core answers: true; worked out by the asking process: 0
++counted on the cores: 40; counted here: 0
+ after an edit, each moved: true; worked out by the asking process: 0
+diff --git a/packages/std-engine/src/tests/work_spec.av b/packages/std-engine/src/tests/work_spec.av
+new file mode 100644
+index 0000000000..f25866fa16
+--- /dev/null
++++ b/packages/std-engine/src/tests/work_spec.av
+@@ -0,0 +1,108 @@
++// The work a process does is counted, by query: what was worked out, for nothing or twice, what was proved to stand, and
++// what woke it. Each "process" is a fresh engine over one store.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EnginePath, disk_store}
++use @std.engine.work.{EngineWork}
++use @std.io.{removed_tree, this_process}
++use @std.test.{same}
++use @std.time.{now_ms}
++
++@Encoded
++type Words = { words: string }
++
++fn asking(query: string, i: int) -> EngineQuestion { EngineQuestion { query: query, code: "1", arguments: "${i}".bytes() } }
++
++fn defined(query: string, run: fn(Engine, string) -> string) -> EngineDefinition {
++    EngineDefinition {
++        query: query,
++        code: "1",
++        input: query == "source",
++        run: (e, a) -> Words { words: run(e, a.text() ?? "") }.saved(),
++    }
++}
++
++fn read(e: Engine, q: EngineQuestion) -> string { Words.from_saved(e.asked(q))!.words }
++
++/// A source, its first letter, and cells that each read the letter.
++fn definitions() -> List<EngineDefinition> {
++    [
++        defined("source", (_e, _a) -> ""),
++        defined("letter", (e, _a) -> read(e, asking("source", 0)).substring(0, 1)),
++        defined("cell", (e, a) -> "${a}${read(e, asking("letter", 0))}"),
++    ]
++}
++
++/// How many cells a process asks.
++const CELLS: int = 10
++
++/// This run's own directory.
++once fn run_base() -> string { "/tmp/avra-engine-work-${this_process()}-${now_ms()}" }
++
++/// What a process did that resumed, read the source as each of `sources` in turn, asked every cell after each, and kept
++/// its frontier.
++fn work_of(dir: EnginePath, sources: List<string>) -> List<EngineWork> {
++    let e = Engine.opened(disk_store(dir), definitions())
++    e.resumed("w")
++    for words in sources {
++        e.set(asking("source", 0), Words { words: words }.saved())
++        for i in 0..CELLS { let _ = e.asked(asking("cell", i)) }
++    }
++    e.kept_frontier("w")
++    let work = e.work_done().all()
++    e.closed()
++    work
++}
++
++/// What the last of `runs` did, each a process over one store and each a list of sources, as `shown` says it of a query.
++fn last_work(named: string, runs: List<List<string>>, shown: fn(EngineWork) -> string) -> string {
++    let dir = EnginePath("${run_base()}/${named}")
++    let works = runs.map((sources) -> work_of(dir, sources))
++    let _ = removed_tree(run_base())
++    ["letter", "cell"]
++        .map((of) -> shown(works.last()!.find(it.of == of) ?? EngineWork { of: of }))
++        .join(" | ")
++}
++
++spec "the engine counts its work by query" {
++    then "a first run works each question out once, and its reads are counted" {
++        same(
++            last_work("cold", [["apple"]], (w) -> "${w.computed} ${w.recomputed} ${w.reads} ${w.reads_most}"),
++            "1 0 1 1 | 10 0 10 1",
++        )
++    }
++    then "a source read otherwise whose letter is the same works out the letter for nothing, woken by the source, and proves each cell" {
++        same(
++            last_work(
++                "alike",
++                [["apple"], ["ant"]],
++                (w) -> "${w.computed} ${w.computed_same} ${w.woken.get("source") ?? 0} ${w.proved} ${w.fallen} ${w.reads_checked}",
++            ),
++            "1 1 1 0 1 1 | 0 0 0 10 0 10",
++        )
++    }
++    then "a letter that moved works out every cell, none for nothing" {
++        same(
++            last_work(
++                "moved",
++                [["apple"], ["bee"]],
++                (w) -> "${w.computed} ${w.computed_same} ${w.proved} ${w.fallen}",
++            ),
++            "1 0 0 1 | 10 0 0 10",
++        )
++    }
++    then "a question an input's change let go is worked out again, not twice" {
++        same(
++            last_work("again", [["apple", "bee"]], (w) -> "${w.computed} ${w.recomputed}"),
++            "2 0 | 20 0",
++        )
++    }
++    then "what two processes did for one query adds up, its longest read list the longer one" {
++        let one = EngineWork { of: "q", computed: 1, reads: 4, reads_most: 4, woken: { "a": 1 } }
++        let both = one.plus(EngineWork { of: "q", computed: 2, reads: 3, reads_most: 2, woken: { "a": 1, "b": 2 } })
++        same(
++            "${both.computed} ${both.reads} ${both.reads_most} ${both.woken.get("a") ?? 0} ${both.woken.get("b") ?? 0}",
++            "3 7 4 2 2",
++        )
++    }
++}
+diff --git a/packages/std-engine/src/work.av b/packages/std-engine/src/work.av
+new file mode 100644
+index 0000000000..a333d5f837
+--- /dev/null
++++ b/packages/std-engine/src/work.av
+@@ -0,0 +1,208 @@
++//! WORK COUNTED: what this process did for the questions of each query and for each step that is no question, in counts no
++//! machine's load moves — how many were worked out, how many of those for nothing, how many kept answers were proved to
++//! stand and how many reads that took. One record a query, kept in every build: where a build's time went, why it worked,
++//! and the law that an edit's work never grows with the program are all read off it, and nothing else counts.
++use @std.engine.encoding.{Encoded}
++use @std.engine.hash.{EngineHash, hash}
++use @std.path.{joined_path}
++use @std.process.spent.{ProcessSpent}
++
++/// What was done for the questions of one query, or for one step.
++@Encoded
++export type EngineWork = {
++    /// The query, or the step's name.
++    of: string,
++    /// How many were worked out; how many of those this process had worked out already; and how many answered as they had
++    /// before, worked out for nothing.
++    computed: int = 0,
++    recomputed: int = 0,
++    computed_same: int = 0,
++    /// Whether the code it runs is not the code the build before ran: one, where it moved.
++    code_moved: int = 0,
++    /// How many reads those worked out made, and the most one made.
++    reads: int = 0,
++    reads_most: int = 0,
++    /// How many kept answers were proved to stand, how many were found fallen, and how many reads — or rows of a table
++    /// walked — were checked to tell.
++    proved: int = 0,
++    fallen: int = 0,
++    reads_checked: int = 0,
++    /// How many octets of its answers were read back from the store.
++    octets_owned: int = 0,
++    /// What it spent of its own, what was worked out inside it apart: microseconds, and octets of memory where weighed.
++    micros: int = 0,
++    octets_held: int = 0,
++    /// Those worked out for nothing, by what woke each: the query of the first read found to answer otherwise.
++    woken: Map<string, int> = {},
++}
++
++impl EngineWork {
++    /// The query as a person reads it: what follows the file it is written in.
++    fn family() -> string { self.of.split(":").last() ?? self.of }
++
++    /// What it spent of its own.
++    fn spent() -> ProcessSpent { ProcessSpent { micros: self.micros, octets: self.octets_held } }
++
++    /// This and `other`, done for the same questions.
++    fn plus(other: EngineWork) -> EngineWork {
++        mut woken = self.woken
++        for by, n in other.woken { woken.set(by, (woken.get(by) ?? 0) + n) }
++        EngineWork {
++            of: self.of,
++            computed: self.computed + other.computed,
++            recomputed: self.recomputed + other.recomputed,
++            computed_same: self.computed_same + other.computed_same,
++            code_moved: most_of(self.code_moved, other.code_moved),
++            reads: self.reads + other.reads,
++            reads_most: most_of(self.reads_most, other.reads_most),
++            proved: self.proved + other.proved,
++            fallen: self.fallen + other.fallen,
++            reads_checked: self.reads_checked + other.reads_checked,
++            octets_owned: self.octets_owned + other.octets_owned,
++            micros: self.micros + other.micros,
++            octets_held: self.octets_held + other.octets_held,
++            woken: woken,
++        }
++    }
++
++    /// One worked out, `reads` reads made, having spent `own` of its own, `again` where this process had worked it out.
++    fn computed_once(own: ProcessSpent, reads: int = 0, again: bool = false) -> EngineWork {
++        self with {
++            computed: self.computed + 1,
++            recomputed: self.recomputed + if again { 1 } else { 0 },
++            reads: self.reads + reads,
++            reads_most: most_of(self.reads_most, reads),
++            micros: self.micros + own.micros,
++            octets_held: self.octets_held + own.octets,
++        }
++    }
++
++    /// One of those worked out answered as it had, woken by `by`.
++    fn computed_alike(by: string) -> EngineWork {
++        mut woken = self.woken
++        woken.set(by, (woken.get(by) ?? 0) + 1)
++        self with { computed_same: self.computed_same + 1, woken: woken }
++    }
++
++    /// One kept answer looked at, `reads` reads checked to find whether it `stands`.
++    fn looked_at(reads: int, stands: bool) -> EngineWork {
++        self with {
++            proved: self.proved + if stands { 1 } else { 0 },
++            fallen: self.fallen + if stands { 0 } else { 1 },
++            reads_checked: self.reads_checked + reads,
++        }
++    }
++
++    /// `rows` rows of a table walked, `octets` of it read or written.
++    fn walked(rows: int, octets: int) -> EngineWork { self with { reads_checked: self.reads_checked + rows, octets_owned: self.octets_owned + octets } }
++
++    /// One answer read back, `octets` long.
++    fn owned(octets: int) -> EngineWork { self with { octets_owned: self.octets_owned + octets } }
++}
++
++/// What a build did: the work of its own process, and what its other cores did ahead of it. A build leaves it, and
++/// whatever tells or judges a build's work reads it.
++@Encoded
++export type EngineWorkDone = {
++    here: List<EngineWork>,
++    ahead: List<EngineWork>,
++    /// Whether the build ended well; one that did not leaves what it did until then.
++    ended_well: bool = false,
++    /// The most memory it held, and the most the largest process it ran held, in octets.
++    peak_octets: int = 0,
++    child_peak_octets: int = 0,
++}
++
++impl EngineWorkDone {
++    /// All of it, by query, whichever core did it.
++    fn all() -> List<EngineWork> {
++        [ws.drop(1).fold(ws[0], (sum, w) -> sum.plus(w)) for _of, ws in self.here.concat(self.ahead).grouped_by(it.of)]
++    }
++}
++
++/// Where the last build of the package at `dir` left what it did.
++export fn work_left_at(dir: string) -> string { joined_path(dir, "build/last-build.work") }
++
++/// The greater of `a` and `b`.
++fn most_of(a: int, b: int) -> int { if b > a { b } else { a } }
++
++/// Work by query: each record replaced in place.
++type EngineWorkTable = { by: Cell<Map<string, Cell<EngineWork>>> = Cell.new({}) }
++
++impl EngineWorkTable {
++    /// The record of `of` is what `more` makes of it.
++    fn tallied(of: string, more: fn(EngineWork) -> EngineWork) {
++        let known? = self.by.get().get(of) else { return self.by.put(of, Cell.new(more(EngineWork { of: of }))) }
++        known.set(more(known.get()))
++    }
++
++    /// The record of `of`.
++    fn of(of: string) -> EngineWork { self.by.get().get(of)?.get() ?? EngineWork { of: of } }
++
++    /// Every record, in the order each query was first met.
++    fn all() -> List<EngineWork> { self.by.get().values().map(it.get()) }
++}
++
++/// The code each query ran when a frontier was last kept, by query.
++@Encoded
++type EngineCodes = { by: Map<string, string> }
++
++impl Engine {
++    /// What was done for this build.
++    fn work_done() -> EngineWorkDone { EngineWorkDone { here: self.work.all(), ahead: self.ahead.all() } }
++
++    /// What woke the question known as `key`, of the query `of`: the query of the read its newest answer fell by, when it was last looked at.
++    fn woken_by(key: EngineHash, of: string) -> string {
++        let read? = self.fell.get().get(key) else { return if self.work.of(of).code_moved > 0 { WOKEN_CODE } else { WOKEN_UNREAD } }
++        self.question_known(read)?.query ?? WOKEN_ON_CYCLE
++    }
++
++    /// Each query whose code is not what was kept under the frontier `name` counted.
++    fn codes_compared(name: string) {
++        let before? = EngineCodes.from_saved(self.named_blob(codes_key(name)) ?? "".bytes()) else { return }
++        for query, code in self.codes() {
++            if code != (before.by.get(query) ?? code) { self.work.tallied(query, (w) -> w with { code_moved: 1 }) }
++        }
++    }
++
++    /// The code each query runs kept under the frontier `name`, for the next build to compare with its own.
++    fn codes_kept(name: string) {
++        let saved = self.store.kept(EngineCodes { by: self.codes() }.saved())
++        if self.store.named(codes_key(name)) != saved { self.store.name(codes_key(name), saved) }
++    }
++
++    /// The code of each query this engine answers.
++    fn codes() -> Map<string, string> {
++        mut out: Map<string, string> = {}
++        for query, d in self.definitions.get() { if d.code != null { out.set(query, d.code!) } }
++        out
++    }
++
++    /// This core's work is its own from here on: what the process that forked it did is not its to tell.
++    fn work_begun() { self.work.by.set({}) }
++
++    /// What this core did left in the store under `name`, for the process that forked it.
++    fn work_left(name: EngineHash) { self.store.name(name, self.store.kept(self.work_done().saved())) }
++
++    /// What a core left under `name` joined to what this process's cores did ahead of it: nothing where it left none.
++    fn work_joined(name: EngineHash) {
++        let saved? = self.named_blob(name) else { return }
++        for w in EngineWorkDone.from_saved(saved)?.all() ?? [] { self.ahead.tallied(w.of, (known) -> known.plus(w)) }
++    }
++}
++
++/// What the codes kept with the frontier `name` are named under.
++fn codes_key(name: string) -> EngineHash { hash("query codes of ${name}".bytes()) }
++
++/// The name the work of core `core` is left under, of the `wave`th cores the process `process` forked.
++fn core_work_key(process: int, wave: int, core: int) -> EngineHash { hash("work of core ${core}, wave ${wave} of process ${process}".bytes()) }
++
++/// What is said to have woken a question whose newest answer fell by no read: an input read from the world again, an
++/// answer whose blob is gone, or one another process worked out at the same time.
++export const WOKEN_UNREAD: string = "no read of it"
++
++/// What is said to have woken a question whose query's code moved.
++const WOKEN_CODE: string = "its own code"
++
++/// What is said to have woken a question whose newest answer fell by a cycle or by another engine's answer.
++const WOKEN_ON_CYCLE: string = "a cycle it is on"

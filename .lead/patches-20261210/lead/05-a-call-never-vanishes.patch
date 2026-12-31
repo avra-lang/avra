@@ -1,0 +1,165 @@
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index 47e1d5f019d..f0542f7970f 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -50,11 +50,13 @@ export type AvraSaid = { span: AvraSpan, voice: AvraVoice }
+ @Encoded
+ export type AvraVoice = { said: string, help: string? = null, labels: List<AvraLabel> = [], cause: AvraCause = AvraCause.Law }
+ 
+-/// Whose a refusal is: a law the program broke, or the compiler's own defect.
++/// Whose a refusal is: a law the program broke, the compiler's own defect, or what follows from another refusal — said
++/// only where nothing else is, so a mistake is never said twice and what it costs never passes unsaid.
+ @Encoded
+ export enum AvraCause {
+     Law
+     Defect
++    Follows
+ }
+ 
+ /// A second place one diagnostic points at, and what is said of it there.
+@@ -72,7 +74,7 @@ export fn avra_span(s: SyntaxSpan?) -> AvraSpan { AvraSpan { from: s?.from ?? 0,
+ 
+ /// What `v` says, under its cause, its remedy on a line of its own.
+ export fn rendered(v: AvraVoice) -> string {
+-    let said = match v.cause { .Law -> v.said, .Defect -> "defect: ${v.said}" }
++    let said = match v.cause { .Law or .Follows -> v.said, .Defect -> "defect: ${v.said}" }
+     if v.help == null { said } else { "${said}\n  help: ${v.help!}" }
+ }
+ 
+@@ -312,6 +314,9 @@ impl AvraSurface {
+     /// Whether what it declares cannot be known: a head of it does not parse, or an item of it generates.
+     fn unknowable() -> bool { self.torn || self.faces.any(it.generates) }
+ 
++    /// It with everything its items generate made: what it declares is what it spells.
++    fn known() -> AvraSurface { self with { faces: self.faces.map((f) -> f with { generates: false }) } }
++
+     /// It read with no package to read its annotations' fns by: every annotated item, and every instance, may generate.
+     fn unmarked() -> AvraSurface { self with { faces: self.faces.map((f) -> f with { generates: f.instance != null || f.annotated }) } }
+ 
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 23d6f42532b..27a515feb54 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -4393,7 +4393,13 @@ fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+         .Defined(_) -> {
+             let shape = cx.laying.shape(cx.head(cx.text_of(at.node)))
+             if shape != null { return cx.named_into(e, given, shape!, l) }
+-            let declared? = cx.signature(cx.text_of(at.node)) else { return if cx.torn(cx.text_of(at.node)) { null } else { cx.refuse(e, unsigned(cx.text_of(at.node))) } }
++            let declared? = cx.signature(cx.text_of(at.node)) else {
++                return cx
++                    .refuse(
++                        e,
++                        if cx.torn(cx.text_of(at.node)) { unread_call(cx.text_of(at.node)) } else { unsigned(cx.text_of(at.node)) },
++                    )
++            }
+             declared
+         },
+         .Closure or .Row(_) or .Verb(_, _) or .Dispatched(_, _) or .Context(_) -> null,
+@@ -5640,6 +5646,16 @@ fn nameless_seats(name: string) -> AvraVoice {
+     }
+ }
+ 
++/// A call of a name whose declaration could not be read: what stopped it is said where it stands, and this only where
++/// nothing is.
++fn unread_call(name: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${name}` is called, and nothing this program reads declares it",
++        help: "`use` it from the module that exports it, or declare it",
++        cause: AvraCause.Follows,
++    }
++}
++
+ /// A call the resolution reaches as a declared fn has that fn's signature.
+ fn unsigned(name: string) -> AvraVoice {
+     AvraVoice {
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 85da24bb4ef..192d0806a8c 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -948,7 +948,16 @@ impl AvraPackage {
+         if !self.stands() { return [refusal_at(f, at, no_package(self.name))] }
+         let named = self.manifest_name()
+         if named != null && named != self.name { return [refusal_at(f, at, misnamed(self.name, named!))] }
+-        import_judged(f, at, AvraReader.Foreign, i, self.files_of(i.path).map(self.marked))
++        let written = self.files_of(i.path)
++        let surfaces = written.map(self.marked)
++        if surfaces.any(it.torn) || !written.all(self.all_made) { return import_judged(f, at, AvraReader.Foreign, i, surfaces) }
++        import_judged(
++            f,
++            at,
++            AvraReader.Foreign,
++            i,
++            written.flat_map((p) -> paired(p, self.sources())).map((p) -> self.marked(p).known()),
++        )
+     }
+ 
+     /// Whether this package stands: listed, or placed where its directories can be asked.
+@@ -1070,8 +1079,9 @@ impl AvraPackage {
+         self.files_of(module).map((p) -> module_dir(p.path(), root))
+     }
+ 
+-    /// The files of this package's module `module`, read — its own module's where `module` is empty.
+-    fn module_surfaces(module: List<string>) -> List<AvraSurface> { self.files_of(module).map(self.placed) }
++    /// The files of this package's module `module`, read, each companion beside the file it is made of — its own module's
++    /// where `module` is empty.
++    fn module_surfaces(module: List<string>) -> List<AvraSurface> { self.files_of(module).flat_map((p) -> paired(p, self.sources())).map(self.placed) }
+ 
+     /// The file `file` with its sugars rewritten.
+     @question
+@@ -2424,7 +2434,9 @@ impl AvraWork {
+         for s in hosted.concat(self.wrong.get()) { if !self.homes.get().contains(s.file) { self.homes.push(s.file) } }
+         let homes = self.homes.get()
+         let placed = [AvraBuiltSaid { span: s.span, voice: s.voice, home: homes.index_of(s.file) } for s in hosted.concat(self.wrong.get())]
+-        let refused = made.refused.map((s) -> s with { home: s.home ?? 0 }).concat(placed)
++        let said = made.refused.map((s) -> s with { home: s.home ?? 0 }).concat(placed)
++        let causes = said.filter((s) -> !(s.voice.cause is .Follows))
++        let refused = if causes.is_empty() { said } else { causes }
+         code_hashes_answered(
+             made with { refused: [s for i, s in refused if refused.index_of(s) == i], homes: homes },
+             self.package,
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 3f44c57a389..80d3a0f5370 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -776,3 +776,41 @@ fn built_ahead(store: EngineMemoryStore) -> string {
+     APP.made_ahead("src/main.av")
+     units_shown(APP.program("src/main.av"))
+ }
++
++/// What `app` builds whose entry is `main`, over `@q.lib`: a fn `f` its generator wraps, and whatever else it makes.
++fn over_lib(main: string, made: string = "") -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx generating = per_ask(
++        (_a) -> AvraGenerated
++            .Made(["@wraps\nfn f() -> int { f\$body() + 1 }\n", made].filter(!it.is_empty())),
++    )
++    listed(main)
++    ctx.engine
++        .buffered(
++            EnginePlace.Package("@q.lib").at("src/l.av"),
++            "use @q.gen.{gen}\n\n@gen\nexport fn f() -> int { 1 }\n\nfn own() -> int { 2 }\n",
++        )
++    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/l.av"] })
++    units_shown(APP.program("src/main.av"))
++}
++
++spec "generated — what another package's generators make, imported" {
++    then "a fn it exports and a derive wraps is called through its wrapper" {
++        same(over_lib("use @q.lib.{f}\n\nlet v = f()\n"), "f@@q.lib/ f\$body@@q.lib/ — ")
++    }
++    then "a fn a generator makes and exports is called" {
++        same(
++            over_lib("use @q.lib.{g}\n\nlet v = g()\n", made: "export fn g() -> int { 4 }\n"),
++            "g@@q.lib/ — ",
++        )
++    }
++    then "a name it does not declare is refused at the import, never called as nothing" {
++        same(
++            over_lib("use @q.lib.{nowhere}\n\nlet v = nowhere()\n"),
++            " — `@q.lib` declares no `nowhere`",
++        )
++    }
++    then "a name it keeps private is refused at the import" {
++        over_lib("use @q.lib.{own}\n\nlet v = own()\n").ends_with("`@q.lib` keeps `own` private")
++    }
++}

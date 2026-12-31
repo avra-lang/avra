@@ -1,0 +1,3268 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 7da21e7618f..03a3b3c40cf 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -12,6 +12,8 @@ use @std.engine.engine.{engine, in_force}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, identity, make_dirs, renamed, write_text}
++use @std.link.{LinkAsk, LinkKind, linked_image}
++use @std.link.layout.{LinkUnit}
+ use @std.native.{Body, Lowered, emit_modes, host_kept_words, memory, units_kept, unreached_dropped}
+ use @std.path.{joined_path}
+ use @std.process.{Streams, cmd, this_program}
+@@ -49,9 +51,10 @@ export type ImageUnit = { name: string, object: UnitObject }
+ type ImageParts = { units: List<ImageUnit>, packages: List<string> }
+ 
+ /// THE IMAGE of the program the package `package` names, and where it stands: linked beside there and moved over it, so a
+-/// binary standing there is replaced, never written through.
++/// binary standing there is replaced, never written through. How it may be made is `kind`'s to say: a patched image and a
++/// whole one are two answers.
+ @question
+-export fn image(package: string) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package)) }
++export fn image(package: string, kind: LinkKind) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package, kind)) }
+ 
+ /// The objects and the packages a link of `package`'s program reads, apart from the link: a binary gone is linked again
+ /// from what stands, and an edit that compiles alike links nothing.
+@@ -116,21 +119,56 @@ fn body_of(u: AvraUnit) -> Body {
+ }
+ 
+ /// `package`'s program linked from its parts, each package's C and words, and the runtime.
+-fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
++fn linked(package: string, kind: LinkKind) -> Result<EngineLocation, ImageRefusal> {
+     let parts = image_parts(package)?
+     let build = EnginePlace.Package(package).at(BUILD)
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+     let out = joined_path(dir, package)
+-    // an object the store lost is let go with the answers that named it, so asked again the parts are made again
+-    let objects = objects_placed(parts) catch { stopped(objects_placed(image_parts(package)?))? }
+-    let _ = stopped(link(out, objects, stopped(link_words(package, parts.packages))?))?
+-    let _ = write_text("${out}.units", units_listed(parts.units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+     let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
++    let words = stopped(link_words(package, parts.packages))?
++    let ask = LinkAsk {
++        kind: kind,
++        at: at,
++        units: parts.units.map(link_unit),
++        around: stopped(link_print(words, parts.packages))?,
++    }
++    let made = stopped(
++        linked_image(ask, (room) -> linked_whole(out, package, parts, words.concat(room))),
++    )?
++    let _ = write_text("${out}.linked", made.told() + "\n") catch { fail ImageRefusal.Stopped("`${out}.linked` could not be written") }
++    let _ = write_text("${out}.units", units_listed(parts.units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+     in_force().left(at)
+     .Ok(at)
+ }
+ 
++fn link_unit(u: ImageUnit) -> LinkUnit { LinkUnit { name: u.name, object: u.object.blob() } }
++
++/// The binary at `out` of `package` linked whole from `parts`, beside `words`.
++fn linked_whole(out: string, package: string, parts: ImageParts, words: List<string>) -> Result<
++    string,
++    string,
++> {
++    // an object the store lost is let go with the answers that named it, so asked again the parts are made again
++    let objects = objects_placed(parts) catch {
++        let again = match image_parts(package) { .Ok(p) -> p, .Err(why) -> { fail why.told() } }
++        objects_placed(again)?
++    }
++    link(out, objects, words)
++}
++
++/// A print of what a link reads beside its units: `words`, each library file they may name of `packages`, and clang.
++fn link_print(words: List<string>, packages: List<string>) -> Result<string, string> {
++    let clang = match Clang.found(CWay {}) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
++    let files = [f for p in packages for f in library_files(p)?]
++    .Ok(
++        words
++            .concat(files.map((f) -> "${f} ${file_standing(EnginePlace.Machine.at(f)) ?? 0}"))
++            .concat([clang.version])
++            .join("\n"),
++    )
++}
++
+ /// Each object of `parts` as a file of its own.
+ fn objects_placed(parts: ImageParts) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in parts.units]) }
+ 
+@@ -212,10 +250,16 @@ fn archive(p: string) -> Result<List<string>, string> {
+ fn manifest_words(p: string) -> Result<List<string>, string> {
+     let search = filled(p, "search")?
+     let libs = filled(p, "libs")?
+-    for d in search { for l in libs { for s in LIBRARY_SUFFIXES { let _ = file_standing(EnginePlace.Machine.at("${d}/lib${l}${s}")) } } }
++    for f in library_files(p)? { let _ = file_standing(EnginePlace.Machine.at(f)) }
+     .Ok(["-L${d}" for d in search].concat(["-l${l}" for l in libs]))
+ }
+ 
++/// Every file a library the package `p`'s manifest names may be found as.
++fn library_files(p: string) -> Result<List<string>, string> {
++    let libs = filled(p, "libs")?
++    .Ok(["${d}/lib${l}${s}" for d in filled(p, "search")? for l in libs for s in LIBRARY_SUFFIXES])
++}
++
+ /// What a library's file may end in where a link looks for one.
+ const LIBRARY_SUFFIXES: List<string> = [".tbd", ".dylib", ".so", ".a"]
+ 
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 66e8cab2006..14e96fee4bd 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -11,6 +11,7 @@ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text}
++use @std.link.{LINK_PACKAGE, LinkKind}
+ use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+@@ -24,9 +25,10 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, "std-prelude"))
+     let me = AvraPackage.lying_at(name, dir)
+     in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
++    in_force().place(LINK_PACKAGE, joined_path(std, "std-link"))
+     me.place_reached(std)
+     if shown != null { return .Ok(made_shown(shown!)) }
+-    match image(me.name) {
++    match image(me.name, link_kind()) {
+         .Ok(at) -> .Ok(in_force().on_disk(at)!),
+         .Err(why) -> {
+             refusal_told(why.refused())
+@@ -35,6 +37,12 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     }
+ }
+ 
++/// How this build may make its image: whole, unless it is said to be one for development.
++fn link_kind() -> LinkKind { if argv().contains(PATCHED) { LinkKind.Patched } else { LinkKind.Whole } }
++
++/// The argument that says the image is for development: the one standing is patched where that is proved.
++const PATCHED: string = "--patched"
++
+ /// What the annotations of the file `file`, written `<package>/<path>`, make: its companions' text, as one.
+ fn made_shown(file: string) -> string {
+     let at = file.index_of("/")
+diff --git a/packages/std-io/src/c/std_io.c b/packages/std-io/src/c/std_io.c
+index 223ddcb5536..2162d63260c 100644
+--- a/packages/std-io/src/c/std_io.c
++++ b/packages/std-io/src/c/std_io.c
+@@ -75,9 +75,8 @@ int64_t avra_io_stamp(const char* path) {
+  * 0 for a path that is no regular file. No youth window: it tells files
+  * apart, never versions of one, so it answers only for a file never
+  * written in place. */
+-int64_t avra_io_identity(const char* path) {
+-    struct stat st;
+-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
++static int64_t identity_of(struct stat st) {
++    if (!S_ISREG(st.st_mode)) return 0;
+ #ifdef __APPLE__
+     struct timespec m = st.st_mtimespec, c = st.st_ctimespec;
+ #else
+@@ -92,6 +91,17 @@ int64_t avra_io_identity(const char* path) {
+     return h == 0 ? 1 : (int64_t)h;
+ }
+ 
++int64_t avra_io_identity(const char* path) {
++    struct stat st;
++    return stat(path, &st) == 0 ? identity_of(st) : 0;
++}
++
++/* The identity of the file `fd` is open on, whatever stands where it was opened. */
++int64_t avra_io_fd_identity(int64_t fd) {
++    struct stat st;
++    return fstat((int)fd, &st) == 0 ? identity_of(st) : 0;
++}
++
+ /* A read descriptor for the path, or -errno. A DIRECTORY is refused
+    here rather than at the first read: `open` on one succeeds and
+    `read` answers EISDIR only on some hosts, so the door says it. */
+diff --git a/packages/std-io/src/io.av b/packages/std-io/src/io.av
+index d1465ea2dc3..32889c078b4 100644
+--- a/packages/std-io/src/io.av
++++ b/packages/std-io/src/io.av
+@@ -25,6 +25,7 @@ extern fn avra_io_offset(fd: int) -> int
+ extern fn avra_trap(message: string)
+ extern fn avra_io_stamp(path: string) -> int
+ extern fn avra_io_identity(path: string) -> int
++extern fn avra_io_fd_identity(fd: int) -> int
+ extern fn avra_io_close(fd: int) -> int
+ extern fn avra_io_mkdir(path: string) -> int
+ extern fn avra_io_remove(path: string) -> int
+@@ -305,6 +306,12 @@ impl Opened {
+     /// is `NotText`, at the first byte that is not.
+     fn text() -> Result<string, IoError> { text_of("", self.span(0, self.size)?) }
+ 
++    /// The identity of the very file open, whatever stands where it was opened; null for one that is no regular file.
++    fn identity() -> int? {
++        let s = avra_io_fd_identity(self.fd)
++        if s <= 0 { null } else { s }
++    }
++
+     fn close() { let _ = avra_io_close(self.fd) }
+ }
+ 
+diff --git a/packages/std-link/avra.toml b/packages/std-link/avra.toml
+new file mode 100644
+index 00000000000..0792444f6a9
+--- /dev/null
++++ b/packages/std-link/avra.toml
+@@ -0,0 +1,12 @@
++[package]
++name        = "@std/link"
++version     = "0.0.1"
++description = "A program's image from its objects: linked whole, or the standing one patched in place of a link"
++
++[lib]
++name = "std-link"
++path = "src/link.av"
++
++# The calls no Avra verb makes: a file cloned, opened to be written over, and a page's digest in a signature.
++[link]
++headers = ["src/c/std_link.c"]
+diff --git a/packages/std-link/src/arm64.av b/packages/std-link/src/arm64.av
+new file mode 100644
+index 00000000000..ffd98e1daf2
+--- /dev/null
++++ b/packages/std-link/src/arm64.av
+@@ -0,0 +1,56 @@
++//! AARCH64'S INSTRUCTIONS that name an address: the fields each keeps it in.
++
++/// How far a branch reaches, either way.
++const BRANCH_REACH: int = 134217728
++
++/// The branch `word` aimed from `at` at `target`; none where it does not reach.
++export fn branch_to(word: int, at: int, target: int) -> int? {
++    let far = target - at
++    if far >= BRANCH_REACH || far < 0 - BRANCH_REACH || far & 3 != 0 { return null }
++    (word & BRANCH_HEAD) | ((far >> 2) & BRANCH_FIELD)
++}
++
++const BRANCH_HEAD: int = 4227858432
++
++const BRANCH_FIELD: int = 67108863
++
++/// A jump from `at` to `target`: what a body replaced begins with.
++export fn jump_to(at: int, target: int) -> int? { branch_to(JUMP, at, target) }
++
++const JUMP: int = 335544320
++
++/// The `adrp` `word` at `at` naming `target`'s page; none past four gigabytes.
++export fn page_to(word: int, at: int, target: int) -> int? {
++    let pages = (target >> 12) - (at >> 12)
++    if pages >= PAGE_REACH || pages < 0 - PAGE_REACH { return null }
++    (word & ADRP_KEPT) | ((pages & 3) << 29) | (((pages >> 2) & 524287) << 5)
++}
++
++const PAGE_REACH: int = 1048576
++
++const ADRP_KEPT: int = 2667577375
++
++/// The load, store or add `word` naming `target` within its page, scaled as its width asks; none where it is unaligned.
++export fn offset_to(word: int, target: int) -> int? {
++    let low = target & 4095
++    let unit = 1 << access_scale(word)
++    if low % unit != 0 { return null }
++    (word & OFFSET_KEPT) | low / unit * 1024
++}
++
++const OFFSET_KEPT: int = 4290774015
++
++/// The power of two a load or a store counts its offset in; none of an add.
++fn access_scale(word: int) -> int {
++    if word & 989855744 != 956301312 { return 0 }
++    let size = word >> 30
++    if size == 0 && word & 75497472 == 75497472 { 4 } else { size }
++}
++
++/// The load of a slot `word` made the address itself, `target`'s offset in its page added; none of any other instruction.
++export fn slot_relaxed(word: int, target: int) -> int? {
++    if word & 4290772992 != 4181721088 { return null }
++    ADD | ((target & 4095) << 10) | (word & 1023)
++}
++
++const ADD: int = 2432696320
+diff --git a/packages/std-link/src/c/std_link.c b/packages/std-link/src/c/std_link.c
+new file mode 100644
+index 00000000000..beb3899f0df
+--- /dev/null
++++ b/packages/std-link/src/c/std_link.c
+@@ -0,0 +1,61 @@
++/* A FILE PATCHED: cloned, opened to be written over, written at an offset, and a page's digest written where its
++   signature keeps it. Each answers a count or a descriptor, or -errno. No box is minted here. */
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <unistd.h>
++#ifdef __APPLE__
++#include <CommonCrypto/CommonDigest.h>
++#include <sys/clonefile.h>
++#endif
++
++/* `to` made a clone of `from`, sharing its blocks: a filesystem that clones nothing answers -ENOTSUP. */
++int64_t avra_link_cloned(const char* from, const char* to) {
++#ifdef __APPLE__
++    return clonefile(from, to, 0) == 0 ? 0 : -(int64_t)errno;
++#else
++    (void)from; (void)to;
++    return -(int64_t)ENOTSUP;
++#endif
++}
++
++int64_t avra_link_opened(const char* path, int64_t writing) {
++    int fd;
++    while ((fd = open(path, (writing ? O_RDWR : O_RDONLY) | O_CLOEXEC)) < 0 && errno == EINTR) {}
++    return fd < 0 ? -(int64_t)errno : fd;
++}
++
++static int64_t written(int fd, const uint8_t* octets, size_t n, off_t at) {
++    size_t done = 0;
++    while (done < n) {
++        ssize_t w = pwrite(fd, octets + done, n - done, at + (off_t)done);
++        if (w < 0 && errno == EINTR) continue;
++        if (w <= 0) return -(int64_t)(w < 0 ? errno : EIO);
++        done += (size_t)w;
++    }
++    return (int64_t)n;
++}
++
++int64_t avra_link_written(int64_t fd, const uint8_t* octets, int64_t n, int64_t at) {
++    return written((int)fd, octets, (size_t)n, (off_t)at);
++}
++
++/* The SHA-256 of the `n` octets at `from`, a page at most, written at `to`. */
++int64_t avra_link_signed(int64_t fd, int64_t from, int64_t n, int64_t to) {
++#ifdef __APPLE__
++    uint8_t page[16384], digest[CC_SHA256_DIGEST_LENGTH];
++    if (n < 0 || n > (int64_t)sizeof page) return -(int64_t)EINVAL;
++    size_t got = 0;
++    while (got < (size_t)n) {
++        ssize_t r = pread((int)fd, page + got, (size_t)n - got, (off_t)from + (off_t)got);
++        if (r < 0 && errno == EINTR) continue;
++        if (r <= 0) return -(int64_t)(r < 0 ? errno : EIO);
++        got += (size_t)r;
++    }
++    CC_SHA256(page, (CC_LONG)n, digest);
++    return written((int)fd, digest, sizeof digest, (off_t)to);
++#else
++    (void)fd; (void)from; (void)n; (void)to;
++    return -(int64_t)ENOTSUP;
++#endif
++}
+diff --git a/packages/std-link/src/file.av b/packages/std-link/src/file.av
+new file mode 100644
+index 00000000000..e40c1f368b2
+--- /dev/null
++++ b/packages/std-link/src/file.av
+@@ -0,0 +1,56 @@
++//! AN IMAGE'S FILE open: read and written where it stands, its signature's digests taken over what it then holds.
++use @std.io.{Entry, Opened, refused}
++use reason.{WholeReason}
++
++extern fn avra_link_cloned(from: string, to: string) -> int
++extern fn avra_link_opened(path: string, writing: int) -> int
++extern fn avra_link_written(fd: int, octets: Bytes, n: int, at: int) -> int
++extern fn avra_link_signed(fd: int, from: int, n: int, to: int) -> int
++
++/// A file open, until `closed`.
++export type ImageFile = { path: string, fd: int }
++
++/// `answer`, a refusal where the system refused.
++fn held(path: string, answer: int) -> Result<int, WholeReason> {
++    if answer < 0 { fail WholeReason.Unwritten(refused(path, 0 - answer).describe().message) }
++    .Ok(answer)
++}
++
++/// The file at `path` open to be read, or written over where `writing`.
++export fn image_file(path: string, writing: bool) -> Result<ImageFile, WholeReason> {
++    .Ok(
++        ImageFile {
++            path: path,
++            fd: held(path, avra_link_opened(path, if writing { 1 } else { 0 }))?,
++        },
++    )
++}
++
++/// `to` made a clone of the file at `from`, and open to be written over.
++export fn image_clone(from: string, to: string) -> Result<ImageFile, WholeReason> {
++    let _ = held(from, avra_link_cloned(from, to))?
++    image_file(to, true)
++}
++
++impl ImageFile {
++    /// The `n` octets at `at`; refused where the file ends before them.
++    fn span(at: int, n: int) -> Result<Bytes, WholeReason> {
++        let octets = opened(self.fd).span(at, n) catch { fail WholeReason.Unwritten("`${self.path}` does not read") }
++        if octets.length != n { fail WholeReason.Unwritten("`${self.path}` ends early") }
++        .Ok(octets)
++    }
++
++    /// `octets` written at `at`.
++    fn write(at: int, octets: Bytes) -> Result<int, WholeReason> { held(self.path, avra_link_written(self.fd, octets, octets.length, at)) }
++
++    /// The digest of the `n` octets at `from` written at `to`.
++    fn signed(from: int, n: int, to: int) -> Result<int, WholeReason> { held(self.path, avra_link_signed(self.fd, from, n, to)) }
++
++    /// Which file it is, whatever stands at its path by now.
++    fn identity() -> int? { opened(self.fd).identity() }
++
++    fn closed() { opened(self.fd).close() }
++}
++
++/// `fd` as `@std/io` reads one.
++fn opened(fd: int) -> Opened { Opened { fd: fd, kind: Entry.File, size: 0, mtime: 0 } }
+diff --git a/packages/std-link/src/format.av b/packages/std-link/src/format.av
+new file mode 100644
+index 00000000000..eca141f624e
+--- /dev/null
++++ b/packages/std-link/src/format.av
+@@ -0,0 +1,74 @@
++//! WHAT A FORMAT OF IMAGE OWES A PATCH: how its objects read, what its references become, where an address stands in its
++//! file, and what is written past the units themselves. Mach-O is one; ELF is another impl and another variant.
++use @std.engine.encoding.{Encoded}
++use @std.engine.hash.{EngineHash}
++use file.{ImageFile}
++use macho.image.{MachOShape, macho_surveyed}
++use names.{NameRow}
++use object.{LinkObject}
++use reason.{WholeReason}
++use references.{ReferenceKind}
++use room.{RoomLeft}
++
++/// Octets to be written, by where they stand in the file.
++export type ImageEdit = { at: int, octets: Bytes }
++
++/// An address the loader moves: where it stands and the address it holds.
++export type ImagePointer = { at: int, target: int }
++
++/// A span of the file whose digest the image keeps, and where.
++export type SignedSpan = { from: int, length: int, to: int }
++
++/// What a patch wrote: each edit, each address the loader moves, the data room after it, and the patch's own name.
++export type ImageWritten = { edits: List<ImageEdit>, pointers: List<ImagePointer>, data: RoomLeft, print: EngineHash }
++
++/// What a format adds: the edits its own tables owe, the digests to take once everything is written, and its shape after.
++export type ImageClosing = { edits: List<ImageEdit>, signed: List<SignedSpan>, shape: ImageShape }
++
++/// How a fn's frame is told: where the fn stands, how long it is, its steps, and its landing pads' slot and table.
++export type FrameTold = { at: int, length: int, steps: Bytes, landing: FrameLanding? }
++
++/// The slot a landing pad's personality is bound in, and the table it reads.
++export type FrameLanding = { slot: int, table: int }
++
++export trait ImageFormat {
++    /// The object `octets` of the unit `unit`.
++    fn object(unit: string, octets: Bytes) -> Result<LinkObject, WholeReason>
++
++    /// The kinds of reference its objects hold.
++    fn references() -> List<dyn ReferenceKind>
++
++    /// Where the address `address` stands in the file; none where the file holds none.
++    fn offset(address: int) -> int?
++
++    /// What a body at `at` begins with once `to` stands for it; none where it does not reach.
++    fn jump(at: int, to: int) -> Bytes?
++
++    /// What tells the file's own table, at `told_at`, that its name stands at `address`.
++    fn told(told_at: int, address: int) -> ImageEdit
++
++    /// The unwind rows telling `frame`, to stand at `at`.
++    fn rows(at: int, frame: FrameTold) -> Bytes
++
++    /// What fills the `left` octets of unwind room no row holds.
++    fn filler(left: int) -> Bytes
++
++    /// What the image owes past what `w` wrote.
++    fn closing(w: ImageWritten) -> Result<ImageClosing, WholeReason>
++}
++
++/// The shape of an image, by its format: what a patch reads of it, so the image's own header is read by whole links alone.
++@Encoded
++export enum ImageShape {
++    MachO(shape: MachOShape)
++}
++
++impl ImageShape {
++    fn format() -> dyn ImageFormat { match self { .MachO(s) -> s } }
++}
++
++/// What a whole link left: its shape, its rooms and the names it binds.
++export type ImageSurvey = { shape: ImageShape, code: RoomLeft, data: RoomLeft, unwind: RoomLeft, names: List<NameRow> }
++
++/// The image in `file`, read once where it was linked whole.
++export fn surveyed(file: ImageFile) -> Result<ImageSurvey, WholeReason> { macho_surveyed(file) }
+diff --git a/packages/std-link/src/layout.av b/packages/std-link/src/layout.av
+new file mode 100644
+index 00000000000..16930464cc4
+--- /dev/null
++++ b/packages/std-link/src/layout.av
+@@ -0,0 +1,72 @@
++//! THE LAYOUT OF A STANDING IMAGE: what a patch starts from, an answer of the engine held by the file it describes.
++use @std.engine.encoding.{Encoded}
++use @std.engine.hash.{EngineHash, hash}
++use @std.text.{bytes_builder}
++use format.{ImageShape}
++use room.{RoomLeft}
++use words.{high_word_at}
++
++/// A unit a program links: its name, one to a program, and its object, a blob of the store.
++@Encoded
++export type LinkUnit = { name: string, object: EngineHash }
++
++/// A name a patch placed: the address every reader of it holds, and where its body stands now.
++@Encoded
++export type PlacedName = { name: string, address: int, body: int }
++
++/// What an image holds: the print of all it links beside its units, its whole link's units and names as blobs, its shape,
++/// what is left of each room, and each unit and name placed since.
++@Encoded
++export type ImageLayout = {
++    around: string,
++    linked: EngineHash,
++    names: EngineHash,
++    shape: ImageShape,
++    code: RoomLeft,
++    data: RoomLeft,
++    unwind: RoomLeft,
++    placed: List<LinkUnit>,
++    bodies: List<PlacedName>,
++}
++
++/// How long a unit's row in `linked` is: its name's hash, then its object.
++const ROW: int = 32
++
++/// `units` as the rows a layout keeps of them.
++export fn linked_blob(units: List<LinkUnit>) -> Bytes {
++    let w = bytes_builder(ROW * units.length)
++    for u in units {
++        let name = hash(u.name.bytes())
++        for word in [name.high, name.low, u.object.high, u.object.low] { w.word(word, 8) }
++    }
++    w.built(0)
++}
++
++/// The units of `units` that stand otherwise than in an image whose whole link's are `linked`, those placed since at
++/// `placed`: each moved, or never linked.
++export fn moved_units(units: List<LinkUnit>, linked: Bytes, placed: List<LinkUnit>) -> List<
++    LinkUnit,
++> {
++    let now = linked_blob(units)
++    // most units stand where they did: only a row that differs in place is looked for
++    let differing = [i for i in 0..units.length if ROW * i >= linked.length || !same_row(now, linked, ROW * i)]
++    if differing.is_empty() && placed.is_empty() { return [] }
++    mut whole: Map<int, int> = {}
++    for at in 0..linked.length / ROW {
++        whole
++            .set(high_word_at(linked, ROW * at, 8) ^ high_word_at(linked, ROW * at + 8, 8), ROW * at)
++    }
++    mut since: Map<string, EngineHash> = {}
++    for u in placed { since.set(u.name, u.object) }
++    [units[i] for i in 0..units.length if {
++        let newer = since.get(units[i].name)
++        if newer != null {
++            newer! != units[i].object
++        } else {
++            let at = whole.get(high_word_at(now, ROW * i, 8) ^ high_word_at(now, ROW * i + 8, 8))
++            at == null || now.slice(ROW * i, ROW * i + ROW) != linked.slice(at!, at! + ROW)
++        }
++    }]
++}
++
++fn same_row(a: Bytes, b: Bytes, at: int) -> bool { (0..ROW / 8).all((i) -> high_word_at(a, at + 8 * i, 8) == high_word_at(b, at + 8 * i, 8)) }
+diff --git a/packages/std-link/src/link.av b/packages/std-link/src/link.av
+new file mode 100644
+index 00000000000..a557f24f8ce
+--- /dev/null
++++ b/packages/std-link/src/link.av
+@@ -0,0 +1,240 @@
++//! A PROGRAM'S IMAGE FROM ITS OBJECTS. A development image is the standing one patched wherever that is proved to hold
++//! what a whole link would — the cost is the units that moved — and linked whole everywhere else, the reason told. A
++//! release is always linked whole: a patched image's octets say how it was reached, a whole one's only what it is.
++use @std.c.{BuildTarget, CPackage, CWay}
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{engine, in_force}
++use @std.engine.files.{EngineLocation}
++use @std.engine.marks.{question}
++use @std.io.{draft_name, remove, renamed, this_process}
++use @std.text.{bytes_builder}
++use file.{image_clone, image_file}
++use format.{ImageSurvey, surveyed}
++use layout.{ImageLayout, LinkUnit, linked_blob, moved_units}
++use names.{names_blob}
++use patch.{ImagePatched, patched}
++use reason.{WholeReason}
++
++/// How an image may be made: an argument of every question that makes one, so the two kinds never share an answer.
++@Encoded
++export enum LinkKind {
++    /// Linked whole: a release, a gate, a fixed point.
++    Whole
++    /// The standing image patched where that is proved.
++    Patched
++}
++
++/// What an image is linked from: how it may be made, where it stands, its units in order with its entry last, a print of
++/// everything else the link reads — the machine it runs on among it — and that machine.
++export type LinkAsk = {
++    kind: LinkKind,
++    at: EngineLocation,
++    units: List<LinkUnit>,
++    around: string,
++    target: BuildTarget = BuildTarget.Host,
++}
++
++/// How an image was made.
++export enum LinkMade {
++    /// The standing image holds every unit asked for already.
++    Stood
++    /// These units placed in it.
++    Patched(units: List<string>)
++    /// Linked whole, and why.
++    Whole(reason: WholeReason)
++}
++
++impl LinkMade {
++    /// What is said of it.
++    fn told() -> string {
++        match self {
++            .Stood -> "the image stood",
++            .Patched(units) -> "patched: ${units.join(", ")}",
++            .Whole(reason) -> "linked whole: ${reason.told()}",
++        }
++    }
++}
++
++/// THE LAYOUT of the image that stood at `at` as the file `identity`: told by the link that left it (`settled`), and
++/// none of any other file — one deleted, touched or replaced has another identity, so it is never read as the one left.
++@question
++fn image_layout(_at: EngineLocation, _identity: int) -> ImageLayout? { null }
++
++/// The image `ask` names, standing: how it was made. `whole` links every unit, beside the words it is handed, to where
++/// the image stands.
++export fn linked_image(ask: LinkAsk, whole: fn(List<string>) -> Result<string, string>) -> Result<
++    LinkMade,
++    string,
++> {
++    if ask.kind == LinkKind.Whole {
++        let _ = whole([])?
++        return .Ok(LinkMade.Whole(WholeReason.Asked))
++    }
++    match ask.patched() {
++        .Ok(made) -> .Ok(made),
++        .Err(reason) -> {
++            let _ = whole([room_object(ask.target)?])?
++            ask.survey()
++            .Ok(LinkMade.Whole(reason))
++        },
++    }
++}
++
++impl LinkAsk {
++    /// Where the image stands on this machine.
++    fn path() -> string? { in_force().on_disk(self.at) }
++
++    /// The file standing there and its layout, read of what the last link left: neither is what this one is made from.
++    fn standing() -> Result<ImageStanding, WholeReason> {
++        let found: Cell<ImageStanding?> = Cell.new(null)
++        in_force()
++            .vouched(
++                () -> {
++                    let identity = in_force().identity_of(self.at)
++                    let layout = if identity == null { null } else { image_layout(self.at, identity!) }
++                    if layout != null { found.set(ImageStanding { identity: identity!, layout: layout! }) }
++                },
++            )
++        let s? = found.get() else { fail WholeReason.Unknown }
++        .Ok(s)
++    }
++
++    /// The standing image made to hold every unit, or why it is not.
++    fn patched() -> Result<LinkMade, WholeReason> {
++        let stands = self.standing()?
++        if stands.layout.around != self.around { fail WholeReason.Around }
++        let linked? = in_force().blob(stands.layout.linked) else { fail WholeReason.Lost("the units the image was linked from") }
++        let moved = moved_units(self.units, linked, stands.layout.placed)
++        if moved.is_empty() {
++            self.left(stands.layout, stands.identity)
++            return .Ok(LinkMade.Stood)
++        }
++        let path? = self.path() else { fail WholeReason.Unknown }
++        let draft = draft_of(path)
++        // a process of this number may have ended before it moved its own
++        let _ = remove(draft)
++        match self.drafted(path, draft, stands, moved) {
++            .Ok(done) -> .Ok(LinkMade.Patched(done.units)),
++            .Err(reason) -> {
++                let _ = remove(draft)
++                .Err(reason)
++            },
++        }
++    }
++
++    /// The image patched at `draft`, a clone of the one standing, and moved over it.
++    fn drafted(path: string, draft: string, stands: ImageStanding, moved: List<LinkUnit>) -> Result<
++        ImagePatched,
++        WholeReason,
++    > {
++        let file = image_clone(path, draft)?
++        defer file.closed()
++        // another build may have moved its own image here while this one was cloned
++        if in_force().identity_of(self.at) != stands.identity { fail WholeReason.Unknown }
++        let done = patched(file, stands.layout, moved, (symbol) -> self.defining(symbol))?
++        let _ = renamed(draft, path) catch { fail WholeReason.Unwritten("`${path}` could not be replaced") }
++        let identity? = file.identity() else { fail WholeReason.Unwritten("`${path}` is gone") }
++        self.left(done.layout, identity)
++        .Ok(done)
++    }
++
++    /// The unit whose object defines `symbol`.
++    fn defining(symbol: string) -> LinkUnit? {
++        let name = unit_name(symbol)
++        self.units.find(it.name == name)
++    }
++
++    /// The image a whole link just left, read and its layout told: one that takes no patch is told by none, so the next
++    /// link is whole too.
++    fn survey() {
++        let path? = self.path() else { return }
++        let file = image_file(path, false) catch { return }
++        defer file.closed()
++        let identity? = file.identity() else { return }
++        let s = surveyed(file) catch { return }
++        self.left(self.layout(s), identity)
++    }
++
++    /// The layout of the image surveyed as `s`.
++    fn layout(s: ImageSurvey) -> ImageLayout {
++        ImageLayout {
++            around: self.around,
++            linked: in_force().kept(linked_blob(self.units)),
++            names: in_force().kept(names_blob(s.names)),
++            shape: s.shape,
++            code: s.code,
++            data: s.data,
++            unwind: s.unwind,
++            placed: [],
++            bodies: [],
++        }
++    }
++
++    /// `layout` told as the layout of the file `identity`, and read: the answer being made holds it, and each blob it
++    /// names.
++    fn left(layout: ImageLayout, identity: int) {
++        for h in [layout.linked, layout.names] { in_force().kept_too(h) }
++        in_force()
++            .settled(image_layout_question(self.at, identity), () -> image_layout_answer(layout))
++        let _ = image_layout(self.at, identity)
++    }
++}
++
++/// Where this process drafts the image at `path`: beside it, since a clone stands on its own volume alone.
++export fn draft_of(path: string) -> string { draft_name(path, this_process(), 0) }
++
++/// An image standing: which file it is, and its layout.
++type ImageStanding = { identity: int, layout: ImageLayout }
++
++/// The unit whose object defines `symbol`: the backend spells each octet that is no letter, digit or `_` as `$` and two
++/// digits, after the underscore every symbol begins with.
++fn unit_name(symbol: string) -> string {
++    let octets = symbol.bytes()
++    let w = bytes_builder(octets.length)
++    mut at = 1
++    while at < octets.length {
++        if octets.at(at) == DOLLAR {
++            w.octet(digit(octets.at(at + 1)) * 16 + digit(octets.at(at + 2)))
++            at = at + 3
++        } else {
++            w.octet(octets.at(at))
++            at = at + 1
++        }
++    }
++    w.built(0).text_lossy()
++}
++
++const DOLLAR: int = 36
++
++/// What the hexadecimal digit `o`, an upper-case one, counts.
++fn digit(o: int) -> int { if o < 65 { o - 48 } else { o - 55 } }
++
++// ── The room a whole link leaves ────────────────────────────────
++
++/// The name this package's own files are placed under.
++export const LINK_PACKAGE: string = "@std/link"
++
++/// How much room a whole link leaves for code, data and unwind rows, in octets.
++const ROOM_CODE: int = 8388608
++
++const ROOM_DATA: int = 2097152
++
++const ROOM_UNWIND: int = 1572864
++
++/// The object that leaves it in an image of `target`.
++fn room_object(target: BuildTarget) -> Result<string, string> {
++    let way = CWay {
++        defines: [
++            "AVRA_ROOM_CODE=${ROOM_CODE}",
++            "AVRA_ROOM_DATA=${ROOM_DATA}",
++            "AVRA_ROOM_UNWIND=${ROOM_UNWIND}",
++        ],
++        target: target,
++    }
++    match CPackage { name: LINK_PACKAGE, way: way, directories: ["src/room"] }
++        .unit("src/room/slack.c")
++        .object() {
++        .Ok(o) -> .Ok(o.path),
++        .Err(e) -> .Err("the room a patch writes in did not build: ${e.describe().message}"),
++    }
++}
+diff --git a/packages/std-link/src/macho/commands.av b/packages/std-link/src/macho/commands.av
+new file mode 100644
+index 00000000000..5cdfbf4da73
+--- /dev/null
++++ b/packages/std-link/src/macho/commands.av
+@@ -0,0 +1,91 @@
++//! A MACH-O'S HEADER read: its segments, their sections, and the commands that name the rest.
++use macho.shapes.{HEADER, MAGIC, SECTION_ROW, SEGMENT, SEGMENT_HEAD}
++use words.{word_at}
++
++/// A segment: the addresses it holds, where its octets stand in the file, and its sections.
++export type MachOSegment = { name: string, address: int, size: int, offset: int, held: int, sections: List<MachOSection> }
++
++/// A section; `first` and `each` are the indirect symbol its first slot or stub names and how long each is.
++export type MachOSection = {
++    segment: string,
++    name: string,
++    address: int,
++    size: int,
++    offset: int,
++    align: int,
++    references_at: int,
++    references: int,
++    flags: int,
++    first: int,
++    each: int,
++}
++
++/// A header: its segments in order, and where each other command stands by its number.
++export type MachOHeader = { segments: List<MachOSegment>, commands: Map<int, int> }
++
++/// The header `head` begins; none where it is no 64-bit Mach-O.
++export fn macho_header(head: Bytes) -> MachOHeader? {
++    if head.length < HEADER || word_at(head, 0, 4) != MAGIC { return null }
++    mut segments: List<MachOSegment> = []
++    mut commands: Map<int, int> = {}
++    mut at = HEADER
++    for _c in 0..word_at(head, 16, 4) {
++        let number = word_at(head, at, 4)
++        if number == SEGMENT { segments.push(segment_at(head, at)) } else { commands.set(number, at) }
++        at = at + word_at(head, at + 4, 4)
++    }
++    MachOHeader { segments: segments, commands: commands }
++}
++
++/// How many octets the header of the file beginning `head` takes, its commands with it.
++export fn header_length(head: Bytes) -> int { HEADER + word_at(head, 20, 4) }
++
++fn segment_at(head: Bytes, at: int) -> MachOSegment {
++    MachOSegment {
++        name: name_at(head, at + 8),
++        address: word_at(head, at + 24, 8),
++        size: word_at(head, at + 32, 8),
++        offset: word_at(head, at + 40, 8),
++        held: word_at(head, at + 48, 8),
++        sections: [section_at(head, at + SEGMENT_HEAD + SECTION_ROW * i) for i in 0..word_at(head, at + 64, 4)],
++    }
++}
++
++fn section_at(head: Bytes, at: int) -> MachOSection {
++    MachOSection {
++        name: name_at(head, at),
++        segment: name_at(head, at + 16),
++        address: word_at(head, at + 32, 8),
++        size: word_at(head, at + 40, 8),
++        offset: word_at(head, at + 48, 4),
++        align: 1 << word_at(head, at + 52, 4),
++        references_at: word_at(head, at + 56, 4),
++        references: word_at(head, at + 60, 4),
++        flags: word_at(head, at + 64, 4),
++        first: word_at(head, at + 68, 4),
++        each: word_at(head, at + 72, 4),
++    }
++}
++
++/// A name of sixteen octets at most, zero past its end.
++fn name_at(head: Bytes, at: int) -> string {
++    let end = (at..at + 16).find((i) -> head.at(i) == 0) ?? at + 16
++    head.slice(at, end).text_lossy()
++}
++
++/// The text at `at`, up to the first zero.
++export fn text_at(strings: Bytes, at: int) -> string {
++    mut end = at
++    while strings.at(end) != 0 { end = end + 1 }
++    strings.slice(at, end).text_lossy()
++}
++
++impl MachOHeader {
++    /// The section `name` of the segment `segment`.
++    fn section(segment: string, name: string) -> MachOSection? {
++        let holds? = self.segment(segment) else { return null }
++        holds.sections.find(it.name == name)
++    }
++
++    fn segment(name: string) -> MachOSegment? { self.segments.find(it.name == name) }
++}
+diff --git a/packages/std-link/src/macho/image.av b/packages/std-link/src/macho/image.av
+new file mode 100644
+index 00000000000..c161d2f9f2b
+--- /dev/null
++++ b/packages/std-link/src/macho/image.av
+@@ -0,0 +1,363 @@
++//! AN ARM64 MACH-O IMAGE: where its rooms, its names and its tables stand, and what a patch owes them — the chain each
++//! data page's addresses are moved by, the image's own name, and the digest of each page written.
++use @std.engine.encoding.{Encoded}
++use arm64.{jump_to}
++use file.{ImageFile}
++use format.{
++    FrameTold,
++    ImageClosing,
++    ImageEdit,
++    ImageFormat,
++    ImagePointer,
++    ImageShape,
++    ImageSurvey,
++    ImageWritten,
++    SignedSpan,
++}
++use macho.commands.{MachOHeader, MachOSection, MachOSegment, header_length, macho_header, text_at}
++use macho.object.{macho_object}
++use macho.references.{arm64_references}
++use macho.shapes.{
++    CHAINED_FIXUPS,
++    CHAIN_PAGE,
++    CODE_SIGNATURE,
++    DYSYMTAB,
++    HEADER,
++    SIGNED_PAGE,
++    SYMBOL_ROW,
++    SYMTAB,
++    UUID,
++}
++use macho.unwind.{UnwindLanding, unwind_filler, unwind_rows}
++use names.{NameBound, NameKind, NameRow, name_row}
++use object.{LinkObject}
++use reason.{LinkRoom, WholeReason}
++use references.{ReferenceKind}
++use room.{RoomLeft}
++use words.{high_word_at, octets_of, word_at}
++
++/// A run of addresses the file holds, and where.
++@Encoded
++export type MachOSpan = { address: int, size: int, offset: int }
++
++/// The last address of a chain: where it stands and what it holds.
++@Encoded
++export type ChainTail = { at: int, target: int }
++
++/// Where the digests of a signature stand, how many, and the octets they are taken over.
++@Encoded
++export type MachOSignature = { digests: int, pages: int, limit: int }
++
++/// What a patch reads of a Mach-O image: its first address, its spans, the segment its data room stands in and the offset
++/// of that segment's chain starts, how far the room's chains are a patch's and the last address on them, the offset of
++/// the image's own name, and its signature.
++@Encoded
++export type MachOShape = {
++    base: int,
++    spans: List<MachOSpan>,
++    data_from: int,
++    chain_starts: int,
++    chained: int,
++    tail: ChainTail?,
++    name_at: int,
++    signature: MachOSignature,
++}
++
++impl ImageFormat for MachOShape {
++    fn object(unit: string, octets: Bytes) -> Result<LinkObject, WholeReason> { macho_object(unit, octets) }
++
++    fn references() -> List<dyn ReferenceKind> { arm64_references() }
++
++    fn offset(address: int) -> int? {
++        let s? = self.spans.find(address >= it.address && address < it.address + it.size) else { return null }
++        s.offset + address - s.address
++    }
++
++    fn jump(at: int, to: int) -> Bytes? {
++        let word? = jump_to(at, to) else { return null }
++        octets_of(word, 4)
++    }
++
++    fn told(told_at: int, address: int) -> ImageEdit { ImageEdit { at: told_at + 8, octets: octets_of(address, 8) } }
++
++    fn rows(at: int, frame: FrameTold) -> Bytes {
++        let l = frame.landing
++        unwind_rows(
++            at,
++            frame.at,
++            frame.length,
++            frame.steps,
++            if l == null { null } else { UnwindLanding { slot: l!.slot, table: l!.table } },
++        )
++    }
++
++    fn filler(left: int) -> Bytes { unwind_filler(left) }
++
++    fn closing(w: ImageWritten) -> Result<ImageClosing, WholeReason> {
++        let chains = self.chains(w.pointers.sorted_by_key(it.at), w.data)
++        let edits = chains
++            .concat(
++                [
++                    ImageEdit {
++                        at: self.name_at,
++                        octets: octets_of(w.print.high, 8).concat(octets_of(w.print.low, 8)),
++                    },
++                ],
++            )
++        let pages = [p for e in w.edits.concat(edits) for p in e.at / SIGNED_PAGE..(e.at + e.octets.length - 1) / SIGNED_PAGE + 1]
++            .distinct()
++            .sorted()
++        if pages.any(it >= self.signature.pages) { fail WholeReason.Roomless("an edit past what its signature covers") }
++        let last = w.pointers.sorted_by_key(it.at).last()
++        .Ok(
++            ImageClosing {
++                edits: edits,
++                signed: pages.map((p) -> self.signature.span(p)),
++                shape: ImageShape
++                    .MachO(
++                        self with { chained: max_of(self.chained, w.data.next()), tail: if last == null { self.tail } else { ChainTail { at: last!.at, target: last!.target } } },
++                    ),
++            },
++        )
++    }
++}
++
++fn max_of(a: int, b: int) -> int { if a > b { a } else { b } }
++
++impl MachOSignature {
++    /// The page `p`, and where its digest stands.
++    fn span(p: int) -> SignedSpan {
++        let from = p * SIGNED_PAGE
++        let left = self.limit - from
++        SignedSpan {
++            from: from,
++            length: if left < SIGNED_PAGE { left } else { SIGNED_PAGE },
++            to: self.digests + DIGEST * p,
++        }
++    }
++}
++
++const DIGEST: int = 32
++
++/// What a chain's start says of a page that holds no address the loader moves.
++const NO_CHAIN: int = 65535
++
++impl MachOShape {
++    /// The chains of the data room once the addresses `pointers`, in order, stand in it, `data` the room after: each page
++    /// begun now starts at its first address or nowhere, and one begun before goes on from its last.
++    fn chains(pointers: List<ImagePointer>, data: RoomLeft) -> List<ImageEdit> {
++        mut out: List<ImageEdit> = []
++        for i, p in pointers.enumerate() {
++            let next = pointers.get(i + 1)
++            let after = if next != null && self.page(next!.at) == self.page(p.at) { next!.at } else { p.at }
++            out.push(self.link(p.at, p.target, after))
++        }
++        let begun = self.page(self.chained + CHAIN_PAGE - 1)
++        for page in self.page(self.chained)..self.page(data.next() + CHAIN_PAGE - 1) {
++            let first = pointers.find((p) -> self.page(p.at) == page)
++            let on_page = self.tail != null && self.page(self.tail!.at) == page
++            if page < begun && on_page {
++                if first != null { out.push(self.link(self.tail!.at, self.tail!.target, first!.at)) }
++                continue
++            }
++            if page < begun && first == null { continue }
++            out
++                .push(
++                    ImageEdit {
++                        at: self.chain_starts + 2 * page,
++                        octets: octets_of(
++                            if first == null { NO_CHAIN } else { first!.at & CHAIN_PAGE - 1 },
++                            2,
++                        ),
++                    },
++                )
++        }
++        out
++    }
++
++    /// The page of the data segment `address` stands on.
++    fn page(address: int) -> int { (address - self.data_from) / CHAIN_PAGE }
++
++    /// The address at `at` holding `target`, the next on its page at `next`, itself where it is the last.
++    fn link(at: int, target: int, next: int) -> ImageEdit {
++        ImageEdit {
++            at: self.offset(at)!,
++            octets: octets_of(target - self.base | ((next - at) / 4).wrapping_shl(51), 8),
++        }
++    }
++}
++
++// ── The image a whole link left ─────────────────────────────────
++
++/// The sections a whole link leaves room in.
++const ROOM: string = "__av_room"
++
++/// How many octets of the code room its own instructions hold.
++const ROOM_HEAD: int = 16
++
++/// The image in `file`.
++export fn macho_surveyed(file: ImageFile) -> Result<ImageSurvey, WholeReason> {
++    let head = file.span(0, header_length(file.span(0, HEADER)?))?
++    let header? = macho_header(head) else { fail WholeReason.Roomless("it is no 64-bit Mach-O") }
++    let code = found(header.section("__TEXT", ROOM), "no code room")?
++    let data = found(header.section("__DATA", ROOM), "no data room")?
++    let unwind = unwind_room(
++        file,
++        found(header.section("__TEXT", "__eh_frame"), "no unwind rows")?,
++        code.address,
++    )?
++    let text = found(header.segment("__TEXT"), "no code")?
++    let held = header.segments.find_index(it.name == "__DATA")!
++    .Ok(
++        ImageSurvey {
++            shape: ImageShape
++                .MachO(
++                    MachOShape {
++                        base: text.address,
++                        spans: [MachOSpan { address: s.address, size: s.held, offset: s.offset } for s in header.segments if s.held > 0],
++                        data_from: header.segments[held].address,
++                        chain_starts: chain_starts(
++                            file,
++                            head,
++                            found(header.commands.get(CHAINED_FIXUPS), "no chained fixups")?,
++                            held,
++                        )?,
++                        chained: data.address,
++                        tail: null,
++                        name_at: found(header.commands.get(UUID), "no name of its own")? + 8,
++                        signature: signature(
++                            file,
++                            head,
++                            found(header.commands.get(CODE_SIGNATURE), "no signature")?,
++                        )?,
++                    },
++                ),
++            code: RoomLeft {
++                room: LinkRoom.Code,
++                from: code.address + ROOM_HEAD,
++                taken: 0,
++                total: code.size - ROOM_HEAD,
++            },
++            data: RoomLeft { room: LinkRoom.Data, from: data.address, taken: 0, total: data.size },
++            unwind: unwind,
++            names: names_of(file, head, header)?,
++        },
++    )
++}
++
++/// `x`, an image holding `what` in its place refused.
++fn found<T>(x: T?, what: string) -> Result<T, WholeReason> {
++    let held? = x else { fail WholeReason.Roomless(what) }
++    .Ok(held)
++}
++
++/// The room for unwind rows: the row of the code's room at `code`, which holds nothing but room.
++fn unwind_room(file: ImageFile, rows: MachOSection, code: int) -> Result<RoomLeft, WholeReason> {
++    let octets = file.span(rows.offset, rows.size)?
++    mut at = 0
++    while at + 16 <= octets.length {
++        let length = word_at(octets, at, 4) + 4
++        if word_at(octets, at + 4, 4) != 0 &&
++            rows.address + at + 8 + word_at(octets, at + 8, 8) == code {
++            return .Ok(
++                RoomLeft { room: LinkRoom.Unwind, from: rows.address + at, taken: 0, total: length },
++            )
++        }
++        at = at + length
++    }
++    .Err(WholeReason.Roomless("no unwind room"))
++}
++
++/// Where the chain starts of the `segment`th segment stand in the file, each two octets a page.
++fn chain_starts(file: ImageFile, head: Bytes, command: int, segment: int) -> Result<
++    int,
++    WholeReason,
++> {
++    let fixups = word_at(head, command + 8, 4)
++    let starts = fixups + word_at(file.span(fixups, 8)?, 4, 4)
++    let of_segment = word_at(file.span(starts + 4 + 4 * segment, 4)?, 0, 4)
++    let row = file.span(starts + of_segment, 22)?
++    if of_segment == 0 || word_at(row, 4, 2) != CHAIN_PAGE || word_at(row, 6, 2) != BY_OFFSET { fail WholeReason.Roomless("its addresses are chained another way") }
++    .Ok(starts + of_segment + 22)
++}
++
++/// The format of chained address this writes: an offset from the image's first, the next four octets a count.
++const BY_OFFSET: int = 6
++
++/// The signature the command at `command` names: an ad-hoc one the linker wrote, its digests SHA-256 over 4 KB pages.
++fn signature(file: ImageFile, head: Bytes, command: int) -> Result<MachOSignature, WholeReason> {
++    let at = word_at(head, command + 8, 4)
++    let outer = file.span(at, 20)?
++    let directory = at + high_word_at(outer, 16, 4)
++    let row = file.span(directory, 40)?
++    if high_word_at(outer, 8, 4) != 1 ||
++        row.at(36) != DIGEST ||
++        row.at(37) != SHA256 ||
++        row.at(39) != PAGE_POWER {
++        fail WholeReason.Roomless("it is signed another way")
++    }
++    .Ok(
++        MachOSignature {
++            digests: directory + high_word_at(row, 16, 4),
++            pages: high_word_at(row, 28, 4),
++            limit: high_word_at(row, 32, 4),
++        },
++    )
++}
++
++const SHA256: int = 2
++
++const PAGE_POWER: int = 12
++
++/// Every name the image binds: its own shared ones, then each library's by its stub and by its slot.
++fn names_of(file: ImageFile, head: Bytes, header: MachOHeader) -> Result<List<NameRow>, WholeReason> {
++    let command = found(header.commands.get(SYMTAB), "no names")?
++    let indirect = found(header.commands.get(DYSYMTAB), "no library names")?
++    let table_at = word_at(head, command + 8, 4)
++    let count = word_at(head, command + 12, 4)
++    let rows = file.span(table_at, SYMBOL_ROW * count)?
++    let strings = file.span(word_at(head, command + 16, 4), word_at(head, command + 20, 4))?
++    let libraries = file.span(word_at(head, indirect + 56, 4), 4 * word_at(head, indirect + 60, 4))?
++    mut out: List<NameRow> = []
++    for i in 0..count {
++        let at = SYMBOL_ROW * i
++        let kind = rows.at(at + 4)
++        if kind & STANDS != STANDS || kind & NAMED_ABROAD == 0 { continue }
++        out
++            .push(
++                name_row(
++                    text_at(strings, word_at(rows, at, 4)),
++                    NameKind.Defined,
++                    NameBound { address: word_at(rows, at + 8, 8), told_at: table_at + at },
++                ),
++            )
++    }
++    for s in [
++        SlotSection { section: header.section("__TEXT", "__stubs"), kind: NameKind.Stub },
++        SlotSection { section: header.section("__DATA_CONST", "__got"), kind: NameKind.Slot },
++    ] {
++        let section? = s.section else { continue }
++        let each = if section.each == 0 { 8 } else { section.each }
++        for i in 0..section.size / each {
++            let symbol = word_at(libraries, 4 * (section.first + i), 4)
++            if symbol >= count { continue }
++            out
++                .push(
++                    name_row(
++                        text_at(strings, word_at(rows, SYMBOL_ROW * symbol, 4)),
++                        s.kind,
++                        NameBound { address: section.address + each * i, told_at: 0 },
++                    ),
++                )
++        }
++    }
++    .Ok(out)
++}
++
++/// A section of slots or stubs, and what a name in it is asked as.
++type SlotSection = { section: MachOSection?, kind: NameKind }
++
++/// The bits of a symbol's kind: it stands in a section, and others may name it, or might have before the link.
++const STANDS: int = 14
++
++const NAMED_ABROAD: int = 17
+diff --git a/packages/std-link/src/macho/object.av b/packages/std-link/src/macho/object.av
+new file mode 100644
+index 00000000000..375f5eaeaed
+--- /dev/null
++++ b/packages/std-link/src/macho/object.av
+@@ -0,0 +1,199 @@
++//! A UNIT'S OBJECT read from its Mach-O: its sections by the room each takes, each reference with what the rows before it
++//! say of it, and the frames its own unwind rows do not tell.
++use object.{LinkObject, ObjectFrame, ObjectPlace, ObjectReference, ObjectSection, ObjectSymbol}
++use reason.{LinkRoom, WholeReason}
++use macho.commands.{MachOSection, macho_header, text_at}
++use macho.references.{ADDEND, SUBTRACTOR}
++use macho.shapes.{RELOCATION_ROW, SYMBOL_ROW, SYMTAB, ZERO_FILL}
++use macho.unwind.{BY_ROW, FRAME_KIND, frame_steps}
++use words.{signed, word_at}
++
++/// The room each section takes. One no row names is placed nowhere, so its unit is never patched in.
++type SectionRoom = { segment: string, name: string, room: LinkRoom }
++
++const SECTION_ROOMS: List<SectionRoom> = table<SectionRoom> {
++    segment  | name               | room
++    "__TEXT" | "__text"           | LinkRoom.Code
++    "__TEXT" | "__const"          | LinkRoom.Code
++    "__TEXT" | "__cstring"        | LinkRoom.Code
++    "__TEXT" | "__literal4"       | LinkRoom.Code
++    "__TEXT" | "__literal8"       | LinkRoom.Code
++    "__TEXT" | "__literal16"      | LinkRoom.Code
++    "__TEXT" | "__gcc_except_tab" | LinkRoom.Code
++    "__TEXT" | "__eh_frame"       | LinkRoom.Unwind
++    "__DATA" | "__data"           | LinkRoom.Data
++    "__DATA" | "__const"          | LinkRoom.Data
++    "__DATA" | "__bss"            | LinkRoom.Data
++    "__LD"   | "__compact_unwind" | LinkRoom.Told
++}
++
++/// The object `octets` of the unit `unit`.
++export fn macho_object(unit: string, octets: Bytes) -> Result<LinkObject, WholeReason> {
++    let header? = macho_header(octets) else { fail WholeReason.Unplaced(unit, "no Mach-O object") }
++    let rows = [s for g in header.segments for s in g.sections]
++    let symbols = symbols_of(octets, rows, header.commands.get(SYMTAB))
++    let sections = [section_of(unit, octets, s)? for s in rows]
++    .Ok(
++        LinkObject {
++            sections: sections,
++            symbols: symbols,
++            frames: frames_of(unit, sections, symbols)?,
++        },
++    )
++}
++
++fn section_of(unit: string, octets: Bytes, s: MachOSection) -> Result<ObjectSection, WholeReason> {
++    let row? = SECTION_ROOMS.find(it.segment == s.segment && it.name == s.name) else {
++        fail WholeReason.Unplaced(unit, "a section `${s.segment},${s.name}`")
++    }
++    .Ok(
++        ObjectSection {
++            name: s.name,
++            room: row.room,
++            base: s.address,
++            align: s.align,
++            size: s.size,
++            octets: if s.flags & 255 == ZERO_FILL { null } else { octets.slice(s.offset, s.offset + s.size) },
++            references: references_of(unit, octets, s, row.room)?,
++        },
++    )
++}
++
++/// Each reference of `s`: a row that adds to the next, or that the next is taken from, read into it. A plain address
++/// naming a section and no symbol is read only in notes, where its octets say the place.
++fn references_of(unit: string, octets: Bytes, s: MachOSection, room: LinkRoom) -> Result<
++    List<ObjectReference>,
++    WholeReason,
++> {
++    mut out: List<ObjectReference> = []
++    mut added = 0
++    mut less: int? = null
++    for i in 0..s.references {
++        let at = s.references_at + RELOCATION_ROW * i
++        let word = word_at(octets, at + 4, 4)
++        let named = word & 16777215
++        let kind = word >> 28
++        if kind == ADDEND {
++            added = signed(named, 24)
++            continue
++        }
++        if kind == SUBTRACTOR {
++            less = named
++            continue
++        }
++        let by_symbol = (word >> 27) & 1 == 1
++        if by_symbol {
++            out
++                .push(
++                    ObjectReference {
++                        at: word_at(octets, at, 4),
++                        kind: kind,
++                        symbol: named,
++                        added: added,
++                        less: less,
++                    },
++                )
++        } else if room != LinkRoom.Told { fail WholeReason.Unplaced(unit, "a reference to a section") }
++        added = 0
++        less = null
++    }
++    .Ok(out)
++}
++
++fn symbols_of(octets: Bytes, rows: List<MachOSection>, command: int?) -> List<ObjectSymbol> {
++    let at? = command else { return [] }
++    let table_at = word_at(octets, at + 8, 4)
++    let strings = word_at(octets, at + 16, 4)
++    [symbol_at(octets, rows, table_at + SYMBOL_ROW * i, strings) for i in 0..word_at(octets, at + 12, 4)]
++}
++
++fn symbol_at(octets: Bytes, rows: List<MachOSection>, at: int, strings: int) -> ObjectSymbol {
++    let kind = octets.at(at + 4)
++    let section = octets.at(at + 5) - 1
++    ObjectSymbol {
++        name: text_at(octets, strings + word_at(octets, at, 4)),
++        at: if kind & 14 == 14 {
++            ObjectPlace {
++                section: section,
++                offset: word_at(octets, at + 8, 8) - rows[section].address,
++            }
++        } else {
++            null
++        },
++        shared: kind & 1 == 1,
++    }
++}
++
++/// How long one compact row is.
++const COMPACT_ROW: int = 32
++
++/// The frame of each fn no unwind row of the object's own tells: the one its compact row tells, or, where it has none,
++/// a fresh one's — a fn that makes no frame is told by no row.
++fn frames_of(unit: string, sections: List<ObjectSection>, symbols: List<ObjectSymbol>) -> Result<
++    List<ObjectFrame>,
++    WholeReason,
++> {
++    let told = [symbols[r.symbol].at! for s in sections if s.room == LinkRoom.Unwind for r in s.references if r.less != null && symbols[r.symbol].at != null]
++    let compact = [f? for s in sections if s.room == LinkRoom.Told for i in 0..s.size / COMPACT_ROW for f in [compact_frame(unit, sections, symbols, told, s, COMPACT_ROW * i)]]
++    let rowless = [plain_frame(sections, y.at!) for y in symbols if y.shared && y.at != null && sections[y.at!.section].name == TEXT]
++    let known = told.concat(compact.map(it.at))
++    .Ok(
++        compact
++            .filter((f) -> !told.contains(f.at))
++            .concat(rowless.filter((f) -> !known.contains(f.at))),
++    )
++}
++
++const TEXT: string = "__text"
++
++/// The frame of the fn at `at` that no row tells: fresh, to the end of its section.
++fn plain_frame(sections: List<ObjectSection>, at: ObjectPlace) -> ObjectFrame {
++    ObjectFrame {
++        at: at,
++        length: sections[at.section].size - at.offset,
++        steps: "".bytes(),
++        personality: null,
++        table: null,
++    }
++}
++
++/// The frame the compact row at `at` of `s` tells.
++fn compact_frame(
++    unit: string,
++    sections: List<ObjectSection>,
++    symbols: List<ObjectSymbol>,
++    told: List<ObjectPlace>,
++    s: ObjectSection,
++    at: int,
++) -> Result<ObjectFrame, WholeReason> {
++    let octets = s.octets!
++    let word = word_at(octets, at + 12, 4)
++    let stands = placed_by(sections, symbols, s, at)!
++    if word & FRAME_KIND == BY_ROW && !told.contains(stands) { fail WholeReason.Unplaced(unit, "a frame told by a row it lacks") }
++    // a frame its own row tells is told there: this one's steps are read by none
++    let steps? = (if word & FRAME_KIND == BY_ROW { "".bytes() } else { frame_steps(word) }) else {
++        fail WholeReason.Unplaced(unit, "a frame told by the compact word ${word}")
++    }
++    let personality = s.references.find(it.at == at + 16)?.symbol
++    .Ok(
++        ObjectFrame {
++            at: stands,
++            length: word_at(octets, at + 8, 4),
++            steps: steps,
++            personality: personality,
++            table: if personality == null { null } else { placed_by(sections, symbols, s, at + 24) },
++        },
++    )
++}
++
++/// The place the address at `at` of the notes `s` names: past the symbol its reference names, or by the address itself.
++fn placed_by(sections: List<ObjectSection>, symbols: List<ObjectSymbol>, s: ObjectSection, at: int) -> ObjectPlace? {
++    let value = word_at(s.octets!, at, 8)
++    let named = s.references.find(it.at == at)
++    if named != null {
++        let p? = symbols[named!.symbol].at else { return null }
++        return p with { offset: p.offset + value }
++    }
++    let i? = sections.find_index((x) -> value >= x.base && value < x.base + x.size) else { return null }
++    ObjectPlace { section: i, offset: value - sections[i].base }
++}
+diff --git a/packages/std-link/src/macho/references.av b/packages/std-link/src/macho/references.av
+new file mode 100644
+index 00000000000..953e5a90d08
+--- /dev/null
++++ b/packages/std-link/src/macho/references.av
+@@ -0,0 +1,106 @@
++//! THE KINDS OF REFERENCE AN ARM64 OBJECT HOLDS, an impl each. `ARM64_RELOC_ADDEND` and `ARM64_RELOC_SUBTRACTOR` are
++//! none of them: each says something of the row after it, and is read into that row.
++use arm64.{branch_to, offset_to, page_to, slot_relaxed}
++use references.{ReferenceKind, ReferenceSite, ReferenceTakes, ReferenceWritten}
++use words.{signed}
++
++/// The numbers of the rows read into the one after them.
++export const ADDEND: int = 10
++
++export const SUBTRACTOR: int = 1
++
++/// The number of a plain address.
++export const UNSIGNED: int = 0
++
++/// Every kind a patch writes.
++export once fn arm64_references() -> List<dyn ReferenceKind> {
++    [Branch {}, Page {}, PageOffset {}, SlotPage {}, SlotPageOffset {}, Pointer {}, SlotDistance {}]
++}
++
++/// `word`, where there is one, as an instruction.
++fn instruction(word: int?) -> ReferenceWritten? { if word == null { null } else { ReferenceWritten.Word(word!, 4) } }
++
++/// `bl` and `b`.
++type Branch = {}
++
++impl ReferenceKind for Branch {
++    fn number() -> int { 2 }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Entry }
++    fn width() -> int { 4 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? { instruction(branch_to(site.word, site.at, site.target.address())) }
++}
++
++/// The `adrp` of an address.
++type Page = {}
++
++impl ReferenceKind for Page {
++    fn number() -> int { 3 }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Address }
++    fn width() -> int { 4 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? { instruction(page_to(site.word, site.at, site.target.address())) }
++}
++
++/// The low half of an address.
++type PageOffset = {}
++
++impl ReferenceKind for PageOffset {
++    fn number() -> int { 4 }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Address }
++    fn width() -> int { 4 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? { instruction(offset_to(site.word, site.target.address())) }
++}
++
++/// The `adrp` of a slot, or of the address itself where no slot holds it.
++type SlotPage = {}
++
++impl ReferenceKind for SlotPage {
++    fn number() -> int { 5 }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Slot }
++    fn width() -> int { 4 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? { instruction(page_to(site.word, site.at, site.target.address())) }
++}
++
++/// The load of a slot, made an add of the address itself where no slot holds it.
++type SlotPageOffset = {}
++
++impl ReferenceKind for SlotPageOffset {
++    fn number() -> int { 6 }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Slot }
++    fn width() -> int { 4 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? {
++        instruction(
++            match site.target {
++                .At(a) -> slot_relaxed(site.word, a),
++                .Behind(s) -> offset_to(site.word, s),
++            },
++        )
++    }
++}
++
++/// An address in data, or how far one is from another.
++type Pointer = {}
++
++impl ReferenceKind for Pointer {
++    fn number() -> int { UNSIGNED }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Address }
++    fn width() -> int { 8 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? {
++        let to = site.target.address() + site.word
++        if site.less == null { ReferenceWritten.Moved(to) } else { ReferenceWritten.Word(to - site.less!, 8) }
++    }
++}
++
++/// How far a slot is from here: what an unwind row names its personality by.
++type SlotDistance = {}
++
++impl ReferenceKind for SlotDistance {
++    fn number() -> int { 7 }
++    fn takes() -> ReferenceTakes { ReferenceTakes.Slot }
++    fn width() -> int { 4 }
++    fn written(site: ReferenceSite) -> ReferenceWritten? {
++        match site.target {
++            .At(_) -> null,
++            .Behind(s) -> ReferenceWritten.Word(s - site.at + signed(site.word, 32), 4),
++        }
++    }
++}
+diff --git a/packages/std-link/src/macho/shapes.av b/packages/std-link/src/macho/shapes.av
+new file mode 100644
+index 00000000000..51ffeb5f458
+--- /dev/null
++++ b/packages/std-link/src/macho/shapes.av
+@@ -0,0 +1,37 @@
++//! MACH-O'S SHAPES: the numbers its headers hold, and where each field of a row stands.
++
++/// The load commands read.
++export const SEGMENT: int = 25
++
++export const SYMTAB: int = 2
++
++export const DYSYMTAB: int = 11
++
++export const UUID: int = 27
++
++export const CODE_SIGNATURE: int = 29
++
++/// The command that names where the fixups stand, `LC_REQ_DYLD` set.
++export const CHAINED_FIXUPS: int = 2147483700
++
++/// A 64-bit Mach-O's first word, and how long its header is.
++export const MAGIC: int = 4277009103
++
++export const HEADER: int = 32
++
++/// How long a segment's command is before its sections, a section, a symbol and a relocation.
++export const SEGMENT_HEAD: int = 72
++
++export const SECTION_ROW: int = 80
++
++export const SYMBOL_ROW: int = 16
++
++export const RELOCATION_ROW: int = 8
++
++/// The low octet of a section's flags that says it is all zero.
++export const ZERO_FILL: int = 1
++
++/// The page dyld chains fixups by, and the page a signature's digests are taken over.
++export const CHAIN_PAGE: int = 16384
++
++export const SIGNED_PAGE: int = 4096
+diff --git a/packages/std-link/src/macho/unwind.av b/packages/std-link/src/macho/unwind.av
+new file mode 100644
+index 00000000000..cf967781f8b
+--- /dev/null
++++ b/packages/std-link/src/macho/unwind.av
+@@ -0,0 +1,129 @@
++//! HOW A FRAME IS WALKED: a compact row's one word told as the steps an unwind table spells, and the rows a patch writes
++//! for a fn whose object tells its frame by that word alone.
++use words.{aligned, low_octets}
++
++/// What the kind of frame a compact word holds is masked by, and each kind.
++export const FRAME_KIND: int = 251658240
++
++const FRAMELESS: int = 33554432
++
++/// The frame an unwind row of its own tells.
++export const BY_ROW: int = 50331648
++
++const FRAMED: int = 67108864
++
++/// The pairs of registers a framed fn may save, by their bit, in the order they are saved: the first of each.
++type SavedPair = { bit: int, first: int }
++
++const SAVED_PAIRS: List<SavedPair> = table<SavedPair> {
++    bit  | first
++    1    | 19
++    2    | 21
++    4    | 23
++    8    | 25
++    16   | 27
++    256  | 72
++    512  | 74
++    1024 | 76
++    2048 | 78
++}
++
++/// The steps past a fresh frame the compact word `word` tells — none of a fn that makes no frame; null where it tells a
++/// frame no row here does.
++export fn frame_steps(word: int) -> Bytes? {
++    let kind = word & FRAME_KIND
++    if kind == 0 { return "".bytes() }
++    let steps = low_octets(64)
++    if kind == FRAMED {
++        // the caller's frame is sixteen past x29, with x30 and x29 below it
++        steps.each([DEFINED, 29, 16, OFFSET | 30, 1, OFFSET | 29, 2])
++        mut slot = 3
++        for p in SAVED_PAIRS {
++            if word & p.bit == 0 { continue }
++            for r in [p.first, p.first + 1] {
++                steps.each(if r < 64 { [OFFSET | r, slot] } else { [OFFSET_WIDE, r, slot] })
++                slot = slot + 1
++            }
++        }
++        return steps.built()
++    }
++    if kind == FRAMELESS && word & 4095 == 0 {
++        steps.each([DEFINED_OFFSET])
++        steps.counted(((word >> 12) & 4095) * 16)
++        return steps.built()
++    }
++    null
++}
++
++/// The steps spelled: the frame found by a register and an offset, by an offset alone, and a register saved at a slot.
++const DEFINED: int = 12
++
++const DEFINED_OFFSET: int = 14
++
++const OFFSET: int = 128
++
++const OFFSET_WIDE: int = 5
++
++/// Where a fn's landing pads are told: the slot its personality is bound in and the table it reads.
++export type UnwindLanding = { slot: int, table: int }
++
++/// The rows telling that the fn at `fn_at`, `length` octets long, makes its frame by `steps`: written to stand at `at`.
++export fn unwind_rows(at: int, fn_at: int, length: int, steps: Bytes, landing: UnwindLanding?) -> Bytes {
++    let common = common_row(at, landing)
++    let own = low_octets(64)
++    let here = at + common.length + ROW_HEAD
++    own.low(fn_at - here, 8)
++    own.low(length, 8)
++    if landing == null {
++        own.each([0])
++    } else {
++        own.each([8])
++        own.low(landing!.table - (here + own.length()), 8)
++    }
++    own.run(steps)
++    [common, rowed(common.length + 4, own.built())].bytes()
++}
++
++/// The row a fn's own names, at `at`: version 1, its code counted in octets, its slots eight down, its return address
++/// x30, its addresses told from where they stand.
++fn common_row(at: int, landing: UnwindLanding?) -> Bytes {
++    let w = low_octets(32)
++    w.each(if landing == null { [1, 122, 82, 0] } else { [1, 122, 80, 76, 82, 0] })
++    w.each([1, 120, 30])
++    if landing == null {
++        w.each([1, RELATIVE])
++    } else {
++        w.each([7, SLOT_RELATIVE])
++        w.low(landing!.slot - (at + ROW_HEAD + w.length()), 4)
++        w.each([RELATIVE, RELATIVE])
++    }
++    w.each([DEFINED, 31, 0])
++    rowed(0, w.built())
++}
++
++/// How long a row is before its body: its length, then the row it names.
++const ROW_HEAD: int = 8
++
++/// The row holding `body` and naming `id`, filled to four octets past a multiple of eight: the two a fn takes end on one.
++fn rowed(id: int, body: Bytes) -> Bytes {
++    let filled = aligned(body.length + 4, 8) - 4
++    let w = low_octets(ROW_HEAD + filled)
++    w.low(filled + 4, 4)
++    w.low(id, 4)
++    w.run(body)
++    for _k in body.length..filled { w.each([0]) }
++    w.built()
++}
++
++/// How an address is told: eight octets from here, and four octets from here to the slot that holds it.
++const RELATIVE: int = 16
++
++const SLOT_RELATIVE: int = 155
++
++/// What fills `left` octets no row holds yet: one common row nothing names, so a walk over the rows steps past it.
++export fn unwind_filler(left: int) -> Bytes {
++    let w = low_octets(8)
++    w.low(left - 4, 4)
++    w.low(0, 4)
++    w.built()
++}
+diff --git a/packages/std-link/src/names.av b/packages/std-link/src/names.av
+new file mode 100644
+index 00000000000..33d93190fef
+--- /dev/null
++++ b/packages/std-link/src/names.av
+@@ -0,0 +1,62 @@
++//! THE NAMES AN IMAGE BINDS, sorted by their hashes: one blob of the store, searched where it lies, so naming a symbol
++//! costs its logarithm and never the image's table.
++use @std.engine.hash.{EngineHash, hash}
++use @std.text.{bytes_builder}
++use words.{high_word_at}
++
++/// What a name is asked as: where its definition stands, the stub a call to a library's enters by, or the slot a
++/// library's address is bound in.
++export enum NameKind {
++    Defined
++    Stub
++    Slot
++}
++
++impl NameKind {
++    fn mark() -> int { match self { .Defined -> 0, .Stub -> 1, .Slot -> 2 } }
++}
++
++/// A name bound: where it stands, and where the file's own table tells it — 0 where no row does.
++export type NameBound = { address: int, told_at: int }
++
++/// A row to be sorted in.
++export type NameRow = { high: int, low: int, bound: NameBound }
++
++/// How long a row is.
++const ROW: int = 32
++
++/// The row binding `name` as `kind`.
++export fn name_row(name: string, kind: NameKind, bound: NameBound) -> NameRow {
++    let h = hash(name.bytes())
++    NameRow { high: h.high ^ kind.mark(), low: h.low, bound: bound }
++}
++
++/// `rows` sorted, as their octets.
++export fn names_blob(rows: List<NameRow>) -> Bytes {
++    let w = bytes_builder(ROW * rows.length)
++    for r in rows.sorted_by_key(it.high) { for word in [r.high, r.low, r.bound.address, r.bound.told_at] { w.word(word, 8) } }
++    w.built(0)
++}
++
++/// What `names` binds `name` to as `kind`; none where it binds none.
++export fn name_bound(names: Bytes, name: string, kind: NameKind) -> NameBound? {
++    let h = hash(name.bytes())
++    let high = h.high ^ kind.mark()
++    mut lo = 0
++    mut hi = names.length / ROW
++    while lo < hi {
++        let mid = (lo + hi) / 2
++        if high_word_at(names, mid * ROW, 8) < high { lo = mid + 1 } else { hi = mid }
++    }
++    while lo * ROW < names.length && high_word_at(names, lo * ROW, 8) == high {
++        let at = lo * ROW
++        if high_word_at(names, at + 8, 8) == h.low {
++            return NameBound {
++                address: high_word_at(names, at + 16, 8),
++                told_at: high_word_at(names, at + 24, 8),
++            }
++        }
++        lo = lo + 1
++    }
++    null
++}
+diff --git a/packages/std-link/src/object.av b/packages/std-link/src/object.av
+new file mode 100644
+index 00000000000..43bdf126a42
+--- /dev/null
++++ b/packages/std-link/src/object.av
+@@ -0,0 +1,31 @@
++//! A UNIT'S OBJECT as any format holds one: its sections and the room each takes, what they refer to, and the names it
++//! defines.
++use reason.{LinkRoom}
++
++/// One section: where it begins in its object, how it is placed, and its octets — none where it is all zero.
++export type ObjectSection = {
++    name: string,
++    room: LinkRoom,
++    base: int,
++    align: int,
++    size: int,
++    octets: Bytes?,
++    references: List<ObjectReference>,
++}
++
++/// One reference: where it stands in its section, its kind by the format's number, the symbol it names, what is added to
++/// that symbol's address, and the symbol taken from it where it is a distance.
++export type ObjectReference = { at: int, kind: int, symbol: int, added: int, less: int? }
++
++/// One symbol: where it stands, none where another unit or the image defines it; and whether others may name it.
++export type ObjectSymbol = { name: string, at: ObjectPlace?, shared: bool }
++
++/// A place in an object: the section's position and the offset in it.
++export type ObjectPlace = { section: int, offset: int }
++
++/// How one fn's frame is walked: where the fn stands and how long it is, the steps past a fresh frame, the routine a
++/// landing pad names and the table it reads.
++export type ObjectFrame = { at: ObjectPlace, length: int, steps: Bytes, personality: int?, table: ObjectPlace? }
++
++/// A unit's object, read; `frames` each fn's frame its own unwind rows do not tell.
++export type LinkObject = { sections: List<ObjectSection>, symbols: List<ObjectSymbol>, frames: List<ObjectFrame> }
+diff --git a/packages/std-link/src/patch.av b/packages/std-link/src/patch.av
+new file mode 100644
+index 00000000000..cf05484f35e
+--- /dev/null
++++ b/packages/std-link/src/patch.av
+@@ -0,0 +1,288 @@
++//! A STANDING IMAGE PATCHED: each unit that moved is placed in the room its whole link left, its references written to
++//! where their names stand, and the body it replaces made a jump to it — so a call, a fn value and a static that hold the
++//! old address reach the new. Anything not proved is refused, and the link is whole.
++use @std.engine.engine.{engine, in_force}
++use @std.engine.hash.{hash}
++use @std.meta.{identity}
++use @std.text.{bytes_builder}
++use file.{ImageFile}
++use format.{FrameLanding, FrameTold, ImageEdit, ImageFormat, ImagePointer, ImageWritten}
++use layout.{ImageLayout, LinkUnit, PlacedName}
++use names.{NameKind, name_bound}
++use object.{LinkObject, ObjectPlace, ObjectReference, ObjectSection}
++use reason.{LinkRoom, WholeReason}
++use references.{ReferenceKind, ReferenceSite, ReferenceTakes, ReferenceTarget, ReferenceWritten}
++use room.{RoomLeft}
++use words.{octets_of, word_at}
++
++/// A unit placed: its object, and where each of its sections stands — 0 where it is placed nowhere.
++type UnitPlaced = { unit: LinkUnit, object: LinkObject, at: List<int> }
++
++/// A patch being made: what it starts from, and what it has placed, named and written so far.
++@identity
++type Patch = {
++    layout: ImageLayout,
++    format: dyn ImageFormat,
++    names: Bytes,
++    /// Each unit the program links by the name its object defines it under: asked where the image lacks one.
++    units: fn(string) -> LinkUnit?,
++    rooms: Cell<List<RoomLeft>>,
++    placed: Cell<List<UnitPlaced>>,
++    bodies: Cell<Map<string, PlacedName>>,
++    edits: Cell<List<ImageEdit>>,
++    pointers: Cell<List<ImagePointer>>,
++}
++
++/// What a patch made: the layout after it and the units placed.
++export type ImagePatched = { layout: ImageLayout, units: List<string> }
++
++/// `file`, a clone of the image `layout` describes, patched to hold `moved`: the layout after. `units` finds a unit by
++/// the name its object defines.
++export fn patched(
++    file: ImageFile,
++    layout: ImageLayout,
++    moved: List<LinkUnit>,
++    units: fn(string) -> LinkUnit?,
++) -> Result<ImagePatched, WholeReason> {
++    let names? = in_force().blob(layout.names) else { fail WholeReason.Lost("the image's names") }
++    mut bodies: Map<string, PlacedName> = {}
++    for b in layout.bodies { bodies.set(b.name, b) }
++    let p = Patch {
++        layout: layout,
++        format: layout.shape.format(),
++        names: names,
++        units: units,
++        rooms: Cell.new([layout.code, layout.data, layout.unwind]),
++        placed: Cell.new([]),
++        bodies: Cell.new(bodies),
++        edits: Cell.new([]),
++        pointers: Cell.new([]),
++    }
++    for u in moved { p.place(u)? }
++    p.place_unstanding()?
++    for u in p.placed.get() { p.refer(u)? }
++    for u in p.placed.get() { p.frame(u)? }
++    p.written(file)
++}
++
++impl Patch {
++    /// `size` octets of the room `room`.
++    fn take(room: LinkRoom, size: int, align: int) -> Result<int, WholeReason> {
++        let i = self.rooms.get().find_index(it.room == room)!
++        let taken = self.rooms.get()[i].take(size, align)?
++        self.rooms.set_at(i, taken.left)
++        .Ok(taken.at)
++    }
++
++    /// `octets` to stand at the address `at`.
++    fn edit(at: int, octets: Bytes) -> Result<int, WholeReason> {
++        let offset? = self.format.offset(at) else { fail WholeReason.Roomless("it holds no octets at ${at}") }
++        if octets.length > 0 { self.edits.push(ImageEdit { at: offset, octets: octets }) }
++        .Ok(offset)
++    }
++
++    /// `u` placed: room taken for each section, and each name it defines told where its body now stands.
++    fn place(u: LinkUnit) -> Result<int, WholeReason> {
++        let octets? = in_force().blob(u.object) else { fail WholeReason.Lost("the object of `${u.name}`") }
++        let object = self.format.object(u.name, octets)?
++        let at = [if s.room == LinkRoom.Told { 0 } else { self.take(s.room, s.size, s.align)? } for s in object.sections]
++        for y in object.symbols { if y.shared && y.at != null { self.define(y.name, at[y.at!.section] + y.at!.offset)? } }
++        self.placed.push(UnitPlaced { unit: u, object: object, at: at })
++        .Ok(0)
++    }
++
++    /// `name`'s body now at `body`. Its first address is kept by every reader of it: where one stood, its body begins
++    /// with a jump to the new one, and the file's own table names the new.
++    fn define(name: string, body: int) -> Result<int, WholeReason> {
++        let stood = self.bodies.get().get(name)
++        let bound = name_bound(self.names, name, NameKind.Defined)
++        let address = stood?.address ?? bound?.address ?? body
++        self.bodies.put(name, PlacedName { name: name, address: address, body: body })
++        if address == body { return .Ok(0) }
++        let jump? = self.format.jump(address, body) else { fail WholeReason.Unreached(name) }
++        self.edit(address, jump)?
++        if bound != null {
++            let told = self.format.told(bound!.told_at, body)
++            self.edits.push(told)
++        }
++        .Ok(0)
++    }
++
++    /// Whether the image binds `name`, or a patch placed it.
++    fn stands(name: string) -> bool {
++        self.bodies.get().has(name) ||
++            [NameKind.Defined, NameKind.Stub, NameKind.Slot]
++                .any((k) -> name_bound(self.names, name, k) != null)
++    }
++
++    /// Each unit a placed one names that the image lacks — its whole link reached it by nothing and dropped it — placed
++    /// too, and each those name.
++    fn place_unstanding() -> Result<int, WholeReason> {
++        mut at = 0
++        while at < self.placed.get().length {
++            for y in self.placed.get()[at].object.symbols {
++                if y.at != null || self.stands(y.name) { continue }
++                let unit? = (self.units)(y.name) else { fail WholeReason.Unbound(y.name) }
++                self.place(unit)?
++            }
++            at = at + 1
++        }
++        .Ok(at)
++    }
++
++    /// Where the symbol `symbol` of `u` stands for a reference that takes `takes` of it; its own body, whatever stood
++    /// before it, where `home`.
++    fn target(u: UnitPlaced, symbol: int, takes: ReferenceTakes, home: bool) -> Result<
++        ReferenceTarget,
++        WholeReason,
++    > {
++        let y = u.object.symbols[symbol]
++        if (home || !y.shared) && y.at != null { return .Ok(ReferenceTarget.At(u.at[y.at!.section] + y.at!.offset)) }
++        let placed = self.bodies.get().get(y.name)
++        if placed != null {
++            return .Ok(
++                ReferenceTarget
++                    .At(if takes == ReferenceTakes.Entry { placed!.body } else { placed!.address }),
++            )
++        }
++        let defined = name_bound(self.names, y.name, NameKind.Defined)
++        if defined != null { return .Ok(ReferenceTarget.At(defined!.address)) }
++        let library = match takes {
++            .Entry -> name_bound(self.names, y.name, NameKind.Stub),
++            .Slot -> name_bound(self.names, y.name, NameKind.Slot),
++            .Address -> null,
++        }
++        if library == null { fail WholeReason.Unbound(y.name) }
++        .Ok(
++            if takes == ReferenceTakes.Slot { ReferenceTarget.Behind(library!.address) } else { ReferenceTarget.At(library!.address) },
++        )
++    }
++
++    /// Each section of `u` written where it stands, every reference in it written to its name.
++    fn refer(u: UnitPlaced) -> Result<int, WholeReason> {
++        for i, s in u.object.sections.enumerate() {
++            if s.room == LinkRoom.Told { continue }
++            let octets = if s.octets == null { [0 for _k in 0..s.size].bytes()! } else { self.referred(u, s, u.at[i])? }
++            self.edit(u.at[i], octets)?
++        }
++        .Ok(0)
++    }
++
++    /// The octets of `s`, standing at `at`, with each reference written.
++    fn referred(u: UnitPlaced, s: ObjectSection, at: int) -> Result<Bytes, WholeReason> {
++        let octets = s.octets!
++        if s.references.is_empty() { return .Ok(octets) }
++        let w = bytes_builder(s.size)
++        mut done = 0
++        for r in s.references.sorted_by_key(it.at) {
++            let kind? = self.format.references().find(it.number() == r.kind) else { fail WholeReason.Unplaced(u.unit.name, "a reference of kind ${r.kind}") }
++            if r.at < done || r.at + kind.width() > s.size { fail WholeReason.Unplaced(u.unit.name, "references that overlap") }
++            w.run(octets.slice(done, r.at))
++            w.run(self.reference(u, s, at, r, kind)?)
++            done = r.at + kind.width()
++        }
++        w.run(octets.slice(done, s.size))
++        .Ok(w.built(0))
++    }
++
++    /// What stands at the reference `r` of `s`, whose section stands at `at`.
++    fn reference(
++        u: UnitPlaced,
++        s: ObjectSection,
++        at: int,
++        r: ObjectReference,
++        kind: dyn ReferenceKind,
++    ) -> Result<Bytes, WholeReason> {
++        let name = u.object.symbols[r.symbol].name
++        // an unwind row tells the body it was written for, never the address its name is known by
++        let home = s.room == LinkRoom.Unwind
++        let found = self.target(u, r.symbol, kind.takes(), home)?
++        let stands = match found {
++            .At(a) -> ReferenceTarget.At(a + r.added),
++            .Behind(slot) -> ReferenceTarget.Behind(slot),
++        }
++        let less = if r.less == null { null } else { (self.target(u, r.less!, ReferenceTakes.Address, home)?).address() }
++        let site = ReferenceSite {
++            word: word_at(s.octets!, r.at, kind.width()),
++            at: at + r.at,
++            target: stands,
++            less: less,
++        }
++        let written? = kind.written(site) else { fail WholeReason.Unreached(name) }
++        match written {
++            .Word(word, width) -> .Ok(octets_of(word, width)),
++            .Moved(address) -> {
++                if s.room != LinkRoom.Data { fail WholeReason.Unplaced(u.unit.name, "an address in its ${s.room.spelled()}") }
++                self.pointers.push(ImagePointer { at: at + r.at, target: address })
++                .Ok(octets_of(0, 8))
++            },
++        }
++    }
++
++    /// The unwind rows of each frame of `u` its own rows do not tell.
++    fn frame(u: UnitPlaced) -> Result<int, WholeReason> {
++        for f in u.object.frames {
++            let landing = if f.personality == null || f.table == null {
++                null
++            } else {
++                FrameLanding {
++                    slot: self.personality(u, f.personality!)?,
++                    table: placed_at(u, f.table!),
++                }
++            }
++            let told = FrameTold {
++                at: placed_at(u, f.at),
++                length: f.length,
++                steps: f.steps,
++                landing: landing,
++            }
++            // the rows' length is the same wherever they stand; where they stand is told within them
++            let at = self.take(LinkRoom.Unwind, self.format.rows(0, told).length, 4)?
++            self.edit(at, self.format.rows(at, told))?
++        }
++        .Ok(0)
++    }
++
++    /// The slot the personality `symbol` of `u`, a library's, is bound in.
++    fn personality(u: UnitPlaced, symbol: int) -> Result<int, WholeReason> {
++        let stands = self.target(u, symbol, ReferenceTakes.Slot, false)?
++        match stands {
++            .Behind(slot) -> .Ok(slot),
++            .At(_) -> .Err(WholeReason.Unplaced(u.unit.name, "a personality of its own")),
++        }
++    }
++
++    /// Everything owed written to `file`, its digests last: the layout after, and the units placed.
++    fn written(file: ImageFile) -> Result<ImagePatched, WholeReason> {
++        let rows = self.rooms.get()[2]
++        if rows.total - rows.taken < FILLER { fail WholeReason.Spent(LinkRoom.Unwind, FILLER, rows.total - rows.taken) }
++        self.edit(rows.next(), self.format.filler(rows.total - rows.taken))?
++        let units = self.placed.get().map(it.unit)
++        let print = hash(units.map("${it.name} ${it.object.spelled()}\n").join("").bytes())
++        let closing = self
++            .format
++            .closing(
++                ImageWritten {
++                    edits: self.edits.get(),
++                    pointers: self.pointers.get(),
++                    data: self.rooms.get()[1],
++                    print: print,
++                },
++            )?
++        for e in self.edits.get().concat(closing.edits) { file.write(e.at, e.octets)? }
++        for s in closing.signed { file.signed(s.from, s.length, s.to)? }
++        let now = units.map(it.name)
++        .Ok(
++            ImagePatched {
++                layout: self.layout with { shape: closing.shape, code: self.rooms.get()[0], data: self.rooms.get()[1], unwind: rows, placed: self.layout.placed.filter((u) -> !now.contains(u.name)).concat(units), bodies: self.bodies.get().values() },
++                units: now,
++            },
++        )
++    }
++}
++
++/// How long what fills the unwind room is at least.
++const FILLER: int = 8
++
++/// Where the place `p` of `u` stands.
++fn placed_at(u: UnitPlaced, p: ObjectPlace) -> int { u.at[p.section] + p.offset }
+diff --git a/packages/std-link/src/reason.av b/packages/std-link/src/reason.av
+new file mode 100644
+index 00000000000..77fb64fd634
+--- /dev/null
++++ b/packages/std-link/src/reason.av
+@@ -0,0 +1,63 @@
++//! WHY A LINK IS WHOLE: every case a patch cannot prove, as a value a reader asks for.
++use @std.engine.encoding.{Encoded}
++use @std.program.saved_derive.{Saved}
++
++/// The room a patch writes into, or reads without placing.
++@Encoded
++@Saved
++export enum LinkRoom {
++    Code
++    Data
++    /// The rows an unwind walks frames by.
++    Unwind
++    /// Held to be read: placed nowhere.
++    Told
++}
++
++impl LinkRoom {
++    fn spelled() -> string { match self { .Code -> "code", .Data -> "data", .Unwind -> "unwind rows", .Told -> "notes" } }
++}
++
++/// Why a link is whole.
++@Encoded
++@Saved
++export enum WholeReason {
++    /// A release, a gate or a fixed point: patched images are for development alone.
++    Asked
++    /// No image stands whose layout is known: none was built, or the one standing was deleted, touched or replaced.
++    Unknown
++    /// Something the link reads beside the units moved: the C, a library, the words.
++    Around
++    /// The standing image left no room, or is of a shape no patch is written for.
++    Roomless(what: string)
++    /// A room is spent: what was asked of it and what it had left.
++    Spent(room: LinkRoom, asked: int, left: int)
++    /// A name neither the image nor the program defines.
++    Unbound(symbol: string)
++    /// A part of a unit's object no row tells how to place.
++    Unplaced(unit: string, what: string)
++    /// A reference that does not reach, or does not land where its instruction may point.
++    Unreached(symbol: string)
++    /// The store lost something the standing image was made of.
++    Lost(what: string)
++    /// The file could not be cloned, written or moved.
++    Unwritten(why: string)
++}
++
++impl WholeReason {
++    /// What is said of it.
++    fn told() -> string {
++        match self {
++            .Asked -> "a whole link was asked for",
++            .Unknown -> "no image stands whose layout is known",
++            .Around -> "the C, a library or the link's words moved",
++            .Roomless(what) -> "the standing image takes no patch: ${what}",
++            .Spent(room, asked, left) -> "the room for ${room.spelled()} is spent: ${asked} octets asked, ${left} left",
++            .Unbound(symbol) -> "the standing image binds no `${symbol}`",
++            .Unplaced(unit, what) -> "`${unit}` holds ${what}, which no patch places",
++            .Unreached(symbol) -> "`${symbol}` is out of a reference's reach",
++            .Lost(what) -> "the store no longer holds ${what}",
++            .Unwritten(why) -> "the image could not be patched: ${why}",
++        }
++    }
++}
+diff --git a/packages/std-link/src/references.av b/packages/std-link/src/references.av
+new file mode 100644
+index 00000000000..c3905c78901
+--- /dev/null
++++ b/packages/std-link/src/references.av
+@@ -0,0 +1,48 @@
++//! WHAT A REFERENCE BECOMES once its symbol stands: one impl a kind, gathered in a format's own list, so a kind no row
++//! holds is refused and never guessed.
++use reason.{WholeReason}
++
++/// What a kind asks of the symbol it names.
++export enum ReferenceTakes {
++    /// Where a call enters it: its newest body, or a library's stub.
++    Entry
++    /// Its address, the one every reader of it holds.
++    Address
++    /// The slot that holds its address, or the address itself where none is kept.
++    Slot
++}
++
++/// Where a symbol stands: at an address, or behind the slot a library's is bound in.
++export enum ReferenceTarget {
++    At(address: int)
++    Behind(slot: int)
++}
++
++impl ReferenceTarget {
++    fn address() -> int { match self { .At(a) -> a, .Behind(s) -> s } }
++}
++
++/// A reference being written: the word that stands there, where it stands, the place it names, and the address taken from
++/// that place where it is a distance.
++export type ReferenceSite = { word: int, at: int, target: ReferenceTarget, less: int? }
++
++/// What a reference writes: a word of `width` octets; or an address the loader moves, where the image's own lands.
++export enum ReferenceWritten {
++    Word(word: int, width: int)
++    Moved(address: int)
++}
++
++/// One kind of reference.
++export trait ReferenceKind {
++    /// The number its format knows it by.
++    fn number() -> int
++
++    /// What it asks of its symbol.
++    fn takes() -> ReferenceTakes
++
++    /// How many octets stand at its site.
++    fn width() -> int
++
++    /// What it writes at `site`; none where its instruction cannot point there.
++    fn written(site: ReferenceSite) -> ReferenceWritten?
++}
+diff --git a/packages/std-link/src/room.av b/packages/std-link/src/room.av
+new file mode 100644
+index 00000000000..421789b0a26
+--- /dev/null
++++ b/packages/std-link/src/room.av
+@@ -0,0 +1,29 @@
++//! ROOM: an amount of address space with a total, taken from its start.
++use @std.engine.encoding.{Encoded}
++use @std.program.saved_derive.{Saved}
++use reason.{LinkRoom, WholeReason}
++use words.{aligned}
++
++/// What a room is, where it begins, how much of it is taken and how much there is.
++@Encoded
++@Saved
++export type RoomLeft = { room: LinkRoom, from: int, taken: int, total: int }
++
++/// A piece of a room, and the room after it.
++export type RoomTaken = { at: int, left: RoomLeft }
++
++impl RoomLeft {
++    /// `size` octets taken at a multiple of `align`; refused where the total has no such piece left.
++    fn take(size: int, align: int) -> Result<RoomTaken, WholeReason> {
++        let at = aligned(self.next(), align)
++        let end = at + size - self.from
++        if end > self.total { fail WholeReason.Spent(self.room, size, self.total - self.taken) }
++        .Ok(RoomTaken { at: at, left: self with { taken: end } })
++    }
++
++    /// Where the next piece may begin.
++    fn next() -> int { self.from + self.taken }
++
++    /// Where it ends.
++    fn end() -> int { self.from + self.total }
++}
+diff --git a/packages/std-link/src/room/slack.c b/packages/std-link/src/room/slack.c
+new file mode 100644
+index 00000000000..d2322c062c7
+--- /dev/null
++++ b/packages/std-link/src/room/slack.c
+@@ -0,0 +1,39 @@
++/* THE ROOM A WHOLE LINK LEAVES a patch: code after the program's own, data of its own whose every page holds one
++   pointer — so the linker writes each page a fixup chain a patch may rewrite — and unwind rows, held by the frame row of
++   the code's room. One load of the personality a landing pad names keeps its slot standing. Sizes are the way's. */
++#ifndef AVRA_ROOM_CODE
++#error "the room's sizes are the way's to say"
++#endif
++#define WORDS_(x) #x
++#define WORDS(x) WORDS_(x)
++
++#if defined(__APPLE__) && defined(__aarch64__)
++__asm__(
++    ".section __TEXT,__av_room,regular,pure_instructions\n"
++    ".p2align 4\n"
++    ".globl _avra_room_code\n"
++    ".private_extern _avra_room_code\n"
++    ".no_dead_strip _avra_room_code\n"
++    "_avra_room_code:\n"
++    ".cfi_startproc\n"
++    "adrp x0, ___gcc_personality_v0@GOTPAGE\n"
++    "ldr x0, [x0, ___gcc_personality_v0@GOTPAGEOFF]\n"
++    "brk #1\n"
++    "brk #1\n"
++    ".zero " WORDS(AVRA_ROOM_CODE) " - 16\n"
++    ".rept " WORDS(AVRA_ROOM_UNWIND) " / 16\n"
++    ".cfi_escape 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
++    ".endr\n"
++    ".cfi_endproc\n"
++    ".section __DATA,__av_room,regular\n"
++    ".p2align 14\n"
++    ".globl _avra_room_data\n"
++    ".private_extern _avra_room_data\n"
++    ".no_dead_strip _avra_room_data\n"
++    "_avra_room_data:\n"
++    ".rept " WORDS(AVRA_ROOM_DATA) " / 16384\n"
++    ".quad _avra_room_data\n"
++    ".zero 16376\n"
++    ".endr\n"
++    ".subsections_via_symbols\n");
++#endif
+diff --git a/packages/std-link/src/tests/patched/patched.av b/packages/std-link/src/tests/patched/patched.av
+new file mode 100644
+index 00000000000..6afa3e4a9ef
+--- /dev/null
++++ b/packages/std-link/src/tests/patched/patched.av
+@@ -0,0 +1,13 @@
++// Each case's images as files: how each was made, that its signature covers it and that its loader would take it.
++use tests.support.linked_cases.{cases, linked, ran}
++
++for c in cases() { linked(c, sound) }
++
++/// Whether the image at `out` is signed and well formed.
++fn sound(out: string) -> string {
++    let signed = ran("/usr/bin/codesign", ["-v", out])
++    let formed = ran("/usr/bin/dyld_info", ["-validate_only", "-arch", "arm64", out])
++        .split("\n")
++        .filter((l) -> !l.contains(out))
++    if signed == "" && formed.is_empty() { "sound" } else { "${signed} ${formed.join("; ")}" }
++}
+diff --git a/packages/std-link/src/tests/patched/patched.expected b/packages/std-link/src/tests/patched/patched.expected
+new file mode 100644
+index 00000000000..056e24af399
+--- /dev/null
++++ b/packages/std-link/src/tests/patched/patched.expected
+@@ -0,0 +1,135 @@
++nothing moved
++  linked whole: no image stands whose layout is known
++    sound
++  the image stood
++    sound
++a body moved, ten times and back
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++a body grows, then shrinks
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++a static and a fn value hold the first address
++  linked whole: no image stands whose layout is known
++    sound
++  patched: two
++    sound
++  patched: answer, one, two
++    sound
++  patched: answer, one
++    sound
++state, zeroed and filled, is the moved unit's own
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++  patched: answer
++    sound
++a cleanup runs as an unwind crosses a moved body
++  linked whole: no image stands whose layout is known
++    sound
++  patched: middle
++    sound
++  patched: answer, middle
++    sound
++a unit the whole link dropped is called
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer, spare, further
++    sound
++a unit comes, goes and comes again
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer, late
++    sound
++  patched: answer
++    sound
++  patched: answer, late
++    sound
++a release
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: a whole link was asked for
++    sound
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++the image deleted
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++the image touched
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++the image replaced by a copy
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++a patch that ended before it was moved into place
++  linked whole: no image stands whose layout is known
++    sound
++  patched: answer
++    sound
++the C moved
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: the C, a library or the link's words moved
++    sound
++a library's name the image lacks
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: the standing image binds no `_puts`
++    sound
++  patched: answer
++    sound
++a section no row places
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: `answer` holds a section `__DATA,__thread_bss`, which no patch places
++    sound
++  patched: answer
++    sound
++the room for data spent
++  linked whole: no image stands whose layout is known
++    sound
++  linked whole: the room for data is spent: 3200000 octets asked, 2097152 left
++    sound
++  patched: answer
++    sound
+diff --git a/packages/std-link/src/tests/patched_runs/patched_runs.av b/packages/std-link/src/tests/patched_runs/patched_runs.av
+new file mode 100644
+index 00000000000..d3c7f9accdc
+--- /dev/null
++++ b/packages/std-link/src/tests/patched_runs/patched_runs.av
+@@ -0,0 +1,4 @@
++// Each case's images run, on the machine they are for: how each was made, then what it says.
++use tests.support.linked_cases.{cases, linked, ran}
++
++for c in cases() { linked(c, (out) -> ran(out, [])) }
+diff --git a/packages/std-link/src/tests/spike/spike.av b/packages/std-link/src/tests/spike/spike.av
+new file mode 100644
+index 00000000000..f26582b1281
+--- /dev/null
++++ b/packages/std-link/src/tests/spike/spike.av
+@@ -0,0 +1,112 @@
++// A first patch against `spike.c`'s of the same image and objects: the two files hold the same octets.
++use @std.io.{env}
++use @std.path.{joined_path}
++use tests.support.linked_cases.{
++    ADDED,
++    Case,
++    HELD,
++    STATE,
++    Unit,
++    answer,
++    base,
++    case,
++    linked,
++    ran,
++    source,
++    step,
++    unit,
++}
++
++/// What calls `one` so often that it saves what it holds.
++const SAVING: string = "int a = one(n), b = one(a), c = one(b), d = one(c); return one(a * b) + one(c * d) + a + b + c + d;"
++
++for c in [
++    case("a body", [step([answer(ADDED)]), step([answer("return n + 40;")])]),
++    case(
++        "a body that saves registers",
++        [
++            step([answer("return one(n);", "int one(int);"), ONE]),
++            step([answer(SAVING, "int one(int);"), ONE]),
++        ],
++    ),
++    case(
++        "addresses in data",
++        [
++            step([answer("return held[n](n);", HELD), ONE, TWO]),
++            step([answer("return held[0](n);", HELD), ONE, TWO]),
++        ],
++    ),
++    case(
++        "zeroed and filled data",
++        [
++            step([answer("return ++zeroed + ++filled[n];", STATE)]),
++            step([answer("return ++zeroed + ++filled[n] + ++wide[n];", STATE)]),
++        ],
++    ),
++    case(
++        "a library's call",
++        [
++            step([answer("return getpid() > 0;", GETPID)]),
++            step([answer("return getpid() > n;", GETPID)]),
++        ],
++    ),
++    case(
++        "units that call each other",
++        [
++            step([answer("return one(n);", "int one(int);"), ONE]),
++            step([answer("return one(n) + 3;", "int one(int);"), unit("one", "return n * 9;")]),
++        ],
++    ),
++] { compared(c) }
++
++const ONE: Unit = Unit { name: "one", text: "int one(int n) { return n * 3; }" }
++
++const TWO: Unit = Unit { name: "two", text: "int two(int n) { return n * 5; }" }
++
++const GETPID: string = "#include <unistd.h>"
++
++/// The two links of `c`: the image the first leaves is the one both patch.
++fn compared(c: Case) {
++    let whole: Cell<string?> = Cell.new(null)
++    let objects = c.steps[1]
++        .units
++        .filter((u) -> !c.steps[0].units.any(it == u))
++        .map((u) -> "${source(u)}.o")
++    linked(
++        c,
++        (out) -> {
++            let from = whole.get()
++            if from == null {
++                whole.set(left(out))
++                "kept"
++            } else {
++                same(out, from!, objects)
++            }
++        },
++    )
++}
++
++/// The image at `out` copied aside and indexed: where the copy stands.
++fn left(out: string) -> string {
++    let at = "${out}.whole"
++    let c = joined_path(env("AVRA_STD")!, "std-link/src/tests/spike/spike.c")
++    let _ = ran("/bin/cp", [out, at])
++    for said in [
++        ran("/usr/bin/clang", ["-O2", "-w", c, "-o", spike()]),
++        ran(spike(), ["index", at, "${at}.index"]),
++    ] {
++        if said.starts_with("stopped") { println(said) }
++    }
++    at
++}
++
++fn spike() -> string { joined_path(base(), "spike") }
++
++/// Whether the spike patches `objects` into the image at `from` as the one at `out` was.
++fn same(out: string, from: string, objects: List<string>) -> string {
++    let peer = "${out}.spike"
++    let said = ran(spike(), [from, peer, "${from}.index", out].concat(objects))
++    if said.starts_with("stopped") { return said }
++    let apart = ran("/usr/bin/cmp", [out, peer])
++    if apart == "" { "the same octets" } else { apart }
++}
+diff --git a/packages/std-link/src/tests/spike/spike.c b/packages/std-link/src/tests/spike/spike.c
+new file mode 100644
+index 00000000000..8739e241886
+--- /dev/null
++++ b/packages/std-link/src/tests/spike/spike.c
+@@ -0,0 +1,144 @@
++// A SECOND IMPLEMENTATION of a first patch, whole in one file, its answer compared octet by octet:
++//   spike index <base> <index>;  spike <base> <out> <index> <peer> <object...>
++// The image's own name is the peer's. It places no strings, no landing pads and no second patch.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/clonefile.h>
++#include <mach-o/loader.h>
++#include <mach-o/nlist.h>
++#include <mach-o/reloc.h>
++#include <mach-o/arm64/reloc.h>
++#include <mach-o/fixup-chains.h>
++#include <CommonCrypto/CommonDigest.h>
++#include <libkern/OSByteOrder.h>
++#include <time.h>
++typedef uint16_t u16; typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
++#define DIE(...) do{fprintf(stderr,"REFUSED: " __VA_ARGS__);fputc('\n',stderr);exit(3);}while(0)
++static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1e3+t.tv_nsec/1e6;}
++static u64 h(const char*s){u64 x=0xcbf29ce484222325ull;for(;*s;s++)x=(x^(u8)*s)*0x100000001b3ull;return x;}
++typedef struct{u64 key,addr,nl;}Row; // addr of the symbol, stub or got slot; nl: file offset of its nlist
++enum{SYM=0,STUB=1,GOT=2};
++static u64 key(const char*n,int k){return h(n)*4+k;}
++static int cmp(const void*a,const void*b){u64 x=((Row*)a)->key,y=((Row*)b)->key;return x<y?-1:x>y;}
++static u8*map(const char*p,size_t*n,int prot){int f=open(p,O_RDONLY);struct stat s;if(f<0||fstat(f,&s))DIE("open %s",p);*n=s.st_size;u8*m=mmap(0,*n,prot,MAP_PRIVATE,f,0);close(f);return m;}
++static struct section_64*sect(u8*b,const char*g,const char*s,struct segment_command_64**sg){
++ struct mach_header_64*H=(void*)b;u8*p=(u8*)(H+1);
++ for(u32 i=0;i<H->ncmds;i++){struct load_command*l=(void*)p;if(l->cmd==LC_SEGMENT_64){struct segment_command_64*q=(void*)p;struct section_64*t=(void*)(q+1);
++  for(u32 j=0;j<q->nsects;j++)if(!strncmp(t[j].segname,g,16)&&!strncmp(t[j].sectname,s,16)){if(sg)*sg=q;return t+j;}}p+=l->cmdsize;}return 0;}
++static void*cmdof(u8*b,u32 c){struct mach_header_64*H=(void*)b;u8*p=(u8*)(H+1);for(u32 i=0;i<H->ncmds;i++){struct load_command*l=(void*)p;if(l->cmd==c)return l;p+=l->cmdsize;}return 0;}
++static int mkindex(const char*base,const char*out){size_t n;u8*b=map(base,&n,PROT_READ);
++ struct symtab_command*st=cmdof(b,LC_SYMTAB);struct dysymtab_command*dy=cmdof(b,LC_DYSYMTAB);
++ struct nlist_64*nl=(void*)(b+st->symoff);char*str=(char*)b+st->stroff;u32*ind=(void*)(b+dy->indirectsymoff);
++ Row*r=calloc(st->nsyms+dy->nindirectsyms+1,sizeof*r);size_t c=0;
++ for(u32 i=0;i<st->nsyms;i++)if((nl[i].n_type&N_TYPE)==N_SECT&&(nl[i].n_type&(N_EXT|N_PEXT)))r[c++]=(Row){key(str+nl[i].n_un.n_strx,SYM),nl[i].n_value,(u8*)&nl[i]-b};
++ struct section_64*s=sect(b,"__TEXT","__stubs",0);if(s)for(u32 i=0;i<s->size/s->reserved2;i++){u32 x=ind[s->reserved1+i];if(x<st->nsyms)r[c++]=(Row){key(str+nl[x].n_un.n_strx,STUB),s->addr+i*s->reserved2,0};}
++ s=sect(b,"__DATA_CONST","__got",0);if(s)for(u32 i=0;i<s->size/8;i++){u32 x=ind[s->reserved1+i];if(x<st->nsyms)r[c++]=(Row){key(str+nl[x].n_un.n_strx,GOT),s->addr+i*8,0};}
++ qsort(r,c,sizeof*r,cmp);size_t dup=0;for(size_t i=1;i<c;i++)dup+=r[i].key==r[i-1].key;
++ int f=open(out,O_CREAT|O_TRUNC|O_WRONLY,0644);write(f,r,c*sizeof*r);close(f);printf("%zu rows, %zu duplicate keys, %zu bytes\n",c,dup,c*sizeof*r);return 0;}
++static Row*ix;static size_t ixn;
++static Row*find(const char*n,int k){u64 q=key(n,k);size_t lo=0,hi=ixn;while(lo<hi){size_t m=(lo+hi)/2;if(ix[m].key<q)lo=m+1;else hi=m;}return lo<ixn&&ix[lo].key==q?ix+lo:0;}
++// the output file, written through a page cache of its own: touched 4K pages noted
++static u8*O;static size_t On;static u8*touched;static int npages;
++static struct segment_command_64*segs[16];static int nseg;
++static u64 off(u64 a){for(int i=0;i<nseg;i++)if(a>=segs[i]->vmaddr&&a<segs[i]->vmaddr+segs[i]->filesize)return a-segs[i]->vmaddr+segs[i]->fileoff;DIE("no file offset for %llx",a);}
++static void touch(u64 o,size_t n){for(u64 p=o>>12;p<=(o+n-1)>>12;p++)touched[p]=1;}
++static void put(u64 o,const void*p,size_t n){if(!n)return;memcpy(O+o,p,n);touch(o,n);}
++static struct{u64 code,codeEnd,data,dataEnd,eh,ehEnd;u64 dataStart;}R;
++typedef struct{char*name;u64 addr,canon;}New;static New*news;static int nnews;
++static u64 target(const char*n,int call){ // where a name stands: canonical for an address, newest for a call
++ for(int i=0;i<nnews;i++)if(!strcmp(news[i].name,n))return call?news[i].addr:news[i].canon;
++ Row*r=find(n,SYM);if(r)return r->addr;r=find(n,STUB);if(call&&r)return r->addr;return 0;}
++typedef struct{u64 at;}Ptr;static u64*ptrs;static int nptrs;
++static int cu64(const void*a,const void*b){u64 x=*(u64*)a,y=*(u64*)b;return x<y?-1:x>y;}
++static void uleb(u8**p,u64 v){do{u8 b=v&127;v>>=7;*(*p)++=b|(v?128:0);}while(v);}
++typedef struct{u8*o;size_t n;u64 at[16];struct section_64*s;int ns;struct nlist_64*nl;char*str;}Obj;
++static u32 nsymsof(Obj*o){return ((struct symtab_command*)cmdof(o->o,LC_SYMTAB))->nsyms;}
++static u64 symaddr(Obj*o,u32 i,int call){struct nlist_64*n=o->nl+i;if((n->n_type&N_TYPE)==N_SECT){if(n->n_type&N_EXT)return target(o->str+n->n_un.n_strx,call);return o->at[n->n_sect-1]+n->n_value-o->s[n->n_sect-1].addr;}return target(o->str+n->n_un.n_strx,call);}
++int main(int c,char**v){
++ if(!strcmp(v[1],"index"))return mkindex(v[2],v[3]);
++ double t0=now();char tmp[1024];snprintf(tmp,sizeof tmp,"%s.next",v[2]);unlink(tmp);
++ if(clonefile(v[1],tmp,0))DIE("clonefile");double t1=now();
++ int f=open(tmp,O_RDWR);struct stat st;fstat(f,&st);On=st.st_size;O=mmap(0,On,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
++ npages=(On>>12)+1;touched=calloc(npages,1);size_t xn;ix=(Row*)map(v[3],&xn,PROT_READ);ixn=xn/sizeof(Row);
++ struct mach_header_64*H=(void*)O;u8*p=(u8*)(H+1);for(u32 i=0;i<H->ncmds;i++){struct load_command*l=(void*)p;if(l->cmd==LC_SEGMENT_64)segs[nseg++]=(void*)p;p+=l->cmdsize;}
++ struct section_64*cs=sect(O,"__TEXT","__av_room",0),*ds=sect(O,"__DATA","__av_room",0),*es=sect(O,"__TEXT","__eh_frame",0);if(!cs||!ds)DIE("no slack");
++ // the slack's own FDE: the last whose pc is the slack; found by walking (a kept fact in the product)
++ u64 eh=0,ehl=0;for(u64 o=es->offset,e=o+es->size;o<e;){u32 l=*(u32*)(O+o);if(l>=524288){eh=o;ehl=l+4;break;}o+=l+4;}if(!eh)DIE("no eh slack");
++ R.code=cs->addr+16;R.codeEnd=cs->addr+cs->size;R.data=R.dataStart=ds->addr;R.dataEnd=ds->addr+ds->size;R.eh=eh;R.ehEnd=eh+ehl;
++ int no=c-5;char**paths=v+5;
++ if(no==1&&paths[0][0]=='@'){size_t n;char*t=(char*)map(paths[0]+1,&n,PROT_READ|PROT_WRITE);paths=calloc(200000,8);no=0;for(char*q=strtok(t,"\n");q;q=strtok(0,"\n"))paths[no++]=q;}
++ Obj*os=calloc(no,sizeof(Obj));news=calloc(no*2+1,sizeof(New));ptrs=calloc(1<<20,8);
++ double t2=now();
++ for(int k=0;k<no;k++){Obj*o=os+k;o->o=map(paths[k],&o->n,PROT_READ);struct segment_command_64*g=cmdof(o->o,LC_SEGMENT_64);o->s=(void*)(g+1);o->ns=g->nsects;
++  struct symtab_command*y=cmdof(o->o,LC_SYMTAB);o->nl=(void*)(o->o+y->symoff);o->str=(char*)o->o+y->stroff;
++  for(int i=0;i<o->ns;i++){struct section_64*s=o->s+i;u64 a=1ull<<s->align;int zero=(s->flags&SECTION_TYPE)==S_ZEROFILL;
++   if(!strcmp(s->segname,"__LD"))continue;if(!strncmp(s->sectname,"__eh_frame",16))continue;
++   if(!strcmp(s->segname,"__TEXT")){if(strncmp(s->sectname,"__text",16)&&strncmp(s->sectname,"__const",16)&&strncmp(s->sectname,"__literal",9))DIE("section %.16s",s->sectname);
++    R.code=(R.code+a-1)&-a;o->at[i]=R.code;R.code+=s->size;if(R.code>R.codeEnd)DIE("code slack spent");put(off(o->at[i]),o->o+s->offset,s->size);}
++   else if(!strcmp(s->segname,"__DATA")){if(strncmp(s->sectname,"__data",16)&&strncmp(s->sectname,"__bss",16)&&strncmp(s->sectname,"__const",16))DIE("section %.16s",s->sectname);
++    R.data=(R.data+a-1)&-a;o->at[i]=R.data;R.data+=s->size;if(R.data>R.dataEnd)DIE("data slack spent");
++    if(zero){static u8 z[65536];if(s->size>sizeof z)DIE("bss");put(off(o->at[i]),z,s->size);}else put(off(o->at[i]),o->o+s->offset,s->size);}
++   else DIE("segment %.16s",s->segname);}
++  for(u32 i=0;i<y->nsyms;i++){struct nlist_64*n=o->nl+i;if((n->n_type&N_EXT)&&(n->n_type&N_TYPE)==N_SECT){u64 a=o->at[n->n_sect-1]+n->n_value-o->s[n->n_sect-1].addr;char*nm=o->str+n->n_un.n_strx;Row*r=find(nm,SYM);news[nnews++]=(New){nm,a,r?r->addr:a};
++    if(r){u32 b=0x14000000|(((a-r->addr)>>2)&0x3ffffff);put(off(r->addr),&b,4);if(r->nl)put(r->nl+offsetof(struct nlist_64,n_value),&a,8);}}}
++ }
++ double t3=now();long rel=0;
++ for(int k=0;k<no;k++){Obj*o=os+k;for(int i=0;i<o->ns;i++){struct section_64*s=o->s+i;if(!o->at[i]||!s->nreloc)continue;struct relocation_info*r=(void*)(o->o+s->reloff);int64_t add=0;
++   for(u32 j=0;j<s->nreloc;j++){u64 P=o->at[i]+r[j].r_address;u64 fo=off(P);rel++;
++    if(r[j].r_type==ARM64_RELOC_ADDEND){add=((int64_t)r[j].r_symbolnum<<40)>>40;continue;}
++    if(!r[j].r_extern)DIE("a section relocation");const char*nm=o->str+o->nl[r[j].r_symbolnum].n_un.n_strx;u32 w=*(u32*)(O+fo);
++    switch(r[j].r_type){
++    case ARM64_RELOC_BRANCH26:{u64 T=symaddr(o,r[j].r_symbolnum,1);if(!T)DIE("unbound call %s",nm);int64_t d=T+add-P;if(d>=(1<<27)||d<-(1<<27))DIE("reach");w=(w&0xfc000000)|((d>>2)&0x3ffffff);break;}
++    case ARM64_RELOC_PAGE21:case ARM64_RELOC_GOT_LOAD_PAGE21:{u64 T=symaddr(o,r[j].r_symbolnum,0);if(!T&&r[j].r_type==ARM64_RELOC_GOT_LOAD_PAGE21){Row*g=find(nm,GOT);if(g)T=g->addr;}if(!T)DIE("unbound %s",nm);int64_t d=(int64_t)((T+add)>>12)-(int64_t)(P>>12);w=(w&0x9f00001f)|((d&3)<<29)|(((d>>2)&0x7ffff)<<5);break;}
++    case ARM64_RELOC_PAGEOFF12:{u64 T=symaddr(o,r[j].r_symbolnum,0);if(!T)DIE("unbound %s",nm);u32 x=(T+add)&0xfff;int sh=0;if((w&0x3b000000)==0x39000000){sh=w>>30;if(!sh&&(w&0x04800000)==0x04800000)sh=4;}if(x&((1<<sh)-1))DIE("unaligned page offset");w=(w&~(0xfffu<<10))|((x>>sh)<<10);break;}
++    case ARM64_RELOC_GOT_LOAD_PAGEOFF12:{u64 T=symaddr(o,r[j].r_symbolnum,0);if(T){ // relaxed: ldr x,[x,#got] -> add x,x,#off
++       if((w&0xffc00000)!=0xf9400000)DIE("a got load of another shape");w=0x91000000|((T&0xfff)<<10)|(w&0x3ff);}else{Row*g=find(nm,GOT);if(!g)DIE("unbound %s",nm);w=(w&~(0xfffu<<10))|(((g->addr&0xfff)>>3)<<10);}break;}
++    case ARM64_RELOC_UNSIGNED:{if(r[j].r_length!=3||s->segname[2]!='D')DIE("a pointer outside data");u64 T=symaddr(o,r[j].r_symbolnum,0);if(!T)DIE("unbound %s",nm);T+=*(u64*)(O+fo);u64 vm=T-segs[1]->vmaddr;put(fo,&vm,8);ptrs[nptrs++]=P;add=0;continue;}
++    default:DIE("relocation kind %d",r[j].r_type);}
++    put(fo,&w,4);add=0;}}}
++ // pointers in data join their page's chain; its start is in LINKEDIT
++ qsort(ptrs,nptrs,8,cu64);
++ struct linkedit_data_command*cf=cmdof(O,LC_DYLD_CHAINED_FIXUPS);struct dyld_chained_fixups_header*fh=(void*)(O+cf->dataoff);struct dyld_chained_starts_in_image*si=(void*)((u8*)fh+fh->starts_offset);
++ int ws=-1;for(int i=0;i<nseg;i++)if(R.dataStart>=segs[i]->vmaddr&&R.dataStart<segs[i]->vmaddr+segs[i]->vmsize)ws=i;
++ struct dyld_chained_starts_in_segment*sg=(void*)((u8*)si+si->seg_info_offset[ws]);if(sg->pointer_format!=DYLD_CHAINED_PTR_64_OFFSET||sg->page_size!=0x4000)DIE("chain format");
++ u64 sv=segs[ws]->vmaddr;u32 p0=(R.dataStart-sv)>>14,p1=(R.data-sv+0x3fff)>>14;
++ {int q=0;for(u32 pg=p0;pg<p1;pg++){u16 start=DYLD_CHAINED_PTR_START_NONE;while(q<nptrs&&((ptrs[q]-sv)>>14)==pg){u64 a=ptrs[q++];if(start==0xffff)start=(a-sv)&0x3fff;u64 nx=0;if(q<nptrs&&((ptrs[q]-sv)>>14)==pg)nx=(ptrs[q]-a)/4;u64 t=*(u64*)(O+off(a));u64 e=(t&0xfffffffffull)|(nx<<51);put(off(a),&e,8);}
++   put((u8*)&sg->page_start[pg]-O,&start,2);}}
++ // unwind: each unit's frame rows, its own where it has them, else none told here
++ u64 e=R.eh;int fdes=0,compactOnly=0;
++ for(int k=0;k<no;k++){Obj*o=os+k;int has=0;for(int i=0;i<o->ns;i++){struct section_64*s=o->s+i;if(strncmp(s->sectname,"__eh_frame",16))continue;has=1;
++   if(e+s->size+8>R.ehEnd)DIE("unwind slack spent");memcpy(O+e,o->o+s->offset,s->size);
++   // pc_begin of each FDE: pcrel 8 (SUBTRACTOR ltmp, UNSIGNED fn)
++   struct relocation_info*r=(void*)(o->o+s->reloff);for(u32 j=0;j<s->nreloc;j++){if(r[j].r_type==ARM64_RELOC_SUBTRACTOR){struct relocation_info*u=r+j+1;u64 T=0;struct nlist_64*n=o->nl+u->r_symbolnum;T=o->at[n->n_sect-1]+n->n_value-o->s[n->n_sect-1].addr;
++      u64 fo=e+r[j].r_address;u64 va=fo-segs[1]->fileoff+segs[1]->vmaddr;int64_t in=*(int64_t*)(O+fo);struct nlist_64*m=o->nl+r[j].r_symbolnum;u64 sub=e+(m->n_value-s->addr);u64 subva=sub-segs[1]->fileoff+segs[1]->vmaddr;int64_t x=T-subva+in;(void)va;memcpy(O+fo,&x,8);j++;fdes++;}else DIE("unwind relocation %d",r[j].r_type);}
++   touch(e,s->size);e+=s->size;}
++  if(!has){compactOnly++; // compact rows told as DWARF
++    for(u32 i=0;i<(u32)nsymsof(o);i++){struct nlist_64*n=o->nl+i;if(!(n->n_type&N_EXT)||(n->n_type&N_TYPE)!=N_SECT)continue;struct section_64*ts=o->s+n->n_sect-1;if(strncmp(ts->sectname,"__text",16))continue;
++     u32 enc=0,len=ts->size-(n->n_value-ts->addr);for(int q=0;q<o->ns;q++)if(!strncmp(o->s[q].sectname,"__compact_unwind",16))for(u32 z=0;z+32<=o->s[q].size;z+=32){u64 a=*(u64*)(o->o+o->s[q].offset+z);if(a==n->n_value){len=*(u32*)(o->o+o->s[q].offset+z+8);enc=*(u32*)(o->o+o->s[q].offset+z+12);}}
++     u8 b[160]={0};u8*w=b;*(u32*)w=16;w+=4;*(u32*)w=0;w+=4;*w++=1;*w++='z';*w++='R';*w++=0;*w++=1;*w++=0x78;*w++=30;*w++=1;*w++=0x10;*w++=0x0c;*w++=31;*w++=0;
++     u8*F=w;w+=4;*(u32*)w=(u32)(w-b);w+=4;u64 va=(e+(w-b))-segs[1]->fileoff+segs[1]->vmaddr;*(u64*)w=o->at[n->n_sect-1]+n->n_value-ts->addr-va;w+=8;*(u64*)w=len;w+=8;*w++=0;
++     if((enc&0x0f000000)==0x04000000){*w++=0x0c;*w++=29;*w++=16;*w++=0x80|30;*w++=1;*w++=0x80|29;*w++=2;int sl=3;for(int q=0;q<5;q++)if(enc&(1<<q)){*w++=0x80|(19+2*q);*w++=sl++;*w++=0x80|(20+2*q);*w++=sl++;}for(int q=0;q<4;q++)if(enc&(0x100<<q)){*w++=0x05;*w++=72+2*q;*w++=sl++;*w++=0x05;*w++=73+2*q;*w++=sl++;}}
++     else if((enc&0x0f000000)==0x02000000){if(enc&0xfff)DIE("a frameless row that saves");*w++=0x0e;uleb(&w,((enc>>12)&0xfff)*16);}
++     else if(enc)DIE("compact row %x",enc);
++     while((w-F)%8!=4)*w++=0;*(u32*)F=(u32)(w-F-4);size_t z=w-b;if(e+z+8>R.ehEnd)DIE("unwind slack spent");put(e,b,z);e+=z;}}
++ }
++ {u32 l=(u32)(R.ehEnd-e-4),z=0;put(e,&l,4);put(e+4,&z,4);touch(R.eh,4);} // the rest: one CIE's length, skipped
++ // uuid, then the touched pages' hashes
++ struct uuid_command*uu=cmdof(O,LC_UUID);if(uu){size_t pn;u8*peer=map(v[4],&pn,PROT_READ);put((u8*)uu->uuid-O,peer+((u8*)uu->uuid-O),16);}
++ double t4=now();
++ struct linkedit_data_command*sc=cmdof(O,LC_CODE_SIGNATURE);u8*sb=O+sc->dataoff;u32 nb=OSReadBigInt32(sb,8);if(nb!=1)DIE("signature shape");u8*cd=sb+OSReadBigInt32(sb,16);u32 ho=OSReadBigInt32(cd,16),ncs=OSReadBigInt32(cd,28),lim=OSReadBigInt32(cd,32);if(cd[36]!=32||cd[39]!=12)DIE("signature kind");
++ int tp=0;size_t wrote=0;for(u32 i=0;i<ncs;i++)if(touched[i]){size_t n=(i+1)*4096ul>lim?lim-i*4096ul:4096;CC_SHA256(O+i*4096ul,(u32)n,cd+ho+32*i);tp++;}
++ // pages of the signature that moved
++ int dirtyData=tp;{for(u32 i=0;i<ncs;i++)if(touched[i])touched[((cd+ho+32*i)-O)>>12]|=2,touched[((cd+ho+32*i+31)-O)>>12]|=2;}
++ double t5=now();
++ for(int i=0;i<npages;){if(!touched[i]){i++;continue;}int j=i;while(j<npages&&touched[j])j++;size_t a=i*4096ul,n=(size_t)j*4096>On?On-a:(size_t)(j-i)*4096;if(pwrite(f,O+a,n,a)!=(ssize_t)n)DIE("write");wrote+=n;i=j;}
++ close(f);double t6=now();if(rename(tmp,v[2]))DIE("rename");double t7=now();
++ printf("units %d rel %ld ptrs %d fdes %d compact-only %d | code %llu data %llu eh %llu | pages %d wrote %zu\n",no,rel,nptrs,fdes,compactOnly,R.code-cs->addr,R.data-R.dataStart,e-R.eh,dirtyData,wrote);
++ printf("ms: clone %.2f open+seek %.2f place %.2f relocate+chain+unwind %.2f hash %.2f write %.2f rename %.2f | total %.2f\n",t1-t0,t2-t1,t3-t2,t4-t3,t5-t4,t6-t5,t7-t6,t7-t0);
++}
+diff --git a/packages/std-link/src/tests/spike/spike.expected b/packages/std-link/src/tests/spike/spike.expected
+new file mode 100644
+index 00000000000..b547402a5cf
+--- /dev/null
++++ b/packages/std-link/src/tests/spike/spike.expected
+@@ -0,0 +1,30 @@
++a body
++  linked whole: no image stands whose layout is known
++    kept
++  patched: answer
++    the same octets
++a body that saves registers
++  linked whole: no image stands whose layout is known
++    kept
++  patched: answer
++    the same octets
++addresses in data
++  linked whole: no image stands whose layout is known
++    kept
++  patched: answer
++    the same octets
++zeroed and filled data
++  linked whole: no image stands whose layout is known
++    kept
++  patched: answer
++    the same octets
++a library's call
++  linked whole: no image stands whose layout is known
++    kept
++  patched: answer
++    the same octets
++units that call each other
++  linked whole: no image stands whose layout is known
++    kept
++  patched: answer, one
++    the same octets
+diff --git a/packages/std-link/src/tests/support/linked_cases.av b/packages/std-link/src/tests/support/linked_cases.av
+new file mode 100644
+index 00000000000..df63ff3e9d9
+--- /dev/null
++++ b/packages/std-link/src/tests/support/linked_cases.av
+@@ -0,0 +1,348 @@
++//! STANDING IMAGES PATCHED, over programs whose units are C: each case links whole, moves units and links again. Every
++//! unit and image is arm64 macOS's whatever machine links it, so what a file holds is checked anywhere and only what it
++//! does needs the machine it is for.
++use @std.c.{BuildTarget}
++use @std.engine.engine.{Engine, engine, in_force}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use @std.io.{env, make_dirs, read_bytes, remove, removed_tree, renamed, this_process, write_text}
++use @std.link.{LINK_PACKAGE, LinkAsk, LinkKind, draft_of, linked_image}
++use @std.link.layout.{LinkUnit}
++use @std.path.{joined_path}
++use @std.process.{cmd, tool_at}
++
++/// What every unit and image here is for.
++const TARGET: string = "arm64-apple-macos13.0"
++
++/// The clang that knows the SDK its images link against.
++const CLANG: string = "/usr/bin/clang"
++
++/// A unit's C: the name it defines and its text.
++export type Unit = { name: string, text: string }
++
++/// Where a case's files stand.
++export once fn base() -> string { "/tmp/avra-patched-${this_process()}" }
++
++/// What `program` says of `args`: its output, or how it stopped.
++export fn ran(program: string, args: List<string>) -> string {
++    match cmd(tool_at("tool", program), args).run() {
++        .Ok(o) -> o.stdout.trim(),
++        .Err(e) -> "stopped: ${e.describe().message}",
++    }
++}
++
++/// `u` compiled, its object kept.
++export fn compiled(u: Unit) -> LinkUnit {
++    let c = source(u)
++    let _ = write_text(c, u.text)
++    let said = ran(
++        CLANG,
++        [
++            "--target=${TARGET}",
++            "-O2",
++            "-fexceptions",
++            "-fno-stack-protector",
++            "-c",
++            c,
++            "-o",
++            "${c}.o",
++        ],
++    )
++    if said != "" { println(said) }
++    let octets = read_bytes("${c}.o") catch { "".bytes() }
++    LinkUnit { name: u.name, object: in_force().kept(octets) }
++}
++
++/// Where the C of `u` stands, its object beside it.
++export fn source(u: Unit) -> string { joined_path(base(), "${u.name}.c") }
++
++/// `units` linked whole at `out`, beside `words`.
++fn whole(out: string, units: List<Unit>, words: List<string>) -> Result<string, string> {
++    let said = ran(
++        CLANG,
++        ["--target=${TARGET}", "-Wl,-dead_strip", "-o", out]
++            .concat(units.map((u) -> "${source(u)}.o"))
++            .concat(words),
++    )
++    if said == "" { .Ok(out) } else { .Err(said) }
++}
++
++/// Where the image stands.
++export fn image() -> string { joined_path(base(), "out") }
++
++/// The image of `units` linked to stand at `image()`: how it was made, then what `says` tells of it.
++fn stood(kind: LinkKind, units: List<Unit>, around: string, says: fn(string) -> string) -> string {
++    let objects = units.map(compiled)
++    let made = linked_image(
++        LinkAsk {
++            kind: kind,
++            at: EnginePlace.Package("program").at("out"),
++            units: objects,
++            around: around,
++            target: BuildTarget.Machine(TARGET, null),
++        },
++        (words) -> whole(image(), units, words),
++    )
++    match made { .Ok(m) -> "${m.told()}\n    ${says(image())}", .Err(why) -> "failed: ${why}" }
++}
++
++const MAIN: Unit = Unit {
++    name: "main",
++    text: "#include <stdio.h>\nint answer(int); int main(void) { printf(\"%d\\n\", answer(1)); return 0; }",
++}
++
++/// A link of a case: its units but the entry, what else it reads, how it may be made, and what befalls the image first.
++export type Step = { units: List<Unit>, around: string = "c", kind: LinkKind = LinkKind.Patched, before: fn(string) = (_out) -> {} }
++
++/// A run of links over one image, and what it is of.
++export type Case = { said: string, steps: List<Step> }
++
++export fn case(said: string, steps: List<Step>) -> Case { Case { said: said, steps: steps } }
++
++/// `c` linked in turn, `says` telling of each image.
++export fn linked(c: Case, says: fn(string) -> string) {
++    println(c.said)
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let _ = make_dirs(base())
++    ctx.engine.place("program", base())
++    ctx.engine.place(LINK_PACKAGE, joined_path(env("AVRA_STD")!, "std-link"))
++    for s in c.steps {
++        (s.before)(image())
++        println("  ${stood(s.kind, s.units.concat([MAIN]), s.around, says)}")
++    }
++    let _ = removed_tree(base())
++}
++
++/// The unit `name`, an `int` of an `int`, whose body is `body`, after what it `needs`.
++export fn unit(name: string, body: string, needs: string = "") -> Unit { Unit { name: name, text: "${needs}\nint ${name}(int n) { ${body} }" } }
++
++export fn answer(body: string, needs: string = "") -> Unit { unit("answer", body, needs) }
++
++/// Units linked as they are.
++export fn step(units: List<Unit>) -> Step { Step { units: units } }
++
++export const ADDED: string = "return n + 1;"
++
++/// Every case.
++export fn cases() -> List<Case> {
++    [
++        case("nothing moved", [step([answer(ADDED)]), step([answer(ADDED)])]),
++        case(
++            "a body moved, ten times and back",
++            [step([answer("return n + ${k};")]) for k in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1]],
++        ),
++        case(
++            "a body grows, then shrinks",
++            [
++                step([answer("return 1;")]),
++                step(
++                    [
++                        answer(
++                            "int s = 0; for (int i = 0; i < n + 9; i++) { printf(\"%d \", i); s += i * i; } return s;",
++                            "#include <stdio.h>",
++                        ),
++                    ],
++                ),
++                step([answer("return 2;")]),
++            ],
++        ),
++        case(
++            "a static and a fn value hold the first address",
++            [
++                step(
++                    [
++                        answer("return held[n](n) + (held[0] == one ? 100 : 0);", HELD),
++                        unit("one", "return 1;"),
++                        unit("two", "return 2;"),
++                    ],
++                ),
++                step(
++                    [
++                        answer("return held[n](n) + (held[0] == one ? 100 : 0);", HELD),
++                        unit("one", "return 1;"),
++                        unit("two", "return 20;"),
++                    ],
++                ),
++                step(
++                    [
++                        answer("return held[n](n) + (held[0] == one ? 200 : 0);", HELD),
++                        unit("one", "return 10;"),
++                        unit("two", "return 30;"),
++                    ],
++                ),
++                step(
++                    [
++                        answer("return held[0](n) + (held[0] == one ? 300 : 0);", HELD),
++                        unit("one", "return 11;"),
++                        unit("two", "return 30;"),
++                    ],
++                ),
++            ],
++        ),
++        case(
++            "state, zeroed and filled, is the moved unit's own",
++            [
++                step([answer("return ++zeroed + ++filled[n];", STATE)]),
++                step([answer("return ++zeroed + ++filled[n] + ++wide[n];", STATE)]),
++                step([answer("return ++zeroed + ++filled[n + 1];", STATE)]),
++            ],
++        ),
++        case(
++            "a cleanup runs as an unwind crosses a moved body",
++            [
++                step(
++                    [
++                        answer("return caught(n);", "int caught(int);"),
++                        CAUGHT,
++                        unit("middle", MIDDLE, CLEANED),
++                        THROWN,
++                    ],
++                ),
++                step(
++                    [
++                        answer("return caught(n);", "int caught(int);"),
++                        CAUGHT,
++                        unit("middle", "n += 5; ${MIDDLE}", CLEANED),
++                        THROWN,
++                    ],
++                ),
++                step(
++                    [
++                        answer("return caught(n + 1);", "int caught(int);"),
++                        CAUGHT,
++                        unit("middle", "n += 6; ${MIDDLE}", CLEANED),
++                        THROWN,
++                    ],
++                ),
++            ],
++        ),
++        case(
++            "a unit the whole link dropped is called",
++            [
++                step(
++                    [
++                        answer(ADDED),
++                        unit("spare", "return further(n) + 1;", "int further(int);"),
++                        unit("further", "return n * 50;"),
++                    ],
++                ),
++                step(
++                    [
++                        answer("return spare(n);", "int spare(int);"),
++                        unit("spare", "return further(n) + 1;", "int further(int);"),
++                        unit("further", "return n * 50;"),
++                    ],
++                ),
++            ],
++        ),
++        case(
++            "a unit comes, goes and comes again",
++            [
++                step([answer(ADDED)]),
++                step([answer("return late(n);", "int late(int);"), unit("late", "return n + 70;")]),
++                step([answer(ADDED)]),
++                step([answer("return late(n);", "int late(int);"), unit("late", "return n + 71;")]),
++            ],
++        ),
++        case(
++            "a release",
++            [
++                step([answer(ADDED)]),
++                Step { units: [answer("return 5;")], kind: LinkKind.Whole },
++                step([answer("return 6;")]),
++                step([answer("return 7;")]),
++            ],
++        ),
++        case(
++            "the image deleted",
++            [
++                step([answer(ADDED)]),
++                Step { units: [answer("return 5;")], before: deleted },
++                step([answer("return 6;")]),
++            ],
++        ),
++        case(
++            "the image touched",
++            [
++                step([answer(ADDED)]),
++                Step { units: [answer("return 5;")], before: touched },
++                step([answer("return 6;")]),
++            ],
++        ),
++        case(
++            "the image replaced by a copy",
++            [
++                step([answer(ADDED)]),
++                Step { units: [answer("return 5;")], before: copied },
++                step([answer("return 6;")]),
++            ],
++        ),
++        case(
++            "a patch that ended before it was moved into place",
++            [step([answer(ADDED)]), Step { units: [answer("return 5;")], before: drafted }],
++        ),
++        case(
++            "the C moved",
++            [step([answer(ADDED)]), Step { units: [answer("return 5;")], around: "d" }],
++        ),
++        case(
++            "a library's name the image lacks",
++            [
++                step([answer(ADDED)]),
++                step([answer("return puts(\"said\") * 0 + 5;", "int puts(const char*);")]),
++                step([answer("return 6;")]),
++            ],
++        ),
++        case(
++            "a section no row places",
++            [
++                step([answer(ADDED)]),
++                step([answer("static __thread int own; return ++own + n;")]),
++                step([answer("return 6;")]),
++            ],
++        ),
++        case(
++            "the room for data spent",
++            [
++                step([answer(ADDED)]),
++                step([answer("return ++large[n] + 5;", "static int large[800000] = {1};")]),
++                step([answer("return 6;")]),
++            ],
++        ),
++    ]
++}
++
++// What befalls an image between two links.
++
++fn deleted(out: string) { let _ = remove(out) }
++
++fn touched(out: string) { let _ = ran("/usr/bin/touch", [out]) }
++
++fn copied(out: string) {
++    let _ = ran("/bin/cp", [out, "${out}.copy"])
++    let _ = renamed("${out}.copy", out)
++}
++
++/// A draft left by a patch that ended before it was moved.
++fn drafted(out: string) { let _ = ran("/bin/cp", [out, draft_of(out)]) }
++
++export const HELD: string = "int one(int); int two(int); static int (*held[])(int) = {one, two};"
++
++export const STATE: string = "static int zeroed; static int filled[] = {10, 20, 30}; static int wide[5000] = {1};"
++
++const CLEANED: string = "#include <stdio.h>\nint thrown(int); static void cleaned(int* n) { printf(\"cleaned %d \", *n); }"
++
++const MIDDLE: string = "int held __attribute__((cleanup(cleaned))) = n; return thrown(n) + held;"
++
++/// The frame an unwind ends at.
++const CAUGHT: Unit = Unit {
++    name: "caught",
++    text: "#include <setjmp.h>\n#include <unwind.h>\nint middle(int); jmp_buf at; void* top; int caught(int n) { char here; top = &here; if (setjmp(at)) return 7; return middle(n); }",
++}
++
++/// What unwinds to it.
++const THROWN: Unit = Unit {
++    name: "thrown",
++    text: "#include <setjmp.h>\n#include <unwind.h>\n#include <stdio.h>\nextern jmp_buf at; extern void* top; static struct _Unwind_Exception held;\nstatic _Unwind_Reason_Code stop(int v, _Unwind_Action a, _Unwind_Exception_Class c, struct _Unwind_Exception* e, struct _Unwind_Context* x, void* g) { if (a & _UA_END_OF_STACK) { printf(\"ended early \"); longjmp(at, 1); } if (_Unwind_GetCFA(x) > (unsigned long)top) longjmp(at, 1); return _URC_NO_REASON; }\nint thrown(int n) { _Unwind_ForcedUnwind(&held, stop, 0); return n; }",
++}
+diff --git a/packages/std-link/src/words.av b/packages/std-link/src/words.av
+new file mode 100644
+index 00000000000..98d75659797
+--- /dev/null
++++ b/packages/std-link/src/words.av
+@@ -0,0 +1,56 @@
++//! WORDS IN OCTETS, the least significant octet first, as an object and an image hold them.
++use @std.text.{BytesBuilder, bytes_builder}
++
++/// The word of `width` octets, one to eight, at `at` of `b`, unsigned below eight.
++export fn word_at(b: Bytes, at: int, width: int) -> int {
++    mut out = 0
++    for k in 0..width { out = out | b.at(at + k).wrapping_shl(8 * k) }
++    out
++}
++
++/// The word of `width` octets at `at` of `b`, the most significant first.
++export fn high_word_at(b: Bytes, at: int, width: int) -> int {
++    mut out = 0
++    for k in 0..width { out = out.wrapping_shl(8) | b.at(at + k) }
++    out
++}
++
++/// `word`'s low `width` octets.
++export fn octets_of(word: int, width: int) -> Bytes { [(word >> 8 * k) & 255 for k in 0..width].bytes()! }
++
++/// `word` read as signed in its low `bits`.
++export fn signed(word: int, bits: int) -> int { word.wrapping_shl(64 - bits) >> 64 - bits }
++
++/// The least multiple of `to`, a power of two, at or past `n`.
++export fn aligned(n: int, to: int) -> int { n + to - 1 & 0 - to }
++
++/// Octets under construction whose words are written the least significant octet first.
++export type LowOctets = { octets: BytesBuilder }
++
++/// None yet, with room for `room`.
++export fn low_octets(room: int) -> LowOctets { LowOctets { octets: bytes_builder(room) } }
++
++impl LowOctets {
++    /// The low `width` octets of `word` appended.
++    fn low(word: int, width: int) { for k in 0..width { self.octets.octet(word >> 8 * k) } }
++
++    /// Each of `octets` appended.
++    fn each(octets: List<int>) { for o in octets { self.octets.octet(o) } }
++
++    fn run(run: Bytes) { self.octets.run(run) }
++
++    /// `n` appended as a LEB128 count.
++    fn counted(n: int) {
++        mut rest = n
++        while rest >= 128 {
++            self.octets.octet((rest & 127) | 128)
++            rest = rest >> 7
++        }
++        self.octets.octet(rest)
++    }
++
++    fn length() -> int { self.octets.length() }
++
++    /// Everything appended.
++    fn built() -> Bytes { self.octets.built(0) }
++}

@@ -1,0 +1,186 @@
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index fe2aba5ff81..23d6f42532b 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -2197,7 +2197,10 @@ fn logic(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ @lowering
+ @rows("avra_array_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE, WITHIN_END)
+ fn leave(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let v = if cx.nodes(args[0]).is_empty() { cx.nothing() } else { cx.operand_for(e, args[0], cx.answer) ?? cx.nothing() }
++    let left = cx.refused.get().length
++    let made = if cx.nodes(args[0]).is_empty() { null } else { cx.operand_for(e, args[0], cx.answer) }
++    if made == null && cx.owes_value() && cx.refused.get().length == left { return cx.refuse(e, unvalued()) }
++    let v = made ?? cx.nothing()
+     let given = if cx.answer == null { v } else { cx.filled_unseated(cx.nodes(args[0]).first() ?? e, v, cx.answer!) ?? v }
+     cx
+         .leaving(if cx.answer == null { AvraFailure.Never } else { cx.failure_of(e, given, cx.answer!) })
+@@ -2205,6 +2208,22 @@ fn leave(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     null
+ }
+ 
++impl AvraLowering {
++    /// Whether this body's answer is a value: a `return` that answers none is a defect of its typing, never nothing.
++    fn owes_value() -> bool {
++        let answer? = self.answer else { return false }
++        let l? = avra_layout(answer, self.laying) else { return false }
++        !(l is .Void)
++    }
++}
++
++fn unvalued() -> AvraVoice {
++    AvraVoice {
++        said: "this `return` answers no value, and its fn answers one",
++        help: "name the value first — `let v = …` — and return it",
++    }
++}
++
+ /// `!`: its operand's truth turned.
+ @lowering
+ fn not(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+diff --git a/packages/std-avra/src/tests/returns_spec.av b/packages/std-avra/src/tests/returns_spec.av
+new file mode 100644
+index 00000000000..8f4bb022323
+--- /dev/null
++++ b/packages/std-avra/src/tests/returns_spec.av
+@@ -0,0 +1,54 @@
++// A `return` is its fn's wherever it stands: each place a body holds one, its value is held to the fn's answer.
++use @std.test.{same}
++use lowers.{avra_lowered}
++
++/// What lowering `text` refuses, said.
++fn returns_refused(text: string) -> string {
++    let l = avra_lowered(text)
++    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join("; ")
++}
++
++/// A fn answering a number whose body holds `left` at the place `at`, where `@` stands.
++fn body(at: string, left: string) -> string { "fn f(c: int, n: int?) -> int {\n${at.replace("@", left)}\n1\n}\nlet r = f(0, 2)" }
++
++type ReturnPlace = { name: string, at: string }
++
++const PLACES: List<ReturnPlace> = [
++    ReturnPlace { name: "a body's end", at: "@" },
++    ReturnPlace { name: "an `if`", at: "if c == 0 { @ }" },
++    ReturnPlace { name: "a `match`'s arm", at: "match c {\n0 -> { @ }\n_ -> {}\n}" },
++    ReturnPlace {
++        name: "an arm's `if`",
++        at: "match c {\n0 -> { if c == 0 { @ } }\n_ -> { let z = 0 }\n}",
++    },
++    ReturnPlace {
++        name: "an arm of an arm's `match`",
++        at: "match c {\n0 -> { match c {\n0 -> { @ }\n_ -> {}\n} }\n_ -> {}\n}",
++    },
++    ReturnPlace { name: "a `when`'s arm", at: "when {\nc == 0 -> { @ }\n_ -> {}\n}" },
++    ReturnPlace { name: "a bound `match`", at: "let x = match c {\n0 -> { @ }\n_ -> 3\n}" },
++    ReturnPlace { name: "a map's value", at: "let m = {\"a\": if c == 0 { @ } else { 3 }}" },
++    ReturnPlace { name: "a loop", at: "while c == 0 { @ }" },
++]
++
++spec "returns — each is its fn's, wherever it stands" {
++    for p in PLACES {
++        then "${p.name}: a value of another type is refused by its typing" {
++            returns_refused(body(p.at, "return \"x\"")).contains("int")
++        }
++        then "${p.name}: a chosen value is the answer" {
++            same(returns_refused(body(p.at, "return if c == 0 { 5 } else { 6 }")), "")
++        }
++        then "${p.name}: a value chosen by `when` is the answer" {
++            same(returns_refused(body(p.at, "return when { c == 0 -> 5, _ -> 6 }")), "")
++        }
++    }
++    then "a lambda in an arm owns its own" {
++        same(
++            returns_refused(
++                "fn f(c: int) -> int {\nmatch c {\n0 -> {\nlet g = fn() { return \"x\" }\nlet s = g()\nif s == \"x\" { 2 } else { 3 }\n}\n_ -> 1\n}\n}\nlet r = f(0)",
++            ),
++            "",
++        )
++    }
++}
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index 7e875ded3c8..7e158d3c608 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -129,8 +129,9 @@ export type SyntaxTyping = {
+     rules: List<List<SyntaxConstraint>>,
+     defaults: List<SyntaxHead>,
+     operators: Map<SyntaxOperatorKey, List<SyntaxConstraint>>,
+-    /// For each rule, whether its node owns the inner parts it reads — and so holds those of the nodes below it.
+-    owning: List<bool> = [],
++    /// For each rule, the rules whose nodes' parts its constraints read as inner parts of its own: what its node owns of
++    /// the nodes below it.
++    owns: List<List<int>> = [],
+     /// For each rule, whether a constraint reads its nodes' parts as inner parts of another's.
+     held: List<bool> = [],
+     /// The rules a constraint reads the nearest holding node of.
+@@ -223,7 +224,7 @@ impl syntax {
+             rules: rules,
+             defaults: [d! for cs in rules for c in cs for d in [c.defaulted()] if d != null],
+             operators: k.operator_typing(self.rules),
+-            owning: inner.map(!it.is_empty()),
++            owns: inner,
+             held: [inner.any(it.contains(i)) for i in 0..rules.length],
+             outer: [o for cs in rules for c in cs for side in [c.left, c.right] for o in side.outer_of()],
+             within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+@@ -806,28 +807,43 @@ impl SyntaxTree {
+         self.enclosing([true for _r in typing.rules])
+     }
+ 
+-    /// Each node of a rule `typing` says owns inner parts, and the nodes below it of the rules it reads them from whose
+-    /// nearest owner it is: one sweep, and none where no rule reads inner parts. A template owns nothing and bounds
+-    /// its owner: what it holds is never its holder's, but for what a hole in it holds, whose owner is the hole's.
++    /// Each node owning inner parts, and the nodes below it it owns: a held node is the nearest holder's that reads its
++    /// rule's parts, past one that reads others' alone — a fn owns the `return` a `match`'s arms hold. One sweep, and none
++    /// where no rule reads inner parts.
+     fn owned(typing: SyntaxTyping) -> Map<int, List<int>> {
+-        if !typing.owning.any(it) { return {} }
+-        let hole = [typing.unquoted.get(i) ?? false for i in 0..typing.owning.length]
+-        let near = self
+-            .enclosing([o || hole[i] || typing.opaque.get(i) ?? false for i, o in typing.owning])
+-        let past = self.enclosing([o || hole[i] for i, o in typing.owning])
+-        let owners = [self.unholed(near[n], past, hole) for n in 0..self.count()]
+-        [n for n in 0..self.count() if owners[n] >= 0 && self.flagged(owners[n], typing.owning) && self.flagged(n, typing.held)]
+-            .grouped_by(owners[it])
+-    }
+-
+-    /// The owner `e` stands for: past each hole to the owner around it, through the templates `past` skips.
+-    fn unholed(e: int, past: List<int>, hole: List<bool>) -> int {
+-        mut at = e
+-        while at >= 0 && self.flagged(at, hole) { at = past[at] }
+-        at
++        if typing.owns.all(it.is_empty()) { return {} }
++        let hole = [typing.unquoted.get(i) ?? false for i in 0..typing.owns.length]
++        let owning = [hole[i] || !o.is_empty() for i, o in typing.owns]
++        let around = SyntaxHolders {
++            owns: typing.owns,
++            hole: hole,
++            near: self.enclosing([o || typing.opaque.get(i) ?? false for i, o in owning]),
++            past: self.enclosing(owning),
++        }
++        let owners = [if self.flagged(n, typing.held) { self.owner_of(n, around) } else { -1 } for n in 0..self.count()]
++        [n for n, o in owners if o >= 0].grouped_by(owners[it])
++    }
++
++    /// The node owning `n`, or -1 for none. A template owns nothing and bounds its owner: what it holds is never its
++    /// holder's, but for what a hole in it holds, whose owner is the hole's.
++    fn owner_of(n: int, around: SyntaxHolders) -> int {
++        let wanted = self.rule_of(n)!
++        mut at = around.near[n]
++        while at >= 0 {
++            let owns = around.owns[self.rule_of(at)!]
++            let hole = self.flagged(at, around.hole)
++            if !hole && owns.contains(wanted) { return at }
++            if !hole && owns.is_empty() { return -1 }
++            at = if hole { around.past[at] } else { around.near[at] }
++        }
++        -1
+     }
+ }
+ 
++/// What climbs from a node to its owner: the rules each rule's node owns, whether a rule's node is a hole, and each node's
++/// nearest holder — an owner, a hole or a template — and its nearest past every template.
++type SyntaxHolders = { owns: List<List<int>>, hole: List<bool>, near: List<int>, past: List<int> }
++
+ /// The words a part word names the node beside its own by, and where each stands from it.
+ @source
+ const BESIDE: Map<string, int> = {"before": -1, "after": 1}

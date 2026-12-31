@@ -1,0 +1,211 @@
+diff --git a/packages/std-avra/src/declarations.av b/packages/std-avra/src/declarations.av
+index 7371ddb..accc8a2 100644
+--- a/packages/std-avra/src/declarations.av
++++ b/packages/std-avra/src/declarations.av
+@@ -12,9 +12,10 @@ export type AvraFile = { path: string, text: string }
+ /// Where a name is declared: the name, the file by its place among the files, and the item by its place among the file's.
+ export type AvraSite = { name: string, file: int, item: int }
+ 
+-/// A law broken: by the item at `item` of the file at `file`, and what is said.
++/// A law broken: by the item at `item` of the file at `file`, what is said, and whether it leaves an exported name two
++/// declarations, so that another file reading the name may read either.
+ @Encoded
+-export type AvraRefusal = { file: int, item: int, voice: AvraVoice }
++export type AvraRefusal = { file: int, item: int, voice: AvraVoice, doubtful: bool = false }
+ 
+ /// What the files declare: each file's surface, each name's sites, and every law broken.
+ export type AvraDeclarations = { surfaces: List<AvraSurface>, names: Map<string, List<AvraSite>>, refusals: List<AvraRefusal> }
+@@ -61,7 +62,7 @@ impl AvraLaws {
+     /// The laws the sites of `name` break, within one namespace: each later declaration in a file that declared it already;
+     /// and each exporting file of a module another file of it already exports the name from.
+     fn broken(name: string, sites: List<AvraSite>) -> List<AvraRefusal> {
+-        let twice = [refused(s, declared_twice(name)) for i, s in sites if sites.take(i).any((e) -> e.file == s.file && self.space(e) == self.space(s))]
++        let twice = [refused(s, declared_twice(name)) with { doubtful: first.concat([s]).any((e) -> self.face(e).exported) } for i, s in sites for first in [sites.take(i).filter((e) -> e.file == s.file && self.space(e) == self.space(s))] if !first.is_empty()]
+         let exported = sites.filter((s) -> self.face(s).exported)
+         let shared = [refused(s, exported_twice(name, self.files[exported[j].file].shown())) for i, s in exported for j in [
+             exported
+@@ -194,7 +195,7 @@ fn overlapped_in(i: int, s: AvraSurface) -> List<AvraRefusal> {
+     [AvraRefusal { file: i, item: b.item, voice: overlapping(b.owner, b.member.name) } for k, b in members if members.take(k).any((a) -> a.overlaps(b))]
+ }
+ 
+-fn refused(s: AvraSite, said: string) -> AvraRefusal { AvraRefusal { file: s.file, item: s.item, voice: AvraVoice { said: said } } }
++fn refused(s: AvraSite, said: string) -> AvraRefusal { AvraRefusal { file: s.file, item: s.item, voice: AvraVoice { said: said }, doubtful: true } }
+ 
+ // ── voices ──
+ 
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 9f1a46f..603ff6e 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -951,6 +951,10 @@ impl AvraPackage {
+     /// Every law the package's written declarations and imports break, said at the item that breaks it.
+     fn laws_placed() -> List<AvraPlacedSaid> { self.said_at_items(self.written_laws()) }
+ 
++    /// Each of those said in this package's library, with every file of it that does not read: what a program elsewhere hears
++    /// of where it reaches.
++    fn library_broken() -> List<AvraPlacedSaid> { self.laws_placed().filter((s) -> !in_tests(s.file.file.path())).concat(self.unread_placed()) }
++
+     /// The refusals `rs`, each said at the item that breaks it.
+     fn said_at_items(rs: List<AvraRefusal>) -> List<AvraPlacedSaid> {
+         let files = self.sources()
+@@ -958,6 +962,7 @@ impl AvraPackage {
+             file: self.in_package(files[r.file]),
+             voice: r.voice,
+             span: self.item_span(files[r.file], r.item),
++            doubtful: r.doubtful,
+         } for r in rs]
+     }
+ 
+@@ -1743,7 +1748,9 @@ impl AvraPackage {
+                             .concat(
+                                 work
+                                     .packages()
+-                                    .flat_map((p) -> AvraPackage { name: p }.unread_placed()),
++                                    .flat_map(
++                                        (p) -> if p == self.name { self.unread_placed() } else { AvraPackage { name: p }.library_broken() },
++                                    ),
+                             )
+                             .filter(
+                                 (s) -> own.contains(s.file) ||
+@@ -2483,9 +2490,10 @@ impl AvraPackageFile {
+     fn torn() -> bool { AvraPackage { name: self.package }.surface(self.file).torn }
+ }
+ 
+-/// A refusal standing in a file rather than at a place in it.
++/// A refusal standing in a file rather than at a place in it, and whether it leaves a name its package exports two
++/// declarations.
+ @Encoded
+-export type AvraPlacedSaid = { file: AvraPackageFile, voice: AvraVoice, span: AvraSpan = AvraSpan { from: 0, to: 0 } }
++export type AvraPlacedSaid = { file: AvraPackageFile, voice: AvraVoice, span: AvraSpan = AvraSpan { from: 0, to: 0 }, doubtful: bool = false }
+ 
+ /// A program being worked out: the definitions it can ask, the files its units stand in, what it has asked and
+ /// lowered, the calls its instances make of generics, and what it refuses.
+@@ -2586,14 +2594,15 @@ impl AvraWork {
+     /// holding a definition declaring a name the program asked — what a generator there makes is that file's.
+     fn stands_in(entry: AvraPackageFile, s: AvraPlacedSaid) -> bool { s.file == entry || self.reached.get().keys().any(it.in_package() == s.file) }
+ 
+-    /// Whether the program whose entry is the file `entry`, its top level lowered as `first`, reaches what `s` says: it
+-    /// stands in that file, in a definition declaring a name the program asked, at a `use` of a file holding one, or at
+-    /// a fn the program leaves to the host, whose symbol is the whole link's.
+     /// Whether a definition the program reached stands where `s` is said: lowering said what it refuses there.
+     fn lowered_at(s: AvraPlacedSaid) -> bool { self.reached.get().keys().any((k) -> k.in_package() == s.file && k.holds(s.span)) }
+ 
++    /// Whether the program whose entry is the file `entry`, its top level lowered as `first`, reaches what `s` says: it
++    /// stands in that file, in a definition declaring a name the program asked, at a `use` of a file holding one, at a
++    /// name a package it reaches exports twice, or at a fn the program leaves to the host, whose symbol is the whole
++    /// link's.
+     fn reaches(first: AvraLowered, entry: AvraPackageFile, s: AvraPlacedSaid) -> bool {
+-        if s.file == entry { return true }
++        if s.file == entry || s.doubtful && s.file.package != self.package { return true }
+         let asked = self.reached.get().keys().filter(it.in_package() == s.file)
+         if asked.any(it.holds(s.span)) { return true }
+         let item? = said_item(s) else { return false }
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index e272267..ba297d7 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -339,10 +339,10 @@ impl AvraPackage {
+ 
+     /// Whether `s` is a word on the program at `path`, which reaches `r`: said of its own source, in a file it reaches, or
+     /// at a fn it leaves to the host, whose symbol is the whole link's. A file of a package it reaches that did not read whole
+-    /// says so too: what it declares is not known, and a package's impls are read wherever they stand. Any other file it
+-    /// never reaches says nothing here.
++    /// says so too, what it declares not being known; so does a name such a package exports twice. Any other file it never
++    /// reaches says nothing here.
+     fn weighs(path: string, r: AvraReached, s: AvraPlacedSaid) -> bool {
+-        if r.files.contains(s.file) || s.file.torn() { return true }
++        if r.files.contains(s.file) || s.file.torn() || s.doubtful && s.file.package != self.name { return true }
+         if s.file.package == self.name &&
+             self.own_sources(AvraSourceFile.Written(path)).contains(s.file.file) { return true }
+         let item? = said_item(s) else { return false }
+@@ -360,10 +360,10 @@ impl AvraPackage {
+             .concat(self.own_refused(AvraSourceFile.Written(path)))
+     }
+ 
+-    /// Each file of this package's library that does not read, and each generator the files of its parts `parts` ask that
++    /// Each law this package's library breaks, each file of it that does not read, and each generator the files of its parts `parts` ask that
+     /// did not run, said where it stands.
+     @question
+-    fn library_said(parts: List<AvraPart>) -> List<AvraPlacedSaid> { self.unread_placed().concat(self.unmade_placed(parts)) }
++    fn library_said(parts: List<AvraPart>) -> List<AvraPlacedSaid> { self.library_broken().concat(self.unmade_placed(parts)) }
+ 
+     /// The units of the file `home` the program at `path` reaches, in the order it reaches them: the file's alone, so a
+     /// file whose units stayed asks nothing of one whose did not.
+diff --git a/packages/std-avra/src/tests/packages_spec.av b/packages/std-avra/src/tests/packages_spec.av
+index 3be3fd1..b3d030c 100644
+--- a/packages/std-avra/src/tests/packages_spec.av
++++ b/packages/std-avra/src/tests/packages_spec.av
+@@ -522,3 +522,46 @@ spec "package — an `impl` named through its own package" {
+         same(AvraPackage { name: "@q.own" }.refused().map(it.voice.said).join(" / "), "")
+     }
+ }
++
++/// `@q.two`, two files of one module, and an entry of `app` that reads both.
++const TWO_MAIN: string = "use @q.two.{n, pair}\n\nlet v = n() + pair().b\n"
++
++/// What the entry of `app` reading `@q.two` is refused, by its whole program and by what it reaches, where the files of
++/// `@q.two` are written `one` and `two`.
++fn over_two(one: string, two: string) -> string {
++    beside_listed("@q.two", ["src/one.av", one, "src/two.av", two])
++    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), TWO_MAIN)
++    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
++    "${APP.program("src/main.av").refused.map(it.voice.said).join(" / ")} | ${APP.program_refused("src/main.av").length}"
++}
++
++/// Two files that each export `Shared`: a reader of the module finds the first of them it lists.
++const SHARED_ENUM: string = "export enum Shared { One, Two }\n\nexport fn n() -> int { if Shared.One is .One { 1 } else { 0 } }\n"
++
++const SHARED_RECORD: string = "export type Shared = { a: int, b: int }\n\nexport fn pair() -> Shared { Shared { a: 7, b: 8 } }\n"
++
++const SHARED_TWICE: string = "`Shared` is exported by two files of this module — `src/one.av` exports it already; an exported name is the module's one declaration"
++
++spec "program — a name a dependency declares twice" {
++    then "exported by two files of one module, is refused as it is in the program's own package" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(over_two(SHARED_RECORD, SHARED_ENUM), "${SHARED_TWICE} | 1")
++    }
++    then "read as the first file declares it, its uses refused beside it" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(
++            over_two(SHARED_ENUM, SHARED_RECORD),
++            "`Shared.b` is read, and only a member that is one runtime row lowers yet / ${SHARED_TWICE} | 2",
++        )
++    }
++    then "kept private by each of two files, is each file's own" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(
++            over_two(
++                "fn own() -> int { 1 }\n\nexport fn n() -> int { own() }\n",
++                "type Shared = { a: int, b: int }\n\nfn own() -> int { 8 }\n\nexport fn pair() -> Shared { Shared { a: 7, b: own() } }\n",
++            ),
++            " | 0",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/tests/program_adversarial_spec.av b/packages/std-avra/src/tests/program_adversarial_spec.av
+index 1053c95..5f95836 100644
+--- a/packages/std-avra/src/tests/program_adversarial_spec.av
++++ b/packages/std-avra/src/tests/program_adversarial_spec.av
+@@ -457,6 +457,22 @@ spec "program — its own source, reached or not" {
+         beside_listed("@q.dep", UNREACHED.concat(["src/lib.av", "export fn f() -> int { 1 }\n"]))
+         same(refused(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]), "1 ")
+     }
++    then "but a name that package exports twice, in a file never reached, refuses it" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        beside_listed(
++            "@q.dep",
++            [
++                "src/broken.av",
++                "fn g() -> int { 1 }\n\nexport fn g() -> int { 2 }\n",
++                "src/lib.av",
++                "export fn f() -> int { 1 }\n",
++            ],
++        )
++        same(
++            refused(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]),
++            "1 `g` is declared twice in this file — a name is one declaration",
++        )
++    }
+     then "a check of the package still refuses that file" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         let _ = built_from(

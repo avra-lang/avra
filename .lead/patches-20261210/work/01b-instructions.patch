@@ -1,0 +1,230 @@
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 12cf8a5..26811ea 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -14,7 +14,7 @@ use @std.cli.{argv}
+ use @std.io.{env, make_dirs, read_text, remove, renamed, this_process, write_bytes, write_text}
+ use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+-use @std.process.{Command, Env, Exit, Ready, Streams, children_spent, exit, this_program, this_spent, tool}
++use @std.process.{Command, Env, Exit, Ready, Streams, children_spent, exit, instructions_run, this_program, this_spent, tool}
+ use @std.process.spent.{spent_by_now}
+ use @std.time.{ms, secs, sleep, wall_secs}
+ use times.{times_told}
+@@ -89,6 +89,7 @@ fn ran() -> int {
+         ended_well: answer is .Ok,
+         peak_octets: this_spent().peak_kb * 1024,
+         child_peak_octets: children_spent().peak_kb * 1024,
++        instructions: instructions_run(),
+     }
+     work_kept(dir, work)
+     if timed { eprintln(times_told(work, spent_by_now())) }
+diff --git a/packages/std-engine/src/work.av b/packages/std-engine/src/work.av
+index a333d5f..f3ab2ee 100644
+--- a/packages/std-engine/src/work.av
++++ b/packages/std-engine/src/work.av
+@@ -111,6 +111,9 @@ export type EngineWorkDone = {
+     /// The most memory it held, and the most the largest process it ran held, in octets.
+     peak_octets: int = 0,
+     child_peak_octets: int = 0,
++    /// The instructions it ran and those of each process it waited for, its other cores among them; none where the system
++    /// does not count them. A compile of C counts whole; a link through `clang` counts `clang`, not the `ld` it runs.
++    instructions: int? = null,
+ }
+ 
+ impl EngineWorkDone {
+diff --git a/packages/std-process/src/c/std_process.c b/packages/std-process/src/c/std_process.c
+index ae31dae..6010893 100644
+--- a/packages/std-process/src/c/std_process.c
++++ b/packages/std-process/src/c/std_process.c
+@@ -176,6 +176,10 @@ extern char** environ;
+ // The runtime's: a blocking call here holds the world, so a virtual
+ // clock flows at wall rate across it.
+ void avra_clock_hold(int64_t by);
++
++/* The runtime's wait for a child, which counts its instructions, and the count (runtime/avra_instructions.h). */
++pid_t avra_reaped(pid_t pid, int* status, int options);
++int64_t avra_instructions_run(void);
+ void avra_mem_settle(void);
+ // A descriptor about to close: whoever the scheduler has parked on it
+ // is woken, and its watch is forgotten before the number is reused.
+@@ -504,6 +508,9 @@ int64_t avra_proc_usage(int64_t who, int64_t what) {
+     return -1;
+ }
+ 
++/* The instructions this process ran and those of the children it reaped; -1 where the system does not count them. */
++int64_t avra_proc_instructions(void) { return avra_instructions_run(); }
++
+ /* HOW MANY PROCESSES THE MACHINE'S MEMORY POOL HOLDS AT ONCE, by the pool's own rule
+    (runtime/avra_pool_size.c): its slots, each the allowance a process takes before it asks for
+    more, so that many children grow no further than the pool between them. 0 when the pool is
+@@ -637,9 +644,8 @@ int64_t avra_proc_reap(int64_t h) {
+     if (!p) return -EBADF;
+     if (p->pid < 0) return p->status;
+     int st = 0;
+-    pid_t r;
+     // the clock: not a wait on time — WNOHANG answers at once
+-    while ((r = waitpid(p->pid, &st, WNOHANG)) < 0 && errno == EINTR) {}
++    pid_t r = avra_reaped(p->pid, &st, WNOHANG);
+     if (r == 0) return 0;
+     if (r < 0) return -errno;
+     p->pid = -1;
+@@ -737,10 +743,10 @@ int64_t avra_proc_close(int64_t h) {
+     if (p->pid >= 0) {
+         int st = 0;
+         // the clock: not a wait on time — WNOHANG answers at once
+-        if (waitpid(p->pid, &st, WNOHANG) == 0) {
++        if (avra_reaped(p->pid, &st, WNOHANG) == 0) {
+             (void)kill(p->pid, SIGKILL);
+             // the clock: not a wait on time — a child killed by SIGKILL answers at once
+-            while (waitpid(p->pid, &st, 0) < 0 && errno == EINTR) {}
++            (void)avra_reaped(p->pid, &st, 0);
+         }
+         p->pid = -1;
+     }
+diff --git a/packages/std-process/src/process.av b/packages/std-process/src/process.av
+index 65c7a3c..26e9d78 100644
+--- a/packages/std-process/src/process.av
++++ b/packages/std-process/src/process.av
+@@ -1674,6 +1674,15 @@ export fn this_spent() -> Spent { spent_by(0) }
+ /// one's. A child counts once it is reaped.
+ export fn children_spent() -> Spent { spent_by(1) }
+ 
++/// The instructions this program ran so far, with those of each child it reaped; none where the system does not count
++/// them. A child's own children count only where the child says so: a link through `clang` counts `clang`, not its `ld`.
++export fn instructions_run() -> int? {
++    let n = avra_proc_instructions()
++    if n < 0 { null } else { n }
++}
++
++extern fn avra_proc_instructions() -> int
++
+ fn spent_by(who: int) -> Spent {
+     Spent {
+         user_ms: avra_proc_usage(who, 0),
+diff --git a/packages/std-process/src/tests/instructions_spec.av b/packages/std-process/src/tests/instructions_spec.av
+new file mode 100644
+index 0000000..ba07e37
+--- /dev/null
++++ b/packages/std-process/src/tests/instructions_spec.av
+@@ -0,0 +1,17 @@
++// The instructions a run takes: a child's are in the sum once it has ended, the small tool's few and the long loop's many.
++use @std.process.{cmd, instructions_run, tool}
++
++/// What `script`, run by a shell, added to the sum; none where the system does not count.
++fn added_by(script: string) -> int? {
++    let before? = instructions_run() else { return null }
++    let sh = tool("sh") catch { return null }
++    let _ = cmd(sh, ["-c", script]).run()
++    (instructions_run() ?? before) - before
++}
++
++spec "the instructions run" {
++    let little = added_by("true") ?? 0
++    let much = added_by("i=0; while [ \$i -lt 100000 ]; do i=\$((i+1)); done") ?? 1000000000
++    then "a child's are counted with this program's" { much > little + 50000000 }
++    then "they never fall" { little >= 0 }
++}
+diff --git a/runtime/avra_cores.c b/runtime/avra_cores.c
+index 8c47e72..1d65dab 100644
+--- a/runtime/avra_cores.c
++++ b/runtime/avra_cores.c
+@@ -45,6 +45,7 @@
+ #include "avra_cores.h"
+ #include "avra_settings.h"
+ #include "avra_fiber.h"
++#include "avra_instructions.h"
+ #include "avra_runtime.h"
+ 
+ // What a core tells the supervisor, in memory the whole group shares.
+@@ -293,7 +294,7 @@ int64_t avra_cores_heard(int64_t g, int64_t core) {
+     // A CLOSED END PIPE IS NOT AN ENDED CORE: a read that failed, or a
+     // child that closed its end and runs on, leaves this waiting on it.
+     avra_clock_hold(1);
+-    while (waitpid(gr->core[core].pid, &status, 0) < 0 && errno == EINTR) {}
++    (void)avra_reaped(gr->core[core].pid, &status, 0);
+     avra_clock_hold(-1);
+     gr->core[core].status = status;
+     gr->core[core].ended = 1;
+diff --git a/runtime/avra_instructions.c b/runtime/avra_instructions.c
+new file mode 100644
+index 0000000..d2cf4f1
+--- /dev/null
++++ b/runtime/avra_instructions.c
+@@ -0,0 +1,55 @@
++// THE INSTRUCTIONS A PROCESS RAN. Darwin counts them by process and keeps no sum for the children, so a child's are
++// read after it ended and before it is reaped: none can be asked for later.
++#include "avra_instructions.h"
++#include <errno.h>
++#ifndef __wasm__
++#include <sys/wait.h>
++#endif
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
++#define AVRA_COUNTS_INSTRUCTIONS
++#include <libproc.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
++#endif
++
++#ifdef AVRA_COUNTS_INSTRUCTIONS
++static _Atomic int64_t g_children = 0;
++
++static int64_t run_by(pid_t pid) {
++    struct rusage_info_v4 u;
++    return proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t*)&u) == 0 ? (int64_t)u.ri_instructions : -1;
++}
++
++// Whether `pid` has ended, counted if so, and left to be reaped.
++static int counted(pid_t pid, int options) {
++    siginfo_t ended = {0};
++    while (waitid(P_PID, (id_t)pid, &ended, WEXITED | WNOWAIT | (options & WNOHANG)) < 0) {
++        if (errno != EINTR) return 1;
++    }
++    if (ended.si_pid != pid) return 0;
++    int64_t n = run_by(pid);
++    if (n > 0) g_children += n;
++    return 1;
++}
++
++int64_t avra_instructions_run(void) {
++    int64_t own = run_by(getpid());
++    return own < 0 ? -1 : own + g_children;
++}
++#else
++int64_t avra_instructions_run(void) { return -1; }
++#endif
++
++#ifndef __wasm__
++pid_t avra_reaped(pid_t pid, int* status, int options) {
++#ifdef AVRA_COUNTS_INSTRUCTIONS
++    if (!counted(pid, options)) return 0;
++#endif
++    pid_t got;
++    while ((got = waitpid(pid, status, options)) < 0 && errno == EINTR) {}
++    return got;
++}
++#endif
+diff --git a/runtime/avra_instructions.h b/runtime/avra_instructions.h
+new file mode 100644
+index 0000000..0c62097
+--- /dev/null
++++ b/runtime/avra_instructions.h
+@@ -0,0 +1,15 @@
++// The instructions a process ran, and those of the children it waited for: what a run costs, told the same on a busy
++// machine as on an idle one.
++#ifndef AVRA_INSTRUCTIONS_H
++#define AVRA_INSTRUCTIONS_H
++
++#include <stdint.h>
++#include <sys/types.h>
++
++// `waitpid`, asked again where a signal broke it off, the child's instructions counted before it is gone.
++pid_t avra_reaped(pid_t pid, int* status, int options);
++
++// Those of this process and of each child `avra_reaped` took, by now; -1 where the system does not count them.
++int64_t avra_instructions_run(void);
++
++#endif

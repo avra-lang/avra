@@ -1,0 +1,720 @@
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 1a825b9..fb1bcaa 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -6,6 +6,7 @@ use @std.avra.types.{PRELUDE}
+ use @std.avra.generated.{generating, refusal_told}
+ use generators.{STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
++use @std.engine.work.{EngineWorkDone, work_left_at}
+ use @std.engine.frontier.{EngineStoodBack}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{
+@@ -17,11 +18,23 @@ use @std.engine.store.{
+     machine_store,
+ }
+ use @std.cli.{argv}
+-use @std.io.{env, read_text, write_text}
++use @std.io.{env, read_text, write_bytes, write_text}
+ use @std.link.{LINK_PACKAGE, LinkKind}
+ use image.{RUNTIME, STANDS_ALONE, image, laid_again, objects_owed_ahead, outgrown}
+ use @std.path.{joined_path}
+-use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
++use @std.process.{
++    Command,
++    Env,
++    Exit,
++    Ready,
++    Streams,
++    children_spent,
++    exit,
++    instructions_run,
++    this_program,
++    this_spent,
++    tool,
++}
+ use @std.process.spent.{spent_by_now}
+ use @std.time.{ms, secs, sleep, wall_secs}
+ use times.{BuildTimes}
+@@ -94,6 +107,7 @@ fn ran() -> int {
+         times,
+         () -> built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null }),
+         () -> if image_owed(dir) { [LAY_ASIDE, absolute(dir)] } else { [COLLECT_ASIDE] },
++        () -> work_kept(dir),
+     )
+     if times != null { eprintln(times!.told()) }
+     match answer {
+@@ -109,14 +123,15 @@ fn ran() -> int {
+ }
+ 
+ /// What `asked` answers of the package at `dir`, its std packages under `std`, over the machine's store: resumed from the
+-/// frontier its last build kept, kept again after, and the job `aside` names started aside. `times`, where it stands, hears
+-/// what each part took.
++/// frontier its last build kept, kept again after, and the job `aside` names started aside; `ended` runs last, over the
++/// same engine. `times`, where it stands, hears what each part took.
+ fn over_store<T>(
+     dir: string,
+     std: string,
+     times: BuildTimes?,
+     asked: fn() -> T,
+     aside: fn() -> List<string>,
++    ended: fn(),
+ ) -> T {
+     let before = spent_by_now()
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+@@ -133,9 +148,20 @@ fn over_store<T>(
+         .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
+     last_job_told()
+     in_force().step("the next job started aside", () -> started_aside(aside()))
++    ended()
+     answer
+ }
+ 
++/// What the build of the package at `dir` did, left beside what it made; a directory that takes no file holds none.
++fn work_kept(dir: string) {
++    let done = EngineWorkDone {
++        work: in_force().work_done(),
++        instructions: instructions_run(),
++        peak_octets: [this_spent().peak_kb, children_spent().peak_kb].max()! * 1024,
++    }
++    let _ = write_bytes(work_left_at(dir), done.saved())
++}
++
+ /// What hears how long each part takes, where the command asks it.
+ fn asked_times() -> BuildTimes? { if argv().contains(TIME) { BuildTimes.none() } else { null } }
+ 
+@@ -161,6 +187,7 @@ fn laid_aside(dir: string) -> int {
+             0
+         },
+         () -> [COLLECT_ASIDE],
++        () -> {},
+     )
+     if times != null { eprintln(times!.told()) }
+     status
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 0980ec3..65b76f0 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -195,6 +195,11 @@ export type Engine = {
+     /// Each question an earlier turn of a climb ran, and the question climbing: what it answered then is what it answers
+     /// met again, and rests on reads of that climb, so whoever meets it is on the climbing one's cycle.
+     carried: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// What was done here for the questions of each query, and each question worked out here.
++    work: Cell<Map<string, Cell<EngineWork>>> = Cell.new({}),
++    computed: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    /// How many times this process forked cores.
++    waves: Cell<int> = Cell.new(0),
+     /// What was spent on what was worked out inside each question and step under way, innermost last.
+     inner: Cell<List<ProcessSpent>> = Cell.new([]),
+     /// Whether it is open: closed, it holds its store no more.
+@@ -609,31 +614,52 @@ impl Engine {
+             let stamp = if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null }
+             let trace = run.trace(answer, run.reads, micros) with { stamp: stamp }
+             let _ = self.store.kept(q.saved())
+-            self.trace_kept(key, trace)
++            self.work_traced(q, trace)
+             // a check that failed may have worked out what rests on `q`: nothing else ends that
+             if self.climbed.get().length > since { self.climb_ended(since, at) }
+             self.taken_up(q, definition, trace)
+         }
+         if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
++        let spent = self.spent_here().since(began)
++        let own = self.own_of(spent)
++        let again = self.computed.get().has(key)
++        if !again { self.computed.put(key, true) }
++        self
++            .work_counted(
++                EngineWork {
++                    of: q.query,
++                    computed: 1,
++                    recomputed: if again { 1 } else { 0 },
++                    micros: own.micros,
++                },
++            )
+         if self.timed() {
+-            let spent = self.spent_here().since(began)
+-            let own = self.own_of(spent)
+             self.told(EngineEvent.Worked(q, spent, own))
+             if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
+         }
+         answer
+     }
+ 
+-    /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since: the list
+-    /// is read and named in one turn, so of two that work one question out at once each finds its own again.
+-    fn trace_kept(key: EngineHash, trace: EngineTrace) {
++    /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since, and
++    /// whether the newest of them answered the same: the list is read and named in one turn, so of two that work one
++    /// question out at once each finds its own again.
++    fn trace_kept(key: EngineHash, trace: EngineTrace) -> bool {
++        let same = Cell.new(false)
+         self
+             .store
+             .in_turn(
+-                () -> self
+-                    .store
+-                    .name(traces_key(key), self.store.kept(self.traces_of(key).with(trace).saved())),
++                () -> {
++                    let before = self.traces_of(key)
++                    same.set(before.newest.first()?.answer == trace.answer)
++                    self.store.name(traces_key(key), self.store.kept(before.with(trace).saved()))
++                },
+             )
++        same.get()
++    }
++
++    /// `trace` kept for `q`, worked out here, and counted as work for nothing where it answers as the newest one did.
++    fn work_traced(q: EngineQuestion, trace: EngineTrace) {
++        if self.trace_kept(q.key(), trace) { self.work_counted(EngineWork { of: q.query, computed_same: 1 }) }
+     }
+ 
+     /// The group of a question done with, its climb begun at the `since`th run, which rests on the frame `rests`: with it
+@@ -709,7 +735,7 @@ impl Engine {
+         self.store.name(blob.turned(), blob)
+         for c in closing {
+             self
+-                .trace_kept(c.question.key(), made.get(c.question.key())! with { reads: [blob.cycle_read()] })
++                .work_traced(c.question, made.get(c.question.key())! with { reads: [blob.cycle_read()] })
+         }
+         self.cycle_held(cycle, blob)
+     }
+diff --git a/packages/std-engine/src/events.av b/packages/std-engine/src/events.av
+index adcec1a..1439423 100644
+--- a/packages/std-engine/src/events.av
++++ b/packages/std-engine/src/events.av
+@@ -29,7 +29,7 @@ impl Engine {
+ 
+     /// A question or a step begun: what was spent by now, and nothing yet inside it.
+     fn begun() -> ProcessSpent {
+-        if self.timed() { self.inner.push(NOTHING_SPENT) }
++        self.inner.push(NOTHING_SPENT)
+         self.spent_here()
+     }
+ 
+@@ -47,8 +47,6 @@ impl Engine {
+     /// What the question or step ending now spent of its own: `spent` but what was worked out inside it. Its frame is let
+     /// go, and all it spent is the frame's around it.
+     fn own_of(spent: ProcessSpent) -> ProcessSpent {
+-        // begun before anyone listened, it kept no count
+-        if self.inner.get().is_empty() { return spent }
+         let inside = popped(self.inner)
+         let around = self.inner.get().length - 1
+         if around >= 0 { self.inner.set_at(around, self.inner.get()[around].plus(spent)) }
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index e53a1ad..ed3b927 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -535,7 +535,7 @@ impl Engine {
+         }
+         let stamp = if before == (definition.stamp)(self, q.arguments) { before } else { null }
+         let trace = run.trace(answer, [], 0) with { stamp: stamp }
+-        if stamp != null { self.trace_kept(key, trace) }
++        if stamp != null { let _ = self.trace_kept(key, trace) }
+         self.written_up(q, definition, trace, [])
+         null
+     }
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 643937e..8f4cd38 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -4,6 +4,7 @@
+ //! never worked out twice, and an answer is the same whichever core made it. How many cores run is the machine's one
+ //! budget's to say (`@std/process`'s `jobs_taken`), so cores inside a child inside a core never run past it.
+ use @std.engine.store.{EngineStore}
++use @std.io.{this_process}
+ use @std.process.at_once.{jobs_given, jobs_taken}
+ 
+ impl Engine {
+@@ -32,21 +33,27 @@ impl Engine {
+ 
+     /// Each of `questions` worked out by one of `cores` forked processes, into the store.
+     fn worked_across(questions: List<EngineQuestion>, cores: int) {
++        let wave = self.waves.get()
++        self.waves.set(wave + 1)
++        let process = this_process()
+         let group = avra_cores_group(cores)
+         if group < 0 { return }
+         let core = avra_cores_fork(group, -1)
+         if core < 0 { return }
+         if core < cores {
+             self.store.forked()
++            self.work_forked()
+             mut turn = avra_cores_claimed(group)
+             while turn < questions.length {
+                 let _ = self.answer_of(questions[turn])
+                 turn = avra_cores_claimed(group)
+             }
++            self.work_left(core_work(process, wave, core))
+             let _ = avra_cores_leave(group, core, 0, 0)
+         }
+         for c in 0..cores { while avra_cores_heard(group, c) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, c), 0, CORE_WAIT_MS) } }
+         self.store.refreshed()
++        for c in 0..cores { self.work_joined(core_work(process, wave, c)) }
+     }
+ }
+ 
+diff --git a/packages/std-engine/src/tests/cores/cores.av b/packages/std-engine/src/tests/cores/cores.av
+index 308c6a1..bcb91f5 100644
+--- a/packages/std-engine/src/tests/cores/cores.av
++++ b/packages/std-engine/src/tests/cores/cores.av
+@@ -53,6 +53,9 @@ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).aske
+ println(
+     "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().filter(it == "primes").length}",
+ )
++println(
++    "counted, whichever core did it: ${[w.computed for w in across.work_done() if w.of == "primes"].sum()}, ${[w.recomputed for w in across.work_done() if w.of == "primes"].sum()} of them again",
++)
+ let before = across.worked().filter(it == "primes").length
+ across.set(more(), Number { n: 500 }.saved())
+ let again = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
+diff --git a/packages/std-engine/src/tests/cores/cores.expected b/packages/std-engine/src/tests/cores/cores.expected
+index 49b2f4c..f394ef6 100644
+--- a/packages/std-engine/src/tests/cores/cores.expected
++++ b/packages/std-engine/src/tests/cores/cores.expected
+@@ -1,2 +1,3 @@
+ 40 answered across cores; each as one core answers: true; worked out by the asking process: 0
++counted, whichever core did it: 40, 0 of them again
+ after an edit, each moved: true; worked out by the asking process: 0
+diff --git a/packages/std-engine/src/tests/work_spec.av b/packages/std-engine/src/tests/work_spec.av
+new file mode 100644
+index 0000000..62e4e48
+--- /dev/null
++++ b/packages/std-engine/src/tests/work_spec.av
+@@ -0,0 +1,74 @@
++// The work a process does is counted, by query: what was worked out, and what of it for nothing. Each process is a fresh
++// engine over one store.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EngineStore, memory_store}
++use @std.engine.work.{EngineWork}
++
++@Encoded
++type Words = { words: string }
++
++fn asking(query: string, i: int) -> EngineQuestion { EngineQuestion { query: query, code: "1", arguments: "${i}".bytes() } }
++
++fn defined(query: string, run: fn(Engine, string) -> string) -> EngineDefinition {
++    EngineDefinition {
++        query: query,
++        code: "1",
++        input: query == "source",
++        run: (e, a) -> Words { words: run(e, a.text() ?? "") }.saved(),
++    }
++}
++
++fn read(e: Engine, q: EngineQuestion) -> string { Words.from_saved(e.asked(q))!.words }
++
++/// A source, its first letter, and cells that each read the letter.
++fn definitions() -> List<EngineDefinition> {
++    [
++        defined("source", (_e, _a) -> ""),
++        defined("letter", (e, _a) -> read(e, asking("source", 0)).substring(0, 1)),
++        defined("cell", (e, a) -> "${a}${read(e, asking("letter", 0))}"),
++    ]
++}
++
++/// How many cells a process asks.
++const CELLS: int = 10
++
++/// What a process over `store` did of `query` that asked every cell after the source read as each of `sources`: how many it
++/// worked out, how many again, and how many that answered as before.
++fn worked(store: dyn EngineStore, query: string, sources: List<string>) -> string {
++    let e = Engine.opened(store, definitions())
++    for words in sources {
++        e.set(asking("source", 0), Words { words: words }.saved())
++        for i in 0..CELLS { let _ = e.asked(asking("cell", i)) }
++    }
++    let w = e.work_done().find(it.of == query) ?? EngineWork { of: query }
++    "${w.computed} ${w.recomputed} ${w.computed_same}"
++}
++
++spec "the engine counts its work by query" {
++    then "a first run works each question out once" {
++        worked(memory_store(), "letter", ["apple"]) == "1 0 0" &&
++            worked(memory_store(), "cell", ["apple"]) == "10 0 0"
++    }
++    then "a process that finds every answer standing works out none" {
++        let store = memory_store()
++        let _ = worked(store, "cell", ["apple"])
++        worked(store, "cell", ["apple"]) == "0 0 0"
++    }
++    then "a source read otherwise whose letter is the same works out the letter for nothing, and no cell" {
++        let store = memory_store()
++        let _ = worked(store, "cell", ["apple"])
++        worked(store, "letter", ["ant"]) == "1 0 1" && worked(store, "cell", ["axe"]) == "0 0 0"
++    }
++    then "a letter that moved works out every cell, none for nothing" {
++        let store = memory_store()
++        let _ = worked(store, "cell", ["apple"])
++        worked(store, "cell", ["bee"]) == "10 0 0"
++    }
++    then "a question worked out twice by one process is counted again" { worked(memory_store(), "cell", ["apple", "bee"]) == "20 10 0" }
++    then "what two processes did for one query adds up" {
++        let one = EngineWork { of: "q", computed: 1, computed_same: 1, micros: 4 }
++        let both = one.plus(EngineWork { of: "q", computed: 2, recomputed: 1, micros: 3 })
++        "${both.of} ${both.computed} ${both.recomputed} ${both.computed_same} ${both.micros}" == "q 3 1 1 7"
++    }
++}
+diff --git a/packages/std-engine/src/work.av b/packages/std-engine/src/work.av
+new file mode 100644
+index 0000000..81ef3b8
+--- /dev/null
++++ b/packages/std-engine/src/work.av
+@@ -0,0 +1,80 @@
++//! WORK COUNTED: how many questions of each query a build worked out, how many of those for nothing, and the time each
++//! query took of its own. Beside them the instructions the build ran and the most memory it held. The record every build
++//! leaves, in counts no machine's load moves but the time.
++use @std.engine.encoding.{Encoded}
++use @std.engine.hash.{EngineHash, hash}
++use @std.path.{joined_path}
++
++/// What was done for the questions of one query.
++@Encoded
++export type EngineWork = {
++    /// The query.
++    of: string,
++    /// How many were worked out; how many of those this process had worked out before; and how many answered as their
++    /// newest kept answer does, worked out for nothing.
++    computed: int = 0,
++    recomputed: int = 0,
++    computed_same: int = 0,
++    /// What they took of their own, in microseconds: what was worked out inside them is its own query's.
++    micros: int = 0,
++}
++
++impl EngineWork {
++    /// The query as a person reads it: what follows the file it is written in.
++    fn family() -> string { self.of.split(":").last() ?? self.of }
++
++    /// This and `other`, done for questions of the same query.
++    fn plus(other: EngineWork) -> EngineWork {
++        self with { computed: self.computed + other.computed, recomputed: self.recomputed + other.recomputed, computed_same: self.computed_same + other.computed_same, micros: self.micros + other.micros }
++    }
++}
++
++/// What a build did, its other cores' work among it: `instructions` and `peak_octets` count its children too, the
++/// largest one's memory beside its own. No instructions where the system counts none.
++@Encoded
++export type EngineWorkDone = { work: List<EngineWork>, instructions: int?, peak_octets: int }
++
++/// Where the last build of the package at `dir` leaves what it did.
++export fn work_left_at(dir: string) -> string { joined_path(dir, "build/last-build.work") }
++
++impl Engine {
++    /// What was done for the questions of each query, in the order each was first worked out.
++    fn work_done() -> List<EngineWork> { self.work.get().values().map(it.get()) }
++
++    /// `more` counted for the questions of its query.
++    fn work_counted(more: EngineWork) {
++        let known? = self.work.get().get(more.of) else { return self.work.put(more.of, Cell.new(more)) }
++        known.set(known.get().plus(more))
++    }
++
++    /// This core's count begun: what the process that forked it did is not its to tell.
++    fn work_forked() { self.work.set({}) }
++
++    /// What this core did, left in the store as `name` for the process that forked it.
++    fn work_left(name: EngineHash) {
++        self
++            .store
++            .name(
++                name,
++                self
++                    .store
++                    .kept(
++                        EngineWorkDone {
++                            work: self.work_done(),
++                            instructions: null,
++                            peak_octets: 0,
++                        }
++                            .saved(),
++                    ),
++            )
++    }
++
++    /// What a core left as `name` counted here; nothing where it left none.
++    fn work_joined(name: EngineHash) {
++        let saved? = self.named_blob(name) else { return }
++        for w in EngineWorkDone.from_saved(saved)?.work ?? [] { self.work_counted(w) }
++    }
++}
++
++/// What the work of core `core` is left as, of the `wave`th cores the process `process` forked.
++fn core_work(process: int, wave: int, core: int) -> EngineHash { hash("work of core ${core}, wave ${wave} of process ${process}".bytes()) }
+diff --git a/packages/std-process/src/c/std_process.c b/packages/std-process/src/c/std_process.c
+index ae31dae..0f1b309 100644
+--- a/packages/std-process/src/c/std_process.c
++++ b/packages/std-process/src/c/std_process.c
+@@ -176,6 +176,10 @@ extern char** environ;
+ // The runtime's: a blocking call here holds the world, so a virtual
+ // clock flows at wall rate across it.
+ void avra_clock_hold(int64_t by);
++
++/* The runtime's wait for a child, which counts its instructions, and the count (runtime/avra_instructions.h). */
++pid_t avra_reaped(pid_t pid, int* status, int options);
++int64_t avra_instructions_run(void);
+ void avra_mem_settle(void);
+ // A descriptor about to close: whoever the scheduler has parked on it
+ // is woken, and its watch is forgotten before the number is reused.
+@@ -637,9 +641,8 @@ int64_t avra_proc_reap(int64_t h) {
+     if (!p) return -EBADF;
+     if (p->pid < 0) return p->status;
+     int st = 0;
+-    pid_t r;
+     // the clock: not a wait on time — WNOHANG answers at once
+-    while ((r = waitpid(p->pid, &st, WNOHANG)) < 0 && errno == EINTR) {}
++    pid_t r = avra_reaped(p->pid, &st, WNOHANG);
+     if (r == 0) return 0;
+     if (r < 0) return -errno;
+     p->pid = -1;
+@@ -737,10 +740,10 @@ int64_t avra_proc_close(int64_t h) {
+     if (p->pid >= 0) {
+         int st = 0;
+         // the clock: not a wait on time — WNOHANG answers at once
+-        if (waitpid(p->pid, &st, WNOHANG) == 0) {
++        if (avra_reaped(p->pid, &st, WNOHANG) == 0) {
+             (void)kill(p->pid, SIGKILL);
+             // the clock: not a wait on time — a child killed by SIGKILL answers at once
+-            while (waitpid(p->pid, &st, 0) < 0 && errno == EINTR) {}
++            (void)avra_reaped(p->pid, &st, 0);
+         }
+         p->pid = -1;
+     }
+diff --git a/packages/std-process/src/process.av b/packages/std-process/src/process.av
+index 65c7a3c..e0d01f8 100644
+--- a/packages/std-process/src/process.av
++++ b/packages/std-process/src/process.av
+@@ -1674,6 +1674,15 @@ export fn this_spent() -> Spent { spent_by(0) }
+ /// one's. A child counts once it is reaped.
+ export fn children_spent() -> Spent { spent_by(1) }
+ 
++/// The instructions this program ran so far, with those of each child it reaped; none where the system does not count
++/// them. Not those of a child's own children, unless it is a core of this program.
++export fn instructions_run() -> int? {
++    let n = avra_instructions_run()
++    if n < 0 { null } else { n }
++}
++
++extern fn avra_instructions_run() -> int
++
+ fn spent_by(who: int) -> Spent {
+     Spent {
+         user_ms: avra_proc_usage(who, 0),
+diff --git a/packages/std-process/src/tests/instructions_spec.av b/packages/std-process/src/tests/instructions_spec.av
+new file mode 100644
+index 0000000..ba07e37
+--- /dev/null
++++ b/packages/std-process/src/tests/instructions_spec.av
+@@ -0,0 +1,17 @@
++// The instructions a run takes: a child's are in the sum once it has ended, the small tool's few and the long loop's many.
++use @std.process.{cmd, instructions_run, tool}
++
++/// What `script`, run by a shell, added to the sum; none where the system does not count.
++fn added_by(script: string) -> int? {
++    let before? = instructions_run() else { return null }
++    let sh = tool("sh") catch { return null }
++    let _ = cmd(sh, ["-c", script]).run()
++    (instructions_run() ?? before) - before
++}
++
++spec "the instructions run" {
++    let little = added_by("true") ?? 0
++    let much = added_by("i=0; while [ \$i -lt 100000 ]; do i=\$((i+1)); done") ?? 1000000000
++    then "a child's are counted with this program's" { much > little + 50000000 }
++    then "they never fall" { little >= 0 }
++}
+diff --git a/runtime/avra_cores.c b/runtime/avra_cores.c
+index 8c47e72..31a99b9 100644
+--- a/runtime/avra_cores.c
++++ b/runtime/avra_cores.c
+@@ -45,6 +45,7 @@
+ #include "avra_cores.h"
+ #include "avra_settings.h"
+ #include "avra_fiber.h"
++#include "avra_instructions.h"
+ #include "avra_runtime.h"
+ 
+ // What a core tells the supervisor, in memory the whole group shares.
+@@ -54,6 +55,7 @@ typedef struct {
+     int64_t live;        // open connections
+     int64_t accepted;    // written as it leaves
+     int64_t err;         // the errno it left with, or 0
++    int64_t children;    // the instructions its own children ran, written as it leaves
+ } Slot;
+ 
+ // The group as ONE PROCESS holds it: private memory, so a fork copies
+@@ -173,6 +175,7 @@ static void close_all_but(const int* keep, int n) {
+ // child's own files take them.
+ static void became_core(Group* gr, int64_t i, int64_t serving) {
+     int keep[] = { 0, 1, 2, (int)serving, gr->stop_read, gr->core[i].end_write, avra_fiber_trace_fd() };
++    avra_instructions_forked();
+     avra_pool_forked();
+     avra_mem_forked();
+     avra_descriptors_forgotten();
+@@ -274,6 +277,7 @@ int64_t avra_cores_leave(int64_t g, int64_t core, int64_t accepted, int64_t err)
+     Group* gr = group_at(g);
+     gr->slots[core].accepted = accepted;
+     gr->slots[core].err = err;
++    gr->slots[core].children = avra_instructions_of_children();
+     exit(err != 0);
+ }
+ 
+@@ -293,7 +297,8 @@ int64_t avra_cores_heard(int64_t g, int64_t core) {
+     // A CLOSED END PIPE IS NOT AN ENDED CORE: a read that failed, or a
+     // child that closed its end and runs on, leaves this waiting on it.
+     avra_clock_hold(1);
+-    while (waitpid(gr->core[core].pid, &status, 0) < 0 && errno == EINTR) {}
++    (void)avra_reaped(gr->core[core].pid, &status, 0);
++    avra_instructions_joined(gr->slots[core].children);
+     avra_clock_hold(-1);
+     gr->core[core].status = status;
+     gr->core[core].ended = 1;
+diff --git a/runtime/avra_instructions.c b/runtime/avra_instructions.c
+new file mode 100644
+index 0000000..d2bab36
+--- /dev/null
++++ b/runtime/avra_instructions.c
+@@ -0,0 +1,59 @@
++// THE INSTRUCTIONS A PROCESS RAN. Darwin counts them by process and keeps no sum for the children, so a child's are
++// read after it ended and before it is reaped: none can be asked for later.
++#include "avra_instructions.h"
++#include <errno.h>
++#ifndef __wasm__
++#include <sys/wait.h>
++#endif
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
++#define AVRA_COUNTS_INSTRUCTIONS
++#include <libproc.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
++#endif
++
++static _Atomic int64_t g_children = 0;
++
++int64_t avra_instructions_of_children(void) { return g_children; }
++void avra_instructions_joined(int64_t children) { g_children += children; }
++void avra_instructions_forked(void) { g_children = 0; }
++
++#ifdef AVRA_COUNTS_INSTRUCTIONS
++static int64_t run_by(pid_t pid) {
++    struct rusage_info_v4 u;
++    return proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t*)&u) == 0 ? (int64_t)u.ri_instructions : -1;
++}
++
++// Whether `pid` has ended, counted if so, and left to be reaped; one that is no child is told by `waitpid`.
++static int counted(pid_t pid, int options) {
++    siginfo_t ended = {0};
++    while (waitid(P_PID, (id_t)pid, &ended, WEXITED | WNOWAIT | (options & WNOHANG)) < 0) {
++        if (errno != EINTR) return 1;
++    }
++    if (ended.si_pid != pid) return 0;
++    int64_t n = run_by(pid);
++    if (n > 0) g_children += n;
++    return 1;
++}
++
++int64_t avra_instructions_run(void) {
++    int64_t own = run_by(getpid());
++    return own < 0 ? -1 : own + g_children;
++}
++#else
++int64_t avra_instructions_run(void) { return -1; }
++#endif
++
++#ifndef __wasm__
++pid_t avra_reaped(pid_t pid, int* status, int options) {
++#ifdef AVRA_COUNTS_INSTRUCTIONS
++    if (!counted(pid, options)) return 0;
++#endif
++    pid_t got;
++    while ((got = waitpid(pid, status, options)) < 0 && errno == EINTR) {}
++    return got;
++}
++#endif
+diff --git a/runtime/avra_instructions.h b/runtime/avra_instructions.h
+new file mode 100644
+index 0000000..5973cc1
+--- /dev/null
++++ b/runtime/avra_instructions.h
+@@ -0,0 +1,21 @@
++// The instructions a process ran, and those of the children it waited for: what a run costs, told the same on a busy
++// machine as on an idle one.
++#ifndef AVRA_INSTRUCTIONS_H
++#define AVRA_INSTRUCTIONS_H
++
++#include <stdint.h>
++#include <sys/types.h>
++
++// `waitpid`, asked again where a signal broke it off, the child's instructions counted before it is gone.
++pid_t avra_reaped(pid_t pid, int* status, int options);
++
++// Those of this process and of each child `avra_reaped` took, by now; -1 where the system does not count them.
++int64_t avra_instructions_run(void);
++
++// Those of the children alone; what a core's own children ran, counted with this process's; and, in a process just
++// forked, none yet.
++int64_t avra_instructions_of_children(void);
++void avra_instructions_joined(int64_t children);
++void avra_instructions_forked(void);
++
++#endif
+diff --git a/runtime/tests/instructions_test.c b/runtime/tests/instructions_test.c
+new file mode 100644
+index 0000000..a8cad86
+--- /dev/null
++++ b/runtime/tests/instructions_test.c
+@@ -0,0 +1,51 @@
++// The instructions counted: a child's once it is reaped, and those a core's own child ran, which its supervisor never
++// waited for. Where the system counts none, nothing is said.
++#include <stdio.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "../avra_cores.h"
++#include "../avra_instructions.h"
++
++static int g_fails = 0;
++
++#define CHECK(cond, what) do { if (!(cond)) { g_fails++; fprintf(stderr, "instructions_test: FAILED %s\n", what); } } while (0)
++
++// More than anything else here runs: what each child is told by.
++enum { TURNS = 100000000 };
++
++static void busy(void) { for (volatile int i = 0; i < TURNS; i++) {} }
++
++// What reaping a child that was busy adds to the count.
++static int64_t added(void) {
++    int64_t before = avra_instructions_run();
++    pid_t child = fork();
++    if (child == 0) { busy(); _exit(0); }
++    int status = 1;
++    CHECK(avra_reaped(child, &status, 0) == child && status == 0, "the child is reaped with its status");
++    return avra_instructions_run() - before;
++}
++
++int main(void) {
++    int64_t before = avra_instructions_run();
++    if (before < 0) return 0;
++    int64_t once = added();
++    CHECK(once > TURNS, "a child's are counted once it is reaped");
++    int status = 0;
++    CHECK(avra_reaped(getpid(), &status, WNOHANG) < 0, "what is no child is refused, never waited for");
++
++    before = avra_instructions_run();
++    int64_t group = avra_cores_group(1);
++    int64_t core = avra_cores_fork(group, -1);
++    if (core == 0) {
++        CHECK(avra_instructions_of_children() == 0, "a core begins with no child's");
++        CHECK(added() > TURNS, "a core counts its own child's");
++        avra_cores_leave(group, core, 0, g_fails);
++    }
++    while (avra_cores_heard(group, 0) != 0) usleep(1000);
++    CHECK(avra_cores_finished(group) == 1, "the core held its checks");
++    int64_t all = avra_instructions_run() - before;
++    CHECK(all > once - once / 4, "a core's child's are counted by the core's supervisor");
++    CHECK(all < once + once / 4, "and once");
++    return g_fails != 0;
++}

@@ -1,0 +1,229 @@
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 3b0ec9735e..48d01be09f 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -8,14 +8,14 @@ use generators.{STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+ use @std.engine.frontier.{EngineStoodBack}
+ use @std.engine.marks.{definitions}
+-use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
++use @std.engine.store.{EngineDiskStore, EngineJobHeld, EnginePath, EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text, write_text}
+ use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+ use @std.process.spent.{spent_by_now}
+-use @std.time.{secs, sleep, wall_secs}
++use @std.time.{ms, secs, sleep, wall_secs}
+ use times.{BuildTimes}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+@@ -94,11 +94,19 @@ fn ran() -> int {
+     }
+ }
+ 
+-/// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what it did said where `said`. Unsaid, once the job is its own, its words, a trap's among
+-/// them, go to the store's log, never to the streams of the build that started it.
++/// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what
++/// it did said where `said`. Said, it first waits for the job another process runs, so a status of 0 says the store is at
++/// rest; where the job is withheld, or runs on past `JOB_AWAITED`, it is 1. Unsaid, once the job is its own, its words, a
++/// trap's among them, go to the store's log, never to the streams of the build that started it.
+ fn collected(said: bool, less: bool = false) -> int {
+-    let store = disk_store(machine_store(STORE))
+-    if !store.job_taken() { return told(said, job_running()) }
++    let at = machine_store(STORE)
++    match if said { job_awaited(at) } else { EngineDiskStore.job_taken(at) } {
++        .Here -> {},
++        .NoStore -> { return refused(said, no_store(at)) },
++        .Runs(process) -> { return refused(said, still_running(at, process)) },
++        .Withheld -> { return refused(said, withheld(at)) },
++    }
++    let store = disk_store(at)
+     if !said { let _ = avra_cores_stderr_to(job_log()) }
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(store, definitions())
+@@ -118,6 +126,16 @@ fn collected(said: bool, less: bool = false) -> int {
+     }
+ }
+ 
++/// Who has the job of the store at `at` once no other process runs it, or after `JOB_AWAITED` looks for that.
++fn job_awaited(at: EnginePath) -> EngineJobHeld {
++    for _look in 0..JOB_AWAITED {
++        let held = EngineDiskStore.job_taken(at)
++        if !(held is .Runs(_)) { return held }
++        sleep(ms(JOB_LOOKED))
++    }
++    EngineDiskStore.job_taken(at)
++}
++
+ /// What a compaction begun now would keep and let go of, said; nothing done.
+ fn collection_told() -> int {
+     let store = disk_store(machine_store(STORE))
+@@ -217,6 +235,12 @@ const JOB_WAIT: int = 5
+ 
+ const JOB_LOOKS: int = 60
+ 
++/// How many milliseconds apart, and how many times, another process's job is looked at: twice as long as a job looks for
++/// the store standing alone.
++const JOB_LOOKED: int = 100
++
++const JOB_AWAITED: int = 6000
++
+ /// The store's own job started beside this build at the lowest priority, in a process group of its own that outlives
+ /// this one: never waited for, and a start the system refuses is no build's failure.
+ fn collect_aside() {
+@@ -236,7 +260,21 @@ fn told(said: bool, words: string) -> int {
+     0
+ }
+ 
+-fn job_running() -> string { "the store's job is running in another process" }
++/// Why the job is not this process's, said where `said`: status 1.
++fn refused(said: bool, why: string) -> int {
++    if said { eprintln(why) }
++    1
++}
++
++fn no_store(at: EnginePath) -> string { "nothing is compacted: no store stands at ${at.of}" }
++
++fn still_running(at: EnginePath, process: int) -> string {
++    "the store is not compacted: process ${process} runs its job, and did not end it in ${JOB_AWAITED * JOB_LOOKED / 60000} minutes: ${at.of}"
++}
++
++fn withheld(at: EnginePath) -> string {
++    "the store is not compacted: a process that runs no job holds it back, and `lsof ${at.of}/job` names it"
++}
+ 
+ fn not_owed() -> string { "no compaction is owed: the store has not outgrown what it held after its last one" }
+ 
+diff --git a/packages/std-engine/src/c/std_engine_store.c b/packages/std-engine/src/c/std_engine_store.c
+index 9a2cc137bc..18154ceb56 100644
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -2260,17 +2260,34 @@ void avra_engine_scratch_closed(const char* dir) {
+     }
+ }
+ 
++/* The process the job's file names, 0 where it names none that lives. */
++static int64_t job_runner(int fd) {
++    char said[24] = {0};
++    if (pread(fd, said, sizeof said - 1, 0) <= 0) return 0;
++    int64_t pid = strtoll(said, NULL, 10);
++    return pid > 0 && (kill((pid_t)pid, 0) == 0 || errno == EPERM) ? pid : 0;
++}
++
+ /* THE STORE'S OWN JOB — a compaction — is run by one process at a time: the first to take the job's lock holds it while
+-   it lives, and every other is told the job is taken. 1 where this process holds it, 0 where it does not. */
+-int64_t avra_engine_store_job_taken(void* p) {
+-    Store* s = p;
++   it lives, and writes its number in the file it locks. Asked of the directory, the store not opened: one that stands
++   open keeps the job from standing alone. 0 where this process holds it now, the number of the process that runs it, -1
++   where its lock is held by one that runs no job, -2 where no store stands there. */
++int64_t avra_engine_store_job_taken(const char* dir) {
+     char file[1100];
+-    snprintf(file, sizeof file, "%s/job", s->dir);
++    snprintf(file, sizeof file, "%s/job", dir);
+     int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+-    if (fd < 0) return 0;
+-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+-        close(fd);
++    if (fd < 0) return -2;
++    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
++        char mine[24];
++        int n = snprintf(mine, sizeof mine, "%lld\n", (long long)getpid());
++        if (ftruncate(fd, 0) != 0 || pwrite(fd, mine, (size_t)n, 0) != n) { /* unnamed: told as held, never waited for */ }
+         return 0;
+     }
+-    return 1;
++    int64_t runner = job_runner(fd);
++    if (runner == 0) { /* one that took it this instant has yet to write its number */
++        usleep(50000);
++        runner = job_runner(fd);
++    }
++    close(fd);
++    return runner > 0 ? runner : -1;
+ }
+diff --git a/packages/std-engine/src/store/disk.av b/packages/std-engine/src/store/disk.av
+index b029dc6ebc..11b8b4db81 100644
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -6,6 +6,18 @@ use @std.engine.hash.{EngineHash, EngineHashes, hash, hash_of_words}
+ use @std.io.{make_dirs}
+ use @std.meta.{sealed}
+ 
++/// Who has a store's own job.
++export enum EngineJobHeld {
++    /// This process, until it ends.
++    Here
++    /// Another, which runs it: the number the system knows it by.
++    Runs(process: int)
++    /// One that runs no job and only keeps it from being run, for as long as it likes.
++    Withheld
++    /// Nobody: no store stands there.
++    NoStore
++}
++
+ /// The store in a directory on disk, and `aside`, what it holds in this process where the disk refused a write: answered
+ /// here, kept nowhere, and counted in `unkept`. A name of a blob held aside is held aside too: the disk names only what
+ /// it holds, so no other process reads a name with nothing behind it. `confirmed` holds each hash this process has seen
+@@ -243,9 +255,13 @@ impl EngineDiskStore {
+     /// Octets cut from dead writers' torn tails when the store opened.
+     fn torn() -> int { avra_engine_store_torn(self.live()) }
+ 
+-    /// Whether this process holds the store's own job — a compaction — which one process at a time runs: taken here
+-    /// until the process ends, or held by another.
+-    fn job_taken() -> bool { avra_engine_store_job_taken(self.live()) == 1 }
++    /// Who has the own job of the store at `dir` — a compaction — which one process at a time runs: this one from here to
++    /// its end, where none had it. No store is opened to ask.
++    static fn job_taken(dir: EnginePath) -> EngineJobHeld {
++        let held = avra_engine_store_job_taken(dir.of)
++        if held > 0 { return EngineJobHeld.Runs(held) }
++        if held == 0 { EngineJobHeld.Here } else if held == -1 { EngineJobHeld.Withheld } else { EngineJobHeld.NoStore }
++    }
+ 
+     /// How many blobs the store records whose file is gone: none in a whole store. Nothing is written.
+     fn lost_files() -> int { avra_engine_store_files_lost(self.live()) }
+@@ -311,7 +327,7 @@ extern fn avra_engine_store_leased(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_released(s: ptr)
+ extern fn avra_engine_store_octets(s: ptr) -> int
+ extern fn avra_engine_store_merged(s: ptr) -> int
+-extern fn avra_engine_store_job_taken(s: ptr) -> int
++extern fn avra_engine_store_job_taken(dir: string) -> int
+ extern fn avra_engine_store_io_reads(s: ptr) -> int
+ extern fn avra_engine_store_torn(s: ptr) -> int
+ extern fn avra_engine_store_fresh_count(s: ptr) -> int
+diff --git a/packages/std-engine/src/tests/compaction_spec.av b/packages/std-engine/src/tests/compaction_spec.av
+index 9a543cf373..1dae214562 100644
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -4,7 +4,7 @@ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.frontier.{EngineRooted, EngineRoots, EngineStoodBack}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+-use @std.engine.store.{COPY_MOST, EngineDiskStore, EnginePath, EnginePlaced, disk_store}
++use @std.engine.store.{COPY_MOST, EngineDiskStore, EngineJobHeld, EnginePath, EnginePlaced, disk_store}
+ use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
+ use @std.test.{Answer, facts, same}
+ use @std.time.{now_ms, wall_secs}
+@@ -116,6 +116,21 @@ spec "compaction — what the kept frontiers reach" {
+             },
+         )
+     }
++    then "the store's own job is one holder's, known by its number, and a place with no store has none" {
++        in_dir(
++            "job_taken",
++            (dir) -> {
++                let _ = disk_store(dir)
++                facts(
++                    {
++                        "the first to ask takes it": EngineDiskStore.job_taken(dir) is .Here,
++                        "another is told who runs it": match EngineDiskStore.job_taken(dir) { .Runs(process) -> process == this_process(), _ -> false },
++                        "where no store stands there is none": EngineDiskStore.job_taken(EnginePath("${dir.of}/none")) is .NoStore,
++                    },
++                )
++            },
++        )
++    }
+     then "a frontier whose program is gone from the disk is retired, and what it alone reached goes" {
+         in_dir(
+             "retired",

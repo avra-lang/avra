@@ -1,0 +1,126 @@
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 9f1a46f..1519201 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -1956,8 +1956,8 @@ impl AvraPackage {
+             .signing(self.signs(file, names))
+     }
+ 
+-    /// Each name the definition made of the item texts `texts` of the file `file` reads: each its items declare and
+-    /// each they read, sugars rewritten. Kept by its texts.
++    /// Each name the definition made of the item texts `texts` of the file `file` reads through a signature: each its
++    /// items declare and each they read that none of them binds, sugars rewritten. Kept by its texts.
+     @question
+     fn names_read(file: AvraSourceFile, texts: List<string>) -> List<string> {
+         let words = self.words(file)
+@@ -1967,6 +1967,7 @@ impl AvraPackage {
+                     .meant_in(file, self.item_tree(x, words))
+                     .tree
+                     .resolved(AVRA_SCOPING)
++                    .filter(it.signed())
+                     .map(it.reference.name),
+             )
+             .concat(
+diff --git a/packages/std-avra/src/tests/typed_items_adversarial_spec.av b/packages/std-avra/src/tests/typed_items_adversarial_spec.av
+index a411410..f97e6e0 100644
+--- a/packages/std-avra/src/tests/typed_items_adversarial_spec.av
++++ b/packages/std-avra/src/tests/typed_items_adversarial_spec.av
+@@ -102,3 +102,82 @@ spec "typed by definition — one text, two places" {
+         )
+     }
+ }
++/// A fn and a const `g` and `n` of other types than any local of those names wears.
++const BESIDE: string = "\n\nfn g(x: int = 1) -> int { x }\n\nconst n: string = \"\"\n"
++
++/// The names the first item `text` of a file reads through a signature, and whether it is typed as the whole file is.
++fn looked_up(text: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx.engine.buffered(A, "${text}${BESIDE}")
++    P.list(AvraSources { root: "src", paths: ["src/a.av"] })
++    "${P.names_read(source_at("src/a.av"), [text]).join(" ")}: ${typed_alike("${text}${BESIDE}")}"
++}
++
++spec "the names a definition reads through a signature" {
++    then "a parameter, a `let` and a pronoun are no name to look up" {
++        same(
++            looked_up("fn f(n: int) -> List<int> {\n    let out = [n]\n    out.map(it + n)\n}"),
++            "int List f: same",
++        )
++    }
++    then "a name one block binds and another reads free" {
++        same(
++            looked_up(
++                "fn f(b: bool) -> int {\n    if b {\n        let g = 2\n        g\n    } else {\n        g()\n    }\n}",
++            ),
++            "bool int g f: same",
++        )
++    }
++    then "a name read before its `let`" {
++        same(
++            looked_up("fn f() -> int {\n    let a = g()\n    let g = a\n    g\n}"),
++            "int g f: same",
++        )
++    }
++    then "a name read by the `let` that binds it" {
++        same(looked_up("fn f() -> int {\n    let g = g()\n    g\n}"), "int g f: same")
++    }
++    then "a name a lambda binds, read free beside it" {
++        same(
++            looked_up(
++                "fn f(xs: List<int>) -> int {\n    let ys = xs.map((g) -> g + 1)\n    g(ys.length)\n}",
++            ),
++            "int List g f: same",
++        )
++    }
++    then "a name a match arm binds, read free in the next" {
++        same(
++            looked_up(
++                "fn f(v: int?) -> int {\n    match v {\n        null -> g()\n        g -> g\n    }\n}",
++            ),
++            "int g f: same",
++        )
++    }
++    then "a name a lambda binds over a const of another type" {
++        same(
++            looked_up("fn f(xs: List<int>) -> int { xs.fold(0, (n, x) -> n + x) }"),
++            "int List f: same",
++        )
++    }
++    then "a const read free beside a lambda that binds its name" {
++        same(
++            looked_up("fn f(xs: List<int>) -> int { xs.fold(n.length, (n, x) -> n + x) }"),
++            "int List n f: same",
++        )
++    }
++    then "a fn's own type parameter is none" {
++        same(
++            looked_up(
++                "fn f<T>(x: T, y: List<T>) -> List<T> {\n    let out: List<T> = y\n    out.concat([x])\n}",
++            ),
++            "List f: same",
++        )
++    }
++    then "a fn that calls itself" { same(looked_up("fn f(n: int) -> int { if n < 1 { 0 } else { f(n - 1) } }"), "int f: same") }
++    then "a member named as a fn it calls" {
++        same(
++            looked_up("type B = { n: int }\n\nimpl B {\n    fn g() -> int { g(self.n) }\n}"),
++            "int g B: same",
++        )
++    }
++}
+diff --git a/packages/std-syntax/src/scoping.av b/packages/std-syntax/src/scoping.av
+index 1514a3d..7f478ab 100644
+--- a/packages/std-syntax/src/scoping.av
++++ b/packages/std-syntax/src/scoping.av
+@@ -305,6 +305,11 @@ export type SyntaxResolved = {
+     floored: bool = false,
+ }
+ 
++impl SyntaxResolved {
++    /// Whether it is read through a signature: no definition of its own tree answers it, or a declaration's name does.
++    fn signed() -> bool { self.definition < 0 || self.declared }
++}
++
+ // ── voices ──
+ 
+ fn within_nothing(r: string, w: string) -> string { "`${r}` stands within `${w}`, and no rule is named so or plays it" }

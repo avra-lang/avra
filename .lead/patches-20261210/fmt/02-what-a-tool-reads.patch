@@ -1,0 +1,129 @@
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 847dc67..5b377a2 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -230,7 +230,7 @@ fn codes_ahead(calls: List<AvraToolCall>) {
+ }
+ 
+ impl AvraPackage {
+-    /// What the written files a tool running this package's generators may read hold, as one print.
++    /// What the written files and the C a tool running this package's generators may read hold, as one print.
+     @question
+     fn tool_print() -> string {
+         hash(
+@@ -238,7 +238,7 @@ impl AvraPackage {
+                 .distinct()
+                 .flat_map((p) -> AvraPackage { name: p }.reached_written([AvraPart.Package]))
+                 .distinct()
+-                .map((p) -> "${p} ${AvraPackage { name: p }.written_print()}")
++                .map((p) -> "${p} ${AvraPackage { name: p }.written_print()} ${AvraPackage { name: p }.c_held()}")
+                 .join("\n")
+                 .bytes(),
+         )
+diff --git a/packages/std-avra/src/tests/generators_reach_spec.av b/packages/std-avra/src/tests/generators_reach_spec.av
+new file mode 100644
+index 0000000..e1cd36d
+--- /dev/null
++++ b/packages/std-avra/src/tests/generators_reach_spec.av
+@@ -0,0 +1,101 @@
++// What a generator makes stands on everything its tool may read: the packages its own package uses, however far, what
++// they read of `@std.meta`, and their C. A tool that says its call's code did not move is asked nothing again.
++use @std.engine.engine.{Engine, engine}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.io.{make_dirs, removed_tree, this_process, write_text}
++use @std.test.{same}
++use generated.{AvraGenerated, AvraRunner, generating}
++use package.{AvraPackage, AvraPart, AvraSources}
++
++const META_SAID: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
++
++/// The packages of a program whose generator stands two packages above the last it uses: each by its name, and the one
++/// file it holds.
++const WRITTEN: Map<string, string> = {
++    "@std.meta": META_SAID,
++    "@q.lower": "export fn lower() -> int { 1 }\n",
++    "@q.low": "use @q.lower.{lower}\nuse @std.meta.{Type}\n\nexport fn low(_t: Type) -> int { lower() }\n",
++    "@q.gen": "use @q.low.{low}\nuse @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive {\n    let _ = low(t)\n    Directive { name: t.name }\n}\n",
++    "app": "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n",
++}
++
++/// Those packages, listed in the engine here, the package `moved` holding `more` after its own.
++fn listed(moved: string, more: string) {
++    for name, text in WRITTEN {
++        let path = "src/${name.split(".").last()!}.av"
++        ctx.engine.buffered(EnginePlace.Package(name).at(path), if name == moved { text + more } else { text })
++        AvraPackage { name: name }.list(AvraSources { root: "src", paths: [path] })
++    }
++}
++
++/// How many times what `app` generates is asked of a tool here.
++fn asked() -> int {
++    let before = ctx.engine.worked().length
++    AvraPackage { name: "app" }.made_ahead([AvraPart.Package])
++    ctx.engine
++        .worked()
++        .drop(before)
++        .filter(it.ends_with(":AvraGeneratorAsk.made"))
++        .length
++}
++
++/// A runner whose tool answers `said`, and says its calls reach the code `code`.
++fn tool(said: Cell<AvraGenerated>, code: string?) -> AvraRunner {
++    AvraRunner {
++        run: (asks, _known) -> asks.map((_a) -> said.get()),
++        codes: (calls) -> calls.map((_c) -> code),
++    }
++}
++
++/// How often `app`'s generator is asked first, then once the package `moved` holds a fn more, its tool saying the code
++/// its call reaches is `code`.
++fn asked_again(moved: string, code: string? = null) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx generating = tool(Cell.new(AvraGenerated.Made([])), code)
++    listed("", "")
++    let first = asked()
++    listed(moved, "\nfn more() -> int { 1 }\n")
++    "${first}, then ${asked()}"
++}
++
++spec "generators — what a tool reads" {
++    then "a package the generator's package uses is read: an edit to it asks again" { same(asked_again("@q.low"), "1, then 1") }
++    then "a package that one uses is read too" { same(asked_again("@q.lower"), "1, then 1") }
++    then "`@std.meta` is read" { same(asked_again("@std.meta"), "1, then 1") }
++    then "an edit that moves no code its call reaches asks nothing" { same(asked_again("@q.lower", "c"), "1, then 0") }
++    then "a refusal kept is let go by an edit to the package at fault, and stands while nothing moves" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let said = Cell.new(AvraGenerated.Failed("lower is refused"))
++        ctx generating = tool(said, null)
++        listed("", "")
++        let refused = asked()
++        listed("", "")
++        let kept = asked()
++        said.set(AvraGenerated.Made([]))
++        listed("@q.lower", "\nfn more() -> int { 1 }\n")
++        same("${refused}, ${kept}, ${asked()}", "1, 0, 1")
++    }
++}
++
++/// How often `app`'s generator is asked by a run over `store`, `@q.lower` standing at `dir` beside the C `c`.
++fn asked_over(store: EngineMemoryStore, dir: string, c: string) -> int {
++    let _ = write_text("${dir}/src/c/lower.c", c)
++    ctx engine = Engine.opened(store, definitions())
++    ctx generating = tool(Cell.new(AvraGenerated.Made([])), null)
++    ctx.engine.place("@q.lower", dir)
++    listed("", "")
++    asked()
++}
++
++spec "generators — the C a tool reads" {
++    then "an edit to the C of a package its package uses asks again, and the same C asks nothing" {
++        let dir = "/tmp/avra-generators-reach-${this_process()}"
++        let _ = make_dirs("${dir}/src/c")
++        let store = memory_store()
++        let runs = [asked_over(store, dir, "int q(void) { return 1; }\n"), asked_over(store, dir, "int q(void) { return 1; }\n"), asked_over(store, dir, "int q(void) { return 22; }\n")]
++        let _ = removed_tree(dir)
++        same(runs.map("${it}").join(", "), "1, 0, 1")
++    }
++}

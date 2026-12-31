@@ -1,0 +1,210 @@
+diff --git a/packages/std-avra/src/dropped.av b/packages/std-avra/src/dropped.av
+new file mode 100644
+index 0000000000..edcf5efe3b
+--- /dev/null
++++ b/packages/std-avra/src/dropped.av
+@@ -0,0 +1,82 @@
++//! A VALUE THAT MUST BE READ, DROPPED: a statement whose value, of a type wearing `@must_use`, nothing reads — one with a
++//! statement after it, or the last of a body that answers nothing. `let _ =` says a drop is meant.
++use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType, void_type}
++use avra.{AVRA, AvraFn_, AvraIf_, CLOSES_ROLE}
++use items.{AvraSaid, AvraVoice, avra_lowering, voiced_at}
++use lowers.{played}
++use types.{AvraTypedFile, written_at}
++
++/// The mark a type wears whose value is never dropped unread.
++export const MUST_USE: string = "must_use"
++
++impl AvraTypedFile {
++    /// Each statement of this typed file that drops a value that must be read, said where it stands.
++    fn dropped() -> List<AvraSaid> {
++        let t = self.meant.tree
++        [voiced_at(
++            written_at(self.source, self.meant, avra_lowering(), t.near(), e),
++            dropped_unread(held!.name()),
++        ) for e in 0..t.count() if self.is_rule(e, "stmt") && self.unread(e) for held in [held_head(self.typed.type_at(e))] if held != null && (self.must_use)(held!)]
++    }
++
++    /// Whether node `e` is one of the rule `rule`.
++    fn is_rule(e: int, rule: string) -> bool { self.meant.tree.rule_of(e) == AVRA.names.index_of(rule) }
++
++    /// Whether nothing reads the value of the statement `s`: another follows it in its body, or its body answers nothing.
++    fn unread(s: int) -> bool {
++        let t = self.meant.tree
++        let body? = t.around(s) else { return false }
++        t.children(body).filter((c) -> self.is_rule(c, "stmt")).last() != s ||
++            self.answers_nothing(body)
++    }
++
++    /// Whether nothing reads what the body `body` comes to, or what it is the whole value of: a loop's, a fn's that writes
++    /// no answer, an `if`'s with no `else`, or a closure's that fills a seat answering nothing.
++    fn answers_nothing(body: int) -> bool {
++        let t = self.meant.tree
++        if played(t, avra_lowering(), body, CLOSES_ROLE) { return self.closes_nothing(body) }
++        let holder? = t.around(body) else { return false }
++        when {
++            self.is_rule(holder, "for_") || self.is_rule(holder, "while_") -> true
++            self.is_rule(holder, "fn_") -> AvraFn_ { tree: t, at: holder }.ty() == null
++            self.is_rule(holder, "if_") -> {
++                let i = AvraIf_ { tree: t, at: holder }
++                i.otherwise() == null && i.elif() == null
++            }
++            self.is_rule(holder, "stmt") -> false
++            _ -> self.typed.type_at(holder) == self.typed.type_at(body) &&
++                self.answers_nothing(holder)
++        }
++    }
++
++    /// Whether the closure at node `e` fills a seat for a fn that answers nothing.
++    fn closes_nothing(e: int) -> bool {
++        let seat? = self.typed.seat_at(e) else {
++            let around? = self.meant.tree.around(e) else { return false }
++            return self.typed.type_at(around) == self.typed.type_at(e) &&
++                self.closes_nothing(around)
++        }
++        match seat.node() {
++            .Made(head, args) -> head == .Fn && args.last() == void_type(),
++            .Param(_) or .Spread(_) -> false,
++        }
++    }
++}
++
++/// The head of the type `t`, or of what it holds where it is a nullable; none for a parameter.
++fn held_head(t: SyntaxType) -> SyntaxHead? {
++    match t.node() {
++        .Made(head, args) -> if head == NULLABLE { args.first()?.head() } else { head },
++        .Param(_) or .Spread(_) -> null,
++    }
++}
++
++// ── voices ──
++
++/// A value of the type `ty`, which wears `@must_use`, dropped unread.
++fn dropped_unread(ty: string) -> AvraVoice {
++    AvraVoice {
++        said: "a `${ty}` is read, never dropped — its type wears `@must_use`",
++        help: "read it — answer it, bind it or pass it on; a case of several answers answers `all_of([…])`; `let _ = …` drops it on purpose",
++    }
++}
+diff --git a/packages/std-avra/src/tests/types_spec.av b/packages/std-avra/src/tests/types_spec.av
+index d5eee059dc..56a8350418 100644
+--- a/packages/std-avra/src/tests/types_spec.av
++++ b/packages/std-avra/src/tests/types_spec.av
+@@ -1,6 +1,6 @@
+ // Avra's types, declared on its rules: literals, names, lists, a for's binder, a condition — and nothing said where a
+ // type is not yet known.
+-use @std.test.{same}
++use @std.test.{all_of, same}
+ use @std.syntax.{SyntaxHead, head_named, made_type}
+ use types.{
+     typed_in,
+@@ -2575,3 +2575,38 @@ spec "types — a join flows on as every arm makes it" {
+         )
+     }
+ }
++
++/// A type whose values must be read, beside a fn that answers one and one that takes what to run.
++const JUDGING: string = "@must_use\nexport enum Verdict { Held, Failed }\nexport fn judged() -> Verdict { .Held }\nexport fn each(run: fn() -> void) {}\nexport fn taken(run: fn() -> Verdict) {}"
++
++/// How many values the fn body `body`, of a fn answering `answer`, drops that must be read.
++fn dropped_in(body: string, answer: string = "") -> int {
++    let d = declared_types([read_file(JUDGING).surface()])
++    mistyped_in("fn f(b: bool)${answer} {\n${body}\n}", [d])
++        .filter(it.voice.said == "a `Verdict` is read, never dropped — its type wears `@must_use`")
++        .length
++}
++
++spec "types — a value that must be read" {
++    then "dropped as a statement it is refused: before another, and last where nothing is answered" {
++        all_of(
++            [
++                same("${dropped_in("judged()\njudged()", " -> Verdict")}", "1"),
++                same("${dropped_in("judged()")}", "1"),
++                same("${dropped_in("for _i in 0..2 { judged() }")}", "1"),
++                same("${dropped_in("if b { judged() }")}", "1"),
++                same("${dropped_in("each(() -> { judged() })")}", "1"),
++            ],
++        )
++    }
++    then "answered, bound, dropped on purpose or handed on it is not" {
++        all_of(
++            [
++                same("${dropped_in("judged()", " -> Verdict")}", "0"),
++                same("${dropped_in("if b { judged() } else { judged() }", " -> Verdict")}", "0"),
++                same("${dropped_in("let v = judged()\nlet _ = judged()\n1", " -> int")}", "0"),
++                same("${dropped_in("taken(() -> { judged() })")}", "0"),
++            ],
++        )
++    }
++}
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 2a4025f6a8..5e5ffb912c 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -31,6 +31,7 @@ use @std.syntax.{
+ }
+ use avra.{AVRA, avra_sugars, parsed}
+ use @std.engine.encoding.{Encoded}
++use dropped.{MUST_USE}
+ use items.{
+     META,
+     AvraSourceFile,
+@@ -161,6 +162,8 @@ export type AvraDeclaredTypes = {
+     whole: List<SyntaxHead> = [],
+     /// The types a generator annotates, whose members stand beyond what is written.
+     generated: List<SyntaxHead> = [],
++    /// The types whose values must be read.
++    must_use: List<SyntaxHead> = [],
+     /// The traits each type has an impl of, by the type's head.
+     impls: Map<SyntaxHead, List<SyntaxHead>> = {},
+     /// The traits it declares, by head.
+@@ -241,6 +244,7 @@ export fn declared_types(surfaces: List<AvraSurface>) -> AvraDeclaredTypes {
+         traits: traits,
+         bounded: bounded,
+         generated: generated,
++        must_use: [h.name for h in faces if h.face.marks.has(MUST_USE)],
+     }
+ }
+ 
+@@ -287,6 +291,8 @@ export type AvraTypeEntry = {
+     whole: bool = false,
+     generated: bool = false,
+     trait: bool = false,
++    /// Whether a value of it must be read: it wears `@must_use`.
++    must_use: bool = false,
+ }
+ 
+ impl AvraTypeEntry {
+@@ -1012,6 +1018,7 @@ impl AvraDeclaredTypes {
+             whole: self.whole.contains(h),
+             generated: self.generated.contains(h),
+             trait: self.traits.contains(h),
++            must_use: self.must_use.contains(h),
+         }
+     }
+ 
+@@ -1135,6 +1142,8 @@ export type AvraTypedFile = {
+     own: AvraLayers,
+     /// The head each name the file writes is declared by.
+     head: fn(string) -> SyntaxHead,
++    /// Whether a value of the type a head names must be read.
++    must_use: fn(SyntaxHead) -> bool,
+     /// Each reference of the meant tree and the definition it reads.
+     resolved: List<SyntaxResolved>,
+ }
+@@ -1187,6 +1196,7 @@ export fn typed_under(
+             ),
+         own: own,
+         head: head,
++        must_use: (h) -> seen.any(h, it.must_use),
+         resolved: found,
+     }
+ }
+@@ -1300,6 +1310,7 @@ impl AvraTypedFile {
+             .concat([voiced_at(at(a.at), undecided(a.name, a.type, a.receivers)) for a in typed.ambiguous])
+             .concat([voiced_at(at(v), vacancy()) for v in typed.vacant])
+             .concat(self.uncovered())
++            .concat(self.dropped())
+     }
+ 
+     /// This typed file, settled: what its types are, never how they were solved.

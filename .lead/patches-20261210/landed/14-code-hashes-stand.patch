@@ -1,0 +1,342 @@
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 4c59b17..2b0095f 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -11,11 +11,13 @@ use @std.engine.marks.{question}
+ use @std.graph.{components}
+ use items.{AvraPackageFile}
+ use @std.ir.{
++    Digest,
+     Ins,
+     Static,
+     blake_key,
+     digest_bytes,
+     digest_ins,
++    digest_int,
+     digest_key,
+     digest_text,
+     new_digest,
+@@ -150,64 +152,143 @@ fn static_key(st: Static) -> string {
+     )
+ }
+ 
+-/// The code hash of each fn one of `codes` asks the hash of: each unit those reach hashed once, over the
+-/// hashes of the units it names — the units of one cycle together, since each names the others.
+-fn hashes_of(codes: List<AvraNamedCode>) -> Map<AvraUnitId, string> {
+-    mut own: Map<AvraUnitId, AvraOwnCode> = {}
+-    for c in codes { if !own.has(c.unit) { own.set(c.unit, c.code) } }
+-    let targets = codes.flat_map(it.targets).distinct_by(it.of.spelled())
+-    let cycles = components(targets, (n) -> own.get(n)?.refs ?? [])
+-    mut hashes: Map<AvraUnitId, string> = {}
+-    // a cycle is numbered after every one its units lead into
+-    for _cycle, e in cycles.entries().grouped_by(it.value).entries().sorted_by_key(it.key) {
+-        for n, h in cycle_hashes(e.value.map(it.key), own, hashes) { hashes.set(n, h) }
++/// A unit, the units its own code names in the order it names them, and each fn whose code hash it asks: what its code
++/// does is no part of it.
++@Encoded
++export type AvraUnitNames = { unit: AvraUnitId, refs: List<AvraUnitId>, targets: List<AvraUnitId> }
++
++impl AvraNamedCode {
++    /// What it names.
++    fn names() -> AvraUnitNames { AvraUnitNames { unit: self.unit, refs: self.code.refs, targets: self.targets } }
++
++    /// Its own code's key, as the four words a hash folds.
++    fn words() -> List<int> { words_of(digest_text(new_digest(), self.code.key)) }
++}
++
++/// WHAT NAMES WHAT among the units a program's code hashes are made of. No unit's code is part of it, so a body that
++/// names what it named moves none of it. A unit is numbered as its cycle closes: whatever it names beyond its own cycle
++/// has a lower number.
++@Encoded
++export type AvraCodeOrder = {
++    /// Which of the codes each unit's own is; past the last of them, which of `leaves` it is.
++    codes: List<int>,
++    /// Where each unit's names start among `names`, the numbers of the units it names, and where the last one's end.
++    starts: List<int>,
++    names: List<int>,
++    /// The first unit of each cycle, and how many units there are.
++    cycles: List<int>,
++    /// Each unit named that no code stands for.
++    leaves: List<AvraUnitId>,
++    /// Each fn whose hash is asked, and its number.
++    targets: List<AvraUnitId>,
++    asked: List<int>,
++}
++
++/// What the units `units` name of one another, as far as the fns they ask the hash of reach.
++fn code_order_of(units: List<AvraUnitNames>) -> AvraCodeOrder {
++    mut at: Map<AvraUnitId, int> = {}
++    for i, u in units { if !at.has(u.unit) { at.set(u.unit, i) } }
++    mut leaves: List<AvraUnitId> = []
++    for u in units {
++        for n in [..u.refs, ..u.targets] {
++            if at.has(n) { continue }
++            at.set(n, units.length + leaves.length)
++            leaves.push(n)
++        }
++    }
++    let named = units.map((u) -> u.refs.map((n) -> at.get(n)!))
++    let next = (i: int) -> if i < named.length { named[i] } else { [] }
++    let targets = units.flat_map(it.targets).distinct_by(it.of.spelled())
++    let cycle = components(targets.map((t) -> at.get(t)!), next)
++    // `components` files each node as its cycle closes
++    let codes = cycle.keys()
++    let closed = cycle.values()
++    mut number = [-1 for _i in 0..units.length + leaves.length]
++    for k, i in codes { number.set(i, k) }
++    mut starts: List<int> = [0]
++    for i in codes { starts.push(starts.last()! + next(i).length) }
++    AvraCodeOrder {
++        codes: codes,
++        starts: starts,
++        names: [number[n] for i in codes for n in next(i)],
++        cycles: [k for k, c in closed if k == 0 || closed[k - 1] != c].concat([codes.length]),
++        leaves: leaves,
++        targets: targets,
++        asked: targets.map((t) -> number[at.get(t)!]),
+     }
+-    mut out: Map<AvraUnitId, string> = {}
+-    for t in targets { out.set(t, hashes.get(t)!) }
+-    out
+ }
+ 
+-/// The hash of each unit of the cycle `names`, `below` the hash of every unit they name beyond it: each told apart by its
+-/// own code and those it names, as far as the cycle tells two apart, then held to what the whole cycle is.
+-fn cycle_hashes(
+-    names: List<AvraUnitId>,
+-    own: Map<AvraUnitId, AvraOwnCode>,
+-    below: Map<AvraUnitId, string>,
+-) -> Map<AvraUnitId, string> {
+-    mut told: Map<AvraUnitId, string> = {}
+-    for n in names { told.set(n, own.get(n)?.key ?? blake_key("leaf ${n.of.spelled()}")) }
+-    mut apart = 0
+-    while told.values().distinct().length > apart {
+-        apart = told.values().distinct().length
+-        let last = told
+-        mut next: Map<AvraUnitId, string> = {}
+-        for n, key in last {
+-            let refs = own.get(n)?.refs ?? []
+-            next
+-                .set(n, blake_key("${key} ${refs.map((r) -> last.get(r) ?? below.get(r)!).join(",")}"))
++impl AvraCodeOrder {
++    /// The hash of each fn asked, `words` the four words of each code in turn: each unit hashed once, over the hashes of
++    /// the units it names, those of one cycle together, since each names the others.
++    fn hashed(words: List<int>) -> Map<AvraUnitId, string> {
++        mut told = self.codes.map((i) -> self.own(i, words))
++        for c in 0..self.cycles.length - 1 { self.cycle_told(told, self.cycles[c], self.cycles[c + 1]) }
++        mut out: Map<AvraUnitId, string> = {}
++        for i, t in self.targets { out.set(t, blake_key(digest_key(told[self.asked[i]]))) }
++        out
++    }
++
++    /// What the unit whose own code is the code `i` does itself; a unit no code stands for is its name.
++    fn own(i: int, words: List<int>) -> Digest {
++        let from = i * CODE_WORDS
++        if from >= words.length {
++            return digest_text(
++                new_digest(),
++                "leaf ${self.leaves[i - words.length / CODE_WORDS].of.spelled()}",
++            )
++        }
++        Digest { a: words[from], b: words[from + 1], c: words[from + 2], d: words[from + 3] }
++    }
++
++    /// `told` of the units `lo` up to `hi`, one cycle, made their hashes: each told apart by its own code and those it
++    /// names, as far as the cycle tells two apart, then held to what the whole cycle is.
++    fn cycle_told(mut told: List<Digest>, lo: int, hi: int) {
++        mut apart = 0
++        while told_apart(told, lo, hi) > apart {
++            apart = told_apart(told, lo, hi)
++            let next = [self.over(told, k) for k in lo..hi]
++            for j, d in next { told.set(lo + j, d) }
+         }
+-        told = next
++        if hi - lo == 1 { return }
++        let whole = [told[k] for k in lo..hi].sorted_by_key(it.a).fold(new_digest(), digest_into)
++        for k in lo..hi { told.set(k, digest_into(told[k], whole)) }
++    }
++
++    /// What the unit `k` does over what is told of each unit it names, in the order it names them.
++    fn over(told: List<Digest>, k: int) -> Digest {
++        let from = self.starts[k]
++        let to = self.starts[k + 1]
++        mut out = told[k]
++        for i in from..to { out = digest_into(out, told[self.names[i]]) }
++        digest_int(out, to - from)
+     }
+-    if names.length == 1 { return told }
+-    let whole = told.values().sorted_by_key((h) -> hash(h.bytes()).high).join(",")
+-    mut out: Map<AvraUnitId, string> = {}
+-    for n, h in told { out.set(n, blake_key("${h} ${whole}")) }
+-    out
+ }
+ 
++/// How many words a code's key is.
++const CODE_WORDS: int = 4
++
++/// The four words of `d`.
++fn words_of(d: Digest) -> List<int> { [d.a, d.b, d.c, d.d] }
++
++/// `d` with `more` folded into it.
++fn digest_into(d: Digest, more: Digest) -> Digest { digest_int(digest_int(digest_int(digest_int(d, more.a), more.b), more.c), more.d) }
++
++/// How many of the units `lo` up to `hi` are told apart.
++fn told_apart(told: List<Digest>, lo: int, hi: int) -> int { if hi - lo == 1 { 1 } else { [told[k].a for k in lo..hi].distinct().length } }
++
+ /// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+ /// entry stands in no home and reads its parts `parts`.
+ export fn code_hashes_answered(b: AvraBuilt, package: string, parts: List<AvraPart>) -> AvraBuilt {
+     let all = b.units.concat([b.entry])
+     if all.all(it.relocations.is_empty()) { return b }
+     let hosts = AvraPackage { name: package }.hosts_called(all, parts)
+-    let hashes = hashes_of(
+-        all
+-            .map(
+-                (u) -> u
+-                    .named_code(if u.home == null { package } else { b.homes[u.home!].package }, hosts),
+-            ),
+-    )
++    let codes = all
++        .map(
++            (u) -> u
++                .named_code(if u.home == null { package } else { b.homes[u.home!].package }, hosts),
++        )
++    let hashes = code_order_of(codes.map(it.names())).hashed(codes.flat_map(it.words()))
+     let hash = (t: AvraUnitId) -> hashes.get(t)!
+     b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+ }
+@@ -256,19 +337,45 @@ impl AvraPackage {
+         unit.named_code(self.name, self.hosts_called([unit], parts_at(path)))
+     }
+ 
+-    /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
+-    /// and read one at a time through `code_hashed`.
++    /// What each unit of the file `home` the program at `path` reaches names.
+     @question
+-    fn code_hashes(path: string) -> Map<AvraUnitId, string> {
+-        hashes_of(
++    fn home_names(path: string, home: AvraPackageFile) -> List<AvraUnitNames> { self.home_codes(path, home).map(it.names()) }
++
++    /// The words of the own code of each unit of the file `home` the program at `path` reaches, in `home_names`' order.
++    @question
++    fn home_keys(path: string, home: AvraPackageFile) -> List<int> { self.home_codes(path, home).flat_map(it.words()) }
++
++    /// What the entry of the program at `path` names.
++    @question
++    fn entry_names(path: string) -> AvraUnitNames { self.entry_code(path).names() }
++
++    /// What names what among the units the code hashes of the program at `path` are made of, the entry's last.
++    @question
++    fn code_order(path: string) -> AvraCodeOrder {
++        code_order_of(
+             self
+                 .reached(path)
+                 .homes
+-                .flat_map((h) -> self.home_codes(path, h.home))
+-                .concat([self.entry_code(path)]),
++                .flat_map((h) -> self.home_names(path, h.home))
++                .concat([self.entry_names(path)]),
+         )
+     }
+ 
++    /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
++    /// and read one at a time through `code_hashed`.
++    @question
++    fn code_hashes(path: string) -> Map<AvraUnitId, string> {
++        self
++            .code_order(path)
++            .hashed(
++                self
++                    .reached(path)
++                    .homes
++                    .flat_map((h) -> self.home_keys(path, h.home))
++                    .concat(self.entry_code(path).words()),
++            )
++    }
++
+     /// The code hash of the fn `target` in the program at `path`.
+     @question
+     fn code_hashed(path: string, target: AvraUnitId) -> string { self.code_hashes(path).get(target)! }
+diff --git a/packages/std-avra/src/tests/code_hash_spec.av b/packages/std-avra/src/tests/code_hash_spec.av
+index 11487a9..fb599da 100644
+--- a/packages/std-avra/src/tests/code_hash_spec.av
++++ b/packages/std-avra/src/tests/code_hash_spec.av
+@@ -1,6 +1,6 @@
+ // A fn's code hash, as a program answers `@std/meta`'s `code_hash`: an edit to the fn or to what it calls moves it, a
+ // rename or a reindent moves nothing, and anything but a declared fn's name is refused.
+-use @std.engine.engine.{Engine, engine}
++use @std.engine.engine.{Engine, engine, in_force}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+@@ -89,6 +89,41 @@ fn over_lib(c: int, defines: string) -> string {
+     "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")}${b.refused.map(it.voice.said).join(" / ")}"
+ }
+ 
++/// What editing the program `before` into `after` does to the code hash: whether it moved, whether it is
++/// what a fresh engine answers of `after`, and how often the order of its units and its hashes were worked out again.
++fn edited(before: string, after: string) -> string {
++    let fresh = fresh_hashes(after)
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let entry = meta_listed(before)
++    let was = hashes_shown(entry)
++    let worked = (q: string) -> ctx.engine
++        .worked()
++        .filter((w) -> w.ends_with("AvraPackage.${q}"))
++        .length
++    let orders = worked("code_order")
++    let hashes = worked("code_hashes")
++    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), after)
++    let now = hashes_shown(entry)
++    "${if was == now { "stood" } else { "moved" }}, ${if now == fresh && now.contains(" ") { "as fresh" } else { "stale" }}, orders ${worked("code_order") - orders}, hashes ${worked("code_hashes") - hashes}"
++}
++
++/// Each code hash the program whose entry is `entry` asks.
++fn hashes_shown(entry: string) -> string { P.code_hashes(entry).values().join(" ") }
++
++/// Every code hash the program `main` asks, in a fresh engine.
++fn fresh_hashes(main: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    hashes_shown(meta_listed(main))
++}
++
++/// The program whose entry is `main` listed beside `@std/meta`: its entry.
++fn meta_listed(main: string) -> string {
++    in_force().buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
++    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
++    real_prelude_listed()
++    listed_from(["src/main.av", main]).last()!
++}
++
+ spec "code hash — answered by the program" {
+     then "a declared fn's hash is answered as text" {
+         same(
+@@ -178,6 +213,28 @@ spec "code hash — answered by the program" {
+             "alike apart apart",
+         )
+     }
++    then "two fns one calls in turn hash apart where what each does is swapped" {
++        let pair = (a: int, b: int) -> "fn a() -> int { ${a} }\n\nfn b() -> int { ${b} }\n\nfn f() -> int { a() * 10 + b() }\n\nlet h = code_hash(f)\n"
++        same("${alike(pair(1, 2), pair(1, 2))} ${alike(pair(1, 2), pair(2, 1))}", "alike apart")
++    }
++    then "an edit far down a long cycle moves the hash, and a rename there moves nothing" {
++        let ring = (n: int, last: string, does: int) -> {
++            let name = (i: int) -> if i == n - 1 { last } else { "f${i}" }
++            let fns = ["fn ${name(i)}(n: int) -> int { if n == 0 { ${if i == n - 1 { does } else { 0 }} } else { ${name((i + 1) % n)}(n - 1) } }" for i in 0..n]
++            "${fns.join("\n\n")}\n\nlet h = code_hash(f0)\n"
++        }
++        same(
++            "${alike(ring(30, "z", 5), ring(30, "y", 5))} ${alike(ring(30, "z", 5), ring(30, "z", 6))}",
++            "alike apart",
++        )
++    }
++    then "an edit of a body that names what it named works out no order again, and answers as a fresh program does" {
++        let text = (does: string) -> "use @std.meta.{code_hash}\n\nfn g() -> int { ${does} }\n\nfn k() -> int { 4 }\n\nfn f() -> int { g() }\n\nlet h = code_hash(f)\nlet j = code_hash(k)\n"
++        same(
++            "${edited(text("1"), text("2"))} | ${edited(text("1"), text("k()"))}",
++            "moved, as fresh, orders 0, hashes 1 | moved, as fresh, orders 1, hashes 1",
++        )
++    }
+     then "what asks a hash stays as it was where the hash moves, calling it by name" {
+         let was = asking("1")
+         let now = asking("2")

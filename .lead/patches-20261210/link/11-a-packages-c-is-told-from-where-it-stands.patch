@@ -1,0 +1,440 @@
+diff --git a/packages/std-c/src/header.av b/packages/std-c/src/header.av
+index 600f0e6..fe43e9f 100644
+--- a/packages/std-c/src/header.av
++++ b/packages/std-c/src/header.av
+@@ -9,13 +9,13 @@
+ //! THE DATA MODEL IS THE TARGET'S, AS CLANG SAYS IT (`-dM -E`), never a table's: wasm32's `long` is 32
+ //! bits and aarch64 Linux's `char` is unsigned.
+ use @std.engine.engine.{engine, not_kept}
+-use @std.engine.files.{file_octets, file_text}
++use @std.engine.files.{file_text}
+ use @std.engine.marks.{question}
+ use @std.text.{parse_int}
+ use clang.{Ask, Clang}
+ use declared.{CDecl, DataModel, PROBE_MARK, c_decls, lp64, probes}
+ use package.{CPackage}
+-use named.{before, located, rooted}
++use named.{named_read}
+ use refusal.{CRefusal, faults}
+ use way.{CWay}
+ 
+@@ -63,9 +63,7 @@ fn header_read(package: CPackage, word: string, names: List<string>) -> Result<
+             },
+             word,
+         )?
+-    for path in included(said.err).map(rooted(root, it)) {
+-        for p in [path].concat(before(handed.dirs, path)) { let _ = file_octets(located(package.place(), root, way, p)) }
+-    }
++    named_read(package.place(), root, way, handed.dirs, included(said.err))
+     let error = own_error(said.err, handed.own_lines)?.replace("<stdin>", word)
+     if error != null { fail CRefusal.Refused(word, faults(error!), error!) }
+     .Ok(c_decls(said.out, data_model(CWay { target: way.target, clang: way.clang })))
+diff --git a/packages/std-c/src/named.av b/packages/std-c/src/named.av
+index 047839c..d030284 100644
+--- a/packages/std-c/src/named.av
++++ b/packages/std-c/src/named.av
+@@ -1,25 +1,44 @@
+-//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: a file of the package, or under one of its own include
+-//! directories, is the package's — the same question on every checkout — and any other is the machine's. A place
++//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: one the package reaches by a path of its own — in itself, by
++//! an include directory it names from where it stands, or by climbing out of either — is told from the package, so every
++//! checkout asks the same and reads its own; any other is the machine's. A place
+ //! searched before a file was found is read too, holding nothing: a header that comes to stand there is the one the
+ //! next compile finds.
+-use @std.engine.files.{EngineLocation, EnginePlace}
++use @std.engine.files.{EngineLocation, EnginePlace, file_octets}
+ use @std.path.{is_absolute, joined_path, normalized, under_dir}
+ use way.{CWay}
+ 
+-/// The file at `path` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
+-export fn located(own: EnginePlace, root: string, way: CWay, path: string) -> EngineLocation {
+-    if under_dir(path, root) { return own.at(path.substring(root.length + 1, path.length)) }
+-    for d in way.include {
+-        if is_absolute(d) { continue }
+-        let dir = normalized(joined_path(root, d))
+-        if under_dir(path, dir) { return own.at(joined_path(d, path.substring(dir.length + 1, path.length))) }
+-    }
+-    EnginePlace.Machine.at(path)
++/// Each file clang named, `named` as it spelled them, read as the engine reads it, and each place in `dirs` searched before
++/// one was found: of the place `own` standing at `root` and compiled `way`.
++export fn named_read(
++    own: EnginePlace,
++    root: string,
++    way: CWay,
++    dirs: List<string>,
++    named: List<string>,
++) { for n in named { for p in [n].concat(before(dirs, rooted(root, n))) { let _ = file_octets(located(own, root, way, p)) } } }
++
++/// The file clang spells `named` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
++fn located(own: EnginePlace, root: string, way: CWay, named: string) -> EngineLocation {
++    let path = rooted(root, named)
++    let dirs = [root]
++        .concat([normalized(joined_path(root, d)) for d in way.include if !is_absolute(d)])
++    let package = if !is_absolute(named) || dirs.any(under_dir(named, it)) { own.package() } else { null }
++    if package == null { EnginePlace.Machine.at(path) } else { from_package(package!, root, path) }
++}
++
++/// The file at `path` told from the package `name`, which stands at `root`.
++fn from_package(name: string, root: string, path: string) -> EngineLocation {
++    let here = root.split("/")
++    let there = path.split("/")
++    let shared = (0..here.length).find((i) -> there.get(i) != here[i]) ?? here.length
++    let up = here.length - shared
++    let place = if up == 0 { EnginePlace.Package(name) } else { EnginePlace.Above(name, up) }
++    place.at(there.drop(shared).join("/"))
+ }
+ 
+ /// Where the file at `path` would have been found before where it was, `dirs` searched in order. One that
+ /// stands in a directory and in another of them has been looked for by either name.
+-export fn before(dirs: List<string>, path: string) -> List<string> {
++fn before(dirs: List<string>, path: string) -> List<string> {
+     [joined_path(e, path.substring(d.length + 1, path.length)) for i, d in dirs if under_dir(path, d) for e in dirs.take(i)]
+ }
+ 
+@@ -38,4 +57,4 @@ export fn named_by_rule(rule: string) -> List<string> {
+ }
+ 
+ /// A path clang names, where it stands, clang run in `root`.
+-export fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }
++fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }
+diff --git a/packages/std-c/src/object.av b/packages/std-c/src/object.av
+index 838aab2..0fd63d0 100644
+--- a/packages/std-c/src/object.av
++++ b/packages/std-c/src/object.av
+@@ -3,7 +3,6 @@
+ //! and an edit of one it does not include asks nothing. The object is a blob of the engine's store, so every checkout
+ //! asking the same question over one store is answered the same object, and none compiles it twice.
+ use @std.engine.engine.{engine, in_force, not_kept}
+-use @std.engine.files.{file_octets}
+ use @std.engine.hash.{EngineHash, hash_of_words}
+ use @std.engine.marks.{question}
+ use @std.meta.{sealed}
+@@ -13,7 +12,7 @@ use clang.{Ask, Clang, Said}
+ use @std.process.at_once.{processes_at_once}
+ use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again, taken_text}
+ use @std.engine.drafts.{draft_of}
+-use named.{before, located, named_by_rule, rooted}
++use named.{named_by_rule, named_read}
+ use refusal.{CRefusal, refused}
+ use unit.{CUnit}
+ 
+@@ -84,7 +83,13 @@ fn compiled(unit: CUnit) -> Result<CObject, CRefusal> {
+         fail fault!
+     }
+     let object = object_of(kept_draft(draft)?)
+-    unit.read(root, named_by_rule(rule!).map(rooted(root, it)))
++    named_read(
++        unit.file.place,
++        root,
++        unit.way,
++        unit.way.searched(root, unit.path()),
++        named_by_rule(rule!),
++    )
+     object
+ }
+ 
+@@ -96,14 +101,6 @@ fn faulted(said: Result<Said, CRefusal>, rule: string?, file: string) -> CRefusa
+     }
+ }
+ 
+-impl CUnit {
+-    /// Each file at `paths` read as the engine reads it, and each place searched before one was found.
+-    fn read(root: string, paths: List<string>) {
+-        let dirs = self.way.searched(root, self.path())
+-        for p in paths.concat([b for p in paths for b in before(dirs, p)]) { let _ = file_octets(located(self.file.place, root, self.way, p)) }
+-    }
+-}
+-
+ /// The words that have clang say where and what, and draw nothing.
+ const PLAIN = ["-fno-caret-diagnostics", "-fno-color-diagnostics"]
+ 
+diff --git a/packages/std-c/src/tests/object_spec.av b/packages/std-c/src/tests/object_spec.av
+index b0a0a3c..7d00649 100644
+--- a/packages/std-c/src/tests/object_spec.av
++++ b/packages/std-c/src/tests/object_spec.av
+@@ -299,6 +299,29 @@ spec "c/object — what a name means where it stands" {
+             p.built_as(way, "${p.at}/far/there").made.length == 1 &&
+                 (read_text("${p.at}/far/compiled") catch "x") == ""
+         }
++        then "its C differing, it is compiled, however the place it stands in is spelled" {
++            let p = of("spelled", "f\n")
++            let _ = p.built_as(p.way(), "${p.at}/src/..")
++            p.writes("there/src/c/a.c", "g\n")
++            made(p, p.built_as(p.way(), "${p.at}/there/src/.."), "g", 1)
++        }
++        then "its C differing, it is compiled where a link leads to it" {
++            let p = of("linked", "f\n")
++            let _ = p.built()
++            p.writes("there/src/c/a.c", "g\n")
++            let _ = ran("ln", ["-s", "${p.at}/there", "${p.at}/link"])
++            made(p, p.built_as(p.way(), "${p.at}/link/src/.."), "g", 1)
++        }
++        then "a header of an include directory outside it differing, it is compiled" {
++            let p = of("beside", "#include <z.h>\nf\n")
++            p.writes("shared/z.h", "Z\n")
++            let way = p.way() with { include: ["../shared"] }
++            p.writes("one/src/c/a.c", "#include <z.h>\nf\n")
++            let _ = p.built_as(way, "${p.at}/one")
++            p.writes("far/two/src/c/a.c", "#include <z.h>\nf\n")
++            p.writes("far/shared/z.h", "Y\n")
++            p.holds(p.built_as(way, "${p.at}/far/two")) == "Y f"
++        }
+         then "with a header that differs, it is compiled" {
+             let p = asking("differs", "H")
+             let _ = p.built()
+diff --git a/packages/std-engine/src/files.av b/packages/std-engine/src/files.av
+index 670562a..ad9915d 100644
+--- a/packages/std-engine/src/files.av
++++ b/packages/std-engine/src/files.av
+@@ -5,13 +5,16 @@
+ //! finds the stamp unmoved reads nothing.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+-use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, stamp}
++use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, real_path, stamp}
+ use @std.meta.{code_hash}
++use @std.path.{normalized}
+ 
+ /// Where files lie: a package, wherever this machine places it, or the machine's own file system.
+ @Encoded
+ export enum EnginePlace {
+     Package(name: string)
++    /// The directory `up` above where a package stands: what it reads beyond itself by a path of its own.
++    Above(name: string, up: int)
+     Machine
+ }
+ 
+@@ -19,9 +22,9 @@ impl EnginePlace {
+     /// `path` in this place: from the package's root, empty for the root itself; on the machine, absolute.
+     fn at(path: string) -> EngineLocation { EngineLocation { place: self, path: path } }
+ 
+-    /// The package this place is; none for the machine.
++    /// The package this place is, or is told from; none for the machine.
+     fn package() -> string? {
+-        match self { .Package(name) -> name, .Machine -> null }
++        match self { .Package(name) or .Above(name, _) -> name, .Machine -> null }
+     }
+ }
+ 
+@@ -32,7 +35,11 @@ export type EngineLocation = { place: EnginePlace, path: string }
+ impl EngineLocation {
+     /// The location as a reader reads it: a package's path after its name, the machine's path as it stands.
+     fn spelled() -> string {
+-        match self.place { .Package(name) -> "${name}/${self.path}", .Machine -> self.path }
++        match self.place {
++            .Package(name) -> "${name}/${self.path}",
++            .Above(name, up) -> "${name}/${[".." for _q in 0..up].join("/")}/${self.path}",
++            .Machine -> self.path,
++        }
+     }
+ }
+ 
+@@ -193,9 +200,11 @@ impl Engine {
+     /// The directory at `at` listed from the disk again.
+     fn unlisted(at: EngineLocation) { self.unset(located_question(DIR_LISTING, at)) }
+ 
+-    /// `package` lies in `dir` on this machine: where it lay elsewhere, every input read from it is moved; where it lay
+-    /// nowhere, each input read while it did — which found nothing, and was stamped by nothing — is.
+-    fn place(package: string, dir: string) {
++    /// `package` lies in the directory `at` names on this machine, however it is spelled or linked to: where it lay
++    /// elsewhere, every input read from it is moved; where it lay nowhere, each input read while it did — which found
++    /// nothing, and was stamped by nothing — is.
++    fn place(package: string, at: string) {
++        let dir = real_path(at) ?? normalized(at)
+         let was = self.places.get().get(package)
+         self.places.put(package, dir)
+         if was == dir { return }
+@@ -218,7 +227,7 @@ impl Engine {
+     fn input_in(key: EngineHash, package: string) -> bool {
+         let bytes? = self.store.blob(key) else { return false }
+         let at? = located(EngineQuestion.from_saved(bytes)?.arguments ?? "".bytes()) else { return false }
+-        at.place == EnginePlace.Package(package)
++        at.place.package() == package
+     }
+ 
+     /// `package` is RESOLVED BY CONTENT, as `by` names it — a released std, a dependency at its digest: DURABLE. Its files
+@@ -240,14 +249,14 @@ impl Engine {
+         stamp(path)
+     }
+ 
+-    /// The pin what stands at `at` rests on, spelled with its package; none unpinned, and none on the machine.
++    /// The pin what stands at `at` rests on, spelled with its package; none unpinned, and none beyond a package.
+     fn pin_of(at: EngineLocation) -> string? {
+         match at.place {
+             .Package(name) -> {
+                 let by? = self.pins.get().get(name) else { return null }
+                 self.pin_spelled(name, by)
+             },
+-            .Machine -> null,
++            .Above(_, _) or .Machine -> null,
+         }
+     }
+ 
+@@ -263,6 +272,12 @@ impl Engine {
+                 if climbs(at.path) { return null }
+                 if at.path.is_empty() { dir } else { "${dir}/${at.path}" }
+             },
++            .Above(name, up) -> {
++                let dir? = self.places.get().get(name) else { return null }
++                if climbs(at.path) { return null }
++                let segments = dir.split("/")
++                if up >= segments.length { null } else { "${segments.take(segments.length - up).join("/")}/${at.path}" }
++            },
+             .Machine -> if at.path.starts_with("/") { at.path } else { null },
+         }
+     }
+diff --git a/packages/std-engine/src/tests/places_spec.av b/packages/std-engine/src/tests/places_spec.av
+index 2cea8e4..88e4a47 100644
+--- a/packages/std-engine/src/tests/places_spec.av
++++ b/packages/std-engine/src/tests/places_spec.av
+@@ -15,6 +15,7 @@ use @std.io.{
+     write_bytes,
+     write_text,
+ }
++use @std.process.{cmd, tool}
+ use @std.test.{same}
+ use @std.time.{ms, now_ms, sleep}
+ 
+@@ -261,6 +262,33 @@ spec "places — attacks" {
+         written("${run_base()}/climb/src", "x.txt", "apple")
+         same(cleared(package_text("${run_base()}/climb", "../outside.txt")), "none")
+     }
++    then "a package stands in one directory, however it is spelled or linked to" {
++        written("${run_base()}/spelled/src", "x.txt", "apple")
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let made = linked("${run_base()}/spelled", "${run_base()}/linked")
++        let lies = (at: string) -> {
++            ctx.engine.place("p", "${run_base()}/${at}")
++            ctx.engine.on_disk(EnginePlace.Package("p").at("src/x.txt")) ?? "none"
++        }
++        let plain = lies("spelled")
++        made &&
++            plain.ends_with("/spelled/src/x.txt") &&
++            lies("spelled/src/..") == plain &&
++            lies("linked") == plain
++    }
++    then "a directory above a package is told from where the package stands, and nothing climbs from it" {
++        written("${run_base()}/one/shared", "x.txt", "apple")
++        written("${run_base()}/two/shared", "x.txt", "berry")
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let above = EnginePlace.Above("p", 1)
++        ctx.engine.place("p", "${run_base()}/one/lib")
++        let first = file_text(above.at("shared/x.txt")) ?? "none"
++        ctx.engine.place("p", "${run_base()}/two/lib")
++        let second = file_text(above.at("shared/x.txt")) ?? "none"
++        let beyond = file_text(above.at("../two/shared/x.txt")) ?? "none"
++        let past = file_text(EnginePlace.Above("p", 90).at("x.txt")) ?? "none"
++        same("${first} ${second} ${beyond} ${past}", "apple berry none none")
++    }
+     then "an empty path names the package's root: no text, its entries listed" {
+         let root = "${run_base()}/rooted"
+         written("${root}/src", "x.txt", "apple")
+@@ -312,3 +340,8 @@ spec "files — octets" {
+         )
+     }
+ }
++
++/// Whether a link to the directory `to` was made at `at`.
++fn linked(to: string, at: string) -> bool {
++    match tool("ln") { .Ok(ln) -> cmd(ln, ["-s", to, at]).outcome() is .Ok, .Err(_) -> false }
++}
+diff --git a/packages/std-io/src/c/std_io.c b/packages/std-io/src/c/std_io.c
+index 223ddcb..c3fa160 100644
+--- a/packages/std-io/src/c/std_io.c
++++ b/packages/std-io/src/c/std_io.c
+@@ -1,14 +1,16 @@
+ /* @std/io's OWN C — opening, standing, making, removing, and the two
+    halves of a durable write. Every entry point answers an int: a
+-   status, a descriptor, a handle, a kind, or a NEGATIVE errno. No
+-   text and no bytes cross here; a file's contents ride the runtime's
+-   descriptor rows, which are the only door that mints a managed box
++   status, a descriptor, a handle, a kind, or a NEGATIVE errno, but a
++   path the host resolved, which is copied as it crosses; a file's contents
++   ride the runtime's descriptor rows, which are the only door that mints
++   a managed box
+    (docs/2026_09_07_PACKAGE_C_STANDARD.md §2.5).  */
+ 
+ #include <stdint.h>
+ #include <string.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+@@ -71,6 +73,15 @@ int64_t avra_io_stamp(const char* path) {
+     return h == 0 ? 1 : (int64_t)h;
+ }
+ 
++/* The path `path` names with every link on it followed and every `.` and `..` folded: this thread's, until its next call.
++   None where nothing stands there. */
++const char* avra_io_real(const char* path) {
++    static _Thread_local char at[PATH_MAX];
++    return realpath(path, at);
++}
++
++int64_t avra_io_real_len(const char* at) { return (int64_t)strlen(at); }
++
+ /* A FILE'S IDENTITY: its size, times, inode and device as one number,
+  * 0 for a path that is no regular file. No youth window: it tells files
+  * apart, never versions of one, so it answers only for a file never
+diff --git a/packages/std-io/src/io.av b/packages/std-io/src/io.av
+index d1465ea..23408d7 100644
+--- a/packages/std-io/src/io.av
++++ b/packages/std-io/src/io.av
+@@ -15,8 +15,8 @@ use @std.errors.{Error, ErrorInfo, info}
+ use @std.text.{from_codepoints, nul_at, parse_int}
+ 
+ // THIS PACKAGE'S OWN C (src/c/std_io.c) — every one answers an int: a
+-// status, a descriptor, a handle, a kind, or a negative errno. No text
+-// and no bytes cross here.
++// status, a descriptor, a handle, a kind, or a negative errno — but a path
++// the host resolved, copied as it crosses.
+ extern fn avra_io_kind(path: string) -> int
+ extern fn avra_io_link_kind(path: string) -> int
+ extern fn avra_io_open(path: string) -> int
+@@ -25,6 +25,9 @@ extern fn avra_io_offset(fd: int) -> int
+ extern fn avra_trap(message: string)
+ extern fn avra_io_stamp(path: string) -> int
+ extern fn avra_io_identity(path: string) -> int
++extern fn avra_io_real(path: string) -> ptr?
++extern fn avra_io_real_len(at: ptr) -> int
++extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
+ extern fn avra_io_close(fd: int) -> int
+ extern fn avra_io_mkdir(path: string) -> int
+ extern fn avra_io_remove(path: string) -> int
+@@ -194,6 +197,13 @@ export fn identity(path: string) -> int? {
+     if s <= 0 { null } else { s }
+ }
+ 
++/// The one path of what stands at `path`: absolute, every link on it followed, every `.` and `..` folded — null where
++/// nothing stands.
++export fn real_path(path: string) -> string? {
++    let at? = avra_io_real(one_path(path) catch "") else { return null }
++    avra_bytes_adopted(at, avra_io_real_len(at)).text()
++}
++
+ /// Whether anything stands at the path — one the host will not
+ /// describe counts as absent.
+ export fn exists(path: string) -> bool {
+diff --git a/packages/std-avra/src/tests/packages_spec.av b/packages/std-avra/src/tests/packages_spec.av
+index f44b629..3be3fd1 100644
+--- a/packages/std-avra/src/tests/packages_spec.av
++++ b/packages/std-avra/src/tests/packages_spec.av
+@@ -5,6 +5,7 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
++use @std.io.{real_path}
+ use @std.syntax.{head_named}
+ use @std.test.{same}
+ use items.{AvraSymbol}
+@@ -388,7 +389,7 @@ spec "program — a package reaches its dependencies" {
+     }
+     then "a dependency placed elsewhere before is placed again where this run reaches it" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+-        same(reached_over_stale(), "witness/across/lib")
++        same(reached_over_stale(), real_path("witness/across/lib") ?? "none")
+     }
+ }
+ 

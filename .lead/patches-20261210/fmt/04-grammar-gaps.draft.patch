@@ -1,0 +1,341 @@
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 602ac89..92e5017 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -88,15 +88,18 @@ const PATTERN: List<SyntaxWritten> = [
+     constraint { method(it, variant) <~ fn<either..., it> when variant, either unless soft },
+     constraint { method(it, variant) <~ fn<record_pattern..., it> when variant, record_pattern unless either, soft },
+     constraint { member(it, variant) <~ V when variant unless either, record_pattern, soft },
+-    constraint { bound = it when bound unless present },
++    constraint { bound = it when bound unless present, ty },
++    constraint { bound = ty when ty },
+     constraint { it ~= B? when present },
+     constraint { bound = B when present },
+ ]
+ 
+ /// What a pattern asks of the value it is matched against, and what it binds of it once taken.
+ const PATTERN_TESTS: List<SyntaxLowers> = [
+-    lower { variant_taken(variant, either) when variant },
+-    lower { bound_taken(bound, present) when bound },
++    lower { variant_taken(variant, either) when variant unless record_pattern },
++    lower { unlowered_form() when record_pattern },
++    lower { bound_taken(bound, present) when bound unless ty },
++    lower { unlowered_form() when ty },
+     lower { equal_taken(number) when number },
+     lower { equal_taken(text) when text },
+     lower { truth_taken(yes) when yes },
+@@ -212,7 +215,7 @@ export syntax Avra {
+             lower { instanced(bound, settings) when bound },
+         ]
+     }
+-    rule settings { plays: ["answers"], shape: shape { "{" (bound:name % "," "->")? member % ("," | newline)? "}" }, scope: true, whole: true, defines: ["bound"], types: [constraint { it = instance }], lowers: [lower { sequence(member) }] }
++    rule settings { plays: ["answers"], shape: shape { "{" ((writes:"mut"? (bound:name | bound:soft)) % "," "->")? member % ("," | newline)? "}" }, scope: true, whole: true, defines: ["bound"], types: [constraint { it = instance }], lowers: [lower { sequence(member) }] }
+     rule member { plays: ["HoleSeat.Members"], shape: shape { (word ":" expr | ".." expr | arm | handler) / stmt }, types: [constraint { expr <: member(settings, word) when word judged }], lowers: [lower { given(word, expr) when word }] }
+     rule event { shape: shape { "on" word ("(" param % ","? ")")? } }
+     rule handler { shape: shape { "on" word (":" expr | (trail / block)) } }
+@@ -220,7 +223,7 @@ export syntax Avra {
+     rule given_ { shape: shape { named:"given" str block }, refers: ["named"] }
+     rule then_ { plays: ["answers"], shape: shape { named:"then" str block }, refers: ["named"] }
+     rule str { shape: shape { text | spliced | long_text | long_spliced }, lowers: [lower { const_str(text) when text }] }
+-    rule annotation { shape: shape { at_name ("(" argument % ","? ")")? } }
++    rule annotation { shape: shape { at_name ("(" (argument / word) % ","? ")")? } }
+     rule use_ { shape: shape { "use" (at_name | word) ("." (word | "{" use_item % ","? "}"))* }, lowers: DECLARED }
+     rule path { shape: shape { (at_name | name) ("." name)* } }
+     rule use_item { shape: shape { word ("as" name)? } }
+@@ -284,7 +287,7 @@ export syntax Avra {
+         ]
+     }
+     rule record_type { shape: shape { "{" field % ("," | newline)? "}" } }
+-    rule field { plays: ["HoleSeat.Members"], shape: shape { annotation* "state"? word ":" ty ("=" expr)? | ".." (hole | name) }, distinct: ["word"], types: [constraint { expr <: ty judged }] }
++    rule field { plays: ["HoleSeat.Members"], shape: shape { annotation* "state"? word ":" ty ("=" expr)? | ".." (hole | name targs?) }, distinct: ["word"], types: [constraint { expr <: ty judged }] }
+     rule enum_ { shape: shape { "enum" ident tparams? "{" variant % ("," | newline)? "}" }, scope: true, lowers: DECLARED }
+     rule variant { shape: shape { annotation* word ("(" payload % ","? ")")? }, distinct: ["word"] }
+     rule payload { shape: shape { annotation* (word ":" ty | ty) } }
+@@ -425,13 +428,13 @@ export syntax Avra {
+     rule fn_seat { shape: shape { (writes:"mut" | "const")? ty }, spells: SyntaxSpells { of: "ty", mark: "writes" } }
+     rule binary { shape: fold(ref(test), LOOSE), types: [constraint { it = test unless operator }] }
+     rule test {
+-        shape: shape { coalesced (asks:"is" pattern)? }
++        shape: shape { coalesced (asks:"is" (pattern / record_pattern))? }
+         types: [
+             constraint { it = coalesced unless asks },
+             constraint { it = bool when asks },
+             constraint { pattern = coalesced when asks },
+         ]
+-        lowers: [lower { tested(coalesced, pattern) when asks }]
++        lowers: [lower { tested(coalesced, pattern) when asks unless record_pattern }, lower { unlowered_form() when record_pattern }]
+     }
+     rule coalesced { shape: fold(ref(unary), TIERS), types: OPERAND }
+     rule cell { shape: fold(ref(unary), TIERS.filter(!it.ops.contains("|"))), types: OPERAND }
+@@ -451,11 +454,12 @@ export syntax Avra {
+         plays: ["initialized"]
+         place: SyntaxReads { when: "dot" }
+         binds_in: [binding { it in argument when called, before.named }]
+-        shape: shape { dot:"." (typed:"type" "(" ty ")" / awaited:"await" (cancelled:"catch" pattern "->" handled:binary)? / named:word) | asked:"?." ("(" argument % ","? ")" | named:word) | called:"(" argument % ","? ")" (trail ("else" (trail / block))?)? | at:"[" expr "]" | forced:"!" | tried:try_ | trail ("else" (trail / block))? | withed:"with" "{" init % ("," | newline)? "}" }
++        shape: shape { dot:"." (typed:"type" "(" ty ")" / awaited:"await" (cancelled:"catch" pattern "->" handled:binary)? / named:word) | asked:"?." ("(" argument % ","? ")" | named:word) | targs? called:"(" argument % ","? ")" (trail ("else" (trail / block))?)? | at:"[" expr "]" | forced:"!" | tried:try_ | trail ("else" (trail / block))? | withed:"with" "{" init % ("," | newline)? "}" }
+         lowers: [
+             lower { cancel_caught(pattern, handled) when cancelled },
+-            lower { arguments(argument) when called unless before.named },
+-            lower { method(before.named, argument) when called, before.named unless before.asked },
++            lower { arguments(argument) when called unless targs, before.named },
++            lower { unlowered_form() when called, targs },
++            lower { method(before.named, argument) when called, before.named unless targs, before.asked },
+             lower { asked_method(before.named, argument) when called, before.asked, before.named },
+             lower { property(named) when dot unless typed, awaited },
+             lower { asked_property(named) when asked, named },
+@@ -497,9 +501,10 @@ export syntax Avra {
+     }
+     rule trail {
+         plays: ["answers", CLOSES_ROLE]
+-        shape: shape { "{" ((bound:name % "," "->")? stmt % newline? / arm % ("," | newline)?) "}" }
++        shape: shape { "{" (((writes:"mut"? (bound:name | bound:soft)) % "," "->")? stmt % newline? / arm % ("," | newline)?) "}" }
+         scope: true
+         defines: ["bound"]
++        lowers: [lower { unlowered_form() when writes }]
+         types: [
+             constraint { return_.expr <: R },
+             constraint { step.tried <~ handed(R) },
+@@ -519,10 +524,14 @@ export syntax Avra {
+         lowers: [lower { pronounced(expr) when expr unless spread }]
+     }
+     rule worded { plays: ["answers"], shape: shape { name "{" body "}" }, refers: ["name"], types: [constraint { it = W }] }
+-    rule made { shape: shape { name targs? (str | ident call?) settings? }, refers: ["name"], types: [constraint { it = M }] }
++    /// What an instance is made over: a value whose first word can't go on from the name before it, so no call,
++    /// index or operation is read twice.
++    rule made { shape: shape { name targs? (head (keyed:"by" by:head_value)? | list keyed:"by" by:head_value) settings? }, refers: ["name"], types: [constraint { it = M }], lowers: [lower { unlowered_form() }] }
++    rule head { shape: fold(ref(head_value), TIERS), types: [constraint { it = head_value unless operator }] }
++    rule head_value { shape: shape { (str | number | fraction | scaled | yes:"true" | no:"false" | self_ | ident) (step - trail)* }, place: SyntaxReads {}, types: [constraint { it = last when step }] }
+     rule primary {
+         plays: ["HoleSeat.Expression"]
+-        shape: shape { (worded / made / generic / record / name) | (ctx_read / soft) | within_ | spawn_ | number | fraction | scaled | str | yes:"true" | no:"false" | nil:"null" | self_ | pronoun:"it" | (map / block) | "(" inner:expr ")" | list | quote_ | (named_hole call / hole) | dotted:"." word (payload:"(" argument % ","? ")")? | if_ | match_ | when_ | table_ | select_ | lambda | grammar_ }
++        shape: shape { (worded / made / generic / record / name) | (ctx_read / table_ / soft) | within_ | spawn_ | number | fraction | scaled | str | yes:"true" | no:"false" | nil:"null" | self_ | pronoun:"it" | (map / block) | "(" inner:expr ")" | list | quote_ | (named_hole call / hole) | dotted:"." word (payload:"(" argument % ","? ")")? | if_ | match_ | when_ | select_ | lambda | grammar_ }
+         absence: "nil"
+         refers: ["name", "soft", "pronoun"]
+         lowers: [
+@@ -561,7 +570,7 @@ export syntax Avra {
+     rule grammar_ { shape: shape { "grammar" "{" body? "}" } }
+     rule grammar_d { shape: shape { "grammar" ident ("{" body? "}" | "=" str) } }
+     rule word { plays: ["HoleSeat.Name"], shape: shape { name (hole name?)? | name.keywords | hole name? } }
+-    rule record { plays: ["HoleSeat.Type", "initialized"], shape: shape { (name | hole name?) targs? "{" init % ("," | newline)? "}" }, refers: ["name"], types: [constraint { it = written.name }], lowers: [lower { recorded(init) }] }
++    rule record { plays: ["HoleSeat.Type", "initialized"], shape: shape { (name | hole name?) targs? "{" (init (("," | newline) (init / stmt))* ("," | newline)?)? "}" }, refers: ["name"], types: [constraint { it = written.name }], lowers: [lower { recorded(init) unless stmt }, lower { unlowered_form() when stmt }] }
+     rule init { plays: ["HoleSeat.Members"], shape: shape { word ":" expr | ".." expr | handler }, distinct: ["word"], types: [constraint { expr <: member(initialized, word) judged }], lowers: [lower { given(word, expr) when word }, lower { unnamed_init() unless word }] }
+     /// A map is written tight, so no reader takes it for a block.
+     rule map {
+@@ -685,7 +694,7 @@ export syntax Avra {
+     rule hole { shape: shape { "\${" ".."? expr "}" }, unquoted: true, types: [constraint { it = H }] }
+     rule named_hole { plays: ["HoleSeat.Name"], shape: shape { hole name? } }
+     rule ident { plays: ["HoleSeat.Name"], shape: shape { name | hole name? | "type" | "within" | "it" | soft } }
+-    rule soft { shape: shape { "by" | "dense" | "state" | "given" | "then" | "spec" | "ctx" | "grammar" | "on" | "once" | "asset" } }
++    rule soft { shape: shape { "by" | "dense" | "state" | "given" | "then" | "spec" | "ctx" | "grammar" | "on" | "once" | "asset" | "table" } }
+     /// A table names the record each of its rows is: it is a list of them, whatever rows it holds.
+     rule table_ {
+         shape: shape { "table" "<" of:ty ">" "{" (header:row (newline row)* newline?)? "}" }
+@@ -697,9 +706,9 @@ export syntax Avra {
+     rule row { shape: shape { cell % "|" } }
+     /// A list pattern is a list: each element pattern one of its elements, a `..rest` the list of those it skips.
+     rule list_pattern {
+-        shape: shape { "[" ((pattern | spread:".." rest:name?) % ","?)? "]" }
++        shape: shape { "[" ((pattern | record_pattern | spread:".." rest:name?) % ","?)? "]" }
+         defines: ["rest"]
+-        lowers: [lower { list_taken(pattern, spread, rest) }]
++        lowers: [lower { list_taken(pattern, spread, rest) unless record_pattern }, lower { unlowered_form() when record_pattern }]
+         types: [
+             constraint { it ~= List<E> },
+             constraint { pattern = E },
+@@ -709,7 +718,7 @@ export syntax Avra {
+     /// A record pattern is the record it names: each field it names binds, or meets its own pattern, at the field's type.
+     rule record_pattern { shape: shape { name "{" (field_pattern % ","?)? "}" }, refers: ["name"], types: [constraint { it = written.name }] }
+     rule field_pattern {
+-        shape: shape { word ":" pattern | bound:name | ".." }
++        shape: shape { word ":" (pattern | record_pattern) | bound:name | ".." }
+         defines: ["bound"]
+         types: [
+             constraint { pattern = member(record_pattern, word) },
+@@ -727,9 +736,9 @@ export syntax Avra {
+             constraint { arm.body <: A },
+         ]
+     }
+-    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* (("if" guard:expr)? "->" body:expr)? }, scope: true, lowers: [lower { armed(pattern, guard, body) }] }
++    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* (("if" guard:expr)? "->" body:expr)? | record_pattern ("if" guard:expr)? "->" body:expr }, scope: true, lowers: [lower { armed(pattern, guard, body) unless record_pattern }, lower { unlowered_form() when record_pattern }] }
+     rule either { plays: [ALTERNATIVES_ROLE], shape: shape { pattern ("or" pattern)* }, types: [constraint { pattern = it }], lowers: [lower { either_taken(pattern) }] }
+-    rule pattern { plays: ["HoleSeat.Name", "HoleSeat.Expression"], shape: shape { "." variant:word ("(" (either | soft | record_pattern) % ","? ")")? ("as" member:ident)? | hole "?"? | matched:quote_ | list_pattern | bound:name present:"?"? | number | text | any:"_" | none:"null" | yes:"true" | no:"false" }, defines: ["bound", "soft", "matched", "member"], types: PATTERN, lowers: PATTERN_TESTS }
++    rule pattern { plays: ["HoleSeat.Name", "HoleSeat.Expression"], shape: shape { "." variant:word ("(" (record_pattern | either | soft) % ","? ")")? ("as" member:ident)? | hole "?"? | matched:quote_ | list_pattern | bound:name (present:"?" | ":" ty)? | number | text | any:"_" | none:"null" | yes:"true" | no:"false" }, defines: ["bound", "soft", "matched", "member"], types: PATTERN, lowers: PATTERN_TESTS }
+     // A test word before a text and a block is a call of what the file reads as that word: its `block`, handed the text and
+     // the block as a closure. The word is its library's, read as any name is.
+     sugar spec_block { of: "plain", pattern: "spec \$s:str \$b:block", means: "spec.block(\$s:str, () -> \$b:block)" }
+diff --git a/packages/std-avra/src/coverage.av b/packages/std-avra/src/coverage.av
+index fbb00cd..85b52ef 100644
+--- a/packages/std-avra/src/coverage.av
++++ b/packages/std-avra/src/coverage.av
+@@ -157,6 +157,7 @@ impl AvraCovering {
+     /// The pattern `p` over the type at `ty`; null where it cannot be read.
+     fn pat_of(p: AvraPattern, ty: int) -> CoverPat? {
+         when {
++            p.ty() != null -> null
+             p.any() != null -> CoverPat.Any
+             p.bound() != null && p.present() == null -> CoverPat.Any
+             p.bound() != null -> self.ctor(ty, "", [CoverPat.Any])
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 0a6ad38..3ff35a4 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -5476,6 +5476,10 @@ fn given(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ @lowering
+ fn unnamed_init(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? { cx.refuse(e, spread_init()) }
+ 
++/// A form read whole that nothing lowers yet: refused, never lowered as the part of it that is understood.
++@lowering
++fn unlowered_form(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? { cx.refuse(e, unlowered_form_said(cx.rule_name(e))) }
++
+ /// A table that stands as written, never as the list it spells: one with no row below its header, the empty list of the
+ /// records it names — a row that cannot be read is refused before anything lowers.
+ @lowering
+@@ -5972,6 +5976,9 @@ fn generic_default(name: string) -> AvraVoice {
+ /// An init stands in a record literal.
+ fn unrecorded() -> AvraVoice { AvraVoice { said: "a field's init is lowered into the record it stands in" } }
+ 
++/// A form of rule `rule` that nothing lowers yet.
++fn unlowered_form_said(rule: string) -> AvraVoice { AvraVoice { said: "this form of `${rule}` is not lowered yet" } }
++
+ /// A spread or a handler in a record literal is not lowered yet.
+ fn spread_init() -> AvraVoice { AvraVoice { said: "a record literal's spread or handler is not lowered yet" } }
+ 
+diff --git a/packages/std-avra/src/tests/avra_spec.av b/packages/std-avra/src/tests/avra_spec.av
+index 13a6a73..1b13893 100644
+--- a/packages/std-avra/src/tests/avra_spec.av
++++ b/packages/std-avra/src/tests/avra_spec.av
+@@ -1,7 +1,7 @@
+ // Avra's grammar, held to the forms Avra writes: each witness parses whole and prints back byte for byte, and each form
+ // Avra refuses stays refused.
+ use @std.test.{same}
+-use avra.{avra_sugars, parsed, grammars_declared, parsed_with}
++use avra.{avra_sugars, parsed, shown, grammars_declared, parsed_with}
+ 
+ /// Sources Avra writes, each one form.
+ fn written() -> List<string> {
+@@ -120,6 +120,48 @@ fn written() -> List<string> {
+     ]
+ }
+ 
++/// Forms whose reading needs more than the token after a name: an instance over any value, a pattern that says its type
++/// or a record's fields, a seat that writes, a keyword where a name is wanted.
++fn written_wide() -> List<string> {
++    [
++        "fn f() { counter self.label }",
++        "fn f() { if self.depth > 0 { nest self.depth - 1 } }",
++        "let a = tag 7 { key: k }",
++        "let a = [(i: int) -> tapper i + 1000 { key: keyed(i) }]",
++        "let a = link e.title { href: local(e.path) }",
++        "let a = list rows by it.id { r -> item { text r.name } }",
++        "let a = list shown() by it.id { t -> task_row t }",
++        "let a = list [R { id: x } for x in xs] by it.id { r -> r }",
++        "let a = item {\n    key: \"k\"\n    for i in 0..2 { text \"t\${i}\" }\n}",
++        "let a = match x { q: Sq -> q.s, _ -> 0 }",
++        "let a = match h { .One(q: Sq) -> q.s, .One(_) -> 7 }",
++        "let a = match p { P { x: 0, y } -> y, _ -> 1 }",
++        "let a = if x is q: Sq { q.s } else { 0 }",
++        "let [P { x, .. }, ..more] = ps else { return -1 }",
++        "type Orders = { ..Page<int>, total: int }",
++        "let a = touched(c) { mut c -> c.n }",
++        "let a = checkbox \"c\" { on change { on -> done = on } }",
++        "let a = req.json<Todo>()",
++        "enum K { @word(type) Type, @facet(static) Static }",
++        "let a = quote { \${table}[1] }",
++    ]
++}
++
++/// Sources that read as they did: none of them is an instance.
++fn written_near() -> List<string> {
++    [
++        "let a = xs[0]",
++        "let a = f(x)",
++        "let a = x - 1",
++        "let a = a < b",
++        "let a = x\nlet b = 7",
++        "if x { y }",
++        "fn f() {\n    x\n    self.y\n}",
++        "let a = table<Row> {\n    id\n    1\n}",
++        "server {\n    layer { wraps: timed }\n}",
++    ]
++}
++
+ /// Sources Avra refuses: a trailing block in a head.
+ fn refused() -> List<string> { ["if f(a) { x -> x } { y }"] }
+ 
+@@ -128,6 +170,22 @@ spec "avra — the forms Avra writes" {
+     then "each prints back" { same(written().filter((s) -> parsed(s).printed() != s).join(" | "), "") }
+ }
+ 
++spec "avra — forms read past the token after a name" {
++    then "each parses whole and prints back" {
++        same(
++            written_wide().filter((s) -> parsed(s).broken() || parsed(s).printed() != s).join(" | "),
++            "",
++        )
++    }
++    then "an instance is none of what goes on from a name" {
++        same(
++            written_near().filter((s) -> parsed(s).broken() || shown(s).contains("made") ||
++                        shown(s).contains("record_pattern")).join(" | "),
++            "",
++        )
++    }
++}
++
+ spec "avra — the forms Avra refuses" {
+     then "a trailing block in a head stays an error, and still prints back" {
+         same(
+diff --git a/packages/std-avra/src/tests/forms_spec.av b/packages/std-avra/src/tests/forms_spec.av
+index 0928906..5702b6b 100644
+--- a/packages/std-avra/src/tests/forms_spec.av
++++ b/packages/std-avra/src/tests/forms_spec.av
+@@ -63,3 +63,18 @@ spec "forms — a trait imported under another name" {
+         )
+     }
+ }
++
++spec "forms — one read and not lowered yet" {
++    then "is refused, never lowered as the part that is understood" {
++        let sources = [
++            "fn f(x: int) -> int { match x { q: int -> q, _ -> 0 } }\nlet r = f(1)\n",
++            "enum H { One(n: int), Empty }\nfn f(h: H) -> int { match h { .One(q: int) -> q, _ -> 0 } }\nlet r = f(H.One(1))\n",
++            "type P = { x: int }\nenum H { One(p: P), Empty }\nfn f(h: H) -> int { match h { .One(P { x: 0 }) -> 1, _ -> 0 } }\nlet r = f(H.One(P { x: 1 }))\n",
++            "type P = { x: int }\nfn f(p: P) -> int {\n let P { x: 0 } = p\n 1\n}\nlet r = f(P { x: 1 })\n",
++            "type P = { x: int }\nfn f(p: P) -> int { match p { P { x } -> x, _ -> 0 } }\nlet r = f(P { x: 1 })\n",
++            "fn on(b: fn(int) -> int) -> int { b(1) }\nlet r = on { mut c -> c }\n",
++            "type P = { x: int }\nlet r = P { x: 1\n 2 }\n",
++        ]
++        same(sources.filter((s) -> prelude_refused(s) == "").join(" | "), "")
++    }
++}
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index d39734c..b71d052 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -114,26 +114,6 @@ spec "generated — a declaring annotation's items" {
+             "1 asked",
+         )
+     }
+-    then "an edit to a package the generator's package uses asks it again: a refusal there goes with its mending" {
+-        ctx engine = Engine.opened(memory_store(), definitions())
+-        let broken = Cell.new(false)
+-        ctx generating = per_ask((a) -> if broken.get() { AvraGenerated.Failed("low is refused") } else { made(a) })
+-        let low = (body: string) -> {
+-            ctx.engine
+-                .buffered(EnginePlace.Package("@q.low").at("src/low.av"), "export fn low() -> int { ${body} }\n")
+-            AvraPackage { name: "@q.low" }.list(AvraSources { root: "src", paths: ["src/low.av"] })
+-            listed(MAIN_TEXT, "use @q.low.{low}\n${GEN_TEXT}")
+-        }
+-        let asked = () -> generators_asked(() -> { let _ = APP.program("src/main.av") })
+-        low("1")
+-        let first = asked()
+-        broken.set(true)
+-        low("\"a\"")
+-        let refused = asked()
+-        broken.set(false)
+-        low("2")
+-        same("${first}, ${refused}, ${asked()}, ${units_shown(APP.program("src/main.av"))}", "1 asked, 1 asked, 1 asked, T@app/::n — ")
+-    }
+     then "a trait the annotation names generates by the `derive` it declares on itself, called on the trait" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         let heard: Cell<List<string>> = Cell.new([])

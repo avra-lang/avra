@@ -1,0 +1,206 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 92d7aa8..a2900d7 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -3,7 +3,7 @@
+ //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
+ //! replaced or written over is linked again.
+ use @std.avra.items.{AvraPackageFile}
+-use @std.avra.package.{AvraPackage, MANIFEST}
++use @std.avra.package.{AvraPackage, MANIFEST, parts_at}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+ use @std.engine.encoding.{Encoded}
+@@ -65,7 +65,7 @@ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+     in_force()
+         .vouched(
+             () -> {
+-                me.made_ahead(entry)
++                me.made_ahead(parts_at(entry))
+                 true
+             },
+         )
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 60df45a..cf4d5fb 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -44,7 +44,7 @@ use meta_literal.{
+     site_literal,
+     site_types,
+ }
+-use package.{AvraPackage, AvraPart, part_of, parts_at}
++use package.{AvraPackage, AvraPart, part_of}
+ use types.{PRELUDE, module_of}
+ use walks.{walked}
+ 
+@@ -190,29 +190,28 @@ impl AvraPackage {
+     @question
+     fn made(file: AvraSourceFile) -> List<AvraGenerated> { self.asks(file).map(it.ask.made()) }
+ 
+-    /// The generators every file the program whose entry is this package's file at `entry` reads asks, worked out at
+-    /// once before any companion is read: asks are read from written files alone, so all are known first.
+-    fn made_ahead(entry: string) {
++    /// The generators every file a reader of the parts `parts` of this package reads asks, worked out at once before any
++    /// companion is read: asks are read from written files alone, so all are known first.
++    fn made_ahead(parts: List<AvraPart>) {
+         generated_ahead(
+-            [a.ask for p in self.reached_written(entry) for f in self.written_read(p, entry) for a in AvraPackage { name: p }.asks(f)],
++            [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f)],
+         )
+     }
+ 
+-    /// Each package the program whose entry is this package's file at `entry` reads, the prelude among them, reached
++    /// Each package a reader of the parts `parts` of this package reads, the prelude among them, reached
+     /// through the imports of the written files it reads of each.
+-    fn reached_written(entry: string) -> List<string> {
++    fn reached_written(parts: List<AvraPart>) -> List<string> {
+         walked(
+             [self.name, PRELUDE],
+-            (p) -> AvraPackage { name: p }.packages_imported(self.written_read(p, entry)),
++            (p) -> AvraPackage { name: p }.packages_imported(self.written_read(p, parts)),
+         )
+             .keys()
+     }
+ 
+-    /// The written files the program whose entry is this package's file at `entry` reads of the package `p`: the parts
+-    /// the entry reads of this one, another's files outside its tests.
+-    fn written_read(p: string, entry: string) -> List<AvraSourceFile> {
+-        let parts = if p == self.name { parts_at(entry) } else { [AvraPart.Package] }
+-        [f for part in parts for f in AvraPackage { name: p }.written_in(part)]
++    /// The written files a reader of the parts `parts` of this package reads of the package `p`: those parts of this one,
++    /// another's files outside its tests.
++    fn written_read(p: string, parts: List<AvraPart>) -> List<AvraSourceFile> {
++        [f for part in if p == self.name { parts } else { [AvraPart.Package] } for f in AvraPackage { name: p }.written_in(part)]
+     }
+ 
+     /// What this package's written files hold, as one print: it moves where a text or a path of them does.
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index b71d052..3db4a60 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -10,7 +10,7 @@ use @std.meta.{Decls, Directive, Node, Stmts, dedented}
+ use generated.{AvraGeneratorAsk, AvraGenerated, AvraRunner, generating, per_ask, tool_entry}
+ use items.{AvraGeneratorCall, AvraSymbol, avra_head}
+ use lowers.{AvraBuilt}
+-use package.{AvraPackage, AvraSources}
++use package.{AvraPackage, AvraPart, AvraSources}
+ 
+ const GEN: AvraPackage = AvraPackage { name: "@q.gen" }
+ 
+@@ -147,7 +147,7 @@ spec "generated — a declaring annotation's items" {
+     then "a guard, passing with or without a companion: with no runner, nothing is made and nothing is said" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         listed(MAIN_TEXT)
+-        same(APP.refused().map(it.voice.said).join(" / "), "")
++        same(APP.checked().map(it.voice.said).join(" / "), "")
+     }
+     then "a generator is handed each type its site reaches through a field, and no other" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+@@ -157,7 +157,7 @@ spec "generated — a declaring annotation's items" {
+             t: "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int, u: U }\n\ntype U = { n: int }\n\ntype V = { m: int }\n",
+         )
+         same(
+-            APP.refused().map(it.voice.said).join(" / "),
++            APP.checked().map(it.voice.said).join(" / "),
+             "@gen\nexport type T = { k: int, u: U } | type U = { n: int }",
+         )
+     }
+@@ -279,7 +279,7 @@ spec "generated — a declaring annotation's items" {
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+         same(
+-            "${APP.refused().map(it.voice.said).join("").contains("use app.m.g.{gen as g0}")}",
++            "${APP.checked().map(it.voice.said).join("").contains("use app.m.g.{gen as g0}")}",
+             "true",
+         )
+     }
+@@ -296,7 +296,7 @@ spec "generated — a declaring annotation's items" {
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+         same(
+-            "${APP.refused().map(it.voice.said).join("").split("module: \"app.m\"").length - 1}",
++            "${APP.checked().map(it.voice.said).join("").split("module: \"app.m\"").length - 1}",
+             "3",
+         )
+     }
+@@ -313,7 +313,7 @@ spec "generated — a declaring annotation's items" {
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+         same(
+-            "${APP.refused().map(it.voice.said).join("").split("with { at: Loc { file: \"app/src/m/t.av\", lo: 0, hi: 0 } }").length - 1}",
++            "${APP.checked().map(it.voice.said).join("").split("with { at: Loc { file: \"app/src/m/t.av\", lo: 0, hi: 0 } }").length - 1}",
+             "1",
+         )
+     }
+@@ -328,7 +328,7 @@ spec "generated — a declaring annotation's items" {
+             .buffered(EnginePlace.Package("app").at("src/m/b.av"), "@gen\ntype T = { k: int }\n")
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/a.av", "src/m/b.av", "src/m/g.av"] })
+-        let said = APP.refused().map(it.voice.said).join("")
++        let said = APP.checked().map(it.voice.said).join("")
+         same(
+             ["a", "b"]
+                 .map((f) -> "${said.split("with { at: Loc { file: \"app/src/m/${f}.av\"").length - 1}")
+@@ -344,7 +344,7 @@ spec "generated — a declaring annotation's items" {
+             gen: "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type, word: string) -> Directive { Directive { name: t.name + word } }\n",
+             t: "use @q.gen.{gen}\n\n@gen(\"w\")\nexport type T = { k: int }\n",
+         )
+-        same("${APP.refused().map(it.voice.said).join("").contains(", \"w\")")}", "true")
++        same("${APP.checked().map(it.voice.said).join("").contains(", \"w\")")}", "true")
+     }
+     then "an argument naming a declaration of its file is handed on as that declaration, as a generator reads it" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+@@ -355,7 +355,7 @@ spec "generated — a declaring annotation's items" {
+             t: "use @q.gen.{gen}\n\nfn lister() -> int { 1 }\n\n@gen(lister)\nexport type T = { k: int }\n",
+         )
+         same(
+-            "${APP.refused().map(it.voice.said).join("").contains(", Fn { name: \"lister\"")}",
++            "${APP.checked().map(it.voice.said).join("").contains(", Fn { name: \"lister\"")}",
+             "true",
+         )
+     }
+@@ -367,7 +367,7 @@ spec "generated — a declaring annotation's items" {
+             gen: "use @std.meta.{Directive, Named, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn tag(_d: Named) -> Directive { Directive { name: \"\" } }\n",
+             t: "use @q.gen.{gen, tag}\n\n@gen\nexport type T = { @tag k: int }\n",
+         )
+-        let said = APP.refused().map(it.voice.said).join("")
++        let said = APP.checked().map(it.voice.said).join("")
+         let own = AvraSymbol { head: avra_head("tag", GEN.name, ""), package: GEN.name }
+             .identity()
+             .spelled()
+@@ -383,7 +383,7 @@ spec "generated — a declaring annotation's items" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         ctx generating = per_ask((_a) -> AvraGenerated.Failed("`@gen` did not run: a trap"))
+         listed(MAIN_TEXT)
+-        same(APP.refused().map(it.voice.said).join(" / "), "`@gen` did not run: a trap")
++        same(APP.checked().map(it.voice.said).join(" / "), "`@gen` did not run: a trap")
+     }
+ }
+ 
+@@ -739,7 +739,7 @@ spec "generated — what a reader asks" {
+         ctx generating = hearing(heard, nothing)
+         listed(DEP_MAIN)
+         dep_listed()
+-        APP.made_ahead("src/main.av")
++        APP.made_ahead([AvraPart.Package])
+         let _ = APP.program("src/main.av")
+         same(heard.get().join(" | "), "app/src/t.av,@q.dep/src/d.av")
+     }
+@@ -764,7 +764,7 @@ fn built_heard(store: EngineMemoryStore) -> Heard {
+     let heard: Cell<List<string>> = Cell.new([])
+     ctx generating = hearing(heard, made)
+     listed(MAIN_TEXT)
+-    APP.made_ahead("src/main.av")
++    APP.made_ahead([AvraPart.Package])
+     Heard { built: units_shown(APP.program("src/main.av")), batches: heard.get().length }
+ }
+ 
+@@ -773,7 +773,7 @@ fn built_ahead(store: EngineMemoryStore) -> string {
+     ctx engine = Engine.opened(store, definitions())
+     ctx generating = per_ask(made)
+     listed(MAIN_TEXT)
+-    APP.made_ahead("src/main.av")
++    APP.made_ahead([AvraPart.Package])
+     units_shown(APP.program("src/main.av"))
+ }
+ 

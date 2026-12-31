@@ -1,0 +1,145 @@
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+index c7c7294..cac986c 100644
+--- a/packages/std-engine/src/graph.av
++++ b/packages/std-engine/src/graph.av
+@@ -206,6 +206,25 @@ impl EngineStretches {
+     fn owed() -> bool { self.run.count.get() >= LEAST_LAID_AGAIN && self.dead.get() * 2 > self.run.count.get() }
+ }
+ 
++/// Who read each place, linked from the stretches when it is first asked and not before: a link is a reader and the link
++/// made before it of the same read, its number counted from 1.
++type EngineLinks = { last: EngineByPlace<int>, links: Cell<List<int>> = Cell.new([]), linked: Cell<int> = Cell.new(0) }
++
++impl EngineLinks {
++    /// The link made last of `read`; 0 where nothing read it.
++    fn last_of(read: int) -> int { self.last.at(read) ?? 0 }
++
++    fn reader(link: int) -> int { self.links.get()[link - 1] >> 32 }
++
++    /// The link made before `link` of the same read; 0 where it is the first.
++    fn before(link: int) -> int { self.links.get()[link - 1] & HALF }
++
++    fn put(read: int, reader: int) {
++        self.links.push((reader << 32) | self.last_of(read))
++        self.last.put(read, self.links.get().length)
++    }
++}
++
+ /// A value a place: in a list for the places from `from` on, given out in order, and by key for those below, few of which
+ /// one process learns anything of.
+ type EngineByPlace<T> = { from: int, below: Cell<Map<int, T>>, above: Cell<List<T?>> }
+@@ -235,14 +254,14 @@ export type EngineLearned = { key: EngineHash, answer: EngineHash, reads: List<E
+ type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
+ 
+ /// The graph as a process knows it: the columns it resumed, and over them the questions new to them, what it learned of
+-/// each place, the readers it learned, and the places suspect, gone, and being settled.
++/// each place, and the places suspect, gone, and being settled.
+ export type EngineGraph = {
+     laid: EngineLaid? = null,
+     placed: Cell<Map<EngineHash, int>> = Cell.new({}),
+     fresh: Cell<List<EngineHash>> = Cell.new([]),
+     learned: EngineByPlace<EngineKnown> = by_place(0),
+     stretches: Cell<EngineStretches> = Cell.new(EngineStretches {}),
+-    readers: EngineByPlace<Cell<List<int>>> = by_place(0),
++    links: Cell<EngineLinks> = Cell.new(EngineLinks { last: by_place(0) }),
+     suspects: EnginePlaces = EnginePlaces {},
+     gone: EnginePlaces = EnginePlaces {},
+     settling: EnginePlaces = EnginePlaces {},
+@@ -253,7 +272,7 @@ export fn graph_over(laid: EngineLaid, over: EngineOver) -> EngineGraph {
+     let graph = EngineGraph {
+         laid: laid,
+         learned: by_place(laid.count),
+-        readers: by_place(laid.count),
++        links: Cell.new(EngineLinks { last: by_place(laid.count) }),
+     }
+     for key in over.fresh { let _ = graph.placed_at(key) }
+     for node in over.learned {
+@@ -361,13 +380,33 @@ impl EngineGraph {
+ 
+     /// Who read `place`, as far as anything here knows: some, answered since, read it no more.
+     fn readers_of(place: int) -> List<int> {
+-        let learned = self.readers.at(place)?.get() ?? []
++        let links = self.links_now()
++        mut learned: List<int> = []
++        mut at = links.last_of(place)
++        while at != 0 {
++            learned.push(links.reader(at))
++            at = links.before(at)
++        }
+         if place >= self.laid_count() { return learned }
+         let laid = self.laid!
+         [laid.readers.at(i) for i in laid.reader_starts.at(place)..laid.reader_starts.at(place + 1)]
+             .concat(learned)
+     }
+ 
++    /// Who read each place, every stretch linked.
++    fn links_now() -> EngineLinks {
++        let links = self.links.get()
++        let stretches = self.stretches.get()
++        mut at = links.linked.get()
++        while at < stretches.run.count.get() {
++            let reader = stretches.place(at)
++            if self.stretch_of(reader) == at { for i in 0..stretches.count(at) { links.put(stretches.read(at, i), reader) } }
++            at = stretches.after(at)
++        }
++        links.linked.set(at)
++        links
++    }
++
+     /// The question known as `key` answered `answer`, having read `reads`: it stands, and where it answered otherwise
+     /// before, what read it is gone. Its reads alone say it stands where `sure`.
+     fn answer_learned(
+@@ -409,15 +448,11 @@ impl EngineGraph {
+         if before != null && before != answer { place } else { null }
+     }
+ 
+-    /// `place` answers `answer`, having read `reads`: each read it did not make before learns its reader.
++    /// `place` answers `answer`, having read `reads`.
+     fn node_learned(place: int, answer: EngineHash, reads: List<int>, sure: bool) {
+-        let before = self.reads_of(place)
+         let own = self.stretch_of(place)
+         mut stretch = own
+-        if before != reads {
+-            mut known: Map<int, bool> = {}
+-            for r in before { known.set(r, true) }
+-            for r in reads { if before.is_empty() || !known.has(r) { self.reader_learned(r, place) } }
++        if self.reads_of(place) != reads {
+             if own != null { self.stretches.get().left(own!) }
+             stretch = self.stretches.get().put(place, reads)
+         }
+@@ -442,12 +477,7 @@ impl EngineGraph {
+             at = before.after(at)
+         }
+         self.stretches.set(anew)
+-    }
+-
+-    /// `read` learns `reader`, once: the reads of one reader are learned together, so a second stands last.
+-    fn reader_learned(read: int, reader: int) {
+-        let known? = self.readers.at(read) else { return self.readers.put(read, Cell.new([reader])) }
+-        if known.get()[known.get().length - 1] != reader { known.push(reader) }
++        self.links.set(EngineLinks { last: by_place(self.laid_count()) })
+     }
+ 
+     /// `place` answers otherwise than it did: what read it, none of `apart`, is gone, and what read that is told.
+@@ -473,6 +503,7 @@ impl EngineGraph {
+     fn told_above(told: List<int>) -> List<int> {
+         let laid = self.laid
+         let count = self.laid_count()
++        let links = self.links_now()
+         mut open = told
+         mut at = 0
+         while at < open.length {
+@@ -484,7 +515,12 @@ impl EngineGraph {
+                     if self.suspects.put(reader) { open.push(reader) }
+                 }
+             }
+-            for reader in self.readers.at(place)?.get() ?? [] { if self.suspects.put(reader) { open.push(reader) } }
++            mut link = links.last_of(place)
++            while link != 0 {
++                let reader = links.reader(link)
++                if self.suspects.put(reader) { open.push(reader) }
++                link = links.before(link)
++            }
+         }
+         open
+     }

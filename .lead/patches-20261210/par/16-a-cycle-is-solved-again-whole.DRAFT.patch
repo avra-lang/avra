@@ -1,0 +1,640 @@
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 3ec690589..5c536cd47 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -642,6 +642,8 @@ impl Engine {
+             let trace = run.trace(answer, run.reads, micros) with { stamp: stamp, coded: definition.coded.code }
+             let _ = self.store.kept(q.saved())
+             self.trace_kept(key, trace)
++            // a check that failed may have worked out what rests on `q`: nothing else ends that
++            if self.climbed.get().length > since { self.climb_ended(since, at) }
+             self.taken_up(q, definition, trace)
+         }
+         if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
+@@ -696,21 +698,15 @@ impl Engine {
+         without(self.climbers, self.climbed_since(since).map(it.key))
+     }
+ 
+-    /// The cycle whose runs began at `since` closed, its outermost question, worked out at the frame `at`, answered: kept
+-    /// as one record of every read any turn of its climb made, which the trace of each question on it reads and nothing
+-    /// else. A question only an earlier turn met is in the record, and answers nothing. One worked out meanwhile that rests
+-    /// further out is on another cycle, still open.
+-    fn cycle_closed(since: int, at: int) {
++    /// Whether what `run` worked out rests on no frame further out than `at`.
++    fn climbed_at(run: EngineClimbed, at: int) -> bool { self.climber_rests(run.key) ?? at >= at }
++
++    /// The climb whose runs began at `since` ended with the question worked out at the frame `at`: what it worked out that
++    /// rests on no frame further out answers so far no more.
++    fn climb_ended(since: int, at: int) {
+         let beneath = self.climbed_since(since)
+-        let runs = beneath.filter((run) -> self.climber_rests(run.key) ?? at >= at)
+-        let beyond = beneath.filter((run) -> self.climber_rests(run.key) ?? at < at)
+-        mut reads: Map<EngineHash, EngineFrame> = {}
+-        for run in runs {
+-            if !reads.has(run.key) { reads.set(run.key, EngineFrame { asking: null }) }
+-            for r in run.reads { reads.get(run.key)!.read(r.question, r.saw) }
+-        }
+-        let closing = [c! for k in reads.keys() for c in [self.climbers.get().get(k)] if c != null]
+-        let keys = runs.map(it.key)
++        let keys = [run.key for run in beneath if self.climbed_at(run, at)]
++        let beyond = beneath.filter((run) -> !self.climbed_at(run, at))
+         without(self.climbers, keys)
+         without(self.heads, keys)
+         without(self.carried, keys)
+@@ -721,6 +717,21 @@ impl Engine {
+             self.groups.set_at(g, group with { since: since })
+             self.live.push(g)
+         }
++    }
++
++    /// The cycle whose runs began at `since` closed, its outermost question, worked out at the frame `at`, answered: kept
++    /// as one record of every read any turn of its climb made, which the trace of each question on it reads and nothing
++    /// else. A question only an earlier turn met is in the record, and answers nothing. One worked out meanwhile that rests
++    /// further out is on another cycle, still open.
++    fn cycle_closed(since: int, at: int) {
++        let runs = self.climbed_since(since).filter((run) -> self.climbed_at(run, at))
++        mut reads: Map<EngineHash, EngineFrame> = {}
++        for run in runs {
++            if !reads.has(run.key) { reads.set(run.key, EngineFrame { asking: null }) }
++            for r in run.reads { reads.get(run.key)!.read(r.question, r.saw) }
++        }
++        let closing = [c! for k in reads.keys() for c in [self.climbers.get().get(k)] if c != null]
++        self.climb_ended(since, at)
+         mut made: Map<EngineHash, EngineTrace> = {}
+         for c in closing {
+             made
+@@ -749,13 +760,16 @@ impl Engine {
+     /// `cycle`, kept as `blob`, held as standing, and each question on it answered by it: they stand together, where one
+     /// left to its older traces could answer as it did before it was on the cycle. So they are let go together too: the
+     /// cycle is known to read what any of them read outside it, and each of them, as each is known to read the cycle.
++    /// One only an earlier turn met answers nothing: what it read is the cycle's, and nothing stands on it.
+     fn cycle_held(cycle: EngineCycle, blob: EngineHash) {
+         let outside = [r for m in cycle.members for r in m.reads if r.saw != ON_CYCLE]
+         let record = EngineLearned {
+             key: blob.turned(),
+             answer: blob,
+             reads: outside
+-                .concat(cycle.members.map((m) -> EngineRead { question: m.question, saw: ON_CYCLE })),
++                .concat(
++                    [EngineRead { question: m.question, saw: ON_CYCLE } for m in cycle.members if m.made != null],
++                ),
+             query: 0,
+         }
+         self.fleeting_told(blob.turned(), cycle.members.any((m) -> self.rests_on_run(m.reads)))
+@@ -784,7 +798,8 @@ impl Engine {
+ 
+     /// The cycle kept as `blob`, where it stands: every read of every question on it outside it still answers what it
+     /// saw, looked at in the order the question being checked comes to each. One with a question being worked out does
+-    /// not: what lies between is on a cycle with it now.
++    /// not: what lies between is on a cycle with it now. Nor does one a question of which answers already, or is answered by
++    /// the check: the cycle stands whole or is solved again whole, and no read of it may rest on a question of it.
+     fn cycle_stood(blob: EngineHash) -> EngineHash? {
+         if self.moved(self.felled.get().get(blob)) { return null }
+         let cycle? = self.cycle_kept(blob) else { return null }
+@@ -792,9 +807,15 @@ impl Engine {
+         for m in cycle.members { members.set(m.question, m) }
+         let asker = self.checking.get().last()
+         let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
+-        if members.keys().any((k) -> self.open_at(k) != null) { return null }
+-        if !self
+-            .while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
++        let all = [m.question for m in cycle.members if m.made != null]
++        if members.keys().any((k) -> self.open_at(k) != null) ||
++            all.any((k) -> self.held_answer(k) != null) { return null }
++        let others = all.filter((k) -> !self.checked_now.get().has(k))
++        for k in others { self.checked_now.put(k, false) }
++        let stands = self
++            .while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({})))
++        without(self.checked_now, others)
++        if !stands || all.any((k) -> self.held_answer(k) != null) { return null }
+         self.cycle_held(cycle, blob)
+         for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
+         blob
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+index f6ea51588..ef5a5c2b7 100644
+--- a/packages/std-engine/src/graph.av
++++ b/packages/std-engine/src/graph.av
+@@ -223,21 +223,21 @@ impl EngineStretches {
+     fn owed() -> bool { self.run.count.get() >= LEAST_LAID_AGAIN && self.dead.get() * 2 > self.run.count.get() }
+ }
+ 
+-/// Who read each place, linked from the stretches when it is first asked and not before: a link is a reader and the link
+-/// made before it of the same read, its number counted from 1.
++/// Who read each place, linked from the stretches when it is first asked and not before: a link is the stretch that reads
++/// it and the link made before it of the same read, its number counted from 1. It tells nothing once the stretch is dead.
+ type EngineLinks = { last: EngineByPlace, links: Cell<List<int>> = Cell.new([]), linked: Cell<int> = Cell.new(0) }
+ 
+ impl EngineLinks {
+     /// The link made last of `read`; 0 where nothing read it.
+     fn last_of(read: int) -> int { self.last.at(read) }
+ 
+-    fn reader(link: int) -> int { self.links.get()[link - 1] >> 32 }
++    fn stretch(link: int) -> int { self.links.get()[link - 1] >> 32 }
+ 
+     /// The link made before `link` of the same read; 0 where it is the first.
+     fn before(link: int) -> int { self.links.get()[link - 1] & HALF }
+ 
+-    fn put(read: int, reader: int) {
+-        self.links.push((reader << 32) | self.last_of(read))
++    fn put(read: int, stretch: int) {
++        self.links.push((stretch << 32) | self.last_of(read))
+         self.last.put(read, self.links.get().length)
+     }
+ }
+@@ -396,8 +396,8 @@ export type EngineGraph = {
+     settling: EnginePlaces = EnginePlaces {},
+     /// How many reads of each suspect are in doubt still: at none it stands, where no read answered otherwise.
+     owed: EngineHalves = EngineHalves {},
+-    /// The places whose count says nothing: suspect when they were resumed, or of other reads than they had, whose old
+-    /// ones tell them still. Their reads are looked at instead.
++    /// The places in doubt whose count says nothing, for they were in doubt when they were resumed. Their reads are looked
++    /// at instead.
+     uncounted: EnginePlaces = EnginePlaces {},
+ }
+ 
+@@ -550,19 +550,26 @@ impl EngineGraph {
+     /// Whether `place` read `read` the last time it was answered.
+     fn reads(place: int, read: int) -> bool { (0..self.read_count(place)).any((i) -> self.read_at(place, i) == read) }
+ 
+-    /// Who read `place`, as far as anything here knows: some, answered since, read it no more.
++    /// Each place whose answer read `place`, as it was answered last.
+     fn readers_of(place: int) -> List<int> {
+         let links = self.links_now()
+-        mut learned: List<int> = []
+-        mut at = links.last_of(place)
+-        while at != 0 {
+-            learned.push(links.reader(at))
+-            at = links.before(at)
++        let stretches = self.stretches.get()
++        mut out: List<int> = []
++        if place < self.laid_count() {
++            let laid = self.laid!
++            for i in laid.reader_starts.at(place)..laid.reader_starts.at(place + 1) {
++                let reader = laid.readers.at(i)
++                if self.stretch_of(reader) == null { out.push(reader) }
++            }
+         }
+-        if place >= self.laid_count() { return learned }
+-        let laid = self.laid!
+-        [laid.readers.at(i) for i in laid.reader_starts.at(place)..laid.reader_starts.at(place + 1)]
+-            .concat(learned)
++        mut link = links.last_of(place)
++        while link != 0 {
++            let at = links.stretch(link)
++            let reader = stretches.place(at)
++            if self.stretch_of(reader) == at { out.push(reader) }
++            link = links.before(link)
++        }
++        out
+     }
+ 
+     /// Who read each place, every stretch linked.
+@@ -572,7 +579,7 @@ impl EngineGraph {
+         mut at = links.linked.get()
+         while at < stretches.run.count.get() {
+             let reader = stretches.place(at)
+-            if self.stretch_of(reader) == at { for i in 0..stretches.count(at) { links.put(stretches.read(at, i), reader) } }
++            if self.stretch_of(reader) == at { for i in 0..stretches.count(at) { links.put(stretches.read(at, i), at) } }
+             at = stretches.after(at)
+         }
+         links.linked.set(at)
+@@ -636,7 +643,6 @@ impl EngineGraph {
+         let own = self.stretch_of(place)
+         mut stretch = own
+         if self.reads_of(place) != reads {
+-            if self.answered(place) { let _ = self.uncounted.put(place) }
+             if own != null { self.stretches.get().left(own!) }
+             stretch = self.stretches.get().put(place, reads)
+         }
+@@ -675,7 +681,7 @@ impl EngineGraph {
+     /// `place` answers otherwise than it did: what read it, none of `apart`, is gone, and what read that is told.
+     fn answer_moved(place: int, apart: EnginePlaces) {
+         for reader in self.readers_of(place) {
+-            if reader == place || apart.has(reader) || !self.reads(reader, place) { continue }
++            if reader == place || apart.has(reader) { continue }
+             let _ = self.gone.put(reader)
+             if self.suspects.put(reader) { let _ = self.told_above([reader]) }
+         }
+@@ -705,6 +711,7 @@ impl EngineGraph {
+     /// `place` is in doubt no more.
+     fn undoubted(place: int) {
+         self.suspects.drop(place)
++        self.uncounted.drop(place)
+         if place < self.owed.count.get() { self.owed.set_at(place, 0) }
+     }
+ 
+@@ -732,26 +739,12 @@ impl EngineGraph {
+ 
+     /// `from`, and each reader of those, and of theirs, that `meets` takes as it is met.
+     fn spread(from: List<int>, meets: fn(int) -> bool) -> List<int> {
+-        let laid = self.laid
+-        let count = self.laid_count()
+-        let links = self.links_now()
+         mut open = from
+         mut at = 0
+         while at < open.length {
+             let place = open[at]
+             at = at + 1
+-            if place < count {
+-                for i in laid!.reader_starts.at(place)..laid!.reader_starts.at(place + 1) {
+-                    let reader = laid!.readers.at(i)
+-                    if meets(reader) { open.push(reader) }
+-                }
+-            }
+-            mut link = links.last_of(place)
+-            while link != 0 {
+-                let reader = links.reader(link)
+-                if meets(reader) { open.push(reader) }
+-                link = links.before(link)
+-            }
++            for reader in self.readers_of(place) { if meets(reader) { open.push(reader) } }
+         }
+         open
+     }
+diff --git a/packages/std-engine/src/tests/doubt_spec.av b/packages/std-engine/src/tests/doubt_spec.av
+index 6debf8630..b799d0caf 100644
+--- a/packages/std-engine/src/tests/doubt_spec.av
++++ b/packages/std-engine/src/tests/doubt_spec.av
+@@ -22,7 +22,7 @@ fn named(name: string) -> EngineQuestion {
+ type Body = fn(fn(string) -> int) -> int
+ 
+ /// The inputs, and the questions over them.
+-type World = { holds: Cell<Map<string, int>>, bodies: Map<string, Body>, least: bool = false }
++type World = { holds: Cell<Map<string, int>>, bodies: Map<string, Body>, least: bool = false, work: bool = true }
+ 
+ impl World {
+     fn engine(store: EngineMemoryStore) -> Engine {
+@@ -51,7 +51,7 @@ impl World {
+     }
+ 
+     /// The edits `turns` made one after another, each the inputs it sets and then the questions it asks: what each turn
+-    /// answered, and what it worked out to. Made in one process, and again with all after the first in another that takes
++    /// answered, and what it worked out to where `work` says so. Made in one process, and again with all after the first in another that takes
+     /// up what that kept: both where they differ.
+     fn told(turns: List<Turn>) -> string {
+         let one = self.afresh().run(turns, false)
+@@ -78,6 +78,7 @@ impl World {
+         e.changed([named(name).key() for name in t.sets.keys()])
+         let from = e.done.get().length
+         let answers = [asked_both(e, self.engine(memory_store()), name) for name in t.asks.split(" ")]
++        if !self.work { return answers.join(" ") }
+         let worked = [q.query for q in e.done.get().drop(from) if q.query != "input"]
+         "${answers.join(" ")}: ${worked.join(" ")}"
+     }
+@@ -193,3 +194,67 @@ spec "what stands by the count of its reads in doubt" {
+         )
+     }
+ }
++
++/// Whether any of `names` holds, each read in turn until one does: what a question of a least cycle answers.
++fn either(read: fn(string) -> int, names: List<string>) -> int { if names.any((n) -> read(n) == 1) { 1 } else { 0 } }
++
++spec "what a cycle kept is taken up again by" {
++    then "a question worked out onto another cycle while the one kept is checked stays on that one" {
++        let w = World {
++            holds: Cell.new({"A": 1, "B": 1}),
++            least: true,
++            work: false,
++            bodies: {
++                "seven": (read) -> read("six"),
++                "six": (read) -> read("four"),
++                "four": (read) -> either(read, ["eleven", "A"]),
++                "eleven": (read) -> read("nineteen"),
++                "nineteen": (read) -> read("eighteen"),
++                "eighteen": (read) -> either(read, ["seven", "twenty"]),
++                "twenty": (read) -> read("nine"),
++                "nine": (read) -> either(read, ["B", "nineteen"]),
++            },
++        }
++        same(
++            w
++                .told(
++                    [
++                        Turn { sets: {}, asks: "seven" },
++                        Turn { sets: {"B": 0}, asks: "eighteen" },
++                        Turn { sets: {"A": 0}, asks: "six" },
++                    ],
++                ),
++            "1 | 1 | 0",
++        )
++    }
++    then "what a check that failed worked out so far answers nothing after" {
++        let w = World {
++            holds: Cell.new({"A": 0, "B": 1, "C": 0}),
++            least: true,
++            work: false,
++            bodies: {
++                "five": (read) -> if read("C") == 0 { 0 } else { read("nineteen") },
++                "eighteen": (read) -> read("five"),
++                "sixteen": (read) -> either(read, ["eighteen", "B"]),
++                "twenty": (read) -> read("sixteen"),
++                "nineteen": (read) -> read("twelve"),
++                "twelve": (read) -> read("fourteen"),
++                "fourteen": (read) -> either(read, ["eight", "twenty"]),
++                "eight": (read) -> read("ten"),
++                "ten": (read) -> either(read, ["seven", "last"]),
++                "seven": (read) -> read("nineteen"),
++                "last": (read) -> if read("C") == 0 { 0 } else { read("A") },
++            },
++        }
++        same(
++            w
++                .told(
++                    [
++                        Turn { sets: {}, asks: "ten" },
++                        Turn { sets: {"A": 1, "C": 1}, asks: "eighteen" },
++                    ],
++                ),
++            "1 | 1",
++        )
++    }
++}
+diff --git a/packages/std-engine/src/tests/graph_spec.av b/packages/std-engine/src/tests/graph_spec.av
+index bd62ed19b..9c862a9f1 100644
+--- a/packages/std-engine/src/tests/graph_spec.av
++++ b/packages/std-engine/src/tests/graph_spec.av
+@@ -160,13 +160,15 @@ fn copied(s: EngineMemoryStore) -> EngineMemoryStore { EngineMemoryStore { blobs
+ fn worked_since(e: Engine, from: int) -> List<string> { ["${Place.from_saved(r.arguments)!.i}" for r in e.done.get().drop(from) if r.query != "input"] }
+ 
+ /// What goes wrong over `turns` edits of the world `seed` makes: the first fault, spelled; none where nothing does.
+-fn fault(seed: int, shape: Shape, turns: int) -> string? {
++/// Where `few`, the world is small, most edits are in one process and one question is asked after each: what a question
++/// rests on then moves with nothing else asked to set it right.
++fn fault(seed: int, shape: Shape, turns: int, few: bool = false) -> string? {
+     let inputs = 2 + seed % 5
+     let w = World {
+         seed: seed,
+         shape: shape,
+         inputs: inputs,
+-        count: inputs + 5 + seed % 40,
++        count: if few { inputs + 3 + seed % 12 } else { inputs + 5 + seed % 40 },
+         holds: Cell.new([0 for _i in 0..inputs]),
+         edits: Cell.new([0 for _i in 0..inputs]),
+         codes: Cell.new([0 for _q in 0..QUERIES]),
+@@ -176,9 +178,9 @@ fn fault(seed: int, shape: Shape, turns: int) -> string? {
+     for turn in 0..turns {
+         let edited = [w.roll(inputs) for _k in 0..w.roll(3)]
+         for i in edited { w.edited(i) }
+-        let recoded = w.roll(3) == 0
++        let recoded = w.roll(if few { 4 } else { 3 }) == 0
+         if recoded { for _k in 0..1 + w.roll(2) { w.recoded(w.roll(QUERIES)) } }
+-        let next = w.roll(2) == 0 || recoded
++        let next = w.roll(if few { 3 } else { 2 }) == 0 || recoded
+         if next {
+             e.kept_frontier("w")
+             if w.roll(3) == 0 { let _ = e.compacted() }
+@@ -191,7 +193,7 @@ fn fault(seed: int, shape: Shape, turns: int) -> string? {
+         let traced = Engine.opened(copied(store), w.definitions())
+         let from = e.done.get().length
+         let truths = w.truths()
+-        for _k in 0..1 + w.roll(3) {
++        for _k in 0..if few { 1 } else { 1 + w.roll(3) } {
+             let i = inputs + w.roll(w.count - inputs)
+             let told = [w.asked(x, i) for x in [e, fresh, traced]]
+             let truth = truths?.get(i) ?? told[1]
+@@ -265,6 +267,13 @@ spec "the graph of reads, under random edits" {
+     then "questions whose reads appear and vanish answer as afresh, none worked out unasked, none worked out twice over" { same(faults(Shape.Below, 40), "") }
+     then "questions on cycles, solved least, answer as plain code does" { same(faults(Shape.Least, 40), "") }
+     then "questions on cycles that answer what they declare answer as afresh" { same(faults(Shape.Declared, 40), "") }
++    then "questions on cycles, one asked an edit, answer as plain code does" {
++        same(
++            [f! for seed in 0..100 for f in [fault(seed, Shape.Least, 12, few: true)] if f != null]
++                .join("; "),
++            "",
++        )
++    }
+     then "a question worked out while another of its cycle is checked, and read by none yet, is on that cycle still" {
+         same(
+             [f! for seed in [428, 494] for f in [fault(seed, Shape.Declared, 12)] if f != null]
+@@ -273,6 +282,13 @@ spec "the graph of reads, under random edits" {
+         )
+     }
+     then "an input no question asks any more, read by one that stands still, is told of by the next process" { same(fault(653, Shape.Below, 12) ?? "", "") }
++    then "a cycle solved least that moved is solved again whole, none of it kept standing on what it was" {
++        same(
++            [f! for seed in [1613, 1692, 12105] for f in [fault(seed, Shape.Least, 12)] if f != null]
++                .join("; "),
++            "",
++        )
++    }
+     then "a cycle is learned at once, and found again by a check that worked it out" {
+         same(
+             [f! for seed in [52, 107, 530, 779] for f in [fault(seed, Shape.Declared, 12)] if f != null]
+diff --git a/packages/std-engine/src/tests/small_cycles_spec.av b/packages/std-engine/src/tests/small_cycles_spec.av
+new file mode 100644
+index 000000000..3fb30dbe6
+--- /dev/null
++++ b/packages/std-engine/src/tests/small_cycles_spec.av
+@@ -0,0 +1,212 @@
++// Every small graph of questions solved least, over two inputs: each question holds where one of the one or two things
++// it reads holds, read in order until one does. Each graph is asked through edit after edit and held to what plain code
++// makes of it.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{memory_store}
++use @std.test.{same}
++
++@Encoded
++type At = { i: int }
++
++@Encoded
++type Holds = { n: int }
++
++/// The inputs of every graph, its first two places; its questions are the places after.
++const INPUTS: int = 2
++
++/// One edit: which inputs hold after it, as bits, whether another process takes up what this one kept, and what is asked.
++type Edit = { holds: int, taken_up: bool, ask: int }
++
++fn question(i: int) -> EngineQuestion {
++    EngineQuestion {
++        query: if i < INPUTS { "input" } else { "node" },
++        laid: "1",
++        arguments: At { i: i }.saved(),
++    }
++}
++
++fn answered(e: Engine, i: int) -> int { Holds.from_saved(e.asked(question(i)))!.n }
++
++fn bit(holds: int, i: int) -> int { (holds >> i) & 1 }
++
++fn definitions(reads: List<List<int>>, holds: Cell<int>) -> List<EngineDefinition> {
++    [
++        EngineDefinition {
++            query: "input",
++            laid: "1",
++            code: "1",
++            input: true,
++            run: (_e, a) -> Holds { n: bit(holds.get(), At.from_saved(a)!.i) }.saved(),
++        },
++        EngineDefinition {
++            query: "node",
++            laid: "1",
++            code: "1",
++            input: false,
++            run: (e, a) -> {
++                let i = At.from_saved(a)!.i
++                Holds { n: if reads[i - INPUTS].any((r) -> answered(e, r) == 1) { 1 } else { 0 } }
++                    .saved()
++            },
++            cycle: (_e, _a) -> Holds { n: 0 }.saved(),
++            fixpoint: true,
++        },
++    ]
++}
++
++/// What each place of `reads` holds where the inputs hold `holds`: none until one it reads does, until nothing grows.
++fn truths(reads: List<List<int>>, holds: int) -> List<int> {
++    mut out = [bit(holds, i) for i in 0..INPUTS].concat(reads.map((_r) -> 0))
++    for _turn in 0..reads.length {
++        for i, read in reads { if read.any((r) -> out[r] == 1) { out.set(i + INPUTS, 1) } }
++    }
++    out
++}
++
++/// The first wrong answer as `edits` are made to the graph `reads`, one after another.
++fn wrong(reads: List<List<int>>, edits: List<Edit>) -> string? {
++    let holds = Cell.new(edits[0].holds)
++    let store = memory_store()
++    mut e = Engine.opened(store, definitions(reads, holds))
++    for at, edit in edits {
++        let moved = [i for i in 0..INPUTS if bit(holds.get(), i) != bit(edit.holds, i)]
++        holds.set(edit.holds)
++        if edit.taken_up {
++            e.kept_frontier("w")
++            e = Engine.opened(store, definitions(reads, holds))
++            e.resumed("w")
++        } else {
++            e.changed([question(i).key() for i in moved])
++        }
++        let mine = answered(e, edit.ask)
++        let truth = truths(reads, edit.holds)
++        if mine != truth[edit.ask] { return "${spelled(reads)} | ${edits.take(at + 1).map(shown(it)).join(", ")}" }
++    }
++    null
++}
++
++fn spelled(reads: List<List<int>>) -> string { ["${i + INPUTS}>${read.map("${it}").join("")}" for i, read in reads].join(" ") }
++
++fn shown(e: Edit) -> string { "${if e.taken_up { "taken up, " } else { "" }}${e.holds} asks ${e.ask}" }
++
++/// What one question of `places` places may read: one of them, or two in order.
++fn choices(places: int) -> List<List<int>> {
++    [[a] for a in 0..places].concat([[a, b] for a in 0..places for b in 0..places if a != b])
++}
++
++/// The `n`th graph of `questions` questions.
++fn graph(n: int, questions: int) -> List<List<int>> {
++    let all = choices(questions + INPUTS)
++    mut left = n
++    mut out: List<List<int>> = []
++    for _q in 0..questions {
++        out.push(all[left % all.length])
++        left = left / all.length
++    }
++    out
++}
++
++/// How many graphs of `questions` questions there are.
++fn graphs(questions: int) -> int { (0..questions).fold(1, (n, _q) -> n * choices(questions + INPUTS).length) }
++
++/// Every script of a first asking and two edits after it, each moving one input, over `questions` questions.
++fn scripts(questions: int) -> List<List<Edit>> {
++    let asks = asked_of(questions)
++    let firsts = [Edit { holds: h, taken_up: false, ask: a } for h in 0..4 for a in asks]
++    [[f, one, two] for f in firsts for one in nexts(f, questions) for two in nexts(one, questions)]
++}
++
++/// Where each of `questions` questions stands.
++fn asked_of(questions: int) -> List<int> { [q + INPUTS for q in 0..questions] }
++
++fn nexts(before: Edit, questions: int) -> List<Edit> {
++    [Edit { holds: before.holds ^ (1 << i), taken_up: false, ask: a } for i in 0..INPUTS for a in asked_of(questions)]
++}
++
++/// A walk of `length` edits of its own for the `n`th graph, one in four taken up.
++fn walk(n: int, questions: int, length: int) -> List<Edit> {
++    mut rolls = n * 2654435761 + 12345
++    mut holds = 0
++    mut out: List<Edit> = []
++    for _k in 0..length {
++        rolls = rolls * 1103515245 + 12345 & 1099511627775
++        let r = rolls >> 16
++        holds = holds ^ (r & 3)
++        out
++            .push(
++                Edit {
++                    holds: holds,
++                    taken_up: (r >> 2) & 3 == 0,
++                    ask: INPUTS + (r >> 4) % questions,
++                },
++            )
++    }
++    out
++}
++
++/// Other names for a graph's places: where each choice goes, and which question each becomes.
++type Renaming = { columns: List<int>, places: List<int> }
++
++/// Each way to name the inputs and `questions` questions otherwise: where each choice goes, and each question's column.
++fn renamings(questions: int) -> List<Renaming> {
++    let all = choices(questions + INPUTS)
++    [Renaming {
++        columns: [spot(all, c.map(to[it])) for c in all],
++        places: [to[q + INPUTS] - INPUTS for q in 0..questions],
++    } for a in [[0, 1], [1, 0]] for b in orders(questions) for to in [a.concat(b.map(it + INPUTS))]]
++}
++
++fn spot(all: List<List<int>>, c: List<int>) -> int { [i for i, x in all if x.map("${it}").join(" ") == c.map("${it}").join(" ")].first()! }
++
++fn orders(n: int) -> List<List<int>> {
++    if n == 0 { return [[]] }
++    [o.take(at).concat([n - 1]).concat(o.drop(at)) for o in orders(n - 1) for at in 0..n]
++}
++
++/// Whether no other name of graph `n` has a lower number.
++fn first_named(n: int, questions: int, size: int, names: List<Renaming>) -> bool {
++    mut powers: List<int> = [1]
++    for _q in 1..questions { powers.push(powers.last()! * size) }
++    for r in names {
++        mut m = 0
++        mut left = n
++        for q in 0..questions {
++            m = m + r.columns[left % size] * powers[r.places[q]]
++            left = left / size
++        }
++        if m < n { return false }
++    }
++    true
++}
++
++/// The first three wrong answers of `questions` questions' graphs, one in `of`, each through `edits` of it.
++fn faults(questions: int, of: int, edits: fn(int) -> List<List<Edit>>) -> string {
++    let names = renamings(questions)
++    let size = choices(questions + INPUTS).length
++    [f! for n in 0..graphs(questions) if n % of == 0 && first_named(n, questions, size, names) for s in edits(n) for f in [wrong(graph(n, questions), s)] if f != null]
++        .take(3)
++        .join("; ")
++}
++
++/// How many graphs of `questions` questions, one in `of`, are looked at.
++fn looked_at(questions: int, of: int) -> int {
++    let names = renamings(questions)
++    let size = choices(questions + INPUTS).length
++    [n for n in 0..graphs(questions) if n % of == 0 && first_named(n, questions, size, names)]
++        .length
++}
++
++spec "cycles solved least, the small ones" {
++    then "graphs of three questions answer as plain code does, whatever moves and is asked twice over" {
++        let every = scripts(3)
++        same(faults(3, 11, (_n) -> every), "")
++    }
++    then "each graph is looked at once, whatever its places are called" { same("${looked_at(3, 1)} of ${graphs(3)}", "1431 of 15625") }
++    then "graphs of three and of four questions answer as plain code does over a long walk, taken up by other processes" {
++        same(
++            "${faults(3, 1, (n) -> [walk(n, 3, 24)])}${faults(4, 97, (n) -> [walk(n, 4, 24)])}",
++            "",
++        )
++    }
++}

@@ -1,0 +1,413 @@
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -65,8 +65,11 @@
+ static const int64_t RESERVED = (int64_t)1 << 28;
+ 
+ /* Where a hash lies: `at` is its segment and, in the low 40 bits, its offset there; `written` is when it was written
+-   where it is a name, else 0. */
++   where it is a name, 0 where its octets lie whole in its segment, and BARE where only its record tells: a big blob's,
++   which holds a header and no more, or one an index that says nothing of it names. No name was written as early. */
+ typedef struct { int64_t high, low, at, written; } Slot;
++enum { BARE = 1 };
++static int64_t age(Slot v) { return v.written > BARE ? v.written : 0; }
+ 
+ #define SLOT_SEGMENT 40
+ static int64_t slot_at(int64_t segment, int64_t offset) { return segment << SLOT_SEGMENT | offset; }
+@@ -85,6 +88,7 @@
+     int settled, covered_settled; /* whether its writer is gone, and whether a tier covers it whole and says so */
+     int doomed, staged;           /* whether it is to go, and whether it is a copy not yet placed */
+     int unread;                   /* whether it stands and could not be opened */
++    int untold;                   /* whether a merge just made could not tell which of its records alone tell of their blob */
+     int64_t left;                 /* the number it is listed to leave under; 0 where it is listed under none */
+     pid_t opened_by;              /* the process whose descriptor `fd` is */
+ } Segment;
+@@ -95,6 +99,10 @@
+    its writer gone. */
+ typedef struct { int64_t from, to, settled; char name[NAME]; } Cover;
+ 
++/* Whether every slot of what a cover covers says where its record alone tells (BARE): said past the end of its name, where
++   an index that does not say it holds 0, so one that takes it in and knows nothing of this says nothing either. */
++static int cover_tells(const Cover* c) { return c->name[NAME - 1] == BARE; }
++
+ /* A tier's first words, before its covers and its table. */
+ typedef struct { int64_t mark, capacity, used, covers; } TierHead;
+ static const int64_t TIER_MARK = 0x3152454954415641;
+@@ -155,6 +163,7 @@
+     int64_t unpaid;               /* the octets written again since what they were copied from was last let go */
+     int64_t swept, copied, dead_octets, live_octets;
+     Lease read, begun;            /* what its reader leased, and what it began from */
++    int64_t asked;                /* how many records it read to say whether a blob is kept here */
+     int64_t* leased;              /* what every live lease holds, as last read */
+     int64_t leased_count;
+     pid_t holder;                 /* the process whose own segment and lease these are */
+@@ -198,7 +207,7 @@
+         t->steps++;
+         if (empty(at)) { *at = v; t->used++; return; }
+         if (at->high != v.high || at->low != v.low) continue;
+-        if (at->written == v.written && slot_segment(*at) != slot_segment(v)) continue;
++        if (age(*at) == age(v) && slot_segment(*at) != slot_segment(v)) continue;
+         if (v.written >= at->written) *at = v;
+         return;
+     }
+@@ -207,18 +216,19 @@
+ static const Cover* tier_covers(const Tier* t) { return (const Cover*)(t->map + sizeof(TierHead)); }
+ static const Slot* tier_slots(const Tier* t) { return (const Slot*)(tier_covers(t) + t->head.covers); }
+ 
+-/* A tier's slot with its segment this store's; 0 where that segment is gone. */
++/* A tier's slot with its segment this store's, BARE where the tier does not tell; 0 where that segment is gone. */
+ static int tier_slot(Store* s, const Tier* t, const Slot* at, Slot* out) {
+     int64_t i = t->segment[slot_segment(*at)];
+     if (i < 0 || s->segments[i].gone) return 0;
+     *out = *at;
+     out->at = slot_at(i, slot_offset(*at));
++    if (!out->written && !cover_tells(&tier_covers(t)[slot_segment(*at)])) out->written = BARE;
+     return 1;
+ }
+ 
+ /* Whether `v` is to be read over `than`: the name written last, and of the same the one whose segment is not to go. */
+ static int read_over(const Store* s, Slot v, Slot than) {
+-    if (v.written != than.written) return v.written > than.written;
++    if (age(v) != age(than)) return age(v) > age(than);
+     return s->segments[slot_segment(than)].doomed && !s->segments[slot_segment(v)].doomed;
+ }
+ 
+@@ -238,7 +248,7 @@
+             if (met && !read_over(s, v, *out)) continue;
+             *out = v;
+             met = 1;
+-            if (!v.written && !s->segments[slot_segment(v)].doomed) return 1;
++            if (!age(v) && !s->segments[slot_segment(v)].doomed) return 1;
+         }
+     }
+     return met;
+@@ -381,6 +391,10 @@
+     return offset + 8 <= w->from + w->length ? word(w->octets + offset - w->from) : 0;
+ }
+ 
++/* Whether only its record tells of the blob slot `k` of a sealed segment is of, `size` octets before the next one's: a
++   header and no more, or as much as may hold the slots of a seal before this one. */
++static int bare(int64_t size, int64_t k) { return size == HEADER || size >= 2 * HEADER + (k + 1) * SLOT_WORDS * 8; }
++
+ /* Segment `i` read by its slots where it is sealed: each slot of a record not yet scanned into the fresh table, 32
+    octets read a record. 0 where it is not sealed, and is walked instead. */
+ static int sealed_read(Store* s, int64_t i) {
+@@ -396,6 +410,7 @@
+         int64_t offset = word(slot + 16), written = word(slot + 24);
+         if (offset < g->scanned) continue;
+         if (mark == KINDS_MARK) written = written == NAMED ? window_word(&names, offset + HEADER + 16) : 0;
++        if (!written) written = bare((k + 1 < count ? word(slot + SLOT_WORDS * 8 + 16) : at) - offset, k);
+         table_put(&s->fresh, (Slot){ word(slot), word(slot + 8), slot_at(i, offset), written });
+     }
+     free(names.octets);
+@@ -414,7 +429,7 @@
+     int64_t at = g->scanned;
+     for (int64_t size; (size = record_size(g, at)); at += size) {
+         int64_t kind = word(g->map + at + 8);
+-        Slot v = { word(g->map + at + 16), word(g->map + at + 24), slot_at(i, at), kind == NAMED ? written_at(g, at) : 0 };
++        Slot v = { word(g->map + at + 16), word(g->map + at + 24), slot_at(i, at), kind == NAMED ? written_at(g, at) : kind == OWN_FILE };
+         if (kind != SLOTS) table_put(&s->fresh, v);
+     }
+     s->scanned_octets += at - g->scanned;
+@@ -631,6 +646,22 @@
+     return fclose(f) == 0 ? 0 : merge_refused(s, staged, errno, NULL);
+ }
+ 
++static int records_gone_over(Store* s, int64_t i, int (*each)(void*, Slot, int64_t), void* with);
++
++/* A table whose slots lie in its own covers, and the one of them a segment is. */
++typedef struct { Table* table; int64_t cover; } Telling;
++
++/* The slot of a record of the segment `with` is of said BARE where only its record tells. */
++static int bare_told(void* with, Slot v, int64_t size) {
++    const Telling* c = with;
++    const Table* t = c->table;
++    (void)size;
++    if (v.written != BARE) return 0;
++    for (int64_t mask = t->capacity - 1, i = v.low & mask, at = slot_at(c->cover, slot_offset(v)); !empty(&t->slots[i]); i = (i + 1) & mask)
++        if (t->slots[i].at == at && t->slots[i].high == v.high && t->slots[i].low == v.low) t->slots[i].written = BARE;
++    return 0;
++}
++
+ /* A tier staged beside the others, of what this store scanned past them and what the tiers it takes in hold of segments
+    that stand: each table gone over once, into one with room for all from the start. */
+ static int64_t tier_merged(Store* s, int how) {
+@@ -638,16 +669,21 @@
+     Table t = { calloc((size_t)capacity, sizeof(Slot)), capacity, 0, 0 };
+     Cover* covers = calloc((size_t)s->count + 1, sizeof(Cover));
+     int64_t* told = malloc((size_t)(s->count + 1) * sizeof(int64_t));
+-    int64_t count = 0, refused = !t.slots || !covers || !told;
++    int8_t* tells = calloc((size_t)s->count + 1, 1); /* -1 where a tier that does not tell is taken in, then whether the cover does */
++    int64_t count = 0, refused = !t.slots || !covers || !told || !tells;
+     if (refused) merge_refused(s, NULL, ENOMEM, NULL);
+     for (int64_t k = 0; !refused && k < s->tier_count; k++) {
+         const Tier* from = &s->tiers[k];
+         for (int64_t j = 0; from->taken && j < from->head.covers; j++)
+-            if (from->segment[j] >= 0) cover_joined(&covers[from->segment[j]], tier_covers(from)[j]);
++            if (from->segment[j] >= 0) {
++                cover_joined(&covers[from->segment[j]], tier_covers(from)[j]);
++                if (!cover_tells(&tier_covers(from)[j])) tells[from->segment[j]] = -1;
++            }
+     }
+     /* The covers in the order of their segments, those that say nothing dropped, and each segment's place among them. */
+     for (int64_t i = 0; !refused && i < s->count; i++) {
+         Segment* g = &s->segments[i];
++        tells[i] = tells[i] >= 0;
+         if (scanned_past(g)) cover_joined(&covers[i], (Cover){ .from = g->covered, .to = g->scanned, .settled = g->settled });
+         told[i] = -1;
+         if (g->gone || (covers[i].to == covers[i].from && !covers[i].settled)) continue;
+@@ -663,9 +699,17 @@
+         for (int64_t j = 0, n = from ? from->head.capacity : s->fresh.capacity; j < n; j++) {
+             Slot v = slots[j];
+             if (empty(&v) || (from && !tier_slot(s, from, &slots[j], &v)) || told[slot_segment(v)] < 0) continue;
++            if (v.written == BARE && from && !tells[slot_segment(v)]) v.written = slots[j].written;
+             v.at = slot_at(told[slot_segment(v)], slot_offset(v));
+             table_put(&t, v);
+         }
++    }
++    /* A sweep goes over the slots of each segment a tier does not tell of, so from then on none is asked for its record. */
++    for (int64_t i = 0; !refused && i < s->count; i++) {
++        if (told[i] < 0) continue;
++        if (s->sweeping && s->segments[i].settled && !tells[i]) tells[i] = records_gone_over(s, i, bare_told, &(Telling){ &t, told[i] }) == 0;
++        s->segments[i].untold = !tells[i];
++        covers[told[i]].name[NAME - 1] = tells[i] ? BARE : 0;
+     }
+     s->merge_steps = t.steps;
+     s->merge_slots = standing;
+@@ -673,6 +717,7 @@
+     free(t.slots);
+     free(covers);
+     free(told);
++    free(tells);
+     return refused ? -1 : 0;
+ }
+ 
+@@ -915,7 +960,7 @@
+         slot[0] = word(g->map + at + 16);
+         slot[1] = word(g->map + at + 24);
+         slot[2] = at;
+-        slot[3] = kind == NAMED ? written_at(g, at) : 0;
++        slot[3] = kind == NAMED ? written_at(g, at) : kind == OWN_FILE;
+         count++;
+     }
+     slots_written(segment_fd(g), slots, count);
+@@ -1185,7 +1230,7 @@
+         (void)cut;
+         return -1;
+     }
+-    table_put(&s->fresh, (Slot){ high, low, slot_at(i, st.st_size), kind == NAMED ? word(b + 16) : 0 });
++    table_put(&s->fresh, (Slot){ high, low, slot_at(i, st.st_size), kind == NAMED ? word(b + 16) : kind == OWN_FILE });
+     s->segments[i].scanned = st.st_size + HEADER + body;
+     return 0;
+ }
+@@ -1255,10 +1300,22 @@
+     return words && got_kind == NAMED ? words : NULL;
+ }
+ 
++/* Whether the octets of the blob `at` lie whole in its segment, told by the index and how long the segment is, and no
++   record read: one cut short, gone, or listed to leave is read. */
++static int lies_whole(Store* s, Slot at) {
++    Segment* g = &s->segments[slot_segment(at)];
++    if (at.written == BARE || (g->left && !s->sweeping)) return 0;
++    if (!g->map) segment_mapped(g);
++    return g->map && g->length >= g->scanned && slot_offset(at) + HEADER <= g->scanned;
++}
++
+ /* 0 where the octets of (high, low) are kept here, read from nowhere to say so; -1 where they are not. */
+ int64_t avra_engine_store_contains(void* p, int64_t high, int64_t low) {
+     Store* s = p;
+     Slot at;
++    if (!found(s, high, low, &at)) return -1;
++    if (lies_whole(s, at)) return 0;
++    s->asked++;
+     if (!record_found(s, high, low, &at)) return -1;
+     if (word(s->segments[slot_segment(at)].map + slot_offset(at) + 8) != OWN_FILE) return 0;
+     return file_stands(s, high, low) ? 0 : -1;
+@@ -1283,6 +1340,7 @@
+ 
+ int64_t avra_engine_store_io_reads(void* p) { return ((Store*)p)->io_reads; }
+ int64_t avra_engine_store_torn(void* p) { return ((Store*)p)->torn; }
++int64_t avra_engine_store_asked(void* p) { return ((Store*)p)->asked; }
+ int64_t avra_engine_store_fresh_count(void* p) { return ((Store*)p)->fresh.used; }
+ int64_t avra_engine_store_scanned_octets(void* p) { return ((Store*)p)->scanned_octets; }
+ int64_t avra_engine_store_merge_steps(void* p) { return ((Store*)p)->merge_steps; }
+@@ -1543,14 +1601,14 @@
+         int64_t slot = at + HEADER + k * SLOT_WORDS * 8;
+         Slot v = { window_word(&w, slot), window_word(&w, slot + 8), window_word(&w, slot + 16), 0 };
+         int64_t next = k + 1 < count ? window_word(&w, slot + SLOT_WORDS * 8 + 16) : at;
+-        r = each(with, (Slot){ v.high, v.low, slot_at(i, v.at), 0 }, next - v.at);
++        r = each(with, (Slot){ v.high, v.low, slot_at(i, v.at), bare(next - v.at, k) }, next - v.at);
+     }
+     for (int64_t from = 0, size; r == 0 && !sealed && from + HEADER <= length; from += size) {
+         int64_t n = window_word(&w, from), kind = window_word(&w, from + 8);
+         if (n < 0 || kind < IN_SEGMENT || kind > SLOTS) break;
+         size = HEADER + (kind == OWN_FILE ? 0 : padded(n));
+         if (from + size > length) break;
+-        if (kind != SLOTS) r = each(with, (Slot){ window_word(&w, from + 16), window_word(&w, from + 24), slot_at(i, from), 0 }, size);
++        if (kind != SLOTS) r = each(with, (Slot){ window_word(&w, from + 16), window_word(&w, from + 24), slot_at(i, from), kind == OWN_FILE }, size);
+     }
+     free(w.octets);
+     segment_fd_closed(g);
+@@ -1665,7 +1723,7 @@
+         const int64_t* slot = c->slots + c->checked * SLOT_WORDS;
+         const uint8_t* record = c->octets + (slot[2] - to);
+         if (word(record + 16) != slot[0] || word(record + 24) != slot[1]) { c->unread = 1; return -1; }
+-        if (word(record + 8) == NAMED) c->slots[c->checked * SLOT_WORDS + 3] = word(record + HEADER + 16);
++        c->slots[c->checked * SLOT_WORDS + 3] = word(record + 8) == NAMED ? word(record + HEADER + 16) : word(record + 8) == OWN_FILE;
+     }
+     int r = written_whole(segment_fd(&c->s->segments[c->to]), c->octets, c->run);
+     c->run = 0;
+@@ -1904,10 +1962,21 @@
+     tiers_opened(s);
+     segments_covered(s);
+     segments_met(s);
++}
++
++/* Whether `t` covers a segment whose writer is gone and does not tell which of its records alone tell of their blob, where
++   a merge may. */
++static int tier_untold(const Store* s, const Tier* t) {
++    for (int64_t j = 0; j < t->head.covers; j++) {
++        if (t->segment[j] < 0 || cover_tells(&tier_covers(t)[j])) continue;
++        const Segment* g = &s->segments[t->segment[j]];
++        if (!g->gone && g->settled && !g->untold) return 1;
++    }
++    return 0;
+ }
+ 
+ /* The index made as small as what stands: the tiers over half of whose slots are of what went merged anew, as many at once
+-   as an open gathers. */
++   as an open gathers, and those that do not tell what a merge may. */
+ static void tiers_anew(Store* s) {
+     int turn = merging(s, LOCK_EX);
+     for (int more = gathered_kept(s) == 0; more;) {
+@@ -1917,7 +1986,7 @@
+             Tier* t = &s->tiers[k];
+             int whole;
+             int64_t standing = tier_standing(s, t, &whole);
+-            t->taken = whole && t->head.used && standing * 2 <= t->head.used && (!slots || slots + standing <= RECORDS_AT_ONCE);
++            t->taken = whole && t->head.used && (standing * 2 <= t->head.used || tier_untold(s, t)) && (!slots || slots + standing <= RECORDS_AT_ONCE);
+             if (t->taken) { slots += standing; more = 1; }
+         }
+         if (!more) break;
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -269,6 +269,9 @@
+ 
+     /// How many times a lookup opened or read a file rather than its mapping.
+     fn io_reads() -> int { avra_engine_store_io_reads(self.live()) }
++
++    /// How many records it read to say whether a blob is kept.
++    fn asked() -> int { avra_engine_store_asked(self.live()) }
+ 
+     /// Octets cut from dead writers' torn tails when the store opened.
+     fn torn() -> int { avra_engine_store_torn(self.live()) }
+@@ -353,6 +356,7 @@
+ extern fn avra_engine_store_merged(s: ptr) -> int
+ extern fn avra_engine_store_job_taken(dir: string) -> int
+ extern fn avra_engine_store_io_reads(s: ptr) -> int
++extern fn avra_engine_store_asked(s: ptr) -> int
+ extern fn avra_engine_store_torn(s: ptr) -> int
+ extern fn avra_engine_store_fresh_count(s: ptr) -> int
+ extern fn avra_engine_store_scanned_octets(s: ptr) -> int
+--- a/packages/std-engine/src/tests/store_spec.av
++++ b/packages/std-engine/src/tests/store_spec.av
+@@ -45,6 +45,14 @@
+ 
+ /// Whether `s` holds `bytes` under their hash.
+ fn holds(s: EngineDiskStore, bytes: Bytes) -> bool { s.blob(hash(bytes)) == bytes }
++
++/// Whether `s` says it keeps the first `n` records told by "a".
++fn kept_here(s: EngineDiskStore, n: int) -> bool { (0..n).all((i) -> s.contains(hash(record_of("a", i)))) }
++
++/// Where a tier says of its first segment whether it tells which records alone tell of their blob, and the octets of a
++/// seal beside its slots.
++const TELLS_AT: int = 32 + 24 + 119
++const SEAL: int = 64
+ 
+ /// A store of its own in `dir` that keeps `n` records told by `text`, and closes.
+ fn wrote(dir: EnginePath, text: string, n: int) {
+@@ -340,6 +348,85 @@
+             },
+         )
+     }
++    then "disk: whether a blob is kept is told by the index, and its record read only where it is a file of its own" {
++        in_dir(
++            "asked",
++            (dir) -> {
++                let big = octets(70000)
++                let first = disk_store(dir)
++                let _ = first.kept(big)
++                for i in 0..99 { let _ = first.kept(record_of("a", i)) }
++                let beside = disk_store(dir)
++                let written = kept_here(beside, 99) &&
++                    beside.contains(hash(big)) &&
++                    beside.asked() == 1
++                beside.closed()
++                first.closed()
++                let sealed = disk_store(dir)
++                let by_slots = kept_here(sealed, 99) &&
++                    sealed.contains(hash(big)) &&
++                    sealed.asked() == 1
++                sealed.merged()
++                sealed.closed()
++                let next = disk_store(dir)
++                let by_tier = kept_here(next, 99) && next.contains(hash(big)) && next.asked() == 1
++                for at in lies_in(dir, "blobs") { let _ = remove(at) }
++                let gone = !disk_store(dir).contains(hash(big))
++                facts(
++                    {
++                        "in a segment another writes": written,
++                        "by a sealed segment's slots": by_slots,
++                        "by a tier": by_tier,
++                        "a file of its own that is gone": gone,
++                    },
++                )
++            },
++        )
++    }
++    then "disk: a tier that does not tell which records alone tell of their blob has each read" {
++        in_dir(
++            "untold",
++            (dir) -> {
++                wrote(dir, "a", 100)
++                let s = disk_store(dir)
++                s.merged()
++                s.closed()
++                for at in lies_in(dir, "tiers") {
++                    let whole = read_bytes(at) catch octets(0)
++                    let _ = write_bytes(
++                        at,
++                        whole
++                            .slice(0, TELLS_AT)
++                            .concat([0].bytes()!)
++                            .concat(whole.slice(TELLS_AT + 1, whole.length)),
++                    )
++                }
++                let next = disk_store(dir)
++                same("${kept_here(next, 100)} ${next.asked()}", "true 100")
++            },
++        )
++    }
++    then "disk: a record cut short is not kept, and those before it are" {
++        in_dir(
++            "cut",
++            (dir) -> {
++                wrote(dir, "a", 100)
++                let s = disk_store(dir)
++                s.merged()
++                s.closed()
++                let whole = read_bytes(segment_of(dir)) catch octets(0)
++                let _ = write_bytes(
++                    segment_of(dir),
++                    whole.slice(0, whole.length - SEAL - 100 * 32 - 8),
++                )
++                let next = disk_store(dir)
++                same(
++                    "${kept_here(next, 99)} ${next.contains(hash(record_of("a", 99)))}",
++                    "true false",
++                )
++            },
++        )
++    }
+     then "disk: a dead writer's torn tail is cut, and what came before it stands" {
+         in_dir(
+             "torn",

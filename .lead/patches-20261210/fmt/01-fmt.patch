@@ -1,0 +1,1676 @@
+diff --git a/packages/avra3/src/fmt.av b/packages/avra3/src/fmt.av
+new file mode 100644
+index 0000000..3d1c52e
+--- /dev/null
++++ b/packages/avra3/src/fmt.av
+@@ -0,0 +1,114 @@
++//! `avra3 fmt (--check | --write) [<path>…]` — each source as its canonical text: every path a package, a directory or a
++//! file of one, the package here where none is named. A check tells each file that differs; a write replaces it. A file
++//! that does not parse is told and left as it stands.
++use @std.avra.items.{AvraSourceFile}
++use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
++use @std.engine.engine.{in_force}
++use @std.io.{is_file, read_text, write_text}
++use @std.path.{dir_of, joined_path, relative_path, under_dir}
++
++/// The word that asks for a format.
++export const FMT: string = "fmt"
++
++const WRITE: string = "--write"
++
++const CHECKED: string = "--check"
++
++/// What a format is asked: the paths it covers, whether it writes them, and where it runs.
++export type FmtAsk = { paths: List<string>, write: bool, here: string }
++
++/// What a format found: how many files it read, those that differ, those it could not print.
++type FmtTold = { files: int = 0, differs: int = 0, refused: int = 0 }
++
++impl FmtAsk {
++    /// The ask the words `words` after `fmt` make, run at `here`; why not, where one is no word of it.
++    static fn read(words: List<string>, here: string) -> Result<FmtAsk, string> {
++        let unknown = words.find(it.starts_with("-") && it != WRITE && it != CHECKED)
++        if unknown != null { fail unknown_word(unknown!) }
++        let write = words.contains(WRITE)
++        if write == words.contains(CHECKED) { fail one_of_two() }
++        let named = [joined_path(here, w) for w in words if !w.starts_with("-")]
++        .Ok(
++            FmtAsk {
++                paths: if named.is_empty() { [here] } else { named },
++                write: write,
++                here: here,
++            },
++        )
++    }
++
++    /// Every path formatted: 0 where each file stands as its canonical text, or was written so; 1 where one does not; 2
++    /// where a path names no source.
++    fn formatted() -> int {
++        mut told = FmtTold {}
++        for path in self.paths {
++            let root? = package_dir(path) else {
++                eprintln(no_package(path))
++                return 2
++            }
++            let p = AvraPackage
++                .lying_at(manifest_named(read_text(joined_path(root, MANIFEST)) catch "")!, root)
++            let below = relative_path(root, path)
++            let files = p
++                .listing()
++                .paths
++                .filter((f) -> path == root || f == below || under_dir(f, below))
++            if files.is_empty() {
++                eprintln(no_source(path))
++                return 2
++            }
++            for f in files { told = self.held(p, f, told) }
++        }
++        eprintln(
++            "${told.files} files, ${told.differs} ${if self.write { "written" } else { "differing" }}, ${told.refused} refused",
++        )
++        if told.refused == 0 && (self.write || told.differs == 0) { 0 } else { 1 }
++    }
++
++    /// The file at `path` of `p` held to its canonical text: `told`, and what it adds.
++    fn held(p: AvraPackage, path: string, told: FmtTold) -> FmtTold {
++        let file = AvraSourceFile.Written(path)
++        let shown = relative_path(self.here, in_force().on_disk(p.file(path))!)
++        let seen = told with { files: told.files + 1 }
++        let printed = p.formatted(file)
++        let text? = printed.text() else {
++            eprintln(if printed is .Unread { unread(shown) } else { unkept(shown) })
++            return seen with { refused: told.refused + 1 }
++        }
++        if text == p.text(file) { return seen }
++        println(shown)
++        if self.write {
++            let _ = write_text(joined_path(self.here, shown), text) catch {
++                eprintln(unwritten(shown))
++                return seen with { refused: told.refused + 1 }
++            }
++        }
++        seen with { differs: told.differs + 1 }
++    }
++}
++
++/// The directory of the package `path` lies in: the nearest at or above it whose manifest names one; none where no such
++/// stands.
++fn package_dir(path: string) -> string? {
++    let at = if is_file(path) { dir_of(path) } else { path }
++    if manifest_named(read_text(joined_path(at, MANIFEST)) catch "") != null { return at }
++    if dir_of(at) == at || dir_of(at).is_empty() { null } else { package_dir(dir_of(at)) }
++}
++
++// ── voices ──
++
++fn unknown_word(word: string) -> string { "`${word}` is no word of `${FMT}`: it takes `${CHECKED}` or `${WRITE}`, then paths" }
++
++fn one_of_two() -> string { "`${FMT}` takes one of `${CHECKED}`, which tells what differs, and `${WRITE}`, which writes it" }
++
++fn no_package(path: string) -> string { "`${path}` lies in no package: no `${MANIFEST}` at or above it names one" }
++
++fn no_source(path: string) -> string { "`${path}` holds no source of its package, so nothing was read" }
++
++fn unread(path: string) -> string { "`${path}` does not parse, so it is left as it stands: `avra3 check` says where" }
++
++fn unkept(path: string) -> string {
++    "`${path}` is left as it stands: its canonical text would not read as the same source — a fault of `${FMT}`"
++}
++
++fn unwritten(path: string) -> string { "`${path}` could not be written" }
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index ee3ed5d..a847b69 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -18,6 +18,7 @@ use @std.engine.store.{
+ }
+ use @std.cli.{argv}
+ use @std.io.{env, read_text, write_text}
++use fmt.{FMT, FmtAsk}
+ use image.{RUNTIME, image}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+@@ -68,12 +69,34 @@ fn ran() -> int {
+     if argv().get(0) == COLLECT { return collected(true, argv().get(1) == COLLECT_LESS) }
+     if argv().get(0) == COLLECT_ASIDE { return collected(false) }
+     if argv().get(0) == VERIFY { return verified() }
+-    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
+-    let launched = spent_by_now()
+-    times?.passed("the process started", launched)
+     let words = argv().filter(it != TIME)
++    if words.get(0) == FMT { return formatted(words.drop(1)) }
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
++    let answer = over_store(
++        dir,
++        std,
++        BUILT,
++        () -> built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null }),
++    )
++    match answer {
++        .Ok(out) -> {
++            println(out)
++            0
++        },
++        .Err(why) -> {
++            eprintln(why)
++            1
++        },
++    }
++}
++
++/// What `asked` answers of the package at `dir`, its std packages under `std`, over the machine's store: resumed from the
++/// frontier `kept` it keeps again after, the store's own job started aside; where its time and memory went is said where `--time` asks.
++fn over_store<T>(dir: string, std: string, kept: string, asked: fn() -> T) -> T {
++    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
++    let launched = spent_by_now()
++    times?.passed("the process started", launched)
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+     if times != null {
+@@ -82,23 +105,24 @@ fn ran() -> int {
+     }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+-    in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
+-    let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
++    in_force().step("the last run taken up", () -> in_force().resumed(kept, root: absolute(dir)))
++    let answer = asked()
+     in_force()
+-        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
++        .step("what it learned kept", () -> in_force().kept_frontier(kept, root: absolute(dir)))
+     last_job_told()
+     in_force().step("the store's clean-up started aside", () -> collect_aside())
+     if times != null { eprintln(times!.told()) }
+-    match answer {
+-        .Ok(out) -> {
+-            println(out)
+-            0
+-        },
+-        .Err(why) -> {
+-            eprintln(why)
+-            1
+-        },
++    answer
++}
++
++/// The paths the words `words` after `fmt` name formatted: its status.
++fn formatted(words: List<string>) -> int {
++    let here = env("AVRA_CWD") ?? env("PWD") ?? "."
++    let ask = FmtAsk.read(words, here) catch e -> {
++        eprintln(e)
++        return 2
+     }
++    over_store(here, env(STD_ROOT) ?? joined_path(here, ".."), FMT, () -> ask.formatted())
+ }
+ 
+ /// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 109094d..9adb7d1 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -3,6 +3,7 @@
+ //! ends a statement where the line law lets it (a break is a token only where a line can end), strings hold `${…}`
+ //! holes, and a `grammar { … }` body is one token another language parses. Names the old lexer classified by what
+ //! surrounded them are `name`s here; the rules that want one decide by the tokens after it.
++use @std.syntax.printing.{SyntaxPrinter}
+ use @std.syntax.{
+     SyntaxLowers,
+     SyntaxNarrows,
+@@ -72,6 +73,7 @@ const LOOSE: List<SyntaxTier> = [
+         lowers: OPERATION,
+         present: ["!="],
+         absent: ["=="],
++        flat: true,
+     ),
+ ]
+ 
+@@ -108,6 +110,7 @@ const TIERS: List<SyntaxTier> = [
+         ["??"],
+         types: [constraint { left <~ A? }, constraint { right <: A? }, constraint { it = right }],
+         lowers: [lower { coalesce(left, right) }],
++        flat: true,
+     ),
+     left(["|"], types: BITS, lowers: OPERATION),
+     left(["^"], types: BITS, lowers: OPERATION),
+@@ -548,6 +551,7 @@ export syntax Avra {
+     rule init { plays: ["HoleSeat.Members"], shape: shape { word ":" expr | ".." expr | handler }, distinct: ["word"], types: [constraint { expr <: member(initialized, word) judged }], lowers: [lower { given(word, expr) when word }, lower { unnamed_init() unless word }] }
+     rule map {
+         shape: shape { "{" entry % ("," | newline)? "}" }
++        tight: true
+         vacant: true
+         types: [
+             constraint { it ?= Map<K, V> },
+@@ -772,6 +776,9 @@ export fn grammars_declared(text: string) -> List<string> {
+ /// Avra's sugars, as its declaration says them, held by its grammar.
+ export once fn avra_sugars() -> SyntaxSugars { Avra.sugared(AVRA) }
+ 
++/// Avra's printer, its layout read off its rules.
++export once fn avra_printer() -> SyntaxPrinter { Avra.printer(AVRA) }
++
+ /// The body of each grammar `text` declares, by its block word: what stands between the braces of `grammar NAME { … }`,
+ /// read from its tokens alone.
+ export fn grammar_bodies(text: string) -> Map<string, string> {
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 9f0b983..614e7cc 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -23,6 +23,7 @@ use @std.engine.marks.{least, question}
+ use @std.engine.rows.{fact}
+ use avra.{
+     AVRA,
++    avra_printer,
+     AvraFn_,
+     CLOSES_ROLE,
+     CONTEXT_SET_ROLE,
+@@ -1165,6 +1166,34 @@ impl AvraPackage {
+     /// The text of the piece `p` of the file `file`.
+     fn piece_text(file: AvraSourceFile, p: SyntaxPiece) -> string { self.text(file).substring(p.item.from, p.item.to) }
+ 
++    /// The item text `text` as canonical text, `words` the block words its file reads: kept by its text, and held to
++    /// what it was printed from by reading it again.
++    @question
++    fn printed_item(text: string, words: List<string>) -> AvraPrinted {
++        let t = self.item_tree(text, words)
++        if t.broken() { return AvraPrinted.Unread }
++        let out = avra_printer().printed(t)
++        let again = parsed_with(out, words)
++        if again.broken() || !avra_printer().gives_back(t, again) { AvraPrinted.Unkept } else { AvraPrinted.Text(out) }
++    }
++
++    /// The file `file` as canonical text, item by item: an edit inside an item prints that item again and no other. Where
++    /// an item has none, the first such says why; a file that moves is read again whole, so what lies between its items is
++    /// held too.
++    @question
++    fn formatted(file: AvraSourceFile) -> AvraPrinted {
++        let words = self.words(file)
++        let pieces = self.pieces(file)
++        let text = self.text(file)
++        if pieces.is_empty() { return self.printed_item(text, words) }
++        let printed = pieces.map((p) -> self.printed_item(self.piece_text(file, p), words))
++        let none = printed.find((p) -> p.text() == null)
++        if none != null { return none! }
++        let out = AVRA.stacked(text, pieces.map(it.item), printed.map(it.text()!))
++        if out == text ||
++            avra_printer().gives_back(parsed_with(text, words), parsed_with(out, words)) { AvraPrinted.Text(out) } else { AvraPrinted.Unkept }
++    }
++
+     /// What the item text `text` declares, `words` the block words its file reads: read from its own tree alone and
+     /// kept by its text, so an edit in another item asks it nothing.
+     @question
+@@ -2087,6 +2116,19 @@ fn homed_in_tests(name: AvraSymbol) -> bool {
+ /// The prelude, as a package.
+ fn prelude() -> AvraPackage { AvraPackage { name: PRELUDE } }
+ 
++/// A source printed: its canonical text, or why it has none — it does not parse, or its printing read again is not what
++/// it was printed from, which is the printer's own fault.
++@Encoded
++export enum AvraPrinted {
++    Text(text: string)
++    Unread
++    Unkept
++}
++
++impl AvraPrinted {
++    fn text() -> string? { match self { .Text(text) -> text, .Unread or .Unkept -> null } }
++}
++
+ /// The two parts of a package's files: those outside every `tests/` directory — its library, and the program its
+ /// manifest names — and those under one. A file outside the tests reads the first alone; a test reads both.
+ @Encoded
+diff --git a/packages/std-syntax/src/printing.av b/packages/std-syntax/src/printing.av
+new file mode 100644
+index 0000000..92b0ecd
+--- /dev/null
++++ b/packages/std-syntax/src/printing.av
+@@ -0,0 +1,1038 @@
++//! THE PRINTER, DERIVED: a tree printed as its language's canonical text — the parser's inverse, its layout read off the
++//! same rules. A GROUP is what lies on one line where it fits and breaks where it does not: a bracketed list, a run of
++//! one operator, a chain of reads. Widths are sums over the tokens, so whether a group fits is one subtraction, and one
++//! pass down the tree lays every line: linear in the source. What stands between two tokens — a comment, a blank line —
++//! stays between them, so nothing a writer wrote is lost or passes a token.
++use items.{SyntaxItem}
++use green.{SyntaxKind, SyntaxTree}
++use lexicon.{SyntaxTokenId}
++use parser.{SyntaxParser}
++use steps.{SyntaxRuleId, SyntaxStep}
++use @std.text.{codepoint_count, repeat}
++
++/// The column no line passes where a group can break.
++const LINE_WIDTH: int = 100
++
++/// How much deeper a broken group's items stand.
++const INDENT_WIDTH: int = 4
++
++/// The punctuation that stands tight against what is before it, and that which joins both its sides.
++const TIGHT_BEFORE: List<string> = [",", ":", "?", "."]
++const TIGHT_AROUND: List<string> = [".", ".."]
++
++/// What a language says of its layout beyond its rules: the rules whose brackets stand tight around what they hold, and
++/// the operators no line breaks after.
++export type SyntaxPage = { tight: List<string>, flat: List<string> }
++
++/// A list a bracket holds: the kinds its items begin with, its separator (-1 where only a line parts them), whether a
++/// line may part them, and whether a separator may follow the last.
++type SyntaxListed = { begins: List<SyntaxKind>, separator: SyntaxTokenId, lines: bool, trailing: bool }
++
++/// A bracket a rule writes: its two literals, the literal ending a header before its items (-1 for none), its lists.
++type SyntaxEnclosure = { open: SyntaxTokenId, close: SyntaxTokenId, header: SyntaxTokenId, lists: List<SyntaxListed> }
++
++/// How a rule's nodes lie: its brackets, the tier of each operator it folds (none where it folds none), whether it is a chain (a rule, then any number of
++/// another), whether it stands only right after something, whether its brackets stand tight around what they hold, whether it is a row — items
++/// apart by one mark, and nothing else — whose columns align with its neighbours', and the marks that repeat before an
++/// item outside any bracket (`pattern ("or" pattern)*`).
++type SyntaxLaying = {
++    enclosures: List<SyntaxEnclosure>,
++    tiers: List<int>,
++    chains: bool,
++    follows: bool,
++    tight: bool,
++    row: bool,
++    repeats: List<SyntaxTokenId>,
++}
++
++impl SyntaxLaying {
++    fn folds() -> bool { !self.tiers.is_empty() }
++}
++
++/// A language's printer: each rule's laying, and what each token kind is.
++export type SyntaxPrinter = {
++    rules: List<SyntaxLaying>,
++    breaks: List<bool>,
++    punctuation: List<bool>,
++    tight_before: List<bool>,
++    tight_around: List<bool>,
++    breaking: List<bool>,
++    /// The kinds whose text opens or goes on a raw one — a string's hole, a foreign body — tight after, and before.
++    raw_after: List<bool>,
++    raw_before: List<bool>,
++    padded: List<bool>,
++    /// The kinds whose text is the source's own — a name, a number, a text — the literals that open
++    /// a bracket holding no space, and those that open one inside a text (`${`).
++    plain: List<bool>,
++    opens: List<bool>,
++    holes: List<bool>,
++}
++
++impl SyntaxParser {
++    /// This language's printer, read off its rules and what `page` says beyond them.
++    fn printer(page: SyntaxPage) -> SyntaxPrinter {
++        let lex = self.lexicon
++        let names = lex.names
++        let starting = self.rules.flat_map((r) -> self.elsewhere(r, false))
++        let raw = lex.raws.map(it.kind)
++        let roled = (k: int, ends: List<string>) -> raw.contains(k) ||
++            !lex.literal(k) && ends.any((e) -> names[k].ends_with(e))
++        SyntaxPrinter {
++            rules: [SyntaxLaying {
++                enclosures: self.enclosures(r),
++                tiers: match r.bare() { .Fold(_, _, tiers, _, _) -> tiers, _ -> [] },
++                chains: r.chains(),
++                follows: !starting.contains(i) && self.origins[i] == i,
++                tight: page.tight.contains(self.names[i]),
++                row: self.row(r),
++                repeats: self.repeated(r),
++            } for i, r in self.rules],
++            breaks: lex.breaks,
++            punctuation: [lex.literal(k) && !wordy(names[k]) for k in 0..names.length],
++            tight_before: names.map((n) -> TIGHT_BEFORE.any("\"${it}\"" == n)),
++            tight_around: names.map((n) -> TIGHT_AROUND.any("\"${it}\"" == n)),
++            breaking: [self.goes_on(k) && !page.flat.any("\"${it}\"" == n) for k, n in names],
++            raw_after: [roled(k, ["_begin", "_middle"]) for k in 0..names.length],
++            raw_before: [roled(k, ["_middle", "_end"]) for k in 0..names.length],
++            padded: names.map((n) -> n.length == 3 && mirrored(n) == "\"}\""),
++            plain: [!lex.literal(k) && !lex.breaks[k] for k in 0..names.length],
++            opens: names.map((n) -> mirrored(n) != null && !(n.length == 3 && mirrored(n) == "\"}\"")),
++            holes: names.map((n) -> n.length > 3 && mirrored(n) != null),
++        }
++    }
++
++    /// The brackets the rule `rule` writes: each literal ending in an opening glyph, and the nearest one after it in its
++    /// sequence that closes it.
++    fn enclosures(rule: SyntaxStep) -> List<SyntaxEnclosure> {
++        rule.within().flat_map((s) -> self.brackets(sequence(s)))
++    }
++
++    /// The brackets the sequence `items` writes.
++    fn brackets(items: List<SyntaxStep>) -> List<SyntaxEnclosure> {
++        [self.enclosure(items[i].token_id()!, items[j!].token_id()!, items.slice(i + 1, j!)) for i in 0..items.length if self.opens(items[i]) for j in [(i + 1..items.length).find((j: int) -> self.closes(items[i], items[j]))] if j != null]
++    }
++
++    /// Whether `step` is a literal that opens a bracket.
++    fn opens(step: SyntaxStep) -> bool {
++        let k? = step.token_id() else { return false }
++        self.lexicon.literal(k) && mirrored(self.lexicon.names[k]) != null
++    }
++
++    /// Whether the literal `close` is closes what `open` opens.
++    fn closes(open: SyntaxStep, close: SyntaxStep) -> bool {
++        let o? = open.token_id() else { return false }
++        let c? = close.token_id() else { return false }
++        mirrored(self.lexicon.names[o]) == self.lexicon.names[c]
++    }
++
++    /// The bracket of `open` and `close` around `inner`.
++    fn enclosure(open: SyntaxTokenId, close: SyntaxTokenId, inner: List<SyntaxStep>) -> SyntaxEnclosure {
++        let steps = inner.flat_map(it.within())
++        SyntaxEnclosure {
++            open: open,
++            close: close,
++            header: steps.flat_map(self.header_end).last() ?? -1,
++            lists: steps.flat_map(self.listed),
++        }
++    }
++
++    /// The literal an optional header ends at (`(name % "," "->")?`).
++    fn header_end(step: SyntaxStep) -> List<SyntaxTokenId> {
++        let held = match step.bare() {
++            .Maybe(item, _) -> branches_of(item).flat_map(sequence),
++            _ -> [],
++        }
++        let last? = held.last()?.token_id() else { return [] }
++        if held.length > 1 && self.lexicon.literal(last) && sequence_listed(held) { [last] } else { [] }
++    }
++
++    /// The list `step` is: items apart by a separator, or any number of a separator and an item.
++    fn listed(step: SyntaxStep) -> List<SyntaxListed> {
++        let breaks = self.lexicon.breaks
++        match step.bare() {
++            .Sep(item, _, between, ended) -> [
++                SyntaxListed {
++                    begins: self.begins(item),
++                    separator: between.members().find(!breaks[it]) ?? -1,
++                    lines: between.members().any(breaks[it]),
++                    trailing: ended,
++                },
++            ],
++            .Many(item, _) -> {
++                let held? = branches_of(item).map(sequence).find(it.length > 1) else { return [] }
++                let k? = held[0].token_id() else { return [] }
++                [
++                    SyntaxListed {
++                        begins: self.begins(held[1]),
++                        separator: if breaks[k] { -1 } else { k },
++                        lines: breaks[k],
++                        trailing: true,
++                    },
++                ]
++            },
++            _ -> [],
++        }
++    }
++
++    /// The kinds of entry `step` can begin with, a rule's node one of them.
++    fn begins(step: SyntaxStep) -> List<SyntaxKind> {
++        match step {
++            .Token(id) -> [id],
++            .Rule(id, _) -> [self.lexicon.names.length + self.origins[id]],
++            .Seq(items, _) -> {
++                let upto = items.find_index((s) -> !s.may_be_empty()) ?? items.length - 1
++                items.take(upto + 1).flat_map(self.begins)
++            },
++            .Choice(branches, _, _, _, _) -> branches.flat_map(self.begins),
++            .Many(item, _) or .Maybe(item, _) or .Label(_, item) or .Sep(item, _, _, _) or .Fold(item, _, _, _, _) -> self.begins(item),
++        }
++    }
++}
++
++/// Each way `step` may go: its branches where it is a choice, else itself alone.
++fn branches_of(step: SyntaxStep) -> List<SyntaxStep> { match step.bare() { .Choice(branches, _, _, _, _) -> branches, rest -> [step] } }
++
++/// `step`'s items where it is a sequence, else itself alone.
++fn sequence(step: SyntaxStep) -> List<SyntaxStep> { match step.bare() { .Seq(items, _) -> items, rest -> [step] } }
++
++/// Whether `items` hold a list.
++fn sequence_listed(items: List<SyntaxStep>) -> bool {
++    items.any((s) -> match s.bare() { .Sep(_, _, _, _) -> true, _ -> false })
++}
++
++/// Whether the literal named `name` holds a letter or a digit: a word, not punctuation.
++fn wordy(name: string) -> bool {
++    let b = name.bytes()
++    (0..b.length)
++        .any(
++            (i) -> b.at(i) >= 97 && b.at(i) <= 122 ||
++                b.at(i) >= 65 && b.at(i) <= 90 ||
++                b.at(i) == 95,
++        )
++}
++
++/// The name of the literal that closes the one named `name` (`"("`), where its last glyph opens a bracket.
++fn mirrored(name: string) -> string? {
++    if name.length < 3 { return null }
++    match name.bytes().at(name.length - 2) {
++        40 -> "\")\"",
++        91 -> "\"]\"",
++        123 -> "\"}\"",
++        60 -> "\">\"",
++        _ -> null,
++    }
++}
++
++impl SyntaxParser {
++    /// Each rule `step` calls where it does not stand right after something other than a literal, `after` whether `step` does.
++    fn elsewhere(step: SyntaxStep, after: bool) -> List<SyntaxRuleId> {
++        match step {
++            .Token(_) -> [],
++            .Rule(id, _) -> if after { [] } else { [id] },
++            .Seq(items, _) -> [r for i, s in items for r in self.elsewhere(s, if i == 0 { after } else { self.stands(items[i - 1]) })],
++            .Choice(branches, _, _, _, _) -> branches.flat_map((b) -> self.elsewhere(b, after)),
++            .Many(item, _) or .Maybe(item, _) or .Label(_, item) -> self.elsewhere(item, after),
++            .Sep(item, _, _, _) or .Fold(item, _, _, _, _) -> self.elsewhere(item, false),
++        }
++    }
++
++    /// Whether `rule` is items apart by one mark, and nothing else.
++    fn row(rule: SyntaxStep) -> bool {
++        match rule.bare() {
++            .Sep(_, _, between, ended) -> !ended && between.members().all((k) -> !self.lexicon.breaks[k] && !self.commas(k)),
++            rest -> false,
++        }
++    }
++
++    /// Whether the kind `k` is a mark that stands tight against the item before it.
++    fn commas(k: SyntaxTokenId) -> bool { TIGHT_BEFORE.any("\"${it}\"" == self.lexicon.names[k]) }
++
++    /// The words that repeat before an item in `rule`, outside any bracket.
++    fn repeated(rule: SyntaxStep) -> List<SyntaxTokenId> {
++        [k! for s in rule.within() for item in self.repeating(s) for k in [sequence(item)[0].token_id()] if k != null && self.lexicon.literal(k!) && wordy(self.lexicon.names[k!])]
++    }
++
++    /// Whether a line may break after the kind `k` with nothing ended: anywhere, in a language whose lines end nothing.
++    fn goes_on(k: SyntaxTokenId) -> bool { self.layout.goes_on.get(k) ?? true }
++
++    /// What `step` repeats, where it is any number of something longer than one.
++    fn repeating(step: SyntaxStep) -> List<SyntaxStep> {
++        match step.bare() {
++            .Many(item, _) -> branches_of(item).filter(sequence(it).length > 1),
++            rest -> [],
++        }
++    }
++
++    /// Whether `step` is something, not one literal.
++    fn stands(step: SyntaxStep) -> bool {
++        let k? = step.token_id() else { return true }
++        !self.lexicon.literal(k)
++    }
++}
++
++impl SyntaxStep {
++    /// Whether this rule is a chain: a rule, then any number of another.
++    fn chains() -> bool {
++        let items = sequence(self)
++        items.length == 2 &&
++            items[0].rule_id() != null &&
++            match items[1].bare() {
++                .Many(item, _) -> branches_of(item).any(it.rule_id() != null),
++                _ -> false,
++            }
++    }
++}
++
++/// A comment: its words, whether it stands on a line of its own, and whether a blank line stands before it.
++type SyntaxRemark = { text: string, own: bool, blank: bool }
++
++/// A bracket as a source wrote it: its tokens' places among the printed, and its list — none where it holds no list.
++type SyntaxGroup = { close: int, first: int, listed: SyntaxListed? }
++
++/// A tree being printed. Each list is by a token's place among the significant ones: `at` its entry; `space` how many
++/// spaces stand before it on its line, `text` its words and `width` their length; `line` the column it begins a line at,
++/// -1 where it begins none; `forced` whether a line must begin at it, `may` whether one can.
++type SyntaxPrinting = {
++    printer: SyntaxPrinter,
++    tree: SyntaxTree,
++    at: List<int>,
++    heads: List<int>,
++    tails: List<int>,
++    parents: List<int>,
++    tight: List<bool>,
++    space: List<int>,
++    text: List<string>,
++    after: List<string>,
++    dropped: List<bool>,
++    line: List<int>,
++    inner: List<int>,
++    forced: List<bool>,
++    may: List<bool>,
++    written: List<bool>,
++    /// Whether a source wrote something, if only a space, before each; whether each ends a bracket inside a name's text.
++    gap: List<bool>,
++    ends: List<bool>,
++    blank: List<bool>,
++    remarks: List<List<SyntaxRemark>>,
++    groups: Map<int, SyntaxGroup>,
++    /// The widths, the forced lines and the texts of several lines before each place, summed; the next place a line can begin.
++    widths: List<int>,
++    forces: List<int>,
++    tall: List<int>,
++    next: List<int>,
++    column: int = 0,
++}
++
++impl SyntaxPrinter {
++    /// `tree` as canonical text; the last remarks among it, and no line's end after.
++    fn printed(tree: SyntaxTree) -> string {
++        mut p = self.started(tree)
++        p.remarked()
++        p.spaced()
++        p.grouped()
++        p.aligned()
++        p.summed()
++        p.walk(tree.root(), 0)
++        p.joined()
++    }
++
++    /// `tree` with nothing laid yet: its significant tokens, and where each entry begins and ends among them.
++    fn started(tree: SyntaxTree) -> SyntaxPrinting {
++        let n = tree.count()
++        let at = [e for e in 0..n if tree.significant_at(e)]
++        mut heads = [-1 for _e in 0..n]
++        mut tails = [-1 for _e in 0..n]
++        mut parents = [-1 for _e in 0..n]
++        for t, e in at {
++            heads[e] = t
++            tails[e] = t
++        }
++        for e in 0..n {
++            if tree.kind(e) >= tree.rules_from {
++                mut k = e - 1
++                while k > e - tree.size(e) {
++                    parents[k] = e
++                    if heads[k] >= 0 {
++                        heads[e] = heads[k]
++                        if tails[e] < 0 { tails[e] = tails[k] }
++                    }
++                    k = k - tree.size(k)
++                }
++            }
++        }
++        let m = at.length
++        SyntaxPrinting {
++            printer: self,
++            tree: tree,
++            at: at,
++            heads: heads,
++            tails: tails,
++            parents: parents,
++            tight: [false for _e in 0..n],
++            space: [0 for _t in 0..m],
++            text: at.map((e) -> tree.token_text(tree.place(e))),
++            after: ["" for _t in 0..m],
++            dropped: [false for _t in 0..m],
++            line: [-1 for _t in 0..m],
++            inner: [0 for _t in 0..m],
++            forced: [false for _t in 0..m],
++            may: [false for _t in 0..m],
++            written: [false for _t in 0..m],
++            gap: [false for _t in 0..m],
++            ends: [false for _t in 0..m],
++            blank: [false for _t in 0..m + 1],
++            remarks: [[] for _t in 0..m + 1],
++            groups: {},
++            widths: [],
++            forces: [],
++            tall: [],
++            next: [],
++        }
++    }
++}
++
++impl SyntaxPrinting {
++    /// The children of `e` that hold a significant token.
++    fn kids(e: int) -> List<int> { self.tree.children(e).filter(self.heads[it] >= 0) }
++
++    fn laying(e: int) -> SyntaxLaying { self.printer.rules[self.tree.rule_of(e)!] }
++
++    /// The kind of the token entry `e`; -1 for a node.
++    fn token(e: int) -> int { if self.tree.kind(e) < self.tree.rules_from { self.tree.kind(e) } else { -1 } }
++
++    fn breaking(e: int) -> bool { self.token(e) >= 0 && self.printer.breaks[self.token(e)] }
++
++    /// How many spaces stand before each token, read at the one node it and the token before it are both held by; and
++    /// each bracket, its separators and the places a line can begin.
++    mut fn spaced() {
++        for e in 0..self.tree.count() {
++            if self.tree.rule_of(e) != null && self.heads[e] >= 0 {
++                let kids = self.kids(e)
++                let laying = self.laying(e)
++                self.tight[e] = laying.follows || self.tight[kids[0]]
++                self.bracketed(kids, laying)
++                for i in 1..kids.length {
++                    self.space[self.heads[kids[i]]] = if !laying.folds() &&
++                        self.names_on(self.heads[kids[i]]) { if self.gap[self.heads[kids[i]]] { 1 } else { 0 } } else if self.tight_between(kids, i, laying) { 0 } else { 1 }
++                }
++                if laying.chains {
++                    for s in kids.drop(1) { if self.links(s) { self.may[self.heads[s]] = true } }
++                }
++                if laying.folds() &&
++                    kids.length > 2 &&
++                    self.printer.breaking[self.token(self.at[self.heads[kids[1]]])] { self.may[self.heads[kids.last()!]] = true }
++                for j in 1..kids.length {
++                    if laying.repeats.contains(self.token(kids[j - 1])) &&
++                        self.printer.breaking[self.token(kids[j - 1])] { self.may[self.heads[kids[j]]] = true }
++                }
++            }
++        }
++    }
++
++    /// Whether the step `s` of a chain is a link a line can begin at: a joining mark, then what it joins.
++    fn links(s: int) -> bool {
++        let t = self.heads[s]
++        self.printer.tight_around[self.token(self.at[t])]
++    }
++
++    /// Whether what stands between token `t` and the one before it is the source's to say: a name, and what may be the
++    /// rest of it or only follow it — a bracket, a text, a hole (`${t}Key`, `b"x"`, `tally (x)`).
++    fn names_on(t: int) -> bool {
++        let p = self.printer
++        let l = self.token(self.at[t - 1])
++        let r = self.token(self.at[t])
++        if p.raw_after[l] || p.raw_before[r] { return false }
++        (p.plain[l] || self.ends[t - 1]) && (p.plain[r] || p.opens[r])
++    }
++
++    /// Whether nothing stands between the children `i - 1` and `i` of a node.
++    fn tight_between(kids: List<int>, i: int, laying: SyntaxLaying) -> bool {
++        let p = self.printer
++        let left = self.at[self.tails[kids[i - 1]]]
++        let right = self.at[self.heads[kids[i]]]
++        let l = self.token(left)
++        let r = self.token(right)
++        if p.breaks[l] || p.breaks[r] || p.raw_after[l] || p.raw_before[r] { return true }
++        let opened = kids[i - 1] == left && laying.enclosures.any(it.open == l)
++        let closed = kids[i] == right && laying.enclosures.any(it.close == r)
++        if opened && closed { return true }
++        if opened { return laying.tight || !p.padded[l] || self.glued(kids[i - 1]) }
++        if closed { return laying.tight || !self.braced(kids, i) }
++        if laying.folds() {
++            let after = kids[i - 1] == left
++            let before = kids[i] == right
++            return after && p.tight_around[l] || before && p.tight_around[r] || after && before
++        }
++        if self.tight[kids[i]] && p.punctuation[r] && !p.padded[r] { return true }
++        if kids[i] == right && p.punctuation[r] {
++            if laying.enclosures.any(it.open == r) && !p.padded[r] && l != r { return !self.separates(left, kids, i - 1, laying) }
++            if p.tight_before[r] { return true }
++        }
++        if laying.enclosures.any(it.close == l) { return false }
++        if kids[i - 1] == left && p.punctuation[l] && !p.padded[l] {
++            return p.tight_around[l] || i == 1 || self.separates(kids[i - 2], kids, i - 2, laying)
++        }
++        false
++    }
++
++    /// Whether the token `kids[i]` closes a padded bracket.
++    fn braced(kids: List<int>, i: int) -> bool {
++        kids
++            .take(i)
++            .any((k) -> self.token(k) >= 0 && self.printer.padded[self.token(k)] && !self.glued(k))
++    }
++
++    /// Whether the token `e` stands right after a mark that joins it to what is before it: a bracket there holds no space.
++    fn glued(e: int) -> bool {
++        let t = self.heads[e]
++        t > 0 && self.printer.tight_around[self.token(self.at[t - 1])]
++    }
++
++    /// Whether the child `kids[i]` opens a bracket or parts a list's items: what stands after it heads an item.
++    fn separates(e: int, kids: List<int>, i: int, laying: SyntaxLaying) -> bool {
++        let k = self.token(e)
++        k >= 0 &&
++            (laying.enclosures.any((b) -> b.open == k || b.lists.any(it.separator == k)) ||
++                self.printer.breaks[k])
++    }
++
++    /// Each bracket `kids` write, its list found by what its first item begins with, its separators dropped.
++    mut fn bracketed(kids: List<int>, laying: SyntaxLaying) {
++        for i in 0..kids.length {
++            let k = self.token(kids[i])
++            let close = if k < 0 { -1 } else { self.closing(kids, i, laying, k) }
++            if close > i {
++                let found = laying
++                    .enclosures
++                    .filter((b) -> b.open == k && b.close == self.token(kids[close]))
++                let b = found
++                    .find(
++                        (b) -> kids
++                            .slice(i + 1, close)
++                            .any((e) -> b.lists.any(it.begins.contains(self.tree.kind(e)))),
++                    ) ?? found[0]
++                let header = (i + 1..close)
++                    .find((j) -> b.header >= 0 && self.token(kids[j]) == b.header) ?? i
++                let first = header + 1
++                let held = if first < close { self.held(kids, first, close, b, k) } else { null }
++                self
++                    .groups
++                    .set(
++                        self.heads[kids[i]],
++                        SyntaxGroup {
++                            close: self.heads[kids[close]],
++                            first: if first < close { self.heads[kids[first]] } else { -1 },
++                            listed: held,
++                        },
++                    )
++                if held != null { self.separated(kids, first, close, held!) }
++                self.ends[self.heads[kids[close]]] = self.printer.holes[k]
++            }
++        }
++    }
++
++    /// Where among `kids` the bracket `kids[i]` opens closes; -1 where it opens none.
++    fn closing(kids: List<int>, i: int, laying: SyntaxLaying, k: int) -> int {
++        let closers = [b.close for b in laying.enclosures if b.open == k]
++        if closers.is_empty() { return -1 }
++        (i + 1..kids.length).find((j) -> closers.contains(self.token(kids[j]))) ?? -1
++    }
++
++    /// The list `kids` from `first` up to `close` are, held by the bracket `b` that `k` opens: none where they are none,
++    /// but braces, whose whole is an item.
++    fn held(kids: List<int>, first: int, close: int, b: SyntaxEnclosure, k: int) -> SyntaxListed? {
++        let l? = b.lists.find(it.begins.contains(self.tree.kind(kids[first]))) else {
++            return if self.printer.padded[k] &&
++                !self.printer.raw_before[self.token(self.at[self.heads[kids[first]]])] { SyntaxListed { begins: [], separator: -1, lines: true, trailing: false } } else { null }
++        }
++        if self.one_each(kids, first, close, l) { self.as_written(kids, first, close, l) } else { null }
++    }
++
++    /// The list `l` as `kids` from `first` up to `close` write it: where only lines part its items, its separator is none.
++    fn as_written(kids: List<int>, first: int, close: int, l: SyntaxListed) -> SyntaxListed {
++        let between = kids.slice(first, close)
++        if l.lines &&
++            (between.any(self.breaking) || self.written[self.heads[kids[first]]]) &&
++            !between.any((e) -> self.token(e) == l.separator) { l with { separator: -1 } } else { l }
++    }
++
++    /// Whether each stretch of `kids` between two separators is one item, not an item and what goes on from it.
++    fn one_each(kids: List<int>, first: int, close: int, l: SyntaxListed) -> bool {
++        if l.separator < 0 { return true }
++        (first + 1..close).all((j) -> self.token(kids[j - 1]) >= 0 || self.token(kids[j]) >= 0)
++    }
++
++    fn parts(e: int, l: SyntaxListed) -> bool { self.breaking(e) && l.lines || self.token(e) >= 0 && self.token(e) == l.separator }
++
++    /// The separators of a list among `kids` from `first` up to `close`, each said as the list says it, and the places
++    /// its items begin.
++    mut fn separated(kids: List<int>, first: int, close: int, l: SyntaxListed) {
++        self.may[self.heads[kids[first]]] = true
++        self.may[self.heads[kids[close]]] = true
++        for j in first..close {
++            let e = kids[j]
++            if self.parts(e, l) {
++                let t = self.heads[e]
++                let last = j + 1 == close
++                self.handed(t)
++                self.text[t] = if last || l.separator < 0 { "" } else { "," }
++                if !last {
++                    self.may[self.heads[kids[j + 1]]] = true
++                    if l.separator < 0 { self.forced[self.heads[kids[j + 1]]] = true }
++                }
++            }
++        }
++    }
++
++    /// The separator `t` dropped: what stood before it stands before the token after it.
++    mut fn handed(t: int) {
++        self.dropped[t] = true
++        if self.remarks[t].is_empty() { return }
++        self.remarks[t + 1] = self.remarks[t].concat(self.remarks[t + 1])
++        self.forced[t + 1] = true
++        self.remarks[t] = []
++        self.forced[t] = false
++    }
++
++    /// What stands between each two tokens: its comments, whether a blank line stands before the next, and whether a
++    /// line begins there as written.
++    mut fn remarked() {
++        let lexed = self.tree.lexed
++        mut t = 0
++        mut held: List<SyntaxRemark> = []
++        mut ends = 1
++        for place, k in lexed.kinds {
++            let text = self.tree.token_text(place)
++            if self.printer.breaks[k] || text.trim().is_empty() {
++                ends = ends + lines_ended(text)
++            } else if self.tree.trivia[k] {
++                held.push(SyntaxRemark { text: text, own: ends > 0, blank: ends > 1 })
++                ends = 0
++            }
++            if !self.tree.trivia[k] {
++                let before = if place > 0 { lexed.kinds[place - 1] } else { k }
++                self.gap[t] = self.tree.trivia[before] || self.printer.breaks[before]
++                if self.printer.breaks[k] {
++                    self.dropped[t] = true
++                    self.may[t] = true
++                    self.text[t] = ""
++                    self.written[t] = ends > 0
++                } else {
++                    self.written[t] = ends > 0 || !held.is_empty()
++                    self.remarks[t] = held
++                    self.blank[t] = ends > 1
++                    if !held.is_empty() || self.blank[t] { self.forced[t] = true }
++                    held = []
++                    ends = 0
++                }
++                t = t + 1
++            }
++        }
++        self.remarks[t] = held
++    }
++
++    /// Each body written over several lines, and each list in braces whose first item is written on a line of its own, stays
++    /// broken.
++    mut fn grouped() {
++        for open in self.groups.keys() {
++            let g = self.groups.get(open)!
++            let l? = g.listed else { continue }
++            let body = l.separator < 0 && (open + 1..g.close + 1).any(self.written[it])
++            let braces = self.printer.padded[self.token(self.at[open])] && self.written[g.first]
++            if body || braces { self.forced[g.first] = true }
++        }
++    }
++
++    /// The rows of each table padded so its columns align: rows are the nodes of one rule that stand together.
++    mut fn aligned() {
++        for e in 0..self.tree.count() {
++            if self.tree.rule_of(e) != null && self.heads[e] >= 0 {
++                let rows = self
++                    .kids(e)
++                    .filter((k) -> self.token(k) < 0 && self.laying(k).row)
++                    .map(self.kids)
++                for c in 0..rows.map(it.length).max() ?? 0 {
++                    if c % 2 == 0 { self.column_aligned(rows.filter(it.length > c + 1), c) }
++                }
++            }
++        }
++    }
++
++    /// The cells `row[c]` of `rows` made as wide as the widest, each by the space before the mark after it.
++    mut fn column_aligned(rows: List<List<int>>, c: int) {
++        let wide = rows.map((r) -> self.cell_width(r[c])).max() ?? 0
++        for r in rows {
++            let mark = self.heads[r[c + 1]]
++            self.space[mark] = 1 + wide - self.cell_width(r[c])
++        }
++    }
++
++    /// How wide the entry `e` is on one line.
++    fn cell_width(e: int) -> int {
++        let a = self.heads[e]
++        mut wide = codepoint_count(self.text[a])
++        for t in a + 1..self.tails[e] + 1 { wide = wide + self.space[t] + codepoint_count(self.text[t]) }
++        wide
++    }
++
++    /// The sums a group is measured by.
++    mut fn summed() {
++        let m = self.at.length
++        mut wide = 0
++        mut force = 0
++        mut tall = 0
++        for t in 0..m {
++            self.widths.push(wide)
++            self.forces.push(force)
++            self.tall.push(tall)
++            wide = wide + self.space[t] + codepoint_count(self.text[t])
++            if self.forced[t] { force = force + 1 }
++            if self.text[t].contains("\n") { tall = tall + 1 }
++        }
++        self.widths.push(wide)
++        self.forces.push(force)
++        self.tall.push(tall)
++        self.next = [m for _t in 0..m + 1]
++        for k in 0..m {
++            let t = m - 1 - k
++            self.next[t] = if self.may[t] || self.forced[t] { t } else { self.next[t + 1] }
++        }
++    }
++
++    /// Whether the tokens from `a` to `b` lie on the line as it stands: none must begin a line, and they and what must
++    /// follow them pass no edge.
++    fn fits(a: int, b: int) -> bool {
++        if self.forces[b + 1] > self.forces[a + 1] || self.tall[b + 1] > self.tall[a] { return false }
++        let from = if self.line[a] >= 0 { self.line[a] - self.space[a] } else { self.column }
++        from + self.widths[self.next[b + 1]] - self.widths[a] <= LINE_WIDTH
++    }
++
++    /// The tokens from `a` to `b` on the line as it stands.
++    mut fn flat(a: int, b: int) {
++        self.put(a, 0)
++        self.column = self.column + self.widths[b + 1] - self.widths[a + 1]
++    }
++
++    /// The token `t` where the line stands, `indent` the line it is of.
++    mut fn put(t: int, indent: int) {
++        if self.dropped[t] { return }
++        if self.line[t] < 0 && self.forced[t] && t > 0 { self.begin(t, indent + INDENT_WIDTH) }
++        self.column = if self.line[t] >= 0 { self.line[t] } else { self.column + self.space[t] }
++        let text = self.text[t]
++        self.column = if text.contains("\n") { codepoint_count(text.split("\n").last()!) } else { self.column + codepoint_count(text) }
++    }
++
++    /// The token `t` beginning a line at `column`.
++    mut fn begin(t: int, column: int) { self.line[t] = column }
++
++    /// The entry `e` laid, in a line indented `indent`.
++    mut fn walk(e: int, indent: int) {
++        let a = self.heads[e]
++        if a < 0 { return }
++        if self.token(e) >= 0 {
++            self.put(a, indent)
++            return
++        }
++        let laying = self.laying(e)
++        let kids = self.kids(e)
++        if kids[0] == self.at[a] &&
++            self.printer.raw_after[self.token(kids[0])] &&
++            self.forces[self.tails[e] + 1] == self.forces[a + 1] {
++            self.flat(a, self.tails[e])
++            return
++        }
++        if laying.chains && kids.length > 1 {
++            self.chained(e, kids, indent)
++            return
++        }
++        if laying.folds() &&
++            kids.length > 2 &&
++            self.printer.breaking[self.token(self.at[self.heads[kids[1]]])] {
++            self.run(e, indent)
++            return
++        }
++        let bodies = self.bodies(e, kids)
++        let from = if bodies.length < 2 { 0 } else { kids.find_index((k) -> self.groups.get(self.heads[k])?.first == bodies[0]) ?? 0 }
++        self.through(kids, 0, from, laying, indent)
++        self.together(e, bodies)
++        self.through(kids, from, kids.length, laying, indent)
++    }
++
++    /// Two bodies or more of the node `e`, the first of them next to lay, break together: where they and what ends `e`
++    /// lie on no one line, each is forced.
++    mut fn together(e: int, bodies: List<int>) {
++        let above = self.parents[e]
++        if bodies.length < 2 || above >= 0 && self.tree.kind(above) == self.tree.kind(e) { return }
++        if self.fits(bodies[0] - 1, self.tails[e]) { return }
++        for first in bodies { self.forced[first] = true }
++    }
++
++    /// Where each body the node `e` holds begins, and each its last child holds where that is a node of the same rule.
++    fn bodies(e: int, kids: List<int>) -> List<int> {
++        let own = [g!.first for k in kids for g in [self.groups.get(self.heads[k])] if g != null && self.body(k, g!)]
++        let last = kids.last()!
++        if self.token(last) >= 0 || self.tree.kind(last) != self.tree.kind(e) { return own }
++        own.concat(self.bodies(last, self.kids(last)))
++    }
++
++    /// Whether the child `k` is the bracket `g` and no more, its items a line each, no header before them.
++    fn body(k: int, g: SyntaxGroup) -> bool {
++        g.first == self.heads[k] + 1 &&
++            g.listed?.separator ?? 0 < 0 &&
++            (self.token(k) >= 0 || self.tails[k] == g.close)
++    }
++
++    /// The children `kids` from `from` up to `to` laid, each bracket among them a group.
++    mut fn through(kids: List<int>, from: int, to: int, laying: SyntaxLaying, indent: int) {
++        mut i = from
++        mut fresh = false
++        while i < to {
++            let e = kids[i]
++            if fresh && !self.breaking(e) { self.begin(self.heads[e], indent) }
++            fresh = self.breaking(e) && i > from
++            let last = self.repeats_to(kids, i, to, laying)
++            if last > i {
++                self.repeated(kids, i, last, indent)
++                i = last + 1
++                continue
++            }
++            let g = if self.token(e) >= 0 { self.groups.get(self.heads[e]) } else { null }
++            if g == null {
++                self.walk(e, indent)
++                i = i + 1
++            } else {
++                let close = (i + 1..kids.length).find((j) -> self.heads[kids[j]] == g!.close)!
++                self.group(kids, i, close, g!, laying, indent)
++                i = close + 1
++            }
++        }
++    }
++
++    /// Where among `kids`, before `to`, the items a repeated word joins to `kids[i]` end; `i` where none does.
++    fn repeats_to(kids: List<int>, i: int, to: int, laying: SyntaxLaying) -> int {
++        mut last = i
++        while last + 2 < to && laying.repeats.contains(self.token(kids[last + 1])) { last = last + 2 }
++        last
++    }
++
++    /// The items `kids[from]` to `kids[last]`, a word between each two: on one line where they lie so, and where no line
++    /// may break after the word, else a line after each whose item would pass the edge.
++    mut fn repeated(kids: List<int>, from: int, last: int, indent: int) {
++        let a = self.heads[kids[from]]
++        let b = self.tails[kids[last]]
++        let whole = !self.printer.breaking[self.token(kids[from + 1])] &&
++            self.forces[b + 1] == self.forces[a + 1]
++        if whole || self.fits(a, b) {
++            self.flat(a, b)
++            return
++        }
++        self.walk(kids[from], indent)
++        for j in from + 1..last + 1 {
++            let head = self.heads[kids[j]]
++            if (j - from) % 2 == 0 && !self.fits(head, self.tails[kids[j]]) { self.begin(head, indent + INDENT_WIDTH) }
++            self.walk(kids[j], indent + INDENT_WIDTH)
++        }
++    }
++
++    /// The bracket from `kids[open]` to `kids[close]`: on one line where it lies so, else an item a line.
++    mut fn group(
++        kids: List<int>,
++        open: int,
++        close: int,
++        g: SyntaxGroup,
++        laying: SyntaxLaying,
++        indent: int,
++    ) {
++        let a = self.heads[kids[open]]
++        let deeper = indent + INDENT_WIDTH
++        self.inner[g.close] = INDENT_WIDTH
++        let l? = g.listed else {
++            self.put(a, indent)
++            self.through(kids, open + 1, close, laying, indent)
++            if self.forced[g.close] { self.begin(g.close, indent) }
++            self.put(g.close, indent)
++            return
++        }
++        if !self.forced[g.first] && self.fits(a, g.close) {
++            self.flat(a, g.close)
++            return
++        }
++        self.put(a, indent)
++        let first = (open + 1..close).find((j) -> self.heads[kids[j]] == g.first)!
++        self.through(kids, open + 1, first, laying, indent)
++        self.begin(g.first, deeper)
++        self.items(kids, first, close, l, laying, deeper)
++        self.begin(g.close, indent)
++        self.put(g.close, indent)
++    }
++
++    /// A broken list's items, each on lines of its own, its separator after it.
++    mut fn items(
++        kids: List<int>,
++        first: int,
++        close: int,
++        l: SyntaxListed,
++        laying: SyntaxLaying,
++        indent: int,
++    ) {
++        mut from = first
++        for j in first..close + 1 {
++            if j == close || self.parts(kids[j], l) {
++                if j > from {
++                    if from > first { self.begin(self.heads[kids[from]], indent) }
++                    self.through(kids, from, j, laying, indent)
++                    if l.separator >= 0 && (j < close - 1 || l.trailing) { self.after[self.tails[kids[j - 1]]] = "," }
++                }
++                if j < close { self.text[self.heads[kids[j]]] = "" }
++                from = j + 1
++            }
++        }
++    }
++
++    /// A chain: on one line where it lies so — a last link holding no bracket of its own by what it begins with — else a
++    /// line at each link.
++    mut fn chained(e: int, kids: List<int>, indent: int) {
++        if !kids.drop(1).any(self.links) {
++            for k in kids { self.walk(k, indent) }
++            return
++        }
++        let end = kids.drop(1).filter((k) -> self.space[self.heads[k]] == 0).last() ?? kids[0]
++        let held = end == kids[0] ||
++            self
++                .kids(end)
++                .any((k) -> self.token(k) >= 0 && self.groups.get(self.heads[k])?.listed != null)
++        if self.fits(self.heads[e], if held { self.tails[end] } else { self.heads[end] }) {
++            for k in kids { self.walk(k, indent) }
++            return
++        }
++        mut at = indent
++        for i, k in kids {
++            if i > 0 && self.links(k) {
++                at = indent + INDENT_WIDTH
++                self.begin(self.heads[k], at)
++            }
++            self.walk(k, at)
++        }
++    }
++
++    /// A run of one tier's operators: on one line where it lies so, else a line after each operator.
++    mut fn run(e: int, indent: int) {
++        if self.fits(self.heads[e], self.tails[e]) {
++            self.flat(self.heads[e], self.tails[e])
++            return
++        }
++        mut operands: List<int> = []
++        mut operators: List<List<int>> = []
++        let kids = self.kids(e)
++        let tiers = self.laying(e).tiers
++        let tier = tiers[self.token(kids[1])]
++        mut at = e
++        mut more = true
++        while more {
++            let ks = self.kids(at)
++            operands.push(ks.last()!)
++            operators.push(ks.slice(1, ks.length - 1))
++            at = ks[0]
++            more = self.tree.kind(at) == self.tree.kind(e) &&
++                self.kids(at).length > 2 &&
++                tiers[self.token(self.kids(at)[1])] == tier
++        }
++        let deeper = indent + INDENT_WIDTH
++        self.walk(at, deeper)
++        for i in 0..operands.length {
++            let j = operands.length - 1 - i
++            for o in operators[j] { self.walk(o, indent) }
++            self.begin(self.heads[operands[j]], deeper)
++            self.walk(operands[j], deeper)
++        }
++    }
++
++    /// Every token at its place, and what stood between them.
++    fn joined() -> string {
++        mut out: List<string> = []
++        for t in 0..self.at.length {
++            if !self.dropped[t] || !self.text[t].is_empty() {
++                if t == 0 || self.line[t] >= 0 || !self.remarks[t].is_empty() {
++                    let column = if self.line[t] < 0 { 0 } else { self.line[t] }
++                    self.said(self.remarks[t], column + self.inner[t], out)
++                    parted(self.blank[t], out)
++                    out.push(repeat(" ", column))
++                } else if self.space[t] > 0 {
++                    out.push(repeat(" ", self.space[t]))
++                }
++                out.push(self.text[t])
++                out.push(self.after[t])
++            }
++        }
++        self.said(self.remarks[self.at.length], 0, out)
++        out.join("")
++    }
++
++    /// The comments `remarks`, each trailing its line or on one of its own at `column`.
++    fn said(remarks: List<SyntaxRemark>, column: int, mut out: List<string>) {
++        for r in remarks {
++            if r.own {
++                parted(r.blank, out)
++                out.push(repeat(" ", column))
++            } else {
++                out.push(" ")
++            }
++            out.push(r.text)
++        }
++    }
++}
++
++/// The line `out` holds ended, a blank one after it where `blank`: at the start, only the blank one.
++fn parted(blank: bool, mut out: List<string>) {
++    if !out.is_empty() { out.push("\n") }
++    if blank { out.push("\n") }
++}
++
++impl SyntaxParser {
++    /// The texts `printed` of the items `items` of `text` as one source: each begins a line, a blank one before it where
++    /// one stood there.
++    fn stacked(text: string, items: List<SyntaxItem>, printed: List<string>) -> string {
++        mut out: List<string> = []
++        for i, p in printed {
++            let blank = i > 0 && text.substring(items[i - 1].to, items[i].from).contains("\n\n")
++            parted(blank && !p.starts_with("\n"), out)
++            out.push(if i == 0 { p.trim() } else { p })
++        }
++        let said = out.join("")
++        if said.trim().is_empty() { "" } else { "${said}\n" }
++    }
++
++}
++
++impl SyntaxPrinter {
++    /// Whether the printing `again` gives back all `tree` says: the same nodes over the same tokens, every comment where it
++    /// stood among them. Linear in the two.
++    fn gives_back(tree: SyntaxTree, again: SyntaxTree) -> bool {
++        self.outline(tree) == self.outline(again) && self.words(tree) == self.words(again)
++    }
++
++    /// The shape of `tree`: each node's rule and how many parts it holds, separators apart, children before their parent.
++    fn outline(tree: SyntaxTree) -> List<int> {
++        [x for e in 0..tree.count() if tree.kind(e) >= tree.rules_from for x in [tree.kind(e), tree.children(e).filter((c) -> self.says(tree, c)).length]]
++    }
++
++    /// Whether the entry `e` is a node, or a token a printing gives back.
++    fn says(tree: SyntaxTree, e: int) -> bool {
++        tree.kind(e) >= tree.rules_from ||
++            tree.significant_at(e) && self.keeps(tree.kind(e), tree.token_text(tree.place(e)))
++    }
++
++    /// Each token and comment of `tree` in order, but what a printing says its own way: the lines' ends and the separators.
++    fn words(tree: SyntaxTree) -> List<string> {
++        [w for i, k in tree.lexed.kinds for w in [tree.token_text(i).trim()] if !w.is_empty() && self.keeps(k, w)]
++    }
++
++    /// Whether a printing gives back the token `text` of the kind `k` as it stands.
++    fn keeps(k: SyntaxTokenId, text: string) -> bool { !self.breaks[k] && text != "," }
++}
++
++/// How many lines `text` ends.
++fn lines_ended(text: string) -> int {
++    let b = text.bytes()
++    [i for i in 0..b.length if b.at(i) == 10].length
++}
+diff --git a/packages/std-syntax/src/shape.av b/packages/std-syntax/src/shape.av
+index 1bbd1f2..a0bbf2a 100644
+--- a/packages/std-syntax/src/shape.av
++++ b/packages/std-syntax/src/shape.av
+@@ -103,6 +103,8 @@ export type SyntaxTier = {
+     /// Its operators whose operation holds only where each operand does, and fails only where each operand does.
+     both: List<string> = [],
+     either: List<string> = [],
++    /// Whether no line breaks after its operators: a long operation breaks inside its operands.
++    flat: bool = false,
+ }
+ 
+ impl SyntaxTier {
+@@ -136,6 +138,7 @@ export fn left(
+     absent: List<string> = [],
+     both: List<string> = [],
+     either: List<string> = [],
++    flat: bool = false,
+ ) -> SyntaxTier {
+     SyntaxTier {
+         ops: ops,
+@@ -148,6 +151,7 @@ export fn left(
+         absent: absent,
+         both: both,
+         either: either,
++        flat: flat,
+     }
+ }
+ 
+@@ -161,6 +165,7 @@ export fn right(
+     absent: List<string> = [],
+     both: List<string> = [],
+     either: List<string> = [],
++    flat: bool = false,
+ ) -> SyntaxTier {
+     SyntaxTier {
+         ops: ops,
+@@ -173,6 +178,7 @@ export fn right(
+         absent: absent,
+         both: both,
+         either: either,
++        flat: flat,
+     }
+ }
+ 
+diff --git a/packages/std-syntax/src/syntax.av b/packages/std-syntax/src/syntax.av
+index c6cb8d8..65e345f 100644
+--- a/packages/std-syntax/src/syntax.av
++++ b/packages/std-syntax/src/syntax.av
+@@ -77,6 +77,8 @@ export component rule {
+     /// Whether a node of this rule holding nothing takes its type from what reads it: void — an empty block — where
+     /// nothing does, else its default's type, and refused where it is read and nothing says, or is wanted as another.
+     @column vacant: bool = false
++    /// Whether its brackets stand tight around what they hold, no space inside (`{"a": 1}`).
++    tight: bool = false
+     /// The roles this rule plays that a `within` names in place of a rule — each body a `return` may leave.
+     plays: List<string> = []
+     /// The rules one of which must hold a node of this rule — `return` within a fn — each named, or by a role it plays;
+diff --git a/packages/std-syntax/src/template.av b/packages/std-syntax/src/template.av
+index 21e951a..4d3d39e 100644
+--- a/packages/std-syntax/src/template.av
++++ b/packages/std-syntax/src/template.av
+@@ -8,6 +8,7 @@ use green.{SyntaxKind, SyntaxTree, cell}
+ use lexicon.{SyntaxLexed, SyntaxTokenId, hole_read, named_from}
+ use syntax.{syntax}
+ use parser.{SyntaxParser}
++use printing.{SyntaxPage, SyntaxPrinter}
+ 
+ /// A tree being spliced: its tokens, each a text and a kind, and its entries in postorder with their notes.
+ type SyntaxSplice = {
+@@ -214,6 +215,17 @@ impl syntax {
+         [f for g in self.sugars for f in sugar_declared(g.of, g.pattern, g.means, rules, self.start.name, itemized)]
+     }
+ 
++    /// This language's printer: `p`'s rules, and what its rules and tiers say of their layout.
++    fn printer(p: SyntaxParser) -> SyntaxPrinter {
++        p
++            .printer(
++                SyntaxPage {
++                    tight: self.rules.filter(it.tight).map(it.name),
++                    flat: [word for r in self.rules for t in r.shape.tiers() if t.flat for op in t.tokens() for word in op],
++                },
++            )
++    }
++
+     /// This language's sugars, each as `p` reads its templates, held by `p`'s grammar.
+     fn sugared(p: SyntaxParser) -> SyntaxSugars {
+         let scoping = self.scoping()
+diff --git a/packages/std-syntax/src/tests/printing_adversarial_spec.av b/packages/std-syntax/src/tests/printing_adversarial_spec.av
+new file mode 100644
+index 0000000..03895ad
+--- /dev/null
++++ b/packages/std-syntax/src/tests/printing_adversarial_spec.av
+@@ -0,0 +1,66 @@
++// The printer against sources meant to break it: the empty ones, the deep ones, notes in every place, widths counted in
++// characters, and text that is no source at all.
++use @std.test.{facts, same}
++use @std.text.{repeat}
++use tests.printing_fixtures.{NOTES, long, printed, printer}
++
++/// What the printer makes of `source`, said beside `source` alone where it is unmoved.
++fn unmoved(source: string) -> bool { printed(source) == source }
++
++spec "syntax — printing sources that say nothing" {
++    then "an empty one is empty, and one of spaces or lines alone too" {
++        facts(
++            {
++                "empty": printed("") == "",
++                "spaces": printed("   ") == "",
++                "lines": printed("\n\n\n") == "",
++            },
++        )
++    }
++    then "a note alone is kept" { facts({"alone": unmoved("# n"), "two, apart": unmoved("# n\n\n# m")}) }
++}
++
++spec "syntax — printing what does not parse" {
++    then "no hole is printed, wherever the source stops" {
++        let source = "a = [b, {c: (d + e).f(g)}]"
++        let cut = (1..source.length).filter((n) -> !NOTES.parsed(source.substring(0, n)).broken())
++        same(cut.map("${it}").join(" "), "")
++    }
++    then "a closer too many is broken" { same(printed("a = (b))"), "broken") }
++}
++
++spec "syntax — a note in every place" {
++    then "none is lost or moved past a word, whichever space of the source it stands in" {
++        let words = "a = [ b , { c : ( d + e ) . f ( g ) } ]".split(" ")
++        let wrong = (1..words.length)
++            .map((n) -> printed("${words.take(n).join(" ")} # n\n${words.drop(n).join(" ")}"))
++            .filter((t) -> t.starts_with("lost") || t.starts_with("moves"))
++        same(wrong.join(" | "), "")
++    }
++}
++
++spec "syntax — printing at the edge" {
++    then "a width is its characters, never its bytes" {
++        let source = "a = [${long(40)}, ${long(52)}] # nn"
++        let wide = "a = [${long(40)}, ${long(52)}] # é"
++        facts(
++            {
++                "a letter": unmoved(source),
++                "an accent": printed(wide) == wide || printed(wide) == "broken",
++            },
++        )
++    }
++    then "a word longer than the line stands alone on its own" {
++        same(printed("a = [${long(130)}]"), "a = [\n    ${long(130)},\n]")
++    }
++    then "a list deep in lists breaks from the outside in, and reads back" {
++        let deep = "a = ${repeat("[", 40)}${long(60)}${repeat("]", 40)}"
++        facts(
++            {"read back": !printed(deep).starts_with("lost") && !printed(deep).starts_with("moves")},
++        )
++    }
++    then "a list of ten thousand items is printed, one a line" {
++        let many = "a = [${(0..10000).map((_i) -> "b").join(", ")}]"
++        same("${printed(many).split("\n").length}", "10002")
++    }
++}
+diff --git a/packages/std-syntax/src/tests/printing_fixtures.av b/packages/std-syntax/src/tests/printing_fixtures.av
+new file mode 100644
+index 0000000..bdfdf26
+--- /dev/null
++++ b/packages/std-syntax/src/tests/printing_fixtures.av
+@@ -0,0 +1,45 @@
++// A small language that is not Avra, and its printer: what the printing specs print.
++use @std.text.{repeat}
++use parser.{SyntaxParser}
++use pattern.{run}
++use printing.{SyntaxPrinter}
++use shape.{fold, left, ref, shape}
++use syntax.{rule, syntax, token}
++
++syntax Notes {
++    start: program
++    token space { pattern: run(" \t", " \t"), trivia: true }
++    token note { pattern: run("#", "# abcdefghijklmnopqrstuvwxyz"), trivia: true }
++    token newline { pattern: run("\n", "\n"), breaks: true }
++    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
++    rule program { shape: shape { stmt % newline? } }
++    rule stmt { shape: shape { word "=" sum | block } }
++    rule sum { shape: fold(ref(chain), [left(["<"], flat: true), left(["+"])]) }
++    rule chain { shape: shape { atom link* } }
++    rule link { shape: shape { "." word ("(" sum % ","? ")")? } }
++    rule atom { shape: shape { word | "(" sum ")" | "[" sum % ","? "]" | pairs } }
++    rule pairs { shape: shape { "{" pair % ","? "}" }, tight: true }
++    rule pair { shape: shape { word ":" sum } }
++    rule block { shape: shape { "{" stmt % newline? "}" } }
++}
++
++export const NOTES: SyntaxParser = Notes.compiled()
++
++export once fn printer() -> SyntaxPrinter { Notes.printer(NOTES) }
++
++/// `source` printed; what is wrong, where it does not parse, or its printing says another thing or moves again.
++export fn printed(source: string) -> string {
++    let tree = NOTES.parsed(source)
++    if tree.broken() { return "broken" }
++    let out = printer().printed(tree)
++    let again = NOTES.parsed(out)
++    if again.broken() || !printer().gives_back(tree, again) { return "lost: ${out}" }
++    if printer().printed(again) == out { out } else { "moves: ${out}" }
++}
++
++/// Whether the printer takes the printing `b` for the source `a`.
++export fn taken(a: string, b: string) -> bool { printer().gives_back(NOTES.parsed(a), NOTES.parsed(b)) }
++
++/// A word `n` letters long.
++export fn long(n: int) -> string { repeat("w", n) }
++
+diff --git a/packages/std-syntax/src/tests/printing_spec.av b/packages/std-syntax/src/tests/printing_spec.av
+new file mode 100644
+index 0000000..7b858f4
+--- /dev/null
++++ b/packages/std-syntax/src/tests/printing_spec.av
+@@ -0,0 +1,95 @@
++// The printer read off a grammar, over a small language that is not Avra: what breaks a line, what keeps one, and that
++// nothing a source says is lost.
++use @std.test.{facts, same}
++use tests.printing_fixtures.{long, printed, taken}
++
++spec "syntax — a tree prints as its grammar lays it out" {
++    then "one space between, none inside a bracket or before a comma" {
++        same(printed("a  =  [ b ,c ]"), "a = [b, c]")
++    }
++    then "a rule that is tight holds no space in its braces, another does" {
++        facts(
++            {
++                "tight": printed("a = { b : c }") == "a = {b: c}",
++                "padded": printed("{a = b}") == "{ a = b }",
++            },
++        )
++    }
++    then "a list past the edge is an item a line, a comma after its last" {
++        same(
++            printed("a = [${long(60)}, ${long(40)}]"),
++            "a = [\n    ${long(60)},\n    ${long(40)},\n]",
++        )
++    }
++    then "a list that ends at the edge stays on its line" {
++        let source = "a = [${long(47)}, ${long(45)}]"
++        facts({"its width": source.length == 100, "kept": printed(source) == source})
++    }
++    then "a comma after the last item goes where the list lies on one line" { same(printed("a = [b, c,]"), "a = [b, c]") }
++    then "a long sum breaks after its operators" {
++        same(printed("a = ${long(60)} + ${long(50)}"), "a = ${long(60)} +\n    ${long(50)}")
++    }
++    then "an operator that is flat keeps its line" {
++        same(printed("a = ${long(60)} < ${long(50)}"), "a = ${long(60)} < ${long(50)}")
++    }
++    then "a long chain is a link a line" {
++        same(
++            printed("a = b.${long(50)}(c).${long(50)}(d)"),
++            "a = b\n    .${long(50)}(c)\n    .${long(50)}(d)",
++        )
++    }
++}
++
++spec "syntax — a printing keeps what its source wrote" {
++    then "a body written over lines stays so, and one on a line stays so" {
++        facts(
++            {
++                "over lines": printed("{\na = b\n}") == "{\n    a = b\n}",
++                "on one": printed("{ a = b }") == "{ a = b }",
++            },
++        )
++    }
++    then "one blank line between two statements stays, more are one" {
++        facts(
++            {
++                "one": printed("a = b\n\nc = d") == "a = b\n\nc = d",
++                "more": printed("a = b\n\n\n\nc = d") == "a = b\n\nc = d",
++            },
++        )
++    }
++    then "a note on its own line stays there, and one after a statement stays after it" {
++        facts(
++            {
++                "own": printed("# n\na = b") == "# n\na = b",
++                "after": printed("a = b # n\nc = d") == "a = b # n\nc = d",
++                "in a body": printed("{\na = b\n# n\n}") == "{\n    a = b\n    # n\n}",
++            },
++        )
++    }
++    then "a note inside a list breaks it, and is where it was" {
++        same(printed("a = [b, # n\nc]"), "a = [\n    b, # n\n    c,\n]")
++    }
++}
++
++spec "syntax — a printing is taken for its source only where it says the same" {
++    then "spaces, lines and a last comma are the printer's" {
++        facts(
++            {
++                "spaces": taken("a = [b,c]", "a = [ b, c, ]"),
++                "lines": taken("a = [b,c]", "a = [\nb,\nc\n]"),
++            },
++        )
++    }
++    then "a word, a note, an order, a grouping are not" {
++        facts(
++            {
++                "a word": !taken("a = b", "a = c"),
++                "a word lost": !taken("a = [b, c]", "a = [b]"),
++                "a note lost": !taken("a = b # n", "a = b"),
++                "a note moved": !taken("a = b # n\nc = d", "a = b\nc = d # n"),
++                "an order": !taken("a = [b, c]", "a = [c, b]"),
++                "a grouping": !taken("a = (b + c) + d", "a = b + (c + d)"),
++            },
++        )
++    }
++}

@@ -1,0 +1,224 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index a2900d71fd..d425d3c580 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -16,7 +16,7 @@ use @std.path.{joined_path}
+ use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, unit_object}
++use objects.{ImageUnit, ProgramUnit, codes_object, home_objects, objects_ahead, unit_object}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -93,7 +93,12 @@ fn linked_units(package: string, parts: ImageParts) -> Result<List<ImageUnit>, s
+     let entry = ProgramUnit { package: package, entry: parts.entry, at: null }
+     .Ok(
+         [u for h in parts.homes for u in home_objects(package, parts.entry, h)?]
+-            .concat([ImageUnit { name: entry.name(), object: unit_object(entry)? }]),
++            .concat(
++                [
++                    ImageUnit { name: "code hashes", object: codes_object(package, parts.entry)? },
++                    ImageUnit { name: entry.name(), object: unit_object(entry)? },
++                ],
++            ),
+     )
+ }
+ 
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index a28c2a61e9..383c0e07e2 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -1,6 +1,7 @@
+ //! A PROGRAM'S OBJECTS, ONE A UNIT, each a question: a unit is placed and emitted from its own code, the code of each
+ //! small body it carries to inline, and the face of every unit those name — so an edit emits what it moved. The object
+ //! itself is found by its bitcode, so a unit that emits alike, in this program or another, is compiled once.
++use @std.avra.code_hash.{hash_fn}
+ use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
+ use @std.avra.items.{AvraPackageFile}
+ use @std.avra.package.{AvraPackage}
+@@ -12,7 +13,7 @@ use @std.engine.engine.{in_force, not_kept}
+ use @std.engine.hash.{EngineHash, hash, hash_of_words}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, make_dirs, read_bytes, removed_tree, renamed, this_process}
+-use @std.ir.{Ins, Layout}
++use @std.ir.{BoxKind, Ins, Layout, Reg}
+ use @std.native.{
+     Body,
+     Lowered,
+@@ -70,8 +71,8 @@ export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt? }
+ @Encoded
+ type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool }
+ 
+-/// A unit's code, each code hash it asks answered, and where each unit it names is.
+-type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
++/// A unit's code, each code hash it asks called by name; where each unit it names is; and the hashes it calls.
++type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string> }
+ 
+ impl ProgramUnit {
+     /// The unit `at` of the same program.
+@@ -82,8 +83,9 @@ impl ProgramUnit {
+         let p = AvraPackage { name: self.package }
+         let r = if self.at == null { p.entry_read(self.entry) } else { p.unit_read(self.entry, self.at!) }
+         UnitCode {
+-            unit: r.unit.hashes_answered((t) -> p.code_hashed(self.entry, t)),
++            unit: r.unit.hashes_called(),
+             named: r.named,
++            hashes: r.unit.relocations.map((h) -> hash_fn(h.hashed())),
+         }
+     }
+ 
+@@ -158,8 +160,12 @@ export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageF
+ /// THE OBJECT OF THE UNIT `u`: its module written as bitcode, then compiled once for every unit that writes the same.
+ @question
+ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+-    let _ = emission()
+-    let m = module_of(u)
++    object_of(module_of(u))
++}
++
++/// The object of the module `m`, its bitcode compiled where no other module wrote the same.
++fn object_of(m: UnitModule) -> Result<UnitObject, string> {
++    let made_by = emission()
+     let draft = draft_of("unit.bc")
+     let failure = emit_bitcode(
+         m.lowered,
+@@ -172,7 +178,7 @@ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+     if failure != null { fail unkept(failure!) }
+     // LICENSED input.tool_run: the bitcode this build wrote this moment, named by its own hash
+     let bytes = read_bytes(draft) catch { fail unkept("the bitcode at `${draft}` does not read") }
+-    let h = hash("${hash(bytes).spelled()} ${OPT} ${emission()}".bytes())
++    let h = hash("${hash(bytes).spelled()} ${OPT} ${made_by}".bytes())
+     let print = UnitPrint { high: h.high, low: h.low }
+     let _ = renamed(draft, bitcode_at(print)) catch { fail unkept("the bitcode at `${draft}` could not be named") }
+     // the bitcode stands for this moment alone, so its question is never one another reads: this one read what it is
+@@ -203,13 +209,13 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+     mut stubs: Map<string, Body> = {}
+     for b in bodies { stubs.set(b.name, b) }
+     let known = stubs.length
++    for c in codes { for n in c.hashes { if !stubs.has(n) { stubs.set(n, hash_body(n, [])) } } }
+     for c in codes { for n, at in c.named { if !stubs.has(n) { stubs.set(n, stub_of(unit_face(u.beside(at)))) } } }
+     let entry = u.at == null
+-    let nothing = Body { name: ENTRY, gives: null, ins: [] }
+     let placed = memory(
+         Lowered {
+             fns: if entry { bodies.drop(1) } else { bodies }.concat(stubs.values().drop(known)),
+-            entry: if entry { bodies[0] with { name: ENTRY } } else { nothing },
++            entry: if entry { bodies[0] with { name: ENTRY } } else { no_entry() },
+             externs: hosted_rows(codes.map(it.unit)),
+             statics: statics_of(codes.map(it.unit)),
+         },
+@@ -222,6 +228,38 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+     }
+ }
+ 
++/// EVERY CODE HASH THE PROGRAM ASKS, each a fn of its own answering it, in one object: an edit moves the hash of all that
++/// reaches it, and this object alone for them.
++@question
++export fn codes_object(package: string, entry: string) -> Result<UnitObject, string> {
++    let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry)]
++    object_of(
++        UnitModule {
++            lowered: memory(Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] }),
++            owned: Owned.At([i for i in 0..bodies.length], false),
++            carried: [],
++        },
++    )
++}
++
++/// The fn `name` that answers a code hash by `ins`: a word of text, its first register; no code where another module
++/// holds it.
++fn hash_body(name: string, ins: List<Ins>) -> Body {
++    let text = Layout.Boxed(BoxKind.Text)
++    Body {
++        name: name,
++        gives: null,
++        ins: ins,
++        layouts: [text],
++        answer: text,
++        weak: ins.is_empty(),
++        writes_no_cell: true,
++    }
++}
++
++/// The entry of a module that holds none.
++fn no_entry() -> Body { Body { name: ENTRY, gives: null, ins: [] } }
++
+ /// A unit as the back end reads a body: its seats the first registers, read by their layouts.
+ fn body_of(u: AvraUnit) -> Body {
+     Body {
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 5d0fd79e7b..df4595c063 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -75,8 +75,18 @@ impl AvraUnit {
+         if self.relocations.is_empty() { return self }
+         self with { ins: self.ins.map((i) -> hash_answered(i, self.relocations, hash)), relocations: [] }
+     }
++
++    /// It with each code hash it asks called by name, `hash_fn`'s: no hash stands in its code, so one that moves moves
++    /// what answers it and not what asks it.
++    fn hashes_called() -> AvraUnit {
++        if self.relocations.is_empty() { return self }
++        self with { ins: self.ins.map((i) -> hash_called(i, self.relocations)), relocations: [] }
++    }
+ }
+ 
++/// What the fn answering the code hash of the unit `of` is named in a program that holds each hash once (`hashes_called`).
++export fn hash_fn(of: AvraUnitId) -> string { "code hash of ${of.of.spelled()}" }
++
+ impl AvraRelocation {
+     /// The unit whose code hash fills it.
+     fn hashed() -> AvraUnitId { unit_id(self.target.spelled()) }
+@@ -93,6 +103,17 @@ fn hash_answered(i: Ins, relocations: List<AvraRelocation>, hash: fn(AvraUnitId)
+     }
+ }
+ 
++/// `i`, a constant one of `relocations` holds a place for as the call that answers the hash of its fn.
++fn hash_called(i: Ins, relocations: List<AvraRelocation>) -> Ins {
++    match i {
++        .ConstStr(dst, _) -> {
++            let at? = relocations.find(it.reg == dst) else { return i }
++            Ins.Call(dst, hash_fn(at.hashed()), [])
++        },
++        rest -> i,
++    }
++}
++
+ /// What stands for the symbol `s` in a unit's own code: nothing for one of `units`, which its place says; a settled
+ /// aggregate's boxes; a frame's mark; any other name itself.
+ fn taken_out(s: string, units: Map<string, bool>, statics: Map<string, Static>) -> string {
+diff --git a/packages/std-avra/src/tests/code_hash_spec.av b/packages/std-avra/src/tests/code_hash_spec.av
+index 795afbef23..2409ed45d8 100644
+--- a/packages/std-avra/src/tests/code_hash_spec.av
++++ b/packages/std-avra/src/tests/code_hash_spec.av
+@@ -23,6 +23,17 @@ fn hashed(main: string) -> string {
+     "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")} — ${b.refused.map(it.voice.said).join(" / ")}"
+ }
+ 
++/// The entry of a program asking the hash of `f`, whose body is `does`: each hash it asks called, then answered.
++fn asking(does: string) -> List<string> {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
++    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
++    real_prelude_listed()
++    let entry = listed_from(["src/main.av", "use @std.meta.{code_hash}\n\nfn f() -> int { ${does} }\n\nlet h = code_hash(f)\n"]).last()!
++    let u = P.entry_read(entry).unit
++    [u.hashes_called(), u.hashes_answered((t) -> P.code_hashed(entry, t))].map((x) -> x.ins.map((i) -> "${i}").join(" "))
++}
++
+ /// The text a constant instruction holds.
+ fn texts_of(i: Ins) -> List<string> {
+     match i { .ConstStr(_, s) -> [s], rest -> [] }
+@@ -126,6 +137,11 @@ spec "code hash — answered by the program" {
+             "alike apart",
+         )
+     }
++    then "what asks a hash stays as it was where the hash moves, calling it by name" {
++        let was = asking("1")
++        let now = asking("2")
++        same("${was[0] == now[0]} ${was[1] == now[1]} ${was[0].contains("code hash of")}", "true false true")
++    }
+     then "a value that names no declared fn is refused" {
+         same(
+             hashed("let h = code_hash(3)\n"),

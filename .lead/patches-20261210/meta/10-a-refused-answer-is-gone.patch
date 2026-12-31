@@ -1,0 +1,172 @@
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -174,7 +174,7 @@
+     /// Everything this engine holds, as a frontier standing alone.
+     fn whole() -> EngineFrontier {
+         EngineFrontier {
+-            held: [EngineHeld { key: k, answer: a } for k, a in self.every_held() if !self.store.held_aside(a)]
++            held: [EngineHeld { key: k, answer: a } for k, a in self.every_held() if self.keeps(k, a)]
+                 .sorted_by_key(it.key.high),
+             readers: [EngineReaders { read: k, by: by } for k, by in self.every_reader()]
+                 .sorted_by_key(it.read.high),
+@@ -183,6 +183,12 @@
+         }
+     }
+ 
++    /// Whether the store keeps `answer`, held for `key`, and each blob kept beside it, for the processes after this one:
++    /// what the disk refused is this process's alone.
++    fn keeps(key: EngineHash, answer: EngineHash) -> bool {
++        !self.store.held_aside(answer) && !(self.beside.get().get(key) ?? []).any((b) -> self.store.held_aside(b))
++    }
++
+     /// What the answers of `frontier`, kept as the blob `h`, kept beside them, named by it: none where they kept nothing.
+     fn besides_kept(h: EngineHash, frontier: EngineFrontier) {
+         let mine = self.beside.get()
+@@ -210,19 +216,21 @@
+     }
+ 
+     /// What this process changed over the frontier it resumed, as a frontier resting on that one: answers that are new
+-    /// or moved, readers the base did not know, and the keys let go. An answer let go and found again as it was, with the
+-    /// blobs it kept beside it, moved nothing. None where nothing was resumed, or where the change has outgrown a share of
+-    /// its base, so a run of edits is folded into a frontier standing alone.
++    /// or moved, readers the base did not know, and the keys let go: each the base answers and this frontier does not, an
++    /// answer the disk refused among them, so none is read from the base as it was before. An answer let go and found again
++    /// as it was, with the blobs it kept beside it, moved nothing. None where nothing was resumed, or where the
++    /// change has outgrown a share of its base, so a run of edits is folded into a frontier standing alone.
+     fn delta() -> EngineFrontier? {
+         let laid? = self.laid.get() else { return null }
+         let base? = laid.blob else { return null }
+         let unlaid = self.unlaid.get()
+         let mine = self.beside.get()
+         let before = by_question(self.laid_besides())
+-        let held = [EngineHeld { key: k, answer: a } for k, a in self.held.get() if !self.store.held_aside(a) &&
++        let held = [EngineHeld { key: k, answer: a } for k, a in self.held.get() if self.keeps(k, a) &&
+             (laid.answer(k) != a || unlaid.has(k) && mine.get(k) ?? [] != before.get(k)?.kept ?? [])]
+         let readers = [r for k, by in self.readers.get() for r in [unknown_readers(laid, k, by.get())] if !r.by.is_empty()]
+-        let gone = [k for k, _g in unlaid if !self.held.get().has(k)]
++        let refused = [k for k, a in self.held.get() if !self.keeps(k, a) && (unlaid.has(k) || laid.answer(k) != null)]
++        let gone = [k for k, _g in unlaid if !self.held.get().has(k)].concat(refused)
+         if (held.length + readers.length + gone.length) * DELTA_SHARE > laid.size() { return null }
+         EngineFrontier {
+             held: held,
+--- a/packages/std-engine/src/tests/laid_spec.av
++++ b/packages/std-engine/src/tests/laid_spec.av
+@@ -258,8 +258,118 @@
+     e.kept_frontier("w")
+     store.closed()
+     "${text} ${if worked { "worked" } else { "kept" }} ${checked}"
++}
++
++extern fn chmod(at: string, mode: int) -> i32
++
++/// The words in the file at `path`, stamped by them.
++fn stamped_words(path: string) -> EngineQuestion { EngineQuestion { query: "stamped", code: "1", arguments: path.bytes() } }
++
++/// The words at `path` over and over, past what a segment holds, so its answer is a file of its own.
++fn long_words(path: string) -> EngineQuestion { EngineQuestion { query: "long_words", code: "1", arguments: path.bytes() } }
++
++/// The words at `path`, and the same over and over kept beside them, a file of its own.
++fn long_beside(path: string) -> EngineQuestion { EngineQuestion { query: "long_beside", code: "1", arguments: path.bytes() } }
++
++fn over_and_over(words: string) -> string { [words for _i in 0..70000].join("") }
++
++fn long_definitions() -> List<EngineDefinition> {
++    alike_definitions()
++        .concat(
++            [
++                EngineDefinition {
++                    query: "stamped",
++                    code: "1",
++                    input: true,
++                    run: (_e, a) -> Words { words: read_text(a.text()!) catch "" }.saved(),
++                    stamp: (_e, a) -> hash((read_text(a.text()!) catch "").bytes()).low,
++                },
++                EngineDefinition {
++                    query: "long_words",
++                    code: "1",
++                    input: false,
++                    run: (e, a) -> Words {
++                        words: over_and_over(Words.from_saved(e.asked(stamped_words(a.text()!)))!.words),
++                    }
++                        .saved(),
++                },
++                EngineDefinition {
++                    query: "long_beside",
++                    code: "1",
++                    input: false,
++                    run: (e, a) -> {
++                        let words = Words.from_saved(e.asked(stamped_words(a.text()!)))!.words
++                        let _ = e.kept(over_and_over(words).bytes())
++                        Words { words: words }.saved()
++                    },
++                },
++            ],
++        )
++}
++
++/// One process over the store in `dir` asking what `asks` asks of a file holding `words`, and every alike cell, no file
++/// kept where `refuses`: the first letter it answered, whether that was worked out, and whether it keeps a delta.
++fn ran_long(
++    dir: EnginePath,
++    asks: fn(string) -> EngineQuestion,
++    words: string,
++    refuses: bool,
++) -> string {
++    let path = "${dir.of}.txt"
++    let _ = make_dirs("${dir.of}/blobs")
++    let _ = write_text(path, words)
++    let store = disk_store(dir)
++    let e = Engine.opened(store, long_definitions())
++    e.resumed("w")
++    if refuses { let _ = chmod("${dir.of}/blobs", 365) }
++    let said = Words.from_saved(e.asked(asks(path)))!.words.substring(0, 1)
++    for i in 0..CELLS { let _ = e.asked(alike(i)) }
++    let delta = e.delta() != null
++    e.kept_frontier("w")
++    let _ = chmod("${dir.of}/blobs", 493)
++    store.closed()
++    "${said} ${if e.ran(asks(path)) { "worked" } else { "kept" }}${if delta { " delta" } else { "" }}"
+ }
+ 
++/// What `asks` asks in a process for each of `runs`: the letter its file holds, and after it whether files are refused.
++fn ran_each(
++    named: string,
++    asks: fn(string) -> EngineQuestion,
++    runs: List<string>,
++) -> string {
++    let dir = EnginePath("${run_base()}/${named}")
++    let said = [ran_long(dir, asks, r.substring(0, 1), r.length > 1) for r in runs]
++    let _ = removed_tree(run_base())
++    said.join(" | ")
++}
++
++spec "a frontier kept where the disk refused an answer" {
++    then "says the answer it could not keep is gone, so the next works it out and never reads the one before" {
++        same(
++            ran_each("refused", long_words, ["a", "b refused", "b", "b"]),
++            "a worked | b worked delta | b worked delta | b kept delta",
++        )
++    }
++    then "says an answer is gone whose blob kept beside it was refused" {
++        same(
++            ran_each("refused-beside", long_beside, ["a", "b refused", "b", "b"]),
++            "a worked | b worked delta | b worked delta | b kept delta",
++        )
++    }
++    then "standing alone says no answer it could not keep" {
++        same(
++            ran_each("refused-first", long_words, ["a refused", "a", "a"]),
++            "a worked | a worked delta | a kept delta",
++        )
++    }
++    then "standing alone says no answer whose blob kept beside it was refused" {
++        same(
++            ran_each("refused-first-beside", long_beside, ["a refused", "a", "a"]),
++            "a worked | a worked delta | a kept delta",
++        )
++    }
++}
++
+ spec "an input nothing stamps, resumed" {
+     then "is asked again, and what read it is kept where its answer did not move and worked out where it did" {
+         let base = "${run_base()}/unstamped"

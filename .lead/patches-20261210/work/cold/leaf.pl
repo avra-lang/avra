@@ -1,0 +1,4 @@
+# leaf.pl <samples...>: self samples of the main thread by the nearest av_ fn's package and by that fn
+my (%p,%f,$all); for my $f (@ARGV){ open F,$f; my ($t,@s,@n,@c)=(0); my @stack; while(<F>){ last if /Total number/; if(/^ +\d+ Thread_/){$t++; @stack=();next} next unless $t==1; if(/^([ +!:|]*)(\d+) (\S+)/){ my ($d,$n,$x)=(length $1,$2,$3); $x=~s/\$([0-9A-F]{2})/chr hex $1/ge; while(@stack && $stack[-1][0]>=$d){ done(pop @stack) } if(@stack){$stack[-1][3]+=$n} my $av = $x=~/^av_/ ? $x : (@stack?$stack[-1][2]:"?"); push @stack,[$d,$n,$av,0]; } } done(pop @stack) while @stack; }
+sub done { my ($d,$n,$av,$k)=@{$_[0]}; my $s=$n-$k; return if $s<=0; $all+=$s; $f{$av}+=$s; my ($q)=$av=~/@@([\w.]+)/; $p{$q//"other"}+=$s }
+printf "%d samples\n",$all; printf "  %5.1f%% %s\n",100*$p{$_}/$all,$_ for (sort {$p{$b}<=>$p{$a}} keys %p)[0..6]; printf "    %5.1f%% %s\n",100*$f{$_}/$all,substr($_,0,100) for (sort {$f{$b}<=>$f{$a}} keys %f)[0..29];

@@ -1,0 +1,199 @@
+diff --git a/packages/std-action/src/derive.av b/packages/std-action/src/derive.av
+index 5857c95..406f7e1 100644
+--- a/packages/std-action/src/derive.av
++++ b/packages/std-action/src/derive.av
+@@ -145,13 +145,13 @@ fn from_text_name(f: Fn) -> string { "${f.name}_from_text" }
+ /// Names the generated bodies bind. A `$` is no character of a written
+ /// name, so none of them can capture the annotated fn's own or an
+ /// impact's.
+-fn slot(i: int) -> string { "a\$${i}" }
++fn slot(i: int) -> string { "action\$seat${i}" }
+ 
+-fn seats_local() -> string { "seats\$" }
++fn seats_local() -> string { "action\$seats" }
+ 
+-fn fields_local() -> string { "fields\$" }
++fn fields_local() -> string { "action\$fields" }
+ 
+-fn problems_local() -> string { "problems\$" }
++fn problems_local() -> string { "action\$problems" }
+ 
+ fn generated(f: Fn) -> Decls {
+     quote {
+@@ -193,7 +193,7 @@ fn describe(p: Param) -> Code {
+     quote { ${name(seats_local())}.push(ActionParam { name: ${literal(p.name)}, kind: ${literal(p.ty)}, required: ${!optional(p.kind)} }) }
+ }
+ 
+-/// One seat's read from its field, bound to `a$<i>` as a nullable.
++/// One seat's read from its field, bound to `slot(i)` as a nullable.
+ fn read(p: Param, i: int) -> Stmts {
+     let required = !optional(p.kind)
+     match unwrapped(p.kind) {
+diff --git a/packages/std-json/src/codec/codec.av b/packages/std-json/src/codec/codec.av
+index 71aa516..66fe467 100644
+--- a/packages/std-json/src/codec/codec.av
++++ b/packages/std-json/src/codec/codec.av
+@@ -42,12 +42,11 @@ use @std.meta.{
+     marks,
+ }
+ use @std.derive.{record_of}
+-use @std.json.{Json, DecodeError, field, path_field, path_item, unknown_tag, to_text}
++use @std.json.{Json, DecodeError, field, float_text, path_field, path_item, quoted, unknown_tag, to_text}
+ use @std.json.typed.{
+     Reader,
+     array_of,
+     bool_text,
+-    float_text,
+     int_text,
+     key_here,
+     member_text,
+@@ -56,7 +55,6 @@ use @std.json.typed.{
+     not_yet,
+     object_of,
+     opened_in,
+-    quoted,
+     read_bool,
+     read_float,
+     read_int,
+@@ -422,7 +420,7 @@ fn wanted_word(kind: Kind) -> string {
+ }
+ 
+ /// A generated local, named so no program can spell it.
+-fn own(word: string) -> string { "${word}\$" }
++fn own(word: string) -> string { "json\$${word}" }
+ 
+ /// A field's value once the object is read: required unless optional.
+ fn object_reads(fields: List<Field>) -> List<Code> {
+diff --git a/packages/std-json/src/json.av b/packages/std-json/src/json.av
+index ffcad05..37b0212 100644
+--- a/packages/std-json/src/json.av
++++ b/packages/std-json/src/json.av
+@@ -127,7 +127,7 @@ export fn to_text(j: Json) -> string {
+ /// A float as JSON spells it: the shortest text that reads back as
+ /// the same float, a `.0` kept so it reads back a `Float`. JSON has
+ /// no spelling for infinity or NaN, so those write `null`.
+-fn float_text(x: float) -> string {
++export fn float_text(x: float) -> string {
+     if x - x == 0.0 { "${x}" } else { "null" }
+ }
+ 
+@@ -168,10 +168,14 @@ fn block(open: string, close: string, rows: List<string>, depth: int) -> string
+ /// A string as JSON spells it: quoted, the two that must be escaped
+ /// and the named controls as their letters, other controls as
+ /// `\u00XX`, everything else as itself.
+-fn quoted(s: string) -> string {
++export fn quoted(s: string) -> string {
++    if !(0..s.length).any((i) -> escapes(s.char_code(i))) { return "\"${s}\"" }
+     "\"" + [escaped(s.char_code(i), s.substring(i, i + 1)) for i in 0..s.length].join("") + "\""
+ }
+ 
++/// Whether the character `c` stands in a JSON string only as an escape.
++fn escapes(c: int) -> bool { c < 32 || c == 34 || c == 92 }
++
+ fn escaped(c: int, raw: string) -> string {
+     when {
+         c == 34 -> "\\\""
+diff --git a/packages/std-json/src/tests/codec_test.av b/packages/std-json/src/tests/codec_spec.av
+similarity index 100%
+rename from packages/std-json/src/tests/codec_test.av
+rename to packages/std-json/src/tests/codec_spec.av
+diff --git a/packages/std-json/src/tests/json_adversarial_test.av b/packages/std-json/src/tests/json_adversarial_spec.av
+similarity index 100%
+rename from packages/std-json/src/tests/json_adversarial_test.av
+rename to packages/std-json/src/tests/json_adversarial_spec.av
+diff --git a/packages/std-json/src/tests/quoted_spec.av b/packages/std-json/src/tests/quoted_spec.av
+new file mode 100644
+index 0000000..51ef3d2
+--- /dev/null
++++ b/packages/std-json/src/tests/quoted_spec.av
+@@ -0,0 +1,22 @@
++// A text written as JSON: every control character as its escape, by each of the ways a value is written.
++use @std.json.{Json, quoted, to_text}
++use @std.json.codec.{json}
++use @std.json.typed.{member_text}
++use @std.text.{from_codepoint}
++
++@json
++type Note = { text: string }
++
++/// Every character that stands in a JSON string only as an escape, then one that stands as itself.
++const ESCAPED: string = [from_codepoint(c) for c in 0..32].join("") + "\"\\é"
++
++spec "a text as JSON" {
++    then "a control character with no letter of its own is its number" { quoted("a${from_codepoint(1)}b${from_codepoint(31)}") == "\"a\\u0001b\\u001f\"" }
++    then "one with a letter is that letter" { quoted("\n\r\t${from_codepoint(8)}${from_codepoint(12)}") == "\"\\n\\r\\t\\b\\f\"" }
++    then "a text with none is itself between quotes" { quoted("plain é") == "\"plain é\"" && quoted("") == "\"\"" }
++    then "a member's name is escaped as its value is" { member_text("a${from_codepoint(2)}", "1") == "\"a\\u0002\":1" }
++    then "a record and a tree write the same" { Note { text: ESCAPED }.json_text() == to_text(Note { text: ESCAPED }.to_json()) }
++    then "a record written reads back the same" {
++        match Note.from_json_text(Note { text: ESCAPED }.json_text()) { .Ok(n) -> n.text == ESCAPED, .Err(_) -> false }
++    }
++}
+diff --git a/packages/std-json/src/typed/typed.av b/packages/std-json/src/typed/typed.av
+index a8b76ad..03e0bfd 100644
+--- a/packages/std-json/src/typed/typed.av
++++ b/packages/std-json/src/typed/typed.av
+@@ -14,6 +14,7 @@ use @std.json.{
+     int_of,
+     number_end,
+     plain_end,
++    quoted,
+     skip,
+     skip_judged,
+     space,
+@@ -148,17 +149,6 @@ export fn as_bool(raw: string, at: string) -> Result<bool, DecodeError> {
+ /// Whether `raw` is `null`.
+ export fn is_null(raw: string) -> bool { raw.trim() == "null" }
+ 
+-/// A string as a JSON literal.
+-export fn quoted(s: string) -> string {
+-    let escaped = s
+-        .replace("\\", "\\\\")
+-        .replace("\"", "\\\"")
+-        .replace("\n", "\\n")
+-        .replace("\r", "\\r")
+-        .replace("\t", "\\t")
+-    "\"${escaped}\""
+-}
+-
+ /// An object from `"name":value` members already written.
+ export fn object_of(members: List<string>) -> string { "{${members.join(",")}}" }
+ 
+@@ -187,9 +177,6 @@ export fn int_text(n: int) -> string { "${n}" }
+ 
+ export fn bool_text(b: bool) -> string { if b { "true" } else { "false" } }
+ 
+-/// A float written as JSON does: infinity and NaN write `null`.
+-export fn float_text(x: float) -> string { if x - x == 0.0 { "${x}" } else { "null" } }
+-
+ // ── the cursor ──────────────────────────────────────────────────
+ 
+ /// One step into a value.
+diff --git a/packages/std-ui/src/shipped/shipped.av b/packages/std-ui/src/shipped/shipped.av
+index 40c9427..761e831 100644
+--- a/packages/std-ui/src/shipped/shipped.av
++++ b/packages/std-ui/src/shipped/shipped.av
+@@ -16,7 +16,8 @@
+ //! `mount` closes the registry, and a `ship` after it traps: a state
+ //! registered late would be shipped by the server and missed by the module.
+ use tree.trap.{trapped}
+-use @std.json.typed.{Piece, as_text, member, member_text, members, object_of, quoted}
++use @std.json.{quoted}
++use @std.json.typed.{Piece, as_text, member, member_text, members, object_of}
+ 
+ /// One state a program ships: its name, the shape of its value, how it is
+ /// read as JSON text and how JSON text is written back (false when it does
+diff --git a/packages/std-validate/src/value.av b/packages/std-validate/src/value.av
+index 958558d..09d8e3e 100644
+--- a/packages/std-validate/src/value.av
++++ b/packages/std-validate/src/value.av
+@@ -3,7 +3,8 @@
+ //! decoder written once reads them all. A map keeps its entries in
+ //! written order — a list of `Entry`, never a `Map` — so an issue list
+ //! reads in the order the input was written.
+-use @std.json.typed.{Path, Step, quoted}
++use @std.json.{quoted}
++use @std.json.typed.{Path, Step}
+ 
+ /// How a value may be read as another kind.
+ export enum Coercion {

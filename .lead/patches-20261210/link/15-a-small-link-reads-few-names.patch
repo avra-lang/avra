@@ -1,0 +1,367 @@
+diff --git a/packages/std-link/src/link.av b/packages/std-link/src/link.av
+index 0017f9c..62ec283 100644
+--- a/packages/std-link/src/link.av
++++ b/packages/std-link/src/link.av
+@@ -15,6 +15,7 @@ use @std.io.{
+     identity,
+     list_dir,
+     make_dirs,
++    read_bytes,
+     remove,
+     removed_tree,
+     renamed,
+@@ -24,6 +25,7 @@ use @std.io.{
+ use @std.path.{dir_of, file_name, joined_path}
+ use @std.process.{Output, Tool, cmd, tool_at}
+ use file.{alone}
++use imports.{library_stubs}
+ use macho.{Replacement, is_macho, replacing_object}
+ use reason.{LaidReason}
+ use symbols.{ENTRY, MOVED_SYMBOL, standing_symbol, unit_symbol}
+@@ -72,10 +74,16 @@ impl LinkMade {
+     }
+ }
+ 
+-/// The development image that stands, as it was laid: what it was linked around and from, its print, and which file its
+-/// standing one is.
++/// The development image that stands, as it was laid: what it was linked around and from, its print, which file its
++/// standing one is, and a stub of each library that file takes a name of.
+ @Encoded
+-type ImageStanding = { around: string, linked: EngineHash, print: string, standing: int }
++type ImageStanding = {
++    around: string,
++    linked: EngineHash,
++    print: string,
++    standing: int,
++    stubs: List<EngineHash>,
++}
+ 
+ /// The units that stand beside a standing file.
+ @Encoded
+@@ -254,13 +262,16 @@ impl LinkedImage {
+                 ),
+             )?
+         let moved = file_of(self.path, print, MOVED)
+-        self.moved_linked([], standing, moved)?
++        let laid = read_bytes(standing) catch e -> { fail e.describe().message }
++        let stubs = library_stubs(laid).map((s) -> in_force().kept(s.bytes()))
++        self.moved_linked([], standing, moved, stubs)?
+         .Ok(
+             ImageStanding {
+                 around: self.ask.around,
+                 linked: linked,
+                 print: print,
+                 standing: identity(standing) ?? 0,
++                stubs: stubs,
+             },
+         )
+     }
+@@ -300,7 +311,7 @@ impl LinkedImage {
+         let units = rows.map(it.unit)
+         let standing = file_of(self.path, was.print, STANDING)
+         let moved = file_of(self.path, was.print, MOVED)
+-        let _ = self.moved_linked(rows, standing, moved) catch why -> { fail LaidReason.Unlinked(why) }
++        let _ = self.moved_linked(rows, standing, moved, was.stubs) catch why -> { fail LaidReason.Unlinked(why) }
+         self.left(was, units)
+         .Ok(LinkMade.Beside(units.map(it.name)))
+     }
+@@ -312,8 +323,12 @@ impl LinkedImage {
+         .Ok(was)
+     }
+ 
+-    /// The file at `to` linked of `rows`, each in place of the one `standing` holds.
+-    fn moved_linked(rows: List<MovedUnit>, standing: string, to: string) -> Result<string, string> {
++    /// The file at `to` linked of `rows`, each in place of the one `standing` holds, against `stubs` alone; against the whole
++    /// of the libraries where a name is in none, which then says what is wrong of one that stands nowhere.
++    fn moved_linked(rows: List<MovedUnit>, standing: string, to: string, stubs: List<EngineHash>) -> Result<
++        string,
++        string,
++    > {
+         let like? = in_force().blob(self.ask.units.last()!.object) else { fail "the store lost the entry's object" }
+         let replacing = [Replacement { by: unit_symbol(n), of: standing_symbol(n) } for r in rows for n in r.stood]
+         let objects = [placed(r.unit)? for r in rows]
+@@ -321,16 +336,13 @@ impl LinkedImage {
+         written_aside(
+             "${to}.pairs",
+             replacing_object(replacing, MOVED_SYMBOL, like),
+-            (pairs) -> linked_over(
+-                to,
+-                (out) -> ld
+-                    .run(
+-                        ["-o", out, "-install_name", beside_program(to), pairs]
+-                            .concat(objects)
+-                            .concat([standing])
+-                            .concat(self.ask.libraries),
+-                    ),
+-            ),
++            (pairs) -> ld
++                .linked(
++                    to,
++                    ["-install_name", beside_program(to), pairs, ..objects, standing],
++                    stubs_placed(stubs),
++                    self.ask.libraries,
++                ),
+         )
+     }
+ 
+@@ -349,7 +361,7 @@ impl LinkedImage {
+     /// and what they name.
+     fn left(standing: ImageStanding, units: List<LinkUnit>) {
+         let e = in_force()
+-        e.kept_too(standing.linked)
++        for h in [standing.linked, ..standing.stubs] { e.kept_too(h) }
+         let moved = moved_file(self.ask.at, standing.print)
+         let image? = e.identity_of(self.ask.at) else { return }
+         let file? = e.identity_of(moved) else { return }
+@@ -461,11 +473,26 @@ fn clang(words: List<string>) -> Result<string, string> {
+     ran(found.tool, words)
+ }
+ 
+-/// The linker clang runs, and the words it always gives it.
++/// The linker clang runs, the words it always gives it, and the libraries every program is linked against.
+ @Encoded
+-type Linker = { path: string, words: List<string> }
++type Linker = { path: string, words: List<string>, libraries: List<string> }
+ 
+ impl Linker {
++    /// The file at `to`, linked of `words` against `few`; against the whole of `libraries` where those lack a name, so
++    /// whatever is wrong is told of the whole.
++    fn linked(to: string, words: List<string>, few: List<string>, libraries: List<string>) -> Result<
++        string,
++        string,
++    > {
++        let against = (these: List<string>) -> linked_over(
++            to,
++            (out) -> self.run(["-o", out, ..words, ..these]),
++        )
++        let whole = self.libraries.concat(libraries)
++        if few.is_empty() { return against(whole) }
++        match against(few) { .Ok(at) -> .Ok(at), .Err(_) -> against(whole) }
++    }
++
+     /// What moved, linked: refused where it took a file of an archive, whose state would then be kept twice.
+     fn run(words: List<string>) -> Result<string, string> {
+         let o = said(tool_at("ld", self.path), self.words.concat(BESIDE).concat(words))?
+@@ -486,11 +513,8 @@ fn linker() -> Linker? {
+     Linker {
+         path: words[0],
+         // the kind of file and what it is made of are each link's own to say
+-        words: words
+-            .take(out - 1)
+-            .drop(1)
+-            .filter(it != "-dylib")
+-            .concat(words.drop(out + 1).filter(it != "-l${UNNAMED}")),
++        words: words.take(out - 1).drop(1).filter(it != "-dylib"),
++        libraries: words.drop(out + 1).filter(it != "-l${UNNAMED}"),
+     }
+ }
+ 
+@@ -513,6 +537,14 @@ fn said(tool: Tool, words: List<string>) -> Result<Output, string> {
+     }
+ }
+ 
++/// The files of `stubs`; none where the store lost one.
++fn stubs_placed(stubs: List<EngineHash>) -> List<string> {
++    let files = [f for h in stubs for f in stub_placed(h)]
++    if files.length < stubs.length { [] } else { files }
++}
++
++fn stub_placed(h: EngineHash) -> List<string> { match in_force().placed(h) { .At(at) -> [at.of], _ -> [] } }
++
+ /// The object of `u` as a file of its own.
+ fn placed(u: LinkUnit) -> Result<string, string> {
+     match in_force().placed(u.object) {
+diff --git a/packages/std-link/src/tests/linked/linked.av b/packages/std-link/src/tests/linked/linked.av
+index 41ca357..e1c14d5 100644
+--- a/packages/std-link/src/tests/linked/linked.av
++++ b/packages/std-link/src/tests/linked/linked.av
+@@ -16,6 +16,7 @@ use @std.io.{
+     write_text,
+ }
+ use @std.link.{LINK_PACKAGE, LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
++use @std.link.imports.{library_stubs}
+ use @std.link.units.{LinkUnit}
+ use @std.path.{joined_path}
+ use @std.process.{Env, Exit, cmd, parallel, this_program, tool_at}
+@@ -203,6 +204,20 @@ fn beside(end: string) -> List<string> { [joined_path(base(), f) for f in list_d
+ 
+ fn standing_deleted(_out: string) { for f in beside(".standing.dylib") { let _ = remove(f) } }
+ 
++/// The libraries the standing file takes names of, each with those it wants of `NAMES`.
++fn taken(_ask: LinkAsk) -> string {
++    let file = read_bytes(beside(".standing.dylib")[0]) catch { "".bytes() }
++    library_stubs(file).map("\n    ${of_library(it)}").join("")
++}
++
++/// Which library `stub` is of, and those of `NAMES` it holds.
++fn of_library(stub: string) -> string {
++    let held = NAMES.filter((n) -> stub.contains("'${n}'"))
++    "${stub.split("\n")[3]}: ${held.join(" ")}"
++}
++
++const NAMES: List<string> = ["_printf", "_atoi", "___cxa_throw", "_answer"]
++
+ /// The image started, and left running.
+ fn started(out: string) { let _ = ran("/bin/sh", ["-c", "${out} > ${out}.said 2>&1 &"]) }
+ 
+@@ -453,6 +468,28 @@ fn cases() -> List<Case> {
+                 step([answer("return helper(n) + 1;", "int helper(int);")]) with { library: "return n;" },
+             ],
+         },
++        Case {
++            said: "the names the program takes of the system, and one it never took",
++            steps: [
++                Step {
++                    units: [
++                        thrower("answer", "try { return one(n); } catch (int e) { return e; }"),
++                        thrower("one", "throw n;"),
++                    ],
++                    after: taken,
++                },
++                step(
++                    [
++                        thrower(
++                            "answer",
++                            "try { return one(n) + atoi(\"40\"); } catch (int e) { return e + atoi(\"70\"); }",
++                            "extern \"C\" int atoi(const char*);",
++                        ),
++                        thrower("one", "throw n;"),
++                    ],
++                ),
++            ],
++        },
+         Case {
+             said: "a release between two",
+             steps: [
+diff --git a/packages/std-link/src/tests/linked/linked.expected b/packages/std-link/src/tests/linked/linked.expected
+index 4281bb1..26e783a 100644
+--- a/packages/std-link/src/tests/linked/linked.expected
++++ b/packages/std-link/src/tests/linked/linked.expected
+@@ -97,6 +97,13 @@ a name nothing defines, in a whole image and beside a standing one, then mended
+   failed: "_helpr", referenced from:
+   moved since it was laid: answer
+     2
++the names the program takes of the system, and one it never took
++  laid: none stands that a development build left
++    1
++    install-name: '/usr/lib/libc++.1.dylib': ___cxa_throw
++    install-name: '/usr/lib/libSystem.B.dylib': _printf
++  moved since it was laid: answer
++    71
+ a release between two
+   laid: none stands that a development build left
+     1
+diff --git a/packages/std-link/src/imports.av b/packages/std-link/src/imports.av
+new file mode 100644
+index 0000000..38ef416
+--- /dev/null
++++ b/packages/std-link/src/imports.av
+@@ -0,0 +1,108 @@
++//! WHAT A MACH-O FILE TAKES OF THE LIBRARIES IT LOADS: each library's names as the text stub Apple's linker reads in its
++//! place. What moved is linked against the few names its program takes; the system's own list of all its names is half of so
++//! small a link.
++use macho.{is_macho}
++
++/// A stub of each library `file` takes a name of, holding those names alone; none where `file` is no Mach-O file of a
++/// machine a stub can name.
++export fn library_stubs(file: Bytes) -> List<string> {
++    if !is_macho(file) { return [] }
++    let m = MachoFile { octets: file }
++    let machine? = machine_of(m.number(4, 4)) else { return [] }
++    let commands = m.commands()
++    let symbols? = commands.find(it.kind == COMMAND_SYMBOLS) else { return [] }
++    let groups? = commands.find(it.kind == COMMAND_SYMBOL_GROUPS) else { return [] }
++    let taken = m.taken(symbols.at, m.number(groups.at + 24, 4), m.number(groups.at + 28, 4))
++    // a name says which library it is of by the place of the command that loads it, counted from one
++    let libraries = commands.filter((c) -> LOADS.contains(c.kind))
++    (0..libraries.length)
++        .map((i) -> m.stub(libraries[i].at, machine, taken.filter(it.library == i + 1)))
++        .filter(it != "")
++}
++
++/// A Mach-O file being read.
++type MachoFile = { octets: Bytes }
++
++/// A load command, and where it stands.
++type LoadCommand = { kind: int, at: int }
++
++/// A name the file takes, of the library loaded at that place; `weak` where the library lets another define it.
++type TakenName = { name: string, library: int, weak: bool }
++
++impl MachoFile {
++    /// The number of `width` octets at `at`, the least first.
++    fn number(at: int, width: int) -> int { (0..width).fold(0, (n, i) -> n | (self.octets.at(at + i) << 8 * i)) }
++
++    /// The text at `at`, up to the zero that ends it.
++    fn text(at: int) -> string {
++        mut end = at
++        while self.octets.at(end) != 0 { end = end + 1 }
++        self.octets.slice(at, end).text() ?? ""
++    }
++
++    fn commands() -> List<LoadCommand> {
++        mut at = HEADER
++        mut out: List<LoadCommand> = []
++        for _i in 0..self.number(16, 4) {
++            out.push(LoadCommand { kind: self.number(at, 4), at: at })
++            at = at + self.number(at + 4, 4)
++        }
++        out
++    }
++
++    /// The names the file leaves to its libraries: `count` from the `first` of the table the command at `symbols` tells of.
++    fn taken(symbols: int, first: int, count: int) -> List<TakenName> {
++        let names = self.number(symbols + 8, 4)
++        let strings = self.number(symbols + 16, 4)
++        (first..first + count)
++            .map(names + SYMBOL * it)
++            .map(
++                (at) -> TakenName {
++                    name: self.text(strings + self.number(at, 4)),
++                    library: self.number(at + 7, 1),
++                    weak: self.number(at + 6, 1) & WEAK_THERE != 0,
++                },
++            )
++    }
++
++    /// The stub of the library the command at `load` loads, for `machine`, of `names`; empty where there are none.
++    fn stub(load: int, machine: string, names: List<TakenName>) -> string {
++        if names.is_empty() { return "" }
++        [
++            "--- !tapi-tbd",
++            "tbd-version: 4",
++            "targets: [ ${machine}-macos ]",
++            "install-name: '${self.text(load + self.number(load + 8, 4))}'",
++            "current-version: ${version(self.number(load + 16, 4))}",
++            "compatibility-version: ${version(self.number(load + 20, 4))}",
++            "exports:",
++            "  - targets: [ ${machine}-macos ]",
++            "    symbols: [ ${listed(names.filter(!it.weak))} ]",
++            "    weak-symbols: [ ${listed(names.filter(it.weak))} ]",
++            "...\n",
++        ]
++            .join("\n")
++    }
++}
++
++fn listed(names: List<TakenName>) -> string { names.map("'${it.name}'").join(", ") }
++
++/// The version `n` packs, as it is written.
++fn version(n: int) -> string { "${n >> 16}.${(n >> 8) & 255}.${n & 255}" }
++
++/// The machine a file says by the number `n`, as a stub names it.
++fn machine_of(n: int) -> string? { match n { 16777228 -> "arm64", 16777223 -> "x86_64", _ -> null } }
++
++const HEADER: int = 32
++
++const SYMBOL: int = 16
++
++// What the format calls each part.
++const COMMAND_SYMBOLS: int = 2
++
++const COMMAND_SYMBOL_GROUPS: int = 11
++
++/// The commands that load a library: plainly, and where it may be missing, is passed on, waits or is one above.
++const LOADS: List<int> = [12, 2147483672, 2147483679, 32, 2147483683]
++
++const WEAK_THERE: int = 128

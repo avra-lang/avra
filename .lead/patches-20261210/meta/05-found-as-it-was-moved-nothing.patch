@@ -1,0 +1,94 @@
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index a3593ce..9aebd3a 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -206,13 +206,17 @@ impl Engine {
+     }
+ 
+     /// What this process changed over the frontier it resumed, as a frontier resting on that one: answers that are new
+-    /// or moved, readers the base did not know, and the keys let go. None where nothing was resumed, or where the change
+-    /// has outgrown a share of its base, so a run of edits is folded into a frontier standing alone.
++    /// or moved, readers the base did not know, and the keys let go. An answer let go and found again as it was, with the
++    /// blobs it kept beside it, moved nothing. None where nothing was resumed, or where the change has outgrown a share of
++    /// its base, so a run of edits is folded into a frontier standing alone.
+     fn delta() -> EngineFrontier? {
+         let laid? = self.laid.get() else { return null }
+         let base? = laid.blob else { return null }
+         let unlaid = self.unlaid.get()
+-        let held = [EngineHeld { key: k, answer: a } for k, a in self.held.get() if !self.store.held_aside(a) && (unlaid.has(k) || laid.answer(k) != a)]
++        let mine = self.beside.get()
++        let before = by_question(self.laid_besides())
++        let held = [EngineHeld { key: k, answer: a } for k, a in self.held.get() if !self.store.held_aside(a) &&
++            (laid.answer(k) != a || unlaid.has(k) && mine.get(k) ?? [] != before.get(k)?.kept ?? [])]
+         let readers = [r for k, by in self.readers.get() for r in [unknown_readers(laid, k, by.get())] if !r.by.is_empty()]
+         let gone = [k for k, _g in unlaid if !self.held.get().has(k)]
+         if (held.length + readers.length + gone.length) * DELTA_SHARE > laid.size() { return null }
+diff --git a/packages/std-engine/src/tests/laid_spec.av b/packages/std-engine/src/tests/laid_spec.av
+index e4916ef..e76e572 100644
+--- a/packages/std-engine/src/tests/laid_spec.av
++++ b/packages/std-engine/src/tests/laid_spec.av
+@@ -375,3 +375,64 @@ spec "a delta frontier under attack" {
+         same("${shape.split(" ")[0]} | ${next}", "delta | 0 worked; 0:b 7 90:b")
+     }
+ }
++
++/// How long the source's words are: what every alike cell reads, so words as long move none of them.
++fn long() -> EngineQuestion { EngineQuestion { query: "long", code: "1", arguments: "".bytes() } }
++
++fn alike(i: int) -> EngineQuestion { EngineQuestion { query: "alike", code: "1", arguments: "${i}".bytes() } }
++
++fn alike_definitions() -> List<EngineDefinition> {
++    definitions()
++        .concat(
++            [
++                EngineDefinition {
++                    query: "long",
++                    code: "1",
++                    input: false,
++                    run: (e, _a) -> Words {
++                        words: "${Words.from_saved(e.asked(source()))!.words.length}",
++                    }
++                        .saved(),
++                },
++                EngineDefinition {
++                    query: "alike",
++                    code: "1",
++                    input: false,
++                    run: (e, a) -> {
++                        let _ = e.kept("beside ${a.text() ?? ""}".bytes())
++                        Words {
++                            words: "${a.text() ?? ""}:${Words.from_saved(e.asked(long()))!.words}",
++                        }
++                            .saved()
++                    },
++                },
++            ],
++        )
++}
++
++/// One process asking every alike cell with the source at `words`: how many it worked out, and how many answers and keys
++/// let go its frontier says over the one it resumed; "whole" where it keeps a whole one.
++fn ran_alike(dir: EnginePath, words: string) -> string {
++    let store = disk_store(dir)
++    let e = Engine.opened(store, alike_definitions())
++    e.resumed("w")
++    e.set(source(), Words { words: words }.saved())
++    let said = [Words.from_saved(e.asked(alike(i)))!.words for i in 0..CELLS]
++    let worked = [i for i in 0..CELLS if e.ran(alike(i))].length
++    let moved = e.delta()
++    e.kept_frontier("w")
++    store.closed()
++    "${worked} worked ${said[7]} ${if moved == null { "whole" } else { "${moved!.held.length} held ${moved!.gone.length} gone" }}"
++}
++
++spec "a frontier over the one it resumed" {
++    then "an answer let go and found again as it was moves nothing, however many there are" {
++        let dir = EnginePath("${run_base()}/alike")
++        let runs = [ran_alike(dir, w) for w in ["aa", "bb", "cc", "cc", "ddd", "ddd"]]
++        let _ = removed_tree(run_base())
++        same(
++            runs.join(" | "),
++            "100 worked 7:2 whole | 0 worked 7:2 1 held 0 gone | 0 worked 7:2 1 held 0 gone | 0 worked 7:2 0 held 1 gone | 100 worked 7:3 whole | 0 worked 7:3 0 held 1 gone",
++        )
++    }
++}

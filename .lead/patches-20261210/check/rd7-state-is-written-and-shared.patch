@@ -1,0 +1,660 @@
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 5dbb2686af..6f31552ce6 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -335,12 +335,13 @@ export syntax Avra {
+     }
+     rule ctx_read { plays: [CONTEXT_ROLE], shape: shape { "ctx" "." name }, refers: ["name"], types: [constraint { it = name }], lowers: [lower { context_read(name) }] }
+     rule let_ {
+-        shape: shape { ("let" | mutable:"mut" | "state") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" (trail / block))?) }
++        shape: shape { ("let" | mutable:"mut" | shared:"state") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" (trail / block))?) }
+         leaving: ["block", "trail"]
+         defines: ["bound"]
+         runtime: true
+         lowers: [
+             lower { bind_present(bound, expr, block) when present },
++            lower { state_box(bound, expr) when shared, expr },
+             lower { cell(bound, expr) when mutable, expr },
+             lower { bind(bound, expr) when expr },
+         ]
+diff --git a/packages/std-avra/src/calls.av b/packages/std-avra/src/calls.av
+index 39a3eb98f2..4fe2b3e360 100644
+--- a/packages/std-avra/src/calls.av
++++ b/packages/std-avra/src/calls.av
+@@ -34,6 +34,14 @@ impl AvraCallee {
+         match self { .Closure -> true, rest -> false }
+     }
+ 
++    /// Whether a call of it runs code the program wrote: a fn's, a closure's or a trait's method.
++    fn runs() -> bool {
++        match self {
++            .Defined(_) or .Closure or .Dispatched(_, _) -> true,
++            .Row(_) or .Verb(_, _) or .Context(_) -> false,
++        }
++    }
++
+     /// Whether a fn the program declares is reached: a body that may read one seat after writing through another.
+     fn declared() -> bool {
+         match self {
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 11a1670fea..6c94625f49 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -184,9 +184,18 @@ export type AvraLowering = {
+     bound: Cell<Map<int, Reg>>,
+     /// Each `mut` binding lowered, by its definition's node: the cell holding its value.
+     cells: Cell<Map<int, Reg>>,
++    /// Each `state` binding lowered, by its definition's node: the one-slot box holding its value, which every lambda that
++    /// reaches the binding carries, so all of them write and read the one value.
++    shared: Cell<Map<int, Reg>>,
++    /// Where each `state` binding of the file asked of is lent to a seat that writes through it, by its definition's node.
++    lent: Cell<Map<int, AvraLent>>,
++    /// The `state` bindings the lambda each binding lowered holds carries, by that binding's definition's node.
++    reaching: Cell<Map<int, List<int>>>,
++    /// The `state` bindings the call being made lends to a seat that writes through it, by their definitions' nodes.
++    lending: List<int> = [],
+     /// Each seat lowered that its fn writes through — a `mut` parameter — by its definition's node.
+     written_seats: Cell<Map<int, bool>>,
+-    /// Each binding whose lowering was reached, by its definition's node: one neither `bound` nor `cells` holds was
++    /// Each binding whose lowering was reached, by its definition's node: one none of `bound`, `cells` and `shared` holds was
+     /// refused there, and a read of it says nothing more.
+     attempted: Cell<Map<int, bool>>,
+     /// Each register holding the absence `null` mints: a pointer and `null` both lie bare, so the layout cannot tell them
+@@ -537,6 +546,9 @@ fn started_typed(typed: AvraTypedRead, seen: AvraPieceSeen, wanted: AvraOnCall)
+             fills: seen.fills,
+             bound: Cell.new(none),
+             cells: Cell.new(none),
++            shared: Cell.new(none),
++            lent: Cell.new({}),
++            reaching: Cell.new({}),
+             written_seats: Cell.new({}),
+             attempted: Cell.new({}),
+             absences: Cell.new({}),
+@@ -943,6 +955,15 @@ impl AvraLowering {
+         self.cells.get().get(d)
+     }
+ 
++    /// Whether the node `t` is the bare name of a binding a write lands in: a `mut` one, or a `state` one.
++    fn names_written(t: int) -> bool { self.cell_named(t) != null || self.shared_named(t) != null }
++
++    /// The box of the `state` binding the target `t` names: none where `t` is no bare name of one.
++    fn shared_named(t: int) -> Reg? {
++        let d? = self.read_in(t) else { return null }
++        self.shared.get().get(d)
++    }
++
+     /// The definition the first name node `t` holds reads; none where it holds no name read.
+     fn read_in(t: int) -> int? {
+         let found = [self.reads.get(x) for x in t - self.file.meant.tree.size(t) + 1..t + 1]
+@@ -1732,7 +1753,7 @@ impl AvraLowering {
+         let refusal = self.seat_unfilled(n, n)
+         if refusal != null { return self.refuse(n, refusal!) }
+         if !l.pointer() { return self.lowered(n) }
+-        if self.cell_named(n) != null { return self.root_opened(n, true)?.box }
++        if self.names_written(n) { return self.root_opened(n, true)?.box }
+         let v? = self.lowered(n) else { return null }
+         self.minted(l, (r) -> Ins.CallRt(r, "avra_box_thawed", [v]))
+     }
+@@ -1839,14 +1860,22 @@ impl AvraLowering {
+     /// it hands such a place to another seat too.
+     fn exclusive(e: int, given: List<int>, seated: AvraSeated, mine: AvraHand? = null) -> bool {
+         if mine == null && !seated.writes.any(it) { return true }
++        let named = [seated.names.get(i) ?? "#${i + 1}" for i in 0..given.length]
+         let args = [AvraHand {
+-            seat: seated.names.get(i) ?? "#${i + 1}",
++            seat: named[i],
+             writes: seated.writes.get(i) ?? false,
+             reach: self.reach_of(self.argument_value(n)),
+             text: self.text_of(self.argument_value(n)),
+             boxed: self.boxed_argument(n),
+         } for i, n in given]
+-        let hands = if mine == null { args } else { [mine!].concat(args) }
++        let shared = [AvraHand {
++            seat: named[i],
++            writes: false,
++            reach: AvraAccess { root: .Bound(d), steps: [] },
++            text: self.text_of(d),
++            boxed: true,
++        } for i, n in given for d in self.states_carried(n)]
++        let hands = if mine == null { args } else { [mine!].concat(args) }.concat(shared)
+         for i, w in hands {
+             let other = if w.writes { overlapping(hands, i) } else { null }
+             if other != null {
+@@ -1857,6 +1886,128 @@ impl AvraLowering {
+         true
+     }
+ 
++    /// The `state` bindings the lambda the argument `n` hands carries — made there, or held by the binding it names:
++    /// places its body reaches while the call it is handed to runs. None where it is seen to hand no lambda.
++    fn states_carried(n: int) -> List<int> {
++        let v = self.argument_value(n)
++        if self.names_only(v) { return self.reaching.get().get(self.read_in(v) ?? -1) ?? [] }
++        let made? = self.closing(n) else { return [] }
++        self.caught(made).filter((d) -> self.shared.get().has(d))
++    }
++
++    /// Each binding `names` holds filed with the `state` bindings the lambda its `value` is carries.
++    fn reached_by(names: SyntaxLowered, value: SyntaxLowered) {
++        let held = [d for n in self.nodes(value) for d in self.states_carried(n)]
++        if !held.is_empty() { for d in self.nodes(names) { self.reaching.put(d, held) } }
++    }
++
++    /// The `state` bindings a call lends, each once: one an argument among `given` reaches where the seat it fills
++    /// `writes`, and the one the receiver's path `mine` starts from, where the call writes through it — those a lambda
++    /// carries.
++    fn states_lent(given: List<int>, writes: List<bool>, mine: AvraPrefix?) -> List<int> {
++        if self.shared.get().is_empty() { return [] }
++        let args = [self.reach_of(self.argument_value(n)) for i, n in given if writes.get(i) ?? false]
++        let all = if mine == null { args } else { args.concat([self.reach_along(mine!.root, mine!.steps)]) }
++        [d! for r in all for d in [r?.binding()] if d != null && self.shared.get().has(d!) && self.lent_at(d!).watched()]
++            .distinct()
++    }
++
++    /// What `call` answers, each `state` binding this call lends marked lent while it runs: until it answers, the fn is
++    /// left through it, or a trap inside it unwinds past it.
++    fn while_lent(call: fn() -> Reg?) -> Reg? {
++        if self.lending.is_empty() { return call() }
++        self.ins.push(Ins.ScopeEnter(Level.Application))
++        self.ins.push(Ins.Cleanup(self.ins.get().length))
++        for d in self.lending { self.lent_marked(d, false) }
++        self.ins.push(Ins.ScopeExit(null))
++        for d in self.lending { self.lent_marked(d, true) }
++        let v = self
++            .framed(
++                false,
++                () -> {
++                    for d in self.lending { self.ending(AvraEnding.Lent(d)) }
++                    call()
++                },
++            )
++        self
++            .ins
++            .push(Ins.ScopeExit(if v == null || self.held_layout(v!) is .Void { null } else { v }))
++        v
++    }
++
++    /// The `state` binding `d` marked lent, or not, in its box.
++    fn lent_marked(d: int, lent: bool) {
++        let box? = self.shared.get().get(d) else { return }
++        let _ = self.marked(d, LENT_MARK, (cx) -> lent_mark(cx, d, box, lent))
++    }
++
++    /// The program stopped here where the `state` binding `d`, about to be `met`, is lent: tested where a call could run
++    /// this code while it lends it — in a lambda that carries `d`, and in its own body where a lambda lends it.
++    fn unlent(d: int, met: string) {
++        let box? = self.shared.get().get(d) else { return }
++        let at = self.lent_at(d)
++        if !at.watched() || !at.within && !self.caught_here.contains(d) { return }
++        let _ = self.marked(d, LENT_TEST, (cx) -> lent_test(cx, d, box, met))
++    }
++
++    /// Where the `state` binding `d` is lent to a seat that writes through it, and whether a lambda carries it.
++    fn lent_at(d: int) -> AvraLent {
++        let had = self.lent.get().get(d)
++        if had != null { return had! }
++        let t = self.file.meant.tree
++        let up = t.enclosing(self.lowering.plays.map((_p) -> true))
++        let seen = [self.lent_by(n, d, up) for n in 0..t.count() if self.reads.get(n) == d]
++        let all = AvraLent {
++            carried: seen.any(it.carried),
++            within: seen.any(it.within),
++            outside: seen.any(it.outside),
++        }
++        self.lent.put(d, all)
++        all
++    }
++
++    /// Where the read `n` of the binding `d` lends it, `up` the node holding each: climbed to the node holding `d` too.
++    fn lent_by(n: int, d: int, up: List<int>) -> AvraLent {
++        let t = self.file.meant.tree
++        mut at = up[n]
++        mut lends = false
++        mut seen = AvraLent { carried: false, within: false, outside: false }
++        while at >= 0 && !(at - t.size(at) < d && d <= at) {
++            if self.pronouns.has(at) || played(t, self.lowering, at, CLOSES_ROLE) {
++                seen = AvraLent { carried: true, within: seen.within || lends, outside: false }
++                lends = false
++            }
++            lends = lends || self.lends(at, d)
++            at = up[at]
++        }
++        seen with { outside: lends }
++    }
++
++    /// Whether the node `p` is a path one of whose calls runs a fn and hands the binding `d`, or a place inside it, to a
++    /// seat that writes through it.
++    fn lends(p: int, d: int) -> bool {
++        let path = AvraPostfix { tree: self.file.meant.tree, at: p }
++        let first? = path.primary()?.at else { return false }
++        let steps = path.step().map(it.at)
++        self.taken(steps).any((t) -> self.step_lends(first, steps.take(t.from), t, d))
++    }
++
++    /// Whether the taken step `t`, after the steps `before` from the root `first`, lends the binding `d`, as `lends` says.
++    fn step_lends(first: int, before: List<int>, t: AvraTaken, d: int) -> bool {
++        let callee? = self.resolution.get(t.node)?.reaches() else { return false }
++        if !callee.runs() { return false }
++        let at = before.last() ?? first
++        let given = AvraStep { tree: self.file.meant.tree, at: t.node }.argument().map(it.at)
++        let owner = self.type_of(at)
++        let head = owner.head() ?? self.head(self.text_of(at))
++        let writes = if t.member == null { avra_seat_writes(owner) } else { self.received_seated(owner, head, t.member!, given).writes }
++        // an argument passed by its name may fill any seat
++        let sent = if given.any((a) -> self.argument_name(a) != null) { given.map((_a) -> writes.contains(true)) } else { writes }
++        let args = [self.reach_of(self.argument_value(a)) for i, a in given if sent.get(i) ?? false]
++        let mine = if self.writes_through(at, t) { self.reach_along(first, before) } else { null }
++        args.concat([mine]).any((r) -> r?.binding() == d)
++    }
++
+     /// The receiver a method that writes it is handed, the path `p` reaching it, laid out `l`, as the seat `self`.
+     fn receiver_hand(p: AvraPrefix, l: Layout?) -> AvraHand {
+         AvraHand {
+@@ -2493,21 +2644,25 @@ type AvraLanding = { scope: Reg, landed: Reg, depth: int }
+ type AvraJoined = { task: Reg, many: bool, celled: bool = false }
+ 
+ /// What a frame ends with, in the order met: a deferred body, run only where the fn fails where `failing`; a context
+-/// set, taken back; a lambda's frame of contexts, taken back where `entered` is not 0.
++/// set, taken back; a lambda's frame of contexts, taken back where `entered` is not 0; a `state` binding a call lent.
+ enum AvraEnding {
+     Deferred(node: int, failing: bool)
+     Restored
+     Entered(entered: Reg)
++    Lent(d: int)
+ }
+ 
+ /// Whether `end` runs only where the fn fails.
+ fn fails_only(end: AvraEnding) -> bool {
+-    match end { .Deferred(_node, failing) -> failing, .Restored or .Entered(_) -> false }
++    match end {
++        .Deferred(_node, failing) -> failing,
++        .Restored or .Entered(_) or .Lent(_) -> false,
++    }
+ }
+ 
+ /// Whether `end` runs a deferred body.
+ fn defers(end: AvraEnding) -> bool {
+-    match end { .Deferred(_node, _failing) -> true, .Restored or .Entered(_) -> false }
++    match end { .Deferred(_node, _failing) -> true, .Restored or .Entered(_) or .Lent(_) -> false }
+ }
+ 
+ /// The slot a lambda's box holds the frame of contexts it was made under, after its code.
+@@ -2593,7 +2748,7 @@ impl AvraLowering {
+             )
+     }
+ 
+-    /// `end` run at an exit that fails as `failure` says: a context set taken back, a deferred body as `ran_body` runs it.
++    /// `end` run at an exit that fails as `failure` says: a context set taken back, a lent `state` reached again, a deferred body as `ran_body` runs it.
+     fn ran(end: AvraEnding, failure: AvraFailure) {
+         match end {
+             .Restored -> { let _ = self.row_called(RESTORE, [], Layout.Void) },
+@@ -2604,6 +2759,7 @@ impl AvraLowering {
+                     .void_when(left, (inner) -> { let _ = inner.row_called(RESTORE, [], Layout.Void) })
+             },
+             .Deferred(node, failing) -> self.ran_body(node, failing, failure),
++            .Lent(d) -> self.lent_marked(d, false),
+         }
+     }
+ 
+@@ -2836,6 +2992,7 @@ fn sequence(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ fn bind(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     cx.attempting(args[0])
+     let v? = cx.operand(e, args[1]) else { return null }
++    cx.reached_by(args[0], args[1])
+     cx.bound_as(args[0], v)
+ }
+ 
+@@ -2908,13 +3065,31 @@ fn read(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let n? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+     let name = cx.text(args[0])
+     let d? = cx.reads.get(n) else { return cx.declared_elsewhere(e, name) }
+-    let cell? = cx.cells.get().get(d) else {
+-        if cx.met(d) { return cx.bound.get().get(d) }
+-        return cx.constant_read(e, d) ?? cx.declared_value(e, d, name)
+-    }
+-    cx.minted(cx.held_layout(cell), (r) -> Ins.Load(r, cell))
++    if cx.met(d) { return cx.current(d) }
++    cx.constant_read(e, d) ?? cx.declared_value(e, d, name)
+ }
+ 
++/// A `state` binding: a one-slot box holding its value, filed under the name's node. A write lands in the box, and a lambda
++/// that reads the name carries the box, so it outlives the fn and is the one every reader reads. Where a lambda carries it and
++/// a call lends it to a seat that writes through it, a truth stands after the value: whether it is lent now.
++@lowering
++@rows("avra_array_sized", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged")
++fn state_box(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
++    cx.attempting(args[0])
++    let v? = cx.operand(e, args[1]) else { return null }
++    let d? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
++    if bears_task(cx.type_of(d)) { return cx.refuse(d, task_unheld(cx.type_of(d))) }
++    let l? = cx.layout_of(d) else { return cx.unlaid_at(d, cx.type_of(d)) }
++    let held? = cx.laid_as(d, v, l) else { return null }
++    let box? = cx
++        .boxed_record(e, SHARED, if cx.lent_at(d).watched() { [held, cx.truth(false)] } else { [held] }) else { return null }
++    cx.shared.put(d, box)
++    null
++}
++
++/// How the box of a `state` binding lies: as a `Cell` does.
++const SHARED: Layout = Layout.Boxed(BoxKind.Cell)
++
+ /// A `mut` binding: a cell of its binding's layout, its value stored in it, filed under the name's node.
+ @lowering
+ fn cell(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+@@ -2950,10 +3125,22 @@ fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     }
+     let d = cx.read_in(target)
+     if d != null && cx.written_seats.get().has(d!) { return cx.refuse(target, seat_replaced(cx.text_of(target))) }
+-    let cell? = cx.cell_named(target) else { return cx.refuse(target, unwritable()) }
++    let box = cx.shared_named(target)
++    let cell = cx.cell_named(target)
++    if box == null && cell == null { return cx.refuse(target, unwritable()) }
+     let filled? = cx.filled(given, v, cx.type_of(target)) else { return null }
+-    let held? = cx.laid_as(e, filled, cx.held_layout(cell)) else { return null }
+-    cx.ins.push(Ins.Store(cell, held))
++    if box != null {
++        cx.unlent(d!, "written")
++        cx
++            .wrote(
++                e,
++                AvraPlace { box: box, t: cx.type_of(target) },
++                cx.laid_as(e, filled, cx.laid(target)?)?,
++            )
++        return null
++    }
++    let held? = cx.laid_as(e, filled, cx.held_layout(cell!)) else { return null }
++    cx.ins.push(Ins.Store(cell!, held))
+     null
+ }
+ 
+@@ -3148,7 +3335,7 @@ impl AvraLowering {
+     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
+     fn fresh() -> AvraLowering {
+         let none: Map<int, Reg> = {}
+-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), instance: null, cleaning: null, answer: null, answering: null, tasking: null, collecting: null, path_reads: null, seats_kept: [], caught_here: [] }
++        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), instance: null, cleaning: null, answer: null, answering: null, tasking: null, collecting: null, path_reads: null, seats_kept: [], caught_here: [] }
+     }
+ 
+     /// Each binding `names` holds, its lowering reached.
+@@ -3213,7 +3400,7 @@ impl AvraLowering {
+         body.ins.push(Ins.ScopeEnter(Level.Application))
+         let keeping = body with { receiver_cell: body.receiver_kept(named), seats_kept: body.seats_kept_here() }
+         let held = caught ?? []
+-        for i, d in held { body.caught_read(d, closure!, held.take(i), caught_from(carries)) }
++        for i, d in held { body.caught_read(d, closure!, held.take(i), caught_from(carries), self) }
+         let inside = (keeping with { caught_here: caught ?? [] }).received(caught ?? [])
+         let v = if carries { inside.framed(false, () -> inside.entered_under(e, closure!, value)) } else { inside.operand(e, value) }
+         let last = body.nodes(value).first()
+@@ -3359,26 +3546,39 @@ impl AvraLowering {
+         self.lowering.plays[r].contains(RECEIVER_ROLE)
+     }
+ 
+-    /// Whether the binding `d` is this body's own: a cell or a value lowered here.
+-    fn holds(d: int) -> bool { self.cells.get().has(d) || self.bound.get().has(d) }
++    /// Whether the binding `d` is this body's own: a cell, a box or a value lowered here.
++    fn holds(d: int) -> bool { self.cells.get().has(d) || self.shared.get().has(d) || self.bound.get().has(d) }
+ 
+     /// Whether the binding `d` was met here: held, or refused where it was bound — a read of it then says nothing more.
+     fn met(d: int) -> bool { self.holds(d) || self.attempted.get().has(d) }
+ 
+-    /// The value the binding `d` holds here: its cell's, loaded, or its register.
++    /// The value the binding `d` holds here: what stands in its box, its cell's, loaded, or its register.
+     fn current(d: int) -> Reg? {
++        let box = self.shared.get().get(d)
++        if box != null {
++            self.unlent(d, "read")
++            return self.gathered(d, box!, 0, self.laid(d)?)
++        }
+         let cell? = self.cells.get().get(d) else { return self.bound.get().get(d) }
+         self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell))
+     }
+ 
++    /// What a lambda that reads the binding `d` carries of it: the box a `state` one stands in, any other's value as it
++    /// stands now.
++    fn carried(d: int) -> Reg? { self.shared.get().get(d) ?? self.current(d) }
++
++    /// How what a lambda carries of the binding `d` lies.
++    fn carried_layout(d: int) -> Layout? { if self.shared.get().has(d) { SHARED } else { self.layout_of(d) } }
++
+     /// Inside a lambda, the binding `d` it caught, read from its `closure` past the code and the bindings `before` it, and
+-    /// bound under `d` — met even where it has no layout, so a read of it says nothing more.
+-    fn caught_read(d: int, closure: Reg, before: List<int>, first: int) {
++    /// held under `d` as the body `outer` it was caught in holds it — met even where it has no layout, so a read of it says
++    /// nothing more.
++    fn caught_read(d: int, closure: Reg, before: List<int>, first: int, outer: AvraLowering) {
+         self.attempted.put(d, true)
+-        let l? = self.layout_of(d) else { return }
+-        let at? = slot_after(before.map(self.layout_of)) else { return }
++        let l? = outer.carried_layout(d) else { return }
++        let at? = slot_after(before.map(outer.carried_layout)) else { return }
+         let v? = self.gathered(d, closure, first + at, l) else { return }
+-        self.bound.put(d, v)
++        if outer.shared.get().has(d) { self.shared.put(d, v) } else { self.bound.put(d, v) }
+     }
+ 
+     /// A call through the closure the binding `d` holds, with `xs`, answering in layout `l`: its code from the first slot,
+@@ -4176,7 +4376,7 @@ impl AvraLowering {
+         }
+         let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, symbol.spelled()))
+         let frame = if carries { self.row_called("avra_ctx_frame", [], Layout.Boxed(BoxKind.List)) } else { null }
+-        let values = caught.map(self.current)
++        let values = caught.map(self.carried)
+         if values.any(it == null) { return null }
+         self
+             .boxed_record(
+@@ -4453,8 +4653,9 @@ fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     if !cx.exclusive(e, given, seated_at(names ?? [], writes, placed)) { return null }
+     let framing = cx.framed_args(callee, given, placed, false)
+     let xs? = (cx with { in_frame: framing }).seated_args(at.node, given, placed, writes) else { return null }
++    let calling = cx with { lending: cx.states_lent(given, placed.map((j) -> writes.get(j) ?? false), null) }
+     match callee {
+-        .Closure -> cx
++        .Closure -> calling
+             .handing(
+                 e,
+                 xs,
+@@ -4470,7 +4671,7 @@ fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+             let symbol = cx.instanced(at.node, named)
+             let filled? = cx
+                 .seats_filled(e, avra_seats(cx.type_of(at.node)), names!, symbol, given, xs, placed) else { return null }
+-            cx
++            calling
+                 .handing(
+                     e,
+                     filled,
+@@ -4506,7 +4707,7 @@ fn method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+         let given? = cx
+             .static_args(e, cx.head(cx.text_of(at.node)), name, cx.nodes(args[1]), lowered) else { return null }
+         let l? = cx.laid(e) else { return null }
+-        return cx
++        return (cx with { lending: cx.states_lent(cx.nodes(args[1]), seated.writes, null) })
+             .type_called(
+                 e,
+                 cx.text_of(at.node),
+@@ -4533,7 +4734,7 @@ fn method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+         .concat(cx.nodes(args[1]))
+         .map(cx.written_type)
+         .concat([cx.written_type(e)])
+-    cx
++    (cx with { lending: cx.states_lent(cx.nodes(args[1]), seated.writes, cx.writing_back) })
+         .method_on(
+             e,
+             AvraReceived {
+@@ -5663,6 +5864,36 @@ fn unwind_test(cx: AvraLowering) -> Reg? {
+     null
+ }
+ 
++/// The rule that marks a `state` binding lent, or not, is held as.
++const LENT_MARK: string = "lent_mark"
++
++/// The truth after the value in `box`, the box of the `state` binding `d`, made `lent`.
++@rows("avra_slot_put")
++fn lent_mark(cx: AvraLowering, d: int, box: Reg, lent: bool) -> Reg? {
++    cx.laid_at(d, box, cx.laid(d)?.cells(), cx.truth(lent))
++    null
++}
++
++/// The rule that stops a program reaching a lent `state` binding is held as.
++const LENT_TEST: string = "lent_test"
++
++/// The program stopped, naming it, where the `state` binding `d` in `box`, about to be `met`, is lent.
++@rows("avra_slot_get", "avra_trap")
++fn lent_test(cx: AvraLowering, d: int, box: Reg, met: string) -> Reg? {
++    let lent? = cx.slot(d, box, cx.laid(d)?.cells(), Layout.Truth) else { return null }
++    cx
++        .void_when(
++            lent,
++            (inner) -> inner
++                .ins
++                .push(
++                    Ins
++                        .CallRtVoid("avra_trap", [inner.spelled_const(lent_reached(inner.text_of(d), met))]),
++                ),
++        )
++    null
++}
++
+ /// The rule a value filling its seat is held as.
+ const SEAT_FILL: string = "seat_fill"
+ 
+@@ -7922,6 +8153,15 @@ type AvraHand = { seat: string, writes: bool, reach: AvraAccess?, text: string,
+ /// A place: where it starts, and each step along it.
+ type AvraAccess = { root: AvraAccessRoot, steps: List<AvraAccessStep> }
+ 
++/// Where a `state` binding is lent to a seat that writes through it: in its own body, `within` a lambda; and whether a
++/// lambda carries it.
++type AvraLent = { carried: bool, within: bool, outside: bool }
++
++impl AvraLent {
++    /// Whether code a lambda carries could reach the binding while it is lent.
++    fn watched() -> bool { self.carried && (self.within || self.outside) }
++}
++
+ /// Where a place starts: the receiver, or a binding, by its definition.
+ enum AvraAccessRoot {
+     Receiver
+@@ -7935,6 +8175,11 @@ enum AvraAccessStep {
+ }
+ 
+ impl AvraAccess {
++    /// The binding the place starts at, by its definition's node; none where it starts at the receiver.
++    fn binding() -> int? {
++        match self.root { .Bound(d) -> d, .Receiver -> null }
++    }
++
+     /// Whether this place and `o` overlap: one starts where the other does and leads into it, or is it.
+     fn overlaps(o: AvraAccess) -> bool {
+         let k = if self.steps.length < o.steps.length { self.steps.length } else { o.steps.length }
+@@ -7995,7 +8240,8 @@ impl AvraLowering {
+ 
+     /// Where a path from the node `n` starts: the cell keeping a value held in registers — `self`'s, in a method that
+     /// writes it, or a `mut` binding's — else a box: `self` and a seat as the caller opened them, a `mut` binding's
+-    /// opened in its cell where `opening`, any other value written through, the binary's own data copied first.
++    /// opened in its cell where `opening`, a `state` one's in the box it stands in, any other value written through, the
++    /// binary's own data copied first.
+     fn root_opened(n: int, opening: bool) -> AvraPlace? {
+         let t = self.type_of(n)
+         if self.reads_receiver(n) {
+@@ -8004,6 +8250,13 @@ impl AvraLowering {
+             let me? = self.me else { return self.unplaced(n) }
+             return AvraPlace { box: me, t: t }
+         }
++        let box = if self.names_only(n) { self.shared_named(n) } else { null }
++        if box != null {
++            self.unlent(self.read_in(n)!, "reached")
++            let at = AvraPlace { box: box, t: t }
++            let l = self.laid(n)?
++            return if opening && l.pointer() { self.box_opened(at, l) } else { at }
++        }
+         let cell = if self.names_only(n) { self.cell_named(n) } else { null }
+         if cell == null {
+             let v? = self.path_read(n) else { return null }
+@@ -8165,7 +8418,8 @@ impl AvraLowering {
+         to: fn(int) -> AvraPlace?,
+     ) -> Reg? {
+         let back = [i for i, x in xs if hands_back(self.held_layout(x), writes.get(i) ?? false)]
+-        let v? = call(handed_layout(l, back.map((i) -> self.held_layout(xs[i])))) else { return null }
++        let v? = self
++            .while_lent(() -> call(handed_layout(l, back.map((i) -> self.held_layout(xs[i]))))) else { return null }
+         if back.is_empty() { return v }
+         let skip = if l is .Void { 0 } else { 1 }
+         let parts = if back.length + skip == 1 { [v] } else { [self.part(v, k) for k in 0..back.length + skip] }
+@@ -8399,11 +8653,11 @@ impl AvraLowering {
+     }
+ 
+     /// The refusal a write along the path `path`, starting at the node `root`, earns: none where it starts where a
+-    /// write may land — at `self` in a method that writes it, at a `mut` binding, at a `mut` seat, or at a value no
+-    /// binding names.
++    /// write may land — at `self` in a method that writes it, at a `mut` or a `state` binding, at a `mut` seat, or at a value
++    /// no binding names.
+     fn root_unwritten(root: int, path: int) -> AvraVoice? {
+         if self.reads_receiver(root) { return self.receiver_unwritten() }
+-        if !self.names_only(root) || self.cell_named(root) != null { return null }
++        if !self.names_only(root) || self.names_written(root) { return null }
+         let d? = self.read_in(root) else { return unassignable(self.text_of(path)) }
+         if self.caught_here.contains(d) { return caught_written(self.text_of(path), self.text_of(root)) }
+         if self.written_seats.get().has(d) || self.met(d) && !self.holds(d) { null } else { unassignable(self.text_of(path)) }
+@@ -8455,6 +8709,9 @@ fn shared_writing_seat(w: AvraHand, o: AvraHand) -> AvraVoice {
+     }
+ }
+ 
++/// What a program says as it stops where a `state` is met while a call writes it.
++fn lent_reached(name: string, met: string) -> string { "`${name}` is ${met} while a call writes it" }
++
+ /// A method writes its receiver only where `mut fn` declares it.
+ fn unmarked_receiver(name: string) -> AvraVoice {
+     AvraVoice {
+diff --git a/packages/std-avra/src/tests/lowers_spec.av b/packages/std-avra/src/tests/lowers_spec.av
+index d23bb98940..fb852c4c76 100644
+--- a/packages/std-avra/src/tests/lowers_spec.av
++++ b/packages/std-avra/src/tests/lowers_spec.av
+@@ -351,6 +351,50 @@ spec "lowers — cells and loops" {
+     }
+ }
+ 
++/// What lowering `text` refused, its lambdas' bodies included.
++fn refused_of(text: string) -> string {
++    let l = avra_lowered(text)
++    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join("; ")
++}
++
++spec "lowers — a `state` binding" {
++    then "stands in a box, never in a cell of the fn's own" {
++        same("${avra_lowered("state x = 1\nx = 2\nx").ins.filter(it is .Alloca).length}", "0")
++    }
++    then "is written by a lambda that reads it, and by one inside that" {
++        same(
++            refused_of(
++                "state n = 0\nlet f = () -> {\n    let g = () -> { n = n + 1 }\n    g()\n}\nf()\nn",
++            ),
++            "",
++        )
++    }
++    then "holding a fn is called through" {
++        same(
++            "${avra_lowered("state f = (n: int) -> n\nlet x = f(3)\nx").ins.filter(it is .CallPtr).length}",
++            "1",
++        )
++    }
++    then "handed to a seat that writes through it is reached by no lambda of the same call" {
++        let bump = "type R = { n: int }\nfn bump(mut r: R, f: fn() -> void) { r.n = 1 }\nstate a = R { n: 0 }\nstate b = R { n: 0 }\n"
++        all_of(
++            [
++                same(
++                    refused_of("${bump}bump(a, () -> { a.n = 2 })"),
++                    "the seat `r` writes through `a`, and the seat `f` of the same call reaches it through `a` — a place a seat writes through is handed to no other seat of its call",
++                ),
++                same(refused_of("${bump}bump(a, () -> { b.n = 2 })"), ""),
++            ],
++        )
++    }
++    then "a `mut` one a lambda read is its own copy, written nowhere there" {
++        same(
++            refused_of("type R = { n: int }\nmut r = R { n: 1 }\nlet f = () -> { r.n = 2 }"),
++            "`r.n` is written, and `r` is a binding the lambda caught — a lambda writes no binding it caught",
++        )
++    }
++}
++
+ spec "lowers — comparisons" {
+     then "a comparison of scalars is the machine's" { same(shown("1 < 2"), "r0 = 1; r1 = 2; r2 = r0 < r1") }
+     then "`==` over text asks the runtime, never compares addresses" {

@@ -1,0 +1,418 @@
+A refusal names what it follows from; causes alone are told, each with how many follow.
+DRAFT, over 296 on c87853001d: no spec of it has run, no compiler is built with it.
+
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index a040e94cac..9f5f92fa30 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -51,12 +51,32 @@ export type AvraSaid = { span: AvraSpan, voice: AvraVoice }
+ export type AvraVoice = { said: string, help: string? = null, labels: List<AvraLabel> = [], cause: AvraCause = AvraCause.Law }
+ 
+ /// Whose a refusal is: a law the program broke, the compiler's own defect, or what follows from another refusal — said
+-/// only where nothing else is, so a mistake is never said twice and what it costs never passes unsaid.
++/// only where what it follows from is not found, and counted there where it is, so a mistake is never said twice and what
++/// it costs never passes unsaid.
+ @Encoded
+ export enum AvraCause {
+     Law
+     Defect
+-    Follows
++    Follows(AvraRoot)
++}
++
++/// Where the refusal another follows from stands: beside it, in the definition it stands in; in the definition of the fn
++/// it calls, which did not lower; or where a declaration it reads is hidden.
++@Encoded
++export enum AvraRoot {
++    Here
++    Unlowered(AvraSymbol)
++    Hidden(SyntaxHead)
++}
++
++impl AvraVoice {
++    /// Whether it follows from another refusal.
++    fn follows() -> bool {
++        match self.cause {
++            .Follows(_) -> true,
++            .Law or .Defect -> false,
++        }
++    }
+ }
+ 
+ /// A second place one diagnostic points at, and what is said of it there.
+@@ -74,7 +94,7 @@ export fn avra_span(s: SyntaxSpan?) -> AvraSpan { AvraSpan { from: s?.from ?? 0,
+ 
+ /// What `v` says, under its cause, its remedy on a line of its own.
+ export fn rendered(v: AvraVoice) -> string {
+-    let said = match v.cause { .Law or .Follows -> v.said, .Defect -> "defect: ${v.said}" }
++    let said = match v.cause { .Law or .Follows(_) -> v.said, .Defect -> "defect: ${v.said}" }
+     if v.help == null { said } else { "${said}\n  help: ${v.help!}" }
+ }
+ 
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 0a79f853df..f7fd91f72d 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -101,6 +101,7 @@ use items.{
+     AvraMarkArg,
+     avra_head,
+     AvraCause,
++    AvraRoot,
+     AvraSaid,
+     AvraSymbol,
+     AvraVoice,
+@@ -649,13 +650,19 @@ impl AvraBuilt {
+ export fn packages_in(homes: List<AvraPackageFile>) -> List<string> { homes.map(it.package).distinct() }
+ 
+ /// What could not be lowered: where, what is said, and the place among the program's homes of the file it stands in —
+-/// none for the entry.
++/// none for the entry — and how many refusals follow from it, said nowhere else.
+ @Encoded
+-export type AvraBuiltSaid = { span: AvraSpan, voice: AvraVoice, home: int? = null }
++export type AvraBuiltSaid = { span: AvraSpan, voice: AvraVoice, home: int? = null, follows: int = 0 }
+ 
+ impl AvraBuiltSaid {
+     /// What is said, as a reader reads it.
+-    fn shown() -> string { rendered(self.voice) }
++    fn shown() -> string {
++        match self.follows {
++            0 -> rendered(self.voice),
++            1 -> "${rendered(self.voice)}\n  1 more refusal follows from it",
++            n -> "${rendered(self.voice)}\n  ${n} more refusals follow from it",
++        }
++    }
+ 
+     /// What is said, after the file and line it stands at among `homes`: the file alone where it names no home.
+     fn placed(homes: List<AvraPackageFile>) -> string {
+@@ -905,10 +912,24 @@ impl AvraLowering {
+     /// nothing said where `t` is a refused value's, said where it was refused.
+     fn unlaid_at(e: int, t: SyntaxType) -> Reg? {
+         if t.refused() { return null }
+-        let unseen? = t.heads().find((h) -> !self.sees_type(h)) else { return self.refuse(e, unlaid(t)) }
++        let unseen? = t.heads().find((h) -> !self.sees_type(h)) else { return self.refuse(e, unlaid(t, self.hidden_in(t))) }
+         self.refuse(e, unseen_type(unseen.name()))
+     }
+ 
++    /// The head of a declaration hidden from this body that laying `t` out reads, through every type it holds; none where
++    /// each stands.
++    fn hidden_in(t: SyntaxType) -> SyntaxHead? {
++        walked(t.heads(), self.heads_held)
++            .keys()
++            .find((h) -> self.declared.any(h, it.hidden))
++    }
++
++    /// The heads the declaration `h` names lays out.
++    fn heads_held(h: SyntaxHead) -> List<SyntaxHead> {
++        let laid? = self.laying.laid(h) else { return self.laying.shape(h)?.heads() ?? [] }
++        match laid { .Record(_, held, _, _) or .Enum(_, held, _) -> held.flat_map(it.heads()) }
++    }
++
+     /// Whether a declaration this body reads answers the head `h` — a type laid out or over a shape, a trait, a file that
+     /// could not be read — or the language owns it: a mark of the notation, or a type of its own.
+     fn sees_type(h: SyntaxHead) -> bool {
+@@ -1244,7 +1265,7 @@ impl AvraLowering {
+             .push(
+                 AvraNameCalled {
+                     symbol: symbol,
+-                    unanswered: voiced_at(self.spanned(e), unanswerable(written ?? name)),
++                    unanswered: voiced_at(self.spanned(e), unanswerable(written ?? name, symbol)),
+                 },
+             )
+         self
+@@ -1270,7 +1291,7 @@ impl AvraLowering {
+             .push(
+                 AvraNameCalled {
+                     symbol: target,
+-                    unanswered: voiced_at(self.spanned(e), unanswerable(target.spelled())),
++                    unanswered: voiced_at(self.spanned(e), unanswerable(target.spelled(), target)),
+                 },
+             )
+         let hash = self.minted(l, (r) -> Ins.ConstStr(r, ""))
+@@ -1386,7 +1407,7 @@ impl AvraLowering {
+ 
+     /// The field `i` of the boxed record `me`, read at its slots as `l`, at `e`.
+     fn slot_read(e: int, me: Reg, f: AvraFields, i: int, l: Layout) -> Reg? {
+-        let at? = self.slot_of(f, i) else { return self.refuse(e, unslotted()) }
++        let at? = self.slot_of(f, i) else { return self.refuse(e, unslotted(self.hidden_in(f.owner))) }
+         self.gathered(e, me, at, l)
+     }
+ 
+@@ -4406,7 +4427,7 @@ fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+                 return cx
+                     .refuse(
+                         e,
+-                        if cx.torn(cx.text_of(at.node)) { unread_call(cx.text_of(at.node)) } else { unsigned(cx.text_of(at.node)) },
++                        if cx.torn(cx.text_of(at.node)) { unread_call(cx.text_of(at.node), cx.head(cx.text_of(at.node))) } else { unsigned(cx.text_of(at.node)) },
+                     )
+             }
+             declared
+@@ -5682,11 +5703,11 @@ fn nameless_seats(name: string) -> AvraVoice {
+ 
+ /// A call of a name whose declaration could not be read: what stopped it is said where it stands, and this only where
+ /// nothing is.
+-fn unread_call(name: string) -> AvraVoice {
++fn unread_call(name: string, at: SyntaxHead) -> AvraVoice {
+     AvraVoice {
+         said: "`${name}` is called, and nothing this program reads declares it",
+         help: "`use` it from the module that exports it, or declare it",
+-        cause: AvraCause.Follows,
++        cause: AvraCause.Follows(AvraRoot.Hidden(at)),
+     }
+ }
+ 
+@@ -5714,13 +5735,17 @@ fn unseen_type(name: string) -> AvraVoice {
+     }
+ }
+ 
+-/// A type has no layout for a reason said elsewhere: a declaration of it that did not read, or a type never learned.
+-fn unlaid(t: SyntaxType) -> AvraVoice {
++/// A type has no layout where a declaration it holds is hidden — `hidden`'s — or where a part of it was never learned,
++/// which what is refused beside it says.
++fn unlaid(t: SyntaxType, hidden: SyntaxHead? = null) -> AvraVoice {
+     AvraVoice {
+         said: "a value of `${avra_shown(t)}` has no layout",
+-        cause: AvraCause.Follows,
++        cause: if hidden == null && t.open() { AvraCause.Follows(AvraRoot.Here) } else { hidden_cause(hidden) },
+     }
+ }
++
++/// The cause of what cannot be read of a type holding the declaration `hidden`; a law of its own where none is.
++fn hidden_cause(hidden: SyntaxHead?) -> AvraCause { if hidden == null { AvraCause.Law } else { AvraCause.Follows(AvraRoot.Hidden(hidden!)) } }
+ fn unwalked(t: SyntaxType) -> AvraVoice { AvraVoice { said: "a `for` walks a list or a range, and this is `${avra_shown(t)}`" } }
+ fn labelled_jump() -> AvraVoice {
+     AvraVoice {
+@@ -5834,8 +5859,9 @@ fn unshown(l: string) -> AvraVoice {
+ }
+ 
+ /// A name called is answered by a fn.
+-fn unanswerable(name: string) -> AvraVoice {
++fn unanswerable(name: string, symbol: AvraSymbol) -> AvraVoice {
+     AvraVoice {
++        cause: AvraCause.Follows(AvraRoot.Unlowered(symbol)),
+         said: "`${name}` is called, and no fn of that name lowers here",
+         help: unbrought(name),
+     }
+@@ -5988,10 +6014,10 @@ fn row_width(cells: int, fields: int) -> AvraVoice {
+ 
+ /// A boxed record holds one slot a field, until wider fields lower.
+ /// A field has no slot where a field before it has no layout.
+-fn unslotted() -> AvraVoice {
++fn unslotted(hidden: SyntaxHead? = null) -> AvraVoice {
+     AvraVoice {
+         said: "a boxed record's field wider than one slot is not lowered yet",
+-        cause: AvraCause.Follows,
++        cause: hidden_cause(hidden),
+     }
+ }
+ 
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index a0ad75396b..e83b9ca104 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -100,6 +100,7 @@ use items.{
+     AvraScheme,
+     statements,
+     AvraCause,
++    AvraRoot,
+     AvraDeclared,
+     AvraSpan,
+     AvraImport,
+@@ -1679,7 +1680,7 @@ impl AvraPackage {
+                             )
+                             .filter((s) -> work.stands_in(self.in_package(entry), s)),
+                     ),
+-                self.hidden_placed(path),
++                () -> self.hidden_placed(path),
+             )
+     }
+ 
+@@ -2375,9 +2376,8 @@ impl AvraWork {
+     fn ask(asked: AvraSymbol) -> AvraAsk? {
+         let symbol = asked.declaring()
+         if self.barred.get().has(symbol) { return null }
+-        let w = self.instances.get().get(symbol)
+-        let generic = w != null && !w!.filling.is_empty()
+-        let name = if generic { w!.name } else { symbol }
++        let name = self.declared_as(symbol)
++        let generic = name != symbol
+         let ds = defining_in(name, self.package, self.parts)
+         let d? = ds.first() else { return null }
+         for each in ds { self.reached.put(each, true) }
+@@ -2402,6 +2402,12 @@ impl AvraWork {
+         ask
+     }
+ 
++    /// The symbol the definition of `symbol` declares: the generic's where it is an instance of one, else its own.
++    fn declared_as(symbol: AvraSymbol) -> AvraSymbol {
++        let w? = self.instances.get().get(symbol) else { return symbol }
++        if w.filling.is_empty() { symbol } else { w.name }
++    }
++
+     /// The instance `ask` lowers, none where it lowers the definition itself.
+     fn instance(ask: AvraAsk) -> AvraInstanced? {
+         let s? = ask.instance else { return null }
+@@ -2466,35 +2472,73 @@ impl AvraWork {
+                 .any(it.name == item.face.declared.name)
+     }
+ 
+-    /// Each of `said` by the place of its file among the homes, which it joins.
+-    fn homed(said: List<AvraPlacedSaid>) -> List<AvraBuiltSaid> {
+-        for s in said { if !self.homes.get().contains(s.file) { self.homes.push(s.file) } }
+-        let homes = self.homes.get()
+-        [AvraBuiltSaid { span: s.span, voice: s.voice, home: homes.index_of(s.file) } for s in said]
++    /// The program over its entry `first`, and what it is refused, `hosted` among it: each refusal told by its cause, as
++    /// `caused` tells it, after each of `hidden`, why a file hides what it declares — asked only where anything is refused;
++    /// each code hash it asks answered.
++    fn built(first: AvraLowered, hosted: List<AvraPlacedSaid>, hidden: fn() -> List<AvraPlacedSaid>) -> AvraBuilt {
++        let made = avra_program(first, self.units.get())
++        let told = made.refused.map(self.in_home).concat(hosted).concat(self.wrong.get()).distinct()
++        let refused = if told.is_empty() { [] } else { self.caused(told, hidden()) }
++        code_hashes_answered(made with { refused: refused, homes: self.homes.get() }, self.package)
+     }
+ 
+-    /// The program over its entry `first`, its units asking nothing barred, and every refusal standing in a file —
+-    /// `hosted` among them — said in that file, after each of `hidden`, why a file hides what it declares; each code hash
+-    /// it asks answered.
+-    fn built(first: AvraLowered, hosted: List<AvraPlacedSaid>, hidden: List<AvraPlacedSaid>) -> AvraBuilt {
+-        let barred = self.barred.get()
+-        let made = avra_program(
+-            first with { asked: first.asked.filter((a) -> !barred.has(a.symbol.declaring())) },
+-            self
+-                .units
+-                .get()
+-                .map((u) -> u with { asked: u.asked.filter((a) -> !barred.has(a.symbol.declaring())) }),
+-        )
+-        let placed = self.homed(hosted.concat(self.wrong.get()))
+-        let told = made.refused.map((s) -> s with { home: s.home ?? 0 }).concat(placed)
+-        let said = if told.is_empty() { told } else { self.homed(hidden).concat(told) }
+-        let homes = self.homes.get()
+-        let causes = said.filter((s) -> !(s.voice.cause is .Follows))
+-        let refused = if causes.is_empty() { said } else { causes }
+-        code_hashes_answered(
+-            made with { refused: [s for i, s in refused if refused.index_of(s) == i], homes: homes },
+-            self.package,
+-        )
++    /// What `s` says, in the file it stands in.
++    fn in_home(s: AvraBuiltSaid) -> AvraPlacedSaid { AvraPlacedSaid { file: self.homes.get()[s.home ?? 0], voice: s.voice, span: s.span } }
++
++    /// The causes of the refusals `told`: each of `hidden` first, then each one of `told` that follows from no other, or
++    /// the one it follows from at the end, the one most follow from first — each with how many do.
++    fn caused(told: List<AvraPlacedSaid>, hidden: List<AvraPlacedSaid>) -> List<AvraBuiltSaid> {
++        let known = told
++            .concat(self.units.get().flat_map((u) -> u.refused.map((s) -> self.in_home(AvraBuiltSaid { span: s.span, voice: s.voice, home: u.home }))))
++            .concat(hidden)
++            .distinct()
++        let by_file = known.grouped_by(it.file)
++        let ends = told.map((s) -> self.ends_of(s, by_file, hidden))
++        let causes = ends.flatten().distinct().filter((c) -> !hidden.contains(c))
++        let counted = (cs: List<AvraPlacedSaid>) -> [AvraBuiltSaid {
++            span: c.span,
++            voice: c.voice,
++            home: self.home_of(c.file),
++            follows: [i for i, e in ends if told[i] != c && e.contains(c)].length,
++        } for c in cs]
++        counted(hidden.distinct()).concat(counted(causes).sorted_by_key((c) -> 0 - c.follows))
++    }
++
++    /// The refusals the chain from `s` ends at: each that follows from none known; `s` itself where the chain is a ring.
++    fn ends_of(s: AvraPlacedSaid, by_file: Map<AvraPackageFile, List<AvraPlacedSaid>>, hidden: List<AvraPlacedSaid>) -> List<AvraPlacedSaid> {
++        if !s.voice.follows() { return [s] }
++        let behind = (x: AvraPlacedSaid) -> self.behind(x, by_file, hidden)
++        let ends = walked([s], behind).keys().filter((x) -> behind(x).is_empty())
++        if ends.is_empty() { [s] } else { ends }
++    }
++
++    /// The refusals `s` follows from at once, among those known `by_file` and those of `hidden`: one that stands where it
++    /// does, else what its cause names; none where it follows from none of them.
++    fn behind(s: AvraPlacedSaid, by_file: Map<AvraPackageFile, List<AvraPlacedSaid>>, hidden: List<AvraPlacedSaid>) -> List<AvraPlacedSaid> {
++        let root? = (match s.voice.cause { .Law or .Defect -> null, .Follows(r) -> r }) else { return [] }
++        let laws = (by_file.get(s.file) ?? []).filter(!it.voice.follows())
++        let here = laws.filter(it.span == s.span)
++        if !here.is_empty() { return here }
++        match root {
++            .Here -> {
++                let item? = said_item(s) else { return [] }
++                laws.filter((c) -> item.span.from <= c.span.from && c.span.to <= item.span.to)
++            },
++            .Unlowered(symbol) -> {
++                let inner = [c for d in defining_in(self.declared_as(symbol.declaring()), self.package, self.parts) for c in by_file.get(d.in_package()) ?? [] if c != s && d.holds(c.span)]
++                let head? = symbol.head else { return inner }
++                if inner.is_empty() { hiding(head, hidden) } else { inner }
++            },
++            .Hidden(head) -> hiding(head, hidden),
++        }
++    }
++
++    /// The place of the file `f` among the homes, which it joins.
++    fn home_of(f: AvraPackageFile) -> int {
++        let at = self.homes.get().index_of(f)
++        if at >= 0 { return at }
++        self.homes.push(f)
++        self.homes.get().length - 1
+     }
+ }
+ 
+@@ -2514,6 +2558,13 @@ fn placed_in_file(p: AvraPiece, d: AvraDefinition) -> AvraPiece {
+     }
+ }
+ 
++/// Those of `hidden` that stand in a file of the module the head `h` is declared in.
++fn hiding(h: SyntaxHead, hidden: List<AvraPlacedSaid>) -> List<AvraPlacedSaid> {
++    let home? = avra_home_of(h) else { return [] }
++    hidden.filter((s) -> s.file.package == home.package &&
++        module_dir(s.file.file.path(), AvraPackage { name: home.package }.listing().root) == home.dir)
++}
++
+ /// The item of its file what `s` says stands in: none where it stands in none.
+ fn said_item(s: AvraPlacedSaid) -> AvraItem? {
+     AvraPackage { name: s.file.package }
+diff --git a/packages/std-avra/src/tests/cause_told_spec.av b/packages/std-avra/src/tests/cause_told_spec.av
+new file mode 100644
+index 0000000000..abe29e4fbf
+--- /dev/null
++++ b/packages/std-avra/src/tests/cause_told_spec.av
+@@ -0,0 +1,44 @@
++// A refusal told at its cause: what follows from it is counted, never said in its place.
++use @std.engine.engine.{Engine, engine}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use @std.test.{same}
++use generated.{AvraGeneratorAsk, AvraGenerated, generating, per_ask}
++use package.{AvraPackage, AvraSources}
++
++/// The package `name` holding one file `text`.
++fn placed(name: string, path: string, text: string) {
++    ctx.engine.buffered(EnginePlace.Package(name).at(path), text)
++    AvraPackage { name: name }.list(AvraSources { root: "src", paths: [path] })
++}
++
++spec "a program's refusals — the cause told, what follows counted" {
++    then "an impl holding one body refused is refused there alone, its other methods called or not" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        placed(
++            "@x.lib",
++            "src/lib.av",
++            "export type T = { n: int }\n\nimpl T {\n    fn a() -> int { 1 }\n\n    fn b() -> int { \"x\" }\n\n    fn c() -> int { self.a() }\n}\n",
++        )
++        placed("app", "src/main.av", "use @x.lib.{T}\n\nlet t = T { n: 1 }\nlet v = t.a() + t.c()\n")
++        same(
++            APP.program("src/main.av").refused.map((s) -> "${s.voice.said} (${s.follows})").join(" | "),
++            "X",
++        )
++    }
++    then "a generator refused is said where its type alone is read from the file it marks" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx generating = per_ask((_a: AvraGeneratorAsk) -> AvraGenerated.Failed("boom"))
++        placed("@std.meta", "src/meta.av", "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n")
++        placed("@q.gen", "src/gen.av", "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n")
++        ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n")
++        ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), "use t.{T}\n\nlet v = T { k: 1 }.n()\n")
++        APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/t.av"] })
++        let said = APP.program("src/main.av").refused.map(it.voice.said)
++        same(
++            "${said.any(it.contains("boom"))} ${said.any(it.contains("no fn of that name lowers"))}",
++            "true false",
++        )
++    }
++}

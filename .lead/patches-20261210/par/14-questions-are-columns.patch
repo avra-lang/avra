@@ -1,0 +1,416 @@
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+index cac986c..219a73d 100644
+--- a/packages/std-engine/src/graph.av
++++ b/packages/std-engine/src/graph.av
+@@ -169,6 +169,12 @@ impl EngineHalves {
+         if i & 1 == 0 { self.words.push(n) } else { self.words.set_at(i >> 1, self.words.get()[i >> 1] | (n << 32)) }
+         self.count.set(i + 1)
+     }
++
++    /// The `i`th made `n`.
++    fn set_at(i: int, n: int) {
++        let shift = (i & 1) << 5
++        self.words.set_at(i >> 1, (self.words.get()[i >> 1] & (HALF << 32 - shift)) | (n << shift))
++    }
+ }
+ 
+ /// What places learned they read, in one run of STRETCHES: each a place, how many it read, and each of those in order. A
+@@ -208,11 +214,11 @@ impl EngineStretches {
+ 
+ /// Who read each place, linked from the stretches when it is first asked and not before: a link is a reader and the link
+ /// made before it of the same read, its number counted from 1.
+-type EngineLinks = { last: EngineByPlace<int>, links: Cell<List<int>> = Cell.new([]), linked: Cell<int> = Cell.new(0) }
++type EngineLinks = { last: EngineByPlace, links: Cell<List<int>> = Cell.new([]), linked: Cell<int> = Cell.new(0) }
+ 
+ impl EngineLinks {
+     /// The link made last of `read`; 0 where nothing read it.
+-    fn last_of(read: int) -> int { self.last.at(read) ?? 0 }
++    fn last_of(read: int) -> int { self.last.at(read) }
+ 
+     fn reader(link: int) -> int { self.links.get()[link - 1] >> 32 }
+ 
+@@ -225,26 +231,24 @@ impl EngineLinks {
+     }
+ }
+ 
+-/// A value a place: in a list for the places from `from` on, given out in order, and by key for those below, few of which
+-/// one process learns anything of.
+-type EngineByPlace<T> = { from: int, below: Cell<Map<int, T>>, above: Cell<List<T?>> }
++/// A number a place, 0 where it has none: in a run for the places from `from` on, given out in order, and by key for those
++/// below, few of which one process learns anything of.
++type EngineByPlace = { from: int, below: Cell<Map<int, int>> = Cell.new({}), above: EngineHalves = EngineHalves {} }
+ 
+-/// Nothing known of any place, the list beginning at `from`.
+-fn by_place<T>(from: int) -> EngineByPlace<T> { EngineByPlace { from: from, below: Cell.new({}), above: Cell.new([]) } }
++/// Every place with none, the run beginning at `from`.
++fn by_place(from: int) -> EngineByPlace { EngineByPlace { from: from } }
+ 
+-impl EngineByPlace<T> {
+-    fn at(place: int) -> T? {
+-        if place < self.from { return self.below.get().get(place) }
+-        if place - self.from < self.above.get().length { self.above.get()[place - self.from] } else { null }
++impl EngineByPlace {
++    fn at(place: int) -> int {
++        if place < self.from { return self.below.get().get(place) ?? 0 }
++        if place - self.from < self.above.count.get() { self.above.at(place - self.from) } else { 0 }
+     }
+ 
+-    fn put(place: int, v: T) {
+-        if place < self.from { return self.below.put(place, v) }
+-        while self.above.get().length <= place - self.from { self.above.push(null) }
+-        self.above.set_at(place - self.from, v)
++    fn put(place: int, n: int) {
++        if place < self.from { return self.below.put(place, n) }
++        while self.above.count.get() <= place - self.from { self.above.push(0) }
++        self.above.set_at(place - self.from, n)
+     }
+-
+-    fn values() -> List<T> { self.below.get().values().concat([v! for v in self.above.get() if v != null]) }
+ }
+ 
+ /// What the question known as `key` answered, and what it read to.
+@@ -253,13 +257,112 @@ export type EngineLearned = { key: EngineHash, answer: EngineHash, reads: List<E
+ /// What a process learned of one place: `stretch` is where what it read stands, none where the columns say it already.
+ type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
+ 
++/// The questions new to the columns, each key's words: the `i`th is known by `slots`, where it stands as `i + 1` at the first
++/// free slot from its low word on. At most half the slots are taken.
++type EngineFresh = {
++    highs: Cell<List<int>> = Cell.new([]),
++    lows: Cell<List<int>> = Cell.new([]),
++    slots: Cell<EngineHalves> = Cell.new(free_slots(64)),
++}
++
++/// `count` slots, a power of two, every one free.
++fn free_slots(count: int) -> EngineHalves { EngineHalves { words: Cell.new([0 for _i in 0..count / 2]), count: Cell.new(count) } }
++
++impl EngineFresh {
++    fn count() -> int { self.highs.get().length }
++
++    fn key(i: int) -> EngineHash { hash_of_words(self.highs.get()[i], self.lows.get()[i]) }
++
++    /// Which is `key`; none where none is.
++    fn index_of(key: EngineHash) -> int? {
++        let i = self.slots.get().at(self.slot_of(key)) - 1
++        if i < 0 { null } else { i }
++    }
++
++    /// The slot that says which is `key`, or the free one that would.
++    fn slot_of(key: EngineHash) -> int {
++        let slots = self.slots.get()
++        let last = slots.count.get() - 1
++        mut at = key.low & last
++        while true {
++            let i = slots.at(at) - 1
++            if i < 0 || self.lows.get()[i] == key.low && self.highs.get()[i] == key.high { return at }
++            at = at + 1 & last
++        }
++        at
++    }
++
++    /// `key`, which none is yet, put last.
++    fn put(key: EngineHash) {
++        if (self.count() + 1) * 2 > self.slots.get().count.get() {
++            self.slots.set(free_slots(self.slots.get().count.get() * 2))
++            for i in 0..self.count() { self.slots.get().set_at(self.slot_of(self.key(i)), i + 1) }
++        }
++        let at = self.slot_of(key)
++        self.highs.push(key.high)
++        self.lows.push(key.low)
++        self.slots.get().set_at(at, self.count())
++    }
++}
++
++/// What a process learned of places, a column for each thing, in the order it learned them: which is a place's, counted from 1,
++/// `rows` says.
++type EngineKnowns = {
++    rows: EngineByPlace,
++    places: EngineHalves = EngineHalves {},
++    highs: Cell<List<int>> = Cell.new([]),
++    lows: Cell<List<int>> = Cell.new([]),
++    /// Where each place's stretch begins, counted from 1, over a bit that says its reads alone say it stands.
++    rests: Cell<List<int>> = Cell.new([]),
++}
++
++impl EngineKnowns {
++    fn answer(row: int) -> EngineHash { hash_of_words(self.highs.get()[row - 1], self.lows.get()[row - 1]) }
++
++    fn answers(row: int, answer: EngineHash) -> bool { self.lows.get()[row - 1] == answer.low && self.highs.get()[row - 1] == answer.high }
++
++    fn sure(row: int) -> bool { self.rests.get()[row - 1] & 1 == 1 }
++
++    /// Where the stretch of the place in `row` begins; none where it has none.
++    fn stretch(row: int) -> int? {
++        let begins = self.rests.get()[row - 1] >> 1
++        if begins == 0 { null } else { begins - 1 }
++    }
++
++    fn stretch_moved(row: int, to: int) { self.rests.set_at(row - 1, (to + 1 << 1) | (self.rests.get()[row - 1] & 1)) }
++
++    fn put(known: EngineKnown) {
++        let rests = ((known.stretch ?? -1) + 1 << 1) | if known.sure { 1 } else { 0 }
++        let row = self.rows.at(known.place)
++        if row == 0 {
++            self.places.push(known.place)
++            self.highs.push(known.answer.high)
++            self.lows.push(known.answer.low)
++            self.rests.push(rests)
++            self.rows.put(known.place, self.places.count.get())
++            return
++        }
++        self.highs.set_at(row - 1, known.answer.high)
++        self.lows.set_at(row - 1, known.answer.low)
++        self.rests.set_at(row - 1, rests)
++    }
++
++    fn all() -> List<EngineKnown> {
++        [EngineKnown {
++            place: self.places.at(row - 1),
++            answer: self.answer(row),
++            stretch: self.stretch(row),
++            sure: self.sure(row),
++        } for row in 1..self.places.count.get() + 1]
++    }
++}
++
+ /// The graph as a process knows it: the columns it resumed, and over them the questions new to them, what it learned of
+ /// each place, and the places suspect, gone, and being settled.
+ export type EngineGraph = {
+     laid: EngineLaid? = null,
+-    placed: Cell<Map<EngineHash, int>> = Cell.new({}),
+-    fresh: Cell<List<EngineHash>> = Cell.new([]),
+-    learned: EngineByPlace<EngineKnown> = by_place(0),
++    fresh: EngineFresh = EngineFresh {},
++    learned: EngineKnowns = EngineKnowns { rows: by_place(0) },
+     stretches: Cell<EngineStretches> = Cell.new(EngineStretches {}),
+     links: Cell<EngineLinks> = Cell.new(EngineLinks { last: by_place(0) }),
+     suspects: EnginePlaces = EnginePlaces {},
+@@ -271,7 +374,7 @@ export type EngineGraph = {
+ export fn graph_over(laid: EngineLaid, over: EngineOver) -> EngineGraph {
+     let graph = EngineGraph {
+         laid: laid,
+-        learned: by_place(laid.count),
++        learned: EngineKnowns { rows: by_place(laid.count) },
+         links: Cell.new(EngineLinks { last: by_place(laid.count) }),
+     }
+     for key in over.fresh { let _ = graph.placed_at(key) }
+@@ -289,12 +392,12 @@ impl EngineGraph {
+     fn laid_count() -> int { self.laid?.count ?? 0 }
+ 
+     /// How many places there are.
+-    fn count() -> int { self.laid_count() + self.fresh.get().length }
++    fn count() -> int { self.laid_count() + self.fresh.count() }
+ 
+     /// Where the question known as `key` stands; none where nothing here knows it.
+     fn place_of(key: EngineHash) -> int? {
+-        let fresh = self.placed.get().get(key)
+-        if fresh != null { return fresh }
++        let fresh = self.fresh.index_of(key)
++        if fresh != null { return self.laid_count() + fresh! }
+         self.laid?.place_of(key)
+     }
+ 
+@@ -303,32 +406,43 @@ impl EngineGraph {
+         let known = self.place_of(key)
+         if known != null { return known! }
+         let place = self.count()
+-        self.placed.put(key, place)
+-        self.fresh.push(key)
++        self.fresh.put(key)
+         place
+     }
+ 
+     fn key_at(place: int) -> EngineHash {
+         let laid = self.laid_count()
+-        if place < laid { self.laid!.key_at(place) } else { self.fresh.get()[place - laid] }
++        if place < laid { self.laid!.key_at(place) } else { self.fresh.key(place - laid) }
+     }
+ 
+     /// What `place` answered last, whatever its state; none where it never answered.
+     fn answered_at(place: int) -> EngineHash? {
+-        let node = self.learned.at(place)
+-        if node != null { return node!.answer }
++        let row = self.learned.rows.at(place)
++        if row != 0 { return self.learned.answer(row) }
+         if place < self.laid_count() { self.laid!.answer_at(place) } else { null }
+     }
+ 
+     /// Whether the reads of `place` alone say it stands.
+     fn sure_at(place: int) -> bool {
+-        let node = self.learned.at(place)
+-        if node != null { return node!.sure }
++        let row = self.learned.rows.at(place)
++        if row != 0 { return self.learned.sure(row) }
+         place < self.laid_count() && self.laid!.marks.at(place) == SURE
+     }
+ 
++    /// Whether `place` ever answered.
++    fn answered(place: int) -> bool {
++        self.learned.rows.at(place) != 0 ||
++            place < self.laid_count() && self.laid!.marks.at(place) != UNHELD
++    }
++
++    /// Whether what `place` answered last, whatever its state, is `answer`.
++    fn answers(place: int, answer: EngineHash) -> bool {
++        let row = self.learned.rows.at(place)
++        if row != 0 { self.learned.answers(row, answer) } else { self.answered_at(place) == answer }
++    }
++
+     /// Whether `place` holds an answer, standing or suspect.
+-    fn holds(place: int) -> bool { !self.gone.has(place) && self.answered_at(place) != null }
++    fn holds(place: int) -> bool { !self.gone.has(place) && self.answered(place) }
+ 
+     fn stands(place: int) -> bool { !self.suspects.has(place) && self.holds(place) }
+ 
+@@ -351,7 +465,10 @@ impl EngineGraph {
+     }
+ 
+     /// Where what `place` read stands among the stretches.
+-    fn stretch_of(place: int) -> int? { self.learned.at(place)?.stretch }
++    fn stretch_of(place: int) -> int? {
++        let row = self.learned.rows.at(place)
++        if row == 0 { null } else { self.learned.stretch(row) }
++    }
+ 
+     /// The reads of `place`, in the order it made them.
+     fn reads_of(place: int) -> List<int> {
+@@ -436,7 +553,7 @@ impl EngineGraph {
+         for r in reads {
+             let read = self.placed_at(r.question)
+             places.push(read)
+-            if self.stands(read) && self.answered_at(read) == r.saw { continue }
++            if self.stands(read) && self.answers(read, r.saw) { continue }
+             standing = false
+             self.untold(read)
+         }
+@@ -456,9 +573,7 @@ impl EngineGraph {
+             if own != null { self.stretches.get().left(own!) }
+             stretch = self.stretches.get().put(place, reads)
+         }
+-        self
+-            .learned
+-            .put(place, EngineKnown { place: place, answer: answer, stretch: stretch, sure: sure })
++        self.learned.put(EngineKnown { place: place, answer: answer, stretch: stretch, sure: sure })
+         if self.stretches.get().owed() { self.stretches_laid() }
+     }
+ 
+@@ -468,11 +583,11 @@ impl EngineGraph {
+         let anew = EngineStretches {}
+         mut at = 0
+         while at < before.run.count.get() {
+-            let known = self.learned.at(before.place(at))!
+-            if known.stretch == at {
++            let place = before.place(at)
++            if self.stretch_of(place) == at {
+                 self
+                     .learned
+-                    .put(known.place, known with { stretch: anew.put(known.place, before.reads(at)) })
++                    .stretch_moved(self.learned.rows.at(place), anew.put(place, before.reads(at)))
+             }
+             at = before.after(at)
+         }
+@@ -544,10 +659,10 @@ impl EngineGraph {
+     /// What stands over the columns, `kept` saying which answers may be kept: a place whose answer may not is gone. One
+     /// gone says what it answered last: what read it stands on that, and is told by it where the next answer is another.
+     fn over(kept: fn(EngineHash, EngineHash) -> bool) -> EngineOver {
+-        let learned = self.learned.values()
++        let learned = self.learned.all()
+         let unkept = [n.place for n in learned if !kept(self.key_at(n.place), n.answer)]
+         EngineOver {
+-            fresh: self.fresh.get(),
++            fresh: [self.fresh.key(i) for i in 0..self.fresh.count()],
+             learned: [self.node_of(n) for n in learned if self.differs(n)],
+             suspects: self.suspects.listed(),
+             gone: self.gone.listed().concat(unkept),
+@@ -582,29 +697,37 @@ impl EngineGraph {
+         let order = self.demand_order(held)
+         mut at = [-1 for _p in 0..self.count()]
+         for i, place in order { at.set(place, i) }
+-        let keys = [self.key_at(p) for p in order]
+-        let answers = [self.answered_at(p) for p in order]
+-        let reads = [self.reads_of(p).map(at[it]) for p in order]
+-        let down = runs_of(reads)
++        let key_highs = [self.key_at(p).high for p in order]
++        let down = EngineRuns {
++            starts: self.read_starts(order),
++            items: [at[self.read_at(p, i)] for p in order for i in 0..self.read_count(p)],
++        }
+         let up = runs_turned(down)
+         EngineFolded {
+             columns: EngineColumns {
+-                key_highs: keys.map(it.high),
+-                key_lows: keys.map(it.low),
+-                answer_highs: [a?.high ?? 0 for a in answers],
+-                answer_lows: [a?.low ?? 0 for a in answers],
+-                marks: [if self.answered_at(p) == null { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
++                key_highs: key_highs,
++                key_lows: [self.key_at(p).low for p in order],
++                answer_highs: [self.answered_at(p)?.high ?? 0 for p in order],
++                answer_lows: [self.answered_at(p)?.low ?? 0 for p in order],
++                marks: [if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
+                 read_starts: down.starts,
+                 reads: down.items,
+                 reader_starts: up.starts,
+                 readers: up.items,
+-                by_key: [i for i in 0..order.length].sorted_by_key(keys[it].high),
++                by_key: [i for i in 0..order.length].sorted_by_key(key_highs[it]),
+             },
+             suspects: [i for i, p in order if self.suspects.has(p)],
+-            gone: [i for i, p in order if !held.has(p) && self.answered_at(p) != null],
++            gone: [i for i, p in order if !held.has(p) && self.answered(p)],
+         }
+     }
+ 
++    /// Where the reads of each of `order` begin, laid end to end, and where the last's end.
++    fn read_starts(order: List<int>) -> List<int> {
++        mut starts = [0]
++        for i, p in order { starts.push(starts[i] + self.read_count(p)) }
++        starts
++    }
++
+     /// Each of `held` and all it rests on, in the order they finish when what no other of them read is asked, in place
+     /// order, then whatever a cycle keeps from being met so.
+     fn demand_order(held: EnginePlaces) -> List<int> {
+@@ -616,22 +739,20 @@ impl EngineGraph {
+         for start in [p for p in all if !read.has(p)].concat(all) {
+             if !met.put(start) { continue }
+             mut asking = [start]
+-            mut left = [self.reads_of(start)]
+             mut taken = [0]
+             while !asking.is_empty() {
+                 let top = asking.length - 1
+                 let i = taken[top]
+-                if i == left[top].length {
++                if i == self.read_count(asking[top]) {
+                     order.push(asking.pop())
+-                    let _ = left.pop()
+                     let _ = taken.pop()
+                     continue
+                 }
+                 taken.set(top, i + 1)
+-                let r = left[top][i]
++                let r = self.read_at(asking[top], i)
+                 if !met.put(r) { continue }
+                 asking.push(r)
+-                left.push(self.reads_of(r))
++
+                 taken.push(0)
+             }
+         }
+@@ -645,16 +766,6 @@ export type EngineFolded = { columns: EngineColumns, suspects: List<int>, gone:
+ /// Runs laid end to end: where each starts, the last's end after them, and every item.
+ type EngineRuns = { starts: List<int>, items: List<int> }
+ 
+-fn runs_of(runs: List<List<int>>) -> EngineRuns {
+-    mut starts = [0]
+-    mut items: List<int> = []
+-    for run in runs {
+-        for x in run { items.push(x) }
+-        starts.push(items.length)
+-    }
+-    EngineRuns { starts: starts, items: items }
+-}
+-
+ /// `runs` turned round: the run of `x` is each run that holds `x`, in order.
+ fn runs_turned(runs: EngineRuns) -> EngineRuns {
+     let count = runs.starts.length - 1

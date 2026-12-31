@@ -1,0 +1,275 @@
+diff --git a/packages/std-io/src/c/std_io.c b/packages/std-io/src/c/std_io.c
+index c3fa160..7a59666 100644
+--- a/packages/std-io/src/c/std_io.c
++++ b/packages/std-io/src/c/std_io.c
+@@ -705,8 +705,7 @@ int64_t avra_io_own_dir(const char* path) {
+     (void)path;
+     return -ENOTSUP;
+ #else
+-    if (mkdir(path, 0700) != 0 && errno != EEXIST) return -errno;
+-    return avra_dir_held(path);
++    return avra_dir_own(path);
+ #endif
+ }
+ 
+diff --git a/packages/std-io/src/io.av b/packages/std-io/src/io.av
+index 23408d7..1627890 100644
+--- a/packages/std-io/src/io.av
++++ b/packages/std-io/src/io.av
+@@ -335,8 +335,7 @@ export fn own_dir(path: string) -> Result<OwnDir, IoError> {
+     OwnDir { fd: done(path, avra_io_own_dir(one_path(path)?))?, path: path }
+ }
+ 
+-/// The user's own directory: macOS's per-user temporary directory,
+-/// elsewhere `/run/user/<uid>` when it is the user's, else
++/// The user's own directory: `/run/user/<uid>` when it is the user's, else
+ /// `/tmp/avra-<uid>` (runtime/avra_door.h, the one definition the
+ /// scheduler's listing door shares).
+ export fn user_dir() -> Result<OwnDir, IoError> {
+diff --git a/runtime/avra_door.h b/runtime/avra_door.h
+index 86bf274..89d111d 100644
+--- a/runtime/avra_door.h
++++ b/runtime/avra_door.h
+@@ -36,21 +36,21 @@ static inline int avra_dir_held(const char* dir) {
+     return -EPERM;
+ }
+ 
+-// The user's own directory's path, with no trailing slash: macOS's
+-// per-user temporary directory; elsewhere `/run/user/<uid>` when it is
+-// ours, else `/tmp/avra-<uid>`, which whoever asks makes 0700.
++// `dir` made 0700 where it is absent, then open when it is this user's alone — else -errno. Who made it first
++// does not matter: a directory, or a link, another user put there is refused.
++static inline int avra_dir_own(const char* dir) {
++    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -errno;
++    return avra_dir_held(dir);
++}
++
++// The user's own directory's path: `/run/user/<uid>` where that is ours, else `/tmp/avra-<uid>`. Told from the user's
++// id alone, never asked of the system: macOS writes to its log as it answers for its per-user directory, which a
++// process between a fork and what it runs next may not.
+ static inline void avra_user_dir(char* out, size_t cap) {
+-#if defined(__APPLE__)
+-    size_t got = confstr(_CS_DARWIN_USER_TEMP_DIR, out, cap);
+-    if (got == 0 || got > cap) snprintf(out, cap, "/tmp/avra-%lld", (long long)geteuid());
+-#else
+     snprintf(out, cap, "/run/user/%lld", (long long)geteuid());
+     int dfd = avra_dir_held(out);
+-    if (dfd >= 0) close(dfd);
+-    else snprintf(out, cap, "/tmp/avra-%lld", (long long)geteuid());
+-#endif
+-    size_t n = strlen(out);
+-    while (n > 1 && out[n - 1] == '/') out[--n] = 0;
++    if (dfd >= 0) { close(dfd); return; }
++    snprintf(out, cap, "/tmp/avra-%lld", (long long)geteuid());
+ }
+ 
+ #endif
+diff --git a/runtime/avra_pool.c b/runtime/avra_pool.c
+index 155bee6..dfa4d29 100644
+--- a/runtime/avra_pool.c
++++ b/runtime/avra_pool.c
+@@ -137,7 +137,7 @@ static void pool_forked(void) {
+ }
+ 
+ // The pool's size and directory, settled on first use. No pool when it's turned off, sized to
+-// nothing, or its directory can't be made.
++// nothing, or its directory can't be made or is not this user's alone.
+ static void pool_settled(void) {
+     if (g_slot_count >= 0) return;
+     g_slot_count = 0;
+@@ -151,13 +151,18 @@ static void pool_settled(void) {
+     } else {
+         char base[PATH_BYTES];
+         avra_user_dir(base, sizeof base);
+-        mkdir(base, 0700);
++        int dfd = avra_dir_own(base);
++        if (dfd < 0) return;
++        close(dfd);
+         snprintf(g_dir, sizeof g_dir, "%s/avra-pool", base);
+     }
+     if (mkdir(g_dir, 0700) != 0 && errno != EEXIST) return;
+     g_slot_count = (int)slots;
+ }
+ 
++// A held slot's file, marked as used now: macOS sweeps from /tmp what nothing used for three days.
++static void slot_kept(int fd) { futimens(fd, NULL); }
++
+ // One free slot taken, its file naming this process, or -1 when every slot is held.
+ static int slot_taken(void) {
+     for (int i = 0; i < g_slot_count; i++) {
+@@ -172,11 +177,25 @@ static int slot_taken(void) {
+             if (ftruncate(fd, 0) == 0) { ssize_t w = pwrite(fd, pid, (size_t)n, 0); (void)w; }
+             return fd;
+         }
++        slot_kept(fd);
+         close(fd);
+     }
+     return -1;
+ }
+ 
++// The slots this process holds, kept. One whose file was swept all the same holds nothing — who asks next makes the file
++// anew and locks that — so it is let go of, and the claim that follows takes another.
++static void held_kept(void) {
++    int kept = 0;
++    for (int i = 0; i < g_held_count; i++) {
++        struct stat st;
++        if (fstat(g_held[i], &st) == 0 && st.st_nlink == 0) { close(g_held[i]); continue; }
++        slot_kept(g_held[i]);
++        g_held[kept++] = g_held[i];
++    }
++    g_held_count = kept;
++}
++
+ // Each slot this process holds marked as waiting, or as not.
+ static void held_marked(int waiting) {
+     char text[32];
+@@ -272,6 +291,7 @@ int64_t avra_pool_allowed(int64_t in_use) {
+     pool_settled();
+     owned_sampled();
+     if (g_slot_count <= 0 || g_inside) return INT64_MAX;
++    held_kept();
+     if (in_use < g_floor) in_use = g_floor;
+     int64_t covered = FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
+     int64_t short_by = in_use + SLOT_BYTES / 2 - covered;
+@@ -320,6 +340,7 @@ int64_t avra_pool_let_go(int64_t in_use) {
+     pool_settled();
+     owned_sampled();
+     if (g_slot_count <= 0 || g_inside) return INT64_MAX;
++    held_kept();
+     if (in_use < g_floor) in_use = g_floor;
+     while (in_use <= avra_pool_spare_at()) close(g_held[--g_held_count]);
+     return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
+diff --git a/runtime/tests/pool_dir_test.c b/runtime/tests/pool_dir_test.c
+new file mode 100644
+index 0000000..f3a6bf5
+--- /dev/null
++++ b/runtime/tests/pool_dir_test.c
+@@ -0,0 +1,104 @@
++// Where the pool stands, and a slot swept while held: a forked child finds the pool asking macOS for nothing, a directory
++// that is not this user's alone is no pool's, and a run whose slot's file was swept holds another.
++#include <dirent.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++#include "../avra_door.h"
++
++int64_t avra_pool_allowed(int64_t in_use);
++int64_t avra_pool_let_go(int64_t in_use);
++int64_t avra_pool_held(void);
++int64_t avra_pool_free_bytes(void);
++
++enum { SLOT = 256 << 20 };
++
++static int g_checks = 0;
++static int g_fails = 0;
++
++#define CHECK(cond, what) do { g_checks++; if (!(cond)) { g_fails++; fprintf(stderr, "pool_dir_test: FAILED %s (%s:%d)\n", what, __FILE__, __LINE__); } } while (0)
++
++// Asked of the system here, the test ends: nothing that finds the user's directory may.
++size_t confstr(int name, char* out, size_t cap) {
++    (void)name; (void)out; (void)cap;
++    static const char said[] = "pool_dir_test: confstr was asked\n";
++    (void)!write(2, said, sizeof said - 1);
++    _exit(9);
++}
++
++// What a forked child of a process that never asked for the pool ends with, its own pool settled by a first slot.
++static int child_holds(void) {
++    pid_t child = fork();
++    if (child == 0) _exit(avra_pool_allowed(avra_pool_free_bytes() + SLOT / 4) > 0 && avra_pool_held() == 1 ? 0 : 1);
++    int status = 0;
++    waitpid(child, &status, 0);
++    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++// How many of `dir`'s files another process finds locked.
++static int locked_in(const char* dir) {
++    int locked = 0;
++    DIR* d = opendir(dir);
++    for (struct dirent* e; d && (e = readdir(d));) {
++        if (strncmp(e->d_name, "slot-", 5) != 0) continue;
++        char path[512];
++        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
++        int fd = open(path, O_RDWR | O_CLOEXEC);
++        if (fd < 0) continue;
++        if (flock(fd, LOCK_EX | LOCK_NB) != 0) locked++;
++        close(fd);
++    }
++    if (d) closedir(d);
++    return locked;
++}
++
++static int own(const char* dir) {
++    int fd = avra_dir_own(dir);
++    if (fd < 0) return 0;
++    close(fd);
++    return 1;
++}
++
++int main(void) {
++    setenv("AVRA_MEM_POOL_MB", "1024", 1);
++    unsetenv("AVRA_MEM_POOL_DIR");
++    CHECK(child_holds() == 0, "a forked child takes a slot of the user's own pool, and asks the system for no directory");
++
++    char home[] = "/tmp/avra-pool-dir-XXXXXX";
++    if (!mkdtemp(home)) return 1;
++    char dir[256], link[256], slot[256];
++    snprintf(dir, sizeof dir, "%s/user", home);
++    snprintf(link, sizeof link, "%s/link", home);
++    CHECK(own(dir), "a directory that is absent is made, and is ours");
++    CHECK(own(dir), "one that stands and is ours is taken");
++    chmod(dir, 0777);
++    CHECK(!own(dir), "one another user may write is refused");
++    chmod(dir, 0700);
++    CHECK(symlink(dir, link) == 0 && !own(link), "a link to one of ours is refused");
++    CHECK(!own("/usr"), "one another user owns is refused");
++
++    setenv("AVRA_MEM_POOL_DIR", dir, 1);
++    int64_t want = avra_pool_free_bytes() + SLOT / 4;
++    CHECK(avra_pool_allowed(want) >= want && avra_pool_held() == 1 && locked_in(dir) == 1, "a run holds a slot");
++    snprintf(slot, sizeof slot, "%s/slot-0", dir);
++    struct timeval old[2] = { { time(NULL) - 2 * 86400, 0 }, { time(NULL) - 2 * 86400, 0 } };
++    utimes(slot, old);
++    avra_pool_let_go(want);
++    struct stat st;
++    CHECK(stat(slot, &st) == 0 && time(NULL) - st.st_mtime < 60, "a held slot's file is marked as used each time its holder looks");
++    unlink(slot);
++    CHECK(locked_in(dir) == 0, "a slot whose file is swept is held by nobody, as another run sees it");
++    CHECK(avra_pool_allowed(want) >= want && avra_pool_held() == 1, "its holder takes another as it next asks");
++    CHECK(locked_in(dir) == 1, "which another run sees as held");
++
++    unlink(slot); unlink(link); rmdir(dir); rmdir(home);
++    fprintf(stderr, "pool_dir: %d checks, %d failed\n", g_checks, g_fails);
++    return g_fails == 0 ? 0 : 1;
++}
+diff --git a/runtime/tests/tasks_door_test.c b/runtime/tests/tasks_door_test.c
+index 10972eb..5f76f23 100644
+--- a/runtime/tests/tasks_door_test.c
++++ b/runtime/tests/tasks_door_test.c
+@@ -723,19 +723,12 @@ static void door(const char* self) {
+     // the default directory, with nothing set: the user's own
+     unsetenv("AVRA_TASKS_DIR");
+     char home[200];
+-#if defined(__APPLE__)
+-    size_t got = confstr(_CS_DARWIN_USER_TEMP_DIR, home, sizeof home);
+-    if (got == 0 || got > sizeof home) snprintf(home, sizeof home, "/tmp/avra-%d", (int)geteuid());
+-#else
+     snprintf(home, sizeof home, "/run/user/%d", (int)geteuid());
+     struct stat run;
+     if (stat(home, &run) != 0 || run.st_uid != geteuid() || (run.st_mode & 077) != 0) {
+         snprintf(home, sizeof home, "/tmp/avra-%d", (int)geteuid());
+         mkdir(home, 0700);
+     }
+-#endif
+-    size_t n = strlen(home);
+-    while (n > 1 && home[n - 1] == '/') home[--n] = 0;
+     c = scene(self, "polled");
+     snprintf(c.ask, sizeof c.ask, "%s/avra-tasks.%d.ask", home, (int)c.pid);
+     snprintf(c.out, sizeof c.out, "%s/avra-tasks.%d", home, (int)c.pid);

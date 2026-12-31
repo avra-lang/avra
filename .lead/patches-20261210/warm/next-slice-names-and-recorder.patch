@@ -1,0 +1,564 @@
+diff --git a/packages/avra3/avra.toml b/packages/avra3/avra.toml
+index a5bed63..2d7098f 100644
+--- a/packages/avra3/avra.toml
++++ b/packages/avra3/avra.toml
+@@ -8,7 +8,5 @@ name = "avra3"
+ path = "src/main.av"
+ 
+ # The compiler counts its own memory (`AVRA_MEM_STATS`), as `@avra/cli` does.
+-# The compiler records the code each question runs, so an answer is kept by the code it ran.
+ [build]
+ instruments = true
+-records = "ran"
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index ec40912..275e247 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -26,22 +26,23 @@ use @std.ir.{
+ }
+ use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
+ use package.{AvraPackage}
++use reached.{AvraUnitId, unit_id}
+ 
+ /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+ @Encoded
+-export type AvraOwnCode = { key: string, refs: List<string> }
++export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
+ 
+-/// A unit's own code by the unit's name, and each fn whose code hash it asks.
++/// A unit's own code, which unit it is, and each fn whose code hash it asks.
+ @Encoded
+-export type AvraNamedCode = { name: string, code: AvraOwnCode, targets: List<string> }
++export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
+ 
+ impl AvraUnit {
+-    /// Its own code by its name, standing in the package `package`.
++    /// Its own code and which unit it is, standing in the package `package`.
+     fn named_code(package: string) -> AvraNamedCode {
+         AvraNamedCode {
+-            name: self.symbol.spelled(),
++            unit: unit_id(self.symbol.spelled()),
+             code: self.own_code(package),
+-            targets: self.relocations.map(it.target.spelled()).distinct(),
++            targets: self.relocations.map(it.hashed()).distinct(),
+         }
+     }
+ 
+@@ -63,24 +64,29 @@ impl AvraUnit {
+         let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_held()}" } else { "" }
+         AvraOwnCode {
+             key: "${digest_key(code)}${foreign}",
+-            refs: [r for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+-                .concat(self.relocations.map(it.target.spelled())),
++            refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
++                .concat(self.relocations.map(it.hashed())),
+         }
+     }
+ 
+     /// It with each constant it holds a place for answered by the code hash its relocation names, as `hash` says it.
+-    fn hashes_answered(hash: fn(string) -> string) -> AvraUnit {
++    fn hashes_answered(hash: fn(AvraUnitId) -> string) -> AvraUnit {
+         if self.relocations.is_empty() { return self }
+         self with { ins: self.ins.map((i) -> hash_answered(i, self.relocations, hash)), relocations: [] }
+     }
+ }
+ 
++impl AvraRelocation {
++    /// The unit whose code hash fills it.
++    fn hashed() -> AvraUnitId { unit_id(self.target.spelled()) }
++}
++
+ /// `i`, a constant one of `relocations` holds a place for answered by the hash of its fn.
+-fn hash_answered(i: Ins, relocations: List<AvraRelocation>, hash: fn(string) -> string) -> Ins {
++fn hash_answered(i: Ins, relocations: List<AvraRelocation>, hash: fn(AvraUnitId) -> string) -> Ins {
+     match i {
+         .ConstStr(dst, _) -> {
+             let at? = relocations.find(it.reg == dst) else { return i }
+-            Ins.ConstStr(dst, hash(at.target.spelled()))
++            Ins.ConstStr(dst, hash(at.hashed()))
+         },
+         rest -> i,
+     }
+@@ -116,36 +122,37 @@ fn static_key(st: Static) -> string {
+     )
+ }
+ 
+-/// The code hash of each fn one of `codes` asks the hash of, by its name: each unit those reach hashed once, over the
++/// The code hash of each fn one of `codes` asks the hash of: each unit those reach hashed once, over the
+ /// hashes of the units it names — the units of one cycle together, since each names the others.
+-fn hashes_of(codes: List<AvraNamedCode>) -> Map<string, string> {
+-    mut own: Map<string, AvraOwnCode> = {}
+-    for c in codes { if !own.has(c.name) { own.set(c.name, c.code) } }
++fn hashes_of(codes: List<AvraNamedCode>) -> Map<AvraUnitId, string> {
++    mut own: Map<AvraUnitId, AvraOwnCode> = {}
++    for c in codes { if !own.has(c.unit) { own.set(c.unit, c.code) } }
+     let targets = codes.flat_map(it.targets).distinct()
+     let cycles = components(targets, (n) -> own.get(n)?.refs ?? [])
+-    mut hashes: Map<string, string> = {}
++    mut hashes: Map<AvraUnitId, string> = {}
+     // a cycle is numbered after every one its units lead into
+     for _cycle, e in cycles.entries().grouped_by(it.value).entries().sorted_by_key(it.key) {
+         for n, h in cycle_hashes(e.value.map(it.key), own, hashes) { hashes.set(n, h) }
+     }
+-    mut out: Map<string, string> = {}
++    mut out: Map<AvraUnitId, string> = {}
+     for t in targets { out.set(t, hashes.get(t)!) }
+     out
+ }
+ 
+ /// The hash of each unit of the cycle `names`, `below` the hash of every unit they name beyond it: each told apart by its
+ /// own code and those it names, as far as the cycle tells two apart, then held to what the whole cycle is.
+-fn cycle_hashes(names: List<string>, own: Map<string, AvraOwnCode>, below: Map<string, string>) -> Map<
+-    string,
+-    string,
+-> {
+-    mut told: Map<string, string> = {}
+-    for n in names { told.set(n, own.get(n)?.key ?? blake_key("leaf ${n}")) }
++fn cycle_hashes(
++    names: List<AvraUnitId>,
++    own: Map<AvraUnitId, AvraOwnCode>,
++    below: Map<AvraUnitId, string>,
++) -> Map<AvraUnitId, string> {
++    mut told: Map<AvraUnitId, string> = {}
++    for n in names { told.set(n, own.get(n)?.key ?? blake_key("leaf ${n.of.spelled()}")) }
+     mut apart = 0
+     while told.values().distinct().length > apart {
+         apart = told.values().distinct().length
+         let last = told
+-        mut next: Map<string, string> = {}
++        mut next: Map<AvraUnitId, string> = {}
+         for n, key in last {
+             let refs = own.get(n)?.refs ?? []
+             next
+@@ -155,7 +162,7 @@ fn cycle_hashes(names: List<string>, own: Map<string, AvraOwnCode>, below: Map<s
+     }
+     if names.length == 1 { return told }
+     let whole = told.values().sorted_by_key((h) -> hash(h.bytes()).high).join(",")
+-    mut out: Map<string, string> = {}
++    mut out: Map<AvraUnitId, string> = {}
+     for n, h in told { out.set(n, blake_key("${h} ${whole}")) }
+     out
+ }
+@@ -169,7 +176,7 @@ export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
+         all
+             .map((u) -> u.named_code(if u.home == null { package } else { b.homes[u.home!].package })),
+     )
+-    let hash = (t: string) -> hashes.get(t)!
++    let hash = (t: AvraUnitId) -> hashes.get(t)!
+     b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+ }
+ 
+@@ -190,10 +197,10 @@ impl AvraPackage {
+     @question
+     fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
+ 
+-    /// The code hash of each fn the program at `path` asks the hash of, by its name: worked out over every unit's own code,
++    /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
+     /// and read one at a time through `code_hashed`.
+     @question
+-    fn code_hashes(path: string) -> Map<string, string> {
++    fn code_hashes(path: string) -> Map<AvraUnitId, string> {
+         hashes_of(
+             self
+                 .reached(path)
+@@ -205,5 +212,5 @@ impl AvraPackage {
+ 
+     /// The code hash of the fn `target` in the program at `path`.
+     @question
+-    fn code_hashed(path: string, target: string) -> string { self.code_hashes(path).get(target)! }
++    fn code_hashed(path: string, target: AvraUnitId) -> string { self.code_hashes(path).get(target)! }
+ }
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index f30c4b9..2a4e9b4 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -40,7 +40,7 @@ use walks.{walked}
+ export type AvraUnitId = { of: EngineHash }
+ 
+ /// The unit named `name`.
+-fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
++export fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
+ 
+ /// A unit without its code: which it is, the units its code calls, those it asks, and whether anything in it is refused.
+ @Encoded
+diff --git a/packages/std-avra/src/tests/reached_spec.av b/packages/std-avra/src/tests/reached_spec.av
+index 82584dd..34a41dc 100644
+--- a/packages/std-avra/src/tests/reached_spec.av
++++ b/packages/std-avra/src/tests/reached_spec.av
+@@ -19,7 +19,7 @@ fn same_program(pairs: List<string>) -> string {
+     let whole = P.program(entry)
+     let r = P.reached(entry)
+     let units = [P.unit_read(entry, at).unit for h in r.homes for at in P.reached_in(entry, h.home)]
+-    let hash = (t: string) -> P.code_hashed(entry, t)
++    let hash = (t) -> P.code_hashed(entry, t)
+     let mine = units
+         .map(
+             (u) -> "${u.symbol.spelled()}${(u.hashes_answered(hash) with { home: null, refused: [], asked: [] }).saved().length}",
+diff --git a/packages/std-engine/avra.toml b/packages/std-engine/avra.toml
+index 6cdd704..d1e736a 100644
+--- a/packages/std-engine/avra.toml
++++ b/packages/std-engine/avra.toml
+@@ -9,4 +9,4 @@ path = "src/hash.av"
+ 
+ # The package's own C: the value writer, the word reads, the disk store, the code a question ran, and a set of hashes.
+ [link]
+-headers = ["src/c/std_engine.c", "src/c/std_engine_store.c", "src/c/std_engine_ran.c", "src/c/std_engine_hashes.c"]
++headers = ["src/c/std_engine.c", "src/c/std_engine_store.c", "src/c/std_engine_hashes.c"]
+diff --git a/packages/std-engine/src/c/std_engine_ran.c b/packages/std-engine/src/c/std_engine_ran.c
+deleted file mode 100644
+index 16f3604..0000000
+--- a/packages/std-engine/src/c/std_engine_ran.c
++++ /dev/null
+@@ -1,82 +0,0 @@
+-/* THE CODE A QUESTION RAN. A program built to record it marks each unit that calls as it is entered, and its
+-   entry names each unit first: its symbol and its own code, both the program's immortal text. A span is opened
+-   per question worked out; a unit entered while a span is innermost is that span's, once. A unit's mark holds the
+-   epoch of the span it was last filed in, so the check on entry is one load and one compare. */
+-#include <stdint.h>
+-#include <stdlib.h>
+-
+-typedef struct { int64_t epoch; int64_t* units; int64_t count, cap; } Span;
+-
+-static int64_t* marks;          /* each unit's epoch, by id */
+-static const char** names;      /* each unit's symbol, by id */
+-static const char** owns;       /* each unit's own code, by id */
+-static int64_t known;           /* how many units are named */
+-static int64_t room;            /* the size of the three tables */
+-static Span* spans;             /* the spans open, innermost last */
+-static int64_t depth, span_room;
+-static int64_t current;         /* the innermost span's epoch; 0 where none is open */
+-static int64_t minted;          /* the last epoch made */
+-
+-static void grow(void** p, int64_t want, size_t each) {
+-    void* next = realloc(*p, (size_t)want * each);
+-    if (!next) abort();
+-    *p = next;
+-}
+-
+-__attribute__((noinline, cold)) static void filed(int64_t id) {
+-    Span* s = &spans[depth - 1];
+-    marks[id] = current;
+-    if (s->count == s->cap) {
+-        s->cap = s->cap ? s->cap * 2 : 64;
+-        grow((void**)&s->units, s->cap, sizeof(int64_t));
+-    }
+-    s->units[s->count++] = id;
+-}
+-
+-void avra_ran_enter(int64_t id) {
+-    if (marks[id] != current && current) filed(id);
+-}
+-
+-void avra_ran_named(int64_t id, const char* name, const char* own) {
+-    if (id >= room) {
+-        int64_t was = room;
+-        room = id + 1 > room * 2 ? id + 1 : room * 2;
+-        grow((void**)&marks, room, sizeof(int64_t));
+-        grow((void**)&names, room, sizeof(char*));
+-        grow((void**)&owns, room, sizeof(char*));
+-        for (int64_t i = was; i < room; i++) { marks[i] = 0; names[i] = 0; owns[i] = 0; }
+-    }
+-    names[id] = name;
+-    owns[id] = own;
+-    if (id + 1 > known) known = id + 1;
+-}
+-
+-int64_t avra_ran_known(void) { return known; }
+-
+-const char* avra_ran_name(int64_t id) { return names[id]; }
+-
+-const char* avra_ran_own(int64_t id) { return owns[id]; }
+-
+-int64_t avra_ran_open(void) {
+-    if (depth == span_room) {
+-        span_room = span_room ? span_room * 2 : 16;
+-        grow((void**)&spans, span_room, sizeof(Span));
+-    }
+-    current = ++minted;
+-    spans[depth] = (Span){ current, 0, 0, 0 };
+-    return depth++;
+-}
+-
+-int64_t avra_ran_count(int64_t token) { return token < depth ? spans[token].count : 0; }
+-
+-int64_t avra_ran_unit(int64_t token, int64_t at) { return spans[token].units[at]; }
+-
+-/* Closes the span `token` and every span opened within it: one a trap left open is closed with the span around it. */
+-void avra_ran_close(int64_t token) {
+-    while (depth > token) {
+-        depth--;
+-        free(spans[depth].units);
+-        spans[depth].units = 0;
+-    }
+-    current = depth ? spans[depth - 1].epoch : 0;
+-}
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index f390680..4c2013f 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -204,8 +204,6 @@ type EngineFrame = {
+     saw: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+     rows: Cell<List<EngineFact>> = Cell.new([]),
+     kept: Cell<List<EngineHash>> = Cell.new([]),
+-    /// The span of code it runs, while open.
+-    ran: Cell<int?> = Cell.new(null),
+     /// The outermost frame being worked out that what it answers rests on; `UNRESTED` where it rests on none.
+     rests: Cell<int> = Cell.new(UNRESTED),
+     /// The outermost frame from which every question in to this one is found to declare what it answers on a cycle.
+@@ -216,13 +214,6 @@ type EngineFrame = {
+ const UNRESTED: int = 9223372036854775807
+ 
+ impl EngineFrame {
+-    /// The units that ran in its span of code, the span closed: none where none is open.
+-    fn ran_ended() -> List<string> {
+-        let token = self.ran.get()
+-        self.ran.set(null)
+-        ran_closed(token)
+-    }
+-
+     /// It rests on the frame `at`, where that is further out than what it rested on.
+     fn rested(at: int) { if at < self.rests.get() { self.rests.set(at) } }
+ 
+@@ -255,7 +246,7 @@ impl Engine {
+             definitions: Cell
+                 .new(
+                     by_query(
+-                        definitions.concat(file_inputs()).concat([ran_input(), this_run_input()]),
++                        definitions.concat(file_inputs()).concat([this_run_input()]),
+                     ),
+                 ),
+         }
+@@ -831,17 +822,12 @@ impl Engine {
+     /// What `run` answers, and every read it made, asking `asking` where it works a question out.
+     fn recorded(asking: EngineQuestion?, run: fn() -> Bytes) -> EngineRun {
+         self.made.set(null)
+-        let frame = EngineFrame {
+-            asking: asking,
+-            key: asking?.key(),
+-            ran: Cell.new(if asking?.query == RAN_CODE { null } else { ran_opened() }),
+-        }
++        let frame = EngineFrame { asking: asking, key: asking?.key() }
+         if frame.key != null { self.framed_at.put(frame.key!, self.frames.get().length) }
+         self.frames.push(frame)
+         working().push(self)
+         defer self.framed_off()
+         let bytes = run()
+-        for unit in frame.ran_ended() { let _ = self.asked_hash(ran_question(unit)) }
+         // what a vouched run rests on, the question around it does
+         if asking == null { self.frames.get().get(self.frames.get().length - 2)?.rested(frame.rests.get()) }
+         EngineRun {
+diff --git a/packages/std-engine/src/ran.av b/packages/std-engine/src/ran.av
+deleted file mode 100644
+index d6214a5..0000000
+--- a/packages/std-engine/src/ran.av
++++ /dev/null
+@@ -1,89 +0,0 @@
+-//! THE CODE A QUESTION RAN, read as an input: each unit of compiled code that ran while a question was worked out is a
+-//! read of the input `RAN_CODE` of that unit's name, answering its own code's hash in the program asking. A trace then
+-//! holds while every unit it ran is the same code, so a new compiler reuses each answer whose run it would repeat
+-//! instruction for instruction, and nothing else. A program that records nothing reads no code, and its questions are
+-//! keyed by the whole code they could reach.
+-use @std.engine.encoding.{Encoded}
+-
+-/// What a program that records the code it runs answers: a span opened, the units that ran since a span was opened —
+-/// the span closed and the one around it in force again — and a unit's own code's hash, none for a unit it lacks.
+-export type EngineCodeRan = { opened: fn() -> int, closed: fn(int) -> List<string>, own: fn(string) -> string? }
+-
+-/// The recorder in force in this process: the program's own where it was built to record, until another is given.
+-once fn code_ran() -> Cell<EngineCodeRan?> { Cell.new(program_recorder()) }
+-
+-/// `r` in force as this process's recorder.
+-export fn code_ran_given(r: EngineCodeRan) { code_ran().set(r) }
+-
+-/// A span opened where a recorder is in force: its token.
+-export fn ran_opened() -> int? { code_ran().get()?.opened() }
+-
+-/// The units that ran in the span `token` opened, the span closed: none where no span was opened.
+-export fn ran_closed(token: int?) -> List<string> {
+-    let t? = token else { return [] }
+-    let r? = code_ran().get() else { return [] }
+-    (r.closed)(t)
+-}
+-
+-/// The query a unit's own code is asked by.
+-export const RAN_CODE: string = "@std/engine ran code"
+-
+-/// The layout its answer wears.
+-const RAN_LAYOUT: string = "@std/engine ran code 1"
+-
+-/// A unit's own code's hash, as the input answers it: none where this program lacks the unit.
+-@Encoded
+-export type EngineOwnCode = { own: string? }
+-
+-/// The input the code a question ran is read through, its arguments a unit's name. Its answer is read again in each
+-/// process: what code a process holds is that process's own.
+-export fn ran_input() -> EngineDefinition {
+-    EngineDefinition {
+-        query: RAN_CODE,
+-        code: RAN_LAYOUT,
+-        input: true,
+-        run: (_e, arguments) -> EngineOwnCode { own: own_of(arguments.text_lossy()) }.saved(),
+-    }
+-}
+-
+-/// The own code's hash of the unit `name` in this program.
+-fn own_of(name: string) -> string? {
+-    let r? = code_ran().get() else { return null }
+-    (r.own)(name)
+-}
+-
+-/// The question the unit `name`'s own code is read by.
+-fn ran_question(name: string) -> EngineQuestion { EngineQuestion { query: RAN_CODE, code: RAN_LAYOUT, arguments: name.bytes() } }
+-
+-extern fn avra_ran_known() -> int
+-extern fn avra_ran_name(id: int) -> string
+-extern fn avra_ran_own(id: int) -> string
+-extern fn avra_ran_open() -> int
+-extern fn avra_ran_count(token: int) -> int
+-extern fn avra_ran_unit(token: int, at: int) -> int
+-extern fn avra_ran_close(token: int)
+-
+-/// The recorder a program built to record its code answers through: none where its entry named no unit.
+-export fn program_recorder() -> EngineCodeRan? {
+-    if avra_ran_known() == 0 { return null }
+-    let ids = Cell.new(program_ids())
+-    EngineCodeRan {
+-        opened: () -> avra_ran_open(),
+-        closed: (token) -> {
+-            let units = [avra_ran_name(avra_ran_unit(token, i)) for i in 0..avra_ran_count(token)]
+-            avra_ran_close(token)
+-            units
+-        },
+-        own: (name) -> {
+-            let id? = ids.get().get(name) else { return null }
+-            avra_ran_own(id)
+-        },
+-    }
+-}
+-
+-/// Each unit the program's entry named, by its symbol.
+-fn program_ids() -> Map<string, int> {
+-    mut ids: Map<string, int> = {}
+-    for id in 0..avra_ran_known() { ids.set(avra_ran_name(id), id) }
+-    ids
+-}
+diff --git a/packages/std-engine/src/tests/ran_spec.av b/packages/std-engine/src/tests/ran_spec.av
+deleted file mode 100644
+index 128b09b..0000000
+--- a/packages/std-engine/src/tests/ran_spec.av
++++ /dev/null
+@@ -1,114 +0,0 @@
+-// A trace holds while the code it ran is the same: a recorder stands in for a compiled program's, each unit's own code
+-// set by a case between its engines. `odd` runs `tally` only for a word of odd length, and `shout` always.
+-use @std.engine.encoding.{Encoded}
+-use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+-use @std.engine.ran.{EngineCodeRan, RAN_CODE, code_ran_given}
+-use @std.engine.store.{EngineMemoryStore, memory_store}
+-use @std.test.{same}
+-
+-/// The word each case asks about.
+-once fn word() -> Cell<string> { Cell.new("") }
+-
+-/// Each unit's own code, as the program a case stands for holds it.
+-once fn owns() -> Cell<Map<string, string>> { Cell.new({}) }
+-
+-/// The spans open, innermost last, each the units run in it.
+-once fn spans() -> Cell<List<List<string>>> { Cell.new([]) }
+-
+-@Encoded
+-type Number = { n: int }
+-
+-/// The unit `name` ran, in the innermost span.
+-fn ran(name: string) {
+-    let open = spans().get()
+-    let top? = open.last() else { return }
+-    if top.contains(name) { return }
+-    spans().set(open.take(open.length - 1).concat([top.concat([name])]))
+-}
+-
+-fn recorder() -> EngineCodeRan {
+-    EngineCodeRan {
+-        opened: () -> {
+-            spans().set(spans().get().concat([[]]))
+-            spans().get().length - 1
+-        },
+-        closed: (token) -> {
+-            let units = spans().get()[token]
+-            spans().set(spans().get().take(token))
+-            units
+-        },
+-        own: (name) -> owns().get().get(name),
+-    }
+-}
+-
+-fn definitions() -> List<EngineDefinition> {
+-    [
+-        EngineDefinition {
+-            query: "length",
+-            code: "ground",
+-            input: true,
+-            run: (_e, _args) -> Number { n: word().get().length }.saved(),
+-        },
+-        EngineDefinition {
+-            query: "odd",
+-            code: "ground",
+-            input: false,
+-            run: (e, _args) -> {
+-                ran("shout")
+-                let n = Number.from_saved(e.asked(question("length")))!.n
+-                if n % 2 == 1 { ran("tally") }
+-                Number { n: n % 2 }.saved()
+-            },
+-        },
+-    ]
+-}
+-
+-fn question(query: string) -> EngineQuestion { EngineQuestion { query: query, code: "ground", arguments: "".bytes() } }
+-
+-fn opened(store: EngineMemoryStore) -> Engine { Engine.opened(store, definitions()) }
+-
+-/// What a second engine over `store` worked out to answer `odd`, the code inputs aside.
+-fn rework(store: EngineMemoryStore) -> string {
+-    let e = opened(store)
+-    let _ = e.asked(question("odd"))
+-    e.worked().filter(it != RAN_CODE).join(" ")
+-}
+-
+-spec "ran — a trace holds while the code it ran is the same" {
+-    then "unchanged code is reused by a new process" {
+-        code_ran_given(recorder())
+-        word().set("figs")
+-        owns().set({"shout": "s1", "tally": "t1"})
+-        let store = memory_store()
+-        let _ = opened(store).asked(question("odd"))
+-        same(rework(store), "length")
+-    }
+-    then "code the question never ran moves nothing" {
+-        code_ran_given(recorder())
+-        word().set("figs")
+-        owns().set({"shout": "s1", "tally": "t1"})
+-        let store = memory_store()
+-        let _ = opened(store).asked(question("odd"))
+-        owns().set({"shout": "s1", "tally": "t2"})
+-        same(rework(store), "length")
+-    }
+-    then "code the question ran, changed, works it out again" {
+-        code_ran_given(recorder())
+-        word().set("figs")
+-        owns().set({"shout": "s1", "tally": "t1"})
+-        let store = memory_store()
+-        let _ = opened(store).asked(question("odd"))
+-        owns().set({"shout": "s2", "tally": "t1"})
+-        same(rework(store), "length odd")
+-    }
+-    then "a branch taken now runs the changed code it skipped before" {
+-        code_ran_given(recorder())
+-        word().set("figs")
+-        owns().set({"shout": "s1", "tally": "t1"})
+-        let store = memory_store()
+-        let _ = opened(store).asked(question("odd"))
+-        owns().set({"shout": "s1", "tally": "t2"})
+-        word().set("fig")
+-        same(rework(store), "length odd")
+-    }
+-}

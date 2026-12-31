@@ -1,0 +1,3536 @@
+diff --git a/packages/avra3/src/baseline.av b/packages/avra3/src/baseline.av
+new file mode 100644
+index 0000000000..94fc9f8218
+--- /dev/null
++++ b/packages/avra3/src/baseline.av
+@@ -0,0 +1,75 @@
++//! THE IDIOM BASELINE: the sites already accepted, a line each — the idiom, the file, the line of code itself, tabs
++//! between — never a line number, so an edit above a site leaves it known. It only shrinks: a check refuses a site it does
++//! not list, and pruning drops one a check no longer finds.
++use @std.avra.idioms.{avra_idioms}
++use @std.avra.package.{AvraPlacedIdiom}
++use @std.engine.engine.{in_force}
++use @std.io.{read_text, write_text}
++use @std.path.{relative_path}
++
++/// Each idiom this compiler carries, by its name: one it does not was neither looked for nor found gone.
++export fn idioms_carried() -> List<string> { avra_idioms().each.map(it.name.spelled()) }
++
++/// An accepted or a found site: the idiom by its name, the file by its path from where the check runs, the line of code.
++export type IdiomSite = { idiom: string, file: string, line: string }
++
++impl IdiomSite {
++    /// The site `found` is, its file spelled from `here`.
++    static fn of(found: AvraPlacedIdiom, here: string) -> IdiomSite {
++        IdiomSite {
++            idiom: found.found.idiom.spelled(),
++            file: relative_path(here, in_force().on_disk(found.file.location()) ?? found.file.shown()),
++            line: found.found.line,
++        }
++    }
++
++    /// The site the baseline's line `row` names; none for prose, which names none.
++    static fn read(row: string) -> IdiomSite? {
++        let cells = row.split("\t")
++        if cells.length < 3 || row.starts_with("#") { return null }
++        IdiomSite { idiom: cells[0], file: cells[1], line: cells.drop(2).join("\t") }
++    }
++}
++
++/// A baseline file: where it lies, and its rows as written.
++export type IdiomBaseline = { path: string, rows: List<string> }
++
++impl IdiomBaseline {
++    /// The baseline at `path`; none where it cannot be read.
++    static fn at(path: string) -> IdiomBaseline? {
++        let text = read_text(path) catch { return null }
++        IdiomBaseline { path: path, rows: text.split("\n") }
++    }
++
++    /// Every site it accepts.
++    fn sites() -> List<IdiomSite> { self.rows.filter_map((r) -> IdiomSite.read(r)) }
++
++    /// Each of `found` it does not accept.
++    fn unaccepted(found: List<IdiomSite>) -> List<IdiomSite> {
++        let accepted = self.sites().grouped_by(it)
++        found.filter((s) -> !accepted.has(s))
++    }
++
++    /// The idioms it accepts sites of below `dir` that are none of `carried`, each once.
++    fn unjudged(dir: string, carried: List<string>) -> List<string> { [s.idiom for s in self.sites() if s.file.starts_with("${dir}/") && !carried.contains(s.idiom)].distinct() }
++
++    /// It without each site below `dir` of an idiom of `carried` that a check of it no longer finds among `found`.
++    fn pruned(dir: string, found: List<IdiomSite>, carried: List<string>) -> IdiomBaseline {
++        let standing = found.grouped_by(it)
++        let kept = self
++            .rows
++            .filter(
++                (r) -> {
++                    let s? = IdiomSite.read(r) else { return true }
++                    !s.file.starts_with("${dir}/") || !carried.contains(s.idiom) || standing.has(s)
++                },
++            )
++        self with { rows: kept }
++    }
++
++    /// It written where it lies.
++    fn written() -> Result<IdiomBaseline, string> {
++        let _ = write_text(self.path, self.rows.join("\n")) catch { fail "`${self.path}` could not be written" }
++        .Ok(self)
++    }
++}
+diff --git a/packages/avra3/src/check.av b/packages/avra3/src/check.av
+new file mode 100644
+index 0000000000..c98bc91ba2
+--- /dev/null
++++ b/packages/avra3/src/check.av
+@@ -0,0 +1,90 @@
++//! `avra3 check [<package>] [--baseline <file> [--prune]]` — a package judged: what it is refused, said where it stands,
++//! and the idioms its files hold. An idiom is told and passes; held to a baseline, one the file does not accept is
++//! refused, and `--prune` drops each site the file accepts that is gone.
++use baseline.{IdiomBaseline, IdiomSite, idioms_carried}
++use @std.avra.package.{AvraChecked, AvraPackage}
++use @std.path.{joined_path, relative_path}
++
++/// The word that asks for a check.
++export const CHECK: string = "check"
++
++const BASELINE: string = "--baseline"
++
++const PRUNE: string = "--prune"
++
++/// What a check is asked: the package's directory, the baseline it is held to where one is named, whether to prune it,
++/// and where it runs.
++export type CheckAsk = { dir: string, baseline: string?, prune: bool, here: string }
++
++impl CheckAsk {
++    /// The ask the words `words` after `check` make, run at `here`; why not, where one is no word of it.
++    static fn read(words: List<string>, here: string) -> Result<CheckAsk, string> {
++        mut ask = CheckAsk { dir: here, baseline: null, prune: false, here: here }
++        mut at = 0
++        while at < words.length {
++            let word = words[at]
++            when {
++                word == PRUNE -> { ask.prune = true }
++                word == BASELINE -> {
++                    at = at + 1
++                    let file? = words.get(at) else { fail unnamed_baseline() }
++                    ask.baseline = joined_path(here, file)
++                }
++                word.starts_with("-") -> { fail unknown_word(word) }
++                _ -> { ask.dir = joined_path(here, word) }
++            }
++            at = at + 1
++        }
++        if ask.prune && ask.baseline == null { fail nothing_to_prune() }
++        .Ok(ask)
++    }
++
++    /// The package `p` judged and told: 0 where it stands, 1 where something of it is refused.
++    fn judged(p: AvraPackage) -> int {
++        let v = p.verdict()
++        for s in v.said { println(s.shown()) }
++        let held = self.held(v) catch e -> {
++            eprintln(e)
++            return 1
++        }
++        eprintln(
++            "${v.files} files, ${v.unbroken} unbroken, ${v.said.length} refused, ${v.idioms.length} idioms, ${held} of them new",
++        )
++        if v.said.is_empty() && held == 0 { 0 } else { 1 }
++    }
++
++    /// The idioms of `v` told — each, or held to a baseline each it does not accept: how many of those.
++    fn held(v: AvraChecked) -> Result<int, string> {
++        let path? = self.baseline else {
++            for i in v.idioms { println(i.shown()) }
++            return .Ok(0)
++        }
++        let b? = IdiomBaseline.at(path) else { fail unread_baseline(path) }
++        let below = relative_path(self.here, self.dir)
++        let sites = v.idioms.map((i) -> IdiomSite.of(i, self.here))
++        let carried = idioms_carried()
++        let unjudged = b.unjudged(below, carried)
++        if !unjudged.is_empty() { eprintln(uncarried(unjudged)) }
++        if self.prune {
++            let kept = b.pruned(below, sites, carried).written()?
++            eprintln(pruned(b.rows.length - kept.rows.length, path))
++        }
++        let fresh = b.unaccepted(sites)
++        for i, s in sites { if fresh.contains(s) { println(v.idioms[i].shown()) } }
++        .Ok(fresh.length)
++    }
++}
++
++// ── voices ──
++
++fn unnamed_baseline() -> string { "`${BASELINE}` names the file of accepted idioms: `${CHECK} <package> ${BASELINE} tools/idioms.baseline`" }
++
++fn unknown_word(word: string) -> string { "`${word}` is no word of `${CHECK}`: it takes a package's directory, `${BASELINE} <file>` and `${PRUNE}`" }
++
++fn nothing_to_prune() -> string { "`${PRUNE}` drops what a baseline accepts and is gone, and no `${BASELINE}` is named" }
++
++fn unread_baseline(path: string) -> string { "the baseline `${path}` could not be read" }
++
++fn uncarried(names: List<string>) -> string { "not judged — the baseline accepts sites of idioms this compiler does not carry: ${names.join(", ")}" }
++
++fn pruned(went: int, path: string) -> string { "${went} sites gone from `${path}`" }
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index e3fd4e2a54..a404a786d3 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -3,7 +3,7 @@
+ //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
+ //! replaced or written over is linked again.
+ use @std.avra.items.{AvraPackageFile}
+-use @std.avra.package.{AvraPackage, MANIFEST}
++use @std.avra.package.{AvraPackage, MANIFEST, parts_at}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+ use @std.engine.encoding.{Encoded}
+@@ -65,7 +65,7 @@ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+     in_force()
+         .vouched(
+             () -> {
+-                me.made_ahead(entry)
++                me.made_ahead(parts_at(entry))
+                 true
+             },
+         )
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 10d593edf1..37f016d2b8 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -12,6 +12,7 @@ use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text}
+ use image.{RUNTIME, image}
++use check.{CHECK, CheckAsk}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+ use @std.process.spent.{spent_by_now}
+@@ -21,12 +22,8 @@ use times.{BuildTimes}
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+-    let manifest = read_text(joined_path(dir, MANIFEST)) catch ""
+-    let name? = manifest_named(manifest) else { fail "`${dir}` holds no manifest naming a package" }
+-    let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, "std-prelude"))
+-    let me = AvraPackage.lying_at(name, dir)
++    let me = standing(dir, std)?
+     in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
+-    me.place_reached(std)
+     if shown != null { return .Ok(made_shown(shown!)) }
+     match image(me.name) {
+         .Ok(at) -> .Ok(in_force().on_disk(at)!),
+@@ -47,7 +44,7 @@ fn made_shown(file: string) -> string {
+ /// `dir`, from the root where it is relative.
+ fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { joined_path(env("PWD") ?? ".", dir) } }
+ 
+-/// The word that asks a build to say where its time and memory went.
++/// The word that asks a build, or a check, to say where its time and memory went.
+ const TIME: string = "--time"
+ 
+ /// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+@@ -60,12 +57,35 @@ fn ran() -> int {
+     if argv().get(0) == COLLECT { return collected(true) }
+     if argv().get(0) == COLLECT_ASIDE { return collected(false) }
+     if argv().get(0) == VERIFY { return verified() }
+-    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
+-    let launched = spent_by_now()
+-    times?.passed("the process started", launched)
+     let words = argv().filter(it != TIME)
++    if words.get(0) == CHECK { return checked(words.drop(1)) }
++    // LICENSED compiler.setting_read_by_hand: the shim's word for where the caller stands, no setting
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
++    let answer = over_store(
++        dir,
++        std,
++        BUILT,
++        () -> built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null }),
++    )
++    match answer {
++        .Ok(out) -> {
++            println(out)
++            0
++        },
++        .Err(why) -> {
++            eprintln(why)
++            1
++        },
++    }
++}
++
++/// What `asked` answers of the package at `dir`, its std packages under `std`, over the machine's store: resumed from the
++/// frontier `kept` it keeps again after, the store's own job started aside; where its time and memory went is said where `--time` asks.
++fn over_store<T>(dir: string, std: string, kept: string, asked: fn() -> T) -> T {
++    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
++    let launched = spent_by_now()
++    times?.passed("the process started", launched)
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+     if times != null {
+@@ -74,23 +94,46 @@ fn ran() -> int {
+     }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+-    in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
+-    let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
++    in_force().step("the last run taken up", () -> in_force().resumed(kept, root: absolute(dir)))
++    let answer = asked()
+     in_force()
+-        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
++        .step("what it learned kept", () -> in_force().kept_frontier(kept, root: absolute(dir)))
+     last_job_told()
+     in_force().step("the store's clean-up started aside", () -> collect_aside())
+     if times != null { eprintln(times!.told()) }
+-    match answer {
+-        .Ok(out) -> {
+-            println(out)
+-            0
+-        },
+-        .Err(why) -> {
+-            eprintln(why)
+-            1
+-        },
++    answer
++}
++
++/// The package the words `words` after `check` name judged: its status.
++fn checked(words: List<string>) -> int {
++    // LICENSED compiler.setting_read_by_hand: the shim's word for where the caller stands, no setting
++    let ask = CheckAsk.read(words, env("AVRA_CWD") ?? env("PWD") ?? ".") catch e -> {
++        eprintln(e)
++        return 2
+     }
++    let std = env(STD_ROOT) ?? joined_path(ask.dir, "..")
++    over_store(
++        ask.dir,
++        std,
++        CHECK,
++        () -> {
++            let p = standing(ask.dir, std) catch e -> {
++                eprintln(e)
++                return 1
++            }
++            ask.judged(p)
++        },
++    )
++}
++
++/// The package at `dir` placed, and each package it reaches, its std packages under `std`; refused where no manifest
++/// there names one.
++fn standing(dir: string, std: string) -> Result<AvraPackage, string> {
++    let name? = manifest_named(read_text(joined_path(dir, MANIFEST)) catch "") else { fail "`${dir}` holds no manifest naming a package" }
++    let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, "std-prelude"))
++    let me = AvraPackage.lying_at(name, dir)
++    me.place_reached(std)
++    .Ok(me)
+ }
+ 
+ /// The machine's store compacted where its job is this process's to run, a compaction is owed and no other writer
+diff --git a/packages/avra3/src/tests/baseline_spec.av b/packages/avra3/src/tests/baseline_spec.av
+new file mode 100644
+index 0000000000..3a7992da71
+--- /dev/null
++++ b/packages/avra3/src/tests/baseline_spec.av
+@@ -0,0 +1,79 @@
++// The idiom baseline: what it accepts, what is new to it, and what pruning it drops — only a site of an idiom the
++// compiler carries, below the directory checked, that the check no longer finds.
++use @std.test.{all_of, same}
++use baseline.{IdiomBaseline, IdiomSite}
++use check.{CheckAsk}
++
++const HELD: string = "# prose\ncompiler.concat_regrown\tpackages/a/src/a.av\txs = xs.concat(ys)\ncompiler.concat_regrown\tpackages/a/src/a.av\tgone = gone.concat(ys)\ncompiler.concat_regrown\tpackages/b/src/b.av\tgone = gone.concat(ys)\nloops.old_idiom\tpackages/a/src/a.av\tx\n"
++
++/// The idioms the compiler of these cases carries.
++const CARRIED: List<string> = ["compiler.concat_regrown"]
++
++fn held() -> IdiomBaseline { IdiomBaseline { path: "none", rows: HELD.split("\n") } }
++
++fn site(file: string, line: string) -> IdiomSite { IdiomSite { idiom: "compiler.concat_regrown", file: file, line: line } }
++
++spec "baseline" {
++    then "its rows are its sites, its prose none" { same("${held().sites().length}", "4") }
++    then "a site it lists is accepted wherever it stands in its file; another line, or another file, is new" {
++        let a = site("packages/a/src/a.av", "xs = xs.concat(ys)")
++        let moved = site("packages/b/src/b.av", "xs = xs.concat(ys)")
++        same(held().unaccepted([a, moved]).map(it.file).join(" "), "packages/b/src/b.av")
++    }
++    then "the idioms it accepts that the compiler does not carry are named" {
++        all_of(
++            [
++                same(held().unjudged("packages/a", CARRIED).join(" "), "loops.old_idiom"),
++                same(held().unjudged("packages/b", CARRIED).join(" "), ""),
++            ],
++        )
++    }
++    then "pruned, it drops only what a check of that directory looked for and did not find" {
++        let kept = held().pruned("packages/a", [site("packages/a/src/a.av", "xs = xs.concat(ys)")], CARRIED)
++        same(
++            kept.rows.join("\n"),
++            HELD
++                .replace("compiler.concat_regrown\tpackages/a/src/a.av\tgone = gone.concat(ys)\n", ""),
++        )
++    }
++}
++
++/// What the words `words` ask, read at `/w`.
++fn asked(words: List<string>) -> string {
++    match CheckAsk.read(words, "/w") {
++        .Ok(a) -> "${a.dir} ${a.baseline ?? "-"} ${a.prune}",
++        .Err(e) -> e,
++    }
++}
++
++spec "check — its words" {
++    then "a package, and the baseline it is held to, each from where the check runs" {
++        all_of(
++            [
++                same(asked([]), "/w - false"),
++                same(
++                    asked(["packages/a", "--baseline", "tools/b", "--prune"]),
++                    "/w/packages/a /w/tools/b true",
++                ),
++            ],
++        )
++    }
++    then "a baseline with no file, a prune with no baseline and a word of no meaning are each refused" {
++        all_of(
++            [
++                same(
++                    asked(["--baseline"]),
++                    "`--baseline` names the file of accepted idioms: `check <package> --baseline tools/idioms.baseline`",
++                ),
++                same(
++                    asked(["--prune"]),
++                    "`--prune` drops what a baseline accepts and is gone, and no `--baseline` is named",
++                ),
++                same(
++                    asked(["--fast"]),
++                    "`--fast` is no word of `check`: it takes a package's directory, `--baseline <file>` and `--prune`",
++                ),
++            ],
++        )
++    }
++}
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 39ff9d8ee8..5812e1f485 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -52,6 +52,9 @@ export const CONTEXT_ROLE: string = "context"
+ /// The role a set of a context plays.
+ export const CONTEXT_SET_ROLE: string = "context_set"
+ 
++/// The role a node walking a source plays: what it defines is bound once an element.
++export const WALKS_ROLE: string = "walks"
++
+ /// The role an `or` of patterns plays: one pattern of it is that pattern.
+ export const ALTERNATIVES_ROLE: string = "alternatives"
+ 
+@@ -371,7 +374,7 @@ export syntax Avra {
+         ]
+         lowers: [lower { branch(expr, then, otherwise, elif) }]
+     }
+-    rule for_ { plays: ["loop"], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail) block }, scope: true, defines: ["bound", "also"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
++    rule for_ { plays: ["loop", WALKS_ROLE], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail) block }, scope: true, defines: ["bound", "also"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
+     rule jump { shape: shape { ("break" | again:"continue") name? }, exits: true, within: ["loop"], strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
+     rule while_ { plays: ["loop"], shape: shape { "while" (expr - trail) block }, types: [constraint { expr = bool }], lowers: [lower { loop(expr, block) }] }
+     rule within_ { shape: shape { "within" (expr - trail) block }, types: [constraint { it = Result<block, @std.time.TimedOut> }], lowers: [lower { bounded(expr, block) }] }
+@@ -598,7 +601,9 @@ export syntax Avra {
+         ]
+         lowers: [lower { spread_into(spread) when spread }, lower { pushed(expr) unless spread }]
+     }
++    /// What a comprehension walks, or what it keeps of what it walks.
+     rule comp {
++        plays: [WALKS_ROLE]
+         shape: shape { "for" bound:ident ("," also:ident)? "in" source:expr | "if" expr }
+         defines: ["bound", "also"]
+         types: [
+diff --git a/packages/std-avra/src/declarations.av b/packages/std-avra/src/declarations.av
+index 7371ddbb6c..0fa34b34a8 100644
+--- a/packages/std-avra/src/declarations.av
++++ b/packages/std-avra/src/declarations.av
+@@ -151,7 +151,11 @@ fn brought_twice_in(i: int, s: AvraSurface) -> List<AvraRefusal> {
+     mut out: List<AvraRefusal> = []
+     for j, f in s.faces {
+         for n in f.brings {
+-            let v = if declared.has(n) { imported_and_declared(n) } else if seen.has(n) { imported_twice(n) } else { null }
++            let v = when {
++                declared.has(n) -> imported_and_declared(n)
++                seen.has(n) -> imported_twice(n)
++                _ -> null
++            }
+             if v != null { out.push(AvraRefusal { file: i, item: j, voice: v! }) }
+             seen.set(n, true)
+         }
+diff --git a/packages/std-avra/src/forms.av b/packages/std-avra/src/forms.av
+new file mode 100644
+index 0000000000..8d55b59b83
+--- /dev/null
++++ b/packages/std-avra/src/forms.av
+@@ -0,0 +1,406 @@
++//! THE IDIOMS OF FORM: a shape the language has a shorter or plainer form for.
++use idioms.{AvraIdiom, idiom}
++use items.{AvraVoice}
++use package.{AvraPart}
++
++/// The last element, reached by arithmetic on the length.
++@idiom("lists")
++fn last_index() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$xs:postfix[\$xs:postfix.length - 1]"],
++        says: (s) -> AvraVoice {
++            said: "the last element of `${s.text("xs")}` is reached by its length",
++            help: "`${s.text("xs")}.last()!`",
++        },
++        finds: ["let x = xs[xs.length - 1]", "f(self.held[self.held.length - 1].name)"],
++        keeps: ["let x = xs[xs.length - 2]", "let x = xs[ys.length - 1]"],
++    }
++}
++
++/// A list of truths made whole, then folded to one: `all` over the source stops at the first answer and makes nothing.
++@idiom("lists")
++fn bool_comprehension() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["[\$e:expr for \$j:ident in \$src:expr].all(it)"],
++        says: (s) -> AvraVoice {
++            said: "a list of truths is made whole to be asked one question",
++            help: "`(${s.text("src")}).all((${s.text("j")}) -> ${s.text("e")})`",
++        },
++        finds: ["let ok = [n > 0 for n in ns].all(it)", "let ok = [xs[i] > 0 for i in 0..n].all(it)"],
++        keeps: ["let ok = [n > 0 for n in ns]", "let ok = [n > 0 for n in ns].any(it)"],
++    }
++}
++
++/// A list's head taken off by copying the rest of it.
++@idiom("lists")
++fn removed_at_front() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$xs:postfix.removed_at(0)"],
++        says: (s) -> AvraVoice {
++            said: "`removed_at(0)` copies all of `${s.text("xs")}` but its head — draining a queue by it is quadratic",
++            help: "read it by a moving index, or hold a queue as a ring (`@std.task.ring(cap)`, `push` and `pop`)",
++        },
++        finds: ["xs = xs.removed_at(0)"],
++        keeps: ["xs = xs.removed_at(2)"],
++    }
++}
++
++/// A match that answers whether a value is one variant.
++@idiom("enums")
++fn bool_variant_match() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["match \$e { .\$v:word -> true, _ -> false }"],
++        says: (s) -> AvraVoice {
++            said: "a match answers whether `${s.text("e")}` is one variant",
++            help: "`${s.text("e")} is .${s.text("v")}`",
++        },
++        finds: [
++            "let r = match k { .Ready -> true, _ -> false }",
++            "let r = match k {\n    .Ready -> true\n    _ -> false\n}",
++        ],
++        keeps: [
++            "let r = match k { .Wide -> true, .Narrow or .Ptr -> false }",
++            "let r = match n { 1 -> true, _ -> false }",
++        ],
++    }
++}
++
++/// A match that answers whether a value is any variant but one.
++@idiom("enums")
++fn bool_variant_match_negated() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["match \$e { .\$v:word -> false, _ -> true }"],
++        says: (s) -> AvraVoice {
++            said: "a match answers whether `${s.text("e")}` is any variant but one",
++            help: "`!(${s.text("e")} is .${s.text("v")})`",
++        },
++        finds: ["let r = match k { .Ready -> false, _ -> true }"],
++        keeps: ["let r = match k { .Wide -> false, .Narrow or .Ptr -> true }"],
++    }
++}
++
++/// Two ids compared by the number inside them.
++@idiom("structs")
++fn index_compared() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$a:postfix.index == \$b:postfix.index", "\$a:postfix.index != \$b:postfix.index"],
++        says: (s) -> AvraVoice {
++            said: "`${s.text("a")}` and `${s.text("b")}` are compared by the index inside them, never as the ids they are",
++            help: "compare the ids themselves: `${s.text("a")} == ${s.text("b")}`",
++        },
++        finds: ["let same = a.index == self.b.index", "if a.index != b.index { f() }"],
++        keeps: ["let same = a.name == b.name", "let first = a.index == 0"],
++    }
++}
++
++/// A table read through the number inside an id.
++@idiom("structs")
++fn id_indexed() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$table:postfix[\$id:postfix.index]"],
++        says: (s) -> AvraVoice {
++            said: "a table is indexed through `${s.text("id")}.index` — an id that is a named `int` indexes its table itself",
++            help: "declare the id `type Id = int` (or `alias`), index with the id, and make one with `Id(n)`",
++        },
++        finds: ["let r = rows[id.index]", "self.rows[self.at.index] = r"],
++        keeps: ["let r = rows[id]", "let r = rows[id.index + 1]"],
++    }
++}
++
++/// Values pushed one by one that are one list of values.
++@idiom("loops")
++fn push_loop() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["for \$x:ident in \$xs:expr { \$out:postfix.push(\$v) }"],
++        holds: (s) -> !s.reads("v", "out") && !s.reads("out", "x"),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("out")}` is grown one push a turn by a loop that does nothing else",
++            help: if s.words("v") == s.words("x") { "`${s.text("out")}.extend(${s.text("xs")})`" } else { "`${s.text("out")}.extend([${s.text("v")} for ${s.text("x")} in ${s.text("xs")}])`" },
++        },
++        finds: ["for x in xs { out.push(x * 2) }", "for x in xs {\n    self.out.push(x)\n}"],
++        keeps: [
++            "for x in xs { log(x) }",
++            "for x in xs { out.push(out.length) }",
++            "for b in bins { b.push(1) }",
++        ],
++    }
++}
++
++/// Values pushed one by one, each branch pushing to the one list.
++@idiom("loops")
++fn branched_push_loop() -> AvraIdiom {
++    AvraIdiom {
++        patterns: [
++            "for \$x:ident in \$xs:expr { if \$c { \$out:postfix.push(\$a) } else { \$out:postfix.push(\$b) } }",
++        ],
++        holds: (s) -> !["c", "a", "b"].any((h) -> s.reads(h, "out")),
++        says: (s) -> AvraVoice {
++            said: "each branch of a loop pushes to `${s.text("out")}` — a list of one choice an element",
++            help: "name what an element gives as a fn or a method, then `[given(${s.text("x")}) for ${s.text("x")} in ${s.text("xs")}]`",
++        },
++        finds: ["for x in xs { if p(x) { out.push(x) } else { out.push(0) } }"],
++        keeps: ["for x in xs { if p(x) { out.push(x) } else { log(x) } }"],
++    }
++}
++
++/// A list walked by its places, then read at each.
++@idiom("loops")
++fn index_walk() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["for \$j:ident in 0..\$xs:postfix.length { \$body... }"],
++        holds: (s) -> s.holds("body", s.words("xs").concat(["["]).concat(s.words("j")).concat(["]"])),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("xs")}` is walked by its places and read at each",
++            help: "`for ${s.text("j")}, x in ${s.text("xs")} { … }` hands over the place and the element",
++        },
++        finds: [
++            "for j in 0..xs.length { f(xs[j]) }",
++            "for j in 0..self.xs.length {\n    g(j)\n    f(self.xs[j])\n}",
++        ],
++        keeps: [
++            "for j in 0..xs.length { log(j) }",
++            "for j in 1..xs.length { f(xs[j]) }",
++            "for j in 0..xs.length { f(ys[j]) }",
++        ],
++    }
++}
++
++/// A loop over a flag that only ever stops it.
++@idiom("loops")
++fn flag_loop() -> AvraIdiom {
++    AvraIdiom {
++        points: "f",
++        of: "block",
++        patterns: ["{\n\$head...\nmut \$f:ident = true\nwhile \$f:postfix { \$body... }\n\$rest...\n}"],
++        holds: (s) -> s.holds("body", s.words("f").concat(["=", "false"])),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("f")}` only ever turns false to stop its loop",
++            help: "`while true { … }`, and `break` where the flag turns",
++        },
++        finds: [
++            "fn f() {\n    mut open = true\n    while open {\n        g()\n        open = false\n    }\n}",
++        ],
++        keeps: ["fn f() {\n    mut open = true\n    while open { open = step() }\n}"],
++    }
++}
++
++/// A one-seat lambda handed to a method, where `it` says the seat.
++@idiom("closures")
++fn pronoun_lambda() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$xs:postfix.\$m:word((\$p:ident) -> \$body:expr)"],
++        holds: (s) -> s.reads("body", "p") &&
++            !s.holds("body", ["it"]) &&
++            s.words("body").first() != "{" &&
++            !s.hands("body", s.text("p")),
++        says: (s) -> AvraVoice {
++            said: "a lambda names `${s.text("p")}` where `it` says it",
++            help: "`${s.text("xs")}.${s.text("m")}(…)`, each `${s.text("p")}` written `it`",
++        },
++        finds: ["let r = held.find((o) -> o.ready)"],
++        keeps: [
++            "let r = held.find((o) -> !store.has(k, o.key))",
++            "let r = xs.any(self.rides)",
++            "let r = xs.any((k) -> { k > 2 })",
++            "let r = xs.any((k) -> it == k)",
++            "let r = xs.any((k) -> f((j) -> j == k))",
++            "let r = xs.map((o) -> f(1))",
++        ],
++    }
++}
++
++/// A value bound, then refused where absent, then forced open at each read.
++@idiom("nullable")
++fn let_else_guard() -> AvraIdiom {
++    AvraIdiom {
++        of: "block",
++        patterns: ["return", "fail"]
++            .map(
++                (exit) -> "{\n\$head...\nlet \$x:ident = \$e\nif \$x:postfix == null { ${exit} \$why:expr }\n\$rest...\n}",
++            ),
++        holds: (s) -> s.holds("rest", s.words("x").concat(["!"])),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("x")}` is refused where absent, then forced open where it is read",
++            help: "`let ${s.text("x")}? = ${s.text("e")} else { … }` binds what is there, read bare after",
++        },
++        finds: [
++            "fn f() -> int? {\n    let held = get()\n    if held == null { return null }\n    take(held!)\n}",
++        ],
++        keeps: [
++            "fn f() -> int? {\n    mut held = get()\n    if held == null { return null }\n    take(held!)\n}",
++            "fn f() -> int? {\n    let held = get()\n    if held == null { return null }\n    take(held)\n}",
++        ],
++    }
++}
++
++/// A place for a value found later, absent till then.
++@idiom("nullable")
++fn nullable_flag_local() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["mut \$x:ident: \$t:ty = null"],
++        says: (s) -> AvraVoice {
++            said: "`${s.text("x")}` starts absent and is set by what comes after — is that a search?",
++            help: "a search is `find`, `find_map` or `index_of`; a fold of another kind stays",
++        },
++        finds: ["mut best: Thing? = null", "mut best: List<int>? = null"],
++        keeps: ["mut best: Thing = other()", "mut best: Thing? = other()", "mut n = 0"],
++    }
++}
++
++/// A file that is not there read as one holding nothing.
++@idiom("compiler")
++fn read_emptied() -> AvraIdiom {
++    AvraIdiom {
++        patterns: [
++            "source_text(\$engine, \$file) ?? \"\"",
++            "text_at(\$file) ?? \"\"",
++            "(\$h:postfix.text_at)(\$file) ?? \"\"",
++            "disk_text(\$file) ?? \"\"",
++            "read_text(\$file) catch \"\"",
++        ],
++        says: (s) -> AvraVoice {
++            said: "`${s.text("file")}` absent is read as a file holding nothing",
++            help: "say what absence means here (`let text? = … else { … }`), or answer it upward",
++        },
++        finds: [
++            "let t = read_text(path) catch \"\"",
++            "let t = text_at(path) ?? \"\"",
++            "let t = (host.text_at)(path) ?? \"\"",
++        ],
++        keeps: ["let t = source_text(engine, file) ?? \"absent\"", "let t = labels.get(path) ?? \"\""],
++    }
++}
++
++/// A ladder of three values or more, written as nested `if`s.
++@idiom("if_expr")
++fn when_ladder() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["if \$c { \$a:expr } else if \$d { \$b:expr } else { \$z:expr }"],
++        says: (s) -> AvraVoice {
++            said: "a ladder of three answers is nested `if`s",
++            help: "`when { ${s.text("c")} -> ${s.text("a")}, ${s.text("d")} -> ${s.text("b")}, _ -> ${s.text("z")} }`",
++        },
++        finds: ["let v = if a { 1 } else if b { 2 } else { 3 }"],
++        keeps: [
++            "let v = if a { x } else { y }",
++            "if a { let q = 1 } else if b { y } else { z }",
++            "if a { q = 1 } else if b { q = 2 } else { q = 3 }",
++        ],
++    }
++}
++
++/// A fn held in a field, bound to a name only so it can be called.
++@idiom("compiler")
++fn fn_field_pinned() -> AvraIdiom {
++    AvraIdiom {
++        of: "block",
++        patterns: ["{\n\$head...\nlet \$f:ident = \$subject:postfix.\$field:word\n\$f:postfix(\$args...)\n}"],
++        points: "f",
++        says: (s) -> AvraVoice {
++            said: "`${s.text("f")}` is bound only to be called",
++            help: "call the field where it is read: `(${s.text("subject")}.${s.text("field")})(${s.text("args")})`",
++        },
++        finds: ["fn g(x: int) -> int {\n    let f = self.f\n    f(x)\n}"],
++        keeps: [
++            "fn g(x: int) -> int {\n    let f = self.f\n    f(x)\n    f(y)\n}",
++            "fn g(x: int) -> int {\n    let f = self.f\n    h(f)\n}",
++            "fn g(x: int) -> int {\n    let f = pick()\n    f(x)\n}",
++        ],
++    }
++}
++
++/// A push held open across a stretch of work until a later pop: a way out between them leaves it pushed.
++@idiom("compiler")
++fn bracket_ritual() -> AvraIdiom {
++    AvraIdiom {
++        of: "block",
++        patterns: ["{\n\$head...\n\$v:postfix.push(\$x)\n\$rest...\n}"],
++        points: "v",
++        holds: (s) -> s.holds("rest", s.words("v").concat([".", "pop", "("])),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("v")}` is pushed here and popped further on — a way out between them leaves it pushed",
++            help: "give the push, the work and the pop to one fn taking the work as a block",
++        },
++        finds: [
++            "fn f() {\n    self.open.push(1)\n    g()\n    let _ = self.open.pop()\n}",
++            "fn f() {\n    a.push(1)\n    b.push(2)\n    let _ = b.pop()\n}",
++        ],
++        keeps: [
++            "fn f() {\n    self.open.push(1)\n    let _ = self.shut.pop()\n}",
++            "fn f() {\n    let _ = self.open.pop()\n    self.open.push(1)\n}",
++        ],
++    }
++}
++
++/// The engine chosen where a question may already be worked: the engine working one wins over it.
++@idiom("compiler")
++fn engine_context_set() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["ctx engine = \$e"],
++        parts: [AvraPart.Package],
++        says: (s) -> AvraVoice {
++            said: "the `engine` context is set here, where a question may already be worked: the engine working one wins over it",
++            help: "ask through `${s.text("e")}.answering(() -> …)`; an entry that chooses the engine before any question carries `// LICENSED compiler.engine_context_set: <why>`",
++        },
++        finds: ["fn f() {\n    ctx engine = made()\n    g()\n}"],
++        keeps: ["let e = in_force()", "fn f() {\n    ctx store = s\n    g()\n}"],
++    }
++}
++
++/// The same call made on both sides of an `&&` or an `||`.
++@idiom("compiler")
++fn repeated_projection() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$a:postfix && \$a:postfix", "\$a:postfix || \$a:postfix"],
++        parts: [AvraPart.Package],
++        holds: (s) -> s.words("a").last() == ")" && s.words("a").contains("."),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("a")}` is worked out twice",
++            help: "bind it once and read the name",
++        },
++        finds: ["let ok = cx.shape_at(e) && cx.shape_at(e)"],
++        keeps: ["let ok = cx.shape_at(e) && cx.shape_at(other)", "let ok = a && a"],
++    }
++}
++
++/// What a cell holds read out, written through and stored back: the whole of it is copied each time.
++@idiom("compiler")
++fn cell_get_copy() -> AvraIdiom {
++    AvraIdiom {
++        of: "block",
++        patterns: ["", ": \$ty:ty"]
++            .map(
++                (typed) -> "{\n\$head...\nmut \$t:ident${typed} = \$c:postfix.get()\n\$body...\n\$c:postfix.set(\$t:postfix)\n\$rest...\n}",
++            ),
++        points: "c",
++        holds: (s) -> s.writes("body", s.text("t"), WRITES) &&
++            !s.holds("body", s.words("c").concat([".", "set", "("])),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("c")}` is read out, written through `${s.text("t")}` and stored back — all it holds is copied each time",
++            help: "write in place through the cell's own verb: `${s.text("c")}.push(…)`, `.set_at(…)`, `.put(…)`",
++        },
++        finds: [
++            "fn f() {\n    mut t = c.get()\n    t.push(1)\n    c.set(t)\n}",
++            "fn f() {\n    mut t: List<int> = self.c.get()\n    let _ = t.pop()\n    self.c.set(t)\n    g()\n}",
++            "fn f() {\n    mut t = c.get()\n    t.n = 2\n    c.set(t)\n}",
++        ],
++        keeps: [
++            "fn f() {\n    mut t = c.get()\n    c.set(t with { cells: [] })\n    t.push(1)\n    c.set(t)\n}",
++            "fn f() {\n    mut t = c.get()\n    c.set(t)\n}",
++            "fn f() {\n    mut t = a.get()\n    t.push(1)\n    b.set(t)\n}",
++        ],
++    }
++}
++
++/// The verbs that write a value in place.
++const WRITES: List<string> = [
++    "push",
++    "set_at",
++    "set",
++    "put",
++    "grow",
++    "grow_to",
++    "pop",
++    "keep",
++    "extend",
++]
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 52b0ceceea..5820a9a0f0 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -45,7 +45,7 @@ use meta_literal.{
+     site_literal,
+     site_types,
+ }
+-use package.{AvraPackage, AvraPart, part_of, parts_at}
++use package.{AvraPackage, AvraPart, part_of}
+ use types.{PRELUDE, module_of}
+ use walks.{walked}
+ 
+@@ -191,29 +191,28 @@ impl AvraPackage {
+     @question
+     fn made(file: AvraSourceFile) -> List<AvraGenerated> { self.asks(file).map(it.ask.made()) }
+ 
+-    /// The generators every file the program whose entry is this package's file at `entry` reads asks, worked out at
+-    /// once before any companion is read: asks are read from written files alone, so all are known first.
+-    fn made_ahead(entry: string) {
++    /// The generators every file a reader of the parts `parts` of this package reads asks, worked out at once before any
++    /// companion is read: asks are read from written files alone, so all are known first.
++    fn made_ahead(parts: List<AvraPart>) {
+         generated_ahead(
+-            [a.ask for p in self.reached_written(entry) for f in self.written_read(p, entry) for a in AvraPackage { name: p }.asks(f)],
++            [a.ask for p in self.reached_written(parts) for f in self.written_read(p, parts) for a in AvraPackage { name: p }.asks(f)],
+         )
+     }
+ 
+-    /// Each package the program whose entry is this package's file at `entry` reads, the prelude among them, reached
++    /// Each package a reader of the parts `parts` of this package reads, the prelude among them, reached
+     /// through the imports of the written files it reads of each.
+-    fn reached_written(entry: string) -> List<string> {
++    fn reached_written(parts: List<AvraPart>) -> List<string> {
+         walked(
+             [self.name, PRELUDE],
+-            (p) -> AvraPackage { name: p }.packages_imported(self.written_read(p, entry)),
++            (p) -> AvraPackage { name: p }.packages_imported(self.written_read(p, parts)),
+         )
+             .keys()
+     }
+ 
+-    /// The written files the program whose entry is this package's file at `entry` reads of the package `p`: the parts
+-    /// the entry reads of this one, another's files outside its tests.
+-    fn written_read(p: string, entry: string) -> List<AvraSourceFile> {
+-        let parts = if p == self.name { parts_at(entry) } else { [AvraPart.Package] }
+-        [f for part in parts for f in AvraPackage { name: p }.written_in(part)]
++    /// The written files a reader of the parts `parts` of this package reads of the package `p`: those parts of this one,
++    /// another's files outside its tests.
++    fn written_read(p: string, parts: List<AvraPart>) -> List<AvraSourceFile> {
++        [f for part in if p == self.name { parts } else { [AvraPart.Package] } for f in AvraPackage { name: p }.written_in(part)]
+     }
+ 
+     /// What this package's written files hold, as one print: it moves where a text or a path of them does.
+diff --git a/packages/std-avra/src/growth.av b/packages/std-avra/src/growth.av
+new file mode 100644
+index 0000000000..94cf5a1543
+--- /dev/null
++++ b/packages/std-avra/src/growth.av
+@@ -0,0 +1,76 @@
++//! THE IDIOMS OF GROWTH: code whose cost grows with the square of what it holds, where one written way grows with it.
++use idioms.{AvraIdiom, idiom}
++use items.{AvraVoice}
++
++/// A list or bytes grown by assigning its own `concat` back, where the copy is real: through a place — a field, an element
++/// — or with the list read again to say what is added. A local grown by anything else is written in place by the compiler.
++@idiom("compiler")
++fn concat_regrown() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$xs:postfix = \$xs:postfix.concat(\$more)"],
++        holds: (s) -> !s.lone("xs") || s.reads("more", "xs") && s.words("more") != s.words("xs"),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("xs")}` is grown by a copy of itself — every element already held is copied again each time",
++            help: "grow a list in place with `${s.text("xs")}.extend(…)` or `${s.text("xs")}.push(…)`; grow bytes in a local and store it once",
++        },
++        finds: [
++            "self.held = self.held.concat([x])",
++            "held[i] = held[i].concat(\n    ys,\n)",
++            "xs = xs.concat([xs.length])",
++        ],
++        keeps: [
++            "xs = xs.concat(ys)",
++            "xs = xs.concat(r.xs)",
++            "xs = xs.concat(xs)",
++            "self.xs = self.ys.concat(self.xs)",
++            "let zs = self.xs.concat(ys)",
++            "self.xs = self.xs.concat(ys).take(2)",
++        ],
++    }
++}
++
++/// A map's bucket appended to by rebuilding it: filling one key with n values copies n² elements.
++@idiom("compiler")
++fn bucket_regrown() -> AvraIdiom {
++    AvraIdiom {
++        patterns: [
++            "\$m:postfix.set(\$k, (\$m:postfix.get(\$j) ?? []).concat(\$v))",
++            "\$m:postfix.put(\$k, (\$m:postfix.get(\$j) ?? []).concat(\$v))",
++        ],
++        says: (s) -> AvraVoice {
++            said: "a bucket of `${s.text("m")}` is copied whole to append to it — every append copies every value the key already holds",
++            help: "gather each key's values first and set its bucket once",
++        },
++        finds: [
++            "m.set(k, (m.get(k) ?? []).concat(v))",
++            "self.by.put(k, (self.by.get(k) ?? []).concat([v]))",
++            "m.set(\n    k,\n    (m.get(k) ?? []).concat(v),\n)",
++        ],
++        keeps: ["m.set(k, (n.get(k) ?? []).concat(v))", "m.set(k, [v])"],
++    }
++}
++
++/// Distinct values found by asking each element's first position: the list is walked once per element. The position is
++/// compared with the walk's own — with any other value it is a search for one element, which is one walk.
++@idiom("compiler")
++fn distinct_by_position() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["\$xs:postfix.index_of(\$x) == \$i"],
++        holds: (s) -> s.walked("i"),
++        says: (s) -> AvraVoice {
++            said: "each element of `${s.text("xs")}` is searched for its first position — the list is walked once per element",
++            help: "`${s.text("xs")}.distinct()` keeps the first of each in one walk, and `distinct_by` the first of each key",
++        },
++        finds: [
++            "let ys = [x for i, x in xs if xs.index_of(x) == i]",
++            "let ys = [xs[i] for i in 0..xs.length if xs.index_of(xs[i]) == i && i > 0]",
++            "for i, x in xs { if self.names.index_of(x) == i { out.push(x) } }",
++        ],
++        keeps: [
++            "let at = s.index_of(x) == 0",
++            "let gone = [x for i, x in xs if ys.index_of(x) == -1]",
++            "fn f(xs: List<int>, i: int) -> bool { xs.index_of(3) == i }",
++            "let ys = [x for i, x in xs if xs.index_of(x) == i + 1]",
++        ],
++    }
++}
+diff --git a/packages/std-avra/src/idioms.av b/packages/std-avra/src/idioms.av
+new file mode 100644
+index 0000000000..12aeae32d0
+--- /dev/null
++++ b/packages/std-avra/src/idioms.av
+@@ -0,0 +1,353 @@
++//! IDIOMS: a shape of code there is a better way to write, as data — the patterns it is written by, when one that matches
++//! is it, and what is said of it. Each is an `@idiom` fn, gathered by `collect` wherever it stands, and every one is tried
++//! in one walk of an item's tree, each at the nodes of its own kind alone. What an item holds is read from the item's text
++//! and nothing else, where it stands in the item, so an edit above it asks it nothing.
++use @std.engine.encoding.{Encoded}
++use @std.meta.{Annotation, Named}
++use @std.syntax.{SyntaxOccurrence, SyntaxPatternText, SyntaxPatterns, SyntaxResolved, SyntaxTree}
++use @std.text.{LineStarts, line_starts}
++use avra.{AVRA, WALKS_ROLE}
++use items.{AvraSpan, AvraVoice, avra_lowering, avra_span}
++use lowers.{played}
++use names.{AVRA_SCOPING}
++use package.{AvraPart, part_of}
++
++/// Marks a fn as an idiom of the group `_group`, named by the fn's own name.
++export fn idiom(_f: Named, _group: string) {}
++
++/// An idiom, named: the group it is filed in and its own name, as a licence and a baseline cite it.
++@Encoded
++export type AvraIdiomName = { group: string, name: string }
++
++impl AvraIdiomName {
++    fn spelled() -> string { "${self.group}.${self.name}" }
++}
++
++/// An idiom: each pattern it is written by, a template whose holes name what it reads; whether a match is it; what is said
++/// of one; and the code that shows it — each of `finds` holds it, none of `keeps` does.
++export type AvraIdiom = {
++    patterns: List<string>,
++    /// The rule its patterns are read as; the language's start where it names none.
++    of: string? = null,
++    says: fn(AvraIdiomSite) -> AvraVoice,
++    holds: fn(AvraIdiomSite) -> bool = (_s) -> true,
++    /// What one is known by among its file's: what `among` looks for it by.
++    keys: fn(AvraIdiomSite) -> List<string> = (_s) -> [],
++    /// What else of its file decides whether one is it, each read from the item it stands in.
++    beside: List<AvraEvidence> = [],
++    /// Whether one is it among what its file holds: asked of the rows its items answer, never of their trees.
++    among: fn(AvraIdiomFound, AvraIdiomFile) -> bool = (_f, _file) -> true,
++    /// Texts one of which an item holds wherever one may stand: an item with none of them is not walked for it.
++    any: List<string> = [],
++    /// The hole whose place one is said at; where the whole pattern stands, for none.
++    points: string? = null,
++    /// The parts of a package it is looked for in.
++    parts: List<AvraPart> = [AvraPart.Package, AvraPart.Tests],
++    finds: List<string> = [],
++    keeps: List<string> = [],
++}
++
++/// What an idiom is judged beside: the patterns it is written by, the rule they are read as, and what each place they
++/// stand is known by.
++export type AvraEvidence = {
++    name: AvraEvidenceName,
++    patterns: List<string>,
++    of: string? = null,
++    any: List<string> = [],
++    keys: fn(AvraIdiomSite) -> List<string>,
++}
++
++/// The name an idiom reads its evidence by; its own finds go by none.
++export alias AvraEvidenceName = string
++
++/// Where an idiom's pattern stands in a tree.
++export type AvraIdiomSite = { tree: SyntaxTree, at: SyntaxOccurrence }
++
++impl AvraIdiomSite {
++    /// The code the hole `hole` stands for, as written.
++    fn text(hole: string) -> string {
++        let span? = self.tree.span_over(self.held(hole)) else { return "" }
++        self.tree.text.substring(span.from, span.to)
++    }
++
++    /// The tokens the hole `hole` stands for, each by its text.
++    fn words(hole: string) -> List<string> { self.tree.tokens_of(self.held(hole)) }
++
++    /// Whether the hole `hole` is one token: a name, a number, `self`.
++    fn lone(hole: string) -> bool { self.words(hole).length == 1 }
++
++    /// Whether the hole `hole` holds what `other` stands for as a whole, never as a member's name: `r.xs` reads no `xs`.
++    fn reads(hole: string, other: string) -> bool { self.holds(hole, self.words(other)) }
++
++    /// Whether the hole `hole` holds the tokens `run`, one after another and no member of what stands before them.
++    fn holds(hole: string, run: List<string>) -> bool {
++        let words = self.words(hole)
++        !run.is_empty() &&
++            (0..words.length - run.length + 1)
++                .any(
++                    (i) -> (i == 0 || words[i - 1] != "." && words[i - 1] != "?.") &&
++                        (0..run.length).all((k) -> words[i + k] == run[k]),
++                )
++    }
++
++    /// Whether the hole `hole` hands the name `name` to a call inside it: the name stands within a call's parentheses.
++    fn hands(hole: string, name: string) -> bool {
++        mut calls: List<bool> = []
++        mut before = ""
++        for w in self.words(hole) {
++            if w == name && before != "." && calls.any(it) { return true }
++            if w == "(" { calls.push(called(before)) }
++            if w == ")" { let _ = calls.pop() }
++            before = w
++        }
++        false
++    }
++
++    /// Whether the hole `hole` writes through the name `name`: calls a verb of `verbs` on it, or sets a place of it.
++    fn writes(hole: string, name: string, verbs: List<string>) -> bool {
++        let words = self.words(hole)
++        (0..words.length)
++            .any(
++                (i) -> words[i] == name &&
++                    (i == 0 || words[i - 1] != ".") &&
++                    words.get(i + 1) == "." &&
++                    (verbs.contains(words.get(i + 2) ?? "") && words.get(i + 3) == "(" ||
++                        words.get(i + 3) == "="),
++            )
++    }
++
++    /// The names the text the hole `hole` is reads alone in a hole of its own: `"${a}-${b.c}"` reads `a`.
++    fn spliced(hole: string) -> List<string> {
++        [w[0] for e in self.held(hole) for n in self.tree.nodes_in(self.innermost(e)) for w in [self.tree.tokens_of([n])] if w.length == 1]
++    }
++
++    /// The node all of `e` is, however many stand around it alone.
++    fn innermost(e: int) -> int {
++        mut at = e
++        while true {
++            let inner = self.tree.nodes_in(at)
++            if inner.length != 1 ||
++                self.tree.tokens_of(inner).length != self.tree.tokens_of([at]).length { return at }
++            at = inner[0]
++        }
++        at
++    }
++
++    /// The entries the hole `hole` binds.
++    fn held(hole: string) -> List<int> { self.at.bound.get(hole) ?? [] }
++
++    /// Whether the hole `hole` is a name a walk binds — `for i, x in xs`, as a loop or in a list — and nothing more.
++    fn walked(hole: string) -> bool {
++        let spans = self.tree.span_over(self.held(hole))
++        self
++            .tree
++            .resolved(AVRA_SCOPING)
++            .any(
++                (r: SyntaxResolved) -> self.tree.span_of(r.reference.at) == spans &&
++                    r.definition >= 0 &&
++                    played(
++                        self.tree,
++                        avra_lowering(),
++                        self.tree.around(r.definition) ?? r.definition,
++                        WALKS_ROLE,
++                    ),
++            )
++    }
++}
++
++/// Whether a `(` after the token `before` opens a call's arguments, rather than a group.
++fn called(before: string) -> bool {
++    let b = before.bytes()
++    if b.is_empty() { return false }
++    let last = b.at(b.length - 1)
++    last == 41 ||
++        last == 93 ||
++        last == 95 ||
++        last >= 48 && last <= 57 ||
++        last >= 65 && last <= 90 ||
++        last >= 97 && last <= 122
++}
++
++/// An idiom found: which, where it stands in the text read, its line there, what is said, and whether a licence above the
++/// line holds it.
++@Encoded
++export type AvraIdiomFound = {
++    idiom: AvraIdiomName,
++    span: AvraSpan,
++    line: string,
++    voice: AvraVoice,
++    licensed: bool,
++    keys: List<string> = [],
++}
++
++/// What a row is found by in its file: the idiom it is of, the evidence it is, and the key it is known by.
++@Encoded
++export type AvraIdiomKey = { idiom: AvraIdiomName, evidence: AvraEvidenceName, key: string }
++
++/// A place an item holds something an idiom is judged by among its file's.
++@Encoded
++export type AvraIdiomRow = { key: AvraIdiomKey, span: AvraSpan }
++
++/// What an item answers: each place an idiom may stand, and the rows its file judges them by.
++@Encoded
++export type AvraIdiomRows = { found: List<AvraIdiomFound>, rows: List<AvraIdiomRow> }
++
++impl AvraIdiomRows {
++    /// These where the text they were read in begins at `from`.
++    fn moved(from: int) -> AvraIdiomRows {
++        AvraIdiomRows {
++            found: self.found.map(it.moved(from)),
++            rows: self
++                .rows
++                .map(
++                    (r) -> r with { span: AvraSpan { from: r.span.from + from, to: r.span.to + from } },
++                ),
++        }
++    }
++}
++
++/// A file as an idiom is judged in it: its path in its package, and its items' rows, each by what it is found by.
++export type AvraIdiomFile = { path: string, rows: Map<AvraIdiomKey, List<AvraSpan>> }
++
++impl AvraIdiomFile {
++    /// Where the file holds what `key` names as the evidence `evidence` of the idiom of `f`.
++    fn places(f: AvraIdiomFound, evidence: AvraEvidenceName, key: string) -> List<AvraSpan> {
++        self.rows.get(AvraIdiomKey { idiom: f.idiom, evidence: evidence, key: key }) ?? []
++    }
++
++    /// Whether the file holds it anywhere.
++    fn has(f: AvraIdiomFound, evidence: AvraEvidenceName, key: string) -> bool { !self.places(f, evidence, key).is_empty() }
++
++    /// Whether the file holds it apart from where `f` stands.
++    fn elsewhere(f: AvraIdiomFound, evidence: AvraEvidenceName, key: string) -> bool { self.places(f, evidence, key).any((s) -> s.to <= f.span.from || f.span.to <= s.from) }
++}
++
++impl AvraIdiomFound {
++    /// It where the text it was read in begins at `from`.
++    fn moved(from: int) -> AvraIdiomFound { self with { span: AvraSpan { from: self.span.from + from, to: self.span.to + from } } }
++}
++
++/// An idiom as `collect` lists it: its name, its mark, and the fn that makes it.
++type AvraIdiomListed = { name: string, mark: Annotation, made: fn() -> AvraIdiom }
++
++collect listed: List<AvraIdiomListed> = @idiom in closure as AvraIdiomListed { name: it.name, mark: it.mark, made: it } by it.name
++
++/// An idiom and its name.
++export type AvraIdiomNamed = { name: AvraIdiomName, of: AvraIdiom }
++
++/// Whose a pattern is: an idiom by its place, and the evidence of it the pattern writes — none for the idiom's own.
++type AvraPatternOwner = { idiom: int, evidence: AvraEvidence? = null, text: SyntaxPatternText }
++
++/// Every idiom, and their patterns as one table: the pattern `p` is `owners[p]`'s.
++export type AvraIdioms = { each: List<AvraIdiomNamed>, owners: List<AvraPatternOwner>, patterns: SyntaxPatterns }
++
++/// Every idiom the compiler carries, their patterns read once a run.
++export once fn avra_idioms() -> AvraIdioms {
++    let each = [AvraIdiomNamed { name: AvraIdiomName { group: l.mark.args[0], name: l.name }, of: (l.made)() } for l in listed]
++    let owners = [AvraPatternOwner { idiom: i, text: SyntaxPatternText { text: p, of: n.of.of, any: n.of.any } } for i, n in each for p in n.of.patterns]
++        .concat(
++            [AvraPatternOwner {
++                idiom: i,
++                evidence: v,
++                text: SyntaxPatternText { text: p, of: v.of, any: v.any },
++            } for i, n in each for v in n.of.beside for p in v.patterns],
++        )
++    AvraIdioms { each: each, owners: owners, patterns: AVRA.patterns(owners.map(it.text)) }
++}
++
++impl AvraIdioms {
++    /// What the item `tree` answers, in the order the one walk of it meets them: each idiom that may stand in it, and the
++    /// rows its file judges them by.
++    fn found(tree: SyntaxTree) -> AvraIdiomRows {
++        let met = AVRA.occurrences(tree, self.patterns)
++        mut found: List<AvraIdiomFound> = []
++        mut rows: List<AvraIdiomRow> = []
++        if met.is_empty() { return AvraIdiomRows { found: found, rows: rows } }
++        let lines = line_starts(tree.text)
++        for o in met {
++            let owner = self.owners[o.pattern]
++            let n = self.each[owner.idiom]
++            let s = AvraIdiomSite { tree: tree, at: o }
++            if owner.evidence != null {
++                rows
++                    .extend(
++                        rowed(
++                            n.name,
++                            owner.evidence!.name,
++                            (owner.evidence!.keys)(s),
++                            avra_span(tree.span_over(o.held)),
++                        ),
++                    )
++            } else if (n.of.holds)(s) {
++                let f = self.said(n, s, lines)
++                rows.extend(rowed(n.name, ITSELF, f.keys, f.span))
++                found.push(f)
++            }
++        }
++        AvraIdiomRows { found: found, rows: rows }
++    }
++
++    /// The idioms that stand in the file at `path` in its package, `items` what each of its items answered, where it
++    /// stands in the file.
++    fn judged(items: List<AvraIdiomRows>, path: string) -> List<AvraIdiomFound> {
++        let file = AvraIdiomFile {
++            path: path,
++            rows: items.flat_map(it.rows).grouped_by(it.key).map_values((rs) -> rs.map(it.span)),
++        }
++        let part = part_of(path)
++        [f for i in items for f in i.found for n in [self.each.find(it.name == f.idiom)!] if n.of.parts.contains(part) && (n.of.among)(f, file)]
++    }
++
++    /// The idiom `n` found at `s`, the lines of its text starting at `lines`.
++    fn said(n: AvraIdiomNamed, s: AvraIdiomSite, lines: LineStarts) -> AvraIdiomFound {
++        let span = avra_span(
++            s.tree.span_over(if n.of.points == null { s.at.held } else { s.held(n.of.points!) }),
++        )
++        let line = lines.line_of(span.from)
++        AvraIdiomFound {
++            idiom: n.name,
++            span: span,
++            line: line_text(s.tree.text, lines, line),
++            voice: (n.of.says)(s),
++            licensed: licensed(s.tree.text, lines, line, n.name) ||
++                licensed(
++                    s.tree.text,
++                    lines,
++                    lines.line_of(avra_span(s.tree.span_over(s.at.held)).from),
++                    n.name,
++                ),
++            keys: (n.of.keys)(s),
++        }
++    }
++}
++
++/// The evidence an idiom's own finds are to one another.
++export const ITSELF: AvraEvidenceName = ""
++
++/// A row for each of `keys` of the evidence `evidence` of the idiom `idiom`, standing at `span`.
++fn rowed(idiom: AvraIdiomName, evidence: AvraEvidenceName, keys: List<string>, span: AvraSpan) -> List<
++    AvraIdiomRow,
++> {
++    [AvraIdiomRow { key: AvraIdiomKey { idiom: idiom, evidence: evidence, key: k }, span: span } for k in keys]
++}
++
++/// The line `line` of `text`, its indent and its end left out.
++fn line_text(text: string, lines: LineStarts, line: int) -> string { text.substring(lines.starts[line], lines.starts.get(line + 1) ?? text.length).trim() }
++
++/// Whether the run of licences above the line `line` of `text` holds one for `name`: `// LICENSED <name>: <reason>`, the
++/// reason written. A line that is no licence ends the run.
++fn licensed(text: string, lines: LineStarts, line: int, name: AvraIdiomName) -> bool {
++    let cited = "${LICENCE}${name.spelled()}:"
++    mut above = line - 1
++    while above >= 0 {
++        let written = line_text(text, lines, above)
++        // LICENSED compiler.marker_spliced: a licence is a comment, which nothing but its words tells
++        if !written.starts_with(LICENCE) { return false }
++        if written.starts_with(cited) && written.length > cited.length { return true }
++        above = above - 1
++    }
++    false
++}
++
++/// What a licence begins with.
++const LICENCE: string = "// LICENSED "
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 44e686ab7e..a1e65fd997 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -3938,7 +3938,11 @@ impl AvraLowering {
+     fn filed_keys(written: SyntaxType) -> MapKeys? {
+         let key? = self.key_layout(written) else { return null }
+         let keys? = key.map_keys() else { return null }
+-        if key.lone() { keys } else if key.words_only() { MapKeys.Plain } else { MapKeys.Cells }
++        when {
++            key.lone() -> keys
++            key.words_only() -> MapKeys.Plain
++            _ -> MapKeys.Cells
++        }
+     }
+ 
+     /// The layout of the keys of a map of the type `written`; none where the key has none.
+@@ -4530,12 +4534,10 @@ impl AvraLowering {
+     /// computed there, or a binding of this definition's own — a host's row, or the fn declared under the name.
+     fn fn_callee(at: AvraStepAt) -> AvraResolved {
+         let name = self.text_of(at.node)
+-        let callee = if at.held || !self.names_only(at.node) || self.binds(at.node) {
+-            AvraCallee.Closure
+-        } else if self.hosts.contains(name) {
+-            AvraCallee.Row(name)
+-        } else {
+-            AvraCallee.Defined(self.named(name))
++        let callee = when {
++            at.held || !self.names_only(at.node) || self.binds(at.node) -> AvraCallee.Closure
++            self.hosts.contains(name) -> AvraCallee.Row(name)
++            _ -> AvraCallee.Defined(self.named(name))
+         }
+         AvraResolved { on: .Named, callee: .Ok(callee) }
+     }
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index befd1ce886..8817f7ecb2 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -34,6 +34,7 @@ use avra.{
+ use tabled.{table_rule, tabled_at}
+ use worded.{REF, action_key, expanded_fill, grammar_read, worded_at, worded_rule}
+ use @std.relation.engine.{list_cell}
++use @std.text.{line_starts}
+ use @std.toml.{TomlValue, parse_toml, toml_field, toml_text}
+ use lowers.{
+     AvraFold,
+@@ -121,9 +122,11 @@ use items.{
+     voiced_at,
+     parsed_file,
+     read_tree,
++    rendered,
+ }
++use idioms.{AvraIdiomFound, AvraIdiomRows, avra_idioms}
+ use layouts.{LIST}
+-use names.{AVRA_SCOPING, OWNED, names_said}
++use names.{AVRA_SCOPING, OWNED}
+ use walks.{walked}
+ use types.{
+     directory_of,
+@@ -848,29 +851,12 @@ impl AvraPackage {
+         self.listed().filter(module_dir(it.path(), root) == module_dir(file.path(), root))
+     }
+ 
+-    /// Every law the package's files break: each error they hold, and each law their declarations, imports and names
+-    /// break.
+-    @question
+-    fn refused() -> List<AvraRefusal> {
+-        [r for f in 0..self.sources().length for r in self.unread_refused(f)].concat(self.laws())
+-    }
+-
+-    /// Every law the package's declarations, imports and names break.
+-    fn laws() -> List<AvraRefusal> {
+-        self
+-            .declared_laws()
+-            .concat([r for f in 0..self.sources().length for r in self.names_refused(f)])
+-    }
+-
+     /// What the package's files declare, each read as its marks leave it.
+     fn declarations() -> AvraDeclarations {
+         let s = self.sources()
+         declarations_of(s, s.map(self.marked))
+     }
+ 
+-    /// Every law the package's declarations and imports break: what its names break, a program says as it types them.
+-    fn declared_laws() -> List<AvraRefusal> { self.written_laws().concat(self.generators_refused([AvraPart.Package, AvraPart.Tests])) }
+-
+     /// Every law the package's written declarations and imports break: each but what its generators could not make.
+     fn written_laws() -> List<AvraRefusal> {
+         let s = self.sources()
+@@ -903,8 +889,10 @@ impl AvraPackage {
+         [refusal_at(f, at, orphaned(fill!.trait_name, ty!)) for f, p in self.sources() for s in [self.surface(p)] for at, face in s.faces for fill in [face.fills] if fill != null for ty in [fill!.receiver.head()?.plain()] if ty != null && foreign(s, fill!.trait_name) && foreign(s, ty!)]
+     }
+ 
+-    /// Every law the package's written declarations and imports break, said at the item that breaks it.
+-    fn laws_placed() -> List<AvraPlacedSaid> { self.said_at_items(self.written_laws()) }
++    /// Every law the package's written declarations and imports break, said at the item that breaks it, and each host fn its
++    /// files leave apart.
++    @question
++    fn laws_placed() -> List<AvraPlacedSaid> { self.hosts_apart().concat(self.said_at_items(self.written_laws())) }
+ 
+     /// The refusals `rs`, each said at the item that breaks it.
+     fn said_at_items(rs: List<AvraRefusal>) -> List<AvraPlacedSaid> {
+@@ -916,36 +904,63 @@ impl AvraPackage {
+         } for r in rs]
+     }
+ 
+-    /// Everything this package's files are refused, said where it stands: what they do not read, each law they break,
+-    /// and each place they hold two types that cannot be one.
++    /// Everything this package is refused, said where it stands: each law it breaks, each generator that could not run, and
++    /// what each of its files is refused.
+     fn checked() -> List<AvraPlacedSaid> {
+         self
+-            .unread_placed()
+-            .concat(self.said_at_items(self.laws()))
+-            .concat(self.typed_placed(self.sources()))
++            .laws_placed()
++            .concat(self.unmade_placed([AvraPart.Package, AvraPart.Tests]))
++            .concat(self.refused_in(self.sources()))
++    }
++
++    /// This package judged, as one kept answer: what it is refused, and the idioms its written files hold.
++    @question
++    fn verdict() -> AvraChecked {
++        in_force()
++            .vouched(
++                () -> {
++                    self.made_ahead([AvraPart.Package, AvraPart.Tests])
++                    true
++                },
++            )
++        AvraChecked {
++            said: self.checked(),
++            idioms: [AvraPlacedIdiom { file: self.in_package(f), found: i } for f in self.listed() for i in self.idioms(f) if !i.licensed],
++            files: self.sources().length,
++            unbroken: self.unbroken(),
++        }
+     }
+ 
++    /// The idioms the file `file` holds, each where it stands in the file.
++    @question
++    fn idioms(file: AvraSourceFile) -> List<AvraIdiomFound> {
++        let words = self.words(file)
++        avra_idioms()
++            .judged(
++                [self.item_idioms(t, words).moved(at) for at, t in self.item_texts(file, words)],
++                file.path(),
++            )
++    }
++
++    /// The idioms the item written `text` holds, read with the block words `words`, each where it stands in the item:
++    /// kept by its text, wherever it stands.
++    @question
++    fn item_idioms(text: string, words: List<string>) -> AvraIdiomRows { avra_idioms().found(self.item_tree(text, words)) }
++
+     /// The files of the program whose entry is the written file `entry` that are its own source: every written file of
+     /// its package's library, and the entry — a test beside it is a program of its own, and what a generator makes of a
+     /// file is the generator's, said where it is reached.
+     fn own_sources(entry: AvraSourceFile) -> List<AvraSourceFile> { [f for f in self.listed() if !in_tests(f.path()) || f == entry] }
+ 
+-    /// What the program whose entry is the written file `entry` is refused for in its own source, read or not: each
+-    /// definition of it standing alone, held to the gate lowering holds a definition to before it lowers it — a name it
+-    /// reads that nothing defines, a context none declares, each mistake typing finds.
+-    fn own_refused(entry: AvraSourceFile) -> List<AvraPlacedSaid> {
+-        [self.placed_said(f, s) for f in self.own_sources(entry) for s in self.unlowered_refused(f)]
+-    }
++    /// What the program whose entry is the written file `entry` is refused for in its own source, read or not.
++    fn own_refused(entry: AvraSourceFile) -> List<AvraPlacedSaid> { self.refused_in(self.own_sources(entry)) }
++
++    /// What each file of `files` is refused, said in it: the one fold over them.
++    fn refused_in(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> { [self.placed_said(f, s) for f in files for s in self.file_refused(f)] }
+ 
+     /// `s`, said in the file `f`.
+     fn placed_said(f: AvraSourceFile, s: AvraSaid) -> AvraPlacedSaid { AvraPlacedSaid { file: self.in_package(f), voice: s.voice, span: s.span } }
+ 
+-    /// Each mistake typing finds in the files `files` of this package, said where it stands — in a definition anything
+-    /// reaches or not.
+-    fn typed_placed(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> {
+-        [self.placed_said(f, s) for f in files for s in self.mistyped(f)]
+-    }
+-
+     /// How many of this package's files read unbroken.
+     fn unbroken() -> int { self.sources().filter((p) -> self.unread(p).is_empty()).length }
+ 
+@@ -1252,12 +1267,15 @@ impl AvraPackage {
+         }
+     }
+ 
++    /// The fn `symbol` names, as this package reads it: where a walk of what it reaches begins.
++    fn reach(symbol: AvraSymbol) -> AvraReach { AvraReach { symbol: symbol, package: self.name } }
++
+     /// Whether the fn `symbol` names, as this package reads it, can park the running task: where its body — or a fn it
+     /// reaches — waits in a row, holds a task its frame joins, or calls a value of fn type.
+     @least
+     fn parks(symbol: AvraSymbol) -> bool {
+         body_reaches(
+-            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
++            body_calls_of(self.reach(symbol)),
+             parks_here,
+             (r) -> AvraPackage { name: r.package }.parks(r.symbol),
+         )
+@@ -1270,7 +1288,7 @@ impl AvraPackage {
+     @least
+     fn reads_of(symbol: AvraSymbol, context: SyntaxHead) -> bool {
+         body_reaches(
+-            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
++            body_calls_of(self.reach(symbol)),
+             (b: AvraBodyCalls) -> reads_it_here(b, context),
+             (r: AvraReach) -> AvraPackage { name: r.package }.reads_of(r.symbol, context),
+         )
+@@ -1279,7 +1297,7 @@ impl AvraPackage {
+     @least
+     fn reads_context(symbol: AvraSymbol) -> bool {
+         body_reaches(
+-            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
++            body_calls_of(self.reach(symbol)),
+             reads_here,
+             (r) -> AvraPackage { name: r.package }.reads_context(r.symbol),
+         )
+@@ -1574,22 +1592,34 @@ impl AvraPackage {
+         definitions_of(pieces).map((d) -> self.piece(file, d.map(texts[it]), null, null))
+     }
+ 
+-    /// What each definition of the file `file` standing alone is refused before it lowers, said where it stands in the
+-    /// file.
++    /// What the file `file` is refused, each said where it stands in it: what it does not read, and what the gate lowering
++    /// holds a definition to finds in each that reads, the statements of its top level one of them. The one answer a build,
++    /// a check and an editor fold over.
+     @question
+-    fn unlowered_refused(file: AvraSourceFile) -> List<AvraSaid> {
++    fn file_refused(file: AvraSourceFile) -> List<AvraSaid> {
++        self
++            .unread(file)
++            .concat(
++                [moved_said(s, d) for d in self.gated(file) for s in self.definition_refused(file, d.texts)],
++            )
++    }
++
++    /// Each definition of the file `file` the gate holds: each item standing alone, then its top level where it has one.
++    fn gated(file: AvraSourceFile) -> List<AvraDefinition> {
+         let made = self.item_definitions(file)
+-        [moved_said(s, made[k]) for k, faces in self.item_faces(file) if faces.any((f) -> stands_alone(f.declared.kind)) for s in self.definition_refused(file, made[k].texts)]
++        let top = self.statements(file)
++        [made[k] for k, faces in self.item_faces(file) if faces.any((f) -> stands_alone(f.declared.kind))]
++            .concat([d for d in [top] if !d.texts.is_empty()])
+     }
+ 
+-    /// What the definition made of the item texts `texts` of the file `file` is refused before it lowers: the gate
+-    /// lowering holds it to, over its items as each is kept by its text and what typing them found — typed once wherever
+-    /// it stands, and kept by its texts, so an edit asks this of the definition it moved alone.
++    /// What the definition made of the item texts `texts` of the file `file` is refused before it lowers, nothing where it
++    /// does not read: the gate lowering holds it to, over its items as each is kept by its text and what typing them found
++    /// — typed once wherever it stands, and kept by its texts, so an edit asks this of the definition it moved alone.
+     @question
+     fn definition_refused(file: AvraSourceFile, texts: List<string>) -> List<AvraSaid> {
+         let words = self.words(file)
+         let t = AVRA.read_by_items(texts.join("\n"), words, (x) -> self.item_tree(x, words))
+-        if self.owner(file) != null { return unread_of(t) }
++        if self.owner(file) != null || !unread_of(t).is_empty() { return [] }
+         gate_refused(
+             t,
+             self.known(file),
+@@ -1652,18 +1682,14 @@ impl AvraPackage {
+             .built(
+                 first.lowered,
+                 self
+-                    .hosts_apart()
++                    .laws_placed()
+                     .concat(
+-                        self
+-                            .laws_placed()
+-                            .concat(
+-                                packages_in(work.homes.get())
+-                                    .flat_map((p) -> AvraPackage { name: p }.unread_placed()),
+-                            )
+-                            .filter(
+-                                (s) -> own.contains(s.file) ||
+-                                    work.reaches(first.lowered, self.in_package(entry), s),
+-                            ),
++                        packages_in(work.homes.get())
++                            .flat_map((p) -> AvraPackage { name: p }.unread_placed()),
++                    )
++                    .filter(
++                        (s) -> own.contains(s.file) ||
++                            work.reaches(first.lowered, self.in_package(entry), s),
+                     )
+                     .concat(self.own_refused(entry).filter((s) -> !work.lowered_at(s)))
+                     .concat(
+@@ -1971,37 +1997,11 @@ impl AvraPackage {
+     @question
+     fn words(file: AvraSourceFile) -> List<string> { self.imported_words(file).concat(grammars_declared(self.text(file))) }
+ 
+-    /// Each place the file `file` holds two types that cannot be one, what it sees declared known.
+-    @question
+-    fn mistyped(file: AvraSourceFile) -> List<AvraSaid> {
+-        self.typed(file).said
+-    }
+-
+-    /// Each name the package's file `f` reads that nothing defines, said at the item it stands in.
+-    @question
+-    fn names_refused(f: int) -> List<AvraRefusal> {
+-        let file = self.sources()[f]
+-        let names? = self.known(file) else { return [] }
+-        let known = names.grouped_by(it)
+-        [AvraRefusal { file: f, item: self.item_at(file, s.span), voice: s.voice } for s in names_said(self.tree(file), (name) -> known.has(name), self.aloft(file))]
+-    }
+-
+     /// Where the item `at` of the file `file` stands: the file's head where it reads no such item.
+     fn item_span(file: AvraSourceFile, at: int) -> AvraSpan {
+         [i.span for k, i in self.read(file).items if k == at].first() ?? AvraSpan { from: 0, to: 0 }
+     }
+ 
+-    /// The item of the file `file` that `s` stands in: its first where none holds it.
+-    fn item_at(file: AvraSourceFile, s: AvraSpan) -> int {
+-        self.read(file).items.find_index((i) -> i.span.from <= s.from && s.to <= i.span.to) ?? 0
+-    }
+-
+-    /// Every error the file `f` of this package holds, at its item.
+-    fn unread_refused(f: int) -> List<AvraRefusal> {
+-        let file = self.sources()[f]
+-        [AvraRefusal { file: f, item: self.item_at(file, s.span), voice: s.voice } for s in self.unread(file)]
+-    }
+-
+     /// Every error this package's library holds, said where it stands: each file and companion outside its tests,
+     /// which are programs of their own.
+     fn unread_placed() -> List<AvraPlacedSaid> {
+@@ -2333,11 +2333,37 @@ fn defined_twice(symbol: string, file: AvraSourceFile) -> AvraVoice {
+ impl AvraPackageFile {
+     /// Its text: as written, or as its file's annotations make it; none where it cannot be read.
+     fn text() -> string? { AvraPackage { name: self.package }.text_of(self.file) }
++
++    /// Where it lies in its package.
++    fn location() -> EngineLocation { AvraPackage { name: self.package }.file(self.file.path()) }
++
++    /// Where its byte `from` stands, as a reader is shown it: it, and the line counted from 1.
++    fn line_shown(from: int) -> string { "${self.shown()}:${line_starts(self.text() ?? "").place_of(from).line}" }
+ }
+ 
+ /// A refusal standing in a file rather than at a place in it.
++@Encoded
+ export type AvraPlacedSaid = { file: AvraPackageFile, voice: AvraVoice, span: AvraSpan = AvraSpan { from: 0, to: 0 } }
+ 
++impl AvraPlacedSaid {
++    /// What is said, after where it stands.
++    fn shown() -> string { "${self.file.line_shown(self.span.from)}: ${rendered(self.voice)}" }
++}
++
++/// An idiom found in a file of a package.
++@Encoded
++export type AvraPlacedIdiom = { file: AvraPackageFile, found: AvraIdiomFound }
++
++impl AvraPlacedIdiom {
++    /// It as it is said: the idiom's name, then its voice where it stands.
++    fn shown() -> string { "[${self.found.idiom.spelled()}] ${AvraPlacedSaid { file: self.file, voice: self.found.voice, span: self.found.span }.shown()}" }
++}
++
++/// A package judged: each refusal of it, each idiom its written files hold that no licence does, and how many files it
++/// is, how many of them read unbroken.
++@Encoded
++export type AvraChecked = { said: List<AvraPlacedSaid>, idioms: List<AvraPlacedIdiom>, files: int, unbroken: int }
++
+ /// A program being worked out: the definitions it can ask, the files its units stand in, what it has asked and
+ /// lowered, the calls its instances make of generics, and what it refuses.
+ type AvraWork = {
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index f8f8d28319..43d89e68d5 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -279,9 +279,7 @@ impl AvraPackage {
+     /// Whether the declarations, the imports and every definition of the program at `path`'s own source break no law.
+     @question
+     fn own_lawful(path: string) -> bool {
+-        self.hosts_apart().is_empty() &&
+-            self.laws_placed().is_empty() &&
+-            self.own_refused(AvraSourceFile.Written(path)).is_empty()
++        self.laws_placed().is_empty() && self.own_refused(AvraSourceFile.Written(path)).is_empty()
+     }
+ 
+     /// Whether every file of this package's library reads, and every generator the files of its parts `parts` ask ran.
+diff --git a/packages/std-avra/src/repeats.av b/packages/std-avra/src/repeats.av
+new file mode 100644
+index 0000000000..f7e02d4661
+--- /dev/null
++++ b/packages/std-avra/src/repeats.av
+@@ -0,0 +1,175 @@
++//! THE IDIOMS A WHOLE FILE DECIDES: each read from the item it stands in, and judged among the rows its file's items
++//! answer.
++use @std.engine.hash.{hash}
++use idioms.{AvraEvidence, AvraIdiom, ITSELF, idiom}
++use items.{AvraVoice}
++use package.{AvraPart}
++
++/// The text `text`, however long, as a row is known by it.
++fn print(text: string) -> string { hash(text.bytes()).spelled() }
++
++/// A sentence written out twice in one file: two copies of it part.
++@idiom("compiler")
++fn duplicated_message() -> AvraIdiom {
++    AvraIdiom {
++        of: "str",
++        patterns: ["\$s:str"],
++        parts: [AvraPart.Package],
++        holds: (s) -> s.lone("s") && sentence(s.text("s")),
++        keys: (s) -> [print(s.text("s"))],
++        among: (f, file) -> file.elsewhere(f, ITSELF, f.keys[0]),
++        says: (_s) -> AvraVoice {
++            said: "this sentence is written out again in this file",
++            help: "name it: a fn both places call, taking what differs",
++        },
++        finds: [
++            "fn f() {\n    g(\"a message long enough to be shared\")\n    h(\"a message long enough to be shared\")\n}",
++        ],
++        keeps: [
++            "let a = \"a message long enough to be shared\"",
++            "fn f() {\n    g(\"type.derive_contract_long_enough\")\n    g(\"type.derive_contract_long_enough\")\n}",
++        ],
++    }
++}
++
++/// Whether the literal `written` reads as a sentence: long, of several words, beginning small.
++fn sentence(written: string) -> bool {
++    let first = written.bytes().at(if written.length > 1 { 1 } else { 0 })
++    written.length >= SENTENCE + 2 && written.contains(" ") && first >= 97 && first <= 122
++}
++
++/// How long a text is before two of it are one sentence copied, rather than a word used twice.
++const SENTENCE: int = 20
++
++/// A record of several fields written out three times in one file, field for field: two copies may wait, a third is a fn.
++@idiom("compiler")
++fn duplicated_literal() -> AvraIdiom {
++    AvraIdiom {
++        of: "record",
++        patterns: ["\$t { \$a:word: \$x:expr, \$b:word: \$y:expr, \$more... }"],
++        parts: [AvraPart.Package],
++        keys: (s) -> [
++            print(["t", "a", "x", "b", "y", "more"].map((h) -> s.words(h).join(" ")).join("\n")),
++        ],
++        among: (f, file) -> file.places(f, ITSELF, f.keys[0]).length > 2,
++        says: (s) -> AvraVoice {
++            said: "this `${s.text("t")}` is written out three times or more in this file, field for field",
++            help: "name it: a fn that makes it, taking what differs",
++        },
++        finds: [
++            "fn f() {\n    let a = Span { lo: 0, hi: n }\n    let b = Span { lo: 0, hi: n }\n    let c = Span { lo: 0, hi: n }\n}",
++        ],
++        keeps: [
++            "let a = Span { lo: 0, hi: 1 }",
++            "fn f() {\n    let a = Span { lo: 0, hi: n }\n    let b = Span { lo: 0, hi: n }\n}",
++            "fn f() {\n    let a = Id { index: 0 }\n    let b = Id { index: 0 }\n}",
++        ],
++    }
++}
++
++/// A text searched for a marker that another text of the file splices in: two facts joined into one, then taken apart.
++@idiom("compiler")
++fn marker_spliced() -> AvraIdiom {
++    AvraIdiom {
++        patterns: SEARCHES.map((verb) -> "\$t:postfix.${verb}(\$m)"),
++        keys: (s) -> if s.lone("m") { s.words("m") } else { s.spliced("m") },
++        beside: [
++            AvraEvidence {
++                name: "const",
++                patterns: ["const \$c:ident = \$v", "const \$c:ident: \$t:ty = \$v"],
++                keys: (s) -> s.words("c"),
++            },
++            AvraEvidence {
++                name: "spliced",
++                of: "str",
++                any: ["\${"],
++                patterns: ["\$s:str"],
++                keys: (s) -> s.spliced("s"),
++            },
++        ],
++        among: (f, file) -> f.keys.any((k) -> file.has(f, "const", k) && file.elsewhere(f, "spliced", k)),
++        says: (s) -> AvraVoice {
++            said: "`${s.text("m")}` is spliced into text and searched for again — an identity is a record or an enum, never a marked string",
++            help: "make each fact the marker separates a field of a record or a payload of an enum, and show it in words only where it is said",
++        },
++        finds: [
++            "const MARK: string = \"~\"\n\nfn joined(a: string) -> string { \"\${a}\${MARK}\" }\n\nfn apart(t: string) -> int { t.index_of(MARK) }",
++            "const MARK: string = \"~\"\n\nfn joined(a: string) -> string { \"\${a}\${MARK}\" }\n\nfn headed(t: string) -> bool { t.starts_with(\"at \${MARK}\") }",
++        ],
++        keeps: [
++            "fn at(t: string) -> int { t.index_of(\"~\") }",
++            "fn at(t: string) -> int { t.index_of(MARK) }",
++        ],
++    }
++}
++
++/// The verbs that look for one text in another.
++const SEARCHES: List<string> = [
++    "index_of",
++    "last_index_of",
++    "split",
++    "strip_prefix",
++    "strip_suffix",
++    "starts_with",
++    "ends_with",
++]
++
++/// A path under `/tmp` a test writes by its bare name: every run on the machine shares it.
++@idiom("compiler")
++fn fixed_tmp_path() -> AvraIdiom {
++    AvraIdiom {
++        of: "str",
++        patterns: ["\$s:str"],
++        parts: [AvraPart.Tests],
++        any: ["\"/tmp/"],
++        holds: (s) -> s.text("s").starts_with("\"/tmp/"),
++        beside: [
++            AvraEvidence {
++                name: "base",
++                patterns: ["\$f:postfix(\$args...)"],
++                any: RUN_WORDS,
++                keys: (s) -> if names_run_base(s.words("f").last() ?? "") { [RUN_BASE] } else { [] },
++            },
++        ],
++        among: (f, file) -> !file.has(f, "base", RUN_BASE),
++        says: (_s) -> AvraVoice {
++            said: "every run on the machine shares this path — the next reads what this one left",
++            help: "root it at a base of the run's own: `once fn run_base() -> string { \"/tmp/…/\${stamp()}\" }`",
++        },
++        finds: ["fn f() { write(\"/tmp/avra-x\") }"],
++        keeps: ["fn f() { write(\"/tmp/avra-\${stamp()}\") }", "fn f() { write(\"tmp/avra-x\") }"],
++    }
++}
++
++/// Whether a fn called `name` answers what tells one run from another.
++fn names_run_base(name: string) -> bool { RUN_WORDS.contains(name) || name.ends_with(BASE) }
++
++/// What the name of a fn that tells one run from another is, or ends in.
++const BASE: string = "_base"
++
++const RUN_WORDS: List<string> = ["stamp", "now_ns", "now_ms", "this_process", BASE]
++
++/// The key every call for a run's own base is known by.
++const RUN_BASE: string = "run"
++
++/// A setting of the compiler read by its variable's spelling, where nothing types, documents or hands it on.
++@idiom("compiler")
++fn setting_read_by_hand() -> AvraIdiom {
++    AvraIdiom {
++        patterns: ["env(\$n)", "env_or(\$n, \$d)"],
++        any: ["\"AVRA_"],
++        parts: [AvraPart.Package],
++        points: "n",
++        holds: (s) -> s.lone("n") && s.text("n").starts_with("\"AVRA_"),
++        among: (_f, file) -> !file.path.ends_with(SETTINGS),
++        says: (s) -> AvraVoice {
++            said: "${s.text("n")} is read by hand — a setting is declared once and read through its projection",
++            help: "declare it beside the others and read the field; a read that is no setting carries `// LICENSED compiler.setting_read_by_hand: <why>`",
++        },
++        finds: ["let x = env(\"AVRA_X\")", "let x = env_or(\"AVRA_X\", \"1\")"],
++        keeps: ["let h = env(\"HOME\")", "let h = env(name)"],
++    }
++}
++
++/// The file the settings' declaration projects itself into.
++const SETTINGS: string = "/settings/settings.av"
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index b71d052f13..3db4a60e1b 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -10,7 +10,7 @@ use @std.meta.{Decls, Directive, Node, Stmts, dedented}
+ use generated.{AvraGeneratorAsk, AvraGenerated, AvraRunner, generating, per_ask, tool_entry}
+ use items.{AvraGeneratorCall, AvraSymbol, avra_head}
+ use lowers.{AvraBuilt}
+-use package.{AvraPackage, AvraSources}
++use package.{AvraPackage, AvraPart, AvraSources}
+ 
+ const GEN: AvraPackage = AvraPackage { name: "@q.gen" }
+ 
+@@ -147,7 +147,7 @@ spec "generated — a declaring annotation's items" {
+     then "a guard, passing with or without a companion: with no runner, nothing is made and nothing is said" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         listed(MAIN_TEXT)
+-        same(APP.refused().map(it.voice.said).join(" / "), "")
++        same(APP.checked().map(it.voice.said).join(" / "), "")
+     }
+     then "a generator is handed each type its site reaches through a field, and no other" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+@@ -157,7 +157,7 @@ spec "generated — a declaring annotation's items" {
+             t: "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int, u: U }\n\ntype U = { n: int }\n\ntype V = { m: int }\n",
+         )
+         same(
+-            APP.refused().map(it.voice.said).join(" / "),
++            APP.checked().map(it.voice.said).join(" / "),
+             "@gen\nexport type T = { k: int, u: U } | type U = { n: int }",
+         )
+     }
+@@ -279,7 +279,7 @@ spec "generated — a declaring annotation's items" {
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+         same(
+-            "${APP.refused().map(it.voice.said).join("").contains("use app.m.g.{gen as g0}")}",
++            "${APP.checked().map(it.voice.said).join("").contains("use app.m.g.{gen as g0}")}",
+             "true",
+         )
+     }
+@@ -296,7 +296,7 @@ spec "generated — a declaring annotation's items" {
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+         same(
+-            "${APP.refused().map(it.voice.said).join("").split("module: \"app.m\"").length - 1}",
++            "${APP.checked().map(it.voice.said).join("").split("module: \"app.m\"").length - 1}",
+             "3",
+         )
+     }
+@@ -313,7 +313,7 @@ spec "generated — a declaring annotation's items" {
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+         same(
+-            "${APP.refused().map(it.voice.said).join("").split("with { at: Loc { file: \"app/src/m/t.av\", lo: 0, hi: 0 } }").length - 1}",
++            "${APP.checked().map(it.voice.said).join("").split("with { at: Loc { file: \"app/src/m/t.av\", lo: 0, hi: 0 } }").length - 1}",
+             "1",
+         )
+     }
+@@ -328,7 +328,7 @@ spec "generated — a declaring annotation's items" {
+             .buffered(EnginePlace.Package("app").at("src/m/b.av"), "@gen\ntype T = { k: int }\n")
+         AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+         APP.list(AvraSources { root: "src", paths: ["src/m/a.av", "src/m/b.av", "src/m/g.av"] })
+-        let said = APP.refused().map(it.voice.said).join("")
++        let said = APP.checked().map(it.voice.said).join("")
+         same(
+             ["a", "b"]
+                 .map((f) -> "${said.split("with { at: Loc { file: \"app/src/m/${f}.av\"").length - 1}")
+@@ -344,7 +344,7 @@ spec "generated — a declaring annotation's items" {
+             gen: "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type, word: string) -> Directive { Directive { name: t.name + word } }\n",
+             t: "use @q.gen.{gen}\n\n@gen(\"w\")\nexport type T = { k: int }\n",
+         )
+-        same("${APP.refused().map(it.voice.said).join("").contains(", \"w\")")}", "true")
++        same("${APP.checked().map(it.voice.said).join("").contains(", \"w\")")}", "true")
+     }
+     then "an argument naming a declaration of its file is handed on as that declaration, as a generator reads it" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+@@ -355,7 +355,7 @@ spec "generated — a declaring annotation's items" {
+             t: "use @q.gen.{gen}\n\nfn lister() -> int { 1 }\n\n@gen(lister)\nexport type T = { k: int }\n",
+         )
+         same(
+-            "${APP.refused().map(it.voice.said).join("").contains(", Fn { name: \"lister\"")}",
++            "${APP.checked().map(it.voice.said).join("").contains(", Fn { name: \"lister\"")}",
+             "true",
+         )
+     }
+@@ -367,7 +367,7 @@ spec "generated — a declaring annotation's items" {
+             gen: "use @std.meta.{Directive, Named, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn tag(_d: Named) -> Directive { Directive { name: \"\" } }\n",
+             t: "use @q.gen.{gen, tag}\n\n@gen\nexport type T = { @tag k: int }\n",
+         )
+-        let said = APP.refused().map(it.voice.said).join("")
++        let said = APP.checked().map(it.voice.said).join("")
+         let own = AvraSymbol { head: avra_head("tag", GEN.name, ""), package: GEN.name }
+             .identity()
+             .spelled()
+@@ -383,7 +383,7 @@ spec "generated — a declaring annotation's items" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         ctx generating = per_ask((_a) -> AvraGenerated.Failed("`@gen` did not run: a trap"))
+         listed(MAIN_TEXT)
+-        same(APP.refused().map(it.voice.said).join(" / "), "`@gen` did not run: a trap")
++        same(APP.checked().map(it.voice.said).join(" / "), "`@gen` did not run: a trap")
+     }
+ }
+ 
+@@ -739,7 +739,7 @@ spec "generated — what a reader asks" {
+         ctx generating = hearing(heard, nothing)
+         listed(DEP_MAIN)
+         dep_listed()
+-        APP.made_ahead("src/main.av")
++        APP.made_ahead([AvraPart.Package])
+         let _ = APP.program("src/main.av")
+         same(heard.get().join(" | "), "app/src/t.av,@q.dep/src/d.av")
+     }
+@@ -764,7 +764,7 @@ fn built_heard(store: EngineMemoryStore) -> Heard {
+     let heard: Cell<List<string>> = Cell.new([])
+     ctx generating = hearing(heard, made)
+     listed(MAIN_TEXT)
+-    APP.made_ahead("src/main.av")
++    APP.made_ahead([AvraPart.Package])
+     Heard { built: units_shown(APP.program("src/main.av")), batches: heard.get().length }
+ }
+ 
+@@ -773,7 +773,7 @@ fn built_ahead(store: EngineMemoryStore) -> string {
+     ctx engine = Engine.opened(store, definitions())
+     ctx generating = per_ask(made)
+     listed(MAIN_TEXT)
+-    APP.made_ahead("src/main.av")
++    APP.made_ahead([AvraPart.Package])
+     units_shown(APP.program("src/main.av"))
+ }
+ 
+diff --git a/packages/std-avra/src/tests/heads_adversarial_spec.av b/packages/std-avra/src/tests/heads_adversarial_spec.av
+index bb782cc006..5ad5a11e77 100644
+--- a/packages/std-avra/src/tests/heads_adversarial_spec.av
++++ b/packages/std-avra/src/tests/heads_adversarial_spec.av
+@@ -7,7 +7,6 @@ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+ use @std.syntax.{SyntaxHead}
+ use @std.test.{same}
+-use declarations.{AvraRefusal}
+ use package.{AvraPackage, AvraSources}
+ use types.{declared_types, layered, name_homes, placed_in, typed_in}
+ 
+@@ -16,12 +15,11 @@ use types.{declared_types, layered, name_homes, placed_in, typed_in}
+ /// where nothing.
+ fn red_laws(files: List<string>) -> string {
+     let paths = listed_from(files)
+-    let unread = [r for f in 0..paths.length for r in P.unread_refused(f)]
+-        .map((r: AvraRefusal) -> "${r.file}#${r.item} unread")
+-    let said = unread
+-        .concat(P.laws().map((r: AvraRefusal) -> "${r.file}#${r.item}: ${r.voice.said}"))
+-        .join(" / ")
+-    let typed = P.mistyped(source_at(paths.last()!)).map(it.voice.said).join(" / ")
++    let unread = [at_place(P.placed_said(f, s)) + " unread" for f in P.sources() for s in P.unread(f)]
++    let said = unread.concat(P.laws_placed().map(at_item)).join(" / ")
++    let last = source_at(paths.last()!)
++    let read = P.unread(last)
++    let typed = P.file_refused(last).filter((s) -> !read.contains(s)).map(it.voice.said).join(" / ")
+     "${if said == "" { "clean" } else { said }} — ${if typed == "" { "typed" } else { typed }}"
+ }
+ 
+@@ -97,7 +95,7 @@ spec "heads — names against names" {
+         AvraPackage { name: "@q.a" }.list(AvraSources { root: "src", paths: ["src/a.av"] })
+         AvraPackage { name: "@q.b" }.list(AvraSources { root: "src", paths: ["src/b.av"] })
+         same(
+-            [r.voice.said for p in ["@q.a", "@q.b"] for r in AvraPackage { name: p }.refused()]
++            [r.voice.said for p in ["@q.a", "@q.b"] for r in AvraPackage { name: p }.checked()]
+                 .join(" / "),
+             "`X` is passed on in a circle — @q.b, @q.a, back to @q.b — and no module of it declares `X` / `X` is passed on in a circle — @q.a, @q.b, back to @q.a — and no module of it declares `X`",
+         )
+diff --git a/packages/std-avra/src/tests/idioms_spec.av b/packages/std-avra/src/tests/idioms_spec.av
+new file mode 100644
+index 0000000000..0e627aeaf2
+--- /dev/null
++++ b/packages/std-avra/src/tests/idioms_spec.av
+@@ -0,0 +1,134 @@
++// Every idiom held to its own examples, and what is found of one: where it stands in the item, its line, its licence.
++use @std.test.{all_of, same}
++use avra.{parsed}
++use idioms.{AvraIdiomFound, AvraIdiomNamed, avra_idioms}
++use package.{AvraPart}
++
++/// What every idiom finds in `code`.
++fn found_in(code: string, path: string = "src/a.av") -> List<AvraIdiomFound> { avra_idioms().judged([avra_idioms().found(parsed(code))], path) }
++
++/// How many times the idiom `n` is found in `code`.
++fn times(n: AvraIdiomNamed, code: string) -> int {
++    found_in(
++        code,
++        if n.of.parts.contains(AvraPart.Package) { "src/a.av" } else { "src/tests/a.av" },
++    )
++        .filter(it.idiom == n.name)
++        .length
++}
++
++/// The examples of every idiom among `codes` it is found in where `held` says it is not, or the other way about, each
++/// after the idiom's name.
++fn missed(codes: fn(AvraIdiomNamed) -> List<string>, held: bool) -> string {
++    ["${n.name.spelled()}: ${c}" for n in avra_idioms().each for c in codes(n) if (times(n, c) > 0) != held]
++        .join(" / ")
++}
++
++spec "idioms — each by its own examples" {
++    then "every pattern reads, and every idiom is shown found and shown left alone" {
++        all_of(
++            [
++                same(avra_idioms().patterns.refused.join(" / "), ""),
++                same(
++                    [n.name.spelled() for n in avra_idioms().each if n.of.finds.is_empty() || n.of.keeps.is_empty()]
++                        .join(" "),
++                    "",
++                ),
++            ],
++        )
++    }
++    then "an idiom stands in each of its finds" { same(missed((n) -> n.of.finds, true), "") }
++    then "an idiom stands in none of its keeps" { same(missed((n) -> n.of.keeps, false), "") }
++}
++
++/// What every idiom finds in `code`, each with where it stands, its line and whether a licence holds it.
++fn shown(code: string) -> string {
++    found_in(code)
++        .map(
++            (f) -> "${f.idiom.name} ${f.span.from}-${f.span.to} [${f.line}]${if f.licensed { " licensed" } else { "" }}",
++        )
++        .join(" / ")
++}
++
++spec "idioms — what is found" {
++    then "one is found where its match stands, its line the first it stands on" {
++        same(
++            shown("fn f() {\n    self.xs = self.xs.concat(\n        ys,\n    )\n}"),
++            "concat_regrown 13-56 [self.xs = self.xs.concat(]",
++        )
++    }
++    then "a licence in the run above its line holds it; one for another idiom, or with no reason, holds nothing" {
++        let site = "self.xs = self.xs.concat(ys)"
++        all_of(
++            [
++                same(
++                    shown(
++                        "// LICENSED compiler.concat_regrown: two at most\n// LICENSED loops.push_loop: hot\n${site}",
++                    ),
++                    "concat_regrown 82-110 [${site}] licensed",
++                ),
++                same(
++                    shown("// LICENSED compiler.bucket_regrown: two\n${site}"),
++                    "concat_regrown 41-69 [${site}]",
++                ),
++                same(
++                    shown("// LICENSED compiler.concat_regrown:\n${site}"),
++                    "concat_regrown 37-65 [${site}]",
++                ),
++            ],
++        )
++    }
++}
++
++/// The names of what the file at `path` holds, `items` its items' texts, one a line, each read alone.
++fn judged(items: List<string>, path: string) -> string {
++    let starts = [items.take(i).map("${it}\n").join("").length for i, _t in items]
++    avra_idioms()
++        .judged([avra_idioms().found(parsed(t)).moved(starts[i]) for i, t in items], path)
++        .map(it.idiom.name)
++        .join(" ")
++}
++
++spec "idioms — what a whole file decides" {
++    then "a sentence in two items is said at each; alone, or in a test, it is not" {
++        let said = "fn f() -> string { \"a message long enough to be shared\" }"
++        all_of(
++            [
++                same(judged([said, said], "src/a.av"), "duplicated_message duplicated_message"),
++                same(judged([said], "src/a.av"), ""),
++                same(judged([said, said], "src/tests/a.av"), ""),
++            ],
++        )
++    }
++    then "a marker is one only where its const stands in the file and another text splices it" {
++        let mark = "const MARK: string = \"~\""
++        let spliced = "fn joined(a: string) -> string { \"\${a}\${MARK}\" }"
++        let searched = "fn at(t: string) -> int { t.index_of(MARK) }"
++        all_of(
++            [
++                same(judged([mark, spliced, searched], "src/a.av"), "marker_spliced"),
++                same(judged([spliced, searched], "src/a.av"), ""),
++                same(judged([mark, searched], "src/a.av"), ""),
++            ],
++        )
++    }
++    then "a fixed path is a test's alone, and never where the file names a run's own base" {
++        let fixed = "fn f() { write(\"/tmp/avra-x\") }"
++        all_of(
++            [
++                same(judged([fixed], "src/tests/a.av"), "fixed_tmp_path"),
++                same(judged([fixed, "fn g() { h(stamp()) }"], "src/tests/a.av"), ""),
++                same(judged([fixed], "src/a.av"), ""),
++            ],
++        )
++    }
++    then "a setting is read by hand anywhere but where its declaration projects it" {
++        let read = "fn f() -> string? { env(\"AVRA_X\") }"
++        all_of(
++            [
++                same(judged([read], "src/a.av"), "setting_read_by_hand"),
++                same(judged([read], "src/settings/settings.av"), ""),
++            ],
++        )
++    }
++}
+diff --git a/packages/std-avra/src/tests/package_spec.av b/packages/std-avra/src/tests/package_spec.av
+index bf10140ae8..a77a73870f 100644
+--- a/packages/std-avra/src/tests/package_spec.av
++++ b/packages/std-avra/src/tests/package_spec.av
+@@ -7,9 +7,8 @@ use @std.engine.store.{memory_store}
+ use @std.syntax.{SyntaxHead}
+ use @std.test.{all_of, same}
+ use avra.{parsed}
+-use declarations.{AvraRefusal}
+ use items.{AvraSurface, AvraSymbol, avra_head}
+-use package.{AvraSources}
++use package.{AvraPackage, AvraPlacedSaid, AvraSources}
+ use types.{typed_in}
+ 
+ fn file(path: string) -> EngineLocation { EnginePlace.Package("p").at(path) }
+@@ -17,16 +16,25 @@ fn file(path: string) -> EngineLocation { EnginePlace.Package("p").at(path) }
+ const SOURCES: AvraSources = AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] }
+ 
+ /// The questions about the whole package: what an edit inside one file should leave standing.
+-const WIDE: List<string> = ["refused", "names"]
++const WIDE: List<string> = ["laws_placed", "names"]
++
++/// What `s` says, after the file it stands in and the item of it, by their places.
++fn at_item(s: AvraPlacedSaid) -> string { "${at_place(s)}: ${s.voice.said}" }
++
++/// The file and the item `s` stands in, by their places: the file's first item where none holds it.
++fn at_place(s: AvraPlacedSaid) -> string {
++    let item = P
++        .read(s.file.file)
++        .items
++        .find_index((i) -> i.span.from <= s.span.from && s.span.to <= i.span.to) ?? 0
++    "${P.sources().index_of(s.file.file)}#${item}"
++}
+ 
+ /// The package's laws, said; and which package-wide questions the engine worked out to answer them.
+ fn judged(e: Engine) -> string {
+     let before = e.worked().length
+     P.list(SOURCES)
+-    let said = P
+-        .refused()
+-        .map((r: AvraRefusal) -> "${r.file}#${r.item}: ${r.voice.said}")
+-        .join(" / ")
++    let said = P.checked().map(at_item).join(" / ")
+     let wide = [q for w in e.worked().drop(before) for q in [w.split(".").last()!] if WIDE.contains(q)]
+     "${if said == "" { "clean" } else { said }} — ${if wide.is_empty() { "none package-wide" } else { wide.join(", ") }}"
+ }
+@@ -44,9 +52,9 @@ spec "package — remembered" {
+         same(
+             [first, inside, offered].join("\n"),
+             [
+-                "clean — refused, names, names",
++                "clean — laws_placed, names, names",
+                 "clean — none package-wide",
+-                "0#0: `b` keeps `f` private — refused, names",
++                "0#0: `b` keeps `f` private — laws_placed, names",
+             ]
+                 .join("\n"),
+         )
+@@ -70,15 +78,15 @@ spec "package — attacked" {
+         ctx.engine.buffered(file("src/b.av"), "fn f() {}\nfn (")
+         same(
+             "${private.split(" — ")[0]} / ${judged(ctx.engine)}",
+-            "0#0: `b` keeps `f` private / 1#1: expected \")\" — refused, names",
++            "0#0: `b` keeps `f` private / 1#1: expected \")\" — laws_placed, names",
+         )
+     }
+     then "a package of no files, and a file that is nowhere, are clean" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         P.list(AvraSources { root: "src", paths: [] })
+-        let none = P.refused().length
++        let none = P.checked().length
+         P.list(AvraSources { root: "src", paths: ["src/gone.av"] })
+-        let nowhere = P.refused().length
++        let nowhere = P.checked().length
+         same("${none} ${nowhere}", "0 0")
+     }
+ }
+@@ -91,10 +99,8 @@ spec "package — passing a name on by `export use`" {
+         ctx.engine.buffered(file("src/c.av"), "use m1.{X}\nfn f(x: X) -> int { 1 }")
+         P.list(AvraSources { root: "src", paths: ["src/m1/a.av", "src/m2/b.av", "src/c.av"] })
+         same(
+-            [r for r in P.refused() if r.file < 2]
+-                    .map((r: AvraRefusal) -> "${r.file}#${r.item}: ${r.voice.said}")
+-                    .join(" / ") +
+-                " — ${P.mistyped(source_at("src/c.av")).length}",
++            P.laws_placed().map(at_item).join(" / ") +
++                " — ${P.file_refused(source_at("src/c.av")).length}",
+             "0#0: `X` is passed on in a circle — m2, m1, back to m2 — and no module of it declares `X` / 1#0: `X` is passed on in a circle — m1, m2, back to m1 — and no module of it declares `X` — 0",
+         )
+     }
+@@ -104,19 +110,19 @@ spec "package — passing a name on by `export use`" {
+         ctx.engine.buffered(file("src/m2/b.av"), "export type X = { n: int }")
+         ctx.engine.buffered(file("src/c.av"), "use m1.{X}\nfn f(x: X) -> int { x.n }")
+         P.list(AvraSources { root: "src", paths: ["src/m1/a.av", "src/m2/b.av", "src/c.av"] })
+-        same("${P.refused().length} ${P.mistyped(source_at("src/c.av")).length}", "0 0")
++        same("${P.checked().length} ${P.file_refused(source_at("src/c.av")).length}", "0 0")
+     }
+     then "a module's file passing on what a file beside it declares exports one declaration; one passing on another's of that name, two" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         ctx.engine.buffered(file("src/all.av"), "export use part.{X}")
+         ctx.engine.buffered(file("src/part.av"), "export type X = { n: int }")
+         P.list(AvraSources { root: "src", paths: ["src/all.av", "src/part.av"] })
+-        let one = P.refused().length
++        let one = P.checked().length
+         ctx.engine.buffered(file("src/m/x.av"), "export type X = { n: int }")
+         ctx.engine.buffered(file("src/all.av"), "export use m.{X}")
+         P.list(AvraSources { root: "src", paths: ["src/all.av", "src/part.av", "src/m/x.av"] })
+         same(
+-            "${one} ${P.refused().map(it.voice.said).join(" / ")}",
++            "${one} ${P.checked().map(it.voice.said).join(" / ")}",
+             "0 `X` is exported by two files of this module — `src/all.av` exports it already; an exported name is the module's one declaration",
+         )
+     }
+@@ -128,7 +134,7 @@ spec "package — a module known by its heads" {
+         ctx.engine.buffered(file("src/m/a.av"), "export fn f() -> int {\n    (\n}")
+         ctx.engine.buffered(file("src/c.av"), "use m.{g}")
+         P.list(AvraSources { root: "src", paths: ["src/m/a.av", "src/c.av"] })
+-        same([r.voice.said for r in P.refused() if r.file == 1].join(" / "), "`m` declares no `g`")
++        same(P.laws_placed().map(it.voice.said).join(" / "), "`m` declares no `g`")
+     }
+ }
+ 
+@@ -141,7 +147,7 @@ spec "package — names" {
+         ctx.engine.buffered(file("src/b.av"), "export fn f() {}\nfn h() {}")
+         same(
+             "${missing} / ${judged(ctx.engine)}",
+-            "0#1: `h` is not defined / clean — refused, names",
++            "0#1: `h` is not defined / clean — laws_placed, names",
+         )
+     }
+ }
+@@ -737,3 +743,29 @@ spec "package — a type's statics in another file" {
+         same(program_of("src/b.av"), "P@p/::mk — ")
+     }
+ }
++
++/// How many definitions `e` judged again past its first `before` answers.
++fn definitions_judged(e: Engine, before: int) -> int { e.worked().drop(before).filter(it.ends_with(".definition_refused")).length }
++
++spec "package — one answer a file, whoever asks" {
++    then "a check and a build say the same of a mistake nothing reaches, and an edit judges the definition it moved alone" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { 1 }\nfn g() -> int { \"a\" }\n")
++        ctx.engine.buffered(file("src/main.av"), "let n = 1\n")
++        P.list(AvraSources { root: "src", paths: ["src/a.av", "src/main.av"] })
++        let checked = P.checked().map(at_item)
++        let built = P.own_refused(source_at("src/main.av")).map(at_item)
++        let before = ctx.engine.worked().length
++        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { 1 }\nfn g() -> int { 2 }\n")
++        same(
++            "${checked == built} ${checked.length} ${P.checked().length} ${definitions_judged(ctx.engine, before)}",
++            "true 1 0 1",
++        )
++    }
++    then "a mistake at the top level of a file is said beside its definitions'" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { \"a\" }\nlet n = h\n")
++        P.list(AvraSources { root: "src", paths: ["src/a.av"] })
++        same("${P.checked().length}", "2")
++    }
++}
+diff --git a/packages/std-avra/src/tests/packages_spec.av b/packages/std-avra/src/tests/packages_spec.av
+index 9208a87b7d..d6b83d482a 100644
+--- a/packages/std-avra/src/tests/packages_spec.av
++++ b/packages/std-avra/src/tests/packages_spec.av
+@@ -132,7 +132,7 @@ fn refused_with(text: string) -> string {
+     listed()
+     ctx.engine.buffered(EnginePlace.Package("app").at("src/taken.av"), text)
+     APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/taken.av"] })
+-    APP.refused().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / ")
++    APP.checked().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / ")
+ }
+ 
+ /// `@x.a` and `@x.b` each reading `@x.c`'s record, and an entry of `app` reading both: a diamond.
+@@ -238,7 +238,7 @@ spec "program — imports across packages" {
+                 "use @x.lib.{T, Tr}\n\nimpl Tr for T {\n    fn n() -> int { self.v }\n}\n",
+             )
+         same(
+-            APP.refused().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / "),
++            APP.checked().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / "),
+             "an `impl` of `Tr` for `T` stands in neither's package (an `impl` stands in the package that declares its type or its trait)",
+         )
+     }
+@@ -297,7 +297,7 @@ fn annotated(annotation: string) -> string {
+             "use @std.meta.{checked, grown, listed, made}\n\n@${annotation}\nexport type T = int\n",
+         )
+     APP.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] })
+-    APP.refused().map(it.voice.said).join(" / ")
++    APP.checked().map(it.voice.said).join(" / ")
+ }
+ 
+ /// What `app` refuses where `src/a.av` takes `x` from the module `b`, whose one type an annotation marks whose fn `b`
+@@ -310,7 +310,7 @@ fn annotated_unread() -> string {
+             "use @std.meta.{Declared}\n\nfn gen(t: int) -> Declared { Declared { made: 0 } }\n\n@gen\nexport type T = int\n",
+         )
+     APP.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] })
+-    APP.refused().map(it.voice.said).join(" / ")
++    APP.checked().map(it.voice.said).join(" / ")
+ }
+ 
+ spec "program — an annotation's role is its fn's answer" {
+@@ -443,6 +443,6 @@ spec "package — an `impl` named through its own package" {
+     then "stands in the package declaring both, refused nothing" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         beside_listed("@q.own", OWN_IMPL)
+-        same(AvraPackage { name: "@q.own" }.refused().map(it.voice.said).join(" / "), "")
++        same(AvraPackage { name: "@q.own" }.checked().map(it.voice.said).join(" / "), "")
+     }
+ }
+diff --git a/packages/std-avra/src/tests/specs_spec.av b/packages/std-avra/src/tests/specs_spec.av
+index 506acdb5a7..1d134c244a 100644
+--- a/packages/std-avra/src/tests/specs_spec.av
++++ b/packages/std-avra/src/tests/specs_spec.av
+@@ -5,6 +5,7 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
++use @std.test.{same}
+ use items.{TEST}
+ use package.{AvraPackage, AvraSources}
+ 
+diff --git a/packages/std-avra/src/tests/tested_spec.av b/packages/std-avra/src/tests/tested_spec.av
+index 4df96661d1..1974a20687 100644
+--- a/packages/std-avra/src/tests/tested_spec.av
++++ b/packages/std-avra/src/tests/tested_spec.av
+@@ -3,6 +3,7 @@
+ use @std.engine.engine.{Engine, engine}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
++use @std.test.{same}
+ use @std.io.{make_dirs, removed_tree, this_process, write_text}
+ use @std.path.{dir_of}
+ use @std.time.{now_ms}
+diff --git a/packages/std-c/src/object.av b/packages/std-c/src/object.av
+index 7fdf12d538..ba09b18201 100644
+--- a/packages/std-c/src/object.av
++++ b/packages/std-c/src/object.av
+@@ -92,7 +92,11 @@ fn compiled(unit: CUnit) -> Result<CObject, CRefusal> {
+ fn faulted(said: Result<Said, CRefusal>, rule: string?, file: string) -> CRefusal? {
+     match said {
+         .Err(e) -> e,
+-        .Ok(s) -> if !s.clean { refused(file, s.err) } else if rule == null { CRefusal.Stopped(file, "it wrote no dependency rule") } else { null },
++        .Ok(s) -> when {
++            !s.clean -> refused(file, s.err)
++            rule == null -> CRefusal.Stopped(file, "it wrote no dependency rule")
++            _ -> null
++        },
+     }
+ }
+ 
+diff --git a/packages/std-engine/src/store/store.av b/packages/std-engine/src/store/store.av
+index f324a6d1ff..082b2d4c08 100644
+--- a/packages/std-engine/src/store/store.av
++++ b/packages/std-engine/src/store/store.av
+@@ -127,12 +127,10 @@ export type EnginePath = string
+ /// is found by every other. It lies under `$AVRA_MACHINE_STORE_DIR`, else `~/.avra/cache`.
+ export fn machine_store(name: string) -> EnginePath {
+     // LICENSED input.asked: where the store lies, never what an answer holds
+-    EnginePath(
+-        joined_path(
+-            env("AVRA_MACHINE_STORE_DIR") ?? joined_path(env("HOME") ?? ".", ".avra/cache"),
+-            name,
+-        ),
+-    )
++    // LICENSED compiler.setting_read_by_hand: the store stands below every settings projection
++    let named = env("AVRA_MACHINE_STORE_DIR")
++    // LICENSED input.asked: where the store lies, never what an answer holds
++    EnginePath(joined_path(named ?? joined_path(env("HOME") ?? ".", ".avra/cache"), name))
+ }
+ 
+ /// A store held in this process alone, by each hash's spelling: a blob it places is a file of this process's own, in a
+diff --git a/packages/std-http/src/client.av b/packages/std-http/src/client.av
+index 670c03b8df..cc57752e36 100644
+--- a/packages/std-http/src/client.av
++++ b/packages/std-http/src/client.av
+@@ -308,7 +308,11 @@ impl Client {
+     }
+ 
+     mut fn grown(b: Bytes) -> Result<Answer?, ClientError> {
+-        self.buf = self.buf.concat(b)
++        // held alone while it grows, so a read appends in place and never copies what came before it
++        mut held = self.buf
++        self.buf = "".bytes()
++        held = held.concat(b)
++        self.buf = held
+         self.framed()
+     }
+ 
+diff --git a/packages/std-http/src/form.av b/packages/std-http/src/form.av
+index 08f01cbbbe..948a538d16 100644
+--- a/packages/std-http/src/form.av
++++ b/packages/std-http/src/form.av
+@@ -303,7 +303,7 @@ impl Reader {
+         self.size = self.size + got.length
+         if self.size > self.bounds.fields { fail fields_too_large(self.bounds.fields) }
+         let text? = got.text() else { fail field_not_text(part.name) }
+-        self.fields = self.fields.concat([FormField { name: part.name, value: text }])
++        self.fields.push(FormField { name: part.name, value: text })
+         .Ok(got.length)
+     }
+ 
+@@ -314,7 +314,7 @@ impl Reader {
+         match self.fed(s) {
+             .Ok(n) -> {
+                 (s.ended)(true)
+-                self.files = self.files.concat([Uploaded { part: part, size: n }])
++                self.files.push(Uploaded { part: part, size: n })
+                 .Ok(n)
+             },
+             .Err(refusal) -> {
+diff --git a/packages/std-http/src/h2.av b/packages/std-http/src/h2.av
+index ed81ea7b40..cee7241f0f 100644
+--- a/packages/std-http/src/h2.av
++++ b/packages/std-http/src/h2.av
+@@ -632,7 +632,11 @@ impl H2Conn {
+         self.streams[at].received = self.streams[at].received + body.length
+         if !within_declared(self.streams[at].declared, self.streams[at].received) { return self.stream_error(id, .Protocol) }
+         if self.streams[at].deaf { return null }
+-        self.streams[at].inbound = self.streams[at].inbound.concat(body)
++        // held alone while it grows, so a frame appends in place and never copies the frames before it
++        mut held = self.streams[at].inbound
++        self.streams[at].inbound = no_bytes
++        held = held.concat(body)
++        self.streams[at].inbound = held
+         self.granted(at)
+         if !flagged(f.flags, end_stream) { return null }
+         self.remote_ended(at)
+diff --git a/packages/std-http/src/h2_client_drive.av b/packages/std-http/src/h2_client_drive.av
+index af9b02f4c5..ab125d97f9 100644
+--- a/packages/std-http/src/h2_client_drive.av
++++ b/packages/std-http/src/h2_client_drive.av
+@@ -114,7 +114,13 @@ export fn h2_pumped(mut c: H2Client, ids: List<int>, budget: Duration) -> Result
+                     done[i] = true
+                     left = left - 1
+                 },
+-                .Flowing(b) -> { bodies[i] = bodies[i].concat(b) },
++                .Flowing(b) -> {
++                    // held alone while it grows, so a piece appends in place and never copies the pieces before it
++                    mut held = bodies[i]
++                    bodies[i] = no_bytes
++                    held = held.concat(b)
++                    bodies[i] = held
++                },
+                 .Cut -> {
+                     if heads[i].is_empty() { return .Err("h2: stream ${id} was cut before its head") }
+                     done[i] = true
+diff --git a/packages/std-http/src/server.av b/packages/std-http/src/server.av
+index a206e367b7..4b08015f7b 100644
+--- a/packages/std-http/src/server.av
++++ b/packages/std-http/src/server.av
+@@ -1278,7 +1278,11 @@ fn heard(mut l: Link, b: Bytes?) {
+         l.closing = true
+         return
+     }
+-    l.buf = l.buf.concat(got)
++    // held alone while it grows, so a read appends in place and never copies what came before it
++    mut held = l.buf
++    l.buf = no_bytes
++    held = held.concat(got)
++    l.buf = held
+ }
+ 
+ /// The handler's answer to `q` as it will be written: itself when a
+diff --git a/packages/std-openapi/src/openapi.av b/packages/std-openapi/src/openapi.av
+index c920637a76..536fa3731d 100644
+--- a/packages/std-openapi/src/openapi.av
++++ b/packages/std-openapi/src/openapi.av
+@@ -59,14 +59,13 @@ fn same_route(a: Operation, b: Operation) -> bool { a.method == b.method && a.pa
+ /// references under `components`.
+ export fn openapi(api: Api) -> Json {
+     let ops = [o for o in api.operations if word_of(o.method) != null]
+-    let paths = [path_of(o) for o in ops]
+-    let unique = [p for j, p in paths if paths.index_of(p) == j]
++    let by_path = ops.grouped_by(path_of)
+     Json
+         .Obj(
+             [
+                 field("openapi", Json.Str("3.1.0")),
+                 field("info", info_of(api)),
+-                field("paths", Json.Obj([field(p, path_item(p, ops)) for p in unique])),
++                field("paths", Json.Obj([field(p, path_item(at)) for p, at in by_path])),
+                 field("components", Json.Obj([field("schemas", Json.Obj(schemas_of(ops)))])),
+             ],
+         )
+@@ -95,8 +94,8 @@ fn info_of(api: Api) -> Json {
+ }
+ 
+ /// A path's item: one operation per method declared at it.
+-fn path_item(p: string, ops: List<Operation>) -> Json {
+-    Json.Obj([field(word_of(o.method)!, operation_of(o)) for o in ops if path_of(o) == p])
++fn path_item(ops: List<Operation>) -> Json {
++    Json.Obj([field(word_of(o.method)!, operation_of(o)) for o in ops])
+ }
+ 
+ fn operation_of(o: Operation) -> Json {
+@@ -150,9 +149,7 @@ fn json_content(schema: Json) -> Json { Json.Obj([field("application/json", Json
+ 
+ /// Every schema the operations reference, each name once, first kept.
+ fn schemas_of(ops: List<Operation>) -> List<Field> {
+-    let all = [f for o in ops for f in o.schemas?.fields() ?? []]
+-    let names = [f.key for f in all]
+-    [f for j, f in all if names.index_of(f.key) == j]
++    [f for o in ops for f in o.schemas?.fields() ?? []].distinct_by(it.key)
+ }
+ 
+ // ── Paths ───────────────────────────────────────────────────────
+diff --git a/packages/std-relation/src/engine/tests/kernel_test.av b/packages/std-relation/src/engine/tests/kernel_test.av
+index a4f6b1d13e..7fa27c3ca8 100644
+--- a/packages/std-relation/src/engine/tests/kernel_test.av
++++ b/packages/std-relation/src/engine/tests/kernel_test.av
+@@ -46,9 +46,7 @@ fn double_of(t: Toy, arg: int) -> int {
+             t.db.record_dep(in_key)
+             let v = t.db.changed_at(in_key) * 0 + read_input(t, arg) * 2
+             t.runs.set(t.runs.get() + 1)
+-            mut vs = t.values.get()
+-            vs.set(arg, v)
+-            t.values.set(vs)
++            t.values.set_at(arg, v)
+             t.db.settle(key, v)
+             v
+         },
+diff --git a/packages/std-relation/src/tests/refile_test.av b/packages/std-relation/src/tests/refile_test.av
+index f6a846a981..a5e1319f07 100644
+--- a/packages/std-relation/src/tests/refile_test.av
++++ b/packages/std-relation/src/tests/refile_test.av
+@@ -213,7 +213,11 @@ spec "std/relation — a row filed again" {
+         piece(again, 4, "red", TIERS[1], 4)
+         let fresh = new_db()
+         for i in 0..6 {
+-            let shade = if i == 0 { "blue" } else if i == 4 { "red" } else { SHADES[i % 3] }
++            let shade = when {
++                i == 0 -> "blue"
++                i == 4 -> "red"
++                _ -> SHADES[i % 3]
++            }
+             piece(fresh, i, shade, TIERS[i % 3], i)
+         }
+         pieces(again) == pieces(fresh)
+@@ -225,8 +229,16 @@ spec "std/relation — a row filed again" {
+         piece(again, 5, SHADES[2], "low", 500)
+         let fresh = new_db()
+         for i in 0..6 {
+-            let tier = if i == 1 { "top" } else if i == 5 { "low" } else { TIERS[i % 3] }
+-            let n = if i == 1 { 100 } else if i == 5 { 500 } else { i }
++            let tier = when {
++                i == 1 -> "top"
++                i == 5 -> "low"
++                _ -> TIERS[i % 3]
++            }
++            let n = when {
++                i == 1 -> 100
++                i == 5 -> 500
++                _ -> i
++            }
+             piece(fresh, i, SHADES[i % 3], tier, n)
+         }
+         pieces(again) == pieces(fresh)
+diff --git a/packages/std-sqlite/src/tests/sqlite_open_adversarial_test.av b/packages/std-sqlite/src/tests/sqlite_open_adversarial_test.av
+index f732256447..75fd060fa0 100644
+--- a/packages/std-sqlite/src/tests/sqlite_open_adversarial_test.av
++++ b/packages/std-sqlite/src/tests/sqlite_open_adversarial_test.av
+@@ -83,6 +83,7 @@ spec "std/sqlite open adversarial" {
+         then "`:memory` without its tail is a filename" { door(":memory") == "ACCEPTED" }
+         then "`memory:` is a filename" { door("memory:") == "ACCEPTED" }
+         then "`file` without a colon is a filename" { door("file") == "ACCEPTED" }
++        // LICENSED compiler.fixed_tmp_path: a path judged by its words, never opened
+         then "a path CONTAINING `file:` is a filename" { door("/tmp/file:x.db") == "ACCEPTED" }
+         // With URI parsing off at the library, `FILE:` is a literal
+         // directory that does not exist — SQLite answers CANTOPEN
+diff --git a/packages/std-sqlite/src/tests/sqlite_open_test.av b/packages/std-sqlite/src/tests/sqlite_open_test.av
+index ff4e54c7a5..69ee1f55a4 100644
+--- a/packages/std-sqlite/src/tests/sqlite_open_test.av
++++ b/packages/std-sqlite/src/tests/sqlite_open_test.av
+@@ -113,6 +113,7 @@ spec "std/sqlite open" {
+         then "and it is ACCEPTED when the caller asked for URIs" { fault_kind_uri("file:/tmp/a.db?mode=ro") == "" }
+         then "an ordinary path is accepted" { fault_kind(a_db()) == "" }
+         then "a relative path is accepted" { fault_kind("data.db") == "" }
++        // LICENSED compiler.fixed_tmp_path: a path judged by its words, never opened
+         then "a path merely CONTAINING `file:` is accepted" { fault_kind("/tmp/file:weird.db") == "" }
+     }
+ }
+diff --git a/packages/std-syntax/src/layout.av b/packages/std-syntax/src/layout.av
+index bcb39ae197..77f74ea468 100644
+--- a/packages/std-syntax/src/layout.av
++++ b/packages/std-syntax/src/layout.av
+@@ -152,8 +152,8 @@ impl SyntaxParser {
+     /// the line can end there, and where the next line begins anew: its first token can begin a line, and it is no
+     /// deeper line going on with this one. Each line's indentation is its first token's column — the first line inside an
+     /// opener's too, though a header (`{ cx ->`) goes on past its break — and a closer returns to the line its opener
+-    /// stood on.
+-    fn laid_out(text: string, lexed: SyntaxLexed) -> SyntaxLaid {
++    /// stood on. In a template, `holed`, a hole begins a line as what it stands for does.
++    fn laid_out(text: string, lexed: SyntaxLexed, holed: bool = false) -> SyntaxLaid {
+         let lex = self.lexicon
+         let quiet? = (0..lex.trivia.length).find(lex.trivia[it]) else { return self.signified(lexed) }
+         if !lex.breaks.any(it) { return self.signified(lexed) }
+@@ -179,7 +179,9 @@ impl SyntaxParser {
+             }
+             let kept = !lex.trivia[k] &&
+                 (!lex.breaks[k] ||
+-                    self.ends_line(last, open) && self.begins_anew(lexed, next, b, line_indent))
++                    self.ends_line(last, open) &&
++                        (holed && next != null && lexed.kinds[next!] == lex.unknown() ||
++                            self.begins_anew(lexed, next, b, line_indent)))
+             if next != null && (kept || fresh && self.heads_line(last)) { line_indent = column(b, start_of(lexed, next!)) }
+             if lex.breaks[k] { fresh = false }
+             if kept && !open.is_empty() && self.layout.closers[open.last()!] == k {
+diff --git a/packages/std-syntax/src/parser.av b/packages/std-syntax/src/parser.av
+index a852b16635..f317cd6690 100644
+--- a/packages/std-syntax/src/parser.av
++++ b/packages/std-syntax/src/parser.av
+@@ -31,6 +31,8 @@ export type SyntaxParser = {
+     /// The written rule each rule makes nodes of: itself, or the rule a restriction copied.
+     origins: List<int>,
+     layout: SyntaxLayout,
++    /// The tokens each rule puts between the items of its lists: what a pattern reads past.
++    separators: List<SyntaxSet>,
+     atn: SyntaxAtn,
+     look: SyntaxLook,
+     /// The network's print: which of the process's learned tables this parser's parses learn into.
+@@ -109,6 +111,7 @@ fn parsing(lex: SyntaxLexicon, g: SyntaxRules) -> SyntaxParser {
+         start: g.start,
+         origins: g.origins,
+         layout: layout_of(lex, g.rules),
++        separators: g.rules.map((r) -> r.separators().fold(no_kinds(lex.width()), (all, s) -> all.with(s))),
+         atn: atn,
+         look: no_look(),
+         print: atn.print(),
+@@ -157,6 +160,20 @@ impl SyntaxParser {
+     /// The kind of an error entry: past every token kind and every rule.
+     fn error() -> SyntaxKind { self.lexicon.width() + self.rules.length }
+ 
++    /// The first token that is all of `step` by itself, as a name is all of a value; none where no one token is.
++    fn lone(step: SyntaxStep) -> SyntaxTokenId? {
++        match step {
++            .Token(id) -> id,
++            .Rule(id, _) -> self.lone(self.rules[id]),
++            .Seq(items, _) -> {
++                let needed = items.filter(!it.may_be_empty())
++                if needed.length == 1 { self.lone(needed[0]) } else { null }
++            },
++            .Choice(branches, _, _, _, _) -> branches.find_map(self.lone),
++            .Many(item, _) or .Maybe(item, _) or .Sep(item, _, _, _) or .Label(_, item) or .Fold(item, _, _, _, _) -> self.lone(item),
++        }
++    }
++
+     /// `text` as a tree that keeps every byte of it.
+     fn parsed(text: string, words: List<string> = []) -> SyntaxTree { self.parsed_from(text, self.lexicon.lexed(text, words), [], self.start) }
+ 
+@@ -192,7 +209,7 @@ impl SyntaxParser {
+ 
+     /// A run over `text` cut as `lexed`, its `holes` marked, nothing in its tree yet.
+     fn running(text: string, lexed: SyntaxLexed, holes: List<SyntaxHole?>) -> SyntaxRun {
+-        let laid = self.laid_out(text, lexed)
++        let laid = self.laid_out(text, lexed, holed: !holes.is_empty())
+         SyntaxRun {
+             parser: self,
+             text: text,
+@@ -274,6 +291,15 @@ impl SyntaxRun {
+         if at < self.kinds.length { self.kinds[at] } else { self.parser.lexicon.end() }
+     }
+ 
++    /// The kind a decision reads at the significant token at `at`: its own, or for a hole naming a rule one that is all of
++    /// that rule — so `($x:postfix.f())` is read as `(x.f())` is.
++    fn kind_ahead(at: int) -> SyntaxTokenId {
++        if !self.holed_at(at) { return self.kind_at(at) }
++        let named? = self.holes[self.significant[at]]!.stands else { return self.kind_at(at) }
++        let rule = self.parser.names.index_of(named)
++        if rule < 0 { self.kind_at(at) } else { self.parser.lone(self.parser.rules[rule]) ?? self.kind_at(at) }
++    }
++
+     /// Whether the next token that is not trivia is a template's hole.
+     fn holed() -> bool { self.holed_at(self.at) }
+ 
+@@ -295,8 +321,14 @@ impl SyntaxRun {
+ 
+     fn starts(first: SyntaxSet) -> bool { self.starts_at(self.at, first) }
+ 
+-    /// Whether the significant token at `at` can start what `first` guards.
+-    fn starts_at(at: int, first: SyntaxSet) -> bool { first.has(self.kind_at(at)) || self.holed_at(at) }
++    /// Whether the significant token at `at` can start what `first` guards: a hole naming a rule one token may be all of
++    /// starts what that token does; any other hole starts anything.
++    fn starts_at(at: int, first: SyntaxSet) -> bool {
++        if first.has(self.kind_at(at)) { return true }
++        if !self.holed_at(at) { return false }
++        let ahead = self.kind_ahead(at)
++        ahead == self.kind_at(at) || first.has(ahead)
++    }
+ 
+     /// Whether a list goes on past its next token: that token is one of `between`, and — where the list may end in one
+     /// — the token after it starts an item. A separator that ends the list is taken here, as the list's last token.
+@@ -341,7 +373,7 @@ impl SyntaxRun {
+             if past > PAST_END { return null }
+             state = self
+                 .more
+-                .stepped(self.parser.atn, self.parser.look, state, self.kind_at(self.at + i), d)
++                .stepped(self.parser.atn, self.parser.look, state, self.kind_ahead(self.at + i), d)
+             i = i + 1
+         }
+         if state >= 0 { return at }
+@@ -570,22 +602,19 @@ impl SyntaxRun {
+ 
+     /// The branch the next token starts, or the one recovery reaches.
+     mut fn chosen(branches: List<SyntaxStep>, firsts: List<SyntaxSet>, empty: bool, decision: int) {
+-        let at = self
+-            .branch_in(
+-                self.decided(firsts.find_index(it.has(self.next())) ?? -1, decision),
+-                firsts,
+-                empty,
+-                self.held_branch(branches),
+-            )
++        let ahead = self.kind_ahead(self.at)
++        let decided = self.decided(firsts.find_index(it.has(ahead)) ?? -1, decision)
++        let at = self.branch_in(decided, firsts, empty, self.held_branch(branches, decided))
+         if at >= 0 { self.step(branches[at]) }
+     }
+ 
+-    /// The branch a hole standing here takes: the first that may begin with the rule it names, else the one that is a
+-    /// rule or token whole (-1 for none).
+-    fn held_branch(branches: List<SyntaxStep>) -> int {
++    /// The branch a hole standing here takes: `decided`, the one the tokens ahead lead to, where it may begin with the rule
++    /// the hole names, else the first that may; or the one that is a rule or token whole (-1 for none).
++    fn held_branch(branches: List<SyntaxStep>, decided: int) -> int {
+         let whole = branches.find_index(it.whole()) ?? -1
+         if !self.holed() { return whole }
+         let named? = self.holes[self.significant[self.at]]!.stands else { return whole }
++        if decided >= 0 && self.begins_with(branches[decided], named, []) { return decided }
+         branches.find_index((b) -> self.begins_with(b, named, [])) ?? whole
+     }
+ 
+@@ -651,7 +680,7 @@ impl SyntaxRun {
+     /// Rule `id` where it stands: a hole standing for it, or a node of it over what its body matches.
+     mut fn ruled(id: SyntaxRuleId, call: int) {
+         let kind = self.rules_from + self.parser.origins[id]
+-        if self.holed_for(kind) { return self.hole(kind) }
++        if self.holed_for(kind) { return self.holed_rule(id, kind) }
+         if !self.enter() { return }
+         let mark = self.mark()
+         self.called(call)
+@@ -662,6 +691,17 @@ impl SyntaxRun {
+         self.leave()
+     }
+ 
++    /// A hole standing for the rule `id`, of `kind`: alone — or, where the rule is a spine and more of what it repeats
++    /// follows, the head of a longer one: `$x:postfix.len()` is any postfix, then `.len()`.
++    mut fn holed_rule(id: SyntaxRuleId, kind: SyntaxKind) {
++        let mark = self.mark()
++        self.hole(kind)
++        let alone = self.mark()
++        let more? = self.parser.rules[id].spine() else { return }
++        self.step(more)
++        if self.mark() > alone { self.close(kind, mark) }
++    }
++
+     /// Notes the call `call` under way: the state its rule returns to.
+     mut fn called(call: int) { self.calls.push(self.parser.atn.backs[call]) }
+ 
+diff --git a/packages/std-syntax/src/scoping.av b/packages/std-syntax/src/scoping.av
+index 8f125dc9b3..9fdc716ba7 100644
+--- a/packages/std-syntax/src/scoping.av
++++ b/packages/std-syntax/src/scoping.av
+@@ -156,7 +156,12 @@ impl SyntaxTree {
+         for k in 0..self.count() {
+             let e = self.count() - 1 - k
+             let f = stop[e]
+-            floor[e] = if f < 0 { -1 } else if self.flagged(f, s.rules.floors) { f } else if quoting[f] < 0 { -1 } else { floor[quoting[f]] }
++            floor[e] = when {
++                f < 0 -> -1
++                self.flagged(f, s.rules.floors) -> f
++                quoting[f] < 0 -> -1
++                _ -> floor[quoting[f]]
++            }
+         }
+         floor
+     }
+diff --git a/packages/std-syntax/src/steps.av b/packages/std-syntax/src/steps.av
+index 4c5c1eb296..3238a01568 100644
+--- a/packages/std-syntax/src/steps.av
++++ b/packages/std-syntax/src/steps.av
+@@ -423,6 +423,21 @@ impl SyntaxStep {
+         }
+     }
+ 
++    /// What this step repeats after its one head, where it is a SPINE: `primary step*`, whose every beginning is a whole
++    /// one too; none for any other step.
++    fn spine() -> SyntaxStep? {
++        let rest = match self.bare() {
++            .Seq(items, _) -> if items.length == 2 && items[0].rule_id() != null { items[1].bare() } else { self },
++            _ -> self,
++        }
++        match rest { .Many(_, _) -> if self.bare() is .Seq { rest } else { null }, _ -> null }
++    }
++
++    /// The tokens each list in this step puts between its items.
++    fn separators() -> List<SyntaxSet> {
++        [b! for s in self.within() for b in [match s { .Sep(_, _, between, _) -> between, _ -> null }] if b != null]
++    }
++
+     /// The rules a node of this step may be the one child of: the rules it calls where one call is all it must make.
+     fn units() -> List<SyntaxRuleId> {
+         match self {
+diff --git a/packages/std-syntax/src/template.av b/packages/std-syntax/src/template.av
+index 21e951a952..8da3563ba4 100644
+--- a/packages/std-syntax/src/template.av
++++ b/packages/std-syntax/src/template.av
+@@ -6,6 +6,7 @@ use @std.engine.encoding.{Encoded}
+ use @std.meta.{sealed}
+ use green.{SyntaxKind, SyntaxTree, cell}
+ use lexicon.{SyntaxLexed, SyntaxTokenId, hole_read, named_from}
++use set.{SyntaxSet, set_of}
+ use syntax.{syntax}
+ use parser.{SyntaxParser}
+ 
+@@ -85,6 +86,57 @@ impl SyntaxParser {
+         if self.matches(template, template.root(), tree, tree.root(), bound) { bound } else { null }
+     }
+ 
++    /// Each place in `tree` one of `patterns` stands, in one walk of it: at each node the patterns filed under its kind
++    /// alone, and where the node is a spine at each beginning of it, as `a.f(x).g` holds `a.f(x)`.
++    fn occurrences(tree: SyntaxTree, patterns: SyntaxPatterns) -> List<SyntaxOccurrence> {
++        let filed = self.standing_in(tree, patterns)
++        if filed.is_empty() { return [] }
++        [o for e in 0..tree.count() for here in [filed.get(tree.kind(e))] if here != null for kids in [self.significant(tree, e)] for p in here! for o in self.occurring(tree, kids, patterns.each[p.pattern], p)]
++    }
++
++    /// Each occurrence of `template`, filed as `p`, over the children `kids` of a node of `tree`: all of them, or each
++    /// beginning of them a spine holds.
++    fn occurring(tree: SyntaxTree, kids: List<int>, template: SyntaxTree, p: SyntaxFiled) -> List<
++        SyntaxOccurrence,
++    > {
++        [SyntaxOccurrence { pattern: p.pattern, held: held, bound: b } for upto in p.beginning ?? kids.length..kids.length + 1 if upto > 0 && (p.ending == null || tree.opening(kids[upto - 1]) == p.ending) for held in [kids.take(upto)] for b in self.alignments(self.alignment(template, p.core, tree, held), 0, 0, {})]
++    }
++
++    /// The patterns `tree` may hold, as they are filed: each whose every token `tree` has too — by kind, and where a kind
++    /// says no text of its own, by text — and one of the texts it names besides. Read once an item, before any is tried.
++    fn standing_in(tree: SyntaxTree, patterns: SyntaxPatterns) -> Map<SyntaxKind, List<SyntaxFiled>> {
++        let kinds = set_of(tree.lexed.kinds, self.lexicon.width())
++        mut texts: Map<string, bool> = {}
++        for i, k in tree.lexed.kinds { if self.worded(k) { texts.set(tree.token_text(i), true) } }
++        let stands = [kinds.and(n.kinds) == n.kinds &&
++            n.texts.all((t) -> texts.has(t)) &&
++            (n.any.is_empty() || n.any.any((a) -> tree.text.contains(a))) for n in patterns.needs]
++        if !stands.any(it) { return {} }
++        mut out: Map<SyntaxKind, List<SyntaxFiled>> = {}
++        for k, ps in patterns.filed {
++            let here = ps.filter((p) -> stands[p.pattern])
++            if !here.is_empty() { out.set(k, here) }
++        }
++        out
++    }
++
++    /// Whether a token of the kind `k` is told by its text: a name, a number — no literal, trivia or line's end.
++    fn worded(k: SyntaxTokenId) -> bool { !self.lexicon.trivia[k] && !self.lexicon.breaks[k] && !self.lexicon.literal(k) }
++
++    /// What a source holding the pattern `t`, written as `p`, holds too: the tokens it writes, but for its holes and the
++    /// separators a list may write another way.
++    fn needed(p: SyntaxPatternText, t: SyntaxTree) -> SyntaxNeeds {
++        let written = [e for e in 0..t.count() if t.significant_at(e) &&
++            !self.lexicon.breaks[t.kind(e)] &&
++            !self.separators.any((s) -> s.has(t.kind(e))) &&
++            !(e + 1 < t.count() && t.kind(e + 1) == t.hole())]
++        SyntaxNeeds {
++            kinds: set_of(written.map((e) -> t.kind(e)), self.lexicon.width()),
++            texts: [t.token_text(t.place(e)) for e in written if self.worded(t.kind(e))].distinct(),
++            any: p.any,
++        }
++    }
++
+     /// Whether the entry `te` of `tree` is of the shape of `pe` of `template`, each hole met bound in `bound`.
+     fn matches(
+         template: SyntaxTree,
+@@ -95,44 +147,204 @@ impl SyntaxParser {
+     ) -> bool {
+         match template.entry(pe) {
+             .Hole(stands, _run) -> {
+-                if !self.derives(stands, tree.kind(te)) && !self.derives(tree.kind(te), stands) { return false }
+-                let name = template.hole_name(pe)
+-                let was = bound.get(name)
+-                if was != null {
+-                    return was!.length == 1 &&
+-                        self.shown_at(tree, was![0]) == self.shown_at(tree, te)
+-                }
+-                bound.set(name, [te])
+-                true
++                (self.derives(stands, tree.kind(te)) || self.derives(tree.kind(te), stands)) &&
++                    tree.binds(template.hole_name(pe), [te], bound)
+             },
+             .Token(kind, place) -> tree.kind(te) == kind && tree.token_text(tree.place(te)) == template.token_text(place),
+-            .Node(_) -> {
+-                if tree.kind(te) != template.kind(pe) { return false }
+-                let ps = self.significant(template, pe)
+-                let ts = self.significant(tree, te)
+-                let at = ps.find_index((p) -> template.ran(p)) ?? ps.length
+-                let after = if at == ps.length { 0 } else { ps.length - at - 1 }
+-                if at == ps.length && ts.length != ps.length || ts.length < at + after { return false }
+-                for i in 0..at {
+-                    if !self.matches(template, ps[i], tree, ts[i], bound) { return false }
+-                }
+-                for i in 0..after {
+-                    if !self
+-                        .matches(template, ps[at + 1 + i], tree, ts[ts.length - after + i], bound) { return false }
+-                }
+-                if at < ps.length { bound.set(template.hole_name(ps[at]), ts.slice(at, ts.length - after)) }
+-                true
+-            },
++            .Node(_) -> tree.kind(te) == template.kind(pe) &&
++                self.aligned(template, pe, tree, self.significant(tree, te), bound),
+             .Missing(_) or .Error -> false,
+         }
+     }
+ 
++    /// Whether the sibling entries `held` of `tree` are the children the node `pe` of `template` has, as `alignments` reads
++    /// them: what its holes bind in the first way they stand so.
++    fn aligned(
++        template: SyntaxTree,
++        pe: int,
++        tree: SyntaxTree,
++        held: List<int>,
++        mut bound: Map<string, List<int>>,
++    ) -> bool {
++        let first? = self.alignments(self.alignment(template, pe, tree, held), 0, 0, bound).first() else { return false }
++        for k, v in first { bound.set(k, v) }
++        true
++    }
++
++    /// The children of the node `pe` of `template` beside the sibling entries `held` of `tree`.
++    fn alignment(template: SyntaxTree, pe: int, tree: SyntaxTree, held: List<int>) -> SyntaxAlignment {
++        let between = self.separators[template.kind(pe) - template.rules_from]
++        SyntaxAlignment {
++            template: template,
++            node: pe,
++            parts: template.unseparated(self.significant(template, pe), between),
++            tree: tree,
++            held: held,
++            items: tree.unseparated(held, between),
++        }
++    }
++
++    /// Each way the parts of `a` from `p` on stand for its items from `i` on, `bound` what its holes bound before: what they
++    /// bind then. A part is one item, but for those that gather several — a run, a spine's head hole: the last of them is
++    /// what the parts after it leave, so a pattern gathering once stands one way; one before it may end anywhere.
++    fn alignments(a: SyntaxAlignment, p: int, i: int, bound: Map<string, List<int>>) -> List<
++        Map<string, List<int>>,
++    > {
++        let at = (p..a.parts.length).find((k) -> a.gathers(k)) ?? a.parts.length
++        let from = i + at - p
++        if at == a.parts.length && from != a.items.length || from > a.items.length { return [] }
++        mut own = bound
++        for k in p..at {
++            if !self.matches(a.template, a.parts[k], a.tree, a.items[i + k - p], own) { return [] }
++        }
++        if at == a.parts.length { return [own] }
++        let name = a.template.hole_name(a.parts[at])
++        let least = if a.template.ran(a.parts[at]) { from } else { from + 1 }
++        let most = a.items.length - [k for k in at + 1..a.parts.length if !a.gathers(k)].length
++        let last = !(at + 1..a.parts.length).any((k) -> a.gathers(k))
++        mut out: List<Map<string, List<int>>> = []
++        for to in if last && most > least { most } else { least }..most + 1 {
++            for rest in self.alignments(a, at + 1, to, own) {
++                mut whole = rest
++                if a.tree.binds(name, a.gathered(from, to), whole) { out.push(whole) }
++            }
++        }
++        out
++    }
++
++    /// `texts`, each a pattern: filed by the node each is, or said where one does not read as a template.
++    fn patterns(texts: List<SyntaxPatternText>) -> SyntaxPatterns {
++        let each = texts.map((t) -> self.template(t.text, t.of))
++        SyntaxPatterns {
++            each: each,
++            filed: filed_by_kind([self.filing(i, t, self.cores(t).last()!) for i, t in each]),
++            refused: [unread_pattern(texts[i].text) for i, t in each if t.broken()],
++            needs: [self.needed(texts[i], t) for i, t in each],
++        }
++    }
++
++    /// The pattern `t`, the `i`th of its table, filed by its node `core`.
++    fn filing(i: int, t: SyntaxTree, core: int) -> SyntaxFiled {
++        let spined = self.rules.get(t.rule_of(core) ?? -1)?.spine() != null
++        let parts = self.significant(t, core)
++        let opens = if spined { t.opening(parts.last()!) } else { null }
++        SyntaxFiled {
++            pattern: i,
++            core: core,
++            kind: t.kind(core),
++            beginning: if spined { parts.length } else { null },
++            ending: if opens == self.lexicon.unknown() { null } else { opens },
++        }
++    }
++
+     /// The children of `e` in `t` that are not trivia.
+     fn significant(t: SyntaxTree, e: int) -> List<int> {
+         [c for c in t.children(e) if t.kind(c) >= t.rules_from || !self.lexicon.trivia[t.kind(c)]]
+     }
+ }
+ 
++/// A node of a template read against sibling entries of a tree: the template's children and the tree's, each without the
++/// separators that stand between the items of a list — they say nothing the items do not, so `(a, b,)` is `(a, b)`.
++type SyntaxAlignment = {
++    template: SyntaxTree,
++    node: int,
++    parts: List<int>,
++    tree: SyntaxTree,
++    held: List<int>,
++    items: List<int>,
++}
++
++impl SyntaxAlignment {
++    /// Whether the part `k` gathers several items.
++    fn gathers(k: int) -> bool { self.template.gathers(self.parts[k], self.node) }
++
++    /// The items from `from` up to `to` as they stand in the tree, the separators between them with them.
++    fn gathered(from: int, to: int) -> List<int> {
++        if from >= to { return [] }
++        self.held.filter((e) -> e >= self.items[from] && e <= self.items[to - 1])
++    }
++}
++
++/// A pattern's place in a table: the pattern by its index, the entry of its template that is a node of `kind`, and — where
++/// that is a spine — the fewest of a node's children it stands over: their beginnings from there on are each tried.
++type SyntaxFiled = {
++    pattern: int,
++    core: int,
++    kind: SyntaxKind,
++    beginning: int? = null,
++    /// The token the last of the children it stands over opens with; none where a hole may.
++    ending: SyntaxTokenId? = null,
++}
++
++/// What a source holding a pattern holds too: tokens of every kind in `kinds`, a token of each of `texts`, and one of
++/// `any`, where it names some.
++type SyntaxNeeds = { kinds: SyntaxSet, texts: List<string>, any: List<string> }
++
++/// `given` by the kind each is filed under.
++fn filed_by_kind(given: List<SyntaxFiled>) -> Map<SyntaxKind, List<SyntaxFiled>> { given.grouped_by(it.kind) }
++
++/// A pattern as written, and the rule it is read as: the language's start where it names none.
++export type SyntaxPatternText = {
++    text: string,
++    of: string? = null,
++    /// Texts one of which stands wherever it is worth looking for: a source with none of them is never walked for it.
++    any: List<string> = [],
++}
++
++/// PATTERNS, each a template, filed by the kind of the node it is, so one walk of a tree tries at a node those of its kind
++/// alone; and each that does not read, said.
++export type SyntaxPatterns = {
++    each: List<SyntaxTree>,
++    filed: Map<SyntaxKind, List<SyntaxFiled>>,
++    refused: List<string>,
++    /// What each is told by, before it is tried.
++    needs: List<SyntaxNeeds>,
++}
++
++/// Where a pattern stands in a tree: the pattern by its index, the sibling entries it stands over, and what each of its
++/// holes binds.
++export type SyntaxOccurrence = { pattern: int, held: List<int>, bound: Map<string, List<int>> }
++
++impl SyntaxTree {
++    /// The kind of the first token `e` holds that says something; none where it holds none.
++    fn opening(e: int) -> SyntaxTokenId? {
++        let first? = (e - self.size(e) + 1..e + 1).find(self.significant_at) else { return null }
++        self.kind(first)
++    }
++
++    /// Whether the hole `p` under the node `pe` of this template gathers several siblings: a run, or a spine's head — the
++    /// hole standing for the very rule it heads.
++    fn gathers(p: int, pe: int) -> bool {
++        match self.entry(p) { .Hole(stands, run) -> run || stands == self.kind(pe), _ -> false }
++    }
++
++    /// The sibling entries `held` without the tokens of the kinds `between`.
++    fn unseparated(held: List<int>, between: SyntaxSet) -> List<int> {
++        if between.empty() { return held }
++        held.filter((e) -> self.kind(e) >= self.rules_from || !between.has(self.kind(e)))
++    }
++
++    /// Whether the hole `name` binds the sibling entries `held`: unbound in `bound` till now, or bound to the same tokens.
++    fn binds(name: string, held: List<int>, mut bound: Map<string, List<int>>) -> bool {
++        let was? = bound.get(name) else {
++            bound.set(name, held)
++            return true
++        }
++        self.tokens_of(was) == self.tokens_of(held)
++    }
++
++    /// The texts of the tokens the sibling entries `held` hold, trivia left out.
++    fn tokens_of(held: List<int>) -> List<string> {
++        [self.token_text(self.place(x)) for e in held for x in e - self.size(e) + 1..e + 1 if self.significant_at(x)]
++    }
++
++    /// Where the sibling entries `held` stand together: the first's start to the last's end; none where they hold no token.
++    fn span_over(held: List<int>) -> SyntaxSpan? {
++        let spans = [s! for e in held for s in [self.span_of(e)] if s != null]
++        if spans.is_empty() { null } else { SyntaxSpan { from: spans[0].from, to: spans.last()!.to } }
++    }
++}
++
+ impl SyntaxSplice {
+     /// Appends an entry of `kind` spanning `size` entries, its `note` beside it.
+     mut fn noting(kind: SyntaxKind, size: int, note: List<int>) {
+@@ -251,6 +463,8 @@ fn misfilled(name: string, stands: string, text: string) -> string { "`\$${name}
+ 
+ fn sugar_of_nothing(of: string) -> string { "a sugar rewrites a `${of}`, and no rule is named so" }
+ 
++fn unread_pattern(text: string) -> string { "the pattern `${text}` does not read: each thing it matches is written as this language writes it" }
++
+ fn sugar_whole() -> string { "a sugar rewrites within one item, and this pattern matches a whole source" }
+ 
+ fn hole_unbound(name: string) -> string { "the meaning fills `\$${name}`, which the pattern binds nowhere" }
+@@ -290,14 +504,23 @@ impl SyntaxSugar {
+ /// A language's sugars as its grammar holds them: made by `SyntaxParser.sugars` alone, so a tree is rewritten only by
+ /// sugars that stand in it, and each refused is said in its own words and rewrites nothing.
+ @sealed
+-export type SyntaxSugars = { each: List<SyntaxSugar>, refused: List<string> }
++export type SyntaxSugars = {
++    each: List<SyntaxSugar>,
++    refused: List<string>,
++    /// Each sugar under every kind its pattern's one-child chain is a node of.
++    filed: Map<SyntaxKind, List<SyntaxFiled>>,
++}
+ 
+ impl SyntaxParser {
+     /// `given` held as this language's sugars: each that stands in its grammar, and each fault of one that does not.
+     fn sugars(given: List<SyntaxSugar>) -> SyntaxSugars {
++        let each = given.filter((g) -> self.sugar_faults(g).is_empty())
+         SyntaxSugars {
+-            each: given.filter((g) -> self.sugar_faults(g).is_empty()),
++            each: each,
+             refused: given.flat_map((g) -> self.sugar_faults(g)),
++            filed: filed_by_kind(
++                [SyntaxFiled { pattern: i, core: c, kind: g.pattern.kind(c) } for i, g in each for c in self.cores(g.pattern) if self.core(g.pattern, g.pattern.kind(c)) == c],
++            ),
+         }
+     }
+ 
+@@ -310,17 +533,16 @@ impl SyntaxParser {
+         let anchors = sugars.flat_map(it.pattern.token_kinds()).filter(it != self.lexicon.unknown())
+         if !tree.lexed.kinds.any((k) -> anchors.contains(k)) { return SyntaxMeant { tree: tree, origins: [e for e in 0..tree.count()] } }
+         mut s = splice()
+-        self.emitted(tree, tree.root(), sugars, s)
++        self.emitted(tree, tree.root(), held, s)
+         SyntaxMeant { tree: s.tree(tree), origins: s.origins }
+     }
+ 
+     /// The entry `e` of `tree` appended to `s`, rewritten.
+-    fn emitted(tree: SyntaxTree, e: int, sugars: List<SyntaxSugar>, mut s: SyntaxSplice) {
+-        for g in sugars {
+-            let core = self.core(g.pattern, tree.kind(e))
+-            if core == null { continue }
++    fn emitted(tree: SyntaxTree, e: int, sugars: SyntaxSugars, mut s: SyntaxSplice) {
++        for f in sugars.filed.get(tree.kind(e)) ?? [] {
++            let g = sugars.each[f.pattern]
+             mut bound: Map<string, List<int>> = {}
+-            if self.matches(g.pattern, core!, tree, e, bound) { return self.meaning(g, tree, e, bound, sugars, s) }
++            if self.matches(g.pattern, f.core, tree, e, bound) { return self.meaning(g, tree, e, bound, sugars, s) }
+         }
+         match tree.entry(e) {
+             .Token(kind, place) -> s.token(kind, tree.token_text(place)),
+@@ -343,7 +565,7 @@ impl SyntaxParser {
+         tree: SyntaxTree,
+         e: int,
+         bound: Map<string, List<int>>,
+-        sugars: List<SyntaxSugar>,
++        sugars: SyntaxSugars,
+         mut s: SyntaxSplice,
+     ) {
+         let means = g.means
+@@ -391,14 +613,17 @@ impl SyntaxParser {
+ 
+     /// The entry of `t` a sugar of the kind `kind` is: from its root down through each node of one child, the first of
+     /// that kind; none where there is none.
+-    fn core(t: SyntaxTree, kind: SyntaxKind) -> int? {
+-        mut at = t.root()
+-        while t.kind(at) != kind {
+-            let children = self.significant(t, at)
+-            if children.length != 1 || t.kind(children[0]) < t.rules_from { return null }
+-            at = children[0]
++    fn core(t: SyntaxTree, kind: SyntaxKind) -> int? { self.cores(t).find((e) -> t.kind(e) == kind) }
++
++    /// The entries of `t` that are all of it: its root, then each node that is its parent's one child.
++    fn cores(t: SyntaxTree) -> List<int> {
++        mut out = [t.root()]
++        while true {
++            let children = self.significant(t, out.last()!)
++            if children.length != 1 || t.rule_of(children[0]) == null { return out }
++            out.push(children[0])
+         }
+-        at
++        out
+     }
+ 
+     /// Whether a hole standing for `outer` takes a node of `inner`: the same kind, or one `outer` derives through rules of
+diff --git a/packages/std-syntax/src/tests/patterns_spec.av b/packages/std-syntax/src/tests/patterns_spec.av
+new file mode 100644
+index 0000000000..eeb0c83ee9
+--- /dev/null
++++ b/packages/std-syntax/src/tests/patterns_spec.av
+@@ -0,0 +1,108 @@
++// A language's patterns found in a tree, in one walk: each at the nodes of its own kind, a spine's head hole gathering
++// what stands before the steps written after it.
++use @std.test.{all_of, same}
++use parser.{SyntaxParser}
++use pattern.{run, whitespace}
++use shape.{fold, left, ref, shape}
++use syntax.{rule, syntax, token}
++use template.{SyntaxPatternText}
++
++syntax Spine {
++    start: e
++    token space { pattern: whitespace(), trivia: true }
++    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
++    rule e { shape: shape { arrow / sum } }
++    rule arrow { shape: shape { "(" word % "," ")" "->" e } }
++    rule sum { shape: fold(ref(chain), [left(["="]), left(["+"])]) }
++    rule chain { shape: shape { atom step* } }
++    rule step { shape: shape { "." word | "(" e % ","? ")" } }
++    rule atom { shape: shape { word | "(" e ")" } }
++}
++
++const SPINE: SyntaxParser = Spine.compiled()
++
++/// Each place in `source` the patterns `texts` stand: the pattern by its place, the source it stands over, and what each
++/// hole binds; after them, each pattern that does not read.
++fn found(source: string, texts: List<string>) -> string {
++    let tree = SPINE.parsed(source)
++    let patterns = SPINE.patterns(texts.map((t) -> SyntaxPatternText { text: t }))
++    let shown = (held: List<int>) -> {
++        let span = tree.span_over(held)
++        if span == null { "" } else { source.substring(span!.from, span!.to) }
++    }
++    SPINE
++        .occurrences(tree, patterns)
++        .map(
++            (o) -> "${o.pattern}: ${shown(o.held)}${[" ${k}=${shown(v)}" for k, v in o.bound].join("")}",
++        )
++        .concat(patterns.refused)
++        .join(" / ")
++}
++
++spec "syntax patterns — a spine's head" {
++    then "a hole heading a spine by its rule's name gathers every step before those written after it" {
++        same(found("a.b.c.add(d)", ["\$xs:chain.add(\$v)"]), "0: a.b.c.add(d) v=d xs=a.b.c")
++    }
++    then "a spine is found at each of its beginnings, inside a longer one" {
++        same(
++            found("a.add(b).add(c).d", ["\$xs:chain.add(\$v)"]),
++            "0: a.add(b) v=b xs=a / 0: a.add(b).add(c) v=c xs=a.add(b)",
++        )
++    }
++    then "a spine with nothing before the steps written is no match" {
++        same(found("add(d)", ["\$xs:chain(\$v).add(\$w)"]), "")
++    }
++    then "a name holed twice binds the same tokens, whatever each stands as" {
++        all_of(
++            [
++                same(
++                    found(
++                        "a.b = a . b.add(c) + a.b",
++                        ["\$xs:chain = \$xs:chain.add(\$v)", "\$xs:chain = \$xs:chain"],
++                    ),
++                    "",
++                ),
++                same(
++                    found("a.b = a . b.add(c)", ["\$xs:chain = \$xs:chain.add(\$v)"]),
++                    "0: a.b = a . b.add(c) xs=a.b v=c",
++                ),
++                same(found("a.b = a.c.add(c)", ["\$xs:chain = \$xs:chain.add(\$v)"]), ""),
++            ],
++        )
++    }
++    then "a hole heading a spine inside a group is a value there, never the group another rule opens with" {
++        same(found("(a.b.get(c))", ["(\$m:chain.get(\$k))"]), "0: (a.b.get(c)) k=c m=a.b")
++    }
++}
++
++spec "syntax patterns — one walk" {
++    then "patterns of several kinds are each found where they stand, in the order the tree is read" {
++        same(
++            found("a = a.add(b)", ["\$x:chain = \$y:chain", "\$xs:chain.add(\$v)"]),
++            "1: a.add(b) v=b xs=a / 0: a = a.add(b) x=a y=a.add(b)",
++        )
++    }
++    then "a list ending in its separator is the list without it" {
++        all_of(
++            [
++                same(found("f(a, b,)", ["f(\$x, \$y)"]), "0: f(a, b,) x=a y=b"),
++                same(found("f(a, b, c)", ["f(\$x, \$y)"]), ""),
++            ],
++        )
++    }
++    then "a pattern that does not read is said, and found nowhere" {
++        same(
++            found("a", ["\$x ="]),
++            "the pattern `\$x =` does not read: each thing it matches is written as this language writes it",
++        )
++    }
++}
++
++spec "syntax patterns — several runs" {
++    then "a pattern gathering more than once within a part of it is found once, the first way it stands" {
++        same(
++            found("f(a, b, c, b)", ["f(\$head..., b, \$rest...)"]),
++            "0: f(a, b, c, b) rest=c, b head=a",
++        )
++    }
++}
+diff --git a/packages/std-ui/src/realize/dom/exact.av b/packages/std-ui/src/realize/dom/exact.av
+index dc7f021926..d7d1fad425 100644
+--- a/packages/std-ui/src/realize/dom/exact.av
++++ b/packages/std-ui/src/realize/dom/exact.av
+@@ -130,6 +130,9 @@ export type Watch = {
+ 
+ fn key_of(cell: ptr) -> string { "${avra_box_key(cell)}" }
+ 
++/// A cell a placed reading reads: its key, and the reading's place.
++type CellRead = { key: string, at: int }
++
+ /// A painted page under watch: each reading's cells observed and filed under
+ /// the readings that read them, and the structural cells observed too, so a
+ /// write to one is logged and the turn knows to paint whole.
+@@ -137,14 +140,10 @@ export fn watching(page: List<Element>) -> Watch {
+     let placed = placed_in(page)
+     let structural = structural_cells(page)
+     for cell in structural { let _ = avra_box_observe(cell) }
++    for p in placed { for cell in p.reading.cells { let _ = avra_box_observe(cell) } }
++    let reads = [CellRead { key: key_of(cell), at: at } for at, p in placed for cell in p.reading.cells]
+     mut index: Map<string, List<int>> = {}
+-    for at, p in placed {
+-        for cell in p.reading.cells {
+-            let _ = avra_box_observe(cell)
+-            let key = key_of(cell)
+-            index.set(key, (index.get(key) ?? []).concat([at]))
+-        }
+-    }
++    for key, rs in reads.grouped_by(it.key) { index.set(key, rs.map(it.at)) }
+     Watch {
+         placed: placed,
+         under: index,
+@@ -157,13 +156,7 @@ export fn watching(page: List<Element>) -> Watch {
+ 
+ impl Watch {
+     /// The positions of the readings under the keys the runtime logged, each once.
+-    fn affected(changed: List<int>) -> List<int> {
+-        changed
+-            .fold([]) { seen, key ->
+-                let under = self.under.get("${key}") ?? []
+-                seen.concat([i for i in under if !seen.contains(i)])
+-            }
+-    }
++    fn affected(changed: List<int>) -> List<int> { [i for key in changed for i in self.under.get("${key}") ?? []].distinct() }
+ 
+     /// One reading brought up to date: the patch that says its new words, or
+     /// none when they came out as they were (the cutoff).
+diff --git a/packages/std-validate/src/formats.av b/packages/std-validate/src/formats.av
+index 4516b31367..abb7706346 100644
+--- a/packages/std-validate/src/formats.av
++++ b/packages/std-validate/src/formats.av
+@@ -83,8 +83,7 @@ fn section_value(doc: TomlDoc, section: string) -> Value {
+ 
+ /// The names one step below `section`, first appearance first.
+ fn children(doc: TomlDoc, section: string) -> List<string> {
+-    let steps = [next_step(s, section) for s in doc.sections() if below(s, section)]
+-    [c for i, c in steps if steps.index_of(c) == i]
++    [next_step(s, section) for s in doc.sections() if below(s, section)].distinct()
+ }
+ 
+ fn below(s: string, section: string) -> bool {
+diff --git a/tools/idioms.baseline b/tools/idioms.baseline
+index 3e87361c10..d514eb5374 100644
+--- a/tools/idioms.baseline
++++ b/tools/idioms.baseline
+@@ -121,8 +121,11 @@ fns.dead_parameter	packages/std-sqlite/src/tests/sqlite-refusals/sqlite-refusals
+ let_stmt.unmutated_mut	packages/std-avrac/src/features/components/tests/components/components.av	mut b = P { x: 0 }
+ let_stmt.unmutated_mut	packages/std-avrac/src/features/mutation/tests/mut/mut.av	mut last = steps + 1
+ lists.bool_comprehension_range	packages/std-avrac/src/features/formats/format.av	[name_part(s.char_code(i)) for i in 0..s.length].all(it)
++lists.bool_comprehension	packages/std-avrac/src/features/formats/format.av	[name_part(s.char_code(i)) for i in 0..s.length].all(it)
+ lists.bool_comprehension_range	packages/std-http/src/route.av	[covers_seg(x[j], y[j]) for j in 0..n].all(it)
++lists.bool_comprehension	packages/std-http/src/route.av	[covers_seg(x[j], y[j]) for j in 0..n].all(it)
+ lists.bool_comprehension_range	packages/std-http/src/tests/frame_test.av	[split_agrees(b, i, whole) for i in 1..b.length].all(it)
++lists.bool_comprehension	packages/std-http/src/tests/frame_test.av	[split_agrees(b, i, whole) for i in 1..b.length].all(it)
+ loops.push_loop	packages/std-avrac/src/features/structs/tests/named_managed/named_managed.av	for v in wide { bag.push(v) }
+ loops.push_loop	packages/std-text/src/tests/text/text.av	for w in ["one", " ", "two", " ", "three"] { t.push(w) }
+ nullable.nullable_flag_local	packages/std-avrac/src/compiler/backend/interp.av	mut answer: Val? = null
+@@ -378,8 +381,6 @@ structs.id_indexed	packages/std-program/src/interned.av	id.index < states.length
+ structs.id_indexed	packages/std-program/src/interned.av	if id.index < answers.length { answers[id.index] } else { null }
+ structs.id_indexed	packages/std-program/src/tests/support/tiny_tree.av	fn seat_place(seat: TinySeat) -> TapePlace? { self.seats.get()[seat.index] }
+ structs.id_indexed	packages/std-avra/src/lowers.av	fn held_layout(v: Reg) -> Layout { self.layouts.get()[v.index] }
+-compiler.bucket_regrown	packages/std-engine/src/frontier.av	for held in f.held { answers.set(held.key, (answers.get(held.key) ?? []).concat([held.answer])) }
+-compiler.bucket_regrown	packages/std-engine/src/frontier.av	for k, a in self.every_held() { answers.set(k, (answers.get(k) ?? []).concat([a])) }
+ compiler.bucket_regrown	packages/std-native/src/llvm.av	at.set(bd.name, (at.get(bd.name) ?? []).concat([i]))
+ compiler.bucket_regrown	packages/std-native/src/llvm.av	if home == null { homeless.push(i) } else { homed.set(home!, (homed.get(home!) ?? []).concat([i])) }
+ compiler.bucket_regrown	packages/std-native/src/llvm.av	for i, st in l.statics { static_at.set(st.name, (static_at.get(st.name) ?? []).concat([i])) }

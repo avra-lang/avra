@@ -1,0 +1,75 @@
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 116ed137ad1..1b9dc83447c 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -6,6 +6,7 @@
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+ use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
++use @std.engine.ran.{RAN_PROGRAM}
+ use items.{AvraPackageFile}
+ use @std.ir.{
+     BoxKind,
+@@ -235,11 +236,19 @@ impl AvraCodeGraph {
+     fn recorded(b: AvraBuilt) -> AvraBuilt {
+         let marked = [u.symbol.spelled() for u in b.units if !leaf(u)].distinct()
+         let named = [Named { id: i, name: n, own: self.recorded_own(n) } for i, n in marked]
++            .concat([Named { id: marked.length, name: RAN_PROGRAM, own: self.whole() }])
+         mut ids: Map<string, int> = {}
+         for n in named { ids.set(n.name, n.id) }
+         b with { entry: prologued(b.entry, named), units: b.units.map((u) -> if leaf(u) { u } else { entered(u, ids.get(u.symbol.spelled())!) }) }
+     }
+ 
++    /// What the whole program is read by: the ground, and each unit by its name, its own code and the units it names —
++    /// what it names too, since a unit calling one fn where it called another is otherwise the same code.
++    fn whole() -> string {
++        let units = [own_line(n, self.own_of(n)) for n, _u in self.units]
++        blake_key("ran program 1;${self.ground()};${units.join(";")}")
++    }
++
+     /// What the unit `name` is read by once it ran: its own code and the whole code of each unit it names that marks
+     /// nothing, since those run unseen.
+     fn recorded_own(name: string) -> string {
+@@ -249,7 +258,11 @@ impl AvraCodeGraph {
+     }
+ }
+ 
+-/// A unit the entry names to the recorder: its mark, its symbol and what it is read by.
++/// A unit's name, its own code and the units it names.
++fn own_line(name: string, own: AvraOwnCode) -> string { "${name} ${own.key} ${own.refs.join(",")}" }
++
++/// A unit the entry names to the recorder: its mark, its symbol and what it is read by — the whole program last, as a
++/// unit no symbol names, which never runs.
+ type Named = { id: int, name: string, own: string }
+ 
+ /// Whether `u` calls nothing, so it is read through each unit that names it.
+diff --git a/packages/std-engine/src/ran.av b/packages/std-engine/src/ran.av
+index d6214a54f12..31d2ef47210 100644
+--- a/packages/std-engine/src/ran.av
++++ b/packages/std-engine/src/ran.av
+@@ -4,6 +4,7 @@
+ //! instruction for instruction, and nothing else. A program that records nothing reads no code, and its questions are
+ //! keyed by the whole code they could reach.
+ use @std.engine.encoding.{Encoded}
++use @std.time.{now_ns}
+ 
+ /// What a program that records the code it runs answers: a span opened, the units that ran since a span was opened —
+ /// the span closed and the one around it in force again — and a unit's own code's hash, none for a unit it lacks.
+@@ -52,6 +53,17 @@ fn own_of(name: string) -> string? {
+     (r.own)(name)
+ }
+ 
++/// The unit a recording program names itself by, its own code the whole program's: no symbol is spelled so.
++export const RAN_PROGRAM: string = "@program"
++
++/// WHAT CODE THIS PROGRAM IS, for an answer made by all of it — by a child it built, which marks nothing here: the whole
++/// program's where it records its code, else `whole`, its `code_hash` of what makes the answer, which says nothing in a
++/// program that records. Where neither stands it is a word no other run gives, so what is kept by it is never found.
++export fn program_code(whole: string?) -> string {
++    let held = if avra_ran_known() == 0 { whole } else { own_of(RAN_PROGRAM) }
++    held ?? "${now_ns()}"
++}
++
+ /// The question the unit `name`'s own code is read by.
+ fn ran_question(name: string) -> EngineQuestion { EngineQuestion { query: RAN_CODE, code: RAN_LAYOUT, arguments: name.bytes() } }
+ 

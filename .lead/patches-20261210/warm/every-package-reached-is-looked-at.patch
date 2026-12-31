@@ -1,0 +1,159 @@
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index b9f0788865..08160a22ad 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -284,19 +284,39 @@ impl AvraPackage {
+         match row.value { .Strs(names) -> names.map(spelled_by_use), rest -> [] }
+     }
+ 
+-    /// Places each package this one reaches where this run says it lies — one its files import, where its manifest names
+-    /// it by a path, else a std package under `std_root` — and each of theirs in turn: one placed elsewhere before, as a
+-    /// kept frontier places it, is placed again, so nothing read there stands for what lies here.
++    /// Places each package this one reaches where this run says it lies, nearest first: one its files import, where its
++    /// manifest names it by a path, else a std package under `std_root`; then each of theirs, whether it was placed or
++    /// stood there already, as a kept frontier places it — what it imports may have moved since. One nobody reached
++    /// names a place for lies nowhere, wherever it lay before.
+     fn place_reached(std_root: string?) {
+-        let here? = in_force().on_disk(self.file("")) else { return }
+-        let rows = self.dependencies()
+-        for name in self.packages_imported(self.listed()) {
+-            let dir? = reached_dir(name, rows.get(name), here, std_root) else { continue }
+-            if in_force().on_disk(AvraPackage { name: name }.file("")) == dir { continue }
+-            AvraPackage.lying_at(name, dir).place_reached(std_root)
++        mut met: Map<string, bool> = {}
++        met.set(self.name, true)
++        mut nowhere: List<string> = []
++        mut open = [self]
++        while !open.is_empty() {
++            mut next: List<AvraPackage> = []
++            for p in open {
++                let here? = in_force().on_disk(p.file("")) else { continue }
++                let rows = p.dependencies()
++                for name in p.imported() {
++                    if met.has(name) { continue }
++                    let dir? = reached_dir(name, rows.get(name), here, std_root) else {
++                        nowhere.push(name)
++                        continue
++                    }
++                    met.set(name, true)
++                    next.push(AvraPackage.lying_at(name, dir))
++                }
++            }
++            open = next
+         }
++        for name in nowhere { if !met.has(name) { in_force().unplaced(name) } }
+     }
+ 
++    /// Each package a written file of this one imports, once.
++    @question
++    fn imported() -> List<string> { self.packages_imported(self.listed()) }
++
+     /// The files a caller names as this package's own that its sources' directory does not hold: an entry outside it.
+     @question
+     fn admitted() -> List<string> { [] }
+diff --git a/packages/std-avra/src/tests/packages_spec.av b/packages/std-avra/src/tests/packages_spec.av
+index 9208a87b7d..f44b629f70 100644
+--- a/packages/std-avra/src/tests/packages_spec.av
++++ b/packages/std-avra/src/tests/packages_spec.av
+@@ -392,6 +392,81 @@ spec "program — a package reaches its dependencies" {
+     }
+ }
+ 
++/// The package `name` as it is written now: one file importing each of `imports`, by its last word, and a manifest whose
++/// rows name each of `rows`, `<package>=<path>`. Nothing is placed.
++fn package_written(name: string, imports: List<string>, rows: List<string>) {
++    let p = AvraPackage { name: name }
++    let lines = ["\"${r.split("=")[0]}\" = { path = \"${r.split("=")[1]}\" }" for r in rows]
++    ctx.engine
++        .buffered(
++            EnginePlace.Package(name).at("avra.toml"),
++            "[package]\nname = \"${name}\"\n\n[dependencies]\n${lines.join("\n")}\n",
++        )
++    ctx.engine
++        .buffered(EnginePlace.Package(name).at("src/m.av"), ["use ${i}.m.{f}\n" for i in imports].join(""))
++    p.list(AvraSources { root: "src", paths: ["src/m.av"] })
++}
++
++/// Where each package of `names` lies, `-` for one that lies nowhere.
++fn where_lie(names: List<string>) -> string { [ctx.engine.on_disk(EnginePlace.Package(n).at("")) ?? "-" for n in names].join(" ") }
++
++/// `app`, which uses `gens`, which uses `base`, placed as a build before left them; `deep` stands and nothing names it.
++fn gens_stood() -> AvraPackage {
++    package_written("@w.app", ["@w.gens"], ["@w.gens=/w/gens"])
++    package_written("@w.gens", ["@w.base"], ["@w.base=/w/base"])
++    package_written("@w.base", [], [])
++    package_written("@w.deep", [], [])
++    let app = AvraPackage.lying_at("@w.app", "/w/app")
++    app.place_reached(null)
++    app
++}
++
++spec "program — what a package reaches moves beneath one that stands" {
++    then "a package newly reached beneath one placed already is placed, two packages down" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let app = gens_stood()
++        let before = where_lie(["@w.gens", "@w.base", "@w.deep"])
++        package_written("@w.base", ["@w.deep"], ["@w.deep=/w/deep"])
++        app.place_reached(null)
++        same(
++            "${before} | ${where_lie(["@w.gens", "@w.base", "@w.deep"])}",
++            "/w/gens /w/base - | /w/gens /w/base /w/deep",
++        )
++    }
++    then "a package that moves beneath one that stands is placed where it lies now" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let app = gens_stood()
++        package_written("@w.gens", ["@w.base"], ["@w.base=/moved/base"])
++        app.place_reached(null)
++        same(where_lie(["@w.gens", "@w.base"]), "/w/gens /moved/base")
++    }
++    then "two packages that import each other are each placed once, and the walk ends" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let app = gens_stood()
++        package_written("@w.base", ["@w.gens", "@w.app"], ["@w.gens=/w/gens", "@w.app=/w/app"])
++        app.place_reached(null)
++        same(where_lie(["@w.app", "@w.gens", "@w.base"]), "/w/app /w/gens /w/base")
++    }
++    then "a package two name by two paths lies where the nearer one says, however often it is asked" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        package_written("@w.app", ["@w.gens", "@w.base"], ["@w.gens=/w/gens", "@w.base=/near/base"])
++        package_written("@w.gens", ["@w.base"], ["@w.base=/far/base"])
++        package_written("@w.base", [], [])
++        let app = AvraPackage.lying_at("@w.app", "/w/app")
++        app.place_reached(null)
++        let first = where_lie(["@w.base"])
++        app.place_reached(null)
++        same("${first} ${where_lie(["@w.base"])}", "/near/base /near/base")
++    }
++    then "a package whose row is gone lies nowhere, though what imports it still does" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let app = gens_stood()
++        package_written("@w.gens", ["@w.base"], [])
++        app.place_reached(null)
++        same(where_lie(["@w.gens", "@w.base"]), "/w/gens -")
++    }
++}
++
+ /// The package `@q/own` placed by its manifest's name and named as a `use` spells it: the name, the packages its
+ /// program stands in, its units and what it refuses.
+ fn own_program() -> string {
+diff --git a/packages/std-engine/src/files.av b/packages/std-engine/src/files.av
+index 9f5defe7cd..670562ab50 100644
+--- a/packages/std-engine/src/files.av
++++ b/packages/std-engine/src/files.av
+@@ -205,6 +205,15 @@ impl Engine {
+             )
+     }
+ 
++    /// `package` lies nowhere on this machine: every input read from where it lay is moved.
++    fn unplaced(package: string) {
++        if !self.places.get().has(package) { return }
++        mut left = self.places.get()
++        let _ = left.remove(package)
++        self.places.set(left)
++        self.changed([k for k, _s in self.stamped.get() if self.input_in(k, package)])
++    }
++
+     /// Whether the input known as `key` reads a file or a directory of `package`.
+     fn input_in(key: EngineHash, package: string) -> bool {
+         let bytes? = self.store.blob(key) else { return false }

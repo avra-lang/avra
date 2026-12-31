@@ -1,0 +1,5 @@
+# busy.pl <who file>: how long how many processes of a build spent CPU at once, by what each interval's CPU says; the most memory of one worker and of all
+my (%last, %row, @t, $mb, $one); open my $f, "<", $ARGV[0]; while (<$f>) { my ($t, $p, $pp, $c, $m, $w) = split / /, $_, 6; my @c = reverse split /[:]/, $c; my $s = $c[0] + 60 * ($c[1] // 0) + 3600 * ($c[2] // 0); $row{$t}{$p} = [$s, $m, $w] }
+my ($then, $was); my %at; my %kind; for my $t (sort { $a <=> $b } keys %row) { my $all = 0; $all += $_->[1] for values %{$row{$t}}; $mb = $all if $all > ($mb // 0); for (values %{$row{$t}}) { $one = $_->[1] if $_->[1] > ($one // 0) }
+  next if defined $then && $t - $then < 1; if (defined $then) { my $u = 0; for my $p (keys %{$row{$t}}) { my $d = $row{$t}{$p}[0] - ($was->{$p}[0] // 0); $u += $d if $d > 0 } my $n = $u / ($t - $then); $at{int($n + 0.5)} += $t - $then } $then = $t; $was = $row{$t} }
+print "  seconds with so many cores busy: ", join(", ", map { sprintf "%d: %.0f s", $_, $at{$_} } sort { $a <=> $b } keys %at), "; all of them hold at most $mb MB resident (shared pages counted in each), one at most $one\n";

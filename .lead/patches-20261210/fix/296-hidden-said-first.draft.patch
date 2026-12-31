@@ -1,0 +1,186 @@
+avra-8sb5.10.296: a file that hides what it declares is said first wherever anything is refused.
+DRAFT, base c87853001d: no spec of it has run, no compiler is built with it.
+
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 44e686ab7e..0a79f853df 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -5714,7 +5714,13 @@ fn unseen_type(name: string) -> AvraVoice {
+     }
+ }
+ 
+-fn unlaid(t: SyntaxType) -> AvraVoice { AvraVoice { said: "a value of `${avra_shown(t)}` has no layout" } }
++/// A type has no layout for a reason said elsewhere: a declaration of it that did not read, or a type never learned.
++fn unlaid(t: SyntaxType) -> AvraVoice {
++    AvraVoice {
++        said: "a value of `${avra_shown(t)}` has no layout",
++        cause: AvraCause.Follows,
++    }
++}
+ fn unwalked(t: SyntaxType) -> AvraVoice { AvraVoice { said: "a `for` walks a list or a range, and this is `${avra_shown(t)}`" } }
+ fn labelled_jump() -> AvraVoice {
+     AvraVoice {
+@@ -5981,7 +5987,13 @@ fn row_width(cells: int, fields: int) -> AvraVoice {
+ }
+ 
+ /// A boxed record holds one slot a field, until wider fields lower.
+-fn unslotted() -> AvraVoice { AvraVoice { said: "a boxed record's field wider than one slot is not lowered yet" } }
++/// A field has no slot where a field before it has no layout.
++fn unslotted() -> AvraVoice {
++    AvraVoice {
++        said: "a boxed record's field wider than one slot is not lowered yet",
++        cause: AvraCause.Follows,
++    }
++}
+ 
+ /// An element stands in a list.
+ fn unlisted() -> AvraVoice { AvraVoice { said: "an element is lowered into the list it stands in" } }
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index befd1ce886..a0ad75396b 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -919,10 +919,12 @@ impl AvraPackage {
+     /// Everything this package's files are refused, said where it stands: what they do not read, each law they break,
+     /// and each place they hold two types that cannot be one.
+     fn checked() -> List<AvraPlacedSaid> {
+-        self
++        let said = self
+             .unread_placed()
+             .concat(self.said_at_items(self.laws()))
+             .concat(self.typed_placed(self.sources()))
++        if said.is_empty() { return [] }
++        self.hidden_placed(null).filter((s) -> s.file.package != self.name).concat(said)
+     }
+ 
+     /// The files of the program whose entry is the written file `entry` that are its own source: every written file of
+@@ -1604,7 +1606,8 @@ impl AvraPackage {
+     /// it; the prelude answers what no package does. It is refused for each definition of its own package typing refuses,
+     /// read or not, and otherwise for what it reaches alone: its own file, the definitions it asks and the `use`s beside
+     /// them, the host fns it calls, and what a generator could not make in a file it asks — never for another package's
+-    /// file or item it never reaches, which a check of that package says.
++    /// file or item it never reaches, which a check of that package says, but where the program is refused and a package
++    /// its `use`s reach has a file hiding what it declares.
+     /// Whole, its code and every refusal worded: what a build asks is `reached`, and this only where that does not stand.
+     fn program(path: string) -> AvraBuilt {
+         self.pieces_ahead(path)
+@@ -1676,6 +1679,7 @@ impl AvraPackage {
+                             )
+                             .filter((s) -> work.stands_in(self.in_package(entry), s)),
+                     ),
++                self.hidden_placed(path),
+             )
+     }
+ 
+@@ -2008,6 +2012,14 @@ impl AvraPackage {
+         [self.placed_said(p, s) for p in self.sources() if !in_tests(p.path()) for s in self.unread(p)]
+     }
+ 
++    /// Why each file that hides what it declares does — its text does not read, or a generator it asks could not run — in
++    /// every package the program whose entry is the file at `entry`, the library where none is, reaches by its `use`s:
++    /// what is refused beside one may follow from it, so it is said first wherever anything is.
++    fn hidden_placed(entry: string?) -> List<AvraPlacedSaid> {
++        let parts = if entry == null { [AvraPart.Package] } else { parts_at(entry!) }
++        [s for name in self.linked_packages(entry) for p in [AvraPackage { name: name }] for s in p.unread_placed().filter((s) -> p.read(s.file.file).torn).concat(p.unmade_placed(if p == self { parts } else { [AvraPart.Package] }))]
++    }
++
+     /// Each annotation of the files of the parts `parts` of this package whose generator could not run, said where its
+     /// item stands.
+     fn unmade_placed(parts: List<AvraPart>) -> List<AvraPlacedSaid> { self.said_at_items(self.generators_refused(parts)) }
+@@ -2454,9 +2466,17 @@ impl AvraWork {
+                 .any(it.name == item.face.declared.name)
+     }
+ 
++    /// Each of `said` by the place of its file among the homes, which it joins.
++    fn homed(said: List<AvraPlacedSaid>) -> List<AvraBuiltSaid> {
++        for s in said { if !self.homes.get().contains(s.file) { self.homes.push(s.file) } }
++        let homes = self.homes.get()
++        [AvraBuiltSaid { span: s.span, voice: s.voice, home: homes.index_of(s.file) } for s in said]
++    }
++
+     /// The program over its entry `first`, its units asking nothing barred, and every refusal standing in a file —
+-    /// `hosted` among them — said in that file, each code hash it asks answered.
+-    fn built(first: AvraLowered, hosted: List<AvraPlacedSaid>) -> AvraBuilt {
++    /// `hosted` among them — said in that file, after each of `hidden`, why a file hides what it declares; each code hash
++    /// it asks answered.
++    fn built(first: AvraLowered, hosted: List<AvraPlacedSaid>, hidden: List<AvraPlacedSaid>) -> AvraBuilt {
+         let barred = self.barred.get()
+         let made = avra_program(
+             first with { asked: first.asked.filter((a) -> !barred.has(a.symbol.declaring())) },
+@@ -2465,10 +2485,10 @@ impl AvraWork {
+                 .get()
+                 .map((u) -> u with { asked: u.asked.filter((a) -> !barred.has(a.symbol.declaring())) }),
+         )
+-        for s in hosted.concat(self.wrong.get()) { if !self.homes.get().contains(s.file) { self.homes.push(s.file) } }
++        let placed = self.homed(hosted.concat(self.wrong.get()))
++        let told = made.refused.map((s) -> s with { home: s.home ?? 0 }).concat(placed)
++        let said = if told.is_empty() { told } else { self.homed(hidden).concat(told) }
+         let homes = self.homes.get()
+-        let placed = [AvraBuiltSaid { span: s.span, voice: s.voice, home: homes.index_of(s.file) } for s in hosted.concat(self.wrong.get())]
+-        let said = made.refused.map((s) -> s with { home: s.home ?? 0 }).concat(placed)
+         let causes = said.filter((s) -> !(s.voice.cause is .Follows))
+         let refused = if causes.is_empty() { said } else { causes }
+         code_hashes_answered(
+diff --git a/packages/std-avra/src/tests/packages_spec.av b/packages/std-avra/src/tests/packages_spec.av
+index 9208a87b7d..50d202f70d 100644
+--- a/packages/std-avra/src/tests/packages_spec.av
++++ b/packages/std-avra/src/tests/packages_spec.av
+@@ -31,6 +31,59 @@ fn listed() {
+     APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av"] })
+ }
+ 
++/// What the program of `app` reading a type of `@x.lib` is refused, `body` the body of a method beside that type there.
++fn said_beside(body: string) -> string {
++    ctx.engine
++        .buffered(
++            EnginePlace.Package("@x.lib").at("src/lib.av"),
++            "export type Held = { n: int, name: string }\n\nimpl Held {\n    fn kept() -> int {\n        ${body}\n    }\n}\n",
++        )
++    ctx.engine
++        .buffered(
++            EnginePlace.Package("@x.lib").at("src/made.av"),
++            "use lib.{Held}\n\nexport type Box = { held: Held, n: int }\n\nexport fn made(n: int) -> Box {\n    Box { held: Held { n: n, name: \"a\" }, n: n }\n}\n",
++        )
++    ctx.engine
++        .buffered(
++            EnginePlace.Package("app").at("src/main.av"),
++            "use @x.lib.made.{made}\n\nlet b = made(3)\nlet n = b.n\n",
++        )
++    LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/made.av"] })
++    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
++    APP.program("src/main.av").refused.map((s) -> "${s.home ?? 0}: ${s.voice.said}").join(" | ")
++}
++
++spec "program — a dependency's file that does not read" {
++    then "hides the types it declares, and the program hears why it does not read, not each place a type has no layout" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(said_beside("let table = 3\n        table"), "X")
++    }
++    then "is said first in a check of the package that reads it" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let _ = said_beside("let table = 3\n        table")
++        ctx.engine
++            .buffered(
++                EnginePlace.Package("app").at("src/main.av"),
++                "use @x.lib.lib.{Held}\n\nlet h: Held = \"a\"\nlet n: int = \"b\"\n",
++            )
++        same("${APP.checked().map((s) -> "${s.file.package}: ${s.voice.said}").join(" | ")}", "X")
++    }
++    then "read by a `use` alone, is said beside what the program is refused" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let _ = said_beside("let table = 3\n        table")
++        ctx.engine
++            .buffered(
++                EnginePlace.Package("app").at("src/main.av"),
++                "use @x.lib.lib.{Held}\n\nlet n: int = \"b\"\n",
++            )
++        same(APP.program("src/main.av").refused.map(it.voice.said).join(" | "), "X")
++    }
++    then "read whole, the program stands" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(said_beside("self.n"), "")
++    }
++}
++
+ spec "program — across packages" {
+     then "a dependency's fn, its generic's instance and its private helper are lowered in it, beside the caller's own helper" {
+         ctx engine = Engine.opened(memory_store(), definitions())

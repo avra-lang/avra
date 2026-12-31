@@ -1,0 +1,101 @@
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 9aebd3a..8ae8e23 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -13,7 +13,7 @@
+ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.io.{is_dir}
+-use @std.time.{now_ms}
++use @std.time.{wall_secs}
+ 
+ /// An input held, the stamp it was read under (none where there was no telling), and the pin it rests on, where it reads
+ /// what is resolved by content: while that pin is held, the input is as it was, and the disk is asked nothing.
+@@ -58,7 +58,8 @@ type EngineFrontiers = { names: List<string> }
+ type EngineCompacted = { octets: int }
+ 
+ /// Who keeps a frontier, and when it last did: the directory of the program it is the build of, none where no program
+-/// named one, and the clock in milliseconds.
++/// named one, and the wall clock in milliseconds, since a clock
++/// counting from a boot says nothing after the next.
+ @Encoded
+ type EngineKeeper = { root: string? = null, kept_ms: int }
+ 
+@@ -144,12 +145,14 @@ impl Engine {
+         self.store.name(frontier_key(name), now)
+         if !self.frontier_names().contains(name) { self.store.in_turn(() -> self.frontier_listed(name)) }
+         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
++        self.kept_by(name, root, wall_secs() * 1000)
++    }
++
++    /// The keeper of the frontier `name` told: the program at `root`, at `at_ms` of the wall clock.
++    fn kept_by(name: string, root: string?, at_ms: int) {
+         self
+             .store
+-            .name(
+-                keeper_key(name),
+-                self.store.kept(EngineKeeper { root: root, kept_ms: now_ms() }.saved()),
+-            )
++            .name(keeper_key(name), self.store.kept(EngineKeeper { root: root, kept_ms: at_ms }.saved()))
+     }
+ 
+     /// The frontier `name` listed among the store's, beside each already there.
+@@ -336,7 +339,7 @@ impl Engine {
+         let saved? = self.named_blob(keeper_key(name)) else { return false }
+         let keeper? = EngineKeeper.from_saved(saved) else { return false }
+         // LICENSED input.clock: how long since a frontier was kept, read only to retire it
+-        if now_ms() - keeper.kept_ms > RETIRED_AFTER_MS { return true }
++        if keeper.kept_ms > BOOT_CLOCK_END && wall_secs() * 1000 - keeper.kept_ms > RETIRED_AFTER_MS { return true }
+         let root? = keeper.root else { return false }
+         !is_dir(root)
+     }
+@@ -539,6 +542,10 @@ fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes
+ /// How long a frontier nobody keeps stands: fourteen days.
+ const RETIRED_AFTER_MS: int = 1209600000
+ 
++/// What no clock counting from a machine's boot reaches: a keeper's time at or under it is of such a clock, so it says
++/// nothing of the frontier's age.
++const BOOT_CLOCK_END: int = 1000000000000
++
+ /// The name the store's list of frontier names is kept under.
+ fn frontiers_key() -> EngineHash { hash("frontiers".bytes()) }
+ 
+diff --git a/packages/std-engine/src/tests/compaction_spec.av b/packages/std-engine/src/tests/compaction_spec.av
+index cdf1162..b97c96e 100644
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -6,7 +6,7 @@ use @std.engine.hash.{EngineHash, EngineHashes, hashes}
+ use @std.engine.store.{EngineDiskStore, EnginePath, EnginePlaced, disk_store}
+ use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
+ use @std.test.{Answer, facts, same}
+-use @std.time.{now_ms}
++use @std.time.{now_ms, wall_secs}
+ 
+ @Encoded
+ type Words = { words: string }
+@@ -523,3 +523,25 @@ fn hashes_of(all: List<EngineHash>) -> EngineHashes {
+     for h in all { set.mark(h) }
+     set
+ }
++
++/// Whether the frontier `w` is retired, last kept at `at` by a program that names no directory.
++fn retired_at(e: Engine, at: int) -> bool {
++    e.kept_by("w", null, at)
++    e.retired("w")
++}
++
++spec "how long since a frontier was kept" {
++    then "fourteen days unkept retire it, and a time counted from a boot, or one the clock has gone back before, does not" {
++        let store = disk_store(EnginePath("${run_base()}/ages"))
++        let e = Engine.opened(store, [])
++        let now = wall_secs() * 1000
++        let day = 86400000
++        let told = [now, now - 13 * day, now - 15 * day, 22000000, now + 30 * day]
++            .map((at) -> retired_at(e, at))
++        e.kept_frontier("k", "/tmp")
++        let kept = e.retired("k")
++        store.closed()
++        let _ = removed_tree(run_base())
++        same("${told.map("${it}").join(" ")} | ${kept}", "false false true false false | false")
++    }
++}

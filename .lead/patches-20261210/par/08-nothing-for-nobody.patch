@@ -1,0 +1,337 @@
+diff --git a/packages/std-engine/src/c/std_engine.c b/packages/std-engine/src/c/std_engine.c
+index d9efb7f..b22ea23 100644
+--- a/packages/std-engine/src/c/std_engine.c
++++ b/packages/std-engine/src/c/std_engine.c
+@@ -155,10 +155,7 @@ static int64_t written_before(Writer* w, int64_t n, int64_t at, const uint8_t* o
+     return -1;
+ }
+ 
+-void* avra_engine_writer(void) { return calloc(1, sizeof(Writer)); }
+-
+-void avra_engine_writer_free(void* p) {
+-    Writer* w = p;
++static void writer_gone(Writer* w) {
+     free(w->buf);
+     free(w->word);
+     free(w->kind);
+@@ -167,6 +164,29 @@ void avra_engine_writer_free(void* p) {
+     free(w);
+ }
+ 
++/* What a thread's last writer grew to is the next one's, up to SPARE_OCTETS of value and SPARE_NODES of table: most
++   values are a few words, and each would otherwise pay for every table anew. */
++enum { SPARE_OCTETS = 1 << 16, SPARE_NODES = 1 << 10 };
++static _Thread_local Writer* spare = NULL;
++
++void* avra_engine_writer(void) {
++    Writer* w = spare;
++    if (w == NULL) return calloc(1, sizeof(Writer));
++    spare = NULL;
++    return w;
++}
++
++void avra_engine_writer_free(void* p) {
++    Writer* w = p;
++    if (spare != NULL || w->cap > SPARE_OCTETS || w->kcap > SPARE_OCTETS / 8 || w->scap > SPARE_OCTETS / 8 || w->ncap > SPARE_NODES) {
++        writer_gone(w);
++        return;
++    }
++    if (w->ncount > 0) memset(w->nodes, 0, (size_t)w->ncap * sizeof(Written));
++    w->len = w->sp = w->ncount = w->klen = 0;
++    spare = w;
++}
++
+ void avra_engine_word_pushed(void* w, int64_t v) { pushed(w, INLINE, v); }
+ 
+ void avra_engine_float_pushed(void* w, double f) {
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index a4bff66..f390680 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -128,6 +128,8 @@ export type Engine = {
+     /// The blobs kept beside each answer held since this process took it up.
+     beside: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
+     frames: Cell<List<EngineFrame>> = Cell.new([]),
++    /// Where among those frames each question open has its own.
++    framed_at: Cell<Map<EngineHash, int>> = Cell.new({}),
+     done: Cell<List<EngineQuestion>> = Cell.new([]),
+     found: Cell<List<EngineFound>> = Cell.new([]),
+     /// The question the last run worked out and the answer its own bytes made, while no run has begun since: what a
+@@ -168,6 +170,8 @@ export type Engine = {
+     /// The questions, and the cycles, whose kept traces are being checked, innermost last: nothing read of one holds, so
+     /// no answer stands on itself.
+     checking: Cell<List<EngineHash>> = Cell.new([]),
++    /// The same, found by key.
++    checked_now: Cell<Map<EngineHash, bool>> = Cell.new({}),
+     /// The questions answered on a cycle that is not closed: asked again, each answers that until the climb turns.
+     climbers: Cell<Map<EngineHash, EngineClimber>> = Cell.new({}),
+     /// Every group of climbers the open climb made, in the order made.
+@@ -204,6 +208,8 @@ type EngineFrame = {
+     ran: Cell<int?> = Cell.new(null),
+     /// The outermost frame being worked out that what it answers rests on; `UNRESTED` where it rests on none.
+     rests: Cell<int> = Cell.new(UNRESTED),
++    /// The outermost frame from which every question in to this one is found to declare what it answers on a cycle.
++    declared: Cell<int> = Cell.new(UNRESTED),
+ }
+ 
+ /// What a frame rests on where no cycle holds it: past every frame.
+@@ -288,7 +294,7 @@ impl Engine {
+     fn open_at(key: EngineHash) -> int? {
+         let climbs = self.climber_rests(key)
+         if climbs != null { return climbs }
+-        let at? = self.frames.get().find_index((f) -> f.key == key) else { return null }
++        let at? = self.framed_at.get().get(key) else { return null }
+         least_of(at, self.carrier_rests(key) ?? at)
+     }
+ 
+@@ -309,10 +315,16 @@ impl Engine {
+     fn group_of(at: int) -> int {
+         let into? = self.groups.get()[at].into else { return at }
+         let whole = self.group_of(into)
+-        self.groups.set_at(at, self.groups.get()[at] with { into: whole })
++        if whole != into { self.parted(at, whole) }
+         whole
+     }
+ 
++    /// The group `at` made part of the group `into`.
++    fn parted(at: int, into: int) {
++        let part = self.groups.get()[at] with { into: into }
++        self.groups.set_at(at, part)
++    }
++
+     /// The question this engine is working out, if any, records that it read the question known as `key` of `other`,
+     /// answering `answer`: a read of the key that names both, which this engine asks `other` again to check.
+     fn read_through(other: Engine, key: EngineHash, answer: EngineHash) {
+@@ -375,7 +387,7 @@ impl Engine {
+         if self.frames.get().is_empty() { self.climb_forgotten() }
+         let known = self.answer_known(key)
+         if known != null { return known! }
+-        let met = self.frames.get().find_index((f) -> f.key == key)
++        let met = self.framed_at.get().get(key)
+         if met != null { return self.met_again(q, met!) }
+         let definition = under(self.definitions.get().get(q.query)!)
+         let standing = self.checked(key, () -> self.standing(q, definition))
+@@ -416,11 +428,19 @@ impl Engine {
+     /// What `check` finds of the kept traces of what is known as `key`, nothing read of it holding meanwhile; none where
+     /// they are being checked already, or where the store lost the answer found.
+     fn checked(key: EngineHash, check: fn() -> EngineTrace?) -> EngineTrace? {
+-        if self.checking.get().contains(key) { return null }
++        if self.checked_now.get().has(key) { return null }
++        let found = self.while_checked(key, check)
++        if found != null && self.store.contains(found!.answer) { found } else { null }
++    }
++
++    /// What `check` answers, what is known as `key` among those being checked meanwhile.
++    fn while_checked<T>(key: EngineHash, check: fn() -> T) -> T {
+         self.checking.push(key)
++        self.checked_now.put(key, true)
+         let found = check()
+-        self.checking.set(self.checking.get().take(self.checking.get().length - 1))
+-        if found != null && self.store.contains(found!.answer) { found } else { null }
++        let _ = popped(self.checking)
++        without(self.checked_now, [key])
++        found
+     }
+ 
+     /// `trace` taken up as what `q`, which itself asked `asked`, answers: its answer held, its rows its own, and who it
+@@ -505,7 +525,7 @@ impl Engine {
+     fn holds(r: EngineRead) -> bool {
+         let held = self.held_answer(r.question)
+         if held != null { return held! == r.saw }
+-        if self.checking.get().contains(r.question) || self.open_at(r.question) != null { return false }
++        if self.checked_now.get().has(r.question) || self.open_at(r.question) != null { return false }
+         self.current(r.question) == r.saw && self.open_at(r.question) == null
+     }
+ 
+@@ -563,10 +583,12 @@ impl Engine {
+             self.taken_up(q, definition, trace, trace.reads.map(it.question))
+         }
+         if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
+-        let spent = self.spent_here().since(began)
+-        let own = self.own_of(spent)
+-        self.told(EngineEvent.Worked(q, spent, own))
+-        if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
++        if self.timed() {
++            let spent = self.spent_here().since(began)
++            let own = self.own_of(spent)
++            self.told(EngineEvent.Worked(q, spent, own))
++            if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
++        }
+         answer
+     }
+ 
+@@ -588,7 +610,7 @@ impl Engine {
+         let group = self.groups.get().length
+         self.groups.push(EngineGroup { since: since, rests: rests })
+         let beneath = self.live_since(since)
+-        for g in beneath { if self.groups.get()[g].rests > rests { self.groups.set_at(g, self.groups.get()[g] with { into: group }) } }
++        for g in beneath { if self.groups.get()[g].rests > rests { self.parted(g, group) } }
+         self.live.extend(beneath.filter((g) -> self.groups.get()[g].into == null))
+         self.live.push(group)
+         group
+@@ -609,7 +631,7 @@ impl Engine {
+     /// Each question the climb ran from the `since`th run on, a climber no more.
+     fn climbers_gone(since: int) {
+         let _ = self.live_since(since)
+-        without(self.climbers, self.climbed_since(since))
++        without(self.climbers, self.climbed_since(since).map(it.key))
+     }
+ 
+     /// The cycle whose runs began at `since` closed, its outermost question, worked out at the frame `at`, answered: kept
+@@ -626,9 +648,10 @@ impl Engine {
+             for r in run.reads { reads.get(run.key)!.read(r.question, r.saw) }
+         }
+         let closing = [c! for k in reads.keys() for c in [self.climbers.get().get(k)] if c != null]
+-        without(self.climbers, runs)
+-        without(self.heads, runs)
+-        without(self.carried, runs)
++        let keys = runs.map(it.key)
++        without(self.climbers, keys)
++        without(self.heads, keys)
++        without(self.carried, keys)
+         self.climbed.set(self.climbed.get().slice(0, since).concat(beyond))
+         for g in self.live_since(since) {
+             let group = self.groups.get()[g]
+@@ -687,10 +710,7 @@ impl Engine {
+         let asker = self.checking.get().last()
+         let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
+         if members.keys().any((k) -> self.open_at(k) != null) { return null }
+-        self.checking.push(blob.turned())
+-        let stands = self.member_stands(first, blob, members, Cell.new({}))
+-        self.checking.set(self.checking.get().take(self.checking.get().length - 1))
+-        if !stands { return null }
++        if !self.while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
+         self.cycle_held(cycle, blob)
+         for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
+         blob
+@@ -738,13 +758,28 @@ impl Engine {
+     /// `q` asked again while it is worked out at the frame `at`: a cycle of it and every question worked out since, each
+     /// declaring what it answers there, or the cycle is a defect. It answers what it answers so far.
+     fn met_again(q: EngineQuestion, at: int) -> EngineHash {
+-        let route = [f.asking! for f in self.frames.get().drop(at) if f.asking != null]
+-        if route.any((m) -> self.cycle_value(m) == null) { cycle_defect(route) }
++        self.declared_from(at)
+         let so_far = self.heads.get().get(q.key())
+         if so_far == null && self.defining(q)?.fixpoint == true { self.heads.put(q.key(), self.cycle_value(q)!) }
+         self.store.kept(so_far ?? self.cycle_value(q)!)
+     }
+ 
++    /// Every question open from the frame `at` in declares what it answers on a cycle, or the cycle is a defect. One
++    /// found to, with all between it and a frame further out, is not asked again as far as that.
++    fn declared_from(at: int) {
++        let frames = self.frames.get()
++        mut i = frames.length - 1
++        while i >= at {
++            let f = frames[i]
++            if f.asking != null && f.declared.get() > i && self.cycle_value(f.asking!) == null {
++                cycle_defect([m.asking! for m in frames.drop(at) if m.asking != null])
++            }
++            let next = least_of(f.declared.get(), i) - 1
++            f.declared.set(least_of(f.declared.get(), at))
++            i = next
++        }
++    }
++
+     /// `q` run under `definition`, its first run on a cycle the `since`th. The outermost question of a cycle runs again
+     /// while a question the cycle met answered otherwise than it did when met: from the cycle values up, to the least
+     /// answers every question on it agrees with. One further in is not run again for its own sake, which would climb
+@@ -801,6 +836,7 @@ impl Engine {
+             key: asking?.key(),
+             ran: Cell.new(if asking?.query == RAN_CODE { null } else { ran_opened() }),
+         }
++        if frame.key != null { self.framed_at.put(frame.key!, self.frames.get().length) }
+         self.frames.push(frame)
+         working().push(self)
+         defer self.framed_off()
+@@ -819,8 +855,8 @@ impl Engine {
+ 
+     /// The innermost frame and this engine's place among those working let go: however a run ended.
+     fn framed_off() {
+-        let open = self.frames.get()
+-        self.frames.set(open.take(open.length - 1))
++        let key = popped(self.frames).key
++        if key != null { without(self.framed_at, [key!]) }
+         working_popped()
+     }
+ 
+@@ -842,8 +878,7 @@ impl Engine {
+     fn served(serves: bool) {
+         working_popped()
+         if !serves { return }
+-        let around = self.serving.get()
+-        self.serving.set(around.take(around.length - 1))
++        let _ = popped(self.serving)
+     }
+ 
+     /// What `run` answers, its reads and rows unrecorded: the question asking vouches that what `run` reads is covered by
+@@ -1121,21 +1156,27 @@ fn engine_reading(id: int) -> Engine? { reading().get().get(id) }
+ once fn working() -> Cell<List<Engine>> { Cell.new([]) }
+ 
+ /// The innermost engine working let go.
+-fn working_popped() {
+-    let engines = working().get()
+-    working().set(engines.take(engines.length - 1))
++fn working_popped() { let _ = popped(working()) }
++
++/// The innermost of `stack`, taken off it in place.
++fn popped<T>(stack: Cell<List<T>>) -> T {
++    mut open = stack.get()
++    stack.set([])
++    let last = open.pop()
++    stack.set(open)
++    last
+ }
+ 
+ /// How many times a least question's cycle is run again before its answer is called unsettled: an answer that only
+ /// grows settles within the height of its type's order, and one that does not is a definition's defect.
+ const LEAST_TURNS: int = 10000
+ 
+-/// The question of each of `runs` taken out of `known`, in place.
+-fn without<V>(known: Cell<Map<EngineHash, V>>, runs: List<EngineClimbed>) {
++/// Each of `keys` taken out of `known`, in place.
++fn without<V>(known: Cell<Map<EngineHash, V>>, keys: List<EngineHash>) {
+     if known.get().is_empty() { return }
+     mut left = known.get()
+     known.set({})
+-    for run in runs { let _ = left.remove(run.key) }
++    for k in keys { let _ = left.remove(k) }
+     known.set(left)
+ }
+ 
+diff --git a/packages/std-engine/src/events.av b/packages/std-engine/src/events.av
+index 20fc7f1..adcec1a 100644
+--- a/packages/std-engine/src/events.av
++++ b/packages/std-engine/src/events.av
+@@ -29,10 +29,13 @@ impl Engine {
+ 
+     /// A question or a step begun: what was spent by now, and nothing yet inside it.
+     fn begun() -> ProcessSpent {
+-        self.inner.push(NOTHING_SPENT)
++        if self.timed() { self.inner.push(NOTHING_SPENT) }
+         self.spent_here()
+     }
+ 
++    /// Whether anyone is told what each question spends.
++    fn timed() -> bool { !self.listeners.get().is_empty() || traced() }
++
+     /// What was spent by now; its memory read only where one listens.
+     fn spent_here() -> ProcessSpent {
+         ProcessSpent {
+@@ -44,11 +47,12 @@ impl Engine {
+     /// What the question or step ending now spent of its own: `spent` but what was worked out inside it. Its frame is let
+     /// go, and all it spent is the frame's around it.
+     fn own_of(spent: ProcessSpent) -> ProcessSpent {
+-        let frames = self.inner.get()
+-        let around = frames.length - 1
+-        self.inner.set(frames.take(around))
+-        if around > 0 { self.inner.set_at(around - 1, frames[around - 1].plus(spent)) }
+-        spent.since(frames.last() ?? NOTHING_SPENT)
++        // begun before anyone listened, it kept no count
++        if self.inner.get().is_empty() { return spent }
++        let inside = popped(self.inner)
++        let around = self.inner.get().length - 1
++        if around >= 0 { self.inner.set_at(around, self.inner.get()[around].plus(spent)) }
++        spent.since(inside)
+     }
+ 
+     /// Every listener told `e`.

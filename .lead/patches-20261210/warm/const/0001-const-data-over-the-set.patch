@@ -1,0 +1,3748 @@
+From a8a2c9a555a5ccc7c87d3cf93ff4fcc7bd5b78ff Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 20:52:40 -0800
+Subject: [PATCH] const data, over the set
+
+---
+ docs/2026_12_03_MEANING.md                    |  12 +-
+ packages/avra3/src/consts.av                  | 129 ++++++++
+ packages/avra3/src/image.av                   |  24 +-
+ packages/avra3/src/objects.av                 |  82 +++--
+ packages/avra3/src/runs.av                    | 137 +++++++++
+ packages/std-avra/src/code_hash.av            |  91 ++++--
+ packages/std-avra/src/items.av                |  22 +-
+ packages/std-avra/src/layouts.av              |  39 +++
+ packages/std-avra/src/lowers.av               |  37 ++-
+ packages/std-avra/src/reached.av              |  34 ++-
+ .../std-avra/src/tests/const_data_spec.av     |  97 ++++++
+ .../src/core/tests/runtime_reach_test.av      |  12 +-
+ packages/std-ir/src/digest.av                 |   2 +-
+ packages/std-ir/src/ins.av                    |   4 +-
+ packages/std-ir/src/region.av                 | 127 ++++++++
+ packages/std-ir/src/rows.av                   | 284 ++++++++++++++++++
+ packages/std-ir/src/tests/region_spec.av      |  80 +++++
+ runtime/avra_const.c                          |  36 +++
+ runtime/avra_runtime.c                        |   9 +-
+ runtime/tests/compact_test.c                  |   6 +
+ 20 files changed, 1208 insertions(+), 56 deletions(-)
+ create mode 100644 packages/avra3/src/consts.av
+ create mode 100644 packages/avra3/src/runs.av
+ create mode 100644 packages/std-avra/src/tests/const_data_spec.av
+ create mode 100644 packages/std-ir/src/region.av
+ create mode 100644 packages/std-ir/src/tests/region_spec.av
+ create mode 100644 runtime/avra_const.c
+
+diff --git a/docs/2026_12_03_MEANING.md b/docs/2026_12_03_MEANING.md
+index a42f3dd57f..e814918f86 100644
+--- a/docs/2026_12_03_MEANING.md
++++ b/docs/2026_12_03_MEANING.md
+@@ -1143,8 +1143,8 @@ Each entry: what was decided, why, and what fires it.
+      module takes 36 ms, 16 ms with the shared library. Decided: our own archives, -O2, the targets we ship, one set a platform.
+      FIRES: W2+W3, its next slice and the link have landed, and the script's trial says its minutes and its disk.
+ 192. **A const that calls fns is built in every process that reads it (12-10, lane WARM).** The parser alone is about 17 ms sampled of a 99 ms
+-     edit; its derive now writes it as data. The general answer: run such a const once at compile time through the generators' tool and lay its
+-     answer as a static. FIRES: `--time` names a second const over 0.5 ms at start, or a program of ours wants one.
++     edit. DONE where the binary can hold the value and its making reads no world: a build works it out once and lays it as data
++     (`avra3/src/consts.av`). What is left is 207 to 209.
+ 193. **`reached.av` tells symbols apart by their spelling (12-10, lane WARM).** avra2 cannot key a map by a record, so `.distinct()` over
+      `AvraSymbol` reads `distinct_by(it.spelled())` in two places; avra3 takes the record. FIRES: `avra3 test` lands, and nothing older builds std-avra.
+ 194. **The recording of which code a run reached is deleted (12-10, WARM).** It named a generator's answer by the fns its run entered; a
+@@ -1194,6 +1194,14 @@ Each entry: what was decided, why, and what fires it.
+      stubs and interposing table, fixups and exports, the unwind index, headers and an ad-hoc signature: ~900 lines, ~9 ms an edit. Risks: a wrong unwind
+      index shows only where something fails; an unknown relocation must go to `ld`, never be guessed; the format is Apple's to change; Linux gains nothing.
+      FIRES: link/04 and the link without system libraries have landed, and `ld`'s start is still a tenth of a 3-line edit.
++213. **A cross build works its consts out on the program's first use (12-10, WARM).** The program that works them out runs here, so its code
++     must be this machine's; a target that is not runs each const once a process, as before, and its `--time` owes a line of how many. FIRES: avra3 builds for
++     a target that is not the machine it runs on.
++214. **A const holding a map keyed by words, a record, an enum or a list is worked out as the program runs (12-10, WARM).** A static map
++     lays text keys alone; the region such a value is carried in holds word and inline keys already, and a key hashed by code names that code.
++     FIRES: a const of ours with such a map costs 0.5 ms at start.
++215. **No word asks that a const be worked out late (12-10, WARM).** One that takes over 60 seconds stops the build, and its help names a
++     `once fn`. FIRES: a program wants a const worked out where it runs, and a `once fn` will not do.
+ 
+ - **The rework law is dropped from the speed series** (lane NN 02, 12-09): as an error it refused the compiler's own
+   source 134 times where NN measured 13. FIRES: NN measures its true-positive rate over the whole tree, fixes the real
+diff --git a/packages/avra3/src/consts.av b/packages/avra3/src/consts.av
+new file mode 100644
+index 0000000000..b131f122e6
+--- /dev/null
++++ b/packages/avra3/src/consts.av
+@@ -0,0 +1,129 @@
++//! A CONST IS WORKED OUT ONCE, WHILE ITS PROGRAM IS BUILT. Each const a program reaches whose value the binary can hold,
++//! and whose making reads no world, is run by `ran_units`: it leaves the region its value
++//! reaches, and the const's own unit is then emitted as the address of that region laid down as data. What
++//! reads the const calls it as before, so none of it is made again. One that traps, or that takes longer than `RUN_BOUND`,
++//! stops the build in its own name: whether a const is laid is never a matter of how fast a machine is.
++use @std.avra.code_hash.{AvraConstCode}
++use @std.avra.items.{AvraVoice}
++use @std.avra.package.{AvraPackage}
++use @std.avra.reached.{AvraUnitId}
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{in_force, not_kept}
++use @std.engine.marks.{question}
++use @std.program.saved_derive.{Saved}
++use runs.{RUN_BOUND, ran_units}
++
++/// What a const was worked out to: the region its cell reaches, as the runtime writes one; or what stopped the build at it.
++@Encoded
++@Saved
++export enum ConstMade {
++    Region(octets: Bytes)
++    Refused(said: string)
++    /// Something stood in the way that no const is to blame for: asked again the next run.
++    Stopped(why: string)
++}
++
++impl ConstMade {
++    /// Its region; what stopped the build at it where it has none.
++    fn region() -> Result<Bytes, string> {
++        match self { .Region(octets) -> .Ok(octets), .Refused(why) or .Stopped(why) -> .Err(why) }
++    }
++}
++
++/// What the const `unit` of the program whose entry is the file `entry` of `package` is worked out to. Its code is all it
++/// reads: the same code makes the same value.
++@question
++export fn const_made(package: string, entry: string, unit: AvraUnitId) -> ConstMade {
++    let c = const_read(package, entry, unit)
++    kept_or_again(in_force().vouched(() -> consts_run(package, entry, [c])[0]))
++}
++
++/// The const `unit` of that program, read by its own code and no other's.
++fn const_read(package: string, entry: string, unit: AvraUnitId) -> AvraConstCode {
++    let p = AvraPackage { name: package }
++    let _ = p.const_code(entry, unit)
++    in_force().vouched(() -> p.consts_built(entry).find(it.unit == unit)!)
++}
++
++/// `made`, asked again the next run where nothing it read stopped it.
++fn kept_or_again(made: ConstMade) -> ConstMade {
++    if made is .Stopped { not_kept() }
++    made
++}
++
++/// How the consts of a program came out: each made, or what is said of every one that has no value.
++@Encoded
++@Saved
++export enum ConstsMade {
++    Made
++    Refused(said: string)
++    Stopped(why: string)
++}
++
++/// Every const that program is built with worked out, those that do not stand by one program, and each that has no value said. An edit that moves the
++/// making of no const asks nothing here.
++@question
++export fn consts_made(package: string, entry: string) -> ConstsMade {
++    let all = AvraPackage { name: package }.consts_built(entry)
++    in_force()
++        .vouched(
++            () -> {
++                made_ahead(package, entry, all)
++                true
++            },
++        )
++    let made = all.map((c) -> const_made(package, entry, c.unit))
++    for m in made {
++        if m is .Stopped(why) {
++            not_kept()
++            return ConstsMade.Stopped(why)
++        }
++    }
++    let said = [s for m in made for s in match m { .Refused(s) -> [s], rest -> [] }]
++    if said.is_empty() { ConstsMade.Made } else { ConstsMade.Refused(said.join("\n")) }
++}
++
++/// Each of `all` whose value does not stand worked out, and settled as its own question's answer.
++fn made_ahead(package: string, entry: string, all: List<AvraConstCode>) {
++    let open = all.filter((c) -> !in_force().stands(const_made_question(package, entry, c.unit)))
++    if open.is_empty() { return }
++    let made = consts_run(package, entry, open)
++    for i, c in open {
++        in_force()
++            .settled(
++                const_made_question(package, entry, c.unit),
++                () -> {
++                    let _ = const_read(package, entry, c.unit)
++                    const_made_answer(kept_or_again(made[i]))
++                },
++            )
++    }
++}
++
++/// What each of `consts` is worked out to: the const a run failed at is refused where it is written.
++fn consts_run(package: string, entry: string, consts: List<AvraConstCode>) -> List<ConstMade> {
++    let p = AvraPackage { name: package }
++    let refused = (c: AvraConstCode, voice: AvraVoice) -> ConstMade
++        .Refused(p.said_of_const(entry, c.data.celled, voice))
++    let ran = ran_units(package, entry, consts.map(it.data.celled))
++    [match r {
++        .Region(octets) -> ConstMade.Region(octets),
++        .Failed(said) -> refused(consts[i], stopped_by(said)),
++        .PastBound -> refused(consts[i], past_bound()),
++        .Stopped(why) -> ConstMade.Stopped(why),
++    } for i, r in ran]
++}
++
++fn past_bound() -> AvraVoice {
++    AvraVoice {
++        said: "this const takes longer than ${RUN_BOUND} seconds to work out, and it is worked out while the program is built",
++        help: "make it smaller, or work it out in a `once fn`, which runs the first time the program calls it",
++    }
++}
++
++fn stopped_by(said: string) -> AvraVoice {
++    AvraVoice {
++        said: "this const has no value: working it out while the program is built stopped — ${said}",
++        help: "what reads it would stop there too; mend what it calls",
++    }
++}
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index d425d3c580..c9678a942a 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -6,6 +6,7 @@ use @std.avra.items.{AvraPackageFile}
+ use @std.avra.package.{AvraPackage, MANIFEST, parts_at}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
++use @std.engine.drafts.{draft_of}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine, in_force, not_kept}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
+@@ -16,7 +17,16 @@ use @std.path.{joined_path}
+ use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{ImageUnit, ProgramUnit, codes_object, home_objects, objects_ahead, unit_object}
++use consts.{consts_made}
++use objects.{
++    ImageUnit,
++    ProgramUnit,
++    UnitObject,
++    codes_object,
++    home_objects,
++    objects_ahead,
++    unit_object,
++}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -112,6 +122,11 @@ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+     let out = joined_path(dir, package)
++    match consts_made(package, parts.entry) {
++        .Made -> {},
++        .Refused(said) -> { fail ImageRefusal.Refused(said) },
++        .Stopped(why) -> { fail ImageRefusal.Stopped(why) },
++    }
+     // an object the store lost is let go with the answers that named it, so asked again the units are made again
+     let units = stopped(linked_units(package, parts))?
+     let objects = objects_placed(units) catch { stopped(objects_placed(stopped(linked_units(package, image_parts(package)?))?))? }
+@@ -122,6 +137,13 @@ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     .Ok(at)
+ }
+ 
++/// A program of `objects` alone, its `main` among them, and the runtime, where it stands: one this build runs itself, let
++/// go of by whoever asked it.
++export fn linked_alone(package: string, objects: List<UnitObject>) -> Result<string, string> {
++    let placed = [o.placed()? for o in objects]
++    link(draft_of("consts-program"), placed, pool_words(package).concat([runtime_archive()?]))
++}
++
+ /// Each object of `units` as a file of its own.
+ fn objects_placed(units: List<ImageUnit>) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in units]) }
+ 
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index 383c0e07e2..afd82bf016 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -2,10 +2,10 @@
+ //! small body it carries to inline, and the face of every unit those name — so an edit emits what it moved. The object
+ //! itself is found by its bitcode, so a unit that emits alike, in this program or another, is compiled once.
+ use @std.avra.code_hash.{hash_fn}
+-use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
++use @std.avra.lowers.{AvraUnit, data_of, hosted_rows, statics_of}
+ use @std.avra.items.{AvraPackageFile}
+ use @std.avra.package.{AvraPackage}
+-use @std.avra.reached.{AvraUnitAt}
++use @std.avra.reached.{AvraDataBeside, AvraUnitAt, unit_id}
+ use @std.c.{BuildTarget}
+ use @std.engine.drafts.{draft_of}
+ use @std.engine.encoding.{Encoded}
+@@ -13,7 +13,7 @@ use @std.engine.engine.{in_force, not_kept}
+ use @std.engine.hash.{EngineHash, hash, hash_of_words}
+ use @std.engine.marks.{input, question}
+ use @std.io.{env, make_dirs, read_bytes, removed_tree, renamed, this_process}
+-use @std.ir.{BoxKind, Ins, Layout, Reg}
++use @std.ir.{BoxKind, Ins, Layout, Reg, RtSig, Static, region_boxes}
+ use @std.native.{
+     Body,
+     Lowered,
+@@ -28,6 +28,7 @@ use @std.native.{
+ use @std.path.{joined_path}
+ use @std.process.at_once.{processes_at_once}
+ use @std.program.saved_derive.{Saved}
++use consts.{const_made}
+ 
+ /// The level a unit's object is optimized at.
+ const OPT: int = 2
+@@ -63,20 +64,22 @@ impl UnitObject {
+ export type ImageUnit = { name: string, object: UnitObject }
+ 
+ /// A unit of the program whose entry is the file `entry` of the package `package`: the entry itself where `at` is none.
++/// `worked` is a const as it is written, for the program that works it out, whatever the binary holds of it.
+ @Encoded
+-export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt? }
++export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt?, worked: bool = false }
+ 
+ /// A unit as its callers read it: its name, its layouts, whether it writes no cell, and whether it is small enough to
+ /// ride along where it is called.
+ @Encoded
+ type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool }
+ 
+-/// A unit's code, each code hash it asks called by name; where each unit it names is; and the hashes it calls.
+-type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string> }
++/// A unit's code, each code hash it asks called by name; where each unit it names is; the hashes it calls; and the bodies
++/// beside it where it is a const the binary can hold.
++type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string>, data: AvraDataBeside? }
+ 
+ impl ProgramUnit {
+     /// The unit `at` of the same program.
+-    fn beside(at: AvraUnitAt) -> ProgramUnit { self with { at: at } }
++    fn beside(at: AvraUnitAt) -> ProgramUnit { self with { at: at, worked: false } }
+ 
+     /// Its code.
+     fn code() -> UnitCode {
+@@ -86,9 +89,25 @@ impl ProgramUnit {
+             unit: r.unit.hashes_called(),
+             named: r.named,
+             hashes: r.unit.relocations.map((h) -> hash_fn(h.hashed())),
++            data: r.data,
+         }
+     }
+ 
++    /// Its code as the binary holds it: a const worked out while the program is built reads its value from the data laid
++    /// down of it, which stands in its own unit alone.
++    fn emitted() -> Result<UnitCode, string> {
++        let own = self.heard()
++        let data? = own.data else { return .Ok(own) }
++        if self.worked { return .Ok(own) }
++        let symbol = own.unit.symbol
++        let unit = unit_id(symbol.spelled())
++        if AvraPackage { name: self.package }.const_code(self.entry, unit) == null { return .Ok(own) }
++        let octets = const_made(self.package, self.entry, unit).region()?
++        let laid = self.beside(data.laid).heard()
++        let held = Static { name: data_of(symbol), boxes: region_boxes(octets) }
++        .Ok(laid with { unit: laid.unit with { symbol: symbol, statics: [held] } })
++    }
++
+     /// Its code, read through its print: code that came out alike is the same read.
+     fn heard() -> UnitCode {
+         let _ = unit_print(self)
+@@ -107,26 +126,29 @@ const ENTRY: string = "main"
+ fn unit_print(u: ProgramUnit) -> UnitPrint {
+     let c = u.code()
+     let code = (c.unit with { refused: [], asked: [], home: null }).saved()
+-    let named = NamedUnits { at: [NamedUnit { name: n, at: a } for n, a in c.named] }.saved()
++    let named = NamedUnits { at: [NamedUnit { name: n, at: a } for n, a in c.named], data: c.data }
++        .saved()
+     let h = hash("${hash(code).spelled()} ${hash(named).spelled()}".bytes())
+     UnitPrint { high: h.high, low: h.low }
+ }
+ 
+ @Encoded
+-type NamedUnits = { at: List<NamedUnit> }
++type NamedUnits = { at: List<NamedUnit>, data: AvraDataBeside? }
+ 
+ @Encoded
+ type NamedUnit = { name: string, at: AvraUnitAt }
+ 
+ @question
+ fn unit_face(u: ProgramUnit) -> UnitFace {
+-    let unit = u.heard().unit
++    let c = u.heard()
++    let unit = c.unit
+     UnitFace {
+         name: unit.symbol.spelled(),
+         seats: unit.seats,
+         answer: unit.answer,
+         still: writes_no_cell(unit.layouts, unit.ins),
+-        rides: unit.ins.length <= CARRIED_SIZE,
++        // a const is called, so what reads it is the same code whether the binary holds it or not
++        rides: c.data == null && unit.ins.length <= CARRIED_SIZE,
+     }
+ }
+ 
+@@ -160,7 +182,25 @@ export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageF
+ /// THE OBJECT OF THE UNIT `u`: its module written as bitcode, then compiled once for every unit that writes the same.
+ @question
+ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+-    object_of(module_of(u))
++    object_of(module_of(u)?)
++}
++
++/// The object of the entry `entry`, which calls the units `names` and the rows `rows` alone: a program of this build's own.
++export fn entry_object(entry: Body, names: List<string>, rows: List<RtSig>) -> Result<
++    UnitObject,
++    string,
++> {
++    let cell = Layout.Boxed(BoxKind.List)
++    let stubs = names
++        .map(
++            (n) -> stub_of(
++                UnitFace { name: n, seats: [], answer: cell, still: false, rides: false },
++            ),
++        )
++    let placed = memory(Lowered { fns: stubs, entry: entry, externs: rows, statics: [] })
++    object_of(
++        UnitModule { lowered: placed with { fns: stubs }, owned: Owned.At([], true), carried: [] },
++    )
+ }
+ 
+ /// The object of the module `m`, its bitcode compiled where no other module wrote the same.
+@@ -201,8 +241,8 @@ fn unkept(why: string) -> string {
+ /// alone; which of them it defines, and where those it carries stand.
+ type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
+ 
+-fn module_of(u: ProgramUnit) -> UnitModule {
+-    let own = u.heard()
++fn module_of(u: ProgramUnit) -> Result<UnitModule, string> {
++    let own = u.emitted()?
+     let carried = carried_by(u, own)
+     let codes = [own].concat(carried)
+     let bodies = codes.map((c) -> body_of(c.unit))
+@@ -221,18 +261,20 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+         },
+     )
+     let first = if entry { 0 } else { 1 }
+-    UnitModule {
+-        lowered: placed with { fns: placed.fns.concat(stubs.values().drop(known)) },
+-        owned: if entry { Owned.At([], true) } else { Owned.At([0], false) },
+-        carried: [first + i for i in 0..carried.length],
+-    }
++    .Ok(
++        UnitModule {
++            lowered: placed with { fns: placed.fns.concat(stubs.values().drop(known)) },
++            owned: if entry { Owned.At([], true) } else { Owned.At([0], false) },
++            carried: [first + i for i in 0..carried.length],
++        },
++    )
+ }
+ 
+ /// EVERY CODE HASH THE PROGRAM ASKS, each a fn of its own answering it, in one object: an edit moves the hash of all that
+ /// reaches it, and this object alone for them.
+ @question
+ export fn codes_object(package: string, entry: string) -> Result<UnitObject, string> {
+-    let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry)]
++    let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry).asked]
+     object_of(
+         UnitModule {
+             lowered: memory(Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] }),
+diff --git a/packages/avra3/src/runs.av b/packages/avra3/src/runs.av
+new file mode 100644
+index 0000000000..73fd57da8e
+--- /dev/null
++++ b/packages/avra3/src/runs.av
+@@ -0,0 +1,137 @@
++//! A PROGRAM'S OWN CODE, RUN WHILE IT IS BUILT. Each unit asked answers its value in a cell of one; one program, linked
++//! from the objects the build makes, calls them in turn and leaves the region each cell reaches. One that traps, or runs
++//! past `RUN_BOUND`, fails alone: those after it are run by a program of their own.
++use @std.avra.package.{AvraPackage}
++use @std.avra.reached.{AvraUnitAt, unit_id}
++use @std.engine.drafts.{draft_of}
++use @std.engine.engine.{in_force}
++use @std.io.{make_dirs, read_bytes, removed_tree}
++use @std.ir.{BoxKind, Ins, Layout, Reg, RtHost, RtKind, RtSig}
++use @std.native.{Body}
++use @std.process.{Output, ProcessError, cmd, inherited, tool_at}
++use @std.process.at_once.{processes_at_once}
++use image.{linked_alone}
++use objects.{ProgramUnit, codes_object, entry_object, unit_object, unit_object_question}
++
++/// How many seconds one unit may run.
++export const RUN_BOUND: int = 60
++
++/// What running one unit left: the region its cell reaches, as the runtime writes one, or how it failed.
++export enum UnitRun {
++    Region(octets: Bytes)
++    /// What it said as it stopped.
++    Failed(said: string)
++    /// It ran longer than `RUN_BOUND`.
++    PastBound
++    /// Something stood in the way that no unit is to blame for.
++    Stopped(why: string)
++}
++
++/// What each of `celled`, units of the program whose entry is the file `entry` of `package` that answer their value in a
++/// cell, leaves: in order, each its own, by one program where none fails.
++export fn ran_units(package: string, entry: string, celled: List<AvraUnitAt>) -> List<UnitRun> {
++    mut out: List<UnitRun> = []
++    while out.length < celled.length { out.extend(ran_until(package, entry, celled.drop(out.length))) }
++    out
++}
++
++/// What the first of `celled` leave, up to the first that failed, that one among them.
++fn ran_until(package: string, entry: string, celled: List<AvraUnitAt>) -> List<UnitRun> {
++    let binary = match run_program(package, entry, celled) {
++        .Ok(at) -> at,
++        .Err(why) -> { return celled.map((_c) -> UnitRun.Stopped(why)) },
++    }
++    let dir = draft_of("runs")
++    let _ = make_dirs(dir)
++    let run = (cmd(tool_at("runs", binary), []) with { env: inherited().with_var(LEFT, dir), own_group: false })
++        .run()
++    mut out: List<UnitRun> = []
++    while out.length < celled.length {
++        let octets? = read_bytes("${dir}/${out.length}") catch null else { break }
++        out.push(UnitRun.Region(octets))
++    }
++    if out.length < celled.length { out.push(failed_by(run)) }
++    let _ = removed_tree(dir)
++    let _ = removed_tree(binary)
++    out
++}
++
++/// How a unit that left nothing failed, where its program ended as `run`.
++fn failed_by(run: Result<Output, ProcessError>) -> UnitRun {
++    match run {
++        .Err(.Failed(.Signal(sig, _), _)) -> if sig == ALARM { UnitRun.PastBound } else { UnitRun.Failed("signal ${sig}") },
++        .Err(.Failed(_, out)) -> UnitRun.Failed(out.stderr.trim()),
++        .Err(e) -> UnitRun.Stopped(e.describe().message),
++        .Ok(_) -> UnitRun.Failed("it left no value"),
++    }
++}
++
++/// The signal a unit past its bound ends its program by.
++const ALARM: int = 14
++
++/// The variable that names where the program leaves what it works out (runtime/avra_const.c).
++const LEFT: string = "AVRA_CONSTS_LEFT"
++
++/// The program that runs `celled` in order, where it stands: every unit they reach, each const among them built as it is
++/// written.
++fn run_program(package: string, entry: string, celled: List<AvraUnitAt>) -> Result<string, string> {
++    let p = AvraPackage { name: package }
++    let owed = p.consts_built(entry).map(it.unit)
++    let units = p
++        .units_beneath(entry, celled)
++        .map(
++            (at) -> ProgramUnit {
++                package: package,
++                entry: entry,
++                at: at,
++                worked: owed.contains(unit_id(p.unit_read(entry, at).unit.symbol.spelled())),
++            },
++        )
++    in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
++    let objects = [unit_object(u)? for u in units]
++    let names = celled.map((at) -> p.unit_read(entry, at).unit.symbol.spelled())
++    linked_alone(
++        package,
++        objects
++            .concat([codes_object(package, entry)?, entry_object(runs(names), names, RUNTIME_ROWS)?]),
++    )
++}
++
++/// What the runtime answers the program's entry by (runtime/avra_const.c).
++const BEGUN: string = "avra_const_begun"
++
++const LEAVES: string = "avra_const_left"
++
++const RUNTIME_ROWS: List<RtSig> = [row(BEGUN, [RtKind.I64]), row(LEAVES, [RtKind.I64, RtKind.Ptr])]
++
++fn row(name: string, params: List<RtKind>) -> RtSig {
++    RtSig {
++        name: name,
++        ret: RtKind.Void,
++        params: params,
++        owns_result: false,
++        has_owned_twin: false,
++        host: RtHost.Unhosted,
++    }
++}
++
++/// The entry that begins each unit of `names` in turn, calls it, and leaves its cell.
++fn runs(names: List<string>) -> Body {
++    let word = (i: int) -> Reg { index: i }
++    let turns = [ins for i, n in names for ins in [
++        Ins.ConstInt(word(3 * i), i),
++        Ins.ConstInt(word(3 * i + 1), RUN_BOUND),
++        Ins.CallRtVoid(BEGUN, [word(3 * i + 1)]),
++        Ins.Call(word(3 * i + 2), n, []),
++        Ins.CallRtVoid(LEAVES, [word(3 * i), word(3 * i + 2)]),
++    ]]
++    let last = word(3 * names.length)
++    Body {
++        name: "main",
++        gives: null,
++        ins: turns.concat([Ins.ConstInt(last, 0), Ins.RetVal(last)]),
++        layouts: [l for _n in names for l in [Layout.Word, Layout.Word, Layout.Boxed(BoxKind.List)]]
++            .concat([Layout.Word]),
++        answer: Layout.Word,
++    }
++}
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index df4595c063..7582088d23 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -26,15 +26,26 @@ use @std.ir.{
+ }
+ use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
+ use package.{AvraPackage}
+-use reached.{AvraUnitId, unit_id}
++use reached.{AvraDataBeside, AvraUnitId, unit_id}
+ 
+-/// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
++/// A unit's own code, every symbol taken out, the units it names, in the order it names them, and whether what it answers
++/// may read the world: it calls a row that does, or a package's own C.
+ @Encoded
+-export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
++export type AvraOwnCode = { key: string, refs: List<AvraUnitId>, worldly: bool = false }
+ 
+-/// A unit's own code, which unit it is, and each fn whose code hash it asks.
++/// A unit's own code, which unit it is, each fn whose code hash it asks, and the bodies beside it where it is a const the
++/// binary can hold.
+ @Encoded
+-export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
++export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId>, data: AvraDataBeside? = null }
++
++/// The code hashes a program reads: of each fn it asks one of, and of each const it reaches that is worked out once, while
++/// it is built.
++@Encoded
++export type AvraCodeHashes = { asked: Map<AvraUnitId, string>, consts: List<AvraConstCode> }
++
++/// A const worked out while its program is built: the hash of all that makes its value, and the bodies beside it.
++@Encoded
++export type AvraConstCode = { unit: AvraUnitId, code: string, data: AvraDataBeside }
+ 
+ impl AvraUnit {
+     /// Its own code and which unit it is, standing in the package `package`.
+@@ -49,7 +60,13 @@ impl AvraUnit {
+     /// Its own code: its layouts, its instructions with every unit it names taken out, and the C of `package` where it
+     /// calls into it; one a code hash stops at is which it is, and names nothing.
+     fn own_code(package: string) -> AvraOwnCode {
+-        if self.uncoded { return AvraOwnCode { key: blake_key("uncoded ${self.symbol.spelled()}"), refs: [] } }
++        if self.uncoded {
++            return AvraOwnCode {
++                key: blake_key("uncoded ${self.symbol.spelled()}"),
++                refs: [],
++                worldly: true,
++            }
++        }
+         mut units: Map<string, bool> = {}
+         for n in called_by(self) { units.set(n, true) }
+         mut statics: Map<string, Static> = {}
+@@ -67,6 +84,7 @@ impl AvraUnit {
+             key: "${digest_key(code)}${foreign}",
+             refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+                 .concat(self.relocations.map(it.hashed())),
++            worldly: self.ins.any(reads_the_world),
+         }
+     }
+ 
+@@ -137,6 +155,17 @@ fn calls_into_c(i: Ins) -> bool {
+     }
+ }
+ 
++/// Whether `i` calls a row that reads the world, or a fn no row says it of.
++fn reads_the_world(i: Ins) -> bool {
++    match i {
++        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {
++            let row? = rt_sig_of(callee) else { return true }
++            !(row.reach is .Pure)
++        },
++        rest -> false,
++    }
++}
++
+ /// A settled aggregate by its boxes alone: its name and where it was read are no part of what it holds.
+ fn static_key(st: Static) -> string {
+     digest_key(
+@@ -144,23 +173,34 @@ fn static_key(st: Static) -> string {
+     )
+ }
+ 
+-/// The code hash of each fn one of `codes` asks the hash of: each unit those reach hashed once, over the
+-/// hashes of the units it names — the units of one cycle together, since each names the others.
+-fn hashes_of(codes: List<AvraNamedCode>) -> Map<AvraUnitId, string> {
++/// The code hash of each fn one of `codes` asks the hash of, and of each const among them that reaches nothing that reads
++/// the world: each unit those reach hashed once, over the hashes of the units it names — the units of one cycle together,
++/// since each names the others.
++fn hashes_of(codes: List<AvraNamedCode>) -> AvraCodeHashes {
+     mut own: Map<AvraUnitId, AvraOwnCode> = {}
+     for c in codes { if !own.has(c.unit) { own.set(c.unit, c.code) } }
+     let targets = codes.flat_map(it.targets).distinct_by(it.of.spelled())
+-    let cycles = components(targets, (n) -> own.get(n)?.refs ?? [])
++    let consts = codes.filter(it.data != null)
++    let cycles = components(targets.concat(consts.map(it.unit)), (n) -> own.get(n)?.refs ?? [])
+     mut hashes: Map<AvraUnitId, string> = {}
++    mut worldly: Map<AvraUnitId, bool> = {}
+     // a cycle is numbered after every one its units lead into
+     for _cycle, e in cycles.entries().grouped_by(it.value).entries().sorted_by_key(it.key) {
+-        for n, h in cycle_hashes(e.value.map(it.key), own, hashes) { hashes.set(n, h) }
++        let cycle = e.value.map(it.key)
++        for n, h in cycle_hashes(cycle, own, hashes) { hashes.set(n, h) }
++        if cycle.any((n) -> reaches_the_world(own.get(n), worldly)) { for n in cycle { worldly.set(n, true) } }
+     }
+     mut out: Map<AvraUnitId, string> = {}
+     for t in targets { out.set(t, hashes.get(t)!) }
+-    out
++    AvraCodeHashes {
++        asked: out,
++        consts: [AvraConstCode { unit: c.unit, code: hashes.get(c.unit)!, data: c.data! } for c in consts if !worldly.has(c.unit)],
++    }
+ }
+ 
++/// Whether the unit whose code is `own` reads the world, or names one of `worldly`: one no code is known of may.
++fn reaches_the_world(own: AvraOwnCode?, worldly: Map<AvraUnitId, bool>) -> bool { own == null || own!.worldly || own!.refs.any((r) -> worldly.has(r)) }
++
+ /// The hash of each unit of the cycle `names`, `below` the hash of every unit they name beyond it: each told apart by its
+ /// own code and those it names, as far as the cycle tells two apart, then held to what the whole cycle is.
+ fn cycle_hashes(
+@@ -198,7 +238,7 @@ export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
+         all
+             .map((u) -> u.named_code(if u.home == null { package } else { b.homes[u.home!].package })),
+     )
+-    let hash = (t: AvraUnitId) -> hashes.get(t)!
++    let hash = (t: AvraUnitId) -> hashes.asked.get(t)!
+     b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+ }
+ 
+@@ -212,17 +252,22 @@ impl AvraPackage {
+     fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
+         self
+             .reached_in(path, home)
+-            .map((at) -> self.unit_read(path, at).unit.named_code(home.package))
++            .map(
++                (at) -> {
++                    let r = self.unit_read(path, at)
++                    r.unit.named_code(home.package) with { data: r.data }
++                },
++            )
+     }
+ 
+     /// The own code of the entry of the program at `path`.
+     @question
+     fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
+ 
+-    /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
+-    /// and read one at a time through `code_hashed`.
++    /// The code hashes the program at `path` reads: worked out over every unit's own code, and read one at a time through
++    /// `code_hashed` and `const_code`.
+     @question
+-    fn code_hashes(path: string) -> Map<AvraUnitId, string> {
++    fn code_hashes(path: string) -> AvraCodeHashes {
+         hashes_of(
+             self
+                 .reached(path)
+@@ -234,5 +279,15 @@ impl AvraPackage {
+ 
+     /// The code hash of the fn `target` in the program at `path`.
+     @question
+-    fn code_hashed(path: string, target: AvraUnitId) -> string { self.code_hashes(path).get(target)! }
++    fn code_hashed(path: string, target: AvraUnitId) -> string { self.code_hashes(path).asked.get(target)! }
++
++    /// Each const the program at `path` reaches that is worked out while it is built: an edit that moves nothing that
++    /// makes one moves nothing here.
++    @question
++    fn consts_built(path: string) -> List<AvraConstCode> { self.code_hashes(path).consts }
++
++    /// The hash of all that makes the value of the const `unit` in the program at `path`; none where the program works it
++    /// out as it runs.
++    @question
++    fn const_code(path: string, unit: AvraUnitId) -> string? { self.consts_built(path).find(it.unit == unit)?.code }
+ }
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index 6593d7e7c4..0c1ce68ffc 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -1002,6 +1002,20 @@ export fn unquoted(w: AvraArgument) -> string {
+ /// The mark a prelude member carries where it is a property: read off its receiver as its answer, with no call.
+ const PROPERTY: string = "property"
+ 
++/// A body made beside a const whose value the binary can hold as its own data.
++@Encoded
++export enum AvraConstData {
++    /// Answers the const's value in a cell: what a build runs to lay it down.
++    Celled
++    /// Answers the const's value read back from the data laid down of that cell.
++    Laid
++}
++
++impl AvraConstData {
++    /// The mark its symbol wears.
++    fn spelled() -> string { match self { .Celled -> "~celled", .Laid -> "~laid" } }
++}
++
+ /// A thing the program names, one identity: the head of what declares it, the member of that head it is — a method,
+ /// a verb — what its generic parameters read as, by place, and the package that declares its head — none where no home
+ /// places it, so the asking package or the prelude answers it.
+@@ -1020,6 +1034,9 @@ export type AvraSymbol = {
+     adapts: bool = false,
+     /// Whether it is the body a `once fn` runs the first time it is called.
+     ran: bool = false,
++    /// Which body beside the const it names it is: the one that answers its value in a cell, or the one that reads it out
++    /// of the binary's own data.
++    data: AvraConstData? = null,
+     /// The seat, by place, whose default it is: the code a call leaving that seat off runs for its value.
+     defaulted: int? = null,
+     /// The trait a `dyn` box of it is called through: the code that reads the value back out of the box, then calls it.
+@@ -1036,7 +1053,7 @@ impl AvraSymbol {
+     /// It as one derived id, every part of it hashed: what a mark's `key` holds, and what `marks(a, f)` holds it to.
+     fn identity() -> EngineHash { hash(self.saved()) }
+ 
+-    /// It spelled for a link: the head, `::member`, `#path`, `<args>`, `~lambda<node>` per closure, `~value`, `~adapt`, `~ran`, `~default<seat>`, `~dyn<trait>`, `~on<instance>` — each part
++    /// It spelled for a link: the head, `::member`, `#path`, `<args>`, `~lambda<node>` per closure, `~value`, `~adapt`, `~ran`, `~celled` and `~laid`, `~default<seat>`, `~dyn<trait>`, `~on<instance>` — each part
+     /// behind a mark no head and no name carries, so no two symbols spell alike.
+     fn spelled() -> string {
+         let member = if self.member == null { "" } else { "::${self.member!}" }
+@@ -1045,10 +1062,11 @@ impl AvraSymbol {
+         let value = if self.value { "~value" } else { "" }
+         let adapts = if self.adapts { "~adapt" } else { "" }
+         let ran = if self.ran { "~ran" } else { "" }
++        let data = if self.data == null { "" } else { self.data!.spelled() }
+         let defaulted = if self.defaulted == null { "" } else { "~default${self.defaulted!}" }
+         let dispatched = if self.dispatched == null { "" } else { "~dyn<${self.dispatched!.placed()}>" }
+         let on = if self.on.is_empty() { "" } else { "~on<${self.on.map(it.spelled((h) -> h.placed())).join(", ")}>" }
+-        "${self.head?.placed() ?? ""}${member}${args}${lambdas}${value}${adapts}${ran}${defaulted}${dispatched}${on}"
++        "${self.head?.placed() ?? ""}${member}${args}${lambdas}${value}${adapts}${ran}${data}${defaulted}${dispatched}${on}"
+     }
+ }
+ 
+diff --git a/packages/std-avra/src/layouts.av b/packages/std-avra/src/layouts.av
+index 8a592aa947..7286c01361 100644
+--- a/packages/std-avra/src/layouts.av
++++ b/packages/std-avra/src/layouts.av
+@@ -346,3 +346,42 @@ export fn appended_by(l: Layout) -> string? {
+ 
+ /// The types the language owns that a hole shows: each laid out so it becomes text.
+ export const SHOWN: List<string> = [t for t, l in LANGUAGE_TYPES if appended_by(l.layout) != null]
++
++/// Whether a value of type `t` can be the binary's own data: words, text and octets, and lists, maps by text, records,
++/// enums and nullables of such. What stands for something in one process — a fn, a cell, a task, a handle, a pointer, a
++/// `dyn` value — cannot.
++export fn avra_lays(t: SyntaxType, at: AvraLaying) -> bool { lays(t, at, []) }
++
++/// `avra_lays` while the types `within` are being looked into, each read meanwhile as one that can.
++fn lays(t: SyntaxType, at: AvraLaying, within: List<SyntaxHead>) -> bool {
++    if t.is_param() { return true }
++    let name? = t.head() else { return false }
++    let shape = at.shape(name)
++    if shape != null { return within.contains(name) || lays(shape!, at, within.concat([name])) }
++    let args = t.args()
++    if name == NULLABLE || name == RESULT_HEAD { return args.all(lays(it, at, within)) }
++    let language = language_layout(name)
++    if language != null { return name == LIST && args.length == 1 && lays(args[0], at, within) || language_lays(language!, args, at, within) }
++    let d? = at.laid(name) else { return false }
++    if within.contains(name) { return args.all(lays(it, at, within)) }
++    let parts = match d {
++        .Enum(_, variants, _) -> variants.flat_map(avra_payloads),
++        .Record(_, fields, _, _) -> fields.map(avra_answer).filter(it != null).map(it!),
++    }
++    args.concat(parts).all(lays(it, at, within.concat([name])))
++}
++
++/// `avra_lays` of the language's own type laid out as `l`, over `args`, no list.
++fn language_lays(l: Layout, args: List<SyntaxType>, at: AvraLaying, within: List<SyntaxHead>) -> bool {
++    match l {
++        .Word or .Truth or .Real or .Fields(_) -> true,
++        .Boxed(.Text) or .Boxed(.Bytes) -> true,
++        .Boxed(.Map) -> keyed_by_text(args, at) && lays(args[1], at, within),
++        .Boxed(_) or .Void or .Bare or .Tagged(_) or .Maybe(_) -> false,
++    }
++}
++
++/// Whether a map over `args` is keyed by text.
++fn keyed_by_text(args: List<SyntaxType>, at: AvraLaying) -> bool {
++    args.length == 2 && avra_layout(args[0], at) == Layout.Boxed(BoxKind.Text)
++}
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index f9800cf819..35a5e8dedf 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -72,6 +72,7 @@ use tabled.{uneven_rows}
+ use walks.{walked}
+ use layouts.{
+     AvraLaying,
++    avra_lays,
+     AvraWalk,
+     DYN_HEAD,
+     LIST,
+@@ -3002,7 +3003,41 @@ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A const: a body of its own with no seats, answering its value — read by calling it.
+ @lowering
+ @rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+-fn constant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.filed(e, cx.filing(cx.text(args[0])), [], args[1], true) }
++fn constant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
++    let named = cx.filing(cx.text(args[0]))
++    let _ = cx.filed(e, named, [], args[1], true)
++    cx.data_filed(e, named, cx.type_of(cx.nodes(args[0])[0]))
++}
++
++impl AvraLowering {
++    /// Beside the const filed as `named`, of type `t`, where its value is worked out as the program runs and can be the
++    /// binary's own data: the body that answers it in a cell, and the one that reads it back from that cell laid down.
++    fn data_filed(e: int, named: AvraSymbol, t: SyntaxType) -> Reg? {
++        let made? = self.units.get().last() else { return null }
++        if !made.refused.is_empty() || folded_of(made) != null || !avra_lays(t, self.laying) { return null }
++        let l? = avra_layout(t, self.laying) else { return null }
++        let cell = Layout.Boxed(BoxKind.List)
++        let _ = self
++            .unit_filed(
++                named with { data: AvraConstData.Celled },
++                cell,
++                (cx) -> {
++                    let v? = cx.called(e, named, [], l) else { return null }
++                    cx.answer_cell(e, v)
++                },
++            )
++        self
++            .unit_filed(
++                named with { data: AvraConstData.Laid },
++                l,
++                (cx) -> cx
++                    .read_back(e, cx.minted(cell, (r) -> Ins.StaticAddr(r, data_of(named))), l),
++            )
++    }
++}
++
++/// The name of the data the const filed as `named` is laid down as.
++export fn data_of(named: AvraSymbol) -> string { "${named.spelled()}~data" }
+ 
+ /// A context: its default a body of its own with no seats, run at the first read no set answers.
+ @lowering
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index ebae862d12..3358fc3858 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -7,8 +7,9 @@ use @std.engine.files.{EngineLocation}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.marks.{question}
+ use @std.process.at_once.{processes_at_once}
+-use items.{AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol}
++use items.{AvraConstData, AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol, AvraVoice}
+ use lowers.{
++    AvraBuiltSaid,
+     AvraInstanceCall,
+     AvraInstanced,
+     AvraLowered,
+@@ -83,8 +84,23 @@ impl AvraReached {
+ @Encoded
+ export type AvraUnitAt = { asked: AvraSymbol, instance: AvraInstanced?, place: int }
+ 
+-/// A unit's code, and the units its code names, by name.
+-export type AvraUnitRead = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
++/// A unit's code, the units its code names, by name, and the bodies beside it where it is a const the binary can hold.
++export type AvraUnitRead = { unit: AvraUnit, named: Map<string, AvraUnitAt>, data: AvraDataBeside? = null }
++
++/// The two bodies beside a const whose value the binary can hold as its own data: the one answering it in a cell, and the
++/// one reading it back from that cell laid down.
++@Encoded
++export type AvraDataBeside = { celled: AvraUnitAt, laid: AvraUnitAt }
++
++/// The bodies beside the const at `at` of the units `units`; none where it is none, or no data holds its value.
++fn data_beside(at: AvraUnitAt, units: List<AvraUnit>) -> AvraDataBeside? {
++    let own = units[at.place].symbol
++    if own.data != null { return null }
++    let placed = (d: AvraConstData) -> units.find_index(it.symbol == own with { data: d })
++    let celled? = placed(.Celled) else { return null }
++    let laid? = placed(.Laid) else { return null }
++    AvraDataBeside { celled: at with { place: celled }, laid: at with { place: laid } }
++}
+ 
+ /// A piece the walk took, where it stands and what it asks.
+ type AvraTaken = { asked: AvraSymbol, instance: AvraInstanced?, home: AvraPackageFile, calls: AvraPieceCalls }
+@@ -369,6 +385,17 @@ impl AvraPackage {
+         [AvraUnitAt { asked: p.asked, instance: p.instance, place: k } for p in h.pieces for k in p.units]
+     }
+ 
++    /// What `voice` says of the const the unit `at` of the program at `path` stands beside, where that const is written.
++    fn said_of_const(path: string, at: AvraUnitAt, voice: AvraVoice) -> string {
++        let d = defining_in(at.asked, self.name, parts_at(path)).first()!
++        let from = AvraPackage { name: d.package }.definition(d).froms.first()!
++        AvraBuiltSaid { voice: voice, span: AvraSpan { from: from, to: from }, home: 0 }
++            .placed([d.in_package()])
++    }
++
++    /// Each unit the units `starts` of the program at `path` reach, those first.
++    fn units_beneath(path: string, starts: List<AvraUnitAt>) -> List<AvraUnitAt> { walked(starts, (at) -> self.unit_read(path, at).named.values()).keys() }
++
+     /// The unit `at` of the program at `path`, and each unit its code names.
+     fn unit_read(path: string, at: AvraUnitAt) -> AvraUnitRead {
+         let p = self.piece_asked(path, at)
+@@ -376,6 +403,7 @@ impl AvraPackage {
+         AvraUnitRead {
+             unit: u,
+             named: self.units_named(path, at, p, called_by(u), u.asked.map(it.symbol)),
++            data: data_beside(at, p.lowered.units),
+         }
+     }
+ 
+diff --git a/packages/std-avra/src/tests/const_data_spec.av b/packages/std-avra/src/tests/const_data_spec.av
+new file mode 100644
+index 0000000000..e833386ca4
+--- /dev/null
++++ b/packages/std-avra/src/tests/const_data_spec.av
+@@ -0,0 +1,97 @@
++// Which consts a program works out while it is built: one whose value the binary can hold and whose making reads no
++// world — each by its own code, so an edit that moves nothing that makes it moves nothing of it.
++use code_hash.{AvraConstCode}
++use reached.{unit_id}
++use @std.engine.engine.{Engine, engine}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use @std.test.{same}
++
++const MAKERS: string = "fn made(n: int) -> int { n + 1 }\nfn listed(n: int) -> List<int> { [made(n), n] }\ntype Pair = { a: List<int>, b: string? }\nenum Pick { None, One(p: Pair), Many(ps: List<Pick>) }\n"
++
++/// The consts the program `text` is built with, by name, in the order it reaches them.
++fn consts_of(text: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    real_prelude_listed()
++    let entry = listed_from(["src/main.av", "${MAKERS}${text}"]).last()!
++    let said = P.program_refused(entry)
++    "${P.consts_built(entry).map((c) -> const_named(entry, c)).join(" ")}${said.map(" — ${it}").join("")}"
++}
++
++fn const_named(entry: string, c: AvraConstCode) -> string {
++    P.unit_read(entry, c.data.celled).unit.symbol.head?.name() ?? "-"
++}
++
++/// The code of the first const `first` is built with, before the program is written as `second` and after, and whether the
++/// list of them moved.
++fn code_moved(first: string, second: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    real_prelude_listed()
++    let code = (text: string) -> {
++        let entry = listed_from(["src/main.av", "${MAKERS}${text}"]).last()!
++        P.consts_built(entry)[0].code
++    }
++    if code(first) == code(second) { "stands" } else { "moved" }
++}
++
++spec "const data — which a build works out" {
++    then "a list, a record, an enum, a map by text and a text a const is worked out to" {
++        same(
++            consts_of(
++                "const L = listed(1)\nconst R = Pair { a: listed(2), b: null }\nconst E: Pick = .Many([.One(R), .None])\nconst M = { \"k\": listed(3) }\nconst T = \"n\${made(4)}\"\nlet x = L.length + R.a.length + M.length + T.length\nlet y = E\n",
++            ),
++            "L R M T E",
++        )
++    }
++    then "a constant written out is its readers', as before" { same(consts_of("const N = 41\nconst W = [1, 2]\nlet x = N + W.length\n"), "") }
++    then "a cell, a fn, a map by words and a record that holds one are worked out as the program runs" {
++        same(
++            consts_of(
++                "type Own = { c: Cell<int> }\nconst C: Cell<int> = Cell.new(made(1))\nconst F: fn(int) -> int = (n) -> made(n)\nconst K: Map<int, int> = { 1: made(1) }\nconst O = Own { c: Cell.new(made(2)) }\nlet x = C.get() + F(1) + K.length + O.c.get()\n",
++            ),
++            "",
++        )
++    }
++    then "one whose making reads the world, however far down, is worked out as the program runs" {
++        same(
++            consts_of(
++                "extern fn avra_now_ns() -> int\nfn now() -> int { avra_now_ns() }\nfn later() -> List<int> { [now()] }\nconst A = later()\nconst B = A.concat(listed(1))\nconst D = listed(1)\nlet x = A.length + B.length + D.length\n",
++            ),
++            "D",
++        )
++    }
++    then "a const the program never reads is none of them" { same(consts_of("const L = listed(1)\nlet x = made(1)\n"), "") }
++}
++
++spec "const data — what moves it" {
++    then "an edit to what makes it moves its code" {
++        same(
++            code_moved(
++                "const L = listed(1)\nlet x = L.length\n",
++                "const L = listed(2)\nlet x = L.length\n",
++            ),
++            "moved",
++        )
++    }
++    then "an edit beside it does not" {
++        same(
++            code_moved(
++                "const L = listed(1)\nlet x = L.length\n",
++                "fn other() -> int { 7 }\nconst L = listed(1)\nlet x = L.length + other()\n",
++            ),
++            "stands",
++        )
++    }
++}
++
++spec "const data — the const's own unit" {
++    then "its readers call it as they did: no code but its own says where its value stands" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        real_prelude_listed()
++        let entry = listed_from(["src/main.av", "${MAKERS}const L = listed(1)\nlet x = L.length\n"])
++            .last()!
++        let c = P.consts_built(entry)[0]
++        let getter = P.unit_read(entry, c.data.celled).named.keys()[0]
++        same("${P.entry_read(entry).named.has(getter)} ${unit_id(getter) == c.unit}", "true true")
++    }
++}
+diff --git a/packages/std-avrac/src/core/tests/runtime_reach_test.av b/packages/std-avrac/src/core/tests/runtime_reach_test.av
+index bac31f013a..94bdce4d5b 100644
+--- a/packages/std-avrac/src/core/tests/runtime_reach_test.av
++++ b/packages/std-avrac/src/core/tests/runtime_reach_test.av
+@@ -8,7 +8,7 @@ spec "core/runtime_api — reach" {
+             rt_sigs().all(worldly(it.name) == (it.reach is .World))
+         }
+         then "the world rows are counted" {
+-            [r for r in rt_sigs() if r.reach is .World].length == 175
++            [r for r in rt_sigs() if r.reach is .World].length == 183
+         }
+         then "the rows that embed are the file readers" {
+             [r.name for r in rt_sigs() if r.reach is .Embed].join(",") == "avra_embed,avra_embed_octets,avra_embed_digest"
+@@ -31,7 +31,7 @@ spec "core/runtime_api — reach" {
+ /// THIS PROCESS'S OWN id: OS-assigned, not a function of its logic. And
+ /// CHANGE TRACKING: whether a box is observed, and the log of the boxes
+ /// written this turn, are the process's own state, not a function of the
+-/// arguments. A GUARDED RUN is none of it: it calls a closure, and the
++/// arguments. So is where a box STANDS, what a mapping or a handle holds, and what a generator's tool was handed. A GUARDED RUN is none of it: it calls a closure, and the
+ /// closure's own reach is what a settlement judges.
+ /// The unwind's PUSH is none of it: every body's cold exit carries
+ /// one, it runs only while a task unwinds, and no settlement does. Nor
+@@ -94,6 +94,14 @@ fn worldly(name: string) -> bool {
+         name == "avra_sig_raise" ||
+         name == "avra_box_observe" ||
+         name == "avra_box_unobserve" ||
++        name == "avra_box_key" ||
++        name == "avra_types_given" ||
++        name == "avra_fns_given" ||
++        name == "avra_mmap_len" ||
++        name == "avra_mmap_slice" ||
++        name == "avra_mmap_word_at" ||
++        name == "avra_handle_made" ||
++        name == "avra_handle_raw" ||
+         name == "avra_turn_next" ||
+         name == "avra_changes_take"
+ }
+diff --git a/packages/std-ir/src/digest.av b/packages/std-ir/src/digest.av
+index 11d7265549..d71aee1107 100644
+--- a/packages/std-ir/src/digest.av
++++ b/packages/std-ir/src/digest.av
+@@ -100,7 +100,7 @@ export fn digest_bytes(d: Digest, b: Bytes) -> Digest {
+ }
+ 
+ /// Eight octets as one little-endian word.
+-fn word_at(b: Bytes, at: int) -> int {
++export fn word_at(b: Bytes, at: int) -> int {
+     b.at(at) | (b.at(at + 1) << 8) | (b.at(at + 2) << 16) | (b.at(at + 3) << 24) | (b.at(at + 4) << 32) | (b.at(at + 5) << 40) | (b.at(at + 6) << 48) | b.at(at + 7).wrapping_shl(56)
+ }
+ 
+diff --git a/packages/std-ir/src/ins.av b/packages/std-ir/src/ins.av
+index 3e21c7abec..b11cd4df9c 100644
+--- a/packages/std-ir/src/ins.av
++++ b/packages/std-ir/src/ins.av
+@@ -1170,7 +1170,7 @@ export enum RtHost {
+ /// carries an address. `Void` means seat `j` is not an inout. Only
+ /// an extern fills it: the registry's own rows take addresses of
+ /// nothing.
+-/// What a runtime row REACHES: `Pure` answers from its arguments
++/// What a runtime row REACHES — the world where the row does not say, so none is pure by being forgotten: `Pure` answers from its arguments
+ /// alone, or touches only the running task's own state, so a settlement
+ /// may run it; `Embed` reads a file the BUILD
+ /// owns, beside the source, so a settlement may run it and records
+@@ -1198,7 +1198,7 @@ export enum RtHost {
+ /// by words or by a composite key calls its twin (`MapKeys.row`).
+ export enum Reach { Pure, Embed, Lookup, World }
+ 
+-export type RtSig = { name: string, ret: RtKind, params: List<RtKind>, owns_result: bool, has_owned_twin: bool, host: RtHost, lends: bool = false, keeps: List<bool> = [], writes: List<bool> = [], aliases: List<bool> = [], cells: List<RtKind> = [], reach: Reach = Reach.Pure, boxes: List<Box> = [], answer: Box = Box.Any, inert: bool = false, has_reusing_twin: bool = false, has_moving_twin: bool = false, wasm: bool = true, takes: Takes = Takes.Never, stood: bool = false, waits: bool = false, traps: bool = false, keyed: bool = false }
++export type RtSig = { name: string, ret: RtKind, params: List<RtKind>, owns_result: bool, has_owned_twin: bool, host: RtHost, lends: bool = false, keeps: List<bool> = [], writes: List<bool> = [], aliases: List<bool> = [], cells: List<RtKind> = [], reach: Reach = Reach.World, boxes: List<Box> = [], answer: Box = Box.Any, inert: bool = false, has_reusing_twin: bool = false, has_moving_twin: bool = false, wasm: bool = true, takes: Takes = Takes.Never, stood: bool = false, waits: bool = false, traps: bool = false, keyed: bool = false }
+ 
+ /// WHEN A ROW'S BODY TAKES ITS OWN REFERENCE to a seat it keeps — the
+ /// `avra_rc_retain` the C makes, as data. `keeps` says a seat escapes;
+diff --git a/packages/std-ir/src/region.av b/packages/std-ir/src/region.av
+new file mode 100644
+index 0000000000..cebb206e43
+--- /dev/null
++++ b/packages/std-ir/src/region.av
+@@ -0,0 +1,127 @@
++//! A REGION AS DATA: the boxes a value reaches, as the runtime's `avra_compacted` writes them — each its kind, then what
++//! it holds, a box it names by that box's number — read as the boxes a static lays down, each before what names it. A
++//! box two others hold is laid once.
++use digest.{word_at}
++use ins.{Slot, StaticBox}
++
++/// The kinds a region's boxes wear (runtime/avra_box.h).
++const ARRAY: int = 1
++
++const MAP: int = 2
++
++const TEXT: int = 3
++
++/// A cell's marks (runtime/avra_box.h).
++const OWNED: int = 1
++
++const ABSENT: int = 2
++
++/// What a cell that holds a null names.
++const NO_BOX: int = -1
++
++/// A region being read: its octets, and where each box it holds begins, in words.
++type Region = { octets: Bytes, starts: List<int> }
++
++/// The boxes of the region `octets`, the value's own last.
++export fn region_boxes(octets: Bytes) -> List<StaticBox> {
++    let r = Region { octets: octets, starts: starts_in(octets) }
++    let order = r.laid_order()
++    let places = Cell.new([NO_BOX for _s in r.starts])
++    for i, b in order { places.set_at(b, i) }
++    order.map((b) -> r.laid(b, places))
++}
++
++/// Where each box of the region `octets` begins, in words, past its mark and its count.
++fn starts_in(octets: Bytes) -> List<int> {
++    mut starts: List<int> = []
++    mut at = 2
++    for _b in 0..word_at(octets, 8) {
++        starts.push(at)
++        at = at + box_words(octets, at)
++    }
++    starts
++}
++
++/// How many words the box beginning at the word `at` takes.
++fn box_words(octets: Bytes, at: int) -> int {
++    let kind = word_at(octets, at * 8)
++    if kind == MAP { return 4 }
++    let n = word_at(octets, at * 8 + 8)
++    if kind != ARRAY { return 2 + whole_words(n) }
++    let packed = word_at(octets, at * 8 + 16) != 0
++    3 + n + if packed { 0 } else { whole_words(n) }
++}
++
++/// How many words `n` octets take.
++fn whole_words(n: int) -> int { (n + 7) / 8 }
++
++impl Region {
++    /// The word `i` of the box `b`.
++    fn word(b: int, i: int) -> int { word_at(self.octets, (self.starts[b] + i) * 8) }
++
++    fn kind(b: int) -> int { self.word(b, 0) }
++
++    /// The octets of the box `b`, text or octets.
++    fn run(b: int) -> Bytes {
++        let from = (self.starts[b] + 2) * 8
++        self.octets.slice(from, from + self.word(b, 1))
++    }
++
++    /// The mark of the cell `i` of the list `b`: none in a packed one.
++    fn mark(b: int, i: int) -> int { if self.word(b, 2) != 0 { 0 } else { self.octets.at((self.starts[b] + 3 + self.word(b, 1)) * 8 + i) } }
++
++    /// The boxes the box `b` names that are laid as boxes of their own: a map its values', never its own two lists.
++    fn named(b: int) -> List<int> {
++        let kind = self.kind(b)
++        if kind == MAP { return self.named(self.word(b, 3)) }
++        if kind != ARRAY { return [] }
++        [c for i in 0..self.word(b, 1) if self.mark(b, i) & OWNED != 0 for c in [self.word(b, 3 + i)] if c != NO_BOX && self.text(c) == null]
++    }
++
++    /// The text the box `b` is; none for any other, and for one that is not whole text.
++    fn text(b: int) -> string? { if self.kind(b) == TEXT { self.run(b).text() } else { null } }
++
++    /// Every box the first reaches that is laid as one of its own, each after those it names.
++    fn laid_order() -> List<int> {
++        let met = Cell.new([false for _s in self.starts])
++        mut order: List<int> = []
++        mut open = [0]
++        while !open.is_empty() {
++            let b = open.pop()
++            if b < 0 {
++                order.push(-1 - b)
++            } else if !met.get()[b] {
++                met.set_at(b, true)
++                open.push(-1 - b)
++                open.extend(self.named(b))
++            }
++        }
++        order
++    }
++
++    /// The box `b` laid, each box it names at its place in `places`.
++    fn laid(b: int, places: Cell<List<int>>) -> StaticBox {
++        let kind = self.kind(b)
++        when {
++            kind == ARRAY -> StaticBox.Slots(self.slots(b, places))
++            kind == MAP -> StaticBox
++                .Table(self.keys(self.word(b, 2)), self.slots(self.word(b, 3), places))
++            _ -> StaticBox.Octets(self.run(b))
++        }
++    }
++
++    /// The keys the list `b` of a map keyed by text holds.
++    fn keys(b: int) -> List<string> { [self.text(self.word(b, 3 + i))! for i in 0..self.word(b, 1)] }
++
++    /// The cells of the list `b`.
++    fn slots(b: int, places: Cell<List<int>>) -> List<Slot> { [self.slot(self.word(b, 3 + i), self.mark(b, i), places) for i in 0..self.word(b, 1)] }
++
++    /// A cell holding `word` under `mark`.
++    fn slot(word: int, mark: int, places: Cell<List<int>>) -> Slot {
++        if mark & ABSENT != 0 { return Slot.Absent }
++        if mark & OWNED == 0 { return Slot.Int(word) }
++        if word == NO_BOX { return Slot.Null }
++        let text? = self.text(word) else { return Slot.Box(places.get()[word]) }
++        Slot.Text(text)
++    }
++}
+diff --git a/packages/std-ir/src/rows.av b/packages/std-ir/src/rows.av
+index c2a73be3e5..07c561babc 100644
+--- a/packages/std-ir/src/rows.av
++++ b/packages/std-ir/src/rows.av
+@@ -16,6 +16,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.TypesGiven,
++            reach: Reach.World,
+             boxes: [Box.List],
+         },
+         // The `@std.meta` fns a program answers `decl` by, kept beside the identity of each: a generator's tool is handed
+@@ -27,6 +28,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.FnsGiven,
++            reach: Reach.World,
+             boxes: [Box.List, Box.List],
+         },
+         // Whether two records, enums or lists read alike by their shape: the walk a composite map key is compared by.
+@@ -37,6 +39,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // The region a value reaches, as octets: every box it holds, carried whole to another process.
+@@ -47,6 +50,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             traps: true,
+             answer: Box.Bytes,
+         },
+@@ -58,6 +62,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             traps: true,
+             boxes: [Box.Bytes],
+         },
+@@ -116,6 +121,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Trap,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -126,6 +132,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Streq,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -137,6 +144,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -147,6 +155,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -157,6 +166,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -167,6 +177,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -176,6 +187,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -186,6 +198,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -196,6 +209,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A PACKED LIST, for a list of plain scalars: its cells and no
+@@ -208,6 +222,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -218,6 +233,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A LIST WITH ROOM TO GIVE BACK: empty, its `n` cells' room in a
+@@ -231,6 +247,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -241,6 +258,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -251,6 +269,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayFit,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -262,6 +281,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayFilled,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // `[]` of a list of plain scalars: the binary's one empty packed
+@@ -274,6 +294,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -284,6 +305,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.ArrayPush,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+             has_moving_twin: true,
+@@ -297,6 +319,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayPush,
++            reach: Reach.Pure,
+             keeps: [false, true],
+             inert: true,
+             boxes: [Box.List],
+@@ -309,6 +332,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayPush,
++            reach: Reach.Pure,
+             keeps: [false, true],
+             inert: true,
+             boxes: [Box.List],
+@@ -321,6 +345,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.ArrayGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.List],
+@@ -334,6 +359,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -349,6 +375,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.ArrayGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.List],
+@@ -361,6 +388,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -372,6 +400,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.CellRelease,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -382,6 +411,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.CellUnique,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -392,6 +422,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.CellThawed,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -401,6 +432,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BoxThawed,
++            reach: Reach.Pure,
+             inert: true,
+             aliases: [true],
+         },
+@@ -414,6 +446,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SeatOpened,
++            reach: Reach.Pure,
+             inert: true,
+             aliases: [true],
+         },
+@@ -426,6 +459,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.EnumBoxed,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -437,6 +471,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayPush,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -450,6 +485,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -459,6 +495,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.EnumTag,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -469,6 +506,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.EnumWord,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.List],
+@@ -480,6 +518,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -490,6 +529,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -500,6 +540,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.CellForget,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -511,6 +552,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -521,6 +563,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -532,6 +575,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNewCelled,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -543,6 +587,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNewCelled,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A map a literal of `n` pairs fills: its arrays and its table made for them at once.
+@@ -555,6 +600,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -565,6 +611,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -576,6 +623,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNewCelled,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -587,6 +635,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNewCelled,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -596,6 +645,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapLen,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -607,6 +657,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapHas,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -617,6 +668,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapHas,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -627,6 +679,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapHas,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -637,6 +690,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapHas,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -648,6 +702,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+@@ -659,6 +714,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -670,6 +726,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -681,6 +738,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -694,6 +752,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -705,6 +764,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -716,6 +776,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -727,6 +788,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -740,6 +802,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -752,6 +815,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -764,6 +828,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -776,6 +841,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -790,6 +856,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+@@ -804,6 +871,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -818,6 +886,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -832,6 +901,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -846,6 +916,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -858,6 +929,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -870,6 +942,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -882,6 +955,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -896,6 +970,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+@@ -910,6 +985,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -924,6 +1000,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -938,6 +1015,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -954,6 +1032,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -966,6 +1045,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -978,6 +1058,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -990,6 +1071,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1004,6 +1086,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+@@ -1018,6 +1101,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1032,6 +1116,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1046,6 +1131,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1060,6 +1146,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1072,6 +1159,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1084,6 +1172,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1096,6 +1185,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1110,6 +1200,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+@@ -1124,6 +1215,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1138,6 +1230,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1152,6 +1245,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1165,6 +1259,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -1175,6 +1270,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapNew,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -1185,6 +1281,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapHas,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1196,6 +1293,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1209,6 +1307,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapGet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1220,6 +1319,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSlot,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1232,6 +1332,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1245,6 +1346,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1258,6 +1360,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1271,6 +1374,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1283,6 +1387,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapValuePresent,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1295,6 +1400,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1307,6 +1413,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1319,6 +1426,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1331,6 +1439,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1344,6 +1453,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAt,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1358,6 +1468,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSetAtMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, false, true],
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+@@ -1405,6 +1516,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapValuePresent,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1415,6 +1527,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapValuePresent,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1425,6 +1538,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapValuePresent,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1435,6 +1549,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapValuePresent,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1448,6 +1563,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSlot,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1458,6 +1574,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSlot,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1468,6 +1585,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSlot,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1478,6 +1596,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapSlot,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1489,6 +1608,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.MapValueAt,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             boxes: [Box.Map],
+@@ -1502,6 +1622,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapValueAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -1515,6 +1636,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapValueAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -1526,6 +1648,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapPresentAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -1538,6 +1661,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapKeys,
++            reach: Reach.Pure,
+             inert: true,
+             answer: Box.List,
+             boxes: [Box.Map],
+@@ -1549,6 +1673,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapVals,
++            reach: Reach.Pure,
+             inert: true,
+             answer: Box.List,
+             boxes: [Box.Map],
+@@ -1565,6 +1690,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapKeys,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -1575,6 +1701,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.MapVals,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -1589,6 +1716,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1600,6 +1728,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1611,6 +1740,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1622,6 +1752,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1637,6 +1768,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1648,6 +1780,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1659,6 +1792,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1670,6 +1804,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapRemove,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1684,6 +1819,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1695,6 +1831,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1706,6 +1843,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1717,6 +1855,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1729,6 +1868,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1741,6 +1881,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Text],
+         },
+@@ -1752,6 +1893,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1763,6 +1905,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1774,6 +1917,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1786,6 +1930,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map, Box.Any],
+         },
+@@ -1796,6 +1941,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             answer: Box.List,
+             boxes: [Box.Map],
+@@ -1811,6 +1957,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapStage,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Map],
+         },
+@@ -1821,6 +1968,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.MapKeyCells,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             answer: Box.List,
+@@ -1833,6 +1981,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             answer: Box.List,
+             boxes: [Box.Map],
+@@ -1846,6 +1995,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotUnique,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // a slot whose word may be a scalar (a `dyn` box's value): opened only when the slot owns a box
+@@ -1858,6 +2008,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotUnique,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // a cell's seed parted from its other holders: a shared counted box opened, the binary's own
+@@ -1871,6 +2022,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotUnique,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // The slot's own reference handed out, the slot left empty: nothing is retained.
+@@ -1883,6 +2035,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.SlotTaken,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -1895,6 +2048,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             inert: true,
+             has_moving_twin: true,
+         },
+@@ -1909,6 +2063,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             has_owned_twin: true,
+             has_moving_twin: true,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -1920,6 +2075,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+         },
+@@ -1931,6 +2087,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+         },
+@@ -1944,6 +2101,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+         },
+@@ -1956,6 +2114,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotSet,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+         },
+@@ -1969,6 +2128,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.ArrayPushMaybe,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -1981,6 +2141,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayPushMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, true],
+             inert: true,
+             boxes: [Box.List],
+@@ -1994,6 +2155,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.SlotSetMaybe,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2006,6 +2168,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotSetMaybe,
++            reach: Reach.Pure,
+             keeps: [false, false, false, true],
+             inert: true,
+         },
+@@ -2017,6 +2180,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.SlotPresent,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2027,6 +2191,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayLastPresent,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2037,6 +2202,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayLen,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2069,6 +2235,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BoxKey,
++            reach: Reach.World,
+             inert: true,
+         },
+         RtSig {
+@@ -2115,6 +2282,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.OnceGet,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2125,6 +2293,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.OnceSet,
++            reach: Reach.Pure,
+             keeps: [true, true],
+             inert: true,
+         },
+@@ -2144,6 +2313,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2154,6 +2324,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrJoin,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List, Box.Text],
+         },
+@@ -2166,6 +2337,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Insist,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // `!` on a counted box: the answer is the subject's own box, riding its reference; the
+@@ -2178,6 +2350,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.Insist,
++            reach: Reach.Pure,
+             lends: true,
+             inert: true,
+             aliases: [true],
+@@ -2191,6 +2364,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Insist,
++            reach: Reach.Pure,
+             inert: true,
+             aliases: [true],
+         },
+@@ -2202,6 +2376,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.InsistScalar,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // THE CROSSING CHECK ITSELF, which the backend calls at every
+@@ -2217,6 +2392,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -2228,6 +2404,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2238,6 +2415,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2248,6 +2426,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Text,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A float's bit pattern as an int, and an int's as a float: the machine's
+@@ -2259,6 +2438,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2268,6 +2448,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2278,6 +2459,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.FloatTextBits,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A TEXT BUILT IN ONE BOX: an interpolation's pieces appended to the thread's scratch
+@@ -2289,6 +2471,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             traps: true,
+         },
+@@ -2300,6 +2483,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             traps: true,
+         },
+@@ -2310,6 +2494,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             traps: true,
+         },
+@@ -2320,6 +2505,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             traps: true,
+         },
+@@ -2330,6 +2516,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             traps: true,
+         },
+@@ -2341,6 +2528,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2350,6 +2538,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2359,6 +2548,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2368,6 +2558,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2377,6 +2568,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2387,6 +2579,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2397,6 +2590,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2406,6 +2600,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2415,6 +2610,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2424,6 +2620,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2433,6 +2630,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2443,6 +2641,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Text,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2453,6 +2652,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Text,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2463,6 +2663,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Text,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2474,6 +2675,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Text,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2485,6 +2687,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Text,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2495,6 +2698,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Strlen,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2507,6 +2711,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: true,
+             host: RtHost.ArrayPop,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2519,6 +2724,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayPop,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2530,6 +2736,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayConcat,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.List, Box.List],
+@@ -2545,6 +2752,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayConcat,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List, Box.List],
+             aliases: [true, true],
+@@ -2558,6 +2766,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.ArrayExtend,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List, Box.List],
+         },
+@@ -2569,6 +2778,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayOpened,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.List],
+@@ -2583,6 +2793,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArrayOpened,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2594,6 +2805,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArraySlice,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.List],
+@@ -2607,6 +2819,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.ArraySlice,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2620,6 +2833,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2631,6 +2845,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2642,6 +2857,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2653,6 +2869,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.List],
+@@ -2666,6 +2883,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -2676,6 +2894,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrContains,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -2686,6 +2905,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrStartsWith,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -2696,6 +2916,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrEndsWith,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -2706,6 +2927,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrIndexOf,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -2717,6 +2939,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrSubstring,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2728,6 +2951,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrSplit,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -2739,6 +2963,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrReplace,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text, Box.Text],
+         },
+@@ -2750,6 +2975,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrCharCode,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2764,6 +2990,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrWordAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2776,6 +3003,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2785,6 +3013,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2795,6 +3024,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2805,6 +3035,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2815,6 +3046,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2825,6 +3057,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2835,6 +3068,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2845,6 +3079,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2855,6 +3090,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Any, Box.Bytes],
+         },
+@@ -2866,6 +3102,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Any, Box.Text],
+         },
+@@ -2877,6 +3114,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2886,6 +3124,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -2896,6 +3135,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A WHOLE VALUE FOLDED INTO ONE LANE OF A KEY: what `KeyLane.word` did a word per call, one
+@@ -2907,6 +3147,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Any, Box.Any, Box.Text],
+         },
+@@ -2917,6 +3158,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Any, Box.Any, Box.Bytes],
+         },
+@@ -2928,6 +3170,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrTrim,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2944,6 +3187,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrParsesInt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2954,6 +3198,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.StrParsedInt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -2964,6 +3209,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesLen,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -2974,6 +3220,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesEq,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Bytes],
+         },
+@@ -2985,6 +3232,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -2997,6 +3245,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesSlice,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.Bytes],
+@@ -3011,6 +3260,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesSlice,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -3023,6 +3273,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesConcat,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.Bytes, Box.Bytes],
+@@ -3037,6 +3288,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesConcat,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Bytes],
+         },
+@@ -3048,6 +3300,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesIndexOf,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Bytes],
+         },
+@@ -3059,6 +3312,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesIndexIn,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Bytes, Box.Any, Box.Any],
+         },
+@@ -3071,6 +3325,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesOfStr,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.Text],
+@@ -3084,6 +3339,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesOfStr,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text],
+         },
+@@ -3096,6 +3352,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesOfList,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -3107,6 +3364,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrOfBytes,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.Bytes],
+@@ -3119,6 +3377,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrOfBytes,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -3129,6 +3388,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Utf8BadAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -3140,6 +3400,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -3151,6 +3412,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes],
+         },
+@@ -3162,6 +3424,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesRun,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Any, Box.Bytes],
+         },
+@@ -3173,6 +3436,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesRunBack,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Any, Box.Bytes],
+         },
+@@ -3184,6 +3448,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesEqAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Any, Box.Any, Box.Bytes],
+         },
+@@ -3195,6 +3460,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.BytesIeqAt,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Bytes, Box.Any, Box.Any, Box.Bytes],
+         },
+@@ -3207,6 +3473,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesGathered,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.List],
+         },
+@@ -3240,6 +3507,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.BytesWithRoom,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // A CELL'S BYTES GROWN IN PLACE: `width` octets of a word, or a run
+@@ -3256,6 +3524,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.CellBytesWord,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         RtSig {
+@@ -3267,6 +3536,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.CellBytesRun,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Any, Box.Bytes],
+         },
+@@ -3299,6 +3569,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.World,
+             inert: true,
+         },
+         // The bytes from lo up to hi, copied into an owned Bytes box —
+@@ -3312,6 +3583,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.World,
+             inert: true,
+         },
+         // Eight bytes at i, as one big-endian word — a dense field
+@@ -3325,6 +3597,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.World,
+             inert: true,
+         },
+         // Unmaps and frees the handle. World: an observable release of
+@@ -3356,6 +3629,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.HandleMade,
++            reach: Reach.World,
+             boxes: [Box.Any, Box.Text, Box.Text, Box.Any],
+         },
+         // What a handle's resource answered, for the C that reads it; a
+@@ -3368,6 +3642,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: false,
+             has_owned_twin: false,
+             host: RtHost.Unhosted,
++            reach: Reach.World,
+             inert: true,
+         },
+         // The resource released now, once; its last release then closes
+@@ -4088,6 +4363,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [],
+             has_owned_twin: false,
+             host: RtHost.CtxBack,
++            reach: Reach.Pure,
+             inert: true,
+             owns_result: false,
+         },
+@@ -4101,6 +4377,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [],
+             has_owned_twin: false,
+             host: RtHost.CtxFrame,
++            reach: Reach.Pure,
+             inert: true,
+             owns_result: true,
+         },
+@@ -4111,6 +4388,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             keeps: [true],
+             has_owned_twin: false,
+             host: RtHost.CtxEnter,
++            reach: Reach.Pure,
+             inert: true,
+             owns_result: false,
+         },
+@@ -4120,6 +4398,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [RtKind.Ptr],
+             has_owned_twin: false,
+             host: RtHost.CtxFramePushed,
++            reach: Reach.Pure,
+             inert: true,
+             owns_result: false,
+             writes: [true],
+@@ -4130,6 +4409,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [RtKind.Ptr, RtKind.I64, RtKind.Ptr],
+             has_owned_twin: false,
+             host: RtHost.CtxReframed,
++            reach: Reach.Pure,
+             inert: true,
+             owns_result: true,
+             keeps: [false, false, true],
+@@ -4243,6 +4523,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [RtKind.Ptr],
+             has_owned_twin: false,
+             host: RtHost.UnwindPush,
++            reach: Reach.Pure,
+             inert: true,
+             owns_result: false,
+         },
+@@ -4568,6 +4849,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrConcat,
++            reach: Reach.Pure,
+             inert: true,
+             has_reusing_twin: true,
+             boxes: [Box.Text, Box.Text],
+@@ -4582,6 +4864,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrConcat,
++            reach: Reach.Pure,
+             inert: true,
+             boxes: [Box.Text, Box.Text],
+         },
+@@ -4712,6 +4995,7 @@ export once fn rt_sigs() -> List<RtSig> {
+             owns_result: true,
+             has_owned_twin: false,
+             host: RtHost.StrFromCodepoint,
++            reach: Reach.Pure,
+             inert: true,
+         },
+         // EMBED: a file beside the source, read at compile time into a
+diff --git a/packages/std-ir/src/tests/region_spec.av b/packages/std-ir/src/tests/region_spec.av
+new file mode 100644
+index 0000000000..46ea79e972
+--- /dev/null
++++ b/packages/std-ir/src/tests/region_spec.av
+@@ -0,0 +1,80 @@
++// A region read as the boxes a static lays down: each before what names it, a shared one once, a text where it stands.
++use ins.{Slot, StaticBox}
++use region.{region_boxes}
++use @std.test.{same}
++
++/// `n` as eight octets, the least first.
++fn word(n: int) -> List<int> { [(n >> 8 * i) & 255 for i in 0..8] }
++
++fn words(ns: List<int>) -> List<int> { ns.flat_map(word) }
++
++/// `os` filled out to whole words.
++fn padded(os: List<int>) -> List<int> { os.concat([0 for _i in 0..(8 - os.length % 8) % 8]) }
++
++/// A list's box, its cells under `marks`.
++fn cells(of: List<int>, marks: List<int>) -> List<int> { words([1, of.length, 0].concat(of)).concat(padded(marks)) }
++
++/// A list's box whose cells are all plain.
++fn plain(of: List<int>) -> List<int> { words([1, of.length, 1].concat(of)) }
++
++fn text(t: string) -> List<int> {
++    let os = [t.bytes().at(i) for i in 0..t.bytes().length]
++    words([3, os.length]).concat(padded(os))
++}
++
++/// The region of `boxes`, its mark left blank: the runtime alone reads it.
++fn region(boxes: List<List<int>>) -> Bytes { words([0, boxes.length]).concat(boxes.flat_map((b) -> b)).bytes()! }
++
++fn slot_shown(s: Slot) -> string {
++    match s {
++        .Int(v) -> "${v}",
++        .Text(t) -> "'${t}'",
++        .Box(at) -> "#${at}",
++        .Null -> "null",
++        .Absent -> "absent",
++        rest -> "other",
++    }
++}
++
++fn box_shown(b: StaticBox) -> string {
++    match b {
++        .Slots(cells) -> "[${cells.map(slot_shown).join(" ")}]",
++        .Table(keys, values) -> "{${keys.join(" ")}: ${values.map(slot_shown).join(" ")}}",
++        .Octets(o) -> "${o.length} octets",
++    }
++}
++
++fn shown(boxes: List<List<int>>) -> string { region_boxes(region(boxes)).map(box_shown).join(" ") }
++
++spec "region — as data" {
++    then "a cell is what its mark says: a word, a text, nothing in a nullable word, a null" {
++        same(
++            shown([cells([5, 1, 0, -1, 2], [0, 1, 2, 1, 1]), text("nine chars"), text("")]),
++            "[5 'nine chars' absent null '']",
++        )
++    }
++    then "a box two others hold is laid once, before both" {
++        same(
++            shown([cells([1, 2], [1, 1]), cells([3], [1]), cells([3, 3], [1, 1]), plain([7, 8])]),
++            "[7 8] [#0 #0] [#0] [#2 #1]",
++        )
++    }
++    then "a map is its keys and its values, and what its values name stands before it" {
++        same(
++            shown(
++                [
++                    cells([1], [1]),
++                    words([2, 0, 2, 3]),
++                    cells([4, 5], [1, 1]),
++                    cells([6, -1], [1, 1]),
++                    text("x"),
++                    text("y"),
++                    plain([1]),
++                ],
++            ),
++            "[1] {x y: #0 null} [#1]",
++        )
++    }
++    then "octets stand as a box of their own" { same(shown([cells([1], [1]), words([4, 3]).concat(padded([1, 2, 3]))]), "3 octets [#0]") }
++    then "a list that holds none is one box" { same(shown([plain([])]), "[]") }
++}
+diff --git a/runtime/avra_const.c b/runtime/avra_const.c
+new file mode 100644
+index 0000000000..d363abe839
+--- /dev/null
++++ b/runtime/avra_const.c
+@@ -0,0 +1,36 @@
++// A CONST WORKED OUT WHILE ITS PROGRAM IS BUILT. The program a build runs for its consts begins each, works it out in a
++// cell and leaves the region that cell reaches in a file named by its place, in the directory AVRA_CONSTS_LEFT names. The
++// file takes its name once it is whole, so the first place with no file is the const the program stopped at. One worked
++// on past its bound ends the program by SIGALRM.
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++#include "avra_box.h"
++#include "avra_runtime.h"
++
++void* avra_compacted(void* v);
++
++// The next const may take `seconds` seconds from here.
++void avra_const_begun(int64_t seconds) { alarm((unsigned)seconds); }
++
++static void unleft(const char* path) {
++    fprintf(stderr, "`%s` could not be written\n", path);
++    exit(1);
++}
++
++// The region the cell `v` of the const at `at` reaches, left in its file.
++void avra_const_left(int64_t at, void* v) {
++    const char* dir = getenv("AVRA_CONSTS_LEFT");
++    char path[4096], part[4096];
++    snprintf(path, sizeof path, "%s/%lld", dir ? dir : ".", (long long)at);
++    snprintf(part, sizeof part, "%s.part", path);
++    void* region = avra_compacted(v);
++    size_t n = ((const Header*)region - 1)->len;
++    FILE* f = fopen(part, "wb");
++    if (!f) unleft(part);
++    size_t wrote = fwrite(region, 1, n, f);
++    if (fclose(f) != 0 || wrote != n || rename(part, path) != 0) unleft(path);
++    avra_rc_release(region);
++}
+diff --git a/runtime/avra_runtime.c b/runtime/avra_runtime.c
+index c96c4adee0..4c99cd1f89 100644
+--- a/runtime/avra_runtime.c
++++ b/runtime/avra_runtime.c
+@@ -8582,7 +8582,7 @@ void avra_fiber_shield_leave(void) { if (avra_shield_left) avra_shield_left(); }
+ // COMPACT REGIONS: a value graph carried between processes. Every box says its kind and every
+ // array cell whether it holds a box, so the graph a value reaches describes itself, and nothing
+ // per type is needed to copy it. `avra_compacted` writes the boxes in the order they are reached,
+-// a box's reference to another as that box's number; `avra_adopted` lays them out again as the
++// a box's reference to another as that box's number, and to none as -1; `avra_adopted` lays them out again as the
+ // binary's own data — immortal, with the static flags — so the reader owes them nothing and an
+ // open copies one before a write. A shared box stays shared. A handle, a fn value and a map
+ // keyed by a descriptor stand for something in one process alone, and are refused.
+@@ -8654,8 +8654,9 @@ static int32_t crossing_kind(const Header* h) {
+     }
+ }
+ 
+-// The number of the box at `p`, numbering it and queueing it where it is new.
++// The number of the box at `p`, numbering it and queueing it where it is new; -1 for a null.
+ static int64_t box_numbered(Numbered* n, Pending* q, uintptr_t p) {
++    if (p == 0) return -1;
+     int64_t at = numbered_get(n, p);
+     if (at >= 0) return at;
+     at = (int64_t)q->len;
+@@ -8786,8 +8787,8 @@ void* avra_adopted(void* bytes) {
+             for (int64_t i = 0; i < a->len; i++) {
+                 int64_t cell = w[s + 3 + i];
+                 int owned = a->marks != NULL && (a->marks[i] & MARK_OWNED);
+-                if (owned && (cell < 0 || cell >= count)) avra_trap(WORDS("a region's cell names a box it does not hold"));
+-                a->data[i] = owned ? (int64_t)(uintptr_t)boxes[cell] : cell;
++                if (owned && (cell < -1 || cell >= count)) avra_trap(WORDS("a region's cell names a box it does not hold"));
++                a->data[i] = !owned ? cell : cell < 0 ? 0 : (int64_t)(uintptr_t)boxes[cell];
+             }
+         } else if (w[s] == KIND_MAP) {
+             AvraMap* m = boxes[b];
+diff --git a/runtime/tests/compact_test.c b/runtime/tests/compact_test.c
+index aef68e402f..fe3c9d163e 100644
+--- a/runtime/tests/compact_test.c
++++ b/runtime/tests/compact_test.c
+@@ -84,6 +84,12 @@ int main(void) {
+     CHECK(memcmp((const char*)(uintptr_t)avra_array_get(i2, 2), "12345", 5) == 0, "a box cell reads back");
+     CHECK(avra_array_get(o2, 1) == avra_array_get(o2, 0), "a shared box stays shared");
+ 
++    void* holed = avra_array_sized(0);
++    avra_array_push_maybe_owned(holed, 1, NULL);
++    avra_array_push_maybe_owned(holed, 1, inner);
++    void* h2 = crossed(holed);
++    CHECK(avra_array_get(h2, 0) == 0 && avra_array_len((void*)(uintptr_t)avra_array_get(h2, 1)) == 3, "a cell holding a null reads back null");
++
+     void* m = avra_map_new();
+     avra_map_set(m, avra_int_text(1), 1);
+     avra_map_set(m, avra_int_text(2), 2);
+-- 
+2.55.0
+

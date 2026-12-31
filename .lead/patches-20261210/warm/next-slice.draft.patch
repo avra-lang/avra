@@ -1,0 +1,571 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index e3fd4e2..39781d7 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -78,7 +78,7 @@ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+                 "internal compiler error: `${package}` reaches what does not stand, and nothing says why",
+             )
+     }
+-    ImageParts { entry: entry, homes: r.homes.map(it.home), packages: r.packages }
++    ImageParts { entry: entry, homes: r.homes.map(it.home), packages: r.packages() }
+ }
+ 
+ /// The units `parts` links, each with its object, its entry last: every object not kept yet worked out at once first.
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 7df48b5..ec40912 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -1,12 +1,14 @@
+ //! A FN'S CODE HASH, as a program answers `@std/meta`'s `code_hash`: what the fn's lowered code does and everything it
+ //! reaches, as one key. Each unit it reaches is its layouts and its instructions with every symbol taken out, then the
+-//! units it names, each by the place it first stands in a walk from the fn — so a rename or a reindent moves nothing,
++//! units it names, each by its own hash — so a rename or a reindent moves nothing,
+ //! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
+ //! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+ use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
++use @std.engine.hash.{hash}
+ use @std.engine.marks.{question}
++use @std.graph.{components}
+ use items.{AvraPackageFile}
+ use @std.ir.{
+     Ins,
+@@ -114,38 +116,48 @@ fn static_key(st: Static) -> string {
+     )
+ }
+ 
+-/// The code hash of each fn one of `codes` asks the hash of, by its name.
++/// The code hash of each fn one of `codes` asks the hash of, by its name: each unit those reach hashed once, over the
++/// hashes of the units it names — the units of one cycle together, since each names the others.
+ fn hashes_of(codes: List<AvraNamedCode>) -> Map<string, string> {
+     mut own: Map<string, AvraOwnCode> = {}
+     for c in codes { if !own.has(c.name) { own.set(c.name, c.code) } }
++    let targets = codes.flat_map(it.targets).distinct()
++    let cycles = components(targets, (n) -> own.get(n)?.refs ?? [])
++    mut hashes: Map<string, string> = {}
++    // a cycle is numbered after every one its units lead into
++    for _cycle, e in cycles.entries().grouped_by(it.value).entries().sorted_by_key(it.key) {
++        for n, h in cycle_hashes(e.value.map(it.key), own, hashes) { hashes.set(n, h) }
++    }
+     mut out: Map<string, string> = {}
+-    for t in codes.flat_map(it.targets) { if !out.has(t) { out.set(t, hash_of(t, own)) } }
++    for t in targets { out.set(t, hashes.get(t)!) }
+     out
+ }
+ 
+-/// The code hash of the fn `target`: each unit a walk from it reaches, by its own code among `own` and the places of the
+-/// units it names; a name no unit answers is a leaf, its name alone.
+-fn hash_of(target: string, own: Map<string, AvraOwnCode>) -> string {
+-    mut order = [target]
+-    mut place: Map<string, int> = {}
+-    place.set(target, 0)
+-    mut parts: List<string> = []
+-    mut next = 0
+-    while next < order.length {
+-        let code = own.get(order[next]) ?? AvraOwnCode {
+-            key: blake_key("leaf ${order[next]}"),
+-            refs: [],
+-        }
+-        next = next + 1
+-        for r in code.refs {
+-            if !place.has(r) {
+-                place.set(r, order.length)
+-                order.push(r)
+-            }
++/// The hash of each unit of the cycle `names`, `below` the hash of every unit they name beyond it: each told apart by its
++/// own code and those it names, as far as the cycle tells two apart, then held to what the whole cycle is.
++fn cycle_hashes(names: List<string>, own: Map<string, AvraOwnCode>, below: Map<string, string>) -> Map<
++    string,
++    string,
++> {
++    mut told: Map<string, string> = {}
++    for n in names { told.set(n, own.get(n)?.key ?? blake_key("leaf ${n}")) }
++    mut apart = 0
++    while told.values().distinct().length > apart {
++        apart = told.values().distinct().length
++        let last = told
++        mut next: Map<string, string> = {}
++        for n, key in last {
++            let refs = own.get(n)?.refs ?? []
++            next
++                .set(n, blake_key("${key} ${refs.map((r) -> last.get(r) ?? below.get(r)!).join(",")}"))
+         }
+-        parts.push("${code.key} ${code.refs.map((r) -> "${place.get(r) ?? -1}").join(",")}")
++        told = next
+     }
+-    blake_key(parts.join(";"))
++    if names.length == 1 { return told }
++    let whole = told.values().sorted_by_key((h) -> hash(h.bytes()).high).join(",")
++    mut out: Map<string, string> = {}
++    for n, h in told { out.set(n, blake_key("${h} ${whole}")) }
++    out
+ }
+ 
+ /// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index befd1ce..d936c18 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -17,8 +17,7 @@ use @std.syntax.{
+     SyntaxType,
+     head_named,
+ }
+-use @std.engine.engine.{EngineQuestion, in_force}
+-use @std.process.at_once.{processes_at_once}
++use @std.engine.engine.{in_force}
+ use @std.engine.files.{EngineEntry, EngineLocation, EnginePlace, dir_entries, file_text}
+ use @std.engine.marks.{least, question}
+ use @std.engine.rows.{fact}
+@@ -1607,7 +1606,8 @@ impl AvraPackage {
+     /// file or item it never reaches, which a check of that package says.
+     /// Whole, its code and every refusal worded: what a build asks is `reached`, and this only where that does not stand.
+     fn program(path: string) -> AvraBuilt {
+-        self.pieces_ahead(path)
++        // walked first, so every piece it asks is worked out across cores
++        let _ = self.reached(path)
+         let entry = AvraSourceFile.Written(path)
+         let own = self.own_sources(entry).map(self.in_package)
+         let top = self.statements(entry)
+@@ -1679,50 +1679,6 @@ impl AvraPackage {
+             )
+     }
+ 
+-    /// Every piece a definition of the program whose entry is the file at `entry` lowers, worked out ahead across cores:
+-    /// first what every piece reads in common — each package's definers, each definition's signature and names —
+-    /// here, so no core works it out again, then the pieces in batches, largest first, each batch on cores forked afresh, so
+-    /// no core outlives its batch. A generic's instance is left to the walk.
+-    fn pieces_ahead(entry: string) {
+-        let cores = processes_at_once()
+-        if cores < 2 { return }
+-        let asks = [self.piece_ask(d, entry) for p in self.linked_packages(entry) for d in self.definers_read(p, entry) if !d.lazy]
+-            .sorted_by_key((a) -> 0 - a.cost)
+-        let batch = cores * PIECES_PER_CORE
+-        for at in 0..(asks.length + batch - 1) / batch {
+-            in_force().worked_ahead(asks.drop(at * batch).take(batch).map((a) -> a.question), cores)
+-        }
+-    }
+-
+-    /// Each definer of the package `p` the program whose entry is the file at `entry` reads, what its pieces read in
+-    /// common worked out here.
+-    fn definers_read(p: string, entry: string) -> List<AvraDefiner> {
+-        let owner = AvraPackage { name: p }
+-        let ds = owner
+-            .definers(if p == self.name { parts_at(entry) } else { [AvraPart.Package] })
+-            .values()
+-            .flat_map((d) -> d)
+-            .distinct_by((d) -> "${d.file.path()} ${d.at}")
+-        for d in ds { owner.read_in_common(d) }
+-        ds
+-    }
+-
+-    /// The piece of the definition `d`, asked as the walk asks it.
+-    fn piece_ask(d: AvraDefiner, entry: string) -> AvraPieceAhead {
+-        let owner = AvraPackage { name: d.package }
+-        let made = owner.definition(d)
+-        AvraPieceAhead {
+-            question: AvraPackage_piece_question(
+-                owner,
+-                d.file,
+-                made.texts,
+-                null,
+-                if owner.gathers_linked(d) { self.file(entry) } else { null },
+-            ),
+-            cost: made.texts.map(it.length).sum(),
+-        }
+-    }
+-
+     /// What every piece of the definition `d` reads in common, worked out: its signature and the names it reads.
+     fn read_in_common(d: AvraDefiner) {
+         let made = self.definition(d)
+@@ -2336,6 +2292,7 @@ impl AvraPackageFile {
+ }
+ 
+ /// A refusal standing in a file rather than at a place in it.
++@Encoded
+ export type AvraPlacedSaid = { file: AvraPackageFile, voice: AvraVoice, span: AvraSpan = AvraSpan { from: 0, to: 0 } }
+ 
+ /// A program being worked out: the definitions it can ask, the files its units stand in, what it has asked and
+@@ -2495,7 +2452,7 @@ fn placed_in_file(p: AvraPiece, d: AvraDefinition) -> AvraPiece {
+ }
+ 
+ /// The item of its file what `s` says stands in: none where it stands in none.
+-fn said_item(s: AvraPlacedSaid) -> AvraItem? {
++export fn said_item(s: AvraPlacedSaid) -> AvraItem? {
+     AvraPackage { name: s.file.package }
+         .read(s.file.file)
+         .items
+@@ -2630,9 +2587,3 @@ fn unwritten_const(t: SyntaxTree, name: string) -> int? {
+     [c!.ident()!.at for s in statements(t) for c in [s.decl()?.const_()] if c != null && c!.ty() == null && c!.ident()?.written() == name]
+         .first()
+ }
+-
+-/// How many pieces each core works out in one batch before the batch's cores end.
+-const PIECES_PER_CORE: int = 64
+-
+-/// A piece asked ahead: its question, and its cost as its text's length estimates it.
+-type AvraPieceAhead = { question: EngineQuestion, cost: int }
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index f8f8d28..a6f53a2 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -2,10 +2,11 @@
+ //! without its code, `reached` the units a program links over those alone, and `unit` one of them by where it is reached.
+ //! So an edit that calls what it called before stops at its own definition, and no answer holds a program's code.
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.engine.{engine, in_force}
++use @std.engine.engine.{EngineQuestion, engine, in_force}
+ use @std.engine.files.{EngineLocation}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.marks.{question}
++use @std.process.at_once.{processes_at_once}
+ use items.{AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol}
+ use lowers.{
+     AvraInstanceCall,
+@@ -21,11 +22,13 @@ use package.{
+     AvraDefiner,
+     AvraPackage,
+     AvraPart,
++    AvraPlacedSaid,
+     asked_by,
+     cycles_of,
+     defining_in,
+     looping,
+     parts_at,
++    said_item,
+ }
+ use walks.{walked}
+ 
+@@ -41,7 +44,7 @@ fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
+ export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool }
+ 
+ /// What a definition asks of a program: the symbol declaring each fn its code asks and each instance it wants, the calls
+-/// an instance of a generic makes of one, and its units without their code. No place in a file is part of it, so moving
++/// an instance of a generic makes of one, its units without their code, and each fn it leaves to the host, by name. No place in a file is part of it, so moving
+ /// one moves nothing.
+ @Encoded
+ export type AvraPieceCalls = {
+@@ -49,6 +52,7 @@ export type AvraPieceCalls = {
+     wanted: List<AvraInstanced>,
+     grows: List<AvraInstanceCall>,
+     units: List<AvraUnitCalls>,
++    hosted: List<string>,
+     refused: bool,
+ }
+ 
+@@ -60,11 +64,16 @@ export type AvraReachedPiece = { asked: AvraSymbol, instance: AvraInstanced?, un
+ @Encoded
+ export type AvraReachedHome = { home: AvraPackageFile, pieces: List<AvraReachedPiece> }
+ 
+-/// What a program reaches, by file in the order it first reaches each: every package a definition it asks stands in, and
+-/// whether it stands — nothing it asks refused, unanswered or without end. One that does not stand reaches nothing, and
+-/// `program` says why.
++/// What a program reaches, by file in the order it first reaches each: every file a definition it asks stands in, each fn
++/// it leaves to the host, by name, and whether it stands — nothing it asks refused, unanswered or without end. One that
++/// does not stand reaches nothing, and `program` says why.
+ @Encoded
+-export type AvraReached = { homes: List<AvraReachedHome>, packages: List<string>, stands: bool }
++export type AvraReached = { homes: List<AvraReachedHome>, files: List<AvraPackageFile>, hosted: List<string>, stands: bool }
++
++impl AvraReached {
++    /// Every package a definition it asks stands in, in the order it first reaches each.
++    fn packages() -> List<string> { self.files.map(it.package).distinct() }
++}
+ 
+ /// One unit as a program reaches it, named by what asks it and never by where it stands, so an edit beside it moves it
+ /// nowhere: the symbol asking its definition, the instance, and its place among that definition's units.
+@@ -83,7 +92,27 @@ type AvraAsked = { definer: AvraDefiner, instance: AvraSymbol? }
+ /// A unit among the pieces taken: which piece, and its place there.
+ type AvraTakenUnit = { piece: int, place: int }
+ 
+-fn unstanding() -> AvraReached { AvraReached { homes: [], packages: [], stands: false } }
++/// What a symbol asks of a program: the name that answers it, the definition and instance asked, and whether two files
++/// define it.
++type AvraAsking = { name: AvraSymbol, ask: AvraAsked, instance: AvraInstanced?, twice: bool }
++
++impl AvraAsking {
++    /// How much there is to lower: the length of its text.
++    fn cost() -> int {
++        AvraPackage { name: self.ask.definer.package }
++            .definition_texts(self.ask.definer)
++            .map(it.length)
++            .sum()
++    }
++}
++
++/// A piece to work out ahead, and how much there is to lower.
++type AvraPieceAhead = { question: EngineQuestion, cost: int }
++
++/// How many pieces a core works out before the batch's cores end and the next batch's start.
++const PIECES_PER_CORE: int = 64
++
++fn unstanding() -> AvraReached { AvraReached { homes: [], files: [], hosted: [], stands: false } }
+ 
+ impl AvraUnit {
+     /// It without its code.
+@@ -105,6 +134,12 @@ impl AvraPiece {
+             wanted: self.wanted,
+             grows: self.calls.map((c) -> c with { span: AvraSpan { from: 0, to: 0 } }),
+             units: self.lowered.units.map(it.without_code()),
++            hosted: self
++                .lowered
++                .hosted
++                .concat([h for u in self.lowered.units for h in u.hosted])
++                .map(it.name)
++                .distinct(),
+             refused: !self.lowered.refused.is_empty(),
+         }
+     }
+@@ -159,15 +194,7 @@ impl AvraPackage {
+     @question
+     fn reached(path: string) -> AvraReached {
+         // the first time alone: after, what moved is few, and the walk works each out where it meets it
+-        if in_force().unworked(AvraPackage_reached_question(self, path)) {
+-            in_force()
+-                .vouched(
+-                    () -> {
+-                        self.pieces_ahead(path)
+-                        true
+-                    },
+-                )
+-        }
++        let first = in_force().unworked(AvraPackage_reached_question(self, path))
+         let entry = self.entry_calls(path)
+         let home = self.in_package(AvraSourceFile.Written(path))
+         mut taken = [
+@@ -180,29 +207,30 @@ impl AvraPackage {
+         ]
+         mut instances: Map<AvraSymbol, AvraInstanced> = {}
+         mut asked: Map<AvraAsked, bool> = {}
++        mut stands = true
+         mut grows: List<AvraInstanceCall> = []
+         mut todo = entry.piece.asks
+         for w in entry.piece.wanted { instances.set(w.symbol, w) }
+         mut next = 0
++        mut seen = 0
+         while next < todo.length {
++            // each wave: every piece what is taken so far asks, so no piece is worked out that nothing reaches
++            if first && next == seen {
++                self.pieces_ahead(path, todo.drop(seen), instances)
++                seen = todo.length
++            }
+             let symbol = todo[next]
+             next = next + 1
+-            let w = instances.get(symbol)
+-            let generic = w != null && !w!.filling.is_empty()
+-            let name = if generic { w!.name } else { symbol }
+-            let ds = defining_in(name, self.name, parts_at(path))
+-            let d? = ds.first() else { continue }
+-            if ds.any(it.file != d.file) { return unstanding() }
+-            let ask = AvraAsked {
+-                definer: d,
+-                instance: if generic || d.lazy { symbol } else { null },
+-            }
+-            if asked.has(ask) { continue }
+-            asked.set(ask, true)
+-            let instance = if ask.instance == null { null } else { w ?? AvraInstanced.bare(symbol) }
++            let a? = self.asking(path, symbol, instances) else { continue }
++            if a.twice { stands = false }
++            if asked.has(a.ask) { continue }
++            asked.set(a.ask, true)
++            let d = a.ask.definer
++            let instance = a.instance
++            let name = a.name
+             let owner = AvraPackage { name: d.package }
+             let calls = owner.piece_calls(d, instance, self.gathered_for(path, d))
+-            if calls.refused { return unstanding() }
++            if calls.refused { stands = false }
+             taken
+                 .push(
+                     AvraTaken {
+@@ -219,7 +247,55 @@ impl AvraPackage {
+             let cycles = cycles_of(grows)
+             if grows.any((c) -> looping(c, cycles)) { return unstanding() }
+         }
+-        self.linked(entry, taken)
++        if stands { self.linked(entry, taken) } else { unstanding() }
++    }
++
++    /// What the symbol `symbol` asks of the program at `path`, the instances its walk wants so far `instances`: the
++    /// definition that answers it and over which instance. None where nothing answers it.
++    fn asking(path: string, symbol: AvraSymbol, instances: Map<AvraSymbol, AvraInstanced>) -> AvraAsking? {
++        let w = instances.get(symbol)
++        let generic = w != null && !w!.filling.is_empty()
++        let name = if generic { w!.name } else { symbol }
++        let ds = defining_in(name, self.name, parts_at(path))
++        let d? = ds.first() else { return null }
++        let apart = generic || d.lazy
++        AvraAsking {
++            name: name,
++            ask: AvraAsked { definer: d, instance: if apart { symbol } else { null } },
++            instance: if apart { w ?? AvraInstanced.bare(symbol) } else { null },
++            twice: ds.any(it.file != d.file),
++        }
++    }
++
++    /// The pieces the symbols `wave` ask of the program at `path`, worked out across cores where none was: what they read
++    /// in common first and here, so no core works it out again, then the pieces in batches, the largest first, each batch on
++    /// cores forked afresh, so no core outlives its batch.
++    fn pieces_ahead(path: string, wave: List<AvraSymbol>, instances: Map<AvraSymbol, AvraInstanced>) {
++        let cores = processes_at_once()
++        if cores < 2 { return }
++        let _ = in_force()
++            .vouched(
++                () -> {
++                    let asks = [a! for s in wave for a in [self.asking(path, s, instances)] if a != null]
++                        .distinct_by(it.ask)
++                    let costs = [AvraPieceAhead { question: self.asked_ahead(path, a), cost: a.cost() } for a in asks]
++                        .sorted_by_key((c) -> 0 - c.cost)
++                    let batch = cores * PIECES_PER_CORE
++                    for at in 0..(costs.length + batch - 1) / batch {
++                        in_force()
++                            .worked_ahead(costs.drop(at * batch).take(batch).map((c) -> c.question), cores)
++                    }
++                    true
++                },
++            )
++    }
++
++    /// The piece `a` asks of the program at `path`, as the walk asks it, what it reads in common worked out.
++    fn asked_ahead(path: string, a: AvraAsking) -> EngineQuestion {
++        let d = a.ask.definer
++        let owner = AvraPackage { name: d.package }
++        owner.read_in_common(d)
++        AvraPackage_piece_calls_question(owner, d, a.instance, self.gathered_for(path, d))
+     }
+ 
+     /// The entry the definition `d` gathers for, where it gathers in the program at `path`; none where it gathers nothing.
+@@ -251,42 +327,56 @@ impl AvraPackage {
+         }
+         AvraReached {
+             homes: [AvraReachedHome { home: f, pieces: ps } for f, ps in homes],
+-            packages: taken.map(it.home.package).distinct(),
++            files: taken.map(it.home).distinct(),
++            hosted: taken.flat_map(it.calls.hosted).distinct(),
+             stands: true,
+         }
+     }
+ 
+-    /// What the program at `path` is refused for, each as a reader reads it: nothing where it stands and every file of its
+-    /// own, and every package it reaches, breaks no law; else what `program` says.
++    /// What the program at `path` is refused for, each as a reader reads it: nothing where it stands and nothing said of
++    /// its own source, or beside what it reaches, is the program's; else what `program` says.
+     @question
+     fn program_refused(path: string) -> List<string> {
+         let r = self.reached(path)
+-        if r.stands && self.lawful(path, r.packages) { return [] }
++        if r.stands && !self.said_beside(path, r).any((s) -> self.weighs(path, r, s)) { return [] }
+         let b = self.program(path)
+         b.refused.map(it.placed(b.homes))
+     }
+ 
+-    /// Whether nothing beside the program at `path` breaks a law: its own source, and `packages`, each it reaches.
+-    fn lawful(path: string, packages: List<string>) -> bool {
+-        self.own_lawful(path) &&
+-            packages
+-                .all(
+-                    (p) -> AvraPackage { name: p }
+-                        .library_lawful(if p == self.name { parts_at(path) } else { [AvraPart.Package] }),
+-                )
++    /// Each law broken beside the code of the program at `path`, which reaches `r`: in its own package, and in the library
++    /// of each package it reaches.
++    fn said_beside(path: string, r: AvraReached) -> List<AvraPlacedSaid> {
++        let parts = (p: string) -> if p == self.name { parts_at(path) } else { [AvraPart.Package] }
++        self
++            .own_said(path)
++            .concat(r.packages().flat_map((p) -> AvraPackage { name: p }.library_said(parts(p))))
++    }
++
++    /// Whether `s` is a word on the program at `path`, which reaches `r`: said of its own source, in a file it reaches, or
++    /// at a fn it leaves to the host, whose symbol is the whole link's. A file it never reaches says nothing here.
++    fn weighs(path: string, r: AvraReached, s: AvraPlacedSaid) -> bool {
++        if r.files.contains(s.file) { return true }
++        if s.file.package == self.name &&
++            self.own_sources(AvraSourceFile.Written(path)).contains(s.file.file) { return true }
++        let item? = said_item(s) else { return false }
++        let name? = item.face.declared.name else { return false }
++        r.hosted.contains(name)
+     }
+ 
+-    /// Whether the declarations, the imports and every definition of the program at `path`'s own source break no law.
++    /// Each law the declarations, the imports and every definition of the source of the program at `path` break: nothing
++    /// where nothing is refused.
+     @question
+-    fn own_lawful(path: string) -> bool {
+-        self.hosts_apart().is_empty() &&
+-            self.laws_placed().is_empty() &&
+-            self.own_refused(AvraSourceFile.Written(path)).is_empty()
++    fn own_said(path: string) -> List<AvraPlacedSaid> {
++        self
++            .hosts_apart()
++            .concat(self.laws_placed())
++            .concat(self.own_refused(AvraSourceFile.Written(path)))
+     }
+ 
+-    /// Whether every file of this package's library reads, and every generator the files of its parts `parts` ask ran.
++    /// Each file of this package's library that does not read, and each generator the files of its parts `parts` ask that
++    /// did not run, said where it stands.
+     @question
+-    fn library_lawful(parts: List<AvraPart>) -> bool { self.unread_placed().is_empty() && self.unmade_placed(parts).is_empty() }
++    fn library_said(parts: List<AvraPart>) -> List<AvraPlacedSaid> { self.unread_placed().concat(self.unmade_placed(parts)) }
+ 
+     /// The units of the file `home` the program at `path` reaches, in the order it reaches them: the file's alone, so a
+     /// file whose units stayed asks nothing of one whose did not.
+diff --git a/packages/std-avra/src/tests/code_hash_spec.av b/packages/std-avra/src/tests/code_hash_spec.av
+index be2a088..ed57f33 100644
+--- a/packages/std-avra/src/tests/code_hash_spec.av
++++ b/packages/std-avra/src/tests/code_hash_spec.av
+@@ -97,6 +97,18 @@ spec "code hash — answered by the program" {
+             "alike",
+         )
+     }
++    then "two fns calling each other hash by what each does, whatever they are named" {
++        let cycle = (a: string, b: string, n: int, asked: string) -> "fn ${a}(n: int) -> int { if n == 0 { 1 } else { ${b}(n - 1) } }\n\nfn ${b}(n: int) -> int { if n == 0 { ${n} } else { ${a}(n - 1) } }\n\nlet h = code_hash(${asked})\n"
++        same(
++            [
++                alike(cycle("even", "odd", 0, "even"), cycle("is_even", "a", 0, "is_even")),
++                alike(cycle("even", "odd", 0, "even"), cycle("even", "odd", 0, "odd")),
++                alike(cycle("even", "odd", 0, "even"), cycle("even", "odd", 2, "even")),
++            ]
++                .join(" "),
++            "alike apart apart",
++        )
++    }
+     then "a value that names no declared fn is refused" {
+         same(
+             hashed("let h = code_hash(3)\n"),
+diff --git a/packages/std-avra/src/tests/reached_spec.av b/packages/std-avra/src/tests/reached_spec.av
+index 358340b..da5bb6a 100644
+--- a/packages/std-avra/src/tests/reached_spec.av
++++ b/packages/std-avra/src/tests/reached_spec.av
+@@ -10,7 +10,7 @@ use @std.test.{same}
+ fn reached_shown(entry: string) -> string {
+     let r = P.reached(entry)
+     let names = [P.unit_read(entry, at).unit.symbol.spelled() for h in r.homes for at in P.reached_in(entry, h.home)]
+-    "${names.join(" ")} — ${r.packages.join(",")} ${r.stands}"
++    "${names.join(" ")} — ${r.packages().join(",")} ${r.stands}"
+ }
+ 
+ /// Whether the program of the files `pairs` writes is, unit by unit, what `program` makes of it.
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 467f735..7bb5ad8 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -16,11 +16,15 @@ impl Engine {
+     /// `questions` worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
+     /// budget lends — so asking any of them after finds it worked out. Only what was never worked out is handed out,
+     /// each once, and nothing forks for fewer than two: a warm build forks nothing. Largest first is the caller's order
+-    /// to give.
++    /// to give. EACH IS ONE THE ASKER READS: it is read back here, so the asking process holds it and its frontier keeps it. An
++    /// answer worked out ahead that nothing read would be let go by the next compaction, and worked out again after it.
+     fn worked_ahead(questions: List<EngineQuestion>, cores: int) {
+         let open = questions.filter(self.unworked).distinct_by(it.key().spelled())
+         let lent = jobs_taken([cores, open.length].min()! - 1)
+-        if lent > 0 { self.worked_across(open, lent + 1) }
++        if lent > 0 {
++            self.worked_across(open, lent + 1)
++            for q in open { let _ = self.answer_of(q) }
++        }
+         jobs_given(lent)
+     }
+ 

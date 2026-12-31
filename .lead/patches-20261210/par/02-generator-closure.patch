@@ -1,0 +1,107 @@
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 4ac4217e3d8..5c0f6dd7858 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -146,7 +146,7 @@ export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner { Av
+ 
+ impl AvraGeneratorAsk {
+     /// What its generator makes of its item: a tool's answer for it alone — or the answer a batch it was asked in
+-    /// settled under it — asked again when its generator's package or `@std.meta` moves; nothing where no runner stands.
++    /// settled under it — asked again when a package its generator's imports reach moves; nothing where no runner stands.
+     @question
+     fn made() -> AvraGenerated {
+         if !self.makers_read() { return AvraGenerated.Unrun }
+@@ -155,11 +155,11 @@ impl AvraGeneratorAsk {
+         )
+     }
+ 
+-    /// Whether a runner stands, having read what its generator is made of — its package's written files and
+-    /// `@std.meta`'s: what `made` reads before any tool runs, wherever its answer is made.
++    /// Whether a runner stands, having read what its generator is made of — the written files of every package its tool
++    /// links: what `made` reads before any tool runs, wherever its answer is made.
+     fn makers_read() -> bool {
+         if !generators_run() { return false }
+-        for p in [self.package, META].distinct() { let _ = AvraPackage { name: p }.written_print() }
++        let _ = AvraPackage { name: self.package }.linked_print()
+         true
+     }
+ 
+@@ -219,6 +219,21 @@ impl AvraPackage {
+         [f for part in parts for f in AvraPackage { name: p }.written_in(part)]
+     }
+ 
++    /// What every package a tool over this one's generators links is written as, as one print: this one, `@std.meta`,
++    /// the prelude, and each their written files import in turn — read of written files alone, as a tool reads them, so
++    /// asking it never asks what a generator makes.
++    @question
++    fn linked_print() -> string {
++        let linked = walked(
++            [self.name, META, PRELUDE],
++            (p) -> AvraPackage { name: p }
++                .packages_imported(AvraPackage { name: p }.written_in(AvraPart.Package)),
++        )
++            .keys()
++        hash(linked.map((p) -> p + AvraPackage { name: p }.written_print()).join("").bytes())
++            .spelled()
++    }
++
+     /// What this package's written files hold, as one print: it moves where a text or a path of them does.
+     @question
+     fn written_print() -> string {
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index a7009e60ec7..516ae610196 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -51,6 +51,34 @@ fn listed(main: string, gen: string = GEN_TEXT, t: string = T_TEXT) {
+     APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av", "src/t.av"] })
+ }
+ 
++/// `listed`, `@q.gen`'s generator reading `@q.near`, which reads `@q.far`: its `word` written as `word`, and what a test
++/// of `@q.far` holds as `tested`.
++fn helped(word: string, tested: string) {
++    for name, text in {
++        "near": "use @q.far.{word}\n\nexport fn near() -> string { word() }\n",
++        "far": "export fn word() -> string { ${word} }\n",
++    } { ctx.engine.buffered(EnginePlace.Package("@q.${name}").at("src/${name}.av"), text) }
++    ctx.engine
++        .buffered(EnginePlace.Package("@q.far").at("src/tests/t.av"), "let tested = ${tested}\n")
++    AvraPackage { name: "@q.near" }.list(AvraSources { root: "src", paths: ["src/near.av"] })
++    AvraPackage { name: "@q.far" }
++        .list(AvraSources { root: "src", paths: ["src/far.av", "src/tests/t.av"] })
++    listed(
++        MAIN_TEXT,
++        "use @q.near.{near}\nuse @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name + near() } }\n",
++    )
++}
++
++/// What `app`'s program asks again once `helped` is so written.
++fn helped_again(word: string, tested: string) -> string {
++    generators_asked(
++        () -> {
++            helped(word, tested)
++            let _ = APP.program("src/main.av")
++        },
++    )
++}
++
+ /// How many times `act` asked a generator, said.
+ fn generators_asked(act: fn()) -> string {
+     let before = ctx.engine.worked().length
+@@ -99,6 +127,17 @@ spec "generated — a declaring annotation's items" {
+             "0 asked",
+         )
+     }
++    then "an edit to a package the generator's imports reach, through another, asks it again; one its test alone reads does not" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx generating = per_ask(made)
++        helped("\"a\"", "1")
++        let _ = APP.program("src/main.av")
++        same(
++            [helped_again("\"b\"", "1"), helped_again("\"b\"", "2"), helped_again("\"b\"", "2")]
++                .join(" | "),
++            "1 asked | 0 asked | 0 asked",
++        )
++    }
+     then "an edit to the generator's package asks it again" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         ctx generating = per_ask(made)

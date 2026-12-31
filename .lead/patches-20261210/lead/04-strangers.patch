@@ -1,0 +1,148 @@
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 6fe621ab4d8..47a699274fe 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -302,15 +302,18 @@ impl Engine {
+     fn named_blob(key: EngineHash) -> Bytes? { self.store.blob(self.store.named(key)?) }
+ 
+     /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it: what it held is held again,
+-    /// and what read an input whose stamp moved is let go.
++    /// and what read an input whose stamp moved, or that this program cannot ask, is let go.
+     fn resumed(name: string, root: string? = null) {
+         let blob? = self.store.named(frontier_key(frontier_named(name, root))) else { return }
+         let bytes? = self.store.blob(blob) else { return }
+         let top? = viewed(bytes).ok() else { return }
+         let laid? = self.laid_under(blob, top) else { return }
+         for p in EngineFrontier.places_in(top).ok() ?? [] { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
+-        let inputs = (EngineFrontier.inputs_in(top).ok() ?? []).filter((s) -> self.defines(s.key))
++        let kept = EngineFrontier.inputs_in(top).ok() ?? []
++        let asked = [self.defines(s.key) for s in kept]
++        let inputs = [s for i, s in kept if asked[i]]
+         self.laid.set(laid)
++        self.changed([s.key for i, s in kept if !asked[i]])
+         for s in inputs { self.stamped.put(s.key, s) }
+         let held_pins = [self.pin_spelled(p, by) for p, by in self.pins.get()]
+         self.changed([s.key for s in inputs if told(s) && !self.still(s, held_pins)])
+@@ -360,8 +363,8 @@ impl Engine {
+     }
+ 
+     /// Whether the question known as `key` is one this engine asks again: its query known here, and its code this one's.
+-    /// A frontier's input that is no such question was read by questions no process asks now, so it is carried no
+-    /// further and moves nothing.
++    /// A frontier's input that is no such question can be told of by nothing here, so it is carried no further and what
++    /// read it is let go: asked again, each finds the trace that still holds.
+     fn defines(key: EngineHash) -> bool {
+         let bytes? = self.store.blob(key) else { return false }
+         let q? = EngineQuestion.from_saved(bytes) else { return false }
+diff --git a/packages/std-engine/src/tests/strangers_spec.av b/packages/std-engine/src/tests/strangers_spec.av
+new file mode 100644
+index 00000000000..e2c42e779ec
+--- /dev/null
++++ b/packages/std-engine/src/tests/strangers_spec.av
+@@ -0,0 +1,106 @@
++// Two programs over one store and one frontier name: an input one of them reads by code the other lacks is asked again by
++// neither, so what read it is never answered from the frontier. Each "process" is a fresh engine over one store.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EnginePath, disk_store}
++use @std.io.{removed_tree, this_process}
++use @std.time.{now_ms}
++
++@Encoded
++type Seen = { words: string }
++
++/// What the sky is while a process runs, and the sky as a program whose reader of it is `reader` reads it.
++type Sky = { words: string, reader: string }
++
++impl Sky {
++    fn asked() -> EngineQuestion { EngineQuestion { query: "sky", code: self.reader, arguments: "".bytes() } }
++
++    /// The sky, stamped by what it is, and a report of it, whose code both programs share.
++    fn definitions() -> List<EngineDefinition> {
++        let sky = self
++        [
++            EngineDefinition {
++                query: "sky",
++                code: self.reader,
++                input: true,
++                run: (_e, _a) -> Seen { words: sky.words }.saved(),
++                stamp: (_e, _a) -> sky.words.length,
++            },
++            EngineDefinition {
++                query: "report",
++                code: "1",
++                input: false,
++                run: (e, _a) -> Seen { words: "it is ${Seen.from_saved(e.asked(sky.asked()))!.words}" }
++                    .saved(),
++            },
++        ]
++    }
++
++    /// One process over the store in `dir`: what it reports, and whether it worked that out.
++    fn reported(dir: EnginePath) -> string {
++        let store = disk_store(dir)
++        let e = Engine.opened(store, self.definitions())
++        e.resumed("w")
++        let report = EngineQuestion { query: "report", code: "1", arguments: "".bytes() }
++        let said = Seen.from_saved(e.asked(report))!.words
++        let worked = if e.ran(report) { "worked" } else { "kept" }
++        e.kept_frontier("w")
++        store.closed()
++        "${said}, ${worked}"
++    }
++}
++
++/// What each of `skies`, a process each in turn over one store, reports.
++fn reports(name: string, skies: List<Sky>) -> string {
++    let dir = EnginePath("/tmp/avra-engine-strangers-${this_process()}-${now_ms()}-${name}")
++    let said = skies.map(it.reported(dir)).join(" | ")
++    let _ = removed_tree(dir.of)
++    said
++}
++
++spec "a frontier another program kept" {
++    then "an input only the other program reads lets go of what read it" {
++        same(
++            reports(
++                "moved",
++                [Sky { words: "clear", reader: "a" }, Sky { words: "dark", reader: "b" }],
++            ),
++            "it is clear, worked | it is dark, worked",
++        )
++    }
++    then "a program back after the other hears what moved while it was away" {
++        same(
++            reports(
++                "back",
++                [
++                    Sky { words: "clear", reader: "a" },
++                    Sky { words: "clear", reader: "b" },
++                    Sky { words: "dark", reader: "a" },
++                ],
++            ),
++            "it is clear, worked | it is clear, worked | it is dark, worked",
++        )
++    }
++    then "a program back to what it left finds what it made" {
++        same(
++            reports(
++                "kept",
++                [
++                    Sky { words: "clear", reader: "a" },
++                    Sky { words: "dark", reader: "b" },
++                    Sky { words: "clear", reader: "a" },
++                ],
++            ),
++            "it is clear, worked | it is dark, worked | it is clear, kept",
++        )
++    }
++    then "one program alone keeps what nothing moved" {
++        same(
++            reports(
++                "alone",
++                [Sky { words: "clear", reader: "a" }, Sky { words: "clear", reader: "a" }],
++            ),
++            "it is clear, worked | it is clear, kept",
++        )
++    }
++}

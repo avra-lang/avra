@@ -1,0 +1,1769 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 7da21e7618f..e3fd4e2a544 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -2,8 +2,7 @@
+ //! link does — the manifests, each unit's object, the C beside the program, the runtime, the words and the libraries they
+ //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
+ //! replaced or written over is linked again.
+-use @std.avra.{AvraBuilt, AvraUnit}
+-use @std.avra.code_hash.{AvraRecording}
++use @std.avra.items.{AvraPackageFile}
+ use @std.avra.package.{AvraPackage, MANIFEST}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+@@ -11,13 +10,13 @@ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine, in_force}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
+ use @std.engine.marks.{input, question}
+-use @std.io.{env, identity, make_dirs, renamed, write_text}
+-use @std.native.{Body, Lowered, emit_modes, host_kept_words, memory, units_kept, unreached_dropped}
++use @std.io.{env, make_dirs, renamed, write_text}
++use @std.native.{host_kept_words, units_kept, unreached_dropped}
+ use @std.path.{joined_path}
+-use @std.process.{Streams, cmd, this_program}
++use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{UnitObject, objects_of, this_build}
++use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, this_build, unit_object}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -37,24 +36,18 @@ impl ImageRefusal {
+     fn refused() -> string? { match self { .Refused(said) -> said, .Stopped(_) -> null } }
+ }
+ 
+-/// A unit as a link reads it: its name and its object.
++/// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
++/// them, and the packages it stands in, whose C it links. Each file's units are a question of their own.
+ @Encoded
+ @Saved
+-export type ImageUnit = { name: string, object: UnitObject }
+-
+-/// What a link reads of a program: its units in the order it reaches them, its entry last, and the packages it stands
+-/// in, whose C it links.
+-@Encoded
+-@Saved
+-type ImageParts = { units: List<ImageUnit>, packages: List<string> }
++type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<string> }
+ 
+ /// THE IMAGE of the program the package `package` names, and where it stands: linked beside there and moved over it, so a
+ /// binary standing there is replaced, never written through.
+ @question
+ export fn image(package: string) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package)) }
+ 
+-/// The objects and the packages a link of `package`'s program reads, apart from the link: a binary gone is linked again
+-/// from what stands, and an edit that compiles alike links nothing.
++/// What a link of `package`'s program reads, apart from its objects: an edit inside a body moves none of it.
+ @question
+ fn image_parts(package: string) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package)) }
+ 
+@@ -67,54 +60,46 @@ fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
+ 
+ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+     let me = AvraPackage { name: package }
+-    let bin? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
++    let entry? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
+     // what generators make is worked out at once; the program reads each answer it needs of it
+-    in_force().vouched(() -> me.made_ahead(bin))
+-    let program = me.recorded_program(bin, stopped(recording(package))?)
+-    if !program.refused.is_empty() { fail ImageRefusal.Refused(program.refused.map(it.placed(program.homes)).join("\n")) }
+-    let _ = emitter()
+-    let l = memory(lowered(program))
+-    let names = l.fns.concat([l.entry]).map(it.name)
+-    let objects = stopped(objects_of(l))?
+-    ImageParts {
+-        units: [ImageUnit { name: names[i], object: o } for i, o in objects],
+-        packages: program.packages(),
++    in_force()
++        .vouched(
++            () -> {
++                me.made_ahead(entry)
++                true
++            },
++        )
++    let refused = me.program_refused(entry)
++    if !refused.is_empty() { fail ImageRefusal.Refused(refused.join("\n")) }
++    let r = me.reached(entry)
++    if !r.stands {
++        fail ImageRefusal
++            .Stopped(
++                "internal compiler error: `${package}` reaches what does not stand, and nothing says why",
++            )
+     }
++    ImageParts { entry: entry, homes: r.homes.map(it.home), packages: r.packages }
+ }
+ 
+-/// What emits a unit: which compiler this is, and the ways its environment has it emit.
+-@Encoded
+-type Emitter = { compiler: int?, modes: int }
+-
+-/// What emits a unit here, read for what runs on cores whose code no question hears.
+-@input
+-fn emitter() -> Emitter { Emitter { compiler: identity(this_program().path), modes: emit_modes() } }
++/// The units `parts` links, each with its object, its entry last: every object not kept yet worked out at once first.
++fn linked_units(package: string, parts: ImageParts) -> Result<List<ImageUnit>, string> {
++    in_force()
++        .vouched(
++            () -> {
++                objects_ahead(package, parts.entry, parts.homes)
++                true
++            },
++        )
++    let entry = ProgramUnit { package: package, entry: parts.entry, at: null }
++    .Ok(
++        [u for h in parts.homes for u in home_objects(package, parts.entry, h)?]
++            .concat([ImageUnit { name: entry.name(), object: unit_object(entry)? }]),
++    )
++}
+ 
+ /// `r`, its failure a stop.
+ fn stopped<T>(r: Result<T, string>) -> Result<T, ImageRefusal> { match r { .Ok(t) -> .Ok(t), .Err(why) -> .Err(ImageRefusal.Stopped(why)) } }
+ 
+-/// The program as the back end reads it.
+-fn lowered(program: AvraBuilt) -> Lowered {
+-    Lowered {
+-        fns: program.units.map(body_of),
+-        entry: body_of(program.entry) with { name: "main" },
+-        externs: program.host_rows(),
+-        statics: program.statics(),
+-    }
+-}
+-
+-/// A unit as the back end reads a body: its seats the first registers, read by their layouts.
+-fn body_of(u: AvraUnit) -> Body {
+-    Body {
+-        name: u.symbol.spelled(),
+-        gives: null,
+-        ins: u.ins,
+-        layouts: u.layouts,
+-        seats: u.seats,
+-        answer: u.answer,
+-    }
+-}
+-
+ /// `package`'s program linked from its parts, each package's C and words, and the runtime.
+ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     let parts = image_parts(package)?
+@@ -122,17 +107,18 @@ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+     let out = joined_path(dir, package)
+-    // an object the store lost is let go with the answers that named it, so asked again the parts are made again
+-    let objects = objects_placed(parts) catch { stopped(objects_placed(image_parts(package)?))? }
++    // an object the store lost is let go with the answers that named it, so asked again the units are made again
++    let units = stopped(linked_units(package, parts))?
++    let objects = objects_placed(units) catch { stopped(objects_placed(stopped(linked_units(package, image_parts(package)?))?))? }
+     let _ = stopped(link(out, objects, stopped(link_words(package, parts.packages))?))?
+-    let _ = write_text("${out}.units", units_listed(parts.units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
++    let _ = write_text("${out}.units", units_listed(units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+     let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
+     in_force().left(at)
+     .Ok(at)
+ }
+ 
+-/// Each object of `parts` as a file of its own.
+-fn objects_placed(parts: ImageParts) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in parts.units]) }
++/// Each object of `units` as a file of its own.
++fn objects_placed(units: List<ImageUnit>) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in units]) }
+ 
+ /// The program's units but its entry, a line each, in the order it reaches them: what a build says it linked.
+ fn units_listed(units: List<ImageUnit>) -> string { units.take(units.length - 1).map(it.name + "\n").join("") }
+@@ -287,13 +273,3 @@ const HOT_LEAVES_FILE: string = "avra_hot.c"
+ 
+ /// The variable that names where the LLVM this build links stands.
+ const LLVM_PREFIX: string = "LLVM_PREFIX"
+-
+-/// Whether the program of the package `p` records the code each question runs — `[build] records = "ran"` — holding the
+-/// runtime's C where it does; refused where no C stands there.
+-fn recording(p: string) -> Result<AvraRecording, string> {
+-    if manifest_text(p, "build", "records") != "ran" { return .Ok(AvraRecording.Off) }
+-    let runtime = runtime_c()
+-    let empty = runtime.unfilled()
+-    if empty != null { fail empty!.describe().message }
+-    .Ok(AvraRecording.On(runtime.held()))
+-}
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index 1d18f143820..25b08dd08fb 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -1,37 +1,41 @@
+-//! A PROGRAM'S OBJECTS, ONE A UNIT: each unit's module is written as bitcode and named by it, and its object is a
+-//! question of the engine answered by a blob of its store. A unit whose code did not change is named alike, so its
+-//! object is compiled once and found every build after; an edit of one fn compiles one object.
++//! A PROGRAM'S OBJECTS, ONE A UNIT, each a question: a unit is placed and emitted from its own code, the code of each
++//! small body it carries to inline, and the face of every unit those name — so an edit emits what it moved. The object
++//! itself is found by its bitcode, so a unit that emits alike, in this program or another, is compiled once.
++use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
++use @std.avra.items.{AvraPackageFile}
++use @std.avra.package.{AvraPackage}
++use @std.avra.reached.{AvraUnitAt}
+ use @std.c.{BuildTarget}
+ use @std.engine.drafts.{draft_of}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{in_force}
+ use @std.engine.hash.{EngineHash, hash, hash_of_words}
+ use @std.engine.marks.{input, question}
+-use @std.io.{env, exists, make_dirs, read_bytes, removed_tree, renamed, this_process}
+-use @std.ir.{Ins}
++use @std.io.{env, make_dirs, read_bytes, removed_tree, renamed, this_process}
++use @std.ir.{Ins, Layout}
+ use @std.native.{
+     Body,
+-    EmitIndex,
+     Lowered,
+     Owned,
+     emit_bitcode,
+     emit_index,
+     emit_modes,
++    memory,
+     object_of_bitcode,
+-    turns_across,
++    writes_no_cell,
+ }
+ use @std.path.{joined_path}
+-use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
++use @std.process.at_once.{processes_at_once}
+ use @std.program.saved_derive.{Saved}
+ use @std.time.{now_ns}
+ 
+ /// The level a unit's object is optimized at.
+ const OPT: int = 2
+ 
+-/// A unit's module as its bitcode, the level and the ways it is emitted name it: the question its object answers.
++/// A hash of what a unit is made of, or of its module: what names it.
+ @Encoded
+ @Saved
+-type ModulePrint = { high: int, low: int }
++type UnitPrint = { high: int, low: int }
+ 
+ /// A unit's object, as the blob of the engine's store it is.
+ @Encoded
+@@ -53,103 +57,225 @@ impl UnitObject {
+     }
+ }
+ 
+-/// The program `l`'s objects, one a unit and one its entry: every unit's bitcode
+-/// written across the machine's cores and named, the objects not kept yet compiled as many at once as may run.
+-export fn objects_of(l: Lowered) -> Result<List<UnitObject>, string> {
+-    let ix = emit_index(l)
+-    let modules = [Owned.At([p], false) for p in 0..l.fns.length].concat([Owned.At([], true)])
+-    let _ = staging()
+-    across(modules.length, (at) -> drafted(l, ix, modules[at], at) == null)
+-    let prints = [printed(l, ix, modules[at], at)? for at in 0..modules.length]
+-    in_force().worked_ahead(prints.map(unit_object_question(it)), processes_at_once())
+-    let asked: Cell<List<Result<UnitObject, string>>> = Cell.new([])
+-    // each object's bitcode stands for this build alone, so its question is never one another reads: the asker vouches
+-    // it read what the bitcode is made of, and holds the object itself
+-    in_force().vouched(() -> asked.set(prints.map(unit_object(it))))
+-    let made = [o? for o in asked.get()]
+-    for o in made { in_force().kept_too(o.blob()) }
+-    let _ = removed_tree(staging())
+-    made
+-}
+-
+-/// `count` turns run across as many processes as the machine's budget lends, each turn taken by the first one free.
+-fn across(count: int, run: fn(int) -> bool) {
+-    let lent = jobs_taken([processes_at_once(), count].min()! - 1)
+-    if lent > 0 { let _ = turns_across(lent + 1, count, run) }
+-    jobs_given(lent)
+-}
+-
+-/// The module `which` of `l`, the `at`th of the program's — its entry past its units — written as bitcode at its turn's
+-/// place whole or not at all: none where it was written, else why not.
+-fn drafted(l: Lowered, ix: EmitIndex, which: Owned, at: int) -> string? {
+-    let unit = at < l.fns.length
++/// A unit as a link reads it: its name and its object.
++@Encoded
++@Saved
++export type ImageUnit = { name: string, object: UnitObject }
++
++/// A unit of the program whose entry is the file `entry` of the package `package`: the entry itself where `at` is none.
++@Encoded
++export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt? }
++
++/// A unit as its callers read it: its name, its layouts, whether it writes no cell, and whether it is small enough to
++/// ride along where it is called.
++@Encoded
++type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool }
++
++/// A unit's code, each code hash it asks answered, and where each unit it names is.
++type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
++
++impl ProgramUnit {
++    /// The unit `at` of the same program.
++    fn beside(at: AvraUnitAt) -> ProgramUnit { self with { at: at } }
++
++    /// Its code.
++    fn code() -> UnitCode {
++        let p = AvraPackage { name: self.package }
++        let r = if self.at == null { p.entry_read(self.entry) } else { p.unit_read(self.entry, self.at!) }
++        UnitCode {
++            unit: r.unit.hashes_answered((t) -> p.code_hashed(self.entry, t)),
++            named: r.named,
++        }
++    }
++
++    /// Its code, read through its print: code that came out alike is the same read.
++    fn heard() -> UnitCode {
++        let _ = unit_print(self)
++        in_force().vouched(() -> self.code())
++    }
++
++    /// What a link knows it by.
++    fn name() -> string { if self.at == null { ENTRY } else { unit_face(self).name } }
++}
++
++/// What a program's entry is emitted and linked as.
++const ENTRY: string = "main"
++
++/// What the code of `u` is, as one hash: its places left out, which move with the lines around it.
++@question
++fn unit_print(u: ProgramUnit) -> UnitPrint {
++    let c = u.code()
++    let code = (c.unit with { refused: [], asked: [], home: null }).saved()
++    let named = NamedUnits { at: [NamedUnit { name: n, at: a } for n, a in c.named] }.saved()
++    let h = hash("${hash(code).spelled()} ${hash(named).spelled()}".bytes())
++    UnitPrint { high: h.high, low: h.low }
++}
++
++@Encoded
++type NamedUnits = { at: List<NamedUnit> }
++
++@Encoded
++type NamedUnit = { name: string, at: AvraUnitAt }
++
++@question
++fn unit_face(u: ProgramUnit) -> UnitFace {
++    let unit = u.heard().unit
++    UnitFace {
++        name: unit.symbol.spelled(),
++        seats: unit.seats,
++        answer: unit.answer,
++        still: writes_no_cell(unit.layouts, unit.ins),
++        rides: unit.ins.length <= CARRIED_SIZE,
++    }
++}
++
++/// How the environment has a unit emitted, asked each run.
++@input
++fn emission() -> int { emit_modes() }
++
++/// The units of the file `home` the program whose entry is the file `entry` of `package` links, each with its object.
++@question
++export fn home_objects(package: string, entry: string, home: AvraPackageFile) -> Result<
++    List<ImageUnit>,
++    string,
++> {
++    [ImageUnit { name: u.name(), object: unit_object(u)? } for u in units_in(package, entry, home)]
++}
++
++/// The units of the file `home` that program links, in order.
++fn units_in(package: string, entry: string, home: AvraPackageFile) -> List<ProgramUnit> {
++    [ProgramUnit { package: package, entry: entry, at: at } for at in AvraPackage { name: package }.reached_in(entry, home)]
++}
++
++/// The objects of the files `homes` of that program worked out at once, where a file's do not stand.
++export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageFile>) {
++    let open = homes.filter((h) -> !in_force().stands(home_objects_question(package, entry, h)))
++    let units = [u for h in open for u in units_in(package, entry, h)]
++        .concat([ProgramUnit { package: package, entry: entry, at: null }])
++    in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
++}
++
++/// THE OBJECT OF THE UNIT `u`: its module written as bitcode, then compiled once for every unit that writes the same.
++@question
++export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
++    let _ = emission()
++    let m = module_of(u)
+     let draft = draft_of("unit.bc")
+     let failure = emit_bitcode(
+-        l,
+-        ix,
++        m.lowered,
++        emit_index(m.lowered),
+         draft,
+-        which,
++        m.owned,
+         BuildTarget.Host,
+-        carried(l, ix, if unit { l.fns[at] } else { l.entry }, if unit { at } else { -1 }),
++        m.carried,
+     )
+-    if failure != null { return failure }
+-    match renamed(draft, turn_at(at)) {
+-        .Ok(_) -> null,
+-        .Err(_) -> "the bitcode at `${draft}` could not be placed",
++    if failure != null { fail unkept(failure!) }
++    // LICENSED input.tool_run: the bitcode this build wrote this moment, named by its own hash
++    let bytes = read_bytes(draft) catch { fail unkept("the bitcode at `${draft}` does not read") }
++    let h = hash("${hash(bytes).spelled()} ${OPT} ${emit_modes()}".bytes())
++    let print = UnitPrint { high: h.high, low: h.low }
++    let _ = renamed(draft, bitcode_at(print)) catch { fail unkept("the bitcode at `${draft}` could not be named") }
++    // the bitcode stands for this moment alone, so its question is never one another reads: this one read what it is
++    // made of, and holds the object itself
++    let made = in_force().vouched(() -> module_object(print))
++    let _ = removed_tree(bitcode_at(print))
++    let object = made?
++    in_force().kept_too(object.blob())
++    object
++}
++
++/// `why` an object was not made, never kept: what would lift it is nothing it read.
++fn unkept(why: string) -> string {
++    let _ = this_build()
++    why
++}
++
++/// A unit's module as the back end reads it: its own body, the bodies it carries, and every other it names by its face
++/// alone; which of them it defines, and where those it carries stand.
++type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
++
++fn module_of(u: ProgramUnit) -> UnitModule {
++    let own = u.heard()
++    let carried = carried_by(u, own)
++    let codes = [own].concat(carried)
++    let bodies = codes.map((c) -> body_of(c.unit))
++    mut stubs: Map<string, Body> = {}
++    for b in bodies { stubs.set(b.name, b) }
++    let known = stubs.length
++    for c in codes { for n, at in c.named { if !stubs.has(n) { stubs.set(n, stub_of(unit_face(u.beside(at)))) } } }
++    let entry = u.at == null
++    let nothing = Body { name: ENTRY, gives: null, ins: [] }
++    let placed = memory(
++        Lowered {
++            fns: if entry { bodies.drop(1) } else { bodies }.concat(stubs.values().drop(known)),
++            entry: if entry { bodies[0] with { name: ENTRY } } else { nothing },
++            externs: hosted_rows(codes.map(it.unit)),
++            statics: statics_of(codes.map(it.unit)),
++        },
++    )
++    let first = if entry { 0 } else { 1 }
++    UnitModule {
++        lowered: placed with { fns: placed.fns.concat(stubs.values().drop(known)) },
++        owned: if entry { Owned.At([], true) } else { Owned.At([0], false) },
++        carried: [first + i for i in 0..carried.length],
+     }
+ }
+ 
+-/// The module `which` of `l`, the `at`th, as bitcode named by what it holds — a core's where one wrote it, else written
+-/// here: the name.
+-fn printed(l: Lowered, ix: EmitIndex, which: Owned, at: int) -> Result<ModulePrint, string> {
+-    let draft = turn_at(at)
+-    if !exists(draft) {
+-        let failure = drafted(l, ix, which, at)
+-        if failure != null { fail failure! }
++/// A unit as the back end reads a body: its seats the first registers, read by their layouts.
++fn body_of(u: AvraUnit) -> Body {
++    Body {
++        name: u.symbol.spelled(),
++        gives: null,
++        ins: u.ins,
++        layouts: u.layouts,
++        seats: u.seats,
++        answer: u.answer,
+     }
+-    // LICENSED input.tool_run: the bitcode this build wrote this moment, named by its own hash
+-    let bytes = read_bytes(draft) catch { fail "the bitcode at `${draft}` does not read" }
+-    let named = hash("${hash(bytes).spelled()} ${OPT} ${emit_modes()}".bytes())
+-    let print = ModulePrint { high: named.high, low: named.low }
+-    let _ = renamed(draft, bitcode_at(print)) catch { fail "the bitcode at `${draft}` could not be named" }
+-    print
+-}
+-
+-/// Where the `at`th module's bitcode stands once written whole, before it is named.
+-fn turn_at(at: int) -> string { joined_path(staging(), "turn-${at}.bc") }
+-
+-/// THE BODIES THE UNIT DEFINING `own`, at `p` among the program's (-1 for the entry), CARRIES TO INLINE, as a link would import them: each small body it calls, and each small
+-/// body those call, out to `CARRIED_DEPTH` calls and `CARRIED_MOST` bodies. Each is still defined in its own unit alone,
+-/// so an edit of one names anew the units that carry it, and the program runs as fast as one module.
+-fn carried(l: Lowered, ix: EmitIndex, own: Body, p: int) -> List<int> {
+-    mut taken: List<int> = []
+-    mut seen: Map<int, bool> = {}
+-    seen.set(p, true)
++}
++
++/// A unit another module defines, as this one reads it: no code, and what its face says.
++fn stub_of(f: UnitFace) -> Body {
++    Body {
++        name: f.name,
++        gives: null,
++        ins: [],
++        seats: f.seats,
++        answer: f.answer,
++        weak: true,
++        writes_no_cell: f.still,
++    }
++}
++
++/// THE UNITS THE MODULE OF `u`, whose code is `own`, CARRIES TO INLINE, as a link would import them: each small one it
++/// calls, and each small one those call, out to `CARRIED_DEPTH` calls and `CARRIED_MOST` units. Each is still defined in
++/// its own module alone, so an edit of one emits anew what carries it, and the program runs as fast as one module.
++fn carried_by(u: ProgramUnit, own: UnitCode) -> List<UnitCode> {
++    mut taken: List<UnitCode> = []
++    mut seen: Map<string, bool> = {}
++    seen.set(own.unit.symbol.spelled(), true)
+     mut layer = [own]
+     for _depth in 0..CARRIED_DEPTH {
+-        let next = [q for b in layer for q in called_by(ix, b) if !(seen.get(q) ?? false) && carriable(l.fns[q])]
+-        for q in next {
+-            if seen.get(q) ?? false { continue }
+-            if taken.length >= CARRIED_MOST { return taken }
+-            seen.set(q, true)
+-            taken.push(q)
++        mut next: List<UnitCode> = []
++        for c in layer {
++            for n in c.unit.ins.flat_map(called_name) {
++                if seen.get(n) ?? false { continue }
++                seen.set(n, true)
++                let at? = c.named.get(n) else { continue }
++                let called = u.beside(at)
++                if !unit_face(called).rides { continue }
++                if taken.length >= CARRIED_MOST { return taken }
++                let code = called.heard()
++                taken.push(code)
++                next.push(code)
++            }
+         }
+-        layer = [l.fns[q] for q in next]
++        layer = next
+     }
+     taken
+ }
+ 
+-/// Where the bodies `b` calls stand.
+-fn called_by(ix: EmitIndex, b: Body) -> List<int> { [q for x in b.ins for name in called_name(x) for q in ix.at.get(name) ?? []] }
+-
+ /// The body `x` calls by name, where it calls one.
+-fn called_name(x: Ins) -> List<string> {
+-    match x { .Call(_, callee, _) -> [callee], rest -> [] }
+-}
+-
+-/// Whether `b` may ride along to be inlined: small, and defined by one module alone — no host fn, no task's body, no
+-/// instantiation several modules emit.
+-fn carriable(b: Body) -> bool { b.ins.length <= CARRIED_SIZE && !b.hosted && !b.weak && b.site == null }
++fn called_name(x: Ins) -> List<string> { match x { .Call(_, callee, _) -> [callee], rest -> [] } }
+ 
+ /// How many calls deep, how many bodies, and how many instructions a body a unit carries may be.
+ const CARRIED_DEPTH: int = 3
+@@ -158,38 +284,25 @@ const CARRIED_MOST: int = 32
+ 
+ const CARRIED_SIZE: int = 64
+ 
+-/// Where the bitcode named `print` stands while its object is asked: a file of this build's own staging, which the
+-/// processes it forks to compile read by that name.
+-fn bitcode_at(print: ModulePrint) -> string {
+-    joined_path(staging(), "${hash_of_words(print.high, print.low).spelled()}.bc")
+-}
+-
+-/// Where this build stages its units' bitcode: a directory of its own, settled before it forks, so no other build's
+-/// staging is read or let go by it.
+-once fn staging() -> string {
+-    // LICENSED input.asked: where a unit's bitcode is staged, never what an answer holds
+-    let dir = joined_path(joined_path(env("TMPDIR") ?? "/tmp", "avra-units"), "${this_process()}")
+-    let _ = make_dirs(dir)
+-    dir
+-}
+-
+-/// THE OBJECT OF THE UNIT NAMED `print`, compiled from its bitcode and kept: its name holds everything the compile
+-/// reads, so the answer is the name's alone. A refusal is never kept: what would lift it is nothing it read.
++/// THE OBJECT OF THE MODULE NAMED `print`, compiled from its bitcode and kept: its name holds everything the compile
++/// reads, so the answer is the name's alone.
+ @question
+-fn unit_object(print: ModulePrint) -> Result<UnitObject, string> {
++fn module_object(print: UnitPrint) -> Result<UnitObject, string> {
+     let object = draft_of("unit.o")
+     let failure = object_of_bitcode(bitcode_at(print), object, OPT, BuildTarget.Host)
+-    if failure != null {
+-        let _ = this_build()
+-        fail failure!
+-    }
+-    let blob? = in_force().kept_draft(object) else {
+-        let _ = this_build()
+-        fail "the object at `${object}` was not kept"
+-    }
++    if failure != null { fail unkept(failure!) }
++    let blob? = in_force().kept_draft(object) else { fail unkept("the object at `${object}` was not kept") }
+     UnitObject { high: blob.high, low: blob.low }
+ }
+ 
++/// Where this process stages the bitcode named `print` while its object is asked: no other's is read or let go by it.
++fn bitcode_at(print: UnitPrint) -> string {
++    // LICENSED input.asked: where a unit's bitcode is staged, never what an answer holds
++    let dir = joined_path(env("TMPDIR") ?? "/tmp", "avra-units")
++    let _ = make_dirs(dir)
++    joined_path(dir, "${hash_of_words(print.high, print.low).spelled()}.${this_process()}.bc")
++}
++
+ /// A number no other build gives, so what reads it is asked again by the next one: what a stop reads, since what would
+ /// lift it is nothing it read.
+ @input
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 116ed137ad1..7df48b529cd 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -6,13 +6,10 @@
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+ use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
++use @std.engine.marks.{question}
+ use items.{AvraPackageFile}
+ use @std.ir.{
+-    BoxKind,
+     Ins,
+-    Layout,
+-    Reg,
+-    RtKind,
+     Static,
+     blake_key,
+     digest_bytes,
+@@ -25,150 +22,81 @@ use @std.ir.{
+     static_code_syms,
+     symbols_of,
+ }
+-use lowers.{AvraBuilt, AvraHostRow, AvraRelocation, AvraUnit}
+-
+-/// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's
+-/// own, whose entry stands in no home; recorded, it marks the code it runs and each code hash is the ground.
+-export fn code_hashes_answered(b: AvraBuilt, package: string, recording: AvraRecording) -> AvraBuilt {
+-    if recording is .Off && b.units.concat([b.entry]).all(it.relocations.is_empty()) { return b }
+-    mut units: Map<string, AvraUnit> = {}
+-    for u in b.units { if !units.has(u.symbol.spelled()) { units.set(u.symbol.spelled(), u) } }
+-    mut statics: Map<string, Static> = {}
+-    for st in b.statics() { statics.set(st.name, st) }
+-    let g = AvraCodeGraph {
+-        units: units,
+-        statics: statics,
+-        homes: b.homes,
+-        package: package,
+-        recording: recording,
+-        own: Cell.new({}),
+-        held: Cell.new({}),
+-        hashes: Cell.new({}),
+-    }
+-    let answered = b with { entry: g.answered(b.entry), units: b.units.map((u) -> g.answered(u)) }
+-    if !g.records() { return answered }
+-    g.recorded(answered)
+-}
+-
+-/// The units of a program by name, its statics, the files its units stand in, its own package, and what a walk has
+-/// worked out: each unit's own code, each package's C, and each fn's hash.
+-type AvraCodeGraph = {
+-    units: Map<string, AvraUnit>,
+-    statics: Map<string, Static>,
+-    homes: List<AvraPackageFile>,
+-    package: string,
+-    recording: AvraRecording,
+-    own: Cell<Map<string, AvraOwnCode>>,
+-    held: Cell<Map<string, string>>,
+-    hashes: Cell<Map<string, string>>,
+-}
++use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
++use package.{AvraPackage}
+ 
+ /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+-type AvraOwnCode = { key: string, refs: List<string> }
+-
+-impl AvraCodeGraph {
+-    /// `u` with each constant it holds a place for answered by the code hash its relocation names.
+-    fn answered(u: AvraUnit) -> AvraUnit { u with { ins: u.ins.map((i) -> self.answer(i, u.relocations)), relocations: [] } }
+-
+-    /// `i`, a constant one of `relocations` holds a place for answered by the hash of its fn.
+-    fn answer(i: Ins, relocations: List<AvraRelocation>) -> Ins {
+-        match i {
+-            .ConstStr(dst, _) -> {
+-                let at? = relocations.find(it.reg == dst) else { return i }
+-                Ins
+-                    .ConstStr(
+-                        dst,
+-                        if self.records() { self.ground() } else { self.hash(at.target.spelled()) },
+-                    )
+-            },
+-            rest -> i,
+-        }
+-    }
++@Encoded
++export type AvraOwnCode = { key: string, refs: List<string> }
+ 
+-    /// The code hash of the fn `target`: each unit a walk from it reaches, by its own code and the places of the units
+-    /// it names.
+-    fn hash(target: string) -> string {
+-        let kept = self.hashes.get().get(target)
+-        if kept != null { return kept! }
+-        mut order = [target]
+-        mut place: Map<string, int> = {}
+-        place.set(target, 0)
+-        mut parts: List<string> = []
+-        mut next = 0
+-        while next < order.length {
+-            let own = self.own_of(order[next])
+-            next = next + 1
+-            for r in own.refs {
+-                if !place.has(r) {
+-                    place.set(r, order.length)
+-                    order.push(r)
+-                }
+-            }
+-            parts.push("${own.key} ${own.refs.map((r) -> "${place.get(r) ?? -1}").join(",")}")
++/// A unit's own code by the unit's name, and each fn whose code hash it asks.
++@Encoded
++export type AvraNamedCode = { name: string, code: AvraOwnCode, targets: List<string> }
++
++impl AvraUnit {
++    /// Its own code by its name, standing in the package `package`.
++    fn named_code(package: string) -> AvraNamedCode {
++        AvraNamedCode {
++            name: self.symbol.spelled(),
++            code: self.own_code(package),
++            targets: self.relocations.map(it.target.spelled()).distinct(),
+         }
+-        let made = blake_key(parts.join(";"))
+-        self.hashes.put(target, made)
+-        made
+     }
+ 
+-    /// The own code of the unit `name`, worked out once.
+-    fn own_of(name: string) -> AvraOwnCode {
+-        let kept = self.own.get().get(name)
+-        if kept != null { return kept! }
+-        let made = self.own_made(name)
+-        self.own.put(name, made)
+-        made
+-    }
+-
+-    /// The unit `name`'s own code: its layouts, its instructions with every unit it names taken out, and the C its
+-    /// package holds where it calls into it; a name no unit answers is a leaf, its name alone.
+-    fn own_made(name: string) -> AvraOwnCode {
+-        let u? = self.units.get(name) else { return AvraOwnCode { key: blake_key("leaf ${name}"), refs: [] } }
+-        let laid = u
++    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C of `package` where it
++    /// calls into it.
++    fn own_code(package: string) -> AvraOwnCode {
++        mut units: Map<string, bool> = {}
++        for n in called_by(self) { units.set(n, true) }
++        mut statics: Map<string, Static> = {}
++        for st in self.statics { statics.set(st.name, st) }
++        let laid = self
+             .seats
+             .map(it.spelled())
+-            .concat([u.answer?.spelled() ?? "none"])
++            .concat([self.answer?.spelled() ?? "none"])
+             .fold(new_digest(), digest_text)
+-        let code = u
++        let code = self
+             .ins
+-            .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> self.taken_out(s))))
+-        let foreign = if u.ins.any(calls_into_c) { " c ${self.c_held(self.package_of(u))}" } else { "" }
++            .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))))
++        let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_held()}" } else { "" }
+         AvraOwnCode {
+             key: "${digest_key(code)}${foreign}",
+-            refs: [r for i in u.ins for s in symbols_of(i) for r in self.refs_of(s)]
+-                .concat(u.relocations.map(it.target.spelled())),
++            refs: [r for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
++                .concat(self.relocations.map(it.target.spelled())),
+         }
+     }
+ 
+-    /// What stands for the symbol `s` in a unit's own code: nothing for a unit, which its place says; a settled aggregate's
+-    /// boxes; a frame's mark; any other name itself.
+-    fn taken_out(s: string) -> string {
+-        if self.units.has(s) { return "" }
+-        let st? = self.statics.get(s) else { return s }
+-        if st.debug { "frame" } else { static_key(st) }
++    /// It with each constant it holds a place for answered by the code hash its relocation names, as `hash` says it.
++    fn hashes_answered(hash: fn(string) -> string) -> AvraUnit {
++        if self.relocations.is_empty() { return self }
++        self with { ins: self.ins.map((i) -> hash_answered(i, self.relocations, hash)), relocations: [] }
+     }
++}
+ 
+-    /// The units the symbol `s` names: itself, or each a settled aggregate's boxes hold the code of.
+-    fn refs_of(s: string) -> List<string> {
+-        if self.units.has(s) { return [s] }
+-        let st? = self.statics.get(s) else { return [] }
+-        if st.debug { [] } else { static_code_syms(st.boxes).filter((c) -> self.units.has(c)) }
++/// `i`, a constant one of `relocations` holds a place for answered by the hash of its fn.
++fn hash_answered(i: Ins, relocations: List<AvraRelocation>, hash: fn(string) -> string) -> Ins {
++    match i {
++        .ConstStr(dst, _) -> {
++            let at? = relocations.find(it.reg == dst) else { return i }
++            Ins.ConstStr(dst, hash(at.target.spelled()))
++        },
++        rest -> i,
+     }
++}
+ 
+-    /// The package the unit `u` stands in: its home's, or the program's own for the entry.
+-    fn package_of(u: AvraUnit) -> string {
+-        let home? = u.home else { return self.package }
+-        self.homes[home].package
+-    }
++/// What stands for the symbol `s` in a unit's own code: nothing for one of `units`, which its place says; a settled
++/// aggregate's boxes; a frame's mark; any other name itself.
++fn taken_out(s: string, units: Map<string, bool>, statics: Map<string, Static>) -> string {
++    if units.has(s) { return "" }
++    let st? = statics.get(s) else { return s }
++    if st.debug { "frame" } else { static_key(st) }
++}
+ 
+-    /// Every C file of the package `p`, as one digest, worked out once.
+-    fn c_held(p: string) -> string {
+-        let kept = self.held.get().get(p)
+-        if kept != null { return kept! }
+-        let made = CPackage { name: p }.held()
+-        self.held.put(p, made)
+-        made
+-    }
++/// The units the symbol `s` names: itself, or each a settled aggregate's boxes hold the code of.
++fn refs_of(s: string, units: Map<string, bool>, statics: Map<string, Static>) -> List<string> {
++    if units.has(s) { return [s] }
++    let st? = statics.get(s) else { return [] }
++    if st.debug { [] } else { static_code_syms(st.boxes).filter((c) -> units.has(c)) }
+ }
+ 
+ /// Whether `i` calls a fn C answers that is no runtime row: a package's own.
+@@ -186,111 +114,84 @@ fn static_key(st: Static) -> string {
+     )
+ }
+ 
+-/// The package whose engine reads the code a question ran, and the C fns it records it through.
+-const RAN_PACKAGE: string = "@std/engine"
+-const RAN_ENTER: string = "avra_ran_enter"
+-const RAN_NAMED: string = "avra_ran_named"
+-
+-/// What the ground is held under among the packages' C: no package is named so.
+-const GROUND: string = " ground"
+-
+-/// Whether a build records the code each question runs, a setting of the build: recorded, it holds the digest of the
+-/// runtime's C, which no unit's own code says.
+-@Encoded
+-export enum AvraRecording {
+-    Off
+-    On(runtime: string)
++/// The code hash of each fn one of `codes` asks the hash of, by its name.
++fn hashes_of(codes: List<AvraNamedCode>) -> Map<string, string> {
++    mut own: Map<string, AvraOwnCode> = {}
++    for c in codes { if !own.has(c.name) { own.set(c.name, c.code) } }
++    mut out: Map<string, string> = {}
++    for t in codes.flat_map(it.targets) { if !out.has(t) { out.set(t, hash_of(t, own)) } }
++    out
+ }
+ 
+-impl AvraCodeGraph {
+-    /// Whether this program records the code each question runs: switched on, and standing over the engine that reads it.
+-    fn records() -> bool { self.recording is .On && self.homes.any(it.package == RAN_PACKAGE) }
+-
+-    /// What every question's code is under recording, worked out once: what no unit's own code says — the runtime's C,
+-    /// every package's C — and the whole code of each leaf no unit names, which only the runtime calls and no mark
+-    /// sees; so the code a question ran is read apart, unit by unit.
+-    fn ground() -> string {
+-        let kept = self.held.get().get(GROUND)
+-        if kept != null { return kept! }
+-        let runtime = match self.recording { .On(r) -> r, .Off -> "" }
+-        let packages = self.homes.map(it.package).concat([self.package]).distinct()
+-        let named = self.named_anywhere()
+-        let unseen = [n for n, u in self.units if leaf(u) && !named.has(n)]
+-        let made = blake_key(
+-            "ran ground 1;${runtime};${packages.map((p) -> "${p} ${self.c_held(p)}").join(";")};${unseen.map((n) -> self.hash(n)).join(",")}",
+-        )
+-        self.held.put(GROUND, made)
+-        made
++/// The code hash of the fn `target`: each unit a walk from it reaches, by its own code among `own` and the places of the
++/// units it names; a name no unit answers is a leaf, its name alone.
++fn hash_of(target: string, own: Map<string, AvraOwnCode>) -> string {
++    mut order = [target]
++    mut place: Map<string, int> = {}
++    place.set(target, 0)
++    mut parts: List<string> = []
++    mut next = 0
++    while next < order.length {
++        let code = own.get(order[next]) ?? AvraOwnCode {
++            key: blake_key("leaf ${order[next]}"),
++            refs: [],
++        }
++        next = next + 1
++        for r in code.refs {
++            if !place.has(r) {
++                place.set(r, order.length)
++                order.push(r)
++            }
++        }
++        parts.push("${code.key} ${code.refs.map((r) -> "${place.get(r) ?? -1}").join(",")}")
+     }
++    blake_key(parts.join(";"))
++}
+ 
+-    /// Every unit some unit names, by its symbol.
+-    fn named_anywhere() -> Map<string, bool> {
+-        mut named: Map<string, bool> = {}
+-        for n, _u in self.units { for r in self.own_of(n).refs { named.set(r, true) } }
+-        named
+-    }
++/// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
++/// entry stands in no home.
++export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
++    let all = b.units.concat([b.entry])
++    if all.all(it.relocations.is_empty()) { return b }
++    let hashes = hashes_of(
++        all
++            .map((u) -> u.named_code(if u.home == null { package } else { b.homes[u.home!].package })),
++    )
++    let hash = (t: string) -> hashes.get(t)!
++    b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
++}
+ 
+-    /// The program `b` recording the code it runs: each unit that calls marks itself run as it is entered, and the
+-    /// entry first names each by its own code.
+-    fn recorded(b: AvraBuilt) -> AvraBuilt {
+-        let marked = [u.symbol.spelled() for u in b.units if !leaf(u)].distinct()
+-        let named = [Named { id: i, name: n, own: self.recorded_own(n) } for i, n in marked]
+-        mut ids: Map<string, int> = {}
+-        for n in named { ids.set(n.name, n.id) }
+-        b with { entry: prologued(b.entry, named), units: b.units.map((u) -> if leaf(u) { u } else { entered(u, ids.get(u.symbol.spelled())!) }) }
++impl AvraPackage {
++    /// Every C file this package holds, as one digest.
++    @question
++    fn c_held() -> string { CPackage { name: self.name }.held() }
++
++    /// The own code of each unit of the file `home` the program at `path` reaches.
++    @question
++    fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
++        self
++            .reached_in(path, home)
++            .map((at) -> self.unit_read(path, at).unit.named_code(home.package))
+     }
+ 
+-    /// What the unit `name` is read by once it ran: its own code and the whole code of each unit it names that marks
+-    /// nothing, since those run unseen.
+-    fn recorded_own(name: string) -> string {
+-        let own = self.own_of(name)
+-        let unseen = own.refs.filter((r) -> !self.units.has(r) || leaf(self.units.get(r)!))
+-        blake_key("${own.key} ${unseen.map((r) -> self.hash(r)).join(",")}")
++    /// The own code of the entry of the program at `path`.
++    @question
++    fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
++
++    /// The code hash of each fn the program at `path` asks the hash of, by its name: worked out over every unit's own code,
++    /// and read one at a time through `code_hashed`.
++    @question
++    fn code_hashes(path: string) -> Map<string, string> {
++        hashes_of(
++            self
++                .reached(path)
++                .homes
++                .flat_map((h) -> self.home_codes(path, h.home))
++                .concat([self.entry_code(path)]),
++        )
+     }
+-}
+-
+-/// A unit the entry names to the recorder: its mark, its symbol and what it is read by.
+-type Named = { id: int, name: string, own: string }
+-
+-/// Whether `u` calls nothing, so it is read through each unit that names it.
+-fn leaf(u: AvraUnit) -> bool {
+-    !u.ins.any((i) -> match i { .Call(_, _, _) or .CallPtr(_, _, _) -> true, rest -> false })
+-}
+-
+-/// `u` marking itself run, as `id`, before anything else it does.
+-fn entered(u: AvraUnit, id: int) -> AvraUnit {
+-    let at = Reg { index: u.layouts.length }
+-    let mark = [Ins.ConstInt(at, id), Ins.CallRtVoid(RAN_ENTER, [at])]
+-    u with { ins: mark.concat(u.ins), layouts: u.layouts.concat([Layout.Word]), hosted: u.hosted.concat([AvraHostRow { name: RAN_ENTER, seats: [RtKind.I64], answer: RtKind.Void }]) }
+-}
+ 
+-/// The entry naming each of `named` to the recorder before anything else it does.
+-fn prologued(entry: AvraUnit, named: List<Named>) -> AvraUnit {
+-    let base = entry.layouts.length
+-    let ins = [i for k, n in named for i in [
+-        Ins.ConstInt(Reg { index: base + 3 * k }, n.id),
+-        Ins.ConstStr(Reg { index: base + 3 * k + 1 }, n.name),
+-        Ins.ConstStr(Reg { index: base + 3 * k + 2 }, n.own),
+-        Ins
+-            .CallRtVoid(
+-                RAN_NAMED,
+-                [
+-                    Reg { index: base + 3 * k },
+-                    Reg { index: base + 3 * k + 1 },
+-                    Reg { index: base + 3 * k + 2 },
+-                ],
+-            ),
+-    ]]
+-    let held = [l for _n in named for l in [Layout.Word, Layout.Boxed(BoxKind.Text), Layout.Boxed(BoxKind.Text)]]
+-    entry with { ins: ins.concat(entry.ins), layouts: entry.layouts.concat(held), hosted: entry
+-        .hosted
+-        .concat(
+-            [
+-                AvraHostRow {
+-                    name: RAN_NAMED,
+-                    seats: [RtKind.I64, RtKind.Ptr, RtKind.Ptr],
+-                    answer: RtKind.Void,
+-                },
+-            ],
+-        ) }
++    /// The code hash of the fn `target` in the program at `path`.
++    @question
++    fn code_hashed(path: string, target: string) -> string { self.code_hashes(path).get(target)! }
+ }
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 0a6ad385eff..a5bab21feea 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -668,10 +668,9 @@ impl AvraBuiltSaid {
+ /// What the program's entry answers: its status, one word.
+ const ENTRY_ANSWER: Layout = Layout.Word
+ 
+-/// The program whose entry lowered to `first`, its calls answered by `units`: each unit it reaches, once, and what
+-/// could not be lowered of them — a call no unit answers among it, unless the host's.
+-export fn avra_program(first: AvraLowered, units: List<AvraUnit>) -> AvraBuilt {
+-    let start = AvraUnit {
++/// The unit a program whose entry lowered to `first` begins at: its file's top level, answering its status.
++export fn entry_unit(first: AvraLowered) -> AvraUnit {
++    AvraUnit {
+         symbol: AvraSymbol { head: null },
+         seats: [],
+         answer: ENTRY_ANSWER,
+@@ -685,6 +684,12 @@ export fn avra_program(first: AvraLowered, units: List<AvraUnit>) -> AvraBuilt {
+         statics: first.statics,
+         relocations: first.relocations,
+     }
++}
++
++/// The program whose entry lowered to `first`, its calls answered by `units`: each unit it reaches, once, and what
++/// could not be lowered of them — a call no unit answers among it, unless the host's.
++export fn avra_program(first: AvraLowered, units: List<AvraUnit>) -> AvraBuilt {
++    let start = entry_unit(first)
+     let reached = reached_from(start, units)
+     mut answered: Map<AvraSymbol, bool> = {}
+     for u in units { answered.set(u.symbol, true) }
+@@ -732,7 +737,7 @@ const MARK_MARKED_BY: string = "mark_marked_by"
+ 
+ /// The names `u` reaches by name, in order: what it calls, what its statics hold the code of, and each fn a code hash of
+ /// it reads.
+-fn called_by(u: AvraUnit) -> List<string> {
++export fn called_by(u: AvraUnit) -> List<string> {
+     [f for i in u.ins for f in callee_of(i)]
+         .concat(static_code_syms(u.statics.flat_map(it.boxes)))
+         .concat(u.relocations.map(it.target.spelled()))
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 1baea4fd177..befd1ce8862 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -64,7 +64,7 @@ use lowers.{
+     hosts_in,
+     packages_in,
+ }
+-use code_hash.{AvraRecording, code_hashes_answered}
++use code_hash.{code_hashes_answered}
+ use calls.{AvraCallSite, AvraCallee, AvraResolution, Calls}
+ use parks.{
+     AvraBodyCalls,
+@@ -291,8 +291,7 @@ impl AvraPackage {
+     fn place_reached(std_root: string?) {
+         let here? = in_force().on_disk(self.file("")) else { return }
+         let rows = self.dependencies()
+-        let imported = [i! for p in self.listed() for f in self.head(p) for i in [f.import?.package] if i != null]
+-        for name in imported {
++        for name in self.packages_imported(self.listed()) {
+             let dir? = reached_dir(name, rows.get(name), here, std_root) else { continue }
+             if in_force().on_disk(AvraPackage { name: name }.file("")) == dir { continue }
+             AvraPackage.lying_at(name, dir).place_reached(std_root)
+@@ -1452,20 +1451,20 @@ impl AvraPackage {
+     }
+ 
+     /// Each package the files `files` of this package import, once.
+-    fn packages_imported(files: List<AvraSourceFile>) -> List<string> {
+-        [i! for p in files for f in self.head(p) for i in [f.import?.package] if i != null]
+-            .distinct()
+-    }
++    fn packages_imported(files: List<AvraSourceFile>) -> List<string> { files.flat_map(self.packages_named).distinct() }
++
++    /// Each package the file `file` of this package imports, once: an edit that moves no import asks no reader again.
++    @question
++    fn packages_named(file: AvraSourceFile) -> List<string> { [i! for f in self.head(file) for i in [f.import?.package] if i != null].distinct() }
+ 
+     /// Whether the definition `d` of this package holds a collect `in closure`: what it gathers is the program's.
+     @question
+     fn gathers_linked(d: AvraDefiner) -> bool {
+         let words = self.words(d.file)
+         self
+-            .definition(d)
+-            .texts
++            .definition_texts(d)
+             .any(
+-                (t) -> statements(parsed_with(t, words))
++                (t) -> statements(self.item_tree(t, words))
+                     .any(it.decl()?.collect_()?.scope() == CLOSURE),
+             )
+     }
+@@ -1577,15 +1576,16 @@ impl AvraPackage {
+ 
+     /// What each definition of the file `file` standing alone is refused before it lowers, said where it stands in the
+     /// file.
++    @question
+     fn unlowered_refused(file: AvraSourceFile) -> List<AvraSaid> {
+-        let pieces = self.pieces(file)
+-        let texts = pieces.map((p) -> self.piece_text(file, p))
+-        [moved_said(s, self.definition_of(file, d.map(pieces[it]))) for d in definitions_of(pieces) if d.length == 1 && stands_alone_piece(pieces[d[0]]) for s in self.definition_refused(file, d.map(texts[it]))]
++        let made = self.item_definitions(file)
++        [moved_said(s, made[k]) for k, faces in self.item_faces(file) if faces.any((f) -> stands_alone(f.declared.kind)) for s in self.definition_refused(file, made[k].texts)]
+     }
+ 
+     /// What the definition made of the item texts `texts` of the file `file` is refused before it lowers: the gate
+     /// lowering holds it to, over its items as each is kept by its text and what typing them found — typed once wherever
+-    /// it stands.
++    /// it stands, and kept by its texts, so an edit asks this of the definition it moved alone.
++    @question
+     fn definition_refused(file: AvraSourceFile, texts: List<string>) -> List<AvraSaid> {
+         let words = self.words(file)
+         let t = AVRA.read_by_items(texts.join("\n"), words, (x) -> self.item_tree(x, words))
+@@ -1605,11 +1605,8 @@ impl AvraPackage {
+     /// read or not, and otherwise for what it reaches alone: its own file, the definitions it asks and the `use`s beside
+     /// them, the host fns it calls, and what a generator could not make in a file it asks — never for another package's
+     /// file or item it never reaches, which a check of that package says.
+-    fn program(path: string) -> AvraBuilt { self.recorded_program(path, AvraRecording.Off) }
+-
+-    /// The program at `path`, as `program` makes it, recording the code it runs as `recording` says.
+-    @question
+-    fn recorded_program(path: string, recording: AvraRecording) -> AvraBuilt {
++    /// Whole, its code and every refusal worded: what a build asks is `reached`, and this only where that does not stand.
++    fn program(path: string) -> AvraBuilt {
+         self.pieces_ahead(path)
+         let entry = AvraSourceFile.Written(path)
+         let own = self.own_sources(entry).map(self.in_package)
+@@ -1619,7 +1616,6 @@ impl AvraPackage {
+         let work = AvraWork {
+             package: self.name,
+             parts: parts_at(path),
+-            recording: recording,
+             homes: Cell.new([self.in_package(entry)]),
+             instances: Cell.new({}),
+             lowered: Cell.new({}),
+@@ -1790,6 +1786,11 @@ impl AvraPackage {
+     /// The definition `d` names, read from its file as it stands now.
+     fn definition(d: AvraDefiner) -> AvraDefinition { self.item_definitions(d.file)[d.at] }
+ 
++    /// The texts of the definition `d` names: kept apart from where they begin, so an edit above it moves nothing that
++    /// reads its code.
++    @question
++    fn definition_texts(d: AvraDefiner) -> List<string> { self.definition(d).texts }
++
+     /// Each item of the file `file` as a definition of its own: the file cut once for every definition it holds.
+     @question
+     fn item_definitions(file: AvraSourceFile) -> List<AvraDefinition> { self.pieces(file).map((p) -> self.definition_of(file, [p])) }
+@@ -1813,18 +1814,29 @@ impl AvraPackage {
+             .concat(
+                 [AvraSourceFile.Written(p) for p in self.listing().verbs if parts.contains(part_of(p))],
+             ) {
+-            let placed = self.placed(file)
+-            let owner = self.owner(file)
+-            for at, faces in self.item_faces(file) {
+-                let d = AvraDefiner { package: self.name, file: file, at: at, lazy: owner != null }
+-                for f in faces {
+-                    for k in declared_symbols(self.moved_face(file, f), placed, owner, self.name) { out.set(k, (out.get(k) ?? []).concat([d])) }
+-                }
++            let lazy = self.owner(file) != null
++            for at, symbols in self.symbols_declared(file) {
++                let d = AvraDefiner { package: self.name, file: file, at: at, lazy: lazy }
++                for k in symbols { out.set(k, (out.get(k) ?? []).concat([d])) }
+             }
+         }
+         out
+     }
+ 
++    /// The symbols each item of the file `file` declares, by its place: no signature is part of it, so one that moves
++    /// asks no package what it declares again.
++    @question
++    fn symbols_declared(file: AvraSourceFile) -> List<List<AvraSymbol>> {
++        let placed = self.placed(file)
++        let owner = self.owner(file)
++        self
++            .item_faces(file)
++            .map(
++                (faces) -> faces
++                    .flat_map((f) -> declared_symbols(self.moved_face(file, f), placed, owner, self.name)),
++            )
++    }
++
+     /// The fns the file `file` leaves to the host: each it declares with no body.
+     @question
+     fn hosts(file: AvraSourceFile) -> List<string> {
+@@ -2015,7 +2027,7 @@ fn stands_alone_piece(p: SyntaxPiece) -> bool { read_tree(p.tree).items.any(stan
+ /// A definition, as a program finds it: the package and file it stands in, its item texts, and whether each fn it
+ /// declares lowers only when a call wants it — a file of verbs.
+ @Encoded
+-type AvraDefiner = { package: string, file: AvraSourceFile, at: int, lazy: bool = false }
++export type AvraDefiner = { package: string, file: AvraSourceFile, at: int, lazy: bool = false }
+ 
+ /// A definition's texts, read one after another, and where each begins in its file.
+ @Encoded
+@@ -2110,7 +2122,7 @@ fn declared_symbols(f: AvraFace, placed: AvraSurface, owner: SyntaxHead?, packag
+ }
+ 
+ /// The symbols the piece `p` calls, and the instances it wants.
+-fn asked_by(p: AvraPiece) -> List<AvraSymbol> {
++export fn asked_by(p: AvraPiece) -> List<AvraSymbol> {
+     p
+         .lowered
+         .asked
+@@ -2283,7 +2295,7 @@ fn growths(c: AvraInstanceCall) -> List<AvraGrowth> {
+ 
+ /// The cycles the steps of `calls` stand on: each seat by its strongly connected component, so a step stands on a
+ /// cycle exactly where both its ends share one.
+-fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
++export fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
+     let steps = calls.flat_map(growths)
+     let out = steps.grouped_by(it.from)
+     components(steps.map(it.from), (at) -> (out.get(at) ?? []).map(it.to))
+@@ -2291,7 +2303,7 @@ fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
+ 
+ /// Whether the call `c` grows a parameter on a cycle, `cycles` its steps' components: the steps back from what it fills
+ /// reach what it fills it from, so each instance along the cycle wants a wider one.
+-fn looping(c: AvraInstanceCall, cycles: Map<AvraSeatOf, int>) -> bool {
++export fn looping(c: AvraInstanceCall, cycles: Map<AvraSeatOf, int>) -> bool {
+     growths(c).any((g) -> g.grows && cycles.get(g.from) == cycles.get(g.to))
+ }
+ 
+@@ -2332,7 +2344,6 @@ type AvraWork = {
+     package: string,
+     /// The parts of its package the program's entry reads.
+     parts: List<AvraPart>,
+-    recording: AvraRecording,
+     homes: Cell<List<AvraPackageFile>>,
+     instances: Cell<Map<AvraSymbol, AvraInstanced>>,
+     lowered: Cell<Map<AvraAsk, bool>>,
+@@ -2463,7 +2474,6 @@ impl AvraWork {
+         code_hashes_answered(
+             made with { refused: [s for i, s in refused if refused.index_of(s) == i], homes: homes },
+             self.package,
+-            self.recording,
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+new file mode 100644
+index 00000000000..0d45d2c4a68
+--- /dev/null
++++ b/packages/std-avra/src/reached.av
+@@ -0,0 +1,377 @@
++//! WHAT A PROGRAM REACHES, walked over what each definition asks and never over a body: `piece_calls` is a definition
++//! without its code, `reached` the units a program links over those alone, and `unit` one of them by where it is reached.
++//! So an edit that calls what it called before stops at its own definition, and no answer holds a program's code.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{engine, in_force}
++use @std.engine.files.{EngineLocation}
++use @std.engine.hash.{EngineHash, hash}
++use @std.engine.marks.{question}
++use items.{AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol}
++use lowers.{
++    AvraInstanceCall,
++    AvraInstanced,
++    AvraLowered,
++    AvraNameCalled,
++    AvraPiece,
++    AvraUnit,
++    called_by,
++    entry_unit,
++}
++use package.{
++    AvraDefiner,
++    AvraPackage,
++    AvraPart,
++    asked_by,
++    cycles_of,
++    defining_in,
++    looping,
++    parts_at,
++}
++use walks.{walked}
++
++/// A unit as a link knows it, sixteen octets long: the hash of the name its symbol spells, which no two share.
++@Encoded
++export type AvraUnitId = { of: EngineHash }
++
++/// The unit named `name`.
++fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
++
++/// A unit without its code: which it is, the units its code calls, those it asks, and whether anything in it is refused.
++@Encoded
++export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool }
++
++/// What a definition asks of a program: the symbol declaring each fn its code asks and each instance it wants, the calls
++/// an instance of a generic makes of one, and its units without their code. No place in a file is part of it, so moving
++/// one moves nothing.
++@Encoded
++export type AvraPieceCalls = {
++    asks: List<AvraSymbol>,
++    wanted: List<AvraInstanced>,
++    grows: List<AvraInstanceCall>,
++    units: List<AvraUnitCalls>,
++    refused: bool,
++}
++
++/// A definition a program reaches: the symbol that asks it, the instance of it, and which of its units, by place.
++@Encoded
++export type AvraReachedPiece = { asked: AvraSymbol, instance: AvraInstanced?, units: List<int> }
++
++/// What a program reaches of one file.
++@Encoded
++export type AvraReachedHome = { home: AvraPackageFile, pieces: List<AvraReachedPiece> }
++
++/// What a program reaches, by file in the order it first reaches each: every package a definition it asks stands in, and
++/// whether it stands — nothing it asks refused, unanswered or without end. One that does not stand reaches nothing, and
++/// `program` says why.
++@Encoded
++export type AvraReached = { homes: List<AvraReachedHome>, packages: List<string>, stands: bool }
++
++/// One unit as a program reaches it, named by what asks it and never by where it stands, so an edit beside it moves it
++/// nowhere: the symbol asking its definition, the instance, and its place among that definition's units.
++@Encoded
++export type AvraUnitAt = { asked: AvraSymbol, instance: AvraInstanced?, place: int }
++
++/// A unit's code, and the units its code names, by name.
++export type AvraUnitRead = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
++
++/// A piece the walk took, where it stands and what it asks.
++type AvraTaken = { asked: AvraSymbol, instance: AvraInstanced?, home: AvraPackageFile, calls: AvraPieceCalls }
++
++/// What the walk is to lower next: a definition, over an instance where it lowers one.
++type AvraAsked = { definer: AvraDefiner, instance: AvraSymbol? }
++
++/// A unit among the pieces taken: which piece, and its place there.
++type AvraTakenUnit = { piece: int, place: int }
++
++fn unstanding() -> AvraReached { AvraReached { homes: [], packages: [], stands: false } }
++
++impl AvraUnit {
++    /// It without its code.
++    fn without_code() -> AvraUnitCalls {
++        AvraUnitCalls {
++            id: unit_id(self.symbol.spelled()),
++            calls: called_by(self).distinct().map(unit_id),
++            asks: ids_asked(self.asked),
++            refused: !self.refused.is_empty(),
++        }
++    }
++}
++
++impl AvraPiece {
++    /// What it asks, its code and its places left out.
++    fn without_code() -> AvraPieceCalls {
++        AvraPieceCalls {
++            asks: asked_by(self).map((s) -> s.declaring()).distinct_by(it.spelled()),
++            wanted: self.wanted,
++            grows: self.calls.map((c) -> c with { span: AvraSpan { from: 0, to: 0 } }),
++            units: self.lowered.units.map(it.without_code()),
++            refused: !self.lowered.refused.is_empty(),
++        }
++    }
++}
++
++impl AvraInstanced {
++    /// The instance `symbol` is of no generic: itself, filling nothing.
++    static fn bare(symbol: AvraSymbol) -> AvraInstanced { AvraInstanced { name: symbol, symbol: symbol, filling: {} } }
++}
++
++impl AvraPackage {
++    /// What the definition `d` of this package asks, `instance` of it where it lowers one.
++    @question
++    fn piece_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() }
++
++    /// Which unit of the definition `d`, `instance` of it where it lowers one, is `id`, by place: none where none is. A
++    /// caller reads this alone of what it calls, so a body that calls something new moves no caller.
++    @question
++    fn unit_place(
++        d: AvraDefiner,
++        instance: AvraInstanced?,
++        linking: EngineLocation?,
++        id: AvraUnitId,
++    ) -> int? {
++        self.piece_calls(d, instance, linking).units.find_index(it.id == id)
++    }
++
++    /// The definition `d` of this package lowered, a collect `in closure` gathering in the program whose entry `linking` names.
++    fn piece_of(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece {
++        self.piece(d.file, self.definition_texts(d), instance, linking)
++    }
++
++    /// The top level of this package's file at `path`, as the program it is the entry of asks it.
++    fn entry_piece(path: string) -> AvraPiece {
++        let entry = AvraSourceFile.Written(path)
++        self.piece(entry, self.statements(entry).texts, null, self.file(path))
++    }
++
++    /// What the top level of this package's file at `path` asks, and the names its own code calls.
++    @question
++    fn entry_calls(path: string) -> AvraEntryCalls {
++        let p = self.entry_piece(path)
++        AvraEntryCalls {
++            calls: called_by(entry_unit(p.lowered)).distinct().map(unit_id),
++            piece: p.without_code(),
++            own: ids_asked(p.lowered.asked),
++        }
++    }
++
++    /// WHAT THE PROGRAM WHOSE ENTRY IS THE FILE AT `path` REACHES: each definition asked once, from the entry's on, then
++    /// each unit its calls reach, in the order first reached.
++    @question
++    fn reached(path: string) -> AvraReached {
++        // the first time alone: after, what moved is few, and the walk works each out where it meets it
++        if in_force().unworked(AvraPackage_reached_question(self, path)) {
++            in_force()
++                .vouched(
++                    () -> {
++                        self.pieces_ahead(path)
++                        true
++                    },
++                )
++        }
++        let entry = self.entry_calls(path)
++        let home = self.in_package(AvraSourceFile.Written(path))
++        mut taken = [
++            AvraTaken {
++                asked: AvraSymbol { head: null },
++                instance: null,
++                home: home,
++                calls: entry.piece,
++            },
++        ]
++        mut instances: Map<AvraSymbol, AvraInstanced> = {}
++        mut asked: Map<AvraAsked, bool> = {}
++        mut grows: List<AvraInstanceCall> = []
++        mut todo = entry.piece.asks
++        for w in entry.piece.wanted { instances.set(w.symbol, w) }
++        mut next = 0
++        while next < todo.length {
++            let symbol = todo[next]
++            next = next + 1
++            let w = instances.get(symbol)
++            let generic = w != null && !w!.filling.is_empty()
++            let name = if generic { w!.name } else { symbol }
++            let ds = defining_in(name, self.name, parts_at(path))
++            let d? = ds.first() else { continue }
++            if ds.any(it.file != d.file) { return unstanding() }
++            let ask = AvraAsked {
++                definer: d,
++                instance: if generic || d.lazy { symbol } else { null },
++            }
++            if asked.has(ask) { continue }
++            asked.set(ask, true)
++            let instance = if ask.instance == null { null } else { w ?? AvraInstanced.bare(symbol) }
++            let owner = AvraPackage { name: d.package }
++            let calls = owner.piece_calls(d, instance, self.gathered_for(path, d))
++            if calls.refused { return unstanding() }
++            taken
++                .push(
++                    AvraTaken {
++                        asked: name,
++                        instance: instance,
++                        home: d.in_package(),
++                        calls: calls,
++                    },
++                )
++            for v in calls.wanted { instances.set(v.symbol, v) }
++            todo.extend(calls.asks)
++            if calls.grows.is_empty() { continue }
++            grows.extend(calls.grows)
++            let cycles = cycles_of(grows)
++            if grows.any((c) -> looping(c, cycles)) { return unstanding() }
++        }
++        self.linked(entry, taken)
++    }
++
++    /// The entry the definition `d` gathers for, where it gathers in the program at `path`; none where it gathers nothing.
++    fn gathered_for(path: string, d: AvraDefiner) -> EngineLocation? {
++        if AvraPackage { name: d.package }.gathers_linked(d) { self.file(path) } else { null }
++    }
++
++    /// Each unit the entry `entry` reaches by name among `taken`, where every symbol asked is answered by one of them.
++    fn linked(entry: AvraEntryCalls, taken: List<AvraTaken>) -> AvraReached {
++        mut answered: Map<AvraUnitId, AvraTakenUnit> = {}
++        for i, t in taken { for k, u in t.calls.units { if !answered.has(u.id) { answered.set(u.id, AvraTakenUnit { piece: i, place: k }) } } }
++        let at = (u: AvraTakenUnit) -> taken[u.piece].calls.units[u.place]
++        let ids = walked(entry.calls, (n) -> calls_of(answered.get(n), taken)).keys()
++        let units = [u! for n in ids for u in [answered.get(n)] if u != null]
++        if !entry.own.all((s) -> answered.has(s)) ||
++            entry.piece.refused ||
++            units.any((u) -> at(u).refused || !at(u).asks.all((s) -> answered.has(s))) { return unstanding() }
++        mut places: Map<int, List<int>> = {}
++        for u in units { places.set(u.piece, (places.get(u.piece) ?? []).concat([u.place])) }
++        mut homes: Map<AvraPackageFile, List<AvraReachedPiece>> = {}
++        for i, ks in places {
++            let t = taken[i]
++            homes
++                .set(
++                    t.home,
++                    (homes.get(t.home) ?? [])
++                        .concat([AvraReachedPiece { asked: t.asked, instance: t.instance, units: ks }]),
++                )
++        }
++        AvraReached {
++            homes: [AvraReachedHome { home: f, pieces: ps } for f, ps in homes],
++            packages: taken.map(it.home.package).distinct(),
++            stands: true,
++        }
++    }
++
++    /// What the program at `path` is refused for, each as a reader reads it: nothing where it stands and every file of its
++    /// own, and every package it reaches, breaks no law; else what `program` says.
++    @question
++    fn program_refused(path: string) -> List<string> {
++        let r = self.reached(path)
++        if r.stands && self.lawful(path, r.packages) { return [] }
++        let b = self.program(path)
++        b.refused.map(it.placed(b.homes))
++    }
++
++    /// Whether nothing beside the program at `path` breaks a law: its own source, and `packages`, each it reaches.
++    fn lawful(path: string, packages: List<string>) -> bool {
++        self.own_lawful(path) &&
++            packages
++                .all(
++                    (p) -> AvraPackage { name: p }
++                        .library_lawful(if p == self.name { parts_at(path) } else { [AvraPart.Package] }),
++                )
++    }
++
++    /// Whether the declarations, the imports and every definition of the program at `path`'s own source break no law.
++    @question
++    fn own_lawful(path: string) -> bool {
++        self.hosts_apart().is_empty() &&
++            self.laws_placed().is_empty() &&
++            self.own_refused(AvraSourceFile.Written(path)).is_empty()
++    }
++
++    /// Whether every file of this package's library reads, and every generator the files of its parts `parts` ask ran.
++    @question
++    fn library_lawful(parts: List<AvraPart>) -> bool { self.unread_placed().is_empty() && self.unmade_placed(parts).is_empty() }
++
++    /// The units of the file `home` the program at `path` reaches, in the order it reaches them: the file's alone, so a
++    /// file whose units stayed asks nothing of one whose did not.
++    @question
++    fn reached_in(path: string, home: AvraPackageFile) -> List<AvraUnitAt> {
++        let h? = self.reached(path).homes.find(it.home == home) else { return [] }
++        [AvraUnitAt { asked: p.asked, instance: p.instance, place: k } for p in h.pieces for k in p.units]
++    }
++
++    /// The unit `at` of the program at `path`, and each unit its code names.
++    fn unit_read(path: string, at: AvraUnitAt) -> AvraUnitRead {
++        let p = self.piece_asked(path, at)
++        let u = p.lowered.units[at.place]
++        AvraUnitRead {
++            unit: u,
++            named: self.units_named(path, at, p, called_by(u), u.asked.map(it.symbol)),
++        }
++    }
++
++    /// The program at `path`'s entry as a unit, and each unit its code names.
++    fn entry_read(path: string) -> AvraUnitRead {
++        let p = self.entry_piece(path)
++        let u = entry_unit(p.lowered)
++        AvraUnitRead {
++            unit: u,
++            named: self.units_named(path, entry_at(0), p, called_by(u), u.asked.map(it.symbol)),
++        }
++    }
++
++    /// The definition the unit `at` is of, lowered.
++    fn piece_asked(path: string, at: AvraUnitAt) -> AvraPiece {
++        if at.asked.head == null { return self.entry_piece(path) }
++        let d = defining_in(at.asked, self.name, parts_at(path)).first()!
++        let owner = AvraPackage { name: d.package }
++        owner.piece_of(d, at.instance, self.gathered_for(path, d))
++    }
++
++    /// Each unit of the program at `path` the piece `p`, asked as `at`, names among `names`, its code asking `asks`: one
++    /// of its own, else one of the definition the symbol asks.
++    fn units_named(
++        path: string,
++        at: AvraUnitAt,
++        p: AvraPiece,
++        names: List<string>,
++        asks: List<AvraSymbol>,
++    ) -> Map<string, AvraUnitAt> {
++        mut own: Map<string, AvraUnitAt> = {}
++        for k, u in p.lowered.units { own.set(u.symbol.spelled(), at with { place: k }) }
++        mut symbols: Map<string, AvraSymbol> = {}
++        for s in asks { symbols.set(s.spelled(), s) }
++        mut out: Map<string, AvraUnitAt> = {}
++        for n in names.distinct() {
++            let found = own.get(n) ?? self.unit_asked(path, symbols.get(n), p.wanted)
++            if found != null { out.set(n, found!) }
++        }
++        out
++    }
++
++    /// The unit of the program at `path` that answers `symbol`, `wanted` the instances the code asking it wants; none
++    /// where no definition does.
++    fn unit_asked(path: string, symbol: AvraSymbol?, wanted: List<AvraInstanced>) -> AvraUnitAt? {
++        let s? = symbol else { return null }
++        let w = wanted.find(it.symbol == s.declaring())
++        let name = if w != null && !w!.filling.is_empty() { w!.name } else { s.declaring() }
++        let d? = defining_in(name, self.name, parts_at(path)).first() else { return null }
++        let generic = w != null && !w!.filling.is_empty()
++        let instance = if generic || d.lazy { w ?? AvraInstanced.bare(s.declaring()) } else { null }
++        let owner = AvraPackage { name: d.package }
++        let place? = owner.unit_place(d, instance, self.gathered_for(path, d), unit_id(s.spelled())) else { return null }
++        AvraUnitAt { asked: name, instance: instance, place: place }
++    }
++}
++
++/// The units `asked` names, each once.
++fn ids_asked(asked: List<AvraNameCalled>) -> List<AvraUnitId> { asked.map((a) -> a.symbol.spelled()).distinct().map(unit_id) }
++
++/// The units the unit at `u` among `taken` calls; nothing where no unit answers, the host's.
++fn calls_of(u: AvraTakenUnit?, taken: List<AvraTaken>) -> List<AvraUnitId> {
++    let at? = u else { return [] }
++    taken[at.piece].calls.units[at.place].calls
++}
++
++/// The unit at `place` of a program's entry.
++export fn entry_at(place: int) -> AvraUnitAt { AvraUnitAt { asked: AvraSymbol { head: null }, instance: null, place: place } }
++
++/// What a program's entry asks: the units its own code calls, those it asks, and its file's units.
++@Encoded
++export type AvraEntryCalls = { calls: List<AvraUnitId>, own: List<AvraUnitId>, piece: AvraPieceCalls }
+diff --git a/packages/std-avra/src/tests/reached_spec.av b/packages/std-avra/src/tests/reached_spec.av
+new file mode 100644
+index 00000000000..358340bd5a1
+--- /dev/null
++++ b/packages/std-avra/src/tests/reached_spec.av
+@@ -0,0 +1,95 @@
++// What a build asks of a program is what the whole program says: the units it reaches, and each one's code — and an edit
++// that calls what it called before walks nothing again.
++use @std.engine.engine.{Engine, engine}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use @std.test.{same}
++
++/// The units of the program `entry` of `p` by home, in the order a build links them, each by its symbol.
++fn reached_shown(entry: string) -> string {
++    let r = P.reached(entry)
++    let names = [P.unit_read(entry, at).unit.symbol.spelled() for h in r.homes for at in P.reached_in(entry, h.home)]
++    "${names.join(" ")} — ${r.packages.join(",")} ${r.stands}"
++}
++
++/// Whether the program of the files `pairs` writes is, unit by unit, what `program` makes of it.
++fn same_program(pairs: List<string>) -> string {
++    let entry = listed_from(pairs).last()!
++    let whole = P.program(entry)
++    let r = P.reached(entry)
++    let units = [P.unit_read(entry, at).unit for h in r.homes for at in P.reached_in(entry, h.home)]
++    let hash = (t: string) -> P.code_hashed(entry, t)
++    let mine = units
++        .map(
++            (u) -> "${u.symbol.spelled()}${(u.hashes_answered(hash) with { home: null, refused: [], asked: [] }).saved().length}",
++        )
++    let theirs = whole
++        .units
++        .map(
++            (u) -> "${u.symbol.spelled()}${(u with { home: null, refused: [], asked: [] }).saved().length}",
++        )
++    "${mine.length == theirs.length && mine.all((m) -> theirs.contains(m))} ${mine.length}"
++}
++
++const LEAF: string = "export fn leaf() -> int { 1 }\nexport fn other() -> int { leaf() }\n"
++
++const MAIN: string = "use leaf.{other}\nfn twice<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }\nlet n = twice(other(), (k) -> k + 1)\n"
++
++spec "reached — the program a build asks" {
++    then "is the whole program's units, each its code" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(
++            "${same_program(["src/leaf.av", LEAF, "src/main.av", MAIN]).starts_with("true")}",
++            "true",
++        )
++    }
++    then "a call nothing answers does not stand, and the whole program says why" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let entry = listed_from(["src/main.av", "let n = nope()\n"]).last()!
++        same("${P.reached(entry).stands || P.program_refused(entry).is_empty()}", "false")
++    }
++    then "each unit its code names is found where the program has it" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
++        let named = P.entry_read(entry).named
++        same(
++            "${named.length > 0 && named.keys().all((n) -> P.unit_read(entry, named.get(n)!).unit.symbol.spelled() == n)}",
++            "true",
++        )
++    }
++    then "an edit of a body that calls what it called walks nothing again" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
++        let before = reached_shown(entry)
++        let ran = ctx.engine.worked().filter(it.contains("AvraPackage.reached")).length
++        ctx.engine
++            .buffered(
++                EnginePlace.Package("p").at("src/leaf.av"),
++                LEAF.replace("{ 1 }", "{ 2 }") + "// a comment\n",
++            )
++        let after = reached_shown(entry)
++        let again = ctx.engine.worked().filter((q) -> q.ends_with("AvraPackage.reached")).length
++        same("${before == after} ${ran > 0} ${again}", "true true 1")
++    }
++    then "an edit asks what is refused of the definition it moved alone, and of no caller where it is linked" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
++        let _ = P.program_refused(entry)
++        let _ = reached_shown(entry)
++        let count = (q: string) -> ctx.engine
++            .worked()
++            .filter((w) -> w.ends_with("AvraPackage.${q}"))
++            .length
++        let refused = count("definition_refused")
++        let placed = count("unit_place")
++        ctx.engine
++            .buffered(EnginePlace.Package("p").at("src/leaf.av"), LEAF.replace("{ 1 }", "{ 2 }"))
++        let said = P.program_refused(entry)
++        let _ = reached_shown(entry)
++        same(
++            "${said.length} ${count("definition_refused") - refused} ${count("unit_place") - placed}",
++            "0 1 0",
++        )
++    }
++}
+diff --git a/packages/std-build/src/test.av b/packages/std-build/src/test.av
+index 678352c7483..dd244c58c4e 100644
+--- a/packages/std-build/src/test.av
++++ b/packages/std-build/src/test.av
+@@ -62,9 +62,7 @@ impl BuildCaseFile {
+     @question
+     fn result() -> BuildCaseResult {
+         let _ = self.reach()
+-        let objects: Cell<Result<List<string>, BuildRefusal>> = Cell.new(.Ok([]))
+-        ctx.engine.vouched(() -> objects.set(self.build.objects()))
+-        let r = match objects.get() { .Ok(os) -> { return self.run_over(os) }, .Err(r) -> r }
++        let r = match ctx.engine.vouched(() -> self.build.objects()) { .Ok(os) -> { return self.run_over(os) }, .Err(r) -> r }
+         let failed = Outcome {
+             path: [self.file.path],
+             verdict: Verdict.Failed([this_run_only(r).words()]),
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 215a4da37ec..5e617470551 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -515,17 +515,19 @@ impl Engine {
+         self.serving.set(around.take(around.length - 1))
+     }
+ 
+-    /// What `run` does, its reads and rows unrecorded: the question asking vouches that what `run` reads is covered by
++    /// What `run` answers, its reads and rows unrecorded: the question asking vouches that what `run` reads is covered by
+     /// what it did record, so its answer is kept by that alone.
+-    fn vouched(run: fn()) {
++    fn vouched<T>(run: fn() -> T) -> T {
++        let made: Cell<List<T>> = Cell.new([])
+         let _ = self
+             .recorded(
+                 null,
+                 () -> {
+-                    run()
++                    made.set([run()])
+                     "".bytes()
+                 },
+             )
++        made.get()[0]
+     }
+ 
+     /// `bytes` kept as a blob of this engine's store, held by the question asking: what a question makes beside its

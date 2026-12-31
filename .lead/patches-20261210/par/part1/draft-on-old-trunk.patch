@@ -1,0 +1,1587 @@
+diff --git a/packages/std-engine/src/encoding/view.av b/packages/std-engine/src/encoding/view.av
+index 92fdd62..1f5a5bb 100644
+--- a/packages/std-engine/src/encoding/view.av
++++ b/packages/std-engine/src/encoding/view.av
+@@ -9,6 +9,17 @@ use @std.meta.{sealed}
+ @sealed
+ export type EngineView = { held: Bytes?, base: ptr, length: int, at: int }
+ 
++/// A list of ints read where it lies: an item is a load, the list never made. What made it says it lies inside its value.
++@sealed
++export type EngineInts = { held: Bytes?, base: ptr, from: int, width: int, length: int }
++
++impl EngineInts {
++    fn at(i: int) -> int { avra_engine_packed_at(self.base, self.from + i * self.width, self.width) }
++
++    /// Where its last item ends.
++    fn ends() -> int { self.from + self.length * self.width }
++}
++
+ /// Where a value's bytes lie: the slot a read found pointing outside, or holding what its type can't.
+ export type EngineBroken = { at: int }
+ 
+@@ -73,18 +84,27 @@ impl EngineView {
+         text
+     }
+ 
+-    /// The items of the list slot `i` points at, each a word: packed, its header the length and the octets each item
+-    /// takes, as the writer lays it (std_engine.c's `PACKED_AT`), or one word each. A packed list lies wholly before the
+-    /// slot that points at it.
++    /// The items of the list slot `i` points at, each a word. A packed list lies wholly before the slot that points at it.
+     fn words(i: int) -> Result<List<int>, EngineBroken> {
+-        let items = self.child(i)?
+-        let head = items.header()?
++        let items = (self.child(i)?).ints()?
++        if items.ends() > self.slot_at(i)? { fail (self.child(i)?).broken(0) }
++        [items.at(at) for at in 0..items.length]
++    }
++
++    /// This node, a list of words, read where it lies: packed, its header the length and the octets each item takes, as
++    /// the writer lays it (std_engine.c's `PACKED_AT`), or one word each.
++    fn ints() -> Result<EngineInts, EngineBroken> {
++        let head = self.header()?
+         let width = avra_engine_packed_width(head)
+-        if width == 0 { return [items.word(at + 1)? for at in 0..head] }
+-        let count = avra_engine_packed_count(head)
+-        let from = items.at + WORD
+-        if width < 0 || from + count * width > self.slot_at(i)? { fail items.broken(0) }
+-        [avra_engine_packed_at(self.base, from + at * width, width) for at in 0..count]
++        let items = EngineInts {
++            held: self.held,
++            base: self.base,
++            from: self.at + WORD,
++            width: if width == 0 { WORD } else { width },
++            length: if width == 0 { head } else { avra_engine_packed_count(head) },
++        }
++        if width < 0 || items.length < 0 || items.ends() > self.length - WORD { fail self.broken(0) }
++        items
+     }
+ 
+     /// A list's length, or a variant's tag: the node's header word.
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 65fa2ee..343465b 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -5,6 +5,7 @@
+ //! the same still matches, and a revert finds the trace it left. A question asked again while it is worked out is a
+ //! CYCLE: each question on it answers the cycle value it declares, whichever was asked first, or the cycle is a defect.
+ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, Saved, saved_at, viewed}
++use @std.engine.graph.{EngineGraph}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.store.{EnginePath, EnginePlaced, EngineStore, memory_store}
+ use @std.io.{env}
+@@ -97,7 +98,8 @@ export type Engine = {
+     store: dyn EngineStore,
+     id: int = engine_minted(),
+     definitions: Cell<Map<string, EngineDefinition>>,
+-    held: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// What is held, what read what, and what a move has put in doubt.
++    graph: Cell<EngineGraph> = Cell.new(EngineGraph {}),
+     /// The blobs kept beside each answer held since this process took it up.
+     beside: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
+     frames: Cell<List<EngineFrame>> = Cell.new([]),
+@@ -121,13 +123,6 @@ export type Engine = {
+     places: Cell<Map<string, string>> = Cell.new({}),
+     pins: Cell<Map<string, string>> = Cell.new({}),
+     stamped: Cell<Map<EngineHash, EngineStamped>> = Cell.new({}),
+-    /// Each question's readers, by its spelled key: the reverse index of reads, each list written in place.
+-    readers: Cell<Map<EngineHash, Cell<List<EngineHash>>>> = Cell.new({}),
+-    /// Each read the reverse index holds: learned once.
+-    edges: Cell<Map<EngineEdge, bool>> = Cell.new({}),
+-    /// The frontier this process resumed, read where it lies; and each key it held that this process let go of.
+-    laid: Cell<EngineLaid?> = Cell.new(null),
+-    unlaid: Cell<Map<EngineHash, bool>> = Cell.new({}),
+     set_inputs: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+     /// Each engine a question here has read through, its id by its identity: asked again, through `reading()`, whether
+     /// what was read still holds.
+@@ -278,7 +273,7 @@ impl Engine {
+     /// makes of its query's own.
+     fn answered_by(q: EngineQuestion, under: fn(EngineDefinition) -> EngineDefinition) -> EngineHash {
+         let key = q.key()
+-        let held = self.held_answer(key)
++        let held = self.held_now(key)
+         if held != null && self.store.contains(held!) { return held! }
+         let checked = self.checking.get().find_index(it.key == key)
+         if checked != null { return self.met_again(q, self.checked_route(checked!)).answer }
+@@ -301,7 +296,6 @@ impl Engine {
+         if self.cycled.get().contains(key) || self.under_head() { return trace.answer }
+         self.owned(key, trace.rows)
+         self.asks_learned(key, trace.reads.map(it.question))
+-        self.reads_learned(key, trace.reads)
+         if definition.input {
+             self
+                 .stamped
+@@ -314,7 +308,7 @@ impl Engine {
+                     },
+                 )
+         }
+-        self.held.put(key, trace.answer)
++        self.graph.get().answer_learned(key, trace.answer, trace.reads)
+         self.beside.put(key, trace.kept)
+         trace.answer
+     }
+@@ -323,7 +317,7 @@ impl Engine {
+     /// what it saw. Nothing is worked out but the reads the check asks.
+     fn stands(q: EngineQuestion) -> bool {
+         let key = q.key()
+-        let held = self.held_answer(key)
++        let held = self.held_now(key)
+         if held != null && self.store.contains(held!) { return true }
+         let definition? = self.defining(q) else { return false }
+         self
+@@ -358,13 +352,17 @@ impl Engine {
+     /// The hash the question known as `key` answers now — a set input its value — none for one this engine can't ask
+     /// again: a query it doesn't know, or one whose code moved, so what it was asked is never read in another shape.
+     fn current(key: EngineHash) -> EngineHash? {
+-        let held? = self.held_answer(key) ?? self.set_inputs.get().get(key) else {
+-            let through = self.through_at(key)
+-            if through != null { return self.partner(through!.engine)?.current(through!.question) }
+-            let q? = EngineQuestion.from_saved(self.store.blob(key)?) else { return null }
+-            return if self.defining(q) != null { self.answer_of(q) } else { null }
++        let held = self.held_now(key)
++        if held != null { return held }
++        let set = self.set_inputs.get().get(key)
++        if set != null {
++            self.graph.get().answer_learned(key, set!, [])
++            return set
+         }
+-        held
++        let through = self.through_at(key)
++        if through != null { return self.partner(through!.engine)?.current(through!.question) }
++        let q? = EngineQuestion.from_saved(self.store.blob(key)?) else { return null }
++        if self.defining(q) != null { self.answer_of(q) } else { null }
+     }
+ 
+     /// `q` run under `definition`, its answer and its new trace kept; the trace answers. A question on a cycle answers
+@@ -548,7 +546,7 @@ impl Engine {
+     fn lost_let_go() {
+         self
+             .let_go(
+-                [k for k, a in self.every_held() if !self.traces_of(k).newest.any((t) -> t.answer == a && self.unbroken(t))],
++                [h.key for h in self.every_held() if !self.traces_of(h.key).newest.any((t) -> t.answer == h.answer && self.unbroken(t))],
+             )
+     }
+ 
+@@ -569,28 +567,19 @@ impl Engine {
+     /// Whether `q` was never worked out where this engine looks: no answer held, and no trace kept in its store.
+     fn unworked(q: EngineQuestion) -> bool { self.held_answer(q.key()) == null && self.store.named(traces_key(q.key())) == null }
+ 
+-    fn held_answer(key: EngineHash) -> EngineHash? {
+-        let mine = self.held.get().get(key)
+-        if mine != null || self.unlaid.get().has(key) { return mine }
+-        self.laid.get()?.answer(key)
+-    }
++    /// What the question known as `key` answers, where it stands: a suspect answers nothing until it is settled.
++    fn held_answer(key: EngineHash) -> EngineHash? { self.graph.get().answer_of(key) }
+ 
+-    /// Every answer held: this process's, and what the frontier it resumed held that it did not let go of.
+-    fn every_held() -> Map<EngineHash, EngineHash> {
+-        mut all: Map<EngineHash, EngineHash> = {}
+-        for h in self.laid.get()?.every_held() ?? [] { if !self.unlaid.get().has(h.key) { all.set(h.key, h.answer) } }
+-        for k, a in self.held.get() { all.set(k, a) }
+-        all
+-    }
++    /// Every answer held, standing or suspect.
++    fn every_held() -> List<EngineHeld> { held_in(self.graph.get()) }
+ 
+-    /// What `gone` names let go of: held no more, here or in the frontier resumed.
++    /// The questions known as `gone` no longer held: asked again, each is answered by its traces or worked out.
+     fn let_go(gone: List<EngineHash>) {
+-        mut going: Map<EngineHash, bool> = {}
++        let graph = self.graph.get()
+         for k in gone {
+-            going.set(k, true)
+-            self.unlaid.put(k, true)
++            let place = graph.place_of(k)
++            if place != null { let _ = graph.gone.put(place!) }
+         }
+-        self.held.set(self.held.get().filter((e) -> !going.has(e.key)))
+     }
+ 
+     /// The queries this process worked out, in order: what a person is shown.
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 4dd2e4d..6746aa8 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -1,5 +1,5 @@
+ //! THE FRONTIER: what an engine held when it closed, so the next process starts where it stopped. It is every answer
+-//! held, the reverse index of reads, and the stamp each input was read under. Resuming stats each stamped input once
++//! held, the graph of reads, and the stamp each input was read under. Resuming stats each stamped input once
+ //! and lets go of what read the ones that moved; an input nothing stamped is asked again, and moves only where its
+ //! answer did. Nothing else is asked, so a run where nothing changed is one stat pass. A frontier keeps only what its
+ //! process changed over the one it resumed, resting on that one's base, until the change outgrows a share of it.
+@@ -10,7 +10,8 @@
+ //! marked before anything more goes. So an answer a kept frontier or a standing build holds never loses a blob it names,
+ //! and no build waits for a compaction longer than one such step. An answer whose blob is gone all the same — a file
+ //! removed by hand — is let go where it is missed (`placed`), so it is asked again.
+-use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
++use @std.engine.encoding.{Encoded}
++use @std.engine.graph.{EngineGraph, EngineOver, graph_over, laid_columns}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.io.{is_dir}
+ use @std.time.{now_ms}
+@@ -20,20 +21,17 @@ use @std.time.{now_ms}
+ @Encoded
+ export type EngineStamped = { key: EngineHash, stamp: int?, pin: string? = null }
+ 
+-@Encoded
++/// An answer held of a question.
+ type EngineHeld = { key: EngineHash, answer: EngineHash }
+ 
+-@Encoded
+-type EngineReaders = { read: EngineHash, by: List<EngineHash> }
+-
++/// The columns a graph was laid in, and what its process knew over them: a graph laid anew has nothing over it but its
++/// suspects.
+ @Encoded
+ type EngineFrontier = {
+-    held: List<EngineHeld>,
+-    readers: List<EngineReaders>,
++    columns: EngineHash,
++    over: EngineOver,
+     inputs: List<EngineStamped>,
+     places: List<EnginePlacement> = [],
+-    base: EngineHash? = null,
+-    gone: List<EngineHash> = [],
+ }
+ 
+ /// A package and the directory it lay in.
+@@ -62,68 +60,8 @@ type EngineCompacted = { octets: int }
+ @Encoded
+ type EngineKeeper = { root: string? = null, kept_ms: int }
+ 
+-/// A frontier read where it lies: its held answers and its readers, each list ascending by its key's high word, a key
+-/// found by halving — what a resumed process never asks of it is never read.
+-export type EngineLaid = { held: EngineView, readers: EngineView, blob: EngineHash? = null }
+-
+-impl EngineLaid {
+-    /// The answer the frontier held for `key`, or none.
+-    fn answer(key: EngineHash) -> EngineHash? {
+-        let at? = laid_at(self.held, key) else { return null }
+-        item_read(self.held, at, (v) -> EngineHeld.answer_in(v)).ok()
+-    }
+-
+-    /// The questions the frontier knew read `key`.
+-    fn readers_of(key: EngineHash) -> List<EngineHash> {
+-        let at? = laid_at(self.readers, key) else { return [] }
+-        item_read(self.readers, at, (v) -> EngineReaders.by_in(v)).ok() ?? []
+-    }
+-
+-    /// Every answer the frontier held.
+-    fn every_held() -> List<EngineHeld> { laid_items(self.held, (v) -> EngineHeld.viewed_as(v)) }
+-
+-    /// Every reader the frontier knew, by what it read.
+-    fn every_reader() -> List<EngineReaders> { laid_items(self.readers, (v) -> EngineReaders.viewed_as(v)) }
+-
+-    /// The frontier, known as kept under `blob`.
+-    fn with_blob(blob: EngineHash) -> EngineLaid { self with { blob: blob } }
+-
+-    /// How many answers the frontier held.
+-    fn size() -> int { self.held.header().ok() ?? 0 }
+-}
+-
+-/// Where `key` lies in `items`, records ascending by the high word of their first field: the first whose high word is
+-/// not below it, then onward while it matches.
+-fn laid_at(items: EngineView, key: EngineHash) -> int? {
+-    let n = items.header().ok() ?? 0
+-    mut low = 0
+-    mut high = n
+-    while low < high {
+-        let mid = (low + high) / 2
+-        let k? = key_at(items, mid) else { return null }
+-        if k.high < key.high { low = mid + 1 } else { high = mid }
+-    }
+-    for i in low..n {
+-        let k? = key_at(items, i) else { return null }
+-        if k.high != key.high { return null }
+-        if k == key { return i }
+-    }
+-    null
+-}
+-
+-/// The key of record `i` of `items`: its first field.
+-fn key_at(items: EngineView, i: int) -> EngineHash? { item_read(items, i, (v) -> EngineHash.viewed_as(v.child(0)?)).ok() }
+-
+-/// Each record of `items`, read by `read`; one that reads broken is left out.
+-fn laid_items<T>(items: EngineView, read: fn(EngineView) -> Result<T, EngineBroken>) -> List<T> {
+-    [r! for i in 0..items.header().ok() ?? 0 for r in [item_read(items, i, read).ok()] if r != null]
+-}
+-
+-/// Record `i` of `items`, read by `read`.
+-fn item_read<T>(items: EngineView, i: int, read: fn(EngineView) -> Result<T, EngineBroken>) -> Result<
+-    T,
+-    EngineBroken,
+-> { read(items.child(i + 1)?) }
++/// Every answer `graph` holds.
++fn held_in(graph: EngineGraph) -> List<EngineHeld> { [EngineHeld { key: graph.key_at(p), answer: graph.answered_at(p)! } for p in graph.held()] }
+ 
+ impl Engine {
+     /// What this engine holds that its store keeps for the processes after this one, kept as the frontier `name` of the
+@@ -136,9 +74,9 @@ impl Engine {
+ 
+     /// What this engine holds kept as the frontier `name`, kept by the program at `root`.
+     fn kept_as(name: string, root: string?) {
+-        let frontier = self.delta() ?? self.whole()
++        let frontier = self.over_resumed() ?? self.laid_anew()
+         let now = self.store.kept(frontier.saved())
+-        if self.store.named(besides_key(now)) == null { self.besides_kept(now, frontier) }
++        self.besides_kept(now, [EngineHeld { key: self.graph.get().key_at(n.place), answer: n.answer } for n in frontier.over.learned], [])
+         let was = self.store.named(frontier_key(name))
+         if was != null && was != now { self.store.name(previous_key(name), was!) }
+         self.store.name(frontier_key(name), now)
+@@ -167,65 +105,53 @@ impl Engine {
+     /// Whether the store holds more than `OUTGROWN` times what it held after its last compaction: a compaction is owed.
+     fn outgrown() -> bool { self.store.octets() > OUTGROWN * self.compacted_octets() }
+ 
+-    /// Everything this engine holds, as a frontier standing alone.
+-    fn whole() -> EngineFrontier {
++    /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none, or
++    /// where what it knows has outgrown a share of them, so a run of edits is laid anew.
++    fn over_resumed() -> EngineFrontier? {
++        let laid? = self.graph.get().laid else { return null }
++        let over = self.graph.get().over((a) -> !self.store.held_aside(a))
++        if over.size() * OVER_SHARE > laid.count { return null }
++        self.frontier_of(laid.blob, over)
++    }
++
++    /// Everything this engine holds laid in columns anew, and what its answers kept beside them told by those columns.
++    fn laid_anew() -> EngineFrontier {
++        let folded = self.graph.get().folded((a) -> !self.store.held_aside(a))
++        let columns = self.store.kept(folded.columns.saved())
++        let before = self.graph.get().laid
++        self.besides_kept(columns, self.every_held(), if before == null { [] } else { self.besides_of(before!.blob) })
++        self.frontier_of(columns, EngineOver { suspects: folded.suspects, gone: folded.gone })
++    }
++
++    fn frontier_of(columns: EngineHash, over: EngineOver) -> EngineFrontier {
+         EngineFrontier {
+-            held: [EngineHeld { key: k, answer: a } for k, a in self.every_held() if !self.store.held_aside(a)]
+-                .sorted_by_key(it.key.high),
+-            readers: [EngineReaders { read: k, by: by } for k, by in self.every_reader()]
+-                .sorted_by_key(it.read.high),
++            columns: columns,
++            over: over,
+             inputs: self.stamped.get().values(),
+             places: self.placements(),
+         }
+     }
+ 
+-    /// What the answers of `frontier`, kept as the blob `h`, kept beside them, named by it: none where they kept nothing.
+-    fn besides_kept(h: EngineHash, frontier: EngineFrontier) {
+-        let mine = self.beside.get()
+-        let before = by_question(if frontier.base == null { self.laid_besides() } else { [] })
+-        let all = [b for e in frontier.held for b in [
+-            EngineBeside {
+-                key: e.key,
+-                answer: e.answer,
+-                kept: mine.get(e.key) ?? beside_before(before, e),
+-            },
+-        ] if !b.kept.is_empty()]
++    /// What the answers `held`, which the blob `h` tells of, kept beside them, named by it: none where they kept nothing.
++    /// `before` is what was told of each before this process took it up.
++    fn besides_kept(h: EngineHash, held: List<EngineHeld>, before: List<EngineBeside>) {
++        if self.store.named(besides_key(h)) != null { return }
++        mut told: Map<EngineHash, EngineBeside> = {}
++        for b in before { told.set(b.key, b) }
++        for k, kept in self.beside.get() {
++            let answer = self.graph.get().answer_held(k)
++            if answer != null { told.set(k, EngineBeside { key: k, answer: answer!, kept: kept }) }
++        }
++        let all = [b! for e in held for b in [told.get(e.key)] if b != null && b!.answer == e.answer && !b!.kept.is_empty()]
+         if !all.is_empty() { self.store.name(besides_key(h), self.store.kept(EngineBesides { all: all }.saved())) }
+     }
+ 
+-    /// What the answers of the frontier this process resumed kept beside them, as that frontier tells it.
+-    fn laid_besides() -> List<EngineBeside> {
+-        let blob? = self.laid.get()?.blob else { return [] }
+-        self.besides_of(blob)
+-    }
+-
+-    /// What the answers of the frontier kept as the blob `h` alone, its base's apart, kept beside them.
++    /// What the answers the blob `h` tells of kept beside them.
+     fn besides_of(h: EngineHash) -> List<EngineBeside> {
+         let saved? = self.named_blob(besides_key(h)) else { return [] }
+         EngineBesides.from_saved(saved)?.all ?? []
+     }
+ 
+-    /// What this process changed over the frontier it resumed, as a frontier resting on that one: answers that are new
+-    /// or moved, readers the base did not know, and the keys let go. None where nothing was resumed, or where the change
+-    /// has outgrown a share of its base, so a run of edits is folded into a frontier standing alone.
+-    fn delta() -> EngineFrontier? {
+-        let laid? = self.laid.get() else { return null }
+-        let base? = laid.blob else { return null }
+-        let unlaid = self.unlaid.get()
+-        let held = [EngineHeld { key: k, answer: a } for k, a in self.held.get() if !self.store.held_aside(a) && (unlaid.has(k) || laid.answer(k) != a)]
+-        let readers = [r for k, by in self.readers.get() for r in [unknown_readers(laid, k, by.get())] if !r.by.is_empty()]
+-        let gone = [k for k, _g in unlaid if !self.held.get().has(k)]
+-        if (held.length + readers.length + gone.length) * DELTA_SHARE > laid.size() { return null }
+-        EngineFrontier {
+-            held: held,
+-            readers: readers,
+-            inputs: self.stamped.get().values(),
+-            places: self.placements(),
+-            base: base,
+-            gone: gone,
+-        }
+-    }
+-
+     /// Where each package lies, as a frontier keeps it.
+     fn placements() -> List<EnginePlacement> { [EnginePlacement { package: p, dir: d } for p, d in self.places.get()] }
+ 
+@@ -242,8 +168,8 @@ impl Engine {
+         begun
+     }
+ 
+-    /// The frontier kept as `h`, read alone and let go: its blob, its base, the questions its readers name and its inputs
+-    /// marked reached, and each answer it holds marked held.
++    /// The frontier kept as `h`, read alone and let go: its blob, its columns, every question it knows marked reached, and
++    /// each answer it holds marked held.
+     fn frontier_reached(
+         h: EngineHash,
+         reached: EngineHashes,
+@@ -251,19 +177,16 @@ impl Engine {
+         held: EngineHashes,
+     ) {
+         reached.mark(h)
+-        let base = self.base_of(h)
+-        if base != null { reached.mark(base!) }
+         let f? = self.frontier_saved(h) else { return }
+-        for r in f.readers {
+-            reached.mark(r.read)
+-            for b in r.by { reached.mark(b) }
+-        }
++        reached.mark(f.columns)
+         for s in f.inputs { reached.mark(s.key) }
+-        for e in f.held { held_marked(e.key, e.answer, reached, asked, held) }
+-        for b in [h].concat(if base == null { [] } else { [base!] }) { self.besides_reached(b, reached, held) }
++        let graph? = self.graph_of(f) else { return }
++        for p in 0..graph.count() { reached.mark(graph.key_at(p)) }
++        for e in held_in(graph) { held_marked(e.key, e.answer, reached, asked, held) }
++        for b in [h, f.columns] { self.besides_reached(b, reached, held) }
+     }
+ 
+-    /// What the answers of the frontier kept as the blob `h` kept beside them marked, each still held: the name and the
++    /// What the answers the blob `h` tells of kept beside them marked, each still held: the name and the
+     /// blob that tell it, and the blobs.
+     fn besides_reached(h: EngineHash, reached: EngineHashes, held: EngineHashes) {
+         let told? = self.store.named(besides_key(h)) else { return }
+@@ -307,17 +230,14 @@ impl Engine {
+     fn frontier(name: string) -> EngineFrontier? { self.frontier_saved(self.store.named(frontier_key(name))?) }
+ 
+     /// The frontier kept as the blob `h`.
+-    fn frontier_saved(h: EngineHash) -> EngineFrontier? {
+-        let f? = EngineFrontier.from_saved(self.store.blob(h)?) else { return null }
+-        let base_blob? = f.base else { return f }
+-        let base? = EngineFrontier.from_saved(self.store.blob(base_blob)?) else { return null }
+-        mut over: Map<EngineHash, bool> = {}
+-        for k in f.held.map(it.key).concat(f.gone) { over.set(k, true) }
+-        f with { held: [h for h in base.held if !over.has(h.key)].concat(f.held), readers: base.readers.concat(f.readers), base: null, gone: [] }
+-    }
++    fn frontier_saved(h: EngineHash) -> EngineFrontier? { EngineFrontier.from_saved(self.store.blob(h)?) }
+ 
+-    /// The blob the frontier kept as `h` rests on, where it is a delta.
+-    fn base_of(h: EngineHash) -> EngineHash? { EngineFrontier.base_in(viewed(self.store.blob(h)?).ok()?).ok() ?? null }
++    /// The graph `f` keeps, its columns read where they lie; none where the store lost them.
++    fn graph_of(f: EngineFrontier) -> EngineGraph? {
++        let root? = self.store.laid(f.columns)?.ok() else { return null }
++        let laid? = laid_columns(f.columns, root).ok() else { return null }
++        graph_over(laid, f.over)
++    }
+ 
+     /// The names frontiers were kept under in this store.
+     fn frontier_names() -> List<string> {
+@@ -350,56 +270,22 @@ impl Engine {
+     /// and what read an input whose stamp moved, or that this program cannot ask, is let go.
+     fn resumed(name: string, root: string? = null) {
+         let blob? = self.store.named(frontier_key(frontier_named(name, root))) else { return }
+-        let bytes? = self.store.blob(blob) else { return }
+-        let top? = viewed(bytes).ok() else { return }
+-        let laid? = self.laid_under(blob, top) else { return }
+-        for p in EngineFrontier.places_in(top).ok() ?? [] { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
+-        let kept = EngineFrontier.inputs_in(top).ok() ?? []
+-        let asked = [self.defines(s.key) for s in kept]
+-        let inputs = [s for i, s in kept if asked[i]]
+-        self.laid.set(laid)
+-        self.changed([s.key for i, s in kept if !asked[i]])
++        let f? = self.frontier_saved(blob) else { return }
++        let graph? = self.graph_of(f) else { return }
++        self.graph.set(graph)
++        for b in self.besides_of(blob) { self.beside.put(b.key, b.kept) }
++        for p in f.places { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
++        let inputs = [i for i in f.inputs if self.defines(i.key)]
+         for s in inputs { self.stamped.put(s.key, s) }
+         let held_pins = [self.pin_spelled(p, by) for p, by in self.pins.get()]
+-        self.changed([s.key for s in inputs if told(s) && !self.still(s, held_pins)])
++        let known = self.stamped.get()
++        self.changed(
++            [s.key for s in f.inputs if !known.has(s.key) || told(s) && !self.still(s, held_pins)]
++                .concat(self.set_inputs.get().keys()),
++        )
+         let untold = inputs.filter(!told(it)).map(it.key)
+-        let before = [self.held_answer(k) for k in untold]
+         self.let_go(untold)
+-        self.changed([k for i, k in untold if self.answer_moved(k, before[i])])
+-    }
+-
+-    /// The frontier kept as the blob `blob`, read as `root`, laid where it lies: a frontier standing alone is the laid
+-    /// one, and a delta's base is, its own answers, readers and keys let go taken up over it.
+-    fn laid_under(blob: EngineHash, root: EngineView) -> EngineLaid? {
+-        let base = EngineFrontier.base_in(root).ok() ?? null
+-        if base == null { return laid_of(root).ok()?.with_blob(blob) }
+-        let base_root? = viewed(self.store.blob(base!)?).ok() else { return null }
+-        let laid? = laid_of(base_root).ok() else { return null }
+-        let delta? = EngineFrontier.viewed_as(root).ok() else { return null }
+-        for k in delta.gone { self.unlaid.put(k, true) }
+-        for h in delta.held { self.held.put(h.key, h.answer) }
+-        for b in self.besides_of(blob) { self.beside.put(b.key, b.kept) }
+-        for r in delta.readers { for b in r.by { self.reader_learned(r.read, b) } }
+-        laid.with_blob(base!)
+-    }
+-
+-    /// Whether the input known as `key`, which nothing it was stamped by tells of and which answered `before`, answers
+-    /// otherwise asked again now: asked before what read it is trusted, so only an answer that moved lets that go.
+-    fn answer_moved(key: EngineHash, before: EngineHash?) -> bool {
+-        let bytes? = self.store.blob(key) else { return true }
+-        let q? = EngineQuestion.from_saved(bytes) else { return true }
+-        before != self.answer_of(q)
+-    }
+-
+-    /// Every reader known: this process's, and the frontier's it resumed, each list holding a reader once.
+-    fn every_reader() -> Map<EngineHash, List<EngineHash>> {
+-        mut all: Map<EngineHash, List<EngineHash>> = {}
+-        for r in self.laid.get()?.every_reader() ?? [] { all.set(r.read, r.by) }
+-        for k, by in self.readers.get() {
+-            let had = all.get(k) ?? []
+-            all.set(k, had.concat(beyond(by.get(), had)))
+-        }
+-        all
++        self.changed([k for k in untold if self.current(k) == null])
+     }
+ 
+     /// Whether the input `s` is as it was: the pin it rests on still held, else its stamp unmoved.
+@@ -472,7 +358,7 @@ impl EngineCompaction {
+             self.reached.mark(k)
+             e.frontier_reached(now, self.reached, fresh, self.held)
+         }
+-        for k, a in e.every_held() { held_marked(k, a, self.reached, fresh, self.held) }
++        for h in e.every_held() { held_marked(h.key, h.answer, self.reached, fresh, self.held) }
+         self
+             .asked
+             .each(
+@@ -496,28 +382,7 @@ const OUTGROWN: int = 2
+ /// The name what the answers of the frontier kept as the blob `h` kept beside them is told under.
+ fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes()) }
+ 
+-/// Each of `all` by its question.
+-fn by_question(all: List<EngineBeside>) -> Map<EngineHash, EngineBeside> {
+-    mut out: Map<EngineHash, EngineBeside> = {}
+-    for b in all { out.set(b.key, b) }
+-    out
+-}
+-
+-/// What `before` tells the answer held as `e` kept beside it: nothing where it tells of another answer.
+-fn beside_before(before: Map<EngineHash, EngineBeside>, e: EngineHeld) -> List<EngineHash> {
+-    let b? = before.get(e.key) else { return [] }
+-    if b.answer == e.answer { b.kept } else { [] }
+-}
+-
+-fn frontier_key(name: string) -> EngineHash { hash("laid frontier ${name}".bytes()) }
+-
+-/// The frontier `root` read where it lies: its answers and its readers, each found by halving.
+-fn laid_of(root: EngineView) -> Result<EngineLaid, EngineBroken> {
+-    EngineLaid {
+-        held: EngineFrontier.held_node(root)?,
+-        readers: EngineFrontier.readers_node(root)?,
+-    }
+-}
++fn frontier_key(name: string) -> EngineHash { hash("graph frontier ${name}".bytes()) }
+ 
+ /// The frontier `name` of the program at `root`: one store serves the machine, so each program keeps its own — the name
+ /// alone where no program is named.
+@@ -527,7 +392,7 @@ fn frontier_named(name: string, root: string?) -> string {
+ }
+ 
+ /// The name the frontier kept under `name` before the last is kept under.
+-fn previous_key(name: string) -> EngineHash { hash("laid frontier before ${name}".bytes()) }
++fn previous_key(name: string) -> EngineHash { hash("graph frontier before ${name}".bytes()) }
+ 
+ /// The name who keeps the frontier `name`, and when, is kept under.
+ fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes()) }
+@@ -544,20 +409,8 @@ fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
+ /// Whether the input `s` was kept with something to tell it by: a stamp, or a pin.
+ fn told(s: EngineStamped) -> bool { s.stamp != null || s.pin != null }
+ 
+-/// How many times what a delta holds its base must hold, or the delta is folded into a frontier standing alone.
+-const DELTA_SHARE: int = 4
+-
+-/// The readers of `read` among `by` that the frontier `laid` did not know.
+-fn unknown_readers(laid: EngineLaid, read: EngineHash, by: List<EngineHash>) -> EngineReaders {
+-    EngineReaders { read: read, by: beyond(by, laid.readers_of(read)) }
+-}
+-
+-/// Each of `keys` that is none of `known`, which a table of them says.
+-fn beyond(keys: List<EngineHash>, known: List<EngineHash>) -> List<EngineHash> {
+-    mut held: Map<EngineHash, bool> = {}
+-    for k in known { held.set(k, true) }
+-    keys.filter(!held.has(it))
+-}
++/// How many times what is known over columns they must hold, or the graph is laid anew.
++const OVER_SHARE: int = 4
+ 
+ /// What a frontier or this engine holds of `key`, answering `answer`, marked: the question asked, the pair held, and
+ /// the answer reached.
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+new file mode 100644
+index 0000000..42dcb7b
+--- /dev/null
++++ b/packages/std-engine/src/graph.av
+@@ -0,0 +1,493 @@
++//! THE GRAPH OF READS. Each question an engine knows stands at a PLACE, a small int, and what it read and who read it
++//! are runs of places: so what a move touches is told by walking ints, and no answer, no trace and no question is read
++//! back to say that one still stands. The graph a process resumed lies in columns, read where they lie; what it learned
++//! since stands over them, by place.
++//! A place is in one of three states: it STANDS, its answer as good as held; it is SUSPECT, something it rests on having
++//! moved, and stands again once each of its reads does, answering as it did; or it is GONE, what it read having moved
++//! itself, so only its traces or its body answer it now. Every reader of a suspect is told already, so telling stops
++//! there. A question whose reads did not all stand, answering what it saw, when it was learned — one on a cycle, one
++//! that read through another engine — is UNSURE: touched, it is gone, for its reads alone cannot say it stands.
++use @std.engine.encoding.{EngineBroken, EngineInts, EngineView, Encoded}
++use @std.engine.hash.{EngineHash, hash_of_words}
++
++/// A graph laid in columns, an item a place: each question's key and answer, what it read, who read it, and how it was
++/// left. `by_key` is every place, ascending by its key's high word.
++@Encoded
++export type EngineColumns = {
++    key_highs: List<int>,
++    key_lows: List<int>,
++    answer_highs: List<int>,
++    answer_lows: List<int>,
++    marks: List<int>,
++    read_starts: List<int>,
++    reads: List<int>,
++    reader_starts: List<int>,
++    readers: List<int>,
++    by_key: List<int>,
++}
++
++/// How a column says a place was left: standing sure, standing unsure, or holding no answer.
++const SURE: int = 0
++
++const UNSURE: int = 1
++
++const UNHELD: int = 2
++
++/// What a process learned of one place: what it answers, the places it read where the columns do not say so already, and
++/// whether its reads alone say it stands.
++@Encoded
++export type EngineNode = { place: int, answer: EngineHash, reads: List<int>?, sure: bool }
++
++/// What a process knows over the columns it resumed: the questions new to them, in place order from where they end, each
++/// place it learned, and the places it left suspect and gone.
++@Encoded
++export type EngineOver = {
++    fresh: List<EngineHash> = [],
++    learned: List<EngineNode> = [],
++    suspects: List<int> = [],
++    gone: List<int> = [],
++}
++
++impl EngineOver {
++    /// How much it holds.
++    fn size() -> int { self.fresh.length + self.learned.length + self.suspects.length + self.gone.length }
++}
++
++/// Columns read where they lie, and the blob they were kept as.
++export type EngineLaid = {
++    blob: EngineHash,
++    count: int,
++    key_highs: EngineInts,
++    key_lows: EngineInts,
++    answer_highs: EngineInts,
++    answer_lows: EngineInts,
++    marks: EngineInts,
++    read_starts: EngineInts,
++    reads: EngineInts,
++    reader_starts: EngineInts,
++    readers: EngineInts,
++    by_key: EngineInts,
++}
++
++/// The ints of the column at `node`.
++fn column(node: Result<EngineView, EngineBroken>) -> Result<EngineInts, EngineBroken> { (node?).ints()? }
++
++/// The columns kept as `blob`, rooted at `root`, read where they lie: broken where a column is not as long as the rest
++/// make it, so a place any column names is one every column holds.
++export fn laid_columns(blob: EngineHash, root: EngineView) -> Result<EngineLaid, EngineBroken> {
++    let laid = EngineLaid {
++        blob: blob,
++        count: (column(EngineColumns.marks_node(root))?).length,
++        key_highs: column(EngineColumns.key_highs_node(root))?,
++        key_lows: column(EngineColumns.key_lows_node(root))?,
++        answer_highs: column(EngineColumns.answer_highs_node(root))?,
++        answer_lows: column(EngineColumns.answer_lows_node(root))?,
++        marks: column(EngineColumns.marks_node(root))?,
++        read_starts: column(EngineColumns.read_starts_node(root))?,
++        reads: column(EngineColumns.reads_node(root))?,
++        reader_starts: column(EngineColumns.reader_starts_node(root))?,
++        readers: column(EngineColumns.readers_node(root))?,
++        by_key: column(EngineColumns.by_key_node(root))?,
++    }
++    if !laid.fits() { fail EngineBroken { at: root.at } }
++    laid
++}
++
++impl EngineLaid {
++    /// Whether every column is as long as `count` makes it.
++    fn fits() -> bool {
++        let n = self.count
++        [self.key_highs, self.key_lows, self.answer_highs, self.answer_lows, self.by_key].all(it.length == n) &&
++            [self.read_starts, self.reader_starts].all(it.length == n + 1) &&
++            self.read_starts.at(n) == self.reads.length &&
++            self.reader_starts.at(n) == self.readers.length
++    }
++
++    fn key_at(place: int) -> EngineHash { hash_of_words(self.key_highs.at(place), self.key_lows.at(place)) }
++
++    /// What `place` answered; none where it held no answer.
++    fn answer_at(place: int) -> EngineHash? {
++        if self.marks.at(place) == UNHELD { null } else { hash_of_words(self.answer_highs.at(place), self.answer_lows.at(place)) }
++    }
++
++    /// Where the question known as `key` stands: the first place in key order whose high word is not below its own, then
++    /// onward while it matches.
++    fn place_of(key: EngineHash) -> int? {
++        mut low = 0
++        mut high = self.count
++        while low < high {
++            let mid = (low + high) / 2
++            if self.key_highs.at(self.by_key.at(mid)) < key.high { low = mid + 1 } else { high = mid }
++        }
++        while low < self.count {
++            let place = self.by_key.at(low)
++            if self.key_highs.at(place) != key.high { return null }
++            if self.key_lows.at(place) == key.low { return place }
++            low = low + 1
++        }
++        null
++    }
++}
++
++/// A set of places, a bit each, written in place.
++type EnginePlaces = { words: Cell<List<int>> = Cell.new([]) }
++
++impl EnginePlaces {
++    fn has(place: int) -> bool { place >> 6 < self.words.get().length && (self.words.get()[place >> 6] >> (place & 63)) & 1 == 1 }
++
++    /// `place` put in: whether it was out.
++    fn put(place: int) -> bool {
++        while self.words.get().length <= place >> 6 { self.words.push(0) }
++        let word = self.words.get()[place >> 6]
++        if (word >> (place & 63)) & 1 == 1 { return false }
++        self.words.set_at(place >> 6, word | (1 << (place & 63)))
++        true
++    }
++
++    /// `place` taken out.
++    fn drop(place: int) { if self.has(place) { self.words.set_at(place >> 6, self.words.get()[place >> 6] ^ (1 << (place & 63))) } }
++
++    /// Every place in, ascending.
++    fn listed() -> List<int> { [i * 64 + b for i, word in self.words.get() if word != 0 for b in 0..64 if (word >> b) & 1 == 1] }
++}
++
++/// The graph as a process knows it: the columns it resumed, and over them the questions new to them, what it learned of
++/// each place, the readers it learned, and the places suspect, gone, and being settled.
++export type EngineGraph = {
++    laid: EngineLaid? = null,
++    placed: Cell<Map<EngineHash, int>> = Cell.new({}),
++    fresh: Cell<List<EngineHash>> = Cell.new([]),
++    learned: Cell<Map<int, EngineNode>> = Cell.new({}),
++    readers: Cell<Map<int, Cell<List<int>>>> = Cell.new({}),
++    suspects: EnginePlaces = EnginePlaces {},
++    gone: EnginePlaces = EnginePlaces {},
++    settling: EnginePlaces = EnginePlaces {},
++}
++
++/// The graph `laid` as `over` stands on it.
++export fn graph_over(laid: EngineLaid, over: EngineOver) -> EngineGraph {
++    let graph = EngineGraph { laid: laid }
++    for key in over.fresh { let _ = graph.placed_at(key) }
++    for node in over.learned { graph.node_learned(node.place, node.answer, node.reads ?? graph.reads_of(node.place), node.sure) }
++    for place in over.suspects { let _ = graph.suspects.put(place) }
++    for place in over.gone { let _ = graph.gone.put(place) }
++    graph
++}
++
++impl EngineGraph {
++    /// How many places the columns hold.
++    fn laid_count() -> int { self.laid?.count ?? 0 }
++
++    /// How many places there are.
++    fn count() -> int { self.laid_count() + self.fresh.get().length }
++
++    /// Where the question known as `key` stands; none where nothing here knows it.
++    fn place_of(key: EngineHash) -> int? {
++        let fresh = self.placed.get().get(key)
++        if fresh != null { return fresh }
++        self.laid?.place_of(key)
++    }
++
++    /// Where the question known as `key` stands, given the next place where it has none.
++    fn placed_at(key: EngineHash) -> int {
++        let known = self.place_of(key)
++        if known != null { return known! }
++        let place = self.count()
++        self.placed.put(key, place)
++        self.fresh.push(key)
++        place
++    }
++
++    fn key_at(place: int) -> EngineHash {
++        let laid = self.laid_count()
++        if place < laid { self.laid!.key_at(place) } else { self.fresh.get()[place - laid] }
++    }
++
++    /// What `place` answered last, whatever its state; none where it never answered.
++    fn answered_at(place: int) -> EngineHash? {
++        let node = self.learned.get().get(place)
++        if node != null { return node!.answer }
++        if place < self.laid_count() { self.laid!.answer_at(place) } else { null }
++    }
++
++    /// Whether the reads of `place` alone say it stands.
++    fn sure_at(place: int) -> bool {
++        let node = self.learned.get().get(place)
++        if node != null { return node!.sure }
++        place < self.laid_count() && self.laid!.marks.at(place) == SURE
++    }
++
++    /// Whether `place` holds an answer, standing or suspect.
++    fn holds(place: int) -> bool { !self.gone.has(place) && self.answered_at(place) != null }
++
++    fn stands(place: int) -> bool { !self.suspects.has(place) && self.holds(place) }
++
++    /// What the question known as `key` answers, where it stands.
++    fn answer_of(key: EngineHash) -> EngineHash? {
++        let place? = self.place_of(key) else { return null }
++        if self.stands(place) { self.answered_at(place) } else { null }
++    }
++
++    /// What is held of the question known as `key`, standing or suspect.
++    fn answer_held(key: EngineHash) -> EngineHash? {
++        let place? = self.place_of(key) else { return null }
++        if self.holds(place) { self.answered_at(place) } else { null }
++    }
++
++    /// The reads of `place`, in the order it made them.
++    fn reads_of(place: int) -> List<int> {
++        let own = self.learned.get().get(place)?.reads
++        if own != null { return own! }
++        if place >= self.laid_count() { return [] }
++        let laid = self.laid!
++        [laid.reads.at(i) for i in laid.read_starts.at(place)..laid.read_starts.at(place + 1)]
++    }
++
++    /// How many reads `place` made, and its `i`th: what a walk asks, no list made.
++    fn read_count(place: int) -> int {
++        let own = self.learned.get().get(place)?.reads
++        if own != null { return own!.length }
++        if place >= self.laid_count() { return 0 }
++        self.laid!.read_starts.at(place + 1) - self.laid!.read_starts.at(place)
++    }
++
++    fn read_at(place: int, i: int) -> int {
++        let own = self.learned.get().get(place)?.reads
++        if own != null { own![i] } else { self.laid!.reads.at(self.laid!.read_starts.at(place) + i) }
++    }
++
++    /// Who read `place`, as far as anything here knows.
++    fn readers_of(place: int) -> List<int> {
++        let learned = self.readers.get().get(place)?.get() ?? []
++        if place >= self.laid_count() { return learned }
++        let laid = self.laid!
++        [laid.readers.at(i) for i in laid.reader_starts.at(place)..laid.reader_starts.at(place + 1)].concat(learned)
++    }
++
++    /// The question known as `key` answered `answer`, having read `reads`: it stands, and where it answered otherwise
++    /// before, what read it is gone.
++    fn answer_learned(key: EngineHash, answer: EngineHash, reads: List<EngineRead>) {
++        mut sure = true
++        mut places: List<int> = []
++        for r in reads {
++            let read = self.placed_at(r.question)
++            places.push(read)
++            if self.stands(read) && self.answered_at(read) == r.saw { continue }
++            sure = false
++            self.untold(read)
++        }
++        let place = self.placed_at(key)
++        let before = self.answered_at(place)
++        self.node_learned(place, answer, places, sure)
++        self.gone.drop(place)
++        self.suspects.drop(place)
++        if before != null && before != answer { self.answer_moved(place) }
++    }
++
++    /// `place` answers `answer`, having read `reads`: each read it did not make before learns its reader.
++    fn node_learned(place: int, answer: EngineHash, reads: List<int>, sure: bool) {
++        let before = self.reads_of(place)
++        let alike = before == reads
++        if !alike {
++            mut known: Map<int, bool> = {}
++            for r in before { known.set(r, true) }
++            for r in reads {
++                if known.has(r) { continue }
++                known.set(r, true)
++                self.reader_learned(r, place)
++            }
++        }
++        let own = self.learned.get().get(place)?.reads
++        self
++            .learned
++            .put(
++                place,
++                EngineNode {
++                    place: place,
++                    answer: answer,
++                    reads: if alike { own } else { reads },
++                    sure: sure,
++                },
++            )
++    }
++
++    fn reader_learned(read: int, reader: int) {
++        let known? = self.readers.get().get(read) else { return self.readers.put(read, Cell.new([reader])) }
++        known.push(reader)
++    }
++
++    /// `place` answers otherwise than it did: what read it is gone, and what read that is told.
++    fn answer_moved(place: int) {
++        for reader in self.readers_of(place) {
++            if reader == place { continue }
++            let _ = self.gone.put(reader)
++            if self.suspects.put(reader) { let _ = self.told_above([reader]) }
++        }
++    }
++
++    /// Each of `places` moved from outside: gone, and all that rests on it suspect. Answers every place told, those first.
++    fn moved(places: List<int>) -> List<int> {
++        for place in places {
++            let _ = self.gone.put(place)
++            let _ = self.suspects.put(place)
++        }
++        self.told_above(places)
++    }
++
++    /// Everything that rests on `told` made suspect, each place once, a place told before passed over with what rests on
++    /// it: every place told, `told` first.
++    fn told_above(told: List<int>) -> List<int> {
++        let laid = self.laid
++        let count = self.laid_count()
++        mut open = told
++        mut at = 0
++        while at < open.length {
++            let place = open[at]
++            at = at + 1
++            if place < count {
++                for i in laid!.reader_starts.at(place)..laid!.reader_starts.at(place + 1) {
++                    let reader = laid!.readers.at(i)
++                    if self.suspects.put(reader) { open.push(reader) }
++                }
++            }
++            for reader in self.readers.get().get(place)?.get() ?? [] { if self.suspects.put(reader) { open.push(reader) } }
++        }
++        open
++    }
++
++    /// `place`, read while it did not stand, is told of nothing: a move beneath it tells it again, and so what read it.
++    /// A suspect among what it rests on is gone, for nothing settles it by its reads any more.
++    fn untold(place: int) {
++        mut open = [place]
++        while !open.is_empty() {
++            let at = open.pop()
++            if !self.suspects.has(at) { continue }
++            self.suspects.drop(at)
++            let _ = self.gone.put(at)
++            for r in self.reads_of(at) { open.push(r) }
++        }
++    }
++
++    /// Every place that holds an answer, standing or suspect.
++    fn held() -> List<int> { [p for p in 0..self.count() if self.holds(p)] }
++
++    /// What stands over the columns, `kept` saying which answers may be kept: a place whose answer may not is gone. One
++    /// gone says what it answered last: what read it stands on that, and is told by it where the next answer is another.
++    fn over(kept: fn(EngineHash) -> bool) -> EngineOver {
++        let learned = self.learned.get().values()
++        let unkept = learned.filter(!kept(it.answer)).map(it.place)
++        EngineOver {
++            fresh: self.fresh.get(),
++            learned: [n for n in learned if self.differs(n)],
++            suspects: self.suspects.listed(),
++            gone: self.gone.listed().concat(unkept),
++        }
++    }
++
++    /// Whether `node` is other than what the columns say of its place.
++    fn differs(node: EngineNode) -> bool {
++        if node.reads != null || node.place >= self.laid_count() { return true }
++        let laid = self.laid!
++        laid.answer_at(node.place) != node.answer || node.sure != (laid.marks.at(node.place) == SURE)
++    }
++
++    /// The graph laid in columns anew, `kept` saying which answers may be kept: each place that holds one, and each it
++    /// read, numbered in DEMAND ORDER — the order each finished in when what nobody reads was asked — so a place stands
++    /// after all it read. What was suspect is suspect still, and one gone, where what read it is held, says what it
++    /// answered last.
++    fn folded(kept: fn(EngineHash) -> bool) -> EngineFolded {
++        let held = EnginePlaces {}
++        for place in self.held() { if kept(self.answered_at(place)!) { let _ = held.put(place) } }
++        let order = self.demand_order(held)
++        mut at = [-1 for _p in 0..self.count()]
++        for i, place in order { at.set(place, i) }
++        let keys = [self.key_at(p) for p in order]
++        let answers = [self.answered_at(p) for p in order]
++        let reads = [if held.has(p) { self.reads_of(p).map(at[it]) } else { [] } for p in order]
++        let down = runs_of(reads)
++        let up = runs_turned(down)
++        EngineFolded {
++            columns: EngineColumns {
++                key_highs: keys.map(it.high),
++                key_lows: keys.map(it.low),
++                answer_highs: [a?.high ?? 0 for a in answers],
++                answer_lows: [a?.low ?? 0 for a in answers],
++                marks: [if self.answered_at(p) == null { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
++                read_starts: down.starts,
++                reads: down.items,
++                reader_starts: up.starts,
++                readers: up.items,
++                by_key: [i for i in 0..order.length].sorted_by_key(keys[it].high),
++            },
++            suspects: [i for i, p in order if held.has(p) && self.suspects.has(p)],
++            gone: [i for i, p in order if !held.has(p) && self.answered_at(p) != null],
++        }
++    }
++
++    /// Each of `held` and each place it read, in the order they finish when what no other of them read is asked, in
++    /// place order, then whatever a cycle keeps from being met so.
++    fn demand_order(held: EnginePlaces) -> List<int> {
++        let all = held.listed()
++        let read = EnginePlaces {}
++        for p in all { for r in self.reads_of(p) { if r != p { let _ = read.put(r) } } }
++        let met = EnginePlaces {}
++        mut order: List<int> = []
++        for start in [p for p in all if !read.has(p)].concat(all) {
++            if !met.put(start) { continue }
++            mut asking = [start]
++            mut left = [self.reads_of(start)]
++            mut taken = [0]
++            while !asking.is_empty() {
++                let top = asking.length - 1
++                let i = taken[top]
++                if i == left[top].length {
++                    order.push(asking.pop())
++                    let _ = left.pop()
++                    let _ = taken.pop()
++                    continue
++                }
++                taken.set(top, i + 1)
++                let r = left[top][i]
++                if !met.put(r) { continue }
++                asking.push(r)
++                left.push(if held.has(r) { self.reads_of(r) } else { [] })
++                taken.push(0)
++            }
++        }
++        order
++    }
++}
++
++/// A graph laid anew, and the places suspect and gone in it.
++export type EngineFolded = { columns: EngineColumns, suspects: List<int>, gone: List<int> }
++
++/// Runs laid end to end: where each starts, the last's end after them, and every item.
++type EngineRuns = { starts: List<int>, items: List<int> }
++
++fn runs_of(runs: List<List<int>>) -> EngineRuns {
++    mut starts = [0]
++    mut items: List<int> = []
++    for run in runs {
++        for x in run { items.push(x) }
++        starts.push(items.length)
++    }
++    EngineRuns { starts: starts, items: items }
++}
++
++/// `runs` turned round: the run of `x` is each run that holds `x`, in order.
++fn runs_turned(runs: EngineRuns) -> EngineRuns {
++    let count = runs.starts.length - 1
++    mut starts = [0 for _i in 0..count + 1]
++    for x in runs.items { starts.set(x + 1, starts[x + 1] + 1) }
++    for i in 0..count { starts.set(i + 1, starts[i + 1] + starts[i]) }
++    mut filled = starts
++    mut items = [0 for _x in runs.items]
++    for run in 0..count {
++        for i in runs.starts[run]..runs.starts[run + 1] {
++            let x = runs.items[i]
++            items.set(filled[x], run)
++            filled.set(x, filled[x] + 1)
++        }
++    }
++    EngineRuns { starts: starts, items: items }
++}
+diff --git a/packages/std-engine/src/tests/answering_spec.av b/packages/std-engine/src/tests/answering_spec.av
+index 13d159a..30f22c2 100644
+--- a/packages/std-engine/src/tests/answering_spec.av
++++ b/packages/std-engine/src/tests/answering_spec.av
+@@ -2,6 +2,7 @@
+ // of it however the body ends; an answer read through another engine moves when what it read there moves; and a
+ // closed store refuses rather than answer from freed memory.
+ use @std.engine.encoding.{Encoded}
++use @std.engine.frontier.{held_in}
+ use @std.engine.hash.{hash}
+ use @std.engine.engine.{
+     Engine,
+@@ -113,7 +114,7 @@ spec "engine — answering" {
+         let _ = counted(e, "length")
+         e.kept_frontier("w")
+         let _ = removed_tree(file)
+-        same("${e.frontier("w")?.held?.length ?? -1}", "0")
++        same("${held_in(e.graph_of(e.frontier("w")!)!).length}", "0")
+     }
+     then "an answer read through another engine moves when what it read there moves" {
+         let other = worded("kiwi")
+diff --git a/packages/std-engine/src/tests/engine_spec.av b/packages/std-engine/src/tests/engine_spec.av
+index 78c702b..1c3bbf0 100644
+--- a/packages/std-engine/src/tests/engine_spec.av
++++ b/packages/std-engine/src/tests/engine_spec.av
+@@ -231,7 +231,7 @@ spec "engine — answers kept by what they read" {
+         let made = e.step("all of it", () -> reported(e, "a"))
+         let only = steps.get()[0]
+         same(
+-            "${steps.length} step, its answer the question's: ${made == reported(e, "a")}, all but its own is the questions': ${only[0] - only[1] == asked.get()}",
++            "${steps.get().length} step, its answer the question's: ${made == reported(e, "a")}, all but its own is the questions': ${only[0] - only[1] == asked.get()}",
+             "1 step, its answer the question's: true, all but its own is the questions': true",
+         )
+     }
+diff --git a/packages/std-engine/src/tests/graph_spec.av b/packages/std-engine/src/tests/graph_spec.av
+new file mode 100644
+index 0000000..2c7af41
+--- /dev/null
++++ b/packages/std-engine/src/tests/graph_spec.av
+@@ -0,0 +1,175 @@
++// The graph of reads under attack: random questions over random inputs, each reading what its last read told it to, so
++// an edit makes reads vanish and others appear. After each edit, in one process or the next, every answer is held to
++// what plain code makes it, a fresh engine's and a trace-only one's too; nothing is worked out that the fresh engine was not asked; and as much is worked
++// out as by an engine that knows only the traces.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.test.{same}
++
++@Encoded
++type Place = { i: int }
++
++@Encoded
++type Answer = { n: int }
++
++/// How a question reads: only those below it, so nothing meets itself; or any, a cycle answering alike whoever is asked
++/// first.
++enum Shape {
++    Below
++    Least
++}
++
++/// A world of `inputs` inputs and the questions over them up to `count`: what each input holds, and how often it was
++/// edited.
++type World = {
++    seed: int,
++    shape: Shape,
++    inputs: int,
++    count: int,
++    holds: Cell<List<int>>,
++    edits: Cell<List<int>>,
++    rolls: Cell<int> = Cell.new(0),
++}
++
++/// A number below `most`, made of `xs` alone.
++fn mixed(xs: List<int>, most: int) -> int {
++    let h = xs.fold(88172645463325252, (h, x) -> (h ^ x).wrapping_mul(1099511628211) ^ (h >> 29))
++    ((h ^ (h >> 32)) & 1073741823) % most
++}
++
++fn question(i: int, input: bool) -> EngineQuestion { EngineQuestion { query: if input { "input" } else { "node" }, code: "1", arguments: Place { i: i }.saved() } }
++
++impl World {
++    /// The next of this world's rolls, below `most`.
++    fn roll(most: int) -> int {
++        self.rolls.set(self.rolls.get() + 1)
++        mixed([self.seed, self.rolls.get(), 7], most)
++    }
++
++    fn asking(i: int) -> EngineQuestion { question(i, i < self.inputs) }
++
++    fn asked(e: Engine, i: int) -> int { Answer.from_saved(e.asked(self.asking(i)))!.n }
++
++    /// What question `i` answers: each read chosen by what the one before answered.
++    fn below(e: Engine, i: int) -> int {
++        mut so_far = i
++        for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + self.asked(e, mixed([self.seed, i, s, so_far % 3], i)) + 1) % 1000003 }
++        so_far % 3
++    }
++
++    /// What question `i` answers where any reads any: whether one it reaches holds 1.
++    fn least(e: Engine, i: int) -> int {
++        if (0..1 + mixed([self.seed, i], 3)).any((k) -> self.asked(e, mixed([self.seed, i, k], self.count)) == 1) { 1 } else { 0 }
++    }
++
++    fn definitions() -> List<EngineDefinition> {
++        let cycles = self.shape is .Least
++        [
++            EngineDefinition {
++                query: "input",
++                code: "1",
++                input: true,
++                run: (_e, a) -> Answer { n: self.holds.get()[Place.from_saved(a)!.i] }.saved(),
++                stamp: (_e, a) -> {
++                    let i = Place.from_saved(a)!.i
++                    if i % 3 == 0 { null } else { self.edits.get()[i] }
++                },
++            },
++            EngineDefinition {
++                query: "node",
++                code: "1",
++                input: false,
++                run: (e, a) -> {
++                    let i = Place.from_saved(a)!.i
++                    Answer { n: if cycles { self.least(e, i) } else { self.below(e, i) } }.saved()
++                },
++                cycle: (_e, _a) -> if cycles { Answer { n: 0 }.saved() } else { null },
++                fixpoint: cycles,
++            },
++        ]
++    }
++
++    /// What every question answers, worked out with no engine: each below from those under it; on cycles, from all 0
++    /// until nothing grows.
++    fn truths() -> List<int> {
++        mut out = [if i < self.inputs { self.holds.get()[i] } else { 0 } for i in 0..self.count]
++        if self.shape is .Below {
++            for i in self.inputs..self.count {
++                mut so_far = i
++                for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + out[mixed([self.seed, i, s, so_far % 3], i)] + 1) % 1000003 }
++                out.set(i, so_far % 3)
++            }
++            return out
++        }
++        for _turn in 0..self.count {
++            for i in self.inputs..self.count {
++                if (0..1 + mixed([self.seed, i], 3)).any((k) -> out[mixed([self.seed, i, k], self.count)] == 1) { out.set(i, 1) }
++            }
++        }
++        out
++    }
++
++    /// Input `i` edited, to what it held or otherwise.
++    fn edited(i: int) {
++        self.holds.set_at(i, self.roll(if self.shape is .Least { 2 } else { 3 }))
++        self.edits.set_at(i, self.edits.get()[i] + 1)
++    }
++}
++
++/// `s`'s blobs and names, apart from it.
++fn copied(s: EngineMemoryStore) -> EngineMemoryStore { EngineMemoryStore { blobs: Cell.new(s.blobs.get()), names: Cell.new(s.names.get()) } }
++
++/// The questions `e` worked out since `from`, inputs apart, each spelled.
++fn worked_since(e: Engine, from: int) -> List<string> { ["${Place.from_saved(r.arguments)!.i}" for r in e.done.get().drop(from) if r.query == "node"] }
++
++/// What goes wrong over `turns` edits of the world `seed` makes: the first fault, spelled; none where nothing does.
++fn fault(seed: int, shape: Shape, turns: int) -> string? {
++    let inputs = 2 + seed % 5
++    let w = World {
++        seed: seed,
++        shape: shape,
++        inputs: inputs,
++        count: inputs + 5 + seed % 40,
++        holds: Cell.new([0 for _i in 0..inputs]),
++        edits: Cell.new([0 for _i in 0..inputs]),
++    }
++    let store = memory_store()
++    mut e = Engine.opened(store, w.definitions())
++    for turn in 0..turns {
++        let edited = [w.roll(inputs) for _k in 0..w.roll(3)]
++        for i in edited { w.edited(i) }
++        let next = w.roll(2) == 0
++        if next {
++            e.kept_frontier("w")
++            e = Engine.opened(store, w.definitions())
++            e.resumed("w")
++        } else {
++            e.changed([w.asking(i).key() for i in edited])
++        }
++        let fresh = Engine.opened(memory_store(), w.definitions())
++        let traced = Engine.opened(copied(store), w.definitions())
++        let from = e.done.get().length
++        let truths = w.truths()
++        for _k in 0..1 + w.roll(3) {
++            let i = inputs + w.roll(w.count - inputs)
++            let told = [w.asked(x, i) for x in [e, fresh, traced]]
++            if told.any(it != truths[i]) { return "seed ${seed} turn ${turn}: ${i} is ${truths[i]}, answered ${told[0]}, afresh ${told[1]}, by traces ${told[2]}" }
++        }
++        let mine = worked_since(e, from)
++        let asked = worked_since(fresh, 0)
++        let extra = [q for q in mine if !asked.contains(q)]
++        if !extra.is_empty() { return "seed ${seed} turn ${turn}: ${extra.join(" ")} worked out, never asked" }
++        let by_traces = worked_since(traced, 0)
++        if shape is .Below && mine.length > by_traces.length { return "seed ${seed} turn ${turn}: worked ${mine.join(" ")}, by traces ${by_traces.join(" ")}" }
++    }
++    null
++}
++
++/// The first three faults of `count` worlds of `shape`.
++fn faults(shape: Shape, count: int) -> string { [f! for seed in 0..count for f in [fault(seed, shape, 12)] if f != null].take(3).join("; ") }
++
++spec "the graph of reads, under random edits" {
++    then "questions whose reads appear and vanish answer as afresh, none worked out unasked, none worked out twice over" { same(faults(Shape.Below, 40), "") }
++    then "questions on cycles, solved least, answer as afresh, none worked out unasked" { same(faults(Shape.Least, 40), "") }
++}
+diff --git a/packages/std-engine/src/tests/laid_spec.av b/packages/std-engine/src/tests/laid_spec.av
+index e4916ef..a754691 100644
+--- a/packages/std-engine/src/tests/laid_spec.av
++++ b/packages/std-engine/src/tests/laid_spec.av
+@@ -1,7 +1,8 @@
+-// A resumed frontier is read where it lies: a held answer is found by halving its sorted list, and a reader edge it
++// A resumed frontier is read where it lies: a held answer is found by halving its keys' order, and a reader it
+ // knew lets go of what read an input that moved. Each "process" is a fresh engine over one store.
+ use @std.engine.encoding.{Encoded, viewed}
+-use @std.engine.frontier.{EngineFrontier, EngineHeld, EngineLaid, laid_of}
++use @std.engine.frontier.{EngineFrontier, EngineHeld}
++use @std.engine.graph.{EngineGraph, EngineLaid, laid_columns}
+ use @std.engine.hash.{hash, hash_of_words}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine}
+ use @std.engine.files.{EnginePlace, file_text}
+@@ -100,16 +101,18 @@ spec "the prelude's sorted_by_key and ok" {
+     }
+ }
+ 
+-/// A frontier of `held` alone, read where it lies; none where its bytes do not read.
++/// The columns of `held` alone, `cut` octets short, read where they lie; none where they do not read.
+ fn laid_held(held: List<EngineHeld>, cut: int = 0) -> EngineLaid? {
+-    let bytes = EngineFrontier { held: held, readers: [], inputs: [] }.saved()
+-    laid_of(viewed(bytes.slice(0, bytes.length - cut)).ok()?).ok()
++    let graph = EngineGraph {}
++    for h in held { graph.answer_learned(h.key, h.answer, []) }
++    let bytes = graph.folded((_a) -> true).columns.saved()
++    laid_columns(hash(bytes), viewed(bytes.slice(0, bytes.length - cut)).ok()?).ok()
+ }
+ 
+ /// The answer `laid` holds for the key (high, low), spelled; "none" where it holds none.
+ fn found(laid: EngineLaid, high: int, low: int) -> string {
+-    let a? = laid.answer(hash_of_words(high, low)) else { return "none" }
+-    "${a.high}"
++    let place? = laid.place_of(hash_of_words(high, low)) else { return "none" }
++    "${laid.answer_at(place)?.high ?? -1}"
+ }
+ 
+ spec "a laid frontier under attack" {
+@@ -138,13 +141,12 @@ spec "a laid frontier under attack" {
+     }
+     then "an empty frontier holds nothing and reads no reader" {
+         let laid = laid_held([])!
+-        same("${found(laid, 1, 1)} ${laid.readers_of(hash_of_words(1, 1)).length}", "none 0")
++        same("${found(laid, 1, 1)} ${laid.readers.length}", "none 0")
+     }
+     then "a frontier cut short reads as none or as answers, never a trap" {
+         let held = [EngineHeld { key: hash_of_words(1, 1), answer: hash_of_words(7, 0) }]
+-        let cuts = [8, 16, 24, 40]
+-            .map((c) -> laid_held(held, c)?.answer(hash_of_words(1, 1)) == null)
+-        same("${cuts.length}", "4")
++        let read = [8, 16, 24, 40].map((c) -> laid_held(held, c)).filter(it != null)
++        same("${read.map(found(it!, 1, 1)).all(it == "none" || it == "7")}", "true")
+     }
+     then "a process that asked nothing keeps a frontier the next resumes" {
+         let dir = EnginePath("${run_base()}/empty")
+@@ -279,17 +281,17 @@ spec "an input nothing stamps, resumed" {
+     }
+ }
+ 
+-/// Whether the frontier `w` kept in the store at `dir` rests on another, and how many answers it holds itself.
++/// Whether the frontier `w` kept in the store at `dir` holds anything over its columns, and how many answers.
+ fn kept_shape(dir: EnginePath) -> string {
+     let store = disk_store(dir)
+     let e = Engine.opened(store, definitions())
+-    let f = EngineFrontier.from_saved(e.named_blob(hash("laid frontier w".bytes()))!)!
++    let f = EngineFrontier.from_saved(e.named_blob(hash("graph frontier w".bytes()))!)!
+     store.closed()
+-    "${if f.base != null { "delta" } else { "whole" }} ${f.held.length}"
++    "${if f.over.size() > 0 { "over" } else { "anew" }} ${f.over.learned.length}"
+ }
+ 
+ spec "a frontier keeps what a process changed over the one it resumed" {
+-    then "a process that moved a tenth keeps a delta, the next resumes it whole, and a process that moved most folds it" {
++    then "a process that moved a tenth keeps what it moved over the columns it resumed, the next resumes both, and a process that moved most lays it anew" {
+         let dir = EnginePath("${run_base()}/delta")
+         let _ = ran(dir, "a")
+         let first = kept_shape(dir)
+@@ -300,7 +302,7 @@ spec "a frontier keeps what a process changed over the one it resumed" {
+         let _ = removed_tree(run_base())
+         same(
+             "${first} | ${moved} | ${after_move} | ${resumed} | ${again}",
+-            "whole 101 | 10 worked; 0:b 7 90:b | delta 11 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
++            "anew 0 | 10 worked; 0:b 7 90:b | over 11 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
+         )
+     }
+ }
+@@ -320,7 +322,7 @@ fn set_only(dir: EnginePath, words: string) -> string {
+ /// How many answers `e` holds, laid or its own, and a sum over their keys and answers.
+ fn held_spelled(e: Engine) -> string {
+     let held = e.every_held()
+-    "${held.length} ${[k.high % 1000003 + a.high % 1000003 for k, a in held].sum()}"
++    "${held.length} ${[h.key.high % 1000003 + h.answer.high % 1000003 for h in held].sum()}"
+ }
+ 
+ /// Every answer a process resuming the store at `dir` holds before it asks anything, spelled as `held_spelled` does.
+@@ -343,7 +345,7 @@ fn compacted_in(dir: EnginePath) -> int {
+     went
+ }
+ 
+-spec "a delta frontier under attack" {
++spec "a frontier over the columns it resumed, under attack" {
+     then "what a process let go of and never asked again is not answered from the base by the next" {
+         let dir = EnginePath("${run_base()}/gone")
+         let _ = ran(dir, "a")
+@@ -353,7 +355,7 @@ spec "a delta frontier under attack" {
+         let _ = removed_tree(run_base())
+         same("${resumed == kept} ${next}", "true 10 worked; 0:b 7 90:b")
+     }
+-    then "a store compacted under a delta keeps its base though no name reaches it, and the next process works out nothing" {
++    then "a store compacted keeps the columns a frontier rests on though no name reaches them, and the next process works out nothing" {
+         let dir = EnginePath("${run_base()}/compacted")
+         let _ = ran(dir, "a")
+         let _ = ran(dir, "b")
+@@ -362,9 +364,9 @@ spec "a delta frontier under attack" {
+         let went = compacted_in(dir)
+         let next = ran(dir, "c")
+         let _ = removed_tree(run_base())
+-        same("${shape.split(" ")[0]} ${went > 0} | ${next}", "delta true | 0 worked; 0:c 7 90:c")
++        same("${shape.split(" ")[0]} ${went > 0} | ${next}", "over true | 0 worked; 0:c 7 90:c")
+     }
+-    then "a delta read back over its base answers each moved key from the delta and the rest from the base" {
++    then "a frontier read back over its columns answers each moved key from what moved and the rest from the columns" {
+         let dir = EnginePath("${run_base()}/layered")
+         let _ = ran(dir, "a")
+         let _ = ran(dir, "b")
+@@ -372,6 +374,6 @@ spec "a delta frontier under attack" {
+         let shape = kept_shape(dir)
+         let next = ran(dir, "b")
+         let _ = removed_tree(run_base())
+-        same("${shape.split(" ")[0]} | ${next}", "delta | 0 worked; 0:b 7 90:b")
++        same("${shape.split(" ")[0]} | ${next}", "over | 0 worked; 0:b 7 90:b")
+     }
+ }
+diff --git a/packages/std-engine/src/tests/rows_spec.av b/packages/std-engine/src/tests/rows_spec.av
+index 27dab35..3c8c7a4 100644
+--- a/packages/std-engine/src/tests/rows_spec.av
++++ b/packages/std-engine/src/tests/rows_spec.av
+@@ -80,11 +80,11 @@ spec "rows — a cascade at scale" {
+             e.owned(k, [row("r")])
+             e.owned(owner("g${i}"), [row("g")])
+             e.asks_learned(k, [owner("g${i}")])
+-            e.held.put(k, owner("answer"))
+-            e.held.put(owner("g${i}"), owner("answer"))
++            e.graph.get().answer_learned(k, owner("answer"), [])
++            e.graph.get().answer_learned(owner("g${i}"), owner("answer"), [])
+         }
+         e.asks_learned(owner("p"), kids)
+         e.asks_learned(owner("p"), [])
+-        same("${rows(e)}${e.held.get().length}", "0")
++        same("${rows(e)}${e.every_held().length}", "0")
+     }
+ }
+diff --git a/packages/std-engine/src/verify.av b/packages/std-engine/src/verify.av
+index 3ed35c3..93f38e1 100644
+--- a/packages/std-engine/src/verify.av
++++ b/packages/std-engine/src/verify.av
+@@ -1,8 +1,8 @@
+-//! DIRTY UP, VERIFY DOWN. An engine that stays up is told when an input changes, and lets go of what may have moved:
+-//! the input, every question that read it, and theirs, by the reverse index of reads; nothing else is looked at.
+-//! The next ask of a question let go checks its traces as ever, so a read that answers the same stops the ripple.
++//! TOLD UP, SETTLED DOWN. An engine is told when an input changes: the input is gone, and everything that rests on it is
++//! suspect, by the graph of reads alone. A suspect asked again is settled by its own reads, in the order it made them:
++//! each settled first, one that is gone asked, and where every one answers as it did the suspect stands, nothing of it
++//! read back. The first that answers otherwise ends it, so a question whose read vanished is never asked.
+ use @std.engine.hash.{EngineHash}
+-use @std.graph.{reach}
+ 
+ impl Engine {
+     /// The input `q` set to `value` from outside, as an editor sets a buffer: it answers `value` until it is unset. Set to
+@@ -23,32 +23,53 @@ impl Engine {
+     /// The questions known as `keys` changed: each, and everything that read it, let go — here, and in each engine that
+     /// read through this one.
+     fn changed(keys: List<EngineHash>) {
+-        let gone = reach(keys, (k) -> self.readers_known(k))
+-        self.let_go(gone.keys())
++        let graph = self.graph.get()
++        let told = graph.moved([p! for k in keys for p in [graph.place_of(k)] if p != null])
++        if told.is_empty() || self.watchers.get().is_empty() { return }
++        let gone = [graph.key_at(p) for p in told]
+         let named = self.identity()
+         for id in self.watchers.get() {
+             let watcher? = engine_reading(id) else { continue }
+-            watcher.through_moved(named, gone.keys())
++            watcher.through_moved(named, gone)
+         }
+     }
+ 
+-    /// Every question known to have read the question known as `k`.
++    /// Every question known to have read the question known as `k`, each once.
+     fn readers_known(k: EngineHash) -> List<EngineHash> {
+-        (self.readers.get().get(k)?.get() ?? []).concat(self.laid.get()?.readers_of(k) ?? [])
++        let graph = self.graph.get()
++        let place? = graph.place_of(k) else { return [] }
++        mut readers: Map<int, bool> = {}
++        for r in graph.readers_of(place) { readers.set(r, true) }
++        [graph.key_at(p) for p in readers.keys()]
+     }
+ 
+-    /// `reader` read each of `reads`: the reverse index learns it.
+-    fn reads_learned(reader: EngineHash, reads: List<EngineRead>) { for r in reads { self.reader_learned(r.question, reader) } }
++    /// What the question known as `key` answers, a suspect settled first; none where its reads alone do not say.
++    fn held_now(key: EngineHash) -> EngineHash? {
++        let graph = self.graph.get()
++        let place? = graph.place_of(key) else { return null }
++        if self.settled_at(place) { graph.answered_at(place) } else { null }
++    }
+ 
+-    /// `reader` read the question known as `read`: learned once, its list grown in place.
+-    fn reader_learned(read: EngineHash, reader: EngineHash) {
+-        let edge = EngineEdge { read: read, reader: reader }
+-        if self.edges.get().has(edge) { return }
+-        self.edges.put(edge, true)
+-        let known? = self.readers.get().get(read) else { return self.readers.put(read, Cell.new([reader])) }
+-        known.push(reader)
++    /// Whether `place` stands, settled by its reads where it is suspect: each, in order, settled or asked, until one
++    /// answers otherwise than it did. One met again while it is settled is on a cycle, which its traces answer for.
++    fn settled_at(place: int) -> bool {
++        let graph = self.graph.get()
++        if !graph.suspects.has(place) || !graph.holds(place) { return graph.holds(place) }
++        if !graph.sure_at(place) {
++            let _ = graph.gone.put(place)
++            return false
++        }
++        if !graph.settling.put(place) { return false }
++        defer graph.settling.drop(place)
++        for i in 0..graph.read_count(place) {
++            let read = graph.read_at(place, i)
++            if !self.settled_at(read) {
++                let _ = self.current(graph.key_at(read))
++                if !graph.stands(read) { let _ = graph.gone.put(place) }
++            }
++            if !graph.suspects.has(place) || graph.gone.has(place) { return graph.stands(place) }
++        }
++        graph.suspects.drop(place)
++        true
+     }
+ }
+-
+-/// A read the reverse index holds: the question read, and its reader.
+-type EngineEdge = { read: EngineHash, reader: EngineHash }

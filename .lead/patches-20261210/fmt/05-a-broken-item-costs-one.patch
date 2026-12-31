@@ -1,0 +1,226 @@
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 08160a2..9f0b983 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -1952,19 +1952,23 @@ impl AvraPackage {
+     /// value's, typed in its own definition — none where no const of that name is declared so.
+     @question
+     fn unwritten(name: string, parts: List<AvraPart>) -> AvraScheme? {
+-        let declaring = (self.by_name(parts).get(name) ?? []).map(it.file)
+-        for at in [f for i, f in declaring if declaring.index_of(f) == i] {
+-            let pieces = self.pieces(at)
+-            for i, faces in self.item_faces(at) {
+-                if !faces
+-                    .any((f) -> f.declared.kind == AvraItemKind.Const && f.declared.name == name) { continue }
+-                let text = self.piece_text(at, pieces[i])
+-                if unwritten_const(self.item_tree(text, self.words(at)), name) == null { return null }
+-                let typed = self
+-                    .typed_reading(at, [text], self.names_read(at, [text]).filter(it != name))
+-                let node? = unwritten_const(typed.meant.tree, name) else { continue }
+-                return AvraScheme { ty: typed.typed.type_at(node), names: [] }
+-            }
++        let const_named = AvraDeclared { kind: AvraItemKind.Const, name: name }
++        let faces = (self.by_name(parts).get(name) ?? [])
++            .filter((a) -> self.placed(a.file).faces[a.at].declared == const_named)
++        for at in faces.map(it.file).distinct_by(it.shown()) {
++            let text = self
++                .definition_texts(
++                    AvraDefiner {
++                        package: self.name,
++                        file: at,
++                        item: AvraItemName { declared: const_named, nth: 0 },
++                    },
++                )[0]
++            if unwritten_const(self.item_tree(text, self.words(at)), name) == null { return null }
++            let typed = self
++                .typed_reading(at, [text], self.names_read(at, [text]).filter(it != name))
++            let node? = unwritten_const(typed.meant.tree, name) else { continue }
++            return AvraScheme { ty: typed.typed.type_at(node), names: [] }
+         }
+         null
+     }
+diff --git a/packages/std-avra/src/tests/cut_spec.av b/packages/std-avra/src/tests/cut_spec.av
+index 41fe80c..ad68f94 100644
+--- a/packages/std-avra/src/tests/cut_spec.av
++++ b/packages/std-avra/src/tests/cut_spec.av
+@@ -1,3 +1,4 @@
++use @std.relation.engine.{list_cell}
+ use @std.test.{all_of, same}
+ use avra.{AVRA, parsed}
+ 
+@@ -75,3 +76,73 @@ spec "items — attacked" {
+         )
+     }
+ }
++
++/// The texts the items of `text` are read by, in order, each time one is read.
++fn texts_read(text: string) -> List<string> {
++    let read: Cell<List<string>> = list_cell()
++    let _ = AVRA
++        .read_items(
++            text,
++            [],
++            (t) -> {
++                read.push(t)
++                parsed(t)
++            },
++        )
++    read.get()
++}
++
++/// A fn that fails before its end, and one that does not.
++const BROKEN_FN: string = "fn b(v: int) -> int {\n    match v { 1 2 -> 1, _ -> 0 }\n}\n"
++
++const WHOLE_FN: string = "fn g(v: int) -> int {\n    match v { 1 -> 1, _ -> 0 }\n}\n"
++
++fn times(text: string, n: int) -> string { [text for _n in 0..n].join("") }
++
++spec "items — what one that does not parse costs" {
++    then "each broken item is read once, by its own text alone" {
++        same([4, 8, 60].map((n) -> "${texts_read(times(BROKEN_FN, n)).length}").join(" "), "4 8 60")
++    }
++    then "one among sixty is read as a whole one there is: every other by the text it had" {
++        let before = texts_read(times(WHOLE_FN, 60))
++        let after = texts_read(times(WHOLE_FN, 30) + BROKEN_FN + times(WHOLE_FN, 29))
++        same("${after.length} ${after.filter((t) -> !before.contains(t)).length}", "60 1")
++    }
++    then "one that breaks last in the file is read once, as any other" {
++        same("${texts_read(times(WHOLE_FN, 3) + BROKEN_FN).length}", "4")
++    }
++    then "an annotation is read with what it marks, and alone where the text ends" {
++        same(
++            [texts_read(t).map(it.replace("\n", "~")).join("|") for t in ["@a\ntype T = { x: int }\n", "@a\n@b(1)\n\ntype T = { x: int }\n", "@a\n"]]
++                .join(" and "),
++            "@a|@a~type T = { x: int }~ and @a|@a~@b(1)|@a~@b(1)~~type T = { x: int }~ and @a~",
++        )
++    }
++    then "two hundred that each want more are read a few times over, whether what follows them reads on or fails" {
++        let over = (text: string) -> texts_read(text).map(it.length).sum() / text.length
++        same(
++            [over(times(t, 200)) <= 8 for t in ["@a\n", "type T\n", "@a\ntype T\n"]]
++                .map((b) -> "${b}")
++                .join(" "),
++            "true true true",
++        )
++    }
++}
++
++/// Whether the items of `text` read one by one say what the whole says read at once.
++fn as_whole(text: string) -> bool {
++    let tree = AVRA.read_by_items(text, [], parsed)
++    let whole = parsed(text)
++    tree.cells == whole.cells && tree.notes.of == whole.notes.of
++}
++
++spec "items — what one that does not parse says" {
++    then "the items' errors are the whole's: broken last, broken under its annotation, and an annotation of nothing" {
++        same(
++            [as_whole(WHOLE_FN + t) for t in [BROKEN_FN, "@a\n" + BROKEN_FN, "@a\n", "@a\n@b(1)\n", "type T\n"]]
++                .map((b) -> "${b}")
++                .join(" "),
++            "true true true true true",
++        )
++    }
++}
+diff --git a/packages/std-syntax/src/green.av b/packages/std-syntax/src/green.av
+index c4cb1d0..1dd4307 100644
+--- a/packages/std-syntax/src/green.av
++++ b/packages/std-syntax/src/green.av
+@@ -89,15 +89,25 @@ impl SyntaxTree {
+     /// Whether anything in this tree failed to parse.
+     fn broken() -> bool { self.notes.at.any((e) -> self.kind(e) == self.error) }
+ 
+-    /// Whether the tree ends wanting more: an error stands at its end, around or after its last significant token.
+-    fn wants_more() -> bool {
+-        let last? = [x for x in 0..self.count() if self.kind(x) < self.rules_from && !self.trivia[self.kind(x)]]
+-            .last() else {
+-            return self.broken()
+-        }
+-        self.errors().any(it > last)
++    /// Whether the tree is cut short: what should come next is missing at its end, and nothing failed before. One that
++    /// failed anywhere else is broken there, and no text after it mends it.
++    fn wants_more() -> bool { self.broken() && self.written_in(self.failing(), self.count()).is_empty() }
++
++    /// Where the text read before anything failed ends: past the last significant token before the first error.
++    fn read_to() -> int {
++        let last? = self.written_in(0, self.failing()).last() else { return 0 }
++        self.lexed.ends[self.place(last)]
++    }
++
++    /// The entry the first error begins at, the tokens it passed over among its own; past the last where none is.
++    fn failing() -> int {
++        let first? = self.errors().first() else { return self.count() }
++        first + 1 - self.size(first)
+     }
+ 
++    /// The entries from `from` up to `to` that are tokens and no trivia.
++    fn written_in(from: int, to: int) -> List<int> { [x for x in from..to if self.kind(x) < self.rules_from && !self.trivia[self.kind(x)]] }
++
+     /// The text of the token at `place`.
+     fn token_text(place: int) -> string { self.text.substring(self.start_of(place), self.lexed.ends[place]) }
+ 
+diff --git a/packages/std-syntax/src/items.av b/packages/std-syntax/src/items.av
+index 15a6b49..fb0e705 100644
+--- a/packages/std-syntax/src/items.av
++++ b/packages/std-syntax/src/items.av
+@@ -37,29 +37,19 @@ impl SyntaxParser {
+         self.joined(text, pieces.map(it.item), pieces.map(it.tree))
+     }
+ 
+-    /// `text`'s items, each read by `read`: an item that ends wanting more is read again with the next as one, as an
+-    /// annotation on its own line reads with what it annotates — and stands alone where that reads no whole, so a broken
+-    /// item never takes the items after it; none where `text` cuts into none.
++    /// `text`'s items, each read by `read`: one that ends wanting more is read with those after it as one, as an annotation
++    /// on its own line reads with what it annotates; none where `text` cuts into none.
+     fn read_items(text: string, words: List<string>, read: fn(string) -> SyntaxTree) -> List<
+         SyntaxPiece,
+     > {
+         let cut = self.items(text, words)
++        let over = (from: int, to: int) -> read(text.substring(cut[from].from, cut[to].to))
+         mut pieces: List<SyntaxPiece> = []
+         mut i = 0
+         while i < cut.length {
+-            let alone = read(text.substring(cut[i].from, cut[i].to))
+-            mut j = i
+-            mut t = alone
+-            while t.wants_more() && j + 1 < cut.length {
+-                j = j + 1
+-                t = read(text.substring(cut[i].from, cut[j].to))
+-            }
+-            if j > i && t.broken() {
+-                j = i
+-                t = alone
+-            }
+-            pieces.push(SyntaxPiece { item: cut[j] with { from: cut[i].from }, tree: t })
+-            i = j + 1
++            let r = reached(cut, i, over)
++            pieces.push(SyntaxPiece { item: cut[r.to] with { from: cut[i].from }, tree: r.tree })
++            i = r.to + 1
+         }
+         pieces
+     }
+@@ -96,3 +86,24 @@ impl SyntaxParser {
+         trees[0] with { text: text, lexed: SyntaxLexed { kinds: kinds, ends: ends }, cells: cells, notes: notes, labels: labels, bound: bound }
+     }
+ }
++
++/// The last of some items that read as one, and the tree they read as.
++type SyntaxReach = { to: int, tree: SyntaxTree }
++
++/// How far the items `cut` read as one with item `i`, `over` reading those from one to another: the item alone where it
++/// wants nothing more; else as many as are wanted, and where those fail, as far as they read before — so a broken item
++/// never takes the items after it. Each step reads twice the items of the one before, so a run of any length is read a
++/// few times over and no more.
++fn reached(cut: List<SyntaxItem>, i: int, over: fn(int, int) -> SyntaxTree) -> SyntaxReach {
++    mut r = SyntaxReach { to: i, tree: over(i, i) }
++    while r.tree.wants_more() && r.to + 1 < cut.length {
++        let twice = 2 * r.to - i + 1
++        let far = if twice < cut.length { twice } else { cut.length - 1 }
++        let to = (r.to + 1..far).find((k) -> !over(k, k).wants_more()) ?? far
++        r = SyntaxReach { to: to, tree: over(i, to) }
++    }
++    if r.to == i || !r.tree.broken() || r.tree.wants_more() { return r }
++    let ends = cut[i].from + r.tree.read_to()
++    let past? = (i + 1..r.to + 1).find(cut[it].from >= ends) else { return r }
++    SyntaxReach { to: past - 1, tree: over(i, past - 1) }
++}

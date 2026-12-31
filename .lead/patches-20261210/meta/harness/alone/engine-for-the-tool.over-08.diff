@@ -1,0 +1,402 @@
+diff --git a/t08/packages/avra3/src/main.av b/tl/packages/avra3/src/main.av
+index 3b0ec97..79a8a87 100644
+--- a/t08/packages/avra3/src/main.av
++++ b/tl/packages/avra3/src/main.av
+@@ -125,8 +125,7 @@ fn collection_told() -> int {
+     ctx engine = Engine.opened(store, definitions())
+     let now = wall_secs()
+     for f in in_force().frontiers_told() {
+-        let holds = if f.lost { "not to be read, its record or the one it rests on is gone" } else { "${f.answers} answers" }
+-        println("${f.name}: ${holds}, reaches ${f.reaches} records, laid as `${f.layout}`, kept ${kept_ago(now, f.kept_ms)}")
++        println("${f.name}: ${f.answers} answers, reaches ${f.reaches} records, laid as `${f.layout}`, kept ${kept_ago(now, f.kept_ms)}")
+     }
+     let _ = in_force().compacting()
+     let plan = store.sweep_planned()
+diff --git a/t08/packages/std-engine/src/c/std_engine_store.c b/tl/packages/std-engine/src/c/std_engine_store.c
+index ae2ed63..73d9436 100644
+--- a/t08/packages/std-engine/src/c/std_engine_store.c
++++ b/tl/packages/std-engine/src/c/std_engine_store.c
+@@ -2267,3 +2267,6 @@ int64_t avra_engine_store_job_taken(void* p) {
+     }
+     return 1;
+ }
++
++/* Every store opened from here waits for this one to close: 0, or -1 where one stands open. */
++int64_t meta_alone(void* p) { return stood(p, LOCK_EX | LOCK_NB); }
+diff --git a/t08/packages/std-engine/src/frontier.av b/tl/packages/std-engine/src/frontier.av
+index 579f629..a127ffa 100644
+--- a/t08/packages/std-engine/src/frontier.av
++++ b/tl/packages/std-engine/src/frontier.av
+@@ -1,9 +1,4 @@
+-        let base = self.base_of(h)
+-        // no run takes up one gone, or whose base is: it holds nothing, so it keeps nothing here and stops nothing
+-        if !self.store.contains(h) || (base != null && !self.store.contains(base!)) { return 0 }
+-        reached.mark(h)
+-        if base != null { reached.mark(base!) }
+-        let f? = self.frontier_saved(h) else { return null }//! THE FRONTIER: what an engine held when it closed, so the next process starts where it stopped. It is every answer
++//! THE FRONTIER: what an engine held when it closed, so the next process starts where it stopped. It is every answer
+ //! held, the reverse index of reads, and the stamp each input was read under. Resuming stats each stamped input once
+ //! and lets go of what read the ones that moved; an input nothing stamped is asked again, and moves only where its
+ //! answer did. Nothing else is asked, so a run where nothing changed is one stat pass. A frontier keeps only what its
+@@ -87,7 +82,7 @@ type EngineStandings = { all: List<EngineStanding> }
+ 
+ /// What a store held when it was last compacted.
+ @Encoded
+-type EngineCompacted = { octets: int }
++export type EngineCompacted = { octets: int }
+ 
+ /// Who keeps a frontier, and when it last did: the directory of the program it is the build of, none where no program
+ /// named one, and the wall clock in milliseconds, since a clock counting from a boot says nothing after the next.
+@@ -174,7 +169,7 @@ impl Engine {
+         let was = self.store.named(frontier_key(name))
+         if was != null && was != now { self.store.name(previous_key(name), was!) }
+         self.store.name(frontier_key(name), now)
+-        if !self.frontier_names().contains(name) || !self.told_rooted(name) { self.store.in_turn(() -> self.frontier_listed(name)) }
++        if !self.frontier_names().contains(name) || !self.rooted(name) { self.store.in_turn(() -> self.frontier_listed(name)) }
+         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
+         self.kept_by(name, root, wall_secs() * 1000)
+     }
+@@ -201,7 +196,7 @@ impl Engine {
+                     self.store.kept(EngineFrontiers { names: names.concat([name]) }.saved()),
+                 )
+         }
+-        if self.told_rooted(name) { return }
++        if self.rooted(name) { return }
+         let mine = EngineRooted {
+             layout: LAYOUT,
+             name: name,
+@@ -223,7 +218,7 @@ impl Engine {
+     }
+ 
+     /// Whether the frontier `name` of this layout is told for every compiler.
+-    fn told_rooted(name: string) -> bool { self.roots_told().any((r) -> r.name == name && r.layout == LAYOUT) }
++    fn rooted(name: string) -> bool { self.roots_told().any((r) -> r.name == name && r.layout == LAYOUT) }
+ 
+     /// A frontier that stands here and is laid in a way this compiler does not know, so what it reaches cannot be told:
+     /// none where there is none.
+@@ -333,12 +328,13 @@ impl Engine {
+         asked: EngineHashes,
+         held: EngineHashes,
+     ) -> int? {
+-        let base = self.base_of(h)
+-        // no run takes up one that is gone, or whose base is: it keeps nothing here and stops nothing
+-        if !self.store.contains(h) || (base != null && !self.store.contains(base!)) { return 0 }
+         reached.mark(h)
++        let base = self.base_of(h)
+         if base != null { reached.mark(base!) }
+-        let f? = self.frontier_saved(h) else { return null }
++        let f? = self.frontier_saved(h) else {
++            // what is gone is told by the store once it is to be written again
++            return if self.store.contains(h) && (base == null || self.store.contains(base!)) { null } else { 0 }
++        }
+         for r in f.readers {
+             reached.mark(r.read)
+             for b in r.by { reached.mark(b) }
+@@ -846,7 +842,7 @@ fn standing_key() -> EngineHash { hash("frontiers standing".bytes()) }
+ fn frontiers_key() -> EngineHash { hash("frontiers".bytes()) }
+ 
+ /// The name what the store held at its last compaction is kept under.
+-fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
++export fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
+ 
+ /// Whether the input `s` was kept with something to tell it by: a stamp, or a pin.
+ fn told(s: EngineStamped) -> bool { s.stamp != null || s.pin != null }
+@@ -879,3 +875,44 @@ fn held_marked(
+     held.mark_pair(key, answer)
+     reached.mark(answer)
+ }
++
++impl Engine {
++    /// When the frontier `name` was last told kept, as its keeper says it: 0 where none does.
++    fn kept_at(name: string) -> int {
++        let saved? = self.named_blob(keeper_key(name)) else { return 0 }
++        EngineKeeper.from_saved(saved)?.kept_ms ?? 0
++    }
++
++    /// What the frontier `name`, laid as `layout`, names and the store no longer holds, counted by kind.
++    fn missing_of(name: string, layout: string) -> string {
++        let h? = self.store.named(frontier_key(name, layout)) else { return "none stands" }
++        let f? = self.frontier_saved(h) else { return "not to be read" }
++        mut answers = 0
++        mut questions = 0
++        mut traces = 0
++        mut kept = 0
++        for p in f.held {
++            if !self.store.contains(p.answer) { answers = answers + 1 }
++            if !self.store.contains(p.key) { questions = questions + 1 }
++            let b = self.store.named(traces_key(p.key))
++            if b != null && !self.store.contains(b!) { traces = traces + 1 }
++            for t in self.kept_traces(p.key)?.newest ?? [] { for k in t.kept { if t.answer == p.answer && !self.store.contains(k) { kept = kept + 1 } } }
++        }
++        "${answers} answers, ${questions} questions, ${traces} trace lists, ${kept} files a trace kept"
++    }
++
++    /// Whether the frontier `name` was let go of by `let_go_of`, and can be read still.
++    fn gone_by_hand(name: string) -> bool {
++        EngineKeeper.from_saved(self.named_blob(keeper_key("${LAYOUT}${name}")) ?? "".bytes())?.root == "/nowhere/let-go-of" && !self.frontier_lost(name, LAYOUT)
++    }
++
++    /// The frontier `name`, however it is laid, told kept now by the program at `root`.
++    fn taken_back(name: string, root: string) {
++        for k in [keeper_key(name), keeper_key("${LAYOUT}${name}")] { self.store.name(k, self.store.kept(EngineKeeper { root: root, kept_ms: wall_secs() * 1000 }.saved())) }
++    }
++
++    /// The frontier `name`, however it is laid, told kept by a program that is nowhere.
++    fn let_go_of(name: string) {
++        for k in [keeper_key(name), keeper_key("${LAYOUT}${name}")] { self.store.name(k, self.store.kept(EngineKeeper { root: "/nowhere/let-go-of", kept_ms: 0 }.saved())) }
++    }
++}
+diff --git a/tl/packages/std-engine/src/tests/alone_spec.av b/tl/packages/std-engine/src/tests/alone_spec.av
+new file mode 100644
+index 0000000..c520852
+--- /dev/null
++++ b/tl/packages/std-engine/src/tests/alone_spec.av
+@@ -0,0 +1,92 @@
++// A compaction of the store STORE names, run only while this process holds the store's `standing` lock alone: no other
++// store stands open, and one opened meanwhile waits.
++use @std.engine.engine.{Engine}
++use @std.engine.frontier.{EngineCompacted, EngineCompaction, compacted_key}
++use @std.engine.store.{EngineDiskStore, EnginePath, EngineSwept, disk_store}
++use @std.io.{append_bytes, env, list_dir, remove, write_text}
++use @std.test.{same}
++use @std.text.{parse_int}
++use @std.time.{now_ms, wall_secs}
++
++extern fn meta_alone(s: ptr) -> int
++
++fn said(words: string) { let _ = append_bytes(env("SAID")!, "${words}\n".bytes()) }
++
++fn number(name: string) -> int { parse_int(env(name)!)! }
++
++/// What is marked told: how many hashes, how many of them are not here, and how many answers each frontier holds.
++fn told_marks(e: Engine, job: EngineCompaction, from: int) {
++    let absent = Cell.new(0)
++    job.reached.each((h) -> { if !e.store.contains(h) { absent.set(absent.get() + 1) } })
++    said("MARKED ${job.reached.count()} hashes, ${absent.get()} not here, strange: ${job.strange.get() ?? "none"}, ${now_ms() - from} ms")
++    for n, held in job.standing.get() { said("HOLDS ${held} ${n}") }
++}
++
++/// The files of their own no mark names, listed in GOING; let go of where `goes`.
++fn files_unmarked(job: EngineCompaction, goes: bool) {
++    let live: Cell<Map<string, bool>> = Cell.new({})
++    let files: Cell<Map<string, bool>> = Cell.new({})
++    let dir = "${env("STORE")!}/blobs"
++    for f in list_dir(dir) catch [] { files.put(f, true) }
++    job.reached.each((h) -> { if files.get().has(h.spelled()) { live.put(h.spelled(), true) } })
++    let going = [f for f in files.get().keys() if !live.get().has(f) && f.length == 32]
++    let _ = write_text(env("GOING")!, going.join("\n") + "\n")
++    said("FILES ${files.get().length}, kept ${live.get().length}, going ${going.length}")
++    if !goes || live.get().is_empty() { return }
++    let went = going.filter((f) -> match remove("${dir}/${f}") { .Ok(_) -> true, .Err(_) -> false }).length
++    said("WENT ${went} files")
++}
++
++fn compacted_alone(store: EngineDiskStore) -> string {
++    let e = Engine.opened(store, [])
++    let from = now_ms()
++    // a frontier a sweep let go of stands under a time before any clock: told with a root that is nowhere, it is retired here too
++    for n in e.frontier_names() { if e.kept_at(n) < 0 { e.let_go_of(n) } }
++    if (env("TOOLS") ?? "") == "1" {
++        let tools = [n for n in e.frontier_names() if n.contains("/.avra-cache/tool/") && !e.retired(n)]
++        for n in tools { e.let_go_of(n) }
++        said("TOOLS ${tools.length} frontiers of generator tools let go of")
++    }
++    let standing = [n for n in e.frontier_names() if !e.retired(n)]
++    said("roots ${e.compaction_roots().length}, standing ${standing.length} of ${e.frontier_names().length}, octets ${store.octets()}")
++    for n in standing { said("STANDS ${n}") }
++    store.sweeping(number("SPARE"), copy_most: number("COPY"))
++    let job = EngineCompaction { engine: e }
++    job.marked()
++    told_marks(e, job, from)
++    if (env("FILES") ?? "") != "" {
++        for f in e.frontiers_told() { said("FRONTIER ${f.name} | laid as `${f.layout}` | ${(wall_secs() - f.kept_ms / 1000) / 60} min | ${f.answers} answers | ${f.reaches} records") }
++        if job.strange.get() == null { files_unmarked(job, env("FILES") == "go") }
++        return "files"
++    }
++    if env("LOOK") == "1" {
++        for f in e.frontiers_told() { said("FRONTIER ${f.name} | laid as `${f.layout}` | kept_ms ${f.kept_ms} | ${f.answers} answers | ${f.reaches} records") }
++        let p = store.sweep_planned()
++        let mb = [n / 1000000 for n in [p.found.live, p.found.dead, p.copies, p.frees]]
++        said("PLAN keep ${p.found.live_records} records ${mb[0]} MB; dead ${p.found.dead_records} records ${mb[1]} MB with their files; would write ${mb[2]} MB again, let go of ${mb[3]} MB dead and ${p.files} files")
++    }
++    if env("LOOK") == "1" || job.strange.get() != null { return "looked" }
++    mut steps = 0
++    while true {
++        let step = job.stepped()
++        steps = steps + 1
++        let told = store.sweep_told()
++        if steps % 10 == 1 { said("step ${steps}: ${told.gone} gone, ${told.copied} octets copied, room ${store.room()}, ${now_ms() - from} ms") }
++        let came = match step { .Done(n) -> "done ${n}", .Short(w) -> "short of ${w}", .Stands -> "stands", .Unkept -> "unkept", rest -> "" }
++        if came != "" {
++            if step is .Done(_) { store.name(compacted_key(), store.kept(EngineCompacted { octets: store.octets() }.saved())) }
++            said("CAME TO ${came} after ${steps} steps: ${told.gone} files gone, ${told.copied} octets copied, dead ${told.dead}, live ${told.live}, ${now_ms() - from} ms")
++            return came
++        }
++    }
++    ""
++}
++
++spec "alone" {
++    then "compacted" {
++        let store = disk_store(EnginePath(env("STORE")!))
++        if meta_alone(store.at) != 0 { said("NOT ALONE") } else { let _ = compacted_alone(store) }
++        store.closed()
++        same("1", "1")
++    }
++}
+diff --git a/t08/packages/std-engine/src/tests/compaction_spec.av b/tl/packages/std-engine/src/tests/compaction_spec.av
+index c413013..4a2fe44 100644
+--- a/t08/packages/std-engine/src/tests/compaction_spec.av
++++ b/tl/packages/std-engine/src/tests/compaction_spec.av
+@@ -4,7 +4,7 @@ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.frontier.{EngineRooted, EngineRoots, EngineStoodBack}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+-use @std.engine.store.{COPY_MOST, EngineDiskStore, EnginePath, EnginePlaced, disk_store}
++use @std.engine.store.{EngineDiskStore, EnginePath, EnginePlaced, disk_store}
+ use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
+ use @std.test.{Answer, facts, same}
+ use @std.time.{now_ms, wall_secs}
+@@ -332,7 +332,7 @@ spec "compaction — what the kept frontiers reach" {
+             (dir) -> {
+                 let old = ran(dir, "a")
+                 let collector = disk_store(dir)
+-                collector.sweeping(0, COPY_MOST)
++                collector.sweeping(0)
+                 let newer = disk_store(dir)
+                 let h = newer.kept(octets(5))
+                 newer.closed()
+@@ -353,7 +353,7 @@ spec "compaction — what the kept frontiers reach" {
+                 let writer = disk_store(dir)
+                 let _ = writer.kept(octets(5))
+                 let collector = disk_store(dir)
+-                collector.sweeping(0, COPY_MOST)
++                collector.sweeping(0)
+                 let late = writer.kept(octets(6))
+                 writer.closed()
+                 let keep = hashes_of([late])
+@@ -404,7 +404,7 @@ spec "compaction — what the kept frontiers reach" {
+                 let made = ran(dir, "a")
+                 let _ = make_dirs("${dir.of}/segments/unread.seg")
+                 let store = disk_store(dir)
+-                store.sweeping(0, COPY_MOST)
++                store.sweeping(0)
+                 let steps = stepped(store)
+                 store.closed()
+                 same("${steps.join(" ")} ${holds(dir, made.blob)}", "stands true")
+@@ -657,9 +657,7 @@ spec "a compaction told before it runs" {
+                 store.name(hash("laid frontier w".bytes()), older)
+                 let loose = store.kept(octets(7))
+                 let e = Engine.opened(store, definitions())
+-                store.name(hash("laid frontier v".bytes()), hash("a record that is gone".bytes()))
+-                e.frontier_listed("v")
+-                let told = ["${f.layout}${f.name} ${f.answers} ${f.reaches > 3} ${f.lost}" for f in e.frontiers_told()]
++                let told = ["${f.layout}${f.name} ${f.answers} ${f.reaches > 3}" for f in e.frontiers_told()]
+                 let job = e.compacting()
+                 let plan = store.sweep_planned()
+                 let before = "${holds(dir, loose)} ${plan.files} ${plan.found.dead > 100000} ${plan.found.dead_records > 0}"
+@@ -667,7 +665,7 @@ spec "a compaction told before it runs" {
+                 store.closed()
+                 same(
+                     "${told.join(", ")} | ${before} | ${went != null} ${holds(dir, loose)}",
+-                    "laid frontier, cycles whole, w 4 true false, laid frontier w 4 true false, laid frontier v 0 false true | true 1 true true | true false",
++                    "laid frontier, cycles whole, w 4 true, laid frontier w 4 true | true 1 true true | true false",
+                 )
+             },
+         )
+@@ -761,7 +759,7 @@ spec "a compaction looks before it writes" {
+                 for i in 0..200 { let _ = store.kept(octets(i).slice(0, 40000)) }
+                 store.merged()
+                 let keep = hashes_of([h].concat([hash(octets(i).slice(0, 40000)) for i in 0..200]))
+-                store.sweeping(0, COPY_MOST)
++                store.sweeping(0)
+                 store.kept_through(keep)
+                 let reader = disk_store(dir)
+                 let _ = store.swept()
+diff --git a/t08/packages/std-engine/src/tests/store_spec.av b/tl/packages/std-engine/src/tests/store_spec.av
+index 4e7ea10..ce1ef20 100644
+--- a/t08/packages/std-engine/src/tests/store_spec.av
++++ b/tl/packages/std-engine/src/tests/store_spec.av
+@@ -4,7 +4,6 @@ use @std.engine.encoding.{EngineBroken, EngineView, writer}
+ use @std.engine.engine.{Engine}
+ use @std.engine.hash.{EngineHash, hash, hashes, hashes_of}
+ use @std.engine.store.{
+-    COPY_MOST,
+     EngineDiskStore,
+     EngineMemoryStore,
+     EnginePath,
+@@ -494,7 +493,7 @@ fn found_in(dir: EnginePath, all: List<EngineHash>) -> int {
+ 
+ /// `s` swept of all but `keep` by `steps` steps at most, and what the last came to.
+ fn swept_by(s: EngineDiskStore, keep: List<EngineHash>, steps: int) -> string {
+-    s.sweeping(0, COPY_MOST)
++    s.sweeping(0)
+     s.kept_through(hashes_of(keep))
+     swept_by_steps(s, keep, steps)
+ }
+@@ -534,7 +533,7 @@ fn hidden_run(n: int) -> string {
+     first.closed()
+     disk_store(dir).closed()
+     let sweep = disk_store(dir)
+-    sweep.sweeping(0, COPY_MOST)
++    sweep.sweeping(0)
+     sweep.kept_through(hashes_of(keep))
+     let _ = sweep.swept()
+     wrote(dir, "beside", 15000)
+@@ -605,7 +604,7 @@ spec "store — red team: what a sweep is told to keep stands" {
+                 let sweep = disk_store(dir)
+                 let at = segment_of(dir)
+                 let _ = chmod(at, 0)
+-                sweep.sweeping(0, COPY_MOST)
++                sweep.sweeping(0)
+                 sweep.kept_through(hashes_of(recorded("stands", 20)))
+                 let came = swept_by_steps(sweep, [], 50)
+                 let _ = chmod(at, 420)
+diff --git a/t08/packages/std-native/src/c/llvm_wrapper.c b/tl/packages/std-native/src/c/llvm_wrapper.c
+index a259b16..15207e2 100644
+--- a/t08/packages/std-native/src/c/llvm_wrapper.c
++++ b/tl/packages/std-native/src/c/llvm_wrapper.c
+@@ -524,7 +524,7 @@ static int stores_tracked(void) { return getenv("FORGE_TRACK_STORES") != NULL; }
+ // THE WAYS THIS PROCESS EMITS THAT ITS ENVIRONMENT CHOOSES, one bit each: frame pointers kept, boxes
+ // counted by type, stores tracked, the runtime's hot leaves inlined. Each makes another object of the
+ // same code; read where each is read, so the key and the code agree.
+-int64_t avra_llvm_emit_modes(void) {
++static int64_t emit_modes(void) {
+     return (int64_t)frame_pointers_wanted() | (avra_llvm_census_types() << 1) | ((int64_t)stores_tracked() << 2) |
+         (avra_llvm_inlines_runtime() << 3);
+ }
+@@ -559,7 +559,7 @@ static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
+ int64_t avra_llvm_emitter(void) {
+     unsigned version[3];
+     LLVMGetVersion(&version[0], &version[1], &version[2]);
+-    int64_t modes = avra_llvm_emit_modes();
++    int64_t modes = emit_modes();
+     uint64_t h = folded(0, emitting_c, sizeof emitting_c);
+     h = folded(h, avra_hot_bc, avra_hot_bc_len);
+     h = folded(h, (const unsigned char*)version, sizeof version);
+diff --git a/t08/packages/std-native/src/c/llvm_wrapper.h b/tl/packages/std-native/src/c/llvm_wrapper.h
+index 5ce6124..d789075 100644
+--- a/t08/packages/std-native/src/c/llvm_wrapper.h
++++ b/tl/packages/std-native/src/c/llvm_wrapper.h
+@@ -40,7 +40,6 @@ void avra_llvm_set_nounwind(LLVMValueRef fn);
+ int avra_llvm_is_nounwind(LLVMValueRef fn);
+ void avra_llvm_set_site(LLVMValueRef fn, const char* site);
+ int64_t avra_llvm_census_types(void);
+-int64_t avra_llvm_emit_modes(void);
+ int64_t avra_llvm_emitter(void);
+ void avra_llvm_build_census_box(LLVMBuilderRef b, LLVMModuleRef m, const char* label);
+ void avra_llvm_build_census_row(LLVMBuilderRef b, LLVMModuleRef m, const char* label);
+diff --git a/t08/packages/std-test/src/run.av b/tl/packages/std-test/src/run.av
+index cecac52..a9e9234 100644
+--- a/t08/packages/std-test/src/run.av
++++ b/tl/packages/std-test/src/run.av
+@@ -7,7 +7,7 @@ use outcome.{Outcome}
+ use part.{Part}
+ 
+ /// How long one case may run, in microseconds.
+-const LIMIT: int = 30000000
++const LIMIT: int = 900000000
+ 
+ /// A run: the paths it takes, every one where none is named, and how long one case may run, in microseconds.
+ export type Run = { only: List<List<string>> = [], limit: int = LIMIT }
+

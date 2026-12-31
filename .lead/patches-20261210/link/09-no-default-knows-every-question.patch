@@ -1,0 +1,249 @@
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index e2d3eb7..0a5a1d8 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -154,7 +154,8 @@ export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageF
+     let open = homes.filter((h) -> !in_force().held_here(home_objects_question(package, entry, h)))
+     let units = [u for h in open for u in units_in(package, entry, h)]
+         .concat([ProgramUnit { package: package, entry: entry, at: null }])
+-    in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
++    in_force()
++        .worked_ahead(unit_object_definition(), units.map((u) -> unit_object_question(u)), processes_at_once())
+ }
+ 
+ /// THE OBJECT OF THE UNIT `u`: its module written as bitcode, then compiled once for every unit that writes the same.
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index ebae862..0e75f18 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -266,7 +266,11 @@ impl AvraPackage {
+                     let batch = cores * PIECES_PER_CORE
+                     for at in 0..(costs.length + batch - 1) / batch {
+                         in_force()
+-                            .worked_ahead(costs.drop(at * batch).take(batch).map((c) -> c.question), cores)
++                            .worked_ahead(
++                                AvraPackage_piece_calls_definition(),
++                                costs.drop(at * batch).take(batch).map((c) -> c.question),
++                                cores,
++                            )
+                     }
+                     true
+                 },
+diff --git a/packages/std-c/src/object.av b/packages/std-c/src/object.av
+index 0fd63d0..c55e79e 100644
+--- a/packages/std-c/src/object.av
++++ b/packages/std-c/src/object.av
+@@ -106,6 +106,7 @@ const PLAIN = ["-fno-caret-diagnostics", "-fno-color-diagnostics"]
+ 
+ /// Each unit's object, the ones not yet kept compiled as many at once as may run (`processes_at_once`).
+ export fn objects_of(units: List<CUnit>) -> List<Result<CObject, CRefusal>> {
+-    let _ = in_force().all_asked(units.map(unit_object_question(it)), processes_at_once())
++    let _ = in_force()
++        .all_asked(unit_object_definition(), units.map(unit_object_question(it)), processes_at_once())
+     units.map(it.object())
+ }
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 97b39bb..b296ccc 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -252,6 +252,14 @@ impl Engine {
+         if !self.definitions.get().has(definition.query) { self.definitions.put(definition.query, definition) }
+     }
+ 
++    /// The definition `q` is worked out by: every asker hands its own over before it asks, so one unknown is a question
++    /// handed over by name alone to an engine opened without it.
++    fn definition_of(q: EngineQuestion) -> EngineDefinition {
++        let d = self.definitions.get().get(q.query)
++        if d == null { undefined_defect(q) }
++        d!
++    }
++
+     /// The answer to `q`, its bytes; the question asking, if any, records that it read it.
+     fn asked(q: EngineQuestion) -> Bytes { self.store.blob(self.asked_hash(q))! }
+ 
+@@ -375,7 +383,7 @@ impl Engine {
+         if known != null { return known! }
+         let met = self.framed_at.get().get(key)
+         if met != null { return self.met_again(q, met!) }
+-        let definition = under(self.definitions.get().get(q.query)!)
++        let definition = under(self.definition_of(q))
+         let standing = self.checked(key, () -> self.standing(q, definition))
+         // the check may work `q` out: a read it asked again now asks `q`
+         let since = self.answer_known(key)
+@@ -977,6 +985,13 @@ impl Engine {
+     fn ran_count(d: EngineDefinition) -> int { self.done.get().filter(it.query == d.query).length }
+ }
+ 
++/// A question whose query the engine asked doesn't know.
++fn undefined_defect(q: EngineQuestion) {
++    avra_trap(
++        "no definition of `${q.query}`: open an engine with this program's definitions (`Engine.opened(store, definitions())`)",
++    )
++}
++
+ /// A question asked while it is being worked out, the questions on `route` from it to the asker, where one of them
+ /// declares no cycle value: a defect of the asker — a build solves a cycle above the engine (a component's members to a
+ /// fixed point in one question), or each question on it declares what a cycle answers.
+@@ -1023,10 +1038,11 @@ fn traces_key(key: EngineHash) -> EngineHash { EngineHash { high: key.high ^ TRA
+ const TRACES_HIGH: int = 7046029254386353131
+ const TRACES_LOW: int = 4354685564936845355
+ 
+-/// The engine every question asks, unless a program opens its own: one in memory, knowing every question.
++/// The engine every question asks, unless a program opens its own: one in memory, which learns each definition from the
++/// first ask of it. Listing every one here would make each question's code reach every question's.
+ export ctx engine: Engine = default_engine()
+ 
+-once fn default_engine() -> Engine { Engine.opened(memory_store(), definitions()) }
++once fn default_engine() -> Engine { Engine.opened(memory_store(), []) }
+ 
+ /// The value `bytes` the engine kept hold, read by `read`: an argument or an answer. Bytes it kept that don't read
+ /// back are its defect. What read back rides a one-cell list, never a `T?`: `T` may itself be absent.
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 3a32fe5..643937e 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -7,19 +7,20 @@ use @std.engine.store.{EngineStore}
+ use @std.process.at_once.{jobs_given, jobs_taken}
+ 
+ impl Engine {
+-    /// The answers to `questions`, worked out ahead across up to `cores` processes, then read in order.
+-    fn all_asked(questions: List<EngineQuestion>, cores: int) -> List<Bytes> {
+-        self.worked_ahead(questions, cores)
++    /// The answers to `questions`, each of the query `of` defines, worked out ahead across up to `cores` processes, then read in order.
++    fn all_asked(of: EngineDefinition, questions: List<EngineQuestion>, cores: int) -> List<Bytes> {
++        self.worked_ahead(of, questions, cores)
+         [self.asked(q) for q in questions]
+     }
+ 
+-    /// `questions` worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
++    /// `questions`, each of the query `of` defines, worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
+     /// budget lends — so asking any of them after finds it worked out. Only what does not stand is handed out, each
+     /// once, and nothing forks for fewer than two: a warm build forks nothing. One that stands is held from here on, so
+     /// it is looked at once. Largest first is the caller's order to give. EACH IS ONE THE ASKER READS: it is read back
+     /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
+     /// let go by the next compaction, and worked out again after it.
+-    fn worked_ahead(questions: List<EngineQuestion>, cores: int) {
++    fn worked_ahead(of: EngineDefinition, questions: List<EngineQuestion>, cores: int) {
++        self.defined(of)
+         let open = questions.distinct_by(it.key().spelled()).filter((q) -> !self.stands(q))
+         let lent = jobs_taken([cores, open.length].min()! - 1)
+         if lent > 0 {
+diff --git a/packages/std-engine/src/tests/cores/cores.av b/packages/std-engine/src/tests/cores/cores.av
+index 22c33a7..308c6a1 100644
+--- a/packages/std-engine/src/tests/cores/cores.av
++++ b/packages/std-engine/src/tests/cores/cores.av
+@@ -21,20 +21,23 @@ fn definitions() -> List<EngineDefinition> {
+             input: true,
+             run: (_e, _arguments) -> Number { n: 0 }.saved(),
+         },
+-        EngineDefinition {
+-            query: "primes",
+-            code: "1",
+-            input: false,
+-            run: (e, arguments) -> Number {
+-                n: primes_below(
+-                    Number.from_saved(arguments)!.n + Number.from_saved(e.asked(more()))!.n,
+-                ),
+-            }
+-                .saved(),
+-        },
++        primes_definition(),
+     ]
+ }
+ 
++/// What `primes` is worked out by.
++fn primes_definition() -> EngineDefinition {
++    EngineDefinition {
++        query: "primes",
++        code: "1",
++        input: false,
++        run: (e, arguments) -> Number {
++            n: primes_below(Number.from_saved(arguments)!.n + Number.from_saved(e.asked(more()))!.n),
++        }
++            .saved(),
++    }
++}
++
+ /// How many more than it was asked of each question looks at.
+ fn more() -> EngineQuestion { EngineQuestion { query: "more", code: "1", arguments: "".bytes() } }
+ 
+@@ -45,14 +48,14 @@ once fn run_base() -> string { "/tmp/avra-engine-cores-${this_process()}-${now_m
+ 
+ let questions = [question(2000 + i) for i in 0..40]
+ let across = Engine.opened(disk_store(EnginePath("${run_base()}/store")), definitions())
+-let answers = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
++let answers = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
+ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).asked(q))!.n for q in questions]
+ println(
+     "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().filter(it == "primes").length}",
+ )
+ let before = across.worked().filter(it == "primes").length
+ across.set(more(), Number { n: 500 }.saved())
+-let again = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
++let again = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
+ println(
+     "after an edit, each moved: ${[n > answers[i] for i, n in again].all(it)}; worked out by the asking process: ${across.worked().filter(it == "primes").length - before}",
+ )
+diff --git a/packages/std-engine/src/tests/forked_reads/forked_reads.av b/packages/std-engine/src/tests/forked_reads/forked_reads.av
+index 62e5578..a569071 100644
+--- a/packages/std-engine/src/tests/forked_reads/forked_reads.av
++++ b/packages/std-engine/src/tests/forked_reads/forked_reads.av
+@@ -20,18 +20,23 @@ fn definitions() -> List<EngineDefinition> {
+             input: false,
+             run: (_e, _arguments) -> Number { n: 7 }.saved(),
+         },
+-        EngineDefinition {
+-            query: "plus",
+-            code: "1",
+-            input: false,
+-            run: (e, arguments) -> Number {
+-                n: Number.from_saved(e.asked(base()))!.n + Number.from_saved(arguments)!.n,
+-            }
+-                .saved(),
+-        },
++        plus_definition(),
+     ]
+ }
+ 
++/// What `plus` is worked out by.
++fn plus_definition() -> EngineDefinition {
++    EngineDefinition {
++        query: "plus",
++        code: "1",
++        input: false,
++        run: (e, arguments) -> Number {
++            n: Number.from_saved(e.asked(base()))!.n + Number.from_saved(arguments)!.n,
++        }
++            .saved(),
++    }
++}
++
+ fn plus(n: int) -> EngineQuestion { EngineQuestion { query: "plus", code: "1", arguments: Number { n: n }.saved() } }
+ 
+ /// This run's own directory.
+@@ -40,7 +45,7 @@ once fn run_base() -> string { "/tmp/avra-engine-forked-reads-${this_process()}-
+ let questions = [plus(i) for i in 0..12]
+ let across = Engine.opened(disk_store(EnginePath("${run_base()}/store")), definitions())
+ let _ = across.asked_hash(base())
+-let answers = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
++let answers = [Number.from_saved(b)!.n for b in across.all_asked(plus_definition(), questions, 4)]
+ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).asked(q))!.n for q in questions]
+ println(
+     "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().length}",
+diff --git a/packages/std-engine/src/tests/undefined/undefined.av b/packages/std-engine/src/tests/undefined/undefined.av
+new file mode 100644
+index 0000000..524a91d
+--- /dev/null
++++ b/packages/std-engine/src/tests/undefined/undefined.av
+@@ -0,0 +1,4 @@
++// A question handed over by name alone to an engine that never learned its query is refused, naming what to open.
++use @std.engine.engine.{EngineQuestion, asked}
++
++println("${asked(EngineQuestion { query: "ping", code: "1", arguments: "".bytes() }).length}")
+diff --git a/packages/std-engine/src/tests/undefined/undefined.refuses b/packages/std-engine/src/tests/undefined/undefined.refuses
+new file mode 100644
+index 0000000..8f5be62
+--- /dev/null
++++ b/packages/std-engine/src/tests/undefined/undefined.refuses
+@@ -0,0 +1 @@
++no definition of `ping`: open an engine with this program's definitions

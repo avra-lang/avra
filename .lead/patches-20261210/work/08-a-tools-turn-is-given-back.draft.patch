@@ -1,0 +1,53 @@
+diff --color -ru a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -118,12 +118,23 @@
+         self.built_as(groups.map((g) -> self.planned(g)))
+     }
+ 
+-    /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends.
++    /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends — each turn given back
++    /// as the build that held it ends, so the last one running works on the cores the others left.
+     fn built_as(plans: List<ToolPlan>) -> List<ToolBuild> {
+         let ready = [i for i, p in plans if p.command() != null]
+         let lent = jobs_taken([processes_at_once(), ready.length].min()! - 1)
+-        let ran = parallel(ready.map((i) -> plans[i].command()!), lent + 1)
+-        jobs_given(lent)
++        let held = Cell.new(lent)
++        let ran = parallel(
++            ready.map((i) -> plans[i].command()!),
++            lent + 1,
++            () -> {
++                if held.get() > 0 {
++                    held.set(held.get() - 1)
++                    jobs_given(1)
++                }
++            },
++        )
++        jobs_given(held.get())
+         [match p {
+             .Ended(build) -> build,
+             .Ready(_command, refusal, named) -> match ran {
+diff --color -ru a/packages/std-process/src/process.av b/packages/std-process/src/process.av
+--- a/packages/std-process/src/process.av
++++ b/packages/std-process/src/process.av
+@@ -1483,8 +1483,9 @@
+ /// The commands run at most `limit` at a time — never unbounded by
+ /// accident: a list of a thousand is not a fork bomb — and their
+ /// outcomes in the list's order, unjudged. One past its deadline or its
+-/// cap stops every sibling and fails the whole.
+-export fn parallel(cs: List<Command>, limit: int) -> Result<List<Outcome>, ProcessError> {
++/// cap stops every sibling and fails the whole. `freed` is told each time one ends that leaves its place to nobody while
++/// another still runs: a turn its caller holds for nothing.
++export fn parallel(cs: List<Command>, limit: int, freed: fn() = () -> {}) -> Result<List<Outcome>, ProcessError> {
+     let width = if limit < 1 { 1 } else { limit }
+     let began = host_ms()
+     mut outs: List<Outcome?> = [nothing_yet for c in cs]
+@@ -1517,6 +1518,7 @@
+                 still_owners.push(owners[i])
+             }
+         }
++        if next == cs.length && !still.is_empty() { for _ended in still.length..live.length { freed() } }
+         live = still
+         owners = still_owners
+     }

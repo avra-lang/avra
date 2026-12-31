@@ -1,0 +1,267 @@
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+index 3989243..c7c7294 100644
+--- a/packages/std-engine/src/graph.av
++++ b/packages/std-engine/src/graph.av
+@@ -155,6 +155,57 @@ impl EnginePlaces {
+     fn listed() -> List<int> { [i * 64 + b for i, word in self.words.get() if word != 0 for b in 0..64 if (word >> b) & 1 == 1] }
+ }
+ 
++/// Numbers below 2^32, two to a word.
++type EngineHalves = { words: Cell<List<int>> = Cell.new([]), count: Cell<int> = Cell.new(0) }
++
++/// The bits a number takes.
++const HALF: int = 4294967295
++
++impl EngineHalves {
++    fn at(i: int) -> int { (self.words.get()[i >> 1] >> ((i & 1) << 5)) & HALF }
++
++    fn push(n: int) {
++        let i = self.count.get()
++        if i & 1 == 0 { self.words.push(n) } else { self.words.set_at(i >> 1, self.words.get()[i >> 1] | (n << 32)) }
++        self.count.set(i + 1)
++    }
++}
++
++/// What places learned they read, in one run of STRETCHES: each a place, how many it read, and each of those in order. A
++/// place that reads otherwise has a new stretch at the end, and the one before it is dead.
++type EngineStretches = { run: EngineHalves = EngineHalves {}, dead: Cell<int> = Cell.new(0) }
++
++/// The shortest run laid again for what is dead in it.
++const LEAST_LAID_AGAIN: int = 64
++
++impl EngineStretches {
++    /// `reads` of `place` put at the end: where its stretch begins.
++    fn put(place: int, reads: List<int>) -> int {
++        let at = self.run.count.get()
++        self.run.push(place)
++        self.run.push(reads.length)
++        for r in reads { self.run.push(r) }
++        at
++    }
++
++    fn place(at: int) -> int { self.run.at(at) }
++
++    fn count(at: int) -> int { self.run.at(at + 1) }
++
++    fn read(at: int, i: int) -> int { self.run.at(at + 2 + i) }
++
++    fn reads(at: int) -> List<int> { [self.read(at, i) for i in 0..self.count(at)] }
++
++    /// Where the stretch after the one at `at` begins, or the run ends.
++    fn after(at: int) -> int { at + 2 + self.count(at) }
++
++    /// The stretch at `at` is dead.
++    fn left(at: int) { self.dead.set(self.dead.get() + self.after(at) - at) }
++
++    /// Whether more of it is dead than not.
++    fn owed() -> bool { self.run.count.get() >= LEAST_LAID_AGAIN && self.dead.get() * 2 > self.run.count.get() }
++}
++
+ /// A value a place: in a list for the places from `from` on, given out in order, and by key for those below, few of which
+ /// one process learns anything of.
+ type EngineByPlace<T> = { from: int, below: Cell<Map<int, T>>, above: Cell<List<T?>> }
+@@ -180,13 +231,17 @@ impl EngineByPlace<T> {
+ /// What the question known as `key` answered, and what it read to.
+ export type EngineLearned = { key: EngineHash, answer: EngineHash, reads: List<EngineRead> }
+ 
++/// What a process learned of one place: `stretch` is where what it read stands, none where the columns say it already.
++type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
++
+ /// The graph as a process knows it: the columns it resumed, and over them the questions new to them, what it learned of
+ /// each place, the readers it learned, and the places suspect, gone, and being settled.
+ export type EngineGraph = {
+     laid: EngineLaid? = null,
+     placed: Cell<Map<EngineHash, int>> = Cell.new({}),
+     fresh: Cell<List<EngineHash>> = Cell.new([]),
+-    learned: EngineByPlace<EngineNode> = by_place(0),
++    learned: EngineByPlace<EngineKnown> = by_place(0),
++    stretches: Cell<EngineStretches> = Cell.new(EngineStretches {}),
+     readers: EngineByPlace<Cell<List<int>>> = by_place(0),
+     suspects: EnginePlaces = EnginePlaces {},
+     gone: EnginePlaces = EnginePlaces {},
+@@ -276,10 +331,13 @@ impl EngineGraph {
+         self.gone.has(place) && self.suspects.has(place)
+     }
+ 
++    /// Where what `place` read stands among the stretches.
++    fn stretch_of(place: int) -> int? { self.learned.at(place)?.stretch }
++
+     /// The reads of `place`, in the order it made them.
+     fn reads_of(place: int) -> List<int> {
+-        let own = self.learned.at(place)?.reads
+-        if own != null { return own! }
++        let own = self.stretch_of(place)
++        if own != null { return self.stretches.get().reads(own!) }
+         if place >= self.laid_count() { return [] }
+         let laid = self.laid!
+         [laid.reads.at(i) for i in laid.read_starts.at(place)..laid.read_starts.at(place + 1)]
+@@ -287,15 +345,15 @@ impl EngineGraph {
+ 
+     /// How many reads `place` made, and its `i`th: what a walk asks, no list made.
+     fn read_count(place: int) -> int {
+-        let own = self.learned.at(place)?.reads
+-        if own != null { return own!.length }
++        let own = self.stretch_of(place)
++        if own != null { return self.stretches.get().count(own!) }
+         if place >= self.laid_count() { return 0 }
+         self.laid!.read_starts.at(place + 1) - self.laid!.read_starts.at(place)
+     }
+ 
+     fn read_at(place: int, i: int) -> int {
+-        let own = self.learned.at(place)?.reads
+-        if own != null { own![i] } else { self.laid!.reads.at(self.laid!.read_starts.at(place) + i) }
++        let own = self.stretch_of(place)
++        if own != null { self.stretches.get().read(own!, i) } else { self.laid!.reads.at(self.laid!.read_starts.at(place) + i) }
+     }
+ 
+     /// Whether `place` read `read` the last time it was answered.
+@@ -354,24 +412,36 @@ impl EngineGraph {
+     /// `place` answers `answer`, having read `reads`: each read it did not make before learns its reader.
+     fn node_learned(place: int, answer: EngineHash, reads: List<int>, sure: bool) {
+         let before = self.reads_of(place)
+-        let alike = before == reads
+-        if !alike {
++        let own = self.stretch_of(place)
++        mut stretch = own
++        if before != reads {
+             mut known: Map<int, bool> = {}
+             for r in before { known.set(r, true) }
+             for r in reads { if before.is_empty() || !known.has(r) { self.reader_learned(r, place) } }
++            if own != null { self.stretches.get().left(own!) }
++            stretch = self.stretches.get().put(place, reads)
+         }
+-        let own = self.learned.at(place)?.reads
+         self
+             .learned
+-            .put(
+-                place,
+-                EngineNode {
+-                    place: place,
+-                    answer: answer,
+-                    reads: if alike { own } else { reads },
+-                    sure: sure,
+-                },
+-            )
++            .put(place, EngineKnown { place: place, answer: answer, stretch: stretch, sure: sure })
++        if self.stretches.get().owed() { self.stretches_laid() }
++    }
++
++    /// The stretches laid again without the dead.
++    fn stretches_laid() {
++        let before = self.stretches.get()
++        let anew = EngineStretches {}
++        mut at = 0
++        while at < before.run.count.get() {
++            let known = self.learned.at(before.place(at))!
++            if known.stretch == at {
++                self
++                    .learned
++                    .put(known.place, known with { stretch: anew.put(known.place, before.reads(at)) })
++            }
++            at = before.after(at)
++        }
++        self.stretches.set(anew)
+     }
+ 
+     /// `read` learns `reader`, once: the reads of one reader are learned together, so a second stands last.
+@@ -442,15 +512,25 @@ impl EngineGraph {
+         let unkept = [n.place for n in learned if !kept(self.key_at(n.place), n.answer)]
+         EngineOver {
+             fresh: self.fresh.get(),
+-            learned: [n for n in learned if self.differs(n)],
++            learned: [self.node_of(n) for n in learned if self.differs(n)],
+             suspects: self.suspects.listed(),
+             gone: self.gone.listed().concat(unkept),
+         }
+     }
+ 
++    /// `known` as it is kept.
++    fn node_of(known: EngineKnown) -> EngineNode {
++        EngineNode {
++            place: known.place,
++            answer: known.answer,
++            reads: if known.stretch == null { null } else { self.reads_of(known.place) },
++            sure: known.sure,
++        }
++    }
++
+     /// Whether `node` is other than what the columns say of its place.
+-    fn differs(node: EngineNode) -> bool {
+-        if node.reads != null || node.place >= self.laid_count() { return true }
++    fn differs(node: EngineKnown) -> bool {
++        if node.stretch != null || node.place >= self.laid_count() { return true }
+         let laid = self.laid!
+         laid.answer_at(node.place) != node.answer ||
+             node.sure != (laid.marks.at(node.place) == SURE)
+diff --git a/packages/std-engine/src/tests/graph_spec.av b/packages/std-engine/src/tests/graph_spec.av
+index 00aa304..bd62ed1 100644
+--- a/packages/std-engine/src/tests/graph_spec.av
++++ b/packages/std-engine/src/tests/graph_spec.av
+@@ -6,7 +6,7 @@
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.store.{EngineMemoryStore, memory_store}
+-use @std.test.{same}
++use @std.test.{facts, same}
+ 
+ @Encoded
+ type Place = { i: int }
+@@ -210,7 +210,58 @@ fn fault(seed: int, shape: Shape, turns: int) -> string? {
+ /// The first three faults of `count` worlds of `shape`.
+ fn faults(shape: Shape, count: int) -> string { [f! for seed in 0..count for f in [fault(seed, shape, 12)] if f != null].take(3).join("; ") }
+ 
++/// How long the run of what was read is after `turns` edits in one process, none of them kept, and how long at its
++/// longest: one question reading eight others, or the last first, as the input says.
++fn run_lengths(turns: int) -> List<int> {
++    let holds = Cell.new(0)
++    let e = Engine
++        .opened(
++            memory_store(),
++            [
++                EngineDefinition {
++                    query: "input",
++                    laid: "1",
++                    code: "1",
++                    input: true,
++                    run: (_e, _a) -> Answer { n: holds.get() }.saved(),
++                },
++                ..[EngineDefinition {
++                    query: "node${q}",
++                    laid: "1",
++                    code: "1",
++                    input: false,
++                    run: (e, a) -> {
++                        let i = Place.from_saved(a)!.i
++                        if i > 0 { return Answer { n: i }.saved() }
++                        let turned = Answer.from_saved(e.asked(question(0, true)))!.n % 2
++                        Answer {
++                            n: [Answer
++                                .from_saved(e.asked(question(if turned == 0 { k } else { 9 - k }, false)))!
++                                .n for k in 1..9]
++                                .fold(0, (n, x) -> n * 10 + x),
++                        }
++                            .saved()
++                    },
++                } for q in 0..QUERIES],
++            ],
++        )
++    mut longest = 0
++    for turn in 0..turns {
++        holds.set(turn)
++        e.changed([question(0, true).key()])
++        let n = Answer.from_saved(e.asked(question(0, false)))!.n
++        if n != if turn % 2 == 0 { 12345678 } else { 87654321 } { return [-1, turn] }
++        longest = [longest, e.graph.get().stretches.get().run.count.get()]
++            .fold(0, (a, b) -> if a > b { a } else { b })
++    }
++    [e.graph.get().stretches.get().run.count.get(), longest]
++}
++
+ spec "the graph of reads, under random edits" {
++    then "a question that reads otherwise at every edit of a process that keeps nothing leaves no more than its run's shortest" {
++        let lengths = run_lengths(500)
++        facts({"answered": lengths[0] > 0, "let go of": lengths[1] < 100})
++    }
+     then "questions whose reads appear and vanish answer as afresh, none worked out unasked, none worked out twice over" { same(faults(Shape.Below, 40), "") }
+     then "questions on cycles, solved least, answer as plain code does" { same(faults(Shape.Least, 40), "") }
+     then "questions on cycles that answer what they declare answer as afresh" { same(faults(Shape.Declared, 40), "") }

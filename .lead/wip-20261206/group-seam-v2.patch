@@ -1,0 +1,1286 @@
+diff --git a/.lead/plan_tree.html b/.lead/plan_tree.html
+index 061aa85f563..040a63ddc57 100644
+--- a/.lead/plan_tree.html
++++ b/.lead/plan_tree.html
+@@ -54,18 +54,20 @@ footer{color:var(--mute);font-size:14px}
+ </main>
+ <script>
+ {
+-const UPDATED="2026-12-06 17:40";
++const UPDATED="2026-12-06 21:00";
+ // [title, status, note, children]; status: d done, w in progress, t to do, f deferred
+ const T=["Stage C complete","w","",[
+  ["12-06: restart after the machine crash","w","serial, one heavy run at a time; lane WIP saved as patches (.lead/wip-20261206)",[
+   ["One core by default for suites","w","std-avra suite 89 s at 2.1 GB peak, vs 5.5 GB killed at the default; OrbStack/Notion quit: 5.4 GB free",[]],
+   ["A case's answers are never dropped","d","all_of + 10 cases (3cf99d83045); @must_use law type.must_use (a399da4b2bf): red team 8 programs, 4 refusals exact, 0 tree hits; method_readable restored",[]],
+-  ["Quote of declarations lowers (slice 1b)","d","d8b86875e9d on patterns lane: Decls over a template; a holed quote refused (deferral 32)",[]],
++  ["Quote of declarations lowers (slice 1b)","d","on main (48eead098ac): Decls over a template; a holed quote refused (deferral 32)",[]],
+   ["Voices: 12 gaps outside the baseline","t","avra-07ko",[]],
++  ["ctx.unread survey: whole-program walk on every cold build","t","ticketed 12-06; want a per-definition question",[]],
+   ["Compiler build memory","w","warm build fits in 4.7 GB; standalone build of the fixed compiler running; e023b224ed8: ReadTable.put orphaned six words a repeated part read (≈3.6 GB growth), fixed + failing-first test; avra-dcuf (store loads whole) open; builds now run under the in-process ceiling AVRA_MEM_CEILING_MB",[]],
+   ["std-program: 4 pre-existing failures","t","disk_store compaction (2), a draft write failing mid-run, vouch with no seal (index 1 out of bounds); same on HEAD",[]],
+   ["HEAD compiler source did not build (method_readable)","w","ff1a5ffedd4 dropped it; restored over the new helpers; picks touching the compiler now need a gen-1 build",[]],
+-  ["avra-imzk: host rows from the call site","w","committed on lane (1d19804e8b1), std-avra 780/780; native extern program + red team owed (needs a build)",[]],
++  ["avra-imzk: host rows from the call site","d","on main (e7e89ee66dc, 74cbf4a574b): labs/sqrt/strlen/abs(i32)/srand eval == native; a List seat refused (deferral 30 paid)",[]],
++  ["Group seam: an edit re-emits only its groups (verbs lane)","w","patch applied on main, uncommitted; it broke every compile-time annotation (ctx frame rows were Reach.World) — frame rows now pure; avra2 rebuilding cold (>50 min: the ctx.unread survey re-walks the whole program)",[]],
+   ["Lanes: decl-types, patterns, verbs","t","resume one at a time from the saved patches",[]],
+   ["avra2 self-check: 8 `then` mismatches","t","not investigated",[]],
+  ]],
+diff --git a/docs/2026_12_03_MEANING.md b/docs/2026_12_03_MEANING.md
+index 1259d6bd209..92f5f8e94e1 100644
+--- a/docs/2026_12_03_MEANING.md
++++ b/docs/2026_12_03_MEANING.md
+@@ -767,6 +767,20 @@ Each entry: what was decided, why, and what fires it.
+    quote as its text with no fills, and refuses one holding a hole (`holed_quote`) rather than build it without its fill.
+    FIRES: the first generator the new front end builds that splices a value — every `@derive` does.
+ 
++33. **The old front answers a build's group seam with its whole program.** `BuildFront.group` and `outline` default to
++   `lowered`, which `CompilerFront` answers whole and holds in a `Cell`, so under it every group's object still reads
++   the program and an edit re-emits them all, as before the seam. `SyntaxFront` answers the seam with a question per
++   group (`SyntaxGroups.code`, memory placed per group), so under it an edit re-emits the groups it moved. FIRES: step
++   8, `CompilerFront` deleted — then the defaults go and `group`/`outline` are every front's to answer.
++34. **A lambda that calls a fn value or a `dyn` box is framed whether or not any context exists.** Framing is the
++   lambda's own fact (`reads_context`, compiler/item_context_framing.av), so it cannot ask what a program declares,
++   and a call through a value may run a lambda of a package above that reads one. Such a lambda pays one lane and a
++   compare at entry. A body that places a box of a placed trait frames those boxes the same way. FIRES: the census
++   of `check packages/std-avrac` before and after; if the cost passes 1%, the tightening is a value's own reach (what
++   a value seat can be filled with), never a program survey.
++35. **The `ctx.unread` law still reads the per-program survey** (compiler/item_context_reads.av), which framing no
++   longer does. FIRES: when the law moves to the new front end, it reads `reads_context` too.
++
+ ## BACK ON THE DESIGN: the front end as `@std/engine` questions and rows (owner, 12-04 — first priority)
+ 
+ Re-read against docs/2026_12_02_FRONT_END.md §2, §9 and `@std/engine` (engine.av, rows.av, marks.av). What was built
+diff --git a/packages/cli/src/commands/syntax_front.av b/packages/cli/src/commands/syntax_front.av
+index 36add12ce44..913d48860f7 100644
+--- a/packages/cli/src/commands/syntax_front.av
++++ b/packages/cli/src/commands/syntax_front.av
+@@ -2,17 +2,19 @@
+ //! the package here and the prelude each placed, every package they reach placed by its manifest, and listed by
+ //! asking, the program asked of the entry. Its link is the build's own question, over the packages the program stands
+ //! in.
+-use @std.avra.{AvraUnit}
++use @std.avra.{AvraBuilt, AvraSymbol, AvraUnit}
+ use @std.avra.items.{AvraSpan, AvraVoice, rendered}
+ use @std.avra.package.{AvraPackage}
+ use @std.avra.types.{PRELUDE}
+ use @std.avrac.compiler.lower.{Body, Lowered}
+-use @std.avrac.compiler.memory.{memory}
++use @std.avrac.compiler.memory.{memory, memory_late}
+ use @std.avrac.core.{Layout, new_type_registry}
+-use @std.build.front.{BuildFront}
++use @std.build.front.{BuildFront, BuildGroupCode, BuildOutline}
+ use @std.build.plan.{BuildLinking}
++use @std.engine.encoding.{Saved}
+ use @std.engine.engine.{in_force}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_text}
++use @std.ir.{symbols_of}
+ use @std.path.{joined_path}
+ use @std.text.{LineStarts, line_starts}
+ 
+@@ -21,25 +23,7 @@ export type SyntaxFront = { compiler: CompilerFront }
+ 
+ impl BuildFront for SyntaxFront {
+     fn lowered(entry: EngineLocation) -> Result<Lowered, string> {
+-        let disk = self.compiler.disk
+-        place_prelude(disk.std)
+-        let package? = entry.place.package() else { fail unplaced_entry(entry) }
+-        let me? = entry_package(package) else { fail unplaced_entry(entry) }
+-        if !me.listing().paths.contains(entry.path) { me.admit(entry.path) }
+-        me.place_reached(disk.std)
+-        let built = me.program(entry.path)
+-        if !built.refused.is_empty() {
+-            fail built
+-                .refused
+-                .map(
+-                    (s) -> voiced_at(
+-                        if s.home == null { entry } else { built.homes[s.home!] },
+-                        s.span,
+-                        s.voice,
+-                    ),
+-                )
+-                .join("\n")
+-        }
++        let built = self.built(entry)?
+         memory(
+             Lowered {
+                 fns: built.units.map(body_of),
+@@ -52,6 +36,41 @@ impl BuildFront for SyntaxFront {
+         )
+     }
+ 
++    /// Each unit the program reaches, named, with its size: what a build groups, no memory placed.
++    fn outline(entry: EngineLocation) -> Result<BuildOutline, string> {
++        let built = self.built(entry)?
++        .Ok(
++            BuildOutline {
++                names: built.units.map(it.symbol.spelled()),
++                sizes: built.units.map(it.ins.length),
++            },
++        )
++    }
++
++    /// The group `names` names, as its own question answers it: an edit to a unit outside it, which moves none of the
++    /// group's units nor any seat they call, leaves the answer standing.
++    fn group(entry: EngineLocation, names: List<string>, entry_too: bool) -> Result<
++        BuildGroupCode,
++        string,
++    > {
++        let package? = entry.place.package() else { fail unplaced_entry(entry) }
++        let code = SyntaxGroups { package: entry_package(package)?.name ?? package }
++            .code(entry.path, names, entry_too)
++        .Ok(
++            BuildGroupCode {
++                lowered: Lowered {
++                    fns: code.units.concat(code.declared).map(body_of),
++                    entry: body_of(code.entry ?? no_entry()) with { name: ENTRY },
++                    types: new_type_registry(),
++                    diagnostics: [],
++                    externs: [],
++                    statics: [],
++                },
++                at: [i for i in 0..code.units.length],
++            },
++        )
++    }
++
+     /// The link over the packages the program stands in: a package the program imports and never calls links none of
+     /// its C.
+     fn linking(entry: EngineLocation) -> Result<BuildLinking, string> {
+@@ -63,6 +82,63 @@ impl BuildFront for SyntaxFront {
+     fn case_files(_entry: EngineLocation) -> List<EngineLocation> { [] }
+ }
+ 
++impl SyntaxFront {
++    /// The program `entry` starts, as the package that holds it builds it — the prelude and every package it reaches
++    /// placed first; what it refuses, said where each refusal stands.
++    fn built(entry: EngineLocation) -> Result<AvraBuilt, string> {
++        let disk = self.compiler.disk
++        place_prelude(disk.std)
++        let package? = entry.place.package() else { fail unplaced_entry(entry) }
++        let me? = entry_package(package) else { fail unplaced_entry(entry) }
++        if !me.listing().paths.contains(entry.path) { me.admit(entry.path) }
++        me.place_reached(disk.std)
++        let built = me.program(entry.path)
++        if built.refused.is_empty() { return built }
++        fail built
++            .refused
++            .map(
++                (s) -> voiced_at(
++                    if s.home == null { entry } else { built.homes[s.home!] },
++                    s.span,
++                    s.voice,
++                ),
++            )
++            .join("\n")
++    }
++}
++
++/// A package's program, as a build emits it a group at a time.
++type SyntaxGroups = { package: string }
++
++impl SyntaxGroups {
++    /// The units `names` names of the program `path` starts — the entry's too where `entry` — their memory placed as the
++    /// program's every unit reads it, and each other unit they name declared by its seats alone.
++    @question
++    fn code(path: string, names: List<string>, entry: bool) -> SyntaxGroupCode {
++        let built = AvraPackage { name: self.package }.program(path)
++        let own = [u for u in built.units if names.contains(u.symbol.spelled())]
++        let late = own.concat(if entry { [built.entry] } else { [] })
++        let placed = memory_late(built.units.map(body_of), late.map(body_of))
++        let units = [u with { ins: placed[i].ins } for i, u in late]
++        let called = [s for u in late for i in u.ins for s in symbols_of(i)]
++        SyntaxGroupCode {
++            units: units.take(own.length),
++            entry: if entry { units[own.length] } else { null },
++            declared: [declared_only(u) for u in built.units if !names.contains(u.symbol.spelled()) && called.contains(u.symbol.spelled())],
++        }
++    }
++}
++
++/// A group's units, the entry where the group holds it, and each unit outside the group they name.
++@Saved
++type SyntaxGroupCode = { units: List<AvraUnit>, entry: AvraUnit?, declared: List<AvraUnit> }
++
++/// The entry of a group that holds none: no seats, no instructions.
++fn no_entry() -> AvraUnit { AvraUnit { symbol: AvraSymbol { head: null }, seats: [], answer: null, ins: [], layouts: [] } }
++
++/// `u` as a unit calling it reads it: its name and its seats, nothing of its body.
++fn declared_only(u: AvraUnit) -> AvraUnit { u with { ins: [], layouts: [], refused: [], asked: [], home: null } }
++
+ /// The prelude placed in the engine in force, below the std root `std`.
+ export fn place_prelude(std: string) { let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, PRELUDE_DIR)) }
+ 
+diff --git a/packages/std-avrac/src/compiler/item_cases.av b/packages/std-avrac/src/compiler/item_cases.av
+index 4ec08a09504..67b422b722c 100644
+--- a/packages/std-avrac/src/compiler/item_cases.av
++++ b/packages/std-avrac/src/compiler/item_cases.av
+@@ -174,7 +174,6 @@ export fn made_suite(
+         null,
+         [],
+         files.first()?.package_name,
+-        framing: files,
+     )
+     let lowered = match made {
+         .Made(l) -> l,
+diff --git a/packages/std-avrac/src/compiler/item_context_framing.av b/packages/std-avrac/src/compiler/item_context_framing.av
+index 3c238269fd9..3b677f3cc6b 100644
+--- a/packages/std-avrac/src/compiler/item_context_framing.av
++++ b/packages/std-avrac/src/compiler/item_context_framing.av
+@@ -1,67 +1,26 @@
+-//! WHICH LAMBDAS CARRY THEIR FRAME OF CONTEXTS, in a program: those whose body reads a context, as
+-//! the program's survey of what it reads finds it (compiler/item_context_reads.av), each with the
+-//! frame current where it is made, entered where it runs. The survey reads every body as it is
+-//! lowered with nothing framed — framing a lambda changes nothing of what it reads — and a body the
+-//! program frames a lambda of is asked again with those lambdas framed, its own answer apart from the
+-//! one every other program shares. A body that boxes, calls through or places a box of a placed
+-//! trait is framed too, so those boxes carry the frame they are placed under. A program that declares
+-//! no context frames nothing, and reads nothing here but that.
+-use @std.meta.{derive}
+-use @std.program.address.{SourceFileAddress}
++//! WHICH LAMBDAS CARRY THEIR FRAME OF CONTEXTS: each a body lifts that may read a context — directly,
++//! through a call whose callee may, by calling a fn value or a `dyn` box (either may run anything), or
++//! by making a lambda that may. It is the lambda's own fact, read off the body lowered with nothing
++//! framed, so a body frames alike in every program that runs it, and one whose lambdas never reach a
++//! read frames nothing. A body that boxes, calls through, places or rehomes a box of a placed trait
++//! frames those boxes too.
+ use @std.program.query_engine.{QueryDefinition, QueryEngine}
+-use @std.program.saved_derive.{Saved}
+ use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
+-use core.{CalledFn, ContextMarks, PLACED_FRAMES, distinct, flatten, some_list}
++use core.{CalledFn, ContextMarks, Ins, PLACED_FRAMES, STATIC_FN}
+ 
+-/// The lambdas of one body a program frames: the body's unit, and the symbol each lambda lifts under.
+-@derive(Saved)
+-type UnitFraming = { unit: string, lambdas: List<string> }
+-
+-/// The lambdas a program frames, by the unit of each body that makes some.
+-@derive(Saved)
+-type ProgramFraming = { units: List<UnitFraming> }
+-
+-/// What the body known by `unit` frames in the program that runs from the files `roots` — a file's
+-/// statements, and each case it writes: none where the files a root reaches declare no context, or
+-/// the body makes no lambda that reads one and boxes, calls through or places no placed box.
+-export fn framed_lambdas(engine: QueryEngine, roots: List<SourceFileAddress>, unit: string) -> List<
+-    string,
+-> {
+-    distinct(
+-        flatten(
+-            [u.lambdas for r in roots for u in entry_framing(engine, r).units if u.unit == unit],
+-        ),
+-    )
+-}
+-
+-/// The unit a file's entry is framed by.
+-export fn entry_unit(file: SourceFileAddress) -> string { "entry:${file.package_name}:${file.path_in_package}" }
+-
+-/// What a program run from the file `entry` frames, body by body — from its statements, and from each
+-/// case it writes, which a suite runs: nothing where the files it reaches declare no context, so a
+-/// package's other programs pay nothing for one that sets one.
+-@query("laws")
+-fn entry_framing(engine: QueryEngine, entry: SourceFileAddress) -> ProgramFraming {
+-    if entry_contexts(engine, entry).is_empty() { return ProgramFraming { units: [] } }
+-    let survey = read_survey(engine, entry.package_name)
+-    let statements = [UnitBody { unit: entry_unit(entry), body: b } for b in some_list(entry_plain(engine, entry))]
+-    let cases = file_cases(engine, entry).cases
+-    let specs = [UnitBody { unit: case_symbol(entry, k), body: b } for k, c in cases for b in some_list(lowered_case(engine, entry, c.item, c.index, case_symbol(entry, k), []))]
+-    let bodies = statements.concat(specs)
+-    for b in bodies { let _ = survey.settled(b.body) }
+-    let own = [UnitFraming { unit: b.unit, lambdas: framed_in(survey, b.body) } for b in bodies]
+-    let called = [UnitFraming { unit: c.symbol, lambdas: framed_in(survey, b) } for c in survey.met_calls.get() for b in some_list(reached_body(engine, c))]
+-    ProgramFraming { units: [u for u in own.concat(called) if !u.lambdas.is_empty()] }
++/// The lambdas the body `asked` names frames, by the symbol each lifts under.
++@query("lower")
++fn body_framing(engine: QueryEngine, asked: BodyAsked) -> List<string> {
++    let plain? = plain_body(engine, asked) else { return [] }
++    framing_of(engine, plain)
+ }
+ 
+-/// A body a program runs from, and the unit it is known by.
+-type UnitBody = { unit: string, body: LoweredFn }
+-
+-/// What `f` frames: each lambda it lifts whose body reads a context, and its placed boxes where it
+-/// boxes, calls through or places one.
+-fn framed_in(survey: ReadSurvey, f: LoweredFn) -> List<string> {
++/// The lambdas the body `f`, lowered with nothing framed, frames: each it lifts that may read a
++/// context, and its placed boxes where it boxes, calls through or places one.
++fn framing_of(engine: QueryEngine, f: LoweredFn) -> List<string> {
+     let placing = [f.marks].concat([l.marks for l in f.lifts]).any((m) -> places(m))
+-    reading_lifts(survey, f).concat(if placing { [PLACED_FRAMES] } else { [] })
++    [l.symbol for l in f.lifts if reaches_read(engine, reached(f, l.ins, [l.symbol]))]
++        .concat(if placing { [PLACED_FRAMES] } else { [] })
+ }
+ 
+ /// Whether a body marked `m` boxes, calls through, places or rehomes a box of a placed trait.
+@@ -72,13 +31,78 @@ fn places(m: ContextMarks) -> bool {
+         !m.rehomes.is_empty()
+ }
+ 
+-/// The lambdas `f` lifts whose body reads a context, walked from no frame with every box the survey
+-/// met known.
+-fn reading_lifts(survey: ReadSurvey, f: LoweredFn) -> List<string> {
+-    [l.symbol for l in f.lifts if !survey.walk(l.ins, l.layouts, f, l.marks).reads.is_empty()]
++/// What instructions of a body reach: whether one reads a context or calls what may run anything,
++/// and the declared fns they call.
++type LambdaReach = { reads: bool, callees: List<CalledFn> }
++
++/// What `ins` of the body `owner` reach, a lambda they make walked as their own; `made` the lambdas
++/// walked already.
++fn reached(owner: LoweredFn, ins: List<Ins>, made: List<string>) -> LambdaReach {
++    mut callees: List<CalledFn> = []
++    for x in ins {
++        let r? = reach_of(owner, x, made) else { continue }
++        if r.reads { return READS }
++        callees = callees.concat(r.callees)
++    }
++    LambdaReach { reads: false, callees: callees }
++}
++
++/// What the instruction `x` of the body `owner` reaches, absent where it reaches nothing.
++fn reach_of(owner: LoweredFn, x: Ins, made: List<string>) -> LambdaReach? {
++    match x {
++        .CallRt(_, row, _) if row == READ_ROW -> READS,
++        .CallPtr(_, _, _) -> READS,
++        .Call(_, callee, _) -> {
++            let c? = callee_named(owner, callee) else { return null }
++            LambdaReach { reads: false, callees: [c] }
++        },
++        .FnAddr(_, sym) -> made_reached(owner, sym, made),
++        .StaticAddr(_, sym) if sym.starts_with(STATIC_FN) -> made_reached(owner, sym.substring(STATIC_FN.length, sym.length), made),
++        rest -> null,
++    }
++}
++
++/// What the lambda `owner` lifts as `symbol` reaches, made where `made` are being walked: nothing
++/// where it is one of them.
++fn made_reached(owner: LoweredFn, symbol: string, made: List<string>) -> LambdaReach {
++    if made.contains(symbol) { return REACHES_NOTHING }
++    let l? = owner.lifts.find(it.symbol == symbol) else { return REACHES_NOTHING }
++    reached(owner, l.ins, made.concat([symbol]))
++}
++
++/// What reaches a read.
++const READS: LambdaReach = LambdaReach { reads: true, callees: [] }
++
++/// What reaches neither a read nor a call.
++const REACHES_NOTHING: LambdaReach = LambdaReach { reads: false, callees: [] }
++
++/// Whether what `r` reaches may read a context: it reads one, or a fn it calls may.
++fn reaches_read(engine: QueryEngine, r: LambdaReach) -> bool { r.reads || r.callees.any(reads_context(engine, body_asked(engine, it))) }
++
++/// Whether running the body `asked` names may read a context: it, or a body it calls, reads one,
++/// calls a fn value or a `dyn` box, or makes a lambda that does. Each body is walked once, so a cycle
++/// of calls ends.
++@query("lower")
++fn reads_context(engine: QueryEngine, asked: BodyAsked) -> bool {
++    let first? = plain_body(engine, asked) else { return false }
++    mut seen: Map<string, bool> = {}
++    mut owed = [first]
++    while !owed.is_empty() {
++        let f = owed.last()!
++        owed = owed.take(owed.length - 1)
++        let r = reached(f, f.ins, [])
++        if r.reads { return true }
++        for c in r.callees {
++            if seen.has(c.symbol) { continue }
++            seen.set(c.symbol, true)
++            let b? = plain_body(engine, body_asked(engine, c)) else { continue }
++            owed.push(b)
++        }
++    }
++    false
+ }
+ 
+ collect listed_framing_facts: List<ListedQuery> = @query_definition in self as ListedQuery { definition: it } by it.name
+ 
+-/// The queries which lambdas a program frames is read through, for a process to hand its engine.
++/// The queries which lambdas a body frames is read through, for a process to hand its engine.
+ export fn framing_fact_definitions() -> List<QueryDefinition> { definitions_of(listed_framing_facts) }
+diff --git a/packages/std-avrac/src/compiler/item_context_reads.av b/packages/std-avrac/src/compiler/item_context_reads.av
+index 2714cf09d13..a7f38d1081b 100644
+--- a/packages/std-avrac/src/compiler/item_context_reads.av
++++ b/packages/std-avrac/src/compiler/item_context_reads.av
+@@ -539,7 +539,7 @@ fn closure_contexts(engine: QueryEngine, file: SourceFileAddress) -> FileContext
+ }
+ 
+ /// The contexts one file declares, held apart from the rest of what it declares: a use reads the
+-/// declaration, never its file, so a program's framing reads which contexts its files declare and
++/// declaration, never its file, so a law over a program reads which contexts its files declare and
+ /// stands while a file gains, loses or renames anything else.
+ @derive(Saved)
+ type FileContexts = { contexts: List<ContextDeclared> }
+diff --git a/packages/std-avrac/src/compiler/item_defaults.av b/packages/std-avrac/src/compiler/item_defaults.av
+index 05666461d11..85d033bcef5 100644
+--- a/packages/std-avrac/src/compiler/item_defaults.av
++++ b/packages/std-avrac/src/compiler/item_defaults.av
+@@ -164,6 +164,7 @@ export fn lowered_default(
+     method: string,
+     written_as: string?,
+     parameters: List<ParameterLayout>?,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let g? = default_giver(engine, file, owner, method, written_as, true) else { return null }
+     let giver = g.giver
+@@ -183,6 +184,7 @@ export fn lowered_default(
+         },
+         given_unit(giver, method, file, owner, written_as),
+         parameters,
++        framed: framed,
+     )
+ }
+ 
+diff --git a/packages/std-avrac/src/compiler/item_entry.av b/packages/std-avrac/src/compiler/item_entry.av
+index 7f107dd2ffa..cefe3415270 100644
+--- a/packages/std-avrac/src/compiler/item_entry.av
++++ b/packages/std-avrac/src/compiler/item_entry.av
+@@ -49,11 +49,12 @@ fn entry_signed(read: EntryRead) -> SignedBody? {
+ /// exit, which answers the process's status. The names they bind stand in a scope of their own inside
+ /// the entry's seats, of which it has none. A file that runs none has an entry that only exits.
+ export fn lowered_entry(engine: QueryEngine, file: SourceFileAddress) -> LoweredFn? {
+-    lowered_entry_under(engine, file, framed_lambdas(engine, [file], entry_unit(file)))
++    let plain? = entry_plain(engine, file) else { return null }
++    let framed = framing_of(engine, plain)
++    if framed.is_empty() { plain } else { lowered_entry_under(engine, file, framed) }
+ }
+ 
+-/// The entry of `file` lowered with none of its lambdas framed: what the survey of what a program
+-/// reads reads, before it knows which lambdas a program frames.
++/// The entry of `file` lowered with none of its lambdas framed.
+ export fn entry_plain(engine: QueryEngine, file: SourceFileAddress) -> LoweredFn? { lowered_entry_under(engine, file, []) }
+ 
+ /// The entry of `file`, its lambdas `framed` carrying their frame of contexts.
+diff --git a/packages/std-avrac/src/compiler/item_generators.av b/packages/std-avrac/src/compiler/item_generators.av
+index a7a7a63bc0f..23fa141cf5e 100644
+--- a/packages/std-avrac/src/compiler/item_generators.av
++++ b/packages/std-avrac/src/compiler/item_generators.av
+@@ -1162,7 +1162,7 @@ fn defaulted_arg(engine: QueryEngine, named: DeclaredName, at: int) -> HandedArg
+ /// What the default the annotation fn `named` writes for its seat `seat` settles to, run as a
+ /// program of its own: a number, a truth, a float or text.
+ fn settled_default(engine: QueryEngine, named: DeclaredName, seat: string) -> HandedArg {
+-    let low? = lowered_seat_default(engine, named.file, named.name, seat) else { return HandedArg.Uncrossed(unspelled_arg()) }
++    let low? = lowered_seat_default(engine, named.file, named.name, seat, []) else { return HandedArg.Uncrossed(unspelled_arg()) }
+     if !low.whole() { return HandedArg.Uncrossed(unsettled_default(low.missing[0])) }
+     let symbol = declared_symbol(named.file, "${named.name}.${seat}\$default")
+     let made = made_reaching(
+diff --git a/packages/std-avrac/src/compiler/item_lowered.av b/packages/std-avrac/src/compiler/item_lowered.av
+index f5743b8639e..da51ef2c27b 100644
+--- a/packages/std-avrac/src/compiler/item_lowered.av
++++ b/packages/std-avrac/src/compiler/item_lowered.av
+@@ -198,9 +198,18 @@ export fn lowered_settled(
+     name: string,
+     parameters: List<ParameterLayout>?,
+     settled: List<SettledSeat>,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let signed? = signed_body(engine, file, name) else { return null }
+-    lowered_signed(engine, file, answered_fn(engine, file, name, signed), name, parameters, settled)
++    lowered_signed(
++        engine,
++        file,
++        answered_fn(engine, file, name, signed),
++        name,
++        parameters,
++        settled,
++        framed,
++    )
+ }
+ 
+ /// The fn `file` declares as `name`, its body `signed` as its inference answers it, typed, and the
+@@ -1355,9 +1364,10 @@ export fn lowered_trait_static(
+     file: SourceFileAddress,
+     owner: string,
+     name: string,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let signed? = trait_static_body(engine, TraitAt { file: file, name: owner }, name) else { return null }
+-    lowered_signed(engine, file, signed, "${owner}.${name}", null)
++    lowered_signed(engine, file, signed, "${owner}.${name}", null, framed: framed)
+ }
+ 
+ /// The static `all` of the enum `subject` names whose variants carry nothing, as a callee of its
+@@ -1496,9 +1506,10 @@ export fn lowered_field_default(
+     owner: string,
+     field: string,
+     under: List<ParameterLayout>?,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let signed? = field_default_body(engine, file, owner, field) else { return null }
+-    signed_lowered(engine, file, signed, "${owner}.${field}\$default", under)
++    signed_lowered(engine, file, signed, "${owner}.${field}\$default", under, framed: framed)
+ }
+ 
+ /// The default the record or component `file` declares as `owner` writes for its field `field`, as
+@@ -1531,9 +1542,10 @@ export fn lowered_seat_default(
+     file: SourceFileAddress,
+     owner: string,
+     seat: string,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let signed? = signed_body(engine, file, owner) else { return null }
+-    seat_default_lowered(engine, file, signed, owner, seat)
++    seat_default_lowered(engine, file, signed, owner, seat, framed)
+ }
+ 
+ /// The default the fn `signed`, its unit named `unit`, writes for its seat `seat`, lowered as a fn of
+@@ -1544,9 +1556,10 @@ export fn seat_default_lowered(
+     signed: SignedBody,
+     unit: string,
+     seat: string,
++    framed: List<string> = [],
+ ) -> LoweredFn? {
+     let defaulted? = seat_default_body(signed, seat) else { return null }
+-    signed_lowered(engine, file, defaulted, "${unit}.${seat}\$default", null)
++    signed_lowered(engine, file, defaulted, "${unit}.${seat}\$default", null, framed: framed)
+ }
+ 
+ /// The default the fn `signed` writes for its seat `seat`, as a body of no seats answering the seat's
+diff --git a/packages/std-avrac/src/compiler/item_methods_lowered.av b/packages/std-avrac/src/compiler/item_methods_lowered.av
+index e8fc4870ac1..cdcc95aca77 100644
+--- a/packages/std-avrac/src/compiler/item_methods_lowered.av
++++ b/packages/std-avrac/src/compiler/item_methods_lowered.av
+@@ -78,13 +78,14 @@ export fn lowered_method_seat_default(
+     method: string,
+     seat: string,
+     statics: bool,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let impls = impls_with(engine, of, owner, method, statics)
+-    if impls.is_empty() && !statics { return trait_member_default(engine, of, owner, method, seat) }
++    if impls.is_empty() && !statics { return trait_member_default(engine, of, owner, method, seat, framed) }
+     if impls.length != 1 { return null }
+     let m? = signed_method(engine, impls[0], method, statics) else { return null }
+     let unit = "${owner}.${method}"
+-    let own = seat_default_lowered(engine, impls[0].file, m.signed, unit, seat)
++    let own = seat_default_lowered(engine, impls[0].file, m.signed, unit, seat, framed)
+     if own != null { return own }
+     let implemented = implemented_by(engine, impls[0])
+     let d? = trait_seat_default(engine, implemented, method, seat) else { return null }
+@@ -95,6 +96,7 @@ export fn lowered_method_seat_default(
+         default_signed(d, ty, seat),
+         "${unit}.${seat}\$default",
+         null,
++        framed: framed,
+     )
+ }
+ 
+@@ -172,6 +174,7 @@ fn trait_member_default(
+     owner: string,
+     method: string,
+     seat: string,
++    framed: List<string>,
+ ) -> LoweredFn? {
+     let held = TraitAt { file: file, name: owner }
+     let d? = trait_seat_default(engine, held, method, seat) else { return null }
+@@ -183,6 +186,7 @@ fn trait_member_default(
+         default_signed(d, ty, seat),
+         "${owner}.${method}.${seat}\$default",
+         null,
++        framed: framed,
+     )
+ }
+ 
+diff --git a/packages/std-avrac/src/compiler/item_program.av b/packages/std-avrac/src/compiler/item_program.av
+index 73f48a4d5ff..3bc359b8c9e 100644
+--- a/packages/std-avrac/src/compiler/item_program.av
++++ b/packages/std-avrac/src/compiler/item_program.av
+@@ -340,7 +340,6 @@ fn program_walked_again(
+         checks: checks,
+         walk: walk,
+         program: file.package_name,
+-        entry: file,
+         calls: map_cell(),
+         recheck: list_cell(),
+     }
+@@ -361,22 +360,18 @@ fn program_walked_again(
+     mut cut: List<int> = []
+     mut rechecked: List<int> = []
+     for b in bodies {
+-        let made = names_wanted(
+-            [call_made(met_for(fold.engine, c, fold.program, [fold.entry])) for c in b.was.callees],
+-        )
+-        let made_now = names_wanted(
+-            [call_made(met_for(fold.engine, c, fold.program, [fold.entry])) for c in b.now.callees],
+-        )
++        let made = names_wanted([call_made(met_for(c, fold.program)) for c in b.was.callees])
++        let made_now = names_wanted([call_made(met_for(c, fold.program)) for c in b.now.callees])
+         let calls_now = names_wanted([c.symbol for c in b.now.callees])
+         for raw in b.was.callees {
+-            let c = met_for(fold.engine, raw, fold.program, [fold.entry])
++            let c = met_for(raw, fold.program)
+             if made_now.has(call_made(c)) { continue }
+             let at? = fold.place_of(c.symbol) else { return null }
+             if !calls_now.has(c.symbol) { cut.push(at) }
+             if called_text(fold.held(at)) == called_text(c) { rechecked.push(at) }
+         }
+         for raw in b.now.callees {
+-            let c = met_for(fold.engine, raw, fold.program, [fold.entry])
++            let c = met_for(raw, fold.program)
+             if made.has(call_made(c)) { continue }
+             let held? = fold.meets(c) else { return null }
+             if !held { seeds.push(c) }
+@@ -393,7 +388,6 @@ fn program_walked_again(
+         fold.program,
+         false,
+         null,
+-        [fold.entry],
+     ) { .Met(w) -> in_name_order(w), .Stopped(_why, _at) -> { return null } }
+     if !grown.unlowered.is_empty() { return null }
+     for e in grown.externs {
+@@ -403,7 +397,7 @@ fn program_walked_again(
+     let grown_names = names_wanted([m.called.symbol for m in grown.met])
+     for m in grown.met {
+         for raw in m.facts.callees() {
+-            let c = met_for(fold.engine, raw, fold.program, [fold.entry])
++            let c = met_for(raw, fold.program)
+             if grown_names.has(c.symbol) { continue }
+             let held? = fold.meets(c) else { return null }
+             if !held { return null }
+@@ -424,8 +418,7 @@ fn program_walked_again(
+         let facts? = fold.facts_at(at, after) else { return null }
+         for c in facts.callees {
+             let to? = fold.place_of(c.symbol) else { return null }
+-            if !gone[to] &&
+-                called_text(fold.held(to)) == called_text(met_for(fold.engine, c, fold.program, [fold.entry])) { rechecked.push(to) }
++            if !gone[to] && called_text(fold.held(to)) == called_text(met_for(c, fold.program)) { rechecked.push(to) }
+         }
+     }
+     if !fold.files_kept(gone) { return null }
+@@ -510,8 +503,6 @@ type WalkFold = {
+     checks: TaskChecks,
+     walk: WalkedProgram,
+     program: string,
+-    /// The file whose statements are the program's entry.
+-    entry: SourceFileAddress,
+     calls: Cell<Map<string, CalledFn>>,
+     /// The place of each body of a fn that isn't generic a call makes otherwise now.
+     recheck: Cell<List<int>>,
+@@ -739,16 +730,16 @@ impl WalkFold {
+             let b = after.at(at)
+             if b == null && !calls_into(u, highs) { continue }
+             let facts? = (if b != null { b!.now } else { facts_read(self.engine, u.called) }) else { return false }
+-            for c in facts.callees { if wanted.has(c.symbol) { calls.push(met_for(self.engine, c, self.program, [self.entry])) } }
++            for c in facts.callees { if wanted.has(c.symbol) { calls.push(met_for(c, self.program)) } }
+         }
+-        for m in after.grown.met { for c in m.facts.callees() { if wanted.has(c.symbol) { calls.push(met_for(self.engine, c, self.program, [self.entry])) } } }
++        for m in after.grown.met { for c in m.facts.callees() { if wanted.has(c.symbol) { calls.push(met_for(c, self.program)) } } }
+         let starts = every_callee_of(entry.placed_keeping(self.walk.entry_kept))
+             .concat(hosted_in(self.engine, file, self.program))
+             .concat(package_hosted(self.engine, self.program, file))
+-        for c in starts { if wanted.has(c.symbol) { calls.push(met_for(self.engine, c, self.program, [self.entry])) } }
++        for c in starts { if wanted.has(c.symbol) { calls.push(met_for(c, self.program)) } }
+         for at in places {
+             let u = self.walk.units[at]
+-            for h in hosted_in(self.engine, u.called.file, self.program) { if h.symbol == u.called.symbol { calls.push(met_for(self.engine, h, self.program, [self.entry])) } }
++            for h in hosted_in(self.engine, u.called.file, self.program) { if h.symbol == u.called.symbol { calls.push(met_for(h, self.program)) } }
+         }
+         for at in places {
+             let symbol = self.walk.units[at].called.symbol
+@@ -2664,7 +2655,6 @@ export fn made_reaching(
+     lazy: bool = false,
+     home: SourceFileAddress? = null,
+     unhashed_absent: bool = false,
+-    framing: List<SourceFileAddress>? = null,
+     hosted: bool = true,
+ ) -> MadeProgram {
+     let root = survey.placed(unplaced, checks)
+@@ -2677,7 +2667,6 @@ export fn made_reaching(
+         program,
+         lazy,
+         home,
+-        framing ?? some_list(home),
+         hosted,
+     ) { .Met(w) -> w, .Stopped(why, at) -> { return MadeProgram.Unmade(why, at) } }
+     let refusing = distinct_files(
+@@ -2824,7 +2813,6 @@ fn walked_from(
+     program: string?,
+     lazy: bool = false,
+     home: SourceFileAddress? = null,
+-    roots: List<SourceFileAddress>? = null,
+     hosted: bool = true,
+ ) -> Walking {
+     let hosting = if hosted { program } else { null }
+@@ -2841,7 +2829,6 @@ fn walked_from(
+         program,
+         lazy,
+         home,
+-        roots ?? some_list(home),
+         hosted,
+     )
+ }
+@@ -2859,7 +2846,6 @@ fn walked(
+     program: string?,
+     lazy: bool,
+     home: SourceFileAddress? = null,
+-    roots: List<SourceFileAddress> = [],
+     hosted: bool = true,
+ ) -> Walking {
+     let engine = survey.engine
+@@ -2882,12 +2868,12 @@ fn walked(
+         let count = match calls { .Held(held) -> held.length, .Lying(_, lying) -> lying.length }
+         for i in 0..count {
+             let c = match calls {
+-                .Held(held) -> met_for(engine, held[i], program, roots),
++                .Held(held) -> met_for(held[i], program),
+                 .Lying(source, lying) -> {
+                     let call = lying.record_in(source, i)
+                     let symbol = CalledFn.symbol_in(source, call)
+                     if seen.has(symbol) && !least.holds(symbol) { continue }
+-                    met_for(engine, CalledFn.read_from(source, call), program, roots)
++                    met_for(CalledFn.read_from(source, call), program)
+                 },
+             }
+             if seen.has(c.symbol) {
+@@ -2994,15 +2980,11 @@ fn held_of(wrappers: List<FnWrapper>) -> Map<string, bool> {
+     held
+ }
+ 
+-/// `c` as the program of the package `program` that runs from the files `roots` meets it: a collect's
+-/// unit gathering `in closure` gathers over that program's closure; a body whose lambdas read a
+-/// context, or whose placed boxes carry their frame, frames them, as a program from those roots does;
+-/// any other as it stands.
+-fn met_for(engine: QueryEngine, c: CalledFn, program: string?, roots: List<SourceFileAddress>) -> CalledFn {
++/// `c` as the program of the package `program` meets it: a collect's unit gathering `in closure`
++/// gathers over that program's closure; any other as it stands.
++fn met_for(c: CalledFn, program: string?) -> CalledFn {
+     let p? = program else { return c }
+-    if c.gathers_closure { return c with { gathered_for: p } }
+-    let framed = framed_lambdas(engine, roots, c.symbol)
+-    if framed.is_empty() { c } else { c with { framed: framed } }
++    if c.gathers_closure { c with { gathered_for: p } } else { c }
+ }
+ 
+ /// The bodies a walk met, lowered and placed as it kept their tests.
+@@ -3161,7 +3143,6 @@ export fn made_late(
+         program,
+         true,
+         null,
+-        [],
+         hosted,
+     ) { .Met(w) -> taken_walk(survey.engine, w), .Stopped(_, _) -> { return null } }
+     let taken = taken_bodies(walk, [], [], some_list(d.wrapper))
+@@ -3415,18 +3396,13 @@ enum BodyAsked {
+     /// A collect gathering `in closure`, as the program of the package `program` reads it.
+     Gathered(file: SourceFileAddress, name: string, program: string)
+     Case(file: SourceFileAddress, item: ItemId, index: int, symbol: string)
+-    /// A fn's or a method's body, its lambdas `framed` carrying their frame of contexts.
+-    Framed(asked: BodyAsked, framed: List<string>)
+     Nothing
+ }
+ 
+ /// Which query lowers the body a call of `c` runs. A trait's own static is asked first where `c`
+ /// names a static, and stands where it gives a body.
+ fn body_asked(engine: QueryEngine, c: CalledFn) -> BodyAsked {
+-    if c.case_item != null {
+-        let case = BodyAsked.Case(c.file, ItemId(c.case_item!), c.case_index, c.symbol)
+-        return if c.framed.is_empty() { case } else { BodyAsked.Framed(case, c.framed) }
+-    }
++    if c.case_item != null { return BodyAsked.Case(c.file, ItemId(c.case_item!), c.case_index, c.symbol) }
+     match c.defaulted {
+         .Field -> BodyAsked
+             .FieldDefault(c.file, c.owner!, c.name, if c.parameters.is_empty() { null } else { c.parameters }),
+@@ -3435,11 +3411,7 @@ fn body_asked(engine: QueryEngine, c: CalledFn) -> BodyAsked {
+         } else {
+             BodyAsked.MethodSeatDefault(c.of!, c.owner!, c.seat_of!, c.name, c.statics)
+         },
+-        .Not -> when {
+-            c.gathered_for != null -> BodyAsked.Gathered(c.file, c.name, c.gathered_for!)
+-            c.framed.is_empty() -> declared_asked(engine, c)
+-            _ -> BodyAsked.Framed(declared_asked(engine, c), c.framed)
+-        },
++        .Not -> if c.gathered_for != null { BodyAsked.Gathered(c.file, c.name, c.gathered_for!) } else { declared_asked(engine, c) },
+     }
+ }
+ 
+@@ -3448,7 +3420,7 @@ fn declared_asked(engine: QueryEngine, c: CalledFn) -> BodyAsked {
+     let under = if c.parameters.is_empty() { null } else { c.parameters }
+     let of? = c.of else { return if c.settled.is_empty() { BodyAsked.Under(c.file, c.name, under) } else { BodyAsked.Settled(c.file, c.name, under, c.settled) } }
+     if c.given_by != null { return BodyAsked.Default(of, c.owner!, c.name, c.given_in, under) }
+-    if c.statics && lowered_trait_static(engine, of, c.owner!, c.name) != null { return BodyAsked.TraitStatic(of, c.owner!, c.name) }
++    if c.statics && lowered_trait_static(engine, of, c.owner!, c.name, []) != null { return BodyAsked.TraitStatic(of, c.owner!, c.name) }
+     let at? = impls_given(engine, of, c.owner!, c.name, c.statics, c.file.package_name)
+         .find((i) -> c.given_in == null || impl_given(engine, i) == c.given_in) else {
+         return if c.statics { BodyAsked.EveryVariant(of, c.owner!, c.name) } else { BodyAsked.Nothing }
+@@ -3456,61 +3428,59 @@ fn declared_asked(engine: QueryEngine, c: CalledFn) -> BodyAsked {
+     BodyAsked.Method(at, c.name, c.statics, under)
+ }
+ 
+-/// The body `asked` names, lowered with its tests held.
++/// The body `asked` names, lowered with its tests held, each lambda that may read a context carrying
++/// its frame.
+ fn asked_body(engine: QueryEngine, asked: BodyAsked) -> LoweredFn? {
+-    match asked {
+-        .Under(file, name, under) -> lowered_under(engine, file, name, under, []),
+-        .Settled(file, name, under, settled) -> lowered_settled(engine, file, name, under, settled),
+-        .FieldDefault(file, owner, name, under) -> lowered_field_default(engine, file, owner, name, under),
+-        .SeatDefault(file, owner, name) -> lowered_seat_default(engine, file, owner, name),
+-        .MethodSeatDefault(of, owner, method, name, statics) -> lowered_method_seat_default(engine, of, owner, method, name, statics),
+-        .Default(of, owner, name, written_as, under) -> lowered_default(engine, of, owner, name, written_as, under),
+-        .TraitStatic(of, owner, name) -> lowered_trait_static(engine, of, owner, name),
+-        .Method(at, name, statics, under) -> lowered_method_under(engine, at, name, statics, under, []),
+-        .EveryVariant(of, owner, name) -> lowered_every_variant(engine, of, owner, name),
+-        .Gathered(file, name, program) -> lowered_gathered(engine, file, name, program),
+-        .Case(file, item, index, symbol) -> lowered_case(engine, file, item, index, symbol, []),
+-        .Framed(inner, framed) -> framed_body(engine, inner, framed),
+-        .Nothing -> null,
+-    }
++    let framed = body_framing(engine, asked)
++    if framed.is_empty() { plain_body(engine, asked) } else { framed_body(engine, asked, framed) }
+ }
+ 
+-/// The question whose answer is the body `inner` names, its lambdas `framed` carrying their frame.
+-fn framed_question(engine: QueryEngine, inner: BodyAsked, framed: List<string>) -> Question? {
+-    match inner {
+-        .Under(file, name, under) -> lowered_under_question(engine, file, name, under, framed),
+-        .Method(at, name, statics, under) -> lowered_method_under_question(engine, at, name, statics, under, framed),
+-        .Case(file, item, index, symbol) -> lowered_case_question(engine, file, item, index, symbol, framed),
+-        rest -> asked_question(engine, inner),
+-    }
++/// The question whose answer is the body `asked` names, as `asked_body` lowers it; absent where none
++/// is asked.
++fn asked_question(engine: QueryEngine, asked: BodyAsked) -> Question? {
++    let framed = body_framing(engine, asked)
++    if framed.is_empty() { plain_question(engine, asked) } else { framed_question(engine, asked, framed) }
+ }
+ 
+-/// The body `inner` names, its lambdas `framed` carrying their frame of contexts: a fn's or a
+-/// method's; any other as it is.
+-fn framed_body(engine: QueryEngine, inner: BodyAsked, framed: List<string>) -> LoweredFn? {
+-    match inner {
++/// The body `asked` names, lowered with none of its lambdas framed.
++fn plain_body(engine: QueryEngine, asked: BodyAsked) -> LoweredFn? { framed_body(engine, asked, []) }
++
++/// The question whose answer is the body `asked` names, none of its lambdas framed.
++fn plain_question(engine: QueryEngine, asked: BodyAsked) -> Question? { framed_question(engine, asked, []) }
++
++/// The body `asked` names, its lambdas `framed` carrying their frame of contexts. An enum's `all` and
++/// a gathering collect make no lambda.
++fn framed_body(engine: QueryEngine, asked: BodyAsked, framed: List<string>) -> LoweredFn? {
++    match asked {
+         .Under(file, name, under) -> lowered_under(engine, file, name, under, framed),
++        .Settled(file, name, under, settled) -> lowered_settled(engine, file, name, under, settled, framed),
++        .FieldDefault(file, owner, name, under) -> lowered_field_default(engine, file, owner, name, under, framed),
++        .SeatDefault(file, owner, name) -> lowered_seat_default(engine, file, owner, name, framed),
++        .MethodSeatDefault(of, owner, method, name, statics) -> lowered_method_seat_default(engine, of, owner, method, name, statics, framed),
++        .Default(of, owner, name, written_as, under) -> lowered_default(engine, of, owner, name, written_as, under, framed),
++        .TraitStatic(of, owner, name) -> lowered_trait_static(engine, of, owner, name, framed),
+         .Method(at, name, statics, under) -> lowered_method_under(engine, at, name, statics, under, framed),
++        .EveryVariant(of, owner, name) -> lowered_every_variant(engine, of, owner, name),
++        .Gathered(file, name, program) -> lowered_gathered(engine, file, name, program),
+         .Case(file, item, index, symbol) -> lowered_case(engine, file, item, index, symbol, framed),
+-        rest -> asked_body(engine, inner),
++        .Nothing -> null,
+     }
+ }
+ 
+-/// The question whose answer is the body `asked` names; absent where none is asked.
+-fn asked_question(engine: QueryEngine, asked: BodyAsked) -> Question? {
++/// The question whose answer is the body `asked` names, its lambdas `framed` carrying their frame.
++fn framed_question(engine: QueryEngine, asked: BodyAsked, framed: List<string>) -> Question? {
+     match asked {
+-        .Under(file, name, under) -> lowered_under_question(engine, file, name, under, []),
+-        .Settled(file, name, under, settled) -> lowered_settled_question(engine, file, name, under, settled),
+-        .FieldDefault(file, owner, name, under) -> lowered_field_default_question(engine, file, owner, name, under),
+-        .SeatDefault(file, owner, name) -> lowered_seat_default_question(engine, file, owner, name),
+-        .MethodSeatDefault(of, owner, method, name, statics) -> lowered_method_seat_default_question(engine, of, owner, method, name, statics),
+-        .Default(of, owner, name, written_as, under) -> lowered_default_question(engine, of, owner, name, written_as, under),
+-        .TraitStatic(of, owner, name) -> lowered_trait_static_question(engine, of, owner, name),
+-        .Method(at, name, statics, under) -> lowered_method_under_question(engine, at, name, statics, under, []),
++        .Under(file, name, under) -> lowered_under_question(engine, file, name, under, framed),
++        .Settled(file, name, under, settled) -> lowered_settled_question(engine, file, name, under, settled, framed),
++        .FieldDefault(file, owner, name, under) -> lowered_field_default_question(engine, file, owner, name, under, framed),
++        .SeatDefault(file, owner, name) -> lowered_seat_default_question(engine, file, owner, name, framed),
++        .MethodSeatDefault(of, owner, method, name, statics) -> lowered_method_seat_default_question(engine, of, owner, method, name, statics, framed),
++        .Default(of, owner, name, written_as, under) -> lowered_default_question(engine, of, owner, name, written_as, under, framed),
++        .TraitStatic(of, owner, name) -> lowered_trait_static_question(engine, of, owner, name, framed),
++        .Method(at, name, statics, under) -> lowered_method_under_question(engine, at, name, statics, under, framed),
+         .EveryVariant(of, owner, name) -> lowered_every_variant_question(engine, of, owner, name),
+         .Gathered(file, name, program) -> lowered_gathered_question(engine, file, name, program),
+-        .Case(file, item, index, symbol) -> lowered_case_question(engine, file, item, index, symbol, []),
+-        .Framed(inner, framed) -> framed_question(engine, inner, framed),
++        .Case(file, item, index, symbol) -> lowered_case_question(engine, file, item, index, symbol, framed),
+         .Nothing -> null,
+     }
+ }
+diff --git a/packages/std-avrac/src/core/lowering.av b/packages/std-avrac/src/core/lowering.av
+index f2a0627fc4e..2c03beb6c3c 100644
+--- a/packages/std-avrac/src/core/lowering.av
++++ b/packages/std-avrac/src/core/lowering.av
+@@ -13,8 +13,7 @@ use @std.program.address.{SourceFileAddress, source_file}
+ export type LoweredProgram = {
+     checked: CheckedProgram,
+     /// The lambdas, by the symbol each lifts under, whose box carries the frame of contexts it is made
+-    /// under and whose body enters it: those that read a context, as the program they are lowered for
+-    /// finds (compiler/item_context_framing.av). None for a program that declares no context.
++    /// under and whose body enters it: those that may read a context (compiler/item_context_framing.av).
+     framed: List<string>,
+     /// The context a name names, as a read or a set reaches it, read where the template that wrote it
+     /// stands (its home) before where the body stands.
+@@ -266,9 +265,6 @@ export type CalledFn = {
+     gathers_closure: bool = false,
+     /// For such a unit, the package of the program a walk met it in.
+     gathered_for: string? = null,
+-    /// The lambdas of its body, by their symbols, whose boxes carry their frame of contexts in the
+-    /// program a walk met it in: none in a program that declares no context.
+-    framed: List<string> = [],
+     /// For one of several impls of a type giving a method of one name, the trait it implements, as
+     /// it writes it.
+     given_in: string? = null,
+diff --git a/packages/std-build/src/front.av b/packages/std-build/src/front.av
+index b44bf732c16..4141aa37a5e 100644
+--- a/packages/std-build/src/front.av
++++ b/packages/std-build/src/front.av
+@@ -14,8 +14,30 @@ export trait BuildFront {
+ 
+     /// The files whose cases the program runs, where it is a program of cases; none where it is not.
+     fn case_files(entry: EngineLocation) -> List<EngineLocation>
++
++    /// Each body of the program `entry` starts, named, with its size: what a build groups.
++    fn outline(entry: EngineLocation) -> Result<BuildOutline, string> {
++        let l = self.lowered(entry)?
++        .Ok(BuildOutline { names: l.fns.map(it.name), sizes: l.fns.map(it.ins.length) })
++    }
++
++    /// The code of the group of the bodies `names` names — and the entry where `entry_too` — as what reads it keeps it:
++    /// a front answering it by a question of the group alone has an edit elsewhere leave it standing.
++    fn group(entry: EngineLocation, names: List<string>, _entry_too: bool) -> Result<
++        BuildGroupCode,
++        string,
++    > {
++        let l = self.lowered(entry)?
++        .Ok(BuildGroupCode { lowered: l, at: [i for i, b in l.fns if names.contains(b.name)] })
++    }
+ }
+ 
++/// A program's bodies as a build groups them: each one's name and its instruction count, in one order.
++export type BuildOutline = { names: List<string>, sizes: List<int> }
++
++/// A group's code as the back end emits it: a program whose bodies at `at` are the group's, every other declared.
++export type BuildGroupCode = { lowered: Lowered, at: List<int> }
++
+ /// What a program links beside its objects: the linker, the words before the objects, the words after, the runtime; and
+ /// the archives of its packages' C, which a link in memory searches (the words name the C for the system linker).
+ @Saved
+@@ -37,6 +59,5 @@ impl BuildFront for Unfronted {
+ 
+ fn unfronted() -> dyn BuildFront { Unfronted { why: "no front end was opened for this build" } }
+ 
+-/// The program `entry` starts, lowered whole, as the front end in force answers it: a front holds what it lowered for as
+-/// long as its world stands.
++/// The program `entry` starts, lowered whole, as the front end in force answers it.
+ export fn lowered_program(entry: EngineLocation) -> Result<Lowered, string> { ctx.front.lowered(entry) }
+diff --git a/packages/std-build/src/group.av b/packages/std-build/src/group.av
+index bfc82e62954..83c7fa307cd 100644
+--- a/packages/std-build/src/group.av
++++ b/packages/std-build/src/group.av
+@@ -12,10 +12,10 @@ export type BuildGroup = int
+ /// How many instructions a group is made to hold.
+ const GROUP_INSTRUCTIONS: int = 4096
+ 
+-/// How many groups a program of `l`'s size falls in: one per `GROUP_INSTRUCTIONS`, rounded up to a power of two, so the
+-/// count moves rarely.
+-export fn group_count(l: Lowered) -> int {
+-    let wanted = 1 + l.fns.map(it.ins.length).sum() / GROUP_INSTRUCTIONS
++/// How many groups a program of bodies of `sizes` instructions falls in: one per `GROUP_INSTRUCTIONS`, rounded up to a
++/// power of two, so the count moves rarely.
++export fn group_count(sizes: List<int>) -> int {
++    let wanted = 1 + sizes.sum() / GROUP_INSTRUCTIONS
+     mut n = 1
+     while n < wanted { n = n * 2 }
+     n
+diff --git a/packages/std-build/src/object.av b/packages/std-build/src/object.av
+index cc363afcf0e..fa98548c012 100644
+--- a/packages/std-build/src/object.av
++++ b/packages/std-build/src/object.av
+@@ -9,47 +9,53 @@ use @std.engine.marks.{input, question}
+ use @std.io.{make_dirs, write_text}
+ 
+ impl Build {
+-    /// How many groups the program's code falls in: asked of the front end each process.
++    /// How many groups the program's bodies fall in: asked of the front end each process.
+     @input
+-    fn group_total() -> int { group_count(entry_lowered(self)) }
++    fn group_total() -> int { group_count(entry_outline(self).sizes) }
+ 
+     /// The group each body falls in, by its place among the program's bodies: worked out once a process, so no group
+     /// hashes every name to find its own.
+     @input
+     fn grouped() -> List<BuildGroup> {
+-        let l = entry_lowered(self)
+-        let count = group_count(l)
+-        l.fns.map(group_of(it.name, count))
++        let o = entry_outline(self)
++        let count = group_count(o.sizes)
++        o.names.map(group_of(it, count))
+     }
+ 
+-    /// Where in the program's bodies group `g`'s stand.
+-    fn positions(g: BuildGroup) -> List<int> { [i for i, x in self.grouped() if x == g] }
++    /// The names of the bodies group `g` holds, in the program's order.
++    @input
++    fn group_names(g: BuildGroup) -> List<string> {
++        let names = entry_outline(self).names
++        [names[i] for i, x in self.grouped() if x == g]
++    }
+ 
+-    /// Every body's signature, hashed: read by every group's code, worked out once a process rather than once a group.
++    /// Every body's signature, hashed: what a file of cases is kept by beside the bodies it reaches.
+     @input
+     fn signatures() -> string { signatures_key(entry_lowered(self)) }
+ 
+-    /// Group `g`'s code, hashed: its bodies and, for group 0, the entry and the data. The text is written beside the
+-    /// group's object, so why a group was made again is a diff.
++    /// Group `g`'s code, hashed: its bodies, the signatures they compile against and, for group 0, the entry and the data —
++    /// as the front answers the group alone. The text is written beside the group's object, so why a group was made again
++    /// is a diff.
+     @input
+     fn group_code(g: BuildGroup) -> string {
+-        let l = entry_lowered(self)
+-        let bodies = [l.fns[i] for i in self.positions(g)]
++        let code = entry_group(self, g)
++        let bodies = [code.lowered.fns[i] for i in code.at]
+         let _ = write_text("${build_dir(self)}/group-${g}.prints", prints_text(bodies))
+-        code_key(l, bodies, g == BuildGroup(0), self.signatures())
++        code_key(code.lowered, bodies, g == BuildGroup(0), signatures_key(code.lowered))
+     }
+ 
+-    /// Group `g`'s object, a blob of the engine's store: it reads the group's code first, so the object is kept by it.
++    /// Group `g`'s object, a blob of the engine's store: it reads the group's code first, so the object is kept by it,
++    /// and emits the group as the front answers it alone — never the program.
+     @question
+     fn object(g: BuildGroup) -> Result<EngineHash, BuildRefusal> {
+         let _ = self.group_code(g)
+-        let l = entry_lowered(self)
++        let code = entry_group(self, g)
+         let path = draft_of("group-${g}.o")
+         let refused = emit_object(
+-            l,
+-            emit_index(l),
++            code.lowered,
++            emit_index(code.lowered),
+             path,
+-            Owned.At(self.positions(g), g == BuildGroup(0)),
++            Owned.At(code.at, g == BuildGroup(0)),
+             self.profile.opt(),
+             self.target,
+         ) ?? objects_made()
+@@ -86,6 +92,30 @@ fn entry_lowered(b: Build) -> Lowered {
+     }
+ }
+ 
++/// The bodies of the program `b` builds, named and sized, as its front groups them; a refusal here stops the build, as
++/// `entry_lowered`'s does.
++fn entry_outline(b: Build) -> BuildOutline {
++    match ctx.front.outline(b.entries[0]) {
++        .Ok(o) -> o,
++        .Err(why) -> {
++            avra_trap(why)
++            entry_outline(b)
++        },
++    }
++}
++
++/// Group `g`'s code in the program `b` builds, as its front answers the group alone; a refusal here stops the build, as
++/// `entry_lowered`'s does.
++fn entry_group(b: Build, g: BuildGroup) -> BuildGroupCode {
++    match ctx.front.group(b.entries[0], b.group_names(g), g == BuildGroup(0)) {
++        .Ok(code) -> code,
++        .Err(why) -> {
++            avra_trap(why)
++            entry_group(b, g)
++        },
++    }
++}
++
+ /// Where a build writes what it makes on the way.
+ fn build_dir(b: Build) -> string {
+     let dir = "${ctx.engine.on_disk(b.entries[0].place.at("")) ?? "."}/.avra-cache/std-build"
+diff --git a/packages/std-build/src/tests/build_spec.av b/packages/std-build/src/tests/build_spec.av
+index 28bdde8aba9..effdf3b8814 100644
+--- a/packages/std-build/src/tests/build_spec.av
++++ b/packages/std-build/src/tests/build_spec.av
+@@ -1,9 +1,11 @@
+ // Groups move as the jump hash promises; an action's observation is pinned, versioned and read by what comes after.
+ use @std.c.{BuildTarget}
+-use @std.avrac.compiler.lower.{Lowered}
+-use @std.build.front.{BuildFront, front}
++use @std.avrac.compiler.lower.{Body, Lowered}
++use @std.avrac.core.{new_type_registry}
++use @std.ir.{Ins, Layout, Reg}
++use @std.build.front.{BuildFront, BuildGroupCode, BuildOutline, front}
+ use @std.engine.engine.{Engine, engine}
+-use @std.engine.files.{EngineLocation, EnginePlace}
++use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+ use @std.engine.hash.{hash}
+ use @std.engine.store.{memory_store}
+ use @std.test.{facts, same}
+@@ -11,6 +13,8 @@ use actions.{BuildAction, BuildObservation, observation}
+ use build.{Build, BuildProfile}
+ use group.{group_of}
+ use link.{build_definitions, placed_at}
++use object.{groups_compiled}
++use @std.text.{parse_int}
+ use plan.{BuildLinking, link_plan, package_link}
+ use refusal.{BuildRefusal}
+ 
+@@ -95,7 +99,10 @@ spec "refusals — a blob the store does not hold is refused, never trapped" {
+     given "a store that holds no such blob" {
+         ctx engine = Engine.opened(memory_store(), build_definitions())
+         then "placing it is refused, naming what it is" {
+-            placed_at(hash("pear".bytes()), "group 0's object") == Result.Err(BuildRefusal.Unheld("group 0's object"))
++            match placed_at(hash("pear".bytes()), "group 0's object") {
++                .Ok(_) -> false,
++                .Err(r) -> r == BuildRefusal.Unheld("group 0's object"),
++            }
+         }
+     }
+ }
+@@ -162,3 +169,98 @@ spec "link plan — a question of the build, each package's words off its own ma
+         }
+     }
+ }
++
++/// A front lowering two bodies that fall in different groups, each long enough that the program is two groups, and the
++/// first answering the number its file holds — read through the engine each time it lowers, as a front reads its sources.
++type TwoGroups = {}
++
++impl BuildFront for TwoGroups {
++    fn lowered(_entry: EngineLocation) -> Result<Lowered, string> { .Ok(two_bodies(number_read())) }
++
++    /// Each body named and sized, read without the file: a body's size doesn't move with its number.
++    fn outline(_entry: EngineLocation) -> Result<BuildOutline, string> {
++        .Ok(BuildOutline { names: apart_names(), sizes: [LONG + 2, LONG + 2] })
++    }
++
++    /// The group of the bodies `names` names, the file read only where the group holds the body whose number it holds.
++    fn group(_entry: EngineLocation, names: List<string>, _entry_too: bool) -> Result<
++        BuildGroupCode,
++        string,
++    > {
++        let l = two_bodies(if names.contains(apart_names()[0]) { number_read() } else { 0 })
++        .Ok(BuildGroupCode { lowered: l, at: [i for i, b in l.fns if names.contains(b.name)] })
++    }
++
++    fn linking(_entry: EngineLocation) -> Result<BuildLinking, string> {
++        .Ok(BuildLinking { root: "@w/app", packages: ["@w/app"], linker: "cc", ld: null })
++    }
++
++    fn case_files(_entry: EngineLocation) -> List<EngineLocation> { [] }
++}
++
++/// The number the app's entry file holds, through the engine; 0 where it holds none.
++fn number_read() -> int { parse_int((file_text(app_entry()) ?? "0").trim()) ?? 0 }
++
++/// The program of two long bodies in different groups, the first answering `n`.
++fn two_bodies(n: int) -> Lowered {
++    let names = apart_names()
++    Lowered {
++        fns: [long_body(names[0], n), long_body(names[1], 7)],
++        entry: long_body("main", 0),
++        types: new_type_registry(),
++        diagnostics: [],
++        externs: [],
++        statics: [],
++    }
++}
++
++/// Two names the jump hash places in different groups of two.
++fn apart_names() -> List<string> {
++    let first = "body_a"
++    let other? = ["body_b", "body_c", "body_d", "body_e", "body_f", "body_g"]
++        .find(group_of(it, 2) != group_of(first, 2)) else { return [first, first] }
++    [first, other]
++}
++
++/// A body named `name` of more than half a group's instructions, answering `n`.
++fn long_body(name: string, n: int) -> Body {
++    let words = [Ins.ConstInt(Reg { index: i }, i) for i in 0..LONG]
++        .concat([Ins.ConstInt(Reg { index: LONG }, n)])
++    Body {
++        name: name,
++        params: [],
++        ret: new_type_registry().type(int),
++        gives: null,
++        ins: words.concat([Ins.RetVal(Reg { index: LONG })]),
++        reg_types: [],
++        layouts: [Layout.Word for _i in 0..LONG + 1],
++        seats: [],
++        answer: Layout.Word,
++    }
++}
++
++/// How many instructions a long body holds before its answer: more than half of what a group holds.
++const LONG: int = 2100
++
++spec "objects — a group's object reads its own code" {
++    given "a program of two groups, one body's number in a file" {
++        ctx engine = Engine.opened(memory_store(), build_definitions())
++        ctx front = TwoGroups {}
++        ctx.engine.buffered(app_entry(), "1")
++        let b = Build {
++            entries: [app_entry()],
++            target: BuildTarget.Host,
++            profile: BuildProfile.Dev,
++        }
++        then "one body edited makes one group's object again" {
++            let _ = b.objects()
++            ctx.engine.buffered(app_entry(), "2")
++            let before = groups_compiled()
++            let _ = b.objects()
++            same(
++                "${b.group_total()} groups, ${groups_compiled() - before} made again",
++                "2 groups, 1 made again",
++            )
++        }
++    }
++}
+diff --git a/packages/std-ir/src/rows.av b/packages/std-ir/src/rows.av
+index 9bd789027c6..8ec82c34b4a 100644
+--- a/packages/std-ir/src/rows.av
++++ b/packages/std-ir/src/rows.av
+@@ -3471,20 +3471,19 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [],
+             has_owned_twin: false,
+             host: RtHost.CtxBack,
+-            reach: Reach.World,
+             inert: true,
+             owns_result: false,
+         },
+         // THE FRAME A BODY IS MADE UNDER: the one in force, a body made
+         // under one entered (0 where it is the one in force already, else 1,
+-        // and a back owed), and a fn box made under another.
++        // and a back owed), and a fn box made under another. A frame is the
++        // running program's own state, so a compile-time run may keep one.
+         RtSig {
+             name: "avra_ctx_frame",
+             ret: RtKind.Ptr,
+             params: [],
+             has_owned_twin: false,
+             host: RtHost.CtxFrame,
+-            reach: Reach.World,
+             inert: true,
+             owns_result: true,
+         },
+@@ -3495,7 +3494,6 @@ export once fn rt_sigs() -> List<RtSig> {
+             keeps: [true],
+             has_owned_twin: false,
+             host: RtHost.CtxEnter,
+-            reach: Reach.World,
+             inert: true,
+             owns_result: false,
+         },
+@@ -3505,7 +3503,6 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [RtKind.Ptr],
+             has_owned_twin: false,
+             host: RtHost.CtxFramePushed,
+-            reach: Reach.World,
+             inert: true,
+             owns_result: false,
+             writes: [true],
+@@ -3516,7 +3513,6 @@ export once fn rt_sigs() -> List<RtSig> {
+             params: [RtKind.Ptr, RtKind.I64, RtKind.Ptr],
+             has_owned_twin: false,
+             host: RtHost.CtxReframed,
+-            reach: Reach.World,
+             inert: true,
+             owns_result: true,
+             keeps: [false, false, true],

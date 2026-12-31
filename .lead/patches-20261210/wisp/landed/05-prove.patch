@@ -1,0 +1,1911 @@
+diff --git a/benchmarks/programs/lines-140/avra.toml b/benchmarks/programs/lines-140/avra.toml
+new file mode 100644
+index 0000000000..0955b57725
+--- /dev/null
++++ b/benchmarks/programs/lines-140/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "lines-140"
++version = "0.1.0"
++
++[bin]
++name = "lines-140"
++path = "src/main.av"
+diff --git a/benchmarks/programs/lines-140/src/main.av b/benchmarks/programs/lines-140/src/main.av
+new file mode 100644
+index 0000000000..5715ba9100
+--- /dev/null
++++ b/benchmarks/programs/lines-140/src/main.av
+@@ -0,0 +1,182 @@
++//! A PROGRAM THAT IS BUILT TO BE MEASURED, NEVER RUN: the shape of a small tool, and no tool of this tree.
++//!
++//! mbp: the build machine on the LAN as a place this worktree also stands — pushed by rsync, run over ssh with
++//! its output streamed here, pulled back by path. Each worktree stands in its own directory there, named as here,
++//! so its build products and warm stores stay between runs.
++//!
++//!   mbp push                  this worktree up: the files git tracks or would track
++//!   mbp run <shell line>      push, then run the line in the remote worktree; answers its exit status
++//!   mbp sh <shell line>       run the line there without pushing
++//!   mbp get <path> [to]       the remote worktree's `path` back, to `to` (default: the same path here)
++//!   mbp status                the machine's load, memory, disk and running builds
++
++use @std.cli.{argv}
++use @std.io.{env, env_or, make_dirs, read_text, stamp, write_text}
++use @std.text.{parse_int}
++use @std.process.{Exit, cmd, exit, inherited, tool}
++
++/// Where the build machine answers, and the directory its worktrees stand in.
++const HOST_VAR: string = "MBP_HOST"
++const HOST: string = "build-machine.local"
++const ROOT: string = "avra-runs"
++
++/// What crosses: every file git tracks or would track, but the lead's own notes.
++const NOT_CROSSING: List<string> = [".lead/", ".tasks/"]
++
++/// The environment a remote line runs in: the LLVM this tree builds with, installed there from conda-forge, and an
++/// open-file limit a build's store can work under — an ssh session starts at 256.
++const REMOTE_ENV: string = "ulimit -n 65536 && export LLVM_PREFIX=\$HOME/llvm23 PATH=\$HOME/llvm23/bin:/usr/local/bin:\$PATH"
++
++let words = argv()
++let verb = words.get(0) ?? "help"
++let rest = words.drop(1)
++exit(
++    match verb {
++        "push" -> pushed(),
++        "run" -> if pushed() == Exit.Clean { remote(rest.join(" ")) } else { Exit.Code(1) },
++        "sh" -> remote(rest.join(" ")),
++        "get" -> pulled(rest),
++        "status" -> streamed("ssh", ssh_words().concat([STATUS])),
++        rest -> helped(),
++    },
++)
++
++/// The machine this runs against.
++fn host() -> string { env_or(HOST_VAR, HOST) }
++
++/// This worktree's root, where the caller stands.
++fn here() -> string {
++    let at = env("AVRA_CWD") ?? "."
++    let found = cmd(tool("git") catch { return at }, ["-C", at, "rev-parse", "--show-toplevel"])
++        .run() catch { return at }
++    found.stdout.trim()
++}
++
++/// This worktree's directory on the build machine, under `ROOT`, named as here.
++fn there() -> string { "${ROOT}/${here().split("/").last() ?? "tree"}" }
++
++/// `t` run with its streams ours, answering how it ended.
++fn streamed(t: string, args: List<string>) -> Exit {
++    let found = tool(t) catch { return Exit.Code(127) }
++    let c = cmd(found, args) with { env: inherited(), streams: .Inherited, own_group: false, max_capture: 0 }
++    let o = c.outcome() catch { return Exit.Code(74) }
++    o.exit
++}
++
++/// The ssh words that reach the build machine and keep the link alive through a long run.
++fn ssh_words() -> List<string> {
++    [
++        "-o",
++        "BatchMode=yes",
++        "-o",
++        "ConnectTimeout=5",
++        "-o",
++        "ServerAliveInterval=15",
++        "-o",
++        "ServerAliveCountMax=4",
++        host(),
++    ]
++}
++
++/// This worktree's sources up: what git tracks or would track, as it stands here — never history, caches or build
++/// products, each made again on the side that uses it. Only what changed since the last push crosses, by each file's
++/// stamp; a file gone here goes there too.
++fn pushed() -> Exit {
++    let root = here()
++    let git = tool("git") catch { return Exit.Code(127) }
++    let listed = cmd(git, ["-C", root, "ls-files", "-co", "--exclude-standard"]).run() catch { return Exit.Code(74) }
++    let files = listed
++        .stdout
++        .split("\n")
++        .filter((f) -> !f.is_empty() && !NOT_CROSSING.any((p) -> f.starts_with(p)))
++    let now = [Pushed { path: f, stamp: stamp("${root}/${f}") } for f in files]
++    let book = "${root}/.avra-cache/mbp-pushed"
++    let was = pushed_before(book)
++    let changed = [p.path for p in now if p.stamp == null || was.get(p.path) != p.stamp]
++    mut kept: Map<string, bool> = {}
++    for p in now { kept.set(p.path, true) }
++    let gone = was.keys().filter((path) -> !kept.has(path))
++    let _ = make_dirs("${root}/.avra-cache") catch { return Exit.Code(73) }
++    let list = "${root}/.avra-cache/mbp-files"
++    let _ = write_text(list, changed.concat(if gone.is_empty() { [] } else { [GONE] }).join("\n")) catch { return Exit.Code(73) }
++    let _ = write_text("${root}/${GONE}", gone.join("\n")) catch { return Exit.Code(73) }
++    eprintln("mbp: ${changed.length} changed, ${gone.length} gone, of ${files.length}")
++    let _ = streamed("ssh", ssh_words().concat(["mkdir", "-p", there()]))
++    let sent = streamed(
++        "rsync",
++        [
++            "-a",
++            "-e",
++            "ssh -o BatchMode=yes -o ConnectTimeout=5",
++            "--files-from=${list}",
++            "${root}/",
++            "${host()}:${there()}/",
++        ],
++    )
++    if sent != Exit.Clean { return sent }
++    if !gone.is_empty() { let _ = remote(GONE_THERE) }
++    let _ = write_text(book, now.map("${it.path}\t${it.stamp ?? 0}").join("\n")) catch { return Exit.Code(73) }
++    Exit.Clean
++}
++
++/// A file as pushed: its path and its stamp then, absent where it was changing.
++type Pushed = { path: string, stamp: int? }
++
++/// Where the files gone since the last push are listed, beside the worktree's own caches.
++const GONE: string = ".avra-cache/mbp-gone"
++
++/// What takes the listed gone files away there.
++const GONE_THERE: string = "tr '\\n' '\\0' < .avra-cache/mbp-gone | xargs -0 -I{} find {} -maxdepth 0 -type f -delete"
++
++/// Each path's stamp as the last push saw it, from the book `at`; none before the first push.
++fn pushed_before(at: string) -> Map<string, int> {
++    let text = read_text(at) catch { return {} }
++    mut out: Map<string, int> = {}
++    for line in text.split("\n") {
++        let parts = line.split("\t")
++        let s = parse_int(parts.get(1) ?? "")
++        if parts.length == 2 && s != null && s! != 0 { out.set(parts[0], s!) }
++    }
++    out
++}
++
++/// `line` run in this worktree's remote directory, its output streamed here: one at a time on that machine, whoever asks,
++/// by a lock the system lets go of when its holder ends. One that waits past its bound is refused.
++fn remote(line: string) -> Exit {
++    streamed(
++        "ssh",
++        ssh_words()
++            .concat(
++                [
++                    "cd ${there()} && ${REMOTE_ENV} && caffeinate -i lockf -k -t ${LOCK_WAIT} ${LOCK} sh -c " +
++                        quoted(line),
++                ],
++            ),
++    )
++}
++
++/// The file a run there holds while it runs.
++const LOCK: string = "\$HOME/avra-runs/one-run.lock"
++
++/// How many seconds a run waits for the one before it.
++const LOCK_WAIT: int = 3600
++
++/// `line` as one shell word: single-quoted, each quote inside it closed, escaped and reopened.
++fn quoted(line: string) -> string { "'" + line.replace("'", "'\\''") + "'" }
++
++/// The remote worktree's `path` back, to the second word or the same path here.
++fn pulled(words: List<string>) -> Exit {
++    let path? = words.get(0) else { return helped() }
++    streamed("rsync", ["-a", "${host()}:${there()}/${path}", "${here()}/${words.get(1) ?? path}"])
++}
++
++/// What `mbp status` runs there.
++const STATUS: string = "uptime; memory_pressure | tail -1; df -h ~ | tail -1; pgrep -fl 'avra|clang' | head -20"
++
++/// What `mbp` says it does.
++fn helped() -> Exit {
++    eprintln(
++        "mbp push | run <line> | sh <line> | get <path> [to] | status   (MBP_HOST, default ${HOST})",
++    )
++    Exit.Code(2)
++}
+diff --git a/benchmarks/programs/lines-3/avra.toml b/benchmarks/programs/lines-3/avra.toml
+new file mode 100644
+index 0000000000..c3e30b61bb
+--- /dev/null
++++ b/benchmarks/programs/lines-3/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "lines-3"
++version = "0.0.1"
++
++[bin]
++name = "lines-3"
++path = "src/main.av"
+diff --git a/benchmarks/programs/lines-3/src/main.av b/benchmarks/programs/lines-3/src/main.av
+new file mode 100644
+index 0000000000..920c0362a0
+--- /dev/null
++++ b/benchmarks/programs/lines-3/src/main.av
+@@ -0,0 +1,2 @@
++let n = 3
++println("sum ${n + 6}")
+diff --git a/benchmarks/programs/modules/avra.toml b/benchmarks/programs/modules/avra.toml
+new file mode 100644
+index 0000000000..6db83481c1
+--- /dev/null
++++ b/benchmarks/programs/modules/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "modules"
++version = "0.0.1"
++
++[bin]
++name = "modules"
++path = "src/main.av"
+diff --git a/benchmarks/programs/modules/src/main.av b/benchmarks/programs/modules/src/main.av
+new file mode 100644
+index 0000000000..af1aadf628
+--- /dev/null
++++ b/benchmarks/programs/modules/src/main.av
+@@ -0,0 +1,4 @@
++// A package of two modules: a call across a file, and a record crossing it.
++use shapes.{Box, area}
++
++println("${area(Box { w: 3, h: 4 })}")
+diff --git a/benchmarks/programs/modules/src/shapes.av b/benchmarks/programs/modules/src/shapes.av
+new file mode 100644
+index 0000000000..9b89e84348
+--- /dev/null
++++ b/benchmarks/programs/modules/src/shapes.av
+@@ -0,0 +1,7 @@
++//! Boxes and what they measure.
++
++/// A box, by its sides.
++export type Box = { w: int, h: int }
++
++/// What `b` covers.
++export fn area(b: Box) -> int { b.w * 1 * b.h }
+diff --git a/benchmarks/programs/text/avra.toml b/benchmarks/programs/text/avra.toml
+new file mode 100644
+index 0000000000..0f40e9cc14
+--- /dev/null
++++ b/benchmarks/programs/text/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "text"
++version = "0.0.1"
++
++[bin]
++name = "text"
++path = "src/main.av"
+diff --git a/benchmarks/programs/text/src/main.av b/benchmarks/programs/text/src/main.av
+new file mode 100644
+index 0000000000..b498be6593
+--- /dev/null
++++ b/benchmarks/programs/text/src/main.av
+@@ -0,0 +1,4 @@
++// A std package read, checked and lowered: what a program over @std/text pays once a machine.
++use @std.text.{pad_left, pad_right}
++
++println(pad_left("x", 4) + pad_right("y", 4))
+diff --git a/benchmarks/warm/generated/src/gen.av b/benchmarks/warm/generated/src/gen.av
+index 40d4b3e22b..f5dc16f71d 100644
+--- a/benchmarks/warm/generated/src/gen.av
++++ b/benchmarks/warm/generated/src/gen.av
+@@ -2,8 +2,16 @@
+ use @std.meta.{Directive, Type, beside, literal}
+ use @x.lib.{lib_word}
+ 
++/// What it writes after the library's word.
++fn mark() -> string { "!" }
++
+ export trait Twice {
+     static fn derive(t: Type) -> List<Directive> {
+-        [beside(t, quote { impl ${t} { fn twice() -> string { ${literal(lib_word())} } } })]
++        [
++            beside(
++                t,
++                quote { impl ${t} { fn twice() -> string { ${literal(lib_word() + mark())} } } },
++            ),
++        ]
+     }
+ }
+diff --git a/docs/2026_12_10_WISP2.md b/docs/2026_12_10_WISP2.md
+index fb75f7640a..324bdf04ac 100644
+--- a/docs/2026_12_10_WISP2.md
++++ b/docs/2026_12_10_WISP2.md
+@@ -34,6 +34,47 @@ built again. It fails where a family's count after an edit is higher at 2N, or a
+ the count and the read that woke it. Time at N and 2N stays beside it, cold only: a count cannot see one question growing inside itself.
+ What is accepted for now is marked at the question with its reason, never listed in wisp.
+ 
++### `prove` is one table too
++
++A row is one program built two ways, which must come to the same file, octet for octet; nothing a build says is compared. The table is
++`AGREEMENTS` in `src/commands/prove.av`: a name, the programs, the edits, the two ways. A way is who builds, on how many cores, over what store.
++
++| Name | Programs, edits | The two ways |
++|---|---|---|
++| `warm` | the five written, one with a generator and a library, one made at 40 and 80 definitions; after every edit, and each undone | over what was kept / over nothing |
++| `cores` | one made at 40 and 80, the one with a generator; first build | one core / four |
++| `stopped` | one made at 40 and 80; first build | stopped at 25, 50 and 90 hundredths of its time and built again / over nothing |
++| `compiler` | the compiler, over the machine's store | by the one given / by the one that made |
++| `compiler` | the compiler, by the one that makes itself | over the machine's store / over nothing |
++
++After every edit `warm` builds over what was kept, and once more with the edit undone, which must come out as the first build over nothing did.
++Over nothing too it builds after one edit, picked by how many commits the tree stands on: one tree picks the same every time, the next commit the next.
++The line names it and how to ask for it alone: `wisp2 prove warm "field added"`. Missed until its turn comes: a build wrong only while another edit stands.
++`large` builds after every edit both ways, and misses none of them.
++The first build over what was kept is a build over nothing, so it is not made again: whether one made twice is the same is asked by `cores`, and in `large` here too.
++
++One edit of `warm` changes the library and builds once with no generator run before the build that is judged, as a generator's own tool is built.
++Each kind has its planted fault in `prove_spec.av`, made in a stand-in for the compiler.
++
++Each line says the seconds and the most memory its builds held at once, every process of them together, looked at twenty times a second on macOS;
++elsewhere it says that memory is not measured there.
++What one built by the machine at hand cost is in the landing that added it, never here: it moves with the compiler.
++
++Agreed 12-10 with the coordinator:
++
++1. The rows run as they stand, the cheapest first. One that fails stops the rest, and the rows not run are named.
++2. It ends by a status, 0 or 1. Nobody reads words to know. Each check ends within minutes by itself; `large` beside its name is for before a
++   landing: every edit both ways, and the made programs five times as large, 200 and 400 definitions.
++3. `compiler` takes minutes and gigabytes, so it runs only by name: `wisp2 prove compiler`. It builds over the machine's store as any build does and
++   never asks for its clean-up; the empty store is its own, gone afterwards whether the row held or failed.
++4. The last line names the tree by its path and commit, and "changed" where it is; the compiler that built; the last one it made.
++   Both by the first twelve letters of `shasum`. Every compiler made is left under `build/proved`: `avra3-1`, `avra3-2`, `avra3-empty` for the one made
++   over nothing, and what the build of each said, every step with its time, beside it in `avra3-1.log` and so on.
++5. The engine's thousands of random worlds are its own spec's, asked for by a number, and which change owes them is `owed`'s answer. So are a package's specs.
++
++A compiler builds itself to the same octets. The first one made was written by the builder, so a change to what the compiler writes makes the second
++another program, rightly: the third is then made, and must be the second. The last line says which compiler is the same as which.
++
+ ## What we had already decided, and this plan had missed (read 12-10)
+ 
+ From `2026_11_25_WISP.md`, its inventory, `2026_11_26_KEEPERS.md`, `2026_11_26_NO_PYTHON.md`, the 11-29 handoff, MEANING's list and the owner's words.
+diff --git a/packages/wisp2/avra.toml b/packages/wisp2/avra.toml
+index 81bb02d806..869713e7b9 100644
+--- a/packages/wisp2/avra.toml
++++ b/packages/wisp2/avra.toml
+@@ -6,3 +6,6 @@ description = "The compiler's own tooling"
+ [bin]
+ name = "wisp2"
+ path = "src/main.av"
++
++[link]
++headers = ["src/c/wisp_memory.c"]
+diff --git a/packages/wisp2/src/c/wisp_memory.c b/packages/wisp2/src/c/wisp_memory.c
+new file mode 100644
+index 0000000000..21b491460b
+--- /dev/null
++++ b/packages/wisp2/src/c/wisp_memory.c
+@@ -0,0 +1,63 @@
++/* The most memory the processes started under this one held, all at once: looked at every 50 milliseconds between a
++   `wisp_memory_from` and the `wisp_memory_most` that ends it, which may stand within another's. -1 where the system does
++   not tell. */
++#include <stdint.h>
++
++#ifdef __APPLE__
++#include <libproc.h>
++#include <pthread.h>
++#include <sys/resource.h>
++#include <unistd.h>
++
++enum { DEEPEST = 8, CHILDREN = 1024 };
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static int64_t most[DEEPEST];
++static int depth;
++
++static int64_t held_under(pid_t parent) {
++    pid_t children[CHILDREN];
++    int n = proc_listchildpids(parent, children, sizeof children);
++    int64_t held = 0;
++    for (int i = 0; i < n && i < CHILDREN; i++) {
++        struct rusage_info_v0 usage;
++        if (proc_pid_rusage(children[i], RUSAGE_INFO_V0, (rusage_info_t*)&usage) == 0) held += (int64_t)usage.ri_phys_footprint;
++        held += held_under(children[i]);
++    }
++    return held;
++}
++
++/* Looks until nothing asks. */
++static void* looking(void* unused) {
++    (void)unused;
++    for (;;) {
++        int64_t held = held_under(getpid());
++        pthread_mutex_lock(&lock);
++        for (int i = 0; i < depth && i < DEEPEST; i++) if (held > most[i]) most[i] = held;
++        int asked = depth;
++        pthread_mutex_unlock(&lock);
++        if (asked == 0) return 0;
++        usleep(50000);
++    }
++}
++
++void wisp_memory_from(void) {
++    pthread_mutex_lock(&lock);
++    if (depth < DEEPEST) most[depth] = 0;
++    int first = depth++ == 0;
++    pthread_mutex_unlock(&lock);
++    pthread_t thread;
++    if (first && pthread_create(&thread, 0, looking, 0) == 0) pthread_detach(thread);
++}
++
++int64_t wisp_memory_most(void) {
++    pthread_mutex_lock(&lock);
++    depth--;
++    int64_t held = depth < DEEPEST ? most[depth] : -1;
++    pthread_mutex_unlock(&lock);
++    return held;
++}
++#else
++void wisp_memory_from(void) {}
++int64_t wisp_memory_most(void) { return -1; }
++#endif
+diff --git a/packages/wisp2/src/commands/affected.av b/packages/wisp2/src/commands/affected.av
+index 11f8113c5f..4751eba4f1 100644
+--- a/packages/wisp2/src/commands/affected.av
++++ b/packages/wisp2/src/commands/affected.av
+@@ -23,9 +23,9 @@ use @std.text.{parse_int}
+ use @std.toml.{TomlDoc, parse_toml, toml_field, toml_text}
+ use commands.allocs.{made_judged}
+ use commands.budget.{cost_judged}
+-use commands.warm.{warm_judged}
++use commands.prove.{asked_for, commits_made, proven}
+ use commands.workloads.{compiler_built, in_order}
+-use commands.steps.{printed, run_of, step, told, tree_root}
++use commands.steps.{git_said, printed, run_of, step, told, tree_root}
+ 
+ type AffectedCmd = {}
+ 
+@@ -105,14 +105,13 @@ fn ran(base: string) -> Result<string, string> {
+     "${summary(o)} — ${runs.filter(it.failed.is_empty()).length} green, ${runs.filter(!it.failed.is_empty()).length} known red${measures}"
+ }
+ 
+-/// What the new compiler costs and makes, each judged against its table, and whether its warm builds are fresh ones:
++/// What the new compiler costs and makes, each judged against its table, and whether every way of building with it agrees:
+ /// owed by a change that reached it, avra3 built from the tree first.
+ fn measured() -> Result<string, string> {
+     let avra3 = step("avra3", () -> compiler_built())?
+     let cost = step("budget", () -> cost_judged(avra3))?
+     let made = step("allocs", () -> made_judged(avra3))?
+-    let warm = step("warm", () -> warm_judged(avra3))?
+-    "${cost}; ${made}; ${warm}"
++    "${cost}; ${made}; ${proven(asked_for([], commits_made())?, avra3)?}"
+ }
+ 
+ /// What a run examined and what it owes, in a line.
+@@ -261,12 +260,6 @@ fn trunk_base() -> Result<string, string> {
+     .Ok(main)
+ }
+ 
+-/// What git printed for `words`, trimmed; none where it refused.
+-fn git_said(words: List<string>) -> string? {
+-    let c = run_of("git", words) catch { return null }
+-    (printed(c) catch { return null }).trim()
+-}
+-
+ /// Each suite of `dirs` run by build/avra2 under the watchdog, as many at once as the machine holds.
+ fn suites_ran(dirs: List<string>) -> Result<List<Ran>, string> {
+     let tree = tree_root()?
+diff --git a/packages/wisp2/src/commands/prove.av b/packages/wisp2/src/commands/prove.av
+new file mode 100644
+index 0000000000..cb58630b4d
+--- /dev/null
++++ b/packages/wisp2/src/commands/prove.av
+@@ -0,0 +1,377 @@
++//! `wisp2 prove` — IS IT RIGHT? Each check is one program built two ways, which must come to the same file, octet for octet;
++//! nothing a build says is compared.
++//!
++//! TO ADD A CHECK, ADD A ROW TO `AGREEMENTS`: its name, the programs built (`runs/workload.av`), the edits each is built after
++//! (`runs/edit.av`), and the two ways (`runs/way.av`). Of several edits one is picked by the tree's commit and built both ways,
++//! the rest over what was kept alone; with each undone, the program must come out as it first did. The rows run as they stand, the cheapest first, and one that fails stops
++//! the rest.
++//!
++//! A compiler builds itself to the same octets. The first one made was written by the one before it, so where the second is
++//! another program, the third is held to the second.
++use @std.cli.{CliResult, Runnable, arg, command}
++use @std.io.{removed_tree}
++use @std.text.{pad_right, parse_int}
++use commands.steps.{git_said, printed, run_of, step, told, tree_root}
++use commands.workloads.{compiler}
++use runs.edit.{WispEdit}
++use runs.way.{WispMadeProgram, WispRun, WispStore, WispWay, STANDING, program_at, words_of}
++use runs.workload.{WispCores, WispPath, WispProgram, WispSize, WispWorkload}
++
++/// A check's name, which is its word on the command line. Rows of one name are asked for together.
++export alias ProveName = string
++
++/// Who builds.
++export enum ProveBuilder {
++    /// The compiler the command line names.
++    Given
++    /// The `nth` compiler made of this tree over the machine's store: the first by the given one, each by the one before.
++    Made(nth: int)
++    /// The one that made the last.
++    Settled
++}
++
++/// One way to an answer.
++export type ProveWay = { by: ProveBuilder = ProveBuilder.Given, cores: WispCores? = null, store: WispStore = WispStore.Kept }
++
++/// One check: `programs` built after each of `edits` the `one` way and the `other`; where one edit is `picked`, it is the only
++/// one that changes a file the `other` way too.
++export type ProveRow = { name: ProveName, programs: WispWorkload, edits: List<WispEdit>, one: ProveWay, other: ProveWay, picked: WispEdit? = null, large: bool = false }
++
++const FIRST: List<WispEdit> = [WispEdit.First]
++const EVERY_EDIT: List<WispEdit> = WispEdit.every()
++
++const KEPT: ProveWay = ProveWay {}
++const FRESH: ProveWay = ProveWay { store: WispStore.Fresh }
++const ONE_CORE: ProveWay = ProveWay { cores: 1, store: WispStore.Fresh }
++const FOUR_CORES: ProveWay = ProveWay { cores: 4, store: WispStore.Fresh }
++const STOPPED_EARLY: ProveWay = ProveWay { store: WispStore.Stopped(25) }
++const STOPPED_HALFWAY: ProveWay = ProveWay { store: WispStore.Stopped(50) }
++const STOPPED_LATE: ProveWay = ProveWay { store: WispStore.Stopped(90) }
++const IN_PLACE: ProveWay = ProveWay { store: WispStore.Machine }
++const BY_THE_MADE: ProveWay = ProveWay { by: ProveBuilder.Made(1), store: WispStore.Machine }
++const SETTLED: ProveWay = ProveWay { by: ProveBuilder.Settled, store: WispStore.Machine }
++const SETTLED_FRESH: ProveWay = ProveWay { by: ProveBuilder.Settled, store: WispStore.Fresh }
++
++/// Every check.
++export const AGREEMENTS: List<ProveRow> = table<ProveRow> {
++    name       | programs     | edits      | one             | other
++    "cores"    | .Doubled(40) | FIRST      | ONE_CORE        | FOUR_CORES
++    "warm"     | .Doubled(40) | EVERY_EDIT | KEPT            | FRESH
++    "stopped"  | .Doubled(40) | FIRST      | STOPPED_EARLY   | FRESH
++    "stopped"  | .Doubled(40) | FIRST      | STOPPED_HALFWAY | FRESH
++    "stopped"  | .Doubled(40) | FIRST      | STOPPED_LATE    | FRESH
++    "cores"    | .Generated   | FIRST      | ONE_CORE        | FOUR_CORES
++    "warm"     | .Generated   | EVERY_EDIT | KEPT            | FRESH
++    "warm"     | .Written     | EVERY_EDIT | KEPT            | FRESH
++    "compiler" | .Compiler    | FIRST      | IN_PLACE        | BY_THE_MADE
++    "compiler" | .Compiler    | FIRST      | SETTLED         | SETTLED_FRESH
++}
++
++export command prove {
++    description: "Is the compiler right: does every way of building a program come to the same one?"
++    options: [compiler]
++    args: [checks]
++    run: ProveCmd {}
++}
++
++export arg checks {
++    description: "checks, by name; where none is, all but `compiler`, which takes minutes and gigabytes. An edit, by its words, runs what is built after it alone. `large` builds every edit both ways, and made programs five times as large"
++    variadic: true
++}
++
++/// The word that makes the made programs large, for before a landing.
++export const LARGE: ProveName = "large"
++
++/// How many definitions the smaller of the made programs holds where it stands.
++const LARGE_SIZE: WispSize = 200
++
++type ProveCmd = {}
++
++impl Runnable for ProveCmd {
++    fn run(args: CliResult) -> int {
++        let rows = asked_for(args.args_of("checks"), commits_made()) catch why -> {
++            eprintln("wisp2 prove: ${why}")
++            return 2
++        }
++        told(
++            "prove",
++            "every way of building a program comes to the same one",
++            () -> proven(
++                rows,
++                if args.option("compiler") == "" { STANDING } else { args.option("compiler") },
++            ),
++        )
++    }
++}
++
++/// How many commits the tree stands on, by which an edit is picked: one tree picks the same every time, the next commit the
++/// next.
++export fn commits_made() -> int { parse_int(git_said(["rev-list", "--count", "HEAD"]) ?? "") ?? 0 }
++
++/// The rows `words` ask for: every one but those run only by name where none is named, after the edits named or the one the
++/// tree's `commits` pick, and after every one where they are to be large.
++export fn asked_for(words: List<ProveName>, commits: int) -> Result<List<ProveRow>, string> {
++    let known = AGREEMENTS.map(it.name).distinct()
++    let edits = WispEdit.every().filter((e) -> e.changes() && words.contains(e.word()))
++    let named = words.filter((n) -> n != LARGE && !edits.any((e) -> e.word() == n))
++    let strangers = named.filter((n) -> !known.contains(n))
++    if !strangers.is_empty() { fail "no check is named ${strangers.map("`${it}`").join(", ")}\n  checks: ${known.join(", ")}\n  edits: ${WispEdit.every().filter(it.changes()).map(it.word()).join("; ")}\n  and ${LARGE}, for every edit both ways and made programs of ${LARGE_SIZE} definitions and twice that" }
++    let rows = [if words.contains(LARGE) { r.enlarged() } else { r } for r in AGREEMENTS if named.is_empty() && !r.by_name() || named.contains(r.name)]
++    if edits.is_empty() { return .Ok(rows.map(it.picking(commits))) }
++    let after = [r.after(e) for r in rows for e in edits if r.edits.contains(e) && r.programs.changed_by(e)]
++    if after.is_empty() { fail "${named.join(", ")} builds nothing after ${edits.map("`${it.word()}`").join(", ")}" }
++    .Ok(after)
++}
++
++/// `rows` run in their order by the compiler at `given` until one fails: what they came to, the last line naming the tree,
++/// the compiler that built and the last it made.
++export fn proven(rows: List<ProveRow>, given: WispPath) -> Result<string, string> {
++    let makes = rows.any(it.by_name())
++    if makes && given.contains("${PROVED}/") { fail "${given} stands where the compilers made are left: copy it elsewhere first" }
++    let who = judged_of(given)?
++    if makes { let _ = removed_tree(PROVED) }
++    ProveBench { given: given }.proven(rows, who)
++}
++
++/// What was `left`, where there is some.
++fn not_run(left: List<string>) -> string { if left.is_empty() { "" } else { "\n    Not run: ${left.join("; ")}" } }
++
++impl ProveRow {
++    /// It over the large made programs, where it builds made ones.
++    fn enlarged() -> ProveRow {
++        match self.programs {
++            .Doubled(_) -> self with { programs: WispWorkload.Doubled(LARGE_SIZE), large: true },
++            rest -> self with { large: true },
++        }
++    }
++
++    /// It with one of its edits picked by `commits`; itself where it is large, or has fewer than two.
++    fn picking(commits: int) -> ProveRow {
++        if self.large { return self }
++        let changes = [e for e in self.programs.changes() if self.edits.contains(e)]
++        if changes.length < 2 { self } else { self with { picked: changes[commits % changes.length] } }
++    }
++
++    /// It built after `edit` alone.
++    fn after(edit: WispEdit) -> ProveRow { self with { edits: [WispEdit.First, edit], picked: edit } }
++
++    /// Whether the first build `one` way, over a store with nothing in it yet, is read as the one over nothing the `other` way:
++    /// what a build made twice comes to is asked by `cores`, and here only where it is large.
++    fn shares_first(one: ProveWay, other: ProveWay) -> bool { !self.large && one == KEPT && other == FRESH }
++
++    /// The edits whose builds are made the other way too.
++    fn both_ways() -> List<WispEdit> { self.edits.filter((e) -> !e.changes() || self.picked == null || self.picked == e) }
++
++    /// The words that ask for it.
++    fn word() -> string {
++        let alone = self.picked != null && self == self.after(self.picked!)
++        let edit = if alone { " \"${self.picked!.word()}\"" } else { "" }
++        "${self.name}${if self.large { " ${LARGE}" } else { "" }}${edit}"
++    }
++
++    /// Whether it runs only where it is named.
++    fn by_name() -> bool { self.programs == .Compiler }
++
++    /// What it is called on the screen.
++    fn told() -> string {
++        let edit = if self.picked == null { "" } else { " (after `${self.picked!.word()}`; alone: wisp2 prove ${self.after(self.picked!).word()})" }
++        "${pad_right(self.name, 9)} ${self.programs.word()}: ${self.one.told()} / ${self.other.told()}${edit}"
++    }
++
++    /// How many builds it compared, every one the same program both ways; else each that is not. Where the first compiler
++    /// made is not the second, it is judged once more, of the second and the third.
++    fn judged(bench: ProveBench) -> Result<int, string> {
++        let one = bench.runs(self, self.one, self.edits)?
++        let other = bench.runs(self, self.other, self.both_ways())?
++        let pairs = [p for a in one for p in self.pairs_of(a, other)?]
++        if pairs.is_empty() { fail "nothing was built" }
++        let apart = [self.told_apart(p) for p in pairs if p.one != p.other]
++        if apart.is_empty() { return .Ok(pairs.length) }
++        if self.one.by == .Given && self.other.by == .Made(1) {
++            let after = self with { one: self.other, other: self.other with { by: ProveBuilder.Made(2) } }
++            return after.judged(bench)
++        }
++        .Err("${apart.length} of ${pairs.length} are not the same program\n${apart.join("\n")}")
++    }
++
++    /// The builds of the `other` way that `run` is held to: the one after its edit, where that was made, and with the edit
++    /// undone the first.
++    fn pairs_of(run: WispRun, other: List<WispRun>) -> Result<List<ProvePair>, string> {
++        let after = if self.both_ways().contains(run.edit) &&
++            !(run.edit == .First && self.shares_first(self.one, self.other)) {
++            [
++                ProvePair {
++                    what: run.edit.word(),
++                    program: run.program,
++                    one: run.made,
++                    other: made_after(other, run, self.other.edit_of(run.edit))?,
++                },
++            ]
++        } else {
++            []
++        }
++        let undone = if run.undone == null {
++            []
++        } else {
++            [
++                ProvePair {
++                    what: "${run.edit.word()} and undone",
++                    program: run.program,
++                    one: run.undone!,
++                    other: made_after(other, run, WispEdit.First)?,
++                },
++            ]
++        }
++        .Ok(after.concat(undone))
++    }
++
++    /// What is said of one build that came to two programs.
++    fn told_apart(p: ProvePair) -> string {
++        "      ${p.program}, ${p.what}: ${self.one.told()} ${p.one.told()}, ${self.other.told()} ${p.other.told()}"
++    }
++}
++
++/// One build of `program` made both ways, and `what` it was made after.
++type ProvePair = { what: string, program: WispProgram, one: WispMadeProgram, other: WispMadeProgram }
++
++/// What `runs` made of the program `run` built, after `edit`.
++fn made_after(runs: List<WispRun>, run: WispRun, edit: WispEdit) -> Result<WispMadeProgram, string> {
++    let found? = runs.find((r) -> r.program == run.program && r.edit == edit) else { fail "${run.program}, ${edit.word()}: it was built one way only" }
++    .Ok(found.made)
++}
++
++impl ProveWay {
++    /// The edit whose build this way is the build after `edit`: over nothing, one with nothing changed is the first again.
++    fn edit_of(edit: WispEdit) -> WispEdit { if self.store == .Fresh && edit == .Nothing { WispEdit.First } else { edit } }
++
++    /// What it is called on the screen.
++    fn told() -> string {
++        let by = match self.by {
++            .Given -> "",
++            .Made(n) -> ", by compiler ${n} made of it",
++            .Settled -> ", by the compiler that makes itself",
++        }
++        let cores = if self.cores == null { "" } else { ", cores ${self.cores!}" }
++        "${self.store.told()}${cores}${by}"
++    }
++}
++
++/// The builds of a run of the command, each made once however many rows read it.
++type ProveBench = { given: WispPath, ran: Cell<List<ProveRan>> = Cell.new([]) }
++
++/// The builds of `programs` made one way by the `nth` compiler made, 0 the given one.
++type ProveRan = { programs: WispWorkload, nth: int, way: ProveWay, edits: List<WispEdit>, runs: List<WispRun> }
++
++/// Where the compilers made are left, what the build of each said beside it: each by its number, and the one made over nothing.
++const PROVED: WispPath = "build/proved"
++const MADE_OVER_NOTHING: WispPath = "${PROVED}/avra3-empty"
++
++fn made_path(nth: int) -> WispPath { "${PROVED}/avra3-${nth}" }
++
++impl ProveBench {
++    /// `rows` run until one fails, what they came to said of `who`.
++    fn proven(rows: List<ProveRow>, who: string) -> Result<string, string> {
++        for i, row in rows {
++            match step(row.told(), () -> row.judged(self)) {
++                .Ok(_) -> {},
++                .Err(why) -> {
++                    fail "${why}\n\n    Look closer: wisp2 prove ${row.word()}${not_run(rows.drop(i + 1).map(it.told()))}\n\n  ${who}${self.made_told(false)}"
++                },
++            }
++        }
++        let ran = rows.map(it.name)
++        let left = AGREEMENTS.map(it.name).distinct().filter((n) -> !ran.contains(n))
++        .Ok("${rows.length} checks hold${not_run(left)}\n\n  ${who}${self.made_told(true)}")
++    }
++
++    /// The builds of `row`'s programs after `asked`, made one `way` where no row before it made them.
++    fn runs(row: ProveRow, way: ProveWay, asked: List<WispEdit>) -> Result<List<WispRun>, string> {
++        let edits = asked.map((e) -> way.edit_of(e)).distinct()
++        let nth = self.builder(way)
++        // who builds is told by the number, so one compiler is one builder whatever a row calls it
++        let alike = way with { by: ProveBuilder.Given }
++        let left = edits.filter((e) -> self.held(row, alike, nth, e) == null)
++        // over what was kept a build is the build after the one before it, so there all are made or none
++        let owed = if way.store == .Fresh || left.is_empty() { left } else { edits }
++        if !owed.is_empty() {
++            let made = self.built(row, self.building(row, way, nth), owed)?
++            self
++                .ran
++                .push(
++                    ProveRan {
++                        programs: row.programs,
++                        nth: nth,
++                        way: alike,
++                        edits: owed,
++                        runs: made,
++                    },
++                )
++        }
++        .Ok([r for e in edits for r in self.held(row, alike, nth, e)?.runs ?? [] if r.edit == e])
++    }
++
++    /// The builds made that hold the one `row` reads after `edit`, made one `way` by the `nth` compiler.
++    fn held(row: ProveRow, way: ProveWay, nth: int, edit: WispEdit) -> ProveRan? {
++        self
++            .ran
++            .get()
++            .find(
++                (r) -> r.programs == row.programs &&
++                    r.nth == nth &&
++                    r.edits.contains(edit) &&
++                    (r.way == way || edit == .First && row.shares_first(r.way, way)),
++            )
++    }
++
++    /// `row`'s programs built one `way` after `edits`: a compiler made is a step of its own, for minutes pass.
++    fn built(row: ProveRow, way: WispWay, edits: List<WispEdit>) -> Result<List<WispRun>, string> {
++        if way.keeps == null { return way.runs(row.programs, edits) }
++        step(
++            "  ${way.keeps!}, what its build said in ${words_of(way.keeps!)}",
++            () -> way.runs(row.programs, edits),
++        )
++    }
++
++    /// `way` as a way to build `row`'s programs by the `nth` compiler: a compiler made is put by, the next by its number
++    /// where it is made over the machine's store.
++    fn building(row: ProveRow, way: ProveWay, nth: int) -> WispWay {
++        WispWay {
++            compiler: if nth == 0 { self.given } else { made_path(nth) },
++            cores: way.cores,
++            store: way.store,
++            keeps: if !row.by_name() { null } else if way.store == .Machine { made_path(nth + 1) } else { MADE_OVER_NOTHING },
++        }
++    }
++
++    /// Which compiler builds `way`: 0 the given one, else the nth made.
++    fn builder(way: ProveWay) -> int {
++        match way.by { .Given -> 0, .Made(n) -> n, .Settled -> self.made() - 1 }
++    }
++
++    /// How many compilers were made.
++    fn made() -> int { self.ran.get().filter((r) -> r.way.store == .Machine).length }
++
++    /// The last compiler made, named, and where every check held, the one it is the same as; nothing where none was made.
++    fn made_told(held: bool) -> string {
++        let n = self.made()
++        if n == 0 { return "" }
++        let same = if held { ", the same as compiler ${n - 1}" } else { "" }
++        ", made compiler ${n}${same}: ${hash_of(made_path(n))} at ${made_path(n)}"
++    }
++}
++
++/// The tree judged, by its path and its commit, and the compiler at `given`.
++fn judged_of(given: WispPath) -> Result<string, string> {
++    let _ = program_at(given) catch { fail "no compiler stands at ${given}\n  --compiler names another" }
++    let commit = git_said(["rev-parse", "--short=10", "HEAD"]) ?? "no commit"
++    let moved = git_said(["status", "--porcelain", "--untracked-files=no"]) ?? ""
++    .Ok(
++        "tree ${tree_root()?} ${commit}${if moved.is_empty() { "" } else { " changed" }}, built by ${hash_of(given)}",
++    )
++}
++
++/// The file at `path` by the first twelve letters of what `shasum` says of it.
++fn hash_of(path: WispPath) -> string {
++    let gone = "a compiler that is not there"
++    (printed(run_of("shasum", [path]) catch { return gone }) catch { return gone }).substring(0, 12)
++}
+diff --git a/packages/wisp2/src/commands/steps.av b/packages/wisp2/src/commands/steps.av
+index d5f88a545d..569fb655cd 100644
+--- a/packages/wisp2/src/commands/steps.av
++++ b/packages/wisp2/src/commands/steps.av
+@@ -24,14 +24,31 @@ export fn told(name: string, about: string, work: fn() -> Result<string, string>
+     }
+ }
+ 
+-/// A step made by `work`, its line said once it is done.
++/// A step made by `work`, its line said once it is done: how long it took, and the most memory what it started held at once.
+ export fn step<T>(name: string, work: fn() -> Result<T, string>) -> Result<T, string> {
+     let began = now_ns()
+-    let made = match work() { .Ok(v) -> v, .Err(why) -> { fail "${name}: ${why}" } }
+-    println("  ✓ ${pad_right(name, STEP)} ${tenths(now_ns() - began)}")
+-    made
++    wisp_memory_from()
++    let made = work()
++    let held = wisp_memory_most()
++    match made {
++        .Ok(v) -> {
++            println("  ✓ ${pad_right(name, STEP)} ${tenths(now_ns() - began)}${megabytes(held)}")
++            .Ok(v)
++        },
++        .Err(why) -> .Err("${name}: ${why}"),
++    }
++}
++
++/// What is said of `held` octets of memory beside a time: nothing where nothing that holds any was started, and less than
++/// none where the system does not tell.
++fn megabytes(held: int) -> string {
++    if held < 0 { return "  memory not measured here" }
++    if held == 0 { "" } else { "  ${held / 1048576} MB" }
+ }
+ 
++extern fn wisp_memory_from()
++extern fn wisp_memory_most() -> int
++
+ /// What `c` printed, or its own words where it refused.
+ export fn printed(c: Command) -> Result<string, string> {
+     let o = match c.outcome() { .Ok(o) -> o, .Err(e) -> { fail e.describe().message } }
+@@ -46,6 +63,12 @@ export fn run_of(name: string, words: List<string>) -> Result<Command, string> {
+     }
+ }
+ 
++/// What git printed for `words`, trimmed; none where it refused.
++export fn git_said(words: List<string>) -> string? {
++    let c = run_of("git", words) catch { return null }
++    (printed(c) catch { return null }).trim()
++}
++
+ /// A span of nanoseconds, in seconds and tenths.
+ export fn tenths(ns: int) -> string { "${ns / 1000000000}.${ns % 1000000000 / 100000000}s" }
+ 
+diff --git a/packages/wisp2/src/commands/tests/prove_spec.av b/packages/wisp2/src/commands/tests/prove_spec.av
+new file mode 100644
+index 0000000000..01a59b562c
+--- /dev/null
++++ b/packages/wisp2/src/commands/tests/prove_spec.av
+@@ -0,0 +1,188 @@
++// Every kind of agreement, run over a stand-in for the compiler: one that always makes the same of the same source, and for
++// each kind one with the very fault that kind is there to find. A stand-in is a program of the shell, so the one that makes a
++// compiler makes another stand-in: the one whose source the tree holds.
++use @std.io.{exists, is_dir, make_dirs, removed_tree, text_at, write_text}
++use @std.path.{joined_path}
++use commands.prove.{AGREEMENTS, ProveRow, asked_for, proven}
++use commands.steps.{printed, run_of}
++use runs.workload.{WispWorkload}
++
++/// Where the stand-ins are written.
++const STANDS: string = "build/stand-ins"
++
++/// A stand-in: it copies the sources it is given into one file, `fault` worked in between, and calls that the program.
++fn stand_in(fault: string) -> string {
++    [
++            "#!/bin/sh",
++            "[ \"\$1\" = --collect ] && exit 0",
++            "store=\$AVRA_MACHINE_STORE_DIR; made=\$1/build/program; mkdir -p \$1/build \$store",
++            "find \$1 -name '*.av' | LC_ALL=C sort | xargs cat >\$made.next",
++            fault,
++            "chmod +x \$made.next",
++            "[ \"\$2\" = --time ] && echo \"a step of it\" >&2",
++            "mv \$made.next \$made; echo \$made",
++        ]
++            .join("\n") +
++        "\n"
++}
++
++/// What the checks `words` ask for come to by a stand-in with `fault`, of those whose programs this package need not be given; "" where
++/// they hold.
++fn came_to(words: List<string>, fault: string) -> string {
++    let at = joined_path(STANDS, "${words[0]}-${fault.length}")
++    let _ = make_dirs(STANDS)
++    let _ = write_text(at, stand_in(fault))
++    let _ = printed(run_of("chmod", ["+x", at]) catch { return "no chmod" })
++    let rows = [r for r in asked_for(words, 0) catch { return "no row" } if r.programs != .Written]
++    let said = match proven(rows, at) { .Ok(_) -> "", .Err(why) -> why }
++    let _ = removed_tree(at)
++    said
++}
++
++const NO_FAULT: string = ":"
++/// It answers rightly while an edit stands, and wrongly once it is undone.
++const NOT_UNDONE: string = "sum=\$(cksum <\$made.next); [ \"\$(tail -1 \$store/seen)\" != \"\$sum\" ] && grep -q \"\$sum\" \$store/seen && echo undone >>\$made.next; echo \"\$sum\" >>\$store/seen"
++/// It makes of an edited source what it made of the one before.
++const STALE: string = "[ -f \$store/kept ] || cp \$made.next \$store/kept; cp \$store/kept \$made.next"
++/// The file it makes holds nothing.
++const MAKES_NOTHING: string = ": >\$made.next"
++/// What it makes turns on its cores.
++const CORES_TOLD: string = "echo \$AVRA_WORK_AHEAD_CORES >>\$made.next"
++/// It takes what a build that was stopped had begun for whole.
++const HALF_KEPT: string = "[ -f \$store/half ] && echo half >>\$made.next; echo >\$store/half; sleep 0.3; mv \$store/half \$store/whole"
++/// As long as that one, with nothing left behind.
++const SLOW: string = "sleep 0.3"
++
++/// Whether this runs in its own package, where `packages` and `benchmarks` are its to write: in the tree's root they are the tree's.
++fn in_package() -> bool { !is_dir("packages") && !is_dir("benchmarks") }
++
++/// What the compiler's checks come to with `fault` in the stand-in named, and `own` in the one whose source is the compiler's.
++fn compiler_came_to(fault: string, own: string) -> string {
++    if !in_package() { return "run it from its package" }
++    let _ = make_dirs("packages/avra3/src")
++    let _ = write_text("packages/avra3/avra.toml", "")
++    let _ = write_text("packages/avra3/src/main.av", stand_in(own))
++    let said = came_to(["compiler"], fault)
++    let _ = removed_tree("packages")
++    said
++}
++
++/// What the warm checks `words` ask for come to with `fault`, the program with a generator standing where they read it.
++fn generated_came_to(fault: string, words: List<string> = ["warm"]) -> string {
++    if !in_package() { return "run it from its package" }
++    let _ = make_dirs("benchmarks")
++    let _ = printed(
++        run_of("cp", ["-R", "../../benchmarks/warm", "benchmarks/warm"]) catch { return "no cp" },
++    )
++    let said = came_to(words, fault)
++    let _ = removed_tree("benchmarks")
++    said
++}
++
++/// What it made with no generator run it takes for what it makes with one.
++const TAKEN_FROM_TOOL: string = "was=\$store/\$(cksum <\$made.next | tr ' ' -); [ -n \"\$AVRA_IN_TOOL\" ] && echo >\$was; [ -z \"\$AVRA_IN_TOOL\" ] && [ -f \$was ] && echo bare >>\$made.next"
++/// It writes a line today's source does not.
++const OLDER: string = "echo \"# an older one\" >>\$made.next"
++/// What it makes turns on what it is itself, so no two in a row are the same.
++const NEVER_SETTLED: string = "echo \"# by \$(cksum <\$0)\" >>\$made.next"
++/// It makes another program where nothing is kept.
++const FRESH_TOLD: string = "[ -z \"\$(ls \$store)\" ] && echo \"# nothing kept\" >>\$made.next"
++
++spec "the agreements, each shown its fault" {
++    then "a warm build that answers from before the edit is found" {
++        generated_came_to(STALE).contains("are not the same program")
++    }
++    then "a build wrong once an edit is undone is found, by that alone" {
++        let said = generated_came_to(NOT_UNDONE)
++        said.contains("body changed and undone") && !said.contains("body changed: ")
++    }
++    then "a build that makes an empty file has made nothing, however alike two are" { came_to(["stopped"], MAKES_NOTHING).contains("is empty") }
++    then "no compiler where one is named is said before anything is built" {
++        match proven([], "build/nowhere") {
++            .Ok(_) -> false,
++            .Err(why) -> why.contains("no compiler stands at build/nowhere"),
++        }
++    }
++    then "a build that turns on its cores is found" {
++        came_to(["cores"], CORES_TOLD).contains("2 of 2 are not the same program") &&
++            generated_came_to(NO_FAULT, ["cores"]) == ""
++    }
++    then "a build that takes up what a stopped one had half done is found" {
++        came_to(["stopped"], HALF_KEPT).contains("are not the same program") &&
++            came_to(["stopped"], SLOW) == ""
++    }
++    then "a build that takes what one with no generator run kept is found, by that edit alone" {
++        generated_came_to(TAKEN_FROM_TOOL, ["warm", "library changed, no generator run first"])
++                .contains(
++                    "1 of 2 are not the same program\n      generated, library changed, no generator run first",
++                ) &&
++            generated_came_to(NO_FAULT) == ""
++    }
++    then "a compiler that makes itself at once holds" { compiler_came_to(NO_FAULT, NO_FAULT) == "" }
++    then "each compiler made is left, with what its build said beside it" {
++        compiler_came_to(OLDER, NO_FAULT) == "" &&
++            ["avra3-1", "avra3-2", "avra3-3", "avra3-empty"]
++                .all(
++                    (n) -> (text_at("build/proved/${n}.log") ?? "").contains("a step of it") &&
++                        exists("build/proved/${n}"),
++                )
++    }
++    then "a compiler that stands where those made are left is refused, not removed" {
++        match proven(asked(["compiler"]), "build/proved/avra3-2") {
++            .Ok(_) -> false,
++            .Err(why) -> why.contains("copy it elsewhere first"),
++        }
++    }
++    then "one an older builder wrote otherwise holds once the third is the second" { compiler_came_to(OLDER, NO_FAULT) == "" }
++    then "one that never makes itself is found, at the third" {
++        compiler_came_to(NO_FAULT, NEVER_SETTLED).contains("by compiler 2 made of it") &&
++            compiler_came_to(NO_FAULT, NEVER_SETTLED).contains("Not run: ")
++    }
++    then "one that makes another over an empty store is found" {
++        compiler_came_to(NO_FAULT, FRESH_TOLD)
++            .contains("over nothing, by the compiler that makes itself")
++    }
++    then "one that fails stops the rest, which are named, and says how to look closer" {
++        let said = came_to(["stopped"], HALF_KEPT)
++        said.contains("Not run: ") &&
++            said.contains("wisp2 prove stopped") &&
++            said.contains("built by ")
++    }
++}
++
++/// The rows `names` ask for; none where they are refused.
++fn asked(names: List<string>, commits: int = 0) -> List<ProveRow> { match asked_for(names, commits) { .Ok(rows) -> rows, .Err(_) -> [] } }
++
++spec "what is asked for" {
++    then "with no word, every check but the compiler's own" {
++        let rows = asked([])
++        rows.length == AGREEMENTS.filter((r) -> r.programs != .Compiler).length &&
++            rows.length < AGREEMENTS.length
++    }
++    then "a name asks for its checks alone" {
++        let rows = asked(["compiler"])
++        rows.length == 2 && rows.all((r) -> r.programs == WispWorkload.Compiler)
++    }
++    then "`large` asks for the same checks over larger programs" {
++        asked(["large"]).length == asked([]).length &&
++            asked(["stopped", "large"])
++                .all((r) -> r.name == "stopped" && r.programs == .Doubled(200)) &&
++            !asked(["stopped"]).any((r) -> r.programs == .Doubled(200))
++    }
++    then "an edit asks for what is built after it alone" {
++        let rows = asked(["warm", "field added", "library changed"])
++        rows.map(it.picked!.word()) == ["field added", "field added", "library changed"] &&
++            rows.all((r) -> r.edits.length == 2)
++    }
++    then "one commit after another picks every edit in turn, and one commit always the same" {
++        let seen = [r.picked!.word() for c in 0..7 for r in asked(["warm"], c) if r.programs is .Doubled]
++        seen.distinct().length == 7 && asked(["warm"], 5) == asked(["warm"], 5)
++    }
++    then "where they are large, none is picked" { asked(["large"], 3).all((r) -> r.picked == null) }
++    then "a word no check has is refused, with those there are" {
++        match asked_for(["warmth"], 0) {
++            .Ok(_) -> false,
++            .Err(why) -> why.contains("`warmth`") && why.contains("cores, warm, stopped, compiler"),
++        }
++    }
++}
+diff --git a/packages/wisp2/src/commands/warm.av b/packages/wisp2/src/commands/warm.av
+deleted file mode 100644
+index 088cccbacd..0000000000
+--- a/packages/wisp2/src/commands/warm.av
++++ /dev/null
+@@ -1,154 +0,0 @@
+-//! `wisp2 warm` — A WARM BUILD IS A FRESH ONE. The fixture under `benchmarks/warm/` — a program, the library it
+-//! depends on, and a generator of the program's own that reads the library — is built by avra3 over one machine store
+-//! through a sequence of stages: built, built again with nothing moved, edited and built, and edited again with a build
+-//! that runs no generator over the same store before it, as a generator's own tool is. At each stage what the program
+-//! prints and the units it links are held to a build of the same source over an empty store: a build whose answer moves
+-//! with what another build left in the store is the store's defect, whatever the program.
+-//!
+-//!     wisp2 warm                      build through every stage, each held to a fresh build
+-//!     --compiler <file>               the avra3 that builds (default packages/avra3/src/main)
+-use @std.cli.{CliResult, Runnable, command}
+-use @std.io.{read_text, removed_tree, write_text}
+-use @std.path.{joined_path}
+-use @std.process.{Command, Outcome, cmd, exit_text, pooled, tool_at}
+-use commands.steps.{printed, run_of, step, told}
+-use commands.workloads.{compiler, compiler_of, compiler_run}
+-
+-type WarmCmd = {}
+-
+-impl Runnable for WarmCmd {
+-    fn run(args: CliResult) -> int { told("warm", "a warm build is a fresh one", () -> warm_judged(compiler_of(args))) }
+-}
+-
+-export command warm {
+-    description: "Build a fixture warm through a no-op, an edit, and a build beside it that runs no generator, each held to a fresh build"
+-    options: [compiler]
+-    run: WarmCmd {}
+-}
+-
+-/// The fixture, and where its copies and their stores are made.
+-const FIXTURE = "benchmarks/warm/generated"
+-const RUNS = "build/warm"
+-
+-/// One line of a fixture file as written, and what it becomes.
+-type Edit = { path: string, from: string, to: string }
+-
+-/// A stage of the sequence: its name, the edits made before its build, and whether a build that runs no generator goes
+-/// over the store first.
+-type Stage = { name: string, edits: List<Edit>, beside: bool }
+-
+-const STAGES: List<Stage> = [
+-    Stage { name: "cold", edits: [], beside: false },
+-    Stage { name: "no-op", edits: [], beside: false },
+-    Stage {
+-        name: "edited",
+-        edits: [
+-            Edit {
+-                path: "lib/src/lib.av",
+-                from: "b: string }",
+-                to: "b: string, c: string = \"z\" }",
+-            },
+-        ],
+-        beside: false,
+-    },
+-    Stage {
+-        name: "beside",
+-        edits: [
+-            Edit {
+-                path: "src/gen.av",
+-                from: "literal(lib_word())",
+-                to: "literal(lib_word() + \"!\")",
+-            },
+-            Edit {
+-                path: "lib/src/lib.av",
+-                from: "c: string = \"z\" }",
+-                to: "c: string = \"z\", d: string = \"w\" }",
+-            },
+-        ],
+-        beside: true,
+-    },
+-]
+-
+-/// What a build of the program came to: what it printed, or why it was refused; and the units it links, a line each.
+-type Seen = { printed: string, units: string }
+-
+-/// Every stage built warm over one store and held to a fresh build of its source: what passed, or each stage whose
+-/// warm build differs.
+-export fn warm_judged(avra3: string) -> Result<string, string> {
+-    let _ = removed_tree(RUNS)
+-    let fresh = step("fresh", () -> fresh_seen(avra3))?
+-    let warm = copy_at("warm")?
+-    let store = joined_path(RUNS, "store-warm")
+-    mut wrong: List<string> = []
+-    for i, s in STAGES {
+-        for e in s.edits { let _ = edited(warm, e)? }
+-        if s.beside { let _ = generatorless(compiler_run(avra3, warm, store)?).outcome() }
+-        let seen = step(s.name, () -> built_seen(compiler_run(avra3, warm, store)?))?
+-        if seen != fresh[i] { wrong.push(differs(s.name, seen, fresh[i])) }
+-    }
+-    if !wrong.is_empty() { fail wrong.join("\n\n") }
+-    "${STAGES.length} stages, each warm build what a fresh one makes"
+-}
+-
+-/// What a fresh build of each stage's source makes, in the stages' order: each source copied and built over an empty
+-/// store of its own, all at once as the machine holds; a stage that edits nothing reads its source as the one before.
+-fn fresh_seen(avra3: string) -> Result<List<Seen>, string> {
+-    let made = [i for i, s in STAGES if i == 0 || !s.edits.is_empty()]
+-    let builds = [fresh_run(avra3, i)? for i in made]
+-    let outcomes = pooled(builds) catch { fail "the fresh builds did not run" }
+-    let seen = [outcome_seen(o)? for o in outcomes]
+-    let refused = [STAGES[made[k]].name for k, s in seen if s.units.is_empty()]
+-    if !refused.is_empty() { fail "the fixture does not build fresh at ${refused.join(", ")}:\n${seen.map(it.printed).join("\n")}" }
+-    [seen[made.filter(it <= i).length - 1] for i in 0..STAGES.length]
+-}
+-
+-/// A build of stage `i`'s source: a fresh copy, every edit up to it made, over an empty store.
+-fn fresh_run(avra3: string, i: int) -> Result<Command, string> {
+-    let dir = copy_at("fresh-${i}")?
+-    for s in STAGES.take(i + 1) { for e in s.edits { let _ = edited(dir, e)? } }
+-    compiler_run(avra3, dir, joined_path(RUNS, "store-fresh-${i}"))
+-}
+-
+-/// The fixture copied to `name` under the runs: where it stands.
+-fn copy_at(name: string) -> Result<string, string> {
+-    let dir = joined_path(RUNS, name)
+-    let _ = printed(run_of("mkdir", ["-p", RUNS])?)?
+-    let _ = printed(run_of("cp", ["-R", FIXTURE, dir])?)?
+-    .Ok(dir)
+-}
+-
+-/// The copy at `dir` with the edit `e` made: its line, which must stand once, rewritten.
+-fn edited(dir: string, e: Edit) -> Result<string, string> {
+-    let at = joined_path(dir, e.path)
+-    let text = read_text(at) catch { fail "${at} does not read" }
+-    if text.split(e.from).length != 2 { fail "the edit of ${e.path} finds `${e.from}` other than once" }
+-    let _ = write_text(at, text.replace(e.from, e.to)) catch { fail "${at} could not be written" }
+-    .Ok(at)
+-}
+-
+-/// `c` as a build that runs no generator: a generator's own tool's.
+-fn generatorless(c: Command) -> Command { c with { env: c.env.with_var("AVRA_IN_TOOL", "1") } }
+-
+-/// What the build `c` makes.
+-fn built_seen(c: Command) -> Result<Seen, string> {
+-    let o = c.outcome() catch { fail "the build did not run" }
+-    outcome_seen(o)
+-}
+-
+-/// What a build that came to `o` makes: the program it linked run, beside the units it says it linked; or its refusal.
+-/// A program that does not end clean answers nothing: what a killed program printed is not what it makes.
+-fn outcome_seen(o: Outcome) -> Result<Seen, string> {
+-    if !(o.exit is .Clean) { return .Ok(Seen { printed: "refused:\n${o.out.stderr}", units: "" }) }
+-    let program = o.out.stdout.trim()
+-    let units = read_text("${program}.units") catch { fail "${program}.units does not read" }
+-    let ran = cmd(tool_at("program", program), []).outcome() catch { fail "${program} did not run" }
+-    if !(ran.exit is .Clean) { fail "${program} ran and ended ${exit_text(ran.exit)}" }
+-    .Ok(Seen { printed: "${ran.out.stdout}${ran.out.stderr}", units: units })
+-}
+-
+-/// What is said of the stage `name`, whose warm build made `warm` where a fresh one makes `fresh`.
+-fn differs(name: string, warm: Seen, fresh: Seen) -> string {
+-    let printed = if warm.printed == fresh.printed { "" } else { "\n  warm printed:  ${warm.printed}\n  fresh printed: ${fresh.printed}" }
+-    let units = if warm.units == fresh.units { "" } else { "\n  warm links:  ${warm.units.split("\n").join(" ")}\n  fresh links: ${fresh.units.split("\n").join(" ")}" }
+-    "${name}: the warm build is not the fresh one${printed}${units}"
+-}
+diff --git a/packages/wisp2/src/main.av b/packages/wisp2/src/main.av
+index 6a936915f7..4f940dd50f 100644
+--- a/packages/wisp2/src/main.av
++++ b/packages/wisp2/src/main.av
+@@ -2,16 +2,11 @@
+ 
+ use @std.cli.{cli, argv}
+ use @std.process.{exit, Exit}
+-use commands.{affected, allocs, budget, scaling, seed, warm}
++use commands.{affected, allocs, budget, prove, scaling, seed}
+ 
+ cli wisp2 {
+     description: "The compiler's own tooling"
+     version: "0.0.1"
+-    seed
+-    budget
+-    affected
+-    allocs
+-    warm
+-    scaling
++    commands: [prove, affected, budget, allocs, scaling, seed]
+ }
+ exit(Exit.Code(wisp2.run()))
+diff --git a/packages/wisp2/src/runs/edit.av b/packages/wisp2/src/runs/edit.av
+new file mode 100644
+index 0000000000..5c69889a66
+--- /dev/null
++++ b/packages/wisp2/src/runs/edit.av
+@@ -0,0 +1,51 @@
++//! WHAT IS DONE TO A PROGRAM BETWEEN TWO BUILDS OF IT. Every check that builds a program again takes its edits from here: a
++//! new one is a variant, and what it makes of the file it edits.
++use @std.derive.{Words}
++
++/// The text of a source file.
++export alias WispSource = string
++
++/// An edit, in the order a program is built after each. All but the first two are made in one file of a made program, and
++/// undone before the next.
++@Words
++export enum WispEdit {
++    /// The first build: nothing is kept of the program yet.
++    @word("first build") First
++    /// Built again as it stood.
++    @word("nothing changed") Nothing
++    @word("comment added") Comment
++    /// In a fn no other calls.
++    @word("body changed") Body
++    /// In a fn another calls.
++    @word("called body") CalledBody
++    @word("signature changed") Signature
++    @word("fn added last") FnLast
++    @word("fn added between") FnBetween
++    @word("field added") Field
++    /// In a package the program depends on.
++    @word("library changed") Library
++    /// The same, and built once as a generator's own tool is, with no generator run, before the build that is judged.
++    @word("library changed, no generator run first") ToolFirst
++}
++
++impl WispEdit {
++    /// Whether it changes a file: the first two are builds of a program as it stands.
++    fn changes() -> bool { self != .First && self != .Nothing }
++
++    /// What it makes of `text`, the edited file of a made program, which has no library; `text` itself where it edits nothing.
++    fn made_of(text: WispSource) -> WispSource {
++        match self {
++            .First or .Nothing or .Library or .ToolFirst -> text,
++            .Comment -> "${text}// a note\n",
++            .Body -> text.replace("side: 3,", "side: 33,"),
++            .CalledBody -> text.replace(".length + f34(xs)", ".length + 1 + f34(xs)"),
++            .Signature -> text.replace("fn f35<T>(xs: List<T>)", "fn f35<T>(xs: List<T>, more: int = 0)"),
++            .FnLast -> "${text}\n${ADDED}",
++            .FnBetween -> text.replace("fn f35<T>", "${ADDED}\nfn f35<T>"),
++            .Field -> text.replace("name: string }\n", "name: string, more: int = 0 }\n"),
++        }
++    }
++}
++
++/// The fn an edit adds.
++const ADDED: WispSource = "fn extra() -> int { 5 }\n"
+diff --git a/packages/wisp2/src/runs/tests/workload_spec.av b/packages/wisp2/src/runs/tests/workload_spec.av
+new file mode 100644
+index 0000000000..fdd501bcbb
+--- /dev/null
++++ b/packages/wisp2/src/runs/tests/workload_spec.av
+@@ -0,0 +1,62 @@
++// The program made at two sizes, and the edits made in it.
++use runs.edit.{WispEdit}
++use @std.io.{text_at}
++use @std.path.{joined_path}
++use runs.workload.{EDITED, PLACES, WispPlace, WispWorkload, files_of, table_files}
++
++/// How many generic fns the program of `n` definitions declares.
++fn generic_fns(n: int) -> int { [l for f in files_of(n) for l in f.text.split("\n") if l.starts_with("fn f")].length }
++
++/// The file of it that is edited.
++fn edited_file() -> string { files_of(200).find(it.path == EDITED)?.text ?? "" }
++
++/// The edits that change a file.
++fn changing() -> List<WispEdit> { WispEdit.every().drop(2).filter((e) -> WispWorkload.Doubled(200).takes("200 definitions", e)) }
++
++/// How many times the text an edit is made after stands in its file, where the program is one of `w`.
++fn found(w: WispWorkload, p: WispPlace) -> int {
++    let at = joined_path(joined_path(joined_path("../..", w.stands() ?? ""), p.program), p.file)
++    (text_at(at) ?? "").split(p.after).length - 1
++}
++
++spec "the program made twice" {
++    then "each is named by its size" {
++        match WispWorkload.Doubled(200).programs() {
++            .Ok(ps) -> ps == ["200 definitions", "400 definitions"],
++            .Err(_) -> false,
++        }
++    }
++    then "twice the size is twice the definitions and twice the files" {
++        generic_fns(400) == 2 * generic_fns(200) &&
++            files_of(400).length - 2 == 2 * (files_of(200).length - 2)
++    }
++}
++
++spec "the program that is a long const" {
++    then "each of its numbers stands on a line of its own, by the one rule" {
++        let lines = (table_files(10000).get(1)?.text ?? "").split("\n")
++        [l for l in lines if l.starts_with("    ")].length == 10000 &&
++            lines.get(2) == "    7919," &&
++            lines.get(10000) == "    14593,"
++    }
++}
++
++spec "an edit of a written program" {
++    then "every place named for one is in its file, once" {
++        PLACES
++            .all((p) -> [WispWorkload.Written, WispWorkload.Generated].any((w) -> found(w, p) == 1))
++    }
++    then "it takes no edit but its body's" {
++        WispWorkload.Written.takes("text", .Body) &&
++            !WispWorkload.Written.takes("text", .Field) &&
++            !WispWorkload.Written.takes("table10k", .Body)
++    }
++}
++
++spec "an edit of a made program" {
++    then "each changes the file it is made in" { changing().all((e) -> e.made_of(edited_file()) != edited_file()) }
++    then "no two make the same text" { changing().map((e) -> e.made_of(edited_file())).distinct().length == changing().length }
++    then "the first build and the one after it edit nothing" {
++        WispEdit.every().take(2).all((e) -> e.made_of(edited_file()) == edited_file())
++    }
++}
+diff --git a/packages/wisp2/src/runs/way.av b/packages/wisp2/src/runs/way.av
+new file mode 100644
+index 0000000000..e1e878d517
+--- /dev/null
++++ b/packages/wisp2/src/runs/way.av
+@@ -0,0 +1,234 @@
++//! HOW wisp2 BUILDS A PROGRAM: by avra3, over a store that holds nothing but what that program's own builds left there, so no
++//! run hears what another did. The machine's own store is built over only where a way says so, and never cleaned up from here.
++use @std.hash.{blake3_hex}
++use @std.io.{is_dir, make_dirs, read_bytes, read_text, removed_tree, renamed, write_text}
++use @std.path.{dir_of, joined_path}
++use @std.process.{Command, Outcome, cmd, inherited, tool_at}
++use @std.time.{ms}
++use commands.steps.{printed, run_of, tree_root}
++use runs.edit.{WispEdit}
++use runs.workload.{WispCores, WispPath, WispMade, WispProgram, WispWorkload}
++
++/// A length of time, in milliseconds.
++export alias WispMillis = int
++
++/// An amount of memory or disk.
++export alias WispOctets = int
++
++/// The avra3 the tree builds, where a build of `packages/avra3` places it.
++export const STANDING: WispPath = "packages/avra3/build/avra3"
++
++/// Where the programs are laid and built; nothing of a run is left there.
++const RUNS: WispPath = "build/runs"
++const PACKAGE: WispPath = "${RUNS}/program"
++const STORE: WispPath = "${RUNS}/store"
++
++/// One build made, its store then at rest: the program and the edit before it, how long the build took, and what it made.
++/// `undone` is the program as it came out again with the edit undone, where what it left was built over.
++export type WispRun = { program: WispProgram, edit: WispEdit, took: WispMillis, made: WispMadeProgram, undone: WispMadeProgram? = null }
++
++/// The program a build linked, as its file stands: how long it is, and the digest of its octets. Two are one program where
++/// both are the same.
++export type WispMadeProgram = { octets: WispOctets, digest: WispDigest }
++
++impl WispMadeProgram {
++    /// What it is called on the screen.
++    fn told() -> string { "made ${self.octets} octets, ${self.digest.substring(0, 12)}" }
++}
++
++/// A digest, in hex.
++export alias WispDigest = string
++
++/// What a build finds kept.
++export enum WispStore {
++    /// What the builds of the program before it left.
++    Kept
++    /// Nothing, and the program laid anew.
++    Fresh
++    /// What a first build left that was stopped once it had run `part` hundredths of the time one takes.
++    Stopped(part: int)
++    /// The machine's own, the one this command was started over, with all that stands in it.
++    Machine
++}
++
++impl WispStore {
++    /// What it is called on the screen.
++    fn told() -> string {
++        match self {
++            .Kept -> "over what was kept",
++            .Fresh -> "over nothing",
++            .Stopped(part) -> "stopped at ${part} hundredths and built again",
++            .Machine -> "over the machine's store",
++        }
++    }
++}
++
++/// A way to build: the compiler, the cores it may use (`null` as many as the machine gives), what it finds kept, and where
++/// the program it makes is put by, what the build said beside it.
++export type WispWay = {
++    compiler: WispPath = STANDING,
++    cores: WispCores? = null,
++    store: WispStore = WispStore.Kept,
++    keeps: WispPath? = null,
++}
++
++impl WispWay {
++    /// `package` built over `store`, each step of it timed.
++    fn building(package: WispPath, store: WispPath) -> Result<Command, string> { self.asked([joined_path(tree_root()?, package), TIMED], store) }
++
++    /// The compiler given `words` over `store`, as a command: every path from the tree's root, whatever directory it runs in.
++    fn asked(words: List<string>, store: WispPath) -> Result<Command, string> {
++        let tree = tree_root()?
++        let std = inherited().with_var("AVRA_STD", joined_path(tree, "packages"))
++        let env = if self.store == .Machine { std } else { std.with_var("AVRA_MACHINE_STORE_DIR", joined_path(tree, store)) }
++        .Ok(
++            cmd(tool_at("avra3", joined_path(tree, self.compiler)), words) with { env: if self.cores == null { env } else { env.with_var("AVRA_WORK_AHEAD_CORES", "${self.cores!}") } },
++        )
++    }
++
++    /// Every program of `over` laid fresh and built after each of `edits`, one build at a time.
++    fn runs(over: WispWorkload, edits: List<WispEdit>) -> Result<List<WispRun>, string> {
++        let made = self.runs_of(over, edits)
++        self.cleared()
++        made
++    }
++
++    /// Those builds, the last one's files left.
++    fn runs_of(over: WispWorkload, edits: List<WispEdit>) -> Result<List<WispRun>, string> {
++        .Ok(
++            [r! for p in over.programs()? for way in [self with { cores: self.cores ?? over.cores(p) }] for e in edits for r in [way.run(over, p, e)?] if r != null],
++        )
++    }
++
++    /// The build after `edit`, the edit undone and the program built as it stood once it is read. None where `program` takes no such edit.
++    fn run(over: WispWorkload, program: WispProgram, edit: WispEdit) -> Result<WispRun?, string> {
++        if !over.takes(program, edit) { return .Ok(null) }
++        let package = PACKAGE
++        let store = STORE
++        if edit == .First || self.store == .Fresh { let _ = self.laid(over, program, package, store)? }
++        let _ = match self.store {
++            .Stopped(hundredths) -> {
++                let whole = self.build(program, edit, package, store)?
++                self.stopped(over, program, package, store, whole.took * hundredths / 100)?
++            },
++            .Kept or .Fresh or .Machine -> store,
++        }
++        .Ok(
++            if edit.changes() {
++                self
++                    .build_changed(program, edit, over.changed(program, package, edit)?, package, store)?
++            } else {
++                self.build(program, edit, package, store)?
++            },
++        )
++    }
++
++    /// The build with `change` made, then one with it undone.
++    fn build_changed(
++        program: WispProgram,
++        edit: WispEdit,
++        change: WispMade,
++        package: WispPath,
++        store: WispPath,
++    ) -> Result<WispRun, string> {
++        let stood = read_text(change.path) catch { fail "${change.path} could not be read" }
++        let _ = write_text(change.path, change.text) catch { fail "${change.path} could not be written" }
++        if edit == .ToolFirst && self.store != .Fresh { let _ = in_tool(self.building(package, store)?).outcome() }
++        let made = self.build(program, edit, package, store)?
++        let _ = write_text(change.path, stood) catch { fail "${change.path} could not be written" }
++        if self.store == .Fresh { return .Ok(made) }
++        .Ok(made with { undone: (self.build(program, edit, package, store)?).made })
++    }
++
++    /// The first build of `program` begun and stopped once it had run for `after`; one that ended before that is begun anew
++    /// and stopped in half the time.
++    fn stopped(
++        over: WispWorkload,
++        program: WispProgram,
++        package: WispPath,
++        store: WispPath,
++        after: WispMillis,
++    ) -> Result<WispPath, string> {
++        if after == 0 { fail "${program}: no build of it runs long enough to be stopped" }
++        let _ = self.laid(over, program, package, store)?
++        match (self.building(package, store)? with { timeout: ms(after) }).outcome() {
++            .Err(.TimedOut(_, _)) -> .Ok(store),
++            .Err(e) -> .Err("${program}: the build to be stopped did not run: ${e.describe().message}"),
++            .Ok(_) -> self.stopped(over, program, package, store, after / 2),
++        }
++    }
++
++    /// `program` of `over` laid at `package` over an empty `store`, all that stood there before gone.
++    fn laid(over: WispWorkload, program: WispProgram, package: WispPath, store: WispPath) -> Result<
++        WispPath,
++        string,
++    > {
++        self.cleared()
++        let _ = make_dirs(store) catch { fail "${store} could not be made" }
++        over.laid(program, package)
++    }
++
++    /// All that stands under `RUNS` gone, once the clean-up a build started aside has let go of the store there: it outlives
++    /// the build, one that failed or was stopped too, and would write into a directory that is gone.
++    fn cleared() {
++        if self.store != .Machine && is_dir(STORE) { let _ = self.at_rest() }
++        let _ = removed_tree(RUNS)
++    }
++
++    /// The clean-up of the store under `RUNS` waited for, or made.
++    fn at_rest() -> Result<Outcome, string> { ended("the store was not cleaned up", self.asked([COLLECT], STORE)?) }
++
++    /// One build and its clean-up, which must both end well: no other build starts before the clean-up has let go of the store.
++    fn build(program: WispProgram, edit: WispEdit, package: WispPath, store: WispPath) -> Result<
++        WispRun,
++        string,
++    > {
++        let built = ended(
++            "${program}, ${edit.word()}: it did not build",
++            self.building(package, store)?,
++        )?
++        let path = built.out.stdout.trim()
++        let made = program_at(path)?
++        if self.keeps != null { let _ = put_by(path, self.keeps!, built.out.stderr)? }
++        if self.store != .Machine { let _ = self.at_rest()? }
++        .Ok(WispRun { program: program, edit: edit, took: built.took_ms, made: made })
++    }
++}
++
++/// The program at `path` put by at `keeps`, whole or not at all, and beside it what its build `said`.
++fn put_by(path: WispPath, keeps: WispPath, said: string) -> Result<WispPath, string> {
++    let _ = make_dirs(dir_of(keeps)) catch { fail "${dir_of(keeps)} could not be made" }
++    let _ = printed(run_of("cp", [path, "${keeps}.next"])?)?
++    let _ = renamed("${keeps}.next", keeps) catch { fail "${keeps} could not be written" }
++    let _ = write_text(words_of(keeps), said) catch { fail "${words_of(keeps)} could not be written" }
++    .Ok(keeps)
++}
++
++/// The program that stands at `path`.
++export fn program_at(path: WispPath) -> Result<WispMadeProgram, string> {
++    let octets = read_bytes(path) catch { fail "${path} could not be read" }
++    if octets.length == 0 { fail "${path} is empty: no program was made" }
++    .Ok(WispMadeProgram { octets: octets.length, digest: blake3_hex(octets) })
++}
++
++/// `building` as a generator's own tool is built, which runs no generator.
++fn in_tool(building: Command) -> Command { building with { env: building.env.with_var("AVRA_IN_TOOL", "1") } }
++
++/// The word by which a build says the time of each of its steps.
++const TIMED: string = "--time"
++
++/// Where what a build said stands, beside the program it made at `path`.
++export fn words_of(path: WispPath) -> WispPath { "${path}.log" }
++
++/// The word by which avra3 waits for a store's clean-up, or makes it, and ends once the store is at rest.
++const COLLECT: string = "--collect"
++
++/// `asked` run to its end, which must be a good one; else `failure` and what it said.
++fn ended(failure: string, asked: Command) -> Result<Outcome, string> {
++    let o: Outcome = match asked.outcome() {
++        .Ok(o) -> o,
++        .Err(e) -> { fail "${failure}: ${e.describe().message}" },
++    }
++    if !(o.exit is .Clean) { fail "${failure}\n\n${o.out.stderr}" }
++    .Ok(o)
++}
+diff --git a/packages/wisp2/src/runs/workload.av b/packages/wisp2/src/runs/workload.av
+new file mode 100644
+index 0000000000..9a89810fb3
+--- /dev/null
++++ b/packages/wisp2/src/runs/workload.av
+@@ -0,0 +1,230 @@
++//! THE PROGRAMS wisp2 BUILDS. Every check takes its programs from here, each laid fresh where the run builds it.
++use @std.io.{list_dir, make_dirs, text_at, write_text}
++use @std.path.{dir_of, joined_path}
++use commands.steps.{printed, run_of}
++use runs.edit.{WispEdit, WispSource}
++
++/// Where something stands, from the tree's root.
++export alias WispPath = string
++
++/// A program's name among its workload's.
++export alias WispProgram = string
++
++/// How many definitions a made program holds.
++export alias WispSize = int
++
++/// How many cores a build may use.
++export alias WispCores = int
++
++/// A set of programs.
++export enum WispWorkload {
++    /// The programs under `benchmarks/programs`, where a directory added is a program built, and one that is a long const.
++    Written
++    /// One program made at two sizes, `n` definitions and twice that, so only its size differs.
++    Doubled(n: WispSize)
++    /// The compiler itself: minutes and gigabytes, so only a word that asks for it builds it.
++    Compiler
++    /// A program that reads a library, with a generator of its own that asks the library for a word.
++    Generated
++}
++
++/// Where the written programs stand.
++export const WRITTEN: WispPath = "benchmarks/programs"
++
++/// Where the program with a generator stands, and its name.
++const GENERATED: WispPath = "benchmarks/warm"
++const GENERATED_PROGRAM: WispProgram = "generated"
++
++/// Where a program that stands in a file is edited: `more` is written after `after`, in `file`.
++export type WispPlace = { program: WispProgram, edit: WispEdit, file: WispPath, after: WispSource, more: WispSource }
++
++/// The places edited. A program is built after no edit that is not here.
++export const PLACES: List<WispPlace> = table<WispPlace> {
++    program     | edit       | file             | after       | more
++    "lines-3"   | .Body      | "src/main.av"    | "n + 6"     | "1"
++    "lines-140" | .Body      | "src/main.av"    | "\"tree"    | "1"
++    "modules"   | .Body      | "src/shapes.av"  | "b.w * 1"   | "1"
++    "text"      | .Body      | "src/main.av"    | "\"x"       | "1"
++    "generated" | .Library   | "lib/src/lib.av" | "\"two"     | "1"
++    "generated" | .ToolFirst | "lib/src/lib.av" | "\"two"     | "s1"
++    "generated" | .Field     | "lib/src/lib.av" | "a: string" | ", more: string = \"1\""
++    "generated" | .Body      | "src/gen.av"     | "{ \"!"     | "1"
++}
++
++/// The file of a made program that is edited.
++export const EDITED: WispPath = "src/group0/part3.av"
++
++impl WispWorkload {
++    /// What a run of it is called on the screen.
++    fn word() -> string {
++        match self {
++            .Written -> "programs",
++            .Generated -> "a generator",
++            .Doubled(_) -> "two sizes",
++            .Compiler -> "the compiler",
++        }
++    }
++
++    /// Its programs' names, in the order they are built.
++    fn programs() -> Result<List<WispProgram>, string> {
++        match self {
++            .Written -> .Ok(
++                (list_dir(WRITTEN) catch { fail "no ${WRITTEN}: run it from the tree's root" })
++                    .concat([TABLE]),
++            ),
++            .Doubled(n) -> .Ok([sized(n), sized(2 * n)]),
++            .Compiler -> .Ok([COMPILER]),
++            .Generated -> .Ok([GENERATED_PROGRAM]),
++        }
++    }
++
++    /// The cores the builds of `program` use, `null` as many as the machine gives: one for the made ones, so
++    /// a build of them is one thing after another unless a way says more.
++    fn cores(program: WispProgram) -> WispCores? {
++        match self { .Written or .Compiler or .Generated -> null, .Doubled(_) -> 1 }
++    }
++
++    /// Whether `program` is built after `edit`: a made one after every edit made in one file, another after those with a place.
++    fn takes(program: WispProgram, edit: WispEdit) -> bool {
++        match self {
++            .Doubled(_) -> edit != .Library && edit != .ToolFirst,
++            .Written or .Compiler or .Generated -> edit == .First || edit == .Nothing || place_of(program, edit) != null,
++        }
++    }
++
++    /// The edits that change a file of any of its programs.
++    fn changes() -> List<WispEdit> { [e for e in WispEdit.every() if e.changes() && self.changed_by(e)] }
++
++    /// Whether `edit` changes a file of any of its programs.
++    fn changed_by(edit: WispEdit) -> bool {
++        match self {
++            .Doubled(n) -> self.takes(sized(n), edit),
++            .Generated -> place_of(GENERATED_PROGRAM, edit) != null,
++            .Written -> PLACES.any((p) -> p.edit == edit && p.program != GENERATED_PROGRAM),
++            .Compiler -> false,
++        }
++    }
++
++    /// What `program`, laid at `at`, becomes by an `edit` it takes: the file and its new text.
++    fn changed(program: WispProgram, at: WispPath, edit: WispEdit) -> Result<WispMade, string> {
++        let place = place_of(program, edit)
++        let path = joined_path(at, place?.file ?? EDITED)
++        let stood? = text_at(path) else { fail "${program}, ${edit.word()}: it has no ${path} to edit" }
++        let text = if place == null { edit.made_of(stood) } else { stood.replace(place!.after, "${place!.after}${place!.more}") }
++        if text == stood { fail "${program}, ${edit.word()}: the edit changes nothing in ${path}" }
++        .Ok(WispMade { path: path, text: text })
++    }
++
++    /// Where its programs stand, each a directory; none where they are made, or are the compiler's.
++    fn stands() -> WispPath? {
++        match self {
++            .Written -> WRITTEN,
++            .Generated -> GENERATED,
++            .Doubled(_) or .Compiler -> null,
++        }
++    }
++
++    /// The program `name` laid at `at`.
++    fn laid(name: WispProgram, at: WispPath) -> Result<WispPath, string> {
++        match self {
++            .Written or .Generated -> if name == TABLE { made(at, table_files(TABLE_LENGTH)) } else { copied(joined_path(self.stands()!, name), at) },
++            .Compiler -> {
++                let _ = make_dirs(at) catch { fail "${at} could not be made" }
++                let from = joined_path("packages", name)
++                let _ = copied(joined_path(from, "avra.toml"), joined_path(at, "avra.toml"))?
++                copied(joined_path(from, "src"), joined_path(at, "src"))
++            },
++            .Doubled(n) -> made(at, files_of(if name == sized(n) { n } else { 2 * n })),
++        }
++    }
++}
++
++/// Where `program` is edited by `edit`.
++fn place_of(program: WispProgram, edit: WispEdit) -> WispPlace? { PLACES.find(it.program == program && it.edit == edit) }
++
++/// The compiler's own program.
++const COMPILER: WispProgram = "avra3"
++
++/// `from` copied to `at`.
++fn copied(from: WispPath, at: WispPath) -> Result<WispPath, string> {
++    let _ = make_dirs(dir_of(at)) catch { fail "${dir_of(at)} could not be made" }
++    let _ = printed(run_of("cp", ["-R", from, at])?)?
++    .Ok(at)
++}
++
++/// A made program's name.
++fn sized(n: WispSize) -> WispProgram { "${n} definitions" }
++
++/// A file of a made program.
++export type WispMade = { path: WispPath, text: WispSource }
++
++/// The made program of `files` laid at `at`.
++fn made(at: WispPath, files: List<WispMade>) -> Result<WispPath, string> {
++    for f in files {
++        let path = joined_path(at, f.path)
++        let _ = make_dirs(dir_of(path)) catch { fail "${dir_of(path)} could not be made" }
++        let _ = write_text(path, f.text) catch { fail "${path} could not be written" }
++    }
++    .Ok(at)
++}
++
++/// The program that is a const of whole numbers, and how many: the binary's own data, compiled in time linear in its length.
++const TABLE: WispProgram = "table10k"
++const TABLE_LENGTH: int = 10000
++
++/// The files of the program that is a const of `n` whole numbers.
++export fn table_files(n: int) -> List<WispMade> {
++    let cells = ["    ${i * 7919 % 65536}," for i in 0..n]
++    [
++        WispMade { path: "avra.toml", text: MANIFEST },
++        WispMade {
++            path: "src/main.av",
++            text: "const XS: List<int> = [\n${cells.join("\n")}\n]\n\nprintln(\"\${XS.length} \${XS[7]}\")\n",
++        },
++    ]
++}
++
++/// How many definitions a file of a made program holds, and how many files a directory.
++const IN_A_FILE: WispSize = 10
++const IN_A_DIRECTORY: int = 10
++
++/// The files of the program of `n` definitions: the more it holds the more files it has, each as long as the next.
++export fn files_of(n: WispSize) -> List<WispMade> {
++    let parts = [p for p in 0..n / IN_A_FILE]
++    let uses = [use_of(p) for p in parts]
++    let calls = ["part${p}()" for p in parts]
++    [
++        WispMade { path: "avra.toml", text: MANIFEST },
++        WispMade {
++            path: "src/main.av",
++            text: "${uses.join("\n")}\n\nlet total = ${calls.join(" +\n    ")}\nprintln(\"\${total}\")\n",
++        },
++    ]
++        .concat(
++            [WispMade { path: "src/group${p / IN_A_DIRECTORY}/part${p}.av", text: part(p) } for p in parts],
++        )
++}
++
++const MANIFEST: WispSource = "[package]\nname = \"made\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"made\"\npath = \"src/main.av\"\n"
++
++fn use_of(p: int) -> WispSource { "use group${p / IN_A_DIRECTORY}.part${p}.{part${p}}" }
++
++/// The `p`th file: a type, fns generic over what their list holds, each walking it and calling the one before, and one
++/// the program calls.
++fn part(p: int) -> WispSource {
++    let first = p * IN_A_FILE
++    let last = first + IN_A_FILE - 2
++    [
++        "type Shape${p} = { side: int, name: string }\n",
++        "fn f${first}<T>(xs: List<T>) -> int { xs.length }\n",
++    ]
++        .concat(
++            ["fn f${i}<T>(xs: List<T>) -> int { [x for x in xs].length + f${i - 1}(xs) }\n" for i in first + 1..last + 1],
++        )
++        .concat(
++            [
++                "export fn part${p}() -> int { f${last}([1, 2, 3]) + Shape${p} { side: ${p}, name: \"s\" }.side }\n",
++            ],
++        )
++        .join("\n")
++}
+diff --git a/wisp2 b/wisp2
+index e26dee02c2..3ef565dd83 100755
+--- a/wisp2
++++ b/wisp2
+@@ -1,6 +1,7 @@
+ #!/bin/sh
+-# wisp2: the compiler's own tooling, built by the compiler that stands here and kept by it.
++# wisp2: the compiler's own tool, built by the avra3 that stands here. The compiler a command judges is its `--compiler`.
+ case $0 in */*) cd "${0%/*}" || exit 2 ;; esac
+-[ -x build/avra ] || { echo 'wisp2: no compiler stands here — ./conjure makes one' >&2; exit 2; }
+-AVRA_CWD=$(pwd) build/avra build packages/wisp2 >/dev/null || exit
+-exec packages/wisp2/src/main "$@"
++by=packages/avra3/build/avra3
++[ -x "$by" ] || { echo "wisp2: no $by stands here: build packages/avra3 first" >&2; exit 2; }
++AVRA_STD=$PWD/packages "$by" packages/wisp2 >/dev/null || exit
++exec packages/wisp2/build/wisp2 "$@"

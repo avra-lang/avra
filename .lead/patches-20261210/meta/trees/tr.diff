@@ -1,0 +1,1021 @@
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/engine.av b/tr/packages/std-engine/src/engine.av
+index b296ccc..97b39bb 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/engine.av
++++ b/tr/packages/std-engine/src/engine.av
+@@ -252,14 +252,6 @@ impl Engine {
+         if !self.definitions.get().has(definition.query) { self.definitions.put(definition.query, definition) }
+     }
+ 
+-    /// The definition `q` is worked out by: every asker hands its own over before it asks, so one unknown is a question
+-    /// handed over by name alone to an engine opened without it.
+-    fn definition_of(q: EngineQuestion) -> EngineDefinition {
+-        let d = self.definitions.get().get(q.query)
+-        if d == null { undefined_defect(q) }
+-        d!
+-    }
+-
+     /// The answer to `q`, its bytes; the question asking, if any, records that it read it.
+     fn asked(q: EngineQuestion) -> Bytes { self.store.blob(self.asked_hash(q))! }
+ 
+@@ -383,7 +375,7 @@ impl Engine {
+         if known != null { return known! }
+         let met = self.framed_at.get().get(key)
+         if met != null { return self.met_again(q, met!) }
+-        let definition = under(self.definition_of(q))
++        let definition = under(self.definitions.get().get(q.query)!)
+         let standing = self.checked(key, () -> self.standing(q, definition))
+         // the check may work `q` out: a read it asked again now asks `q`
+         let since = self.answer_known(key)
+@@ -985,13 +977,6 @@ impl Engine {
+     fn ran_count(d: EngineDefinition) -> int { self.done.get().filter(it.query == d.query).length }
+ }
+ 
+-/// A question whose query the engine asked doesn't know.
+-fn undefined_defect(q: EngineQuestion) {
+-    avra_trap(
+-        "no definition of `${q.query}`: open an engine with this program's definitions (`Engine.opened(store, definitions())`)",
+-    )
+-}
+-
+ /// A question asked while it is being worked out, the questions on `route` from it to the asker, where one of them
+ /// declares no cycle value: a defect of the asker — a build solves a cycle above the engine (a component's members to a
+ /// fixed point in one question), or each question on it declares what a cycle answers.
+@@ -1038,11 +1023,10 @@ fn traces_key(key: EngineHash) -> EngineHash { EngineHash { high: key.high ^ TRA
+ const TRACES_HIGH: int = 7046029254386353131
+ const TRACES_LOW: int = 4354685564936845355
+ 
+-/// The engine every question asks, unless a program opens its own: one in memory, which learns each definition from the
+-/// first ask of it. Listing every one here would make each question's code reach every question's.
++/// The engine every question asks, unless a program opens its own: one in memory, knowing every question.
+ export ctx engine: Engine = default_engine()
+ 
+-once fn default_engine() -> Engine { Engine.opened(memory_store(), []) }
++once fn default_engine() -> Engine { Engine.opened(memory_store(), definitions()) }
+ 
+ /// The value `bytes` the engine kept hold, read by `read`: an argument or an answer. Bytes it kept that don't read
+ /// back are its defect. What read back rides a one-cell list, never a `T?`: `T` may itself be absent.
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/files.av b/tr/packages/std-engine/src/files.av
+index ad9915d..670562a 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/files.av
++++ b/tr/packages/std-engine/src/files.av
+@@ -5,16 +5,13 @@
+ //! finds the stamp unmoved reads nothing.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+-use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, real_path, stamp}
++use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, stamp}
+ use @std.meta.{code_hash}
+-use @std.path.{normalized}
+ 
+ /// Where files lie: a package, wherever this machine places it, or the machine's own file system.
+ @Encoded
+ export enum EnginePlace {
+     Package(name: string)
+-    /// The directory `up` above where a package stands: what it reads beyond itself by a path of its own.
+-    Above(name: string, up: int)
+     Machine
+ }
+ 
+@@ -22,9 +19,9 @@ impl EnginePlace {
+     /// `path` in this place: from the package's root, empty for the root itself; on the machine, absolute.
+     fn at(path: string) -> EngineLocation { EngineLocation { place: self, path: path } }
+ 
+-    /// The package this place is, or is told from; none for the machine.
++    /// The package this place is; none for the machine.
+     fn package() -> string? {
+-        match self { .Package(name) or .Above(name, _) -> name, .Machine -> null }
++        match self { .Package(name) -> name, .Machine -> null }
+     }
+ }
+ 
+@@ -35,11 +32,7 @@ export type EngineLocation = { place: EnginePlace, path: string }
+ impl EngineLocation {
+     /// The location as a reader reads it: a package's path after its name, the machine's path as it stands.
+     fn spelled() -> string {
+-        match self.place {
+-            .Package(name) -> "${name}/${self.path}",
+-            .Above(name, up) -> "${name}/${[".." for _q in 0..up].join("/")}/${self.path}",
+-            .Machine -> self.path,
+-        }
++        match self.place { .Package(name) -> "${name}/${self.path}", .Machine -> self.path }
+     }
+ }
+ 
+@@ -200,11 +193,9 @@ impl Engine {
+     /// The directory at `at` listed from the disk again.
+     fn unlisted(at: EngineLocation) { self.unset(located_question(DIR_LISTING, at)) }
+ 
+-    /// `package` lies in the directory `at` names on this machine, however it is spelled or linked to: where it lay
+-    /// elsewhere, every input read from it is moved; where it lay nowhere, each input read while it did — which found
+-    /// nothing, and was stamped by nothing — is.
+-    fn place(package: string, at: string) {
+-        let dir = real_path(at) ?? normalized(at)
++    /// `package` lies in `dir` on this machine: where it lay elsewhere, every input read from it is moved; where it lay
++    /// nowhere, each input read while it did — which found nothing, and was stamped by nothing — is.
++    fn place(package: string, dir: string) {
+         let was = self.places.get().get(package)
+         self.places.put(package, dir)
+         if was == dir { return }
+@@ -227,7 +218,7 @@ impl Engine {
+     fn input_in(key: EngineHash, package: string) -> bool {
+         let bytes? = self.store.blob(key) else { return false }
+         let at? = located(EngineQuestion.from_saved(bytes)?.arguments ?? "".bytes()) else { return false }
+-        at.place.package() == package
++        at.place == EnginePlace.Package(package)
+     }
+ 
+     /// `package` is RESOLVED BY CONTENT, as `by` names it — a released std, a dependency at its digest: DURABLE. Its files
+@@ -249,14 +240,14 @@ impl Engine {
+         stamp(path)
+     }
+ 
+-    /// The pin what stands at `at` rests on, spelled with its package; none unpinned, and none beyond a package.
++    /// The pin what stands at `at` rests on, spelled with its package; none unpinned, and none on the machine.
+     fn pin_of(at: EngineLocation) -> string? {
+         match at.place {
+             .Package(name) -> {
+                 let by? = self.pins.get().get(name) else { return null }
+                 self.pin_spelled(name, by)
+             },
+-            .Above(_, _) or .Machine -> null,
++            .Machine -> null,
+         }
+     }
+ 
+@@ -272,12 +263,6 @@ impl Engine {
+                 if climbs(at.path) { return null }
+                 if at.path.is_empty() { dir } else { "${dir}/${at.path}" }
+             },
+-            .Above(name, up) -> {
+-                let dir? = self.places.get().get(name) else { return null }
+-                if climbs(at.path) { return null }
+-                let segments = dir.split("/")
+-                if up >= segments.length { null } else { "${segments.take(segments.length - up).join("/")}/${at.path}" }
+-            },
+             .Machine -> if at.path.starts_with("/") { at.path } else { null },
+         }
+     }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/frontier.av b/tr/packages/std-engine/src/frontier.av
+index 19fcf6d..c528027 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/frontier.av
++++ b/tr/packages/std-engine/src/frontier.av
+@@ -242,10 +242,10 @@ impl Engine {
+ 
+     /// Everything this engine holds, as a frontier standing alone.
+     fn whole() -> EngineFrontier {
++        let held = [EngineHeld { key: k, answer: a } for k, a in self.every_held() if self.keeps(k, a)]
+         EngineFrontier {
+-            held: [EngineHeld { key: k, answer: a } for k, a in self.every_held() if self.keeps(k, a)]
+-                .sorted_by_key(it.key.high),
+-            readers: [EngineReaders { read: k, by: by } for k, by in self.every_reader()]
++            held: held.sorted_by_key(it.key.high),
++            readers: readers_standing(held, self.every_reader())
+                 .sorted_by_key(it.read.high),
+             inputs: self.stamped.get().values(),
+             places: self.placements(),
+@@ -869,6 +869,24 @@ const LAYOUTS: List<string> = [LAYOUT, "laid frontier "]
+ 
+ fn frontier_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}${name}".bytes()) }
+ 
++/// Of `readers`, each read's askers that stand: one whose answer is held, or one a held answer read, however many reads away.
++/// The second holds no answer where the disk refused it, and is still the only way a move below it is told to what read it.
++/// Any other was let go of, and an asker let go of is told nothing, so a frontier is no larger for what earlier compilers
++/// asked.
++fn readers_standing(held: List<EngineHeld>, readers: Map<EngineHash, List<EngineHash>>) -> List<EngineReaders> {
++    mut stands: Map<EngineHash, bool> = {}
++    for h in held { stands.set(h.key, true) }
++    mut between = readers.keys().filter((k) -> !stands.has(k))
++    mut found = true
++    while found {
++        let told = between.filter((k) -> (readers.get(k) ?? []).any((by) -> stands.has(by)))
++        for k in told { stands.set(k, true) }
++        between = between.filter((k) -> !stands.has(k))
++        found = !told.is_empty()
++    }
++    [EngineReaders { read: k, by: standing } for k, by in readers for standing in [by.filter((k) -> stands.has(k))] if !standing.is_empty()]
++}
++
+ /// The frontier `root` read where it lies: its answers and its readers, each found by halving.
+ fn laid_of(root: EngineView) -> Result<EngineLaid, EngineBroken> {
+     EngineLaid {
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/parallel.av b/tr/packages/std-engine/src/parallel.av
+index 643937e..3a32fe5 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/parallel.av
++++ b/tr/packages/std-engine/src/parallel.av
+@@ -7,20 +7,19 @@ use @std.engine.store.{EngineStore}
+ use @std.process.at_once.{jobs_given, jobs_taken}
+ 
+ impl Engine {
+-    /// The answers to `questions`, each of the query `of` defines, worked out ahead across up to `cores` processes, then read in order.
+-    fn all_asked(of: EngineDefinition, questions: List<EngineQuestion>, cores: int) -> List<Bytes> {
+-        self.worked_ahead(of, questions, cores)
++    /// The answers to `questions`, worked out ahead across up to `cores` processes, then read in order.
++    fn all_asked(questions: List<EngineQuestion>, cores: int) -> List<Bytes> {
++        self.worked_ahead(questions, cores)
+         [self.asked(q) for q in questions]
+     }
+ 
+-    /// `questions`, each of the query `of` defines, worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
++    /// `questions` worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
+     /// budget lends — so asking any of them after finds it worked out. Only what does not stand is handed out, each
+     /// once, and nothing forks for fewer than two: a warm build forks nothing. One that stands is held from here on, so
+     /// it is looked at once. Largest first is the caller's order to give. EACH IS ONE THE ASKER READS: it is read back
+     /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
+     /// let go by the next compaction, and worked out again after it.
+-    fn worked_ahead(of: EngineDefinition, questions: List<EngineQuestion>, cores: int) {
+-        self.defined(of)
++    fn worked_ahead(questions: List<EngineQuestion>, cores: int) {
+         let open = questions.distinct_by(it.key().spelled()).filter((q) -> !self.stands(q))
+         let lent = jobs_taken([cores, open.length].min()! - 1)
+         if lent > 0 {
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores
+deleted file mode 100755
+index f3e2bab..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores.av b/tr/packages/std-engine/src/tests/cores/cores.av
+index 308c6a1..22c33a7 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores.av
++++ b/tr/packages/std-engine/src/tests/cores/cores.av
+@@ -21,23 +21,20 @@ fn definitions() -> List<EngineDefinition> {
+             input: true,
+             run: (_e, _arguments) -> Number { n: 0 }.saved(),
+         },
+-        primes_definition(),
++        EngineDefinition {
++            query: "primes",
++            code: "1",
++            input: false,
++            run: (e, arguments) -> Number {
++                n: primes_below(
++                    Number.from_saved(arguments)!.n + Number.from_saved(e.asked(more()))!.n,
++                ),
++            }
++                .saved(),
++        },
+     ]
+ }
+ 
+-/// What `primes` is worked out by.
+-fn primes_definition() -> EngineDefinition {
+-    EngineDefinition {
+-        query: "primes",
+-        code: "1",
+-        input: false,
+-        run: (e, arguments) -> Number {
+-            n: primes_below(Number.from_saved(arguments)!.n + Number.from_saved(e.asked(more()))!.n),
+-        }
+-            .saved(),
+-    }
+-}
+-
+ /// How many more than it was asked of each question looks at.
+ fn more() -> EngineQuestion { EngineQuestion { query: "more", code: "1", arguments: "".bytes() } }
+ 
+@@ -48,14 +45,14 @@ once fn run_base() -> string { "/tmp/avra-engine-cores-${this_process()}-${now_m
+ 
+ let questions = [question(2000 + i) for i in 0..40]
+ let across = Engine.opened(disk_store(EnginePath("${run_base()}/store")), definitions())
+-let answers = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
++let answers = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
+ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).asked(q))!.n for q in questions]
+ println(
+     "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().filter(it == "primes").length}",
+ )
+ let before = across.worked().filter(it == "primes").length
+ across.set(more(), Number { n: 500 }.saved())
+-let again = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
++let again = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
+ println(
+     "after an edit, each moved: ${[n > answers[i] for i, n in again].all(it)}; worked out by the asking process: ${across.worked().filter(it == "primes").length - before}",
+ )
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cycle/cycle b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cycle/cycle
+deleted file mode 100755
+index 0a8e92e..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cycle/cycle and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/forked_reads/forked_reads.av b/tr/packages/std-engine/src/tests/forked_reads/forked_reads.av
+index a569071..62e5578 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/forked_reads/forked_reads.av
++++ b/tr/packages/std-engine/src/tests/forked_reads/forked_reads.av
+@@ -20,23 +20,18 @@ fn definitions() -> List<EngineDefinition> {
+             input: false,
+             run: (_e, _arguments) -> Number { n: 7 }.saved(),
+         },
+-        plus_definition(),
++        EngineDefinition {
++            query: "plus",
++            code: "1",
++            input: false,
++            run: (e, arguments) -> Number {
++                n: Number.from_saved(e.asked(base()))!.n + Number.from_saved(arguments)!.n,
++            }
++                .saved(),
++        },
+     ]
+ }
+ 
+-/// What `plus` is worked out by.
+-fn plus_definition() -> EngineDefinition {
+-    EngineDefinition {
+-        query: "plus",
+-        code: "1",
+-        input: false,
+-        run: (e, arguments) -> Number {
+-            n: Number.from_saved(e.asked(base()))!.n + Number.from_saved(arguments)!.n,
+-        }
+-            .saved(),
+-    }
+-}
+-
+ fn plus(n: int) -> EngineQuestion { EngineQuestion { query: "plus", code: "1", arguments: Number { n: n }.saved() } }
+ 
+ /// This run's own directory.
+@@ -45,7 +40,7 @@ once fn run_base() -> string { "/tmp/avra-engine-forked-reads-${this_process()}-
+ let questions = [plus(i) for i in 0..12]
+ let across = Engine.opened(disk_store(EnginePath("${run_base()}/store")), definitions())
+ let _ = across.asked_hash(base())
+-let answers = [Number.from_saved(b)!.n for b in across.all_asked(plus_definition(), questions, 4)]
++let answers = [Number.from_saved(b)!.n for b in across.all_asked(questions, 4)]
+ let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).asked(q))!.n for q in questions]
+ println(
+     "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().length}",
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/frontier/frontier b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/frontier/frontier
+deleted file mode 100755
+index e226643..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/frontier/frontier and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/laid_spec.av b/tr/packages/std-engine/src/tests/laid_spec.av
+index d2d8d74..9647c63 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/laid_spec.av
++++ b/tr/packages/std-engine/src/tests/laid_spec.av
+@@ -537,3 +537,78 @@ spec "a frontier over the one it resumed" {
+         )
+     }
+ }
++
++/// One process over the store in `dir` whose cells are of code `code`: the source told `code`, every cell asked, the
++/// frontier kept, and how many askers it names and how many answers it holds.
++fn ran_coded(dir: EnginePath, code: string) -> string {
++    let store = disk_store(dir)
++    let coded = [if d.query == "cell" { d with { code: code } } else { d } for d in definitions()]
++    let e = Engine.opened(store, coded)
++    e.resumed("w")
++    e.set(source(), Words { words: code }.saved())
++    for i in 0..CELLS { let _ = e.asked(cell(i) with { code: code }) }
++    let kept = e.whole()
++    e.kept_frontier("w")
++    store.closed()
++    "${kept.readers.fold(0, (n, r) -> n + r.by.length)} askers of ${kept.readers.length}"
++}
++
++spec "a frontier one compiler after another keeps" {
++    then "names no asker an earlier compiler's answers were let go with" {
++        let dir = EnginePath("${run_base()}/coded")
++        let said = [ran_coded(dir, c) for c in ["1", "2", "3", "4"]]
++        let _ = removed_tree(run_base())
++        same(said.join(" | "), "10 askers of 1 | 10 askers of 1 | 10 askers of 1 | 10 askers of 1")
++    }
++}
++
++/// The first letter of the words at `path`, read of `long_words`: an answer kept though the one it read was refused.
++fn first_of_long(path: string) -> EngineQuestion { EngineQuestion { query: "first_of_long", code: "1", arguments: path.bytes() } }
++
++/// One process over the store in `dir` asking `first_of_long` of a file holding `words`, and `cells` cells before it keeps
++/// its frontier: what it answered, and whether it stands alone.
++fn ran_first(dir: EnginePath, words: string, refuses: bool, cells: int) -> string {
++    let path = "${dir.of}.txt"
++    let _ = make_dirs("${dir.of}/blobs")
++    let _ = write_text(path, words)
++    let store = disk_store(dir)
++    let e = Engine.opened(
++        store,
++        long_definitions()
++            .concat(
++                [
++                    EngineDefinition {
++                        query: "first_of_long",
++                        code: "1",
++                        input: false,
++                        run: (e, a) -> Words {
++                            words: Words.from_saved(e.asked(long_words(a.text()!)))!.words.substring(0, 1),
++                        }
++                            .saved(),
++                    },
++                ],
++            ),
++    )
++    e.resumed("w")
++    if refuses { let _ = chmod("${dir.of}/blobs", 365) }
++    let said = Words.from_saved(e.asked(first_of_long(path)))!.words
++    for i in 0..cells { let _ = e.asked(alike(i)) }
++    let alone = e.delta() == null
++    e.kept_frontier("w")
++    let _ = chmod("${dir.of}/blobs", 493)
++    store.closed()
++    "${said}${if alone { " alone" } else { "" }}"
++}
++
++spec "an answer held that read one the disk refused" {
++    then "is let go when the input below both moves, whatever was folded between" {
++        let dir = EnginePath("${run_base()}/between")
++        let said = [
++            ran_first(dir, "a", true, 0),
++            ran_first(dir, "a", false, CELLS),
++            ran_first(dir, "b", false, 0),
++        ]
++        let _ = removed_tree(run_base())
++        same(said.join(" | "), "a alone | a alone | b")
++    }
++}
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/least_settles/least_settles b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/least_settles/least_settles
+deleted file mode 100755
+index 3fbb4ff..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/least_settles/least_settles and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/places_spec.av b/tr/packages/std-engine/src/tests/places_spec.av
+index 88e4a47..2cea8e4 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/places_spec.av
++++ b/tr/packages/std-engine/src/tests/places_spec.av
+@@ -15,7 +15,6 @@ use @std.io.{
+     write_bytes,
+     write_text,
+ }
+-use @std.process.{cmd, tool}
+ use @std.test.{same}
+ use @std.time.{ms, now_ms, sleep}
+ 
+@@ -262,33 +261,6 @@ spec "places — attacks" {
+         written("${run_base()}/climb/src", "x.txt", "apple")
+         same(cleared(package_text("${run_base()}/climb", "../outside.txt")), "none")
+     }
+-    then "a package stands in one directory, however it is spelled or linked to" {
+-        written("${run_base()}/spelled/src", "x.txt", "apple")
+-        ctx engine = Engine.opened(memory_store(), definitions())
+-        let made = linked("${run_base()}/spelled", "${run_base()}/linked")
+-        let lies = (at: string) -> {
+-            ctx.engine.place("p", "${run_base()}/${at}")
+-            ctx.engine.on_disk(EnginePlace.Package("p").at("src/x.txt")) ?? "none"
+-        }
+-        let plain = lies("spelled")
+-        made &&
+-            plain.ends_with("/spelled/src/x.txt") &&
+-            lies("spelled/src/..") == plain &&
+-            lies("linked") == plain
+-    }
+-    then "a directory above a package is told from where the package stands, and nothing climbs from it" {
+-        written("${run_base()}/one/shared", "x.txt", "apple")
+-        written("${run_base()}/two/shared", "x.txt", "berry")
+-        ctx engine = Engine.opened(memory_store(), definitions())
+-        let above = EnginePlace.Above("p", 1)
+-        ctx.engine.place("p", "${run_base()}/one/lib")
+-        let first = file_text(above.at("shared/x.txt")) ?? "none"
+-        ctx.engine.place("p", "${run_base()}/two/lib")
+-        let second = file_text(above.at("shared/x.txt")) ?? "none"
+-        let beyond = file_text(above.at("../two/shared/x.txt")) ?? "none"
+-        let past = file_text(EnginePlace.Above("p", 90).at("x.txt")) ?? "none"
+-        same("${first} ${second} ${beyond} ${past}", "apple berry none none")
+-    }
+     then "an empty path names the package's root: no text, its entries listed" {
+         let root = "${run_base()}/rooted"
+         written("${root}/src", "x.txt", "apple")
+@@ -340,8 +312,3 @@ spec "files — octets" {
+         )
+     }
+ }
+-
+-/// Whether a link to the directory `to` was made at `at`.
+-fn linked(to: string, at: string) -> bool {
+-    match tool("ln") { .Ok(ln) -> cmd(ln, ["-s", to, at]).outcome() is .Ok, .Err(_) -> false }
+-}
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/rows/rows b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/rows/rows
+deleted file mode 100755
+index ab36bc7..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/rows/rows and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/undefined/undefined.av b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/undefined/undefined.av
+deleted file mode 100644
+index 524a91d..0000000
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/undefined/undefined.av
++++ /dev/null
+@@ -1,4 +0,0 @@
+-// A question handed over by name alone to an engine that never learned its query is refused, naming what to open.
+-use @std.engine.engine.{EngineQuestion, asked}
+-
+-println("${asked(EngineQuestion { query: "ping", code: "1", arguments: "".bytes() }).length}")
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/undefined/undefined.refuses b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/undefined/undefined.refuses
+deleted file mode 100644
+index 8f5be62..0000000
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/undefined/undefined.refuses
++++ /dev/null
+@@ -1 +0,0 @@
+-no definition of `ping`: open an engine with this program's definitions
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/header.av b/tr/packages/std-c/src/header.av
+index fe43e9f..600f0e6 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/header.av
++++ b/tr/packages/std-c/src/header.av
+@@ -9,13 +9,13 @@
+ //! THE DATA MODEL IS THE TARGET'S, AS CLANG SAYS IT (`-dM -E`), never a table's: wasm32's `long` is 32
+ //! bits and aarch64 Linux's `char` is unsigned.
+ use @std.engine.engine.{engine, not_kept}
+-use @std.engine.files.{file_text}
++use @std.engine.files.{file_octets, file_text}
+ use @std.engine.marks.{question}
+ use @std.text.{parse_int}
+ use clang.{Ask, Clang}
+ use declared.{CDecl, DataModel, PROBE_MARK, c_decls, lp64, probes}
+ use package.{CPackage}
+-use named.{named_read}
++use named.{before, located, rooted}
+ use refusal.{CRefusal, faults}
+ use way.{CWay}
+ 
+@@ -63,7 +63,9 @@ fn header_read(package: CPackage, word: string, names: List<string>) -> Result<
+             },
+             word,
+         )?
+-    named_read(package.place(), root, way, handed.dirs, included(said.err))
++    for path in included(said.err).map(rooted(root, it)) {
++        for p in [path].concat(before(handed.dirs, path)) { let _ = file_octets(located(package.place(), root, way, p)) }
++    }
+     let error = own_error(said.err, handed.own_lines)?.replace("<stdin>", word)
+     if error != null { fail CRefusal.Refused(word, faults(error!), error!) }
+     .Ok(c_decls(said.out, data_model(CWay { target: way.target, clang: way.clang })))
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/named.av b/tr/packages/std-c/src/named.av
+index d030284..047839c 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/named.av
++++ b/tr/packages/std-c/src/named.av
+@@ -1,44 +1,25 @@
+-//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: one the package reaches by a path of its own — in itself, by
+-//! an include directory it names from where it stands, or by climbing out of either — is told from the package, so every
+-//! checkout asks the same and reads its own; any other is the machine's. A place
++//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: a file of the package, or under one of its own include
++//! directories, is the package's — the same question on every checkout — and any other is the machine's. A place
+ //! searched before a file was found is read too, holding nothing: a header that comes to stand there is the one the
+ //! next compile finds.
+-use @std.engine.files.{EngineLocation, EnginePlace, file_octets}
++use @std.engine.files.{EngineLocation, EnginePlace}
+ use @std.path.{is_absolute, joined_path, normalized, under_dir}
+ use way.{CWay}
+ 
+-/// Each file clang named, `named` as it spelled them, read as the engine reads it, and each place in `dirs` searched before
+-/// one was found: of the place `own` standing at `root` and compiled `way`.
+-export fn named_read(
+-    own: EnginePlace,
+-    root: string,
+-    way: CWay,
+-    dirs: List<string>,
+-    named: List<string>,
+-) { for n in named { for p in [n].concat(before(dirs, rooted(root, n))) { let _ = file_octets(located(own, root, way, p)) } } }
+-
+-/// The file clang spells `named` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
+-fn located(own: EnginePlace, root: string, way: CWay, named: string) -> EngineLocation {
+-    let path = rooted(root, named)
+-    let dirs = [root]
+-        .concat([normalized(joined_path(root, d)) for d in way.include if !is_absolute(d)])
+-    let package = if !is_absolute(named) || dirs.any(under_dir(named, it)) { own.package() } else { null }
+-    if package == null { EnginePlace.Machine.at(path) } else { from_package(package!, root, path) }
+-}
+-
+-/// The file at `path` told from the package `name`, which stands at `root`.
+-fn from_package(name: string, root: string, path: string) -> EngineLocation {
+-    let here = root.split("/")
+-    let there = path.split("/")
+-    let shared = (0..here.length).find((i) -> there.get(i) != here[i]) ?? here.length
+-    let up = here.length - shared
+-    let place = if up == 0 { EnginePlace.Package(name) } else { EnginePlace.Above(name, up) }
+-    place.at(there.drop(shared).join("/"))
++/// The file at `path` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
++export fn located(own: EnginePlace, root: string, way: CWay, path: string) -> EngineLocation {
++    if under_dir(path, root) { return own.at(path.substring(root.length + 1, path.length)) }
++    for d in way.include {
++        if is_absolute(d) { continue }
++        let dir = normalized(joined_path(root, d))
++        if under_dir(path, dir) { return own.at(joined_path(d, path.substring(dir.length + 1, path.length))) }
++    }
++    EnginePlace.Machine.at(path)
+ }
+ 
+ /// Where the file at `path` would have been found before where it was, `dirs` searched in order. One that
+ /// stands in a directory and in another of them has been looked for by either name.
+-fn before(dirs: List<string>, path: string) -> List<string> {
++export fn before(dirs: List<string>, path: string) -> List<string> {
+     [joined_path(e, path.substring(d.length + 1, path.length)) for i, d in dirs if under_dir(path, d) for e in dirs.take(i)]
+ }
+ 
+@@ -57,4 +38,4 @@ export fn named_by_rule(rule: string) -> List<string> {
+ }
+ 
+ /// A path clang names, where it stands, clang run in `root`.
+-fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }
++export fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/object.av b/tr/packages/std-c/src/object.av
+index c55e79e..838aab2 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/object.av
++++ b/tr/packages/std-c/src/object.av
+@@ -3,6 +3,7 @@
+ //! and an edit of one it does not include asks nothing. The object is a blob of the engine's store, so every checkout
+ //! asking the same question over one store is answered the same object, and none compiles it twice.
+ use @std.engine.engine.{engine, in_force, not_kept}
++use @std.engine.files.{file_octets}
+ use @std.engine.hash.{EngineHash, hash_of_words}
+ use @std.engine.marks.{question}
+ use @std.meta.{sealed}
+@@ -12,7 +13,7 @@ use clang.{Ask, Clang, Said}
+ use @std.process.at_once.{processes_at_once}
+ use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again, taken_text}
+ use @std.engine.drafts.{draft_of}
+-use named.{named_by_rule, named_read}
++use named.{before, located, named_by_rule, rooted}
+ use refusal.{CRefusal, refused}
+ use unit.{CUnit}
+ 
+@@ -83,13 +84,7 @@ fn compiled(unit: CUnit) -> Result<CObject, CRefusal> {
+         fail fault!
+     }
+     let object = object_of(kept_draft(draft)?)
+-    named_read(
+-        unit.file.place,
+-        root,
+-        unit.way,
+-        unit.way.searched(root, unit.path()),
+-        named_by_rule(rule!),
+-    )
++    unit.read(root, named_by_rule(rule!).map(rooted(root, it)))
+     object
+ }
+ 
+@@ -101,12 +96,19 @@ fn faulted(said: Result<Said, CRefusal>, rule: string?, file: string) -> CRefusa
+     }
+ }
+ 
++impl CUnit {
++    /// Each file at `paths` read as the engine reads it, and each place searched before one was found.
++    fn read(root: string, paths: List<string>) {
++        let dirs = self.way.searched(root, self.path())
++        for p in paths.concat([b for p in paths for b in before(dirs, p)]) { let _ = file_octets(located(self.file.place, root, self.way, p)) }
++    }
++}
++
+ /// The words that have clang say where and what, and draw nothing.
+ const PLAIN = ["-fno-caret-diagnostics", "-fno-color-diagnostics"]
+ 
+ /// Each unit's object, the ones not yet kept compiled as many at once as may run (`processes_at_once`).
+ export fn objects_of(units: List<CUnit>) -> List<Result<CObject, CRefusal>> {
+-    let _ = in_force()
+-        .all_asked(unit_object_definition(), units.map(unit_object_question(it)), processes_at_once())
++    let _ = in_force().all_asked(units.map(unit_object_question(it)), processes_at_once())
+     units.map(it.object())
+ }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/tests/object_spec.av b/tr/packages/std-c/src/tests/object_spec.av
+index 7d00649..b0a0a3c 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/tests/object_spec.av
++++ b/tr/packages/std-c/src/tests/object_spec.av
+@@ -299,29 +299,6 @@ spec "c/object — what a name means where it stands" {
+             p.built_as(way, "${p.at}/far/there").made.length == 1 &&
+                 (read_text("${p.at}/far/compiled") catch "x") == ""
+         }
+-        then "its C differing, it is compiled, however the place it stands in is spelled" {
+-            let p = of("spelled", "f\n")
+-            let _ = p.built_as(p.way(), "${p.at}/src/..")
+-            p.writes("there/src/c/a.c", "g\n")
+-            made(p, p.built_as(p.way(), "${p.at}/there/src/.."), "g", 1)
+-        }
+-        then "its C differing, it is compiled where a link leads to it" {
+-            let p = of("linked", "f\n")
+-            let _ = p.built()
+-            p.writes("there/src/c/a.c", "g\n")
+-            let _ = ran("ln", ["-s", "${p.at}/there", "${p.at}/link"])
+-            made(p, p.built_as(p.way(), "${p.at}/link/src/.."), "g", 1)
+-        }
+-        then "a header of an include directory outside it differing, it is compiled" {
+-            let p = of("beside", "#include <z.h>\nf\n")
+-            p.writes("shared/z.h", "Z\n")
+-            let way = p.way() with { include: ["../shared"] }
+-            p.writes("one/src/c/a.c", "#include <z.h>\nf\n")
+-            let _ = p.built_as(way, "${p.at}/one")
+-            p.writes("far/two/src/c/a.c", "#include <z.h>\nf\n")
+-            p.writes("far/shared/z.h", "Y\n")
+-            p.holds(p.built_as(way, "${p.at}/far/two")) == "Y f"
+-        }
+         then "with a header that differs, it is compiled" {
+             let p = asking("differs", "H")
+             let _ = p.built()
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/main b/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/main
+deleted file mode 100644
+index 13e1e81..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/main and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/objects.av b/tr/packages/avra3/src/objects.av
+index 0a5a1d8..e2d3eb7 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/objects.av
++++ b/tr/packages/avra3/src/objects.av
+@@ -154,8 +154,7 @@ export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageF
+     let open = homes.filter((h) -> !in_force().held_here(home_objects_question(package, entry, h)))
+     let units = [u for h in open for u in units_in(package, entry, h)]
+         .concat([ProgramUnit { package: package, entry: entry, at: null }])
+-    in_force()
+-        .worked_ahead(unit_object_definition(), units.map((u) -> unit_object_question(u)), processes_at_once())
++    in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
+ }
+ 
+ /// THE OBJECT OF THE UNIT `u`: its module written as bitcode, then compiled once for every unit that writes the same.
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/code_hash.av b/tr/packages/std-avra/src/code_hash.av
+index 4c59b17..100fae6 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/code_hash.av
++++ b/tr/packages/std-avra/src/code_hash.av
+@@ -4,7 +4,7 @@
+ //! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
+ //! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+-use @std.c.{CPackage, CWay}
++use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+ use @std.engine.marks.{question}
+@@ -25,7 +25,7 @@ use @std.ir.{
+     symbols_of,
+ }
+ use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
+-use package.{AvraPackage, AvraPart, parts_at}
++use package.{AvraPackage}
+ use reached.{AvraUnitId, unit_id}
+ 
+ /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+@@ -37,20 +37,18 @@ export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
+ export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
+ 
+ impl AvraUnit {
+-    /// Its own code and which unit it is, standing in the package `package`, `hosts` the packages leaving each
+-    /// fn to the host.
+-    fn named_code(package: string, hosts: Map<string, List<string>>) -> AvraNamedCode {
++    /// Its own code and which unit it is, standing in the package `package`.
++    fn named_code(package: string) -> AvraNamedCode {
+         AvraNamedCode {
+             unit: unit_id(self.symbol.spelled()),
+-            code: self.own_code(package, hosts),
++            code: self.own_code(package),
+             targets: self.relocations.map(it.hashed()).distinct_by(it.of.spelled()),
+         }
+     }
+ 
+-    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C answering what it
+-    /// calls of a package's own: `package`'s, and that of each `hosts` says leaves one of them to the host too, since the C
+-    /// may lie beside either.
+-    fn own_code(package: string, hosts: Map<string, List<string>>) -> AvraOwnCode {
++    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C of `package` where it
++    /// calls into it.
++    fn own_code(package: string) -> AvraOwnCode {
+         mut units: Map<string, bool> = {}
+         for n in called_by(self) { units.set(n, true) }
+         mut statics: Map<string, Static> = {}
+@@ -63,9 +61,7 @@ impl AvraUnit {
+         let code = self
+             .ins
+             .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))))
+-        let called = self.calls_c()
+-        let beside = [package].concat(called.flat_map((f) -> hosts.get(f) ?? [])).distinct()
+-        let foreign = if called.is_empty() { "" } else { " c ${beside.map((p) -> AvraPackage { name: p }.c_print()).join(" ")}" }
++        let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_held()}" } else { "" }
+         AvraOwnCode {
+             key: "${digest_key(code)}${foreign}",
+             refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+@@ -73,9 +69,6 @@ impl AvraUnit {
+         }
+     }
+ 
+-    /// The fns C answers that it calls, each once.
+-    fn calls_c() -> List<string> { self.ins.flat_map(called_in_c).distinct() }
+-
+     /// It with each constant it holds a place for answered by the code hash its relocation names, as `hash` says it.
+     fn hashes_answered(hash: fn(AvraUnitId) -> string) -> AvraUnit {
+         if self.relocations.is_empty() { return self }
+@@ -135,11 +128,11 @@ fn refs_of(s: string, units: Map<string, bool>, statics: Map<string, Static>) ->
+     if st.debug { [] } else { static_code_syms(st.boxes).filter((c) -> units.has(c)) }
+ }
+ 
+-/// The fn C answers that `i` calls where it is no runtime row: a package's own.
+-fn called_in_c(i: Ins) -> List<string> {
++/// Whether `i` calls a fn C answers that is no runtime row: a package's own.
++fn calls_into_c(i: Ins) -> bool {
+     match i {
+-        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> if rt_sig_of(callee) == null { [callee] } else { [] },
+-        rest -> [],
++        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> rt_sig_of(callee) == null,
++        rest -> false,
+     }
+ }
+ 
+@@ -196,17 +189,13 @@ fn cycle_hashes(
+ }
+ 
+ /// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+-/// entry stands in no home and reads its parts `parts`.
+-export fn code_hashes_answered(b: AvraBuilt, package: string, parts: List<AvraPart>) -> AvraBuilt {
++/// entry stands in no home.
++export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
+     let all = b.units.concat([b.entry])
+     if all.all(it.relocations.is_empty()) { return b }
+-    let hosts = AvraPackage { name: package }.hosts_called(all, parts)
+     let hashes = hashes_of(
+         all
+-            .map(
+-                (u) -> u
+-                    .named_code(if u.home == null { package } else { b.homes[u.home!].package }, hosts),
+-            ),
++            .map((u) -> u.named_code(if u.home == null { package } else { b.homes[u.home!].package })),
+     )
+     let hash = (t: AvraUnitId) -> hashes.get(t)!
+     b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+@@ -217,44 +206,17 @@ impl AvraPackage {
+     @question
+     fn c_held() -> string { CPackage { name: self.name }.held() }
+ 
+-    /// What this package's own C is made from, as one print: every file of it, and the way its manifest has it
+-    /// compiled; nothing where it holds no C.
+-    @question
+-    fn c_print() -> string {
+-        if CPackage { name: self.name }.units().is_empty() { return "" }
+-        let way = CWay { include: self.link_row("include"), defines: self.link_row("defines") }
+-        "${self.c_held()} ${hash(way.words(false).join("\n").bytes()).spelled()}"
+-    }
+-
+-    /// Which packages leave each fn to the host, among those a reader of the parts `parts` of this package reads.
+-    @question
+-    fn host_fns(parts: List<AvraPart>) -> Map<string, List<string>> {
+-        mut out: Map<string, List<string>> = {}
+-        for p in self.reached_written(parts) {
+-            for f in AvraPackage { name: p }
+-                .hosted(if p == self.name { parts } else { [AvraPart.Package] })
+-                .distinct() { out.set(f, (out.get(f) ?? []).concat([p])) }
+-        }
+-        out
+-    }
+-
+-    /// `host_fns`, for `units`: asked only where one of them calls a fn C answers.
+-    fn hosts_called(units: List<AvraUnit>, parts: List<AvraPart>) -> Map<string, List<string>> { if units.all(it.calls_c().is_empty()) { {} } else { self.host_fns(parts) } }
+-
+     /// The own code of each unit of the file `home` the program at `path` reaches.
+     @question
+     fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
+-        let units = self.reached_in(path, home).map((at) -> self.unit_read(path, at).unit)
+-        let hosts = self.hosts_called(units, parts_at(path))
+-        units.map((u) -> u.named_code(home.package, hosts))
++        self
++            .reached_in(path, home)
++            .map((at) -> self.unit_read(path, at).unit.named_code(home.package))
+     }
+ 
+     /// The own code of the entry of the program at `path`.
+     @question
+-    fn entry_code(path: string) -> AvraNamedCode {
+-        let unit = self.entry_read(path).unit
+-        unit.named_code(self.name, self.hosts_called([unit], parts_at(path)))
+-    }
++    fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
+ 
+     /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
+     /// and read one at a time through `code_hashed`.
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/package.av b/tr/packages/std-avra/src/package.av
+index 4de0517..6cdd844 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/package.av
++++ b/tr/packages/std-avra/src/package.av
+@@ -359,14 +359,6 @@ impl AvraPackage {
+     @question
+     fn library() -> List<AvraSourceFile> { self.sources().filter((f) -> !in_tests(f.path()) && !self.is_bin(f.path())) }
+ 
+-    /// The words this package's manifest gives `key` under `[link]`, as written: none where it gives none.
+-    @question
+-    fn link_row(key: string) -> List<string> {
+-        let text? = file_text(self.file(MANIFEST)) else { return [] }
+-        let row? = parse_toml(text).entries.find((e) -> e.section == LINK && e.key == key) else { return [] }
+-        match row.value { .Strs(words) -> words, rest -> [] }
+-    }
+-
+     /// Whether the file at `path` is the program the manifest's `[bin]` names.
+     fn is_bin(path: string) -> bool { self.bin_path() == path }
+ 
+@@ -1771,7 +1763,10 @@ impl AvraPackage {
+         let text = self.text(file)
+         let d = definition_of(text, self.pieces(file).filter(!stands_alone_piece(it)))
+         if !is_spec(file) { return d }
+-        AvraDefinition { texts: d.texts.concat([SPECS_END]), froms: d.froms.concat([text.length]) }
++        AvraDefinition {
++            texts: d.texts.concat([SPECS_END]),
++            froms: d.froms.concat([text.length]),
++        }
+     }
+ 
+     /// The definition `d` names, read from its file as it stands now.
+@@ -2260,9 +2255,6 @@ const NAME: string = "name"
+ /// The manifest's section naming the packages a package reads.
+ const DEPENDENCIES: string = "dependencies"
+ 
+-/// The manifest's section saying what a package links and how its C is compiled.
+-const LINK: string = "link"
+-
+ /// The manifest's section naming a package's own program.
+ const BIN: string = "bin"
+ 
+@@ -2528,7 +2520,6 @@ impl AvraWork {
+         code_hashes_answered(
+             made with { refused: [s for i, s in refused if refused.index_of(s) == i], homes: homes },
+             self.package,
+-            self.parts,
+         )
+     }
+ }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/reached.av b/tr/packages/std-avra/src/reached.av
+index 0e75f18..ebae862 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/reached.av
++++ b/tr/packages/std-avra/src/reached.av
+@@ -266,11 +266,7 @@ impl AvraPackage {
+                     let batch = cores * PIECES_PER_CORE
+                     for at in 0..(costs.length + batch - 1) / batch {
+                         in_force()
+-                            .worked_ahead(
+-                                AvraPackage_piece_calls_definition(),
+-                                costs.drop(at * batch).take(batch).map((c) -> c.question),
+-                                cores,
+-                            )
++                            .worked_ahead(costs.drop(at * batch).take(batch).map((c) -> c.question), cores)
+                     }
+                     true
+                 },
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/code_hash_spec.av b/tr/packages/std-avra/src/tests/code_hash_spec.av
+index 11487a9..ba58b70 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/code_hash_spec.av
++++ b/tr/packages/std-avra/src/tests/code_hash_spec.av
+@@ -4,8 +4,6 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+-use @std.io.{make_dirs, removed_tree, this_process, write_text}
+-use @std.time.{now_ms}
+ use @std.ir.{Ins}
+ use items.{META}
+ use package.{AvraPackage, AvraSources}
+@@ -61,34 +59,6 @@ fn alike(a: string, b: string) -> string {
+     if x == y { "alike" } else { "apart" }
+ }
+ 
+-/// The hash of a fn of the program's own that calls `q_answer`, which the package `@q.lib` leaves to the host: its C says
+-/// `c`, compiled under `defines`.
+-fn over_lib(c: int, defines: string) -> string {
+-    let dir = "/tmp/avra-code-hash-${this_process()}-${now_ms()}"
+-    let _ = make_dirs("${dir}/src/c")
+-    let _ = write_text("${dir}/src/c/lib.c", "int q_answer(void) { return ${c} + A; }\n")
+-    let _ = write_text(
+-        "${dir}/avra.toml",
+-        "[package]\nname = \"@q/lib\"\n\n[link]\ndefines = [\"${defines}\"]\n",
+-    )
+-    ctx engine = Engine.opened(memory_store(), definitions())
+-    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+-    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+-    ctx.engine.place("@q.lib", dir)
+-    ctx.engine
+-        .buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), "export extern fn q_answer() -> int\n")
+-    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+-    real_prelude_listed()
+-    let b = built_from(
+-        [
+-            "src/main.av",
+-            "use @std.meta.{code_hash}\nuse @q.lib.{q_answer}\n\nfn f() -> int { q_answer() }\n\nlet h = code_hash(f)\n",
+-        ],
+-    )
+-    let _ = removed_tree(dir)
+-    "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")}${b.refused.map(it.voice.said).join(" / ")}"
+-}
+-
+ spec "code hash — answered by the program" {
+     then "a declared fn's hash is answered as text" {
+         same(
+@@ -150,13 +120,6 @@ spec "code hash — answered by the program" {
+             "alike",
+         )
+     }
+-    then "another package's C is part of it where that package answers what the fn calls: its text, and what it is compiled by" {
+-        let first = over_lib(1, "A=1")
+-        same(
+-            "${first.length} ${over_lib(1, "A=1") == first} ${over_lib(2, "A=1") == first} ${over_lib(1, "A=2") == first}",
+-            "64 true false false",
+-        )
+-    }
+     then "a recursion hashes" {
+         same(
+             alike(
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/packages_spec.av b/tr/packages/std-avra/src/tests/packages_spec.av
+index 3be3fd1..f44b629 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/packages_spec.av
++++ b/tr/packages/std-avra/src/tests/packages_spec.av
+@@ -5,7 +5,6 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+-use @std.io.{real_path}
+ use @std.syntax.{head_named}
+ use @std.test.{same}
+ use items.{AvraSymbol}
+@@ -389,7 +388,7 @@ spec "program — a package reaches its dependencies" {
+     }
+     then "a dependency placed elsewhere before is placed again where this run reaches it" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+-        same(reached_over_stale(), real_path("witness/across/lib") ?? "none")
++        same(reached_over_stale(), "witness/across/lib")
+     }
+ }
+ 

@@ -1,0 +1,3 @@
+clang -O1 -w -DNO_LEASE -o t_nl t_beside.c; echo "== no lease"; ./t_nl 0 40 2>&1 | tail -1
+for e in 's/if (!g->left || s->sweeping) return 1;/return 1;/' 's/if (!s->sweeping) file_taken_up(s, high, low);//g;s/if (!s->sweeping \&\& at \&\& at->written \& 1) return 0;//' 's/!number_held(s, all\[i\]); i++/1; i++/'; do cp small8.c keep.c; sed -i '' "$e" small8.c; cmp -s small8.c keep.c && echo SAME; clang -O1 -w -o t_m t_beside.c; echo "== $e"; ./t_m 0 40 2>&1 | tail -1; cp keep.c small8.c; done
+echo "== whole"; i=40; while [ $i -lt 400 ] ; do ./t_beside $i $((i+40)) 2500 2>&1 | tail -2; i=$((i+40)); done

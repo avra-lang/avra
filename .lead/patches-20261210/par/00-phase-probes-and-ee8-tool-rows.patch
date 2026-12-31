@@ -1,0 +1,137 @@
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index 8c0096207d0..b8950a8509c 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -16,7 +16,7 @@ use @std.avra.generated.{
+     tool_answer,
+     unbuilt,
+ }
+-use @std.avra.package.{MANIFEST, manifest_named}
++use @std.avra.package.{MANIFEST, manifest_named, tool_rows}
+ use @std.io.{env, make_dirs, read_text, write_text}
+ use @std.path.{joined_path}
+ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+@@ -99,10 +99,9 @@ impl ToolMaker {
+     }
+ 
+     /// The tool's manifest: its program; the packages whose sites it runs generators for, which it reads as those sites
+-    /// do; and the package here where it is one that generates.
++    /// do; and the package here where it is one that generates, and each it names by a path.
+     fn manifest(generating: List<string>) -> string {
+-        let own = spelled_package(self.own)
+-        let row = if generating.any((g) -> spelled_package(g) == own) { "\n[dependencies]\n\"${own}\" = { path = \"${self.root}\" }\n" } else { "" }
++        let row = tool_rows(read_text(joined_path(self.root, MANIFEST)) catch "", self.root, self.own, generating)
+         let sites = generating.map(spelled_package).distinct().map("\"${it}\"").join(", ")
+         "[package]\nname = \"avra-tool\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n\n[tool]\nsites = [${sites}]\n${row}"
+     }
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 70609e6f7e4..537afe8a05e 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -18,7 +18,7 @@ use @std.native.{Body, Lowered, memory, units_kept, unreached_dropped}
+ use objects.{objects_of}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+-use @std.time.{secs, sleep}
++use @std.time.{now_ms, secs, sleep}
+ use @std.toml.{TomlValue, parse_toml}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+@@ -31,8 +31,11 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     let me = AvraPackage.lying_at(name, dir)
+     me.place_reached(std)
+     if shown != null { return .Ok(made_shown(shown!)) }
++    let p0 = now_ms()
+     me.made_ahead(bin)
++    eprintln("PHASE made ${now_ms() - p0}")
+     let program = me.recorded_program(bin, recording(manifest, std))
++    eprintln("PHASE program ${now_ms() - p0}")
+     if !program.refused.is_empty() {
+         let said = program.refused.map((s) -> s.placed(program.homes)).join("\n")
+         refusal_told(said)
+@@ -41,6 +44,7 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     let build = joined_path(dir, "build")
+     let _ = make_dirs(build) catch { fail "`${build}` could not be made" }
+     let out = linked(program, objects_of(memory(lowered(program)))?, joined_path(build, name), std)?
++    eprintln("PHASE linked ${now_ms() - p0}")
+     let _ = write_text("${out}.units", units_listed(program)) catch { fail "`${out}.units` could not be written" }
+     out
+ }
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index a2918fc3231..7e2becbfd8a 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -17,6 +17,7 @@ use @std.syntax.{
+     SyntaxType,
+     head_named,
+ }
++use @std.time.{now_ms}
+ use @std.engine.engine.{EngineQuestion, in_force}
+ use @std.process.at_once.{processes_at_once}
+ use @std.engine.files.{EngineEntry, EngineLocation, EnginePlace, dir_entries, file_text}
+@@ -1584,7 +1585,10 @@ impl AvraPackage {
+     /// The program at `path`, as `program` makes it, recording the code it runs as `recording` says.
+     @question
+     fn recorded_program(path: string, recording: AvraRecording) -> AvraBuilt {
++        let t0 = now_ms()
+         self.pieces_ahead(path)
++        eprintln("PHASE ahead ${now_ms() - t0}")
++        let t1 = now_ms()
+         let entry = AvraSourceFile.Written(path)
+         let own = self.own_sources(entry).map(self.in_package)
+         let top = self.statements(entry)
+@@ -1626,6 +1630,7 @@ impl AvraPackage {
+             todo.extend(asked_by(p))
+             if !p.calls.is_empty() { work.judge() }
+         }
++        eprintln("PHASE walk ${now_ms() - t1}")
+         work
+             .built(
+                 first.lowered,
+@@ -1664,8 +1669,10 @@ impl AvraPackage {
+     fn pieces_ahead(entry: string) {
+         let cores = processes_at_once()
+         if cores < 2 { return }
++        let tw = now_ms()
+         let asks = [self.piece_ask(d, entry) for p in self.linked_packages(entry) for d in self.definers_read(p, entry) if !d.lazy]
+             .sorted_by_key((a) -> 0 - a.cost)
++        eprintln("PHASE warmup ${now_ms() - tw} asks ${asks.length}")
+         let batch = cores * PIECES_PER_CORE
+         for at in 0..(asks.length + batch - 1) / batch {
+             in_force().worked_ahead(asks.drop(at * batch).take(batch).map((a) -> a.question), cores)
+@@ -2170,6 +2177,26 @@ const STD_PREFIX: string = "@std."
+ /// The name a manifest gives a package (`@x/lib`) as a `use` spells it (`@x.lib`).
+ fn spelled_by_use(name: string) -> string { name.replace("/", ".") }
+ 
++/// The dependency rows of the manifest of a generator tool run for the package at `root` named `own`, whose manifest
++/// says `text`, over generators the packages `generating` declare: the package itself where it is one of them, and each
++/// package its manifest names by a path, that path made absolute — a tool stands elsewhere, and a generator it calls may
++/// stand in any of them.
++export fn tool_rows(text: string, root: string, own: string, generating: List<string>) -> string {
++    let mine = spelled_by_use(own)
++    let own_row = if generating.any((g) -> spelled_by_use(g) == mine) { [tool_row(own, root)] } else { [] }
++    let rows = own_row
++        .concat(
++            [tool_row(e.key, absolute_from(root, p!)) for e in parse_toml(text).entries if e.section == DEPENDENCIES && spelled_by_use(e.key) != mine for p in [row_path(e.value)] if p != null],
++        )
++    if rows.is_empty() { "" } else { "\n[dependencies]\n${rows.join("\n")}\n" }
++}
++
++/// A tool's manifest row naming the package `name` at `path`.
++fn tool_row(name: string, path: string) -> string { "\"${name.replace(".", "/")}\" = { path = \"${path}\" }" }
++
++/// The path `p`, written in a manifest at `root`, as it lies: itself where absolute, else from `root`.
++fn absolute_from(root: string, p: string) -> string { if p.starts_with("/") { p } else { "${root}/${p}" } }
++
+ /// The path a dependency row `v` names; none for a row naming a version alone.
+ fn row_path(v: TomlValue) -> string? {
+     let at? = toml_field(v, PATH) else { return null }
+@@ -2180,7 +2207,7 @@ fn row_path(v: TomlValue) -> string? {
+ /// where the path is absolute, else from `here` — and under `std_root` where it is a std package.
+ fn reached_dir(name: string, row: string?, here: string, std_root: string?) -> string? {
+     let r? = row else { return std_dir(name, std_root) }
+-    if r.starts_with("/") { r } else { "${here}/${r}" }
++    absolute_from(here, r)
+ }
+ 
+ /// Where the std package `name` lies under `std_root`: `@std.x` in `std-x`; none for any other package.

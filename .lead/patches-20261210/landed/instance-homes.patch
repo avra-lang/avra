@@ -1,0 +1,122 @@
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 4de0517d90..bbcdf4ef21 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -853,26 +853,21 @@ impl AvraPackage {
+         let written? = t.head()?.plain() else { return false }
+         let head = s.head(written)
+         let home? = avra_home_of(head) else { return s.taking(written) != null }
+-        self.home_types(home).impls.get(head)?.contains(avra_head(DECLARES, META, "")) ?? false
++        home_layer(home).any(head, it.impls.contains(avra_head(DECLARES, META, "")))
+     }
+ 
+     /// The files of this package's module `module` as a `use` names it: those standing directly in its root where
+     /// `module` is empty.
+     fn files_of(module: List<string>) -> List<AvraSourceFile> { self.module_files(module.join(".")) }
+ 
+-    /// The types an instance of a generic is filled with, as each is declared where it is at home: those the layers
+-    /// `seen` its definition reads do not declare, so their representation and members are their home's.
+-    fn filled_homes(seen: AvraLayers, instance: AvraInstanced?) -> List<AvraDeclaredTypes> {
+-        let filling? = instance?.filling else { return [] }
++    /// The layers `seen` a generic's definition reads, and under them what its instance is filled with: each type they do
++    /// not declare read where it is at home, one head at a time, so an instance rests on the types it holds alone.
++    fn over_homes(seen: AvraLayers, instance: AvraInstanced?) -> AvraLayers {
++        let filling? = instance?.filling else { return seen }
+         let homes = [home! for t in filling.values() for h in t.heads() if !seen.any(h, (e) -> e.laid != null || e.shape != null || e.members != null) for home in [avra_home_of(h)] if home != null]
+-        [self.home_types(home) for i, home in homes if homes.index_of(home) == i]
+-    }
+-
+-    /// What the package `home` names declares in the directory it names.
+-    fn home_types(home: AvraHome) -> AvraDeclaredTypes {
+-        let owner = AvraPackage { name: home.package }
+-        let root = owner.listing().root
+-        owner.declared_in(if home.dir == "" { root } else { "${root}/${home.dir}" })
++        homes
++            .distinct_by("${it.package} ${it.dir}")
++            .fold(seen, (under, home) -> under.over(home_layer(home)))
+     }
+ 
+     /// The files of this package standing in the directory the file `file` stands in.
+@@ -1383,7 +1378,7 @@ impl AvraPackage {
+     ) -> AvraPieceSeen {
+         let read = self.layers_for(file, self.names_read(file, texts))
+         AvraPieceSeen {
+-            layers: read.over(layered(self.filled_homes(read, instance))),
++            layers: self.over_homes(read, instance),
+             hosts: self
+                 .hosted(parts_at(file.path()))
+                 .concat(self.hosts_brought(file))
+@@ -2549,6 +2544,13 @@ fn placed_in_file(p: AvraPiece, d: AvraDefinition) -> AvraPiece {
+     }
+ }
+ 
++/// What the package `home` names declares in the directory it names, read one head at a time.
++fn home_layer(home: AvraHome) -> AvraLayers {
++    let owner = AvraPackage { name: home.package }
++    let root = owner.listing().root
++    owner.keyed([AvraLayerKey.Directory(if home.dir == "" { root } else { "${root}/${home.dir}" })])
++}
++
+ /// The item of its file what `s` says stands in: none where it stands in none.
+ export fn said_item(s: AvraPlacedSaid) -> AvraItem? {
+     AvraPackage { name: s.file.package }
+diff --git a/packages/std-avra/src/tests/signature_edit_spec.av b/packages/std-avra/src/tests/signature_edit_spec.av
+new file mode 100644
+index 0000000000..7b1a32186a
+--- /dev/null
++++ b/packages/std-avra/src/tests/signature_edit_spec.av
+@@ -0,0 +1,54 @@
++// An edit to one fn's signature in a package whose types fill another package's generics: what is lowered again is that
++// fn and what calls it, however many instances those types fill.
++use @std.engine.engine.{Engine, engine}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use @std.test.{same}
++use package.{AvraPackage, AvraSources}
++
++const FILLED: AvraPackage = AvraPackage { name: "@x.held" }
++
++/// `app`'s one module: a fn whose signature is `signed`, its one caller, and `n` types, each filling `@x.held`'s generics
++/// by a fn of its own.
++fn filling_text(n: int, signed: string) -> string {
++    let types = (0..n)
++        .map(
++            (i) -> "type T${i} = { n: int }\n\nfn u${i}() -> int { id(T${i} { n: ${i} }).n + first([T${i} { n: ${i} }]).n }\n",
++        )
++    "use @x.held.{first, id}\n\n${signed}\n\nfn caller() -> int { moved(1) }\n\n${types.join("\n")}\nlet v = caller() + ${(0..n).map((i) -> "u${i}()").join(" + ")}\n"
++}
++
++/// The pieces worked again when the signature of one fn moves beside `n` types, which of their reads moved, and what the build refuses.
++fn moved_among(n: int) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    ctx.engine
++        .buffered(
++            EnginePlace.Package("@x.held").at("src/lib.av"),
++            "export fn id<T>(x: T) -> T { x }\n\nexport fn first<T>(xs: List<T>) -> T { id(xs[0]) }\n",
++        )
++    FILLED.list(AvraSources { root: "src", paths: ["src/lib.av"] })
++    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
++    let build = (signed: string) -> {
++        ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), filling_text(n, signed))
++        APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
++    }
++    let first = build("fn moved(x: int) -> int { x }")
++    let before = ctx.engine.worked().length
++    let second = build("fn moved(x: int, y: int = 2) -> int { x + y }")
++    let pieces = ctx.engine.done.get().drop(before).filter(it.query.ends_with(".piece"))
++    let why = pieces
++        .flat_map((q) -> ctx.engine.moved_reads(q))
++        .map((q) -> q.query.split(".").last()!)
++        .distinct()
++    "${pieces.length} piece(s), moved: ${why.join(", ")}${first}${second}"
++}
++
++spec "a signature edit beside types that fill another package's generics" {
++    then "works again the fn and its caller, whatever the count of instances" {
++        same(
++            "${moved_among(4)}\n${moved_among(8)}",
++            "2 piece(s), moved: typed_file, layer_entry\n2 piece(s), moved: typed_file, layer_entry",
++        )
++    }
++}

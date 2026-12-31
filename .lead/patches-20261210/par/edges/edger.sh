@@ -1,0 +1,1 @@
+cd ~/.avra/par-lane; for f in none boxed linked turned; do for k in 1 2; do FORM=$f /usr/bin/time -l edges/build/edge-bench 2>&1 | awk '/edges/{print} /real/{r=$1} /peak memory/{m=$1/1048576} /instructions ret/{i=$1/1e9} END{printf "   %s s, %d MB, %.2f G\n",r,m,i}'; done; AVRA_MEM_STATS=1 FORM=$f edges/build/edge-bench 2>&1 | grep -E 'peak .*in all|boxes|buffers'; done

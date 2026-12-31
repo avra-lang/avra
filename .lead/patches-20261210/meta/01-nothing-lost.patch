@@ -1,0 +1,1908 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 01bed4c603f..8b3e974db22 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -122,7 +122,8 @@ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+     let out = joined_path(dir, package)
+-    let objects = [stopped(o.placed())? for o in parts.units.map(it.object)]
++    // an object the store lost is let go with the answers that named it, so asked again the parts are made again
++    let objects = objects_placed(parts) catch { stopped(objects_placed(image_parts(package)?))? }
+     let _ = stopped(link(out, objects, stopped(link_words(parts.packages))?))?
+     let _ = write_text("${out}.units", units_listed(parts.units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+     let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
+@@ -130,6 +131,9 @@ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+     .Ok(at)
+ }
+ 
++/// Each object of `parts` as a file of its own.
++fn objects_placed(parts: ImageParts) -> Result<List<string>, string> { .Ok([u.object.placed()? for u in parts.units]) }
++
+ /// The program's units but its entry, a line each, in the order it reaches them: what a build says it linked.
+ fn units_listed(units: List<ImageUnit>) -> string { units.take(units.length - 1).map(it.name + "\n").join("") }
+ 
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 7f696a8550e..66e8cab2006 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -6,8 +6,9 @@ use @std.avra.types.{PRELUDE}
+ use @std.avra.generated.{generating, refusal_told}
+ use generators.{STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
++use @std.engine.frontier.{EngineCompaction}
+ use @std.engine.marks.{definitions}
+-use @std.engine.store.{disk_store, machine_store}
++use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text}
+ use image.{RUNTIME, image}
+@@ -53,6 +54,7 @@ const BUILT: string = "build"
+ fn ran() -> int {
+     if argv().get(0) == COLLECT { return collected(true) }
+     if argv().get(0) == COLLECT_ASIDE { return collected(false) }
++    if argv().get(0) == VERIFY { return verified() }
+     let dir = argv().get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+@@ -87,7 +89,19 @@ fn collected(said: bool) -> int {
+     ctx engine = Engine.opened(store, definitions())
+     if !in_force().outgrown() { return told(said, not_owed()) }
+     let went? = alone_compacted() else { return told(said, not_alone()) }
+-    told(said, compacted_files(went))
++    told(said, compacted_files(went, store.sweep_told()))
++}
++
++/// How many blobs the machine's store records whose file is gone, and how many files it holds that no record names, said in
++/// a line: its status, 1 where a file is gone.
++fn verified() -> int {
++    let at = machine_store(STORE)
++    let store = disk_store(at)
++    let lost = store.lost_files()
++    println(
++        "${at.of}: ${lost} blobs recorded whose file is gone, ${store.stray_files()} files no record names",
++    )
++    if lost == 0 { 0 } else { 1 }
+ }
+ 
+ /// What the store's last job aside said, told on this build's errors: a job that failed is heard by the next build.
+@@ -103,11 +117,14 @@ const JOB_LOG: string = "job.log"
+ 
+ extern fn avra_cores_stderr_to(path: string) -> int
+ 
+-/// The store compacted once no other writer stands, looked for again every `JOB_WAIT` up to `JOB_LOOKS` times — so the
+-/// job yields to every build, the one that started it first: what went, none where a writer stood throughout.
++/// The store compacted once no other stands open, looked for again every `JOB_WAIT` up to `JOB_LOOKS` times — so the
++/// job yields to every build, the one that started it first — and begun once, marking only what moved at each look: what
++/// went, none where another stood throughout.
+ fn alone_compacted() -> int? {
++    mut begun: EngineCompaction? = null
+     for _look in 0..JOB_LOOKS {
+-        let went = in_force().compacted()
++        begun = begun ?? in_force().compacting()
++        let went = begun?.ended()
+         if went != null { return went }
+         sleep(secs(JOB_WAIT))
+     }
+@@ -144,11 +161,14 @@ fn not_owed() -> string { "no compaction is owed: the store has not outgrown wha
+ 
+ fn not_alone() -> string { "another writer stood throughout: the store is compacted when it stands alone" }
+ 
+-fn compacted_files(went: int) -> string { "compacted: ${went} files went" }
++fn compacted_files(went: int, swept: EngineSweepTold) -> string { "compacted: ${went} files went in ${swept.holds} holds, the longest ${swept.micros} us" }
+ 
+ /// The argument that runs the store's own job.
+ const COLLECT: string = "--collect"
+ 
++/// The argument that counts what the store lost.
++const VERIFY: string = "--verify"
++
+ /// The argument a build starts the store's own job with: run saying nothing.
+ const COLLECT_ASIDE: string = "--collect-aside"
+ 
+diff --git a/packages/std-c/src/draft.av b/packages/std-c/src/draft.av
+index 22bd545a3e7..8dd7c5bad23 100644
+--- a/packages/std-c/src/draft.av
++++ b/packages/std-c/src/draft.av
+@@ -16,6 +16,13 @@ export fn kept_draft(draft: string) -> Result<CKept, CRefusal> {
+ /// The blob of the words `high` and `low` where the store places it: one gone is placed again.
+ export fn placed_again(high: int, low: int) -> Result<CKept, CRefusal> { placed(hash_of_words(high, low)) }
+ 
++/// What `asked` answers, asked again once where the store lost the blob it names: missing it let its answer go, so the
++/// second ask makes it again.
++export fn asked_while_lost<T>(asked: fn() -> Result<T, CRefusal>) -> Result<T, CRefusal> {
++    let first = asked()
++    match first { .Err(.Unheld(_)) -> asked(), rest -> first }
++}
++
+ /// The blob `blob` placed as a file of its own; refused where the store holds no such blob or cannot write its file.
+ fn placed(blob: EngineHash) -> Result<CKept, CRefusal> {
+     match in_force().placed(blob) {
+diff --git a/packages/std-c/src/library.av b/packages/std-c/src/library.av
+index 5815a9073ea..a32c24cb1eb 100644
+--- a/packages/std-c/src/library.av
++++ b/packages/std-c/src/library.av
+@@ -7,9 +7,9 @@ use @std.engine.marks.{question}
+ use @std.meta.{sealed}
+ use @std.program.saved_derive.{Saved}
+ use clang.{Ask, Clang}
+-use draft.{CKept, dropped, kept_draft, placed_again}
++use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again}
+ use @std.engine.drafts.{draft_of}
+-use object.{CObject}
++use object.{CObject, standing_paths}
+ use refusal.{CRefusal, this_run}
+ use way.{CWay}
+ 
+@@ -36,10 +36,19 @@ impl CLinkage {
+     fn suffix(apple: bool) -> string { match self { .Linked -> ".a", .Opened(_) -> if apple { ".dylib" } else { ".so" } } }
+ }
+ 
+-/// The library of `objects`, its file standing: one gone is placed again from its blob.
++/// The library of `objects`, its file standing: one gone is placed again from its blob, and one
++/// the store lost made again.
+ export fn library_of(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
+     CLibrary,
+     CRefusal,
++> {
++    asked_while_lost(() -> library_standing(objects, linkage, way))
++}
++
++/// The library of `objects` as a kept answer names it, placed: refused where the store lost it, and then let go.
++fn library_standing(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
++    CLibrary,
++    CRefusal,
+ > {
+     let made = library_made(objects, linkage, way)?
+     library(placed_again(made.high, made.low)?)
+@@ -59,7 +68,7 @@ fn library_made(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
+ /// The library of `objects` made, kept in the store.
+ fn linked(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<CLibrary, CRefusal> {
+     let clang = Clang.found(way)?
+-    let paths = objects.map(it.path)
++    let paths = standing_paths(objects)?
+     let draft = draft_of("library${linkage.suffix(clang.apple)}")
+     let why = match linkage {
+         .Linked -> clang.archived(paths, draft),
+diff --git a/packages/std-c/src/object.av b/packages/std-c/src/object.av
+index 29899d3d86d..7fdf12d5383 100644
+--- a/packages/std-c/src/object.av
++++ b/packages/std-c/src/object.av
+@@ -11,7 +11,7 @@ use @std.engine.encoding.{Encoded}
+ use @std.program.saved_derive.{Saved}
+ use clang.{Ask, Clang, Said}
+ use @std.process.at_once.{processes_at_once}
+-use draft.{CKept, dropped, kept_draft, placed_again, taken_text}
++use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again, taken_text}
+ use @std.engine.drafts.{draft_of}
+ use named.{before, located, named_by_rule, rooted}
+ use refusal.{CRefusal, refused, this_run}
+@@ -33,8 +33,11 @@ impl CObject {
+ }
+ 
+ impl CUnit {
+-    /// What it compiles to, its object standing.
+-    fn object() -> Result<CObject, CRefusal> { standing(unit_object(self)) }
++    /// What it compiles to, its object standing: one whose blob the store lost was let go as it was missed, so asked again
++    /// it is compiled again.
++    fn object() -> Result<CObject, CRefusal> {
++        asked_while_lost(() -> standing(unit_object(self)))
++    }
+ }
+ 
+ /// The object a compile answered, standing: one gone is placed again from its blob.
+@@ -43,6 +46,9 @@ export fn standing(made: Result<CObject, CRefusal>) -> Result<CObject, CRefusal>
+     object_of(placed_again(o.high, o.low)?)
+ }
+ 
++/// Where each of `objects` stands, placed now: a path an object was answered with may name a file gone since.
++export fn standing_paths(objects: List<CObject>) -> Result<List<string>, CRefusal> { .Ok([(placed_again(o.high, o.low)?).path for o in objects]) }
++
+ /// The object a kept blob is.
+ fn object_of(k: CKept) -> CObject { CObject { path: k.path, high: k.blob.high, low: k.blob.low } }
+ 
+diff --git a/packages/std-c/src/symbols.av b/packages/std-c/src/symbols.av
+index e2441b4e56e..4d47986a27a 100644
+--- a/packages/std-c/src/symbols.av
++++ b/packages/std-c/src/symbols.av
+@@ -3,7 +3,7 @@ use @std.engine.engine.{engine}
+ use @std.engine.marks.{question}
+ use @std.process.{cmd, tool}
+ use clang.{Clang}
+-use object.{CObject}
++use object.{CObject, standing_paths}
+ use refusal.{this_run}
+ use way.{CWay}
+ 
+@@ -28,8 +28,9 @@ fn names_defined(objects: List<CObject>, way: CWay) -> List<string>? {
+ /// `nm` run over `objects`.
+ fn symbols_said(objects: List<CObject>) -> string? {
+     let nm = match tool("nm") { .Ok(t) -> t, .Err(_) -> { return null } }
++    let paths = standing_paths(objects) catch _e -> { return null }
+     // LICENSED input.tool_run: the symbols of objects named by everything they are made of
+-    match (cmd(nm, ["-g"].concat(objects.map(it.path))) with { max_capture: 67108864 }).outcome() {
++    match (cmd(nm, ["-g"].concat(paths)) with { max_capture: 67108864 }).outcome() {
+         .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null },
+         .Err(_) -> null,
+     }
+diff --git a/packages/std-c/src/tests/library_spec.av b/packages/std-c/src/tests/library_spec.av
+index 4ea27231d99..230ed18b1eb 100644
+--- a/packages/std-c/src/tests/library_spec.av
++++ b/packages/std-c/src/tests/library_spec.av
+@@ -1,7 +1,8 @@
+ // What a package's objects make: an archive a link pulls from, a library a run opens, the names they define.
+ use @std.engine.engine.{engine}
+-use library.{CLinkage}
++use library.{CLinkage, library_of}
+ use @std.io.{text_at}
++use @std.test.{facts}
+ use tests.support.{Place, ran, real}
+ 
+ /// A place of two files, `f` calling `g`.
+@@ -29,6 +30,12 @@ fn defines(p: Place) -> List<string>? {
+     p.package(p.way()).defines()
+ }
+ 
++/// A C file whose object holds `octets` of its own under `name`.
++fn wide(name: string, octets: int) -> string { "char ${name}[${octets}] = { 1 };\n" }
++
++/// Every file beside the one at `path` gone, and it: what the store keeps in files of their own is lost.
++fn files_gone(path: string) { let _ = ran("find", [path.substring(0, path.length - 33), "-type", "f", "-delete"]) }
++
+ /// A file's octets, as a digest.
+ fn sum(path: string) -> string { (ran("shasum", [path]) ?? path).split(" ").first() ?? "" }
+ 
+@@ -82,6 +89,46 @@ spec "c/library" {
+             p.c("src/c/b.c", "int g(int x) { return x * 3; }\n")
+             a != library(p, CLinkage.Linked)
+         }
++        then "its blob and its objects' lost, one process asked again makes them all again" {
++            let p = two("lost")
++            p.c("src/c/wide.c", wide("wide", 100000))
++            ctx engine = p.engine()
++            let asked = () -> match p.package(p.way()).library(CLinkage.Linked) {
++                .Ok(l) -> l.path,
++                .Err(e) -> e.describe().message,
++            }
++            let first = asked()
++            let was = sum(first)
++            files_gone(first)
++            let again = asked()
++            facts(
++                {
++                    "the same file stands": again == first,
++                    "of the same bytes": sum(again) == was && was.length == 40,
++                },
++            )
++        }
++        then "its blob lost, it is made again of objects whose files went too" {
++            let p = two("lost_after")
++            p.c("src/c/a_half.c", wide("a_half", 40000))
++            p.c("src/c/b_half.c", wide("b_half", 40000))
++            ctx engine = p.engine()
++            let objects = p.package(p.way()).made()
++            let asked = () -> match library_of(objects, CLinkage.Linked, p.way()) {
++                .Ok(l) -> l.path,
++                .Err(e) -> e.describe().message,
++            }
++            let first = asked()
++            let was = sum(first)
++            files_gone(first)
++            let again = asked()
++            facts(
++                {
++                    "the same file stands": again == first,
++                    "of the same bytes": sum(again) == was && was.length == 40,
++                },
++            )
++        }
+         then "of C that does not compile, there is none" {
+             let p = two("none")
+             p.c("src/c/b.c", "int g(int x) { return x * ; }\n")
+diff --git a/packages/std-engine/src/c/std_engine_store.c b/packages/std-engine/src/c/std_engine_store.c
+index 8ad2a4212b2..3bc0ba02435 100644
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -4,7 +4,15 @@
+    holds none. The index is one mapped table of where each hash lies, merged between runs, beside the segments it
+    covers and how far; opening scans only what was appended past that. Every file is mapped when it is first read,
+    and a mapped file is read where it was mapped even after it is unlinked: a segment's map reaches past its end, so it
+-   grows in place, and no segment's map is unmapped while the process lives, so a value is read where it lies. */
++   grows in place, and no segment's map is unmapped while the process lives, so a value is read where it lies.
++
++   THE LAW OF LETTING GO: nothing is let go while another store stands open here. Every open store holds the file
++   `standing` shared for as long as it is open, and a sweep lets go only in HOLDS: each takes `standing` alone, by a try
++   that waits for nobody, looks that no segment was made or grew since the sweep last marked, lets go of `HOLD_MOST` things at
++   most, and shares it again, so a store that opens waits for one hold and no longer. All else — marking, writing again
++   what is kept, the index — is done beside builds, where what it replaces still stands. So a store that stands open
++   loses nothing it found, and what was written since a sweep marked is marked before anything more goes. A blob's file
++   goes only in a hold too, where every record standing is known, and only once none of them is its. */
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -46,7 +54,9 @@ typedef struct {
+     const uint8_t* map;
+     int64_t length, covered, reserved;
+     int64_t scanned;              /* how far its whole records stand in this store's tables */
++    int64_t seen;                 /* its length when it was last scanned: longer now, its writer wrote since */
+     int fd, own, gone;
++    int doomed, staged;           /* whether the sweep lets it go, and whether it is a copy not yet placed */
+     pid_t opened_by;              /* the process whose descriptor `fd` is */
+ } Segment;
+ 
+@@ -65,12 +75,24 @@ typedef struct {
+     int64_t* index_to_segment;    /* the index's segment k is this store's segment index_to_segment[k], or -1 */
+     int writer;
+     int64_t io_reads, torn;
+-    int lease, gate;              /* this store's lease file, locked while it lives, and the gate a collection holds */
++    int standing;                 /* `standing`, held shared while this store is open, alone while it sweeps */
++    pid_t standing_by;            /* the process that opened it */
++    int64_t copy;                 /* the segment the sweep writes again what it keeps in, staged until it is whole; -1 */
++    int index_ready;              /* whether the index staged covers the copy as it is */
++    int copy_failed;              /* whether that could not be written: then nothing more goes */
++    uint8_t* copies;              /* what is written again and not yet appended */
++    int64_t copied, copy_room, copy_octets;
++    char (*going)[33];            /* the files left to let go of, named by their hashes */
++    int64_t going_count, going_at;
++    int64_t swept, holds, hold_most; /* what went, in how many holds, and the most one let go of */
++    int64_t hold_micros;          /* the longest hold */
++    int lease;                    /* this store's lease file, locked while it lives */
+     char lease_path[1100];
+     pid_t holder;                 /* the process whose own segment and lease these are */
+ } Store;
+ 
+ static void sealing_filed(Store* s);
++static void leases_kept(Store* s);
+ 
+ static int64_t word(const uint8_t* at) { int64_t v; memcpy(&v, at, 8); return v; }
+ static int64_t padded(int64_t n) { return (n + 7) & ~(int64_t)7; }
+@@ -221,6 +243,7 @@ static int sealed_read(Store* s, int64_t i) {
+ static void segment_scanned(Store* s, int64_t i, int dead) {
+     Segment* g = &s->segments[i];
+     segment_mapped(g);
++    g->seen = g->length;
+     if (sealed_read(s, i)) return;
+     int64_t at = g->covered;
+     while (at + HEADER <= g->length) {
+@@ -236,6 +259,7 @@ static void segment_scanned(Store* s, int64_t i, int dead) {
+     if (at < g->length && dead && ftruncate(segment_fd(g), at) == 0) {
+         s->torn += g->length - at;
+         segment_mapped(g);
++        g->seen = g->length;
+     }
+ }
+ 
+@@ -267,15 +291,32 @@ static int64_t covered_by_index(Store* s, const char* name, int64_t* k) {
+     return 0;
+ }
+ 
++/* `standing` locked `how`: 0, or -1 where it is refused. */
++static int stood(Store* s, int how) {
++    int r;
++    do r = flock(s->standing, how); while (r != 0 && errno == EINTR);
++    return r;
++}
++
++/* This store counted among those standing open, once no sweep runs. */
++static void standing_opened(Store* s) {
++    char file[1100];
++    snprintf(file, sizeof file, "%s/standing", s->dir);
++    s->standing = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++    s->standing_by = getpid();
++    if (s->standing >= 0) stood(s, LOCK_SH);
++}
++
+ void* avra_engine_store_open(const char* dir) {
+     Store* s = calloc(1, sizeof(Store));
+     snprintf(s->dir, sizeof s->dir, "%s", dir);
+     s->writer = -1;
+     s->lease = -1;
+-    s->gate = -1;
++    s->copy = -1;
+     s->holder = getpid();
+     char segments[1024];
+     mkdir(dir, 0755);
++    standing_opened(s);
+     char leases[1024];
+     snprintf(leases, sizeof leases, "%s/leases", dir);
+     mkdir(leases, 0755);
+@@ -522,29 +563,71 @@ int64_t avra_engine_store_placed(void* p, int64_t high, int64_t low) {
+     return -2;
+ }
+ 
+-/* The record of (high, low) written again into this store's own segment, so it outlives the segment it was in. */
++/* How many octets a sweep gathers of what it writes again before it appends them. */
++static const int64_t COPIES_AT = (int64_t)1 << 22;
++
++/* What a sweep gathered, appended to its own segment whole; -1, and the sweep refused, where it cannot be. */
++static int copies_appended(Store* s) {
++    int fd = s->copied ? segment_fd(&s->segments[s->copy]) : -1;
++    for (int64_t at = 0; at < s->copied;) {
++        ssize_t n = write(fd, s->copies + at, (size_t)(s->copied - at));
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) { s->copy_failed = 1; break; }
++        at += n;
++    }
++    s->copy_octets += s->copied;
++    s->copied = 0;
++    return s->copy_failed ? -1 : 0;
++}
++
++/* The segment a sweep writes again what it keeps in, made and locked under a name no store opens until it is whole. */
++static int64_t copy_segment(Store* s) {
++    if (s->copy >= 0) return s->copy;
++    char segments[1024], name[NAME], file[1200];
++    static int64_t made = 0;
++    snprintf(segments, sizeof segments, "%s/segments", s->dir);
++    snprintf(name, sizeof name, "%d-%lld-%lld-kept.seg", (int)getpid(), (long long)time(NULL), (long long)++made);
++    snprintf(file, sizeof file, "%s/%s.staged", segments, name);
++    int fd = open(file, O_RDWR | O_CREAT | O_APPEND, 0644);
++    if (fd < 0) return -1;
++    s->copy = segment_added(s, segments, name, fd, 1);
++    s->segments[s->copy].staged = 1;
++    s->copy_octets = 0;
++    return s->copy;
++}
++
++/* The record at `at`, `size` octets whole, gathered to be written again as (high, low). */
++static int copy_gathered(Store* s, int64_t high, int64_t low, const uint8_t* at, int64_t size) {
++    int64_t i = copy_segment(s);
++    if (i < 0) { s->copy_failed = 1; return -1; }
++    if (s->copied + size > s->copy_room) {
++        if (copies_appended(s) != 0) return -1;
++        int64_t room = size > COPIES_AT ? size : COPIES_AT;
++        if (room > s->copy_room) {
++            free(s->copies);
++            s->copies = malloc((size_t)room);
++            s->copy_room = s->copies ? room : 0;
++            if (!s->copies) { s->copy_failed = 1; return -1; }
++        }
++    }
++    memcpy(s->copies + s->copied, at, (size_t)size);
++    s->copied += size;
++    Segment* g = &s->segments[i];
++    table_put(&s->fresh, (Slot){ high, low, i, g->scanned });
++    g->scanned += size;
++    return 0;
++}
++
++/* The record of (high, low) written again where the segment it stands in is to go; it stands where it was until then. */
+ int64_t avra_engine_store_kept_anew(void* p, int64_t high, int64_t low) {
+     Store* s = p;
+     Slot at;
+     if (!found(s, high, low, &at)) return -1;
+-    if (at.segment == s->writer) return 0;
+     Segment* g = &s->segments[at.segment];
++    if (!g->doomed) return 0;
+     if (!record_mapped(g, at.offset)) return -1;
+     int64_t n = word(g->map + at.offset), kind = word(g->map + at.offset + 8);
+-    return appended(s, high, low, kind == OWN_FILE ? NULL : g->map + at.offset + HEADER, n, kind);
+-}
+-
+-/* Every dead writer's segment unlinked: a reader that mapped it still reads it. Answers how many went. */
+-int64_t avra_engine_store_dead_unlinked(void* p) {
+-    Store* s = p;
+-    int64_t gone = 0;
+-    for (int64_t i = 0; i < s->count; i++) {
+-        Segment* g = &s->segments[i];
+-        if (g->own || g->gone || flock(segment_fd(g), LOCK_EX | LOCK_NB) != 0) continue;
+-        if (unlink(g->path) == 0) { g->gone = 1; gone++; }
+-        flock(segment_fd(g), LOCK_UN);
+-    }
+-    return gone;
++    return copy_gathered(s, high, low, g->map + at.offset, HEADER + (kind == OWN_FILE ? 0 : padded(n)));
+ }
+ 
+ static void merged_put(Table* t, const Slot* v, Store* s) {
+@@ -569,10 +652,9 @@ static int64_t merge_refused(const char* dir, const char* staged, int err, FILE*
+     return -1;
+ }
+ 
+-/* A new index of every hash the store holds in a segment that stands, written beside the old and renamed over it, in
+-   one pass over the old index and the fresh table. */
+-int64_t avra_engine_store_merged(void* p) {
+-    Store* s = p;
++/* A new index of every hash the store holds in a segment that stands, written whole beside the old, in one pass over the
++   old index and the fresh table. */
++static int64_t index_staged(Store* s) {
+     const Slot* old = index_slots(s);
+     int64_t standing = s->fresh.used;
+     for (int64_t i = 0; i < s->index_capacity; i++) standing += !empty(&old[i]);
+@@ -587,9 +669,8 @@ int64_t avra_engine_store_merged(void* p) {
+     for (int64_t i = 0; i < s->fresh.capacity; i++) merged_put(&t, &s->fresh.slots[i], s);
+     s->merge_steps = t.steps;
+     s->merge_slots = standing;
+-    char file[1024], staged[1100];
+-    snprintf(file, sizeof file, "%s/index", s->dir);
+-    snprintf(staged, sizeof staged, "%s.%d", file, (int)getpid());
++    char staged[1100];
++    snprintf(staged, sizeof staged, "%s/index.%d", s->dir, (int)getpid());
+     struct statvfs disk;
+     int64_t need = 24 + s->count * (8 + NAME) + t.capacity * (int64_t)sizeof(Slot);
+     if (statvfs(s->dir, &disk) == 0 && (int64_t)disk.f_bavail * (int64_t)disk.f_frsize < need)
+@@ -610,6 +691,14 @@ int64_t avra_engine_store_merged(void* p) {
+     int closed = fclose(f);
+     if (closed != 0) return merge_refused(s->dir, staged, errno, NULL, &t);
+     free(t.slots);
++    return 0;
++}
++
++/* The index staged put in the old one's place. */
++static int64_t index_placed(Store* s) {
++    char file[1024], staged[1100];
++    snprintf(file, sizeof file, "%s/index", s->dir);
++    snprintf(staged, sizeof staged, "%s.%d", file, (int)getpid());
+     if (rename(staged, file) != 0) {
+         int err = errno;
+         unlink(staged);
+@@ -619,6 +708,9 @@ int64_t avra_engine_store_merged(void* p) {
+     return 0;
+ }
+ 
++/* The index merged: staged beside the old, and put in its place. */
++int64_t avra_engine_store_merged(void* p) { return index_staged(p) == 0 ? index_placed(p) : -1; }
++
+ int64_t avra_engine_store_io_reads(void* p) { return ((Store*)p)->io_reads; }
+ int64_t avra_engine_store_torn(void* p) { return ((Store*)p)->torn; }
+ int64_t avra_engine_store_fresh_count(void* p) { return ((Store*)p)->fresh.used; }
+@@ -635,9 +727,11 @@ void avra_engine_store_close(void* p) {
+     for (int64_t i = 0; i < s->count; i++) {
+         if (s->segments[i].opened_by == getpid()) close(s->segments[i].fd);
+     }
++    if (s->standing >= 0 && s->standing_by == getpid()) close(s->standing);
+     if (s->index) munmap((void*)s->index, (size_t)s->index_length);
+     free(s->index_to_segment);
+     free(s->fresh.slots);
++    free(s->going);
+     free(s->segments);
+     free(s);
+ }
+@@ -677,7 +771,7 @@ int64_t avra_engine_store_refreshed(void* p) {
+             if (fd < 0) continue;
+             known = segment_added(s, segments, e->d_name, fd, 0);
+         } else {
+-            s->segments[known].covered = s->segments[known].length;
++            s->segments[known].covered = s->segments[known].scanned;
+         }
+         segment_scanned(s, known, 0);
+     }
+@@ -685,17 +779,43 @@ int64_t avra_engine_store_refreshed(void* p) {
+     return s->fresh.used - before;
+ }
+ 
+-/* Whether this store is the one writer standing: every other segment, the newest taken in first, a dead writer's. */
+-int64_t avra_engine_store_alone(void* p) {
+-    Store* s = p;
+-    avra_engine_store_refreshed(p);
++/* How many segments stand in the directory, whoever made them. */
++static int64_t segments_standing(Store* s) {
++    char segments[1024];
++    snprintf(segments, sizeof segments, "%s/segments", s->dir);
++    DIR* d = opendir(segments);
++    if (!d) return -1;
++    int64_t n = 0;
++    struct dirent* e;
++    while ((e = readdir(d))) {
++        size_t len = strlen(e->d_name);
++        n += len >= 5 && len < NAME && strcmp(e->d_name + len - 4, ".seg") == 0;
++    }
++    closedir(d);
++    return n;
++}
++
++/* Whether every segment standing is one this store knows, as long as when it was last scanned: no other store removes
++   one, so as many as it knows are those. */
++static int unmoved(Store* s) {
++    int64_t known = 0;
++    struct stat st;
+     for (int64_t i = 0; i < s->count; i++) {
+         Segment* g = &s->segments[i];
+-        if (g->own || g->gone) continue;
+-        if (flock(segment_fd(g), LOCK_EX | LOCK_NB) != 0) return 0;
+-        flock(segment_fd(g), LOCK_UN);
++        if (g->gone || g->staged) continue;
++        known++;
++        if (!g->own && (fstat(segment_fd(g), &st) != 0 || st.st_size != g->seen)) return 0;
+     }
+-    return 1;
++    return segments_standing(s) == known;
++}
++
++/* Whether no other store stands open here now: asked, never waited for. */
++int64_t avra_engine_store_stands_alone(void* p) {
++    Store* s = p;
++    if (s->standing < 0) return 0;
++    int alone = stood(s, LOCK_EX | LOCK_NB) == 0;
++    stood(s, LOCK_SH);
++    return alone;
+ }
+ 
+ /* The hash a blob's file is named by, read from its name: 0 where the name is no hash's. */
+@@ -713,28 +833,237 @@ static int named_hash(const char* name, int64_t* high, int64_t* low) {
+     return 1;
+ }
+ 
+-/* Every blob's own file whose hash no standing segment holds, unlinked. Answers how many went. */
+-int64_t avra_engine_store_files_unlinked(void* p) {
+-    Store* s = p;
++/* Whether no record this store knows of (high, low) stands. */
++static int unrecorded(Store* s, int64_t high, int64_t low) {
++    Slot at;
++    return !found(s, high, low, &at) || s->segments[at.segment].gone;
++}
++
++/* The files no record this store knows names, listed to go in turn — what a sweep that died between a segment and its
++   files left among them. A build may be writing one now, so each is looked up again in the hold that takes it. What
++   there is no room to list is left for the next sweep. */
++static void files_going(Store* s) {
+     char blobs[1024];
+     snprintf(blobs, sizeof blobs, "%s/blobs", s->dir);
++    s->going_count = s->going_at = 0;
+     DIR* d = opendir(blobs);
+-    if (!d) return 0;
+-    int64_t gone = 0;
++    if (!d) return;
++    int64_t room = 0;
+     struct dirent* e;
+     while ((e = readdir(d))) {
+         int64_t high, low;
+-        Slot at;
+-        if (!named_hash(e->d_name, &high, &low)) continue;
+-        if (found(s, high, low, &at) && !s->segments[at.segment].gone) continue;
+-        char file[1100];
+-        snprintf(file, sizeof file, "%s/%s", blobs, e->d_name);
+-        if (unlink(file) == 0) gone++;
++        if (!named_hash(e->d_name, &high, &low) || !unrecorded(s, high, low)) continue;
++        if (s->going_count == room) {
++            int64_t more = room ? room * 2 : 1024;
++            char (*grown)[33] = realloc(s->going, (size_t)more * 33);
++            if (!grown) break;
++            s->going = grown;
++            room = more;
++        }
++        memcpy(s->going[s->going_count++], e->d_name, 33);
++    }
++    closedir(d);
++}
++
++/* The most a hold lets go of: segments and files alike. */
++enum { HOLD_MOST = 16 };
++
++/* The doomed segment after `from` that still stands; -1 where none does. */
++static int64_t doomed_after(Store* s, int64_t from) {
++    for (int64_t i = from; i < s->count; i++) if (s->segments[i].doomed && !s->segments[i].gone) return i;
++    return -1;
++}
++
++/* Every copy a sweep that died left staged, gone — never this store's own, which a sweep begun again goes on with: one
++   process sweeps at a time, so none is another living one's. */
++static void staged_removed(Store* s) {
++    char segments[1024], file[1200];
++    snprintf(segments, sizeof segments, "%s/segments", s->dir);
++    DIR* d = opendir(segments);
++    if (!d) return;
++    struct dirent* e;
++    while ((e = readdir(d))) {
++        size_t len = strlen(e->d_name);
++        if (len < 7 || strcmp(e->d_name + len - 7, ".staged") != 0) continue;
++        if (s->copy >= 0 && strncmp(e->d_name, s->segments[s->copy].name, len - 7) == 0) continue;
++        snprintf(file, sizeof file, "%s/%s", segments, e->d_name);
++        unlink(file);
+     }
+     closedir(d);
++}
++
++/* A SWEEP BEGUN: every segment standing now is to go — this store's own among them, so what it wrote goes too unless it
++   is kept — and what this store's reader leased is kept. */
++void avra_engine_store_sweeping(void* p) {
++    Store* s = p;
++    avra_engine_store_refreshed(p);
++    if (s->writer >= 0) {
++        Segment* g = &s->segments[s->writer];
++        flock(segment_fd(g), LOCK_UN);
++        segment_mapped(g);
++        g->seen = g->length;
++        g->own = 0;
++        s->writer = -1;
++    }
++    for (int64_t i = 0; i < s->count; i++) s->segments[i].doomed = !s->segments[i].gone && !s->segments[i].staged;
++    s->swept = s->holds = s->hold_most = s->hold_micros = 0;
++    staged_removed(s);
++    leases_kept(s);
++}
++
++/* What was written again appended whole, and, where it is much, an index that covers it staged: done beside builds, what
++   it replaces standing. -1 where the disk refused it: nothing more goes. */
++static int copy_ready(Store* s) {
++    if (s->copy < 0) return 0;
++    if (s->copied) s->index_ready = 0;
++    if (!s->copy_failed) copies_appended(s);
++    if (s->copy_failed) {
++        char staged[1200];
++        snprintf(staged, sizeof staged, "%s.staged", s->segments[s->copy].path);
++        unlink(staged);
++        return -1;
++    }
++    segment_mapped(&s->segments[s->copy]);
++    if (s->index_ready || s->copy_octets < COPIES_AT) return 0;
++    s->index_ready = index_staged(s) == 0;
++    return s->index_ready ? 0 : -1;
++}
++
++/* The copy put among the segments, and the index that covers it over the old one, at once: no store opens between. */
++static int copy_placed(Store* s) {
++    Segment* g = &s->segments[s->copy];
++    char staged[1200];
++    snprintf(staged, sizeof staged, "%s.staged", g->path);
++    if (rename(staged, g->path) != 0) { s->copy_failed = 1; return -1; }
++    g->staged = g->own = 0;
++    g->seen = g->length;
++    if (s->index_ready) index_placed(s);
++    s->index_ready = 0;
++    s->copy = -1;
++    return 0;
++}
++
++/* Up to `HOLD_MOST` doomed segments, then files, let go: how many. A segment a writer locks stands. */
++static int64_t some_let_go(Store* s) {
++    int64_t gone = 0;
++    for (int64_t i = doomed_after(s, 0); i >= 0 && gone < HOLD_MOST; i = doomed_after(s, i + 1)) {
++        Segment* g = &s->segments[i];
++        if (flock(segment_fd(g), LOCK_EX | LOCK_NB) != 0 || unlink(g->path) != 0) { g->doomed = 0; continue; }
++        g->gone = 1;
++        gone++;
++    }
++    for (; gone < HOLD_MOST && s->going_at < s->going_count; s->going_at++, gone++) {
++        int64_t high, low;
++        if (!named_hash(s->going[s->going_at], &high, &low) || !unrecorded(s, high, low)) continue;
++        char file[1100];
++        snprintf(file, sizeof file, "%s/blobs/%s", s->dir, s->going[s->going_at]);
++        unlink(file);
++    }
+     return gone;
+ }
+ 
++static int64_t micros(void) {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
++}
++
++enum { SWEPT = 0, MORE = 1, STANDS = 2, MOVED = 3, REFUSED = -1 };
++
++/* ONE STEP OF A SWEEP, one hold at most: SWEPT once everything doomed has gone and the index forgets it; MORE where there
++   is more to let go of; STANDS where another store stands open; MOVED where segments were made since this store last took
++   them in — taken in now, to be marked before the next step; STANDS too where one cannot be
++   taken in, since what it records is not known; REFUSED where what is kept could not be written again. */
++int64_t avra_engine_store_swept(void* p) {
++    Store* s = p;
++    if (copy_ready(s) != 0) return REFUSED;
++    if (s->copy < 0 && doomed_after(s, 0) < 0 && !s->going_count) files_going(s);
++    if (s->copy < 0 && doomed_after(s, 0) < 0 && s->going_at == s->going_count) {
++        s->going_count = s->going_at = 0;
++        avra_engine_store_merged(p);
++        return SWEPT;
++    }
++    if (s->standing < 0 || stood(s, LOCK_EX | LOCK_NB) != 0) {
++        if (s->standing >= 0) stood(s, LOCK_SH);
++        return STANDS;
++    }
++    int64_t began = micros(), gone = 0;
++    int still = unmoved(s);
++    if (still && s->copy >= 0) copy_placed(s);
++    else if (still) gone = some_let_go(s);
++    stood(s, LOCK_SH);
++    int64_t took = micros() - began;
++    s->holds++;
++    s->swept += gone;
++    if (gone > s->hold_most) s->hold_most = gone;
++    if (took > s->hold_micros) s->hold_micros = took;
++    if (s->copy_failed) return REFUSED;
++    if (still) return MORE;
++    avra_engine_store_refreshed(p);
++    s->going_count = s->going_at = 0;
++    return unmoved(s) ? MOVED : STANDS;
++}
++
++/* What the last sweep did: 0 how many segments and files went, 1 in how many holds, 2 the most one let go of, 3 how many
++   microseconds the longest took. */
++int64_t avra_engine_store_sweep_told(void* p, int64_t what) {
++    Store* s = p;
++    return what == 0 ? s->swept : what == 1 ? s->holds : what == 2 ? s->hold_most : s->hold_micros;
++}
++
++/* How many files lie here that no record names: what a sweep that died left. Nothing is written. */
++int64_t avra_engine_store_files_stray(void* p) {
++    Store* s = p;
++    char blobs[1024];
++    snprintf(blobs, sizeof blobs, "%s/blobs", s->dir);
++    DIR* d = opendir(blobs);
++    if (!d) return 0;
++    int64_t stray = 0, high, low;
++    struct dirent* e;
++    while ((e = readdir(d))) stray += named_hash(e->d_name, &high, &low) && unrecorded(s, high, low);
++    closedir(d);
++    return stray;
++}
++
++/* A TURN every store here takes to read what a name names and name it anew, one at a time: the lock it is held by, or
++   -1 where it cannot be. */
++int64_t avra_engine_store_turn_taken(void* p) {
++    Store* s = p;
++    char file[1100];
++    snprintf(file, sizeof file, "%s/turn", s->dir);
++    int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++    int r = fd < 0 ? 0 : -1;
++    while (r != 0) r = flock(fd, LOCK_EX) == 0 || errno != EINTR ? 0 : -1;
++    return fd;
++}
++
++void avra_engine_store_turn_ended(int64_t turn) { if (turn >= 0) close((int)turn); }
++
++/* How many big blobs the segments standing record whose file is gone: none in a whole store. Nothing is written. */
++int64_t avra_engine_store_files_lost(void* p) {
++    Store* s = p;
++    Table seen = { 0 };
++    int64_t lost = 0;
++    for (int64_t i = 0; i < s->count; i++) {
++        Segment* g = &s->segments[i];
++        segment_mapped(g);
++        for (int64_t at = 0; g->map && !g->gone && at + HEADER <= g->length;) {
++            int64_t n = word(g->map + at), kind = word(g->map + at + 8);
++            int64_t body = kind == OWN_FILE ? 0 : padded(n), high = word(g->map + at + 16), low = word(g->map + at + 24);
++            if (n < 0 || kind < IN_SEGMENT || kind > SLOTS || at + HEADER + body > g->length) break;
++            if (kind == OWN_FILE && !probe(seen.slots, seen.capacity, high, low)) {
++                table_put(&seen, (Slot){ high, low, i, at });
++                char file[1100];
++                blob_path(s, high, low, file, sizeof file);
++                lost += access(file, F_OK) != 0;
++            }
++            at += HEADER + body;
++        }
++    }
++    free(seen.slots);
++    return lost;
++}
++
+ /* The octets the store's files hold: each standing segment and each blob's own file. */
+ int64_t avra_engine_store_octets(void* p) {
+     Store* s = p;
+@@ -758,31 +1087,14 @@ int64_t avra_engine_store_octets(void* p) {
+ }
+ 
+ /* A LEASE: a reader's hold on blobs it reads by their files, a file of hashes under `leases/`, locked while its reader
+-   lives. A collection keeps what every live lease holds, and the gate makes taking a lease and collecting take turns:
+-   a lease is taken before its blob is read, so a collection either sees it or ends before the blob is looked for. A
+-   lease whose reader died is unlocked, holds nothing, and goes. */
+-
+-/* The gate, locked `how`: -1 where it cannot be opened. */
+-static int gated(Store* s, int how) {
+-    char file[1100];
+-    snprintf(file, sizeof file, "%s/leases/gate", s->dir);
+-    int fd = open(file, O_RDWR | O_CREAT, 0644);
+-    if (fd >= 0) flock(fd, how);
+-    return fd;
+-}
+-
+-static void ungated(int fd) {
+-    if (fd < 0) return;
+-    flock(fd, LOCK_UN);
+-    close(fd);
+-}
++   lives. Its store stands open meanwhile, so no other lets anything go; its own sweep keeps what it leased. A lease whose
++   reader died is unlocked, holds nothing, and goes. */
+ 
+ /* (high, low) held for this store's reader until it is released: 0, or the errno the system refused the lease with. */
+ int64_t avra_engine_store_leased(void* p, int64_t high, int64_t low) {
+     Store* s = p;
+     static int64_t made = 0;
+     held_here(s);
+-    int gate = gated(s, LOCK_SH);
+     if (s->lease < 0) {
+         snprintf(s->lease_path, sizeof s->lease_path, "%s/leases/%d-%lld.lease", s->dir, (int)getpid(), (long long)++made);
+         s->lease = open(s->lease_path, O_RDWR | O_CREAT | O_APPEND, 0644);
+@@ -794,7 +1106,6 @@ int64_t avra_engine_store_leased(void* p, int64_t high, int64_t low) {
+         errno = 0;
+         if (write(s->lease, words, sizeof words) != (ssize_t)sizeof words) fault = errno ? errno : EIO;
+     }
+-    ungated(gate);
+     return fault;
+ }
+ 
+@@ -826,17 +1137,8 @@ static void lease_kept(Store* s, const char* file) {
+     close(fd);
+ }
+ 
+-/* A collection begun: no lease is taken until it ends; this store's own segment retired, so what it wrote goes unless
+-   it is kept anew; and what every live lease holds kept anew. */
+-void avra_engine_store_collecting(void* p) {
+-    Store* s = p;
+-    s->gate = gated(s, LOCK_EX);
+-    if (s->writer >= 0) {
+-        Segment* g = &s->segments[s->writer];
+-        flock(segment_fd(g), LOCK_UN);
+-        g->own = 0;
+-        s->writer = -1;
+-    }
++/* What every live lease holds kept anew, and each dead one let go. */
++static void leases_kept(Store* s) {
+     char leases[1024];
+     snprintf(leases, sizeof leases, "%s/leases", s->dir);
+     DIR* d = opendir(leases);
+@@ -852,13 +1154,6 @@ void avra_engine_store_collecting(void* p) {
+     closedir(d);
+ }
+ 
+-/* The collection ended: leases may be taken again. */
+-void avra_engine_store_collected_ended(void* p) {
+-    Store* s = p;
+-    ungated(s->gate);
+-    s->gate = -1;
+-}
+-
+ /* A MEMORY STORE'S FILES: a directory of its own under the machine's temporary directory, its `owner.lock` locked while
+    its process lives. It goes when the store closes or the process exits, and a store opening one first collects every
+    such directory whose owner is gone. */
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 187c49d6076..bfc1440a380 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -81,8 +81,8 @@ type EngineTrace = {
+ type EngineTraces = { newest: List<EngineTrace> }
+ 
+ impl EngineTraces {
+-    /// The newest trace whose every read still answers what it saw.
+-    fn holding(e: Engine) -> EngineTrace? { self.newest.find(it.reads.all((r) -> e.holds(r))) }
++    /// The newest trace whose every read still answers what it saw, and whose every blob the store holds.
++    fn holding(e: Engine) -> EngineTrace? { self.newest.find((t) -> t.reads.all((r) -> e.holds(r)) && e.unbroken(t)) }
+ 
+     /// These traces with `t` first.
+     fn with(t: EngineTrace) -> EngineTraces { EngineTraces { newest: [t].concat(self.newest.filter(it != t)).take(KEPT_TRACES) } }
+@@ -97,6 +97,8 @@ export type Engine = {
+     id: int = engine_minted(),
+     definitions: Cell<Map<string, EngineDefinition>>,
+     held: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// The blobs kept beside each answer held since this process took it up.
++    beside: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
+     frames: Cell<List<EngineFrame>> = Cell.new([]),
+     done: Cell<List<EngineQuestion>> = Cell.new([]),
+     found: Cell<List<EngineFound>> = Cell.new([]),
+@@ -312,6 +314,7 @@ impl Engine {
+                 )
+         }
+         self.held.put(key, trace.answer)
++        self.beside.put(key, trace.kept)
+         trace.answer
+     }
+ 
+@@ -538,9 +541,25 @@ impl Engine {
+         frame.kept.push(h)
+     }
+ 
++    /// Whether the store holds the answer of `t` and every blob it kept beside it.
++    fn unbroken(t: EngineTrace) -> bool { self.store.contains(t.answer) && t.kept.all((h) -> self.store.contains(h)) }
++
+     /// The blob `h` as a file of its own, for a tool that reads files, leased to this process until `placed_released`; or
+-    /// why it is none.
+-    fn placed(h: EngineHash) -> EnginePlaced { self.store.placed(h) }
++    /// why it is none. Where the store lost it, it is `Unheld`, and every answer naming a blob the store lost is let go: asked
++    /// again, the question that made it makes it again.
++    fn placed(h: EngineHash) -> EnginePlaced {
++        let placing = self.store.placed(h)
++        if placing == EnginePlaced.Unheld { self.lost_let_go() }
++        placing
++    }
++
++    /// Each question held let go that names a blob the store lost: no trace of what is held of it is unbroken.
++    fn lost_let_go() {
++        self
++            .let_go(
++                [k for k, a in self.every_held() if !self.traces_of(k).newest.any((t) -> t.answer == a && self.unbroken(t))],
++            )
++    }
+ 
+     /// How many writes the store could not make: what they kept was answered here and is asked again by the next process.
+     fn unkept() -> int { self.store.unkept() }
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 6fe621ab4d8..3fe434b9e1a 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -5,6 +5,11 @@
+ //! process changed over the one it resumed, resting on that one's base, until the change outgrows a share of it.
+ //! A frontier is a ROOT: each name keeps the frontier last saved under it and the one before, so a revert stays warm,
+ //! and a store that outgrows what it held after its last compaction keeps what those reach and lets go of the rest.
++//! A COMPACTION MARKS BESIDE BUILDS AND LETS GO BETWEEN THEM: what stands is marked while builds run, and what is kept
++//! written again; then a little goes at a time, only while no other store stands open, and whatever a build kept since is
++//! marked before anything more goes. So an answer a kept frontier or a standing build holds never loses a blob it names,
++//! and no build waits for a compaction longer than one such step. An answer whose blob is gone all the same — a file
++//! removed by hand — is let go where it is missed (`placed`), so it is asked again.
+ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.io.{is_dir}
+@@ -35,6 +40,15 @@ type EngineFrontier = {
+ @Encoded
+ type EnginePlacement = { package: string, dir: string }
+ 
++/// The blobs kept beside the answer `answer` of the question known as `key`.
++@Encoded
++type EngineBeside = { key: EngineHash, answer: EngineHash, kept: List<EngineHash> }
++
++/// What the answers a frontier holds kept beside them, named by the frontier's blob: a question's traces are one list for
++/// every program that asks it, so another's may have put this one's out, and what a frontier holds is told by none but it.
++@Encoded
++type EngineBesides = { all: List<EngineBeside> }
++
+ /// Every name a frontier was kept under in a store.
+ @Encoded
+ type EngineFrontiers = { names: List<string> }
+@@ -122,19 +136,13 @@ impl Engine {
+ 
+     /// What this engine holds kept as the frontier `name`, kept by the program at `root`.
+     fn kept_as(name: string, root: string?) {
+-        let now = self.store.kept((self.delta() ?? self.whole()).saved())
++        let frontier = self.delta() ?? self.whole()
++        let now = self.store.kept(frontier.saved())
++        if self.store.named(besides_key(now)) == null { self.besides_kept(now, frontier) }
+         let was = self.store.named(frontier_key(name))
+         if was != null && was != now { self.store.name(previous_key(name), was!) }
+         self.store.name(frontier_key(name), now)
+-        let names = self.frontier_names()
+-        if !names.contains(name) {
+-            self
+-                .store
+-                .name(
+-                    frontiers_key(),
+-                    self.store.kept(EngineFrontiers { names: names.concat([name]) }.saved()),
+-                )
+-        }
++        if !self.frontier_names().contains(name) { self.store.in_turn(() -> self.frontier_listed(name)) }
+         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
+         self
+             .store
+@@ -144,6 +152,18 @@ impl Engine {
+             )
+     }
+ 
++    /// The frontier `name` listed among the store's, beside each already there.
++    fn frontier_listed(name: string) {
++        let names = self.frontier_names()
++        if names.contains(name) { return }
++        self
++            .store
++            .name(
++                frontiers_key(),
++                self.store.kept(EngineFrontiers { names: names.concat([name]) }.saved()),
++            )
++    }
++
+     /// Whether the store holds more than `OUTGROWN` times what it held after its last compaction: a compaction is owed.
+     fn outgrown() -> bool { self.store.octets() > OUTGROWN * self.compacted_octets() }
+ 
+@@ -159,6 +179,32 @@ impl Engine {
+         }
+     }
+ 
++    /// What the answers of `frontier`, kept as the blob `h`, kept beside them, named by it: none where they kept nothing.
++    fn besides_kept(h: EngineHash, frontier: EngineFrontier) {
++        let mine = self.beside.get()
++        let before = by_question(if frontier.base == null { self.laid_besides() } else { [] })
++        let all = [b for e in frontier.held for b in [
++            EngineBeside {
++                key: e.key,
++                answer: e.answer,
++                kept: mine.get(e.key) ?? beside_before(before, e),
++            },
++        ] if !b.kept.is_empty()]
++        if !all.is_empty() { self.store.name(besides_key(h), self.store.kept(EngineBesides { all: all }.saved())) }
++    }
++
++    /// What the answers of the frontier this process resumed kept beside them, as that frontier tells it.
++    fn laid_besides() -> List<EngineBeside> {
++        let blob? = self.laid.get()?.blob else { return [] }
++        self.besides_of(blob)
++    }
++
++    /// What the answers of the frontier kept as the blob `h` alone, its base's apart, kept beside them.
++    fn besides_of(h: EngineHash) -> List<EngineBeside> {
++        let saved? = self.named_blob(besides_key(h)) else { return [] }
++        EngineBesides.from_saved(saved)?.all ?? []
++    }
++
+     /// What this process changed over the frontier it resumed, as a frontier resting on that one: answers that are new
+     /// or moved, readers the base did not know, and the keys let go. None where nothing was resumed, or where the change
+     /// has outgrown a share of its base, so a run of edits is folded into a frontier standing alone.
+@@ -183,37 +229,17 @@ impl Engine {
+     /// Where each package lies, as a frontier keeps it.
+     fn placements() -> List<EnginePlacement> { [EnginePlacement { package: p, dir: d } for p, d in self.places.get()] }
+ 
+-    /// Every blob no kept frontier and nothing this engine holds reaches, let go: each question held keeps only the traces
+-    /// answering what is held of it, and each of those its answer, the blobs it kept, and the questions it read. Answers
+-    /// how many files went, or none where the store does not collect now.
+-    fn compacted() -> int? {
+-        if !self.store.collects() { return null }
+-        let names = self.frontier_names()
+-        let standing = names.filter((n) -> !self.retired(n))
+-        if standing.length < names.length {
+-            self
+-                .store
+-                .name(frontiers_key(), self.store.kept(EngineFrontiers { names: standing }.saved()))
+-        }
+-        let roots = [k for n in standing for k in [frontier_key(n), previous_key(n), keeper_key(n)] if self.store.named(k) != null]
+-        let reached = hashes()
+-        let asked = hashes()
+-        let held = hashes()
+-        for k in self.listing_reached().concat(roots).concat(self.set_inputs.get().values()) { reached.mark(k) }
+-        for k in roots { self.frontier_reached(self.store.named(k)!, reached, asked, held) }
+-        for k, a in self.every_held() { held_marked(k, a, reached, asked, held) }
+-        asked.each((k) -> self.traces_kept(k, held, reached))
+-        asked.freed()
+-        held.freed()
+-        let gone = self.store.collected(reached)
+-        reached.freed()
+-        self
+-            .store
+-            .name(
+-                compacted_key(),
+-                self.store.kept(EngineCompacted { octets: self.store.octets() }.saved()),
+-            )
+-        gone
++    /// Every blob no kept frontier and nothing this engine holds reaches, let go: how many files went, or none where
++    /// another store stands open.
++    fn compacted() -> int? { self.compacting()?.ended() }
++
++    /// A compaction begun, what stands now marked: none where another store stands open, which it would only slow.
++    fn compacting() -> EngineCompaction? {
++        if !self.store.stands_alone() { return null }
++        self.store.sweeping()
++        let begun = EngineCompaction { engine: self }
++        begun.marked()
++        begun
+     }
+ 
+     /// The frontier kept as `h`, read alone and let go: its blob, its base, the questions its readers name and its inputs
+@@ -234,24 +260,43 @@ impl Engine {
+         }
+         for s in f.inputs { reached.mark(s.key) }
+         for e in f.held { held_marked(e.key, e.answer, reached, asked, held) }
++        for b in [h].concat(if base == null { [] } else { [base!] }) { self.besides_reached(b, reached, held) }
+     }
+ 
+-    /// The question known as `key` keeping only its traces that answer what is held of it, and what they reach marked:
+-    /// the question, its traces' name and blob, and each trace's kept blobs and the questions it read.
++    /// What the answers of the frontier kept as the blob `h` kept beside them marked, each still held: the name and the
++    /// blob that tell it, and the blobs.
++    fn besides_reached(h: EngineHash, reached: EngineHashes, held: EngineHashes) {
++        let told? = self.store.named(besides_key(h)) else { return }
++        reached.mark(besides_key(h))
++        reached.mark(told)
++        for b in self.besides_of(h) { if held.has_pair(b.key, b.answer) { for k in b.kept { reached.mark(k) } } }
++    }
++
++    /// What the question known as `key` reaches marked: the question, its traces' name and blob, and, of each trace
++    /// answering what is held of it, the blobs it kept and the questions it read. A trace of an answer nobody holds is
++    /// listed still, and holds no longer once a blob of it goes (`EngineTraces.holding`).
+     fn traces_kept(key: EngineHash, held: EngineHashes, reached: EngineHashes) {
+         reached.mark(key)
+-        let all? = self.kept_traces(key) else { return }
+-        let kept = EngineTraces { newest: all.newest.filter((t) -> held.has_pair(key, t.answer)) }
+-        let blob = self.store.kept(kept.saved())
+-        self.store.name(traces_key(key), blob)
++        let blob? = self.store.named(traces_key(key)) else { return }
+         reached.mark(traces_key(key))
+         reached.mark(blob)
+-        for t in kept.newest {
++        let all? = self.kept_traces(key) else { return }
++        for t in all.newest {
++            if !held.has_pair(key, t.answer) { continue }
+             for h in t.kept { reached.mark(h) }
+             for r in t.reads { reached.mark(r.question) }
+         }
+     }
+ 
++    /// Whether the traces of the question known as `key` are other than those marked in `reached`.
++    fn traces_moved(key: EngineHash, reached: EngineHashes) -> bool {
++        let blob? = self.store.named(traces_key(key)) else { return false }
++        !reached.has(blob)
++    }
++
++    /// The name of every frontier a compaction keeps, the one before it and its keeper, where the store names one.
++    fn compaction_roots() -> List<EngineHash> { [k for n in self.frontier_names() if !self.retired(n) for k in [frontier_key(n), previous_key(n), keeper_key(n)] if self.store.named(k) != null] }
++
+     /// The store's list of frontier names, as it reaches: its name and its blob, where one is kept.
+     fn listing_reached() -> List<EngineHash> {
+         let listing? = self.store.named(frontiers_key()) else { return [] }
+@@ -330,6 +375,7 @@ impl Engine {
+         let delta? = EngineFrontier.viewed_as(root).ok() else { return null }
+         for k in delta.gone { self.unlaid.put(k, true) }
+         for h in delta.held { self.held.put(h.key, h.answer) }
++        for b in self.besides_of(blob) { self.beside.put(b.key, b.kept) }
+         for r in delta.readers { for b in r.by { self.reader_learned(r.read, b) } }
+         laid.with_blob(base!)
+     }
+@@ -375,9 +421,91 @@ impl Engine {
+     }
+ }
+ 
++/// A COMPACTION OF AN ENGINE'S STORE: every hash reached, every question whose traces are marked, each pair of a question
++/// and an answer held of it, and each root marked with what it named then.
++export type EngineCompaction = {
++    engine: Engine,
++    reached: EngineHashes = hashes(),
++    asked: EngineHashes = hashes(),
++    held: EngineHashes = hashes(),
++    roots: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++}
++
++impl EngineCompaction {
++    /// What no mark reaches let go, a step at a time, and how many files went; none where another store stands open: asked
++    /// again, it goes on from where it stopped. Ended once, it is asked nothing more.
++    fn ended() -> int? {
++        let e = self.engine
++        while true {
++            match e.store.swept() {
++                .Done(gone) -> {
++                    for set in [self.reached, self.asked, self.held] { set.freed() }
++                    e
++                        .store
++                        .name(
++                            compacted_key(),
++                            e.store.kept(EngineCompacted { octets: e.store.octets() }.saved()),
++                        )
++                    return gone
++                },
++                .Stands -> { return null },
++                .Moved -> self.marked(),
++                .More -> { continue },
++            }
++        }
++        null
++    }
++
++    /// What every root reaches as it stands now marked, and kept through the sweep: each root that named otherwise when last marked, read; each
++    /// question it holds that was not asked before, and each whose traces moved since, its traces read.
++    fn marked() {
++        let e = self.engine
++        let fresh = hashes()
++        for k in e.listing_reached().concat(e.set_inputs.get().values()) { self.reached.mark(k) }
++        for k in e.compaction_roots() {
++            let now = e.store.named(k)!
++            if self.roots.get().get(k) == now { continue }
++            self.roots.put(k, now)
++            self.reached.mark(k)
++            e.frontier_reached(now, self.reached, fresh, self.held)
++        }
++        for k, a in e.every_held() { held_marked(k, a, self.reached, fresh, self.held) }
++        self
++            .asked
++            .each(
++                (k) -> { if e.traces_moved(k, self.reached) { e.traces_kept(k, self.held, self.reached) } },
++            )
++        fresh
++            .each(
++                (k) -> {
++                    e.traces_kept(k, self.held, self.reached)
++                    self.asked.mark(k)
++                },
++            )
++        fresh.freed()
++        e.store.kept_through(self.reached)
++    }
++}
++
+ /// How many times what it held after its last compaction a store holds before it is compacted again.
+ const OUTGROWN: int = 2
+ 
++/// The name what the answers of the frontier kept as the blob `h` kept beside them is told under.
++fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes()) }
++
++/// Each of `all` by its question.
++fn by_question(all: List<EngineBeside>) -> Map<EngineHash, EngineBeside> {
++    mut out: Map<EngineHash, EngineBeside> = {}
++    for b in all { out.set(b.key, b) }
++    out
++}
++
++/// What `before` tells the answer held as `e` kept beside it: nothing where it tells of another answer.
++fn beside_before(before: Map<EngineHash, EngineBeside>, e: EngineHeld) -> List<EngineHash> {
++    let b? = before.get(e.key) else { return [] }
++    if b.answer == e.answer { b.kept } else { [] }
++}
++
+ fn frontier_key(name: string) -> EngineHash { hash("laid frontier ${name}".bytes()) }
+ 
+ /// The frontier `root` read where it lies: its answers and its readers, each found by halving.
+diff --git a/packages/std-engine/src/store/disk.av b/packages/std-engine/src/store/disk.av
+index d2c0399d742..ea722730699 100644
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -9,7 +9,7 @@ use @std.meta.{sealed}
+ /// The store in a directory on disk, and `aside`, what it holds in this process where the disk refused a write: answered
+ /// here, kept nowhere, and counted in `unkept`. A name of a blob held aside is held aside too: the disk names only what
+ /// it holds, so no other process reads a name with nothing behind it. `confirmed` holds each hash this process has seen
+-/// kept here, answered from memory until a collection or another writer's segments could move it.
++/// kept here, answered from memory until a collection or another writer's segments could move it, or one is missed.
+ @sealed
+ export type EngineDiskStore = {
+     at: ptr,
+@@ -32,6 +32,10 @@ export fn disk_store(dir: EnginePath) -> EngineDiskStore {
+     }
+ }
+ 
++/// What a sweep did: how many segments and files went, in how many holds, the most one let go of, and how long the longest
++/// was, in microseconds.
++export type EngineSweepTold = { gone: int, holds: int, most: int, micros: int }
++
+ /// A blob this many octets or longer lies in a file of its own.
+ const BIG_BLOB: int = 65536
+ 
+@@ -97,30 +101,50 @@ impl EngineStore for EngineDiskStore {
+         self.confirmed.set({})
+     }
+ 
++    fn in_turn(body: fn()) {
++        let turn = avra_engine_store_turn_taken(self.live())
++        defer avra_engine_store_turn_ended(turn)
++        self.refreshed()
++        body()
++    }
++
+     fn placed(h: EngineHash) -> EnginePlaced {
+         if self.aside.blob(h) != null { return self.aside.placed(h) }
+         let refused = self.lease_refused(h)
+         if refused != null { return EnginePlaced.Unleased(refused!) }
+         let placing = avra_engine_store_placed(self.live(), h.high, h.low)
+-        if placing == UNHELD { return EnginePlaced.Unheld }
++        if placing == UNHELD {
++            self.confirmed.set({})
++            return EnginePlaced.Unheld
++        }
+         if placing < 0 { return EnginePlaced.Unwritten }
+         EnginePlaced.At(EnginePath("${self.dir.of}/blobs/${h.spelled()}"))
+     }
+ 
+-    fn collects() -> bool { avra_engine_store_alone(self.live()) == 1 }
++    fn stands_alone() -> bool { avra_engine_store_stands_alone(self.live()) == 1 }
++
++    fn sweeping() {
++        self.confirmed.set({})
++        avra_engine_store_sweeping(self.live())
++    }
++
++    fn kept_through(keep: EngineHashes) { keep.each((h) -> { let _ = avra_engine_store_kept_anew(self.live(), h.high, h.low) }) }
+ 
+-    /// What `keep` names and what every live lease holds written again into a segment of this store's own — the one it
+-    /// wrote in retired, so what it wrote goes too unless kept — every dead writer's segment unlinked, the index merged,
+-    /// and every blob's file no standing segment holds unlinked: answers how many segments and files went.
+-    fn collected(keep: EngineHashes) -> int {
++    /// Where what is kept cannot be written again nothing more goes, and the job stops, saying so.
++    fn swept() -> EngineSwept {
+         self.confirmed.set({})
+-        avra_engine_store_collecting(self.live())
+-        keep.each((h) -> { let _ = avra_engine_store_kept_anew(self.live(), h.high, h.low) })
+-        let gone = avra_engine_store_dead_unlinked(self.live())
+-        self.merged()
+-        let files = avra_engine_store_files_unlinked(self.live())
+-        avra_engine_store_collected_ended(self.live())
+-        gone + files
++        match avra_engine_store_swept(self.live()) {
++            0 -> EngineSwept.Done(self.sweep_told().gone),
++            1 -> EngineSwept.More,
++            2 -> EngineSwept.Stands,
++            3 -> EngineSwept.Moved,
++            _ -> {
++                avra_trap(
++                    "the store at `${self.dir.of}` could not write again what it keeps, so it let go of nothing more",
++                )
++                EngineSwept.Stands
++            },
++        }
+     }
+ 
+     fn leased(h: EngineHash) -> bool { self.lease_refused(h) == null }
+@@ -141,6 +165,28 @@ impl EngineStore for EngineDiskStore {
+ }
+ 
+ impl EngineDiskStore {
++    /// What the last sweep did.
++    fn sweep_told() -> EngineSweepTold {
++        let told = [avra_engine_store_sweep_told(self.live(), what) for what in 0..4]
++        EngineSweepTold { gone: told[0], holds: told[1], most: told[2], micros: told[3] }
++    }
++
++    /// A sweep whole: everything but what `keep` names let go, and how many files went; none where another store stands
++    /// open.
++    fn collected(keep: EngineHashes) -> int? {
++        self.sweeping()
++        self.kept_through(keep)
++        while true {
++            match self.swept() {
++                .Done(gone) -> { return gone },
++                .Stands -> { return null },
++                .Moved -> self.kept_through(keep),
++                .More -> { continue },
++            }
++        }
++        null
++    }
++
+     /// Why the system refused to hold `h` for this store's reader; none where it holds it.
+     fn lease_refused(h: EngineHash) -> string? {
+         let fault = avra_engine_store_leased(self.live(), h.high, h.low)
+@@ -175,6 +221,12 @@ impl EngineDiskStore {
+     /// until the process ends, or held by another.
+     fn job_taken() -> bool { avra_engine_store_job_taken(self.live()) == 1 }
+ 
++    /// How many blobs the store records whose file is gone: none in a whole store. Nothing is written.
++    fn lost_files() -> int { avra_engine_store_files_lost(self.live()) }
++
++    /// How many files lie in the store that no record names: what a sweep that died left, for the next to let go of.
++    fn stray_files() -> int { avra_engine_store_files_stray(self.live()) }
++
+     /// How many hashes the store found or wrote past its index.
+     fn fresh() -> int { avra_engine_store_fresh_count(self.live()) }
+ 
+@@ -212,11 +264,14 @@ extern fn avra_engine_store_got_length() -> int
+ extern fn avra_engine_store_contains(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_placed(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_kept_anew(s: ptr, high: int, low: int) -> int
+-extern fn avra_engine_store_dead_unlinked(s: ptr) -> int
+-extern fn avra_engine_store_alone(s: ptr) -> int
+-extern fn avra_engine_store_files_unlinked(s: ptr) -> int
+-extern fn avra_engine_store_collecting(s: ptr)
+-extern fn avra_engine_store_collected_ended(s: ptr)
++extern fn avra_engine_store_stands_alone(s: ptr) -> int
++extern fn avra_engine_store_sweeping(s: ptr)
++extern fn avra_engine_store_swept(s: ptr) -> int
++extern fn avra_engine_store_sweep_told(s: ptr, what: int) -> int
++extern fn avra_engine_store_files_lost(s: ptr) -> int
++extern fn avra_engine_store_files_stray(s: ptr) -> int
++extern fn avra_engine_store_turn_taken(s: ptr) -> int
++extern fn avra_engine_store_turn_ended(turn: int)
+ extern fn avra_engine_store_leased(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_released(s: ptr)
+ extern fn avra_engine_store_octets(s: ptr) -> int
+diff --git a/packages/std-engine/src/store/store.av b/packages/std-engine/src/store/store.av
+index 7f0cbae0351..28693c9c7e4 100644
+--- a/packages/std-engine/src/store/store.av
++++ b/packages/std-engine/src/store/store.av
+@@ -32,6 +32,10 @@ export trait EngineStore {
+     /// `key` names `value`, from now on.
+     fn name(key: EngineHash, value: EngineHash)
+ 
++    /// `body` run while no other store runs one here, what every other named before taken in: how a name is read and named
++    /// anew with nobody's naming lost between.
++    fn in_turn(body: fn())
++
+     /// This process was forked: what it writes from now on is its own.
+     fn forked()
+ 
+@@ -42,13 +46,17 @@ export trait EngineStore {
+     /// until it is released; or why it lies in none.
+     fn placed(h: EngineHash) -> EnginePlaced
+ 
+-    /// Whether letting go of what nothing names here is sound now: this store is the one writer standing, so no other
+-    /// holds what nothing here names, and a store held in memory never needs to, going with its process.
+-    fn collects() -> bool
++    /// Whether no other store stands open here now. Never of a store held in memory, which goes with its process.
++    fn stands_alone() -> bool
++
++    /// A sweep begun: all that stands here now is to go, but what `kept_through` keeps.
++    fn sweeping()
++
++    /// What `keep` names kept through the sweep, written again where what holds it is to go.
++    fn kept_through(keep: EngineHashes)
+ 
+-    /// Everything but what `keep` names and what a reader leased let go, asked only where the store collects; answers how
+-    /// many files went.
+-    fn collected(keep: EngineHashes) -> int
++    /// One step of the sweep, which lets go of a little while no other store stands open, and waits for none.
++    fn swept() -> EngineSwept
+ 
+     /// `h` held for this store's reader, whoever collects, until it is released: taken before the blob is read by its
+     /// file, so a reader handing that file to a tool never loses it mid-read; whether the hold was written.
+@@ -78,6 +86,19 @@ export trait EngineStore {
+     fn unkept() -> int
+ }
+ 
++/// What a step of a sweep came to.
++export enum EngineSwept {
++    /// All that was to go has gone: how many files.
++    Done(gone: int)
++    /// There is more to let go of.
++    More
++    /// Another store stands open, and nothing went.
++    Stands
++    /// Another store wrote since the last step, and nothing went: what it wrote is taken in, to be kept through or not
++    /// before the next.
++    Moved
++}
++
+ /// Where a blob lies as a file of its own.
+ export enum EnginePlaced {
+     /// The blob's file.
+@@ -147,6 +168,8 @@ impl EngineStore for EngineMemoryStore {
+ 
+     fn name(key: EngineHash, value: EngineHash) { self.names.put(key.spelled(), value) }
+ 
++    fn in_turn(body: fn()) { body() }
++
+     fn forked() {}
+ 
+     fn refreshed() {}
+@@ -168,16 +191,13 @@ impl EngineStore for EngineMemoryStore {
+         self.dir.set(null)
+     }
+ 
+-    fn collects() -> bool { false }
++    fn stands_alone() -> bool { false }
+ 
+-    fn collected(keep: EngineHashes) -> int {
+-        mut named: Map<string, bool> = {}
+-        for h in keep.listed() { named.set(h.spelled(), true) }
+-        let before = self.blobs.get().length + self.names.get().length
+-        self.blobs.set(self.blobs.get().filter((e) -> named.has(e.key)))
+-        self.names.set(self.names.get().filter((e) -> named.has(e.key)))
+-        before - self.blobs.get().length - self.names.get().length
+-    }
++    fn sweeping() {}
++
++    fn kept_through(_keep: EngineHashes) {}
++
++    fn swept() -> EngineSwept { EngineSwept.Stands }
+ 
+     fn octets() -> int { self.blobs.get().values().fold(0, (n, b) -> n + b.length) }
+ 
+diff --git a/packages/std-engine/src/tests/compaction_spec.av b/packages/std-engine/src/tests/compaction_spec.av
+index 12d97c35ef7..ebe87a9cddf 100644
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -2,9 +2,9 @@
+ // of the rest, a blob a question kept beside its answer among it. Each "process" is a fresh engine over one store.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+-use @std.engine.hash.{EngineHash}
+-use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+-use @std.io.{exists, list_dir, make_dirs, removed_tree, this_process, write_text}
++use @std.engine.hash.{EngineHash, EngineHashes, hashes}
++use @std.engine.store.{EngineDiskStore, EnginePath, EnginePlaced, disk_store}
++use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
+ use @std.test.{Answer, facts, same}
+ use @std.time.{now_ms}
+ 
+@@ -85,7 +85,11 @@ fn ran_kept(dir: EnginePath, name: string, root: string?, words: string, compact
+ }
+ 
+ /// Whether a store opened anew in `dir` holds the blob `h` whole.
+-fn holds(dir: EnginePath, h: EngineHash) -> bool { disk_store(dir).blob(h)?.length == 100000 }
++fn holds(dir: EnginePath, h: EngineHash) -> bool {
++    let store = disk_store(dir)
++    defer store.closed()
++    store.blob(h)?.length == 100000
++}
+ 
+ /// How many blobs lie in files of their own in the store in `dir`.
+ fn files(dir: EnginePath) -> int {
+@@ -201,7 +205,7 @@ spec "compaction — what the kept frontiers reach" {
+             },
+         )
+     }
+-    then "a compaction while a reader leases a blob, as a link reads its objects, leaves that blob's file; released, it goes" {
++    then "while a reader stands that leased a blob, as a link reads its objects, nothing is collected; closed, the blob goes" {
+         in_dir(
+             "leased",
+             (dir) -> {
+@@ -213,12 +217,11 @@ spec "compaction — what the kept frontiers reach" {
+                 e.kept_frontier("w")
+                 let during = e.compacted()
+                 let read = "${holds(dir, object)} ${files(dir)}"
+-                linker.released()
++                linker.closed()
+                 let after = e.compacted()
+                 store.closed()
+-                linker.closed()
+                 same(
+-                    "${during != null} ${read} ${after != null} ${holds(dir, object)} ${files(dir)}",
++                    "${during == null} ${read} ${after != null} ${holds(dir, object)} ${files(dir)}",
+                     "true true 1 true false 0",
+                 )
+             },
+@@ -264,4 +267,256 @@ spec "compaction — what the kept frontiers reach" {
+             },
+         )
+     }
++    then "a build that runs whole while a compaction marks loses nothing: the next works nothing out" {
++        in_dir(
++            "beside",
++            (dir) -> {
++                let first = ran(dir, "a")
++                let store = disk_store(dir)
++                let job = Engine.opened(store, definitions()).compacting()!
++                let beside = ran(dir, "bb")
++                let went = job.ended()
++                store.closed()
++                let next = ran(dir, "bb")
++                same(
++                    "${went != null} ${holds(dir, first.blob)} ${holds(dir, beside.blob)} ${next.worked} ${lost(dir)}",
++                    "true true true false 0",
++                )
++            },
++        )
++    }
++    then "three builds while a compaction marks: the last two stand, what the first two frontiers alone held goes" {
++        in_dir(
++            "beside_three",
++            (dir) -> {
++                let first = ran(dir, "a")
++                let store = disk_store(dir)
++                let job = Engine.opened(store, definitions()).compacting()!
++                let worlds = [ran(dir, "bb").blob, ran(dir, "ccc").blob, ran(dir, "dddd").blob]
++                let _ = job.ended()
++                let again = job.engine.compacted()
++                store.closed()
++                same(
++                    "${again != null} ${holds(dir, first.blob)} ${worlds.map((h) -> "${holds(dir, h)}").join(" ")} ${lost(dir)}",
++                    "true false false true true 0",
++                )
++            },
++        )
++    }
++    then "a compaction lets go of nothing while a build stands, though it wrote nothing; asked again once it closed, it does" {
++        in_dir(
++            "standing_reader",
++            (dir) -> {
++                let first = ran(dir, "a")
++                let _ = ran(dir, "bb")
++                let _ = ran(dir, "ccc")
++                let store = disk_store(dir)
++                let job = Engine.opened(store, definitions()).compacting()!
++                let reader = disk_store(dir)
++                let during = job.ended()
++                let read = reader.blob(first.blob)?.length
++                reader.closed()
++                let after = job.ended()
++                store.closed()
++                same(
++                    "${during == null} ${read ?? 0} ${after != null} ${holds(dir, first.blob)}",
++                    "true 100000 true false",
++                )
++            },
++        )
++    }
++    then "what another store wrote once a sweep began stands, its file too, though nothing names it" {
++        in_dir(
++            "unknown",
++            (dir) -> {
++                let old = ran(dir, "a")
++                let collector = disk_store(dir)
++                collector.sweeping()
++                let newer = disk_store(dir)
++                let h = newer.kept(octets(5))
++                newer.closed()
++                let steps = stepped(collector)
++                collector.closed()
++                same(
++                    "${steps[0]} ${steps.last()!} ${holds(dir, h)} ${holds(dir, old.blob)} ${lost(dir)}",
++                    "moved done true false 0",
++                )
++            },
++        )
++    }
++    then "what a store already writing as a sweep begins writes after is taken in before anything goes" {
++        in_dir(
++            "grown",
++            (dir) -> {
++                let _ = ran(dir, "a")
++                let writer = disk_store(dir)
++                let _ = writer.kept(octets(5))
++                let collector = disk_store(dir)
++                collector.sweeping()
++                let late = writer.kept(octets(6))
++                writer.closed()
++                let first = collector.swept()
++                collector.kept_through(hashes_of([late]))
++                let _ = stepped(collector)
++                collector.closed()
++                same("${first is .Moved} ${holds(dir, late)} ${lost(dir)}", "true true 0")
++            },
++        )
++    }
++    then "two programs at once, each with its own answer to one question, both keep what their answers name" {
++        in_dir(
++            "named",
++            (dir) -> {
++                let stores = [disk_store(dir), disk_store(dir)]
++                let engines = [Engine.opened(s, definitions()) for s in stores]
++                let blobs = [named_world(e, "w${i}") for i, e in engines]
++                for s in stores { s.closed() }
++                let store = disk_store(dir)
++                let went = Engine.opened(store, definitions()).compacted()
++                store.closed()
++                same(
++                    "${went != null} ${blobs.map((h) -> "${holds(dir, h)}").join(" ")}",
++                    "true true true",
++                )
++            },
++        )
++    }
++    then "a file no record names, as a sweep that died leaves it, is counted, and the next sweep takes it" {
++        in_dir(
++            "stray",
++            (dir) -> {
++                let made = ran(dir, "a")
++                let _ = write_text("${dir.of}/blobs/00000000000000010000000000000002", "left")
++                let store = disk_store(dir)
++                let before = store.stray_files()
++                let _ = Engine.opened(store, definitions()).compacted()
++                let after = store.stray_files()
++                store.closed()
++                same("${before} ${after} ${files(dir)} ${holds(dir, made.blob)}", "1 0 1 true")
++            },
++        )
++    }
++    then "where a segment cannot be read, nothing goes and the sweep stops" {
++        in_dir(
++            "unread",
++            (dir) -> {
++                let made = ran(dir, "a")
++                let _ = make_dirs("${dir.of}/segments/unread.seg")
++                let store = disk_store(dir)
++                store.sweeping()
++                let steps = stepped(store)
++                store.closed()
++                same("${steps.join(" ")} ${holds(dir, made.blob)}", "stands true")
++            },
++        )
++    }
++    then "a step lets go of sixteen things at most, so a store that opens waits for no more" {
++        in_dir(
++            "bounded",
++            (dir) -> {
++                for n in 0..50 {
++                    let s = disk_store(dir)
++                    let _ = s.kept(octets(n + 1))
++                    s.closed()
++                }
++                let collector = disk_store(dir)
++                let gone = collector.collected(hashes())
++                let told = collector.sweep_told()
++                collector.closed()
++                same("${gone ?? -1} ${told.most} ${told.holds} ${files(dir)}", "100 16 8 0")
++            },
++        )
++    }
++    then "a build between any two steps of a sweep keeps its world, and the next works nothing out" {
++        in_dir(
++            "between",
++            (dir) -> {
++                for n in 0..20 { let _ = ran(dir, ["a" for _k in 0..n + 1].join("")) }
++                let store = disk_store(dir)
++                let job = Engine.opened(store, definitions()).compacting()!
++                let seen: Cell<List<string>> = Cell.new([])
++                mut words = "b"
++                while seen.get().length < 6 {
++                    words = words + "b"
++                    let made = ran(dir, words)
++                    let _ = store.swept()
++                    job.marked()
++                    let _ = store.swept()
++                    seen.push("${holds(dir, made.blob)} ${ran(dir, words).worked} ${lost(dir)}")
++                }
++                let went = job.ended()
++                store.closed()
++                let next = ran(dir, words)
++                same(
++                    "${seen.get().distinct().join(", ")}; ${went != null} ${next.worked} ${holds(dir, next.blob)} ${lost(dir)}",
++                    "true false 0; true false true 0",
++                )
++            },
++        )
++    }
++    then "a blob whose file is gone is made again by the question that names it, whether a trace tells of it or a held answer does" {
++        in_dir(
++            "healed",
++            (dir) -> {
++                let made = ran(dir, "a")
++                let _ = remove("${dir.of}/blobs/${made.blob.spelled()}")
++                let broken = lost(dir)
++                let store = disk_store(dir)
++                let e = Engine.opened(store, definitions())
++                e.resumed("w")
++                e.set(source(), Words { words: "a" }.saved())
++                let traced = World.from_saved(e.asked(world()))!.blob
++                let healed = e.placed(traced) is .At
++                let _ = remove("${dir.of}/blobs/${traced.spelled()}")
++                let missed = e.placed(traced) == EnginePlaced.Unheld
++                let again = World.from_saved(e.asked(world()))!.blob
++                let found = e.placed(again) is .At
++                e.kept_frontier("w")
++                store.closed()
++                same(
++                    "${broken} ${healed} ${missed} ${e.ran_count(definitions()[1])} ${found} ${lost(dir)} ${ran(dir, "a").worked}",
++                    "1 true true 2 true 0 false",
++                )
++            },
++        )
++    }
++}
++
++/// How many blobs the store in `dir` records whose file is gone.
++fn lost(dir: EnginePath) -> int {
++    let store = disk_store(dir)
++    defer store.closed()
++    store.lost_files()
++}
++
++/// What each step of the sweep `store` began came to, to its end.
++fn stepped(store: EngineDiskStore) -> List<string> {
++    mut out: List<string> = []
++    while out.last() != "done" && out.last() != "stands" {
++        out
++            .push(
++                match store.swept() {
++                    .Done(_) -> "done",
++                    .More -> "more",
++                    .Stands -> "stands",
++                    .Moved -> "moved",
++                },
++            )
++    }
++    out
++}
++
++/// The world `e` makes of a source of its own, its frontier kept as `name`.
++fn named_world(e: Engine, name: string) -> EngineHash {
++    e.set(source(), Words { words: name.replace("w0", "longer") }.saved())
++    let blob = World.from_saved(e.asked(world()))!.blob
++    e.kept_frontier(name)
++    blob
++}
++
++/// A set holding each of `all`.
++fn hashes_of(all: List<EngineHash>) -> EngineHashes {
++    let set = hashes()
++    for h in all { set.mark(h) }
++    set
+ }
+diff --git a/packages/std-engine/src/tests/store_spec.av b/packages/std-engine/src/tests/store_spec.av
+index 08557bb7f45..61a7e33b2e1 100644
+--- a/packages/std-engine/src/tests/store_spec.av
++++ b/packages/std-engine/src/tests/store_spec.av
+@@ -265,7 +265,7 @@ spec "store — blobs by their hash" {
+             },
+         )
+     }
+-    then "disk: collection keeps what it's told, and a store opened before still reads the rest" {
++    then "disk: collection keeps what it's told, and nothing goes while a store opened before stands, reading the rest" {
+         in_dir(
+             "collect",
+             (dir) -> {
+@@ -275,14 +275,18 @@ spec "store — blobs by their hash" {
+                 writer.closed()
+                 let reader = disk_store(dir)
+                 let _ = reader.blob(hash(octets(11)))
+-                let gone = disk_store(dir).collected(hashes_of([kept]))
++                let collector = disk_store(dir)
++                let during = collector.collected(hashes_of([kept]))
++                let read = holds(reader, octets(11))
++                reader.closed()
++                let gone = collector.collected(hashes_of([kept]))
+                 let after = disk_store(dir)
+                 facts(
+                     {
++                        "nothing went while it stood": during == null && read,
+                         "a dead segment went": gone == 1,
+                         "the kept blob stands": holds(after, octets(10)),
+                         "the rest is gone": after.blob(hash(octets(11))) == null,
+-                        "a store opened before still reads it": holds(reader, octets(11)),
+                     },
+                 )
+             },
+@@ -343,7 +347,7 @@ spec "store — blobs by their hash" {
+                 let _ = collector.blob(first)
+                 let grown = [writer.kept(octets(2000 + n)) for n in 0..100]
+                 writer.closed()
+-                let alone = collector.collects()
++                let alone = collector.stands_alone()
+                 let _ = collector.collected(hashes_of([first].concat(grown)))
+                 let after = disk_store(dir)
+                 facts(

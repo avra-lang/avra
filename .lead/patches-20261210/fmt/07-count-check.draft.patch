@@ -1,0 +1,1575 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index 221938f..638a3db 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -17,7 +17,15 @@ use @std.native.{host_kept_words, units_kept, unreached_dropped}
+ use @std.path.{joined_path}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{ProgramUnit, codes_object, hash_fns, home_objects, objects_ahead, unit_object}
++use objects.{
++    ProgramUnit,
++    codes_object,
++    count_faults,
++    hash_fns,
++    home_objects,
++    objects_ahead,
++    unit_object,
++}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -126,6 +134,8 @@ fn standing_image(package: string) -> EngineLocation { EnginePlace.Package(packa
+ /// What an image of `package`'s program is linked from: its parts, each package's C and words, and the runtime.
+ fn image_ask(package: string, kind: LinkKind) -> Result<LinkAsk, ImageRefusal> {
+     let parts = image_parts(package)?
++    let faults = count_faults(package, parts.entry, parts.homes)
++    if !faults.is_empty() { fail ImageRefusal.Stopped(faults_said(faults)) }
+     let build = EnginePlace.Package(package).at(BUILD)
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+@@ -147,6 +157,11 @@ fn image_ask(package: string, kind: LinkKind) -> Result<LinkAsk, ImageRefusal> {
+     )
+ }
+ 
++/// What a build says of bodies whose counts are placed wrong: the compiler's own defect, never the source's.
++fn faults_said(faults: List<string>) -> string {
++    "internal compiler error: ${faults.length} counts are placed wrong\n${faults.join("\n")}"
++}
++
+ /// The program's units but its entry, a line each, in the order it reaches them: what a build says it linked.
+ fn units_listed(units: List<LinkUnit>) -> string { units.take(units.length - 1).map(it.name + "\n").join("") }
+ 
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index 2c6f707..bca7b09 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -23,6 +23,8 @@ use @std.native.{
+     emitter,
+     memory,
+     object_of_bitcode,
++    placed_faults,
++    switched,
+     writes_no_cell,
+ }
+ use @std.path.{joined_path}
+@@ -185,6 +187,26 @@ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+     object_of(module_of(u))
+ }
+ 
++/// Whether a build reads each body's counts a second time.
++@input
++fn counts_read() -> bool { switched("AVRA_SOUND_CHECK", false) }
++
++/// Every count the memory pass places wrong in the units the files `homes` of that program link, and in its entry; none
++/// where the environment does not ask.
++export fn count_faults(package: string, entry: string, homes: List<AvraPackageFile>) -> List<string> {
++    if !counts_read() { return [] }
++    [u for h in homes for u in units_in(package, entry, h)]
++        .concat([ProgramUnit { package: package, entry: entry, at: null }])
++        .flat_map((u) -> unit_count_faults(u))
++}
++
++/// The counts placed wrong in the body of `u`.
++@question
++fn unit_count_faults(u: ProgramUnit) -> List<string> {
++    let l = module_of(u).lowered
++    placed_faults(if u.at == null { l.entry } else { l.fns[0] }, l.fns).map(it.told())
++}
++
+ /// The object of the module `m`, its bitcode compiled where no other module wrote the same.
+ fn object_of(m: UnitModule) -> Result<UnitObject, string> {
+     let made_by = emission()
+diff --git a/packages/std-native/src/memory.av b/packages/std-native/src/memory.av
+index 5407fa0..b00f4fe 100644
+--- a/packages/std-native/src/memory.av
++++ b/packages/std-native/src/memory.av
+@@ -147,7 +147,7 @@ fn consuming_seats(seats: int, marks: List<SeatMark>) -> List<Reg> {
+ /// Every body's own marks, by its SYMBOL — a name a caller never
+ /// declared (a runtime row, an unresolved `.CallPtr` target) simply
+ /// answers no marks, which every seat there already reads as plain.
+-fn marks_by_name(fns: List<Body>) -> Map<string, List<SeatMark>> {
++export fn marks_by_name(fns: List<Body>) -> Map<string, List<SeatMark>> {
+     mut out: Map<string, List<SeatMark>> = {}
+     for b in fns { out.set(b.name, b.marks) }
+     out
+@@ -160,7 +160,7 @@ fn loaded_dst(i: Ins) -> Reg? {
+ /// THE REGISTERS THAT HOLD THE BINARY'S OWN DATA — a string constant, a settled
+ /// aggregate's address. The runtime never counts an immortal box, so a retain
+ /// or a release of one is a call that does nothing, and neither is placed.
+-fn immortal_regs(count: int, ins: List<Ins>) -> List<bool> {
++export fn immortal_regs(count: int, ins: List<Ins>) -> List<bool> {
+     mut out = [false for j in 0..count]
+     for i in ins {
+         let d: Reg? = immortal_dst(i)
+@@ -867,9 +867,9 @@ fn cell_roots(defs: List<int>, ins: List<Ins>, r: Reg) -> List<Reg> {
+ 
+ /// THE BRACKETS, by what each does to the nesting: one OPENS a region, one
+ /// CLOSES it, and one TURNS it — ends a region's part and begins the next.
+-fn opens(i: Ins) -> bool { i is .ScopeEnter || i is .Cleanup || i is .IfStart || i is .SwitchStart || i is .LoopStart }
++export fn opens(i: Ins) -> bool { i is .ScopeEnter || i is .Cleanup || i is .IfStart || i is .SwitchStart || i is .LoopStart }
+ 
+-fn closes(i: Ins) -> bool { i is .ScopeExit || i is .RegionEnd || i is .LoopEnd }
++export fn closes(i: Ins) -> bool { i is .ScopeExit || i is .RegionEnd || i is .LoopEnd }
+ 
+ fn turns(i: Ins) -> bool { i is .ArmEnd || i is .LoopCond }
+ 
+@@ -1808,7 +1808,7 @@ impl Lives {
+ /// `consumed` into a fn value's type — features/checks.av's `fn_fits`
+ /// says why), so it answers plain for every seat; so does an absent
+ /// name (a runtime row, an unresolved target).
+-fn callee_marks(by_name: Map<string, List<SeatMark>>, i: Ins) -> List<SeatMark> {
++export fn callee_marks(by_name: Map<string, List<SeatMark>>, i: Ins) -> List<SeatMark> {
+     match i { .Call(_, callee, _) -> by_name.get(callee) ?? [], rest -> [] }
+ }
+ 
+@@ -1877,7 +1877,7 @@ fn next_exits(ins: List<Ins>) -> List<int> {
+ }
+ 
+ /// THE LAST INSTRUCTION READING each register; -1 for one never read.
+-fn last_reads(count: int, ins: List<Ins>) -> List<int> {
++export fn last_reads(count: int, ins: List<Ins>) -> List<int> {
+     mut out = [-1 for j in 0..count]
+     for at, i in ins {
+         for r in reads_of(i) { out.set(r.index, at) }
+@@ -1928,7 +1928,7 @@ fn deaths_folded(twins: List<bool>, ins: List<Ins>, rides: Rides, deaths: List<i
+ }
+ 
+ /// THE INSTRUCTION DEFINING each register; -1 for a param.
+-fn def_sites(count: int, ins: List<Ins>) -> List<int> {
++export fn def_sites(count: int, ins: List<Ins>) -> List<int> {
+     mut out = [-1 for j in 0..count]
+     for at, i in ins {
+         let d: Reg? = dst_of(i)
+diff --git a/packages/std-native/src/soundness.av b/packages/std-native/src/soundness.av
+new file mode 100644
+index 0000000..629c3f4
+--- /dev/null
++++ b/packages/std-native/src/soundness.av
+@@ -0,0 +1,890 @@
++//! A SECOND READING OF WHAT THE MEMORY PASS PLACED. From a body's instructions alone it counts the references each
++//! register holds on every path, and says where the count cannot be right: a read of what was given up, a box nobody
++//! gives up, a region whose arms disagree, a view handed where its box may be emptied, a write into a box another still
++//! holds. It asks nothing of why the pass placed what it did; the one thing it is handed is the seats a callee consumes.
++use @std.ir.{
++    Ins,
++    Layout,
++    Reg,
++    dst_of,
++    lent_args,
++    owned_dst,
++    reads_of,
++    rt_lends,
++    rt_owns,
++    rt_writes,
++    same_reg,
++}
++use memory.{callee_marks, closes, def_sites, immortal_regs, last_reads, marks_by_name, opens}
++use native.{Body, SeatMark, consumed_mark}
++
++/// What a count cannot be.
++export enum MemoryLaw {
++    /// A register is read after its last reference was given up.
++    ReadReleased
++    /// A register that holds no reference of this body's gives one up.
++    ReleasesUnowned
++    /// A region's arms leave a register held on one path and given up on another.
++    ArmsDisagree
++    /// A view is handed to a call that may empty the box it looks into.
++    ViewUnheld
++    /// A box is held where its scope ends, and nothing gives it up.
++    Leaked
++    /// A cell is emptied with no load of it to take its reference.
++    ForgetUntaken
++    /// A cell, or a view of it, is read while it stands emptied.
++    ReadEmptied(slot: Reg)
++    /// An arm yields a register it holds no reference to.
++    YieldsUncounted
++    /// A row writes a box in place that nothing opened for writing.
++    WritesUnopened(row: string)
++}
++
++/// One count that cannot be right: the register `reg` of the body `name`, at its instruction `at`.
++export type MemoryFault = { name: string, at: int, reg: Reg, law: MemoryLaw }
++
++impl MemoryFault {
++    fn told() -> string {
++        let r = "r${self.reg.index}"
++        let here = "in `${self.name}`, instruction ${self.at}"
++        match self.law {
++            .ReadReleased -> "${here} reads ${r} after it was released",
++            .ReleasesUnowned -> "${here} releases ${r}, which holds no reference of this body's",
++            .ArmsDisagree -> "${here} ends a region that leaves ${r} released on one arm and held on another",
++            .ViewUnheld -> "${here} hands ${r}, a view holding no reference, to a call that may empty its box",
++            .Leaked -> "${here} ends the scope of ${r}, a box nothing released",
++            .ForgetUntaken -> "${here} empties the cell ${r} with no load of it to take its reference",
++            .ReadEmptied(slot) -> "${here} reads ${r} from the cell r${slot.index} while it stands emptied",
++            .YieldsUncounted -> "${here} yields ${r} holding no reference of its own",
++            .WritesUnopened(row) -> "${here} hands ${r} to `${row}`, which writes it in place, and nothing opened it for writing",
++        }
++    }
++}
++
++/// What is wrong in `b`, its memory instructions placed, its calls naming the bodies of `among`.
++export fn placed_faults(b: Body, among: List<Body>) -> List<MemoryFault> { body_faults(b, marks_by_name(among)) }
++
++fn at_fault(facts: WalkFacts, law: MemoryLaw, at: int, r: Reg) -> MemoryFault {
++    MemoryFault { name: facts.name, at: at, reg: r, law: law }
++}
++
++fn body_faults(b: Body, by_name: Map<string, List<SeatMark>>) -> List<MemoryFault> {
++    let n = b.layouts.length
++    let immortal = immortal_regs(n, b.ins)
++    let consuming = [consumed_mark(b.marks, j) for j in 0..b.seats.length]
++    let facts = WalkFacts {
++        layouts: b.layouts,
++        ins: b.ins,
++        name: b.name,
++        immortal: immortal,
++        owning: owning_table(b.layouts, immortal, b.ins, consuming),
++        defs: def_sites(n, b.ins),
++        handed: handed_table(n, b.ins),
++        last: last_reads(n, b.ins),
++        by_name: by_name,
++    }
++    // a body that ends in no terminal answers by its last register, so what it leaves held is not judged
++    walk(facts, 0, b.ins.length, fresh_sim(n, consuming), null, ends_in_terminal(b.ins)).faults
++}
++
++fn ends_in_terminal(ins: List<Ins>) -> bool {
++    !ins.is_empty() && (ins.last()! is .RetVal || ins.last()! is .Ret || ins.last()! is .FnExit)
++}
++
++// ── Facts read once, never re-derived mid-walk ──────────────────────
++
++/// The read-only facts a walk needs: the body's own instructions and
++/// register types, which registers the binary owns outright (never
++/// retained, never released), which are OWNING definitions (a fresh
++/// box — never a param, a view, or immortal data), and where each
++/// register is DEFINED (-1 for a param).
++type WalkFacts = { layouts: List<Layout>, ins: List<Ins>, name: string, immortal: List<bool>, owning: List<bool>, defs: List<int>, handed: List<int>, last: List<int>, by_name: Map<string, List<SeatMark>> }
++
++/// The register `ins[at]` defines with a reference of its own: a counted box the binary does not hold. A row's answer is one
++/// where its row says so, and a load's only where the next instruction retains it: one read bare rides its cell.
++fn owning_def(ins: List<Ins>, at: int, layouts: List<Layout>, immortal: List<bool>) -> Reg? {
++    let i = ins[at]
++    let dst? = owned_dst(i) else { return null }
++    if immortal[dst.index] || !layouts[dst.index].counted() { return null }
++    match i {
++        .CallRt(_, callee, _) if !rt_owns(callee) -> null,
++        .Load(_, _) -> if retained_next(ins, at, dst) { dst } else { null },
++        rest -> dst,
++    }
++}
++
++/// Whether the next instruction retains `dst`, as the pass places a load's own reference.
++fn retained_next(ins: List<Ins>, at: int, dst: Reg) -> bool {
++    at + 1 < ins.length && is_retain_of(ins[at + 1], dst)
++}
++
++/// Whether what `ins[at]` defines has no reference but the one the retain after it takes: a load reads its cell's, and a pack
++/// names its part's. Every other owning definition brings one, and a retain after it is a second.
++fn defers_to_retain(ins: List<Ins>, at: int) -> bool {
++    match ins[at] { .Load(_, _) or .Pack(_, _) -> true, rest -> false }
++}
++
++fn is_retain_of(i: Ins, dst: Reg) -> bool {
++    match i { .Retain(r) -> same_reg(r, dst), rest -> false }
++}
++
++fn owning_table(
++    layouts: List<Layout>,
++    immortal: List<bool>,
++    ins: List<Ins>,
++    owned_params: List<bool>,
++) -> List<bool> {
++    mut out = [j < owned_params.length && owned_params[j] for j in 0..layouts.length]
++    for at, step in ins {
++        let od: Reg? = owning_def(ins, at, layouts, immortal)
++        if od != null { out.set(od!.index, true) }
++    }
++    out
++}
++
++// ── The proof carried forward through the walk ──────────────────────
++
++/// How many references of this body's each register holds: an owning definition starts at 1, all else at 0, what the caller
++/// or a cell holds being no count of this body's. A retain adds one and a release takes one, whichever arm each stands in.
++type Sim = { refs: List<int> }
++
++/// The starting count: 0 for everything this body itself will mint,
++/// 1 for a consuming param — its birth reference already stands,
++/// handed over by the caller before instruction 0 ever runs.
++fn fresh_sim(count: int, owned_params: List<bool>) -> Sim {
++    Sim { refs: [if j < owned_params.length && owned_params[j] { 1 } else { 0 } for j in 0..count] }
++}
++
++/// One span's walk, and what it found — `diverges` when the span
++/// left through an early exit, so nothing after it on this path ever
++/// runs (a region's OTHER arms still might).
++type Walked = { sim: Sim, faults: List<MemoryFault>, diverges: bool }
++
++/// The instructions `[lo, hi)`, one span. `escaping` is the register it hands up, whose reference is its receiver's to give up.
++/// `check_end` is whether the body ends where this walk knows it does; where it does not, no span of it is held to what it
++/// leaves. `outer` is what the spans around it hold: an early exit gives all of it up at the site.
++fn walk(
++    facts: WalkFacts,
++    lo: int,
++    hi: int,
++    sim0: Sim,
++    escaping: Reg?,
++    check_end: bool = true,
++    outer: List<Reg> = [],
++) -> Walked {
++    mut sim = sim0
++    mut faults: List<MemoryFault> = []
++    mut born: List<Reg> = []
++    mut diverges = false
++    mut i = lo
++    while i < hi && !diverges {
++        let step = facts.ins[i]
++        faults = faults.concat(dead_read_faults(facts, sim, i, step))
++        let od: Reg? = owning_def(facts.ins, i, facts.layouts, facts.immortal)
++        if od != null {
++            // the retain after a load or a pack is the one reference it has
++            let o = od!
++            if !(defers_to_retain(facts.ins, i) && retained_next(facts.ins, i, o)) { sim.refs.set(o.index, 1) }
++            born.push(o)
++        }
++        let stepped = dispatch(facts, sim, born, i, step, check_end, outer)
++        sim = stepped.sim
++        faults = faults.concat(stepped.faults)
++        born = stepped.born
++        diverges = stepped.diverges
++        i = stepped.next
++    }
++    if !diverges && check_end {
++        faults = faults.concat(leak_faults(facts, sim, born, escaping, hi))
++    }
++    Walked { sim: sim, faults: faults, diverges: diverges }
++}
++
++/// One instruction's OWN effect on the walk — every register-reading
++/// or -defining shape but the generic "define, maybe own" step
++/// `walk` already applied above; a registry, spelled in full (no
++/// instruction's handling silently falls to another's).
++type Stepped = { sim: Sim, faults: List<MemoryFault>, born: List<Reg>, diverges: bool, next: int }
++
++fn dispatch(
++    facts: WalkFacts,
++    sim0: Sim,
++    born0: List<Reg>,
++    i: int,
++    step: Ins,
++    check_end: bool,
++    outer: List<Reg>,
++) -> Stepped {
++    mut sim = sim0
++    mut born = born0
++    match step {
++        .Retain(r) -> {
++            sim.refs.set(r.index, sim.refs[r.index] + 1)
++            stepped(sim, born, i + 1)
++        },
++        .Release(rs) -> {
++            mut over: List<MemoryFault> = []
++            for r in rs {
++                let before = sim.refs[r.index]
++                sim.refs.set(r.index, before - 1)
++                if !facts.owning[r.index] && before <= 0 { over.push(at_fault(facts, MemoryLaw.ReleasesUnowned, i, r)) }
++            }
++            Stepped { sim: sim, faults: over, born: born, diverges: false, next: i + 1 }
++        },
++        .CallRt(_, callee, args) -> {
++            let unopened = unopened_writes(facts, i, callee, args)
++            if is_reusing_twin(callee) && !args.is_empty() { sim.refs.set(args[0].index, 0) }
++            spoken(sim, born, i + 1, unopened)
++        },
++        .CallRtVoid(callee, args) -> {
++            let unopened = unopened_writes(facts, i, callee, args)
++            if is_moving_twin(callee) && !args.is_empty() { sim.refs.set(args.last()!.index, 0) }
++            if callee != cell_forget_row || args.is_empty() { return spoken(sim, born, i + 1, unopened) }
++            // A FORGET MOVES THE CELL'S REFERENCE to the load that takes it:
++            // that load owns from here, and the cell reads empty until a store.
++            let slot = args[0]
++            let emptied = emptied_reads(facts, i, slot)
++            let h? = taker(facts.ins, i, slot) else {
++                return Stepped {
++                    sim: sim,
++                    faults: [at_fault(facts, MemoryLaw.ForgetUntaken, i, slot)]
++                        .concat(emptied)
++                        .concat(unopened),
++                    born: born,
++                    diverges: false,
++                    next: i + 1,
++                }
++            }
++            sim.refs.set(h.index, sim.refs[h.index] + 1)
++            born.push(h)
++            Stepped {
++                sim: sim,
++                faults: emptied.concat(unopened),
++                born: born,
++                diverges: false,
++                next: i + 1,
++            }
++        },
++        // A STORE MOVES what dies there (its LAST read, owning —
++        // the memory pass never retains a value that dies at its own
++        // store) or the memory pass retains the cell its OWN independent
++        // reference first — the same hand-off the region merge pays
++        // for, one step over: a `Retain` immediately before a Store
++        // mints the cell's reference, and this walk never tracks a
++        // cell's own count, so the reference it just gained must
++        // leave `src`'s here, or a later read of `src` past this
++        // point (there always is one — a value that dies here moves
++        // instead) finds a credit that already belongs to the cell.
++        .Store(_, src) -> {
++            if counted(facts, src) {
++                if facts.owning[src.index] && facts.last[src.index] <= i {
++                    sim.refs.set(src.index, 0)
++                } else {
++                    sim.refs.set(src.index, sim.refs[src.index] - 1)
++                }
++            }
++            stepped(sim, born, i + 1)
++        },
++        // A CONSUMING SEAT is a sink exactly like a `.Store`
++        // above: the argument's own last read MOVES (its count forced
++        // to exactly 0, the memory pass's own `disowns`), and anything else
++        // was retained FIRST — a generic `.Retain` this walk already
++        // credited — so the count nets back by one, leaving this
++        // body's own claim on it unchanged and the fresh reference
++        // spent entirely on the callee.
++        .Call(_, _, args) or .CallPtr(_, _, args) -> {
++            let cargs = lent_args(step)
++            let unheld = [view_protection(facts, sim, i, cargs, ar) for ar in cargs].flatten()
++            let marks = callee_marks(facts.by_name, step)
++            for j, ar in cargs {
++                if consumed_mark(marks, j) && counted(facts, ar) {
++                    if facts.owning[ar.index] && dies_here(facts, ar, i) { sim.refs.set(ar.index, 0) } else { sim.refs.set(ar.index, sim.refs[ar.index] - 1) }
++                }
++            }
++            Stepped { sim: sim, faults: unheld, born: born, diverges: false, next: i + 1 }
++        },
++        .ScopeEnter(_) -> {
++            let close_at = scope_close(facts.ins, i)
++            let gives = scope_gives(facts.ins[close_at])
++            let w = walk(facts, i + 1, close_at, sim, gives, check_end, outer.concat(born))
++            if gives != null && facts.owning[gives!.index] { born.push(gives!) }
++            Stepped {
++                sim: w.sim,
++                faults: w.faults,
++                born: born,
++                diverges: w.diverges,
++                next: close_at + 1,
++            }
++        },
++        // A CLEANUP REGION is entered by an unwind alone: its body is proved on its
++        // own, and the path past it stands as it was.
++        .Cleanup(_) -> {
++            let close_at = scope_close(facts.ins, i)
++            let w = walk(facts, i + 1, close_at, sim, null, check_end, outer.concat(born))
++            Stepped { sim: sim, faults: w.faults, born: born, diverges: false, next: close_at + 1 }
++        },
++        .IfStart(_) or .SwitchStart(_, _) -> {
++            let arms = region_arms(facts.ins, i)
++            let last_arm = arms.last()!
++            let raw = [walk(facts, a.lo, a.hi, sim, a.gives, check_end, outer.concat(born)) for a in arms]
++            let mints = owning_def(facts.ins, last_arm.hi, facts.layouts, facts.immortal) != null
++            let uncounted = if mints { [uncounted_yield(facts, arms[k], w) for k, w in raw].flatten() } else { [] }
++            let m = merged_region(
++                facts,
++                i,
++                last_arm.hi,
++                sim,
++                [yielded(w, arms[k].gives) for k, w in raw],
++            )
++            if m.gives != null { born.push(m.gives!) }
++            Stepped {
++                sim: m.sim,
++                faults: uncounted.concat(m.faults),
++                born: born,
++                diverges: m.diverges,
++                next: last_arm.hi + 1,
++            }
++        },
++        // THE BODY IS ITS OWN SPAN: a `break` ends its path and never the
++        // loop's, so control stands past `LoopEnd` as the condition
++        // left it — a turn settles everything it opened.
++        .LoopStart -> {
++            let bounds = loop_bounds(facts.ins, i)
++            let held = outer.concat(born)
++            let cond = walk(facts, i + 1, bounds.cond_at, sim, null, check_end, held)
++            let body = walk(
++                facts,
++                bounds.cond_at + 1,
++                bounds.end_at,
++                cond.sim,
++                null,
++                check_end,
++                held,
++            )
++            Stepped {
++                sim: cond.sim,
++                faults: cond.faults.concat(body.faults),
++                born: born,
++                diverges: cond.diverges,
++                next: bounds.end_at + 1,
++            }
++        },
++        .FnExit(gives) or .RetVal(gives) -> exited(facts, sim, outer.concat(born), gives, i),
++        // an early end of a turn: this span's own births settle here, and
++        // nothing after it on this path runs
++        .LoopJump(_, _) -> exited(facts, sim, born, null, i),
++        .Ret(_) -> exited(facts, sim, outer.concat(born), null, i),
++        // Closers, and the loop's own turn: consumed by the opener
++        // that matched them above — reached here only under a
++        // malformed bracket, where doing nothing is the safe answer.
++        // Every other shape is a plain define-or-read step, already
++        // covered by `walk`'s own generic pass.
++        .ScopeExit(_) or .ArmEnd(_) or .RegionEnd(_, _) or .LoopCond(_) or .LoopEnd or .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Extract(_, _, _) or .Load(_, _) or .Alloca(_) or .FrameBox(_, _) or .Pack(_, _) -> stepped(sim, born, i + 1),
++    }
++}
++
++/// A step that speaks `faults`, this path still open.
++fn spoken(sim: Sim, born: List<Reg>, next: int, faults: List<MemoryFault>) -> Stepped {
++    Stepped { sim: sim, faults: faults, born: born, diverges: false, next: next }
++}
++
++/// The common step: the proof carried as it stands, nothing spoken,
++/// this path still open.
++fn stepped(sim: Sim, born: List<Reg>, next: int) -> Stepped {
++    Stepped { sim: sim, faults: [], born: born, diverges: false, next: next }
++}
++
++/// An exit — early (`FnExit`) or the body's own tail (`RetVal`,
++/// `Ret`): every span open at this point owes its leak check right
++/// here, and nothing on this path runs again.
++fn exited(facts: WalkFacts, sim: Sim, born: List<Reg>, gives: Reg?, i: int) -> Stepped {
++    Stepped {
++        sim: sim,
++        faults: leak_faults(facts, sim, born, gives, i),
++        born: born,
++        diverges: true,
++        next: i + 1,
++    }
++}
++
++/// Every register `step` reads, checked against the proof carried in
++/// — an OWNING register whose refs already reached zero has no
++/// honest reader left, Retain and Release included (a SECOND Release
++/// is a read of a fully-released register by exactly this rule). A
++/// BORROWED register (a param, a view) rides a reference this body
++/// never counted from zero, so a read of it is never flagged here —
++/// `Release`'s own handling is where an over-release of one is
++/// caught, since reaching zero is its ordinary resting state.
++/// ONE RETAIN IS EXEMPT: the birth credit `walk` itself defers to it
++/// (see `walk`'s own comment) reads its register at the deferred
++/// zero on purpose — refusing that read would refuse the very shape
++/// the deferral exists to allow. Every other Retain, and every
++/// Release, answers for itself at whatever `sim` already holds.
++fn dead_read_faults(facts: WalkFacts, sim: Sim, at: int, step: Ins) -> List<MemoryFault> {
++    if birth_retain(facts, at, step) { return [] }
++    [dead_read_fault(facts, sim, at, r) for r in reads_of(step)].flatten()
++}
++
++fn dead_read_fault(facts: WalkFacts, sim: Sim, at: int, r: Reg) -> List<MemoryFault> {
++    if owns_at(facts, r, at) && sim.refs[r.index] <= 0 { [at_fault(facts, MemoryLaw.ReadReleased, at, r)] } else { [] }
++}
++
++/// Whether `step` is the ONE Retain a birth at `at - 1` defers its
++/// credit to — a Load that outlives its cell, a managed Pack (PACK
++/// IS IDENTITY, always retained) — any owning definition whose very
++/// next instruction retains its own destination. `walk` credits the
++/// birth to THIS retain rather than to the definition, so this
++/// retain's read of a still-zero register is the credit arriving,
++/// not a use after release.
++fn birth_retain(facts: WalkFacts, at: int, step: Ins) -> bool {
++    match step {
++        .Retain(r) -> at > 0 &&
++            defers_to_retain(facts.ins, at - 1) &&
++            births(owning_def(facts.ins, at - 1, facts.layouts, facts.immortal), r),
++        rest -> false,
++    }
++}
++
++fn births(od: Reg?, r: Reg) -> bool {
++    od != null && same_reg(od!, r)
++}
++
++/// `last_read`'s stricter twin, for a call whose OWN argument list
++/// may read `r` more than once (`f(ar, ar)` with two owned seats) —
++/// the memory pass's `Lives.dies_at` requires exactly ONE read at `at`
++/// itself before either occurrence may move; `last_read` alone
++/// cannot see a second one riding beside it in the same instruction.
++fn dies_here(facts: WalkFacts, r: Reg, at: int) -> bool {
++    facts.last[r.index] <= at && [x for x in reads_of(facts.ins[at]) if same_reg(x, r)].length == 1
++}
++
++/// Every register `born` in a span, still alive when it closes —
++/// released, transferred, or answered on every path out is the whole
++/// of the owning contract; `escaping` is the one register this close
++/// hands upward; its debt is not this span's to pay.
++fn leak_faults(facts: WalkFacts, sim: Sim, born: List<Reg>, escaping: Reg?, at: int) -> List<
++    MemoryFault,
++> {
++    [leak_fault(facts, sim, at, r) for r in born if !kept(r, escaping)].flatten()
++}
++
++fn kept(r: Reg, escaping: Reg?) -> bool {
++    escaping != null && same_reg(r, escaping!)
++}
++
++fn leak_fault(facts: WalkFacts, sim: Sim, at: int, r: Reg) -> List<MemoryFault> {
++    if sim.refs[r.index] <= 0 { [] } else { [at_fault(facts, MemoryLaw.Leaked, at, r)] }
++}
++
++// ── A forgotten cell: its reference moved to a load ─────────────────
++
++/// The row that empties a cell without releasing what it held.
++const cell_forget_row: string = "avra_cell_forget"
++
++/// Whether `r` owns a reference at `at`: an owning definition, or a
++/// load a forget before `at` handed its cell's reference.
++fn owns_at(facts: WalkFacts, r: Reg, at: int) -> bool {
++    facts.owning[r.index] || facts.handed[r.index] >= 0 && facts.handed[r.index] < at
++}
++
++/// For each register, the forget that hands it its cell's reference;
++/// -1 for every other.
++fn handed_table(count: int, ins: List<Ins>) -> List<int> {
++    mut out = [0 - 1 for i in 0..count]
++    for at, step in ins {
++        let slot? = forgotten(step) else { continue }
++        let h? = taker(ins, at, slot) else { continue }
++        out.set(h.index, at)
++    }
++    out
++}
++
++/// The slot a forget empties.
++fn forgotten(i: Ins) -> Reg? {
++    match i {
++        .CallRtVoid(callee, args) if callee == cell_forget_row && !args.is_empty() -> args[0],
++        rest -> null,
++    }
++}
++
++/// THE LOAD A FORGET HANDS ITS CELL'S REFERENCE TO: the last load of
++/// `slot` before `at` with no store to it between.
++fn taker(ins: List<Ins>, at: int, slot: Reg) -> Reg? {
++    let filled: int = [k for k in 0..at if refills(ins[k], slot)].last() ?? 0 - 1
++    let k? = [k for k in 0..at if k > filled && loads_slot(ins[k], slot)].last() else { return null }
++    dst_of(ins[k])
++}
++
++fn loads_slot(i: Ins, slot: Reg) -> bool {
++    match i { .Load(_, s) -> same_reg(s, slot), rest -> false }
++}
++
++/// AN EMPTIED CELL IS READ BY NOTHING until a store refills it: every
++/// read, on any path after the forget at `at`, of the slot itself or
++/// of a register riding an earlier load of it other than the taker.
++/// An arm's siblings are other paths, never after it; settling the
++/// cell at an exit reads an empty one harmlessly.
++fn emptied_reads(facts: WalkFacts, at: int, slot: Reg) -> List<MemoryFault> {
++    let h: Reg? = taker(facts.ins, at, slot)
++    mut out: List<MemoryFault> = []
++    mut depth = 0
++    mut j = at + 1
++    while j < facts.ins.length {
++        let step = facts.ins[j]
++        if refills(step, slot) || depth <= 0 && leaves_path(step) { return out }
++        if depth == 0 && step is .ArmEnd {
++            j = region_end_after(facts.ins, j)
++            depth = 0 - 1
++        } else {
++            if opens(step) { depth = depth + 1 } else if closes(step) { depth = depth - 1 }
++            if !settles_cell(step, slot) {
++                out = out
++                    .concat(
++                        [at_fault(facts, MemoryLaw.ReadEmptied(slot), j, r) for r in reads_of(step) if stale(facts, r, slot, h, at)],
++                    )
++            }
++        }
++        j = j + 1
++    }
++    out
++}
++
++/// Whether `r`, read after the forget at `at`, reads the emptied
++/// cell: the slot itself, or a register riding a load of it made
++/// before the forget — never one that earned its own reference
++/// (retained at the load), never the taker `h`.
++fn stale(facts: WalkFacts, r: Reg, slot: Reg, h: Reg?, at: int) -> bool {
++    if same_reg(r, slot) { return true }
++    let d = facts.defs[r.index]
++    if d < 0 || d > at { return false }
++    match facts.ins[d] {
++        .Load(_, s) -> same_reg(s, slot) && !facts.owning[r.index] && !(h != null && same_reg(h!, r)),
++        step -> {
++            let src? = view_source(step) else { return false }
++            stale(facts, src, slot, h, at)
++        },
++    }
++}
++
++fn refills(i: Ins, slot: Reg) -> bool {
++    match i { .Store(c, _) -> same_reg(c, slot), rest -> false }
++}
++
++/// The row an exit settles a cell with — an empty one releases nothing.
++fn settles_cell(i: Ins, slot: Reg) -> bool {
++    match i {
++        .CallRtVoid(callee, args) -> callee == "avra_cell_release" && args.any(same_reg(it, slot)),
++        rest -> false,
++    }
++}
++
++/// A turn that leaves the forget's own path: a loop's turn or jump,
++/// or the body's exit.
++fn leaves_path(i: Ins) -> bool {
++    i is .LoopEnd || i is .LoopCond || i is .LoopJump || i is .Ret || i is .RetVal || i is .FnExit
++}
++
++/// The `RegionEnd` closing the region whose arm ends at `arm_end`.
++fn region_end_after(ins: List<Ins>, arm_end: int) -> int {
++    mut depth = 0
++    mut i = arm_end + 1
++    while i < ins.length {
++        let step = ins[i]
++        if depth == 0 && step is .RegionEnd { return i }
++        if opens(step) { depth = depth + 1 } else if closes(step) { depth = depth - 1 }
++        i = i + 1
++    }
++    i
++}
++
++/// A YIELD HANDS THE REGION ONE REFERENCE: an arm that reaches the
++/// merge yielding a managed register it holds no reference to leaves
++/// the region's fresh answer counting a reference nobody minted.
++fn uncounted_yield(facts: WalkFacts, a: ArmSpan, w: Walked) -> List<MemoryFault> {
++    let g = a.gives
++    if w.diverges || g.index < 0 || facts.immortal[g.index] || !counted(facts, g) { return [] }
++    if w.sim.refs[g.index] > 0 { [] } else { [at_fault(facts, MemoryLaw.YieldsUncounted, a.hi, g)] }
++}
++
++// ── Regions: fork per arm, merge on the way out ─────────────────────
++
++/// One arm of an `IfStart`/`SwitchStart` region: its body `[lo, hi)`
++/// and the register it yields at `hi` (an `ArmEnd`, or the region's
++/// own `RegionEnd` for the last arm).
++type ArmSpan = { lo: int, hi: int, gives: Reg }
++
++fn region_arms(ins: List<Ins>, open_at: int) -> List<ArmSpan> {
++    mut arms: List<ArmSpan> = []
++    mut lo = open_at + 1
++    mut depth = 0
++    mut i = open_at + 1
++    while true {
++        let step = ins[i]
++        if depth == 0 && (step is .ArmEnd || step is .RegionEnd) {
++            arms.push(ArmSpan { lo: lo, hi: i, gives: turn_gives(step) })
++            if step is .RegionEnd { break }
++            lo = i + 1
++        } else if opens(step) {
++            depth = depth + 1
++        } else if closes(step) {
++            depth = depth - 1
++        }
++        i = i + 1
++    }
++    arms
++}
++
++fn turn_gives(i: Ins) -> Reg {
++    match i { .ArmEnd(gives) or .RegionEnd(_, gives) -> gives, rest -> Reg { index: 0 - 1 } }
++}
++
++/// The matching `ScopeExit` for a `ScopeEnter` at `open_at`.
++fn scope_close(ins: List<Ins>, open_at: int) -> int {
++    mut depth = 0
++    mut i = open_at + 1
++    while true {
++        let step = ins[i]
++        if depth == 0 && step is .ScopeExit { break }
++        if opens(step) {
++            depth = depth + 1
++        } else if closes(step) {
++            depth = depth - 1
++        }
++        i = i + 1
++    }
++    i
++}
++
++fn scope_gives(i: Ins) -> Reg? {
++    match i { .ScopeExit(gives) -> gives, rest -> null }
++}
++
++/// A loop's own `LoopCond` and `LoopEnd`, at `LoopStart`'s own
++/// nesting — the condition's span runs `[open_at+1, cond_at)`, and
++/// the body follows it in the SAME enclosing span (the memory pass settles
++/// the condition's own scope at every `LoopCond`; the body is
++/// whatever block it opens for itself).
++type LoopBounds = { cond_at: int, end_at: int }
++
++fn loop_bounds(ins: List<Ins>, open_at: int) -> LoopBounds {
++    mut depth = 0
++    mut i = open_at + 1
++    mut cond_at = 0 - 1
++    while true {
++        let step = ins[i]
++        if depth == 0 && step is .LoopEnd { break }
++        if depth == 0 && step is .LoopCond && cond_at < 0 {
++            cond_at = i
++        } else if opens(step) {
++            depth = depth + 1
++        } else if closes(step) {
++            depth = depth - 1
++        }
++        i = i + 1
++    }
++    LoopBounds { cond_at: cond_at, end_at: i }
++}
++
++/// A region's own ending proof: every arm merged (`Walked`'s shape),
++/// plus the fresh register `RegionEnd` itself mints — `null` when the
++/// region answers nothing managed, the one case its caller (`dispatch`)
++/// still owes `born`.
++type Merged = { sim: Sim, faults: List<MemoryFault>, diverges: bool, gives: Reg? }
++
++/// An arm's own OUTPUT, adjusted for what its yield SPENT: `RegionEnd`
++/// mints a genuinely FRESH register for the region's own answer
++/// (unlike `ScopeExit`, which has no `dst` at all — the same
++/// register just changes owner) — and the memory pass's `moved_out` pays
++/// for that mint with its OWN `Retain` on `gives` when the arm does
++/// not already own it. Reading `gives`'s ending refs as-is after that
++/// would count the SAME one reference twice: once toward `gives`
++/// itself (which a later release outside the region still owes) and
++/// once toward the fresh register `owning_def` seeds at `RegionEnd`.
++/// One `Retain` minted one reference; crediting `gives` for it here,
++/// before the merge ever sees it, is what keeps it to one.
++fn yielded(w: Walked, gives: Reg) -> Walked {
++    if w.diverges { return w }
++    mut sim = w.sim
++    sim.refs.set(gives.index, sim.refs[gives.index] - 1)
++    w with { sim: sim }
++}
++
++/// Every arm's ending proof, merged: a register alive BEFORE the
++/// region (defined strictly before `open_at` — a param included, its
++/// `defs` index -1 always qualifying) must leave every arm ALIVE or
++/// leave every arm RESOLVED, or the region itself is where the two
++/// paths stopped agreeing on that — never the exact count, which an
++/// arm is free to carry a different LOCAL credit toward (one path's
++/// own extra `Retain`, matched outside the region the same way on
++/// every path that takes it). An arm that diverged (an early exit)
++/// never reaches the join and is excluded rather than guessed at;
++/// diverging on every arm makes the region itself diverge. Agreeing
++/// alive keeps the LARGEST refs among the arms — the reading that
++/// asks the least of a Release still to come, never the one that
++/// reports an over-release a real one of the other arms would not.
++fn merged_region(facts: WalkFacts, open_at: int, region_end_at: int, sim0: Sim, walks: List<Walked>) -> Merged {
++    mut faults = [w.faults for w in walks].flatten()
++    let live = [w for w in walks if !w.diverges]
++    if live.is_empty() {
++        return Merged { sim: sim0, faults: faults, diverges: true, gives: null }
++    }
++    let n = sim0.refs.length
++    mut merged: Sim = live.first()!.sim
++    for r in 0..n {
++        if facts.defs[r] < open_at {
++            let states = [w.sim.refs[r] > 0 for w in live]
++            if states.any(it != states[0]) {
++                faults
++                    .push(at_fault(facts, MemoryLaw.ArmsDisagree, region_end_at, Reg { index: r }))
++                merged.refs.set(r, 0)
++            } else if states[0] {
++                merged.refs.set(r, largest([w.sim.refs[r] for w in live]))
++            } else {
++                merged.refs.set(r, 0)
++            }
++        }
++    }
++    let od: Reg? = owning_def(facts.ins, region_end_at, facts.layouts, facts.immortal)
++    if od != null { merged.refs.set(od!.index, 1) }
++    Merged { sim: merged, faults: faults, diverges: false, gives: od }
++}
++
++/// `xs`'s greatest value — `xs` is never empty here (one entry per
++/// live arm, and `live` was just proven non-empty).
++fn largest(xs: List<int>) -> int {
++    mut m = xs[0]
++    for x in xs { if x > m { m = x } }
++    m
++}
++
++// ── A view crossing an Avra call ─────────────────────────────────────
++
++/// A register's root, walked back through Extract and a lending
++/// CallRt's own subject to whatever defines it outright. `Unknown` at
++/// a `Load` ON PURPOSE — a `mut` cell can be loaded more than once,
++/// each its own register for the SAME box, so register identity
++/// cannot say a later argument is "the same" root
++/// .
++enum Provenance { Unknown, At(root: Reg) }
++
++fn view_root(facts: WalkFacts, r: Reg) -> Provenance {
++    let d = facts.defs[r.index]
++    if d < 0 { return Provenance.At(r) }
++    if facts.ins[d] is .Load { return Provenance.Unknown }
++    let src? = view_source(facts.ins[d]) else { return Provenance.At(r) }
++    view_root(facts, src)
++}
++
++fn view_source(i: Ins) -> Reg? {
++    match i {
++        .Extract(_, src, _) -> src,
++        .CallRt(_, callee, args) if rt_lends(callee) -> args.first(),
++        rest -> null,
++    }
++}
++
++/// `ar` RIDES another box's reference (Extract, a lending CallRt, or
++/// a bare cell Load) with no reference of its own.
++/// A BARE Load is the memory pass's own `standing_regs` — "a cell never
++/// leaves its body, so no callee changes it" — so it is NEVER a
++/// candidate here, only what is built ON one (Extract, a lending
++/// CallRt) is: `view_root`'s walk still crosses the Load beneath it
++/// to answer `Unknown`, but the gate that asks the question at all
++/// is the shape ABOVE the Load, never the Load's own destination.
++fn is_view(facts: WalkFacts, r: Reg) -> bool {
++    let d = facts.defs[r.index]
++    d >= 0 && view_source(facts.ins[d]) != null
++}
++
++/// One call argument, checked: a VIEW whose root the call cannot be
++/// ruled unreachable from — the root itself is unknown (crossed a
++/// cell Load), or it is ALSO among this call's own seats — must carry
++/// its own protecting Retain; a call argument that stands already, or
++/// that already owns its own reference, needs none.
++fn view_protection(facts: WalkFacts, sim: Sim, at: int, cargs: List<Reg>, ar: Reg) -> List<
++    MemoryFault,
++> {
++    if !counted(facts, ar) || !is_view(facts, ar) { return [] }
++    let needs = match view_root(facts, ar) {
++        .Unknown -> true,
++        .At(root) -> cargs.any(same_reg(it, root)),
++    }
++    if !needs || sim.refs[ar.index] > 0 { return [] }
++    [at_fault(facts, MemoryLaw.ViewUnheld, at, ar)]
++}
++
++// ── A write in place opens what it writes ──────────────────────────
++
++/// A WRITE IN PLACE OPENS ITS BOX FIRST: a row writing a list, a slot or
++/// a map where it stands is handed a box this body opened, made, or
++/// holds as a Cell — never the binary's own data, a cell's bare load, or
++/// a view into another box, any of which another holder still reads.
++fn unopened_writes(facts: WalkFacts, at: int, callee: string, args: List<Reg>) -> List<MemoryFault> {
++    if !writes_in_place(callee) { return [] }
++    [at_fault(facts, MemoryLaw.WritesUnopened(callee), at, a) for j, a in args if rt_writes(callee, j) && unopened(facts, a)]
++}
++
++/// The rows that write a list, a slot or a map where it stands.
++fn writes_in_place(callee: string) -> bool {
++    [
++        "avra_array_push",
++        "avra_slot_set",
++        "avra_slot_put",
++        "avra_map_set",
++        "avra_map_remove",
++        "avra_map_w_set",
++        "avra_map_w_remove",
++        "avra_map_g_set",
++        "avra_map_g_remove",
++        "avra_array_pop",
++        "avra_array_extend",
++        "avra_slot_unique",
++        "avra_owned_slot_unique",
++        "avra_owned_slot_unshared",
++    ]
++        .any((row) -> callee.starts_with(row))
++}
++
++/// Whether `r` is a box nobody opened for this write.
++fn unopened(facts: WalkFacts, r: Reg) -> bool {
++    if holds_cell(facts, r) { return false }
++    if facts.immortal[r.index] { return true }
++    let d = facts.defs[r.index]
++    if d < 0 { return false }
++    match facts.ins[d] {
++        .Load(_, _) -> true,
++        .CallRt(_, callee, _) if opens_box(callee) -> false,
++        rest -> view_source(facts.ins[d]) != null,
++    }
++}
++
++/// The rows that answer a box opened for writing: the box itself when
++/// nothing else holds it, else its copy.
++fn opens_box(callee: string) -> bool {
++    [
++        "avra_slot_unique",
++        "avra_owned_slot_unique",
++        "avra_cell_unique",
++        "avra_cell_thawed",
++        "avra_box_thawed",
++    ]
++        .contains(callee)
++}
++
++/// A `Cell<_>` register, present or absent: a box any copy of it
++/// writes through.
++fn holds_cell(facts: WalkFacts, r: Reg) -> bool { facts.layouts[r.index].carries_cell() }
++
++/// Whether `r` holds a reference the runtime counts.
++fn counted(facts: WalkFacts, r: Reg) -> bool { facts.layouts[r.index].counted() }
++
++// ── Reusing/moving twins — an OUTPUT shape, read by name ────────────
++
++fn is_reusing_twin(callee: string) -> bool {
++    callee.ends_with("_reusing")
++}
++
++fn is_moving_twin(callee: string) -> bool {
++    callee.ends_with("_moved")
++}
++
+diff --git a/packages/std-native/src/tests/soundness_spec.av b/packages/std-native/src/tests/soundness_spec.av
+new file mode 100644
+index 0000000..009bff6
+--- /dev/null
++++ b/packages/std-native/src/tests/soundness_spec.av
+@@ -0,0 +1,530 @@
++// The second reading of what the memory pass placed: each law over instructions no right pass places, then over what the
++// pass does place, one instruction of it struck, moved or doubled.
++use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
++use memory.{memory}
++use native.{Body, Lowered, SeatMark}
++use soundness.{MemoryFault, placed_faults}
++
++/// A body that makes a box and reads its length, as the pass places it.
++fn read_once() -> Body {
++    let b = Body {
++        name: "read_once",
++        gives: null,
++        ins: [
++            Ins.ScopeEnter(Level.Application),
++            new_list(reg(0)),
++            length_of(reg(1), reg(0)),
++            Ins.ScopeExit(null),
++            Ins.Ret(0),
++        ],
++        layouts: [Layout.Boxed(BoxKind.List), Layout.Word],
++    }
++    memory(Lowered { fns: [b], entry: b with { name: "main", ins: [] }, externs: [], statics: [] })
++        .fns[0]
++}
++
++/// What is said of that body, each instruction of it become what `placed` makes of it.
++fn planted(placed: fn(Ins) -> List<Ins>) -> string {
++    let b = read_once()
++    words(placed_faults(b with { ins: b.ins.flat_map(placed) }, []))
++}
++
++fn releases(i: Ins) -> bool { match i { .Release(_) -> true, rest -> false } }
++
++fn measures(i: Ins) -> bool { match i { .CallRt(_, callee, _) -> callee == "avra_array_len", rest -> false } }
++
++fn settled(slot: Reg) -> Ins {
++    Ins.CallRtVoid("avra_cell_release", [slot])
++}
++
++fn forgot(slot: Reg) -> Ins {
++    Ins.CallRtVoid("avra_cell_forget", [slot])
++}
++
++fn reused(dst: Reg, a: Reg, b: Reg) -> Ins {
++    Ins.CallRt(dst, "avra_array_concat_reusing", [a, b])
++}
++
++fn length_of(dst: Reg, r: Reg) -> Ins {
++    Ins.CallRt(dst, "avra_array_len", [r])
++}
++
++fn reg(i: int) -> Reg { Reg { index: i } }
++
++/// A fresh, owned box — the one owning definition every witness
++/// below births its subject with.
++fn new_list(dst: Reg) -> Ins { Ins.CallRt(dst, "avra_array_new", []) }
++
++/// One body, `n` registers wide, no params — every witness below
++/// tests ONE body's own span, standing alone in its own `Lowered`.
++fn witness(name: string, ins: List<Ins>, n: int) -> List<MemoryFault> {
++    witness_with(name, ins, n, {})
++}
++
++/// The same, with the callee marks map the memory pass builds over
++/// every body it lowers — stubs included — in the witness's hand.
++fn witness_with(name: string, ins: List<Ins>, n: int, by_name: Map<string, List<SeatMark>>) -> List<
++    MemoryFault,
++> {
++    witness_typed(name, ins, n, by_name, [])
++}
++
++/// The same, the registers in `cells` wearing `Cell<_>`, every other a
++/// managed string.
++fn witness_typed(
++    name: string,
++    ins: List<Ins>,
++    n: int,
++    by_name: Map<string, List<SeatMark>>,
++    cells: List<int>,
++) -> List<MemoryFault> {
++    let b = Body {
++        name: name,
++        gives: null,
++        ins: ins,
++        layouts: [Layout.Boxed(if cells.contains(i) { BoxKind.Cell } else { BoxKind.List }) for i in 0..n],
++    }
++    placed_faults(b, [b with { name: n, ins: [], marks: m } for n, m in by_name])
++}
++
++fn words(ds: List<MemoryFault>) -> string {
++    [d.told() for d in ds].join(" | ")
++}
++
++/// A fresh box that reaches its scope's end still alive — no
++/// `Release`, no answer, no transfer.
++fn leak_ins() -> List<Ins> {
++    [Ins.ScopeEnter(Level.Application), new_list(reg(0)), Ins.ScopeExit(null), Ins.Ret(0)]
++}
++
++/// The same box released twice — the second `Release` reads a
++/// register this walk already brought to zero.
++fn double_release_ins() -> List<Ins> {
++    [
++        Ins.ScopeEnter(Level.Application),
++        new_list(reg(0)),
++        Ins.Release([reg(0)]),
++        Ins.Release([reg(0)]),
++        Ins.ScopeExit(null),
++        Ins.Ret(0),
++    ]
++}
++
++/// A register this body never owns (never an owning definition —
++/// what a param or a view rides) released anyway.
++fn release_unowned_ins() -> List<Ins> {
++    [Ins.ScopeEnter(Level.Application), Ins.Release([reg(0)]), Ins.ScopeExit(null), Ins.Ret(0)]
++}
++
++/// A box born BEFORE an `IfStart` region, released on one arm and
++/// standing on the other — the two paths must agree at the merge.
++fn region_disagreement_ins() -> List<Ins> {
++    [
++        Ins.ScopeEnter(Level.Application),
++        new_list(reg(0)),
++        Ins.ConstBool(reg(1), true),
++        Ins.IfStart(reg(1)),
++        Ins.Release([reg(0)]),
++        new_list(reg(2)),
++        Ins.ArmEnd(reg(2)),
++        new_list(reg(3)),
++        Ins.RegionEnd(reg(4), reg(3)),
++        Ins.Release([reg(4)]),
++        Ins.ScopeExit(null),
++        Ins.Ret(0),
++    ]
++}
++
++/// A view (`Extract`) handed to an Avra call alongside its own root —
++/// the callee may empty the box the view looks into, and the view
++/// carries no reference of its own to survive that.
++fn unprotected_view_ins() -> List<Ins> {
++    [
++        Ins.ScopeEnter(Level.Application),
++        Ins.Extract(reg(1), reg(0), 0),
++        Ins.Call(reg(2), "somefn", [reg(0), reg(1)]),
++        Ins.Release([reg(2)]),
++        Ins.ScopeExit(null),
++        Ins.Ret(0),
++    ]
++}
++
++/// A slot seeded with a fresh box: r0 the slot, r1 the seed.
++fn slot_seeded() -> List<Ins> {
++    [
++        Ins.ScopeEnter(Level.Application),
++        Ins.Alloca(reg(0)),
++        new_list(reg(1)),
++        Ins.Store(reg(0), reg(1)),
++    ]
++}
++
++/// A forget's own frame: r0 the slot seeded with r1, then `body`, then
++/// the cell settled at the scope's end.
++fn forget_frame(body: List<Ins>) -> List<Ins> {
++    [slot_seeded(), body, [settled(reg(0)), Ins.ScopeExit(null), Ins.Ret(0)]].flatten()
++}
++
++/// The reusing hand-over: r2 loaded, the cell forgotten, r2 handed to
++/// the twin, its answer r3 storing the cell back.
++fn handed_over() -> List<Ins> {
++    [
++        Ins.Load(reg(2), reg(0)),
++        forgot(reg(0)),
++        reused(reg(3), reg(2), reg(2)),
++        Ins.Store(reg(0), reg(3)),
++    ]
++}
++
++/// A region whose first arm yields `r` and whose second yields a fresh
++/// box after `second`; the answer r6 released after the merge, then
++/// `after`.
++fn yielding(r: Reg, second: List<Ins>, after: List<Ins>) -> List<Ins> {
++    [
++        [
++            Ins.ScopeEnter(Level.Application),
++            new_list(reg(1)),
++            Ins.ConstBool(reg(4), true),
++            Ins.IfStart(reg(4)),
++            Ins.ArmEnd(r),
++        ],
++        second,
++        [new_list(reg(5)), Ins.RegionEnd(reg(6), reg(5)), Ins.Release([reg(6)])],
++        after,
++        [Ins.ScopeExit(null), Ins.Ret(0)],
++    ]
++        .flatten()
++}
++
++fn pushed_in(boxed: Reg, v: Reg) -> Ins {
++    Ins.CallRtVoid("avra_array_push", [boxed, v])
++}
++
++fn slot_read(dst: Reg, boxed: Reg, at: Reg) -> Ins {
++    Ins.CallRt(dst, "avra_slot_get", [boxed, at])
++}
++
++fn cell_opened(dst: Reg, slot: Reg) -> Ins {
++    Ins.CallRt(dst, "avra_cell_unique", [slot])
++}
++
++fn slot_opened(dst: Reg, boxed: Reg, at: Reg) -> Ins {
++    Ins.CallRt(dst, "avra_slot_unique", [boxed, at])
++}
++
++/// A slot seeded with a fresh box r1, `body` between, the cell settled.
++fn cell_frame(body: List<Ins>) -> List<Ins> {
++    [
++        [
++            Ins.ScopeEnter(Level.Application),
++            Ins.Alloca(reg(0)),
++            new_list(reg(1)),
++            Ins.Store(reg(0), reg(1)),
++            Ins.ConstInt(reg(9), 0),
++        ],
++        body,
++        [settled(reg(0)), Ins.ScopeExit(null), Ins.Ret(0)],
++    ]
++        .flatten()
++}
++
++spec "soundness" {
++    given "a body the pass placed, and a fault planted in it" {
++        then "the body as it was placed is right" { planted((i) -> [i]) == "" }
++        then "a release struck out leaves its box held" {
++            planted((i) -> if releases(i) { [] } else { [i] }).contains("ends the scope of r0")
++        }
++        then "a release placed twice reads what the first gave up" {
++            planted((i) -> if releases(i) { [i, i] } else { [i] })
++                .contains("reads r0 after it was released")
++        }
++        then "a release placed before the last read is a read of freed memory" {
++            planted(
++                (i) -> if measures(i) { [Ins.Release([reg(0)]), i] } else if releases(i) { [] } else { [i] },
++            )
++                .contains("reads r0 after it was released")
++        }
++    }
++    given "counts no pass should place" {
++        then "a fresh box left alive at its scope's end is LEAKED" {
++            let ds = witness("leaks", leak_ins(), 1)
++            ds.length == 1 && words(ds).contains("ends the scope of r0")
++        }
++        then "a second Release reads what the first already brought to zero" {
++            let ds = witness("double_release", double_release_ins(), 1)
++            ds.length == 1 && words(ds).contains("reads r0 after it was released")
++        }
++        then "releasing a register this body never owned names the mistake" {
++            let ds = witness("release_unowned", release_unowned_ins(), 1)
++            ds.length == 1 &&
++                words(ds).contains("releases r0") &&
++                words(ds).contains("holds no reference of this body's")
++        }
++        then "an IfStart region whose arms disagree on a pre-existing box is refused at the merge" {
++            let ds = witness("disagree", region_disagreement_ins(), 5)
++            ds.length == 1 &&
++                words(ds).contains("leaves r0 released on one arm and held on another")
++        }
++        then "an unprotected view handed to a call alongside its own root is refused" {
++            let ds = witness("view_case", unprotected_view_ins(), 3)
++            ds.length == 1 &&
++                words(ds).contains("r1") &&
++                words(ds).contains("a view holding no reference")
++        }
++    }
++    given "the callee marks map reaches the checker — a consuming seat spends, a borrowed one still leaks" {
++        then "a box moved into a callee's CONSUMING seat is spent, never leaked" {
++            let ds = witness_with(
++                "consumed",
++                [
++                    Ins.ScopeEnter(Level.Application),
++                    new_list(reg(0)),
++                    Ins.Call(reg(1), "taker", [reg(0)]),
++                    Ins.Release([reg(1)]),
++                    Ins.ScopeExit(null),
++                    Ins.Ret(0),
++                ],
++                2,
++                {"taker": [SeatMark { mutable: false, settled: false, consumed: true }]},
++            )
++            ds.is_empty()
++        }
++        then "a box a callee only BORROWS is still a leak — the marks map is read, not assumed" {
++            let ds = witness_with(
++                "borrowed",
++                [
++                    Ins.ScopeEnter(Level.Application),
++                    new_list(reg(0)),
++                    Ins.Call(reg(1), "reader", [reg(0)]),
++                    Ins.Release([reg(1)]),
++                    Ins.ScopeExit(null),
++                    Ins.Ret(0),
++                ],
++                2,
++                {"reader": [SeatMark { mutable: false, settled: false }]},
++            )
++            ds.length == 1 && words(ds).contains("r0")
++        }
++    }
++    given "a forget hands its cell's reference to the load that takes it" {
++        then "the reusing hand-over — load, forget, twin, store back — reads clean" {
++            witness("handed", forget_frame(handed_over()), 10).is_empty()
++        }
++        then "a forget with no load of its cell to take the reference is refused" {
++            let ds = witness(
++                "untaken",
++                forget_frame([forgot(reg(0)), new_list(reg(3)), Ins.Store(reg(0), reg(3))]),
++                10,
++            )
++            ds.length == 1 && words(ds).contains("with no load of it to take its reference")
++        }
++        then "a taker never handed on is a leaked box" {
++            let ds = witness(
++                "kept_taker",
++                forget_frame(
++                    [
++                        Ins.Load(reg(2), reg(0)),
++                        forgot(reg(0)),
++                        new_list(reg(3)),
++                        Ins.Store(reg(0), reg(3)),
++                    ],
++                ),
++                10,
++            )
++            ds.length == 1 && words(ds).contains("ends the scope of r2")
++        }
++        then "a taker read after the twin consumed it is a use after release" {
++            let ds = witness(
++                "reread",
++                forget_frame(handed_over().concat([length_of(reg(4), reg(2))])),
++                10,
++            )
++            ds.length == 1 && words(ds).contains("reads r2 after it was released")
++        }
++        then "another load of the cell read while it stands empty is refused" {
++            let ds = witness(
++                "alias",
++                forget_frame(
++                    [
++                        Ins.Load(reg(4), reg(0)),
++                        Ins.Load(reg(2), reg(0)),
++                        forgot(reg(0)),
++                        reused(reg(3), reg(2), reg(4)),
++                        Ins.Store(reg(0), reg(3)),
++                    ],
++                ),
++                10,
++            )
++            ds.length == 1 &&
++                words(ds).contains("reads r4 from the cell r0 while it stands emptied")
++        }
++        then "an earlier load holding its own reference reads clean after the forget" {
++            witness(
++                "retained_alias",
++                forget_frame(
++                    [
++                        Ins.Load(reg(4), reg(0)),
++                        Ins.Retain(reg(4)),
++                        Ins.Load(reg(2), reg(0)),
++                        forgot(reg(0)),
++                        reused(reg(3), reg(2), reg(2)),
++                        Ins.Store(reg(0), reg(3)),
++                        Ins.Release([reg(4)]),
++                    ],
++                ),
++                10,
++            )
++                .is_empty()
++        }
++        then "a load of the emptied cell itself before the store is refused" {
++            let ds = witness(
++                "reload",
++                forget_frame(
++                    [
++                        Ins.Load(reg(2), reg(0)),
++                        forgot(reg(0)),
++                        Ins.Load(reg(5), reg(0)),
++                        reused(reg(3), reg(2), reg(5)),
++                        Ins.Store(reg(0), reg(3)),
++                    ],
++                ),
++                10,
++            )
++            ds.length == 1 && words(ds).contains("reads r0 from the cell r0")
++        }
++        then "a sibling arm loading the cell is another path, never after the forget" {
++            witness(
++                "sibling",
++                forget_frame(
++                    [
++                        Ins.ConstBool(reg(5), true),
++                        Ins.IfStart(reg(5)),
++                        Ins.Load(reg(2), reg(0)),
++                        forgot(reg(0)),
++                        reused(reg(3), reg(2), reg(2)),
++                        Ins.ArmEnd(reg(3)),
++                        Ins.Load(reg(6), reg(0)),
++                        forgot(reg(0)),
++                        reused(reg(7), reg(6), reg(6)),
++                        Ins.RegionEnd(reg(8), reg(7)),
++                        Ins.Store(reg(0), reg(8)),
++                    ],
++                ),
++                10,
++            )
++                .is_empty()
++        }
++    }
++    given "an arm's yield hands the region one reference" {
++        then "an outer box yielded with no retain, released on the other arm, reads clean" {
++            witness("yielded", yielding(reg(1), [Ins.Release([reg(1)])], []), 8).is_empty()
++        }
++        then "a borrowed register yielded with no reference of its own is refused" {
++            let ds = witness("borrowed_yield", yielding(reg(7), [], [Ins.Release([reg(1)])]), 8)
++            ds.length == 1 && words(ds).contains("yields r7 holding no reference of its own")
++        }
++        then "an outer box read after the merge took its count is a use after release" {
++            let ds = witness(
++                "read_after",
++                yielding(reg(1), [Ins.Release([reg(1)])], [length_of(reg(7), reg(1))]),
++                8,
++            )
++            ds.length == 1 && words(ds).contains("reads r1 after it was released")
++        }
++        then "an outer box the merge took and the scope releases again is refused" {
++            let ds = witness(
++                "twice",
++                yielding(reg(1), [Ins.Release([reg(1)])], [Ins.Release([reg(1)])]),
++                8,
++            )
++            ds.length == 1 && words(ds).contains("r1")
++        }
++        then "an outer box yielded on one arm and kept on the other is refused at the merge" {
++            let ds = witness("one_arm", yielding(reg(1), [], []), 8)
++            words(ds).contains("leaves r1 released on one arm and held on another")
++        }
++    }
++    given "a write in place opens its box first" {
++        then "a push into the binary's own data is refused" {
++            let ds = witness(
++                "static_push",
++                [
++                    Ins.ScopeEnter(Level.Application),
++                    Ins.StaticAddr(reg(1), "lit"),
++                    Ins.ConstInt(reg(2), 1),
++                    pushed_in(reg(1), reg(2)),
++                    Ins.ScopeExit(null),
++                    Ins.Ret(0),
++                ],
++                4,
++            )
++            ds.length == 1 &&
++                words(ds)
++                    .contains(
++                        "hands r1 to `avra_array_push`, which writes it in place, and nothing opened it for writing",
++                    )
++        }
++        then "a push into a cell's bare load is refused" {
++            let ds = witness(
++                "bare_load",
++                cell_frame([Ins.Load(reg(2), reg(0)), pushed_in(reg(2), reg(9))]),
++                10,
++            )
++            ds.length == 1 && words(ds).contains("hands r2 to `avra_array_push`")
++        }
++        then "a push into a view read out of another box is refused" {
++            let ds = witness(
++                "view_push",
++                cell_frame(
++                    [
++                        Ins.Load(reg(2), reg(0)),
++                        slot_read(reg(3), reg(2), reg(9)),
++                        pushed_in(reg(3), reg(9)),
++                    ],
++                ),
++                10,
++            )
++            ds.length == 1 && words(ds).contains("hands r3 to `avra_array_push`")
++        }
++        then "a push into the cell's box opened first reads clean" {
++            witness(
++                "opened_push",
++                cell_frame([cell_opened(reg(2), reg(0)), pushed_in(reg(2), reg(9))]),
++                10,
++            )
++                .is_empty()
++        }
++        then "a push into a box this body made reads clean" {
++            witness(
++                "fresh_push",
++                [
++                    Ins.ScopeEnter(Level.Application),
++                    new_list(reg(1)),
++                    Ins.ConstInt(reg(2), 1),
++                    pushed_in(reg(1), reg(2)),
++                    Ins.Release([reg(1)]),
++                    Ins.ScopeExit(null),
++                    Ins.Ret(0),
++                ],
++                4,
++            )
++                .is_empty()
++        }
++        then "a Cell's slot opened through the Cell itself, then written, reads clean" {
++            witness_typed(
++                "cell_slot",
++                cell_frame(
++                    [
++                        Ins.Load(reg(2), reg(0)),
++                        slot_opened(reg(3), reg(2), reg(9)),
++                        pushed_in(reg(3), reg(9)),
++                    ],
++                ),
++                10,
++                {},
++                [0, 1, 2],
++            )
++                .is_empty()
++        }
++    }
++}

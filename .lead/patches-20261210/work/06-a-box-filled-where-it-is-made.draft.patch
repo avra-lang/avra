@@ -1,0 +1,211 @@
+diff --color -ru a/packages/std-native/src/c/llvm_load.c b/packages/std-native/src/c/llvm_load.c
+--- a/packages/std-native/src/c/llvm_load.c	2026-12-11 01:24:54
++++ b/packages/std-native/src/c/llvm_load.c	2026-12-11 01:47:54
+@@ -18,7 +18,7 @@
+     X(LLVMAppendBasicBlockInContext) X(LLVMArrayType2) X(LLVMBuildAdd) X(LLVMBuildAlloca) X(LLVMBuildAnd) X(LLVMBuildAShr) \
+     X(LLVMBuildBitCast) X(LLVMBuildBr) X(LLVMBuildCall2) X(LLVMBuildCondBr) X(LLVMBuildExtractValue) X(LLVMBuildFAdd) \
+     X(LLVMBuildFCmp) X(LLVMBuildFDiv) X(LLVMBuildFMul) X(LLVMBuildFPToSI) X(LLVMBuildFSub) X(LLVMBuildICmp) \
+-    X(LLVMBuildInsertValue) X(LLVMBuildIntToPtr) X(LLVMBuildInvoke2) X(LLVMBuildLandingPad) X(LLVMBuildLoad2) \
++    X(LLVMBuildInBoundsGEP2) X(LLVMBuildInsertValue) X(LLVMBuildIntToPtr) X(LLVMBuildInvoke2) X(LLVMBuildLandingPad) X(LLVMBuildLoad2) \
+     X(LLVMBuildMemSet) X(LLVMBuildMul) X(LLVMBuildNot) X(LLVMBuildOr) X(LLVMBuildPhi) X(LLVMBuildPtrToInt) \
+     X(LLVMBuildResume) X(LLVMBuildRet) X(LLVMBuildRetVoid) X(LLVMBuildSDiv) X(LLVMBuildSelect) X(LLVMBuildSExt) \
+     X(LLVMBuildShl) X(LLVMBuildSIToFP) X(LLVMBuildSRem) X(LLVMBuildStore) X(LLVMBuildStructGEP2) X(LLVMBuildSub) \
+diff --color -ru a/packages/std-native/src/c/llvm_wrapper.c b/packages/std-native/src/c/llvm_wrapper.c
+--- a/packages/std-native/src/c/llvm_wrapper.c	2026-12-11 01:24:54
++++ b/packages/std-native/src/c/llvm_wrapper.c	2026-12-11 01:47:54
+@@ -1271,6 +1271,27 @@
+     return LLVMBuildCall2(b, ty, framed_fn(m, "avra_array_framed", ty), args, 2, "framed");
+ }
+ 
++// Whether a sized box of `m`'s target lies as it does here: its cells after the AvraArray, their marks after them.
++int64_t avra_llvm_cells_inline(LLVMModuleRef m) { return LLVMPointerSize(LLVMGetModuleDataLayout(m)) == sizeof(void*); }
++
++// The word the constant `v` is; -1 where it is none.
++int64_t avra_llvm_const_word(LLVMValueRef v) { return LLVMIsAConstantInt(v) ? LLVMConstIntGetSExtValue(v) : -1; }
++
++// Cell `at` of `box`, sized for `room` and holding the `at` before it, written: the word, its mark where it has one —
++// a new box's marks are zero — and the length.
++void avra_llvm_build_cell(LLVMBuilderRef b, LLVMValueRef box, int64_t room, int64_t at, LLVMValueRef word, int64_t mark) {
++    LLVMContextRef ctx = LLVMGetTypeContext(LLVMTypeOf(box));
++    LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx), i64 = LLVMInt64TypeInContext(ctx);
++    LLVMValueRef cell = LLVMConstInt(i64, sizeof(AvraArray) + at * sizeof(int64_t), 0);
++    LLVMBuildStore(b, word, LLVMBuildInBoundsGEP2(b, i8, box, &cell, 1, "cell"));
++    if (mark != 0) {
++        LLVMValueRef byte = LLVMConstInt(i64, sizeof(AvraArray) + room * sizeof(int64_t) + at, 0);
++        LLVMBuildStore(b, LLVMConstInt(i8, MARK_OWNED, 0), LLVMBuildInBoundsGEP2(b, i8, box, &byte, 1, "mark"));
++    }
++    LLVMValueRef len = LLVMConstInt(i64, offsetof(AvraArray, len), 0);
++    LLVMBuildStore(b, LLVMConstInt(i64, at + 1, 0), LLVMBuildInBoundsGEP2(b, i8, box, &len, 1, "len"));
++}
++
+ // The frame's end, told of the framed storage `mem` it holds: the guard's check that no box there outlives it.
+ void avra_llvm_build_frame_left(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem) {
+     LLVMContextRef ctx = LLVMGetModuleContext(m);
+diff --color -ru a/packages/std-native/src/c/llvm_wrapper.h b/packages/std-native/src/c/llvm_wrapper.h
+--- a/packages/std-native/src/c/llvm_wrapper.h	2026-12-11 01:24:54
++++ b/packages/std-native/src/c/llvm_wrapper.h	2026-12-11 01:47:54
+@@ -99,6 +99,9 @@
+ LLVMValueRef avra_llvm_frame_storage(LLVMBuilderRef b, LLVMModuleRef m, int64_t n);
+ LLVMValueRef avra_llvm_build_framed(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem, int64_t n);
+ void avra_llvm_build_frame_left(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem);
++int64_t avra_llvm_cells_inline(LLVMModuleRef m);
++int64_t avra_llvm_const_word(LLVMValueRef v);
++void avra_llvm_build_cell(LLVMBuilderRef b, LLVMValueRef box, int64_t room, int64_t at, LLVMValueRef word, int64_t mark);
+ LLVMValueRef avra_llvm_once_slot(LLVMModuleRef m, const char* name);
+ LLVMValueRef avra_llvm_runtime_byte(LLVMModuleRef m, const char* name);
+ LLVMValueRef avra_llvm_build_call(LLVMBuilderRef b, LLVMTypeRef fn_type, LLVMValueRef fn_val, LLVMValueRef* args, int count, const char* name);
+diff --color -ru a/packages/std-native/src/llvm.av b/packages/std-native/src/llvm.av
+--- a/packages/std-native/src/llvm.av	2026-12-11 01:24:54
++++ b/packages/std-native/src/llvm.av	2026-12-11 01:47:54
+@@ -69,7 +69,13 @@
+     frame_tags: Map<string, string>,
+     // the storage each framed box of the body lies in, by the position of the instruction that makes it
+     framed: Map<int, ptr> = {},
++    // the boxes made here and still being filled here, by the register that holds each
++    filling: Map<int, Filling> = {},
+ }
++
++/// A box its body made and is filling: the cells it has room for, whether they are marked, how many regions stood open
++/// where it was made, and how many cells it holds.
++type Filling = { room: int, marked: bool, depth: int, cells: int }
+ 
+ /// One open scope: a plain one, or a cleanup region and the block the walk
+ /// returns to when it closes.
+diff --color -ru a/packages/std-native/src/llvm_api.av b/packages/std-native/src/llvm_api.av
+--- a/packages/std-native/src/llvm_api.av	2026-12-11 01:24:54
++++ b/packages/std-native/src/llvm_api.av	2026-12-11 01:47:54
+@@ -51,6 +51,9 @@
+ extern fn avra_llvm_frame_storage(b: ptr, m: ptr, n: int) -> ptr
+ extern fn avra_llvm_build_framed(b: ptr, m: ptr, mem: ptr, n: int) -> ptr
+ extern fn avra_llvm_build_frame_left(b: ptr, m: ptr, mem: ptr)
++extern fn avra_llvm_cells_inline(m: ptr) -> int
++extern fn avra_llvm_const_word(v: ptr) -> int
++extern fn avra_llvm_build_cell(b: ptr, box: ptr, room: int, at: int, word: ptr, mark: int)
+ extern fn avra_llvm_static_declared(m: ptr, name: string)
+ extern fn avra_llvm_static_shared(m: ptr, name: string)
+ extern fn avra_llvm_closer_table(m: ptr, closers: ptr, n: i32)
+diff --color -ru a/packages/std-native/src/llvm_emit.av b/packages/std-native/src/llvm_emit.av
+--- a/packages/std-native/src/llvm_emit.av	2026-12-11 01:24:54
++++ b/packages/std-native/src/llvm_emit.av	2026-12-11 01:47:54
+@@ -11,6 +11,7 @@
+     Layout,
+     RtKind,
+     RtSig,
++    reads_of,
+     retires,
+ }
+ 
+@@ -23,6 +24,30 @@
+ const REAL_OLE: int = 5
+ const REAL_UNE: int = 14
+ 
++/// The rows that make an empty list with the room they are handed, and whether its cells are marked.
++const SIZED: Map<string, bool> = { "avra_array_sized": true, "avra_array_sized_words": false }
++
++/// How a push keeps its word: as it is, as a reference of the box's own, or as the one it is handed.
++enum Pushed {
++    Plain
++    Shared
++    Moved
++}
++
++const PUSHED: Map<string, Pushed> = {
++    "avra_array_push": Pushed.Plain,
++    "avra_array_push_owned": Pushed.Shared,
++    "avra_array_push_moved": Pushed.Moved,
++}
++
++/// The box `i` pushes one word onto, where the box is not that word too; none for any other instruction.
++fn pushed_onto(i: Ins) -> int? {
++    match i {
++        .CallRtVoid(callee, args) if PUSHED.has(callee) && args[0].index != args[1].index -> args[0].index,
++        rest -> null,
++    }
++}
++
+ impl Emit {
+     /// A register's LLVM type.
+     fn reg_type(r: Reg) -> ptr {
+@@ -151,6 +176,7 @@
+     }
+ 
+     mut fn emit_ins(i: Ins) {
++        self.kept_filling(i)
+         match i {
+             .ConstInt(dst, v) -> self.define(self.const_int_value(dst, v)),
+             .ConstFloat(_, bits) -> self.define(avra_llvm_const_double_bits(self.lc, bits)),
+@@ -160,13 +186,18 @@
+             .Un(_, op, src) -> self.define(self.un_value(op, self.vals[src.index])),
+             .CallRtVoid(callee, args) -> {
+                 self.census_row(callee)
+-                self.void_rt_call(callee, args)
++                if !self.filled(callee, args) { self.void_rt_call(callee, args) }
+             },
+             .CallRt(dst, callee, args) -> {
+                 self.census_row(callee)
+                 self.define(self.call_rt_value(dst, callee, args))
++                let marked? = SIZED.get(callee) else { return }
++                self.opened(dst, avra_llvm_const_word(self.vals[args[0].index]), marked)
+             },
+-            .FrameBox(_, room) -> self.define(avra_llvm_build_framed(self.b, self.m, self.framed.get(self.at)!, room)),
++            .FrameBox(dst, room) -> {
++                self.define(avra_llvm_build_framed(self.b, self.m, self.framed.get(self.at)!, room))
++                self.opened(dst, room, true)
++            },
+             .Pack(dst, elems) -> self.define(self.pack_value(dst, elems)),
+             .Extract(dst, src, at) -> self
+                 .define(
+@@ -224,6 +255,53 @@
+             .ScopeEnter(_) -> self.scopes.push(Open.Plain),
+             .Cleanup(_) -> self.cleanup_open(),
+             .ScopeExit(_) -> self.scope_closed(),
++        }
++    }
++
++    /// The box `dst`, made empty with room for `room` cells in itself, as one this body fills; a room no constant says
++    /// is none.
++    mut fn opened(dst: Reg, room: int, marked: bool) {
++        if room > 0 && !self.cleaning() && avra_llvm_cells_inline(self.m) != 0 {
++            self.filling.set(dst.index, Filling { room: room, marked: marked, depth: self.depth(), cells: 0 })
++        }
++    }
++
++    /// Whether what is emitted here runs only where an unwind lands, from which nothing comes back.
++    fn cleaning() -> bool { self.scopes.any(it is .Cleanup) }
++
++    /// How many regions and loops stand open here.
++    fn depth() -> int { self.frames.length + self.loops.length }
++
++    /// A BOX THIS BODY MAKES AND FILLS NEEDS NO ASKING AT A PUSH: its cells stand in the box itself, the push is cell
++    /// `cells` of a room it fits, so it is the word stored where it belongs, its mark beside it and the length after
++    /// both — no bound read, no list grown. Whether the push `callee` was that; its length stays true at each step, so
++    /// any other row may follow.
++    mut fn filled(callee: string, args: List<Reg>) -> bool {
++        let way? = PUSHED.get(callee) else { return false }
++        let f? = self.filling.get(args[0].index) else { return false }
++        if self.cleaning() || f.cells == f.room || way != Pushed.Plain && !f.marked { return false }
++        let v = self.vals[args[1].index]
++        if way == Pushed.Shared { let _ = self.call("avra_rc_retain", [v]) }
++        avra_llvm_build_cell(
++            self.b,
++            self.vals[args[0].index],
++            f.room,
++            f.cells,
++            self.worded(args[1], v),
++            if way == Pushed.Plain { 0 } else { 1 },
++        )
++        self.filling.set(args[0].index, f with { cells: f.cells + 1 })
++        true
++    }
++
++    /// Before `i`: each box it reads is filled no further here, but for a push onto it where it was made, with no region
++    /// or loop opened between — there alone its length is known.
++    mut fn kept_filling(i: Ins) {
++        if self.filling.is_empty() || self.cleaning() { return }
++        let onto = pushed_onto(i)
++        for r in reads_of(i) {
++            let f? = self.filling.get(r.index) else { continue }
++            if onto != r.index || f.depth != self.depth() { self.filling.remove(r.index) }
+         }
+     }
+ 

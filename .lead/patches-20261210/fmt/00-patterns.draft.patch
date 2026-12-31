@@ -1,0 +1,2533 @@
+diff --git a/packages/avra3/src/tests/patterns_spec.av b/packages/avra3/src/tests/patterns_spec.av
+new file mode 100644
+index 0000000..a6c5ff8
+--- /dev/null
++++ b/packages/avra3/src/tests/patterns_spec.av
+@@ -0,0 +1,328 @@
++// Patterns, run: a pattern takes a value exactly where every part of it does, in each seat one stands in, and binds what
++// it names. Each fn puts one kind inside another; what each answers is said beside the value that asks it.
++use @std.test.{same}
++
++type SeenPoint = { x: int, y: int }
++type SeenId = int
++enum SeenInk { Red(depth: int), Green(depth: int), Clear }
++enum SeenShape {
++    At(p: SeenPoint),
++    Run(of: List<int>),
++    Inked(ink: SeenInk),
++    Named(id: SeenId),
++    Said(text: string),
++    On(yes: bool),
++    Near(far: int?),
++    Empty,
++}
++type SeenRow = { shape: SeenShape, marks: List<SeenPoint>, id: SeenId }
++
++/// The first arm whose whole pattern takes `s`, two arms of a variant apart by what is inside them.
++fn armed(s: SeenShape) -> string {
++    match s {
++        .At(SeenPoint { x: 0, y: 0 }) -> "origin",
++        .At(SeenPoint { x: 7, .. }) -> "seven",
++        .At(SeenPoint { x: 1 or 2, y }) -> "low ${y}",
++        .At(_) -> "elsewhere",
++        .Run([]) -> "none",
++        .Run([1, 2]) -> "one two",
++        .Run([1, ..rest]) -> "one and ${rest.length}",
++        .Run([.., 9]) -> "to nine",
++        .Run([first, .., last]) -> "${first} to ${last}",
++        .Run(_) -> "a run",
++        .Inked(.Red(0) or .Clear) -> "unseen",
++        .Inked(.Red(n) or .Green(n)) -> "ink ${n}",
++        .Named(5) -> "the fifth",
++        .Named(id) -> "id ${id}",
++        .Said("a") -> "a",
++        .Said(text) -> "said ${text}",
++        .On(true) -> "on",
++        .On(false) -> "off",
++        .Near(null) -> "no one near",
++        .Near(3) -> "three near",
++        .Near(far?) -> "near ${far}",
++        .Empty -> "empty",
++    }
++}
++
++/// A guard over names bound two patterns deep, the next arm asked where it fails.
++fn guarded(s: SeenShape) -> string {
++    match s {
++        .At(SeenPoint { x, y }) if x == y -> "even ${x}",
++        .At(SeenPoint { x, y: 0 }) -> "flat ${x}",
++        _ -> "neither",
++    }
++}
++
++/// An `if … is` with the names it binds, then one after it.
++fn asked(s: SeenShape) -> string {
++    if s is .At(SeenPoint { x: 0, y }) {
++        "left ${y}"
++    } else if s is .Inked(.Red(n) or .Green(n)) {
++        "ink ${n}"
++    } else if s is .Run([1, ..rest]) {
++        "one and ${rest.length}"
++    } else {
++        "neither"
++    }
++}
++
++/// A bare `is`, on its own and beside another truth.
++fn held(s: SeenShape) -> string {
++    let origin = s is .At(SeenPoint { x: 0, y: 0 })
++    "${origin} ${s is .At(SeenPoint { x: 0, .. }) && !origin} ${s is .Run([1, _]) or .Run([])}"
++}
++
++/// A record taken apart two patterns deep, the `else` run where any part of it does not take its own.
++fn parted(r: SeenRow) -> string {
++    let SeenRow {
++        shape: .At(SeenPoint { x: 0, y }),
++        marks: [SeenPoint { x, .. }, ..],
++        id: 5,
++    } = r else { return "other" }
++    "${y} ${x}"
++}
++
++/// A list taken apart from both its ends.
++fn ended(xs: List<int>) -> string {
++    let [1, .., 8 or 9] = xs else { return "other" }
++    "one to the end"
++}
++
++fn at(x: int, y: int) -> SeenShape { SeenShape.At(SeenPoint { x: x, y: y }) }
++
++fn row(shape: SeenShape, marks: List<SeenPoint>, id: SeenId) -> SeenRow {
++    SeenRow { shape: shape, marks: marks, id: id }
++}
++
++spec "patterns, run — a `match`" {
++    then "two arms of one variant are told apart by what is inside" {
++        same(
++            [armed(at(0, 0)), armed(at(7, 3)), armed(at(2, 4)), armed(at(0, 1))].join(", "),
++            "origin, seven, low 4, elsewhere",
++        )
++    }
++    then "a list in a variant, by its elements and its ends" {
++        same(
++            [armed(SeenShape.Run(xs)) for xs in [[], [1, 2], [1, 5, 9], [4, 9], [4, 5, 6], [3]]]
++                .join(", "),
++            "none, one two, one and 2, to nine, 4 to 6, a run",
++        )
++    }
++    then "an `or` in a variant, one of names and one of none" {
++        same(
++            [armed(SeenShape.Inked(i)) for i in [
++                SeenInk.Red(0),
++                SeenInk.Clear,
++                SeenInk.Red(4),
++                SeenInk.Green(0),
++            ]]
++                .join(", "),
++            "unseen, unseen, ink 4, ink 0",
++        )
++    }
++    then "a literal of each kind in a variant" {
++        same(
++            [
++                armed(SeenShape.Named(5)),
++                armed(SeenShape.Named(6)),
++                armed(SeenShape.Said("a")),
++                armed(SeenShape.Said("b")),
++                armed(SeenShape.On(true)),
++                armed(SeenShape.On(false)),
++                armed(SeenShape.Near(null)),
++                armed(SeenShape.Near(3)),
++                armed(SeenShape.Near(4)),
++            ]
++                .join(", "),
++            "the fifth, id 6, a, said b, on, off, no one near, three near, near 4",
++        )
++    }
++    then "a guard reads the names, and the next arm is asked where it fails" {
++        same(
++            [guarded(at(2, 2)), guarded(at(2, 0)), guarded(at(2, 1))].join(", "),
++            "even 2, flat 2, neither",
++        )
++    }
++}
++
++spec "patterns, run — an `is`" {
++    then "an `if` it decides reads its names" {
++        same(
++            [
++                asked(at(0, 3)),
++                asked(at(1, 3)),
++                asked(SeenShape.Inked(SeenInk.Green(2))),
++                asked(SeenShape.Run([1, 1])),
++                asked(SeenShape.Run([2])),
++            ]
++                .join(", "),
++            "left 3, neither, ink 2, one and 1, neither",
++        )
++    }
++    then "alone, it is the truth of the whole pattern" {
++        same(
++            [
++                held(at(0, 0)),
++                held(at(0, 1)),
++                held(at(1, 0)),
++                held(SeenShape.Run([1, 2])),
++                held(SeenShape.Run([2, 1])),
++            ]
++                .join(", "),
++            "true false false, false true false, false false false, false false true, false false false",
++        )
++    }
++}
++
++spec "patterns, run — a `let` with an `else`" {
++    let mark = SeenPoint { x: 4, y: 4 }
++    then "goes on only where every part takes its own" {
++        same(
++            [
++                parted(row(at(0, 2), [mark], 5)),
++                parted(row(at(1, 2), [mark], 5)),
++                parted(row(at(0, 2), [], 5)),
++                parted(row(at(0, 2), [mark], 6)),
++                parted(row(SeenShape.Empty, [mark], 5)),
++            ]
++                .join(", "),
++            "2 4, other, other, other, other",
++        )
++    }
++    then "a list, from both its ends" {
++        same(
++            [ended(xs) for xs in [[1, 8], [1, 5, 9], [1, 7], [2, 8], [8], []]].join(", "),
++            "one to the end, one to the end, other, other, other, other",
++        )
++    }
++}
++
++/// What `v` starts with, under its own name.
++fn opened(v: List<int?>) -> string {
++    let [v?, ..] = v else { return "none of ${v.length}" }
++    "first ${v}"
++}
++
++spec "patterns, run — a name taken out of the value of its own name" {
++    then "the value is read before, and in the `else`" {
++        same(
++            [opened(xs) for xs in [[3, 4], [null, 4], []]].join(", "),
++            "first 3, none of 2, none of 0",
++        )
++    }
++}
++
++enum SeenTwin {
++    Left(of: string, n: int, far: int?),
++    Right(n: int, of: string, far: int?),
++    Same(of: string, n: int, far: int?),
++    Lone(word: string?),
++    Only(word: string?),
++}
++
++/// Three names each alternative binds, some in the slot another has them in and some not: text, a number, a nullable.
++fn twinned(t: SeenTwin) -> string {
++    match t {
++        .Left(of, n, far) or .Right(n, of, far) or .Same(of, n, far) -> "${of} ${n} ${far ?? -1}",
++        .Lone(word) or .Only(word) -> word ?? "no word",
++    }
++}
++
++/// A name one alternative binds as what a nullable holds, and the other as a number.
++fn nearest(t: SeenTwin) -> string {
++    match t {
++        .Left(of, _, n?) or .Right(n, of, _) -> "${of} ${n}",
++        _ -> "neither",
++    }
++}
++
++/// Two names an `or` of lists binds at either place, and what is left of each.
++fn swapped(xs: List<string>) -> string {
++    match xs {
++        ["to", a, b, ..rest] or [b, "from", a, ..rest] -> "${a} ${b} ${rest.length}",
++        _ -> "neither",
++    }
++}
++
++/// An `or` inside one alternative of another.
++fn nested(s: SeenRow) -> string {
++    match s {
++        SeenRow { shape: .Inked(.Red(n) or .Green(n)), marks: [SeenPoint { x, .. }, ..], .. } or SeenRow { shape: .At(SeenPoint { x, y: n }), .. } -> "${x} ${n}",
++        _ -> "neither",
++    }
++}
++
++enum SeenTree {
++    Opt(of: SeenTree),
++    Lst(of: SeenTree),
++    Ren(name: string, of: SeenTree),
++    Ent(k: SeenTree, v: SeenTree),
++    Sid(a: SeenTree, b: SeenTree),
++    Leaf,
++}
++
++impl SeenTree {
++    fn children() -> List<SeenTree> {
++        match self {
++            .Opt(inner) or .Lst(inner) or .Ren(_, inner) -> [inner],
++            .Ent(key, value) or .Sid(key, value) -> [key, value],
++            .Leaf -> [],
++        }
++    }
++
++    fn size() -> int { 1 + self.children().map(it.size()).sum() }
++}
++
++spec "patterns, run — an `or` and its names" {
++    then "each name, in one slot or in two, whatever it holds" {
++        same(
++            [
++                twinned(SeenTwin.Left("a", 1, 2)),
++                twinned(SeenTwin.Right(3, "b", null)),
++                twinned(SeenTwin.Same("c", 4, 5)),
++                twinned(SeenTwin.Lone("w")),
++                twinned(SeenTwin.Only(null)),
++            ]
++                .join(", "),
++            "a 1 2, b 3 -1, c 4 5, w, no word",
++        )
++    }
++    then "a name one of them takes out of a nullable" {
++        same(
++            [
++                nearest(SeenTwin.Left("a", 1, 2)),
++                nearest(SeenTwin.Left("a", 1, null)),
++                nearest(SeenTwin.Right(3, "b", null)),
++            ]
++                .join(", "),
++            "a 2, neither, b 3",
++        )
++    }
++    then "lists, each name at its own place" {
++        same(
++            [swapped(xs) for xs in [["to", "p", "q"], ["q", "from", "p", "r"], ["p", "q", "r"]]]
++                .join(", "),
++            "p q 0, p q 1, neither",
++        )
++    }
++    then "an `or` in one of them" {
++        let mark = SeenPoint { x: 4, y: 4 }
++        same(
++            [
++                nested(row(SeenShape.Inked(SeenInk.Red(1)), [mark], 5)),
++                nested(row(SeenShape.Inked(SeenInk.Green(2)), [mark], 5)),
++                nested(row(at(6, 3), [], 5)),
++                nested(row(SeenShape.Empty, [mark], 5)),
++            ]
++                .join(", "),
++            "4 1, 4 2, 6 3, neither",
++        )
++    }
++    then "a tree's children, through every variant that has one or two" {
++        same(
++            "${SeenTree.Ren("a", SeenTree.Ent(SeenTree.Sid(SeenTree.Leaf, SeenTree.Lst(SeenTree.Leaf)), SeenTree.Opt(SeenTree.Leaf))).size()}",
++            "8",
++        )
++    }
++}
+diff --git a/packages/avra3/src/tests/payloads_spec.av b/packages/avra3/src/tests/payloads_spec.av
+new file mode 100644
+index 0000000..6dc14d8
+--- /dev/null
++++ b/packages/avra3/src/tests/payloads_spec.av
+@@ -0,0 +1,74 @@
++// What a variant carries, run: a payload written `null` is the absence its seat holds, in an enum over a type as in any.
++use @std.test.{same}
++
++type SeenSpot = { x: int, y: int }
++enum SeenHeld<T> { Full(v: T), Pair(v: T, n: int), Gone }
++
++fn numbered(r: Result<int?, string>) -> string {
++    match r { .Ok(v) -> if v == null { "null" } else { "${v!}" }, .Err(e) -> e }
++}
++
++fn worded(r: Result<string?, int>) -> string {
++    match r { .Ok(v) -> v ?? "null", .Err(n) -> "${n}" }
++}
++
++fn spotted(r: Result<SeenSpot?, string>) -> string {
++    match r { .Ok(v) -> if v == null { "null" } else { "${v!.x}" }, .Err(e) -> e }
++}
++
++fn failing(r: Result<int, int?>) -> string {
++    match r { .Ok(n) -> "${n}", .Err(v) -> if v == null { "null" } else { "${v!}" } }
++}
++
++fn holding(h: SeenHeld<int?>) -> string {
++    match h {
++        .Full(v) -> if v == null { "null" } else { "${v!}" },
++        .Pair(v, n) -> if v == null { "null ${n}" } else { "${v!} ${n}" },
++        .Gone -> "gone",
++    }
++}
++
++spec "payloads, run" {
++    then "a `Result` of a nullable number" {
++        same(
++            [
++                numbered(.Ok(null)),
++                numbered(Result.Ok(null)),
++                numbered(.Ok(0)),
++                numbered(.Ok(7)),
++                numbered(.Err("no")),
++            ]
++                .join(", "),
++            "null, null, 0, 7, no",
++        )
++    }
++    then "of a nullable text" {
++        same(
++            [worded(.Ok(null)), worded(.Ok("")), worded(.Ok("a")), worded(.Err(3))].join(", "),
++            "null, , a, 3",
++        )
++    }
++    then "of a nullable record" {
++        same(
++            [spotted(.Ok(null)), spotted(.Ok(SeenSpot { x: 2, y: 3 })), spotted(.Err("no"))]
++                .join(", "),
++            "null, 2, no",
++        )
++    }
++    then "a failure that is a nullable" {
++        same([failing(.Err(null)), failing(.Err(0)), failing(.Ok(4))].join(", "), "null, 0, 4")
++    }
++    then "an enum over a type of its own, with one payload and with two" {
++        same(
++            [
++                holding(.Full(null)),
++                holding(.Full(5)),
++                holding(.Pair(null, 1)),
++                holding(.Pair(6, 2)),
++                holding(.Gone),
++            ]
++                .join(", "),
++            "null, 5, null 1, 6 2, gone",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 47b7504..d591a9c 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -53,8 +53,9 @@ export const CONTEXT_ROLE: string = "context"
+ /// The role a set of a context plays.
+ export const CONTEXT_SET_ROLE: string = "context_set"
+ 
+-/// The role an `or` of patterns plays: one pattern of it is that pattern.
+-export const ALTERNATIVES_ROLE: string = "alternatives"
++/// The role each rule of a pattern plays, and each part of one that holds another: a node holding one and playing it not is
++/// where a pattern meets a value.
++export const PATTERN_ROLE: string = "patterned"
+ 
+ /// The role a node making a closure of what it holds plays: a read inside one is caught.
+ export const CLOSES_ROLE: string = "closes"
+@@ -87,24 +88,16 @@ const LOOSE: List<SyntaxTier> = [
+ /// (read through a named type's shape).
+ const PATTERN: List<SyntaxWritten> = [
+     constraint { list_pattern = it },
+-    constraint { method(it, variant) <~ fn<either..., it> when variant, either unless soft },
+-    constraint { method(it, variant) <~ fn<record_pattern..., it> when variant, record_pattern unless either, soft },
+-    constraint { member(it, variant) <~ V when variant unless either, record_pattern, soft },
++    constraint { method(it, variant) <~ fn<either..., it> when variant, either },
++    constraint { member(it, variant) <~ V when variant unless either },
+     constraint { bound = it when bound unless present },
+     constraint { it ~= B? when present },
+     constraint { bound = B when present },
+-]
+-
+-/// What a pattern asks of the value it is matched against, and what it binds of it once taken.
+-const PATTERN_TESTS: List<SyntaxLowers> = [
+-    lower { variant_taken(variant, either) when variant },
+-    lower { bound_taken(bound, present) when bound },
+-    lower { equal_taken(number) when number },
+-    lower { equal_taken(text) when text },
+-    lower { truth_taken(yes) when yes },
+-    lower { truth_taken(no) when no },
+-    lower { absence_taken() when none },
+-    lower { any_taken() when any },
++    constraint { it ~= int when number },
++    constraint { it ~= string when text },
++    constraint { it ~= bool when yes },
++    constraint { it ~= bool when no },
++    constraint { it ~= B? when none },
+ ]
+ 
+ /// A `for`'s binders: what its source walks — one binder an element of what one binder walks, two a key and an element.
+@@ -334,12 +327,14 @@ export syntax Avra {
+     }
+     rule ctx_read { plays: [CONTEXT_ROLE], shape: shape { "ctx" "." name }, refers: ["name"], types: [constraint { it = name }], lowers: [lower { context_read(name) }] }
+     rule let_ {
+-        shape: shape { ("let" | mutable:"mut" | "state") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" (trail / block))?) }
+-        leaving: ["block", "trail"]
++        shape: shape { ("let" | mutable:"mut" | "state") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" block)?) }
++        leaving: ["block"]
+         defines: ["bound"]
+         runtime: true
+         lowers: [
+             lower { bind_present(bound, expr, block) when present },
++            lower { taken_apart(record_pattern, expr, block, mutable) when record_pattern },
++            lower { taken_apart(list_pattern, expr, block, mutable) when list_pattern },
+             lower { cell(bound, expr) when mutable, expr },
+             lower { bind(bound, expr) when expr },
+         ]
+@@ -431,13 +426,13 @@ export syntax Avra {
+     rule fn_seat { shape: shape { (writes:"mut" | "const")? ty }, spells: SyntaxSpells { of: "ty", mark: "writes" } }
+     rule binary { shape: fold(ref(test), LOOSE), types: [constraint { it = test unless operator }] }
+     rule test {
+-        shape: shape { coalesced (asks:"is" pattern)? }
++        shape: shape { coalesced (asks:"is" either)? }
+         types: [
+             constraint { it = coalesced unless asks },
+             constraint { it = bool when asks },
+-            constraint { pattern = coalesced when asks },
++            constraint { either = coalesced when asks },
+         ]
+-        lowers: [lower { tested(coalesced, pattern) when asks }]
++        lowers: [lower { tested(coalesced, either) when asks }]
+     }
+     rule coalesced { shape: fold(ref(unary), TIERS), types: OPERAND }
+     rule cell { shape: fold(ref(unary), TIERS.filter(!it.ops.contains("|"))), types: OPERAND }
+@@ -504,8 +499,6 @@ export syntax Avra {
+     rule trail {
+         plays: ["answers", CLOSES_ROLE]
+         shape: shape { "{" ((bound:name % "," "->")? stmt % newline? / arm % ("," | newline)?) "}" }
+-        runs: ["stmt"]
+-        chooses: SyntaxChooses { among: ["arm"] }
+         scope: true
+         defines: ["bound"]
+         types: [
+@@ -705,22 +698,23 @@ export syntax Avra {
+     rule row { shape: shape { cell % "|" } }
+     /// A list pattern is a list: each element pattern one of its elements, a `..rest` the list of those it skips.
+     rule list_pattern {
+-        shape: shape { "[" ((pattern | spread:".." rest:name?) % ","?)? "]" }
++        plays: [PATTERN_ROLE]
++        shape: shape { "[" ((either | spread:".." rest:name?) % ","?)? "]" }
+         defines: ["rest"]
+-        lowers: [lower { list_taken(pattern, spread, rest) }]
+         types: [
+             constraint { it ~= List<E> },
+-            constraint { pattern = E },
++            constraint { either = E },
+             constraint { rest = List<E> },
+         ]
+     }
+     /// A record pattern is the record it names: each field it names binds, or meets its own pattern, at the field's type.
+-    rule record_pattern { shape: shape { name "{" (field_pattern % ","?)? "}" }, refers: ["name"], types: [constraint { it = written.name }] }
++    rule record_pattern { plays: [PATTERN_ROLE], shape: shape { name "{" (field_pattern % ","?)? "}" }, refers: ["name"], types: [constraint { it = written.name }] }
+     rule field_pattern {
+-        shape: shape { word ":" pattern | bound:name | ".." }
++        plays: [PATTERN_ROLE]
++        shape: shape { word ":" either | bound:name | ".." }
+         defines: ["bound"]
+         types: [
+-            constraint { pattern = member(record_pattern, word) },
++            constraint { either = member(record_pattern, word) },
+             constraint { bound = member(record_pattern, bound) },
+         ]
+     }
+@@ -733,14 +727,31 @@ export syntax Avra {
+         types: [
+             constraint { it = fn<P, A> },
+             constraint { arm.pattern = P },
++            constraint { arm.record_pattern = P },
+             constraint { arm.body <: A },
+         ]
+     }
+     /// An arm: patterns over a value, and what it answers where one takes it, always written: a brace holding a value
+     /// with no `->` after it is a block. Or a hole its arms fill.
+-    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* ("if" guard:expr)? "->" body:expr | hole }, runs: ["body"], scope: true, lowers: [lower { armed(pattern, guard, body) }] }
+-    rule either { plays: [ALTERNATIVES_ROLE], shape: shape { pattern ("or" pattern)* }, types: [constraint { pattern = it }], lowers: [lower { either_taken(pattern) }] }
+-    rule pattern { plays: ["HoleSeat.Name", "HoleSeat.Expression"], shape: shape { "." variant:word ("(" (either | soft | record_pattern) % ","? ")")? ("as" member:ident)? | hole "?"? | matched:quote_ | list_pattern | bound:name present:"?"? | number | text | any:"_" | none:"null" | yes:"true" | no:"false" }, defines: ["bound", "soft", "matched", "member"], types: PATTERN, lowers: PATTERN_TESTS }
++    rule arm {
++        plays: ["HoleSeat.Arm"]
++        shape: shape { (pattern | record_pattern) ("or" (pattern | record_pattern))* ("if" guard:expr)? "->" body:expr | hole }
++        runs: ["body"]
++        scope: true
++        lowers: [lower { armed(guard, body) }]
++    }
++    /// A pattern inside another, after `is`, or an `or` of them: a record's, any other, or a name that is a word elsewhere.
++    rule either {
++        plays: [PATTERN_ROLE]
++        shape: shape { (record_pattern / pattern) ("or" (record_pattern / pattern))* | bound:soft }
++        defines: ["bound"]
++        types: [
++            constraint { pattern = it },
++            constraint { record_pattern = it },
++            constraint { bound = it },
++        ]
++    }
++    rule pattern { plays: [PATTERN_ROLE, "HoleSeat.Name", "HoleSeat.Expression"], shape: shape { "." variant:word ("(" either % ","? ")")? ("as" member:ident)? | hole "?"? | matched:quote_ | list_pattern | bound:name present:"?"? | number | text | any:"_" | none:"null" | yes:"true" | no:"false" }, defines: ["bound", "matched", "member"], types: PATTERN }
+     // A test word before a text and a block is a call of what the file reads as that word: its `block`, handed the text and
+     // the block as a closure. The word is its library's, read as any name is.
+     sugar spec_block { of: "plain", pattern: "spec \$s:str \$b:block", means: "spec.block(\$s:str, () -> \$b:block)" }
+diff --git a/packages/std-avra/src/coverage.av b/packages/std-avra/src/coverage.av
+index fbb00cd..3b3e365 100644
+--- a/packages/std-avra/src/coverage.av
++++ b/packages/std-avra/src/coverage.av
+@@ -18,10 +18,11 @@ use @std.syntax.{
+     shown as cover_shown,
+     written_type,
+ }
+-use avra.{AvraArm, AvraArms, AvraPattern}
++use avra.{AvraArm, AvraArms}
+ use items.{AvraLaid, AvraSaid, AvraVoice, voiced_at}
+ use layouts.{MARKS, RESULT_HEAD, avra_payloads, language_layout}
+ use names.{AVRA_SCOPING}
++use patterns.{AvraPat, AvraPatField, AvraPatterned}
+ use types.{AvraLayers, AvraTypedFile}
+ 
+ /// What coverage says of a file: each match missing a value, and each arm no value reaches.
+@@ -52,12 +53,14 @@ impl AvraTypedFile {
+             types: Cell.new([]),
+             known: Cell.new([]),
+             names: Cell.new([]),
++            terms: Cell.new([]),
++            labels: Cell.new({}),
+             placed: Cell.new({}),
+         }
+         let subject? = self.typed.terms.arguments(self.typed.slots[m.at]).first() else { return none }
+         let ty = c.placed_at(term_at(self.typed.terms, subject))
+-        if !c.known.get()[ty] { return none }
+         let arms? = c.arms_of(m.arm(), ty) else { return none }
++        if !c.known.get()[ty] { return none }
+         let space = CoverSpace { types: c.types.get() }
+         let result = coverage(space, ty, arms)
+         let at = (e: int) -> self.source.span_of(self.meant.origins[e])
+@@ -87,6 +90,10 @@ type AvraCovering = {
+     types: Cell<List<CoverType>>,
+     known: Cell<List<bool>>,
+     names: Cell<List<List<string>>>,
++    /// Each type, written.
++    terms: Cell<List<SyntaxTermWritten>>,
++    /// The names of the fields of each record type a record pattern reads into.
++    labels: Cell<Map<int, List<string>>>,
+     placed: Cell<Map<SyntaxType, int>>,
+ }
+ 
+@@ -102,6 +109,7 @@ impl AvraCovering {
+         let ctors = self.ctors_of(t)
+         self.known.push(ctors != null)
+         self.names.push((ctors ?? []).map(it.name))
++        self.terms.push(t)
+         if ctors != null && !ctors!.is_empty() {
+             let cs = [CoverCtor { name: c.name, fields: c.fields.map(self.placed_at) } for c in ctors!]
+             self.types.set_at(at, CoverType.Closed(cs))
+@@ -118,6 +126,15 @@ impl AvraCovering {
+         }
+     }
+ 
++    /// What `args` give each parameter of the type `head`, by the variable it reads as; none where they are not as many.
++    fn given_of(head: SyntaxHead, args: List<SyntaxTermWritten>) -> Map<string, SyntaxTermWritten>? {
++        let vars = self.own.first(head, it.params != null)?.params ?? []
++        if vars.length != args.length { return null }
++        mut given: Map<string, SyntaxTermWritten> = {}
++        for i, a in args { given.set(param_type(i).spelled(), a) }
++        given
++    }
++
+     /// The constructors of the type `head` over `args`.
+     fn made_ctors(head: SyntaxHead, args: List<SyntaxTermWritten>) -> List<AvraCtor>? {
+         if head.plain() == "bool" { return [AvraCtor { name: "false", fields: [] }, AvraCtor { name: "true", fields: [] }] }
+@@ -130,10 +147,7 @@ impl AvraCovering {
+         // A language type that is neither is open: no finite list of constructors names its values.
+         if language_layout(head) != null { return [] }
+         let laid? = self.own.first(head, it.laid != null)?.laid else { return null }
+-        let vars = self.own.first(head, it.params != null)?.params ?? []
+-        if vars.length != args.length { return null }
+-        mut given: Map<string, SyntaxTermWritten> = {}
+-        for i, a in args { given.set(param_type(i).spelled(), a) }
++        let given? = self.given_of(head, args) else { return null }
+         match laid {
+             .Enum(_, variants, names) -> [AvraCtor {
+                 name: ".${names[i]}",
+@@ -145,38 +159,83 @@ impl AvraCovering {
+ 
+     /// The arms `arms` over the type at `ty`; null where a pattern cannot be read.
+     fn arms_of(arms: List<AvraArm>, ty: int) -> List<CoverArm>? {
+-        [CoverArm { pat: self.alternatives(a.pattern(), ty)?, guarded: a.guard() != null } for a in arms]
+-    }
+-
+-    /// The patterns `ps`, any of which an arm takes.
+-    fn alternatives(ps: List<AvraPattern>, ty: int) -> CoverPat? {
+-        let read = [self.pat_of(p, ty)? for p in ps]
+-        if read.length == 1 { read[0] } else { CoverPat.Or(read) }
++        [CoverArm { pat: self.pat_of(a.read(), ty)?, guarded: a.guard() != null } for a in arms]
+     }
+ 
+     /// The pattern `p` over the type at `ty`; null where it cannot be read.
+-    fn pat_of(p: AvraPattern, ty: int) -> CoverPat? {
+-        when {
+-            p.any() != null -> CoverPat.Any
+-            p.bound() != null && p.present() == null -> CoverPat.Any
+-            p.bound() != null -> self.ctor(ty, "", [CoverPat.Any])
+-            p.none() != null -> self.ctor(ty, "null", [])
+-            p.yes() != null -> self.ctor(ty, "true", [])
+-            p.no() != null -> self.ctor(ty, "false", [])
+-            p.number() != null || p.text() != null -> if self.known.get()[ty] { CoverPat.Lit(p.written()) } else { null }
+-            p.variant() != null -> self.variant(p, ty)
+-            _ -> null
++    fn pat_of(p: AvraPat, ty: int) -> CoverPat? {
++        match p.asks {
++            .Any or .Bound(_) -> CoverPat.Any,
++            .Present(_) -> self.ctor(ty, "", [CoverPat.Any]),
++            .Absent -> self.ctor(ty, "null", []),
++            .Truth(holds) -> self.ctor(ty, "${holds}", []),
++            .Number(written) or .Text(written) -> if self.known.get()[ty] { CoverPat.Lit(written) } else { null },
++            .Variant(name, parts) -> self.variant(name, parts, ty),
++            .Record(fields) -> self.record(fields, ty),
++            .Listed(_, _, _, _) -> if p.total() { CoverPat.Any } else { null },
++            .Or(ps) -> CoverPat.Or([self.pat_of(q, ty)? for q in ps]),
++            .Unread(_) -> null,
+         }
+     }
+ 
+-    /// The variant pattern `p` over the type at `ty`, its payload's patterns over its fields' types.
+-    fn variant(p: AvraPattern, ty: int) -> CoverPat? {
+-        let c = self.names.get()[ty].index_of(".${p.variant()?.written() ?? ""}")
++    /// The variant `name` over the type at `ty`, its payloads' patterns `parts` over its fields' types; a variant written
++    /// bare takes it whatever it holds.
++    fn variant(name: string, parts: List<AvraPat>, ty: int) -> CoverPat? {
++        let c = self.names.get()[ty].index_of(".${name}")
+         if c < 0 { return null }
+         let fields = self.fields(ty, c)
+-        let parts = p.either()
++        if parts.is_empty() { return CoverPat.Ctor(c, fields.map((_f) -> CoverPat.Any)) }
+         if parts.length != fields.length { return null }
+-        CoverPat.Ctor(c, [self.alternatives(q.pattern(), fields[i])? for i, q in parts])
++        CoverPat.Ctor(c, [self.pat_of(q, fields[i])? for i, q in parts])
++    }
++
++    /// The names of the fields of the record type at `ty`, known whole from here on: a record is placed with its fields only
++    /// where a pattern reads into it. None where it is no record this program declares.
++    fn opened(ty: int) -> List<string>? {
++        let was = self.labels.get().get(ty)
++        if was != null { return was! }
++        match self.terms.get()[ty] {
++            .Made(head, args) -> self.opened_as(ty, head, args),
++            .Nullable(_) or .Var(_) or .Spread(_) or .Marked(_, _) -> null,
++        }
++    }
++
++    /// `opened`, for the type `head` over `args`.
++    fn opened_as(ty: int, head: SyntaxHead, args: List<SyntaxTermWritten>) -> List<string>? {
++        let found? = self.own.first(head, it.laid != null) else { return null }
++        let given? = self.given_of(head, args) else { return null }
++        match found.laid! {
++            .Enum(_, _, _) -> null,
++            .Record(_, members, names, _) -> {
++                let types = [avra_answer(m) for m in members]
++                if types.any(it == null) { return null }
++                let fields = [self.placed_at(substituted(f!.term(), given)) for f in types]
++                self
++                    .types
++                    .set_at(
++                        ty,
++                        CoverType
++                            .Closed([CoverCtor { name: head.name(), fields: fields, labels: names }]),
++                    )
++                self.names.set_at(ty, [head.name()])
++                self.known.set_at(ty, true)
++                self.labels.put(ty, names)
++                names
++            },
++        }
++    }
++
++    /// The record pattern asking `asked` over the type at `ty`: each field it leaves out takes every value.
++    fn record(asked: List<AvraPatField>, ty: int) -> CoverPat? {
++        let labels? = self.opened(ty) else { return null }
++        if asked.any((f) -> !labels.contains(f.name)) { return null }
++        let fields = self.fields(ty, 0)
++        CoverPat
++            .Ctor(
++                0,
++                [self
++                    .pat_of(asked.find(it.name == l)?.pat ?? AvraPat { at: 0, asks: .Any }, fields[i])? for i, l in labels],
++            )
+     }
+ 
+     /// The constructor named `name` of the type at `ty` over `ps`; null where the type has none of that name.
+diff --git a/packages/std-avra/src/layouts.av b/packages/std-avra/src/layouts.av
+index 8a592aa..3474ea4 100644
+--- a/packages/std-avra/src/layouts.av
++++ b/packages/std-avra/src/layouts.av
+@@ -249,10 +249,20 @@ export fn avra_field_layout(member: SyntaxType, owner: SyntaxType, at: AvraLayin
+     laid_term(t, at, [])
+ }
+ 
+-/// The type of the field `member` — a fn from its record to it — of a record of the type `owner`: its record's
+-/// parameters read off `owner`; none where `owner` fills them not.
++/// The type of the field `member` — a fn from its record to it — of a record of the type `owner`.
+ export fn avra_field_type(member: SyntaxType, owner: SyntaxType) -> SyntaxType? {
+     let t? = avra_answer(member) else { return null }
++    part_type(t, member, owner)
++}
++
++/// The types the variant `member` — a fn from its enum and its payloads — carries in a value of the type `owner`: none
++/// where `owner` fills its enum's parameters not.
++export fn avra_payload_types(member: SyntaxType, owner: SyntaxType) -> List<SyntaxType> {
++    [t! for p in avra_payloads(member) for t in [part_type(p, member, owner)] if t != null]
++}
++
++/// `t`, a part of the member `member`, its owner's parameters read off `owner`; none where `owner` fills them not.
++fn part_type(t: SyntaxType, member: SyntaxType, owner: SyntaxType) -> SyntaxType? {
+     let seat? = avra_seats(member).first() else { return t }
+     let fill = seat.matched(owner)
+     let ordered = [fill.get(i) for i in 0..fill.length]
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index dbaef6b..e53c824 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -60,7 +60,10 @@ use avra.{
+     AvraCmember,
+     AvraMember,
+     AvraInstance,
+-    ALTERNATIVES_ROLE,
++    AvraArm,
++    AvraLet_,
++    AvraPattern,
++    AvraTest,
+     CLOSES_ROLE,
+     NUMBERS_ROLE,
+     CONTEXT_ROLE,
+@@ -68,6 +71,7 @@ use avra.{
+     RECEIVER_ROLE,
+ }
+ use names.{AVRA_SCOPING, names_said, unbrought}
++use patterns.{AvraPat, AvraPatName, AvraPatterned, let_read}
+ use tabled.{uneven_rows}
+ use walks.{walked}
+ use layouts.{
+@@ -84,6 +88,7 @@ use layouts.{
+     avra_field_layout,
+     avra_field_type,
+     avra_layout,
++    avra_payload_types,
+     avra_answer,
+     avra_defaulted,
+     avra_valued,
+@@ -189,6 +194,8 @@ export type AvraLowering = {
+     /// Each binding whose lowering was reached, by its definition's node: one neither `bound` nor `cells` holds was
+     /// refused there, and a read of it says nothing more.
+     attempted: Cell<Map<int, bool>>,
++    /// Each `is` that binds names, by the register its truth is in: what an `if` it decides binds.
++    asking: Cell<Map<int, AvraAsked>>,
+     /// Each register holding the absence `null` mints: a pointer and `null` both lie bare, so the layout cannot tell them
+     /// apart, and `null` is the one constant a bare register holds.
+     absences: Cell<Map<int, bool>>,
+@@ -539,6 +546,7 @@ fn started_typed(typed: AvraTypedRead, seen: AvraPieceSeen, wanted: AvraOnCall)
+             cells: Cell.new(none),
+             written_seats: Cell.new({}),
+             attempted: Cell.new({}),
++            asking: Cell.new({}),
+             absences: Cell.new({}),
+             frames: list_cell(),
+             loops: Cell.new(0),
+@@ -2018,8 +2026,22 @@ export fn pronoun_of(r: SyntaxResolved) -> int? { if r.implicit && r.definition
+ /// An integer literal: its text, read.
+ @lowering
+ fn const_int(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let v? = parse_int(cx.text(args[0])) else { return cx.refuse(e, not_int(cx.text(args[0]))) }
+-    cx.minted(Layout.Word, (r) -> Ins.ConstInt(r, v))
++    cx.number_const(e, cx.text(args[0]))
++}
++
++impl AvraLowering {
++    /// The integer `written`, as a constant.
++    fn number_const(e: int, written: string) -> Reg? {
++        let v? = parse_int(written) else { return self.refuse(e, not_int(written)) }
++        self.minted(Layout.Word, (r) -> Ins.ConstInt(r, v))
++    }
++
++    /// A cell holding `v`.
++    fn celled(v: Reg) -> Reg {
++        let cell = self.minted(self.held_layout(v), (r) -> Ins.Alloca(r))
++        self.ins.push(Ins.Store(cell, v))
++        cell
++    }
+ }
+ 
+ /// A boolean literal: true where its word is `true`.
+@@ -2680,23 +2702,22 @@ type AvraCatching = { value: Reg, of: int, answer: Layout }
+ fn caught_by(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let c? = cx.catching else { return cx.refuse(e, uncaught()) }
+     let arms = cx.arms_in(args[0])
+-    let patterns = cx.nodes(args[1])
++    let written = cx.nodes(args[1]).first()
+     let l = c.answer
+-    if arms.is_empty() && patterns.is_empty() {
++    if arms.is_empty() && written == null {
+         let fallback? = cx.operand(e, args[3]) else { return null }
+         return cx.laid_as(e, fallback, l)
+     }
+     let fl? = cx.held_at(e, c.of, 1) else { return null }
+     let err? = cx.result_value(e, c.value, fl) else { return null }
+     if !arms.is_empty() { return cx.arm_after(err, arms, l) }
+-    let s = cx with { scrutinee: AvraScrutinee { value: err, binds: false, after: [], answer: l } }
+-    let took = s.alternatives(patterns)
+-    s
++    let pat = AvraPattern { tree: cx.file.meant.tree, at: written! }.read()
++    cx
+         .chosen(
+             l,
+-            took,
++            cx.takes(pat, err),
+             (x) -> {
+-                x.bind_taken(patterns)
++                x.binds_names(pat, err)
+                 x.arm(args[2], l)
+             },
+             (x) -> x.arm_after(err, [], l),
+@@ -2818,8 +2839,7 @@ impl AvraLowering {
+         let parts = [self.slot(e, cells, i, Layout.Word) for i in 0..2]
+         if parts.any(it == null) { return self.zero(l) }
+         let c? = self.made_record(e, cancel, parts.map(it!), self.type_of(pattern)) else { return self.zero(l) }
+-        (self with { scrutinee: AvraScrutinee { value: c, binds: false, after: [], answer: l } })
+-            .bind_taken([pattern])
++        self.binds_names(AvraPattern { tree: self.file.meant.tree, at: pattern }.read(), c)
+         let v? = self.operand(e, handled) else { return self.zero(l) }
+         self.laid_as(e, v, l) ?? self.zero(l)
+     }
+@@ -3154,7 +3174,7 @@ impl AvraLowering {
+     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
+     fn fresh() -> AvraLowering {
+         let none: Map<int, Reg> = {}
+-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), instance: null, cleaning: null, answer: null, answering: null, tasking: null, collecting: null, path_reads: null, seats_kept: [], caught_here: [] }
++        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), written_seats: Cell.new({}), attempted: Cell.new({}), asking: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), instance: null, cleaning: null, answer: null, answering: null, tasking: null, collecting: null, path_reads: null, seats_kept: [], caught_here: [] }
+     }
+ 
+     /// Each binding `names` holds, its lowering reached.
+@@ -3401,8 +3421,7 @@ impl AvraLowering {
+     fn variant_names(head: SyntaxHead) -> List<string>? {
+         let laid = self.laying.laid(head)
+         if laid != null { return match laid! { .Enum(_, _, names) -> names, .Record(_, _, _, _) -> null } }
+-        let marked = [n for e in self.declared.entries(head) for n, ms in e.members ?? {} if ms.any(it.marks.has(VARIANT_MARK))]
+-        if marked.is_empty() { null } else { marked }
++        self.declared.gathered_variants(head)
+     }
+ 
+     /// `a op b` over two values of one layout: a machine comparison over scalars, the runtime's over texts — which
+@@ -3975,13 +3994,14 @@ impl AvraLowering {
+         self.seated_as(e, v, written)
+     }
+ 
+-    /// The types the variant `tag` of the enum `head` declares its payloads, each a seat its value fills — none for a
+-    /// generic enum, whose payloads are boxed as they come.
+-    fn payload_seats(head: SyntaxHead, tag: int) -> List<SyntaxType> {
++    /// The types the variant `tag` of a value of the enum type `t` carries, each a seat its value fills.
++    fn payload_seats(t: SyntaxType, tag: int) -> List<SyntaxType> {
++        let head? = t.head() else { return [] }
++        if head == RESULT_HEAD { return t.args().drop(tag).take(1) }
+         let laid? = self.laying.laid(head) else { return [] }
+         match laid {
+-            .Enum(params, variants, _n) -> if params == 0 { avra_payloads(variants[tag]) } else { [] },
+-            .Record(_p, _f, _n, _d) -> [],
++            .Enum(_, variants, _) -> avra_payload_types(variants[tag], t),
++            .Record(_, _, _, _) -> [],
+         }
+     }
+ 
+@@ -3997,7 +4017,7 @@ impl AvraLowering {
+         let tag = self.variant_names(head)?.index_of(name) ?? -1
+         if tag < 0 { return self.refuse(e, unread_member(head, name)) }
+         let l? = avra_layout(written, self.laying) else { return self.unlaid_at(e, written) }
+-        let seats = self.payload_seats(head, tag)
++        let seats = self.payload_seats(written, tag)
+         let given = [if i < seats.length { self.seated_as(e, p, seats[i]) } else { p } for i, p in payloads]
+         if given.any(it == null) { return null }
+         let payloads = given.map(it!)
+@@ -4025,7 +4045,7 @@ impl AvraLowering {
+     /// A read of `name` resolving to `d` that no binding holds: the fn declared there, as a value — refused where it is
+     /// generic or no fn is declared there.
+     fn declared_value(e: int, d: int, name: string) -> Reg? {
+-        let f? = self.fns.get(d) else { return self.refuse(e, unbound(name)) }
++        let f? = self.fns.get(d) else { return self.refuse(e, if self.asks_binding(d) { unheld(name) } else { unbound(name) }) }
+         if f.generic { self.refuse(e, generic_value(f.name)) } else { self.fn_value(e, f.name) }
+     }
+ 
+@@ -4240,7 +4260,16 @@ fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let cond? = cx.operand(e, args[0]) else { return null }
+     let other = if cx.nodes(args[2]).is_empty() { args[3] } else { args[2] }
+     let l = if cx.nodes(other).is_empty() { Layout.Void } else { cx.layout_of(e) ?? Layout.Void }
+-    cx.chosen(l, cond, (x) -> x.arm(args[1], l, x.type_of(e)), (x) -> x.arm(other, l, x.type_of(e)))
++    cx
++        .chosen(
++            l,
++            cond,
++            (x) -> {
++                x.binds_asked(cond)
++                x.arm(args[1], l, x.type_of(e))
++            },
++            (x) -> x.arm(other, l, x.type_of(e)),
++        )
+ }
+ 
+ /// A loop: its condition asked each turn, its body run while it holds — the condition between `LoopStart` and
+@@ -6141,9 +6170,8 @@ fn variant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     cx.made_variant(e, cx.text(args[0]), given)
+ }
+ 
+-/// What a pattern is matched against: the value, whether a taken arm is binding its names, the arms after this one, and
+-/// the layout the match answers in.
+-type AvraScrutinee = { value: Reg, binds: bool, after: List<int>, answer: Layout, parts: List<int> = [], type: SyntaxType? = null }
++/// What the arms of a `match` ask: the value, the arms after the one being lowered, the layout they answer in, and the type.
++type AvraScrutinee = { value: Reg, after: List<int>, answer: Layout, type: SyntaxType? = null }
+ 
+ /// A `match`: its subject lowered once, then its arms in order — each a region taken where its patterns take the value.
+ @lowering
+@@ -6153,13 +6181,15 @@ fn matched(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     cx.arm_after(v, cx.arms_in(args[1]), cx.layout_of(e) ?? Layout.Void, cx.type_of(e))
+ }
+ 
+-/// A value asked `is` a pattern: whether the pattern takes it, binding nothing.
++/// A value asked `is` a pattern: whether the pattern takes it — what it binds kept for the `if` it decides.
+ @lowering
+ fn tested(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let v? = cx.operand(e, args[0]) else { return null }
+-    let at? = cx.nodes(args[0]).first() else { return null }
+-    (cx with { scrutinee: AvraScrutinee { value: v, binds: false, after: [], answer: Layout.Truth, type: cx.type_of(at) } })
+-        .alternatives(cx.nodes(args[1]))
++    let asked? = AvraTest { tree: cx.file.meant.tree, at: e }.either() else { return cx.refuse(e, not_one(0)) }
++    let pat = asked.read()
++    let took = cx.takes(pat, v)
++    if !pat.names(cx.file.meant.tree).is_empty() { cx.asking.put(took.index, AvraAsked { pat: pat, value: v }) }
++    took
+ }
+ 
+ /// An arm: where one of its patterns takes the value and its guard holds, its names bound and its body answered;
+@@ -6168,95 +6198,52 @@ fn tested(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ @rows("avra_trap")
+ fn armed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    let patterns = cx.nodes(args[0])
+-    let took = cx.alternatives(patterns)
+-    let held = if cx.nodes(args[1]).is_empty() { took } else { cx.guarded(e, took, patterns, args[1]) }
++    let pat = AvraArm { tree: cx.file.meant.tree, at: e }.read()
++    let took = cx.takes(pat, s.value)
++    let held = if cx.nodes(args[0]).is_empty() { took } else { cx.guarded(e, took, pat, s.value, args[0]) }
+     cx
+         .chosen(
+             s.answer,
+             held,
+             (x) -> {
+-                x.bind_taken(patterns)
+-                x.arm(args[2], s.answer, s.type)
++                x.binds_names(pat, s.value)
++                x.arm(args[1], s.answer, s.type)
+             },
+             (x) -> x.arm_after(s.value, s.after, s.answer, s.type),
+         )
+ }
+ 
+-/// A variant pattern: the value's tag is the variant's, and each payload is taken by its pattern — bound, once taken.
+-@lowering
+-@rows("avra_slot_get", "avra_slot_present")
+-fn variant_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    let head? = cx.head_of(e) else { return cx.unlaid_at(e, cx.type_of(e)) }
+-    let name = cx.text(args[0])
+-    let tag = cx.variant_names(head)?.index_of(name) ?? -1
+-    if tag < 0 { return cx.refuse(e, unread_member(head, name)) }
+-    let parts = cx.nodes(args[1]).map(cx.lone_pattern)
+-    let s = s with { parts: parts }
+-    if s.binds {
+-        for i, p in parts { cx.within_payload(e, s, i, p) }
+-        return cx.truth(true)
+-    }
+-    let own? = cx.tag_of(e, s.value) else { return null }
+-    let wanted = cx.word(tag)
+-    let same = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, own, wanted))
+-    if parts.is_empty() { return same }
+-    cx.chosen(Layout.Truth, same, (c) -> c.payloads_taken(e, s, parts, 0), (c) -> c.truth(false))
+-}
+-
+-/// A name, perhaps ending in `?`: it takes every value, or a present one, and binds it — what it holds, for `?`.
++/// A record or a list taken apart by a `let`: each name of its pattern bound — a `mut` one in a cell — where the pattern
++/// takes the value, the `else` run where it does not. A pattern that takes only some values has one.
+ @lowering
+-fn bound_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    let present = !cx.nodes(args[1]).is_empty()
+-    if !s.binds { return if present { cx.present(s.value, cx.type_of(e).nullable()) } else { cx.truth(true) } }
+-    let d? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+-    cx.bound.put(d, if present { cx.held_in(s.value) } else { s.value })
+-    cx.truth(true)
+-}
+-
+-/// An `or` of patterns inside another's payload: taken where one of them takes the value, binding as an arm's `or` does.
+-@lowering
+-fn either_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    let patterns = cx.nodes(args[0])
+-    if !s.binds { return cx.alternatives(patterns) }
+-    cx.bind_taken(patterns)
+-    cx.truth(true)
+-}
+-
+-/// A number or a text: the value is equal to it.
+-@lowering
+-@rows("avra_str_concat", "avra_streq", "avra_bytes_eq", "avra_shape_same")
+-fn equal_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    if s.binds { return cx.truth(true) }
+-    let literal? = (if cx.held_layout(s.value) is .Word { const_int(cx, e, args) } else { const_str(cx, e, args) }) else { return null }
+-    cx.compared(e, Operation.Eq, s.value, literal)
+-}
+-
+-/// `true` or `false`: the value is it.
+-@lowering
+-fn truth_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    if s.binds { return cx.truth(true) }
+-    if cx.text(args[0]) == "true" { return s.value }
+-    cx.minted(Layout.Truth, (r) -> Ins.Un(r, UnOp.Not, s.value))
+-}
+-
+-/// `null`: the value is absent.
+-@lowering
+-fn absence_taken(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    if s.binds { return cx.truth(true) }
+-    cx.null_compared(e, Operation.Eq, s.value, cx.type_of(e).nullable())
++fn taken_apart(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
++    let tree = cx.file.meant.tree
++    let l = AvraLet_ { tree: tree, at: e }
++    let pat? = let_read(l) else { return cx.refuse(e, not_one(0)) }
++    let names = pat.names(tree)
++    for n in names { cx.attempted.put(n.at, true) }
++    let v? = cx.operand(e, args[1]) else { return null }
++    let otherwise = cx.nodes(args[2])
++    if !pat.total() {
++        if otherwise.is_empty() { return cx.refuse(pat.at, untaken(tree.text_of(pat.at))) }
++        cx
++            .void_unless(
++                cx.takes(pat, v),
++                (body) -> {
++                    for n in otherwise { let _ = body.lowered(n) }
++                },
++            )
++    }
++    cx.binds_names(pat, v)
++    if !cx.nodes(args[3]).is_empty() {
++        for n in names {
++            let held? = cx.bound.get().get(n.at) else { continue }
++            cx.cells.put(n.at, cx.celled(held))
++        }
++    }
++    v
+ }
+ 
+-/// `_`: every value.
+-@lowering
+-fn any_taken(cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { cx.truth(true) }
+-
+ impl AvraLowering {
+     /// The arms `arms` matched against `v` in order, answering in `l`: the program trapped where none takes it.
+     fn arm_after(v: Reg, arms: List<int>, l: Layout, t: SyntaxType? = null) -> Reg? {
+@@ -6265,144 +6252,320 @@ impl AvraLowering {
+             self.ins.push(Ins.CallRtVoid("avra_trap", [said!]))
+             return self.zero(l)
+         }
+-        (self with { scrutinee: AvraScrutinee { value: v, binds: false, after: arms.drop(1), answer: l, type: t } })
++        (self with { scrutinee: AvraScrutinee { value: v, after: arms.drop(1), answer: l, type: t } })
+             .lowered(first)
+     }
+ 
+-    /// Whether one of `patterns` takes the scrutinee, each asked only where the ones before do not.
+-    fn alternatives(patterns: List<int>) -> Reg {
+-        let first? = patterns.first() else { return self.truth(false) }
+-        let took = self.lowered(first) ?? self.truth(false)
+-        if patterns.length == 1 { return took }
+-        self
+-            .chosen(Layout.Truth, took, (c) -> c.truth(true), (c) -> c.alternatives(patterns.drop(1)))
+-    }
+-
+-    /// Where `took`, the arm's names bound and its guard asked; false where not.
+-    fn guarded(e: int, took: Reg, patterns: List<int>, guard: SyntaxLowered) -> Reg {
++    /// Where `took`, the names of `pat` bound to what `v` holds and the guard asked; false where not.
++    fn guarded(e: int, took: Reg, pat: AvraPat, v: Reg, guard: SyntaxLowered) -> Reg {
+         self
+             .chosen(
+                 Layout.Truth,
+                 took,
+                 (c) -> {
+-                    c.bind_taken(patterns)
++                    c.binds_names(pat, v)
+                     c.operand(e, guard)
+                 },
+                 (c) -> c.truth(false),
+             )
+     }
+ 
+-    /// The names a taken arm's patterns bind, bound: one pattern's as it takes them; an `or`'s each from whichever
+-    /// pattern took the value — every one of them binds it, at one type.
+-    fn bind_taken(patterns: List<int>) {
+-        let s? = self.scrutinee else { return }
+-        if patterns.length == 1 {
+-            let _ = (self with { scrutinee: s with { binds: true } }).lowered(patterns[0])
+-            return
+-        }
+-        let held = patterns.flat_map(self.under)
+-        let binders = self.reads.values().distinct().filter((d) -> held.contains(d))
+-        mut found: Map<string, Reg> = {}
+-        for d in binders {
+-            let name = self.text_of(d)
+-            if found.has(name) { continue }
+-            let l? = self.layout_of(d) else { continue }
+-            let v? = self.either_bound(patterns, name, l) else { continue }
+-            found.set(name, v)
+-        }
+-        for d in binders {
+-            let v? = found.get(self.text_of(d)) else { continue }
+-            self.bound.put(d, v)
++    /// The tag of the enum value `v`: the word itself, a value enum's first part, a box's first slot.
++    fn tag_of(e: int, v: Reg) -> Reg? {
++        match self.held_layout(v) {
++            .Word -> v,
++            .Tagged(_) -> self.part(v, 0),
++            .Boxed(_) -> self.slot(e, v, 0, Layout.Word),
++            .Void or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> self.refuse(e, untagged(self.held_layout(v).spelled())),
+         }
+     }
+ 
+-    /// The value the name `name` binds, laid out `l`, in the first of `patterns` that takes the scrutinee: each asked
+-    /// only where the ones before it do not, the last taken as it stands.
+-    fn either_bound(patterns: List<int>, name: string, l: Layout) -> Reg? {
+-        let s? = self.scrutinee else { return null }
+-        let first = patterns[0]
+-        let bind = (cx: AvraLowering) -> cx.bound_named(first, name)
+-        if patterns.length == 1 { return bind(self) }
+-        let took = (self with { scrutinee: s with { binds: false } }).lowered(first) ?? self
+-            .truth(false)
+-        self.chosen(l, took, bind, (cx) -> cx.either_bound(patterns.drop(1), name, l))
+-    }
++}
+ 
+-    /// The value the name `name` binds in the pattern `p`, taken as it binds: none where it binds no such name.
+-    fn bound_named(p: int, name: string) -> Reg? {
+-        let s? = self.scrutinee else { return null }
+-        let _ = (self with { scrutinee: s with { binds: true } }).lowered(p)
+-        let d? = self.under(p).find((n) -> self.bound.get().has(n) && self.text_of(n) == name) else { return null }
+-        self.bound.get().get(d)
+-    }
++/// A value a pattern meets inside another's: the pattern, and how the value is read.
++type AvraPatPart = { pat: AvraPat, held: fn(AvraLowering) -> Reg? }
++
++/// A pattern an `is` asked, and the value it asked: what an `if` it decides binds.
++type AvraAsked = { pat: AvraPat, value: Reg }
+ 
+-    /// The pattern `p` stands for: the one pattern an `or` of one holds, else `p` itself.
+-    fn lone_pattern(p: int) -> int {
+-        let r? = self.file.meant.tree.rule_of(p) else { return p }
+-        let inner = self.file.meant.tree.nodes_in(p)
+-        if self.lowering.plays[r].contains(ALTERNATIVES_ROLE) && inner.length == 1 { inner[0] } else { p }
++/// Whether the pattern `p` takes `v`: held to the rows a pattern of any kind asks by.
++@rows("avra_slot_get", "avra_array_get", "avra_array_len", "avra_bytes_eq", "avra_shape_same", "avra_slot_present", "avra_str_concat", "avra_streq", "avra_stride_at", "avra_stride_len")
++fn pattern_taken(cx: AvraLowering, p: AvraPat, v: Reg) -> Reg? { cx.meets(p, v) }
++
++/// The names of the pattern `p` bound to what they name in `v`: held to the rows a pattern of any kind binds by.
++@rows("avra_slot_get", "avra_array_get", "avra_array_len", "avra_array_slice", "avra_bytes_eq", "avra_shape_same", "avra_slot_present", "avra_str_concat", "avra_streq", "avra_stride_at", "avra_stride_len", "avra_stride_slice")
++fn pattern_bound(cx: AvraLowering, p: AvraPat, v: Reg) -> Reg? {
++    cx.names_bound(p, v)
++    null
++}
++
++impl AvraLowering {
++    /// Whether the pattern `p` takes the value `v`.
++    fn takes(p: AvraPat, v: Reg) -> Reg { self.marked(p.at, "pattern_taken", (cx) -> pattern_taken(cx, p, v)) ?? self.truth(false) }
++
++    /// Each name the pattern `p` binds, bound to what it names in the value `v`, which `p` took.
++    fn binds_names(p: AvraPat, v: Reg) { let _ = self.marked(p.at, "pattern_bound", (cx) -> pattern_bound(cx, p, v)) }
++
++    /// Whether the pattern `p` takes the value `v`: false, and refused, for a form no value is asked by.
++    fn meets(p: AvraPat, v: Reg) -> Reg {
++        let took = match p.asks {
++            .Any or .Bound(_) -> self.truth(true),
++            .Present(_) -> self.present(v, self.met_type(p).nullable()),
++            .Absent -> self.null_compared(p.at, Operation.Eq, v, self.met_type(p).nullable()),
++            .Truth(holds) -> if holds { v } else { self.minted(Layout.Truth, (r) -> Ins.Un(r, UnOp.Not, v)) },
++            .Number(written) -> self.equals(p.at, v, self.number_const(p.at, written)),
++            .Text(written) -> self.equals(p.at, v, self.spelled_const(literal(written))),
++            .Variant(name, parts) -> self.takes_variant(p, v, name, parts),
++            .Record(_) -> self.takes_parts(self.parts_met(p, v), 0),
++            .Listed(parts, _, open, _) -> self.takes_list(p, v, parts, open),
++            .Or(ps) -> self.takes_any(ps, v),
++            .Unread(form) -> self.refuse(p.at, unread_pattern(form)),
++        }
++        took ?? self.truth(false)
+     }
+ 
+-    /// Node `e` and every node below it.
+-    fn under(e: int) -> List<int> { [e].concat(self.file.meant.tree.children(e).flat_map(self.under)) }
++    /// Whether `v` is `literal`, where there is one.
++    fn equals(e: int, v: Reg, literal: Reg?) -> Reg? { if literal == null { null } else { self.compared(e, Operation.Eq, v, literal!) } }
+ 
+-    /// The tag of the enum value `v`: the word itself, a value enum's first part, a box's first slot.
+-    fn tag_of(e: int, v: Reg) -> Reg? {
+-        match self.held_layout(v) {
+-            .Word -> v,
+-            .Tagged(_) -> self.part(v, 0),
+-            .Boxed(_) -> self.slot(e, v, 0, Layout.Word),
+-            .Void or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> self.refuse(e, untagged(self.held_layout(v).spelled())),
++    /// The type of the value `p` meets: its own node's, or its first alternative's.
++    fn met_type(p: AvraPat) -> SyntaxType {
++        match p.asks {
++            .Or(ps) -> self.met_type(ps[0]),
++            .Any or .Bound(_) or .Present(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Variant(_, _) or .Record(_) or .Listed(_, _, _, _) or .Unread(_) -> self.type_of(p.at),
+         }
+     }
+ 
+-    /// The slot payload `i` of the variant being matched begins at in its box: after the tag and the payloads before it.
+-    fn payload_slot(parts: List<int>, i: int) -> int? {
+-        let before? = slot_after(parts.take(i).map(self.layout_of)) else { return null }
+-        before + 1
++    /// Whether one of `ps` takes `v`, each asked only where the ones before do not.
++    fn takes_any(ps: List<AvraPat>, v: Reg) -> Reg {
++        let took = self.meets(ps[0], v)
++        if ps.length == 1 { return took }
++        self.chosen(Layout.Truth, took, (c) -> c.truth(true), (c) -> c.takes_any(ps.drop(1), v))
++    }
++
++    /// Whether `v` is the variant `name`, each of its payloads taken by its pattern in `parts`.
++    fn takes_variant(p: AvraPat, v: Reg, name: string, parts: List<AvraPat>) -> Reg? {
++        let t = self.met_type(p)
++        let head? = t.head() else { return self.unlaid_at(p.at, t) }
++        let tag = self.variant_names(head)?.index_of(name) ?? -1
++        if tag < 0 { return self.refuse(p.at, unread_member(head, name)) }
++        let own? = self.tag_of(p.at, v) else { return null }
++        let wanted = self.word(tag)
++        let same = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, own, wanted))
++        self.takes_parts_where(same, p, v, parts)
++    }
++
++    /// Whether the list `v` holds as many elements as `parts` — at least as many where its pattern `p` is `open` — and each pattern
++    /// of `p` takes its own.
++    fn takes_list(p: AvraPat, v: Reg, parts: List<AvraPat>, open: bool) -> Reg? {
++        let elem? = avra_element(self.met_type(p), self.laying) else { return self.unlaid_at(p.at, self.met_type(p)) }
++        let count = self.elements_in(v, elem)
++        let least = self.word(parts.length)
++        let op = if open { Operation.Ge } else { Operation.Eq }
++        let fits = self.minted(Layout.Truth, (r) -> Ins.Bin(r, op, count, least))
++        self.takes_parts_where(fits, p, v, parts)
++    }
++
++    /// `first`, and each part of `v` taken by its own pattern in `p`, whose parts are `parts`: asked only where `first` holds.
++    fn takes_parts_where(first: Reg, p: AvraPat, v: Reg, parts: List<AvraPat>) -> Reg {
++        if parts.all(it.total()) { return first }
++        self
++            .chosen(Layout.Truth, first, (c) -> c.takes_parts(c.parts_met(p, v), 0), (c) -> c.truth(false))
++    }
++
++    /// Whether each of `parts` from `i` on is taken by its pattern, each asked only where the ones before were — one whose
++    /// pattern takes every value not at all.
++    fn takes_parts(parts: List<AvraPatPart>, i: int) -> Reg {
++        if i >= parts.length { return self.truth(true) }
++        if parts[i].pat.total() { return self.takes_parts(parts, i + 1) }
++        let read = parts[i].held
++        let held? = read(self) else { return self.truth(false) }
++        let took = self.meets(parts[i].pat, held)
++        if parts.drop(i + 1).all(it.pat.total()) { return took }
++        self.chosen(Layout.Truth, took, (c) -> c.takes_parts(parts, i + 1), (c) -> c.truth(false))
++    }
++
++    /// Each part of `v` the pattern `p` reads into, with its own pattern: a variant's payloads, a record's fields, a
++    /// list's elements.
++    fn parts_met(p: AvraPat, v: Reg) -> List<AvraPatPart> {
++        match p.asks {
++            .Variant(_, parts) -> [AvraPatPart { pat: q, held: (c) -> c.payload(p.at, v, parts, i) } for i, q in parts],
++            .Record(fields) -> [AvraPatPart { pat: f.pat, held: (c) -> c.field_met(p, v, f.name) } for f in fields],
++            .Listed(parts, lead, _, _) -> [AvraPatPart { pat: q, held: (c) -> c.element_met(p, v, parts.length, lead, i) } for i, q in parts],
++            .Any or .Bound(_) or .Present(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Or(_) or .Unread(_) -> [],
++        }
+     }
+ 
+-    /// Payload `i` of the scrutinee `s`, laid out `l`: a value enum's second part, a box's slots after its tag and the
+-    /// payloads before it.
+-    fn payload(e: int, s: AvraScrutinee, i: int, l: Layout) -> Reg? {
+-        let v = s.value
++    /// Payload `i` of the enum value `v`, its payloads' patterns `parts`: a value enum's second part, a box's cells after
++    /// its tag and the payloads before it.
++    fn payload(e: int, v: Reg, parts: List<AvraPat>, i: int) -> Reg? {
++        let l? = self.met_layout(parts[i]) else { return self.unlaid_at(parts[i].at, self.met_type(parts[i])) }
+         match self.held_layout(v) {
+             .Tagged(_) -> if i == 0 { self.minted(l, (r) -> Ins.Extract(r, v, 1)) } else { self.refuse(e, untagged("tagged")) },
+             .Boxed(_) -> {
+-                let at? = self.payload_slot(s.parts, i) else { return self.refuse(e, unslotted()) }
+-                self.gathered(e, v, at, l)
++                let before? = slot_after(parts.take(i).map(self.met_layout)) else { return self.refuse(e, unslotted()) }
++                self.gathered(e, v, before + 1, l)
+             },
+             .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> self.refuse(e, untagged(self.held_layout(v).spelled())),
+         }
+     }
+ 
+-    /// Whether the payloads from `i` on are each taken by their patterns in `parts`, each asked only where the ones
+-    /// before were.
+-    fn payloads_taken(e: int, s: AvraScrutinee, parts: List<int>, i: int) -> Reg {
+-        if i >= parts.length { return self.truth(true) }
+-        let l? = self.layout_of(parts[i]) else { return self.payloads_taken(e, s, parts, i + 1) }
+-        let held? = self.payload(e, s, i, l) else { return self.truth(false) }
+-        let took = (self with { scrutinee: s with { value: held } }).lowered(parts[i]) ?? self
+-            .truth(false)
+-        if i + 1 >= parts.length { return took }
+-        self
+-            .chosen(Layout.Truth, took, (c) -> c.payloads_taken(e, s, parts, i + 1), (c) -> c.truth(false))
++    /// How the value `p` meets is laid out; none where its type has no layout yet.
++    fn met_layout(p: AvraPat) -> Layout? { avra_layout(self.met_type(p), self.laying) }
++
++    /// The field `name` of the record `v` the pattern `p` meets.
++    fn field_met(p: AvraPat, v: Reg, name: string) -> Reg? {
++        let t = self.met_type(p)
++        let fields? = self.fields(t) else { return self.refuse(p.at, unread_member(t.head(), name)) }
++        let i = fields.names.index_of(name)
++        if i < 0 { return self.refuse(p.at, unread_member(t.head(), name)) }
++        let l? = avra_field_layout(fields.members[i], t, self.laying) else { return self.unlaid_at(p.at, t) }
++        self.field_read(p.at, v, t, name, l)
+     }
+ 
+-    /// Payload `i` of `s`'s value, bound by its pattern `p` — none where its type has no layout, as `_`'s may not.
+-    fn within_payload(e: int, s: AvraScrutinee, i: int, p: int) {
+-        let l? = self.layout_of(p) else {
+-            let _ = self.unlaid_at(p, self.type_of(p))
+-            return
++    /// The element of the list `v` that the pattern at `i` of the `written` ones of `p` meets: its place from the start
++    /// among the first `lead`, from the end after them.
++    fn element_met(p: AvraPat, v: Reg, written: int, lead: int, i: int) -> Reg? {
++        let elem? = avra_element(self.met_type(p), self.laying) else { return self.unlaid_at(p.at, self.met_type(p)) }
++        let place = if i < lead { self.word(i) } else { self.from_end(self.elements_in(v, elem), written - i) }
++        self.element_at(p.at, v, place, elem, unindexed(elem.spelled()))
++    }
++
++    /// The place `back` before the end of a list of `count` elements.
++    fn from_end(count: Reg, back: int) -> Reg {
++        let by = self.word(back)
++        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, count, by))
++    }
++
++    /// Each name the pattern `p` binds, bound to what it names in the value `v`, which `p` took.
++    fn names_bound(p: AvraPat, v: Reg) {
++        match p.asks {
++            .Bound(name) -> { self.bound.put(name, v) },
++            .Present(name) -> { self.binds_to(name, self.present_at(name, v)) },
++            .Listed(parts, lead, _, skipped) -> {
++                self.binds_parts(p, v)
++                if skipped != null { self.binds_to(skipped!, self.rest_met(p, v, parts.length, lead, skipped!)) }
++            },
++            .Or(_) -> { self.binds_either(p, v) },
++            .Any or .Variant(_, _) or .Record(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Unread(_) -> { self.binds_parts(p, v) },
++        }
++    }
++
++    /// The name at `name` bound to `held`, where there is one.
++    fn binds_to(name: int, held: Reg?) { if held != null { self.bound.put(name, held!) } }
++
++    /// What the nullable `v` holds, as the name at `name` is laid out.
++    fn present_at(name: int, v: Reg) -> Reg? {
++        let l? = self.laid(name) else { return null }
++        self.present_as(name, v, l)
++    }
++
++    /// The names of each part of `v` the pattern `p` reads into, bound: one that binds none is not read.
++    fn binds_parts(p: AvraPat, v: Reg) {
++        for part in self.parts_met(p, v) {
++            if part.pat.names(self.file.meant.tree).is_empty() { continue }
++            let read = part.held
++            let held? = read(self) else { continue }
++            self.names_bound(part.pat, held)
++        }
++    }
++
++    /// The elements of `v` between the first `lead` of the `written` patterns and the others, as the name at `rest` is
++    /// laid out.
++    fn rest_met(p: AvraPat, v: Reg, written: int, lead: int, rest: int) -> Reg? {
++        let elem? = avra_element(self.met_type(p), self.laying) else { return null }
++        let l? = self.laid(rest) else { return null }
++        let to = self.from_end(self.elements_in(v, elem), written - lead)
++        self.sliced(v, self.word(lead), to, elem, l)
++    }
++
++    /// Each name of the `or` `p` a read reaches, bound in each of its patterns to what it names in the first that takes `v`.
++    fn binds_either(p: AvraPat, v: Reg) {
++        let names = p.names(self.file.meant.tree)
++        let read = self.reads.values()
++        for name in names.filter((n) -> read.contains(n.at)).map(it.name).distinct() {
++            let held = self.named_by(p, v, name)
++            for n in names.filter(it.name == name) { self.binds_to(n.at, held) }
++        }
++    }
++
++    /// What the name `name` names in the value `v`, which the pattern `p` took: read alone, and bound nowhere.
++    fn named_by(p: AvraPat, v: Reg, name: string) -> Reg? {
++        match p.asks {
++            .Bound(_) -> v,
++            .Present(at) -> self.present_at(at, v),
++            .Listed(parts, lead, _, skipped) -> if skipped != null && self.file.meant.tree.text_of(skipped!) == name {
++                self.rest_met(p, v, parts.length, lead, skipped!)
++            } else {
++                self.named_in_parts(p, v, name)
++            },
++            .Or(ps) -> {
++                let first? = p.names(self.file.meant.tree).find(it.name == name) else { return null }
++                let l? = self.laid(first.at) else { return null }
++                self.named_by_either(ps, v, name, l)
++            },
++            .Any or .Variant(_, _) or .Record(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Unread(_) -> self.named_in_parts(p, v, name),
+         }
+-        let held? = self.payload(e, s, i, l) else { return }
+-        let _ = (self with { scrutinee: s with { value: held } }).lowered(p)
+     }
++
++    /// What `name` names in the part of `v` whose pattern, of those `p` reads into, binds it.
++    fn named_in_parts(p: AvraPat, v: Reg, name: string) -> Reg? {
++        let part? = self
++            .parts_met(p, v)
++            .find((q) -> q.pat.names(self.file.meant.tree).any(it.name == name)) else { return null }
++        let read = part.held
++        let held? = read(self) else { return null }
++        self.named_by(part.pat, held, name)
++    }
++
++    /// What `name`, laid out `l`, names in the first of `ps` that takes `v`: the last asked nothing.
++    fn named_by_either(ps: List<AvraPat>, v: Reg, name: string, l: Layout) -> Reg? {
++        if ps.length == 1 { return self.named_by(ps[0], v, name) }
++        self
++            .chosen(
++                l,
++                self.meets(ps[0], v),
++                (cx) -> cx.named_by(ps[0], v, name),
++                (cx) -> cx.named_by_either(ps.drop(1), v, name, l),
++            )
++    }
++
++    /// Each name the `is` that made the truth `held` binds, bound where it holds.
++    fn binds_asked(held: Reg) {
++        let asked? = self.asking.get().get(held.index) else { return }
++        self.binds_names(asked.pat, asked.value)
++    }
++
++    /// Whether the binding `d` is an `is`'s.
++    fn asks_binding(d: int) -> bool { self.asking.get().values().any(it.pat.names(self.file.meant.tree).any(it.at == d)) }
+ }
+ 
+ /// What a program says where no arm of a `match` takes its value.
+ const UNMATCHED: string = "no arm of this `match` takes its value"
+ 
++/// A form the grammar reads and no value is asked by yet.
++fn unread_pattern(form: string) -> AvraVoice {
++    AvraVoice {
++        said: "a pattern written `${form}` asks nothing of a value yet",
++        help: "write the variant, record, list, literal or name it stands for",
++    }
++}
++
++/// A `let` takes a value apart only where its pattern takes every one, or an `else` leaves where it does not.
++fn untaken(pattern: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${pattern}` takes only some values, and a `let` goes on with every one",
++        help: "add `else { … }`, which leaves where the pattern does not take the value",
++    }
++}
++
++/// A name an `is` binds stands where the `if` it decides is taken.
++fn unheld(name: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${name}` is bound by an `is`, which binds only where it is the whole condition of an `if`",
++        help: "write `if x is .V(${name}) { … }`, or the `match`",
++    }
++}
++
+ fn unarmed() -> AvraVoice { AvraVoice { said: "a pattern stands only in a `match`'s arm" } }
+ 
+ fn untagged(l: string) -> AvraVoice { AvraVoice { said: "a variant is read from an enum, and this value is laid out `${l}`" } }
+@@ -8224,73 +8387,6 @@ fn uncompared(l: string) -> AvraVoice {
+     }
+ }
+ 
+-/// A list pattern: the list holds as many elements as its patterns — at least as many where a `..` stands — and each
+-/// pattern takes the element at its place, counted from the end after the `..`; a `..rest` binds the elements skipped.
+-@lowering
+-@rows("avra_array_get", "avra_slot_get", "avra_array_len", "avra_array_slice", "avra_slot_present", "avra_stride_at", "avra_stride_len", "avra_stride_slice")
+-fn list_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+-    let elem? = avra_element(cx.type_of(e), cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+-    let patterns = cx.nodes(args[0])
+-    let spread = cx.nodes(args[1]).first()
+-    let lead = if spread == null { patterns.length } else { patterns.filter(it < spread!).length }
+-    let shape = AvraListShape {
+-        patterns: patterns,
+-        lead: lead,
+-        open: spread != null,
+-        elem: elem,
+-        count: cx.elements_in(s.value, elem),
+-    }
+-    if s.binds {
+-        for i, p in patterns { cx.element_bound(e, s, shape, i, p) }
+-        let rest? = cx.nodes(args[2]).first() else { return cx.truth(true) }
+-        let l? = cx.layout_of(rest) else { return cx.unlaid_at(rest, cx.type_of(rest)) }
+-        let skipped? = cx.sliced(s.value, cx.word(lead), cx.element_place(shape, lead), elem, l) else { return null }
+-        cx.bound.put(rest, skipped)
+-        return cx.truth(true)
+-    }
+-    let wanted = cx.word(patterns.length)
+-    let fits = cx
+-        .minted(
+-            Layout.Truth,
+-            (r) -> Ins
+-                .Bin(r, if shape.open { Operation.Ge } else { Operation.Eq }, shape.count, wanted),
+-        )
+-    cx.chosen(Layout.Truth, fits, (c) -> c.elements_taken(e, s, shape, 0), (c) -> c.truth(false))
+-}
+-
+-/// What a list pattern asks of the list it meets: its element patterns, how many stand before a `..`, whether one
+-/// stands, the layout of an element, and the register holding how many elements the list holds.
+-type AvraListShape = { patterns: List<int>, lead: int, open: bool, elem: Layout, count: Reg }
+-
+-impl AvraLowering {
+-    /// The place in the list of the pattern at `i` of `shape`: from the start before a `..`, from the end after it.
+-    fn element_place(shape: AvraListShape, i: int) -> Reg {
+-        if i < shape.lead { return self.word(i) }
+-        let back = self.word(shape.patterns.length - i)
+-        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, shape.count, back))
+-    }
+-
+-    /// Whether the element patterns of `shape` from `i` on each take the element at their place in `s`'s list.
+-    fn elements_taken(e: int, s: AvraScrutinee, shape: AvraListShape, i: int) -> Reg {
+-        if i >= shape.patterns.length { return self.truth(true) }
+-        let held? = self
+-            .element_at(e, s.value, self.element_place(shape, i), shape.elem, unindexed(shape.elem.spelled())) else { return self.truth(false) }
+-        let took = (self with { scrutinee: s with { value: held } }).lowered(shape.patterns[i]) ?? self
+-            .truth(false)
+-        if i + 1 >= shape.patterns.length { return took }
+-        self
+-            .chosen(Layout.Truth, took, (c) -> c.elements_taken(e, s, shape, i + 1), (c) -> c.truth(false))
+-    }
+-
+-    /// The element at the place of the pattern `p`, at `i` of `shape`, bound by it.
+-    fn element_bound(e: int, s: AvraScrutinee, shape: AvraListShape, i: int, p: int) {
+-        let held? = self
+-            .element_at(e, s.value, self.element_place(shape, i), shape.elem, unindexed(shape.elem.spelled())) else { return }
+-        let _ = (self with { scrutinee: s with { value: held } }).lowered(p)
+-    }
+-}
+-
+ /// A `when`: each arm's test asked in order, the first that holds answering its body — `_` holds always — and none
+ /// holding answering nothing, which only a `when` answering nothing may: one that answers a value ends in `_`.
+ @lowering
+diff --git a/packages/std-avra/src/pattern_laws.av b/packages/std-avra/src/pattern_laws.av
+new file mode 100644
+index 0000000..a20cc55
+--- /dev/null
++++ b/packages/std-avra/src/pattern_laws.av
+@@ -0,0 +1,124 @@
++//! PATTERN LAWS: what a pattern has to be besides of one type with the value it meets, which typing judges. A variant or a
++//! field is one its type has; every pattern of an `or` binds the same names, each at one type; a pattern binds a name once.
++use @std.syntax.{SyntaxHead}
++use items.{AvraSaid, AvraVoice, avra_shown, voiced_at}
++use patterns.{AvraPat, AvraPatField, AvraPatName, patterns_in}
++use types.{AvraTypedFile}
++
++/// Each name of `names` once, where it is first written.
++fn once_each(names: List<AvraPatName>) -> List<AvraPatName> { names.distinct_by(it.name) }
++
++impl AvraTypedFile {
++    /// Each pattern of this file that breaks a law, said where it does.
++    fn mismet() -> List<AvraSaid> { patterns_in(self.meant.tree).flat_map((p) -> self.broken(p)) }
++
++    /// The laws `p`, and each pattern in it, breaks.
++    fn broken(p: AvraPat) -> List<AvraSaid> {
++        match p.asks {
++            .Any or .Bound(_) or .Present(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Unread(_) -> [],
++            .Variant(name, parts) -> self
++                .unknown_variant(p, name)
++                .concat(self.together(parts.map(it.names(self.meant.tree)), parts)),
++            .Record(fields) -> self
++                .unknown_fields(p, fields)
++                .concat(self.together(fields.map(it.pat.names(self.meant.tree)), fields.map(it.pat))),
++            .Listed(parts, _, _, skipped) -> self
++                .together(
++                    parts
++                        .map(it.names(self.meant.tree))
++                        .concat(
++                            [[AvraPatName { at: r!, name: self.meant.tree.text_of(r!) }] for r in [skipped] if r != null],
++                        ),
++                    parts,
++                ),
++            .Or(ps) -> self.uneven(ps).concat(ps.flat_map((q) -> self.broken(q))),
++        }
++    }
++
++    /// What `parts`, all met of one value, break: a name two of them bind, `names` being each one's, and what each breaks.
++    fn together(names: List<List<AvraPatName>>, parts: List<AvraPat>) -> List<AvraSaid> {
++        [self.said_at(n.at, bound_twice(n.name)) for i, ns in names for n in once_each(ns) if names.take(i).any((before) -> before.any(it.name == n.name))]
++            .concat(parts.flat_map((q) -> self.broken(q)))
++    }
++
++    /// Each name the patterns `ps` of one `or` do not all bind, or bind at two types.
++    fn uneven(ps: List<AvraPat>) -> List<AvraSaid> {
++        let t = self.meant.tree
++        let bound = ps.map((p) -> once_each(p.names(t)))
++        [s! for n in once_each(bound.flat_map((ns) -> ns)) for s in [self.uneven_name(n, ps, bound)] if s != null]
++    }
++
++    /// What is said of the name `n` among the patterns `ps` of one `or`, `bound` being the names each binds: none where
++    /// each binds it, at one type.
++    fn uneven_name(n: AvraPatName, ps: List<AvraPat>, bound: List<List<AvraPatName>>) -> AvraSaid? {
++        let written = (i: int) -> self.meant.tree.text_of(ps[i].at).trim()
++        let without = [i for i, ns in bound if !ns.any(it.name == n.name)].first()
++        if without != null { return self.said_at(n.at, bound_in_some(n.name, written(without!))) }
++        let places = bound.map((ns) -> ns.find(it.name == n.name)!.at)
++        let first = self.typed.type_at(places[0])
++        let other? = [i for i, at in places if !first.open() && !self.typed.type_at(at).open() && self.typed.type_at(at) != first]
++            .first() else { return null }
++        self
++            .said_at(
++                places[other],
++                bound_at_two(
++                    n.name,
++                    avra_shown(first),
++                    written(0),
++                    avra_shown(self.typed.type_at(places[other])),
++                    written(other),
++                ),
++            )
++    }
++
++    /// The variant `name` where the type `p` meets is an enum that has none of that name.
++    fn unknown_variant(p: AvraPat, name: string) -> List<AvraSaid> {
++        let head? = self.head_met(p) else { return [] }
++        let names? = self.own.variants(head) else { return [] }
++        if names.contains(name) { [] } else { [self.said_at(p.at, no_part(head.name(), "variant", name, names))] }
++    }
++
++    /// Each of `fields` that the record `p` names does not have.
++    fn unknown_fields(p: AvraPat, fields: List<AvraPatField>) -> List<AvraSaid> {
++        let head? = self.head_met(p) else { return [] }
++        let names? = self.own.fields(head) else { return [] }
++        [self.said_at(f.pat.at, no_part(head.name(), "field", f.name, names)) for f in fields if !names.contains(f.name)]
++    }
++
++    /// The head of the type `p` meets, a named type read as what it stands over; none where it is not known.
++    fn head_met(p: AvraPat) -> SyntaxHead? {
++        let head? = self.typed.type_at(p.at).head() else { return null }
++        self.own.read_as(head, [])
++    }
++
++    fn said_at(e: int, v: AvraVoice) -> AvraSaid { voiced_at(self.source.span_of(self.meant.origins[e]), v) }
++}
++
++fn bound_twice(name: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${name}` is bound twice in one pattern",
++        help: "name one of them otherwise, and compare the two in a guard: `if a == b`",
++    }
++}
++
++fn bound_in_some(name: string, without: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${name}` is bound by one pattern of this `or` and not by `${without}`",
++        help: "bind `${name}` in each of them, write `_` where it is not read, or give `${without}` an arm of its own",
++    }
++}
++
++fn bound_at_two(name: string, first: string, in_first: string, other: string, in_other: string) -> AvraVoice {
++    AvraVoice {
++        said: "`${name}` is `${first}` in `${in_first}` and `${other}` in `${in_other}`",
++        help: "give each an arm of its own, or write `_` where it is not read",
++    }
++}
++
++/// The type `t` has no `part` named `name`; `names` are those it has.
++fn no_part(t: string, part: string, name: string, names: List<string>) -> AvraVoice {
++    AvraVoice {
++        said: "`${t}` has no ${part} `${name}`",
++        help: if names.is_empty() { "it has none" } else { "it has ${names.map((n) -> "`${n}`").join(", ")}" },
++    }
++}
+diff --git a/packages/std-avra/src/patterns.av b/packages/std-avra/src/patterns.av
+new file mode 100644
+index 0000000..c329359
+--- /dev/null
++++ b/packages/std-avra/src/patterns.av
+@@ -0,0 +1,181 @@
++//! PATTERNS: what a pattern asks of a value and which names it binds, read from its syntax once. Coverage counts this form
++//! and lowering tests and binds it, each over every kind, so a pattern one of them knows is one the other does.
++use @std.syntax.{SyntaxTree}
++use avra.{
++    AVRA,
++    AvraArm,
++    AvraEither,
++    AvraField_pattern,
++    AvraLet_,
++    AvraList_pattern,
++    AvraPattern,
++    AvraRecord_pattern,
++    PATTERN_ROLE,
++}
++use items.{avra_lowering}
++
++/// A pattern: the node it is written at, and what it asks of a value.
++export type AvraPat = { at: int, asks: AvraAsks }
++
++/// What a pattern asks of a value: a name's node where it binds one, the patterns of a value's parts where it has them.
++export enum AvraAsks {
++    /// Nothing: every value is taken.
++    Any
++    /// Nothing, the value bound to the name.
++    Bound(name: int)
++    /// That it is present, what it holds bound to the name.
++    Present(name: int)
++    Absent
++    Truth(holds: bool)
++    /// That it is the number, or the text, written.
++    Number(written: string)
++    Text(written: string)
++    /// That it is the variant `name`, each payload taken by its pattern — none written asks nothing of them.
++    Variant(name: string, parts: List<AvraPat>)
++    Record(fields: List<AvraPatField>)
++    /// That a list holds these elements: `lead` from its start, the others at its end where it is `open`, the elements
++    /// between bound to `rest`.
++    Listed(parts: List<AvraPat>, lead: int, open: bool, rest: int?)
++    /// That one of them takes it, each asked only where the ones before do not.
++    Or(List<AvraPat>)
++    /// A form no value is asked by yet.
++    Unread(form: string)
++}
++
++/// What a record pattern asks of the field `name`.
++export type AvraPatField = { name: string, pat: AvraPat }
++
++/// A name a pattern binds: its node, and its text.
++export type AvraPatName = { at: int, name: string }
++
++/// The patterns a node lists, in the order they are written: a record's kept apart by the grammar, and met here.
++fn listed(plain: List<AvraPattern>, records: List<AvraRecord_pattern>) -> List<AvraPat> {
++    plain.map(it.read()).concat(records.map(it.read())).sorted_by_key(it.at)
++}
++
++/// The patterns `ps` as one, at node `at`: the one there is, else that any of them takes the value.
++fn any_of(at: int, ps: List<AvraPat>) -> AvraPat { if ps.length == 1 { ps[0] } else { AvraPat { at: at, asks: .Or(ps) } } }
++
++/// The name written `word` in node `e` of `t`, by its node: the last there, past any pattern spelled alike.
++fn name_in(t: SyntaxTree, e: int, word: string) -> int { t.children(e).filter((c) -> t.text_of(c) == word).last() ?? e }
++
++/// A node that reads as a pattern: an arm, one pattern or an `or` of them, a record's, a list's.
++export trait AvraPatterned {
++    fn read() -> AvraPat
++}
++
++impl AvraPatterned for AvraArm {
++    fn read() -> AvraPat { any_of(self.at, listed(self.pattern(), self.record_pattern())) }
++}
++
++impl AvraPatterned for AvraEither {
++    fn read() -> AvraPat {
++        let word? = self.bound() else { return any_of(self.at, listed(self.pattern(), self.record_pattern())) }
++        AvraPat { at: self.at, asks: .Bound(name_in(self.tree, self.at, word.written())) }
++    }
++}
++
++impl AvraPatterned for AvraPattern {
++    fn read() -> AvraPat {
++        let list = self.list_pattern()
++        let asks: AvraAsks = when {
++            self.any() != null -> .Any
++            self.bound() != null && self.present() != null -> .Present(
++                name_in(self.tree, self.at, self.bound()!),
++            )
++            self.bound() != null -> .Bound(name_in(self.tree, self.at, self.bound()!))
++            self.none() != null -> .Absent
++            self.yes() != null -> .Truth(true)
++            self.no() != null -> .Truth(false)
++            self.number() != null -> .Number(self.number()!)
++            self.text() != null -> .Text(self.text()!)
++            self.member() != null -> .Unread("as")
++            self.variant() != null -> .Variant(
++                self.variant()!.written(),
++                self.either().map(it.read()),
++            )
++            list != null -> list!.read().asks
++            _ -> .Unread(self.written())
++        }
++        AvraPat { at: self.at, asks: asks }
++    }
++}
++
++impl AvraPatterned for AvraRecord_pattern {
++    fn read() -> AvraPat { AvraPat { at: self.at, asks: .Record(self.field_pattern().flat_map(fields_asked)) } }
++}
++
++impl AvraPatterned for AvraList_pattern {
++    fn read() -> AvraPat {
++        let parts = self.either().map(it.read())
++        let dots = self.tree.children(self.at).find((c) -> self.tree.text_of(c) == "..")
++        let lead = if dots == null { parts.length } else { parts.filter((p) -> p.at < dots!).length }
++        let rest = self.rest().map((word) -> name_in(self.tree, self.at, word)).first()
++        AvraPat { at: self.at, asks: .Listed(parts, lead, dots != null, rest) }
++    }
++}
++
++/// What `p` asks of its field: none for the `..` that says the others go unread.
++fn fields_asked(p: AvraField_pattern) -> List<AvraPatField> {
++    let bound = p.bound()
++    if bound != null {
++        let pat = AvraPat { at: p.at, asks: .Bound(name_in(p.tree, p.at, bound!)) }
++        return [AvraPatField { name: bound!, pat: pat }]
++    }
++    let word? = p.word() else { return [] }
++    let asked? = p.either() else { return [] }
++    [AvraPatField { name: word.written(), pat: asked.read() }]
++}
++
++/// The record or the list the `let` `l` takes apart; none where it binds one name.
++export fn let_read(l: AvraLet_) -> AvraPat? {
++    let record = l.record_pattern()
++    if record != null { return record!.read() }
++    let list = l.list_pattern()
++    if list != null { list!.read() } else { null }
++}
++
++/// Each pattern of `t` that stands in no other: those each node holding one holds, any one of them taking the value.
++export fn patterns_in(t: SyntaxTree) -> List<AvraPat> {
++    let role = avra_lowering().plays.map(it.contains(PATTERN_ROLE))
++    let seats = [a! for c in t.marked(role) for a in [t.around(c)] if a != null && !t.flagged(a!, role)]
++        .distinct()
++    [any_of(e, [form_at(t, c) for c in t.children(e) if t.flagged(c, role)]) for e in seats]
++}
++
++/// The pattern at node `e` of `t`, by which of the four it is.
++fn form_at(t: SyntaxTree, e: int) -> AvraPat {
++    let rule = t.rule_of(e)
++    let is_rule = (name: string) -> rule == AVRA.names.index_of(name)
++    when {
++        is_rule("either") -> AvraEither { tree: t, at: e }.read()
++        is_rule("record_pattern") -> AvraRecord_pattern { tree: t, at: e }.read()
++        is_rule("list_pattern") -> AvraList_pattern { tree: t, at: e }.read()
++        _ -> AvraPattern { tree: t, at: e }.read()
++    }
++}
++
++impl AvraPat {
++    /// Whether every value is taken.
++    fn total() -> bool {
++        match self.asks {
++            .Any or .Bound(_) -> true,
++            .Record(fields) -> fields.all(it.pat.total()),
++            .Listed(parts, _, open, _) -> open && parts.is_empty(),
++            .Or(ps) -> ps.any(it.total()),
++            .Present(_) or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Variant(_, _) or .Unread(_) -> false,
++        }
++    }
++
++    /// The names it binds, in the order they are written: an `or`'s in each of its patterns.
++    fn names(t: SyntaxTree) -> List<AvraPatName> {
++        let named = (at: int) -> AvraPatName { at: at, name: t.text_of(at) }
++        match self.asks {
++            .Bound(name) or .Present(name) -> [named(name)],
++            .Variant(_, parts) or .Or(parts) -> parts.flat_map(it.names(t)),
++            .Record(fields) -> fields.flat_map(it.pat.names(t)),
++            .Listed(parts, _, _, skipped) -> parts.flat_map(it.names(t)).concat([named(r!) for r in [skipped] if r != null]),
++            .Any or .Absent or .Truth(_) or .Number(_) or .Text(_) or .Unread(_) -> [],
++        }
++    }
++}
+diff --git a/packages/std-avra/src/tests/coverage_spec.av b/packages/std-avra/src/tests/coverage_spec.av
+index 3e86e05..2104a4f 100644
+--- a/packages/std-avra/src/tests/coverage_spec.av
++++ b/packages/std-avra/src/tests/coverage_spec.av
+@@ -150,3 +150,40 @@ spec "coverage — a `catch`'s arms" {
+         )
+     }
+ }
++
++const POINTED: string = "type P = { x: int, b: bool }\nenum One { One(p: P), None }\n"
++
++spec "coverage — a record pattern" {
++    then "one that asks a field takes only some values, and the witness names the field" {
++        same(
++            said(
++                "${POINTED}fn f(p: P) -> int {\n    match p {\n        P { b: true } -> 1\n    }\n}",
++            ),
++            "match p {: `match` misses `P { b: false }`",
++        )
++    }
++    then "inside a variant" {
++        same(
++            said(
++                "${POINTED}fn f(o: One) -> int {\n    match o {\n        .One(P { b: true, .. }) -> 1\n        .None -> 0\n    }\n}",
++            ),
++            "match o {: `match` misses `.One(P { b: false })`",
++        )
++    }
++    then "one that only names its fields takes every value, and what follows is never reached" {
++        same(
++            said(
++                "${POINTED}fn f(p: P) -> int {\n    match p {\n        P { x } -> x\n        _ -> 1\n    }\n}",
++            ),
++            "_ -> 1: this arm is never reached",
++        )
++    }
++    then "a variant written bare takes it whatever it holds" {
++        same(
++            said(
++                "${POINTED}fn f(o: One) -> int {\n    match o {\n        .One -> 1\n        .None -> 0\n    }\n}",
++            ),
++            "none",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/tests/lowers_spec.av b/packages/std-avra/src/tests/lowers_spec.av
+index 56d19fa..6f714e0 100644
+--- a/packages/std-avra/src/tests/lowers_spec.av
++++ b/packages/std-avra/src/tests/lowers_spec.av
+@@ -716,13 +716,13 @@ spec "lowers — catch" {
+             intrinsics_of(
+                 "enum E {\n    lost\n    gone\n}\nlet r: Result<int, E> = .Err(E.gone)\nlet n = r catch {\n    .lost -> 1\n    .gone -> 2\n}",
+             ),
+-            "r0 = 1; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = 0; r9 = r7 == r8; if r9; r10 = true; r11 = 1; arm r11; r12 = 1; r13 = r7 == r12; if r13; r14 = true; r15 = 2; arm r15; r16 = \"no arm of this `match` takes its value\"; rt avra_trap(r16); r17 = 0; r18 = end r17; r19 = end r18; r20 = end r19",
++            "r0 = 1; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = 0; r9 = r7 == r8; if r9; r10 = 1; arm r10; r11 = 1; r12 = r7 == r11; if r12; r13 = 2; arm r13; r14 = \"no arm of this `match` takes its value\"; rt avra_trap(r14); r15 = 0; r16 = end r15; r17 = end r16; r18 = end r17",
+         )
+     }
+     then "a pattern takes the failure, binding what it names" {
+         same(
+             intrinsics_of("let r: Result<int, string> = .Err(\"x\")\nlet n = r catch e -> e.length"),
+-            "r0 = \"x\"; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = true; if r8; r9 = true; r10 = rt avra_str_len(r7); arm r10; r11 = \"no arm of this `match` takes its value\"; rt avra_trap(r11); r12 = 0; r13 = end r12; r14 = end r13",
++            "r0 = \"x\"; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = true; if r8; r9 = rt avra_str_len(r7); arm r9; r10 = \"no arm of this `match` takes its value\"; rt avra_trap(r10); r11 = 0; r12 = end r11; r13 = end r12",
+         )
+     }
+ }
+@@ -1022,7 +1022,7 @@ spec "a match" {
+             shown(
+                 "enum V {\n    n\n    s(int)\n}\nlet x = V.s(4)\nlet y = match x {\n    .n -> 0\n    .s(k) -> k\n}",
+             ),
+-            "r0 = 4; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = true; r7 = 0; arm r7; r8 = extract(r2, 0); r9 = 1; r10 = r8 == r9; if r10; r11 = extract(r2, 1); r12 = true; arm r12; r13 = false; r14 = end r13; if r14; r15 = extract(r2, 1); r16 = true; r17 = true; arm r15; r18 = \"no arm of this `match` takes its value\"; rt avra_trap(r18); r19 = 0; r20 = end r19; r21 = end r20",
++            "r0 = 4; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = 0; arm r6; r7 = extract(r2, 0); r8 = 1; r9 = r7 == r8; if r9; r10 = extract(r2, 1); arm r10; r11 = \"no arm of this `match` takes its value\"; rt avra_trap(r11); r12 = 0; r13 = end r12; r14 = end r13",
+         )
+     }
+ }
+@@ -1030,7 +1030,7 @@ spec "a literal pattern" {
+     then "over text asks the runtime whether the texts are equal" {
+         same(
+             shown("let s = \"q\"\nlet n = match s {\n    \"a\" -> 1\n    _ -> 0\n}"),
+-            "r0 = \"q\"; r1 = \"a\"; r2 = rt avra_streq(r0, r1); r3 = 0; r4 = r2 != r3; if r4; r5 = true; r6 = 1; arm r6; r7 = true; if r7; r8 = true; r9 = 0; arm r9; r10 = \"no arm of this `match` takes its value\"; rt avra_trap(r10); r11 = 0; r12 = end r11; r13 = end r12",
++            "r0 = \"q\"; r1 = \"a\"; r2 = rt avra_streq(r0, r1); r3 = 0; r4 = r2 != r3; if r4; r5 = 1; arm r5; r6 = true; if r6; r7 = 0; arm r7; r8 = \"no arm of this `match` takes its value\"; rt avra_trap(r8); r9 = 0; r10 = end r9; r11 = end r10",
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/tests/names_spec.av b/packages/std-avra/src/tests/names_spec.av
+index ea63d9c..606bf17 100644
+--- a/packages/std-avra/src/tests/names_spec.av
++++ b/packages/std-avra/src/tests/names_spec.av
+@@ -60,6 +60,12 @@ spec "names — and nowhere else" {
+             "c@49 d@98 k@137",
+         )
+     }
++    then "a name a `let` takes out of a value, in that value and in its `else`" {
++        same(
++            missing("fn f() {\n    let [v, ..] = v else { return print(v) }\n    print(v)\n}"),
++            "v@27 v@49",
++        )
++    }
+     then "a name nothing defines, as a value, a callee, a type, and a record" {
+         same(
+             missing("fn f() -> Nope { let a = gone\n    vanish(1)\n    Rec { x: 1 } }"),
+diff --git a/packages/std-avra/src/tests/patterns_spec.av b/packages/std-avra/src/tests/patterns_spec.av
+new file mode 100644
+index 0000000..e611f5d
+--- /dev/null
++++ b/packages/std-avra/src/tests/patterns_spec.av
+@@ -0,0 +1,256 @@
++// Patterns: every kind inside every kind, in every seat, is lowered — none refused, and none whose test is left out. A
++// cell is a fn over one seat, one nesting and one kind; `KINDS`, `NESTS` and `SEATS` are read together, so one added to any
++// is asked in every place.
++use @std.test.{all_of, same}
++use @std.ir.ins.{Ins}
++use lowers.{avra_lowered}
++use types.{mistyped_in}
++
++/// A kind of pattern: its name, the type it is asked of, how it is written, whether it takes every value, and the name
++/// it binds.
++type PatternKind = { name: string, of: string, written: string, total: bool, binds: string? }
++
++const KINDS: List<PatternKind> = table<PatternKind> {
++    name              | of          | written                               | total | binds
++    "variant"         | "C"         | ".Red(n)"                             | false | "n"
++    "variant bare"    | "C"         | ".Red"                                | false | null
++    "variant of 5"    | "C"         | ".Red(5)"                             | false | null
++    "record"          | "Q"         | "Q { x: 3, z }"                       | false | "z"
++    "record, all"     | "Q"         | "Q { x, .. }"                         | true  | "x"
++    "list"            | "List<int>" | "[1, t]"                              | false | "t"
++    "list, rest"      | "List<int>" | "[1, ..r]"                            | false | "r"
++    "number"          | "int"       | "5"                                   | false | null
++    "text"            | "string"    | "\"a\""                               | false | null
++    "truth"           | "bool"      | "true"                                | false | null
++    "falsehood"       | "bool"      | "false"                               | false | null
++    "absence"         | "int?"      | "null"                                | false | null
++    "presence"        | "int?"      | "p?"                                  | false | "p"
++    "either"          | "int"       | "1 or 2"                              | false | null
++    "either, names"   | "C"         | ".Red(n) or .Green(n)"                | false | "n"
++    "either, deep"    | "Q"         | "Q { x: 1, z } or Q { x: 2, z }"      | false | "z"
++    "variant or"      | "C"         | ".Red or .Green"                      | false | null
++    "record, bare"    | "Q"         | "Q { x: 3, z: 9 }"                    | false | null
++    "record, part"    | "Q"         | "Q { x: 3, .. }"                      | false | null
++    "record, last"    | "Q"         | "Q { z: 9, .. }"                      | false | null
++    "list, bare"      | "List<int>" | "[1, 8]"                              | false | null
++    "list, start"     | "List<int>" | "[1, ..]"                             | false | null
++    "list, end"       | "List<int>" | "[.., 8]"                             | false | null
++    "list, empty"     | "List<int>" | "[]"                                  | false | null
++    "named"           | "Id"        | "5"                                   | false | null
++    "name"            | "int"       | "b"                                   | true  | "b"
++    "word"            | "int"       | "_"                                   | true  | null
++    "either of none"  | "T"         | ".One or .Two"                        | false | null
++    "either of two"   | "T"         | ".One(a, b, _) or .Two(b, a, _)"      | false | "a"
++    "either of three" | "T"         | ".One(a, b, c) or .Two(c, a, b)"      | false | "c"
++    "either, its own" | "T"         | ".One(a, b, _) or .Two(_, a or a, b)" | false | "b"
++}
++
++/// A place a pattern stands in: its name, the type around, how it is written around `@`, and whether a `let` takes it.
++type PatternNest = { name: string, of: string, around: string, parted: bool }
++
++const NESTS: List<PatternNest> = table<PatternNest> {
++    name        | of        | around             | parted
++    "alone"     | "@"       | "@"                | false
++    "a variant" | "V"       | ".One(@)"          | false
++    "a record"  | "R"       | "R { a: @, y: 2 }" | true
++    "a list"    | "List<@>" | "[@, ..]"          | true
++}
++
++/// The seats a pattern is asked in, each as a body over `v` around its pattern and what it answers.
++type PatternSeat = { name: string, body: string, parted: bool }
++
++const SEATS: List<PatternSeat> = table<PatternSeat> {
++    name    | body                                        | parted
++    "match" | "match v { @ -> #, _ -> 0 }"                | false
++    "if is" | "if v is @ { # } else { 0 }"                | false
++    "is"    | "let t = v is @\n    if t { 1 } else { 0 }" | false
++    "let"   | "let @ = v else { return 0 }\n    #"        | true
++}
++
++/// The fn asking `k` in `n` by `s`, over the types it names — `written` standing for the kind's own spelling.
++fn cell(k: PatternKind, n: PatternNest, s: PatternSeat, written: string) -> string {
++    let name = k.binds
++    let answer = if name == null || written != k.written { "1" } else if name! == "r" { "r[0]" } else { name! }
++    let pattern = n.around.replace("@", written)
++    "enum C { Red(n: int), Green(n: int), Blue }\nenum T { One(a: int, b: int, c: int), Two(a: int, b: int, c: int), Three(a: string, b: int, c: int) }\ntype Q = { x: int, z: int }\ntype Id = int\nenum V { One(w: ${k.of}), Zero }\ntype R = { a: ${k.of}, y: int }\nfn f(v: ${n.of.replace("@", k.of)}) -> int {\n    ${s.body.replace("@", pattern).replace("#", answer)}\n}"
++}
++
++/// What lowering or typing `text` refuses, said.
++fn unbuilt(text: string) -> List<string> {
++    let l = avra_lowered(text)
++    mistyped_in(text)
++        .map(it.voice.said)
++        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
++}
++
++/// Whether the fn of `text` asks more of its value than the fn of `open` does: more compared, branched on or read, or an
++/// answer that was always true read off the value.
++fn asks_more(text: string, open: string) -> bool {
++    asked(text) > asked(open) || always_true(text) < always_true(open)
++}
++
++/// What the fn of `text` runs.
++fn run_by(text: string) -> List<Ins> { avra_lowered(text).units.flat_map(it.ins) }
++
++fn asked(text: string) -> int {
++    run_by(text).filter(it is .Bin || it is .IfStart || it is .CallRt || it is .Un).length
++}
++
++fn always_true(text: string) -> int {
++    run_by(text).filter((i) -> match i { .ConstBool(_, v) -> v, rest -> false }).length
++}
++
++/// Whether a `let` takes `k` apart where it stands in `n`.
++fn parted(k: PatternKind, n: PatternNest) -> bool {
++    n.parted ||
++        n.around == "@" && k.written.starts_with("Q {") && !k.written.contains(" or ") ||
++        n.around == "@" && k.written.starts_with("[")
++}
++
++/// Each cell `told` says something of, by its place, with what is said.
++fn cells(told: fn(PatternKind, PatternNest, PatternSeat) -> string) -> string {
++    ["${k.name} in ${n.name} by ${s.name}: ${said}" for k in KINDS for n in NESTS for s in SEATS if !s.parted || parted(k, n) for said in [told(k, n, s)] if said != ""]
++        .join("\n")
++}
++
++spec "patterns — every kind in every kind, in every seat" {
++    then "none is refused" { same(cells((k, n, s) -> unbuilt(cell(k, n, s, k.written)).join("; ")), "") }
++    then "one that takes only some values asks more than `_` there does" {
++        same(
++            cells(
++                (k, n, s) -> if k.total || asks_more(cell(k, n, s, k.written), cell(k, n, s, "_")) { "" } else { "asks nothing" },
++            ),
++            "",
++        )
++    }
++}
++
++/// A pattern that breaks a law: its name, the type it is asked of, how it is written, and what is said of it.
++type PatternWrong = { name: string, of: string, written: string, said: string }
++
++const WRONGS: List<PatternWrong> = table<PatternWrong> {
++    name                 | of          | written                            | said
++    "text for a number"  | "int"       | "\"a\""                            | "the pattern `\"a\"` cannot meet its value: one is `int`, the other `string`"
++    "truth for a number" | "int"       | "true"                             | "the pattern `true` cannot meet its value: one is `int`, the other `bool`"
++    "truth for an enum"  | "C"         | "false"                            | "the pattern `false` cannot meet its value: one is `C`, the other `bool`"
++    "number for a text"  | "string"    | "5"                                | "the pattern `5` cannot meet its value: one is `string`, the other `int`"
++    "number for a truth" | "bool"      | "5"                                | "the pattern `5` cannot meet its value: one is `bool`, the other `int`"
++    "text for a named"   | "Id"        | "\"a\""                            | "the pattern `\"a\"` cannot meet its value: one is `int`, the other `string`"
++    "null for a number"  | "int"       | "null"                             | "the pattern `null` cannot meet its value: one is `int`, the other a nullable value"
++    "one of none"        | "C"         | ".Red(n) or .Blue"                 | "`n` is bound by one pattern of this `or` and not by `.Blue`"
++    "none of one"        | "C"         | ".Blue or .Red(n)"                 | "`n` is bound by one pattern of this `or` and not by `.Blue`"
++    "one of two"         | "T"         | ".One(a, b, _) or .Two(a, _, _)"   | "`b` is bound by one pattern of this `or` and not by `.Two(a, _, _)`"
++    "two of three"       | "T"         | ".One(a, b, c) or .Two(a, b, _)"   | "`c` is bound by one pattern of this `or` and not by `.Two(a, b, _)`"
++    "each another"       | "C"         | ".Red(n) or .Green(m)"             | "`n` is bound by one pattern of this `or` and not by `.Green(m)`; `m` is bound by one pattern of this `or` and not by `.Red(n)`"
++    "one of two types"   | "T"         | ".One(a, _, _) or .Three(a, _, _)" | "`a` is `int` in `.One(a, _, _)` and `string` in `.Three(a, _, _)`"
++    "one of three types" | "T"         | ".One(a, b, c) or .Three(b, a, c)" | "`b` is `int` in `.One(a, b, c)` and `string` in `.Three(b, a, c)`"
++    "twice in a variant" | "T"         | ".One(a, a, _)"                    | "`a` is bound twice in one pattern"
++    "twice in a list"    | "List<int>" | "[a, a]"                           | "`a` is bound twice in one pattern"
++    "twice by a rest"    | "List<int>" | "[a, ..a]"                         | "`a` is bound twice in one pattern"
++    "twice in a record"  | "Q"         | "Q { x, z: x }"                    | "`x` is bound twice in one pattern"
++    "twice, one deeper"  | "T"         | ".One(a, 1 or 2, a)"               | "`a` is bound twice in one pattern"
++    "no field"           | "Q"         | "Q { g: 1 }"                       | "`Q` has no field `g`"
++    "no field, by name"  | "Q"         | "Q { x, g }"                       | "`Q` has no field `g`"
++    "no variant"         | "C"         | ".Pink"                            | "`C` has no variant `Pink`"
++    "no variant of one"  | "C"         | ".Pink(1)"                         | "`C` has no variant `Pink`"
++}
++
++/// What typing says of `w` in `n` by `s`.
++fn wrong_said(w: PatternWrong, n: PatternNest, s: PatternSeat) -> string {
++    let text = cell(
++        PatternKind { name: w.name, of: w.of, written: w.written, total: false, binds: null },
++        n,
++        s,
++        w.written,
++    )
++    mistyped_in(text).map(it.voice.said).join("; ")
++}
++
++spec "patterns — every wrong one in every kind, in every seat" {
++    then "is refused in words, once" {
++        same(
++            ["${w.name} in ${n.name} by ${s.name}: ${said}" for w in WRONGS for n in NESTS for s in SEATS if !s.parted || n.parted for said in [wrong_said(w, n, s)] if said != w.said]
++                .join("\n"),
++            "",
++        )
++    }
++    then "what its type has is in the help" {
++        same(
++            mistyped_in(
++                "enum C { Red, Blue }\nfn f(c: C) -> int { match c { .Pink -> 1, _ -> 0 } }",
++            )
++                .map(it.voice.help ?? "")
++                .join("; "),
++            "it has `Red`, `Blue`",
++        )
++    }
++}
++
++const ONE_POINT: string = "type P = { x: int, y: int }\nenum One { One(p: P), None }\n"
++
++spec "patterns — what a name an `is` binds reaches" {
++    then "the block its `if` runs where it holds, through a closure too" {
++        same(
++            unbuilt(
++                "${ONE_POINT}fn f(o: One) -> int {\n    if o is .One(P { x: 0, y }) {\n        let g = (n: int) -> n + y\n        g(1)\n    } else { 0 }\n}",
++            )
++                .join("; "),
++            "",
++        )
++    }
++    then "each of a chain its own" {
++        same(
++            unbuilt(
++                "enum E { A(n: int), B(n: int), C }\nfn f(e: E) -> int {\n    if e is .A(n) { n } else if e is .B(n) { n + 1 } else { 0 }\n}",
++            )
++                .join("; "),
++            "",
++        )
++    }
++    then "no name beside it in the condition" {
++        same(
++            unbuilt("${ONE_POINT}fn f(p: P) -> bool { p is P { x } && x > 0 }").join("; "),
++            "`x` is bound by an `is`, which binds only where it is the whole condition of an `if`",
++        )
++    }
++}
++
++spec "patterns — a `let` that takes a value apart" {
++    then "has an `else` where its pattern takes only some" {
++        same(
++            unbuilt("${ONE_POINT}fn f(p: P) -> int {\n    let P { x: 0, y } = p\n    y\n}")
++                .join("; "),
++            "`P { x: 0, y }` takes only some values, and a `let` goes on with every one",
++        )
++    }
++    then "needs none where it takes every one, and a `mut` one's names are written" {
++        all_of(
++            [
++                same(
++                    unbuilt("${ONE_POINT}fn f(p: P) -> int {\n    let P { x, y: _ } = p\n    x\n}")
++                        .join("; "),
++                    "",
++                ),
++                same(
++                    unbuilt(
++                        "${ONE_POINT}fn f(p: P) -> int {\n    mut P { x, .. } = p\n    x = x + 1\n    x\n}",
++                    )
++                        .join("; "),
++                    "",
++                ),
++            ],
++        )
++    }
++}
++
++spec "patterns — a form nothing asks by" {
++    then "a hand of a gathered member is refused by name" {
++        same(
++            unbuilt(
++                "enum S { Dot(n: int) }\nfn f(s: S) -> int {\n    match s { .Dot as d -> 1, _ -> 0 }\n}",
++            )
++                .join("; "),
++            "a pattern written `as` asks nothing of a value yet",
++        )
++    }
++}
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 1b8040e..9f536ef 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -18,6 +18,7 @@ use @std.syntax.{
+     SyntaxLowering,
+     SyntaxMeant,
+     SyntaxNear,
++    SyntaxMiss,
+     SyntaxMismatch,
+     SyntaxResolved,
+     SyntaxTree,
+@@ -29,7 +30,7 @@ use @std.syntax.{
+     SyntaxType,
+     SyntaxTypeFacts,
+ }
+-use avra.{AVRA, avra_sugars, parsed}
++use avra.{AVRA, PATTERN_ROLE, avra_sugars, parsed}
+ use @std.engine.encoding.{Encoded}
+ use items.{
+     META,
+@@ -60,6 +61,7 @@ use items.{
+ }
+ use imports.{module_sources, modules_of, paired}
+ use names.{AVRA_SCOPING}
++use lowers.{played}
+ use walks.{walked}
+ use layouts.{DYN_HEAD, LANGUAGE_TYPES, MARKS, RESULT_HEAD, SHOWN, WALKABLE, WIDTHS}
+ 
+@@ -351,6 +353,32 @@ impl AvraLayers {
+         (e.shape ?? e.alias)?.ty
+     }
+ 
++    /// The head a value of `h` is read as, a named type as what it stands over, `past` being those already read through.
++    fn read_as(h: SyntaxHead, past: List<SyntaxHead>) -> SyntaxHead {
++        if past.contains(h) { return h }
++        let under? = self.stands_over(h)?.head() else { return h }
++        self.read_as(under, [..past, h])
++    }
++
++    /// The variants of the enum `h`, those gathered from elsewhere too; none where it is no enum.
++    fn variants(h: SyntaxHead) -> List<string>? {
++        let laid = self.first(h, it.laid != null)?.laid
++        if laid == null { return self.gathered_variants(h) }
++        match laid! { .Enum(_, _, names) -> names, .Record(_, _, _, _) -> null }
++    }
++
++    /// The variants the members of `h` are marked as; none where none is.
++    fn gathered_variants(h: SyntaxHead) -> List<string>? {
++        let marked = [n for e in self.entries(h) for n, ms in e.members ?? {} if ms.any(it.marks.has(VARIANT_MARK))]
++        if marked.is_empty() { null } else { marked }
++    }
++
++    /// The fields of the record `h`; none where it is no record.
++    fn fields(h: SyntaxHead) -> List<string>? {
++        let laid? = self.first(h, it.laid != null)?.laid else { return null }
++        match laid { .Record(_, _, names, _) -> names, .Enum(_, _, _) -> null }
++    }
++
+     /// Whether any layer says `test` of `h`.
+     fn any(h: SyntaxHead, test: fn(AvraTypeEntry) -> bool) -> bool { self.first(h, test) != null }
+ 
+@@ -1050,6 +1078,13 @@ fn unwritable_seat(left: string, right: string) -> AvraVoice {
+     }
+ }
+ 
++fn unmet(pattern: string, left: string, right: string) -> AvraVoice {
++    AvraVoice {
++        said: "the pattern `${pattern}` cannot meet its value: one is ${left}, the other ${right}",
++        help: "write a pattern of the value's own type",
++    }
++}
++
+ fn disagree(left: string, right: string) -> AvraVoice {
+     AvraVoice {
+         said: "this is ${left}, and ${right} is wanted here — the two cannot be one",
+@@ -1298,7 +1333,7 @@ impl AvraTypedFile {
+             self.meant.tree.near(),
+             e,
+         )
+-        [voiced_at(at(m.at), clash(m.mismatch)) for m in typed.misses]
++        [voiced_at(at(m.at), self.clash_at(m)) for m in typed.misses]
+             .concat([voiced_at(at(a.at), lacks(a.type, a.name)) for a in typed.absent])
+             .concat(
+                 [voiced_at(at(u.at), (avra_functions().get(u.function)?.refused ?? unwalked)(u.type)) for u in typed.unfit],
+@@ -1308,9 +1343,16 @@ impl AvraTypedFile {
+             )
+             .concat([voiced_at(at(a.at), undecided(a.name, a.type, a.receivers)) for a in typed.ambiguous])
+             .concat([voiced_at(at(v), vacancy()) for v in typed.vacant])
++            .concat(self.mismet())
+             .concat(self.uncovered())
+     }
+ 
++    /// What is said of two types that cannot be one at `m`: of a pattern, that it cannot meet its value.
++    fn clash_at(m: SyntaxMiss) -> AvraVoice {
++        if m.mismatch.member != "" || !played(self.meant.tree, avra_lowering(), m.at, PATTERN_ROLE) { return clash(m.mismatch) }
++        unmet(self.meant.tree.text_of(m.at).trim(), m.mismatch.left_said, m.mismatch.right_said)
++    }
++
+     /// This typed file, settled: what its types are, never how they were solved.
+     fn settled() -> AvraTypes {
+         let count = self.typed.slots.length
+diff --git a/packages/std-syntax/src/coverage.av b/packages/std-syntax/src/coverage.av
+index 7242f0a..3bd1c60 100644
+--- a/packages/std-syntax/src/coverage.av
++++ b/packages/std-syntax/src/coverage.av
+@@ -5,8 +5,8 @@
+ //! anywhere else it takes the default matrix once, so a wide enum costs one pass per constructor met.
+ use set.{first_places}
+ 
+-/// A constructor: its name and the types of its fields, by index into the space.
+-export type CoverCtor = { name: string, fields: List<int> }
++/// A constructor: its name, the types of its fields, by index into the space, and their names where they have them.
++export type CoverCtor = { name: string, fields: List<int>, labels: List<string> = [] }
+ 
+ /// A type: closed over its constructors, or open (no finite list of values).
+ export enum CoverType {
+@@ -177,6 +177,8 @@ impl CoverSpace {
+     fn ctor_shown(ty: int, c: int, ps: List<CoverPat>, lead: string) -> string {
+         let ctor = self.ctors(ty)[c]
+         if ps.is_empty() { return "${lead}${ctor.name}" }
+-        "${lead}${ctor.name}(${[shown(self, ctor.fields[i], p, lead) for i, p in ps].join(", ")})"
++        let parts = [shown(self, ctor.fields[i], p, lead) for i, p in ps]
++        if ctor.labels.is_empty() { return "${lead}${ctor.name}(${parts.join(", ")})" }
++        "${ctor.name} { ${["${ctor.labels[i]}: ${p}" for i, p in parts if p != "_"].join(", ")} }"
+     }
+ }
+diff --git a/packages/std-syntax/src/scoping.av b/packages/std-syntax/src/scoping.av
+index 1514a3d..48a6032 100644
+--- a/packages/std-syntax/src/scoping.av
++++ b/packages/std-syntax/src/scoping.av
+@@ -9,6 +9,9 @@ use notation.{SyntaxBindsIn}
+ use syntax.{columns_of, rule, RuleColumns, syntax}
+ use views.{SyntaxKinds, SyntaxPath, slots_of}
+ 
++/// What a rule's test narrows, as paths: the test, and the parts reached where it held and where it did not.
++export type SyntaxNarrowing = { test: List<SyntaxPath>, yes: List<SyntaxPath>, no: List<SyntaxPath> }
++
+ /// What a language's rules say about names, rule by rule: whether each opens a scope, and the paths its view reads its
+ /// defining parts and its referring parts by.
+ export type SyntaxScoping = {
+@@ -23,6 +26,8 @@ export type SyntaxScoping = {
+     binds_right: List<SyntaxBinding> = [],
+     /// What each rule binds in the nodes a part of it reaches, where its guards stand.
+     binds_in: List<List<SyntaxBoundIn>>,
++    /// For each rule, the test it holds and what it reaches where that held: what the test defines is seen there too.
++    tests: List<SyntaxNarrowing?> = [],
+ }
+ 
+ impl syntax {
+@@ -38,6 +43,7 @@ impl syntax {
+             within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+             binds_right: right_bound_by(k, self.rules),
+             binds_in: self.rules.map((r) -> r.binds_in.map((b) -> k.bound_in(r, b))),
++            tests: self.rules.map(k.narrowing),
+         }
+     }
+ 
+@@ -104,11 +110,12 @@ impl SyntaxTree {
+         let opaque = self.quoted(s)
+         let sealer = self.enclosing(s.rules.seals)
+         let floor = self.floors_of(s)
++        let holder = self.enclosing(s.rules.after)
+         let parts = [SyntaxScoped {
+             name: n.name,
+             scope: inner[n.at],
+             at: n.at,
+-            from: if self.flagged(e, s.rules.after) && !self.seen_whole(inner[n.at], s) { e } else { -1 },
++            from: self.seen_past(e, inner[n.at], holder[e], inner, s),
+             runtime: self.flagged(e, s.rules.runtime),
+         } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.defines)]
+             .concat(
+@@ -121,6 +128,7 @@ impl SyntaxTree {
+                 [SyntaxScoped { name: n, scope: b.at, at: b.at, implicit: true } for e in 0..self.count() if !opaque[e] for b in self.right_bound(e, s.binds_right) for n in b.names],
+             )
+             .concat([implicit(n, e) for i, e in self.bound.at for n in self.bound.of[i]])
++            .concat(self.held_by_tests(s, inner, opaque))
+             .concat(self.implicit_in(s, opaque))
+         let defining = self
+             .owners([p.at for p in parts if !p.implicit && self.rule_of(p.at) != null])
+@@ -146,6 +154,27 @@ impl SyntaxTree {
+         ] for d in [self.innermost_of(seen.filter((c) -> !self.floored_from(c, n.at, floor)))]]
+     }
+ 
++    /// The node past which what `e` defines in `scope` is seen: the one defining `after` that `e` is, or is a part of in that
++    /// same scope, `holder` the nearest of those holding it; -1 where it is seen through the whole scope.
++    fn seen_past(e: int, scope: int, holder: int, inner: List<int>, s: SyntaxScoping) -> int {
++        if self.seen_whole(scope, s) { return -1 }
++        if self.flagged(e, s.rules.after) { return e }
++        if holder >= 0 && inner[holder] == scope { holder } else { -1 }
++    }
++
++    /// Each name a test defines in its own scope, seen in what is reached where the test held: the `n` of
++    /// `if v is .Red(n) { … }`.
++    fn held_by_tests(s: SyntaxScoping, inner: List<int>, opaque: List<bool>) -> List<SyntaxScoped> {
++        [SyntaxScoped { name: d.name, scope: y, at: d.at } for e in 0..self.count() if !opaque[e] for w in [self.test_at(s, e)] if w != null for t in self.along_any(e, w!.test) for x in self.subtree(t) if !opaque[x] for d in self.named(x, s.defines) if inner[d.at] == t for y in self.along_any(e, w!.yes)]
++    }
++
++    /// The test node `e` holds and what it reaches by it; none where its rule tests nothing.
++    fn test_at(s: SyntaxScoping, e: int) -> SyntaxNarrowing? {
++        let r? = self.rule_of(e) else { return null }
++        if r >= s.tests.length { return null }
++        s.tests[r]
++    }
++
+     /// The nodes `paths` reach from node `e`.
+     fn along_any(e: int, paths: List<SyntaxPath>) -> List<int> { [x for p in paths for x in self.along(e, p)] }
+ 
+diff --git a/packages/std-syntax/src/typing.av b/packages/std-syntax/src/typing.av
+index 0f13cbb..e44b7c3 100644
+--- a/packages/std-syntax/src/typing.av
++++ b/packages/std-syntax/src/typing.av
+@@ -8,7 +8,7 @@
+ use @std.meta.{source}
+ use green.{SyntaxTree}
+ use leaving.{SyntaxLeaving}
+-use scoping.{SyntaxResolved, SyntaxScoping}
++use scoping.{SyntaxNarrowing, SyntaxResolved, SyntaxScoping}
+ use shape.{SyntaxShape, SyntaxTier}
+ use syntax.{rule, syntax}
+ use notation.{SPREAD, SyntaxMark, SyntaxNameWritten, SyntaxSideWritten, SyntaxWritten}
+@@ -161,9 +161,6 @@ export type SyntaxTyping = {
+     vacant: List<bool> = [],
+ }
+ 
+-/// What a rule's test narrows, as paths: the test, and the parts reached where it held and where it did not.
+-type SyntaxNarrowing = { test: List<SyntaxPath>, yes: List<SyntaxPath>, no: List<SyntaxPath> }
+-
+ /// How a node spells a type: its rule's [`SyntaxSpells`], and each part it names as a run of hops, each hop's paths
+ /// read from the nodes the hop before reached.
+ export type SyntaxSpelling = { spells: SyntaxSpells, hops: Map<string, List<List<SyntaxPath>>> }

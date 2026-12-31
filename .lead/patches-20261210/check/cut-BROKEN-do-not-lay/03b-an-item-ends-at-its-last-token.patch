@@ -1,0 +1,185 @@
+diff --git a/packages/std-avra/src/tests/cut_spec.av b/packages/std-avra/src/tests/cut_spec.av
+index 41fe80c..9c80a65 100644
+--- a/packages/std-avra/src/tests/cut_spec.av
++++ b/packages/std-avra/src/tests/cut_spec.av
+@@ -18,7 +18,17 @@ spec "a source cut into its items" {
+             )
+                 .join("|")
+                 .replace("\n", "~"),
+-            "/// one~fn a() {~    1~}|fn b(x: int) -> bool {~    x > 1 &&~        x < 9~}|const C = [~    1,~    2,~]~",
++            "/// one~fn a() {~    1~}|fn b(x: int) -> bool {~    x > 1 &&~        x < 9~}|const C = [~    1,~    2,~]",
++        )
++    }
++    then "an item ends at its last token and what follows it on its line: text after the last item is no item's" {
++        let one = "fn a() { 1 } // its own"
++        all_of(
++            [
++                same(cut("${one}\n").join("|"), one),
++                same(cut("${one}\n\n// loose\n").join("|"), one),
++                same(cut("${one}\n\nfn b() { 2 }\n").join("|"), "${one}|fn b() { 2 }"),
++            ],
+         )
+     }
+     then "a source of trivia alone has no item, and one with no break is one item" {
+@@ -41,6 +51,7 @@ spec "a source's tree is its items' trees joined" {
+                     ),
+                     "true true true true",
+                 ),
++                same(joined("${SAMPLE}\n// loose\n\n"), "true true true true"),
+             ],
+         )
+     }
+@@ -69,9 +80,11 @@ spec "items — attacked" {
+                 attacked("@a\n@b(1)\n\ntype T = { x: int }\n"),
+                 attacked("fn a() -> bool {\n    true &&\n        false\n}\n"),
+                 attacked("// only\n// comments\n"),
++                attacked("fn a() { 1 } // its own\n\n\n// loose\n/// one\n   "),
++                attacked("fn a() { 1 }   "),
+             ]
+                 .join(" | "),
+-            "0 false true | 0 false true | 1 true true | 3 true true | 2 false true | 2 false true | 2 false true | 3 false true | 1 false true | 0 false true",
++            "0 false true | 0 false true | 1 true true | 3 true true | 2 false true | 2 false true | 2 false true | 3 false true | 1 false true | 0 false true | 1 false true | 1 false true",
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/tests/package_spec.av b/packages/std-avra/src/tests/package_spec.av
+index 193339e..18896a4 100644
+--- a/packages/std-avra/src/tests/package_spec.av
++++ b/packages/std-avra/src/tests/package_spec.av
+@@ -790,6 +790,14 @@ fn definitions_of(again: List<string>) -> string {
+ const UNREAD_WORKS: int = 0
+ 
+ spec "package — a name is asked one at a time" {
++    then "a fn added after the last of its file wakes itself alone" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        P.list(AvraSources { root: "src", paths: ["src/a.av"] })
++        let one = "fn one() -> int { 1 }\n"
++        let _ = woken(ctx.engine, one)
++        let added = woken(ctx.engine, "${one}\n/// Quiet.\nfn quiet() -> int { 2 }\n")
++        same(definitions_of(added), "1 judged, 1 lowered")
++    }
+     then "a fn added or taken away wakes itself and who reads its name, and no other definition of its module" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         ctx.engine.buffered(file("src/b.av"), "fn two() -> int { one() }\n")
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 5e5ffb9..5c80b60 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -1376,7 +1376,7 @@ type AvraPlacement = { definition: int, entry: int, text: int }
+ 
+ /// The file of `pieces` typed by its definitions joined: `definitions[d]` the pieces `answers[d]` typed as one, each read
+ /// after the one before and a break, the last the definition whose root is the file's. Each piece's entries stand where
+-/// the file holds them, `sizes[k]` entries of piece `k` as meant, a break between each two pieces typed as nothing
++/// the file holds them, `sizes[k]` entries of piece `k` as meant, the break that ends a piece typed as nothing
+ /// constrains it, and each law is said where it stands in the file.
+ export fn joined_types(
+     pieces: List<SyntaxPiece>,
+@@ -1386,19 +1386,18 @@ export fn joined_types(
+ ) -> AvraTypes {
+     let placed = placements(pieces, definitions, sizes)
+     let root = answers.last()!
+-    let last = pieces.length - 1
+     AvraTypes {
+         at: [t for k, p in placed for t in answers[p.definition]
+             .at
+             .drop(p.entry)
+             .take(sizes[k])
+-            .concat(if k < last { [param_type(0)] } else { [] })]
++            .concat(if pieces[k].item.ended_by >= 0 { [param_type(0)] } else { [] })]
+             .concat([root.at[root.at.length - 1]]),
+         seats: [s for k, p in placed for s in answers[p.definition]
+             .seats
+             .drop(p.entry)
+             .take(sizes[k])
+-            .concat(if k < last { [null] } else { [] })]
++            .concat(if pieces[k].item.ended_by >= 0 { [null] } else { [] })]
+             .concat([root.seats[root.seats.length - 1]]),
+         said: [s with { span: AvraSpan { from: s.span.from + shift, to: s.span.to + shift } } for k, p in placed for shift in [pieces[k].item.from - p.text] for s in answers[p.definition].said if p.text <= s.span.from && s.span.from <= p.text + length_of(pieces[k])],
+     }
+diff --git a/packages/std-syntax/src/items.av b/packages/std-syntax/src/items.av
+index 15a6b49..e682733 100644
+--- a/packages/std-syntax/src/items.av
++++ b/packages/std-syntax/src/items.av
+@@ -6,8 +6,9 @@ use lexicon.{SyntaxLexed, SyntaxTokenId}
+ use parser.{SyntaxParser}
+ use sparse.{SyntaxSparse}
+ 
+-/// An item of a source: the bytes from `from` to `to`, its leading trivia among them, and the kind of the break that
+-/// ends it (-1 for the last), which stands between it and the next.
++/// An item of a source: the bytes from `from` to `to`, its leading trivia among them and what follows its last token on
++/// its line, and the kind of the break that ends it — -1 where the source ends first. What stands after the last item's
++/// break is no item's.
+ export type SyntaxItem = { from: int, to: int, ended_by: SyntaxTokenId }
+ 
+ /// An item of a source and its tree, read from the item's bytes alone.
+@@ -23,10 +24,11 @@ impl SyntaxParser {
+         let last? = tokens.last() else { return [] }
+         let cuts = laid.ends.filter(it > tokens[0] && it < last)
+         let starts = [0].concat(cuts.map(laid.lexed.ends[it]))
++        let breaks = cuts.concat(laid.ends.filter(it > last).take(1))
+         [SyntaxItem {
+             from: s,
+-            to: if i < cuts.length { start_of(laid.lexed, cuts[i]) } else { text.length },
+-            ended_by: if i < cuts.length { laid.lexed.kinds[cuts[i]] } else { -1 },
++            to: if i < breaks.length { start_of(laid.lexed, breaks[i]) } else { text.length },
++            ended_by: if i < breaks.length { laid.lexed.kinds[breaks[i]] } else { -1 },
+         } for i, s in starts]
+     }
+ 
+@@ -65,7 +67,8 @@ impl SyntaxParser {
+     }
+ 
+     /// The tree of `text` made of its items' trees, `trees[i]` the start parsed over `items[i]`'s bytes: each item's
+-    /// entries under one start node, the break that ends an item a token of its own between it and the next.
++    /// entries under one start node, the break that ends an item a token of its own after it, and what stands after the
++    /// last one's break trivia.
+     fn joined(text: string, items: List<SyntaxItem>, trees: List<SyntaxTree>) -> SyntaxTree {
+         mut kinds: List<SyntaxTokenId> = []
+         mut ends: List<int> = []
+@@ -89,9 +92,15 @@ impl SyntaxParser {
+             if items[i].ended_by >= 0 {
+                 cells.push(cell(items[i].ended_by, kinds.length))
+                 kinds.push(items[i].ended_by)
+-                ends.push(items[i + 1].from)
++                if i + 1 < items.length { ends.push(items[i + 1].from) }
+             }
+         }
++        let last = items.last()!
++        if last.ended_by >= 0 {
++            let after = self.lexicon.lexed(text.substring(last.to, text.length))
++            kinds = kinds.concat(after.kinds.drop(1).map((k) -> self.lexicon.quieted(k)))
++            ends = ends.concat(after.ends.map(it + last.to))
++        }
+         cells.push(cell(self.start + trees[0].rules_from, cells.length + 1))
+         trees[0] with { text: text, lexed: SyntaxLexed { kinds: kinds, ends: ends }, cells: cells, notes: notes, labels: labels, bound: bound }
+     }
+diff --git a/packages/std-syntax/src/layout.av b/packages/std-syntax/src/layout.av
+index 77f74ea..ab68f89 100644
+--- a/packages/std-syntax/src/layout.av
++++ b/packages/std-syntax/src/layout.av
+@@ -155,7 +155,7 @@ impl SyntaxParser {
+     /// stood on. In a template, `holed`, a hole begins a line as what it stands for does.
+     fn laid_out(text: string, lexed: SyntaxLexed, holed: bool = false) -> SyntaxLaid {
+         let lex = self.lexicon
+-        let quiet? = (0..lex.trivia.length).find(lex.trivia[it]) else { return self.signified(lexed) }
++        let quiet? = lex.quiet() else { return self.signified(lexed) }
+         if !lex.breaks.any(it) { return self.signified(lexed) }
+         mut significant: List<int> = []
+         mut sig_kinds: List<SyntaxTokenId> = []
+diff --git a/packages/std-syntax/src/lexicon.av b/packages/std-syntax/src/lexicon.av
+index fbb7a07..4095f07 100644
+--- a/packages/std-syntax/src/lexicon.av
++++ b/packages/std-syntax/src/lexicon.av
+@@ -193,6 +193,12 @@ impl SyntaxLexicon {
+     /// Whether the kind `k` is a literal: exact bytes, never a run that could go on.
+     fn literal(k: SyntaxTokenId) -> bool { k < self.patterns.length && match self.patterns[k] { .Exact(_) -> true, _ -> false } }
+ 
++    /// The kind a break no line ends at is read as: the first trivia; none where the language has none.
++    fn quiet() -> SyntaxTokenId? { (0..self.trivia.length).find(self.trivia[it]) }
++
++    /// The kind `k` as it reads where no line ends.
++    fn quieted(k: SyntaxTokenId) -> SyntaxTokenId { if self.breaks[k] { self.quiet() ?? k } else { k } }
++
+     /// The kind past the last token.
+     fn end() -> SyntaxTokenId { self.patterns.length + 1 }
+ 

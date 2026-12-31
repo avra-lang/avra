@@ -1,0 +1,2361 @@
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index d367000d1e..a28c2a61e9 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -176,7 +176,8 @@ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+     let print = UnitPrint { high: h.high, low: h.low }
+     let _ = renamed(draft, bitcode_at(print)) catch { fail unkept("the bitcode at `${draft}` could not be named") }
+     // the bitcode stands for this moment alone, so its question is never one another reads: this one read what it is
+-    // made of, and holds the object itself
++    // made of, and what makes the object, and holds the object itself
++    in_force().code_read(module_object_question(print))
+     let made = in_force().vouched(() -> module_object(print))
+     let _ = removed_tree(bitcode_at(print))
+     let object = made?
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 39ff9d8ee8..8419d08094 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -196,7 +196,7 @@ export syntax Avra {
+     token text { pattern: interpolated("\"") }
+     token body { pattern: balanced("{", "}"), after: ["grammar"] }
+     rule program { shape: shape { stmt % newline? }, types: [constraint { it = last }], lowers: SEQUENCE }
+-    rule stmt { plays: ["HoleSeat.Statement"], shape: shape { ((annotation newline?)* decl) / plain }, types: [constraint { it = plain }], lowers: [lower { sequence(decl) when annotation }] }
++    rule stmt { plays: ["HoleSeat.Statement"], shape: shape { ((annotation newline?)* decl) / plain }, types: [constraint { it = plain }], lowers: [lower { annotated(decl) when annotation }] }
+     rule plain { shape: shape { use_ | let_ | control | spec_ | given_ | then_ | (ctx_set / instance / assign) }, types: [constraint { it = assign }] }
+     rule instance {
+         shape: shape { name targs? ((bound:ident call? | str) settings? | settings) }
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index b121745230..5d0fd79e7b 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -47,8 +47,9 @@ impl AvraUnit {
+     }
+ 
+     /// Its own code: its layouts, its instructions with every unit it names taken out, and the C of `package` where it
+-    /// calls into it.
++    /// calls into it; one a code hash stops at is which it is, and names nothing.
+     fn own_code(package: string) -> AvraOwnCode {
++        if self.uncoded { return AvraOwnCode { key: blake_key("uncoded ${self.symbol.spelled()}"), refs: [] } }
+         mut units: Map<string, bool> = {}
+         for n in called_by(self) { units.set(n, true) }
+         mut statics: Map<string, Static> = {}
+diff --git a/packages/std-avra/src/items.av b/packages/std-avra/src/items.av
+index a040e94cac..6593d7e7c4 100644
+--- a/packages/std-avra/src/items.av
++++ b/packages/std-avra/src/items.av
+@@ -906,6 +906,9 @@ export const DERIVE: string = "derive"
+ /// The mark on a fn a derive declares to wrap the written fn of its name, whose body it moves aside.
+ export const WRAPS: string = "wraps"
+ 
++/// The mark on a fn, or on an impl, a code hash stops at: told by which it is, never by what it does.
++export const UNCODED: string = "uncoded"
++
+ /// The receiver a bare impl's methods are written over: the type it names, over that type's own parameters, read where
+ /// the type is known.
+ export const SELF: string = "Self"
+@@ -915,7 +918,7 @@ export const SELF_TYPE: SyntaxHead = SyntaxHead.Named(SELF, [])
+ 
+ /// Each mark the statement `s` carries, by its name without its `@`, beside each argument as what it is written as; a
+ /// mark written twice holds both writings' arguments, in order.
+-fn marks_of(s: AvraStmt) -> Map<string, List<AvraMarkArg>> {
++export fn marks_of(s: AvraStmt) -> Map<string, List<AvraMarkArg>> {
+     mut out: Map<string, List<AvraMarkArg>> = {}
+     for a in s.annotation() {
+         let at? = a.at_name() else { continue }
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 44e686ab7e..f9800cf819 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -49,6 +49,7 @@ use @std.text.{builder, parse_int, text_before}
+ use avra.{
+     AVRA,
+     Avra,
++    AvraStmt,
+     AvraWhen_arm,
+     AvraArgument,
+     AvraBlock,
+@@ -98,6 +99,8 @@ use items.{
+     SELF_TYPE,
+     avra_lowering,
+     META,
++    UNCODED,
++    marks_of,
+     AvraMarkArg,
+     avra_head,
+     AvraCause,
+@@ -207,6 +210,8 @@ export type AvraLowering = {
+     laid_statics: Cell<List<Static>>,
+     /// The constants the body holds a place for, each answered once the program is lowered.
+     relocations: Cell<List<AvraRelocation>>,
++    /// Each fn and impl of the file a code hash stops at, by its node.
++    uncoded: Cell<Map<int, bool>> = Cell.new({}),
+     /// The map probes the body's reads made, in order: what a write of the key a read found reuses.
+     probes: Cell<List<AvraProbe>>,
+     /// The lowerings the grammar may name, by name.
+@@ -285,9 +290,9 @@ export type AvraLowering = {
+ }
+ 
+ /// One fn lowered: its name, each seat's layout (its first registers), its answer's, its instructions and each
+-/// register's layout.
++/// register's layout; `uncoded` where a code hash stops at it.
+ @Encoded
+-export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [] }
++export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], uncoded: bool = false }
+ 
+ /// A constant a unit's code holds a place for, answered once the whole program is lowered: the code hash of the fn
+ /// `target`. Kept by the register its constant defines, never by where the constant stands, so no pass that moves
+@@ -2821,6 +2826,17 @@ fn sequence(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+         )
+ }
+ 
++/// A declaration under marks: it, lowered, a code hash stopping at it where one of them says so.
++@lowering
++@rows("avra_array_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
++fn annotated(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
++    let s = AvraStmt { tree: cx.file.meant.tree, at: e }
++    if marks_of(s).has(UNCODED) {
++        for at in [s.decl()?.fn_()?.at, s.decl()?.impl_()?.at] { if at != null { cx.uncoded.put(at!, true) } }
++    }
++    sequence(cx, e, args)
++}
++
+ /// A binding: its value lowered, the register filed under the name's node.
+ @lowering
+ fn bind(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+@@ -3140,6 +3156,12 @@ impl AvraLowering {
+     /// Each binding `names` holds, its lowering reached.
+     fn attempting(names: SyntaxLowered) { for d in self.nodes(names) { self.attempted.put(d, true) } }
+ 
++    /// Whether a code hash stops at the fn declared at `e`: it, or the impl it stands in, is marked so.
++    fn uncoded_at(e: int) -> bool {
++        let all = self.uncoded.get()
++        !all.is_empty() && (all.has(e) || self.impl_at != null && all.has(self.impl_at!))
++    }
++
+     /// The symbol the declaration named `word` files its unit under: the instance being lowered, else its own.
+     fn filing(word: string) -> AvraSymbol { self.instance ?? self.symbol(self.filed_as(word)) }
+ 
+@@ -3208,7 +3230,9 @@ impl AvraLowering {
+         let gives = if tasked { body.answer_cell(e, back) ?? back } else { back }
+         body.ins.push(Ins.ScopeExit(gives))
+         body.ins.push(Ins.RetVal(gives))
+-        self.units.push(body.unit(named, seats, body.held_layout(gives)))
++        self
++            .units
++            .push(body.unit(named, seats, body.held_layout(gives)) with { uncoded: self.uncoded_at(e) })
+         null
+     }
+ 
+diff --git a/packages/std-avra/src/tests/code_hash_spec.av b/packages/std-avra/src/tests/code_hash_spec.av
+index d9199bba9c..795afbef23 100644
+--- a/packages/std-avra/src/tests/code_hash_spec.av
++++ b/packages/std-avra/src/tests/code_hash_spec.av
+@@ -10,7 +10,7 @@ use package.{AvraPackage, AvraSources}
+ use @std.test.{same}
+ 
+ /// `@std/meta`'s `code_hash`, as the program reads it.
+-const META_TEXT: string = "export fn code_hash<F>(_f: F) -> string? { null }\n"
++const META_TEXT: string = "export fn code_hash<F>(_f: F) -> string? { null }\n\nexport fn uncoded<F>(_f: F) {}\n"
+ 
+ /// What the program whose entry is `main` answers for each code hash it asks, in a fresh engine: the hashes, then what
+ /// it refuses.
+@@ -118,6 +118,14 @@ spec "code hash — answered by the program" {
+             "alike apart apart",
+         )
+     }
++    then "a fn or an impl marked uncoded is told by which it is, never by what it does or calls" {
++        let marked = (does: string) -> "use @std.meta.{uncoded}\n\ntype T = { n: int }\n\n@uncoded\nfn f(n: int) -> int { n + ${does} }\n\n@uncoded\nimpl T {\n    fn m() -> int { self.n + ${does} }\n}\n\nfn g(t: T) -> int { f(1) + t.m() }\n\nlet h = code_hash(g)\n"
++        let plain = (does: string) -> marked(does).replace("@uncoded\n", "")
++        same(
++            [alike(marked("1"), marked("2")), alike(plain("1"), plain("2"))].join(" "),
++            "alike apart",
++        )
++    }
+     then "a value that names no declared fn is refused" {
+         same(
+             hashed("let h = code_hash(3)\n"),
+diff --git a/packages/std-avra/src/tests/parks_spec.av b/packages/std-avra/src/tests/parks_spec.av
+index 480408241d..6203736392 100644
+--- a/packages/std-avra/src/tests/parks_spec.av
++++ b/packages/std-avra/src/tests/parks_spec.av
+@@ -20,7 +20,7 @@ fn calls(defs: List<int>, rows: List<string> = [], closure: bool = false) -> Avr
+     AvraBodyCalls { defined: defs.map(at), rows: rows, closure: closure }
+ }
+ 
+-fn parks_question(i: int) -> EngineQuestion { EngineQuestion { query: "parks", code: "1", arguments: "${i}".bytes() } }
++fn parks_question(i: int) -> EngineQuestion { EngineQuestion { query: "parks", laid: "1", arguments: "${i}".bytes() } }
+ 
+ /// Each definition of `graph`, asked in `order`, answered: `parks` or `-`, in definition order.
+ fn shown(graph: List<AvraBodyCalls>, order: List<int> = []) -> string {
+@@ -30,6 +30,7 @@ fn shown(graph: List<AvraBodyCalls>, order: List<int> = []) -> string {
+             [
+                 EngineDefinition {
+                     query: "parks",
++                    laid: "1",
+                     code: "1",
+                     input: false,
+                     run: (e, a) -> Parked {
+diff --git a/packages/std-build/src/test.av b/packages/std-build/src/test.av
+index b5e7ba33bc..7962ada214 100644
+--- a/packages/std-build/src/test.av
++++ b/packages/std-build/src/test.av
+@@ -57,11 +57,13 @@ impl BuildCaseFile {
+         hash(w.finished()).spelled()
+     }
+ 
+-    /// What the file's cases came to: kept by what they reach, so the objects it runs over are vouched for by it. Where
++    /// What the file's cases came to: kept by what they reach, and by the code that makes its
++    /// objects, so the objects it runs over are vouched for by the two. Where
+     /// the store could not hold them the file fails in the refusal's words, asked again next run.
+     @question
+     fn result() -> BuildCaseResult {
+         let _ = self.reach()
++        ctx.engine.code_read(self.build.object_question(BuildGroup(0)))
+         let r = match ctx.engine.vouched(() -> self.build.objects()) {
+             .Ok(os) -> { return self.run_over(os) },
+             .Err(r) -> r,
+diff --git a/packages/std-engine/src/audit.av b/packages/std-engine/src/audit.av
+index 8a284e4dba..7914a035c5 100644
+--- a/packages/std-engine/src/audit.av
++++ b/packages/std-engine/src/audit.av
+@@ -1,6 +1,7 @@
+ //! SELF-AUDIT: answers found rather than worked out are re-derived, a sample at a time, and held to what was kept. A key
+ //! that covers less than its answer reads — a forgotten field, an undeclared input, a body that isn't deterministic —
+ //! answers a kept value its body no longer gives, and the audit names the question. Nothing an audit works out is kept.
++use @std.meta.{uncoded}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.time.{now_ns}
+ 
+@@ -15,6 +16,7 @@ impl EngineAudited {
+     fn held() -> bool { self.kept == self.now }
+ }
+ 
++@uncoded
+ impl Engine {
+     /// Up to `most` answers this process found, worked out again within about `budget_ms`: the cheapest-to-redo first
+     /// from a different place each run, any whose first working-out took longer than what is left passed over.
+diff --git a/packages/std-engine/src/code.av b/packages/std-engine/src/code.av
+new file mode 100644
+index 0000000000..a5cc05923f
+--- /dev/null
++++ b/packages/std-engine/src/code.av
+@@ -0,0 +1,54 @@
++//! A QUERY'S CODE IS AN INPUT. A question is known by its query, how what it is asked and answers is laid out, and its
++//! arguments; what its code is, it reads, before anything else. So code that moves is told to what ran it and settled as
++//! any input is, by the process that edits it and by every compiler that shares the store: what ran it is worked out
++//! again, and what read that is not, where it answers as it did.
++use @std.meta.{uncoded}
++use @std.engine.encoding.{Encoded}
++use @std.engine.hash.{hash}
++use @std.time.{now_ns}
++
++/// The query a query's code is asked by, and how what it is asked and answers is laid out.
++export const CODE: string = "@std/engine code"
++
++const CODE_LAID: string = "1"
++
++@Encoded
++type EngineCoded = { query: string }
++
++/// The hash of a query's code; where none is told, a number no other run gives, so nothing that code answered is kept
++/// past the run.
++@Encoded
++type EngineCode = { code: string?, run: int = 0 }
++
++/// The input: the code this engine answers a query by, its stamp the code itself.
++export fn code_input() -> EngineDefinition {
++    EngineDefinition {
++        query: CODE,
++        laid: CODE_LAID,
++        code: CODE_LAID,
++        input: true,
++        run: (e, arguments) -> {
++            let code = e.code_at(arguments)
++            // LICENSED input.clock: a number no other run gives, where code is told by nothing
++            EngineCode { code: code, run: if code == null { now_ns() } else { 0 } }.saved()
++        },
++        stamp: (e, arguments) -> {
++            let code? = e.code_at(arguments) else { return null }
++            hash(code.bytes()).high
++        },
++    }
++}
++
++/// The question of the code of the query `query`.
++export fn code_question(query: string) -> EngineQuestion { EngineQuestion { query: CODE, laid: CODE_LAID, arguments: EngineCoded { query: query }.saved() } }
++
++@uncoded
++impl Engine {
++    /// The hash of the code of the query `arguments` names: none where this engine doesn't know it, or no compiler
++    /// answered its code.
++    fn code_at(arguments: Bytes) -> string? { self.definitions.get().get(EngineCoded.from_saved(arguments)?.query ?? "")?.code }
++
++    /// The code of `q`'s query read: by `q` as it runs, and by a question that asks `q` unrecorded, whose answer rests on it all
++    /// the same. The question that answers code reads none.
++    fn code_read(q: EngineQuestion) { if q.query != CODE { let _ = self.asked_hash(code_question(q.query)) } }
++}
+diff --git a/packages/std-engine/src/derivation.av b/packages/std-engine/src/derivation.av
+index 471eed1f77..fe41149174 100644
+--- a/packages/std-engine/src/derivation.av
++++ b/packages/std-engine/src/derivation.av
+@@ -2,6 +2,7 @@
+ //! over the engine's own traces, whose digest names the whole of what made the answer. Kept beside an artifact, it is
+ //! the artifact's proof: anyone re-derives it over an empty store and compares, and where two derivations part, the
+ //! first step apart names the question that made the difference.
++use @std.meta.{uncoded}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.graph.{reach}
+@@ -35,6 +36,7 @@ impl EngineDerivation {
+     fn answered(key: EngineHash) -> EngineHash? { self.steps.find(it.question == key)?.answer }
+ }
+ 
++@uncoded
+ impl Engine {
+     /// `q`'s derivation: `q` answered, then every question its answer rests on.
+     fn derivation(q: EngineQuestion) -> EngineDerivation {
+diff --git a/packages/std-engine/src/drafts.av b/packages/std-engine/src/drafts.av
+index 1f438a93a6..853ec22517 100644
+--- a/packages/std-engine/src/drafts.av
++++ b/packages/std-engine/src/drafts.av
+@@ -1,5 +1,6 @@
+ //! WHAT A TOOL WRITES, ON ITS WAY INTO THE STORE: a draft of this process's own, read once and kept as a blob of the
+ //! engine's store, which places it as a file of its own for the next tool that reads files.
++use @std.meta.{uncoded}
+ use @std.engine.engine.{Engine}
+ use @std.engine.hash.{EngineHash}
+ use @std.io.{draft_name, env, make_dirs, read_bytes, remove, this_process}
+@@ -13,6 +14,7 @@ export fn draft_of(name: string) -> string {
+     draft_name(joined_path(dir, name), this_process(), 0)
+ }
+ 
++@uncoded
+ impl Engine {
+     /// The draft at `draft` kept as a blob, held by the question asking, the draft gone; none where nothing stands there.
+     fn kept_draft(draft: string) -> EngineHash? {
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 4c2013f8fa..f189f82b8a 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -4,28 +4,32 @@
+ //! reads, and its new trace goes first. A read is checked by asking it in turn, so a read that ran again and answered
+ //! the same still matches, and a revert finds the trace it left. A question asked again while it is worked out is a
+ //! CYCLE: each question on it answers the cycle value it declares, whichever was asked first, or the cycle is a defect.
++use @std.meta.{uncoded}
+ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, Saved, saved_at, viewed}
++use @std.engine.forms.{forms}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.store.{EnginePath, EnginePlaced, EngineStore, memory_store}
+ use @std.io.{env}
+ use @std.process.spent.{ProcessSpent}
+ 
+-/// A question: its query, the hash of its code — none where no compiler answered it, and then what it answers is
+-/// never kept past this process — and its arguments' bytes.
++/// A question: its query, how its arguments and its answer are laid out, and its arguments' bytes. Its code is no part of
++/// what it is known by: it is the first thing it reads.
+ @Encoded
+-export type EngineQuestion = { query: string, code: string?, arguments: Bytes }
++export type EngineQuestion = { query: string, laid: string, arguments: Bytes }
+ 
+ impl EngineQuestion {
+     /// What the question is known by in every process.
+     fn key() -> EngineHash { hash(self.saved()) }
+ }
+ 
+-/// How a query is answered: its name, its code's hash, whether it reads the world, how it runs, handed the engine asking
++/// How a query is answered: its name, how what it is asked and answers is laid out, its code's hash — none where no
++/// compiler answered it, and then what it answers is never kept past this process — whether it reads the world, how it runs, handed the engine asking
+ /// and its arguments, and, for an input, the stamp of what it reads now: none where there is no telling; the pin it rests
+ /// on, where it reads what is resolved by content (§22.6); and what it answers on a cycle — a question asked again while
+ /// it is worked out — none where a cycle through it is the asker's defect.
+ export type EngineDefinition = {
+     query: string,
++    laid: string,
+     code: string?,
+     input: bool,
+     run: fn(Engine, Bytes) -> Bytes,
+@@ -70,12 +74,12 @@ const THROUGH_LOW: int = 8813209372917360589
+ /// same, so it stands or falls whole: the trace of a question on it reads this and nothing else, and no trace comes
+ /// round to itself.
+ @Encoded
+-type EngineCycle = { members: List<EngineMember> }
++export type EngineCycle = { members: List<EngineMember> }
+ 
+ /// A question on a cycle, its trace but for what it read — none where only an earlier turn of the climb met it — and its
+ /// reads, one on the cycle `ON_CYCLE`.
+ @Encoded
+-type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
++export type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
+ 
+ /// What a read of a question on the same cycle saw: nothing final.
+ const ON_CYCLE: EngineHash = EngineHash { high: 0, low: 0 }
+@@ -93,31 +97,53 @@ impl EngineHash {
+ }
+ 
+ /// What a question answered, what it read to answer it, in order, the rows it wrote, and, for an input, the stamp of what
+-/// it read, how long working it out took, and the blobs it kept beside its answer, held while the trace is.
++/// it read, how long working it out took, the blobs it kept beside its answer, held while the trace is, and, where it was on a
++/// cycle, what its code answered.
+ @Encoded
+-type EngineTrace = {
++export type EngineTrace = {
+     answer: EngineHash,
+     reads: List<EngineRead>,
+     rows: List<EngineFact>,
+     stamp: int?,
+     micros: int = 0,
+     kept: List<EngineHash> = [],
++    coded: EngineHash? = null,
+ }
+ 
+-/// A question's traces, newest first, at most `KEPT_TRACES`.
++impl EngineTrace {
++    /// The answer its query's code gave it: what it read first, told beside a cycle's record, which reads for it.
++    fn code() -> EngineHash? { self.coded ?? self.reads.first()?.saw }
++}
++
++/// A question's traces, newest first: the last `KEPT_TRACES`, and beyond them the newest of each code that made none of
++/// those, `KEPT_CODES` at most. So compilers that share a store take turns in it and none puts another's last answer out;
++/// the oldest of the code that answers most goes first.
+ @Encoded
+-type EngineTraces = { newest: List<EngineTrace> }
++export type EngineTraces = { newest: List<EngineTrace> }
+ 
+ impl EngineTraces {
+     /// The newest trace whose every read still answers what it saw, and whose every blob the store holds.
+     fn holding(e: Engine) -> EngineTrace? { self.newest.find((t) -> t.reads.all((r) -> e.holds(r)) && e.unbroken(t)) }
+ 
+     /// These traces with `t` first.
+-    fn with(t: EngineTrace) -> EngineTraces { EngineTraces { newest: [t].concat(self.newest.filter(it != t)).take(KEPT_TRACES) } }
++    fn with(t: EngineTrace) -> EngineTraces {
++        let all = [t].concat(self.newest.filter(it != t))
++        let last = all.take(KEPT_TRACES)
++        let codes = last.map(it.code())
++        let others = all.drop(KEPT_TRACES).filter((o) -> !codes.contains(o.code()))
++        EngineTraces { newest: last.concat(one_a_code(others).take(KEPT_CODES)) }
++    }
++}
++
++/// The newest of each code among `traces`, which are newest first.
++fn one_a_code(traces: List<EngineTrace>) -> List<EngineTrace> {
++    let codes = traces.map(it.code())
++    [t for i, t in traces if !codes.take(i).contains(codes[i])]
+ }
+ 
+-/// How many traces a question keeps.
++/// How many traces a question keeps, whatever code made them, and how many other codes keep one beyond those.
+ const KEPT_TRACES: int = 8
++const KEPT_CODES: int = 4
+ 
+ /// What a process has learned, over the store it keeps answers in.
+ export type Engine = {
+@@ -237,6 +263,7 @@ type EngineGroup = { since: int, rests: int, into: int? = null }
+ /// The reads one run of a question on an open cycle made, in order, and whether it answered otherwise than it did when met.
+ type EngineClimbed = { key: EngineHash, reads: List<EngineRead>, moved: bool }
+ 
++@uncoded
+ impl Engine {
+     /// An engine over `store`, answering the queries `definitions` define.
+     static fn opened(store: dyn EngineStore, definitions: List<EngineDefinition>) -> Engine {
+@@ -246,7 +273,7 @@ impl Engine {
+             definitions: Cell
+                 .new(
+                     by_query(
+-                        definitions.concat(file_inputs()).concat([this_run_input()]),
++                        definitions.concat(file_inputs()).concat([this_run_input(), code_input()]),
+                     ),
+                 ),
+         }
+@@ -505,10 +532,13 @@ impl Engine {
+     fn standing(q: EngineQuestion, definition: EngineDefinition) -> EngineTrace? {
+         let set = self.set_inputs.get().get(q.key())
+         if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
+-        if q.code == null || definition.code != q.code { return null }
++        if definition.laid != q.laid { return null }
+         if !definition.input { return self.traces_of(q.key()).holding(self) }
+         let now? = (definition.stamp)(self, q.arguments) else { return null }
+-        self.traces_of(q.key()).newest.find(it.stamp == now)
++        self
++            .traces_of(q.key())
++            .newest
++            .find((t) -> t.stamp == now && t.reads.all((r) -> self.holds(r)))
+     }
+ 
+     /// Whether the read `r` still answers what it saw. One of a question being checked or worked out, or on a cycle not
+@@ -521,7 +551,7 @@ impl Engine {
+     }
+ 
+     /// The hash the question known as `key` answers now — a set input its value — none for one this engine can't ask
+-    /// again: a query it doesn't know, or one whose code moved, so what it was asked is never read in another shape.
++    /// again: a query it doesn't know, or one laid out otherwise now, so what it was asked is never read in another shape.
+     fn current(key: EngineHash) -> EngineHash? {
+         let held? = self.held_answer(key) ?? self.set_inputs.get().get(key) else {
+             if self.store.named(key) == key.turned() { return self.cycle_stood(key.turned()) }
+@@ -541,7 +571,7 @@ impl Engine {
+         // what the store lost is held no more: held, it would not be known as open
+         if self.held_answer(key) != null { self.let_go([key]) }
+         let since = self.climbed.get().length
+-        self.done.push(q)
++        if q.query != CODE { self.done.push(q) }
+         let began = self.begun()
+         let before = (definition.stamp)(self, q.arguments)
+         let run = self.solved(q, definition, since)
+@@ -651,7 +681,13 @@ impl Engine {
+             self.live.push(g)
+         }
+         mut made: Map<EngineHash, EngineTrace> = {}
+-        for c in closing { made.set(c.question.key(), c.run.trace(c.answer, [], c.micros)) }
++        for c in closing {
++            made
++                .set(
++                    c.question.key(),
++                    c.run.trace(c.answer, [], c.micros) with { coded: c.run.reads.first()?.saw },
++                )
++        }
+         let cycle = EngineCycle {
+             members: [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads],
+         }
+@@ -701,7 +737,8 @@ impl Engine {
+         let asker = self.checking.get().last()
+         let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
+         if members.keys().any((k) -> self.open_at(k) != null) { return null }
+-        if !self.while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
++        if !self
++            .while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
+         self.cycle_held(cycle, blob)
+         for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
+         blob
+@@ -827,6 +864,7 @@ impl Engine {
+         self.frames.push(frame)
+         working().push(self)
+         defer self.framed_off()
++        if asking != null { self.code_read(asking!) }
+         let bytes = run()
+         // what a vouched run rests on, the question around it does
+         if asking == null { self.frames.get().get(self.frames.get().length - 2)?.rested(frame.rests.get()) }
+@@ -964,11 +1002,11 @@ impl Engine {
+     /// The queries this process worked out, in order: what a person is shown.
+     fn worked() -> List<string> { self.done.get().map(it.query) }
+ 
+-    /// The definition the stored question `q` is asked again under: none where its query is unknown here, its code
+-    /// moved, or no compiler answered its code.
++    /// The definition the stored question `q` is asked again under: none where its query is unknown here, or
++    /// laid out otherwise.
+     fn defining(q: EngineQuestion) -> EngineDefinition? {
+         let d? = self.definitions.get().get(q.query) else { return null }
+-        if q.code != null && d.code == q.code { d } else { null }
++        if d.laid == q.laid { d } else { null }
+     }
+ 
+     /// Whether this process worked `q` out, rather than finding its answer.
+@@ -1017,8 +1055,12 @@ fn by_query(definitions: List<EngineDefinition>) -> Map<string, EngineDefinition
+     out
+ }
+ 
+-/// The name a question's traces are kept under: its key, apart from every blob's.
+-fn traces_key(key: EngineHash) -> EngineHash { EngineHash { high: key.high ^ TRACES_HIGH, low: key.low ^ TRACES_LOW } }
++/// The name a question's traces are kept under: its key, apart from every blob's, turned by the forms they are written
++/// in, so a trace of other forms is never found.
++fn traces_key(key: EngineHash) -> EngineHash {
++    let f = forms()
++    EngineHash { high: key.high ^ TRACES_HIGH ^ f.high, low: key.low ^ TRACES_LOW ^ f.low }
++}
+ 
+ /// What a question's key is turned by to name its traces: a name no hash of a question's bytes meets but by chance.
+ const TRACES_HIGH: int = 7046029254386353131
+@@ -1027,6 +1069,7 @@ const TRACES_LOW: int = 4354685564936845355
+ /// The engine every question asks, unless a program opens its own: one in memory, knowing every question.
+ export ctx engine: Engine = default_engine()
+ 
++@uncoded
+ once fn default_engine() -> Engine { Engine.opened(memory_store(), definitions()) }
+ 
+ /// The value `bytes` the engine kept hold, read by `read`: an argument or an answer. Bytes it kept that don't read
+@@ -1048,12 +1091,14 @@ fn read_viewed<T>(
+ 
+ /// The answer to `q` from the engine in force, which learns `definition` first where it doesn't know it: what a
+ /// question's wrapper asks through, so a question no `collect` sees (one a test declares) is still answered.
++@uncoded
+ export fn asked_defined(q: EngineQuestion, definition: EngineDefinition) -> Bytes {
+     in_force().defined(definition)
+     in_force().asked(q)
+ }
+ 
+ /// `q`'s answer pinned as `answer` in the engine in force: what a question's generated `_set` pins through.
++@uncoded
+ export fn answer_set(q: EngineQuestion, answer: Bytes) { in_force().set(q, answer) }
+ 
+ /// AN ANSWER HELD LIVE: the engine that found it, its question's key and its answer's hash, and the value itself — what
+@@ -1064,6 +1109,7 @@ export type EngineLive<T> = { engine: int, key: EngineHash, answer: EngineHash,
+ /// Whether the engine in force answers from a live value made in `engine` for the question known as `key`, answering
+ /// `answer`: it is that engine and it holds that answer for it still — an answer let go, or one a cycle has not settled,
+ /// is held by nothing. Where it does, the question asking records the read, as an ask would.
++@uncoded
+ export fn live_found(engine: int, key: EngineHash, answer: EngineHash) -> bool {
+     let e = in_force()
+     if e.id != engine || e.held_answer(key) != answer { return false }
+@@ -1073,12 +1119,14 @@ export fn live_found(engine: int, key: EngineHash, answer: EngineHash) -> bool {
+ 
+ /// Whether the last run the engine in force began worked out the question known as `key` and made `answer` from its own
+ /// bytes: then the value that run returned is that answer, and its asker takes it rather than reading it back.
++@uncoded
+ export fn made_here(key: EngineHash, answer: EngineHash) -> bool {
+     let m? = in_force().made.get() else { return false }
+     m.question == key && m.saw == answer
+ }
+ 
+ /// The hash of `q`'s answer from the engine in force, which learns `definition` first where it doesn't know it.
++@uncoded
+ export fn answered_defined(q: EngineQuestion, definition: EngineDefinition) -> EngineHash {
+     let e = in_force()
+     e.defined(definition)
+@@ -1087,6 +1135,7 @@ export fn answered_defined(q: EngineQuestion, definition: EngineDefinition) -> E
+ 
+ /// The answer hashed `answer` to `q`, saved where the store of the engine in force lies it and read by `read` only where
+ /// it is owned, counted as one answer read back.
++@uncoded
+ export fn answer_saved<T>(
+     q: EngineQuestion,
+     answer: EngineHash,
+@@ -1107,6 +1156,7 @@ export fn answers_read() -> int { read_backs().get() }
+ once fn read_backs() -> Cell<int> { Cell.new(0) }
+ 
+ /// Which engine is in force: what a live value is made under.
++@uncoded
+ export fn engine_in_force() -> int { in_force().id }
+ 
+ /// A fresh engine's identity in this process.
+@@ -1118,14 +1168,17 @@ fn engine_minted() -> int {
+ once fn engines_minted() -> Cell<int> { Cell.new(0) }
+ 
+ /// The answer to `q` from the engine in force: what generated code asks through.
++@uncoded
+ export fn asked(q: EngineQuestion) -> Bytes { in_force().asked(q) }
+ 
+ /// THE ENGINE IN FORCE: the one working out the innermost question, else the `engine` context. A question's asks go to
+ /// the engine answering it, whatever context its code was made under — a fn value keeps the contexts set where it was
+ /// made, so a definition made where another engine was in force would otherwise ask that one.
++@uncoded
+ export fn in_force() -> Engine { working().get().last() ?? ctx.engine }
+ 
+ /// What the question being worked out answers is this run's alone, asked again by the next (`Engine.not_kept`).
++@uncoded
+ export fn not_kept() { in_force().not_kept() }
+ 
+ /// The engines in this process that read through another or are read through, by id: held until each is closed, so no
+diff --git a/packages/std-engine/src/events.av b/packages/std-engine/src/events.av
+index adcec1a30f..4b085f167f 100644
+--- a/packages/std-engine/src/events.av
++++ b/packages/std-engine/src/events.av
+@@ -1,5 +1,6 @@
+ //! WHAT THE ENGINE DOES, AS IT HAPPENS: each question worked out and how long it took, each answered by a trace that held.
+ //! A command prints them, an editor draws them, and a build says where its time went from them alone.
++use @std.meta.{uncoded}
+ use @std.process.spent.{ProcessSpent, memory_held}
+ use @std.time.{now_ns}
+ 
+@@ -13,6 +14,7 @@ export enum EngineEvent {
+     Found(question: EngineQuestion)
+ }
+ 
++@uncoded
+ impl Engine {
+     /// `listen` told every event from now on.
+     fn on_event(listen: fn(EngineEvent)) { self.listeners.push(listen) }
+diff --git a/packages/std-engine/src/files.av b/packages/std-engine/src/files.av
+index 9f5defe7cd..c7b08890b2 100644
+--- a/packages/std-engine/src/files.av
++++ b/packages/std-engine/src/files.av
+@@ -6,7 +6,7 @@
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+ use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, stamp}
+-use @std.meta.{code_hash}
++use @std.meta.{code_hash, uncoded}
+ 
+ /// Where files lie: a package, wherever this machine places it, or the machine's own file system.
+ @Encoded
+@@ -86,6 +86,7 @@ export fn file_inputs() -> List<EngineDefinition> {
+ fn located_input(query: string, read: fn(string?) -> Bytes) -> EngineDefinition {
+     EngineDefinition {
+         query: query,
++        laid: files_laid(),
+         code: files_code(),
+         input: true,
+         run: (e, arguments) -> read(of_located(arguments, (at) -> e.on_disk(at))),
+@@ -99,6 +100,7 @@ fn located_input(query: string, read: fn(string?) -> Bytes) -> EngineDefinition
+ fn standing_input() -> EngineDefinition {
+     EngineDefinition {
+         query: FILE_STANDING,
++        laid: standing_laid(),
+         code: code_hash(standing_coded),
+         input: true,
+         run: (e, arguments) -> EngineFileStanding {
+@@ -125,6 +127,11 @@ fn of_located<T>(arguments: Bytes, read: fn(EngineLocation) -> T?) -> T? {
+ /// under another layout is never decoded as one of this.
+ fn files_code() -> string? { code_hash(files_coded) }
+ 
++/// The same, as their layout: no text of a layout says more than the code that reads it.
++fn files_laid() -> string { files_code() ?? "" }
++
++fn standing_laid() -> string { code_hash(standing_coded) ?? "" }
++
+ /// What the file inputs read back: a location from their arguments, and each answer they make.
+ fn files_coded(arguments: Bytes, answer: Bytes) -> bool {
+     located(arguments) != null &&
+@@ -155,23 +162,28 @@ fn listing_at(path: string?) -> List<EngineEntry>? {
+ }
+ 
+ /// The text of the file at `at` in the engine in force; none where no file stands.
++@uncoded
+ export fn file_text(at: EngineLocation) -> string? { EngineFileText.from_saved(asked(located_question(FILE_TEXT, at)))!.text }
+ 
+ /// The octets of the file at `at` in the engine in force, text or not; none where no file stands.
++@uncoded
+ export fn file_octets(at: EngineLocation) -> Bytes? { EngineFileOctets.from_saved(asked(located_question(FILE_OCTETS, at)))!.octets }
+ 
+ /// The entries of the directory at `at` in the engine in force, in byte order; none where no directory stands.
++@uncoded
+ export fn dir_entries(at: EngineLocation) -> List<EngineEntry>? { EngineListing.from_saved(asked(located_question(DIR_LISTING, at)))!.entries }
+ 
+ /// WHICH FILE STANDS at `at` in the engine in force, as a number no other file or version of it wears; none where none
+ /// does: what a question reads of a file a tool opens for it, or of one it leaves behind (`left`).
++@uncoded
+ export fn file_standing(at: EngineLocation) -> int? { EngineFileStanding.from_saved(asked(standing_question(at)))!.identity }
+ 
+-fn standing_question(at: EngineLocation) -> EngineQuestion { EngineQuestion { query: FILE_STANDING, code: code_hash(standing_coded), arguments: at.saved() } }
++fn standing_question(at: EngineLocation) -> EngineQuestion { EngineQuestion { query: FILE_STANDING, laid: standing_laid(), arguments: at.saved() } }
+ 
+ /// The question the input `query` is asked by of `at`.
+-fn located_question(query: string, at: EngineLocation) -> EngineQuestion { EngineQuestion { query: query, code: files_code(), arguments: at.saved() } }
++fn located_question(query: string, at: EngineLocation) -> EngineQuestion { EngineQuestion { query: query, laid: files_laid(), arguments: at.saved() } }
+ 
++@uncoded
+ impl Engine {
+     /// THE FILE AT `at` LEFT BY THE QUESTION ASKING, which wrote it whole just now: that question's answer holds while
+     /// that very file stands, and is worked out again where it is gone, replaced or written over.
+diff --git a/packages/std-engine/src/forms.av b/packages/std-engine/src/forms.av
+new file mode 100644
+index 0000000000..f6d062f07e
+--- /dev/null
++++ b/packages/std-engine/src/forms.av
+@@ -0,0 +1,39 @@
++//! THE FORMS WHAT THE STORE HOLDS IS WRITTEN IN, as one hash worked out from the code that writes and reads them. An
++//! answer rests on its question's own code, which says nothing of how its octets are laid; so a change of form lets go of
++//! every trace at once, by the name traces are kept under, and no hand has to remember a number.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{EngineCycle, EngineQuestion, EngineTraces}
++use @std.engine.hash.{EngineHash, hash}
++use @std.meta.{code_hash}
++
++/// One of each shape an answer is made of.
++@Encoded
++type EngineShapes = {
++    whole: int,
++    part: float,
++    truth: bool,
++    words: string,
++    octets: Bytes,
++    many: List<EngineShape>,
++    named: Map<string, int>,
++    either: Result<int, string>,
++    absent: int?,
++}
++
++/// A value that is one of several.
++@Encoded
++enum EngineShape {
++    Bare
++    Holding(n: int, words: string)
++}
++
++/// Everything the engine keeps beside a frontier, written and read back: the code that does it is the forms.
++fn formed(q: EngineQuestion, t: EngineTraces, c: EngineCycle, s: EngineShapes) -> bool {
++    EngineQuestion.from_saved(q.saved()) != null &&
++        EngineTraces.from_saved(t.saved()) != null &&
++        EngineCycle.from_saved(c.saved()) != null &&
++        EngineShapes.from_saved(s.saved()) != null
++}
++
++/// The forms, as one hash: told by nothing, the hash of no words.
++export once fn forms() -> EngineHash { hash((code_hash(formed) ?? "").bytes()) }
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 617a5823c2..2f04ea7651 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -11,7 +11,9 @@
+ //! build waits for a compaction. A build holds the frontier it took up as long as it lives, so one replaced meanwhile is
+ //! still a root. An answer whose blob is gone all the same — a file
+ //! removed by hand — is let go where it is missed (`placed`), so it is asked again.
++use @std.meta.{uncoded}
+ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
++use @std.engine.forms.{forms}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.engine.store.{COPY_MOST, EngineSwept}
+ use @std.io.{is_dir}
+@@ -36,6 +38,8 @@ type EngineFrontier = {
+     places: List<EnginePlacement> = [],
+     base: EngineHash? = null,
+     gone: List<EngineHash> = [],
++    codes: EngineHash? = null,
++    forms: EngineHash? = null,
+ }
+ 
+ /// A package and the directory it lay in.
+@@ -152,6 +156,7 @@ fn item_read<T>(items: EngineView, i: int, read: fn(EngineView) -> Result<T, Eng
+     EngineBroken,
+ > { read(items.child(i + 1)?) }
+ 
++@uncoded
+ impl Engine {
+     /// What this engine holds that its store keeps for the processes after this one, kept as the frontier `name` of the
+     /// program at `root` — as `frontier_named` names it — the one it replaces kept as the one before. It reads and writes
+@@ -167,7 +172,10 @@ impl Engine {
+         let now = self.store.kept(frontier.saved())
+         if self.store.named(besides_key(now)) == null { self.besides_kept(now, frontier) }
+         let was = self.store.named(frontier_key(name))
+-        if was != null && was != now { self.store.name(previous_key(name), was!) }
++        if was != null && was != now {
++            self.store.name(previous_key(name), was!)
++            if self.codes_of(was!) != frontier.codes { self.store.name(other_key(name), was!) }
++        }
+         self.store.name(frontier_key(name), now)
+         if !self.frontier_names().contains(name) || !self.told_rooted(name) { self.store.in_turn(() -> self.frontier_listed(name)) }
+         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
+@@ -200,7 +208,7 @@ impl Engine {
+         let mine = EngineRooted {
+             layout: LAYOUT,
+             name: name,
+-            roots: [frontier_key(name), previous_key(name)],
++            roots: [frontier_key(name), previous_key(name), other_key(name)],
+             keeper: keeper_key("${LAYOUT}${name}"),
+         }
+         self
+@@ -240,6 +248,8 @@ impl Engine {
+                 .sorted_by_key(it.read.high),
+             inputs: self.stamped.get().values(),
+             places: self.placements(),
++            codes: self.codes(),
++            forms: forms(),
+         }
+     }
+ 
+@@ -300,6 +310,8 @@ impl Engine {
+             places: self.placements(),
+             base: base,
+             gone: gone,
++            codes: self.codes(),
++            forms: forms(),
+         }
+     }
+ 
+@@ -407,6 +419,7 @@ impl Engine {
+         [r for n in self.frontier_names() for l in LAYOUTS if !self.retired(n, l) for r in [
+             EngineRoot { key: frontier_key(n, l), name: n },
+             EngineRoot { key: previous_key(n, l), name: n },
++            EngineRoot { key: other_key(n, l), name: n },
+             EngineRoot { key: self.keeper_of(n, l), frontier: false },
+         ]]
+     }
+@@ -527,6 +540,8 @@ impl Engine {
+         let blob? = self.begun_at(frontier_named(name, root), root) else { return }
+         let bytes? = self.store.blob(blob) else { return }
+         let top? = viewed(bytes).ok() else { return }
++        // written in other forms, what it reaches reads to this engine as nothing
++        if EngineFrontier.forms_in(top).ok() ?? null != forms() { return }
+         let laid? = self.laid_under(blob, top) else { return }
+         for p in EngineFrontier.places_in(top).ok() ?? [] { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
+         let kept = EngineFrontier.inputs_in(top).ok() ?? []
+@@ -556,7 +571,7 @@ impl Engine {
+ 
+     /// The frontier `name` as it is named now, held: to be asked in turn.
+     fn begun_now(name: string) -> EngineHash? {
+-        let now? = self.store.named(frontier_key(name)) else { return null }
++        let now? = self.frontier_mine(name) else { return null }
+         let held = taken_up_key(now)
+         if self.store.named(held) == null { self.store.name(held, now) }
+         let _ = self.store.begun_from(held)
+@@ -597,6 +612,24 @@ impl Engine {
+         all
+     }
+ 
++    /// The frontier `name` to take up: the last kept, or where code other than this engine's kept that, the last other
++    /// code's kept before it where that is this engine's own. So two compilers by turns each take up their own.
++    fn frontier_mine(name: string) -> EngineHash? {
++        let last? = self.store.named(frontier_key(name)) else { return null }
++        let other? = self.store.named(other_key(name)) else { return last }
++        let mine = self.codes()
++        if self.codes_of(last) != mine && self.codes_of(other) == mine { other } else { last }
++    }
++
++    /// The code that kept the frontier `blob`, read where it lies; none where it is gone or told none.
++    fn codes_of(blob: EngineHash) -> EngineHash? { EngineFrontier.codes_in(viewed(self.store.blob(blob)?).ok()?).ok() ?? null }
++
++    /// Every query this engine knows and its code, as one hash.
++    fn codes() -> EngineHash {
++        let told = ["${d.query} ${d.code ?? "none"}" for d in self.definitions.get().values()]
++        hash(told.sorted_by_key((t) -> hash(t.bytes()).high).join("\n").bytes())
++    }
++
+     /// Whether the input `s` is as it was: the pin it rests on still held, else its stamp unmoved.
+     fn still(s: EngineStamped, held_pins: List<string>) -> bool {
+         if s.pin != null { return held_pins.contains(s.pin!) }
+@@ -816,6 +849,9 @@ fn frontier_named(name: string, root: string?) -> string {
+ /// The name the frontier kept under `name` before the last is kept under.
+ fn previous_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}before ${name}".bytes()) }
+ 
++/// The name the last frontier kept by other code than the newest is kept under.
++fn other_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}of other code ${name}".bytes()) }
++
+ /// The name who keeps the frontier `name`, and when, is kept under.
+ fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes()) }
+ 
+diff --git a/packages/std-engine/src/marks.av b/packages/std-engine/src/marks.av
+index f4b174b5fa..d9046502b6 100644
+--- a/packages/std-engine/src/marks.av
++++ b/packages/std-engine/src/marks.av
+@@ -21,6 +21,7 @@ use @std.meta.{
+     nothing_made,
+     refuse,
+     type_named,
++    uncoded,
+ }
+ 
+ /// `@question`: remembered by what it reads.
+@@ -79,23 +80,27 @@ impl Remembered {
+         }
+     }
+ 
+-    /// The fn whose code hash a question carries: what it was asked read back, the written body run on it, and its answer
+-    /// written and read back — so the code moves with the body, with what the body calls, and with how every seat and the
+-    /// answer are laid out, each declaration they reach included. A code hash names a fn, and covers what the fn calls.
++    /// The fn whose code hash is the question's code: the written body called on what it is asked. A code hash names a fn,
++    /// and covers what the fn calls; how what it is asked and answers is written is said by `laid`, not by it.
+     fn coding() -> Decls {
++        let seats = [quote { fn _(${RECEIVER}: ${owner}) {} } for owner in some(self.f.owner)]
++            .concat([quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params])
++        let handed = [name(RECEIVER) for _owner in some(self.f.owner)]
++            .concat([name(p.name) for p in self.f.params])
+         quote {
+-            fn ${self.coded_name()}(${ARGUMENTS}: Bytes) -> ${self.f.answer} {
+-                read_back(${self.answer_name()}(${self.called()}), ${self.answer_read()})
+-            }
++            fn ${self.coded_name()}(..${seats}) -> ${self.f.answer} { ${self.called_on(handed)} }
+         }
+     }
+ 
+     /// The written body called on what the question was asked, read from its arguments.
+     fn called() -> Code {
+         let read = [argued(shape(s.kind)!.read_whole(name(VIEW), Code { node: int_node(at) }, 0)) for at, s in self.seats(quote { self })]
+-        if self.f.owner == null { quote { ${self.body()}(..${read}) } } else { quote { ${read[0]}.${self.body()}(..${read.drop(1)}) } }
++        self.called_on(read)
+     }
+ 
++    /// The written body called on `handed`, what a method is called on first.
++    fn called_on(handed: List<Code>) -> Code { if self.f.owner == null { quote { ${self.body()}(..${handed}) } } else { quote { ${handed[0]}.${self.body()}(..${handed.drop(1)}) } } }
++
+     /// A lambda reading the answer from its view.
+     fn answer_read() -> Code { argued_by(shape(self.f.answers)!.read_whole(name(VIEW), Code { node: int_node(0) }, 0)) }
+ 
+@@ -107,6 +112,7 @@ impl Remembered {
+             .concat([name(p.name) for p in self.f.params])
+         let held = name(HELD)
+         quote {
++            @uncoded
+             fn ${self.f.name}(..${seats}) -> ${self.f.answer} {
+                 let ${LIVE_KEY} = ${self.live_key(handed)}
+                 let ${HELD} = ${self.live_name()}().get().get(${name(LIVE_KEY)})
+@@ -182,8 +188,8 @@ impl Remembered {
+         let handed = [name(RECEIVER) for _owner in some(self.f.owner)]
+             .concat([name(p.name) for p in self.f.params])
+         let body = quote { ${self.question(quote { ${self.arguments_name()}(..${handed}) })} }
+-        let owner? = self.f.owner else { return quote { fn ${self.question_name()}(..${seats}) -> EngineQuestion { ${body} } } }
+-        quote { fn ${self.question_name()}(${RECEIVER}: ${owner}, ..${seats}) -> EngineQuestion { ${body} } }
++        let owner? = self.f.owner else { return quote { @uncoded fn ${self.question_name()}(..${seats}) -> EngineQuestion { ${body} } } }
++        quote { @uncoded fn ${self.question_name()}(${RECEIVER}: ${owner}, ..${seats}) -> EngineQuestion { ${body} } }
+     }
+ 
+     /// An answer written in the question's own form: what its definition answers and what `set` pins.
+@@ -205,8 +211,8 @@ impl Remembered {
+         let handed = [name(RECEIVER) for _owner in some(self.f.owner)]
+             .concat([name(p.name) for p in self.f.params])
+         let body = quote { answer_set(${self.question_name()}(..${handed}), ${self.answer_name()}(${name(ANSWER)})) }
+-        let owner? = self.f.owner else { return quote { fn ${self.set_name()}(..${seats}) { ${body} } } }
+-        quote { fn ${self.set_name()}(${RECEIVER}: ${owner}, ..${seats}) { ${body} } }
++        let owner? = self.f.owner else { return quote { @uncoded fn ${self.set_name()}(..${seats}) { ${body} } } }
++        quote { @uncoded fn ${self.set_name()}(${RECEIVER}: ${owner}, ..${seats}) { ${body} } }
+     }
+ 
+     /// The definition `collect` gathers: the written body run on what the question was asked, its answer written.
+@@ -216,6 +222,7 @@ impl Remembered {
+             fn ${self.definition_name()}() -> EngineDefinition {
+                 EngineDefinition {
+                     query: ${literal(self.query_name())},
++                    laid: ${literal(self.laid())},
+                     code: code_hash(${name(self.coded_name())}),
+                     input: ${self.input},
+                     run: (_engine, ${ARGUMENTS}) -> {
+@@ -242,9 +249,12 @@ impl Remembered {
+ 
+     /// The question asked of the arguments `arguments` spells.
+     fn question(arguments: Code) -> Code {
+-        quote { EngineQuestion { query: ${literal(self.query_name())}, code: code_hash(${name(self.coded_name())}), arguments: ${arguments} } }
++        quote { EngineQuestion { query: ${literal(self.query_name())}, laid: ${literal(self.laid())}, arguments: ${arguments} } }
+     }
+ 
++    /// How what it is asked and what it answers are laid out, as one word.
++    fn laid() -> string { laid_word(self.seats(quote { self }).concat([self.answer()]).map(it.kind)) }
++
+     /// What it asks with: what a method is called on, spelled `receiver`, then each parameter.
+     fn seats(receiver: Code) -> List<Seat> {
+         let receiver_seat = [Seat { label: "what it is called on", kind: Kind.Named(owner, []), value: receiver } for owner in some(self.f.owner)]
+@@ -308,6 +318,56 @@ fn declared_keys(type_name: string, seen: List<string>) -> bool {
+         t.variants.all((v) -> v.fields.all(keys_map(it.kind, seen)))
+ }
+ 
++/// How values of `kinds` are laid out, as one word: each as it is spelled, then every declared type they reach, once, by its
++/// name and what each part of it is.
++fn laid_word(kinds: List<Kind>) -> string {
++    mut seen: Map<string, bool> = {}
++    mut lines = kinds.map(it.spelled())
++    mut todo = kinds.flat_map(types_named)
++    mut at = 0
++    while at < todo.length {
++        let n = todo[at]
++        at = at + 1
++        if seen.has(n) { continue }
++        seen.set(n, true)
++        let t? = type_named(n) else { continue }
++        let parts = [Part { label: "over", kind: o! } for o in [t.shape_over()] if o != null]
++            .concat([Part { label: f.name, kind: f.kind } for f in t.fields])
++            .concat(
++                [Part { label: "${v.name}.${f.name}", kind: f.kind } for v in t.variants for f in v.fields],
++            )
++        let variants = t.variants.map(it.name).join(" ")
++        lines
++            .push("${n} ${variants}: ${["${p.label} ${p.kind.spelled()}" for p in parts].join(", ")}")
++        todo.extend(parts.flat_map((p) -> types_named(p.kind)))
++    }
++    "${turned(lines.join("\n").bytes())}"
++}
++
++/// The octets of `b` as one word.
++fn turned(b: Bytes) -> int {
++    mut h = FNV_START
++    for i in 0..b.length { h = (h ^ b.at(i)).wrapping_mul(FNV_TURN) }
++    h
++}
++
++/// A part of a declared type: a field, a payload, or the shape it stands over.
++type Part = { label: string, kind: Kind }
++
++/// Each declared type `kind` names itself, in order.
++fn types_named(kind: Kind) -> List<string> {
++    match kind {
++        .Named(n, args) -> [n].concat(args.flat_map(types_named)),
++        .List(of) or .Opt(of) or .Cell(of) -> types_named(of),
++        .Map(a, b) or .Result(a, b) -> types_named(a).concat(types_named(b)),
++        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> [],
++    }
++}
++
++/// Where a word of text starts, and what each octet turns it by.
++const FNV_START: int = 88172645463325252
++const FNV_TURN: int = 1099511628211
++
+ /// One value a question is asked with or answers: how a refusal names it, its kind, and how generated code spells it.
+ type Seat = { label: string, kind: Kind, value: Code }
+ 
+diff --git a/packages/std-engine/src/parallel.av b/packages/std-engine/src/parallel.av
+index 3a32fe58d8..9dcd0f7236 100644
+--- a/packages/std-engine/src/parallel.av
++++ b/packages/std-engine/src/parallel.av
+@@ -3,9 +3,11 @@
+ //! segment of its own. The asking process then reads every answer back by its trace, so what a core worked out is
+ //! never worked out twice, and an answer is the same whichever core made it. How many cores run is the machine's one
+ //! budget's to say (`@std/process`'s `jobs_taken`), so cores inside a child inside a core never run past it.
++use @std.meta.{uncoded}
+ use @std.engine.store.{EngineStore}
+ use @std.process.at_once.{jobs_given, jobs_taken}
+ 
++@uncoded
+ impl Engine {
+     /// The answers to `questions`, worked out ahead across up to `cores` processes, then read in order.
+     fn all_asked(questions: List<EngineQuestion>, cores: int) -> List<Bytes> {
+diff --git a/packages/std-engine/src/rows.av b/packages/std-engine/src/rows.av
+index c76307c710..f0f1b50803 100644
+--- a/packages/std-engine/src/rows.av
++++ b/packages/std-engine/src/rows.av
+@@ -18,6 +18,7 @@ use @std.meta.{
+     name,
+     nothing_made,
+     refuse,
++    uncoded,
+ }
+ 
+ /// A row of a relation: which relation, its bytes, and the key of each indexed field it holds.
+@@ -222,6 +223,7 @@ impl EngineFact {
+     }
+ }
+ 
++@uncoded
+ impl Engine {
+     /// `fact` written by the question being worked out.
+     fn noted(fact: EngineFact) {
+diff --git a/packages/std-engine/src/tests/answering_spec.av b/packages/std-engine/src/tests/answering_spec.av
+index f84ddc09f8..a1a3e2d5cb 100644
+--- a/packages/std-engine/src/tests/answering_spec.av
++++ b/packages/std-engine/src/tests/answering_spec.av
+@@ -34,7 +34,7 @@ type Word = { text: string }
+ type Count = { n: int }
+ 
+ /// The question `query` asks of `path`.
+-fn asking(query: string, path: string) -> EngineQuestion { EngineQuestion { query: query, code: "1", arguments: Spot { path: path }.saved() } }
++fn asking(query: string, path: string) -> EngineQuestion { EngineQuestion { query: query, laid: "1", arguments: Spot { path: path }.saved() } }
+ 
+ /// The engine a question asks through, where a case sets one.
+ once fn through() -> Cell<List<Engine>> { Cell.new([]) }
+@@ -46,12 +46,14 @@ fn questions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "word",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _args) -> Word { text: "" }.saved(),
+         },
+         EngineDefinition {
+             query: "length",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> Count {
+@@ -61,14 +63,22 @@ fn questions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "through",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, args) -> through().get().first()!
+                 .answering(() -> asked(asking("length", Spot.from_saved(args)!.path))),
+         },
+-        EngineDefinition { query: "broken", code: "1", input: false, run: (_e, _args) -> never() },
++        EngineDefinition {
++            query: "broken",
++            laid: "1",
++            code: "1",
++            input: false,
++            run: (_e, _args) -> never(),
++        },
+         EngineDefinition {
+             query: "tool",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, _args) -> {
+@@ -79,6 +89,7 @@ fn questions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "asking tool",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> {
+@@ -88,6 +99,7 @@ fn questions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "vouching",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> {
+@@ -98,12 +110,14 @@ fn questions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "maker",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, _args) -> e.kept(MADE.bytes()).saved(),
+         },
+         EngineDefinition {
+             query: "naming",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> e.asked(asking("maker", Spot.from_saved(args)!.path)),
+diff --git a/packages/std-engine/src/tests/beside_spec.av b/packages/std-engine/src/tests/beside_spec.av
+index 06219cb50b..fe9ba60950 100644
+--- a/packages/std-engine/src/tests/beside_spec.av
++++ b/packages/std-engine/src/tests/beside_spec.av
+@@ -1,5 +1,6 @@
+ // Builds and a compaction interleaved from a seed, a step of one at a time, each a store of its own over one directory:
+ // what a build reads is there, and so is every blob the last two frontiers name.
++use @std.engine.code.{code_question}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.frontier.{EngineCompaction}
+@@ -22,9 +23,9 @@ const ITEMS: int = 24
+ const BUILDS: int = 3
+ 
+ /// The word items are made from: set from outside.
+-fn word() -> EngineQuestion { EngineQuestion { query: "word", code: "1", arguments: "".bytes() } }
++fn word() -> EngineQuestion { EngineQuestion { query: "word", laid: "1", arguments: "".bytes() } }
+ 
+-fn item(i: int) -> EngineQuestion { EngineQuestion { query: "item", code: "1", arguments: "${i}".bytes() } }
++fn item(i: int) -> EngineQuestion { EngineQuestion { query: "item", laid: "1", arguments: "${i}".bytes() } }
+ 
+ /// Item `i` under `word`: every seventh past what a segment holds. A third of them read no word.
+ fn item_octets(i: int, word: string) -> Bytes { repeat("${i} ${if i % 3 == 0 { "" } else { word }} ", if i % 7 == 1 { 30000 } else { 300 }).bytes() }
+@@ -33,12 +34,14 @@ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "word",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _a) -> Words { words: "" }.saved(),
+         },
+         EngineDefinition {
+             query: "item",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, a) -> {
+@@ -93,7 +96,9 @@ fn lost(dir: EnginePath) -> int {
+     let store = disk_store(dir)
+     let e = Engine.opened(store, definitions())
+     let held = e.frontier("w")?.held ?? []
+-    let gone = [h for h in held if h.key != word().key() && blob_lost(store, h.answer)].length
++    // the word and what each question's code is keep no blob
++    let beside = [word().key()].concat([code_question(q).key() for q in ["word", "item"]])
++    let gone = [h for h in held if !beside.contains(h.key) && blob_lost(store, h.answer)].length
+     store.closed()
+     gone
+ }
+diff --git a/packages/std-engine/src/tests/code_spec.av b/packages/std-engine/src/tests/code_spec.av
+new file mode 100644
+index 0000000000..1b191e39e9
+--- /dev/null
++++ b/packages/std-engine/src/tests/code_spec.av
+@@ -0,0 +1,198 @@
++// A query's code as an input: what moves when code moves, between compilers by turns over one store, by a frontier
++// taken up and by traces alone. Each "compiler" is a list of definitions; each "process" a fresh engine over one store.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.frontier.{EngineFrontier, frontier_key, frontier_named}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.test.{same}
++
++@Encoded
++type Said = { words: string }
++
++/// What the world holds while a case runs.
++once fn world() -> Cell<string> { Cell.new("rain") }
++
++/// A compiler by the code of each of its queries: `top` asks `low`, which reads the world and, where `loud`, says it in
++/// capitals; `aside` asks nothing of them; `turn` and `back` ask each other.
++type Compiler = { low: string? = "1", loud: bool = false, top: string = "1", knows_low: bool = true, back: string = "1", turn: string = "1" }
++
++fn asking(query: string) -> EngineQuestion { EngineQuestion { query: query, laid: "1", arguments: "".bytes() } }
++
++fn said(e: Engine, query: string) -> string { Said.from_saved(e.asked(asking(query)))!.words }
++
++/// A query that answers `run`, by the code `code`.
++fn saying(
++    query: string,
++    code: string?,
++    run: fn(Engine) -> string,
++    input: bool = false,
++    cycle: string? = null,
++) -> EngineDefinition {
++    EngineDefinition {
++        query: query,
++        laid: "1",
++        code: code,
++        input: input,
++        run: (e, _a) -> Said { words: run(e) }.saved(),
++        cycle: (_e, _a) -> if cycle == null { null } else { Said { words: cycle! }.saved() },
++    }
++}
++
++impl Compiler {
++    fn definitions() -> List<EngineDefinition> {
++        let loud = self.loud
++        let knows = self.knows_low
++        [
++            saying("world", "1", (_e) -> world().get(), input: true),
++            saying(
++                "top",
++                self.top,
++                (e) -> if knows { "it says ${said(e, "low")}" } else { "nothing is said" },
++            ),
++            saying("aside", "1", (_e) -> "aside"),
++            saying("turn", self.turn, (e) -> "turn ${said(e, "back").length}", cycle: "t"),
++            saying("back", self.back, (e) -> "back ${said(e, "turn").length}", cycle: "b"),
++        ]
++            .concat(
++                if knows {
++                    [
++                        saying(
++                            "low",
++                            self.low,
++                            (e) -> if loud { "${said(e, "world")}!" } else { said(e, "world") },
++                        ),
++                    ]
++                } else {
++                    []
++                },
++            )
++    }
++
++    /// One process over `store`, the frontier taken up where `warm`: what `query` answers, and what was worked out.
++    fn process(store: EngineMemoryStore, warm: bool, query: string = "top") -> string {
++        let e = Engine.opened(store, self.definitions())
++        if warm { e.resumed("w") }
++        let words = said(e, query)
++        let worked = e.worked().filter(it != "world").join(" ")
++        if warm { e.kept_frontier("w") }
++        "${words}: ${if worked == "" { "nothing" } else { worked }}"
++    }
++}
++
++/// What each of `compilers`, a process each in turn over one store, answers and works out.
++fn by_turns(warm: bool, compilers: List<Compiler>, query: string = "top") -> string {
++    world().set("rain")
++    let store = memory_store()
++    compilers.map(it.process(store, warm, query)).join(" | ")
++}
++
++/// The same with the frontier taken up and with none: what each said, once where they agree.
++fn either(compilers: List<Compiler>, query: string = "top") -> string {
++    let warm = by_turns(true, compilers, query)
++    let cold = by_turns(false, compilers, query)
++    if warm == cold { warm } else { "frontier ${warm}; traces ${cold}" }
++}
++
++spec "a query's code is an input" {
++    then "code that moves and answers otherwise works what read it again" {
++        same(
++            either([Compiler {}, Compiler { low: "2", loud: true }]),
++            "it says rain: top low | it says rain!: low top",
++        )
++    }
++    then "code that moves and answers the same works that question alone" {
++        same(
++            either([Compiler {}, Compiler { low: "2" }]),
++            "it says rain: top low | it says rain: low",
++        )
++    }
++    then "a question that reads neither stands" {
++        same(
++            either([Compiler {}, Compiler { low: "2", loud: true }], "aside"),
++            "aside: aside | aside: nothing",
++        )
++    }
++    then "code back to what it was finds what it made" {
++        same(
++            either([Compiler {}, Compiler { low: "2", loud: true }, Compiler {}]),
++            "it says rain: top low | it says rain!: low top | it says rain: nothing",
++        )
++    }
++    then "a compiler without the query lets go of what read it, and one with it finds it again" {
++        same(
++            either([Compiler {}, Compiler { knows_low: false, top: "2" }, Compiler {}]),
++            "it says rain: top low | nothing is said: top | it says rain: nothing",
++        )
++    }
++    then "code told by nothing is worked out by every process, and what read it stands where it answers the same" {
++        same(
++            either([Compiler { low: null }, Compiler { low: null }]),
++            "it says rain: top low | it says rain: low",
++        )
++    }
++    then "code that moves on a cycle works the cycle again" {
++        same(
++            either([Compiler {}, Compiler { back: "2" }, Compiler { back: "2" }], "turn"),
++            "t: turn back | t: turn back | t: nothing",
++        )
++    }
++    then "two compilers by turns over one store each take up their own" {
++        let x = Compiler {}
++        let y = Compiler { low: "2", loud: true, top: "3" }
++        same(
++            either([x, y, x, y, x, y]),
++            "it says rain: top low | it says rain!: top low | it says rain: nothing | it says rain!: nothing | it says rain: nothing | it says rain!: nothing",
++        )
++    }
++    then "one compiler's edits put no other's last answer out" {
++        world().set("rain")
++        let store = memory_store()
++        let y = Compiler { low: "2", loud: true, top: "3" }
++        let _ = y.process(store, false)
++        for n in 0..12 {
++            world().set("day ${n}")
++            let _ = Compiler {}.process(store, false)
++        }
++        world().set("rain")
++        same(y.process(store, false), "it says rain!: nothing")
++    }
++    then "one compiler's edits put no other's answer on a cycle out" {
++        world().set("rain")
++        let store = memory_store()
++        let y = Compiler { turn: "2" }
++        let _ = y.process(store, false, "turn")
++        for n in 0..12 {
++            let _ = Compiler { back: "${n}" }.process(store, false, "turn")
++        }
++        same(y.process(store, false, "turn"), "t: nothing")
++    }
++    then "two compilers by turns each take up their own frontier, and look at no trace" {
++        world().set("rain")
++        let store = memory_store()
++        let x = Compiler {}
++        let y = Compiler { low: "2", loud: true, top: "3" }
++        for c in [x, y, x, y] { let _ = c.process(store, true) }
++        same("${found(x, store)} ${found(y, store)}", "0 0")
++    }
++    then "a frontier kept in other forms is not taken up" {
++        world().set("rain")
++        let store = memory_store()
++        let x = Compiler {}
++        let _ = x.process(store, true)
++        let own = found(x, store)
++        let key = frontier_key(frontier_named("w", null))
++        let f = EngineFrontier.from_saved(store.blob(store.named(key)!)!)!
++        store.name(key, store.kept((f with { forms: null }).saved()))
++        same("${own} ${found(x, store) > 0}", "0 true")
++    }
++}
++
++/// How many answers the compiler `c` finds by their traces, its frontier over `store` taken up.
++fn found(c: Compiler, store: EngineMemoryStore) -> int {
++    let e = Engine.opened(store, c.definitions())
++    e.resumed("w")
++    let n = Cell.new(0)
++    e.on_event((ev) -> { if ev is .Found(_) { n.set(n.get() + 1) } })
++    let _ = said(e, "top")
++    n.get()
++}
+diff --git a/packages/std-engine/src/tests/compaction_spec.av b/packages/std-engine/src/tests/compaction_spec.av
+index c41301391b..52ac8cd01f 100644
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -20,21 +20,23 @@ type World = { blob: EngineHash }
+ type Ran = { worked: bool, blob: EngineHash }
+ 
+ /// The source a world is made from: set from outside, as an editor sets a buffer.
+-fn source() -> EngineQuestion { EngineQuestion { query: "source", code: "1", arguments: "".bytes() } }
++fn source() -> EngineQuestion { EngineQuestion { query: "source", laid: "1", arguments: "".bytes() } }
+ 
+ /// The world made from the source.
+-fn world() -> EngineQuestion { EngineQuestion { query: "world", code: "1", arguments: "".bytes() } }
++fn world() -> EngineQuestion { EngineQuestion { query: "world", laid: "1", arguments: "".bytes() } }
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "source",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _a) -> Words { words: "" }.saved(),
+         },
+         EngineDefinition {
+             query: "world",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, _a) -> World {
+@@ -640,7 +642,7 @@ spec "a compaction and frontiers other compilers kept" {
+                 kept_worlds(dir, 0)
+                 let one = came_to(dir)
+                 kept_worlds(dir, 1)
+-                same("${first} | ${one} | ${came_to(dir)} | ${came_to(dir, true)}", "ended | ended | 1 of 151 | ended")
++                same("${first} | ${one} | ${came_to(dir)} | ${came_to(dir, true)}", "ended | ended | 2 of 152 | ended")
+             },
+         )
+     }
+@@ -667,7 +669,7 @@ spec "a compaction told before it runs" {
+                 store.closed()
+                 same(
+                     "${told.join(", ")} | ${before} | ${went != null} ${holds(dir, loose)}",
+-                    "laid frontier, cycles whole, w 4 true false, laid frontier w 4 true false, laid frontier v 0 false true | true 1 true true | true false",
++                    "laid frontier, cycles whole, w 5 true false, laid frontier w 5 true false, laid frontier v 0 false true | true 1 true true | true false",
+                 )
+             },
+         )
+@@ -807,7 +809,7 @@ spec "how long since a frontier was kept" {
+ }
+ 
+ /// What nothing but itself decides: no source moves it, so a frontier that holds it holds it still when it is taken up.
+-fn fixed() -> EngineQuestion { EngineQuestion { query: "fixed", code: "1", arguments: "".bytes() } }
++fn fixed() -> EngineQuestion { EngineQuestion { query: "fixed", laid: "1", arguments: "".bytes() } }
+ 
+ /// An engine over a store of its own in `dir` that also knows `fixed`.
+ fn engine_in(dir: EnginePath) -> Engine {
+@@ -819,6 +821,7 @@ fn engine_in(dir: EnginePath) -> Engine {
+                     [
+                         EngineDefinition {
+                             query: "fixed",
++                            laid: "1",
+                             code: "1",
+                             input: false,
+                             run: (e, _a) -> World { blob: e.kept(octets(77)) }.saved(),
+diff --git a/packages/std-engine/src/tests/cores/cores.av b/packages/std-engine/src/tests/cores/cores.av
+index 22c33a768a..9952bc3645 100644
+--- a/packages/std-engine/src/tests/cores/cores.av
++++ b/packages/std-engine/src/tests/cores/cores.av
+@@ -17,12 +17,14 @@ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "more",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _arguments) -> Number { n: 0 }.saved(),
+         },
+         EngineDefinition {
+             query: "primes",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, arguments) -> Number {
+@@ -36,9 +38,9 @@ fn definitions() -> List<EngineDefinition> {
+ }
+ 
+ /// How many more than it was asked of each question looks at.
+-fn more() -> EngineQuestion { EngineQuestion { query: "more", code: "1", arguments: "".bytes() } }
++fn more() -> EngineQuestion { EngineQuestion { query: "more", laid: "1", arguments: "".bytes() } }
+ 
+-fn question(n: int) -> EngineQuestion { EngineQuestion { query: "primes", code: "1", arguments: Number { n: n }.saved() } }
++fn question(n: int) -> EngineQuestion { EngineQuestion { query: "primes", laid: "1", arguments: Number { n: n }.saved() } }
+ 
+ /// This run's own directory.
+ once fn run_base() -> string { "/tmp/avra-engine-cores-${this_process()}-${now_ms()}" }
+diff --git a/packages/std-engine/src/tests/cycle_spec.av b/packages/std-engine/src/tests/cycle_spec.av
+index 83c3889443..0ce4848f4c 100644
+--- a/packages/std-engine/src/tests/cycle_spec.av
++++ b/packages/std-engine/src/tests/cycle_spec.av
+@@ -16,7 +16,7 @@ type Word = { text: string }
+ type Count = { n: int }
+ 
+ /// The question `query` asks of `path`.
+-fn asking(query: string, path: string) -> EngineQuestion { EngineQuestion { query: query, code: "1", arguments: Spot { path: path }.saved() } }
++fn asking(query: string, path: string) -> EngineQuestion { EngineQuestion { query: query, laid: "1", arguments: Spot { path: path }.saved() } }
+ 
+ /// `next` is an input each case sets: the path a path leads to, none where it is empty; `mark` an input `follow` reads
+ /// of each path and never counts. `follow` counts the steps from
+@@ -25,18 +25,21 @@ fn questions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "next",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _args) -> Word { text: "" }.saved(),
+         },
+         EngineDefinition {
+             query: "mark",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _args) -> Word { text: "" }.saved(),
+         },
+         EngineDefinition {
+             query: "follow",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> {
+diff --git a/packages/std-engine/src/tests/cycle_through/cycle_through.av b/packages/std-engine/src/tests/cycle_through/cycle_through.av
+index cb2ff69b88..92e908364d 100644
+--- a/packages/std-engine/src/tests/cycle_through/cycle_through.av
++++ b/packages/std-engine/src/tests/cycle_through/cycle_through.av
+@@ -3,7 +3,7 @@ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.store.{memory_store}
+ 
+ /// The question `query` asks of nothing.
+-fn asking(query: string) -> EngineQuestion { EngineQuestion { query: query, code: "1", arguments: "".bytes() } }
++fn asking(query: string) -> EngineQuestion { EngineQuestion { query: query, laid: "1", arguments: "".bytes() } }
+ 
+ let e = Engine
+     .opened(
+@@ -11,12 +11,14 @@ let e = Engine
+         [
+             EngineDefinition {
+                 query: "ping",
++                laid: "1",
+                 code: "1",
+                 input: false,
+                 run: (e, _args) -> e.asked(asking("pong")),
+             },
+             EngineDefinition {
+                 query: "pong",
++                laid: "1",
+                 code: "1",
+                 input: false,
+                 run: (e, _args) -> e.asked(asking("ping")),
+diff --git a/packages/std-engine/src/tests/engine_spec.av b/packages/std-engine/src/tests/engine_spec.av
+index 5ab6742fe8..734b4b6401 100644
+--- a/packages/std-engine/src/tests/engine_spec.av
++++ b/packages/std-engine/src/tests/engine_spec.av
+@@ -20,7 +20,7 @@ type Number = { n: int }
+ type Text = { text: string }
+ 
+ /// The question `query` asks of `path`.
+-fn question(query: string, path: string) -> EngineQuestion { EngineQuestion { query: query, code: "1", arguments: At { path: path }.saved() } }
++fn question(query: string, path: string) -> EngineQuestion { EngineQuestion { query: query, laid: "1", arguments: At { path: path }.saved() } }
+ 
+ fn number(e: Engine, query: string, path: string) -> int { Number.from_saved(e.asked(question(query, path)))!.n }
+ 
+@@ -28,12 +28,14 @@ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "word",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, args) -> Text { text: world().get().get(At.from_saved(args)!.path) ?? "" }.saved(),
+         },
+         EngineDefinition {
+             query: "length",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> Number {
+@@ -43,12 +45,14 @@ fn definitions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "parity",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> Number { n: number(e, "length", At.from_saved(args)!.path) % 2 }.saved(),
+         },
+         EngineDefinition {
+             query: "report",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> Text { text: "parity ${number(e, "parity", At.from_saved(args)!.path)}" }
+@@ -56,6 +60,7 @@ fn definitions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "through",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, args) -> beside().get().first()!
+@@ -63,6 +68,7 @@ fn definitions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "met",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, args) -> {
+@@ -78,12 +84,14 @@ fn definitions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "unhashed",
++            laid: "1",
+             code: null,
+             input: false,
+             run: (e, args) -> Number { n: number(e, "length", At.from_saved(args)!.path) }.saved(),
+         },
+         EngineDefinition {
+             query: "sneaky",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, args) -> Number { n: (world().get().get(At.from_saved(args)!.path) ?? "").length }
+@@ -131,7 +139,7 @@ spec "engine — answers kept by what they read" {
+         let store = memory_store()
+         let asked = EngineQuestion {
+             query: "unhashed",
+-            code: null,
++            laid: "1",
+             arguments: At { path: "a" }.saved(),
+         }
+         let _ = opened(store).asked(asked)
+@@ -175,7 +183,7 @@ spec "engine — answers kept by what they read" {
+         let why = e.why(question("parity", "a"))!
+         same(
+             "${readers}; parity read ${why.reads.map("${it.read.query} moved ${it.moved}").join(",")}",
+-            "parity; parity read length moved true",
++            "parity; parity read @std/engine code moved false,length moved true",
+         )
+     }
+     then "history: what a question answered, newest first" {
+@@ -209,7 +217,10 @@ spec "engine — answers kept by what they read" {
+                     ),
+             )
+         let _ = reported(e, "a")
+-        same(said.get().join(", "), "worked word, found length, found parity, found report")
++        same(
++            said.get().join(", "),
++            "found @std/engine code, found @std/engine code, found @std/engine code, found @std/engine code, worked word, found length, found parity, found report",
++        )
+     }
+     then "a question's own time is its time but the questions worked out inside it: the own times add up to the outermost's" {
+         world().set({"a": "fig"})
+@@ -227,7 +238,7 @@ spec "engine — answers kept by what they read" {
+         let worked = times.get().filter(!it.is_empty())
+         same(
+             "${worked.length} worked, none below zero: ${worked.all(it[1] >= 0)}, own times add up: ${worked.map(it[1]).sum() == (worked.last() ?? [-1])[0]}",
+-            "4 worked, none below zero: true, own times add up: true",
++            "8 worked, none below zero: true, own times add up: true",
+         )
+     }
+     then "a step is told as a question is, and what is worked out inside it is none of its own" {
+@@ -278,7 +289,7 @@ spec "engine — answers kept by what they read" {
+         let apart = kept.where_apart(moved)
+         same(
+             "${kept.steps.length} steps; again the same: ${kept.digest() == again.digest()}; moved: ${kept.digest() == moved.digest()}; first apart is the word: ${apart?.question == question("word", "a").key()}",
+-            "4 steps; again the same: true; moved: false; first apart is the word: true",
++            "8 steps; again the same: true; moved: false; first apart is the word: true",
+         )
+     }
+     then "two processes that work one question out at once each find their own trace again" {
+diff --git a/packages/std-engine/src/tests/forked_reads/forked_reads.av b/packages/std-engine/src/tests/forked_reads/forked_reads.av
+index 62e5578917..304178f79c 100644
+--- a/packages/std-engine/src/tests/forked_reads/forked_reads.av
++++ b/packages/std-engine/src/tests/forked_reads/forked_reads.av
+@@ -10,18 +10,20 @@ use @std.time.{now_ms}
+ type Number = { n: int }
+ 
+ /// The question every other one reads.
+-fn base() -> EngineQuestion { EngineQuestion { query: "base", code: "1", arguments: Number { n: 0 }.saved() } }
++fn base() -> EngineQuestion { EngineQuestion { query: "base", laid: "1", arguments: Number { n: 0 }.saved() } }
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "base",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, _arguments) -> Number { n: 7 }.saved(),
+         },
+         EngineDefinition {
+             query: "plus",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, arguments) -> Number {
+@@ -32,7 +34,7 @@ fn definitions() -> List<EngineDefinition> {
+     ]
+ }
+ 
+-fn plus(n: int) -> EngineQuestion { EngineQuestion { query: "plus", code: "1", arguments: Number { n: n }.saved() } }
++fn plus(n: int) -> EngineQuestion { EngineQuestion { query: "plus", laid: "1", arguments: Number { n: n }.saved() } }
+ 
+ /// This run's own directory.
+ once fn run_base() -> string { "/tmp/avra-engine-forked-reads-${this_process()}-${now_ms()}" }
+diff --git a/packages/std-engine/src/tests/frontier/frontier.av b/packages/std-engine/src/tests/frontier/frontier.av
+index 64a6710c10..c05ad23b8f 100644
+--- a/packages/std-engine/src/tests/frontier/frontier.av
++++ b/packages/std-engine/src/tests/frontier/frontier.av
+@@ -14,7 +14,7 @@ type Text = { text: string }
+ fn shout(path: string) -> EngineQuestion {
+     EngineQuestion {
+         query: "shout",
+-        code: "1",
++        laid: "1",
+         arguments: EnginePlace.Package("demo").at(path).saved(),
+     }
+ }
+@@ -23,6 +23,7 @@ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "shout",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, arguments) -> Text {
+diff --git a/packages/std-engine/src/tests/graph_spec.av b/packages/std-engine/src/tests/graph_spec.av
+index cec13da242..a73775452a 100644
+--- a/packages/std-engine/src/tests/graph_spec.av
++++ b/packages/std-engine/src/tests/graph_spec.av
+@@ -1,5 +1,5 @@
+ // The graph of reads under attack: random questions over random inputs, each reading what its last read told it to, so
+-// an edit makes reads vanish and others appear. After each edit, in one process or the next, its store compacted or
++// an edit makes reads vanish and others appear, and code that moves between processes does too. After each edit, in one process or the next, its store compacted or
+ // not, every answer is held to what plain code makes it, a fresh engine's and a trace-only one's too. Where no question
+ // is on a cycle, nothing is worked out that the fresh engine was not asked, nor more than by one that knows only the
+ // traces; a cycle is checked as one climb of it went, where a fresh engine may start from another of its questions.
+@@ -25,8 +25,8 @@ enum Shape {
+ /// What a question on a cycle declares.
+ const DECLARED: int = 2
+ 
+-/// A world of `inputs` inputs and the questions over them up to `count`: what each input holds, and how often it was
+-/// edited.
++/// A world of `inputs` inputs and the questions over them up to `count`: what each input holds, how often it was
++/// edited, and the code of each query.
+ type World = {
+     seed: int,
+     shape: Shape,
+@@ -34,6 +34,7 @@ type World = {
+     count: int,
+     holds: Cell<List<int>>,
+     edits: Cell<List<int>>,
++    codes: Cell<List<int>>,
+     rolls: Cell<int> = Cell.new(0),
+ }
+ 
+@@ -43,10 +44,13 @@ fn mixed(xs: List<int>, most: int) -> int {
+     ((h ^ (h >> 32)) & 1073741823) % most
+ }
+ 
++/// How many queries the questions are of, each with code of its own.
++const QUERIES: int = 4
++
+ fn question(i: int, input: bool) -> EngineQuestion {
+     EngineQuestion {
+-        query: if input { "input" } else { "node" },
+-        code: "1",
++        query: if input { "input" } else { "node${i % QUERIES}" },
++        laid: "1",
+         arguments: Place { i: i }.saved(),
+     }
+ }
+@@ -58,13 +62,19 @@ impl World {
+         mixed([self.seed, self.rolls.get(), 7], most)
+     }
+ 
++    /// What the code of question `i` starts from: one of three, so code may move and answer as it did.
++    fn salt(i: int) -> int { self.codes.get()[i % QUERIES] % 3 }
++
++    /// The code of the `q`th query moved, or put back.
++    fn recoded(q: int) { self.codes.set_at(q, self.roll(6)) }
++
+     fn asking(i: int) -> EngineQuestion { question(i, i < self.inputs) }
+ 
+     fn asked(e: Engine, i: int) -> int { Answer.from_saved(e.asked(self.asking(i)))!.n }
+ 
+     /// What question `i` answers, reading among the first `among`: each read chosen by what the one before answered.
+     fn chosen(e: Engine, i: int, among: int) -> int {
+-        mut so_far = i
++        mut so_far = i + self.salt(i)
+         for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + self.asked(e, mixed([self.seed, i, s, so_far % 3], among)) + 1) % 1000003 }
+         so_far % 3
+     }
+@@ -72,7 +82,7 @@ impl World {
+     /// What question `i` answers where any reads any: whether one it reaches holds 1.
+     fn least(e: Engine, i: int) -> int {
+         if (0..1 + mixed([self.seed, i], 3))
+-            .any((k) -> self.asked(e, mixed([self.seed, i, k], self.count)) == 1) { 1 } else { 0 }
++            .any((k) -> self.asked(e, mixed([self.seed, i, k, self.salt(i)], self.count)) == 1) { 1 } else { 0 }
+     }
+ 
+     /// What question `i` answers.
+@@ -89,9 +99,19 @@ impl World {
+ 
+     fn definitions() -> List<EngineDefinition> {
+         let declared = self.declared()
++        let nodes = [EngineDefinition {
++            query: "node${q}",
++            laid: "1",
++            code: "${self.codes.get()[q]}",
++            input: false,
++            run: (e, a) -> Answer { n: self.ran(e, Place.from_saved(a)!.i) }.saved(),
++            cycle: (_e, _a) -> if declared == null { null } else { Answer { n: declared! }.saved() },
++            fixpoint: self.shape is .Least,
++        } for q in 0..QUERIES]
+         [
+             EngineDefinition {
+                 query: "input",
++                laid: "1",
+                 code: "1",
+                 input: true,
+                 run: (_e, a) -> Answer { n: self.holds.get()[Place.from_saved(a)!.i] }.saved(),
+@@ -100,14 +120,7 @@ impl World {
+                     if i % 3 == 0 { null } else { self.edits.get()[i] }
+                 },
+             },
+-            EngineDefinition {
+-                query: "node",
+-                code: "1",
+-                input: false,
+-                run: (e, a) -> Answer { n: self.ran(e, Place.from_saved(a)!.i) }.saved(),
+-                cycle: (_e, _a) -> if declared == null { null } else { Answer { n: declared! }.saved() },
+-                fixpoint: self.shape is .Least,
+-            },
++            ..nodes,
+         ]
+     }
+ 
+@@ -118,7 +131,7 @@ impl World {
+         mut out = [if i < self.inputs { self.holds.get()[i] } else { 0 } for i in 0..self.count]
+         if self.shape is .Below {
+             for i in self.inputs..self.count {
+-                mut so_far = i
++                mut so_far = i + self.salt(i)
+                 for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + out[mixed([self.seed, i, s, so_far % 3], i)] + 1) % 1000003 }
+                 out.set(i, so_far % 3)
+             }
+@@ -127,7 +140,7 @@ impl World {
+         for _turn in 0..self.count {
+             for i in self.inputs..self.count {
+                 if (0..1 + mixed([self.seed, i], 3))
+-                    .any((k) -> out[mixed([self.seed, i, k], self.count)] == 1) { out.set(i, 1) }
++                    .any((k) -> out[mixed([self.seed, i, k, self.salt(i)], self.count)] == 1) { out.set(i, 1) }
+             }
+         }
+         out
+@@ -144,7 +157,7 @@ impl World {
+ fn copied(s: EngineMemoryStore) -> EngineMemoryStore { EngineMemoryStore { blobs: Cell.new(s.blobs.get()), names: Cell.new(s.names.get()) } }
+ 
+ /// The questions `e` worked out since `from`, inputs apart, each spelled.
+-fn worked_since(e: Engine, from: int) -> List<string> { ["${Place.from_saved(r.arguments)!.i}" for r in e.done.get().drop(from) if r.query == "node"] }
++fn worked_since(e: Engine, from: int) -> List<string> { ["${Place.from_saved(r.arguments)!.i}" for r in e.done.get().drop(from) if r.query != "input"] }
+ 
+ /// What goes wrong over `turns` edits of the world `seed` makes: the first fault, spelled; none where nothing does.
+ fn fault(seed: int, shape: Shape, turns: int) -> string? {
+@@ -156,13 +169,16 @@ fn fault(seed: int, shape: Shape, turns: int) -> string? {
+         count: inputs + 5 + seed % 40,
+         holds: Cell.new([0 for _i in 0..inputs]),
+         edits: Cell.new([0 for _i in 0..inputs]),
++        codes: Cell.new([0 for _q in 0..QUERIES]),
+     }
+     let store = memory_store()
+     mut e = Engine.opened(store, w.definitions())
+     for turn in 0..turns {
+         let edited = [w.roll(inputs) for _k in 0..w.roll(3)]
+         for i in edited { w.edited(i) }
+-        let next = w.roll(2) == 0
++        let recoded = w.roll(3) == 0
++        if recoded { for _k in 0..1 + w.roll(2) { w.recoded(w.roll(QUERIES)) } }
++        let next = w.roll(2) == 0 || recoded
+         if next {
+             e.kept_frontier("w")
+             if w.roll(3) == 0 { let _ = e.compacted() }
+diff --git a/packages/std-engine/src/tests/laid_spec.av b/packages/std-engine/src/tests/laid_spec.av
+index d2d8d74f5d..fbb6e850af 100644
+--- a/packages/std-engine/src/tests/laid_spec.av
++++ b/packages/std-engine/src/tests/laid_spec.av
+@@ -14,21 +14,23 @@ use @std.time.{now_ms}
+ type Words = { words: string }
+ 
+ /// The input every tenth cell reads.
+-fn source() -> EngineQuestion { EngineQuestion { query: "source", code: "1", arguments: "".bytes() } }
++fn source() -> EngineQuestion { EngineQuestion { query: "source", laid: "1", arguments: "".bytes() } }
+ 
+ /// Cell `i`: its number, and the source's words where it is a tenth.
+-fn cell(i: int) -> EngineQuestion { EngineQuestion { query: "cell", code: "1", arguments: "${i}".bytes() } }
++fn cell(i: int) -> EngineQuestion { EngineQuestion { query: "cell", laid: "1", arguments: "${i}".bytes() } }
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "source",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, _a) -> Words { words: "" }.saved(),
+         },
+         EngineDefinition {
+             query: "cell",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, a) -> Words { words: cell_words(e, a.text() ?? "") }.saved(),
+@@ -159,12 +161,13 @@ spec "a laid frontier under attack" {
+ }
+ 
+ /// The text of `@w/app`'s `f.txt`, read through the engine in force.
+-fn app_text() -> EngineQuestion { EngineQuestion { query: "app text", code: "1", arguments: "".bytes() } }
++fn app_text() -> EngineQuestion { EngineQuestion { query: "app text", laid: "1", arguments: "".bytes() } }
+ 
+ fn app_definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "app text",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, _a) -> Words {
+@@ -226,12 +229,14 @@ fn unstamped_definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "outside",
++            laid: "1",
+             code: "1",
+             input: true,
+             run: (_e, a) -> Words { words: read_text(a.text() ?? "") catch "" }.saved(),
+         },
+         EngineDefinition {
+             query: "seen",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, a) -> Words {
+@@ -242,9 +247,9 @@ fn unstamped_definitions() -> List<EngineDefinition> {
+     ]
+ }
+ 
+-fn outside(path: string) -> EngineQuestion { EngineQuestion { query: "outside", code: "1", arguments: path.bytes() } }
++fn outside(path: string) -> EngineQuestion { EngineQuestion { query: "outside", laid: "1", arguments: path.bytes() } }
+ 
+-fn seen(path: string) -> EngineQuestion { EngineQuestion { query: "seen", code: "1", arguments: path.bytes() } }
++fn seen(path: string) -> EngineQuestion { EngineQuestion { query: "seen", laid: "1", arguments: path.bytes() } }
+ 
+ /// One process over the store in `dir`: it resumes, asks what reads the input at `path`, keeps the frontier, and says
+ /// what it saw and whether it worked the reader out, and how many times it checked a kept reader by its reads.
+@@ -263,13 +268,13 @@ fn saw(dir: EnginePath, path: string) -> string {
+ extern fn chmod(at: string, mode: int) -> i32
+ 
+ /// The words in the file at `path`, stamped by them.
+-fn stamped_words(path: string) -> EngineQuestion { EngineQuestion { query: "stamped", code: "1", arguments: path.bytes() } }
++fn stamped_words(path: string) -> EngineQuestion { EngineQuestion { query: "stamped", laid: "1", arguments: path.bytes() } }
+ 
+ /// The words at `path` over and over, past what a segment holds, so its answer is a file of its own.
+-fn long_words(path: string) -> EngineQuestion { EngineQuestion { query: "long_words", code: "1", arguments: path.bytes() } }
++fn long_words(path: string) -> EngineQuestion { EngineQuestion { query: "long_words", laid: "1", arguments: path.bytes() } }
+ 
+ /// The words at `path`, and the same over and over kept beside them, a file of its own.
+-fn long_beside(path: string) -> EngineQuestion { EngineQuestion { query: "long_beside", code: "1", arguments: path.bytes() } }
++fn long_beside(path: string) -> EngineQuestion { EngineQuestion { query: "long_beside", laid: "1", arguments: path.bytes() } }
+ 
+ fn over_and_over(words: string) -> string { [words for _i in 0..70000].join("") }
+ 
+@@ -279,6 +284,7 @@ fn long_definitions() -> List<EngineDefinition> {
+             [
+                 EngineDefinition {
+                     query: "stamped",
++                    laid: "1",
+                     code: "1",
+                     input: true,
+                     run: (_e, a) -> Words { words: read_text(a.text()!) catch "" }.saved(),
+@@ -286,6 +292,7 @@ fn long_definitions() -> List<EngineDefinition> {
+                 },
+                 EngineDefinition {
+                     query: "long_words",
++                    laid: "1",
+                     code: "1",
+                     input: false,
+                     run: (e, a) -> Words {
+@@ -295,6 +302,7 @@ fn long_definitions() -> List<EngineDefinition> {
+                 },
+                 EngineDefinition {
+                     query: "long_beside",
++                    laid: "1",
+                     code: "1",
+                     input: false,
+                     run: (e, a) -> {
+@@ -401,7 +409,7 @@ spec "a frontier keeps what a process changed over the one it resumed" {
+         let _ = removed_tree(run_base())
+         same(
+             "${first} | ${moved} | ${after_move} | ${resumed} | ${again}",
+-            "whole 101 | 10 worked; 0:b 7 90:b | delta 11 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
++            "whole 102 | 10 worked; 0:b 7 90:b | delta 11 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
+         )
+     }
+ }
+@@ -478,9 +486,9 @@ spec "a delta frontier under attack" {
+ }
+ 
+ /// How long the source's words are: what every alike cell reads, so words as long move none of them.
+-fn long() -> EngineQuestion { EngineQuestion { query: "long", code: "1", arguments: "".bytes() } }
++fn long() -> EngineQuestion { EngineQuestion { query: "long", laid: "1", arguments: "".bytes() } }
+ 
+-fn alike(i: int) -> EngineQuestion { EngineQuestion { query: "alike", code: "1", arguments: "${i}".bytes() } }
++fn alike(i: int) -> EngineQuestion { EngineQuestion { query: "alike", laid: "1", arguments: "${i}".bytes() } }
+ 
+ fn alike_definitions() -> List<EngineDefinition> {
+     definitions()
+@@ -488,6 +496,7 @@ fn alike_definitions() -> List<EngineDefinition> {
+             [
+                 EngineDefinition {
+                     query: "long",
++                    laid: "1",
+                     code: "1",
+                     input: false,
+                     run: (e, _a) -> Words {
+@@ -497,6 +506,7 @@ fn alike_definitions() -> List<EngineDefinition> {
+                 },
+                 EngineDefinition {
+                     query: "alike",
++                    laid: "1",
+                     code: "1",
+                     input: false,
+                     run: (e, a) -> {
+@@ -512,7 +522,8 @@ fn alike_definitions() -> List<EngineDefinition> {
+ }
+ 
+ /// One process asking every alike cell with the source at `words`: how many it worked out, and how many answers and keys
+-/// let go its frontier says over the one it resumed; "whole" where it keeps a whole one.
++/// let go its frontier says over the one it resumed; "whole" where it keeps a whole one. The source set is no question of
++/// its code, so one of the two is let go in each: its answer, or its code's.
+ fn ran_alike(dir: EnginePath, words: string) -> string {
+     let store = disk_store(dir)
+     let e = Engine.opened(store, alike_definitions())
+@@ -533,7 +544,7 @@ spec "a frontier over the one it resumed" {
+         let _ = removed_tree(run_base())
+         same(
+             runs.join(" | "),
+-            "100 worked 7:2 whole | 0 worked 7:2 1 held 0 gone | 0 worked 7:2 1 held 0 gone | 0 worked 7:2 0 held 1 gone | 100 worked 7:3 whole | 0 worked 7:3 0 held 1 gone",
++            "100 worked 7:2 whole | 0 worked 7:2 1 held 1 gone | 0 worked 7:2 1 held 1 gone | 0 worked 7:2 1 held 1 gone | 100 worked 7:3 whole | 0 worked 7:3 1 held 1 gone",
+         )
+     }
+ }
+diff --git a/packages/std-engine/src/tests/least_spec.av b/packages/std-engine/src/tests/least_spec.av
+index 8a71d4d807..af858bbfd4 100644
+--- a/packages/std-engine/src/tests/least_spec.av
++++ b/packages/std-engine/src/tests/least_spec.av
+@@ -31,12 +31,13 @@ fn graph() -> Map<string, List<string>> {
+ 
+ fn waits(n: string) -> bool { n == "w" }
+ 
+-fn reaches(n: string) -> EngineQuestion { EngineQuestion { query: "reaches", code: "1", arguments: n.bytes() } }
++fn reaches(n: string) -> EngineQuestion { EngineQuestion { query: "reaches", laid: "1", arguments: n.bytes() } }
+ 
+ fn least_definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "reaches",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, a) -> {
+@@ -85,16 +86,23 @@ spec "a question solved least under attack" {
+ }
+ 
+ /// The edges out of a node, as an editor sets them: names, spaced.
+-fn edges(n: string) -> EngineQuestion { EngineQuestion { query: "edges", code: "1", arguments: n.bytes() } }
++fn edges(n: string) -> EngineQuestion { EngineQuestion { query: "edges", laid: "1", arguments: n.bytes() } }
+ 
+ /// Whether a node reaches `w` by the edges set.
+-fn arrives(n: string) -> EngineQuestion { EngineQuestion { query: "arrives", code: "1", arguments: n.bytes() } }
++fn arrives(n: string) -> EngineQuestion { EngineQuestion { query: "arrives", laid: "1", arguments: n.bytes() } }
+ 
+ fn edited_definitions() -> List<EngineDefinition> {
+     [
+-        EngineDefinition { query: "edges", code: "1", input: true, run: (_e, _a) -> "".bytes() },
++        EngineDefinition {
++            query: "edges",
++            laid: "1",
++            code: "1",
++            input: true,
++            run: (_e, _a) -> "".bytes(),
++        },
+         EngineDefinition {
+             query: "arrives",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, a) -> {
+diff --git a/packages/std-engine/src/tests/left_spec.av b/packages/std-engine/src/tests/left_spec.av
+index 98b048d151..e1cfd92185 100644
+--- a/packages/std-engine/src/tests/left_spec.av
++++ b/packages/std-engine/src/tests/left_spec.av
+@@ -15,12 +15,13 @@ type Text = { text: string }
+ once fn run_base() -> string { "/tmp/avra-left-${this_process()}-${now_ms()}" }
+ 
+ /// The question that writes `words` at `out` in the package `p`, and answers them.
+-fn press(words: string) -> EngineQuestion { EngineQuestion { query: "press", code: "1", arguments: Text { text: words }.saved() } }
++fn press(words: string) -> EngineQuestion { EngineQuestion { query: "press", laid: "1", arguments: Text { text: words }.saved() } }
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "press",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (e, arguments) -> {
+diff --git a/packages/std-engine/src/tests/places_spec.av b/packages/std-engine/src/tests/places_spec.av
+index 2cea8e4e31..b27e10b1c2 100644
+--- a/packages/std-engine/src/tests/places_spec.av
++++ b/packages/std-engine/src/tests/places_spec.av
+@@ -33,12 +33,13 @@ type Unreadable = { count: int }
+ const FILE_TEXT: string = "@std/engine file text"
+ 
+ /// The question of the text at `at`, shouted.
+-fn shout(at: EngineLocation) -> EngineQuestion { EngineQuestion { query: "shout", code: "1", arguments: at.saved() } }
++fn shout(at: EngineLocation) -> EngineQuestion { EngineQuestion { query: "shout", laid: "1", arguments: at.saved() } }
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "shout",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, arguments) -> Text {
+@@ -89,6 +90,7 @@ fn shouted_before(store: EngineMemoryStore, before: Bytes) {
+             FILE_TEXT,
+             EngineDefinition {
+                 query: FILE_TEXT,
++                laid: "1",
+                 code: "1",
+                 input: true,
+                 run: (_e, _arguments) -> Text { text: "apple" }.saved(),
+@@ -101,10 +103,11 @@ fn shouted_before(store: EngineMemoryStore, before: Bytes) {
+             "shout",
+             EngineDefinition {
+                 query: "shout",
++                laid: "1",
+                 code: "1",
+                 input: false,
+                 run: (_e, _arguments) -> Text {
+-                    text: "${Text.from_saved(asked(EngineQuestion { query: FILE_TEXT, code: "1", arguments: before }))!.text}!",
++                    text: "${Text.from_saved(asked(EngineQuestion { query: FILE_TEXT, laid: "1", arguments: before }))!.text}!",
+                 }
+                     .saved(),
+             },
+diff --git a/packages/std-engine/src/tests/rows/rows.av b/packages/std-engine/src/tests/rows/rows.av
+index 52d46592c6..be6d35aaec 100644
+--- a/packages/std-engine/src/tests/rows/rows.av
++++ b/packages/std-engine/src/tests/rows/rows.av
+@@ -17,12 +17,13 @@ type Name = { name: string }
+ type Count = { n: int }
+ 
+ /// The question of what `caller` calls: a row for each, answering how many.
+-fn calls_of(caller: string) -> EngineQuestion { EngineQuestion { query: "calls", code: "1", arguments: Name { name: caller }.saved() } }
++fn calls_of(caller: string) -> EngineQuestion { EngineQuestion { query: "calls", laid: "1", arguments: Name { name: caller }.saved() } }
+ 
+ fn definitions() -> List<EngineDefinition> {
+     [
+         EngineDefinition {
+             query: "calls",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, args) -> {
+@@ -34,6 +35,7 @@ fn definitions() -> List<EngineDefinition> {
+         },
+         EngineDefinition {
+             query: "called",
++            laid: "1",
+             code: "1",
+             input: false,
+             run: (_e, args) -> {
+@@ -64,7 +66,7 @@ fn all_calls() -> int {
+ }
+ 
+ /// The question of what `caller` calls, writing `Called` rows.
+-fn called_by(caller: string) -> EngineQuestion { EngineQuestion { query: "called", code: "1", arguments: Name { name: caller }.saved() } }
++fn called_by(caller: string) -> EngineQuestion { EngineQuestion { query: "called", laid: "1", arguments: Name { name: caller }.saved() } }
+ 
+ /// Every caller of `callee`, by the index.
+ fn callers_of(callee: string) -> string { Call.where_callee(callee).map(it.caller).join(",") }
+diff --git a/packages/std-engine/src/tests/strangers_spec.av b/packages/std-engine/src/tests/strangers_spec.av
+index a506ed70d2..f38feb752a 100644
+--- a/packages/std-engine/src/tests/strangers_spec.av
++++ b/packages/std-engine/src/tests/strangers_spec.av
+@@ -14,7 +14,7 @@ type Seen = { words: string }
+ type Sky = { words: string, reader: string }
+ 
+ impl Sky {
+-    fn asked() -> EngineQuestion { EngineQuestion { query: "sky", code: self.reader, arguments: "".bytes() } }
++    fn asked() -> EngineQuestion { EngineQuestion { query: "sky", laid: "1", arguments: "".bytes() } }
+ 
+     /// The sky, stamped by what it is, and a report of it, whose code both programs share.
+     fn definitions() -> List<EngineDefinition> {
+@@ -22,6 +22,7 @@ impl Sky {
+         [
+             EngineDefinition {
+                 query: "sky",
++                laid: "1",
+                 code: self.reader,
+                 input: true,
+                 run: (_e, _a) -> Seen { words: sky.words }.saved(),
+@@ -29,6 +30,7 @@ impl Sky {
+             },
+             EngineDefinition {
+                 query: "report",
++                laid: "1",
+                 code: "1",
+                 input: false,
+                 run: (e, _a) -> Seen { words: "it is ${Seen.from_saved(e.asked(sky.asked()))!.words}" }
+@@ -42,7 +44,7 @@ impl Sky {
+         let store = disk_store(dir)
+         let e = Engine.opened(store, self.definitions())
+         e.resumed("w")
+-        let report = EngineQuestion { query: "report", code: "1", arguments: "".bytes() }
++        let report = EngineQuestion { query: "report", laid: "1", arguments: "".bytes() }
+         let said = Seen.from_saved(e.asked(report))!.words
+         let worked = if e.ran(report) { "worked" } else { "kept" }
+         e.kept_frontier("w")
+@@ -79,7 +81,7 @@ spec "a frontier another program kept" {
+                     Sky { words: "dark", reader: "a" },
+                 ],
+             ),
+-            "it is clear, worked | it is clear, worked | it is dark, worked",
++            "it is clear, worked | it is clear, kept | it is dark, worked",
+         )
+     }
+     then "a program back to what it left finds what it made" {
+diff --git a/packages/std-engine/src/this_run.av b/packages/std-engine/src/this_run.av
+index 5e90a26682..3133876a1d 100644
+--- a/packages/std-engine/src/this_run.av
++++ b/packages/std-engine/src/this_run.av
+@@ -17,6 +17,7 @@ type EngineThisRun = { began: int }
+ export fn this_run_input() -> EngineDefinition {
+     EngineDefinition {
+         query: THIS_RUN,
++        laid: THIS_RUN_LAYOUT,
+         code: THIS_RUN_LAYOUT,
+         input: true,
+         // LICENSED input.clock: a number no other run gives, read only by what must never be kept
+@@ -25,4 +26,4 @@ export fn this_run_input() -> EngineDefinition {
+ }
+ 
+ /// The question an answer of this run's alone reads.
+-fn this_run_question() -> EngineQuestion { EngineQuestion { query: THIS_RUN, code: THIS_RUN_LAYOUT, arguments: "".bytes() } }
++fn this_run_question() -> EngineQuestion { EngineQuestion { query: THIS_RUN, laid: THIS_RUN_LAYOUT, arguments: "".bytes() } }
+diff --git a/packages/std-engine/src/verify.av b/packages/std-engine/src/verify.av
+index d88dbcb9d2..ddcf6a19fa 100644
+--- a/packages/std-engine/src/verify.av
++++ b/packages/std-engine/src/verify.av
+@@ -1,9 +1,11 @@
+ //! DIRTY UP, VERIFY DOWN. An engine that stays up is told when an input changes, and lets go of what may have moved:
+ //! the input, every question that read it, and theirs, by the reverse index of reads; nothing else is looked at.
+ //! The next ask of a question let go checks its traces as ever, so a read that answers the same stops the ripple.
++use @std.meta.{uncoded}
+ use @std.engine.hash.{EngineHash}
+ use @std.graph.{reach}
+ 
++@uncoded
+ impl Engine {
+     /// The input `q` set to `value` from outside, as an editor sets a buffer: it answers `value` until it is unset. Set to
+     /// what it answers already, nothing that read it is let go. What reads it names it, so the question is
+diff --git a/packages/std-engine/src/why.av b/packages/std-engine/src/why.av
+index 474dc6b652..2bbd937752 100644
+--- a/packages/std-engine/src/why.av
++++ b/packages/std-engine/src/why.av
+@@ -1,6 +1,7 @@
+ //! WHO READ WHAT, AND WHY: the engine's record of reads, asked backward and forward. `read_by` names every question that
+ //! read an answer, so what an edit reaches is a lookup; `why` names what an answer read and which of those reads has
+ //! moved since, so why something was worked out again is a lookup too.
++use @std.meta.{uncoded}
+ use @std.engine.hash.{EngineHash}
+ 
+ /// What an answer read, and whether each read has moved since.
+@@ -9,6 +10,7 @@ export type EngineWhy = { question: EngineQuestion, reads: List<EngineWhyRead> }
+ /// One read an answer made, and whether it answers otherwise now.
+ export type EngineWhyRead = { read: EngineQuestion, moved: bool }
+ 
++@uncoded
+ impl Engine {
+     /// Every question this engine knows to have read `q`'s answer.
+     fn read_by(q: EngineQuestion) -> List<EngineQuestion> {
+diff --git a/packages/std-meta/src/meta.av b/packages/std-meta/src/meta.av
+index bbed59c254..f3953f2820 100644
+--- a/packages/std-meta/src/meta.av
++++ b/packages/std-meta/src/meta.av
+@@ -1090,6 +1090,10 @@ impl Directive {
+ /// moved aside.
+ export fn wraps() {}
+ 
++/// A CODE HASH STOPS HERE: the fn marked, or each fn of the impl marked, is told by which it is, never by what it does nor by what it
++/// reaches. For a fn whose callers hear of what it does another way: one that asks a question, whose answer its caller reads.
++export fn uncoded(_f: Named) {}
++
+ /// Declarations generated as `name`, at `at`.
+ export fn declares(name: string, at: Loc?, source: Decls) -> Directive { Directive { twin: "", name: name, at: at, source: source } }
+ 

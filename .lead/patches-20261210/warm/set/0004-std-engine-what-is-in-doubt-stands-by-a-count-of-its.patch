@@ -1,0 +1,459 @@
+From 588303f23c7a9470d7c584b555c710545c72ae08 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 21:26:05 -0800
+Subject: [PATCH 4/5] std-engine: what is in doubt stands by a count of its
+ reads in doubt
+
+An edit put everything above it in doubt, and settling looked at each of those questions' reads again, though every one
+answered as before. Each question in doubt now counts how many of its reads are: one that settles as it was takes one
+from each of its readers, and a reader left with none stands again, no read of it looked at.
+
+A question that reads other things than it did, or was in doubt already when the frontier was taken up, has no count to
+go by, and its reads are looked at as before. So are those on a cycle.
+
+100,000 questions, 0.9 million reads, an edit that answers alike: 2.2 to 0.8 G instructions. It still walks all that
+depends on the edit, to put it in doubt and to clear it: 0.4, 0.8 and 1.6 G at 50, 100 and 200 thousand questions.
+
+`doubt_spec` holds the count to an engine that knows nothing, in one process and taken up by another: a read made twice,
+a question that reads something else now, a read that moves and moves back, a cycle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QBqJukgeMGYtm6R9BwmUyn
+---
+ packages/std-engine/src/engine.av           |  21 ++-
+ packages/std-engine/src/graph.av            |  86 +++++++--
+ packages/std-engine/src/tests/doubt_spec.av | 195 ++++++++++++++++++++
+ packages/std-engine/src/verify.av           |  10 +-
+ 4 files changed, 284 insertions(+), 28 deletions(-)
+ create mode 100644 packages/std-engine/src/tests/doubt_spec.av
+
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 50a122d4c2..3ec6905894 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -481,14 +481,17 @@ impl Engine {
+     fn taken_up(q: EngineQuestion, definition: EngineDefinition, trace: EngineTrace) {
+         self.written_up(q, definition, trace, trace.reads.map(it.question))
+         self
+-            .graph
+-            .get()
+-            .answer_learned(
+-                q.key(),
+-                trace.answer,
+-                trace.reads,
+-                sure: trace.cycle() == null,
+-                query: definition.coded.at,
++            .stood(
++                self
++                    .graph
++                    .get()
++                    .answer_learned(
++                        q.key(),
++                        trace.answer,
++                        trace.reads,
++                        sure: trace.cycle() == null,
++                        query: definition.coded.at,
++                    ),
+             )
+     }
+ 
+@@ -591,7 +594,7 @@ impl Engine {
+         if held != null { return held }
+         let set = self.set_inputs.get().get(key)
+         if set != null {
+-            self.graph.get().answer_learned(key, set!, [])
++            self.stood(self.graph.get().answer_learned(key, set!, []))
+             return set
+         }
+         if self.store.named(key) == key.turned() { return self.cycle_stood(key.turned()) }
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+index c9c4248bf4..f6ea515880 100644
+--- a/packages/std-engine/src/graph.av
++++ b/packages/std-engine/src/graph.av
+@@ -394,6 +394,11 @@ export type EngineGraph = {
+     suspects: EnginePlaces = EnginePlaces {},
+     gone: EnginePlaces = EnginePlaces {},
+     settling: EnginePlaces = EnginePlaces {},
++    /// How many reads of each suspect are in doubt still: at none it stands, where no read answered otherwise.
++    owed: EngineHalves = EngineHalves {},
++    /// The places whose count says nothing: suspect when they were resumed, or of other reads than they had, whose old
++    /// ones tell them still. Their reads are looked at instead.
++    uncounted: EnginePlaces = EnginePlaces {},
+ }
+ 
+ /// The graph `laid` as `over` stands on it.
+@@ -414,7 +419,10 @@ export fn graph_over(laid: EngineLaid, over: EngineOver) -> EngineGraph {
+                 node.query,
+             )
+     }
+-    for place in over.suspects { let _ = graph.suspects.put(place) }
++    for place in over.suspects {
++        let _ = graph.suspects.put(place)
++        let _ = graph.uncounted.put(place)
++    }
+     for place in over.gone { let _ = graph.gone.put(place) }
+     graph
+ }
+@@ -572,16 +580,20 @@ impl EngineGraph {
+     }
+ 
+     /// The question known as `key` answered `answer`, having read `reads`: it stands, and where it answered otherwise
+-    /// before, what read it is gone. Its reads alone say it stands where `sure`. It is of the query `query`.
++    /// before, what read it is gone. Its reads alone say it stands where `sure`. It is of the query `query`. Where it was
++    /// in doubt and answers as it did, answers every place that stands again by that.
+     fn answer_learned(
+         key: EngineHash,
+         answer: EngineHash,
+         reads: List<EngineRead>,
+         sure: bool = true,
+         query: int = 0,
+-    ) {
+-        let moved? = self.learned_at(key, answer, reads, sure, query) else { return }
+-        self.answer_moved(moved, EnginePlaces {})
++    ) -> List<int> {
++        let place = self.placed_at(key)
++        let doubted = self.suspects.has(place)
++        let moved = self.learned_at(key, answer, reads, sure, query)
++        if moved != null { self.answer_moved(moved!, EnginePlaces {}) }
++        if doubted && moved == null && self.sure_at(place) { self.cleared(place) } else { [] }
+     }
+ 
+     /// Each of `all` learned as `answer_learned` learns one, all at once, for they stand on each other: none of them is
+@@ -615,7 +627,7 @@ impl EngineGraph {
+         let before = self.answered_at(place)
+         self.node_learned(place, answer, places, standing, query)
+         self.gone.drop(place)
+-        self.suspects.drop(place)
++        self.undoubted(place)
+         if before != null && before != answer { place } else { null }
+     }
+ 
+@@ -624,6 +636,7 @@ impl EngineGraph {
+         let own = self.stretch_of(place)
+         mut stretch = own
+         if self.reads_of(place) != reads {
++            if self.answered(place) { let _ = self.uncounted.put(place) }
+             if own != null { self.stretches.get().left(own!) }
+             stretch = self.stretches.get().put(place, reads)
+         }
+@@ -670,20 +683,59 @@ impl EngineGraph {
+ 
+     /// Each of `places` moved from outside: gone, and all that rests on it suspect. Answers every place told, those first.
+     fn moved(places: List<int>) -> List<int> {
+-        for place in places {
+-            let _ = self.gone.put(place)
+-            let _ = self.suspects.put(place)
+-        }
+-        self.told_above(places)
++        let told = [p for p in places if self.suspects.put(p)]
++        for place in places { let _ = self.gone.put(place) }
++        places.concat(self.told_above(told).drop(told.length))
+     }
+ 
+-    /// Everything that rests on `told` made suspect, each place once, a place told before passed over with what rests on
+-    /// it: every place told, `told` first.
++    /// Everything that rests on `told`, suspect from now, made suspect, each place once, a place told before passed over
++    /// with what rests on it: every place told, `told` first.
+     fn told_above(told: List<int>) -> List<int> {
++        while self.owed.count.get() < self.count() { self.owed.push(0) }
++        self
++            .spread(
++                told,
++                (reader) -> {
++                    self.owed.set_at(reader, self.owed.at(reader) + 1)
++                    self.suspects.put(reader)
++                },
++            )
++    }
++
++    /// `place` is in doubt no more.
++    fn undoubted(place: int) {
++        self.suspects.drop(place)
++        if place < self.owed.count.get() { self.owed.set_at(place, 0) }
++    }
++
++    /// `place`, in doubt till now, stands as it did: each of its readers has one read less in doubt, and one left with
++    /// none stands again, no read of it looked at, and tells its own. Answers those.
++    fn cleared(place: int) -> List<int> {
++        self
++            .spread(
++                [place],
++                (reader) -> {
++                    if !self.counted(reader) { return false }
++                    let left = self.owed.at(reader) - 1
++                    if left < 0 { return false }
++                    self.owed.set_at(reader, left)
++                    if left > 0 || !self.holds(reader) || !self.sure_at(reader) { return false }
++                    self.undoubted(reader)
++                    true
++                },
++            )
++            .drop(1)
++    }
++
++    /// Whether the count of `place`, in doubt, says how many of its reads are.
++    fn counted(place: int) -> bool { self.suspects.has(place) && !self.uncounted.has(place) }
++
++    /// `from`, and each reader of those, and of theirs, that `meets` takes as it is met.
++    fn spread(from: List<int>, meets: fn(int) -> bool) -> List<int> {
+         let laid = self.laid
+         let count = self.laid_count()
+         let links = self.links_now()
+-        mut open = told
++        mut open = from
+         mut at = 0
+         while at < open.length {
+             let place = open[at]
+@@ -691,13 +743,13 @@ impl EngineGraph {
+             if place < count {
+                 for i in laid!.reader_starts.at(place)..laid!.reader_starts.at(place + 1) {
+                     let reader = laid!.readers.at(i)
+-                    if self.suspects.put(reader) { open.push(reader) }
++                    if meets(reader) { open.push(reader) }
+                 }
+             }
+             mut link = links.last_of(place)
+             while link != 0 {
+                 let reader = links.reader(link)
+-                if self.suspects.put(reader) { open.push(reader) }
++                if meets(reader) { open.push(reader) }
+                 link = links.before(link)
+             }
+         }
+@@ -711,7 +763,7 @@ impl EngineGraph {
+         while !open.is_empty() {
+             let at = open.pop()
+             if !self.suspects.has(at) { continue }
+-            self.suspects.drop(at)
++            self.undoubted(at)
+             let _ = self.gone.put(at)
+             for r in self.reads_of(at) { open.push(r) }
+         }
+diff --git a/packages/std-engine/src/tests/doubt_spec.av b/packages/std-engine/src/tests/doubt_spec.av
+new file mode 100644
+index 0000000000..6debf86306
+--- /dev/null
++++ b/packages/std-engine/src/tests/doubt_spec.av
+@@ -0,0 +1,195 @@
++// What stands again by the count of its reads still in doubt, in the shapes where a count goes wrong: a read made twice, a
++// question that stops before its last read, a read that moves and moves back, a cycle. Each is asked in one process, edit
++// after edit, and held to what an engine that knows nothing answers.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.test.{same}
++
++@Encoded
++type Number = { n: int }
++
++/// A question of this world, by its name: `A`, `B` and `C` are the inputs.
++fn named(name: string) -> EngineQuestion {
++    EngineQuestion {
++        query: if "ABC".contains(name) { "input" } else { name },
++        laid: "1",
++        arguments: name.bytes(),
++    }
++}
++
++/// What a question of this world answers, given how it reads another.
++type Body = fn(fn(string) -> int) -> int
++
++/// The inputs, and the questions over them.
++type World = { holds: Cell<Map<string, int>>, bodies: Map<string, Body>, least: bool = false }
++
++impl World {
++    fn engine(store: EngineMemoryStore) -> Engine {
++        Engine
++            .opened(
++                store,
++                [
++                    EngineDefinition {
++                        query: "input",
++                        laid: "1",
++                        code: "1",
++                        input: true,
++                        run: (_e, a) -> Number { n: self.holds.get().get(a.text() ?? "") ?? 0 }.saved(),
++                    },
++                    ..[EngineDefinition {
++                        query: name,
++                        laid: "1",
++                        code: "1",
++                        input: false,
++                        run: (e, _a) -> Number { n: body((read) -> number(e, read)) }.saved(),
++                        cycle: (_e, _a) -> if self.least { Number { n: 0 }.saved() } else { null },
++                        fixpoint: self.least,
++                    } for name, body in self.bodies],
++                ],
++            )
++    }
++
++    /// The edits `turns` made one after another, each the inputs it sets and then the questions it asks: what each turn
++    /// answered, and what it worked out to. Made in one process, and again with all after the first in another that takes
++    /// up what that kept: both where they differ.
++    fn told(turns: List<Turn>) -> string {
++        let one = self.afresh().run(turns, false)
++        let two = self.afresh().run(turns, true)
++        if one == two { one } else { "${one} OR TAKEN UP ${two}" }
++    }
++
++    /// This world, what its inputs hold its own.
++    fn afresh() -> World { self with { holds: Cell.new(self.holds.get()) } }
++
++    fn run(turns: List<Turn>, taken_up: bool) -> string {
++        let store = memory_store()
++        let first = self.engine(store)
++        let before = self.turned(first, turns[0])
++        if !taken_up { return [before, ..[self.turned(first, t) for t in turns.drop(1)]].join(" | ") }
++        first.kept_frontier("w")
++        let next = self.engine(store)
++        next.resumed("w")
++        [before, ..[self.turned(next, t) for t in turns.drop(1)]].join(" | ")
++    }
++
++    fn turned(e: Engine, t: Turn) -> string {
++        for name, n in t.sets { self.holds.put(name, n) }
++        e.changed([named(name).key() for name in t.sets.keys()])
++        let from = e.done.get().length
++        let answers = [asked_both(e, self.engine(memory_store()), name) for name in t.asks.split(" ")]
++        let worked = [q.query for q in e.done.get().drop(from) if q.query != "input"]
++        "${answers.join(" ")}: ${worked.join(" ")}"
++    }
++}
++
++/// One edit: the inputs set, and the questions asked after it, in order.
++type Turn = { sets: Map<string, int>, asks: string }
++
++fn number(e: Engine, name: string) -> int { Number.from_saved(e.asked(named(name)))!.n }
++
++/// What `e` answers of `name`, marked where an engine that knows nothing answers otherwise.
++fn asked_both(e: Engine, afresh: Engine, name: string) -> string {
++    let mine = number(e, name)
++    let right = number(afresh, name)
++    if mine == right { "${mine}" } else { "${mine} for ${right}" }
++}
++
++spec "what stands by the count of its reads in doubt" {
++    then "a question that reads one thing twice stands when that settles, and is worked out when it moves" {
++        let w = World {
++            holds: Cell.new({"A": 10}),
++            bodies: {
++                "tens": (read) -> read("A") / 10,
++                "twice": (read) -> read("tens") * 100 + read("tens"),
++                "top": (read) -> read("twice") + 1,
++            },
++        }
++        same(
++            w
++                .told(
++                    [
++                        Turn { sets: {}, asks: "top" },
++                        Turn { sets: {"A": 11}, asks: "top" },
++                        Turn { sets: {"A": 23}, asks: "top" },
++                        Turn { sets: {"A": 24}, asks: "tens top" },
++                    ],
++                ),
++            "102: top twice tens | 102: tens | 203: tens twice top | 2 203: tens",
++        )
++    }
++    then "one that reads something else now is not cleared by what it read before" {
++        let w = World {
++            holds: Cell.new({"A": 10, "B": 10, "C": 20}),
++            bodies: {
++                "a": (read) -> read("A") / 10,
++                "b": (read) -> read("B") / 10,
++                "c": (read) -> read("C") / 10,
++                "turns": (read) -> if read("a") == 1 { 100 + read("b") } else { read("c") },
++                "top": (read) -> read("turns") + 1000,
++            },
++        }
++        same(
++            w
++                .told(
++                    [
++                        Turn { sets: {}, asks: "top" },
++                        Turn { sets: {"A": 20, "B": 11}, asks: "top" },
++                        Turn { sets: {"C": 30}, asks: "b top" },
++                        Turn { sets: {"A": 10}, asks: "b top" },
++                    ],
++                ),
++            "1101: top turns a b | 1002: a turns c top | 1 1003: b c turns top | 1 1101: ",
++        )
++    }
++    then "a read that moves and moves back, read between or not, leaves each reader what it is now" {
++        let w = World {
++            holds: Cell.new({"A": 10, "B": 10}),
++            bodies: {
++                "a": (read) -> read("A") / 10,
++                "b": (read) -> read("B") / 10,
++                "both": (read) -> read("a") * 10 + read("b"),
++                "top": (read) -> read("both") + 100,
++            },
++        }
++        same(
++            w
++                .told(
++                    [
++                        Turn { sets: {}, asks: "top" },
++                        Turn { sets: {"A": 20}, asks: "a" },
++                        Turn { sets: {"A": 10, "B": 11}, asks: "a b" },
++                        Turn { sets: {"B": 12}, asks: "top" },
++                        Turn { sets: {"A": 20}, asks: "b" },
++                        Turn { sets: {"A": 11}, asks: "top" },
++                        Turn { sets: {"A": 30, "B": 13}, asks: "b top" },
++                    ],
++                ),
++            "111: top both a b | 2: a | 1 1: b | 111: b | 1:  | 111: a | 1 131: b a both top",
++        )
++    }
++    then "a cycle beneath a question is worked out when what it rests on moves, whatever is asked of it first" {
++        let w = World {
++            holds: Cell.new({"A": 0, "B": 10}),
++            least: true,
++            bodies: {
++                "b": (read) -> read("B") / 10,
++                "left": (read) -> if read("right") + read("A") > 0 { 1 } else { 0 },
++                "right": (read) -> if read("left") > 0 { 1 } else { 0 },
++                "top": (read) -> read("left") * 10 + read("b"),
++            },
++        }
++        same(
++            w
++                .told(
++                    [
++                        Turn { sets: {}, asks: "top" },
++                        Turn { sets: {"B": 11}, asks: "top" },
++                        Turn { sets: {"A": 1, "B": 12}, asks: "b right top" },
++                        Turn { sets: {"A": 2, "B": 13}, asks: "b top" },
++                    ],
++                ),
++            "1: top left right b | 1: b | 1 1 11: b right left left top | 1 11: b left right right",
++        )
++    }
++}
+diff --git a/packages/std-engine/src/verify.av b/packages/std-engine/src/verify.av
+index 37870be893..6a34fbb853 100644
+--- a/packages/std-engine/src/verify.av
++++ b/packages/std-engine/src/verify.av
+@@ -82,11 +82,17 @@ impl Engine {
+             let _ = graph.gone.put(place)
+             return false
+         }
+-        graph.suspects.drop(place)
+-        if !self.fleeting.get().is_empty() { self.fleeting_told(graph.key_at(place), self.rests_on_run_at(place)) }
++        graph.undoubted(place)
++        self.stood([place].concat(graph.cleared(place)))
+         true
+     }
+ 
++    /// Each of `places` stands as it did: its answer is this run's alone where what it read is.
++    fn stood(places: List<int>) {
++        if self.fleeting.get().is_empty() { return }
++        for p in places { self.fleeting_told(self.graph.get().key_at(p), self.rests_on_run_at(p)) }
++    }
++
+     /// Whether what `place` read is of an answer this run's alone.
+     fn rests_on_run_at(place: int) -> bool {
+         let graph = self.graph.get()
+-- 
+2.55.0
+

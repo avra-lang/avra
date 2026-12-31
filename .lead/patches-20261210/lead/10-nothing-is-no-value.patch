@@ -1,0 +1,98 @@
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 0a6ad385eff..2b03056c6e8 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -1081,13 +1081,6 @@ impl AvraLowering {
+     /// A register holding nothing: the value of what answers no value.
+     fn nothing() -> Reg { self.minted(Layout.Void, (r) -> Ins.ConstInt(r, 0)) }
+ 
+-    /// What an arm of a region that answers nothing yields: a word no one reads.
+-    fn idle() -> Reg { self.minted(Layout.Word, (r) -> Ins.ConstInt(r, 0)) }
+-
+-    /// The layout a region of layout `l` merges its arms in: a word where it answers nothing.
+-    fn yielded(l: Layout) -> Layout { if l is .Void { Layout.Word } else { l } }
+-
+-    /// A fresh register of layout `l`, and `i` made of it, emitted.
+     /// The next register, holding what a caller passed: it emits nothing.
+     fn seated(l: Layout) -> Reg {
+         let r = Reg { index: self.layouts.get().length }
+@@ -1099,9 +1092,9 @@ impl AvraLowering {
+     /// The register an arm of a region of layout `l` answers in: its value; nothing where the region answers nothing;
+     /// and where the arm is absent, leaves or is refused, the zero of `l` — every arm a region merges wears its layout.
+     fn arm(a: SyntaxLowered, l: Layout, t: SyntaxType? = null) -> Reg {
+-        let n? = self.nodes(a).first() else { return if l is .Void { self.idle() } else { self.zero(l) } }
++        let n? = self.nodes(a).first() else { return self.zero(l) }
+         let v = self.lowered(n)
+-        if l is .Void { return self.idle() }
++        if l is .Void { return self.nothing() }
+         let got? = v else { return self.zero(l) }
+         let held = if t == null { got } else { self.filled_unseated(n, got, t!) ?? got }
+         self.laid_as(n, held, l) ?? self.zero(l)
+@@ -3763,11 +3756,10 @@ impl AvraLowering {
+         taken: fn(AvraLowering) -> Reg?,
+         otherwise: fn(AvraLowering) -> Reg?,
+     ) -> Reg {
+-        let y = self.yielded(l)
+         self.ins.push(Ins.IfStart(held))
+-        self.ins.push(Ins.ArmEnd(taken(self) ?? self.zero(y)))
+-        let other = otherwise(self) ?? self.zero(y)
+-        self.minted(y, (r) -> Ins.RegionEnd(r, other))
++        self.ins.push(Ins.ArmEnd(taken(self) ?? self.zero(l)))
++        let other = otherwise(self) ?? self.zero(l)
++        self.minted(l, (r) -> Ins.RegionEnd(r, other))
+     }
+ 
+     /// The first index from `from` up to `to` at which `found` holds, else -1 — the count ends at the first.
+@@ -6227,7 +6219,7 @@ impl AvraLowering {
+         let first? = arms.first() else {
+             let said = self.text_const(UNMATCHED)
+             self.ins.push(Ins.CallRtVoid("avra_trap", [said!]))
+-            return self.zero(self.yielded(l))
++            return self.zero(l)
+         }
+         (self with { scrutinee: AvraScrutinee { value: v, binds: false, after: arms.drop(1), answer: l, type: t } })
+             .lowered(first)
+@@ -8257,7 +8249,7 @@ fn chose(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ impl AvraLowering {
+     /// The `when` arms `arms` from the first, answering in layout `l` as a value of `t`.
+     fn when_arms(arms: List<int>, l: Layout, t: SyntaxType) -> Reg {
+-        let a? = arms.first() else { return if l is .Void { self.idle() } else { self.zero(l) } }
++        let a? = arms.first() else { return self.zero(l) }
+         let view = AvraWhen_arm { tree: self.file.meant.tree, at: a }
+         let body = SyntaxLowered.Nodes([b!.at for b in [view.body()] if b != null])
+         let test? = view.test() else { return self.arm(body, l, t) }
+diff --git a/packages/std-avra/src/tests/returns_spec.av b/packages/std-avra/src/tests/returns_spec.av
+index 7b9da44fce4..fc8bef1d8b1 100644
+--- a/packages/std-avra/src/tests/returns_spec.av
++++ b/packages/std-avra/src/tests/returns_spec.av
+@@ -81,3 +81,30 @@ spec "an `if` with no `else` answers nothing" {
+         )
+     }
+ }
++
++spec "a choice that answers nothing is no value" {
++    let choices: Map<string, string> = {
++        "an `if` with no `else`": "if c == 0 { 1 }",
++        "a chain with no last `else`": "if c == 0 { 1 } else if c == 1 { 2 }",
++        "a `match` whose arms answer nothing": "match c { 0 -> g(), _ -> g() }",
++        "a `when` whose arms answer nothing": "when { c == 0 -> g(), _ -> g() }",
++    }
++    for name, choice in choices {
++        then "${name}: no hole shows it" {
++            returns_refused("fn g() {}\nfn f(c: int) -> string { \"\${${choice}}\" }\nlet r = f(0)")
++                .contains("laid out `void`")
++        }
++        then "${name}: nor once it is bound" {
++            returns_refused(
++                "fn g() {}\nfn f(c: int) -> string {\nlet x = ${choice}\n\"\${x}\"\n}\nlet r = f(0)",
++            )
++                .contains("laid out `void`")
++        }
++        then "${name}: it stands as a statement" {
++            same(
++                returns_refused("fn g() {}\nfn f(c: int) -> int {\n${choice}\n3\n}\nlet r = f(0)"),
++                "",
++            )
++        }
++    }
++}

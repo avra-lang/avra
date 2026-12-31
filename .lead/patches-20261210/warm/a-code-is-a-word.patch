@@ -1,0 +1,965 @@
+diff --git a/packages/std-engine/src/code.av b/packages/std-engine/src/code.av
+index a5cc05923f..b51668f31c 100644
+--- a/packages/std-engine/src/code.av
++++ b/packages/std-engine/src/code.av
+@@ -1,54 +1,112 @@
+-//! A QUERY'S CODE IS AN INPUT. A question is known by its query, how what it is asked and answers is laid out, and its
+-//! arguments; what its code is, it reads, before anything else. So code that moves is told to what ran it and settled as
+-//! any input is, by the process that edits it and by every compiler that shares the store: what ran it is worked out
+-//! again, and what read that is not, where it answers as it did.
++//! A QUERY'S CODE IS ONE FACT A DEFINITION. A question is known by its query, how what it is asked and answers is laid
++//! out, and its arguments; which code answered it stands beside each trace, compared with its definition's own before
++//! anything the trace read is looked at. A definition's code covers all its body reaches, so nothing deeper is asked. A
++//! graph taken up knows which query each place is of, and what each one's code was: where one moved, what ran it is told
++//! as an input that moved is, so it is worked out again, and what read it is not, where it answers as it did. Where none
++//! moved, nothing is looked at.
++//! Code is READ only by a question that answers for another's work it does not record (`code_read`).
+ use @std.meta.{uncoded}
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.hash.{hash}
++use @std.engine.hash.{EngineHash, hash}
+ use @std.time.{now_ns}
+ 
++/// A definition's code as an engine holds it: its hash, and where its query stands among the engine's.
++export type EngineCoded = { code: EngineHash, at: int }
++
++/// The code of no definition an engine learned.
++export const UNLEARNED: EngineCoded = EngineCoded { code: NO_CODE, at: 0 }
++
++const NO_CODE: EngineHash = EngineHash { high: 0, low: 0 }
++
++/// A query, and the hash of the code that answered what is held of it.
++@Encoded
++export type EngineCodeOf = { query: string, code: EngineHash }
++
++/// What a place that is no question's is of, a cycle's record.
++export const NO_QUERY: EngineCodeOf = EngineCodeOf { query: "", code: NO_CODE }
++
+ /// The query a query's code is asked by, and how what it is asked and answers is laid out.
+ export const CODE: string = "@std/engine code"
+ 
+ const CODE_LAID: string = "1"
+ 
+ @Encoded
+-type EngineCoded = { query: string }
++type EngineCodeAsked = { query: string }
+ 
+-/// The hash of a query's code; where none is told, a number no other run gives, so nothing that code answered is kept
+-/// past the run.
+-@Encoded
+-type EngineCode = { code: string?, run: int = 0 }
++/// The hash `d`'s code goes by; where no compiler told it, one no other run gives, so nothing it answered is kept past the
++/// run.
++fn code_hashed(d: EngineDefinition) -> EngineHash {
++    // LICENSED input.clock: a hash no other run gives, where code is told by nothing
++    hash((d.code ?? "told by nothing at ${now_ns()}").bytes())
++}
+ 
+-/// The input: the code this engine answers a query by, its stamp the code itself.
++/// The input: the hash of the code this engine answers a query by, its stamp the hash.
+ export fn code_input() -> EngineDefinition {
+     EngineDefinition {
+         query: CODE,
+         laid: CODE_LAID,
+         code: CODE_LAID,
+         input: true,
+-        run: (e, arguments) -> {
+-            let code = e.code_at(arguments)
+-            // LICENSED input.clock: a number no other run gives, where code is told by nothing
+-            EngineCode { code: code, run: if code == null { now_ns() } else { 0 } }.saved()
+-        },
+-        stamp: (e, arguments) -> {
+-            let code? = e.code_at(arguments) else { return null }
+-            hash(code.bytes()).high
+-        },
++        run: (e, arguments) -> (e.code_asked(arguments) ?? NO_CODE).saved(),
++        stamp: (e, arguments) -> e.code_asked(arguments)?.high,
+     }
+ }
+ 
+ /// The question of the code of the query `query`.
+-export fn code_question(query: string) -> EngineQuestion { EngineQuestion { query: CODE, laid: CODE_LAID, arguments: EngineCoded { query: query }.saved() } }
++export fn code_question(query: string) -> EngineQuestion {
++    EngineQuestion {
++        query: CODE,
++        laid: CODE_LAID,
++        arguments: EngineCodeAsked { query: query }.saved(),
++    }
++}
+ 
+ @uncoded
+ impl Engine {
+-    /// The hash of the code of the query `arguments` names: none where this engine doesn't know it, or no compiler
+-    /// answered its code.
+-    fn code_at(arguments: Bytes) -> string? { self.definitions.get().get(EngineCoded.from_saved(arguments)?.query ?? "")?.code }
++    /// The hash of the code of the query `arguments` names; none where this engine doesn't know it.
++    fn code_asked(arguments: Bytes) -> EngineHash? { self.definitions.get().get(EngineCodeAsked.from_saved(arguments)?.query ?? "")?.coded?.code }
++
++    /// The code of `q`'s query read, by a question that asks `q` unrecorded: its answer rests on it all the same.
++    fn code_read(q: EngineQuestion) { let _ = self.asked_hash(code_question(q.query)) }
++
++    /// `definitions` learned, the last of each query, each with its code's hash and its query's place.
++    fn definitions_learned(definitions: List<EngineDefinition>) {
++        mut places: Map<string, int> = {}
++        for i, c in self.codes.get() { places.set(c.query, i) }
++        for d in definitions {
++            let at = places.get(d.query) ?? self.codes.get().length
++            let code = code_hashed(d)
++            let of = EngineCodeOf { query: d.query, code: code }
++            if at == self.codes.get().length { self.codes.push(of) } else { self.codes.set_at(at, of) }
++            places.set(d.query, at)
++            self.definitions.put(d.query, d with { coded: EngineCoded { code: code, at: at } })
++        }
++    }
++
++    /// The queries a graph's places name taken up as `codes`, this engine's own found among them: the place of each whose
++    /// code is another here, or that no definition here answers.
++    fn codes_taken_up(codes: List<EngineCodeOf>) -> List<int> {
++        let mine = self.definitions.get()
++        self.codes.set(codes)
++        for i, c in codes {
++            let d? = mine.get(c.query) else { continue }
++            self.codes.set_at(i, c with { code: d.coded.code })
++            self.definitions.put(c.query, d with { coded: d.coded with { at: i } })
++        }
++        for query, d in mine {
++            let known = self.definitions.get().get(query)!.coded.at
++            if known < codes.length && codes[known].query == query { continue }
++            self.codes.push(EngineCodeOf { query: query, code: d.coded.code })
++            self
++                .definitions
++                .put(query, d with { coded: d.coded with { at: self.codes.get().length - 1 } })
++        }
++        [i for i, c in codes if i > 0 && mine.get(c.query)?.coded?.code != c.code]
++    }
++
++    /// The definition the stored question known as `key` is asked again under; none where there is none here.
++    fn defining_known(key: EngineHash) -> EngineDefinition? { self.defining(self.question_known(key)?) }
+ 
+-    /// The code of `q`'s query read: by `q` as it runs, and by a question that asks `q` unrecorded, whose answer rests on it all
+-    /// the same. The question that answers code reads none.
+-    fn code_read(q: EngineQuestion) { if q.query != CODE { let _ = self.asked_hash(code_question(q.query)) } }
++    /// The hash of the code the question known as `key` is answered by here.
++    fn code_of(key: EngineHash) -> EngineHash? { self.defining_known(key)?.coded?.code }
+ }
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index 090956dd73..c4582ec853 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -38,6 +38,8 @@ export type EngineDefinition = {
+     pin: fn(Engine, Bytes) -> string? = unpinned,
+     cycle: fn(Engine, Bytes) -> Bytes? = uncycled,
+     fixpoint: bool = false,
++    /// Its code as the engine that learned it holds it: none of a definition no engine has learned.
++    coded: EngineCoded = UNLEARNED,
+ }
+ 
+ /// No cycle value: a cycle through the question is its asker's defect.
+@@ -78,9 +80,9 @@ const THROUGH_LOW: int = 8813209372917360589
+ export type EngineCycle = { members: List<EngineMember> }
+ 
+ /// A question on a cycle, its trace but for what it read — none where only an earlier turn of the climb met it — and its
+-/// reads, one on the cycle `ON_CYCLE`.
++/// reads, one on the cycle `ON_CYCLE`, and the code that ran it.
+ @Encoded
+-export type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
++export type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead>, coded: EngineHash? = null }
+ 
+ /// What a read of a question on the same cycle saw: nothing final.
+ const ON_CYCLE: EngineHash = EngineHash { high: 0, low: 0 }
+@@ -99,7 +101,8 @@ impl EngineHash {
+ 
+ /// What a question answered, what it read to answer it, in order, the rows it wrote, and, for an input, the stamp of what
+ /// it read, how long working it out took, the blobs it kept beside its answer, held while the trace is, and, where it was on a
+-/// cycle, what its code answered.
++/// cycle, what its code answered. `coded` is the hash of the code that answered it: one fact a definition, and no read, so
++/// a trace another code made costs a compare and nothing it read is looked at.
+ @Encoded
+ export type EngineTrace = {
+     answer: EngineHash,
+@@ -112,8 +115,6 @@ export type EngineTrace = {
+ }
+ 
+ impl EngineTrace {
+-    /// The answer its query's code gave it: what it read first, told beside a cycle's record, which reads for it.
+-    fn code() -> EngineHash? { self.coded ?? self.reads.first()?.saw }
+ 
+     /// The cycle the question was on, as its record's blob: what the trace read then, and nothing else. None on no cycle.
+     fn cycle() -> EngineHash? {
+@@ -129,22 +130,25 @@ impl EngineTrace {
+ export type EngineTraces = { newest: List<EngineTrace> }
+ 
+ impl EngineTraces {
+-    /// The newest trace whose every read still answers what it saw, and whose every blob the store holds.
+-    fn holding(e: Engine) -> EngineTrace? { self.newest.find((t) -> t.reads.all((r) -> e.holds(r)) && e.unbroken(t)) }
++    /// The newest trace the code `code` made whose every read still answers what it saw, and whose every blob the store
++    /// holds.
++    fn holding(e: Engine, code: EngineHash) -> EngineTrace? {
++        self.newest.find((t) -> t.coded == code && t.reads.all((r) -> e.holds(r)) && e.unbroken(t))
++    }
+ 
+     /// These traces with `t` first.
+     fn with(t: EngineTrace) -> EngineTraces {
+         let all = [t].concat(self.newest.filter(it != t))
+         let last = all.take(KEPT_TRACES)
+-        let codes = last.map(it.code())
+-        let others = all.drop(KEPT_TRACES).filter((o) -> !codes.contains(o.code()))
++        let codes = last.map(it.coded)
++        let others = all.drop(KEPT_TRACES).filter((o) -> !codes.contains(o.coded))
+         EngineTraces { newest: last.concat(one_a_code(others).take(KEPT_CODES)) }
+     }
+ }
+ 
+ /// The newest of each code among `traces`, which are newest first.
+ fn one_a_code(traces: List<EngineTrace>) -> List<EngineTrace> {
+-    let codes = traces.map(it.code())
++    let codes = traces.map(it.coded)
+     [t for i, t in traces if !codes.take(i).contains(codes[i])]
+ }
+ 
+@@ -156,7 +160,10 @@ const KEPT_CODES: int = 4
+ export type Engine = {
+     store: dyn EngineStore,
+     id: int = engine_minted(),
+-    definitions: Cell<Map<string, EngineDefinition>>,
++    definitions: Cell<Map<string, EngineDefinition>> = Cell.new({}),
++    /// Each query this engine ever held an answer of and the code that gave it, in the order learned: a definition and a
++    /// place of the graph name one by where it stands here.
++    codes: Cell<List<EngineCodeOf>> = Cell.new([NO_QUERY]),
+     /// What is held, what read what, and what a move has put in doubt.
+     graph: Cell<EngineGraph> = Cell.new(EngineGraph {}),
+     /// The blobs kept beside each answer held since this process took it up.
+@@ -269,20 +276,15 @@ impl Engine {
+     /// An engine over `store`, answering the queries `definitions` define.
+     static fn opened(store: dyn EngineStore, definitions: List<EngineDefinition>) -> Engine {
+         store.held()
+-        Engine {
+-            store: store,
+-            definitions: Cell
+-                .new(
+-                    by_query(
+-                        definitions.concat(file_inputs()).concat([this_run_input(), code_input()]),
+-                    ),
+-                ),
+-        }
++        let e = Engine { store: store }
++        e
++            .definitions_learned(definitions.concat(file_inputs()).concat([this_run_input(), code_input()]))
++        e
+     }
+ 
+     /// `definition` learned, where this engine doesn't know its query yet.
+     fn defined(definition: EngineDefinition) {
+-        if !self.definitions.get().has(definition.query) { self.definitions.put(definition.query, definition) }
++        if !self.definitions.get().has(definition.query) { self.definitions_learned([definition]) }
+     }
+ 
+     /// The answer to `q`, its bytes; the question asking, if any, records that it read it.
+@@ -481,7 +483,13 @@ impl Engine {
+         self
+             .graph
+             .get()
+-            .answer_learned(q.key(), trace.answer, trace.reads, sure: trace.cycle() == null)
++            .answer_learned(
++                q.key(),
++                trace.answer,
++                trace.reads,
++                sure: trace.cycle() == null,
++                query: definition.coded.at,
++            )
+     }
+ 
+     /// What `trace` says of `q`, which itself asked `asked`, beside its answer and its reads: its rows its own, who it
+@@ -555,12 +563,13 @@ impl Engine {
+         let set = self.set_inputs.get().get(q.key())
+         if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
+         if definition.laid != q.laid { return null }
+-        if !definition.input { return self.traces_of(q.key()).holding(self) }
++        let code = definition.coded.code
++        if !definition.input { return self.traces_of(q.key()).holding(self, code) }
+         let now? = (definition.stamp)(self, q.arguments) else { return null }
+         self
+             .traces_of(q.key())
+             .newest
+-            .find((t) -> t.stamp == now && t.reads.all((r) -> self.holds(r)))
++            .find((t) -> t.stamp == now && t.coded == code && t.reads.all((r) -> self.holds(r)))
+     }
+ 
+     /// Whether the read `r` still answers what it saw. One of a question being checked or worked out, or on a cycle not
+@@ -597,7 +606,7 @@ impl Engine {
+         // held, it would not be known as open
+         self.let_go([key])
+         let since = self.climbed.get().length
+-        if q.query != CODE { self.done.push(q) }
++        self.done.push(q)
+         let began = self.begun()
+         let before = (definition.stamp)(self, q.arguments)
+         let run = self.solved(q, definition, since)
+@@ -624,7 +633,7 @@ impl Engine {
+             if run.rests == at { self.cycle_closed(since, at) }
+         } else {
+             let stamp = if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null }
+-            let trace = run.trace(answer, run.reads, micros) with { stamp: stamp }
++            let trace = run.trace(answer, run.reads, micros) with { stamp: stamp, coded: definition.coded.code }
+             let _ = self.store.kept(q.saved())
+             self.trace_kept(key, trace)
+             self.taken_up(q, definition, trace)
+@@ -711,11 +720,16 @@ impl Engine {
+             made
+                 .set(
+                     c.question.key(),
+-                    c.run.trace(c.answer, [], c.micros) with { coded: c.run.reads.first()?.saw },
++                    c.run.trace(c.answer, [], c.micros) with { coded: self.definitions.get().get(c.question.query)!.coded.code },
+                 )
+         }
+         let cycle = EngineCycle {
+-            members: [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads],
++            members: [EngineMember {
++                question: k,
++                made: made.get(k),
++                reads: f.reads.get(),
++                coded: self.code_of(k),
++            } for k, f in reads],
+         }
+         let blob = self.store.kept(cycle.saved())
+         self.store.name(blob.turned(), blob)
+@@ -736,9 +750,15 @@ impl Engine {
+             answer: blob,
+             reads: outside
+                 .concat(cycle.members.map((m) -> EngineRead { question: m.question, saw: ON_CYCLE })),
++            query: 0,
+         }
+         self.fleeting_told(blob.turned(), cycle.members.any((m) -> self.rests_on_run(m.reads)))
+-        let answered = [EngineLearned { key: m.question, answer: m.made!.answer, reads: [blob.cycle_read()] } for m in cycle.members if m.made != null]
++        let answered = [EngineLearned {
++            key: m.question,
++            answer: m.made!.answer,
++            reads: [blob.cycle_read()],
++            query: self.defining_known(m.question)?.coded?.at ?? 0,
++        } for m in cycle.members if m.made != null]
+         self.graph.get().cycle_learned([record].concat(answered))
+         for m in cycle.members {
+             let made? = m.made else { continue }
+@@ -785,7 +805,8 @@ impl Engine {
+         if met.get().has(key) { return true }
+         met.put(key, true)
+         let member? = members.get(key) else { return false }
+-        if !self.defines(key) { return false }
++        let code? = self.code_of(key) else { return false }
++        if member.coded != code { return false }
+         for r in member.reads {
+             let stands = if r.saw == ON_CYCLE { self.member_stands(r.question, blob, members, met) } else { self.holds(r) }
+             if !stands {
+@@ -893,7 +914,7 @@ impl Engine {
+         self.frames.push(frame)
+         working().push(self)
+         defer self.framed_off()
+-        if asking != null { self.code_read(asking!) }
++
+         let bytes = run()
+         // what a vouched run rests on, the question around it does
+         if asking == null { self.frames.get().get(self.frames.get().length - 2)?.rested(frame.rests.get()) }
+@@ -1065,13 +1086,6 @@ impl EngineRun {
+     }
+ }
+ 
+-/// Each definition by the query it defines.
+-fn by_query(definitions: List<EngineDefinition>) -> Map<string, EngineDefinition> {
+-    mut out: Map<string, EngineDefinition> = {}
+-    for d in definitions { out.set(d.query, d) }
+-    out
+-}
+-
+ /// The name a question's traces are kept under: its key, apart from every blob's, turned by the forms they are written
+ /// in, so a trace of other forms is never found.
+ fn traces_key(key: EngineHash) -> EngineHash {
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 9cd0de3520..fcb65a03f2 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -39,6 +39,8 @@ type EngineFrontier = {
+     places: List<EnginePlacement> = [],
+     codes: EngineHash? = null,
+     forms: EngineHash? = null,
++    /// Each query a place of it is of, and the code that answered there.
++    coded: List<EngineCodeOf> = [],
+ }
+ 
+ /// A package and the directory it lay in.
+@@ -222,8 +224,9 @@ impl Engine {
+             over: over,
+             inputs: self.stamped.get().values().filter((s) -> !self.graph.get().told(s.key)),
+             places: self.placements(),
+-            codes: self.codes(),
++            codes: self.codes_hash(),
+             forms: forms(),
++            coded: self.codes.get(),
+         }
+     }
+ 
+@@ -496,6 +499,8 @@ impl Engine {
+         if f.forms != forms() { return }
+         let graph? = self.graph_of(f) else { return }
+         self.graph.set(graph)
++        let moved = self.codes_taken_up(f.coded)
++        let recoded = [graph.key_at(p) for p in graph.of_queries(moved)]
+         for b in self.besides_of(blob) { self.beside.put(b.key, b.kept) }
+         for p in f.places { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
+         let inputs = [i for i in f.inputs if self.defines(i.key)]
+@@ -505,7 +510,8 @@ impl Engine {
+         self
+             .changed(
+                 [s.key for s in f.inputs if !known.has(s.key) || told(s) && !self.still(s, held_pins)]
+-                    .concat(self.set_inputs.get().keys()),
++                    .concat(self.set_inputs.get().keys())
++                    .concat(recoded),
+             )
+         let untold = inputs.filter(!told(it)).map(it.key)
+         self.let_go(untold)
+@@ -528,7 +534,7 @@ impl Engine {
+     fn frontier_mine(name: string) -> EngineHash? {
+         let last? = self.store.named(frontier_key(name)) else { return null }
+         let other? = self.store.named(other_key(name)) else { return last }
+-        let mine = self.codes()
++        let mine = self.codes_hash()
+         if self.codes_of(last) != mine && self.codes_of(other) == mine { other } else { last }
+     }
+ 
+@@ -536,7 +542,7 @@ impl Engine {
+     fn codes_of(blob: EngineHash) -> EngineHash? { EngineFrontier.codes_in(viewed(self.store.blob(blob)?).ok()?).ok() ?? null }
+ 
+     /// Every query this engine knows and its code, as one hash.
+-    fn codes() -> EngineHash {
++    fn codes_hash() -> EngineHash {
+         let told = ["${d.query} ${d.code ?? "none"}" for d in self.definitions.get().values()]
+         hash(told.sorted_by_key((t) -> hash(t.bytes()).high).join("\n").bytes())
+     }
+@@ -738,7 +744,7 @@ fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes
+ 
+ /// HOW A FRONTIER AND WHAT IT REACHES ARE LAID, in a word: the names it is kept under begin with it, so a compiler never
+ /// takes up what it cannot read. Another word wherever an older compiler would misread one of them.
+-const LAYOUT: string = "graph frontier "
++const LAYOUT: string = "graph frontier, code by place, "
+ 
+ /// Every layout whose frontiers a compaction reads: what they hold is kept for the compilers that kept it, the older ones
+ /// as `EngineFlatFrontier`. One laid otherwise stands a compaction back (`strange_frontier`).
+diff --git a/packages/std-engine/src/graph.av b/packages/std-engine/src/graph.av
+index 219a73d59d..c9c4248bf4 100644
+--- a/packages/std-engine/src/graph.av
++++ b/packages/std-engine/src/graph.av
+@@ -11,7 +11,7 @@ use @std.engine.encoding.{EngineBroken, EngineInts, EngineView, Encoded}
+ use @std.engine.hash.{EngineHash, hash_of_words}
+ 
+ /// A graph laid in columns, an item a place: each question's key and answer, what it read, who read it, and how it was
+-/// left. `by_key` is every place, ascending by its key's high word.
++/// left, under which query it is of (`QUERY_SHIFT`). `by_key` is every place, ascending by its key's high word.
+ @Encoded
+ export type EngineColumns = {
+     key_highs: List<int>,
+@@ -33,10 +33,15 @@ const UNSURE: int = 1
+ 
+ const UNHELD: int = 2
+ 
++/// Where the query a place is of begins in its mark, over the bits that say how it was left.
++const QUERY_SHIFT: int = 2
++
++const LEFT_BITS: int = 3
++
+ /// What a process learned of one place: what it answers, the places it read where the columns do not say so already, and
+ /// whether its reads alone say it stands.
+ @Encoded
+-export type EngineNode = { place: int, answer: EngineHash, reads: List<int>?, sure: bool }
++export type EngineNode = { place: int, answer: EngineHash, reads: List<int>?, sure: bool, query: int }
+ 
+ /// What a process knows over the columns it resumed: the questions new to them, in place order from where they end, each
+ /// place it learned, and the places it left suspect and gone.
+@@ -108,9 +113,15 @@ impl EngineLaid {
+ 
+     /// What `place` answered; none where it held no answer.
+     fn answer_at(place: int) -> EngineHash? {
+-        if self.marks.at(place) == UNHELD { null } else { hash_of_words(self.answer_highs.at(place), self.answer_lows.at(place)) }
++        if self.left_at(place) == UNHELD { null } else { hash_of_words(self.answer_highs.at(place), self.answer_lows.at(place)) }
+     }
+ 
++    /// How `place` was left.
++    fn left_at(place: int) -> int { self.marks.at(place) & LEFT_BITS }
++
++    /// Which query `place` is of.
++    fn query_at(place: int) -> int { self.marks.at(place) >> QUERY_SHIFT }
++
+     /// Where the question known as `key` stands: the first place in key order whose high word is not below its own, then
+     /// onward while it matches.
+     fn place_of(key: EngineHash) -> int? {
+@@ -252,10 +263,11 @@ impl EngineByPlace {
+ }
+ 
+ /// What the question known as `key` answered, and what it read to.
+-export type EngineLearned = { key: EngineHash, answer: EngineHash, reads: List<EngineRead> }
++export type EngineLearned = { key: EngineHash, answer: EngineHash, reads: List<EngineRead>, query: int }
+ 
+-/// What a process learned of one place: `stretch` is where what it read stands, none where the columns say it already.
+-type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
++/// What a process learned of one place: `stretch` is where what it read stands, none where the columns say it already;
++/// `query`, which query it is of.
++type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool, query: int }
+ 
+ /// The questions new to the columns, each key's words: the `i`th is known by `slots`, where it stands as `i + 1` at the first
+ /// free slot from its low word on. At most half the slots are taken.
+@@ -312,10 +324,16 @@ type EngineKnowns = {
+     places: EngineHalves = EngineHalves {},
+     highs: Cell<List<int>> = Cell.new([]),
+     lows: Cell<List<int>> = Cell.new([]),
+-    /// Where each place's stretch begins, counted from 1, over a bit that says its reads alone say it stands.
++    /// Which query each place is of, over where its stretch begins, counted from 1, over a bit that says its reads alone say
++    /// it stands.
+     rests: Cell<List<int>> = Cell.new([]),
+ }
+ 
++/// Where a place's query begins in what it rests on, and the bits beneath that say where its stretch does.
++const RESTS_SHIFT: int = 40
++
++const STRETCH_BITS: int = 549755813887
++
+ impl EngineKnowns {
+     fn answer(row: int) -> EngineHash { hash_of_words(self.highs.get()[row - 1], self.lows.get()[row - 1]) }
+ 
+@@ -325,14 +343,17 @@ impl EngineKnowns {
+ 
+     /// Where the stretch of the place in `row` begins; none where it has none.
+     fn stretch(row: int) -> int? {
+-        let begins = self.rests.get()[row - 1] >> 1
++        let begins = (self.rests.get()[row - 1] >> 1) & STRETCH_BITS
+         if begins == 0 { null } else { begins - 1 }
+     }
+ 
+-    fn stretch_moved(row: int, to: int) { self.rests.set_at(row - 1, (to + 1 << 1) | (self.rests.get()[row - 1] & 1)) }
++    /// Which query the place in `row` is of.
++    fn query(row: int) -> int { self.rests.get()[row - 1] >> RESTS_SHIFT }
++
++    fn stretch_moved(row: int, to: int) { self.rests.set_at(row - 1, rested(to, self.sure(row), self.query(row))) }
+ 
+     fn put(known: EngineKnown) {
+-        let rests = ((known.stretch ?? -1) + 1 << 1) | if known.sure { 1 } else { 0 }
++        let rests = rested(known.stretch ?? -1, known.sure, known.query)
+         let row = self.rows.at(known.place)
+         if row == 0 {
+             self.places.push(known.place)
+@@ -353,10 +374,15 @@ impl EngineKnowns {
+             answer: self.answer(row),
+             stretch: self.stretch(row),
+             sure: self.sure(row),
++            query: self.query(row),
+         } for row in 1..self.places.count.get() + 1]
+     }
+ }
+ 
++/// What a place of `query` rests on as one word: its stretch at `stretch`, -1 where it has none, its reads alone saying it
++/// stands where `sure`.
++fn rested(stretch: int, sure: bool, query: int) -> int { (query << RESTS_SHIFT) | (stretch + 1 << 1) | if sure { 1 } else { 0 } }
++
+ /// The graph as a process knows it: the columns it resumed, and over them the questions new to them, what it learned of
+ /// each place, and the places suspect, gone, and being settled.
+ export type EngineGraph = {
+@@ -380,7 +406,13 @@ export fn graph_over(laid: EngineLaid, over: EngineOver) -> EngineGraph {
+     for key in over.fresh { let _ = graph.placed_at(key) }
+     for node in over.learned {
+         graph
+-            .node_learned(node.place, node.answer, node.reads ?? graph.reads_of(node.place), node.sure)
++            .node_learned(
++                node.place,
++                node.answer,
++                node.reads ?? graph.reads_of(node.place),
++                node.sure,
++                node.query,
++            )
+     }
+     for place in over.suspects { let _ = graph.suspects.put(place) }
+     for place in over.gone { let _ = graph.gone.put(place) }
+@@ -426,13 +458,28 @@ impl EngineGraph {
+     fn sure_at(place: int) -> bool {
+         let row = self.learned.rows.at(place)
+         if row != 0 { return self.learned.sure(row) }
+-        place < self.laid_count() && self.laid!.marks.at(place) == SURE
++        place < self.laid_count() && self.laid!.left_at(place) == SURE
++    }
++
++    /// Which query `place` is of; 0 where it is no question's, or never answered.
++    fn query_at(place: int) -> int {
++        let row = self.learned.rows.at(place)
++        if row != 0 { return self.learned.query(row) }
++        if place < self.laid_count() { self.laid!.query_at(place) } else { 0 }
++    }
++
++    /// Every place of one of `queries`: nothing is looked at where there is none.
++    fn of_queries(queries: List<int>) -> List<int> {
++        if queries.is_empty() { return [] }
++        let among = EnginePlaces {}
++        for q in queries { let _ = among.put(q) }
++        [p for p in 0..self.count() if among.has(self.query_at(p))]
+     }
+ 
+     /// Whether `place` ever answered.
+     fn answered(place: int) -> bool {
+         self.learned.rows.at(place) != 0 ||
+-            place < self.laid_count() && self.laid!.marks.at(place) != UNHELD
++            place < self.laid_count() && self.laid!.left_at(place) != UNHELD
+     }
+ 
+     /// Whether what `place` answered last, whatever its state, is `answer`.
+@@ -525,21 +572,22 @@ impl EngineGraph {
+     }
+ 
+     /// The question known as `key` answered `answer`, having read `reads`: it stands, and where it answered otherwise
+-    /// before, what read it is gone. Its reads alone say it stands where `sure`.
++    /// before, what read it is gone. Its reads alone say it stands where `sure`. It is of the query `query`.
+     fn answer_learned(
+         key: EngineHash,
+         answer: EngineHash,
+         reads: List<EngineRead>,
+         sure: bool = true,
++        query: int = 0,
+     ) {
+-        let moved? = self.learned_at(key, answer, reads, sure) else { return }
++        let moved? = self.learned_at(key, answer, reads, sure, query) else { return }
+         self.answer_moved(moved, EnginePlaces {})
+     }
+ 
+     /// Each of `all` learned as `answer_learned` learns one, all at once, for they stand on each other: none of them is
+     /// told that another moved, and the reads of none alone say it stands.
+     fn cycle_learned(all: List<EngineLearned>) {
+-        let moved = [p! for l in all for p in [self.learned_at(l.key, l.answer, l.reads, false)] if p != null]
++        let moved = [p! for l in all for p in [self.learned_at(l.key, l.answer, l.reads, false, l.query)] if p != null]
+         let among = EnginePlaces {}
+         for l in all { let _ = among.put(self.place_of(l.key)!) }
+         for place in moved { self.answer_moved(place, among) }
+@@ -547,7 +595,13 @@ impl EngineGraph {
+ 
+     /// The question known as `key` standing on `answer`, having read `reads`: its place, where it answered otherwise
+     /// before. Its reads alone say it stands where `sure`, and where each stood as it was read.
+-    fn learned_at(key: EngineHash, answer: EngineHash, reads: List<EngineRead>, sure: bool) -> int? {
++    fn learned_at(
++        key: EngineHash,
++        answer: EngineHash,
++        reads: List<EngineRead>,
++        sure: bool,
++        query: int,
++    ) -> int? {
+         mut standing = sure
+         mut places: List<int> = []
+         for r in reads {
+@@ -559,21 +613,31 @@ impl EngineGraph {
+         }
+         let place = self.placed_at(key)
+         let before = self.answered_at(place)
+-        self.node_learned(place, answer, places, standing)
++        self.node_learned(place, answer, places, standing, query)
+         self.gone.drop(place)
+         self.suspects.drop(place)
+         if before != null && before != answer { place } else { null }
+     }
+ 
+     /// `place` answers `answer`, having read `reads`.
+-    fn node_learned(place: int, answer: EngineHash, reads: List<int>, sure: bool) {
++    fn node_learned(place: int, answer: EngineHash, reads: List<int>, sure: bool, query: int) {
+         let own = self.stretch_of(place)
+         mut stretch = own
+         if self.reads_of(place) != reads {
+             if own != null { self.stretches.get().left(own!) }
+             stretch = self.stretches.get().put(place, reads)
+         }
+-        self.learned.put(EngineKnown { place: place, answer: answer, stretch: stretch, sure: sure })
++        self
++            .learned
++            .put(
++                EngineKnown {
++                    place: place,
++                    answer: answer,
++                    stretch: stretch,
++                    sure: sure,
++                    query: query,
++                },
++            )
+         if self.stretches.get().owed() { self.stretches_laid() }
+     }
+ 
+@@ -676,6 +740,7 @@ impl EngineGraph {
+             answer: known.answer,
+             reads: if known.stretch == null { null } else { self.reads_of(known.place) },
+             sure: known.sure,
++            query: known.query,
+         }
+     }
+ 
+@@ -684,7 +749,8 @@ impl EngineGraph {
+         if node.stretch != null || node.place >= self.laid_count() { return true }
+         let laid = self.laid!
+         laid.answer_at(node.place) != node.answer ||
+-            node.sure != (laid.marks.at(node.place) == SURE)
++            node.sure != (laid.left_at(node.place) == SURE) ||
++            node.query != laid.query_at(node.place)
+     }
+ 
+     /// The graph laid in columns anew, `kept` saying which answers may be kept: each place that holds one, and all it
+@@ -709,7 +775,7 @@ impl EngineGraph {
+                 key_lows: [self.key_at(p).low for p in order],
+                 answer_highs: [self.answered_at(p)?.high ?? 0 for p in order],
+                 answer_lows: [self.answered_at(p)?.low ?? 0 for p in order],
+-                marks: [if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
++                marks: [(self.query_at(p) << QUERY_SHIFT) | if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
+                 read_starts: down.starts,
+                 reads: down.items,
+                 reader_starts: up.starts,
+diff --git a/packages/std-engine/src/tests/beside_spec.av b/packages/std-engine/src/tests/beside_spec.av
+index 0e121d3d9f..a67f567064 100644
+--- a/packages/std-engine/src/tests/beside_spec.av
++++ b/packages/std-engine/src/tests/beside_spec.av
+@@ -1,6 +1,5 @@
+ // Builds and a compaction interleaved from a seed, a step of one at a time, each a store of its own over one directory:
+ // what a build reads is there, and so is every blob the last two frontiers name.
+-use @std.engine.code.{code_question}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.frontier.{held_in, EngineCompaction}
+@@ -101,8 +100,8 @@ fn lost(dir: EnginePath) -> int {
+     let f = e.frontier("w")
+     let graph = if f == null { null } else { e.graph_of(f!) }
+     let held = if graph == null { [] } else { held_in(graph!) }
+-    // the word and what each question's code is keep no blob
+-    let beside = [word().key()].concat([code_question(q).key() for q in ["word", "item"]])
++    // the word keeps no blob
++    let beside = [word().key()]
+     let gone = [h for h in held if !beside.contains(h.key) && blob_lost(store, h.answer)].length
+     store.closed()
+     gone
+diff --git a/packages/std-engine/src/tests/code_spec.av b/packages/std-engine/src/tests/code_spec.av
+index 1b191e39e9..ea44f70d21 100644
+--- a/packages/std-engine/src/tests/code_spec.av
++++ b/packages/std-engine/src/tests/code_spec.av
+@@ -1,5 +1,6 @@
+-// A query's code as an input: what moves when code moves, between compilers by turns over one store, by a frontier
++// A query's code: what moves when code moves, between compilers by turns over one store, by a frontier
+ // taken up and by traces alone. Each "compiler" is a list of definitions; each "process" a fresh engine over one store.
++use @std.engine.code.{CODE}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+ use @std.engine.frontier.{EngineFrontier, frontier_key, frontier_named}
+@@ -93,7 +94,7 @@ fn either(compilers: List<Compiler>, query: string = "top") -> string {
+     if warm == cold { warm } else { "frontier ${warm}; traces ${cold}" }
+ }
+ 
+-spec "a query's code is an input" {
++spec "a query's code, one fact a definition" {
+     then "code that moves and answers otherwise works what read it again" {
+         same(
+             either([Compiler {}, Compiler { low: "2", loud: true }]),
+@@ -174,6 +175,30 @@ spec "a query's code is an input" {
+         for c in [x, y, x, y] { let _ = c.process(store, true) }
+         same("${found(x, store)} ${found(y, store)}", "0 0")
+     }
++    then "why a question is worked out again says its code moved" {
++        world().set("rain")
++        let store = memory_store()
++        let _ = Compiler {}.process(store, true)
++        let e = Engine.opened(store, Compiler { low: "2" }.definitions())
++        let before = [e.why(asking(q))!.recoded for q in ["low", "top"]]
++        let _ = said(e, "top")
++        same(
++            "${before[0]} ${before[1]}; ${e.moved_reads(asking("low")).map(it.query).join(", ")}",
++            "true false; ${CODE}",
++        )
++    }
++    then "a frontier kept over one of other code knows each place's query" {
++        world().set("rain")
++        let store = memory_store()
++        let x = Compiler {}
++        let y = Compiler { low: "2" }
++        let _ = x.process(store, true)
++        let _ = x.process(store, true, "aside")
++        same(
++            "${y.process(store, true)} | ${y.process(store, true)} | ${found(y, store)}",
++            "it says rain: low | it says rain: nothing | 0",
++        )
++    }
+     then "a frontier kept in other forms is not taken up" {
+         world().set("rain")
+         let store = memory_store()
+diff --git a/packages/std-engine/src/tests/compaction_spec.av b/packages/std-engine/src/tests/compaction_spec.av
+index ab8d429d48..f346461311 100644
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -2,7 +2,14 @@
+ // of the rest, a blob a question kept beside its answer among it. Each "process" is a fresh engine over one store.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+-use @std.engine.frontier.{EngineRooted, EngineRoots, EngineStoodBack}
++use @std.engine.frontier.{
++    EngineRooted,
++    EngineRoots,
++    EngineStoodBack,
++    LAYOUT,
++    frontier_key,
++    previous_key,
++}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.engine.flat_frontier.{EngineFlatFrontier, EngineReaders}
+ use @std.engine.store.{
+@@ -648,11 +655,7 @@ fn came_over(layout: string, rests: bool) -> string {
+     let first = ran(dir, "a")
+     kept_flat(dir, layout, rests)
+     kept_worlds(dir, 0)
+-    let _ = named_in(
+-        dir,
+-        hash("graph frontier before w".bytes()),
+-        named_in(dir, hash("graph frontier w".bytes())),
+-    )
++    let _ = named_in(dir, previous_key("w"), named_in(dir, frontier_key("w")))
+     let came = came_to(dir)
+     let again = ran(dir, "a")
+     let out = "${came} ${holds(dir, first.blob)} ${again.worked} ${lost(dir)}"
+@@ -711,7 +714,7 @@ spec "a compaction and frontiers other compilers kept" {
+             (dir) -> {
+                 let _ = ran(dir, "a")
+                 let store = disk_store(dir)
+-                store.name(hash("graph frontier w".bytes()), store.kept("x".bytes()))
++                store.name(frontier_key("w"), store.kept("x".bytes()))
+                 let loose = store.kept(octets(7))
+                 store.closed()
+                 same("${came_to(dir)} ${holds(dir, loose)}", "strange: w true")
+@@ -729,7 +732,7 @@ spec "a compaction and frontiers other compilers kept" {
+                 kept_worlds(dir, 1)
+                 same(
+                     "${first} | ${one} | ${came_to(dir)} | ${came_to(dir, true)}",
+-                    "ended | ended | 3 of 152 | ended",
++                    "ended | ended | 2 of 151 | ended",
+                 )
+             },
+         )
+@@ -756,7 +759,7 @@ spec "a compaction told before it runs" {
+                 store.closed()
+                 same(
+                     "${told.join(", ")} | ${before} | ${went != null} ${holds(dir, loose)}",
+-                    "graph frontier w 5 true false, laid frontier w 7 true false, laid frontier v 0 false true | true 1 true true | true false",
++                    "${LAYOUT}w 4 true false, laid frontier w 6 true false, laid frontier v 0 false true | true 1 true true | true false",
+                 )
+             },
+         )
+diff --git a/packages/std-engine/src/tests/engine_spec.av b/packages/std-engine/src/tests/engine_spec.av
+index 734b4b6401..9df422b2ba 100644
+--- a/packages/std-engine/src/tests/engine_spec.av
++++ b/packages/std-engine/src/tests/engine_spec.av
+@@ -183,7 +183,7 @@ spec "engine — answers kept by what they read" {
+         let why = e.why(question("parity", "a"))!
+         same(
+             "${readers}; parity read ${why.reads.map("${it.read.query} moved ${it.moved}").join(",")}",
+-            "parity; parity read @std/engine code moved false,length moved true",
++            "parity; parity read length moved true",
+         )
+     }
+     then "history: what a question answered, newest first" {
+@@ -217,10 +217,7 @@ spec "engine — answers kept by what they read" {
+                     ),
+             )
+         let _ = reported(e, "a")
+-        same(
+-            said.get().join(", "),
+-            "found @std/engine code, found @std/engine code, found @std/engine code, found @std/engine code, worked word, found length, found parity, found report",
+-        )
++        same(said.get().join(", "), "worked word, found length, found parity, found report")
+     }
+     then "a question's own time is its time but the questions worked out inside it: the own times add up to the outermost's" {
+         world().set({"a": "fig"})
+@@ -238,7 +235,7 @@ spec "engine — answers kept by what they read" {
+         let worked = times.get().filter(!it.is_empty())
+         same(
+             "${worked.length} worked, none below zero: ${worked.all(it[1] >= 0)}, own times add up: ${worked.map(it[1]).sum() == (worked.last() ?? [-1])[0]}",
+-            "8 worked, none below zero: true, own times add up: true",
++            "4 worked, none below zero: true, own times add up: true",
+         )
+     }
+     then "a step is told as a question is, and what is worked out inside it is none of its own" {
+@@ -289,7 +286,7 @@ spec "engine — answers kept by what they read" {
+         let apart = kept.where_apart(moved)
+         same(
+             "${kept.steps.length} steps; again the same: ${kept.digest() == again.digest()}; moved: ${kept.digest() == moved.digest()}; first apart is the word: ${apart?.question == question("word", "a").key()}",
+-            "8 steps; again the same: true; moved: false; first apart is the word: true",
++            "4 steps; again the same: true; moved: false; first apart is the word: true",
+         )
+     }
+     then "two processes that work one question out at once each find their own trace again" {
+diff --git a/packages/std-engine/src/tests/laid_spec.av b/packages/std-engine/src/tests/laid_spec.av
+index 319fc1f9b1..ac10546d89 100644
+--- a/packages/std-engine/src/tests/laid_spec.av
++++ b/packages/std-engine/src/tests/laid_spec.av
+@@ -1,7 +1,7 @@
+ // A resumed frontier is read where it lies: a held answer is found by halving its keys' order, and a reader it
+ // knew lets go of what read an input that moved. Each "process" is a fresh engine over one store.
+ use @std.engine.encoding.{Encoded, viewed}
+-use @std.engine.frontier.{EngineFrontier, EngineHeld}
++use @std.engine.frontier.{EngineFrontier, EngineHeld, frontier_key}
+ use @std.engine.graph.{EngineGraph, EngineLaid, laid_columns}
+ use @std.engine.hash.{hash, hash_of_words}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine}
+@@ -394,7 +394,7 @@ spec "an input nothing stamps, resumed" {
+ fn kept_shape(dir: EnginePath) -> string {
+     let store = disk_store(dir)
+     let e = Engine.opened(store, definitions())
+-    let f = EngineFrontier.from_saved(e.named_blob(hash("graph frontier w".bytes()))!)!
++    let f = EngineFrontier.from_saved(e.named_blob(frontier_key("w"))!)!
+     store.closed()
+     "${if f.over.size() > 0 { "over" } else { "anew" }} ${f.over.learned.length}"
+ }
+@@ -411,7 +411,7 @@ spec "a frontier keeps what a process changed over the one it resumed" {
+         let _ = removed_tree(run_base())
+         same(
+             "${first} | ${moved} | ${after_move} | ${resumed} | ${again}",
+-            "anew 0 | 10 worked; 0:b 7 90:b | over 12 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
++            "anew 0 | 10 worked; 0:b 7 90:b | over 11 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
+         )
+     }
+ }
+@@ -546,7 +546,7 @@ spec "a frontier over the one it resumed" {
+         let _ = removed_tree(run_base())
+         same(
+             runs.join(" | "),
+-            "100 worked 7:2 anew | 0 worked 7:2 2 learned 0 left | 0 worked 7:2 2 learned 0 left | 0 worked 7:2 2 learned 0 left | 100 worked 7:3 anew | 0 worked 7:3 1 learned 0 left",
++            "100 worked 7:2 anew | 0 worked 7:2 1 learned 0 left | 0 worked 7:2 1 learned 0 left | 0 worked 7:2 1 learned 0 left | 100 worked 7:3 anew | 0 worked 7:3 0 learned 0 left",
+         )
+     }
+ }
+diff --git a/packages/std-engine/src/why.av b/packages/std-engine/src/why.av
+index 2bbd937752..2938a57f6e 100644
+--- a/packages/std-engine/src/why.av
++++ b/packages/std-engine/src/why.av
+@@ -4,8 +4,8 @@
+ use @std.meta.{uncoded}
+ use @std.engine.hash.{EngineHash}
+ 
+-/// What an answer read, and whether each read has moved since.
+-export type EngineWhy = { question: EngineQuestion, reads: List<EngineWhyRead> }
++/// What an answer read, and whether each read has moved since; and whether its query's code is other now than answered it.
++export type EngineWhy = { question: EngineQuestion, recoded: bool, reads: List<EngineWhyRead> }
+ 
+ /// One read an answer made, and whether it answers otherwise now.
+ export type EngineWhyRead = { read: EngineQuestion, moved: bool }
+@@ -22,15 +22,18 @@ impl Engine {
+         let trace? = self.traces_of(q.key()).newest.first() else { return null }
+         EngineWhy {
+             question: q,
++            recoded: trace.coded != self.definitions.get().get(q.query)?.coded?.code,
+             reads: [EngineWhyRead { read: read!, moved: self.current(r.question) != r.saw } for r in self.own_reads(q.key(), trace) for read in [self.question_known(r.question)] if read != null],
+         }
+     }
+ 
+-    /// Why `q` was worked out again: each read its answer before the newest made that answers otherwise now. None where
+-    /// it holds no earlier trace.
++    /// Why `q` was worked out again: its code, where that is other now than made its answer before the newest, then each
++    /// read that answer made that answers otherwise now. None where it holds no earlier trace.
+     fn moved_reads(q: EngineQuestion) -> List<EngineQuestion> {
+         let before? = self.traces_of(q.key()).newest.drop(1).first() else { return [] }
+-        [read! for r in self.own_reads(q.key(), before) if self.current(r.question) != r.saw for read in [self.question_known(r.question)] if read != null]
++        let code = if before.coded == self.definitions.get().get(q.query)?.coded?.code { [] } else { [code_question(q.query)] }
++        let reads = [read! for r in self.own_reads(q.key(), before) if self.current(r.question) != r.saw for read in [self.question_known(r.question)] if read != null]
++        code.concat(reads)
+     }
+ 
+     /// What `q` answered, newest first, as far back as its kept traces reach: the history `why` can say an answer from.

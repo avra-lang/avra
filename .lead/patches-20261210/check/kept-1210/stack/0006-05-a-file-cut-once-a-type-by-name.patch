@@ -1,0 +1,149 @@
+From e8703ca0bb674bc2f5f5b1ea3a8b9ffd80546690 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 15:41:05 -0800
+Subject: [PATCH 06/12] 05-a-file-cut-once-a-type-by-name
+
+---
+ packages/std-avra/src/generated.av | 47 ++++++++++++++++--------------
+ packages/std-avra/src/package.av   | 24 ++++++++++++---
+ packages/std-syntax/src/items.av   |  2 ++
+ 3 files changed, 47 insertions(+), 26 deletions(-)
+
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 8b02621a6c..7bd1a981a3 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -354,35 +354,38 @@ impl AvraPackage {
+         let tables = [self.name]
+             .concat([i!.package! for g in self.head(file) for i in [g.foreign_import()] if i != null])
+             .distinct()
+-            .map((p) -> AvraPackage { name: p }.written_types())
+-        let text_of = (n: string) -> tables.find_map(it.get(n))
++            .map((p) -> AvraPackage { name: p })
++        let text_of = (n: string) -> tables
++            .find_map((p) -> if p.written_types().has(n) { p.written_type(n) } else { null })
+         [t! for n in walked([name], (n) -> named_types(text_of(n)?.text ?? "")).keys() for t in [text_of(n)] if t != null]
+     }
+ 
+-    /// Each type or enum this package's written files declare, by name: its text, beside the module it is declared in. A
+-    /// companion is never read.
++    /// The file declaring each type or enum this package's written files declare, by name: the last where several do. It
++    /// stands where no such name comes or goes. A companion is never read.
+     @question
+-    fn written_types() -> Map<string, AvraSited> {
+-        mut out: Map<string, AvraSited> = {}
+-        for p in self.listed() {
+-            let text = self.text(p)
+-            for i in self.read(p).items {
+-                if declares_type(i.face.declared.kind) && i.face.declared.name != null {
+-                    out
+-                        .set(
+-                            i.face.declared.name!,
+-                            AvraSited {
+-                                text: text.substring(i.span.from, i.span.to),
+-                                home: self.declared_home(p),
+-                                keys: self.site_keys(p, text.substring(i.span.from, i.span.to)),
+-                            },
+-                        )
+-                }
+-            }
+-        }
++    fn written_types() -> Map<string, AvraSourceFile> {
++        mut out: Map<string, AvraSourceFile> = {}
++        for p in self.listed() { for n in self.types_named(p) { out.set(n, p) } }
+         out
+     }
+ 
++    /// The name of each type or enum the file `file` declares.
++    @question
++    fn types_named(file: AvraSourceFile) -> List<string> {
++        [i.face.declared.name! for i in self.read(file).items if declares_type(i.face.declared.kind) && i.face.declared.name != null]
++    }
++
++    /// The type or enum this package's written files declare as `name`: its text, beside the module it is declared in; none
++    /// where none does.
++    @question
++    fn written_type(name: string) -> AvraSited? {
++        let file? = self.written_types().get(name) else { return null }
++        let spans = [i.span for i in self.read(file).items if declares_type(i.face.declared.kind) && i.face.declared.name == name]
++        let at? = spans.last() else { return null }
++        let text = self.text(file).substring(at.from, at.to)
++        AvraSited { text: text, home: self.declared_home(file), keys: self.site_keys(file, text) }
++    }
++
+     /// Whether every generator the file `file` asks ran: its companion holds all its items declare beyond what they
+     /// spell.
+     fn all_made(file: AvraSourceFile) -> bool { self.made(file).all(it.ran()) }
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 6c566117e3..4c30535a39 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -11,6 +11,7 @@ use @std.syntax.{
+     SyntaxFloorParts,
+     SyntaxHead,
+     SyntaxMeant,
++    SyntaxItem,
+     SyntaxPiece,
+     SyntaxSpan,
+     SyntaxTree,
+@@ -439,10 +440,10 @@ impl AvraPackage {
+     /// whole as one where it cuts into no item.
+     fn item_texts(file: AvraSourceFile, words: List<string>) -> Map<int, string> {
+         let text = self.text(file)
+-        let pieces = self.pieces_with(file, words)
+-        if pieces.is_empty() { return {0: text} }
++        let cuts = self.cuts(file, words)
++        if cuts.is_empty() { return {0: text} }
+         mut out: Map<int, string> = {}
+-        for p in pieces { out.set(p.item.from, text.substring(p.item.from, p.item.to)) }
++        for c in cuts { out.set(c.from, text.substring(c.from, c.to)) }
+         out
+     }
+ 
+@@ -1164,7 +1165,22 @@ impl AvraPackage {
+ 
+     /// The file `file` cut into its items read with the block words `words`, each read by its own text.
+     fn pieces_with(file: AvraSourceFile, words: List<string>) -> List<SyntaxPiece> {
+-        AVRA.read_items(self.text(file), words, (t) -> self.item_tree(t, words))
++        let text = self.text(file)
++        self
++            .cuts(file, words)
++            .map(
++                (c) -> SyntaxPiece {
++                    item: c,
++                    tree: self.item_tree(text.substring(c.from, c.to), words),
++                },
++            )
++    }
++
++    /// Where each item of the file `file` stands, read with the block words `words`: the file cut once, whoever reads its
++    /// items.
++    @question
++    fn cuts(file: AvraSourceFile, words: List<string>) -> List<SyntaxItem> {
++        AVRA.read_items(self.text(file), words, (t) -> self.item_tree(t, words)).map(it.item)
+     }
+ 
+     /// What the file `file` does not read: its items' failures, where each stands in the file, one diagnostic for each
+diff --git a/packages/std-syntax/src/items.av b/packages/std-syntax/src/items.av
+index e6827334c2..42304bbb1b 100644
+--- a/packages/std-syntax/src/items.av
++++ b/packages/std-syntax/src/items.av
+@@ -1,6 +1,7 @@
+ //! A SOURCE CUT INTO ITS ITEMS: each line its layout keeps at bracket depth zero ends one, so an item is parsed, kept
+ //! and asked again apart from every other, and the source's tree is its items' trees joined. A language with no line
+ //! law is one item.
++use @std.engine.encoding.{Encoded}
+ use green.{SyntaxTree, cell}
+ use lexicon.{SyntaxLexed, SyntaxTokenId}
+ use parser.{SyntaxParser}
+@@ -9,6 +10,7 @@ use sparse.{SyntaxSparse}
+ /// An item of a source: the bytes from `from` to `to`, its leading trivia among them and what follows its last token on
+ /// its line, and the kind of the break that ends it — -1 where the source ends first. What stands after the last item's
+ /// break is no item's.
++@Encoded
+ export type SyntaxItem = { from: int, to: int, ended_by: SyntaxTokenId }
+ 
+ /// An item of a source and its tree, read from the item's bytes alone.
+-- 
+2.55.0
+

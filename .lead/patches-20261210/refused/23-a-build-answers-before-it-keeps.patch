@@ -1,0 +1,336 @@
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index bc6214f..a67d4a2 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -5,6 +5,7 @@
+ //! compiler refuses is built again a call at a time, so a refusal is only ever said of the asks making the call at fault.
+ //! A build stopped by anything else is no ask's fault: every ask it held stops alike. A tool stands in its maker's
+ //! process group, so what stops a build's group stops the tools it started.
++use @std.engine.heir.{KEPT_HERE}
+ use @std.avra.generated.{
+     AvraGeneratorAsk,
+     AvraGenerated,
+@@ -314,8 +315,14 @@ fn tool_ran(
+ fn untraced() -> Env { inherited().with_var(TRACE_SWITCH, TRACE_OFF) }
+ 
+ /// The environment the tool at `dir` is built in: its maker's own std root handed over, so a tool never guesses one from
+-/// where it stands.
+-fn tool_env(dir: string, std: string) -> Env { untraced().with_var("AVRA_CWD", dir).with_var(IN_TOOL, "1").with_var(STD_ROOT, std) }
++/// where it stands, and it keeps what it learned before it ends, since its maker may begin it again at once.
++fn tool_env(dir: string, std: string) -> Env {
++    untraced()
++        .with_var("AVRA_CWD", dir)
++        .with_var(IN_TOOL, "1")
++        .with_var(STD_ROOT, std)
++        .with_var(KEPT_HERE, "1")
++}
+ 
+ /// A package name as a manifest spells it: `@scope/name`.
+ fn spelled_package(dotted: string) -> string { dotted.replace(".", "/") }
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index ee3ed5d..539eb15 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -7,6 +7,7 @@ use @std.avra.generated.{generating, refusal_told}
+ use generators.{STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+ use @std.engine.frontier.{EngineStoodBack}
++use @std.engine.heir.{EngineKeeping}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{
+     EngineDiskStore,
+@@ -66,7 +67,11 @@ const BUILT: string = "build"
+ fn ran() -> int {
+     if argv().get(0) == COLLECT && argv().get(1) == COLLECT_TELL { return collection_told() }
+     if argv().get(0) == COLLECT { return collected(true, argv().get(1) == COLLECT_LESS) }
+-    if argv().get(0) == COLLECT_ASIDE { return collected(false) }
++    if argv().get(0) == COLLECT_ASIDE {
++        let of? = argv().get(1) else { return collected(false) }
++        let _ = keeping(of).awaited()
++        return collected(false)
++    }
+     if argv().get(0) == VERIFY { return verified() }
+     let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
+     let launched = spent_by_now()
+@@ -74,20 +79,24 @@ fn ran() -> int {
+     let words = argv().filter(it != TIME)
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
++    let mine = keeping(absolute(dir))
++    let unkept = mine.awaited()
++    if unkept != null { eprintln(not_kept(unkept!)) }
++    let awaited = spent_by_now()
++    times?.passed("the last build's keeping waited for", awaited.since(launched))
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+     if times != null {
+-        times!.passed("the store opened", spent_by_now().since(launched))
++        times!.passed("the store opened", spent_by_now().since(awaited))
+         in_force().on_event((e) -> times!.heard(e))
+     }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+     in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
+     let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
+-    in_force()
+-        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
++    in_force().step("what it learned left to be kept", () -> in_force().frontier_left(mine))
+     last_job_told()
+-    in_force().step("the store's clean-up started aside", () -> collect_aside())
++    in_force().step("the store's clean-up started aside", () -> collect_aside(absolute(dir)))
+     if times != null { eprintln(times!.told()) }
+     match answer {
+         .Ok(out) -> {
+@@ -215,6 +224,11 @@ fn verified() -> int {
+     if lost == 0 && absent == 0 { 0 } else { 1 }
+ }
+ 
++/// What a build of the package at `dir` learns, as it is kept.
++fn keeping(dir: string) -> EngineKeeping { EngineKeeping { store: machine_store(STORE), name: BUILT, root: dir } }
++
++fn not_kept(said: string) -> string { "what the last build learned was not kept whole, so some is worked out again: ${said}" }
++
+ /// What the store's last job aside said, told on this build's errors: a job that failed is heard by the next build.
+ fn last_job_told() {
+     let said = read_text(job_log()) catch ""
+@@ -282,11 +296,11 @@ const JOB_AWAITED: int = 6000
+ 
+ /// The store's own job started beside this build at the lowest priority, in a process group of its own that outlives
+ /// this one: never waited for, and a start the system refuses is no build's failure.
+-fn collect_aside() {
++fn collect_aside(program: string) {
+     let nice = tool("nice") catch { return }
+     let job = Command {
+         tool: nice,
+-        args: ["-n", "19", this_program().path, COLLECT_ASIDE],
++        args: ["-n", "19", this_program().path, COLLECT_ASIDE, program],
+         env: Env.Inherit([]),
+         streams: Streams.Inherited,
+     }
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 19fcf6d..3a7b90e 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -879,7 +879,7 @@ fn laid_of(root: EngineView) -> Result<EngineLaid, EngineBroken> {
+ 
+ /// The frontier `name` of the program at `root`: one store serves the machine, so each program keeps its own — the name
+ /// alone where no program is named.
+-fn frontier_named(name: string, root: string?) -> string {
++export fn frontier_named(name: string, root: string?) -> string {
+     let r? = root else { return name }
+     "${name} ${r}"
+ }
+diff --git a/packages/std-engine/src/heir.av b/packages/std-engine/src/heir.av
+new file mode 100644
+index 0000000..f702aae
+--- /dev/null
++++ b/packages/std-engine/src/heir.av
+@@ -0,0 +1,97 @@
++//! WHAT A BUILD LEARNED, KEPT AFTER IT ANSWERS: a process forked from it, its heir, keeps its frontier and ends, so whoever
++//! asked for the build waits for the answer alone. The heir holds a lock of the store, a file of the program's own in its `keeping`, for as long as it lives,
++//! taken before the fork, so the next build of that program waits for it and begins from what it kept. A frontier is
++//! named last, so one whose heir was ended part way is the one that stood before. What an heir says is written in that
++//! file, which the next build reads: one that kept all leaves it empty.
++use @std.engine.frontier.{frontier_named}
++use @std.engine.store.{EnginePath}
++use @std.io.{AppendFile, env, exists, make_dirs, opened_for_append, read_text, this_process}
++use @std.path.{dir_of}
++
++/// A program's keeping: the store it is kept in, and what its frontier is kept as.
++export type EngineKeeping = { store: EnginePath, name: string, root: string? }
++
++impl EngineKeeping {
++    /// The store's lock of this keeping: the file its heir holds while it lives and writes its words in.
++    fn file() -> string { "${self.store.of}/keeping/${hash(frontier_named(self.name, self.root).bytes()).spelled()}.lock" }
++
++    /// Waits until no heir keeps it, and what the last one said where it did not keep all.
++    fn awaited() -> string? {
++        let file = self.file()
++        if !exists(file) { return null }
++        let held? = opened_for_append(file).ok() else { return null }
++        let _ = held.awaited() catch 0
++        let said = (read_text(file) catch "").trim()
++        let _ = held.closed() catch 0
++        if said.is_empty() { null } else { said }
++    }
++
++    /// Its file, locked by this process alone; none where an heir keeps it now, or the disk refuses.
++    fn locked() -> AppendFile? {
++        let file = self.file()
++        let _ = make_dirs(dir_of(file)) catch { return null }
++        let held? = opened_for_append(file).ok() else { return null }
++        if held.locked() catch false { return held }
++        let _ = held.closed() catch 0
++        null
++    }
++
++    /// `keep` run by an heir: whether one took it, and nothing has run where none did.
++    fn left(keep: fn()) -> bool {
++        if keeps_itself() { return false }
++        let held? = self.locked() else { return false }
++        let forked = avra_cores_heir(1)
++        if forked == 0 {
++            self.kept_by_heir(keep)
++            let _ = avra_cores_heir_gone()
++        }
++        let _ = held.closed() catch 0
++        forked > 0
++    }
++
++    /// `keep` run in the heir, its file saying it did not end until it has, then only what it said meanwhile.
++    fn kept_by_heir(keep: fn()) {
++        let file = self.file()
++        let _ = avra_cores_stderr_to(file)
++        let began = unended(this_process())
++        eprintln(began)
++        keep()
++        let said = (read_text(file) catch "").replace(began, "").trim()
++        let _ = avra_cores_stderr_to(file)
++        if !said.is_empty() { eprintln(said) }
++    }
++}
++
++impl Engine {
++    /// `kept_frontier` by an heir, so this process ends without waiting for it; here, where this engine holds fewer than
++    /// `least` answers, or no heir can be forked.
++    fn frontier_left(keeping: EngineKeeping, least: int = HEIR_LEAST) {
++        let left = self.held.get().length >= least &&
++            keeping
++                .left(
++                    () -> {
++                        self.store.forked()
++                        self.kept_frontier(keeping.name, root: keeping.root)
++                    },
++                )
++        if !left { self.kept_frontier(keeping.name, root: keeping.root) }
++    }
++}
++
++/// How many answers an engine holds before an heir keeps them: one is kept in about 10 us, and a fork costs milliseconds.
++const HEIR_LEAST = 500
++
++/// The word that has a build keep what it learned before it ends: for who copies or clears the store after it.
++export const KEPT_HERE: string = "AVRA_KEPT_HERE"
++
++/// Whether this process keeps what it learned itself: asked to, or the first of a container, which nothing outlives.
++fn keeps_itself() -> bool {
++    // LICENSED input.asked: who keeps a frontier, never what an answer holds
++    env(KEPT_HERE) != null || this_process() == 1
++}
++
++fn unended(process: int) -> string { "process ${process} did not end keeping what the last build learned" }
++
++extern fn avra_cores_heir(quiet: int) -> int
++extern fn avra_cores_heir_gone() -> int
++extern fn avra_cores_stderr_to(path: string) -> int
+diff --git a/packages/std-engine/src/tests/heir/heir.av b/packages/std-engine/src/tests/heir/heir.av
+new file mode 100644
+index 0000000..24960c1
+--- /dev/null
++++ b/packages/std-engine/src/tests/heir/heir.av
+@@ -0,0 +1,94 @@
++// What a build learned, kept by an heir: the asker goes on at once, the next one waits and finds it held; an heir ended
++// part way leaves the frontier that stood before and is heard, and so is one that trapped.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
++use @std.engine.heir.{EngineKeeping}
++use @std.engine.store.{EnginePath, disk_store}
++use @std.io.{removed_tree, this_process}
++use @std.time.{ms, now_ms, sleep}
++
++@Encoded
++type Number = { n: int }
++
++fn square(n: int) -> EngineQuestion { EngineQuestion { query: "square", code: "1", arguments: Number { n: n }.saved() } }
++
++fn definitions() -> List<EngineDefinition> {
++    [
++        EngineDefinition {
++            query: "square",
++            code: "1",
++            input: false,
++            run: (_e, arguments) -> {
++                let n = Number.from_saved(arguments)!.n
++                Number { n: n * n }.saved()
++            },
++        },
++    ]
++}
++
++extern fn raise(signal: int) -> int
++extern fn avra_trap(message: string)
++
++once fn run_base() -> string { "/tmp/avra-engine-heir-${this_process()}-${now_ms()}" }
++
++fn opened(at: EnginePath) -> Engine { Engine.opened(disk_store(at), definitions()) }
++
++fn keeping(at: EnginePath) -> EngineKeeping { EngineKeeping { store: at, name: "built", root: null } }
++
++/// How many answers the frontier kept in `at` holds.
++fn held(at: EnginePath) -> int {
++    let e = opened(at)
++    e.resumed("built")
++    [n for n in 0..20 if e.held_answer(square(n).key()) != null].length
++}
++
++/// What is said once no heir keeps it, its process's number left out.
++fn heard(at: EnginePath) -> string {
++    let said = keeping(at).awaited() ?? "nothing"
++    if said.contains("did not end") && said.contains("wrecked") { "did not end, and its trap" } else { if said.contains("did not end") { "did not end" } else { said } }
++}
++
++let store = EnginePath("${run_base()}/store")
++let first = opened(store)
++for n in 0..5 { let _ = first.asked_hash(square(n)) }
++let began = now_ms()
++let left = keeping(store)
++    .left(
++        () -> {
++            first.store.forked()
++            sleep(ms(400))
++            first.kept_frontier("built")
++        },
++    )
++let went_on = now_ms() - began
++let said = heard(store)
++println(
++    "an heir took it: ${left}; the asker went on at once: ${went_on < 300}; the next waited: ${now_ms() - began >= 400}; said: ${said}; held: ${held(store)}",
++)
++
++let second = opened(store)
++second.resumed("built")
++for n in 5..9 { let _ = second.asked_hash(square(n)) }
++let half = keeping(store)
++    .left(
++        () -> {
++            second.store.forked()
++            let _ = second.store.kept(second.whole().saved())
++            let _ = raise(9)
++        },
++    )
++println("ended part way: ${half}; said: ${heard(store)}; held: ${held(store)}")
++
++let third = keeping(store).left(() -> avra_trap("wrecked"))
++println("trapped: ${third}; said: ${heard(store)}; held: ${held(store)}")
++
++let last = opened(store)
++last.resumed("built")
++for n in 9..12 { let _ = last.asked_hash(square(n)) }
++last.frontier_left(keeping(store), least: 0)
++println("kept whole again; said: ${heard(store)}; held: ${held(store)}")
++
++let lock = keeping(store).locked()!
++println("one heir at a time: ${!keeping(store).left(() -> {})}")
++let _ = lock.closed()
++let _ = removed_tree(run_base())
+diff --git a/packages/std-engine/src/tests/heir/heir.expected b/packages/std-engine/src/tests/heir/heir.expected
+new file mode 100644
+index 0000000..3aa1799
+--- /dev/null
++++ b/packages/std-engine/src/tests/heir/heir.expected
+@@ -0,0 +1,5 @@
++an heir took it: true; the asker went on at once: true; the next waited: true; said: nothing; held: 5
++ended part way: true; said: did not end; held: 5
++trapped: true; said: did not end, and its trap; held: 5
++kept whole again; said: nothing; held: 8
++one heir at a time: true

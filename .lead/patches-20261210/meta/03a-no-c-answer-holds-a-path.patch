@@ -1,0 +1,973 @@
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -170,8 +170,8 @@
+ 
+ /// The runtime's C, archived as every program links it.
+ fn runtime_archive() -> Result<string, string> {
+-    match runtime_c().library(CLinkage.Linked) {
+-        .Ok(lib) -> .Ok(lib.path),
++    match runtime_c().library_file(CLinkage.Linked) {
++        .Ok(file) -> .Ok(file),
+         .Err(e) -> .Err("the runtime's C did not build: ${e.describe().message}"),
+     }
+ }
+@@ -188,8 +188,8 @@
+         way: CWay { include: filled(p, "include")?, defines: filled(p, "defines")? },
+     }
+     if c.units().is_empty() { return .Ok([]) }
+-    match c.library(CLinkage.Linked) {
+-        .Ok(lib) -> .Ok([lib.path]),
++    match c.library_file(CLinkage.Linked) {
++        .Ok(file) -> .Ok([file]),
+         .Err(e) -> .Err("the C of `${p}` did not build: ${e.describe().message}"),
+     }
+ }
+@@ -260,8 +260,8 @@
+         name: RUNTIME,
+         way: CWay { include: ["."], bitcode: true, clang: joined_path(prefix, "bin/clang") },
+     }
+-    match c.unit(HOT_LEAVES_FILE).object() {
+-        .Ok(o) -> .Ok(o.path),
++    match c.unit(HOT_LEAVES_FILE).object_file() {
++        .Ok(file) -> .Ok(file),
+         .Err(e) -> .Err("the runtime's hot leaves did not build: ${e.describe().message}"),
+     }
+ }
+--- a/packages/std-avrac/src/compiler/item_c.av
++++ b/packages/std-avrac/src/compiler/item_c.av
+@@ -5,7 +5,7 @@
+ use core.{distinct, flatten, rt_sig_of}
+ use diagnostics.{Diag}
+ use compiler.store.cas.{machine_cache}
+-use @std.c.{BuildTarget, CDecl, CLibrary, CLinkage, CObject, CPackage, CRefusal, CWay}
++use @std.c.{BuildTarget, CDecl, CLinkage, CObject, CPackage, CRefusal, CWay}
+ use @std.engine.engine.{Engine, engine}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EnginePath, disk_store, unkept_writes}
+@@ -106,22 +106,19 @@
+     CRefusal,
+ > {
+     if package_extern_names(engine, package).names.all(platform_defines(it)) { return .Ok(null) }
+-    .Ok(library_path(c_library(engine, c_package(engine, package), CLinkage.Opened(words)))?)
++    .Ok(c_library_file(engine, c_package(engine, package), CLinkage.Opened(words))?)
+ }
+ 
+ /// The runtime a program for the build target links, as an archive.
+ export fn runtime_library(engine: QueryEngine, instruments: bool) -> Result<string, CRefusal> {
+-    library_path(c_library(engine, runtime_c(engine, instruments), CLinkage.Linked))
++    c_library_file(engine, runtime_c(engine, instruments), CLinkage.Linked)
+ }
+ 
+ /// The archive of `package`'s C a link in memory searches: a member is pulled only for a symbol nothing searched
+ /// before it answers, so the linking process's own copy of the same C stays the one.
+ export fn linked_library(engine: QueryEngine, package: string) -> Result<string, CRefusal> {
+-    library_path(c_library(engine, c_package(engine, package), CLinkage.Linked))
++    c_library_file(engine, c_package(engine, package), CLinkage.Linked)
+ }
+-
+-/// Where a library stands, or what was refused of it.
+-fn library_path(made: Result<CLibrary, CRefusal>) -> Result<string, CRefusal> { .Ok((made?).path) }
+ 
+ /// THE RUNTIME'S HOT LEAVES, as bitcode the backend carries to inline. BITCODE IS THE READER'S: the LLVM
+ /// this compiler is built on makes it, where that LLVM has a clang, since another's says what this one does
+@@ -143,8 +140,8 @@
+ /// embeds them goes without; why not, where they were refused.
+ fn hot_leaves(engine: QueryEngine) -> Result<string?, string> {
+     let leaves? = hot_leaves_c(engine) else { return .Ok(null) }
+-    match c_unit_object(engine, leaves, HOT_LEAVES_FILE) {
+-        .Ok(o) -> .Ok(o.path),
++    match c_unit_file(engine, leaves, HOT_LEAVES_FILE) {
++        .Ok(path) -> .Ok(path),
+         .Err(e) -> .Err(e.describe().message),
+     }
+ }
+@@ -283,9 +280,6 @@
+     if c.name == RUNTIME { c_world(program).runtime } else { package_lies(c.name) }
+ }
+ 
+-/// Where an object a compile made stands; absent where it was refused.
+-export fn made_path(r: Result<CObject, CRefusal>) -> string? { match r { .Ok(o) -> o.path, .Err(_) -> null } }
+-
+ /// The paths of `c`'s C files, in name order.
+ @input("link")
+ export fn c_files(program: QueryEngine, c: CPackage) -> List<string> {
+@@ -298,24 +292,24 @@
+     c_asking(program, c).answering(() -> c.objects())
+ }
+ 
+-/// The object of `c`'s file `path`, asked alone.
++/// Where each of `c`'s objects stands, the ones that were made.
+ @input("link")
+-export fn c_unit_object(program: QueryEngine, c: CPackage, path: string) -> Result<
+-    CObject,
+-    CRefusal,
+-> {
+-    c_asking(program, c).answering(() -> c.unit(path).object())
++export fn c_object_files(program: QueryEngine, c: CPackage) -> List<string> {
++    c_asking(program, c).answering(() -> c.object_files().filter_map(it catch null))
+ }
+ 
+-/// The library of `c` a link names or a run opens.
++/// Where the object of `c`'s file `path` stands, asked alone.
+ @input("link")
+-export fn c_library(program: QueryEngine, c: CPackage, linkage: CLinkage) -> Result<
+-    CLibrary,
+-    CRefusal,
+-> {
+-    c_asking(program, c).answering(() -> c.library(linkage))
++export fn c_unit_file(program: QueryEngine, c: CPackage, path: string) -> Result<string, CRefusal> {
++    c_asking(program, c).answering(() -> c.unit(path).object_file())
+ }
+ 
++/// Where the library of `c` a link names or a run opens stands.
++@input("link")
++export fn c_library_file(program: QueryEngine, c: CPackage, linkage: CLinkage) -> Result<string, CRefusal> {
++    c_asking(program, c).answering(() -> c.library_file(linkage))
++}
++
+ /// Every name `c` defines for another to use; absent where nothing here reads an object.
+ @input("link")
+ export fn c_defines(program: QueryEngine, c: CPackage) -> List<string>? {
+--- a/packages/std-avrac/src/compiler/item_links.av
++++ b/packages/std-avrac/src/compiler/item_links.av
+@@ -84,4 +84,4 @@
+ }
+ 
+ /// The objects of `package`'s own C.
+-fn c_object_words(engine: QueryEngine, package: string) -> List<string> { c_objects(engine, c_package(engine, package)).filter_map(made_path) }
++fn c_object_words(engine: QueryEngine, package: string) -> List<string> { c_object_files(engine, c_package(engine, package)) }
+--- a/packages/std-build/src/front.av
++++ b/packages/std-build/src/front.av
+@@ -1,6 +1,7 @@
+ //! THE BRIDGE TO THE FRONT END, until the front end stands on this engine: what reads and lowers a program, and what its
+ //! link names, asked of whoever opens the build. The CLI answers it with the compiler's own front end.
+ use @std.avrac.compiler.lower.{Lowered}
++use @std.c.{CLibrary, CPackage}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.files.{EngineLocation}
+ 
+@@ -38,11 +39,15 @@
+ /// A group's code as the back end emits it: a program whose bodies at `at` are the group's, every other declared.
+ export type BuildGroupCode = { lowered: Lowered, at: List<int> }
+ 
+-/// What a program links beside its objects: the linker, the words before the objects, the words after, the runtime; and
+-/// the archives of its packages' C, which a link in memory searches (the words name the C for the system linker).
++/// What a program links beside its objects: the linker, the words before the objects, what each package links, the words
++/// after those, and the runtime's C. It names C by its package and never by a file, which a link asks for as it runs.
+ @Encoded
+-export type BuildLinkPlan = { linker: string, head: List<string>, words: List<string>, runtime: string, c_archives: List<string> }
++export type BuildLinkPlan = { linker: string, head: List<string>, packages: List<BuildPackageLinked>, words: List<string>, runtime: CPackage }
+ 
++/// What a package links: its words, its C, and the archive of it; none where it has no C.
++@Encoded
++export type BuildPackageLinked = { words: List<string>, c: CPackage, archive: CLibrary? }
++
+ /// The front end a build asks.
+ export ctx front: dyn BuildFront = unfronted()
+ 
+--- a/packages/std-build/src/link.av
++++ b/packages/std-build/src/link.av
+@@ -3,7 +3,7 @@
+ use @std.avrac.compiler.backend.{not_closed, program_closed}
+ use @std.avrac.compiler.lower.{Lowered}
+ use @std.engine.derivation.{EngineDerivation}
+-use @std.engine.engine.{EngineDefinition, engine}
++use @std.engine.engine.{EngineDefinition, asked_while_lost, engine}
+ use @std.engine.marks.{definitions, question}
+ use @std.engine.drafts.{draft_of}
+ use @std.engine.hash.{EngineHash}
+@@ -32,16 +32,13 @@
+     /// didn't move is the file it was; what the store could not hold, where it could not.
+     fn objects() -> Result<List<string>, BuildRefusal> {
+         .Ok(
+-            [placed_at(self.object(BuildGroup(g))?, "group ${g}'s object")? for g in 0..self.group_total()],
++            [placed_at(() -> self.object(BuildGroup(g)), "group ${g}'s object")? for g in 0..self.group_total()],
+         )
+     }
+ 
+     /// The archives a run in memory searches for what its objects leave undefined, after the process that runs it: its
+     /// packages' C, then the runtime.
+-    fn archives() -> List<string> {
+-        let plan = entry_planned(self)
+-        plan.c_archives.concat([plan.runtime])
+-    }
++    fn archives() -> List<string> { answered(() -> entry_planned(self).archives()) }
+ 
+     /// The binary this build makes, written to `out`, its derivation beside it as `<out>.provenance`: the proof anyone
+     /// re-derives it by; what the linker refused, where it did.
+@@ -68,8 +65,8 @@
+         let words = plan
+             .head
+             .concat(objects)
+-            .concat(plan.words)
+-            .concat([plan.runtime, "-lm", "-o", out])
++            .concat(plan.words_after()?)
++            .concat(["-lm", "-o", out])
+         let ran = match (cmd(tool_at(plan.linker, plan.linker), words) with { env: inherited() })
+             .outcome() {
+             .Ok(o) -> o,
+@@ -82,13 +79,25 @@
+     }
+ }
+ 
+-/// Where the blob `h` stands as a file; why it stands in none, naming `what` it is.
+-fn placed_at(h: EngineHash, what: string) -> Result<string, BuildRefusal> {
++/// Where the blob `named` answers stands as a file, made again where the store had lost it; why it stands in none, naming
++/// `what` it is.
++fn placed_at(named: fn() -> Result<EngineHash, BuildRefusal>, what: string) -> Result<string, BuildRefusal> {
++    match asked_while_lost(() -> stood(named(), what), (why) -> why is .Unheld) {
++        .Ok(path) -> .Ok(path),
++        .Err(why) -> .Err(this_run_only(why)),
++    }
++}
++
++/// Where the blob `named`, which is `what`, stands as a file.
++fn stood(named: Result<EngineHash, BuildRefusal>, what: string) -> Result<string, BuildRefusal> { placed(named?, what) }
++
++/// Where the store stands the blob `h`, which is `what`.
++fn placed(h: EngineHash, what: string) -> Result<string, BuildRefusal> {
+     match ctx.engine.placed(h) {
+         .At(at) -> .Ok(at.of),
+-        .Unheld -> .Err(this_run_only(BuildRefusal.Unheld(what))),
+-        .Unwritten -> .Err(this_run_only(BuildRefusal.Unplaced(what))),
+-        .Unleased(why) -> .Err(this_run_only(BuildRefusal.Unleased(what, why))),
++        .Unheld -> .Err(BuildRefusal.Unheld(what)),
++        .Unwritten -> .Err(BuildRefusal.Unplaced(what)),
++        .Unleased(why) -> .Err(BuildRefusal.Unleased(what, why)),
+     }
+ }
+ 
+--- a/packages/std-build/src/object.av
++++ b/packages/std-build/src/object.av
+@@ -71,12 +71,15 @@
+ 
+ /// What the program `b` builds links beside its objects: its first entry's. The build's first check (`refused`) heard the
+ /// front first, so a refusal here is the front answering otherwise, and the build stops.
+-fn entry_planned(b: Build) -> BuildLinkPlan {
+-    match link_plan(b.entries[0], b.target, b.profile) {
+-        .Ok(p) -> p,
++fn entry_planned(b: Build) -> BuildLinkPlan { answered(() -> link_plan(b.entries[0], b.target, b.profile)) }
++
++/// What `asked` answers; the build stops, in the refusal's words, where it is refused.
++fn answered<T>(asked: fn() -> Result<T, BuildRefusal>) -> T {
++    match asked() {
++        .Ok(t) -> t,
+         .Err(r) -> {
+             avra_trap(r.words())
+-            entry_planned(b)
++            answered(asked)
+         },
+     }
+ }
+--- a/packages/std-build/src/plan.av
++++ b/packages/std-build/src/plan.av
+@@ -6,7 +6,7 @@
+ use @std.avrac.compiler.backend.{host_kept_words, units_kept}
+ use @std.avrac.compiler.host.{read_manifest}
+ use @std.avrac.diagnostics.{new_source_file, rendered_among}
+-use @std.c.{BuildTarget, CLinkage, CPackage, CRefusal, CWay}
++use @std.c.{BuildTarget, CLibrary, CLinkage, CPackage, CRefusal, CWay}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+ use @std.engine.marks.{input, question}
+@@ -44,23 +44,40 @@
+         .Err(why) -> { fail BuildRefusal.Plan(why) },
+     }
+     let links = [package_link(p, p == l.root, target) for p in l.packages]
+-    let made = [c_made(p, links[i].way) for i, p in l.packages]
+     let instruments = package_link(l.root, true, target).instruments
+     let runtime = runtime_c(target, instruments)
+     if runtime.units().is_empty() { fail BuildRefusal.Plan(runtime_nowhere()) }
++    let _ = c_stood(runtime.library(CLinkage.Linked))?
+     .Ok(
+         BuildLinkPlan {
+             linker: l.linker,
+             head: native_link_head(links.any(it.names_symbols), l.ld, [], PROGRAM).concat(units_kept()),
+-            words: [w for i, k in links for w in k.words.concat(made[i])]
+-                .concat(stack_words(profile))
+-                .concat(pool_words(instruments)),
+-            runtime: archived(runtime)?,
+-            c_archives: [archived(CPackage { name: p, way: links[i].way })? for i, p in l.packages if has_c(p, links[i].way)],
++            packages: [package_linked(links[i], CPackage { name: p, way: links[i].way })? for i, p in l.packages],
++            words: stack_words(profile).concat(pool_words(instruments)),
++            runtime: runtime,
+         },
+     )
+ }
+ 
++/// What a package links: the words of `link`, and its C `c`.
++fn package_linked(link: BuildPackageLink, c: CPackage) -> Result<BuildPackageLinked, BuildRefusal> {
++    let archive: CLibrary? = if c.units().is_empty() { null } else { c_stood(c.library(CLinkage.Linked))? }
++    .Ok(BuildPackageLinked { words: link.words, c: c, archive: archive })
++}
++
++impl BuildLinkPlan {
++    /// The words after the program's objects: each package's and its C's objects, then the plan's own, the runtime last.
++    fn words_after() -> Result<List<string>, BuildRefusal> {
++        let packages = [w for p in self.packages for w in p.words.concat([c_stood(f)? for f in p.c.object_files()])]
++        .Ok(packages.concat(self.words).concat([archive_file(self.runtime)?]))
++    }
++
++    /// The archives a run in memory searches: its packages' C, then the runtime.
++    fn archives() -> Result<List<string>, BuildRefusal> {
++        .Ok([archive_file(c)? for c in [p.c for p in self.packages if p.archive != null].concat([self.runtime])])
++    }
++}
++
+ /// What the manifest of the package `p` says of a program that reaches it, built for `target` — `root` where it is
+ /// the program's own, whose raw words it links too: none where it has no manifest.
+ @question
+@@ -105,16 +122,13 @@
+ /// none otherwise.
+ fn pool_words(instruments: bool) -> List<string> { if instruments { host_kept_words(["avra_pool_linked"]) } else { [] } }
+ 
+-/// Whether the package `p` has C of its own: a file of it, compiled or refused.
+-fn has_c(p: string, way: CWay) -> bool { !CPackage { name: p, way: way }.units().is_empty() }
++/// Where the archive of `c` stands.
++fn archive_file(c: CPackage) -> Result<string, BuildRefusal> { c_stood(c.library_file(CLinkage.Linked)) }
+ 
+-/// The objects of the package `p`'s own C, compiled `way`.
+-fn c_made(p: string, way: CWay) -> List<string> { CPackage { name: p, way: way }.made().map(it.path) }
+-
+-/// The archive of `c`; what was refused, said, and asked again the next run.
+-fn archived(c: CPackage) -> Result<string, BuildRefusal> {
+-    match c.library(CLinkage.Linked) {
+-        .Ok(lib) -> .Ok(lib.path),
++/// What C answered; what was refused, said, and asked again the next run.
++fn c_stood<T>(made: Result<T, CRefusal>) -> Result<T, BuildRefusal> {
++    match made {
++        .Ok(t) -> .Ok(t),
+         .Err(e) -> .Err(this_run_only(c_said(e))),
+     }
+ }
+--- a/packages/std-build/src/test.av
++++ b/packages/std-build/src/test.av
+@@ -2,7 +2,7 @@
+ //! IR, so a file whose reach didn't move is read back and its cases never run, and an edit runs the files it reaches.
+ //! The reach is read off the IR's own calls, never off the imports.
+ use @std.avrac.compiler.lower.{Body, Lowered}
+-use @std.avrac.core.{symbols_of}
++use @std.avrac.core.{some_list, symbols_of}
+ use @std.build.front.{front}
+ use @std.engine.encoding.{Encoded, writer}
+ use @std.engine.engine.{engine}
+@@ -43,7 +43,7 @@
+     @input
+     fn reach() -> string {
+         let l = entry_lowered(self.build)
+-        let c = entry_planned(self.build).c_archives
++        let c = [a.digest() for p in entry_planned(self.build).packages for a in some_list(p.archive)]
+         let bodies = reached(l, self.owned_by())
+         let _ = write_text(
+             "${build_dir(self.build)}/reach-${self.file.path.replace("/", "-")}.prints",
+--- a/packages/std-build/src/tests/build_spec.av
++++ b/packages/std-build/src/tests/build_spec.av
+@@ -6,8 +6,10 @@
+ use @std.build.front.{BuildFront, BuildGroupCode, BuildOutline, front}
+ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+-use @std.engine.hash.{hash}
+-use @std.engine.store.{memory_store}
++use @std.engine.hash.{EngineHash, hash}
++use @std.io.{env, exists, make_dirs, removed_tree, this_process}
++use @std.path.{joined_path}
++use @std.engine.store.{EnginePath, disk_store, memory_store}
+ use @std.test.{facts, same}
+ use actions.{BuildAction, BuildObservation, observation}
+ use build.{Build, BuildProfile}
+@@ -99,12 +101,33 @@
+     given "a store that holds no such blob" {
+         ctx engine = Engine.opened(memory_store(), build_definitions())
+         then "placing it is refused, naming what it is" {
+-            match placed_at(hash("pear".bytes()), "group 0's object") {
++            match placed_at(() -> .Ok(hash("pear".bytes())), "group 0's object") {
+                 .Ok(_) -> false,
+                 .Err(r) -> r == BuildRefusal.Unheld("group 0's object"),
+             }
+         }
+     }
++    given "a store whose file of a blob is gone" {
++        let at = joined_path(env("TMPDIR") ?? "/tmp", "avra_build_lost.${this_process()}")
++        let _ = make_dirs(at)
++        defer { let _ = removed_tree(at) }
++        ctx engine = Engine.opened(disk_store(EnginePath(at)), build_definitions())
++        let wide = ["pear" for _i in 0..40000].join(" ").bytes()
++        then "placing it asks for it again, once, and places what is made" {
++            let asks = Cell.new(0)
++            let made = () -> {
++                asks.set(asks.get() + 1)
++                let h: Result<EngineHash, BuildRefusal> = if asks.get() == 1 { .Ok(hash(wide)) } else { .Ok(ctx.engine.kept(wide)) }
++                h
++            }
++            let _ = ctx.engine.kept(wide)
++            let _ = removed_tree("${at}/blobs/${hash(wide).spelled()}")
++            match placed_at(made, "group 0's object") {
++                .Ok(path) -> facts({ "asked twice": asks.get() == 2, "it stands": exists(path) }),
++                .Err(_) -> facts({ "placed": false }),
++            }
++        }
++    }
+ }
+ 
+ /// A front whose program links the packages `@w/app` and `@w/lib`, saying nothing of its link but that.
+--- a/packages/std-c/src/draft.av
++++ b/packages/std-c/src/draft.av
+@@ -1,32 +1,28 @@
+-//! WHAT CLANG WRITES, KEPT: an object or a library, a blob of the engine's store placed as a file of its own.
+-use @std.engine.engine.{in_force}
+-use @std.engine.hash.{EngineHash, hash_of_words}
++//! WHAT CLANG WRITES, KEPT: an object or a library, a blob of the engine's store. An answer names the blob and never a
++//! file: where it stands is asked of the store as a tool is about to read it.
++use @std.engine.engine.{asked_while_lost, in_force}
++use @std.engine.hash.{EngineHash}
+ use @std.io.{remove, text_at}
+ use refusal.{CRefusal}
+ 
+-/// A blob the store keeps and where it stands as a file: what an object and a library are.
+-export type CKept = { path: string, blob: EngineHash }
+-
+-/// The draft at `draft` kept in the engine's store and placed, the draft gone.
+-export fn kept_draft(draft: string) -> Result<CKept, CRefusal> {
++/// The draft at `draft` kept in the engine's store, the draft gone.
++export fn kept_draft(draft: string) -> Result<EngineHash, CRefusal> {
+     let blob? = in_force().kept_draft(draft) else { fail CRefusal.Unplaced(draft) }
+-    placed(blob)
++    .Ok(blob)
+ }
+ 
+-/// The blob of the words `high` and `low` where the store places it: one gone is placed again.
+-export fn placed_again(high: int, low: int) -> Result<CKept, CRefusal> { placed(hash_of_words(high, low)) }
+-
+-/// What `asked` answers, asked again once where the store lost the blob it names: missing it let its answer go, so the
+-/// second ask makes it again.
+-export fn asked_while_lost<T>(asked: fn() -> Result<T, CRefusal>) -> Result<T, CRefusal> {
+-    let first = asked()
+-    match first { .Err(.Unheld(_)) -> asked(), rest -> first }
++/// Where the blob `named` answers stands as a file of its own, made again where the store had lost it.
++export fn file_of(named: fn() -> Result<EngineHash, CRefusal>) -> Result<string, CRefusal> {
++    asked_while_lost(() -> stood(named()), (why) -> why is .Unheld)
+ }
+ 
++/// Where the blob `named` stands as a file of its own.
++fn stood(named: Result<EngineHash, CRefusal>) -> Result<string, CRefusal> { placed(named?) }
++
+ /// The blob `blob` placed as a file of its own; refused where the store holds no such blob or cannot write its file.
+-fn placed(blob: EngineHash) -> Result<CKept, CRefusal> {
++fn placed(blob: EngineHash) -> Result<string, CRefusal> {
+     match in_force().placed(blob) {
+-        .At(at) -> .Ok(CKept { path: at.of, blob: blob }),
++        .At(at) -> .Ok(at.of),
+         .Unheld -> .Err(CRefusal.Unheld(blob.spelled())),
+         .Unwritten -> .Err(CRefusal.Unplaced(blob.spelled())),
+         .Unleased(why) -> .Err(CRefusal.Unleased(blob.spelled(), why)),
+--- a/packages/std-c/src/library.av
++++ b/packages/std-c/src/library.av
+@@ -1,16 +1,17 @@
+ //! OBJECTS TO WHAT A PROGRAM USES: an archive its link pulls from, or a library a run opens. Either is a question of
+-//! the engine, kept by the objects it is made of, and a blob of its store, so the same objects make one blob on every
+-//! checkout.
++//! the engine that reads each unit's object, and a blob of its store, so it is kept while no object moves and the same
++//! objects make one blob on every checkout.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine, not_kept}
++use @std.engine.hash.{EngineHash, hash_of_words}
+ use @std.engine.marks.{question}
+ use @std.meta.{sealed}
+ use @std.program.saved_derive.{Saved}
+ use clang.{Ask, Clang}
+-use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again}
++use draft.{dropped, file_of, kept_draft}
+ use @std.engine.drafts.{draft_of}
+-use object.{CObject, standing_paths}
+ use refusal.{CRefusal}
++use unit.{CUnit}
+ use way.{CWay}
+ 
+ /// What a program does with a library.
+@@ -24,51 +25,45 @@
+     Opened(words: List<string>)
+ }
+ 
+-/// A library of C: where the file a link names or a run opens stands, and the blob it is in the engine's store. Sealed,
+-/// so one is made of objects alone.
++/// A library of C: the blob it is in the engine's store. Sealed, so one is made of objects alone.
+ @sealed
+ @Encoded
+ @Saved
+-export type CLibrary = { path: string, high: int, low: int }
++export type CLibrary = { high: int, low: int }
+ 
++impl CLibrary {
++    /// The blob it is.
++    fn blob() -> EngineHash { hash_of_words(self.high, self.low) }
++
++    /// What it is made of, as one digest: its blob's name.
++    fn digest() -> string { self.blob().spelled() }
++}
++
+ impl CLinkage {
+     /// What its file's name ends in.
+     fn suffix(apple: bool) -> string { match self { .Linked -> ".a", .Opened(_) -> if apple { ".dylib" } else { ".so" } } }
+ }
+ 
+-/// The library of `objects`, its file standing: one gone is placed again from its blob, and one
+-/// the store lost made again.
+-export fn library_of(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
+-    CLibrary,
+-    CRefusal,
+-> {
+-    asked_while_lost(() -> library_standing(objects, linkage, way))
++/// Where the library of the objects of `units` stands as a file: made again where the store had lost it.
++export fn library_file_of(units: List<CUnit>, linkage: CLinkage, way: CWay) -> Result<string, CRefusal> {
++    file_of(() -> blob_of(library_of(units, linkage, way)))
+ }
+ 
+-/// The library of `objects` as a kept answer names it, placed: refused where the store lost it, and then let go.
+-fn library_standing(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
+-    CLibrary,
+-    CRefusal,
+-> {
+-    let made = library_made(objects, linkage, way)?
+-    library(placed_again(made.high, made.low)?)
+-}
++/// The blob of what a package's units were gathered into.
++fn blob_of(made: Result<CLibrary, CRefusal>) -> Result<EngineHash, CRefusal> { .Ok((made?).blob()) }
+ 
+-/// The library a kept blob is.
+-fn library(k: CKept) -> CLibrary { CLibrary { path: k.path, high: k.blob.high, low: k.blob.low } }
+-
+-/// A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
++/// The library of the objects of `units`. A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
+ @question
+-fn library_made(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<CLibrary, CRefusal> {
+-    let made = linked(objects, linkage, way)
++export fn library_of(units: List<CUnit>, linkage: CLinkage, way: CWay) -> Result<CLibrary, CRefusal> {
++    let made = linked(units, linkage, way)
+     if made is .Err { not_kept() }
+     made
+ }
+ 
+-/// The library of `objects` made, kept in the store.
+-fn linked(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<CLibrary, CRefusal> {
++/// The library of the objects of `units` made, kept in the store.
++fn linked(units: List<CUnit>, linkage: CLinkage, way: CWay) -> Result<CLibrary, CRefusal> {
+     let clang = Clang.found(way)?
+-    let paths = standing_paths(objects)?
++    let paths = [u.object_file()? for u in units]
+     let draft = draft_of("library${linkage.suffix(clang.apple)}")
+     let why = match linkage {
+         .Linked -> clang.archived(paths, draft),
+@@ -84,7 +79,8 @@
+         dropped(draft)
+         fail why!
+     }
+-    library(kept_draft(draft)?)
++    let blob = kept_draft(draft)?
++    CLibrary { high: blob.high, low: blob.low }
+ }
+ 
+ /// The words that make a library a run opens.
+--- a/packages/std-c/src/object.av
++++ b/packages/std-c/src/object.av
+@@ -11,18 +11,18 @@
+ use @std.program.saved_derive.{Saved}
+ use clang.{Ask, Clang, Said}
+ use @std.process.at_once.{processes_at_once}
+-use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again, taken_text}
++use draft.{dropped, file_of, kept_draft, taken_text}
+ use @std.engine.drafts.{draft_of}
+ use named.{before, located, named_by_rule, rooted}
+ use refusal.{CRefusal, refused}
+ use unit.{CUnit}
+ 
+-/// What a unit compiles to: where its object stands, and the blob it is in the engine's store. Sealed, so one comes
+-/// from a compile and from nowhere else.
++/// What a unit compiles to: the blob it is in the engine's store. Sealed, so one comes from a compile and from nowhere
++/// else.
+ @sealed
+ @Encoded
+ @Saved
+-export type CObject = { path: string, high: int, low: int }
++export type CObject = { high: int, low: int }
+ 
+ impl CObject {
+     /// The blob it is.
+@@ -33,25 +33,16 @@
+ }
+ 
+ impl CUnit {
+-    /// What it compiles to, its object standing: one whose blob the store lost was let go as it was missed, so asked again
+-    /// it is compiled again.
+-    fn object() -> Result<CObject, CRefusal> {
+-        asked_while_lost(() -> standing(unit_object(self)))
+-    }
+-}
++    /// What it compiles to.
++    fn object() -> Result<CObject, CRefusal> { unit_object(self) }
+ 
+-/// The object a compile answered, standing: one gone is placed again from its blob.
+-export fn standing(made: Result<CObject, CRefusal>) -> Result<CObject, CRefusal> {
+-    let o = made?
+-    object_of(placed_again(o.high, o.low)?)
++    /// Where its object stands as a file, for a tool that reads files: compiled again where the store had lost it.
++    fn object_file() -> Result<string, CRefusal> { file_of(() -> blob_of(self.object())) }
+ }
+ 
+-/// Where each of `objects` stands, placed now: a path an object was answered with may name a file gone since.
+-export fn standing_paths(objects: List<CObject>) -> Result<List<string>, CRefusal> { .Ok([(placed_again(o.high, o.low)?).path for o in objects]) }
++/// The blob of what a unit compiled to.
++fn blob_of(made: Result<CObject, CRefusal>) -> Result<EngineHash, CRefusal> { .Ok((made?).blob()) }
+ 
+-/// The object a kept blob is.
+-fn object_of(k: CKept) -> CObject { CObject { path: k.path, high: k.blob.high, low: k.blob.low } }
+-
+ /// A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
+ @question
+ fn unit_object(unit: CUnit) -> Result<CObject, CRefusal> {
+@@ -83,9 +74,9 @@
+         dropped(draft)
+         fail fault!
+     }
+-    let object = object_of(kept_draft(draft)?)
++    let blob = kept_draft(draft)?
+     unit.read(root, named_by_rule(rule!).map(rooted(root, it)))
+-    object
++    CObject { high: blob.high, low: blob.low }
+ }
+ 
+ /// Why a compile made no object: what clang refused or did not finish, else no rule written; none where it made one.
+--- a/packages/std-c/src/package.av
++++ b/packages/std-c/src/package.av
+@@ -5,7 +5,7 @@
+ use @std.hash.{blake3_hex}
+ use @std.path.{joined_path}
+ use @std.program.saved_derive.{Saved}
+-use library.{CLibrary, CLinkage, library_of}
++use library.{CLibrary, CLinkage, library_file_of, library_of}
+ use object.{CObject, objects_of}
+ use refusal.{CRefusal}
+ use symbols.{defined_by}
+@@ -61,8 +61,11 @@
+         objects_of(self.units())
+     }
+ 
+-    /// The objects that were made.
+-    fn made() -> List<CObject> { [o for r in self.objects() for o in made_of(r)] }
++    /// Where each of its objects stands as a file, for a tool that reads files, or what was refused.
++    fn object_files() -> List<Result<string, CRefusal>> {
++        let _ = self.objects()
++        self.units().map(it.object_file())
++    }
+ 
+     /// What was refused.
+     fn refusals() -> List<CRefusal> { [e for r in self.objects() for e in refusal_of(r)] }
+@@ -72,21 +75,31 @@
+ 
+     /// What a link names of it, or a run opens; refused where it holds no C file.
+     fn library(linkage: CLinkage) -> Result<CLibrary, CRefusal> {
++        library_of(self.compiled()?, linkage, self.way)
++    }
++
++    /// Where that library stands as a file.
++    fn library_file(linkage: CLinkage) -> Result<string, CRefusal> {
++        library_file_of(self.compiled()?, linkage, self.way)
++    }
++
++    /// Its units, each compiled; refused where one is, or where it holds no C file.
++    fn compiled() -> Result<List<CUnit>, CRefusal> {
+         let empty = self.unfilled()
+         if empty != null { fail empty! }
+-        let objects = [o? for o in self.objects()]
+-        library_of(objects, linkage, self.way)
++        let refused? = self.refusals().first() else { return .Ok(self.units()) }
++        fail refused
+     }
+ 
+     /// Every name it defines for another to use; absent where nothing here reads an object.
+-    fn defines() -> List<string>? { defined_by(self.made(), self.way) }
++    fn defines() -> List<string>? {
++        let objects = self.objects()
++        defined_by([u for i, u in self.units() if objects[i] is .Ok], self.way)
++    }
+ }
+ 
+ /// The parts as one digest, each folded first, so where one ends and the next begins is part of it.
+ fn digest_of(parts: List<string>) -> string { blake3_hex([blake3_hex(p.bytes()) for p in parts].join("").bytes()) }
+ 
+-/// The object a compile made, as a list of none or one.
+-fn made_of(r: Result<CObject, CRefusal>) -> List<CObject> { match r { .Ok(o) -> [o], .Err(_) -> [] } }
+-
+ /// What a compile refused, as a list of none or one.
+ fn refusal_of(r: Result<CObject, CRefusal>) -> List<CRefusal> { match r { .Ok(_) -> [], .Err(e) -> [e] } }
+--- a/packages/std-c/src/symbols.av
++++ b/packages/std-c/src/symbols.av
+@@ -3,31 +3,31 @@
+ use @std.engine.marks.{question}
+ use @std.process.{cmd, tool}
+ use clang.{Clang}
+-use object.{CObject, standing_paths}
++use unit.{CUnit}
+ use way.{CWay}
+ 
+-/// Every name `objects` define for another to use; absent where nothing here reads an object.
+-export fn defined_by(objects: List<CObject>, way: CWay) -> List<string>? {
+-    if objects.is_empty() { return [] }
+-    names_defined(objects, way)
++/// Every name the objects of `units` define for another to use; absent where nothing here reads an object.
++export fn defined_by(units: List<CUnit>, way: CWay) -> List<string>? {
++    if units.is_empty() { return [] }
++    names_defined(units, way)
+ }
+ 
+-/// The names `objects` define, as `nm` says them; the objects' names are what they are made of. Absent where it reads
+-/// none, which is never kept: an `nm` that comes to stand is nothing this read.
++/// The names the objects of `units` define, as `nm` says them. Absent where it reads none, which is never kept: an `nm`
++/// that comes to stand is nothing this read.
+ @question
+-fn names_defined(objects: List<CObject>, way: CWay) -> List<string>? {
++fn names_defined(units: List<CUnit>, way: CWay) -> List<string>? {
+     let clang = Clang.found(way) catch _e -> { return null }
+-    let said? = symbols_said(objects) else {
++    let said? = symbols_said(units) else {
+         not_kept()
+         return null
+     }
+     [n for line in said.split("\n") for n in defined_on(line, clang.apple)]
+ }
+ 
+-/// `nm` run over `objects`.
+-fn symbols_said(objects: List<CObject>) -> string? {
++/// `nm` run over the objects of `units`.
++fn symbols_said(units: List<CUnit>) -> string? {
+     let nm = match tool("nm") { .Ok(t) -> t, .Err(_) -> { return null } }
+-    let paths = standing_paths(objects) catch _e -> { return null }
++    let paths = [p for u in units for p in [u.object_file() catch _e -> { return null }]]
+     // LICENSED input.tool_run: the symbols of objects named by everything they are made of
+     match (cmd(nm, ["-g"].concat(paths)) with { max_capture: 67108864 }).outcome() {
+         .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null },
+--- a/packages/std-c/src/tests/clang_spec.av
++++ b/packages/std-c/src/tests/clang_spec.av
+@@ -58,12 +58,12 @@
+             "#include \"h.h\"\nconst char* where(void) { return __FILE__; }\nconst char* there(void) { return HERE; }\n",
+         )
+         p.c("src/c/h.h", "#define HERE __FILE__\n")
+-        let path = p.built().made.first()?.path ?? ""
++        let path = p.built().made.first() ?? ""
+         path != "" && !(ran("strings", ["-a", path]) ?? p.at).contains(p.at)
+     }
+     then "bitcode is bitcode" {
+         let p = of("bitcode", "int f(int x) { return x; }\n")
+-        let path = p.built_as(p.way() with { bitcode: true }).made.first()?.path ?? ""
++        let path = p.built_as(p.way() with { bitcode: true }).made.first() ?? ""
+         (ran("file", [path]) ?? "").contains("bitcode")
+     }
+     then "each fault is said, its notes its own" {
+--- a/packages/std-c/src/tests/library_spec.av
++++ b/packages/std-c/src/tests/library_spec.av
+@@ -1,7 +1,7 @@
+ // What a package's objects make: an archive a link pulls from, a library a run opens, the names they define.
+ use @std.engine.engine.{engine}
+-use library.{CLinkage, library_of}
+-use @std.io.{text_at}
++use library.{CLinkage, library_file_of}
++use @std.io.{exists, text_at}
+ use @std.test.{facts}
+ use tests.support.{Place, ran, real}
+ 
+@@ -21,7 +21,7 @@
+ /// made.
+ fn library(p: Place, linkage: CLinkage, root: string = "") -> string {
+     ctx engine = p.engine(root)
+-    match p.package(p.way()).library(linkage) { .Ok(l) -> l.path, .Err(_) -> "" }
++    p.package(p.way()).library_file(linkage) catch ""
+ }
+ 
+ /// The names the package defines, asked by one process; absent where nothing read an object.
+@@ -93,10 +93,7 @@
+             let p = two("lost")
+             p.c("src/c/wide.c", wide("wide", 100000))
+             ctx engine = p.engine()
+-            let asked = () -> match p.package(p.way()).library(CLinkage.Linked) {
+-                .Ok(l) -> l.path,
+-                .Err(e) -> e.describe().message,
+-            }
++            let asked = () -> p.package(p.way()).library_file(CLinkage.Linked) catch e -> e.describe().message
+             let first = asked()
+             let was = sum(first)
+             files_gone(first)
+@@ -108,16 +105,13 @@
+                 },
+             )
+         }
+-        then "its blob lost, it is made again of objects whose files went too" {
++        then "its blob lost, and every object's, it is made again of units compiled again" {
+             let p = two("lost_after")
+-            p.c("src/c/a_half.c", wide("a_half", 40000))
+-            p.c("src/c/b_half.c", wide("b_half", 40000))
++            p.c("src/c/a_half.c", wide("a_half", 100000))
++            p.c("src/c/b_half.c", wide("b_half", 100000))
+             ctx engine = p.engine()
+-            let objects = p.package(p.way()).made()
+-            let asked = () -> match library_of(objects, CLinkage.Linked, p.way()) {
+-                .Ok(l) -> l.path,
+-                .Err(e) -> e.describe().message,
+-            }
++            let units = p.package(p.way()).units()
++            let asked = () -> library_file_of(units, CLinkage.Linked, p.way()) catch e -> e.describe().message
+             let first = asked()
+             let was = sum(first)
+             files_gone(first)
+@@ -129,7 +123,16 @@
+                 },
+             )
+         }
++        then "its objects' blobs lost before it is first asked, it is made of objects compiled again" {
++            let p = two("lost_before")
++            p.c("src/c/wide.c", wide("wide", 100000))
++            ctx engine = p.engine()
++            let object = p.package(p.way()).unit("src/c/wide.c").object_file() catch ""
++            files_gone(object)
++            exists(p.package(p.way()).library_file(CLinkage.Linked) catch "") && object != ""
++        }
+         then "of C that does not compile, there is none" {
++
+             let p = two("none")
+             p.c("src/c/b.c", "int g(int x) { return x * ; }\n")
+             library(p, CLinkage.Linked) == ""
+@@ -154,6 +157,14 @@
+         }
+     }
+     given "the names a package defines" {
++        then "are read of an object compiled again where its blob was lost" {
++            let p = real("names_lost")
++            p.c("src/c/wide.c", wide("wide", 100000))
++            ctx engine = p.engine()
++            let object = p.package(p.way()).unit("src/c/wide.c").object_file() catch ""
++            files_gone(object)
++            p.package(p.way()).defines() == ["wide"] && object != ""
++        }
+         then "are its functions and its data, as C spells them" {
+             let names = defines(two("names")) ?? []
+             ["f", "g", "uses", "data"].all((n) -> names.contains(n))
+--- a/packages/std-c/src/tests/object_spec.av
++++ b/packages/std-c/src/tests/object_spec.av
+@@ -39,7 +39,7 @@
+ fn apart(p: Place, a: CWay, b: CWay) -> bool { p.built_as(a).compiled == 1 && p.built_as(b).compiled == 1 }
+ 
+ /// The first object's path; "" where none was made.
+-fn object(b: Built) -> string { b.made.first()?.path ?? "" }
++fn object(b: Built) -> string { b.made.first() ?? "" }
+ 
+ /// The first message of what was refused; "" where nothing was.
+ fn said(b: Built) -> string {
+@@ -451,7 +451,7 @@
+     ctx.engine.place("", "${p.at}/p")
+     p
+         .counted(
+-            [CUnit { file: EnginePlace.Machine.at("${p.at}/p/src/c/a.c"), way: p.way() }.object()],
++            [CUnit { file: EnginePlace.Machine.at("${p.at}/p/src/c/a.c"), way: p.way() }.object_file()],
+             p.compiles(),
+         )
+ }
+--- a/packages/std-c/src/tests/support/place.av
++++ b/packages/std-c/src/tests/support/place.av
+@@ -11,7 +11,6 @@
+ use @std.engine.engine.{Engine, engine}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EnginePath, disk_store}
+-use object.{CObject}
+ use package.{CPackage}
+ use refusal.{CRefusal}
+ use way.{CWay}
+@@ -19,8 +18,8 @@
+ /// A case's own directory: its package, its store and its clang.
+ export type Place = { at: string, clang: string = "" }
+ 
+-/// What one process made of the package: its objects, its refusals, and how many files clang compiled.
+-export type Built = { made: List<CObject>, refusals: List<CRefusal>, compiled: int }
++/// What one process made of the package: where its objects stand, its refusals, and how many files clang compiled.
++export type Built = { made: List<string>, refusals: List<CRefusal>, compiled: int }
+ 
+ /// Where this run's places stand; what a run that has ended left is let go.
+ once fn run_base() -> string {
+@@ -123,7 +122,7 @@
+     fn built_as(way: CWay, root: string = "") -> Built {
+         let before = self.compiles()
+         ctx engine = self.engine(root)
+-        self.counted(self.package(way).objects(), before)
++        self.counted(self.package(way).object_files(), before)
+     }
+ 
+     /// What one process makes of the package.
+@@ -134,18 +133,18 @@
+         let before = self.compiles()
+         ctx engine = self.engine()
+         let _ = self.package(self.way()).objects()
+-        self.counted(self.package(self.way()).objects(), before)
++        self.counted(self.package(self.way()).object_files(), before)
+     }
+ 
+     /// What one process makes of one file of the package, asked for alone.
+     fn unit_built(path: string) -> Built {
+         let before = self.compiles()
+         ctx engine = self.engine()
+-        self.counted([self.package(self.way()).unit(path).object()], before)
++        self.counted([self.package(self.way()).unit(path).object_file()], before)
+     }
+ 
+     /// What `objects` made and refused, and how many files clang compiled since it had compiled `before`.
+-    fn counted(objects: List<Result<CObject, CRefusal>>, before: int) -> Built {
++    fn counted(objects: List<Result<string, CRefusal>>, before: int) -> Built {
+         Built {
+             made: [o for r in objects for o in made_of(r)],
+             refusals: [e for r in objects for e in refused_of(r)],
+@@ -160,7 +159,7 @@
+     }
+ 
+     /// What the fake clang made: the words and lines of each object, in order.
+-    fn holds(b: Built) -> string { b.made.map(text_at(it.path) ?? "<gone>").join("|").replace("\n", " ").trim() }
++    fn holds(b: Built) -> string { b.made.map(text_at(it) ?? "<gone>").join("|").replace("\n", " ").trim() }
+ 
+     /// What the package answers, its files linked into a program that prints `f(21)`: "" where it does not
+     /// build.
+@@ -170,17 +169,17 @@
+                 "main.c",
+                 "#include <stdio.h>\nint f(int);\nint main(void) { printf(\"%d\", f(21)); return 0; }\n",
+             )
+-        let words = b.made.map(it.path).concat(["${self.at}/main.c", "-w", "-o", "${self.at}/main"])
++        let words = b.made.concat(["${self.at}/main.c", "-w", "-o", "${self.at}/main"])
+         if ran("clang", words) == null { return "" }
+         ran("${self.at}/main", []) ?? ""
+     }
+ }
+ 
+-/// The object a compile made, as a list of none or one.
+-fn made_of(r: Result<CObject, CRefusal>) -> List<CObject> { match r { .Ok(o) -> [o], .Err(_) -> [] } }
++/// Where the object a compile made stands, as a list of none or one.
++fn made_of(r: Result<string, CRefusal>) -> List<string> { match r { .Ok(o) -> [o], .Err(_) -> [] } }
+ 
+ /// What a compile refused, as a list of none or one.
+-fn refused_of(r: Result<CObject, CRefusal>) -> List<CRefusal> { match r { .Ok(_) -> [], .Err(e) -> [e] } }
++fn refused_of(r: Result<string, CRefusal>) -> List<CRefusal> { match r { .Ok(_) -> [], .Err(e) -> [e] } }
+ 
+ /// What a tool printed; absent where it refused or did not run.
+ export fn ran(name: string, words: List<string>) -> string? {
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -1106,6 +1106,16 @@
+ 
+ /// What the question being worked out answers is this run's alone, asked again by the next (`Engine.not_kept`).
+ export fn not_kept() { in_force().not_kept() }
++
++/// What `asked` answers, asked again once where its refusal is one `lost` takes: the store had lost a blob an answer
++/// names, and missing it let that answer go, so asked again it is made again.
++export fn asked_while_lost<T, E>(asked: fn() -> Result<T, E>, lost: fn(E) -> bool) -> Result<T, E> {
++    let first = asked()
++    match first {
++        .Err(why) -> if lost(why) { asked() } else { first },
++        .Ok(_) -> first,
++    }
++}
+ 
+ /// The engines in this process that read through another or are read through, by id: held until each is closed, so no
+ /// engine holds another and two that read through each other are no cycle.

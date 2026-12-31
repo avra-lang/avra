@@ -1,0 +1,1816 @@
+avra3 test: the new compiler runs its own packages' tests. DRAFT, 15:51.
+Base: ~/.avra/train at 79bb6b7, then check/01, 02, 03, 03b (as of 14:55), 04, 05, 06, 07.
+Built or checked here: NEVER. CHECK says this cut of check/01-07 does not compile (names declared twice); rebase onto its new cut before any proof.
+
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index bc43d77..27ae73a 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -2,7 +2,6 @@
+ //! link does — the manifests, each unit's object, the C beside the program, the runtime, the words and the libraries they
+ //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
+ //! replaced or written over is linked again.
+-use @std.avra.items.{AvraPackageFile}
+ use @std.avra.package.{AvraPackage, MANIFEST, parts_at}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+@@ -16,7 +15,7 @@ use @std.path.{joined_path}
+ use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+ use @std.toml.{TomlValue, parse_toml}
+-use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, unit_object}
++use objects.{ImageParts, ImageUnit, home_objects, objects_ahead, program_entry, unit_object}
+ 
+ /// Why a program has no image.
+ @Encoded
+@@ -36,31 +35,31 @@ impl ImageRefusal {
+     fn refused() -> string? { match self { .Refused(said) -> said, .Stopped(_) -> null } }
+ }
+ 
+-/// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
+-/// them, and the packages it stands in, whose C it links. Each file's units are a question of their own.
+-@Encoded
+-@Saved
+-type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<string> }
+-
+ /// THE IMAGE of the program the package `package` names, and where it stands: linked beside there and moved over it, so a
+ /// binary standing there is replaced, never written through.
+ @question
+ export fn image(package: string) -> Result<EngineLocation, ImageRefusal> { stop_unkept(linked(package)) }
+ 
+-/// What a link of `package`'s program reads, apart from its objects: an edit inside a body moves none of it.
++/// What a link of the program whose entry is the file `entry` of `package` reads, apart from its objects: an edit inside
++/// a body moves none of it.
+ @question
+-fn image_parts(package: string) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package)) }
++export fn image_parts(package: string, entry: string) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package, entry)) }
++
++/// The file the program `package`'s manifest names begins at.
++fn own_program(package: string) -> Result<string, ImageRefusal> {
++    let entry? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
++    .Ok(entry)
++}
+ 
+ /// `made`, asked again the next run where it is a stop: what would lift one is nothing it read.
+-fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
++export fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
+     let stops = match made { .Ok(_) -> false, .Err(why) -> why.refused() == null }
+     if stops { not_kept() }
+     made
+ }
+ 
+-fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
++fn parts_made(package: string, entry: string) -> Result<ImageParts, ImageRefusal> {
+     let me = AvraPackage { name: package }
+-    let entry? = manifest_text(package, "bin", "path") else { fail ImageRefusal.Stopped("`${package}` names no `[bin] path`") }
+     // what generators make is worked out at once; the program reads each answer it needs of it
+     in_force()
+         .vouched(
+@@ -75,7 +74,7 @@ fn parts_made(package: string) -> Result<ImageParts, ImageRefusal> {
+     if !r.stands {
+         fail ImageRefusal
+             .Stopped(
+-                "internal compiler error: `${package}` reaches what does not stand, and nothing says why",
++                "internal compiler error: `${entry}` of `${package}` reaches what does not stand, and nothing says why",
+             )
+     }
+     ImageParts { entry: entry, homes: r.homes.map(it.home), packages: r.packages }
+@@ -86,31 +85,52 @@ fn linked_units(package: string, parts: ImageParts) -> Result<List<ImageUnit>, s
+     in_force()
+         .vouched(
+             () -> {
+-                objects_ahead(package, parts.entry, parts.homes)
++                objects_ahead(package, [parts])
+                 true
+             },
+         )
+-    let entry = ProgramUnit { package: package, entry: parts.entry, at: null }
++    let entry = program_entry(package, parts.entry)
+     .Ok(
+         [u for h in parts.homes for u in home_objects(package, parts.entry, h)?]
+             .concat([ImageUnit { name: entry.name(), object: unit_object(entry)? }]),
+     )
+ }
+ 
++/// What the program of `parts` in `package` is linked from: the object of each of its units, and the words after them.
++export fn link_sources(package: string, parts: ImageParts) -> Result<ImageSources, ImageRefusal> {
++    .Ok(
++        ImageSources {
++            units: as_stop(linked_units(package, parts))?,
++            words: as_stop(link_words(package, parts.packages))?,
++        },
++    )
++}
++
++/// What an image is linked from, whole: its units, each by its object, and the words after them.
++@Encoded
++@Saved
++export type ImageSources = { units: List<ImageUnit>, words: List<string> }
++
++impl ImageSources {
++    /// The image at `out` linked from these.
++    fn linked_to(out: string) -> Result<string, string> { link(out, objects_placed(self.units)?, self.words) }
++}
++
+ /// `r`, its failure a stop.
+-fn stopped<T>(r: Result<T, string>) -> Result<T, ImageRefusal> { match r { .Ok(t) -> .Ok(t), .Err(why) -> .Err(ImageRefusal.Stopped(why)) } }
++export fn as_stop<T>(r: Result<T, string>) -> Result<T, ImageRefusal> { match r { .Ok(t) -> .Ok(t), .Err(why) -> .Err(ImageRefusal.Stopped(why)) } }
+ 
+ /// `package`'s program linked from its parts, each package's C and words, and the runtime.
+ fn linked(package: string) -> Result<EngineLocation, ImageRefusal> {
+-    let parts = image_parts(package)?
++    let entry = own_program(package)?
++    let parts = image_parts(package, entry)?
+     let build = EnginePlace.Package(package).at(BUILD)
+     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
+     let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
+     let out = joined_path(dir, package)
+     // an object the store lost is let go with the answers that named it, so asked again the units are made again
+-    let units = stopped(linked_units(package, parts))?
+-    let objects = objects_placed(units) catch { stopped(objects_placed(stopped(linked_units(package, image_parts(package)?))?))? }
+-    let _ = stopped(link(out, objects, stopped(link_words(package, parts.packages))?))?
++    let units = as_stop(linked_units(package, parts))?
++    let objects = objects_placed(units) catch { as_stop(objects_placed(as_stop(linked_units(package, image_parts(package, entry)?))?))? }
++    let _ = as_stop(link(out, objects, as_stop(link_words(package, parts.packages))?))?
+     let _ = write_text("${out}.units", units_listed(units)) catch { fail ImageRefusal.Stopped("`${out}.units` could not be written") }
+     let at = EnginePlace.Package(package).at(joined_path(BUILD, package))
+     in_force().left(at)
+@@ -123,7 +143,7 @@ fn objects_placed(units: List<ImageUnit>) -> Result<List<string>, string> { .Ok(
+ /// The program's units but its entry, a line each, in the order it reaches them: what a build says it linked.
+ fn units_listed(units: List<ImageUnit>) -> string { units.take(units.length - 1).map(it.name + "\n").join("") }
+ 
+-/// Where a package's image stands, below where it lies.
++/// Where a package's images stand, below where it lies.
+ const BUILD: string = "build"
+ 
+ /// The binary at `out` linked from `objects`, then `words`: what a link is, whole.
+@@ -182,7 +202,7 @@ export const RUNTIME: string = "@avra/runtime"
+ fn runtime_c() -> CPackage { CPackage { name: RUNTIME, way: CWay { include: ["."] }, directories: ["", "host"] } }
+ 
+ /// The archive of the package `p`'s own C, where it has any.
+-fn archive(p: string) -> Result<List<string>, string> {
++export fn archive(p: string) -> Result<List<string>, string> {
+     let c = CPackage {
+         name: p,
+         way: CWay { include: filled(p, "include")?, defines: filled(p, "defines")? },
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 23bb373..e3249a1 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -1,5 +1,7 @@
+ //! `avra3 <package> [--time] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
+ //! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
++//! `avra3 test [package] [word]` — that package's tests made and run, else those of the one here: every one, or those that
++//! go by the word.
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+ use @std.avra.types.{PRELUDE}
+@@ -10,20 +12,21 @@ use @std.engine.frontier.{EngineCompaction, EngineStoodBack}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+-use @std.io.{env, read_text}
++use @std.io.{env, exists, read_text}
+ use image.{RUNTIME, image}
+ use check.{CHECK, CheckAsk}
+-use @std.path.{joined_path}
++use @std.path.{joined_path, normalized}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+ use @std.process.spent.{spent_by_now}
++use @std.test.{Plain}
+ use @std.time.{secs, sleep}
++use tested.{TEST, tests_held}
+ use times.{BuildTimes}
+ 
+ /// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
+ /// make, as its companion reads.
+ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+-    let me = standing(dir, std)?
+-    in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
++    let me = placed(dir, std)?
+     if shown != null { return .Ok(made_shown(shown!)) }
+     match image(me.name) {
+         .Ok(at) -> .Ok(in_force().on_disk(at)!),
+@@ -34,6 +37,12 @@ fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
+     }
+ }
+ 
++/// The package at `dir` and each it reaches placed, and the runtime every program links.
++fn placed(dir: string, std: string) -> Result<AvraPackage, string> {
++    in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
++    standing(dir, std)
++}
++
+ /// What the annotations of the file `file`, written `<package>/<path>`, make: its companions' text, as one.
+ fn made_shown(file: string) -> string {
+     let at = file.index_of("/")
+@@ -59,6 +68,7 @@ fn ran() -> int {
+     if argv().get(0) == VERIFY { return verified() }
+     let words = argv().filter(it != TIME)
+     if words.get(0) == CHECK { return checked(words.drop(1)) }
++    if words.get(0) == TEST { return tested(words.drop(1)) }
+     // LICENSED compiler.setting_read_by_hand: the shim's word for where the caller stands, no setting
+     let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
+     let std = env(STD_ROOT) ?? joined_path(dir, "..")
+@@ -104,6 +114,29 @@ fn over_store<T>(dir: string, std: string, kept: string, asked: fn() -> T) -> T
+     answer
+ }
+ 
++/// The tests the words `words` after `test` name made and run — a package's directory, else the one here, then what its
++/// tests go by: their status.
++fn tested(words: List<string>) -> int {
++    // LICENSED compiler.setting_read_by_hand: the shim's word for where the caller stands, no setting
++    let here = env("AVRA_CWD") ?? env("PWD") ?? "."
++    let of = words.take(1).filter((w) -> exists(joined_path(joined_path(here, w), MANIFEST)))
++    let dir = if of.is_empty() { here } else { normalized(joined_path(here, of[0])) }
++    let word = words.drop(of.length).first() ?? ""
++    let std = env(STD_ROOT) ?? joined_path(dir, "..")
++    over_store(
++        dir,
++        std,
++        TEST,
++        () -> {
++            let p = placed(dir, std) catch e -> {
++                eprintln(e)
++                return 1
++            }
++            if tests_held(p, word, std, Plain { by: "avra3", of: of.first() ?? "" }) { 0 } else { 1 }
++        },
++    )
++}
++
+ /// The package the words `words` after `check` name judged: its status.
+ fn checked(words: List<string>) -> int {
+     // LICENSED compiler.setting_read_by_hand: the shim's word for where the caller stands, no setting
+diff --git a/packages/avra3/src/objects.av b/packages/avra3/src/objects.av
+index d367000..2f81950 100644
+--- a/packages/avra3/src/objects.av
++++ b/packages/avra3/src/objects.av
+@@ -2,7 +2,7 @@
+ //! small body it carries to inline, and the face of every unit those name — so an edit emits what it moved. The object
+ //! itself is found by its bitcode, so a unit that emits alike, in this program or another, is compiled once.
+ use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
+-use @std.avra.items.{AvraPackageFile}
++use @std.avra.items.{AvraHome, AvraPackageFile}
+ use @std.avra.package.{AvraPackage}
+ use @std.avra.reached.{AvraUnitAt}
+ use @std.c.{BuildTarget}
+@@ -56,17 +56,36 @@ impl UnitObject {
+     }
+ }
+ 
++/// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
++/// them, and the packages it stands in, whose C it links. Each file's units are a question of their own.
++@Encoded
++@Saved
++export type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<string> }
++
+ /// A unit as a link reads it: its name and its object.
+ @Encoded
+ @Saved
+ export type ImageUnit = { name: string, object: UnitObject }
+ 
+-/// A unit of the program whose entry is the file `entry` of the package `package`: the entry itself where `at` is none.
++/// Which unit of a program one is: the top level of the file `path` it begins at, or one that reaches.
++@Encoded
++enum ProgramUnitWhich {
++    Entry(path: string)
++    Reached(at: AvraUnitAt)
++}
++
++/// A fn's code hash, which a whole program answers, by the fn's name.
++@Encoded
++type ProgramHash = { of: string, hash: string }
++
++/// A unit of every program at `home`: named by no entry, so what those
++/// programs share is made once for them all. Each code hash its code holds a place for moves with the program that
++/// reaches it, so it is said here, and a unit that asks one is a unit a program.
+ @Encoded
+-export type ProgramUnit = { package: string, entry: string, at: AvraUnitAt? }
++export type ProgramUnit = { home: AvraHome, which: ProgramUnitWhich, hashes: List<ProgramHash> }
+ 
+ /// A unit as its callers read it: its name, its layouts, whether it writes no cell, and whether it is small enough to
+-/// ride along where it is called.
++/// ride along where it is called: never one that asks a code hash, which no caller says.
+ @Encoded
+ type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool }
+ 
+@@ -74,17 +93,18 @@ type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: boo
+ type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
+ 
+ impl ProgramUnit {
+-    /// The unit `at` of the same program.
+-    fn beside(at: AvraUnitAt) -> ProgramUnit { self with { at: at } }
++    /// The unit `at` of the same programs, as its callers read it: the code hashes it asks left out.
++    fn beside(at: AvraUnitAt) -> ProgramUnit { self with { which: .Reached(at), hashes: [] } }
+ 
+-    /// Its code.
++    /// Its code: each code hash it asks answered, where they are said.
+     fn code() -> UnitCode {
+-        let p = AvraPackage { name: self.package }
+-        let r = if self.at == null { p.entry_read(self.entry) } else { p.unit_read(self.entry, self.at!) }
+-        UnitCode {
+-            unit: r.unit.hashes_answered((t) -> p.code_hashed(self.entry, t)),
+-            named: r.named,
++        let p = AvraPackage { name: self.home.package }
++        let r = match self.which {
++            .Entry(path) -> p.entry_read(path),
++            .Reached(at) -> p.unit_read(self.home, at),
+         }
++        let unit = if self.hashes.is_empty() { r.unit } else { r.unit.hashes_answered((t) -> self.hashes.find(it.of == t)!.hash) }
++        UnitCode { unit: unit, named: r.named }
+     }
+ 
+     /// Its code, read through its print: code that came out alike is the same read.
+@@ -94,7 +114,22 @@ impl ProgramUnit {
+     }
+ 
+     /// What a link knows it by.
+-    fn name() -> string { if self.at == null { ENTRY } else { unit_face(self).name } }
++    fn name() -> string { match self.which { .Entry(_) -> ENTRY, .Reached(at) -> unit_face(self.beside(at)).name } }
++}
++
++/// The entry of the program at `path` of `package`, as a unit of it.
++export fn program_entry(package: string, path: string) -> ProgramUnit {
++    program_unit(package, path, .Entry(path), AvraPackage { name: package }.entry_calls(path).hashed)
++}
++
++/// The unit `which` of the program at `path` of `package`, its code asking the hash of each of `hashed`.
++fn program_unit(package: string, path: string, which: ProgramUnitWhich, hashed: List<string>) -> ProgramUnit {
++    let p = AvraPackage { name: package }
++    ProgramUnit {
++        home: p.home_at(path),
++        which: which,
++        hashes: [ProgramHash { of: t, hash: p.code_hashed(path, t) } for t in hashed],
++    }
+ }
+ 
+ /// What a program's entry is emitted and linked as.
+@@ -124,7 +159,7 @@ fn unit_face(u: ProgramUnit) -> UnitFace {
+         seats: unit.seats,
+         answer: unit.answer,
+         still: writes_no_cell(unit.layouts, unit.ins),
+-        rides: unit.ins.length <= CARRIED_SIZE,
++        rides: unit.relocations.is_empty() && unit.ins.length <= CARRIED_SIZE,
+     }
+ }
+ 
+@@ -143,15 +178,14 @@ export fn home_objects(package: string, entry: string, home: AvraPackageFile) ->
+ 
+ /// The units of the file `home` that program links, in order.
+ fn units_in(package: string, entry: string, home: AvraPackageFile) -> List<ProgramUnit> {
+-    [ProgramUnit { package: package, entry: entry, at: at } for at in AvraPackage { name: package }.reached_in(entry, home)]
++    [program_unit(package, entry, .Reached(u.at), u.hashed) for u in AvraPackage { name: package }.reached_in(entry, home)]
+ }
+ 
+-/// The objects of the files `homes` of that program worked out at once: of a file an edit may have moved, each that does
+-/// not stand. A file is never asked whether it stands, which would make its objects here, one after another.
+-export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageFile>) {
+-    let open = homes.filter((h) -> !in_force().held_here(home_objects_question(package, entry, h)))
+-    let units = [u for h in open for u in units_in(package, entry, h)]
+-        .concat([ProgramUnit { package: package, entry: entry, at: null }])
++/// The objects of `programs`, each of `package`, worked out at once: of a file an edit may have moved, each that does not
++/// stand, a unit once for all. A file is never asked whether it stands, which would make its objects here, one after another.
++export fn objects_ahead(package: string, programs: List<ImageParts>) {
++    let units = [u for p in programs for h in p.homes if !in_force().held_here(home_objects_question(package, p.entry, h)) for u in units_in(package, p.entry, h)]
++        .concat(programs.map((p) -> program_entry(package, p.entry)))
+     in_force().worked_ahead(units.map((u) -> unit_object_question(u)), processes_at_once())
+ }
+ 
+@@ -160,6 +194,7 @@ export fn objects_ahead(package: string, entry: string, homes: List<AvraPackageF
+ export fn unit_object(u: ProgramUnit) -> Result<UnitObject, string> {
+     let _ = emission()
+     let m = module_of(u)
++    if m.unanswered { fail unkept(hash_unsaid(u.name())) }
+     let draft = draft_of("unit.bc")
+     let failure = emit_bitcode(
+         m.lowered,
+@@ -191,8 +226,8 @@ fn unkept(why: string) -> string {
+ }
+ 
+ /// A unit's module as the back end reads it: its own body, the bodies it carries, and every other it names by its face
+-/// alone; which of them it defines, and where those it carries stand.
+-type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
++/// alone; which of them it defines, where those it carries stand, and whether a body of it still asks a code hash.
++type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int>, unanswered: bool }
+ 
+ fn module_of(u: ProgramUnit) -> UnitModule {
+     let own = u.heard()
+@@ -203,7 +238,7 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+     for b in bodies { stubs.set(b.name, b) }
+     let known = stubs.length
+     for c in codes { for n, at in c.named { if !stubs.has(n) { stubs.set(n, stub_of(unit_face(u.beside(at)))) } } }
+-    let entry = u.at == null
++    let entry = u.which is .Entry
+     let nothing = Body { name: ENTRY, gives: null, ins: [] }
+     let placed = memory(
+         Lowered {
+@@ -218,6 +253,7 @@ fn module_of(u: ProgramUnit) -> UnitModule {
+         lowered: placed with { fns: placed.fns.concat(stubs.values().drop(known)) },
+         owned: if entry { Owned.At([], true) } else { Owned.At([0], false) },
+         carried: [first + i for i in 0..carried.length],
++        unanswered: codes.any(!it.unit.relocations.is_empty()),
+     }
+ }
+ 
+@@ -302,3 +338,7 @@ fn bitcode_at(print: UnitPrint) -> string {
+     let _ = make_dirs(dir)
+     joined_path(dir, "${hash_of_words(print.high, print.low).spelled()}.${this_process()}.bc")
+ }
++
++// ── voices ──
++
++fn hash_unsaid(name: string) -> string { "internal compiler error: `${name}` asks a code hash, and nothing says it" }
+diff --git a/packages/avra3/src/tested.av b/packages/avra3/src/tested.av
+new file mode 100644
+index 0000000..4dfda2f
+--- /dev/null
++++ b/packages/avra3/src/tested.av
+@@ -0,0 +1,234 @@
++//! A PACKAGE'S TESTS, RUN: each test's program made as any image is, run in a process of its own from its package's
++//! root, and what it comes to told — a file of specs by its cases, a program by the proof beside it. What a package's
++//! tests share is made once for them all. A run is one question, named by all its image is linked from and reading each
++//! file the program looked at: a test nothing of which moved is read back, never run.
++use @std.avra.cases.{AvraCaseAt}
++use @std.avra.generated.{generating}
++use @std.avra.package.{AvraPackage}
++use @std.avra.tested.{AvraHeldTest}
++use @std.engine.drafts.{draft_of}
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{EngineQuestion, in_force, not_kept}
++use @std.engine.files.{EngineLocation, EnginePlace, file_standing}
++use @std.engine.hash.{hash}
++use @std.engine.marks.{question}
++use @std.io.{make_dirs, read_text, removed_tree}
++use @std.native.{host_kept_words}
++use @std.path.{joined_path}
++use @std.process.at_once.{processes_at_once}
++use @std.program.saved_derive.{Saved}
++use @std.test.{Child, End, Outcome, Place, ProgramRun, Total, Verdict, View}
++use @std.time.{now_ns}
++use generators.{runner}
++use image.{
++    ImageRefusal,
++    ImageSources,
++    archive,
++    as_stop,
++    image_parts,
++    image_parts_question,
++    link_sources,
++    stop_unkept,
++}
++use objects.{objects_ahead}
++
++/// The word that asks for a package's tests.
++export const TEST: string = "test"
++
++/// How long a test may tell nothing before it is stopped, in microseconds.
++const LIMIT: int = 120000000
++
++/// What a test's run left: how it ended, in words and as a status, what it told, what it printed, and what it wrote to
++/// its standard error.
++@Encoded
++@Saved
++type TestRun = { ended: string, status: int, told: string, said: string, errs: string }
++
++/// All the image of the test at `path` of `package` is linked from, the notes of what it looks at among it.
++@question
++fn test_sources(package: string, path: string) -> Result<ImageSources, ImageRefusal> { stop_unkept(sources_made(package, path)) }
++
++fn sources_made(package: string, path: string) -> Result<ImageSources, ImageRefusal> {
++    let own = link_sources(package, image_parts(package, path)?)?
++    let notes = host_kept_words([NOTES]).concat(as_stop(archive(TESTS_C))?)
++    .Ok(own with { words: own.words.concat(notes) })
++}
++
++/// The package whose C notes each file a test looks at, and what links it into a program that names nothing of it.
++const TESTS_C: string = "@std.test"
++
++const NOTES: string = "avra_test_notes_reads"
++
++/// The test at `path` of `package` by all its image is linked from, as one hash: what names its run.
++@question
++fn test_print(package: string, path: string) -> Result<string, ImageRefusal> {
++    let sources = test_sources(package, path)?
++    .Ok(hash(sources.saved()).spelled())
++}
++
++/// What running the test at `path` of `package` from its package's root comes to, its image what `print` names; each file
++/// it looked at is read, so the answer holds while they stand. One a signal or the clock stopped is run the next time.
++@question
++fn test_run(package: string, path: string, print: string) -> Result<TestRun, ImageRefusal> {
++    // an image stands for its run alone: a package of sixty tests would leave sixty
++    let dir = draft_of("test")
++    let ran = stop_unkept(run_in(dir, package, path))
++    let _ = removed_tree(dir)
++    ran
++}
++
++/// The test at `path` of `package` linked in the directory `dir` and run.
++fn run_in(dir: string, package: string, path: string) -> Result<TestRun, ImageRefusal> {
++    let root? = in_force().on_disk(EnginePlace.Package(package).at("")) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
++    let _ = make_dirs(dir) catch { fail ImageRefusal.Stopped("`${dir}` could not be made") }
++    // the run is named by these, so what they are made of is no part of what it reads
++    let sources = in_force().vouched(() -> test_sources(package, path))?
++    let image = as_stop(sources.linked_to(joined_path(dir, "image")))?
++    let reads = joined_path(dir, "reads")
++    let e = Child.program(image, root, reads, LIMIT).ended()
++    if !(ends_so_again(e.end) && looked_at(reads)) { not_kept() }
++    .Ok(
++        TestRun {
++            ended: e.end.how(),
++            status: e.end.status(),
++            told: e.told,
++            said: e.said,
++            errs: e.errs,
++        },
++    )
++}
++
++/// Whether a program that ended so ends so again, run again.
++fn ends_so_again(end: End) -> bool {
++    match end { .Done or .Ended(_) -> true, .Stopped(_) or .Leaked or .Slow -> false }
++}
++
++/// Each file the notes at `reads` name read by the question asking: whether the program noted any.
++fn looked_at(reads: string) -> bool {
++    // LICENSED input.tool_run: what the program this question ran noted this moment
++    let noted = read_text(reads) catch { return false }
++    for at in noted.split("\n").distinct() { if at.starts_with("/") && !shared_by_all(at) { let _ = file_standing(EnginePlace.Machine.at(at)) } }
++    true
++}
++
++/// Whether the file at `at` is the machine's own, which every process moves and no answer holds: its pool of memory, its
++/// budget of processes, its devices.
++fn shared_by_all(at: string) -> bool { at.starts_with("/dev/") || at.contains("/avra-pool/") || at.contains("/avra-jobs-") }
++
++/// The tests of `package` that go by `word`, made and run, told to `view`: whether every one held.
++export fn tests_held(package: AvraPackage, word: string, std: string, view: dyn View) -> bool {
++    let tests = package.tests().filter(it.goes_by(word))
++    if tests.is_empty() {
++        view.refused(untested(package.name, word), [a_test()])
++        return false
++    }
++    let began = now_ns()
++    let built: Cell<int> = Cell.new(0)
++    mut total = Total { ran: 0, failed: 0, package: package.name }
++    for p, own in tests.grouped_by(it.package) { total = total.with_total(package_held(p, own, std, built, view)) }
++    total = total with { built: built.get(), tested: (now_ns() - began) / 1000 - built.get() }
++    view.ended(total)
++    total.held()
++}
++
++/// What `tests`, all of `package`, come to, told to `view`: its generators made by a runner of its own, which reads that
++/// package's manifest. The microseconds their images' parts took are added to `built`.
++fn package_held(package: AvraPackage, tests: List<AvraHeldTest>, std: string, built: Cell<int>, view: dyn View) -> Total {
++    ctx generating = runner(in_force().on_disk(package.file(""))!, std)
++    package.place_reached(std)
++    let _ = AvraPackage.lying_at(TESTS_C, joined_path(std, "std-test"))
++    let paths = tests.map(it.path).distinct()
++    let began = now_ns()
++    let runs = runs_made(package.name, paths)
++    built.set(built.get() + (now_ns() - began) / 1000)
++    let open = runs.filter((r) -> !in_force().stands(r.question))
++    in_force().worked_ahead(open.map(it.question), processes_at_once())
++    let ran = open.map(it.path)
++    mut total = Total { ran: 0, failed: 0 }
++    for t in tests {
++        let outcomes = outcomes_of(t)
++        for o in outcomes { view.saw(o, if o.held() { null } else { place_of(t, o) }) }
++        let count = outcomes.length
++        let again = ran.contains(t.path)
++        total = total
++            .with_total(
++                Total {
++                    ran: if again { count } else { 0 },
++                    stood: if again { 0 } else { count },
++                    failed: outcomes.filter(!it.held()).length,
++                },
++            )
++    }
++    total
++}
++
++/// The run of one test as the question it is.
++type TestAsked = { path: string, question: EngineQuestion }
++
++/// The run of each program at `paths` of `package` that has one, all its image is linked from made, as many at once as the
++/// machine lends. The first is read alone, so what they share is there for the rest.
++fn runs_made(package: string, paths: List<string>) -> List<TestAsked> {
++    let cores = processes_at_once()
++    let _ = image_parts(package, paths[0])
++    in_force().worked_ahead(paths.drop(1).map((p) -> image_parts_question(package, p)), cores)
++    objects_ahead(package, [parts for p in paths for parts in match image_parts(package, p) { .Ok(m) -> [m], .Err(_) -> [] }])
++    [TestAsked { path: p, question: test_run_question(package, p, print) } for p in paths for print in match test_print(package, p) { .Ok(h) -> [h], .Err(_) -> [] }]
++}
++
++/// Each case of `t`, under its file: a file of specs' as they were told, and the file itself where it ended short of its
++/// specs or ran no case; a program's one.
++fn outcomes_of(t: AvraHeldTest) -> List<Outcome> {
++    let run = match run_of(t) {
++        .Ok(r) -> r,
++        .Err(why) -> { return [outcome(t, Verdict.Failed(why.told().split("\n")), "")] },
++    }
++    let said = run.said + run.errs
++    match t.kind {
++        .Program(proof) -> [
++            outcome(
++                t,
++                proof
++                    .held_to(
++                        ProgramRun {
++                            ended: run.ended,
++                            status: run.status,
++                            said: run.said,
++                            errs: run.errs,
++                        },
++                    ),
++                said,
++            ),
++        ],
++        .Specs -> {
++            let cases = [o with { path: [t.path].concat(o.path) } for o in Outcome.read(run.told)]
++            let short = when {
++                run.status != 0 -> [stopped_short(run.ended)]
++                cases.is_empty() -> [caseless()]
++                _ -> []
++            }
++            if short.is_empty() { cases } else { cases.concat([outcome(t, Verdict.Failed(short), said)]) }
++        },
++    }
++}
++
++/// The run of `t`, or why there is none.
++fn run_of(t: AvraHeldTest) -> Result<TestRun, ImageRefusal> { test_run(t.package.name, t.path, test_print(t.package.name, t.path)?) }
++
++/// What `t`, as one case, comes to.
++fn outcome(t: AvraHeldTest, verdict: Verdict, said: string) -> Outcome { Outcome { path: [t.path], verdict: verdict, said: said, micros: 0 } }
++
++/// Where the case `o` of `t` is written: its own line, else the nearest group's around it that one is written at.
++fn place_of(t: AvraHeldTest, o: Outcome) -> Place {
++    let at = t.package.case_at(t.path, o.path.drop(1)) ?? AvraCaseAt { line: 1, source: "" }
++    Place { file: t.path, line: at.line, source: at.source, package: t.package.name }
++}
++
++// ── voices ──
++
++fn untested(package: string, word: string) -> string { if word.is_empty() { "no tests in `${package}`" } else { "no test of `${package}` goes by `${word}`" } }
++
++fn a_test() -> string { "a test is a file named `*_spec.av`, or a program with its `.expected`, `.refuses` or `.verdict` beside it" }
++
++fn stopped_short(how: string) -> string { "the file ended by ${how} before its specs were over" }
++
++fn caseless() -> string { "no case ran: `then \"…\" { … }` is one" }
+diff --git a/packages/std-avra/src/cases.av b/packages/std-avra/src/cases.av
+new file mode 100644
+index 0000000..ec35fdc
+--- /dev/null
++++ b/packages/std-avra/src/cases.av
+@@ -0,0 +1,47 @@
++//! WHERE A FILE OF SPECS WRITES EACH CASE: its own line, found by the words it and each group around it go by.
++use @std.text.{line_starts}
++use items.{AvraSourceFile, parsed_file, statements}
++use avra.{AvraBlock, AvraStmt, AvraStr}
++use lowers.{literal}
++use package.{AvraPackage}
++
++/// A line a case or a group is written at: its number from 1, and its text.
++export type AvraCaseAt = { line: int, source: string }
++
++/// A case or a group as it is written: its words, its block, and where it starts.
++type AvraCaseWritten = { name: string, block: AvraBlock?, from: int }
++
++impl AvraPackage {
++    /// Where the case at `path` of the file of specs `file` is written, or where that is not written out, the nearest group
++    /// around it that is; none where nothing is.
++    fn case_at(file: string, path: List<string>) -> AvraCaseAt? {
++        let tree = parsed_file(self.text(AvraSourceFile.Written(file)))
++        mut open = statements(tree)
++        mut from: int? = null
++        for name in path {
++            let c? = open.flat_map(case_written).find(it.name == name) else { break }
++            from = c.from
++            open = c.block?.stmt() ?? []
++        }
++        if from == null { return null }
++        let line = line_starts(tree.text).place_of(from!).line
++        AvraCaseAt { line: line, source: tree.text.split("\n")[line - 1] }
++    }
++}
++
++/// The case or the group the statement `s` writes; nothing where it writes neither.
++fn case_written(s: AvraStmt) -> List<AvraCaseWritten> {
++    let p = s.plain()
++    let at = s.tree.span_of(s.at)?.from ?? 0
++    when {
++        p?.spec_() != null -> [written(p!.spec_()!.str(), p!.spec_()!.block(), at)]
++        p?.given_() != null -> [written(p!.given_()!.str(), p!.given_()!.block(), at)]
++        p?.then_() != null -> [written(p!.then_()!.str(), p!.then_()!.block(), at)]
++        _ -> []
++    }
++}
++
++/// A case named by what the text `name` spells; by its source where it is made as it runs, which no case that ran goes by.
++fn written(name: AvraStr?, block: AvraBlock?, from: int) -> AvraCaseWritten {
++    AvraCaseWritten { name: if name?.text() == null { name?.written() ?? "" } else { literal(name!.text()!) }, block: block, from: from }
++}
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 7df48b5..eae804c 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -7,7 +7,7 @@
+ use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.marks.{question}
+-use items.{AvraPackageFile}
++use items.{AvraHome, AvraPackageFile}
+ use @std.ir.{
+     Ins,
+     Static,
+@@ -24,6 +24,7 @@ use @std.ir.{
+ }
+ use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
+ use package.{AvraPackage}
++use reached.{AvraUnitAt}
+ 
+ /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+ @Encoded
+@@ -171,9 +172,13 @@ impl AvraPackage {
+     fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
+         self
+             .reached_in(path, home)
+-            .map((at) -> self.unit_read(path, at).unit.named_code(home.package))
++            .map((u) -> self.unit_code(self.home_at(path), u.at, home.package))
+     }
+ 
++    /// The own code of the unit `at`, standing in `package`, of every program at `home`.
++    @question
++    fn unit_code(home: AvraHome, at: AvraUnitAt, package: string) -> AvraNamedCode { self.piece_asked(home, at).lowered.units[at.place].named_code(package) }
++
+     /// The own code of the entry of the program at `path`.
+     @question
+     fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index e9b1773..3fdaa0c 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -2115,7 +2115,7 @@ fn splice(cx: AvraLowering, _e: int, args: List<SyntaxLowered>) -> Reg? {
+ fn cut(token: string, front: int, back: int) -> string { decoded(token.substring(front, token.length - back)) }
+ 
+ /// A literal's text: between its quotes, each `\\` escape read as what it spells, any other kept as written.
+-fn literal(token: string) -> string { decoded(token.substring(1, token.length - 1)) }
++export fn literal(token: string) -> string { decoded(token.substring(1, token.length - 1)) }
+ 
+ /// The text `body` spells, each `\\` escape read as what it spells, any other kept as written.
+ fn decoded(body: string) -> string {
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 5f66962..cdb6aaa 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -358,6 +358,10 @@ impl AvraPackage {
+     /// The file at `path` in this package.
+     fn file(path: string) -> EngineLocation { EnginePlace.Package(self.name).at(path) }
+ 
++    /// The module the file at `path` of this package stands in. A program is at home there: every program of one module
++    /// reads the same files of its package, so what they share is asked by it, once for them all.
++    fn home_at(path: string) -> AvraHome { AvraHome { package: self.name, dir: module_dir(path, self.listing().root) } }
++
+     /// The file `file` of this package, wherever the package lies.
+     fn in_package(file: AvraSourceFile) -> AvraPackageFile { AvraPackageFile { package: self.name, file: file } }
+ 
+@@ -577,11 +581,7 @@ impl AvraPackage {
+     @question
+     fn surface(file: AvraSourceFile) -> AvraSurface {
+         let read = self.read(file).surface()
+-        let own = read with { faces: read.faces.map(self.site_read), home: AvraHome {
+-            package: self.name,
+-            dir: module_dir(file.path(), self.listing().root),
+-            file: file.origin(),
+-        } }
++        let own = read with { faces: read.faces.map(self.site_read), home: self.home_at(file.path()) with { file: file.origin() } }
+         let from? = file.made_by() else { return own with { faces: own.faces.concat(self.specs_lent(file)) } }
+         own with { faces: own.faces.concat(each_once(self.borrowed(file.origin(), from), self.borrow_kept(file))) }
+     }
+@@ -1251,13 +1251,13 @@ impl AvraPackage {
+     /// The definition made of the item texts `texts` of the file `file` lowered — `instance` a generic member of it
+     /// over its filling, none for the definition itself: kept by its texts, so a definition no edit reached is lowered
+     /// once wherever it stands. Each call site reaches what its resolution decided; a collect `in closure` gathers in the
+-    /// closure of the program `linking` names, of this package where it names none.
++    /// closure of the program at `linking`, of this package where it names none.
+     @question
+     fn piece(
+         file: AvraSourceFile,
+         texts: List<string>,
+         instance: AvraInstanced?,
+-        linking: EngineLocation?,
++        linking: AvraHome?,
+     ) -> AvraPiece {
+         let own = self.resolution(file, texts, null)
+         let over = if instance == null { own } else { self.resolution(file, texts, instance) }
+@@ -1420,12 +1420,12 @@ impl AvraPackage {
+     }
+ 
+     /// What the definition made of the item texts `texts` of the file `file` is lowered and resolved under — `instance`
+-    /// over its filling, a collect `in closure` gathering in the closure of the program `linking` names, else this package's.
++    /// over its filling, a collect `in closure` gathering in the closure of the program at `linking`, else this package's.
+     fn piece_seen(
+         file: AvraSourceFile,
+         texts: List<string>,
+         instance: AvraInstanced?,
+-        linking: EngineLocation?,
++        linking: AvraHome?,
+     ) -> AvraPieceSeen {
+         let read = self.layers_for(file, self.names_read(file, texts))
+         AvraPieceSeen {
+@@ -1444,17 +1444,11 @@ impl AvraPackage {
+             contexts: self.contexts_seen(file),
+             folds: (s: AvraSymbol) -> self.const_fold(s),
+             marked_fns: (m: string) -> self.marked_fns(m, parts_at(file.path())),
+-            linked_fns: (m: string) -> self.linking(linking).linked_fns(m, linking?.path),
++            linked_fns: (m: string) -> AvraPackage { name: linking?.package ?? self.name }.linked_fns(m, linking),
+             seat_escapes: (s: AvraSymbol, at: int, received: bool) -> self.seat_escapes(s, at, received),
+         }
+     }
+ 
+-    /// The package of the program whose entry is `entry`: this one where it names none.
+-    fn linking(entry: EngineLocation?) -> AvraPackage {
+-        let at? = entry else { return self }
+-        AvraPackage { name: at.place.package() ?? self.name }
+-    }
+-
+     /// Every fn the files of the parts `parts` of this package mark `@mark`, in the order they are listed: what a
+     /// `collect … in self` gathers, read where those parts are read.
+     @question
+@@ -1489,46 +1483,46 @@ impl AvraPackage {
+         }
+     }
+ 
+-    /// Every fn the packages of the closure of the program whose entry is this package's file at `entry` mark `@mark` —
++    /// Every fn the packages of the closure of the program at `home`, a module of this package, mark `@mark` —
+     /// what that program reads of this one, each other's library — each package's in the order its files are listed:
+     /// what a `collect … in closure` gathers for it.
+     @question
+-    fn linked_fns(mark: string, entry: string?) -> List<AvraMarked> {
+-        [m for p in self.linked_packages(entry) for m in self.linked_marked(p, mark, entry)]
++    fn linked_fns(mark: string, home: AvraHome?) -> List<AvraMarked> {
++        [m for p in self.linked_packages(home) for m in self.linked_marked(p, mark, home)]
+     }
+ 
+-    /// Every fn the package `p` of the closure of the program whose entry is this package's file at `entry` marks
++    /// Every fn the package `p` of the closure of the program at `home`, a module of this package, marks
+     /// `@mark`: what that program reads of it.
+-    fn linked_marked(p: string, mark: string, entry: string?) -> List<AvraMarked> {
+-        if p == self.name { self.marked_in(mark, self.program_files(entry)) } else { AvraPackage { name: p }.library_marked(mark) }
++    fn linked_marked(p: string, mark: string, home: AvraHome?) -> List<AvraMarked> {
++        if p == self.name { self.marked_in(mark, self.program_files(home)) } else { AvraPackage { name: p }.library_marked(mark) }
+     }
+ 
+-    /// This package and every package the program whose entry is its file at `entry` imports, and those each one's
++    /// This package and every package the program at `home`, a module of it, imports, and those each one's
+     /// library imports in turn, each once — this one first.
+     @question
+-    fn linked_packages(entry: string?) -> List<string> {
++    fn linked_packages(home: AvraHome?) -> List<string> {
+         walked(
+             [self.name],
+-            (p) -> AvraPackage { name: p }.packages_imported(self.linked_files(p, entry)),
++            (p) -> AvraPackage { name: p }.packages_imported(self.linked_files(p, home)),
+         )
+             .keys()
+     }
+ 
+-    /// What the program whose entry is this package's file at `entry` reads of the package `p`: this one's
++    /// What the program at `home`, a module of this package, reads of the package `p`: this one's
+     /// `program_files`, another's library.
+-    fn linked_files(p: string, entry: string?) -> List<AvraSourceFile> {
+-        if p == self.name { self.program_files(entry) } else { AvraPackage { name: p }.library() }
++    fn linked_files(p: string, home: AvraHome?) -> List<AvraSourceFile> {
++        if p == self.name { self.program_files(home) } else { AvraPackage { name: p }.library() }
+     }
+ 
+-    /// What the program whose entry is the file at `entry` reads of this package: its library, and every file of the
+-    /// directory the entry stands in, companions among them — its library alone where it names no entry.
+-    fn program_files(entry: string?) -> List<AvraSourceFile> {
+-        let e? = entry else { return self.library() }
++    /// What the program at `home` reads of this package: its library, and every file of that module, companions among
++    /// them — its library alone where it names none.
++    fn program_files(home: AvraHome?) -> List<AvraSourceFile> {
++        let at? = home else { return self.library() }
+         let root = self.listing().root
+         let library = self.library()
+         self
+             .sources()
+-            .filter((p) -> library.contains(p) || module_dir(p.path(), root) == module_dir(e, root))
++            .filter((p) -> library.contains(p) || module_dir(p.path(), root) == at.dir)
+     }
+ 
+     /// Each package the files `files` of this package import, once.
+@@ -1705,7 +1699,7 @@ impl AvraPackage {
+         let entry = AvraSourceFile.Written(path)
+         let own = self.own_sources(entry).map(self.in_package)
+         let top = self.statements(entry)
+-        let first = placed_in_file(self.piece(entry, top.texts, null, self.file(path)), top)
++        let first = placed_in_file(self.piece(entry, top.texts, null, self.home_at(path)), top)
+         let _ = self.resolved(entry, top, null)
+         let work = AvraWork {
+             package: self.name,
+@@ -1735,7 +1729,7 @@ impl AvraPackage {
+                     ask.definer.file,
+                     made.texts,
+                     work.instance(ask),
+-                    if owner.gathers_linked(ask.definer) { self.file(path) } else { null },
++                    if owner.gathers_linked(ask.definer) { self.home_at(path) } else { null },
+                 )
+             let _ = owner.resolved(ask.definer.file, made, work.instance(ask))
+             work.take(symbol, placed_in_file(p, made), ask.definer.in_package())
+@@ -1776,7 +1770,7 @@ impl AvraPackage {
+     fn pieces_ahead(entry: string) {
+         let cores = processes_at_once()
+         if cores < 2 { return }
+-        let asks = [self.piece_ask(d, entry) for p in self.linked_packages(entry) for d in self.definers_read(p, entry) if !d.lazy]
++        let asks = [self.piece_ask(d, entry) for p in self.linked_packages(self.home_at(entry)) for d in self.definers_read(p, entry) if !d.lazy]
+             .sorted_by_key((a) -> 0 - a.cost)
+         let batch = cores * PIECES_PER_CORE
+         for at in 0..(asks.length + batch - 1) / batch {
+@@ -1807,7 +1801,7 @@ impl AvraPackage {
+                 d.file,
+                 made.texts,
+                 null,
+-                if owner.gathers_linked(d) { self.file(entry) } else { null },
++                if owner.gathers_linked(d) { self.home_at(entry) } else { null },
+             ),
+             cost: made.texts.map(it.length).sum(),
+         }
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index 43d89e6..7423b20 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -3,10 +3,9 @@
+ //! So an edit that calls what it called before stops at its own definition, and no answer holds a program's code.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine, in_force}
+-use @std.engine.files.{EngineLocation}
+ use @std.engine.hash.{EngineHash, hash}
+ use @std.engine.marks.{question}
+-use items.{AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol}
++use items.{AvraHome, AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol}
+ use lowers.{
+     AvraInstanceCall,
+     AvraInstanced,
+@@ -38,7 +37,14 @@ fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
+ 
+ /// A unit without its code: which it is, the units its code calls, those it asks, and whether anything in it is refused.
+ @Encoded
+-export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool }
++export type AvraUnitCalls = {
++    id: AvraUnitId,
++    calls: List<AvraUnitId>,
++    asks: List<AvraUnitId>,
++    /// Each fn whose code hash its code holds a place for, by its name.
++    hashed: List<string>,
++    refused: bool,
++}
+ 
+ /// What a definition asks of a program: the symbol declaring each fn its code asks and each instance it wants, the calls
+ /// an instance of a generic makes of one, and its units without their code. No place in a file is part of it, so moving
+@@ -52,9 +58,13 @@ export type AvraPieceCalls = {
+     refused: bool,
+ }
+ 
+-/// A definition a program reaches: the symbol that asks it, the instance of it, and which of its units, by place.
++/// Which unit of a definition a program reaches, by place, and each fn whose code hash it holds a place for.
++@Encoded
++export type AvraReachedUnit = { place: int, hashed: List<string> }
++
++/// A definition a program reaches: the symbol that asks it, the instance of it, and its units reached.
+ @Encoded
+-export type AvraReachedPiece = { asked: AvraSymbol, instance: AvraInstanced?, units: List<int> }
++export type AvraReachedPiece = { asked: AvraSymbol, instance: AvraInstanced?, units: List<AvraReachedUnit> }
+ 
+ /// What a program reaches of one file.
+ @Encoded
+@@ -67,9 +77,14 @@ export type AvraReachedHome = { home: AvraPackageFile, pieces: List<AvraReachedP
+ export type AvraReached = { homes: List<AvraReachedHome>, packages: List<string>, stands: bool }
+ 
+ /// One unit as a program reaches it, named by what asks it and never by where it stands, so an edit beside it moves it
+-/// nowhere: the symbol asking its definition, the instance, and its place among that definition's units.
++/// nowhere: the symbol asking its definition, the instance, and its place among that definition's units. One of a file's
++/// top level is asked by no symbol: `entry` is that file, so every program of a directory names each unit they share alike.
+ @Encoded
+-export type AvraUnitAt = { asked: AvraSymbol, instance: AvraInstanced?, place: int }
++export type AvraUnitAt = { asked: AvraSymbol, instance: AvraInstanced?, place: int, entry: string? = null }
++
++/// A unit a program reaches, and each fn whose code hash its code holds a place for.
++@Encoded
++export type AvraUnitReached = { at: AvraUnitAt, hashed: List<string> }
+ 
+ /// A unit's code, and the units its code names, by name.
+ export type AvraUnitRead = { unit: AvraUnit, named: Map<string, AvraUnitAt> }
+@@ -92,6 +107,7 @@ impl AvraUnit {
+             id: unit_id(self.symbol.spelled()),
+             calls: called_by(self).distinct().map(unit_id),
+             asks: ids_asked(self.asked),
++            hashed: hashed_by(self),
+             refused: !self.refused.is_empty(),
+         }
+     }
+@@ -118,7 +134,7 @@ impl AvraInstanced {
+ impl AvraPackage {
+     /// What the definition `d` of this package asks, `instance` of it where it lowers one.
+     @question
+-    fn piece_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() }
++    fn piece_calls(d: AvraDefiner, instance: AvraInstanced?, linking: AvraHome?) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() }
+ 
+     /// Which unit of the definition `d`, `instance` of it where it lowers one, is `id`, by place: none where none is. A
+     /// caller reads this alone of what it calls, so a body that calls something new moves no caller.
+@@ -126,31 +142,33 @@ impl AvraPackage {
+     fn unit_place(
+         d: AvraDefiner,
+         instance: AvraInstanced?,
+-        linking: EngineLocation?,
++        linking: AvraHome?,
+         id: AvraUnitId,
+     ) -> int? {
+         self.piece_calls(d, instance, linking).units.find_index(it.id == id)
+     }
+ 
+-    /// The definition `d` of this package lowered, a collect `in closure` gathering in the program whose entry `linking` names.
+-    fn piece_of(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece {
++    /// The definition `d` of this package lowered, a collect `in closure` gathering in the program at `linking`.
++    fn piece_of(d: AvraDefiner, instance: AvraInstanced?, linking: AvraHome?) -> AvraPiece {
+         self.piece(d.file, self.definition_texts(d), instance, linking)
+     }
+ 
+     /// The top level of this package's file at `path`, as the program it is the entry of asks it.
+     fn entry_piece(path: string) -> AvraPiece {
+         let entry = AvraSourceFile.Written(path)
+-        self.piece(entry, self.statements(entry).texts, null, self.file(path))
++        self.piece(entry, self.statements(entry).texts, null, self.home_at(path))
+     }
+ 
+     /// What the top level of this package's file at `path` asks, and the names its own code calls.
+     @question
+     fn entry_calls(path: string) -> AvraEntryCalls {
+         let p = self.entry_piece(path)
++        let own = entry_unit(p.lowered)
+         AvraEntryCalls {
+-            calls: called_by(entry_unit(p.lowered)).distinct().map(unit_id),
++            calls: called_by(own).distinct().map(unit_id),
+             piece: p.without_code(),
+             own: ids_asked(p.lowered.asked),
++            hashed: hashed_by(own),
+         }
+     }
+ 
+@@ -170,6 +188,7 @@ impl AvraPackage {
+         }
+         let entry = self.entry_calls(path)
+         let home = self.in_package(AvraSourceFile.Written(path))
++        let program = self.home_at(path)
+         mut taken = [
+             AvraTaken {
+                 asked: AvraSymbol { head: null },
+@@ -201,7 +220,7 @@ impl AvraPackage {
+             asked.set(ask, true)
+             let instance = if ask.instance == null { null } else { w ?? AvraInstanced.bare(symbol) }
+             let owner = AvraPackage { name: d.package }
+-            let calls = owner.piece_calls(d, instance, self.gathered_for(path, d))
++            let calls = owner.piece_calls(d, instance, self.gathered_for(program, d))
+             if calls.refused { return unstanding() }
+             taken
+                 .push(
+@@ -222,9 +241,9 @@ impl AvraPackage {
+         self.linked(entry, taken)
+     }
+ 
+-    /// The entry the definition `d` gathers for, where it gathers in the program at `path`; none where it gathers nothing.
+-    fn gathered_for(path: string, d: AvraDefiner) -> EngineLocation? {
+-        if AvraPackage { name: d.package }.gathers_linked(d) { self.file(path) } else { null }
++    /// Where the definition `d` gathers, in a program at `home`; none where it gathers nothing.
++    fn gathered_for(home: AvraHome, d: AvraDefiner) -> AvraHome? {
++        if AvraPackage { name: d.package }.gathers_linked(d) { home } else { null }
+     }
+ 
+     /// Each unit the entry `entry` reaches by name among `taken`, where every symbol asked is answered by one of them.
+@@ -237,8 +256,8 @@ impl AvraPackage {
+         if !entry.own.all((s) -> answered.has(s)) ||
+             entry.piece.refused ||
+             units.any((u) -> at(u).refused || !at(u).asks.all((s) -> answered.has(s))) { return unstanding() }
+-        mut places: Map<int, List<int>> = {}
+-        for u in units { places.set(u.piece, (places.get(u.piece) ?? []).concat([u.place])) }
++        mut places: Map<int, List<AvraReachedUnit>> = {}
++        for u in units { places.set(u.piece, (places.get(u.piece) ?? []).concat([AvraReachedUnit { place: u.place, hashed: at(u).hashed }])) }
+         mut homes: Map<AvraPackageFile, List<AvraReachedPiece>> = {}
+         for i, ks in places {
+             let t = taken[i]
+@@ -289,18 +308,21 @@ impl AvraPackage {
+     /// The units of the file `home` the program at `path` reaches, in the order it reaches them: the file's alone, so a
+     /// file whose units stayed asks nothing of one whose did not.
+     @question
+-    fn reached_in(path: string, home: AvraPackageFile) -> List<AvraUnitAt> {
++    fn reached_in(path: string, home: AvraPackageFile) -> List<AvraUnitReached> {
+         let h? = self.reached(path).homes.find(it.home == home) else { return [] }
+-        [AvraUnitAt { asked: p.asked, instance: p.instance, place: k } for p in h.pieces for k in p.units]
++        [AvraUnitReached {
++            at: AvraUnitAt { asked: p.asked, instance: p.instance, place: u.place, entry: if p.asked.head == null { path } else { null } },
++            hashed: u.hashed,
++        } for p in h.pieces for u in p.units]
+     }
+ 
+-    /// The unit `at` of the program at `path`, and each unit its code names.
+-    fn unit_read(path: string, at: AvraUnitAt) -> AvraUnitRead {
+-        let p = self.piece_asked(path, at)
++    /// The unit `at` of a program at `home`, and each unit its code names: alike for every program there.
++    fn unit_read(home: AvraHome, at: AvraUnitAt) -> AvraUnitRead {
++        let p = self.piece_asked(home, at)
+         let u = p.lowered.units[at.place]
+         AvraUnitRead {
+             unit: u,
+-            named: self.units_named(path, at, p, called_by(u), u.asked.map(it.symbol)),
++            named: self.units_named(home, at, p, called_by(u), u.asked.map(it.symbol)),
+         }
+     }
+ 
+@@ -310,22 +332,22 @@ impl AvraPackage {
+         let u = entry_unit(p.lowered)
+         AvraUnitRead {
+             unit: u,
+-            named: self.units_named(path, entry_at(0), p, called_by(u), u.asked.map(it.symbol)),
++            named: self.units_named(self.home_at(path), entry_at(path), p, called_by(u), u.asked.map(it.symbol)),
+         }
+     }
+ 
+-    /// The definition the unit `at` is of, lowered.
+-    fn piece_asked(path: string, at: AvraUnitAt) -> AvraPiece {
+-        if at.asked.head == null { return self.entry_piece(path) }
+-        let d = defining_in(at.asked, self.name, parts_at(path)).first()!
++    /// The definition the unit `at` of a program at `home` is of, lowered.
++    fn piece_asked(home: AvraHome, at: AvraUnitAt) -> AvraPiece {
++        if at.entry != null { return self.entry_piece(at.entry!) }
++        let d = defining_in(at.asked, self.name, parts_at(home.dir)).first()!
+         let owner = AvraPackage { name: d.package }
+-        owner.piece_of(d, at.instance, self.gathered_for(path, d))
++        owner.piece_of(d, at.instance, self.gathered_for(home, d))
+     }
+ 
+-    /// Each unit of the program at `path` the piece `p`, asked as `at`, names among `names`, its code asking `asks`: one
++    /// Each unit of a program at `home` the piece `p`, asked as `at`, names among `names`, its code asking `asks`: one
+     /// of its own, else one of the definition the symbol asks.
+     fn units_named(
+-        path: string,
++        home: AvraHome,
+         at: AvraUnitAt,
+         p: AvraPiece,
+         names: List<string>,
+@@ -337,23 +359,23 @@ impl AvraPackage {
+         for s in asks { symbols.set(s.spelled(), s) }
+         mut out: Map<string, AvraUnitAt> = {}
+         for n in names.distinct() {
+-            let found = own.get(n) ?? self.unit_asked(path, symbols.get(n), p.wanted)
++            let found = own.get(n) ?? self.unit_asked(home, symbols.get(n), p.wanted)
+             if found != null { out.set(n, found!) }
+         }
+         out
+     }
+ 
+-    /// The unit of the program at `path` that answers `symbol`, `wanted` the instances the code asking it wants; none
++    /// The unit of a program at `home` that answers `symbol`, `wanted` the instances the code asking it wants; none
+     /// where no definition does.
+-    fn unit_asked(path: string, symbol: AvraSymbol?, wanted: List<AvraInstanced>) -> AvraUnitAt? {
++    fn unit_asked(home: AvraHome, symbol: AvraSymbol?, wanted: List<AvraInstanced>) -> AvraUnitAt? {
+         let s? = symbol else { return null }
+         let w = wanted.find(it.symbol == s.declaring())
+         let name = if w != null && !w!.filling.is_empty() { w!.name } else { s.declaring() }
+-        let d? = defining_in(name, self.name, parts_at(path)).first() else { return null }
++        let d? = defining_in(name, self.name, parts_at(home.dir)).first() else { return null }
+         let generic = w != null && !w!.filling.is_empty()
+         let instance = if generic || d.lazy { w ?? AvraInstanced.bare(s.declaring()) } else { null }
+         let owner = AvraPackage { name: d.package }
+-        let place? = owner.unit_place(d, instance, self.gathered_for(path, d), unit_id(s.spelled())) else { return null }
++        let place? = owner.unit_place(d, instance, self.gathered_for(home, d), unit_id(s.spelled())) else { return null }
+         AvraUnitAt { asked: name, instance: instance, place: place }
+     }
+ }
+@@ -367,9 +389,13 @@ fn calls_of(u: AvraTakenUnit?, taken: List<AvraTaken>) -> List<AvraUnitId> {
+     taken[at.piece].calls.units[at.place].calls
+ }
+ 
+-/// The unit at `place` of a program's entry.
+-export fn entry_at(place: int) -> AvraUnitAt { AvraUnitAt { asked: AvraSymbol { head: null }, instance: null, place: place } }
++/// The first unit of the top level of the file at `path`.
++fn entry_at(path: string) -> AvraUnitAt { AvraUnitAt { asked: AvraSymbol { head: null }, instance: null, place: 0, entry: path } }
++
++/// Each fn whose code hash the code of `u` holds a place for, by its name, once.
++fn hashed_by(u: AvraUnit) -> List<string> { u.relocations.map(it.target.spelled()).distinct() }
+ 
+-/// What a program's entry asks: the units its own code calls, those it asks, and its file's units.
++/// What a program's entry asks: the units its own code calls, those it asks, each fn whose code hash it holds a place for,
++/// and its file's units.
+ @Encoded
+-export type AvraEntryCalls = { calls: List<AvraUnitId>, own: List<AvraUnitId>, piece: AvraPieceCalls }
++export type AvraEntryCalls = { calls: List<AvraUnitId>, own: List<AvraUnitId>, hashed: List<string>, piece: AvraPieceCalls }
+diff --git a/packages/std-avra/src/tested.av b/packages/std-avra/src/tested.av
+index 438f305..aa86eb4 100644
+--- a/packages/std-avra/src/tested.av
++++ b/packages/std-avra/src/tested.av
+@@ -21,9 +21,10 @@ impl AvraHeldTest {
+     /// Where its entry stands.
+     fn entry() -> EngineLocation { self.package.file(self.path) }
+ 
+-    /// Whether it goes by `word`: any where the word is empty; else its path or the end of it, a directory it stands
+-    /// under, or its file's name.
+-    fn goes_by(word: string) -> bool {
++    /// Whether it goes by `said`: any where the word is empty; else its path or the end of it, a directory it stands
++    /// under, or its file's name. A line said after a path is the file's.
++    fn goes_by(said: string) -> bool {
++        let word = said.split(":").first() ?? ""
+         when {
+             word.is_empty() -> true
+             word.ends_with("/") -> self.path.starts_with(word)
+diff --git a/packages/std-avra/src/tests/cases_spec.av b/packages/std-avra/src/tests/cases_spec.av
+new file mode 100644
+index 0000000..0c77358
+--- /dev/null
++++ b/packages/std-avra/src/tests/cases_spec.av
+@@ -0,0 +1,32 @@
++// Where a case is written is found by the words it goes by, and one that is not written out is said at the group around it.
++use @std.engine.engine.{Engine, engine}
++use @std.engine.files.{EnginePlace}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use cases.{AvraCaseAt}
++use package.{AvraPackage, AvraSources}
++
++const SPECS: string = "// one\nspec \"a\" {\n    then \"x\" { true }\n    given \"b \\\"q\\\"\" {\n        then \"x\" { false }\n        for i in [1] { then \"made \${i}\" { true } }\n    }\n}\n"
++
++/// The line the case at `path` of `SPECS` is said at, and its source.
++fn found(path: List<string>) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let p = AvraPackage { name: "p" }
++    ctx.engine.buffered(EnginePlace.Package("p").at("src/a_spec.av"), SPECS)
++    p.list(AvraSources { root: "src", paths: ["src/a_spec.av"] })
++    let at? = p.case_at("src/a_spec.av", path) else { return "nowhere" }
++    "${at.line}:${at.source.trim()}"
++}
++
++spec "cases — where one is written" {
++    then "a case is its own line, whichever group another of its words stands in" {
++        same(
++            "${found(["a", "x"])} ${found(["a", "b \"q\"", "x"])}",
++            "3:then \"x\" { true } 5:then \"x\" { false }",
++        )
++    }
++    then "one made as it runs is the group's around it" {
++        same(found(["a", "b \"q\"", "made 1"]), "4:given \"b \\\"q\\\"\" {")
++    }
++    then "a word the file writes nowhere is nowhere" { same(found(["z"]), "nowhere") }
++}
+diff --git a/packages/std-avra/src/tests/reached_spec.av b/packages/std-avra/src/tests/reached_spec.av
+index 358340b..7d83037 100644
+--- a/packages/std-avra/src/tests/reached_spec.av
++++ b/packages/std-avra/src/tests/reached_spec.av
+@@ -5,11 +5,13 @@ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+ use @std.test.{same}
++use package.{beside}
++use types.{directory_of}
+ 
+ /// The units of the program `entry` of `p` by home, in the order a build links them, each by its symbol.
+ fn reached_shown(entry: string) -> string {
+     let r = P.reached(entry)
+-    let names = [P.unit_read(entry, at).unit.symbol.spelled() for h in r.homes for at in P.reached_in(entry, h.home)]
++    let names = [P.unit_read(P.home_at(entry), u.at).unit.symbol.spelled() for h in r.homes for u in P.reached_in(entry, h.home)]
+     "${names.join(" ")} — ${r.packages.join(",")} ${r.stands}"
+ }
+ 
+@@ -18,7 +20,7 @@ fn same_program(pairs: List<string>) -> string {
+     let entry = listed_from(pairs).last()!
+     let whole = P.program(entry)
+     let r = P.reached(entry)
+-    let units = [P.unit_read(entry, at).unit for h in r.homes for at in P.reached_in(entry, h.home)]
++    let units = [P.unit_read(P.home_at(entry), u.at).unit for h in r.homes for u in P.reached_in(entry, h.home)]
+     let hash = (t: string) -> P.code_hashed(entry, t)
+     let mine = units
+         .map(
+@@ -36,6 +38,19 @@ const LEAF: string = "export fn leaf() -> int { 1 }\nexport fn other() -> int {
+ 
+ const MAIN: string = "use leaf.{other}\nfn twice<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }\nlet n = twice(other(), (k) -> k + 1)\n"
+ 
++spec "directory_of — where a file stands" {
++    then "a directory, named with its last `/`, is its own" {
++        same("${directory_of("src/a/b.av")} ${directory_of("src/a/")} ${beside(beside("src/a/b.av"))}", "src/a src/a src/a/")
++    }
++    then "a file at the top stands in no directory" { same("[${directory_of("b.av")}] ${beside(beside("b.av"))}", "[] /") }
++}
++
++/// A mark, and every fn it marks in the program's closure.
++const MARKS: string = "export type Named = { name: string }\nexport fn step(_f: Named) {}\nexport type Stepping = { run: fn(int) -> int }\nexport collect steps: List<Stepping> = @step in closure as Stepping { run: it } by it.name\n"
++
++/// A file marking the fn `name`.
++fn marking(name: string) -> string { "use marks.{step, steps}\n@step\nfn ${name}(n: int) -> int { n + 1 }\n" }
++
+ spec "reached — the program a build asks" {
+     then "is the whole program's units, each its code" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+@@ -44,6 +59,30 @@ spec "reached — the program a build asks" {
+             "true",
+         )
+     }
++    then "gathers for a program its own module and the library, never the module around it" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(
++            same_program(
++                [
++                    "src/marks.av",
++                    MARKS,
++                    "src/tests/near.av",
++                    marking("near"),
++                    "src/tests/run/run.av",
++                    marking("far") + "let n = steps.length\n",
++                ],
++            ),
++            "true 3",
++        )
++    }
++    then "a program is at home in the module its entry stands in" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let _ = listed_from(["src/main.av", ""])
++        same(
++            ["src/main.av", "src/a/b.av", "src/a/c.av", "src/a/d/e.av"].map((p) -> "[${P.home_at(p).dir}]").join(" "),
++            "[] [/a] [/a] [/a/d]",
++        )
++    }
+     then "a call nothing answers does not stand, and the whole program says why" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         let entry = listed_from(["src/main.av", "let n = nope()\n"]).last()!
+@@ -54,7 +93,7 @@ spec "reached — the program a build asks" {
+         let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
+         let named = P.entry_read(entry).named
+         same(
+-            "${named.length > 0 && named.keys().all((n) -> P.unit_read(entry, named.get(n)!).unit.symbol.spelled() == n)}",
++            "${named.length > 0 && named.keys().all((n) -> P.unit_read(P.home_at(entry), named.get(n)!).unit.symbol.spelled() == n)}",
+             "true",
+         )
+     }
+diff --git a/packages/std-avra/src/tests/tested_spec.av b/packages/std-avra/src/tests/tested_spec.av
+index 1974a20..b2beb2f 100644
+--- a/packages/std-avra/src/tests/tested_spec.av
++++ b/packages/std-avra/src/tests/tested_spec.av
+@@ -8,7 +8,7 @@ use @std.io.{make_dirs, removed_tree, this_process, write_text}
+ use @std.path.{dir_of}
+ use @std.time.{now_ms}
+ use package.{AvraPackage}
+-use tested.{AvraHeldTest}
++use tested.{AvraHeldTest, AvraTestKind}
+ 
+ /// The package `p` holding `files`, each a path and its text, its tests as listed: each by its package, its path and
+ /// what it is held to.
+@@ -66,6 +66,15 @@ spec "tested — what a package's tests are" {
+             "inner:src/main.av:.expected=2",
+         )
+     }
++    then "goes by its path, the end of it, its name with or without what ends it, its directory, and a line of it" {
++        let t = AvraHeldTest {
++            package: AvraPackage { name: "p" },
++            path: "src/tests/a_spec.av",
++            kind: AvraTestKind.Specs,
++        }
++        let words = ["", "src/tests/a_spec.av", "a_spec.av", "a_spec", "a", "src/", "src/tests/a_spec.av:12", "spec", "b", "tests/"]
++        same(words.map((w) -> "${t.goes_by(w)}").join(" "), "true true true true true true true false false false")
++    }
+     then "a proof with no program beside it is no test" {
+         same(listed({"src/a.av": "", "src/gone.expected": "1"}), "")
+     }
+diff --git a/packages/std-meta/src/tests/embed/embed.av b/packages/std-meta/src/tests/embed/embed.av
+index a072ec7..9e79f65 100644
+--- a/packages/std-meta/src/tests/embed/embed.av
++++ b/packages/std-meta/src/tests/embed/embed.av
+@@ -4,4 +4,4 @@
+ use @std.meta.{embed}
+ const GREETING: string = embed("hello.txt")
+ const LINES: int = GREETING.split("\n").length
+-"${GREETING.trim()} ${LINES} ${GREETING.length}"
++println("${GREETING.trim()} ${LINES} ${GREETING.length}")
+diff --git a/packages/std-meta/src/tests/list_of/src/main.av b/packages/std-meta/src/tests/list_of/src/main.av
+index 9c6f38c..dc69125 100644
+--- a/packages/std-meta/src/tests/list_of/src/main.av
++++ b/packages/std-meta/src/tests/list_of/src/main.av
+@@ -41,4 +41,4 @@ show("E4", E4 { a: "1", b: "2", c: "3", d: "4" }.labels())
+ show("E5", E5 { a: "1", b: "2", c: "3", d: "4", e: "5" }.labels())
+ show("E6", E6 { a: "1", b: "2", c: "3", d: "4", e: "5", f: "6" }.labels())
+ show("E7", E7 { a: "1", b: "2", c: "3", d: "4", e: "5", f: "6", g: "7" }.labels())
+-"done"
++println("done")
+diff --git a/packages/std-meta/src/tests/record_reads/src/main.av b/packages/std-meta/src/tests/record_reads/src/main.av
+index 2d70b38..a742e20 100644
+--- a/packages/std-meta/src/tests/record_reads/src/main.av
++++ b/packages/std-meta/src/tests/record_reads/src/main.av
+@@ -8,4 +8,4 @@ use core.{reads}
+ 
+ println(reads())
+ 
+-"done"
++println("done")
+diff --git a/packages/std-test/src/c/child.c b/packages/std-test/src/c/child.c
+index aa0ff63..95b8010 100644
+--- a/packages/std-test/src/c/child.c
++++ b/packages/std-test/src/c/child.c
+@@ -177,6 +177,34 @@ void avra_test_tell(const char* text) {
+ 
+ int64_t avra_test_told_to(void) { return tell_fd; }
+ void avra_test_tells(int64_t fd) { tell_fd = (int)fd; }
++
++// THE DESCRIPTOR HANDED ACROSS AN EXEC: a copy that becomes another program leaves what it tells by open and names it
++// in the environment; the program takes it as it starts and lets the name go, so no child of its own finds it.
++static const char* const TELLS = "AVRA_TEST_TELLS";
++
++void avra_test_notes_reads(void);
++
++__attribute__((constructor)) static void told_by_maker(void) {
++    avra_test_notes_reads();  // once: the name that asks for it is let go
++    const char* fd = getenv(TELLS);
++    if (!fd) return;
++    tell_fd = atoi(fd);
++    fcntl(tell_fd, F_SETFD, FD_CLOEXEC);
++    unsetenv(TELLS);
++}
++
++// This copy becomes the program at `path`, standing in `dir`, each file it looks at noted in the file `reads`: never
++// answers.
++void avra_test_becomes(const char* path, const char* dir, const char* reads) {
++    char fd[16];
++    snprintf(fd, sizeof fd, "%d", tell_fd);
++    setenv(TELLS, fd, 1);
++    setenv("AVRA_TEST_READS", reads, 1);
++    fcntl(tell_fd, F_SETFD, 0);
++    if (chdir(dir) == 0) execl(path, path, (char*)0);
++    dprintf(2, "`%s` could not be run in `%s`: %s\n", path, dir, strerror(errno));
++    _exit(127);
++}
+ void avra_test_leaves(int64_t status) { fflush(NULL); _exit((int)status); }
+ int64_t avra_test_status(int64_t id) { return kid_of(id)->status; }
+ int64_t avra_test_micros(int64_t id) { return kid_of(id)->micros; }
+diff --git a/packages/std-test/src/c/reads.c b/packages/std-test/src/c/reads.c
+new file mode 100644
+index 0000000..d0eed90
+--- /dev/null
++++ b/packages/std-test/src/c/reads.c
+@@ -0,0 +1,79 @@
++#define _GNU_SOURCE
++// THE FILES A PROGRAM LOOKS AT, NOTED for whoever made its process: each path it opens or asks about, a line each in the
++// file the maker names, so what the program came to is kept only while they stand. A program nobody asks notes nothing.
++// These stand before the C library's own for everything this program links.
++#include <dirent.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#if defined(__APPLE__) && defined(__x86_64__)
++#define OPENDIR "opendir$INODE64"
++#else
++#define OPENDIR "opendir"
++#endif
++
++static int notes_fd = -1;
++static const char* const READS = "AVRA_TEST_READS";
++
++// Named by `child.c`, and by a link of a program that tells nothing, so this file is in every test.
++__attribute__((constructor)) void avra_test_notes_reads(void) {
++    const char* at = getenv(READS);
++    if (!at) return;
++    notes_fd = openat(AT_FDCWD, at, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
++    unsetenv(READS);
++}
++
++static void noted(const char* path) {
++    if (notes_fd < 0 || !path || !*path) return;
++    int kept = errno;
++    char line[2 * PATH_MAX + 2], here[PATH_MAX];
++    int n = path[0] == '/' || !getcwd(here, sizeof here) ? snprintf(line, sizeof line, "%s\n", path) : snprintf(line, sizeof line, "%s/%s\n", here, path);
++    if (n > 0 && n < (int)sizeof line && write(notes_fd, line, (size_t)n) < 0) notes_fd = -1;
++    errno = kept;
++}
++
++int open(const char* path, int flags, ...) {
++    va_list rest;
++    va_start(rest, flags);
++    int mode = flags & O_CREAT ? va_arg(rest, int) : 0;
++    va_end(rest);
++    noted(path);
++    return openat(AT_FDCWD, path, flags, mode);
++}
++
++int stat(const char* restrict path, struct stat* restrict into) {
++    noted(path);
++    return fstatat(AT_FDCWD, path, into, 0);
++}
++
++int lstat(const char* restrict path, struct stat* restrict into) {
++    noted(path);
++    return fstatat(AT_FDCWD, path, into, AT_SYMLINK_NOFOLLOW);
++}
++
++int access(const char* path, int how) {
++    noted(path);
++    return faccessat(AT_FDCWD, path, how, 0);
++}
++
++FILE* fopen(const char* restrict path, const char* restrict how) {
++    static FILE* (*own)(const char*, const char*);
++    if (!own) own = (FILE * (*)(const char*, const char*)) dlsym(RTLD_NEXT, "fopen");
++    noted(path);
++    return own(path, how);
++}
++
++DIR* opendir(const char* path) {
++    static DIR* (*own)(const char*);
++    if (!own) own = (DIR * (*)(const char*)) dlsym(RTLD_NEXT, OPENDIR);
++    noted(path);
++    return own(path);
++}
+diff --git a/packages/std-test/src/child.av b/packages/std-test/src/child.av
+index 240196a..f1cb8ad 100644
+--- a/packages/std-test/src/child.av
++++ b/packages/std-test/src/child.av
+@@ -4,6 +4,7 @@ extern fn avra_test_forked(leaf: int, limit: int, apart: int) -> int
+ extern fn avra_test_ended() -> int
+ extern fn avra_test_tell(text: string)
+ extern fn avra_test_told_to() -> int
++extern fn avra_test_becomes(path: string, dir: string, reads: string)
+ extern fn avra_test_leaves(status: int)
+ extern fn avra_test_status(id: int) -> int
+ extern fn avra_test_micros(id: int) -> int
+@@ -59,8 +60,13 @@ impl Child {
+     /// microseconds; with none, never.
+     static fn forked(work: fn() -> void, limit: int = 0) -> Child { made(avra_test_forked(0, limit, 0), work) }
+ 
+-    /// `work` in a copy of this process, which ends with it, its standard error kept apart from what it prints.
+-    static fn apart(work: fn() -> void) -> Child { made(avra_test_forked(0, 0, 1), work) }
++    /// `work` in a copy of this process, which ends with it, its standard error kept apart from what it prints; stopped
++    /// where it has told nothing in `limit` microseconds, with none never.
++    static fn apart(work: fn() -> void, limit: int = 0) -> Child { made(avra_test_forked(0, limit, 1), work) }
++
++    /// The program at `path` run in the directory `dir`, told what a copy of this process is told, as `apart` runs one;
++    /// each file it looks at noted in the file `reads`, a path a line, where it links this package.
++    static fn program(path: string, dir: string, reads: string, limit: int = 0) -> Child { Child.apart(() -> avra_test_becomes(path, dir, reads), limit) }
+ 
+     /// `work` in a copy of this process that is one case: one of those that run at once, in a group of its own,
+     /// stopped once it has run `limit` microseconds.
+diff --git a/packages/std-test/src/plain.av b/packages/std-test/src/plain.av
+index ed5486f..95690bb 100644
+--- a/packages/std-test/src/plain.av
++++ b/packages/std-test/src/plain.av
+@@ -2,14 +2,15 @@
+ use outcome.{Outcome}
+ use report.{Place, Total, View, path_read, placed, told_lines}
+ 
+-/// Says each failure, its place first on its line.
+-export type Plain = {}
++/// Says each failure, its place first on its line, and how it is asked again: of the program `by`, its tests those of the
++/// directory `of` where it was asked of one.
++export type Plain = { by: string = "avra2", of: string = "" }
+ 
+ impl View for Plain {
+     fn doing(_what: string) {}
+ 
+     fn refused(why: string, help: List<string>) {
+-        eprintln("avra2: ${why}")
++        eprintln("${self.by}: ${why}")
+         for line in help { eprintln("  ${line}") }
+     }
+ 
+@@ -17,7 +18,7 @@ impl View for Plain {
+         if o.held() { return }
+         println("FAIL ${placed(place)}${path_read(o)}${package_of(place)}")
+         for line in told_lines(o, place) { println("  ${line}") }
+-        if place != null { println("  rerun: avra2 test ${place!.file}:${place!.line}") }
++        if place != null { println("  rerun: ${self.by} test ${if self.of.is_empty() { "" } else { "${self.of} " }}${place!.file}:${place!.line}") }
+         println("")
+     }
+ 
+diff --git a/q-fixture/avra.toml b/q-fixture/avra.toml
+new file mode 100644
+index 0000000..663edb2
+--- /dev/null
++++ b/q-fixture/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "q"
++version = "0.0.1"
++
++[lib]
++name = "q"
++path = "src/q.av"
+diff --git a/q-fixture/src/q.av b/q-fixture/src/q.av
+new file mode 100644
+index 0000000..fb01529
+--- /dev/null
++++ b/q-fixture/src/q.av
+@@ -0,0 +1,5 @@
++use @std.engine.marks.{question}
++
++/// Twice `n`, as a question.
++@question
++export fn twice(n: int) -> int { n + n }
+diff --git a/q-fixture/src/tests/q_spec.av b/q-fixture/src/tests/q_spec.av
+new file mode 100644
+index 0000000..f3c49df
+--- /dev/null
++++ b/q-fixture/src/tests/q_spec.av
+@@ -0,0 +1,11 @@
++use @std.engine.engine.{Engine, engine}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{memory_store}
++use q.{twice}
++
++spec "q" {
++    then "answers" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        twice(2) == 4
++    }
++}
+diff --git a/red-fixture/avra.toml b/red-fixture/avra.toml
+new file mode 100644
+index 0000000..faa594a
+--- /dev/null
++++ b/red-fixture/avra.toml
+@@ -0,0 +1,7 @@
++[package]
++name = "red"
++version = "0.0.1"
++
++[lib]
++name = "red"
++path = "src/red.av"
+diff --git a/red-fixture/src/red.av b/red-fixture/src/red.av
+new file mode 100644
+index 0000000..2eeb071
+--- /dev/null
++++ b/red-fixture/src/red.av
+@@ -0,0 +1,2 @@
++/// Twice `n`.
++export fn twice(n: int) -> int { n + n }
+diff --git a/red-fixture/src/tests/broken_spec.av b/red-fixture/src/tests/broken_spec.av
+new file mode 100644
+index 0000000..4009cd2
+--- /dev/null
++++ b/red-fixture/src/tests/broken_spec.av
+@@ -0,0 +1,3 @@
++spec "broken" {
++    then "names nothing" { nope(1) == 1 }
++}
+diff --git a/red-fixture/src/tests/caseless_spec.av b/red-fixture/src/tests/caseless_spec.av
+new file mode 100644
+index 0000000..2081309
+--- /dev/null
++++ b/red-fixture/src/tests/caseless_spec.av
+@@ -0,0 +1 @@
++spec "a group of nothing" {}
+diff --git a/red-fixture/src/tests/dropped_spec.av b/red-fixture/src/tests/dropped_spec.av
+new file mode 100644
+index 0000000..7293759
+--- /dev/null
++++ b/red-fixture/src/tests/dropped_spec.av
+@@ -0,0 +1,6 @@
++spec "dropped" {
++    then "two bare answers" {
++        1 == 2
++        1 == 1
++    }
++}
+diff --git a/red-fixture/src/tests/empty_spec.av b/red-fixture/src/tests/empty_spec.av
+new file mode 100644
+index 0000000..cd01831
+--- /dev/null
++++ b/red-fixture/src/tests/empty_spec.av
+@@ -0,0 +1 @@
++// nothing here
+diff --git a/red-fixture/src/tests/exits_spec.av b/red-fixture/src/tests/exits_spec.av
+new file mode 100644
+index 0000000..6c31fab
+--- /dev/null
++++ b/red-fixture/src/tests/exits_spec.av
+@@ -0,0 +1,8 @@
++use @std.process.{exit, Exit}
++
++spec "exits" {
++    then "ends its process with 0" {
++        exit(Exit.Clean)
++        true
++    }
++}
+diff --git a/red-fixture/src/tests/failing_spec.av b/red-fixture/src/tests/failing_spec.av
+new file mode 100644
+index 0000000..bdce21f
+--- /dev/null
++++ b/red-fixture/src/tests/failing_spec.av
+@@ -0,0 +1,8 @@
++use red.{twice}
++
++spec "failing" {
++    then "doubles" { twice(2) == 4 }
++    given "a wrong case" {
++        then "does not hold" { same("${twice(2)}", "5") }
++    }
++}
+diff --git a/red-fixture/src/tests/held_spec.av b/red-fixture/src/tests/held_spec.av
+new file mode 100644
+index 0000000..8afc98c
+--- /dev/null
++++ b/red-fixture/src/tests/held_spec.av
+@@ -0,0 +1,5 @@
++use red.{twice}
++
++spec "held" {
++    then "doubles" { twice(2) == 4 }
++}
+diff --git a/red-fixture/src/tests/right/right.av b/red-fixture/src/tests/right/right.av
+new file mode 100644
+index 0000000..c77786f
+--- /dev/null
++++ b/red-fixture/src/tests/right/right.av
+@@ -0,0 +1 @@
++println("2")
+diff --git a/red-fixture/src/tests/right/right.expected b/red-fixture/src/tests/right/right.expected
+new file mode 100644
+index 0000000..0cfbf08
+--- /dev/null
++++ b/red-fixture/src/tests/right/right.expected
+@@ -0,0 +1 @@
++2
+diff --git a/red-fixture/src/tests/signalled_spec.av b/red-fixture/src/tests/signalled_spec.av
+new file mode 100644
+index 0000000..4cba0c1
+--- /dev/null
++++ b/red-fixture/src/tests/signalled_spec.av
+@@ -0,0 +1,8 @@
++extern fn abort()
++
++spec "signalled" {
++    then "aborts" {
++        abort()
++        true
++    }
++}
+diff --git a/red-fixture/src/tests/slow_spec.av b/red-fixture/src/tests/slow_spec.av
+new file mode 100644
+index 0000000..2acb5b5
+--- /dev/null
++++ b/red-fixture/src/tests/slow_spec.av
+@@ -0,0 +1,7 @@
++spec "slow" {
++    then "never ends" {
++        mut n = 0
++        while n >= 0 { n = (n + 1) % 1000 }
++        n == 0
++    }
++}
+diff --git a/red-fixture/src/tests/topless_spec.av b/red-fixture/src/tests/topless_spec.av
+new file mode 100644
+index 0000000..36b8151
+--- /dev/null
++++ b/red-fixture/src/tests/topless_spec.av
+@@ -0,0 +1,7 @@
++let xs = [1]
++let at = xs.length + 3
++let x = xs[at]
++
++spec "never reached" {
++    then "holds" { x == 1 }
++}
+diff --git a/red-fixture/src/tests/trapping_spec.av b/red-fixture/src/tests/trapping_spec.av
+new file mode 100644
+index 0000000..a248924
+--- /dev/null
++++ b/red-fixture/src/tests/trapping_spec.av
+@@ -0,0 +1,8 @@
++spec "trapping" {
++    then "reads past the end" {
++        let xs = [1]
++        let at = xs.length + 3
++        xs[at] == 1
++    }
++    then "holds" { true }
++}
+diff --git a/red-fixture/src/tests/wrong/wrong.av b/red-fixture/src/tests/wrong/wrong.av
+new file mode 100644
+index 0000000..c77786f
+--- /dev/null
++++ b/red-fixture/src/tests/wrong/wrong.av
+@@ -0,0 +1 @@
++println("2")
+diff --git a/red-fixture/src/tests/wrong/wrong.expected b/red-fixture/src/tests/wrong/wrong.expected
+new file mode 100644
+index 0000000..00750ed
+--- /dev/null
++++ b/red-fixture/src/tests/wrong/wrong.expected
+@@ -0,0 +1 @@
++3

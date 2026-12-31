@@ -1,0 +1,548 @@
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -1093,6 +1093,29 @@
+     return -1;
+ }
+ 
++/* How many octets keeping (high, low) through the sweep writes again: none where what holds it stands. */
++int64_t avra_engine_store_kept_size(void* p, int64_t high, int64_t low) {
++    Store* s = p;
++    Slot at;
++    if (!found(s, high, low, &at)) return 0;
++    Segment* g = &s->segments[slot_segment(at)];
++    return g->doomed && record_mapped(g, slot_offset(at)) ? record_size(g, slot_offset(at)) : 0;
++}
++
++/* The octets the tiers hold: what one that covers all that stands takes, at most. */
++int64_t avra_engine_store_tiers_size(void* p) {
++    Store* s = p;
++    int64_t n = 0;
++    for (int64_t i = 0; i < s->tier_count; i++) n += s->tiers[i].length;
++    return n;
++}
++
++/* The octets free on the store's disk; -1 where the system does not say. */
++int64_t avra_engine_store_room(void* p) {
++    struct statvfs v;
++    return statvfs(((Store*)p)->dir, &v) == 0 ? (int64_t)v.f_bavail * (int64_t)v.f_frsize : -1;
++}
++
+ int64_t avra_engine_store_io_reads(void* p) { return ((Store*)p)->io_reads; }
+ int64_t avra_engine_store_torn(void* p) { return ((Store*)p)->torn; }
+ int64_t avra_engine_store_fresh_count(void* p) { return ((Store*)p)->fresh.used; }
+@@ -1102,8 +1125,22 @@
+ 
+ void avra_engine_store_released(void* p);
+ 
++/* What a sweep that ends here wrote and did not place, let go: nothing else ever reads it. */
++static void unplaced_removed(Store* s) {
++    char file[1200];
++    if (s->copy >= 0) {
++        snprintf(file, sizeof file, "%s/%s.staged", s->segments_dir, s->segments[s->copy].name);
++        unlink(file);
++    }
++    if (s->tier_staged[0]) {
++        snprintf(file, sizeof file, "%s/%s.staged", s->tiers_dir, s->tier_staged);
++        unlink(file);
++    }
++}
++
+ void avra_engine_store_close(void* p) {
+     Store* s = p;
++    unplaced_removed(s);
+     sealing_ended(s);
+     avra_engine_store_released(p);
+     for (int64_t i = 0; i < s->count; i++) {
+@@ -1498,27 +1535,32 @@
+     return lost;
+ }
+ 
+-/* The octets the store's files hold: each standing segment and each blob's own file. */
+-int64_t avra_engine_store_octets(void* p) {
+-    Store* s = p;
++/* The octets the files in `dir` hold. */
++static int64_t files_octets(const char* dir) {
++    DIR* d = opendir(dir);
+     int64_t total = 0;
+     struct stat st;
++    struct dirent* e;
++    while (d && (e = readdir(d))) {
++        char file[1200];
++        snprintf(file, sizeof file, "%s/%s", dir, e->d_name);
++        if (e->d_name[0] != '.' && stat(file, &st) == 0) total += st.st_size;
++    }
++    if (d) closedir(d);
++    return total;
++}
++
++/* The octets the store's files hold: each standing segment, its tiers, and each blob's own file. */
++int64_t avra_engine_store_octets(void* p) {
++    Store* s = p;
++    int64_t total = files_octets(s->tiers_dir);
+     for (int64_t i = 0; i < s->count; i++) {
+         int64_t size = s->segments[i].gone ? 0 : segment_size(&s->segments[i]);
+         total += size > 0 ? size : 0;
+     }
+     char blobs[1024];
+     snprintf(blobs, sizeof blobs, "%s/blobs", s->dir);
+-    DIR* d = opendir(blobs);
+-    if (!d) return total;
+-    struct dirent* e;
+-    while ((e = readdir(d))) {
+-        char file[1100];
+-        snprintf(file, sizeof file, "%s/%s", blobs, e->d_name);
+-        if (e->d_name[0] != '.' && stat(file, &st) == 0) total += st.st_size;
+-    }
+-    closedir(d);
+-    return total;
++    return total + files_octets(blobs);
+ }
+ 
+ /* A LEASE: a reader's hold on blobs it reads by their files, a file of hashes under `leases/`, locked while its reader
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -12,6 +12,7 @@
+ //! removed by hand — is let go where it is missed (`placed`), so it is asked again.
+ use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
+ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
++use @std.engine.store.{EngineSwept}
+ use @std.io.{is_dir}
+ use @std.time.{wall_secs}
+ 
+@@ -240,11 +241,12 @@
+     /// another store stands open.
+     fn compacted() -> int? { self.compacting()?.ended() }
+ 
+-    /// A compaction begun, what stands now marked: none where another store stands open, which it would only slow.
+-    fn compacting() -> EngineCompaction? {
++    /// A compaction begun, what stands now marked: none where another store stands open, which it would only slow. It
++    /// writes beside the store only where `spare` octets of its disk stay free.
++    fn compacting(spare: int = COMPACTION_SPARE) -> EngineCompaction? {
+         if !self.store.stands_alone() { return null }
+         self.store.sweeping()
+-        let begun = EngineCompaction { engine: self }
++        let begun = EngineCompaction { engine: self, spare: spare }
+         begun.marked()
+         begun
+     }
+@@ -353,6 +355,20 @@
+         !is_dir(root)
+     }
+ 
++    /// Why a compaction begun now would stand back as the last one did: the room it lacked is lacking still, or another
++    /// store stands open again. None where none stood back since the last whole one, or what stopped it has changed.
++    fn stands_back() -> EngineStoodBack? {
++        let note? = EngineStoodBack.from_saved(self.named_blob(stood_back_key())?) else { return null }
++        match note {
++            .Crowded -> if self.store.stands_alone() { null } else { note },
++            .Short(wants) -> if self.store.room() < wants { note } else { null },
++            .Unkept(until) -> if wall_secs() < until { note } else { null },
++        }
++    }
++
++    /// A compaction stood back, and why: what the next one asks before it marks anything.
++    fn stood_back(why: EngineStoodBack) { self.store.name(stood_back_key(), self.store.kept(why.saved())) }
++
+     /// The octets the store held when it was last compacted; none where it never was.
+     fn compacted_octets() -> int {
+         let saved? = self.named_blob(compacted_key()) else { return 0 }
+@@ -448,15 +464,59 @@
+     asked: EngineHashes = hashes(),
+     held: EngineHashes = hashes(),
+     roots: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// The octets of the disk that stay free, whatever is written beside the store.
++    spare: int = COMPACTION_SPARE,
++    /// Whether what is marked is yet to be written again, and the room that asks where the disk has less.
++    unwritten: Cell<bool> = Cell.new(false),
++    wants: Cell<int?> = Cell.new(null),
++    /// Whether something marked was not to be read.
++    unkept: Cell<bool> = Cell.new(false),
+ }
+ 
++/// Why a compaction stood back.
++@Encoded
++export enum EngineStoodBack {
++    /// Another store stood open throughout.
++    Crowded
++    /// The disk had less than `wants` octets free.
++    Short(wants: int)
++    /// Something a kept frontier reaches is not to be read, so nothing may go: not looked at again before `until`, in
++    /// seconds of the wall clock, since what reaches it must be built or retired first.
++    Unkept(until: int)
++}
++
++/// How long a compaction stands back for a record it cannot read: an hour.
++const UNKEPT_WAIT_SECS: int = 3600
++
+ impl EngineCompaction {
+-    /// What no mark reaches let go, a step at a time, and how many files went; none where another store stands open: asked
+-    /// again, it goes on from where it stopped. Ended once, it is asked nothing more.
++    /// Why this one went no further.
++    fn stopped_by() -> EngineStoodBack {
++        if self.unkept.get() { return EngineStoodBack.Unkept(wall_secs() + UNKEPT_WAIT_SECS) }
++        let wants? = self.wants.get() else { return EngineStoodBack.Crowded }
++        EngineStoodBack.Short(wants)
++    }
++
++    /// What is marked written again beside the store, where no other stands open and the disk has the room for it: whether
++    /// it is.
++    fn written() -> bool {
++        if !self.unwritten.get() { return true }
++        let store = self.engine.store
++        if !store.stands_alone() { return false }
++        let wants = store.kept_octets(self.reached) + self.spare
++        self.wants.set(if store.room() < wants { wants } else { null })
++        if self.wants.get() != null { return false }
++        store.kept_through(self.reached)
++        self.unwritten.set(false)
++        true
++    }
++
++    /// What no mark reaches let go, a step at a time, and how many files went; none where another store stands open, or
++    /// where the disk has no room for what is written again: asked again, it goes on from where it stopped. Ended once, it
++    /// is asked nothing more.
+     fn ended() -> int? {
+         let e = self.engine
+         while true {
+-            match e.store.swept() {
++            match self.stepped() {
+                 .Done(gone) -> {
+                     for set in [self.reached, self.asked, self.held] { set.freed() }
+                     e
+@@ -467,15 +527,26 @@
+                         )
+                     return gone
+                 },
+-                .Stands or .Unkept -> { return null },
+-                .Moved -> self.marked(),
+-                .More -> { continue },
++                .Unkept -> {
++                    self.unkept.set(true)
++                    return null
++                },
++                .Stands -> { return null },
++                rest -> { continue },
+             }
+         }
+         null
+     }
+ 
+-    /// What every root reaches as it stands now marked, and kept through the sweep: each root that named otherwise when last marked, read; each
++    /// One step: what is marked written again first, so no step lets go of it, and what moved since marked after.
++    fn stepped() -> EngineSwept {
++        if !self.written() { return EngineSwept.Stands }
++        let step = self.engine.store.swept()
++        if step is .Moved { self.marked() }
++        step
++    }
++
++    /// What every root reaches as it stands now marked, to be kept through the sweep: each root that named otherwise when last marked, read; each
+     /// question it holds that was not asked before, and each whose traces moved since, its traces read.
+     fn marked() {
+         let e = self.engine
+@@ -502,7 +573,7 @@
+                 },
+             )
+         fresh.freed()
+-        e.store.kept_through(self.reached)
++        self.unwritten.set(true)
+     }
+ }
+ 
+@@ -550,6 +621,12 @@
+ 
+ /// How long a frontier nobody keeps stands: fourteen days.
+ const RETIRED_AFTER_MS: int = 1209600000
++
++/// How much of the disk a compaction leaves free, whatever it writes beside the store: one and a half gigabytes.
++const COMPACTION_SPARE: int = 1500000000
++
++/// The name why the last compaction stood back is kept under: a whole one lets go of it.
++fn stood_back_key() -> EngineHash { hash("compaction stood back".bytes()) }
+ 
+ /// What no clock counting from a machine's boot reaches: a keeper's time at or under it is of such a clock, so it says
+ /// nothing of the frontier's age.
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -127,6 +127,18 @@
+         avra_engine_store_sweeping(self.live())
+     }
+ 
++    fn kept_octets(keep: EngineHashes) -> int {
++        let octets = Cell.new(avra_engine_store_tiers_size(self.live()))
++        keep
++            .each(
++                (h) -> octets
++                    .set(octets.get() + avra_engine_store_kept_size(self.live(), h.high, h.low)),
++            )
++        octets.get()
++    }
++
++    fn room() -> int { avra_engine_store_room(self.live()) }
++
+     fn kept_through(keep: EngineHashes) { keep.each((h) -> { let _ = avra_engine_store_kept_anew(self.live(), h.high, h.low) }) }
+ 
+     /// Where what is kept cannot be written again nothing more goes, and the job stops, saying so.
+@@ -264,6 +276,9 @@
+ extern fn avra_engine_store_contains(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_placed(s: ptr, high: int, low: int) -> int
+ extern fn avra_engine_store_kept_anew(s: ptr, high: int, low: int) -> int
++extern fn avra_engine_store_kept_size(s: ptr, high: int, low: int) -> int
++extern fn avra_engine_store_tiers_size(s: ptr) -> int
++extern fn avra_engine_store_room(s: ptr) -> int
+ extern fn avra_engine_store_stands_alone(s: ptr) -> int
+ extern fn avra_engine_store_sweeping(s: ptr)
+ extern fn avra_engine_store_swept(s: ptr) -> int
+--- a/packages/std-engine/src/store/store.av
++++ b/packages/std-engine/src/store/store.av
+@@ -52,6 +52,12 @@
+     /// A sweep begun: all that stands here now is to go, but what `kept_through` keeps.
+     fn sweeping()
+ 
++    /// How many octets keeping what `keep` names through the sweep writes beside the store.
++    fn kept_octets(keep: EngineHashes) -> int
++
++    /// The octets free where the store lies.
++    fn room() -> int
++
+     /// What `keep` names kept through the sweep, written again where what holds it is to go.
+     fn kept_through(keep: EngineHashes)
+ 
+@@ -196,6 +202,10 @@
+     fn stands_alone() -> bool { false }
+ 
+     fn sweeping() {}
++
++    fn kept_octets(_keep: EngineHashes) -> int { 0 }
++
++    fn room() -> int { 0 }
+ 
+     fn kept_through(_keep: EngineHashes) {}
+ 
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -2,7 +2,8 @@
+ // of the rest, a blob a question kept beside its answer among it. Each "process" is a fresh engine over one store.
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+-use @std.engine.hash.{EngineHash, EngineHashes, hashes}
++use @std.engine.frontier.{EngineStoodBack}
++use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.engine.store.{EngineDiskStore, EnginePath, EnginePlaced, disk_store}
+ use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
+ use @std.test.{Answer, facts, same}
+@@ -442,9 +443,8 @@
+                 while seen.get().length < 6 {
+                     words = words + "b"
+                     let made = ran(dir, words)
+-                    let _ = store.swept()
+-                    job.marked()
+-                    let _ = store.swept()
++                    let _ = job.stepped()
++                    let _ = job.stepped()
+                     seen.push("${holds(dir, made.blob)} ${ran(dir, words).worked} ${lost(dir)}")
+                 }
+                 let went = job.ended()
+@@ -523,6 +523,123 @@
+     let set = hashes()
+     for h in all { set.mark(h) }
+     set
++}
++
++/// How many files a sweep staged beside the segments and the tiers of the store in `dir`, or put nowhere.
++fn staged(dir: EnginePath) -> int {
++    [n for at in ["segments", "tiers"] for n in list_dir("${dir.of}/${at}") catch [] if n.ends_with(".staged")]
++        .length
++}
++
++/// A store in `dir` holding three worlds, two of them reached, and its job's engine over it.
++fn job_over(dir: EnginePath) -> Engine {
++    for words in ["a", "bb", "ccc"] { let _ = ran(dir, words) }
++    Engine.opened(disk_store(dir), definitions())
++}
++
++/// Why a job stood back, spelled; "none" where none did.
++fn why(note: EngineStoodBack?) -> string {
++    let v? = note else { return "none" }
++    match v { .Crowded -> "crowded", .Short(_) -> "short", .Unkept(_) -> "unkept" }
++}
++
++spec "a compaction looks before it writes" {
++    then "while another store stands open nothing is written beside, and once it closes the compaction goes on" {
++        in_dir(
++            "looks",
++            (dir) -> {
++                let e = job_over(dir)
++                let job = e.compacting()!
++                let reader = disk_store(dir)
++                let during = "${job.ended() == null} ${staged(dir)} ${why(job.stopped_by())}"
++                reader.closed()
++                let after = "${job.ended() != null} ${staged(dir)} ${lost(dir)}"
++                e.store.closed()
++                same("${during} | ${after}", "true 0 crowded | true 0 0")
++            },
++        )
++    }
++    then "where the disk has no room for what it writes again it writes nothing, lets go of nothing, and says how much it wants" {
++        in_dir(
++            "short",
++            (dir) -> {
++                let e = job_over(dir)
++                let before = files(dir)
++                let job = e.compacting(spare: 1 << 60)!
++                let went = job.ended()
++                let wants = job.wants.get() ?? 0
++                e.store.closed()
++                same(
++                    "${went == null} ${staged(dir)} ${files(dir) == before} ${wants > 1 << 60} ${why(job.stopped_by())}",
++                    "true 0 true true short",
++                )
++            },
++        )
++    }
++    then "told to keep what it cannot read it lets go of nothing, and the next stands back for a while" {
++        in_dir(
++            "unread",
++            (dir) -> {
++                let e = job_over(dir)
++                let before = files(dir)
++                let job = e.compacting()!
++                job.reached.mark(hash("nobody kept this".bytes()))
++                let went = job.ended()
++                e.stood_back(job.stopped_by())
++                let after = why(e.stands_back())
++                e.store.closed()
++                same("${went == null} ${files(dir) == before} ${after}", "true true unkept")
++            },
++        )
++    }
++    then "a job that stood back for room is not begun again until there is as much, and one that was crowded until it stands alone" {
++        in_dir(
++            "again",
++            (dir) -> {
++                let e = job_over(dir)
++                let fresh = why(e.stands_back())
++                e.stood_back(EngineStoodBack.Short(1 << 60))
++                let short = why(e.stands_back())
++                e.stood_back(EngineStoodBack.Short(1))
++                let roomy = why(e.stands_back())
++                e.stood_back(EngineStoodBack.Crowded)
++                let other = disk_store(dir)
++                let crowded = why(e.stands_back())
++                other.closed()
++                let alone = why(e.stands_back())
++                e.stood_back(EngineStoodBack.Short(1 << 60))
++                let _ = e.compacted()
++                let whole = why(e.stands_back())
++                e.store.closed()
++                same(
++                    "${fresh} ${short} ${roomy} ${crowded} ${alone} ${whole}",
++                    "none short none crowded none none",
++                )
++            },
++        )
++    }
++    then "a sweep given up after it wrote leaves no file of its own behind" {
++        in_dir(
++            "given_up",
++            (dir) -> {
++                let store = disk_store(dir)
++                let h = store.kept(octets(5))
++                for i in 0..200 { let _ = store.kept(octets(i).slice(0, 40000)) }
++                store.merged()
++                let keep = hashes_of([h].concat([hash(octets(i).slice(0, 40000)) for i in 0..200]))
++                store.sweeping()
++                store.kept_through(keep)
++                let reader = disk_store(dir)
++                let step = match store.swept() { .Stands -> "stands", rest -> "went on" }
++                let during = staged(dir) > 0
++                store.closed()
++                let left = staged(dir)
++                let whole = reader.blob(h)?.length
++                reader.closed()
++                same("${step} ${during} ${left} ${whole ?? 0}", "stands true 0 100000")
++            },
++        )
++    }
+ }
+ 
+ /// Whether the frontier `w` is retired, last kept at `at` by a program that names no directory.
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -6,7 +6,7 @@
+ use @std.avra.generated.{generating, refusal_told}
+ use generators.{STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+-use @std.engine.frontier.{EngineCompaction}
++use @std.engine.frontier.{EngineCompaction, EngineStoodBack}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+@@ -103,10 +103,30 @@
+     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+     ctx engine = Engine.opened(store, definitions())
+     if !in_force().outgrown() { return told(said, not_owed()) }
+-    let went? = alone_compacted() else { return told(said, not_alone()) }
+-    told(said, compacted_files(went, store.sweep_told()))
++    let before = in_force().stands_back()
++    if before != null { return stood_back(said, before!) }
++    match alone_compacted() {
++        .Ok(went) -> told(said, compacted_files(went, store.sweep_told())),
++        .Err(why) -> {
++            in_force().stood_back(why)
++            stood_back(said, why)
++        },
++    }
+ }
+ 
++/// Why the job stood back, said where `said`; a disk too full is said always, so the next build hears of it: status 0.
++fn stood_back(said: bool, why: EngineStoodBack) -> int {
++    match why {
++        .Crowded -> told(said, not_alone()),
++        .Unkept(_) -> told(said, not_read()),
++        .Short(wants) -> {
++            let words = no_room(wants, in_force().store.room())
++            if said { println(words) } else { eprintln(words) }
++            0
++        },
++    }
++}
++
+ /// How many blobs the machine's store records whose file is gone, and how many files it holds that no record names, said in
+ /// a line: its status, 1 where a file is gone.
+ fn verified() -> int {
+@@ -134,16 +154,17 @@
+ 
+ /// The store compacted once no other stands open, looked for again every `JOB_WAIT` up to `JOB_LOOKS` times — so the
+ /// job yields to every build, the one that started it first — and begun once, marking only what moved at each look: what
+-/// went, none where another stood throughout.
+-fn alone_compacted() -> int? {
++/// went, or why it stood back: another stood throughout, or the disk has no room for what it writes beside the store.
++fn alone_compacted() -> Result<int, EngineStoodBack> {
+     mut begun: EngineCompaction? = null
+     for _look in 0..JOB_LOOKS {
+         begun = begun ?? in_force().compacting()
+         let went = begun?.ended()
+-        if went != null { return went }
++        if went != null { return .Ok(went!) }
++        if begun?.unkept.get() == true || begun?.wants.get() != null { break }
+         sleep(secs(JOB_WAIT))
+     }
+-    null
++    .Err(begun?.stopped_by() ?? EngineStoodBack.Crowded)
+ }
+ 
+ /// How many seconds apart, and how many times, the job looks for the store standing alone.
+@@ -173,6 +194,12 @@
+ fn job_running() -> string { "the store's job is running in another process" }
+ 
+ fn not_owed() -> string { "no compaction is owed: the store has not outgrown what it held after its last one" }
++
++fn no_room(wants: int, room: int) -> string {
++    "the store is not compacted: that takes ${wants / 1000000} MB of free disk, and ${room / 1000000} MB stand free"
++}
++
++fn not_read() -> string { "the store is not compacted: something a kept build reaches is not to be read" }
+ 
+ fn not_alone() -> string { "another writer stood throughout: the store is compacted when it stands alone" }
+ 

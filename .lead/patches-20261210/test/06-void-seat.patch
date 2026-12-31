@@ -1,0 +1,86 @@
+From 42dd7466e74bf174bb0f75f6a7fee8129c3ce224 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Fri, 11 Dec 2026 06:57:22 -0800
+Subject: [PATCH] std-avra: a lambda in a seat that answers nothing answers
+ nothing
+
+`fn late(f: fn(E))` and `late((e) -> e.went(1))`, `went` a method answering `int?`: LLVM refused the lambda (avra-8sb5.10.353).
+The seat gave its `void` to a call whose receiver was not known yet, so the method was called in a layout it does not
+answer in; and the lambda handed back a value its caller never reads. A value not known yet now stays to be learned, and
+the lambda lets its value go.
+
+prior: none
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QBqJukgeMGYtm6R9BwmUyn
+---
+ packages/std-avra/src/lowers.av            | 3 ++-
+ packages/std-avra/src/tests/lowers_spec.av | 7 +++++++
+ packages/std-avra/src/tests/unwind_spec.av | 4 ++--
+ packages/std-avra/src/types.av             | 2 +-
+ 4 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index e628dfd3e2..1d2441f801 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -3204,8 +3204,9 @@ impl AvraLowering {
+         let v = if carries { inside.framed(false, () -> inside.entered_under(e, closure!, value)) } else { inside.operand(e, value) }
+         let last = body.nodes(value).first()
+         let filled = if answer == null || last == null || v == null { v } else { body.filled_unseated(last!, v!, answer!) }
+-        let given = if answers { filled ?? body.nothing() } else { body.nothing() }
+         let owed = if answer == null { null } else { avra_layout(answer!, self.laying) }
++        // a caller of a fn that answers nothing reads no answer, so what a lambda's body ends in is let go here
++        let given = if answers && !(owed != null && owed! is .Void) { filled ?? body.nothing() } else { body.nothing() }
+         let made = if owed != null && body.held_layout(given) is .Void && !(owed! is .Void) { body.zero(owed!) } else { given }
+         let back = keeping.answered_back(made)
+         let gives = if tasked { body.answer_cell(e, back) ?? back } else { back }
+diff --git a/packages/std-avra/src/tests/lowers_spec.av b/packages/std-avra/src/tests/lowers_spec.av
+index 2054b6f33d..4cc8018636 100644
+--- a/packages/std-avra/src/tests/lowers_spec.av
++++ b/packages/std-avra/src/tests/lowers_spec.av
+@@ -1650,6 +1650,13 @@ spec "lowers — `.f(…)` is the member `f` named, then called" {
+             "H::f: {; } r1; ret r1 | g: {; r1 = 1; r2 = 0; r3 = 0; } r3; ret r3 | k: {; r1 = 1; r2 = 0; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = rt avra_slot_get(r3, r4); r6 = r5(r3, r1); } r6; ret r6 |  | `H` has a field and a method both named `f`, and a call of `.f(…)` names neither",
+         )
+     }
++    then "a lambda in a seat that answers nothing answers nothing, whatever its value is laid out as" {
++        let text = "type E = { n: int, m: int }\nimpl E {\n    fn went(x: int) -> int? { x }\n}\nfn late(f: fn(E)) { f(E { n: 1, m: 2 }) }\nlate((e) -> e.went(1))"
++        same(
++            program(text),
++            "E::went: {; r2 = true; r3 = pack(r2, r1); } r3; ret r3 | late: {; r1 = 1; r2 = 2; r3 = pack(r1, r2); r4 = 0; r5 = rt avra_slot_get(r0, r4); r6 = r5(r0, r3); r7 = 0; } r7; ret r7 | ~lambda_arrow_0: {; r2 = 1; r3 = E::went(r1, r2); r4 = 0; } r4; ret r4 | r0 = &~lambda_arrow_0; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = late(r2)",
++        )
++    }
+     then "`?.f(…)`: the method called on what is present, read out of the box that carries it" {
+         same(
+             program(
+diff --git a/packages/std-avra/src/tests/unwind_spec.av b/packages/std-avra/src/tests/unwind_spec.av
+index d057ee09a5..82272f0095 100644
+--- a/packages/std-avra/src/tests/unwind_spec.av
++++ b/packages/std-avra/src/tests/unwind_spec.av
+@@ -6,8 +6,8 @@ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineStore, memory_store}
+ use @std.ir.{Ins, Reg}
+ use @std.test.{same}
+-use lowers.{AvraUnit}
+-use package.{AvraSources}
++use lowers.{AvraBuilt, AvraUnit}
++use package.{AvraPackage, AvraSources}
+ 
+ /// The calls the unit `u` makes, each followed by `?` where an unwind test reads the flag after it, `, ` between.
+ fn tested(u: AvraUnit) -> string {
+diff --git a/packages/std-avra/src/types.av b/packages/std-avra/src/types.av
+index 1b8040e86f..3bea2dd32f 100644
+--- a/packages/std-avra/src/types.av
++++ b/packages/std-avra/src/types.av
+@@ -114,7 +114,7 @@ once fn avra_lifts() -> List<SyntaxLift> {
+     [
+         lift("'t", "Result<'t, 'e>"),
+         lift("'r", "fn<'e, 'r>", direct: true),
+-        lift("'r", VOID, direct: true),
++        lift("'r", VOID),
+         lift("'t", "=<'t>"),
+         lift("'t", "dyn<'u>", direct: true, holds: IMPL),
+         SyntaxLift {
+-- 
+2.55.0
+

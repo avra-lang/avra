@@ -1,0 +1,325 @@
+From f1e34dafeb3d679714f32a496d601eb5a2aa4528 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Fri, 11 Dec 2026 06:51:23 -0800
+Subject: [PATCH] runtime: a program whose own stack runs out says so
+
+A runaway on the main stack ended as a bare signal (139), in a whole
+build and a development one alike; only a task's overflow was said. The
+handler is now its own file, avra_stack.c: it runs on a stack of its own
+from the program's start, scheduler or none, tells the guard below the
+main stack and a task's guard from any other fault, and ends with
+avra_trap's words and status 2. A fault in no guard is the crash it was.
+
+prior: none ("stack overflow", "overflow guard", "probes"). Not avra
+10.346: that one is C compiled by a clang that is not Apple's, which can
+step over a guard whole.
+
+What it costs a start, on this Mac: 8.5 us in the middle of 41 runs, 6.6 the
+least (a signal stack and two handlers set). On Linux pthread_getattr_np also
+reads /proc/self/maps: not measured.
+
+Seen to fail first: "main's own overflow" in fiber_adversarial_test held
+the bare signal as right, and answered 139 before. 40 checks pass on this
+Mac, arm64. Linux's side (pthread_getattr_np) compiled nowhere yet: MEANING 222.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QBqJukgeMGYtm6R9BwmUyn
+---
+ runtime/avra_fiber.c                   | 59 +++-------------
+ runtime/avra_runtime.c                 |  2 +
+ runtime/avra_stack.c                   | 93 ++++++++++++++++++++++++++
+ runtime/avra_stack.h                   | 15 +++++
+ runtime/tests/fiber_adversarial_test.c | 21 +++++-
+ 5 files changed, 138 insertions(+), 52 deletions(-)
+ create mode 100644 runtime/avra_stack.c
+ create mode 100644 runtime/avra_stack.h
+
+diff --git a/runtime/avra_fiber.c b/runtime/avra_fiber.c
+index 6771b34..c340dd8 100644
+--- a/runtime/avra_fiber.c
++++ b/runtime/avra_fiber.c
+@@ -38,6 +38,7 @@
+ #include <mach-o/getsect.h>
+ #endif
+ #include "avra_fiber.h"
++#include "avra_stack.h"
+ #include "avra_unwind.h"
+ #include "avra_runtime.h"
+ #include "avra_platform.h"
+@@ -1522,7 +1523,6 @@ typedef struct { Stack* at; size_t len; size_t cap; size_t clean; } Pool;   // m
+ static Pool g_guarded = {0};
+ static Pool g_shared = {0};
+ 
+-static void guard_handler_install(void);
+ static void tasks_door_opened(void);
+ static void tasks_door_named(void);
+ 
+@@ -1611,6 +1611,12 @@ static void guards_settle(void) {
+     g_guards_all = 1;
+ }
+ 
++// Whether `at` stands in the guard of the task now running.
++static int task_guard_holds(uintptr_t at) {
++    const Fiber* f = g_current;
++    return f->guard && at >= (uintptr_t)f->guard && at < (uintptr_t)f->guard + g_page;
++}
++
+ static void stacks_settle(void) {
+     if (g_page) return;
+     g_page = (size_t)sysconf(_SC_PAGESIZE);
+@@ -1622,7 +1628,8 @@ static void stacks_settle(void) {
+     }
+     g_stack_bytes = (want + g_page - 1) / g_page * g_page;
+     guards_settle();
+-    guard_handler_install();
++    avra_task_guard_holds = task_guard_holds;
++    avra_stack_watched();
+     tasks_door_opened();
+ }
+ 
+@@ -2155,54 +2162,6 @@ static inline void run_next(void) {
+     run_next_with_world();
+ }
+ 
+-// ── The guard ───────────────────────────────────────────────────
+-
+-#if AVRA_HOSTED
+-// A hosted stack is the host's own, with its own limit and its own trap.
+-static void guard_handler_install(void) {}
+-#else
+-static char g_signal_stack[64 * 1024] __attribute__((aligned(16)));
+-static struct sigaction g_prior_segv;
+-static struct sigaction g_prior_bus;
+-
+-static int in_guard(const Fiber* f, uintptr_t a) {
+-    return f->guard && a >= (uintptr_t)f->guard && a < (uintptr_t)f->guard + g_page;
+-}
+-
+-static void guard_fault(int sig, siginfo_t* info, void* ctx) {
+-    (void)ctx;
+-    if (in_guard(g_current, (uintptr_t)info->si_addr)) {
+-        // avra_trap's words, written as a signal handler may: no stdio
+-        const char* in_case = avra_case_now();
+-        if (in_case) {
+-            static const char running[] = "avra: while running ";
+-            ssize_t w = write(2, running, sizeof running - 1);
+-            w = write(2, in_case, strlen(in_case));
+-            w = write(2, "\n", 1);
+-            (void)w;
+-        }
+-        static const char words[] = "avra: a task's stack overflowed\n";
+-        ssize_t w = write(2, words, sizeof words - 1);
+-        (void)w;
+-        _exit(2);
+-    }
+-    // Not ours: the prior disposition takes the fault as it would have.
+-    sigaction(sig, sig == SIGSEGV ? &g_prior_segv : &g_prior_bus, NULL);
+-}
+-
+-static void guard_handler_install(void) {
+-    stack_t alt = { .ss_sp = g_signal_stack, .ss_size = sizeof g_signal_stack, .ss_flags = 0 };
+-    if (sigaltstack(&alt, NULL) != 0) avra_trap("the scheduler could not set its signal stack");
+-    struct sigaction sa;
+-    memset(&sa, 0, sizeof sa);
+-    sa.sa_sigaction = guard_fault;
+-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+-    sigemptyset(&sa.sa_mask);
+-    sigaction(SIGSEGV, &sa, &g_prior_segv);
+-    sigaction(SIGBUS, &sa, &g_prior_bus);
+-}
+-#endif
+-
+ // ── Waiting ─────────────────────────────────────────────────────
+ 
+ static void waits_fd(Fiber* f, int64_t fd, int64_t writable, int64_t arm, int64_t member, int level) {
+diff --git a/runtime/avra_runtime.c b/runtime/avra_runtime.c
+index c96c4ad..3a94d8c 100644
+--- a/runtime/avra_runtime.c
++++ b/runtime/avra_runtime.c
+@@ -79,6 +79,7 @@
+ #endif
+ #include "avra_platform.h"
+ #include "avra_runtime.h"
++#include "avra_stack.h"
+ #include "avra_hot.h"
+ 
+ // ── The runtime's own words ─────────────────────────────────────
+@@ -7729,6 +7730,7 @@ void avra_args_init(int64_t argc, char** argv) {
+     // signal that kills the program mid-sentence; every child spawned
+     // here gets the default back (posix_spawn's SETSIGDEF).
+     signal(SIGPIPE, SIG_IGN);
++    avra_stack_watched();
+ }
+ 
+ int64_t avra_selfhost_argc(void) {
+diff --git a/runtime/avra_stack.c b/runtime/avra_stack.c
+new file mode 100644
+index 0000000..f6f68d3
+--- /dev/null
++++ b/runtime/avra_stack.c
+@@ -0,0 +1,93 @@
++// A STACK RUN OUT IS SAID. Every stack ends in pages nothing may touch: the system's below the program's own, the
++// scheduler's below each task's. The code that faults there has no stack left to speak on, so what hears it has one of
++// its own.
++#if defined(__linux__)
++#define _GNU_SOURCE
++#endif
++#include "avra_stack.h"
++
++int (*avra_task_guard_holds)(uintptr_t at) = 0;
++
++#if defined(__wasm32__)
++// A hosted stack is the host's own, with its own limit and its own trap.
++void avra_stack_watched(void) {}
++#else
++#include <pthread.h>
++#include <signal.h>
++#include <string.h>
++#include <unistd.h>
++#include "avra_platform.h"
++#include "avra_runtime.h"
++
++static char g_signal_stack[64 * 1024] __attribute__((aligned(16)));
++static struct sigaction g_prior_segv;
++static struct sigaction g_prior_bus;
++
++// The lowest address of the program's own stack, 0 where the system does not say; and how far below it an address still
++// is its guard: no less than either system leaves unmapped there.
++static uintptr_t g_main_low = 0;
++#define MAIN_GUARD ((uintptr_t)1 << 20)
++
++static uintptr_t main_low(void) {
++#if defined(__APPLE__)
++    return (uintptr_t)pthread_get_stackaddr_np(pthread_self()) - pthread_get_stacksize_np(pthread_self());
++#elif defined(__linux__)
++    pthread_attr_t attr;
++    void* low = NULL;
++    size_t size = 0;
++    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
++    pthread_attr_getstack(&attr, &low, &size);
++    pthread_attr_destroy(&attr);
++    return (uintptr_t)low;
++#else
++    return 0;
++#endif
++}
++
++static int in_main_guard(uintptr_t at) { return at < g_main_low && g_main_low - at <= MAIN_GUARD; }
++
++// `words` on stderr, as a signal handler may: no stdio.
++static void said(const char* words, size_t length) {
++    ssize_t w = write(2, words, length);
++    (void)w;
++}
++
++// avra_trap's words and its status, for the stack `words` names.
++static void ended(const char* words, size_t length) {
++    const char* in_case = avra_case_now();
++    if (in_case) {
++        static const char running[] = "avra: while running ";
++        said(running, sizeof running - 1);
++        said(in_case, strlen(in_case));
++        said("\n", 1);
++    }
++    said(words, length);
++    _exit(2);
++}
++
++static void faulted(int sig, siginfo_t* info, void* ctx) {
++    (void)ctx;
++    static const char task[] = "avra: a task's stack overflowed\n";
++    static const char own[] = "avra: the program's own stack overflowed\n";
++    uintptr_t at = (uintptr_t)info->si_addr;
++    if (avra_task_guard_holds && avra_task_guard_holds(at)) ended(task, sizeof task - 1);
++    if (in_main_guard(at)) ended(own, sizeof own - 1);
++    // Not ours: the prior disposition takes the fault as it would have.
++    sigaction(sig, sig == SIGSEGV ? &g_prior_segv : &g_prior_bus, NULL);
++}
++
++void avra_stack_watched(void) {
++    static int watched = 0;
++    if (watched++) return;
++    stack_t alt = { .ss_sp = g_signal_stack, .ss_size = sizeof g_signal_stack, .ss_flags = 0 };
++    if (sigaltstack(&alt, NULL) != 0) avra_trap("the signal stack could not be set");
++    g_main_low = main_low();
++    struct sigaction sa;
++    memset(&sa, 0, sizeof sa);
++    sa.sa_sigaction = faulted;
++    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++    sigemptyset(&sa.sa_mask);
++    sigaction(SIGSEGV, &sa, &g_prior_segv);
++    sigaction(SIGBUS, &sa, &g_prior_bus);
++}
++#endif
+diff --git a/runtime/avra_stack.h b/runtime/avra_stack.h
+new file mode 100644
+index 0000000..79f2f92
+--- /dev/null
++++ b/runtime/avra_stack.h
+@@ -0,0 +1,15 @@
++#ifndef AVRA_STACK_H
++#define AVRA_STACK_H
++
++#include <stdint.h>
++
++// THE END OF A STACK, TOLD: a fault in a guard ends the process with the words for the stack it bounds, and any other
++// fault is whoever's it was before.
++
++// Faults heard from here on, on a stack of their own; once for the process, asked of the thread `main` runs on.
++void avra_stack_watched(void);
++
++// Whether `at` stands in the guard of the task now running: the scheduler's to tell, NULL where none is linked.
++extern int (*avra_task_guard_holds)(uintptr_t at);
++
++#endif
+diff --git a/runtime/tests/fiber_adversarial_test.c b/runtime/tests/fiber_adversarial_test.c
+index 9093ad9..42c9ee5 100644
+--- a/runtime/tests/fiber_adversarial_test.c
++++ b/runtime/tests/fiber_adversarial_test.c
+@@ -15,6 +15,7 @@
+ #include "../avra_box.h"
+ #include "../avra_fiber.h"
+ #include "../avra_runtime.h"
++#include "../avra_stack.h"
+ 
+ static int g_checks = 0;
+ static int g_fails = 0;
+@@ -239,9 +240,19 @@ static int64_t main_deep(int64_t n) {
+     return n == 0 ? 0 : main_deep(n - 1) + pad[0];
+ }
+ static void main_recurses(void) {
+-    avra_task_join(spawn1(echo, 1));    // the guard handler is installed
++    avra_task_join(spawn1(echo, 1));
+     main_deep(INT64_MAX);
+ }
++// the same of a program that spawns nothing: watched from its start, no scheduler asked for
++static void main_recurses_alone(void) {
++    avra_stack_watched();
++    main_deep(INT64_MAX);
++}
++// a fault that stands in no guard, far from any stack
++static void faults_alone(void) {
++    avra_stack_watched();
++    *(volatile int*)(uintptr_t)8 = 1;
++}
+ 
+ static int g_pipes[256][2];
+ static void* read_pipe_k(void* self) {
+@@ -292,7 +303,13 @@ int main(void) {
+     CHECK(killed_by(o, SIGSEGV) || killed_by(o, SIGBUS), "a null write in main is still a crash");
+     o = in_child(main_recurses, HANG_S);
+     said("main_recurses", o);
+-    CHECK((killed_by(o, SIGSEGV) || killed_by(o, SIGBUS)) && !strstr(o.words, "task"), "main's own overflow is main's crash, never a task's");
++    CHECK(exited(o, 2) && strstr(o.words, "avra: the program's own stack overflowed") && !strstr(o.words, "task"), "main's own overflow is said as its own, never a task's");
++    o = in_child(main_recurses_alone, HANG_S);
++    said("main_recurses_alone", o);
++    CHECK(exited(o, 2) && strstr(o.words, "avra: the program's own stack overflowed"), "and so it is where no task was ever spawned");
++    o = in_child(faults_alone, HANG_S);
++    said("faults_alone", o);
++    CHECK((killed_by(o, SIGSEGV) || killed_by(o, SIGBUS)) && !strstr(o.words, "overflow"), "a fault in no guard is a crash, with no word of a stack");
+ 
+     o = in_child(trap_in_task, HANG_S);
+     said("trap_in_task", o);
+-- 
+2.55.0
+

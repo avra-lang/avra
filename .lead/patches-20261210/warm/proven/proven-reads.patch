@@ -1,0 +1,983 @@
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index 44e686ab7e..3559ea6bdc 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -1397,7 +1397,7 @@ impl AvraLowering {
+     /// `gathered` from cell `at` past the cell `base`, a register — from `at` itself where there is none.
+     fn gathered_past(e: int, me: Reg, base: Reg?, at: int, l: Layout) -> Reg? {
+         if l is .Void { return self.nothing() }
+-        if l.one_cell() { return self.slot_at(e, me, self.cell_past(base, at), l, unslotted()) }
++        if l.one_cell() { return self.slot_at(e, me, self.cell_past(base, at), l) }
+         mut next = at
+         mut read: List<Reg> = []
+         for p in l.parts() {
+@@ -1419,16 +1419,17 @@ impl AvraLowering {
+     /// The element `i` of the list `xs` of `l`, bounds-checked: one cell read whole, else its `cells()` from `i` times
+     /// that stride — `wide` said at `e` where `l` is read from no cell.
+     fn element_at(e: int, xs: Reg, i: Reg, l: Layout, wide: AvraVoice) -> Reg? {
+-        if l.one_cell() { return self.slot_at(e, xs, i, l, wide) }
++        if l.one_cell() { return self.cell_read(e, xs, i, l, "avra_array_get", wide) }
+         let k = self.word(l.cells())
+         let at = self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_stride_at", [xs, i, k]))
+         self.gathered_past(e, xs, at, 0, l)
+     }
+ 
+-    /// The element of `l` a walk of the list `xs` reads at the count `here`, which the walk holds below its length: one
+-    /// cell read as an index reads it — a nullable as its presence beside what it holds — else its cells at the stride.
++    /// The element of `l` a walk of the list `xs` reads at the count `here`, which no test asks about: the walk counts below
++    /// the length it read, and no list changes under whoever reads it — a write to one held elsewhere copies it first, and the
++    /// memory pass holds one its loop writes. One cell, or its cells at the stride.
+     fn element_walked(e: int, xs: Reg, here: Reg, l: Layout) -> Reg? {
+-        if l.one_cell() { return self.slot_at(e, xs, here, l, unslotted()) }
++        if l.one_cell() { return self.slot_at(e, xs, here, l) }
+         let k = self.word(l.cells())
+         let at = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Mul, here, k))
+         self.gathered_past(e, xs, at, 0, l)
+@@ -1448,17 +1449,20 @@ impl AvraLowering {
+     }
+ 
+     /// Slot `at` of the box `me`, read as `l`: see `slot_at`.
+-    fn slot(e: int, me: Reg, at: int, l: Layout) -> Reg? { self.slot_at(e, me, self.word(at), l, unslotted()) }
++    fn slot(e: int, me: Reg, at: int, l: Layout) -> Reg? { self.slot_at(e, me, self.word(at), l) }
+ 
+-    /// The one-slot value of layout `l` at the index `i` of the box `me` — a nullable as its presence beside what it holds;
+-    /// `wide` said at `e` where `l` is more than one slot.
+-    fn slot_at(e: int, me: Reg, i: Reg, l: Layout, wide: AvraVoice) -> Reg? {
++    /// The one-slot value of layout `l` at the slot `i` of the box `me`, one its type proves is there: read with no test.
++    fn slot_at(e: int, me: Reg, i: Reg, l: Layout) -> Reg? { self.cell_read(e, me, i, l, "avra_slot_get", unslotted()) }
++
++    /// The one-slot value of layout `l` at `i` of the box `me`, read by the row `read` — a nullable as its presence beside
++    /// what it holds; `wide` said at `e` where `l` is more than one slot.
++    fn cell_read(e: int, me: Reg, i: Reg, l: Layout, read: string, wide: AvraVoice) -> Reg? {
+         match l {
+-            .Word or .Truth or .Real or .Bare or .Boxed(_) -> self.row_called("avra_array_get", [me, i], l),
++            .Word or .Truth or .Real or .Bare or .Boxed(_) -> self.row_called(read, [me, i], l),
+             .Maybe(inner) -> {
+                 let present = self
+                     .minted(Layout.Truth, (r) -> Ins.CallRt(r, "avra_slot_present", [me, i]))
+-                let held = self.minted(inner, (r) -> Ins.CallRt(r, "avra_array_get", [me, i]))
++                let held = self.minted(inner, (r) -> Ins.CallRt(r, read, [me, i]))
+                 self.minted(l, (r) -> Ins.Pack(r, [present, held]))
+             },
+             .Void or .Fields(_) or .Tagged(_) -> self.refuse(e, wide),
+@@ -2206,7 +2210,7 @@ fn logic(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// `return`: the fn left here, answering its value as the fn's answer, or nothing — every open scope settled at the exit.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE, WITHIN_END)
++@rows("avra_slot_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE, WITHIN_END)
+ fn leave(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let left = cx.refused.get().length
+     let made = if cx.nodes(args[0]).is_empty() { null } else { cx.operand_for(e, args[0], cx.answer) }
+@@ -2656,7 +2660,7 @@ type AvraCatching = { value: Reg, of: int, answer: Layout }
+ 
+ /// What a `catch` answers where its value failed: its fallback, else what its arms or its pattern answer of the failure.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", "avra_trap")
++@rows("avra_slot_get", "avra_slot_present", "avra_trap")
+ fn caught_by(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let c? = cx.catching else { return cx.refuse(e, uncaught()) }
+     let arms = cx.arms_in(args[0])
+@@ -2742,7 +2746,7 @@ fn deferred(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// `x catch …`: `x`'s ok value where its tag is `Ok`, else what the catch answers of the failure.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present")
++@rows("avra_slot_get", "avra_slot_present")
+ fn recovered(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+     let v? = cx.lowered(at) else { return null }
+@@ -2766,7 +2770,7 @@ fn recovered(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// `t.await catch c -> y`: the task joined passing no cancel on — where it ended cancelled, `c` bound to the `Cancelled`
+ /// its cells make and `y` answered; else what it answered.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_task_join", "avra_task_join_caught")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_task_join", "avra_task_join_caught")
+ fn cancel_caught(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let task? = cx.subject_value(at) else { return null }
+@@ -2811,7 +2815,7 @@ fn declared(_cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { nu
+ 
+ /// Statements in order: each lowered, the last's register the answer, what they deferred run after.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
++@rows("avra_slot_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
+ fn sequence(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     cx
+         .framed(
+@@ -2833,7 +2837,7 @@ fn bind(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// by calling it, as a const is; any other — a statement of a body, or of the file's own run — that record, bound to its
+ /// name as a `let` binds it.
+ @lowering
+-@rows("avra_array_extend", "avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
++@rows("avra_array_extend", "avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+ fn instanced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let name = cx.text(args[0])
+     if cx.declares(args[0]) {
+@@ -2893,7 +2897,7 @@ fn bind_present(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// A name read: the register its definition's value is filed under — nothing, and nothing said, where the binding was refused.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_once_get", "avra_once_set", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_once_get", "avra_once_set", "avra_slot_present")
+ fn read(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let n? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+     let name = cx.text(args[0])
+@@ -2924,7 +2928,7 @@ fn cell(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// An assignment: its value stored in the cell of the `mut` binding its target names, or written along the path its
+ /// target walks from one — each box below the path's root opened for the write.
+ @lowering
+-@rows("avra_cell_unique", "avra_slot_unique", "avra_stride_at", "avra_slot_put", "avra_slot_set_maybe", "avra_slot_set_tagged", "avra_array_get", "avra_slot_present", "avra_box_thawed")
++@rows("avra_cell_unique", "avra_slot_unique", "avra_stride_at", "avra_slot_put", "avra_slot_set_maybe", "avra_slot_set_tagged", "avra_array_get", "avra_slot_get", "avra_slot_present", "avra_box_thawed")
+ fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let target? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+     if bears_task(cx.type_of(target)) { return cx.refuse(e, task_overwritten()) }
+@@ -2950,7 +2954,7 @@ fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A fn: a body of its own — its seats bound first, its block lowered, its block's value its answer where it declares one. A declaration
+ /// answers no register where it stands.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_once_get", "avra_once_set")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_once_get", "avra_once_set")
+ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     if cx.lazy && cx.holds_nothing(args[2]) { return null }
+     if cx.instance == null &&
+@@ -2985,12 +2989,12 @@ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// A const: a body of its own with no seats, answering its value — read by calling it.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+ fn constant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.filed(e, cx.filing(cx.text(args[0])), [], args[1], true) }
+ 
+ /// A context: its default a body of its own with no seats, run at the first read no set answers.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_trap")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_trap")
+ fn contextual(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let word = cx.text(args[0])
+     if cx.definer != null { return cx.refuse(e, context_declared_inside(word)) }
+@@ -3031,7 +3035,7 @@ fn context_set(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// A context read: the value in the cell the frame in force holds for it, else in its default's.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_ctx_read", "avra_once_get", "avra_once_set", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_ctx_read", "avra_once_get", "avra_once_set", "avra_slot_present")
+ fn context_read(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let word = cx.text(args[0])
+     let l? = cx.laid(e) else { return null }
+@@ -3810,7 +3814,8 @@ impl AvraLowering {
+     }
+ 
+     /// What a `for` walks over the value `v`, its first name binding a `first` and its last an `element` each turn: a
+-    /// range its two ends; a list its elements by index; a map snapshots of its keys and its values, read by one index.
++    /// range its two ends; a list its elements by index; a map its keys and its values, read in place by one index — held,
++    /// so a write to the map copies them first.
+     fn walk_source(how: AvraWalk, v: Reg, first: Layout, element: Layout) -> AvraWalkSource {
+         match how {
+             .Counted -> AvraWalkSource { from: self.part(v, 0), to: self.part(v, 1) },
+@@ -3818,8 +3823,8 @@ impl AvraLowering {
+             .Keyed -> {
+                 let zero = self.word(0)
+                 let keys = self
+-                    .minted(Layout.Boxed(BoxKind.List), (r) -> Ins.CallRt(r, "avra_map_keys", [v]))
+-                let items = self.values_of(v, element)
++                    .minted(Layout.Boxed(BoxKind.List), (r) -> Ins.CallRt(r, "avra_map_walk_keys", [v]))
++                let items = self.values_of(v, element, "avra_map_walk_vals")
+                 AvraWalkSource {
+                     from: zero,
+                     to: self.elements_in(keys, first),
+@@ -3830,11 +3835,11 @@ impl AvraLowering {
+         }
+     }
+ 
+-    /// The values of the map `m`, each laid out `l`, in insertion order: one cell each, else each across its `cells()`.
+-    fn values_of(m: Reg, l: Layout) -> Reg {
++    /// The values of the map `m`, each laid out `l`, in insertion order: one cell each, which the row `read` answers, else
++    /// each across its `cells()`.
++    fn values_of(m: Reg, l: Layout, read: string = "avra_map_vals") -> Reg {
+         if l.one_cell() {
+-            return self
+-                .minted(Layout.Boxed(BoxKind.List), (r) -> Ins.CallRt(r, "avra_map_vals", [m]))
++            return self.minted(Layout.Boxed(BoxKind.List), (r) -> Ins.CallRt(r, read, [m]))
+         }
+         let stride = self.word(l.cells())
+         self
+@@ -4116,12 +4121,12 @@ impl AvraLowering {
+ /// A lambda: a unit of its own, its first seat the closure that carries what it caught — made here, its code's address
+ /// in the first slot and each caught value after.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_ctx_frame", "avra_ctx_enter", RESTORE)
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_ctx_frame", "avra_ctx_enter", RESTORE)
+ fn closure(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.closed(e, cx.nodes(args[0]), args[1]) }
+ 
+ /// An argument: its value — or, where a pronoun inside it reads it, a closure whose one seat is `it`, answering it.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_ctx_frame", "avra_ctx_enter", RESTORE)
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_ctx_frame", "avra_ctx_enter", RESTORE)
+ fn pronounced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     if cx.pronouns.has(e) { cx.closed(e, [], args[0], pronoun: true) } else { cx.operand(e, args[0]) }
+ }
+@@ -4178,7 +4183,7 @@ fn lambda_of(definer: AvraSymbol?, e: int) -> AvraSymbol {
+ /// `spawn x`: `x` lowered as a unit of its own answering the one cell its joiner reads, the closure carrying what it
+ /// catches handed to the scheduler.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_ctx_frame", "avra_ctx_enter", RESTORE, "avra_task_spawn")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present", "avra_ctx_frame", "avra_ctx_enter", RESTORE, "avra_task_spawn")
+ fn spawned(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let body? = cx.closed(e, [], args[0], tasked: true) else { return null }
+     let l? = cx.laid(e) else { return null }
+@@ -4213,7 +4218,7 @@ fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A loop: its condition asked each turn, its body run while it holds — the condition between `LoopStart` and
+ /// `LoopCond`, so it runs again each turn, the body in a scope of its own. It answers nothing.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
++@rows("avra_slot_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
+ fn loop(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     cx.loop_start()
+     let more? = cx.operand(e, args[0]) else { return null }
+@@ -4228,7 +4233,7 @@ fn loop(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A `for`: a counter from where its source starts to where it ends, each turn binding its names — one names the
+ /// element, two the place and the element — before the body runs.
+ @lowering
+-@rows("avra_array_get", "avra_array_len", "avra_map_keys", "avra_map_vals", "avra_map_vals_cells", "avra_stride_len", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
++@rows("avra_array_get", "avra_slot_get", "avra_array_len", "avra_map_walk_keys", "avra_map_walk_vals", "avra_map_vals_cells", "avra_stride_len", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE)
+ fn walk(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let source? = cx.nodes(args[2]).first() else { return cx.refuse(e, not_one(0)) }
+     let body = cx.nodes(args[3])
+@@ -4246,7 +4251,7 @@ fn walk(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A `for` part of a list comprehension: its source walked, the parts after it lowered each turn — the list made with
+ /// room for every turn where it waits to be made.
+ @lowering
+-@rows("avra_array_get", "avra_array_len", "avra_map_keys", "avra_map_vals", "avra_map_vals_cells", "avra_stride_len", "avra_slot_present", "avra_array_sized", "avra_array_sized_words")
++@rows("avra_array_get", "avra_slot_get", "avra_array_len", "avra_map_walk_keys", "avra_map_walk_vals", "avra_map_vals_cells", "avra_stride_len", "avra_slot_present", "avra_array_sized", "avra_array_sized_words")
+ fn comp_walk(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let source? = cx.nodes(args[2]).first() else { return cx.refuse(e, not_one(0)) }
+     cx
+@@ -4332,7 +4337,7 @@ fn ranged(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A subject and its steps: a call of a declared fn by name, its arguments lowered in order — a step calling a method
+ /// that writes its receiver handed the box the steps before it reach, opened along the way.
+ @lowering
+-@rows("avra_cell_unique", "avra_slot_unique", "avra_stride_at", "avra_array_get", "avra_slot_present", "avra_slot_put", "avra_box_thawed")
++@rows("avra_cell_unique", "avra_slot_unique", "avra_stride_at", "avra_array_get", "avra_slot_get", "avra_slot_present", "avra_slot_put", "avra_box_thawed")
+ fn apply(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let first? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+     let none: Map<int, Reg> = {}
+@@ -4389,7 +4394,7 @@ impl AvraLowering {
+ /// A call: what the resolution says its subject reaches — the closure a value holds, a host's row, or the fn declared
+ /// under its name — called with the arguments, answering in the step's layout.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", "avra_trap", "avra_cell_unique", "avra_slot_unique", "avra_stride_at", "avra_slot_put", "avra_box_thawed")
++@rows("avra_array_get", "avra_slot_get", "avra_slot_present", "avra_trap", "avra_cell_unique", "avra_slot_unique", "avra_stride_at", "avra_slot_put", "avra_box_thawed")
+ fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let given = cx.nodes(args[0])
+@@ -4457,7 +4462,7 @@ fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// A method call: what the resolution says the member reaches — on the type its subject names, or on its subject's
+ /// value, lowered first — or a variant where the subject names its enum.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_cell_unique", "avra_slot_present", "avra_trap", "avra_slot_unique", "avra_stride_at", "avra_slot_put", "avra_slot_set_maybe", "avra_slot_set_tagged", "avra_box_thawed")
++@rows("avra_array_get", "avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_cell_unique", "avra_slot_present", "avra_trap", "avra_slot_unique", "avra_stride_at", "avra_slot_put", "avra_slot_set_maybe", "avra_slot_set_tagged", "avra_box_thawed")
+ fn method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     if cx.names_variant(at.step(), e, cx.text(args[0])) {
+@@ -4774,7 +4779,7 @@ impl AvraLowering {
+ /// `a?.f(…)`: the method `f` called on what `a` holds where it is present — its arguments lowered only there — its
+ /// answer widened, or as it is where it answers absence itself; absent where `a` is.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", "avra_trap")
++@rows("avra_slot_get", "avra_slot_present", "avra_trap")
+ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let owner? = cx.type_of(at.node).args().first() else { return cx.unlaid_at(e, cx.type_of(at.node)) }
+@@ -5029,7 +5034,7 @@ fn pronounced_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: Av
+ /// A property read: one runtime row of its subject's type, handed the subject — or, where it names a method, the method read
+ /// uncalled, the closure calling it.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+ fn property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let c = cx.collecting
+@@ -5047,7 +5052,7 @@ fn property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// `a?.name`: the member `name` of what `a` holds where it is present — a method read uncalled, the closure calling it —
+ /// read in its own layout and widened, or as it is where it is absent itself; absent where `a` is.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+ fn asked_property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let owner? = cx.type_of(at.node).args().first() else { return cx.unlaid_at(e, cx.type_of(at.node)) }
+@@ -5072,7 +5077,7 @@ fn asked_property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ /// `f?.(…)`: the closure `f` holds called where it is present — its arguments lowered only there — its answer
+ /// widened, or as it is where it answers absence itself; absent where `f` is.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present")
++@rows("avra_slot_get", "avra_slot_present")
+ fn asked_applied(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let whole = avra_answer(cx.type_of(at.node).args().first() ?? cx.type_of(at.node))?.nullable() ?? false
+@@ -5206,7 +5211,7 @@ impl AvraLowering {
+ 
+ /// `r with { f: v }`: a record of `r`'s type, each field an init gives its value and every other read from `r`.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+ fn updated(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let me? = cx.subject_value(at) else { return null }
+@@ -5294,7 +5299,7 @@ impl AvraLowering {
+ /// package or, `in closure`, in every package the program links, by their names, each made as its settings project it —
+ /// read by calling it, as a const is.
+ @lowering
+-@rows("avra_array_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
++@rows("avra_slot_get", "avra_array_push", "avra_array_push_maybe", "avra_array_push_tagged", "avra_array_sized", "avra_slot_present")
+ fn collected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+     let mark = cx.text(args[1])
+@@ -5485,7 +5490,7 @@ fn rowless_table(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// An index: the list's element at it, across its cells.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", "avra_stride_at")
++@rows("avra_array_get", "avra_slot_get", "avra_slot_present", "avra_stride_at")
+ fn indexed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let me? = cx.subject_value(at) else { return null }
+@@ -6081,7 +6086,7 @@ fn filled_box(cx: AvraLowering, e: int, l: Layout, values: List<Reg>, framed: bo
+ }
+ 
+ /// What `read_back` reads, held to the rows it calls.
+-@rows("avra_array_get", "avra_slot_present")
++@rows("avra_slot_get", "avra_slot_present")
+ fn box_read(cx: AvraLowering, e: int, me: Reg, l: Layout) -> Reg? { cx.gathered(e, me, 0, l) }
+ 
+ /// Whether a value of layout `l` is a flat record held in a box of its own, one slot a field: a nullable one.
+@@ -6146,7 +6151,7 @@ fn armed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ 
+ /// A variant pattern: the value's tag is the variant's, and each payload is taken by its pattern — bound, once taken.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present")
++@rows("avra_slot_get", "avra_slot_present")
+ fn variant_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+     let head? = cx.head_of(e) else { return cx.unlaid_at(e, cx.type_of(e)) }
+@@ -6503,7 +6508,7 @@ impl AvraLowering {
+ /// `c.taken_at(at)`: the element at `at` of the list the cell holds, opened in place — one riding a box of its own
+ /// handed out, its slot left empty for the write that follows; any other read where it stands.
+ @verb("Cell", "taken_at")
+-@rows("avra_slot_unique", "avra_slot_taken", "avra_array_get", "avra_slot_present", "avra_stride_at")
++@rows("avra_slot_unique", "avra_slot_taken", "avra_array_get", "avra_slot_get", "avra_slot_present", "avra_stride_at")
+ fn cell_taken_at(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+     let held? = cx.cell_opened(c) else { return null }
+     let elem? = cx.element_of(held) else { return null }
+@@ -6528,7 +6533,7 @@ fn cell_new(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+ 
+ /// `c.get()`: what the cell holds.
+ @verb("Cell", "get")
+-@rows("avra_array_get", "avra_slot_present")
++@rows("avra_slot_get", "avra_slot_present")
+ fn cell_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.gathered(c.e, c.xs[0], 0, c.l) }
+ 
+ /// `c.set(v)`: the cell now holds `v`.
+@@ -6585,7 +6590,7 @@ impl AvraLowering {
+ 
+ /// `t.await`: what the task answered, once it ends.
+ @verb("Task", "await")
+-@rows("avra_task_join", "avra_array_get", "avra_slot_present")
++@rows("avra_task_join", "avra_slot_get", "avra_slot_present")
+ fn task_await(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.awaited(c.e, c.xs[0], c.l) }
+ 
+ /// `Tasks.new()`: an owner holding no task yet, room for a few.
+@@ -6655,7 +6660,7 @@ fn unforced(l: string) -> AvraVoice {
+ /// `v?`: what `v` carries on, else the fn leaves with it — a nullable's value where present, else the fn answers its
+ /// absence; a `Result`'s ok value where its tag is `Ok`, else the fn answers the failure as it is.
+ @lowering
+-@rows("avra_array_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE, WITHIN_END)
++@rows("avra_slot_get", "avra_slot_present", SETTLE, SETTLE_ALL, RESTORE, WITHIN_END)
+ fn tried(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+     let v? = cx.subject_value(at) else { return null }
+@@ -6870,7 +6875,7 @@ fn map_spread(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? { cx
+ 
+ /// `m.get(k)`: the value `m` holds under `k`, present where the map's one probe finds it.
+ @verb("Map", "get")
+-@rows("avra_map_slot", "avra_map_value_at", "avra_map_cells", "avra_array_get", "avra_slot_present")
++@rows("avra_map_slot", "avra_map_value_at", "avra_map_cells", "avra_slot_get", "avra_slot_present")
+ fn map_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
+     let held? = cx.value_layout(c.e, c.receiver) else { return null }
+@@ -6911,7 +6916,7 @@ fn map_has(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+ 
+ /// `m.remove(k)`: the value `m` held under `k`, present where the map's one probe finds it — then filed no more.
+ @verb("Map", "remove")
+-@rows("avra_map_slot", "avra_map_value_at", "avra_map_remove_at", "avra_map_cells", "avra_map_remove_cells_at", "avra_array_get", "avra_slot_present")
++@rows("avra_map_slot", "avra_map_value_at", "avra_map_remove_at", "avra_map_cells", "avra_map_remove_cells_at", "avra_slot_get", "avra_slot_present")
+ fn map_remove(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
+     let held? = cx.value_layout(c.e, c.receiver) else { return null }
+@@ -7036,12 +7041,12 @@ impl AvraLowering {
+ 
+ /// `xs.index_of(x)`: the index of the first element of `xs` equal to `x`, else -1.
+ @verb("List", "index_of")
+-@rows("avra_array_len", "avra_array_get", "avra_streq", "avra_bytes_eq", "avra_shape_same", "avra_stride_len", "avra_slot_present")
++@rows("avra_array_len", "avra_array_get", "avra_slot_get", "avra_streq", "avra_bytes_eq", "avra_shape_same", "avra_stride_len", "avra_slot_present")
+ fn list_index_of(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.index_in(c.e, c.xs[0], c.xs[1]) }
+ 
+ /// `xs.contains(x)`: whether an element of `xs` equals `x`.
+ @verb("List", "contains")
+-@rows("avra_array_len", "avra_array_get", "avra_streq", "avra_bytes_eq", "avra_shape_same", "avra_stride_len", "avra_slot_present")
++@rows("avra_array_len", "avra_array_get", "avra_slot_get", "avra_streq", "avra_bytes_eq", "avra_shape_same", "avra_stride_len", "avra_slot_present")
+ fn list_contains(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+     let at? = cx.index_in(c.e, c.xs[0], c.xs[1]) else { return null }
+     let zero = cx.word(0)
+@@ -8176,7 +8181,7 @@ fn uncompared(l: string) -> AvraVoice {
+ /// A list pattern: the list holds as many elements as its patterns — at least as many where a `..` stands — and each
+ /// pattern takes the element at its place, counted from the end after the `..`; a `..rest` binds the elements skipped.
+ @lowering
+-@rows("avra_array_get", "avra_array_len", "avra_array_slice", "avra_slot_present", "avra_stride_at", "avra_stride_len", "avra_stride_slice")
++@rows("avra_array_get", "avra_slot_get", "avra_array_len", "avra_array_slice", "avra_slot_present", "avra_stride_at", "avra_stride_len", "avra_stride_slice")
+ fn list_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+     let elem? = avra_element(cx.type_of(e), cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+diff --git a/packages/std-avra/src/tests/consts_spec.av b/packages/std-avra/src/tests/consts_spec.av
+index dd44d861b6..e40da5121a 100644
+--- a/packages/std-avra/src/tests/consts_spec.av
++++ b/packages/std-avra/src/tests/consts_spec.av
+@@ -9,7 +9,7 @@ spec "consts — a read" {
+                 "const C: Cell<int> = Cell.new(0)\nfn bump() { C.set(C.get() + 1) }\nlet a = bump()\nlet b = bump()\n",
+                 "bump",
+             ),
+-            "avra_once_get, C, avra_array_sized, avra_array_push, avra_once_set, avra_array_get, avra_once_get, C, avra_array_sized, avra_array_push, avra_once_set, avra_array_get, avra_array_get, avra_slot_put",
++            "avra_once_get, C, avra_array_sized, avra_array_push, avra_once_set, avra_slot_get, avra_once_get, C, avra_array_sized, avra_array_push, avra_once_set, avra_slot_get, avra_slot_get, avra_slot_put",
+         )
+     }
+     then "of a const folding to a number is an immediate" {
+diff --git a/packages/std-avra/src/tests/contexts_spec.av b/packages/std-avra/src/tests/contexts_spec.av
+index 8ef9df308a..24da8be7ca 100644
+--- a/packages/std-avra/src/tests/contexts_spec.av
++++ b/packages/std-avra/src/tests/contexts_spec.av
+@@ -37,7 +37,7 @@ spec "contexts — the frame" {
+     then "a read asks the frame in force, then the kept default, then builds it" {
+         same(
+             unit_tested(SCALED, "f"),
+-            "avra_ctx_read, avra_once_get, scale, avra_array_sized, avra_array_push, avra_once_set, avra_array_get",
++            "avra_ctx_read, avra_once_get, scale, avra_array_sized, avra_array_push, avra_once_set, avra_slot_get",
+         )
+     }
+     then "a set makes the frame its block takes back" {
+@@ -70,7 +70,7 @@ spec "contexts — a lambda" {
+     then "carries the frame it was made under, and enters it where another is in force" {
+         same(
+             [unit_tested(ESCAPED, "g"), lambda_tested(ESCAPED)].join(" | "),
+-            "avra_array_sized, avra_array_push, avra_ctx_set, avra_ctx_frame, avra_array_sized, avra_array_push, avra_array_push, avra_ctx_back | avra_array_get?, avra_array_get, avra_ctx_enter, f, avra_ctx_back",
++            "avra_array_sized, avra_array_push, avra_ctx_set, avra_ctx_frame, avra_array_sized, avra_array_push, avra_array_push, avra_ctx_back | avra_slot_get?, avra_slot_get, avra_ctx_enter, f, avra_ctx_back",
+         )
+     }
+ }
+@@ -90,7 +90,7 @@ spec "contexts — what carries a frame" {
+                 "ctx scale: int = 2\nfn f() -> int { ctx.scale }\nfn g() -> int {\n    ctx scale = 5\n    let t = spawn f()\n    t.await\n}\nlet r = g()\n",
+                 "g",
+             ),
+-            "avra_array_sized, avra_array_push, avra_ctx_set, avra_ctx_frame, avra_array_sized, avra_array_push, avra_array_push, avra_task_spawn, avra_task_join?, avra_task_settle, avra_ctx_back, avra_array_get, avra_task_settle, avra_ctx_back",
++            "avra_array_sized, avra_array_push, avra_ctx_set, avra_ctx_frame, avra_array_sized, avra_array_push, avra_array_push, avra_task_spawn, avra_task_join?, avra_task_settle, avra_ctx_back, avra_slot_get, avra_task_settle, avra_ctx_back",
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/tests/dyn_spec.av b/packages/std-avra/src/tests/dyn_spec.av
+index c1eb1c34ba..5043e1a7c4 100644
+--- a/packages/std-avra/src/tests/dyn_spec.av
++++ b/packages/std-avra/src/tests/dyn_spec.av
+@@ -62,7 +62,7 @@ spec "a `dyn` value" {
+             built(
+                 "${SHAPE}fn total(x: dyn Shape) -> int { x.area() + x.sides() }\nlet n = total(Sq { s: 3 })",
+             ),
+-            ": r0 = 3; r1 = &Sq~dyn<Shape>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = total(r3) | total: r1 = 0; r2 = rt avra_array_get(r0, r1); r3 = 0; r4 = rt avra_array_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_array_get(r0, r6); r8 = 1; r9 = rt avra_array_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>]",
++            ": r0 = 3; r1 = &Sq~dyn<Shape>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = total(r3) | total: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 0; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_slot_get(r0, r6); r8 = 1; r9 = rt avra_slot_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>]",
+         )
+     }
+     then "a value of two words is laid in its box" {
+@@ -70,7 +70,7 @@ spec "a `dyn` value" {
+             built(
+                 "trait Shape {\n    fn area() -> int\n}\ntype R = { w: int, h: int }\nimpl Shape for R {\n    fn area() -> int { self.w * self.h }\n}\nfn area_of(x: dyn Shape) -> int { x.area() }\nlet n = area_of(R { w: 2, h: 5 })",
+             ),
+-            ": r0 = 2; r1 = 5; r2 = pack(r0, r1); r3 = &R~dyn<Shape>; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = area_of(r5) | area_of: r1 = 0; r2 = rt avra_array_get(r0, r1); r3 = 0; r4 = rt avra_array_get(r2, r3); r5 = r4(r0) | R::area~dyn<Shape>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = 2; r4 = rt avra_array_get(r0, r3); r5 = pack(r2, r4); r6 = R::area(r5) | R::area: r1 = extract(r0, 0); r2 = extract(r0, 1); r3 = r1 * r2 | R~dyn<Shape> = [R::area~dyn<Shape>]",
++            ": r0 = 2; r1 = 5; r2 = pack(r0, r1); r3 = &R~dyn<Shape>; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = area_of(r5) | area_of: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 0; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0) | R::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = 2; r4 = rt avra_slot_get(r0, r3); r5 = pack(r2, r4); r6 = R::area(r5) | R::area: r1 = extract(r0, 0); r2 = extract(r0, 1); r3 = r1 * r2 | R~dyn<Shape> = [R::area~dyn<Shape>]",
+         )
+     }
+ }
+@@ -79,7 +79,7 @@ spec "a `dyn` seat filled on every path" {
+     then "a list of `dyn` values boxes each element beside its table" {
+         same(
+             built("${SHAPE}let xs: List<dyn Shape> = [Sq { s: 2 }]"),
+-            ": r0 = 1; r1 = rt avra_array_sized(r0); r2 = 2; r3 = &Sq~dyn<Shape>; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r2); rt avra_array_push(r1, r5) | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>]",
++            ": r0 = 1; r1 = rt avra_array_sized(r0); r2 = 2; r3 = &Sq~dyn<Shape>; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r2); rt avra_array_push(r1, r5) | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>]",
+         )
+     }
+     then "a method that writes its receiver is called through no `dyn` box" {
+@@ -119,7 +119,7 @@ spec "a trait's default method" {
+             built(
+                 "${SIZED}fn t(x: dyn Sized) -> int { x.twice() + x.one() }\nlet n = t(B { m: 3 }) + t(A { n: 2 })",
+             ),
+-            ": r0 = 3; r1 = &B~dyn<Sized>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = t(r3); r5 = 2; r6 = &A~dyn<Sized>; r7 = 2; r8 = rt avra_array_sized(r7); rt avra_array_push(r8, r6); rt avra_array_push(r8, r5); r9 = t(r8); r10 = r4 + r9 | t: r1 = 0; r2 = rt avra_array_get(r0, r1); r3 = 1; r4 = rt avra_array_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_array_get(r0, r6); r8 = 2; r9 = rt avra_array_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | B::size~dyn<Sized>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = B::size(r2) | B::twice~dyn<Sized>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sized::twice<B>(r2) | B::one~dyn<Sized>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sized::one<B>(r2) | A::size~dyn<Sized>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = A::size(r2) | A::twice~dyn<Sized>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = Sized::twice<A>(r2) | A::one~dyn<Sized>: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = A::one(r2) | B::size:  | Sized::twice<B>: r1 = B::size(r0); r2 = 2; r3 = r1 * r2 | Sized::one<B>: r1 = 1 | A::size:  | Sized::twice<A>: r1 = A::size(r0); r2 = 2; r3 = r1 * r2 | A::one: r1 = 11 | B~dyn<Sized> = [B::size~dyn<Sized>, B::twice~dyn<Sized>, B::one~dyn<Sized>] | A~dyn<Sized> = [A::size~dyn<Sized>, A::twice~dyn<Sized>, A::one~dyn<Sized>]",
++            ": r0 = 3; r1 = &B~dyn<Sized>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = t(r3); r5 = 2; r6 = &A~dyn<Sized>; r7 = 2; r8 = rt avra_array_sized(r7); rt avra_array_push(r8, r6); rt avra_array_push(r8, r5); r9 = t(r8); r10 = r4 + r9 | t: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 1; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_slot_get(r0, r6); r8 = 2; r9 = rt avra_slot_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | B::size~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = B::size(r2) | B::twice~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sized::twice<B>(r2) | B::one~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sized::one<B>(r2) | A::size~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = A::size(r2) | A::twice~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sized::twice<A>(r2) | A::one~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = A::one(r2) | B::size:  | Sized::twice<B>: r1 = B::size(r0); r2 = 2; r3 = r1 * r2 | Sized::one<B>: r1 = 1 | A::size:  | Sized::twice<A>: r1 = A::size(r0); r2 = 2; r3 = r1 * r2 | A::one: r1 = 11 | B~dyn<Sized> = [B::size~dyn<Sized>, B::twice~dyn<Sized>, B::one~dyn<Sized>] | A~dyn<Sized> = [A::size~dyn<Sized>, A::twice~dyn<Sized>, A::one~dyn<Sized>]",
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/tests/lowers_spec.av b/packages/std-avra/src/tests/lowers_spec.av
+index 59c8046c0f..516a525f64 100644
+--- a/packages/std-avra/src/tests/lowers_spec.av
++++ b/packages/std-avra/src/tests/lowers_spec.av
+@@ -775,7 +775,7 @@ spec "lowers — records" {
+             intrinsics_of(
+                 "type N = { a: int, s: string }\nlet n = N { a: 1, s: \"z\" }\nlet v = n.s",
+             ),
+-            "r0 = 1; r1 = \"z\"; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r0); rt avra_array_push(r3, r1); r4 = 1; r5 = rt avra_array_get(r3, r4)",
++            "r0 = 1; r1 = \"z\"; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r0); rt avra_array_push(r3, r1); r4 = 1; r5 = rt avra_slot_get(r3, r4)",
+         )
+     }
+     then "a field a literal leaves off takes its default, run where the literal stands" {
+@@ -962,7 +962,7 @@ spec "a lambda" {
+     then "is a unit of its own whose closure carries what it caught, and a call through a value calls its code" {
+         same(
+             lowered_beside("let k = 10\nlet f = (x: int) -> x + k\nf(2)", ""),
+-            "~lambda53: {; r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = r1 + r3; } r4; ret r4 | {; r0 = 10; r1 = &~lambda53; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_array_get(r3, r5); r7 = r6(r3, r4); }; exit 0",
++            "~lambda53: {; r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = r1 + r3; } r4; ret r4 | {; r0 = 10; r1 = &~lambda53; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4); }; exit 0",
+         )
+     }
+ }
+@@ -1033,7 +1033,7 @@ spec "a cell" {
+     then "is a one-slot box, read and written at its slot" {
+         same(
+             intrinsics_of("let c = Cell.new(1)\nc.set(2)\nlet x = c.get()"),
+-            "r0 = 1; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 2; r4 = 0; rt avra_slot_put(r2, r4, r3); r5 = 0; r6 = 0; r7 = rt avra_array_get(r2, r6)",
++            "r0 = 1; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 2; r4 = 0; rt avra_slot_put(r2, r4, r3); r5 = 0; r6 = 0; r7 = rt avra_slot_get(r2, r6)",
+         )
+     }
+ }
+@@ -1154,7 +1154,7 @@ spec "a map walked" {
+     then "reads snapshots of its keys and values by one index" {
+         same(
+             shown("let m = {\"a\": 1}\nfor k, v in m { let x = v }"),
+-            "r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = 0; r5 = rt avra_map_keys(r1); r6 = rt avra_map_vals(r1); r7 = rt avra_array_len(r5); r8 = cell; *r8 = r4; loop; r9 = *r8; r10 = r9 < r7; while r10; r11 = 1; r12 = r9 + r11; *r8 = r12; {; r13 = rt avra_array_get(r5, r9); r14 = rt avra_array_get(r6, r9); }; again",
++            "r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = 0; r5 = rt avra_map_walk_keys(r1); r6 = rt avra_map_walk_vals(r1); r7 = rt avra_array_len(r5); r8 = cell; *r8 = r4; loop; r9 = *r8; r10 = r9 < r7; while r10; r11 = 1; r12 = r9 + r11; *r8 = r12; {; r13 = rt avra_slot_get(r5, r9); r14 = rt avra_slot_get(r6, r9); }; again",
+         )
+     }
+ }
+@@ -1291,7 +1291,7 @@ spec "lowers — a pipe stage's pronoun" {
+     then "an argument of a stage reading the stage's `it` is a closure over it; the piped value is not" {
+         same(
+             program("fn ap(x: int, f: fn(int) -> int) -> int { f(x) }\nlet y = 2\ny |> ap(it + 1)"),
+-            "ap: {; r2 = 0; r3 = rt avra_array_get(r1, r2); r4 = r3(r1, r0); } r4; ret r4 | ~lambda119: {; r2 = 1; r3 = r1 + r2; } r3; ret r3 | r0 = 2; r1 = &~lambda119; r2 = 1; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); r4 = ap(r0, r3)",
++            "ap: {; r2 = 0; r3 = rt avra_slot_get(r1, r2); r4 = r3(r1, r0); } r4; ret r4 | ~lambda119: {; r2 = 1; r3 = r1 + r2; } r3; ret r3 | r0 = 2; r1 = &~lambda119; r2 = 1; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); r4 = ap(r0, r3)",
+         )
+     }
+ }
+@@ -1351,7 +1351,7 @@ spec "lowers — a `return` in a lambda" {
+     then "leaves the lambda, answering its value" {
+         same(
+             program("let f = (n: int) -> {\n    if n < 0 { return 0 }\n    n * 2\n}\nf(-1)"),
+-            "~lambda102: {; r2 = 0; r3 = r1 < r2; if r3; r4 = 0; leave r4; r5 = 0; arm r5; r6 = 0; r7 = end r6; r8 = 2; r9 = r1 * r8; } r9; ret r9 | r0 = &~lambda102; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 1; r4 = 0; r5 = r4 - r3; r6 = 0; r7 = rt avra_array_get(r2, r6); r8 = r7(r2, r5)",
++            "~lambda102: {; r2 = 0; r3 = r1 < r2; if r3; r4 = 0; leave r4; r5 = 0; arm r5; r6 = 0; r7 = end r6; r8 = 2; r9 = r1 * r8; } r9; ret r9 | r0 = &~lambda102; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 1; r4 = 0; r5 = r4 - r3; r6 = 0; r7 = rt avra_slot_get(r2, r6); r8 = r7(r2, r5)",
+         )
+     }
+     then "leaves a lambda a fn answers, its `Result` lifted" {
+@@ -1359,7 +1359,7 @@ spec "lowers — a `return` in a lambda" {
+             failing(
+                 "fn maker(k: int) -> fn(int) -> Result<int, int> {\n    (n: int) -> {\n        if n < 0 { return .Err(k) }\n        .Ok(n)\n    }\n}\nlet m = maker(1)\nm(2) catch 0",
+             ),
+-            "maker~lambda177: {; r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = 0; r5 = r1 < r4; if r5; r6 = 1; r7 = pack(r6, r3); leave r7; r8 = 0; arm r8; r9 = 0; r10 = end r9; r11 = 0; r12 = pack(r11, r1); } r12; ret r12 | maker: {; r1 = &maker~lambda177; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3",
++            "maker~lambda177: {; r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = r1 < r4; if r5; r6 = 1; r7 = pack(r6, r3); leave r7; r8 = 0; arm r8; r9 = 0; r10 = end r9; r11 = 0; r12 = pack(r11, r1); } r12; ret r12 | maker: {; r1 = &maker~lambda177; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3",
+         )
+     }
+ }
+@@ -1368,7 +1368,7 @@ spec "lowers — a call's answer called" {
+     then "a fn a call answers is called with the next arguments" {
+         same(
+             program("fn adder(k: int) -> fn(int) -> int {\n    (n: int) -> n + k\n}\nadder(1)(2)"),
+-            "adder~lambda59: {; r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = r1 + r3; } r4; ret r4 | adder: {; r1 = &adder~lambda59; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3 | r0 = 1; r1 = adder(r0); r2 = 2; r3 = 0; r4 = rt avra_array_get(r1, r3); r5 = r4(r1, r2)",
++            "adder~lambda59: {; r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = r1 + r3; } r4; ret r4 | adder: {; r1 = &adder~lambda59; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3 | r0 = 1; r1 = adder(r0); r2 = 2; r3 = 0; r4 = rt avra_slot_get(r1, r3); r5 = r4(r1, r2)",
+         )
+     }
+ }
+@@ -1422,7 +1422,7 @@ spec "lowers — a method read uncalled is the lambda calling it, its receiver r
+                     "verbs/string.av": "@row(\"avra_str_starts_with\")\nfn starts_with(s: string, part: string) -> bool {}",
+                 },
+             ),
+-            "~lambda32: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_array_get(r3, r5); r7 = r6(r3, r4)",
++            "~lambda32: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4)",
+         )
+     }
+     then "a verb the prelude writes a body for" {
+@@ -1431,13 +1431,13 @@ spec "lowers — a method read uncalled is the lambda calling it, its receiver r
+                 "let n = 3\nlet f = n.twice\nf()",
+                 {"verbs/int.av": "fn twice(n: int) -> int { n + n }"},
+             ),
+-            "~lambda31: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = int::twice(r2); ret r3 | r0 = 3; r1 = &~lambda31; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 0; r5 = rt avra_array_get(r3, r4); r6 = r5(r3)",
++            "~lambda31: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = int::twice(r2); ret r3 | r0 = 3; r1 = &~lambda31; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 0; r5 = rt avra_slot_get(r3, r4); r6 = r5(r3)",
+         )
+     }
+     then "a verb that is a shape of rows" {
+         same(
+             over_verbs("let m: Map<string, int> = {\"a\": 1}\nlet f = m.get\nf(\"a\")", {}),
+-            "~lambda68: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_map_slot(r3, r1); r5 = 0; r6 = r4 >= r5; if r6; r7 = rt avra_map_value_at(r3, r4); r8 = true; r9 = pack(r8, r7); arm r9; r10 = false; r11 = 0; r12 = pack(r10, r11); r13 = end r12; ret r13 | r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = &~lambda68; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r1); r7 = \"a\"; r8 = 0; r9 = rt avra_array_get(r6, r8); r10 = r9(r6, r7)",
++            "~lambda68: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_map_slot(r3, r1); r5 = 0; r6 = r4 >= r5; if r6; r7 = rt avra_map_value_at(r3, r4); r8 = true; r9 = pack(r8, r7); arm r9; r10 = false; r11 = 0; r12 = pack(r10, r11); r13 = end r12; ret r13 | r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = &~lambda68; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r1); r7 = \"a\"; r8 = 0; r9 = rt avra_slot_get(r6, r8); r10 = r9(r6, r7)",
+         )
+     }
+     then "a verb the compiler walks" {
+@@ -1446,7 +1446,7 @@ spec "lowers — a method read uncalled is the lambda calling it, its receiver r
+                 "let xs = [1, 2]\nlet f = xs.contains\nf(2)",
+                 {"verbs/List.av": "fn contains<T>(xs: List<T>, x: T) -> bool {}"},
+             ),
+-            "~lambda53: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = 0; r5 = rt avra_array_len(r3); r6 = cell; r7 = -1; *r6 = r7; r8 = cell; *r8 = r4; loop; r9 = *r8; r10 = r9 < r5; while r10; r11 = 1; r12 = r9 + r11; *r8 = r12; {; r13 = rt avra_array_get(r3, r9); r14 = r13 == r1; if r14; *r6 = r9; *r8 = r5; r15 = 0; arm r15; r16 = 0; r17 = end r16; }; again; r18 = *r6; r19 = 0; r20 = r18 >= r19; ret r20 | r0 = data; r1 = &~lambda53; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_array_get(r3, r5); r7 = r6(r3, r4)",
++            "~lambda53: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = rt avra_array_len(r3); r6 = cell; r7 = -1; *r6 = r7; r8 = cell; *r8 = r4; loop; r9 = *r8; r10 = r9 < r5; while r10; r11 = 1; r12 = r9 + r11; *r8 = r12; {; r13 = rt avra_slot_get(r3, r9); r14 = r13 == r1; if r14; *r6 = r9; *r8 = r5; r15 = 0; arm r15; r16 = 0; r17 = end r16; }; again; r18 = *r6; r19 = 0; r20 = r18 >= r19; ret r20 | r0 = data; r1 = &~lambda53; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4)",
+         )
+     }
+     then "a method the program declares" {
+@@ -1454,7 +1454,7 @@ spec "lowers — a method read uncalled is the lambda calling it, its receiver r
+             program(
+                 "type S = { by: int }\nimpl S {\n    fn scaled(x: int) -> int { x * self.by }\n}\nlet s = S { by: 3 }\nlet f = s.scaled\nf(2)",
+             ),
+-            "S::scaled: {; r2 = r1 * r0; } r2; ret r2 | ~lambda139: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = S::scaled(r3, r1); ret r4 | r0 = 3; r1 = &~lambda139; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_array_get(r3, r5); r7 = r6(r3, r4)",
++            "S::scaled: {; r2 = r1 * r0; } r2; ret r2 | ~lambda139: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = S::scaled(r3, r1); ret r4 | r0 = 3; r1 = &~lambda139; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4)",
+         )
+     }
+     then "a method that writes its receiver is refused" {
+@@ -1517,7 +1517,7 @@ spec "lowers — one-word scalars in slots, and `is`" {
+             program(
+                 "enum N {\n    Bool(value: bool)\n    Name(text: string)\n}\nfn t(n: N) -> bool {\n    match n { .Bool(b) -> b, .Name(_) -> false }\n}",
+             ),
+-            "t: {; r1 = 0; r2 = rt avra_array_get(r0, r1); r3 = 0; r4 = r2 == r3; if r4; r5 = 1; r6 = rt avra_array_get(r0, r5); r7 = true; arm r7; r8 = false; r9 = end r8; if r9; r10 = 1; r11 = rt avra_array_get(r0, r10); r12 = true; r13 = true; arm r11; r14 = 0; r15 = rt avra_array_get(r0, r14); r16 = 1; r17 = r15 == r16; if r17; r18 = 1; r19 = rt avra_array_get(r0, r18); r20 = true; arm r20; r21 = false; r22 = end r21; if r22; r23 = 1; r24 = rt avra_array_get(r0, r23); r25 = true; r26 = true; r27 = false; arm r27; r28 = \"no arm of this `match` takes its value\"; rt avra_trap(r28); r29 = false; r30 = end r29; r31 = end r30; } r31; ret r31 | ",
++            "t: {; r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 0; r4 = r2 == r3; if r4; r5 = 1; r6 = rt avra_slot_get(r0, r5); r7 = true; arm r7; r8 = false; r9 = end r8; if r9; r10 = 1; r11 = rt avra_slot_get(r0, r10); r12 = true; r13 = true; arm r11; r14 = 0; r15 = rt avra_slot_get(r0, r14); r16 = 1; r17 = r15 == r16; if r17; r18 = 1; r19 = rt avra_slot_get(r0, r18); r20 = true; arm r20; r21 = false; r22 = end r21; if r22; r23 = 1; r24 = rt avra_slot_get(r0, r23); r25 = true; r26 = true; r27 = false; arm r27; r28 = \"no arm of this `match` takes its value\"; rt avra_trap(r28); r29 = false; r30 = end r29; r31 = end r30; } r31; ret r31 | ",
+         )
+     }
+     then "a list of bools is read by index" {
+@@ -1639,7 +1639,7 @@ spec "lowers — `.f(…)` is the member `f` named, then called" {
+     then "a field holding a fn: its value called" {
+         same(
+             program("type H = { f: fn(int) -> int }\nfn g(h: H) -> int { h.f(5) }"),
+-            "g: {; r1 = 5; r2 = 0; r3 = rt avra_array_get(r0, r2); r4 = 0; r5 = rt avra_array_get(r3, r4); r6 = r5(r3, r1); } r6; ret r6 | ",
++            "g: {; r1 = 5; r2 = 0; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = rt avra_slot_get(r3, r4); r6 = r5(r3, r1); } r6; ret r6 | ",
+         )
+     }
+     then "a field and a method of one name: the call is refused, and the field read first is called" {
+@@ -1647,7 +1647,7 @@ spec "lowers — `.f(…)` is the member `f` named, then called" {
+             program(
+                 "type H = { f: fn(int) -> int }\nimpl H {\n    fn f(x: int) -> int { x }\n}\nfn g(h: H) -> int { h.f(1) }\nfn k(h: H) -> int { (h.f)(1) }",
+             ),
+-            "H::f: {; } r1; ret r1 | g: {; r1 = 1; r2 = 0; r3 = 0; } r3; ret r3 | k: {; r1 = 1; r2 = 0; r3 = rt avra_array_get(r0, r2); r4 = 0; r5 = rt avra_array_get(r3, r4); r6 = r5(r3, r1); } r6; ret r6 |  | `H` has a field and a method both named `f`, and a call of `.f(…)` names neither",
++            "H::f: {; } r1; ret r1 | g: {; r1 = 1; r2 = 0; r3 = 0; } r3; ret r3 | k: {; r1 = 1; r2 = 0; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = rt avra_slot_get(r3, r4); r6 = r5(r3, r1); } r6; ret r6 |  | `H` has a field and a method both named `f`, and a call of `.f(…)` names neither",
+         )
+     }
+     then "`?.f(…)`: the method called on what is present, read out of the box that carries it" {
+@@ -1655,7 +1655,7 @@ spec "lowers — `.f(…)` is the member `f` named, then called" {
+             program(
+                 "type P = { x: int }\nimpl P {\n    fn get(n: int) -> int { self.x + n }\n}\nfn f(p: P?) -> int? { p?.get(2) }",
+             ),
+-            "P::get: {; r2 = r0 + r1; } r2; ret r2 | f: {; r1 = 0; r2 = r0 != r1; if r2; r3 = 2; r4 = 0; r5 = rt avra_array_get(r0, r4); r6 = P::get(r5, r3); r7 = true; r8 = pack(r7, r6); arm r8; r9 = false; r10 = 0; r11 = pack(r9, r10); r12 = end r11; } r12; ret r12 | ",
++            "P::get: {; r2 = r0 + r1; } r2; ret r2 | f: {; r1 = 0; r2 = r0 != r1; if r2; r3 = 2; r4 = 0; r5 = rt avra_slot_get(r0, r4); r6 = P::get(r5, r3); r7 = true; r8 = pack(r7, r6); arm r8; r9 = false; r10 = 0; r11 = pack(r9, r10); r12 = end r11; } r12; ret r12 | ",
+         )
+     }
+     then "`it` in an argument of a member call is that argument's; in a fn's call, the member call's around it" {
+diff --git a/packages/std-avra/src/tests/method_values_adversarial_spec.av b/packages/std-avra/src/tests/method_values_adversarial_spec.av
+index 253cb5c36a..ccd3e1be8a 100644
+--- a/packages/std-avra/src/tests/method_values_adversarial_spec.av
++++ b/packages/std-avra/src/tests/method_values_adversarial_spec.av
+@@ -18,19 +18,19 @@ spec "a method read uncalled, attacked" {
+         then "read and never called" {
+             same(
+                 over_strings("let s = \"abc\"\nlet f = s.starts_with"),
+-                "~lambda32: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0)",
++                "~lambda32: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0)",
+             )
+         }
+         then "a verb of two seats" {
+             same(
+                 over_strings("let s = \"abc\"\nlet f = s.both\nf(\"a\", \"c\")"),
+-                "~lambda32: r3 = 1; r4 = rt avra_array_get(r0, r3); r5 = string::both(r4, r1, r2); ret r5 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = \"c\"; r6 = 0; r7 = rt avra_array_get(r3, r6); r8 = r7(r3, r4, r5)",
++                "~lambda32: r3 = 1; r4 = rt avra_slot_get(r0, r3); r5 = string::both(r4, r1, r2); ret r5 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = \"c\"; r6 = 0; r7 = rt avra_slot_get(r3, r6); r8 = r7(r3, r4, r5)",
+             )
+         }
+         then "off a literal" {
+             same(
+                 over_strings("let f = \"abc\".starts_with\nf(\"a\")"),
+-                "~lambda13: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda13; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_array_get(r3, r5); r7 = r6(r3, r4)",
++                "~lambda13: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda13; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4)",
+             )
+         }
+         then "read twice off one receiver" {
+@@ -38,7 +38,7 @@ spec "a method read uncalled, attacked" {
+                 over_strings(
+                     "let s = \"abc\"\nlet f = s.starts_with\nlet g = s.starts_with\nf(\"a\")",
+                 ),
+-                "~lambda32: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda55: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = &~lambda55; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r0); r7 = \"a\"; r8 = 0; r9 = rt avra_array_get(r3, r8); r10 = r9(r3, r7)",
++                "~lambda32: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda55: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda32; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = &~lambda55; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r0); r7 = \"a\"; r8 = 0; r9 = rt avra_slot_get(r3, r8); r10 = r9(r3, r7)",
+             )
+         }
+     }
+@@ -78,13 +78,13 @@ spec "a method read uncalled, attacked" {
+         then "handed to a walk" {
+             same(
+                 over_strings("let s = \"abc\"\n[\"ab\", \"x\"].any(s.starts_with)"),
+-                "~lambda56: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = data; r2 = &~lambda56; r3 = 2; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r0); r5 = List::any<string>(r1, r4)",
++                "~lambda56: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = data; r2 = &~lambda56; r3 = 2; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r0); r5 = List::any<string>(r1, r4)",
+             )
+         }
+         then "inside a fn, its receiver a parameter" {
+             same(
+                 over_strings("fn g(s: string) -> bool { [\"a\"].any(s.starts_with) }\ng(\"ab\")"),
+-                "g~lambda45: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | g: {; r1 = data; r2 = &g~lambda45; r3 = 2; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r0); r5 = List::any<string>(r1, r4); } r5; ret r5 | r0 = \"ab\"; r1 = g(r0)",
++                "g~lambda45: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | g: {; r1 = data; r2 = &g~lambda45; r3 = 2; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r0); r5 = List::any<string>(r1, r4); } r5; ret r5 | r0 = \"ab\"; r1 = g(r0)",
+             )
+         }
+         then "answered by a fn" {
+@@ -92,19 +92,19 @@ spec "a method read uncalled, attacked" {
+                 over_strings(
+                     "fn g(s: string) -> fn(string) -> bool { s.starts_with }\ng(\"ab\")(\"a\")",
+                 ),
+-                "g~lambda36: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | g: {; r1 = &g~lambda36; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3 | r0 = \"ab\"; r1 = g(r0); r2 = \"a\"; r3 = 0; r4 = rt avra_array_get(r1, r3); r5 = r4(r1, r2)",
++                "g~lambda36: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | g: {; r1 = &g~lambda36; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3 | r0 = \"ab\"; r1 = g(r0); r2 = \"a\"; r3 = 0; r4 = rt avra_slot_get(r1, r3); r5 = r4(r1, r2)",
+             )
+         }
+         then "inside a lambda, its receiver the lambda's own" {
+             same(
+                 over_strings("let f = (t: string) -> [\"a\"].any(t.starts_with)\nf(\"ab\")"),
+-                "~lambda59~lambda43: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda59: {; r2 = data; r3 = &~lambda59~lambda43; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r1); r6 = List::any<string>(r2, r5); } r6; ret r6 | r0 = &~lambda59; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = \"ab\"; r4 = 0; r5 = rt avra_array_get(r2, r4); r6 = r5(r2, r3)",
++                "~lambda59~lambda43: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda59: {; r2 = data; r3 = &~lambda59~lambda43; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r1); r6 = List::any<string>(r2, r5); } r6; ret r6 | r0 = &~lambda59; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = \"ab\"; r4 = 0; r5 = rt avra_slot_get(r2, r4); r6 = r5(r2, r3)",
+             )
+         }
+         then "off a computed receiver, computed once" {
+             same(
+                 over_strings("fn h() -> string { \"ab\" }\nlet f = h().starts_with\nf(\"a\")"),
+-                "h: {; r0 = \"ab\"; } r0; ret r0 | ~lambda48: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = h(); r1 = &~lambda48; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_array_get(r3, r5); r7 = r6(r3, r4)",
++                "h: {; r0 = \"ab\"; } r0; ret r0 | ~lambda48: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = h(); r1 = &~lambda48; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4)",
+             )
+         }
+         then "off a field" {
+@@ -112,13 +112,13 @@ spec "a method read uncalled, attacked" {
+                 over_strings(
+                     "type P = { name: string }\nlet p = P { name: \"ab\" }\nlet f = p.name.starts_with\nf(\"a\")",
+                 ),
+-                "~lambda78: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"ab\"; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 0; r4 = rt avra_array_get(r2, r3); r5 = &~lambda78; r6 = 2; r7 = rt avra_array_sized(r6); rt avra_array_push(r7, r5); rt avra_array_push(r7, r4); r8 = \"a\"; r9 = 0; r10 = rt avra_array_get(r7, r9); r11 = r10(r7, r8)",
++                "~lambda78: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"ab\"; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 0; r4 = rt avra_slot_get(r2, r3); r5 = &~lambda78; r6 = 2; r7 = rt avra_array_sized(r6); rt avra_array_push(r7, r5); rt avra_array_push(r7, r4); r8 = \"a\"; r9 = 0; r10 = rt avra_slot_get(r7, r9); r11 = r10(r7, r8)",
+             )
+         }
+         then "as list elements" {
+             same(
+                 over_strings("let s = \"abc\"\nlet fs = [s.starts_with, s.ends_with]\nfs[1](\"c\")"),
+-                "~lambda33: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda48: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_ends_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = 2; r2 = rt avra_array_sized(r1); r3 = &~lambda33; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r0); rt avra_array_push(r2, r5); r6 = &~lambda48; r7 = 2; r8 = rt avra_array_sized(r7); rt avra_array_push(r8, r6); rt avra_array_push(r8, r0); rt avra_array_push(r2, r8); r9 = 1; r10 = rt avra_array_get(r2, r9); r11 = \"c\"; r12 = 0; r13 = rt avra_array_get(r10, r12); r14 = r13(r10, r11)",
++                "~lambda33: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda48: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_ends_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = 2; r2 = rt avra_array_sized(r1); r3 = &~lambda33; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r0); rt avra_array_push(r2, r5); r6 = &~lambda48; r7 = 2; r8 = rt avra_array_sized(r7); rt avra_array_push(r8, r6); rt avra_array_push(r8, r0); rt avra_array_push(r2, r8); r9 = 1; r10 = rt avra_array_get(r2, r9); r11 = \"c\"; r12 = 0; r13 = rt avra_slot_get(r10, r12); r14 = r13(r10, r11)",
+             )
+         }
+         then "in a record's field" {
+@@ -126,7 +126,7 @@ spec "a method read uncalled, attacked" {
+                 over_strings(
+                     "type T = { test: fn(string) -> bool }\nlet s = \"abc\"\nlet t = T { test: s.starts_with }\n(t.test)(\"a\")",
+                 ),
+-                "~lambda73: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda73; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 1; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = \"a\"; r7 = 0; r8 = rt avra_array_get(r5, r7); r9 = 0; r10 = rt avra_array_get(r8, r9); r11 = r10(r8, r6)",
++                "~lambda73: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda73; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 1; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = \"a\"; r7 = 0; r8 = rt avra_slot_get(r5, r7); r9 = 0; r10 = rt avra_slot_get(r8, r9); r11 = r10(r8, r6)",
+             )
+         }
+         then "in both arms of an `if`" {
+@@ -134,13 +134,13 @@ spec "a method read uncalled, attacked" {
+                 over_strings(
+                     "let s = \"abc\"\nlet f = if s.length > 1 { s.starts_with } else { s.ends_with }\nf(\"a\")",
+                 ),
+-                "~lambda58: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda81: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_ends_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = rt avra_str_len(r0); r2 = 1; r3 = r1 > r2; if r3; r4 = &~lambda58; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r0); arm r6; r7 = &~lambda81; r8 = 2; r9 = rt avra_array_sized(r8); rt avra_array_push(r9, r7); rt avra_array_push(r9, r0); r10 = end r9; r11 = \"a\"; r12 = 0; r13 = rt avra_array_get(r10, r12); r14 = r13(r10, r11)",
++                "~lambda58: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | ~lambda81: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_ends_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = rt avra_str_len(r0); r2 = 1; r3 = r1 > r2; if r3; r4 = &~lambda58; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r0); arm r6; r7 = &~lambda81; r8 = 2; r9 = rt avra_array_sized(r8); rt avra_array_push(r9, r7); rt avra_array_push(r9, r0); r10 = end r9; r11 = \"a\"; r12 = 0; r13 = rt avra_slot_get(r10, r12); r14 = r13(r10, r11)",
+             )
+         }
+         then "off a nullable receiver, asked" {
+             same(
+                 over_strings("let s: string? = \"abc\"\nlet f = s?.starts_with"),
+-                "~lambda37: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = 0; r2 = r0 != r1; if r2; r3 = &~lambda37; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r0); arm r5; r6 = 0; r7 = end r6",
++                "~lambda37: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = 0; r2 = r0 != r1; if r2; r3 = &~lambda37; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r0); arm r5; r6 = 0; r7 = end r6",
+             )
+         }
+     }
+@@ -158,7 +158,7 @@ spec "a method read uncalled, attacked" {
+                 program(
+                     "type S = { a: int, by: int }\nimpl S {\n    fn twice() -> int { self.by * 2 }\n}\nlet s = S { a: 1, by: 3 }\nlet f = s.twice\nf()",
+                 ),
+-                "S::twice: {; r1 = extract(r0, 1); r2 = 2; r3 = r1 * r2; } r3; ret r3 | ~lambda156: r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = 2; r4 = rt avra_array_get(r0, r3); r5 = pack(r2, r4); r6 = S::twice(r5); ret r6 | r0 = 1; r1 = 3; r2 = pack(r0, r1); r3 = &~lambda156; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = 0; r9 = rt avra_array_get(r5, r8); r10 = r9(r5)",
++                "S::twice: {; r1 = extract(r0, 1); r2 = 2; r3 = r1 * r2; } r3; ret r3 | ~lambda156: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = 2; r4 = rt avra_slot_get(r0, r3); r5 = pack(r2, r4); r6 = S::twice(r5); ret r6 | r0 = 1; r1 = 3; r2 = pack(r0, r1); r3 = &~lambda156; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = 0; r9 = rt avra_slot_get(r5, r8); r10 = r9(r5)",
+             )
+         }
+         then "a lambda catching a receiver of two words" {
+@@ -166,7 +166,7 @@ spec "a method read uncalled, attacked" {
+                 program(
+                     "type S = { a: int, by: int }\nimpl S {\n    fn twice() -> int { self.by * 2 }\n}\nlet s = S { a: 1, by: 3 }\nlet f = () -> s.twice()\nf()",
+                 ),
+-                "S::twice: {; r1 = extract(r0, 1); r2 = 2; r3 = r1 * r2; } r3; ret r3 | ~lambda171: {; r1 = 1; r2 = rt avra_array_get(r0, r1); r3 = 2; r4 = rt avra_array_get(r0, r3); r5 = pack(r2, r4); r6 = S::twice(r5); } r6; ret r6 | r0 = 1; r1 = 3; r2 = pack(r0, r1); r3 = &~lambda171; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = 0; r9 = rt avra_array_get(r5, r8); r10 = r9(r5)",
++                "S::twice: {; r1 = extract(r0, 1); r2 = 2; r3 = r1 * r2; } r3; ret r3 | ~lambda171: {; r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = 2; r4 = rt avra_slot_get(r0, r3); r5 = pack(r2, r4); r6 = S::twice(r5); } r6; ret r6 | r0 = 1; r1 = 3; r2 = pack(r0, r1); r3 = &~lambda171; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = 0; r9 = rt avra_slot_get(r5, r8); r10 = r9(r5)",
+             )
+         }
+         then "a local named as the verb" {
+@@ -174,7 +174,7 @@ spec "a method read uncalled, attacked" {
+                 over_strings(
+                     "let starts_with = 1\nlet s = \"abc\"\nlet f = s.starts_with\nf(\"a\")",
+                 ),
+-                "~lambda51: r2 = 1; r3 = rt avra_array_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = 1; r1 = \"abc\"; r2 = &~lambda51; r3 = 2; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r1); r5 = \"a\"; r6 = 0; r7 = rt avra_array_get(r4, r6); r8 = r7(r4, r5)",
++                "~lambda51: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = 1; r1 = \"abc\"; r2 = &~lambda51; r3 = 2; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r1); r5 = \"a\"; r6 = 0; r7 = rt avra_slot_get(r4, r6); r8 = r7(r4, r5)",
+             )
+         }
+         then "a static read off its type's name" {
+diff --git a/packages/std-avra/src/tests/once_spec.av b/packages/std-avra/src/tests/once_spec.av
+index c72cf2e85f..278ebcbc73 100644
+--- a/packages/std-avra/src/tests/once_spec.av
++++ b/packages/std-avra/src/tests/once_spec.av
+@@ -9,7 +9,7 @@ spec "once — a fn" {
+     then "asks what is kept before it runs its body, and keeps what the body answers" {
+         same(
+             unit_tested(SEEDED, "seed"),
+-            "avra_once_get, seed~ran, avra_array_sized, avra_array_push, avra_once_set, avra_array_get",
++            "avra_once_get, seed~ran, avra_array_sized, avra_array_push, avra_once_set, avra_slot_get",
+         )
+     }
+     then "its body runs as its own code, called from nowhere else" {
+diff --git a/packages/std-avra/src/tests/places_spec.av b/packages/std-avra/src/tests/places_spec.av
+index e7797e2c12..c10162c8f4 100644
+--- a/packages/std-avra/src/tests/places_spec.av
++++ b/packages/std-avra/src/tests/places_spec.av
+@@ -105,7 +105,7 @@ spec "a method that writes its receiver, called on a path" {
+     then "opens every box down the path" {
+         same(
+             refused("${BOX}mut x = r()\nx.tags.push(\"u\")"),
+-            "r0 = r(); r1 = cell; *r1 = r0; r2 = *r1; r3 = 3; r4 = rt avra_array_get(r2, r3); r5 = rt avra_cell_unique(r1); r6 = 3; r7 = rt avra_slot_unique(r5, r6); rt avra_array_push(r7, r8)",
++            "r0 = r(); r1 = cell; *r1 = r0; r2 = *r1; r3 = 3; r4 = rt avra_slot_get(r2, r3); r5 = rt avra_cell_unique(r1); r6 = 3; r7 = rt avra_slot_unique(r5, r6); rt avra_array_push(r7, r8)",
+         )
+     }
+ }
+@@ -122,7 +122,7 @@ spec "a value held in registers, written" {
+             refused(
+                 "${BOX}impl Inner {\n    mut fn bump() { self.a = self.a + 1 }\n}\nmut p = Inner { a: 1, b: 2 }\np.bump()\nmut x = r()\nx.inner.bump()",
+             ),
+-            "Inner::bump: r1 = cell; *r1 = r0; r2 = *r1; r3 = extract(r2, 0); r4 = 1; r5 = r3 + r4; r6 = *r1; r7 = extract(r6, 0); r8 = extract(r6, 0); r9 = extract(r6, 1); r10 = pack(r5, r9); *r1 = r10; r11 = 0; r12 = *r1; ret r12 | r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = cell; *r3 = r2; r4 = *r3; r5 = Inner::bump(r4); r6 = *r3; *r3 = r5; r7 = 0; r8 = r(); r9 = cell; *r9 = r8; r10 = *r9; r11 = 1; r12 = rt avra_array_get(r10, r11); r13 = 2; r14 = rt avra_array_get(r10, r13); r15 = pack(r12, r14); r16 = rt avra_cell_unique(r9); r17 = Inner::bump(r15); r18 = rt avra_cell_unique(r9); r19 = extract(r17, 0); r20 = extract(r17, 1); r21 = 1; rt avra_slot_put(r18, r21, r19); r22 = 2; rt avra_slot_put(r18, r22, r20); r23 = 0",
++            "Inner::bump: r1 = cell; *r1 = r0; r2 = *r1; r3 = extract(r2, 0); r4 = 1; r5 = r3 + r4; r6 = *r1; r7 = extract(r6, 0); r8 = extract(r6, 0); r9 = extract(r6, 1); r10 = pack(r5, r9); *r1 = r10; r11 = 0; r12 = *r1; ret r12 | r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = cell; *r3 = r2; r4 = *r3; r5 = Inner::bump(r4); r6 = *r3; *r3 = r5; r7 = 0; r8 = r(); r9 = cell; *r9 = r8; r10 = *r9; r11 = 1; r12 = rt avra_slot_get(r10, r11); r13 = 2; r14 = rt avra_slot_get(r10, r13); r15 = pack(r12, r14); r16 = rt avra_cell_unique(r9); r17 = Inner::bump(r15); r18 = rt avra_cell_unique(r9); r19 = extract(r17, 0); r20 = extract(r17, 1); r21 = 1; rt avra_slot_put(r18, r21, r19); r22 = 2; rt avra_slot_put(r18, r22, r20); r23 = 0",
+         )
+     }
+ }
+@@ -181,7 +181,7 @@ spec "a write through `self`, in a method no `mut` marks" {
+     then "by a verb that writes a list along it, refused" {
+         same(
+             refused("${BOX}impl R {\n    fn tag() { self.tags.push(\"u\") }\n}"),
+-            "R::tag: r1 = 3; r2 = rt avra_array_get(r0, r1); r3 = 0; ret r3 |  | `tag` writes `self`, and only a `mut fn` writes its receiver",
++            "R::tag: r1 = 3; r2 = rt avra_slot_get(r0, r1); r3 = 0; ret r3 |  | `tag` writes `self`, and only a `mut fn` writes its receiver",
+         )
+     }
+     then "in a `mut fn`, answering beside the receiver it hands back" {
+@@ -198,7 +198,7 @@ spec "a method that writes its receiver, called on a binding no `mut` declares"
+     then "a `let`'s list, refused" {
+         same(
+             refused("${BOX}let fixed = r()\nfixed.tags.push(\"z\")"),
+-            "r0 = r(); r1 = 3; r2 = rt avra_array_get(r0, r1) | `fixed` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
++            "r0 = r(); r1 = 3; r2 = rt avra_slot_get(r0, r1) | `fixed` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+         )
+     }
+     then "a seat's value held in registers, refused" {
+diff --git a/packages/std-avra/src/tests/stride_spec.av b/packages/std-avra/src/tests/stride_spec.av
+index 5fc7921177..2602fced14 100644
+--- a/packages/std-avra/src/tests/stride_spec.av
++++ b/packages/std-avra/src/tests/stride_spec.av
+@@ -58,13 +58,13 @@ spec "a list of two-word records" {
+     then "an index reads the element's cells from its index times two" {
+         same(
+             strided("let xs = [P { a: 1, b: 2 }]\nlet q = xs[0]"),
+-            "${LAID}; r7 = 0; r8 = 2; r9 = rt avra_stride_at(r1, r7, r8); r10 = rt avra_array_get(r1, r9); r11 = 1; r12 = r9 + r11; r13 = rt avra_array_get(r1, r12); r14 = pack(r10, r13)",
++            "${LAID}; r7 = 0; r8 = 2; r9 = rt avra_stride_at(r1, r7, r8); r10 = rt avra_slot_get(r1, r9); r11 = 1; r12 = r9 + r11; r13 = rt avra_slot_get(r1, r12); r14 = pack(r10, r13)",
+         )
+     }
+     then "a walk counts elements and reads each from its count times two" {
+         same(
+             strided("let xs = [P { a: 1, b: 2 }]\nfor p in xs { let x = p.b }"),
+-            "${LAID}; r7 = 0; r8 = 2; r9 = rt avra_stride_len(r1, r8); r12 = r11 < r9; r13 = 1; r14 = r11 + r13; r15 = 2; r16 = r11 * r15; r17 = rt avra_array_get(r1, r16); r18 = 1; r19 = r16 + r18; r20 = rt avra_array_get(r1, r19); r21 = pack(r17, r20); r22 = extract(r21, 1)",
++            "${LAID}; r7 = 0; r8 = 2; r9 = rt avra_stride_len(r1, r8); r12 = r11 < r9; r13 = 1; r14 = r11 + r13; r15 = 2; r16 = r11 * r15; r17 = rt avra_slot_get(r1, r16); r18 = 1; r19 = r16 + r18; r20 = rt avra_slot_get(r1, r19); r21 = pack(r17, r20); r22 = extract(r21, 1)",
+         )
+     }
+     then "a length counts elements" {
+@@ -82,7 +82,7 @@ spec "a list of two-word records" {
+     then "`contains` compares element by element, part by part" {
+         same(
+             strided("let xs = [P { a: 1, b: 2 }]\nlet h = xs.contains(P { a: 1, b: 2 })"),
+-            "${LAID}; r7 = 1; r8 = 2; r9 = pack(r7, r8); r10 = 0; r11 = 2; r12 = rt avra_stride_len(r1, r11); r14 = -1; r17 = r16 < r12; r18 = 1; r19 = r16 + r18; r20 = 2; r21 = r16 * r20; r22 = rt avra_array_get(r1, r21); r23 = 1; r24 = r21 + r23; r25 = rt avra_array_get(r1, r24); r26 = pack(r22, r25); r27 = extract(r26, 0); r28 = extract(r9, 0); r29 = r27 == r28; r30 = extract(r26, 1); r31 = extract(r9, 1); r32 = r30 == r31; r38 = 0; r39 = 0; r42 = 0; r43 = r41 >= r42",
++            "${LAID}; r7 = 1; r8 = 2; r9 = pack(r7, r8); r10 = 0; r11 = 2; r12 = rt avra_stride_len(r1, r11); r14 = -1; r17 = r16 < r12; r18 = 1; r19 = r16 + r18; r20 = 2; r21 = r16 * r20; r22 = rt avra_slot_get(r1, r21); r23 = 1; r24 = r21 + r23; r25 = rt avra_slot_get(r1, r24); r26 = pack(r22, r25); r27 = extract(r26, 0); r28 = extract(r9, 0); r29 = r27 == r28; r30 = extract(r26, 1); r31 = extract(r9, 1); r32 = r30 == r31; r38 = 0; r39 = 0; r42 = 0; r43 = r41 >= r42",
+         )
+     }
+     then "a slice cuts by elements" {
+@@ -97,7 +97,7 @@ spec "a cell of a two-word record" {
+     then "is set and read across its two cells" {
+         same(
+             strided("let c = Cell.new(P { a: 1, b: 2 })\nc.set(P { a: 3, b: 4 })\nlet q = c.get()"),
+-            "r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = 2; r4 = rt avra_array_sized(r3); r5 = extract(r2, 0); r6 = extract(r2, 1); rt avra_array_push(r4, r5); rt avra_array_push(r4, r6); r7 = 3; r8 = 4; r9 = pack(r7, r8); r10 = extract(r9, 0); r11 = extract(r9, 1); r12 = 0; rt avra_slot_put(r4, r12, r10); r13 = 1; rt avra_slot_put(r4, r13, r11); r14 = 0; r15 = 0; r16 = rt avra_array_get(r4, r15); r17 = 1; r18 = rt avra_array_get(r4, r17); r19 = pack(r16, r18)",
++            "r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = 2; r4 = rt avra_array_sized(r3); r5 = extract(r2, 0); r6 = extract(r2, 1); rt avra_array_push(r4, r5); rt avra_array_push(r4, r6); r7 = 3; r8 = 4; r9 = pack(r7, r8); r10 = extract(r9, 0); r11 = extract(r9, 1); r12 = 0; rt avra_slot_put(r4, r12, r10); r13 = 1; rt avra_slot_put(r4, r13, r11); r14 = 0; r15 = 0; r16 = rt avra_slot_get(r4, r15); r17 = 1; r18 = rt avra_slot_get(r4, r17); r19 = pack(r16, r18)",
+         )
+     }
+ }
+@@ -121,7 +121,7 @@ spec "a map of two-word records" {
+     then "a read gathers the value from its slot times two" {
+         same(
+             strided("let m = {\"a\": P { a: 1, b: 2 }}\nlet q = m.get(\"a\")"),
+-            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r14 = rt avra_map_slot(r1, r13); r15 = 0; r16 = r14 >= r15; r17 = 2; r18 = r14 * r17; r19 = rt avra_map_cells(r1); r20 = rt avra_array_get(r19, r18); r21 = 1; r22 = r18 + r21; r23 = rt avra_array_get(r19, r22); r24 = pack(r20, r23); r25 = 2; r26 = rt avra_array_sized(r25); r27 = extract(r24, 0); r28 = extract(r24, 1); rt avra_array_push(r26, r27); rt avra_array_push(r26, r28); r29 = 0",
++            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r14 = rt avra_map_slot(r1, r13); r15 = 0; r16 = r14 >= r15; r17 = 2; r18 = r14 * r17; r19 = rt avra_map_cells(r1); r20 = rt avra_slot_get(r19, r18); r21 = 1; r22 = r18 + r21; r23 = rt avra_slot_get(r19, r22); r24 = pack(r20, r23); r25 = 2; r26 = rt avra_array_sized(r25); r27 = extract(r24, 0); r28 = extract(r24, 1); rt avra_array_push(r26, r27); rt avra_array_push(r26, r28); r29 = 0",
+         )
+     }
+     then "a write claims the key's cells and lays the value there" {
+@@ -133,13 +133,13 @@ spec "a map of two-word records" {
+     then "a remove reads the value, then takes its two cells out" {
+         same(
+             strided("mut m = {\"a\": P { a: 1, b: 2 }}\nlet q = m.remove(\"a\")"),
+-            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r14 = rt avra_cell_unique(r13); r16 = rt avra_map_slot(r14, r15); r17 = 0; r18 = r16 >= r17; r19 = 2; r20 = r16 * r19; r21 = rt avra_map_cells(r14); r22 = rt avra_array_get(r21, r20); r23 = 1; r24 = r20 + r23; r25 = rt avra_array_get(r21, r24); r26 = pack(r22, r25); r27 = 2; r28 = rt avra_array_sized(r27); r29 = extract(r26, 0); r30 = extract(r26, 1); rt avra_array_push(r28, r29); rt avra_array_push(r28, r30); r31 = 0; r33 = 2; rt avra_map_remove_cells_at(r14, r15, r16, r33); r34 = 0; r35 = 0",
++            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r14 = rt avra_cell_unique(r13); r16 = rt avra_map_slot(r14, r15); r17 = 0; r18 = r16 >= r17; r19 = 2; r20 = r16 * r19; r21 = rt avra_map_cells(r14); r22 = rt avra_slot_get(r21, r20); r23 = 1; r24 = r20 + r23; r25 = rt avra_slot_get(r21, r24); r26 = pack(r22, r25); r27 = 2; r28 = rt avra_array_sized(r27); r29 = extract(r26, 0); r30 = extract(r26, 1); rt avra_array_push(r28, r29); rt avra_array_push(r28, r30); r31 = 0; r33 = 2; rt avra_map_remove_cells_at(r14, r15, r16, r33); r34 = 0; r35 = 0",
+         )
+     }
+     then "a walk reads each value's two cells" {
+         same(
+             strided("let m = {\"a\": P { a: 1, b: 2 }}\nfor k, p in m { let x = p.b }"),
+-            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r13 = 0; r14 = rt avra_map_keys(r1); r15 = 2; r16 = rt avra_map_vals_cells(r1, r15); r17 = rt avra_array_len(r14); r20 = r19 < r17; r21 = 1; r22 = r19 + r21; r23 = rt avra_array_get(r14, r19); r24 = 2; r25 = r19 * r24; r26 = rt avra_array_get(r16, r25); r27 = 1; r28 = r25 + r27; r29 = rt avra_array_get(r16, r28); r30 = pack(r26, r29); r31 = extract(r30, 1)",
++            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r13 = 0; r14 = rt avra_map_walk_keys(r1); r15 = 2; r16 = rt avra_map_vals_cells(r1, r15); r17 = rt avra_array_len(r14); r20 = r19 < r17; r21 = 1; r22 = r19 + r21; r23 = rt avra_slot_get(r14, r19); r24 = 2; r25 = r19 * r24; r26 = rt avra_slot_get(r16, r25); r27 = 1; r28 = r25 + r27; r29 = rt avra_slot_get(r16, r28); r30 = pack(r26, r29); r31 = extract(r30, 1)",
+         )
+     }
+     then "`values` answers the values two cells each" {
+@@ -165,7 +165,7 @@ spec "a list of nullables, walked" {
+     then "reads each element's presence beside what it holds, as an index does" {
+         same(
+             strided("let ms: List<int?> = [1, null]\nfor m in ms { let h = m == null }"),
+-            "r0 = 2; r1 = rt avra_array_sized(r0); r2 = 1; r4 = pack(r3, r2); r5 = extract(r4, 0); r6 = extract(r4, 1); rt avra_array_push_maybe(r1, r5, r6); r7 = 0; r9 = 0; r10 = pack(r8, r9); r11 = extract(r10, 0); r12 = extract(r10, 1); rt avra_array_push_maybe(r1, r11, r12); r13 = 0; r14 = rt avra_array_len(r1); r17 = r16 < r14; r18 = 1; r19 = r16 + r18; r20 = rt avra_slot_present(r1, r16); r21 = rt avra_array_get(r1, r16); r22 = pack(r20, r21); r23 = 0; r24 = extract(r22, 0)",
++            "r0 = 2; r1 = rt avra_array_sized(r0); r2 = 1; r4 = pack(r3, r2); r5 = extract(r4, 0); r6 = extract(r4, 1); rt avra_array_push_maybe(r1, r5, r6); r7 = 0; r9 = 0; r10 = pack(r8, r9); r11 = extract(r10, 0); r12 = extract(r10, 1); rt avra_array_push_maybe(r1, r11, r12); r13 = 0; r14 = rt avra_array_len(r1); r17 = r16 < r14; r18 = 1; r19 = r16 + r18; r20 = rt avra_slot_present(r1, r16); r21 = rt avra_slot_get(r1, r16); r22 = pack(r20, r21); r23 = 0; r24 = extract(r22, 0)",
+         )
+     }
+ }
+diff --git a/packages/std-avra/src/tests/unwind_adversarial_spec.av b/packages/std-avra/src/tests/unwind_adversarial_spec.av
+index 55a71bfe9a..6ce9e06180 100644
+--- a/packages/std-avra/src/tests/unwind_adversarial_spec.av
++++ b/packages/std-avra/src/tests/unwind_adversarial_spec.av
+@@ -9,7 +9,7 @@ spec "unwind attacked — parking reached every way a call reaches a body" {
+             let program = "${PARKS}fn run(f: fn() -> int) -> int { f() }\nlet a = run(() -> waits())\n"
+             same(
+                 "${entry_tested(program)} | ${unit_tested(program, "run")}",
+-                "avra_array_push, run? | avra_array_get",
++                "avra_array_push, run? | avra_slot_get",
+             )
+         }
+     }
+@@ -79,7 +79,7 @@ spec "unwind attacked — a test where a frame ends something" {
+                     "${PARKS}fn l() -> int {\n    mut i = 0\n    while i < 3 {\n        let t = spawn leaf(i)\n        i = i + t.await\n    }\n    i\n}\nlet a = l()\n",
+                     "l",
+                 ),
+-                "avra_array_sized, avra_array_push, avra_array_push, avra_task_spawn, avra_task_join?, avra_task_settle, avra_array_get, avra_task_settle",
++                "avra_array_sized, avra_array_push, avra_array_push, avra_task_spawn, avra_task_join?, avra_task_settle, avra_slot_get, avra_task_settle",
+             )
+         }
+     }
+diff --git a/packages/std-avra/src/tests/unwind_spec.av b/packages/std-avra/src/tests/unwind_spec.av
+index 14790469ac..d057ee09a5 100644
+--- a/packages/std-avra/src/tests/unwind_spec.av
++++ b/packages/std-avra/src/tests/unwind_spec.av
+@@ -59,7 +59,7 @@ spec "unwind — a test after a call that can park" {
+     then "inside a body, an await is tested after its join, before its answer is read — the exit joining the task the frame holds — and a spawn is not" {
+         same(
+             unit_tested("${PARKS}let b = waits()\n", "waits"),
+-            "avra_array_sized, avra_array_push, avra_task_spawn, avra_task_join?, avra_task_settle, avra_array_get, avra_task_settle",
++            "avra_array_sized, avra_array_push, avra_task_spawn, avra_task_join?, avra_task_settle, avra_slot_get, avra_task_settle",
+         )
+     }
+ }

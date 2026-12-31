@@ -1,0 +1,439 @@
+diff --git a/packages/avra3/src/image.av b/packages/avra3/src/image.av
+index a2900d7..1cbda8b 100644
+--- a/packages/avra3/src/image.av
++++ b/packages/avra3/src/image.av
+@@ -2,20 +2,20 @@
+ //! link does — the manifests, each unit's object, the C beside the program, the runtime, the words and the libraries they
+ //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
+ //! replaced or written over is linked again.
++use @std.avra.foreign.{RUNTIME}
+ use @std.avra.items.{AvraPackageFile}
+-use @std.avra.package.{AvraPackage, MANIFEST, parts_at}
++use @std.avra.package.{AvraPackage, parts_at}
+ use @std.c.{CLinkage, CPackage, CWay}
+ use @std.c.clang.{Clang}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{engine, in_force, not_kept}
+-use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
+-use @std.engine.marks.{input, question}
+-use @std.io.{env, make_dirs, renamed, write_text}
++use @std.engine.files.{EngineLocation, EnginePlace}
++use @std.engine.marks.{question}
++use @std.io.{make_dirs, renamed, write_text}
+ use @std.native.{host_kept_words, units_kept, unreached_dropped}
+ use @std.path.{joined_path}
+ use @std.process.{Streams, cmd}
+ use @std.program.saved_derive.{Saved}
+-use @std.toml.{TomlValue, parse_toml}
+ use objects.{ImageUnit, ProgramUnit, home_objects, objects_ahead, unit_object}
+ 
+ /// Why a program has no image.
+@@ -153,7 +153,7 @@ fn listed(objects: List<string>, out: string) -> Result<string, string> {
+ /// each package's C, the runtime, then each package's words.
+ fn link_words(root: string, packages: List<string>) -> Result<List<string>, string> {
+     let archives = [a for p in packages for a in archive(p)?]
+-    let words = [w for p in packages for w in manifest_words(p)?]
++    let words = [w for p in packages for w in AvraPackage { name: p }.linked()?]
+     .Ok(pool_words(root).concat(archives).concat([runtime_archive()?]).concat(words))
+ }
+ 
+@@ -161,7 +161,7 @@ fn link_words(root: string, packages: List<string>) -> Result<List<string>, stri
+ /// and a program waits for a share before it takes one. None where its manifest says `pool = false`: one shipped to run
+ /// beside programs that share nothing.
+ fn pool_words(root: string) -> List<string> {
+-    let said? = manifest_value(root, "build", "pool") else { return host_kept_words([POOL]) }
++    let said? = AvraPackage { name: root }.manifest_value("build", "pool") else { return host_kept_words([POOL]) }
+     match said { .Bool(false) -> [], rest -> host_kept_words([POOL]) }
+ }
+ 
+@@ -176,17 +176,11 @@ fn runtime_archive() -> Result<string, string> {
+     }
+ }
+ 
+-/// The name the runtime's C is placed under.
+-export const RUNTIME: string = "@avra/runtime"
+-
+ fn runtime_c() -> CPackage { CPackage { name: RUNTIME, way: CWay { include: ["."] }, directories: ["", "host"] } }
+ 
+ /// The archive of the package `p`'s own C, where it has any.
+ fn archive(p: string) -> Result<List<string>, string> {
+-    let c = CPackage {
+-        name: p,
+-        way: CWay { include: filled(p, "include")?, defines: filled(p, "defines")? },
+-    }
++    let c = AvraPackage { name: p }.c()?
+     if c.units().is_empty() { return .Ok([]) }
+     match c.library(CLinkage.Linked) {
+         .Ok(lib) -> .Ok([lib.path]),
+@@ -194,82 +188,8 @@ fn archive(p: string) -> Result<List<string>, string> {
+     }
+ }
+ 
+-/// What the package `p`'s manifest links into every program that reaches it, each file a library may be found as read.
+-fn manifest_words(p: string) -> Result<List<string>, string> {
+-    let search = filled(p, "search")?
+-    let libs = filled(p, "libs")?
+-    for d in search { for l in libs { for s in LIBRARY_SUFFIXES { let _ = file_standing(EnginePlace.Machine.at("${d}/lib${l}${s}")) } } }
+-    .Ok(["-L${d}" for d in search].concat(["-l${l}" for l in libs]))
+-}
+-
+-/// What a library's file may end in where a link looks for one.
+-const LIBRARY_SUFFIXES: List<string> = [".tbd", ".dylib", ".so", ".a"]
+-
+-/// What the package `p`'s manifest gives `key` under `[section]`.
+-fn manifest_value(p: string, section: string, key: string) -> TomlValue? {
+-    let text = file_text(EnginePlace.Package(p).at(MANIFEST)) ?? ""
+-    parse_toml(text).entries.find(it.section == section && it.key == key)?.value
+-}
+-
+-/// The list the package `p`'s manifest gives `key` under `[link]`.
+-fn rows(p: string, key: string) -> List<string> {
+-    let v? = manifest_value(p, "link", key) else { return [] }
+-    match v { .Strs(items) -> items, rest -> [] }
+-}
+-
+ /// The text the package `p`'s manifest gives `key` under `[section]`.
+ fn manifest_text(p: string, section: string, key: string) -> string? {
+-    let v? = manifest_value(p, section, key) else { return null }
++    let v? = AvraPackage { name: p }.manifest_value(section, key) else { return null }
+     match v { .Str(s) -> s, rest -> null }
+ }
+-
+-/// The list the package `p`'s manifest gives `key` under `[link]`, each `${NAME}` filled and a word that fills to
+-/// nothing dropped; refused where a hole is filled by nothing.
+-fn filled(p: string, key: string) -> Result<List<string>, string> {
+-    .Ok([w for x in rows(p, key) for w in [hole_filled(x, p, key)?] if !w.is_empty()])
+-}
+-
+-/// `word`, of the package `p`'s manifest under `key`, with its first `${NAME}` filled, then the rest.
+-fn hole_filled(word: string, p: string, key: string) -> Result<string, string> {
+-    let opens = word.index_of("\${")
+-    if opens < 0 { return .Ok(word) }
+-    let closes = word.index_of("}")
+-    let value = hole_value(word.substring(opens + 2, closes), p, key)?
+-    let rest = hole_filled(word.substring(closes + 1, word.length), p, key)?
+-    .Ok(word.substring(0, opens) + value + rest)
+-}
+-
+-/// What the hole `name` of the package `p`'s manifest under `key` is filled by: the runtime's hot leaves, which this
+-/// build makes; any other, the environment — refused where nothing sets it.
+-fn hole_value(name: string, p: string, key: string) -> Result<string, string> {
+-    if name == HOT_LEAVES { return hot_leaves() }
+-    let set? = environment(name) else { fail "the manifest of `${p}` names `\${${name}}` under `[link] ${key}`, and nothing sets it" }
+-    .Ok(set)
+-}
+-
+-/// What the environment sets `name` to: asked each run, so a build under another setting is another build.
+-@input
+-fn environment(name: string) -> string? { env(name) }
+-
+-/// THE RUNTIME'S HOT LEAVES, as bitcode a compiler embeds to inline into what it emits: `avra_hot.c`, made by the clang
+-/// of the LLVM this build links, which reads the bitcode alike. Its path — refused where that clang makes none, so no
+-/// compiler is built without them.
+-fn hot_leaves() -> Result<string, string> {
+-    let prefix? = environment(LLVM_PREFIX) else { fail "the runtime's hot leaves are made by the clang of `\${${LLVM_PREFIX}}`, and nothing sets it" }
+-    let c = CPackage {
+-        name: RUNTIME,
+-        way: CWay { include: ["."], bitcode: true, clang: joined_path(prefix, "bin/clang") },
+-    }
+-    match c.unit(HOT_LEAVES_FILE).object() {
+-        .Ok(o) -> .Ok(o.path),
+-        .Err(e) -> .Err("the runtime's hot leaves did not build: ${e.describe().message}"),
+-    }
+-}
+-
+-/// The hole a manifest names the runtime's hot leaves by, and the file of the runtime that holds them.
+-const HOT_LEAVES: string = "AVRA_HOT_LEAVES"
+-
+-const HOT_LEAVES_FILE: string = "avra_hot.c"
+-
+-/// The variable that names where the LLVM this build links stands.
+-const LLVM_PREFIX: string = "LLVM_PREFIX"
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 23bb373..2207071 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -3,6 +3,7 @@
+ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+ use @std.avra.types.{PRELUDE}
++use @std.avra.foreign.{RUNTIME}
+ use @std.avra.generated.{generating, refusal_told}
+ use generators.{STD_ROOT, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+@@ -11,7 +12,7 @@ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineSweepTold, disk_store, machine_store}
+ use @std.cli.{argv}
+ use @std.io.{env, read_text}
+-use image.{RUNTIME, image}
++use image.{image}
+ use check.{CHECK, CheckAsk}
+ use @std.path.{joined_path}
+ use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
+diff --git a/packages/std-avra/src/code_hash.av b/packages/std-avra/src/code_hash.av
+index 275e247..e564a37 100644
+--- a/packages/std-avra/src/code_hash.av
++++ b/packages/std-avra/src/code_hash.av
+@@ -2,9 +2,8 @@
+ //! reaches, as one key. Each unit it reaches is its layouts and its instructions with every symbol taken out, then the
+ //! units it names, each by its own hash — so a rename or a reindent moves nothing,
+ //! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
+-//! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
++//! runtime row by its name, a package's C by its name and what that C is, a settled aggregate by its
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+-use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+ use @std.engine.marks.{question}
+@@ -61,7 +60,7 @@ impl AvraUnit {
+         let code = self
+             .ins
+             .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))))
+-        let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_held()}" } else { "" }
++        let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_built()}" } else { "" }
+         AvraOwnCode {
+             key: "${digest_key(code)}${foreign}",
+             refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+@@ -181,11 +180,7 @@ export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
+ }
+ 
+ impl AvraPackage {
+-    /// Every C file this package holds, as one digest.
+-    @question
+-    fn c_held() -> string { CPackage { name: self.name }.held() }
+-
+-    /// The own code of each unit of the file `home` the program at `path` reaches.
++        /// The own code of each unit of the file `home` the program at `path` reaches.
+     @question
+     fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
+         self
+diff --git a/packages/std-avra/src/foreign.av b/packages/std-avra/src/foreign.av
+new file mode 100644
+index 0000000..d5ff509
+--- /dev/null
++++ b/packages/std-avra/src/foreign.av
+@@ -0,0 +1,128 @@
++//! A PACKAGE'S OWN C, built as its manifest says: one answer, read by a link that archives it and by a code hash that
++//! folds what comes of it, so the two never disagree on how it is compiled.
++use @std.c.{CPackage, CWay}
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{engine}
++use @std.engine.files.{EngineLocation, EnginePlace, file_standing, file_text}
++use @std.engine.hash.{hash}
++use @std.engine.marks.{input, question}
++use @std.io.{env}
++use @std.path.{joined_path}
++use @std.toml.{TomlValue, parse_toml}
++use package.{AvraPackage, MANIFEST}
++
++/// The name the runtime's C is placed under.
++export const RUNTIME: string = "@avra/runtime"
++
++impl AvraPackage {
++    /// Its own C, and the way its manifest has it compiled; refused where a word of the manifest is filled by nothing.
++    fn c() -> Result<CPackage, string> {
++        .Ok(
++            CPackage {
++                name: self.name,
++                way: CWay { include: self.link_words("include")?, defines: self.link_words("defines")? },
++            },
++        )
++    }
++
++    /// What its C is, as one digest: what it compiles to — its files, the headers they read and the way they are compiled,
++    /// all in what comes of them — and what its manifest links, each library by the file standing for it; where one is
++    /// refused, why.
++    @question
++    fn c_built() -> string {
++        let c = match self.c() {
++            .Ok(c) -> c,
++            .Err(why) -> { return why },
++        }
++        let words = match self.linked() {
++            .Ok(words) -> words,
++            .Err(why) -> { return why },
++        }
++        let standing = self.libraries().map((at) -> "${file_standing(at) ?? -1}")
++        match c.compiled_digest() {
++            .Ok(compiled) -> [compiled].concat(words).concat(standing).map(hash(it.bytes()).spelled()).join(""),
++            .Err(why) -> why.describe().message,
++        }
++    }
++
++    /// The words its manifest has every program that reaches it linked with, each file a library may be found as read.
++    fn linked() -> Result<List<string>, string> {
++        let search = self.link_words("search")?
++        let libs = self.link_words("libs")?
++        for at in self.libraries() { let _ = file_standing(at) }
++        .Ok(["-L${d}" for d in search].concat(["-l${l}" for l in libs]))
++    }
++
++    /// Each file a library its manifest links may be found as, where it says to look: none where a word of it is refused.
++    fn libraries() -> List<EngineLocation> {
++        let search = self.link_words("search") catch _ -> []
++        let libs = self.link_words("libs") catch _ -> []
++        [EnginePlace.Machine.at("${d}/lib${l}${s}") for d in search for l in libs for s in LIBRARY_SUFFIXES]
++    }
++
++    /// What its manifest gives `key` under `[section]`.
++    fn manifest_value(section: string, key: string) -> TomlValue? {
++        parse_toml(file_text(self.file(MANIFEST)) ?? "").entries
++            .find(it.section == section && it.key == key)
++            ?.value
++    }
++
++    /// The words its manifest gives `key` under `[link]`, each `${NAME}` filled and a word that fills to nothing dropped;
++    /// refused where a hole is filled by nothing.
++    fn link_words(key: string) -> Result<List<string>, string> {
++        let said? = self.manifest_value(LINK, key) else { return .Ok([]) }
++        let words = match said { .Strs(items) -> items, rest -> [] }
++        .Ok([w for x in words for w in [self.hole_filled(x, key)?] if !w.is_empty()])
++    }
++
++    /// `word`, of its manifest under `key`, with its first `${NAME}` filled, then the rest.
++    fn hole_filled(word: string, key: string) -> Result<string, string> {
++        let opens = word.index_of("\${")
++        if opens < 0 { return .Ok(word) }
++        let closes = word.index_of("}")
++        let value = self.hole_value(word.substring(opens + 2, closes), key)?
++        let rest = self.hole_filled(word.substring(closes + 1, word.length), key)?
++        .Ok(word.substring(0, opens) + value + rest)
++    }
++
++    /// What the hole `name` of its manifest under `key` is filled by: the runtime's hot leaves, which this build makes; any
++    /// other, the environment — refused where nothing sets it.
++    fn hole_value(name: string, key: string) -> Result<string, string> {
++        if name == HOT_LEAVES { return hot_leaves() }
++        let set? = environment(name) else { fail "the manifest of `${self.name}` names `\${${name}}` under `[${LINK}] ${key}`, and nothing sets it" }
++        .Ok(set)
++    }
++}
++
++/// The manifest's section saying how a package's C is compiled and what a link of it names.
++const LINK: string = "link"
++
++/// What a library's file may end in where a link looks for one.
++const LIBRARY_SUFFIXES: List<string> = [".tbd", ".dylib", ".so", ".a"]
++
++/// What the environment sets `name` to: asked each run, so a build under another setting is another build.
++@input
++fn environment(name: string) -> string? { env(name) }
++
++/// THE RUNTIME'S HOT LEAVES, as bitcode a compiler embeds to inline into what it emits: `avra_hot.c`, made by the clang
++/// of the LLVM this build links, which reads the bitcode alike. Its path — refused where that clang makes none, so no
++/// compiler is built without them.
++fn hot_leaves() -> Result<string, string> {
++    let prefix? = environment(LLVM_PREFIX) else { fail "the runtime's hot leaves are made by the clang of `\${${LLVM_PREFIX}}`, and nothing sets it" }
++    let c = CPackage {
++        name: RUNTIME,
++        way: CWay { include: ["."], bitcode: true, clang: joined_path(prefix, "bin/clang") },
++    }
++    match c.unit(HOT_LEAVES_FILE).object() {
++        .Ok(o) -> .Ok(o.path),
++        .Err(e) -> .Err("the runtime's hot leaves did not build: ${e.describe().message}"),
++    }
++}
++
++/// The hole a manifest names the runtime's hot leaves by, and the file of the runtime that holds them.
++const HOT_LEAVES: string = "AVRA_HOT_LEAVES"
++
++const HOT_LEAVES_FILE: string = "avra_hot.c"
++
++/// The variable that names where the LLVM this build links stands.
++const LLVM_PREFIX: string = "LLVM_PREFIX"
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 5b377a2..41c9661 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -238,7 +238,7 @@ impl AvraPackage {
+                 .distinct()
+                 .flat_map((p) -> AvraPackage { name: p }.reached_written([AvraPart.Package]))
+                 .distinct()
+-                .map((p) -> "${p} ${AvraPackage { name: p }.written_print()} ${AvraPackage { name: p }.c_held()}")
++                .map((p) -> "${p} ${AvraPackage { name: p }.written_print()} ${AvraPackage { name: p }.c_built()}")
+                 .join("\n")
+                 .bytes(),
+         )
+diff --git a/packages/std-avra/src/tests/generators_reach_spec.av b/packages/std-avra/src/tests/generators_reach_spec.av
+index e1cd36d..1cc332b 100644
+--- a/packages/std-avra/src/tests/generators_reach_spec.av
++++ b/packages/std-avra/src/tests/generators_reach_spec.av
+@@ -79,8 +79,13 @@ spec "generators — what a tool reads" {
+     }
+ }
+ 
+-/// How often `app`'s generator is asked by a run over `store`, `@q.lower` standing at `dir` beside the C `c`.
+-fn asked_over(store: EngineMemoryStore, dir: string, c: string) -> int {
++/// How often `app`'s generator is asked by a run over `store`, `@q.lower` standing at `dir` beside the C `c`, whose `N`
++/// its manifest defines as `defined`, linked with the library `lib`.
++fn asked_over(store: EngineMemoryStore, dir: string, c: string, defined: string = "1", lib: string = "z") -> int {
++    let _ = write_text(
++        "${dir}/avra.toml",
++        "[package]\nname = \"@q/lower\"\n\n[link]\ndefines = [\"N=${defined}\"]\nsearch = [\"${dir}\"]\nlibs = [\"${lib}\"]\n",
++    )
+     let _ = write_text("${dir}/src/c/lower.c", c)
+     ctx engine = Engine.opened(store, definitions())
+     ctx generating = tool(Cell.new(AvraGenerated.Made([])), null)
+@@ -89,13 +94,38 @@ fn asked_over(store: EngineMemoryStore, dir: string, c: string) -> int {
+     asked()
+ }
+ 
++/// How often `app`'s generator is asked by each of two runs, the second once `edit` is made: `@q.lower` beside the C `c`.
++fn asked_twice(c: string, edit: fn(EngineMemoryStore, string) -> int) -> string {
++    let dir = "/tmp/avra-generators-reach-${this_process()}"
++    let _ = make_dirs("${dir}/src/c")
++    let store = memory_store()
++    let first = asked_over(store, dir, c)
++    let told = "${first}, then ${edit(store, dir)}"
++    let _ = removed_tree(dir)
++    told
++}
++
++const C_SAID: string = "int q(void) { return N; }\n"
++
+ spec "generators — the C a tool reads" {
+-    then "an edit to the C of a package its package uses asks again, and the same C asks nothing" {
+-        let dir = "/tmp/avra-generators-reach-${this_process()}"
+-        let _ = make_dirs("${dir}/src/c")
+-        let store = memory_store()
+-        let runs = [asked_over(store, dir, "int q(void) { return 1; }\n"), asked_over(store, dir, "int q(void) { return 1; }\n"), asked_over(store, dir, "int q(void) { return 22; }\n")]
+-        let _ = removed_tree(dir)
+-        same(runs.map("${it}").join(", "), "1, 0, 1")
++    then "the same C asks nothing" { same(asked_twice(C_SAID, (s, d) -> asked_over(s, d, C_SAID)), "1, then 0") }
++    then "an edit to it asks again" {
++        same(asked_twice(C_SAID, (s, d) -> asked_over(s, d, "int q(void) { return N + 1; }\n")), "1, then 1")
++    }
++    then "a note in it asks nothing: it compiles to the same" {
++        same(asked_twice(C_SAID, (s, d) -> asked_over(s, d, "/* n */ ${C_SAID}")), "1, then 0")
++    }
++    then "a word its manifest has it compiled with asks again" {
++        same(asked_twice(C_SAID, (s, d) -> asked_over(s, d, C_SAID, "2")), "1, then 1")
++    }
++    then "a library its manifest links by another name asks again" {
++        same(asked_twice(C_SAID, (s, d) -> asked_over(s, d, C_SAID, lib: "m")), "1, then 1")
++    }
++    then "a library that comes to stand asks again" {
++        let standing = (s: EngineMemoryStore, d: string) -> {
++            let _ = write_text("${d}/libz.a", "")
++            asked_over(s, d, C_SAID)
++        }
++        same(asked_twice(C_SAID, standing), "1, then 1")
+     }
+ }
+diff --git a/packages/std-c/src/package.av b/packages/std-c/src/package.av
+index d521190..8e7859f 100644
+--- a/packages/std-c/src/package.av
++++ b/packages/std-c/src/package.av
+@@ -64,6 +64,12 @@ impl CPackage {
+     /// The objects that were made.
+     fn made() -> List<CObject> { [o for r in self.objects() for o in made_of(r)] }
+ 
++    /// What its C compiles to, as one digest: each file beside its object; why, where one was refused.
++    fn compiled_digest() -> Result<string, CRefusal> {
++        let units = self.units()
++        .Ok(digest_of([p for i, o in self.objects() for p in [units[i].path(), o?.digest()]]))
++    }
++
+     /// What was refused.
+     fn refusals() -> List<CRefusal> { [e for r in self.objects() for e in refusal_of(r)] }
+ 

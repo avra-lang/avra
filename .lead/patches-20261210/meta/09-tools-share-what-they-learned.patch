@@ -1,0 +1,162 @@
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -35,9 +35,29 @@
+     AvraRunner { run: (asks) -> maker.made(asks) }
+ }
+ 
+-/// Set in a tool's own build: it runs no generator.
++/// Set in a tool's own build, to the root of the package that asked for it: it runs no generator.
+ const IN_TOOL: string = "AVRA_IN_TOOL"
+ 
++/// Set in a tool's own build: the packages whose generators the tool runs.
++const TOOL_OF: string = "AVRA_TOOL_OF"
++
++/// What a build keeps between runs, its frontier in the machine's store: one for each program, by where it stands.
++const BUILT: string = "build"
++
++/// The frontier a build keeps what it learned as: its name, and the root of the package that keeps it.
++export type KeptAs = { name: string, root: string }
++
++/// The frontier the build of the program at `dir` keeps.
++export fn kept_as(dir: string) -> KeptAs { kept_in(dir, inherited()) }
++
++/// The frontier the build of the program at `dir` keeps, run in `env`: a program its own. A tool stands in a directory
++/// named by what it holds, built there once, so it keeps one with every tool the same package asks of the same
++/// generators: what one learned, the next takes up.
++fn kept_in(dir: string, env: Env) -> KeptAs {
++    let asker? = env.get(IN_TOOL) else { return KeptAs { name: BUILT, root: dir } }
++    KeptAs { name: "tool of ${env.get(TOOL_OF) ?? ""} for", root: asker }
++}
++
+ /// The std root a build reads its std packages under, and hands to each tool it builds.
+ export const STD_ROOT: string = "AVRA_STD"
+ 
+@@ -89,7 +109,7 @@
+         let _ = write_text("${dir}/avra.toml", self.manifest(asks.map(it.package))) catch { return placed(asks, AvraGenerated.Stopped(unwritable(dir))) }
+         let _ = write_text("${dir}/src/main.av", entry) catch { return placed(asks, AvraGenerated.Stopped(unwritable(dir))) }
+         let refusal = refusal_cleared(dir)
+-        let build = cmd(this_program(), [dir]) with { env: tool_env(dir, self.std).with_var(REFUSAL_FILE, refusal) }
++        let build = cmd(this_program(), [dir]) with { env: self.tool_env(dir, asks.map(it.package)).with_var(REFUSAL_FILE, refusal) }
+         let binary = match build.run() {
+             .Ok(out) -> out.stdout.trim(),
+             .Err(.Failed(_, out)) -> { return placed(asks, unbuilt(refusal, out.stderr, (w) -> unrun(named, w))) },
+@@ -98,6 +118,16 @@
+         tool_ran(asks, (cmd(tool_at("tool", binary), []) with { env: untraced() }).run(), files)
+     }
+ 
++    /// The environment the tool at `dir`, running generators of the packages `generating`, is built in: its maker's own std
++    /// root handed over, so a tool never guesses one from where it stands, and whose tool it is.
++    fn tool_env(dir: string, generating: List<string>) -> Env {
++        untraced()
++            .with_var("AVRA_CWD", dir)
++            .with_var(IN_TOOL, self.root)
++            .with_var(TOOL_OF, generating.distinct().sorted_by_key((p) -> hash(p.bytes()).low).join(" "))
++            .with_var(STD_ROOT, self.std)
++    }
++
+     /// The tool's manifest: its program; the packages whose sites it runs generators for, which it reads as those sites
+     /// do; and the package here where it is one that generates, and each it names by a path.
+     fn manifest(generating: List<string>) -> string {
+@@ -139,10 +169,6 @@
+ /// The environment a tool is built and run in: the invoker's, the engine's trace held off — what a tool answers is kept,
+ /// and it never depends on whether its maker was traced.
+ fn untraced() -> Env { inherited().with_var(TRACE_SWITCH, TRACE_OFF) }
+-
+-/// The environment the tool at `dir` is built in: its maker's own std root handed over, so a tool never guesses one from
+-/// where it stands.
+-fn tool_env(dir: string, std: string) -> Env { untraced().with_var("AVRA_CWD", dir).with_var(IN_TOOL, "1").with_var(STD_ROOT, std) }
+ 
+ /// `answer` as the answers of `asks`: a stopped one is the run's, so every ask stops alike; a failed one is placed at one
+ /// ask alone — none for more, whose fault is not yet placed.
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -4,7 +4,7 @@
+ use @std.avra.items.{AvraSourceFile}
+ use @std.avra.types.{PRELUDE}
+ use @std.avra.generated.{generating, refusal_told}
+-use generators.{STD_ROOT, runner}
++use generators.{STD_ROOT, kept_as, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+ use @std.engine.frontier.{EngineCompaction, EngineStoodBack}
+ use @std.engine.marks.{definitions}
+@@ -50,9 +50,6 @@
+ /// The word that asks a build to say where its time and memory went.
+ const TIME: string = "--time"
+ 
+-/// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+-const BUILT: string = "build"
+-
+ /// The package at the first argument, else here, built over the store kept beside it, the store's own job started
+ /// aside after: its status. `--collect` runs that job here instead, saying what it did; `--collect-aside` runs it saying
+ /// nothing, as a build starts it.
+@@ -74,10 +71,11 @@
+     }
+     // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+     ctx generating = runner(dir, std)
+-    in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
++    let kept = kept_as(absolute(dir))
++    in_force().step("the last build taken up", () -> in_force().resumed(kept.name, root: kept.root))
+     let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
+     in_force()
+-        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
++        .step("what it learned kept", () -> in_force().kept_frontier(kept.name, root: kept.root))
+     last_job_told()
+     in_force().step("the store's clean-up started aside", () -> collect_aside())
+     if times != null { eprintln(times!.told()) }
+--- a/packages/avra3/src/tests/generators_spec.av
++++ b/packages/avra3/src/tests/generators_spec.av
+@@ -1,6 +1,6 @@
+ // A generator's tool is built and run apart from how its maker was run: what it answers is kept, and read from the
+ // file its kind names.
+-use generators.{STD_ROOT, ToolMaker, tool_env, tool_ran, untraced}
++use generators.{STD_ROOT, ToolMaker, kept_in, tool_ran, untraced}
+ use @std.avra.generated.{
+     AvraGeneratorAsk,
+     AvraGenerated,
+@@ -13,7 +13,7 @@
+ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+ use @std.io.{make_dirs, removed_tree, this_process, write_text}
+ use @std.process.{Exit, Output, ProcessError}
+-use @std.test.{same}
++use @std.test.{facts, same}
+ use @std.time.{now_ms}
+ 
+ /// This run's own directory, removed after each case.
+@@ -36,12 +36,36 @@
+     got ?? AvraGenerated.Unrun
+ }
+ 
++/// The maker of the package at `root`'s tools.
++fn maker(root: string) -> ToolMaker { ToolMaker { root: root, own: "own", std: "/the/std" } }
++
++/// The frontier kept by the build of the tool `named`, running generators of `generating` for the package at `root`.
++fn kept_by(root: string, named: string, generating: List<string>) -> string {
++    let dir = "${root}/.avra-cache/tool/${named}"
++    let kept = kept_in(dir, maker(root).tool_env(dir, generating))
++    "${kept.name} ${kept.root}"
++}
++
+ spec "generators — a tool's environment" {
+     then "a tool is built and run with the engine's trace off, whatever its maker's" {
+         same(untraced().get(TRACE_SWITCH) ?? "unset", TRACE_OFF)
+     }
+     then "a tool is built over its maker's std root, never one guessed from where the tool stands" {
+-        same(tool_env("/a/.avra-cache/tool/T", "/the/std").get(STD_ROOT) ?? "unset", "/the/std")
++        same(maker("/a").tool_env("/a/.avra-cache/tool/T", []).get(STD_ROOT) ?? "unset", "/the/std")
++    }
++    then "tools the same package asks of the same generators keep one frontier, wherever each stands; another package's, or another generator's, its own" {
++        let both = kept_by("/a", "T", ["x.y", "std.b"])
++        facts(
++            {
++                "one for both": both == kept_by("/a", "U", ["std.b", "x.y", "std.b"]),
++                "another generator's": kept_by("/a", "T", ["std.b"]) == "tool of std.b for /a",
++                "another package's": kept_by("/b", "T", ["std.b"]) == "tool of std.b for /b",
++            },
++        )
++    }
++    then "a program built by no maker keeps a frontier of its own" {
++        let kept = kept_in("/a", untraced())
++        same("${kept.name} ${kept.root}", "build /a")
+     }
+ }
+ 

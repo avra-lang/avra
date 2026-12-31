@@ -1,0 +1,215 @@
+diff --git a/packages/std-engine/src/c/std_engine_store.c b/packages/std-engine/src/c/std_engine_store.c
+index f46c47a..82a5069 100644
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -134,6 +134,9 @@ typedef struct {
+     int lease;                    /* this store's lease file, locked while it lives */
+     char lease_path[1100];
+     pid_t holder;                 /* the process whose own segment and lease these are */
++    int turn;                     /* the lock a turn is taken by, opened by `turn_by` the first time it takes one */
++    pid_t turn_by;
++    struct timespec listed;       /* when its directory of segments was last changed, as it was last listed */
+ } Store;
+ 
+ static void sealing_filed(Store* s);
+@@ -1062,6 +1065,7 @@ void avra_engine_store_close(void* p) {
+         segment_fd_closed(&s->segments[i]);
+     }
+     if (s->standing >= 0 && s->standing_by == getpid()) close(s->standing);
++    if (s->turn_by == getpid() && s->turn >= 0) close(s->turn);
+     tiers_closed(s);
+     free(s->named);
+     free(s->fresh.slots);
+@@ -1087,6 +1091,15 @@ int64_t avra_engine_store_name(void* p, int64_t high, int64_t low, int64_t named
+ /* After a fork: the child writes a segment of its own, and leaves the parent's to the parent. */
+ void avra_engine_store_forked(void* p) { held_here(p); }
+ 
++/* When the directory of `st` was last changed. */
++static struct timespec changed_at(const struct stat* st) {
++#ifdef __APPLE__
++    return st->st_mtimespec;
++#else
++    return st->st_mtim;
++#endif
++}
++
+ /* What other writers appended since this store opened taken in: new segments, and what known ones grew by — one whose
+    writer is gone grows no more. A segment listed that could not be opened before is tried again. */
+ static int64_t taken_in(Store* s) {
+@@ -1108,7 +1121,24 @@ static int64_t taken_in(Store* s) {
+     return s->fresh.used - before;
+ }
+ 
+-int64_t avra_engine_store_refreshed(void* p) { return taken_in(p); }
++/* What was written since taken in: the directory listed again only where a segment was made in it since, so where nobody
++   wrote it costs a look at each segment still written. */
++int64_t avra_engine_store_refreshed(void* p) {
++    Store* s = p;
++    struct stat st;
++    if (stat(s->segments_dir, &st) != 0) return 0;
++    struct timespec changed = changed_at(&st);
++    if (changed.tv_sec != s->listed.tv_sec || changed.tv_nsec != s->listed.tv_nsec) {
++        s->listed = changed;
++        return taken_in(s);
++    }
++    int64_t before = s->fresh.used;
++    for (int64_t i = 0; i < s->count; i++) {
++        const Segment* g = &s->segments[i];
++        if (i != s->writer && !g->gone && !g->settled && !g->staged) segment_scanned(s, i, 0);
++    }
++    return s->fresh.used - before;
++}
+ 
+ /* How many segments stand in the directory, whoever made them. */
+ static int64_t segments_standing(Store* s) {
+@@ -1382,15 +1412,18 @@ int64_t avra_engine_store_files_stray(void* p) {
+    -1 where it cannot be. */
+ int64_t avra_engine_store_turn_taken(void* p) {
+     Store* s = p;
+-    char file[1100];
+-    snprintf(file, sizeof file, "%s/turn", s->dir);
+-    int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+-    int r = fd < 0 ? 0 : -1;
+-    while (r != 0) r = flock(fd, LOCK_EX) == 0 || errno != EINTR ? 0 : -1;
+-    return fd;
++    if (s->turn_by != getpid()) {
++        char file[1100];
++        snprintf(file, sizeof file, "%s/turn", s->dir);
++        s->turn = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++        s->turn_by = getpid();
++    }
++    int r = s->turn < 0 ? 0 : -1;
++    while (r != 0) r = flock(s->turn, LOCK_EX) == 0 || errno != EINTR ? 0 : -1;
++    return s->turn;
+ }
+ 
+-void avra_engine_store_turn_ended(int64_t turn) { if (turn >= 0) close((int)turn); }
++void avra_engine_store_turn_ended(int64_t turn) { if (turn >= 0) flock((int)turn, LOCK_UN); }
+ 
+ /* How many big blobs the segments standing record whose file is gone: none in a whole store. Nothing is written. */
+ int64_t avra_engine_store_files_lost(void* p) {
+diff --git a/packages/std-engine/src/engine.av b/packages/std-engine/src/engine.av
+index bfc1440..0b2b24c 100644
+--- a/packages/std-engine/src/engine.av
++++ b/packages/std-engine/src/engine.av
+@@ -296,7 +296,7 @@ impl Engine {
+             if !definition.input { self.found.push(EngineFound { question: q, trace: standing! }) }
+         }
+         if standing != null { self.cycled.set(self.cycled.get().filter(it != key)) }
+-        let trace = standing ?? self.worked_out(q, definition, traces)
++        let trace = standing ?? self.worked_out(q, definition)
+         if self.cycled.get().contains(key) || self.under_head() { return trace.answer }
+         self.owned(key, trace.rows)
+         self.asks_learned(key, trace.reads.map(it.question))
+@@ -368,7 +368,7 @@ impl Engine {
+ 
+     /// `q` run under `definition`, its answer and its new trace kept; the trace answers. A question on a cycle answers
+     /// its cycle value, its trace keeping every read it made.
+-    fn worked_out(q: EngineQuestion, definition: EngineDefinition, traces: EngineTraces) -> EngineTrace {
++    fn worked_out(q: EngineQuestion, definition: EngineDefinition) -> EngineTrace {
+         let key = q.key()
+         let met = self.frames.get().find_index((f) -> f.key == key)
+         if met != null { return self.met_again(q, self.framed_route(met!)) }
+@@ -390,7 +390,7 @@ impl Engine {
+             kept: run.kept,
+         }
+         let _ = self.store.kept(q.saved())
+-        self.store.name(traces_key(key), self.store.kept(traces.with(trace).saved()))
++        self.trace_kept(key, trace)
+         if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: trace.answer }) }
+         let own = self.own_time(trace.micros)
+         self.told(EngineEvent.Worked(q, trace.micros, own))
+@@ -398,6 +398,16 @@ impl Engine {
+         trace
+     }
+ 
++    /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since: the list
++    /// is read and named in one turn, so of two that work one question out at once each finds its own again.
++    fn trace_kept(key: EngineHash, trace: EngineTrace) {
++        self
++            .store
++            .in_turn(
++                () -> self.store.name(traces_key(key), self.store.kept(self.traces_of(key).with(trace).saved())),
++            )
++    }
++
+     /// The own time of the question whose working out ends now, `micros` long: its time but the questions worked out
+     /// inside it. Its frame is let go, and its time is the frame's around it.
+     fn own_time(micros: int) -> int {
+diff --git a/packages/std-engine/src/store/disk.av b/packages/std-engine/src/store/disk.av
+index b876082..fd8d5b9 100644
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -97,8 +97,7 @@ impl EngineStore for EngineDiskStore {
+     fn forked() { avra_engine_store_forked(self.live()) }
+ 
+     fn refreshed() {
+-        let _ = avra_engine_store_refreshed(self.live())
+-        self.confirmed.set({})
++        if avra_engine_store_refreshed(self.live()) > 0 { self.confirmed.set({}) }
+     }
+ 
+     fn in_turn(body: fn()) {
+diff --git a/packages/std-engine/src/tests/engine_spec.av b/packages/std-engine/src/tests/engine_spec.av
+index c6aec51..750289c 100644
+--- a/packages/std-engine/src/tests/engine_spec.av
++++ b/packages/std-engine/src/tests/engine_spec.av
+@@ -3,7 +3,7 @@
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked}
+ use @std.engine.store.{EngineMemoryStore, EnginePath, disk_store, memory_store}
+-use @std.io.{env, remove, this_process, write_bytes}
++use @std.io.{env, remove, removed_tree, this_process, write_bytes}
+ use @std.test.{facts, same}
+ use @std.time.{now_ms}
+ 
+@@ -61,6 +61,21 @@ fn definitions() -> List<EngineDefinition> {
+             run: (_e, args) -> beside().get().first()!
+                 .answering(() -> asked(question("length", At.from_saved(args)!.path))),
+         },
++        EngineDefinition {
++            query: "met",
++            code: "1",
++            input: false,
++            run: (e, args) -> {
++                let n = number(e, "length", At.from_saved(args)!.path)
++                let other = beside().get().first()
++                beside().set([])
++                if other != null {
++                    world().set({"a": "kiwi"})
++                    let _ = other!.asked(question("met", "a"))
++                }
++                Number { n: n }.saved()
++            },
++        },
+         EngineDefinition {
+             query: "unhashed",
+             code: null,
+@@ -244,6 +259,16 @@ spec "engine — answers kept by what they read" {
+             "4 steps; again the same: true; moved: false; first apart is the word: true",
+         )
+     }
++    then "two processes that work one question out at once each find their own trace again" {
++        let dir = EnginePath("${env("TMPDIR") ?? "/tmp"}/avra-engine-met-${this_process()}-${now_ms()}")
++        let one = Engine.opened(disk_store(dir), definitions())
++        beside().set([Engine.opened(disk_store(dir), definitions())])
++        world().set({"a": "fig"})
++        let _ = one.asked(question("met", "a"))
++        let again = [met_again_at(dir, word) for word in ["fig", "kiwi"]]
++        let _ = removed_tree(dir.of)
++        same(again.join("; "), "3: word; 4: word")
++    }
+     then "a revert finds the trace it left" {
+         let store = memory_store()
+         world().set({"a": "fig"})
+@@ -254,3 +279,10 @@ spec "engine — answers kept by what they read" {
+         same(reported(opened(store), "a"), "parity 1: word")
+     }
+ }
++
++/// What a process opened after answers `met` with where the word is `word`, and what it worked out to.
++fn met_again_at(dir: EnginePath, word: string) -> string {
++    world().set({"a": word})
++    let e = Engine.opened(disk_store(dir), definitions())
++    "${number(e, "met", "a")}: ${e.worked().join(" ")}"
++}

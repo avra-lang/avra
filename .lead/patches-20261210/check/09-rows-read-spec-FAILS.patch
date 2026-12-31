@@ -1,0 +1,116 @@
+--- /dev/null
++++ b/packages/std-engine/src/tests/rows_read_spec.av
+@@ -0,0 +1,113 @@
++// What a question answers from rows is worked out again when the rows move, stands in the process after, and is the
++// whole set whoever was asked first. Each "process" is a fresh engine over one store.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine, in_force}
++use @std.engine.rows.{Relation, fact, filled_by}
++use @std.engine.store.{EnginePath, disk_store}
++use @std.io.{removed_tree, this_process}
++use @std.test.{same}
++use @std.time.{now_ms}
++
++/// What a file of a package is told of.
++@Relation
++@filled_by("filled")
++type Told = { @indexed package: string, file: string, words: string }
++
++@Encoded
++type Answer = { words: string }
++
++/// The files there are.
++const FILES: List<string> = ["a", "b"]
++
++fn text(file: string) -> EngineQuestion { EngineQuestion { query: "text", code: "1", arguments: file.bytes() } }
++
++/// The rows a file makes, filed: how many.
++fn told(file: string) -> EngineQuestion { EngineQuestion { query: "told", code: "1", arguments: file.bytes() } }
++
++/// What is told of the package, every file asked first.
++fn checked() -> EngineQuestion { EngineQuestion { query: "checked", code: "1", arguments: "".bytes() } }
++
++/// Every row of the relation, filed by what writes it.
++fn filled() -> int {
++    for f in FILES { let _ = in_force().asked(told(f)) }
++    FILES.length
++}
++
++/// What is told of the package `p`, found by its index.
++fn spoken() -> string { Told.where_package("p").map("${it.file}:${it.words}").join(" ") }
++
++fn read(e: Engine, q: EngineQuestion) -> string { Answer.from_saved(e.asked(q))!.words }
++
++fn definitions() -> List<EngineDefinition> {
++    [
++        EngineDefinition { query: "text", code: "1", input: true, run: (_e, _a) -> Answer { words: "x" }.saved() },
++        EngineDefinition {
++            query: "told",
++            code: "1",
++            input: false,
++            run: (e, a) -> {
++                let file = a.text() ?? ""
++                fact(Told { package: "p", file: file, words: read(e, text(file)) })
++                Answer { words: "1" }.saved()
++            },
++        },
++        EngineDefinition {
++            query: "checked",
++            code: "1",
++            input: false,
++            run: (_e, _a) -> {
++                let _ = filled()
++                Answer { words: spoken() }.saved()
++            },
++        },
++    ]
++}
++
++/// An engine over `dir` that resumed what the process before kept: each file is told `x` until it is set.
++fn opened(dir: EnginePath) -> Engine {
++    let e = Engine.opened(disk_store(dir), definitions())
++    e.resumed("w")
++    e
++}
++
++/// This run's own directory.
++once fn run_base() -> string { "/tmp/avra-engine-rows-read-${this_process()}-${now_ms()}" }
++
++spec "rows read by a question" {
++    then "a row whose words move, as many rows as before, works its reader out again" {
++        ctx engine = opened(EnginePath("${run_base()}/moved"))
++        let before = read(ctx.engine, checked())
++        ctx.engine.set(text("b"), Answer { words: "z" }.saved())
++        let after = read(ctx.engine, checked())
++        let _ = removed_tree(run_base())
++        same("${before} | ${after}", "a:x b:x | a:x b:z")
++    }
++    then "a process that resumes and works out nothing finds every row the one before filed" {
++        let dir = EnginePath("${run_base()}/resumed")
++        let first = {
++            ctx engine = opened(dir)
++            let _ = filled()
++            let found = spoken()
++            ctx.engine.kept_frontier("w")
++            ctx.engine.store.closed()
++            found
++        }
++        let second = {
++            ctx engine = opened(dir)
++            let _ = filled()
++            let found = "${spoken()}, ${[f for f in FILES if ctx.engine.ran(told(f))].length} worked"
++            ctx.engine.store.closed()
++            found
++        }
++        let _ = removed_tree(run_base())
++        same("${first} | ${second}", "a:x b:x | a:x b:x, 0 worked")
++    }
++    then "a place read before anything filed holds every row, whatever was asked first" {
++        ctx engine = opened(EnginePath("${run_base()}/first"))
++        let first = spoken()
++        let _ = filled()
++        let after = spoken()
++        let _ = removed_tree(run_base())
++        same("${first} | ${after}", "a:x b:x | a:x b:x")
++    }
++}

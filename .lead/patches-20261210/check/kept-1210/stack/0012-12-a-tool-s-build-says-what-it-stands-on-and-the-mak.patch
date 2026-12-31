@@ -1,0 +1,584 @@
+From 70e045461a1ccbe54932b466956e6ce12cd70168 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 15:51:39 -0800
+Subject: [PATCH 12/12] 12 a tool's build says what it stands on, and the maker
+ asks those very inputs
+
+---
+ packages/avra3/src/generators.av              | 77 ++++++++++++++-----
+ packages/avra3/src/main.av                    | 14 ++--
+ packages/std-avra/src/generated.av            | 66 +++++++++-------
+ packages/std-avra/src/tests/generated_spec.av | 58 ++++++++++++--
+ packages/std-engine/src/files.av              |  5 +-
+ packages/std-engine/src/frontier.av           | 21 ++++-
+ .../src/tests/frontier_inputs_spec.av         | 69 +++++++++++++++++
+ 7 files changed, 245 insertions(+), 65 deletions(-)
+ create mode 100644 packages/std-engine/src/tests/frontier_inputs_spec.av
+
+diff --git a/packages/avra3/src/generators.av b/packages/avra3/src/generators.av
+index 47daefaa6f..1ce82fab71 100644
+--- a/packages/avra3/src/generators.av
++++ b/packages/avra3/src/generators.av
+@@ -6,6 +6,7 @@
+ //! A build stopped by anything else is no ask's fault: every ask it held stops alike. A tool stands in its maker's
+ //! process group, so what stops a build's group stops the tools it started.
+ use @std.avra.generated.{
++    AvraCodeSaid,
+     AvraGeneratorAsk,
+     AvraGenerated,
+     AvraRunner,
+@@ -25,8 +26,8 @@ use @std.avra.generated.{
+ use @std.avra.package.{MANIFEST, manifest_named, tool_rows}
+ use @std.io.{env, make_dirs, read_text, removed_tree, this_process, write_text}
+ use @std.path.{joined_path}
+-use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+-use @std.engine.hash.{hash}
++use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH, in_force}
++use @std.engine.hash.{EngineHash, hash}
+ use @std.process.{
+     Command,
+     Env,
+@@ -41,6 +42,15 @@ use @std.process.{
+ }
+ use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
+ 
++/// The package a tool's program is.
++const TOOL: string = "avra-tool"
++
++/// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
++export const BUILT: string = "build"
++
++/// `dir`, from the root where it is relative: how a build and who reads its frontier both name where it stands.
++export fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { joined_path(env("PWD") ?? ".", dir) } }
++
+ /// The word that asks for the code hash of each fn a program asks one of, and nothing linked.
+ export const CODES: string = "--codes"
+ 
+@@ -128,7 +138,7 @@ impl ToolMaker {
+         jobs_given(lent)
+         [match p {
+             .Ended(build) -> build,
+-            .Ready(_command, refusal, named) -> match ran {
++            .Ready(_command, refusal, named, _dir) -> match ran {
+                 .Ok(outs) -> build_ended(outs[ready.index_of(i)], refusal, named),
+                 .Err(e) -> ToolBuild.Stopped(unrun(named, e.describe().message)),
+             },
+@@ -161,35 +171,46 @@ impl ToolMaker {
+                 cmd(this_program(), [dir].concat(words)) with { env: tool_env(dir, self.std).with_var(REFUSAL_FILE, refusal), own_group: false },
+                 refusal,
+                 named,
++                dir,
+             )
+     }
+ 
+     /// The code each of `calls` reaches, in order, each package's calls asked of the build of a tool of
+     /// their own, which says them and links nothing: none where its source is refused.
+-    fn codes(calls: List<AvraToolCall>) -> List<string?> {
++    fn codes(calls: List<AvraToolCall>) -> List<AvraCodeSaid?> {
+         let package = (c: AvraToolCall) -> c.generator.module.package
+         let packages = calls.map(package).distinct()
+         let held = packages.map((p) -> calls.filter((c) -> package(c) == p))
+-        let builds = self
+-            .built_as(
+-                [self
+-                    .planned_as(
+-                        calls_program(own),
+-                        [packages[i]],
+-                        own.map(it.generator.name).distinct().join(", @"),
+-                        [CODES],
+-                    ) for i, own in held],
+-            )
+-        let said = [codes_said(build) for build in builds]
++        let plans = [self
++            .planned_as(
++                calls_program(own),
++                [packages[i]],
++                own.map(it.generator.name).distinct().join(", @"),
++                [CODES],
++            ) for i, own in held]
++        let said = [self.codes_said(plans[i], build, held[i].length) for i, build in self.built_as(plans)]
+         calls
+             .map(
+                 (c) -> {
+                     let at = packages.index_of(package(c))
+-                    said[at].get(held[at].index_of(c))
++                    said[at][held[at].index_of(c)]
+                 },
+             )
+     }
+ 
++    /// What the build `b` of the tool planned as `p` says of each of its `calls` calls: the code each reaches, a line each,
++    /// none where the tool's source is refused, beside what the build stands on; nothing where it stopped.
++    fn codes_said(p: ToolPlan, b: ToolBuild, calls: int) -> List<AvraCodeSaid?> {
++        let none: List<AvraCodeSaid?> = (0..calls).map((_i) -> null)
++        let codes = match b {
++            .Standing(said) -> said.split("\n"),
++            .Refused(_) -> [],
++            .Stopped(_) -> { return none },
++        }
++        let inputs? = stood_on(p) else { return none }
++        (0..calls).map((i) -> AvraCodeSaid { code: codes.get(i), inputs: inputs })
++    }
++
+     /// What the tool `binary` makes of each ask of `g`, in order, run again from the ask after each one it stops at: its
+     /// asks and its answers in a directory of this process's own, so two builds over one tool never read each other's.
+     fn ran(binary: string, g: ToolAsks) -> List<AvraGenerated> {
+@@ -220,7 +241,7 @@ impl ToolMaker {
+             generating,
+         )
+         let sites = generating.map(spelled_package).distinct().map("\"${it}\"").join(", ")
+-        "[package]\nname = \"avra-tool\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n\n[tool]\nsites = [${sites}]\n${row}"
++        "[package]\nname = \"${TOOL}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n\n[tool]\nsites = [${sites}]\n${row}"
+     }
+ }
+ 
+@@ -234,14 +255,19 @@ impl ToolAsks {
+ 
+ /// A tool's build, before it runs: the command, the file it tells a refusal to and what it is named by; or how it ended.
+ enum ToolPlan {
+-    Ready(command: Command, refusal: string, named: string)
++    Ready(command: Command, refusal: string, named: string, dir: string)
+     Ended(build: ToolBuild)
+ }
+ 
+ impl ToolPlan {
+     /// The command that builds it; none where it ended before one.
+     fn command() -> Command? {
+-        match self { .Ready(command, _, _) -> command, .Ended(_) -> null }
++        match self { .Ready(command, _, _, _) -> command, .Ended(_) -> null }
++    }
++
++    /// Where the tool's package lies; none where it ended before one was written.
++    fn dir() -> string? {
++        match self { .Ready(_, _, _, dir) -> dir, .Ended(_) -> null }
+     }
+ }
+ 
+@@ -259,8 +285,17 @@ fn build_ended(o: Outcome, refusal: string, named: string) -> ToolBuild {
+     if why.stopped() { ToolBuild.Stopped(why.failure()!) } else { ToolBuild.Refused(why.failure()!) }
+ }
+ 
+-/// The code each call reaches, as the build `b` of their tool says them, a line each: none where it ended short.
+-fn codes_said(b: ToolBuild) -> List<string> { match b { .Standing(said) -> said.split("\n"), .Refused(_) or .Stopped(_) -> [] } }
++/// The key of each input the build planned as `p` stands on, as the frontier it kept in the machine's store says, each
++/// package it read placed here where none is; what the tool's own package holds is its maker's to write, so no input. None
++/// where it kept none.
++fn stood_on(p: ToolPlan) -> List<EngineHash>? {
++    let dir? = p.dir() else { return null }
++    let e = in_force()
++    let stood? = e.frontier_inputs(BUILT, absolute(dir)) else { return null }
++    let placed = e.placements().map(it.package)
++    for at in stood.places { if at.package != TOOL && !placed.contains(at.package) { e.place(at.package, at.dir) } }
++    stood.keys.filter((k) -> !e.input_in(k, TOOL))
++}
+ 
+ /// What each of `asks` makes, in order, the asks `key` names alike one group, every group handed to `answered` at once.
+ fn grouped(
+diff --git a/packages/avra3/src/main.av b/packages/avra3/src/main.av
+index 1c9923265b..eb0912e425 100644
+--- a/packages/avra3/src/main.av
++++ b/packages/avra3/src/main.av
+@@ -4,7 +4,7 @@ use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
+ use @std.avra.items.{AvraSourceFile}
+ use @std.avra.types.{PRELUDE}
+ use @std.avra.generated.{generating, refusal_told}
+-use generators.{CODES, STD_ROOT, runner}
++use generators.{BUILT, CODES, STD_ROOT, absolute, runner}
+ use @std.engine.engine.{Engine, engine, in_force}
+ use @std.engine.frontier.{EngineCompaction, EngineStoodBack}
+ use @std.engine.marks.{definitions}
+@@ -38,7 +38,11 @@ fn built(dir: string, std: string, words: List<string>) -> Result<string, string
+ /// The code hash of each fn the entry of the program `me` names asks one of, a line each; why not, where none is said.
+ fn codes_said(me: AvraPackage) -> Result<string, string> {
+     let entry? = manifest_text(me.name, "bin", "path") else { fail "`${me.name}` names no program" }
+-    let said? = me.codes_asked(entry) else { fail me.program_refused(entry).join("\n") }
++    let said? = me.codes_asked(entry) else {
++        let why = me.program_refused(entry).join("\n")
++        if !why.is_empty() { refusal_told(why) }
++        fail why
++    }
+     .Ok(said.join("\n"))
+ }
+ 
+@@ -49,18 +53,12 @@ fn made_shown(file: string) -> string {
+         .made_text(AvraSourceFile.Written(file.substring(at + 1, file.length)))
+ }
+ 
+-/// `dir`, from the root where it is relative.
+-fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { joined_path(env("PWD") ?? ".", dir) } }
+-
+ /// The word that asks a build, or a check, to say where its time and memory went.
+ const TIME: string = "--time"
+ 
+ /// The word that asks what a file's annotations make.
+ const MADE: string = "--made"
+ 
+-/// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
+-const BUILT: string = "build"
+-
+ /// The package at the first argument, else here, built over the store kept beside it, the store's own job started
+ /// aside after: its status. `--collect` runs that job here instead, saying what it did; `--collect-aside` runs it saying
+ /// nothing, as a build starts it.
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 9f566e3b72..84696a7634 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -133,11 +133,17 @@ type AvraItemAsk = { at: int, ask: AvraGeneratorAsk }
+ /// — those that stand among them, so one program answers them whichever of them an edit asks again.
+ export type AvraRunner = {
+     run: fn(List<AvraGeneratorAsk>, List<AvraGeneratorAsk>) -> List<AvraGenerated>,
+-    /// The code each of the calls handed over reaches in a tool, as one hash each: none for a call whose tool does not
+-    /// stand.
+-    codes: fn(List<AvraToolCall>) -> List<string?>,
++    /// What the build of a tool says of each of the calls handed over: none for a call whose build said nothing.
++    codes: fn(List<AvraToolCall>) -> List<AvraCodeSaid?>,
+ }
+ 
++/// What a tool's build says of a call: the code it reaches, as one hash — none where its source is refused — and the key
++/// of each input the build stands on, which the maker's own engine asks again.
++export type AvraCodeSaid = { code: string?, inputs: List<EngineHash> }
++
++/// What is said of a call run in this process, whose generators are this compiler's own: no input moves them.
++export fn said_here(_c: AvraToolCall) -> AvraCodeSaid? { AvraCodeSaid { code: "", inputs: [] } }
++
+ /// The runner a build's generators run by: none stands where nothing fills it, and then none runs.
+ export ctx generating: AvraRunner? = null
+ 
+@@ -146,9 +152,9 @@ export ctx generating: AvraRunner? = null
+ @input
+ export fn generators_run() -> bool { ctx.generating != null }
+ 
+-/// A runner that answers each ask alone by `one`, and says no call's code.
++/// A runner that answers each ask alone by `one`, in this process.
+ export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
+-    AvraRunner { run: (asks, _known) -> asks.map(one), codes: (calls) -> calls.map((_c) -> null) }
++    AvraRunner { run: (asks, _known) -> asks.map(one), codes: (calls) -> calls.map(said_here) }
+ }
+ 
+ impl AvraGeneratorAsk {
+@@ -198,20 +204,25 @@ export fn generated_ahead(asks: List<AvraGeneratorAsk>) {
+ }
+ 
+ impl AvraToolCall {
+-    /// The code the call reaches in a tool, as one hash: worked out again where a written file of a package its tool may
+-    /// read moves, and the hash it was where that moved nothing the call reaches — no line's place among what it says.
+-    /// Where no tool says it, what those files hold.
++    /// The code the call reaches in a tool, as one hash: worked out again where an input its tool's build stands on moves,
++    /// and the hash it was where that moved nothing the call reaches — no line's place among what it says. Where the
++    /// build refuses the tool's source, what those inputs answer.
+     @question
+     fn code() -> string { self.code_or_read((ctx.generating!.codes)([self]).first() ?? null) }
+ 
+-    /// `said`, else what the written files its tool may read hold: both read alike, so what is kept reads the same files.
+-    fn code_or_read(said: string?) -> string {
+-        let read = AvraPackage { name: self.generator.module.package }.tool_print()
+-        said ?? read
++    /// The code `said` says, or what its inputs answer: both read alike, so what is kept stands on the same inputs. Said
++    /// nothing, it is asked again by the next run.
++    fn code_or_read(said: AvraCodeSaid?) -> string {
++        let s? = said else {
++            not_kept()
++            return ""
++        }
++        let read = inputs_print(s.inputs)
++        s.code ?? read
+     }
+ 
+     /// `code` settled as what a tool over many calls said, `said`.
+-    fn code_settled(said: string?) {
++    fn code_settled(said: AvraCodeSaid?) {
+         in_force()
+             .settled(
+                 AvraToolCall_code_question(self),
+@@ -220,6 +231,20 @@ impl AvraToolCall {
+     }
+ }
+ 
++/// What each input of `keys` answers, as one print: asked here, of this machine's files by package and path.
++@question
++fn inputs_print(keys: List<EngineHash>) -> string {
++    let e = in_force()
++    let answers = [if q == null { gone(k) } else { e.asked_hash(q!) } for k in keys for q in [e.question_known(k)]]
++    hash(answers.map(it.spelled()).join("\n").bytes()).spelled()
++}
++
++/// What stands for an input the store no longer tells, `k`: the answer is this run's alone.
++fn gone(k: EngineHash) -> EngineHash {
++    not_kept()
++    k
++}
++
+ /// The code each of `calls` reaches, worked out by one run before any is read: those that do not stand.
+ fn codes_ahead(calls: List<AvraToolCall>) {
+     in_force().defined(AvraToolCall_code_definition())
+@@ -230,21 +255,6 @@ fn codes_ahead(calls: List<AvraToolCall>) {
+ }
+ 
+ impl AvraPackage {
+-    /// What the written files a tool running this package's generators may read hold, as one print.
+-    @question
+-    fn tool_print() -> string {
+-        hash(
+-            [self.name, META]
+-                .distinct()
+-                .flat_map((p) -> AvraPackage { name: p }.reached_written([AvraPart.Package]))
+-                .distinct()
+-                .map((p) -> "${p} ${AvraPackage { name: p }.written_print()}")
+-                .join("\n")
+-                .bytes(),
+-        )
+-            .spelled()
+-    }
+-
+     /// What each generator the file `file` asks makes, in the order it asks them: each asked of its own.
+     @question
+     fn made(file: AvraSourceFile) -> List<AvraGenerated> { self.asks(file).map(it.ask.made()) }
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 6fc508a18f..69fae2981d 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -1,13 +1,13 @@
+ // A declaring annotation's output read like written items: what its generator makes of an annotated item joins the
+ // package beside it, asked once per annotated item's head, whatever reads it and whatever else is edited.
+ use @std.engine.engine.{Engine, engine}
+-use @std.engine.files.{EnginePlace}
++use @std.engine.files.{EngineLocation, EnginePlace, file_text, file_text_key}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{EngineMemoryStore, memory_store}
+ use @std.ir.{Ins}
+ use @std.test.{all_of, same}
+ use @std.meta.{Decls, Directive, Node, Stmts, dedented}
+-use generated.{AvraGeneratorAsk, AvraGenerated, AvraRunner, generating, per_ask, tool_entry}
++use generated.{AvraCodeSaid, AvraGeneratorAsk, AvraGenerated, AvraRunner, AvraToolCall, generating, per_ask, said_here, tool_entry}
+ use items.{AvraGeneratorCall, AvraSymbol, avra_head}
+ use lowers.{AvraBuilt}
+ use package.{AvraPackage, AvraPart, AvraSources}
+@@ -761,10 +761,13 @@ fn hearing(heard: Cell<List<string>>, answer: fn(AvraGeneratorAsk) -> AvraGenera
+             heard.set(heard.get().concat([asks.map(it.file).join(",")]))
+             asks.map(answer)
+         },
+-        codes: (calls) -> calls.map((_c) -> null),
++        codes: (calls) -> calls.map(said_here),
+     }
+ }
+ 
++/// The file `@q.gen` is written in.
++const GEN_FILE: EngineLocation = EngineLocation { place: EnginePlace.Package("@q.gen"), path: "src/gen.av" }
++
+ /// What `app` asks its generators again once `@q.gen` holds one fn more, its tool saying its call reaches the code
+ /// `before` before the edit and `after` after it.
+ fn asked_again(before: string?, after: string?) -> string {
+@@ -772,20 +775,63 @@ fn asked_again(before: string?, after: string?) -> string {
+     let said: Cell<string?> = Cell.new(before)
+     ctx generating = AvraRunner {
+         run: (asks, _known) -> asks.map(made),
+-        codes: (calls) -> calls.map((_c) -> said.get()),
++        codes: (calls) -> calls.map((_c) -> AvraCodeSaid { code: said.get(), inputs: [file_text_key(GEN_FILE)] }),
+     }
+     listed(MAIN_TEXT)
+     APP.made_ahead([AvraPart.Package])
+     said.set(after)
+     ctx.engine
+-        .buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), "${GEN_TEXT}\nfn more() -> int { 1 }\n")
++        .buffered(GEN_FILE, "${GEN_TEXT}\nfn more() -> int { 1 }\n")
++    generators_asked(() -> APP.made_ahead([AvraPart.Package]))
++}
++
++/// How many times `app` asks the code of its generator's call over two runs that edit nothing, its tool saying `said` of it.
++fn codes_asked(said: fn(AvraToolCall) -> AvraCodeSaid?) -> string {
++    let store = memory_store()
++    let heard = Cell.new(0)
++    for _run in 0..2 {
++        ctx engine = Engine.opened(store, definitions())
++        ctx generating = AvraRunner {
++            run: (asks, _known) -> asks.map(made),
++            codes: (calls) -> {
++                heard.set(heard.get() + 1)
++                calls.map(said)
++            },
++        }
++        listed(MAIN_TEXT)
++        APP.made_ahead([AvraPart.Package])
++    }
++    "${heard.get()}"
++}
++
++/// What `app` asks its generators again once a file stands at `path` of `@q.gen`, its tool's source refused by a build
++/// that found none at `src/gone.av`.
++fn absent_filled(path: string) -> string {
++    ctx engine = Engine.opened(memory_store(), definitions())
++    let gone = EnginePlace.Package("@q.gen").at("src/gone.av")
++    ctx generating = AvraRunner {
++        run: (asks, _known) -> asks.map(made),
++        codes: (calls) -> {
++            let _ = file_text(gone)
++            calls.map((_c) -> AvraCodeSaid { code: null, inputs: [file_text_key(gone)] })
++        },
++    }
++    listed(MAIN_TEXT)
++    APP.made_ahead([AvraPart.Package])
++    ctx.engine.buffered(EnginePlace.Package("@q.gen").at(path), "let more = 1\n")
+     generators_asked(() -> APP.made_ahead([AvraPart.Package]))
+ }
+ 
+ spec "generated — a generator is known by the code its call reaches" {
+     then "an edit to its package that moves none of that code asks it nothing" { same(asked_again("a", "a"), "0 asked") }
+     then "an edit that moves that code asks it again" { same(asked_again("a", "b"), "1 asked") }
+-    then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
++    then "where its tool's source is refused, an edit to an input its build stands on asks it again" { same(asked_again(null, null), "1 asked") }
++    then "where its tool's build said nothing, each run asks it, and one that was told its code asks it once" {
++        same("${codes_asked((_c) -> null)} / ${codes_asked(said_here)}", "2 / 1")
++    }
++    then "a file its tool's build found absent asks it again once one stands there" {
++        same("${absent_filled("src/gone.av")} / ${absent_filled("src/other.av")}", "1 asked / 0 asked")
++    }
+ }
+ 
+ /// What `app` is refused once its other file declares `other`, its generator making `text` for `src/t.av`.
+diff --git a/packages/std-engine/src/files.av b/packages/std-engine/src/files.av
+index 9f5defe7cd..c160880e5f 100644
+--- a/packages/std-engine/src/files.av
++++ b/packages/std-engine/src/files.av
+@@ -4,7 +4,7 @@
+ //! absolute path. A file's text and a directory's listing are each read once, and held by their stamp: a process that
+ //! finds the stamp unmoved reads nothing.
+ use @std.engine.encoding.{Encoded}
+-use @std.engine.hash.{hash}
++use @std.engine.hash.{EngineHash, hash}
+ use @std.io.{exists, identity, is_dir, list_dir, read_bytes, read_text, stamp}
+ use @std.meta.{code_hash}
+ 
+@@ -157,6 +157,9 @@ fn listing_at(path: string?) -> List<EngineEntry>? {
+ /// The text of the file at `at` in the engine in force; none where no file stands.
+ export fn file_text(at: EngineLocation) -> string? { EngineFileText.from_saved(asked(located_question(FILE_TEXT, at)))!.text }
+ 
++/// The key the question of the text of the file at `at` is known by.
++export fn file_text_key(at: EngineLocation) -> EngineHash { located_question(FILE_TEXT, at).key() }
++
+ /// The octets of the file at `at` in the engine in force, text or not; none where no file stands.
+ export fn file_octets(at: EngineLocation) -> Bytes? { EngineFileOctets.from_saved(asked(located_question(FILE_OCTETS, at)))!.octets }
+ 
+diff --git a/packages/std-engine/src/frontier.av b/packages/std-engine/src/frontier.av
+index 3c61873d17..c8907fcf9a 100644
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -15,6 +15,11 @@ use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+ use @std.engine.store.{EngineSwept}
+ use @std.io.{is_dir}
+ use @std.time.{wall_secs}
++use this_run.{THIS_RUN}
++
++/// What the answers of a frontier stand on: the key of each input they read, and where each package lay. What one run
++/// alone answers is none of it.
++export type EngineInputs = { keys: List<EngineHash>, places: List<EnginePlacement> }
+ 
+ /// An input held, the stamp it was read under (none where there was no telling), and the pin it rests on, where it reads
+ /// what is resolved by content: while that pin is held, the input is as it was, and the disk is asked nothing.
+@@ -39,7 +44,7 @@ type EngineFrontier = {
+ 
+ /// A package and the directory it lay in.
+ @Encoded
+-type EnginePlacement = { package: string, dir: string }
++export type EnginePlacement = { package: string, dir: string }
+ 
+ /// The blobs kept beside the answer `answer` of the question known as `key`.
+ @Encoded
+@@ -333,6 +338,20 @@ impl Engine {
+     /// The frontier kept under `name`, read whole.
+     fn frontier(name: string) -> EngineFrontier? { self.frontier_saved(self.store.named(frontier_key(name))?) }
+ 
++    /// What the frontier `name` of the program at `root` stands on, whichever process kept it, as `kept_frontier` left it
++    /// last: an input whose answer was that nothing stands there among them. None where none was kept, or an input of it
++    /// is no question this store can tell.
++    fn frontier_inputs(name: string, root: string? = null) -> EngineInputs? {
++        self.store.refreshed()
++        let saved? = self.named_blob(frontier_key(frontier_named(name, root))) else { return null }
++        let top? = viewed(saved).ok() else { return null }
++        let inputs? = EngineFrontier.inputs_in(top).ok() else { return null }
++        let places? = EngineFrontier.places_in(top).ok() else { return null }
++        let asked = [self.question_known(s.key) for s in inputs]
++        if asked.any(it == null) { return null }
++        EngineInputs { keys: [s.key for i, s in inputs if asked[i]!.query != THIS_RUN], places: places }
++    }
++
+     /// The frontier kept as the blob `h`.
+     fn frontier_saved(h: EngineHash) -> EngineFrontier? {
+         let f? = EngineFrontier.from_saved(self.store.blob(h)?) else { return null }
+diff --git a/packages/std-engine/src/tests/frontier_inputs_spec.av b/packages/std-engine/src/tests/frontier_inputs_spec.av
+new file mode 100644
+index 0000000000..2a661e506b
+--- /dev/null
++++ b/packages/std-engine/src/tests/frontier_inputs_spec.av
+@@ -0,0 +1,69 @@
++// What a frontier stands on, read by another process over the one store: every input its answers read, what was absent
++// among them, and where each package lay.
++use @std.engine.encoding.{Encoded}
++use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine, in_force, not_kept}
++use @std.engine.files.{EngineLocation, EnginePlace, file_text, file_text_key}
++use @std.engine.store.{EngineMemoryStore, memory_store}
++use @std.io.{make_dirs, removed_tree, this_process, write_text}
++use @std.test.{same}
++use @std.time.{now_ms}
++
++@Encoded
++type Text = { text: string }
++
++/// This run's own directory.
++once fn run_base() -> string { "/tmp/avra-inputs-${this_process()}-${now_ms()}" }
++
++const HERE: EngineLocation = EngineLocation { place: EnginePlace.Package("p"), path: "here" }
++
++const GONE: EngineLocation = EngineLocation { place: EnginePlace.Package("p"), path: "gone" }
++
++const READ: EngineQuestion = EngineQuestion { query: "read", code: "1", arguments: "".bytes() }
++
++/// `read` reads both files, and answers this run alone.
++fn definitions() -> List<EngineDefinition> {
++    [
++        EngineDefinition {
++            query: "read",
++            code: "1",
++            input: false,
++            run: (_e, _arguments) -> {
++                not_kept()
++                Text { text: "${file_text(HERE) ?? "none"} ${file_text(GONE) ?? "none"}" }.saved()
++            },
++        },
++    ]
++}
++
++/// A build at `root` that reads both files and keeps its frontier in `store`.
++fn built(store: EngineMemoryStore, root: string) {
++    let _ = make_dirs(root)
++    let _ = write_text("${root}/here", "a")
++    ctx engine = Engine.opened(store, definitions())
++    ctx.engine.resumed("build", root)
++    ctx.engine.place("p", root)
++    let _ = asked(READ)
++    ctx.engine.kept_frontier("build", root)
++}
++
++/// What another engine over `store` is told the build at `root` stands on.
++fn told(store: EngineMemoryStore, root: string) -> string {
++    ctx engine = Engine.opened(store, definitions())
++    let stood? = in_force().frontier_inputs("build", root) else { return "nothing" }
++    let named = [file_text_key(HERE), file_text_key(GONE)].map(stood.keys.contains(it))
++    "${stood.keys.length} ${named.map("${it}").join(" ")} ${stood.places.map(it.package).join(",")}"
++}
++
++spec "frontier — what it stands on" {
++    then "each input, an absent one among them, and where its package lay; never what one run alone answers" {
++        let store = memory_store()
++        let root = "${run_base()}/one"
++        built(store, root)
++        let once = told(store, root)
++        // a build resumed from its frontier asks almost nothing again, and stands on as much
++        built(store, root)
++        let said = "${once} / ${told(store, root)} / ${told(store, "${root}/other")}"
++        let _ = removed_tree(run_base())
++        same(said, "2 true true p / 2 true true p / nothing")
++    }
++}
+-- 
+2.55.0
+

@@ -1,0 +1,831 @@
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -123,6 +123,7 @@
+     int64_t copy;                 /* the segment the sweep writes again what it keeps in, staged until it is whole; -1 */
+     int index_ready;              /* whether the tier staged covers the copy as it is */
+     int copy_failed;              /* whether that could not be written: then nothing more goes */
++    int unkept;                   /* whether something to be kept was not to be read: then nothing more goes either */
+     uint8_t* copies;              /* what is written again and not yet appended */
+     int64_t copied, copy_room, copy_octets;
+     char (*going)[33];            /* the files left to let go of, named by their hashes */
+@@ -159,8 +160,9 @@
+     free(old.slots);
+ }
+ 
+-/* Puts `v`, replacing the slot of its hash where one stands — but never a name by one written before it: segments are
+-   read in the directory's order, not in the order they were written. */
++/* Puts `v`, replacing the slot of its hash where one stands in the same segment or was written before it — never a name by
++   one written before it: segments are read in the directory's order, not in the order they were written. What several
++   segments hold has a slot for each, so it is found while any of them stands. */
+ static void table_put(Table* t, Slot v) {
+     if ((t->used + 1) * 8 > t->capacity * 7) table_grow(t);
+     int64_t mask = t->capacity - 1;
+@@ -169,21 +171,12 @@
+         t->steps++;
+         if (empty(at)) { *at = v; t->used++; return; }
+         if (at->high != v.high || at->low != v.low) continue;
++        if (at->written == v.written && slot_segment(*at) != slot_segment(v)) continue;
+         if (v.written >= at->written) *at = v;
+         return;
+     }
+ }
+ 
+-static const Slot* probe(const Slot* slots, int64_t capacity, int64_t high, int64_t low) {
+-    if (!capacity) return NULL;
+-    int64_t mask = capacity - 1;
+-    for (int64_t i = low & mask;; i = (i + 1) & mask) {
+-        const Slot* at = &slots[i];
+-        if (empty(at)) return NULL;
+-        if (at->high == high && at->low == low) return at;
+-    }
+-}
+-
+ static const Cover* tier_covers(const Tier* t) { return (const Cover*)(t->map + sizeof(TierHead)); }
+ static const Slot* tier_slots(const Tier* t) { return (const Slot*)(tier_covers(t) + t->head.covers); }
+ 
+@@ -196,19 +189,30 @@
+     return 1;
+ }
+ 
++/* Whether `v` is to be read over `than`: the name written last, and of the same the one whose segment is not to go. */
++static int read_over(const Store* s, Slot v, Slot than) {
++    if (v.written != than.written) return v.written > than.written;
++    return s->segments[slot_segment(than)].doomed && !s->segments[slot_segment(v)].doomed;
++}
++
+ /* Where (high, low) lies in a segment that stands: 0 where the store holds no such hash. A blob is the same wherever it
+-   is found; a name is the one written last, so each table is asked. */
++   is found, so the first in a segment that stays is read; a name is the one written last, so every table is asked. */
+ static int found(Store* s, int64_t high, int64_t low, Slot* out) {
+-    const Slot* at = probe(s->fresh.slots, s->fresh.capacity, high, low);
+-    int met = at && !s->segments[slot_segment(*at)].gone;
+-    if (met) *out = *at;
+-    for (int64_t k = s->tier_count - 1; k >= 0 && !(met && !out->written); k--) {
+-        const Tier* t = &s->tiers[k];
+-        Slot other;
+-        if (!t->map || !(at = probe(tier_slots(t), t->head.capacity, high, low))) continue;
+-        if (!tier_slot(s, t, at, &other) || (met && other.written <= out->written)) continue;
+-        *out = other;
+-        met = 1;
++    int met = 0;
++    for (int64_t k = s->tier_count; k >= 0; k--) {
++        const Tier* t = k < s->tier_count ? &s->tiers[k] : NULL;
++        if (t ? !t->map : !s->fresh.capacity) continue;
++        const Slot* slots = t ? tier_slots(t) : s->fresh.slots;
++        int64_t mask = (t ? t->head.capacity : s->fresh.capacity) - 1;
++        for (int64_t i = low & mask; !empty(&slots[i]); i = (i + 1) & mask) {
++            Slot v = slots[i];
++            if (v.high != high || v.low != low) continue;
++            if (t ? !tier_slot(s, t, &slots[i], &v) : s->segments[slot_segment(v)].gone) continue;
++            if (met && !read_over(s, v, *out)) continue;
++            *out = v;
++            met = 1;
++            if (!v.written && !s->segments[slot_segment(v)].doomed) return 1;
++        }
+     }
+     return met;
+ }
+@@ -287,32 +291,32 @@
+     return stat(file, &st) == 0 ? st.st_size : -1;
+ }
+ 
++/* The descriptor of a segment another store wrote let go: one is kept only of what this store writes, so however many
++   builds stand beside it, it holds no more. */
++static void borrowed_closed(Segment* g) { if (!g->own) segment_fd_closed(g); }
++
+ /* The segment's length taken again, mapped anew only where it grew past its reserve: the map before stays standing, since
+    a value may still be read where it lies there. A segment that cannot be opened keeps the map it had. */
+ static void segment_mapped(Segment* g) {
+-    struct stat st;
+-    int fd = segment_fd(g);
+-    if (fd < 0 || fstat(fd, &st) != 0) return;
+-    if (g->map && st.st_size <= g->reserved) {
+-        g->length = st.st_size;
+-        return;
++    int64_t size = segment_size(g);
++    if (size < 0 || (!g->map && !size)) return;
++    if (!g->map || size > g->reserved) {
++        int fd = segment_fd(g);
++        int64_t reserve = size * 2 > RESERVED ? size * 2 : RESERVED;
++        void* m = fd < 0 ? MAP_FAILED : mmap(NULL, (size_t)reserve, PROT_READ, MAP_SHARED, fd, 0);
++        borrowed_closed(g);
++        if (m == MAP_FAILED) return;
++        g->map = m;
++        g->reserved = reserve;
+     }
+-    if (st.st_size == 0) return;
+-    int64_t reserve = st.st_size * 2 > RESERVED ? st.st_size * 2 : RESERVED;
+-    void* m = mmap(NULL, (size_t)reserve, PROT_READ, MAP_SHARED, fd, 0);
+-    if (m == MAP_FAILED) return;
+-    g->map = m;
+-    g->length = st.st_size;
+-    g->reserved = reserve;
++    g->length = size;
+ }
+ 
+ /* Whether the whole record at `offset` of `g` lies mapped — its header, and its body where the segment holds it —
+-   the segment mapped again once where it grew past its map. One whose writer is gone grows no more, and is read through
+-   its map alone. */
++   the segment mapped again once where it grew past its map. */
+ static int record_mapped(Segment* g, int64_t offset) {
+     for (int again = 0; again < 2; again++) {
+         if (again) segment_mapped(g);
+-        if (again && g->settled) segment_fd_closed(g);
+         if (!g->map || offset + HEADER > g->length) continue;
+         int64_t n = word(g->map + offset), kind = word(g->map + offset + 8);
+         if (kind == OWN_FILE || offset + HEADER + n <= g->length) return 1;
+@@ -320,6 +324,15 @@
+     return 0;
+ }
+ 
++/* How long the whole record at `at` of `g` is, its header and what of its body the segment holds: 0 where none lies there. */
++static int64_t record_size(const Segment* g, int64_t at) {
++    if (!g->map || at + HEADER > g->length) return 0;
++    int64_t n = word(g->map + at), kind = word(g->map + at + 8);
++    if (n < 0 || kind < IN_SEGMENT || kind > SLOTS) return 0;
++    int64_t size = HEADER + (kind == OWN_FILE ? 0 : padded(n));
++    return at + size <= g->length ? size : 0;
++}
++
+ /* When the name whose record is at `offset` of `g` was written: its third word. */
+ static int64_t written_at(const Segment* g, int64_t offset) {
+     return offset + HEADER + 24 <= g->length ? word(g->map + offset + HEADER + 16) : 0;
+@@ -359,6 +372,7 @@
+         table_put(&s->fresh, (Slot){ word(slot), word(slot + 8), slot_at(i, offset), written });
+     }
+     free(names.octets);
++    borrowed_closed(g);
+     g->scanned = g->length;
+     s->scanned_octets += count * SLOT_WORDS * 8 + TRAILER;
+     return 1;
+@@ -371,13 +385,10 @@
+     g->seen = g->length;
+     if (g->length <= g->scanned || sealed_read(s, i)) return;
+     int64_t at = g->scanned;
+-    while (at + HEADER <= g->length) {
+-        int64_t n = word(g->map + at), kind = word(g->map + at + 8);
+-        int64_t body = kind == OWN_FILE ? 0 : padded(n);
+-        if (n < 0 || kind < IN_SEGMENT || kind > SLOTS || at + HEADER + body > g->length) break;
++    for (int64_t size; (size = record_size(g, at)); at += size) {
++        int64_t kind = word(g->map + at + 8);
+         Slot v = { word(g->map + at + 16), word(g->map + at + 24), slot_at(i, at), kind == NAMED ? written_at(g, at) : 0 };
+         if (kind != SLOTS) table_put(&s->fresh, v);
+-        at += HEADER + body;
+     }
+     s->scanned_octets += at - g->scanned;
+     g->scanned = at;
+@@ -386,11 +397,19 @@
+         segment_mapped(g);
+         g->seen = g->length;
+     }
++    borrowed_closed(g);
+ }
+ 
++/* Whether the process that made the file `name` is gone: a name begins with it. */
++static int maker_gone(const char* name) {
++    pid_t by = (pid_t)strtol(name, NULL, 10);
++    return by <= 0 || (kill(by, 0) != 0 && errno == ESRCH);
++}
++
+ /* Segment `i` read past what the tiers cover, and whether its writer is gone: one that wrote locks it while it lives.
+    The map of one whose writer is gone is let go again, nothing in it read yet: it is mapped once something is. A segment
+-   that cannot be opened is as one gone, until a refresh opens it. */
++   that cannot be opened is as one gone, until a refresh opens it. An empty one is its writer's still, unless the process
++   that made it is gone. */
+ static void segment_met(Store* s, int64_t i) {
+     Segment* g = &s->segments[i];
+     g->gone = 0;
+@@ -400,9 +419,9 @@
+     int dead = flock(fd, LOCK_EX | LOCK_NB) == 0;
+     if (dead) flock(fd, LOCK_UN);
+     segment_scanned(s, i, dead);
+-    g->settled = dead && g->length > 0;
+-    if (!g->settled) return;
+     segment_fd_closed(g);
++    g->settled = dead && (g->length > 0 || maker_gone(g->name));
++    if (!g->settled || !g->map) return;
+     munmap((void*)g->map, (size_t)g->reserved);
+     g->map = NULL;
+     g->reserved = 0;
+@@ -779,21 +798,50 @@
+     s->lease = -1;
+ }
+ 
++/* A segment of this store's own made and locked, its name ending in `end`, under a name no store opens until it is
++   placed: one read before its lock would be taken for a dead writer's. A name taken — its process's number and second had
++   before — is passed over. Its place among the segments, or -1. */
++static int64_t segment_staged(Store* s, const char* end) {
++    char name[NAME], staged[1200];
++    static int64_t made = 0;
++    int fd;
++    do {
++        snprintf(name, sizeof name, "%d-%lld-%lld%s.seg", (int)getpid(), (long long)time(NULL), (long long)++made, end);
++        snprintf(staged, sizeof staged, "%s/%s", s->segments_dir, name);
++        int taken = access(staged, F_OK) == 0;
++        strcat(staged, ".staged");
++        fd = taken ? -1 : open(staged, O_RDWR | O_CREAT | O_EXCL | O_APPEND, 0644);
++        if (taken) errno = EEXIST;
++    } while (fd < 0 && errno == EEXIST);
++    if (fd < 0) return -1;
++    flock(fd, LOCK_EX);
++    int64_t i = segment_added(s, name, 1);
++    segment_held(&s->segments[i], fd);
++    s->segments[i].staged = 1;
++    return i;
++}
++
++/* A segment staged put among the others: 0, or -1 where the disk refuses, and it is gone. */
++static int segment_placed(Segment* g) {
++    char file[1200], staged[1210];
++    segment_path(g, file, sizeof file);
++    snprintf(staged, sizeof staged, "%s.staged", file);
++    g->staged = 0;
++    if (rename(staged, file) == 0) return 0;
++    unlink(staged);
++    g->gone = 1;
++    return -1;
++}
++
+ /* This store's own segment, made and locked the first time it writes. */
+ static int64_t own_segment(Store* s) {
+     held_here(s);
+     if (s->writer >= 0) return s->writer;
+-    char name[NAME], file[1200];
+-    static int64_t made = 0;
+-    snprintf(name, sizeof name, "%d-%lld-%lld.seg", (int)getpid(), (long long)time(NULL), (long long)++made);
+-    snprintf(file, sizeof file, "%s/%s", s->segments_dir, name);
+-    int fd = open(file, O_RDWR | O_CREAT | O_APPEND, 0644);
+-    if (fd < 0) return -1;
+-    flock(fd, LOCK_EX);
+-    s->writer = (int)segment_added(s, name, 1);
+-    segment_held(&s->segments[s->writer], fd);
++    int64_t i = segment_staged(s, "");
++    if (i < 0 || segment_placed(&s->segments[i]) != 0) return -1;
++    s->writer = (int)i;
+     sealing_filed(s);
+-    return s->writer;
++    return i;
+ }
+ 
+ /* This store's own segment sealed — its slots and trailer appended — where this process wrote it: read record by
+@@ -807,25 +855,21 @@
+     int64_t count = 0, room = 1024;
+     int64_t* slots = malloc((size_t)room * SLOT_WORDS * 8);
+     if (!slots) return;
+-    for (int64_t at = 0; at + HEADER <= g->length;) {
+-        int64_t n = word(g->map + at), kind = word(g->map + at + 8);
+-        int64_t body = kind == OWN_FILE ? 0 : padded(n);
+-        if (n < 0 || kind < IN_SEGMENT || kind > SLOTS || at + HEADER + body > g->length) break;
+-        if (kind != SLOTS) {
+-            if (count == room) {
+-                room *= 2;
+-                int64_t* grown = realloc(slots, (size_t)room * SLOT_WORDS * 8);
+-                if (!grown) { free(slots); return; }
+-                slots = grown;
+-            }
+-            int64_t* slot = slots + count * SLOT_WORDS;
+-            slot[0] = word(g->map + at + 16);
+-            slot[1] = word(g->map + at + 24);
+-            slot[2] = at;
+-            slot[3] = kind == NAMED ? written_at(g, at) : 0;
+-            count++;
++    for (int64_t at = 0, size; (size = record_size(g, at)); at += size) {
++        int64_t kind = word(g->map + at + 8);
++        if (kind == SLOTS) continue;
++        if (count == room) {
++            room *= 2;
++            int64_t* grown = realloc(slots, (size_t)room * SLOT_WORDS * 8);
++            if (!grown) { free(slots); return; }
++            slots = grown;
+         }
+-        at += HEADER + body;
++        int64_t* slot = slots + count * SLOT_WORDS;
++        slot[0] = word(g->map + at + 16);
++        slot[1] = word(g->map + at + 24);
++        slot[2] = at;
++        slot[3] = kind == NAMED ? written_at(g, at) : 0;
++        count++;
+     }
+     int64_t body = count * SLOT_WORDS * 8 + TRAILER;
+     uint8_t* record = calloc(1, (size_t)(HEADER + body));
+@@ -875,6 +919,32 @@
+     snprintf(out, room, "%s/blobs/%016llx%016llx", s->dir, (unsigned long long)high, (unsigned long long)low);
+ }
+ 
++/* `n` octets at `b` written to `fd` whole: 0, or -1 where the disk refuses. */
++static int written_whole(int fd, const void* b, int64_t n) {
++    for (int64_t at = 0; at < n;) {
++        ssize_t done = write(fd, (const uint8_t*)b + at, (size_t)(n - at < (1 << 30) ? n - at : 1 << 30));
++        if (done < 0 && errno == EINTR) continue;
++        if (done <= 0) return -1;
++        at += done;
++    }
++    return 0;
++}
++
++/* `n` octets at `b` written as the file of (high, low), under a name of this process's until it is whole: 0, or -1 where
++   the disk refuses, and nothing of it stands. */
++static int blob_written(Store* s, int64_t high, int64_t low, const uint8_t* b, int64_t n) {
++    char file[1100], staged[1120];
++    blob_path(s, high, low, file, sizeof file);
++    snprintf(staged, sizeof staged, "%s/blobs/%d-%016llx%016llx.staged", s->dir, (int)getpid(), (unsigned long long)high, (unsigned long long)low);
++    int fd = open(staged, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++    if (fd < 0) return -1;
++    int whole = written_whole(fd, b, n) == 0;
++    close(fd);
++    if (whole && rename(staged, file) == 0) return 0;
++    unlink(staged);
++    return -1;
++}
++
+ static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64_t n, int64_t kind) {
+     int64_t i = own_segment(s);
+     if (i < 0) return -1;
+@@ -909,17 +979,7 @@
+     Store* s = p;
+     if (avra_engine_store_contains(p, high, low) == 0) return 0;
+     if (n < big) return appended(s, high, low, b, n, IN_SEGMENT);
+-    char file[1100], staged[1120];
+-    blob_path(s, high, low, file, sizeof file);
+-    snprintf(staged, sizeof staged, "%s.%d", file, (int)getpid());
+-    int fd = open(staged, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-    if (fd < 0) return -1;
+-    int64_t done = write(fd, b, (size_t)n);
+-    close(fd);
+-    if (done != n || rename(staged, file) != 0) {
+-        unlink(staged);
+-        return -1;
+-    }
++    if (blob_written(s, high, low, b, n) != 0) return -1;
+     return appended(s, high, low, NULL, n, OWN_FILE);
+ }
+ 
+@@ -965,19 +1025,12 @@
+ int64_t avra_engine_store_placed(void* p, int64_t high, int64_t low) {
+     Slot at;
+     if (!found(p, high, low, &at)) return -1;
+-    char file[1100], staged[1120];
++    char file[1100];
+     blob_path(p, high, low, file, sizeof file);
+     if (access(file, F_OK) == 0) return 0;
+     const uint8_t* b = avra_engine_store_got(p, high, low);
+-    if (!b && got_length) return -1;
+-    snprintf(staged, sizeof staged, "%s.%d", file, (int)getpid());
+-    int fd = open(staged, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-    if (fd < 0) return -2;
+-    int64_t done = got_length ? write(fd, b, (size_t)got_length) : 0;
+-    close(fd);
+-    if (done == got_length && rename(staged, file) == 0) return 0;
+-    unlink(staged);
+-    return -2;
++    if (!b) return -1;
++    return blob_written(p, high, low, b, got_length) == 0 ? 0 : -2;
+ }
+ 
+ /* How many octets a sweep gathers of what it writes again before it appends them. */
+@@ -985,13 +1038,7 @@
+ 
+ /* What a sweep gathered, appended to its own segment whole; -1, and the sweep refused, where it cannot be. */
+ static int copies_appended(Store* s) {
+-    int fd = s->copied ? segment_fd(&s->segments[s->copy]) : -1;
+-    for (int64_t at = 0; at < s->copied;) {
+-        ssize_t n = write(fd, s->copies + at, (size_t)(s->copied - at));
+-        if (n < 0 && errno == EINTR) continue;
+-        if (n <= 0) { s->copy_failed = 1; break; }
+-        at += n;
+-    }
++    if (s->copied && written_whole(segment_fd(&s->segments[s->copy]), s->copies, s->copied) != 0) s->copy_failed = 1;
+     s->copy_octets += s->copied;
+     s->copied = 0;
+     return s->copy_failed ? -1 : 0;
+@@ -1000,23 +1047,14 @@
+ /* The segment a sweep writes again what it keeps in, made and locked under a name no store opens until it is whole. */
+ static int64_t copy_segment(Store* s) {
+     if (s->copy >= 0) return s->copy;
+-    char name[NAME], file[1200];
+-    static int64_t made = 0;
+-    snprintf(name, sizeof name, "%d-%lld-%lld-kept.seg", (int)getpid(), (long long)time(NULL), (long long)++made);
+-    snprintf(file, sizeof file, "%s/%s.staged", s->segments_dir, name);
+-    int fd = open(file, O_RDWR | O_CREAT | O_APPEND, 0644);
+-    if (fd < 0) return -1;
+-    s->copy = segment_added(s, name, 1);
+-    segment_held(&s->segments[s->copy], fd);
+-    s->segments[s->copy].staged = 1;
+     s->copy_octets = 0;
+-    return s->copy;
++    return s->copy = segment_staged(s, "-kept");
+ }
+ 
+ /* The record `v` lies at, gathered to be written again. */
+ static int copy_gathered(Store* s, Slot v) {
+     const uint8_t* at = s->segments[slot_segment(v)].map + slot_offset(v);
+-    int64_t size = HEADER + (word(at + 8) == OWN_FILE ? 0 : padded(word(at)));
++    int64_t size = record_size(&s->segments[slot_segment(v)], slot_offset(v));
+     int64_t i = copy_segment(s);
+     if (i < 0) { s->copy_failed = 1; return -1; }
+     if (s->copied + size > s->copy_room) {
+@@ -1038,14 +1076,21 @@
+     return 0;
+ }
+ 
+-/* The record of (high, low) written again where the segment it stands in is to go; it stands where it was until then. */
++/* The record of (high, low) written again where the segment it stands in is to go; it stands where it was until then. 0,
++   or -1 where no record of it can be read: the sweep then lets go of nothing, since what it was told to keep is not
++   accounted for. */
+ int64_t avra_engine_store_kept_anew(void* p, int64_t high, int64_t low) {
+     Store* s = p;
+     Slot at;
+-    if (!found(s, high, low, &at)) return -1;
+-    Segment* g = &s->segments[slot_segment(at)];
+-    if (!g->doomed) return 0;
+-    return record_mapped(g, slot_offset(at)) ? copy_gathered(s, at) : -1;
++    if (found(s, high, low, &at)) {
++        Segment* g = &s->segments[slot_segment(at)];
++        if (!g->doomed) return 0;
++        if (record_mapped(g, slot_offset(at))) return copy_gathered(s, at);
++    }
++    if (!s->unkept)
++        fprintf(stderr, "the store at %s was told to keep %016llx%016llx, which it cannot read: its sweep lets go of nothing\n", s->dir, (unsigned long long)high, (unsigned long long)low);
++    s->unkept = 1;
++    return -1;
+ }
+ 
+ int64_t avra_engine_store_io_reads(void* p) { return ((Store*)p)->io_reads; }
+@@ -1253,9 +1298,7 @@
+     if (!d) return;
+     struct dirent* e;
+     while ((e = readdir(d))) {
+-        pid_t by = (pid_t)strtol(e->d_name, NULL, 10);
+-        int staged = ends_in(e->d_name, ".staged") && (by <= 0 || (kill(by, 0) != 0 && errno == ESRCH));
+-        if (!staged && !ends_in(e->d_name, ".aside")) continue;
++        if (!(ends_in(e->d_name, ".staged") && maker_gone(e->d_name)) && !ends_in(e->d_name, ".aside")) continue;
+         char file[1200];
+         snprintf(file, sizeof file, "%s/%s", dir, e->d_name);
+         unlink(file);
+@@ -1277,7 +1320,7 @@
+         s->writer = -1;
+     }
+     for (int64_t i = 0; i < s->count; i++) s->segments[i].doomed = !s->segments[i].gone && !s->segments[i].staged;
+-    s->swept = s->holds = s->hold_most = s->hold_micros = 0;
++    s->swept = s->holds = s->hold_most = s->hold_micros = s->unkept = 0;
+     left_removed(s->segments_dir);
+     left_removed(s->tiers_dir);
+     char blobs[1024];
+@@ -1307,11 +1350,9 @@
+ /* The copy put among the segments, and the tier that covers it in place of the others, at once: no store opens between. */
+ static int copy_placed(Store* s) {
+     Segment* g = &s->segments[s->copy];
+-    char file[1200], staged[1210];
+-    segment_path(g, file, sizeof file);
+-    snprintf(staged, sizeof staged, "%s.staged", file);
+-    if (rename(staged, file) != 0) { s->copy_failed = 1; return -1; }
+-    g->staged = g->own = 0;
++    if (segment_placed(g) != 0) { s->copy_failed = 1; return -1; }
++    g->own = 0;
++    segment_fd_closed(g);
+     g->seen = g->length;
+     if (s->index_ready) tier_placed(s);
+     s->index_ready = 0;
+@@ -1342,14 +1383,27 @@
+     return gone;
+ }
+ 
+-enum { SWEPT = 0, MORE = 1, STANDS = 2, MOVED = 3, REFUSED = -1 };
++enum { SWEPT = 0, MORE = 1, STANDS = 2, MOVED = 3, UNKEPT = 4, REFUSED = -1 };
+ 
++/* What other stores wrote taken in, to be marked before the next step: what was not to be read among what is kept is asked
++   for again then, since it may be in what was written. */
++static int64_t moved_taken_in(Store* s) {
++    taken_in(s);
++    s->going_count = s->going_at = 0;
++    if (!unmoved(s)) return STANDS;
++    s->unkept = 0;
++    leases_kept(s);
++    return MOVED;
++}
++
+ /* ONE STEP OF A SWEEP, one hold at most: SWEPT once everything doomed has gone and the tiers forget it; MORE where there
+    is more to let go of; STANDS where another store stands open; MOVED where segments were made since this store last took
+    them in — taken in now, to be marked before the next step; STANDS too where one cannot be taken in, since what it records
+-   is not known; REFUSED where what is kept could not be written again. */
++   is not known; UNKEPT where something to be kept was not to be read; REFUSED where what is kept could not be written
++   again. */
+ int64_t avra_engine_store_swept(void* p) {
+     Store* s = p;
++    if (s->unkept) return unmoved(s) ? UNKEPT : moved_taken_in(s);
+     if (copy_ready(s) != 0) return REFUSED;
+     if (s->copy < 0 && doomed_after(s, 0) < 0 && !s->going_count) files_going(s);
+     if (s->copy < 0 && doomed_after(s, 0) < 0 && s->going_at == s->going_count) {
+@@ -1381,10 +1435,7 @@
+     if (gone > s->hold_most) s->hold_most = gone;
+     if (took > s->hold_micros) s->hold_micros = took;
+     if (s->copy_failed) return REFUSED;
+-    if (still) return MORE;
+-    taken_in(s);
+-    s->going_count = s->going_at = 0;
+-    return unmoved(s) ? MOVED : STANDS;
++    return still ? MORE : moved_taken_in(s);
+ }
+ 
+ /* What the last sweep did: 0 how many segments and files went, 1 in how many holds, 2 the most one let go of, 3 how many
+@@ -1433,17 +1484,14 @@
+     for (int64_t i = 0; i < s->count; i++) {
+         Segment* g = &s->segments[i];
+         segment_mapped(g);
+-        for (int64_t at = 0; g->map && !g->gone && at + HEADER <= g->length;) {
+-            int64_t n = word(g->map + at), kind = word(g->map + at + 8);
+-            int64_t body = kind == OWN_FILE ? 0 : padded(n), high = word(g->map + at + 16), low = word(g->map + at + 24);
+-            if (n < 0 || kind < IN_SEGMENT || kind > SLOTS || at + HEADER + body > g->length) break;
+-            if (kind == OWN_FILE && !probe(seen.slots, seen.capacity, high, low)) {
+-                table_put(&seen, (Slot){ high, low, slot_at(i, at), 0 });
+-                char file[1100];
+-                blob_path(s, high, low, file, sizeof file);
+-                lost += access(file, F_OK) != 0;
+-            }
+-            at += HEADER + body;
++        for (int64_t at = 0, size; !g->gone && (size = record_size(g, at)); at += size) {
++            int64_t high = word(g->map + at + 16), low = word(g->map + at + 24), told = seen.used;
++            if (word(g->map + at + 8) != OWN_FILE) continue;
++            table_put(&seen, (Slot){ high, low, 0, 0 });
++            if (seen.used == told) continue;
++            char file[1100];
++            blob_path(s, high, low, file, sizeof file);
++            lost += access(file, F_OK) != 0;
+         }
+     }
+     free(seen.slots);
+@@ -1509,7 +1557,8 @@
+ /* Whether the process that locked the file open at `fd` is gone: its lock is then taken here, and held. */
+ static int owner_gone(int fd) { return flock(fd, LOCK_EX | LOCK_NB) == 0; }
+ 
+-/* Every hash the lease in `file` holds, kept anew; the lease unlinked instead where its reader is gone. */
++/* Every hash the lease in `file` holds that the store does, kept anew; the lease unlinked instead where its reader is
++   gone. One is leased before it is read, so it may never have been kept. */
+ static void lease_kept(Store* s, const char* file) {
+     int fd = open(file, O_RDONLY);
+     if (fd < 0) return;
+@@ -1520,7 +1569,8 @@
+         return;
+     }
+     int64_t words[2];
+-    while (read(fd, words, sizeof words) == (ssize_t)sizeof words) avra_engine_store_kept_anew(s, words[0], words[1]);
++    while (read(fd, words, sizeof words) == (ssize_t)sizeof words)
++        if (!unrecorded(s, words[0], words[1])) avra_engine_store_kept_anew(s, words[0], words[1]);
+     close(fd);
+ }
+ 
+--- a/packages/std-engine/src/frontier.av
++++ b/packages/std-engine/src/frontier.av
+@@ -451,7 +451,7 @@
+                         )
+                     return gone
+                 },
+-                .Stands -> { return null },
++                .Stands or .Unkept -> { return null },
+                 .Moved -> self.marked(),
+                 .More -> { continue },
+             }
+--- a/packages/std-engine/src/store/disk.av
++++ b/packages/std-engine/src/store/disk.av
+@@ -137,6 +137,7 @@
+             1 -> EngineSwept.More,
+             2 -> EngineSwept.Stands,
+             3 -> EngineSwept.Moved,
++            4 -> EngineSwept.Unkept,
+             _ -> {
+                 avra_trap(
+                     "the store at `${self.dir.of}` could not write again what it keeps, so it let go of nothing more",
+@@ -178,7 +179,7 @@
+         while true {
+             match self.swept() {
+                 .Done(gone) -> { return gone },
+-                .Stands -> { return null },
++                .Stands or .Unkept -> { return null },
+                 .Moved -> self.kept_through(keep),
+                 .More -> { continue },
+             }
+--- a/packages/std-engine/src/store/store.av
++++ b/packages/std-engine/src/store/store.av
+@@ -97,6 +97,8 @@
+     /// Another store wrote since the last step, and nothing went: what it wrote is taken in, to be kept through or not
+     /// before the next.
+     Moved
++    /// Something it was told to keep is not to be read, and nothing goes.
++    Unkept
+ }
+ 
+ /// Where a blob lies as a file of its own.
+--- a/packages/std-engine/src/tests/compaction_spec.av
++++ b/packages/std-engine/src/tests/compaction_spec.av
+@@ -495,7 +495,7 @@
+ /// What each step of the sweep `store` began came to, to its end.
+ fn stepped(store: EngineDiskStore) -> List<string> {
+     mut out: List<string> = []
+-    while out.last() != "done" && out.last() != "stands" {
++    while !["done", "stands", "unkept"].contains(out.last() ?? "") {
+         out
+             .push(
+                 match store.swept() {
+@@ -503,6 +503,7 @@
+                     .More -> "more",
+                     .Stands -> "stands",
+                     .Moved -> "moved",
++                    .Unkept -> "unkept",
+                 },
+             )
+     }
+--- a/packages/std-engine/src/tests/store_spec.av
++++ b/packages/std-engine/src/tests/store_spec.av
+@@ -26,7 +26,7 @@
+ }
+ use @std.path.{dir_of}
+ use @std.text.{repeat}
+-use @std.test.{Answer, facts, same}
++use @std.test.{Answer, Child, facts, same}
+ use @std.time.{now_ms}
+ 
+ /// This run's own directory, removed after each case.
+@@ -473,6 +473,169 @@
+ /// The file `placed` names; none where it names none.
+ fn path_of(placed: EnginePlaced) -> EnginePath? {
+     match placed { .At(path) -> path, .Unheld or .Unwritten or .Unleased(_) -> null }
++}
++
++/// How many files this process holds open.
++fn held_open() -> int { (list_dir("/dev/fd") catch []).length }
++
++/// The mode of the file `at` set, its owner's reading among it.
++extern fn chmod(at: string, mode: int) -> i32
++
++/// This process held to the octets `most` spells of what `what` counts.
++extern fn setrlimit(what: i32, most: Bytes) -> i32
++
++/// What one opening of the store in `dir` finds of `all`.
++fn found_in(dir: EnginePath, all: List<EngineHash>) -> int {
++    let s = disk_store(dir)
++    defer s.closed()
++    [h for h in all if s.blob(h) != null].length
++}
++
++/// `s` swept of all but `keep` by `steps` steps at most, and what the last came to.
++fn swept_by(s: EngineDiskStore, keep: List<EngineHash>, steps: int) -> string {
++    s.sweeping()
++    s.kept_through(hashes_of(keep))
++    swept_by_steps(s, steps)
++}
++
++/// What the last of `steps` steps of the sweep `s` began came to, fewer where one ends it.
++fn swept_by_steps(s: EngineDiskStore, steps: int) -> string {
++    mut last = "more"
++    for _n in 0..steps {
++        if last != "more" { break }
++        last = match s.swept() {
++            .Done(_) -> "done",
++            .More -> "more",
++            .Stands -> "stands",
++            .Moved -> "moved",
++            .Unkept -> "unkept",
++        }
++    }
++    last
++}
++
++/// The hashes of the `n` records told by `text`.
++fn recorded(text: string, n: int) -> List<EngineHash> { [hash(record_of(text, i)) for i in 0..n] }
++
++/// How many of 600 records stand that a sweep kept, given up once what it copied them from went: a build beside it merged
++/// the index of the copy with that of what went.
++fn hidden_run(n: int) -> string {
++    let dir = EnginePath("${run_base()}/hidden-${n}")
++    let keep = recorded("keep", 600)
++    let first = disk_store(dir)
++    for i in 0..600 { let _ = first.kept(record_of("keep", i)) }
++    for i in 0..14000 { let _ = first.kept(record_of("dead", i)) }
++    first.closed()
++    disk_store(dir).closed()
++    let sweep = disk_store(dir)
++    sweep.sweeping()
++    sweep.kept_through(hashes_of(keep))
++    let _ = sweep.swept()
++    wrote(dir, "beside", 15000)
++    disk_store(dir).closed()
++    let _ = sweep.swept()
++    sweep.kept_through(hashes_of(keep))
++    let _ = sweep.swept()
++    sweep.closed()
++    let stand = found_in(dir, keep)
++    let _ = removed_tree(run_base())
++    "${stand}"
++}
++
++spec "store — red team: what a sweep is told to keep stands" {
++    then "disk: what a sweep wrote again is found once what it was copied from goes, though a build merged the index between" {
++        same([hidden_run(n) for n in 0..6].join(" "), "600 600 600 600 600 600")
++    }
++    then "disk: a sweep told to keep what no record holds lets go of nothing" {
++        in_dir(
++            "unkept",
++            (dir) -> {
++                wrote(dir, "stands", 20)
++                let sweep = disk_store(dir)
++                let came = swept_by(sweep, [hash(octets(9))], 50)
++                sweep.closed()
++                same("${came} ${found_in(dir, recorded("stands", 20))}", "unkept 20")
++            },
++        )
++    }
++    then "disk: a sweep that cannot read a record it is told to keep lets go of nothing" {
++        in_dir(
++            "unread",
++            (dir) -> {
++                wrote(dir, "stands", 20)
++                let sweep = disk_store(dir)
++                let at = segment_of(dir)
++                let _ = chmod(at, 0)
++                sweep.sweeping()
++                sweep.kept_through(hashes_of(recorded("stands", 20)))
++                let _ = chmod(at, 420)
++                let came = swept_by_steps(sweep, 50)
++                sweep.closed()
++                same("${came} ${found_in(dir, recorded("stands", 20))}", "unkept 20")
++            },
++        )
++    }
++    then "disk: a blob that cannot be read is placed nowhere, though an empty one was read before it" {
++        in_dir(
++            "unread-placed",
++            (dir) -> {
++                wrote(dir, "stands", 1)
++                let h = hash(record_of("stands", 0))
++                let s = disk_store(dir)
++                let at = segment_of(dir)
++                let _ = s.blob(s.kept(octets(0)))
++                let _ = chmod(at, 0)
++                let refused = placed_octets(s.placed(h))
++                let _ = chmod(at, 420)
++                let whole = placed_octets(s.placed(h))
++                same("${refused == null} ${whole == record_of("stands", 0)}", "true true")
++            },
++        )
++    }
++    then "disk: a store holds no file open for the builds it stood beside, nor for the empty segments of writers gone" {
++        in_dir(
++            "descriptors",
++            (dir) -> {
++                let _ = make_dirs("${dir.of}/segments")
++                for n in 0..20 { let _ = write_bytes("${dir.of}/segments/99999${n}-1-1.seg", octets(0)) }
++                let none = held_open()
++                let s = disk_store(dir)
++                let alone = held_open() - none
++                for n in 0..20 {
++                    let beside = disk_store(dir)
++                    let _ = beside.kept(record_of("beside", n))
++                    s.refreshed()
++                    beside.closed()
++                }
++                s.refreshed()
++                let after = held_open() - none
++                same("${alone} ${after} ${found_in(dir, recorded("beside", 20))}", "1 1 20")
++            },
++        )
++    }
++    then "disk: a big blob half written by a writer that died is gone after the next sweep" {
++        in_dir(
++            "half",
++            (dir) -> {
++                disk_store(dir).closed()
++                let _ = Child
++                    .forked(
++                        () -> {
++                            let s = disk_store(dir)
++                            let _ = setrlimit(1, [0 for _i in 0..16].bytes()!)
++                            let _ = s.kept(octets(70000))
++                        },
++                    )
++                    .ended()
++                let blobs = "${dir.of}/blobs"
++                let half = (list_dir(blobs) catch []).length
++                let sweep = disk_store(dir)
++                let came = swept_by(sweep, [], 50)
++                sweep.closed()
++                same("${half} ${came} ${(list_dir(blobs) catch []).length}", "1 done 0")
++            },
++        )
++    }
+ }
+ 
+ spec "store — a blob placed as a file" {
+--- a/packages/std-engine/src/verify.av
++++ b/packages/std-engine/src/verify.av
+@@ -6,8 +6,10 @@
+ 
+ impl Engine {
+     /// The input `q` set to `value` from outside, as an editor sets a buffer: it answers `value` until it is unset. Set to
+-    /// what it answers already, nothing that read it is let go.
++    /// what it answers already, nothing that read it is let go. What reads it names it, so the question is
++    /// kept as any asked is.
+     fn set(q: EngineQuestion, value: Bytes) {
++        let _ = self.store.kept(q.saved())
+         let kept = self.store.kept(value)
+         if self.set_inputs.get().get(q.key()) == kept { return }
+         self.set_inputs.put(q.key(), kept)

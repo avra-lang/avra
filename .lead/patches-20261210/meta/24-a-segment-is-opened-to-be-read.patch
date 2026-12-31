@@ -1,0 +1,307 @@
+--- a/packages/std-engine/src/c/std_engine_store.c
++++ b/packages/std-engine/src/c/std_engine_store.c
+@@ -82,6 +82,7 @@ typedef struct {
+     int64_t scanned;              /* how far its whole records stand in this store's tables */
+     int64_t seen;                 /* its length when it was last scanned: longer now, its writer wrote since */
+     int fd, own, gone;            /* gone: let go, or not to be opened */
++    int writable;               /* whether `fd` is the one it was made with, which alone may be written through */
+     int settled, covered_settled; /* whether its writer is gone, and whether a tier covers it whole and says so */
+     int doomed, staged;           /* whether it is to go, and whether it is a copy not yet placed */
+     int unread;                   /* whether it stands and could not be opened */
+@@ -284,27 +285,45 @@ static int64_t segment_added(Store* s, const char* name, int own) {
+ 
+ static void segment_path(const Segment* g, char* out, size_t room) { snprintf(out, room, "%s/%s", g->in, g->name); }
+ 
++/* The segment's file `file` opened `how`: -1 where it cannot be, and where it is no file, since a directory opens to be
++   read too. */
++static int segment_opened(const char* file, int how) {
++    struct stat st;
++    int fd = open(file, how, 0644);
++    if (fd < 0 || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))) return fd;
++    close(fd);
++    errno = EISDIR;
++    return -1;
++}
++
+ /* The descriptor segment `g` is read and locked through, opened by this process the first time it is wanted: one another
+    process opened before a fork is forgotten, never closed — the fork closed it, and the number may name a file opened
+-   since — and the segment opened again by its path. -1 where it cannot be. */
++   since — and the segment opened again by its path. -1 where it cannot be. It is opened to be read alone: macOS expands
++   a compressed file whole as it is opened for writing, whatever is written. */
+ static int segment_fd(Segment* g) {
+     if (g->opened_by == getpid()) return g->fd;
+     char file[1200];
+     segment_path(g, file, sizeof file);
+     g->opened_by = getpid();
+-    g->fd = g->gone ? -1 : open(file, O_RDWR);
++    g->writable = 0;
++    g->fd = g->gone ? -1 : segment_opened(file, O_RDONLY);
+     return g->fd;
+ }
+ 
++/* The descriptor segment `g` is written through: the one this process made it with, held until its last write. -1 where
++   that was let go, or was made before a fork: a write through it is refused, and what was to be written is told unkept. */
++static int segment_written_fd(const Segment* g) { return g->writable && g->opened_by == getpid() ? g->fd : -1; }
++
+ static void segment_held(Segment* g, int fd) {
+     g->fd = fd;
++    g->writable = 1;
+     g->opened_by = getpid();
+ }
+ 
+ /* `g`'s descriptor let go: the next that wants it opens it again. */
+ static void segment_fd_closed(Segment* g) {
+     if (g->opened_by == getpid() && g->fd >= 0) close(g->fd);
+-    g->opened_by = 0;
++    g->opened_by = g->writable = 0;
+     g->fd = -1;
+ }
+ 
+@@ -405,6 +424,13 @@ static int sealed_read(Store* s, int64_t i) {
+     return 1;
+ }
+ 
++/* Segment `g` cut to its first `length` octets, by its path: 0, or -1. */
++static int segment_cut(const Segment* g, int64_t length) {
++    char file[1200];
++    segment_path(g, file, sizeof file);
++    return truncate(file, length);
++}
++
+ /* Every whole record of segment `i` not yet scanned, into the fresh table; a dead writer's torn tail cut. */
+ static void segment_scanned(Store* s, int64_t i, int dead) {
+     Segment* g = &s->segments[i];
+@@ -419,7 +445,7 @@ static void segment_scanned(Store* s, int64_t i, int dead) {
+     }
+     s->scanned_octets += at - g->scanned;
+     g->scanned = at;
+-    if (at < g->length && dead && ftruncate(segment_fd(g), at) == 0) {
++    if (at < g->length && dead && segment_cut(g, at) == 0) {
+         s->torn += g->length - at;
+         segment_mapped(g);
+         g->seen = g->length;
+@@ -713,11 +739,14 @@ static int64_t tier_kept(Store* s) {
+ /* Every tier merged into one of all this store holds in segments that stand. */
+ int64_t avra_engine_store_merged(void* p) { return tier_merged(p, WHOLE) == 0 ? tier_kept(p) : -1; }
+ 
++/* The file `file`, made where it is none, opened to be locked and never written through: its descriptor, or -1. */
++static int lock_opened(const char* file) { return open(file, O_RDONLY | O_CREAT | O_CLOEXEC, 0644); }
++
+ /* The lock one process at a time writes a tier under as it opens, taken `how`: its descriptor, or -1. */
+ static int merging(Store* s, int how) {
+     char file[1200];
+     snprintf(file, sizeof file, "%s/merging", s->tiers_dir);
+-    int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644), r = -1;
++    int fd = lock_opened(file), r = -1;
+     if (fd < 0) return -1;
+     do r = flock(fd, how); while (r != 0 && errno == EINTR);
+     if (r == 0) return fd;
+@@ -783,7 +812,7 @@ static int stood(Store* s, int how) {
+ static void standing_opened(Store* s) {
+     char file[1100];
+     snprintf(file, sizeof file, "%s/standing", s->dir);
+-    s->standing = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++    s->standing = lock_opened(file);
+     s->standing_by = getpid();
+     if (s->standing >= 0) stood(s, LOCK_SH);
+ }
+@@ -844,7 +873,7 @@ static int64_t segment_staged(Store* s, const char* end) {
+         snprintf(staged, sizeof staged, "%s/%s", s->segments_dir, name);
+         int taken = access(staged, F_OK) == 0;
+         strcat(staged, ".staged");
+-        fd = taken ? -1 : open(staged, O_RDWR | O_CREAT | O_EXCL | O_APPEND, 0644);
++        fd = taken ? -1 : segment_opened(staged, O_RDWR | O_CREAT | O_EXCL | O_APPEND);
+         if (taken) errno = EEXIST;
+     } while (fd < 0 && errno == EEXIST);
+     if (fd < 0) return -1;
+@@ -918,7 +947,7 @@ static void own_sealed(Store* s) {
+         slot[3] = kind == NAMED ? written_at(g, at) : 0;
+         count++;
+     }
+-    slots_written(segment_fd(g), slots, count);
++    slots_written(segment_written_fd(g), slots, count);
+     free(slots);
+ }
+ 
+@@ -1038,7 +1067,7 @@ static void number_taken(Store* s) {
+         int64_t n = newest_number(s);
+         char file[1100];
+         number_path(s, n ? n : 1, file, sizeof file);
+-        int fd = open(file, O_RDWR | O_CLOEXEC | (n ? 0 : O_CREAT), 0644), r;
++        int fd = n ? open(file, O_RDONLY | O_CLOEXEC) : lock_opened(file), r;
+         if (fd < 0) { if (errno == ENOENT && n) continue; break; }
+         do r = flock(fd, LOCK_SH); while (r != 0 && errno == EINTR);
+         if (r == 0 && newest_number(s) == (n ? n : 1)) {
+@@ -1056,7 +1085,7 @@ static void number_taken(Store* s) {
+ static int number_held(Store* s, int64_t n) {
+     char file[1100];
+     number_path(s, n, file, sizeof file);
+-    int fd = open(file, O_RDWR | O_CLOEXEC);
++    int fd = open(file, O_RDONLY | O_CLOEXEC);
+     if (fd < 0) return errno != ENOENT;
+     int held = flock(fd, LOCK_EX | LOCK_NB) != 0;
+     close(fd);
+@@ -1132,7 +1161,7 @@ static Slot* table_slot(const Table* t, int64_t high, int64_t low) {
+ static int files_turn(Store* s) {
+     char file[1100];
+     snprintf(file, sizeof file, "%s/leaving/files", s->dir);
+-    int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644), r;
++    int fd = lock_opened(file), r;
+     if (fd < 0) return -1;
+     do r = flock(fd, LOCK_EX); while (r != 0 && errno == EINTR);
+     return fd;
+@@ -1175,9 +1204,8 @@ static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64
+     memcpy(record + 24, &low, 8);
+     if (body) memcpy(record + HEADER, b, (size_t)n);
+     struct stat st;
+-    int fd = segment_fd(&s->segments[i]);
+-    fstat(fd, &st);
+-    int64_t done = write(fd, record, (size_t)(HEADER + body));
++    int fd = segment_written_fd(&s->segments[i]);
++    int64_t done = fstat(fd, &st) != 0 ? -1 : write(fd, record, (size_t)(HEADER + body));
+     free(record);
+     if (done != HEADER + body) {
+         /* A short write is cut back, so the next record follows a whole one. */
+@@ -1667,7 +1695,7 @@ static int run_written(Copy* c) {
+         if (word(record + 16) != slot[0] || word(record + 24) != slot[1]) { c->unread = 1; return -1; }
+         if (word(record + 8) == NAMED) c->slots[c->checked * SLOT_WORDS + 3] = word(record + HEADER + 16);
+     }
+-    int r = written_whole(segment_fd(&c->s->segments[c->to]), c->octets, c->run);
++    int r = written_whole(segment_written_fd(&c->s->segments[c->to]), c->octets, c->run);
+     c->run = 0;
+     return r;
+ }
+@@ -1723,7 +1751,7 @@ static int64_t written_again(Store* s, const Leaves* all, int64_t n) {
+         if (c.from >= 0) close(c.from);
+     }
+     Segment* g = &s->segments[c.to];
+-    if (r == 0) r = slots_written(segment_fd(g), c.slots, c.count);
++    if (r == 0) r = slots_written(segment_written_fd(g), c.slots, c.count);
+     if (r != 0) {
+         char staged[1210];
+         segment_path(g, staged, sizeof staged - 10);
+@@ -1970,7 +1998,7 @@ static int64_t stepped(Store* s) {
+     char file[1100];
+     if (listed(s)) {
+         number_path(s, s->number + 1, file, sizeof file);
+-        int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++        int fd = lock_opened(file);
+         if (fd < 0) return REFUSED;
+         close(fd);
+     }
+@@ -2040,7 +2068,7 @@ int64_t avra_engine_store_turn_taken(void* p) {
+     if (s->turn_by != getpid()) {
+         char file[1100];
+         snprintf(file, sizeof file, "%s/turn", s->dir);
+-        s->turn = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++        s->turn = lock_opened(file);
+         s->turn_by = getpid();
+     }
+     int r = s->turn < 0 ? 0 : -1;
+@@ -2271,7 +2299,7 @@ int64_t avra_engine_scratch_opened(const char* tmp, const char* dir) {
+     if (mkdir(dir, 0755) != 0 && errno != EEXIST) return -1;
+     char lock[1200];
+     snprintf(lock, sizeof lock, "%s/owner.lock", dir);
+-    int fd = open(lock, O_RDWR | O_CREAT, 0644);
++    int fd = open(lock, O_RDONLY | O_CREAT, 0644);
+     if (fd < 0) return -1;
+     flock(fd, LOCK_EX);
+     static int armed = 0;
+--- a/packages/std-engine/src/tests/store_spec.av
++++ b/packages/std-engine/src/tests/store_spec.av
+@@ -26,6 +26,7 @@ use @std.io.{
+     write_bytes,
+ }
+ use @std.path.{dir_of}
++use @std.process.{cmd, tool}
+ use @std.text.{parse_int, repeat}
+ use @std.test.{Answer, Child, facts, same}
+ use @std.time.{now_ms}
+@@ -80,6 +81,28 @@ fn laid_fields(laid: Result<EngineView, EngineBroken>) -> Result<string, EngineB
+     "${if text.length > 5 { "${text.length}" } else { text }} ${v.int(1)?}"
+ }
+ 
++/// What `program` says given `args`: nothing where the system has none.
++fn said(program: string, args: List<string>) -> string {
++    match tool(program) {
++        .Ok(t) -> match cmd(t, args).run() { .Ok(out) -> out.stdout, .Err(_) -> "" },
++        .Err(_) -> "",
++    }
++}
++
++/// How the file system holds `at`: "compressed", "plain", or "never" on a system that has no compressed files.
++fn held_as(at: string) -> string {
++    if said("stat", ["-f", "%Sf", at]).contains("compressed") { return "compressed" }
++    if tool("ditto") is .Ok { "plain" } else { "never" }
++}
++
++/// The file `at` replaced by itself held compressed, where the system can: how it is held then.
++fn compressed(at: string) -> string {
++    let packed = "${at}.packed"
++    let _ = said("ditto", ["--hfsCompression", at, packed])
++    let _ = said("mv", [packed, at])
++    held_as(at)
++}
++
+ /// The one segment a directory holds.
+ fn segment_of(dir: EnginePath) -> string {
+     match list_dir("${dir.of}/segments") {
+@@ -353,6 +376,58 @@ spec "store — blobs by their hash" {
+             },
+         )
+     }
++    then "disk: a segment the file system holds compressed stays so while another store reads it" {
++        in_dir(
++            "compressed",
++            (dir) -> {
++                wrote(dir, "packed", 5000)
++                let at = segment_of(dir)
++                let was = compressed(at)
++                let read = disk_store(dir)
++                let first = found_in(dir, recorded("packed", 5000))
++                let _ = read.kept(octets(64))
++                read.refreshed()
++                read.closed()
++                same("${first} ${was != "plain"} ${held_as(at) == was}", "5000 true true")
++            },
++        )
++    }
++    then "disk: a store that wrote before a fork goes on writing on both sides of it, the child having read it first" {
++        in_dir(
++            "written-forked",
++            (dir) -> {
++                let s = disk_store(dir)
++                let before = s.kept(record_of("before", 0))
++                let _ = Child
++                    .forked(
++                        () -> {
++                            let read = s.blob(before) == record_of("before", 0)
++                            let _ = s.kept(record_of(if read { "child" } else { "blind" }, 0))
++                            s.closed()
++                        },
++                    )
++                    .ended()
++                let read = s.blob(before) == record_of("before", 0)
++                let _ = s.kept(record_of("parent", 0))
++                s.closed()
++                let all = [hash(record_of(text, 0)) for text in ["before", "child", "parent"]]
++                same("${read} ${s.unkept()} ${found_in(dir, all)}", "true 0 3")
++            },
++        )
++    }
++    then "disk: a torn tail is cut from a segment the file system holds compressed" {
++        in_dir(
++            "compressed-torn",
++            (dir) -> {
++                wrote(dir, "packed", 5000)
++                let at = segment_of(dir)
++                let _ = append_bytes(at, octets(40))
++                let was = compressed(at)
++                let read = disk_store(dir)
++                same("${was != "plain"} ${read.torn()} ${found_in(dir, recorded("packed", 5000))}", "true 40 5000")
++            },
++        )
++    }
+     then "disk: a big blob a collection let go is written again by a store that knew it before" {
+         in_dir(
+             "collect-big-again",

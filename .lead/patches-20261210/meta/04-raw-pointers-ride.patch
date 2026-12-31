@@ -1,0 +1,723 @@
+diff --git a/packages/std-native/src/memory.av b/packages/std-native/src/memory.av
+index 668f02f..5407fa0 100644
+--- a/packages/std-native/src/memory.av
++++ b/packages/std-native/src/memory.av
+@@ -17,7 +17,6 @@ use @std.ir.{
+     Reg,
+     Level,
+     owned_dst,
+-    viewed_dst,
+     dst_of,
+     lent_args,
+     reads_of,
+@@ -36,6 +35,7 @@ use @std.ir.{
+     rt_moving_twin,
+     opens_region,
+ }
++use rides.{Ride, Rides, loaded_slot, rides_of, view_of, view_sources}
+ 
+ /// Managed registers bound in one open scope, its tier remembered.
+ export type Scope = { tier: Level, managed: List<Reg>, cells: List<Reg> }
+@@ -218,18 +218,25 @@ fn memory_ins(
+     let parted: Cell<List<Parted>> = Cell.new([])
+     let last = last_reads(layouts.length, ins)
+     let defs = def_sites(layouts.length, ins)
+-    let next_barrier = Barriers { next: barrier_positions(ins), still: still, layouts: layouts }
+-    let twins = twin_table(last, defs, next_barrier, layouts, ins, declines)
+     let immortal = immortal_regs(layouts.length, ins)
++    let rides = rides_of(layouts, ins, defs, immortal)
++    let next_barrier = Barriers {
++        next: barrier_positions(ins),
++        still: still,
++        layouts: layouts,
++        rides: rides,
++    }
++    let twins = twin_table(last, defs, next_barrier, layouts, ins, declines)
+     let life = Lives {
+         layouts: layouts,
+         ins: ins,
+         last: last,
+         defs: defs,
+         next_barrier: next_barrier,
++        rides: rides,
+         twins: twins,
+-        viewed: viewed_regs(layouts, ins),
+-        death: death_points(twins, ins, last),
++        viewed: viewed_regs(layouts, ins, rides),
++        death: death_points(twins, ins, last, rides),
+         exits: next_exits(ins),
+         taking: Cell.new([]),
+         tails_out: level_tails(ins, true),
+@@ -571,10 +578,9 @@ fn borrow_outlives(
+         if reads_any(i, views) {
+             if gives_upward(i) { return true }
+             last = j
+-            let d = counted_rider(layouts, twins[j], view_of(i))
+-            if d != null {
+-                views.push(d!)
+-                reach = [reach, lasts[d!.index]].max() ?? reach
++            for d in riders_at(next_barrier.rides, layouts, twins, ins, j, views) {
++                views.push(d)
++                reach = [reach, lasts[d.index]].max() ?? reach
+             }
+         }
+         j = j + 1
+@@ -582,6 +588,22 @@ fn borrow_outlives(
+     leaves_or_changes(defs, next_barrier, ins, at, last, slot, identity)
+ }
+ 
++/// What the step at `j` makes ride one of `family`, beyond what already does: a counted view, and what carries a raw
++/// pointer out of it.
++fn riders_at(
++    rides: Rides,
++    layouts: List<Layout>,
++    twins: List<bool>,
++    ins: List<Ins>,
++    j: int,
++    family: List<Reg>,
++) -> List<Reg> {
++    let view = if reads_any(ins[j], family) { counted_rider(layouts, twins[j], view_of(ins[j])) } else { null }
++    let raw = rides.riders(j, family)
++    let all = if view == null { raw } else { [view!].concat(raw.filter(!same_reg(it, view!))) }
++    all.filter((r) -> !family.contains(r))
++}
++
+ /// The view `d` a step takes where it rides the reference it reads: a counted one, unless the step
+ /// takes its owned twin — a child that takes its OWN reference rides nobody's.
+ fn counted_rider(layouts: List<Layout>, twinned: bool, d: Reg?) -> Reg? {
+@@ -1027,40 +1049,6 @@ fn gives_upward(i: Ins) -> bool {
+         i is .Pack
+ }
+ 
+-/// A NON-OWNING read makes ANOTHER borrow of the same box — the
+-/// child rides the parent's reference, so its uses are the
+-/// parent's. Only a MANAGED child does: a scalar pulled out of a
+-/// box is a copied word and holds nothing.
+-///
+-/// The IR's `@view` role names the declared views; a LENDING runtime
+-/// row's answer is the one registry-shaped view (the row still
+-/// holds the box it answered), so it stays an arm here. A call's
+-/// answer is the caller's own reference, never a view.
+-fn view_of(i: Ins) -> Reg? {
+-    match i {
+-        .CallRt(d, callee, _) -> if rt_owns(callee) { null } else { d },
+-        rest -> viewed_dst(i),
+-    }
+-}
+-
+-/// THE INVERSE OF `view_of`: every register a view may have been taken
+-/// FROM — Extract's subject, a lending row's first seat, or each seat an
+-/// ALIASING owned row's answer may be (`avra_box_thawed`: owned, yet its
+-/// answer may be the same box `writes` compares `slot` against; a concat
+-/// with one side empty, either side) — the subjects `read_outlives` judges
+-/// by. None for a register that is no view.
+-fn view_sources(i: Ins) -> List<Reg> {
+-    match i {
+-        .Extract(_, src, _) -> [src],
+-        .CallRt(_, callee, args) -> if rt_owns(callee) {
+-            [args[j] for j in rt_aliased_seats(callee) if j < args.length]
+-        } else {
+-            args.slice(0, 1)
+-        },
+-        rest -> [],
+-    }
+-}
+-
+ /// WHETHER THIS CALL IS HANDED ONE OF `ar`'s ROOTS: a write only ever lands
+ /// through a seat the call itself receives (THE ROOT OF A PATH
+ /// DECIDES WHERE A WRITE LANDS), so a view whose root never reaches
+@@ -1419,8 +1407,9 @@ enum Handover {
+ /// WHERE A SCAN MAY STOP: the next barrier at or after each position (`barrier_positions`), and what
+ /// says whether a call there is QUIET — the names of the bodies that write no cell (`still_by_name`)
+ /// and the registers' layouts. `any_callee` reads a call quiet whatever its callee does: the
+-/// detector's question (`twin_table`).
+-type Barriers = { next: List<int>, still: StillNames, layouts: List<Layout>, any_callee: bool = false }
++/// detector's question (`twin_table`). `rides` says what carries a raw pointer out of a borrow, so a
++/// scan reads on to the last of it.
++type Barriers = { next: List<int>, still: StillNames, layouts: List<Layout>, rides: Rides, any_callee: bool = false }
+ 
+ impl Barriers {
+     /// Whether `i` is a call no cell changes across, as these barriers read it.
+@@ -1436,6 +1425,7 @@ type Lives = {
+     last: List<int>,
+     defs: List<int>,
+     next_barrier: Barriers,
++    rides: Rides,
+     twins: List<bool>,
+     viewed: List<bool>,
+     death: List<int>,
+@@ -1705,17 +1695,15 @@ impl Lives {
+     fn views(r: Reg, at: int) -> List<Reg> {
+         if !self.viewed[r.index] { return [] }
+         mut family: List<Reg> = [r]
+-        mut j = self.defs[r.index] + 1
+-        while j < at {
+-            let i = self.ins[j]
+-            let d: Reg? = view_of(i)
+-            if d != null &&
+-                reads_any(i, family) &&
+-                self.layouts[d!.index].counted() &&
+-                !self.twins[j] {
+-                family.push(d!)
++        mut again = true
++        // a loop's turn reads what the turn before it stored, so a raw ride is asked again until no more ride
++        while again {
++            let before = family.length
++            for j in self.defs[r.index] + 1..at {
++                if !self.rides.any && !reads_any(self.ins[j], family) { continue }
++                for d in riders_at(self.rides, self.layouts, self.twins, self.ins, j, family) { family.push(d) }
+             }
+-            j = j + 1
++            again = self.rides.any && family.length > before
+         }
+         [v for v in family if !same_reg(v, r)]
+     }
+@@ -1855,11 +1843,6 @@ fn region_dst(i: Ins) -> Reg? {
+     match i { .RegionEnd(dst, _) -> dst, _ -> null }
+ }
+ 
+-/// The cell a load reads.
+-fn loaded_slot(i: Ins) -> Reg? {
+-    match i { .Load(_, slot) -> slot, _ -> null }
+-}
+-
+ /// Whether `i` is a store into `slot`.
+ fn stores_into(i: Ins, slot: Reg) -> bool {
+     match i { .Store(s, _) -> same_reg(s, slot), _ -> false }
+@@ -1868,7 +1851,7 @@ fn stores_into(i: Ins, slot: Reg) -> bool {
+ /// THE REGISTERS A VIEW MAY BE TAKEN FROM — read by an instruction that
+ /// defines a managed view. A superset: `views` still asks which child
+ /// takes its own reference, and walks the body only for these.
+-fn viewed_regs(layouts: List<Layout>, ins: List<Ins>) -> List<bool> {
++fn viewed_regs(layouts: List<Layout>, ins: List<Ins>, rides: Rides) -> List<bool> {
+     mut out = [false for j in 0..layouts.length]
+     for i in ins {
+         let d: Reg? = view_of(i)
+@@ -1876,6 +1859,7 @@ fn viewed_regs(layouts: List<Layout>, ins: List<Ins>) -> List<bool> {
+             for r in reads_of(i) { out.set(r.index, true) }
+         }
+     }
++    for ride in rides.at { for r in ride?.of ?? [] { out.set(r.index, true) } }
+     out
+ }
+ 
+@@ -1905,9 +1889,22 @@ fn last_reads(count: int, ins: List<Ins>) -> List<int> {
+ /// riding its reference. A view is defined after what it rides, so a
+ /// reverse walk has folded the view's own riders in before it. A view
+ /// of ANY type rides: an enum's payload word is typed as a scalar and
+-/// may still point into the box.
+-fn death_points(twins: List<bool>, ins: List<Ins>, last: List<int>) -> List<int> {
+-    mut out = [t for t in last]
++/// may still point into the box. What carries a raw pointer rides by `rides`; a cell or a box may carry one to a read
++/// written before the store, so those are folded until none moves.
++fn death_points(twins: List<bool>, ins: List<Ins>, last: List<int>, rides: Rides) -> List<int> {
++    mut out = deaths_folded(twins, ins, rides, last)
++    mut moved = rides.any
++    while moved {
++        let next = deaths_folded(twins, ins, rides, out)
++        moved = next != out
++        out = next
++    }
++    out
++}
++
++/// `deaths` after one reverse walk, each rider's folded into what it rides.
++fn deaths_folded(twins: List<bool>, ins: List<Ins>, rides: Rides, deaths: List<int>) -> List<int> {
++    mut out = [t for t in deaths]
+     mut j = ins.length - 1
+     while j >= 0 {
+         let i = ins[j]
+@@ -1918,6 +1915,13 @@ fn death_points(twins: List<bool>, ins: List<Ins>, last: List<int>) -> List<int>
+                 if dies > out[r.index] { out.set(r.index, dies) }
+             }
+         }
++        let ride: Ride? = if rides.any { rides.at[j] } else { null }
++        if ride != null {
++            let dies = ride!.riders.fold(-1, (m: int, r: Reg) -> [m, out[r.index]].max() ?? m)
++            for r in ride!.of {
++                if dies > out[r.index] { out.set(r.index, dies) }
++            }
++        }
+         j = j - 1
+     }
+     out
+diff --git a/packages/std-native/src/rides.av b/packages/std-native/src/rides.av
+new file mode 100644
+index 0000000..06d3132
+--- /dev/null
++++ b/packages/std-native/src/rides.av
+@@ -0,0 +1,196 @@
++//! WHAT RIDES WHAT. A value that holds no reference of its own is good only while what it was read out of stands: a view
++//! of a box, and a raw pointer a row answers into one. Whatever is made from such a pointer carries it, so it rides the
++//! same owners — a pack, a field read out of one, a box it is stored in, a cell, a closure's captures, a region's answer.
++//! Said once here, an instruction at a time; the memory pass keeps every owner until its last rider is read.
++use @std.ir.{Ins, Layout, Reg, rt_aliased_seats, rt_owns, rt_writes, same_reg, viewed_dst}
++
++/// What one instruction makes ride what: each of `riders` is good only while every one of `of` stands.
++export type Ride = { riders: List<Reg>, of: List<Reg> }
++
++/// The raw rides of one body: by instruction, what it makes ride what; and by register, whether it may carry a raw
++/// pointer into a box this body counts.
++export type Rides = { at: List<Ride?>, raw: List<bool>, any: bool }
++
++impl Rides {
++    /// The registers the instruction at `j` makes ride one of `family`.
++    fn riders(j: int, family: List<Reg>) -> List<Reg> {
++        if !self.any { return [] }
++        let ride? = self.at[j] else { return [] }
++        if ride.of.any((r) -> family.contains(r)) { ride.riders } else { [] }
++    }
++}
++
++/// A body none of whose registers is laid a raw pointer has none to follow, so it's read no further.
++export fn rides_of(layouts: List<Layout>, ins: List<Ins>, defs: List<int>, immortal: List<bool>) -> Rides {
++    if !layouts.any(lays_raw(it)) { return Rides { at: [], raw: [], any: false } }
++    let yields = region_yields(ins)
++    let links = [linked(layouts, ins, defs, yields, i, j) for j, i in ins]
++    let owners = [l.counted() && !immortal[j] for j, l in layouts]
++    mut raw = [false for _l in layouts]
++    // a loop's turn reads what the turn before it stored, so it's asked until nothing more carries one
++    mut moved = true
++    while moved {
++        moved = false
++        for j, l in links {
++            let link? = l else { continue }
++            for r in link.riders {
++                if !raw[r.index] && carries(layouts, owners, raw, ins[j], link, r) {
++                    raw.set(r.index, true)
++                    moved = true
++                }
++            }
++        }
++    }
++    Rides { at: [kept(owners, raw, layouts, l) for l in links], raw: raw, any: raw.any(it) }
++}
++
++/// Whether `r`, a rider of `link`, carries a raw pointer: one a call answers into a box it was handed, or one that what
++/// it was made of carries.
++fn carries(layouts: List<Layout>, owners: List<bool>, raw: List<bool>, i: Ins, link: Ride, r: Reg) -> bool {
++    let l = layouts[r.index]
++    may_hold(l) && link.of.any(raw[it.index]) ||
++        lays_raw(l) && answers(i) && link.of.any(owners[it.index])
++}
++
++/// `link` as it stands once every register that carries a raw pointer is known: what carries one, riding what it may point
++/// into.
++fn kept(owners: List<bool>, raw: List<bool>, layouts: List<Layout>, link: Ride?) -> Ride? {
++    let l? = link else { return null }
++    let riders = l.riders.filter(raw[it.index])
++    if riders.is_empty() { return null }
++    let lent = riders.any(lays_raw(layouts[it.index]))
++    Ride { riders: riders, of: l.of.filter((r) -> raw[r.index] || lent && owners[r.index]) }
++}
++
++/// What `i` may make ride what, whether or not a raw pointer is among them.
++fn linked(
++    layouts: List<Layout>,
++    ins: List<Ins>,
++    defs: List<int>,
++    yields: List<List<Reg>>,
++    i: Ins,
++    at: int,
++) -> Ride? {
++    match i {
++        .CallRt(d, callee, args) -> Ride { riders: [d].concat(written(defs, ins, callee, args)), of: args },
++        .CallRtVoid(callee, args) -> Ride { riders: written(defs, ins, callee, args), of: args.drop(1) },
++        // a callee may keep a pointer it's handed in any box it's handed
++        .Call(d, _, args) or .CallPtr(d, _, args) -> Ride { riders: [d].concat(args.filter(boxes(layouts[it.index]))), of: args },
++        .Pack(d, elems) -> Ride { riders: [d], of: elems },
++        .Extract(d, src, _) -> Ride { riders: [d], of: [src] },
++        .Load(d, slot) -> Ride { riders: [d], of: [slot] },
++        .Store(slot, src) -> Ride { riders: [slot], of: [src] },
++        .RegionEnd(d, _) -> Ride { riders: [d], of: yields[at] },
++        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FrameBox(_, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) -> null,
++    }
++}
++
++/// Whether `i` answers what something else made: a runtime row, a C fn or a body.
++fn answers(i: Ins) -> bool { i is .CallRt || i is .Call || i is .CallPtr }
++
++/// The box a row writes, and every box it may be a part of.
++fn written(defs: List<int>, ins: List<Ins>, callee: string, args: List<Reg>) -> List<Reg> {
++    let box? = args.first() else { return [] }
++    if rt_writes(callee, 0) { [box].concat(holders(defs, ins, box)) } else { [] }
++}
++
++/// The registers `r` was read out of, each step back to a param, a cell or what a call made.
++fn holders(defs: List<int>, ins: List<Ins>, r: Reg) -> List<Reg> {
++    let d = defs[r.index]
++    if d < 0 { return [] }
++    let from = if loaded_slot(ins[d]) == null { view_sources(ins[d]) } else { [loaded_slot(ins[d])!] }
++    from.concat([h for s in from for h in holders(defs, ins, s)])
++}
++
++/// What the arms of the region closing at each position yield.
++fn region_yields(ins: List<Ins>) -> List<List<Reg>> {
++    mut open: List<List<Reg>> = []
++    mut out: List<List<Reg>> = []
++    for i in ins {
++        match i {
++            .IfStart(_) or .SwitchStart(_, _) -> {
++                open.push([])
++                out.push([])
++            },
++            .ArmEnd(gives) -> {
++                let arms = open.pop()
++                open.push(arms.concat([gives]))
++                out.push([])
++            },
++            .RegionEnd(_, gives) -> out.push(open.pop().concat([gives])),
++            rest -> out.push([]),
++        }
++    }
++    out
++}
++
++/// Whether a value laid `l` is, or has among its registers, a pointer the runtime doesn't count.
++fn lays_raw(l: Layout) -> bool {
++    match l {
++        .Bare -> true,
++        .Fields(fields) -> fields.any(lays_raw(it)),
++        .Maybe(value) -> lays_raw(value),
++        .Void or .Word or .Truth or .Real or .Boxed(_) or .Tagged(_) -> false,
++    }
++}
++
++/// Whether a value laid `l` may hold a raw pointer, in its registers or in its box.
++fn may_hold(l: Layout) -> bool {
++    match l {
++        .Bare or .Tagged(_) -> true,
++        .Boxed(_) -> boxes(l),
++        .Fields(fields) -> fields.any(may_hold(it)),
++        .Maybe(value) -> may_hold(value),
++        .Void or .Word or .Truth or .Real -> false,
++    }
++}
++
++/// Whether `l` is a box other values are held in.
++fn boxes(l: Layout) -> bool {
++    match l {
++        .Boxed(box) -> match box {
++            .List or .Map or .Record or .Enum or .Closure or .Cell or .Task or .Dyn or .Union or .Slot -> true,
++            .Text or .Bytes or .Handle or .Range -> false,
++        },
++        .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
++    }
++}
++
++/// A NON-OWNING read makes ANOTHER borrow of the same box — the
++/// child rides the parent's reference, so its uses are the
++/// parent's. Only a MANAGED child does: a scalar pulled out of a
++/// box is a copied word and holds nothing.
++///
++/// The IR's `@view` role names the declared views; a LENDING runtime
++/// row's answer is the one registry-shaped view (the row still
++/// holds the box it answered), so it stays an arm here. A call's
++/// answer is the caller's own reference, never a view.
++export fn view_of(i: Ins) -> Reg? {
++    match i {
++        .CallRt(d, callee, _) -> if rt_owns(callee) { null } else { d },
++        rest -> viewed_dst(i),
++    }
++}
++
++/// THE INVERSE OF `view_of`: every register a view may have been taken
++/// FROM — Extract's subject, a lending row's first seat, or each seat an
++/// ALIASING owned row's answer may be (`avra_box_thawed`: owned, yet its
++/// answer may be the same box `writes` compares `slot` against; a concat
++/// with one side empty, either side) — the subjects `read_outlives` judges
++/// by. None for a register that is no view.
++export fn view_sources(i: Ins) -> List<Reg> {
++    match i {
++        .Extract(_, src, _) -> [src],
++        .CallRt(_, callee, args) -> if rt_owns(callee) {
++            [args[j] for j in rt_aliased_seats(callee) if j < args.length]
++        } else {
++            args.slice(0, 1)
++        },
++        rest -> [],
++    }
++}
++
++/// The cell a load reads.
++export fn loaded_slot(i: Ins) -> Reg? {
++    match i { .Load(_, slot) -> slot, _ -> null }
++}
+diff --git a/packages/std-native/src/tests/rides_spec.av b/packages/std-native/src/tests/rides_spec.av
+new file mode 100644
+index 0000000..7e470b7
+--- /dev/null
++++ b/packages/std-native/src/tests/rides_spec.av
+@@ -0,0 +1,272 @@
++// An owner stands until the last read of whatever carries a raw pointer out of it: each shape by its own instructions,
++// its owner's release read against its last read.
++use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
++use @std.test.{same}
++use memory.{memory}
++use native.{Body, Lowered, SeatMark}
++
++fn r(i: int) -> Reg { Reg { index: i } }
++
++const TEXT: Layout = Layout.Boxed(BoxKind.Bytes)
++const LIST: Layout = Layout.Boxed(BoxKind.List)
++const RECORD: Layout = Layout.Boxed(BoxKind.Record)
++const BARE: Layout = Layout.Bare
++const WORD: Layout = Layout.Word
++const PAIR: Layout = Layout.Fields([Layout.Bare, Layout.Word])
++
++/// A fn of one scope holding `ins`: a box in register 0 and a raw pointer into it in register 1, then what each shape
++/// does with it.
++fn body(layouts: List<Layout>, ins: List<Ins>, seats: int) -> Body {
++    Body {
++        name: "f",
++        gives: null,
++        ins: [Ins.ScopeEnter(Level.Application)].concat(ins).concat([Ins.ScopeExit(null)]),
++        layouts: layouts,
++        seats: layouts.take(seats),
++    }
++}
++
++/// What owns the octets, and a pointer a C fn answers into them.
++fn lent(owner: int, at: int) -> List<Ins> {
++    [Ins.CallRt(r(owner), "avra_array_sized", []), Ins.CallRt(r(at), "c_base", [r(owner)])]
++}
++
++/// A read through the raw pointer `p`.
++fn read(d: int, p: int) -> Ins { Ins.CallRt(r(d), "c_read", [r(p)]) }
++
++/// `b` through the memory pass beside `others`, as what happens to register `owner`: every read through a raw pointer, every count it
++/// takes or gives up, and every call it is handed to.
++fn told(b: Body, owner: int, others: List<Body> = []) -> string {
++    let l = memory(
++        Lowered {
++            fns: [b].concat(others),
++            entry: body([], [], 0) with { name: "main" },
++            externs: [],
++            statics: [],
++        },
++    )
++    [said(i, r(owner)) for i in l.fns[0].ins].filter(!it.is_empty()).join(" ")
++}
++
++fn said(i: Ins, owner: Reg) -> string {
++    match i {
++        .CallRt(_, callee, _) -> if callee == "c_read" { "read" } else { "" },
++        .Release(rs) -> if rs.contains(owner) { "free" } else { "" },
++        .Retain(x) -> if x == owner { "hold" } else { "" },
++        .CallRtVoid(callee, args) -> if args.contains(owner) && callee.ends_with("_moved") { "moved" } else { "" },
++        rest -> "",
++    }
++}
++
++spec "rides — an owner stands while what carries a raw pointer out of it is read" {
++    then "read where it lies" {
++        same(told(body([TEXT, BARE, WORD], lent(0, 1).concat([read(2, 1)]), 0), 0), "read free")
++    }
++    then "packed, and read out of the pack" {
++        let ins = lent(0, 1)
++            .concat(
++                [
++                    Ins.ConstInt(r(2), 4),
++                    Ins.Pack(r(3), [r(1), r(2)]),
++                    Ins.Extract(r(4), r(3), 0),
++                    read(5, 4),
++                ],
++            )
++        same(told(body([TEXT, BARE, WORD, PAIR, BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "stored in a box, and read out of it" {
++        let ins = [Ins.CallRt(r(2), "avra_array_sized", [])]
++            .concat(lent(0, 1))
++            .concat(
++                [
++                    Ins.CallRtVoid("avra_array_push", [r(2), r(1)]),
++                    Ins.ConstInt(r(3), 0),
++                    Ins.CallRt(r(4), "avra_array_get", [r(2), r(3)]),
++                    read(5, 4),
++                ],
++            )
++        same(told(body([TEXT, BARE, RECORD, WORD, BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "carried as an enum's word" {
++        let ins = lent(0, 1)
++            .concat(
++                [
++                    Ins.ConstInt(r(2), 0),
++                    Ins.Pack(r(3), [r(2), r(1)]),
++                    Ins.Extract(r(4), r(3), 1),
++                    read(5, 4),
++                ],
++            )
++        same(told(body([TEXT, BARE, WORD, Layout.Tagged(0), BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "captured by a closure called after" {
++        let ins = lent(0, 1)
++            .concat(
++                [
++                    Ins.CallRt(r(2), "avra_array_sized", []),
++                    Ins.CallRtVoid("avra_array_push", [r(2), r(1)]),
++                    Ins.FnAddr(r(3), "g"),
++                    Ins.CallPtr(r(4), r(3), [r(2)]),
++                    Ins.CallRt(r(5), "c_read", [r(4)]),
++                ],
++            )
++        same(
++            told(body([TEXT, BARE, Layout.Boxed(BoxKind.Closure), WORD, WORD, WORD], ins, 0), 0),
++            "free read",
++        )
++    }
++    then "stored in a cell, and loaded" {
++        let ins = [Ins.Alloca(r(2))]
++            .concat(lent(0, 1))
++            .concat([Ins.Store(r(2), r(1)), Ins.Load(r(3), r(2)), read(4, 3)])
++        same(told(body([TEXT, BARE, BARE, BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "a region's answer, whichever arm it came from" {
++        let ins = [
++            Ins.CallRt(r(0), "avra_array_sized", []),
++            Ins.CallRt(r(1), "avra_array_sized", []),
++            Ins.ConstBool(r(2), true),
++        ]
++            .concat(
++                [
++                    Ins.IfStart(r(2)),
++                    Ins.CallRt(r(3), "c_base", [r(0)]),
++                    Ins.ArmEnd(r(3)),
++                    Ins.CallRt(r(4), "c_base", [r(1)]),
++                    Ins.RegionEnd(r(5), r(4)),
++                    read(6, 5),
++                ],
++            )
++        let b = body([TEXT, TEXT, Layout.Truth, BARE, BARE, BARE, WORD], ins, 0)
++        same("${told(b, 0)}; ${told(b, 1)}", "read free; read free")
++    }
++}
++
++spec "rides — attacked" {
++    then "two steps out: a pack in a box in a box, read back through both" {
++        let ins = [
++            Ins.CallRt(r(2), "avra_array_sized", []),
++            Ins.CallRt(r(3), "avra_array_sized", []),
++        ]
++            .concat(lent(0, 1))
++            .concat(
++                [
++                    Ins.CallRtVoid("avra_array_push", [r(2), r(1)]),
++                    Ins.CallRtVoid("avra_array_push", [r(3), r(2)]),
++                    Ins.ConstInt(r(4), 0),
++                    Ins.CallRt(r(5), "avra_array_get", [r(3), r(4)]),
++                    Ins.CallRt(r(6), "avra_array_get", [r(5), r(4)]),
++                    read(7, 6),
++                ],
++            )
++        same(
++            told(body([TEXT, BARE, RECORD, LIST, WORD, RECORD, BARE, WORD], ins, 0), 0),
++            "read free",
++        )
++    }
++    then "written into a box read out of a cell, and read through the cell again" {
++        let ins = [
++            Ins.CallRt(r(2), "avra_array_sized", []),
++            Ins.Alloca(r(3)),
++            Ins.Store(r(3), r(2)),
++        ]
++            .concat(lent(0, 1))
++            .concat(
++                [
++                    Ins.CallRt(r(4), "avra_cell_thawed", [r(3)]),
++                    Ins.CallRtVoid("avra_array_push", [r(4), r(1)]),
++                    Ins.Load(r(5), r(3)),
++                    Ins.ConstInt(r(6), 0),
++                    Ins.CallRt(r(7), "avra_array_get", [r(5), r(6)]),
++                    read(8, 7),
++                ],
++            )
++        same(
++            told(body([TEXT, BARE, LIST, LIST, LIST, LIST, WORD, BARE, WORD], ins, 0), 0),
++            "read free",
++        )
++    }
++    then "a fn's answer rides what the fn was handed" {
++        let ins = [
++            Ins.CallRt(r(0), "avra_array_sized", []),
++            Ins.Call(r(1), "g", [r(0)]),
++            read(2, 1),
++        ]
++        same(told(body([TEXT, BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "a callee that keeps the pointer in a box it was handed too" {
++        let ins = [Ins.CallRt(r(2), "avra_array_sized", [])]
++            .concat(lent(0, 1))
++            .concat(
++                [
++                    Ins.Call(r(3), "g", [r(2), r(1)]),
++                    Ins.ConstInt(r(4), 0),
++                    Ins.CallRt(r(5), "avra_array_get", [r(2), r(4)]),
++                    read(6, 5),
++                ],
++            )
++        same(told(body([TEXT, BARE, LIST, Layout.Void, WORD, BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "an owner is not moved into a box while its pointer is read after" {
++        let ins = [Ins.CallRt(r(2), "avra_array_sized", [])]
++            .concat(lent(0, 1))
++            .concat(
++                [
++                    Ins.CallRtVoid("avra_array_push", [r(2), r(0)]),
++                    Ins.CallRtVoid("avra_cell_release", [r(2)]),
++                    read(3, 1),
++                ],
++            )
++        same(told(body([TEXT, BARE, LIST, WORD], ins, 0), 0), "read free")
++    }
++    then "an owner is not handed to a seat that consumes it while its pointer is read after" {
++        let g = body([TEXT], [], 1) with { name: "g", marks: [SeatMark { mutable: false, settled: false, consumed: true }] }
++        let ins = lent(0, 1).concat([Ins.Call(r(2), "g", [r(0)]), read(3, 1)])
++        same(told(body([TEXT, BARE, Layout.Void, WORD], ins, 0), 0, [g]), "hold read free")
++    }
++    then "an owner borrowed from a cell takes its own count where the cell is filled anew before the read" {
++        let ins = [
++            Ins.CallRt(r(0), "avra_array_sized", []),
++            Ins.Alloca(r(1)),
++            Ins.Store(r(1), r(0)),
++            Ins.Load(r(2), r(1)),
++            Ins.CallRt(r(3), "c_base", [r(2)]),
++            Ins.CallRt(r(4), "avra_array_sized", []),
++            Ins.Store(r(1), r(4)),
++            read(5, 3),
++        ]
++        same(told(body([TEXT, TEXT, TEXT, BARE, TEXT, WORD], ins, 0), 2), "hold read free")
++    }
++    then "a cell filled in a loop and read at its next turn" {
++        let ins = [Ins.Alloca(r(2))]
++            .concat(lent(0, 1))
++            .concat(
++                [
++                    Ins.LoopStart,
++                    Ins.ConstBool(r(3), true),
++                    Ins.LoopCond(r(3)),
++                    Ins.Load(r(4), r(2)),
++                    read(5, 4),
++                    Ins.Store(r(2), r(1)),
++                    Ins.LoopEnd,
++                ],
++            )
++        same(told(body([TEXT, BARE, BARE, Layout.Truth, BARE, WORD], ins, 0), 0), "read free")
++    }
++    then "a count read as a word, and a pointer to no box, keep nothing longer" {
++        let ins = [
++            Ins.CallRt(r(0), "avra_array_sized", []),
++            Ins.CallRt(r(1), "avra_array_len", [r(0)]),
++        ]
++            .concat(
++                [
++                    Ins.CallRt(r(2), "c_made", []),
++                    Ins.ConstInt(r(6), 1),
++                    Ins.Pack(r(3), [r(2), r(6)]),
++                    Ins.Extract(r(4), r(3), 0),
++                    read(5, 4),
++                ],
++            )
++        same(told(body([TEXT, WORD, BARE, PAIR, BARE, WORD, WORD], ins, 0), 0), "free read")
++    }
++}

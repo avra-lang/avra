@@ -1,0 +1,1 @@
+for s in ${LIST:-compaction left answering engine strangers laid answers cycle least listing marks places ran relations rows saved}; do echo "== $s"; SPECS=src/tests/${s}_spec.av sh ~/.avra/meta-lane/${WHICH:-spec7a}.sh 2>&1 | grep -v '^avra2: [0-9]' | cut -c1-240 | tail -${N:-14}; done

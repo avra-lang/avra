@@ -1,0 +1,78 @@
+diff --git a/packages/std-avra/src/avra.av b/packages/std-avra/src/avra.av
+index 5dbb2686af..3f0694c4d1 100644
+--- a/packages/std-avra/src/avra.av
++++ b/packages/std-avra/src/avra.av
+@@ -756,7 +756,7 @@ export syntax Avra {
+     }
+     /// An arm: patterns over a value, and what it answers where one takes it, always written: a brace holding a value
+     /// with no `->` after it is a block. Or a hole its arms fill.
+-    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* ("if" guard:expr)? "->" body:expr | hole }, runs: ["body"], scope: true, lowers: [lower { armed(pattern, guard, body) }] }
++    rule arm { plays: ["HoleSeat.Arm"], shape: shape { pattern ("or" pattern)* ("if" guard:expr)? "->" body:expr | hole }, runs: ["body"], scope: true, lowers: [lower { armed(pattern, guard, body) when body }] }
+     rule either { plays: [ALTERNATIVES_ROLE], shape: shape { pattern ("or" pattern)* }, types: [constraint { pattern = it }], lowers: [lower { either_taken(pattern) }] }
+     rule pattern { plays: ["HoleSeat.Name", "HoleSeat.Expression"], shape: shape { "." variant:word ("(" (either | soft | record_pattern) % ","? ")")? ("as" member:ident)? | hole "?"? | matched:quote_ | list_pattern | bound:name present:"?"? | number | text | any:"_" | none:"null" | yes:"true" | no:"false" }, defines: ["bound", "soft", "matched", "member"], types: PATTERN, lowers: PATTERN_TESTS }
+     // A test word before a text and a block is a call of what the file reads as that word: its `block`, handed the text and
+diff --git a/packages/std-avra/src/coverage.av b/packages/std-avra/src/coverage.av
+index fbb00cd51e..2dce2b2e7b 100644
+--- a/packages/std-avra/src/coverage.av
++++ b/packages/std-avra/src/coverage.av
+@@ -148,8 +148,9 @@ impl AvraCovering {
+         [CoverArm { pat: self.alternatives(a.pattern(), ty)?, guarded: a.guard() != null } for a in arms]
+     }
+ 
+-    /// The patterns `ps`, any of which an arm takes.
++    /// The patterns `ps`, any of which an arm takes; null where it holds none, as a hole standing for arms.
+     fn alternatives(ps: List<AvraPattern>, ty: int) -> CoverPat? {
++        if ps.is_empty() { return null }
+         let read = [self.pat_of(p, ty)? for p in ps]
+         if read.length == 1 { read[0] } else { CoverPat.Or(read) }
+     }
+diff --git a/packages/std-avra/src/tests/lowers_spec.av b/packages/std-avra/src/tests/lowers_spec.av
+index d23bb98940..b245ae6629 100644
+--- a/packages/std-avra/src/tests/lowers_spec.av
++++ b/packages/std-avra/src/tests/lowers_spec.av
+@@ -719,6 +719,45 @@ spec "lowers — catch" {
+             "r0 = 1; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = 0; r9 = r7 == r8; if r9; r10 = true; r11 = 1; arm r11; r12 = 1; r13 = r7 == r12; if r13; r14 = true; r15 = 2; arm r15; r16 = \"no arm of this `match` takes its value\"; rt avra_trap(r16); r17 = 0; r18 = end r17; r19 = end r18; r20 = end r19",
+         )
+     }
++    then "a block that holds one value, a name among them, answers it as the value alone does" {
++        let caught = (body: string) -> lowering_refused(
++            "let w = \"\"\nlet r: Result<string, string> = .Err(\"x\")\nlet n = r catch ${body}",
++        )
++        let answered = (body: string) -> intrinsics_of(
++            "let w = 7\nlet r: Result<int, string> = .Err(\"x\")\nlet n = r catch ${body}",
++        )
++            .contains("rt avra_trap")
++        all_of(
++            [
++                same(
++                    [
++                        "w",
++                        "{ w }",
++                        "{ \"a\" }",
++                        "{\n    let y = w\n    y\n}",
++                        "e -> e",
++                        "{\n    e -> e\n}",
++                    ]
++                        .map(caught)
++                        .join("|"),
++                    "|||||",
++                ),
++                same(
++                    ["{ w }", "{ 7 }", "{\n    e -> 7\n}"].map(answered).map("${it}").join(" "),
++                    "false false true",
++                ),
++            ],
++        )
++    }
++    then "an arm with no body is refused where it stands, whatever its pattern" {
++        let matched = (arms: string) -> lowering_refused(
++            "let n = 1\nlet w = 2\nlet x: int = match n { ${arms} }",
++        ) == ""
++        same(
++            ["w", "_", "1", "1 -> 2, w", "w -> 3"].map(matched).map("${it}").join(" "),
++            "false false false false true",
++        )
++    }
+     then "a pattern takes the failure, binding what it names" {
+         same(
+             intrinsics_of("let r: Result<int, string> = .Err(\"x\")\nlet n = r catch e -> e.length"),

@@ -1,0 +1,226 @@
+diff --git a/packages/std-avra/src/lowers.av b/packages/std-avra/src/lowers.av
+index e628dfd3e2..bf3f95994f 100644
+--- a/packages/std-avra/src/lowers.av
++++ b/packages/std-avra/src/lowers.av
+@@ -900,10 +900,10 @@ impl AvraLowering {
+         null
+     }
+ 
+-    /// `t` refused at node `e` as having no layout — as naming no type where a head of it is declared nowhere read;
+-    /// nothing said where `t` is a refused value's, said where it was refused.
++    /// `t` refused at node `e` as having no layout — as naming no type where a head of it is declared nowhere read. A
++    /// refused value's, or one of a type whose file could not be read, follows what refused that: no code is made around it.
+     fn unlaid_at(e: int, t: SyntaxType) -> Reg? {
+-        if t.refused() { return null }
++        if t.refused() || t.heads().any((h) -> self.declared.any(h, it.hidden)) { return self.refuse(e, refused_value()) }
+         let unseen? = t.heads().find((h) -> !self.sees_type(h)) else { return self.refuse(e, unlaid(t)) }
+         self.refuse(e, unseen_type(unseen.name()))
+     }
+@@ -930,6 +930,13 @@ impl AvraLowering {
+         l
+     }
+ 
++    /// The layout node `e` answers in: nothing where its type is nothing's, and where it is a refused value's, refused.
++    fn answered_in(e: int) -> Layout {
++        let t = self.type_of(e)
++        if t.refused() { let _ = self.unlaid_at(e, t) }
++        self.layout_of(e) ?? Layout.Void
++    }
++
+     /// The cell of the `mut` binding the target `t` names: none where `t` is no bare name of one.
+     fn cell_named(t: int) -> Reg? {
+         let d? = self.read_in(t) else { return null }
+@@ -4222,7 +4229,7 @@ fn seat(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+ fn branch(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let cond? = cx.operand(e, args[0]) else { return null }
+     let other = if cx.nodes(args[2]).is_empty() { args[3] } else { args[2] }
+-    let l = if cx.nodes(other).is_empty() { Layout.Void } else { cx.layout_of(e) ?? Layout.Void }
++    let l = if cx.nodes(other).is_empty() { Layout.Void } else { cx.answered_in(e) }
+     cx.chosen(l, cond, (x) -> x.arm(args[1], l, x.type_of(e)), (x) -> x.arm(other, l, x.type_of(e)))
+ }
+ 
+@@ -5712,6 +5719,14 @@ fn unread_call(name: string) -> AvraVoice {
+     }
+ }
+ 
++/// A value whose type is not known: what refused it is said where it stands, and this only where nothing is.
++fn refused_value() -> AvraVoice {
++    AvraVoice {
++        said: "defect: this value's type is not known, and nothing says why",
++        cause: AvraCause.Follows,
++    }
++}
++
+ /// A call the resolution reaches as a declared fn has that fn's signature.
+ fn unsigned(name: string) -> AvraVoice {
+     AvraVoice {
+@@ -6133,7 +6148,7 @@ type AvraScrutinee = { value: Reg, binds: bool, after: List<int>, answer: Layout
+ @rows("avra_trap")
+ fn matched(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+     let v? = cx.operand(e, args[0]) else { return null }
+-    cx.arm_after(v, cx.arms_in(args[1]), cx.layout_of(e) ?? Layout.Void, cx.type_of(e))
++    cx.arm_after(v, cx.arms_in(args[1]), cx.answered_in(e), cx.type_of(e))
+ }
+ 
+ /// A value asked `is` a pattern: whether the pattern takes it, binding nothing.
+@@ -8277,7 +8292,7 @@ impl AvraLowering {
+ /// holding answering nothing, which only a `when` answering nothing may: one that answers a value ends in `_`.
+ @lowering
+ fn chose(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+-    let l = cx.layout_of(e) ?? Layout.Void
++    let l = cx.answered_in(e)
+     let last = cx.nodes(args[0]).last()
+     let open = last == null || AvraWhen_arm { tree: cx.file.meant.tree, at: last! }.test() != null
+     if open && !(l is .Void) { return cx.refuse(e, unexhausted_when()) }
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index 204f11eede..ff018b3c35 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -1739,11 +1739,13 @@ impl AvraPackage {
+                         self
+                             .laws_placed()
+                             .concat(
+-                                packages_in(work.homes.get())
++                                work
++                                    .packages()
+                                     .flat_map((p) -> AvraPackage { name: p }.unread_placed()),
+                             )
+                             .filter(
+                                 (s) -> own.contains(s.file) ||
++                                    s.file.torn() ||
+                                     work.reaches(first.lowered, self.in_package(entry), s),
+                             ),
+                     )
+@@ -2474,6 +2476,9 @@ fn defined_twice(symbol: string, file: AvraSourceFile) -> AvraVoice {
+ impl AvraPackageFile {
+     /// Its text: as written, or as its file's annotations make it; none where it cannot be read.
+     fn text() -> string? { AvraPackage { name: self.package }.text_of(self.file) }
++
++    /// Whether it did not read whole, so what it declares is not known.
++    fn torn() -> bool { AvraPackage { name: self.package }.surface(self.file).torn }
+ }
+ 
+ /// A refusal standing in a file rather than at a place in it.
+@@ -2499,6 +2504,18 @@ type AvraWork = {
+ }
+ 
+ impl AvraWork {
++    /// The packages this program reaches: each a file of it stands in, and each such a file takes a name of — which holds
++    /// none of it where the name was never known.
++    fn packages() -> List<string> {
++        let homes = self.homes.get()
++        packages_in(homes)
++            .concat(
++                [p for of in packages_in(homes) for p in AvraPackage { name: of }
++                    .packages_imported(homes.filter(it.package == of).map(it.file))],
++            )
++            .distinct()
++    }
++
+     /// The definition the symbol `asked` asks, and over which instance — none where it is barred, asked before, or
+     /// answered by none. A symbol is answered by the package that declares it, then the prelude; two in one file are the
+     /// declaration law's to refuse, and the first answers. A seat's default is asked as the fn whose seat it is, lowered beside it.
+diff --git a/packages/std-avra/src/reached.av b/packages/std-avra/src/reached.av
+index f90c2368a3..e27226777c 100644
+--- a/packages/std-avra/src/reached.av
++++ b/packages/std-avra/src/reached.av
+@@ -338,9 +338,11 @@ impl AvraPackage {
+     }
+ 
+     /// Whether `s` is a word on the program at `path`, which reaches `r`: said of its own source, in a file it reaches, or
+-    /// at a fn it leaves to the host, whose symbol is the whole link's. A file it never reaches says nothing here.
++    /// at a fn it leaves to the host, whose symbol is the whole link's. A file of a package it reaches that did not read whole
++    /// says so too: what it declares is not known, and a package's impls are read wherever they stand. Any other file it
++    /// never reaches says nothing here.
+     fn weighs(path: string, r: AvraReached, s: AvraPlacedSaid) -> bool {
+-        if r.files.contains(s.file) { return true }
++        if r.files.contains(s.file) || s.file.torn() { return true }
+         if s.file.package == self.name &&
+             self.own_sources(AvraSourceFile.Written(path)).contains(s.file.file) { return true }
+         let item? = said_item(s) else { return false }
+diff --git a/packages/std-avra/src/tests/program_adversarial_spec.av b/packages/std-avra/src/tests/program_adversarial_spec.av
+index def910e26b..1053c95d5e 100644
+--- a/packages/std-avra/src/tests/program_adversarial_spec.av
++++ b/packages/std-avra/src/tests/program_adversarial_spec.av
+@@ -497,6 +497,81 @@ spec "program — its own source, reached or not" {
+     }
+ }
+ 
++/// What the program is refused for whose entry takes `num` of the file `lib` of the package `home` and gives it to a name.
++fn refused_for(home: string, lib: string) -> List<string> {
++    real_prelude_listed()
++    let entry = [
++        "src/main.av",
++        "use ${if home == P.name { "" } else { "${home}." }}lib.{num}\n\nlet v = num()\n",
++    ]
++    let written = ["src/lib.av", lib]
++    let beside = home != P.name
++    if beside { beside_listed(home, written) }
++    P.program_refused(listed_from(if beside { entry } else { written.concat(entry) }).last()!)
++}
++
++/// What each stage refuses of a file declaring `num`, and what is then said: a name kept by the language, one nothing
++/// closes, a name nothing defines, one a body never sees, and two types that cannot be one.
++const REFUSED_FILES: Map<string, string> = {
++    "cannot stand as a name": "export fn num() -> int {\n    let table = 3\n    table\n}\n",
++    "expected": "export fn num() -> int { 3 }\n}\n",
++    "`nope` is not defined": "export fn num() -> int { nope }\n",
++    "a fn body sees declarations": "let top = 3\n\nexport fn num() -> int { top }\n",
++    "cannot be one": "export fn num() -> int { \"a\" }\n",
++}
++
++spec "program — a file it reaches that is refused" {
++    then "says so at every stage, whichever package the file is of" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        same(
++            [r for home in [P.name, "@q.dep", "@std.dep"] for words, lib in REFUSED_FILES for said in [refused_for(home, lib)] for r in ["${home}, ${words}: ${said.join(" / ")}"] if !said.any(it.contains(words))]
++                .join("\n"),
++            "",
++        )
++    }
++    then "so does a file of a package it reaches whose items cannot be told apart, though nothing reaches that file" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        real_prelude_listed()
++        beside_listed(
++            "@q.dep",
++            [
++                "src/lib.av",
++                "export fn f() -> int { 1 }\n",
++                "src/torn.av",
++                "fn g() -> int { 1 }\n}\n",
++            ],
++        )
++        let entry = listed_from(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]).last()!
++        same("${P.program_refused(entry).filter(it.contains("src/torn.av")).length}", "1")
++    }
++    then "a body that does not read, in a file it reaches and an item it never asks, refuses it nothing" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        real_prelude_listed()
++        beside_listed(
++            "@q.dep",
++            [
++                "src/lib.av",
++                "export fn f() -> int { 1 }\n\nfn g() -> int {\n    let table = 3\n    table\n}\n",
++            ],
++        )
++        let entry = listed_from(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]).last()!
++        same(P.program_refused(entry).join(" / "), "")
++    }
++    then "no code is made around a value whose type is not known, whatever is said elsewhere" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        let entry = listed_from(
++            [
++                "src/lib.av",
++                "export fn num() -> int { 3 }\n}\n",
++                "src/main.av",
++                "use lib.{num}\n\nlet v = num()\n",
++            ],
++        )
++            .last()!
++        same("${P.entry_piece(entry).lowered.refused.length}", "1")
++    }
++}
++
+ spec "program — a record read through a module it never imports" {
+     then "a field after one of a record of no fields reads where the fields before it end" {
+         ctx engine = Engine.opened(memory_store(), definitions())

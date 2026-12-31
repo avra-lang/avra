@@ -1,0 +1,2 @@
+# LLVM's CPU for 2,997 of the compiler's modules, and for one of each shape, under each rule for the leaves
+cd $HOME/.avra/work-lane/obj; for d in self self.first; do echo "== $d"; for r in "hot.bc -1" "small.bc -1" "fast.bc -1" "reads.bc -1" "small.bc 0" "reads.bc 0" "none -1"; do set -- $r; ./fpolicy $d 99999 $1 $2 2 0 1 | cut -c1-260 || { echo "WRONG $r"; exit 1; }; done; done; echo LEAVES DONE

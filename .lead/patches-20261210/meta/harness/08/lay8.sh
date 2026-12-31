@@ -1,0 +1,3 @@
+# the store's C with its bounds made small, so each is crossed often
+sed -e 's/COPY_MOST = (int64_t)256 << 20, SMALL = (int64_t)4 << 20/COPY_MOST = 60000, SMALL = 1500/' -e 's/RECORDS_AT_ONCE = 400000, TIER_MOST = 48 << 20/RECORDS_AT_ONCE = 300, TIER_MOST = 1 << 16/' -e 's/RECORDS_MOST = 512, SEGMENTS_MOST = 32/RECORDS_MOST = 64, SEGMENTS_MOST = 6/' -e 's/COPIES_AT = 4 << 20/COPIES_AT = 2000/' -e 's/enum { WINDOW = 1 << 20 }/enum { WINDOW = 200 }/' ${C:-$HOME/.avra/meta-lane/t8/packages/std-engine/src/c/std_engine_store.c} > small8.c; grep -cE 'COPY_MOST = 60000|RECORDS_AT_ONCE = 300|RECORDS_MOST = 64|COPIES_AT = 2000|WINDOW = 200' small8.c
+sed 's#"/Users.*std_engine_store.c"#"small8.c"#' h.h > h8.h

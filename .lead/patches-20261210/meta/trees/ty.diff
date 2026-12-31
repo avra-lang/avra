@@ -1,0 +1,3700 @@
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/c/std_engine.c b/ty/packages/std-engine/src/c/std_engine.c
+index b22ea23..6a62546 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/c/std_engine.c
++++ b/ty/packages/std-engine/src/c/std_engine.c
+@@ -5,6 +5,7 @@
+    slot naming it points back at the one copy. */
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <stdio.h>
+ #include <string.h>
+ 
+ enum { INLINE = 0, NODE = 1, ABSENT = 2 };
+@@ -37,6 +38,9 @@ typedef struct {
+     int64_t ncount, ncap;
+     int64_t* keys;
+     int64_t klen, kcap;
++    /* The node census, where it is on: each node written, by where it starts. */
++    struct Censused* censused;
++    int64_t ccount, ccap;
+ } Writer;
+ 
+ static void room(Writer* w, int64_t more) {
+@@ -161,6 +165,7 @@ static void writer_gone(Writer* w) {
+     free(w->kind);
+     free(w->nodes);
+     free(w->keys);
++    free(w->censused);
+     free(w);
+ }
+ 
+@@ -215,6 +220,7 @@ void avra_engine_octets_pushed(void* p, const uint8_t* b, int64_t n) {
+     if (n > 0) memcpy(w->buf + w->len, b, (size_t)n);
+     memset(w->buf + w->len + n, 0, (size_t)(padded - n));
+     w->len += padded;
++    if (censusing()) node_censused(w, at, w->len - at, hashed(lead, 2, b, n), 0, 0, 0);
+     pushed(w, NODE, at);
+ }
+ 
+@@ -235,6 +241,7 @@ int64_t avra_engine_node(void* p, int64_t headed, int64_t header, int64_t n) {
+     /* A node of nothing still takes a word: a pointer to a node is never 0, which is absence, nor its own slot. */
+     if (!headed && n == 0) put(w, 0);
+     for (int64_t i = w->sp - n; i < w->sp; i++) slot(w, i);
++    if (censusing()) node_censused(w, at, w->len - at, hashed(lead, 3, NULL, 0), w->sp - n, n, 1);
+     w->sp -= n;
+     pushed(w, NODE, at);
+     return 0;
+@@ -284,6 +291,7 @@ int64_t avra_engine_packed(void* p, int64_t n) {
+     memset(out, 0, (size_t)padded);
+     for (int64_t i = 0; i < n; i++) memcpy(out + i * width, &v[i], (size_t)width);
+     w->len += padded;
++    if (censusing()) node_censused(w, at, w->len - at, hashed(v, n, NULL, 0) ^ (uint64_t)header, 0, 0, 0);
+     pushed(w, NODE, at);
+     return 0;
+ }
+@@ -318,6 +326,7 @@ int64_t avra_engine_finished(void* p) {
+     if (w->sp != 1) return -1;
+     if (w->kind[0] != NODE) avra_engine_node(w, 0, 0, 1);
+     slot(w, 0);
++    value_censused(w, w->word[0], w->len);
+     w->sp = 0;
+     return w->len;
+ }
+diff --git a/ty/packages/std-engine/src/c/std_engine.c.orig b/ty/packages/std-engine/src/c/std_engine.c.orig
+new file mode 100644
+index 0000000..b22ea23
+--- /dev/null
++++ b/ty/packages/std-engine/src/c/std_engine.c.orig
+@@ -0,0 +1,353 @@
++/* THE VALUE WRITER AND THE WORD READS of @std/engine. A value is written children first, in eight-octet
++   little-endian words: a pending slot is a word inline, a node written earlier, or absence, and a node takes
++   its slots off the pending stack in the order they were pushed. A NODE IS WRITTEN ONCE PER VALUE: one equal to
++   a node already written — the same octets, or the same header over the same slots — is that node, and every
++   slot naming it points back at the one copy. */
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { INLINE = 0, NODE = 1, ABSENT = 2 };
++
++/* What a node's key starts with: octets, a node of slots, or a packed list of words. */
++enum { KEY_OCTETS = 1, KEY_SLOTS = 2, KEY_PACKED = 3 };
++
++/* A packed list's header: its length below PACKED_AT, and above it the octets each item takes — one of
++   PACKED_WIDTHS. A header with nothing above PACKED_AT heads a list of one word each. The one definition: the
++   reader asks it (avra_engine_packed_width, avra_engine_packed_count). */
++#define PACKED_AT 56
++enum { PACKED_WIDEST = 4 };
++static const int64_t PACKED_WIDTHS[] = {1, 2, PACKED_WIDEST};
++_Static_assert(((int64_t)PACKED_WIDEST << PACKED_AT) >> PACKED_AT == PACKED_WIDEST, "the widest packed width fits above PACKED_AT");
++
++/* A node written: its hash, where it starts, and where its key lies among the keys. */
++typedef struct {
++    uint64_t hash;
++    int64_t at, key, keylen;
++} Written;
++
++typedef struct {
++    uint8_t* buf;
++    int64_t len, cap;
++    int64_t* word;
++    uint8_t* kind;
++    int64_t sp, scap;
++    /* Each node written, open-addressed by hash; each key what the node is made of, a child by where it starts. */
++    Written* nodes;
++    int64_t ncount, ncap;
++    int64_t* keys;
++    int64_t klen, kcap;
++} Writer;
++
++static void room(Writer* w, int64_t more) {
++    if (w->len + more <= w->cap) return;
++    int64_t cap = w->cap ? w->cap : 256;
++    while (cap < w->len + more) cap *= 2;
++    w->buf = realloc(w->buf, (size_t)cap);
++    w->cap = cap;
++}
++
++static void put(Writer* w, int64_t v) {
++    room(w, 8);
++    memcpy(w->buf + w->len, &v, 8);
++    w->len += 8;
++}
++
++static void pushed(Writer* w, uint8_t kind, int64_t v) {
++    if (w->sp == w->scap) {
++        w->scap = w->scap ? w->scap * 2 : 64;
++        w->word = realloc(w->word, (size_t)w->scap * sizeof(int64_t));
++        w->kind = realloc(w->kind, (size_t)w->scap);
++    }
++    w->word[w->sp] = v;
++    w->kind[w->sp] = kind;
++    w->sp++;
++}
++
++/* The slot for pending entry `i`, written at the writer's end. */
++static void slot(Writer* w, int64_t i) {
++    int64_t at = w->len;
++    switch (w->kind[i]) {
++        case NODE: put(w, at - w->word[i]); break;
++        case ABSENT: put(w, 0); break;
++        default: put(w, w->word[i]);
++    }
++}
++
++static uint64_t mixed(uint64_t h, uint64_t v) {
++    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++    return h * 0xff51afd7ed558ccdull;
++}
++
++/* Room for `n` more words of key. */
++static void key_room(Writer* w, int64_t n) {
++    if (w->klen + n <= w->kcap) return;
++    int64_t cap = w->kcap ? w->kcap : 256;
++    while (cap < w->klen + n) cap *= 2;
++    w->keys = realloc(w->keys, (size_t)cap * sizeof(int64_t));
++    w->kcap = cap;
++}
++
++/* The key of a node of the top `n` pending entries, after `lead` words, laid past the keys filed: its length. */
++static int64_t slots_keyed(Writer* w, const int64_t* lead, int64_t leads, int64_t n) {
++    key_room(w, leads + 2 * n);
++    int64_t* k = w->keys + w->klen;
++    memcpy(k, lead, (size_t)leads * sizeof(int64_t));
++    for (int64_t i = 0; i < n; i++) {
++        int64_t e = w->sp - n + i;
++        k[leads + 2 * i] = w->kind[e];
++        k[leads + 2 * i + 1] = w->kind[e] == ABSENT ? 0 : w->word[e];
++    }
++    return leads + 2 * n;
++}
++
++static uint64_t hashed(const int64_t* k, int64_t n, const uint8_t* octets, int64_t octet_n) {
++    uint64_t h = 0;
++    for (int64_t i = 0; i < n; i++) h = mixed(h, (uint64_t)k[i]);
++    int64_t i = 0;
++    for (; i + 8 <= octet_n; i += 8) {
++        uint64_t v;
++        memcpy(&v, octets + i, 8);
++        h = mixed(h, v);
++    }
++    if (i < octet_n) {
++        uint64_t v = 0;
++        memcpy(&v, octets + i, (size_t)(octet_n - i));
++        h = mixed(h, v ^ ((uint64_t)(octet_n - i) << 56));
++    }
++    return h;
++}
++
++/* The table slot a hash starts probing at: its high bits, which every bit of what was hashed reaches. */
++static int64_t first_slot(uint64_t h, int64_t cap) { return (int64_t)((h ^ (h >> 32)) & (uint64_t)(cap - 1)); }
++
++static void grown(Writer* w) {
++    int64_t cap = w->ncap ? w->ncap * 2 : 64;
++    Written* nodes = calloc((size_t)cap, sizeof(Written));
++    for (int64_t i = 0; i < w->ncap; i++) {
++        if (w->nodes[i].keylen == 0) continue;
++        int64_t j = first_slot(w->nodes[i].hash, cap);
++        while (nodes[j].keylen) j = (j + 1) & (cap - 1);
++        nodes[j] = w->nodes[i];
++    }
++    free(w->nodes);
++    w->nodes = nodes;
++    w->ncap = cap;
++}
++
++/* Where a node equal to the one keyed by the `n` words past the keys filed was written — its octets, where it has
++   them, compared where they lie, past its length word — or -1 where none was: then the node about to be written at
++   `at` is filed under its key. */
++static int64_t written_before(Writer* w, int64_t n, int64_t at, const uint8_t* octets, int64_t octet_n) {
++    if ((w->ncount + 1) * 2 > w->ncap) grown(w);
++    const int64_t* key = w->keys + w->klen;
++    uint64_t h = hashed(key, n, octets, octet_n);
++    int64_t j = first_slot(h, w->ncap);
++    for (; w->nodes[j].keylen; j = (j + 1) & (w->ncap - 1)) {
++        Written* s = &w->nodes[j];
++        if (s->hash != h || s->keylen != n || memcmp(w->keys + s->key, key, (size_t)n * sizeof(int64_t)) != 0) continue;
++        if (octet_n > 0 && memcmp(w->buf + s->at + 8, octets, (size_t)octet_n) != 0) continue;
++        return s->at;
++    }
++    w->nodes[j] = (Written){ h, at, w->klen, n };
++    w->ncount++;
++    w->klen += n;
++    return -1;
++}
++
++static void writer_gone(Writer* w) {
++    free(w->buf);
++    free(w->word);
++    free(w->kind);
++    free(w->nodes);
++    free(w->keys);
++    free(w);
++}
++
++/* What a thread's last writer grew to is the next one's, up to SPARE_OCTETS of value and SPARE_NODES of table: most
++   values are a few words, and each would otherwise pay for every table anew. */
++enum { SPARE_OCTETS = 1 << 16, SPARE_NODES = 1 << 10 };
++static _Thread_local Writer* spare = NULL;
++
++void* avra_engine_writer(void) {
++    Writer* w = spare;
++    if (w == NULL) return calloc(1, sizeof(Writer));
++    spare = NULL;
++    return w;
++}
++
++void avra_engine_writer_free(void* p) {
++    Writer* w = p;
++    if (spare != NULL || w->cap > SPARE_OCTETS || w->kcap > SPARE_OCTETS / 8 || w->scap > SPARE_OCTETS / 8 || w->ncap > SPARE_NODES) {
++        writer_gone(w);
++        return;
++    }
++    if (w->ncount > 0) memset(w->nodes, 0, (size_t)w->ncap * sizeof(Written));
++    w->len = w->sp = w->ncount = w->klen = 0;
++    spare = w;
++}
++
++void avra_engine_word_pushed(void* w, int64_t v) { pushed(w, INLINE, v); }
++
++void avra_engine_float_pushed(void* w, double f) {
++    int64_t v;
++    memcpy(&v, &f, 8);
++    pushed(w, INLINE, v);
++}
++
++void avra_engine_absent_pushed(void* w) { pushed(w, ABSENT, 0); }
++
++/* A node of `n` octets: its length, then the octets, padded to a word — or the one already written. */
++void avra_engine_octets_pushed(void* p, const uint8_t* b, int64_t n) {
++    Writer* w = p;
++    int64_t at = w->len;
++    int64_t lead[2] = { KEY_OCTETS, n };
++    key_room(w, 2);
++    memcpy(w->keys + w->klen, lead, sizeof lead);
++    int64_t before = written_before(w, 2, at, b, n);
++    if (before >= 0) {
++        pushed(w, NODE, before);
++        return;
++    }
++    put(w, n);
++    int64_t padded = (n + 7) & ~(int64_t)7;
++    room(w, padded);
++    if (n > 0) memcpy(w->buf + w->len, b, (size_t)n);
++    memset(w->buf + w->len + n, 0, (size_t)(padded - n));
++    w->len += padded;
++    pushed(w, NODE, at);
++}
++
++/* A node of the top `n` pending slots, after a header word when `headed` — or the one already written. Answers -1
++   when fewer are pending. */
++int64_t avra_engine_node(void* p, int64_t headed, int64_t header, int64_t n) {
++    Writer* w = p;
++    if (n < 0 || n > w->sp) return -1;
++    int64_t at = w->len;
++    int64_t lead[3] = { KEY_SLOTS, headed ? 1 : 0, headed ? header : 0 };
++    int64_t before = written_before(w, slots_keyed(w, lead, 3, n), at, NULL, 0);
++    if (before >= 0) {
++        w->sp -= n;
++        pushed(w, NODE, before);
++        return 0;
++    }
++    if (headed) put(w, header);
++    /* A node of nothing still takes a word: a pointer to a node is never 0, which is absence, nor its own slot. */
++    if (!headed && n == 0) put(w, 0);
++    for (int64_t i = w->sp - n; i < w->sp; i++) slot(w, i);
++    w->sp -= n;
++    pushed(w, NODE, at);
++    return 0;
++}
++
++/* The octets each of `n` words takes at the narrowest width all of them fit, read back sign-extended. */
++static int64_t width_of(const int64_t* v, int64_t n) {
++    int64_t width = 1;
++    for (int64_t i = 0; i < n; i++) {
++        int64_t x = v[i];
++        if (x < -2147483648LL || x > 2147483647LL) return 8;
++        if ((x < -32768 || x > 32767) && width < 4) width = 4;
++        else if ((x < -128 || x > 127) && width < 2) width = 2;
++    }
++    return width;
++}
++
++/* A list of the top `n` pending slots, each a word: packed at the narrowest width every item fits — its header the
++   length, the width above PACKED_AT — or a list of one word each where none narrower fits. Answers -1 when fewer
++   are pending or one of them is no word. */
++int64_t avra_engine_packed(void* p, int64_t n) {
++    Writer* w = p;
++    if (n < 0 || n > w->sp) return -1;
++    for (int64_t i = w->sp - n; i < w->sp; i++) {
++        if (w->kind[i] != INLINE) return -1;
++    }
++    const int64_t* v = w->word + (w->sp - n);
++    int64_t width = n == 0 ? 8 : width_of(v, n);
++    if (width == 8) return avra_engine_node(p, 1, n, n);
++    int64_t header = n | (width << PACKED_AT);
++    int64_t at = w->len;
++    key_room(w, 2 + n);
++    w->keys[w->klen] = KEY_PACKED;
++    w->keys[w->klen + 1] = header;
++    memcpy(w->keys + w->klen + 2, v, (size_t)n * sizeof(int64_t));
++    int64_t before = written_before(w, 2 + n, at, NULL, 0);
++    w->sp -= n;
++    if (before >= 0) {
++        pushed(w, NODE, before);
++        return 0;
++    }
++    put(w, header);
++    int64_t octets = n * width;
++    int64_t padded = (octets + 7) & ~(int64_t)7;
++    room(w, padded);
++    uint8_t* out = w->buf + w->len;
++    memset(out, 0, (size_t)padded);
++    for (int64_t i = 0; i < n; i++) memcpy(out + i * width, &v[i], (size_t)width);
++    w->len += padded;
++    pushed(w, NODE, at);
++    return 0;
++}
++
++/* The octets each item of the list the header `head` heads takes: 0 for one word each, -1 for a width no packed list
++   is written at. */
++int64_t avra_engine_packed_width(int64_t head) {
++    int64_t width = head >> PACKED_AT;
++    if (width == 0) return 0;
++    for (size_t i = 0; i < sizeof PACKED_WIDTHS / sizeof *PACKED_WIDTHS; i++) {
++        if (PACKED_WIDTHS[i] == width) return width;
++    }
++    return -1;
++}
++
++/* How many items the list the header `head` heads holds. */
++int64_t avra_engine_packed_count(int64_t head) { return head & (((int64_t)1 << PACKED_AT) - 1); }
++
++/* The item at `at` of `b`, `width` octets little-endian, sign-extended; the caller has checked it lies inside. */
++int64_t avra_engine_packed_at(const uint8_t* b, int64_t at, int64_t width) {
++    switch (width) {
++        case 1: return (int8_t)b[at];
++        case 2: { int16_t v; memcpy(&v, b + at, 2); return v; }
++        case 4: { int32_t v; memcpy(&v, b + at, 4); return v; }
++        default: { int64_t v; memcpy(&v, b + at, 8); return v; }
++    }
++}
++
++/* The value closed: its root slot last. Answers its length, or -1 unless exactly one entry is pending. */
++int64_t avra_engine_finished(void* p) {
++    Writer* w = p;
++    if (w->sp != 1) return -1;
++    if (w->kind[0] != NODE) avra_engine_node(w, 0, 0, 1);
++    slot(w, 0);
++    w->sp = 0;
++    return w->len;
++}
++
++const void* avra_engine_written(void* p) { return ((Writer*)p)->buf; }
++
++/* The little-endian word at `at` of `b`; the caller has checked it lies inside. */
++int64_t avra_engine_word_at(const uint8_t* b, int64_t at) {
++    int64_t v;
++    memcpy(&v, b + at, 8);
++    return v;
++}
++
++double avra_engine_float_of(int64_t bits) {
++    double f;
++    memcpy(&f, &bits, 8);
++    return f;
++}
++
++/* The top pending slot made present: a word is boxed in a node of its own, a node stays as it is. */
++void avra_engine_present(void* p) {
++    Writer* w = p;
++    if (w->sp > 0 && w->kind[w->sp - 1] == INLINE) avra_engine_node(w, 0, 0, 1);
++}
++
++/* Where the octets of `b` start: a view's base, read while the view holds `b`. */
++const void* avra_engine_base(const void* b) { return b; }
++
++/* The address `at` octets past `base`. */
++const void* avra_engine_past(const uint8_t* base, int64_t at) { return base + at; }
++
++/* The little-endian word `at` octets past `base`; the caller has checked it lies inside. */
++int64_t avra_engine_word_of(const uint8_t* base, int64_t at) { return avra_engine_word_at(base, at); }
+diff --git a/ty/packages/std-engine/src/c/std_engine.c.rej b/ty/packages/std-engine/src/c/std_engine.c.rej
+new file mode 100644
+index 0000000..a850e92
+--- /dev/null
++++ b/ty/packages/std-engine/src/c/std_engine.c.rej
+@@ -0,0 +1,168 @@
++@@ -142,6 +146,167 @@
++     return -1;
++ }
++ 
+++/* ── THE NODE CENSUS (AVRA_ENGINE_NODES=1) ──
+++   What a cut of the nodes at least `CUTS[k]` octets into blobs of their own would make and save, said at exit for each
+++   question by its query: each node's size is the octets of everything it reaches counted as a tree, its identity a
+++   hash of its kind, its words and its children's identities; a cut node another value already held is octets no store
+++   writes again — the dedupe — counted at the largest such node, never again inside it. */
+++enum { CUT_SIZES = 7 };
+++/* How many slots a node's one header word can say which of point: past this, a node needs words of its own to say it. */
+++enum { WIDE_SLOTS = 56 };
+++static const int64_t CUTS[CUT_SIZES] = { 512, 1024, 2048, 4096, 8192, 16384, 65536 };
+++
+++struct Censused {
+++    int64_t at, size;
+++    uint64_t identity;
+++    int64_t saved[CUT_SIZES];
+++};
+++
+++typedef struct {
+++    char query[96];
+++    int64_t values, octets, nodes, slotted, wide, wide_words, cuts[CUT_SIZES], saved[CUT_SIZES];
+++} CensusRow;
+++
+++static int census_on = -1;
+++static void census_said(void);
+++static CensusRow* census_rows;
+++static int64_t census_count, census_room;
+++static char census_stack[64][96];
+++static int census_depth;
+++static uint64_t* census_seen;
+++static int64_t census_seen_count, census_seen_cap;
+++
+++static int censusing(void) {
+++    if (census_on < 0) {
+++        const char* on = getenv("AVRA_ENGINE_NODES");
+++        census_on = on && *on && strcmp(on, "0") != 0;
+++        if (census_on) atexit(census_said);
+++    }
+++    return census_on;
+++}
+++
+++/* The row of the question being worked out, where one is: "" outside every question. */
+++static CensusRow* census_row(void) {
+++    const char* q = census_depth > 0 ? census_stack[census_depth - 1] : "";
+++    for (int64_t i = 0; i < census_count; i++) if (strcmp(census_rows[i].query, q) == 0) return &census_rows[i];
+++    if (census_count == census_room) {
+++        census_room = census_room ? census_room * 2 : 64;
+++        census_rows = realloc(census_rows, (size_t)census_room * sizeof(CensusRow));
+++    }
+++    CensusRow* r = &census_rows[census_count++];
+++    memset(r, 0, sizeof *r);
+++    snprintf(r->query, sizeof r->query, "%s", q);
+++    return r;
+++}
+++
+++/* Whether a node of this identity was held before by any value this process wrote; it is held from now on. */
+++static int census_seen_before(uint64_t identity) {
+++    if (identity == 0) identity = 1;
+++    if ((census_seen_count + 1) * 2 > census_seen_cap) {
+++        int64_t cap = census_seen_cap ? census_seen_cap * 2 : 4096;
+++        uint64_t* grown = calloc((size_t)cap, sizeof(uint64_t));
+++        for (int64_t i = 0; i < census_seen_cap; i++) {
+++            if (!census_seen[i]) continue;
+++            int64_t j = (int64_t)(census_seen[i] & (uint64_t)(cap - 1));
+++            while (grown[j]) j = (j + 1) & (cap - 1);
+++            grown[j] = census_seen[i];
+++        }
+++        free(census_seen);
+++        census_seen = grown;
+++        census_seen_cap = cap;
+++    }
+++    int64_t j = (int64_t)(identity & (uint64_t)(census_seen_cap - 1));
+++    for (; census_seen[j]; j = (j + 1) & (census_seen_cap - 1)) if (census_seen[j] == identity) return 1;
+++    census_seen[j] = identity;
+++    census_seen_count++;
+++    return 0;
+++}
+++
+++/* The census row of the node written at `at`; null where none was. */
+++static struct Censused* censused_at(Writer* w, int64_t at) {
+++    int64_t low = 0, high = w->ccount;
+++    while (low < high) {
+++        int64_t mid = (low + high) / 2;
+++        if (w->censused[mid].at < at) low = mid + 1; else high = mid;
+++    }
+++    return low < w->ccount && w->censused[low].at == at ? &w->censused[low] : NULL;
+++}
+++
+++/* The node just written at `at`, `own` octets of its own, its identity begun as `identity`, over the `n` pending slots
+++   from `first` (none for octets or a packed list), taken into the census. */
+++static void node_censused(Writer* w, int64_t at, int64_t own, uint64_t identity, int64_t first, int64_t n, int slotted) {
+++    if (!censusing()) return;
+++    if (w->ccount == w->ccap) {
+++        w->ccap = w->ccap ? w->ccap * 2 : 256;
+++        w->censused = realloc(w->censused, (size_t)w->ccap * sizeof(struct Censused));
+++    }
+++    struct Censused c = { at, own, identity, { 0 } };
+++    int64_t inner[CUT_SIZES] = { 0 };
+++    for (int64_t i = first; i < first + n; i++) {
+++        c.identity = mixed(c.identity, w->kind[i]);
+++        struct Censused* child = w->kind[i] == NODE ? censused_at(w, w->word[i]) : NULL;
+++        if (!child) {
+++            c.identity = mixed(c.identity, (uint64_t)(w->kind[i] == ABSENT ? 0 : w->word[i]));
+++            continue;
+++        }
+++        c.identity = mixed(c.identity, child->identity);
+++        c.size += child->size;
+++        for (int k = 0; k < CUT_SIZES; k++) inner[k] += child->saved[k];
+++    }
+++    int held = c.size >= CUTS[0] && census_seen_before(c.identity);
+++    CensusRow* r = census_row();
+++    r->nodes++;
+++    if (slotted) {
+++        r->slotted++;
+++        if (n > WIDE_SLOTS) {
+++            r->wide++;
+++            r->wide_words += (n - WIDE_SLOTS + 63) / 64;
+++        }
+++    }
+++    for (int k = 0; k < CUT_SIZES; k++) {
+++        int cut = c.size >= CUTS[k];
+++        if (cut) r->cuts[k]++;
+++        c.saved[k] = cut && held ? c.size : inner[k];
+++    }
+++    w->censused[w->ccount++] = c;
+++}
+++
+++/* The value finished with its root at `at`, `octets` long, counted into the row of the question being worked out. */
+++static void value_censused(Writer* w, int64_t at, int64_t octets) {
+++    if (!censusing()) return;
+++    CensusRow* r = census_row();
+++    r->values++;
+++    r->octets += octets;
+++    struct Censused* root = censused_at(w, at);
+++    if (root) for (int k = 0; k < CUT_SIZES; k++) r->saved[k] += root->saved[k];
+++}
+++
+++/* The census said: a line a question — its values and octets, then at each cut size the blobs it would make and the
+++   octets no store writes again. */
+++static void census_said(void) {
+++    for (int64_t i = 0; i < census_count; i++) {
+++        CensusRow* r = &census_rows[i];
+++        fprintf(stderr, "Q nodes %s values %lld octets %lld nodes %lld slotted %lld wide %lld+%lld", r->query[0] ? r->query : "-",
+++                (long long)r->values, (long long)r->octets, (long long)r->nodes, (long long)r->slotted, (long long)r->wide,
+++                (long long)r->wide_words);
+++        for (int k = 0; k < CUT_SIZES; k++)
+++            fprintf(stderr, " %lld:%lld/%lld", (long long)CUTS[k], (long long)r->cuts[k], (long long)r->saved[k]);
+++        fprintf(stderr, "\n");
+++    }
+++}
+++
+++/* The question `query` begun: what the writer writes until it ends is its. */
+++void avra_engine_census_entered(const char* query) {
+++    if (!censusing()) return;
+++    if (census_depth < 64) snprintf(census_stack[census_depth], sizeof census_stack[0], "%s", query);
+++    census_depth++;
+++}
+++
+++/* The question begun last ended. */
+++void avra_engine_census_left(void) {
+++    if (census_depth > 0) census_depth--;
+++}
+++
++ void* avra_engine_writer(void) { return calloc(1, sizeof(Writer)); }
++ 
++ void avra_engine_writer_free(void* p) {
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/engine.av b/ty/packages/std-engine/src/engine.av
+index b296ccc..6794dc4 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/engine.av
++++ b/ty/packages/std-engine/src/engine.av
+@@ -1006,6 +1006,8 @@ fn cycle_defect(route: List<EngineQuestion>) {
+ fn unread_defect() { avra_trap("the engine kept bytes that do not read back as what was saved") }
+ 
+ extern fn avra_trap(message: string)
++extern fn avra_engine_census_entered(query: string)
++extern fn avra_engine_census_left()
+ 
+ /// What a run answered, what it read, the rows it wrote, and the blobs it kept.
+ type EngineRun = { bytes: Bytes, reads: List<EngineRead>, rows: List<EngineFact>, kept: List<EngineHash>, rests: int }
+@@ -1197,6 +1199,13 @@ fn traced() -> bool { trace_word() != TRACE_OFF }
+ /// The trace switch as this process reads it, once.
+ once fn trace_word() -> string { env(TRACE_SWITCH) ?? TRACE_OFF }
+ 
++/// Whether the node census is on: what each question's values would make and save cut into blobs of their own, said
++/// at exit (`AVRA_ENGINE_NODES=1`).
++fn nodes_censused() -> bool { env(NODES_SWITCH) ?? TRACE_OFF != TRACE_OFF }
++
++/// The variable that switches the node census on.
++export const NODES_SWITCH: string = "AVRA_ENGINE_NODES"
++
+ /// The variable that switches the trace on, and the value that holds it off: a process this one runs to make an answer is
+ /// handed it off, so what the answer says never depends on whether its maker was traced.
+ export const TRACE_SWITCH: string = "AVRA_ENGINE_TRACE"
+diff --git a/ty/packages/std-engine/src/engine.av.orig b/ty/packages/std-engine/src/engine.av.orig
+new file mode 100644
+index 0000000..b296ccc
+--- /dev/null
++++ b/ty/packages/std-engine/src/engine.av.orig
+@@ -0,0 +1,1204 @@
++//! THE ENGINE: a question is asked once, and its answer is kept by what it read. A question names its query, its
++//! code's hash and its arguments; asking one finds the newest of its traces whose every read still answers what it
++//! saw, and answers what that trace answered, running nothing. Only where none holds does it run, recording what it
++//! reads, and its new trace goes first. A read is checked by asking it in turn, so a read that ran again and answered
++//! the same still matches, and a revert finds the trace it left. A question asked again while it is worked out is a
++//! CYCLE: each question on it answers the cycle value it declares, whichever was asked first, or the cycle is a defect.
++use @std.engine.encoding.{EngineBroken, EngineView, Encoded, Saved, saved_at, viewed}
++use @std.engine.hash.{EngineHash, hash}
++use @std.engine.store.{EnginePath, EnginePlaced, EngineStore, memory_store}
++use @std.io.{env}
++use @std.process.spent.{ProcessSpent}
++
++/// A question: its query, the hash of its code — none where no compiler answered it, and then what it answers is
++/// never kept past this process — and its arguments' bytes.
++@Encoded
++export type EngineQuestion = { query: string, code: string?, arguments: Bytes }
++
++impl EngineQuestion {
++    /// What the question is known by in every process.
++    fn key() -> EngineHash { hash(self.saved()) }
++}
++
++/// How a query is answered: its name, its code's hash, whether it reads the world, how it runs, handed the engine asking
++/// and its arguments, and, for an input, the stamp of what it reads now: none where there is no telling; the pin it rests
++/// on, where it reads what is resolved by content (§22.6); and what it answers on a cycle — a question asked again while
++/// it is worked out — none where a cycle through it is the asker's defect.
++export type EngineDefinition = {
++    query: string,
++    code: string?,
++    input: bool,
++    run: fn(Engine, Bytes) -> Bytes,
++    stamp: fn(Engine, Bytes) -> int? = unstamped,
++    pin: fn(Engine, Bytes) -> string? = unpinned,
++    cycle: fn(Engine, Bytes) -> Bytes? = uncycled,
++    fixpoint: bool = false,
++}
++
++/// No cycle value: a cycle through the question is its asker's defect.
++export fn uncycled(_engine: Engine, _arguments: Bytes) -> Bytes? { null }
++
++/// No pin: an input of nothing resolved by content.
++export fn unpinned(_engine: Engine, _arguments: Bytes) -> string? { null }
++
++/// No stamp: what an input reads is read again in each process.
++export fn unstamped(_engine: Engine, _arguments: Bytes) -> int? { null }
++
++/// One read a question made: the question read, and the hash of the answer it saw.
++@Encoded
++type EngineRead = { question: EngineHash, saw: EngineHash }
++
++/// A question of another engine read through it: that engine's identity and the question's key. Kept, its hash is the
++/// key a read of it is filed under, so a trace that read it is checked by asking that engine again.
++@Encoded
++type EngineThrough = { engine: string, question: EngineHash }
++
++impl EngineThrough {
++    /// The key a read of it is filed under: its hash, turned apart from every question's.
++    fn key() -> EngineHash {
++        let h = hash(self.saved())
++        EngineHash { high: h.high ^ THROUGH_HIGH, low: h.low ^ THROUGH_LOW }
++    }
++}
++
++/// What a read through another engine's hash is turned by: a key no question's hash meets but by chance.
++const THROUGH_HIGH: int = 3170648339529170013
++const THROUGH_LOW: int = 8813209372917360589
++
++/// A CYCLE AS ONE VALUE: the questions on it, each with what it answered and every read it made, in order, while the
++/// cycle was solved. Solved again from its bottom it goes the same way exactly while each read outside it answers the
++/// same, so it stands or falls whole: the trace of a question on it reads this and nothing else, and no trace comes
++/// round to itself.
++@Encoded
++type EngineCycle = { members: List<EngineMember> }
++
++/// A question on a cycle, its trace but for what it read — none where only an earlier turn of the climb met it — and its
++/// reads, one on the cycle `ON_CYCLE`.
++@Encoded
++type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
++
++/// What a read of a question on the same cycle saw: nothing final.
++const ON_CYCLE: EngineHash = EngineHash { high: 0, low: 0 }
++
++/// What the key of a cycle is turned by from its blob's hash: one no question's hash meets but by chance.
++const CYCLE_HIGH: int = 5160178934820913367
++const CYCLE_LOW: int = 2407516893345120981
++
++impl EngineHash {
++    /// The key the cycle kept as this blob is known by; and back.
++    fn turned() -> EngineHash { EngineHash { high: self.high ^ CYCLE_HIGH, low: self.low ^ CYCLE_LOW } }
++
++    /// The read of the cycle kept as this blob, which the trace of each question on it makes.
++    fn cycle_read() -> EngineRead { EngineRead { question: self.turned(), saw: self } }
++}
++
++/// What a question answered, what it read to answer it, in order, the rows it wrote, and, for an input, the stamp of what
++/// it read, how long working it out took, and the blobs it kept beside its answer, held while the trace is.
++@Encoded
++type EngineTrace = {
++    answer: EngineHash,
++    reads: List<EngineRead>,
++    rows: List<EngineFact>,
++    stamp: int?,
++    micros: int = 0,
++    kept: List<EngineHash> = [],
++}
++
++/// A question's traces, newest first, at most `KEPT_TRACES`.
++@Encoded
++type EngineTraces = { newest: List<EngineTrace> }
++
++impl EngineTraces {
++    /// The newest trace whose every read still answers what it saw, and whose every blob the store holds.
++    fn holding(e: Engine) -> EngineTrace? { self.newest.find((t) -> t.reads.all((r) -> e.holds(r)) && e.unbroken(t)) }
++
++    /// These traces with `t` first.
++    fn with(t: EngineTrace) -> EngineTraces { EngineTraces { newest: [t].concat(self.newest.filter(it != t)).take(KEPT_TRACES) } }
++}
++
++/// How many traces a question keeps.
++const KEPT_TRACES: int = 8
++
++/// What a process has learned, over the store it keeps answers in.
++export type Engine = {
++    store: dyn EngineStore,
++    id: int = engine_minted(),
++    definitions: Cell<Map<string, EngineDefinition>>,
++    held: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// The blobs kept beside each answer held since this process took it up.
++    beside: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
++    frames: Cell<List<EngineFrame>> = Cell.new([]),
++    /// Where among those frames each question open has its own.
++    framed_at: Cell<Map<EngineHash, int>> = Cell.new({}),
++    done: Cell<List<EngineQuestion>> = Cell.new([]),
++    found: Cell<List<EngineFound>> = Cell.new([]),
++    /// The question the last run worked out and the answer its own bytes made, while no run has begun since: what a
++    /// question's wrapper takes the value that run returned by, rather than reading the answer back.
++    made: Cell<EngineRead?> = Cell.new(null),
++    listeners: Cell<List<fn(EngineEvent)>> = Cell.new([]),
++    owners: Cell<Map<EngineHash, List<EngineFact>>> = Cell.new({}),
++    /// Each question worked out here and the questions it asked, each once.
++    asks: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
++    /// How many live questions ask each question: one none asks, and no one asked from outside, is dead.
++    lives: Cell<Map<EngineHash, int>> = Cell.new({}),
++    /// Each question asked from outside every question: live whoever stops asking it.
++    rooted: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    /// Each place a row is found — a relation whole, an indexed key — its rows by owner, each owner where it first wrote.
++    filed: Cell<Map<EngineRowsAt, Cell<Map<EngineHash, List<Bytes>>>>> = Cell.new({}),
++    /// Each term index's root, by the index's name.
++    branches: Cell<Map<string, EngineBranch>> = Cell.new({}),
++    places: Cell<Map<string, string>> = Cell.new({}),
++    pins: Cell<Map<string, string>> = Cell.new({}),
++    stamped: Cell<Map<EngineHash, EngineStamped>> = Cell.new({}),
++    /// Each question's readers, by its spelled key: the reverse index of reads, each list written in place.
++    readers: Cell<Map<EngineHash, Cell<List<EngineHash>>>> = Cell.new({}),
++    /// Each read the reverse index holds: learned once.
++    edges: Cell<Map<EngineEdge, bool>> = Cell.new({}),
++    /// The frontier this process resumed, read where it lies; and each key it held that this process let go of.
++    laid: Cell<EngineLaid?> = Cell.new(null),
++    unlaid: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    /// Each question held here whose answer is this run's alone, or rests on one that is.
++    fleeting: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    set_inputs: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// Each engine a question here has read through, its id by its identity: asked again, through `reading()`, whether
++    /// what was read still holds.
++    partners: Cell<Map<string, int>> = Cell.new({}),
++    /// The engines this one answers for, innermost last: the engine working a question around each `answering`.
++    serving: Cell<List<Engine>> = Cell.new([]),
++    /// Each engine that read through this one, by id: told, through `reading()`, the keys an input change let go.
++    watchers: Cell<List<int>> = Cell.new([]),
++    /// The questions, and the cycles, whose kept traces are being checked, innermost last: nothing read of one holds, so
++    /// no answer stands on itself.
++    checking: Cell<List<EngineHash>> = Cell.new([]),
++    /// The same, found by key.
++    checked_now: Cell<Map<EngineHash, bool>> = Cell.new({}),
++    /// The questions answered on a cycle that is not closed: asked again, each answers that until the climb turns.
++    climbers: Cell<Map<EngineHash, EngineClimber>> = Cell.new({}),
++    /// Every group of climbers the open climb made, in the order made.
++    groups: Cell<List<EngineGroup>> = Cell.new([]),
++    /// Those of them that are part of no other, each climb's after those begun before it.
++    live: Cell<List<int>> = Cell.new([]),
++    /// The read that felled each kept cycle found fallen: while its question answers otherwise, the cycle stands for none
++    /// of its questions, and is not looked at again.
++    felled: Cell<Map<EngineHash, EngineRead>> = Cell.new({}),
++    /// Every run those questions made, of every turn of the climb, in the order they ended.
++    climbed: Cell<List<EngineClimbed>> = Cell.new([]),
++    /// Each fixpoint question a cycle met while it is worked out, and what it answers so far: met again, it answers that.
++    heads: Cell<Map<EngineHash, Bytes>> = Cell.new({}),
++    /// Each question an earlier turn of a climb ran, and the question climbing: what it answered then is what it answers
++    /// met again, and rests on reads of that climb, so whoever meets it is on the climbing one's cycle.
++    carried: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// What was spent on what was worked out inside each question and step under way, innermost last.
++    inner: Cell<List<ProcessSpent>> = Cell.new([]),
++    /// Whether it is open: closed, it holds its store no more.
++    open: Cell<bool> = Cell.new(true),
++}
++
++/// What a question being worked out has read — each read once for each answer it was seen to give, `saw` the last answer
++/// recorded for each — the rows it has written and the blobs it has kept; the question, where one is being worked out.
++type EngineFrame = {
++    asking: EngineQuestion?,
++    /// What the question asking is known by, worked out once.
++    key: EngineHash? = null,
++    reads: Cell<List<EngineRead>> = Cell.new([]),
++    saw: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    rows: Cell<List<EngineFact>> = Cell.new([]),
++    kept: Cell<List<EngineHash>> = Cell.new([]),
++    /// The outermost frame being worked out that what it answers rests on; `UNRESTED` where it rests on none.
++    rests: Cell<int> = Cell.new(UNRESTED),
++    /// The outermost frame from which every question in to this one is found to declare what it answers on a cycle.
++    declared: Cell<int> = Cell.new(UNRESTED),
++}
++
++/// What a frame rests on where no cycle holds it: past every frame.
++const UNRESTED: int = 9223372036854775807
++
++impl EngineFrame {
++    /// It rests on the frame `at`, where that is further out than what it rested on.
++    fn rested(at: int) { if at < self.rests.get() { self.rests.set(at) } }
++
++    /// The read of the question known as `key`, answering `answer`, recorded: a read of the answer just recorded for it
++    /// adds nothing.
++    fn read(key: EngineHash, answer: EngineHash) {
++        if self.saw.get().get(key) == answer { return }
++        self.saw.put(key, answer)
++        self.reads.push(EngineRead { question: key, saw: answer })
++    }
++}
++
++/// A question on a cycle that is not closed: what it answers while the outermost question it rests on climbs, the
++/// group it is of, and what it keeps once the cycle closes.
++type EngineClimber = { question: EngineQuestion, answer: EngineHash, group: int, run: EngineRun, micros: int }
++
++/// Climbers that rest on one frame, `rests`: the climb of the first began at the `since`th run; part of the group `into`
++/// once one whose climb held theirs rested further out.
++type EngineGroup = { since: int, rests: int, into: int? = null }
++
++/// The reads one run of a question on an open cycle made, in order, and whether it answered otherwise than it did when met.
++type EngineClimbed = { key: EngineHash, reads: List<EngineRead>, moved: bool }
++
++impl Engine {
++    /// An engine over `store`, answering the queries `definitions` define.
++    static fn opened(store: dyn EngineStore, definitions: List<EngineDefinition>) -> Engine {
++        store.held()
++        Engine {
++            store: store,
++            definitions: Cell.new(by_query(definitions.concat(file_inputs()).concat([this_run_input()]))),
++        }
++    }
++
++    /// `definition` learned, where this engine doesn't know its query yet.
++    fn defined(definition: EngineDefinition) {
++        if !self.definitions.get().has(definition.query) { self.definitions.put(definition.query, definition) }
++    }
++
++    /// The definition `q` is worked out by: every asker hands its own over before it asks, so one unknown is a question
++    /// handed over by name alone to an engine opened without it.
++    fn definition_of(q: EngineQuestion) -> EngineDefinition {
++        let d = self.definitions.get().get(q.query)
++        if d == null { undefined_defect(q) }
++        d!
++    }
++
++    /// The answer to `q`, its bytes; the question asking, if any, records that it read it.
++    fn asked(q: EngineQuestion) -> Bytes { self.store.blob(self.asked_hash(q))! }
++
++    /// The hash of `q`'s answer; the question asking, if any, records that it read it.
++    fn asked_hash(q: EngineQuestion) -> EngineHash {
++        let answer = self.answer_of(q)
++        self.read_noted(q.key(), answer)
++        answer
++    }
++
++    /// The question asking, if any, records that it read the question known as `key`, answering `answer`; and, where that
++    /// is on a cycle not closed, that it is on it too.
++    fn read_noted(key: EngineHash, answer: EngineHash) {
++        let frame? = self.frames.get().last() else {
++            let around? = self.serving.get().last() else { return self.rooted.put(key, true) }
++            return around.read_through(self, key, answer)
++        }
++        if self.held_answer(key) != null { return frame.read(key, answer) }
++        let at? = self.open_at(key) else { return frame.read(key, answer) }
++        frame.rested(at)
++        frame.read(key, ON_CYCLE)
++    }
++
++    /// The outermost frame the question known as `key` rests on, while it is worked out or on a cycle not closed; none
++    /// where its answer is final.
++    fn open_at(key: EngineHash) -> int? {
++        let climbs = self.climber_rests(key)
++        if climbs != null { return climbs }
++        let at? = self.framed_at.get().get(key) else { return null }
++        least_of(at, self.carrier_rests(key) ?? at)
++    }
++
++    /// The frame the question that carried what `key` answered rests on, or the one that carried that, itself run by an
++    /// earlier turn alone.
++    fn carrier_rests(key: EngineHash) -> int? {
++        let by? = self.carried.get().get(key) else { return null }
++        self.open_at(by) ?? self.carrier_rests(by)
++    }
++
++    /// The frame the climber known as `key` rests on.
++    fn climber_rests(key: EngineHash) -> int? {
++        let c? = self.climbers.get().get(key) else { return null }
++        self.groups.get()[self.group_of(c.group)].rests
++    }
++
++    /// The group the group `at` is part of now.
++    fn group_of(at: int) -> int {
++        let into? = self.groups.get()[at].into else { return at }
++        let whole = self.group_of(into)
++        if whole != into { self.parted(at, whole) }
++        whole
++    }
++
++    /// The group `at` made part of the group `into`.
++    fn parted(at: int, into: int) {
++        let part = self.groups.get()[at] with { into: into }
++        self.groups.set_at(at, part)
++    }
++
++    /// The question this engine is working out, if any, records that it read the question known as `key` of `other`,
++    /// answering `answer`: a read of the key that names both, which this engine asks `other` again to check.
++    fn read_through(other: Engine, key: EngineHash, answer: EngineHash) {
++        let frame? = self.frames.get().last() else { return }
++        self.partnered(other)
++        let through = EngineThrough { engine: other.identity(), question: key }
++        self.store.name(through.key(), self.store.kept(through.saved()))
++        frame.read(through.key(), answer)
++    }
++
++    /// `other` known as an engine questions here read through: asked again whether a read of it still holds, and
++    /// telling this one what an input change there lets go.
++    fn partnered(other: Engine) {
++        reading().put(self.id, self)
++        reading().put(other.id, other)
++        self.partners.put(other.identity(), other.id)
++        if !other.watchers.get().contains(self.id) { other.watchers.push(self.id) }
++    }
++
++    /// The engine known as `named` that questions here read through, while it is open.
++    fn partner(named: string) -> Engine? { engine_reading(self.partners.get().get(named)?) }
++
++    /// The engine known as `named`, which questions here read through, moved: what read the keys `gone` there is let go.
++    fn through_moved(named: string, gone: List<EngineHash>) { self.changed([EngineThrough { engine: named, question: k }.key() for k in gone]) }
++
++    /// The read through another engine the key `key` names, where it names one.
++    fn through_at(key: EngineHash) -> EngineThrough? { EngineThrough.from_saved(self.store.blob(self.store.named(key)?)?) }
++
++    /// This engine closed: nothing reads through it, it reads through nothing, the process holds it no more, and its hold
++    /// on its store is let go — the last engine over a store closes it. Closed twice, it is closed once.
++    fn closed() {
++        if !self.open.get() { return }
++        self.open.set(false)
++        for id in self.partners.get().values() {
++            let partner? = engine_reading(id) else { continue }
++            partner.watchers.set(partner.watchers.get().filter(it != self.id))
++        }
++        for id in self.watchers.get() {
++            let watcher? = engine_reading(id) else { continue }
++            watcher.partners.set(watcher.partners.get().filter(it.value != self.id))
++        }
++        self.partners.set({})
++        self.watchers.set([])
++        reading().set(reading().get().filter(it.key != self.id))
++        self.store.unheld()
++    }
++
++    /// What names this engine to another that reads through it, across processes where its store is on disk.
++    fn identity() -> string { self.store.identity() ?? "engine ${self.id}" }
++
++    /// The hash of `q`'s answer: held in this process, or a trace's that still holds, or worked out now. An answer the
++    /// store no longer contains is none of these, whatever held or kept it, so it is worked out again. What a question on
++    /// a cycle answers while the cycle is open is held by nothing.
++    fn answer_of(q: EngineQuestion) -> EngineHash { self.answered_by(q, (d) -> d) }
++
++    /// The hash of `q`'s answer as `answer_of` finds it, worked out — where nothing holds — under the definition `under`
++    /// makes of its query's own.
++    fn answered_by(q: EngineQuestion, under: fn(EngineDefinition) -> EngineDefinition) -> EngineHash {
++        let key = q.key()
++        if self.frames.get().is_empty() { self.climb_forgotten() }
++        let known = self.answer_known(key)
++        if known != null { return known! }
++        let met = self.framed_at.get().get(key)
++        if met != null { return self.met_again(q, met!) }
++        let definition = under(self.definition_of(q))
++        let standing = self.checked(key, () -> self.standing(q, definition))
++        // the check may work `q` out: a read it asked again now asks `q`
++        let since = self.answer_known(key)
++        if since != null { return since! }
++        if standing == null { return self.worked_out(q, definition) }
++        self.found_again(q, definition, standing!)
++        standing!.answer
++    }
++
++    /// `q` answered by `trace`, which its check found to hold.
++    fn found_again(q: EngineQuestion, definition: EngineDefinition, trace: EngineTrace) {
++        self.told(EngineEvent.Found(q))
++        if !definition.input { self.found.push(EngineFound { question: q, trace: trace }) }
++        self.taken_up(q, definition, trace, trace.reads.map(it.question))
++    }
++
++    /// What a climb that never ended left, let go: with nothing worked out, no cycle is open.
++    fn climb_forgotten() {
++        if !self.climbers.get().is_empty() { self.climbers.set({}) }
++        if !self.climbed.get().is_empty() { self.climbed.set([]) }
++        if !self.heads.get().is_empty() { self.heads.set({}) }
++        if !self.carried.get().is_empty() { self.carried.set({}) }
++        if !self.groups.get().is_empty() {
++            self.groups.set([])
++            self.live.set([])
++        }
++    }
++
++    /// What the question known as `key` answers with nothing asked: what is held of it, where the store has it, or what
++    /// it answers on a cycle not closed.
++    fn answer_known(key: EngineHash) -> EngineHash? {
++        let held = self.held_answer(key)
++        if held != null && self.store.contains(held!) { held } else { self.climbers.get().get(key)?.answer }
++    }
++
++    /// What `check` finds of the kept traces of what is known as `key`, nothing read of it holding meanwhile; none where
++    /// they are being checked already, or where the store lost the answer found.
++    fn checked(key: EngineHash, check: fn() -> EngineTrace?) -> EngineTrace? {
++        if self.checked_now.get().has(key) { return null }
++        let found = self.while_checked(key, check)
++        if found != null && self.store.contains(found!.answer) { found } else { null }
++    }
++
++    /// What `check` answers, what is known as `key` among those being checked meanwhile.
++    fn while_checked<T>(key: EngineHash, check: fn() -> T) -> T {
++        self.checking.push(key)
++        self.checked_now.put(key, true)
++        let found = check()
++        let _ = popped(self.checking)
++        without(self.checked_now, [key])
++        found
++    }
++
++    /// `trace` taken up as what `q`, which itself asked `asked`, answers: its answer held, its rows its own, and who it
++    /// asked and read learned.
++    fn taken_up(
++        q: EngineQuestion,
++        definition: EngineDefinition,
++        trace: EngineTrace,
++        asked: List<EngineHash>,
++    ) {
++        let key = q.key()
++        self.owned(key, trace.rows)
++        self.asks_learned(key, asked)
++        self.reads_learned(key, trace.reads)
++        self.fleeting_told(key, q.query == THIS_RUN || self.rests_on_run(trace.reads))
++        if definition.input {
++            self
++                .stamped
++                .put(
++                    key,
++                    EngineStamped {
++                        key: key,
++                        stamp: trace.stamp,
++                        pin: (definition.pin)(self, q.arguments),
++                    },
++                )
++        }
++        // asked after, so what a compaction lists to leave and this run goes on to name stands in what this run wrote
++        if !self.store.contains(key) { let _ = self.store.kept(q.saved()) }
++        for b in trace.kept { let _ = self.store.contains(b) }
++        self.held.put(key, trace.answer)
++        self.beside.put(key, trace.kept)
++    }
++
++    /// Whether `q` answers without its body running: an answer held here, or a kept trace whose every read still answers
++    /// what it saw, taken up so asking `q` after looks at nothing. Nothing is worked out but the reads the check asks.
++    fn stands(q: EngineQuestion) -> bool {
++        if self.held_here(q) { return true }
++        let definition? = self.defining(q) else { return false }
++        let found? = self.checked(q.key(), () -> self.standing(q, definition)) else { return false }
++        // the check may work `q` out: a read it asked again now asks `q`
++        if !self.held_here(q) { self.found_again(q, definition, found) }
++        true
++    }
++
++    /// Whether what `q` answers is held here, nothing looked at to tell: an edit lets go of all it may have moved.
++    fn held_here(q: EngineQuestion) -> bool {
++        let held = self.held_answer(q.key())
++        held != null && self.store.contains(held!)
++    }
++
++    /// Whether one of `reads` is of an answer this run's alone.
++    fn rests_on_run(reads: List<EngineRead>) -> bool {
++        !self.fleeting.get().is_empty() &&
++            reads.any((r) -> self.fleeting.get().get(r.question) ?? false)
++    }
++
++    /// The answer held of `key` told to be this run's alone, or any run's.
++    fn fleeting_told(key: EngineHash, alone: bool) { if alone || self.fleeting.get().has(key) { self.fleeting.put(key, alone) } }
++
++    /// What the question asking answers is this run's alone: what would change it is nothing it read — a tool that did
++    /// not run, a file that was not written — so the next run asks it again.
++    fn not_kept() { if !self.frames.get().is_empty() { let _ = self.asked_hash(this_run_question()) } }
++
++    /// `q` settled by `run` in place of its body, where it does not stand: an answer made beside others — one run over
++    /// many questions' work — kept under `q`'s own key, its trace what `run` reads. `run` reads what the body reads and
++    /// answers what it answers, so the trace holds exactly where the body's would, and asking `q` after finds it.
++    fn settled(q: EngineQuestion, run: fn() -> Bytes) {
++        let _ = self.answered_by(q, (d) -> d with { run: (_engine, _arguments) -> run() })
++    }
++
++    /// The trace that answers `q` without running it: a set input's value, a stamped input's trace whose stamp still
++    /// holds, or the newest trace whose every read still answers what it saw.
++    fn standing(q: EngineQuestion, definition: EngineDefinition) -> EngineTrace? {
++        let set = self.set_inputs.get().get(q.key())
++        if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
++        if q.code == null || definition.code != q.code { return null }
++        if !definition.input { return self.traces_of(q.key()).holding(self) }
++        let now? = (definition.stamp)(self, q.arguments) else { return null }
++        self.traces_of(q.key()).newest.find(it.stamp == now)
++    }
++
++    /// Whether the read `r` still answers what it saw. One of a question being checked or worked out, or on a cycle not
++    /// closed, does not: whoever reads it is on a cycle, and is worked out with it.
++    fn holds(r: EngineRead) -> bool {
++        let held = self.held_answer(r.question)
++        if held != null { return held! == r.saw }
++        if self.checked_now.get().has(r.question) || self.open_at(r.question) != null { return false }
++        self.current(r.question) == r.saw && self.open_at(r.question) == null
++    }
++
++    /// The hash the question known as `key` answers now — a set input its value — none for one this engine can't ask
++    /// again: a query it doesn't know, or one whose code moved, so what it was asked is never read in another shape.
++    fn current(key: EngineHash) -> EngineHash? {
++        let held? = self.held_answer(key) ?? self.set_inputs.get().get(key) else {
++            if self.store.named(key) == key.turned() { return self.cycle_stood(key.turned()) }
++            let through = self.through_at(key)
++            if through != null { return self.partner(through!.engine)?.current(through!.question) }
++            let q? = EngineQuestion.from_saved(self.store.blob(key)?) else { return null }
++            return if self.defining(q) != null { self.answer_of(q) } else { null }
++        }
++        held
++    }
++
++    /// `q` run under `definition`, its answer and its new trace kept; what it answers. One on a cycle is kept as its cycle
++    /// closes, at the outermost question of it: till then it is one of the climbers.
++    fn worked_out(q: EngineQuestion, definition: EngineDefinition) -> EngineHash {
++        let key = q.key()
++        let at = self.frames.get().length
++        // what the store lost is held no more: held, it would not be known as open
++        if self.held_answer(key) != null { self.let_go([key]) }
++        let since = self.climbed.get().length
++        self.done.push(q)
++        let began = self.begun()
++        let before = (definition.stamp)(self, q.arguments)
++        let run = self.solved(q, definition, since)
++        let cycled = run.rests <= at
++        let answer = self
++            .store
++            .kept(if cycled && !definition.fixpoint { self.cycle_value(q)! } else { run.bytes })
++        let micros = self.spent_here().since(began).micros
++        if cycled {
++            let _ = self.store.kept(q.saved())
++            let group = self.grouped(since, run.rests)
++            self
++                .climbers
++                .put(
++                    key,
++                    EngineClimber {
++                        question: q,
++                        answer: answer,
++                        group: group,
++                        run: run,
++                        micros: micros,
++                    },
++                )
++            if run.rests == at { self.cycle_closed(since, at) }
++        } else {
++            let stamp = if before != null && before == (definition.stamp)(self, q.arguments) { before } else { null }
++            let trace = run.trace(answer, run.reads, micros) with { stamp: stamp }
++            let _ = self.store.kept(q.saved())
++            self.trace_kept(key, trace)
++            self.taken_up(q, definition, trace, trace.reads.map(it.question))
++        }
++        if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
++        if self.timed() {
++            let spent = self.spent_here().since(began)
++            let own = self.own_of(spent)
++            self.told(EngineEvent.Worked(q, spent, own))
++            if traced() { eprintln("Q worked ${q.query} ${spent.micros} ${run.bytes.length} ${own.micros}") }
++        }
++        answer
++    }
++
++    /// `trace` kept first of the traces of the question known as `key`, beside every one another process kept since: the list
++    /// is read and named in one turn, so of two that work one question out at once each finds its own again.
++    fn trace_kept(key: EngineHash, trace: EngineTrace) {
++        self
++            .store
++            .in_turn(
++                () -> self
++                    .store
++                    .name(traces_key(key), self.store.kept(self.traces_of(key).with(trace).saved())),
++            )
++    }
++
++    /// The group of a question done with, its climb begun at the `since`th run, which rests on the frame `rests`: with it
++    /// every climber of that climb resting further in, for what those rest on rests there too.
++    fn grouped(since: int, rests: int) -> int {
++        let group = self.groups.get().length
++        self.groups.push(EngineGroup { since: since, rests: rests })
++        let beneath = self.live_since(since)
++        for g in beneath { if self.groups.get()[g].rests > rests { self.parted(g, group) } }
++        self.live.extend(beneath.filter((g) -> self.groups.get()[g].into == null))
++        self.live.push(group)
++        group
++    }
++
++    /// The live groups whose climb began at the `since`th run or after, live no more.
++    fn live_since(since: int) -> List<int> {
++        let live = self.live.get()
++        mut at = live.length
++        while at > 0 && self.groups.get()[live[at - 1]].since >= since { at = at - 1 }
++        self.live.set(live.slice(0, at))
++        live.slice(at, live.length)
++    }
++
++    /// The runs of the climb from the `since`th on.
++    fn climbed_since(since: int) -> List<EngineClimbed> { self.climbed.get().slice(since, self.climbed.get().length) }
++
++    /// Each question the climb ran from the `since`th run on, a climber no more.
++    fn climbers_gone(since: int) {
++        let _ = self.live_since(since)
++        without(self.climbers, self.climbed_since(since).map(it.key))
++    }
++
++    /// The cycle whose runs began at `since` closed, its outermost question, worked out at the frame `at`, answered: kept
++    /// as one record of every read any turn of its climb made, which the trace of each question on it reads and nothing
++    /// else. A question only an earlier turn met is in the record, and answers nothing. One worked out meanwhile that rests
++    /// further out is on another cycle, still open.
++    fn cycle_closed(since: int, at: int) {
++        let beneath = self.climbed_since(since)
++        let runs = beneath.filter((run) -> self.climber_rests(run.key) ?? at >= at)
++        let beyond = beneath.filter((run) -> self.climber_rests(run.key) ?? at < at)
++        mut reads: Map<EngineHash, EngineFrame> = {}
++        for run in runs {
++            if !reads.has(run.key) { reads.set(run.key, EngineFrame { asking: null }) }
++            for r in run.reads { reads.get(run.key)!.read(r.question, r.saw) }
++        }
++        let closing = [c! for k in reads.keys() for c in [self.climbers.get().get(k)] if c != null]
++        let keys = runs.map(it.key)
++        without(self.climbers, keys)
++        without(self.heads, keys)
++        without(self.carried, keys)
++        self.climbed.set(self.climbed.get().slice(0, since).concat(beyond))
++        for g in self.live_since(since) {
++            let group = self.groups.get()[g]
++            if group.rests >= at { continue }
++            self.groups.set_at(g, group with { since: since })
++            self.live.push(g)
++        }
++        mut made: Map<EngineHash, EngineTrace> = {}
++        for c in closing { made.set(c.question.key(), c.run.trace(c.answer, [], c.micros)) }
++        let cycle = EngineCycle {
++            members: [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads],
++        }
++        let blob = self.store.kept(cycle.saved())
++        self.store.name(blob.turned(), blob)
++        for c in closing {
++            self
++                .trace_kept(c.question.key(), made.get(c.question.key())! with { reads: [blob.cycle_read()] })
++        }
++        self.cycle_held(cycle, blob)
++    }
++
++    /// `cycle`, kept as `blob`, held as standing, and each question on it answered by it: they stand together, where one
++    /// left to its older traces could answer as it did before it was on the cycle. So they are let go together too: the
++    /// cycle is known to read what any of them read outside it, and each of them, as each is known to read the cycle.
++    fn cycle_held(cycle: EngineCycle, blob: EngineHash) {
++        for m in cycle.members {
++            self.reader_learned(m.question, blob.turned())
++            self.reads_learned(blob.turned(), m.reads.filter(it.saw != ON_CYCLE))
++        }
++        self.fleeting_told(blob.turned(), cycle.members.any((m) -> self.rests_on_run(m.reads)))
++        self.held.put(blob.turned(), blob)
++        for m in cycle.members {
++            let made? = m.made else { continue }
++            let q = self.question_known(m.question)!
++            self
++                .taken_up(
++                    q,
++                    self.defining(q)!,
++                    made with { reads: [blob.cycle_read()] },
++                    m.reads.map(it.question),
++                )
++        }
++    }
++
++    /// The cycle kept as `blob`.
++    fn cycle_kept(blob: EngineHash) -> EngineCycle? { EngineCycle.from_saved(self.store.blob(blob)?) }
++
++    /// The cycle kept as `blob`, where it stands: every read of every question on it outside it still answers what it
++    /// saw, looked at in the order the question being checked comes to each. One with a question being worked out does
++    /// not: what lies between is on a cycle with it now.
++    fn cycle_stood(blob: EngineHash) -> EngineHash? {
++        if self.moved(self.felled.get().get(blob)) { return null }
++        let cycle? = self.cycle_kept(blob) else { return null }
++        mut members: Map<EngineHash, EngineMember> = {}
++        for m in cycle.members { members.set(m.question, m) }
++        let asker = self.checking.get().last()
++        let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
++        if members.keys().any((k) -> self.open_at(k) != null) { return null }
++        if !self
++            .while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
++        self.cycle_held(cycle, blob)
++        for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
++        blob
++    }
++
++    /// Whether the question of `members`, those of the cycle kept as `blob`, known as `key` would read what it read, and
++    /// so each it read on the cycle, none in `met` looked at again.
++    fn member_stands(
++        key: EngineHash,
++        blob: EngineHash,
++        members: Map<EngineHash, EngineMember>,
++        met: Cell<Map<EngineHash, bool>>,
++    ) -> bool {
++        if met.get().has(key) { return true }
++        met.put(key, true)
++        let member? = members.get(key) else { return false }
++        if !self.defines(key) { return false }
++        for r in member.reads {
++            let stands = if r.saw == ON_CYCLE { self.member_stands(r.question, blob, members, met) } else { self.holds(r) }
++            if !stands {
++                if r.saw != ON_CYCLE && self.moved(r) { self.felled.put(blob, r) }
++                return false
++            }
++        }
++        true
++    }
++
++    /// Whether the question of `r` is known now, with nothing asked, to answer otherwise than `r` saw.
++    fn moved(r: EngineRead?) -> bool {
++        let read? = r else { return false }
++        let now = self.held_answer(read.question) ?? self.set_inputs.get().get(read.question)
++        now != null && now! != read.saw
++    }
++
++    /// What the question known as `key` itself read where `trace` answered it: on a cycle, its own reads of the record
++    /// the trace names, each of the cycle with what that answered.
++    fn own_reads(key: EngineHash, trace: EngineTrace) -> List<EngineRead> {
++        let told? = trace.reads.first() else { return [] }
++        if told.saw.turned() != told.question { return trace.reads }
++        let members = self.cycle_kept(told.saw)?.members ?? []
++        let reads = members.find(it.question == key)?.reads ?? []
++        [if r.saw != ON_CYCLE { r } else { r with { saw: members.find((m) -> m.question == r.question)?.made?.answer ?? ON_CYCLE } } for r in reads]
++    }
++
++    /// `q` asked again while it is worked out at the frame `at`: a cycle of it and every question worked out since, each
++    /// declaring what it answers there, or the cycle is a defect. It answers what it answers so far.
++    fn met_again(q: EngineQuestion, at: int) -> EngineHash {
++        self.declared_from(at)
++        let so_far = self.heads.get().get(q.key())
++        if so_far == null && self.defining(q)?.fixpoint == true { self.heads.put(q.key(), self.cycle_value(q)!) }
++        self.store.kept(so_far ?? self.cycle_value(q)!)
++    }
++
++    /// Every question open from the frame `at` in declares what it answers on a cycle, or the cycle is a defect. One
++    /// found to, with all between it and a frame further out, is not asked again as far as that.
++    fn declared_from(at: int) {
++        let frames = self.frames.get()
++        mut i = frames.length - 1
++        while i >= at {
++            let f = frames[i]
++            if f.asking != null && f.declared.get() > i && self.cycle_value(f.asking!) == null {
++                cycle_defect([m.asking! for m in frames.drop(at) if m.asking != null])
++            }
++            let next = least_of(f.declared.get(), i) - 1
++            f.declared.set(least_of(f.declared.get(), at))
++            i = next
++        }
++    }
++
++    /// `q` run under `definition`, its first run on a cycle the `since`th. The outermost question of a cycle runs again
++    /// while a question the cycle met answered otherwise than it did when met: from the cycle values up, to the least
++    /// answers every question on it agrees with. One further in is not run again for its own sake, which would climb
++    /// beneath every turn of those around it. Each turn starts over what the last one worked out, knowing what each
++    /// question met answered last; the reads of all turns are kept, for the climb goes the same way only while they all
++    /// answer the same.
++    fn solved(q: EngineQuestion, definition: EngineDefinition, since: int) -> EngineRun {
++        let at = self.frames.get().length
++        mut run = self.climbed_by(q, definition, at)
++        mut turns = 0
++        mut from = since
++        while run.rests == at && self.climb_moved(from, at) {
++            turns = turns + 1
++            if turns > LEAST_TURNS { unsettled_defect(q) }
++            for c in self.climbed_since(from) { if c.key != q.key() { self.carried.put(c.key, q.key()) } }
++            self.climbers_gone(from)
++            from = self.climbed.get().length
++            let again = self.climbed_by(q, definition, UNRESTED)
++            run = again with { rests: least_of(run.rests, again.rests) }
++        }
++        run
++    }
++
++    /// `q` run once. Resting on the frame `outermost` or one further out, its reads are among the climb's, and what it answers
++    /// is what it answers met again.
++    fn climbed_by(q: EngineQuestion, definition: EngineDefinition, outermost: int) -> EngineRun {
++        let key = q.key()
++        let run = self.recorded(q, () -> (definition.run)(self, q.arguments))
++        if run.rests > outermost { return run }
++        let met = self.heads.get().get(key)
++        let moved = met != null && met! != run.bytes
++        if moved { self.heads.put(key, run.bytes) }
++        self.climbed.push(EngineClimbed { key: key, reads: run.reads, moved: moved })
++        run
++    }
++
++    /// Whether a question the climb ran from the `from`th run on, on the cycle of the frame `at`, answered otherwise than
++    /// it did when met.
++    fn climb_moved(from: int, at: int) -> bool {
++        self.climbed_since(from).any((run) -> run.moved && self.climber_rests(run.key) ?? at >= at)
++    }
++
++    /// What `q` answers on a cycle: none where its query declares no cycle value.
++    fn cycle_value(q: EngineQuestion) -> Bytes? {
++        let d? = self.definitions.get().get(q.query) else { return null }
++        (d.cycle)(self, q.arguments)
++    }
++
++    /// What `run` answers, and every read it made, asking `asking` where it works a question out.
++    fn recorded(asking: EngineQuestion?, run: fn() -> Bytes) -> EngineRun {
++        self.made.set(null)
++        let frame = EngineFrame { asking: asking, key: asking?.key() }
++        if frame.key != null { self.framed_at.put(frame.key!, self.frames.get().length) }
++        self.frames.push(frame)
++        working().push(self)
++        defer self.framed_off()
++        let bytes = run()
++        // what a vouched run rests on, the question around it does
++        if asking == null { self.frames.get().get(self.frames.get().length - 2)?.rested(frame.rests.get()) }
++        EngineRun {
++            rests: frame.rests.get(),
++            bytes: bytes,
++            reads: frame.reads.get(),
++            rows: frame.rows.get(),
++            kept: frame.kept.get(),
++        }
++    }
++
++    /// The innermost frame and this engine's place among those working let go: however a run ended.
++    fn framed_off() {
++        let key = popped(self.frames).key
++        if key != null { without(self.framed_at, [key!]) }
++        working_popped()
++    }
++
++    /// What `body` answers with this engine in force: what it asks, this engine answers, whatever engine is working out
++    /// the question around it, and let go however `body` ends. Setting the `engine` context there is not enough — the
++    /// engine working wins it. Where another engine works a question around it, that question reads through this one: each
++    /// answer it reads here is kept as a read of both, so it holds while this engine answers the same and is let go when
++    /// an input here moves.
++    fn answering<T>(body: fn() -> T) -> T {
++        let around = working().get().last()
++        let serves = around != null && around!.id != self.id
++        if serves { self.serving.push(around!) }
++        working().push(self)
++        defer self.served(serves)
++        body()
++    }
++
++    /// This engine let go from among those working, and from serving the engine around it, where it was.
++    fn served(serves: bool) {
++        working_popped()
++        if !serves { return }
++        let _ = popped(self.serving)
++    }
++
++    /// What `run` answers, its reads and rows unrecorded: the question asking vouches that what `run` reads is covered by
++    /// what it did record, so its answer is kept by that alone — and is this run's alone where a read of `run`'s was.
++    fn vouched<T>(run: fn() -> T) -> T {
++        let made: Cell<List<T>> = Cell.new([])
++        let ran = self
++            .recorded(
++                null,
++                () -> {
++                    made.set([run()])
++                    "".bytes()
++                },
++            )
++        if self.rests_on_run(ran.reads) { self.not_kept() }
++        made.get()[0]
++    }
++
++    /// `bytes` kept as a blob of this engine's store, held by the question asking: what a question makes beside its
++    /// answer (an object, a library) is kept through here, never through the store, so it stands while the answer does.
++    /// One kept outside every question is held by nothing.
++    fn kept(bytes: Bytes) -> EngineHash {
++        let h = self.store.kept(bytes)
++        self.kept_too(h)
++        h
++    }
++
++    /// The blob `h`, kept by another question, held by the question asking too: its answer names it, so it stands while
++    /// that answer does, whoever lets the other go.
++    fn kept_too(h: EngineHash) {
++        let frame? = self.frames.get().last() else { return }
++        frame.kept.push(h)
++    }
++
++    /// Whether the store holds the answer of `t` and every blob it kept beside it.
++    fn unbroken(t: EngineTrace) -> bool { self.store.contains(t.answer) && t.kept.all((h) -> self.store.contains(h)) }
++
++    /// The blob `h` as a file of its own, for a tool that reads files, leased to this process until `placed_released`; or
++    /// why it is none. Where the store lost it, it is `Unheld`, and every answer naming a blob the store lost is let go: asked
++    /// again, the question that made it makes it again.
++    fn placed(h: EngineHash) -> EnginePlaced {
++        let placing = self.store.placed(h)
++        if placing == EnginePlaced.Unheld { self.lost_let_go() }
++        placing
++    }
++
++    /// Each question held that keeps a blob the store lost let go, no trace of what is held of it unbroken — and all that
++    /// read one, which may name the blob and keep none.
++    fn lost_let_go() {
++        self
++            .changed(
++                [k for k, a in self.every_held() if !self.traces_of(k).newest.any((t) -> t.answer == a && self.unbroken(t))],
++            )
++    }
++
++    /// How many writes the store could not make: what they kept was answered here and is asked again by the next process.
++    fn unkept() -> int { self.store.unkept() }
++
++    /// Every file this process was placed let go: a collection may take what nothing else holds.
++    fn placed_released() { self.store.released() }
++
++    /// The octets of the blob `h`; none where the store holds no such blob.
++    fn blob(h: EngineHash) -> Bytes? { self.store.blob(h) }
++
++    /// The traces kept for the question known as `key`, newest first.
++    fn traces_of(key: EngineHash) -> EngineTraces { self.kept_traces(key) ?? EngineTraces { newest: [] } }
++
++    fn kept_traces(key: EngineHash) -> EngineTraces? { EngineTraces.from_saved(self.store.blob(self.store.named(traces_key(key))?)?) }
++
++    /// Whether `q` was never worked out where this engine looks: no answer held, and no trace kept in its store.
++    fn unworked(q: EngineQuestion) -> bool { self.held_answer(q.key()) == null && self.store.named(traces_key(q.key())) == null }
++
++    fn held_answer(key: EngineHash) -> EngineHash? {
++        let mine = self.held.get().get(key)
++        if mine != null || self.unlaid.get().has(key) { return mine }
++        self.laid.get()?.answer(key)
++    }
++
++    /// Every answer held: this process's, and what the frontier it resumed held that it did not let go of.
++    fn every_held() -> Map<EngineHash, EngineHash> {
++        mut all: Map<EngineHash, EngineHash> = {}
++        for h in self.laid.get()?.every_held() ?? [] { if !self.unlaid.get().has(h.key) { all.set(h.key, h.answer) } }
++        for k, a in self.held.get() { all.set(k, a) }
++        all
++    }
++
++    /// What `gone` names let go of: held no more, here or in the frontier resumed.
++    fn let_go(gone: List<EngineHash>) {
++        mut going: Map<EngineHash, bool> = {}
++        for k in gone {
++            going.set(k, true)
++            self.unlaid.put(k, true)
++        }
++        self.held.set(self.held.get().filter((e) -> !going.has(e.key)))
++    }
++
++    /// The queries this process worked out, in order: what a person is shown.
++    fn worked() -> List<string> { self.done.get().map(it.query) }
++
++    /// The definition the stored question `q` is asked again under: none where its query is unknown here, its code
++    /// moved, or no compiler answered its code.
++    fn defining(q: EngineQuestion) -> EngineDefinition? {
++        let d? = self.definitions.get().get(q.query) else { return null }
++        if q.code != null && d.code == q.code { d } else { null }
++    }
++
++    /// Whether this process worked `q` out, rather than finding its answer.
++    fn ran(q: EngineQuestion) -> bool { self.done.get().any(it == q) }
++
++    /// How many questions of `d`'s query this process worked out.
++    fn ran_count(d: EngineDefinition) -> int { self.done.get().filter(it.query == d.query).length }
++}
++
++/// A question whose query the engine asked doesn't know.
++fn undefined_defect(q: EngineQuestion) {
++    avra_trap(
++        "no definition of `${q.query}`: open an engine with this program's definitions (`Engine.opened(store, definitions())`)",
++    )
++}
++
++/// A question asked while it is being worked out, the questions on `route` from it to the asker, where one of them
++/// declares no cycle value: a defect of the asker — a build solves a cycle above the engine (a component's members to a
++/// fixed point in one question), or each question on it declares what a cycle answers.
++fn cycle_defect(route: List<EngineQuestion>) {
++    let through = route.drop(1).map("`${it.query}`").join(", ")
++    let way = if through == "" { "while it was being worked out" } else { "through ${through}" }
++    avra_trap(
++        "`${route[0].query}` asked itself ${way}: a question's reads never cycle, unless each question on the cycle declares what a cycle answers",
++    )
++}
++
++fn unread_defect() { avra_trap("the engine kept bytes that do not read back as what was saved") }
++
++extern fn avra_trap(message: string)
++
++/// What a run answered, what it read, the rows it wrote, and the blobs it kept.
++type EngineRun = { bytes: Bytes, reads: List<EngineRead>, rows: List<EngineFact>, kept: List<EngineHash>, rests: int }
++
++impl EngineRun {
++    /// The trace of it: it answered `answer`, reading `reads`, `micros` long.
++    fn trace(answer: EngineHash, reads: List<EngineRead>, micros: int) -> EngineTrace {
++        EngineTrace {
++            answer: answer,
++            reads: reads,
++            rows: self.rows,
++            stamp: null,
++            micros: micros,
++            kept: self.kept,
++        }
++    }
++}
++
++/// Each definition by the query it defines.
++fn by_query(definitions: List<EngineDefinition>) -> Map<string, EngineDefinition> {
++    mut out: Map<string, EngineDefinition> = {}
++    for d in definitions { out.set(d.query, d) }
++    out
++}
++
++/// The name a question's traces are kept under: its key, apart from every blob's.
++fn traces_key(key: EngineHash) -> EngineHash { EngineHash { high: key.high ^ TRACES_HIGH, low: key.low ^ TRACES_LOW } }
++
++/// What a question's key is turned by to name its traces: a name no hash of a question's bytes meets but by chance.
++const TRACES_HIGH: int = 7046029254386353131
++const TRACES_LOW: int = 4354685564936845355
++
++/// The engine every question asks, unless a program opens its own: one in memory, which learns each definition from the
++/// first ask of it. Listing every one here would make each question's code reach every question's.
++export ctx engine: Engine = default_engine()
++
++once fn default_engine() -> Engine { Engine.opened(memory_store(), []) }
++
++/// The value `bytes` the engine kept hold, read by `read`: an argument or an answer. Bytes it kept that don't read
++/// back are its defect. What read back rides a one-cell list, never a `T?`: `T` may itself be absent.
++export fn read_back<T>(bytes: Bytes, read: fn(EngineView) -> Result<T, EngineBroken>) -> T { read_viewed(viewed(bytes), read) }
++
++/// The value the view `v` of what the engine kept holds, read by `read` where it lies.
++fn read_viewed<T>(
++    v: Result<EngineView, EngineBroken>,
++    read: fn(EngineView) -> Result<T, EngineBroken>,
++) -> T {
++    let whole: List<T> = match v {
++        .Ok(v) -> match read(v) { .Ok(t) -> [t], .Err(_) -> [] },
++        .Err(_) -> [],
++    }
++    if whole.is_empty() { unread_defect() }
++    whole[0]
++}
++
++/// The answer to `q` from the engine in force, which learns `definition` first where it doesn't know it: what a
++/// question's wrapper asks through, so a question no `collect` sees (one a test declares) is still answered.
++export fn asked_defined(q: EngineQuestion, definition: EngineDefinition) -> Bytes {
++    in_force().defined(definition)
++    in_force().asked(q)
++}
++
++/// `q`'s answer pinned as `answer` in the engine in force: what a question's generated `_set` pins through.
++export fn answer_set(q: EngineQuestion, answer: Bytes) { in_force().set(q, answer) }
++
++/// AN ANSWER HELD LIVE: the engine that found it, its question's key and its answer's hash, and the value itself — what
++/// a question's wrapper answers from without writing or reading a byte, while that engine still holds that answer for
++/// that question.
++export type EngineLive<T> = { engine: int, key: EngineHash, answer: EngineHash, value: T }
++
++/// Whether the engine in force answers from a live value made in `engine` for the question known as `key`, answering
++/// `answer`: it is that engine and it holds that answer for it still — an answer let go, or one a cycle has not settled,
++/// is held by nothing. Where it does, the question asking records the read, as an ask would.
++export fn live_found(engine: int, key: EngineHash, answer: EngineHash) -> bool {
++    let e = in_force()
++    if e.id != engine || e.held_answer(key) != answer { return false }
++    e.read_noted(key, answer)
++    true
++}
++
++/// Whether the last run the engine in force began worked out the question known as `key` and made `answer` from its own
++/// bytes: then the value that run returned is that answer, and its asker takes it rather than reading it back.
++export fn made_here(key: EngineHash, answer: EngineHash) -> bool {
++    let m? = in_force().made.get() else { return false }
++    m.question == key && m.saw == answer
++}
++
++/// The hash of `q`'s answer from the engine in force, which learns `definition` first where it doesn't know it.
++export fn answered_defined(q: EngineQuestion, definition: EngineDefinition) -> EngineHash {
++    let e = in_force()
++    e.defined(definition)
++    e.asked_hash(q)
++}
++
++/// The answer hashed `answer` to `q`, saved where the store of the engine in force lies it and read by `read` only where
++/// it is owned, counted as one answer read back.
++export fn answer_saved<T>(
++    q: EngineQuestion,
++    answer: EngineHash,
++    read: fn(EngineView) -> Result<T, EngineBroken>,
++) -> Saved<T> {
++    read_backs().set(read_backs().get() + 1)
++    let view = read_viewed(in_force().store.laid(answer)!, laid_as)
++    if traced() { eprintln("Q read ${q.query} ${view.length}") }
++    saved_at(q.query, view, read)
++}
++
++/// A view, as itself.
++fn laid_as(v: EngineView) -> Result<EngineView, EngineBroken> { v }
++
++/// How many answers this process has read back from a store: what a question's wrapper reads where no live value holds.
++export fn answers_read() -> int { read_backs().get() }
++
++once fn read_backs() -> Cell<int> { Cell.new(0) }
++
++/// Which engine is in force: what a live value is made under.
++export fn engine_in_force() -> int { in_force().id }
++
++/// A fresh engine's identity in this process.
++fn engine_minted() -> int {
++    engines_minted().set(engines_minted().get() + 1)
++    engines_minted().get()
++}
++
++once fn engines_minted() -> Cell<int> { Cell.new(0) }
++
++/// The answer to `q` from the engine in force: what generated code asks through.
++export fn asked(q: EngineQuestion) -> Bytes { in_force().asked(q) }
++
++/// THE ENGINE IN FORCE: the one working out the innermost question, else the `engine` context. A question's asks go to
++/// the engine answering it, whatever context its code was made under — a fn value keeps the contexts set where it was
++/// made, so a definition made where another engine was in force would otherwise ask that one.
++export fn in_force() -> Engine { working().get().last() ?? ctx.engine }
++
++/// What the question being worked out answers is this run's alone, asked again by the next (`Engine.not_kept`).
++export fn not_kept() { in_force().not_kept() }
++
++/// The engines in this process that read through another or are read through, by id: held until each is closed, so no
++/// engine holds another and two that read through each other are no cycle.
++once fn reading() -> Cell<Map<int, Engine>> { Cell.new({}) }
++
++/// How many engines in this process read through another or are read through, and are not closed.
++export fn engines_reading() -> int { reading().get().length }
++
++/// The engine known as `id` among those reading, while it is open.
++fn engine_reading(id: int) -> Engine? { reading().get().get(id) }
++
++/// The engines working out a question in this process, innermost last.
++once fn working() -> Cell<List<Engine>> { Cell.new([]) }
++
++/// The innermost engine working let go.
++fn working_popped() { let _ = popped(working()) }
++
++/// The innermost of `stack`, taken off it in place.
++fn popped<T>(stack: Cell<List<T>>) -> T {
++    mut open = stack.get()
++    stack.set([])
++    let last = open.pop()
++    stack.set(open)
++    last
++}
++
++/// How many times a least question's cycle is run again before its answer is called unsettled: an answer that only
++/// grows settles within the height of its type's order, and one that does not is a definition's defect.
++const LEAST_TURNS: int = 10000
++
++/// Each of `keys` taken out of `known`, in place.
++fn without<V>(known: Cell<Map<EngineHash, V>>, keys: List<EngineHash>) {
++    if known.get().is_empty() { return }
++    mut left = known.get()
++    known.set({})
++    for k in keys { let _ = left.remove(k) }
++    known.set(left)
++}
++
++/// The lesser of `a` and `b`.
++fn least_of(a: int, b: int) -> int { if b < a { b } else { a } }
++
++fn unsettled_defect(q: EngineQuestion) {
++    avra_trap(
++        "`${q.query}` is solved least and its answer never settled: a least question's answer only grows as what it reads grows",
++    )
++}
++
++/// Whether this process says each question it works out on stderr — its kind, its time and its answer's octets —
++/// as it goes, so a run that dies still names what it was making.
++fn traced() -> bool { trace_word() != TRACE_OFF }
++
++/// The trace switch as this process reads it, once.
++once fn trace_word() -> string { env(TRACE_SWITCH) ?? TRACE_OFF }
++
++/// The variable that switches the trace on, and the value that holds it off: a process this one runs to make an answer is
++/// handed it off, so what the answer says never depends on whether its maker was traced.
++export const TRACE_SWITCH: string = "AVRA_ENGINE_TRACE"
++
++export const TRACE_OFF: string = "0"
+diff --git a/ty/packages/std-engine/src/engine.av.rej b/ty/packages/std-engine/src/engine.av.rej
+new file mode 100644
+index 0000000..4c4fc48
+--- /dev/null
++++ b/ty/packages/std-engine/src/engine.av.rej
+@@ -0,0 +1,10 @@
++@@ -329,7 +329,9 @@
++         self.worked.push(q)
++         let began = micros_now()
++         let before = (definition.stamp)(self, q.arguments)
+++        if nodes_censused() { avra_engine_census_entered(q.query) }
++         let run = self.solved(q, definition)
+++        if nodes_censused() { avra_engine_census_left() }
++         let cycled = self.cycled.get().contains(q.key())
++         if cycled { self.cycled.set(self.cycled.get().filter(it != q.key())) }
++         let trace = EngineTrace {
+diff --git a/ty/packages/std-engine/src/frontier.av.orig b/ty/packages/std-engine/src/frontier.av.orig
+new file mode 100644
+index 0000000..19fcf6d
+--- /dev/null
++++ b/ty/packages/std-engine/src/frontier.av.orig
+@@ -0,0 +1,957 @@
++//! THE FRONTIER: what an engine held when it closed, so the next process starts where it stopped. It is every answer
++//! held, the reverse index of reads, and the stamp each input was read under. Resuming stats each stamped input once
++//! and lets go of what read the ones that moved; an input nothing stamped is asked again, and moves only where its
++//! answer did. Nothing else is asked, so a run where nothing changed is one stat pass. A frontier keeps only what its
++//! process changed over the one it resumed, resting on that one's base, until the change outgrows a share of it.
++//! A frontier is a ROOT: each name keeps the frontier last saved under it and the one before, so a revert stays warm,
++//! and a store that outgrows what it held after its last compaction keeps what those reach and lets go of the rest.
++//! A COMPACTION RUNS BESIDE BUILDS: what is kept of what is mostly dead is written again and the rest listed to leave; it
++//! goes once every store that stood open before it was listed has closed, and what is kept is marked again then, what
++//! those builds kept among it. So an answer a kept frontier or a standing build holds never loses a blob it names, and no
++//! build waits for a compaction. A build holds the frontier it took up as long as it lives, so one replaced meanwhile is
++//! still a root. An answer whose blob is gone all the same — a file
++//! removed by hand — is let go where it is missed (`placed`), so it is asked again.
++use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
++use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
++use @std.engine.store.{COPY_MOST, EngineSwept}
++use @std.io.{exists, is_dir, list_dir}
++use @std.time.{wall_secs}
++
++/// An input held, the stamp it was read under (none where there was no telling), and the pin it rests on, where it reads
++/// what is resolved by content: while that pin is held, the input is as it was, and the disk is asked nothing.
++@Encoded
++export type EngineStamped = { key: EngineHash, stamp: int?, pin: string? = null }
++
++@Encoded
++type EngineHeld = { key: EngineHash, answer: EngineHash }
++
++@Encoded
++type EngineReaders = { read: EngineHash, by: List<EngineHash> }
++
++@Encoded
++type EngineFrontier = {
++    held: List<EngineHeld>,
++    readers: List<EngineReaders>,
++    inputs: List<EngineStamped>,
++    places: List<EnginePlacement> = [],
++    base: EngineHash? = null,
++    gone: List<EngineHash> = [],
++}
++
++/// A package and the directory it lay in.
++@Encoded
++type EnginePlacement = { package: string, dir: string }
++
++/// The blobs kept beside the answer `answer` of the question known as `key`.
++@Encoded
++type EngineBeside = { key: EngineHash, answer: EngineHash, kept: List<EngineHash> }
++
++/// What the answers a frontier holds kept beside them, named by the frontier's blob: a question's traces are one list for
++/// every program that asks it, so another's may have put this one's out, and what a frontier holds is told by none but it.
++@Encoded
++type EngineBesides = { all: List<EngineBeside> }
++
++/// Every name a frontier was kept under in a store.
++@Encoded
++type EngineFrontiers = { names: List<string> }
++
++/// What a compiler tells of a frontier it keeps, for every compiler to read whatever the frontier is laid as: the word its
++/// layout goes by, the names it is kept under, and the name its keeper is told under. THIS RECORD AND THE KEEPER'S NEVER
++/// CHANGE: by them a compaction knows of a frontier it cannot read.
++@Encoded
++export type EngineRooted = { layout: string, name: string, roots: List<EngineHash>, keeper: EngineHash }
++
++@Encoded
++export type EngineRoots = { all: List<EngineRooted> }
++
++/// A name a compaction starts from, a frontier's or its keeper's, and what the frontier goes by:
++/// none of one a build took up.
++type EngineRoot = { key: EngineHash, frontier: bool = true, name: string? = null }
++
++/// A frontier a compaction would keep: what it is laid as, when its keeper last told it kept, in milliseconds of the wall
++/// clock, how many answers it holds, and how many hashes it alone reaches with the one before it, and whether its own blob,
++/// or the one it rests on, is gone: then nothing reads it, and what it held is worked out again. `missing` is how many of
++/// what it reaches no record stands of: none, unless something kept was let go of.
++export type EngineFrontierTold = { name: string, layout: string, kept_ms: int, answers: int, reaches: int, lost: bool, missing: int = 0 }
++
++/// Whether a frontier was found retired by a compaction, and the note of its keeper that said so.
++type EngineJudged = { retired: bool, keeper: EngineHash? }
++
++/// How many answers the frontier `name` held.
++@Encoded
++type EngineStanding = { name: string, held: int }
++
++@Encoded
++type EngineStandings = { all: List<EngineStanding> }
++
++/// What a store held when it was last compacted.
++@Encoded
++type EngineCompacted = { octets: int }
++
++/// Who keeps a frontier, and when it last did: the directory of the program it is the build of, none where no program
++/// named one, and the wall clock in milliseconds, since a clock counting from a boot says nothing after the next.
++@Encoded
++type EngineKeeper = { root: string? = null, kept_ms: int }
++
++/// A frontier read where it lies: its held answers and its readers, each list ascending by its key's high word, a key
++/// found by halving — what a resumed process never asks of it is never read.
++export type EngineLaid = { held: EngineView, readers: EngineView, blob: EngineHash? = null }
++
++impl EngineLaid {
++    /// The answer the frontier held for `key`, or none.
++    fn answer(key: EngineHash) -> EngineHash? {
++        let at? = laid_at(self.held, key) else { return null }
++        item_read(self.held, at, (v) -> EngineHeld.answer_in(v)).ok()
++    }
++
++    /// The questions the frontier knew read `key`.
++    fn readers_of(key: EngineHash) -> List<EngineHash> {
++        let at? = laid_at(self.readers, key) else { return [] }
++        item_read(self.readers, at, (v) -> EngineReaders.by_in(v)).ok() ?? []
++    }
++
++    /// Every answer the frontier held.
++    fn every_held() -> List<EngineHeld> { laid_items(self.held, (v) -> EngineHeld.viewed_as(v)) }
++
++    /// Every reader the frontier knew, by what it read.
++    fn every_reader() -> List<EngineReaders> { laid_items(self.readers, (v) -> EngineReaders.viewed_as(v)) }
++
++    /// The frontier, known as kept under `blob`.
++    fn with_blob(blob: EngineHash) -> EngineLaid { self with { blob: blob } }
++
++    /// How many answers the frontier held.
++    fn size() -> int { self.held.header().ok() ?? 0 }
++}
++
++/// Where `key` lies in `items`, records ascending by the high word of their first field: the first whose high word is
++/// not below it, then onward while it matches.
++fn laid_at(items: EngineView, key: EngineHash) -> int? {
++    let n = items.header().ok() ?? 0
++    mut low = 0
++    mut high = n
++    while low < high {
++        let mid = (low + high) / 2
++        let k? = key_at(items, mid) else { return null }
++        if k.high < key.high { low = mid + 1 } else { high = mid }
++    }
++    for i in low..n {
++        let k? = key_at(items, i) else { return null }
++        if k.high != key.high { return null }
++        if k == key { return i }
++    }
++    null
++}
++
++/// The key of record `i` of `items`: its first field.
++fn key_at(items: EngineView, i: int) -> EngineHash? { item_read(items, i, (v) -> EngineHash.viewed_as(v.child(0)?)).ok() }
++
++/// Each record of `items`, read by `read`; one that reads broken is left out.
++fn laid_items<T>(items: EngineView, read: fn(EngineView) -> Result<T, EngineBroken>) -> List<T> {
++    [r! for i in 0..items.header().ok() ?? 0 for r in [item_read(items, i, read).ok()] if r != null]
++}
++
++/// Record `i` of `items`, read by `read`.
++fn item_read<T>(items: EngineView, i: int, read: fn(EngineView) -> Result<T, EngineBroken>) -> Result<
++    T,
++    EngineBroken,
++> { read(items.child(i + 1)?) }
++
++impl Engine {
++    /// What this engine holds that its store keeps for the processes after this one, kept as the frontier `name` of the
++    /// program at `root` — as `frontier_named` names it — the one it replaces kept as the one before. It reads and writes
++    /// this frontier alone: a compaction reads every frontier the store keeps, so it is the store's own job (`outgrown`
++    /// says when one is owed), never a keeper's.
++    fn kept_frontier(name: string, root: string? = null) {
++        self.kept_as(frontier_named(name, root), root)
++    }
++
++    /// What this engine holds kept as the frontier `name`, kept by the program at `root`.
++    fn kept_as(name: string, root: string?) {
++        let frontier = self.delta() ?? self.whole()
++        let now = self.store.kept(frontier.saved())
++        // a compaction lets go of what is named and not of its name, so what is named is asked for
++        if self.named_blob(besides_key(now)) == null { self.besides_kept(now, frontier) }
++        let was = self.store.named(frontier_key(name))
++        if was != null && was != now { self.store.name(previous_key(name), was!) }
++        self.store.name(frontier_key(name), now)
++        if !self.frontier_names().contains(name) || !self.told_rooted(name) { self.store.in_turn(() -> self.frontier_listed(name)) }
++        // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
++        self.kept_by(name, root, wall_secs() * 1000)
++    }
++
++    /// The keeper of the frontier `name` of this layout told: the program at `root`, at `at_ms` of the wall clock.
++    fn kept_by(name: string, root: string?, at_ms: int) {
++        self
++            .store
++            .name(
++                keeper_key("${LAYOUT}${name}"),
++                self.store.kept(EngineKeeper { root: root, kept_ms: at_ms }.saved()),
++            )
++    }
++
++    /// The frontier `name` listed among the store's, beside each already there, and what it stands by rooted for every
++    /// compiler.
++    fn frontier_listed(name: string) {
++        let names = self.frontier_names()
++        if !names.contains(name) {
++            self
++                .store
++                .name(
++                    frontiers_key(),
++                    self.store.kept(EngineFrontiers { names: names.concat([name]) }.saved()),
++                )
++        }
++        if self.told_rooted(name) { return }
++        let mine = EngineRooted {
++            layout: LAYOUT,
++            name: name,
++            roots: [frontier_key(name), previous_key(name)],
++            keeper: keeper_key("${LAYOUT}${name}"),
++        }
++        self
++            .store
++            .name(
++                roots_key(),
++                self.store.kept(EngineRoots { all: self.roots_told().concat([mine]) }.saved()),
++            )
++    }
++
++    /// What every compiler that kept a frontier here told of it.
++    fn roots_told() -> List<EngineRooted> {
++        let saved? = self.named_blob(roots_key()) else { return [] }
++        EngineRoots.from_saved(saved)?.all ?? []
++    }
++
++    /// Whether the frontier `name` of this layout is told for every compiler.
++    fn told_rooted(name: string) -> bool { self.roots_told().any((r) -> r.name == name && r.layout == LAYOUT) }
++
++    /// A frontier that stands here and is laid in a way this compiler does not know, so what it reaches cannot be told:
++    /// none where there is none.
++    fn strange_frontier(retired: fn(EngineHash, EngineHash) -> bool) -> EngineRooted? {
++        self
++            .roots_told()
++            .find(
++                (r) -> !LAYOUTS.contains(r.layout) &&
++                    !retired(frontier_key(r.name, r.layout), r.keeper) &&
++                    r.roots.any((k) -> self.store.named(k) != null),
++            )
++    }
++
++    /// Whether the store holds more than `OUTGROWN` times what it held after its last compaction: a compaction is owed.
++    fn outgrown() -> bool { self.store.octets() > OUTGROWN * self.compacted_octets() }
++
++    /// Everything this engine holds, as a frontier standing alone.
++    fn whole() -> EngineFrontier {
++        EngineFrontier {
++            held: [EngineHeld { key: k, answer: a } for k, a in self.every_held() if self.keeps(k, a)]
++                .sorted_by_key(it.key.high),
++            readers: [EngineReaders { read: k, by: by } for k, by in self.every_reader()]
++                .sorted_by_key(it.read.high),
++            inputs: self.stamped.get().values(),
++            places: self.placements(),
++        }
++    }
++
++    /// Whether the store keeps `answer`, held for `key`, and each blob kept beside it, for the processes after this one:
++    /// what the disk refused is this process's alone.
++    fn keeps(key: EngineHash, answer: EngineHash) -> bool {
++        !self.store.held_aside(answer) &&
++            !(self.beside.get().get(key) ?? []).any((b) -> self.store.held_aside(b))
++    }
++
++    /// What the answers of `frontier`, kept as the blob `h`, kept beside them, named by it: none where they kept nothing.
++    fn besides_kept(h: EngineHash, frontier: EngineFrontier) {
++        let mine = self.beside.get()
++        let before = by_question(if frontier.base == null { self.laid_besides() } else { [] })
++        let all = [b for e in frontier.held for b in [
++            EngineBeside {
++                key: e.key,
++                answer: e.answer,
++                kept: mine.get(e.key) ?? beside_before(before, e),
++            },
++        ] if !b.kept.is_empty()]
++        if !all.is_empty() { self.store.name(besides_key(h), self.store.kept(EngineBesides { all: all }.saved())) }
++    }
++
++    /// What the answers of the frontier this process resumed kept beside them, as that frontier tells it.
++    fn laid_besides() -> List<EngineBeside> {
++        let blob? = self.laid.get()?.blob else { return [] }
++        self.besides_of(blob)
++    }
++
++    /// What the answers of the frontier kept as the blob `h` alone, its base's apart, kept beside them.
++    fn besides_of(h: EngineHash) -> List<EngineBeside> {
++        let saved? = self.named_blob(besides_key(h)) else { return [] }
++        EngineBesides.from_saved(saved)?.all ?? []
++    }
++
++    /// What this process changed over the frontier it resumed, as a frontier resting on that one: answers that are new
++    /// or moved, readers the base did not know, and the keys let go: each the base answers and this frontier does not, an
++    /// answer the disk refused among them, so none is read from the base as it was before. An answer let go and found again
++    /// as it was, with the blobs it kept beside it, moved nothing. None where nothing was resumed, or where the
++    /// change has outgrown a share of its base, so a run of edits is folded into a frontier standing alone.
++    fn delta() -> EngineFrontier? {
++        let laid? = self.laid.get() else { return null }
++        let base? = laid.blob else { return null }
++        let unlaid = self.unlaid.get()
++        let mine = self.beside.get()
++        let before = by_question(self.laid_besides())
++        let held = [EngineHeld { key: k, answer: a } for k, a in self.held.get() if self.keeps(k, a) &&
++            (laid.answer(k) != a || unlaid.has(k) && mine.get(k) ?? [] != before.get(k)?.kept ?? [])]
++        let readers = [r for k, by in self.readers.get() for r in [unknown_readers(laid, k, by.get())] if !r.by.is_empty()]
++        let refused = [k for k, a in self.held.get() if !self.keeps(k, a) && (unlaid.has(k) || laid.answer(k) != null)]
++        let gone = [k for k, _g in unlaid if !self.held.get().has(k)].concat(refused)
++        if (held.length + readers.length + gone.length) * DELTA_SHARE > laid.size() { return null }
++        EngineFrontier {
++            held: held,
++            readers: readers,
++            inputs: self.stamped.get().values(),
++            places: self.placements(),
++            base: base,
++            gone: gone,
++        }
++    }
++
++    /// Where each package lies, as a frontier keeps it.
++    fn placements() -> List<EnginePlacement> { [EnginePlacement { package: p, dir: d } for p, d in self.places.get()] }
++
++    /// Every blob no kept frontier and nothing this engine holds reaches, let go: how many files went, or none where
++    /// a store that stood before still does.
++    fn compacted() -> int? { self.compacting().ended() }
++
++    /// A compaction begun, what stands now marked. It writes beside the store only where `spare` octets of its disk stay
++    /// free, and goes on though the frontiers hold far less than they did where `less`.
++    fn compacting(spare: int = COMPACTION_SPARE, less: bool = false) -> EngineCompaction {
++        self.store.sweeping(spare, COPY_MOST)
++        let begun = EngineCompaction { engine: self, less: less }
++        begun.marked()
++        begun
++    }
++
++    /// The frontier kept as `h`, read alone and let go: its blob, its base, the questions its readers name and its inputs
++    /// marked reached, and each answer it holds marked held. How many answers it holds; none where it is not to be read,
++    /// though it lies here.
++    fn frontier_reached(
++        h: EngineHash,
++        reached: EngineHashes,
++        asked: EngineHashes,
++        held: EngineHashes,
++    ) -> int? {
++        let base = self.base_of(h)
++        // no run takes up one that is gone, or whose base is: it keeps nothing here and stops nothing
++        if !self.store.contains(h) || base != null && !self.store.contains(base!) { return 0 }
++        reached.mark(h)
++        if base != null { reached.mark(base!) }
++        let f? = self.frontier_saved(h) else { return null }
++        for r in f.readers {
++            reached.mark(r.read)
++            for b in r.by { reached.mark(b) }
++        }
++        for s in f.inputs { reached.mark(s.key) }
++        for e in f.held { held_marked(e.key, e.answer, reached, asked, held) }
++        for b in [h].concat(if base == null { [] } else { [base!] }) { self.besides_reached(b, reached, held) }
++        f.held.length
++    }
++
++    /// What the answers of the frontier kept as the blob `h` kept beside them marked, each still held: the name and the
++    /// blob that tell it, and the blobs.
++    fn besides_reached(h: EngineHash, reached: EngineHashes, held: EngineHashes) {
++        let told? = self.store.named(besides_key(h)) else { return }
++        reached.mark(besides_key(h))
++        reached.mark(told)
++        for b in self.besides_of(h) { if held.has_pair(b.key, b.answer) { for k in b.kept { reached.mark(k) } } }
++    }
++
++    /// What the question known as `key` reaches marked: the question, its traces' name and blob, and, of each trace
++    /// answering what is held of it, the blobs it kept and the questions it read. A trace of an answer nobody holds is
++    /// listed still, and holds no longer once a blob of it goes (`EngineTraces.holding`). Whether its traces, where they lie
++    /// here, were to be read.
++    fn traces_kept(key: EngineHash, held: EngineHashes, reached: EngineHashes) -> bool {
++        reached.mark(key)
++        let blob? = self.store.named(traces_key(key)) else { return true }
++        reached.mark(traces_key(key))
++        reached.mark(blob)
++        let all? = self.kept_traces(key) else { return !self.store.contains(blob) }
++        for t in all.newest {
++            if !held.has_pair(key, t.answer) { continue }
++            for h in t.kept { reached.mark(h) }
++            for r in t.reads { reached.mark(r.question) }
++            let cycle = t.reads.first()?.saw
++            // one record is every question's on the cycle: read once
++            if cycle != null && cycle!.turned() == t.reads[0].question && !reached.has(cycle!) {
++                reached.mark(cycle!)
++                for m in self.cycle_kept(cycle!)?.members ?? [] {
++                    reached.mark(m.question)
++                    for r in m.reads { reached.mark(r.question) }
++                }
++            }
++        }
++        true
++    }
++
++    /// Whether the traces of the question known as `key` are other than those marked in `reached`.
++    fn traces_moved(key: EngineHash, reached: EngineHashes) -> bool {
++        let blob? = self.store.named(traces_key(key)) else { return false }
++        !reached.has(blob)
++    }
++
++    /// The name of every frontier a compaction keeps, of each layout this compiler reads, the one before it and its keeper,
++    /// where the store names one, and the name of each a standing build began from. Read in the turn a build takes a frontier up in, and what is held
++    /// before what is named: a build that kept one of its own and closed meanwhile named it by then.
++    fn compaction_roots(retired: fn(EngineHash, EngineHash) -> bool) -> List<EngineRoot> {
++        let roots: Cell<List<EngineRoot>> = Cell.new([])
++        self
++            .store
++            .in_turn(
++                () -> {
++                    let begun = self.store.leases()
++                    roots
++                        .set(
++                            [r for r in self
++                                .named_roots(retired)
++                                .concat(begun.map((k) -> EngineRoot { key: k })) if self.store.named(r.key) != null],
++                        )
++                },
++            )
++        roots.get()
++    }
++
++    fn named_roots(retired: fn(EngineHash, EngineHash) -> bool) -> List<EngineRoot> {
++        [r for n in self.frontier_names() for l in LAYOUTS if !retired(frontier_key(n, l), self.keeper_of(n, l)) for r in [
++            EngineRoot { key: frontier_key(n, l), name: n },
++            EngineRoot { key: previous_key(n, l), name: n },
++            EngineRoot { key: self.keeper_of(n, l), frontier: false },
++        ]]
++    }
++
++    /// Every frontier a compaction begun now would keep, each read by itself, the last kept first.
++    fn frontiers_told() -> List<EngineFrontierTold> {
++        [self.frontier_told(n, l) for n in self.frontier_names() for l in LAYOUTS if !self.retired(n, l) && self.store.named(frontier_key(n, l)) != null]
++            .sorted_by_key(0 - it.kept_ms)
++    }
++
++    fn frontier_told(name: string, layout: string) -> EngineFrontierTold {
++        let reached = hashes()
++        let asked = hashes()
++        let held = hashes()
++        let answers = [self.frontier_reached(h!, reached, asked, held) ?? 0 for k in [frontier_key(name, layout), previous_key(name, layout)] for h in [self.store.named(k)] if h != null]
++        asked.each((k) -> { let _ = self.traces_kept(k, held, reached) })
++        let missing: Cell<int> = Cell.new(0)
++        reached.each((h) -> { if !self.store.recorded(h) { missing.set(missing.get() + 1) } })
++        let told = EngineFrontierTold {
++            missing: missing.get(),
++            name: name,
++            layout: layout,
++            kept_ms: EngineKeeper.from_saved(self.named_blob(self.keeper_of(name, layout)) ?? "".bytes())?.kept_ms ?? 0,
++            answers: answers.first() ?? 0,
++            reaches: reached.count(),
++            lost: self.frontier_lost(name, layout),
++        }
++        for set in [reached, asked, held] { set.freed() }
++        told
++    }
++
++    /// Whether the frontier `name`, laid as `layout`, is told by name and is not to be read: its blob is gone, or its base's.
++    fn frontier_lost(name: string, layout: string) -> bool {
++        let h? = self.store.named(frontier_key(name, layout)) else { return false }
++        self.frontier_saved(h) == null
++    }
++
++    /// The name the keeper of the frontier `name`, laid as `layout`, is told under: one told of the name alone speaks for
++    /// each layout that has none of its own.
++    fn keeper_of(name: string, layout: string) -> EngineHash {
++        let own = keeper_key("${layout}${name}")
++        if self.store.named(own) == null { keeper_key(name) } else { own }
++    }
++
++    /// The store's lists of its frontiers, as they reach: the name of each and its blob, where one is kept.
++    fn listing_reached() -> List<EngineHash> {
++        [h for k in [frontiers_key(), roots_key(), standing_key()] for b in [self.store.named(k)] if b != null for h in [k, b!]]
++    }
++
++    /// The frontier kept under `name`, read whole.
++    fn frontier(name: string) -> EngineFrontier? { self.frontier_saved(self.store.named(frontier_key(name))?) }
++
++    /// The frontier kept as the blob `h`.
++    fn frontier_saved(h: EngineHash) -> EngineFrontier? {
++        let f? = EngineFrontier.from_saved(self.store.blob(h)?) else { return null }
++        let base_blob? = f.base else { return f }
++        let base? = EngineFrontier.from_saved(self.store.blob(base_blob)?) else { return null }
++        mut over: Map<EngineHash, bool> = {}
++        for k in f.held.map(it.key).concat(f.gone) { over.set(k, true) }
++        f with { held: [h for h in base.held if !over.has(h.key)].concat(f.held), readers: base.readers.concat(f.readers), base: null, gone: [] }
++    }
++
++    /// The blob the frontier kept as `h` rests on, where it is a delta.
++    fn base_of(h: EngineHash) -> EngineHash? { EngineFrontier.base_in(viewed(self.store.blob(h)?).ok()?).ok() ?? null }
++
++    /// The names frontiers were kept under in this store.
++    fn frontier_names() -> List<string> {
++        let saved? = self.named_blob(frontiers_key()) else { return [] }
++        EngineFrontiers.from_saved(saved)?.names ?? []
++    }
++
++    /// WHETHER THE FRONTIER `name` IS RETIRED: the program it was the build of is gone from the disk (`program_stands`),
++    /// or nobody has kept it for `RETIRED_AFTER_MS`. A retired frontier roots nothing, so a compaction lets go of what it alone reached; a
++    /// frontier kept before keepers were told is no one's to retire.
++    fn retired(name: string, layout: string = LAYOUT) -> bool { self.kept_no_more(self.keeper_of(name, layout)) }
++
++    /// Whether the keeper told under `key` keeps its frontier no more.
++    fn kept_no_more(key: EngineHash) -> bool {
++        let told? = self.store.named(key) else { return false }
++        // told and gone: a compaction let the frontier go, and its keeper with it
++        let saved? = self.store.blob(told) else { return true }
++        let keeper? = EngineKeeper.from_saved(saved) else { return false }
++        // LICENSED input.clock: how long since a frontier was kept, read only to retire it
++        if keeper.kept_ms > BOOT_CLOCK_END && wall_secs() * 1000 - keeper.kept_ms > RETIRED_AFTER_MS { return true }
++        let root? = keeper.root else { return false }
++        !program_stands(root)
++    }
++
++    /// Why a compaction begun now would stand back as the last one did: the room it lacked is lacking still, or a store it
++    /// waited for stands open yet. None where none stood back since the last whole one, or what stopped it has changed.
++    fn stands_back() -> EngineStoodBack? {
++        let note? = EngineStoodBack.from_saved(self.named_blob(stood_back_key())?) else { return null }
++        match note {
++            .Crowded -> if self.store.drained() { null } else { note },
++            .Short(wants) -> if self.store.room() < wants { note } else { null },
++            .Unkept(until) -> if wall_secs() < until { note } else { null },
++            .Strange(_, until) -> if wall_secs() < until { note } else { null },
++            .Shrunk(_, _, until) -> if wall_secs() < until { note } else { null },
++        }
++    }
++
++    /// How many answers each frontier held when a compaction last ended, by its name.
++    fn last_standing() -> List<EngineStanding> {
++        let saved? = self.named_blob(standing_key()) else { return [] }
++        EngineStandings.from_saved(saved)?.all ?? []
++    }
++
++    /// A compaction stood back, and why: what the next one asks before it marks anything.
++    fn stood_back(why: EngineStoodBack) { self.store.name(stood_back_key(), self.store.kept(why.saved())) }
++
++    /// The octets the store held when it was last compacted; none where it never was.
++    fn compacted_octets() -> int {
++        let saved? = self.named_blob(compacted_key()) else { return 0 }
++        EngineCompacted.from_saved(saved)?.octets ?? 0
++    }
++
++    /// The blob the name `key` names, where it names one the store holds.
++    fn named_blob(key: EngineHash) -> Bytes? { self.store.blob(self.store.named(key)?) }
++
++    /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it: what it held is held again,
++    /// and what read an input whose stamp moved, or that this program cannot ask, is let go.
++    fn resumed(name: string, root: string? = null) {
++        let blob? = self.begun_at(frontier_named(name, root), root) else { return }
++        let bytes? = self.store.blob(blob) else { return }
++        let top? = viewed(bytes).ok() else { return }
++        let laid? = self.laid_under(blob, top) else { return }
++        for p in EngineFrontier.places_in(top).ok() ?? [] { if !self.places.get().has(p.package) { self.places.put(p.package, p.dir) } }
++        let kept = EngineFrontier.inputs_in(top).ok() ?? []
++        let asked = [self.defines(s.key) for s in kept]
++        let inputs = [s for i, s in kept if asked[i]]
++        self.laid.set(laid)
++        self.changed([s.key for i, s in kept if !asked[i]])
++        for s in inputs { self.stamped.put(s.key, s) }
++        let held_pins = [self.pin_spelled(p, by) for p, by in self.pins.get()]
++        self.changed([s.key for s in inputs if told(s) && !self.still(s, held_pins)])
++        let untold = inputs.filter(!told(it)).map(it.key)
++        let before = [self.held_answer(k) for k in untold]
++        self.let_go(untold)
++        self.changed([k for i, k in untold if self.answer_moved(k, before[i])])
++    }
++
++    /// The frontier `name` held for as long as this store stands: its blob, named by a name of its own and that name leased,
++    /// in the turn a compaction reads both in, so it finds this one named or held. One retired is told kept, so it is no
++    /// more. None where it is named nothing.
++    fn begun_at(name: string, root: string?) -> EngineHash? {
++        // LICENSED input.clock: a frontier taken up is told kept, so no compaction retires it meanwhile
++        if self.retired(name) { self.kept_by(name, root, wall_secs() * 1000) }
++        let begun: Cell<EngineHash?> = Cell.new(null)
++        self.store.in_turn(() -> begun.set(self.begun_now(name)))
++        begun.get()
++    }
++
++    /// The frontier `name` as it is named now, held: to be asked in turn.
++    fn begun_now(name: string) -> EngineHash? {
++        let now? = self.store.named(frontier_key(name)) else { return null }
++        let held = taken_up_key(now)
++        if self.store.named(held) == null { self.store.name(held, now) }
++        let _ = self.store.begun_from(held)
++        now
++    }
++
++    /// The frontier kept as the blob `blob`, read as `root`, laid where it lies: a frontier standing alone is the laid
++    /// one, and a delta's base is, its own answers, readers and keys let go taken up over it.
++    fn laid_under(blob: EngineHash, root: EngineView) -> EngineLaid? {
++        let base = EngineFrontier.base_in(root).ok() ?? null
++        if base == null { return laid_of(root).ok()?.with_blob(blob) }
++        let base_root? = viewed(self.store.blob(base!)?).ok() else { return null }
++        let laid? = laid_of(base_root).ok() else { return null }
++        let delta? = EngineFrontier.viewed_as(root).ok() else { return null }
++        for k in delta.gone { self.unlaid.put(k, true) }
++        for h in delta.held { self.held.put(h.key, h.answer) }
++        for b in self.besides_of(blob) { self.beside.put(b.key, b.kept) }
++        for r in delta.readers { for b in r.by { self.reader_learned(r.read, b) } }
++        laid.with_blob(base!)
++    }
++
++    /// Whether the input known as `key`, which nothing it was stamped by tells of and which answered `before`, answers
++    /// otherwise asked again now: asked before what read it is trusted, so only an answer that moved lets that go.
++    fn answer_moved(key: EngineHash, before: EngineHash?) -> bool {
++        let bytes? = self.store.blob(key) else { return true }
++        let q? = EngineQuestion.from_saved(bytes) else { return true }
++        before != self.answer_of(q)
++    }
++
++    /// Every reader known: this process's, and the frontier's it resumed, each list holding a reader once.
++    fn every_reader() -> Map<EngineHash, List<EngineHash>> {
++        mut all: Map<EngineHash, List<EngineHash>> = {}
++        for r in self.laid.get()?.every_reader() ?? [] { all.set(r.read, r.by) }
++        for k, by in self.readers.get() {
++            let had = all.get(k) ?? []
++            all.set(k, had.concat(beyond(by.get(), had)))
++        }
++        all
++    }
++
++    /// Whether the input `s` is as it was: the pin it rests on still held, else its stamp unmoved.
++    fn still(s: EngineStamped, held_pins: List<string>) -> bool {
++        if s.pin != null { return held_pins.contains(s.pin!) }
++        s.stamp != null && self.stamp_now(s.key) == s.stamp
++    }
++
++    /// Whether the question known as `key` is one this engine asks again: its query known here, and its code this one's.
++    /// A frontier's input that is no such question can be told of by nothing here, so it is carried no further and what
++    /// read it is let go: asked again, each finds the trace that still holds.
++    fn defines(key: EngineHash) -> bool {
++        let bytes? = self.store.blob(key) else { return false }
++        let q? = EngineQuestion.from_saved(bytes) else { return false }
++        self.defining(q) != null
++    }
++
++    /// The stamp of what the input known as `key` reads now.
++    fn stamp_now(key: EngineHash) -> int? {
++        let q? = EngineQuestion.from_saved(self.store.blob(key)?) else { return null }
++        (self.defining(q)?.stamp ?? unstamped)(self, q.arguments)
++    }
++}
++
++/// A COMPACTION OF AN ENGINE'S STORE: every hash reached, every question whose traces are marked, each pair of a question
++/// and an answer held of it, and each root marked with what it named then.
++export type EngineCompaction = {
++    engine: Engine,
++    reached: EngineHashes = hashes(),
++    asked: EngineHashes = hashes(),
++    held: EngineHashes = hashes(),
++    /// How many answers the larger of each frontier's last two holds, by its name.
++    standing: Cell<Map<string, int>> = Cell.new({}),
++    /// What lies here and is not to be read, where something does.
++    strange: Cell<string?> = Cell.new(null),
++    /// Whether the frontiers may hold far less than they did after the last compaction: where someone said so.
++    less: bool = false,
++    roots: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
++    /// Whether each frontier is retired, by the name it is kept under, as it was found when first asked: what says so may
++    /// go with it, so it is not asked again but where its keeper told another note since.
++    judged: Cell<Map<EngineHash, EngineJudged>> = Cell.new({}),
++    /// Each frontier let go whole, since something it reaches lies nowhere: none, unless something kept was let go of.
++    lost: Cell<List<EngineFrontierTold>> = Cell.new([]),
++    /// Why it went no further, when last asked.
++    stopped: Cell<EngineStoodBack> = Cell.new(EngineStoodBack.Crowded),
++}
++
++/// Why a compaction stood back.
++@Encoded
++export enum EngineStoodBack {
++    /// A store that stood open before what goes was listed to leave stood throughout.
++    Crowded
++    /// The disk had less than `wants` octets free.
++    Short(wants: int)
++    /// A record is not where the index says it is, so nothing may go: not looked at again before `until`, in seconds of
++    /// the wall clock.
++    Unkept(until: int)
++    /// `what`, a frontier or a part of one, lies here and this compiler cannot read it, so nothing it reaches may be told
++    /// dead: not looked at again before `until`.
++    Strange(what: string, until: int)
++    /// The frontiers that stood at the last compaction hold `now` answers where they held `before`, which is a fault until
++    /// someone says it is not: not looked at again before `until`.
++    Shrunk(now: int, before: int, until: int)
++}
++
++/// How long a compaction stands back for what it cannot read, and for frontiers that hold far less than they did: an hour.
++const UNKEPT_WAIT_SECS: int = 3600
++
++/// Frontiers hold far less than they did where they hold under one part in this many of it, and held more than `FEW`.
++const FAR_LESS: int = 4
++
++const FEW: int = 100
++
++impl EngineCompaction {
++    /// What no mark reaches let go, a step at a time, and how many files went; none where a store that stood before still
++    /// does, or where the disk has no room for what is written again, `stopped` saying which: asked again, it goes on from
++    /// where it stopped. Ended once, it is asked nothing more.
++    fn ended() -> int? {
++        let e = self.engine
++        while true {
++            let wait = wall_secs() + UNKEPT_WAIT_SECS
++            let strange = self.strange.get()
++            if strange != null { return self.stood(EngineStoodBack.Strange(strange!, wait)) }
++            let shrunk = self.shrunk(wait)
++            if shrunk != null { return self.stood(shrunk!) }
++            match self.stepped() {
++                .Done(gone) -> {
++                    for set in [self.reached, self.asked, self.held] { set.freed() }
++                    e
++                        .store
++                        .name(
++                            compacted_key(),
++                            e.store.kept(EngineCompacted { octets: e.store.octets() }.saved()),
++                        )
++                    e
++                        .store
++                        .name(
++                            standing_key(),
++                            e
++                                .store
++                                .kept(
++                                    EngineStandings {
++                                        all: [EngineStanding { name: n, held: h } for n, h in self.standing.get()],
++                                    }
++                                        .saved(),
++                                ),
++                        )
++                    return gone
++                },
++                .Unkept -> { return self.stood(EngineStoodBack.Unkept(wait)) },
++                .Short(wants) -> { return self.stood(EngineStoodBack.Short(wants)) },
++                .Stands -> { return self.stood(EngineStoodBack.Crowded) },
++                rest -> { continue },
++            }
++        }
++        null
++    }
++
++    /// It went no further, and why: none went.
++    fn stood(why: EngineStoodBack) -> int? {
++        self.stopped.set(why)
++        null
++    }
++
++    /// The frontiers that stood at the last compaction, and stand now or were let go whole, told to hold far less than they did, where they do.
++    fn shrunk(wait: int) -> EngineStoodBack? {
++        if self.less { return null }
++        let lost = self.lost.get().map(it.name)
++        let both = [s for s in self.engine.last_standing() if self.standing.get().has(s.name) || lost.contains(s.name)]
++        let before = both.fold(0, (sum, s) -> sum + s.held)
++        let now = both.fold(0, (sum, s) -> sum + (self.standing.get().get(s.name) ?? 0))
++        if before > FEW && now * FAR_LESS < before { EngineStoodBack.Shrunk(now, before, wait) } else { null }
++    }
++
++    /// One step, and what is kept marked again where it is to be; none where something is not to be read.
++    fn stepped() -> EngineSwept {
++        if self.strange.get() != null { return EngineSwept.Unkept }
++        let step = self.engine.store.swept()
++        if step is .Moved { self.marked() }
++        step
++    }
++
++    /// Whether the frontier kept under `name` is retired, whose keeper is told under `keeper`.
++    fn retired(name: EngineHash, keeper: EngineHash) -> bool {
++        let told = self.engine.store.named(keeper)
++        let was = self.judged.get().get(name)
++        if was != null && (!was!.retired || told == null || told == was!.keeper) { return was!.retired }
++        let now = self.engine.kept_no_more(keeper)
++        self.judged.put(name, EngineJudged { retired: now, keeper: told })
++        now
++    }
++
++    /// What every root reaches marked and told to the store, to be kept through the sweep. Where something reached lies
++    /// nowhere, each frontier that reaches it is let go whole, its program working it out again, and the rest told anew.
++    fn marked() {
++        self.told()
++        if self.engine.store.absent() == 0 || !self.engine.store.looked() { return }
++        let all = [f for f in self.engine.frontiers_told() if f.missing > 0 && !self.let_go(f)]
++        if all.is_empty() { return }
++        for f in all {
++            self
++                .judged
++                .put(
++                    frontier_key(f.name, f.layout),
++                    EngineJudged {
++                        retired: true,
++                        keeper: self.engine.store.named(self.engine.keeper_of(f.name, f.layout)),
++                    },
++                )
++            self.lost.push(f)
++        }
++        for set in [self.reached, self.asked, self.held] { set.cleared() }
++        self.roots.set({})
++        self.standing.set({})
++        self.told()
++    }
++
++    /// Whether `f` was found retired, or let go for what it lacks.
++    fn let_go(f: EngineFrontierTold) -> bool { self.retired(frontier_key(f.name, f.layout), self.engine.keeper_of(f.name, f.layout)) }
++
++    /// What every root reaches as it stands now marked: each root that named otherwise when last marked, read; each
++    /// question it holds that was not asked before, and each whose traces moved since, its traces read.
++    fn told() {
++        let e = self.engine
++        let fresh = hashes()
++        let retired = (name: EngineHash, keeper: EngineHash) -> self.retired(name, keeper)
++        let strange = e.strange_frontier(retired)
++        if strange != null { self.strange.set("${strange!.name}, laid as ${strange!.layout}") }
++        for k in e.listing_reached().concat(e.set_inputs.get().values()) { self.reached.mark(k) }
++        for r in e.compaction_roots(retired) {
++            let now = e.store.named(r.key)!
++            if self.roots.get().get(r.key) == now { continue }
++            self.roots.put(r.key, now)
++            self.reached.mark(r.key)
++            if r.frontier { self.frontier_met(r.name, now, fresh) } else { self.reached.mark(now) }
++        }
++        for k, a in e.every_held() { held_marked(k, a, self.reached, fresh, self.held) }
++        self.asked.each((k) -> { if e.traces_moved(k, self.reached) { self.traces_met(k) } })
++        fresh
++            .each(
++                (k) -> {
++                    self.traces_met(k)
++                    self.asked.mark(k)
++                },
++            )
++        fresh.freed()
++        e.store.kept_through(self.reached)
++    }
++
++    /// The frontier `name`, or one a build took up where none is named, kept as the blob `h`, marked.
++    fn frontier_met(name: string?, h: EngineHash, fresh: EngineHashes) {
++        let holds? = self.engine.frontier_reached(h, self.reached, fresh, self.held) else {
++            self.strange.set(name ?? "a frontier a build began from")
++            return
++        }
++        let n? = name else { return }
++        if holds > self.standing.get().get(n) ?? -1 { self.standing.put(n, holds) }
++    }
++
++    fn traces_met(key: EngineHash) {
++        if !self.engine.traces_kept(key, self.held, self.reached) { self.strange.set("what a question read") }
++    }
++}
++
++/// The name the frontier kept as the blob `h` is held under by what took it up.
++fn taken_up_key(h: EngineHash) -> EngineHash { hash("taken up ${h.spelled()}".bytes()) }
++
++/// How many times what it held after its last compaction a store holds before it is compacted again.
++const OUTGROWN: int = 2
++
++/// The name what the answers of the frontier kept as the blob `h` kept beside them is told under.
++fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes()) }
++
++/// Each of `all` by its question.
++fn by_question(all: List<EngineBeside>) -> Map<EngineHash, EngineBeside> {
++    mut out: Map<EngineHash, EngineBeside> = {}
++    for b in all { out.set(b.key, b) }
++    out
++}
++
++/// What `before` tells the answer held as `e` kept beside it: nothing where it tells of another answer.
++fn beside_before(before: Map<EngineHash, EngineBeside>, e: EngineHeld) -> List<EngineHash> {
++    let b? = before.get(e.key) else { return [] }
++    if b.answer == e.answer { b.kept } else { [] }
++}
++
++/// HOW A FRONTIER AND WHAT IT REACHES ARE LAID, in a word: the names it is kept under begin with it, so a compiler never
++/// takes up what it cannot read. Another word wherever an older compiler would misread one of them.
++const LAYOUT: string = "laid frontier, cycles whole, "
++
++/// Every layout whose frontiers a compaction reads: what they hold is kept for the compilers that kept it. One laid
++/// otherwise stands a compaction back (`strange_frontier`).
++const LAYOUTS: List<string> = [LAYOUT, "laid frontier "]
++
++fn frontier_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}${name}".bytes()) }
++
++/// The frontier `root` read where it lies: its answers and its readers, each found by halving.
++fn laid_of(root: EngineView) -> Result<EngineLaid, EngineBroken> {
++    EngineLaid {
++        held: EngineFrontier.held_node(root)?,
++        readers: EngineFrontier.readers_node(root)?,
++    }
++}
++
++/// The frontier `name` of the program at `root`: one store serves the machine, so each program keeps its own — the name
++/// alone where no program is named.
++fn frontier_named(name: string, root: string?) -> string {
++    let r? = root else { return name }
++    "${name} ${r}"
++}
++
++/// The name the frontier kept under `name` before the last is kept under.
++fn previous_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}before ${name}".bytes()) }
++
++/// The name who keeps the frontier `name`, and when, is kept under.
++fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes()) }
++
++/// Whether a program lies at `root`: a directory that holds a file, as every program's does. One emptied and left standing
++/// is as gone as one removed; one that cannot be listed is taken to stand.
++fn program_stands(root: string) -> bool {
++    match list_dir(root) {
++        .Ok(names) -> names.any((n) -> !is_dir("${root}/${n}")),
++        .Err(_) -> exists(root),
++    }
++}
++
++/// How long a frontier nobody keeps stands: fourteen days.
++const RETIRED_AFTER_MS: int = 1209600000
++
++/// How much of the disk a compaction leaves free, whatever it writes beside the store: one and a half gigabytes.
++const COMPACTION_SPARE: int = 1500000000
++
++/// The name why the last compaction stood back is kept under: a whole one lets go of it.
++fn stood_back_key() -> EngineHash { hash("compaction stood back".bytes()) }
++
++/// What no clock counting from a machine's boot reaches: a keeper's time at or under it is of such a clock, so it says
++/// nothing of the frontier's age.
++const BOOT_CLOCK_END: int = 1000000000000
++
++/// The name what every compiler tells of the frontiers it keeps is kept under.
++fn roots_key() -> EngineHash { hash("frontier roots".bytes()) }
++
++/// The name how much each frontier held at the last compaction is kept under.
++fn standing_key() -> EngineHash { hash("frontiers standing".bytes()) }
++
++/// The name the store's list of frontier names is kept under.
++fn frontiers_key() -> EngineHash { hash("frontiers".bytes()) }
++
++/// The name what the store held at its last compaction is kept under.
++fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
++
++/// Whether the input `s` was kept with something to tell it by: a stamp, or a pin.
++fn told(s: EngineStamped) -> bool { s.stamp != null || s.pin != null }
++
++/// How many times what a delta holds its base must hold, or the delta is folded into a frontier standing alone.
++const DELTA_SHARE: int = 4
++
++/// The readers of `read` among `by` that the frontier `laid` did not know.
++fn unknown_readers(laid: EngineLaid, read: EngineHash, by: List<EngineHash>) -> EngineReaders {
++    EngineReaders { read: read, by: beyond(by, laid.readers_of(read)) }
++}
++
++/// Each of `keys` that is none of `known`, which a table of them says.
++fn beyond(keys: List<EngineHash>, known: List<EngineHash>) -> List<EngineHash> {
++    mut held: Map<EngineHash, bool> = {}
++    for k in known { held.set(k, true) }
++    [k for k in keys if !held.has(k)]
++}
++
++/// What a frontier or this engine holds of `key`, answering `answer`, marked: the question asked, the pair held, and
++/// the answer reached.
++fn held_marked(
++    key: EngineHash,
++    answer: EngineHash,
++    reached: EngineHashes,
++    asked: EngineHashes,
++    held: EngineHashes,
++) {
++    asked.mark(key)
++    held.mark_pair(key, answer)
++    reached.mark(answer)
++}
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores
+deleted file mode 100755
+index f3e2bab..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cores/cores and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cycle/cycle b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cycle/cycle
+deleted file mode 100755
+index 0a8e92e..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/cycle/cycle and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/frontier/frontier b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/frontier/frontier
+deleted file mode 100755
+index e226643..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/frontier/frontier and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/least_settles/least_settles b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/least_settles/least_settles
+deleted file mode 100755
+index 3fbb4ff..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/least_settles/least_settles and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/rows/rows b/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/rows/rows
+deleted file mode 100755
+index ab36bc7..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/std-engine/src/tests/rows/rows and /dev/null differ
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/header.av b/ty/packages/std-c/src/header.av
+index fe43e9f..600f0e6 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/header.av
++++ b/ty/packages/std-c/src/header.av
+@@ -9,13 +9,13 @@
+ //! THE DATA MODEL IS THE TARGET'S, AS CLANG SAYS IT (`-dM -E`), never a table's: wasm32's `long` is 32
+ //! bits and aarch64 Linux's `char` is unsigned.
+ use @std.engine.engine.{engine, not_kept}
+-use @std.engine.files.{file_text}
++use @std.engine.files.{file_octets, file_text}
+ use @std.engine.marks.{question}
+ use @std.text.{parse_int}
+ use clang.{Ask, Clang}
+ use declared.{CDecl, DataModel, PROBE_MARK, c_decls, lp64, probes}
+ use package.{CPackage}
+-use named.{named_read}
++use named.{before, located, rooted}
+ use refusal.{CRefusal, faults}
+ use way.{CWay}
+ 
+@@ -63,7 +63,9 @@ fn header_read(package: CPackage, word: string, names: List<string>) -> Result<
+             },
+             word,
+         )?
+-    named_read(package.place(), root, way, handed.dirs, included(said.err))
++    for path in included(said.err).map(rooted(root, it)) {
++        for p in [path].concat(before(handed.dirs, path)) { let _ = file_octets(located(package.place(), root, way, p)) }
++    }
+     let error = own_error(said.err, handed.own_lines)?.replace("<stdin>", word)
+     if error != null { fail CRefusal.Refused(word, faults(error!), error!) }
+     .Ok(c_decls(said.out, data_model(CWay { target: way.target, clang: way.clang })))
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/named.av b/ty/packages/std-c/src/named.av
+index d030284..047839c 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/named.av
++++ b/ty/packages/std-c/src/named.av
+@@ -1,44 +1,25 @@
+-//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: one the package reaches by a path of its own — in itself, by
+-//! an include directory it names from where it stands, or by climbing out of either — is told from the package, so every
+-//! checkout asks the same and reads its own; any other is the machine's. A place
++//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: a file of the package, or under one of its own include
++//! directories, is the package's — the same question on every checkout — and any other is the machine's. A place
+ //! searched before a file was found is read too, holding nothing: a header that comes to stand there is the one the
+ //! next compile finds.
+-use @std.engine.files.{EngineLocation, EnginePlace, file_octets}
++use @std.engine.files.{EngineLocation, EnginePlace}
+ use @std.path.{is_absolute, joined_path, normalized, under_dir}
+ use way.{CWay}
+ 
+-/// Each file clang named, `named` as it spelled them, read as the engine reads it, and each place in `dirs` searched before
+-/// one was found: of the place `own` standing at `root` and compiled `way`.
+-export fn named_read(
+-    own: EnginePlace,
+-    root: string,
+-    way: CWay,
+-    dirs: List<string>,
+-    named: List<string>,
+-) { for n in named { for p in [n].concat(before(dirs, rooted(root, n))) { let _ = file_octets(located(own, root, way, p)) } } }
+-
+-/// The file clang spells `named` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
+-fn located(own: EnginePlace, root: string, way: CWay, named: string) -> EngineLocation {
+-    let path = rooted(root, named)
+-    let dirs = [root]
+-        .concat([normalized(joined_path(root, d)) for d in way.include if !is_absolute(d)])
+-    let package = if !is_absolute(named) || dirs.any(under_dir(named, it)) { own.package() } else { null }
+-    if package == null { EnginePlace.Machine.at(path) } else { from_package(package!, root, path) }
+-}
+-
+-/// The file at `path` told from the package `name`, which stands at `root`.
+-fn from_package(name: string, root: string, path: string) -> EngineLocation {
+-    let here = root.split("/")
+-    let there = path.split("/")
+-    let shared = (0..here.length).find((i) -> there.get(i) != here[i]) ?? here.length
+-    let up = here.length - shared
+-    let place = if up == 0 { EnginePlace.Package(name) } else { EnginePlace.Above(name, up) }
+-    place.at(there.drop(shared).join("/"))
++/// The file at `path` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
++export fn located(own: EnginePlace, root: string, way: CWay, path: string) -> EngineLocation {
++    if under_dir(path, root) { return own.at(path.substring(root.length + 1, path.length)) }
++    for d in way.include {
++        if is_absolute(d) { continue }
++        let dir = normalized(joined_path(root, d))
++        if under_dir(path, dir) { return own.at(joined_path(d, path.substring(dir.length + 1, path.length))) }
++    }
++    EnginePlace.Machine.at(path)
+ }
+ 
+ /// Where the file at `path` would have been found before where it was, `dirs` searched in order. One that
+ /// stands in a directory and in another of them has been looked for by either name.
+-fn before(dirs: List<string>, path: string) -> List<string> {
++export fn before(dirs: List<string>, path: string) -> List<string> {
+     [joined_path(e, path.substring(d.length + 1, path.length)) for i, d in dirs if under_dir(path, d) for e in dirs.take(i)]
+ }
+ 
+@@ -57,4 +38,4 @@ export fn named_by_rule(rule: string) -> List<string> {
+ }
+ 
+ /// A path clang names, where it stands, clang run in `root`.
+-fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }
++export fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/object.av b/ty/packages/std-c/src/object.av
+index c55e79e..838aab2 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/object.av
++++ b/ty/packages/std-c/src/object.av
+@@ -3,6 +3,7 @@
+ //! and an edit of one it does not include asks nothing. The object is a blob of the engine's store, so every checkout
+ //! asking the same question over one store is answered the same object, and none compiles it twice.
+ use @std.engine.engine.{engine, in_force, not_kept}
++use @std.engine.files.{file_octets}
+ use @std.engine.hash.{EngineHash, hash_of_words}
+ use @std.engine.marks.{question}
+ use @std.meta.{sealed}
+@@ -12,7 +13,7 @@ use clang.{Ask, Clang, Said}
+ use @std.process.at_once.{processes_at_once}
+ use draft.{CKept, asked_while_lost, dropped, kept_draft, placed_again, taken_text}
+ use @std.engine.drafts.{draft_of}
+-use named.{named_by_rule, named_read}
++use named.{before, located, named_by_rule, rooted}
+ use refusal.{CRefusal, refused}
+ use unit.{CUnit}
+ 
+@@ -83,13 +84,7 @@ fn compiled(unit: CUnit) -> Result<CObject, CRefusal> {
+         fail fault!
+     }
+     let object = object_of(kept_draft(draft)?)
+-    named_read(
+-        unit.file.place,
+-        root,
+-        unit.way,
+-        unit.way.searched(root, unit.path()),
+-        named_by_rule(rule!),
+-    )
++    unit.read(root, named_by_rule(rule!).map(rooted(root, it)))
+     object
+ }
+ 
+@@ -101,12 +96,19 @@ fn faulted(said: Result<Said, CRefusal>, rule: string?, file: string) -> CRefusa
+     }
+ }
+ 
++impl CUnit {
++    /// Each file at `paths` read as the engine reads it, and each place searched before one was found.
++    fn read(root: string, paths: List<string>) {
++        let dirs = self.way.searched(root, self.path())
++        for p in paths.concat([b for p in paths for b in before(dirs, p)]) { let _ = file_octets(located(self.file.place, root, self.way, p)) }
++    }
++}
++
+ /// The words that have clang say where and what, and draw nothing.
+ const PLAIN = ["-fno-caret-diagnostics", "-fno-color-diagnostics"]
+ 
+ /// Each unit's object, the ones not yet kept compiled as many at once as may run (`processes_at_once`).
+ export fn objects_of(units: List<CUnit>) -> List<Result<CObject, CRefusal>> {
+-    let _ = in_force()
+-        .all_asked(unit_object_definition(), units.map(unit_object_question(it)), processes_at_once())
++    let _ = in_force().all_asked(units.map(unit_object_question(it)), processes_at_once())
+     units.map(it.object())
+ }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/tests/object_spec.av b/ty/packages/std-c/src/tests/object_spec.av
+index 7d00649..b0a0a3c 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-c/src/tests/object_spec.av
++++ b/ty/packages/std-c/src/tests/object_spec.av
+@@ -299,29 +299,6 @@ spec "c/object — what a name means where it stands" {
+             p.built_as(way, "${p.at}/far/there").made.length == 1 &&
+                 (read_text("${p.at}/far/compiled") catch "x") == ""
+         }
+-        then "its C differing, it is compiled, however the place it stands in is spelled" {
+-            let p = of("spelled", "f\n")
+-            let _ = p.built_as(p.way(), "${p.at}/src/..")
+-            p.writes("there/src/c/a.c", "g\n")
+-            made(p, p.built_as(p.way(), "${p.at}/there/src/.."), "g", 1)
+-        }
+-        then "its C differing, it is compiled where a link leads to it" {
+-            let p = of("linked", "f\n")
+-            let _ = p.built()
+-            p.writes("there/src/c/a.c", "g\n")
+-            let _ = ran("ln", ["-s", "${p.at}/there", "${p.at}/link"])
+-            made(p, p.built_as(p.way(), "${p.at}/link/src/.."), "g", 1)
+-        }
+-        then "a header of an include directory outside it differing, it is compiled" {
+-            let p = of("beside", "#include <z.h>\nf\n")
+-            p.writes("shared/z.h", "Z\n")
+-            let way = p.way() with { include: ["../shared"] }
+-            p.writes("one/src/c/a.c", "#include <z.h>\nf\n")
+-            let _ = p.built_as(way, "${p.at}/one")
+-            p.writes("far/two/src/c/a.c", "#include <z.h>\nf\n")
+-            p.writes("far/shared/z.h", "Y\n")
+-            p.holds(p.built_as(way, "${p.at}/far/two")) == "Y f"
+-        }
+         then "with a header that differs, it is compiled" {
+             let p = asking("differs", "H")
+             let _ = p.built()
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/main b/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/main
+deleted file mode 100644
+index 13e1e81..0000000
+Binary files a/Users/tristan/projects/tristanMatthias/avra/packages/avra3/src/main and /dev/null differ
+diff --git a/ty/packages/avra3/src/main.av.orig b/ty/packages/avra3/src/main.av.orig
+new file mode 100644
+index 0000000..ee3ed5d
+--- /dev/null
++++ b/ty/packages/avra3/src/main.av.orig
+@@ -0,0 +1,363 @@
++//! `avra3 <package> [--time] [--made <package>/<path>]` — the package's program built by Avra's own front end alone: `@std/avra` reads, checks and lowers
++//! it, `@std/native` places its memory and emits it, and clang links it beside each package's C and the runtime.
++use @std.avra.package.{AvraPackage, MANIFEST, manifest_named}
++use @std.avra.items.{AvraSourceFile}
++use @std.avra.types.{PRELUDE}
++use @std.avra.generated.{generating, refusal_told}
++use generators.{STD_ROOT, runner}
++use @std.engine.engine.{Engine, engine, in_force}
++use @std.engine.frontier.{EngineStoodBack}
++use @std.engine.marks.{definitions}
++use @std.engine.store.{
++    EngineDiskStore,
++    EngineJobHeld,
++    EnginePath,
++    EngineSweepTold,
++    disk_store,
++    machine_store,
++}
++use @std.cli.{argv}
++use @std.io.{env, read_text, write_text}
++use image.{RUNTIME, image}
++use @std.path.{joined_path}
++use @std.process.{Command, Env, Exit, Ready, Streams, exit, this_program, tool}
++use @std.process.spent.{spent_by_now}
++use @std.time.{ms, secs, sleep, wall_secs}
++use times.{BuildTimes}
++
++/// The package's program at `dir` built — or, where `shown` names a file as `<package>/<path>`, what that file's annotations
++/// make, as its companion reads.
++fn built(dir: string, std: string, shown: string?) -> Result<string, string> {
++    let manifest = read_text(joined_path(dir, MANIFEST)) catch ""
++    let name? = manifest_named(manifest) else { fail "`${dir}` holds no manifest naming a package" }
++    let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, "std-prelude"))
++    let me = AvraPackage.lying_at(name, dir)
++    in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
++    me.place_reached(std)
++    if shown != null { return .Ok(made_shown(shown!)) }
++    match image(me.name) {
++        .Ok(at) -> .Ok(in_force().on_disk(at)!),
++        .Err(why) -> {
++            refusal_told(why.refused())
++            .Err(why.told())
++        },
++    }
++}
++
++/// What the annotations of the file `file`, written `<package>/<path>`, make: its companions' text, as one.
++fn made_shown(file: string) -> string {
++    let at = file.index_of("/")
++    AvraPackage { name: file.substring(0, at) }
++        .made_text(AvraSourceFile.Written(file.substring(at + 1, file.length)))
++}
++
++/// `dir`, from the root where it is relative.
++fn absolute(dir: string) -> string { if dir.starts_with("/") { dir } else { joined_path(env("PWD") ?? ".", dir) } }
++
++/// The word that asks a build to say where its time and memory went.
++const TIME: string = "--time"
++
++/// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands.
++const BUILT: string = "build"
++
++/// The package at the first argument, else here, built over the store kept beside it, the store's own job started
++/// aside after: its status. `--collect` runs that job here instead, saying what it did; `--collect-aside` runs it saying
++/// nothing, as a build starts it.
++fn ran() -> int {
++    if argv().get(0) == COLLECT && argv().get(1) == COLLECT_TELL { return collection_told() }
++    if argv().get(0) == COLLECT { return collected(true, argv().get(1) == COLLECT_LESS) }
++    if argv().get(0) == COLLECT_ASIDE { return collected(false) }
++    if argv().get(0) == VERIFY { return verified() }
++    let times = if argv().contains(TIME) { BuildTimes.none() } else { null }
++    let launched = spent_by_now()
++    times?.passed("the process started", launched)
++    let words = argv().filter(it != TIME)
++    let dir = words.get(0) ?? (env("AVRA_CWD") ?? ".")
++    let std = env(STD_ROOT) ?? joined_path(dir, "..")
++    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
++    ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
++    if times != null {
++        times!.passed("the store opened", spent_by_now().since(launched))
++        in_force().on_event((e) -> times!.heard(e))
++    }
++    // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
++    ctx generating = runner(dir, std)
++    in_force().step("the last build taken up", () -> in_force().resumed(BUILT, root: absolute(dir)))
++    let answer = built(dir, std, if words.get(1) == "--made" { words.get(2) } else { null })
++    in_force()
++        .step("what it learned kept", () -> in_force().kept_frontier(BUILT, root: absolute(dir)))
++    last_job_told()
++    in_force().step("the store's clean-up started aside", () -> collect_aside())
++    if times != null { eprintln(times!.told()) }
++    match answer {
++        .Ok(out) -> {
++            println(out)
++            0
++        },
++        .Err(why) -> {
++            eprintln(why)
++            1
++        },
++    }
++}
++
++/// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what
++/// it did said where `said`. Said, it first waits for the job another process runs, so a status of 0 says the store is at
++/// rest; where the job is withheld, or runs on past `JOB_AWAITED`, it is 1. Unsaid, once the job is its own, its words, a
++/// trap's among them, go to the store's log, never to the streams of the build that started it.
++fn collected(said: bool, less: bool = false) -> int {
++    let at = machine_store(STORE)
++    match if said { job_awaited(at) } else { EngineDiskStore.job_taken(at) } {
++        .Here -> {},
++        .NoStore -> { return refused(said, no_store(at)) },
++        .Runs(process) -> { return refused(said, still_running(at, process)) },
++        .Withheld -> { return refused(said, withheld(at)) },
++    }
++    let store = disk_store(at)
++    if !said { let _ = avra_cores_stderr_to(job_log()) }
++    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
++    ctx engine = Engine.opened(store, definitions())
++    if !in_force().outgrown() { return told(said, not_owed()) }
++    let before = in_force().stands_back()
++    if !less && before != null { return stood_back(said, before!) }
++    match store_compacted(less) {
++        .Ok(done) -> {
++            let words = compacted_files(done.went, store.sweep_told()) +
++                let_go_whole(done.lost, done.absent)
++            compaction_logged(words)
++            told(said, words)
++        },
++        .Err(why) -> {
++            in_force().stood_back(why)
++            stood_back(said, why)
++        },
++    }
++}
++
++/// Who has the job of the store at `at` once no other process runs it, or after `JOB_AWAITED` looks for that.
++fn job_awaited(at: EnginePath) -> EngineJobHeld {
++    for _look in 0..JOB_AWAITED {
++        let held = EngineDiskStore.job_taken(at)
++        if !(held is .Runs(_)) { return held }
++        sleep(ms(JOB_LOOKED))
++    }
++    EngineDiskStore.job_taken(at)
++}
++
++/// What a compaction begun now would keep and let go of, said; nothing done.
++fn collection_told() -> int {
++    let store = disk_store(machine_store(STORE))
++    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
++    ctx engine = Engine.opened(store, definitions())
++    let now = wall_secs()
++    for f in in_force().frontiers_told() {
++        let holds = if f.lost { "not to be read, its record or the one it rests on is gone" } else { "${f.answers} answers" }
++        let lacks = if f.missing > 0 { ", ${f.missing} of them nowhere" } else { "" }
++        println(
++            "${f.name}: ${holds}, reaches ${f.reaches} records${lacks}, laid as `${f.layout}`, kept ${kept_ago(now, f.kept_ms)}",
++        )
++    }
++    let _ = in_force().compacting()
++    let plan = store.sweep_planned()
++    let megabytes = [n / 1000000 for n in [plan.found.live, plan.found.dead, plan.copies, plan.frees]]
++    println(
++        "kept: ${plan.found.live_records} records, ${megabytes[0]} MB; dead: ${plan.found.dead_records} records, ${megabytes[1]} MB with their files",
++    )
++    println(
++        "a compaction would write ${megabytes[2]} MB again and let go of ${megabytes[3]} MB of the dead, ${plan.files} files of their own among them. Nothing is done",
++    )
++    store.closed()
++    0
++}
++
++/// How long before `now`, in seconds of the wall clock, something was kept at `at_ms`: one told by a boot's clock says not.
++fn kept_ago(now: int, at_ms: int) -> string {
++    let minutes = (now - at_ms / 1000) / 60
++    if at_ms < 1000000000000 { "at a time not told" } else { "${minutes} min ago" }
++}
++
++/// Why the job stood back, said where `said`; a disk too full is said always, so the next build hears of it: status 0.
++fn stood_back(said: bool, why: EngineStoodBack) -> int {
++    match why {
++        .Crowded -> told(said, not_alone()),
++        .Unkept(_) -> told(said, not_read()),
++        .Strange(what, _) -> told(said, not_known(what)),
++        .Shrunk(now, before, _) -> told(said, far_less(now, before)),
++        .Short(wants) -> {
++            let words = no_room(wants, in_force().store.room())
++            if said { println(words) } else { eprintln(words) }
++            0
++        },
++    }
++}
++
++/// How many blobs the machine's store records whose file is gone, how many files it holds that no record names, and what a
++/// kept frontier reaches that lies nowhere, with whose it is, said: its status, 1 where a file is gone or something lies
++/// nowhere.
++fn verified() -> int {
++    let at = machine_store(STORE)
++    let store = disk_store(at)
++    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
++    ctx engine = Engine.opened(store, definitions())
++    let _ = in_force().compacting()
++    let absent = store.absent()
++    let lost = store.lost_files()
++    println(
++        "${at.of}: ${lost} blobs recorded whose file is gone, ${store.kept_files_lost()} of them kept; ${store.stray_files()} files no record names; ${absent} records kept frontiers reach lie nowhere",
++    )
++    for f in if absent > 0 { in_force().frontiers_told() } else { [] } {
++        if f.missing > 0 {
++            println(
++                "${f.name}, laid as `${f.layout}`: ${f.missing} of the ${f.reaches} records it reaches lie nowhere",
++            )
++        }
++    }
++    if lost == 0 && absent == 0 { 0 } else { 1 }
++}
++
++/// What the store's last job aside said, told on this build's errors: a job that failed is heard by the next build.
++fn last_job_told() {
++    let said = read_text(job_log()) catch ""
++    if !said.is_empty() { eprintln("the store's last job said: ${said}") }
++}
++
++/// Where the store's job aside keeps its words.
++fn job_log() -> string { joined_path(machine_store(STORE).of, JOB_LOG) }
++
++const JOB_LOG: string = "job.log"
++
++/// Where the last compactions say what each did, a line each.
++const COMPACTIONS: string = "compactions.log"
++
++/// How many of them are kept.
++const COMPACTIONS_KEPT: int = 200
++
++/// `words` written as the last compaction's: by the store's one job, so by one process at a time.
++fn compaction_logged(words: string) {
++    let at = joined_path(machine_store(STORE).of, COMPACTIONS)
++    let before = (read_text(at) catch "").split("\n").filter(!it.is_empty())
++    let over = before.length + 1 - COMPACTIONS_KEPT
++    let kept = if over > 0 { before.drop(over) } else { before }
++    let _ = write_text(at, kept.concat([words]).join("\n") + "\n")
++}
++
++extern fn avra_cores_stderr_to(path: string) -> int
++
++/// What a compaction came to: how many files went, the frontiers let go whole since something they reach lies nowhere,
++/// and how many records no frontier but a standing build asks for and that lie nowhere.
++type Compacted = { went: int, lost: List<string>, absent: int }
++
++/// The store compacted beside every build, and what it lists to leave let go once those that stood before have closed,
++/// looked for every `JOB_WAIT` up to `JOB_LOOKS` times: what went, or why it stood back. What it leaves listed the next job
++/// lets go.
++fn store_compacted(less: bool) -> Result<Compacted, EngineStoodBack> {
++    let job = in_force().compacting(less: less)
++    for _look in 0..JOB_LOOKS {
++        let went = job.ended()
++        if went != null {
++            return .Ok(
++                Compacted {
++                    went: went!,
++                    lost: job.lost.get().map(it.name),
++                    absent: in_force().store.absent(),
++                },
++            )
++        }
++        if job.stopped.get() != EngineStoodBack.Crowded { break }
++        sleep(secs(JOB_WAIT))
++    }
++    .Err(job.stopped.get())
++}
++
++/// How many seconds apart, and how many times, the job looks whether the builds it waits for have closed.
++const JOB_WAIT: int = 5
++
++const JOB_LOOKS: int = 60
++
++/// How many milliseconds apart, and how many times, another process's job is looked at: twice as long as a job looks for
++/// the store standing alone.
++const JOB_LOOKED: int = 100
++
++const JOB_AWAITED: int = 6000
++
++/// The store's own job started beside this build at the lowest priority, in a process group of its own that outlives
++/// this one: never waited for, and a start the system refuses is no build's failure.
++fn collect_aside() {
++    let nice = tool("nice") catch { return }
++    let job = Command {
++        tool: nice,
++        args: ["-n", "19", this_program().path, COLLECT_ASIDE],
++        env: Env.Inherit([]),
++        streams: Streams.Inherited,
++    }
++    let _ = job.start(Ready.Started, secs(5))
++}
++
++/// `words` said where `said`: status 0.
++fn told(said: bool, words: string) -> int {
++    if said { println(words) }
++    0
++}
++
++/// Why the job is not this process's, said where `said`: status 1.
++fn refused(said: bool, why: string) -> int {
++    if said { eprintln(why) }
++    1
++}
++
++fn no_store(at: EnginePath) -> string { "nothing is compacted: no store stands at ${at.of}" }
++
++fn still_running(at: EnginePath, process: int) -> string {
++    "the store is not compacted: process ${process} runs its job, and did not end it in ${JOB_AWAITED * JOB_LOOKED / 60000} minutes: ${at.of}"
++}
++
++fn withheld(at: EnginePath) -> string {
++    "the store is not compacted: a process that runs no job holds it back, and `lsof ${at.of}/job` names it"
++}
++
++fn not_owed() -> string { "no compaction is owed: the store has not outgrown what it held after its last one" }
++
++fn no_room(wants: int, room: int) -> string {
++    "the store is not compacted: that takes ${wants / 1000000} MB of free disk, and ${room / 1000000} MB stand free"
++}
++
++fn not_read() -> string { "the store is not compacted: something a kept build reaches is not to be read" }
++
++fn not_known(what: string) -> string {
++    "the store is not compacted: it keeps ${what}, which this compiler cannot read. Compact it with the compiler that kept it, or once that is kept no more"
++}
++
++fn far_less(now: int, before: int) -> string {
++    "the store is not compacted: what its kept builds hold fell from ${before} answers to ${now}. Where that is meant, run `avra3 ${COLLECT} ${COLLECT_LESS}`"
++}
++
++fn not_alone() -> string { "a build that stood before stands yet: what is to go waits for it, and the next job lets it go" }
++
++/// What is said where something kept lies nowhere: nothing, unless something kept was let go of.
++fn let_go_whole(lost: List<string>, absent: int) -> string {
++    let all = if lost.is_empty() { "" } else { "; let go whole, since something each reaches lies nowhere: ${lost.join(", ")}" }
++    let rest = if absent == 0 { "" } else { "; ${absent} records a build asks for lie nowhere" }
++    all + rest
++}
++
++fn compacted_files(went: int, swept: EngineSweepTold) -> string { "compacted: ${went} files went; ${swept.dead / 1000000} MB were dead and ${swept.live / 1000000} live, ${swept.copied / 1000000} MB written again" }
++
++/// The argument that runs the store's own job.
++const COLLECT: string = "--collect"
++
++/// After it, that what it would do is told and not done.
++const COLLECT_TELL: string = "--tell"
++
++/// After it, that the kept builds may hold far less than they did.
++const COLLECT_LESS: string = "--less"
++
++/// The argument that counts what the store lost.
++const VERIFY: string = "--verify"
++
++/// The argument a build starts the store's own job with: run saying nothing.
++const COLLECT_ASIDE: string = "--collect-aside"
++
++/// The machine store this compiler keeps its answers in.
++const STORE: string = "engine3"
++
++exit(Exit.Code(ran()))
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/code_hash.av b/ty/packages/std-avra/src/code_hash.av
+index 4c59b17..100fae6 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/code_hash.av
++++ b/ty/packages/std-avra/src/code_hash.av
+@@ -4,7 +4,7 @@
+ //! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
+ //! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
+ //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+-use @std.c.{CPackage, CWay}
++use @std.c.{CPackage}
+ use @std.engine.encoding.{Encoded}
+ use @std.engine.hash.{hash}
+ use @std.engine.marks.{question}
+@@ -25,7 +25,7 @@ use @std.ir.{
+     symbols_of,
+ }
+ use lowers.{AvraBuilt, AvraRelocation, AvraUnit, called_by}
+-use package.{AvraPackage, AvraPart, parts_at}
++use package.{AvraPackage}
+ use reached.{AvraUnitId, unit_id}
+ 
+ /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+@@ -37,20 +37,18 @@ export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
+ export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
+ 
+ impl AvraUnit {
+-    /// Its own code and which unit it is, standing in the package `package`, `hosts` the packages leaving each
+-    /// fn to the host.
+-    fn named_code(package: string, hosts: Map<string, List<string>>) -> AvraNamedCode {
++    /// Its own code and which unit it is, standing in the package `package`.
++    fn named_code(package: string) -> AvraNamedCode {
+         AvraNamedCode {
+             unit: unit_id(self.symbol.spelled()),
+-            code: self.own_code(package, hosts),
++            code: self.own_code(package),
+             targets: self.relocations.map(it.hashed()).distinct_by(it.of.spelled()),
+         }
+     }
+ 
+-    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C answering what it
+-    /// calls of a package's own: `package`'s, and that of each `hosts` says leaves one of them to the host too, since the C
+-    /// may lie beside either.
+-    fn own_code(package: string, hosts: Map<string, List<string>>) -> AvraOwnCode {
++    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C of `package` where it
++    /// calls into it.
++    fn own_code(package: string) -> AvraOwnCode {
+         mut units: Map<string, bool> = {}
+         for n in called_by(self) { units.set(n, true) }
+         mut statics: Map<string, Static> = {}
+@@ -63,9 +61,7 @@ impl AvraUnit {
+         let code = self
+             .ins
+             .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))))
+-        let called = self.calls_c()
+-        let beside = [package].concat(called.flat_map((f) -> hosts.get(f) ?? [])).distinct()
+-        let foreign = if called.is_empty() { "" } else { " c ${beside.map((p) -> AvraPackage { name: p }.c_print()).join(" ")}" }
++        let foreign = if self.ins.any(calls_into_c) { " c ${AvraPackage { name: package }.c_held()}" } else { "" }
+         AvraOwnCode {
+             key: "${digest_key(code)}${foreign}",
+             refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+@@ -73,9 +69,6 @@ impl AvraUnit {
+         }
+     }
+ 
+-    /// The fns C answers that it calls, each once.
+-    fn calls_c() -> List<string> { self.ins.flat_map(called_in_c).distinct() }
+-
+     /// It with each constant it holds a place for answered by the code hash its relocation names, as `hash` says it.
+     fn hashes_answered(hash: fn(AvraUnitId) -> string) -> AvraUnit {
+         if self.relocations.is_empty() { return self }
+@@ -135,11 +128,11 @@ fn refs_of(s: string, units: Map<string, bool>, statics: Map<string, Static>) ->
+     if st.debug { [] } else { static_code_syms(st.boxes).filter((c) -> units.has(c)) }
+ }
+ 
+-/// The fn C answers that `i` calls where it is no runtime row: a package's own.
+-fn called_in_c(i: Ins) -> List<string> {
++/// Whether `i` calls a fn C answers that is no runtime row: a package's own.
++fn calls_into_c(i: Ins) -> bool {
+     match i {
+-        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> if rt_sig_of(callee) == null { [callee] } else { [] },
+-        rest -> [],
++        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> rt_sig_of(callee) == null,
++        rest -> false,
+     }
+ }
+ 
+@@ -196,17 +189,13 @@ fn cycle_hashes(
+ }
+ 
+ /// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+-/// entry stands in no home and reads its parts `parts`.
+-export fn code_hashes_answered(b: AvraBuilt, package: string, parts: List<AvraPart>) -> AvraBuilt {
++/// entry stands in no home.
++export fn code_hashes_answered(b: AvraBuilt, package: string) -> AvraBuilt {
+     let all = b.units.concat([b.entry])
+     if all.all(it.relocations.is_empty()) { return b }
+-    let hosts = AvraPackage { name: package }.hosts_called(all, parts)
+     let hashes = hashes_of(
+         all
+-            .map(
+-                (u) -> u
+-                    .named_code(if u.home == null { package } else { b.homes[u.home!].package }, hosts),
+-            ),
++            .map((u) -> u.named_code(if u.home == null { package } else { b.homes[u.home!].package })),
+     )
+     let hash = (t: AvraUnitId) -> hashes.get(t)!
+     b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+@@ -217,44 +206,17 @@ impl AvraPackage {
+     @question
+     fn c_held() -> string { CPackage { name: self.name }.held() }
+ 
+-    /// What this package's own C is made from, as one print: every file of it, and the way its manifest has it
+-    /// compiled; nothing where it holds no C.
+-    @question
+-    fn c_print() -> string {
+-        if CPackage { name: self.name }.units().is_empty() { return "" }
+-        let way = CWay { include: self.link_row("include"), defines: self.link_row("defines") }
+-        "${self.c_held()} ${hash(way.words(false).join("\n").bytes()).spelled()}"
+-    }
+-
+-    /// Which packages leave each fn to the host, among those a reader of the parts `parts` of this package reads.
+-    @question
+-    fn host_fns(parts: List<AvraPart>) -> Map<string, List<string>> {
+-        mut out: Map<string, List<string>> = {}
+-        for p in self.reached_written(parts) {
+-            for f in AvraPackage { name: p }
+-                .hosted(if p == self.name { parts } else { [AvraPart.Package] })
+-                .distinct() { out.set(f, (out.get(f) ?? []).concat([p])) }
+-        }
+-        out
+-    }
+-
+-    /// `host_fns`, for `units`: asked only where one of them calls a fn C answers.
+-    fn hosts_called(units: List<AvraUnit>, parts: List<AvraPart>) -> Map<string, List<string>> { if units.all(it.calls_c().is_empty()) { {} } else { self.host_fns(parts) } }
+-
+     /// The own code of each unit of the file `home` the program at `path` reaches.
+     @question
+     fn home_codes(path: string, home: AvraPackageFile) -> List<AvraNamedCode> {
+-        let units = self.reached_in(path, home).map((at) -> self.unit_read(path, at).unit)
+-        let hosts = self.hosts_called(units, parts_at(path))
+-        units.map((u) -> u.named_code(home.package, hosts))
++        self
++            .reached_in(path, home)
++            .map((at) -> self.unit_read(path, at).unit.named_code(home.package))
+     }
+ 
+     /// The own code of the entry of the program at `path`.
+     @question
+-    fn entry_code(path: string) -> AvraNamedCode {
+-        let unit = self.entry_read(path).unit
+-        unit.named_code(self.name, self.hosts_called([unit], parts_at(path)))
+-    }
++    fn entry_code(path: string) -> AvraNamedCode { self.entry_read(path).unit.named_code(self.name) }
+ 
+     /// The code hash of each fn the program at `path` asks the hash of: worked out over every unit's own code,
+     /// and read one at a time through `code_hashed`.
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/package.av b/ty/packages/std-avra/src/package.av
+index 4de0517..6cdd844 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/package.av
++++ b/ty/packages/std-avra/src/package.av
+@@ -359,14 +359,6 @@ impl AvraPackage {
+     @question
+     fn library() -> List<AvraSourceFile> { self.sources().filter((f) -> !in_tests(f.path()) && !self.is_bin(f.path())) }
+ 
+-    /// The words this package's manifest gives `key` under `[link]`, as written: none where it gives none.
+-    @question
+-    fn link_row(key: string) -> List<string> {
+-        let text? = file_text(self.file(MANIFEST)) else { return [] }
+-        let row? = parse_toml(text).entries.find((e) -> e.section == LINK && e.key == key) else { return [] }
+-        match row.value { .Strs(words) -> words, rest -> [] }
+-    }
+-
+     /// Whether the file at `path` is the program the manifest's `[bin]` names.
+     fn is_bin(path: string) -> bool { self.bin_path() == path }
+ 
+@@ -1771,7 +1763,10 @@ impl AvraPackage {
+         let text = self.text(file)
+         let d = definition_of(text, self.pieces(file).filter(!stands_alone_piece(it)))
+         if !is_spec(file) { return d }
+-        AvraDefinition { texts: d.texts.concat([SPECS_END]), froms: d.froms.concat([text.length]) }
++        AvraDefinition {
++            texts: d.texts.concat([SPECS_END]),
++            froms: d.froms.concat([text.length]),
++        }
+     }
+ 
+     /// The definition `d` names, read from its file as it stands now.
+@@ -2260,9 +2255,6 @@ const NAME: string = "name"
+ /// The manifest's section naming the packages a package reads.
+ const DEPENDENCIES: string = "dependencies"
+ 
+-/// The manifest's section saying what a package links and how its C is compiled.
+-const LINK: string = "link"
+-
+ /// The manifest's section naming a package's own program.
+ const BIN: string = "bin"
+ 
+@@ -2528,7 +2520,6 @@ impl AvraWork {
+         code_hashes_answered(
+             made with { refused: [s for i, s in refused if refused.index_of(s) == i], homes: homes },
+             self.package,
+-            self.parts,
+         )
+     }
+ }
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/reached.av b/ty/packages/std-avra/src/reached.av
+index 0e75f18..ebae862 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/reached.av
++++ b/ty/packages/std-avra/src/reached.av
+@@ -266,11 +266,7 @@ impl AvraPackage {
+                     let batch = cores * PIECES_PER_CORE
+                     for at in 0..(costs.length + batch - 1) / batch {
+                         in_force()
+-                            .worked_ahead(
+-                                AvraPackage_piece_calls_definition(),
+-                                costs.drop(at * batch).take(batch).map((c) -> c.question),
+-                                cores,
+-                            )
++                            .worked_ahead(costs.drop(at * batch).take(batch).map((c) -> c.question), cores)
+                     }
+                     true
+                 },
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/code_hash_spec.av b/ty/packages/std-avra/src/tests/code_hash_spec.av
+index 11487a9..ba58b70 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/code_hash_spec.av
++++ b/ty/packages/std-avra/src/tests/code_hash_spec.av
+@@ -4,8 +4,6 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+-use @std.io.{make_dirs, removed_tree, this_process, write_text}
+-use @std.time.{now_ms}
+ use @std.ir.{Ins}
+ use items.{META}
+ use package.{AvraPackage, AvraSources}
+@@ -61,34 +59,6 @@ fn alike(a: string, b: string) -> string {
+     if x == y { "alike" } else { "apart" }
+ }
+ 
+-/// The hash of a fn of the program's own that calls `q_answer`, which the package `@q.lib` leaves to the host: its C says
+-/// `c`, compiled under `defines`.
+-fn over_lib(c: int, defines: string) -> string {
+-    let dir = "/tmp/avra-code-hash-${this_process()}-${now_ms()}"
+-    let _ = make_dirs("${dir}/src/c")
+-    let _ = write_text("${dir}/src/c/lib.c", "int q_answer(void) { return ${c} + A; }\n")
+-    let _ = write_text(
+-        "${dir}/avra.toml",
+-        "[package]\nname = \"@q/lib\"\n\n[link]\ndefines = [\"${defines}\"]\n",
+-    )
+-    ctx engine = Engine.opened(memory_store(), definitions())
+-    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+-    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+-    ctx.engine.place("@q.lib", dir)
+-    ctx.engine
+-        .buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), "export extern fn q_answer() -> int\n")
+-    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+-    real_prelude_listed()
+-    let b = built_from(
+-        [
+-            "src/main.av",
+-            "use @std.meta.{code_hash}\nuse @q.lib.{q_answer}\n\nfn f() -> int { q_answer() }\n\nlet h = code_hash(f)\n",
+-        ],
+-    )
+-    let _ = removed_tree(dir)
+-    "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")}${b.refused.map(it.voice.said).join(" / ")}"
+-}
+-
+ spec "code hash — answered by the program" {
+     then "a declared fn's hash is answered as text" {
+         same(
+@@ -150,13 +120,6 @@ spec "code hash — answered by the program" {
+             "alike",
+         )
+     }
+-    then "another package's C is part of it where that package answers what the fn calls: its text, and what it is compiled by" {
+-        let first = over_lib(1, "A=1")
+-        same(
+-            "${first.length} ${over_lib(1, "A=1") == first} ${over_lib(2, "A=1") == first} ${over_lib(1, "A=2") == first}",
+-            "64 true false false",
+-        )
+-    }
+     then "a recursion hashes" {
+         same(
+             alike(
+diff --git a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/packages_spec.av b/ty/packages/std-avra/src/tests/packages_spec.av
+index 3be3fd1..f44b629 100644
+--- a/Users/tristan/projects/tristanMatthias/avra/packages/std-avra/src/tests/packages_spec.av
++++ b/ty/packages/std-avra/src/tests/packages_spec.av
+@@ -5,7 +5,6 @@ use @std.engine.engine.{Engine, engine}
+ use @std.engine.files.{EnginePlace}
+ use @std.engine.marks.{definitions}
+ use @std.engine.store.{memory_store}
+-use @std.io.{real_path}
+ use @std.syntax.{head_named}
+ use @std.test.{same}
+ use items.{AvraSymbol}
+@@ -389,7 +388,7 @@ spec "program — a package reaches its dependencies" {
+     }
+     then "a dependency placed elsewhere before is placed again where this run reaches it" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+-        same(reached_over_stale(), real_path("witness/across/lib") ?? "none")
++        same(reached_over_stale(), "witness/across/lib")
+     }
+ }
+ 

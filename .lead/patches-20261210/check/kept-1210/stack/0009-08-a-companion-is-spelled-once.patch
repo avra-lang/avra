@@ -1,0 +1,195 @@
+From 586de67100d525dc06912bb2e03f5f099de21f44 Mon Sep 17 00:00:00 2001
+From: Tristan Matthias <github.gqmij@simplelogin.com>
+Date: Thu, 10 Dec 2026 15:41:05 -0800
+Subject: [PATCH 09/12] 08-a-companion-is-spelled-once
+
+---
+ packages/std-avra/src/generated.av            |  5 ++
+ packages/std-avra/src/package.av              | 57 +++++++++++--------
+ packages/std-avra/src/tests/generated_spec.av | 13 +++++
+ 3 files changed, 52 insertions(+), 23 deletions(-)
+
+diff --git a/packages/std-avra/src/generated.av b/packages/std-avra/src/generated.av
+index 7bd1a981a3..c9fc7d22e2 100644
+--- a/packages/std-avra/src/generated.av
++++ b/packages/std-avra/src/generated.av
+@@ -488,6 +488,11 @@ impl AvraPackage {
+         self.read(file).items.find_index((i) -> i.span.from <= from && from < i.span.to)
+     }
+ 
++    /// What the generators taken from the module `from` make of the items of the file `file`, as one text: a companion,
++    /// spelled once for every reader of it.
++    @question
++    fn companion_text(file: AvraSourceFile, from: AvraModulePath) -> string { self.made_text_of(file, [from]) }
++
+     /// What the generators taken from the modules `sources` make of the items of the file `file`, as one text: each
+     /// declaration made, in the order its item stands.
+     fn made_text_of(file: AvraSourceFile, sources: List<AvraModulePath>) -> string {
+diff --git a/packages/std-avra/src/package.av b/packages/std-avra/src/package.av
+index ca23e90f27..ff872915dd 100644
+--- a/packages/std-avra/src/package.av
++++ b/packages/std-avra/src/package.av
+@@ -399,7 +399,7 @@ impl AvraPackage {
+     fn text_of(file: AvraSourceFile) -> string? {
+         match file {
+             .Written(path) -> file_text(self.file(path)),
+-            .Made(origin, from) -> self.made_text_of(AvraSourceFile.Written(origin), [from]),
++            .Made(origin, from) -> self.companion_text(AvraSourceFile.Written(origin), from),
+         }
+     }
+ 
+@@ -592,10 +592,16 @@ impl AvraPackage {
+             .concat(self.module_declared(file))
+     }
+ 
+-    /// The names the written files of the module the file `file` stands in declare, each file read alone: what a
+-    /// companion's borrowed names never hide — a generator's private `Slot<R>` is no site's `Slot`.
+-    fn module_declared(file: AvraSourceFile) -> List<string> {
+-        [n! for p in self.beside(file) for i in self.read(p).items for n in [declared_name(i.face)] if n != null]
++    /// The names the written files of the module the file `file` stands in declare: what a companion's borrowed names never
++    /// hide — a generator's private `Slot<R>` is no site's `Slot`.
++    fn module_declared(file: AvraSourceFile) -> List<string> { self.written_names(module_dir(file.path(), self.listing().root)) }
++
++    /// The names the written files standing in the directory `dir` declare, each file read alone: one answer a module, so an
++    /// edit that declares nothing new asks no companion beside it anything.
++    @question
++    fn written_names(dir: string) -> List<string> {
++        let root = self.listing().root
++        [n! for p in self.listed() if module_dir(p.path(), root) == dir for i in self.read(p).items for n in [declared_name(i.face)] if n != null]
+     }
+ 
+     /// The item `f` as this package reads it: an import of a package whose sites this package runs generators for read
+@@ -1169,7 +1175,7 @@ impl AvraPackage {
+     fn typed(file: AvraSourceFile) -> AvraTypes {
+         let pieces = self.pieces(file)
+         if pieces.is_empty() { return self.typed_tree(file, self.item_tree(self.text(file), self.words(file))) }
+-        let texts = pieces.map((p) -> self.piece_text(file, p))
++        let texts = self.piece_texts(file, pieces)
+         let definitions = definitions_of(pieces)
+         joined_types(
+             pieces,
+@@ -1206,8 +1212,9 @@ impl AvraPackage {
+     /// mistake — an item no call reaches among them.
+     @question
+     fn unread(file: AvraSourceFile) -> List<AvraSaid> {
++        let text = self.text(file)
+         folded(
+-            [u with { said: moved_said(u.said, self.definition_of(file, [p])) } for p in self.pieces(file) for u in unread_in(p.tree)],
++            [u with { said: moved_said(u.said, definition_of(text, [p])) } for p in self.pieces(file) for u in unread_in(p.tree)],
+         )
+     }
+ 
+@@ -1216,12 +1223,15 @@ impl AvraPackage {
+     fn item_faces(file: AvraSourceFile) -> List<List<AvraFace>> {
+         let words = self.words(file)
+         self
+-            .pieces(file)
+-            .map((p) -> self.signature(self.piece_text(file, p), words).items.map(it.face))
++            .piece_texts(file, self.pieces(file))
++            .map((t) -> self.signature(t, words).items.map(it.face))
+     }
+ 
+-    /// The text of the piece `p` of the file `file`.
+-    fn piece_text(file: AvraSourceFile, p: SyntaxPiece) -> string { self.text(file).substring(p.item.from, p.item.to) }
++    /// The text of each of the pieces `pieces` of the file `file`, its own text read once.
++    fn piece_texts(file: AvraSourceFile, pieces: List<SyntaxPiece>) -> List<string> {
++        let text = self.text(file)
++        pieces.map((p) -> piece_text(text, p))
++    }
+ 
+     /// What the item text `text` declares, `words` the block words its file reads: read from its own tree alone and
+     /// kept by its text, so an edit in another item asks it nothing.
+@@ -1651,7 +1661,7 @@ impl AvraPackage {
+     @question
+     fn pieces_lowered(file: AvraSourceFile) -> List<AvraPiece> {
+         let pieces = self.pieces(file)
+-        let texts = pieces.map((p) -> self.piece_text(file, p))
++        let texts = self.piece_texts(file, pieces)
+         definitions_of(pieces).map((d) -> self.piece(file, d.map(texts[it]), null, null))
+     }
+ 
+@@ -1822,7 +1832,7 @@ impl AvraPackage {
+ 
+     /// The top level of the file `file`: its statements, one definition — a file of specs ends by running what they kept.
+     fn statements(file: AvraSourceFile) -> AvraDefinition {
+-        let d = self.definition_of(file, self.pieces(file).filter(!stands_alone_piece(it)))
++        let d = definition_of(self.text(file), self.pieces(file).filter(!stands_alone_piece(it)))
+         if !is_spec(file) { return d }
+         AvraDefinition {
+             texts: d.texts.concat([SPECS_END]),
+@@ -1843,7 +1853,8 @@ impl AvraPackage {
+     fn item_definitions(file: AvraSourceFile) -> Map<AvraItemName, AvraDefinition> {
+         let names = self.item_names(file)
+         mut out: Map<AvraItemName, AvraDefinition> = {}
+-        for at, p in self.pieces(file) { out.set(names[at], self.definition_of(file, [p])) }
++        let text = self.text(file)
++        for at, p in self.pieces(file) { out.set(names[at], definition_of(text, [p])) }
+         out
+     }
+ 
+@@ -1863,14 +1874,6 @@ impl AvraPackage {
+         out
+     }
+ 
+-    /// The pieces `pieces` of the file `file`, as one definition.
+-    fn definition_of(file: AvraSourceFile, pieces: List<SyntaxPiece>) -> AvraDefinition {
+-        AvraDefinition {
+-            texts: [self.piece_text(file, p) for p in pieces],
+-            froms: pieces.map(it.item.from),
+-        }
+-    }
+-
+     /// Each symbol a definition of the parts `parts` of this package declares, by the definition that declares it: a
+     /// fn's and a const's by their heads, an impl's methods, a trait's statics and defaults, and a file of verbs' fns
+     /// after their type's. Read whole by `declaring` alone.
+@@ -2028,7 +2031,7 @@ impl AvraPackage {
+             for i, faces in self.item_faces(at) {
+                 if !faces
+                     .any((f) -> f.declared.kind == AvraItemKind.Const && f.declared.name == name) { continue }
+-                let text = self.piece_text(at, pieces[i])
++                let text = piece_text(self.text(at), pieces[i])
+                 if unwritten_const(self.item_tree(text, self.words(at)), name) == null { return null }
+                 let typed = self
+                     .typed_reading(at, [text], self.names_read(at, [text]).filter(it != name))
+@@ -2062,6 +2065,14 @@ impl AvraPackage {
+     fn unmade_placed(parts: List<AvraPart>) -> List<AvraPlacedSaid> { self.said_at_items(self.generators_refused(parts)) }
+ }
+ 
++/// The text of the piece `p` of the file written `text`.
++fn piece_text(text: string, p: SyntaxPiece) -> string { text.substring(p.item.from, p.item.to) }
++
++/// The pieces `pieces` of the file written `text`, as one definition.
++fn definition_of(text: string, pieces: List<SyntaxPiece>) -> AvraDefinition {
++    AvraDefinition { texts: [piece_text(text, p) for p in pieces], froms: pieces.map(it.item.from) }
++}
++
+ /// A file's pieces gathered into the definitions typed apart, by index: each piece that declares alone, then every
+ /// statement together as the program's one body — last, so its root is the file's.
+ fn definitions_of(pieces: List<SyntaxPiece>) -> List<List<int>> {
+diff --git a/packages/std-avra/src/tests/generated_spec.av b/packages/std-avra/src/tests/generated_spec.av
+index 45179b83a2..a79110ea40 100644
+--- a/packages/std-avra/src/tests/generated_spec.av
++++ b/packages/std-avra/src/tests/generated_spec.av
+@@ -99,6 +99,19 @@ spec "generated — a declaring annotation's items" {
+             "0 asked",
+         )
+     }
++    then "a body edited beside a companion judges no law again, and reads the companion as it stands" {
++        ctx engine = Engine.opened(memory_store(), definitions())
++        ctx generating = per_ask(made)
++        let body = (n: int) -> "${OTHER_TEXT}\nfn beside() -> int { ${n} }\n"
++        listed(MAIN_TEXT)
++        ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), body(1))
++        let _ = APP.checked()
++        let before = ctx.engine.worked().length
++        ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), body(2))
++        let _ = APP.checked()
++        let again = ctx.engine.worked().drop(before).map(it.split(".").last()!)
++        same("laws ${again.filter(it == "laws_placed").length}, surfaces ${again.filter(it == "surface").length}", "laws 0, surfaces 1")
++    }
+     then "an edit to the generator's package asks it again" {
+         ctx engine = Engine.opened(memory_store(), definitions())
+         ctx generating = per_ask(made)
+-- 
+2.55.0
+
