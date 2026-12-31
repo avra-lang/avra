@@ -6,6 +6,7 @@
 //! token is a view of the source, never a copy; building the tree appends one word an entry.
 
 use @std.engine.encoding.{Encoded}
+use holders.{SyntaxStarts}
 use lexicon.{named_from}
 use numbers.{
     ERROR_KIND,
@@ -43,6 +44,8 @@ export type SyntaxTree = {
     lexed: SyntaxLexed,
     /// Each entry as one word (`cell`): its kind, and past it a token's place or how many entries a node spans.
     cells: List<int>,
+    /// Where its entries begin, a block at a time: what finds the entry around one.
+    starts: SyntaxStarts,
     /// Each entry that carries a note, and its note: what an error wanted, or the one kind a hole stands for.
     notes: SyntaxSparse<List<int>>,
     /// Each entry an item read by a name ended at, and the word of the name.
@@ -121,11 +124,26 @@ impl SyntaxTree {
     /// The children of `e` that are rules' nodes, first to last.
     fn nodes_in(e: int) -> List<int> { self.children(e).filter((c) -> self.rule_of(c) != null) }
 
+    /// The one node `e` holds; none where it holds none, or another. It is looked for from the last back, and no further than
+    /// a second: whoever asks it of each child of a wide node looks at two of them.
+    fn only_node(e: int) -> int? {
+        mut only: int? = null
+        mut at = e - 1
+        while at > e - self.size(e) {
+            if self.rule_of(at) != null {
+                if only != null { return null }
+                only = at
+            }
+            at = at - self.size(at)
+        }
+        only
+    }
+
     /// The rule's node that is all `e` holds: none where it holds another, or a token beside it, as `!x` does.
     fn lone_node(e: int) -> int? {
         if self.size(e) > 1 && self.size(e - 1) == self.size(e) - 1 { return if self.rule_of(e - 1) == null { null } else { e - 1 } }
-        let kids = self.nodes_in(e)
-        if kids.length == 1 && self.span_of(kids[0]) == self.span_of(e) { kids[0] } else { null }
+        let only? = self.only_node(e) else { return null }
+        if self.span_of(only) == self.span_of(e) { only } else { null }
     }
 
     /// The entries `e` spans that are its children, first to last.
@@ -358,9 +376,6 @@ impl SyntaxTree {
         if kind == HOLE_KIND { return SyntaxEntry.Hole(SyntaxKind(self.note(e)[0]), self.note(e).get(1) ?? 0 == 1) }
         if self.size(e) == 1 { SyntaxEntry.Missing(self.expected(e)) } else { SyntaxEntry.Error }
     }
-
-    /// The entry nearest around entry `e`; none at the root.
-    fn around(e: int) -> int? { (e + 1..self.count()).find((j) -> j - self.size(j) < e) }
 
     /// The rule of the node nearest around entry `e`; none where none is, or an error is nearer.
     fn rule_around(e: int) -> SyntaxKind? {

@@ -1,0 +1,71 @@
+//! WHAT HOLDS AN ENTRY. Of the entries after an entry, the nearest that begins before it is the one around it: every other
+//! ends before that one begins, or stands inside one that does. So the entry around is the next smaller value of a list
+//! (Berkman, Schieber and Vishkin, 1993), and where the earliest beginning of each block of entries is kept beside the
+//! tree, each block of blocks' too, a walk past whole blocks finds it: at most two blocks a level, whatever stands between.
+
+use numbers.{SyntaxKind, is_token}
+use tokens.{cell_kind, cell_rest}
+use green.{SyntaxTree}
+
+/// How many entries a block holds, as a power of two.
+const BLOCK_BITS: int = 8
+
+/// Where the earliest entry of each block begins, a level's blocks being the entries of the next, until one block holds
+/// a whole level: none for a tree one block holds.
+export alias SyntaxStarts = List<List<int>>
+
+/// The place before the first entry the cell `c`, standing at `e`, spans.
+fn begun(c: int, e: int) -> int { e - if is_token(cell_kind(c)) { 1 } else { cell_rest(c) } }
+
+/// The starts of the tree of `cells`.
+export fn starts_of(cells: List<int>) -> SyntaxStarts {
+    mut out: SyntaxStarts = []
+    if cells.length <= 1 << BLOCK_BITS { return out }
+    mut level = blocks(cells.length, (e) -> begun(cells[e], e))
+    out.push(level)
+    while level.length > 1 << BLOCK_BITS {
+        let below = level
+        level = blocks(below.length, (b) -> below[b])
+        out.push(level)
+    }
+    out
+}
+
+/// The least of each block of the `n` values `at` answers.
+fn blocks(n: int, at: fn(int) -> int) -> List<int> {
+    mut out: List<int> = []
+    mut least = 0
+    for e in 0..n {
+        let v = at(e)
+        if e & (1 << BLOCK_BITS) - 1 == 0 {
+            if e > 0 { out.push(least) }
+            least = v
+        } else if v < least {
+            least = v
+        }
+    }
+    if n > 0 { out.push(least) }
+    out
+}
+
+impl SyntaxTree {
+    /// This tree, its entries `cells`: what is known of where they begin is made with them.
+    fn laid(cells: List<int>) -> SyntaxTree { self with { cells: cells, starts: starts_of(cells) } }
+
+    /// The entry nearest around entry `e`; none at the root.
+    fn around(e: int) -> int? { self.begun_before(e, e + 1, 0) }
+
+    /// The first place from `from` on, at `level` — 0 the entries', each past it that of blocks of the one below — that
+    /// begins before the entry `e`: in the block of `from`, or the first block past it that holds one.
+    fn begun_before(e: int, from: int, level: int) -> int? {
+        let count = if level == 0 { self.count() } else { self.starts[level - 1].length }
+        let block = (from >> BLOCK_BITS) + 1
+        for j in from..[block << BLOCK_BITS, count].min()! { if self.begins(j, level) < e { return j } }
+        if level == self.starts.length { return null }
+        let next? = self.begun_before(e, block, level + 1) else { return null }
+        self.begun_before(e, next << BLOCK_BITS, level)
+    }
+
+    /// The place before the first entry of what stands at `j` of `level`.
+    fn begins(j: int, level: int) -> int { if level == 0 { begun(self.cells[j], j) } else { self.starts[level - 1][j] } }
+}
