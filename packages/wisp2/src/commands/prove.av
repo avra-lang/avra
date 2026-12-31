@@ -2,7 +2,7 @@
 //! nothing a build says is compared.
 //!
 //! TO ADD A CHECK, ADD A ROW TO `AGREEMENTS`: its name, the programs built (`runs/workload.av`), the edits each is built after
-//! (`runs/edit.av`), and the two ways (`runs/way.av`). Of several edits one is picked by the tree's commit and built both ways,
+//! (`runs/edit.av`), and the two ways (`runs/way.av`). Of several edits `COMPARED` are picked by a turn, `--turn` or how many commits the tree stands on, and built both ways,
 //! the rest over what was kept alone; with each undone, the program must come out as it first did. The rows run as they
 //! stand, the cheapest first, and one that fails stops the rest.
 //!
@@ -18,7 +18,7 @@ use @std.path.{joined_path}
 use @std.text.{pad_right, parse_int}
 use commands.land_kept.{COMPILERS_MADE, LandRows}
 use commands.steps.{git_said, printed, run_of, step, told, tree_root}
-use runs.edit.{WispEdit}
+use runs.edit.{COMPARED, WispEdit}
 use runs.first_built.{FIRST_ROWS, book_here, first_judged}
 use runs.handed.{handed_out}
 use runs.made_of.{compiler_lines}
@@ -56,9 +56,9 @@ export enum ProveBuilder {
 /// One way to an answer.
 export type ProveWay = { by: ProveBuilder = ProveBuilder.Given, cores: WispCores? = null, store: WispStore = WispStore.Kept }
 
-/// One check: `programs` built after each of `edits` the `one` way and the `other`; where one edit is `picked`, it is the only
-/// one that changes a file the `other` way too.
-export type ProveRow = { name: ProveName, programs: WispWorkload, edits: List<WispEdit>, one: ProveWay, other: ProveWay, picked: WispEdit? = null, large: bool = false }
+/// One check: `programs` built after each of `edits` the `one` way and the `other`; where any edit is `picked`, those are the only
+/// ones that change a file the `other` way too, and `turn` is what picked them, none where they were named.
+export type ProveRow = { name: ProveName, programs: WispWorkload, edits: List<WispEdit>, one: ProveWay, other: ProveWay, picked: List<WispEdit> = [], turn: int? = null, large: bool = false }
 
 const FIRST: List<WispEdit> = [WispEdit.First]
 const ONE_EDIT: List<WispEdit> = [WispEdit.First, WispEdit.Body]
@@ -104,7 +104,7 @@ export const AGREEMENTS: List<ProveRow> = table<ProveRow> {
 export command prove {
     description: "Is the compiler right: does every way of building a program come to the same one?"
     flags: [until_other, made_here]
-    options: [compiler, leaves, hands, graph_of]
+    options: [compiler, leaves, hands, graph_of, turn]
     args: [checks]
     run: ProveCmd {}
 }
@@ -132,6 +132,11 @@ export option graph_of {
     default: ""
 }
 
+export option turn {
+    description: "which edits are built both ways, a number: the next number picks the next of them, and the same always the same; none given, how many commits the tree stands on"
+    default: ""
+}
+
 export arg checks {
     description: "checks, by name; where none is, all but those of the compiler itself, which take minutes and gigabytes. An edit, by its words, runs what is built after it alone. `large` builds every edit both ways, and made programs five times as large"
     variadic: true
@@ -147,7 +152,7 @@ type ProveCmd = {}
 
 impl Runnable for ProveCmd {
     fn run(args: CliResult) -> int {
-        let rows = asked_for(args.args_of("checks"), commits_made()) catch why -> {
+        let rows = rows_named(args) catch why -> {
             eprintln("wisp2 prove: ${why}")
             return 2
         }
@@ -181,20 +186,30 @@ impl Runnable for ProveCmd {
     }
 }
 
-/// How many commits the tree stands on, by which an edit is picked: one tree picks the same every time, the next commit the
-/// next.
-export fn commits_made() -> int { parse_int(git_said(["rev-list", "--count", "HEAD"]) ?? "") ?? 0 }
+/// The rows the command line asks for.
+fn rows_named(args: CliResult) -> Result<List<ProveRow>, string> { asked_for(args.args_of("checks"), turn_of(args.option("turn"))?) }
 
-/// The rows `words` ask for: every one but those run only by name where none is named, after the edits named or the one the
-/// tree's `commits` pick, and after every one where they are to be large.
-export fn asked_for(words: List<ProveName>, commits: int) -> Result<List<ProveRow>, string> {
+/// The turn the command line says, `said`, and how many commits the tree stands on where it says none; refused where it is no number.
+fn turn_of(said: string) -> Result<int, string> {
+    if said.is_empty() { return .Ok(commits_made()) }
+    let turn? = parse_int(said) else { fail "--turn takes a number, not `${said}`" }
+    if turn < 0 { fail "--turn takes no number below 0" }
+    .Ok(turn)
+}
+
+/// How many commits the tree stands on: one tree picks the same edits every time, the next commit the next.
+fn commits_made() -> int { parse_int(git_said(["rev-list", "--count", "HEAD"]) ?? "") ?? 0 }
+
+/// The rows `words` ask for: every one but those run only by name where none is named, after the edits named or those
+/// the `turn` picks, and after every one where they are to be large.
+export fn asked_for(words: List<ProveName>, turn: int) -> Result<List<ProveRow>, string> {
     let known = AGREEMENTS.map(it.name).distinct()
     let edits = WispEdit.every().filter((e) -> e.changes() && words.contains(e.word()))
     let named = words.filter((n) -> n != LARGE && !edits.any((e) -> e.word() == n))
     let strangers = named.filter((n) -> !known.contains(n))
     if !strangers.is_empty() { fail "no check is named ${strangers.map("`${it}`").join(", ")}\n  checks: ${known.join(", ")}\n  edits: ${WispEdit.every().filter(it.changes()).map(it.word()).join("; ")}\n  and ${LARGE}, for every edit both ways and made programs of ${LARGE_SIZE} definitions and twice that" }
     let rows = [if words.contains(LARGE) { r.enlarged() } else { r } for r in AGREEMENTS if named.is_empty() && !r.by_name() || named.contains(r.name)]
-    if edits.is_empty() { return .Ok(rows.map(it.picking(commits))) }
+    if edits.is_empty() { return .Ok(rows.map(it.picking(turn))) }
     let after = [r.after(e) for r in rows for e in edits if r.edits.contains(e) && r.programs.changed_by(e)]
     if after.is_empty() { fail "${named.join(", ")} builds nothing after ${edits.map("`${it.word()}`").join(", ")}" }
     .Ok(after)
@@ -278,27 +293,27 @@ impl ProveRow {
         }
     }
 
-    /// It with one of its edits picked by `commits`; itself where it is large, or has fewer than two.
-    fn picking(commits: int) -> ProveRow {
+    /// It with `COMPARED` of its edits picked by `turn`, those of the next turn the ones after them; itself where it is large, or has no more.
+    fn picking(turn: int) -> ProveRow {
         if self.large { return self }
         let changes = [e for e in self.programs.changes() if self.edits.contains(e)]
-        if changes.length < 2 { self } else { self with { picked: changes[commits % changes.length] } }
+        if changes.length <= COMPARED { return self }
+        self with { picked: [changes[(turn * COMPARED + i) % changes.length] for i in 0..COMPARED], turn: turn }
     }
 
     /// It built after `edit` alone.
-    fn after(edit: WispEdit) -> ProveRow { self with { edits: [WispEdit.First, edit], picked: edit } }
+    fn after(edit: WispEdit) -> ProveRow { self with { edits: [WispEdit.First, edit], picked: [edit] } }
 
     /// Whether the first build `one` way, over a store with nothing in it yet, is read as the one over nothing the `other` way:
     /// what a build made twice comes to is asked by `cores`, and here only where it is large.
     fn shares_first(one: ProveWay, other: ProveWay) -> bool { !self.large && one == KEPT && other == FRESH }
 
     /// The edits whose builds are made the other way too.
-    fn both_ways() -> List<WispEdit> { self.edits.filter((e) -> !e.changes() || self.picked == null || self.picked == e) }
+    fn both_ways() -> List<WispEdit> { self.edits.filter((e) -> !e.changes() || self.picked.is_empty() || self.picked.contains(e)) }
 
     /// The words that ask for it.
     fn word() -> string {
-        let alone = self.picked != null && self == self.after(self.picked!)
-        let edit = if alone { " \"${self.picked!.word()}\"" } else { "" }
+        let edit = if self.turn != null { " --turn ${self.turn!}" } else { self.picked.map((e) -> " \"${e.word()}\"").join("") }
         "${self.name}${if self.large { " ${LARGE}" } else { "" }}${edit}"
     }
 
@@ -307,7 +322,7 @@ impl ProveRow {
 
     /// What it is called on the screen.
     fn told() -> string {
-        let edit = if self.picked == null { "" } else { " (after `${self.picked!.word()}`; alone: wisp2 prove ${self.after(self.picked!).word()})" }
+        let edit = if self.picked.is_empty() { "" } else { " (after ${self.picked.map((e) -> "`${e.word()}`").join(", ")}; alone: wisp2 prove ${self.word()})" }
         "${pad_right(self.name, 9)} ${self.programs.word()}: ${self.one.told()} / ${self.other.told()}${edit}"
     }
 

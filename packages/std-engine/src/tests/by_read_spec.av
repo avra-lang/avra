@@ -4,9 +4,11 @@ use @std.engine.by_read.{EngineApart}
 use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.frontier_names.{frontier_key, frontier_of}
 use @std.engine.hash.{EngineHash, EngineHashes, hashes}
-use @std.engine.marks.{definitions, input, question}
+use @std.engine.marks.{by_key, definitions, input, question}
 use @std.engine.packed.{EngineRecordKind, EngineShipping}
 use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists}
 use @std.test.{case_dir, same}
 
 /// A text of its own for each `n`.
@@ -128,6 +130,19 @@ fn by_read_between(n: int) -> string { "<${by_read_word(n)}>" }
 @question
 fn by_read_page(n: int) -> string { "page of ${by_read_between(n)}" }
 
+/// Each word by the number it says.
+@question
+@by_key
+fn by_read_rows(n: int) -> Map<string, List<int>> {
+    mut out: Map<string, List<int>> = {}
+    out.set(by_read_word(n), [n])
+    out
+}
+
+@question
+@union_by_key(by_read_rows)
+fn by_read_rows_all() -> EngineKeyedLists<int, string, int> { EngineKeyedLists { parts: [0, 1, 2] } }
+
 /// Another program over the store `store`, begun from what the first asked: the page of 1, and what it works out.
 fn by_read_next(store: EngineDiskStore) -> string {
     ctx engine = Engine.opened(store, definitions())
@@ -171,5 +186,22 @@ spec "a run told by what is read of it alone" {
             "${whole}; ${alone}\n${next}\n${by_read_next(store)}",
             "3 3 3; 3 0 3\npage of <word 1>: by_read_word\npage of <other 1>: by_read_word, by_read_between, by_read_page",
         )
+    }
+
+    then "says what each part of a union answered, though nobody read it by itself" {
+        by_read_word_said().set(["word"])
+        let store = disk_store(EnginePath("${case_dir()}/whole"))
+        defer store.closed()
+        ctx engine = Engine.opened(store, definitions())
+        let found = by_read_rows_all_at("word 1") ?? []
+        in_force().kept_frontier("run", root: null, program: "first")
+        let job = Engine.opened(store, definitions()).undated()!
+        let read = hashes()
+        defer read.freed()
+        for n in job.names { read.mark(store.named(frontier_key(n))!) }
+        read.mark(by_read_rows_all_question().key)
+        let asked = job.begun_from([read], whole: [])!.marked.asked
+        let parts = [0, 1, 2].filter((n) -> asked.has(by_read_rows_question(n).key))
+        same("${found.length} found, ${parts.length} parts", "1 found, 3 parts")
     }
 }
