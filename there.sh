@@ -606,7 +606,7 @@ release_up() { # <name> <begin> <kept> <dir> <what...>
 # install/llvm.sh that made it, the trunk's here, and <of> what that script calls it, by its source, the C library, the clang and all else
 # it is made of. It is sealed as a pack is, with the sha256 of what is inside and the key install/llvm.sh knows it by, which signs nothing
 # else. The two newest stay.
-LLVM_BY=13afba4b151ac6e8; LLVMS=${LANES%/*}/llvm; LLVMS_KEPT=2
+LLVM_BY=70c477f300acf943; LLVMS=${LANES%/*}/llvm; LLVMS_KEPT=2
 # How long the making of one may take before another begins, and how often one that waits looks for it, in seconds.
 LLVM_MOST_S=${WARM_LLVM_MOST_S:-9000}; LLVM_ASKED_S=${WARM_LLVM_ASKED_S:-60}
 llvm_name() { echo "llvm-$(uname -m)-${1:-$LLVM_BY}"; } # [<by>]
@@ -785,7 +785,8 @@ pack_known() { # <dir> <chain> <root> <names>
 # The files of the store root <root> that are whole for good linked into the store <dir>, which takes no room, no sweep
 # letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S, or as long as it works where that is
 # `ended`: one is left out whose writer is gone while what that began keeps the lock, or has stood still for STALLED_S, the segment no longer
-# and no processor time used by it or by what it began. Who is waited for past TOLD_S is told on stderr, and what is left out and why.
+# and no processor time used by it or by what it began. One begun since the segments were looked at is left out too, for it goes on being
+# written and would name blobs laid after those linked. Who is waited for past TOLD_S is told on stderr, and what is left out and why.
 # A file two stores hold is written by neither again, so it may be written by none.
 # The index's tiers are left out: a store reads the segments no tier covers as it opens, and writes a tier of its own.
 settled() { # <root> <dir>
@@ -827,13 +828,12 @@ settled() { # <root> <dir>
     }
     sub linked { my ($f, $as) = @_; chmod((stat $f)[2] & 07555, $f) or die "$f: $!\n"; link $f, "$to/$as" or die "$f: $!\n" }
     mkdir $_ for $out, "$out/engine3", $to, "$to/segments", "$to/blobs";
-    my $until = $ended || time + $ENV{SETTLED_S}; my %written;
+    my $until = $ended || time + $ENV{SETTLED_S}; my (@stood, %written);
     sub held_by_writer { my $f = shift; open my $h, "<", $f or return 0; return !flock $h, LOCK_SH | LOCK_NB }
-    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || !$ended && time >= $until || !waits_for(keys %written) && $ended }
+    while (1) { @stood = glob "$d/segments/*.seg"; %written = map { $_ => 1 } grep { held_by_writer($_) } @stood; last if !%written || !$ended && time >= $until || !waits_for(keys %written) && $ended }
     print STDERR scalar(keys %written), " segment(s) still written left out", $ended ? ": " . join("; ", map { $left{$_} // () } sort keys %written) : " after $ENV{SETTLED_S} s: " . writers(keys %written), "\n" if %written;
-    for my $k ("segments", "blobs") { opendir my $in, "$d/$k" or next; for (sort readdir $in) {
-      next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
-      linked($f, "$k/$_") } }' "$STORE" "$@"
+    for (@stood) { linked($_, "segments/" . s{.*/}{}r) if !$written{$_} && -s $_ }
+    opendir my $in, "$d/blobs" or exit; for (sort readdir $in) { linked("$d/blobs/$_", "blobs/$_") if !/^\./ && !/\.staged$/ && -s "$d/blobs/$_" }' "$STORE" "$@"
 }
 # The store <dir> begun as links to the packs of the compiler a line is given, and to nothing else that stands here, so that all a run
 # adds is what a put over it sends: `based` says which they are, and `based.names` what they hold. Where they do not stand here it
