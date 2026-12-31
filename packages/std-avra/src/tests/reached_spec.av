@@ -7,13 +7,34 @@ use package.{AvraDefiner, AvraItemName, AvraPackage, AvraSources}
 use @std.syntax.{head_named, made_type}
 use @std.ir.{Ins}
 use pieces.{AvraUnitId}
-use reached.{AvraFall, AvraHomeUnits, cut_runs, fall_said}
+use reached.{AvraFall, fall_said}
+use unit_spots.{AvraHomeUnits, cut_runs}
+use rounds.{AvraClosureSite}
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.hash.{hash}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{same}
+
+/// Where the fn `name` of a file of `p` stands, as a walk goes to it.
+fn site_named(name: string) -> AvraClosureSite {
+    AvraClosureSite {
+        definer: fn_defined("src/a.av", name),
+        apart: null,
+        name: AvraSymbol { head: head_named(name) },
+        instance: null,
+    }
+}
+
+/// The fn `name` of the file at `path` of `p`.
+fn fn_defined(path: string, name: string) -> AvraDefiner {
+    AvraDefiner {
+        package: P.name,
+        file: AvraSourceFile.Written(path),
+        item: AvraItemName { declared: AvraDeclared { kind: AvraItemKind.Fn, name: name }, nth: 0 },
+    }
+}
 
 /// The units of the program `entry` of `p` by home, in the order a build links them, each by its symbol.
 fn reached_shown(entry: string) -> string {
@@ -474,14 +495,63 @@ spec "reached — the runs a file's units are asked in" {
 }
 
 spec "reached — a program that does not stand says why" {
-    then "a symbol two definitions answer is the compiler's defect, of its kind, naming both files" {
-        let d = (f: string) -> AvraDefiner {
-            package: "p",
-            file: AvraSourceFile.Written(f),
-            item: AvraItemName { declared: AvraDeclared { kind: AvraItemKind.Fn, name: "f" }, nth: 0 },
+    then "in the words the whole program has, of a body, of each caller a filling fails and of each call without end" {
+        let told = (text: string) -> {
+            ctx engine = Engine.opened(memory_store(), definitions())
+            let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", text]).last()!
+            let words = P.program_refused(entry, null)
+            let whole = P.program(entry).refused.map(it.voice.said)
+            let alike = !whole.is_empty() && whole.all((s) -> words.any(it.contains(s)))
+            "${alike} ${whole.length} held ${P.program(entry).held}: ${words.drop(whole.length).join("")}"
         }
+        same(
+            [
+                "fn a() -> int { \"x\" }\nfn b() -> int { 1 }\nlet _ = a() + b()\n",
+                "fn alike<T>(x: T, y: T) -> bool { x == y }\nfn near<T>(x: T) -> bool { alike(x, x) }\nlet _ = near(1)\nlet _ = near(() -> 1)\nlet _ = alike(() -> 1, () -> 2)\n",
+                "fn wrap<T>(x: T, n: int) -> int { if n == 0 { 0 } else { wrap([x], n - 1) } }\nfn fold<T>(x: T, n: int) -> int { if n == 0 { 0 } else { fold([x], n - 1) } }\nlet _ = wrap(1, 3) + fold(1, 3)\n",
+            ]
+                .map(told)
+                .join("\n"),
+            "true 1 held 0: \ntrue 2 held 2: 2 more held back, because a refusal above already says why\ntrue 2 held 2: 2 more held back, because a refusal above already says why",
+        )
+    }
+    then "and holds back what is said of a unit the entry itself makes, as the whole program does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(
+            [
+                "src/main.av",
+                "component box {\n    n: int = 0\n}\nlet size = 8\nbox b { n: size }\nfn read() -> int { b.n }\nlet _ = read()\n",
+            ],
+        ).last()!
+        let whole = P.program(entry)
+        same(
+            "${whole.refused.length} held ${whole.held}: ${P.program_refused(entry, null).drop(1).join("")}",
+            "1 held 1: 1 more held back, because a refusal above already says why",
+        )
+    }
+    then "asking no definition that stands for its words" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
+        let _ = P.program_refused(entry, null)
+        let count = () -> ctx.engine
+            .worked()
+            .filter(it.ends_with("AvraPackage.linked_piece"))
+            .length
+        let before = count()
+        ctx.engine.buffered(
+            EnginePlace.Package("p").at("src/leaf.av"),
+            LEAF.replace("{ 1 }", "{ \"x\" }"),
+        )
+        let said = P.program_refused(entry, null).length
+        same("${said} ${count() - before <= 1}", "1 true")
+    }
+    then "a symbol two definitions answer is the compiler's defect, of its kind, naming both files" {
         let v = fall_said(
-            AvraFall.Answered(AvraSymbol { head: head_named("f") }, d("src/a.av"), d("src/b.av")),
+            AvraFall.Answered(
+                AvraSymbol { head: head_named("f") },
+                fn_defined("src/a.av", "f"),
+                fn_defined("src/b.av", "f"),
+            ),
         )
         same(
             "${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect} ${v.said.contains("src/a.av")} ${v.said.contains("src/b.av")}",
@@ -489,14 +559,14 @@ spec "reached — a program that does not stand says why" {
         )
     }
     then "a piece refused with nothing said reaching the build is the compiler's defect, of its kind, naming the piece" {
-        let v = fall_said(AvraFall.Refused(AvraSymbol { head: head_named("f") }))
+        let v = fall_said(AvraFall.Refused(site_named("f")))
         same(
             "${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect} ${v.said.starts_with("`f` is refused")}",
             "reached.refused_unsaid true true",
         )
     }
     then "growth without end that building never refused is the compiler's defect, of its kind" {
-        let v = fall_said(AvraFall.Endless)
+        let v = fall_said(AvraFall.Endless(site_named("f"), site_named("g").name))
         same("${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect}", "reached.grows_unsaid true")
     }
     then "a link answering no unit is the compiler's defect, of its kind, saying how many calls and units" {

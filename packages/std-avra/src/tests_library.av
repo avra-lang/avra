@@ -1,0 +1,203 @@
+//! THE LIBRARY A PACKAGE'S TESTS SHARE is a program of its own, whose entry is a test nobody writes: it proves nothing, and holds
+//! every definition the package declares. So what the library is hangs on the package alone, and on no test.
+//!
+//! A TEST'S WALK ENDS WHERE THE LIBRARY HOLDS WHAT IT MEETS: what a definition of the library asks, the library holds too. The test's
+//! program is then the library's units and its own beside them. It ends there only where both would lay each of the library's units
+//! alike: they gather in one closure where the library gathers at all, answer a symbol by the same files, and the library links a scheduler where the test does.
+//!
+//! COST: a test pays one look a definition it meets that the library holds, in the part that would tell of it. Where no build laid the library here, or it does not
+//! stand, a test walks all it reaches, as any program does.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{in_force}
+use @std.engine.hash.{EngineHash}
+use @std.engine.marks.{question}
+use @std.engine.vouched.{EngineVouch}
+use @std.path.{joined_path}
+use definers.{AvraPackage as DefinersPackage}
+use features.collects.gathered.{AvraPackage as GatheredPackage}
+use host.{AvraHost}
+use imports.{in_tests, is_spec}
+use items.{AvraPackageFile, AvraSourceFile, AvraSymbol}
+use package.{AvraPackage}
+use reached.{AvraPackage as ReachedPackage}
+use rounds.{AvraPackage as RoundsPackage, AvraRound, AvraRoundFrom}
+use tests_reached.{AvraPackage as TestsReachedPackage}
+
+/// Where the entry of the tests' library stands below a package's sources: in a directory of its own, so it reads no test.
+const LIBRARY_BELOW: string = "tests/~library/~library_spec.av"
+
+/// The entry of the tests' library: the least a test is, for what every test links.
+const LIBRARY_TEXT: string = "use @std.test.{same}\n\nspec \"the library\" {\n    then \"it stands\" { same(\"a\", \"a\") }\n}\n"
+
+/// Whether the file at `path` is the entry of a package's tests' library.
+export fn is_tests_library(path: string) -> bool { path.ends_with(LIBRARY_BELOW) }
+
+/// The text of the file at `path` where no disk holds it; none for any other.
+export fn text_given(path: string) -> string? { if is_tests_library(path) { LIBRARY_TEXT } else { null } }
+
+/// In how many parts it is told what the library holds: a test reads the parts it meets, so one declared anew moves few tests.
+const PARTS: int = 256
+
+/// What the library holds of one part, two words each: by what each definition is asked, and the names its units answer.
+@Encoded
+export type AvraLibraryPart = { asked: List<int>, names: List<int> }
+
+/// All the library holds, by its parts.
+@Encoded
+export type AvraLibraryHolds = { parts: List<AvraLibraryPart> }
+
+/// The part a hash is told in, by its low word.
+fn library_part_of(low: int) -> int { low & (PARTS - 1) }
+
+/// `words`, two to a hash, by the part each is told in.
+fn library_parted(words: List<int>) -> List<List<int>> {
+    mut out: List<List<int>> = [[] for _i in 0..PARTS]
+    for i in 0..words.length / 2 { out[library_part_of(words[2 * i + 1])].extend([words[2 * i], words[2 * i + 1]]) }
+    out
+}
+
+/// Whether `words` hold `id`.
+fn words_hold(words: List<int>, id: EngineHash) -> bool { (0..words.length / 2).any((i) -> words[2 * i + 1] == id.low && words[2 * i] == id.high) }
+
+/// The library a program ends at, as its walk reads it: its entry, what it links beside its units, and the parts of what it holds
+/// that were read.
+export type AvraLibraryHeld = { package: AvraPackage, entry: string, told: AvraLibraryTold, read: Cell<Map<int, AvraLibraryPart>> = Cell.new({}) }
+
+impl AvraLibraryHeld {
+    /// Whether it holds the definition asked by `id`.
+    fn asks(id: EngineHash) -> bool { words_hold(self.part(id).asked, id) }
+
+    /// Whether a unit of it answers the name `id`.
+    fn answers(id: EngineHash) -> bool { words_hold(self.part(id).names, id) }
+
+    fn part(id: EngineHash) -> AvraLibraryPart {
+        let at = library_part_of(id.low)
+        let had = self.read.get().get(at)
+        if had != null { return had! }
+        let now = self.package.library_part(at)
+        self.read.put(at, now)
+        now
+    }
+}
+
+/// A file as the program whose entry is `entry` reaches it.
+@Encoded
+export type AvraHomeOf = { entry: string, home: AvraPackageFile }
+
+/// What a program that ends at the library links of it beside its units: the files it reads, each fn it leaves to the host, what it
+/// runs at the end, whether it links a scheduler, and whether a definition of it gathers in the closure of its program.
+@Encoded
+export type AvraLibraryTold = { files: List<AvraPackageFile>, hosted: List<string>, leaves: List<AvraSymbol>, waits: bool, gathers: bool }
+
+/// Each of `ids` as two words.
+export fn hash_words(ids: List<EngineHash>) -> List<int> { [w for id in ids for w in [id.high, id.low]] }
+
+export impl AvraPackage {
+    /// The entry of the library this package's tests share.
+    fn tests_library() -> string { joined_path(self.source_root(), LIBRARY_BELOW) }
+
+    /// Each file written in the parts the program at `path` reads: its entry too where no disk holds it, since no part lists that one.
+    fn written_for(path: string) -> List<AvraSourceFile> {
+        let written = self.parts_at(path).flat_map(self.written_in)
+        if text_given(path) == null { written } else { written.concat([AvraSourceFile.Written(path)]) }
+    }
+
+    /// What the walk of the program at `path` begins from beside its entry: every definition this package declares, where it is the
+    /// tests' library, by a question a file.
+    fn begun_beside(path: string) -> List<EngineAsk> {
+        if is_tests_library(path) { self.library().map((f) -> AvraPackage_library_begun_question(self, f)) } else { [] }
+    }
+
+    /// What the library's walk goes to for the file `file` of this package: all it declares, in order. An edit of one file asks no other.
+    @question
+    fn library_begun(file: AvraSourceFile) -> AvraRound {
+        self.round_begun(
+            self.parts_linked(self.tests_library()),
+            AvraRoundFrom {
+                home: self.in_package(file),
+                asks: self.symbols_declared(file).map(it.symbol),
+                wanted: [],
+                units: [],
+                hosted: [],
+            },
+        )
+    }
+
+    /// The programs the units of the program at `path` are read in, each by its entry with the files of its own: the library it ends
+    /// at, but for that one's entry, then itself.
+    fn homes_over(path: string, on: AvraHost?) -> List<AvraHomeOf> {
+        let own = self.homes_reached(path, on).map((h) -> AvraHomeOf { entry: path, home: h })
+        let library? = self.ends_at(path, on) else { return own }
+        self.library_homes(library).map((h) -> AvraHomeOf { entry: library, home: h }).concat(own)
+    }
+
+    /// The entry of the library the program at `path` ends at; none where it ends at none.
+    @question
+    fn ends_at(path: string, on: AvraHost?) -> string? { self.reached(path, on).beyond }
+
+    /// The files whose units a program that ends at the library whose entry is `entry` links of it: all but that entry.
+    @question
+    fn library_homes(entry: string) -> List<AvraPackageFile> { self.homes_reached(entry, null).filter(it != self.in_package(AvraSourceFile.Written(entry))) }
+
+    /// Whether a build laid the library of this package's tests here: told by the one that did.
+    @question
+    fn library_laid() -> bool { false }
+
+    /// The library of this package's tests told as `laid` here, or as not: a test ends at one told as laid alone.
+    fn library_kept_as(laid: bool) {
+        if in_force().vouched_answer(EngineVouch.Unanswered, self.library_laid) == laid { return }
+        in_force().told_anew(
+            AvraPackage_library_laid_question(self),
+            () -> AvraPackage_library_laid_answer(laid),
+        )
+    }
+
+    /// What the library links beside its units; none where it does not stand or something of it is refused.
+    @question
+    fn library_told() -> AvraLibraryTold? {
+        if !self.program_refused(self.tests_library(), null).is_empty() { return null }
+        let r = self.reached(self.tests_library(), null)
+        if !r.stands { return null }
+        AvraLibraryTold { files: r.files, hosted: r.hosted, leaves: r.leaves, waits: r.waits, gathers: r.gathers }
+    }
+
+    /// By what each definition the library holds is asked, and the names its units answer.
+    @question
+    fn library_holds() -> AvraLibraryHolds {
+        let r = self.reached(self.tests_library(), null)
+        let names = library_parted(r.named)
+        AvraLibraryHolds { parts: [AvraLibraryPart { asked: asked, names: names[i] } for i, asked in library_parted(r.met)] }
+    }
+
+    /// The part `at` of what the library holds, read where the whole lies.
+    @question
+    fn library_part(at: int) -> AvraLibraryPart {
+        in_force().read_in_place(
+            () -> {
+                let all = in_force().asked_in_place(AvraPackage_library_holds_question(self))?
+                let v = (AvraLibraryHolds.parts_node(all)?).child(at + 1)?
+                .Ok(
+                    AvraLibraryPart {
+                        asked: AvraLibraryPart.asked_in(v)?,
+                        names: AvraLibraryPart.names_in(v)?,
+                    },
+                )
+            },
+        )
+    }
+
+    /// The library the program at `path` ends at with the host `on` beside it; none where it is no test, or shares none.
+    fn library_shared(path: string, on: AvraHost?) -> AvraLibraryHeld? {
+        if on != null ||
+            !in_tests(path) ||
+            is_tests_library(path) ||
+            !is_spec(AvraSourceFile.Written(path)) { return null }
+        let entry = self.tests_library()
+        if !self.library_laid() ||
+            self.hosted_body_symbols(path, on) != self.hosted_body_symbols(entry, on) { return null }
+        let told? = self.library_told() else { return null }
+        if told.gathers && self.linked_closure(path) != self.linked_closure(entry) { return null }
+        AvraLibraryHeld { package: self, entry: entry, told: told }
+    }
+}

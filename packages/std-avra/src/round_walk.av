@@ -24,8 +24,8 @@ use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.process.at_once.{cores_at_once}
 use cuts.{definition_gone}
 use features.collects.gathered.{AvraLinkedClosure}
-use features.generics.endless.{endless, unjudged}
-use items.{AvraPackageFile}
+use features.generics.endless.{cycles_of, looping, unjudged}
+use items.{AvraPackageFile, AvraSymbol}
 use lowers.{AvraInstanceCall}
 use package.{AvraPackage, AvraPart}
 use pieces.{AvraUnitId, AvraUnitPart}
@@ -34,6 +34,7 @@ use rounds.{
     AvraClosureSite,
     AvraGoneSays,
     AvraRound,
+    AvraRoundFrom,
     AvraRoundRuns,
     AvraUnitSays,
     AvraWalked,
@@ -52,16 +53,23 @@ use rounds.{
 /// is its own, so `ahead` makes each round's pieces first; else it does once cores are to be shared.
 export type AvraClosure = {
     own: AvraRound,
+    /// The questions whose rounds it begins from beside its own: what each of them goes to, it goes to.
+    beside: List<EngineAsk> = [],
     parts: List<AvraPart>,
     gathering: fn(bool) -> AvraLinkedClosure?,
     many: bool = false,
     ahead: fn(List<AvraWalked>, int) = none_ahead,
     /// Whether the rounds of the last program's walk serve it where it never ran, and its own the next one's.
     serves: bool = false,
+    /// Whether another program holds the definition asked by a hash, where the walk ends at that one.
+    beyond: fn(EngineHash) -> bool = none_beyond,
 }
 
 /// Nothing of the round `_round` made ahead: the walk works each piece out where it meets it.
 fn none_ahead(_round: List<AvraWalked>, _cores: int) {}
+
+/// No other program holds anything: the walk ends where nothing is left to ask.
+fn none_beyond(_id: EngineHash) -> bool { false }
 
 const UNMET: int = -1
 
@@ -173,7 +181,11 @@ export type AvraWalkGone = {
     files: Cell<Map<AvraPackageFile, int>> = Cell.new({}),
     units: Cell<int> = Cell.new(0),
     falls: Cell<List<AvraFall>> = Cell.new([]),
+    /// What is asked at a call that has no end, which the walk goes to no more, and the round that says nothing of any such.
+    barred: Cell<Map<AvraSymbol, bool>> = Cell.new({}),
+    silent: Cell<int> = Cell.new(UNMET),
     gathers: Cell<bool> = Cell.new(false),
+    beyond: fn(EngineHash) -> bool = none_beyond,
 }
 
 impl AvraWalkGone {
@@ -191,6 +203,9 @@ impl AvraWalkGone {
         let r = self.namer(i)
         r.int(r.at.going_marks, self.named_at.get()[i])
     }
+
+    /// By what the definition `i` is asked.
+    fn asked_as(i: int) -> EngineHash { self.namer(i).going_id(self.named_at.get()[i]) }
 
     /// The site of the definition `i`, written.
     fn site(i: int) -> Result<Bytes, EngineBroken> { self.namer(i).site(self.named_at.get()[i]) }
@@ -286,13 +301,17 @@ impl AvraWalkGone {
     }
 
     /// Each definition `i` goes to that no other did yet, met.
-    fn gone_on(i: int) {
-        let named = self.said_in.get()[i]
+    fn gone_on(i: int) { self.gone_from(self.said_in.get()[i], self.said_at.get()[i]) }
+
+    /// Each definition the place `k` of the round `named` goes to that none did yet, met.
+    fn gone_from(named: int, k: int) {
         let r = self.rounds.get()[named]
-        let k = self.said_at.get()[i]
         for n in r.begins(r.at.next_ends, k)..r.int(r.at.next_ends, k) {
             let at = r.int(r.at.next, n)
-            if r.numbers.get()[at] == UNMET { r.numbers.set_at(at, self.numbered(r.going_id(at), named, at)) }
+            if r.numbers.get()[at] != UNMET { continue }
+            let id = r.going_id(at)
+            // a symbol answered twice is judged by each program that meets it
+            if !(self.beyond)(id) || r.int(r.at.going_marks, at) >= TWICE { r.numbers.set_at(at, self.numbered(id, named, at)) }
         }
     }
 
@@ -307,12 +326,34 @@ impl AvraWalkGone {
     }
 }
 
+impl AvraWalkGone {
+    /// Whether the definition `i` is asked by a call without end alone.
+    fn barred_at(i: int) -> Result<bool, EngineBroken> {
+        if self.barred.get().is_empty() { return .Ok(false) }
+        .Ok(self.barred.get().has((self.site_read(i)?).asked_as()))
+    }
+
+    /// Whether the walk went to the definition `i` and no further: it says nothing.
+    fn silenced_at(i: int) -> bool { self.silent.get() != UNMET && self.said_in.get()[i] == self.silent.get() }
+
+    /// Each of the calls `grows`, made by the definitions `growing`, that has no end: what it asks is gone to no more.
+    fn ends_judged(grows: List<AvraInstanceCall>, growing: List<int>) -> Result<int, EngineBroken> {
+        let cycles = cycles_of(grows)
+        for at, g in grows {
+            if self.barred.get().has(g.symbol) || !looping(g, cycles) { continue }
+            self.barred.put(g.symbol, true)
+            self.falls.push(AvraFall.Endless(self.site_read(growing[at])?, g.symbol))
+        }
+        self.falls.get().length
+    }
+}
+
 /// How many definitions the round `said` says what they go to: none where one it was asked of is gone.
 fn definitions_in(said: EngineView) -> Result<int, EngineBroken> { ((AvraRound.ints_node(said)?).ints()?).at(0) }
 
 export impl AvraPackage {
     /// Each definition the closure `c` asks, once, round after round, each symbol answered where it is first met; and why it
-    /// has no end or answers a symbol twice, each in the order the walk met it.
+    /// does not stand, each in the order the walk met it. What a call without end asks is gone to no more, and the rest still is.
     fn closure_walked(c: AvraClosure) -> Result<AvraWalkGone, EngineBroken> {
         // where its own code moved nothing of that run is read, and every piece is worked out ahead
         let rounds = AvraPackage_round_gone_definition()
@@ -325,33 +366,55 @@ export impl AvraPackage {
         let w = AvraWalkGone {
             last: last,
             known_numbers: Cell.new(many_of(last.places.length, UNMET)),
+            beyond: c.beyond,
         }
         let own = w.round_put(viewed(c.own.saved())?)?
         let begun = w.numbered(hash_of_words(0, 0), own, UNMET)
         w.told(begun, own, 0)
         w.gone_on(begun)
+        for q in c.beside { w.gone_from(w.round_put(in_force().asked_in_place(q)?)?, 0) }
         let judged = unjudged()
         mut grows: List<AvraInstanceCall> = []
+        mut growing: List<int> = []
         mut from = 1
         while from < w.count() {
             let end = w.count()
             let _ = self.round_told(c, w, from, end)?
             for i in from..end {
+                if w.barred_at(i)? {
+                    let _ = self.silenced(c, w, i)?
+                    continue
+                }
                 let said = w.said(i)?
                 let _ = w.judged(i, said)?
                 w.gone_on(i)
-                if said != null { grows.extend(said!.grows) }
-                let r = w.round_of(i)
-                if judged.judges_now(grows.length, r.int(r.at.widest, w.said_at.get()[i])) &&
-                    endless(grows) {
-                    w.falls.push(AvraFall.Endless)
-                    return .Ok(w)
+                for g in said?.grows ?? [] {
+                    grows.push(g)
+                    growing.push(i)
                 }
+                let r = w.round_of(i)
+                if judged.judges_now(grows.length, r.int(r.at.widest, w.said_at.get()[i])) { let _ = w.ends_judged(grows, growing)? }
             }
             from = end
         }
-        if endless(grows) { w.falls.push(AvraFall.Endless) }
+        let _ = w.ends_judged(grows, growing)?
         w
+    }
+
+    /// The definition `i` of `w` told as saying nothing: a call without end asks it.
+    fn silenced(c: AvraClosure, w: AvraWalkGone, i: int) -> Result<int, EngineBroken> {
+        if w.silent.get() == UNMET {
+            let none = AvraRoundFrom {
+                home: AvraRound.home_in(viewed(c.own.saved())?)?,
+                asks: [],
+                wanted: [],
+                units: [],
+                hosted: [],
+            }
+            w.silent.set(w.round_put(viewed(self.round_begun(c.parts, none).saved())?)?)
+        }
+        w.told(i, w.silent.get(), 0)
+        i
     }
 
     /// What each of the definitions `from` to `end` of `w`, those of one round, says: those of one file, gathering alike, by one
@@ -501,10 +564,12 @@ export type AvraWalkUnits = {
     of: List<int>,
     /// Of each name, the first unit that answers it.
     first: Map<EngineHash, int>,
+    /// Whether a unit of the program the walk ends at answers a name: none of the walk's own answers one.
+    beyond: fn(EngineHash) -> bool,
 }
 
-/// The units of the definitions `w` went to.
-export fn walk_units(w: AvraWalkGone) -> AvraWalkUnits {
+/// The units of the definitions `w` went to, but for those that answer a name of `beyond`.
+export fn walk_units(w: AvraWalkGone, beyond: fn(EngineHash) -> bool = none_beyond) -> AvraWalkUnits {
     mut of = many_of(w.units.get(), UNMET)
     mut first: Map<EngineHash, int> = {}
     for i in 0..w.count() {
@@ -513,18 +578,25 @@ export fn walk_units(w: AvraWalkGone) -> AvraWalkUnits {
         for u in r.begins(r.at.unit_ends, k)..r.int(r.at.unit_ends, k) {
             let name = r.int(r.at.unit_names, u)
             let id = r.name_id(name)
+            of[r.first_unit + u] = i
+            if beyond(id) {
+                r.answers.set_at(name, UNMET)
+                continue
+            }
             let had = first.get(id)
             if had == null { first.set(id, r.first_unit + u) }
             r.answers.set_at(name, had ?? r.first_unit + u)
-            of[r.first_unit + u] = i
         }
     }
-    AvraWalkUnits { walk: w, of: of, first: first }
+    AvraWalkUnits { walk: w, of: of, first: first, beyond: beyond }
 }
 
 impl AvraWalkUnits {
     /// The unit that answers `id`; none where none does.
     fn answering(id: AvraUnitId) -> int? { self.first.get(id.of) }
+
+    /// Whether one of them, or of the program the walk ends at, answers `id`.
+    fn answered(id: EngineHash) -> bool { self.first.has(id) || (self.beyond)(id) }
 
     /// Those that answer any of `ids`.
     fn answering_all(ids: List<AvraUnitId>) -> List<int> { ids.filter_map((id) -> self.answering(id)) }
@@ -541,11 +613,11 @@ impl AvraWalkUnits {
         found
     }
 
-    /// Of each unit of the definition `i`, the first that answers its name.
+    /// Of each unit of the definition `i`, the first that answers its name, but for those another program answers.
     fn first_named(i: int) -> List<int> {
         let r = self.walk.round_of(i)
         let k = self.walk.said_at.get()[i]
-        [self.answers(r, r.int(r.at.unit_names, u)) for u in r.begins(r.at.unit_ends, k)..r.int(r.at.unit_ends, k)]
+        [v for u in r.begins(r.at.unit_ends, k)..r.int(r.at.unit_ends, k) for v in [self.answers(r, r.int(r.at.unit_names, u))] if v != UNMET]
     }
 
     /// The units the unit `u` calls.
@@ -555,12 +627,29 @@ impl AvraWalkUnits {
         [v for c in r.begins(r.at.call_ends, k)..r.int(r.at.call_ends, k) for v in [self.answers(r, r.int(r.at.calls, c))] if v != UNMET]
     }
 
-    /// How many units the unit `u` asks that none answers.
+    /// What the unit `u` asks, by the unit that answers each, `UNMET` where none does.
+    fn asks(u: int) -> List<int> {
+        let r = self.round_of(u)
+        let k = u - r.first_unit
+        [self.answers(r, r.int(r.at.asks, a)) for a in r.begins(r.at.ask_ends, k)..r.int(r.at.ask_ends, k)]
+    }
+
+    /// The name of each the unit `u` asks that none answers, nor one of the program the walk ends at.
+    fn unanswered_names(u: int) -> List<AvraUnitId> {
+        let r = self.round_of(u)
+        let k = u - r.first_unit
+        [AvraUnitId { of: r.name_id(n) } for a in r.begins(r.at.ask_ends, k)..r.int(r.at.ask_ends, k) for n in [r.int(r.at.asks, a)] if self.answers(r, n) == UNMET && !(self.beyond)(r.name_id(n))]
+    }
+
+    /// How many units the unit `u` asks that none answers, nor one of the program the walk ends at.
     fn unanswered(u: int) -> int {
         let r = self.round_of(u)
         let k = u - r.first_unit
         mut out = 0
-        for a in r.begins(r.at.ask_ends, k)..r.int(r.at.ask_ends, k) { if self.answers(r, r.int(r.at.asks, a)) == UNMET { out = out + 1 } }
+        for a in r.begins(r.at.ask_ends, k)..r.int(r.at.ask_ends, k) {
+            let n = r.int(r.at.asks, a)
+            if self.answers(r, n) == UNMET && !(self.beyond)(r.name_id(n)) { out = out + 1 }
+        }
         out
     }
 

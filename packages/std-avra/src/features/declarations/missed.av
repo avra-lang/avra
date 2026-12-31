@@ -1,0 +1,194 @@
+//! A NAME NOTHING DECLARES, AND WHAT ITS WRITER MEANT BY IT: a member of the type whose method reads it, the `use` that brings it,
+//! Avra's own word for another language's, or the name seen there that it is a slip of.
+//!
+//! COST: a walk of the definition for each name refused, and nothing where none is.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxTree}
+use avra.{
+    AvraArgument,
+    AvraImpl_,
+    AvraPostfix,
+    AvraTrait_,
+    parse_avra_rule_id_argument,
+    parse_avra_rule_id_impl_,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_made,
+    parse_avra_rule_id_named_type,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_stmt,
+    parse_avra_rule_id_trait_,
+    parse_avra_rule_id_ty_atom,
+}
+use features.declarations.bringing.{AvraPackage as BringingPackage}
+use features.declarations.foreign.{foreign_said}
+use features.declarations.voices.{MEMBER_BARE}
+use items.{AvraFace, AvraSaid, AvraSourceFile, AvraSpan, AvraVoice}
+use layouts.{avra_defaulted, rest_seat}
+use lowers.{enclosing}
+use names.{AVRA_SCOPING, AvraNamed, names_in, undefined}
+use package.{AvraPackage, AvraPart}
+use spelling.{nearest_slips, slips_of}
+use types.{AvraTypes}
+
+/// What a name is read as: what may be declared by it where it stands.
+@Encoded
+export enum AvraReadAs {
+    /// A type written.
+    Type
+    /// The component of an instance.
+    Head
+    /// What is called, with so many arguments.
+    Callee(int)
+    /// What a member is read of: a value, or a type.
+    Owner
+    /// Any other value, never a fn.
+    Value
+    /// A value handed to a call, which a fn may be, and what no node around it says.
+    Any
+}
+
+/// How a name nothing declares is read.
+@Encoded
+export type AvraNameRead = {
+    way: AvraReadAs = AvraReadAs.Any,
+    /// The names of its definition seen where it is read that it is a slip of, the nearest first.
+    near: List<string> = [],
+    /// The type whose method reads it; none outside one.
+    within: string? = null,
+    /// The statement it heads, as a component's word does: what that says is not known while the word is not.
+    over: AvraSpan? = null,
+}
+
+/// How the node `at` of the meant tree `t` reads the name `name`, `placed` where a node of it was written.
+export fn name_read(t: SyntaxTree, at: int, name: string, placed: fn(int) -> AvraSpan) -> AvraNameRead {
+    let around = [at].concat(enclosing(t, at))
+    let way = read_as(t, around)
+    AvraNameRead {
+        way: way,
+        near: if way is .Type { [] } else { slips_of(name, t.names_seen(at, AVRA_SCOPING)) },
+        within: around.find_map((e) -> member_holder(t, e)),
+        over: if way is .Head { placed(around.find((e) -> t.rule_of(e) == parse_avra_rule_id_stmt) ?? at) } else { null },
+    }
+}
+
+/// What the first of the nodes `around` is read as, by the nearest that says it.
+fn read_as(t: SyntaxTree, around: List<int>) -> AvraReadAs {
+    for e in around {
+        let rule = t.rule_of(e)
+        if rule == parse_avra_rule_id_named_type || rule == parse_avra_rule_id_ty_atom { return AvraReadAs.Type }
+        if [parse_avra_rule_id_instance, parse_avra_rule_id_led, parse_avra_rule_id_made].contains(
+            rule,
+        ) { return AvraReadAs.Head }
+        if rule == parse_avra_rule_id_postfix { return value_read(t, e, around) }
+    }
+    AvraReadAs.Any
+}
+
+/// What the name the postfix at `p` begins with is read as, `around` the nodes around it.
+fn value_read(t: SyntaxTree, p: int, around: List<int>) -> AvraReadAs {
+    let first = AvraPostfix { tree: t, at: p }.step().first()
+    if first != null { return if first!.called() == null { AvraReadAs.Owner } else { AvraReadAs.Callee(first!.argument().length) } }
+    let given? = around.find((e) -> t.rule_of(e) == parse_avra_rule_id_argument) else { return AvraReadAs.Value }
+    let whole = AvraArgument { tree: t, at: given }.expr()
+    if whole != null && t.span_of(whole!.at) == t.span_of(p) { AvraReadAs.Any } else { AvraReadAs.Value }
+}
+
+/// The type whose members the node `e` holds, where it is an `impl` or a trait.
+fn member_holder(t: SyntaxTree, e: int) -> string? {
+    let rule = t.rule_of(e)
+    if rule == parse_avra_rule_id_trait_ { return AvraTrait_ { tree: t, at: e }.name() }
+    if rule != parse_avra_rule_id_impl_ { return null }
+    let i = AvraImpl_ { tree: t, at: e }
+    (i.target() ?? i.head())?.ident()?.written()
+}
+
+impl AvraReadAs {
+    /// Whether the name that `face` declares may be read so. One passed on may be anything.
+    fn takes(face: AvraFace) -> bool {
+        let kind = face.declared.kind
+        if kind is .Use { return true }
+        match self {
+            .Type or .Head -> kind.names_type(),
+            .Callee(n) -> kind.names_type() || !(kind is .Fn) || takes_so_many(face, n),
+            .Any -> true,
+            .Owner -> !(kind is .Fn),
+            .Value -> !(kind is .Fn) && !kind.names_type(),
+        }
+    }
+}
+
+/// Whether the fn `face` declares may be called with `n` arguments.
+fn takes_so_many(face: AvraFace, n: int) -> bool {
+    let signed? = face.signature else { return true }
+    let all = signed.ty.args()
+    let seats = all.take(all.length - 1)
+    let least = seats.filter(avra_defaulted(it) == null).length
+    if rest_seat(seats) == null { least <= n && n <= seats.length } else { least - 1 <= n }
+}
+
+export impl AvraPackage {
+    /// Why the name `n`, which nothing in scope of the file `file` declares, is refused: as what its writer meant, the surest
+    /// first.
+    fn missed_said(file: AvraSourceFile, n: AvraNamed) -> AvraVoice {
+        let own = self.uses_within(file, n.name, n.read.way)
+        self.member_bare(file, n) ?? (if own.is_empty() { foreign_said(n.name, n.read.way is .Type) } else { null }) ?? undefined(
+            n.name,
+            if own.is_empty() { self.uses_beyond(n.name, n.read.way) } else { own },
+            nearest_slips(n.name, n.read.near.concat(self.names_seen(file, n.read.way)).distinct()),
+        )
+    }
+
+    /// What typing settled of the definition made of the item texts `texts` of the file `file`, and of what it said that alone which
+    /// its missing names leave sure.
+    fn typed_sure(file: AvraSourceFile, texts: List<string>) -> AvraTypes {
+        let types = self.typed_items(file, texts)
+        if types.said.is_empty() { return types }
+        types with { said: beside_missing(types.said, types.last, self.definition_names(file, texts).missing) }
+    }
+
+    /// Why the name `n` is refused where the type whose method reads it has a member of that name.
+    fn member_bare(file: AvraSourceFile, n: AvraNamed) -> AvraVoice? {
+        let holder? = n.read.within else { return null }
+        let member? = self
+            .file_layers(file)
+            .members_of(self.head_in(file, holder), n.name)
+            .find(!it.on_type) else { return null }
+        MEMBER_BARE.said(
+            {
+                "name": n.name,
+                "holder": holder,
+                "what": if member.property { "field" } else { "method" },
+            },
+        )
+    }
+
+    /// Each name the file `file` sees that may be read as `way`: its module's, what it brings and the prelude's.
+    @question
+    fn names_seen(file: AvraSourceFile, way: AvraReadAs) -> List<string> {
+        let module = [f for s in self.beside(file) for f in self.faces(s)]
+        let beneath = [f for p in self.beneath() for s in p.written_in(AvraPart.Package) for f in p.faces(s) if f.exported]
+        [n! for f in module.concat(beneath) if way.takes(f) for n in [f.declared.name] if n != null]
+            .concat(self.faces(file).flat_map(it.brings))
+            .distinct()
+    }
+}
+
+/// What typing said of a definition, `said`, that stands beside its names `missing`: nothing from a statement headed by one on,
+/// since what it declares is not known; and nothing at all where `last` says it is said only of what nothing else is wrong with.
+export fn beside_missing(said: List<AvraSaid>, last: bool, missing: List<AvraNamed>) -> List<
+    AvraSaid,
+> {
+    if missing.is_empty() { return said }
+    if last { return [] }
+    let unknown = [n.read.over! for n in missing if n.read.over != null]
+    said.filter((s) -> !unknown.any(it.from <= s.span.from))
+}
+
+/// `missing`, read in `text`, but for each heading none that the statement an earlier one heads may declare: the name after its head, as
+/// `count` in `var count = 1`.
+export fn undeclared_by(missing: List<AvraNamed>, text: string) -> List<AvraNamed> {
+    let given = [d! for n in missing if n.read.over != null for d in [names_in(text.substring(n.span.to, n.read.over!.to)).first()] if d != null]
+    if given.is_empty() { missing } else { missing.filter((n) -> n.read.over != null || !given.contains(n.name)) }
+}

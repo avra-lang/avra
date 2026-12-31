@@ -1,0 +1,215 @@
+//! WHY A PROGRAM DOES NOT STAND, AS A READER IS TOLD IT. The walk that says what a program reaches (`reached`) names what
+//! fell: each definition refused, each call without end, each unit refused or asking what none answers, and who wants an
+//! instance of one of those. The words are read of those alone: a program is never walked again to say why it is refused.
+use @std.engine.encoding.{EngineBroken}
+use beside.{causes_first}
+use features.collects.gathered.{AvraPackage as GatheredPackage}
+use features.generics.read_over.{AvraPackage as ReadOverPackage}
+use features.generics.endless.{expansive}
+use instance_owed.{owed_by_filling, said_at_calls}
+use items.{AvraSaid, AvraSourceFile, AvraSymbol}
+use lowers.{AvraPiece, AvraUnit, entry_unit, let_through}
+use package.{AvraPackage, AvraPlacedSaid, placed_in_file}
+use pieces.{AvraUnitId, unit_id}
+use reached.{
+    AvraEntryCalls,
+    AvraFall,
+    AvraPackage as ReachedPackage,
+    AvraReached,
+    AvraUnitFell,
+    AvraUnitsFell,
+}
+use round_walk.{AvraWalkUnits, many_of}
+use rounds.{AvraClosureSite, unit_part_of}
+
+/// What is said of a program, and how many more were held back, since one that is said says why.
+export type AvraSaidFirst = { said: List<AvraPlacedSaid>, held: int }
+
+/// Those of `said` a reader is told, each once.
+export fn said_first(said: List<AvraPlacedSaid>) -> AvraSaidFirst {
+    let first = causes_first(said, (s) -> s.voice, (s) -> s.file)
+    AvraSaidFirst { said: first.distinct(), held: said.distinct().filter((s) -> !first.contains(s)).length }
+}
+
+/// What the words of a program that does not stand are read of, among the units `took` it reaches, asked first by `entry`, where
+/// the walk fell by `falls`: each unit refused or asking what none answers, and each that wants an instance one of those is of.
+export fn units_fell(
+    entry: AvraEntryCalls,
+    units: AvraWalkUnits,
+    took: List<int>,
+    falls: List<AvraFall>,
+) -> Result<AvraUnitsFell, EngineBroken> {
+    let barred = falls.filter_map(barred_by).map((s) -> unit_id(s.spelled()))
+    let missed = (names: List<AvraUnitId>) -> names.filter((id) -> !barred.contains(id))
+    let own = missed(entry.own.filter((id) -> !units.answered(id.of)))
+    let loops: List<AvraClosureSite?> = falls.filter_map(endless_at).map(it.site)
+    mut unanswered = own
+    mut fell = many_of(units.of.length, 0)
+    for u in took {
+        let names = missed(units.unanswered_names(u))
+        unanswered.extend(names)
+        let refused = (units.said(u)?)?.refused ?? false
+        let looping = !loops.is_empty() && loops.contains(site_of(units, u)?)
+        if refused || looping || !names.is_empty() { fell[u] = 1 }
+    }
+    let wanting = wanting_of(units, took, took.filter((u) -> fell[u] == 1))?
+    for u in wanting { fell[u] = 1 }
+    // the entry is told whatever fell: who wants an instance may be it, and it is no unit of the walk's
+    mut out = [AvraUnitFell { site: null, part: null }]
+    for u in took {
+        if fell[u] == 1 {
+            out.push(
+                AvraUnitFell { site: site_of(units, u)?, part: unit_part_of(units.part_name(u)) },
+            )
+        }
+    }
+    .Ok(AvraUnitsFell { units: out, unanswered: unanswered.distinct() })
+}
+
+/// What a program goes to no more where it fell by `f`.
+fn barred_by(f: AvraFall) -> AvraSymbol? {
+    match f {
+        .Refused(site) -> site.asked_as(),
+        .Endless(_, asked) -> asked,
+        .Answered(_, _, _) or .Unlinked(_, _) -> null,
+    }
+}
+
+/// The site of the definition the unit `u` is of, none where that is the program's entry.
+fn site_of(units: AvraWalkUnits, u: int) -> Result<AvraClosureSite?, EngineBroken> {
+    if units.of[u] == 0 { return .Ok(null) }
+    .Ok(units.walk.site_read(units.of[u])?)
+}
+
+/// Each unit of `took` that asks an instance one of the units `fell` is of, and so on up from it, till one is of no instance.
+fn wanting_of(units: AvraWalkUnits, took: List<int>, fell: List<int>) -> Result<
+    List<int>,
+    EngineBroken,
+> {
+    mut out: List<int> = []
+    mut met: Map<int, bool> = {}
+    mut askers: Map<int, List<int>>? = null
+    mut todo = fell
+    mut next = 0
+    while next < todo.length {
+        let u = todo[next]
+        next = next + 1
+        let i = units.of[u]
+        if met.has(i) { continue }
+        met.set(i, true)
+        if (site_of(units, u)?)?.instance == null { continue }
+        askers = askers ?? asked_from(units, took)
+        let above = askers!.get(i) ?? []
+        out.extend(above)
+        todo.extend(above)
+    }
+    .Ok(out)
+}
+
+/// Of each definition, by its number, the units of `took` that ask a unit of it.
+fn asked_from(units: AvraWalkUnits, took: List<int>) -> Map<int, List<int>> {
+    mut out: Map<int, List<int>> = {}
+    for u in took {
+        for i in units.asks(u).filter(it >= 0).map((v) -> units.of[v]).distinct() {
+            out.set(i, (out.get(i) ?? []).concat([u]))
+        }
+    }
+    out
+}
+
+export impl AvraPackage {
+    /// What the units that fell say, where the program at `path` reaches `r`: what each is refused, each call none answers, and
+    /// what a filling owes at the calls that want it.
+    fn units_said(path: string, r: AvraReached) -> List<AvraPlacedSaid> {
+        if r.stands { return [] }
+        let home = self.in_package(AvraSourceFile.Written(path))
+        let homes = [home]
+            .concat(r.fell.units.filter_map((u) -> u.site?.definer?.in_package()))
+            .distinct()
+        let barred = r.falls.filter_map(barred_by)
+        let units = self
+            .endless_said(
+                path,
+                r,
+                [self.unit_fell(path, u) with { home: homes.index_of(u.site?.definer?.in_package() ?? home) } for u in r.fell.units],
+            )
+            .map((u) -> u with { asked: u.asked.filter((a) -> !barred.contains(a.symbol.declaring())) })
+        let at = (u: AvraUnit, s: AvraSaid) -> AvraPlacedSaid {
+            file: homes[u.home ?? 0],
+            voice: s.voice,
+            span: s.span,
+        }
+        [at(u, s) for u in units for s in u
+            .refused
+            .filter(!owed_by_filling(it))
+            .concat(
+                [a.unanswered() for a in u.asked if r.fell.unanswered.contains(unit_id(a.symbol.spelled()))],
+            )].concat(
+            said_at_calls(units).map(
+                (s) -> AvraPlacedSaid { file: homes[s.home ?? 0], voice: s.voice, span: s.span },
+            ),
+        )
+    }
+
+    /// What each definition refused whole says, where the program at `path` reaches `r`.
+    fn pieces_said(path: string, r: AvraReached) -> List<AvraPlacedSaid> {
+        [AvraPlacedSaid { file: site.definer.in_package(), voice: s.voice, span: s.span } for site in r.falls.filter_map(refused_at) for s in self.piece_fell(path, site).lowered.refused]
+    }
+
+    /// `units`, each call without end said in the one it stands in, once where a generic makes it.
+    fn endless_said(path: string, r: AvraReached, units: List<AvraUnit>) -> List<AvraUnit> {
+        mut out = units
+        mut heard: List<string> = []
+        for f in r.falls {
+            let e? = endless_at(f) else { continue }
+            let c? = self.piece_fell(path, e.site).calls.find(it.symbol == e.asked) else { continue }
+            let key = "${c.caller.spelled()} ${c.span.from} ${c.span.to}"
+            if heard.contains(key) { continue }
+            heard.push(key)
+            let i? = out.find_index((u) -> u.symbol == c.within) else { continue }
+            out[i] = out[i] with { refused: out[i].refused.concat([AvraSaid { span: c.span, voice: let_through(expansive(c)) }]) }
+        }
+        out
+    }
+
+    /// The unit `at` of the program at `path`, standing where its file has it.
+    fn unit_fell(path: string, at: AvraUnitFell) -> AvraUnit {
+        let p = match at.site {
+            null -> self.entry_fell(path),
+            site? -> self.piece_fell(path, site),
+        }
+        let part? = at.part else { return entry_unit(p.lowered) }
+        p.unit(part)
+    }
+
+    /// The top level of the program at `path`, each place in it where its file has it.
+    fn entry_fell(path: string) -> AvraPiece { placed_in_file(self.entry_piece(path), self.statements(AvraSourceFile.Written(path))) }
+
+    /// The definition at `site` as the program at `path` asks it, each place in it where its file has it.
+    fn piece_fell(path: string, site: AvraClosureSite) -> AvraPiece {
+        let owner = AvraPackage { name: site.definer.package }
+        placed_in_file(
+            owner.linked_piece(site.definer, site.instance, self.gathering_for(path, site.gathers)),
+            owner.instance_definition(site.definer, site.instance),
+        )
+    }
+}
+
+/// The definition refused whole, where a program fell by `f`.
+fn refused_at(f: AvraFall) -> AvraClosureSite? {
+    match f {
+        .Refused(site) -> site,
+        .Answered(_, _, _) or .Endless(_, _) or .Unlinked(_, _) -> null,
+    }
+}
+
+/// A call without end: the definition making it, and what it asks.
+type AvraEndlessAt = { site: AvraClosureSite, asked: AvraSymbol }
+
+/// The call without end a program fell by, where `f` is one.
+fn endless_at(f: AvraFall) -> AvraEndlessAt? {
+    match f {
+        .Endless(site, asked) -> AvraEndlessAt { site: site, asked: asked },
+        .Answered(_, _, _) or .Refused(_) or .Unlinked(_, _) -> null,
+    }
+}

@@ -41,9 +41,10 @@ use features.externs.hosts.{AvraPackage as HostsPackage}
 use parks.{worldly}
 use package.{AvraDefiner, AvraPackage, AvraPart}
 use pieces.{AvraUnitId, AvraUnitPart, unit_id}
-use reached.{AvraHomeUnits, AvraUnitAt, AvraUnitSpot}
+use unit_spots.{AvraHomeUnits, AvraUnitAt, AvraUnitSpot}
 use units_beneath.{AvraUnitBeneath}
 use registered.{AvraRelocation, digest_named}
+use tests_library.{AvraHomeOf, AvraPackage as TestsLibraryPackage}
 use walks.{way_to}
 
 /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
@@ -181,9 +182,9 @@ fn static_key(st: Static) -> string {
 @Encoded
 export type AvraUnitNames = { unit: AvraUnitId, refs: List<AvraUnitId>, targets: List<AvraUnitId>, world: string? = null, forces: bool = false }
 
-/// What each unit of the file `home` a program reaches names.
+/// What each unit of the file `of` a program reaches names.
 @Encoded
-export type AvraHomeNames = { home: AvraPackageFile, units: List<AvraUnitNames> }
+export type AvraHomeNames = { of: AvraHomeOf, units: List<AvraUnitNames> }
 
 impl AvraNamedCode {
     /// What it names.
@@ -289,7 +290,7 @@ export type AvraWorldly = { of: string, way: List<string> }
 
 /// The units of the file `home` a program's code hashes are made of, by their places among those it reaches.
 @Encoded
-export type AvraCodesIn = { home: AvraPackageFile, places: List<int> }
+export type AvraCodesIn = { of: AvraHomeOf, places: List<int> }
 
 /// WHAT A PROGRAM'S CODE HASHES READ: the order of their units, numbered over the units of `homes` alone and the entry after
 /// them all. A unit no hash reaches is told of nowhere here, so an edit of one asks no hash again.
@@ -298,7 +299,7 @@ export type AvraCodesRead = { order: AvraCodeOrder, homes: List<AvraCodesIn> }
 
 impl AvraCodeOrder {
     /// It over the units it reads alone, those of each of `homes`, which hold `counts` units each, and the entry's after them.
-    fn read_alone(homes: List<AvraPackageFile>, counts: List<int>) -> AvraCodesRead {
+    fn read_alone(homes: List<AvraHomeOf>, counts: List<int>) -> AvraCodesRead {
         let home_of = [j for j, n in counts for _i in 0..n]
         let entry = home_of.length
         let firsts = [counts.take(j).sum() for j in 0..counts.length]
@@ -308,7 +309,7 @@ impl AvraCodeOrder {
         for k, i in read { number.set(i, k) }
         AvraCodesRead {
             order: self with { codes: self.codes.map((i) -> number.get(i) ?? i - entry + read.length) },
-            homes: [AvraCodesIn { home: homes[j], places: ats.map((i) -> i - firsts[j]) } for j, ats in read.grouped_by((i) -> home_of[i])],
+            homes: [AvraCodesIn { of: homes[j], places: ats.map((i) -> i - firsts[j]) } for j, ats in read.grouped_by((i) -> home_of[i])],
         }
     }
 
@@ -562,7 +563,7 @@ impl AvraPackage {
         let h = self.home_units(path, home, on)
         let owner = AvraPackage { name: home.package }
         AvraHomeNames {
-            home: home,
+            of: AvraHomeOf { entry: path, home: home },
             units: [n ?? self.entry_named_code(path, on, h.units[i], home.package).names() for i, n in h.held((o) -> owner.home_names(o))],
         }
     }
@@ -570,23 +571,25 @@ impl AvraPackage {
     /// The digest of the own code of each unit `at` names, in order: a file's alone, so an edit asks again the files whose units it
     /// moved, and a run of files reads one answer of each.
     @question
-    fn digests_reached(path: string, on: AvraHost?, at: AvraCodesIn) -> List<Digest> {
-        let h = self.home_units(path, at.home, on)
-        let owner = AvraPackage { name: at.home.package }
+    fn digests_reached(on: AvraHost?, at: AvraCodesIn) -> List<Digest> {
+        let h = self.home_units(at.of.entry, at.of.home, on)
+        let owner = AvraPackage { name: at.of.home.package }
         let held = h.held((o) -> owner.home_keys(o))
         at.places.map(
-            (i) -> held[i] ?? self.entry_named_code(path, on, h.units[i], at.home.package).digest(),
+            (i) -> held[i] ?? self
+                .entry_named_code(at.of.entry, on, h.units[i], at.of.home.package)
+                .digest(),
         )
     }
 
     /// `digests_reached` of each of the files `homes`, in order.
     @question
-    fn digests_over(path: string, on: AvraHost?, homes: List<AvraCodesIn>) -> List<Digest> {
+    fn digests_over(on: AvraHost?, homes: List<AvraCodesIn>) -> List<Digest> {
         summed(
             homes,
-            (h) -> h.home.shown(),
-            (h) -> self.digests_reached(path, on, h),
-            (run) -> self.digests_over(path, on, run),
+            (h) -> h.of.home.shown(),
+            (h) -> self.digests_reached(on, h),
+            (run) -> self.digests_over(on, run),
             (sums) -> sums.flatten(),
         )
     }
@@ -598,7 +601,7 @@ impl AvraPackage {
     /// What names what among the units the code hashes of the program at `path` are made of, the entry's last.
     @question
     fn code_order(path: string, on: AvraHost?) -> AvraCodesRead {
-        let homes = self.homes_reached(path, on)
+        let homes = self.homes_over(path, on)
         let entry = viewed(self.entry_names(path, on).saved())
         in_force().read_in_place(() -> self.order_read(path, on, homes, entry))
     }
@@ -607,14 +610,14 @@ impl AvraPackage {
     fn order_read(
         path: string,
         on: AvraHost?,
-        homes: List<AvraPackageFile>,
+        homes: List<AvraHomeOf>,
         entry: Result<EngineView, EngineBroken>,
     ) -> Result<AvraCodesRead, EngineBroken> {
         let told = in_force().asked_each_again(
             AvraPackage_names_reached_definition(),
             homes,
-            (v) -> AvraHomeNames.home_in(v),
-            (h) -> AvraPackage_names_reached_question(self, path, on, h),
+            (v) -> AvraHomeNames.of_in(v),
+            (h) -> AvraPackage_names_reached_question(self, h.entry, on, h.home),
         )?
         mut units: List<EngineView> = []
         mut counts: List<int> = []
@@ -633,8 +636,9 @@ impl AvraPackage {
     /// as what is called by name, since a fn's address and a `dyn` box's table name the units they hold. What keeps a value
     /// (`keeps`) is not walked.
     fn worldly(path: string, on: AvraHost?) -> List<AvraWorldly> {
-        let homes = self.homes_reached(path, on)
-        let told = homes.map((h) -> self.names_reached(path, on, h).units)
+        let over = self.homes_over(path, on)
+        let homes = over.map(it.home)
+        let told = over.map((h) -> self.names_reached(h.entry, on, h.home).units)
         let entry = self.in_package(AvraSourceFile.Written(path))
         let asked = self
             .entry_read(path, on)
@@ -653,7 +657,7 @@ impl AvraPackage {
         }
         let shown = (id: AvraUnitId) -> {
             let h = [j for j, units in told if units.any(it.unit == id)].first()!
-            let at = self.reached_in(path, homes[h], on)[told[h].index_of(named.get(id)!)]
+            let at = self.reached_in(over[h].entry, homes[h], on)[told[h].index_of(named.get(id)!)]
             called_name(self.unit_read(path, at, on).unit.symbol)
         }
         let met = (call: AvraUnitId) -> way_to(
@@ -671,10 +675,23 @@ impl AvraPackage {
     /// reaches, and read one at a time through `code_hashed`.
     @question
     fn code_hashes(path: string, on: AvraHost?) -> Map<AvraUnitId, string> {
+        let library = self.ends_at(path, on)
+        if library != null {
+            // a fn the library holds comes to the same code from either program
+            let held = self.code_hashes(library!, on)
+            if self.hashes_asked(path, on).all((t) -> held.has(t)) { return held }
+        }
         let read = self.code_order(path, on)
         read.order.hashed(
-            self.digests_over(path, on, read.homes).concat([self.entry_code(path, on).digest()]),
+            self.digests_over(on, read.homes).concat([self.entry_code(path, on).digest()]),
         )
+    }
+
+    /// Each fn a unit of its own the program at `path` links asks the code hash of.
+    @question
+    fn hashes_asked(path: string, on: AvraHost?) -> List<AvraUnitId> {
+        let own = [t for h in self.homes_reached(path, on) for u in self.names_reached(path, on, h).units for t in u.targets]
+        self.entry_names(path, on).targets.concat(own).distinct()
     }
 
     /// The code hash of the fn `target` in the program at `path`.

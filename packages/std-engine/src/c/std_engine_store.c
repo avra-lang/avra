@@ -207,14 +207,15 @@ static int empty(const Slot* v) { return !v->low && !v->at; }
 static int64_t record_length(const uint8_t* record) { return word(record) >> 2; }
 static int64_t record_kind(const uint8_t* record) { return word(record) & 3; }
 
-/* The file `file`, made where it is none, opened to be locked and never written through: its descriptor, or -1. */
-static int lock_opened(const char* file) { return open(file, O_RDONLY | O_CREAT | O_CLOEXEC, 0644); }
+/* `file` opened `how`, never for a program this process starts: one that held a lock of the store would hold it for as long as it runs. Its
+   descriptor, or -1. */
+static int file_opened(const char* file, int how) { return open(file, how | O_CLOEXEC, 0644); }
 
 /* The lock `name` of the directory `dir`, taken `how` until it is let go: its descriptor, or -1 where it cannot be. */
 static int lock_taken(const char* dir, const char* name, int how) {
     char file[1200];
     snprintf(file, sizeof file, "%s/%s", dir, name);
-    int fd = lock_opened(file);
+    int fd = file_opened(file, O_RDONLY | O_CREAT);
     if (fd < 0 || avra_lock_taken(fd, how, 0) == 0) return fd;
     close(fd);
     return -1;
@@ -373,11 +374,10 @@ static int64_t segment_added(Store* s, const char* name, int own) {
 
 static void segment_path(const Segment* g, char* out, size_t room) { snprintf(out, room, "%s/%s", g->in, g->name); }
 
-/* The segment's file `file` opened `how`: -1 where it cannot be, and where it is no file, since a directory opens to be
-   read too. */
+/* The segment's file `file` opened `how`: -1 where it cannot be, and where it is no file, for a directory opens too. */
 static int segment_opened(const char* file, int how) {
     struct stat st;
-    int fd = open(file, how, 0644);
+    int fd = file_opened(file, how);
     if (fd < 0 || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))) return fd;
     close(fd);
     errno = EISDIR;
@@ -439,7 +439,7 @@ static void segment_mapped(Segment* g) {
     if (!g->map || size > g->reserved) {
         char file[1200];
         segment_path(g, file, sizeof file);
-        int apart = segment_written_fd(g) >= 0, fd = apart ? segment_opened(file, O_RDONLY | O_CLOEXEC) : segment_fd(g);
+        int apart = segment_written_fd(g) >= 0, fd = apart ? segment_opened(file, O_RDONLY) : segment_fd(g);
         int64_t reserve = size * 2 > RESERVED ? size * 2 : RESERVED;
         void* m = fd < 0 ? MAP_FAILED : mmap(NULL, (size_t)reserve, PROT_READ, MAP_SHARED, fd, 0);
         if (apart && fd >= 0) close(fd);
@@ -568,7 +568,7 @@ static int ends_in(const char* name, const char* end) {
 static int tier_opened(Store* s, const char* name) {
     char file[1200];
     snprintf(file, sizeof file, "%s/%s", s->tiers_dir, name);
-    int fd = open(file, O_RDONLY);
+    int fd = file_opened(file, O_RDONLY);
     if (fd < 0) return errno;
     s->tiers = realloc(s->tiers, (size_t)(s->tier_count + 1) * sizeof(Tier));
     Tier* t = &s->tiers[s->tier_count++];
@@ -716,7 +716,7 @@ static int64_t tier_written(Store* s, const Cover* covers, int64_t count, const 
     int64_t need = (int64_t)sizeof(TierHead) + count * (int64_t)sizeof(Cover) + t->capacity * (int64_t)sizeof(Slot);
     if (statvfs(s->dir, &disk) == 0 && (int64_t)disk.f_bavail * (int64_t)disk.f_frsize < need)
         return merge_refused(s, NULL, ENOSPC, NULL);
-    FILE* f = fopen(staged, "wb");
+    FILE* f = fopen(staged, "wbe");
     if (!f) return merge_refused(s, NULL, errno, NULL);
     TierHead head = { TIER_MARK, t->capacity, t->used, count };
     errno = 0;
@@ -870,7 +870,7 @@ void* avra_engine_store_open(const char* dir) {
     /* Counted among the stores standing open, once no sweep runs. */
     char made[1024];
     snprintf(made, sizeof made, "%s/standing", dir);
-    s->standing = lock_opened(made);
+    s->standing = file_opened(made, O_RDONLY | O_CREAT);
     while (flock(s->standing, LOCK_SH) != 0 && errno == EINTR) {}
     snprintf(made, sizeof made, "%s/leaving", dir);
     mkdir(made, 0755);
@@ -1046,7 +1046,7 @@ static int blob_written(Store* s, int64_t high, int64_t low, const uint8_t* b, i
     char file[1100], staged[1120];
     blob_path(s, high, low, file, sizeof file);
     snprintf(staged, sizeof staged, "%s/blobs/%d-%016llx%016llx.staged", s->dir, (int)own_process, (unsigned long long)high, (unsigned long long)low);
-    int fd = open(staged, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = file_opened(staged, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) return -1;
     int whole = written_whole(fd, b, n) == 0;
     close(fd);
@@ -1119,7 +1119,7 @@ static void number_taken(Store* s) {
         int64_t n = newest_number(s);
         char file[1100];
         number_path(s, n ? n : 1, file, sizeof file);
-        int fd = n ? open(file, O_RDONLY | O_CLOEXEC) : lock_opened(file);
+        int fd = file_opened(file, n ? O_RDONLY : O_RDONLY | O_CREAT);
         if (fd < 0) { if (errno == ENOENT && n) continue; break; }
         if (flock(fd, LOCK_SH) == 0 && newest_number(s) == (n ? n : 1)) {
             if (s->number_fd >= 0) close(s->number_fd);
@@ -1135,7 +1135,7 @@ static void number_taken(Store* s) {
 static int number_held(Store* s, int64_t n) {
     char file[1100];
     number_path(s, n, file, sizeof file);
-    int fd = open(file, O_RDONLY | O_CLOEXEC);
+    int fd = file_opened(file, O_RDONLY);
     if (fd < 0) return errno != ENOENT;
     int held = flock(fd, LOCK_EX | LOCK_NB) != 0;
     close(fd);
@@ -1154,7 +1154,7 @@ static int64_t drained_to(Store* s) {
 static char* list_read(Store* s, int64_t n, int64_t* length) {
     char file[1100];
     number_path(s, n, file, sizeof file);
-    int fd = open(file, O_RDONLY | O_CLOEXEC);
+    int fd = file_opened(file, O_RDONLY);
     struct stat st;
     char* all = fd >= 0 && fstat(fd, &st) == 0 ? malloc((size_t)st.st_size + 1) : NULL;
     *length = 0;
@@ -1171,7 +1171,7 @@ static char* list_read(Store* s, int64_t n, int64_t* length) {
 static int list_written(Store* s, int64_t n, const char* lines, int64_t length) {
     char file[1100];
     number_path(s, n, file, sizeof file);
-    int fd = open(file, O_WRONLY | O_APPEND | O_CLOEXEC);
+    int fd = file_opened(file, O_WRONLY | O_APPEND);
     if (fd < 0) return -1;
     int r = written_whole(fd, "\n", 1) == 0 && written_whole(fd, lines, length) == 0 ? 0 : -1;
     close(fd);
@@ -1331,7 +1331,7 @@ void* avra_engine_store_file(void* p, int64_t high, int64_t low, int64_t n) {
     char file[1100];
     blob_path(s, high, low, file, sizeof file);
     s->io_reads++;
-    int fd = open(file, O_RDONLY);
+    int fd = file_opened(file, O_RDONLY);
     if (fd < 0) return NULL;
     void* at = n ? mmap(NULL, (size_t)n, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
@@ -1824,7 +1824,7 @@ static int64_t written_again(Store* s, const Leaves* all, int64_t n) {
         int64_t i = all[k].segment;
         char file[1200];
         segment_path(&s->segments[i], file, sizeof file);
-        c.from = open(file, O_RDONLY | O_CLOEXEC);
+        c.from = file_opened(file, O_RDONLY);
         c.at = live_from(s, slot_at(i, 0));
         r = c.from < 0 ? -1 : records_gone_over(s, i, record_copied, &c);
         c.unread |= c.from < 0;
@@ -2077,7 +2077,7 @@ static int64_t stepped(Store* s) {
     char file[1100];
     if (listed(s)) {
         number_path(s, s->number + 1, file, sizeof file);
-        int fd = lock_opened(file);
+        int fd = file_opened(file, O_RDONLY | O_CREAT);
         if (fd < 0) return REFUSED;
         close(fd);
     }
@@ -2219,7 +2219,7 @@ static int64_t leased_in(Store* s, Lease* l, const char* end, int64_t high, int6
         char staged[1110];
         snprintf(l->path, sizeof l->path, "%s/leases/%d-%lld%s.lease", s->dir, (int)own_process, (long long)++made, end);
         snprintf(staged, sizeof staged, "%s.staged", l->path);
-        l->fd = open(staged, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0644);
+        l->fd = file_opened(staged, O_RDWR | O_CREAT | O_TRUNC | O_APPEND);
         if (l->fd < 0) return errno;
         flock(l->fd, LOCK_EX);
         if (rename(staged, l->path) != 0) {
@@ -2257,7 +2257,7 @@ static int owner_gone(int fd) { return flock(fd, LOCK_EX | LOCK_NB) == 0; }
 
 /* Every hash the lease in `file` holds gathered; the lease unlinked instead where its reader is gone. */
 static void lease_read(Store* s, const char* file, int64_t* room) {
-    int fd = open(file, O_RDONLY);
+    int fd = file_opened(file, O_RDONLY);
     if (fd < 0) return;
     if (owner_gone(fd)) {
         unlink(file);
@@ -2362,7 +2362,7 @@ static void gone_owners_collected(const char* tmp) {
         char dir[1100], lock[1200];
         snprintf(dir, sizeof dir, "%s/%s", tmp, names[i]);
         snprintf(lock, sizeof lock, "%s/owner.lock", dir);
-        int fd = open(lock, O_RDONLY);
+        int fd = file_opened(lock, O_RDONLY);
         if (fd >= 0) {
             if (owner_gone(fd)) scratch_removed(dir);
             close(fd);
@@ -2379,7 +2379,7 @@ int64_t avra_engine_scratch_opened(const char* tmp, const char* dir) {
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) return -1;
     char lock[1200];
     snprintf(lock, sizeof lock, "%s/owner.lock", dir);
-    int fd = open(lock, O_RDONLY | O_CREAT, 0644);
+    int fd = file_opened(lock, O_RDONLY | O_CREAT);
     if (fd < 0) return -1;
     flock(fd, LOCK_EX);
     static int armed = 0;
@@ -2416,7 +2416,7 @@ static int64_t job_runner(int fd) {
 int64_t avra_engine_store_job_taken(const char* dir) {
     char file[1100];
     snprintf(file, sizeof file, "%s/job", dir);
-    int fd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int fd = file_opened(file, O_RDWR | O_CREAT);
     if (fd < 0) return -2;
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
         char mine[24];

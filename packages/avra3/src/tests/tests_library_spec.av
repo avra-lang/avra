@@ -3,7 +3,7 @@
 use image.{tests_share}
 use tested.{TestStand, standing}
 use @std.engine.hash.{hash}
-use @std.io.{list_dir, read_bytes}
+use @std.io.{list_dir, read_bytes, read_text}
 use @std.process.{cmd, inherited, tool}
 use @std.test.{case_dir, same, write_file}
 use std_root.{STD_ROOT}
@@ -55,6 +55,45 @@ fn test_of(times: int, mark: string) -> string {
     ].join("\n")
 }
 
+/// A library every form a program may lay its own way: a const, a value made once, a generic settled at a type of its own, what is
+/// marked, and a trap.
+const HELD: List<string> = [
+    "use @std.meta.{Named}",
+    "",
+    "export const PRIMES: List<int> = [2, 3, 5]",
+    "",
+    "export once fn begun() -> List<int> {",
+    "    println(\"begun\")",
+    "    PRIMES",
+    "}",
+    "",
+    "export fn last_of<T>(xs: List<T>) -> T { xs[xs.length - 1] }",
+    "",
+    "export fn asked() -> string { \"\${last_of(PRIMES)} \${begun().length}\" }",
+    "",
+    "export fn kept_here(_f: Named) {}",
+    "",
+    "type Kept = { name: string }",
+    "",
+    "@kept_here",
+    "fn always() {}",
+    "",
+    "collect kept: List<Kept> = @kept_here in closure as Kept { name: it.name } by it.name",
+    "",
+    "export fn told() -> string { kept.map(it.name).join(\" \") }",
+    "",
+    "export fn third(xs: List<int>, at: int) -> int { xs[at] }",
+]
+
+/// Four tests of `HELD`: one that asks all of it, a package more and traps past its list, one that begins a task, one that marks a
+/// fn itself, and one that links what the library does.
+const HELD_TESTS: List<string> = [
+    "use @std.cli.{argv}\nuse lib.{PRIMES, asked, begun, last_of, third, told}\n\nlet _ = println(\"\${asked()} \${last_of([1])} \${last_of([\"a\", \"b\"])} \${begun().length} \${PRIMES.length} \${told()} \${third(PRIMES, argv().length)}\")\n",
+    "use lib.{asked, begun, last_of}\n\nfn waited() -> string { asked() }\n\nlet t = spawn waited()\nlet _ = println(\"\${t.await} \${last_of(begun())}\")\n",
+    "use lib.{kept_here, told}\n\n@kept_here\nfn zed() {}\n\nlet _ = println(told())\n",
+    "use @std.test.{same}\nuse lib.{PRIMES, asked, begun, last_of, third, told}\n\nspec \"held\" {\n    then \"all\" { same(\"\${asked()} \${last_of([1])} \${last_of([\"a\", \"b\"])} \${begun().length} \${PRIMES.length} \${told()}\", \"\") }\n    then \"a trap\" { same(\"\${third(PRIMES, 7)}\", \"\") }\n}\n",
+]
+
 /// A test that answers no host fn: its library is another.
 const ASKS_NONE: string = "use plain.{plain}\n\nlet _ = println(plain())\n"
 
@@ -69,8 +108,9 @@ fn libraries_of(n: int) -> int { if tests_share() { 1 } else { n } }
 type Shared = { root: string, by: TestStand }
 
 impl Shared {
-    static fn laid() -> Shared {
-        let s = Shared { root: case_dir(), by: standing() }
+    /// Laid in the folder `at` of the case, which has one folder however often it is asked.
+    static fn laid(at: string = "p") -> Shared {
+        let s = Shared { root: "${case_dir()}/${at}", by: standing() }
         s.write("avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
         s.write("src/lib.av", LIB.join("\n"))
         s.write("src/plain.av", "export fn plain() -> string { \"plain\" }\n")
@@ -79,6 +119,18 @@ impl Shared {
         s.write("src/tests/c_spec.av", ASKS_NONE)
         s
     }
+
+    /// The package of `HELD` and its four tests, `a` to `d`.
+    static fn held(at: string) -> Shared {
+        let s = Shared { root: "${case_dir()}/${at}", by: standing() }
+        s.write("avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
+        s.write("src/lib.av", HELD.join("\n"))
+        for i, text in HELD_TESTS { s.write("src/tests/${["a", "b", "c", "d"][i]}_spec.av", text) }
+        s
+    }
+
+    /// How many units of its own the image of the test `n` was made of.
+    fn own_units(n: string) -> int { (read_text("${self.root}/build/src.tests.${n}_spec.units") catch { "" }).split("\n").length }
 
     fn write(path: string, text: string) { write_file("${self.root}/${path}", text) }
 
@@ -89,6 +141,8 @@ impl Shared {
             .with_var(STD_ROOT, self.by.std)
             .with_var("AVRA_MACHINE_STORE_DIR", "${self.root}/store")
             .with_var("K", self.by.compiler)
+            // what is built is what the case asks for, and nothing beside it
+            .with_var("AVRA_ALONE", "1")
         let o = (cmd(t, ["-c", "cd ${self.root} && { ${line}; } 2>&1"]) with { env: env }).outcome() catch e -> { return e.describe().message }
         o.out.stdout.replace(self.root, "").trim()
     }
@@ -114,8 +168,8 @@ impl Shared {
 
 spec "the tests of a package on one library" {
     then "each says its own, whichever was built first, and is the same program file" {
-        let one = Shared.laid()
-        let other = Shared.laid()
+        let one = Shared.laid("one")
+        let other = Shared.laid("other")
         let refused = "${one.built(["a", "b"])}${other.built(["b", "a"])}"
         same(
             "${refused}${one.libraries()} ${other.libraries()}\n${one.says("a")}\n${one.says("b")}\n${one.image("a") == other.image("a")} ${one.image("b") == other.image("b")}",
@@ -132,6 +186,17 @@ spec "the tests of a package on one library" {
         same(
             "${refused}${own}${stands == left} ${s.libraries()}\n${s.says("a").split("\n")[0]}",
             "${tests_share()} 1\n21, always ann, ann 2 ann 2, 1",
+        )
+    }
+
+    then "each says where its walk ends at the package's library what it says walked whole, and lays less of its own" {
+        let whole = Shared.held("whole")
+        let ends = Shared.held("ends")
+        let refused = "${whole.built(["a", "b", "c", "d"])}${ends.sh("AVRA_LIBRARIES_KEPT=1 $K src/tests/a_spec.av >said 2>&1 || cat said; grep \"not laid\" -A5 said")}${ends.built(["b", "c", "d"])}"
+        let less = ends.own_units("d") < whole.own_units("d")
+        same(
+            "${refused}${["a", "b", "c", "d"].map(ends.says).join("\n")}\n${less}",
+            "${["a", "b", "c", "d"].map(whole.says).join("\n")}\n${tests_share()}",
         )
     }
 

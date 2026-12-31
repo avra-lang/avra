@@ -19,6 +19,7 @@ use features.generics.voices.{self_unplaced}
 use features.patterns.seen.{held_elsewhere, seen_nowhere, seen_where_held}
 use avra.{AVRA, Avra, AvraAnnotation, parse_avra_rule_id_annotation, parsed}
 use features.annotations.marks.{mark_arg}
+use features.declarations.missed.{AvraNameRead, name_read, undeclared_by}
 use features.declarations.owned.{owned_declared}
 use features.declarations.standing.{misplaced_items}
 use features.declarations.voices.{NAME_TWICE}
@@ -31,6 +32,7 @@ use items.{
     AvraSymbol,
     AvraVoice,
     SELF,
+    avra_span,
     read_tree,
     said_at,
     statements,
@@ -38,6 +40,7 @@ use items.{
 }
 use layouts.{LANGUAGE_TYPES, RESULT, RESULT_HEAD, WIDTHS}
 use readings.{AVRA_TYPING}
+use spelling.{named_few}
 
 /// How Avra's rules scope names, settled where the program is built.
 @settled
@@ -53,9 +56,9 @@ export fn language_params(h: SyntaxHead) -> List<string>? { if h == RESULT_HEAD 
 /// `Result` and `Self`.
 export const OWNED: List<string> = [..LANGUAGE_TYPES.keys(), ..WIDTHS.keys(), RESULT, SELF]
 
-/// A name read, and where.
+/// A name read, where, by the node `at` of the tree meant, and how, where nothing declares it.
 @Encoded
-export type AvraNamed = { name: string, span: AvraSpan }
+export type AvraNamed = { name: string, span: AvraSpan, at: int = -1, read: AvraNameRead = AvraNameRead {} }
 
 impl AvraNamed {
     /// The voice `v`, said where this name is read.
@@ -146,8 +149,8 @@ impl AvraNamesBroken {
     }
 
     /// It said, law by law: a name missing once, where it is first read, in the words `missing` has for it — and then the rest.
-    fn told(missing: fn(string) -> AvraVoice = (n) -> undefined(n)) -> List<AvraSaid> {
-        said_once(self.missing, (n) -> missing(n.name))
+    fn told(missing: fn(AvraNamed) -> AvraVoice = (n) -> undefined(n.name)) -> List<AvraSaid> {
+        said_once(self.missing, missing)
             .concat([n.heard(twice(n)) for n in self.repeated])
             .concat([n.heard(floored(n.name)) for n in self.floored])
             .concat(self.past.flat_map(it))
@@ -172,10 +175,11 @@ export fn names_broken(
     let found = resolved ?? avra_resolved(tree)
     let own = own_names(t)
     let unrun = parts_refused(t, runs, (w) -> own.has(w) || taken(w))
-    let missing = unworded(
-        t,
-        unimplied(t, undefined_of(t, known, found, meant, own), implied),
-        unrun,
+    let missing = undeclared_by(
+        unworded(t, unimplied(t, undefined_of(t, known, found, meant, own), implied), unrun).map(
+            (n) -> n with { read: name_read(tree, n.at, n.name, (e) -> avra_span(span_at(t, e, meant))) },
+        ),
+        t.text,
     )
     let unheld = [n.heard(v!) for n in missing for v in [held_elsewhere(tree, n)] if v != null]
     AvraNamesBroken {
@@ -223,7 +227,7 @@ fn span_at(t: SyntaxTree, at: int, meant: SyntaxMeant?) -> SyntaxSpan? {
 /// The name `n` reads in `t`, where it stands.
 fn located(t: SyntaxTree, n: SyntaxNamed, meant: SyntaxMeant? = null) -> AvraNamed {
     let s = span_at(t, n.at, meant)
-    AvraNamed { name: n.name, span: AvraSpan { from: s?.from ?? 0, to: s?.to ?? 0 } }
+    AvraNamed { name: n.name, span: AvraSpan { from: s?.from ?? 0, to: s?.to ?? 0 }, at: n.at }
 }
 
 /// Each `return` or `fail` in `text` standing in nothing it can answer for, and each `break` or `continue` in no loop or in a
@@ -268,11 +272,16 @@ fn passed_by() -> AvraVoice {
     }
 }
 
-/// A name read, a type among them, is declared where it is read: `uses` is each `use` that would bring it.
-export fn undefined(name: string, uses: List<string> = []) -> AvraVoice {
+/// A name read, a type among them, is declared where it is read: `uses` is each `use` that would bring it, and `near` each name
+/// seen there that it is a slip of.
+export fn undefined(name: string, uses: List<string> = [], near: List<string> = []) -> AvraVoice {
     AvraVoice {
         said: "`${name}` is not defined — nothing in scope declares it, and no `use` brings it",
-        help: if uses.is_empty() { unbrought(name) } else { "bring it: ${uses.map((u) -> "`${u}`").join(" or ")}" },
+        help: when {
+            !uses.is_empty() -> "bring it: ${uses.map((u) -> "`${u}`").join(" or ")}"
+            !near.is_empty() -> "did you mean ${named_few(near)}?"
+            _ -> unbrought(name)
+        },
     }
 }
 
