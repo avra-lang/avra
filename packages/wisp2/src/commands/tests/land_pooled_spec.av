@@ -1,9 +1,9 @@
 // What the pool holds of a landing is asked by its compiler's own print, and each half of its table is kept as it is made.
 use @std.io.{env, make_dirs, removed_tree}
 use @std.path.{joined_path}
-use @std.test.{must, same, write_file}
+use @std.test.{facts, must, same, write_file}
 use @std.time.{now_ns}
-use commands.land_kept.{APP_ROWS, TableHalf, LandKept, LandRows, LandStore, TABLE_ROWS, kept_as}
+use commands.land_kept.{TableHalf, LandKept, LandRows, LandStore, kept_as, rows_said}
 use remote.github.{RemoteName}
 use remote.own_pool.{print_in}
 use runs.commit.{WispCommit, WispTree}
@@ -61,27 +61,100 @@ spec "the commit the pool holds a compiler under" {
     }
 }
 
-/// The rows of one half, as its run leaves them.
-fn half_rows(name: string) -> string {
-    LandRows { rows: [WispRow { row: name, amount: 3, held: true, count: true, told: "" }] }
-        .json_text()
+/// A row for each stage that `of` owes but the one told as `without`, then those of `beside`, as its run leaves them.
+fn half_rows(of: TableHalf, beside: List<WispRow> = [], without: string = "") -> string {
+    let made = (name: string) -> WispRow { row: name, amount: 3, held: true, count: true, told: "" }
+    LandRows {
+        rows: [made("${s.begins}owed") for s in of.owes() if s.told != without].concat(beside),
+    }.json_text()
 }
+
+/// `beside` among the rows of a whole table: each half with a row for every stage it owes.
+fn whole_rows(beside: List<WispRow>) -> string {
+    let owed = [r for of in [TableHalf.Table, .Apps] for r in rows_said(half_rows(of)) ?? []]
+    LandRows { rows: owed.concat(beside) }.json_text()
+}
+
+/// What `rows` are called, but for those `half_rows` made of the stages.
+fn beside_owed(rows: List<WispRow>) -> List<string> { [r.row for r in rows if !r.row.ends_with("owed")] }
+
+/// One row called `name`.
+fn row_called(name: string) -> WispRow { WispRow { row: name, amount: 3, held: true, count: true, told: "" } }
 
 spec "the halves of a table" {
     then "are kept each as it is made, and only the other is asked for then" {
         let said = kept_told(
             (kept, at) -> {
                 must(make_dirs(kept.at))
-                let comes = (path: string, name: string) -> {
+                let comes = (of: TableHalf, name: string) -> {
                     let tree = joined_path(at, "tree-${name}")
-                    write_file(joined_path(tree, path), half_rows(name))
-                    kept.rows_from(tree)
-                    "${kept.lacks()?.word() ?? "none"}, ${(kept.rows() ?? []).map(it.row).join("+")}"
+                    write_file(joined_path(tree, of.path()), half_rows(of, [row_called(name)]))
+                    let _ = kept.rows_from(tree)
+                    "${kept.lacks()?.word() ?? "none"}, ${beside_owed(kept.rows() ?? []).join("+")}"
                 }
-                [comes(TABLE_ROWS, "body"), comes(APP_ROWS, "app")].join("; ")
+                [comes(.Table, "body"), comes(.Apps, "app")].join("; ")
             },
         )
         same(said, "the rows of a user's app, ; none, body+app")
+    }
+    then "are no table's where a stage of one judged nothing, which is told by name, and that half alone is asked for again" {
+        let said = kept_told(
+            (kept, at) -> {
+                must(make_dirs(kept.at))
+                let comes = (of: TableHalf, without: string) -> {
+                    let tree = joined_path(at, "tree-${of.word()}-${without}")
+                    write_file(joined_path(tree, of.path()), half_rows(of, without: without))
+                    "${kept.rows_from(tree)} [${kept.rows() != null}, ${kept.lacks()?.word() ?? "none"}]"
+                }
+                let last = TableHalf.Apps.owes().last()!.told
+                [comes(.Table, ""), comes(.Apps, last), comes(.Apps, "")].join("; ")
+            },
+        )
+        same(
+            said,
+            " [false, the rows of a user's app]; the rows of a user's app is not whole, so it is no table's: nothing was judged of development builds of the compiler's own tree [false, the rows of a user's app];  [true, none]",
+        )
+    }
+    then "are whole with no row at all, as of a compiler set beside itself" {
+        facts(
+            {
+                "the table's": TableHalf.Table.lacking(LandRows { rows: [] }).is_empty(),
+                "the app's": TableHalf.Apps.lacking(LandRows { rows: [] }).is_empty(),
+            },
+        )
+    }
+    then "are a table with no profile compared only where the before's records could not be read, and its last words say so" {
+        let profiles = TableHalf.Table.owes().find(it.profile)!.told
+        let kept_of = (unread: bool) -> kept_told(
+            (kept, at) -> {
+                must(make_dirs(kept.at))
+                let made = must(LandRows.from_json_text(half_rows(.Table, without: profiles)))
+                write_file(
+                    joined_path(at, TableHalf.Table.path()),
+                    (made with { unread: unread }).json_text(),
+                )
+                write_file(joined_path(at, TableHalf.Apps.path()), half_rows(.Apps))
+                "${kept.rows_from(at)}${kept.unread_told().trim()} ${kept.rows() != null}"
+            },
+        )
+        same(
+            "${kept_of(false)}; ${kept_of(true)}",
+            "the landing table is not whole, so it is no table's: nothing was judged of the profiles of both, compared false; !! the rows of rework, shared, family-cpu, reads and walked were judged by nobody in this landing: the before keeps its records in an older shape true",
+        )
+    }
+    then "are a table where the app's has no row at all" {
+        let said = kept_told(
+            (kept, at) -> {
+                must(make_dirs(kept.at))
+                write_file(joined_path(at, TableHalf.Table.path()), half_rows(.Table))
+                write_file(
+                    joined_path(at, TableHalf.Apps.path()),
+                    LandRows { rows: [] }.json_text(),
+                )
+                "${kept.rows_from(at)}${(kept.rows() ?? []).length == TableHalf.Table.owes().length}"
+            },
+        )
+        same(said, "true")
     }
     then "are both asked for where neither is there" { same(kept_told((kept, _at) -> "${kept.lacks() == null}"), "true") }
 }

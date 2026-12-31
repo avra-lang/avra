@@ -4,17 +4,25 @@
 //! COST: one read of two types a `?`, and a `?.`.
 use @std.syntax.{NULLABLE, SyntaxType}
 use answered.{nothing}
-use avra.{AvraStep, parse_avra_rule_id_fn_, parse_avra_rule_id_step}
+use avra.{
+    AvraReturn_,
+    AvraStep,
+    parse_avra_rule_id_argument,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_return_,
+    parse_avra_rule_id_step,
+}
 use bodies.{AvraTypedFile as BodiesTyped}
 use features.failures.voices.{
     absence_mishanded,
+    fail_unanswered,
     failure_mishanded,
     handed_nowhere,
     handed_to_nothing,
     unhanded,
 }
 use items.{AvraVoice}
-use laws.{AvraFault, law}
+use laws.{AvraFault, AvraTelling, law}
 use layouts.{RESULT_HEAD}
 use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
@@ -39,6 +47,28 @@ fn handed_on_astray(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if voice == null { [] } else { [AvraFault { at: e, voice: voice! }] }
 }
 
+/// The `fail` at `e` of `t` in a body whose answer holds no failure: solving found none in it.
+@law(parse_avra_rule_id_return_)
+fn fail_in_answering(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if t.typed.absent.is_empty() || t.source.lead(t.meant.origins[e]) != "fail" { return [] }
+    let given = t.meant.tree.subtree(e)
+    let answer? = t.answering(e).known() else { return [] }
+    let holds = if answer.nullable() { answer.args()[0] } else { answer }
+    if !t.typed.absent.any((a) -> a.of == holds && given.contains(a.at)) { return [] }
+    let why = AvraReturn_ { tree: t.meant.tree, at: e }.expr()
+    if why == null {
+        []
+    } else {
+        [
+            AvraFault {
+                at: e,
+                voice: fail_unanswered(answer, t.failed_with(why!.at)),
+                told: AvraTelling.Whole,
+            },
+        ]
+    }
+}
+
 /// The `?.` at `e` of `t` over a `Result`, whose failure leaves no body, or one that answers nothing.
 @law(parse_avra_rule_id_step)
 fn failure_dropped_past(t: AvraTypedFile, e: int) -> List<AvraFault> {
@@ -54,6 +84,13 @@ fn failure_dropped_past(t: AvraTypedFile, e: int) -> List<AvraFault> {
 }
 
 impl AvraTypedFile {
+    /// The type of what the `.Err(…)` at `n` holds.
+    fn failed_with(n: int) -> SyntaxType {
+        let tree = self.meant.tree
+        let held = tree.subtree(n).find((x) -> tree.rule_of(x) == parse_avra_rule_id_argument)
+        self.typed.type_at(held ?? n)
+    }
+
     /// Whether the body the node `e` stands in, answering `answer`, is a fn that declares no answer.
     fn fn_of_nothing(e: int, answer: SyntaxType) -> bool {
         let body? = self.answerer(e) else { return false }

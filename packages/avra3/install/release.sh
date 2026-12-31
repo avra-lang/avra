@@ -30,9 +30,8 @@ if [ $system = linux ]; then
     cp -L "$(of libclang_rt.builtins .a)" "$near/builtins.a"
     cp -L "$LLVM_PREFIX/lib/libunwind.a" "$near/unwind.a"
 fi
-public=$(openssl pkey -in "$key" -pubout | sed '1d;$d')
-sed -e "s|@KEY@|$public|" -e "s|@FROM@|$from|" "$here/install.sh" >"$laid/install.sh"
-cp "$laid/install.sh" "$out/install.sh"
+# as it stands, with no key and no address in it: the archive is one, whoever signs its list
+cp "$here/install.sh" "$laid/install.sh"
 
 # the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships
 cp -R "$tree/packages/pack" "$tree/packages/dev" "$laid/packages/"
@@ -57,6 +56,6 @@ size $(wc -c <"$out/$archive" | tr -d ' ')
 sha256 $(openssl dgst -sha256 -r "$out/$archive" | cut -d' ' -f1)
 laid $(($(du -sk "$laid" | cut -f1) * 1024))
 END
-openssl pkeyutl -sign -inkey "$key" -rawin -in "$list" -out "$list.sig"
-cp "$list" "$list.sig" "$out/newest/"
+cp "$list" "$out/newest/"
+sh "$here/sign.sh" "$out" "$key" "$from"
 echo "$release for $machine: $(sed -n 's/^size //p' "$list") octets, $(sed -n 's/^laid //p' "$list") laid"

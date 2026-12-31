@@ -1,0 +1,137 @@
+//! WHAT FOLLOWS FROM WHAT DOES NOT READ: a mistake that keeps a statement from reading is told once, and nothing is said of what is
+//! left of that statement, nor of an item that reads a name it would have declared.
+//!
+//! COST: nothing where all reads; else one walk of each item of a file that holds a mistake.
+use @std.syntax.{SyntaxTree, closer_of}
+use avra.{AVRA, AvraFn_, parse_avra_rule_id_fn_}
+use beside.{whole_only}
+use cuts.{item_alone}
+use gate.{AvraUnread}
+use items.{AvraPackageFile, AvraSourceFile, AvraSpan, avra_span}
+use names.{AVRA_SCOPING, names_in}
+use names_apart.{AvraPackage as NamedPackage}
+use package.{AvraPackage, AvraPart, AvraPlacedSaid, moved, piece_text}
+
+/// A bracket of a source: where what opens it stands, and where what closes it does.
+type AvraBracket = { from: int, to: int }
+
+/// Those of `failed`, the failures to read `text` first to last, but for one met at a closer whose opener an earlier one stands
+/// beside or past: what that one kept from reading, it closes. `words` are the block words `text` is read with.
+export fn unclosed_apart(text: string, words: List<string>, failed: List<AvraUnread>) -> List<
+    AvraUnread,
+> {
+    if failed.length < 2 { return failed }
+    let pairs = brackets(text, words)
+    [u for i, u in failed if !failed
+        .take(i)
+        .any(
+            (f) -> pairs.any(
+                (p) -> met_at(text, u, p.to) &&
+                    f.said.span.from >= line_from(text, p.from) &&
+                    f.said.span.from < p.to,
+            ),
+        )]
+}
+
+/// Whether the failure `u` of `text` is met at the closer at `to`, or past it with nothing between.
+fn met_at(text: string, u: AvraUnread, to: int) -> bool {
+    let from = u.said.span.from
+    from == to || from > to && text.substring(to + 1, from).trim().is_empty()
+}
+
+/// Where the line of `text` that `at` stands on begins.
+fn line_from(text: string, at: int) -> int { (text.substring(0, at).split("\n").last() ?? "").length * -1 + at }
+
+/// The brackets of `text`, read with the block words `words`: each closer with the nearest opener before it that it closes.
+fn brackets(text: string, words: List<string>) -> List<AvraBracket> {
+    let cut = AVRA.lexicon.lexed(text, words)
+    mut open: List<AvraOpened> = []
+    mut out: List<AvraBracket> = []
+    for i, k in cut.kinds {
+        let from = if i == 0 { 0 } else { cut.ends[i - 1] }
+        let glyph = AVRA.lexicon.glyph(k)
+        if open.last()?.closer == glyph {
+            out.push(AvraBracket { from: open.last()!.from, to: from })
+            open = open.take(open.length - 1)
+        }
+        let closer = closer_of(glyph)
+        if closer != null && closer! != ">" { open.push(AvraOpened { from: from, closer: closer! }) }
+    }
+    out
+}
+
+/// A bracket opened at `from`, which `closer` closes.
+type AvraOpened = { from: int, closer: string }
+
+/// The stretches of a file nothing is said of.
+type AvraUnsure = { file: AvraPackageFile, over: List<AvraSpan> }
+
+export impl AvraPackage {
+    /// `unread`, each failure to read the package, and past them what is refused of what reads.
+    fn refused_beside(unread: List<AvraPlacedSaid>) -> List<AvraPlacedSaid> {
+        let laws = self
+            .laws_placed(AvraPart.Tests)
+            .concat(self.said_at_items(self.reads_refused(), AvraPart.Tests))
+        unread.concat(
+            self.sure_beside(
+                unread,
+                laws.concat(whole_only(unread, self.typed_placed(self.sources()))),
+            ),
+        )
+    }
+
+    /// Those of `said` that nothing of `unread`, each failure to read the package, makes unsure.
+    fn sure_beside(unread: List<AvraPlacedSaid>, said: List<AvraPlacedSaid>) -> List<AvraPlacedSaid> {
+        if unread.is_empty() || said.is_empty() { return said }
+        let unsure = unread
+            .map(it.file)
+            .distinct()
+            .map((f) -> AvraUnsure { file: f, over: self.unsure_in(f.file) })
+        said.filter((s) -> !unsure.any((u) -> u.file == s.file && u.over.any(it.holds(s.span))))
+    }
+
+    /// The stretches of the file `file` that what does not read there makes unsure: each statement a failure stands in, and each
+    /// item that reads a name an item left unsure declares.
+    fn unsure_in(file: AvraSourceFile) -> List<AvraSpan> {
+        let text = self.text(file)
+        let faces = self.item_faces(file)
+        let words = self.words(file)
+        mut names: List<string> = []
+        mut over = [u.over! for u in self.left_unread(file).failed if u.over != null]
+        for i, p in self.pieces(file) {
+            let torn = p.tree.broken()
+            if !torn && !reads_any(p.tree, names) { continue }
+            let own = [f.declared.name! for f in faces.get(i) ?? [] if f.declared.name != null]
+                .concat(self.floor_parts(piece_text(text, p), words).bound)
+            names = names.concat(
+                if own.is_empty() && torn { meant_by(piece_text(text, p)) } else { own },
+            )
+            over.extend(
+                if torn { answers_torn(p.tree).map(moved(it, item_alone(text, p.item))) } else { [AvraSpan { from: p.item.from, to: p.item.to }] },
+            )
+        }
+        over
+    }
+}
+
+/// Where each fn of `t` a failure stands in writes its answer: a body that does not read whole says nothing sure of it.
+fn answers_torn(t: SyntaxTree) -> List<AvraSpan> {
+    let failed = t.errors()
+    [avra_span(t.span_of(a!.at)) for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_fn_ && t.subtree(e).any((n) -> failed.contains(n)) for a in [AvraFn_ { tree: t, at: e }.ty()] if a != null]
+}
+
+/// Whether the tree `t` reads one of `names`.
+fn reads_any(t: SyntaxTree, names: List<string>) -> bool {
+    !names.is_empty() &&
+        (0..t.count()).any(
+            (e) -> t.named(e, AVRA_SCOPING.refers).any((n) -> names.contains(n.name)),
+        )
+}
+
+/// The name the item written `text`, which declares none that is read, gives what stands past its `=`; none where it writes none.
+fn meant_by(text: string) -> List<string> {
+    let at = text.index_of("=")
+    if at < 0 { return [] }
+    let last = names_in(text.substring(0, at)).last()
+    if last == null { [] } else { [last!] }
+}

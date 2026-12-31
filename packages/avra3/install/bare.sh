@@ -110,6 +110,17 @@ installed() {
     if grep -qF -- "$1" /tmp/said; then ok "in $(($(ms) - began)) ms: $(grep -F -- "$1" /tmp/said)"; else wrong "the installer does not say \`$1\`"; fi
 }
 
+# The installer inside the release knows the key by what stands beside it, and where that is gone it lays nothing.
+again() {
+    set -- "$HOME"/.avra/versions/*/install.sh
+    AVRA_FROM=http://$SERVED sh "$1" >/tmp/said 2>&1
+    if grep -qF "is installed" /tmp/said; then ok "the installer it laid runs by the key beside it"; else wrong "the installer it laid does not run"; fi
+    key=$(dirname "$1")/key
+    mv "$key" "$key.aside"
+    if ! AVRA_FROM=http://$SERVED sh "$1" >/tmp/said 2>&1 && grep -qF "key, which stood in" /tmp/said; then ok "and lays nothing where that key is gone"; else wrong "it lays without its key"; fi
+    mv "$key.aside" "$key"
+}
+
 # A package `$1` whose program is the file `$2`.
 package() {
     mkdir -p "/tmp/$1/src"
@@ -297,6 +308,7 @@ inside() {
     no_compiler
     installed "$1"
     if [ -x "$AVRA" ]; then
+        again
         hello first
         hello edited
         hello whole link=whole

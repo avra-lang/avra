@@ -20,7 +20,7 @@ use avra.{
     parse_avra_rule_id_grouped,
     parse_avra_rule_id_primary,
 }
-use items.{AvraSaid, AvraSymbol, AvraVoice, AvraWeight, voiced_at}
+use items.{AvraSaid, AvraSymbol, AvraVoice, AvraWeight, avra_span, voiced_at}
 use literals.{whole_of}
 use lowers.{enclosing}
 use names.{AVRA_SCOPING}
@@ -74,6 +74,8 @@ export enum AvraTelling {
     /// In place of all else said of the same text or of what stands within it: what is written there is not what it would be, and the
     /// rest follows from that.
     Whole
+    /// In place of all else said of what stands within this node, which the fault stands in or beside.
+    Over(int)
     /// Only where nothing else is said of the definition, and then the first such alone: what follows from another mistake
     /// is no mistake.
     Last
@@ -99,7 +101,7 @@ impl AvraTelling {
     fn left() -> bool {
         match self {
             .Owed or .Run or .Unfilled(_) or .Unread(_) -> true,
-            .Beside or .Instead or .Whole or .Last or .After -> false,
+            .Beside or .Instead or .Whole or .Over(_) or .Last or .After -> false,
         }
     }
 }
@@ -184,12 +186,17 @@ export impl AvraTypedFile {
         let said = (fs: List<AvraFault>) -> fs.map((f) -> voiced_at(at(f.at), f.voice))
         let instead = said(faults.filter(it.told == AvraTelling.Instead))
         let hidden = instead.map(it.span)
+        let over = faults.filter(it.told is .Over(_))
+        let hiding = [at(n) for f in over for n in match f.told { .Over(n) -> [n], rest -> [] }]
+            .map(avra_span(it))
         let whole = said(faults.filter(it.told == AvraTelling.Whole))
         let all = said(found.concat(faults.filter(it.told == AvraTelling.Beside)))
             .filter((s) -> !hidden.contains(s.span))
             .concat(instead)
             .filter((s) -> !whole.any(it.span.holds(s.span)))
             .concat(whole)
+            .filter((s) -> !hiding.any(it.holds(s.span)))
+            .concat(said(over))
         if !all.is_empty() { return all }
         let last = faults.filter(it.told == AvraTelling.Last)
         said(

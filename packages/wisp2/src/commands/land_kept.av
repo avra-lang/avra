@@ -15,6 +15,7 @@ use remote.known.{commits_tree, kept_of, main_checkout}
 use remote.spec_key.{LLVM_SAID, VERDICTS}
 use remote.tree.{RUN_LOGS, RemoteTree}
 use remote.wire.{RemoteLaneId}
+use measure.reading.{MeasureOf}
 use runs.commit.{WispCommit, WispTree}
 use runs.cost.{WispRow, costs_in, landing_gate, refused_rows}
 use runs.first_built.{FIRST_ROWS}
@@ -48,7 +49,58 @@ impl TableHalf {
 
     /// What its run is called.
     fn word() -> string { match self { .Table -> "the landing table", .Apps -> "the rows of a user's app" } }
+
+    /// The stages it owes, whatever its compilers come to: one that made no row judged nothing, and a run may end well without it. A second copy
+    /// is none of them: a table over stores that began with nothing makes none.
+    fn owes() -> List<LandStage> {
+        match self {
+            .Table -> [
+                LandStage {
+                    told: "the compiler built after each edit",
+                    begins: "${MeasureOf.Landing.word()}, ",
+                },
+                LandStage {
+                    told: "the compiler's tree checked after each edit",
+                    begins: "${MeasureOf.CheckCeiling.word()}, ",
+                },
+                LandStage {
+                    told: "the compiler's library checked",
+                    begins: "${MeasureOf.LibraryCheck.word()}, ",
+                },
+                LandStage {
+                    told: "the profiles of both, compared",
+                    begins: "${MeasureOf.Walked.word()}, ",
+                    profile: true,
+                },
+            ],
+            .Apps -> [
+                LandStage { told: "a user's app built", begins: "${MeasureOf.UsersApp.word()} of " },
+                LandStage {
+                    told: "a user's app first checked",
+                    begins: "${MeasureOf.UsersApp.word()} gathered ",
+                },
+                LandStage {
+                    told: "development builds of the compiler's own tree",
+                    begins: "${MeasureOf.Developed.word()}, ",
+                },
+            ],
+        }
+    }
+
+    /// The stages that left none of `rows`, in words, where another of it left some: a half with no row is that of a compiler set beside
+    /// itself, or of a tool that knows none of them. A before whose records nobody here reads owes no profile.
+    fn lacking(made: LandRows) -> string {
+        let owed = self.owes().filter(!(it.profile && made.unread == true))
+        let short = [s.told for s in owed if !made.rows.any(it.row.starts_with(s.begins))]
+        if short.length == owed.length { "" } else { short.join(", ") }
+    }
+
+    /// `made` where it is the whole of it; none where a stage of it is lacking.
+    fn whole(made: LandRows) -> LandRows? { if self.lacking(made).is_empty() { made } else { null } }
 }
+
+/// A stage of a table: what it is called, how the rows it leaves begin, and whether they compare the builds' own profiles.
+type LandStage = { told: string, begins: string, profile: bool = false }
 
 /// Where a put begun over what a proof left says so.
 const PUT_BEGUN = "put.begun"
@@ -99,9 +151,10 @@ export fn makes_other_code(text: string) -> bool? {
     if made.length < 2 { null } else { made[0] != made[1] }
 }
 
-/// A table's rows, judged, and which commit it `judged` beside which, where it says so.
+/// A table's rows, judged, and which commit it `judged` beside which, where it says so; `unread` where the before's records are of an older shape,
+/// so that nobody judged a row of a profile.
 @json
-export type LandRows = { judged: string? = null, rows: List<WispRow> }
+export type LandRows = { judged: string? = null, rows: List<WispRow>, unread: bool? = null }
 
 /// Where what is kept of one tree set beside another stands, what is kept of the compiler of each of the two, and the LLVM a
 /// runner said last that it builds by.
@@ -138,13 +191,17 @@ export enum LandTable {
     Asked
 }
 
+/// What a table says last where the before's records could not be read.
+const UNREAD_TOLD = "\n!! the rows of rework, shared, family-cpu, reads and walked were judged by nobody in this landing: the before keeps its records in an older shape"
+
 /// What stands in a line for a word nobody said.
 const UNSAID = "-"
 
 /// The rows that `text` says; none where it is no table's.
-export fn rows_said(text: string) -> List<WispRow>? {
-    match LandRows.from_json_text(text) { .Ok(told) -> told.rows, .Err(_) -> null }
-}
+export fn rows_said(text: string) -> List<WispRow>? { table_said_in(text)?.rows }
+
+/// All that `text` says of a table; none where it is no table's.
+fn table_said_in(text: string) -> LandRows? { match LandRows.from_json_text(text) { .Ok(told) -> told, .Err(_) -> null } }
 
 /// What a landing with the `Cost:` lines `cause` is told by the rows kept, where any are.
 export fn table_by(rows: List<WispRow>?, cause: string) -> LandTable {
@@ -285,14 +342,24 @@ impl LandKept {
     /// The lock one that proves its compiler holds: every tree made of the same waits for that proof and for no more.
     fn proof_lock() -> WispPath { joined_path(self.own, "proof.lock") }
 
-    /// The rows of its table.
+    /// The rows of its table; none where a half of it lacks a stage.
     fn rows() -> List<WispRow>? {
-        let own? = rows_said(text_at(joined_path(self.at, "table.rows")) ?? "") else { return null }
-        own.concat(self.first_rows())
+        let own? = table_said_in(text_at(joined_path(self.at, "table.rows")) ?? "") else { return null }
+        if [TableHalf.Table, .Apps].any(!it.lacking(own).is_empty()) { return null }
+        own.rows.concat(self.first_rows())
     }
 
     /// Those of one half of it, which stand though the other was not made.
-    fn half(of: TableHalf) -> List<WispRow>? { rows_said(text_at(joined_path(self.at, of.kept())) ?? "") }
+    fn half(of: TableHalf) -> LandRows? {
+        let made? = table_said_in(text_at(joined_path(self.at, of.kept())) ?? "") else { return null }
+        of.whole(made)
+    }
+
+    /// The last words of a table whose before keeps its records in an older shape: what was judged by nobody; empty of any other.
+    fn unread_told() -> string {
+        let made? = table_said_in(text_at(joined_path(self.at, "table.rows")) ?? "") else { return "" }
+        if made.unread == true { UNREAD_TOLD } else { "" }
+    }
 
     /// The one half its table still lacks; none where it is whole, or lacks both.
     fn lacks() -> TableHalf? {
@@ -338,16 +405,30 @@ impl LandKept {
     }
 
     /// The rows a table and the run beside it left in the tree at `root` kept, each half as it is made and as one once both are there, with what
-    /// it `judged`.
-    fn rows_from(root: WispPath, judged: string? = null) {
+    /// it `judged`. Why a half that came lacks a stage, a line each; empty where none does.
+    fn rows_from(root: WispPath, judged: string? = null) -> string {
+        mut short: List<string> = []
         for half in [TableHalf.Table, .Apps] {
             let text = text_at(joined_path(root, half.path())) ?? ""
-            if rows_said(text) != null { self.keeps(half.kept(), text) }
+            let came? = table_said_in(text) else { continue }
+            self.keeps(half.kept(), text)
+            let lacks = half.lacking(came)
+            if !lacks.is_empty() {
+                short.push(
+                    "${half.word()} is not whole, so it is no table's: nothing was judged of ${lacks}",
+                )
+            }
         }
-        let own? = self.half(.Table) else { return }
-        let app? = self.half(.Apps) else { return }
-        self.keeps(APPS_KEPT, LandRows { judged: judged, rows: app }.json_text())
-        self.keeps("table.rows", LandRows { judged: judged, rows: own.concat(app) }.json_text())
+        if !short.is_empty() { return short.join("\n") }
+        let own? = self.half(.Table) else { return "" }
+        let app? = self.half(.Apps) else { return "" }
+        self.keeps(APPS_KEPT, LandRows { judged: judged, rows: app.rows }.json_text())
+        self.keeps(
+            "table.rows",
+            LandRows { judged: judged, rows: own.rows.concat(app.rows), unread: own.unread }
+                .json_text(),
+        )
+        ""
     }
 
     /// The commit whose name the pool holds what its compiler answered under; none where it was not put.

@@ -14,10 +14,10 @@
 set -u
 umask 022
 
-KEY='-----BEGIN PUBLIC KEY-----
-@KEY@
------END PUBLIC KEY-----'
-FROM=${AVRA_FROM:-@FROM@}
+# The key's public half and where releases are fetched from, as whoever signed the release wrote them here. The installer inside an
+# archive holds neither, and reads what the one that laid it wrote beside it.
+KEY='@KEY@'
+GIVEN='@FROM@'
 HOME_AT=${AVRA_HOME:-${HOME:-}/.avra}
 
 say() { printf '%s\n' "$*"; }
@@ -28,6 +28,16 @@ fail() {
     stands=$(standing)
     [ -z "$stands" ] || printf '  avra %s stands as it did\n' "$stands" >&2
     exit 1
+}
+
+# The key and the address this runs by. Without the key nothing is fetched: what cannot be checked is not laid.
+trusted() {
+    beside=$(dirname "$0")
+    case $KEY in @*) KEY=$(cat "$beside/key" 2>/dev/null) GIVEN=$(cat "$beside/from" 2>/dev/null) ;; esac
+    # an Ed25519 key's public half is so long, whoever's it is
+    [ ${#KEY} = 60 ] || fail "avra's key, which stood in \`$beside/key\`, is gone or no key, so nothing it fetches could be checked" "fetch this script again from where you first did, and run that"
+    FROM=${AVRA_FROM:-$GIVEN}
+    [ -n "$FROM" ] || fail "\`$beside/from\`, which says where avra is fetched from, is gone" "fetch this script again from where you first did, and run that"
 }
 
 # The release `~/.avra/bin/avra` names; nothing where none does.
@@ -121,11 +131,13 @@ ended() {
     [ "$(readlink "$TURN" 2>/dev/null)" != $$ ] || rm -f "$TURN"
 }
 
-unsigned() { fail "the list of \`$FROM\` is not signed by avra's key" "do not use what it offers; fetch this script again from where you first did, and say so to avra if it stays"; }
+unsigned() { fail "the list of \`$FROM\` is not signed by the key this installer trusts" "do not use what it offers; fetch this script again from where you first did, and say so to avra if it stays"; }
+
+held_key() { printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$KEY" '-----END PUBLIC KEY-----'; }
 
 # This machine's openssl held to what checks a signature of this kind: macOS's own reads no such key, and one before 3.0 no list.
 signature_read() {
-    printf '%s\n' "$KEY" | openssl pkey -pubin -noout 2>/dev/null && openssl pkeyutl -help 2>&1 | grep -q -e -rawin ||
+    held_key | openssl pkey -pubin -noout 2>/dev/null && openssl pkeyutl -help 2>&1 | grep -q -e -rawin ||
         fail "$(openssl version) cannot check avra's signature, which takes OpenSSL 3.0 or later" "run \`$(adds openssl)\`, and have it found before that one"
 }
 
@@ -135,7 +147,7 @@ listed() {
     fetched "$1/$MACHINE.list.sig" "$NEW/list.sig"
     runs_here
     signature_read
-    printf '%s\n' "$KEY" >"$NEW/key"
+    held_key >"$NEW/key"
     openssl pkeyutl -verify -pubin -inkey "$NEW/key" -rawin -in "$NEW/list" -sigfile "$NEW/list.sig" >/dev/null 2>&1 || unsigned
     RELEASE=$(told release)
     [ "$(told machine)" = "$MACHINE" ] || fail "the list is $(told machine)'s, and this machine is $MACHINE" "run this again; say so to avra if it stays"
@@ -172,9 +184,11 @@ unpacked() {
     [ "$(openssl dgst -sha256 -r "$NEW/archive" | cut -d' ' -f1)" = "$(told sha256)" ] ||
         fail "the archive is not the one its list tells of: $(wc -c <"$NEW/archive" | tr -d ' ') octets of $(told size), or others" "run this again; say so to avra if it stays"
     mkdir "$NEW/laid"
-    zstd -dc --long=27 "$NEW/archive" 2>"$NEW/tar" | tar -xf - -C "$NEW/laid" 2>>"$NEW/tar" && [ -x "$NEW/laid/bin/avra" ] ||
-        fail "the archive did not unpack: $(tail -1 "$NEW/tar")" "see that the disk of \`$HOME_AT\` has room, then run this again"
-    cp "$NEW/list" "$NEW/laid/list" || fail "\`$HOME_AT\` cannot be written" "see that its disk has room, then run this again"
+    # held here and not in a file: the disk that is full takes no word of it
+    why=$({ zstd -dc --long=27 "$NEW/archive" | tar -xf - -C "$NEW/laid"; } 2>&1) ||
+        fail "the archive did not unpack: $(printf '%s\n' "$why" | head -n 1)" "see that the disk of \`$HOME_AT\` has room, then run this again"
+    [ -x "$NEW/laid/bin/avra" ] || fail "no program may be run from the disk of \`$HOME_AT\`" "name another disk by AVRA_HOME, or have that one mounted without \`noexec\`"
+    cp "$NEW/list" "$NEW/laid/list" && printf '%s\n' "$KEY" >"$NEW/laid/key" && printf '%s\n' "$GIVEN" >"$NEW/laid/from" || fail "\`$HOME_AT\` cannot be written" "see that its disk has room, then run this again"
     "$NEW/laid/bin/avra" --help >/dev/null 2>"$NEW/tar" || fail "it does not start here: $(head -1 "$NEW/tar")" "say so to avra, with that line and what \`uname -a\` says"
 }
 
@@ -213,6 +227,7 @@ main() {
         after
         return
     fi
+    trusted
     needs
     MACHINE=$(machine) || exit 1
     begun

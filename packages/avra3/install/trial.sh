@@ -84,6 +84,12 @@ install
 held "the newest over it" 0 r2 "avra r1 is still here" $?
 sh "$AVRA_HOME/versions/r2/install.sh" back >/tmp/said 2>&1
 held "back" 0 r1 "avra r2 is still here" $?
+# the installer a release laid, asked by a user whose key file is gone
+mv "$AVRA_HOME/versions/r1/key" /tmp/key
+AVRA_FROM=$at sh "$AVRA_HOME/versions/r1/install.sh" >/tmp/said 2>&1
+e=$?
+mv /tmp/key "$AVRA_HOME/versions/r1/key"
+held "an install whose key is gone" 1 r1 "is gone or no key" $e
 
 # a machine that lacks `$@`: every tool of this one stands on its PATH but those
 lacking() {
@@ -118,12 +124,12 @@ aged() {
     install
 }
 aged 2.0
-held "a list whose age is false, and would let it on" 1 r1 "not signed by avra's key" $?
+held "a list whose age is false, and would let it on" 1 r1 "not signed by the key this installer trusts" $?
 aged 99.1
 held "a list whose age is false, and holds it back" 1 r1 "needs glibc 99.1 or later" $?
 for said in 'words of another' '2.35 $(id)' 2.35.1 235 .35 2.; do
     aged "$said"
-    held "a list that says \`$said\` for its age" 1 r1 "not signed by avra's key" $?
+    held "a list that says \`$said\` for its age" 1 r1 "not signed by the key this installer trusts" $?
 done
 
 # an openssl before 3.0: it reads the key and no list
@@ -145,13 +151,13 @@ held "one octet of it another" 1 r1 "not the one its list tells of" $?
 again
 sed -i 's/^size .*/size 1/' "$served/newest/$m.list"
 install
-held "a list changed after it was signed" 1 r1 "not signed by avra's key" $?
+held "a list changed after it was signed" 1 r1 "not signed by the key this installer trusts" $?
 again
 openssl genpkey -algorithm ed25519 -out /tmp/other.pem 2>/dev/null
 signed r2 /tmp/other.pem
 newest r2
 install
-held "a list signed by another key" 1 r1 "not signed by avra's key" $?
+held "a list signed by another key" 1 r1 "not signed by the key this installer trusts" $?
 again
 rm -f "$served/newest/$m.list.sig"
 install
@@ -202,7 +208,8 @@ echo "      killed midway: '$(stands)' stands and says '$(runs)', left: $(left)"
 install
 held "one after it was killed" 0 r2 "avra r2 is installed" $?
 
-# a disk with too little room, and one that fills though the list said it would not
+# a disk with too little room, and one that fills though the list said it would not: as the archive comes where the disk is smaller than
+# it, as it is unpacked where it is not
 keep=$AVRA_HOME
 for disk in little fills; do
     export AVRA_HOME="$small/$disk"
@@ -218,7 +225,9 @@ for disk in little fills; do
     install
     e=$?
     [ $disk = little ] && held "a disk with too little room" 1 r1 "make room" $e
-    [ $disk = fills ] && held "a disk that fills as it is written" 1 r1 "did not come whole: curl: (" $e
+    [ $disk = little ] && continue
+    grep -q -e "did not come whole: curl: (" -e "did not unpack: tar: " /tmp/said || echo "no reason is told" >/tmp/said
+    held "a disk that fills as it is written" 1 r1 "avra is not installed" $e
 done
 
 kill $server

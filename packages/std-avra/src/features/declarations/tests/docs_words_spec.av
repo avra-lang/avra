@@ -1,0 +1,87 @@
+//! What is found by words: which declarations, which first, and what an edit moves.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.declarations.docs_found.{AvraDocsLooked, AvraDocsShelf}
+use features.declarations.docs_words.{docs_words_at, words_of}
+use package.{AvraPackage, AvraSources}
+
+/// Each package there is, the one stood in and one it names, its files by their paths.
+const WORLD: Map<string, Map<string, string>> = {
+    "app": {
+        "avra.toml": "[package]\nname = \"app\"\n\n[dependencies]\n\"@far/lib\" = { path = \"../far\" }\n",
+        "src/a.av": "/// A cookie, signed.\nexport type SignedCookie = { text: string }\n\n/// Bakes one cookie.\nexport fn bake() {}\n\n/// A cookie nobody sees.\nfn hidden() {}\n",
+        "src/b.av": "/// Eats what was baked.\nexport type Eater = {\n    /// How hungry it is.\n    appetite: int,\n}\n",
+        "src/tests/c.av": "/// A cookie tried.\nexport fn tried() {}\n",
+    },
+    "@far.lib": {"src/lib.av": "/// Bakes one cookie.\nexport fn bake() {}\n\nexport fn cookie() {}\n"},
+}
+
+fn laid() {
+    for name, files in WORLD {
+        for path, text in files { ctx.engine.buffered(EnginePlace.Package(name).at(path), text) }
+        AvraPackage { name: name }.list(
+            AvraSources { root: "src", paths: files.keys().filter(it.ends_with(".av")) },
+        )
+    }
+}
+
+/// The addresses of what the words of `asked` find from `app`, the best first.
+fn worded(asked: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    laid()
+    AvraDocsShelf { own: "app" }.worded(asked).map(it.address()).join(" ")
+}
+
+spec "the words of a text" {
+    then "are a name's parts and a sentence's words in small letters, but the commonest" {
+        all_of(
+            [
+                same(
+                    words_of("SignedCookie read_text http2_of").join(" "),
+                    "signed cookie read text http2",
+                ),
+                same(words_of("The way it is, `kept`.").join(" "), "way kept"),
+                same(words_of("").join(" "), ""),
+            ],
+        )
+    }
+}
+
+spec "what words find" {
+    then "is first what is called just so, then what has them in its name, and one's own before another's" {
+        same(worded("cookie"), "@far.lib.cookie app.SignedCookie app.bake @far.lib.bake")
+    }
+    then "is before all what holds each of them" { same(worded("bakes cookie").split(" ").take(2).join(" "), "app.bake @far.lib.bake") }
+    then "is by a word's beginning, or with an ending it has not" {
+        all_of([same(worded("appet"), "app.Eater"), same(worded("hungrys"), "app.Eater")])
+    }
+    then "is never a private name of a test's, or nothing where no word is any" {
+        all_of(
+            [
+                same(worded("sees"), ""),
+                same(worded("tried"), ""),
+                same(worded("the"), ""),
+                same(worded(""), ""),
+            ],
+        )
+    }
+}
+
+spec "an edit, and the words" {
+    then "of one file moves its own, and those of another stand" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid()
+        let stands = (page: string) -> (docs_words_at(AvraDocsLooked.One("app"), page) ?? [])
+            .flat_map((p) -> p.words.map((w) -> "${p.at.file.path()}:${w.word}"))
+            .join(" ")
+        let before = "${stands("ap")} | ${stands("ba")}"
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), "export fn apply() {}\n")
+        same(
+            "${before} then ${stands("ap")} | ${stands("ba")}",
+            "src/b.av:appetite | src/a.av:bake src/a.av:bakes src/b.av:baked then src/a.av:apply src/b.av:appetite | src/b.av:baked",
+        )
+    }
+}

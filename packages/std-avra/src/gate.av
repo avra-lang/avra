@@ -3,8 +3,9 @@ use @std.engine.encoding.{Encoded}
 use features.ctxs.lowers.{contexts_unknown}
 use features.declarations.foreign.{foreign_met}
 use features.declarations.missed.{beside_missing}
-use avra.{AVRA, Avra}
-use items.{AvraLabel, AvraSaid, AvraVoice, voiced_at}
+use avra.{AVRA, Avra, parse_avra_rule_id_stmt}
+use items.{AvraLabel, AvraSaid, AvraSpan, AvraVoice, avra_span, voiced_at}
+use lowers.{enclosing}
 use names.{AvraNamed, AvraNamesBroken}
 use tabled.{uneven_rows}
 use types.{AvraTypes}
@@ -33,29 +34,54 @@ export fn gate_refused(
 /// Each failure to read `t`, said as one diagnostic for each mistake: `folded` over `unread_in`.
 export fn unread_of(t: SyntaxTree) -> List<AvraSaid> { folded(unread_in(t)) }
 
-/// A failure to read, said where it stands, and the word the language keeps that it met where a name was wanted.
+/// A failure to read, said where it stands, the word the language keeps that it met where a name was wanted, and the statement it
+/// stands in.
 @Encoded
-export type AvraUnread = { said: AvraSaid, kept: string? = null }
+export type AvraUnread = { said: AvraSaid, kept: string? = null, over: AvraSpan? = null }
 
-/// Each failure to read `t`, said where it stands — the first on its line alone: a statement recovers at its line's end,
-/// so a line's later failures follow from its first — and each table row that cannot be read as the record its header
+/// Each failure to read `t`, said where it stands — the first on its line and in its statement alone: a statement recovers at its
+/// line's end, so later failures there follow from its first — and each table row that cannot be read as the record its header
 /// spells, said at the row.
 export fn unread_in(t: SyntaxTree) -> List<AvraUnread> {
     let all = t.errors()
     let at = (e: int) -> t.stand_of(e)?.from ?? 0
-    [AvraUnread {
-        said: voiced_at(AVRA.told_at(Avra, t, e), failure_voice(t, e)),
-        kept: AVRA.kept_at(Avra, t, e),
-    } for i, e in all if !all.take(i).any((p) -> one_line(t.text, at(p), at(e)))].concat(
+    let over = all.map(statement_of(t, it))
+    [failure_told(t, e, over[i]) for i, e in all if !all.take(i).any((p) -> one_line(t.text, at(p), at(e))) &&
+        (over[i] == null || !over.take(i).contains(over[i]))].concat(
         [AvraUnread { said: voiced_at(t.stand_of(u.row), row_width(u.cells, u.fields)) } for u in uneven_rows(t)],
     )
 }
 
-/// What is said of the failure `e` of `t`: another language's mark where one stands there, else the law it breaks where the grammar names one, else
-/// what stood wanted.
+/// The failure `e` of `t`, which stands in the statement at `over`: told as another language's word or mark, at it, where one is why.
+fn failure_told(t: SyntaxTree, e: int, over: AvraSpan?) -> AvraUnread {
+    let told = AVRA.told_at(Avra, t, e)
+    let met = [told?.from, t.span_of(t.met_at(e) ?? e)?.from].filter(it != null).map(it!)
+    let foreign? = foreign_met(t.text, met, over?.from) else {
+        return AvraUnread {
+            said: voiced_at(told, failure_voice(t, e)),
+            kept: AVRA.kept_at(Avra, t, e),
+            over: over,
+        }
+    }
+    AvraUnread { said: foreign, over: over }
+}
+
+/// The statement of `t` the failure `e` stands in, or past on its line; none where it stands in none.
+fn statement_of(t: SyntaxTree, e: int) -> AvraSpan? {
+    let stated = (n: int) -> t.rule_of(n) == parse_avra_rule_id_stmt
+    let around = enclosing(t, e)
+    let from = avra_span(t.stand_of(e))
+    let before = if around.is_empty() { null } else { t.nodes_in(around[0]).filter((n) -> n < e && stated(n)).last() }
+    if before != null {
+        let past = avra_span(t.span_of(before!))
+        if one_line(t.text, past.to, from.from) { return AvraSpan { from: past.from, to: from.to } }
+    }
+    let own? = around.find(stated) else { return null }
+    avra_span(t.span_of(own))
+}
+
+/// What is said of the failure `e` of `t`: the law it breaks where the grammar names one, else what stood wanted.
 fn failure_voice(t: SyntaxTree, e: int) -> AvraVoice {
-    let foreign = foreign_met(t.text, AVRA.told_at(Avra, t, e)?.from ?? t.text.length)
-    if foreign != null { return foreign! }
     let row = avra_voice(AVRA.voiced(Avra, t, e) ?? "")
     if row == null { AvraVoice { said: AVRA.said(Avra, t, e) } } else { row!.said({}) }
 }

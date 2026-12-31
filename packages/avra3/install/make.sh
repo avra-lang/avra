@@ -26,15 +26,7 @@ outside() {
         sh /tree/packages/avra3/install/make.sh inside "$release" "$from"
 }
 
-began=$(date +%s)
-say() { echo "[$(($(date +%s) - began))] $*"; }
-# `$2...` run, its words shown only where it fails.
-step() {
-    what=$1
-    shift
-    "$@" >/tmp/said 2>&1 || { tail -30 /tmp/said; say "$what: FAILED"; exit 1; }
-    say "$what"
-}
+. "$here/step.sh"
 
 tools() {
     dnf install -y -q dnf-plugins-core && dnf config-manager --set-enabled crb && dnf install -y -q $TOOLS
@@ -67,15 +59,15 @@ inside() {
     export LLVM_PREFIX=/llvm CC=clang HOME=/root LC_ALL=C NO_COLOR=1 AVRA_MACHINE_STORE_DIR=/tmp/store
     . /etc/os-release
     say "$PRETTY_NAME, $(uname -m), glibc $(getconf GNU_LIBC_VERSION | cut -d' ' -f2)"
-    step "what it is made with" tools
-    step "LLVM and lld" prefix
-    step "the tree" tree
+    step 1800 "what it is made with" tools
+    step 7200 "LLVM and lld" prefix
+    step 1800 "the tree" tree
     cd /work
-    step "its compiler, from the seed" ./conjure
-    step "its compiler with LLVM inside" whole
+    step 1800 "its compiler, from the seed" ./conjure
+    step 1800 "its compiler with LLVM inside" whole
     say "$(stat -c %s /tmp/avra) octets, needs $(ldd /tmp/avra | awk '{ print $1 }' | tr '\n' ' ')"
-    step "the release" released "$1" "$2"
-    say "$(tail -1 /tmp/said)"
+    step 1800 "the release" released "$1" "$2"
+    say "$(tail -1 $SAID)"
 }
 
 case ${1:-} in

@@ -1,6 +1,6 @@
 // One mistake is told once, where it was made: what is left of an item that does not read breaks no law.
 use @std.test.{all_of, same}
-use tests.prelude_support.{said_by_check}
+use tests.prelude_support.{helped_by_check, said_by_check}
 
 /// What a clash of a text with a seat of an `int` says.
 const TEXT_FOR_INT: string = "this is `string`, and `int` is wanted here — the two cannot be one"
@@ -63,17 +63,108 @@ spec "a value read where another type is wanted" {
                     said_by_check(
                         "fn f(names: List<string>) {\n    if names.length { println(\"a\") }\n}\n",
                     ),
-                    "2:8 this is `int`, and `bool` is wanted here — the two cannot be one",
+                    "2:8 branches.test_untrue",
                 ),
                 same(
                     said_by_check("let age = 31\nlet _ = \"age: \" + age\n"),
-                    "2:19 this is `int`, and `string` is wanted here — the two cannot be one",
+                    "2:19 operators.text_unjoined",
                 ),
                 same(
                     said_by_check("fn f(age: int) -> int { age + \" years\" }\n"),
-                    "1:31 ${TEXT_FOR_INT}",
+                    "1:25 operators.text_unjoined",
                 ),
             ],
+        )
+    }
+}
+
+spec "an item that reads a name a mistake left undeclared" {
+    then "is told nothing, nor is one that reads a name of its own" {
+        same(
+            said_by_check("let mut n = 1\nlet k = n + 1\nprintln(\"\${k}\")\nlet z: int = \"a\"\n"),
+            "1:1 declarations.foreign_mark / 4:14 ${TEXT_FOR_INT}",
+        )
+    }
+    then "and a closer is, only where nothing it closes was left unread" {
+        all_of(
+            [
+                same(
+                    said_by_check("let n = 2\nif n > 1 and n < 5 {\n    println(\"in\")\n}\n"),
+                    "2:10 declarations.foreign_mark",
+                ),
+                same(
+                    said_by_check("let x = )\nfn g() -> int { 1 }\n}\nprintln(\"\${g()}\")\n"),
+                    "1:9 expected a value / 3:1 block.unbegun",
+                ),
+            ],
+        )
+    }
+    then "and the answer of a fn whose body does not read is held to nothing" {
+        same(
+            said_by_check("fn f(n: int) -> int { n > 1 ? n : 0 }\n"),
+            "1:29 declarations.foreign_mark",
+        )
+    }
+}
+
+spec "a test that is no truth" {
+    then "is told with what to ask of it, once, on either side of a sign too" {
+        all_of(
+            [
+                same(
+                    helped_by_check("export fn f(s: string?) {\n    if s { println(s) }\n}\n"),
+                    "2:8 branches.test_untrue | write `s != null`",
+                ),
+                same(
+                    helped_by_check("export fn f(xs: List<int>) -> bool { !xs.map(it + 1) }\n"),
+                    "1:39 branches.test_untrue | write `xs.map(it + 1).length > 0`",
+                ),
+                same(
+                    helped_by_check("export fn f(n: int) -> bool { n + 1 && true }\n"),
+                    "1:31 branches.test_untrue | write `(n + 1) != 0`",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a run of `+` that joins a text and what is none" {
+    then "is told once, with the text it would say" {
+        same(
+            helped_by_check(
+                "let n = 1\nlet on = true\nlet _ = \"n is \" + n + \" and \" + (n + 1) + on\nlet _ = n + 1 + \" apples\"\n",
+            ),
+            "3:19 operators.text_unjoined | write `\"n is \${n} and \${(n + 1)}\${on}\"` / 4:9 operators.text_unjoined | write `\"\${n + 1} apples\"`",
+        )
+    }
+}
+
+spec "a map read by `[…]`" {
+    then "is told with `get`, and with `set` where it is written" {
+        same(
+            helped_by_check(
+                "type P = { ages: Map<string, int> }\nexport fn f(p: P, k: string) -> int { p.ages[k] + 1 }\nmut m = {\"a\": 1}\nm[\"b\"] = 2\n",
+            ),
+            "2:45 maps.indexed | write `p.ages.get(k) ?? …`, past the `??` what it is where the map holds no such key / 4:2 maps.indexed | write `m.set(\"b\", 2)`",
+        )
+    }
+}
+
+spec "a `fail` in a fn that answers no `Result`" {
+    then "is a program where the answer holds a failure all the same" {
+        same(
+            said_by_check(
+                "enum Got { Err(why: string), Made }\nexport fn f() -> Got { fail \"a\" }\nexport fn g() -> Result<int, string>? { fail \"a\" }\n",
+            ),
+            "none",
+        )
+    }
+    then "is told with the answer to write" {
+        same(
+            helped_by_check(
+                "export fn f(n: int) {\n    if n < 0 { fail \"no\" }\n}\ntype Bad = { why: string }\nexport fn g() -> string {\n    fail Bad { why: \"a\" }\n}\nexport fn h() -> int { fail \"x\" }\n",
+            ),
+            "2:16 failures.fail_unanswered | write the fn's answer as `-> Result<void, string>` / 6:5 failures.fail_unanswered | write the fn's answer as `-> Result<string, Bad>` / 8:24 failures.fail_unanswered | write the fn's answer as `-> Result<int, string>`",
         )
     }
 }

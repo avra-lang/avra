@@ -1,39 +1,29 @@
 # The first hour: 123 common mistakes, and what Avra answers
 
-Small wrong programs, written as somebody coming from Python, JavaScript, Go or Rust would write them, with the words of
-`avra3 check` as measured on 2026-12-28 (trunk `65c329634c`). Each is graded by one question: *would this person know what to type next?*
-The grades are one reader's judgement. Task: avra-35ol.222.11.26.
+The spec `packages/std-avra/src/tests/first_hour_spec.av` now holds these programs and what each is told; this page is written from its `first_hour/programs.txt`.
 
-| Would they know? | Programs |
+Small wrong programs, written as somebody coming from Python, JavaScript, Go or Rust would write them. Each answer is where it stands
+(line and column), its kind and its words. Tasks: avra-35ol.222.11.26, avra-35ol.222.11.45.
+
+When first measured, on 2026-12-28 (trunk `65c329634c`), one reader judged of each whether this person would know what to type next:
+nobody was told in 2, would not know in 66, nearly in 23, would know in 32. Those grades have not been judged again.
+
+| What stands now | Programs |
 |---|---|
-| Nobody is told | 2 |
-| Would not know what to type next | 66 |
-| Nearly | 23 |
-| Would know what to type next | 32 |
+| `check` says nothing | 3 |
+| Told, and it stays so for the reason beside it | 35 |
+| Told once, with what to do | 85 |
 
-## Nobody is told
+## `check` says nothing
 
-`check` passes, then the program fails in the build or does nothing.
-
-### untyped param
+### leading and
 
 ```text
-fn twice(n) -> int { n * 2 }
-
-println("${twice(2)}")
-```
-
-Avra says:
-
-```text
-line 1: the compiler failed here: `twice@untyped_param/<int>` is asked of a definition that declares no generic fn of its name
-```
-
-### main fn
-
-```text
-fn main() {
-    println("hi")
+let a = 1
+let b = 2
+if a == 1
+    && b == 2 {
+    println("both")
 }
 ```
 
@@ -43,69 +33,44 @@ Avra says:
 (nothing)
 ```
 
-## Would not know what to type next
+Why it stays so: nothing is told: a line that begins in `&&` goes on from the one before it
 
-### py import
+### out of bounds
 
 ```text
-import json
-
-println("hi")
+let names = ["a"]
+println(names[3])
 ```
 
 Avra says:
 
 ```text
-line 1: `import` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `import`, or `use` the module that exports it
+(nothing)
 ```
 
-### py from import
+Why it stays so: nothing is told before it runs, and then the place, the index and the length are
+
+### manifest none
 
 ```text
-from std.io import read_text
-
 println("hi")
+```
+
+Its `avra.toml`:
+
+```text
+
 ```
 
 Avra says:
 
 ```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
+(nothing)
 ```
 
-### js import
+Why it stays so: nothing is told of the package: the command says that no package stands there
 
-```text
-import { read_text } from "std/io"
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-```
-
-### rust use
-
-```text
-use std::io::{read_text}
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-line 1: no module `std` in this package
-  help: a module is a file, or a directory below its sources' root
-```
+## Told, and it stays so for the reason beside it
 
 ### use no braces
 
@@ -118,172 +83,77 @@ println(io.read_text("a.txt") ?? "none")
 Avra says:
 
 ```text
-line 3: error[member.absent]: `io` has no member `read_text`
+3:11 [member.absent] `io` has no member `read_text`
   help: `io` has no member
 ```
 
-### js const var
+Why it stays so: it does not say to name what is wanted: `use @std.io.{read_text}`
+
+### use wrong module
 
 ```text
-var count = 1
-println("${count}")
+use @std.fs.{read_text}
+
+println("hi")
 ```
 
 Avra says:
 
 ```text
-line 1: `var` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `var`, or `use` the module that exports it
-line 2: `count` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `count`, or `use` the module that exports it
-line 1: a write lands in a `mut` binding's cell, and this target names none
-  help: declare the binding `mut`, or write through a path that names one
+1:1 no package `@std.fs` stands here
+  help: a `use` names a package by the name its manifest gives it
 ```
 
-### rust let mut
+Why it stays so: it does not say which packages there are
+
+### use wrong name
 
 ```text
-let mut count = 1
-count = count + 1
-println("${count}")
+use @std.io.{read_file}
+
+println("hi")
 ```
 
 Avra says:
 
 ```text
-line 1: `mut` is one of the language's own words, and cannot stand as a name
-line 1: a path through this `else` goes on past it, and the `let` holds nothing there
-  help: leave on every path: `return`, `fail`, `break` or `continue`
-line 2: a write lands in a `mut` binding's cell, and this target names none
-  help: declare the binding `mut`, or write through a path that names one
+1:1 [imports.no_name] `@std.io` declares no `read_file`
+  help: a `use` takes a name its module declares
 ```
 
-### go short decl
+Why it stays so: it does not say which names the module declares
+
+### not imported
 
 ```text
-count := 1
-println("${count}")
+let text = read_text("a.txt")
+println("hi")
 ```
 
 Avra says:
 
 ```text
-line 1: expected a name or "{"
+1:12 `read_text` is not defined — nothing in scope declares it, and no `use` brings it
+  help: declare `read_text`, or `use` the module that exports it
 ```
 
-### plus equals
+Why it stays so: a toolchain on disk is where the `use` that brings it is found, and there it is told: bringing_spec holds that
+
+### py no let
 
 ```text
-mut count = 1
-count += 1
-println("${count}")
+total = 0
+println("${total}")
 ```
 
 Avra says:
 
 ```text
-line 2: expected a value
+1:1 `total` is not defined — nothing in scope declares it, and no `use` brings it
+  help: declare `total`, or `use` the module that exports it
 ```
 
-### increment
-
-```text
-mut count = 1
-count++
-println("${count}")
-```
-
-Avra says:
-
-```text
-line 2: expected a value
-line 3: error[operators.operand]: `+` takes `int`, `float` or `string`, and this is `void`
-  help: work on a number the value holds, or give the type a method that says what this means
-```
-
-### undefined nil
-
-```text
-fn find(id: int) -> string? {
-    if id == 1 { return "Ann" }
-    return None
-}
-
-println(find(1) ?? "nobody")
-```
-
-Avra says:
-
-```text
-line 3: `None` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `None`, or `use` the module that exports it
-```
-
-### truthy
-
-```text
-let names = ["a"]
-if names.length {
-    println("some")
-}
-```
-
-Avra says:
-
-```text
-line 2: this is `bool`, and `int` is wanted here — the two cannot be one
-  help: convert the value to `int`, or want `bool` here
-```
-
-### map tuple
-
-```text
-let ages = {"Ann": 31, "Bob": 25}
-for (name, age) in ages {
-    println("${name} ${age}")
-}
-```
-
-Avra says:
-
-```text
-line 2: expected a name
-line 3: error[str_lit.unshown_nothing]: `void` cannot stand in a string's hole — it is no value, and a hole shows one
-  help: call it on a line of its own, or let it answer what the text is to say
-```
-
-### map index
-
-```text
-let ages = {"Ann": 31}
-println("${ages["Ann"]}")
-```
-
-Avra says:
-
-```text
-line 2: this is a `Map` whose parts are not known yet, and a `List` whose parts are not known yet is wanted here — the two cannot be one
-  help: convert the value to a `List` whose parts are not known yet, or want a `Map` whose parts are not known yet here
-line 2: this is `string`, and `int` is wanted here — the two cannot be one
-  help: convert the value to `int`, or want `string` here
-```
-
-### map index write
-
-```text
-mut ages = {"Ann": 31}
-ages["Bob"] = 25
-println("${ages.length}")
-```
-
-Avra says:
-
-```text
-line 2: this is a `Map` whose parts are not known yet, and a `List` whose parts are not known yet is wanted here — the two cannot be one
-  help: convert the value to a `List` whose parts are not known yet, or want a `Map` whose parts are not known yet here
-line 2: this is `string`, and `int` is wanted here — the two cannot be one
-  help: convert the value to `int`, or want `string` here
-```
+Why it stays so: it does not write the declaration: `let total = 0`
 
 ### map bare keys
 
@@ -295,68 +165,46 @@ println(person.name)
 Avra says:
 
 ```text
-line 1: `name` is not defined — nothing in scope declares it, and no `use` brings it
-  help: bring it: `use @std.meta.{name}`
-line 1: `city` is not defined — nothing in scope declares it, and no `use` brings it
+1:16 `name` is not defined — nothing in scope declares it, and no `use` brings it
+  help: declare `name`, or `use` the module that exports it
+1:29 `city` is not defined — nothing in scope declares it, and no `use` brings it
   help: declare `city`, or `use` the module that exports it
-line 2: error[member.absent]: `Map<…, string>` has no member `name`
+2:15 [member.absent] `Map<…, string>` has no member `name`
   help: `Map<…, string>` has `take`, `length`, `get`, `set`, `has`, `keys` and 22 more
 ```
 
-### text plus int
+Why it stays so: three words of one mistake, and none says that a map's keys are texts, `{"name": "Ann"}`, or that a record is built by its type's name
+
+### print int
 
 ```text
-let age = 31
-println("age: " + age)
+println(42)
 ```
 
 Avra says:
 
 ```text
-line 2: error[closures.unfit_argument]: `println` takes `string` for `line`, and this is `int`
+1:9 [closures.unfit_argument] `println` takes `string` for `line`, and this is `int`
   help: hand `println` a value of `string`, or convert this one
-line 2: this is `string`, and `int` is wanted here — the two cannot be one
-  help: convert the value to `int`, or want `string` here
 ```
 
-### print word
+Why it stays so: it does not write the text: `"${4}"`
+
+### print list
 
 ```text
-print("hello")
+let names = ["a", "b"]
+println("${names}")
 ```
 
 Avra says:
 
 ```text
-line 1: `print` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `print`, or `use` the module that exports it
+2:12 [str_lit.unshown_shape] `List<…>` cannot stand in a string's hole — a hole shows text, a number, a truth or a value whose type has `Show`
+  help: show what it holds: one that may be absent by `x ?? …`, a list by its parts' texts, joined
 ```
 
-### console log
-
-```text
-console.log("hello")
-```
-
-Avra says:
-
-```text
-line 1: `console` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `console`, or `use` the module that exports it
-```
-
-### js template
-
-```text
-let name = "Ann"
-println(`hi ${name}`)
-```
-
-Avra says:
-
-```text
-line 2: expected ")"
-```
+Why it stays so: it does not write the text: `names.join(", ")`
 
 ### py fstring
 
@@ -368,11 +216,11 @@ println(f"hi {name}")
 Avra says:
 
 ```text
-line 2: `f` is not defined — nothing in scope declares it, and no `use` brings it
+2:9 `f` is not defined — nothing in scope declares it, and no `use` brings it
   help: declare `f`, or `use` the module that exports it
-line 1: error[bindings.unread]: nothing reads `name`
-  help: take the line out; where only the work of what cannot fail is wanted, write `let _ = …`, or name it `_name`, which says that nothing reads it
 ```
+
+Why it stays so: it does not say that a text's hole is `${name}`, with no `f` before it
 
 ### brace hole
 
@@ -384,22 +232,11 @@ println("hi {name}")
 Avra says:
 
 ```text
-line 1: error[bindings.unread]: nothing reads `name`
+1:5 [bindings.unread] nothing reads `name`
   help: take the line out; where only the work of what cannot fail is wanted, write `let _ = …`, or name it `_name`, which says that nothing reads it
 ```
 
-### single quotes
-
-```text
-let name = 'Ann'
-println(name)
-```
-
-Avra says:
-
-```text
-line 1: expected a value
-```
+Why it stays so: it does not say that a text's hole is `${name}`
 
 ### result as value
 
@@ -416,11 +253,13 @@ println("${kept}")
 Avra says:
 
 ```text
-line 6: error[operators.operand]: `+` takes `int`, `float` or `string`, and this is `Result<int, string>`
+6:12 [operators.operand] `+` takes `int`, `float` or `string`, and this is `Result<int, string>`
   help: work on a number the value holds, or give the type a method that says what this means
-line 7: error[str_lit.unshown_shape]: `Result<int, string>` cannot stand in a string's hole — a hole shows text, a number, a truth or a value whose type has `Show`
+7:12 [str_lit.unshown_shape] `Result<int, string>` cannot stand in a string's hole — a hole shows text, a number, a truth or a value whose type has `Show`
   help: show what it holds: one that may be absent by `x ?? …`, a list by its parts' texts, joined
 ```
+
+Why it stays so: two words of one mistake, and none says to take the failure first: `(save(2) catch 0) + 1`
 
 ### try catch
 
@@ -437,64 +276,15 @@ try {
 Avra says:
 
 ```text
-line 3: `try` is not defined — nothing in scope declares it, and no `use` brings it
+3:1 `try` is not defined — nothing in scope declares it, and no `use` brings it
   help: declare `try`, or `use` the module that exports it
-line 5: `e` is not defined — nothing in scope declares it, and no `use` brings it
+5:10 `e` is not defined — nothing in scope declares it, and no `use` brings it
   help: declare `e`, or `use` the module that exports it
-line 3: `?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `void`
+3:1 `?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `void`
   help: answer a `Result` or a nullable, or take the failure here with `catch` or `??`
 ```
 
-### throw error
-
-```text
-fn half(n: int) -> int {
-    if n < 0 { throw "negative" }
-    n / 2
-}
-
-println("${half(4)}")
-```
-
-Avra says:
-
-```text
-line 2: `throw` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `throw`, or `use` the module that exports it
-```
-
-### fail plain
-
-```text
-fn half(n: int) -> int {
-    if n < 0 { fail "negative" }
-    n / 2
-}
-
-println("${half(4)}")
-```
-
-Avra says:
-
-```text
-line 2: error[member.absent]: `int` has no member `Err`
-  help: `int` has no member
-```
-
-### js async fn
-
-```text
-async fn load() -> string { "x" }
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-```
+Why it stays so: three words of one mistake, and none says to write `load() catch e -> …`
 
 ### js await
 
@@ -508,81 +298,29 @@ println(text)
 Avra says:
 
 ```text
-line 3: `await` is one of the language's own words, and cannot stand as a name
+3:12 `await` is one of the language's own words, and cannot stand as a name
+  help: none
 ```
 
-### py class
+Why it stays so: it does not say that a call is awaited by nobody, and a task by `t.await`
+
+### spawn text
 
 ```text
-class User {
-    name: string
-}
+fn load() -> string { "x" }
 
-println("hi")
+let t = spawn load()
+println(t)
 ```
 
 Avra says:
 
 ```text
-line 1: `class` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `class`, or `use` the module that exports it
-line 2: error[type_expr.no_value]: `string` is a type, and a value is wanted here
-  help: write a value of `string` as its own literal, or take what a fn answers
+4:9 [closures.unfit_argument] `println` takes `string` for `line`, and this is a `Task` whose parts are not known yet
+  help: hand `println` a value of `string`, or convert this one
 ```
 
-### rust struct
-
-```text
-struct User {
-    name: string
-}
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: `struct` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `struct`, or `use` the module that exports it
-line 2: error[type_expr.no_value]: `string` is a type, and a value is wanted here
-  help: write a value of `string` as its own literal, or take what a fn answers
-```
-
-### ts interface
-
-```text
-interface User {
-    name: string
-}
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: `interface` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `interface`, or `use` the module that exports it
-line 2: error[type_expr.no_value]: `string` is a type, and a value is wanted here
-  help: write a value of `string` as its own literal, or take what a fn answers
-```
-
-### new call
-
-```text
-type User = { name: string, age: int }
-
-let user = new User("Ann", 31)
-println(user.name)
-```
-
-Avra says:
-
-```text
-line 3: `new` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `new`, or `use` the module that exports it
-```
+Why it stays so: it does not say that a task's answer is `t.await`
 
 ### field equals
 
@@ -596,15 +334,17 @@ println(user.name)
 Avra says:
 
 ```text
-line 3: `name` is not defined — nothing in scope declares it, and no `use` brings it
-  help: bring it: `use @std.meta.{name}`
-line 3: `age` is not defined — nothing in scope declares it, and no `use` brings it
+3:19 `name` is not defined — nothing in scope declares it, and no `use` brings it
+  help: declare `name`, or `use` the module that exports it
+3:33 `age` is not defined — nothing in scope declares it, and no `use` brings it
   help: declare `age`, or `use` the module that exports it
-line 3: the field `name` is given no value, and it has no default
+3:12 the field `name` is given no value, and it has no default
   help: give `name` a value here, or a default where its type declares it
-line 3: the field `age` is given no value, and it has no default
+3:12 the field `age` is given no value, and it has no default
   help: give `age` a value here, or a default where its type declares it
 ```
+
+Why it stays so: four words of one mistake, and none says that a field is written `name: "Ann"`
 
 ### method in type
 
@@ -621,660 +361,11 @@ println("hi")
 Avra says:
 
 ```text
-line 4: expected ":"
-line 5: error[block.unbegun]: no statement begins with this, and the line before does not go on here
-  help: take it out, open what it closes, or end the line before in its operator: which is meant, nothing here says
+4:5 expected ":"
+  help: none
 ```
 
-### this word
-
-```text
-type User = { name: string }
-
-impl User {
-    fn shown() -> string { this.name }
-}
-
-println(User { name: "Ann" }.shown())
-```
-
-Avra says:
-
-```text
-line 4: `this` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `this`, or `use` the module that exports it
-```
-
-### bare field in method
-
-```text
-type User = { name: string }
-
-impl User {
-    fn shown() -> string { name }
-}
-
-println(User { name: "Ann" }.shown())
-```
-
-Avra says:
-
-```text
-line 4: `name` is not defined — nothing in scope declares it, and no `use` brings it
-  help: bring it: `use @std.meta.{name}`
-```
-
-### colon answer
-
-```text
-fn twice(n: int): int {
-    n * 2
-}
-
-println("${twice(2)}")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-line 5: error[str_lit.unshown_nothing]: `void` cannot stand in a string's hole — it is no value, and a hole shows one
-  help: call it on a line of its own, or let it answer what the text is to say
-```
-
-### function word
-
-```text
-function twice(n: int) -> int {
-    n * 2
-}
-
-println("${twice(2)}")
-```
-
-Avra says:
-
-```text
-line 3: expected "by"
-```
-
-### def word
-
-```text
-def twice(n):
-    return n * 2
-
-println("${twice(2)}")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-```
-
-### go func
-
-```text
-func twice(n int) int {
-    return n * 2
-}
-
-println("${twice(2)}")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-```
-
-### ts type names
-
-```text
-fn twice(n: number) -> number { n * 2 }
-
-println("${twice(2)}")
-```
-
-Avra says:
-
-```text
-line 1: `number` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `number`, or `use` the module that exports it
-line 1: error[operators.operand]: `*` takes `int` or `float`, and this is `number`
-  help: work on a number the value holds, or give the type a method that says what this means
-```
-
-### py type names
-
-```text
-fn shout(s: str) -> str { s }
-
-println(shout("a"))
-```
-
-Avra says:
-
-```text
-line 1: `str` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `str`, or `use` the module that exports it
-```
-
-### array type
-
-```text
-fn total(ns: int[]) -> int { ns.length }
-
-println("${total([1])}")
-```
-
-Avra says:
-
-```text
-line 1: expected ")"
-line 1: error[member.absent]: `int` has no member `length`
-  help: `int` has `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_shl`, `checked_add`, `checked_sub` and 3 more
-line 3: this is a `List` whose parts are not known yet, and `int` is wanted here — the two cannot be one
-  help: convert the value to `int`, or want a `List` whose parts are not known yet here
-```
-
-### elif word
-
-```text
-let n = 2
-if n == 1 {
-    println("one")
-} elif n == 2 {
-    println("two")
-}
-```
-
-Avra says:
-
-```text
-line 4: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-```
-
-### else next line
-
-```text
-let n = 2
-if n == 1 {
-    println("one")
-}
-else {
-    println("two")
-}
-```
-
-Avra says:
-
-```text
-line 5: error[branches.else_alone]: an `else` follows the block of the `if` it answers, and none ends here
-  help: write its `if` before it, `if test { … } else { … }`: what it tests, nothing here says
-```
-
-### and or words
-
-```text
-let n = 2
-if n > 1 and n < 5 {
-    println("in")
-}
-```
-
-Avra says:
-
-```text
-line 2: expected "{"
-line 4: expected "}"
-line 2: this is called, and it is `int` — only a fn is called
-  help: name a fn here, or read the value without `(…)`
-```
-
-### not word
-
-```text
-let on = false
-if not on { println("off") }
-```
-
-Avra says:
-
-```text
-line 2: `not` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `not`, or `use` the module that exports it
-line 1: error[bindings.unread]: nothing reads `on`
-  help: take the line out; where only the work of what cannot fail is wanted, write `let _ = …`, or name it `_on`, which says that nothing reads it
-```
-
-### ternary
-
-```text
-let n = 2
-let word = n > 1 ? "many" : "one"
-println(word)
-```
-
-Avra says:
-
-```text
-line 2: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-line 2: `?` carries on what a nullable or a `Result` holds, and this is `int`
-  help: drop the `?` — only a nullable or a `Result` carries on
-line 2: error[failures.handed_nowhere]: `?` leaves the body it stands in, and this one stands in none
-  help: take the failure here with `catch`, or the absence with `??`; or write this in a fn that answers it
-line 3: error[closures.unfit_argument]: `println` takes `string` for `line`, and this is `bool`
-  help: hand `println` a value of `string`, or convert this one
-```
-
-### parse number
-
-```text
-let n = int("42")
-println("${n + 1}")
-```
-
-Avra says:
-
-```text
-line 1: error[type_expr.called]: `int` is a type, and only a type that stands over another is called
-  help: write a value of `int` as its own literal, or take what a fn answers
-```
-
-### match fat arrow
-
-```text
-enum Shape { Round, Square }
-
-fn told(s: Shape) -> string {
-    match s {
-        Shape.Round => "round",
-        Shape.Square => "square",
-    }
-}
-
-println(told(Shape.Round))
-```
-
-Avra says:
-
-```text
-line 5: expected ":"
-line 8: error[block.unbegun]: no statement begins with this, and the line before does not go on here
-  help: take it out, open what it closes, or end the line before in its operator: which is meant, nothing here says
-```
-
-### switch case
-
-```text
-let n = 2
-switch n {
-    case 1: println("one")
-    default: println("other")
-}
-```
-
-Avra says:
-
-```text
-line 5: expected "by"
-```
-
-### name typo
-
-```text
-let message = "hi"
-println(mesage)
-```
-
-Avra says:
-
-```text
-line 2: `mesage` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `mesage`, or `use` the module that exports it
-line 1: error[bindings.unread]: nothing reads `message`
-  help: take the line out; where only the work of what cannot fail is wanted, write `let _ = …`, or name it `_message`, which says that nothing reads it
-```
-
-### len call
-
-```text
-let names = ["a"]
-println("${len(names)}")
-```
-
-Avra says:
-
-```text
-line 2: `len` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `len`, or `use` the module that exports it
-```
-
-### append method
-
-```text
-mut names = ["a"]
-names.append("b")
-println(names.join(","))
-```
-
-Avra says:
-
-```text
-line 2: error[member.absent]: `List<string>` has no member `append`
-  help: `List<string>` has `map`, `filter`, `filter_map`, `flat_map`, `take`, `drop` and 36 more
-```
-
-### to string
-
-```text
-let n = 2
-println(n.toString())
-```
-
-Avra says:
-
-```text
-line 2: error[member.absent]: `int` has no member `toString`
-  help: `int` has `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_shl`, `checked_add`, `checked_sub` and 3 more
-```
-
-### arrow lambda
-
-```text
-let twice = [1, 2].map(n => n * 2)
-println("${twice.length}")
-```
-
-Avra says:
-
-```text
-line 1: expected ":"
-line 2: error[member.absent]: `bool` has no member `length`
-  help: `bool` has no member
-```
-
-### rust closure
-
-```text
-let twice = [1, 2].map(|n| n * 2)
-println("${twice.length}")
-```
-
-Avra says:
-
-```text
-line 1: expected ")"
-line 2: error[member.absent]: `int` has no member `length`
-  help: `int` has `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_shl`, `checked_add`, `checked_sub` and 3 more
-```
-
-### c for
-
-```text
-for (let i = 0; i < 3; i++) {
-    println("${i}")
-}
-```
-
-Avra says:
-
-```text
-line 1: expected a name
-```
-
-### py range
-
-```text
-for i in range(3) {
-    println("${i}")
-}
-```
-
-Avra says:
-
-```text
-line 1: `range` is not defined — nothing in scope declares it, and no `use` brings it
-  help: bring it: `use @std.validate.{range}`
-```
-
-### js for of
-
-```text
-for (n of [1, 2]) {
-    println("${n}")
-}
-```
-
-Avra says:
-
-```text
-line 1: expected a name
-```
-
-### hash comment
-
-```text
-# says hi
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[block.unbegun]: no statement begins with this, and the line before does not go on here
-  help: take it out, open what it closes, or end the line before in its operator: which is meant, nothing here says
-```
-
-### block comment
-
-```text
-/* says hi */
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[block.unbegun]: no statement begins with this, and the line before does not go on here
-  help: take it out, open what it closes, or end the line before in its operator: which is meant, nothing here says
-```
-
-### rust macro
-
-```text
-println!("hi")
-```
-
-Avra says:
-
-```text
-line 1: this is `fn(string)`, and a nullable value is wanted here — the two cannot be one
-  help: convert the value to a nullable value, or want `fn(string)` here
-```
-
-### test js
-
-```text
-test "adds" {
-    1 + 1 == 2
-}
-```
-
-Avra says:
-
-```text
-line 1: `test` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `test`, or `use` the module that exports it
-```
-
-### test assert
-
-```text
-fn add(a: int, b: int) -> int { a + b }
-
-spec "add" {
-    given "two numbers" {
-        then "it adds" { assert add(1, 2) == 3 }
-    }
-}
-```
-
-Avra says:
-
-```text
-line 5: `assert` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `assert`, or `use` the module that exports it
-line 3: error[specs.unrun]: nothing runs this `spec` — a `spec` runs at the top level of a `*_spec.av` file of `tests/`, and nowhere else
-  help: write it at the top level of a `*_spec.av` file of `tests/`
-```
-
-## Nearly
-
-### slash use
-
-```text
-use @std/io.{read_text}
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-line 1: `@std` is one word, and a package is named by its scope and its name: `@scope.name`
-  help: name the package as its manifest does, its scope first — `use @std.text.{from_codepoint}`
-```
-
-### use wrong module
-
-```text
-use @std.fs.{read_text}
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: no package `@std.fs` stands here
-  help: a `use` names a package by the name its manifest gives it
-```
-
-### use wrong name
-
-```text
-use @std.io.{read_file}
-
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: error[imports.no_name]: `@std.io` declares no `read_file`
-  help: a `use` takes a name its module declares
-```
-
-### not imported
-
-```text
-let text = read_text("a.txt")
-println("hi")
-```
-
-Avra says:
-
-```text
-line 1: `read_text` is not defined — nothing in scope declares it, and no `use` brings it
-  help: bring it: `use @std.io.{read_text}` or `use @std.validate.{read_text}`
-line 1: error[bindings.unread]: nothing reads `text`
-  help: take the line out; where only the work of what cannot fail is wanted, write `let _ = …`, or name it `_text`, which says that nothing reads it
-```
-
-### py no let
-
-```text
-total = 0
-println("${total}")
-```
-
-Avra says:
-
-```text
-line 1: `total` is not defined — nothing in scope declares it, and no `use` brings it
-  help: declare `total`, or `use` the module that exports it
-```
-
-### truthy null
-
-```text
-let name: string? = "Ann"
-if name {
-    println(name)
-}
-```
-
-Avra says:
-
-```text
-line 3: error[closures.unfit_argument]: `println` takes `string` for `line`, and this is `string?`
-  help: answer its absence first — `x ?? …`, `x!`, or read it where `if x != null { … }` found it
-line 2: this is `string?`, and `bool` is wanted here — the two cannot be one
-  help: answer its absence first — `x ?? …`, `x!`, or read it where `if x != null { … }` found it
-```
-
-### print int
-
-```text
-println(42)
-```
-
-Avra says:
-
-```text
-line 1: error[closures.unfit_argument]: `println` takes `string` for `line`, and this is `int`
-  help: hand `println` a value of `string`, or convert this one
-```
-
-### print list
-
-```text
-let names = ["a", "b"]
-println("${names}")
-```
-
-Avra says:
-
-```text
-line 2: error[str_lit.unshown_shape]: `List<…>` cannot stand in a string's hole — a hole shows text, a number, a truth or a value whose type has `Show`
-  help: show what it holds: one that may be absent by `x ?? …`, a list by its parts' texts, joined
-```
-
-### spawn text
-
-```text
-fn load() -> string { "x" }
-
-let t = spawn load()
-println(t)
-```
-
-Avra says:
-
-```text
-line 4: error[closures.unfit_argument]: `println` takes `string` for `line`, and this is a `Task` whose parts are not known yet
-  help: hand `println` a value of `string`, or convert this one
-```
+Why it stays so: it does not say that a method stands in an `impl User { … }`
 
 ### self param
 
@@ -1291,10 +382,11 @@ println(User { name: "Ann" }.shout())
 Avra says:
 
 ```text
-line 4: `self` is one of the language's own words, and cannot stand as a name
-line 4: error[member.absent]: `string` has no member `upper`
-  help: `string` has `contains`, `starts_with`, `ends_with`, `strip_suffix`, `strip_prefix`, `index_of` and 9 more
+4:14 `self` is one of the language's own words, and cannot stand as a name
+  help: none
 ```
+
+Why it stays so: it does not say that a method takes `self` without naming it
 
 ### forgot answer
 
@@ -1309,9 +401,11 @@ println("${twice(2)}")
 Avra says:
 
 ```text
-line 1: this is `void`, and `int` is wanted here — the two cannot be one
+1:25 this is `void`, and `int` is wanted here — the two cannot be one
   help: convert the value to `int`, or want `void` here
 ```
+
+Why it stays so: it does not say that the last statement is the answer, and that a `let` is none
 
 ### no answer type
 
@@ -1326,11 +420,13 @@ println("${twice(2)}")
 Avra says:
 
 ```text
-line 2: error[block.value_unanswered]: a fn that declares no answer answers nothing, and this `int` would be dropped: `twice` declares none
+2:12 [block.value_unanswered] a fn that declares no answer answers nothing, and this `int` would be dropped: `twice` declares none
   help: declare it — `-> int` — or drop it where it is read: `let _ = …`
-line 5: error[str_lit.unshown_nothing]: `void` cannot stand in a string's hole — it is no value, and a hole shows one
+5:12 [str_lit.unshown_nothing] `void` cannot stand in a string's hole — it is no value, and a hole shows one
   help: call it on a line of its own, or let it answer what the text is to say
 ```
+
+Why it stays so: a second word where the fn is read, of what its missing answer makes there
 
 ### no answer type tail
 
@@ -1345,11 +441,13 @@ println("${twice(2)}")
 Avra says:
 
 ```text
-line 2: error[block.value_unanswered]: a fn that declares no answer answers nothing, and this `int` would be dropped: `twice` declares none
+2:5 [block.value_unanswered] a fn that declares no answer answers nothing, and this `int` would be dropped: `twice` declares none
   help: declare it — `-> int` — or drop it where it is read: `let _ = …`
-line 5: error[str_lit.unshown_nothing]: `void` cannot stand in a string's hole — it is no value, and a hole shows one
+5:12 [str_lit.unshown_nothing] `void` cannot stand in a string's hole — it is no value, and a hole shows one
   help: call it on a line of its own, or let it answer what the text is to say
 ```
+
+Why it stays so: a second word where the fn is read, of what its missing answer makes there
 
 ### if no else
 
@@ -1364,9 +462,70 @@ println(sign(2))
 Avra says:
 
 ```text
-line 1: this is `void`, and `string` is wanted here — the two cannot be one
+1:27 this is `void`, and `string` is wanted here — the two cannot be one
   help: convert the value to `string`, or want `void` here
 ```
+
+Why it stays so: it does not say to write the `else`
+
+### ts type names
+
+```text
+fn twice(n: number) -> number { n * 2 }
+
+println("${twice(2)}")
+```
+
+Avra says:
+
+```text
+1:13 [declarations.foreign_word] `number` is no word of Avra, and nothing in scope declares it
+  help: write `int`
+1:33 [operators.operand] `*` takes `int` or `float`, and this is `number`
+  help: work on a number the value holds, or give the type a method that says what this means
+```
+
+Why it stays so: a second word where the parameter is read, of the type that is none
+
+### rust type names
+
+```text
+fn twice(n: i32) -> i32 { n * 2 }
+
+println("${twice(2)}")
+```
+
+Avra says:
+
+```text
+1:13 [externs.width] `i32` is a width of C's, and stands only as an `extern fn`'s seat or its answer
+  help: write `int`
+1:21 [externs.width] `i32` is a width of C's, and stands only as an `extern fn`'s seat or its answer
+  help: write `int`
+```
+
+Why it stays so: each `i32` is told where it stands
+
+### semicolons
+
+```text
+let a = 1;
+let b = 2;
+println("${a + b}");
+```
+
+Avra says:
+
+```text
+1:10 [block.semicolon] a statement ends where its line does, with no `;`
+  help: take the `;` out, and begin what follows it on a line of its own
+2:10 [block.semicolon] a statement ends where its line does, with no `;`
+  help: take the `;` out, and begin what follows it on a line of its own
+3:20 [block.semicolon] a statement ends where its line does, with no `;`
+  help: take the `;` out, and begin what follows it on a line of its own
+```
+
+Why it stays so: each `;` is a mistake of its own, told where it stands
 
 ### leading dot
 
@@ -1381,25 +540,11 @@ println(shown)
 Avra says:
 
 ```text
-line 3: error[member.absent]: `string` has no member `upper`
+3:12 [member.absent] `string` has no member `upper`
   help: `string` has `contains`, `starts_with`, `ends_with`, `strip_suffix`, `strip_prefix`, `index_of` and 9 more
 ```
 
-### triple equals
-
-```text
-let n = 2
-if n === 2 { println("two") }
-```
-
-Avra says:
-
-```text
-line 2: error[operators.third_equals]: `==` and `!=` compare by value, and neither takes another `=`
-  help: take the third `=` out
-line 2: this is called, and it is `int` — only a fn is called
-  help: name a fn here, or read the value without `(…)`
-```
+Why it stays so: it does not say that a text has no method that changes the case of its letters
 
 ### int and float
 
@@ -1412,9 +557,11 @@ println("${price * count}")
 Avra says:
 
 ```text
-line 3: this is `int`, and `float` is wanted here — the two cannot be one
+3:20 this is `int`, and `float` is wanted here — the two cannot be one
   help: convert the value to `float`, or want `int` here
 ```
+
+Why it stays so: it does not say how an `int` becomes a `float`
 
 ### int division
 
@@ -1427,9 +574,27 @@ println("${ratio}")
 Avra says:
 
 ```text
-line 2: this is `int`, and `float` is wanted here — the two cannot be one
+2:12 this is `int`, and `float` is wanted here — the two cannot be one
   help: convert the value to `float`, or want `int` here
 ```
+
+Why it stays so: it does not say how an `int` becomes a `float`
+
+### parse number
+
+```text
+let n = int("42")
+println("${n + 1}")
+```
+
+Avra says:
+
+```text
+1:12 [type_expr.called] `int` is a type, and only a type that stands over another is called
+  help: write a value of `int` as its own literal, or take what a fn answers
+```
+
+Why it stays so: it does not say that `parse_int` reads a number of a text
 
 ### named arg equals
 
@@ -1442,46 +607,109 @@ greet("Ann", word="yo")
 Avra says:
 
 ```text
-line 3: expected ":"
+3:14 expected ":"
+  help: none
 ```
 
-### wrong arg type
+Why it stays so: it does not say that an argument is named `name: "Ann"`
+
+### append method
 
 ```text
-fn twice(n: int) -> int { n * 2 }
-
-println("${twice("2")}")
+mut names = ["a"]
+names.append("b")
+println(names.join(","))
 ```
 
 Avra says:
 
 ```text
-line 3: error[closures.unfit_argument]: `twice` takes `int` for `n`, and this is `string`
-  help: hand `twice` a value of `int`, or convert this one
+2:6 [member.absent] `List<string>` has no member `append`
+  help: `List<string>` has `map`, `filter`, `filter_map`, `flat_map`, `take`, `drop` and 36 more
 ```
 
-### rust variant
+Why it stays so: it does not say that `push` is the method: six names are listed, and that is none of them
+
+### to string
 
 ```text
-enum Shape { Round, Square }
-
-let s = Shape::Round
-println("ok")
+let n = 2
+println(n.toString())
 ```
 
 Avra says:
 
 ```text
-line 3: error[block.same_line]: this stands past where its statement ended
-  help: begin it on a line of its own, or take it out: which is meant, nothing here says
-line 3: error[type_expr.no_value]: `Shape` is a type, and a value is wanted here
-  help: name a variant of it: `Shape.Round`
+2:10 [member.absent] `int` has no member `toString`
+  help: `int` has `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_shl`, `checked_add`, `checked_sub` and 3 more
 ```
+
+Why it stays so: it does not say that a number is shown in a text's hole: `"${n}"`
+
+### rust macro
+
+```text
+println!("hi")
+```
+
+Avra says:
+
+```text
+1:8 this is `fn(string)`, and a nullable value is wanted here — the two cannot be one
+  help: convert the value to a nullable value, or want `fn(string)` here
+```
+
+Why it stays so: it does not say that `println("hi")` is written with no `!`
+
+### test js
+
+```text
+test "adds" {
+    1 + 1 == 2
+}
+```
+
+Avra says:
+
+```text
+1:1 `test` is not defined — nothing in scope declares it, and no `use` brings it
+  help: declare `test`, or `use` the module that exports it
+```
+
+Why it stays so: it does not say to write a `spec`
+
+### test assert
+
+```text
+fn add(a: int, b: int) -> int { a + b }
+
+spec "add" {
+    given "two numbers" {
+        then "it adds" { assert add(1, 2) == 3 }
+    }
+}
+```
+
+Avra says:
+
+```text
+5:26 `assert` is not defined — nothing in scope declares it, and no `use` brings it
+  help: declare `assert`, or `use` the module that exports it
+3:1 [specs.unrun] nothing runs this `spec` — a `spec` runs at the top level of a `*_spec.av` file of `tests/`, and nowhere else
+  help: write it at the top level of a `*_spec.av` file of `tests/`
+```
+
+Why it stays so: two words, and neither says that a `then` ends in the truth it holds, with no `assert`
 
 ### manifest path
 
 ```text
---- toml
+println("hi")
+```
+
+Its `avra.toml`:
+
+```text
 [package]
 name = "manifest_path"
 version = "0.1.0"
@@ -1489,42 +717,101 @@ version = "0.1.0"
 [bin]
 name = "manifest_path"
 path = "src/app.av"
----
-println("hi")
 ```
 
 Avra says:
 
 ```text
-line 1: error[declarations.statement_apart]: a module file holds declarations, and only the entry `src/app.av` runs statements
+1:1 [declarations.statement_apart] a module file holds declarations, and only the entry `src/app.av` runs statements
   help: move it into a `fn`, or into the entry
 ```
 
-### manifest dep
+Why it stays so: it does not say that the manifest's `path` names no file
+
+## Told once, with what to do
+
+### py import
 
 ```text
---- toml
-[package]
-name = "manifest_dep"
-version = "0.1.0"
+import json
 
-[bin]
-name = "manifest_dep"
-path = "src/main.av"
-
-[dependencies]
-left-pad = "1.0"
----
 println("hi")
 ```
 
 Avra says:
 
 ```text
-  help: write `"left-pad" = { path = "…" }`
+1:1 [declarations.foreign_word] `import` is no word of Avra, and nothing in scope declares it
+  help: write `use @std.io.{read_text}`
 ```
 
-## Would know what to type next
+### py from import
+
+```text
+from std.io import read_text
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `from` is another language's, and Avra reads none here
+  help: write `use @std.io.{read_text}`
+```
+
+### js import
+
+```text
+import { read_text } from "std/io"
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `import` is another language's, and Avra reads none here
+  help: write `use @std.io.{read_text}`
+```
+
+### slash use
+
+```text
+use @std/io.{read_text}
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:9 [declarations.foreign_mark] `/` is another language's, and Avra reads none here
+  help: write `use @std.io.{read_text}`
+```
+
+### rust use
+
+```text
+use std::io::{read_text}
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:8 [declarations.foreign_mark] `::` is another language's, and Avra reads none here
+  help: write `use @std.io.{read_text}`
+```
+
+What the help leads to:
+
+```text
+use @std.io.{read_text}
+
+println(read_text("a.txt") ?? "none")
+```
 
 ### js let reassign
 
@@ -1539,8 +826,89 @@ println("${total}")
 Avra says:
 
 ```text
-line 3: a write lands in a `mut` binding's cell, and this target names none
+3:5 a write lands in a `mut` binding's cell, and this target names none
   help: declare the binding `mut`, or write through a path that names one
+```
+
+### js const var
+
+```text
+var count = 1
+println("${count}")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_word] `var` is no word of Avra, and nothing in scope declares it
+  help: write `mut count = 1`
+```
+
+### rust let mut
+
+```text
+let mut count = 1
+count = count + 1
+println("${count}")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `let mut` is another language's, and Avra reads none here
+  help: write `mut count = 1`
+```
+
+What the help leads to:
+
+```text
+mut count = 1
+count = count + 1
+println("${count}")
+```
+
+### go short decl
+
+```text
+count := 1
+println("${count}")
+```
+
+Avra says:
+
+```text
+1:7 [declarations.foreign_mark] `:=` is another language's, and Avra reads none here
+  help: write `let total = 1`
+```
+
+### plus equals
+
+```text
+mut count = 1
+count += 1
+println("${count}")
+```
+
+Avra says:
+
+```text
+2:7 [declarations.foreign_mark] `+=` is another language's, and Avra reads none here
+  help: write `count = count + 1`
+```
+
+### increment
+
+```text
+mut count = 1
+count++
+println("${count}")
+```
+
+Avra says:
+
+```text
+2:6 [declarations.foreign_mark] `++` is another language's, and Avra reads none here
+  help: write `count = count + 1`
 ```
 
 ### push on let
@@ -1554,7 +922,7 @@ println(names.join(","))
 Avra says:
 
 ```text
-line 2: `names` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may
+2:6 `names` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may
   help: declare the binding `mut`, or write a new value of your own
 ```
 
@@ -1573,7 +941,7 @@ println(all.join(","))
 Avra says:
 
 ```text
-line 2: `names` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may
+2:10 `names` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may
   help: declare the binding `mut`, or write a new value of your own
 ```
 
@@ -1592,7 +960,7 @@ println("length ${word.length}")
 Avra says:
 
 ```text
-line 7: error[nullable.member]: `string?` may be absent, and a value that may be absent has no member `length`
+7:23 [nullable.member] `string?` may be absent, and a value that may be absent has no member `length`
   help: reach through the absence with `?.length`, answer it first with `??`, or name what is there: `let v? = … else { … }`
 ```
 
@@ -1608,8 +976,76 @@ greet(names.get("a"))
 Avra says:
 
 ```text
-line 4: error[closures.unfit_argument]: `greet` takes `string` for `name`, and this is `string?`
+4:7 [closures.unfit_argument] `greet` takes `string` for `name`, and this is `string?`
   help: answer its absence first — `x ?? …`, `x!`, or read it where `if x != null { … }` found it
+```
+
+### undefined nil
+
+```text
+fn find(id: int) -> string? {
+    if id == 1 { return "Ann" }
+    return None
+}
+
+println(find(1) ?? "nobody")
+```
+
+Avra says:
+
+```text
+3:12 [declarations.foreign_word] `None` is no word of Avra, and nothing in scope declares it
+  help: write `null`
+```
+
+### truthy
+
+```text
+let names = ["a"]
+if names.length {
+    println("some")
+}
+```
+
+Avra says:
+
+```text
+2:4 [branches.test_untrue] a test is a `bool`, and `names.length` is `int`: no other value is read as true or false
+  help: write `names.length != 0`
+```
+
+What the help leads to:
+
+```text
+let names = ["a"]
+if names.length != 0 {
+    println("some")
+}
+```
+
+### truthy null
+
+```text
+let name: string? = "Ann"
+if name {
+    println(name)
+}
+```
+
+Avra says:
+
+```text
+2:4 [branches.test_untrue] a test is a `bool`, and `name` is `string?`: no other value is read as true or false
+  help: write `name != null`
+```
+
+What the help leads to:
+
+```text
+let name: string? = "Ann"
+if name != null {
+    println(name)
+}
 ```
 
 ### map one name
@@ -1624,8 +1060,143 @@ for name in ages {
 Avra says:
 
 ```text
-line 2: a map walks as key and value — `for k, v in m` binds both
+2:13 a map walks as key and value — `for k, v in m` binds both
   help: name the key and the value: `for k, v in m { … }`
+```
+
+### map tuple
+
+```text
+let ages = {"Ann": 31, "Bob": 25}
+for (name, age) in ages {
+    println("${name} ${age}")
+}
+```
+
+Avra says:
+
+```text
+2:1 [declarations.foreign_mark] `for (` is another language's, and Avra reads none here
+  help: write `for i in 0..3 { println("${i}") }`
+```
+
+### map index
+
+```text
+let ages = {"Ann": 31}
+println("${ages["Ann"]}")
+```
+
+Avra says:
+
+```text
+2:16 [maps.indexed] `[…]` reads a list by a place in it, and `ages` is `Map<string, int>`
+  help: write `ages.get("Ann") ?? …`, past the `??` what it is where the map holds no such key
+```
+
+What the help leads to:
+
+```text
+let ages = {"Ann": 31}
+println("${ages.get("Ann") ?? 0}")
+```
+
+### map index write
+
+```text
+mut ages = {"Ann": 31}
+ages["Bob"] = 25
+println("${ages.length}")
+```
+
+Avra says:
+
+```text
+2:5 [maps.indexed] `[…]` reads a list by a place in it, and `ages` is `Map<string, int>`
+  help: write `ages.set("Bob", 25)`
+```
+
+What the help leads to:
+
+```text
+mut ages = {"Ann": 31}
+ages.set("Bob", 25)
+println("${ages.length}")
+```
+
+### text plus int
+
+```text
+let age = 31
+println("age: " + age)
+```
+
+Avra says:
+
+```text
+2:19 [operators.text_unjoined] `+` joins a text to a text, and `age` is `int`
+  help: write `"age: ${age}"`
+```
+
+What the help leads to:
+
+```text
+let age = 31
+println("age: ${age}")
+```
+
+### print word
+
+```text
+print("hello")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_word] `print` is no word of Avra, and nothing in scope declares it
+  help: write `println("hello")`
+```
+
+### console log
+
+```text
+console.log("hello")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_word] `console` is no word of Avra, and nothing in scope declares it
+  help: write `println("hello")`
+```
+
+### js template
+
+```text
+let name = "Ann"
+println(`hi ${name}`)
+```
+
+Avra says:
+
+```text
+2:9 [declarations.foreign_mark] ``` is another language's, and Avra reads none here
+  help: write `"hi ${name}"`
+```
+
+### single quotes
+
+```text
+let name = 'Ann'
+println(name)
+```
+
+Avra says:
+
+```text
+1:12 [declarations.foreign_mark] `'` is another language's, and Avra reads none here
+  help: write `"Ann"`
 ```
 
 ### unused result
@@ -1643,8 +1214,55 @@ println("saved")
 Avra says:
 
 ```text
-line 6: error[block.failure_dropped]: a `Result<int, string>` is read, never dropped: where it failed, nobody is told
+6:1 [block.failure_dropped] a `Result<int, string>` is read, never dropped: where it failed, nobody is told
   help: hand the failure on with `?`, answer it with `catch`, or read both sides with `match`
+```
+
+### throw error
+
+```text
+fn half(n: int) -> int {
+    if n < 0 { throw "negative" }
+    n / 2
+}
+
+println("${half(4)}")
+```
+
+Avra says:
+
+```text
+2:16 [declarations.foreign_word] `throw` is no word of Avra, and nothing in scope declares it
+  help: write `fail "why"`
+```
+
+### fail plain
+
+```text
+fn half(n: int) -> int {
+    if n < 0 { fail "negative" }
+    n / 2
+}
+
+println("${half(4)}")
+```
+
+Avra says:
+
+```text
+2:16 [failures.fail_unanswered] `fail` hands a failure to who called, so it stands in a fn that answers a `Result`, and this one answers `int`
+  help: write the fn's answer as `-> Result<int, string>`
+```
+
+What the help leads to:
+
+```text
+fn half(n: int) -> Result<int, string> {
+    if n < 0 { fail "negative" }
+    n / 2
+}
+
+println("${half(4) catch 0}")
 ```
 
 ### question at plain
@@ -1663,8 +1281,74 @@ println(shown())
 Avra says:
 
 ```text
-line 3: `?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `string`
+3:15 `?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `string`
   help: answer a `Result` or a nullable, or take the failure here with `catch` or `??`
+```
+
+### js async fn
+
+```text
+async fn load() -> string { "x" }
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `async` is another language's, and Avra reads none here
+  help: write `fn twice(n: int) -> int { n * 2 }`
+```
+
+### py class
+
+```text
+class User {
+    name: string
+}
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_word] `class` is no word of Avra, and nothing in scope declares it
+  help: write `type User = { name: string }`
+```
+
+### rust struct
+
+```text
+struct User {
+    name: string
+}
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_word] `struct` is no word of Avra, and nothing in scope declares it
+  help: write `type User = { name: string }`
+```
+
+### ts interface
+
+```text
+interface User {
+    name: string
+}
+
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_word] `interface` is no word of Avra, and nothing in scope declares it
+  help: write `type User = { name: string }`
 ```
 
 ### type no equals
@@ -1680,8 +1364,24 @@ println("hi")
 Avra says:
 
 ```text
-line 1: error[records.no_equals]: a type's name is followed by `=`, then its shape
+1:6 [records.no_equals] a type's name is followed by `=`, then its shape
   help: write the `=`: `type Name = { … }`
+```
+
+### new call
+
+```text
+type User = { name: string, age: int }
+
+let user = new User("Ann", 31)
+println(user.name)
+```
+
+Avra says:
+
+```text
+3:12 [declarations.foreign_word] `new` is no word of Avra, and nothing in scope declares it
+  help: write `User { name: "Ann" }`
 ```
 
 ### constructor call
@@ -1696,7 +1396,7 @@ println(user.name)
 Avra says:
 
 ```text
-line 3: error[type_expr.called]: `User` is a type, and only a type that stands over another is called
+3:16 [type_expr.called] `User` is a type, and only a type that stands over another is called
   help: make one: `User { … }`
 ```
 
@@ -1712,7 +1412,7 @@ println(user.name)
 Avra says:
 
 ```text
-line 3: error[type_expr.called]: `User` is a type, and only a type that stands over another is called
+3:16 [type_expr.called] `User` is a type, and only a type that stands over another is called
   help: make one: `User { … }`
 ```
 
@@ -1728,7 +1428,7 @@ println(user.name)
 Avra says:
 
 ```text
-line 3: the field `age` is given no value, and it has no default
+3:12 the field `age` is given no value, and it has no default
   help: give `age` a value here, or a default where its type declares it
 ```
 
@@ -1744,7 +1444,7 @@ println(user.nmae)
 Avra says:
 
 ```text
-line 4: error[member.absent]: `User` has no member `nmae`
+4:13 [member.absent] `User` has no member `nmae`
   help: `User` has `name`, `age`
 ```
 
@@ -1760,8 +1460,46 @@ println(user.name)
 Avra says:
 
 ```text
-line 3: `User` declares no field `nam`
+3:19 `User` declares no field `nam`
   help: write a field `User` declares: `name`, `age`
+```
+
+### this word
+
+```text
+type User = { name: string }
+
+impl User {
+    fn shown() -> string { this.name }
+}
+
+println(User { name: "Ann" }.shown())
+```
+
+Avra says:
+
+```text
+4:28 [declarations.foreign_word] `this` is no word of Avra, and nothing in scope declares it
+  help: write `self`
+```
+
+### bare field in method
+
+```text
+type User = { name: string }
+
+impl User {
+    fn shown() -> string { name }
+}
+
+println(User { name: "Ann" }.shown())
+```
+
+Avra says:
+
+```text
+4:28 [declarations.member_bare] `name` is a field of `User`, and a method reads it through `self`
+  help: write `self.name`
 ```
 
 ### write self unmarked
@@ -1781,14 +1519,16 @@ println("${c.n}")
 Avra says:
 
 ```text
-line 4: `bump` writes `self`, and only a `mut fn` writes its receiver
+4:17 `bump` writes `self`, and only a `mut fn` writes its receiver
   help: declare it `mut fn bump`
 ```
 
-### rust type names
+### colon answer
 
 ```text
-fn twice(n: i32) -> i32 { n * 2 }
+fn twice(n: int): int {
+    n * 2
+}
 
 println("${twice(2)}")
 ```
@@ -1796,46 +1536,242 @@ println("${twice(2)}")
 Avra says:
 
 ```text
-line 1: error[externs.width]: `i32` is a width of C's, and stands only as an `extern fn`'s seat or its answer
-  help: write `int`
-line 1: error[externs.width]: `i32` is a width of C's, and stands only as an `extern fn`'s seat or its answer
-  help: write `int`
+1:17 [declarations.foreign_mark] `:` is another language's, and Avra reads none here
+  help: write `-> int`
 ```
 
-### semicolons
+### function word
 
 ```text
-let a = 1;
-let b = 2;
-println("${a + b}");
+function twice(n: int) -> int {
+    n * 2
+}
+
+println("${twice(2)}")
 ```
 
 Avra says:
 
 ```text
-line 1: error[block.semicolon]: a statement ends where its line does, with no `;`
-  help: take the `;` out, and begin what follows it on a line of its own
-line 2: error[block.semicolon]: a statement ends where its line does, with no `;`
-  help: take the `;` out, and begin what follows it on a line of its own
-line 3: error[block.semicolon]: a statement ends where its line does, with no `;`
-  help: take the `;` out, and begin what follows it on a line of its own
+1:1 [declarations.foreign_mark] `function` is another language's, and Avra reads none here
+  help: write `fn twice(n: int) -> int { n * 2 }`
 ```
 
-### leading and
+What the help leads to:
 
 ```text
-let a = 1
-let b = 2
-if a == 1
-    && b == 2 {
-    println("both")
+fn twice(n: int) -> int { n * 2 }
+
+println("${twice(2)}")
+```
+
+### def word
+
+```text
+def twice(n):
+    return n * 2
+
+println("${twice(2)}")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `def` is another language's, and Avra reads none here
+  help: write `fn twice(n: int) -> int { n * 2 }`
+```
+
+### go func
+
+```text
+func twice(n int) int {
+    return n * 2
+}
+
+println("${twice(2)}")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `func` is another language's, and Avra reads none here
+  help: write `fn twice(n: int) -> int { n * 2 }`
+```
+
+### untyped param
+
+```text
+fn twice(n) -> int { n * 2 }
+
+println("${twice(2)}")
+```
+
+Avra says:
+
+```text
+1:10 [declarations.seat_untyped] `n` of `twice` names no type, and a fn says what it takes
+  help: write its type after it: `n: int`, or `fn twice<T>(n: T)` where any will do
+```
+
+### py type names
+
+```text
+fn shout(s: str) -> str { s }
+
+println(shout("a"))
+```
+
+Avra says:
+
+```text
+1:13 [declarations.foreign_word] `str` is no word of Avra, and nothing in scope declares it
+  help: write `string`
+```
+
+### array type
+
+```text
+fn total(ns: int[]) -> int { ns.length }
+
+println("${total([1])}")
+```
+
+Avra says:
+
+```text
+1:17 [declarations.foreign_mark] `[]` is another language's, and Avra reads none here
+  help: write `List<int>`
+```
+
+### elif word
+
+```text
+let n = 2
+if n == 1 {
+    println("one")
+} elif n == 2 {
+    println("two")
 }
 ```
 
 Avra says:
 
 ```text
-both
+4:3 [declarations.foreign_mark] `elif` is another language's, and Avra reads none here
+  help: write `else if`
+```
+
+### else next line
+
+```text
+let n = 2
+if n == 1 {
+    println("one")
+}
+else {
+    println("two")
+}
+```
+
+Avra says:
+
+```text
+5:1 [branches.else_alone] an `else` follows the block of the `if` it answers, and none ends here
+  help: begin it on the line that block closes on: `if test { … } else { … }`
+```
+
+What the help leads to:
+
+```text
+let n = 2
+if n == 1 {
+    println("one")
+} else {
+    println("two")
+}
+```
+
+### and or words
+
+```text
+let n = 2
+if n > 1 and n < 5 {
+    println("in")
+}
+```
+
+Avra says:
+
+```text
+2:10 [declarations.foreign_mark] `and` is another language's, and Avra reads none here
+  help: write `&&`
+```
+
+What the help leads to:
+
+```text
+let n = 2
+if n > 1 && n < 5 {
+    println("in")
+}
+```
+
+### not word
+
+```text
+let on = false
+if not on { println("off") }
+```
+
+Avra says:
+
+```text
+2:4 [declarations.foreign_word] `not` is no word of Avra, and nothing in scope declares it
+  help: write `!on`
+```
+
+What the help leads to:
+
+```text
+let on = false
+if !on { println("off") }
+```
+
+### triple equals
+
+```text
+let n = 2
+if n === 2 { println("two") }
+```
+
+Avra says:
+
+```text
+2:6 [operators.third_equals] `==` and `!=` compare by value, and neither takes another `=`
+  help: take the third `=` out
+```
+
+### ternary
+
+```text
+let n = 2
+let word = n > 1 ? "many" : "one"
+println(word)
+```
+
+Avra says:
+
+```text
+2:18 [declarations.foreign_mark] `?` is another language's, and Avra reads none here
+  help: write `if n > 1 { "many" } else { "one" }`
+```
+
+What the help leads to:
+
+```text
+let n = 2
+let word = if n > 1 { "many" } else { "one" }
+println(word)
 ```
 
 ### default args call
@@ -1849,7 +1785,7 @@ greet()
 Avra says:
 
 ```text
-line 3: error[closures.unfilled_seat]: the seat `name: string` has no default, and the call fills it neither where an argument stands nor by name
+3:6 [closures.unfilled_seat] the seat `name: string` has no default, and the call fills it neither where an argument stands nor by name
   help: hand `name` a value where it stands among the arguments
 ```
 
@@ -1864,8 +1800,23 @@ greet("Ann", "Bob")
 Avra says:
 
 ```text
-line 3: error[closures.past_seats]: this call hands over 2, and the fn takes 1: each argument fills a seat of its own
+3:6 [closures.past_seats] this call hands over 2, and the fn takes 1: each argument fills a seat of its own
   help: leave off what no seat takes, or name a fn that takes as many
+```
+
+### wrong arg type
+
+```text
+fn twice(n: int) -> int { n * 2 }
+
+println("${twice("2")}")
+```
+
+Avra says:
+
+```text
+3:18 [closures.unfit_argument] `twice` takes `int` for `n`, and this is `string`
+  help: hand `twice` a value of `int`, or convert this one
 ```
 
 ### match misses
@@ -1886,8 +1837,70 @@ println(told(Shape.Flat))
 Avra says:
 
 ```text
-line 4: error[arms.missed]: `match` misses `.Flat`
+4:5 [arms.missed] `match` misses `.Flat`
   help: add an arm for `.Flat`, or a `_ ->` arm if the rest is one answer
+```
+
+### match fat arrow
+
+```text
+enum Shape { Round, Square }
+
+fn told(s: Shape) -> string {
+    match s {
+        Shape.Round => "round",
+        Shape.Square => "square",
+    }
+}
+
+println(told(Shape.Round))
+```
+
+Avra says:
+
+```text
+5:21 [declarations.foreign_mark] `=>` is another language's, and Avra reads none here
+  help: write `1 -> "one"`
+```
+
+### switch case
+
+```text
+let n = 2
+switch n {
+    case 1: println("one")
+    default: println("other")
+}
+```
+
+Avra says:
+
+```text
+2:1 [declarations.foreign_mark] `switch` is another language's, and Avra reads none here
+  help: write `match n { 1 -> println("one"), _ -> println("other") }`
+```
+
+What the help leads to:
+
+```text
+let n = 2
+match n { 1 -> println("one"), _ -> println("other") }
+```
+
+### rust variant
+
+```text
+enum Shape { Round, Square }
+
+let s = Shape::Round
+println("ok")
+```
+
+Avra says:
+
+```text
+3:14 [declarations.foreign_mark] `::` is another language's, and Avra reads none here
+  help: write `Shape.Round`
 ```
 
 ### match misspelt
@@ -1908,8 +1921,22 @@ println(told(Shape.Round))
 Avra says:
 
 ```text
-line 6: error[member.absent]: `Shape` has no member `Sqare`
+6:9 [member.absent] `Shape` has no member `Sqare`
   help: `Shape` has `Square`, `Round`, `all`
+```
+
+### name typo
+
+```text
+let message = "hi"
+println(mesage)
+```
+
+Avra says:
+
+```text
+2:9 `mesage` is not defined — nothing in scope declares it, and no `use` brings it
+  help: did you mean `message`?
 ```
 
 ### method typo
@@ -1922,8 +1949,22 @@ println("${names.lenght}")
 Avra says:
 
 ```text
-line 2: error[member.absent]: `List<string>` has no member `lenght`
+2:17 [member.absent] `List<string>` has no member `lenght`
   help: `List<string>` has `length`, `map`, `filter`, `filter_map`, `flat_map`, `take` and 36 more
+```
+
+### len call
+
+```text
+let names = ["a"]
+println("${len(names)}")
+```
+
+Avra says:
+
+```text
+2:12 [declarations.foreign_word] `len` is no word of Avra, and nothing in scope declares it
+  help: write `names.length`
 ```
 
 ### length call
@@ -1936,8 +1977,88 @@ println("${names.length()}")
 Avra says:
 
 ```text
-line 2: this is called, and it is `int` — only a fn is called
+2:17 this is called, and it is `int` — only a fn is called
   help: name a fn here, or read the value without `(…)`
+```
+
+### arrow lambda
+
+```text
+let twice = [1, 2].map(n => n * 2)
+println("${twice.length}")
+```
+
+Avra says:
+
+```text
+1:26 [declarations.foreign_mark] `=>` is another language's, and Avra reads none here
+  help: write `(n) -> n * 2`
+```
+
+### rust closure
+
+```text
+let twice = [1, 2].map(|n| n * 2)
+println("${twice.length}")
+```
+
+Avra says:
+
+```text
+1:24 [declarations.foreign_mark] `|` is another language's, and Avra reads none here
+  help: write `(n) -> n * 2`
+```
+
+What the help leads to:
+
+```text
+let twice = [1, 2].map((n) -> n * 2)
+println("${twice.length}")
+```
+
+### c for
+
+```text
+for (let i = 0; i < 3; i++) {
+    println("${i}")
+}
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `for (` is another language's, and Avra reads none here
+  help: write `for i in 0..3 { println("${i}") }`
+```
+
+### py range
+
+```text
+for i in range(3) {
+    println("${i}")
+}
+```
+
+Avra says:
+
+```text
+1:10 [declarations.foreign_word] `range` is no word of Avra, and nothing in scope declares it
+  help: write `0..3`
+```
+
+### js for of
+
+```text
+for (n of [1, 2]) {
+    println("${n}")
+}
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `for (` is another language's, and Avra reads none here
+  help: write `for i in 0..3 { println("${i}") }`
 ```
 
 ### while true
@@ -1951,21 +2072,57 @@ println("${n}")
 Avra says:
 
 ```text
-line 2: error[block.semicolon]: a statement ends where its line does, with no `;`
+2:23 [block.semicolon] a statement ends where its line does, with no `;`
   help: take the `;` out, and begin what follows it on a line of its own
 ```
 
-### out of bounds
+### hash comment
 
 ```text
-let names = ["a"]
-println(names[3])
+# says hi
+println("hi")
 ```
 
 Avra says:
 
 ```text
-avra: out_of_bounds/src/main.av:2:9: `names[3]`: index 3 is out of bounds (length 1)
+1:1 [declarations.foreign_mark] `#` is another language's, and Avra reads none here
+  help: write `// why`
+```
+
+### block comment
+
+```text
+/* says hi */
+println("hi")
+```
+
+Avra says:
+
+```text
+1:1 [declarations.foreign_mark] `/*` is another language's, and Avra reads none here
+  help: write `// why`
+```
+
+### main fn
+
+```text
+fn main() {
+    println("hi")
+}
+```
+
+Avra says:
+
+```text
+1:1 [declarations.main_uncalled] nothing calls `main`: a program is the lines of its entry, run from the top
+  help: take its lines out of `main` and let them stand in the file by themselves, or call it: `main()`
+```
+
+What the help leads to:
+
+```text
+println("hi")
 ```
 
 ### test then no given
@@ -1981,7 +2138,7 @@ spec "add" {
 Avra says:
 
 ```text
-line 3: error[specs.unrun]: nothing runs this `spec` — a `spec` runs at the top level of a `*_spec.av` file of `tests/`, and nowhere else
+3:1 [specs.unrun] nothing runs this `spec` — a `spec` runs at the top level of a `*_spec.av` file of `tests/`, and nowhere else
   help: write it at the top level of a `*_spec.av` file of `tests/`
 ```
 
@@ -2000,14 +2157,19 @@ spec "add" {
 Avra says:
 
 ```text
-line 3: error[specs.unrun]: nothing runs this `spec` — a `spec` runs at the top level of a `*_spec.av` file of `tests/`, and nowhere else
+3:1 [specs.unrun] nothing runs this `spec` — a `spec` runs at the top level of a `*_spec.av` file of `tests/`, and nowhere else
   help: write it at the top level of a `*_spec.av` file of `tests/`
 ```
 
 ### manifest key
 
 ```text
---- toml
+println("hi")
+```
+
+Its `avra.toml`:
+
+```text
 [package]
 name = "manifest_key"
 verison = "0.1.0"
@@ -2015,20 +2177,24 @@ verison = "0.1.0"
 [bin]
 name = "manifest_key"
 path = "src/main.av"
----
-println("hi")
 ```
 
 Avra says:
 
 ```text
+avra.toml 3:1 [manifest.unread] a manifest says only what is read of it, and nothing reads `verison` of `[package]`
   help: it may give `name`, `version`, `description`, `license`, `authors`, `repository`
 ```
 
 ### manifest section
 
 ```text
---- toml
+println("hi")
+```
+
+Its `avra.toml`:
+
+```text
 [package]
 name = "manifest_section"
 version = "0.1.0"
@@ -2036,46 +2202,63 @@ version = "0.1.0"
 [binary]
 name = "manifest_section"
 path = "src/main.av"
----
-println("hi")
 ```
 
 Avra says:
 
 ```text
+avra.toml 5:1 [manifest.unread] a manifest says only what is read of it, and nothing reads a section `[binary]`
   help: its sections are `[package]`, `[lib]`, `[bin]`, `[dependencies]`, `[link]`, `[build]`, `[lifted]`, `[process.tools]`, `[tool]`, `[test]`, `[gate]`, `[dev]`
+```
+
+### manifest dep
+
+```text
+println("hi")
+```
+
+Its `avra.toml`:
+
+```text
+[package]
+name = "manifest_dep"
+version = "0.1.0"
+
+[bin]
+name = "manifest_dep"
+path = "src/main.av"
+
+[dependencies]
+left-pad = "1.0"
+```
+
+Avra says:
+
+```text
+avra.toml 10:1 [manifest.unfit] `left-pad` of `[dependencies]` is a row, `{ key = value }`, and `"1.0"` is not
+  help: write `"left-pad" = { path = "…" }`
 ```
 
 ### manifest no version
 
 ```text
---- toml
+println("hi")
+```
+
+Its `avra.toml`:
+
+```text
 [package]
 name = "manifest_no_version"
 
 [bin]
 name = "manifest_no_version"
 path = "src/main.av"
----
-println("hi")
 ```
 
 Avra says:
 
 ```text
+avra.toml 1:1 [manifest.owed] `[package]` owes `version`, which release of it this is, and does not give it
   help: write `version = "0.1.0"`
-```
-
-### manifest none
-
-```text
---- toml
----
-println("hi")
-```
-
-Avra says:
-
-```text
-avra3: no package stands at or below `.`, so nothing was checked: name a package, or a file in one
 ```

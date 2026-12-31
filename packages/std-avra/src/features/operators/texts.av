@@ -1,0 +1,63 @@
+//! A TEXT AND A VALUE BESIDE IT: `+` joins texts, and a value that is none stands in a text's hole.
+//!
+//! COST: a walk of the operands of each run of `+`.
+use @std.syntax.{SyntaxTree}
+use avra.{parse_avra_rule_id_coalesced, parse_avra_rule_id_str}
+use features.operators.voices.{text_unjoined}
+use items.{avra_shown}
+use laws.{AvraFault, AvraTelling, law}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The run of `+` at `e` of `t` that joins a text with a number or a truth, told once for the whole run.
+@law(parse_avra_rule_id_coalesced)
+fn text_with_value(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if !adds(tree, e) || adds(tree, t.around(e) ?? e) && t.around(e) != null { return [] }
+    let parts = t.joined_parts(e)
+    let met? = parts.find((n) -> t.is_a(n, ["int", "float", "bool"])) else { return [] }
+    if !parts.any((n) -> t.is_a(n, ["string"])) ||
+        !parts.all((n) -> t.is_a(n, ["int", "float", "bool", "string"])) { return [] }
+    let whole = parts.map((n) -> in_text(tree, n)).join("")
+    [
+        AvraFault {
+            at: met,
+            voice: text_unjoined(tree.text_of(met).trim(), avra_shown(t.typed.type_at(met)), whole),
+            told: AvraTelling.Over(e),
+        },
+    ]
+}
+
+impl AvraTypedFile {
+    /// The operands of the run of `+` at `n`, first to last; those worked out before a text stands among them are one.
+    fn joined_parts(n: int) -> List<int> {
+        let tree = self.meant.tree
+        if !adds(tree, n) { return [n] }
+        let sides = tree.nodes_in(n)
+        let left = self.joined_parts(sides[0])
+        if (left.concat([sides[1]])).any((p) -> self.is_a(p, ["string"])) { left.concat([sides[1]]) } else { [n] }
+    }
+
+    /// Whether the value of the node `n` is of one of the language's own types `words`: a text written there is one, whatever
+    /// solving made of it.
+    fn is_a(n: int, words: List<string>) -> bool {
+        if written_text(self.meant.tree, n) { return words.contains("string") }
+        words.contains(self.seen.laying().seen(self.typed.type_at(n)).head()?.plain() ?? "")
+    }
+}
+
+/// Whether the node `n` of `t` is a `+` of two operands.
+fn adds(t: SyntaxTree, n: int) -> bool {
+    t.rule_of(n) == parse_avra_rule_id_coalesced &&
+        t.nodes_in(n).length == 2 &&
+        t.operator_text(n) == "+"
+}
+
+/// Whether the node `n` of `t` is a text written there, and no more.
+fn written_text(t: SyntaxTree, n: int) -> bool { t.subtree(n).any((x) -> t.rule_of(x) == parse_avra_rule_id_str && t.span_of(x) == t.span_of(n)) }
+
+/// The operand `n` of `t` as a text holds it: what one written on a line says, any other value in a hole.
+fn in_text(t: SyntaxTree, n: int) -> string {
+    let text = t.text_of(n).trim()
+    if written_text(t, n) && !text.starts_with("\"\"\"") { text.substring(1, text.length - 1) } else { "\${${text}}" }
+}

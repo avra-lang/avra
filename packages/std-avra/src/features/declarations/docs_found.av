@@ -75,7 +75,7 @@ fn docs_exported(looked: AvraDocsLooked) -> List<string> {
 }
 
 /// What the file `at` documents.
-fn docs_in(at: AvraPackageFile) -> AvraFileDocs { AvraPackage { name: at.package }.documented(at.file) }
+export fn docs_in(at: AvraPackageFile) -> AvraFileDocs { AvraPackage { name: at.package }.documented(at.file) }
 
 /// The packages the compilers are made of, which no program is written with: looked in where one is named, and, last, from
 /// one of them.
@@ -161,8 +161,8 @@ export enum AvraDocsFound {
     Members(found: List<AvraDocsMember>)
     /// A declaration is called as the address begins, and holds nothing named `member`: what it does hold.
     Lacking(owner: string, member: string, holds: List<string>)
-    /// Nothing is called so: the names spelled like it.
-    Unknown(like: List<string>)
+    /// Nothing is called so: the names spelled like it, and the declarations its words stand in.
+    Unknown(like: List<string>, worded: List<AvraDocsTold>)
 }
 
 /// How many names spelled like one that is not are told.
@@ -183,15 +183,22 @@ impl AvraDocsShelf {
     /// Whether what is told of `package` is what it exports alone.
     fn outside(package: AvraPackageName) -> bool { self.own != package }
 
-    /// What the address `asked` names here.
+    /// What the address `asked` names here: a package by its last name alone too, where nothing else is called so.
     fn found(asked: string) -> AvraDocsFound {
+        if asked.trim().contains(" ") { return AvraDocsFound.Unknown([], self.worded(asked)) }
         let path = spelled_by_use(asked.trim())
         for p in self.packages() {
             let rest? = under(path, p) ?? under("@${path}", p) else { continue }
             if rest == "" { return AvraDocsFound.Package(p) }
             return self.found_in([AvraDocsLooked.One(p)], rest, p)
         }
-        self.found_in(self.looked(), path, self.own)
+        match self.found_in(self.looked(), path, self.own) {
+            .Unknown(like, worded) -> {
+                let called = self.packages().find(it.ends_with(".${path}"))
+                if called == null { AvraDocsFound.Unknown(like, worded) } else { AvraDocsFound.Package(called!) }
+            },
+            rest -> rest,
+        }
     }
 
     /// What `path` names in the packages `looked`, or as a module of the package `home`.
@@ -210,11 +217,11 @@ impl AvraDocsShelf {
         let member = words.last()!
         if words.length == 1 {
             let holding = looked.map((ps) -> self.holding(ps, member)).find(!it.is_empty())
-            return if holding == null { AvraDocsFound.Unknown(self.like(looked, member)) } else { AvraDocsFound.Members(holding!) }
+            return if holding == null { AvraDocsFound.Unknown(self.like(looked, member), self.worded(path)) } else { AvraDocsFound.Members(holding!) }
         }
         let owner = words.take(words.length - 1).join(".")
         let owners = looked.map((ps) -> self.named(ps, owner)).filter(!it.is_empty())
-        if owners.is_empty() { return AvraDocsFound.Unknown(self.like(looked, member)) }
+        if owners.is_empty() { return AvraDocsFound.Unknown(self.like(looked, member), self.worded(path)) }
         let held = owners.map((ts) -> ts.flat_map(it.held(member))).find(!it.is_empty())
         if held != null { return AvraDocsFound.Members(held!) }
         AvraDocsFound.Lacking(

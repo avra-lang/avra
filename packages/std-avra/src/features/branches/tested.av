@@ -1,0 +1,99 @@
+//! WHAT A TEST IS: a truth. A number, a text, a list or an absence is asked something first.
+//!
+//! COST: one read of a type, an `if`, a `while`, and each side of a `&&`, a `||` and a `!`.
+use @std.meta.{source}
+use @std.syntax.{NULLABLE, SyntaxMismatch, SyntaxTree, NO_KIND}
+use avra.{
+    AvraIf_,
+    AvraUnary,
+    AvraWhile_,
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_if_,
+    parse_avra_rule_id_unary,
+    parse_avra_rule_id_while_,
+}
+use features.branches.voices.{test_untrue}
+use items.{avra_shown}
+use laws.{AvraFault, AvraTelling, law}
+use types.{AvraTypedFile}
+
+/// What is asked of a value of each of the language's own types, past its text.
+@source
+const ASKED: Map<string, string> = {
+    "int": " != 0",
+    "float": " != 0.0",
+    "string": " != \"\"",
+    "List": ".length > 0",
+    "Map": ".length > 0",
+}
+
+/// The test of the `if` at `e` of `t`, of a type that is no truth.
+@law(parse_avra_rule_id_if_)
+fn if_untrue(t: AvraTypedFile, e: int) -> List<AvraFault> { t.untrue(e, AvraIf_ { tree: t.meant.tree, at: e }.expr()?.at) }
+
+/// The test of the `while` at `e` of `t`, of a type that is no truth.
+@law(parse_avra_rule_id_while_)
+fn while_untrue(t: AvraTypedFile, e: int) -> List<AvraFault> { t.untrue(e, AvraWhile_ { tree: t.meant.tree, at: e }.expr()?.at) }
+
+/// The sides of the `&&` or the `||` at `e` of `t`, of a type that is no truth.
+@law(parse_avra_rule_id_binary)
+fn side_untrue(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let sides = t.meant.tree.nodes_in(e)
+    if sides.length != 2 || !["&&", "||"].contains(t.meant.tree.operator_text(e)) { return [] }
+    sides.flat_map((n) -> t.untrue(e, n))
+}
+
+/// What the `!` at `e` of `t` stands before, of a type that is no truth.
+@law(parse_avra_rule_id_unary)
+fn denied_untrue(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if t.meant.tree.operator_text(e) != "!" { return [] }
+    t.untrue(e, AvraUnary { tree: t.meant.tree, at: e }.unary()?.at)
+}
+
+/// Whether the node `n` of `t` is an operation, by a sign before one operand or between two.
+fn operated(t: SyntaxTree, n: int) -> bool {
+    let ruled = [parse_avra_rule_id_binary, parse_avra_rule_id_coalesced, parse_avra_rule_id_unary]
+    t
+        .subtree(n)
+        .any(
+            (x) -> t.span_of(x) == t.span_of(n) &&
+                ruled.contains(t.rule_of(x) ?? NO_KIND) &&
+                t.operator_text(x) != "",
+        )
+}
+
+impl AvraTypedFile {
+    /// The clash of the value the node `n`, no operation, ends in, met where a truth is wanted: what solving learnt of `n` is then
+    /// the truth.
+    fn clash_ending(n: int) -> SyntaxMismatch? {
+        let tree = self.meant.tree
+        let ends = (m: int) -> tree.span_of(m)?.to == tree.span_of(n)?.to &&
+            tree.subtree(n).contains(m)
+        if self.typed.misses.is_empty() || operated(tree, n) { return null }
+        let met = self.typed.misses.find((m) -> m.mismatch.want?.plain() == "bool" && ends(m.at))
+        met?.mismatch
+    }
+
+    /// The fault of the value at `at`, tested by the node `e`: of one that may be absent, told in place of what `e` reads of it.
+    fn untrue(e: int, at: int?) -> List<AvraFault> {
+        let n? = at else { return [] }
+        let clash = self.clash_ending(n)
+        let own = self.typed.type_at(n)
+        let head? = clash?.have ?? self.seen.laying().seen(own).head() else { return [] }
+        let text = self.meant.tree.text_of(n).trim()
+        let tail? = if head == NULLABLE { " != null" } else { ASKED.get(head.plain() ?? "") } else { return [] }
+        [
+            AvraFault {
+                at: n,
+                voice: test_untrue(
+                    text,
+                    if operated(self.meant.tree, n) { "(${text})" } else { text },
+                    clash?.left_said ?? "`${avra_shown(own)}`",
+                    tail,
+                ),
+                told: if head == NULLABLE { AvraTelling.Over(e) } else { AvraTelling.Whole },
+            },
+        ]
+    }
+}

@@ -1,0 +1,135 @@
+// A release signed as install/sign.sh signs it and laid as install/install.sh lays it: a compiler that is one line, over a `curl` that
+// reads a folder, and keys made here that no other run knows.
+use @std.io.{make_dirs}
+use @std.test.{must, same, write_file}
+
+const INSTALL = "../avra3/install"
+
+/// Where its installer is told it is fetched from.
+const SERVED = "http://127.0.0.1:1"
+
+/// A folder called `name` with the release `r1` in `made`, signed by the key `a.pem`, and another key, `b.pem`, that signed nothing.
+fn signed_bench(name: string) -> string {
+    let at = laid_bench(name)
+    must(make_dirs("${at}/in/bin"))
+    write_file("${at}/in/bin/avra", "#!/bin/sh\necho avra\n")
+    write_file(
+        "${at}/bin/curl",
+        "#!/bin/sh\nwhile [ $# -gt 1 ]; do [ \"$1\" != -o ] || to=$2; shift; done\ncp \"${at}/made/\${1#${SERVED}/}\" \"$to\"\n",
+    )
+    let _ = bash(
+        [
+            "set -e; chmod +x ${at}/bin/curl ${at}/in/bin/avra; mkdir -p ${at}/made/newest ${at}/made/r1",
+            "for k in a b; do openssl genpkey -algorithm ed25519 -out ${at}/$k.pem; done",
+            "cp ${INSTALL}/install.sh ${at}/in/; tar cf - -C ${at}/in . | zstd -q > ${at}/made/r1/m.tar.zst",
+            "case $(uname -m) in aarch64) m=linux-arm64 ;; *) m=linux-x86_64 ;; esac",
+            "printf '%s\\n' 'release r1' \"machine $m\" 'made 1' 'glibc 2.17' 'archive r1/m.tar.zst' 'size 9' \"sha256 $(sha256sum < ${at}/made/r1/m.tar.zst | cut -d' ' -f1)\" 'laid 9' > ${at}/made/newest/$m.list",
+        ].join("\n"),
+    )
+    must(if signed_by(at, "a") == "by 0" { .Ok(0) } else { .Err("the bench is not signed") })
+    at
+}
+
+/// The release at `at` signed by its key `key`, and how that ended.
+fn signed_by(at: string, key: string) -> string {
+    by_sh("sh ${INSTALL}/sign.sh ${at}/made ${at}/${key}.pem ${SERVED} 2>&1; echo by $?")
+        .replace(at, "")
+        .trim()
+}
+
+/// What the installer `script` says over the home of the bench `at`, and how it ended.
+fn laid_by(at: string, script: string) -> string {
+    by_sh("AVRA_HOME=${at}/home PATH=${at}/bin:$PATH sh ${script} 2>&1; echo by $?")
+        .replace(at, "")
+        .trim()
+}
+
+/// Whether nothing stands in the home of the bench `at`.
+fn is_bare(at: string) -> bool { by_sh("ls ${at}/home/bin 2>/dev/null").trim().is_empty() }
+
+spec "avra3/install, who a release is believed from" {
+    given "a release signed by one key" {
+        let at = signed_bench("signed")
+        let sum = by_sh("sha256sum < ${at}/made/r1/m.tar.zst")
+        let first = laid_by(at, "${at}/made/install.sh")
+        then "its installer lays it" {
+            same(
+                "${first.contains("avra r1 is installed")} ${first.ends_with("by 0")}",
+                "true true",
+            )
+        }
+        let own = "${at}/home/versions/r1/install.sh"
+        let again = laid_by(at, own)
+        then "the installer that was inside runs by the key laid beside it" {
+            same(
+                "${again.contains("avra r1 is installed")} ${again.ends_with("by 0")}",
+                "true true",
+            )
+        }
+        let _ = by_sh("mv ${at}/home/versions/r1/key ${at}/key.aside")
+        let keyless = laid_by(at, own)
+        then "and fetches nothing once that key is gone, and says what to do" {
+            same(
+                keyless,
+                "avra is not installed: avra's key, which stood in `/home/versions/r1/key`, is gone or no key, so nothing it fetches could be checked\n  = help: fetch this script again from where you first did, and run that\n  avra r1 stands as it did\nby 1",
+            )
+        }
+        let _ = by_sh("cp ${at}/made/install.sh ${at}/by_a.sh")
+        let other = signed_by(at, "b")
+        then "it is signed by another key with no octet of its archive moved" { same("${other} ${by_sh("sha256sum < ${at}/made/r1/m.tar.zst") == sum}", "by 0 true") }
+        let _ = by_sh("cp ${at}/key.aside ${at}/home/versions/r1/key")
+        let refused = laid_by(at, "${at}/by_a.sh")
+        then "and an installer that knows the first key refuses it" {
+            same(
+                refused,
+                "avra is not installed: the list of `${SERVED}` is not signed by the key this installer trusts\n  = help: do not use what it offers; fetch this script again from where you first did, and say so to avra if it stays\n  avra r1 stands as it did\nby 1",
+            )
+        }
+    }
+    given "a release whose archive was changed after it was signed" {
+        let at = signed_bench("changed")
+        let _ = by_sh("printf X >> ${at}/made/r1/m.tar.zst")
+        let said = laid_by(at, "${at}/made/install.sh")
+        then "is laid nowhere" {
+            same(
+                "${said.contains("avra is not installed: the archive is not the one its list tells of")} ${said.ends_with("by 1")} ${is_bare(at)}",
+                "true true true",
+            )
+        }
+        then "and is signed by nobody" {
+            same(
+                signed_by(at, "b"),
+                "/made/r1/m.tar.zst is not the one its list tells of, so it is not signed\nby 1",
+            )
+        }
+    }
+}
+
+/// What a release's making says of a step that is `work`, given `most` seconds and told each second, and how it ended.
+fn stepped(name: string, most: int, work: string) -> string {
+    let at = laid_bench(name)
+    by_sh(
+        "SAID=${at}/said TOLD_S=1; . ${INSTALL}/step.sh; work() { ${work}; }; (step ${most} 'the seed' work) 2>&1; echo by $?",
+    ).trim()
+}
+
+spec "avra3/install, what a step of a release's making says" {
+    then "one that is done says its name alone" {
+        let said = stepped("step_done", 60, "echo words")
+        same("${said.contains("] the seed\nby 0")} ${said.contains("words")}", "true false")
+    }
+    then "one that fails says its own words at once" {
+        let said = stepped("step_fails", 60, "echo undefined symbol; return 3")
+        same(
+            "${said.starts_with("undefined symbol\n")} ${said.ends_with("the seed: FAILED, it ended 3\nby 1")}",
+            "true true",
+        )
+    }
+    then "one that never ends is told as it goes on, with the last it said, and is ended" {
+        let said = stepped("step_hangs", 5, "echo going round; exec tail -f /dev/null")
+        same(
+            "${said.contains("the seed: at work for ")} ${said.contains(" s, and said last: going round\n")} ${said.ends_with("the seed: FAILED, it was not done after 5 s\nby 1")}",
+            "true true true",
+        )
+    }
+}
