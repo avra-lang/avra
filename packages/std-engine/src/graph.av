@@ -257,7 +257,7 @@ impl EngineLaid {
 
 /// What places learned they read, in one run of STRETCHES: each a place, how many it read, and each of those in order. A
 /// place that reads otherwise has a new stretch at the end, and the one before it is dead.
-type EngineStretches = { run: EngineHalves = EngineHalves {}, dead: Cell<int> = Cell.new(0) }
+type EngineStretches = { run: EngineHalfRun = EngineHalfRun {}, dead: Cell<int> = Cell.new(0) }
 
 /// The shortest run laid again for what is dead in it.
 const LEAST_LAID_AGAIN: int = 64
@@ -278,7 +278,7 @@ impl EngineStretches {
 
     fn read(at: int, i: int) -> int { self.run.at(at + 2 + i) }
 
-    fn reads(at: int) -> List<int> { [self.read(at, i) for i in 0..self.count(at)] }
+    fn reads(at: int) -> List<int> { self.run.listed(at + 2, self.count(at)) }
 
     /// Where the stretch after the one at `at` begins, or the run ends.
     fn after(at: int) -> int { at + 2 + self.count(at) }
@@ -292,26 +292,26 @@ impl EngineStretches {
 
 /// Who read each place, linked from the stretches when it is asked, or before cores are forked: a link is a reader and the link
 /// made before it of the same read, its number counted from 1.
-type EngineLinks = { last: EngineByPlace, links: Cell<List<int>> = Cell.new([]), linked: Cell<int> = Cell.new(0) }
+type EngineLinks = { last: EngineByPlace, links: EnginePieces = EnginePieces {}, linked: Cell<int> = Cell.new(0) }
 
 impl EngineLinks {
     /// The link made last of `read`; 0 where nothing read it.
     fn last_of(read: int) -> int { self.last.at(read) }
 
-    fn stretch(link: int) -> int { self.links.get()[link - 1] >> 32 }
+    fn stretch(link: int) -> int { self.links.at(link - 1) >> 32 }
 
     /// The link made before `link` of the same read; 0 where it is the first.
-    fn before(link: int) -> int { self.links.get()[link - 1] & HALF }
+    fn before(link: int) -> int { self.links.at(link - 1) & HALF }
 
     fn put(read: int, stretch: int) {
         self.links.push((stretch << 32) | self.last_of(read))
-        self.last.put(read, self.links.get().length)
+        self.last.put(read, self.links.count.get())
     }
 }
 
 /// A number a place, 0 where it has none: in a run for the places from `from` on, given out in order, and by key for those
 /// below, few of which one process learns anything of.
-type EngineByPlace = { from: int, below: Cell<Map<int, int>> = Cell.new({}), above: EngineHalves = EngineHalves {} }
+type EngineByPlace = { from: int, below: Cell<Map<int, int>> = Cell.new({}), above: EngineHalfRun = EngineHalfRun {} }
 
 /// Every place with none, the run beginning at `from`.
 fn by_place(from: int) -> EngineByPlace { EngineByPlace { from: from } }
@@ -345,17 +345,16 @@ type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
 /// `rows` says.
 type EngineKnowns = {
     rows: EngineByPlace,
-    places: EngineHalves = EngineHalves {},
-    highs: Cell<List<int>> = Cell.new([]),
-    lows: Cell<List<int>> = Cell.new([]),
+    places: EngineHalfRun = EngineHalfRun {},
+    answered: EngineHashRun = EngineHashRun {},
     /// Where each place's stretch begins, counted from 1, over a bit that says its reads alone say it stands.
-    rests: EngineHalves = EngineHalves {},
+    rests: EngineHalfRun = EngineHalfRun {},
 }
 
 impl EngineKnowns {
-    fn answer(row: int) -> EngineHash { hash_of_words(self.highs.get()[row - 1], self.lows.get()[row - 1]) }
+    fn answer(row: int) -> EngineHash { self.answered.at(row - 1) }
 
-    fn answers(row: int, answer: EngineHash) -> bool { self.lows.get()[row - 1] == answer.low && self.highs.get()[row - 1] == answer.high }
+    fn answers(row: int, answer: EngineHash) -> bool { self.answered.holds(row - 1, answer) }
 
     fn sure(row: int) -> bool { self.rests.at(row - 1) & 1 == 1 }
 
@@ -372,14 +371,12 @@ impl EngineKnowns {
         let row = self.rows.at(known.place)
         if row == 0 {
             self.places.push(known.place)
-            self.highs.push(known.answer.high)
-            self.lows.push(known.answer.low)
+            self.answered.push(known.answer)
             self.rests.push(rests)
             self.rows.put(known.place, self.places.count.get())
             return
         }
-        self.highs.set_at(row - 1, known.answer.high)
-        self.lows.set_at(row - 1, known.answer.low)
+        self.answered.set_at(row - 1, known.answer)
         self.rests.set_at(row - 1, rests)
     }
 
@@ -416,9 +413,9 @@ export type EngineGraph = {
     /// place reads the columns where they lie.
     revisions: Cell<Map<int, EngineRevs>> = Cell.new({}),
     /// The revision each fresh place's answer hash last changed at, by place after the columns' end.
-    fresh_changed: EngineHalves = EngineHalves {},
+    fresh_changed: EngineHalfRun = EngineHalfRun {},
     /// The revision each fresh place's reads were last verified at, by place after the columns' end.
-    fresh_verified: EngineHalves = EngineHalves {},
+    fresh_verified: EngineHalfRun = EngineHalfRun {},
     /// How much of what stands over the columns was resumed with them: never news to whoever keeps them again.
     resumed: int = 0,
     /// Places and read edges walked by propagation and settling in this process.

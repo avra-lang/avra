@@ -3,8 +3,8 @@
 //! as its rule, and spliced in. Where no node can stand alone, the whole source is parsed: the answer is always the tree
 //! a whole parse of the new source makes. A language whose lexing carries state across tokens — a line law, holes, bodies —
 //! is parsed whole: what a token is depends on what is open above it, which no window around the edit sees.
-use green.{SyntaxTree, cell}
-use lexicon.{SyntaxLexed}
+use green.{SyntaxTree}
+use tokens.{SyntaxLexed, cell, lexed_of}
 use numbers.{is_rule, is_significant, is_token}
 use parser.{SyntaxParser}
 
@@ -23,7 +23,7 @@ impl SyntaxParser {
         if self.lexicon.stateful() { return self.parsed(text) }
         let relexed = self.relexed(old, edit, text)
         let changed_from = relexed.before
-        let changed_to = old.lexed.kinds.length - relexed.after
+        let changed_to = old.lexed.count() - relexed.after
         let at? = self.standing(old, edit, changed_from, changed_to, relexed, text) else { return self.parsed(text) }
         at
     }
@@ -31,7 +31,7 @@ impl SyntaxParser {
     /// `text`'s tokens, by number: the old ones before the edit's token, the ones lexed again from there until one ends where an old
     /// one past the edit ended (shifted), and the old ones after that one.
     fn relexed(old: SyntaxTree, edit: SyntaxEdit, text: string) -> SyntaxRelexed {
-        let ends = old.lexed.ends
+        let ends = old.lexed.ends()
         let shift = edit.text.length - (edit.to - edit.from)
         let first = halved(ends, edit.from)
         let before = if first > 0 { first - 1 } else { 0 }
@@ -43,26 +43,19 @@ impl SyntaxParser {
             let cut = self.lexicon.lexed(
                 text.substring(start, if bounded { stop } else { text.length }),
             )
-            let lexed = SyntaxLexed { kinds: cut.kinds.map(self.lexicon.kind_of), ends: cut.ends }
-            let usable = if bounded { lexed.kinds.length - 1 } else { lexed.kinds.length }
+            let lexed = lexed_of(cut.kinds.map(self.lexicon.kind_of), cut.ends).moved(start)
+            let usable = if bounded { lexed.count() - 1 } else { lexed.count() }
             for k in 0..usable {
-                let end = start + lexed.ends[k]
+                let end = lexed.end(k)
                 if end >= edit.from + edit.text.length {
                     let j = halved(ends, end - shift)
                     if j < ends.length && ends[j] == end - shift {
                         return SyntaxRelexed {
-                            lexed: SyntaxLexed {
-                                kinds: old
-                                    .lexed
-                                    .kinds
-                                    .take(before)
-                                    .concat(lexed.kinds.take(k + 1))
-                                    .concat(old.lexed.kinds.drop(j + 1)),
-                                ends: ends
-                                    .take(before)
-                                    .concat([start + e for e in lexed.ends.take(k + 1)])
-                                    .concat([e + shift for e in ends.drop(j + 1)]),
-                            },
+                            lexed: old
+                                .lexed
+                                .take(before)
+                                .concat(lexed.take(k + 1))
+                                .concat(old.lexed.drop(j + 1).moved(shift)),
                             before: before,
                             after: ends.length - j - 1,
                         }
@@ -71,10 +64,7 @@ impl SyntaxParser {
             }
             if !bounded {
                 return SyntaxRelexed {
-                    lexed: SyntaxLexed {
-                        kinds: old.lexed.kinds.take(before).concat(lexed.kinds),
-                        ends: ends.take(before).concat([start + e for e in lexed.ends]),
-                    },
+                    lexed: old.lexed.take(before).concat(lexed),
                     before: before,
                     after: 0,
                 }
@@ -122,17 +112,17 @@ impl SyntaxParser {
         text: string,
     ) -> SyntaxTree? {
         let first = before[e - old.size(e) + 1]
-        let shift_tokens = relexed.lexed.kinds.length - old.lexed.kinds.length
+        let shift_tokens = relexed.lexed.count() - old.lexed.count()
         let last = before[e + 1] + shift_tokens
-        if last <= first || first >= relexed.lexed.kinds.length { return null }
+        if last <= first || first >= relexed.lexed.count() { return null }
         if before[e + 1] == first { return null }
         let old_lo = old.start_of(first)
-        let old_hi = old.lexed.ends[before[e + 1] - 1]
+        let old_hi = old.lexed.end(before[e + 1] - 1)
         if edit.from <= old_lo || edit.to >= old_hi { return null }
-        let lo = if first == 0 { 0 } else { relexed.lexed.ends[first - 1] }
-        let hi = relexed.lexed.ends[last - 1]
+        let lo = relexed.lexed.start(first)
+        let hi = relexed.lexed.end(last - 1)
         let sub = self.parsed_as(text.substring(lo, hi), old.kind(e))
-        if sub.broken() || sub.lexed.kinds.length != last - first || !self.ends_alike(old, e, sub) { return null }
+        if sub.broken() || sub.lexed.count() != last - first || !self.ends_alike(old, e, sub) { return null }
         old.spliced(e, sub, first, shift_tokens, relexed.lexed, text)
     }
 

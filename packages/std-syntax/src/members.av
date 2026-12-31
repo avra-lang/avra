@@ -1,11 +1,12 @@
 //! AN ITEM READ MEMBER BY MEMBER: an item that brackets a run of lines, each a declaration of its own, is parsed a member
 //! at a time, each kept and asked again apart from every other, and its tree is its members' trees joined: entry for entry
 //! the tree the whole reads as.
-use green.{SyntaxTree, cell}
+use green.{SyntaxTree}
 use layout.{SyntaxLaid}
-use numbers.{SyntaxKind, is_rule, is_significant, is_token}
+use numbers.{is_rule, is_significant, is_token}
 use parser.{SyntaxParser}
 use sparse.{SyntaxSparse}
+use tokens.{SyntaxLexed, cell}
 use words.{SyntaxWord}
 
 /// A member read alone in its item's bracket: the tree, the entry of the bracketed run there, and the member's own.
@@ -26,11 +27,13 @@ impl SyntaxParser {
         let laid = self.laid_out(text, self.lexicon.lexed(text, words))
         let at = self.members(laid)
         if at.length < 2 { return null }
-        let ends = laid.lexed.ends
-        let header = text.substring(0, ends[laid.opened])
+        let header = text.substring(0, laid.lexed.end(laid.opened))
         mut members: List<SyntaxMemberRead> = []
         for m in at {
-            let member? = read(header, text.substring(start_of(ends, m.first), ends[m.last])) else { return null }
+            let member? = read(
+                header,
+                text.substring(laid.lexed.start(m.first), laid.lexed.end(m.last)),
+            ) else { return null }
             if !member.lies_as(laid, m) { return null }
             members.push(member)
         }
@@ -96,7 +99,8 @@ impl SyntaxMemberRead {
         let place = t.place(from)
         let count = m.last + 1 - m.first
         t.place(opens) == laid.opened &&
-            t.lexed.kinds.drop(place).take(count) == laid.lexed.kinds.drop(m.first).take(count) &&
+            place + count <= t.lexed.count() &&
+            (0..count).all((i) -> t.lexed.kind(place + i) == laid.lexed.kind(m.first + i)) &&
             (self.run + 1..t.count()).all((e) -> is_rule(t.kind(e)))
     }
 }
@@ -110,8 +114,8 @@ type SyntaxTreeMade = {
 }
 
 impl SyntaxTreeMade {
-    /// The tokens from `from` up to `to` of `kinds`, each an entry of its own.
-    mut fn tokens(kinds: List<SyntaxKind>, from: int, to: int) { self.cells.extend([cell(kinds[x], x) for x in from..to]) }
+    /// The tokens from `from` up to `to` of `lexed`, each an entry of its own.
+    mut fn tokens(lexed: SyntaxLexed, from: int, to: int) { self.cells.extend([cell(lexed.kind(x), x) for x in from..to]) }
 
     /// The entries of `t` from `from` up to `to`, each token `places` further on, and each node that begins before `from`
     /// spanning `grown` more.
@@ -144,7 +148,7 @@ fn members_joined(
     at: List<SyntaxMemberPlace>,
     members: List<SyntaxMemberRead>,
 ) -> SyntaxTree {
-    let kinds = laid.lexed.kinds
+    let lexed = laid.lexed
     let of = members[0].tree
     let run = members[0].run
     let root = of.count() - 1
@@ -154,7 +158,7 @@ fn members_joined(
     for i, m in members {
         let from = m.tree.first_written(m.at)!
         let led = from - (m.at + 1 - m.tree.size(m.at))
-        joined.tokens(kinds, next, at[i].first)
+        joined.tokens(lexed, next, at[i].first)
         joined.entries(
             m.tree,
             from,
@@ -164,9 +168,9 @@ fn members_joined(
         )
         next = at[i].last + 1
     }
-    joined.tokens(kinds, next, closes + 1)
+    joined.tokens(lexed, next, closes + 1)
     joined.entries(of, run, root, 0, joined.cells.length - run)
-    joined.tokens(kinds, closes + 1, kinds.length)
+    joined.tokens(lexed, closes + 1, lexed.count())
     joined.cells.push(cell(of.kind(root), joined.cells.length + 1))
-    of with { text: text, lexed: laid.lexed, cells: fitted(joined.cells), notes: joined.notes, labels: joined.labels, bound: joined.bound }
+    of with { text: text, lexed: lexed, cells: fitted(joined.cells), notes: joined.notes, labels: joined.labels, bound: joined.bound }
 }

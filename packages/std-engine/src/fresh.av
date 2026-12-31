@@ -2,13 +2,12 @@
 //!
 //! A FORKED PROCESS PUTS WHERE IT WAS GIVEN NOTHING: a key's slot lies anywhere in the table, so a put into the one it was forked
 //! with copies a page of it. It leaves that one as it is, and what it puts is in a table of its own, asked first.
-use @std.engine.hash.{EngineHash, hash_of_words}
+use @std.engine.hash.{EngineHash}
 
 /// Each key's words: the `i`th is known by a table, where it stands as `i + 1` at the first free slot from its low word on. At
 /// most half the slots of a table are taken.
 type EngineFresh = {
-    highs: Cell<List<int>> = Cell.new([]),
-    lows: Cell<List<int>> = Cell.new([]),
+    keys: EngineHashRun = EngineHashRun {},
     /// The table that knows those from the `from`th on.
     slots: Cell<EngineHalves> = Cell.new(zero_halves(LEAST_SLOTS)),
     from: Cell<int> = Cell.new(0),
@@ -20,9 +19,9 @@ type EngineFresh = {
 const LEAST_SLOTS: int = 64
 
 impl EngineFresh {
-    fn count() -> int { self.highs.get().length }
+    fn count() -> int { self.keys.count() }
 
-    fn key(i: int) -> EngineHash { hash_of_words(self.highs.get()[i], self.lows.get()[i]) }
+    fn key(i: int) -> EngineHash { self.keys.at(i) }
 
     /// Which is `key`; none where none is.
     fn index_of(key: EngineHash) -> int? {
@@ -43,11 +42,11 @@ impl EngineFresh {
 
     /// The slot of `slots` that says which is `key`, or the free one that would.
     fn slot_of(slots: EngineHalves, key: EngineHash) -> int {
-        let last = slots.count.get() - 1
+        let last = slots.count - 1
         mut at = key.low & last
         while true {
             let i = slots.at(at) - 1
-            if i < 0 || self.lows.get()[i] == key.low && self.highs.get()[i] == key.high { return at }
+            if i < 0 || self.keys.holds(i, key) { return at }
             at = at + 1 & last
         }
         at
@@ -55,17 +54,16 @@ impl EngineFresh {
 
     /// `key`, which none is yet, put last.
     fn put(key: EngineHash) {
-        if (self.count() - self.from.get() + 1) * 2 > self.slots.get().count.get() { self.widened() }
+        if (self.count() - self.from.get() + 1) * 2 > self.slots.get().count { self.widened() }
         let slots = self.slots.get()
         let at = self.slot_of(slots, key)
-        self.highs.push(key.high)
-        self.lows.push(key.low)
+        self.keys.push(key)
         slots.set_at(at, self.count())
     }
 
     /// The table laid anew in twice the slots.
     fn widened() {
-        let slots = zero_halves(self.slots.get().count.get() * 2)
+        let slots = zero_halves(self.slots.get().count * 2)
         for i in self.from.get()..self.count() { slots.set_at(self.slot_of(slots, self.key(i)), i + 1) }
         self.slots.set(slots)
     }

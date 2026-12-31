@@ -6,7 +6,7 @@
 //! token is a view of the source, never a copy; building the tree appends one word an entry.
 
 use @std.engine.encoding.{Encoded}
-use lexicon.{SyntaxLexed, named_from}
+use lexicon.{named_from}
 use numbers.{
     ERROR_KIND,
     HOLE_KIND,
@@ -19,6 +19,7 @@ use numbers.{
     kind_set,
 }
 use sparse.{SyntaxSparse}
+use tokens.{KIND_IN, SyntaxLexed, cell_rest, lexed_of}
 use words.{SyntaxWord}
 
 /// An entry, read: a token (its kind, its place among the tokens), a node of a rule, a token missing where one of
@@ -51,24 +52,21 @@ export type SyntaxTree = {
     bound: SyntaxSparse<List<string>> = SyntaxSparse { at: [], of: [] },
 }
 
-/// An entry as one word: its kind in the low sixteen bits, `rest` above them.
-export fn cell(kind: SyntaxKind, rest: int) -> int { kind.of | (rest << 16) }
-
 impl SyntaxTree {
     /// How many entries the tree holds.
     fn count() -> int { self.cells.length }
 
     /// The kind of the entry `e`.
-    fn kind(e: int) -> SyntaxKind { SyntaxKind(self.cells[e] & 65535) }
+    fn kind(e: int) -> SyntaxKind { SyntaxKind(self.cells[e] & KIND_IN) }
 
     /// How many entries `e` spans, itself among them: a token, one.
     fn size(e: int) -> int {
         let cell = self.cells[e]
-        if is_token(SyntaxKind(cell & 65535)) { 1 } else { cell >> 16 }
+        if is_token(SyntaxKind(cell & KIND_IN)) { 1 } else { cell_rest(cell) }
     }
 
     /// The place among the tokens of the token `e`.
-    fn place(e: int) -> int { self.cells[e] >> 16 }
+    fn place(e: int) -> int { cell_rest(self.cells[e]) }
 
     /// The note of the noted entry `e`: what an error wanted, or what a hole stands for. The notes are in entry order,
     /// so it is found by halving.
@@ -105,7 +103,7 @@ impl SyntaxTree {
     /// Where the text read before anything failed ends: past the last significant token before the first error.
     fn read_to() -> int {
         let last? = self.written_in(0, self.failing()).last() else { return 0 }
-        self.lexed.ends[self.place(last)]
+        self.lexed.end(self.place(last))
     }
 
     /// The entry the first error begins at, the tokens it passed over among its own; past the last where none is.
@@ -118,7 +116,7 @@ impl SyntaxTree {
     fn written_in(from: int, to: int) -> List<int> { [x for x in from..to if is_significant(self.kind(x))] }
 
     /// The text of the token at `place`.
-    fn token_text(place: int) -> string { self.text.substring(self.start_of(place), self.lexed.ends[place]) }
+    fn token_text(place: int) -> string { self.text.substring(self.start_of(place), self.lexed.end(place)) }
 
     /// The children of `e` that are rules' nodes, first to last.
     fn nodes_in(e: int) -> List<int> { self.children(e).filter((c) -> self.rule_of(c) != null) }
@@ -192,7 +190,7 @@ impl SyntaxTree {
     }
 
     /// Where the token at `place` starts: where the one before it ends.
-    fn start_of(place: int) -> int { if place == 0 { 0 } else { self.lexed.ends[place - 1] } }
+    fn start_of(place: int) -> int { self.lexed.start(place) }
 
     /// The children of `e` the path `p` reaches: every one it reads, or the first where it reads one.
     fn along(e: int, p: SyntaxPath, near: SyntaxNear? = null) -> List<int> {
@@ -303,7 +301,7 @@ impl SyntaxTree {
     fn span_of(e: int) -> SyntaxSpan? {
         let places = [self.place(x) for x in e - self.size(e) + 1..e + 1 if is_significant(self.kind(x))]
         let last? = places.last() else { return null }
-        SyntaxSpan { from: self.start_of(places[0]), to: self.lexed.ends[last] }
+        SyntaxSpan { from: self.start_of(places[0]), to: self.lexed.end(last) }
     }
 
     /// Where `e` is said to stand: its span; for one holding no significant token — a token found missing — the token
@@ -324,8 +322,8 @@ impl SyntaxTree {
         let first? = (e - self.size(e) + 1..e + 1).find((x) -> self.significant_at(x)) else { return [] }
         mut at = self.place(first) - 1
         mut back: List<int> = []
-        while at >= 0 && (self.lexed.kinds[at] == kind || over.contains(self.lexed.kinds[at])) {
-            if self.lexed.kinds[at] == kind { back.push(at) }
+        while at >= 0 && (self.lexed.kind(at) == kind || over.contains(self.lexed.kind(at))) {
+            if self.lexed.kind(at) == kind { back.push(at) }
             at = at - 1
         }
         [back[back.length - 1 - i] for i in 0..back.length]
@@ -342,7 +340,7 @@ impl SyntaxTree {
     fn parted(a: int, b: int) -> bool {
         self
             .text
-            .substring(self.lexed.ends[self.place(a)], self.start_of(self.place(b)))
+            .substring(self.lexed.end(self.place(a)), self.start_of(self.place(b)))
             .contains("\n")
     }
 
@@ -429,14 +427,14 @@ impl SyntaxTree {
 
     /// This tree with the token at each place `spellings` names spelled as it says: every entry as it stands.
     fn respelled(spellings: Map<int, string>) -> SyntaxTree {
-        let texts = [spellings.get(p) ?? self.token_text(p) for p in 0..self.lexed.ends.length]
+        let texts = [spellings.get(p) ?? self.token_text(p) for p in 0..self.lexed.count()]
         mut ends: List<int> = []
         mut at = 0
         for t in texts {
             at = at + t.length
             ends.push(at)
         }
-        self with { text: texts.join(""), lexed: self.lexed with { ends: ends } }
+        self with { text: texts.join(""), lexed: lexed_of(self.lexed.kinds(), ends) }
     }
 
     /// Every entry in source order, each node before what it holds: keyed by where it starts, the outer first — one radix

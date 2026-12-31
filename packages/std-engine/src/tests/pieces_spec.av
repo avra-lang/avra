@@ -1,0 +1,95 @@
+//! A long run in pieces, held to the list of the same words: what is put in is read back, across the edge of a piece, and what it has
+//! room for past what it holds is no part of how long it is.
+use @std.test.{same}
+use @std.engine.hash.{hash_of_words}
+use pieces.{EngineHashRun, EnginePieces, PIECE_BITS}
+use halves.{EngineHalfRun}
+
+const PIECE: int = 65536
+
+/// The `i`th word put in.
+fn word_of(i: int) -> int { i * 7919 - 13 }
+
+fn run_of(n: int) -> EnginePieces {
+    let run = EnginePieces {}
+    for i in 0..n { run.push(word_of(i)) }
+    run
+}
+
+fn told(words: List<int>) -> string { words.map((w) -> "${w}").join(" ") }
+
+/// `n` hashes, the low word of each its place.
+fn hashes_of(n: int) -> EngineHashRun {
+    let run = EngineHashRun {}
+    for i in 0..n { run.push(hash_of_words(word_of(i), i)) }
+    run
+}
+
+spec "a run of words in pieces" {
+    then "reads back each word, on both sides of a piece's edge, and as many as were put in" {
+        let run = run_of(PIECE * 2 + 3)
+        let whole = (0..PIECE * 2 + 3).all((i) -> run.at(i) == word_of(i))
+        same(
+            "${whole}, ${1 << PIECE_BITS} ${run.count.get()} ${run.pieces.get().length}",
+            "true, 65536 131075 3",
+        )
+    }
+
+    then "one word written anew leaves those beside it, in its piece and in the next" {
+        let run = run_of(PIECE + 2)
+        run.set_at(PIECE - 1, 5)
+        run.set_at(PIECE, 6)
+        same(
+            told([PIECE - 2, PIECE - 1, PIECE, PIECE + 1].map((i) -> run.at(i))),
+            told([word_of(PIECE - 2), 5, 6, word_of(PIECE + 1)]),
+        )
+    }
+
+    then "a piece that is full holds what it held, however long the run grows" {
+        let run = run_of(PIECE)
+        let first = run.pieces.get()[0].get()
+        for i in PIECE..PIECE * 3 { run.push(word_of(i)) }
+        run.set_at(PIECE * 2, 1)
+        same(
+            "${run.pieces.get()[0].get() == first} ${run.pieces.get().all((p) -> p.get().length == PIECE)}",
+            "true true",
+        )
+    }
+
+    then "numbers two to a word are read back over a piece's edge, the greatest there is among them" {
+        let run = EngineHalfRun {}
+        for i in 0..PIECE * 2 + 3 { run.push(i) }
+        run.set_at(PIECE * 2 - 1, 4294967295)
+        run.set_at(PIECE * 2, 0)
+        same(
+            told([131070, 131071, 131072, 131073].map((i) -> run.at(i)).concat([run.count.get()])),
+            "131070 4294967295 0 131073 131075",
+        )
+    }
+}
+
+spec "a run of hashes in pieces" {
+    then "each is read back whole, on both sides of a piece's edge, one written anew among them" {
+        let run = hashes_of(PIECE / 2 + 2)
+        run.set_at(PIECE / 2 - 1, hash_of_words(1, 2))
+        same(
+            told(
+                [32766, 32767, 32768, 32769]
+                    .flat_map((i) -> [run.at(i).high, run.at(i).low])
+                    .concat([run.count()]),
+            ),
+            told([word_of(32766), 32766, 1, 2, word_of(32768), 32768, word_of(32769), 32769, 32770]),
+        )
+    }
+
+    then "one is told from its like, and from another of the same low word" {
+        let run = hashes_of(PIECE / 2 + 2)
+        let there = [32767, 32768, 32769].map(
+            (i) -> "${run.holds(i, hash_of_words(word_of(32768), 32768))}",
+        )
+        same(
+            "${there.join(" ")} ${run.holds(32768, hash_of_words(0, 32768))}",
+            "false true false false",
+        )
+    }
+}
