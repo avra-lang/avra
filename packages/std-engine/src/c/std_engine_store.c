@@ -1912,8 +1912,8 @@ static int64_t files_left(Store* s) {
     return r == 0 ? count : -1;
 }
 
-/* Every file the list of `n` says leaves, and no build took up again, let go: none that is kept, nor one a record of a
-   segment that stays is of. A build takes one up under the lock held here. */
+/* Every file the list of `n` says leaves, and no build took up again, let go: none a record still names, the segments of `n` gone by
+   now. One whose segment leaves under a later number goes by the list of that one. A build takes one up under the lock held here. */
 static void files_gone(Store* s, int64_t n) {
     int turn = files_turn(s);
     int64_t length, high, low;
@@ -1928,10 +1928,7 @@ static void files_gone(Store* s, int64_t n) {
         Slot stands;
         char file[1100];
         if (!(v->at & 1) || !named_hash(list + (v->at >> 1) + 2, &high, &low)) continue;
-        if (found(s, low, &stands)) {
-            int64_t k = live_from(s, stands.at);
-            if (!s->segments[slot_segment(stands)].doomed || (k < s->live_count && s->live[k] == stands.at)) continue;
-        }
+        if (found(s, low, &stands)) continue;
         blob_path(s, high, low, file, sizeof file);
         s->swept += unlink(file) == 0;
     }
@@ -2151,29 +2148,36 @@ int64_t avra_engine_store_turn_taken(void* p) {
 
 void avra_engine_store_turn_ended(int64_t turn) { avra_lock_ended((int)turn); }
 
-/* How many big blobs the segments standing record whose file is gone or cut short, only those last told to be kept where
-   `kept`: of these a whole store has none. Nothing is written. */
-int64_t avra_engine_store_files_lost(void* p, int64_t kept) {
+/* The big blobs the segments standing record whose file is gone or cut short: a whole store has none. Each is a `Lost`, `got_length` octets
+   of them in all, good until this is asked again. A sweep lets a segment go before the files it records, so where the segment this store
+   mapped has gone since, it lost none of them. Nothing is written. */
+typedef struct { int64_t high, low, length; char segment[NAME]; } Lost;
+
+void* avra_engine_store_files_lost(void* p) {
+    static Lost* lost;
     Store* s = p;
-    if (kept) live_counted(s);
     Table seen = { 0 };
-    int64_t lost = 0;
+    int64_t count = 0;
     for (int64_t i = 0; i < s->count; i++) {
         Segment* g = &s->segments[i];
         segment_mapped(g);
         for (int64_t at = 0, size; !g->gone && (size = record_size(g, at)); at += size) {
-            int64_t high = word(g->map + at + 8), low = word(g->map + at + 16), told = seen.used;
-            if (record_kind(g->map + at) != OWN_FILE) continue;
-            int64_t k = kept ? live_from(s, slot_at(i, at)) : 0;
-            if (kept && (k == s->live_count || s->live[k] != slot_at(i, at))) continue;
-            table_put(NULL, &seen, (Slot){ low, 1 });
-            if (seen.used == told) continue;
-            char file[1100];
+            int64_t high = word(g->map + at + 8), low = word(g->map + at + 16);
+            char file[1200];
+            if (record_kind(g->map + at) != OWN_FILE || table_slot(&seen, low)) continue;
             blob_path(s, high, low, file, sizeof file);
-            lost += !file_whole(file, record_length(g->map + at));
+            if (!file_whole(file, record_length(g->map + at))) {
+                segment_path(g, file, sizeof file);
+                if ((g->gone = access(file, F_OK) != 0)) break;
+                if (!(count & (count - 1))) lost = realloc(lost, (size_t)(count ? count * 2 : 1) * sizeof(Lost));
+                lost[count] = (Lost){ high, low, (int64_t)strlen(g->name) };
+                memcpy(lost[count++].segment, g->name, NAME);
+            }
+            table_put(NULL, &seen, (Slot){ low, 1 });
         }
     }
     free(seen.slots);
+    got_length = count * (int64_t)sizeof(Lost);
     return lost;
 }
 
@@ -2182,12 +2186,8 @@ static int64_t files_octets(const char* dir) {
     DIR* d = opendir(dir);
     int64_t total = 0;
     struct stat st;
-    struct dirent* e;
-    while (d && (e = readdir(d))) {
-        char file[1200];
-        snprintf(file, sizeof file, "%s/%s", dir, e->d_name);
-        if (e->d_name[0] != '.' && stat(file, &st) == 0) total += st.st_size;
-    }
+    for (struct dirent* e; d && (e = readdir(d));)
+        total += e->d_name[0] != '.' && fstatat(dirfd(d), e->d_name, &st, 0) == 0 ? st.st_size : 0;
     if (d) closedir(d);
     return total;
 }

@@ -1,0 +1,140 @@
+//! What a store says of the blobs whose files are gone: one that lost a file is told from one a sweep lets go of beside it.
+use @std.engine.hash.{EngineHash, hash, hashes_of}
+use @std.engine.store.{COPY_MOST, EngineDiskStore, EnginePath, disk_store}
+use @std.io.{exists, remove, write_bytes}
+use @std.test.{case_dir, must, same}
+
+/// A blob of its own file, the `n`th.
+fn big(n: int) -> Bytes { [(i + n) % 251 for i in 0..70000].bytes()! }
+
+/// A blob that lies in its segment, the `n`th.
+fn small(n: int) -> Bytes { [(i + n) % 241 for i in 0..700].bytes()! }
+
+fn dir_of_case(name: string) -> EnginePath { EnginePath("${case_dir()}/${name}") }
+
+/// The sweep `s` began taken on, `keep` told again each time it is asked for, until `ends` holds of what a step came to, or it ends: whether
+/// `ends` held.
+fn swept_until(s: EngineDiskStore, keep: List<EngineHash>, ends: fn(string) -> bool) -> bool {
+    for _n in 0..100 {
+        let came = match s.swept() {
+            .Done(_) -> "done",
+            .More -> "more",
+            .Stands -> "stands",
+            .Moved -> "moved",
+            .Unkept -> "unkept",
+            .Short(_) -> "short",
+        }
+        if came == "moved" { s.kept_through(hashes_of(keep)) }
+        if ends(came) { return true }
+        if came != "more" && came != "moved" { return false }
+    }
+    false
+}
+
+/// `all` kept by a store of their own.
+fn wrote(dir: EnginePath, all: List<Bytes>) {
+    let s = disk_store(dir)
+    for b in all { let _ = s.kept(b) }
+    s.closed()
+}
+
+/// A store that read a blob beside a sweep that has listed it to leave, asked once the sweep has let go of it: whether it was listed, whether
+/// the sweep ended, and how many blobs the store says are lost.
+fn looked_beside(dir: EnginePath) -> string {
+    wrote(dir, [big(0)])
+    let sweep = disk_store(dir)
+    sweep.sweeping(0, COPY_MOST)
+    sweep.kept_through(hashes_of([]))
+    let listed = swept_until(sweep, [], (c) -> c == "moved")
+    let looks = disk_store(dir)
+    looks.sweeping(0, COPY_MOST)
+    let read = looks.blob(hash(big(0))) == big(0)
+    let went = swept_until(sweep, [], (c) -> c == "done")
+    sweep.closed()
+    let lost = looks.lost_files().length
+    looks.closed()
+    "${listed} ${read} ${went} ${lost}"
+}
+
+/// Whether a list stands of what leaves under the number `n`.
+fn numbered(dir: EnginePath, n: int) -> bool { exists("${dir.of}/leaving/${n}") }
+
+/// A blob two stores recorded at once, beside `dead` of each, their two segments leaving under numbers of their own while a store stands
+/// that opened between the two: whether both were listed, and how many blobs are lost once the first has gone.
+fn recorded_twice(dir: EnginePath, dead: List<List<Bytes>>) -> string {
+    let keep = [small(n) for n in 1..3]
+    let writers = [disk_store(dir) for _n in 0..2]
+    for n, w in writers { let _ = w.kept(keep[n]) }
+    for w in writers { let _ = w.kept(big(0)) }
+    for n, w in writers { for b in dead[n] { let _ = w.kept(b) } }
+    for w in writers { w.closed() }
+    let before = disk_store(dir)
+    let kept = keep.map(hash(it))
+    let sweep = disk_store(dir)
+    sweep.sweeping(0, copy_most: 1)
+    sweep.kept_through(hashes_of(kept))
+    let one = swept_until(sweep, kept, (_c) -> numbered(dir, 2))
+    let between = disk_store(dir)
+    let two = swept_until(sweep, kept, (_c) -> numbered(dir, 3))
+    before.closed()
+    let _ = swept_until(sweep, kept, (c) -> c == "stands")
+    let after = disk_store(dir)
+    let lost = after.lost_files().length
+    for s in [after, between, sweep] { s.closed() }
+    "${one} ${two} ${!numbered(dir, 1)} ${lost}"
+}
+
+/// A blob whose file a sweep lists before its writer records it, its segment listed by the next sweep under a later number while a store
+/// stands from between the two: whether both were listed, and how many blobs are lost once the first list is done with.
+fn recorded_late(dir: EnginePath) -> string {
+    wrote(dir, [small(0)])
+    let before = disk_store(dir)
+    let writer = disk_store(dir)
+    must(write_bytes("${dir.of}/blobs/${hash(big(0)).spelled()}", big(0)))
+    let first = disk_store(dir)
+    first.sweeping(0, COPY_MOST)
+    first.kept_through(hashes_of([]))
+    let one = swept_until(first, [], (_c) -> numbered(dir, 2))
+    first.closed()
+    let _ = writer.kept(big(0))
+    writer.closed()
+    let between = disk_store(dir)
+    let second = disk_store(dir)
+    second.sweeping(0, COPY_MOST)
+    second.kept_through(hashes_of([]))
+    let two = swept_until(second, [], (_c) -> numbered(dir, 3))
+    before.closed()
+    let _ = swept_until(second, [], (c) -> c == "stands")
+    let after = disk_store(dir)
+    let lost = after.lost_files()
+    for s in [after, between, second] { s.closed() }
+    "${one} ${two} ${!numbered(dir, 1)} ${lost.length}"
+}
+
+spec "store — the blobs it says it lost" {
+    then "disk: none is what a sweep let go of while the store was looked over" {
+        same(looked_beside(dir_of_case("beside")), "true true true 0")
+    }
+    then "disk: none is one two segments record, of which one has left and the other is to leave" {
+        let more = [small(n) for n in 10..14]
+        same(
+            "${recorded_twice(dir_of_case("first"), [more, []])}, ${recorded_twice(dir_of_case("second"), [[], more])}",
+            "true true true 0, true true true 0",
+        )
+    }
+    then "disk: none is one two lists name, though the first is done with while its record waits for the second" {
+        same(recorded_late(dir_of_case("late")), "true true true 0")
+    }
+    then "disk: one is a blob whose file is gone and whose record stands, told with the segment that records it" {
+        let dir = dir_of_case("gone")
+        wrote(dir, [big(0), big(1)])
+        must(remove("${dir.of}/blobs/${hash(big(0)).spelled()}"))
+        let s = disk_store(dir)
+        defer s.closed()
+        let lost = s.lost_files()
+        same(
+            "${lost.map(it.blob) == [hash(big(0))]} ${exists("${dir.of}/segments/${lost[0].segment}")}",
+            "true true",
+        )
+    }
+}

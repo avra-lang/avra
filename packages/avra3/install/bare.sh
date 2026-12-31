@@ -5,12 +5,15 @@
 #   sh bare.sh <what release.sh left> [<image>...]
 #
 # Each check says one line, `ok` or `WRONG`; the last line says how many systems were tried whole and how many checks went
-# wrong. DOCKER names what runs a container, `docker` where it is not said.
+# wrong. DOCKER names what runs a container, `docker` where it is not said; SERVED the address a release is served at, where
+# another holds this one's own. A store that is not whole is kept in the folder beside the release whose name is the release's
+# and `.stores`.
 set -u
 
 # image | what the installer says there
 SYSTEMS='
 ubuntu:22.04 | is installed
+ubuntu:24.04 | is installed
 ubuntu:26.04 | is installed
 fedora:45    | is installed
 almalinux:9  | is installed
@@ -25,7 +28,10 @@ trap_lists | packages/std-avra/src/features/defers/tests/trap_lists
 crud_board | packages/std-crud/src/tests/crud_board
 '
 
-SERVED=127.0.0.1:8099
+SERVED=${SERVED:-127.0.0.1:8099}
+# the ports the app is visited at, and the tool's server stands on
+VISITED=8311
+ASKED=8312
 
 rows() { printf '%s\n' "$1" | sed -e '/^$/d' -e 's/ *| */|/'; }
 
@@ -38,17 +44,27 @@ asked() {
     done
 }
 
+# Whether what is served is the release in `$1`, and no other's that had the address first.
+serves() {
+    for l in "$1"/newest/*.list; do
+        [ "$(curl -fsS --retry 5 --retry-delay 1 --retry-connrefused "http://$SERVED/newest/${l##*/}")" = "$(cat "$l")" ] || return 1
+    done
+}
+
 tried() {
-    made=$(cd "$1" && pwd) tree=$(cd "$(dirname "$0")/../../.." && pwd) docker=${DOCKER:-docker}
+    made=$(cd "$1" && pwd) tree=$(cd "$(dirname "$0")/../../.." && pwd) docker=${DOCKER:-docker} stores=$made.stores
     shift
     ls "$made"/newest/*.list >/dev/null 2>&1 || { echo "no finished release stands in $made" >&2; exit 2; }
+    mkdir -p "$stores"
     said=$(mktemp)
-    server=$($docker run -d --rm --network host -v "$made:/served:ro" busybox httpd -f -p $SERVED -h /served) || exit 2
+    server=$($docker run -d --rm --network host -v "$made:/served:ro" busybox httpd -f -p "$SERVED" -h /served) || exit 2
     trap '$docker kill "$server" >/dev/null; rm -f "$said"' EXIT
+    serves "$made" || { echo "$SERVED does not serve what stands in $made: another server stands there" >&2; exit 2; }
     asked "$@" | while IFS='|' read -r image must; do
-        timeout 600 $docker run --rm --network host -v "$tree:/tree:ro" "$image" \
+        timeout 600 $docker run --rm --network host -e "SERVED=$SERVED" -v "$tree:/tree:ro" -v "$stores:/stores" "$image" \
             sh /tree/packages/avra3/install/bare.sh inside "$must" 2>&1 </dev/null
     done | tee "$said"
+    find "$stores" -maxdepth 0 -empty -delete
     all=$(asked "$@" | wc -l) whole=$(grep -c '^ended' "$said") wrong=$(grep -c '^WRONG' "$said")
     echo "$whole systems of $((all)) tried whole, $wrong checks went wrong"
     [ "$all" -gt 0 ] && [ "$whole" -eq "$all" ] && [ "$wrong" = 0 ]
@@ -198,6 +214,58 @@ dev() {
     if [ $ended = 0 ] && ! curl -s -m 5 http://127.0.0.1:8123/ >/dev/null; then ok "dev ends when it is told to"; else wrong "dev, told to end, ended $ended"; fi
 }
 
+# A web app as a user writes one — a login, two linked records in SQLite, forms, a JSON API, tests of its own — tested, built as
+# one file, visited, and told to stop.
+library() {
+    cp -R /tree/packages/avra3/install/library /tmp/library
+    well "the library's own tests" "$AVRA" test /tmp/library
+    if ! "$AVRA" build /tmp/library link=whole >/tmp/built 2>/tmp/said; then
+        wrong "the library does not build"
+        return
+    fi
+    LIBRARY_DB=/tmp/library.db PORT=$VISITED "$(tail -1 /tmp/built)" >/tmp/served 2>&1 &
+    app=$!
+    curl -sS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$VISITED/login" 2>/dev/null
+    sh /tmp/library/visit.sh "$VISITED" >/tmp/said 2>&1
+    if [ "$(cat /tmp/said)" = "$(cat /tmp/library/visit.expected)" ]; then ok "the library answers a visit"; else wrong "the library answers a visit otherwise"; fi
+    kill -TERM $app
+    wait $app
+    if curl -sS "http://127.0.0.1:$VISITED/login" >/tmp/said 2>&1; then wrong "the library answers after it was told to stop"; else ok "the library stops when it is told to"; fi
+}
+
+# A command-line tool as a user writes one: it reads JSON and asks an https address, built as one file.
+ledger() {
+    cp -R /tree/packages/avra3/install/ledger /tmp/ledger
+    if ! "$AVRA" build /tmp/ledger link=whole >/tmp/built 2>/tmp/said; then
+        wrong "the ledger does not build"
+        return
+    fi
+    sh /tmp/ledger/use.sh "$(tail -1 /tmp/built)" "$ASKED" >/tmp/said 2>&1
+    if [ "$(cat /tmp/said)" = "$(cat /tmp/ledger/use.expected)" ]; then ok "the ledger says what it should"; else wrong "the ledger says another thing"; fi
+}
+
+# Each std package laid here that has C of its own, reached by a program and built both ways: its C came compiled. One whose C
+# reads headers of the machine that compiles it is no user's to link, and one with no library no user's to name.
+with_c() {
+    cd "$(dirname "$(readlink -f "$AVRA")")/../packages" || { : >/tmp/said; wrong "no std package is laid beside the compiler"; return; }
+    reached=0
+    for p in std-*; do
+        [ -n "$(find "$p" -name '*.c' | head -1)" ] || continue
+        ! grep -q '^include *=.*${' "$p/avra.toml" || continue
+        grep -q '^\[lib\]' "$p/avra.toml" || continue
+        lib=$p/$(sed -n '/^\[lib\]/,/^\[/s/^path *= *"\(.*\)"/\1/p' "$p/avra.toml")
+        name=$(sed -n -e 's/^export \(once \)\{0,1\}\(fn\|type\|enum\|trait\|component\) \([A-Za-z_0-9]*\).*/\3/p' -e 's/^export use .*{\([A-Za-z_0-9]*\).*/\1/p' "$lib" | head -1)
+        reached=$((reached + 1))
+        printf 'use @std.%s.{%s}\n\nprintln("reached")\n' "${p#std-}" "$name" >/tmp/reached.av
+        echo reached >/tmp/reached.expected
+        package "with-$p" /tmp/reached.av
+        prints "with-$p" /tmp/reached.expected
+        prints "with-$p" /tmp/reached.expected link=whole
+    done
+    cd /
+    if [ $reached -gt 0 ]; then ok "$reached std packages of C reached"; else : >/tmp/said; wrong "no std package of C was found"; fi
+}
+
 # C of a package's own takes a C compiler, and is refused by its file's name where none stands.
 c_refused() {
     printf 'extern fn own_n() -> int\n\nprintln("${own_n()}")\n' >/tmp/with_c.av
@@ -209,6 +277,15 @@ c_refused() {
     else
         wrong "C of a package's own is not refused by name"
     fi
+}
+
+# The store looked over. One that is not whole is kept as it lies, then asked again once whatever a build left running has had time to end.
+store_whole() {
+    if "$AVRA" --verify >/tmp/said 2>&1; then ok "its store is whole"; return; fi
+    wrong "its store is whole"
+    cp -R "$HOME/.avra/shared-store" "/stores/$ID-$VERSION_ID" && echo "        it is kept as $ID-$VERSION_ID"
+    sleep 20
+    if "$AVRA" --verify >/tmp/said 2>&1; then echo "        asked again 20 s later, it is whole"; else sed 's/^/        20 s later: /' /tmp/said; fi
 }
 
 inside() {
@@ -225,14 +302,17 @@ inside() {
         hello whole link=whole
         programs
         dev
+        with_c
+        library
+        ledger
         c_refused
-        well "its store is whole" "$AVRA" --verify
+        store_whole
     fi
     echo "ended $PRETTY_NAME"
 }
 
 case ${1:-} in
-    '') sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    '') sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
     inside) inside "$2" ;;
     *) tried "$@" ;;
 esac

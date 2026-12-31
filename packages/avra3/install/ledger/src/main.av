@@ -1,0 +1,54 @@
+//! ledger <file.json> --url <https address>: the amounts in the file, and what the address answered.
+use @std.cli.{cli, command, arg, option, CliResult, Runnable}
+use @std.https.{get}
+use @std.io.{read_text}
+use @std.meta.{derive}
+use @std.process.{Exit, exit}
+use @std.validate.{Decode}
+
+@derive(Decode)
+export type Entry = { name: string, amount: float }
+
+@derive(Decode)
+export type Ledger = { currency: string, entries: List<Entry> }
+
+export fn total(l: Ledger) -> float { l.entries.fold(0.0, (sum: float, e: Entry) -> sum + e.amount) }
+
+fn fail_with(why: string) -> int {
+    eprintln("ledger: ${why}")
+    1
+}
+
+fn summed(a: CliResult) -> int {
+    let file = a.args.get("file") ?? ""
+    let text = read_text(file) catch e -> { return fail_with(e.describe().message) }
+    let ledger = Ledger.from_json(text, .Lax) catch issues -> { return fail_with("${file}:\n${issues.report()}") }
+    println("${ledger.entries.length} entries, ${total(ledger)} ${ledger.currency}")
+    let url = a.options.get("url") ?? ""
+    let answer = get(url) catch e -> { return fail_with(e.describe().message) }
+    let body = answer.body.text() ?? ""
+    println("${url} answered ${answer.status}, ${body.length} characters")
+    0
+}
+
+type Sum = {}
+
+impl Runnable for Sum {
+    fn run(args: CliResult) -> int { summed(args) }
+}
+
+command sum {
+    description: "Sum a ledger and ask an address"
+    arg file { description: "a JSON ledger", required: true }
+    option url { description: "an https address", default: "https://example.com" }
+    run: Sum {}
+}
+
+cli ledger {
+    description: "Sums a JSON ledger"
+    version: "0.1.0"
+    commands: [sum]
+}
+
+let code = ledger.run()
+exit(if code == 0 { Exit.Clean } else { Exit.Code(code) })

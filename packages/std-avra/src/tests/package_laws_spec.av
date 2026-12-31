@@ -30,6 +30,18 @@ fn both_said(main: string, module: string) -> string {
     "${checked} | ${built}"
 }
 
+/// The kinds `check` says of that package, whose manifest names no entry of its own, and those a build of it says: `|` between.
+fn entry_said(main: string, module: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let t = package_of(ctx.engine, main, module)
+    ctx.engine.buffered(
+        EnginePlace.Package("t").at(MANIFEST),
+        "[package]\nname = \"t\"\nversion = \"0.0.1\"\n",
+    )
+    let kinds = (said: List<AvraVoice>) -> said.map(it.kind?.word ?? "").join(", ")
+    "${kinds(t.checked().map(it.voice))} | ${kinds(t.program("src/main.av").refused.map(it.voice))}"
+}
+
 /// Twice `said`, as `check` and a build each say it.
 fn twice(said: string) -> string { "${said} | ${said}" }
 
@@ -73,6 +85,44 @@ spec "package laws — said by check and by build alike" {
         same(
             "${t.checked().map(it.voice.kind?.word ?? "").join(", ")} | ${built("src/main.av")} | ${built("src/m/b.av")}",
             "${twice("declarations.statement_apart")} | ",
+        )
+    }
+    then "a `fn main` of the entry nothing calls" {
+        same(
+            entry_said("fn main() {}\n", "export fn here() -> int { 1 }\n"),
+            twice("declarations.main_uncalled"),
+        )
+    }
+    then "one that calls itself alone, as one nothing calls" {
+        same(
+            entry_said("export fn main() { main() }\n", "export fn here() -> int { 1 }\n"),
+            twice("declarations.main_uncalled"),
+        )
+    }
+    then "one of a file that stands alone, which no manifest names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("t").at("x.av"), "fn main() {}\n")
+        let t = AvraPackage { name: "t" }
+        t.list(AvraSources { root: "", paths: ["x.av"] })
+        same(
+            "${t.checked().map(it.voice.kind?.word ?? "").join(", ")} | ${t.program("x.av").refused.map(it.voice.kind?.word ?? "").join(", ")}",
+            twice("declarations.main_uncalled"),
+        )
+    }
+    then "no `fn main` its file calls, on a line or in a fn, or that another file imports, or that stands in a module" {
+        same(
+            [
+                entry_said("fn main() {}\n\nmain()\n", "export fn here() -> int { 1 }\n"),
+                entry_said(
+                    "fn main() {}\nfn run() { main() }\n\nrun()\n",
+                    "export fn here() -> int { 1 }\n",
+                ),
+                entry_said("export fn main() {}\n", "use t.{main}\n\nexport fn here() { main() }\n"),
+                entry_said("let _ = 1\n", "export fn main() {}\n"),
+            ]
+                .distinct()
+                .join(", "),
+            twice(""),
         )
     }
     then "a host fn two files declare with two signatures, at each" {

@@ -1,13 +1,16 @@
 //! WHETHER A STORE IS WHOLE: every record its kept frontiers reach lies in it, every blob's file stands and is what it is named by. One
 //! that began from what ships with a compiler was told which records that left out; those are counted by themselves, and no other is.
 use @std.engine.frontier.{EngineCompaction}
-use @std.engine.store.{EngineDiskStore}
+use @std.engine.store.{EngineDiskStore, EngineFileLost}
 
-/// What a marking of a store found of it, each a count: of blobs recorded, those whose file is gone, `files_kept_gone` of them kept, and those
+/// How many of the blobs a store lost are named.
+const FILES_NAMED: int = 20
+
+/// What a marking of a store found of it: of the blobs recorded, those whose file is gone, and how many of them are kept; how many blobs
 /// kept that are not what they are named by; the files no record names; of the records its frontiers reach, those that lie in it, those
 /// it began without, and those it lost; and each run whose last frontier stands in it, by its name.
 export type EngineWhole = {
-    files_gone: int,
+    files_gone: List<EngineFileLost>,
     files_kept_gone: int,
     broken: int,
     strays: int,
@@ -20,10 +23,11 @@ export type EngineWhole = {
 impl EngineCompaction {
     /// What this marking found of `store`, which it marked.
     fn found_of(store: EngineDiskStore) -> EngineWhole {
+        let gone = store.lost_files()
         let missing = self.engine.missing_among(self.reached, self.engine.lacking())
         EngineWhole {
-            files_gone: store.lost_files(),
-            files_kept_gone: store.kept_files_lost(),
+            files_gone: gone,
+            files_kept_gone: gone.filter((f) -> self.reached.has(f.blob)).length,
             broken: store.not_as_named(self.reached),
             strays: store.stray_files(),
             holds: self.reached.count() - missing.began_without.length - missing.lost,
@@ -36,14 +40,26 @@ impl EngineCompaction {
 
 impl EngineWhole {
     /// Whether nothing of it is gone.
-    fn stands() -> bool { self.files_gone == 0 && self.lost == 0 && self.broken == 0 }
+    fn stands() -> bool { self.files_gone.is_empty() && self.lost == 0 && self.broken == 0 }
 
     /// Whether the last run of `program` as `name` stands in it: a frontier that went with its own record is missed by nothing else.
     fn holds_run(name: string, program: string) -> bool { frontiers_shared(name, program, null).any((n) -> self.runs.contains(n)) }
 
-    /// It as a line says it.
+    /// It as a line says it, then each blob whose file is gone, and the segment that records it, up to `FILES_NAMED`.
     fn said() -> string {
+        let named = self
+            .files_gone
+            .take(FILES_NAMED)
+            .map(
+                (f) -> "\n  the file of blob ${f.blob.spelled()} is gone, which `${f.segment}` records",
+            )
+        let rest = self.files_gone.length - named.length
+        "${self.counted()}${named.join("")}${if rest > 0 { "\n  and ${rest} more" } else { "" }}"
+    }
+
+    /// Its counts as a line says them.
+    fn counted() -> string {
         let without = if self.began_without == 0 { "" } else { "; ${self.began_without} more it began without" }
-        "${self.files_gone} blobs recorded whose file is gone, ${self.files_kept_gone} of them kept; ${self.strays} files no record names; ${self.broken} kept blobs are not what they are named by; ${self.lost} records kept frontiers reach lie nowhere, ${self.holds} lie here${without}"
+        "${self.files_gone.length} blobs recorded whose file is gone, ${self.files_kept_gone} of them kept; ${self.strays} files no record names; ${self.broken} kept blobs are not what they are named by; ${self.lost} records kept frontiers reach lie nowhere, ${self.holds} lie here${without}"
     }
 }

@@ -55,6 +55,21 @@ export type EngineDiskStore = {
     reads: EngineReads? = null,
 }
 
+/// A blob whose record stands in `segment`, and whose file is gone or cut short.
+export type EngineFileLost = { blob: EngineHash, segment: string }
+
+/// How many octets the store tells each such blob in: its hash, how long its segment's name is, and the name.
+const LOST_OCTETS: int = 144
+
+/// The one told at `at` of `all`.
+fn lost_at(all: Bytes, at: int) -> EngineFileLost {
+    let name = at + 24
+    EngineFileLost {
+        blob: hash_of_words(avra_engine_word_at(all, at), avra_engine_word_at(all, at + 8)),
+        segment: all.slice(name, name + avra_engine_word_at(all, at + 16)).text() ?? "",
+    }
+}
+
 /// The store in `dir`, made where none stands; `full` hears of each write its disk has no room for. One that could not be
 /// made keeps nothing, and tells that at each write. `clock` says when each name is written: the newest of a key wins; `reads` hears what is read.
 export fn disk_store(
@@ -432,11 +447,13 @@ impl EngineDiskStore {
         if held == 0 { EngineJobHeld.Here } else if held == -1 { EngineJobHeld.Withheld } else { EngineJobHeld.NoStore }
     }
 
-    /// How many blobs the store records whose file is gone: none in a whole store. Nothing is written.
-    fn lost_files() -> int { avra_engine_store_files_lost(self.live(), 0) }
-
-    /// How many of those are of what `kept_through` was last told: none, unless something kept was let go of.
-    fn kept_files_lost() -> int { avra_engine_store_files_lost(self.live(), 1) }
+    /// The blobs the store records whose file is gone or cut short: none in a whole store, and none a sweep lets go of meanwhile. Nothing
+    /// is written.
+    fn lost_files() -> List<EngineFileLost> {
+        let at? = avra_engine_store_files_lost(self.live()) else { return [] }
+        let all = avra_bytes_adopted(at, avra_engine_store_got_length())
+        [lost_at(all, n * LOST_OCTETS) for n in 0..all.length / LOST_OCTETS]
+    }
 
     /// How many of `all` lie here and are not what they are named by, every octet of each read: a name, which is named by no
     /// hash of its own, is held to its record's header alone.
@@ -521,7 +538,7 @@ extern fn avra_engine_store_sweeping(s: ptr, spare: int, copy_most: int)
 extern fn avra_engine_store_swept(s: ptr) -> int
 extern fn avra_engine_store_sweep_told(s: ptr, what: int) -> int
 extern fn avra_engine_store_sweep_planned(s: ptr, what: int) -> int
-extern fn avra_engine_store_files_lost(s: ptr, kept: int) -> int
+extern fn avra_engine_store_files_lost(s: ptr) -> ptr?
 extern fn avra_engine_store_files_stray(s: ptr) -> int
 extern fn avra_engine_store_turn_taken(s: ptr) -> int
 extern fn avra_engine_store_turn_ended(turn: int)

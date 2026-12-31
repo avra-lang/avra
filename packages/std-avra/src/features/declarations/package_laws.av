@@ -3,12 +3,12 @@
 //! no program runs.
 use @std.syntax.{head_named}
 use declarations.{AvraRefusal}
-use features.declarations.voices.{circled, orphaned, statement_apart, tests_shipped}
+use features.declarations.voices.{circled, main_uncalled, orphaned, statement_apart, tests_shipped}
 use imports.{ITSELF, in_tests, refusal_at}
 use homes.{PRELUDE}
-use items.{AvraImport, AvraSourceFile, AvraSurface}
+use items.{AvraDeclared, AvraImport, AvraItemKind, AvraSourceFile, AvraSurface}
 use names.{OWNED}
-use package.{AvraPackage, SOURCES}
+use package.{AvraPackage, AvraPart, SOURCES}
 use package_laws.{file_law}
 use placement.{AvraPackage as PlacedPackage}
 use types.{AvraPassing, passed_through}
@@ -112,4 +112,42 @@ fn statements_astray(p: AvraPackage, f: AvraSourceFile) -> List<AvraRefusal> {
     let astray = [i for i, face in p.faces(f) if face.declared.kind == .Statement]
     if astray.is_empty() || p.read(f).broken { return [] }
     astray.map((i) -> refusal_at(ITSELF, i, statement_apart(entry)))
+}
+
+/// The name another language runs a program by; here a program's lines run by themselves.
+const MAIN: string = "main"
+
+/// The `fn main` the file `f` of `p` declares, where a program begins at `f` and nothing calls it: the program would do nothing. Only a file that declares one asks where the program begins.
+@file_law
+fn main_never_called(p: AvraPackage, f: AvraSourceFile) -> List<AvraRefusal> {
+    let mains = [i for i, face in p.faces(f) if face.declared.kind == AvraItemKind.Fn && face.declared.name == MAIN]
+    if mains.is_empty() || !p.begins_at(f) { return [] }
+    [refusal_at(ITSELF, i, main_uncalled()) for i in mains if !p.main_called(f, p.faces(f)[i].declared)]
+}
+
+impl AvraPackage {
+    /// Whether a program of this package begins at the file `f`: its entry, or the one file there is where no manifest names any.
+    fn begins_at(f: AvraSourceFile) -> bool {
+        f.path() == self.entry_path() && f.made_by() == null ||
+            !self.manifested() && self.written_in(AvraPart.Package) == [f]
+    }
+
+    /// Whether anything but itself names the fn declared `main` in this package's entry `entry`: another declaration or
+    /// statement of the file, or a file that imports it.
+    fn main_called(entry: AvraSourceFile, main: AvraDeclared) -> bool {
+        let beside = self
+            .definers_in(entry)
+            .filter(it.item.declared != main)
+            .map(self.definition_texts)
+        beside
+                .concat([self.statements(entry).texts])
+                .any((x) -> self.names_read(entry, x).contains(MAIN)) ||
+            self.sources().any((f) -> self.takes_own(f, MAIN))
+    }
+
+    /// Whether the file `f` imports a declaration named `name` of this package.
+    fn takes_own(f: AvraSourceFile, name: string) -> bool {
+        let i? = self.surface(f).taking(name) else { return false }
+        (i.package ?? self.name) == self.name
+    }
 }

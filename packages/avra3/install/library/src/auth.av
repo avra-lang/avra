@@ -1,0 +1,43 @@
+//! Who may come in: members, their passwords, and the signed session cookie.
+use @std.http.http.{Request, Response}
+use @std.http_session.{Session, Signer}
+use @std.tls.mac.{hmac_sha256}
+use @std.text.{base64url}
+use @std.time.{wall_secs, stamp}
+use @std.sqlite.{Db}
+use @std.db.error.{ModelError}
+use store.{Member}
+
+const ROUNDS: int = 20000
+
+/// The password stretched by iterated HMAC-SHA256.
+export fn stretched(password: string, salt: string) -> string {
+    mut key = hmac_sha256(password.bytes(), salt.bytes())
+    for _i in 0..ROUNDS { key = hmac_sha256(password.bytes(), key) }
+    base64url(key)
+}
+
+export fn joined(db: Db, name: string, password: string) -> Result<Member, ModelError> {
+    let salt = stamp()
+    Member { name: name, salt: salt, secret: stretched(password, salt) }.insert(db)
+}
+
+export fn known(db: Db, name: string, password: string) -> bool {
+    match Member.all(db) {
+        .Ok(all) -> all.any((m: Member) -> m.name == name && m.secret == stretched(password, m.salt)),
+        .Err(_) -> false,
+    }
+}
+
+export fn session(key: string) -> Session {
+    Session { signer: Signer { key: key.bytes() }, name: "library", max_age: 86400 }
+}
+
+export fn member_of<P>(s: Session, q: Request<P>) -> string? { s.opened(q.cookie("library"), wall_secs()) }
+
+export fn started(s: Session, name: string, r: Response) -> Response {
+    match r.with_cookie(s.issued(name, wall_secs())) {
+        .Ok(signed) -> signed,
+        .Err(_) -> Response { status: 500 },
+    }
+}
