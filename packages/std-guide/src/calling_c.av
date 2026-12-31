@@ -1,0 +1,115 @@
+//! C CODE AND C LIBRARIES, BOUND BY `extern fn`, THE FFI. A package's C is what stands in its `src/c/`, its own, and in its `vendor/`, somebody else's: each
+//! `.c` file there is compiled and linked with the program, and nothing says so but its place. An `extern fn` with no body is a
+//! C fn called by its name. This is a whole package, `avra.toml`, the C and the program:
+//!
+//! ```toml avra.toml
+//! [link]
+//! headers = ["vendor/tally.h"]
+//! include = ["vendor"]
+//! ```
+//!
+//! ```c vendor/tally.h
+//! #include <stdint.h>
+//! typedef struct tally tally;
+//! tally *tally_open(const char *name);
+//! int64_t tally_add(tally *t, const uint8_t *octets, int64_t length);
+//! double tally_mean(const tally *t);
+//! const char *tally_name(const tally *t);
+//! void tally_split(int64_t n, int32_t *tens, int32_t *ones);
+//! void tally_close(tally *t);
+//! ```
+//!
+//! ```c vendor/tally.c
+//! #include "tally.h"
+//! #include <stdio.h>
+//! #include <stdlib.h>
+//! struct tally { char name[32]; int64_t sum, count; };
+//! tally *tally_open(const char *name) {
+//!     tally *t = calloc(1, sizeof *t);
+//!     if (t) snprintf(t->name, sizeof t->name, "%s", name);
+//!     return t;
+//! }
+//! int64_t tally_add(tally *t, const uint8_t *octets, int64_t length) {
+//!     for (int64_t i = 0; i < length; i++) t->sum += octets[i];
+//!     return t->count += length;
+//! }
+//! double tally_mean(const tally *t) { return t->count ? (double)t->sum / (double)t->count : 0; }
+//! const char *tally_name(const tally *t) { return t->name; }
+//! void tally_split(int64_t n, int32_t *tens, int32_t *ones) { *tens = (int32_t)(n / 10); *ones = (int32_t)(n % 10); }
+//! void tally_close(tally *t) { free(t); }
+//! ```
+//!
+//! ```avra answers octets: 3 of mean 2.0; 4 2
+//! extern fn tally_open(name: string) -> ptr?
+//! extern fn tally_add(t: ptr, octets: Bytes, length: int) -> int
+//! extern fn tally_mean(t: ptr) -> float
+//! extern fn tally_name(t: ptr) -> string
+//! extern fn tally_split(n: int, mut tens: i32, mut ones: i32)
+//! extern fn tally_close(t: ptr)
+//!
+//! fn told(octets: Bytes) -> string {
+//!     let t? = tally_open("octets") else { return "no memory" }
+//!     defer tally_close(t)
+//!     let n = tally_add(t, octets, octets.length)
+//!     "${tally_name(t)}: ${n} of mean ${tally_mean(t)}"
+//! }
+//!
+//! mut tens = 0
+//! mut ones = 0
+//! tally_split(42, tens, ones)
+//! println("${told([1, 2, 3].bytes()!)}; ${tens} ${ones}")
+//! ```
+//!
+//! THE TYPES THAT CROSS TO C. `int64_t` and `size_t` are `int`, `double` is `float`, `int` is `i32` and `unsigned` is `u32`.
+//! `const char *` is `string`, which ends at its first zero octet. `const uint8_t *` or `const void *` is `Bytes`, and C is not told
+//! how long it is: hand it the length too. Any other pointer is `ptr`, and one that may be `NULL` is `ptr?` or `string?`. A `mut`
+//! seat, `mut n: i32`, is an `int *` that C writes through. No record, list or map crosses: hand over its parts.
+//!
+//! WHAT C MAY KEEP. A text or `Bytes` handed to C is lent for the call alone: C copies what it keeps. A text C answers is copied
+//! as it crosses and is the program's own; what C allocated for it is still C's to free, and who must not copy takes a `ptr`. A `ptr`
+//! is nobody's but C's: call what closes it, by `defer`.
+//!
+//! A CALLBACK, A FN THAT C CALLS. No fn is handed to C, nor a lambda: C calls an address, and an Avra fn is called with what it closes
+//! over. An `extern fn` with a body is one C knows by its name instead, and a C file of the package's own hands it over. What C
+//! hands it comes by value; a cell of C's own comes as a `ptr`.
+//!
+//! ```c src/c/visit.c
+//! #include <stdint.h>
+//! int64_t visited(int64_t n);
+//! static int64_t each(int64_t n, int64_t (*visit)(int64_t)) {
+//!     int64_t sum = 0;
+//!     for (int64_t i = 0; i < n; i++) sum += visit(i);
+//!     return sum;
+//! }
+//! int64_t visit_all(int64_t n) { return each(n, visited); }
+//! ```
+//!
+//! ```avra answers 14
+//! extern fn visit_all(n: int) -> int
+//! extern fn visited(n: int) -> int { n * n }
+//!
+//! println("${visit_all(4)}")
+//! ```
+//!
+//! C HEADERS. Those under `[link] headers` in `avra.toml` are what `avra check` holds each `extern fn` to: its name, how many arguments it
+//! takes and the width of each. One of the machine's is written `"<math.h>"`. A package that names none is believed as it is
+//! written, and a wrong width there is a wrong number when the program runs.
+//!
+//! A LIBRARY THE MACHINE HAS is named under `[link] libs`, without its `lib`. C's mathematics is one: the logarithm, the square root, a
+//! power, the sine.
+//!
+//! ```toml avra.toml
+//! [link]
+//! libs = ["m"]
+//! headers = ["<math.h>"]
+//! ```
+//!
+//! ```avra answers 10.0 1.5 8.0
+//! extern fn log2(x: float) -> float
+//! extern fn sqrt(x: float) -> float
+//! extern fn pow(x: float, y: float) -> float
+//!
+//! println("${log2(1024.0)} ${sqrt(2.25)} ${pow(2.0, 3.0)}")
+//! ```
+//!
+//! WHAT ELSE `[link]` SAYS, `avra docs avra.toml` lists: where headers and libraries are looked for, and the macros the C is compiled under.

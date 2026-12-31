@@ -1,0 +1,35 @@
+// A stream of @std/io over a descriptor that never waits by itself, as the standard output of a program handed a socket is.
+use @std.io.{Stream}
+use @std.net.{NetError, connect, listen}
+use @std.test.{same}
+use @std.time.{secs}
+
+/// More than a socket holds for a reader that has read nothing.
+const SENT: int = 8000000
+
+/// How many octets a stream over a socket says it wrote, and how many its reader met, each where it was sent.
+fn through() -> Result<string, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let near = connect("127.0.0.1", l.port, secs(5))?
+    let far = l.accept()?
+    let octets = [i % 251 for i in 0..SENT].bytes()!
+    let told = spawn {
+        let n = Stream { name: "a socket", fd: near.fd }.write(octets) catch _ -> -1
+        let _ = near.close() catch _ -> -1
+        n
+    }
+    mut got = 0
+    mut astray = 0
+    while true {
+        let part? = far.read(1048576)? else { break }
+        if part.at(part.length - 1) != (got + part.length - 1) % 251 { astray = astray + 1 }
+        got = got + part.length
+    }
+    .Ok("${told.await} ${got} ${astray}")
+}
+
+spec "std/io — a stream that is full" {
+    then "is waited for, and takes every octet in order" {
+        same(through() catch e -> e.describe().message, "${SENT} ${SENT} 0")
+    }
+}

@@ -7,13 +7,17 @@ use avra.{
     AvraUnary,
     parse_avra_rule_id_binary,
     parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_grouped,
     parse_avra_rule_id_unary,
 }
-use features.operators.voices.{operand_unfit, operators_mixed, shift_unfit}
+use clashes.{clash_read}
+use features.operators.voices.{operand_absent, operand_unfit, operators_mixed, shift_unfit}
+use grammar.valued.{ARITHMETIC}
 use items.{avra_shown}
-use laws.{AvraFault, law, null_written}
+use laws.{AvraFault, AvraTelling, law, null_written}
 use literals.{whole_of}
 use lowers.{null_operand}
+use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 
 /// What an ordering, and an arithmetic operator, takes.
@@ -42,7 +46,8 @@ const BITS: List<string> = ["|", "^", "&"]
 const LAST_BIT: int = 63
 
 /// The operation at `e` of `t`: an operand written `null`, the first operand its operator does not take, one of another
-/// bitwise operator with no parentheses around it, and a shift past a word's bits.
+/// bitwise operator with no parentheses around it, and a shift past a word's bits. Arithmetic worked out of an
+/// operand already refused is not judged: its operands are of one type, which that operand gave it.
 @law(parse_avra_rule_id_binary, parse_avra_rule_id_coalesced)
 fn operation_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
@@ -53,9 +58,8 @@ fn operation_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if !takes.is_empty() {
         if sides.any(null_written(tree, it)) { return [AvraFault { at: e, voice: null_operand(op) }] }
         let n? = sides.find((n) -> t.untaken(n, takes)) else { return [] }
-        return [
-            AvraFault { at: n, voice: operand_unfit(op, takes, avra_shown(t.typed.type_at(n))) },
-        ]
+        if ARITHMETIC.contains(op) && sides.any((s) -> t.refused_within(s)) { return [] }
+        return [t.operand_refused(e, n, op, takes)]
     }
     if BITS.contains(op) {
         let other = sides.find_map((n) -> bitwise_other(tree, n, op))
@@ -72,7 +76,7 @@ fn negated_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let u = AvraUnary { tree: t.meant.tree, at: e }
     if u.neg() == null { return [] }
     let n? = u.unary()?.at else { return [] }
-    if !t.clashed(e) && t.untaken(n, NUMBERS) { [AvraFault { at: n, voice: operand_unfit("-", NUMBERS, avra_shown(t.typed.type_at(n))) }] } else { [] }
+    if t.untaken(n, NUMBERS) && (t.perhaps_absent(n) || !t.clashed(e)) { [t.operand_refused(e, n, "-", NUMBERS)] } else { [] }
 }
 
 impl AvraTypedFile {
@@ -81,18 +85,67 @@ impl AvraTypedFile {
         if self.typed.misses.is_empty() && self.typed.unrelated.is_empty() { return false }
         let tree = self.meant.tree
         let own = tree.subtree(n).filter((x) -> tree.text_of(x).trim() == tree.text_of(n).trim())
-        self.typed.misses.any((m) -> own.contains(m.at)) ||
+        self.typed.misses.any((m) -> own.contains(clash_read(self, m))) ||
             self.typed.unrelated.any((u) -> own.contains(u.given ?? u.at))
     }
 
-    /// Whether the value of the node `n` is of a type known to be none of `takes`: a parameter's, a nullable's, a value no
-    /// path leaves and one a clash is said of are not judged here.
-    fn untaken(n: int, takes: List<string>) -> bool {
+    /// Whether the value of the node `n` is one its operator, which takes `takes`, is refused for: unfit, and worked out of no
+    /// operand already refused.
+    fn untaken(n: int, takes: List<string>) -> bool { self.unfit_for(n, takes) && !self.refused_within(n) }
+
+    /// Whether the value of the node `n` is of a type known to be none of `takes`: a parameter's, a value no path leaves and
+    /// one a clash is said of are not judged here.
+    fn unfit_for(n: int, takes: List<string>) -> bool {
         if self.clashed(n) { return false }
         let own = self.seen.laying().seen(self.typed.type_at(n))
         let head? = own.head() else { return false }
         let word = head.plain() ?? ""
-        !own.is_param() && head != NULLABLE && word != "never" && !takes.contains(word)
+        !own.is_param() && word != "never" && !takes.contains(word)
+    }
+
+    /// Whether the value of the node `n` may be absent.
+    fn perhaps_absent(n: int) -> bool { self.seen.laying().seen(self.typed.type_at(n)).head() == NULLABLE }
+
+    /// Whether the value of the node `n` is worked out, in parentheses or not, of an operand its own operator does not take.
+    fn refused_within(n: int) -> bool {
+        let tree = self.meant.tree
+        let rule = tree.rule_of(n)
+        let u = AvraUnary { tree: tree, at: n }
+        if rule == parse_avra_rule_id_unary && u.neg() != null {
+            return u.unary() != null &&
+                (self.refused_within(u.unary()!.at) || self.unfit_for(u.unary()!.at, NUMBERS))
+        }
+        let sides = tree.nodes_in(n)
+        if rule == parse_avra_rule_id_coalesced && sides.length == 2 {
+            let op = tree.operator_text(n)
+            return ARITHMETIC.contains(op) &&
+                sides.any((s) -> self.refused_within(s) || self.unfit_for(s, TAKES.get(op)!))
+        }
+        let inner? = if rule == parse_avra_rule_id_grouped { sides.first() } else { tree.lone_node(n) } else { return false }
+        self.refused_within(inner)
+    }
+
+    /// The outermost node whose value is worked out of what the node `e` answers: `e` itself where none is.
+    fn worked_into(e: int) -> int {
+        let up? = self.around(e) else { return e }
+        if self.refused_within(up) { self.worked_into(up) } else { e }
+    }
+
+    /// The fault of the operand `n` of the operation `e` by `op`, which takes `takes`. One that may be absent has that answered
+    /// first, where what it holds would be taken; and what solving said of the operand beside it, or of what the operation is
+    /// worked into, follows from that absence and is not told.
+    fn operand_refused(e: int, n: int, op: string, takes: List<string>) -> AvraFault {
+        let own = self.typed.type_at(n)
+        if !self.perhaps_absent(n) { return AvraFault { at: n, voice: operand_unfit(op, takes, avra_shown(own)) } }
+        let laying = self.seen.laying()
+        let held = laying.seen(own).args()[0]
+        let taken = held.is_param() || takes.contains(laying.seen(held).head()?.plain() ?? "")
+        let voice = if taken { operand_absent(avra_shown(own), avra_shown(held)) } else { operand_unfit(op, takes, avra_shown(own)) }
+        let whole = if ARITHMETIC.contains(op) { self.worked_into(e) } else { n }
+        let follows? = if self.clashed(whole) { whole } else { self.meant.tree.nodes_in(e).find((o) -> o != n && self.clashed(o)) } else {
+            return AvraFault { at: n, voice: voice }
+        }
+        AvraFault { at: n, voice: voice, told: AvraTelling.Over(follows) }
     }
 }
 

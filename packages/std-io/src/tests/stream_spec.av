@@ -1,0 +1,121 @@
+// Octets written to this process's own streams, where each goes: into a file, a pipe that holds fewer, and one whose reader is gone.
+use @std.io.{IoError, Stream, read_bytes, read_text, stderr, stdout, write_text}
+use @std.test.{all_of, case_files, same}
+use @std.task.{Sig, signals}
+use @std.test.child.{Child}
+
+extern fn avra_io_open_append(path: string) -> int
+extern fn dup2(from: i32, to: i32) -> i32
+extern fn pipe(ends: Bytes) -> i32
+extern fn close(fd: i32) -> i32
+extern fn read(fd: i32, into: Bytes, n: int) -> int
+
+/// The descriptor in the word `at` of `ends`.
+fn end_of(ends: Bytes, at: int) -> int { ends.at(at * 4) + ends.at(at * 4 + 1) * 256 }
+
+/// A pipe's read end and its write end.
+fn piped() -> List<int> {
+    let ends = [0 for _i in 0..8].bytes()!
+    let _ = pipe(ends)
+    [end_of(ends, 0), end_of(ends, 1)]
+}
+
+/// Why nothing more goes out by the standard output, in words.
+fn why(e: IoError) -> string { e.describe().message }
+
+/// `octets` written to `to`; a refusal is told on the standard error.
+fn sent(to: Stream, octets: Bytes) {
+    let _ = to.write(octets) catch e -> {
+        eprintln(why(e))
+        0
+    }
+}
+
+/// What a child that writes to a pipe nobody reads comes to, SIGPIPE heard by it where `hears`.
+fn unread(hears: bool, write: fn() -> void) -> string {
+    let end = Child
+        .apart(
+            () -> {
+                if hears { let _ = signals([Sig.Pipe]) }
+                let ends = piped()
+                let _ = close(ends[0])
+                let _ = dup2(ends[1], 1)
+                write()
+            },
+        )
+        .ended()
+    "${end.end.how()} ${end.errs}"
+}
+
+spec "std/io — a stream of this process" {
+    then "takes octets as they are, no line's end after them, between the lines the program prints" {
+        let said = Child
+            .apart(
+                () -> {
+                    println("one")
+                    sent(stdout, "two".bytes())
+                    println(", three")
+                    sent(stdout, "four\n".bytes())
+                    sent(stderr, "beside".bytes())
+                    sent(stdout, "".bytes())
+                },
+            )
+            .ended()
+        same("${said.said}|${said.errs}", "one\ntwo, three\nfour\n|beside")
+    }
+    then "loses nothing where the output is a file, whatever octets it holds" {
+        let path = write_text("${case_files({})}/out", "") catch e -> why(e)
+        let end = Child
+            .forked(
+                () -> {
+                    let _ = dup2(avra_io_open_append(path), 1)
+                    println("one")
+                    sent(stdout, [0, 255, 128, 10].bytes()!)
+                    println("three")
+                },
+            )
+            .ended()
+            .end
+            .how()
+        let held = read_bytes(path) catch _ -> "".bytes()
+        same(
+            "${end} ${["${held.at(i)}" for i in 0..held.length].join(" ")}",
+            "finishing 111 110 101 10 0 255 128 10 116 104 114 101 101 10",
+        )
+    }
+    then "answers how many octets went, all of them where a pipe holds fewer" {
+        let path = write_text("${case_files({})}/told", "") catch e -> why(e)
+        let ends = piped()
+        let end = Child.forked(
+            () -> {
+                let _ = close(ends[0])
+                let _ = dup2(ends[1], 1)
+                let sent = stdout.write([i % 251 for i in 0..300000].bytes()!) catch _ -> -1
+                let _ = write_text(path, "${sent}") catch e -> why(e)
+            },
+        )
+        let _ = close(ends[1])
+        let room = [0 for _i in 0..4096].bytes()!
+        mut got = 0
+        mut sum = 0
+        mut n = read(ends[0], room, 4096)
+        while n > 0 {
+            sum = sum + (if room.at(n - 1) == (got + n - 1) % 251 { 0 } else { 1 })
+            got = got + n
+            n = read(ends[0], room, 4096)
+        }
+        same(
+            "${end.ended().end.how()} ${got} ${sum} ${read_text(path) catch e -> why(e)}",
+            "finishing 300000 0 300000",
+        )
+    }
+    then "whose reader is gone ends the program as a printed line does, or is told where the program hears the signal" {
+        let octets = () -> sent(stdout, "x".bytes())
+        all_of(
+            [
+                same(unread(false, octets).split(" `")[0], unread(false, () -> println("x")).trim()),
+                same(unread(true, octets), "finishing `the standard output`: Broken pipe\n"),
+            ],
+        )
+    }
+}

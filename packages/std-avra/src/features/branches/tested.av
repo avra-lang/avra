@@ -2,7 +2,7 @@
 //!
 //! COST: one read of a type, an `if`, a `while`, and each side of a `&&`, a `||` and a `!`.
 use @std.meta.{source}
-use @std.syntax.{NULLABLE, SyntaxMismatch, SyntaxTree, NO_KIND}
+use @std.syntax.{NULLABLE, SyntaxMismatch, SyntaxTree, SyntaxType, NO_KIND}
 use avra.{
     AvraIf_,
     AvraUnary,
@@ -48,7 +48,7 @@ fn side_untrue(t: AvraTypedFile, e: int) -> List<AvraFault> {
 @law(parse_avra_rule_id_unary)
 fn denied_untrue(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if t.meant.tree.operator_text(e) != "!" { return [] }
-    t.untrue(e, AvraUnary { tree: t.meant.tree, at: e }.unary()?.at)
+    t.untrue(e, AvraUnary { tree: t.meant.tree, at: e }.unary()?.at, denied: true)
 }
 
 /// Whether the node `n` of `t` is an operation, by a sign before one operand or between two.
@@ -75,22 +75,30 @@ impl AvraTypedFile {
         met?.mismatch
     }
 
+    /// What is asked of a value of the nullable type `t`, past its text: a truth that is there, its own; any other, whether it is.
+    fn asked_there(t: SyntaxType) -> string {
+        let held? = t.args().first() else { return " != null" }
+        if self.seen.laying().seen(held).head()?.plain() == "bool" { " ?? false" } else { " != null" }
+    }
+
     /// The fault of the value at `at`, tested by the node `e`: of one that may be absent, told in place of what `e` reads of it.
-    fn untrue(e: int, at: int?) -> List<AvraFault> {
+    /// Where it is `denied`, what to ask stands whole under the `!`.
+    fn untrue(e: int, at: int?, denied: bool = false) -> List<AvraFault> {
         let n? = at else { return [] }
         let clash = self.clash_ending(n)
         let own = self.typed.type_at(n)
-        let head? = clash?.have ?? self.seen.laying().seen(own).head() else { return [] }
+        let seen = self.seen.laying().seen(own)
+        let head? = clash?.have ?? seen.head() else { return [] }
         let text = self.meant.tree.text_of(n).trim()
-        let tail? = if head == NULLABLE { " != null" } else { ASKED.get(head.plain() ?? "") } else { return [] }
+        let tail? = if head == NULLABLE { self.asked_there(seen) } else { ASKED.get(head.plain() ?? "") } else { return [] }
+        let asked = "${if operated(self.meant.tree, n) { "(${text})" } else { text }}${tail}"
         [
             AvraFault {
                 at: n,
                 voice: test_untrue(
                     text,
-                    if operated(self.meant.tree, n) { "(${text})" } else { text },
                     clash?.left_said ?? "`${avra_shown(own)}`",
-                    tail,
+                    if denied { "!(${asked})" } else { asked },
                 ),
                 told: if head == NULLABLE { AvraTelling.Over(e) } else { AvraTelling.Whole },
             },

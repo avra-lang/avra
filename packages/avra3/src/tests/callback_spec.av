@@ -1,0 +1,106 @@
+// A callback of C's written in Avra: an `extern fn` with a body, which a C file of the program hands on by its name to a C
+// library that calls it. What crosses it at each width, what it reads of C's, and what a trap, a refusal or a wait in it does.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use @std.link.{LinkKind}
+use @std.test.{all_of, same}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+
+/// C's own sort over octets, and over numbers, by fns the program writes.
+const SORTS: string = "#include <stdint.h>\n#include <stdlib.h>\nint by_octet(const void*, const void*);\nint by_number(const void*, const void*);\nvoid octets_sorted(void* at, int64_t n) { qsort(at, (size_t)n, 1, by_octet); }\nint64_t numbers_sorted(void) {\n    int xs[5] = { 4, -2, 9, -7, 0 };\n    qsort(xs, 5, sizeof(int), by_number);\n    int64_t told = 0;\n    for (int i = 0; i < 5; i++) told = told * 100 + (xs[i] + 10);\n    return told;\n}\nint number_at(const int* at) { return *at; }\nint octet_at(const unsigned char* at) { return *at; }\n"
+
+/// The program over that C whose octets are compared by `body`, its last lines `rest`.
+fn sorting(body: string, rest: string) -> Map<string, string> {
+    {
+        "avra.toml": MANIFEST,
+        "src/c/sorts.c": SORTS,
+        "src/main.av": "use @std.meta.{contained}\nuse @std.time.{ms, sleep}\n\nextern fn octets_sorted(at: Bytes, n: int)\nextern fn numbers_sorted() -> int\nextern fn number_at(at: ptr) -> i32\nextern fn octet_at(at: ptr) -> i32\nextern fn by_number(a: ptr, b: ptr) -> i32 { number_at(a) - number_at(b) }\nextern fn by_octet(a: ptr, b: ptr) -> i32 { ${body} }\nlet b = [3, 1, 2].bytes()!\n${rest}",
+    }
+}
+
+const COMPARED: string = "octet_at(a) - octet_at(b)"
+
+const SHOWN: string = "octets_sorted(b, 3)\nprintln(\"\${b.at(0)}\${b.at(1)}\${b.at(2)} \${numbers_sorted()}\")\n"
+
+/// Fns C calls through a pointer whose words hold more than the width they are declared at.
+const WIDTHS_C: string = "#include <stdint.h>\nint32_t less(int32_t);\nuint32_t more(uint32_t);\nint64_t seven(int64_t);\nint64_t told(int64_t);\ndouble half(double);\nint64_t through(int which) {\n    int32_t (*volatile narrow)(int64_t) = (int32_t (*)(int64_t))(void*)less;\n    int64_t (*volatile truth)(int64_t) = (int64_t (*)(int64_t))(void*)seven;\n    int64_t (*volatile given)(int64_t) = told;\n    switch (which) {\n    case 0: return narrow(0x7fffffff00000003ll);\n    case 1: return less(-5);\n    case 2: return more(4000000000u);\n    case 3: return truth(7) * 10 + truth(8);\n    case 4: return given(1) * 10 + given(0);\n    default: return (int64_t)(half(5.0) * 10);\n    }\n}\n"
+
+/// Octets C hands over beside their length, a nul among them, in memory it writes over after.
+const OCTETS_C: string = "#include <stdint.h>\n#include <string.h>\nvoid heard(const char*, int64_t);\nvoid heard_maybe(const char*, int64_t);\nvoid octets_told(void) {\n    char at[4] = { 1, 0, (char)255, 2 };\n    heard(at, 4);\n    heard(at, 0);\n    heard_maybe(0, 0);\n    heard_maybe(at, 0);\n    memset(at, 9, 4);\n}\n"
+
+/// SQLite's walk of a query's rows, each handed to a fn the program writes, and what it answers.
+const ROWS_C: string = "int sqlite3_open(const char*, void**);\nint sqlite3_close(void*);\nint sqlite3_exec(void*, const char*, int (*)(void*, int, char**, char**), void*, char**);\nint row_met(void*, int, char**, char**);\nconst char* text_at(char** all, int i) { return all[i]; }\nint rows_walked(const char* sql) {\n    void* db = 0;\n    if (sqlite3_open(\":memory:\", &db)) return -1;\n    int said = sqlite3_exec(db, sql, row_met, 0, 0);\n    sqlite3_close(db);\n    return said;\n}\n"
+
+spec "a callback of C's" {
+    then "sorts C's octets and C's numbers, in a development image and a whole one" {
+        let files = sorting(COMPARED, SHOWN)
+        same(
+            [package_run(files), package_run(files, LinkKind.Release)].join(" | "),
+            "123 308101419 | 123 308101419",
+        )
+    }
+    then "is handed each width with its sign, a truth and a real, and answers each" {
+        same(
+            package_run(
+                {
+                    "avra.toml": MANIFEST,
+                    "src/c/widths.c": WIDTHS_C,
+                    "src/main.av": "extern fn through(which: i32) -> int\nextern fn less(n: i32) -> i32 { n - 1 }\nextern fn more(n: u32) -> u32 { n + 1 }\nextern fn seven(n: int) -> bool { n == 7 }\nextern fn told(b: bool) -> int { if b { 1 } else { 0 } }\nextern fn half(x: float) -> float { x / 2.0 }\nprintln([\"\${through(i)}\" for i in 0..6].join(\" \"))\n",
+                },
+            ),
+            "2 -6 4000000001 10 10 25",
+        )
+    }
+    then "is handed octets as an address and a length, and copies them" {
+        same(
+            package_run(
+                {
+                    "avra.toml": MANIFEST,
+                    "src/c/octets.c": OCTETS_C,
+                    "src/main.av": "extern fn octets_told()\nextern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes\nonce fn met() -> Cell<List<Bytes>> { Cell.new([]) }\nextern fn heard(b: ptr, b_length: int) { met().push(avra_bytes_adopted(b, b_length)) }\nextern fn heard_maybe(b: ptr?, b_length: int) {\n    let c = if b == null { null } else { avra_bytes_adopted(b!, b_length) }\n    println(\"\${c?.length ?? -1}\")\n}\noctets_told()\nfor b in met().get() { println(\"\${b.length} \${[\"\${b.at(i)}\" for i in 0..b.length].join(\",\")}\") }\n",
+                },
+            ),
+            "-1\n0\n4 1,0,255,2\n0",
+        )
+    }
+    then "that traps is caught by a guard around C's call, and ends the program with its words where there is none" {
+        let traps = "let none: List<int> = []\n none[octet_at(a) + octet_at(b)]"
+        let caught = "let r = contained(() -> {\n    octets_sorted(b, 3)\n    true\n})\nprintln(match r { .Ok(_) -> \"ran\", .Err(_) -> \"caught\" })\n"
+        let ended = package_run(
+            sorting(traps, "octets_sorted(b, 3)\nprintln(\"ran\")\n"),
+            told: true,
+        )
+        all_of(
+            [
+                same(package_run(sorting(traps, caught)), "caught"),
+                same("${ended.contains("is out of bounds")} ${ended.contains("ran")}", "true false"),
+            ],
+        )
+    }
+    then "that waits lets the program's other tasks run, and C goes on where it was" {
+        same(
+            package_run(
+                sorting(
+                    "sleep(ms(1))\n ${COMPARED}",
+                    "let other = spawn { println(\"beside\") }\noctets_sorted(b, 3)\nother.await\nprintln(\"\${b.at(0)}\${b.at(1)}\${b.at(2)}\")\n",
+                ),
+            ),
+            "beside\n123",
+        )
+    }
+    then "is handed each row SQLite meets, and ends its walk by what it answers" {
+        same(
+            package_run(
+                {
+                    "avra.toml": MANIFEST,
+                    "src/c/rows.c": ROWS_C,
+                    "src/main.av": "use @std.sqlite.{version}\nuse @std.text.{parse_int}\n\nextern fn rows_walked(sql: string) -> i32\nextern fn text_at(all: ptr, i: i32) -> string\nonce fn met() -> Cell<List<string>> { Cell.new([]) }\n\nfn kept(text: string) -> Result<int, string> {\n    let n? = parse_int(text) else { fail \"no number\" }\n    met().push(\"\${n}\")\n    .Ok(n)\n}\n\nextern fn row_met(_on: ptr?, columns: i32, values: ptr, names: ptr) -> i32 {\n    let _ = kept(text_at(values, columns - 1)) catch _ -> { return 1 }\n    met().push(text_at(names, 0) + \"!\")\n    0\n}\n\nlet _ = version()\nlet whole = rows_walked(\"select 1 as a, 10 as b union all select 2, 20\")\nlet cut = rows_walked(\"select 'x' as c union all select 3\")\nprintln(\"\${whole} \${cut} \${met().get().join(\",\")}\")\n",
+                },
+            ),
+            "0 4 10,a!,20,a!",
+        )
+    }
+}

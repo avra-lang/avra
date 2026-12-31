@@ -17,6 +17,8 @@ use features.manifest.voices.{
     absent,
     apart,
     circular,
+    compiler_absent,
+    compiler_fails,
     header_unread,
     hole_unset,
     misnamed,
@@ -24,6 +26,7 @@ use features.manifest.voices.{
     no_program,
 }
 use c_read.{AvraPackage as CRead}
+use c_untold.{AvraCUntold}
 use homes.{PRELUDE}
 use items.{AvraSaid, AvraSourceFile, AvraVoice, AvraWeight}
 use package.{AvraPackage, AvraPart, AvraPlacedSaid}
@@ -42,11 +45,14 @@ export fn manifest_named(text: string) -> AvraPackageName? {
 @manifest_law
 fn manifest_broken(p: AvraPackage) -> List<AvraSaid> { p.manifest_refused() }
 
-/// Each header the manifest of the package `p` names that cannot be read.
+/// Each header the manifest of the package `p` names that cannot be read, or why this machine's C compiler reads none.
 @manifest_law
 fn headers_unread(p: AvraPackage) -> List<AvraSaid> {
     let line? = p.manifest().line(AvraManifestRead.LinkHeaders) else { return [] }
-    [AvraSaid { span: line, voice: header_unread(word, why) } for word, why in p.c_read().unread]
+    let read = p.c_read()
+    [AvraSaid { span: line, voice: header_unread(word, why) } for word, why in read.unread].concat(
+        p.untold_c(read.untold).filter(it.voice.weight is .Refusal),
+    )
 }
 
 /// The program the manifest of the package `p` names, where no file stands at its path: said beside the file that does and is
@@ -108,8 +114,33 @@ export impl AvraPackage {
         )
     }
 
-    /// Each word of this package's `[link]` this machine leaves unnamed, as a check says it.
-    fn links_warned() -> List<AvraPlacedSaid> { [s with { voice: s.voice with { weight: AvraWeight.Warning } } for r in MANIFEST_ROWS if r.kind is .LinkWords && r.read != null for s in self.words_unset(r.read!)] }
+    /// What this machine lacks to build this package, as a check says it: each word of its `[link]` left unnamed, and a C compiler.
+    fn links_warned() -> List<AvraPlacedSaid> {
+        let headed = self.manifest().line(AvraManifestRead.LinkHeaders) != null
+        let untold = self
+            .untold_c(self.c_read().untold)
+            .filter(!headed || it.voice.weight is .Warning)
+        [s for r in MANIFEST_ROWS if r.kind is .LinkWords && r.read != null for s in self.words_unset(r.read!)]
+            .concat(self.manifest_placed(untold))
+            .map(it with { voice: it.voice with { weight: AvraWeight.Warning } })
+    }
+
+    /// Why no C compiler here reads this package's C, said where its manifest names its headers, else its name. That none stands is
+    /// the machine's, so a check warns of it and a build refuses. One that fails is refused by the law of the headers, where any is named.
+    fn untold_c(why: AvraCUntold?) -> List<AvraSaid> {
+        let m = self.manifest()
+        let line? = m.line(AvraManifestRead.LinkHeaders) ?? m.line(AvraManifestRead.PackageName) else { return [] }
+        match why {
+            null -> [],
+            .Absent(file) -> [
+                AvraSaid {
+                    span: line,
+                    voice: compiler_absent(file) with { weight: AvraWeight.Warning },
+                },
+            ],
+            .Fails(said) -> [AvraSaid { span: line, voice: compiler_fails(said) }],
+        }
+    }
 
     /// The refusal of the library `name`, which no directory a link looks in holds, said at the line that names it: none
     /// where this manifest names no such library.

@@ -24,13 +24,13 @@ use @std.json.{Json, Field, field, parse, to_text}
 use @std.action.{Impact, Mandate, covers, mandate_faults, faults as impact_faults}
 use @std.time.{wall_secs}
 use @std.errors.{Error}
+use @std.io.{IoError, stdout}
 use @std.http.http.{Request, Unrouted, Response}
 use @std.http.route.{Route, fixed}
 use @std.text.{ascii_lower, parse_int}
 
 extern fn avra_fd_read(fd: int, max: int) -> int
 extern fn avra_fd_taken(token: int) -> Bytes
-extern fn avra_fd_write(fd: int, bytes: Bytes, from: int) -> int
 
 // ── Tools ───────────────────────────────────────────────────────
 
@@ -441,18 +441,18 @@ fn json_reply(body: string) -> Response {
 }
 
 /// Newline-delimited JSON-RPC over stdin and stdout, until stdin
-/// ends. Answers are written unbuffered, one line each.
+/// ends or nobody reads the answers. Each is written whole and unbuffered, one line, waiting for a slow reader.
 export fn serve_stdio(tools: List<Tool>, mandates: List<Mandate> = []) {
     let door = server(tools, mandates)
     mut pending: Bytes = "".bytes()
     mut token = avra_fd_read(0, chunk())
     while token > 0 && pending.length <= line_limit() {
         let cut = split_lines([pending, avra_fd_taken(token)].bytes())
-        for line in cut.lines { answer_line(door, line) }
+        for line in cut.lines { let _ = answer_line(door, line) catch e -> { return unheard(e) } }
         pending = cut.rest
         token = avra_fd_read(0, chunk())
     }
-    answer_line(door, pending)
+    let _ = answer_line(door, pending) catch e -> { return unheard(e) }
 }
 
 fn chunk() -> int { 65536 }
@@ -460,19 +460,15 @@ fn chunk() -> int { 65536 }
 /// The longest unfinished line held; past it the input is dropped.
 fn line_limit() -> int { 8388608 }
 
-fn answer_line(s: Server, line: Bytes) {
-    if line.length == 0 { return }
-    let answer? = handle_octets(s, line) else { return }
-    written((answer + "\n").bytes())
+/// The answer of `line` written, how many octets it took: none for what is not answered.
+fn answer_line(s: Server, line: Bytes) -> Result<int, IoError> {
+    if line.length == 0 { return .Ok(0) }
+    let answer? = handle_octets(s, line) else { return .Ok(0) }
+    stdout.write((answer + "\n").bytes())
 }
 
-fn written(out: Bytes) {
-    mut at = 0
-    while at < out.length {
-        let n = avra_fd_write(1, out, at)
-        at = if n > 0 { at + n } else { out.length }
-    }
-}
+/// Why the door is left, told where a host keeps what its servers say.
+fn unheard(e: IoError) { eprintln("no answer goes out: ${e.describe().message}") }
 
 /// The complete lines of a buffer and the unfinished tail after them.
 export type Lines = { lines: List<Bytes>, rest: Bytes }

@@ -1,18 +1,53 @@
-//! A QUESTION ONE PROCESS AT A TIME WORKS OUT (`@one_process`): each process over one store takes its turn at it, and whoever
-//! waited takes what the one before it kept. The turn is the store's, so one that keeps nothing past its process has none.
+//! A QUESTION WORKED OUT IN TURN: each process over one store that is to work it out takes its turn at it, and whoever waited takes
+//! what the one before it kept. The turn is the store's, so one that keeps nothing past its process has none, and it ends with its
+//! process, however that ends.
+//!
+//! A CORE'S TURN IS GIVEN UP BEFORE ITS PROCESS WAITS FOR ANYTHING (`waited`), so whoever waits for it waits for one at work, and no
+//! two ever wait for each other, whatever the question reads. One given up is had by the next, who may work out again what is not
+//! told yet. A process has one such turn at a time: what its question reads is worked out under it.
 use @std.engine.hash.{EngineHash}
+use @std.engine.store.{EngineWorkTurn}
 use @std.engine.wall.{EngineWaited}
+
+/// Whose turn a question is worked out in.
+export enum EngineTurns {
+    /// Nobody's: whoever finds no answer works it out.
+    None
+    /// One process's of all over the store (`@one_process`).
+    Process
+    /// One core's of all working ahead over the store (`@one_core`).
+    Core
+}
 
 impl Engine {
     /// `q`, which no trace answers, worked out: in this process's turn at it where its query asks for one.
     fn worked_by_one(q: EngineAsk, definition: EngineDefinition) -> EngineHash {
-        if !definition.one_process { return self.worked_out(q, definition) }
-        let turn? = self.waited(EngineWaited.Tools, () -> self.store.turn_at(q.key)) else { return self.worked_out(q, definition) }
-        // told before the turn ends, however short the work: the next in turn looks once
-        defer {
-            self.traces_told()
-            turn.ended()
+        match definition.turns {
+            .None -> self.worked_out(q, definition),
+            .Process -> {
+                let turn? = self.turn_waited(q) else { return self.worked_out(q, definition) }
+                // told before the turn ends, however short the work: the next in turn looks once
+                defer {
+                    self.traces_told()
+                    turn.ended()
+                }
+                self.found_or_worked(q, definition)
+            },
+            .Core -> {
+                if !self.in_core() || self.sharing.turn.get() != null { return self.worked_out(q, definition) }
+                let turn? = self.turn_waited(q) else { return self.worked_out(q, definition) }
+                self.sharing.turn.set(turn)
+                defer self.turn_given_up()
+                self.found_or_worked(q, definition)
+            },
         }
+    }
+
+    /// The turn at `q`, waited for; none where the store has none to give.
+    fn turn_waited(q: EngineAsk) -> EngineWorkTurn? { self.waited(EngineWaited.Tools, () -> self.store.turn_at(q.key)) }
+
+    /// `q` as whoever had the turn before kept it, else worked out.
+    fn found_or_worked(q: EngineAsk, definition: EngineDefinition) -> EngineHash {
         self.store.refreshed()
         let found = self.checked(q.key, () -> self.standing(q, definition))
         let since = self.answer_known(q.key)
@@ -20,5 +55,13 @@ impl Engine {
         if found == null { return self.worked_out(q, definition) }
         self.found_again(q, definition, found!)
         found!.answer
+    }
+
+    /// The turn this core has, given to the next with all worked out in it told; nothing where it has none.
+    fn turn_given_up() {
+        let turn? = self.sharing.turn.get() else { return }
+        self.sharing.turn.set(null)
+        self.traces_told()
+        turn.ended()
     }
 }

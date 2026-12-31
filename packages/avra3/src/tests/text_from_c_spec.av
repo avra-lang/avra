@@ -1,0 +1,101 @@
+// Text that C hands a program — what a fn of C's answers, and what C hands a fn it calls — read after C wrote over the memory
+// it stood in and let it go. Each is the program's own by then, in a development image, a released one and under the guard.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use @std.link.{LinkKind}
+use @std.test.{all_of, same}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+
+/// Texts C makes in memory it writes over before it frees it, or before it hands the next.
+const TEXTS_C: string = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\nstatic char* made = 0;\nvoid let_go(void) { if (made) { memset(made, 'z', 64); free(made); made = 0; } }\nconst char* text_made(int n) { let_go(); made = malloc(64); snprintf(made, 64, \"text %d\", n); return made; }\nconst char* text_maybe(int n) { static char one[2]; one[0] = n == 1 ? 0 : 'x'; one[1] = 0; return n == 0 ? 0 : one; }\nconst char* text_odd(void) { return \"a\\xff\"; }\nconst char* text_same(const char* s) { return s; }\nstruct named { int n; char name[16]; };\nstatic struct named held;\nvoid* named_made(int n) { held.n = n; snprintf(held.name, 16, \"name %d\", n); return &held; }\nconst char* name_of(void* at) { return ((struct named*)at)->name; }\nvoid heard(const char*, const char*);\nvoid each_told(int n) {\n    char word[16];\n    for (int i = 0; i < n; i++) { snprintf(word, 16, \"word %d\", i); heard(word, i % 2 ? word : 0); }\n    memset(word, 'z', 15);\n}\n"
+
+/// What the program over that C declares, then `body`.
+fn over_c(body: string) -> Map<string, string> {
+    {
+        "avra.toml": MANIFEST,
+        "src/c/texts.c": TEXTS_C,
+        "src/main.av": "extern fn let_go()\nextern fn text_made(n: i32) -> string\nextern fn text_maybe(n: i32) -> string?\nextern fn text_odd() -> string\nextern fn text_same(s: string) -> string\nextern fn named_made(n: i32) -> ptr\nextern fn name_of(at: ptr) -> string\nextern fn each_told(n: i32)\nonce fn met() -> Cell<List<string>> { Cell.new([]) }\nextern fn heard(word: string, maybe: string?) { met().push(\"\${word.length}\")\n met().push(word)\n met().push(maybe ?? \"none\") }\n${body}",
+    }
+}
+
+/// What `files` prints in a development image, in a released one and under the guard, which says nothing: one text where
+/// the three agree.
+fn everywhere(files: Map<string, string>) -> string {
+    [
+        package_run(files, told: true),
+        package_run(files, LinkKind.Release, told: true),
+        package_run(files, vars: {"AVRA_RC_GUARD": "1"}, told: true),
+    ]
+        .distinct()
+        .join("\n")
+}
+
+/// SQLite's walk of a query's rows, its connection closed before it answers.
+const ROWS_C: string = "int sqlite3_open(const char*, void**);\nint sqlite3_close(void*);\nint sqlite3_exec(void*, const char*, int (*)(void*, int, char**, char**), void*, char**);\nint row_met(void*, int, char**, char**);\nconst char* text_at(char** all, int i) { return all[i]; }\nint rows_walked(const char* sql) {\n    void* db = 0;\n    if (sqlite3_open(\":memory:\", &db)) return -1;\n    int said = sqlite3_exec(db, sql, row_met, 0, 0);\n    sqlite3_close(db);\n    return said;\n}\n"
+
+spec "text a fn of C's answers" {
+    then "is kept past the memory it came in, alone, in a list and in a record" {
+        same(
+            everywhere(
+                over_c(
+                    "type Kept = { word: string }\nlet one = text_made(1)\nlet all = [text_made(i) for i in 0..3]\nmut more: List<string> = []\nfor i in 3..5 { more.push(text_made(i)) }\nlet kept = Kept { word: text_made(9) }\nlet name = name_of(named_made(4))\nlet _ = named_made(5)\nlet_go()\nprintln(\"\${one} \${one.length} \${all.join(\",\")} \${more.join(\",\")} \${kept.word} \${name}\")\n",
+                ),
+            ),
+            "text 1 6 text 0,text 1,text 2 text 3,text 4 text 9 name 4 | ",
+        )
+    }
+    then "is absent where C answers none, and an empty text where C answers one" {
+        same(
+            everywhere(
+                over_c(
+                    "for i in 0..3 {\n    let t = text_maybe(i)\n    println(if t == null { \"none\" } else { \"[\${t!}] \${t!.length}\" })\n}\n",
+                ),
+            ),
+            "none\n[] 0\n[x] 1 | ",
+        )
+    }
+    then "holds the octets C wrote, whatever they are" {
+        same(
+            everywhere(
+                over_c(
+                    "let b = text_odd().bytes()\nprintln(\"\${b.length} \${b.at(1)} \${b.text() == null}\")\n",
+                ),
+            ),
+            "2 255 true | ",
+        )
+    }
+    then "is the program's own text where C hands that back" {
+        same(
+            everywhere(
+                over_c(
+                    "fn back(n: int) -> string {\n    let own = \"own \${n}\"\n    text_same(own)\n}\nlet all = [back(i) for i in 0..3]\nprintln(\"\${all.join(\",\")} \${text_same(\"said\")}\")\n",
+                ),
+            ),
+            "own 0,own 1,own 2 said | ",
+        )
+    }
+}
+
+spec "text C hands a fn it calls" {
+    then "is kept past the call, and absent where C hands none" {
+        same(
+            everywhere(over_c("each_told(2)\nprintln(met().get().join(\",\"))\n")),
+            "6,word 0,none,6,word 1,word 1 | ",
+        )
+    }
+    then "is kept past SQLite's walk, once the connection is closed" {
+        same(
+            everywhere(
+                {
+                    "avra.toml": MANIFEST,
+                    "src/c/rows.c": ROWS_C,
+                    "src/main.av": "use @std.sqlite.{version}\n\nextern fn rows_walked(sql: string) -> i32\nextern fn text_at(all: ptr, i: i32) -> string?\nonce fn met() -> Cell<List<string>> { Cell.new([]) }\nextern fn row_met(_on: ptr?, columns: i32, values: ptr, names: ptr) -> i32 {\n    for i in 0..columns {\n        met().push(text_at(names, i) ?? \"?\")\n        met().push(text_at(values, i) ?? \"null\")\n    }\n    0\n}\nlet _ = version()\nlet said = rows_walked(\"select 'a long enough text to be a box of its own' as word, null as gone union all select 'b', ''\")\nprintln(\"\${said} \${met().get().join(\",\")}\")\n",
+                },
+            ),
+            "0 word,a long enough text to be a box of its own,gone,null,word,b,gone, | ",
+        )
+    }
+}

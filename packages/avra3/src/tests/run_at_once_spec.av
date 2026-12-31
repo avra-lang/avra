@@ -1,0 +1,56 @@
+// Several runs of one program at once, its source changed before each: every one runs, whoever builds it next. A run may say what a
+// later source says, since it runs what stands at the program's name. By the compiler this test was made by.
+use tested.{standing}
+use @std.io.{renamed}
+use @std.process.{Child, Command, Outcome, Ready, cmd, exit_text, inherited, tool}
+use @std.test.{case_dir, must, same, write_file}
+use @std.time.{secs}
+use std_root.{STD_ROOT}
+
+/// How many runs go at once, and how often so many do.
+const AT_ONCE: int = 8
+
+const ROUNDS: int = 25
+
+/// The source of the program at `dir`, which says `n`, written whole and moved into its place.
+fn sourced(dir: string, n: int) {
+    write_file("${dir}/src/next", "fn told() -> string { \"said ${n}\" }\n\nprintln(told())\n")
+    let _ = must(renamed("${dir}/src/next", "${dir}/src/main.av"))
+}
+
+/// The run `n`, begun over a source of its own.
+fn begun(run: Command, dir: string, n: int) -> Child {
+    sourced(dir, n)
+    must(run.start(Ready.Started, secs(1)))
+}
+
+/// What a run came to where it did not say its word and end well.
+fn fault(o: Outcome) -> string? {
+    if o.exit is .Clean && o.out.stdout.starts_with("said ") { null } else { "${exit_text(o.exit)}: ${o.out.stderr.trim()}" }
+}
+
+/// What so many runs at once came to, `from` the first one's number: each that did not run.
+fn round(run: Command, dir: string, from: int) -> List<string> {
+    let runs = [begun(run, dir, from + k) for k in 0..AT_ONCE]
+    mut faults: List<string> = []
+    for c in runs {
+        mut child = c
+        let why = fault(must(child.wait(secs(300))))
+        if why != null { faults.push(why!) }
+    }
+    faults
+}
+
+spec "avra run — several of one program at once" {
+    then "${AT_ONCE * ROUNDS} runs, each over a source of its own, all run" {
+        let root = case_dir()
+        let at = standing()
+        let dir = "${root}/p"
+        write_file("${dir}/avra.toml", "[package]\nname = \"@o/p\"\nversion = \"0.0.1\"\n")
+        let env = inherited()
+            .with_var(STD_ROOT, at.std)
+            .with_var("AVRA_MACHINE_STORE_DIR", "${root}/store")
+        let run = cmd(must(tool(at.compiler)), ["run", dir]) with { env: env }
+        same([f for r in 0..ROUNDS for f in round(run, dir, r * AT_ONCE)].join("\n"), "")
+    }
+}

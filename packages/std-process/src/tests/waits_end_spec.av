@@ -1,0 +1,206 @@
+// A WAIT WITH A LIMIT ENDS WHEN THERE IS AN ANSWER, and holds nobody else up: for a child that ended before it, one that
+// ends during it and one that does not end, alone and eight at once. Every limit is five seconds, every answer
+// comes in under one and is held to half the limit, so a slow machine fails none of these.
+use @std.process.{
+    Tool,
+    tool,
+    cmd,
+    Command,
+    Child,
+    Exit,
+    Stdin,
+    Ready,
+    ProcessError,
+    exit_text,
+    parallel,
+    race,
+}
+use @std.time.{Duration, host_ms, ms, secs, sleep}
+
+const LIMIT: Duration = secs(5)
+const SOON_MS: int = 2500
+
+/// What `r` holds; the test stops where it holds none.
+fn sure<T>(r: Result<T, ProcessError>) -> T {
+    let v: T? = match r { .Ok(v) -> v, .Err(_) -> null }
+    v!
+}
+
+/// A shell's `line`.
+fn sh(line: string) -> Command { cmd(sure(tool("sh")), ["-c", line]) }
+
+fn begun(c: Command) -> Child { sure(c.start(Ready.Started, LIMIT)) }
+
+/// A child that said `x` and is known to have ended.
+fn ended_before() -> Child {
+    let child = begun(sh("echo x"))
+    while child.is_alive() { sleep(ms(1)) }
+    child
+}
+
+/// What `act` answers, and whether it was soon.
+fn soon(act: fn() -> string) -> string {
+    let began = host_ms()
+    let said = act()
+    if host_ms() - began < SOON_MS { said } else { "${said} late: ${host_ms() - began} ms" }
+}
+
+/// `act` by eight tasks at once: what each answered where they differ, and what one did where all are the same.
+fn eight(act: fn() -> string) -> string {
+    soon(
+        () -> {
+            let all = [spawn act() for _i in 0..8].map((t) -> t.await)
+            all.distinct().join(" | ")
+        },
+    )
+}
+
+/// Every line the child says, till there is none.
+fn lines(start: Child) -> string {
+    mut child = start
+    mut said: List<string> = []
+    mut line = child.read_line(LIMIT)
+    while line != null {
+        said.push(line!)
+        line = child.read_line(LIMIT)
+    }
+    let again = child.read_line(LIMIT) ?? "none"
+    "${said.join(",")} then ${again}"
+}
+
+fn waited(start: Child) -> string {
+    mut child = start
+    match child.wait(LIMIT) {
+        .Ok(o) -> "${o.out.stdout.trim()} ${exit_text(o.exit)}",
+        .Err(_) -> "refused",
+    }
+}
+
+/// Whether the sign never comes of a child that ends without it.
+fn unready(c: Command, ready: Ready) -> string {
+    match c.start(ready, LIMIT) {
+        .Ok(_) -> "ready",
+        .Err(.NotReady(_, _, _)) -> "not ready",
+        .Err(_) -> "refused",
+    }
+}
+
+/// A write to a child that is gone.
+fn written() -> string {
+    let child = begun(sh("exit 0") with { stdin: Stdin.Open })
+    while child.is_alive() { sleep(ms(1)) }
+    match child.write("late") { .Ok(_) -> "taken", .Err(_) -> "refused" }
+}
+
+/// How many turns of a millisecond another task took while `act` waited, as whether they were many.
+fn beside(act: fn() -> string) -> string {
+    let over = Cell.new(false)
+    let turns = spawn {
+        mut n = 0
+        while !over.get() {
+            sleep(ms(1))
+            n = n + 1
+        }
+        n
+    }
+    sleep(ms(5))
+    let said = act()
+    over.set(true)
+    let n = turns.await
+    "${said}, ${if n > 20 { "others ran" } else { "others ran ${n} turns" }}"
+}
+
+/// A child that hears no TERM, its grace `grace`.
+fn deaf(grace: Duration) -> Child {
+    let c = sh("trap '' TERM; echo up; while :; do sleep 0.05; done") with { stop_grace: grace }
+    sure(c.start(Ready.Line("up"), LIMIT))
+}
+
+/// One whose wait runs out: it is stopped, and its grace waited out.
+fn stubborn() -> string {
+    mut child = deaf(ms(400))
+    match child.wait(ms(50)) { .Err(.TimedOut(_, _)) -> "timed out", .Ok(_) or .Err(_) -> "other" }
+}
+
+fn silent(c: Command) -> string {
+    mut child = begun(c)
+    let line = child.read_line(ms(400)) ?? "none"
+    let _ = child.stop()
+    line
+}
+
+spec "a wait with a limit" {
+    given "a child that ended before the wait" {
+        then "its lines are read and then there is none, at once" { soon(() -> lines(ended_before())) == "x then none" }
+        then "eight at once are read so" { eight(() -> lines(ended_before())) == "x then none" }
+        then "it is waited out at once" { soon(() -> waited(ended_before())) == "x clean" }
+        then "eight at once are waited out so" { eight(() -> waited(ended_before())) == "x clean" }
+        then "a write to it is refused at once" { eight(() -> written()) == "refused" }
+    }
+    given "a child that ends as the wait goes on" {
+        // LICENSED waits_law: the sleep is the child's own: a child that speaks and ends while the wait goes on is what the case is of
+        then "its lines are read and then there is none" { eight(() -> lines(begun(sh("echo x; sleep 0.1; echo y")))) == "x,y then none" }
+        then "one started and read at once is read so" { eight(() -> lines(begun(cmd(sure(tool("echo")), ["x"])))) == "x then none" }
+        then "one that lets its streams go first is waited out" { eight(() -> waited(begun(sh("exec >&- 2>&-; sleep 0.1")))) == " clean" }
+        then "a sign it never gave is refused" { eight(() -> unready(sh("sleep 0.1"), Ready.Line("up"))) == "not ready" }
+        then "its exit is a sign" { eight(() -> unready(sh("sleep 0.1"), Ready.Exit)) == "ready" }
+        then "a probe is asked no more of it" { eight(() -> unready(sh("sleep 0.1"), Ready.Exec(sh("exit 1")))) == "not ready" }
+        then "output, a race and many at once end with it" {
+            eight(
+                () -> {
+                    // LICENSED waits_law: the sleep is the child's own: a child that ends while the wait goes on is what the case is of
+                    let c = sh("sleep 0.1; echo z") with { timeout: LIMIT }
+                    let one = sure(c.run()).stdout.trim()
+                    let first = sure(race([c, c], ms(0))).out.stdout.trim()
+                    "${one}${first}${sure(parallel([c, c], 2)).length}${sure(c.pipe(sh("cat")).run()).stdout.trim()}"
+                },
+            ) == "zz2z"
+        }
+    }
+    given "a child that does not end" {
+        then "others run while a line is waited for" { beside(() -> silent(sh("sleep 30"))) == "none, others ran" }
+        then "others run while its stdin stands open" {
+            beside(() -> silent(sh("sleep 30") with { stdin: Stdin.Open })) == "none, others ran"
+        }
+        then "others run while its wait runs out and it hears no TERM" { beside(() -> stubborn()) == "timed out, others ran" }
+        then "a limit cuts a probe that never answers" {
+            soon(
+                () -> {
+                    match sh("sleep 30").start(Ready.Exec(sh("sleep 30")), ms(300)) {
+                        .Ok(_) -> "ready",
+                        .Err(_) -> "refused",
+                    }
+                },
+            ) == "refused"
+        }
+        then "a wait cut as it stops the child still ends it" {
+            let pid = Cell.new(0)
+            let t = spawn {
+                mut child = deaf(ms(300))
+                pid.set(child.pid())
+                child.wait(ms(20)) is .Ok
+            }
+            while pid.get() == 0 { sleep(ms(1)) }
+            sleep(ms(50))
+            t.cancel()
+            while !t.done { sleep(ms(1)) }
+            sure(sh("kill -0 ${pid.get()} 2>/dev/null").outcome()).exit is .Code
+        }
+    }
+}
+
+spec "a child that is never ready says why" {
+    then "how it ended, and its first line, where it ended by itself" {
+        let why = refusal(sh("echo out; echo first >&2; echo second >&2; exit 3"), LIMIT)
+        why.starts_with("the child ended with code 3 after ") &&
+            why.ends_with("ms, before it was ready: first …")
+    }
+    then "that it was stopped, where it still ran as the time was up" {
+        refusal(sh("exec sleep 60"), ms(300)).ends_with("ms and was stopped")
+    }
+}
+
+/// What is said of a child whose line never comes.
+fn refusal(c: Command, limit: Duration) -> string {
+    match c.start(Ready.Line("never"), limit) { .Ok(_) -> "ready", .Err(e) -> e.describe().message }
+}
