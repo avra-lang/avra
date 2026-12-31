@@ -110,7 +110,7 @@ step "WebAssembly's C library" built "$wasi" -DCMAKE_INSTALL_PREFIX="$page" -DTA
     -DCMAKE_RANLIB="$(command -v llvm-ranlib)" -DCMAKE_POSITION_INDEPENDENT_CODE=OFF -DBUILD_SHARED=OFF \
     -DBUILTINS_LIB="$work/no-module-is-linked-here"
 
-step "WebAssembly's builtins" built "$source/compiler-rt/lib/builtins" -DCOMPILER_RT_INSTALL_PATH="$work/builtins" \
+step "WebAssembly's builtins" built "$source/compiler-rt/lib/builtins" -DCOMPILER_RT_INSTALL_PATH="$work/builtins" -DCMAKE_DISABLE_FIND_PACKAGE_LLVM=ON \
     -DCMAKE_SYSTEM_NAME=Generic -DCMAKE_C_COMPILER_TARGET=$system -DCMAKE_ASM_COMPILER_TARGET=$system -DCMAKE_SYSROOT="$page" -DCMAKE_C_COMPILER_WORKS=ON \
     -DCMAKE_AR="$(command -v llvm-ar)" -DCMAKE_RANLIB="$(command -v llvm-ranlib)" -DCMAKE_POSITION_INDEPENDENT_CODE=OFF \
     -DCOMPILER_RT_BAREMETAL_BUILD=ON -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON -DCOMPILER_RT_HAS_FPIC_FLAG=OFF
