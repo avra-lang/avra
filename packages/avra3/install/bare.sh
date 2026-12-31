@@ -492,13 +492,11 @@ c_refused() {
     fi
 }
 
-# The store looked over. One that is not whole is kept as it lies, then asked again once whatever a build left running has had time to end.
+# The store looked over, once, whatever a build left running does to it meanwhile. One that is not whole is kept as it lies.
 store_whole() {
     if "$AVRA" --verify >/tmp/said 2>&1; then ok "its store is whole"; return; fi
     wrong "its store is whole"
     cp -R "$HOME/.avra/shared-store" "$STORES/$ID-$VERSION_ID" && echo "        it is kept as $ID-$VERSION_ID"
-    sleep 20
-    if "$AVRA" --verify >/tmp/said 2>&1; then echo "        asked again 20 s later, it is whole"; else sed 's/^/        20 s later: /' /tmp/said; fi
 }
 
 inside() {

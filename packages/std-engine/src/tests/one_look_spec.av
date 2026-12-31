@@ -1,0 +1,286 @@
+//! A STORE LOOKED AT WHILE ANOTHER PROCESS WRITES TO IT: what a name leads to was laid before the name, so a store looked at after any
+//! record of a save is whole, and so is one whose segments are read one after another while a save goes on in two of them.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, EngineTraces, traces_key}
+use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+use @std.engine.ran.{code_print}
+use @std.engine.short.{short_told}
+use @std.engine.store.{COPY_MOST, EngineDiskStore, EnginePath, disk_store}
+use @std.io.{exists, list_dir, make_dirs, read_bytes, write_bytes, write_text}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same}
+
+@Encoded
+type Word = { of: string }
+
+@Encoded
+type Item = { of: string, blob: EngineHash }
+
+fn asked_of(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: "${n}".bytes() }.keyed() }
+
+/// The octets item `n` keeps under `word`: the first, more than a segment holds.
+fn item_octets(n: int, word: string) -> Bytes { [(i * 7 + n + word.length) % 251 for i in 0..if n == 0 { 70000 } else { 300 }].bytes()! }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Word { of: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "item",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let n = if a == "0".bytes() { 0 } else { a.length + 1 }
+                let word = Word.from_saved(e.asked(asked_of("word", 0)))!.of
+                Item { of: "${a.text()!} ${word}", blob: e.kept(item_octets(n, word)) }.saved()
+            },
+        },
+    ]
+}
+
+/// An engine over `store` that begins from the last frontier kept there, the word being `word`.
+fn begun(store: EngineDiskStore, word: string) -> Engine {
+    let e = Engine.opened(store, definitions())
+    e.resumed("one")
+    e.set(asked_of("word", 0), Word { of: word }.saved())
+    e
+}
+
+fn answers(e: Engine) -> List<Item> { [Item.from_saved(e.asked(asked_of("item", n)))! for n in 0..3] }
+
+/// What a build over `dir` answers where the word is `word`, kept as a frontier; `dead` kept by it for nobody.
+fn built(dir: EnginePath, word: string, dead: List<Bytes> = []) -> string {
+    let store = disk_store(dir)
+    for b in dead { let _ = store.kept(b) }
+    let e = begun(store, word)
+    let said = answers(e)
+    let there = said.all((i) -> store.contains(i.blob))
+    e.kept_frontier("one")
+    store.closed()
+    "${said.map(it.of).join(", ")}, ${there}"
+}
+
+/// What `--verify` finds of the store in `dir`: how much its frontiers reach that lies nowhere, and how many files are gone.
+fn looked_over(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    let job = Engine.opened(store, definitions()).looked_over()
+    let whole = job.found_of(store)
+    store.closed()
+    "${whole.lost} lost, ${whole.files_gone.length} gone"
+}
+
+fn segments_of(dir: EnginePath) -> List<string> { must(list_dir("${dir.of}/segments")).filter(it.ends_with(".seg")) }
+
+/// Where each record of the segment `octets` ends, but its slots, which a save that was stopped never wrote.
+fn record_ends(octets: Bytes) -> List<int> {
+    let ends = Cell.new([0])
+    while ends.get().last()! + 24 <= octets.length {
+        let at = ends.get().last()!
+        let head = avra_engine_word_at(octets, at)
+        let kind = head & 3
+        if kind == 3 { break }
+        ends.push(at + 24 + if kind == 1 { 0 } else { ((head >> 2) + 7) / 8 * 8 })
+    }
+    ends.get()
+}
+
+/// The store of `from` as the save that wrote `segment` left it, stopped once it had written the first `octets` of it.
+fn stopped(from: EnginePath, segment: string, octets: Bytes, to: EnginePath) {
+    let _ = must(cmd(tool_at("cp", "/bin/cp"), ["-R", from.of, to.of]).outcome())
+    // the index is written by those who open a store, and none did since
+    for t in must(list_dir("${to.of}/tiers")) { let _ = must(write_text("${to.of}/tiers/${t}", "")) }
+    let _ = must(write_bytes("${to.of}/segments/${segment}", octets))
+}
+
+spec "a save stopped after any of its records" {
+    then "leaves a store that is whole, and the build after it answers right" {
+        let base = case_dir()
+        let dir = EnginePath("${base}/kept")
+        let first = built(dir, "fig")
+        let before = segments_of(dir)
+        let second = built(dir, "kiwi")
+        let segment = segments_of(dir).find((s) -> !before.contains(s))!
+        let octets = must(read_bytes("${dir.of}/segments/${segment}"))
+        let ends = record_ends(octets)
+        let wrong = [said for n, end in ends for said in [stopped_after(dir, segment, octets.slice(0, end), EnginePath("${base}/${n}"))] if said != "0 lost, 0 gone; 0 plum, 1 plum, 2 plum, true"]
+        same(
+            "${first} | ${second} | ${ends.length > 20} | ${wrong.distinct().join("; ")}",
+            "0 fig, 1 fig, 2 fig, true | 0 kiwi, 1 kiwi, 2 kiwi, true | true | ",
+        )
+    }
+}
+
+/// What is found of the store of `from`, its last save stopped so, and what the build after it answers.
+fn stopped_after(from: EnginePath, segment: string, octets: Bytes, to: EnginePath) -> string {
+    stopped(from, segment, octets, to)
+    "${looked_over(to)}; ${built(to, "plum")}"
+}
+
+/// How often the save below lays a record and a name: more often than a store is gone over as it opens and is looked over.
+const SAVES: int = 12
+
+/// The one segment of a store of its own at `at` that `wrote` wrote to.
+fn segment_with(at: string, wrote: fn(EngineDiskStore)) -> string {
+    let dir = EnginePath(at)
+    let store = disk_store(dir)
+    wrote(store)
+    store.closed()
+    "${at}/segments/${segments_of(dir).first()!}"
+}
+
+/// The gates among the segments of a store, in the order a look meets them, and `last`, a segment a store writes yet, met after two of them.
+/// A gate is a file whoever opens it waits at until it is opened to be written.
+type Gated = { gates: List<string>, last: string }
+
+/// A gate and a segment of one of `writers` laid in turn in `dir`, till they stand so: a disk lists the oldest first, or the newest, or in
+/// an order of its own. `old` are the segments that stood.
+fn gated(dir: EnginePath, writers: List<EngineDiskStore>, old: List<string>) -> Gated {
+    for n, w in writers {
+        let _ = must(
+            cmd(tool_at("mkfifo", "/usr/bin/mkfifo"), ["${dir.of}/segments/gate${n}.seg"]).outcome(),
+        )
+        let _ = w.kept("the save ${n} has begun".bytes())
+        let met = must(cmd(tool_at("ls", "/bin/ls"), ["-f", "${dir.of}/segments"]).run())
+            .stdout
+            .split("\n")
+            .filter((s) -> s.ends_with(".seg") && !old.contains(s))
+        let gates = met.filter(it.starts_with("gate"))
+        let last = met.filter((s) -> !s.starts_with("gate")).last()!
+        if gates.length > 1 && met.index_of(gates[1]) < met.index_of(last) { return Gated { gates: gates, last: last } }
+    }
+    Gated { gates: [], last: "" }
+}
+
+/// A save in two segments, a step of it each time a look has passed the first gate and stands before the second: a record in a segment made
+/// then, and its name in the last. Whoever looks passes every gate once it is done, until `over` stands.
+fn saved_beside(dir: EnginePath, at: Gated, steps: List<string>, names: List<string>, over: string) {
+    let all = ["${dir.of}/segments/${g}" for g in at.gates]
+    let to = "${dir.of}/segments"
+    let laid = ["[ -e ${over} ] || { : > ${all[0]}; mv ${s} ${to}/saved${n}.seg; cat ${names[n]} >> ${to}/${at.last}; for g in ${all.drop(1).join(" ")}; do : > $g; done; }" for n, s in steps]
+    let open = ["(exec 3<>${g}; while [ ! -e ${over} ]; do sleep 0.05; done) &" for g in all]
+    let _ = must(
+        write_text(
+            "${over}.sh",
+            "${laid.join("\n")}\n${open.join("\n")}\nwait\necho > ${over}.gone\n",
+        ),
+    )
+    let _ = must(
+        cmd(tool_at("sh", "/bin/sh"), ["-c", "sh ${over}.sh > ${over}.said 2>&1 &"]).outcome(),
+    )
+}
+
+/// The save ended, wherever it stands: every gate open until it has.
+fn save_over(dir: EnginePath, over: string) {
+    let _ = must(write_text(over, ""))
+    let _ = must(
+        cmd(
+            tool_at("sh", "/bin/sh"),
+            [
+                "-c",
+                "for g in ${dir.of}/segments/gate*.seg; do (exec 3<>$g; while [ ! -e ${over}.gone ]; do sleep 0.05; done) & done; wait",
+            ],
+        ).outcome(),
+    )
+}
+
+spec "a store whose segments are read one after another while a save goes on in two of them" {
+    then "answers no name whose record it does not know, and its frontiers lack nothing" {
+        let base = case_dir()
+        let dir = EnginePath("${base}/kept")
+        let _ = built(dir, "fig")
+        let q = asked_of("item", 1)
+        let reads = disk_store(dir)
+        let trace = Engine.opened(reads, definitions()).traces_of(q.key).first()!
+        reads.closed()
+        let traces = [EngineTraces { only: trace with { micros: 1000 + n } }.saved() for n in 0..SAVES]
+        let made = [segment_with("${base}/r${n}", (s) -> { let _ = s.kept(traces[n]) }) for n in 0..SAVES]
+        let names = [segment_with("${base}/n${n}", (s) -> { s.name(traces_key(q.key), hash(traces[n])) }) for n in 0..SAVES]
+        let old = segments_of(dir)
+        // a store that opened once a gate stands would wait at it
+        let writers = [disk_store(dir) for _n in 0..12]
+        saved_beside(dir, gated(dir, writers, old), made, names, "${base}/over")
+        let looks = disk_store(dir)
+        let named = looks.named(traces_key(q.key))!
+        let known = looks.contains(named)
+        let since = named != hash(EngineTraces { only: trace }.saved())
+        let job = Engine.opened(looks, definitions()).looked_over()
+        let lost = job.absent()
+        save_over(dir, "${base}/over")
+        for s in [looks, ..writers] { s.closed() }
+        same("${known} ${since} ${lost}", "true true 0")
+    }
+}
+
+/// A store looked over while a sweep ends that listed a segment to leave when nothing of it was kept: a build that stood already kept a
+/// frontier of what lies in it since, so the sweep writes that again before the segment goes. Whether the sweep listed it, and ended, and
+/// what is found then. The store began without one record its frontier reaches.
+fn swept_beside(dir: EnginePath) -> string {
+    let _ = built(
+        dir,
+        "fig",
+        [item_octets(0, "nobody's"), ..[item_octets(n, "nobody's") for n in 300..600]],
+    )
+    let builds = disk_store(dir)
+    let e = begun(builds, "fig")
+    let sweep = disk_store(dir)
+    sweep.sweeping(0, COPY_MOST)
+    sweep.kept_through(hashes())
+    let listed = swept_until(sweep, hashes(), (_c) -> exists("${dir.of}/leaving/2"))
+    let never = hash("never handed over".bytes())
+    let _ = answers(e)
+    e.kept_frontier("one")
+    builds.name(traces_key(asked_of("item", 2).key), never)
+    short_told(builds, [never])
+    builds.closed()
+    let looks = disk_store(dir)
+    let job = Engine.opened(looks, definitions()).looked_over()
+    let went = swept_until(sweep, job.reached, (c) -> c == "done")
+    let found = job.found_of(looks)
+    for s in [looks, sweep] { s.closed() }
+    "${listed} ${went}; ${found.lost} lost, ${found.began_without} never had, ${found.files_gone.length} gone, ${found.strays} strays, ${found.broken} broken"
+}
+
+/// The sweep `s` began taken on, `keep` told again each time it is asked for, until a step comes to what `ends` holds of: whether one did.
+fn swept_until(s: EngineDiskStore, keep: EngineHashes, ends: fn(string) -> bool) -> bool {
+    for _n in 0..100 {
+        let came = match s.swept() {
+            .Done(_) -> "done",
+            .More -> "more",
+            .Moved -> "moved",
+            .Stands or .Unkept or .Short(_) -> "stood",
+        }
+        if came == "moved" { s.kept_through(keep) }
+        if ends(came) || came == "stood" { return ends(came) }
+    }
+    false
+}
+
+spec "a store looked over while a sweep ends" {
+    then "lost nothing: what the sweep let go of lies where it was written again" {
+        same(
+            swept_beside(EnginePath("${case_dir()}/kept")),
+            "true true; 0 lost, 1 never had, 0 gone, 0 strays, 0 broken",
+        )
+    }
+}
+
+spec "a file laid while a store is looked over" {
+    then "is no file that no record names" {
+        let dir = EnginePath("${case_dir()}/kept")
+        let _ = built(dir, "fig")
+        let looks = disk_store(dir)
+        let job = Engine.opened(looks, definitions()).looked_over()
+        let writes = disk_store(dir)
+        let _ = writes.kept(item_octets(0, "a longer word"))
+        let found = job.found_of(looks)
+        for s in [writes, looks] { s.closed() }
+        same("${found.strays} ${found.lost} ${found.files_gone.length}", "0 0 0")
+    }
+}
+
+extern fn avra_engine_word_at(b: Bytes, at: int) -> int
