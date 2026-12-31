@@ -225,9 +225,9 @@ export enum ProcessError {
     /// A positional word begins with `-` and the tool declares no end of options.
     Unplaceable(word: string, program: string)
     Holed(word: string, at: int)
-    /// `start` waited the window out and the sign of readiness never came;
-    /// the child was stopped, and what it said rides along.
-    NotReady(waited_ms: int, partial: Output)
+    /// The sign of readiness never came: the child `ended` before it, or, where that is null, was stopped as the
+    /// window closed. What it said rides along.
+    NotReady(waited_ms: int, ended: Exit?, partial: Output)
     /// A pipeline stage exited outside its `ok_exits`; every stage's outcome rides along.
     StageFailed(stage: int, exit: Exit, outs: List<Outcome>)
     /// A scripted runner has no row for this command.
@@ -256,10 +256,7 @@ impl Error for ProcessError {
                 "process.holed",
                 "a word holding a NUL is two words — the host reads to byte ${at} and no further",
             ),
-            .NotReady(waited, _) -> info(
-                "process.not_ready",
-                "the child gave no sign of readiness in ${waited}ms and was stopped",
-            ),
+            .NotReady(waited, ended, o) -> info("process.not_ready", not_ready_text(waited, ended, o)),
             .StageFailed(i, e, _) -> info("process.stage_failed", "pipeline stage ${i + 1} exited ${exit_text(e)}"),
             .Unscripted(p, a) -> info("process.unscripted", "no script answers `${p} ${a}`"),
             .Empty(what) -> info("process.empty", "${what} has nothing to run"),
@@ -798,8 +795,8 @@ impl Child {
             waited = host_ms() - began
             if gone && !(ready is .Exit) || host_ms() >= deadline {
                 let partial = self.said()
-                self.seen_off()
-                fail ProcessError.NotReady(waited, partial)
+                let exit = self.seen_off()
+                fail ProcessError.NotReady(waited, if gone { exit } else { null }, partial)
             }
         }
         waited

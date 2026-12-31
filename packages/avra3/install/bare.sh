@@ -185,10 +185,10 @@ package() {
     cp "$2" "/tmp/$1/src/main.av"
 }
 
-# The package `$1` built, the way `$3` where one is said, and run: it prints what the file `$2` holds.
+# The package `$1` built, the way `$3` where one is said, and run: it prints what the file `$2` holds, or this fails.
 prints() {
     what="$1${3:+ $3}" began=$(ms)
-    "$AVRA" build "/tmp/$1" ${3:-} >/tmp/built 2>/tmp/said || { wrong "$what does not build"; return; }
+    "$AVRA" build "/tmp/$1" ${3:-} >/tmp/built 2>/tmp/said || { wrong "$what does not build"; return 1; }
     took=$(($(ms) - began))
     ! grep -q "did not ship" /tmp/said || wrong "$what asks for what did not ship"
     # as `$(...)` reads each, without the lines that end it
@@ -196,6 +196,7 @@ prints() {
     if [ "$ran" = "$(cat "$2")" ]; then ok "$what: built in $took ms, prints what it should"; else
         echo "$ran" >>/tmp/said
         wrong "$what prints another thing"
+        return 1
     fi
 }
 
@@ -316,26 +317,61 @@ ledger() {
     says /tmp/ledger/use.expected "the ledger says what it should" "the ledger says another thing"
 }
 
-# Each std package laid here that has C of its own, reached by a program and built both ways: its C came compiled. One whose C
-# reads headers of the machine that compiles it is no user's to link, and one with no library no user's to name.
+# The fns of its own C that the std package `$1`, laid, calls by name.
+c_called() {
+    grep -rhoE '^(export )?extern fn [A-Za-z_0-9]+' "$1/src" | awk '{ print $NF }' | sort -u >/tmp/called
+    # a fn C defines begins its line by a type, and the line does not end the declaration
+    find "$1" -name '*.c' -exec cat {} + | sed -nE -e '/;[[:space:]]*$/d' -e 's/^[A-Za-z_][A-Za-z_0-9 *]*[ *]([A-Za-z_0-9]+)\(.*/\1/p' | sort -u | comm -12 /tmp/called -
+}
+# What the manifest `$1` links by that whoever builds has to name: a hole with more of a word beside it. One that is a word whole may go unset.
+c_wants() {
+    sed -n -e '/^ *#/d' -e '/^\[link\]/,/^\[/p' "$1" | grep -oE '[^"][$][{][A-Z_]+[}]|[$][{][A-Z_]+[}][^"]' | sed 's/.*{\(.*\)}.*/\1/' | sort -u
+}
+# The program test of the std package `$1` that uses it: the one of the package's own name, else the longest.
+c_program() {
+    of=$TREE/packages/$1/src own=$TREE/packages/$1/src/tests/${1#std-}/${1#std-}
+    if [ -f "$own.expected" ]; then echo "$own"; return; fi
+    find "$of" -path '*/tests/*' -name '*.expected' | sed 's/[.]expected$//' | sort | while read -r t; do
+        ! grep -q "^use @std[.]${1#std-}[.]" "$t.av" || echo "$(($(wc -l <"$t.av"))) $t"
+    done | sort -n | tail -1 | cut -d' ' -f2-
+}
+
+# Each std package laid here that has C of its own: a program test of the package's own built both ways and run, and how many of the fns of
+# that C which the package calls stand in the whole image, since a program that only imports a package links none of it. What a package's C
+# wants that no release brings is told by name, and the package is not counted.
 with_c() {
     cd "$(dirname "$(readlink -f "$AVRA")")/../packages" || { : >/tmp/said; wrong "no std package is laid beside the compiler"; return; }
-    reached=0
+    all=0 linked=0
     for p in std-*; do
         [ -n "$(find "$p" -name '*.c' | head -1)" ] || continue
-        ! grep -q '^include *=.*${' "$p/avra.toml" || continue
-        grep -q '^\[lib\]' "$p/avra.toml" || continue
-        lib=$p/$(sed -n '/^\[lib\]/,/^\[/s/^path *= *"\(.*\)"/\1/p' "$p/avra.toml")
-        name=$(sed -nE -e 's/^export (once )?(fn|type|enum|trait|component) ([A-Za-z_0-9]*).*/\3/p' -e 's/^export use .*\{([A-Za-z_0-9]*).*/\1/p' "$lib" | head -1)
-        reached=$((reached + 1))
-        printf 'use @std.%s.{%s}\n\nprintln("reached")\n' "${p#std-}" "$name" >/tmp/reached.av
-        echo reached >/tmp/reached.expected
-        package "with-$p" /tmp/reached.av
-        prints "with-$p" /tmp/reached.expected
-        prints "with-$p" /tmp/reached.expected link=whole
+        grep -q '^\[lib\]' "$p/avra.toml" || { echo "none  $p's C is not tried: the package has no library to use"; continue; }
+        wants=$(c_wants "$p/avra.toml" | paste -sd ' ' -)
+        case " $wants " in
+            "  ") ;;
+            *" LLVM_PREFIX "*) echo "none  $p's C is not tried: it takes a C compiler and LLVM with its headers, in the folder LLVM_PREFIX names, and this system has neither"; continue ;;
+            *) echo "none  $p's C is not tried: it takes a C compiler and what $wants names, and this system has neither"; continue ;;
+        esac
+        all=$((all + 1)) test=$(c_program "$p")
+        [ -n "$test" ] || { : >/tmp/said; wrong "no program test of $p uses it"; continue; }
+        name=$p-$(basename "$test")
+        package "$name" "$test.av"
+        prints "$name" "$test.expected" && prints "$name" "$test.expected" link=whole || continue
+        c_called "$p" >/tmp/own
+        # a Mac's names begin with a line
+        held=$(($(tr '\0' '\n' <"$(tail -1 /tmp/built)" | grep -aE '^[A-Za-z_][A-Za-z_0-9]*$' | sed 's/^_//' | sort -u | comm -12 - /tmp/own | wc -l)))
+        if [ "$held" -gt 0 ]; then
+            linked=$((linked + 1))
+            ok "$name link=whole holds $held of the $(($(wc -l </tmp/own))) fns of its C that $p calls"
+        else
+            cp /tmp/own /tmp/said
+            wrong "$name link=whole holds no fn of $p's C"
+        fi
     done
     cd /
-    if [ $reached -gt 0 ]; then ok "$reached std packages of C reached"; else : >/tmp/said; wrong "no std package of C was found"; fi
+    if [ $all -gt 0 ] && [ $linked -eq $all ]; then ok "$linked std packages of C: a program of each builds, runs and holds C of it"; else
+        : >/tmp/said
+        wrong "of $all std packages of C, $linked have a program that builds, runs and holds C of it"
+    fi
 }
 
 # The page of the package `$1` built, as it is between edits and as it is given out, and left for the machine that tries to run: it prints
