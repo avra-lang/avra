@@ -40,8 +40,7 @@ fn lone_beside_a_rollback() -> Result<string, SqlError> {
     let _ = db.begin()?
     let mine = put(db, "mine")
     let other = spawn put(db, "other")
-    sleep(ms(5))
-    let _ = db.rollback()?
+    let _ = behind(2, db).rollback()?
     "${mine} ${other.await} | ${rows(db)?}"
 }
 
@@ -51,8 +50,7 @@ fn stepped_beside_a_rollback() -> Result<string, SqlError> {
     let s = db.prepare("INSERT INTO t (who) VALUES ('stepped')")?
     let _ = db.begin()?
     let other = spawn s.step()
-    sleep(ms(5))
-    let _ = db.rollback()?
+    let _ = behind(2, db).rollback()?
     let said = match other.await { .Ok(_) -> "stepped", .Err(e) -> e.cause.kind() }
     let _ = s.finalize()
     "${said} | ${rows(db)?}"
@@ -68,8 +66,7 @@ fn stepped_when_gone() -> Result<string, SqlError> {
     let said = match s.step() { .Ok(_) -> "stepped", .Err(e) -> e.cause.kind() }
     let held = db.holds()
     let other = spawn put(db, "other")
-    sleep(ms(5))
-    let _ = db.rollback()?
+    let _ = behind(2, db).rollback()?
     "${said} holds ${held} ${other.await} | ${rows(db)?}"
 }
 
@@ -83,9 +80,8 @@ fn read_by_rows(forked: bool = false) -> Result<string, SqlError> {
     let s = prepared(db, every)?
     let first = if s.step()? { s.text_at(0)? } else { "none" }
     let others = spawn rows(db)
-    sleep(ms(1))
-    let write = spawn put(db, "late")
-    sleep(ms(5))
+    let write = spawn put(behind(2, db), "late")
+    let _ = behind(3, db)
     mut told = first
     while s.step()? { told = "${told} ${s.text_at(0)?}" }
     let _ = s.reset()
@@ -98,7 +94,7 @@ fn read_finalized() -> Result<string, SqlError> {
     let s = prepared(db, sql("SELECT count(*) FROM t"))?
     let _ = s.step()?
     let write = spawn put(db, "late")
-    sleep(ms(5))
+    let _ = behind(2, db)
     let _ = s.finalize()
     "${write.await} | ${rows(db)?}"
 }
@@ -119,12 +115,9 @@ fn in_order() -> Result<string, SqlError> {
     let db = made(5000)?
     let _ = db.begin()?
     let a = spawn put_whole(db, "a")
-    sleep(ms(1))
-    let b = spawn put(db, "b")
-    sleep(ms(1))
-    let c = spawn put_whole(db, "c")
-    sleep(ms(5))
-    let _ = put(db, "first")
+    let b = spawn put(behind(2, db), "b")
+    let c = spawn put_whole(behind(3, db), "c")
+    let _ = put(behind(4, db), "first")
     let _ = db.commit()?
     let after = put(db, "last")
     "${a.await} ${b.await} ${c.await} ${after} | ${rows(db)?}"
@@ -146,11 +139,32 @@ fn cancelled_waiter() -> Result<string, SqlError> {
     let db = made(5000)?
     let _ = db.begin()?
     let gone = spawn put(db, "gone")
-    let next = spawn put(db, "next")
-    sleep(ms(5))
+    let next = spawn put(behind(2, db), "next")
+    let _ = behind(3, db)
     gone.cancel()
     let _ = db.commit()?
     "${next.await} ${put(db, "mine")} | ${rows(db)?}"
+}
+
+fn kept_and_put(db: Db, got: Cell<bool>) -> string {
+    defer db.end_turn()
+    match db.keep_turn() { .Ok(_) -> {}, .Err(e) -> { return e.cause.kind() } }
+    got.set(true)
+    put(db, "kept")
+}
+
+/// A task cancelled once the turn is its own and before it runs: whether it ran on, and that the turn went on.
+fn cancelled_as_it_is_handed() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let got = Cell.new(false)
+    let _ = db.begin()?
+    let kept = spawn kept_and_put(db, got)
+    let _ = behind(2, db).commit()?
+    let had = got.get()
+    kept.cancel()
+    let mine = put(db, "mine")
+    let _ = kept.await catch _ -> "cancelled"
+    "${got.get() == had} ${mine} ${rows(db)?.ends_with("mine")}"
 }
 
 fn undone_at_the_end(db: Db) -> Result<int, SqlError> {
@@ -165,9 +179,8 @@ fn undone_at_the_end(db: Db) -> Result<int, SqlError> {
 fn cancelled_holder() -> Result<string, SqlError> {
     let db = made(5000)?
     let holder = spawn undone_at_the_end(db)
-    sleep(ms(5))
-    let next = spawn put(db, "next")
-    sleep(ms(5))
+    let next = spawn put(behind(1, db), "next")
+    let _ = behind(2, db)
     holder.cancel()
     "${next.await} | ${rows(db)?} | open ${db.in_transaction()}"
 }
@@ -285,6 +298,9 @@ spec "a wait for the connection" {
     }
     then "is left by a cancel, those behind it moving up" {
         same(cancelled_waiter() catch "failed", "put put | next mine")
+    }
+    then "is over for a task cancelled as the turn is handed to it, and the turn goes to the next" {
+        same(cancelled_as_it_is_handed() catch "failed", "true put true")
     }
 }
 

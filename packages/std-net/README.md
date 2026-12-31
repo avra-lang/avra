@@ -51,6 +51,7 @@ Methods:
 |---|---|
 | `Listener.accept()` | The next connection; parks the task until one arrives. |
 | `Listener.try_accept()` | The next pending connection, or null. Never waits. |
+| `Listener.waiting()` | Every connection waiting in the queue, taken. |
 | `Listener.close()` | Closes; answers the port. |
 | `Conn.read(max)` | Up to `max` bytes, parking until some arrive; null once the peer finished writing. |
 | `Conn.write(bytes)` | All of `bytes`, parking while the socket is full. |

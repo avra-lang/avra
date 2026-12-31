@@ -182,6 +182,7 @@ site() {
 use @std.http.http.{Response, header_pair, text}
 use @std.http.route.{get}
 use @std.http.server.{server}
+use @std.process.{Exit, exit}
 
 fn page() -> Response {
     text(200, "<html><body><h1>$1</h1></body></html>") with { headers: [header_pair("content-type", "text/html")] }
@@ -192,7 +193,10 @@ server app {
 }
 
 let ran = app.run()
-if ran is .Err(e) { eprintln(e.describe().message) }
+if ran is .Err(e) {
+    eprintln(e.describe().message)
+    exit(Exit.Code(1))
+}
 END
 }
 

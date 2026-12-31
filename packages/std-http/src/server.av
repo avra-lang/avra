@@ -13,10 +13,10 @@
 //! and state shared across a core's connections lives in a `Cell` the
 //! application declares (`hits: Cell<int>`).
 //!
-//! A CORE THAT CRASHES STOPS THE SERVER: the rest stop as `stop` stops
-//! them, and `run` traps naming the core. Placement never changes what
-//! a program means, so a crash on one core of many ends the server as
-//! it does on one.
+//! A REQUEST THAT TRAPS IS ITS OWN (`contained.av`): its asker hears 500,
+//! the log its words, and its connection closes; every other goes on. A
+//! core that ends any other way stops the server: the rest stop as
+//! `stop` stops them, and `run` traps naming it.
 //!
 //! A SERVER SECURED (`secured(over_tls(config))` from `@std/https`, or
 //! a declaration's `tls` setting) opens every connection through it:
@@ -44,8 +44,11 @@
 //! the connection to its upgrade, on this same task, and no more of it
 //! is read as HTTP.
 //!
-//! A STOP DRAINS. The listener closes and no connection reads another
-//! request: one waiting between requests is closed at once, and one
+//! A STOP DRAINS. The listener closes, what waits in the queue of a
+//! socket this program bound taken first — on one handed to it, that is
+//! the next server's — and no connection reads another
+//! request: one waiting between requests is closed at once, one that has
+//! asked nothing yet is given a moment for the request on its way, and one
 //! mid-request is served to the end of its response and then closed.
 //! Every read — one parked when the stop came included — ends by
 //! `drain` from the stop, and so does every write begun after it. A
@@ -79,8 +82,11 @@ use http.{
     within_length,
     completes,
 }
+use problem.{refusal}
 use wire.{Transport, WireError, Secure, let_go, plainly, said_all, wire_timely}
 use route.{Route, RouteFault, Routes, compiled, dispatch, gathered, route_faults, told}
+use contained.{going_on, went_through}
+use drain.{Drain, undrained}
 use h2.{H2Conn, H2Error, Exchange, Arrived, h2_server, preface}
 use h2_serve.{Pour, request_of, answered_on, refused_on, scheme_of, stream_body, handed_on}
 
@@ -120,6 +126,7 @@ type Link = {
     out: Bytes,
     closing: bool,
     served: int,
+    opened: int,
 }
 
 /// The server: its listener, the maker each core builds its
@@ -139,19 +146,6 @@ export type Server<A> = {
     drain: Drain,
     group: Cell<int>,
     core: Cell<int>,
-}
-
-/// What a stop tells this process's connections: that it was asked,
-/// the clock reading every wait ends by, which connections are parked
-/// reading — by descriptor, so the stop can wake them — and the bells
-/// tasks are parked on, which it rouses.
-type Drain = { asked: Cell<bool>, ends: Cell<int>, reading: Cell<List<bool>>, bells: Cell<List<Bell?>> }
-
-/// A drain no stop has asked for.
-fn undrained() -> Drain {
-    let reading: Cell<List<bool>> = Cell.new([])
-    let bells: Cell<List<Bell?>> = Cell.new([])
-    Drain { asked: Cell.new(false), ends: Cell.new(0), reading: reading, bells: bells }
 }
 
 /// A server on `l`, each core's application made by `make` — isolated,
@@ -189,13 +183,18 @@ export fn served<A>(
 /// ```avra
 /// use @std.http.route.{get}
 /// use @std.http.server.{server}
+/// use @std.process.{Exit, exit}
 ///
 /// server app {
 ///     port: 8080
 ///     get "/" { _req -> "hello" }
 /// }
 ///
-/// println(match app.run() { .Ok(n) -> "served ${n}", .Err(e) -> e.describe().message })
+/// let ran = app.run()
+/// if ran is .Err(e) {
+///     eprintln(e.describe().message)
+///     exit(Exit.Code(1))
+/// }
 /// ```
 export component server {
     host: string = "127.0.0.1"
@@ -318,7 +317,8 @@ impl Server {
         self.cored(g, core)
     }
 
-    /// No more connections accepted: the listener closes, every core
+    /// No more connections accepted: what waits in the queue is taken
+    /// where nobody else would take it, the listener closes, every core
     /// is told to stop, every connection parked reading wakes to the
     /// drain, and `run` answers once each has answered what it was
     /// asked — within `drain` of the first stop. A task parked on an
@@ -327,8 +327,8 @@ impl Server {
     /// on under what the drain has left, so a body mid-flight is served
     /// through the drain and cut at its end.
     fn stop() {
-        if !self.drain.asked.get() { self.drain.ends.set(now_ms() + self.timing.drain.ms()) }
-        self.drain.asked.set(true)
+        self.drain.begun(self.timing.drain)
+        if self.drain.accepting.get() && self.listener.ours { self.drain.queued.set(self.drain.queued.get().concat(self.listener.waiting())) }
         self.listener.dropped()
         for fd, parked in self.drain.reading.get() { if parked { Conn { fd: fd }.interrupt() } }
         for b in self.drain.bells.get() { b?.rouse() }
@@ -361,7 +361,7 @@ impl Server {
         let w? = self.transport(c) else { return c.fd }
         defer let_go(w)
         mut serving = Serving {
-            app: app,
+            app: Cell.new(app),
             handle: self.handle,
             limits: self.limits,
             timing: self.timing,
@@ -396,7 +396,7 @@ impl Server {
 /// application, the handler, bounds and deadlines it answers by, and
 /// the drain a stop starts.
 type Serving<A> = {
-    app: A,
+    app: Cell<A>,
     handle: fn(mut A, Request<Unrouted>) -> Response,
     limits: Limits,
     timing: Timing,
@@ -419,6 +419,7 @@ impl Serving {
             out: "".bytes(),
             closing: false,
             served: 0,
+            opened: now_ms(),
         }
         defer self.drain.parked(c.wire_fd(), false)
         if c.wire_protocol() == h2_protocol { return self.h2_conversed(l) }
@@ -427,7 +428,7 @@ impl Serving {
             self.advanced(l)
             if !self.flushed(l) { return self.dropped(l) }
             l.out = "".bytes()
-            if l.closing || self.drain.asked.get() && idle(l) { return self.parted(l) }
+            if l.closing || self.drain.asked.get() && idle(l) && self.first_left(l) <= 0 { return self.parted(l) }
             self.drain.parked(l.conn.wire_fd(), true)
             let read = wire_timely(within ms(self.deadline(l)) { l.conn.wire_read(read_size()) })
             self.drain.parked(l.conn.wire_fd(), false)
@@ -475,12 +476,20 @@ impl Serving {
             l.out = "".bytes()
         }
         let q = Request { raw: l.buf, head: head, body: body, peer: l.peer, params: Unrouted {} }
-        let sent = judged(q, self.answer(q, q.scheme(), l.conn.wire_secured()))
+        let answer = self.answer(q, q.scheme(), l.conn.wire_secured())
+        let sent = judged(q, answer ?? refusal(q, 500))
         l.served = l.served + 1
         let after = after_body(body, head, l.buf, self.limits)
         body.detached()
         match after {
-            .Next(tail) -> self.replied(l, sent, head, body, tail, true),
+            .Next(tail) -> self.replied(
+                l,
+                sent,
+                head,
+                body,
+                if answer == null { no_bytes } else { tail },
+                answer != null,
+            ),
             .Close -> self.replied(l, unswitched(sent), head, body, "".bytes(), false),
             .Refuse(code) -> {
                 released(sent)
@@ -625,54 +634,12 @@ impl Serving {
     /// is owed the head deadline, an idle keep-alive connection the idle
     /// one. A body is read under its own deadline, by whoever reads it.
     fn deadline(l: Link) -> int {
-        self.drain.clipped(
-            if l.buf.length > 0 { self.timing.head.ms() } else { self.timing.idle.ms() },
-        )
-    }
-}
-
-impl Drain {
-    /// A wait of `wait` ms, ended by the drain once a stop was asked.
-    fn clipped(wait: int) -> int {
-        if !self.asked.get() { return wait }
-        let left = self.ends.get() - now_ms()
-        when {
-            left < 0 -> 0
-            left < wait -> left
-            _ -> wait
-        }
+        if !idle(l) { return self.drain.clipped(self.timing.head.ms()) }
+        if self.drain.asked.get() { self.first_left(l) } else { self.timing.idle.ms() }
     }
 
-    /// `wait` — none, when null — cut to what the drain has left once a
-    /// stop was asked.
-    fn bounding(wait: Duration?) -> Duration? {
-        if !self.asked.get() { return wait }
-        ms(self.clipped(wait?.ms() ?? self.ends.get() - now_ms()))
-    }
-
-    /// Whether a stop's drain still has time: a read it cut short is
-    /// read again, under what is left.
-    fn running() -> bool { self.asked.get() && self.ends.get() > now_ms() }
-
-    /// Whether the connection on `fd` is parked reading, filed by its
-    /// descriptor for a stop to wake.
-    fn parked(fd: int, now: bool) {
-        while self.reading.get().length <= fd { self.reading.push(false) }
-        self.reading.set_at(fd, now)
-    }
-
-    /// A connection's bell, filed for its life so a stop rouses whoever
-    /// is parked on it: the place it was filed at, a free one taken
-    /// first.
-    fn filed(b: Bell) -> int {
-        let free = self.bells.get().find_index(it == null) ?? self.bells.get().length
-        if free == self.bells.get().length { self.bells.push(null) }
-        self.bells.set_at(free, b)
-        free
-    }
-
-    /// The connection whose bell is filed at `place` has ended.
-    fn unfiled(place: int) { self.bells.set_at(place, null) }
+    /// How long a stop leaves this link to begin its first request; none where it was answered once.
+    fn first_left(l: Link) -> int { if l.served > 0 { 0 } else { self.drain.first_left(l.opened) } }
 }
 
 /// Whether a link waits between requests: nothing of the next one has
@@ -897,7 +864,7 @@ impl Serving {
     mut fn h2_reply(x: Exchange, peer: string, secured: bool, bodied: fn(RequestBody) -> Body) -> H2Reply {
         match request_of(x, peer, self.limits, bodied) {
             .Ok(q) -> H2Reply {
-                answer: judged(q, self.answer(q, scheme_of(x), secured)),
+                answer: judged(q, self.answer(q, scheme_of(x), secured) ?? refusal(q, 500)),
                 asked: q.head.method,
                 body: q.body,
             },
@@ -978,10 +945,23 @@ impl Serving {
     }
 
     /// The handler's answer to `q` — or `421` when `scheme` is one the
-    /// connection cannot serve.
-    mut fn answer(q: Request<Unrouted>, scheme: Bytes?, secured: bool) -> Response {
+    /// connection cannot serve, or none where the handler trapped: the
+    /// application then stands as it did before `q`.
+    fn answer(q: Request<Unrouted>, scheme: Bytes?, secured: bool) -> Response? {
         if misdirected(scheme, secured) { return status(421) }
-        self.handle(self.app, q)
+        let app = self.app
+        let handle = self.handle
+        let said: Cell<Response?> = Cell.new(null)
+        let whole = went_through(
+            q,
+            () -> {
+                mut mine = app.get()
+                said.set(handle(mine, q))
+                app.set(mine)
+                true
+            },
+        )
+        if whole { going_on(q, said.get()!) } else { null }
     }
 }
 
@@ -1064,7 +1044,7 @@ fn stream_answered<A>(
     b: Bell,
     into: Cell<H2Reply?>,
 ) {
-    mut own = s with { app: s.app }
+    mut own = s with { app: Cell.new(s.app.get()) }
     into.set(own.h2_reply(x, peer, secured, bodied))
     b.ring()
 }

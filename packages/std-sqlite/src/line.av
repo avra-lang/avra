@@ -7,6 +7,10 @@
 //! kept and it can't be told whose fault it is: each write is then run by its own task, in its own turn, as if it had
 //! never been taken in. A commit the disk or another connection refuses is every write's failure, and each is told.
 //!
+//! WHO IS TAKEN IN IS CLAIMED FROM THE LINE, and a claim is made once: a task whose wait was ended before, by a cancel or
+//! by its limit, is no waiter any more, run again or not, and its write is not written. One that is taken in can't be
+//! cancelled out of it: its write is finished, and its task told how it went.
+//!
 //! NOBODY WAITS FOR COMPANY. A write that finds nothing else to run in its process is run at once, as it stands. The
 //! tasks that could run already go before it, once each and for no length of time, since the flush holds them all up;
 //! a group is what they and the ones before them had asked for by then.
@@ -22,11 +26,13 @@ use error.{Cause, SqlError}
 use open.{Db, patient}
 use sql.{Sql, sql}
 use stmt.{Stmt, ran_now}
-use turn.{stood_aside}
+use turn.{stood_aside, taken_in}
 use c.{sqlite3_column_count, sqlite3_set_last_insert_rowid, sqlite3_stmt_readonly}
 
 extern fn avra_now_ns() -> int
 extern fn avra_task_id() -> int
+extern fn avra_fiber_shield_enter()
+extern fn avra_fiber_shield_leave()
 
 /// How a write went, and the rowid its connection stood at after it.
 type Said = { went: Result<int, SqlError>, rowid: int }
@@ -38,6 +44,8 @@ export type Asked = {
     said: Cell<Said?> = Cell.new(null),
     /// Whether it is its own task's to run, no other's transaction taking it in.
     alone: Cell<bool> = Cell.new(false),
+    /// Where its task waits to be taken in, and then to be told; made where it waits.
+    place: Cell<List<int>?> = Cell.new(null),
 }
 
 /// How long a task stands aside before it asks again for a file another connection holds, in nanoseconds.
@@ -64,10 +72,7 @@ impl Db {
         let mine = Asked { task: avra_task_id(), sql: s }
         self.turn.asked.push(mine)
         defer self.turn.unasked(mine.task)
-        if !self.turn.got() {
-            let waited = self.turn.waited()
-            if mine.said.get() == null { let _ = waited? }
-        }
+        if !self.turn.got() && self.turn.waited(asks: mine)? == taken_in { self.turn.told(mine) }
         if mine.said.get() == null { self.led(mine) }
         let said = mine.said.get()!
         sqlite3_set_last_insert_rowid(self.live(), said.rowid)
@@ -78,16 +83,24 @@ impl Db {
     fn led(mine: Asked) {
         if !mine.alone.get() && !self.in_memory() && self.writes(mine.sql) {
             stood_aside(0)
-            if self.group(mine).length > 1 { self.kept_together(mine) }
+            if !self.behind(mine).is_empty() { self.kept_together(mine) }
         }
         if mine.said.get() == null { mine.said.set(self.said_of(self.unslept(() -> self.run_now(mine.sql)))) }
     }
 
-    /// `mine` and, in the order they came, the writes waiting behind it that one transaction may hold.
-    fn group(mine: Asked) -> List<Asked> {
-        let waiting = self.turn.asked.get().filter(it.task != mine.task && it.said.get() == null)
-        [mine].concat(waiting).take_while((a) -> !a.alone.get() && self.writes(a.sql))
+    /// The writes asked for behind `mine` that one transaction may hold with it, in the order they came.
+    fn behind(mine: Asked) -> List<Asked> {
+        self
+            .turn
+            .asked
+            .get()
+            .filter(it.task != mine.task && it.said.get() == null)
+            .take_while((a) -> !a.alone.get() && self.writes(a.sql))
     }
+
+    /// `mine` and those behind it that still wait, each taken from the line: from here on its write is this task's to
+    /// finish and to tell of.
+    fn group(mine: Asked) -> List<Asked> { [mine].concat(self.behind(mine).filter(it.rung())) }
 
     /// Whether `s` is a statement seen before that may change the file and answers no row.
     fn writes(s: Sql) -> bool {
@@ -97,16 +110,21 @@ impl Db {
 
     /// `mine` and the writes behind it run in one transaction, each told how its own went once the commit stands. One
     /// that SQLite would not run inside a transaction is left to its own task, and so is every one where nothing was
-    /// kept and whose fault it was can't be told. Who is in it is settled once the file is held, and no other task
-    /// runs from there to the telling: one whose wait ended before is not written, and one that is written is told so.
+    /// kept and whose fault it was can't be told. Who is in it is settled once the file is held.
     fn kept_together(mine: Asked) {
+        defer { let _ = self.undone() }
         let begun = self.unslept(() -> self.run_now(sql("begin immediate")))
         if begun is .Err {
             mine.said.set(self.said_of(begun))
             return
         }
-        defer { let _ = self.undone() }
+        uncut(() -> self.finished(mine))
+    }
+
+    /// The transaction that `kept_together` began, from the taking in to the telling.
+    fn finished(mine: Asked) {
         let group = self.group(mine)
+        defer self.turn.owed.set(group.drop(1))
         mut told: List<Said> = []
         for a in group {
             if self.in_transaction() { told.push(self.said_of(self.run_now(a.sql))) }
@@ -146,6 +164,13 @@ impl Db {
         }
         said
     }
+}
+
+/// `work` run to its end by a task that may be cancelled meanwhile: it hears of that afterwards.
+export fn uncut(work: fn() -> void) {
+    avra_fiber_shield_enter()
+    defer avra_fiber_shield_leave()
+    work()
 }
 
 fn refused_as(went: Result<int, SqlError>, code: int) -> bool {

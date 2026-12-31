@@ -1,0 +1,145 @@
+// proves: a task spawned under a guarded run that traps lets go what it held, ends its own tasks and traps whoever joins it
+// with its words — an await, its scope's end, a list's, a `select` — so the run hears it and the program goes on; a scope
+// already leaving, by its own trap or a cancel or its time, keeps its own ending
+use @std.meta.{contained}
+use @std.time.{Duration, after, ms, secs, sleep}
+
+state log: List<string> = []
+
+fn note(s: string) { log = log.concat([s]) }
+
+/// A trap's words without the place they name.
+fn bare(words: string) -> string {
+    let at = words.index_of("`: ")
+    if at < 0 { words } else { words.substring(at + 3, words.length) }
+}
+
+/// What `body` came to, and what was noted meanwhile.
+fn told(name: string, body: fn() -> int) {
+    log = []
+    let r = match contained(body) { .Ok(n) -> "ok ${n}", .Err(w) -> "trapped: ${bare(w)}" }
+    println("${name}: ${r} [${log.join(", ")}]")
+}
+
+fn boom(at: int) -> int { [1, 2, 3][at] }
+
+fn late_boom(wait: int, at: int) -> int {
+    sleep(ms(wait))
+    boom(at)
+}
+
+fn idles(name: string) -> int {
+    defer note("${name} ended")
+    sleep(secs(600))
+    0
+}
+
+/// Holds a deferred call and a task of its own, then traps.
+fn holds() -> int {
+    defer note("deferred")
+    let mine = spawn idles("its own")
+    sleep(ms(1))
+    boom(5) + mine.await
+}
+
+fn awaited() -> int {
+    let t = spawn holds()
+    let n = t.await
+    note("never")
+    n
+}
+
+fn below() -> int {
+    let t = spawn awaited()
+    t.await
+}
+
+fn unawaited() -> int {
+    let beside = spawn idles("beside")
+    let _t = spawn boom(6)
+    beside.cancel()
+    1
+}
+
+fn listed() -> int {
+    let ts = Tasks.new()
+    for i in 0..9 { ts.push(spawn late_boom(0, i)) }
+    sleep(ms(5))
+    for i in 0..9 { ts.push(spawn late_boom(0, 0)) }
+    1
+}
+
+fn in_list() -> int {
+    let ts = [spawn late_boom(1, at) for at in [0, 7, 1]]
+    ts.length
+}
+
+fn two_at_once() -> int {
+    let a = spawn boom(8)
+    let b = spawn boom(9)
+    a.await + b.await
+}
+
+fn chosen() -> int {
+    let slow = spawn idles("slow")
+    let t = spawn late_boom(1, 3)
+    let n = select {
+        n in slow -> n
+        n in t -> n
+        after(secs(60)) -> -1
+    }
+    n
+}
+
+fn timed() -> int {
+    match within ms(5) { spawned_beside() } { .Ok(n) -> n, .Err(_) -> 3 }
+}
+
+/// Waits past its time beside a task that traps as it is cut.
+fn spawned_beside() -> int {
+    let t = spawn cut_boom()
+    sleep(secs(600))
+    t.await
+}
+
+fn cut_boom() -> int {
+    sleep(ms(2))
+    boom(3)
+}
+
+/// A joiner cancelled while the task it owns has trapped.
+fn joiner_cancelled() -> int {
+    let j = spawn spawned_beside()
+    sleep(ms(5))
+    j.cancel()
+    j.await catch _c -> 4
+}
+
+fn caught_cancel() -> int {
+    let t = spawn boom(3)
+    t.await catch _c -> 5
+}
+
+/// Two runs whose cleanups wait while the other traps: each hears its own words.
+fn waits_out(at: int) -> string {
+    match contained(
+        () -> {
+            defer { within ms(500) { sleep(ms(3)) } catch _late -> {} }
+            boom(at)
+        },
+    ) { .Ok(n) -> "${n}", .Err(w) -> bare(w) }
+}
+
+told("awaited", awaited)
+told("two below", below)
+told("unawaited", unawaited)
+told("an owner", listed)
+told("a list", in_list)
+told("two at once", two_at_once)
+told("select", chosen)
+told("in time", timed)
+told("joiner cancelled", joiner_cancelled)
+told("a caught await", caught_cancel)
+let one = spawn waits_out(11)
+let two = spawn waits_out(12)
+println("${one.await} | ${two.await}")

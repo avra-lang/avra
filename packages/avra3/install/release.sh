@@ -48,7 +48,14 @@ oldest=
 [ $system != linux ] || oldest="glibc $(getconf GNU_LIBC_VERSION | cut -d' ' -f2)
 "
 archive=$release/$machine.tar.zst
-tar -cf - -C "$laid" . | zstd -T0 "${LEVEL:--19}" --long=27 -q >"$out/$archive"
+# one order of the files, whatever the directory lists: the directories, what is alike together, by how its name ends, and the pack's own
+# last, by name. A tenth smaller than in the directory's order at -19, and an install reads it back as fast, through the same window.
+ordered() (
+    cd "$laid" && export LC_ALL=C && find . -type d | sort
+    find . ! -type d ! -path './bin/avra.pack/*' | awk -F/ '{ end = $NF; if (!sub(/.*[.]/, "", end)) end = ""; print end "\t" $0 }' | sort | cut -f2-
+    find ./bin/avra.pack ! -type d | sort
+)
+ordered | tar --no-recursion -cf - -C "$laid" -T - | zstd -T0 ${LEVEL:---ultra -22} --long=27 -q >"$out/$archive"
 list=$out/$release/$machine.list
 cat >"$list" <<END
 release $release

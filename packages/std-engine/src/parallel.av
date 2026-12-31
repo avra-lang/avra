@@ -26,7 +26,9 @@ use @std.time.{now_ns}
 
 /// When what one process owes comes to be worth cores: whether it works everything out itself, how many cores stand idle, and the
 /// processor time it has spent, each played by a spec; what it had spent as it began, whether it was found worth them, how many
-/// questions it had worked out when the machine was last looked at (`shares_by_now`), and the least a wave is to spare.
+/// questions it had worked out when the machine was last looked at (`shares_by_now`), the least a wave is to spare, and whether what
+/// a wave's cores made is being read back; and what a wave costs who hands it out, in microseconds, the least any did here, none
+/// till one did.
 export type EngineSharing = {
     alone: Cell<bool>,
     idle: Cell<fn() -> int>,
@@ -35,6 +37,8 @@ export type EngineSharing = {
     worth: Cell<bool>,
     looked: Cell<int>,
     least: Cell<EngineCpuMicros>,
+    reading_back: Cell<bool>,
+    wave_cost: Cell<int?>,
 }
 
 /// Nothing owed yet.
@@ -47,6 +51,8 @@ export fn sharing_begun() -> EngineSharing {
         worth: Cell.new(false),
         looked: Cell.new(0),
         least: Cell.new(WAVE_SPARES),
+        reading_back: Cell.new(false),
+        wave_cost: Cell.new(null),
     }
 }
 
@@ -89,7 +95,7 @@ impl Engine {
             mut left = open
             while !left.is_empty() {
                 let taken = self.worked_across(left, lent + 1, room)
-                self.taken_over(left.take(taken), lent + 1)
+                self.read_back(left.take(taken), lent + 1)
                 left = left.drop(taken)
             }
         }
@@ -99,6 +105,25 @@ impl Engine {
     /// Whether this process works everything out itself: it is told to, or its store goes with it, and what a core kept there would be
     /// read by nobody.
     fn asks_alone() -> bool { self.sharing.alone.get() || self.store.identity() == null }
+
+    /// Each of `questions`, which the `cores` of the last wave just worked out, held here. What they made beneath them is taken as it stands: every
+    /// core is idle now, and a question that hands its reads to cores would run again to hand out what was just made.
+    fn read_back(questions: List<EngineAsk>, cores: int) {
+        let was = self.sharing.reading_back.get()
+        self.sharing.reading_back.set(true)
+        defer self.sharing.reading_back.set(was)
+        self.taken_over(questions, cores)
+    }
+
+    /// `body`, which works an answer out, run: while a wave is read back too it hands out what it reads as any other does, since what a
+    /// core made of it does not hold here.
+    fn worked_anew<T>(body: fn() -> T) -> T {
+        let was = self.sharing.reading_back.get()
+        if !was { return body() }
+        self.sharing.reading_back.set(false)
+        defer self.sharing.reading_back.set(true)
+        body()
+    }
 
     /// Whether this process worked so long that a list of what else is owed is worth its cores. Once it did, it stays so.
     fn worth_cores() -> bool {
@@ -118,7 +143,7 @@ impl Engine {
     fn shares_now() -> bool {
         let was = ran_aside()
         defer ran_again(was)
-        self.cores_spare() > 1
+        !self.sharing.reading_back.get() && self.cores_spare() > 1
     }
 
     /// `shares_now` for one that goes from question to question: the machine is looked at once in `LOOK_EACH` worked out, and
@@ -171,7 +196,7 @@ impl Engine {
     /// by how long what each waits for took when it was last worked out, one that several wait for told once. What no process
     /// timed is thought long.
     fn worth_wave(owed: List<EngineAsk>, cores: int, spares: EngineCpuMicros) -> bool {
-        let least = [self.wave_cost.get() ?? 0, spares].max()!
+        let least = [self.sharing.wave_cost.get() ?? 0, spares].max()!
         mut told: Set<EngineHash> = Set.new()
         mut spared = 0
         for q in owed {
@@ -186,7 +211,7 @@ impl Engine {
     }
 
     /// `micros`, what a wave cost here beside what its cores worked, told: the least of them is what one costs.
-    fn wave_told(micros: int) { self.wave_cost.set([self.wave_cost.get() ?? micros, micros].min()!) }
+    fn wave_told(micros: int) { self.sharing.wave_cost.set([self.sharing.wave_cost.get() ?? micros, micros].min()!) }
 
     /// The trace of `key` that stands with every octet it answers by; none where its body hands what it reads to cores now, so it
     /// runs and hands them out: asked as it begins and again as its reads are worked out, for the cores at work at the first look
@@ -243,6 +268,7 @@ impl Engine {
         if core < 0 { return questions.length }
         if core < cores {
             self.work_forked()
+            self.sharing.reading_back.set(false)
             self.step(CORE_SEGMENT, () -> self.store.forked())
             let held = memory_live()
             let unkept = self.store.unkept()
