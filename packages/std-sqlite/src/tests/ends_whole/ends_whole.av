@@ -1,0 +1,125 @@
+//! proves: a program that ends by its own end, by a stop it hears, by `exit`, by a trap or by becoming another writes the log of every
+//! database it holds back into its file, so the file copied alone has every row; one killed keeps them in the log, which the next open
+//! brings back. What was not committed is rolled back, a forked child closes nothing of its parent's, and a log that cannot be written
+//! back changes neither the status nor what was printed.
+use @std.io.{copy_file, env, env_or, exists, make_dirs, removed_tree}
+use @std.process.{Exit, cmd, exit, exit_text, inherited, this_program, tool}
+use @std.sqlite.{Db, sql}
+use @std.sqlite.error.{SqlError}
+use @std.task.{signals}
+use @std.test.{must}
+use @std.time.{ms, secs, sleep, stamp}
+
+/// How this program ends once its rows are written.
+const HOW: string = "ENDS_WHOLE_HOW"
+/// The directory its databases are in.
+const AT: string = "ENDS_WHOLE_AT"
+
+extern fn fork() -> i32
+
+// ── The program that ends ───────────────────────────────────────
+
+/// A database at `path` with `rows` rows, each a commit of its own.
+fn filled(path: string, rows: int) -> Db {
+    let db = must(Db.open(path))
+    must(db.exec("create table t (v)"))
+    for i in 0..rows { must(db.run(sql("insert into t values (?)").args([.Int(i)]))) }
+    db
+}
+
+fn shell(line: string) {
+    let sh = must(tool("sh"))
+    let _ = must(cmd(sh, ["-c", "trap '' TERM; ${line}"]).outcome())
+}
+
+/// A transaction too big for its cache, so its pages are in the log already, open while a forked child ends; then committed.
+fn across_a_fork(db: Db) {
+    must(db.exec("pragma cache_size = 2"))
+    must(db.begin())
+    for i in 0..3000 { must(db.run(sql("insert into t values (?)").args([.Int(i)]))) }
+    if fork() == 0 { exit(Exit.Clean) }
+    sleep(ms(300))
+    for i in 0..3000 { must(db.run(sql("insert into t values (?)").args([.Int(i)]))) }
+    let _ = must(db.commit())
+}
+
+fn written(how: string, at: string) {
+    let db = filled("${at}/one.db", 20)
+    let two = filled("${at}/two.db", 5)
+    println("wrote")
+    match how {
+        "stop" -> {
+            let told = spawn signals([.Term]).next()
+            sleep(ms(20))
+            shell("kill -TERM \$PPID")
+            let _ = told.await
+        },
+        "exit" -> exit(Exit.Code(3)),
+        "trap" -> println("${[1, 2][must(two.scalar(sql("select count(*) from t"))).int() catch 0]}"),
+        "kill" -> shell("kill -KILL \$PPID"),
+        "becomes" -> println(cmd(must(tool("echo")), ["became"]).becomes().describe().message),
+        "open" -> {
+            must(db.begin())
+            let _ = must(db.exec("insert into t values (99)"))
+        },
+        "mid-row" -> {
+            let s = must(db.prepare("select v from t"))
+            let _ = must(s.stepped())
+        },
+        "fork" -> across_a_fork(db),
+        "full" -> {
+            for _i in 0..4 {
+                must(
+                    db.exec(
+                        "insert into t values (zeroblob(250000)); pragma wal_checkpoint(truncate)",
+                    ),
+                )
+            }
+            let _ = must(db.exec("insert into t values (zeroblob(60000))"))
+        },
+        _ -> {},
+    }
+}
+
+// ── The program that looks ──────────────────────────────────────
+
+/// How many rows the database at `path` holds, and whether it is sound.
+fn counted(path: string) -> Result<string, SqlError> {
+    let db = Db.open(path)?
+    defer { let _ = db.close() }
+    let sound = (db.scalar(sql("pragma integrity_check"))?).text()?
+    let rows = (db.scalar(sql("select count(*) from t"))?).int()?
+    "${rows}${if sound == "ok" { "" } else { " unsound" }}"
+}
+
+fn held(path: string) -> string { counted(path) catch e -> e.message }
+
+/// What the file `name` alone holds, copied from `at` without its log.
+fn alone(at: string, name: string) -> string {
+    must(copy_file("${at}/${name}.db", "${at}/${name}_alone.db"))
+    held("${at}/${name}_alone.db")
+}
+
+/// This program ended as `how` says under the shell words `limits`: its exit, its words, what each file alone holds where no
+/// log is left, and what the first holds once opened where it stands.
+fn told(how: string, limits: string = "") -> string {
+    let at = "${env_or("TMPDIR", "/tmp")}/avra-ends-${stamp()}"
+    must(make_dirs(at))
+    defer { let _ = removed_tree(at) catch "" }
+    let around = inherited().with_var(HOW, how).with_var(AT, at)
+    let line = "${limits} exec \"\$0\""
+    let o = must(
+        (cmd(must(tool("sh")), ["-c", line, this_program().path]) with { env: around, timeout: secs(60) })
+            .outcome(),
+    )
+    let said = o.out.stdout.trim().replace("\n", " ")
+    let left = if exists("${at}/one.db-wal") { "a log left" } else { "alone ${alone(at, "one")} and ${alone(at, "two")}" }
+    "${how}: ${exit_text(o.exit)}, ${said}, ${left}, opened ${held("${at}/one.db")}"
+}
+
+fn looked() {
+    for w in ["end", "stop", "exit", "trap", "becomes", "open", "mid-row", "fork", "kill"] { println(told(w)) }
+    println(told("full", limits: "trap '' XFSZ; ulimit -f 2048;"))
+}
+
+match env(HOW) { how? -> written(how, env_or(AT, ".")), null -> looked() }

@@ -107,7 +107,19 @@ static pid_t g_pid = 0;
 
 static void forked_child(void) { g_pid = getpid(); }
 
+static void run_ends(void);
+static void core_leaves(void);
+
+/* THE LAST CLOSE WRITES THE LOG BACK, so a program that ends closes what it holds, whoever let go of it: at its exit, and as
+ * a core leaves, which runs none of its parent's exit handlers. Armed by the first open: a program that opens nothing owes
+ * nothing, and what was armed last is run first, so this stands before a program that becomes another. */
 void avra_sqlite_opened(void* db) {
+    static int armed = 0;
+    if (!armed) {
+        armed = 1;
+        atexit(run_ends);
+        avra_cores_leave_hook(core_leaves);
+    }
     if (g_open_count == g_open_cap) {
         int cap = g_open_cap ? g_open_cap * 2 : 8;
         Entry* grown = (Entry*)realloc(g_open, (size_t)cap * sizeof(Entry));
@@ -196,7 +208,8 @@ static void run_begins(void) {
     g_run_depth++;
 }
 
-/* A library loaded inside a run never saw it begin: everything it holds was opened in that run. */
+/* A library loaded inside a run never saw it begin: everything it holds was opened in that run. A connection
+ * a fork copied is its parent's, and is left alone. */
 static void run_ends(void) {
     int64_t mark = 0;
     if (g_run_depth > 0) {
@@ -205,10 +218,24 @@ static void run_ends(void) {
         mark = g_run_marks[g_run_depth];
     }
     for (int i = g_open_count - 1; i >= 0; i--) {
-        if (g_open[i].serial <= mark) continue;
+        if (g_open[i].serial <= mark || g_open[i].owner != g_pid) continue;
         shut(g_open[i].db);
         g_open[i] = g_open[--g_open_count];
     }
+}
+
+/* A close writes the log back only where it is alone, and of cores that leave in one instant none is: each writes it back
+ * first, behind the others, waiting at most a second a database. Past it the rows stay in the log, for the next open. */
+static void core_leaves(void) {
+    for (int i = 0; i < g_open_count; i++) {
+        sqlite3* db = g_open[i].db;
+        if (g_open[i].owner != g_pid) continue;
+        for (sqlite3_stmt* s = NULL; (s = sqlite3_next_stmt(db, s));) sqlite3_reset(s);
+        if (!sqlite3_get_autocommit(db)) sqlite3_exec(db, "rollback", NULL, NULL, NULL);
+        sqlite3_busy_timeout(db, 1000);
+        sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_FULL, NULL, NULL);
+    }
+    run_ends();
 }
 
 __attribute__((constructor)) static void registered(void) {

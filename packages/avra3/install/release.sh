@@ -41,10 +41,17 @@ cp "$here/install.sh" "$laid/install.sh"
 # of its specs, which it holds none of, is read in the checkout
 cp -R "$tree/packages/pack" "$tree/packages/dev" "$laid/packages/"
 AVRA_MACHINE_STORE_DIR="$laid/store" AVRA_STD_SPECS="$tree/packages" "$laid/bin/avra" build "$laid/packages" link=shipped
-# std's answers are most of what a user waits for, so they are held to a weight, packed
-packed=$(tar -cf - -C "$laid/bin" avra.pack | zstd -T0 "${LEVEL:--19}" --long=27 -q | wc -c | tr -d ' ')
-echo "std's answers: $packed octets packed, of at most $MOST_PACKED"
-[ "$packed" -le $MOST_PACKED ] || { echo "release.sh: std's answers are heavier than a release may carry" >&2; exit 1; }
+# What is alike of a folder's files together, by how a name ends.
+alike() { find "$@" ! -type d | awk -F/ '{ end = $NF; if (!sub(/.*[.]/, "", end)) end = ""; print end "\t" $0 }' | sort | cut -f2-; }
+# How many octets a folder of what is laid weighs, packed by itself as hard as a release is on Linux.
+weight() (
+    cd "$laid" && export LC_ALL=C && { find "$1" -type d | sort && alike "$1"; } |
+        COPYFILE_DISABLE=1 tar --no-recursion -cf - -T - | zstd -T0 --ultra -22 --long=27 -q | wc -c | tr -d ' '
+)
+# std's answers and what a page is made with are most of what a user waits for, so the two together are held to a weight
+answers=$(weight ./bin/avra.pack) page=$(weight ./packages/std-link/page)
+echo "std's answers $answers and a page's files $page: $((answers + page)) octets packed, of at most $MOST_PACKED"
+[ "$((answers + page))" -le $MOST_PACKED ] || { echo "release.sh: std's answers and a page's files are heavier than a release may carry" >&2; exit 1; }
 # the dev server, which `avra dev` runs, stands beside the compiler; AVRA_ALONE: nothing writes to the store once it is built
 cp "$(AVRA_ALONE=1 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages/dev" link=whole | tail -1)" "$laid/bin/avra-dev"
 rm -rf "$laid/store" "$laid/packages/pack" "$laid/packages/dev"
@@ -53,7 +60,7 @@ rm -rf "$laid/store" "$laid/packages/pack" "$laid/packages/dev"
 # last, by name. A tenth smaller than in the directory's order at -19, and an install reads it back as fast, through the same window.
 ordered() (
     cd "$laid" && export LC_ALL=C && find . -type d | sort
-    find . ! -type d ! -path './bin/avra.pack/*' | awk -F/ '{ end = $NF; if (!sub(/.*[.]/, "", end)) end = ""; print end "\t" $0 }' | sort | cut -f2-
+    alike . ! -path './bin/avra.pack/*'
     find ./bin/avra.pack ! -type d | sort
 )
 # The oldest system it runs on, and its C stands compiled for: on Linux the C library it is made on. Each is packed as its own system

@@ -293,7 +293,7 @@ static int slot_broken(const Store* s, Slot v) {
 static void slot_let_go(Store* s, Slot v) {
     if (slot_broken(s, v)) return;
     if (!s->broken.used)
-        fprintf(stderr, "the store at %s lost octets: what `%s` holds at %lld is not what it is named by, so it is worked out again; `avra3 --verify` counts all that was lost\n",
+        fprintf(stderr, "the store at %s lost octets: what `%s` holds at %lld is not what it is named by, so it is worked out again; `avra --verify` counts all that was lost\n",
                 s->dir, s->segments[slot_segment(v)].name, (long long)slot_offset(v));
     table_put(NULL, &s->broken, broken_as(v));
 }
