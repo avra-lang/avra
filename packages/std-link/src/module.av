@@ -1,85 +1,107 @@
-//! A PAGE'S MODULE FROM ITS OBJECTS: clang links them for WebAssembly's machine as a reactor, which a page calls and never
-//! runs, and `wasm-opt` makes it small, since it travels. Both are found before anything is made for them, and a machine with
-//! no one of them is told which: what is shipped never depends on which machine left a step out.
-//! A module that runs tasks has a twin beside it, for a page that cannot suspend a stack.
+//! A PAGE'S MODULE FROM ITS OBJECTS: linked for WebAssembly's machine as a reactor, which a page calls and never runs, and, where it is
+//! finished, made small by `wasm-opt`, since it travels. A release brings all of it: WebAssembly's C library, with which lld links in this
+//! process by words written here, and `wasm-opt`. In a checkout the machine's clang links, and its own `wasm-opt` is run. What a module
+//! takes is found before anything is made for it, and a machine without is told which: what is shipped never depends on which machine left
+//! a step out.
+//! A module that runs tasks has a twin beside it, for a page that cannot suspend a stack: `wasm-opt` alone makes one.
 use @std.c.{BuildTarget, CWay}
 use @std.c.clang.{Clang}
-use @std.engine.engine.{engine, not_kept}
+use @std.c.page_library.{PAGE_BUILTINS, PAGE_C, PAGE_STARTS, page_archives_at}
+use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EnginePlace, file_standing}
 use @std.engine.marks.{input}
-use @std.io.{cleared}
+use @std.io.{cleared, renamed}
 use @std.meta.{source}
 use @std.process.{Tool, tool_at, tool_from_env}
+use gnu.{lld_words}
+use inside.{lld_run}
 use linker.{ran}
 
-/// What makes a page's module on this machine: how its C is compiled, which names the clang that links it too, and the
-/// optimizer.
-export type ModuleTools = { way: CWay, optimizer: Tool }
+/// How the C of a page's module is compiled on this machine, which says what links it too; refused where nothing here does.
+export fn module_way() -> Result<CWay, string> {
+    match Clang.for_module() { .Ok(way) -> .Ok(way), .Err(e) -> .Err(e.describe().message) }
+}
 
-/// Those tools, each held by where it stands; refused by the name of the one no place here has.
-export fn module_tools() -> Result<ModuleTools, string> {
-    let way = Clang.for_module() catch e -> { fail e.describe().message }
+/// The optimizer, held by where it stands: the one that comes with the compiler, else the machine's; refused where there is none.
+export fn module_optimizer() -> Result<Tool, string> {
+    let carried = EnginePlace.Package("@std/link").at("page/${OPTIMIZER}")
+    if file_standing(carried) != null { return .Ok(tool_at(OPTIMIZER, in_force().on_disk(carried)!)) }
     let path? = optimizer_path() else {
         not_kept()
         fail NO_OPTIMIZER
     }
     let _ = file_standing(EnginePlace.Machine.at(path))
-    .Ok(ModuleTools { way: way, optimizer: tool_at(OPTIMIZER, path) })
+    .Ok(tool_at(OPTIMIZER, path))
 }
 
-/// The module `out` linked of the objects clang reads as `objects`, then `words` and `libraries`, and made small; `twin`
-/// beside it where one is asked for, made while the whole module stands, whose names the optimizer is told a fn by.
+/// The module `out` linked of the objects a linker reads as `objects`, then `words` and `libraries`, and made small where it is `finished`;
+/// `twin` beside it where one is asked for, made while the whole module stands, whose names the optimizer is told a fn by.
 export fn module_linked(
     out: string,
     objects: string,
     words: List<string>,
     libraries: List<string>,
-    twin: string? = null,
+    twin: string?,
+    finished: bool,
 ) -> Result<string, string> {
-    let tools = module_tools()?
-    let c = Clang.found(tools.way) catch e -> { fail e.describe().message }
     let whole = "${out}.whole"
-    let _ = ran(
-        c.tool,
-        module_words(tools.way.target)
-            .concat([objects])
-            .concat(words)
-            .concat(libraries)
-            .concat(["-o", whole]),
-    )?
-    let made = made_small(tools.optimizer, whole, out, twin)
-    cleared(whole)
-    made
+    linked_whole(whole, [objects].concat(words).concat(libraries))?
+    if finished { let _ = optimized(module_optimizer()?, shrinking(whole, out), out)? }
+    if twin != null { let _ = optimized(module_optimizer()?, unwinding(whole, twin!), twin!)? }
+    if finished { cleared(whole) } else { let _ = renamed(whole, out) catch e -> { fail e.describe().message } }
+    .Ok(out)
 }
 
-/// The module at `whole` made small at `out`, then its twin at `twin` where one is asked for.
-fn made_small(optimizer: Tool, whole: string, out: string, twin: string?) -> Result<string, string> {
-    let _ = optimized(optimizer, shrinking(whole, out), out)?
-    let beside? = twin else { return .Ok(out) }
-    optimized(optimizer, unwinding(whole, beside), beside)
+/// The module `whole` linked of what `words` say, with every name in it: by lld in this process where the library that comes with the
+/// compiler stands, else by the clang of this machine that has one.
+fn linked_whole(whole: string, words: List<string>) -> Result<string, string> {
+    let way = module_way()?
+    if way.target == BuildTarget.Page {
+        if !(lld_run(whole, reactor_words(page_archives_at(), whole, words)?, true)?) { fail NO_LINKER }
+        return .Ok("")
+    }
+    let c = Clang.found(way) catch e -> { fail e.describe().message }
+    ran(
+        c.tool,
+        way
+            .target
+            .words()
+            .concat(["-w", "-Wno-deprecated", "-mexec-model=reactor"])
+            .concat(MODULE_WORDS)
+            .concat(words)
+            .concat(["-o", whole]),
+    )
 }
+
+/// lld's words for the module `out` of what clang is told by `words`, over the archives in `dir`: those clang writes for a reactor.
+export fn reactor_words(dir: string, out: string, words: List<string>) -> Result<
+    List<string>,
+    string,
+> {
+    let own = [w for word in MODULE_WORDS.concat(words) for w in lld_words(word)?]
+    .Ok(
+        ["-m", "wasm32", "-L${dir}", "${dir}/${PAGE_STARTS}", "--entry", "_initialize"]
+            .concat(own)
+            .concat(["${dir}/${PAGE_C}", "${dir}/${PAGE_BUILTINS}", "-o", out]),
+    )
+}
+
+/// Why nothing is linked where the library stands and the linker does not.
+const NO_LINKER: string = "WebAssembly's C library stands beside this compiler, and no lld does to link a page's module with it"
 
 /// The octets of the program's own stack, as many as a task's. It stands first, so what overruns it traps at address nought,
 /// and the module's data begins above it: past the low 64 KiB, which the runtime reads as holding no box.
 const MAIN_STACK: int = 262144
 
-/// The words every module is linked by: its machine, its stack, no DWARF, a reactor's start, and every name
-/// found nowhere told at once. Its fns' names stand until the optimizer, which is told some by name, writes none.
-export fn module_words(target: BuildTarget) -> List<string> {
-    target
-        .words()
-        .concat(
-            [
-                "-w",
-                "-Wno-deprecated",
-                "-mexec-model=reactor",
-                "-Wl,-z,stack-size=${MAIN_STACK}",
-                "-Wl,--stack-first",
-                "-Wl,--strip-debug",
-                "-Wl,--error-limit=0",
-            ],
-        )
-}
+/// The words every module is linked by, whoever links it: its stack, no DWARF, and every name found nowhere told at once. Its fns' names
+/// stand until the optimizer, which is told some by name, writes none.
+@source
+export const MODULE_WORDS: List<string> = [
+    "-Wl,-z,stack-size=${MAIN_STACK}",
+    "-Wl,--stack-first",
+    "-Wl,--strip-debug",
+    "-Wl,--error-limit=0",
+]
 
 /// What a module links of WebAssembly's system: what that lacks and emulates, and `setjmp`.
 @source

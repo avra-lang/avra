@@ -2,10 +2,12 @@
 // random it answers what plain code makes of them and what a new engine keeps, is woken by each it asked and by no other,
 // and stands over a store that lost octets of what it read.
 use @std.engine.encoding.{Encoded, EngineBroken, EngineView}
-use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine, in_force}
 use @std.engine.hash.{hash}
 use @std.engine.marks.{definitions, input, question}
-use @std.engine.store.{memory_store}
+use @std.engine.ran.{code_print, engine_image, unit_ran}
+use @std.engine.store.{EngineStore, memory_store}
 use @std.meta.{contained}
 use @std.test.{same}
 
@@ -262,6 +264,98 @@ spec "an answer asked last that does not read" {
         same(
             "${first} ${told.split(": ")[0]} / ${told.contains("octets kept as")} ${told.contains("; kept of it: ")} ${told.contains(" answered ")}",
             "1 `@std.engine/src/tests/asked_last_spec.av:last_item(1)` answered when it was asked last breaks at 7 / true true true",
+        )
+    }
+}
+
+/// Which piece an answer is, as the compiler 1 lays it, by its name; and as the compiler 2 does, by a number.
+@Encoded
+type PieceNamed = { of: string }
+
+@Encoded
+type PieceNumbered = { of: int }
+
+/// Each as an answer holds it.
+@Encoded
+type PieceNamedSaid = { piece: PieceNamed }
+
+@Encoded
+type PieceNumberedSaid = { piece: PieceNumbered }
+
+/// How many pieces are wanted.
+once fn pieces() -> Cell<int> { Cell.new(1) }
+
+fn piece_asked(query: string, of: int = 0) -> EngineAsk { EngineQuestion { query: query, arguments: PieceNumbered { of: of }.saved() }.keyed() }
+
+/// The questions as the compiler `code` runs them: `all` asks again each `piece` wanted and answers the same however many there are.
+fn piece_definitions(code: int) -> List<EngineDefinition> {
+    let piece = EngineDefinition {
+        query: "piece",
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, a) -> {
+            unit_ran("code")
+            let of = PieceNumbered.from_saved(a)!.of
+            if code == 1 { PieceNamedSaid { piece: PieceNamed { of: "${of}" } }.saved() } else { PieceNumberedSaid { piece: PieceNumbered { of: of } }.saved() }
+        },
+    }
+    [
+        EngineDefinition {
+            query: "wanted",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> PieceNumbered { of: pieces().get() }.saved(),
+            stamp: (_e, _a) -> pieces().get(),
+        },
+        piece,
+        EngineDefinition {
+            query: "all",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                unit_ran("code")
+                let wanted = PieceNumbered.from_saved(asked(piece_asked("wanted")))!.of
+                let of = (v: EngineView) -> .Ok(
+                    if code == 1 { PieceNamed.of_in(v)? } else { "${PieceNumbered.of_in(v)?}" },
+                )
+                let met = e.read_in_place(
+                    () -> e.asked_each_again(
+                        piece,
+                        ["${i}" for i in 0..wanted],
+                        of,
+                        (i) -> piece_asked("piece", i.bytes().at(0) - 48),
+                    ),
+                )
+                PieceNumbered { of: met.length - wanted }.saved()
+            },
+        },
+    ]
+}
+
+/// What the compiler `code` answers over `store` with `wanted` pieces, begun from the last run of the program `name`.
+fn pieces_met(store: dyn EngineStore, code: int, name: string, wanted: int) -> string {
+    pieces().set(wanted)
+    ctx engine = Engine.opened(store, piece_definitions(code))
+    ctx.engine.image_played(engine_image({"code": code}, false))
+    ctx.engine.resumed(name)
+    let said = match contained(() -> asked(piece_asked("all"))) {
+        .Ok(b) -> "${PieceNumbered.from_saved(b)!.of}",
+        .Err(why) -> why,
+    }
+    ctx.engine.kept_frontier(name)
+    said
+}
+
+spec "what was asked last, where two compilers build over one store" {
+    then "is what this one read, never what the other answered since, which it may lay otherwise" {
+        let store = memory_store()
+        same(
+            [
+                pieces_met(store, 2, "shared", 1),
+                pieces_met(store, 1, "own", 1),
+                pieces_met(store, 1, "shared", 2),
+            ].join(" | "),
+            "0 | 0 | 0",
         )
     }
 }

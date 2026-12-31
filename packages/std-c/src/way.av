@@ -4,6 +4,7 @@ use @std.path.{dir_of, is_absolute, joined_path, normalized}
 use @std.engine.encoding.{Encoded}
 use @std.meta.{source}
 use @std.program.saved_derive.{Saved}
+use page_library.{page_library_at}
 
 /// The machine a build's code runs on.
 @Encoded
@@ -13,6 +14,8 @@ export enum BuildTarget {
     Host
     /// A WebAssembly module, by its triple.
     Wasm(triple: string)
+    /// A WebAssembly module over the C library that comes with the compiler (page_library.av).
+    Page
     /// Another machine, by its triple, and where its system stands: clang's own to say where absent.
     Machine(triple: string, sysroot: string?)
 }
@@ -77,11 +80,11 @@ const OPTIONS: List<COption> = table<COption> {
 }
 
 impl CWay {
-    /// Whether an object made this way stands for any clang (system.av): machine code for the machine building it, of C that comes
-    /// with the compiler and names no place of this machine. Bitcode is read by the clang that made it alone.
+    /// Whether an object made this way stands for any clang (system.av): machine code for the machine building it, or for a page over
+    /// the library that comes with the compiler, of C that comes with it too and names no place of this machine. Bitcode is read by the clang that made it alone.
     fn ships() -> bool {
         self.shipped &&
-            self.target == BuildTarget.Host &&
+            (self.target == BuildTarget.Host || self.target == BuildTarget.Page) &&
             !self.bitcode &&
             !self.include.any(is_absolute(it))
     }
@@ -146,10 +149,17 @@ impl BuildTarget {
     static fn page() -> BuildTarget { BuildTarget.Wasm(WASM_TRIPLES[0]) }
 
     /// Whether it is WebAssembly.
-    fn wasm() -> bool { match self { .Host or .Machine(_, _) -> false, .Wasm(_) -> true } }
+    fn wasm() -> bool { match self { .Host or .Machine(_, _) -> false, .Wasm(_) or .Page -> true } }
 
     /// Its triple; absent for the host, which clang names itself.
-    fn triple() -> string? { match self { .Host -> null, .Wasm(triple) -> triple, .Machine(triple, _) -> triple } }
+    fn triple() -> string? {
+        match self {
+            .Host -> null,
+            .Page -> WASM_TRIPLES[0],
+            .Wasm(triple) -> triple,
+            .Machine(triple, _) -> triple,
+        }
+    }
 
     /// The target as one word: its triple, or `host`.
     fn named() -> string { self.triple() ?? "host" }
@@ -159,6 +169,7 @@ impl BuildTarget {
         match self {
             .Host -> [],
             .Wasm(triple) -> ["--target=${triple}"],
+            .Page -> ["--target=${WASM_TRIPLES[0]}", "--sysroot=${page_library_at()}"],
             .Machine(triple, sysroot) -> ["--target=${triple}"].concat(
                 if sysroot == null { [] } else { ["-isysroot", sysroot!] },
             ),

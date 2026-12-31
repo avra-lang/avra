@@ -6,8 +6,8 @@
 #
 # Each check says one line, `ok` or `WRONG`; the last line says how many systems were tried whole and how many checks went
 # wrong. DOCKER names what runs a container, `docker` where it is not said; SERVED the address a release is served at, where
-# another holds this one's own. A store that is not whole is kept in the folder beside the release whose name is the release's
-# and `.stores`.
+# another holds this one's own. The pages built there are run by the node of the machine that tries. A store that is not whole
+# is kept in the folder beside the release whose name is the release's and `.stores`.
 set -u
 
 # image | what the installer says there
@@ -56,18 +56,34 @@ tried() {
     shift
     ls "$made"/newest/*.list >/dev/null 2>&1 || { echo "no finished release stands in $made" >&2; exit 2; }
     mkdir -p "$stores"
-    said=$(mktemp)
+    said=$(mktemp) pages=$(mktemp -d)
     server=$($docker run -d --rm --network host -v "$made:/served:ro" busybox httpd -f -p "$SERVED" -h /served) || exit 2
-    trap '$docker kill "$server" >/dev/null; rm -f "$said"' EXIT
+    trap '$docker kill "$server" >/dev/null; rm -rf "$said" "$pages"' EXIT
     serves "$made" || { echo "$SERVED does not serve what stands in $made: another server stands there" >&2; exit 2; }
     asked "$@" | while IFS='|' read -r image must; do
-        timeout 600 $docker run --rm --network host -e "SERVED=$SERVED" -v "$tree:/tree:ro" -v "$stores:/stores" "$image" \
+        timeout 600 $docker run --rm --network host -e "SERVED=$SERVED" -v "$tree:/tree:ro" -v "$stores:/stores" -v "$pages:/pages" "$image" \
             sh /tree/packages/avra3/install/bare.sh inside "$must" 2>&1 </dev/null
+        paged
     done | tee "$said"
     find "$stores" -maxdepth 0 -empty -delete
     all=$(asked "$@" | wc -l) whole=$(grep -c '^ended' "$said") wrong=$(grep -c '^WRONG' "$said")
     echo "$whole systems of $((all)) tried whole, $wrong checks went wrong"
     [ "$all" -gt 0 ] && [ "$whole" -eq "$all" ] && [ "$wrong" = 0 ]
+}
+
+# Each page the system before left in `$pages` run by node, beside it what it should print; the next system's stand in its place.
+paged() {
+    for page in "$pages"/*.wasm; do
+        [ -f "$page" ] || continue
+        way= name=$(basename "$page" .wasm)
+        case $name in *.asyncify) way=--asyncify ;; esac
+        ran=$(cd "$tree" && node --no-warnings --experimental-wasm-jspi tools/wasm-node.mjs $way "$page" 2>&1 </dev/null)
+        if [ "$ran" = "$(cat "$pages/${name%%.*}.expected")" ]; then echo "ok    page $name prints what it should"; else
+            echo "WRONG page $name prints another thing"
+            echo "$ran" | head -5
+        fi
+        mv "$page" "$page.ran"
+    done
 }
 
 # ---- inside one of them
@@ -277,6 +293,31 @@ with_c() {
     if [ $reached -gt 0 ]; then ok "$reached std packages of C reached"; else : >/tmp/said; wrong "no std package of C was found"; fi
 }
 
+# The page of the package `$1` built, as it is between edits and as it is given out, and left for the machine that tries to run: it prints
+# what the file `$2` holds.
+page() {
+    cp "$2" "/pages/$1.expected"
+    for way in developed --release; do
+        began=$(ms) word=$way
+        [ $way != developed ] || word=
+        "$AVRA" build "/tmp/$1" --target wasm $word >/tmp/built 2>/tmp/said || { wrong "$1's page, $way, does not build"; continue; }
+        took=$(($(ms) - began)) made=$(tail -1 /tmp/built)
+        if grep -q "did not ship" /tmp/said; then wrong "$1's page, $way, asks for what did not ship"; else
+            ok "$1's page, $way: built in $took ms, $(wc -c <"$made") octets"
+        fi
+        for m in "$made" "${made%.wasm}.asyncify.wasm"; do
+            [ ! -f "$m" ] || cp "$m" "/pages/$1.$way.$(basename "$m" | cut -d. -f2-)"
+        done
+    done
+}
+paged_programs() {
+    page hello /tmp/hello.expected
+    printf 'let t = spawn { 41 + 1 }\nprintln("${t.await}")\n' >/tmp/waits.av
+    echo 42 >/tmp/waits.expected
+    package waits /tmp/waits.av
+    page waits /tmp/waits.expected
+}
+
 # C of a package's own takes a C compiler, and is refused by its file's name where none stands.
 c_refused() {
     printf 'extern fn own_n() -> int\n\nprintln("${own_n()}")\n' >/tmp/with_c.av
@@ -317,6 +358,7 @@ inside() {
         with_c
         library
         ledger
+        paged_programs
         c_refused
         store_whole
     fi

@@ -6,7 +6,8 @@
 # <compiler> is an image with everything inside, <tree> the checkout it was made of, <private key> an Ed25519 key's file,
 # <from> the address install.sh is to fetch from. In <out> it leaves install.sh, and <release>/ and newest/ with the list
 # and its signature, the archive beside the first. On Linux LLVM_PREFIX says where LLVM's start files, builtins and unwinder stand, which
-# a program is linked with where the release is laid (packages/std-link/src/gnu.av).
+# a program is linked with where the release is laid (packages/std-link/src/gnu.av), and its `page` holds what a page's module is made with
+# (packages/std-link/src/module.av).
 set -eu
 compiler=$1 tree=$2 release=$3 key=$4 from=$5 out=$6
 here=$(cd "$(dirname "$0")" && pwd)
@@ -29,6 +30,8 @@ if [ $system = linux ]; then
     cp -L "$(of clang_rt.crtend .o)" "$near/end.o"
     cp -L "$(of libclang_rt.builtins .a)" "$near/builtins.a"
     cp -L "$LLVM_PREFIX/lib/libunwind.a" "$near/unwind.a"
+    mkdir "$laid/packages/std-link/page"
+    for f in include lib wasm-opt LICENSE.TXT; do cp -R "$LLVM_PREFIX/page/$f" "$laid/packages/std-link/page/"; done
 fi
 # as it stands, with no key and no address in it: the archive is one, whoever signs its list
 cp "$here/install.sh" "$laid/install.sh"

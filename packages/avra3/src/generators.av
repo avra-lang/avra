@@ -227,6 +227,9 @@ type ToolMaker = {
     images: Cell<List<ToolImaged>> = Cell.new([]),
     /// The program each tool built in this run stands as, by what it is built as: none is built twice.
     stood: Cell<Map<string, string>> = Cell.new({}),
+    /// The words a tool's build stopped in, by whose generators it runs (`ToolOwed.of`): what stops one is no call of it, so
+    /// none of the same is begun after it in this run.
+    stops: Cell<Map<string, string>> = Cell.new({}),
 }
 
 impl ToolMaker {
@@ -278,12 +281,21 @@ impl ToolMaker {
             tools,
             (builds) -> [match build {
                 .Standing(binary) -> self.ran(binary, calls_of(tools[i]), groups[i], worldly_of(tools[i])),
-                .Stopped(why) -> if !groups[i].settling() || groups[i].least() { unmade(groups[i], tools[i], AvraGenerated.Stopped(why)) } else { null },
-                .Refused(why) -> if groups[i].least() { unmade(groups[i], tools[i], AvraGenerated.Failed(why)) } else { null },
+                .Stopped(why) -> if !groups[i].settling() || groups[i].least() { self.unmade(groups[i], tools[i], AvraGenerated.Stopped(why)) } else { null },
+                .Refused(why) -> if groups[i].least() { self.unmade(groups[i], tools[i], AvraGenerated.Failed(why)) } else { null },
             } for i, build in builds],
         )
         // asked once those turns ended: none is waited for while another is held
         [made ?? if groups[i].settling() { self.answered([groups[i].alone()])[0] } else { self.apart(groups[i].asks) } for i, made in first]
+    }
+
+    /// Each ask of `g` answered `why`, none made: said where `tool` was to be built and that is not said yet, since a program
+    /// that reads nothing its generators make hears of it nowhere else.
+    fn unmade(g: ToolAsks, tool: Result<ToolOwed, ToolBuild>, why: AvraGenerated) -> List<
+        AvraAnswered,
+    > {
+        if owed(tool).any((o) -> !self.has_stopped(o)) { eprintln(tool_unbuilt(why.failure()!)) }
+        g.asks.map((_a) -> unasking(why))
     }
 
     /// What each of `asks` makes, each call they make asked of a tool of its own.
@@ -378,8 +390,23 @@ impl ToolMaker {
                 let imaged? = kept.imaged(binary, o.shared) else { return }
                 self.images.push(imaged)
             },
-            .Refused(_) or .Stopped(_) -> {},
+            .Stopped(why) -> {
+                if !now || o.of == null || self.has_stopped(o) { return }
+                self.stops.put(o.of!, why.strip_prefix(unrun_of(o.named)) ?? why)
+                eprintln(tool_unbuilt(why))
+            },
+            .Refused(_) -> {},
         }
+    }
+
+    /// Whether one of the same as `tool` stopped in this run, which was said then.
+    fn has_stopped(tool: ToolOwed) -> bool { tool.of != null && self.stops.get().has(tool.of!) }
+
+    /// How a tool that runs the generators of `of`, named by `named`, ended, where one of the same stopped before it in this
+    /// run: in the words of that one.
+    fn stopped(of: string?, named: string) -> ToolBuild? {
+        let words = self.stops.get().get(of?)?
+        ToolBuild.Stopped(unrun(named, words))
     }
 
     /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends.
@@ -401,9 +428,12 @@ impl ToolMaker {
         } for i, p in plans]
     }
 
-    /// The tool answering `g`, in a directory named by what it holds; how it ended, where none can be printed.
+    /// The tool answering `g`, in a directory named by what it holds; how it ended, where none can be printed or one of the same
+    /// stopped before it in this run.
     fn planned(g: ToolAsks) -> Result<ToolOwed, ToolBuild> {
         let named = g.asks.map(it.blamed()).distinct().join(", ")
+        let stopped = self.stopped(g.runs_of(), named)
+        if stopped != null { return .Err(stopped!) }
         if !g.asks.all(printable) { return .Err(ToolBuild.Refused(no_site(g.asks, named))) }
         if !g.settling() && !g.judging() {
             let whole = self.whole_of(g.asks[0].package, g.asks.map((a) -> a.tool_call()!), named)
@@ -414,7 +444,7 @@ impl ToolMaker {
         let sited = g.known.flat_map(it.sited).distinct()
         if !g.settling() || self.own.is_empty() {
             return .Ok(
-                self.owed_as(program, sited, named, generators_of(calls), g.judging(), g.shared()) with { calls: calls, shared: g.shared() },
+                self.owed_as(program, sited, named, generators_of(calls), g.judging(), g.shared()) with { calls: calls, shared: g.shared(), of: g.runs_of() },
             )
         }
         let runs = ["${g.asks[0].tool()} of ${self.own}"]
@@ -436,7 +466,7 @@ impl ToolMaker {
             generators_of(calls),
             false,
             true,
-        ) with { calls: calls, shared: true }
+        ) with { calls: calls, shared: true, of: package }
         if self.whole || tool_ready(self.kept_as(tool)) { tool } else { null }
     }
 
@@ -483,11 +513,11 @@ impl ToolMaker {
         let package = (c: AvraToolCall) -> c.generator.module.package
         let packages = calls.map(package).distinct()
         let asked = packages.map((p) -> calls.filter((c) -> package(c) == p))
-        let tools = [self.code_tool(p, asked[i]) for i, p in packages]
-        let held = [if t.calls.is_empty() { asked[i] } else { t.calls } for i, t in tools]
+        let tools = [self.saying(p, asked[i]) for i, p in packages]
+        let held = [if calls_of(t).is_empty() { asked[i] } else { calls_of(t) } for i, t in tools]
         let said = self.in_turn(
-            tools.map((t) -> .Ok(t)),
-            (builds) -> [if build is .Standing { tools[i].told() } else { null } for i, build in builds],
+            tools,
+            (builds) -> [if build is .Standing { owed(tools[i])[0].told() } else { null } for i, build in builds],
         )
         calls.map(
             (c) -> {
@@ -504,14 +534,19 @@ impl ToolMaker {
         )
     }
 
-    /// The tool of the package `package` that says the code of `own`.
-    fn code_tool(package: string, own: List<AvraToolCall>) -> ToolOwed {
-        let named = own.map((c) -> "@${c.generator.name}").distinct().join(", ")
-        self.whole_of(package, own, named) ?? self.owed_as(
-            calls_program(own),
-            [package],
-            named,
-            generators_of(own),
+    /// The tool that says the code of `calls`, each of a generator `package` declares; how it ended, where one of that package
+    /// stopped before it in this run.
+    fn saying(package: string, calls: List<AvraToolCall>) -> Result<ToolOwed, ToolBuild> {
+        let named = calls.map((c) -> "@${c.generator.name}").distinct().join(", ")
+        let stopped = self.stopped(package, named)
+        if stopped != null { return .Err(stopped!) }
+        .Ok(
+            self.whole_of(package, calls, named) ?? self.owed_as(
+                calls_program(calls),
+                [package],
+                named,
+                generators_of(calls),
+            ) with { of: package },
         )
     }
 
@@ -582,6 +617,9 @@ impl ToolAsks {
     /// Whether its program works consts out.
     fn settling() -> bool { self.asks.any(it.lift != null) }
 
+    /// Whose generators its program runs; none where it works consts out.
+    fn runs_of() -> string? { if self.settling() { null } else { self.asks[0].tool() } }
+
     /// Whether its program judges, and makes nothing.
     fn judging() -> bool { self.asks.any(it.judging()) }
 
@@ -606,6 +644,8 @@ type ToolOwed = {
     calls: List<AvraToolCall> = [],
     /// Whether it is the tool of every program that asks it, so its image is kept for each.
     shared: bool = false,
+    /// Whose generators it runs; none for one that works consts out, which a const of it may stop and fewer may not.
+    of: string? = null,
 }
 
 impl ToolOwed {
@@ -823,13 +863,6 @@ fn ended_first(said: string) -> string {
     if before.is_empty() { said.trim() } else { "${lines.last() ?? ""}\nbefore that, it wrote:\n${before}" }
 }
 
-/// Each ask of `g` answered `why`, none made: said where the tool `owed` was to be built, since a program that reads nothing
-/// its generators make hears of it nowhere else.
-fn unmade(g: ToolAsks, owed: Result<ToolOwed, ToolBuild>, why: AvraGenerated) -> List<AvraAnswered> {
-    if owed is .Ok { eprintln(tool_unbuilt(why.failure()!)) }
-    g.asks.map((_a) -> unasking(why))
-}
-
 /// What is said of a tool that was not built, for `why`: the first line, which names it and its first refusal, or the trap
 /// that ended it.
 fn tool_unbuilt(why: string) -> string { "a generator tool was not built: ${why.split("\n").first() ?? ""}" }
@@ -862,5 +895,8 @@ fn unwritable(dir: string) -> string {
 /// still holds every line it was made of when read again. Named by nothing, those words alone.
 fn unrun(named: string, why: string) -> string {
     let said = if why.trim().is_empty() { "it said nothing" } else { why.trim() }
-    if named.is_empty() { said } else { "`${named}` did not run: ${said}" }
+    "${unrun_of(named)}${said}"
 }
+
+/// What stands before the words of a tool that did not run, its generators named by `named`.
+fn unrun_of(named: string) -> string { if named.is_empty() { "" } else { "`${named}` did not run: " } }

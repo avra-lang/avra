@@ -42,7 +42,7 @@ browser() {
         if [ "${MODE:-}" = windowed ]; then
             sed "s/^mount(view)\$/mount(view_windowed)/; s/^use @ui.bench.{\(.*\)}\$/use @ui.bench.{\1, view_windowed}/" "$d/ui-bench/src/main.av" > "$d/ui-bench/src/m.av" && mv "$d/ui-bench/src/m.av" "$d/ui-bench/src/main.av"
         fi
-        "$avra" build --target wasm "$d/ui-bench" >"$d/out.txt" 2>"$d/err.txt" || { cat "$d/err.txt"; echo "ui-bench: the web bench did not build"; return 1; }
+        "$avra" build --release --target wasm "$d/ui-bench" >"$d/out.txt" 2>"$d/err.txt" || { cat "$d/err.txt"; echo "ui-bench: the web bench did not build"; return 1; }
         wasm=$(tail -1 "$d/out.txt")
         node "$tree/tools/ui-bench/serve.mjs" "$wasm" "$tree/runtime/dom" >"$d/serve.txt" 2>&1 &
         tries=0

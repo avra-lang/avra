@@ -18,9 +18,10 @@ use @std.avra.unit_spots.{AvraUnitAt}
 use @std.avra.walks.{walked}
 use @std.avra.code_hash.{RUNTIME, runtime_c}
 use @std.avra.packages_read.{AvraPackage as ReadPackage}
-use @std.c.{CLibrary, CLinkage, CPackage, CRefusal, CUnit, CWay, defined_twice}
+use @std.c.{BuildTarget, CLibrary, CLinkage, CPackage, CRefusal, CUnit, CWay, defined_twice}
 use @std.c.clang.{Clang}
 use @std.c.object.{units_owed}
+use @std.c.page_library.{page_library}
 use @std.engine.vouched.{EngineVouch}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
@@ -34,7 +35,7 @@ use @std.link.{LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image
 use @std.link.gnu.{gnu_link}
 use @std.link.kept_library.{libraries_kept}
 use @std.link.linker.{links_by}
-use @std.link.module.{MODULE_LIBRARIES, module_tools}
+use @std.link.module.{MODULE_LIBRARIES, module_optimizer, module_way}
 use @std.link.units.{LinkUnit}
 use @std.link.unlinked.{unlinked}
 use @std.meta.{source}
@@ -115,7 +116,7 @@ impl ImageParts {
             .Development -> ObjectKind.developed(),
             .Release -> ObjectKind { image: kind, noted: self.asks, instrumented: self.instrumented },
             .Instrumented -> ObjectKind { image: LinkKind.Release, noted: self.asks, instrumented: true },
-            .Module -> ObjectKind { image: kind, noted: self.asks, instrumented: false },
+            .Module or .DevelopmentModule -> ObjectKind { image: LinkKind.Module, noted: self.asks, instrumented: false },
         }
     }
 }
@@ -162,7 +163,7 @@ export fn c_owed_beside(package: string, entry: string, kind: LinkKind, std: str
 }
 
 /// Whether a build of `kind` begins no C: a tool's, since the build it is for has, and a page's, whose C is another machine's.
-fn c_elsewhere(kind: LinkKind) -> bool { kind == LinkKind.Module || in_tool() || for_consts() }
+fn c_elsewhere(kind: LinkKind) -> bool { kind.paged() || in_tool() || for_consts() }
 
 /// The packages `package`'s program may link that it, or a package that did not come with the compiler, imports by name. One that only
 /// a std package imports stands beside many programs that call nothing of it, so its C waits until a call is known to reach it.
@@ -411,7 +412,7 @@ export fn image_apart(
             object: (stopped(places_apart(package, entry, on, ats, made))?).blob(),
             fns: [PLACE_TABLE],
         }
-        let words = link_words(package, [], made, [], CWay {})?
+        let words = link_words(package, "", [], made, [], CWay {})?
         .Ok(
             LinkAsk {
                 kind: made.image,
@@ -466,7 +467,10 @@ fn image_name(package: string, entry: string, kind: LinkKind) -> string {
             .replace(".", "~2E")
             .replace("/", ".")
     }
-    match kind { .Module -> "${name}.wasm", .Release or .Instrumented or .Development -> name }
+    match kind {
+        .Module or .DevelopmentModule -> "${name}.wasm",
+        .Release or .Instrumented or .Development -> name,
+    }
 }
 
 /// The name of the file at `path`: its directory gone, and all from its first `.`.
@@ -479,6 +483,8 @@ fn stem_of(path: string) -> string {
 fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, ImageRefusal> {
     let parts = image_parts(package, entry, host_beside(kind))?
     let way = c_way(kind)?
+    let twin = kind.paged() && parts.waits
+    if twin { let _ = stopped(module_optimizer())? }
     c_ended()
     let taken = host_fn_taken(package, parts, way)
     if taken != null { fail taken! }
@@ -494,27 +500,21 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
     let homes = beneath.concat(stopped(homes_parts(package, parts.entry, parts.homes, made))?)
     let listed = stopped(homes_listed(package, parts.entry, parts.homes, made))?
     let chunks = if made.noted && parts.asks { stopped(chunks_parts(package, parts.entry, made))? } else { [] }
-    let linked = link_words(package, parts.packages, made, parts.hosted, way)?
-    let libraries = if kind == LinkKind.Module { MODULE_LIBRARIES } else { [w for p in parts.packages for w in stopped(manifest_words(p))?] }
+    let linked = link_words(package, parts.entry, parts.packages, made, parts.hosted, way)?
+    let libraries = if kind.paged() { MODULE_LIBRARIES } else { [w for p in parts.packages for w in stopped(manifest_words(p))?] }
     let _ = written(write_text("${out}.units", "${listed}${units_listed(units)}"))?
     .Ok(
         LinkAsk {
             kind: kind,
             at: standing_image(package, entry, kind),
-            twin: if kind == LinkKind.Module && parts.waits { twin_image(package, entry) } else { null },
+            twin: if twin { twin_image(package, entry) } else { null },
             units: units,
             parts: homes.concat(chunks),
             words: linked.words,
             libraries: libraries,
             of_tests: of_tests(entry, kind),
             alone: alone_words(kind),
-            around: stopped(
-                link_print(
-                    linked.held,
-                    if kind == LinkKind.Module { [] } else { parts.packages },
-                    way,
-                ),
-            )?,
+            around: stopped(link_print(linked.held, if kind.paged() { [] } else { parts.packages }, way))?,
         },
     )
 }
@@ -529,7 +529,7 @@ export fn tests_share() -> bool { HostKind.here() == HostKind.Elf }
 /// the rows a page reads what it is handed by, and the table a page finds a fn in — and each host fn says so itself.
 fn alone_words(kind: LinkKind) -> List<string> {
     match kind {
-        .Module -> reactor_entry_words().concat(host_export_words()).concat(table_export_words()),
+        .Module or .DevelopmentModule -> reactor_entry_words().concat(host_export_words()).concat(table_export_words()),
         .Release or .Instrumented or .Development -> ["-w", unreached_dropped()].concat(units_kept()),
     }
 }
@@ -538,7 +538,11 @@ fn alone_words(kind: LinkKind) -> List<string> {
 /// makes such an image.
 fn c_way(kind: LinkKind) -> Result<CWay, ImageRefusal> {
     match kind {
-        .Module -> .Ok((stopped(module_tools())?).way),
+        .DevelopmentModule -> stopped(module_way()),
+        .Module -> {
+            let _ = stopped(module_optimizer())?
+            stopped(module_way())
+        },
         .Release or .Instrumented or .Development -> .Ok(CWay {}),
     }
 }
@@ -569,7 +573,7 @@ fn host_fn_taken(package: string, parts: ImageParts, way: CWay) -> ImageRefusal?
 /// Why the program of `packages` that begins at `entry` does not link, where the linker `said` why: each name and each library
 /// it found nowhere, told where the program asks for it; the linker's own words where it says anything of another kind.
 fn unlinkable(entry: string, packages: List<string>, kind: LinkKind, said: string) -> string {
-    let missing = unlinked(said, kind != LinkKind.Module && HostKind.here() == HostKind.MachO)
+    let missing = unlinked(said, !kind.paged() && HostKind.here() == HostKind.MachO)
     let told = missing
         .libraries
         .map((l) -> first_told(packages, (p) -> AvraPackage { name: p }.library_absent(l)?.told()))
@@ -616,7 +620,9 @@ const BUILD: string = "build"
 fn link_print(held: List<string>, packages: List<string>, way: CWay) -> Result<string, string> {
     let named = ["-l${l}" for p in packages for l in filled(p, AvraManifestRead.LinkLibs)?]
     let files = [f for p in packages for f in library_files(p)?]
-    let by = if way.target.wasm() {
+    let by = if way.target == BuildTarget.Page {
+        page_library() ?? ""
+    } else if way.target.wasm() {
         match Clang.found(way) { .Ok(c) -> c.version, .Err(e) -> { fail e.describe().message } }
     } else {
         links_by(
@@ -650,6 +656,7 @@ type LinkedWords = { words: List<string>, held: List<string> }
 /// each package's C, then the runtime with the instruments and the task stack an image of `kind` needs.
 fn link_words(
     root: string,
+    entry: string,
     packages: List<string>,
     kind: ObjectKind,
     hosted: List<string>,
@@ -659,13 +666,14 @@ fn link_words(
         packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
     )
     if twice != null { fail ImageRefusal.Stopped(twice!.describe().message) }
-    unshipped_told(
+    let unshipped = c_unshipped(
         packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
     )
-    let archives = [a for p in packages for a in archive(p, way)?].concat(
+    let archives = [a for p in packages for a in archive(root, entry, p, way)?].concat(
         [runtime_archive(kind.instrumented, way)?],
     )
-    let plain = if kind.image == LinkKind.Module { [] } else { pool_words(root, kind).concat(stack_words(kind.image)).concat(host_kept_words(hosted)) }
+    unshipped_told(unshipped)
+    let plain = if kind.image.paged() { [] } else { pool_words(root, kind).concat(stack_words(kind.image)).concat(host_kept_words(hosted)) }
     .Ok(
         LinkedWords {
             words: plain.concat(archives.map(it.path)),
@@ -674,11 +682,12 @@ fn link_words(
     )
 }
 
-/// Says, where this is a release, which C of `all` that comes with it is compiled here since it did not ship in the form asked for: what a
-/// release brings wants no C compiler, so one at work on it is a fault of the release.
-fn unshipped_told(all: List<CPackage>) {
-    if (gnu_link() catch null) == null { return }
-    let owed = c_owed(all)
+/// Which files of the C `all` did not ship in the form asked for, where this is a release.
+fn c_unshipped(all: List<CPackage>) -> List<CUnit> { if (gnu_link() catch null) == null { [] } else { c_owed(all) } }
+
+/// Says that `owed` was compiled here since it did not ship: what a release brings wants no C compiler, so one at work on it is a fault of the
+/// release. Nothing is said of what did not build: its refusal says why.
+fn unshipped_told(owed: List<CUnit>) {
     let first? = owed.first() else { return }
     eprintln(
         "avra3: `${first.path()}` of `${first.file.place.package() ?? ""}` did not ship compiled in the form this build asks for${more_told(owed)}: the C compiler here makes them",
@@ -706,37 +715,65 @@ const POOL: string = "avra_pool_linked"
 fn runtime_archive(instruments: bool, way: CWay) -> Result<CLibrary, ImageRefusal> {
     match runtime_c(instruments, way).library(CLinkage.Linked) {
         .Ok(lib) -> .Ok(lib),
-        .Err(e) -> .Err(c_unbuilt("the runtime's C", e)),
+        .Err(e) -> .Err(c_unbuilt("the runtime's C", way, e)),
     }
 }
 
-/// All the C that comes with the compiler and stands for any machine like this one, compiled and archived as a program links it.
+/// All the C that comes with the compiler and stands for any machine like this one, compiled and archived as a program links it. What does not
+/// build for a page is no page's: it is told and left out, so what a release brings no object of is what a page cannot have.
 export fn shipped_c_made(std: string) -> Result<int, string> {
     let all = shipped_c(std)?
     for c in all {
-        let _ = c.library(CLinkage.Linked) catch e -> { fail "the C of `${c.name}` did not build: ${e.describe().message}" }
+        match c.library(CLinkage.Linked) {
+            .Ok(_) -> {},
+            .Err(e) -> {
+                let said = c_unbuilt("the C of `${c.name}`", c.way, e).told()
+                if !page_lacks(c, e) { fail said }
+                eprintln("avra3: ${said}")
+            },
+        }
     }
     .Ok(all.length)
 }
 
-/// Refused where a file of that C stands compiled nowhere here: by the first, and how many more.
+/// Refused where a file of that C stands compiled nowhere here, though it builds: by the first, and how many more.
 export fn shipped_c_stands(std: string) -> Result<int, string> {
     let all = shipped_c(std)?
-    let owed = c_owed(all)
+    let owed = all.flat_map((c) -> owed_of(c))
     let first? = owed.first() else { return .Ok(all.length) }
     fail "`${first.path()}` of `${first.file.place.package() ?? ""}` does not ship compiled${more_told(owed)}"
 }
 
-/// That C: the runtime's in each form, and each package's under `std` that has any, asked of what its own manifest says.
+/// Which files of the C `c` are owed: none of one that no page can have.
+fn owed_of(c: CPackage) -> List<CUnit> {
+    let owed = c_owed([c])
+    if owed.is_empty() || !c.way.target.wasm() { return owed }
+    match c.library(CLinkage.Linked) {
+        .Ok(_) -> owed,
+        .Err(e) -> if page_lacks(c, e) { [] } else { owed },
+    }
+}
+
+/// Whether `e` says that the C `c` is none a page can have: clang refused a file of it, or a release, which brings all of its own C that builds for
+/// a page, holds no object of one.
+fn page_lacks(c: CPackage, e: CRefusal) -> bool {
+    if !c.way.target.wasm() { return false }
+    match e { .Refused(_, _, _) or .Uncompiled(_, _, true) -> true, rest -> false }
+}
+
+/// That C: the runtime's in each form, and each package's under `std` that has any, asked of what its own manifest says; and all of it for a
+/// page, where the library a page's C is compiled over stands here.
 fn shipped_c(std: string) -> Result<List<CPackage>, string> {
-    mut all = [runtime_c(true, CWay {}), runtime_c(false, CWay {})]
+    let page = module_way() catch null
+    let ways = if page?.target == BuildTarget.Page { [CWay {}, page!] } else { [CWay {}] }
+    mut all = [runtime_c(true, CWay {})].concat(ways.map((w) -> runtime_c(false, w)))
     let listed = list_dir(std) catch e -> { fail e.describe().message }
     for d in listed.sorted_by(text_before) {
         let rest? = d.strip_prefix(STD_DIR) else { continue }
         let p = AvraPackage.lying_at("${STD_PREFIX}${rest}", joined_path(std, d)).name
         // its headers are this machine's own: what is compiled of them stands for no other
         if filled(p, AvraManifestRead.LinkInclude)?.any(is_absolute(it)) { continue }
-        all.push(c_of(p)?)
+        for w in ways { all.push(c_of(p, w)?) }
     }
     .Ok(all.filter(it.way.ships() && !it.units().is_empty()))
 }
@@ -752,9 +789,9 @@ fn c_owed(all: List<CPackage>) -> List<CUnit> {
 /// How many `owed` past the first, said after it.
 fn more_told(owed: List<CUnit>) -> string { if owed.length == 1 { "" } else { ", nor ${owed.length - 1} files more" } }
 
-/// What is said where the C `what` names did not build as `e` says: unfit where clang refused a file, else stopped.
-fn c_unbuilt(what: string, e: CRefusal) -> ImageRefusal {
-    let said = "${what} did not build: ${e.describe().message}"
+/// What is said where the C `what` names did not build the way `way` as `e` says: unfit where clang refused a file, else stopped.
+fn c_unbuilt(what: string, way: CWay, e: CRefusal) -> ImageRefusal {
+    let said = "${what} ${if way.target.wasm() { "does not build for a page" } else { "did not build" }}: ${e.describe().message}"
     match e { .Refused(_, _, _) -> ImageRefusal.Unfit(said), rest -> ImageRefusal.Stopped(said) }
 }
 
@@ -771,14 +808,26 @@ fn c_of(p: string, way: CWay = CWay {}) -> Result<CPackage, string> {
 /// It in a list of one, or none where its manifest cannot be read: its own link says why.
 export fn c_held(p: string, way: CWay = CWay {}) -> List<CPackage> { match c_of(p, way) { .Ok(c) -> [c], .Err(_) -> [] } }
 
-/// The archive of the package `p`'s own C, where it has any.
-fn archive(p: string, way: CWay) -> Result<List<CLibrary>, ImageRefusal> {
+/// The archive of the package `p`'s own C, where it has any, for the program of `root` that begins at `entry`.
+fn archive(root: string, entry: string, p: string, way: CWay) -> Result<
+    List<CLibrary>,
+    ImageRefusal,
+> {
     let c = stopped(c_of(p, way))?
     if c.units().is_empty() { return .Ok([]) }
     match c.library(CLinkage.Linked) {
         .Ok(lib) -> .Ok([lib]),
-        .Err(e) -> .Err(c_unbuilt("the C of `${p}`", e)),
+        .Err(e) -> .Err(pageless(root, entry, c, e) ?? c_unbuilt("the C of `${p}`", way, e)),
     }
+}
+
+/// The refusal of `c`, which did not build as `e` says, for the page of `root` that begins at `entry`: where that program brings it. None of C that
+/// a page may have, nor of the program's own, whose file is what is refused.
+fn pageless(root: string, entry: string, c: CPackage, e: CRefusal) -> ImageRefusal? {
+    if !page_lacks(c, e) { return null }
+    let why = if e is .Uncompiled(_, _, _) { "" } else { ": ${e.describe().message}" }
+    let at? = AvraPackage { name: root }.package_pageless(entry, c.name, why) else { return null }
+    ImageRefusal.Unfit(at.told())
 }
 
 /// What names the libraries the package `p`'s manifest links into every program that reaches it, each file one may be

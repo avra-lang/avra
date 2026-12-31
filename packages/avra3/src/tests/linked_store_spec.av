@@ -1,9 +1,11 @@
 //! A STORE LAID BY LINKS TO ANOTHER'S FILES, as a runner lays a landing's: `--verify` calls it whole where it has every
 //! file, and not where it lacks files its records name.
 use tested.{standing}
+use @std.engine.store.{EnginePath, disk_store}
 use @std.io.{AppendFile, link, list_dir, make_dirs, opened_for_append}
 use @std.process.{cmd, inherited, tool_at}
 use @std.test.{awaited, case_dir, same, write_file, must}
+use @std.text.{repeat}
 use std_root.{STD_ROOT}
 
 /// The compiler this test was made by, given `words` over the store in `store`: how it ended and what it printed.
@@ -33,28 +35,33 @@ once fn built_over() -> string {
     "${case_dir()}/pack"
 }
 
-/// The files of the store's root at `root`, each by its directory there and its name: its segments first and its blobs after.
-fn files_of(root: string) -> List<string> {
-    ["${k}/${n}" for k in ["segments", "blobs"] for n in list_dir("${root}/${k}") catch []]
-}
+/// How many times over a blob's name is said for it to lie in a file of its own.
+const LONG: int = 100000
+
+/// The files of the store's root at `root` in its directory `kind`, each by that and its name: none that is staged, whose name goes.
+fn files_of(root: string, kind: string) -> List<string> { ["${kind}/${n}" for n in list_dir("${root}/${kind}") catch [] if !n.ends_with(".staged")] }
+
+/// A store's root held against its own sweep, and the segments found whole in it: no other is, however soon after one is begun.
+type RootAtRest = { hold: AppendFile, segments: List<string> }
 
 /// The store's root at `root` held against its own sweep once no process writes a segment of it, as a runner takes it: what a
 /// job a build left behind writes last may name what lies in a file still written, so none is left out alone. None where one
 /// is written still after all it waits.
-fn at_rest(root: string) -> AppendFile? {
+fn at_rest(root: string) -> RootAtRest? {
     for _again in 0..10 {
         if !awaited(() -> all_ended(root)) { return null }
         let held = must(opened_for_append("${root}/standing"))
         let _ = must(held.awaited())
         // one begun before it was held
-        if all_ended(root) { return held }
+        let segments = files_of(root, "segments")
+        if segments.all(ended("${root}/${it}")) { return RootAtRest { hold: held, segments: segments } }
         let _ = must(held.closed())
     }
     null
 }
 
 /// Whether no process writes a segment of the store's root at `root` now.
-fn all_ended(root: string) -> bool { (list_dir("${root}/segments") catch []).all(ended("${root}/segments/${it}")) }
+fn all_ended(root: string) -> bool { files_of(root, "segments").all(ended("${root}/${it}")) }
 
 /// Whether no process writes the file at `path` now.
 fn ended(path: string) -> bool {
@@ -67,25 +74,38 @@ fn ended(path: string) -> bool {
 /// The name of the one root of the store at `store`.
 fn root_in(store: string) -> string { (list_dir("${store}/engine3") catch []).first() ?? "none" }
 
-/// How `--verify` ends over links to those files of the store that `given` lets through, laid as `name`.
+/// A blob no answer has, long enough to lie in a file of its own.
+fn blob_apart(name: string) -> Bytes { repeat(name, LONG).bytes() }
+
+/// What `--verify` says over links to those files of the store that `given` lets through, laid as `name`, while another
+/// process's store that began once it was at rest writes to it: a short blob before its files are listed, one of a file of its own after.
 fn verified_over(name: string, given: fn(string) -> bool) -> string {
     let from = built_over()
     let root = "engine3/${root_in(from)}"
     let to = "${case_dir()}/${name}"
-    let held? = at_rest("${from}/${root}") else { return "written still" }
+    let rest? = at_rest("${from}/${root}") else { return "written still" }
+    let beside = disk_store(EnginePath("${from}/${root}"))
+    let _ = beside.kept("begun beside ${name}".bytes())
+    let files = rest.segments.concat(files_of("${from}/${root}", "blobs"))
+    let _ = beside.kept(blob_apart(name))
     for sub in ["segments", "blobs"] { let _ = must(make_dirs("${to}/${root}/${sub}")) }
-    for f in files_of("${from}/${root}") { if given(f) { let _ = must(link("${from}/${root}/${f}", "${to}/${root}/${f}")) } }
-    let _ = must(held.closed())
-    let said = compiled(to, ["--verify"])
-    "${said.split(":").first() ?? ""}, ${if said.contains(": 0 blobs recorded whose file is gone") { "no" } else { "some" }} file gone"
+    for f in files { if given(f) { let _ = must(link("${from}/${root}/${f}", "${to}/${root}/${f}")) } }
+    beside.closed()
+    let _ = must(rest.hold.closed())
+    compiled(to, ["--verify"])
 }
+
+/// How a `--verify` that said `said` ended, and whether a file was gone.
+fn ends(said: string) -> string { "${said.split(":").first() ?? ""}, ${if said.contains(": 0 blobs recorded whose file is gone") { "no" } else { "some" }} file gone" }
 
 spec "a store laid by links to another's files" {
     then "is whole where it has every file, and not where it lacks files its records name" {
-        let told = [
-            verified_over("whole", (_f) -> true),
-            verified_over("cut", (f) -> !f.starts_with("blobs/")),
-        ]
-        same(told.join(" | "), "well, no file gone | not well, some file gone")
+        let whole = verified_over("whole", (_f) -> true)
+        let cut = verified_over("cut", (f) -> !f.starts_with("blobs/"))
+        // one told not whole says which file is gone, so a red names it
+        same(
+            "${if whole.starts_with("well") { ends(whole) } else { whole }} | ${ends(cut)}",
+            "well, no file gone | not well, some file gone",
+        )
     }
 }

@@ -1,0 +1,70 @@
+//! WHAT A CALL COMES TO IN THE RUNTIME: whether the fns it calls bring it to a row of one kind, and the way there. Asked of
+//! each fn once and solved least through a cycle, so an edit asks again only the fns whose answer it moves. What a value of fn
+//! type or a `dyn` does is not known here, and is not claimed.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{least}
+use calls.{AvraCallSite, called_name}
+use items.{AvraSymbol}
+use features.consts.lookups.{AvraPackage as LookupsPackage}
+use package.{AvraPackage, defining}
+use parks.{AvraBodyCalls, AvraReach, body_calls, body_calls_of, reach_of, rows_called}
+use walks.{way_to}
+
+/// A kind of row: one that reads or writes the world, or one that reads a declaration of the program.
+@Encoded
+export enum AvraRowKind { World, Declaration }
+
+impl AvraRowKind {
+    /// Whether the row `r` is of it.
+    fn holds(r: string) -> bool {
+        match reach_of(r) {
+            .Pure or .Embed -> false,
+            .Lookup -> self == AvraRowKind.Declaration,
+            .World -> self == AvraRowKind.World,
+        }
+    }
+
+    /// What the fn `r` reaches calls, where it may come to a row of it. Where a declaration is read, with what the closures it
+    /// makes call, since they run with it; a const that only holds one runs none of it.
+    fn calls_of(r: AvraReach) -> AvraBodyCalls {
+        match self {
+            .World -> body_calls_of(r),
+            .Declaration -> if defining(r.symbol, r.package).any(
+                (d) -> AvraPackage { name: d.package }.may_look_up(d),
+            ) { body_calls_of(r, made: true) } else { body_calls([], r.package, false) },
+        }
+    }
+
+    /// The rows of it the body of the fn `r` reaches calls itself.
+    fn rows_in(r: AvraReach) -> List<string> { self.calls_of(r).rows.filter(self.holds) }
+}
+
+export impl AvraPackage {
+    /// Whether the fn `symbol` names, as this package reads it, comes to a row of the kind `kind` by the fns it calls.
+    @least
+    fn fn_comes_to(symbol: AvraSymbol, kind: AvraRowKind) -> bool {
+        let b = kind.calls_of(AvraReach { symbol: symbol, package: self.name })
+        b.rows.any(kind.holds) ||
+            b.defined.any((r) -> AvraPackage { name: r.package }.fn_comes_to(r.symbol, kind))
+    }
+
+    /// Whether the call `s` of a definition of this package does.
+    fn call_comes_to(s: AvraCallSite, kind: AvraRowKind) -> bool {
+        let c? = s.resolved.reaches() else { return false }
+        rows_called(c).any(kind.holds) || c.bodies().any((f) -> self.fn_comes_to(f, kind))
+    }
+
+    /// The fns by which the call `s`, which comes to a row of the kind `kind`, does: the shortest way, its row last.
+    fn way_to_row(s: AvraCallSite, kind: AvraRowKind) -> List<string> {
+        let c? = s.resolved.reaches() else { return [] }
+        let row = rows_called(c).find(kind.holds)
+        if row != null { return [row!] }
+        let first? = c.bodies().find((f) -> self.fn_comes_to(f, kind)) else { return [] }
+        let way = way_to(
+            AvraReach { symbol: first, package: self.name },
+            (r) -> kind.calls_of(r).defined,
+            (r) -> !kind.rows_in(r).is_empty(),
+        )
+        way.map(called_name(it.symbol)).distinct().concat(kind.rows_in(way.last()!).take(1))
+    }
+}

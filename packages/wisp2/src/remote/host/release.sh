@@ -34,7 +34,7 @@ release_up() { # <name> <begin> <kept> <dir> <what...>
 # install/llvm.sh that made it, the trunk's here, and <of> what that script calls it, by its source, the C library, the clang and all else
 # it is made of. It is sealed as a pack is, with the sha256 of what is inside and the key install/llvm.sh knows it by, which signs nothing
 # else. The two newest stay.
-LLVM_BY=13afba4b151ac6e8; LLVMS=${LANES%/*}/llvm; LLVMS_KEPT=2
+LLVM_BY=70c477f300acf943; LLVMS=${LANES%/*}/llvm; LLVMS_KEPT=2
 # How long the making of one may take before another begins, and how often one that waits looks for it, in seconds.
 LLVM_MOST_S=${WARM_LLVM_MOST_S:-9000}; LLVM_ASKED_S=${WARM_LLVM_ASKED_S:-60}
 llvm_name() { echo "llvm-$(uname -m)-${1:-$LLVM_BY}"; } # [<by>]
