@@ -1,0 +1,137 @@
+// `avra new`: the folder it makes is the shape that lies beside std, by its own name; what it refuses, and what it says.
+use commands.new.{init, new}
+use shapes.{ProjectShape, TOOL_SHAPE, WEB_SHAPE, begun_as}
+use check.{checked_target}
+use named.{unnamed}
+use tested.{standing}
+use @std.cli.{cli}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{exists, is_dir, list_dir, read_text}
+use @std.path.{joined_path}
+use @std.test.{case_dir, case_files, must, same, write_file}
+
+let _ = standing()
+
+/// A place of this case's own that the project `name` is begun in.
+fn at(name: string) -> string { joined_path(case_dir(), name) }
+
+/// The path of every file below `dir`, seen from it, what a build leaves apart.
+fn files_below(dir: string, seen: string = "") -> List<string> {
+    must(list_dir(joined_path(dir, seen)))
+        .filter(it != "build" && it != ".avra-cache")
+        .flat_map(
+            (n) -> {
+                let path = if seen.is_empty() { n } else { "${seen}/${n}" }
+                if is_dir(joined_path(dir, path)) { files_below(dir, path) } else { [path] }
+            },
+        )
+}
+
+/// The files of `shape` as they lie beside std.
+fn lying(shape: ProjectShape) -> string { joined_path(standing().std, shape.package) }
+
+/// Which files of a project of `shape` are not the shape's own, octet for octet.
+fn changed_in(shape: ProjectShape) -> string {
+    let root = at("of-${shape.package}")
+    let _ = must(begun_as(shape, root))
+    shape
+        .files
+        .map(it.path)
+        .filter(
+            (p) -> must(read_text(joined_path(root, p))) != must(read_text(joined_path(lying(shape), p))),
+        )
+        .join(" ")
+}
+
+/// Whether the shape's rows are the files it lies as, no more and no fewer.
+fn told_whole(shape: ProjectShape) -> bool {
+    let lies = files_below(lying(shape))
+    shape.files.length == lies.length && shape.files.all((f) -> lies.contains(f.path))
+}
+
+/// What a project of the name `name` is refused by, its place left out; and whether anything was written.
+fn refused(name: string) -> string {
+    let root = at(name)
+    let why = match begun_as(TOOL_SHAPE, root) { .Ok(_) -> "begun", .Err(why) -> why }
+    "${(why.split("\n").first() ?? "").replace("${case_dir()}/", "")}${if exists(root) { ", and written" } else { "" }}"
+}
+
+/// How a check of a project of `shape` ends.
+fn checked(shape: ProjectShape) -> string {
+    let root = at("my-shop")
+    let _ = must(begun_as(shape, root))
+    match checked_target(root, standing().std, () -> memory_store(), definitions()) {
+        .Ok(r) -> "${r.packages} package, ${r.said.length} refused",
+        .Err(why) -> why,
+    }
+}
+
+/// The app the two commands are declared in, run over `words`: its status.
+fn status(words: List<string>) -> int {
+    cli {
+        name: "avra3"
+        version: "0"
+        commands: [new, init]
+    }.run_argv(words)
+}
+
+spec "avra new" {
+    given "each shape" {
+        then "is told whole: a file it lies as and no row names would be left out of every project" { [TOOL_SHAPE, WEB_SHAPE].all(told_whole(it)) }
+        then "is begun as it lies, its manifest alone changed" { same("${changed_in(TOOL_SHAPE)} ${changed_in(WEB_SHAPE)}", "avra.toml avra.toml") }
+    }
+    given "a project's manifest" {
+        then "names it" {
+            let root = at("books")
+            let _ = must(begun_as(TOOL_SHAPE, root))
+            same(
+                must(read_text("${root}/avra.toml")),
+                "[package]\nname        = \"books\"\nversion     = \"0.1.0\"\n",
+            )
+        }
+    }
+    given "a project of a name with a dash" {
+        then "of the command line is taken by a check" { same(checked(TOOL_SHAPE), "1 package, 0 refused") }
+    }
+    given "what is said of a project" {
+        then "tells each file, the other shape, and last what to type" {
+            same(
+                must(begun_as(TOOL_SHAPE, at("books"))).replace("${case_dir()}/", ""),
+                "  books is a command-line program:\n\n    avra.toml                    its name and version\n    .gitignore                   what a build leaves, kept out of git\n    src/main.av                  where it begins\n    src/greeting.av              what it says\n    src/tests/greeting_spec.av   its test, run by: avra3 test .\n\n  For a web app: avra3 new <name> --web\n\n  next: cd books && avra3 run .",
+            )
+        }
+        then "of a web app ends in the server that follows a save" { must(begun_as(WEB_SHAPE, at("shop"))).ends_with("shop && avra3 dev .") }
+    }
+    given "a name no project may have" {
+        then "is refused in words of its own, and nothing is written" {
+            same(
+                ["My Books", "match", "std", "json", "std-json"].map(refused(it)).join("\n"),
+                "`My Books` cannot name a package\n`match` is one of the language's own words, and names no package\n`std` is a name the compiler keeps for itself\n`json` is taken: the library that came with this compiler has a package `@std/json`\n`std-json` is taken: the library that came with this compiler has a package `std-json`",
+            )
+        }
+    }
+    given "a folder that stands" {
+        then "is refused, and what is in it left as it was" {
+            write_file(at("books/notes.txt"), "mine")
+            same(
+                "${refused("books")}; ${files_below(at("books")).join(" ")}",
+                "`books` stands already, and `avra3 new` writes over nothing, and written; notes.txt",
+            )
+        }
+    }
+    given "a line that names no folder, and `init`" {
+        then "are the line's own fault" { same("${status(["new"])} ${status(["init"])} ${status(["init", "books"])}", "2 2 2") }
+    }
+    given "a folder with no manifest, and one whose manifest names nothing" {
+        then "each hear what is missing" {
+            let root = case_files({"none/a.txt": "", "nameless/avra.toml": "[package]\n"})
+            same(
+                [unnamed("${root}/none"), unnamed("${root}/nameless")]
+                    .map((w) -> (w.split("\n").first() ?? "").replace("${root}/", ""))
+                    .join("\n"),
+                "`none` holds no `avra.toml`, the file that gives a package its name and version\n`nameless/avra.toml` names no package",
+            )
+        }
+    }
+}

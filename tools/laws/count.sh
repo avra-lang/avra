@@ -12,13 +12,14 @@ awk -F'\t' -v each="${2:-}" -v owing="$holding" '
         if (name !~ /^open:/) return ($3 in holds) ? holds[$3] : "nobody"
         sub(/^open:/, "", name); sub(/\.[^.]*$/, "", name); return name
     }
-    BEGIN { while ((getline text < owing) > 0) { split(text, f, "\t"); holds[f[1]] = f[2] } }
+    # a refusal told in a file of tests/, which no build of the program reads: a check alone owes it
+    BEGIN { in_tests = "^[^:]*/tests/[^:]*:[0-9]+:"; while ((getline text < owing) > 0) { split(text, f, "\t"); holds[f[1]] = f[2] } }
     function told(kind) { wrong[$1] = 1; if (each != "") print $1 "\t" kind "\t" $11; list[kind] = list[kind] "\n  " $1 "  " held($1) (kind == "good" ? "  " $11 : "  " $3); n[kind]++ }
     { owed[$2]++; at[NR] = $1 }
     $13 == "failed" { told("failed") }
     $2 == "lacks" { told("lacks"); next }
     $5 == 124 || $7 == 124 { told("late"); next }
-    $2 == "refuses" { if ($7 == 0 && $5 == 0) told("through"); else { if ($12 == "other") told("else"); else if ($12 == "astray") told("astray"); else refused++; if ($5 == 0) told("built"); if ($7 == 0) told("taken") } next }
+    $2 == "refuses" { if ($7 == 0 && $5 == 0) told("through"); else { if ($12 == "other") told("else"); else if ($12 == "astray") told("astray"); else refused++; if ($5 == 0) told("built"); if ($7 == 0 && !($12 == "own" && $11 ~ in_tests)) told("taken") } next }
     $2 == "build" { if ($7 != 0) byBuild++; else told("unbuilt"); next }
     $2 == "warns" { if ($5 != 0 || $7 != 0) told("stopped"); else if ($6 $8 != "") warned++; else told("unsaid"); next }
     $9 == "same" { right++; next }

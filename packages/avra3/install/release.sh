@@ -21,8 +21,9 @@ case $(uname -m) in aarch64 | arm64) machine=$system-arm64 ;; x86_64) machine=$s
 mkdir -p "$laid/bin" "$laid/packages" "$out/$release" "$out/newest"
 cp "$compiler" "$laid/bin/avra"
 cp -R "$tree/runtime" "$laid/runtime"
-for p in "$tree"/packages/std-*; do cp -R "$p" "$laid/packages/"; done
-find "$laid/packages" -type d \( -name tests -o -name build -o -name .avra-cache \) -prune -exec rm -rf {} +
+for p in "$tree"/packages/std-* "$tree"/packages/new-tool "$tree"/packages/new-web; do cp -R "$p" "$laid/packages/"; done
+# std goes without its tests; what a project is begun from (packages/avra3/src/shapes.av) keeps its own
+find "$laid/packages" -type d \( -path "*/std-*/tests" -o -name build -o -name .avra-cache \) -prune -exec rm -rf {} +
 if [ $system = linux ]; then
     m=$(uname -m) near=$laid/packages/std-link/llvm
     # the newest of a name where LLVM keeps its runtime's files, by either way it lays them out
