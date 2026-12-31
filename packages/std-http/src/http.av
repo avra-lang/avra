@@ -219,7 +219,7 @@ impl Request {
         if at == self.head.target.hi { return at }
         at + 1
     }
-    /// The first field of this name, ASCII-folded, or null when the
+    /// A request header: the first field of this name, ASCII-folded, or null when the
     /// request carries none. Field values are ASCII by framing, so
     /// the text is total.
     fn header(name: string) -> string? {
@@ -245,8 +245,8 @@ impl Request {
     /// THE BODY AS JSON TEXT, or the response that refuses it: `json`'s 415 and
     /// 400 for a body that is not UTF-8, the text itself unparsed.
     fn json_text() -> Result<string, Response> {
-        if !json_typed(self.header("content-type")) { fail text(415, "the body must be `application/json`") }
-        let body? = (self.gathered()?).text() else { fail text(400, "the body is not UTF-8") }
+        if !json_typed(self.header("content-type")) { fail declined(415, "the body must be `application/json`") }
+        let body? = (self.gathered()?).text() else { fail declined(400, "the body is not UTF-8") }
         body
     }
 
@@ -275,7 +275,7 @@ export fn without_field<P>(q: Request<P>, name: string) -> Request<P> {
 export fn body_json(body: string) -> Result<Json, Response> {
     match parse(body) {
         .Ok(j) -> j,
-        .Err(e) -> { fail text(400, "the body is not JSON: ${e.describe().message}") },
+        .Err(e) -> { fail declined(400, "the body is not JSON: ${e.describe().message}") },
     }
 }
 
@@ -283,9 +283,9 @@ export fn body_json(body: string) -> Result<Json, Response> {
 /// bound, 408 past its deadline, 400 for any other break.
 fn body_refused(e: BodyError) -> Response {
     match e {
-        .TooLarge -> text(413, "the body is larger than this server takes"),
-        .TimedOut -> text(408, "the body did not arrive in time"),
-        .Malformed(_) or .Closed or .Net(_) or .Secure(_) -> text(400, "the body could not be read"),
+        .TooLarge -> declined(413, "the body is larger than this server takes"),
+        .TimedOut -> declined(408, "the body did not arrive in time"),
+        .Malformed(_) or .Closed or .Net(_) or .Secure(_) -> declined(400, "the body could not be read"),
     }
 }
 
@@ -294,7 +294,7 @@ fn body_refused(e: BodyError) -> Response {
 /// naming the member that misfit.
 export fn json_body<P, T>(q: Request<P>, decode: Decoder<T>) -> Result<T, Response> {
     let doc = q.json_text()?
-    match decode(doc) { .Ok(v) -> v, .Err(e) -> { fail text(400, e.describe().message) } }
+    match decode(doc) { .Ok(v) -> v, .Err(e) -> { fail declined(400, e.describe().message) } }
 }
 
 /// Whether a `content-type` names JSON: `application/json`, or any
@@ -352,6 +352,7 @@ export type Response = {
     body: Bytes = nothing(),
     stream: Stream? = null,
     upgrade: Upgrade? = null,
+    refused: string? = null,
 }
 
 /// What a `101` hands the connection to: its transport, and the octets
@@ -434,7 +435,7 @@ impl Response {
         }
     }
 
-    /// The first header of this name, ASCII-folded, or null when the
+    /// A response header: the first of this name, ASCII-folded, or null when the
     /// response carries none.
     fn header(name: string) -> string? { self.headers.find(it.named(name))?.value }
 
@@ -514,6 +515,12 @@ export fn ok(body: string) -> Response { text(200, body) }
 
 /// A bare status, no fields and no body.
 export fn status(code: int) -> Response { Response { status: code } }
+
+/// A refusal of the library's own: `code`, and why in `words` where its status does not say it whole. The server says it in the
+/// problem form to an asker that takes JSON (`problem.av`), and as it stands here to any other.
+export fn declined(code: int, words: string = "") -> Response {
+    (if words.is_empty() { status(code) } else { text(code, words) }) with { refused: words }
+}
 
 /// What a handler may answer with, and the reply it becomes: a
 /// `Response` as it is, text as a 200 that carries it, a number as

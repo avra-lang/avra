@@ -1,0 +1,124 @@
+//! proves: every refusal the library makes of a request it could read — a path nothing answers, a method it does not take, a
+//! body that is no JSON, of another type, or too large — is said in the form a 422 has where the asker takes JSON, over
+//! HTTP/1.1 and HTTP/2, its fields kept; an asker that wants a page, or takes no JSON, hears the words alone; and what a
+//! program answers, or a layer rewrote, is as it was written
+use @std.http.frame.{limits, no_bytes}
+use @std.http.h2.{h2_client}
+use @std.http.hpack.{header_field}
+use @std.http.http.{Request, Response, Unrouted, status, text}
+use @std.http.route.{Route, compiled, dispatch, get, post, router}
+use @std.http.server.{served, timing}
+use @std.net.{Conn, NetError, connect, listen, timely}
+use @std.time.{secs}
+use @std.validate.{Decode}
+use tests.support.{undated}
+
+@derive(Decode)
+type Idea = { title: string }
+
+router doors {
+    get "/ideas" { _req -> "none" }
+    post "/ideas" { req ->
+        let idea: Idea = req.json()?
+        text(201, idea.title)
+    }
+    get "/own" { _req -> text(404, "the program's own") }
+    get "/bare" { _req -> status(404) }
+}
+
+/// A layer that says its own words where nothing answered under `/pages`.
+fn answered(t: List<Route>, q: Request<Unrouted>) -> Response {
+    let r = dispatch(compiled(t), q)
+    if r.status == 404 && (q.target() ?? "").starts_with("/pages") { r with { body: "no such page".bytes() } } else { r }
+}
+
+fn read_out(c: Conn) -> string {
+    mut got = "".bytes()
+    while true {
+        let r = timely(within secs(2) { c.read(65536) })
+        let b? = match r { .Ok(b) -> b, .Err(_) -> null } else { break }
+        got = got.concat(b)
+    }
+    undated(got.text() ?? "?").replace("\r\n", "/")
+}
+
+fn asked(port: int, line: string, more: List<string> = [], body: string = "") -> Result<
+    string,
+    NetError,
+> {
+    let c = connect("127.0.0.1", port, secs(2))?
+    defer c.dropped()
+    let head = ["${line} HTTP/1.1", "host: a", "connection: close"].concat(more).join("\r\n")
+    c.write("${head}\r\n\r\n${body}".bytes())?
+    .Ok(read_out(c))
+}
+
+fn posted(port: int, body: string, media: string = "application/json") -> Result<string, NetError> {
+    asked(port, "POST /ideas", ["content-type: ${media}", "content-length: ${body.length}"], body)
+}
+
+/// The body of the answer to a `GET` of `path` over HTTP/2.
+fn asked_h2(port: int, path: string) -> Result<string, NetError> {
+    let c = connect("127.0.0.1", port, secs(2))?
+    defer c.dropped()
+    mut h = h2_client(limits())
+    let _ = h.ask(
+        [
+            header_field(":method", "GET"),
+            header_field(":scheme", "http"),
+            header_field(":path", path),
+            header_field(":authority", "a"),
+        ],
+        no_bytes,
+    )
+    c.write(h.drained())?
+    mut got = no_bytes
+    mut at = 0
+    mut said = "none"
+    mut body = no_bytes
+    while true {
+        let r = timely(within secs(2) { c.read(65536) })
+        let b? = match r { .Ok(b) -> b, .Err(_) -> null } else { break }
+        got = got.concat(b)
+        at = h.fed(got, at)
+        for x in h.taken() { said = x.fields.find(it.name == ":status".bytes())?.value?.text() ?? "?" }
+        match h.arrived(1) {
+            .Whole(b) -> { return .Ok("${said} ${body.concat(b).text() ?? "?"}") }
+            .Flowing(b) -> { body = body.concat(b) }
+            .Cut -> { return .Ok("${said} cut") }
+        }
+        c.write(h.drained())?
+    }
+    .Ok("none")
+}
+
+fn shown() -> Result<List<string>, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let s = served(l, () -> doors.routes(), limits() with { body: 64 }, timing()) { mut t, q -> answered(t, q) }
+    let run = spawn s.run(cores: 1)
+    let at = l.port
+    let browser = "accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    let told = [
+        "no path: ${asked(at, "GET /nothing")?}",
+        "asked for: ${asked(at, "GET /nothing", ["accept: application/json"])?}",
+        "a page wanted: ${asked(at, "GET /nothing", [browser])?}",
+        "no JSON taken: ${asked(at, "GET /nothing", ["accept: text/plain"])?}",
+        "method: ${asked(at, "DELETE /ideas")?}",
+        "a HEAD: ${asked(at, "HEAD /nothing")?}",
+        "no JSON sent: ${posted(at, "{")?}",
+        "in words: ${asked(at, "POST /ideas", ["accept: text/plain", "content-type: application/json", "content-length: 1"], "{")?}",
+        "another type: ${posted(at, "{}", "text/csv")?}",
+        "invalid: ${posted(at, "{}")?}",
+        "too large: ${posted(at, "{\"title\":\"${["long" for _i in 0..40].join("")}\"}")?}",
+        "the program's: ${asked(at, "GET /own")?}",
+        "its bare status: ${asked(at, "GET /bare")?}",
+        "a layer's words: ${asked(at, "GET /pages/none")?}",
+        "a stream: ${asked_h2(at, "/nothing")?}",
+        "well: ${posted(at, "{\"title\":\"a\"}")?}",
+    ]
+    s.stop()
+    let _ = run.await?
+    .Ok(told)
+}
+
+match shown() { .Ok(t) -> t.join("\n"), .Err(e) -> "failed: ${e.describe().message}" }

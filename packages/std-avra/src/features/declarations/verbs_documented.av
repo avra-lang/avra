@@ -1,0 +1,79 @@
+//! WHAT THE LANGUAGE'S OWN TYPES DOCUMENT: `List`, `string` and the rest are declared by no file, and the fns they are given stand in the
+//! prelude's files of verbs, one type a file. So a type is documented where the first of its files stands, by the words that file
+//! opens with, and each of its fns as a reader calls it, its receiver before the dot.
+//!
+//! COST: a file is read once a text, as any other.
+use @std.syntax.{SyntaxHead}
+use avra.{AvraFn_}
+use features.declarations.documented.{
+    AvraDocumented,
+    AvraDocumentedImpl,
+    AvraDocumentedMember,
+    AvraFileDocs,
+    doc_lines,
+    words_opening,
+    node_text,
+}
+use items.{AvraItemKind, AvraSourceFile, statements}
+use names.{language_params}
+use package.{AvraPackage}
+use verbs.{PROPS, STATICS, AvraVerbFile, verb_file}
+
+/// What the file `file` of the prelude `me` documents where it is a file of verbs; none where it is not.
+export fn verbs_documented(me: AvraPackage, file: AvraSourceFile) -> AvraFileDocs? {
+    let verbs? = me.verb_file_of(file) else { return null }
+    let name = verbs.owner.plain() ?? verbs.owner.name()
+    let words = words_opening(me.text(file))
+    AvraFileDocs {
+        words: words,
+        declared: if first_of(me, verbs) == file.path() { [type_documented(name, verbs.owner, words.take_while(it != ""))] } else { [] },
+        impls: [
+            AvraDocumentedImpl {
+                of: name,
+                contract: null,
+                methods: [AvraDocumentedMember {
+                    name: f!.word()?.written() ?? "",
+                    signature: verb_written(f!, name, verbs.kind),
+                    doc: doc_lines(s.tree, s.at),
+                } for s in statements(me.tree(file)) for f in [s.decl()?.fn_()] if f != null],
+            },
+        ],
+    }
+}
+
+/// The path of the file the type of `verbs` is documented in: of those that give it fns, the one that stands highest.
+fn first_of(me: AvraPackage, verbs: AvraVerbFile) -> string? {
+    me
+        .verbs_listed()
+        .filter((p) -> verb_file(p, "").owner == verbs.owner)
+        .min_by((p) -> p.split("/").length)
+}
+
+/// The language's own type `name`, whose constructor is `head`, under the doc `doc`.
+fn type_documented(name: string, head: SyntaxHead, doc: List<string>) -> AvraDocumented {
+    let params = language_params(head) ?? []
+    AvraDocumented {
+        module: "",
+        name: name,
+        kind: AvraItemKind.Type,
+        exported: true,
+        signature: "type ${name}${if params.is_empty() { "" } else { "<${params.join(", ")}>" }}",
+        doc: doc,
+        marks: [],
+        members: [],
+        parts: [],
+    }
+}
+
+/// The verb `f` of the type `name` as a reader calls it: a property as a field, one called on the type's name after it, any other
+/// without the seat its receiver fills.
+fn verb_written(f: AvraFn_, name: string, kind: string) -> string {
+    let called = f.word()?.written() ?? ""
+    let answer = if f.ty() == null { null } else { node_text(f.tree, f.ty()!.at) }
+    if kind == PROPS { return "${called}: ${answer ?? "void"}" }
+    let seats = f
+        .param()
+        .map((p) -> node_text(p.tree, p.at))
+        .drop(if kind == STATICS { 0 } else { 1 })
+    "${if kind == STATICS { "static " } else { "" }}fn ${called}(${seats.join(", ")})${if answer == null { "" } else { " -> ${answer!}" }}"
+}

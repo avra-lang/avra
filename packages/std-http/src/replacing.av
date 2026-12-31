@@ -1,0 +1,72 @@
+//! REPLACE A RUNNING SERVER with a new version and lose no request: a restart, an upgrade, a deploy with no downtime.
+//!
+//! A SERVER TOLD TO STOP, by TERM, INT or HUP, takes no more connections, answers every request already on its way, and `run`
+//! answers behind the last: within `drain`, 30 s unless its `Timing` says otherwise. But a server that binds its own port
+//! closes it as it stops, so who connects before the next one is up is refused.
+//!
+//! SO LET ANOTHER HOLD THE PORT. A service manager binds it once and hands it to each server it starts; `handed` answers that
+//! socket, and `run` serves on it. The port is never closed: who connects between two servers waits in its queue, and the next
+//! one answers. Started by hand the program is handed nothing, and binds its own port as ever.
+//!
+//! ```avra
+//! use @std.errors.{Error}
+//! use @std.http.route.{get}
+//! use @std.http.server.{server}
+//! use @std.net.{Listener, handed}
+//! use @std.process.{Exit, exit}
+//!
+//! server app {
+//!     port: 8080
+//!     get "/health" { _req -> "ok" }
+//! }
+//!
+//! /// Serves on `socket`, or on this program's own port where it was handed none.
+//! fn served(socket: Listener?) {
+//!     let ran = app.run(on: socket)
+//!     if ran is .Err(e) { stopped(e.describe().message) }
+//! }
+//!
+//! fn stopped(why: string) {
+//!     eprintln(why)
+//!     exit(Exit.Code(1))
+//! }
+//!
+//! match handed() {
+//!     .Ok(socket) -> served(socket)
+//!     .Err(e) -> stopped(e.describe().message)
+//! }
+//! ```
+//!
+//! UNDER SYSTEMD it is two files. `/etc/systemd/system/app.socket` holds the port:
+//!
+//! ```
+//! [Socket]
+//! ListenStream=8080
+//!
+//! [Install]
+//! WantedBy=sockets.target
+//! ```
+//!
+//! and `/etc/systemd/system/app.service` runs the program on it, with longer to stop than its `drain`:
+//!
+//! ```
+//! [Unit]
+//! Requires=app.socket
+//! After=app.socket
+//!
+//! [Service]
+//! ExecStart=/srv/app/app
+//! TimeoutStopSec=40
+//! Restart=on-failure
+//!
+//! [Install]
+//! WantedBy=multi-user.target
+//! ```
+//!
+//! `systemctl enable --now app.socket app.service` starts both. To replace the server, put the new program beside the old one
+//! and move it over it, `mv app.new app`, then `systemctl restart app.service`. A request that comes while the old one
+//! finishes waits for the new one, so the slowest request at work is the longest wait. A program run on many cores needs no more
+//! than this: every core serves the one socket.
+//!
+//! IN A CONTAINER, or behind a proxy that starts the new one before it stops the old, each binds its own port and nothing here
+//! is needed: a stop answers what is on its way.

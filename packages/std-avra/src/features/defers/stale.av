@@ -1,0 +1,139 @@
+//! A DEFERRED BODY READS EACH NAME AS IT STOOD AT ITS `defer`, so a write of that name after it, while the body still waits to
+//! run, is one the body never sees: the writer is warned of it. The body runs as the statements it stands among end, so a
+//! write past those is none, and nor is one a loop makes before the `defer` on its next turn: the body ran as this one
+//! ended. What a `Cell` or a `state` holds is asked as the body runs.
+//!
+//! COST: one read of a deferred body's references; only where it reads what may change, one look at each node from the `defer`
+//! to the end of the statements it stands among.
+use @std.syntax.{SyntaxResolved}
+use avra.{
+    AvraAssign,
+    AvraDeferral,
+    parse_avra_rule_id_assign,
+    parse_avra_rule_id_deferral,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_step,
+}
+use called.{AvraTypedFile as CalledFile}
+use feature.{RECEIVER_ROLE}
+use features.defers.voices.{defer_stale}
+use items.{AvraLabel, avra_span}
+use laws.{AvraFault, AvraTypedFile as JudgedFile, warning}
+use layouts.{LANGUAGE_TYPES}
+use lowers.{AvraPrefix, played}
+use names.{AVRA_SCOPING}
+use places_written.{AvraTypedFile as PlacesFile}
+use readings.{AVRA_LOWERING}
+use seats_filled.{AvraAccess, AvraTypedFile as SeatsFile}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// A place the node `at` reads or writes.
+type AvraPlaceMet = { at: int, reach: AvraAccess }
+
+/// Each place the body deferred at `e` of `t` reads that is written after it, before the body runs: said at the read, once a
+/// place.
+@warning(parse_avra_rule_id_deferral)
+fn deferral_stale(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c = AvraDeferral { tree: t.meant.tree, at: e }
+    let work? = c.later()?.at ?? c.body()?.at else { return [] }
+    let reads = t.changing_reads(work)
+    if reads.is_empty() { return [] }
+    let word = if c.failing() == null { "defer" } else { "errdefer" }
+    let writes = t.writes_past(e)
+    [t.stale_read(word, r, w!) for r in reads for w in [writes.find(it.reach.overlaps(r.reach))] if w != null]
+}
+
+impl AvraTypedFile {
+    /// The fault of the read `r` of a body the word `word` defers, which the write `w` comes after.
+    fn stale_read(word: string, r: AvraPlaceMet, w: AvraPlaceMet) -> AvraFault {
+        let read = self.path_text(r.at)
+        let here = AvraLabel {
+            span: avra_span(self.placing()(w.at)),
+            said: "`${read}` is written here, after the `${word}`",
+        }
+        AvraFault { at: r.at, voice: defer_stale(word, read) with { labels: [here] } }
+    }
+
+    /// Each place the deferred body `work` reads of what stands outside it and a write may change, once each.
+    fn changing_reads(work: int) -> List<AvraPlaceMet> {
+        let tree = self.meant.tree
+        let names = [r.reference.at for r in self.read_under(work) if !self.under(work, r.definition) && self.may_change(r)]
+        let selves = tree.subtree(work).filter((n) -> played(tree, AVRA_LOWERING, n, RECEIVER_ROLE))
+        [m! for n in names.concat(selves) for m in [self.place_met(n, work)] if m != null]
+            .distinct_by((m) -> self.path_text(m.at))
+    }
+
+    /// Whether the reference `r` reads a binding a write may change under a body that read it: a `mut` one, no `state`.
+    fn may_change(r: SyntaxResolved) -> bool {
+        match self.held_as(r) {
+            .Written or .Seat -> !self.shares_state(r),
+            .Kept or .Unknown -> false,
+        }
+    }
+
+    /// The place read from the name or the `self` at `n`, inside the node `work`: along each field and element taken from it. None
+    /// where a `state` field stands on the way, whose box is read as the body runs.
+    fn place_met(n: int, work: int) -> AvraPlaceMet? {
+        let p = self.path_from(n, work)
+        if self.shared_along(p) { return null }
+        (0..p.steps.length + 1).find_map(
+            (i) -> self.placed_at(p with { steps: p.steps.take(p.steps.length - i) }),
+        )
+    }
+
+    /// The path that starts at `n` inside the node `work`: `n` alone, where none does.
+    fn path_from(n: int, work: int) -> AvraPrefix {
+        let alone = AvraPrefix { root: n, steps: [] }
+        let around? = self.nearest_around(
+            n,
+            (a) -> self.meant.tree.rule_of(a) == parse_avra_rule_id_postfix,
+        ) else { return alone }
+        let p = self.path_at(around)
+        if self.under(work, around) && self.under(p.root, n) { p } else { alone }
+    }
+
+    /// The place the path `p` reaches, at its last node; none where it reaches none.
+    fn placed_at(p: AvraPrefix) -> AvraPlaceMet? {
+        let reach? = self.reach_of(p) else { return null }
+        AvraPlaceMet { at: p.steps.last() ?? p.root, reach: reach }
+    }
+
+    /// Each write after the `defer` at `e`, up to where the statements it stands among end.
+    fn writes_past(e: int) -> List<AvraPlaceMet> {
+        let tree = self.meant.tree
+        let among = self.nearest_around(e, (n) -> tree.flagged(n, AVRA_SCOPING.rules.scope)) ?? tree
+            .root()
+        [w for n in e + 1..among for w in self.writes_of(n)]
+    }
+
+    /// The places the node `n` is known to write: an assignment's target, what a verb of the language's own writes, and a list, a map or a
+    /// word handed to a seat that writes it. A method or a fn of the program's handed a record writes some of its fields, and which is
+    /// not known here: it is no write told.
+    fn writes_of(n: int) -> List<AvraPlaceMet> {
+        let tree = self.meant.tree
+        let rule = tree.rule_of(n)
+        if rule == parse_avra_rule_id_assign {
+            let a = AvraAssign { tree: tree, at: n }
+            let target? = a.expr()?.at else { return [] }
+            return if a.set() == null { [] } else { self.write_met(target, self.path_at(target)) }
+        }
+        if rule != parse_avra_rule_id_step { return [] }
+        let c = self.call_read(n)
+        let through = if c.member?.declared ?? true { null } else { self.receiver_path(n) }
+        let own = if through == null { [] } else { self.write_met(self.around(n) ?? n, through!) }
+        if !c.seat_writes { return own }
+        own.concat(
+            [w for g in self.fillings(c) if g.writes && self.undivided(g.value) for w in self.write_met(g.value, self.path_at(g.value))],
+        )
+    }
+
+    /// Whether the value at `n` has no fields to tell apart: a list, a map or a word, which a fn that writes it writes as one.
+    fn undivided(n: int) -> bool { LANGUAGE_TYPES.has(self.seen.laying().seen(self.typed.type_at(n)).head()?.plain() ?? "") }
+
+    /// The write along the path `p`, told at the node `at`: none through a `state`, or to what no name holds.
+    fn write_met(at: int, p: AvraPrefix) -> List<AvraPlaceMet> {
+        let reach? = self.reach_of(p) else { return [] }
+        if self.shared_along(p) { [] } else { [AvraPlaceMet { at: at, reach: reach }] }
+    }
+}

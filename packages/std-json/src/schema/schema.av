@@ -1,0 +1,185 @@
+//! `@std.json.schema` — a record's JSON Schema, written where `@json` is: its fields' types, what a field with a default
+//! holds, and what the rules a field wears say of its value. A rule says it of itself (`keyword`), so a rule written
+//! anywhere is told as the ones the standard library has, and one that says nothing leaves the schema as it is.
+use @std.meta.{
+    Annotation,
+    Code,
+    Field,
+    Fn,
+    Kind,
+    MarkArg,
+    Named,
+    Type,
+    as_code,
+    decl,
+    implements,
+    int_node,
+    literal,
+    marks,
+    name,
+}
+use @std.json.{Json, field, parse}
+use @std.text.{admits, parse_int}
+
+/// What a rule tells of the value it passes, as the JSON Schema keyword `word`: the argument of its seat `of`, or `says`
+/// as it stands. A rule that tells several wears one for each:
+///
+///     @keyword("minimum", of: "lo")
+///     @keyword("maximum", of: "hi")
+///     export fn range(v: int, lo: int, hi: int) -> Result<int, string> { … }
+// LICENSED fns.dead_parameter: a mark's fn wears the mark's argument list, which the derive reads
+export fn keyword(_rule: Named, word: string, of: string = "", says: string = "") {}
+
+/// The JSON Schema of a record: an object, its properties, and every
+/// field that is not optional required.
+export fn schema_of(t: Type) -> Code {
+    let props = [quote { field(${literal(f.name)}, ${field_schema(f)}) } for f in t.fields]
+    let required = [quote { Json.Str(${literal(f.name)}) } for f in t.fields if !optional(f.kind)]
+    quote {
+        Json.Obj([
+            field("type", Json.Str("object")),
+            field("properties", Json.Obj([..${props}])),
+            field("required", Json.Arr([..${required}])),
+        ])
+    }
+}
+
+/// The schema of one field: its type's, its rules' keywords, and its default.
+fn field_schema(f: Field) -> Code {
+    kind_schema(f.kind, [k for a in f.annotations for k in told_by(a)], default_of(f))
+}
+
+/// The schema of a value of `kind`, with what its `rules` tell of it and the default it `holds`: a named record by reference, which
+/// nothing is told of. What may be absent holds its default itself, since that may be `null`, and is ruled where present.
+fn kind_schema(kind: Kind, rules: List<Code> = [], holds: List<Code> = []) -> Code {
+    let told = rules.concat(holds)
+    match kind {
+        .Int -> typed("integer", told),
+        .Float -> typed("number", told),
+        .Str -> typed("string", told),
+        .Bool -> typed("boolean", told),
+        .Opt(inner) -> quote { Json.Obj([field("anyOf", Json.Arr([${kind_schema(inner, rules)}, ${typed("null", [])}])), ..${holds}]) },
+        .List(elem) -> typed("array", [quote { field("items", ${kind_schema(elem)}) }].concat(told)),
+        .Map(_, elem) -> typed(
+            "object",
+            [quote { field("additionalProperties", ${kind_schema(elem)}) }].concat(told),
+        ),
+        .Named(n, _) -> if texted(n) { typed("string", told) } else { quote { Json.Obj([field("$ref", Json.Str(${literal("#/components/schemas/" + n)}))]) } },
+        rest -> quote { unwritable() },
+    }
+}
+
+fn typed(word: string, told: List<Code>) -> Code { quote { Json.Obj([field("type", Json.Str(${literal(word)})), ..${told}]) } }
+
+/// What a field left out holds, where its type is one a schema states whole.
+fn default_of(f: Field) -> List<Code> {
+    let held? = f.default else { return [] }
+    let told? = stated(f.kind, held) else { return [] }
+    [quote { field("default", ${told}) }]
+}
+
+/// `v`, a value of `kind`, as JSON, `null` where it may be absent and is: a scalar or a list of text.
+fn stated(kind: Kind, v: Code) -> Code? {
+    match kind {
+        .Int -> quote { Json.Int(${v}) },
+        .Float -> quote { Json.Float(${v}) },
+        .Str -> quote { Json.Str(${v}) },
+        .Bool -> quote { Json.Bool(${v}) },
+        .Opt(inner) -> {
+            let present? = stated(inner, name("held")) else { return null }
+            quote { stated_or_null(${v}, (held: ${inner.spelled()}) -> ${present}) }
+        },
+        .List(elem) -> if elem is .Str { quote { Json.Arr([Json.Str(each) for each in ${v}]) } } else { null },
+        rest -> null,
+    }
+}
+
+/// `v` as `said` writes it, or `null` where it is absent. A schema calls it.
+export fn stated_or_null<T>(v: T?, said: fn(T) -> Json) -> Json {
+    match v { held? -> said(held), null -> Json.Null }
+}
+
+// ── What a rule says ─────────────────────────────────────────────
+
+/// The keywords the rule `a` names says of the value it passes.
+fn told_by(a: Annotation) -> List<Code> {
+    let rule? = decl(a) else { return [] }
+    [k for said in rule.annotations if marks(said, keyword) for k in keyword_told(rule, a, said)]
+}
+
+/// One keyword `said` of `rule`, worn as `a`: none where the seat it reads was left out, or was written as no literal and no name.
+fn keyword_told(rule: Fn, a: Annotation, said: Annotation) -> List<Code> {
+    let word = bare(said.args.first() ?? "")
+    let seat = bare(labelled(said.named, "of") ?? "")
+    if seat.is_empty() {
+        return [
+            quote { field(${literal(word)}, Json.Str(${literal(bare(labelled(said.named, "says") ?? ""))})) },
+        ]
+    }
+    let at = rule.params.find_index(it.name == seat) ?? 0
+    let written? = labelled(a.named, seat) ?? a.args.get(at - 1) else { return [] }
+    let v? = spelled(rule.params[at].kind, written) else { return [] }
+    [quote { field(${literal(word)}, ${v}) }]
+}
+
+fn labelled(named: List<MarkArg>, label: string) -> string? { named.find(it.label == label)?.value }
+
+/// The JSON of an argument of `kind` as it was `written`.
+fn spelled(kind: Kind, written: string) -> Code? {
+    if written == "null" { return null }
+    let v? = value_of(kind, written) else { return null }
+    stated(kind, v)
+}
+
+fn value_of(kind: Kind, written: string) -> Code? {
+    if is_name(written) && !(kind is .Str) { return name(written) }
+    match kind {
+        .Opt(inner) -> value_of(inner, written),
+        .Int -> {
+            let n? = parse_int(written) else { return null }
+            as_code(int_node(n))
+        },
+        .Str -> literal(bare(written)),
+        .List(_) -> {
+            let texts? = texts_in(written) else { return null }
+            quote { [..${[literal(t) for t in texts]}] }
+        },
+        rest -> null,
+    }
+}
+
+/// The texts of a list written as literals, or none where one of them is something else.
+fn texts_in(written: string) -> List<string>? {
+    let read = match parse(written) { .Ok(j) -> j, .Err(_) -> { return null } }
+    let texts = [t for i in read.items() for t in texts_of(i)]
+    if texts.length == read.items().length { texts } else { null }
+}
+
+fn texts_of(j: Json) -> List<string> {
+    let t? = j.text() else { return [] }
+    [t]
+}
+
+/// `written` without the quotes a text is written in.
+fn bare(written: string) -> string {
+    if written.length > 1 && written.starts_with("\"") && written.ends_with("\"") { written.substring(1, written.length - 1) } else { written }
+}
+
+fn is_name(s: string) -> bool {
+    let b = s.bytes()
+    !b.is_empty() && !(b.at(0) >= 48 && b.at(0) <= 57) && b.run(0, name_octets) == b.length
+}
+
+const name_octets: Bytes = admits(is_name_octet)
+
+fn is_name_octet(c: int) -> bool { c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+// ── Kinds ────────────────────────────────────────────────────────
+
+/// Whether a field may be absent. A PROJECTION: only `T?` answers.
+fn optional(k: Kind) -> bool {
+    match k { .Opt(_) -> true, rest -> false }
+}
+
+/// Whether a named type crosses as one string: it implements `@std/text`'s `TextForm`.
+export fn texted(n: string) -> bool { implements(n, "TextForm") }

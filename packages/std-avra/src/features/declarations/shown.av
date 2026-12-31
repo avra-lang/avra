@@ -1,0 +1,77 @@
+//! THE EXAMPLES A PACKAGE'S DOCS SHOW: each program a doc sets between fences, and the outcome its opening fence says it has.
+//! ` ```avra ` builds; ` ```avra answers 5 ` is run too, and prints `5`; ` ```avra refuses member.absent ` is refused for that.
+use @std.engine.encoding.{Encoded}
+use package.{AvraPackage, AvraPart}
+
+/// What a doc says a program it shows comes to.
+@Encoded
+export enum AvraShownOutcome {
+    Builds
+    Answers(text: string)
+    Refuses(kind: string)
+    Unsaid(words: string)
+}
+
+/// A program a doc shows: the file that shows it, the line its fence opens on, what it comes to, and the program.
+@Encoded
+export type AvraShown = { path: string, line: int, outcome: AvraShownOutcome, text: string }
+
+/// What a fence opens a program with, what ends one, and what an outcome begins with.
+const OPENS: string = "```avra"
+const ENDS: string = "```"
+const ANSWERS: string = "answers "
+const REFUSES: string = "refuses "
+
+impl AvraShown {
+    /// Where it is shown.
+    fn address() -> string { "${self.path}:${self.line}" }
+}
+
+/// What the words `said` after a fence's opening say its program comes to.
+fn outcome_of(said: string) -> AvraShownOutcome {
+    let words = said.trim()
+    let answered = words.strip_prefix(ANSWERS)
+    let refused = words.strip_prefix(REFUSES)
+    when {
+        words.is_empty() -> .Builds
+        answered != null -> .Answers(answered!)
+        refused != null -> .Refuses(refused!)
+        _ -> .Unsaid(words)
+    }
+}
+
+/// What a line of a doc says, less its mark; none where `line` is of no doc.
+fn doc_said(line: string) -> string? {
+    let written = line.trim()
+    let said? = written.strip_prefix("///") ?? written.strip_prefix("//!") else { return null }
+    said.strip_prefix(" ") ?? said
+}
+
+/// The programs the docs of `text`, the file at `path`, show, in their order.
+export fn shown_by(path: string, text: string) -> List<AvraShown> {
+    mut out: List<AvraShown> = []
+    mut open: AvraShown? = null
+    for i, line in text.split("\n") {
+        let said = doc_said(line)
+        if open != null {
+            if said == null || said == ENDS {
+                out.push(open!)
+                open = null
+            } else {
+                open = open! with { text: "${open!.text}${said!}\n" }
+            }
+            continue
+        }
+        let words? = said?.strip_prefix(OPENS) else { continue }
+        if !words.is_empty() && !words.starts_with(" ") { continue }
+        open = AvraShown { path: path, line: i + 1, outcome: outcome_of(words), text: "" }
+    }
+    out
+}
+
+impl AvraPackage {
+    /// Every program the docs of this package's sources show, its tests' aside.
+    fn shown() -> List<AvraShown> {
+        self.written_in(AvraPart.Package).flat_map((f) -> shown_by(f.path(), self.text(f)))
+    }
+}

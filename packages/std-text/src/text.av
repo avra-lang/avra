@@ -98,7 +98,7 @@ impl Text {
 
 // ── Parsing ──────────────────────────────────────────────────────
 
-/// The text as an int: `-`? digits, the ceiling on both sides,
+/// Convert a string to an int, or null where it is none. It is `-`? digits, the ceiling on both sides,
 /// nothing else — no leading `+`, no surrounding space, no fraction.
 /// Absent for anything that is not exactly that; the caller trims
 /// and strips a `+` first, since a parser that accepts two spellings
@@ -108,7 +108,7 @@ export fn parse_int(s: string) -> int? {
     avra_str_parsed_int(s)
 }
 
-/// The text as a float: `-`? digits, then `.` digits and an exponent
+/// Convert a string to a float, or null where it is none. It is `-`? digits, then `.` digits and an exponent
 /// (`e`, a sign, digits) each optional. No leading `+`, no space, no
 /// `inf`, `nan` or hex. Absent past the largest float rather than
 /// infinite; a value too small to hold reads as the nearest float.
@@ -121,6 +121,7 @@ export fn parse_float(s: string) -> float? {
 
 // ── Order ───────────────────────────────────────────────────────
 
+/// Compare two strings for sorting.
 /// Byte order on text: true when `a` sorts before `b`.
 export fn text_before(a: string, b: string) -> bool {
     let least = if a.length < b.length { a.length } else { b.length }
@@ -150,6 +151,7 @@ fn word_before(x: int, y: int) -> bool { if (x ^ y) < 0 { y < 0 } else { x < y }
 
 // ── Shaping ─────────────────────────────────────────────────────
 
+/// Repeat a string.
 /// `s` written `n` times; nothing for `n` at or below zero.
 export fn repeat(s: string, n: int) -> string {
     mut out = builder()
@@ -161,17 +163,20 @@ export fn repeat(s: string, n: int) -> string {
     out.built()
 }
 
+/// Pad a string with spaces on the right.
 /// `s` followed by spaces up to `width` cells — as it is when already
 /// that wide.
 export fn pad_right(s: string, width: int) -> string {
     s + repeat(" ", width - cells(s))
 }
 
+/// Pad a string with spaces on the left.
 /// Spaces then `s`, `width` cells in all.
 export fn pad_left(s: string, width: int) -> string {
     repeat(" ", width - cells(s)) + s
 }
 
+/// Split text into lines.
 /// The rows of a text: split at newlines, a final newline closing
 /// the last row rather than opening an empty one; "" has none.
 export fn lines(s: string) -> List<string> {
@@ -213,11 +218,13 @@ impl LineStarts {
     fn breaks_between(from: int, to: int) -> int { self.line_of(to) - self.line_of(from) }
 }
 
+/// Indent text.
 /// Every row set in by `n` spaces.
 export fn indent(s: string, n: int) -> string {
     [repeat(" ", n) + l for l in lines(s)].join("\n")
 }
 
+/// Check if a string is blank.
 /// Nothing but spaces, tabs, carriage returns and newlines — or
 /// nothing at all.
 export fn is_blank(s: string) -> bool {
@@ -271,11 +278,13 @@ export fn codepoints(s: string) -> List<int> {
     [st.code for st in steps(s)]
 }
 
+/// The characters of a string.
 /// Each code point as its own text.
 export fn chars(s: string) -> List<string> {
     [s.substring(st.at, st.at + st.width) for st in steps(s)]
 }
 
+/// Count the characters of a string.
 /// Characters, counted without a step each: an ASCII run is its own
 /// length, and anything else is walked by its lead bytes.
 export fn codepoint_count(s: string) -> int {
@@ -377,15 +386,34 @@ fn lead_mark(width: int) -> int {
 /// the case a protocol's words ignore, never a language's.
 export fn ascii_lowered(b: Bytes) -> Bytes { [ascii_folded(b.at(i)) for i in 0..b.length].bytes()! }
 
-/// `s` ASCII-lowercased; every non-ASCII character as is.
+/// Convert a string to lower case.
+/// `s` in lower case, its ASCII letters alone: `A`–`Z` become `a`–`z`, and every other character stays as it is.
 export fn ascii_lower(s: string) -> string { ascii_lowered(s.bytes()).text()! }
+
+/// `s` in upper case (uppercase, all capitals), its ASCII letters alone: `a`–`z` become `A`–`Z`.
+///
+/// ```avra
+/// use @std.text.{ascii_upper}
+///
+/// println(ascii_upper("total: 3 café"))
+/// ```
+///
+/// Every other character stays as it is, a letter of another alphabet too: that prints `TOTAL: 3 CAFé`. For the first
+/// letter alone, `capitalized`; for lower case, `ascii_lower`.
+export fn ascii_upper(s: string) -> string {
+    let b = s.bytes()
+    [ascii_raised(b.at(i)) for i in 0..b.length].bytes()!.text()!
+}
+
+/// Octet `c` ASCII-uppercased.
+fn ascii_raised(c: int) -> int { if c >= 97 && c <= 122 { c - 32 } else { c } }
 
 /// `s` with its first character ASCII-raised (`a`–`z` to `A`–`Z`); every other character, and a non-ASCII first one,
 /// as is.
 export fn capitalized(s: string) -> string {
     let b = s.bytes()
-    if b.is_empty() || b.at(0) < 97 || b.at(0) > 122 { return s }
-    "${from_codepoint(b.at(0) - 32)}${s.substring(1, s.length)}"
+    if b.is_empty() || ascii_raised(b.at(0)) == b.at(0) { return s }
+    "${from_codepoint(ascii_raised(b.at(0)))}${s.substring(1, s.length)}"
 }
 
 /// Octet `c` ASCII-lowercased.
@@ -393,19 +421,21 @@ export fn ascii_folded(c: int) -> int { if c >= 65 && c <= 90 { c + 32 } else { 
 
 // ── Base64 ──────────────────────────────────────────────────────
 
-/// The octets in RFC 4648's base64, padded with `=`.
+/// The octets encoded in base64 (RFC 4648), padded with `=`.
 export fn base64(b: Bytes) -> string { encoded64(b, standard_alphabet, true) }
 
 /// The octets in RFC 4648's URL-safe base64 — `-` and `_`, unpadded —
 /// the form a cookie, a URL and a token carry.
 export fn base64url(b: Bytes) -> string { encoded64(b, url_alphabet, false) }
 
+/// Decode base64 text to its bytes.
 /// Padded base64 read back, absent for anything `base64` would not
 /// have written: a wrong length or padding, a character outside the
 /// alphabet, or bits past the last octet that are not zero — so one
 /// value has exactly one spelling.
 export fn from_base64(s: string) -> Bytes? { decoded64(s.bytes(), false, true) }
 
+/// Decode URL-safe base64 text to its bytes.
 /// Unpadded URL-safe base64 read back, as strictly.
 export fn from_base64url(s: string) -> Bytes? { decoded64(s.bytes(), true, false) }
 
@@ -499,6 +529,7 @@ export const hex_digits: string = "0123456789abcdef"
 /// encode reads its pair instead of building two digits and joining them.
 const hex_pairs: List<Bytes> = [hex_pair(v).bytes() for v in 0..256]
 
+/// The octets encoded in hex, two digits each.
 export fn hex(b: Bytes) -> string { [hex_pairs[b.at(i)] for i in 0..b.length].bytes().text() ?? "" }
 
 fn hex_pair(v: int) -> string { "${hex_digit(v >> 4)}${hex_digit(v & 15)}" }
@@ -515,6 +546,7 @@ fn hex_nibble(c: int) -> int {
     }
 }
 
+/// Decode hex text to its bytes.
 /// `hex` read back, its digits in either case; absent for text that is not whole pairs of digits.
 export fn unhex(s: string) -> Bytes? {
     if s.length % 2 != 0 { return null }

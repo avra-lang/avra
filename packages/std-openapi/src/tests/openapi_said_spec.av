@@ -1,0 +1,99 @@
+// What a document says of an operation: a hole by the type the router reads it as, a query's fields each with its rules, the
+// status it answers and the others it may, and who it lets in.
+use @std.http.route.{get, post, router}
+use @std.http_message.message.{Method}
+use @std.json.{Json, to_text}
+use @std.json.codec.{json}
+use @std.openapi.{Answer, Api, Credential, Operation, Scheme, described, openapi, operations}
+use @std.time.{Time}
+use @std.validate.{Decode, length, one_of, range}
+
+@json
+@derive(Decode)
+type Page = {
+    @range(1, 100) limit: int = 20,
+    @one_of(["new", "old"]) order: string,
+    tag: string?,
+}
+
+@json
+type Todo = { title: string }
+
+router doors {
+    get "/todos/{id: int}" { req -> "todo ${req.params.id}" }
+    get "/on/{day: Time}/{who}" { _req -> "ok" }
+    get "/files/{path...}" { _req -> "ok" }
+    post "/todos" { _req -> "made" }
+}
+
+fn said() -> Json {
+    let listed = Operation {
+        method: Method.Get,
+        pattern: "/todos/{id: int}",
+        query: Page.json_schema(),
+        security: ["session", "robot"],
+    }
+    let made = Operation {
+        method: Method.Post,
+        pattern: "/todos",
+        body: Todo.json_schema(),
+        status: 201,
+        answers: Todo.json_schema(),
+        others: [Answer { status: 409, says: "a todo of that title stands" }, Answer { status: 422 }],
+    }
+    openapi(
+        Api {
+            title: "t",
+            version: "1",
+            operations: described(described(operations(doors.routes()), listed), made),
+            schemes: [
+                Scheme { name: "session", by: Credential.Cookie("sid") },
+                Scheme { name: "robot", by: Credential.Bearer },
+                Scheme { name: "key", by: Credential.Header("x-key") },
+                Scheme { name: "old", by: Credential.Basic },
+            ],
+        },
+    )
+}
+
+fn operation(path: string, method: string) -> Json { said().member("paths").member(path).member(method) }
+
+fn parameters(path: string) -> List<string> { [to_text(p) for p in operation(path, "get").member("parameters").items()] }
+
+spec "std/openapi — what an operation says" {
+    given "a hole" {
+        then "of a type is named by its name, as that type" {
+            parameters("/todos/{id}")[0] == "{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\"}}"
+        }
+        then "of the program's own type is the text it crosses as, and so is one of none" {
+            [p.split("\"schema\":")[1] for p in parameters("/on/{day}/{who}")] == ["{\"type\":\"string\"}}", "{\"type\":\"string\"}}"]
+        }
+        then "no path is written with a type or a mark" {
+            said().member("paths").keys() == ["/todos/{id}", "/on/{day}/{who}", "/files/{path}", "/todos"]
+        }
+    }
+    given "a query read as a record" {
+        then "a field with a default is not owed, and its rules are said" {
+            parameters("/todos/{id}")[1] == "{\"name\":\"limit\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20}}"
+        }
+        then "a field with none is" {
+            parameters("/todos/{id}")[2] == "{\"name\":\"order\",\"in\":\"query\",\"required\":true,\"schema\":{\"type\":\"string\",\"enum\":[\"new\",\"old\"]}}"
+        }
+        then "one that may be absent is not" { parameters("/todos/{id}")[3].contains("\"required\":false") }
+    }
+    given "the answers" {
+        then "the status it answers, then each other, by its own words or its status's" {
+            let r = operation("/todos", "post").member("responses")
+            r.keys() == ["201", "409", "422"] &&
+                [a.value.member("description").text() for a in r.fields()] == ["Created", "a todo of that title stands", "Unprocessable Content"]
+        }
+        then "a described operation says nothing of 200" { !to_text(operation("/todos", "post")).contains("\"200\"") }
+    }
+    given "who is let in" {
+        then "any one of the schemes it names" { to_text(operation("/todos/{id}", "get").member("security")) == "[{\"session\":[]},{\"robot\":[]}]" }
+        then "an operation that names none says nothing" { operation("/todos", "post").get("security") == null }
+        then "each scheme as OpenAPI writes it" {
+            to_text(said().member("components").member("securitySchemes")) == "{\"session\":{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":\"sid\"},\"robot\":{\"type\":\"http\",\"scheme\":\"bearer\"},\"key\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"x-key\"},\"old\":{\"type\":\"http\",\"scheme\":\"basic\"}}"
+        }
+    }
+}

@@ -15,6 +15,7 @@ use features.declarations.documented.{
     AvraFileDocs,
     AvraPackage as DocumentedPackage,
 }
+use @std.text.{ascii_lower, capitalized}
 use items.{AvraPackageFile, AvraSourceFile}
 use features.declarations.bringing.{std_carried}
 use package.{AvraPackage, AvraPart, STD_PREFIX}
@@ -70,7 +71,7 @@ export fn docs_names(looked: AvraDocsLooked) -> EngineKeyedLists<
 
 /// Each name the packages `looked` export, once.
 @question
-fn docs_exported(looked: AvraDocsLooked) -> List<string> {
+export fn docs_exported(looked: AvraDocsLooked) -> List<string> {
     looked.files().flat_map((f) -> docs_in(f).declared.filter(it.exported).map(it.name)).distinct()
 }
 
@@ -116,13 +117,7 @@ impl AvraDocsLooked {
 
     /// Each file of them, their tests aside.
     fn files() -> List<AvraPackageFile> {
-        self
-            .packages()
-            .flat_map(
-                (p) -> AvraPackage { name: p }
-                    .written_in(AvraPart.Package)
-                    .map((f) -> AvraPackageFile { package: p, file: f }),
-            )
+        [AvraPackageFile { package: p, file: f } for p in self.packages() for f in AvraPackage { name: p }.docs_files()]
     }
 }
 
@@ -139,6 +134,24 @@ export type AvraDocsTold = {
 
 /// A member told: what holds it, and it.
 export type AvraDocsMember = { of: AvraDocsTold, member: AvraDocumentedMember }
+
+/// What words find: a declaration, a fn a type is given, or a part of a page of the guide, by its words.
+export enum AvraDocsWorded {
+    Declared(told: AvraDocsTold)
+    Held(member: AvraDocsMember)
+    Part(package: AvraPackageName, page: string, words: List<string>)
+}
+
+impl AvraDocsWorded {
+    /// Where it is found, its name last.
+    fn address() -> string {
+        match self {
+            .Declared(t) -> t.address(),
+            .Held(m) -> m.address(),
+            .Part(package, page, _) -> "${package}.${page}",
+        }
+    }
+}
 
 /// A file of a module told: its path, and what it documents.
 export type AvraDocsFile = { path: string, docs: AvraFileDocs }
@@ -165,7 +178,7 @@ export enum AvraDocsFound {
     /// A declaration is called as the address begins, and holds nothing named `member`: what it does hold.
     Lacking(owner: string, member: string, holds: List<string>)
     /// Nothing is called so: the names spelled like it, and the declarations its words stand in.
-    Unknown(like: List<string>, worded: List<AvraDocsTold>)
+    Unknown(like: List<string>, worded: List<AvraDocsWorded>)
 }
 
 /// How many names spelled like one that is not are told.
@@ -213,8 +226,11 @@ impl AvraDocsShelf {
         let module = if home == null { null } else { docs_module(home!, path) }
         if module != null || !named.is_empty() {
             return AvraDocsFound.Here(
-                named,
-                [t.address() for t in tellings.drop(1).flatten() if t.package != named[0].package],
+                named.map((t) -> if self.outside(t.package) { t } else { t.with_made() }),
+                [t.address() for t in tellings.drop(1).flatten() if t.package != named[0].package]
+                    .concat(
+                        looked.flat_map((ps) -> self.named(ps, other_case(path))).map(it.address()),
+                    ),
                 if module == null || module!.told_by(named) { null } else { module },
             )
         }
@@ -227,12 +243,14 @@ impl AvraDocsShelf {
         let owner = words.take(words.length - 1).join(".")
         let owners = looked.map((ps) -> self.named(ps, owner)).filter(!it.is_empty())
         if owners.is_empty() { return AvraDocsFound.Unknown(self.like(looked, member), self.worded(path)) }
-        let held = owners.map((ts) -> ts.flat_map(it.held(member))).find(!it.is_empty())
+        let held = owners.map((ts) -> ts.flat_map(it.held(member))).find(!it.is_empty()) ?? owners
+            .map((ts) -> ts.flat_map(it.with_made().held(member)))
+            .find(!it.is_empty())
         if held != null { return AvraDocsFound.Members(held!) }
         AvraDocsFound.Lacking(
             owners[0][0].declared.name,
             member,
-            owners[0].flat_map(it.members()).map(it.name).distinct(),
+            owners[0].flat_map(it.with_made().members()).map(it.name).distinct(),
         )
     }
 
@@ -279,6 +297,11 @@ impl AvraDocsShelf {
     }
 }
 
+impl AvraDocsMember {
+    /// Where what holds it is found, then its name.
+    fn address() -> string { "${self.of.address()}.${self.member.name}" }
+}
+
 impl AvraDocsTold {
     /// Whether `path` names it: its module and its name, its file's own name between them or not, from any of them on.
     fn called(path: string) -> bool {
@@ -291,11 +314,47 @@ impl AvraDocsTold {
     /// Where a `use` from another package finds it, its name last.
     fn address() -> string { "${self.package}.${self.declared.address()}" }
 
+    /// It, with what the generators its file names make of it too: worked out where a member is asked for that no file writes, and for
+    /// the page of what is one's own.
+    fn with_made() -> AvraDocsTold {
+        let me = AvraPackage { name: self.package }
+        let made = me
+            .made_companions(self.file)
+            .flat_map((f) -> made_plain(me, f))
+            .filter(it.of == self.declared.name)
+        self with { impls: self.impls.concat(made) }
+    }
+
     /// Each member of it: one it holds, one written in it, or one an `impl` gives it.
     fn members() -> List<AvraDocumentedMember> { self.declared.members.concat(self.declared.parts).concat(self.impls.flat_map(it.methods)) }
 
     /// Each member of it named `name`.
     fn held(name: string) -> List<AvraDocsMember> { [AvraDocsMember { of: self, member: m } for m in self.members() if m.name == name] }
+}
+
+/// What the made file `file` of `me` gives, each name its maker brought in from its own file spelled as that file has it.
+fn made_plain(me: AvraPackage, file: AvraSourceFile) -> List<AvraDocumentedImpl> {
+    let brought = me
+        .expansions_lent(file)
+        .filter_map(it.import)
+        .flat_map(it.renamed.entries())
+        .filter(it.key.contains(COMPANIONS))
+    let plain = (s: string) -> brought.fold(s, (out, b) -> out.replace(b.key, b.value))
+    me
+        .documented(file)
+        .impls
+        .map((i) -> i with { methods: i.methods.map((m) -> m with { signature: plain(m.signature) }) })
+}
+
+/// What stands in a name a companion spells, and in none a writer does.
+const COMPANIONS: string = "$"
+
+/// `path`, its last name begun with a small letter where it has a great one, and with a great one where it has a small: `Range` beside `range`.
+fn other_case(path: string) -> string {
+    let at = path.length - path.split(".").last()!.length
+    let first = path.substring(at, at + 1)
+    let other = if ascii_lower(first) == first { capitalized(first) } else { ascii_lower(first) }
+    "${path.substring(0, at)}${other}${path.substring(at + 1, path.length)}"
 }
 
 /// What of `path` stands under `head`: nothing left where it is `head` itself; none where it is no part of it.
@@ -325,7 +384,7 @@ export fn docs_module(package: AvraPackageName, path: string) -> AvraDocsModule?
 /// Every file of the package `package`, told, its tests aside.
 export fn docs_package(package: AvraPackageName) -> List<AvraDocsFile> {
     let me = AvraPackage { name: package }
-    me.written_in(AvraPart.Package).map((f) -> file_told(me, f))
+    me.docs_files().map((f) -> file_told(me, f))
 }
 
 fn file_told(me: AvraPackage, file: AvraSourceFile) -> AvraDocsFile { AvraDocsFile { path: file.path(), docs: me.documented(file) } }

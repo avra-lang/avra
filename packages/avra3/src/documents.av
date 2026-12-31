@@ -8,6 +8,7 @@ use @std.avra.features.declarations.docs_found.{
     AvraDocsModule,
     AvraDocsShelf,
     AvraDocsTold,
+    AvraDocsWorded,
     docs_package,
 }
 use @std.avra.features.declarations.documented.{
@@ -25,6 +26,7 @@ use @std.avra.features.manifest.shape.{
     AvraManifestRow,
     AvraManifestSection,
 }
+use @std.avra.homes.{PRELUDE}
 use @std.avra.package.{AvraPackage}
 use @std.avra.package_names.{AvraPackageName}
 use @std.avra.spelling.{named_few, nearest_first, slips_of}
@@ -61,16 +63,7 @@ export fn found_told(asked: string, found: AvraDocsFound, shelf: AvraDocsShelf) 
                 .concat(if module == null { [] } else { module_told(module!) }),
         ),
         .Members([one]) -> .Ok(member_page(one)),
-        .Members(found) -> .Ok(
-            ["`${asked}` is a member of:", ""].concat(
-                found.map(
-                    (m) -> lined(
-                        "- ${m.of.address()}: ${m.member.signature}",
-                        first_said(m.member.doc),
-                    ),
-                ),
-            ),
-        ),
+        .Members(found) -> .Ok(["`${asked}` is a member of:", ""].concat(found.map(held_line))),
         .Lacking(owner, member, holds) -> .Err(lacking_told(owner, member, nearest_first(member, holds))),
         .Unknown(like, worded) -> {
             let near = like
@@ -93,7 +86,23 @@ export fn found_told(asked: string, found: AvraDocsFound, shelf: AvraDocsShelf) 
 }
 
 /// One found by its words: its address, how it is written, and what its doc says first.
-fn worded_told(t: AvraDocsTold) -> string { lined("- ${t.address()}: ${written_short(t.declared)}", first_said(t.declared.doc)) }
+fn worded_told(w: AvraDocsWorded) -> string {
+    match w {
+        .Declared(t) -> lined("- ${t.address()}: ${written_short(t.declared)}", first_said(t.declared.doc)),
+        .Held(m) -> held_line(m),
+        .Part(_, _, words) -> {
+            let said = words.take_while(it != "")
+            let heading = first_said(said)
+            lined(
+                "- ${w.address()}: ${heading}",
+                said.join(" ").substring(heading.length, said.join(" ").length).trim(),
+            )
+        },
+    }
+}
+
+/// The member `m` on one line, under what holds it.
+fn held_line(m: AvraDocsMember) -> string { lined("- ${m.address()}: ${m.member.signature}", first_said(m.member.doc)) }
 
 /// What is said where `owner` holds no `member`: what it does, `holds`, the nearest first.
 fn lacking_told(owner: string, member: string, holds: List<string>) -> string {
@@ -189,7 +198,7 @@ fn lined(head: string, says: string) -> string {
 /// A declaration: the line that brings it to the package `own`, how it is written, with what it holds; its doc; and the fns it is given.
 fn declaration_told(t: AvraDocsTold, own: AvraPackageName?) -> List<string> {
     let d = t.declared
-    let brought = if d.exported { ["use ${home_of(t, own)}.{${d.name}}", ""] } else { [] }
+    let brought = if d.exported && t.package != PRELUDE { ["use ${home_of(t, own)}.{${d.name}}", ""] } else { [] }
     let body = if d.members.is_empty() { [d.signature] } else { ["${d.signature} {"].concat(d.members.flat_map((m) -> member_told(m, "    "))).concat(["}"]) }
     ["# ${d.name}", ""]
         .concat(coded(brought.concat(d.marks).concat(body)))
@@ -370,7 +379,18 @@ export fn found_json(found: AvraDocsFound) -> string {
                     .concat(if module == null { [] } else { files_json(module!.package, module!.files) }),
                 .Members(found) -> found.map(member_json),
                 .Lacking(_, _, _) -> [],
-                .Unknown(_, worded) -> worded.map(told_json),
+                .Unknown(_, worded) -> worded.map(
+                    (w) -> match w {
+                        .Declared(t) -> told_json(t),
+                        .Held(m) -> member_json(m),
+                        .Part(_, _, words) -> Json.Obj(
+                            [
+                                field("address", Json.Str(w.address())),
+                                field("prose_lines", Json.Arr(words.map((l) -> Json.Str(l)))),
+                            ],
+                        ),
+                    },
+                ),
             },
         ),
     )

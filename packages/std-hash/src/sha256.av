@@ -1,0 +1,223 @@
+//! SHA-256 (FIPS 180-4), for what others name by it: a download's checksum, a lock file, a signed request. What only
+//! this program reads is named by `blake3`, which is many times faster.
+use @std.meta.{sealed}
+use @std.text.{hex}
+
+/// The SHA-256 checksum of `b`: 32 octets. Text goes in by its octets, `sha256("abc".bytes())`; what is too large to
+/// hold at once goes in part by part, by `sha256_hasher`.
+///
+/// No way to keep a password: `@std/password` is.
+export fn sha256(b: Bytes) -> Bytes { sha256_hasher().update(b).digest() }
+
+/// The SHA-256 checksum of `b` as 64 lowercase hex characters, as `sha256sum` and `openssl dgst` write it.
+///
+/// ```avra
+/// use @std.hash.{sha256_hex}
+///
+/// println(sha256_hex("abc".bytes()))
+/// ```
+export fn sha256_hex(b: Bytes) -> string { hex(sha256(b)) }
+
+/// A SHA-256 begun, nothing seen yet: `sha256_hasher().update(a).update(b).digest()` is `sha256` of `a` then `b`.
+export fn sha256_hasher() -> Sha256Hasher { Sha256Hasher { state: STARTED, seen: 0, rest: "".bytes() } }
+
+/// What a SHA-256 has seen so far. A value: `update` answers a new one and leaves the old standing.
+@sealed
+export type Sha256Hasher = {
+    // the eight words the whole blocks came to
+    state: List<int>,
+    // the octets seen, those of `rest` among them
+    seen: int,
+    // what came after the last whole block: fewer octets than one
+    rest: Bytes,
+}
+
+impl Sha256Hasher {
+    /// The hasher that has also seen `b`.
+    fn update(b: Bytes) -> Sha256Hasher {
+        let seen = self.seen + b.length
+        let short = if self.rest.is_empty() { 0 } else { BLOCK - self.rest.length }
+        if b.length < short { return Sha256Hasher { state: self.state, seen: seen, rest: self.rest.concat(b) } }
+        let state = if short == 0 { self.state } else { blocks(self.state, self.rest.concat(b.slice(0, short)), 0, BLOCK) }
+        let whole = b.length - (b.length - short) % BLOCK
+        Sha256Hasher { state: blocks(state, b, short, whole), seen: seen, rest: b.slice(whole, b.length) }
+    }
+
+    /// The checksum of everything seen: 32 octets. The hasher stands, and more input may follow.
+    fn digest() -> Bytes {
+        let last = self.rest.concat(ending(self.seen))
+        let state = blocks(self.state, last, 0, last.length)
+        [(state[i >> 2] >> (24 - 8 * (i & 3))) & 255 for i in 0..DIGEST_LEN].bytes()!
+    }
+
+    /// `digest`, as 64 lowercase hex characters.
+    fn digest_hex() -> string { hex(self.digest()) }
+}
+
+/// What ends an input of `seen` octets: a bit set, zeros to eight octets short of a whole block, and its length in bits.
+fn ending(seen: int) -> Bytes {
+    let zeros = (119 - seen % BLOCK) % BLOCK
+    let bits = seen * 8
+    [128]
+        .concat([0 for _i in 0..zeros])
+        .concat([(bits >> (56 - 8 * i)) & 255 for i in 0..8])
+        .bytes()!
+}
+
+/// `state` once it has seen the whole blocks of `b` from `from` to `end`.
+fn blocks(state: List<int>, b: Bytes, from: int, end: int) -> List<int> {
+    mut h0 = state[0]
+    mut h1 = state[1]
+    mut h2 = state[2]
+    mut h3 = state[3]
+    mut h4 = state[4]
+    mut h5 = state[5]
+    mut h6 = state[6]
+    mut h7 = state[7]
+    // the word of each round: the block's sixteen, then each made of four before it
+    mut w = [0 for _i in 0..ROUNDS.length]
+    mut at = from
+    while at < end {
+        for i in 0..16 { w[i] = word_at(b, at + 4 * i) }
+        for i in 16..ROUNDS.length {
+            w[i] = (w[i - 16] +
+                spread(w[i - 15], 7, 18, 3) +
+                w[i - 7] +
+                spread(w[i - 2], 17, 19, 10)) & WORD
+        }
+        mut a = h0
+        mut b1 = h1
+        mut c = h2
+        mut d = h3
+        mut e = h4
+        mut f = h5
+        mut g = h6
+        mut h = h7
+        for i in 0..ROUNDS.length {
+            let t = h + turned(e, 6, 11, 25) + (g ^ (e & (f ^ g))) + ROUNDS[i] + w[i]
+            let u = turned(a, 2, 13, 22) + ((a & b1) | (c & (a | b1)))
+            h = g
+            g = f
+            f = e
+            e = (d + t) & WORD
+            d = c
+            c = b1
+            b1 = a
+            a = (t + u) & WORD
+        }
+        h0 = (h0 + a) & WORD
+        h1 = (h1 + b1) & WORD
+        h2 = (h2 + c) & WORD
+        h3 = (h3 + d) & WORD
+        h4 = (h4 + e) & WORD
+        h5 = (h5 + f) & WORD
+        h6 = (h6 + g) & WORD
+        h7 = (h7 + h) & WORD
+        at = at + BLOCK
+    }
+    [h0, h1, h2, h3, h4, h5, h6, h7]
+}
+
+/// The four octets of `b` at `at` as one word, the first its highest.
+fn word_at(b: Bytes, at: int) -> int { (b.at(at) << 24) | (b.at(at + 1) << 16) | (b.at(at + 2) << 8) | b.at(at + 3) }
+
+/// The word `x` twice over, side by side: shifted right by up to 32 bits, its low word is `x` turned by as many.
+fn doubled(x: int) -> int { x | (x << 32) }
+
+/// Σ of FIPS 180-4: `x` turned right by each of three.
+fn turned(x: int, i: int, j: int, k: int) -> int {
+    let d = doubled(x)
+    ((d >> i) ^ (d >> j) ^ (d >> k)) & WORD
+}
+
+/// σ of FIPS 180-4: `x` turned right by each of two, and shifted by the third.
+fn spread(x: int, i: int, j: int, off: int) -> int {
+    let d = doubled(x)
+    (((d >> i) ^ (d >> j)) & WORD) ^ (x >> off)
+}
+
+/// The octets of one block.
+const BLOCK: int = 64
+
+/// The bits of one word.
+const WORD: int = 4294967295
+
+/// The words a digest starts from: the fractions of the square roots of the first eight primes.
+const STARTED: List<int> = [
+    1779033703,
+    3144134277,
+    1013904242,
+    2773480762,
+    1359893119,
+    2600822924,
+    528734635,
+    1541459225,
+]
+
+/// The word each round adds: the fractions of the cube roots of the first sixty-four primes.
+const ROUNDS: List<int> = [
+    1116352408,
+    1899447441,
+    3049323471,
+    3921009573,
+    961987163,
+    1508970993,
+    2453635748,
+    2870763221,
+    3624381080,
+    310598401,
+    607225278,
+    1426881987,
+    1925078388,
+    2162078206,
+    2614888103,
+    3248222580,
+    3835390401,
+    4022224774,
+    264347078,
+    604807628,
+    770255983,
+    1249150122,
+    1555081692,
+    1996064986,
+    2554220882,
+    2821834349,
+    2952996808,
+    3210313671,
+    3336571891,
+    3584528711,
+    113926993,
+    338241895,
+    666307205,
+    773529912,
+    1294757372,
+    1396182291,
+    1695183700,
+    1986661051,
+    2177026350,
+    2456956037,
+    2730485921,
+    2820302411,
+    3259730800,
+    3345764771,
+    3516065817,
+    3600352804,
+    4094571909,
+    275423344,
+    430227734,
+    506948616,
+    659060556,
+    883997877,
+    958139571,
+    1322822218,
+    1537002063,
+    1747873779,
+    1955562222,
+    2024104815,
+    2227730452,
+    2361852424,
+    2428436474,
+    2756734187,
+    3204031479,
+    3329325298,
+]
