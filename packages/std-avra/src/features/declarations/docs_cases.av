@@ -1,0 +1,216 @@
+//! THE CASE THAT SHOWS A NAME USED: the shortest its package's specs hold, for a page whose doc shows no program. A case is one where it
+//! stands alone, every name it reads its own or one a reader may bring in too, so nothing beside it has to be read; and where it is about the name:
+//! a title says so, the case's or its file's, or what it judges begins by it. One about something else shows nothing, and is not shown.
+//!
+//! A RELEASE HOLDS NO SPECS, so what the docs show of them is written before they are left out, a file a package (`CASES`), and read where no
+//! spec stands. It holds the case shown of each name whose doc shows none, and no other.
+//!
+//! COST: asked by the page of a name, of that name's package alone: a check and a build ask nothing of it. A file of specs is read once a text.
+use @std.engine.encoding.{Encoded}
+use @std.engine.files.{file_text}
+use @std.engine.marks.{by_key, question}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists}
+use @std.json.codec.{json}
+use @std.syntax.{SyntaxKind, SyntaxTree, kind_set}
+use avra.{
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_spec_,
+    parse_avra_rule_id_str,
+    parse_avra_rule_id_then_,
+    parsed_with,
+}
+use @std.path.{stem_of}
+use features.declarations.docs_found.{AvraDocsLooked, docs_exported, docs_in, docs_names}
+use features.declarations.documented.{AvraDocumented}
+use features.declarations.shown.{OPENS}
+use homes.{PRELUDE}
+use imports.{in_tests, is_spec}
+use items.{AvraPackageFile, AvraSurface, TEST}
+use names.{names_in, undefined_of}
+use package.{AvraPackage, AvraPart}
+use package_names.{AvraPackageName}
+
+/// The file of a package a release holds in place of its specs.
+export const CASES: string = "cases.json"
+
+/// The most lines of a case a page shows.
+const LINES: int = 12
+
+/// How many names a case brings in beside the one it shows, at most.
+const OTHERS: int = 1
+
+/// A case that shows a name used: the name's address in its package, each `use` it needs, and its lines as its spec writes them.
+@Encoded
+@json
+export type AvraDocsCase = { of: string, uses: List<string>, lines: List<string> }
+
+/// The cases a package's docs show, as a release holds them.
+@json
+export type AvraDocsCases = { cases: List<AvraDocsCase> }
+
+impl AvraDocsCase {
+    /// How much there is of it to read.
+    fn length() -> int { self.lines.map(it.length).sum() }
+}
+
+/// The shortest case of the file of specs `at` for each name of its package it shows used, by the name's address.
+@question
+@by_key
+export fn docs_cases_in(at: AvraPackageFile) -> Map<string, List<AvraDocsCase>> {
+    let me = AvraPackage { name: at.package }
+    let words = me.words(at.file)
+    let head = AvraSurface { faces: me.head(at.file), torn: false }
+    let lent = AvraPackage { name: TEST }
+        .passed_on()
+        .concat(docs_exported(AvraDocsLooked.One(PRELUDE)))
+    let tree = me.tree(at.file)
+    let groups = tree.enclosing(kind_set([parse_avra_rule_id_spec_]))
+    let stem = stem_of(at.file.path()).split("_")
+    [Entry { key: c.of, value: c } for e in 0..tree.count() if tree.rule_of(e) == parse_avra_rule_id_then_ for titles in [names_in(title_of(tree, groups[e])).concat(names_in(title_of(tree, e)))] for c in shown_used(
+        at.package,
+        lines_at(tree, e),
+        words,
+        head,
+        lent,
+        (n) -> titles.contains(n) || holds_run(stem, n.split("_")),
+    )]
+        .grouped_by(it.key)
+        .map_values((all) -> [all.map(it.value).min_by(it.length())!])
+}
+
+/// The lines of the node `e` of `tree`, less the margin its last stands at.
+fn lines_at(tree: SyntaxTree, e: int) -> List<string> {
+    let span? = tree.span_of(e) else { return [] }
+    let lines = tree.text.substring(span.from, span.to).split("\n")
+    let closed = lines.last() ?? ""
+    let margin = closed.substring(0, closed.length - closed.trim().length)
+    lines.map((l) -> l.strip_prefix(margin) ?? l)
+}
+
+/// The case written `lines`, once for each name of `package` it is about, `titled` in a title over it or first in what it judges: none
+/// where it does not stand alone, a name it reads being neither `lent` to every spec, nor brought by an import of `head`, its file's, that a reader may write too.
+fn shown_used(
+    package: AvraPackageName,
+    lines: List<string>,
+    words: List<string>,
+    head: AvraSurface,
+    lent: List<string>,
+    titled: fn(string) -> bool,
+) -> List<AvraDocsCase> {
+    if lines.is_empty() || lines.length > LINES { return [] }
+    let tree = parsed_with(lines.join("\n"), words)
+    let read = undefined_of(tree, (_n) -> false).map(it.name).distinct()
+    let about = judged_first(tree, lent)
+    mut uses: Map<string, List<string>> = {}
+    mut taken = 0
+    mut shown: List<string> = []
+    for n in read {
+        let i? = head.taking(n) else {
+            if lent.contains(n) { continue }
+            return []
+        }
+        if i.package == TEST && lent.contains(n) { continue }
+        taken = taken + 1
+        let from = i.package ?? package
+        let name = i.original(n)
+        let at = if from == package { home_among(package, i.path.join("."), name) } else { i.path.join(".") }
+        if at == null || in_tests("${i.path.join("/")}/") { return [] }
+        let module = if at! == "" { from } else { "${from}.${at!}" }
+        uses.set(
+            module,
+            (uses.get(module) ?? []).concat([if name == n { n } else { "${name} as ${n}" }]),
+        )
+        if from == package && (titled(n) || about.contains(n)) { shown.push(addressed(at!, name)) }
+    }
+    if taken > OTHERS + 1 { return [] }
+    let written = ["use ${m}.{${ns.join(", ")}}" for m, ns in uses]
+    shown.map((of) -> AvraDocsCase { of: of, uses: written, lines: lines })
+}
+
+/// What the part of a test at `e` of `tree` is called; nothing where `e` is none.
+fn title_of(tree: SyntaxTree, e: int) -> string { if e < 0 { "" } else { tree.text_of(tree.nodes_in(e).find((c) -> tree.rule_of(c) == parse_avra_rule_id_str) ?? e) } }
+
+/// Whether `all` holds the words `run` one after another.
+fn holds_run(all: List<string>, run: List<string>) -> bool { (0..all.length).any((i) -> all.drop(i).take(run.length) == run) }
+
+/// The rules whose nodes are about the first value in them: what a member is read of or a call is of, and the type of a record.
+/// Any other judges each in it.
+const FIRST_ALONE: List<SyntaxKind> = [parse_avra_rule_id_postfix, parse_avra_rule_id_record]
+
+/// The name each value begins by that the case `tree` judges at its end: what is called there, or what a member is read of. A call of a name
+/// `lent` to every spec, `same` as one, judges what it is given.
+fn judged_first(tree: SyntaxTree, lent: List<string>) -> List<string> {
+    let block? = tree.preorder().find((c) -> tree.rule_of(c) == parse_avra_rule_id_block) else { return [] }
+    let last? = tree.nodes_in(block).last() else { return [] }
+    first_names(tree, last, lent)
+}
+
+/// The name each value judged in the node `e` of `tree` begins by.
+fn first_names(tree: SyntaxTree, e: int, lent: List<string>) -> List<string> {
+    let held = tree.nodes_in(e)
+    let first? = held.first() else { return [tree.text_of(e)] }
+    if !FIRST_ALONE.contains(tree.rule_of(e)!) { return held.flat_map((c) -> first_names(tree, c, lent)) }
+    let names = first_names(tree, first, lent)
+    if held.length > 1 && names.length == 1 && lent.contains(names[0]) { held.drop(1).flat_map((c) -> first_names(tree, c, lent)) } else { names }
+}
+
+/// The module of `package` that exports `name` to who takes it from `path`, a module or a file of one: none where it is kept to the package.
+fn home_among(package: AvraPackageName, path: string, name: string) -> string? {
+    let me = AvraPackage { name: package }
+    let homes = (docs_names_at(AvraDocsLooked.One(package), name) ?? [])
+        .filter(it.shared())
+        .map(it.at.file)
+    let near = homes.find(
+        (f) -> [
+            me.module_home(f).join("."),
+            addressed(me.module_home(f).join("."), stem_of(f.path())),
+        ].contains(path),
+    )
+    let at? = near ?? homes.first() else { return null }
+    me.module_home(at).join(".")
+}
+
+/// `name` as the module `module` holds it.
+fn addressed(module: string, name: string) -> string { if module == "" { name } else { "${module}.${name}" } }
+
+/// The cases the specs of `package` hold, by the name each shows used: a file of specs once, and read by one name at a time.
+@question
+@union_by_key(docs_cases_in)
+export fn docs_cases(package: AvraPackageName) -> EngineKeyedLists<
+    AvraPackageFile,
+    string,
+    AvraDocsCase,
+> { EngineKeyedLists { parts: [AvraPackageFile { package: package, file: f } for f in AvraPackage { name: package }.written_in(AvraPart.Tests) if is_spec(f)] } }
+
+/// The case the release holds for each name of `package`, by the name.
+@question
+@by_key
+export fn docs_cases_held(package: AvraPackageName) -> Map<string, AvraDocsCase> {
+    let text? = file_text(AvraPackage { name: package }.file(CASES)) else { return {} }
+    match AvraDocsCases.from_json_text(text) {
+        .Ok(held) -> held.cases.grouped_by(it.of).map_values((same) -> same[0]),
+        .Err(_) -> {},
+    }
+}
+
+/// The case that shows `d` of `package` used: the shortest its specs hold, or the one a release holds of them; none where its own doc shows a
+/// program, or it is no other package's to bring in.
+export fn case_shown(package: AvraPackageName, d: AvraDocumented) -> AvraDocsCase? {
+    if !d.exported || d.doc.any(it.starts_with(OPENS)) { return null }
+    let of = d.address()
+    (docs_cases_at(package, of) ?? []).min_by(it.length()) ?? docs_cases_held_at(package, of)
+}
+
+/// What a release holds of the specs of `package`: the case each page of it shows; none where they hold none.
+export fn cases_written(package: AvraPackageName) -> string? {
+    let shown = AvraDocsLooked
+        .One(package)
+        .files()
+        .flat_map((f) -> docs_in(f).declared)
+        .filter_map((d) -> case_shown(package, d))
+        .distinct_by(it.of)
+    if shown.is_empty() { null } else { AvraDocsCases { cases: shown }.json_text() }
+}

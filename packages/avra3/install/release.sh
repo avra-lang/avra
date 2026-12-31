@@ -37,9 +37,10 @@ for f in include lib wasm-opt LICENSE.TXT; do cp -R "$LLVM_PREFIX/page/$f" "$lai
 # as it stands, with no key and no address in it: the archive is one, whoever signs its list
 cp "$here/install.sh" "$laid/install.sh"
 
-# the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships
+# the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships; what its docs show
+# of its specs, which it holds none of, is read in the checkout
 cp -R "$tree/packages/pack" "$tree/packages/dev" "$laid/packages/"
-AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages" link=shipped
+AVRA_MACHINE_STORE_DIR="$laid/store" AVRA_STD_SPECS="$tree/packages" "$laid/bin/avra" build "$laid/packages" link=shipped
 # std's answers are most of what a user waits for, so they are held to a weight, packed
 packed=$(tar -cf - -C "$laid/bin" avra.pack | zstd -T0 "${LEVEL:--19}" --long=27 -q | wc -c | tr -d ' ')
 echo "std's answers: $packed octets packed, of at most $MOST_PACKED"

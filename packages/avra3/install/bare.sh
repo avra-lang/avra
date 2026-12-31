@@ -116,7 +116,17 @@ ok() { echo "ok    $1"; }
 # `$1` went wrong, and what was said of it.
 wrong() {
     echo "WRONG $1"
-    head -12 /tmp/said | cut -c1-260 | sed 's/^/        /'
+    head -12 /tmp/said | cut -c1-320 | sed 's/^/        /'
+}
+# /tmp/said held to the file `$1`: `$2` where it is that, else `$3`, and each line one of them has and the other lacks.
+says() {
+    if [ "$(cat /tmp/said)" = "$(cat "$1")" ]; then ok "$2"; return; fi
+    {
+        grep -vxFf "$1" /tmp/said | sed "s/^/said:   /"
+        grep -vxFf /tmp/said "$1" | sed "s/^/should: /"
+    } >/tmp/apart
+    [ ! -s /tmp/apart ] || cp /tmp/apart /tmp/said
+    wrong "$3"
 }
 # `$1` is ok where the rest, run, ends well.
 well() {
@@ -289,7 +299,7 @@ library() {
     app=$!
     curl -sS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$VISITED/login" 2>/dev/null
     sh /tmp/library/visit.sh "$VISITED" >/tmp/said 2>&1
-    if [ "$(cat /tmp/said)" = "$(cat /tmp/library/visit.expected)" ]; then ok "the library answers a visit"; else wrong "the library answers a visit otherwise"; fi
+    says /tmp/library/visit.expected "the library answers a visit" "the library answers a visit otherwise"
     kill -TERM $app
     wait $app
     if curl -sS "http://127.0.0.1:$VISITED/login" >/tmp/said 2>&1; then wrong "the library answers after it was told to stop"; else ok "the library stops when it is told to"; fi
@@ -303,7 +313,7 @@ ledger() {
         return
     fi
     sh /tmp/ledger/use.sh "$(tail -1 /tmp/built)" "$ASKED" >/tmp/said 2>&1
-    if [ "$(cat /tmp/said)" = "$(cat /tmp/ledger/use.expected)" ]; then ok "the ledger says what it should"; else wrong "the ledger says another thing"; fi
+    says /tmp/ledger/use.expected "the ledger says what it should" "the ledger says another thing"
 }
 
 # Each std package laid here that has C of its own, reached by a program and built both ways: its C came compiled. One whose C

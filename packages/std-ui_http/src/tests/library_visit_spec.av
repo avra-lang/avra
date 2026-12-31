@@ -1,0 +1,65 @@
+// The web app a release is tried by, visited as a person visits it: built and served here, asked by the script a bare system is asked
+// by, and answered in the words that script's own `visit.expected` holds. So a change of what a server says is told before a release is
+// made. The app is named from here by `../avra3`, so a change of any package it brings in owes this spec.
+use @std.io.{env, text_at}
+use @std.net.{listen}
+use @std.path.{joined_path}
+use @std.process.{Ready, cmd, inherited, tool_at}
+use @std.test.{case_dir, must, same}
+use @std.time.{secs}
+
+const LIBRARY: string = "../avra3/install/library"
+
+/// The port `visit.expected` is written of.
+const WRITTEN_OF: string = ":8311"
+
+/// A port nobody holds.
+fn free_port() -> int {
+    let l = must(listen("127.0.0.1", 0))
+    must(l.close())
+    l.port
+}
+
+/// Where the image of the app stands, built by the compiler that judges this.
+fn built() -> string {
+    let build = cmd(
+        tool_at("avra3", env("AVRA_COMPILER") ?? "no compiler is named"),
+        ["build", LIBRARY],
+    ) with { env: inherited(), timeout: secs(150) }
+    must(build.run()).stdout.trim()
+}
+
+/// What the image `image` answers a visit on `port`, a line a step.
+fn visited(image: string, port: int) -> string {
+    let serves = cmd(tool_at("library", image), []) with { env: inherited()
+        .with_var("LIBRARY_DB", joined_path(case_dir(), "library.db"))
+        .with_var("PORT", "${port}") }
+    let asked = cmd(
+        tool_at("curl", "/usr/bin/curl"),
+        ["-sSo", "/dev/null", "http://127.0.0.1:${port}/login"],
+    )
+    let visit = cmd(tool_at("sh", "/bin/sh"), [joined_path(LIBRARY, "visit.sh"), "${port}"]) with { timeout: secs(60) }
+    mut app = must(serves.start(Ready.Exec(asked), secs(20)))
+    let ended = visit.run()
+    let _ = app.stop()
+    must(ended).stdout
+}
+
+/// The lines of `text` that `other` does not hold in the same place, each by its number.
+fn apart(text: string, other: string) -> string {
+    let beside = other.split("\n")
+    ["${i + 1}: ${l}" for i, l in text.split("\n") if beside.get(i) != l].join("\n")
+}
+
+spec "the library a release is tried by" {
+    let image = built()
+    then "answers a visit in the words written down" {
+        let port = free_port()
+        let said = visited(image, port)
+        let due = (text_at(joined_path(LIBRARY, "visit.expected")) ?? "").replace(
+            WRITTEN_OF,
+            ":${port}",
+        )
+        same(apart(said, due), apart(due, said))
+    }
+}
