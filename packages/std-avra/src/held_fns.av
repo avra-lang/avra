@@ -1,0 +1,248 @@
+//! A FN HELD AND NOT CALLED, BENEATH A CONST A TOOL WORKS OUT. A const rests on the body of each fn working it out calls, and
+//! on the name alone of each it holds: what a held fn reads is no part of the const's value, and a mistake in one is that
+//! fn's own. A fn is held where its address is laid in a value — gathered by a collect, or named and called nowhere there —
+//! and is called where code beneath the const calls a value of its type, or hands one to a seat that takes a fn. In the tool
+//! a held fn is a stand-in that stops the run where it is called.
+//!
+//! COST: nothing for a const that holds no fn; for one that does, one typed reading of each definition beneath it.
+use @std.engine.marks.{input, question}
+use @std.io.{env}
+use @std.ir.{Layout, Operation, Reg}
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxType, UNION, made_type, param_type}
+use avra.{AvraStep, parse_avra_rule_id_fn_, parse_avra_rule_id_param}
+use called.{AvraTypedFile as CalledFile}
+use calls.{AvraCallSite, AvraCallee}
+use features.consts.package.{AvraPackage as ConstsPackage}
+use items.{AvraItemKind, AvraSymbol, META, avra_head}
+use kernel.{AvraLowering as KernelLowering}
+use layouts.{AvraLaying, DYN_HEAD, avra_seats, avra_unmarked, avra_valued, parametric}
+use lowers.{AvraInstanced, AvraLowering, AvraPiece, AvraUnit, calls_head}
+use package.{AvraDefiner, AvraPackage, defining}
+use package_laws.{AvraPackage as LawsPackage}
+use pieces.{AvraPieceCalls, AvraUnitId, unit_id}
+use places_written.{AvraTypedFile as PlacesFile}
+use reached.{AvraPackage as ReachedPackage}
+use settle.{AvraPackage as SettlingPackage}
+use standing.{AvraTypedFile as StandingFile}
+use tool_site.{tool_site_name}
+use types.{AvraTypedFile}
+use values_gathered.{AvraPackage as GatheringPackage}
+
+/// `@std.meta`'s fn that names the code a fn value runs.
+const FN_SYMBOL_HEAD: SyntaxHead = avra_head("fn_symbol", META, "")
+
+/// Set in the build of a tool that works consts out, to each fn it holds and never calls.
+export const STOOD_IN: string = "AVRA_TOOL_STOOD_IN"
+
+/// Set in the build of a tool: to `NAMES_CODES` for one of whose consts holds a fn, so its closures name their code.
+export const CODES_NAMED: string = "AVRA_TOOL_CODES_NAMED"
+
+/// What `CODES_NAMED` says there; nothing in any other tool, which hears what its maker was told no more.
+export const NAMES_CODES: string = "names"
+
+@input
+fn names_asked() -> bool { env(CODES_NAMED) == NAMES_CODES }
+
+/// Whether each closure of the program being built names its code in its last cell: a question of its own, so what makes a
+/// closure is lowered again only in a tool that needs the names.
+@question
+export fn codes_named() -> bool { names_asked() }
+
+/// The word of each fn the tool being built holds and never calls.
+@input
+fn stood_words() -> List<string> { env(STOOD_IN)?.split("\n") ?? [] }
+
+/// What tells the fn `d` from every other, in one line.
+fn held_word(d: AvraDefiner) -> string { "${d.in_package().shown()} ${d.named()}" }
+
+/// `held_word` of `d` in a tool that runs for its package, which that tool names as a `use` can.
+export fn held_word_told(d: AvraDefiner) -> string { held_word(d with { package: tool_site_name(d.package) }) }
+
+export impl AvraPackage {
+    /// Each fn the definition `d` of this package lays in a value by its address: those it gathers as a collect, and those its
+    /// words name and it calls nowhere.
+    fn fns_held(d: AvraDefiner) -> List<AvraDefiner> {
+        self
+            .members_gathered(d)
+            .filter(it.item.declared.kind == AvraItemKind.Fn)
+            .concat(self.mentions(d).held)
+    }
+
+    /// Each type of fn the definition `d` of this package may call a value of: that of each value it calls, and of each it hands to a seat
+    /// that takes a fn. A generic's call of its own seat says no type, and is told where a caller fills that seat.
+    @question
+    fn fns_called(d: AvraDefiner) -> List<SyntaxType> {
+        let texts = self.definition_texts(d)
+        let t = self.typed_kept(d.file, texts)
+        let laying = t.seen.laying()
+        self
+            .resolution(d.file, texts, null)
+            .sites
+            .flat_map((s) -> t.fns_run(s))
+            .map((f) -> laying.bared(f))
+            .distinct()
+    }
+
+    /// Whether the fn `f` of this package may be a value of one of the types `called`: any generic one, whose type its reader settles.
+    fn fits_called(f: AvraDefiner, called: List<SyntaxType>) -> bool {
+        let layers = self.file_layers(f.file)
+        let s? = layers.signature(self.head_in(f.file, f.item.declared.name ?? "")) else { return true }
+        if !s.names.is_empty() { return true }
+        let own = layers.laying().bared(s.ty)
+        called.any((c) -> own.stands_beside(c))
+    }
+
+    /// Whether one of the types `called` is that of the fn `f` of this package, no part of either left open.
+    fn surely_called(f: AvraDefiner, called: List<SyntaxType>) -> bool {
+        let layers = self.file_layers(f.file)
+        let s? = layers.signature(self.head_in(f.file, f.item.declared.name ?? "")) else { return false }
+        if !s.names.is_empty() { return false }
+        let own = layers.laying().bared(s.ty)
+        !own.open() && called.any((c) -> !c.open() && own.stands_beside(c))
+    }
+
+    /// Each fn the definition `d` of this package lays in a value that the const `of` holds by its name alone.
+    fn held_for(d: AvraDefiner, of: AvraDefiner) -> List<AvraDefiner> {
+        let own = self.fns_held(d)
+        if own.is_empty() { return own }
+        let held = AvraPackage { name: of.package }.named_beneath(of).holds
+        own.filter(held.contains)
+    }
+
+    /// The unit of each such fn, of the definition `d` of this package or of `instance` of it.
+    fn units_laid(d: AvraDefiner, instance: AvraInstanced?, of: AvraDefiner) -> List<AvraUnitId> {
+        let settled = if d == of { null } else { self.settled_piece(d) }
+        if settled != null {
+            return self
+                .codes_in(settled!, AvraPackage { name: of.package }.named_beneath(of).holds)
+                .map((s) -> unit_id(s.spelled()))
+        }
+        if self.held_for(d, of).is_empty() { [] } else { self.units_held(d, instance, of) }
+    }
+
+    /// The code in the piece `p` of this package of each of the fns `held`, read as a value.
+    fn codes_in(p: AvraPiece, held: List<AvraDefiner>) -> List<AvraSymbol> { [u.symbol for u in p.lowered.units if self.codes_of(held, u)] }
+
+    /// The piece `p` of this package as the const `of` asks it, beneath which it stands: without the code of a fn that one only holds.
+    fn piece_beside(p: AvraPiece, of: AvraDefiner) -> AvraPiece { p.without(self.codes_in(p, AvraPackage { name: of.package }.named_beneath(of).holds)) }
+
+    @question
+    fn units_held(d: AvraDefiner, instance: AvraInstanced?, of: AvraDefiner) -> List<AvraUnitId> {
+        self
+            .codes_in(self.piece_of(d, instance, null), self.held_for(d, of))
+            .map((s) -> unit_id(s.spelled()))
+    }
+
+    /// Whether the unit `u` is the code of one of the fns `held`, read as a value.
+    fn codes_of(held: List<AvraDefiner>, u: AvraUnit) -> bool { u.symbol.value && defining(u.symbol with { value: false }, self.name).any(held.contains) }
+
+    /// What the definition `d` of this package, or `instance` of it, asks beneath the const `of`: nothing of a fn that one only holds.
+    @question
+    fn calls_held(d: AvraDefiner, instance: AvraInstanced?, of: AvraDefiner) -> AvraPieceCalls {
+        let p = self.piece_of(d, instance, null)
+        p.without(self.codes_in(p, self.held_for(d, of))).without_code() with { astray: self.breaks_by_reach(d) }
+    }
+}
+
+impl AvraPiece {
+    /// It without its units `code`, and without what they alone ask.
+    fn without(code: List<AvraSymbol>) -> AvraPiece {
+        if code.is_empty() { return self }
+        let own = [u with { asked: u.asked.filter((a) -> !code.contains(a.symbol)) } for u in self.lowered.units if !code.contains(u.symbol)]
+        let kept = [a.symbol for u in own for a in u.asked]
+        AvraPiece {
+            lowered: self.lowered with { units: own, asked: self.lowered.asked.filter((a) -> kept.contains(a.symbol)) },
+            wanted: self.wanted.filter((w) -> kept.contains(w.symbol)),
+        }
+    }
+}
+
+impl AvraTypedFile {
+    /// The type of each fn value the site `s` calls or hands to be called.
+    fn fns_run(s: AvraCallSite) -> List<SyntaxType> {
+        let callee? = self.callee_of(s.node) else { return [] }
+        let c = s.resolved.reaches()
+        let own = if c?.held() ?? true { [callee] } else { [] }
+        own
+            .concat(self.fns_handed(s.node, callee, c?.defined() != null))
+            .filter((v) -> !self.seat_untold(v))
+            .map((v) -> self.typed.type_at(v))
+    }
+
+    /// Each value the call `e` of `callee` hands to a seat that takes a fn — or, where no body of it is `told`, one that holds
+    /// one. A lambda is its writer's own code, and is none of them.
+    fn fns_handed(e: int, callee: int, told: bool) -> List<int> {
+        let read = self.call_read(e)
+        let scheme = read.member?.member?.scheme ?? read.called?.scheme
+        let laying = self.seen.laying()
+        let seats = avra_seats(scheme?.ty ?? self.callee_type(callee))
+            .drop(if read.member != null { 1 } else { read.called?.from ?? 0 })
+            .map((s) -> laying.bared(s))
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let takes = (i: int) -> {
+            let s? = seats.get(i) else { return true }
+            s.head() == FN || !told && s.heads().contains(FN)
+        }
+        [a.expr()?.at ?? a.at for i, a in step.argument() if !self.makes_lambda(a.at) && takes(self.seat_given(e, callee, a, i))]
+            .filter((v) -> self.closure_at(v) == null)
+    }
+
+    /// Whether the value at `v` is a seat of the generic fn it stands in, read by its name: what fills it, its callers say.
+    fn seat_untold(v: int) -> bool {
+        if !parametric(self.typed.type_at(v)) { return false }
+        let d? = self.name_read(v)?.definition else { return false }
+        let t = self.meant.tree
+        if d < 0 { return false }
+        let seat? = self.around(d) else { return false }
+        if t.rule_of(seat) != parse_avra_rule_id_param { return false }
+        let around? = self.around(seat) else { return false }
+        t.rule_of(around) == parse_avra_rule_id_fn_
+    }
+}
+
+impl AvraLaying {
+    /// The type `t` read down to shapes: every name seen through, no seat's mark and no absence kept, and what any type may fill — a
+    /// parameter, a union, a `dyn` — left open.
+    fn bared(t: SyntaxType) -> SyntaxType {
+        let own = self.seen(avra_valued(avra_unmarked(t)))
+        if own.nullable() { return self.bared(own.args()[0]) }
+        let head? = own.head() else { return own }
+        if head is .Bound(_, _) || head == UNION || head == DYN_HEAD { return param_type(0) }
+        let args = if head == FN { avra_seats(own).concat([own.args().last()!]) } else { own.args() }
+        made_type(head, args.map((a) -> self.bared(a)))
+    }
+}
+
+/// Whether the fn whose word is `word` is one of them: asked a fn at a time, so what reads a fn is lowered again only for one that is.
+@question
+fn stood_for(word: string) -> bool { stood_words().contains(word) }
+
+export impl AvraLowering {
+    /// The body of the stand-in for the fn `f`, answering `l`: called, it stops the run.
+    fn stood_in(f: AvraSymbol, l: Layout) -> Reg {
+        self.row_run(
+            "avra_trap",
+            [
+                self.spelled_const(
+                    "the const holds `${f.member ?? f.head?.name() ?? ""}` by its name, and working it out calls it",
+                ),
+            ],
+        )
+        self.zero(l)
+    }
+
+    /// Whether the fn `f` is one the tool being built holds and never calls.
+    fn stands_in(f: AvraSymbol) -> bool {
+        defining(f, self.package ?? "").any((d) -> stood_for(held_word(d)))
+    }
+
+    /// Whether `callee` asks the name of a fn value's code, in a tool that works consts out.
+    fn asks_symbol(callee: AvraCallee) -> bool { calls_head(callee, FN_SYMBOL_HEAD) && codes_named() }
+
+    /// `fn_symbol(f)` in a tool that works consts out: the last cell of the closure `f`, where such a tool names its code.
+    fn fn_symbol_read(e: int, given: List<int>, l: Layout) -> Reg? {
+        let at? = given.first() else { return null }
+        let f? = self.lowered(at) else { return null }
+        self.slot_at(e, f, self.operated(Operation.Sub, self.length_of(f), self.word(1)), l)
+    }
+}

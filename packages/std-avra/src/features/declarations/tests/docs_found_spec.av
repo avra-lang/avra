@@ -1,0 +1,157 @@
+// What an address names in the docs: a package, a module, a declaration or a member; which package is read first; and what is
+// said where nothing is called so.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineEntry, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.declarations.docs_found.{
+    AvraDocsFound,
+    AvraDocsLooked,
+    AvraDocsShelf,
+    AvraDocsTold,
+    docs_names_at,
+}
+use homes.{PRELUDE}
+use package.{AvraPackage, AvraSources}
+
+/// Each package there is, its files by their paths.
+const WORLD: Map<string, Map<string, string>> = {
+    "app": {
+        "avra.toml": "[package]\nname = \"app\"\n\n[dependencies]\n\"@far/lib\" = { path = \"../far\" }\n",
+        "src/a.av": "/// adds one\nexport fn bump(n: int) -> int { n }\n\nfn hidden() {}\n\nexport type Till = { own: int }\n",
+        "src/util/b.av": "export fn hidden() {}\n",
+        "src/tests/c.av": "export fn tried() {}\n",
+    },
+    "@far.lib": {"src/lib.av": "export fn lent() {}\n\nexport fn bump() {}\n"},
+    "@std.shop": {
+        "src/shop.av": "export type Item = { price: int }\n\nexport type Till = { open: bool }\n\ntype Drawer = { deep: int }\n",
+        "src/more.av": "impl Item {\n    fn lowered() -> int { 1 }\n}\n",
+        "src/one/k.av": "export type Kind = { a: int }\n\nimpl Kind {\n    fn first() {}\n}\n",
+        "src/two/k.av": "export type Kind = { b: int }\n\nimpl Kind {\n    fn second() {}\n}\n",
+    },
+    "@std.syntax": {"src/rule.av": "export type Rule = { of: string }\n"},
+}
+
+/// Places the packages of `WORLD` in the engine in force, std's beside the prelude.
+fn laid() {
+    ctx.engine.listed(
+        EnginePlace.Above(PRELUDE, 1).at(""),
+        ["std-shop", "std-syntax"].map((d) -> EngineEntry { name: d, dir: true }),
+    )
+    for name, files in WORLD {
+        for path, text in files { ctx.engine.buffered(EnginePlace.Package(name).at(path), text) }
+        AvraPackage { name: name }.list(
+            AvraSources { root: "src", paths: files.keys().filter(it.ends_with(".av")) },
+        )
+    }
+}
+
+/// What `asked` names from the package `own`.
+fn found(asked: string, own: string? = "app") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    laid()
+    said(AvraDocsShelf { own: own }.found(asked))
+}
+
+fn told(t: AvraDocsTold) -> string { "${t.address()}[${t.members().map(it.name).join(" ")}]" }
+
+fn said(f: AvraDocsFound) -> string {
+    match f {
+        .Package(p) -> "package ${p}",
+        .Here(named, also, module) -> "${named.map(told).join(", ")}; also ${also.join(", ")}; module ${module?.path ?? "none"} of ${module?.files?.length ?? 0}",
+        .Members(found) -> "members ${found.map("${it.of.address()}.${it.member.name}").join(", ")}",
+        .Lacking(owner, member, holds) -> "${owner} lacks ${member}: ${holds.join(" ")}",
+        .Unknown(like) -> "unknown: ${like.join(" ")}",
+    }
+}
+
+spec "an address" {
+    then "is a package however its name is written" {
+        all_of(
+            ["@std/shop", "@std.shop", "std.shop", "std/shop"].map(
+                (n) -> same(found(n), "package @std.shop"),
+            ),
+        )
+    }
+    then "is a declaration, with what every file of its package gives it" { same(found("Item"), "@std.shop.Item[price lowered]; also ; module none of 0") }
+    then "may say its package, its module or its file before its name" {
+        all_of(
+            ["std.shop.Item", "@std/shop/shop/Item", "shop.Item"].map(
+                (n) -> same(found(n), "@std.shop.Item[price lowered]; also ; module none of 0"),
+            ),
+        )
+    }
+    then "is a member, under what holds it or alone" {
+        all_of(
+            ["Item.lowered", "@std/shop/Item/lowered", "lowered"].map(
+                (n) -> same(found(n), "members @std.shop.Item.lowered"),
+            ),
+        )
+    }
+    then "is a module, by its directory or its file" {
+        all_of(
+            [
+                same(found("std.shop.one"), "; also ; module one of 1"),
+                same(found("util"), "; also ; module util of 1"),
+                same(found("a"), "; also ; module a of 1"),
+            ],
+        )
+    }
+}
+
+spec "which package is read" {
+    then "one's own first, and those farther off that have the name are said" { same(found("Till"), "app.Till[own]; also @std.shop.Till; module none of 0") }
+    then "those its manifest names before std's, by what they export alone" { same(found("lent"), "@far.lib.lent[]; also ; module none of 0") }
+    then "one's own private names are told, another's are not" {
+        all_of(
+            [
+                same(found("hidden"), "app.hidden[], app.util.hidden[]; also ; module none of 0"),
+                same(found("Drawer"), "unknown: "),
+                same(found("deep"), "unknown: "),
+            ],
+        )
+    }
+    then "a test's names are nobody's" { same(found("tried"), "unknown: ") }
+    then "the compilers' own answer where one is named, or stood in, and nowhere else" {
+        all_of(
+            [
+                same(found("Rule"), "unknown: "),
+                same(found("std.syntax.Rule"), "@std.syntax.Rule[of]; also ; module none of 0"),
+                same(found("Rule", "@std.syntax"), "@std.syntax.Rule[of]; also ; module none of 0"),
+            ],
+        )
+    }
+    then "std answers where no package is stood in" { same(found("Till", null), "@std.shop.Till[open]; also ; module none of 0") }
+}
+
+spec "two of one name in one package" {
+    then "each have the fns of the impl beside them" {
+        same(
+            found("std.shop.Kind"),
+            "@std.shop.one.Kind[a first], @std.shop.two.Kind[b second]; also ; module none of 0",
+        )
+    }
+}
+
+spec "a name nothing has" {
+    then "is said with those spelled like it" { same(found("bmp"), "unknown: bump") }
+    then "of a declaration that stands is said with what it holds" { same(found("Item.lowerd"), "Item lacks lowerd: price lowered") }
+}
+
+spec "an edit" {
+    then "of one file moves the names of that file, and those of another stand" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        laid()
+        let stands = (n: string) -> [AvraDocsLooked.One("app"), AvraDocsLooked.Std]
+            .flat_map((l) -> docs_names_at(l, n) ?? [])
+            .map("${it.at.package}/${it.at.file.path()}")
+            .join(" ")
+        let before = "${stands("bump")}|${stands("jump")}|${stands("Item")}"
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), "export fn jump() {}\n")
+        same(
+            "${before} then ${stands("bump")}|${stands("jump")}|${stands("Item")}",
+            "app/src/a.av||@std.shop/src/shop.av @std.shop/src/more.av then |app/src/a.av|@std.shop/src/shop.av @std.shop/src/more.av",
+        )
+    }
+}

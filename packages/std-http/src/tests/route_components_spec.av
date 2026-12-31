@@ -2,8 +2,22 @@
 // pattern's record and hands the handler the request under it — the
 // same router, spelled as the route reads. A handler answers what
 // `Respond` turns into a reply: text, a status, or a `Response`.
-use @std.http.http.{Response, text}
-use @std.http.route.{Route, get, post, put, patch, delete, group, router, gathered, faults}
+use @std.http.body.{whole}
+use @std.http.http.{Request, Response, text}
+use @std.http.route.{
+    Route,
+    get,
+    post,
+    put,
+    patch,
+    delete,
+    compiled,
+    dispatch,
+    group,
+    router,
+    gathered,
+    faults,
+}
 
 fn rc_routes() -> List<Route> {
     [
@@ -16,6 +30,39 @@ fn rc_routes() -> List<Route> {
         get "/health" { _req -> "ok" },
         get "/static/{path...}" { req -> text(200, "static " + req.params.path) },
     ]
+}
+
+/// What a request's body says, or the refusal of an empty one.
+fn words_of<P>(q: Request<P>) -> Result<string, Response> {
+    let words = q.body.text() ?? ""
+    if words == "" { fail text(400, "say something") }
+    words
+}
+
+fn echoed<P>(q: Request<P>) -> Result<Response, Response> { text(201, words_of(q)?) }
+
+fn plainly<P>(_q: Request<P>) -> Response { text(200, "plain") }
+
+/// Each way a handler may refuse, beside one that cannot.
+fn refusing_routes() -> List<Route> {
+    [
+        post "/said" { req -> words_of(req)? },
+        post "/said/{id: int}" { req ->
+            let words = words_of(req)?
+            if req.params.id == 0 { return text(404, "nobody") }
+            if req.params.id == 1 { fail text(409, "taken") }
+            text(200, "${req.params.id} ${words}")
+        },
+        post "/echoed" { req -> echoed(req) },
+        post "/plain" { req -> plainly(req) },
+    ]
+}
+
+/// What those routes answer a POST of `body` to `path`.
+fn sent_to(path: string, body: string) -> string {
+    let q? = asked("POST ${path} HTTP/1.1") else { return "unframed" }
+    let r = dispatch(compiled(refusing_routes()), q with { body: whole(body.bytes()) })
+    "${r.status} ${r.body.text() ?? ""}"
 }
 
 export router rc_tasks {
@@ -63,6 +110,23 @@ spec "@std.http.route — routes as declarations" {
         }
         then "a Response is sent as it is" {
             answer_of(rc_routes(), "POST /ideas HTTP/1.1") == "201 made "
+        }
+    }
+    given "a handler that may refuse" {
+        then "a refusal `?` hands on in its block is the reply" {
+            sent_to("/said", "") == "400 say something" &&
+                sent_to("/said/7", "") == "400 say something"
+        }
+        then "what it answers where nothing is refused is the reply" {
+            sent_to("/said", "hi") == "200 hi" && sent_to("/said/7", "hi") == "200 7 hi"
+        }
+        then "a `Response` it returns early or fails with is the reply" {
+            sent_to("/said/0", "hi") == "404 nobody" && sent_to("/said/1", "hi") == "409 taken"
+        }
+        then "a fn that may refuse, and one that cannot, are handed the request alike" {
+            sent_to("/echoed", "") == "400 say something" &&
+                sent_to("/echoed", "hi") == "201 hi" &&
+                sent_to("/plain", "hi") == "200 plain"
         }
     }
     given "a method's route over a pattern" {

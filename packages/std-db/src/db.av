@@ -97,8 +97,9 @@ use @std.validate.{
     value_json,
 }
 use @std.time.{now}
-use apply.{MigrationEntry, MigrateError, claim_table, grown, lifted}
+use apply.{MigrateError, claim_table, migrated_all}
 use draft.{drafts}
+use entry.{declared_at_of, entries, entry_name, owner_of}
 use reads.{read_noted}
 use shape.{ColumnFacts, Index, Only, Shape, create_sql, index_line, quoted, shape_text}
 use scope.{Where, scope_clause, scope_text, scope_args}
@@ -114,6 +115,7 @@ export trait Model {
     static fn derive(t: Type) -> List<Directive> {
         let read = stripped(t, claimed(t))
         [beside(t, generated(t)), beside(t, checks(read)), beside(t, decodes(read))]
+            .concat(entries(t))
             .concat([declares(filter_name(t, f), t.at, filter_enum(t, f)) for f in filtered_fields(t)])
             .concat(drafts(t, read))
     }
@@ -448,8 +450,7 @@ fn generated(t: Type) -> Decls {
             /// shape if it is; a change that moves is refused with its words.
             /// Answers how many steps it took.
             static fn migrate(db: Db) -> Result<int, MigrateError> {
-                let _ = lifted(${name(t.name)}.create_table(db))?
-                grown(db, ${name(t.name)}.shape(), [..${renamed_to(t)}], [..${renamed_from(t)}])
+                migrated_all(db, [${name(entry_name(t))}])
             }
 
             fn insert(db: Db) -> Result<${t}, ModelError> {
@@ -548,7 +549,7 @@ export fn is_many(f: Field) -> bool {
 }
 
 /// The columns a model stores: its fields but the `Many`s.
-fn stored(t: Type) -> List<Field> { [f for f in t.fields if !is_many(f)] }
+export fn stored(t: Type) -> List<Field> { [f for f in t.fields if !is_many(f)] }
 
 /// The column a field is stored in: a link's key, else the field's own name.
 export fn column_of(f: Field) -> string {
@@ -729,19 +730,6 @@ fn many_child(f: Field) -> string? {
         .Named(n, args) -> if n == "Many" && args.length == 1 { args[0].spelled() } else { null },
         rest -> null,
     }
-}
-
-/// The columns a `@renamed_from("old")` field continues, and the names they had:
-/// two lists of one length, a column and its old name at each index.
-fn renamed_to(t: Type) -> List<Code> { [literal(column_of(f)) for f in stored(t) if old_name(f) != null] }
-
-fn renamed_from(t: Type) -> List<Code> { [literal(old_name(f)!) for f in stored(t) if old_name(f) != null] }
-
-/// The name a field's column had before, as `@renamed_from("name")` says it.
-fn old_name(f: Field) -> string? {
-    let mark? = f.marks.find(it.name == "renamed_from") else { return null }
-    let word? = mark.args.first() else { return null }
-    if word.starts_with("\"") && word.ends_with("\"") && word.length >= 2 { word.substring(1, word.length - 1) } else { word }
 }
 
 /// The child's field that links back: `@via(field)` when written, else the
@@ -1078,7 +1066,8 @@ fn auto_kind(f: Field) -> Diagnostic {
 // derive time, never a quote hole (a run of columns has no expression
 // position to splice into; a string is just a value). ──
 
-fn table_name_of(t: Type) -> string { t.name }
+/// The table a model's rows are kept in.
+export fn table_name_of(t: Type) -> string { t.name }
 
 fn quoted_table(t: Type) -> string { quoted(table_name_of(t)) }
 
@@ -1154,7 +1143,8 @@ export fn model_shape(t: Type) -> Shape {
     }
 }
 
-fn shape_text_of(t: Type) -> string { shape_text(model_shape(t)) }
+/// A model's table as the registry records it.
+export fn shape_text_of(t: Type) -> string { shape_text(model_shape(t)) }
 
 /// Milliseconds since the epoch, as the database reads its own clock.
 fn auto_default() -> string { "0" }
@@ -1288,33 +1278,6 @@ fn version_bump_clause() -> string { "${quoted(VERSION_COLUMN)} = ${quoted(VERSI
 fn delete_sql_of(t: Type) -> string {
     "DELETE FROM ${quoted_table(t)} WHERE ${quoted("id")} = ?"
 }
-
-// ── The table-name claim registry — TWO different @model types
-// sharing a bare name (across modules, no language law stops it) will
-// otherwise write into ONE physical table with no error at all if
-// their shapes ever happen to line up. `create_table` claims its name
-// here before ever touching the real table, naming the exact file
-// that claimed it first, the moment a second claimant disagrees. ──
-
-/// What the whole program's migration needs of one model: its table, where it
-/// was declared, its shape text and the columns it continues under new names.
-export fn model_entry(t: Type) -> MigrationEntry {
-    MigrationEntry {
-        name: table_name_of(t),
-        owner: owner_of(t),
-        declared_at: declared_at_of(t),
-        shape: shape_text_of(t),
-        renamed_to: [column_of(f) for f in stored(t) if old_name(f) != null],
-        renamed_from: [old_name(f)! for f in stored(t) if old_name(f) != null],
-    }
-}
-
-/// A model's identity: its package-qualified module. It survives moving
-/// or recloning the project, which a file path does not.
-fn owner_of(t: Type) -> string { t.module }
-
-/// The declaring file, kept in the registry for a reader only.
-fn declared_at_of(t: Type) -> string { t.at?.file ?? "?" }
 
 // ── Binding a field OUT (a value crossing to SQLite) and reading one
 // IN (a column crossing back) — one exhaustive dispatch each way, over

@@ -182,8 +182,9 @@ fn standing_file() -> Result<string, string> {
     .Ok(joined_path(home, ".avra/warm/standing"))
 }
 
-/// A warm run GitHub has in flight: its id and the runner name it was started for.
-export type WarmRun = { id: string, name: RemoteName }
+/// A warm run GitHub has in flight: its id, the runner name it was asked for, whether GitHub has only queued it, and since when, in
+/// wall seconds.
+export type WarmRun = { id: string, name: RemoteName, queued: bool = false, since_s: int = 0 }
 
 /// How many seconds one reading of the warm runs in flight is shared by every task of this machine.
 const WARM_RUNS_SECS = 15
@@ -194,7 +195,7 @@ once fn runs_asking() -> Cell<bool> { Cell.new(false) }
 /// The file one reading is kept in, its wall second first.
 fn runs_file() -> Result<string, string> {
     let home? = env("HOME") else { fail "no HOME is set" }
-    .Ok(joined_path(home, ".avra/warm/runs"))
+    .Ok(joined_path(home, ".avra/warm/runs_by_status"))
 }
 
 /// The warm runs GitHub has queued or in progress, read once per WARM_RUNS_SECS by every task here.
@@ -234,7 +235,7 @@ fn warm_runs_asked() -> Result<string, string> {
                     "api",
                     "repos/${OWNER}/${REPOSITORY}/actions/workflows/warm.yml/runs?status=${status}&per_page=100",
                     "--jq",
-                    ".workflow_runs[] | \"\\(.id)\\t\\(.head_branch)\"",
+                    ".workflow_runs[] | \"\\(.id)\\t\\(.head_branch)\\t\\(.status)\\t\\(.run_started_at | fromdateiso8601)\"",
                 ],
             )?,
         )?
@@ -283,17 +284,41 @@ export fn warm_name_of(ref: string) -> RemoteName? {
     return RemoteName(branch.substring("warm/".length, branch.length))
 }
 
-/// The runs `said` names, from lines of an id, a tab and a warm branch.
+/// The runs `said` names, from lines of an id, a warm branch, how GitHub has it and since when, a tab between.
 export fn warm_runs_from(said: string) -> List<WarmRun> {
     mut runs: List<WarmRun> = []
     for line in said.split("\n") {
         let words = line.trim().split("\t")
-        if words.length != 2 { continue }
+        if words.length != 4 { continue }
         let name? = warm_name_of(words[1]) else { continue }
-        runs.push(WarmRun { id: words[0], name: name })
+        runs.push(
+            WarmRun {
+                id: words[0],
+                name: name,
+                queued: words[2] == "queued",
+                since_s: parse_int(words[3]) ?? 0,
+            },
+        )
     }
     runs
 }
+
+/// How long GitHub may keep a run queued before it is said, in seconds.
+const QUEUED_SAID_S = 120
+
+/// The names of `runs` GitHub has not started yet.
+export fn names_queued(runs: List<WarmRun>) -> List<RemoteName> { [r.name for r in runs if r.queued] }
+
+/// What a reader is told at `now_s` of the runs GitHub has not started: nothing where none has waited for long.
+export fn queue_told(runs: List<WarmRun>, now_s: int) -> string {
+    let queued = runs.filter(it.queued)
+    let oldest = now_s - (queued.map(it.since_s).min() ?? now_s)
+    if oldest < QUEUED_SAID_S { return "" }
+    "GitHub starts none of ${queued.length} queued runs, the oldest for ${oldest / 60} min"
+}
+
+/// That of the runs as GitHub has them now; nothing where it can not be asked.
+export fn queue_now() -> string { queue_told(warm_runs_now() catch { [] }, wall_secs()) }
 
 /// The ids `said` names, one a line.
 export fn warm_run_ids_from(said: string) -> List<string> {
@@ -352,6 +377,13 @@ impl RemoteName {
                 .Ok("refs/warm/start")
             },
         )
+    }
+
+    /// `forgotten`, for its silence: but one whose run GitHub has only queued is no silent runner and keeps its place in that
+    /// queue, and so does one GitHub can not be asked about.
+    fn let_go() -> bool {
+        let runs = warm_runs_now() catch { return false }
+        !names_queued(runs).contains(self) && self.forgotten()
     }
 
     /// Its ref taken away, and whether it was asked to be: every warm run GitHub has for this name is cancelled first, so no job

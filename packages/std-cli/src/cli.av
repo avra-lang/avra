@@ -315,6 +315,21 @@ fn read_line(meta: command, words: List<string>) -> Result<CliResult, CliError> 
     }
 }
 
+/// How many of `words` the command `meta` reads itself, before those a trailing positional takes unread.
+fn read_itself(meta: command, words: List<string>) -> int {
+    mut bound = 0
+    mut i = 0
+    while i < words.length && !trailing_at(meta, bound) {
+        match classified(meta, words[i], false) {
+            .Word(_) -> { bound = bound + 1 },
+            .Option(_, null) -> { i = i + 1 },
+            .Option(_, _) or .Flag(_) or .Unknown(_) -> {},
+        }
+        i = i + 1
+    }
+    if i < words.length { i } else { words.length }
+}
+
 /// Whether the positional at `bound` is, or follows, one that takes every
 /// remaining word unwritten.
 fn trailing_at(meta: command, bound: int) -> bool {
@@ -519,8 +534,17 @@ impl cli {
             println("${self.name} ${self.version}")
             return .Said(0)
         }
-        if words.contains("--help") || words.contains("-h") { return .Said(self.helped(words)) }
+        let own = self.own_words(words)
+        if own.contains("--help") || own.contains("-h") { return .Said(self.helped(own)) }
         match parse(self, words) { .Ok(r) -> .Ran(r), .Err(e) -> .Said(self.refused(e)) }
+    }
+
+    /// Those of `words` this app reads itself: what a command hands on unread, a call for help among it, is another's.
+    fn own_words(words: List<string>) -> List<string> {
+        let named = self.commands.find(it.name == words[0])
+        let meta? = named ?? self.commands.find(it.name == self.default_command) else { return words }
+        let from = if named == null { 0 } else { 1 }
+        words.slice(0, from + read_itself(meta, words.slice(from, words.length)))
     }
 
     /// The help for the command path `words` name — the app's own when none,

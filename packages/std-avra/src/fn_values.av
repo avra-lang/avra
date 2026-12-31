@@ -8,6 +8,8 @@ use @std.ir.{BoxKind, Layout, Reg}
 use @std.syntax.{SyntaxType}
 use features.generics.lowers.{AvraLowering as GenericsLowering}
 use items.{AvraSymbol}
+use closure.{closure_box}
+use held_fns.{AvraLowering as HeldLowering}
 use layouts.{avra_answer, avra_layout, avra_seat_writes, avra_seats}
 use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering, AvraMemberCall, AvraStepAt, generic_value, hands_back}
@@ -18,7 +20,7 @@ export impl AvraLowering {
     /// The fn the file declares as `name`, read as a value at `e`.
     fn fn_value(e: int, name: string) -> Reg? {
         let own = avra_seat_writes(self.signature(name)?.ty ?? self.type_of(e))
-        self.symbol_value(e, self.named(name), self.type_of(e), own)
+        self.held_value(e, self.named(name), self.type_of(e), own)
     }
 
     /// The fn `callee`, whose seats `own` marks write, read as a value of the fn type `t`: one unit a fn.
@@ -29,6 +31,20 @@ export impl AvraLowering {
             t,
             own,
             (body, held, w) -> body.called(e, callee, made_args(held), w),
+        )
+    }
+
+    /// The fn `callee` as a value: in a tool that works consts out and only holds it, a stand-in that no run may call, written as it.
+    fn held_value(e: int, callee: AvraSymbol, t: SyntaxType, own: List<bool>) -> Reg? {
+        if !self.stands_in(callee) { return self.symbol_value(e, callee, t, own) }
+        let named = callee with { value: true }
+        self.code_value(
+            e,
+            named with { ran: true },
+            t,
+            own,
+            (body, _held, w) -> body.stood_in(callee, w),
+            named,
         )
     }
 
@@ -90,13 +106,15 @@ export impl AvraLowering {
 
     /// A value of the fn type `t` whose unit `code` hands its seats, `own` marking those written, to `calls`, which answers
     /// in the layout it is given — each seat `t` writes through that rides in registers handed back as any fn of `t` hands
-    /// it — filed once, however often it is read.
+    /// it — filed once, however often it is read. A tool that works consts out writes it as
+    /// the code `named`, where it stands for that.
     fn code_value(
         e: int,
         code: AvraSymbol,
         t: SyntaxType,
         own: List<bool>,
         calls: fn(AvraLowering, List<Reg>, Layout) -> Reg?,
+        named: AvraSymbol? = null,
     ) -> Reg? {
         if self.first_filed(code) {
             let laid = avra_seats(t).map((s) -> avra_layout(s, self.laying))
@@ -119,7 +137,7 @@ export impl AvraLowering {
             body.unit_ended(code, taken, keeping.answered_back(given ?? body.nothing()), self)
         }
         let addr = self.code_of(code)
-        self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr])
+        closure_box(self, e, [addr], false, (named ?? code).spelled())
     }
 
     /// The cells keeping the seats `held` of a fn of type `t` that `t` writes through and that ride in registers: each

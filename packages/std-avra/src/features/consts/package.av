@@ -3,7 +3,7 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{hash}
 use @std.engine.marks.{question}
-use @std.ir.{Slot, StaticBox}
+use @std.ir.{Slot, Static, StaticBox, static_code_syms}
 use @std.syntax.{SyntaxMeant, SyntaxTree}
 use avra.{AvraConst_, AvraDecl, AvraStmt, parse_avra_rule_id_const_, parse_avra_rule_id_plain}
 use features.consts.circles.{AvraPackage as CirclesPackage}
@@ -12,7 +12,10 @@ use features.consts.wraps.{AvraPackage as WrapsPackage}
 use items.{AvraItemKind, AvraSymbol, statements}
 use lowers.{AvraPiece, AvraUnit}
 use package.{AvraDefiner, AvraPackage, defining}
+use pieces.{AvraUnitPart, unit_id}
+use reached.{AvraPackage as ReachedPackage}
 use settle.{AvraPackage as SettlingPackage}
+use units_beneath.{AvraPackage as UnitsBeneathPackage}
 
 /// The const the statement `s` is, a named instance copied as one among them.
 export fn const_of(s: AvraStmt) -> AvraConst_? { s.decl()?.const_() ?? s.plain()?.const_() }
@@ -101,7 +104,36 @@ export impl AvraPackage {
         let u? = self.const_unit(d, s) else { return null }
         if folded_of(u) != null { return null }
         let data? = self.settled_fold(d)?.data() else { return null }
-        if data.laid_by == null { null } else { laid_piece(s, data) }
+        if data.laid_by == null { null } else { self.piece_laid(s, data) }
+    }
+
+    /// The const `s` of this package settled to `data`, with the unit of each fn the data holds: filed by whoever beneath the
+    /// const reads that fn as a value.
+    fn piece_laid(s: AvraSymbol, data: Static) -> AvraPiece {
+        let codes = static_code_syms(data.boxes).distinct().map(unit_id)
+        if codes.is_empty() { return laid_piece(s, data) }
+        let beneath = self.units_beneath(s) ?? []
+        let named = beneath.concat(
+            [u with { part: AvraUnitPart.Named(id) } for u in beneath for id in u.holds],
+        )
+        let at = named
+            .filter((u) -> match u.part { .Named(id) -> codes.contains(id), .Own -> false })
+            .distinct_by(it.part)
+        let from = at.map(
+            (u) -> {
+                let owner = AvraPackage { name: u.definer.package }
+                let settled = if owner.const_symbol(u.definer) == s { null } else { owner.settled_piece(u.definer) }
+                settled ?? owner.piece_of(u.definer, u.instance, null)
+            },
+        )
+        let held = [p.unit(at[i].part) for i, p in from]
+        let asked = held.flat_map(it.asked).map(it.symbol)
+        laid_piece(
+            s,
+            data,
+            held,
+            from.flat_map(it.wanted).filter((w) -> asked.contains(w.symbol)).distinct(),
+        )
     }
 
     /// Whether the definition `d` of this package is a const whose data is laid for every reader (`settled_piece`).

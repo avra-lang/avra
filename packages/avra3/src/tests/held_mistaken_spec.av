@@ -1,0 +1,132 @@
+// A const that only holds a fn is worked out whatever that fn is: a mistake in the fn is said once, where the fn is written,
+// by a check and by a build, wherever the fn stands and whether or not anything calls it.
+use tested.{standing}
+use @std.io.{this_process}
+use @std.process.{Command, cmd, inherited, tool_at}
+use @std.test.{in_folder, same, write_file}
+use @std.time.{now_ms}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+/// What no other run of these cases names, so the const is worked out here.
+once fn told_apart() -> string { "t${this_process()}_${now_ms()}" }
+
+/// The compiler asked to `verb` the directory `dir`.
+fn asked(verb: string, dir: string) -> Command { cmd(tool_at("avra3", standing().compiler), [verb, dir]) with { env: inherited().with_var(STD_ROOT, standing().std) } }
+
+/// Each refusal `c` says, by where it stands and its words: "none" where it ends well, all it says where it names no place.
+fn errors_of(c: Command) -> string {
+    match c.outcome() {
+        .Err(e) -> "failed: ${e.describe().message}",
+        .Ok(o) -> {
+            let words = "${o.out.stdout}\n${o.out.stderr}"
+            let said = words.split("\n").filter(placed).map(told)
+            when {
+                o.exit is .Clean -> "none"
+                said.is_empty() -> words
+                _ -> said.join(" / ")
+            }
+        },
+    }
+}
+
+/// Whether `line` opens a refusal: a file, a line and a column, then its words.
+fn placed(line: string) -> bool { line.split(":").length > 3 && line.split(":")[0].ends_with(".av") }
+
+/// The refusal `line` opens, as its file, its line and its words.
+fn told(line: string) -> string {
+    let parts = line.split(":")
+    "${parts[0].split("/").last()!}:${parts[1]}${parts.drop(3).join(":")}"
+}
+
+/// What a check and a build each say of `WRONG` in the file `file`, once.
+fn both(file: string) -> string {
+    let said = "${file}:1 this is `int`, and `string` is wanted here — the two cannot be one"
+    "${said} | ${said}"
+}
+
+/// A fn that answers a number where it says a text, on the line it opens.
+const WRONG: string = "fn wrong(n: int) -> string { n }\n"
+
+/// A const that holds `wrong` in a map worked out while the program is built.
+fn holding() -> string { "type Row = { name: string, run: fn(int) -> string }\nfn named(all: List<Row>) -> Map<string, fn(int) -> string> {\n    mut out: Map<string, fn(int) -> string> = {}\n    for r in all { out.set(r.name, r.run) }\n    out\n}\n@settled\nconst HELD: Map<string, fn(int) -> string> = named([Row { name: \"${told_apart()}\", run: wrong }])\n" }
+
+fn manifest(name: string, rest: string) -> string { "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n\n${rest}" }
+
+/// What a check and a build say of the program that ends `reads`, holding a wrong fn of its own.
+fn beside(reads: string) -> string { asked_of("${WRONG}use @std.meta.{settled}\n${holding()}${reads}") }
+
+/// What a check and a build say of the program `text`.
+fn asked_of(text: string) -> string {
+    in_folder(
+        (base) -> {
+            write_file(
+                "${base}/app/avra.toml",
+                manifest("app", "[bin]\nname = \"app\"\npath = \"src/main.av\"\n"),
+            )
+            write_file("${base}/app/src/main.av", text)
+            "${errors_of(asked("check", "${base}/app"))} | ${errors_of(asked("build", "${base}/app"))}"
+        },
+    )
+}
+
+/// A const that holds a fn which caught the number `k`.
+const CATCHING: string = "use @std.meta.{settled}\ntype Row = { run: fn(int) -> int }\nfn adding(k: int) -> Row { Row { run: (n) -> n + k } }\n@settled\nconst HELD: Row = adding(2)\nprintln(\"\${(HELD.run)(1)}\")\n"
+
+/// What is said of it, where its mark stands.
+const UNLAID: string = "main.av:4 error[consts.unlaid]: `HELD` is marked `@settled`, so it is worked out while the program is built and laid down as data — and its `run`, a `fn(int) -> int`, is no data"
+
+/// What a check of both packages and a build of the program say where the wrong fn is another package's.
+fn apart() -> string {
+    in_folder(
+        (base) -> {
+            write_file(
+                "${base}/lib/avra.toml",
+                manifest("@o/lib", "[lib]\npath = \"src/lib.av\"\n"),
+            )
+            write_file("${base}/lib/src/lib.av", "export ${WRONG}")
+            write_file(
+                "${base}/app/avra.toml",
+                manifest(
+                    "app",
+                    "[bin]\nname = \"app\"\npath = \"src/main.av\"\n\n[dependencies]\n\"@o/lib\" = { path = \"../lib\" }\n",
+                ),
+            )
+            write_file(
+                "${base}/app/src/main.av",
+                "use @o.lib.{wrong}\nuse @std.meta.{settled}\n${holding()}println(\"\${HELD.length}\")\n",
+            )
+            "${errors_of(asked("check", base))} | ${errors_of(asked("build", "${base}/app"))}"
+        },
+    )
+}
+
+spec "a mistake in a fn a const only holds" {
+    then "is said once, at the fn, where the program calls it through the const" {
+        same(beside("println((HELD.values()[0])(1))\n"), both("main.av"))
+    }
+    then "and where nothing calls it" {
+        same(beside("println(\"\${HELD.length}\")\n"), both("main.av"))
+    }
+    then "and where it is another package's" { same(apart(), both("lib.av")) }
+}
+
+/// A const worked out by calling a fn that reads it, handed over where nothing says the type it is called at.
+const RETURNING: string = "use @std.meta.{settled}\ntype Step<A, B> = { from: A, run: fn(A) -> B }\nfn stepped<A, B>(s: Step<A, B>) -> B { (s.run)(s.from) }\nfn reading(n: int) -> int { n + HELD }\n@settled\nconst HELD: int = stepped(Step { from: 4, run: reading })\nprintln(\"\${HELD}\")\n"
+
+/// One whose fn, which reads it, is called by its own type inside what a generic verb is handed.
+const CALLING: string = "use @std.meta.{settled}\ntype Row = { run: fn(int) -> int }\nfn over(rows: List<Row>) -> int { rows.map((r) -> (r.run)(1)).fold(0, (a, b) -> a + b) }\nfn reading(n: int) -> int { n + HELD }\n@settled\nconst HELD: int = over([Row { run: reading }])\nprintln(\"\${HELD}\")\n"
+
+/// What is said of the first, and of the second.
+const STOPPED: string = "main.av:5 error[consts.stopped]: `HELD` is marked `@settled`, so it is worked out while the program is built, and that stopped: avra: the const holds `reading` by its name, and working it out calls it"
+const CIRCLED: string = "main.av:5 error[consts.unrunnable]: `HELD` is marked `@settled`, so it is worked out while the program is built, by a tool — and none can run it: what it reads comes back to it: `HELD` names `reading`, which names `HELD`"
+
+spec "a settled const worked out by a fn that reads it" {
+    then "is refused by a check and by a build, though no call says that fn's type" { same(asked_of(RETURNING), "${STOPPED} | ${STOPPED}") }
+    then "and is refused by the whole way back where a call says it" { same(asked_of(CALLING), "${CIRCLED} | ${CIRCLED}") }
+}
+
+spec "a settled const whose fn caught something" {
+    then "is refused by a check and by a build, for no data holds what it caught" { same(asked_of(CATCHING), "${UNLAID} | ${UNLAID}") }
+}

@@ -1,20 +1,29 @@
-//! WHAT A PACKAGE SAYS OF ITSELF: each declaration as it is written, less a fn's body and a const's value, with its doc and its
-//! marks; a file's own words stand for a declaration that has none.
+//! WHAT A FILE SAYS OF ITSELF: each declaration as it is written, less a fn's body and a const's value, with its doc and its
+//! marks; what a component holds and what an `impl` gives, member by member.
 //!
-//! COST: a file is read once a text; a page asks every file, a name only those that spell it.
+//! COST: a file is read once a text, and as written alone, so nothing that makes declarations is built or run.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.syntax.{SyntaxTree}
-use avra.{AvraStmt}
+use avra.{AvraCmember, AvraDecl, AvraImpl_, AvraStmt}
 use items.{AvraItemKind, AvraSourceFile, statements}
 use marked.{doc_of}
-use package.{AvraPackage, AvraPart}
+use package.{AvraPackage}
 
 /// What opens a line of a file's own words.
 const FILE_WORDS: string = "//!"
 
-/// A declaration as its file documents it: its module, its name and kind, how it is written, the lines of its doc and each
-/// mark written on it.
+/// A member as its file documents it: its name, how it is written less a fn's body, and the lines of its doc.
+@Encoded
+export type AvraDocumentedMember = { name: string, signature: string, doc: List<string> }
+
+/// What an `impl` gives the type `of`: the trait it is of, where one is, and each fn of it.
+@Encoded
+export type AvraDocumentedImpl = { of: string, contract: string?, methods: List<AvraDocumentedMember> }
+
+/// A declaration as its file documents it: its module, its name and kind, how it is written, the lines of its doc, each
+/// mark written on it, what a component holds, and each part of what is written whole: a record's fields, an enum's
+/// variants, a trait's fns.
 @Encoded
 export type AvraDocumented = {
     module: string,
@@ -24,6 +33,8 @@ export type AvraDocumented = {
     signature: string,
     doc: List<string>,
     marks: List<string>,
+    members: List<AvraDocumentedMember>,
+    parts: List<AvraDocumentedMember>,
 }
 
 impl AvraDocumented {
@@ -31,47 +42,36 @@ impl AvraDocumented {
     fn address() -> string { if self.module == "" { self.name } else { "${self.module}.${self.name}" } }
 }
 
-/// What a file documents: its own words, and each declaration of it that has a name.
+/// What a file documents: its own words, each declaration of it that has a name, and each `impl`.
 @Encoded
-export type AvraFileDocs = { words: List<string>, declared: List<AvraDocumented> }
+export type AvraFileDocs = {
+    words: List<string>,
+    declared: List<AvraDocumented>,
+    impls: List<AvraDocumentedImpl>,
+}
 
 export impl AvraPackage {
     /// What the file `file` documents.
     @question
     fn documented(file: AvraSourceFile) -> AvraFileDocs {
         let module = self.module_home(file).join(".")
+        let names = self.item_names(file).map(it.declared)
+        let written = statements(self.tree(file))
         AvraFileDocs {
             words: file_words(self.text(file)),
             declared: [AvraDocumented {
                 module: module,
-                name: declared.name!,
-                kind: declared.kind,
+                name: names[i].name!,
+                kind: names[i].kind,
                 exported: s.decl()?.exported() != null,
                 signature: signature_written(s),
-                doc: (doc_of(s.tree, s.at) ?? "").split("\n").filter(it != ""),
+                doc: doc_lines(s.tree, s.at),
                 marks: s.annotation().map((a) -> node_text(a.tree, a.at)),
-            } for i, s in statements(self.tree(file)) for declared in [self.item_names(file)[i].declared] if declared.name != null && !declared.kind.follows()],
+                members: (s.decl()?.component_()?.cmember() ?? []).flat_map(member_documented),
+                parts: parts_documented(s),
+            } for i, s in written if names[i].name != null && !names[i].kind.follows()],
+            impls: [impl_documented(names[i].name!, d!) for i, s in written if names[i].name != null for d in [s.decl()?.impl_()] if d != null],
         }
-    }
-
-    /// Each declaration this package exports outside its tests.
-    fn page() -> List<AvraDocumented> {
-        self
-            .files_in([AvraPart.Package])
-            .flat_map((f) -> self.documented(f).declared.filter(it.exported))
-    }
-
-    /// Each declaration of this package named `name`, one with no doc of its own under its file's words.
-    fn documented_as(name: string) -> List<AvraDocumented> {
-        self
-            .files_naming([AvraPart.Package, AvraPart.Tests], name)
-            .map(self.documented)
-            .flat_map(
-                (f) -> f
-                    .declared
-                    .filter(it.name == name)
-                    .map((d) -> if d.doc.is_empty() { d with { doc: f.words } } else { d }),
-            )
     }
 }
 
@@ -80,18 +80,92 @@ fn file_words(text: string) -> List<string> {
     text
         .split("\n")
         .take_while(it.starts_with(FILE_WORDS))
-        .map((l) -> l.substring(FILE_WORDS.length, l.length).trim())
+        .map((l) -> unspaced(l.substring(FILE_WORDS.length, l.length)))
 }
 
-/// The declaration `s` as it is written, up to its body: a fn's block, a const's value, what a component holds. A type, an
+/// `line` less the one space its words stand after.
+fn unspaced(line: string) -> string { line.strip_prefix(" ") ?? line }
+
+/// The lines of the doc written right before the node `at` of `tree`.
+fn doc_lines(tree: SyntaxTree, at: int) -> List<string> {
+    let doc? = doc_of(tree, at) else { return [] }
+    doc.split("\n")
+}
+
+/// What the member `m` of a component is documented as: a field, an event, what it spreads or a fn; none for what it draws.
+fn member_documented(m: AvraCmember) -> List<AvraDocumentedMember> {
+    let d = m.decl()
+    if d != null { return method_documented(d!, m.at) }
+    let name? = m.word()?.written() ?? m.event()?.word()?.written() ?? m.name() else { return [] }
+    let whole? = m.tree.span_of(m.at) else { return [] }
+    let marked = m.annotation().last()
+    let from = if marked == null { whole.from } else { m.tree.span_of(marked!.at)?.to ?? whole.from }
+    [
+        AvraDocumentedMember {
+            name: name,
+            signature: m.tree.text.substring(from, whole.to).trim(),
+            doc: doc_lines(m.tree, m.at),
+        },
+    ]
+}
+
+/// What the statement `s` declares and is written whole documents, part by part.
+fn parts_documented(s: AvraStmt) -> List<AvraDocumentedMember> {
+    let d? = s.decl() else { return [] }
+    let fields = (d.type_()?.record_type()?.field() ?? []).flat_map(
+        (f) -> part_documented(f.tree, f.at, f.word()?.written()),
+    )
+    let variants = (d.enum_()?.variant() ?? []).flat_map(
+        (v) -> part_documented(v.tree, v.at, v.word()?.written()),
+    )
+    let owed = (d.trait_()?.block()?.stmt() ?? []).flat_map(
+        (m) -> if m.decl() == null { [] } else { method_documented(m.decl()!, m.at) },
+    )
+    fields.concat(variants).concat(owed)
+}
+
+/// What the node `at` of `tree`, a part named `name`, is documented as; none where it has no name.
+fn part_documented(tree: SyntaxTree, at: int, name: string?) -> List<AvraDocumentedMember> {
+    if name == null { return [] }
+    [
+        AvraDocumentedMember {
+            name: name!,
+            signature: node_text(tree, at).trim(),
+            doc: doc_lines(tree, at),
+        },
+    ]
+}
+
+/// What the fn `d`, a member whose doc stands before `at`, is documented as; none where it is no fn.
+fn method_documented(d: AvraDecl, at: int) -> List<AvraDocumentedMember> {
+    let name? = d.fn_()?.word()?.written() else { return [] }
+    [AvraDocumentedMember { name: name, signature: declared_head(d), doc: doc_lines(d.tree, at) }]
+}
+
+/// What the `impl` `i`, of the type named `of`, is documented as.
+fn impl_documented(of: string, i: AvraImpl_) -> AvraDocumentedImpl {
+    let head = i.head()
+    AvraDocumentedImpl {
+        of: of,
+        contract: if i.target() == null || head == null { null } else { node_text(i.tree, head!.at) },
+        methods: [m for s in i.block()?.stmt() ?? [] for d in [s.decl()] if d != null for m in method_documented(d!, s.at)],
+    }
+}
+
+/// The statement `s` as it is written, up to its body: a fn's block, a const's value, what a component holds. A type, an
 /// enum and a trait are read whole.
 fn signature_written(s: AvraStmt) -> string {
     let d? = s.decl() else { return node_text(s.tree, s.at) }
-    let whole? = s.tree.span_of(d.at) else { return "" }
+    declared_head(d)
+}
+
+/// The declaration `d` as it is written, up to its body.
+fn declared_head(d: AvraDecl) -> string {
+    let whole? = d.tree.span_of(d.at) else { return "" }
     let value = d.const_()?.expr()?.at
     let body = value ?? d.fn_()?.block()?.at ?? d.component_()?.cmember()?.first()?.at
-    let ends = if body == null { whole.to } else { s.tree.span_of(body!)?.from ?? whole.to }
-    let head = s.tree.text.substring(whole.from, ends).trim()
+    let ends = if body == null { whole.to } else { d.tree.span_of(body!)?.from ?? whole.to }
+    let head = d.tree.text.substring(whole.from, ends).trim()
     let told = if value == null && body == null { head } else { head.strip_suffix(if value == null { "{" } else { "=" }) ?? head }
     (told.strip_prefix("export ") ?? told).trim()
 }
@@ -100,4 +174,11 @@ fn signature_written(s: AvraStmt) -> string {
 fn node_text(tree: SyntaxTree, at: int) -> string {
     let span? = tree.span_of(at) else { return "" }
     tree.text.substring(span.from, span.to)
+}
+
+/// The first sentence of the doc `doc`.
+export fn first_said(doc: List<string>) -> string {
+    let said = doc.take_while(it != "").join(" ")
+    let ends = said.index_of(". ")
+    if ends < 0 { said } else { said.substring(0, ends + 1) }
 }

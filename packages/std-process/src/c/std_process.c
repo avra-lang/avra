@@ -143,11 +143,13 @@ int64_t avra_proc_executable(const char* path) {
    door that mints a managed box. This C opens, signals, reaps and
    reports readiness; what flows is not its business.  */
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -187,12 +189,14 @@ void avra_mem_let_go(void);
 // A descriptor about to close: whoever the scheduler has parked on it
 // is woken, and its watch is forgotten before the number is reused.
 void avra_fiber_fd_closing(int64_t fd);
+void avra_cores_leave_hook(void (*leave)(void));
+int64_t avra_proc_signal(int64_t h, int64_t sig, int64_t to_group);
 
 enum {
     PROC_PIPE_IN = 0x1, PROC_PIPE_OUT = 0x2, PROC_PIPE_ERR = 0x4, PROC_MERGE_ERR = 0x8,
     PROC_NULL_IN = 0x10, PROC_NULL_OUT = 0x20, PROC_NULL_ERR = 0x40,
     PROC_INHERIT_IN = 0x80, PROC_INHERIT_OUT = 0x100, PROC_INHERIT_ERR = 0x200,
-    PROC_NEW_PGROUP = 0x400, PROC_NEW_SESSION = 0x800, PROC_INHERIT_ENV = 0x2000
+    PROC_NEW_PGROUP = 0x400, PROC_NEW_SESSION = 0x800, PROC_INHERIT_ENV = 0x2000, PROC_OUTLIVES = 0x4000
 };
 
 /* A status is a TAGGED word — never a small code, so an exit of 0 and
@@ -209,6 +213,7 @@ typedef struct {
     int pgid;
     int group;
     int group_gone;         /* the group has been observed EMPTY once */
+    pid_t ends_with;        /* the process it ends with; 0 where it outlives the one that began it */
     int in_fd, out_fd, err_fd;
     int in_gone, out_gone, err_gone; /* observed HUP/ERR with nothing left to drain */
     int exit_fd;            /* readable once the child has ended; -1 where none could be opened */
@@ -228,11 +233,77 @@ static Proc* proc_at(int64_t h) {
 static int64_t proc_slot(void) {
     for (int64_t i = 0; i < g_nprocs; i++) if (!g_procs[i].live) return i;
     int64_t n = g_nprocs ? g_nprocs * 2 : 16;
-    g_procs = (Proc*)realloc(g_procs, (size_t)n * sizeof(Proc));
-    for (int64_t i = g_nprocs; i < n; i++) { memset(&g_procs[i], 0, sizeof(Proc)); g_procs[i].gen = 1; }
+    /* a signal's handler may be reading the table that was: it stays */
+    Proc* grown = (Proc*)calloc((size_t)n, sizeof(Proc));
+    if (g_nprocs) memcpy(grown, g_procs, (size_t)g_nprocs * sizeof(Proc));
+    for (int64_t i = g_nprocs; i < n; i++) grown[i].gen = 1;
     int64_t at = g_nprocs;
+    g_procs = grown;
     g_nprocs = n;
     return at;
+}
+
+/* A CHILD ENDS WITH THE PROCESS THAT BEGAN IT: as that one exits, or is
+   ended by a signal nobody in it waits for, TERM goes to the tree of
+   each child still standing. A fork holds a copy of this table and none
+   of its children, so each names the process it ends with. Only kill(2)
+   is called: a signal's handler runs it. */
+static void children_ended(void) {
+    pid_t own = getpid();
+    Proc* all = g_procs;
+    for (int64_t i = 0; i < g_nprocs; i++)
+        if (all[i].live && all[i].ends_with == own && all[i].pid > 0) (void)avra_proc_signal((all[i].gen << 32) | i, SIGTERM, 1);
+}
+
+static const int g_ending[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
+static struct sigaction g_ending_prior[sizeof g_ending / sizeof g_ending[0]];
+
+/* How many starts are under way, and the signal this process was told to
+   end by, 0 where none. A start is counted before it reads the signal,
+   and a signal noted before it reads the count, so on whatever threads
+   the two meet, one of them sees the other. */
+static atomic_int g_starting, g_told;
+
+/* The signal ends this process as it would have, its children told: at
+   once, or where a child is being started, once that one is listed. */
+static void ended_by(int sig) {
+    atomic_store(&g_told, sig);
+    if (atomic_load(&g_starting)) return;
+    children_ended();
+    for (size_t i = 0; i < sizeof g_ending / sizeof g_ending[0]; i++)
+        if (g_ending[i] == sig) sigaction(sig, &g_ending_prior[i], NULL);
+    raise(sig);
+    atomic_store(&g_told, 0);
+}
+
+/* Armed at each start: a signal that is ignored or already heard so is
+   left as it is, one that a wait held then is armed by a later start. */
+static void ending_watched(void) {
+    static int leaves = 0;
+    if (!leaves) { leaves = 1; atexit(children_ended); avra_cores_leave_hook(children_ended); }
+    for (size_t i = 0; i < sizeof g_ending / sizeof g_ending[0]; i++) {
+        struct sigaction now, mine;
+        if (sigaction(g_ending[i], NULL, &now) != 0 || now.sa_handler == SIG_IGN || now.sa_handler == ended_by) continue;
+        memset(&mine, 0, sizeof mine);
+        mine.sa_handler = ended_by;
+        mine.sa_flags = SA_ONSTACK | SA_NODEFER;
+        sigemptyset(&mine.sa_mask);
+        g_ending_prior[i] = now;
+        sigaction(g_ending[i], &mine, NULL);
+    }
+}
+
+/* The child being started is listed, or never ran. */
+static void start_over(void) {
+    atomic_fetch_sub(&g_starting, 1);
+    int told = atomic_load(&g_told);
+    if (told) ended_by(told);
+}
+
+/* No child is started once this process was told to end. */
+static void start_begun(void) {
+    ending_watched();
+    while (atomic_fetch_add(&g_starting, 1), atomic_load(&g_told)) start_over();
 }
 
 static void close_fd(int* fd) {
@@ -412,6 +483,8 @@ int64_t avra_proc_spawn(int64_t token, const char* file, const char* cwd, int64_
     fflush(NULL);
     pid_t pid = -1;
     avra_mem_settle();
+    int ends_with_us = !(flags & PROC_OUTLIVES);
+    if (ends_with_us) start_begun();
     int started = (cargv && cenvp) ? posix_spawn(&pid, file, &fa, &at, cargv, cenvp) : ENOMEM;
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
@@ -423,7 +496,11 @@ int64_t avra_proc_spawn(int64_t token, const char* file, const char* cwd, int64_
     close_fd(&in[0]);
     close_fd(&out[1]);
     close_fd(&err[1]);
-    if (started != 0) { rc = -started; goto fail; }
+    if (started != 0) {
+        if (ends_with_us) start_over();
+        rc = -started;
+        goto fail;
+    }
     if (in[1] >= 0) fcntl(in[1], F_SETFL, O_NONBLOCK);
     if (out[0] >= 0) fcntl(out[0], F_SETFL, O_NONBLOCK);
     if (err[0] >= 0) fcntl(err[0], F_SETFL, O_NONBLOCK);
@@ -441,6 +518,7 @@ int64_t avra_proc_spawn(int64_t token, const char* file, const char* cwd, int64_
     p->out_fd = out[0];
     p->err_fd = err[0];
     p->exit_fd = exit_fd_of(pid);
+    if (ends_with_us) { p->ends_with = getpid(); start_over(); }
     return (gen << 32) | idx;
 
 fail:
@@ -450,6 +528,42 @@ fail:
     close_fd(&out[0]); close_fd(&out[1]);
     close_fd(&err[0]); close_fd(&err[1]);
     return rc;
+}
+/* THIS PROCESS BECOMES `file`, run with the staged words and variables:
+   its id, its parent, its terminal and its streams stay, and every
+   signal reaches the program. No other descriptor goes along: one that
+   holds a lock would hold it as long as the program runs. It leaves as
+   any process does first, what it owed at its end done, and the last
+   thing of its leaving is the new program. Answers only -errno, where
+   that could not be tried. */
+static char** g_becomes_words = NULL;
+static char** g_becomes_vars = NULL;
+
+static void becomes(void) {
+    if (!g_becomes_words) return;
+    sigset_t none;
+    sigemptyset(&none);
+    signal(SIGPIPE, SIG_DFL);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    fflush(NULL);
+    DIR* open_now = opendir("/dev/fd");
+    for (struct dirent* e; open_now && (e = readdir(open_now));)
+        if (atoi(e->d_name) > 2) fcntl(atoi(e->d_name), F_SETFD, FD_CLOEXEC);
+    execve(g_becomes_words[0], g_becomes_words, g_becomes_vars);
+    fprintf(stderr, "avra: %s could not be run: %s\n", g_becomes_words[0], strerror(errno));
+    _exit(127);
+}
+
+/* the first registered is the last run */
+__attribute__((constructor)) static void becomes_ready(void) { atexit(becomes); }
+
+int64_t avra_proc_becomes(int64_t token, const char* file, int64_t flags) {
+    if (token != g_stage_gen || g_stage_gen == 0) return -EINVAL;
+    char* named = strdup(file);
+    g_becomes_vars = envp_of((flags & PROC_INHERIT_ENV) ? environ : NULL);
+    g_becomes_words = named ? argv_of(named) : NULL;
+    if (!g_becomes_words || !g_becomes_vars) { g_becomes_words = NULL; return -ENOMEM; }
+    exit(0);
 }
 
 /* One of the child's streams as a DESCRIPTOR — 0 its stdin, 1 its

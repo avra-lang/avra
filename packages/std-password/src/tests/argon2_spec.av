@@ -1,0 +1,107 @@
+// The vendored Argon2 answers what its standard and its authors say it does: RFC 9106's own Argon2id vector, which has a key
+// and data beside the password, and every hash its authors test their own C with.
+use @std.test.{same}
+use @std.text.{hex}
+
+extern fn avra_password_begun_keyed(
+    password: Bytes,
+    n: int,
+    salt: Bytes,
+    salt_n: int,
+    key: Bytes,
+    key_n: int,
+    beside: Bytes,
+    beside_n: int,
+    t: int,
+    m: int,
+    p: int,
+) -> ptr?
+extern fn avra_password_begun_again(text: string, text_n: int, password: Bytes, n: int) -> ptr?
+extern fn avra_password_filled(work: ptr) -> int
+extern fn avra_password_same(work: ptr) -> int
+extern fn avra_password_octets(work: ptr) -> ptr
+extern fn avra_password_ended(work: ptr)
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
+
+/// What `read` answers of the hash `begun`, made to its end.
+fn made<T>(begun: ptr?, read: fn(ptr) -> T) -> T {
+    let work = begun!
+    defer avra_password_ended(work)
+    while avra_password_filled(work) == 1 {}
+    read(work)
+}
+
+/// `n` octets, each `octet`.
+fn run(octet: int, n: int) -> Bytes { [octet for _i in 0..n].bytes()! }
+
+fn right(text: string, password: string) -> string {
+    let b = password.bytes()
+    "${made(avra_password_begun_again(text, text.length, b, b.length), (work) -> avra_password_same(work))}"
+}
+
+spec "Argon2id" {
+    then "makes RFC 9106's tag, 32 KiB passed over three times in four lanes" {
+        let begun = avra_password_begun_keyed(
+            run(1, 32),
+            32,
+            run(2, 16),
+            16,
+            run(3, 8),
+            8,
+            run(4, 12),
+            12,
+            3,
+            32,
+            4,
+        )
+        same(
+            made(begun, (work) -> hex(avra_bytes_adopted(avra_password_octets(work), 32))),
+            RFC_TAG,
+        )
+    }
+    then "makes every hash its authors test it with, and is wrong for another password" {
+        let missed = [h for h in AUTHORS if right(h.text, h.password) != "1" || right(h.text, "another") != "0"]
+        same([h.text for h in missed].join("\n"), "")
+    }
+}
+
+type Known = { password: string, text: string }
+
+/// RFC 9106, section 5.3.
+const RFC_TAG: string = "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+
+/// `src/test.c` of the release, its Argon2id hashes.
+const AUTHORS: List<Known> = [
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+    },
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=262144,t=2,p=1$c29tZXNhbHQ$eP4eyR+zqlZX1y5xCFTkw9m5GYx0L5YWwvCFvtlbLow",
+    },
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4",
+    },
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=256,t=2,p=2$c29tZXNhbHQ$bQk8UB/VmZZF4Oo79iDXuL5/0ttZwg2f/5U52iv1cDc",
+    },
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=65536,t=1,p=1$c29tZXNhbHQ$9qWtwbpyPd3vm1rB1GThgPzZ3/ydHL92zKL+15XZypg",
+    },
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=65536,t=4,p=1$c29tZXNhbHQ$kCXUjmjvc5XMqQedpMTsOv+zyJEf5PhtGiUghW9jFyw",
+    },
+    Known {
+        password: "differentpassword",
+        text: "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$C4TWUs9rDEvq7w3+J4umqA32aWKB1+DSiRuBfYxFj94",
+    },
+    Known {
+        password: "password",
+        text: "$argon2id$v=19$m=65536,t=2,p=1$ZGlmZnNhbHQ$vfMrBczELrFdWP0ZsfhWsRPaHppYdP3MVEMIVlqoFBw",
+    },
+]

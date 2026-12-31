@@ -29,6 +29,7 @@ use features.consts.unsettled.{AvraConstUnsettled, AvraPackage as UnsettledPacka
 use unwritten.{AvraPackage as UnwrittenPackage}
 use parks.{rows_called}
 use homes.{AvraPackage as HomedPackage}
+use held_fns.{AvraPackage as HeldPackage, held_word_told}
 use items.{
     AvraGeneratorCall,
     AvraItemKind,
@@ -64,9 +65,12 @@ export fn for_consts() -> bool { env(IN_TOOL) == READS_CONSTS }
 
 /// What a definition names: whether it calls a row that reads the program's declarations, whether it makes a call whose fn
 /// its own text does not say — a trait's method, by a `dyn` value or a type parameter — and each definition it names, called
-/// or handed on.
+/// or handed on; and those of them that are fns it names and calls nowhere.
 @Encoded
-export type AvraMentions = { looks: bool, open: bool, names: List<AvraDefiner> }
+export type AvraMentions = { looks: bool, open: bool, names: List<AvraDefiner>, held: List<AvraDefiner> = [] }
+
+/// Each fn of `named` that is none of `called`.
+fn fns_apart(named: List<AvraDefiner>, called: List<AvraDefiner>) -> List<AvraDefiner> { named.filter((d) -> d.item.declared.kind == AvraItemKind.Fn && !called.contains(d)) }
 
 /// A const no wave holds yet, and each const its working out may read.
 type AvraWaiting = { of: AvraDefiner, reads: List<AvraDefiner> }
@@ -148,7 +152,7 @@ export impl AvraPackage {
             rt_sig_of(d.item.declared.name ?? "")?.reach == Reach.Lookup { return true }
         let looking = (at: AvraDefiner) -> AvraPackage { name: at.package }.looks_up(at)
         let written = self.defs_named(d)
-        if written != null { return written!.filter(it != d).any(looking) }
+        if written != null { return written!.names.filter(it != d).any(looking) }
         if !self.may_look_up(d) { return false }
         let n = self.mentions(d)
         n.looks || n.names.any(looking)
@@ -160,22 +164,37 @@ export impl AvraPackage {
     fn mentions(d: AvraDefiner) -> AvraMentions {
         let texts = self.definition_texts(d)
         let written = self.defs_named(d)
-        if written != null { return AvraMentions { looks: false, open: false, names: written! } }
+        if written != null {
+            return AvraMentions {
+                looks: false,
+                open: false,
+                names: written!.names,
+                held: fns_apart(written!.names, written!.called),
+            }
+        }
         let sites = self.resolution(d.file, texts, null).sites
         let called = [c! for s in sites for c in [s.resolved.reaches()] if c != null]
         let bodies = called.flat_map(it.bodies()).distinct().flat_map((s) -> defining(s, self.name))
+        let words = self.words_name(d)
         AvraMentions {
             looks: called.flat_map(rows_called).any(rt_sig_of(it)?.reach == Reach.Lookup),
             open: called.length < sites.length ||
                 called.any(it is .Dispatched(_, _)) ||
                 bodies.any(it.item.declared.kind == AvraItemKind.Trait),
-            names: bodies.concat(self.words_name(d)).distinct(),
+            names: bodies.concat(words).distinct(),
+            held: fns_apart(words, bodies),
         }
     }
 
     /// Each definition the definition `d` of this package reads or may call: what it names, and what it gathers where it is a collect.
     /// Asked by the order consts settle in, and by no question that comes back to itself: what is gathered names what gathers it.
     fn reads_of(d: AvraDefiner) -> List<AvraDefiner> { self.mentions(d).names.concat(self.members_gathered(d)).distinct() }
+
+    /// Those of them working a const out rests on, where of the fns it holds it may call those of `run` alone.
+    fn reads_running(d: AvraDefiner, run: List<AvraDefiner>) -> List<AvraDefiner> {
+        let held = self.fns_held(d).filter((f) -> !run.contains(f))
+        self.reads_of(d).filter((r) -> !held.contains(r))
+    }
 
     /// Each definition the words of the definition `d` of this package name.
     fn words_name(d: AvraDefiner) -> List<AvraDefiner> {
@@ -341,6 +360,8 @@ export impl AvraPackage {
                 uses: [],
                 apart: self.names_apart(d),
                 asks: true,
+                runs: self.named_beneath(d).runs.map(held_word_told),
+                holds: self.named_beneath(d).holds.map(held_word_told),
             },
         )
     }
@@ -464,6 +485,8 @@ export impl AvraPackage {
                 uses: w.uses.get().values(),
                 print: print_of(t),
                 apart: self.names_apart(d),
+                runs: self.named_beneath(d).runs.map(held_word_told),
+                holds: self.named_beneath(d).holds.map(held_word_told),
             },
         )
     }

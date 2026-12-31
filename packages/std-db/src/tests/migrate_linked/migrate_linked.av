@@ -1,0 +1,74 @@
+// proves: `migrate_all(db, models)` brings a database to models that are linked — one naming another declared after it, two
+// linked each to the other, one linked to itself, and a `Many` — as each model's own `migrate` does, and a second start over
+// the same database takes no step; a type gathered with no `@model` on it is refused by name
+use @std.db.{Many, model}
+use @std.db.models.{Found, migrate_all}
+use @std.errors.{Error}
+use @std.meta.{Marker, Named}
+use @std.sqlite.{Db, sql}
+use @std.sqlite.error.{SqlError}
+
+@model
+type Book = {
+    id: int = 0,
+    title: string,
+    author: Author,
+}
+
+@model
+type Author = {
+    id: int = 0,
+    name: string,
+    favourite: Book?,
+    @via(author) books: Many<Book> = Many {},
+}
+
+@model
+type Topic = {
+    id: int = 0,
+    name: string,
+    @cascade parent: Topic?,
+}
+
+collect models: List<Found> = @model in closure as Found { model: it, name: it.name } by it.name
+
+/// The mark of a type that is gathered and is no model.
+fn stray(_d: Named) -> Marker { Marker {} }
+
+@stray
+type Leaflet = { id: int = 0, text: string }
+
+collect strays: List<Found> = @stray in closure as Found { model: it, name: it.name } by it.name
+
+/// Every table of the database, as it says it was made.
+fn schema(db: Db) -> Result<string, SqlError> {
+    let rows = db.all(
+        sql(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_\\_%' ESCAPE '\\' AND name NOT LIKE 'avra%' ORDER BY name",
+        ),
+    )?
+    let lines = [r.values[0].text()? for r in rows]
+    lines.join("\n")
+}
+
+fn told(db: Db, found: List<Found>) -> string {
+    match migrate_all(db, found) { .Ok(n) -> "steps ${n}", .Err(e) -> e.describe().message }
+}
+
+/// A database each model was brought up in alone.
+fn alone() -> Result<Db, SqlError> {
+    let db = Db.memory()?
+    let steps = [Author.migrate(db), Book.migrate(db), Topic.migrate(db)].filter(it is .Ok)
+    if steps.length < 3 { fail SqlError.defect("a model was not brought up alone") }
+    db
+}
+
+fn story() -> Result<string, SqlError> {
+    let db = Db.memory()?
+    let first = told(db, models)
+    let again = told(db, models)
+    let whole = schema(db)?
+    "${[m.name for m in models].join(" ")}\n${first}, then ${again}\n${told(db, strays)}\nas alone ${whole == schema(alone()?)?}\n${whole}"
+}
+
+match story() { .Ok(s) -> s, .Err(e) -> "FAILED ${e.message}" }

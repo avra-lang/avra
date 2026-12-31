@@ -1,0 +1,166 @@
+//! `avra dev` over a package whose own program is a server, as the command runs it. `run_through` and what it asks are shows.av's.
+use @std.http.fetch.{Payload, fetch, options}
+use @std.http_message.message.{Method}
+use @std.http.http.{header_pair}
+use @std.net.{connect}
+use @std.process.{Child, Ready, Tool, exit_text}
+use @std.task.{Sig}
+use @std.test.{awaited, case_dir, must, same, write_file}
+use @std.text.{parse_int}
+use @std.time.{ms, secs}
+
+/// A server whose page says `words`, a piece of a page at `/piece`, a page that closes nothing at `/bare`, plain text at `/hello`.
+fn draws(words: string) -> string {
+    "use @std.http.http.{Response, header_pair, text}\nuse @std.http.route.{get}\nuse @std.process.{Exit, exit}\nuse @std.http.server.{server}\n\nfn html(body: string) -> Response { text(200, body) with { headers: [header_pair(\"content-type\", \"text/html; charset=utf-8\"), header_pair(\"etag\", \"\\\"one\\\"\")] } }\n\nserver app {\n    get \"/\" { _req -> html(\"<html><body><h1>${words}</h1></body></html>\") }\n    get \"/piece\" { _req -> html(\"<p>${words}</p>\") }\n    get \"/hello\" { _req -> \"${words}\" }\n    get \"/end\" { _req -> {\n        exit(Exit.Code(7))\n        \"\"\n    } }\n}\nlet ran = app.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n"
+}
+
+/// The package `name` whose program is `source`; its root.
+fn app_with(name: string, source: string) -> string {
+    let root = "${case_dir()}/${name}"
+    write_file("${root}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n")
+    write_file("${root}/src/main.av", source)
+    root
+}
+
+/// What a browser that opens `target` is given: its status, how it may be kept, and the document.
+fn opened(port: int, target: string) -> string {
+    let o = options() with { headers: [
+        header_pair("accept", "text/html"),
+        header_pair("sec-fetch-dest", "document"),
+        header_pair("accept-encoding", "gzip"),
+    ] }
+    match fetch(Method.Get, "http://127.0.0.1:${port}${target}", Payload.Empty, o) {
+        .Ok(a) -> "${a.status} ${a.header("cache-control") ?? "-"} ${a.header("etag") ?? "-"} ${a.body.text() ?? "?"}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What dev names the run a document was drawn by.
+fn run_of(document: string) -> string {
+    (document.split("<meta name=\"avra-module\" content=\"").last() ?? "").split("\"").first() ?? ""
+}
+
+/// The page, each other answer, a save, and what the page then is.
+fn after_a_save(root: string, port: int) -> List<string> {
+    let before = opened(port, "/")
+    let others = [
+        opened(port, "/piece"),
+        asked_for(port, "/piece"),
+        asked_for(port, "/hello"),
+        asked_for(port, "/@dev/client.js"),
+    ]
+    write_file("${root}/src/main.av", draws("two"))
+    let _ = awaited(() -> page_told(port).contains("run 2"))
+    [before, opened(port, "/"), page_comes_to(port, "run 2")].concat(others)
+}
+
+/// A save that does not build, the server's end, and a save that mends it: what the page is at each.
+fn after_breaking(root: string, port: int) -> List<string> {
+    write_file("${root}/src/main.av", "fn main( {\n")
+    let told = page_comes_to(port, "did not build")
+    let runs_on = opened(port, "/")
+    let _ = asked_for(port, "/end")
+    let _ = page_comes_to(port, "ended by itself")
+    let down = opened(port, "/")
+    write_file("${root}/src/main.av", draws("mended"))
+    let _ = awaited(() -> page_told(port).contains("run 2"))
+    [told, runs_on, down, opened(port, "/")]
+}
+
+/// A server that takes half a second to end once it is told to.
+const LINGERS: string = "use @std.http.route.{get}\nuse @std.http.server.{server}\nuse @std.process.{Exit, exit}\nuse @std.task.{signals}\nuse @std.time.{ms, sleep}\n\nserver app { get \"/hello\" { _req -> \"up\" } }\n\nfn serving() { let ran = app.run()\nif ran is .Err(e) { eprintln(e.describe().message) } }\n\nlet told = signals([.Term])\nlet _serving = spawn serving()\nlet _sig = told.next()\nsleep(ms(500))\nexit(Exit.Clean)\n"
+
+/// A server that says `words`, and whose `/stream` is a stream of events that stays open and says nothing.
+fn streams(words: string) -> string {
+    "use @std.http.route.{get}\nuse @std.http.server.{server}\nuse @std.http.sse.{Next, Resume, Source, events}\nuse @std.time.{secs, sleep}\n\nfn quiet() -> Source { Source { next: (d) -> {\n    sleep(d)\n    Next.Quiet\n} } }\n\nserver app {\n    get \"/hello\" { _req -> \"${words}\" }\n    get \"/stream\" { req -> events(req, secs(15)) { _at -> Resume.From(quiet()) } }\n}\nlet ran = app.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n"
+}
+
+/// What a save shows while a page holds a stream of the server open.
+fn saved_beside_a_stream(root: string, port: int) -> List<string> {
+    let c = must(connect("127.0.0.1", port, secs(5)))
+    must(c.write("GET /stream HTTP/1.1\r\nHost: h\r\nAccept: text/event-stream\r\n\r\n".bytes()))
+    let head = (must(c.read(65536)) ?? "".bytes()).text_lossy()
+    write_file("${root}/src/main.av", streams("two"))
+    let _ = awaited(() -> asked_for(port, "/hello") == "200 two")
+    let now = asked_for(port, "/hello")
+    c.dropped()
+    ["${head.contains("200 OK")}", now]
+}
+
+/// How dev over a server that lingers ends where `sig` is sent to it, and whether that server's port still answers.
+fn stopped_by(server: Tool, name: string, sig: Sig) -> string {
+    mut child: Child = must(
+        dev_asked(server, ["--port", "0", app_with(name, LINGERS)]).start(
+            Ready.Line(" at http://127.0.0.1:"),
+            ms(120000),
+        ),
+    )
+    let behind = parse_int(
+        (child.said().stdout.split(" runs on 127.0.0.1:").last() ?? "").split("\n").first() ?? "",
+    ) ?? 0
+    let up = asked_for(behind, "/hello")
+    child.relayed(sig)
+    let how = exit_text(must(child.wait(null)).exit)
+    "${up}; ${how}; ${asked_for(behind, "/hello") == up}"
+}
+
+spec "avra dev — a server alone" {
+    let server = dev_built()
+    given "a save" {
+        let root = app_with("alone", draws("one"))
+        let s = run_through(server, root, (port: int) -> after_a_save(root, port))
+        then "its page is served with the dev client in it, and no browser keeps it" {
+            s.after[0].starts_with("200 no-store - <html><body><h1>one</h1>") &&
+                s.after[0].contains("src=\"/@dev/client.js\"></script></body>")
+        }
+        then "the save is served, and the page is told of another run than drew it" {
+            s.after[1].contains("<h1>two</h1>") &&
+                run_of(s.after[0]) == "run 1" &&
+                run_of(s.after[1]) == "run 2" &&
+                s.after[2].starts_with("built\ndata: run 2")
+        }
+        then "a document that closes no body carries it too" { s.after[3].contains("<p>one</p>") && s.after[3].contains("/@dev/client.js") }
+        then "a piece a script asks for, and what is no HTML, are the server's own" {
+            s.after[4] == "200 <p>one</p>" && s.after[5] == "200 one"
+        }
+        then "the client is dev's" { s.after[6].contains("/@dev/events") }
+        then "dev ends clean" { same(s.status, "clean") }
+    }
+    given "a save that does not build, then the server's end, then a mend" {
+        let root = app_with("breaks", draws("one"))
+        let s = run_through(server, root, (port: int) -> after_breaking(root, port))
+        then "the page is told, and the server before it serves on" {
+            s.after[0].contains("did not build") && s.after[1].contains("<h1>one</h1>")
+        }
+        then "while none serves, a browser is given a document that waits for one" {
+            s.after[2].starts_with("502 no-store") && s.after[2].contains("/@dev/client.js")
+        }
+        then "the mended one is another run" { s.after[3].contains("<h1>mended</h1>") && run_of(s.after[3]) != run_of(s.after[2]) }
+    }
+    given "one that never stood" {
+        let s = run_through(
+            server,
+            app_with("never", "${draws("one")}fn main( {\n"),
+            (port: int) -> [opened(port, "/")],
+        )
+        then "the compiler's words are in the terminal, and a browser is given what will show them" {
+            s.err.contains(":8: expected") &&
+                s.page.starts_with("failed") &&
+                s.after[0].contains("/@dev/client.js")
+        }
+        then "dev ends with 1" { same(s.status, "with code 1") }
+    }
+    given "a save while a page holds a stream open" {
+        let root = app_with("streams", streams("one"))
+        let s = run_through(server, root, (port: int) -> saved_beside_a_stream(root, port))
+        then "is served all the same" { same(s.after.join(" "), "true 200 two") }
+    }
+    given "a terminal that closes, and a quit" {
+        then "dev stops, and leaves no server" {
+            same(
+                "${stopped_by(server, "hung_up", .Hup)} / ${stopped_by(server, "quit", .Quit)}",
+                "200 up; clean; false / 200 up; clean; false",
+            )
+        }
+    }
+}

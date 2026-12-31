@@ -1,0 +1,36 @@
+//! A SHIFT LAID WHERE IT STANDS: the machine's own, behind one test of its count. LLVM drops the test once it knows the
+//! count, as it does where a fn that takes one is laid in its caller. A count outside the word is poison in LLVM: there the
+//! runtime's own shift is called, which stops the program in its words.
+/// The bits of a word: the first number that is no count.
+const WORD_BITS: int = 64
+
+impl Emit {
+    /// `a` shifted left by the count `n`, or right, the sign kept.
+    mut fn shift_laid(left: bool, a: ptr, n: ptr) -> ptr {
+        if !plain_shift(n) { self.count_held(left, a, n) }
+        if left { avra_llvm_build_shl(self.b, a, n, "shl") } else { avra_llvm_build_ashr(self.b, a, n, "ashr") }
+    }
+
+    /// What follows runs only where `n` is a count.
+    mut fn count_held(left: bool, a: ptr, n: ptr) {
+        let held = avra_llvm_append_basic_block(self.lc, self.fn_val, "count")
+        let past = avra_llvm_append_basic_block(self.lc, self.fn_val, "no_count")
+        let _ = avra_llvm_build_cond_br(
+            self.b,
+            avra_llvm_build_icmp(self.b, INT_ULT, n, self.word(WORD_BITS), "in_word"),
+            held,
+            past,
+        )
+        avra_llvm_position_at_end(self.b, past)
+        let _ = self.call(if left { "avra_int_shl" } else { "avra_int_shr" }, [a, n])
+        let _ = avra_llvm_build_unreachable(self.b)
+        avra_llvm_position_at_end(self.b, held)
+    }
+}
+
+/// Whether a shift's count is a constant within the word, which needs no test.
+fn plain_shift(n: ptr) -> bool {
+    if avra_llvm_is_const_int(n) == 0 { return false }
+    let count = avra_llvm_const_int_sext(n)
+    count >= 0 && count < WORD_BITS
+}

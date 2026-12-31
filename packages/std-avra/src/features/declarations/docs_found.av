@@ -1,0 +1,319 @@
+//! WHAT AN ADDRESS NAMES IN THE DOCS: a package, a module of one, a declaration, or a member of one, looked for in the package
+//! stood in, then in those its manifest names, then in std. An address is a package, a module, a name and a member, never a place on a disk.
+//!
+//! COST: a name is one probe of an index over the files of the packages looked in, and a read of each file it stands in; an
+//! edit moves that file's own names alone. A name nothing has is set beside every name there is.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_key, question}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists}
+use @std.path.{stem_of}
+use features.declarations.documented.{
+    AvraDocumented,
+    AvraDocumentedImpl,
+    AvraDocumentedMember,
+    AvraFileDocs,
+    AvraPackage as DocumentedPackage,
+}
+use items.{AvraPackageFile, AvraSourceFile}
+use features.declarations.bringing.{std_carried}
+use package.{AvraPackage, AvraPart, STD_PREFIX}
+use package_names.{AvraPackageName, spelled_by_use}
+use spelling.{slips_of}
+
+/// How a name stands in a file: declared there, held by the declaration `of`, or the type an `impl` there is of.
+@Encoded
+export enum AvraDocsStands {
+    Declared(exported: bool)
+    Held(of: string)
+    Given
+}
+
+/// Where a name stands: the file, and how.
+@Encoded
+export type AvraDocsPlace = { at: AvraPackageFile, stands: AvraDocsStands }
+
+/// Where each name the file `at` documents stands in it.
+@question
+@by_key
+export fn docs_names_in(at: AvraPackageFile) -> Map<string, List<AvraDocsPlace>> {
+    let docs = AvraPackage { name: at.package }.documented(at.file)
+    let held = docs.declared.flat_map(
+        (d) -> d.members.concat(d.parts).map((m) -> stood(m.name, AvraDocsStands.Held(d.name))),
+    )
+    let given = docs.impls.flat_map(
+        (i) -> [stood(i.of, AvraDocsStands.Given)].concat(
+            i.methods.map((m) -> stood(m.name, AvraDocsStands.Held(i.of))),
+        ),
+    )
+    docs
+        .declared
+        .map((d) -> stood(d.name, AvraDocsStands.Declared(d.exported)))
+        .concat(held)
+        .concat(given)
+        .distinct()
+        .grouped_by(it.key)
+        .map_values((rows) -> rows.map((r) -> AvraDocsPlace { at: at, stands: r.value }))
+}
+
+/// The name `name`, as it stands somewhere.
+fn stood(name: string, stands: AvraDocsStands) -> Entry<string, AvraDocsStands> { Entry { key: name, value: stands } }
+
+/// Where each name stands in the files of the packages `looked`, their tests aside: read by one name at a time.
+@question
+@union_by_key(docs_names_in)
+export fn docs_names(looked: AvraDocsLooked) -> EngineKeyedLists<
+    AvraPackageFile,
+    string,
+    AvraDocsPlace,
+> { EngineKeyedLists { parts: looked.files() } }
+
+/// Each name the packages `looked` export, once.
+@question
+fn docs_exported(looked: AvraDocsLooked) -> List<string> {
+    looked.files().flat_map((f) -> docs_in(f).declared.filter(it.exported).map(it.name)).distinct()
+}
+
+/// What the file `at` documents.
+fn docs_in(at: AvraPackageFile) -> AvraFileDocs { AvraPackage { name: at.package }.documented(at.file) }
+
+/// The packages the compilers are made of, which no program is written with: looked in where one is named, and, last, from
+/// one of them.
+const COMPILERS: List<AvraPackageName> = [
+    "avra",
+    "avrac",
+    "syntax",
+    "engine",
+    "program",
+    "native",
+    "relation",
+    "ir",
+    "grammar",
+].map("${STD_PREFIX}${it}")
+
+/// The packages a name is looked for in together: one, those the manifest of one names, std as a program is written with it,
+/// or the compilers' own.
+@Encoded
+export enum AvraDocsLooked {
+    One(package: AvraPackageName)
+    Beside(package: AvraPackageName)
+    Std
+    Compilers
+}
+
+impl AvraDocsLooked {
+    fn packages() -> List<AvraPackageName> {
+        match self {
+            .One(p) -> [p],
+            .Beside(p) -> AvraPackage { name: p }.dependencies().keys(),
+            .Std -> std_carried().map(it.name).filter((n) -> !COMPILERS.contains(n)),
+            .Compilers -> std_carried().map(it.name).filter((n) -> COMPILERS.contains(n)),
+        }
+    }
+
+    /// Each file of them, their tests aside.
+    fn files() -> List<AvraPackageFile> {
+        self
+            .packages()
+            .flat_map(
+                (p) -> AvraPackage { name: p }
+                    .written_in(AvraPart.Package)
+                    .map((f) -> AvraPackageFile { package: p, file: f }),
+            )
+    }
+}
+
+/// Where docs are looked for: from the package stood in, where one is.
+export type AvraDocsShelf = { own: AvraPackageName? }
+
+/// A declaration told: the package and the file it is of, what it is documented as, and each `impl` its package writes for it.
+export type AvraDocsTold = {
+    package: AvraPackageName,
+    file: AvraSourceFile,
+    declared: AvraDocumented,
+    impls: List<AvraDocumentedImpl>,
+}
+
+/// A member told: what holds it, and it.
+export type AvraDocsMember = { of: AvraDocsTold, member: AvraDocumentedMember }
+
+/// A file of a module told: its path, and what it documents.
+export type AvraDocsFile = { path: string, docs: AvraFileDocs }
+
+/// A module told: its package, the path a `use` names it by there, and its files.
+export type AvraDocsModule = { package: AvraPackageName, path: string, files: List<AvraDocsFile> }
+
+impl AvraDocsModule {
+    /// Whether it is one file, and one of `named` stands in it: that one is what was asked for.
+    fn told_by(named: List<AvraDocsTold>) -> bool {
+        self.files.length == 1 &&
+            named.any(it.package == self.package && it.file.path() == self.files[0].path)
+    }
+}
+
+/// What an address names.
+export enum AvraDocsFound {
+    Package(name: AvraPackageName)
+    /// The declarations called so in the nearest package that has one, the addresses of those farther off, and the module
+    /// called so, where it is more than the file one of them stands in.
+    Here(named: List<AvraDocsTold>, also: List<string>, module: AvraDocsModule?)
+    /// The members called so, where no declaration is.
+    Members(found: List<AvraDocsMember>)
+    /// A declaration is called as the address begins, and holds nothing named `member`: what it does hold.
+    Lacking(owner: string, member: string, holds: List<string>)
+    /// Nothing is called so: the names spelled like it.
+    Unknown(like: List<string>)
+}
+
+/// How many names spelled like one that is not are told.
+const LIKE: int = 3
+
+impl AvraDocsShelf {
+    /// Where a name that says no package is looked for, each before the next: in one's own, beside it, in std, and from one of
+    /// the compilers' own in the rest of them.
+    fn looked() -> List<AvraDocsLooked> {
+        let own? = self.own else { return [AvraDocsLooked.Std] }
+        let near = [AvraDocsLooked.One(own), AvraDocsLooked.Beside(own), AvraDocsLooked.Std]
+        if COMPILERS.contains(own) { near.concat([AvraDocsLooked.Compilers]) } else { near }
+    }
+
+    /// Every package, by its name.
+    fn packages() -> List<AvraPackageName> { self.looked().concat([AvraDocsLooked.Compilers]).flat_map(it.packages()).distinct() }
+
+    /// Whether what is told of `package` is what it exports alone.
+    fn outside(package: AvraPackageName) -> bool { self.own != package }
+
+    /// What the address `asked` names here.
+    fn found(asked: string) -> AvraDocsFound {
+        let path = spelled_by_use(asked.trim())
+        for p in self.packages() {
+            let rest? = under(path, p) ?? under("@${path}", p) else { continue }
+            if rest == "" { return AvraDocsFound.Package(p) }
+            return self.found_in([AvraDocsLooked.One(p)], rest, p)
+        }
+        self.found_in(self.looked(), path, self.own)
+    }
+
+    /// What `path` names in the packages `looked`, or as a module of the package `home`.
+    fn found_in(looked: List<AvraDocsLooked>, path: string, home: AvraPackageName?) -> AvraDocsFound {
+        let tellings = looked.map((ps) -> self.named(ps, path)).filter(!it.is_empty())
+        let named = tellings.first() ?? []
+        let module = if home == null { null } else { docs_module(home!, path) }
+        if module != null || !named.is_empty() {
+            return AvraDocsFound.Here(
+                named,
+                [t.address() for t in tellings.drop(1).flatten() if t.package != named[0].package],
+                if module == null || module!.told_by(named) { null } else { module },
+            )
+        }
+        let words = path.split(".")
+        let member = words.last()!
+        if words.length == 1 {
+            let holding = looked.map((ps) -> self.holding(ps, member)).find(!it.is_empty())
+            return if holding == null { AvraDocsFound.Unknown(self.like(looked, member)) } else { AvraDocsFound.Members(holding!) }
+        }
+        let owner = words.take(words.length - 1).join(".")
+        let owners = looked.map((ps) -> self.named(ps, owner)).filter(!it.is_empty())
+        if owners.is_empty() { return AvraDocsFound.Unknown(self.like(looked, member)) }
+        let held = owners.map((ts) -> ts.flat_map(it.held(member))).find(!it.is_empty())
+        if held != null { return AvraDocsFound.Members(held!) }
+        AvraDocsFound.Lacking(
+            owners[0][0].declared.name,
+            member,
+            owners[0].flat_map(it.members()).map(it.name).distinct(),
+        )
+    }
+
+    /// The declarations of the packages `looked` that `path` names: by name, under its module, its file or neither.
+    fn named(looked: AvraDocsLooked, path: string) -> List<AvraDocsTold> {
+        let name = path.split(".").last()!
+        let places = docs_names_at(looked, name) ?? []
+        places
+            .filter(
+                (p) -> match p.stands {
+                    .Declared(exported) -> exported || !self.outside(p.at.package),
+                    .Held(_) or .Given -> false,
+                },
+            )
+            .map(it.at)
+            .distinct()
+            .flat_map((at) -> told_in(at, name, places))
+            .filter((t) -> t.called(path) && (t.declared.exported || !self.outside(t.package)))
+    }
+
+    /// The members named `member` of what the packages `looked` declare.
+    fn holding(looked: AvraDocsLooked, member: string) -> List<AvraDocsMember> {
+        (docs_names_at(looked, member) ?? [])
+            .filter_map(
+                (p) -> match p.stands {
+                    .Held(of) -> Entry { key: p.at.package, value: of },
+                    .Declared(_) or .Given -> null,
+                },
+            )
+            .distinct()
+            .flat_map((o) -> self.named(AvraDocsLooked.One(o.key), o.value))
+            .flat_map(it.held(member))
+    }
+
+    /// The names spelled like `name`, of what the packages `looked` export and of the packages themselves.
+    fn like(looked: List<AvraDocsLooked>, name: string) -> List<string> {
+        slips_of(
+            name,
+            looked
+                .flat_map(docs_exported)
+                .concat(self.packages().map(it.split(".").last()!))
+                .distinct(),
+        ).take(LIKE)
+    }
+}
+
+impl AvraDocsTold {
+    /// Whether `path` names it: its module and its name, its file's own name between them or not, from any of them on.
+    fn called(path: string) -> bool {
+        let d = self.declared
+        let stem = stem_of(self.file.path())
+        let filed = if d.module == "" { "${stem}.${d.name}" } else { "${d.module}.${stem}.${d.name}" }
+        [d.address(), filed].any((a) -> a == path || a.ends_with(".${path}"))
+    }
+
+    /// Where a `use` from another package finds it, its name last.
+    fn address() -> string { "${self.package}.${self.declared.address()}" }
+
+    /// Each member of it: one it holds, one written in it, or one an `impl` gives it.
+    fn members() -> List<AvraDocumentedMember> { self.declared.members.concat(self.declared.parts).concat(self.impls.flat_map(it.methods)) }
+
+    /// Each member of it named `name`.
+    fn held(name: string) -> List<AvraDocsMember> { [AvraDocsMember { of: self, member: m } for m in self.members() if m.name == name] }
+}
+
+/// What of `path` stands under `head`: nothing left where it is `head` itself; none where it is no part of it.
+fn under(path: string, head: string) -> string? { if path == head { "" } else { path.strip_prefix("${head}.") } }
+
+/// The declarations named `name` of the file `at`, `places` where that name stands. Of two of one package and one name, an
+/// `impl` is of the one whose module it stands in.
+fn told_in(at: AvraPackageFile, name: string, places: List<AvraDocsPlace>) -> List<AvraDocsTold> {
+    let me = AvraPackage { name: at.package }
+    let mine = places.filter(it.at.package == at.package)
+    let alone = mine.filter(it.stands is .Declared).length == 1
+    let home = me.module_home(at.file)
+    let impls = mine
+        .filter((p) -> p.stands is .Given && (alone || me.module_home(p.at.file) == home))
+        .flat_map((p) -> docs_in(p.at).impls.filter(it.of == name))
+    [AvraDocsTold { package: at.package, file: at.file, declared: d, impls: impls } for d in docs_in(at).declared if d.name == name]
+}
+
+/// The module `path` of the package `package`, told; none where no file is of it.
+export fn docs_module(package: AvraPackageName, path: string) -> AvraDocsModule? {
+    let me = AvraPackage { name: package }
+    let files = me.module_files(path)
+    if files.is_empty() { return null }
+    AvraDocsModule { package: package, path: path, files: files.map((f) -> file_told(me, f)) }
+}
+
+/// Every file of the package `package`, told, its tests aside.
+export fn docs_package(package: AvraPackageName) -> List<AvraDocsFile> {
+    let me = AvraPackage { name: package }
+    me.written_in(AvraPart.Package).map((f) -> file_told(me, f))
+}
+
+fn file_told(me: AvraPackage, file: AvraSourceFile) -> AvraDocsFile { AvraDocsFile { path: file.path(), docs: me.documented(file) } }

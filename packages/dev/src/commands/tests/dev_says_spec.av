@@ -1,0 +1,170 @@
+//! What `avra dev` says of what cannot be served, as the command runs it: in the terminal, on the page, to a request, and by
+//! the status it leaves with. `dev_asked` and `dev_built` are runs.av's, `run_through` and what it asks shows.av's.
+use @std.net.{listen}
+use @std.process.{Tool, exit_text}
+use @std.test.{awaited, case_dir, must, same, write_file}
+
+const TRAPS: string = "fn first(xs: List<int>) -> int { xs[0] }\nprintln(\"\${first([])}\")\n"
+
+const ENDS: string = "use @std.process.{Exit, exit}\neprintln(\"no database stands here\")\nexit(Exit.Code(3))\n"
+
+/// No program: its first line does not parse.
+const BROKEN: string = "fn main( {\n"
+
+const VIEW: string = "use @std.ui.components.{text}\nuse @std.ui.web.{mount}\n\nfn view() -> text { text \"one\" }\n\nmount(view)\n"
+
+/// A server on the port `port` alone, whatever it is told.
+fn serves_at(port: int) -> string {
+    "use @std.http.route.{get}\nuse @std.http.server.{server}\n\nserver api {\n    port: ${port}\n    get \"/hello\" { _req -> \"up\" }\n}\nlet ran = api.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n"
+}
+
+/// A page whose program is `view`, beside the server whose program is `source`; its root.
+fn page_with(name: string, view: string, source: string) -> string {
+    let root = "${case_dir()}/${name}"
+    write_file(
+        "${root}/avra.toml",
+        "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n\n[dev]\nserver = \"server\"\n",
+    )
+    write_file("${root}/src/main.av", view)
+    write_file(
+        "${root}/server/avra.toml",
+        "[package]\nname = \"${name}_server\"\nversion = \"0.1.0\"\n",
+    )
+    saved(root, source)
+    root
+}
+
+/// The server's program saved as `source`.
+fn saved(root: string, source: string) { write_file("${root}/server/src/main.av", source) }
+
+fn nothing(_port: int) -> List<string> { [] }
+
+/// Ten requests, then one the server ends at.
+fn after_ten(port: int) -> List<string> {
+    let good = [asked_for(port, "/hello") for _i in 0..10].filter(it == "200 up").length
+    let _ = asked_for(port, "/end")
+    ["${good}", page_comes_to(port, "ended by itself"), asked_for(port, "/hello")]
+}
+
+/// The server at `root` saved so it does not build, then so it does.
+fn after_saves(root: string, port: int) -> List<string> {
+    saved(root, BROKEN)
+    let broken = page_comes_to(port, "did not build")
+    let meanwhile = asked_for(port, "/hello")
+    saved(root, serves("mended"))
+    let _ = awaited(() -> asked_for(port, "/hello") == "200 mended")
+    [broken, meanwhile, asked_for(port, "/hello"), page_comes_to(port, "built")]
+}
+
+/// The server at `root` saved so it serves.
+fn after_mending(root: string, port: int) -> List<string> {
+    saved(root, serves("mended"))
+    let _ = awaited(() -> asked_for(port, "/hello") == "200 mended")
+    [asked_for(port, "/hello"), page_comes_to(port, "built")]
+}
+
+/// A server whose port stands taken.
+fn shown_taken(server: Tool) -> Shown {
+    let held = must(listen("127.0.0.1", 0))
+    let s = run_through(server, page_with("taken", VIEW, serves_at(held.port)), nothing)
+    must(held.close())
+    s
+}
+
+/// dev over the page at `root`, nothing watched: the status it ends with by itself, and what it said.
+fn shown_unwatched(server: Tool, root: string) -> string {
+    let o = must(dev_asked(server, ["--port", "0", "--no-watch", root]).outcome())
+    "${exit_text(o.exit)}\n${o.out.stderr}"
+}
+
+spec "avra dev — a server that cannot serve" {
+    let server = dev_built()
+    given "one that traps at its start" {
+        let root = page_with("traps", VIEW, TRAPS)
+        let s = run_through(server, root, (port: int) -> after_mending(root, port))
+        then "its own words are in the terminal, and how it ended" {
+            s.err.contains("`xs[0]`: index 0 is out of bounds") &&
+                s.err.contains("ended with code 2 before it listened")
+        }
+        then "it is run twice at most, the second time on another port" { same("${s.times("out of bounds")}", "2") }
+        then "the page is told, and a request at once" {
+            s.page.starts_with("failed") &&
+                s.page.contains("ended with code 2 before it listened") &&
+                s.asked.starts_with("502 dev: the server ")
+        }
+        then "a save that mends it is served, and the page hears it" {
+            s.after[0] == "200 mended" && s.after[1].starts_with("built")
+        }
+        then "dev, stopped once it served, ends clean" { same(s.status, "clean") }
+    }
+    given "one that ends with a status, never mended" {
+        let s = run_through(server, page_with("ends", VIEW, ENDS), nothing)
+        then "its own words, the status and what comes next are told" {
+            s.err.contains("no database stands here") &&
+                s.err.contains("ended with code 3 before it listened") &&
+                s.err.contains("a save builds and runs it again")
+        }
+        then "dev ends with 1, and says so" { s.status == "with code 1" && s.err.contains("did not stand") }
+    }
+    given "one that cannot take its port" {
+        let s = shown_taken(server)
+        then "why is in the terminal, and the page is told" {
+            s.err.contains("Address already in use") && s.page.starts_with("failed")
+        }
+        then "dev ends with 1" { same(s.status, "with code 1") }
+    }
+    given "one that never built" {
+        let s = run_through(server, page_with("unbuilt", VIEW, BROKEN), nothing)
+        then "the terminal, the page and a request each say what the compiler said" {
+            [s.err, s.page, s.asked].all(
+                it.contains("did not build") && it.contains("src/main.av:1:8: expected"),
+            )
+        }
+        then "dev ends with 1" { same(s.status, "with code 1") }
+    }
+    given "one that traps, nothing watched" {
+        let told = shown_unwatched(server, page_with("unwatched", VIEW, TRAPS))
+        then "dev ends by itself with 1, and promises no save" {
+            told.starts_with("with code 1\n") &&
+                told.contains("out of bounds") &&
+                !told.contains("a save builds")
+        }
+    }
+}
+
+spec "avra dev — a server that served" {
+    let server = dev_built()
+    given "one that ends after ten good requests" {
+        let s = run_through(server, page_with("ten", VIEW, serves("up")), after_ten)
+        then "how it ended is told in the terminal, on the page and to a request" {
+            s.after[0] == "10" &&
+                s.err.contains("ended by itself, with code 2") &&
+                s.after[1].contains("ended by itself, with code 2") &&
+                s.after[2].starts_with("502 dev: the server ")
+        }
+        then "dev, which served, ends clean" { same(s.status, "clean") }
+    }
+    given "a save that does not build, and one that mends it" {
+        let root = page_with("saves", VIEW, serves("up"))
+        let s = run_through(server, root, (port: int) -> after_saves(root, port))
+        then "what the compiler said is on the page while the server before it answers" {
+            s.after[0].contains("did not build") &&
+                s.after[0].contains("expected") &&
+                s.after[1] == "200 up"
+        }
+        then "the mended one answers, and the page hears it" { s.after[2] == "200 mended" && s.after[3].starts_with("built") }
+        then "a server is begun once a build" { same("${s.times("runs on 127.0.0.1:")}", "2") }
+        then "a page that listens holds up no stop" { s.status == "clean" && s.stop_ms < 4000 }
+    }
+}
+
+spec "avra dev — a page that never built" {
+    let server = dev_built()
+    given "its program does not parse" {
+        let s = run_through(server, page_with("page", "${VIEW}${BROKEN}", serves("up")), nothing)
+        then "what the compiler said is in the terminal and on the page" {
+            [s.err, s.page].all(it.contains("src/main.av:7:8: expected"))
+        }
+        then "dev ends with 1" { same(s.status, "with code 1") }
+    }
+}

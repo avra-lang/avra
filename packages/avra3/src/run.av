@@ -1,16 +1,23 @@
-//! `avra3 run <package or file> [args...]` — the program built by avra3 run at the terminal: what it prints is its
-//! own, its exit the run's (a trap or a signal 2), its arguments the words after the path, and the invoker's
-//! environment and terminal (its standard input too) handed to it.
-use @std.process.{Exit, ProcessError, Stdin, Streams, cmd, inherited, tool}
+//! `avra3 run <package or file> [args...]` — the program built by avra3 run at the terminal: this process becomes it,
+//! so its id, its exit, every signal, the terminal and the environment are the program's, its arguments the words after the path.
+use @std.process.{Env, ProcessError, cmd, inherited, tool}
 use @std.link.{LinkKind}
 use asked.{build_asked}
 use work.{BUILT, COLLECT_ASIDE, LAY_ASIDE, built, image_owed, over_store, times_for, work_kept}
 
-/// The program the command named by `path` built and run at the terminal: its exit the run's, or the refusal said.
+/// The program the command named by `path` built, and which this process becomes over `args`; where it was refused, that said and its exit.
 export fn running(path: string, args: List<string>, timed: bool) -> int {
+    match program_built(path, timed) {
+        .Ok(binary) -> program_become(binary, args, inherited()),
+        .Err(code) -> code,
+    }
+}
+
+/// The program the command named by `path` built: its binary, or the exit of a refusal that is said.
+export fn program_built(path: string, timed: bool) -> Result<string, int> {
     let asked = build_asked(path) catch why -> {
         eprintln("avra3: ${why}")
-        return 1
+        return .Err(1)
     }
     let std = asked.std()
     let times = times_for(timed)
@@ -25,25 +32,18 @@ export fn running(path: string, args: List<string>, timed: bool) -> int {
     )
     if times != null { eprintln(times!.told()) }
     match answer {
-        .Ok(binary) -> binary_ran(binary, args),
+        .Ok(binary) -> .Ok(binary),
         .Err(why) -> {
             eprintln(why)
-            1
+            .Err(1)
         },
     }
 }
 
-/// The binary `binary` run with `args` at the terminal — the invoker's environment, standard input and streams, no
-/// process group of its own so a Ctrl-C reaches it: its exit mapped clean 0, code n, a signal 2.
-export fn binary_ran(binary: string, args: List<string>) -> int {
+/// This process becomes the program `binary` over `args` and `world`; where the host would not run it, what it said and the exit of that.
+export fn program_become(binary: string, args: List<string>, world: Env) -> int {
     let t = match tool(binary) { .Ok(t) -> t, .Err(e) -> { return refused_by_host(e) } }
-    let child = cmd(t, args) with { env: inherited(), stdin: Stdin.Inherit, streams: Streams.Inherited, own_group: false }
-    match child.outcome() { .Ok(o) -> status_of_exit(o.exit), .Err(e) -> refused_by_host(e) }
-}
-
-/// A child's exit as the run's: a signal is a trap, never a code the verdict could share.
-export fn status_of_exit(e: Exit) -> int {
-    match e { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }
+    refused_by_host((cmd(t, args) with { env: world }).becomes())
 }
 
 /// What the host said where it would not run the program.

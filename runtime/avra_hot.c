@@ -246,9 +246,9 @@ void* avra_slot_unique(void* arr, int64_t i) {
     return p;
 }
 
-// THE ARITHMETIC AND OCTET LEAVES: a shift is two instructions behind its range test, and an
-// octet read one load behind its bound; a call around either costs more than the work, so both
-// are here, inlined where they are used, the trap out of line.
+// THE ARITHMETIC AND OCTET LEAVES: a call around either costs more than the work. A compiled
+// program lays a shift itself and asks these only where the count is outside the word; an octet
+// read is one load behind its bound, inlined where it is used, the trap out of line.
 int64_t avra_int_shl(int64_t a, int64_t b) {
     if (b < 0 || b >= 64) { avra_trap("a shift count must be between 0 and 63"); }
     /* shifting INTO the sign bit is undefined for a signed left

@@ -102,7 +102,7 @@ The compiler answers to its own name:
 build/avra3 emit packages/std-avra --ir told_row  # one fn's instructions, before LLVM
 ./avra test packages/std-avrac                  # its cases and its corpus, both engines
 ./avra grammar                # the assembled language
-build/avra3 docs member.absent  # what a kind of refusal means; no name: this package's page
+build/avra3 docs Session.issued  # what a name is: a package's too (`@std/http`), a module's, or a refusal's (`member.absent`)
 ```
 
 Every layer is inspectable (P7) — the grammar, the IR, the LLVM

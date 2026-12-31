@@ -15,6 +15,7 @@ use file_faces.{placed_ahead}
 use features.defers.ended.{leaving}
 use features.generics.read_over.{AvraPackage as ReadOverPackage}
 use features.unwraps.placed.{AvraForcedIn}
+use held_fns.{AvraPackage as HeldPackage}
 use host.{AvraHost}
 use reached_voices.{grows_unsaid, refused_unsaid, unlinked}
 use items.{AvraCause, AvraPackageFile, AvraSourceFile, AvraSymbol, AvraVoice, voice_kind}
@@ -50,7 +51,8 @@ use package_laws.{AvraPackage as LawsPackage}
 use tests_reached.{AvraPackage as TestsReachedPackage}
 use pieces.{AvraPieceCalls, AvraUnitId, AvraUnitPart, part_lying, unit_id}
 use round_walk.{AvraClosure, AvraWalkUnits, many_of, walk_units}
-use rounds.{AvraClosureSite, AvraReachedHome, AvraRoundFrom, AvraWalked, unit_part_of}
+use rounds.{AvraClosureSite, AvraReachedHome, AvraRoundFrom, AvraWalked}
+use units_beneath.{AvraPackage as UnitsBeneathPackage}
 
 /// What a program reaches, by file in the order it first reaches each: every file a definition it asks stands in, each fn
 /// it leaves to the host, by name, with each of the runtime's rows it calls that a page has no body for, and whether it
@@ -324,12 +326,6 @@ fn reads_tick(i: Ins) -> bool {
     match i { .FlagRead(_, flag) -> flag_scheduled(flag), rest -> false }
 }
 
-/// A unit a symbol's code reaches: the definition it is of, over which instance, which of that one's units it is, and the
-/// units it names, by their places among those the symbol reaches; whether it is a const settled beneath it, whose data
-/// alone it reads.
-@Encoded
-export type AvraUnitBeneath = { definer: AvraDefiner, instance: AvraInstanced?, part: AvraUnitPart, names: List<int>, settled: bool = false }
-
 fn unstanding(falls: List<AvraFall>) -> AvraReached { AvraReached { homes: [], files: [], hosted: [], stands: false, falls: falls } }
 
 export impl AvraPackage {
@@ -348,19 +344,24 @@ export impl AvraPackage {
     ) -> AvraUnitPart? {
         if self.laid_apart(d) {
             let s = self.const_symbol(d)
-            return if unit_id(s.spelled()) == id { s.part(true) } else { null }
+            return if unit_id(s.spelled()) == id { s.part(true) } else { if self.linked_calls(d, instance, linking).units.any(it.id == id) { AvraUnitPart.Named(id) } else { null } }
         }
         self.part_written(d, instance, linking, id)
     }
 
-    /// `unit_part` of the definition as it is written.
+    /// `unit_part` of the definition as it is written: one answer for every const that is read for.
     fn part_written(
         d: AvraDefiner,
         instance: AvraInstanced?,
         linking: AvraLinkedClosure?,
         id: AvraUnitId,
     ) -> AvraUnitPart? {
-        let calls = AvraPackage_piece_calls_question(self, d, instance, linking)
+        let calls = AvraPackage_piece_calls_question(
+            self,
+            d,
+            instance,
+            if linking?.holding == null { linking } else { null },
+        )
         in_force().read_in_place(() -> part_lying(in_force().asked_in_place(calls)?, id))
     }
 
@@ -377,8 +378,10 @@ export impl AvraPackage {
 
     /// What `linked_piece` asks.
     fn linked_calls(d: AvraDefiner, instance: AvraInstanced?, linking: AvraLinkedClosure?) -> AvraPieceCalls {
-        let settled? = self.settled_piece(d) else { return self.piece_calls(d, instance, linking) }
-        settled.without_code() with { astray: self.breaks_by_reach(d) }
+        let settled? = self.settled_piece(d) else { return self.calls_beside(d, instance, linking) }
+        let of = linking?.holding
+        let read = if of == null { settled } else { self.piece_beside(settled, of!) }
+        read.without_code() with { astray: self.breaks_by_reach(d) }
     }
 
     /// The top level of this package's file at `path`, as the program it is the entry of asks it.
@@ -435,70 +438,6 @@ export impl AvraPackage {
             },
         )?
         if w.falls.get().is_empty() { self.linked(entry, walk_units(w), path, on)? } else { unstanding(w.falls.get()) }
-    }
-
-    /// Each unit the code of `symbol` reaches, its own first, read in the parts of this package its reader reads, with no
-    /// program to link it: none where a unit it reaches is refused or unanswered, or a definition it asks gathers in its program's
-    /// closure, so only a program says what it does. Its own definition is read as written, since a const settles by what is
-    /// beneath it; every other as a link reads it.
-    @question
-    fn units_beneath(symbol: AvraSymbol) -> List<AvraUnitBeneath>? {
-        let parts = parts_read(symbol)
-        let site? = self.closure_site(parts, symbol, null) else { return [] }
-        let own = AvraPackage { name: site.definer.package }.piece_calls(
-            site.definer,
-            site.instance,
-            null,
-        )
-        if site.other != null || site.gathers || own.refused { return null }
-        in_force().read_in_place(() -> self.beneath_walked(symbol, site, own, parts))
-    }
-
-    /// `units_beneath` of `symbol`, which `site` answers, asking what `own` says: over what the walk's rounds answer read where it
-    /// lies.
-    fn beneath_walked(
-        symbol: AvraSymbol,
-        site: AvraClosureSite,
-        own: AvraPieceCalls,
-        parts: List<AvraPart>,
-    ) -> Result<List<AvraUnitBeneath>?, EngineBroken> {
-        let from = AvraRoundFrom {
-            home: site.definer.in_package(),
-            asks: own.asks,
-            wanted: own.wanted,
-            units: own.units,
-            hosted: own.hosted,
-        }
-        let w = self.closure_walked(
-            AvraClosure {
-                own: self.round_begun(parts, from),
-                parts: parts,
-                gathering: (_gathers) -> null,
-            },
-        )?
-        if !w.falls.get().is_empty() || w.gathers.get() { return .Ok(null) }
-        let units = walk_units(w)
-        let reached = units.reached_from(units.answering_all([unit_id(symbol.spelled())]))
-        mut placed: Map<int, int> = {}
-        for i, u in reached {
-            if ((units.said(u)?)?.refused ?? false) || units.unanswered(u) > 0 { return .Ok(null) }
-            placed.set(u, i)
-        }
-        mut out: List<AvraUnitBeneath> = []
-        for u in reached {
-            let i = units.of[u]
-            let s = if i == 0 { site } else { w.site_read(i)? }
-            out.push(
-                AvraUnitBeneath {
-                    definer: s.definer,
-                    instance: s.instance,
-                    part: unit_part_of(units.part_name(u)),
-                    names: units.calls(u).filter_map((v) -> placed.get(v)),
-                    settled: i > 0 && AvraPackage { name: s.definer.package }.laid_apart(s.definer),
-                },
-            )
-        }
-        .Ok(out)
     }
 
     /// Each file the program at `path` may read placed ahead across every core.

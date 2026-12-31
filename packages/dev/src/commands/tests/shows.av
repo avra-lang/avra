@@ -1,0 +1,83 @@
+//! A run of `avra dev` as its user meets it: what the terminal, a page and a request are told, and what it leaves with.
+use @std.http.fetch.{get}
+use @std.net.{Conn, connect}
+use @std.process.{Child, Ready, Tool, exit_text}
+use @std.test.{awaited, must}
+use @std.text.{parse_int}
+use @std.time.{host_ms, ms, secs}
+
+/// A server that answers `/hello` with `words`, and ends with status 7 at `/end`.
+fn serves(words: string) -> string {
+    "use @std.http.route.{get}\nuse @std.process.{Exit, exit}\nuse @std.http.server.{server}\n\nserver api {\n    get \"/hello\" { _req -> \"${words}\" }\n    get \"/end\" { _req -> {\n        exit(Exit.Code(7))\n        \"\"\n    } }\n}\nlet ran = api.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n"
+}
+
+/// A page that listens at `port` for what dev tells it, once it was told where things stand; and what it was told.
+type Listening = { conn: Conn, said: string }
+
+fn listening_at(port: int) -> Listening {
+    let c = must(connect("127.0.0.1", port, secs(5)))
+    must(c.write("GET /@dev/events HTTP/1.1\r\nHost: h\r\n\r\n".bytes()))
+    mut said = ""
+    while !said.contains("data: ") {
+        let b? = must(c.read(65536)) else { return Listening { conn: c, said: said } }
+        said = said + b.text_lossy()
+    }
+    Listening { conn: c, said: said.split("event: ").last() ?? "" }
+}
+
+/// What a page that joins now is told.
+fn page_told(port: int) -> string {
+    let l = listening_at(port)
+    l.conn.dropped()
+    l.said
+}
+
+/// What a page is told once that holds `want`, or in the end where it never does.
+fn page_comes_to(port: int, want: string) -> string {
+    let _ = awaited(() -> page_told(port).contains(want))
+    page_told(port)
+}
+
+/// What a GET of `target` is answered.
+fn asked_for(port: int, target: string) -> string {
+    match get("http://127.0.0.1:${port}${target}") {
+        .Ok(a) -> "${a.status} ${a.body.text() ?? "?"}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What a run of dev came to: the page and a request at its start, what `then` it did, its words, its status, and how long it
+/// took to stop with a page listening.
+type Shown = { page: string, asked: string, after: List<string>, out: string, err: string, status: string, stop_ms: int }
+
+impl Shown {
+    /// How often the terminal said `words`.
+    fn times(words: string) -> int { (self.out + self.err).split(words).length - 1 }
+}
+
+/// The port dev said it serves at.
+fn port_said(said: string) -> int {
+    parse_int((said.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? "") ?? 0
+}
+
+/// dev over the page at `root`, `next` done at its port, then stopped as a terminal stops it.
+fn run_through(server: Tool, root: string, next: fn(int) -> List<string>) -> Shown {
+    mut child: Child = must(
+        dev_asked(server, ["--port", "0", root]).start(
+            Ready.Line(" at http://127.0.0.1:"),
+            ms(120000),
+        ),
+    )
+    let port = port_said(child.said().stdout)
+    let page = page_told(port)
+    let asked = asked_for(port, "/hello")
+    let after = next(port)
+    let open = listening_at(port)
+    let began = host_ms()
+    let exit = child.stop()
+    let stop_ms = host_ms() - began
+    open.conn.dropped()
+    let said = must(child.wait(null)).out
+    Shown { page: page, asked: asked, after: after, out: said.stdout, err: said.stderr, status: exit_text(exit), stop_ms: stop_ms }
+}
+

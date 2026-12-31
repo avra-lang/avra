@@ -173,8 +173,8 @@ fn waves(names: List<string>, text: string) -> string {
 }
 
 /// A settled const `C` over a collection of records of the field `field`, which gathers `from` and makes each as `made` says:
-/// its fn and its const read `BASE`.
-fn gathering(field: string, from: string, made: string) -> string {
+/// its fn and its const read `BASE`. What `C` is worked out from is `value` of that collection, `hs`.
+fn gathering(field: string, from: string, made: string, value: string) -> string {
     [
         "use @std.meta.{Named}\n",
         "export fn about(_f: Named) {}\n",
@@ -183,16 +183,19 @@ fn gathering(field: string, from: string, made: string) -> string {
         "@kept\nconst ONE: int = BASE + 1\n",
         "type Held = { ${field} }\n",
         "collect held: List<Held> = ${from} as Held { ${made}\n",
-        "fn over(hs: List<Held>) -> int { hs.length }\n",
+        "fn over(hs: List<Held>) -> int { ${value} }\n",
         "@settled\nconst C: int = over(held)\n\n",
     ].join("\n")
 }
 
+/// What calls each fn such a collection holds.
+const CALLED: string = "hs.map((h) -> h.run(1)).sum()"
+
 /// The waves `C` over such a collection and the `BASE` its members read are worked out in, each by the names it holds.
-fn waves_gathered(field: string, from: string, made: string) -> string {
+fn waves_gathered(field: string, from: string, made: string, value: string = "hs.length") -> string {
     unbuilt(
         MARK +
-            gathering(field, from, made) +
+            gathering(field, from, made, value) +
             "fn six() -> int { 6 }\n\n@settled\nconst BASE: int = six()\n",
         (app) -> app
             .settle_waves(AvraPart.Package)
@@ -387,15 +390,19 @@ spec "a const that reads a declaration of the program" {
                 "unrun unrun | ",
             )
         }
-        then "one over a collection is worked out after what a member it reads names, a fn held or a const, and one of names alone beside it" {
+        then "one over a collection is worked out after what a member it reads names, a fn called or a const, and one of fns held or of names alone beside it" {
             let held = "run: it } by it.name"
             all_of(
                 [
                     same(
-                        waves_gathered("run: fn(int) -> int", "@about in package", held),
+                        waves_gathered("run: fn(int) -> int", "@about in package", held, CALLED),
                         "BASE | C",
                     ),
-                    same(waves_gathered("run: fn(int) -> int", "@about in self", held), "BASE | C"),
+                    same(
+                        waves_gathered("run: fn(int) -> int", "@about in self", held, CALLED),
+                        "BASE | C",
+                    ),
+                    same(waves_gathered("run: fn(int) -> int", "@about in package", held), "C BASE"),
                     same(waves_gathered("run: int", "@kept in package", held), "BASE | C"),
                     same(
                         waves_gathered(
@@ -408,7 +415,7 @@ spec "a const that reads a declaration of the program" {
                 ],
             )
         }
-        then "one a member of its collection reads is refused by the whole way back, each name on it said" {
+        then "one a member of its collection it calls reads is refused by the whole way back, each name on it said" {
             same(
                 unbuilt(
                     MARK +
@@ -416,6 +423,7 @@ spec "a const that reads a declaration of the program" {
                             "run: fn(int) -> int",
                             "@about in package",
                             "run: it } by it.name",
+                            "(hs[0].run)(1)",
                         ) +
                         "@settled\nconst BASE: int = C\n",
                     (app) -> app
@@ -703,7 +711,7 @@ spec "a const that reads a declaration of the program" {
                 text,
             )
             same(
-                "${quiet(USE + "type R = { n: int, ask: fn(int) -> int }\n\nconst C: R = R { n: looked(1), ask: looked }\n", "7")} ${quiet(PLAIN, "seven of them")} ${quiet(PLAIN, "7")}",
+                "${quiet(USE + "type R = { n: int, ask: fn(int) -> int }\n\nconst C: R = R { n: looked(1), ask: looked }\n", "R {n: 7, ask: \"\"}")} ${quiet(PLAIN, "seven of them")} ${quiet(PLAIN, "7")}",
                 "unrun unrun 7",
             )
         }
@@ -800,14 +808,13 @@ spec "a const that reads a declaration of the program" {
         }
     }
     given "a part that is no data" {
-        then "a fn is told by its path" {
-            same(
-                one(
-                    USE +
-                        "type R = { n: int, ask: fn(int) -> int }\n\nconst C: R = R { n: looked(1), ask: looked }\n",
-                ),
-                "`ask` holds no `fn(int) -> int`",
+        then "a fn that caught something is told by its path, and one named by its code is laid" {
+            let asking = (code: string) -> one(
+                USE +
+                    "type R = { n: int, ask: fn(int) -> int }\n\nconst C: R = R { n: looked(1), ask: looked }\n",
+                "R {n: 7, ask: \"${code}\"}",
             )
+            same("${asking("")} | ${asking("looked")}", "`ask` holds no `fn(int) -> int` | laid")
         }
         then "a cell in a list in a record is told by its path" {
             same(
@@ -818,11 +825,8 @@ spec "a const that reads a declaration of the program" {
                 "`held` holds no `Cell<int>`",
             )
         }
-        then "a map no text keys is told whole" {
-            same(
-                one(USE + "const C: Map<int, int> = {1: looked(1)}\n"),
-                "the value holds no `Map<int, int>`",
-            )
+        then "a map a whole number keys is laid" {
+            same(one(USE + "const C: Map<int, int> = {1: looked(1)}\n", "{1: 7}"), "laid")
         }
         then "nor may a record key one, and a name over text keys it as text does" {
             let over = (key: string) -> one(

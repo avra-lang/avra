@@ -1,24 +1,43 @@
-// `avra3 docs`: a package's page with the programs it may run, one name's doc, a kind of refusal's words, and JSON.
+// `avra docs`: a package's page, a module's, a declaration with what it holds and what it is given, a member of one, a kind of
+// refusal's words, and JSON.
+use @std.avra.features.declarations.docs_found.{AvraDocsShelf}
+use @std.avra.homes.{PRELUDE}
 use @std.avra.package.{AvraPackage, AvraSources}
 use @std.engine.engine.{Engine, engine}
-use @std.engine.files.{EnginePlace}
+use @std.engine.files.{EngineEntry, EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
-use @std.test.{same}
+use @std.test.{all_of, same}
 use @std.text.{text_before}
 use commands.docs.{docs_of}
 use documents.{kind_told, voices_told}
 
 const HEAD: string = "[package]\nname = \"app\"\nversion = \"0.0.1\"\n"
 
-/// What `docs` prints of a package whose one file is `text`, under the manifest `manifest`.
-fn printed(text: string, name: string = "", json: bool = false, manifest: string = HEAD) -> string {
+/// A std package of two modules: a component with a story, and a type another file gives fns.
+const SHOP: Map<string, string> = {
+    "avra.toml": "[package]\nname = \"@std/shop\"\nversion = \"0.0.1\"\n\n[lib]\npath = \"src/shop.av\"\n",
+    "src/shop.av": "//! `@std/shop` — things for sale.\n//!\n//! More of it.\nuse views.{buy}\n\n/// A thing for sale. It has a price.\nexport type Item = { price: int = 0 }\n\n/// Kept to the package.\ntype Till = { open: bool }\n",
+    "src/more.av": "//! more.av — what an item can do.\n\nimpl Item {\n    /// Its price after `cut` is taken off.\n    fn lowered(cut: int) -> int {\n        self.price - cut\n    }\n}\n",
+    "src/views/buy.av": "/// A press that buys.\n@prim\nexport component buy(label: string) {\n    ..Box\n    /// Whether it is under way.\n    busy: bool = false\n    on press(at: int)\n    row { text label }\n    fn check() -> bool { true }\n}\n\n/// One bought.\n@story\nfn buy_story() -> buy { buy \"Now\" }\n",
+}
+
+/// What `docs` prints where the package stood in holds the one file `text`, under the manifest `manifest`, and std is
+/// `@std/shop`.
+fn printed(text: string, asked: string = "", json: bool = false, manifest: string = HEAD) -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
     ctx.engine.buffered(EnginePlace.Package("app").at("avra.toml"), manifest)
     ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), text)
     let app = AvraPackage { name: "app" }
     app.list(AvraSources { root: "src", paths: ["src/a.av"] })
-    match docs_of(app, name, json) {
+    ctx.engine.listed(
+        EnginePlace.Above(PRELUDE, 1).at(""),
+        [EngineEntry { name: "std-shop", dir: true }],
+    )
+    let shop = AvraPackage { name: "@std.shop" }
+    for path, held in SHOP { ctx.engine.buffered(EnginePlace.Package(shop.name).at(path), held) }
+    shop.list(AvraSources { root: "src", paths: SHOP.keys().filter(it.ends_with(".av")) })
+    match docs_of(AvraDocsShelf { own: app.name }, asked, json) {
         .Ok(lines) -> lines.join("\n"),
         .Err(said) -> "refused: ${said}",
     }
@@ -26,24 +45,31 @@ fn printed(text: string, name: string = "", json: bool = false, manifest: string
 
 const BUMP: string = "/// adds one\nexport fn bump(n: int) -> int {\n    n + 1\n}\n\nfn hidden() {}\n"
 
-spec "avra3 docs, a package" {
-    then "is a page of what it exports" {
-        same(
-            printed(BUMP),
-            "# app\n\n## app\n\n### bump\n\n```avra\nfn bump(n: int) -> int\n```\n\nadds one\n",
+const ITEM: string = "# Item\n\n```avra\nuse @std.shop.{Item}\n\ntype Item = { price: int = 0 }\n```\n\nA thing for sale. It has a price.\n\n## Its fns\n\n```avra\n/// Its price after `cut` is taken off.\nfn lowered(cut: int) -> int\n```\n"
+
+const BUY: string = "# buy\n\n```avra\nuse @std.shop.views.{buy}\n\n@prim\ncomponent buy(label: string) {\n    ..Box\n    /// Whether it is under way.\n    busy: bool = false\n    on press(at: int)\n    fn check() -> bool\n}\n```\n\nA press that buys.\n"
+
+spec "avra docs, a package" {
+    then "is what it exports, a line each, with what each doc says first" { same(printed(BUMP), "# app\n\n## app.a\n- fn bump(n: int) -> int — adds one\n") }
+    then "exporting nothing is its name alone" { same(printed("fn main() {}\n"), "# app\n") }
+    then "says first what its manifest says of it, where its library's file says nothing" { same(printed("", manifest: HEAD + "description = \"counts\"\n"), "# app\n\ncounts\n") }
+    then "of std, by any way its name is written: its own words, then its modules" {
+        let page = "# @std.shop\n\n`@std/shop` — things for sale.\n\nMore of it.\n\n## @std.shop\n- type Item — A thing for sale.\n\n## @std.shop.views\n- component buy(label: string) — A press that buys.\n"
+        all_of(
+            ["@std/shop", "@std.shop", "std.shop", "std/shop"].map(
+                (n) -> same(printed(BUMP, n), page),
+            ),
         )
     }
-    then "exporting nothing is its name alone" { same(printed("fn main() {}\n"), "# app\n") }
-    then "says first what its manifest says of it" { same(printed("", manifest: HEAD + "description = \"counts\"\n"), "# app\n\ncounts\n") }
     then "as JSON is a list of its declarations" {
         same(
             printed(BUMP, json: true),
-            "[{\"address\":\"bump\",\"kind\":\"fn\",\"signature\":\"fn bump(n: int) -> int\",\"prose_lines\":[\"adds one\"],\"package\":\"app\"}]",
+            "[{\"address\":\"bump\",\"kind\":\"fn\",\"signature\":\"fn bump(n: int) -> int\",\"prose_lines\":[\"adds one\"],\"package\":\"app\",\"members\":[],\"fns\":[]}]",
         )
     }
 }
 
-spec "avra3 docs, the programs a package may run" {
+spec "avra docs, the programs a package may run" {
     then "each is said by where it is looked for, where it stands, and the word its options end at" {
         same(
             printed(
@@ -61,15 +87,78 @@ spec "avra3 docs, the programs a package may run" {
     }
 }
 
-spec "avra3 docs, a name" {
-    then "a declaration is told whether it is exported or not" { same(printed(BUMP, "hidden"), "### hidden\n\n```avra\nfn hidden()\n```\n") }
-    then "one nothing declares is refused" {
-        same(
-            printed(BUMP, "gone"),
-            "refused: `app` declares no `gone`, and no refusal is of that kind",
+spec "avra docs, a name" {
+    then "a type is how it is written, how it is imported, its doc and the fns it is given, whichever file gives them" { same(printed("", "Item"), ITEM) }
+    then "a component is its inputs with their defaults, its events and its fns, less what it draws" { same(printed("", "buy"), BUY) }
+    then "under its module or its package it is the same" {
+        all_of(
+            [
+                same(printed("", "std.shop.Item"), ITEM),
+                same(printed("", "@std/shop/views/buy"), BUY),
+            ],
         )
     }
-    then "a kind of refusal is its law, its help, a program that breaks it and what is said of that program" {
+    then "under the file that declares it too" {
+        same(printed("", "std.shop.shop.Item"), ITEM)
+    }
+    then "a member of it is that alone" {
+        same(
+            printed("", "Item.lowered"),
+            "# Item.lowered\n\n```avra\n/// Its price after `cut` is taken off.\nfn lowered(cut: int) -> int\n```\n",
+        )
+    }
+    then "a field of it is that alone" { same(printed("", "Item.price"), "# Item.price\n\n```avra\nprice: int = 0\n```\n") }
+    then "a member it has not is told so, with those it has" {
+        all_of(
+            [
+                same(
+                    printed("", "Item.lowerd"),
+                    "refused: `Item` has no `lowerd`: it has `lowered`, `price`",
+                ),
+                same(
+                    printed("", "@std/shop/Item/lowerd"),
+                    "refused: `Item` has no `lowerd`: it has `lowered`, `price`",
+                ),
+            ],
+        )
+    }
+    then "a member two things have is said of each, a line each" {
+        same(
+            printed("type A = { price: int }\n\ntype B = { price: string }\n", "price"),
+            "`price` is a member of:\n\n- app.A: price: int\n- app.B: price: string",
+        )
+    }
+    then "one std has too says so" {
+        same(
+            printed("type Item = { own: int }\n", "Item").split("```\n\n")[1],
+            "Called so too: `@std.shop.Item`\n",
+        )
+    }
+    then "a name spelled like one there is says that one" { same(printed(BUMP, "bmp"), "refused: nothing is called `bmp`: is it `bump`?") }
+    then "a module is what its files share" {
+        same(
+            printed("", "@std.shop.views"),
+            "# @std.shop.views\n\n- component buy(label: string) — A press that buys.\n",
+        )
+    }
+    then "one of the package stood in is told, shared or not, and before std's" {
+        all_of(
+            [
+                same(printed(BUMP, "hidden"), "# hidden\n\n```avra\nfn hidden()\n```\n"),
+                same(
+                    printed("type Item = { own: int }\n", "Item"),
+                    "# Item\n\n```avra\ntype Item = { own: int }\n```\n\nCalled so too: `@std.shop.Item`\n",
+                ),
+            ],
+        )
+    }
+    then "one std keeps to itself is not told" {
+        same(printed("", "Till"), "refused: nothing is called `Till`")
+    }
+}
+
+spec "avra docs, a kind of refusal" {
+    then "is its law, its help, a program that breaks it and what is said of that program" {
         let told = (kind_told("declarations.once_method") ?? []).join("\n")
         let parts = [
             "### declarations.once_method\n",

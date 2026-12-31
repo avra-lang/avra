@@ -1,0 +1,48 @@
+// A text's octets are its own box: read where the text stands they cost no count, and kept past it they take one of their own.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const OCTETS: Layout = Layout.Boxed(BoxKind.Bytes)
+
+/// What a fn handed the text in register 0 does to it and to its octets, in register 1, where `ins` follow the reading and `gives` is
+/// what it answers.
+fn told(ins: List<Ins>, layouts: List<Layout>, gives: Reg?) -> string {
+    let b = Body {
+        name: "f",
+        gives: null,
+        ins: [Ins.ScopeEnter(Level.Application), Ins.CallRt(r(1), "avra_octets_of", [r(0)])]
+            .concat(ins)
+            .concat([Ins.ScopeExit(gives)]),
+        layouts: [OCTETS, OCTETS].concat(layouts),
+        seats: [OCTETS],
+    }
+    let main = b with { name: "main", ins: [], layouts: [], seats: [] }
+    memory(Lowered { fns: [b], entry: main, externs: [], statics: [] }).fns[0]
+        .ins
+        .map(said(it))
+        .filter(!it.is_empty())
+        .join(" ")
+}
+
+fn said(i: Ins) -> string {
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> callee,
+        .Retain(x) -> "hold ${x.index}",
+        .Release(rs) -> "free ${rs.map("${it.index}").join(",")}",
+        rest -> "",
+    }
+}
+
+spec "a text's octets" {
+    then "read while the text stands take no count" {
+        same(
+            told([Ins.CallRt(r(2), "avra_bytes_len", [r(1)])], [Layout.Word], null),
+            "avra_octets_of avra_bytes_len",
+        )
+    }
+    then "answered take one of their own" { same(told([], [], r(1)), "avra_octets_of_owned") }
+}

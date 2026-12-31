@@ -1,12 +1,15 @@
 //! WHAT `dev` ASKS OF THE COMPILER, each a run of its own: a build, with every file it read, and the modules a package's
-//! sources import. The compiler is `avra3` beside the server's own binary, or the one `PATH` finds.
-use @std.io.{exists, is_dir, is_file, list_dir, removed_tree, text_at}
+//! sources import. The compiler is the one that started the server, else `avra3` beside its own binary, or the one `PATH` finds.
+use @std.io.{env, exists, is_dir, is_file, list_dir, make_dirs, removed_tree, text_at}
 use @std.json.codec.{json}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Tool, cmd, inherited, this_program, tool, tool_at}
 use @std.toml.{parse_toml, toml_text}
 
 const COMPILER: string = "avra3"
+
+/// Where the compiler that started this server stands, as it tells it.
+const STARTED_BY: string = "AVRA_COMPILER"
 
 const MANIFEST: string = "avra.toml"
 
@@ -35,6 +38,8 @@ export type Built = { made: Result<string, string>, read: BuildReads }
 
 /// The compiler a dev server builds with; the refusal's words where none stands.
 export fn compiler_found() -> Result<Tool, string> {
+    let named = env(STARTED_BY) ?? ""
+    if is_file(named) { return tool_at(COMPILER, named) }
     let beside = joined_path(dir_of(this_program().path), COMPILER)
     if is_file(beside) { return tool_at(COMPILER, beside) }
     match tool(COMPILER) { .Ok(c) -> c, .Err(e) -> .Err(no_compiler(e.describe().message)) }
@@ -54,6 +59,8 @@ fn built_into(compiler: Tool, root: string, flags: List<string>, reads: string) 
     string,
 > {
     let _ = removed_tree(reads) catch e -> { fail e.describe().message }
+    // a build that is refused makes no folder, and what it read is written all the same
+    let _ = make_dirs(dir_of(reads)) catch e -> { fail e.describe().message }
     let asked = cmd(compiler, ["build", root].concat(flags).concat(["--reads", reads])) with { env: inherited() }
     let o = match asked.outcome() { .Ok(o) -> o, .Err(e) -> { return .Err(e.describe().message) } }
     let said = o.out.stdout.trim()
@@ -61,12 +68,12 @@ fn built_into(compiler: Tool, root: string, flags: List<string>, reads: string) 
     .Err([said, o.out.stderr.trim()].filter(it != "").join("\n"))
 }
 
-/// Whether a source of the package at `root` imports `module`, as the compiler reads its `use` lines; why it could not say.
-export fn imports_module(compiler: Tool, root: string, module: string) -> Result<bool, string> {
+/// The modules the sources of the package at `root` import, as the compiler reads their `use` lines; why it could not say.
+export fn modules_imported(compiler: Tool, root: string) -> Result<List<string>, string> {
     let asked = cmd(compiler, ["code", "imports"].concat(sources_under(joined_path(root, "src")))) with { env: inherited() }
     let o = match asked.outcome() { .Ok(o) -> o, .Err(e) -> { return .Err(e.describe().message) } }
     match Imports.from_json_text(o.out.stdout) {
-        .Ok(told) -> told.imports.any(it.module == module),
+        .Ok(told) -> told.imports.map(it.module),
         .Err(_) -> .Err([o.out.stdout.trim(), o.out.stderr.trim()].filter(it != "").join("\n")),
     }
 }

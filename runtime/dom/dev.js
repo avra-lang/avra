@@ -86,7 +86,8 @@ if (typeof document !== "undefined") {
     // Asked when a build lands, not when this script loads: the page's own
     // script offers the verb once its module runs.
     swap: async (id) => {
-      if (typeof globalThis.avraSwap !== "function") throw new Error("the page offers no swap");
+      // a document its server drew has no module to swap: it is asked for anew
+      if (typeof globalThis.avraSwap !== "function") return location.reload();
       await globalThis.avraSwap(`./${id}`);
     },
   });

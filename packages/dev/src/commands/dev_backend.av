@@ -1,5 +1,6 @@
 //! `avra dev`'s server: the package a page names to answer beside it
-//! (`[dev] server = "<path>"`, rooted at the page's package). It is built for
+//! (`[dev] server = "<path>"`, rooted at the page's package), or the package
+//! dev is pointed at, where its own program serves. It is built for
 //! this machine, run on a loopback port of its own, told that port as `PORT`,
 //! and run again whenever a file its build reads moves. Every request the
 //! page does not own is sent on to it, so the page and what it asks for stand
@@ -10,6 +11,8 @@
 //! that: dev takes the port itself before each run, and moves to another
 //! where it cannot, or where the server ended before it listened. A SERVER
 //! THAT ENDS BY ITSELF is told, with how it ended, and waits for a save.
+//! WHY NOTHING SERVES, or why what serves is not what was saved, stands in
+//! `wrong` until a server does: the terminal and the page say it.
 use commands.compiled.{manifest_word, package_built}
 use @std.io.{is_dir}
 use @std.http_message.message.{Header, Method}
@@ -22,11 +25,11 @@ use @std.net.{Bell, Conn, NetError, connect, listen}
 use @std.path.{joined_path, normalized}
 use @std.process.{Tool, Child, Env, EnvPair, Exit, Ready, cmd, exit_text, tool_at}
 use @std.text.{ascii_lower, parse_int}
-use @std.time.{Clock, ms, secs, sleep, host_ms}
+use @std.time.{Clock, Duration, ms, secs, sleep, host_ms}
 
 /// The server child of one page: its package, the build it runs, the port it
 /// is told, the child running now, and what its build read when it last ran.
-/// `turned` rings at each start and each stop of it.
+/// `turned` rings at each start and each stop of it, `moved` whenever what is wrong with it does.
 export type Backend = {
     root: string,
     compiler: Tool,
@@ -40,6 +43,18 @@ export type Backend = {
     minded: Cell<bool> = Cell.new(false),
     waited: Cell<bool> = Cell.new(false),
     ended: Cell<string> = Cell.new(""),
+    // why the last build was refused, and what is wrong now; each empty where nothing is
+    refused: Cell<string> = Cell.new(""),
+    wrong: Cell<string> = Cell.new(""),
+    // whether the build is to be run, whether one runs that nothing was heard of, and whether one ever listened
+    due: Cell<bool> = Cell.new(false),
+    unheard: Cell<bool> = Cell.new(false),
+    served: Cell<bool> = Cell.new(false),
+    // how many servers have listened
+    runs: Cell<int> = Cell.new(0),
+    moved: Bell = Bell {},
+    // whether a save is looked for
+    mended: bool = true,
 }
 
 /// How a server's start went.
@@ -56,10 +71,18 @@ enum Begun {
 /// The server the page at `page_root` names, nothing built yet — absent when
 /// its manifest names none, and the refusal's words when the one it names
 /// cannot be served.
-export fn backend_of(page_root: string, compiler: Tool) -> Result<Backend?, string> {
+export fn backend_of(page_root: string, compiler: Tool, mended: bool = true) -> Result<
+    Backend?,
+    string,
+> {
     let named? = manifest_word(page_root, "dev", "server") else { return .Ok(null) }
     let root = normalized(joined_path(page_root, named))
     if !is_dir(root) { return .Err(no_server_package(named, root)) }
+    .Ok(backend_at(root, compiler, mended)?)
+}
+
+/// The server that is the program of the package at `root`, nothing built yet; why none can be served here.
+export fn backend_at(root: string, compiler: Tool, mended: bool) -> Result<Backend, string> {
     let port = match free_port(0) {
         .Ok(p) -> p,
         .Err(e) -> { return .Err(no_server_port(e.describe().message)) },
@@ -76,6 +99,7 @@ export fn backend_of(page_root: string, compiler: Tool) -> Result<Backend?, stri
             watched: Cell.new(none),
             binary: Cell.new(""),
             page: Cell.new(no_page),
+            mended: mended,
         },
     )
 }
@@ -87,8 +111,8 @@ impl Backend {
     /// The paths a watch aims at for the server.
     fn paths() -> List<string> { [w.path for w in self.watched.get()] }
 
-    /// ONE TURN: the server built and run again when a file its build reads
-    /// moved; answers whether it built. What is remembered is what the build
+    /// ONE TURN: the server built again when a file its build reads moved,
+    /// to be run as it is `told` the page; answers whether it built. What is remembered is what the build
     /// started from, as the page's turn does.
     fn turn() -> bool {
         let now = self.looked()
@@ -98,8 +122,12 @@ impl Backend {
         if still { return false }
         let built = package_built(self.compiler, self.root, [])
         match built.made {
-            .Ok(binary) -> self.restarted(binary),
-            .Err(report) -> eprintln(server_failed(self.root, report)),
+            .Ok(binary) -> {
+                self.refused.set("")
+                self.binary.set(binary)
+                self.due.set(true)
+            },
+            .Err(report) -> self.unbuilt(report),
         }
         mut at: Map<string, Mark> = {}
         for w in now { at.set(w.path, w.mark) }
@@ -107,6 +135,20 @@ impl Backend {
             [Watched { path: p, mark: at.get(p) ?? mark_of(p) } for p in built.read.every()],
         )
         true
+    }
+
+    /// The build was refused, as `report` says: the server before it runs on, where one does.
+    fn unbuilt(report: string) {
+        let runs = self.child.get() != null
+        self.refused.set(server_unbuilt(self.root, report, runs))
+        if runs { self.fails(self.refused.get()) } else { self.ends(self.refused.get()) }
+    }
+
+    /// What is wrong now, said in `words` in the terminal and on the page.
+    fn fails(words: string) {
+        eprintln(words)
+        self.wrong.set(words)
+        self.moved.ring()
     }
 
     /// The child that ran stopped, and `binary` run in its place, its own
@@ -125,7 +167,9 @@ impl Backend {
                 .Silent -> { return self.stands(false) },
                 .Passed -> { return },
                 .Ended(how) -> {
-                    self.ends(server_unheard(self.root, self.port.get(), exit_text(how), again))
+                    self.ends(
+                        server_unheard(self.root, self.port.get(), exit_text(how), self.next(again)),
+                    )
                     self.port.set(0)
                 },
             }
@@ -140,7 +184,7 @@ impl Backend {
                 true
             },
             .Err(e) -> {
-                eprintln(no_server_port(e.describe().message))
+                self.ends(no_server_port(e.describe().message))
                 false
             },
         }
@@ -148,7 +192,7 @@ impl Backend {
 
     /// `binary` run on the server's port, nothing waited for; none where it does not run.
     fn started(binary: string) -> Child? {
-        let run = cmd(tool_at("server", binary), []) with { env: Env.Inherit([EnvPair { name: "PORT", value: "${self.port.get()}" }].concat(self.page.get())), streams: .Inherited }
+        let run = cmd(tool_at("server", binary), []) with { env: Env.Inherit([EnvPair { name: "PORT", value: "${self.port.get()}" }].concat(self.page.get())), streams: .Inherited, stop_grace: DRAINS_FOR }
         // LICENSED input.live_process: the server dev runs is a child, and no compile answer reads it
         match run.start(Ready.Started, secs(5)) {
             .Ok(c) -> {
@@ -156,7 +200,7 @@ impl Backend {
                 c
             },
             .Err(e) -> {
-                eprintln(server_failed(self.root, e.describe().message))
+                self.ends(server_failed(self.root, e.describe().message))
                 null
             },
         }
@@ -181,9 +225,24 @@ impl Backend {
 
     /// The child running now is through with its start, `up` where it listens, and its end is waited for from now.
     fn stands(up: bool) {
-        println(server_line(self.root, self.port.get(), up))
+        self.unheard.set(!up)
+        if up {
+            println(server_line(self.root, self.port.get()))
+            self.served.set(true)
+            self.runs.set(self.runs.get() + 1)
+            self.wrong.set(self.refused.get())
+            self.moved.ring()
+        } else {
+            self.fails(server_silent(self.root, self.port.get()))
+        }
         self.minded.set(true)
         self.turned.ring()
+    }
+
+    /// What follows a server that ended.
+    fn next(again: bool) -> string {
+        if again { return "; it is run once more, on another port" }
+        if self.mended { "; a save builds and runs it again" } else { "" }
     }
 
     /// The child running now ended by itself, which is said in `words`.
@@ -192,7 +251,7 @@ impl Backend {
         self.child.set(idle)
         self.minded.set(false)
         self.ended.set(words)
-        eprintln(words)
+        self.fails(words)
     }
 
     /// `works` done until `stop` while each server that runs is waited on, and the one left stopped after.
@@ -220,29 +279,26 @@ impl Backend {
             let alone = self.ends_alone(c, turn)
             self.waited.set(false)
             if !alone || self.turned.rings() != turn { continue }
-            self.ends(server_ended(self.root, exit_text(exit_of(c))))
+            let how = exit_text(exit_of(c))
             let had = self.port.get()
             let anothers = free_port(had) is .Err(_)
-            if anothers && self.turned.rings() == turn { self.restarted(self.binary.get()) }
+            if self.turned.rings() != turn { continue }
+            if anothers { self.restarted(self.binary.get()) } else { self.ends(server_ended(self.root, how, self.next(false))) }
         }
         true
     }
 
-    /// The server told the page's files, and run again with them when they
-    /// moved and it has been built.
+    /// The server told the page's files, and run with them where they moved or
+    /// it was built since: once, whichever it is.
     fn told(page: List<EnvPair>) {
-        if spelled(page) == spelled(self.page.get()) { return }
+        if !self.due.get() && spelled(page) == spelled(self.page.get()) { return }
+        self.due.set(false)
         self.page.set(page)
         if self.binary.get() != "" { self.restarted(self.binary.get()) }
     }
 
-    /// The page the server draws: its answer to `q` when that is a
-    /// document, else nothing — the server draws no page.
-    fn drawn(q: Request<Unrouted>) -> Response? {
-        let r = self.forward(q)
-        if r.status != 200 || !(r.header("content-type") ?? "").starts_with("text/html") { return null }
-        r
-    }
+    /// Whether no server stands that is known to listen.
+    fn is_down() -> bool { self.ended.get() != "" || self.unheard.get() }
 
     /// Whether `c` ended before its turn, `turn`, was over.
     fn ends_alone(c: Child, turn: int) -> bool {
@@ -316,15 +372,21 @@ impl Backend {
         }
     }
 
-    /// Why the server answered nothing: how it ended where it did so by itself, else `why`.
-    fn unanswered(why: string) -> string { if self.ended.get() == "" { not_answered(self.root, why) } else { self.ended.get() } }
+    /// Why the server answered nothing: what is wrong with it where that is known, else `why`.
+    fn unanswered(why: string) -> string { if self.wrong.get() == "" { not_answered(self.root, why) } else { self.wrong.get() } }
 
-    /// `q` sent on to the server once: its answer, or why none came.
+    /// `a`, the server's answer, handed on: one nothing had been heard of listens by now.
+    fn heard(a: Response) -> Response {
+        if self.unheard.get() { self.stands(true) }
+        a
+    }
+
+    /// `q` sent on to the server once: its answer, or why none came. Asked for plain, as the dev client is laid into it.
     fn sent(q: Request<Unrouted>) -> Result<Response, string> {
         let target = q.target() ?? "/"
         let body = q.body.octets() ?? "".bytes()
         let payload = if body.length == 0 { Payload.Empty } else { Payload.Octets(body, q.header("content-type") ?? "application/octet-stream") }
-        let options_sent = options() with { headers: [h for h in fields_of(q) if passes(h.name)], redirects: Redirects.Stop }
+        let options_sent = options() with { headers: [h for h in fields_of(q) if passes(h.name) && !h.named("accept-encoding")], redirects: Redirects.Stop }
         // LICENSED input.live_process: a request dev forwards to its server, which no compile answer reads
         match fetch(
             q.method(),
@@ -333,11 +395,13 @@ impl Backend {
             options_sent,
         ) {
             .Ok(a) -> .Ok(
-                Response {
-                    status: a.status,
-                    headers: [h for h in a.headers if passes(h.name)],
-                    body: a.body,
-                },
+                self.heard(
+                    Response {
+                        status: a.status,
+                        headers: [h for h in a.headers if passes(h.name)],
+                        body: a.body,
+                    },
+                ),
             ),
             .Err(e) -> .Err(e.describe().message),
         }
@@ -347,18 +411,22 @@ impl Backend {
     /// target one of the page's files answers is the page's, and any other
     /// goes on to the server: one route per reading method, so the two
     /// never overlap. A method the page never answers is the server's alone.
-    fn routes(files: List<Route>) -> List<Route> {
-        [f with { serve: (q: Request<Unrouted>, t: Bytes) -> f.serve(q, t) ?? self.forward(q) } for f in files]
+    /// What the server answers is handed on by `answered`.
+    fn routes(files: List<Route>, answered: fn(Request<Unrouted>) -> Response) -> List<Route> {
+        [f with { serve: (q: Request<Unrouted>, t: Bytes) -> f.serve(q, t) ?? answered(q) } for f in files]
             .concat(
                 [Route {
                     method: m,
                     pattern: "/{rest...}",
                     reach: Reach.Rest,
-                    serve: (q: Request<Unrouted>, _t: Bytes) -> self.forward(q),
+                    serve: (q: Request<Unrouted>, _t: Bytes) -> answered(q),
                 } for m in methods()],
             )
     }
 }
+
+/// How long a server that is stopped may answer what it was asked: past it one that holds a page's stream open is ended.
+const DRAINS_FOR: Duration = secs(1)
 
 /// How long a server is waited for until it listens, in milliseconds.
 const LISTENS_WITHIN_MS: int = 5000
@@ -460,15 +528,19 @@ fn no_server_port(why: string) -> string { "dev: no loopback port could be taken
 
 fn server_failed(root: string, why: string) -> string { "dev: the server ${root} did not start — ${why}" }
 
-fn server_unheard(root: string, port: int, how: string, again: bool) -> string {
-    "dev: the server ${root} ended ${how} before it listened on 127.0.0.1:${port}, its own words above — ${if again { "it is run once more, on another port" } else { "a save builds and runs it again" }}"
+fn server_unbuilt(root: string, report: string, runs: bool) -> string {
+    "dev: the server ${root} did not build — ${if runs { "the one before it runs on" } else { "nothing serves" }}\n${report}"
 }
 
-fn server_ended(root: string, how: string) -> string { "dev: the server ${root} ended by itself, ${how}, its own words above — a save builds and runs it again" }
-
-fn server_line(root: string, port: int, up: bool) -> string {
-    if up { "dev: server ${root} runs on 127.0.0.1:${port}" } else { "dev: server ${root} started, and nothing listens on 127.0.0.1:${port} — its program serves on the `PORT` it is told" }
+fn server_unheard(root: string, port: int, how: string, next: string) -> string {
+    "dev: the server ${root} ended ${how} before it listened on 127.0.0.1:${port} — its own words are in the terminal${next}"
 }
+
+fn server_ended(root: string, how: string, next: string) -> string { "dev: the server ${root} ended by itself, ${how} — its own words are in the terminal${next}" }
+
+fn server_line(root: string, port: int) -> string { "dev: server ${root} runs on 127.0.0.1:${port}" }
+
+fn server_silent(root: string, port: int) -> string { "dev: server ${root} started, and nothing listens on 127.0.0.1:${port} — its program serves on the `PORT` it is told, as a `server` does with no `port` of its own" }
 
 fn not_answered(root: string, why: string) -> string { "the dev server ${root} did not answer: ${why}" }
 

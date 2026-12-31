@@ -1,0 +1,60 @@
+// A shift is the machine's own where it stands: behind a test of its count, or none where the count is written.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.path.{joined_path}
+use @std.test.{must, same}
+use llvm.{emit_ll}
+use native.{Body, Lowered}
+
+/// What a module's text holds of a fn that shifts its first parameter by `count`, or by its second where none is written.
+fn laid(op: Operation, count: int?) -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-shifted-${this_process()}.ll")
+    let by = Reg { index: if count == null { 1 } else { 2 } }
+    let written = if count == null { [] } else { [Ins.ConstInt(by, count!)] }
+    let gives = Reg { index: by.index + 1 }
+    let f = Body {
+        name: "f",
+        gives: null,
+        ins: written.concat([Ins.Bin(gives, op, Reg { index: 0 }, by), Ins.RetVal(gives)]),
+        layouts: [Layout.Word for _r in 0..gives.index + 1],
+        seats: [Layout.Word, Layout.Word],
+        answer: Layout.Word,
+    }
+    let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
+    let failure = emit_ll(
+        Lowered { fns: [f], entry: entry, externs: [], statics: [] },
+        path,
+        BuildTarget.Machine("aarch64-unknown-linux-gnu", null),
+    )
+    if failure != null { return "FAILED: ${failure!}" }
+    let text = read_text(path) catch { "" }
+    let _ = must(remove(path))
+    [w for w in [
+        " = shl i64",
+        " = ashr i64",
+        "icmp ult i64",
+        "call i64 @avra_int_shl",
+        "call i64 @avra_int_shr",
+    ] if text.contains(w)]
+        .map(it.trim())
+        .join(", ")
+}
+
+spec "a shift where it stands" {
+    then "by a count held in a name is tested, and the runtime asked only past the test" {
+        same(
+            "${laid(Operation.Shl, null)} | ${laid(Operation.Shr, null)}",
+            "= shl i64, icmp ult i64, call i64 @avra_int_shl | = ashr i64, icmp ult i64, call i64 @avra_int_shr",
+        )
+    }
+    then "by a written count in the word is no test and no call" {
+        same("${laid(Operation.Shl, 63)} | ${laid(Operation.Shr, 0)}", "= shl i64 | = ashr i64")
+    }
+    then "by a written count outside it is the runtime's to refuse" {
+        same(
+            "${laid(Operation.Shl, 64)} | ${laid(Operation.Shr, -1)}",
+            "= shl i64, call i64 @avra_int_shl | = ashr i64, call i64 @avra_int_shr",
+        )
+    }
+}

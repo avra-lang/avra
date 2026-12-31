@@ -5,7 +5,10 @@
 //! glue, and built again when a file the build reads moves; the page hears
 //! each move over an event stream (`runtime/dom/dev.js`): a new module
 //! reloads it, and a build that failed is shown over it while the last
-//! good module keeps running. Anything else is refused by what it is.
+//! good module keeps running. A PACKAGE WHOSE PROGRAM SERVES is the same with
+//! no page of dev's own: its server is built, run and restarted, every request
+//! is handed to it, and the documents it draws carry the dev client, so a save
+//! reloads them. Anything else is refused by what it is.
 //!
 //! A BUILD IS A CHILD, as anyone runs one, so what it says
 //! is what a build says, and a compiler that traps takes no server with
@@ -18,10 +21,10 @@
 //! listener closes, the parked accept wakes, and the port is left. The
 //! loop turns on the program's first task and the server answers on
 //! another.
-use commands.compiled.{compiler_found, has_program, imports_module, is_package, package_built}
+use commands.compiled.{compiler_found, has_program, is_package, modules_imported, package_built}
 use @std.http_message.message.{Method}
 use @std.cli.{CliResult, Runnable, command, option, flag, arg}
-use @std.http.http.{Request, Unrouted, Response, text}
+use @std.http.http.{Request, Unrouted, Response, header_pair, text}
 use @std.http.route.{Route, Reach, mounted, fixed}
 use @std.http.server.{server}
 use @std.http.files.{Files, directory}
@@ -37,7 +40,7 @@ use @std.task.{signals, Signals as Supply}
 use @std.path.{dir_of, file_name, is_absolute, joined_path, normalized}
 use @std.process.{Tool, EnvPair, cmd, this_program, tool}
 use @std.text.{parse_int}
-use @std.time.{Duration, ms, quiet, sleep, now_ms}
+use @std.time.{Duration, ms, quiet, secs, sleep, now_ms}
 
 type DevCmd = {}
 
@@ -49,7 +52,9 @@ enum Pointed {
     Page
     /// A package with no program: nothing in it runs.
     Library
-    /// A package whose program mounts no page.
+    /// A package whose program is a server.
+    Server
+    /// A package whose program mounts no page and serves nothing.
     Program
     /// No directory at all.
     File
@@ -58,13 +63,18 @@ enum Pointed {
 /// The module a program mounts a page through.
 const web_module: string = "@std.ui.web"
 
-/// What `path` is, a page where one of a package's own sources imports the module a page is mounted through: asked of
-/// `compiler`, which reads the `use` lines, never of a file's name.
+/// The module a program serves through.
+const server_module: string = "@std.http.server"
+
+/// What `path` is, a page where one of a package's own sources imports the module a page is mounted through, else a server
+/// where one imports the module of those: asked of the compiler, which reads the `use` lines, never of a file's name.
 fn pointed(path: string) -> Result<Pointed, string> {
     if !is_dir(path) { return .Ok(.File) }
     if !is_package(path) { return .Ok(.Files) }
     if !has_program(path) { return .Ok(.Library) }
-    if imports_module(compiler_found()?, path, web_module)? { Pointed.Page } else { Pointed.Program }
+    let modules = modules_imported(compiler_found()?, path)?
+    if modules.contains(web_module) { return .Ok(.Page) }
+    if modules.contains(server_module) { Pointed.Server } else { Pointed.Program }
 }
 
 /// The path an argument names, where it was given.
@@ -86,23 +96,8 @@ impl Runnable for DevCmd {
         let kind = pointed(path) catch why -> { return unequipped(why) }
         match kind {
             .Files -> hosted(args, path, directory("/", fresh_files(path)), () -> false, untended),
-            .Page -> match page_at(path) {
-                .Ok(p) -> hosted(
-                    args,
-                    path,
-                    p.routes(),
-                    () -> p.turn(),
-                    if args.has_flag("no_watch") {
-                        (stop: Task<bool>) -> p.minding(stop, untended)
-                    } else {
-                        (stop: Task<bool>) -> p.minding(
-                            stop,
-                            (s: Task<bool>) -> p.tended(looked_every(args), s),
-                        )
-                    },
-                ),
-                .Err(why) -> unequipped(why),
-            },
+            .Page -> kept_standing(args, path, page_at(path, !args.has_flag("no_watch"))),
+            .Server -> kept_standing(args, path, server_alone(path, !args.has_flag("no_watch"))),
             .Library -> unequipped(serves_no_library(path)),
             .Program -> unequipped(serves_no_program(path)),
             .File -> unequipped(serves_no_file(path)),
@@ -110,16 +105,38 @@ impl Runnable for DevCmd {
     }
 }
 
+/// `page` served for `path`, and built again as its sources move unless nothing is to be watched; why there is none, said.
+fn kept_standing(args: CliResult, path: string, page: Result<Page, string>) -> int {
+    let p = page catch why -> { return unequipped(why) }
+    hosted(
+        args,
+        path,
+        p.routes(),
+        () -> p.turn(),
+        if args.has_flag("no_watch") {
+            (stop: Task<bool>) -> p.minding(stop, (s: Task<bool>) -> p.unbroken(s))
+        } else {
+            (stop: Task<bool>) -> p.minding(
+                stop,
+                (s: Task<bool>) -> p.tended(looked_every(args), s),
+            )
+        },
+        () -> p.able(),
+    )
+}
+
 /// `routes` served for `path` until the command is stopped: `turn` turned
 /// once before it says where it serves — loopback and port 8787 unless
 /// told — and `tend` run beside the server after. A server that fails ends the
-/// command: why is said, and the status is 1.
+/// command: why is said, and the status is 1, as it is where what it serves
+/// was never `able` to stand.
 fn hosted(
     args: CliResult,
     path: string,
     routes: List<Route>,
     turn: fn() -> bool,
     tend: fn(Task<bool>) -> void,
+    able: fn() -> bool = () -> true,
 ) -> int {
     server site {
         host: args.option("host")
@@ -130,7 +147,7 @@ fn hosted(
     // own, and the yield lets it park and file its waiters before the
     // accept or the loop does, so no signal falls in the gap.
     // LICENSED input.live_process: a running dev server parks on the process's own signals, and no compile answer reads it
-    let quit: Supply = signals([.Int, .Term])
+    let quit: Supply = signals([.Hup, .Int, .Quit, .Term])
     let stopper = spawn stopped_by(quit)
     sleep(ms(0))
     let bound = match site.listening() {
@@ -142,12 +159,17 @@ fn hosted(
     println("dev: ${path} at ${at} — ${reach_words(bound.listener)}")
     let serving = spawn bound.run(1)
     if args.has_flag("open") { opened(at) }
-    tend(spawn first_ended(stopper, serving))
+    let stop = spawn first_ended(stopper, serving)
+    tend(stop)
+    stop.cancel()
     stopper.cancel()
     eprintln(stopping())
     bound.stop()
     eprintln(closed())
-    status_served(serving.await)
+    let status = status_served(serving.await)
+    if status != 0 || able() { return status }
+    eprintln(never_stood())
+    1
 }
 
 /// The task a loop stops by: it ends when a signal arrives or the server
@@ -207,7 +229,7 @@ fn opened_by(name: string, url: string) -> bool {
 }
 
 export command dev {
-    description: "Serve a directory as it stands, or a package's page — built, and built again as its sources change"
+    description: "Serve a directory as it stands, or a package's page or server — built, and built again as its sources change"
     flags: [open, no_watch]
     options: [port, host, interval]
     args: [path]
@@ -216,7 +238,7 @@ export command dev {
 
 /// What `dev` is pointed at.
 export arg path {
-    description: "a directory to serve as it stands, or a package whose program mounts a page"
+    description: "a directory to serve as it stands, or a package whose program mounts a page or is a server"
     required: true
 }
 
@@ -331,6 +353,10 @@ export type Page = {
     moved: Bell,
     backend: Backend? = null,
     scripts: Cell<List<Hosted>>,
+    // whether the command is stopping, so no page is told more
+    parting: Cell<bool> = Cell.new(false),
+    // whether there is a module to build: a server alone draws every page itself
+    mounts: bool = true,
 }
 
 /// The page glue: `runtime/dom` beside the standard library where one is named, else beside this binary, in a checkout or
@@ -346,12 +372,22 @@ fn glue_dir() -> string? {
         .find(is_dir)
 }
 
-/// The page of the package at `root`, nothing built yet; why there is none where this machine lacks what serves one.
-fn page_at(root: string) -> Result<Page, string> {
+/// The page of the package at `root`, nothing built yet, built again at a save where it is `watched`; why there is none where
+/// this machine lacks what serves one.
+fn page_at(root: string, watched: bool) -> Result<Page, string> {
     let glue? = glue_dir() else { return .Err(no_glue()) }
     let compiler = compiler_found()?
-    let backend = backend_of(root, compiler)?
-    page_of(root, compiler, glue) with { backend: backend }
+    let backend = backend_of(root, compiler, watched)?
+    page_of(root, compiler, glue) with { backend: backend, moved: backend?.moved ?? Bell {} }
+}
+
+/// The server that is the program of the package at `root`, with no page beside it; else as `page_at`.
+fn server_alone(root: string, watched: bool) -> Result<Page, string> {
+    let glue? = glue_dir() else { return .Err(no_glue()) }
+    let compiler = compiler_found()?
+    let b = backend_at(root, compiler, watched)?
+    let none: List<Hosted> = []
+    page_of(root, compiler, glue) with { backend: b, moved: b.moved, mounts: false, scripts: Cell.new(none) }
 }
 
 /// The page of the package at `root`, built by `compiler` and served with
@@ -391,8 +427,15 @@ impl Page {
     /// build only through a file it already read, and that file moved.
     export fn turn() -> bool {
         let served = self.backend?.turn() ?? false
+        if !self.mounts {
+            self.backend?.told([])
+            return served
+        }
         let now = self.looked()
-        if self.still(now) { return served }
+        if self.still(now) {
+            self.backend?.told(self.page_env())
+            return served
+        }
         // LICENSED input.clock: this turn's build duration is timing, never an input of what is built
         let began = now_ms()
         let built = package_built(self.compiler, self.root, ["--target", "wasm"])
@@ -423,8 +466,42 @@ impl Page {
 
     /// `works` done until `stop`, the page's server minded meanwhile where it has one, and stopped after.
     fn minding(stop: Task<bool>, works: fn(Task<bool>) -> void) {
-        let b? = self.backend else { return works(stop) }
-        b.kept_while(stop, works)
+        match self.backend {
+            b? -> b.kept_while(stop, works)
+            null -> works(stop)
+        }
+        self.parting.set(true)
+        self.moved.ring()
+    }
+
+    /// Waits until `stop`, or until something is wrong: nothing is watched, so no save mends it.
+    fn unbroken(stop: Task<bool>) {
+        let breaking = spawn self.breaks()
+        select {
+            stop -> {}
+            breaking -> {}
+        }
+        breaking.cancel()
+    }
+
+    /// Waits until something is wrong.
+    fn breaks() -> bool {
+        while true {
+            let heard = self.moved.rings()
+            if self.failure() != "" { return true }
+            self.moved.rested(secs(3600), seen: heard)
+        }
+        true
+    }
+
+    /// What is wrong now: what the page's build said, else what is wrong with its server; empty where nothing is.
+    fn failure() -> string { [self.standing.get().failure, self.backend?.wrong?.get() ?? ""].find(it != "") ?? "" }
+
+    /// Whether the page and its server ever stood, and stand still where no save could mend them.
+    fn able() -> bool {
+        let built = !self.mounts || self.standing.get().number > 0
+        let b? = self.backend else { return built }
+        built && b.served.get() && (b.mended || self.failure() == "")
     }
 
     /// The watch as the select's arm: the host says when a file moved. It is aimed at what the
@@ -504,18 +581,21 @@ impl Page {
 
     // ── what a page is answered ─────────────────────────────────
 
-    /// The standing build as one event: `built` saying the module's
-    /// number, or `failed` saying what the build said.
+    /// What a page that is as it should be runs: the module that stands, or, where a server alone draws it, that server's run.
+    fn stands_as() -> string { if self.mounts { self.standing.get().module.name } else { "run ${self.backend?.runs?.get() ?? 0}" } }
+
+    /// The standing build as one event: `built` saying what stands, or `failed` saying what is wrong.
     fn standing_event() -> Event {
-        let now = self.standing.get()
-        if now.failure == "" { Event { event: "built", data: now.module.name } } else { Event { event: "failed", data: now.failure } }
+        let wrong = self.failure()
+        if wrong == "" { Event { event: "built", data: self.stands_as() } } else { Event { event: "failed", data: wrong } }
     }
 
     /// The next event for a page that last heard the bell at `heard`
     /// rings: the standing as soon as it has rung again, nothing within
-    /// `wait` when it has not.
+    /// `wait` when it has not, and the end once the command stops.
     fn next_after(heard: Cell<int>, wait: Duration) -> Next {
         self.moved.rested(wait, seen: heard.get())
+        if self.parting.get() { return .End }
         if self.moved.rings() == heard.get() { return .Quiet }
         heard.set(self.moved.rings())
         .Event(self.standing_event())
@@ -536,13 +616,38 @@ impl Page {
     /// draws one — the first paint is the server's, the module adopts it —
     /// else the glue's own. Either carries the dev client and is never kept.
     fn page(q: Request<Unrouted>) -> Response {
-        let drawn? = self.backend?.drawn(q) else { return document_answer(q, self.glue_page()) }
-        document_answer(
+        let b? = self.backend else { return document_answer(q, self.glue_page()) }
+        let r = self.answered(b, q)
+        if self.mounts && (r.status != 200 || !is_document(r)) { return document_answer(q, self.glue_page()) }
+        r
+    }
+
+    /// What the server `b` answers to `q`, a document with the dev client in it; where it is down, a browser that asks for a
+    /// document is given one that says so and is loaded anew once a server stands.
+    fn answered(b: Backend, q: Request<Unrouted>) -> Response {
+        let r = b.forward(q)
+        if b.is_down() && r.status == 502 && (q.header("accept") ?? "").contains("text/html") {
+            return unkept(r, down_document(file_name(self.root), client_tags(self.stands_as())))
+        }
+        if !is_document(r) || r.stream != null { return r }
+        let html = r.body.text() ?? ""
+        if html.contains("</body>") { return unkept(r, html.replace("</body>", "${client_tags(self.stands_as())}</body>")) }
+        // a piece of a page a script asked for is no document, and says so by what it is fetched for
+        if q.header("sec-fetch-dest") == "document" { unkept(r, html + client_tags(self.stands_as())) } else { r }
+    }
+
+    /// The dev client, for a document no file of the glue stands beside.
+    fn client(q: Request<Unrouted>) -> Response {
+        let octets? = glue_octets(self.glue, "dev.js") else { return text(404, no_glue()) }
+        asset_answer(
             q,
-            (drawn.body.text() ?? "").replace(
-                "</body>",
-                "${dev_tags(self.standing.get().module.name)}</body>",
-            ),
+            Hosted {
+                name: "",
+                media: "text/javascript",
+                octets: octets,
+                kept: false,
+                tag: blake3_hex(octets).substring(0, 32),
+            },
         )
     }
 
@@ -620,13 +725,20 @@ impl Page {
         } for m in [Method.Get, Method.Head]]
     }
 
+    /// The page's files, and what the page's server answers when the page has one.
+    fn shared() -> List<Route> {
+        let b? = self.backend else { return self.files() }
+        b.routes(self.files(), (q: Request<Unrouted>) -> self.answered(b, q))
+    }
+
     /// The page, the channel and the files the page fetches.
     export fn routes() -> List<Route> {
         [
             fixed(Method.Get, "/", (q: Request<Unrouted>) -> self.page(q)),
             fixed(Method.Get, "/@dev/events", (_q: Request<Unrouted>) -> self.events()),
             fixed(Method.Post, "/@dev/said", (q: Request<Unrouted>) -> self.heard(q)),
-        ].concat(shared(self.backend, self.files()))
+            fixed(Method.Get, "/@dev/client.js", (q: Request<Unrouted>) -> self.client(q)),
+        ].concat(self.shared())
     }
 }
 
@@ -635,12 +747,6 @@ fn module_made(made: Result<string, string>) -> Result<Bytes, string> {
     let path = made?
     // LICENSED input.served_file: the module a build wrote is read to be served, never an input of what is built
     match read_bytes(path) { .Ok(module) -> module, .Err(e) -> .Err(e.describe().message) }
-}
-
-/// The page's files, and what the page's server answers when the page has one.
-fn shared(backend: Backend?, files: List<Route>) -> List<Route> {
-    let b? = backend else { return files }
-    b.routes(files)
 }
 
 /// The document dev serves, its holes still to fill: the glue's page with
@@ -712,6 +818,28 @@ fn document_answer(q: Request<Unrouted>, html: string) -> Response {
     )
 }
 
+/// Whether `r` is a document of HTML.
+fn is_document(r: Response) -> bool { (r.header("content-type") ?? "").starts_with("text/html") }
+
+/// `r` with the document `html` for its body, which no browser keeps: what its server said of keeping it was said of another.
+fn unkept(r: Response, html: string) -> Response {
+    let said = ["content-type", "etag", "last-modified", "cache-control", "expires"]
+    r with { headers: [h for h in r.headers if !said.any((name: string) -> h.named(name))].concat(
+        [
+            header_pair("content-type", "text/html; charset=utf-8"),
+            header_pair("cache-control", "no-store"),
+        ],
+    ), body: html.bytes() }
+}
+
+/// The document a browser is given while the server `name` is down: what is wrong is shown over it by `client`.
+fn down_document(name: string, client: string) -> string {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>${name.replace("&", "&amp;").replace("<", "&lt;")}</title>\n</head>\n<body>\n${client}\n</body>\n</html>\n"
+}
+
+/// What a document its server drew carries of dev's: `id`, what it is drawn by, and the client, by its whole path.
+fn client_tags(id: string) -> string { "<meta name=\"avra-module\" content=\"${id}\">\n<script type=\"module\" src=\"/@dev/client.js\"></script>" }
+
 /// What the dev page carries that a production page does not.
 fn dev_tags(module: string) -> string {
     "<meta name=\"avra-module\" content=\"${module}\">\n<script type=\"module\" src=\"./dev.js\"></script>"
@@ -751,6 +879,8 @@ fn closed() -> string { "dev: the listener is closed and every idle connection w
 
 fn stopped() -> string { "dev: stopped" }
 
+fn never_stood() -> string { "dev: what it was to serve did not stand — why is said above" }
+
 fn serving_failed(why: string) -> string { "dev: the server failed — ${why}" }
 
 fn not_opened(url: string) -> string { "dev: no browser could be opened here — the page is at ${url}" }
@@ -762,7 +892,7 @@ fn serves_no_library(path: string) -> string {
 }
 
 fn serves_no_program(path: string) -> string {
-    "${path}'s program mounts no page, so there is nothing to serve — `avra run` runs it where it stands; a page's program says `use @std.ui.web.{mount}` and `mount(view)`"
+    "${path}'s program mounts no page and is no server, so there is nothing to serve — `avra run` runs it where it stands; a page's program says `use @std.ui.web.{mount}` and `mount(view)`, a server's `use @std.http.server.{server}`"
 }
 
 fn no_glue() -> string { "the page glue is not beside the compiler — expected runtime/dom" }

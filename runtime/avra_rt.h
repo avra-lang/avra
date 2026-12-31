@@ -15,23 +15,14 @@
    COUNT; and a word handed to a pointer seat, or a pointer handed
    to a word seat.
 
-   WHAT IT DOES NOT HOLD, stated here because a limit belongs where
-   the artifact is: an `int64_t` seat against a `double` one. C
-   converts between them silently in BOTH directions, so no call
-   expression can tell them apart — measured, clang 21, under
-   -Wall -Werror. A float travels in its own register file, so the
-   confusion is a wrong number rather than a wide one: reached
-   through a word seat, avra_float_text renders 1.25 as
-   7.949934339416169e-275. The f64 rows are held by the float
-   program test, which pins those digits.
+   WHAT IT DOES NOT HOLD: an `int64_t` seat against a `double` one.
+   C converts between them silently in both directions, so no call
+   expression can tell them apart; the float program test holds
+   the f64 rows.
    A pointer's POINTEE and its const are not widths and are not read.
 
-   THE PROBES ARE NON-ZERO ON PURPOSE. `((int64_t)0)` is an integer
-   constant expression of value zero, which C reads as a NULL
-   POINTER CONSTANT: it fills a pointer seat silently, and the
-   check that a word cannot would have passed on every row while
-   holding nothing. An encoding spends the empty value, so the
-   empty case is the first case written (CLAUDE.md). */
+   THE PROBES ARE NON-ZERO: `((int64_t)0)` is C's null pointer
+   constant, and fills a pointer seat silently. */
 #ifndef AVRA_RT_H
 #define AVRA_RT_H
 #include <stdint.h>
@@ -330,6 +321,8 @@ extern const char avra_rt_held_avra_bytes_index_of __asm__(AVRA_RT_LABEL(avra_by
 extern const char avra_rt_held_avra_bytes_index_in __asm__(AVRA_RT_LABEL(avra_bytes_index_in));
 extern const char avra_rt_held_avra_bytes_of_str __asm__(AVRA_RT_LABEL(avra_bytes_of_str));
 extern const char avra_rt_held_avra_bytes_of_str_reusing __asm__(AVRA_RT_LABEL(avra_bytes_of_str_reusing));
+extern const char avra_rt_held_avra_octets_of __asm__(AVRA_RT_LABEL(avra_octets_of));
+extern const char avra_rt_held_avra_octets_of_owned __asm__(AVRA_RT_LABEL(avra_octets_of_owned));
 extern const char avra_rt_held_avra_bytes_of_list __asm__(AVRA_RT_LABEL(avra_bytes_of_list));
 extern const char avra_rt_held_avra_str_of_bytes __asm__(AVRA_RT_LABEL(avra_str_of_bytes));
 extern const char avra_rt_held_avra_str_of_bytes_reusing __asm__(AVRA_RT_LABEL(avra_str_of_bytes_reusing));
@@ -821,6 +814,8 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_bytes_index_in,
     &avra_rt_held_avra_bytes_of_str,
     &avra_rt_held_avra_bytes_of_str_reusing,
+    &avra_rt_held_avra_octets_of,
+    &avra_rt_held_avra_octets_of_owned,
     &avra_rt_held_avra_bytes_of_list,
     &avra_rt_held_avra_str_of_bytes,
     &avra_rt_held_avra_str_of_bytes_reusing,
@@ -1581,6 +1576,10 @@ _Static_assert(__builtin_classify_type(avra_bytes_of_str(AVRA_RT_PTR)) == AVRA_R
     "avra_bytes_of_str: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_bytes_of_str_reusing(AVRA_RT_PTR)) == AVRA_RT_POINTER,
     "avra_bytes_of_str_reusing: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_octets_of(AVRA_RT_PTR)) == AVRA_RT_POINTER,
+    "avra_octets_of: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_octets_of_owned(AVRA_RT_PTR)) == AVRA_RT_POINTER,
+    "avra_octets_of_owned: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_bytes_of_list(AVRA_RT_PTR)) == AVRA_RT_POINTER,
     "avra_bytes_of_list: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_str_of_bytes(AVRA_RT_PTR)) == AVRA_RT_POINTER,

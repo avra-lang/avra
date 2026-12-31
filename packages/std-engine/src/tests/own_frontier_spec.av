@@ -4,9 +4,10 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
 use @std.engine.frontier_names.{OTHER_IMAGES, frontier_key, other_keys}
+use @std.engine.laid_aside.{EngineLaidAside}
 use @std.engine.ran.{code_print, engine_image, unit_ran}
 use @std.engine.shipped.{HOLDING}
-use @std.engine.store.{EnginePath, disk_store}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
 use @std.io.{exists, is_dir, link, list_dir, make_dirs}
 use @std.path.{joined_path}
 use @std.test.{all_of, case_dir, same}
@@ -39,6 +40,15 @@ fn definitions() -> List<EngineDefinition> {
         },
         reading("mid", "leaf"),
         reading("top", "mid"),
+        EngineDefinition {
+            query: "alone",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, a) -> {
+                unit_ran("code")
+                Word { word: a.text() ?? "" }.saved()
+            },
+        },
     ]
 }
 
@@ -194,6 +204,86 @@ spec "a compiler starts where it stopped" {
                 (d) -> "${builds(d, [1, 2, 3])} | ${built(d, 4, true)} | ${builds(d, [1, 2, 3])}",
             ),
             "none top mid | other top mid | other top mid | other top mid | own | own | own",
+        )
+    }
+}
+
+/// The engine of a process of the compiler `code` over `store`.
+fn engine_of(store: EngineDiskStore, code: int) -> Engine {
+    let e = Engine.opened(store, definitions())
+    e.image_played(engine_image({"code": 100 + code}, false))
+    e
+}
+
+/// One build by the compiler `code` that asks `to` questions reading nothing: how many places learned it began over, and whether
+/// laying its graph is owed after.
+fn grown(dir: EnginePath, code: int, to: int) -> string {
+    let store = disk_store(dir)
+    let e = engine_of(store, code)
+    e.resumed("w")
+    let learned = e.graphs_told("w").split(", ")[1].split(" ")[0]
+    for i in 0..to { let _ = e.asked(EngineQuestion { query: "alone", arguments: "${i}".bytes() }.keyed()) }
+    e.kept_frontier("w")
+    store.closed()
+    "${learned}${if e.laying.get() == .Owed { " owed" } else { "" }}"
+}
+
+/// The job of the compiler `code` that lays its graph anew: how it ended.
+fn laid_by(dir: EnginePath, code: int) -> string {
+    let store = disk_store(dir)
+    let e = engine_of(store, code)
+    let told = match e.laid_aside("w") {
+        .NotOwed(_, _) -> "not owed",
+        .NoRoom -> "no room",
+        .Overtaken(_) -> "overtaken",
+        .Laid(at, now) -> "laid, named ${e.aside_named(at, now)}",
+    }
+    store.closed()
+    told
+}
+
+/// How many questions the first build lays: more than a hundred times what a few builds learn over them.
+const GROWN: int = 525
+
+spec "a graph laid anew beside the builds of two compilers" {
+    then "is the one its own compiler kept last, though the other built after it: nothing overtook it, and it is owed no more" {
+        same(
+            in_dir(
+                "aside",
+                (d) -> {
+                    let one = [grown(d, 1, GROWN + k) for k in 0..5].last()!
+                    let other = grown(d, 2, GROWN + 5)
+                    let laid = [laid_by(d, 1), laid_by(d, 1)].join(", ")
+                    "${one} | ${other} | ${laid} | ${grown(d, 1, GROWN)}"
+                },
+            ),
+            "3 owed | 4 | laid, named true, not owed | 0",
+        )
+    }
+    then "begins again after a job that named nothing only where a run kept another graph since: from the same it would end alike for ever" {
+        same(
+            in_dir(
+                "again",
+                (d) -> {
+                    let _ = grown(d, 1, GROWN)
+                    let store = disk_store(d)
+                    let e = engine_of(store, 1)
+                    let from = e.begun_at("w", null)!
+                    let ends = () -> [e.laying_again(a, false, "w") for a in [
+                        EngineLaidAside.Overtaken(from),
+                        EngineLaidAside.NotOwed(0, 0),
+                        EngineLaidAside.NoRoom,
+                    ]]
+                        .map("${it}")
+                        .join(" ")
+                    let before = ends()
+                    let _ = grown(d, 1, GROWN + 1)
+                    let after = ends()
+                    store.closed()
+                    "${before} | ${after}"
+                },
+            ),
+            "false false false | true false false",
         )
     }
 }

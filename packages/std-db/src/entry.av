@@ -1,0 +1,53 @@
+//! WHAT A MIGRATION NEEDS OF A MODEL, worked out while the program is compiled, where a link's own type can still be
+//! asked for: a const beside the model, so nothing asks a declaration anything once the program runs.
+use @std.meta.{Type, Field, Directive, literal, declares}
+use apply.{MigrationEntry, migrates}
+use db.{column_of, shape_ok, shape_text_of, stored, table_name_of}
+
+// ── The table-name claim registry — TWO different @model types
+// sharing a bare name (across modules, no language law stops it) will
+// otherwise write into ONE physical table with no error at all if
+// their shapes ever happen to line up. `create_table` claims its name
+// here before ever touching the real table, naming the exact file
+// that claimed it first, the moment a second claimant disagrees. ──
+
+/// The const that says what a migration needs of a model.
+export fn entry_name(t: Type) -> string { "${t.name}\$migration" }
+
+/// What a migration needs of a model, a const beside it `migrate` and `migrate_all` read; none for a shape the derive refuses.
+export fn entries(t: Type) -> List<Directive> {
+    if !shape_ok(t) { return [] }
+    let renamed = [f for f in stored(t) if old_name(f) != null]
+    let row = quote {
+        MigrationEntry {
+            name: ${literal(table_name_of(t))},
+            owner: ${literal(owner_of(t))},
+            declared_at: ${literal(declared_at_of(t))},
+            shape: ${literal(shape_text_of(t))},
+            renamed_to: [..${[literal(column_of(f)) for f in renamed]}],
+            renamed_from: [..${[literal(old_name(f)!) for f in renamed]}],
+        }
+    }
+    [
+        declares(
+            entry_name(t),
+            t.at,
+            quote { @migrates export const ${entry_name(t)}: MigrationEntry = ${row} },
+        ),
+    ]
+}
+
+/// A model's identity: its package-qualified module. It survives moving
+/// or recloning the project, which a file path does not.
+export fn owner_of(t: Type) -> string { t.module }
+
+/// The declaring file, kept in the registry for a reader only.
+export fn declared_at_of(t: Type) -> string { t.at?.file ?? "?" }
+
+/// The name a field's column had before, as `@renamed_from("name")` says it.
+fn old_name(f: Field) -> string? {
+    let mark? = f.marks.find(it.name == "renamed_from") else { return null }
+    let word? = mark.args.first() else { return null }
+    if word.starts_with("\"") && word.ends_with("\"") && word.length >= 2 { word.substring(1, word.length - 1) } else { word }
+}
+

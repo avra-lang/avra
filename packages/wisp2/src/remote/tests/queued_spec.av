@@ -1,0 +1,56 @@
+// A run GitHub has only queued is no silent runner: its name keeps its ref and its run however long that lasts, and a reader is told
+// that GitHub starts none.
+use @std.test.{same}
+use @std.time.{secs}
+use remote.github.{RemoteName, names_queued, queue_told, warm_runs_from}
+use remote.reaping.{GONE_AFTER, RemoteAnswer, RemoteReap, RemoteSilence, reaped}
+use remote.room.{RemoteRoom}
+use remote.waits.{waits_told}
+
+const P7 = RemoteName("p7")
+
+const RUNS = "1\twarm/p7\tqueued\t1000\n2\twarm/p8\tin_progress\t400\n3\twarm/p9\tqueued\t1300"
+
+const LONG_MS: int = secs(GONE_AFTER).ms() + 1
+
+/// What a round at `now` makes of p7, which answers nobody, after `silent`, where `queued` are GitHub's to start.
+fn round(silent: List<RemoteSilence>, now: int, queued: List<RemoteName>) -> RemoteReap {
+    reaped(silent, [P7], [RemoteAnswer { name: P7, answered: false }], now, queued)
+}
+
+spec "a runner whose run GitHub has only queued" {
+    given "a name that answered nobody for longer than a silent one may" {
+        let since = [RemoteSilence { name: P7, since_ms: 1000 }]
+        then "is forgotten where its run began" { round(since, 1000 + LONG_MS, []).forget == [P7] }
+        then "is kept where its run is queued, and is not silent yet" {
+            let r = round(since, 1000 + LONG_MS, [P7])
+            r.forget.is_empty() && r.kept.is_empty()
+        }
+        then "has all of its time to answer once it runs" {
+            let runs = round(round(since, 1000 + LONG_MS, [P7]).kept, 2000 + LONG_MS, [])
+            runs.forget.is_empty() && runs.kept.map(it.since_ms) == [2000 + LONG_MS]
+        }
+    }
+    given "what GitHub says of its runs" {
+        let runs = warm_runs_from(RUNS)
+        then "names those it has not started" { same(names_queued(runs).map(it.of).join(" "), "p7 p9") }
+        then "is told by how many and how long the oldest waits" {
+            same(
+                queue_told(runs, 1000 + 42 * 60),
+                "GitHub starts none of 2 queued runs, the oldest for 42 min",
+            )
+        }
+        then "is not spoken of while none waited long, or none is queued" {
+            same(
+                "${queue_told(runs, 1060)}${queue_told(warm_runs_from("2\twarm/p8\tin_progress\t400"), 9000)}",
+                "",
+            )
+        }
+        then "stands beside what a run waits for" {
+            same(
+                waits_told(RemoteRoom.Share, RemoteName("p18"), [], 0, 3, queue_told(runs, 1300)),
+                "waits for p18, which is not up, 3 min; GitHub starts none of 2 queued runs, the oldest for 5 min",
+            )
+        }
+    }
+}

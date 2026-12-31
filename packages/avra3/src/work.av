@@ -628,12 +628,20 @@ fn laying_said(dir: string, words: string) {
 }
 
 /// Where that job keeps its words.
-fn laying_log() -> string { joined_path(machine_store(STORE).of, "laying.log") }
+fn laying_log() -> string { joined_path(machine_store(STORE).of, LAYING_LOG) }
+
+/// What the last jobs that laid a graph of the store at `at` said, for whoever is told that one goes on.
+fn laying_last(at: EnginePath) -> string {
+    let told = layings_told(read_text(joined_path(at.of, LAYING_LOG)) catch "")
+    if told.is_empty() { "no job that lays one said anything" } else { told.join("; ") }
+}
 
 /// Where the store's job aside keeps its words.
 fn job_log() -> string { joined_path(machine_store(STORE).of, JOB_LOG) }
 
 const JOB_LOG: string = "job.log"
+
+const LAYING_LOG: string = "laying.log"
 
 /// Where the last compactions say what each did, a line each.
 const COMPACTIONS: string = "compactions.log"
@@ -735,7 +743,7 @@ export fn c_compiled(std: string, package: string, dir: string) -> int {
 
 /// The frontier `kept` of the program at `dir` laid in columns anew, and named where no run kept it meanwhile: status 0
 /// where it was, 1 where it was not. One such job a store at a time, and what it lays is told as owed until it has begun: one overtaken
-/// by a run that kept much meanwhile tells it again and starts the next, which lays what that run kept and is told how many in a row were
+/// by a run that kept much meanwhile tells it again and starts the next, never from the graph it began from itself, which lays what that run kept and is told how many in a row were
 /// `overtaken` before it; where the machine has no room for it, the next run asks again. After it come the others told as owed, one after
 /// another. The store's compaction comes after the last, never beside it.
 export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int {
@@ -751,10 +759,10 @@ export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int
     let aside = in_force().laid_aside(kept, root: dir, room: laying_fits_now)
     let named = match aside {
         .Laid(at, now) -> in_force().aside_named(at, now),
-        .NotOwed or .NoRoom or .Overtaken -> false,
+        .NotOwed or .NoRoom or .Overtaken(_) -> false,
     }
-    laying_said(dir, laying_told(aside, named, overtaken))
-    let again = !named && (aside is .Laid || aside is .Overtaken)
+    let again = in_force().laying_again(aside, named, kept, dir)
+    laying_said(dir, laying_told(aside, named, overtaken, again))
     if again { in_force().laying_owed_told(kept, dir, first: true) }
     let _ = turn.closed() catch 0
     if again && starts_jobs() {
@@ -822,6 +830,7 @@ fn started_aside(words: List<string>, nice: int) {
         args: ["-n", "${nice}", this_program().path].concat(words),
         env: Env.Inherit([]),
         streams: Streams.Dropped,
+        outlives: true,
     }
     match job.start(Ready.Started, secs(5)) { .Ok(_) or .Err(_) -> {} }
 }
@@ -867,7 +876,7 @@ fn far_less(now: int, before: int) -> string {
 }
 
 fn laid_on(at: EnginePath) -> string {
-    "the store is not at rest: a graph of it is owed or laid still after ${LAID_AWAITED * JOB_LOOKED / 1000} s, and ${at.of}/laying.log says what its job said last"
+    "the store is not at rest: a graph of it is owed or laid still after ${LAID_AWAITED * JOB_LOOKED / 1000} s, and ${laying_last(at)}"
 }
 
 fn laid_still() -> string { "the store is not compacted: another process lays a graph of it still, and the next job goes on from what is kept" }

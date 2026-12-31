@@ -4,6 +4,7 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use features.consts.lookups.{AvraPackage as LookupPackage}
 use features.consts.voices.{AvraMeeting, AvraMet}
+use held_fns.{AvraPackage as HeldPackage}
 use items.{AvraItemKind, AvraPackageFile, META}
 use package.{AvraDefiner, AvraPackage, AvraPart}
 use settle.{AvraPackage as SettlingPackage}
@@ -19,6 +20,9 @@ export type AvraBeneath = {
     open: bool,
     /// Each file but its own that declares one of them asking for types by name.
     asking: List<AvraPackageFile>,
+    /// Each fn it holds and may call, and each it holds by its name alone: what one of those names is none of its names.
+    runs: List<AvraDefiner>,
+    holds: List<AvraDefiner>,
 }
 
 /// `@std.meta`'s fn that answers a type by the module declaring it.
@@ -27,31 +31,85 @@ const TYPE_DECLARED: string = "type_declared"
 /// How the definition `from` comes to `to`, which it names: as a member where it is a collection that gathers it.
 fn names_as(from: AvraDefiner, to: AvraDefiner) -> AvraMeeting { if AvraPackage { name: from.package }.members_gathered(from).contains(to) { AvraMeeting.Gathered } else { AvraMeeting.Named } }
 
+/// That the definition `by` names `to`.
+type AvraNaming = { to: AvraDefiner, by: AvraDefiner }
+
+/// Each of `names` that comes to `d` through `next`, however far.
+fn returning(d: AvraDefiner, names: List<AvraDefiner>, next: fn(AvraDefiner) -> List<AvraDefiner>) -> Map<
+    AvraDefiner,
+    bool,
+> {
+    let named_by = [AvraNaming { to: n, by: at } for at in names for n in next(at)].grouped_by(
+        it.to,
+    )
+    let naming = (at: AvraDefiner) -> (named_by.get(at) ?? []).map(it.by)
+    walked(naming(d), naming)
+}
+
 export impl AvraPackage {
     /// What the const `d` of this package names, however far.
     @question
     fn named_beneath(d: AvraDefiner) -> AvraBeneath {
+        let all = self.beneath_running(d, [], [])
+        if !all.names.contains(d) { return all }
+        let doubted = self.doubted_back(d, all)
+        if doubted.is_empty() { all } else { self.beneath_running(d, [], doubted) }
+    }
+
+    /// Each fn `b` says the const `d` of this package may call by whose names it comes back to itself, where no call beneath it says
+    /// the fn's own type: `d` holds it by its name, and a tool that calls it all the same says so.
+    fn doubted_back(d: AvraDefiner, b: AvraBeneath) -> List<AvraDefiner> {
+        let back = returning(
+            d,
+            b.names,
+            (at) -> AvraPackage { name: at.package }.reads_running(at, b.runs),
+        )
+        let met = b.runs.filter(back.has)
+        if met.is_empty() { return met }
+        let called = [d]
+            .concat(b.names)
+            .flat_map((at) -> AvraPackage { name: at.package }.fns_called(at))
+            .distinct()
+        met.filter((f) -> !AvraPackage { name: f.package }.surely_called(f, called))
+    }
+
+    /// What it names where of the fns it holds it may call those of `run`, and each more of them that what it names may call,
+    /// but for `doubted`, each called by its own name alone.
+    fn beneath_running(d: AvraDefiner, run: List<AvraDefiner>, doubted: List<AvraDefiner>) -> AvraBeneath {
         let said = (at: AvraDefiner) -> AvraPackage { name: at.package }.mentions(at)
         let named = (at: AvraDefiner) -> AvraPackage { name: at.package }
-            .reads_of(at)
+            .reads_running(at, run)
             .filter(it != at)
         let names = walked(named(d), named).keys()
+        let open = said(d).open || names.any(said(it).open)
+        let all = [d].concat(names)
+        let laid = all.flat_map((at) -> AvraPackage { name: at.package }.fns_held(at)).distinct()
+        let called = if laid.is_empty() || open { [] } else { all.flat_map((at) -> AvraPackage { name: at.package }.fns_called(at)).distinct() }
+        let runs = laid.filter(
+            (f) -> names.contains(f) ||
+                !doubted.contains(f) &&
+                    (open || AvraPackage { name: f.package }.fits_called(f, called)),
+        )
+        if runs.length > run.length { return self.beneath_running(d, runs, doubted) }
         let asks = (at: AvraDefiner) -> said(at).looks ||
             said(at).names.any((n) -> n.package == META && AvraPackage { name: META }.looks_up(n))
         AvraBeneath {
             names: names,
-            open: said(d).open || names.any(said(it).open),
+            open: open,
             asking: names
                 .filter((at) -> at.package != META && at.in_package() != d.in_package() && asks(at))
                 .map(it.in_package())
                 .distinct(),
+            runs: runs,
+            holds: laid.filter((f) -> !runs.contains(f)),
         }
     }
 
     /// The shortest way what the const `d` of this package names comes back to it, itself first; none where it does not.
     fn named_back(d: AvraDefiner) -> List<AvraMet> {
+        let run = self.named_beneath(d).runs
         let named = (at: AvraDefiner) -> AvraPackage { name: at.package }
-            .reads_of(at)
+            .reads_running(at, run)
             .filter(it != at)
         let way = way_to(d, named, (at) -> named(at).contains(d))
         [AvraMet { name: c.named(), by: names_as(way[(i + way.length - 1) % way.length], c) } for i, c in way]

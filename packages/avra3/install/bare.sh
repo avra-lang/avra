@@ -131,6 +131,73 @@ programs() {
     done
 }
 
+# A package whose program is a server, its page saying `$1`.
+site() {
+    mkdir -p /tmp/site/src
+    printf '[package]\nname = "site"\nversion = "0.0.1"\n' >/tmp/site/avra.toml
+    cat >/tmp/site/src/main.av <<END
+use @std.http.http.{Response, header_pair, text}
+use @std.http.route.{get}
+use @std.http.server.{server}
+
+fn page() -> Response {
+    text(200, "<html><body><h1>$1</h1></body></html>") with { headers: [header_pair("content-type", "text/html")] }
+}
+
+server app {
+    get "/" { _req -> page() }
+}
+
+let ran = app.run()
+if ran is .Err(e) { eprintln(e.describe().message) }
+END
+}
+
+# The page dev serves holds each of `$@` within a minute; else what dev said and the page are left in /tmp/said.
+page_holds() {
+    end=$(($(ms) + 60000))
+    while [ "$(ms)" -lt $end ]; do
+        page=$(curl -fsS -m 5 http://127.0.0.1:8123/ 2>&1) lacks=
+        for w in "$@"; do case $page in *"$w"*) ;; *) lacks=$w ;; esac; done
+        [ -n "$lacks" ] || return 0
+        sleep 0.1
+    done
+    { cat /tmp/dev; echo "$page"; } >/tmp/said
+    return 1
+}
+
+# dev itself said `$1` within a minute.
+dev_says() {
+    end=$(($(ms) + 60000))
+    until grep -q -- "$1" /tmp/dev; do
+        [ "$(ms)" -lt $end ] || { cp /tmp/dev /tmp/said; return 1; }
+        sleep 0.1
+    done
+}
+
+# `avra dev` over a server's folder: its page is served, a save shows, one that does not build is told, and it ends when told to.
+dev() {
+    site one
+    began=$(ms)
+    "$AVRA" dev --port 8123 /tmp/site >/tmp/dev 2>&1 &
+    serving=$!
+    if page_holds "<h1>one</h1>" /@dev/client.js; then ok "dev serves a server's folder, after $(($(ms) - began)) ms"; else wrong "dev does not serve a server's folder"; fi
+    began=$(ms)
+    site two
+    if page_holds "<h1>two</h1>"; then ok "a save shows after $(($(ms) - began)) ms"; else wrong "a save does not show"; fi
+    echo "fn broken( {" >>/tmp/site/src/main.av
+    if dev_says "did not build" && dev_says expected && page_holds "<h1>two</h1>"; then
+        ok "a save that does not build is told, and the one before it serves on"
+    else
+        wrong "a save that does not build is not told"
+    fi
+    kill $serving
+    wait $serving
+    ended=$?
+    cp /tmp/dev /tmp/said
+    if [ $ended = 0 ] && ! curl -s -m 5 http://127.0.0.1:8123/ >/dev/null; then ok "dev ends when it is told to"; else wrong "dev, told to end, ended $ended"; fi
+}
+
 # C of a package's own takes a C compiler, and is refused by its file's name where none stands.
 c_refused() {
     printf 'extern fn own_n() -> int\n\nprintln("${own_n()}")\n' >/tmp/with_c.av
@@ -157,6 +224,7 @@ inside() {
         hello edited
         hello whole link=whole
         programs
+        dev
         c_refused
         well "its store is whole" "$AVRA" --verify
     fi

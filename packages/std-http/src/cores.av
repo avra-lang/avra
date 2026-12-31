@@ -1,0 +1,116 @@
+//! THE PROCESSES A SERVER RUNS AS: alone, or a supervisor over cores that share nothing but the listener.
+//!
+//! THE PROCESS TOLD TO STOP STOPS SO. `run` hears HUP, INT and TERM as `stop`, in every core, since a terminal tells them all: it
+//! drains and answers, and the program goes on behind it. A handler still at work past the drain is ended with its process, and a second
+//! signal ends it at once.
+use @std.net.{NetError}
+use @std.task.{Sig, sig_kind, signals}
+use @std.time.{Duration, secs, sleep}
+use server.{Server}
+
+extern fn avra_cores_stop_fd(g: int) -> int
+extern fn avra_cores_stopped(g: int) -> int
+extern fn avra_cores_leave(g: int, core: int, accepted: int, err: int) -> int
+extern fn avra_cores_end_fd(g: int, core: int) -> int
+extern fn avra_cores_heard(g: int, core: int) -> int
+extern fn avra_cores_killed(g: int, core: int) -> int
+extern fn avra_cores_result(g: int) -> int
+extern fn avra_sig_raise(kind: int)
+extern fn avra_cores_stop(g: int)
+extern fn avra_fiber_park_fd(fd: int, writable: int, timeout_ms: int) -> int
+
+/// The signals a person, a terminal that closes or a service manager stops a server by.
+const STOPS: List<Sig> = [.Hup, .Int, .Term]
+
+/// How long past its drain a server told to stop has, before what is still at work is ended.
+const OUTLASTS: Duration = secs(1)
+
+impl Server {
+    /// This process serves with no core beside it.
+    fn alone() -> Result<int, NetError> {
+        let told = spawn self.told(0)
+        defer told.cancel()
+        self.accepting(self.make())
+    }
+
+    /// Hears that this process is to stop, and stops the server; what is at work past the drain ends with the process, or where
+    /// `cores` serve, with its core.
+    fn told(cores: int) {
+        let s? = signals(STOPS).next() else { return }
+        self.stop()
+        sleep(self.timing.drain)
+        sleep(OUTLASTS)
+        for core in 0..cores { let _ = avra_cores_killed(self.group.get(), core) }
+        if cores == 0 { avra_sig_raise(sig_kind(s)) }
+    }
+
+    /// Hears that this core is to stop: its supervisor sees to one that outlasts the drain.
+    fn core_told() { if signals(STOPS).next() != null { self.stop() } }
+
+    /// Accepts until `stop`, each connection served on a task of its
+    /// own over its copy of `app`; answers how many were accepted,
+    /// once every one has ended.
+    fn accepting(app: A) -> Result<int, NetError> {
+        let conns = Tasks.new()
+        mut accepted = 0
+        while true {
+            let next = self.listener.accept()
+            if self.drain.asked.get() { return .Ok(accepted) }
+            let c = next?
+            conns.push(spawn self.connection(c, app))
+            accepted = accepted + 1
+        }
+        .Ok(accepted)
+    }
+
+    /// This process is core `core` of group `g`: it makes its own
+    /// application, serves until the group stops, and leaves the
+    /// process — this never answers.
+    fn cored(g: int, core: int) -> Result<int, NetError> {
+        self.group.set(g)
+        self.core.set(core)
+        spawn self.stopped_with(g)
+        spawn self.core_told()
+        match self.accepting(self.make()) {
+            .Ok(n) -> .Ok(avra_cores_leave(g, core, n, 0)),
+            .Err(e) -> .Ok(avra_cores_leave(g, core, 0, e.errno)),
+        }
+    }
+
+    /// Parks until group `g` stops — or its supervisor is gone — then
+    /// stops this core.
+    fn stopped_with(g: int) {
+        while avra_cores_stopped(g) == 0 { let _ = avra_fiber_park_fd(avra_cores_stop_fd(g), 0, -1) }
+        self.stop()
+    }
+
+    /// This process supervises the `cores` of group `g`: every core
+    /// waited for, the first to end stopping the rest, then one answer
+    /// for them all. Cores that ended unasked leave the listener closed
+    /// here too, so no connection waits on a port nobody accepts.
+    fn supervised(g: int, cores: int) -> Result<int, NetError> {
+        self.group.set(g)
+        let told = spawn self.told(cores)
+        defer told.cancel()
+        let _ = watched(g, cores)
+        if !self.drain.asked.get() { self.stop() }
+        self.group.set(0)
+        let r = avra_cores_result(g)
+        if r < 0 { return .Err(NetError { verb: "accept", subject: "on a core", errno: 0 - r }) }
+        .Ok(r)
+    }
+}
+
+/// Every one of group `g`'s `cores` waited for; the first to end
+/// stops the rest.
+fn watched(g: int, cores: int) -> int {
+    let ends = [spawn core_ended(g, core) for core in 0..cores]
+    ends.length
+}
+
+/// Parks until core `core` of group `g` ends, then stops the rest.
+fn core_ended(g: int, core: int) -> int {
+    while avra_cores_heard(g, core) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(g, core), 0, -1) }
+    avra_cores_stop(g)
+    core
+}

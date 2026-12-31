@@ -1,42 +1,205 @@
-//! DOCUMENTATION AS A READER READS IT, in Markdown: a package's page, a declaration by its name, and what the compiler says of
-//! a mistake. The facts are the store's; this words them.
-use @std.avra.features.declarations.documented.{AvraDocumented, AvraPackage as DocumentedPackage}
+//! DOCUMENTATION AS A READER READS IT, in Markdown: what an address names, and what the compiler says of a mistake. The facts are the
+//! store's; this words them.
+use @std.avra.features.declarations.docs_found.{
+    AvraDocsFile,
+    AvraDocsFound,
+    AvraDocsMember,
+    AvraDocsModule,
+    AvraDocsShelf,
+    AvraDocsTold,
+    docs_package,
+}
+use @std.avra.features.declarations.documented.{
+    AvraDocumented,
+    AvraDocumentedImpl,
+    AvraDocumentedMember,
+    first_said,
+}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.read.{AvraManifestTool}
 use @std.avra.package.{AvraPackage}
+use @std.avra.package_names.{AvraPackageName}
+use @std.avra.spelling.{named_few, nearest_first}
 use @std.avra.voices.{AvraVoiceRow, avra_voice, avra_voices}
 use @std.json.{Json, field, to_text}
+use @std.path.{dir_of, stem_of}
 use @std.process.{ProcessError, Tool, tool, tool_from_env}
 use @std.text.{text_before}
 use @std.toml.{toml_text}
 
-/// The page of the package `me`: what it exports, a module at a time, then the programs it may run.
+/// How many declarations a page says a line each; past it, their names alone.
+const LINED: int = 40
+
+/// How many names a page says of one module or file.
+const NAMED: int = 16
+
+/// The columns a page keeps to.
+const COLUMNS: int = 100
+
+/// The fewest words of a doc a line holds, however long what stands before them.
+const LEAST: int = 8
+
+/// What the address `asked` names, told; an error where it names nothing.
+export fn found_told(asked: string, found: AvraDocsFound, shelf: AvraDocsShelf) -> Result<
+    List<string>,
+    string,
+> {
+    match found {
+        .Package(p) -> .Ok(page_told(AvraPackage { name: p })),
+        .Here(named, also, module) -> .Ok(
+            named
+                .flat_map((t) -> declaration_told(t, shelf.own))
+                .concat(if also.is_empty() { [] } else { ["Called so too: ${named_few(also)}", ""] })
+                .concat(if module == null { [] } else { module_told(module!) }),
+        ),
+        .Members([one]) -> .Ok(member_page(one)),
+        .Members(found) -> .Ok(
+            ["`${asked}` is a member of:", ""].concat(
+                found.map(
+                    (m) -> lined(
+                        "- ${m.of.address()}: ${m.member.signature}",
+                        first_said(m.member.doc),
+                    ),
+                ),
+            ),
+        ),
+        .Lacking(owner, member, holds) -> .Err(lacking_told(owner, member, nearest_first(member, holds))),
+        .Unknown(like) -> .Err(
+            "nothing is called `${asked}`${if like.is_empty() { "" } else { ": is it ${like.map("`${it}`").join(", ")}?" }}",
+        ),
+    }
+}
+
+/// What is said where `owner` holds no `member`: what it does, `holds`, the nearest first.
+fn lacking_told(owner: string, member: string, holds: List<string>) -> string {
+    "`${owner}` has no `${member}`${if holds.is_empty() { "" } else { ": it has ${named_few(holds)}" }}"
+}
+
+/// The page of the package `me`: its own words, what it exports, a module or a file at a time, and the programs it may run.
 export fn page_told(me: AvraPackage) -> List<string> {
-    let about = me.manifest().doc.get("package", "description")
-    let words = if about == null { null } else { toml_text(about!) }
-    let modules = me.page().grouped_by(it.module)
+    let files = docs_package(me.name)
+    let opening = opening_words(me, files)
     let tools = me.manifest().tools()
     ["# ${me.name}", ""]
-        .concat(if words == null { [] } else { [words!, ""] })
-        .concat(modules.entries().flat_map((m) -> module_told(me.name, m.key, m.value)))
+        .concat(if opening.is_empty() { [] } else { opening.concat([""]) })
+        .concat(shared_told(me.name, files, opening))
         .concat(
             if tools.is_empty() { [] } else { ["## Programs it may run", ""].concat(tools.map(tool_told)) },
         )
 }
 
-fn module_told(package: string, module: string, declared: List<AvraDocumented>) -> List<string> {
-    ["## ${if module == "" { package } else { "${package}.${module}" }}", ""].concat(
-        declared.flat_map(declaration_told),
+/// What the package `me`, of the files `files`, says of itself: the words the file its library begins at opens with, else what
+/// its manifest says.
+fn opening_words(me: AvraPackage, files: List<AvraDocsFile>) -> List<string> {
+    let doc = me.manifest().doc
+    let first = doc.get("lib", "path")
+    let words = if first == null { [] } else { files.find(it.path == toml_text(first!))?.docs?.words ?? [] }
+    let about = doc.get("package", "description")
+    if words.is_empty() && about != null { [toml_text(about!) ?? ""] } else { words }
+}
+
+/// The module `m`: its words where it is one file, and what it shares.
+fn module_told(m: AvraDocsModule) -> List<string> {
+    let named = "${m.package}.${m.path}"
+    if m.files.length != 1 { return ["# ${named}", ""].concat(shared_told(named, m.files, [])) }
+    let words = m.files[0].docs.words
+    ["# ${named}", ""]
+        .concat(if words.is_empty() { [] } else { words.concat([""]) })
+        .concat(lines_told(shared(m.files[0])))
+}
+
+/// What the files `files` standing under `at` share, a directory at a time, or a file where they stand in one: a line each
+/// where they are few, else their names; `opening` the words told already.
+fn shared_told(at: string, files: List<AvraDocsFile>, opening: List<string>) -> List<string> {
+    let held = files.filter((f) -> !shared(f).is_empty())
+    let apart = held.map((f) -> dir_of(f.path)).distinct().length > 1
+    let lines = held.flat_map(shared).length <= LINED
+    held
+        .grouped_by(
+            (f) -> if apart { home_under(at, shared(f)[0].module) } else { "${at}.${stem_of(f.path)}" },
+        )
+        .entries()
+        .flat_map((g) -> group_told(g.key, g.value, lines, opening))
+}
+
+/// The module `module` of the package `at` begins with, as an address names it.
+fn home_under(at: string, module: string) -> string {
+    if module == "" { at } else { "${at}.${module}" }
+}
+
+/// What the file `f` shares.
+fn shared(f: AvraDocsFile) -> List<AvraDocumented> { f.docs.declared.filter(it.exported) }
+
+/// The files `files`, told under `named`: a line each declaration where `lines`, else their names.
+fn group_told(named: string, files: List<AvraDocsFile>, lines: bool, opening: List<string>) -> List<
+    string,
+> {
+    let told = files.flat_map(shared)
+    let says = if files.length == 1 && files[0].docs.words != opening { first_said(files[0].docs.words) } else { "" }
+    let more = told.length - NAMED
+    let names = told.map(it.name).take(NAMED).join(", ")
+    [lined("## ${named}", says)].concat(
+        if lines { lines_told(told) } else { [if more > 0 { "${names}, and ${more} more" } else { names }, ""] },
     )
 }
 
-/// A declaration: where a `use` finds it, how it is written under its marks, and its doc.
-fn declaration_told(d: AvraDocumented) -> List<string> {
-    ["### ${d.address()}", "", "```avra"]
-        .concat(d.marks)
-        .concat([d.signature, "```", ""])
-        .concat(if d.doc.is_empty() { [] } else { d.doc.concat([""]) })
+/// The declarations `ds`, a line each: how one is written, a type and an enum by what it is called alone, and what its doc says first.
+fn lines_told(ds: List<AvraDocumented>) -> List<string> {
+    ds
+        .map(
+            (d) -> lined(
+                "- ${if d.parts.is_empty() { d.signature.split("\n").map(it.trim()).join(" ") } else { "${d.kind.said()} ${d.name}" }}",
+                first_said(d.doc),
+            ),
+        )
+        .concat([""])
 }
+
+/// `head`, and `says` after it as far as a line holds it.
+fn lined(head: string, says: string) -> string {
+    if says == "" { return head }
+    let words = says.split(" ")
+    let room = COLUMNS - head.length
+    mut kept: List<string> = []
+    for w in words { if kept.join(" ").length + w.length < room || kept.length < LEAST { kept.push(w) } else { break } }
+    "${head} — ${kept.join(" ")}${if kept.length < words.length { " …" } else { "" }}"
+}
+
+/// A declaration: the line that brings it to the package `own`, how it is written, with what it holds; its doc; and the fns it is given.
+fn declaration_told(t: AvraDocsTold, own: AvraPackageName?) -> List<string> {
+    let d = t.declared
+    let brought = if d.exported { ["use ${home_of(t, own)}.{${d.name}}", ""] } else { [] }
+    let body = if d.members.is_empty() { [d.signature] } else { ["${d.signature} {"].concat(d.members.flat_map((m) -> member_told(m, "    "))).concat(["}"]) }
+    ["# ${d.name}", ""]
+        .concat(coded(brought.concat(d.marks).concat(body)))
+        .concat(if d.doc.is_empty() { [] } else { d.doc.concat([""]) })
+        .concat(t.impls.filter(!it.methods.is_empty()).flat_map(impl_told))
+}
+
+/// The module a `use` in the package `own` finds `t` in: its own is named from its sources, any other by its package first.
+fn home_of(t: AvraDocsTold, own: AvraPackageName?) -> string {
+    let module = t.declared.module
+    if t.package != own { return if module == "" { t.package } else { "${t.package}.${module}" } }
+    if module == "" { stem_of(t.file.path()) } else { module }
+}
+
+/// The member `m` alone, under what holds it.
+fn member_page(m: AvraDocsMember) -> List<string> { ["# ${m.of.declared.name}.${m.member.name}", ""].concat(coded(member_told(m.member, ""))) }
+
+/// The fns an `impl` gives, told.
+fn impl_told(i: AvraDocumentedImpl) -> List<string> {
+    ["## ${if i.contract == null { "Its fns" } else { "As a `${i.contract!}`" }}", ""].concat(
+        coded(i.methods.flat_map((m) -> member_told(m, ""))),
+    )
+}
+
+/// The member `m` as it is written, its doc over it, each line after `margin`.
+fn member_told(m: AvraDocumentedMember, margin: string) -> List<string> {
+    m.doc.map((l) -> "${margin}/// ${l}").concat(["${margin}${m.signature}"])
+}
+
+/// `lines` as code.
+fn coded(lines: List<string>) -> List<string> { ["```avra"].concat(lines).concat(["```", ""]) }
 
 /// A program a package may run: where it is found here, by what, and the word its options end at.
 fn tool_told(t: AvraManifestTool) -> string {
@@ -65,13 +228,6 @@ fn found(t: AvraManifestTool) -> Result<Tool, ProcessError> {
 /// What the compiler says of the kind of refusal `kind`; none where there is no such kind.
 export fn kind_told(kind: string) -> List<string>? { voice_told(avra_voice(kind)?) }
 
-/// Each declaration of `me` named `name`; or that it has none.
-export fn named_told(me: AvraPackage, name: string) -> Result<List<string>, string> {
-    let declared = me.documented_as(name)
-    if declared.is_empty() { fail "`${me.name}` declares no `${name}`, and no refusal is of that kind" }
-    .Ok(declared.flat_map(declaration_told))
-}
-
 /// Every kind of refusal there is, in the order of their words.
 export fn voices_told() -> List<string> {
     avra_voices().sorted_by((a, b) -> text_before(a.kind.word, b.kind.word)).flat_map(voice_told)
@@ -97,21 +253,60 @@ fn voice_told(v: AvraVoiceRow) -> List<string> {
     ]
 }
 
-/// The declarations `declared` of the package `package`, as JSON.
-export fn declared_json(package: string, declared: List<AvraDocumented>) -> string {
+/// What an address names, as JSON: a list of declarations, empty where it names nothing.
+export fn found_json(found: AvraDocsFound) -> string {
     to_text(
         Json.Arr(
-            declared.map(
-                (d) -> Json.Obj(
-                    [
-                        field("address", Json.Str(d.address())),
-                        field("kind", Json.Str(d.kind.said())),
-                        field("signature", Json.Str(d.signature)),
-                        field("prose_lines", Json.Arr(d.doc.map((l) -> Json.Str(l)))),
-                        field("package", Json.Str(package)),
-                    ],
-                ),
-            ),
+            match found {
+                .Package(p) -> files_json(p, docs_package(p)),
+                .Here(named, _, module) -> named
+                    .map(told_json)
+                    .concat(if module == null { [] } else { files_json(module!.package, module!.files) }),
+                .Members(found) -> found.map(member_json),
+                .Lacking(_, _, _) or .Unknown(_) -> [],
+            },
         ),
     )
 }
+
+/// What the files `files` of the package `package` share, each as JSON.
+fn files_json(package: AvraPackageName, files: List<AvraDocsFile>) -> List<Json> {
+    files.flat_map(
+        (f) -> shared(f).map((d) -> declared_json(package, d, f.docs.impls.filter(it.of == d.name))),
+    )
+}
+
+fn told_json(t: AvraDocsTold) -> Json { declared_json(t.package, t.declared, t.impls) }
+
+/// The declaration `d` of the package `package` with what it holds and the fns the impls `impls` give it.
+fn declared_json(package: AvraPackageName, d: AvraDocumented, impls: List<AvraDocumentedImpl>) -> Json {
+    Json.Obj(
+        [
+            field("address", Json.Str(d.address())),
+            field("kind", Json.Str(d.kind.said())),
+            field("signature", Json.Str(d.signature)),
+            field("prose_lines", prose_json(d.doc)),
+            field("package", Json.Str(package)),
+            field("members", Json.Arr(d.members.concat(d.parts).map(written_json))),
+            field("fns", Json.Arr(impls.flat_map(it.methods).map(written_json))),
+        ],
+    )
+}
+
+/// A member under the address of what holds it.
+fn member_json(m: AvraDocsMember) -> Json {
+    Json.Obj(
+        [
+            field("address", Json.Str("${m.of.declared.address()}.${m.member.name}")),
+            field("signature", Json.Str(m.member.signature)),
+            field("prose_lines", prose_json(m.member.doc)),
+            field("package", Json.Str(m.of.package)),
+        ],
+    )
+}
+
+fn written_json(m: AvraDocumentedMember) -> Json {
+    Json.Obj([field("signature", Json.Str(m.signature)), field("prose_lines", prose_json(m.doc))])
+}
+
+fn prose_json(doc: List<string>) -> Json { Json.Arr(doc.map((l) -> Json.Str(l))) }

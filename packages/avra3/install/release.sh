@@ -35,9 +35,11 @@ sed -e "s|@KEY@|$public|" -e "s|@FROM@|$from|" "$here/install.sh" >"$laid/instal
 cp "$laid/install.sh" "$out/install.sh"
 
 # the pack is made by the compiler as it is laid, of std as it is laid and the programs that say what of it ships
-cp -R "$tree/packages/pack" "$laid/packages/"
+cp -R "$tree/packages/pack" "$tree/packages/dev" "$laid/packages/"
 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages" link=shipped
-rm -rf "$laid/store" "$laid/packages/pack"
+# the dev server, which `avra dev` runs, stands beside the compiler; AVRA_ALONE: nothing writes to the store once it is built
+cp "$(AVRA_ALONE=1 AVRA_MACHINE_STORE_DIR="$laid/store" "$laid/bin/avra" build "$laid/packages/dev" link=whole | tail -1)" "$laid/bin/avra-dev"
+rm -rf "$laid/store" "$laid/packages/pack" "$laid/packages/dev"
 
 # the oldest C library it runs on, and its C stands compiled for, is the one it is made on
 oldest=

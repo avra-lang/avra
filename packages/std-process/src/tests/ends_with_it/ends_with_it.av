@@ -1,0 +1,50 @@
+//! proves: a child still running ends with the program that began it, as that one exits, traps, is told to end or is waiting for
+//! the child; one begun with `outlives` runs on
+use @std.cli.{argv}
+use @std.process.{Child, Command, Env, Ready, Streams, cmd, this_program, tool}
+use @std.task.{Sig}
+use @std.test.{awaited, must}
+use @std.time.{secs, sleep}
+
+/// A child that says its own id, lets go of its streams, and runs on for a minute.
+fn job(outlives: bool) -> Command { cmd(must(tool("sh")), ["-c", "echo \$\$; exec sleep 60 > /dev/null 2>&1"]) with { outlives: outlives, streams: Streams.Inherited } }
+
+/// One that begins a job and then goes on as `how` says.
+fn begun(how: string) {
+    if how == "waits" {
+        let _ = must(job(false).outcome())
+        return
+    }
+    let _c = must(job(how == "outlives").start(Ready.Started, secs(5)))
+    // its word is out before this one ends
+    sleep(secs(1))
+    if how == "traps" { println("${[0][argv().length]}") }
+    if how == "stands" { sleep(secs(60)) }
+}
+
+fn stands(pid: string) -> bool { must(cmd(must(tool("kill")), ["-0", pid]).outcome()).exit is .Clean }
+
+/// Whether the job of one that goes on as `how` says still runs once that one has ended, told by `sig` where it is.
+fn after(how: string, sig: Sig?) -> string {
+    mut c: Child = must(
+        (cmd(this_program(), [how]) with { env: Env.Inherit([]) }).start(Ready.Line("\n"), secs(20)),
+    )
+    let pid = c.read_line(secs(5)) ?? "none"
+    let stood = stands(pid)
+    if sig != null { c.relayed(sig!) }
+    let _ = must(c.wait(secs(20)))
+    let runs_on = if how == "outlives" { stands(pid) } else { !awaited(() -> !stands(pid)) }
+    if runs_on { let _ = must(cmd(must(tool("kill")), [pid]).outcome()) }
+    "${stood}, then ${if runs_on { "runs on" } else { "ended" }}"
+}
+
+let how = argv().first()
+if how != null {
+    begun(how!)
+} else {
+    println("exits: ${after("exits", null)}")
+    println("traps: ${after("traps", null)}")
+    for s in [Sig.Hup, Sig.Int, Sig.Quit, Sig.Term] { println("told: ${after("stands", s)}") }
+    println("told as it waits: ${after("waits", Sig.Term)}")
+    println("outlives: ${after("outlives", null)}")
+}

@@ -1,83 +1,133 @@
-// What a package says of itself: each declaration as written less its body, its doc and marks, its file's words where it has
-// none, and which of them are a page's.
+// What a file says of itself: each declaration as written less its body, its doc and its marks, what it holds, and what an `impl`
+// gives; and the same as rows.
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{same}
-use features.declarations.documented.{AvraDocumented, AvraPackage as DocumentedPackage}
+use @std.text.{text_before}
+use features.declarations.docs_rows.{AvraPackage as DocsPackage, Said, Written}
+use features.declarations.documented.{
+    AvraDocumentedMember,
+    AvraFileDocs,
+    AvraPackage as DocumentedPackage,
+    first_said,
+}
+use items.{AvraSourceFile}
 use package.{AvraPackage, AvraSources}
 
-/// Runs `read` on the package `app` whose files are `files`, by their paths.
-fn over<T>(files: Map<string, string>, read: fn(AvraPackage) -> T) -> T {
+const FILE: string = "src/a.av"
+
+/// Runs `read` on the package `app` whose one file is `text`.
+fn over<T>(text: string, read: fn(AvraPackage) -> T) -> T {
     ctx engine = Engine.opened(memory_store(), definitions())
-    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    ctx.engine.buffered(EnginePlace.Package("app").at(FILE), text)
     let app = AvraPackage { name: "app" }
-    app.list(AvraSources { root: "src", paths: files.keys() })
+    app.list(AvraSources { root: "src", paths: [FILE] })
     read(app)
 }
 
-fn said(ds: List<AvraDocumented>) -> string {
-    ds
-        .map((d) -> "${d.address()} | ${d.signature} | ${d.doc.join(" / ")} | ${d.marks.join(" ")}")
+fn docs(text: string) -> AvraFileDocs { over(text, (p) -> p.documented(AvraSourceFile.Written(FILE))) }
+
+fn members(ms: List<AvraDocumentedMember>) -> string { ms.map((m) -> "${m.name}: ${m.signature} (${m.doc.join(" / ")})").join("\n") }
+
+fn declared(text: string) -> string {
+    docs(text)
+        .declared
+        .map(
+            (d) -> "${d.address()} | ${d.exported} | ${d.signature} | ${d.doc.join(" / ")} | ${d.marks.join(" ")}",
+        )
         .join("\n")
 }
-
-/// What is said of `name` in a file of the text `text`.
-fn named(text: string, name: string) -> string { over({"src/a.av": text}, (p) -> said(p.documented_as(name))) }
-
-/// The page of a package of one file of the text `text`.
-fn page(text: string) -> string { over({"src/a.av": text}, (p) -> said(p.page())) }
 
 spec "a declaration, documented" {
     then "a fn is its line without its body, under its doc and marks" {
         same(
-            named(
-                "fn tag(n: int) {}\n\n/// adds one\n/// to it\n@tag(2)\nfn bump(n: int) -> int {\n    n + 1\n}\n",
-                "bump",
-            ),
-            "bump | fn bump(n: int) -> int | adds one / to it | @tag(2)",
+            declared("/// adds one\n/// to it\n@tag(2)\nfn bump(n: int) -> int {\n    n + 1\n}\n"),
+            "bump | false | fn bump(n: int) -> int | adds one / to it | @tag(2)",
         )
     }
-    then "a const is its name and its type, without its value" { same(named("export const N: int = 1\n", "N"), "N | const N: int |  | ") }
+    then "a const is its name and its type, without its value" { same(declared("export const N: int = 1\n"), "N | true | const N: int |  | ") }
     then "a type and an enum are read whole" {
         same(
-            page("export type P = { x: int, y: int }\n\nexport enum E { A, B(n: int) }\n"),
-            "P | type P = { x: int, y: int } |  | \nE | enum E { A, B(n: int) } |  | ",
+            declared("export type P = { x: int, y: int }\n\nexport enum E { A, B(n: int) }\n"),
+            "P | true | type P = { x: int, y: int } |  | \nE | true | enum E { A, B(n: int) } |  | ",
         )
     }
-    then "one with no doc has its file's words, and its own come before them" {
-        let text = "//! What this file is for.\nfn bare() {}\n\n/// its own\nfn told() {}\n"
-        same(
-            "${named(text, "bare")}\n${named(text, "told")}",
-            "bare | fn bare() | What this file is for. | \ntold | fn told() | its own | ",
-        )
+    then "a file's own words are its own, and no declaration's" {
+        let d = docs("//! What it is for.\n//!\n//!   more\nfn bare() {}\n")
+        same("${d.words.join("|")} ${d.declared[0].doc.length}", "What it is for.||  more 0")
     }
-    then "a name nothing declares has none" { same(named("fn f() {}\n", "g"), "") }
 }
 
-spec "a package's page" {
-    then "holds what it exports alone, each under its module, and no test's" {
+spec "what a declaration holds" {
+    then "a record's fields and an enum's variants are its parts, each under its doc" {
+        let d = docs(
+            "type P = {\n    /// across\n    x: int = 0,\n    y: int,\n}\n\nenum E {\n    /// none\n    A\n    B(n: int)\n}\n",
+        )
+            .declared
         same(
-            over(
-                {
-                    "src/a.av": "export fn f() -> int { 1 }\n\nfn hidden() {}\n",
-                    "src/util/b.av": "/// of b\nexport fn g() {}\n",
-                    "src/tests/c.av": "export fn t() {}\n",
-                },
-                (p) -> said(p.page()),
-            ),
-            "f | fn f() -> int |  | \nutil.g | fn g() | of b | ",
+            "${members(d[0].parts)}\n${members(d[1].parts)}",
+            "x: x: int = 0 (across)\ny: y: int ()\nA: A (none)\nB: B(n: int) ()",
         )
     }
-    then "a declaration with no doc says nothing of its file's words" { same(page("//! the file\nexport fn f() {}\n"), "f | fn f() |  | ") }
-    then "one name two modules declare is said of both" {
+    then "a trait's fns are its parts" {
+        same(
+            members(docs("trait T {\n    /// says\n    fn said() -> string\n}\n").declared[0].parts),
+            "said: fn said() -> string (says)",
+        )
+    }
+    then "a component holds its fields, its events and its fns, and not what it draws" {
+        let text = "component box(at: int) {\n    /// under way\n    busy: bool = false\n    on press(at: int)\n    row { text \"a\" }\n    /// whether\n    fn check() -> bool { true }\n}\n"
+        same(
+            members(docs(text).declared[0].members),
+            "busy: busy: bool = false (under way)\npress: on press(at: int) ()\ncheck: fn check() -> bool (whether)",
+        )
+    }
+    then "an impl gives its fns to its type, by its name alone, and says the trait it is of" {
+        let text = "impl P {\n    /// its sum\n    fn sum() -> int {\n        1\n    }\n}\n\nimpl Show<int> for P<int> {\n    fn show() -> string { \"\" }\n}\n"
+        same(
+            docs(text)
+                .impls
+                .map((i) -> "${i.of} ${i.contract ?? "alone"} ${members(i.methods)}")
+                .join("\n"),
+            "P alone sum: fn sum() -> int (its sum)\nP Show<int> show: fn show() -> string ()",
+        )
+    }
+}
+
+spec "the first sentence of a doc" {
+    then "ends at its first stop, over its lines, and at a blank one" {
+        same(
+            [["One", "two. Three."], ["All of it"], ["Head", "", "body"], []]
+                .map(first_said)
+                .join("|"),
+            "One two.|All of it|Head|",
+        )
+    }
+}
+
+spec "docs, as rows" {
+    then "a declaration and a member are each written, and what a doc says is a row of its own" {
         same(
             over(
-                {"src/a.av": "enum F { X }\n", "src/util/b.av": "enum F { Y }\n"},
-                (p) -> said(p.documented_as("F")),
+                "/// Goes. Far.\nfn go() {}\n\ntype P = {\n    /// across\n    x: int,\n}\n",
+                (p) -> {
+                    let n = p.docs_filed()
+                    let written = Written
+                        .rows()
+                        .map("${it.def.name}: ${it.signature.split("\n")[0]}")
+                        .sorted_by(text_before)
+                        .join(", ")
+                    let said = Said
+                        .rows()
+                        .map("${it.def.name}: ${it.first} ${it.words.length}")
+                        .sorted_by(text_before)
+                        .join(", ")
+                    "${n} | ${written} | ${said}"
+                },
             ),
-            "F | enum F { X } |  | \nutil.F | enum F { Y } |  | ",
+            "5 | P.x: x: int, P: type P = {, go: fn go() | P.x: across 1, go: Goes. 1",
         )
     }
 }

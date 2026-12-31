@@ -6114,10 +6114,10 @@ int64_t avra_bytes_index_in(const char* b, const char* needle, int64_t lo, int64
 
 // Text to octets: total, and FREE — text and octets are one layout
 // (length in the header, a spare NUL after), so the answer is the
-// same box. A pointer that is not a box is copied in.
-const char* avra_bytes_of_str(const char* s) {
-    return hdr((void*)s) ? shared(s) : bytes_owned(s, strlen(s));
-}
+// same box, which `avra_octets_of` lends. A pointer that is not a box is copied in.
+const char* avra_octets_of(const char* s) { return s; }
+const char* avra_bytes_of_str(const char* s) { return hdr((void*)s) ? shared(s) : bytes_owned(s, strlen(s)); }
+const char* avra_octets_of_owned(const char* s) { return avra_bytes_of_str(s); }
 
 const char* avra_bytes_of_str_reusing(const char* s) {
     if (hdr((void*)s)) return s;

@@ -1,0 +1,51 @@
+//! proves: a server told to stop by a signal answers what it was asked, and the program goes on behind `run` — alone and on three
+//! cores, told by TERM to its first process, by a Ctrl-C that every process of the group hears, and by a terminal that closes
+use @std.net.{NetError}
+use @std.process.{Tool, cmd, tool}
+use @std.http.http.{text}
+use @std.http.frame.{limits}
+use @std.http.server.{Server, Timing, served}
+use @std.net.{listen}
+use @std.time.{Duration, ms, now_ms, secs, sleep}
+use tests.support.{asked}
+
+type App = {}
+
+/// A server whose every answer takes `work`.
+fn slow(work: Duration, drain: Duration) -> Result<Server<App>, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    served(l, () -> App {}, limits(), Timing { drain: drain }) { _app, _q ->
+        sleep(work)
+        text(200, "whole")
+    }
+}
+
+/// The shell line `line` run, this process its parent; it ignores the signals it sends.
+fn said(sh: Tool, line: string) -> bool {
+    match cmd(sh, ["-c", "trap '' INT HUP TERM; ${line}"]).outcome() {
+        .Ok(_) -> true,
+        .Err(_) -> false,
+    }
+}
+
+/// What a request in flight is answered where `line` stops a server on `cores`, and what `run` answers.
+fn told(sh: Tool, cores: int, line: string) -> Result<string, NetError> {
+    let s = slow(ms(400), secs(5))?
+    let run = spawn s.run(cores: cores)
+    let answer = spawn asked(s.listener.port, "GET")
+    sleep(ms(150))
+    let _ = said(sh, line)
+    let got = answer.await?
+    .Ok("${got}, run answered ${run.await?}")
+}
+
+fn shown() -> Result<string, NetError> {
+    let sh = match tool("sh") { .Ok(t) -> t, .Err(e) -> { return .Ok(e.describe().message) } }
+    let alone = told(sh, 1, "kill -TERM \$PPID")?
+    let term = told(sh, 3, "kill -TERM \$PPID")?
+    let ctrl_c = told(sh, 3, "kill -INT \$PPID; pkill -INT -P \$PPID")?
+    let closed = told(sh, 3, "kill -HUP \$PPID; pkill -HUP -P \$PPID")?
+    .Ok("alone: ${alone}\nTERM: ${term}\nCtrl-C: ${ctrl_c}\nclosed: ${closed}")
+}
+
+match shown() { .Ok(t) -> t, .Err(e) -> "failed: ${e.describe().message}" }

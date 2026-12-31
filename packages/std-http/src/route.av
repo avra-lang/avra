@@ -181,12 +181,13 @@ export fn tailed<R>(
 /// A route whose PATTERN declares its reach: a last hole marked `...`
 /// takes the rest, any other reaches its own width. The door a route
 /// written as a declaration (`get "/static/{path...}" { … }`) comes
-/// through, where the pattern is the whole declaration.
+/// through, where the pattern is the whole declaration. Its handler may
+/// refuse: a `Response` it fails with is the reply.
 export fn declared<R, T: Respond>(
     method: Method,
     pattern: string,
     read: fn(Bytes) -> R?,
-    serve: fn(Request<R>) -> T,
+    serve: fn(Request<R>) -> Result<T, Response>,
 ) -> Route {
     Route {
         method: method,
@@ -202,7 +203,14 @@ export fn declared<R, T: Respond>(
 // `get "/ideas/{id}" { req -> … }` — a route of one method at a
 // pattern: the pattern mints its record, and the handler takes the
 // request under it (`req.params.id`), or its fields by name
-// (`{ params -> params.id }`).
+// (`{ params -> params.id }`). What it answers is the reply
+// (`Respond`), and so is a `Response` it fails with, so it reads its
+// input by `?`:
+//
+//     post "/ideas" { req ->
+//         let idea: Idea = req.json()?
+//         text(201, "made ${idea.title}")
+//     }
 
 /// A route: what answers a `GET` of `path`. A hole of the path is typed (`/todos/{id: int}`) and read as `req.params.id`; the
 /// block takes the request and answers what is sent.
@@ -344,11 +352,16 @@ fn beneath(prefix: Bytes, serve: fn(Request<Unrouted>, Bytes) -> Response?) -> f
 
 /// The handler's answer as the reply it becomes, or absence when the
 /// target is not this route's.
-fn responded<R, T: Respond>(found: R?, q: Request<Unrouted>, serve: fn(Request<R>) -> T) -> Response? {
+fn responded<R, T: Respond>(
+    found: R?,
+    q: Request<Unrouted>,
+    serve: fn(Request<R>) -> Result<T, Response>,
+) -> Response? {
     let params? = found else { return null }
-    serve(
+    let answer = serve(
         Request { raw: q.raw, head: q.head, body: q.body, peer: q.peer, params: params, set: q.set },
-    ).response()
+    )
+    match answer { .Ok(made) -> made.response(), .Err(refusal) -> refusal }
 }
 
 // ── Segments ────────────────────────────────────────────────────

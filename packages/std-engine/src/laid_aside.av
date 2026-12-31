@@ -19,11 +19,11 @@ export enum EngineLaying {
 export type EngineLaidFrom = { name: string, from: EngineHash, taken: EngineTakenWhole }
 
 /// How laying one aside went: none is owed, `learned` of the `laid` places it has in columns being learned since; the machine has no
-/// room for it; a run kept much meanwhile; or it is laid and kept as `now`, not yet named.
+/// room for it; a run kept much since the one it began `from`; or it is laid and kept as `now`, not yet named.
 export enum EngineLaidAside {
     NotOwed(learned: int, laid: int)
     NoRoom
-    Overtaken
+    Overtaken(from: EngineHash)
     Laid(at: EngineLaidFrom, now: EngineHash)
 }
 
@@ -135,14 +135,27 @@ impl Engine {
         let at = EngineLaidFrom { name: named, from: from, taken: taken }
         let folded = self.folded_now()
         self.store.refreshed()
-        let last = self.store.named(frontier_key(named))
-        if last != null && !self.little_since(at, last!) { return .Overtaken }
+        let last = self.begun_next(named)
+        if last != null && !self.little_since(at, last!) { return .Overtaken(from) }
         let laid = self.laid_as(folded)
         let now = self.taken_kept(
             taken with { frontier: laid.frontier with { inputs: taken.frontier.inputs, places: taken.frontier.places } },
         )
         self.besides_beside(now, laid)
         .Laid(at, now)
+    }
+
+    /// Whether another job is to begin after the one that laid the frontier `name` of the program at `root` `aside` and `named` it or not:
+    /// only where that one begins from another graph, one a run kept meanwhile. From the same one it would end the same way, and so for ever.
+    fn laying_again(aside: EngineLaidAside, named: bool, name: string, root: string? = null) -> bool {
+        let from = match aside {
+            .Laid(at, _) -> if named { null } else { at.from },
+            .Overtaken(from) -> from,
+            .NotOwed(_, _) or .NoRoom -> null,
+        }
+        if from == null { return false }
+        self.store.refreshed()
+        self.begun_next(frontier_named(name, root)) != from
     }
 
     /// Laying what is kept as `name` for the program at `root` told as owed, once however often it is told, before the others where
@@ -189,13 +202,13 @@ impl Engine {
     /// this looks is looked at anew. The one kept before stays the one before.
     fn aside_named(laid: EngineLaidFrom, now: EngineHash) -> bool {
         for _look in 0..OUTRUN_LOOKS {
-            let last = self.store.named(frontier_key(laid.name))
+            let last = self.begun_next(laid.name)
             let stands = if last != null && self.little_since(laid, last!) { last! } else { laid.from }
             let outrun = Cell.new(false)
             let done = Cell.new(false)
             self.store.in_turn(
                 () -> {
-                    outrun.set(self.store.named(frontier_key(laid.name)) != last)
+                    outrun.set(self.begun_next(laid.name) != last)
                     if !outrun.get() { done.set(self.aside_put(laid, now, [laid.from, stands])) }
                 },
             )
