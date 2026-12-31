@@ -425,6 +425,60 @@ over_libraries() {
     done
 }
 
+# `$1` is ok where the rest, run in the project `$PROJECT`, ends well: in how many ms.
+taken() {
+    what=$1 began=$(ms)
+    shift
+    if (cd "/tmp/$PROJECT" && "$@") >/tmp/said 2>&1; then ok "$PROJECT: $what in $(($(ms) - began)) ms"; else wrong "$PROJECT: $what"; fi
+}
+
+# A folder `avra new` makes, `$@` its words, taken by each command as it stands: the first of them over a store no program was built in.
+begun() {
+    PROJECT=$1 began=$(ms)
+    if (cd /tmp && "$AVRA" new "$@") >/tmp/said 2>&1; then ok "new $* in $(($(ms) - began)) ms"; else wrong "new $*"; fi
+}
+
+projects() {
+    begun books
+    taken "its first run" "$AVRA" run .
+    if grep -qx "Hello, world!" /tmp/said; then ok "books greets"; else wrong "books does not greet"; fi
+    each_command
+    if (cd /tmp && "$AVRA" new books) >/tmp/said 2>&1 || ! grep -q "stands already" /tmp/said; then wrong "new writes over a folder"; else ok "new writes over no folder"; fi
+    begun shop --web
+    began=$(ms)
+    (cd /tmp/shop && exec "$AVRA" dev --port 8123 .) >/tmp/dev 2>&1 &
+    serving=$!
+    if page_holds "Edit src/site.av"; then ok "shop: dev serves it first after $(($(ms) - began)) ms"; else wrong "shop: dev does not serve it"; fi
+    answers "a hole of a route" 200 /count/7
+    answers "a hole filled by no number" 404 /count/x
+    answers "a route that is none" 404 /nowhere
+    began=$(ms)
+    sed 's/Edit src.site.av to change this page/My shop/' /tmp/shop/src/site.av >/tmp/edited && cp /tmp/edited /tmp/shop/src/site.av
+    if page_holds "<h1>My shop</h1>"; then ok "shop: the first edit shows after $(($(ms) - began)) ms"; else wrong "shop: the first edit does not show"; fi
+    kill $serving
+    wait $serving
+    began=$(ms)
+    (cd /tmp/shop && PORT=8123 exec "$AVRA" run .) >/tmp/dev 2>&1 &
+    serving=$!
+    if page_holds "<h1>My shop</h1>"; then ok "shop: run serves it after $(($(ms) - began)) ms"; else wrong "shop: run does not serve it"; fi
+    kill $serving
+    wait $serving
+    each_command
+}
+
+# The web app served answers $1 by the status $2, asked for $3.
+answers() {
+    got=$(curl -s -m 5 -o /tmp/said -w '%{http_code}' "http://127.0.0.1:8123$3")
+    if [ "$got" = "$2" ]; then ok "$PROJECT: $1 is answered $2"; else wrong "$PROJECT: $1 is answered $got, not $2"; fi
+}
+
+each_command() {
+    taken check "$AVRA" check .
+    taken test "$AVRA" test .
+    taken build "$AVRA" build .
+    taken "fmt --check" "$AVRA" fmt --check .
+}
+
 # C of a package's own takes a C compiler, and is refused by its file's name where none stands.
 c_refused() {
     printf 'extern fn own_n() -> int\n\nprintln("${own_n()}")\n' >/tmp/with_c.av
@@ -463,6 +517,7 @@ inside() {
     installed "$1"
     if [ -x "$AVRA" ]; then
         again
+        projects
         hello first
         hello edited
         hello whole link=whole

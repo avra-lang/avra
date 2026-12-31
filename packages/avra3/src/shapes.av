@@ -1,0 +1,135 @@
+//! WHAT `avra new` BEGINS A PROJECT FROM: each shape an ordinary package that lies beside std, in a checkout and in a release
+//! alike, checked and tested as itself. A project is its files as they stand, the project's own name in its manifest.
+//!
+//! COST: one read and one write a file the shape is made of; no question is asked and no store is opened.
+use @std.avra.avra.{AVRA}
+use @std.avra.features.manifest.kinds.{AvraManifestKind}
+use @std.avra.features.manifest.read.{AvraManifest, manifest_read}
+use @std.avra.features.manifest.shape.{AvraManifestRead, MANIFEST}
+use @std.io.{exists, is_file, read_text, write_text}
+use @std.path.{file_name, joined_path}
+use @std.text.{pad_right}
+use asked.{LONE}
+use called.{called}
+use std_root.{std_over}
+use work.{absolute}
+
+/// A file of a shape: where it lies in the package, what a reader is told it is, and the command that runs it where one does.
+export type ShapeFile = { path: string, holds: string, run_by: string = "" }
+
+/// What a project may begin as: the directory it lies in beside std, what it is, its files in the order they are told, and
+/// the command that shows it going.
+export type ProjectShape = { package: string, what: string, files: List<ShapeFile>, shown_by: string }
+
+/// The files every shape has before its sources.
+const FIRST_FILES: List<ShapeFile> = table<ShapeFile> {
+    path          | holds
+    MANIFEST      | "its name and version"
+    ".gitignore"  | "what a build leaves, kept out of git"
+    "src/main.av" | "where it begins"
+}
+
+/// A program of the command line.
+export const TOOL_SHAPE: ProjectShape = ProjectShape {
+    package: "new-tool",
+    what: "a command-line program",
+    files: FIRST_FILES.concat(
+        [
+            ShapeFile { path: "src/greeting.av", holds: "what it says" },
+            ShapeFile { path: "src/tests/greeting_spec.av", holds: "its test", run_by: "test ." },
+        ],
+    ),
+    shown_by: "run .",
+}
+
+/// A server and the pages it draws.
+export const WEB_SHAPE: ProjectShape = ProjectShape {
+    package: "new-web",
+    what: "a web app",
+    files: FIRST_FILES.concat(
+        [
+            ShapeFile { path: "src/site.av", holds: "its routes and its page" },
+            ShapeFile { path: "src/tests/site_spec.av", holds: "its test", run_by: "test ." },
+        ],
+    ),
+    shown_by: "dev .",
+}
+
+/// A project of the shape `shape` begun at `path`, a directory that does not stand yet, and what is said of it; or why none
+/// is, nothing written.
+export fn begun_as(shape: ProjectShape, path: string) -> Result<string, string> {
+    let root = absolute(path)
+    let name = file_name(root)
+    if exists(root) { fail stands_already(path) }
+    let std = std_over(root)
+    let _ = name_free(name, std)?
+    let from = joined_path(std, shape.package)
+    let texts = [named_file(
+        f.path,
+        read_text(joined_path(from, f.path)) catch e -> { fail e.describe().message },
+        name,
+    ) for f in shape.files]
+    for i, f in shape.files {
+        let _ = write_text(joined_path(root, f.path), texts[i], makes_dirs: true) catch e -> { fail e.describe().message }
+    }
+    .Ok(shape.told(name, path))
+}
+
+impl ShapeFile {
+    /// What a reader is told of it.
+    fn told() -> string { if self.run_by.is_empty() { self.holds } else { "${self.holds}, run by: ${called()} ${self.run_by}" } }
+}
+
+impl ProjectShape {
+    /// What is said of the project `name` begun as this at `path`: its files, the other shape, and last what to type next.
+    fn told(name: string, path: string) -> string {
+        let widest = self.files.map(it.path.length).max() ?? 0
+        let files = self
+            .files
+            .map((f) -> "    ${pad_right(f.path, widest)}   ${f.told()}")
+            .join("\n")
+        let other = if self.package == TOOL_SHAPE.package { "\n  For a web app: ${called()} new <name> --web\n" } else { "" }
+        "  ${name} is ${self.what}:\n\n${files}\n${other}\n  next: cd ${path} && ${called()} ${self.shown_by}"
+    }
+}
+
+/// The text `text` of the shape's file `path` as the project `name` holds it: a manifest names the project.
+fn named_file(path: string, text: string, name: string) -> string {
+    if path != MANIFEST { return text }
+    let read: AvraManifest = manifest_read(text)
+    let line? = read.line(AvraManifestRead.PackageName) else { return text }
+    let was = read.name() ?? ""
+    let own = text.substring(line.from, line.to).replace("\"${was}\"", "\"${name}\"")
+    "${text.substring(0, line.from)}${own}${text.substring(line.to, text.length)}"
+}
+
+/// `name` where a project may be called that, its std packages under `std`; or why not.
+fn name_free(name: string, std: string) -> Result<string, string> {
+    when {
+        name.starts_with("@") || !AvraManifestKind.Name.holds(.Str(name), null) -> .Err(
+            no_name(name),
+        )
+        AVRA.lexicon.names.contains("\"${name}\"") -> .Err(own_word(name))
+        name == LONE || name == SCOPE -> .Err(compilers_name(name))
+        is_file(joined_path(std, "${name}/${MANIFEST}")) -> .Err(taken(name, name))
+        is_file(joined_path(std, "${SCOPE}-${name}/${MANIFEST}")) -> .Err(
+            taken(name, "@${SCOPE}/${name}"),
+        )
+        _ -> .Ok(name)
+    }
+}
+
+/// The scope the library's packages are named under.
+const SCOPE: string = "std"
+
+// ── voices ──
+
+fn stands_already(path: string) -> string { "`${path}` stands already, and `${called()} new` writes over nothing\n  = help: name a folder that does not stand yet" }
+
+fn no_name(name: string) -> string { "`${name}` cannot name a package\n  = help: a name is made of `a-z`, `0-9`, `_` and `-`: `${called()} new books`" }
+
+fn own_word(name: string) -> string { "`${name}` is one of the language's own words, and names no package\n  = help: say more of what it is: `${called()} new my-${name}`" }
+
+fn compilers_name(name: string) -> string { "`${name}` is a name the compiler keeps for itself\n  = help: say more of what it is: `${called()} new my-${name}`" }
+
+fn taken(name: string, by: string) -> string { "`${name}` is taken: the library that came with this compiler has a package `${by}`\n  = help: say more of what it is: `${called()} new my-${name}`" }
