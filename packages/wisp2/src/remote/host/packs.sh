@@ -247,6 +247,12 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
       [ -d "packages/$p/src" ] || continue
       s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
       built "$s" "$1/$s"
+    done
+    # THE C OF EACH STD PACKAGE THAT HAS SOME: a build keeps only what it links, and a check asks for none, so the first of a runner to need it
+    # would compile it, half a minute for SQLite. One whose manifest names no `avra3` is judged by another compiler
+    for p in packages/std-*; do
+      [ -d "$p/src/c" ] || [ -d "$p/vendor" ] || continue
+      ! grep -qE "^by *= *\"avra3\"" "$p/avra.toml" || "$HELD_BY" --c-beside "$AVRA_STD" "@std.${p#packages/std-}" "$1/$p" || exit 1
     done' pooled_built "$TREE"
 }
 # The packages of the tree at $TREE whose kept build a compaction, by the words on stdin, let go whole; a tool of one is none.

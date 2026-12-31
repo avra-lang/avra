@@ -97,6 +97,9 @@ const COMPILERS: List<AvraPackageName> = [
     "grammar",
 ].map("${STD_PREFIX}${it}")
 
+/// The packages a build makes an image by: what they hold is told by its name, and offered to no words, since no program is written with them.
+const BUILDERS: List<AvraPackageName> = ["link", "c"].map("${STD_PREFIX}${it}")
+
 /// The package whose files are the language's own pages.
 export const GUIDE: AvraPackageName = "${STD_PREFIX}guide"
 
@@ -126,8 +129,19 @@ impl AvraDocsLooked {
     }
 }
 
-/// Where docs are looked for: from the package stood in, where one is.
-export type AvraDocsShelf = { own: AvraPackageName? }
+/// A page the compiler tells by itself, of what it reads: its name, and its parts, each by its lines.
+export type AvraDocsLaid = { page: string, parts: List<List<string>> }
+
+/// A part of such a page.
+export type AvraDocsPart = { page: string, words: List<string> }
+
+impl AvraDocsLaid {
+    /// Each part of it, by its page.
+    fn placed() -> List<AvraDocsPart> { self.parts.map((p) -> AvraDocsPart { page: self.page, words: p }) }
+}
+
+/// Where docs are looked for: from the package stood in, where one is, and in the pages the compiler tells by itself.
+export type AvraDocsShelf = { own: AvraPackageName?, pages: List<AvraDocsLaid> = [] }
 
 /// A declaration told: the package and the file it is of, what it is documented as, and each `impl` its package writes for it.
 export type AvraDocsTold = {
@@ -140,21 +154,17 @@ export type AvraDocsTold = {
 /// A member told: what holds it, and it.
 export type AvraDocsMember = { of: AvraDocsTold, member: AvraDocumentedMember }
 
-/// What words find: a declaration, a fn a type is given, or a part of a page of the guide, by its words.
+/// What words find: a declaration, a fn a type is given, or a part of a page, by where that page is found and its words.
 export enum AvraDocsWorded {
     Declared(told: AvraDocsTold)
     Held(member: AvraDocsMember)
-    Part(package: AvraPackageName, page: string, words: List<string>)
+    Part(page: string, words: List<string>)
 }
 
 impl AvraDocsWorded {
     /// Where it is found, its name last.
     fn address() -> string {
-        match self {
-            .Declared(t) -> t.address(),
-            .Held(m) -> m.address(),
-            .Part(package, page, _) -> "${package}.${page}",
-        }
+        match self { .Declared(t) -> t.address(), .Held(m) -> m.address(), .Part(page, _) -> page }
     }
 }
 
@@ -178,8 +188,8 @@ export enum AvraDocsFound {
     /// The declarations called so in the nearest package that has one, the addresses of those farther off, and the module
     /// called so, where it is more than the file one of them stands in.
     Here(named: List<AvraDocsTold>, also: List<string>, module: AvraDocsModule?)
-    /// The members called so, where no declaration is.
-    Members(found: List<AvraDocsMember>)
+    /// The members called so, where no declaration is, and what the word stands in beside them where no owner was named.
+    Members(found: List<AvraDocsMember>, worded: List<AvraDocsWorded>)
     /// A declaration is called as the address begins, and holds nothing named `member`: what it does hold.
     Lacking(owner: string, member: string, holds: List<string>)
     /// Nothing is called so: the names spelled like it, and the declarations its words stand in.
@@ -203,6 +213,9 @@ impl AvraDocsShelf {
 
     /// Whether what is told of `package` is what it exports alone.
     fn outside(package: AvraPackageName) -> bool { self.own != package }
+
+    /// Whether words find what the package `package` holds.
+    fn offers(package: AvraPackageName) -> bool { !BUILDERS.contains(package) || self.own != null && COMPILERS.contains(self.own!) }
 
     /// What the address `asked` names here: a package by its last name alone too, or a page of the guide, where nothing else is called so.
     fn found(asked: string) -> AvraDocsFound {
@@ -243,7 +256,7 @@ impl AvraDocsShelf {
         let member = words.last()!
         if words.length == 1 {
             let holding = looked.map((ps) -> self.holding(ps, member)).find(!it.is_empty())
-            return if holding == null { AvraDocsFound.Unknown(self.like(looked, member), self.worded(path)) } else { AvraDocsFound.Members(holding!) }
+            return if holding == null { AvraDocsFound.Unknown(self.like(looked, member), self.worded(path)) } else { AvraDocsFound.Members(holding!, self.beside(holding!, path)) }
         }
         let owner = words.take(words.length - 1).join(".")
         let owners = looked.map((ps) -> self.named(ps, owner)).filter(!it.is_empty())
@@ -251,12 +264,18 @@ impl AvraDocsShelf {
         let held = owners.map((ts) -> ts.flat_map(it.held(member))).find(!it.is_empty()) ?? owners
             .map((ts) -> ts.flat_map(it.with_made().held(member)))
             .find(!it.is_empty())
-        if held != null { return AvraDocsFound.Members(held!) }
+        if held != null { return AvraDocsFound.Members(held!, []) }
         AvraDocsFound.Lacking(
             owners[0][0].declared.name,
             member,
             owners[0].flat_map(it.with_made().members()).map(it.name).distinct(),
         )
+    }
+
+    /// What the words of `asked` find, but the members `told` already.
+    fn beside(told: List<AvraDocsMember>, asked: string) -> List<AvraDocsWorded> {
+        let had = told.map(it.address())
+        self.worded(asked).filter((w) -> !had.contains(w.address()))
     }
 
     /// The declarations of the packages `looked` that `path` names: by name, under its module, its file or neither.

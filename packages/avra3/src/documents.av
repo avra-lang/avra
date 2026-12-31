@@ -19,20 +19,13 @@ use @std.avra.features.declarations.documented.{
     first_said,
 }
 use @std.avra.features.declarations.shown.{AvraShownOutcome, OPENS, outcome_of}
-use @std.avra.features.manifest.kinds.{AvraManifestKind}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
-use @std.avra.features.manifest.read.{AvraManifestTool, rows_in}
-use @std.avra.features.manifest.shape.{
-    MANIFEST,
-    MANIFEST_SECTIONS,
-    AvraManifestRow,
-    AvraManifestSection,
-}
+use @std.avra.features.manifest.read.{AvraManifestTool}
 use @std.avra.homes.{PRELUDE}
 use @std.avra.package.{AvraPackage}
 use @std.avra.package_names.{AvraPackageName}
 use @std.avra.spelling.{named_few, nearest_first, slips_of}
-use @std.avra.voices.{AvraVoiceRow, avra_voice, avra_voices}
+use @std.avra.voices.{AvraVoiceRow, avra_voices}
 use @std.json.{Field, Json, field, to_text}
 use @std.path.{dir_of, stem_of}
 use @std.process.{ProcessError, Tool, tool, tool_from_env}
@@ -67,8 +60,12 @@ export fn found_told(asked: string, found: AvraDocsFound, shelf: AvraDocsShelf) 
                 .concat(if also.is_empty() { [] } else { ["Called so too: ${named_few(also)}", ""] })
                 .concat(if module == null { [] } else { module_told(module!) }),
         ),
-        .Members([one]) -> .Ok(member_page(one)),
-        .Members(found) -> .Ok(["`${asked}` is a member of:", ""].concat(found.map(held_line))),
+        .Members([one], worded) -> .Ok(member_page(one).concat(beside_told(worded))),
+        .Members(found, worded) -> .Ok(
+            ["`${asked}` is a member of:", ""]
+                .concat(found.map(held_line))
+                .concat(beside_told(worded)),
+        ),
         .Lacking(owner, member, holds) -> .Err(lacking_told(owner, member, nearest_first(member, holds))),
         .Unknown(like, worded) -> {
             let near = like
@@ -90,21 +87,29 @@ export fn found_told(asked: string, found: AvraDocsFound, shelf: AvraDocsShelf) 
     }
 }
 
+/// What else a word that names a member stands in, `worded`, after a line that says so.
+fn beside_told(worded: List<AvraDocsWorded>) -> List<string> {
+    if worded.is_empty() { [] } else { ["", "It stands too in:", ""].concat(worded.map(worded_told)) }
+}
+
 /// One found by its words: its address, how it is written, and what its doc says first.
 fn worded_told(w: AvraDocsWorded) -> string {
     match w {
         .Declared(t) -> lined("- ${t.address()}: ${written_short(t.declared)}", first_said(t.declared.doc)),
         .Held(m) -> held_line(m),
-        .Part(_, _, words) -> {
+        .Part(_, words) -> {
             let said = words.take_while(it != "")
             let heading = first_said(said)
             lined(
-                "- ${w.address()}: ${heading}",
+                "- ${w.address()}: ${heading.strip_prefix(HEADING) ?? heading}",
                 said.join(" ").substring(heading.length, said.join(" ").length).trim(),
             )
         },
     }
 }
+
+/// What a heading of a page begins with.
+const HEADING: string = "## "
 
 /// The member `m` on one line, under what holds it.
 fn held_line(m: AvraDocsMember) -> string { lined("- ${m.address()}: ${m.member.signature}", first_said(m.member.doc)) }
@@ -293,83 +298,8 @@ fn found(t: AvraManifestTool) -> Result<Tool, ProcessError> {
     }
 }
 
-/// What the compiler itself says of `asked`, as JSON where `json`: a kind of refusal, or the file a manifest is; none where it is neither.
-export fn compiler_told(asked: string, json: bool) -> List<string>? {
-    if asked == MANIFEST { return if json { [to_text(Json.Arr(MANIFEST_SECTIONS.map(section_json)))] } else { manifest_told() } }
-    let v = avra_voice(asked)?
-    if json { [to_text(voice_json(v))] } else { voice_told(v) }
-}
-
-/// What an `avra.toml` may say, by the rows the compiler reads one by.
-fn manifest_told() -> List<string> {
-    ["# ${MANIFEST}", "", "What a package says of itself. A key not listed here is refused.", ""]
-        .concat(MANIFEST_SECTIONS.flat_map(section_told))
-}
-
-/// The section `s` of a manifest: what it is, and each key it may give, as one is written.
-fn section_told(s: AvraManifestSection) -> List<string> {
-    let row = row_written(s)
-    ["## [${s.name}] — ${s.means}"]
-        .concat(if row == null { [] } else { ["A line each, `${row!}`, of these:"] })
-        .concat(
-            rows_in(s.name).map(
-                (r) -> "- `${key_written(r)}` — ${r.means}${kind_said(r.kind)}.${owed_said(r)}",
-            ),
-        )
-        .concat([""])
-}
-
-/// How a line of the section `s` is written where each is a row the writer names.
-fn row_written(s: AvraManifestSection) -> string? {
-    match s.rows { null -> null, .Scoped -> "\"@scope/name\" = { … }", _ -> "name = { … }" }
-}
-
-/// The key `r` with a value it may have.
-fn key_written(r: AvraManifestRow) -> string { "${r.key} = ${r.kind.words(null).like}" }
-
-/// When the key `r` is given, where that is not as the writer likes.
-fn owed_said(r: AvraManifestRow) -> string {
-    match r.owed {
-        .Never -> "",
-        .Always -> " Always given.",
-        .Where(key, says) -> " Given where `${key}` is `${says}`.",
-    }
-}
-
-/// What the kind `k` says past how one is written: which words are one.
-fn kind_said(k: AvraManifestKind) -> string {
-    match k {
-        .Name or .Provenance or .Terminator or .Version -> ": ${k.words(null).said}",
-        .Text or .Words or .Scoped or .Stem or .Flag or .Count or .LinkWords or .Headers -> "",
-    }
-}
-
-fn section_json(s: AvraManifestSection) -> Json {
-    Json.Obj(
-        [
-            field("section", Json.Str(s.name)),
-            field("means", Json.Str(s.means)),
-            field("row", Json.Str(row_written(s) ?? "")),
-            field(
-                "keys",
-                Json.Arr(
-                    rows_in(s.name).map(
-                        (r) -> Json.Obj(
-                            [
-                                field("key", Json.Str(r.key)),
-                                field("written", Json.Str(key_written(r))),
-                                field("means", Json.Str("${r.means}${kind_said(r.kind)}")),
-                                field("owed", Json.Str(owed_said(r).trim())),
-                            ],
-                        ),
-                    ),
-                ),
-            ),
-        ],
-    )
-}
-
-fn voice_json(v: AvraVoiceRow) -> Json {
+/// A kind of refusal, as JSON.
+export fn voice_json(v: AvraVoiceRow) -> Json {
     Json.Obj(
         [
             field("kind", Json.Str(v.kind.word)),
@@ -387,7 +317,7 @@ export fn voices_told() -> List<string> {
 }
 
 /// A kind of refusal: its law, how to answer it, a program that breaks it, and what the compiler says of that program.
-fn voice_told(v: AvraVoiceRow) -> List<string> {
+export fn voice_told(v: AvraVoiceRow) -> List<string> {
     [
         "### ${v.kind.word}",
         "",
@@ -415,23 +345,21 @@ export fn found_json(found: AvraDocsFound) -> string {
                 .Here(named, _, module) -> named
                     .map(told_json)
                     .concat(if module == null { [] } else { files_json(module!.package, module!.files) }),
-                .Members(found) -> found.map(member_json),
+                .Members(found, worded) -> found.map(member_json).concat(worded.map(worded_json)),
                 .Lacking(_, _, _) -> [],
-                .Unknown(_, worded) -> worded.map(
-                    (w) -> match w {
-                        .Declared(t) -> told_json(t),
-                        .Held(m) -> member_json(m),
-                        .Part(_, _, words) -> Json.Obj(
-                            [
-                                field("address", Json.Str(w.address())),
-                                field("prose_lines", Json.Arr(words.map((l) -> Json.Str(l)))),
-                            ],
-                        ),
-                    },
-                ),
+                .Unknown(_, worded) -> worded.map(worded_json),
             },
         ),
     )
+}
+
+/// One found by its words, as JSON: a part of a page by its lines.
+fn worded_json(w: AvraDocsWorded) -> Json {
+    match w {
+        .Declared(t) -> told_json(t),
+        .Held(m) -> member_json(m),
+        .Part(page, words) -> Json.Obj([field("address", Json.Str(page)), field("prose_lines", prose_json(words))]),
+    }
 }
 
 /// What the files `files` of the package `package` share, each as JSON.

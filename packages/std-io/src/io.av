@@ -92,7 +92,7 @@ extern fn avra_fiber_park_fd(fd: int, writable: int, timeout_ms: int) -> int
 /// A stream this process was handed by whoever started it, by its descriptor.
 export type Stream = { name: string, fd: int }
 
-/// The standard output, for octets: `stdout.write(bytes)` writes bytes to stdout as they are — an image, a tar, text with
+/// Write bytes to stdout. `stdout.write(bytes)` hands the standard output octets as they are — an image, a tar, text with
 /// no line's end after it — in order with the lines `println` prints there.
 export const stdout: Stream = Stream { name: "the standard output", fd: 1 }
 
@@ -280,7 +280,7 @@ export fn read_text(path: string) -> Result<string, IoError> {
 /// The whole file as text; absent where none can be read.
 export fn text_at(path: string) -> string? { read_text(path) catch null }
 
-/// The bytes of a file.
+/// Read a file as octets, its bytes.
 /// The whole file as OCTETS — the lossless door, and the one to
 /// reach for when the file is not text. `read_text` is this verb plus
 /// a UTF-8 check, so the two can never drift about what a file holds.
@@ -337,12 +337,35 @@ fn drained(path: string, fd: int) -> Result<Bytes, IoError> {
 
 // ── Beneath a root ──────────────────────────────────────────────
 
-/// A descriptor opened for reading, and what stood there when it was
+/// A large file, opened to be read in parts by `span`. It says what stood there when it was
 /// opened: its kind, its size in octets and its modification time in
 /// seconds. Close it with `close`.
+///
+/// ```avra
+/// use @std.io.{IoError, open_beneath, real_path}
+/// use @std.path.{dir_of, file_name}
+///
+/// /// How many lines the file at `path` has, a megabyte of it held at a time.
+/// fn lines_in(path: string) -> Result<int, IoError> {
+///     let whole? = real_path(path) else { fail IoError.NotFound(path) }
+///     let file = open_beneath(dir_of(whole), file_name(whole))?
+///     defer file.close()
+///     mut from = 0
+///     mut lines = 0
+///     while from < file.size {
+///         let part = file.span(from, 1048576)?
+///         if part.is_empty() { break }
+///         for octet in part { if octet == 10 { lines = lines + 1 } }
+///         from = from + part.length
+///     }
+///     .Ok(lines)
+/// }
+///
+/// println(match lines_in("big.txt") { .Ok(n) -> "${n}", .Err(e) -> e.describe().message })
+/// ```
 export type Opened = { fd: int, kind: Entry, size: int, mtime: int }
 
-/// `rel` opened for reading BENEATH the directory `root`, never above
+/// Open a file to read it in parts, with `span`: `rel` opened for reading BENEATH the directory `root`, never above
 /// it: `rel` is `/`-separated segments walked one at a time without
 /// following a symlink, so `..`, `.`, an empty segment, a leading `/`
 /// and a symlink anywhere below the root all refuse — a caller handing
@@ -355,7 +378,7 @@ export fn open_beneath(root: string, rel: string) -> Result<Opened, IoError> {
 }
 
 impl Opened {
-    /// At most `n` octets from offset `from` — fewer only at the file's
+    /// Read part of a file: at most `n` octets from offset `from` — fewer only at the file's
     /// end. What one landing holds is answered as it landed; a longer
     /// span fills one buffer with room for it.
     fn span(from: int, n: int) -> Result<Bytes, IoError> {
@@ -820,7 +843,8 @@ fn names_of(joined: string) -> List<string> {
 
 /// Make directories.
 /// Every directory along the path made; one already standing is
-/// fine. Answers the path.
+/// fine. Answers the path. A temporary directory is one made under the machine's own, and taken away by `removed_tree`:
+/// `make_dirs("${env_or("TMPDIR", "/tmp")}/mine-${this_process()}")`.
 export fn make_dirs(path: string) -> Result<string, IoError> {
     done(path, avra_io_mkdir(one_path(path)?))?
     path

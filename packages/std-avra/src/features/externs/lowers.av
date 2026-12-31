@@ -1,0 +1,77 @@
+//! TEXT THAT C HANDS OVER IS COPIED INTO THE PROGRAM'S OWN AS IT CROSSES: what a fn C defines answers, and what C hands a seat
+//! of a fn it calls. C's memory is C's to end, so a text of the program never stands in it; a binding that wants the memory
+//! itself says `ptr`. An absence stays one, and a text that is the program's already, handed back, is counted and not copied.
+//!
+//! COST: a walk to its end, a box and a copy each text; one test of an address where it is absent.
+use @std.ir.{BoxKind, Layout, Reg}
+use avra.{AvraFn_, AvraParam, parse_avra_rule_id_fn_}
+use fitted.mod.{AvraArgs, made_args}
+use kernel.{AvraLowering as KernelLowering}
+use lowers.{AvraLowering}
+use placed.mod.{AvraPlace}
+
+/// How a text of the program lies.
+const OWN_TEXT: Layout = Layout.Boxed(BoxKind.Text)
+
+/// How what C hands over lies before it is the program's, where it lies as `l` after: a text is an address of C's.
+export fn as_c_lays(l: Layout) -> Layout { if l.same(OWN_TEXT) { Layout.Bare } else { l } }
+
+export impl AvraLowering {
+    /// The text C hands over at the address `v`, the program's own; absent where the address is null.
+    fn text_taken(v: Reg) -> Reg {
+        self.chosen(
+            OWN_TEXT,
+            self.present(v, true),
+            (cx) -> cx.row_read("avra_bytes_of_str", [v], OWN_TEXT),
+            (cx) -> cx.absent(OWN_TEXT),
+        )
+    }
+
+    /// Each text among the seats `params` of the fn at `e` read as the program's own from here on, where C calls that fn.
+    fn texts_taken(e: int, params: List<int>) {
+        let tree = self.file.meant.tree
+        if tree.rule_of(e) != parse_avra_rule_id_fn_ ||
+            AvraFn_ { tree: tree, at: e }.external() == null { return }
+        for p in params {
+            let d? = AvraParam { tree: tree, at: p }.bound()?.at else { continue }
+            let v? = self.bound.get().get(d) else { continue }
+            if self.held_layout(v).same(OWN_TEXT) { self.bound.put(d, self.text_taken(v)) }
+        }
+    }
+
+    /// The host's row `row` called at `e` with `xs`, answering in `l`: each seat `writes` marks handed the address of a
+    /// slot holding its value, which C writes through, and what the slot holds after the call written back to the place
+    /// `to` names for it — dropped where it names none.
+    fn row_through(
+        e: int,
+        row: string,
+        args: AvraArgs,
+        writes: List<bool>,
+        l: Layout,
+        to: fn(int) -> AvraPlace?,
+    ) -> Reg? {
+        let xs = args.xs
+        let out = [i for i, _x in xs if writes.get(i) ?? false]
+        if out.is_empty() { return self.row_verb(e, row, args, l) }
+        let slots = out.map((i) -> self.cell_made(self.held_layout(xs[i])))
+        for k, i in out { self.cell_put(slots[k], xs[i]) }
+        let v = self.row_verb(
+            e,
+            row,
+            made_args([if out.contains(i) { slots[out.index_of(i)] } else { x } for i, x in xs]),
+            l,
+        )
+        for k, i in out {
+            let at = to(i)
+            if at != null {
+                self.wrote(
+                    e,
+                    at!,
+                    self.widened(self.cell_read(slots[k]), self.seat_width(row, i)),
+                    back: true,
+                )
+            }
+        }
+        v
+    }
+}

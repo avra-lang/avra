@@ -1,0 +1,66 @@
+// An answer longer than what holds it for a reader that has read nothing yet, over a descriptor that never waits by itself.
+use @std.action.{routine}
+use @std.io.{write_text}
+use @std.json.{Json}
+use @std.mcp.{Tool, serve_stdio}
+use @std.net.{NetError, connect, listen}
+use @std.test.{case_files, same}
+use @std.test.child.{Child}
+use @std.text.{repeat}
+use @std.time.{ms, secs, sleep}
+
+extern fn open(path: string, how: i32) -> i32
+extern fn dup2(from: i32, to: i32) -> i32
+
+/// More than a socket holds for a reader that has read nothing.
+const LONG: int = 8000000
+
+/// A tool whose answer is `LONG` octets of text.
+fn long_tool() -> Tool {
+    Tool {
+        name: "long",
+        description: "Answer at length",
+        params: [],
+        impact: routine,
+        call: (_i) -> .Ok(Json.Str(repeat("x", LONG))),
+    }
+}
+
+/// Two requests, the long answer's and one more.
+const ASKED: string = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"long\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+
+/// What a reader that begins late meets of the answers: how many lines, whether the first is whole, and the last.
+fn read_late() -> Result<string, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let near = connect("127.0.0.1", l.port, secs(5))?
+    let far = l.accept()?
+    let asked = write_text("${case_files({})}/asked", ASKED) catch e -> e.describe().message
+    let child = Child.forked(
+        () -> {
+            let _ = dup2(open(asked, 0), 0)
+            let _ = dup2(near.fd, 1)
+            serve_stdio([long_tool()])
+        },
+    )
+    near.close()?
+    sleep(ms(200))
+    mut parts: List<Bytes> = []
+    while true {
+        let part? = far.read(1048576)? else { break }
+        parts.push(part)
+    }
+    let _ = child.ended()
+    let lines = parts.bytes().text_lossy().split("\n")
+    .Ok(
+        "${lines.length} ${lines[0].length > LONG && lines[0].ends_with("}")} ${lines.last() ?? ""}",
+    )
+}
+
+spec "@std.mcp — a reader slower than the door" {
+    then "is given each answer whole, and the next after it" {
+        same(
+            read_late() catch e -> e.describe().message,
+            "2 true {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}",
+        )
+    }
+}

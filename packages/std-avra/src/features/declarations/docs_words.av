@@ -14,11 +14,13 @@ use @std.engine.marks.{by_key, question}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists}
 use @std.path.{stem_of}
+use @std.text.{ascii_lower}
 use features.declarations.docs_brought.{AvraDocsShelf as BroughtShelf, docs_brought, doubled}
 use features.declarations.docs_found.{
     GUIDE,
     AvraDocsLooked,
     AvraDocsMember,
+    AvraDocsPart,
     AvraDocsShelf,
     AvraDocsTold,
     AvraDocsWorded,
@@ -67,16 +69,15 @@ fn entries_of(at: AvraPackageFile) -> List<AvraDocsEntry> {
 }
 
 impl AvraDocsEntry {
-    /// How much of what it says, standing in the file `at`, each word of it is.
-    fn worth(at: AvraPackageFile) -> Map<string, int> {
+    /// How much of what it says, standing at `home`, each word of it is.
+    fn worth(home: string) -> Map<string, int> {
         mut out: Map<string, int> = {}
-        for part in self.said(at) { for w in part.words.distinct() { out.set(w, (out.get(w) ?? 0) + part.each()) } }
+        for part in self.said(home) { for w in part.words.distinct() { out.set(w, (out.get(w) ?? 0) + part.each()) } }
         out
     }
 
-    /// What it says, part by part, where it stands in the file `at`.
-    fn said(at: AvraPackageFile) -> List<AvraDocsSaid> {
-        let home = "${at.package} ${stem_of(at.file.path())}"
+    /// What it says, part by part, where it stands at `home`.
+    fn said(home: string) -> List<AvraDocsSaid> {
         match self {
             .Declared(d) -> {
                 let held = d.members.concat(d.parts)
@@ -93,8 +94,8 @@ impl AvraDocsEntry {
                 let heading = first_said(said)
                 let rest = said.join(" ")
                 parts_said(
-                    "",
                     heading,
+                    home,
                     words.drop(said.length).join(" "),
                     [rest.substring(heading.length, rest.length).trim()],
                     [],
@@ -105,6 +106,12 @@ impl AvraDocsEntry {
             ),
         }
     }
+}
+
+/// Where the entries of the file `at` stand, in words: a page of the guide by its name alone.
+fn home_said(at: AvraPackageFile) -> string {
+    let stem = stem_of(at.file.path())
+    if at.package == GUIDE { stem } else { "${at.package} ${stem}" }
 }
 
 /// The parts of a page whose words are `words`: each paragraph, with the program shown after it.
@@ -140,7 +147,7 @@ fn parts_said(name: string, home: string, written: string, doc: List<string>, mo
     [
         AvraDocsSaid { words: words_of(name), weight: 110, usual: 3 },
         AvraDocsSaid { words: words_of(home), weight: 30, usual: 3 },
-        AvraDocsSaid { words: words_of(written), weight: 20, usual: 6 },
+        AvraDocsSaid { words: words_of(written).filter(it.length >= ALIKE), weight: 20, usual: 6 },
         AvraDocsSaid { words: words_of(first), weight: 80, usual: 6 },
         AvraDocsSaid {
             words: words_of(whole.substring(first.length, whole.length)),
@@ -156,7 +163,7 @@ impl AvraDocsSaid {
 }
 
 /// Words that stand in too many docs to find one by.
-const COMMON: List<string> = "an and are as at be by for from has in is it its of on one or that the this to what where which with"
+const COMMON: List<string> = "a an and are as at be by for from has i in is it its of on one or that the this to what where which with"
     .split(" ")
 
 /// How many letters words that stand on one page begin with alike.
@@ -166,7 +173,8 @@ const ALIKE: int = 2
 @question
 @by_key
 export fn docs_words_in(at: AvraPackageFile) -> Map<string, List<AvraDocsPage>> {
-    [Entry { key: w, value: AvraDocsStand { of: i, worth: n } } for i, e in entries_of(at) for w, n in e.worth(at)]
+    let home = home_said(at)
+    [Entry { key: w, value: AvraDocsStand { of: i, worth: n } } for i, e in entries_of(at) for w, n in e.worth(home)]
         .grouped_by(it.key)
         .entries()
         .map((g) -> AvraDocsWord { word: g.key, stands: g.value.map(it.value) })
@@ -186,7 +194,7 @@ export fn docs_words(looked: AvraDocsLooked) -> EngineKeyedLists<
 /// The page the word `w` stands on.
 fn page_of(w: string) -> string { w.substring(0, [ALIKE, w.length].min()!) }
 
-/// The words of `text` in small letters, but the commonest: a name's parts are each one.
+/// The words of `text` in small letters, but the commonest: a name's parts are each one, and a letter alone where it is a great one, as `C` is.
 export fn words_of(text: string) -> List<string> {
     let b = text.bytes()
     mut out: List<string> = []
@@ -194,10 +202,18 @@ export fn words_of(text: string) -> List<string> {
     for i in 0..b.length + 1 {
         let ends = i == b.length || small(b.at(i)) == null
         if !ends && !(i > from && small(b.at(i)) != b.at(i) && small(b.at(i - 1)) == b.at(i - 1)) { continue }
-        if i - from >= ALIKE { out.push([small(b.at(j))! for j in from..i].bytes()!.text()!) }
+        if i - from >= ALIKE || i > from && small(b.at(from)) != b.at(from) { out.push([small(b.at(j))! for j in from..i].bytes()!.text()!) }
         from = if ends { i + 1 } else { i }
     }
     out.filter((w) -> !COMMON.contains(w))
+}
+
+/// The words of `asked`: a letter alone is one, however it is written.
+fn asked_words(asked: string) -> List<string> {
+    let alone = ascii_lower(asked)
+        .split(" ")
+        .filter((w) -> w.length == 1 && small(w.char_code()) != null && !COMMON.contains(w))
+    words_of(asked).concat(alone).distinct()
 }
 
 /// The letter or digit `c` as a word is kept by; none where it is neither.
@@ -206,8 +222,11 @@ fn small(c: int) -> int? {
     if c >= 97 && c <= 122 || c >= 48 && c <= 57 { c } else { null }
 }
 
-/// An entry by its file and its place there.
-type AvraDocsSpot = { at: AvraPackageFile, of: int }
+/// Where an entry stands: in a file, by its place there, or among the parts of the pages a shelf holds.
+enum AvraDocsSpot {
+    Filed(at: AvraPackageFile, of: int)
+    Laid(of: int)
+}
 
 /// How far an entry answers what was asked, and how far off its package is looked in.
 type AvraDocsWorth = { worth: int, off: int }
@@ -232,9 +251,11 @@ export impl AvraDocsLooked {
 impl AvraDocsShelf {
     /// The entries the words of `asked` stand in, what answers them best first.
     fn worded(asked: string) -> List<AvraDocsWorded> {
+        let laid = [part for page in self.pages for part in page.placed()]
+        let laid_words = laid.map((p) -> AvraDocsEntry.Part(p.words).worth(p.page))
         mut worth: Map<AvraDocsSpot, AvraDocsWorth> = {}
-        for w in words_of(asked).distinct() {
-            let found = self.spots(w)
+        for w in asked_words(asked) {
+            let found = self.spots(w, laid_words)
             let rare = rarity(found.length)
             for spot, s in found {
                 let was = worth.get(spot)?.worth ?? 0
@@ -245,22 +266,23 @@ impl AvraDocsShelf {
             .entries()
             .sorted_by_key((e) -> e.value.off - e.value.worth * PACKAGES)
             .take(READ)
-            .filter_map((e) -> self.spot_told(e.key, e.value))
+            .filter_map((e) -> self.spot_told(e.key, e.value, laid))
             .sorted_by_key((r) -> r.value.off - r.value.worth * PACKAGES)
             .map(it.key)
             .take(FOUND)
     }
 
-    /// Each entry the word `w`, or one near it, stands in, with the most it counts for there.
-    fn spots(w: string) -> Map<AvraDocsSpot, AvraDocsWorth> {
+    /// Each entry the word `w`, or one near it, stands in, with the most it counts for there; `laid` the words of the pages it holds.
+    fn spots(w: string, laid: List<Map<string, int>>) -> Map<AvraDocsSpot, AvraDocsWorth> {
         mut out: Map<AvraDocsSpot, AvraDocsWorth> = {}
         for off, l in self.looked() {
             for p in docs_words_at(l, page_of(w)) ?? [] {
+                if !self.offers(p.at.package) { continue }
                 for said in p.words {
                     let near = nearness(w, said.word)
                     if near == 0 { continue }
                     for s in said.stands {
-                        let spot = AvraDocsSpot { at: p.at, of: s.of }
+                        let spot = AvraDocsSpot.Filed(p.at, s.of)
                         let was = out.get(spot)
                         let worth = s.worth * near / WHOLE
                         if was == null || was!.worth < worth { out.set(spot, AvraDocsWorth { worth: worth, off: was?.off ?? off }) }
@@ -268,29 +290,48 @@ impl AvraDocsShelf {
                 }
             }
         }
+        for i, words in laid {
+            let most = [n * nearness(w, said) / WHOLE for said, n in words].max() ?? 0
+            if most > 0 { out.set(AvraDocsSpot.Laid(i), AvraDocsWorth { worth: most, off: 0 }) }
+        }
         out
     }
 
     /// The entry at `s`, told, and its worth `w` with what its use adds; none where it is of a type that is not to be told of.
-    fn spot_told(s: AvraDocsSpot, w: AvraDocsWorth) -> Entry<AvraDocsWorded, AvraDocsWorth>? {
-        let from = s.at.package
+    /// `laid` is each part of the pages it holds.
+    fn spot_told(s: AvraDocsSpot, w: AvraDocsWorth, laid: List<AvraDocsPart>) -> Entry<
+        AvraDocsWorded,
+        AvraDocsWorth,
+    >? {
+        match s {
+            .Laid(of) -> Entry { key: AvraDocsWorded.Part(laid[of].page, laid[of].words), value: w },
+            .Filed(at, of) -> self.filed_told(at, of, w),
+        }
+    }
+
+    /// The entry `of` of the file `at`, told as `spot_told` does.
+    fn filed_told(at: AvraPackageFile, of: int, w: AvraDocsWorth) -> Entry<
+        AvraDocsWorded,
+        AvraDocsWorth,
+    >? {
+        let from = at.package
         let used = (name: string, among: int) -> w with { worth: w.worth * (USED + self.use_of(from, name, among)) / USED }
-        match entries_of(s.at)[s.of] {
+        match entries_of(at)[of] {
             .Declared(d) -> Entry {
                 key: AvraDocsWorded.Declared(
-                    AvraDocsTold { package: from, file: s.at.file, declared: d, impls: [] },
+                    AvraDocsTold { package: from, file: at.file, declared: d, impls: [] },
                 ),
                 value: used(d.name, 1),
             },
             .Part(words) -> Entry {
-                key: AvraDocsWorded.Part(from, stem_of(s.at.file.path()), words),
+                key: AvraDocsWorded.Part("${from}.${stem_of(at.file.path())}", words),
                 value: used("", 1),
             },
-            .Given(of, m) -> {
-                let owner? = self.named(AvraDocsLooked.One(from), of).first() else { return null }
+            .Given(type_name, m) -> {
+                let owner? = self.named(AvraDocsLooked.One(from), type_name).first() else { return null }
                 Entry {
                     key: AvraDocsWorded.Held(AvraDocsMember { of: owner, member: m }),
-                    value: used(of, MEMBER),
+                    value: used(type_name, MEMBER),
                 }
             },
         }
@@ -320,10 +361,9 @@ const WHOLE: int = 3
 fn nearness(w: string, said: string) -> int {
     if w == said { return WHOLE }
     let alike = begun_alike(w, said)
-    let ends = [w.length, said.length].max()! - alike
     when {
-        alike == w.length || alike > ENDING && ends <= ENDING -> WHOLE - 1
-        alike == said.length && alike >= ENDING -> WHOLE - 2
+        alike == w.length || alike > SHORT && ends_so(w, alike) && ends_so(said, alike) -> WHOLE - 1
+        alike == said.length && alike >= SHORT -> WHOLE - 2
         _ -> 0
     }
 }
@@ -334,9 +374,22 @@ fn begun_alike(a: string, b: string) -> int {
     (0..most).find((i) -> a.char_code(i) != b.char_code(i)) ?? most
 }
 
-/// How long an ending may be that one word has and another of its kind has not: `cookies` finds `cookie`, `directories` finds
-/// `directory`, and `signing` finds `sign`.
-const ENDING: int = 3
+/// Whether what stands after the first `n` letters of `w` is an ending, the letter before it said twice or not: `cookies` finds `cookie`,
+/// `directories` finds `directory`, and `formatting` finds `format`; `extern` never finds `extend`.
+fn ends_so(w: string, n: int) -> bool {
+    let rest = w.substring(n, w.length)
+    ENDINGS.contains(rest) ||
+        rest.starts_with(w.substring(n - 1, n)) && ENDINGS.contains(rest.substring(1, rest.length))
+}
+
+/// What an English word may end in that is another form of it.
+const ENDINGS: List<string> = [
+    "",
+    .."s es ies y e ed er ers or ors ing ings ion ions ation ations al ly able ment".split(" "),
+]
+
+/// The most letters a word has that another is not told by.
+const SHORT: int = 3
 
 /// What a word that stands in `n` entries counts for: one less each time they double.
 fn rarity(n: int) -> int { [RAREST - doubled(n), 1].max()! }
