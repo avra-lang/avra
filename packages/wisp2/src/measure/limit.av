@@ -85,11 +85,15 @@ impl MeasureUncompared {
     fn told() -> string { "told and not compared until ${self.task} is mended; held to ${self.most} ms, and its least build took ${self.took} ms" }
 }
 
+/// What the kept tables of the last landings read of a row at its least, and how many of them read it (`runs/usual.av`).
+export type MeasureUsual = { least: MeasureAmount, of: int }
+
 /// A reading judged: the amount it is held by, and the most it may be. Neither stands where no number is kept yet.
 /// `twin` is the program it is set beside, where that is what holds it; `ratio` how many hundredths of the twin's amount
 /// it came to, where the limit divides the two; `cost` the time a count stands for; `unmatched` why what it is set beside came to
 /// nothing at all, where it did not: nothing says it is within its limit then, so it is past it; `work` the instructions a
-/// processor time stands for, where both builds' were counted; `uncompared` what holds it where its two sides are not compared.
+/// processor time stands for, where both builds' were counted; `uncompared` what holds it where its two sides are not compared;
+/// `usual` what is usual of a clock, where that is known; `again` that it was past its limit first and is within it as it was read again.
 export type MeasureJudged = {
     reading: MeasureReading,
     limit: MeasureLimit,
@@ -100,6 +104,8 @@ export type MeasureJudged = {
     unmatched: string? = null,
     work: MeasureWork? = null,
     uncompared: MeasureUncompared? = null,
+    usual: MeasureUsual? = null,
+    again: bool = false,
 }
 
 impl MeasureLimit {
@@ -127,6 +133,14 @@ impl MeasureLimit {
         }
     }
 
+    /// Whether it holds an amount to what it is set beside.
+    fn is_beside() -> bool {
+        match self {
+            .Beside(_, _) -> true,
+            .Kept(_, _) or .Ratio(_) or .AtMost(_) or .Shown -> false,
+        }
+    }
+
     /// The most an amount may be, `by` what it is held by; none where that is not known, or nothing holds it.
     fn most(by: MeasureAmount?) -> MeasureAmount? {
         match self {
@@ -150,7 +164,16 @@ impl MeasureLimit {
 
 impl MeasureJudged {
     /// The most it may be.
-    fn most() -> MeasureAmount? { self.limit.most(self.by) }
+    fn most() -> MeasureAmount? { self.limit.most(if self.is_under_usual() { self.usual!.least } else { self.by }) }
+
+    /// Whether what it is set beside is less than any of the last tables read, so that its limit is made from the least of those.
+    fn is_under_usual() -> bool { self.by != null && self.usual != null && self.by! < self.usual!.least }
+
+    /// Whether it is within its limit by another reading than its first two alone: its own second one, or what the tables before read.
+    fn by_another() -> bool {
+        if !self.held() { return false }
+        self.again || self.is_under_usual() && self.judged_amount() > self.limit.most(self.by)!
+    }
 
     /// `book` with it kept: one that fell gives up its reason, a first one and one past its limit stand with `because`, and
     /// one that rose within its limit leaves what was kept.
@@ -194,9 +217,15 @@ impl MeasureJudged {
     }
 
     /// It past its limit in another reading too, which it says beside its own.
-    fn read_twice(second: MeasureJudged) -> MeasureJudged {
+    fn read_twice(second: MeasureJudged) -> MeasureJudged { self.saying("read again", second) }
+
+    /// It within its limit where the `first` reading was past it, which it says beside its own: a rise too slow to be past it twice is seen so.
+    fn passed_after(first: MeasureJudged) -> MeasureJudged { self.saying("WITHIN ITS LIMIT ONLY AS IT WAS READ AGAIN, first", first) with { again: true } }
+
+    /// It with what the `other` reading of it was, called `word`.
+    fn saying(word: string, other: MeasureJudged) -> MeasureJudged {
         let s = self.reading.seat
-        let told = "read again ${s.of.told(second.reading.amount)} beside ${s.of.told(second.by ?? 0)}"
+        let told = "${word} ${s.of.told(other.reading.amount)} beside ${s.of.told(other.by ?? 0)}"
         self with { reading: self.reading with { seat: s with { what: if s.what.is_empty() { told } else { "${s.what}, ${told}" } } } }
     }
 
@@ -281,6 +310,7 @@ impl MeasureJudged {
             self.is_pace() -> "${self.limit.word()} ${told(self.by ?? 0)}: ${self.work!.told()}"
             self.unjudged() -> "at most ${told(self.most()!)}, not judged: the machine was busy"
             self.by != null && self.most() == null -> "beside ${told(self.by!)}, held to nothing"
+            self.is_under_usual() -> "${self.limit.word()} ${told(self.by!)}, less than any of the ${self.usual!.of} tables before read, ${told(self.usual!.least)} at the least, at most ${told(self.most()!)}"
             self.by != null -> "${self.limit.word()} ${told(self.by!)}, at most ${told(self.most()!)}"
             self.most() != null -> "at most ${told(self.most()!)}"
             _ -> ""
