@@ -1,4 +1,4 @@
-// Where a compiler reads std from: what it is told, what lies above the package, what lies beside the compiler, and nowhere.
+// Where a compiler reads std from: what it is told, what lies beside the compiler, and nowhere. Never what lies beside a program.
 use std_root.{PRELUDE_DIR, STD_ROOT, std_of}
 use tested.{standing}
 use @std.engine.placed.{STORE_PLACE}
@@ -16,13 +16,9 @@ fn laid(at: string) -> string {
     "${here()}/${at}"
 }
 
-/// Which directory of this case is read for the package `app/mine` by the compiler `bin/avra`.
+/// Which directory of this case is read by the compiler `bin/avra`.
 fn read(named: string? = null) -> string {
-    let _ = must(make_dirs("${here()}/app/mine"))
-    let told = match std_of(named, "${here()}/app/mine", "${here()}/bin/avra") {
-        .Ok(std) -> std,
-        .Err(why) -> why,
-    }
+    let told = match std_of(named, "${here()}/bin/avra") { .Ok(std) -> std, .Err(why) -> why }
     told.replace(here(), "@")
 }
 
@@ -42,8 +38,8 @@ fn laid_whole(from: string, to: string) {
 }
 
 /// What the compiler that made this test says of a program that lies in no checkout, asked by a link to it, laid as `bin/avra` with
-/// what `beside` names of the checkout beside it, and told of no std.
-fn installed(beside: List<string>) -> string {
+/// what `beside` names of the checkout beside it, and what `above` names of its packages above the program; told of no std.
+fn installed(beside: List<string>, above: List<string> = []) -> string {
     let by = standing()
     let at = here()
     write_file("${at}/home/hi/avra.toml", "[package]\nname = \"hi\"\nversion = \"0.0.1\"\n")
@@ -56,6 +52,7 @@ fn installed(beside: List<string>) -> string {
             ["-s", if b == "packages" { by.std } else { "${by.std}/../${b}" }, "${at}/v1/${b}"],
         )
     }
+    for a in above { told("ln", ["-s", "${by.std}/${a}", "${at}/home/${a}"]) }
     told("ln", ["-s", "${at}/v1/bin/avra", "${at}/avra"])
     let given = minimal().with_var(STORE_PLACE, env(STORE_PLACE) ?? "${at}/store")
     match (cmd(tool_at("avra", "${at}/avra"), ["run", "${at}/home/hi"]) with { env: given })
@@ -66,35 +63,59 @@ fn installed(beside: List<string>) -> string {
 }
 
 spec "where std lies" {
-    then "beside the compiler, where nothing is told and none lies above the package" {
+    then "beside the compiler, where nothing is told" {
         let _ = laid("packages")
         same(read(), "@/packages")
     }
-    then "above the package, before beside the compiler: a checkout is read with its own" {
-        let _ = laid("packages")
-        let _ = laid("app")
-        same(read(), "@/app/mine/..")
-    }
     then "where it is told, whatever lies elsewhere" {
-        let _ = laid("app")
+        let _ = laid("packages")
         same(read(laid("told")), "@/told")
     }
-    then "nowhere: said, with each place looked in" {
+    then "nowhere: said, with the place looked in" {
         same(
             read(),
-            "std, the standard library, does not lie in @/app or @/packages\n  = help: lay the compiler's own packages there, or name its directory by `${STD_ROOT}`",
+            "std, the standard library, does not lie in @/packages\n  = help: lay the compiler's own packages there, or name its directory by `${STD_ROOT}`",
         )
     }
     then "not where it is told: no other is taken for it" {
-        let _ = laid("app")
+        let _ = laid("packages")
         same(
             read("${here()}/told"),
             "std, the standard library, does not lie in @/told\n  = help: lay the compiler's own packages there, or unset `${STD_ROOT}`, and the compiler looks beside itself",
         )
     }
+    then "not beside the compiler, where anyone may write and it is not ours: a link stands for another's" {
+        let _ = laid("other")
+        told("ln", ["-s", "other", "${here()}/packages"])
+        told("chmod", ["1777", here()])
+        let said = read()
+        told("chmod", ["755", here()])
+        same(
+            "${said.split("\n").first() ?? ""} / ${read()}",
+            "std, the standard library, is not read from @/packages: another user laid it, in a directory anyone may write / @/packages",
+        )
+    }
+}
+
+spec "the runtime beside the compiler's own std" {
+    then "is not another's where anyone may write: a link stands for another's" {
+        let over = "${here()}/over"
+        write_file("${over}/packages/${PRELUDE_DIR}/avra.toml", "")
+        let _ = must(make_dirs("${over}/theirs"))
+        told("ln", ["-s", "theirs", "${over}/runtime"])
+        told("chmod", ["1777", over])
+        let said = match std_of(null, "${over}/bin/avra") { .Ok(std) -> std, .Err(why) -> why }
+        told("chmod", ["755", over])
+        said.contains("is not read from ${over}/runtime: another user laid it")
+    }
 }
 
 spec "a compiler laid by itself, asked by a link to it" {
     then "runs a program of no checkout" { same(installed(["packages", "runtime"]), "hi") }
-    then "says it stands without std" { installed([]).starts_with("std, the standard library, does not lie in @/home or ") }
+    then "says it stands without std, whatever lies above the program" {
+        same(
+            installed([], above: [PRELUDE_DIR]).split("\n").first() ?? "",
+            "std, the standard library, does not lie in @/v1/packages",
+        )
+    }
 }

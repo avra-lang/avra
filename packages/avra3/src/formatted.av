@@ -11,7 +11,8 @@ use @std.engine.store.{EngineStore}
 use @std.io.{is_file, list_dir, write_text}
 use @std.path.{dir_of, joined_path, relative_path}
 use @std.process.at_once.{cores_at_once}
-use asked.{LONE, manifest_home}
+use @std.avra.features.manifest.shape.{MANIFEST}
+use asked.{LONE, lone_lying, manifest_home}
 use check.{entered}
 use fmt_voices.{FMT_NO_SOURCE, FMT_UNKEPT, FMT_UNWRITTEN, fmt_told}
 use named.{named_at}
@@ -84,7 +85,7 @@ export fn formatted_at(
 /// `files` dealt into rounds, an engine each: an engine places a package's name at one directory, so of the packages of one
 /// name each has a round of its own.
 fn rounds_of(files: List<string>) -> List<List<string>> {
-    let homes = files.map((f) -> home_of(f))
+    let homes = homes_of(files)
     mut named: Map<string, int> = {}
     mut round: Map<string, int> = {}
     for r in homes.distinct() {
@@ -139,12 +140,13 @@ impl FmtSource {
 fn sources_placed(files: List<string>, std: string) -> List<FmtSource> {
     floor_placed(std)
     mut packages: Map<string, AvraPackage> = {}
-    for r in files.map((f) -> home_of(f)).distinct() { packages.set(r, package_at(r)) }
+    let homes = homes_of(files)
+    for r in homes.distinct() { packages.set(r, package_at(r)) }
     let sources = [FmtSource {
         at: f,
-        package: packages.get(r)!,
-        file: AvraSourceFile.Written(relative_path(r, f)),
-    } for f in files for r in [home_of(f)]]
+        package: packages.get(homes[i])!,
+        file: AvraSourceFile.Written(relative_path(homes[i], f)),
+    } for i, f in files]
     // a package's imports are read off its files: each parsed here, on every core, and nowhere again
     imports_ahead(sources.map((s) -> s.package.in_package(s.file)), cores_at_once())
     for p in packages.values() { p.place_reached(std) }
@@ -154,14 +156,22 @@ fn sources_placed(files: List<string>, std: string) -> List<FmtSource> {
     sources
 }
 
-/// The directory of the package the file `at` lies in: the nearest above it holding a manifest, else its own.
-fn home_of(at: string) -> string { manifest_home(at) ?? dir_of(at) }
+/// The directory of the package each of `files` lies in: the nearest above it holding a manifest, else its own. Looked for once
+/// for each directory.
+fn homes_of(files: List<string>) -> List<string> {
+    mut homes: Map<string, string> = {}
+    for d in files.map(dir_of).distinct() { homes.set(d, manifest_home(joined_path(d, MANIFEST)) ?? d) }
+    files.map((f) -> homes.get(dir_of(f))!)
+}
 
-/// The package at `root`, under its name.
-fn package_at(root: string) -> AvraPackage { AvraPackage.lying_at(name_at(root), root) }
+/// The package at `root`, under its name; that of lone files where no manifest of its own stands there.
+fn package_at(root: string) -> AvraPackage { if lone_at(root) { lone_lying(root) } else { AvraPackage.lying_at(name_at(root), root) } }
 
 /// The name the manifest at `root` gives its package.
-fn name_at(root: string) -> string { named_at(root) ?? LONE }
+fn name_at(root: string) -> string { if lone_at(root) { LONE } else { named_at(root) ?? LONE } }
+
+/// Whether the files at `root` stand in no package.
+fn lone_at(root: string) -> bool { manifest_home(joined_path(root, MANIFEST)) != root }
 
 /// The source at `at`, or every one at or below it.
 fn sources_at(at: string) -> List<string> {

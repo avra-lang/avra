@@ -1,5 +1,5 @@
 // A file's text is told only where no other user of the machine could have written it.
-use @std.io.trusted.{NO_BIT, STICKY_BIT, access_is_ours, trusted_text}
+use @std.io.trusted.{NO_BIT, STICKY_BIT, access_is_ours, laid_by_a_stranger, trusted_text}
 use @std.process.{cmd, tool_at}
 use @std.test.{case_dir, must, same, write_file}
 
@@ -52,5 +52,33 @@ spec "a file another user could have written" {
     then "is another's in a folder as `/tmp` too, and where the host told nothing" {
         let ours = [access_is_ours(a, 501, STICKY_BIT) for a in [1023, (502 << 16) | 1023, 0 - 2]]
         same("${ours.map((o) -> "${o}").join(" ")}", "true false false")
+    }
+}
+
+/// Which of a file, a link to it and nothing, in a folder of the mode `mode`, is taken for a stranger's.
+fn strange_in(mode: string) -> string {
+    let d = "${case_dir()}/${mode}"
+    write_file("${d}/mine", "")
+    let _ = must(
+        cmd(tool_at("sh", "/bin/sh"), ["-c", "ln -s mine '${d}/link' && chmod ${mode} '${d}'"])
+            .run(),
+    )
+    let strange = ["mine", "link", "none"].filter(laid_by_a_stranger("${d}/${it}")).join(" ")
+    let _ = must(cmd(tool_at("sh", "/bin/sh"), ["-c", "chmod 755 '${d}'"]).run())
+    strange
+}
+
+spec "what another user may have laid" {
+    then "is what is not this user's where anyone may write, a link and nothing too" {
+        same(
+            [strange_in(m) for m in ["1777", "777", "757"]].join(", "),
+            "link none, link none, link none",
+        )
+    }
+    then "is all of a folder anyone may write and not everyone may read" { same(strange_in("1333"), "mine link none") }
+    then "is nothing of a folder nobody may read, nor write" { same(strange_in("111"), "") }
+    then "is nothing of a folder not everyone may write" { same([strange_in(m) for m in ["755", "775"]].join(""), "") }
+    then "is nothing under the root, nor `/tmp` itself" {
+        same([p for p in ["/", "/none", "/tmp"] if laid_by_a_stranger(p)].join(" "), "")
     }
 }

@@ -1,8 +1,13 @@
 //! A FILE NO OTHER USER OF THE MACHINE COULD HAVE WRITTEN, by who owns it and who may write it.
-use @std.io.{IoError, Opened, open_beneath, this_user}
+use @std.io.{IoError, Opened, open_beneath, real_path, this_user}
 use @std.path.{dir_of, file_name}
 
 extern fn avra_io_fd_access(fd: int) -> int
+
+extern fn access(path: string, mode: i32) -> i32
+
+/// What `access` is asked of a path by: whether this user may write it.
+const W_OK: int = 2
 
 /// The text of the file at the whole path `path`, where root or this user alone could have written it; absent where another
 /// could, or none stands. Neither the file nor its directory is a link, each is root's or this user's, and nobody else may write
@@ -11,9 +16,8 @@ extern fn avra_io_fd_access(fd: int) -> int
 export fn trusted_text(path: string) -> string? { text_trusted(path) catch _ -> null }
 
 fn text_trusted(path: string) -> Result<string?, IoError> {
-    let folder = dir_of(path)
-    let above = dir_of(folder)
-    let dir = open_beneath(if above.is_empty() { "/" } else { above }, file_name(folder))?
+    let folder = folder_of(path)
+    let dir = open_beneath(folder_of(folder), file_name(folder))?
     defer dir.close()
     let file = open_beneath(folder, file_name(path))?
     defer file.close()
@@ -22,11 +26,41 @@ fn text_trusted(path: string) -> Result<string?, IoError> {
     .Ok(if ours { file.text()? } else { null })
 }
 
+/// The directory the whole path `path` lies in.
+fn folder_of(path: string) -> string {
+    let over = dir_of(path)
+    if over.is_empty() { "/" } else { over }
+}
+
+/// Whether what stands at the whole path `path` was laid by neither root nor this user in a directory anyone may write, as `/tmp` is,
+/// or cannot be read there: what is looked for beside a thing, and was never named, is not to be taken from there. In any other
+/// directory it is the directory's owner who let it be laid.
+export fn laid_by_a_stranger(path: string) -> bool {
+    let folder = real_path(folder_of(path)) ?? "/"
+    if folder == "/" || !open_to_all(folder) { return false }
+    let at = open_beneath(folder, file_name(path)) catch { return true }
+    defer at.close()
+    !owned_by_us(avra_io_fd_access(at.fd), this_user())
+}
+
+/// Whether the directory at the real path `folder` is one anyone may write. Of one this user may not read, it is whether
+/// this user may write it, since whoever may write any may: a drop folder is one.
+fn open_to_all(folder: string) -> bool {
+    let dir = open_beneath(folder_of(folder), file_name(folder)) catch { return access(folder, W_OK) == 0 }
+    defer dir.close()
+    avra_io_fd_access(dir.fd) & WRITTEN_BY_ALL != 0
+}
+
 /// Whether what the host tells of a file, its owner above its mode, leaves the writing of it to root and the user `me`: by its
 /// mode, or by a bit of `but`. Where the host told nothing, it does not.
 fn access_is_ours(access: int, me: int, but: int) -> bool {
+    owned_by_us(access, me) && (access & WRITTEN_BY_OTHERS == 0 || access & but != 0)
+}
+
+/// Whether the file the host tells `access` of is root's or the user `me`'s.
+fn owned_by_us(access: int, me: int) -> bool {
     let owner = access >> MODE_BITS
-    (owner == 0 || owner == me) && (access & WRITTEN_BY_OTHERS == 0 || access & but != 0)
+    owner == 0 || owner == me
 }
 
 /// How many bits of what the host tells of a file are its mode.
@@ -34,6 +68,9 @@ const MODE_BITS: int = 16
 
 /// The bits by which a file's group, or anyone, may write it.
 const WRITTEN_BY_OTHERS: int = 18
+
+/// The bit by which anyone may write a file.
+const WRITTEN_BY_ALL: int = 2
 
 /// The bit of a directory by which nobody replaces a file of another's in it.
 const STICKY_BIT: int = 512
