@@ -53,7 +53,7 @@ use features.annotations.recipes.{
     refusal_lines,
 }
 use features.annotations.refused.{AvraProblem, AvraVoicedAt}
-use features.annotations.tool_answer.{AvraToolAnswer, tool_answer}
+use features.annotations.tool_answer.{AvraToolAnswer, call_number, tool_answer}
 use features.annotations.type_reach.{AvraTypeNode, AvraTypePlace, AvraTypeReach}
 use features.annotations.types_named.{named_types, seat_types}
 use features.annotations.declared_names.{AvraTypeReach as DeclaredReach}
@@ -472,8 +472,8 @@ impl AvraGeneratorAsk {
         }
     }
 
-    /// Whether `made` is no answer to keep: a fault of the run, or a refusal of the one tool every const shares, which may be another's.
-    fn passing(made: AvraGenerated) -> bool { made.stopped() || self.lift != null && made is .Failed(_) }
+    /// Whether `made` is no answer to keep: a fault of the run, a refusal of the one tool every const shares, which may be another's, or one of another ask.
+    fn passing(made: AvraGenerated) -> bool { made.stopped() || self.lift != null && made is .Failed(_) || !self.answered_by(made) }
 
     /// What a reader calls it by: a generator as its annotation is written, a const by its name.
     fn called() -> string { if self.lift == null { "@${self.name}" } else { self.name } }
@@ -606,8 +606,8 @@ export fn answered_together(asks: List<AvraGeneratorAsk>) {
     if open.is_empty() { return }
     let held = ctx.generating!.held(known)
     for run in runs_of(open) {
-        let made = (ctx.generating!.run)(run, held)
-        for i, a in run { a.settled(made.get(i) ?? unasking(AvraGenerated.Stopped(unanswered(i, run.length)))) }
+        let made = ctx.generating!.answers(run, held)
+        for i, a in run { a.settled(made[i]) }
     }
     (ctx.generating!.settled)()
 }
@@ -1419,9 +1419,9 @@ export const TOOL_ASKED: string = "asked"
 /// working it out asked for a declaration, a stop of it none of the tool's.
 fn lift_read(l: AvraLift, named: string, local: string) -> string {
     let read = if l.asks {
-        "    match contained(() -> ${local}) { .Ok(_) or .Err(_) -> {} }\n    .Ok(Unwoven.Text(Woven { text: \"\" }))\n"
+        "    match contained(() -> ${local}) { .Ok(_) or .Err(_) -> {} }\n    .Ok(Unwoven.Text(Woven { text: literal_headed(${quoted(l.head())}, \"\") }))\n"
     } else {
-        "    let settled = ${local}\n    .Ok(Unwoven.Text(Woven { text: literal_headed(${quoted(l.print)}, ${l.root}) }))\n"
+        "    let settled = ${local}\n    .Ok(Unwoven.Text(Woven { text: literal_headed(${quoted(l.head())}, ${l.root}) }))\n"
     }
     "fn ${named}(ask: Asked) -> ${ANSWERED} {\n    let _ = given(ask, [${l.apart.map(quoted).join(", ")}])\n${read}}"
 }
@@ -1478,9 +1478,9 @@ fn placed_by(texts: List<string>) -> Map<string, int> {
 /// call of them answers it.
 fn ask_worded(ask: AvraAskValues?, calls: List<string>, f: AvraToolAnswer, places: AvraHandedPlaces) -> string? {
     let a? = ask else { return null }
-    let at? = calls.find_index(it == a.call) else { return null }
+    if !calls.contains(a.call) { return null }
     let hands = a.hands
-    "Ask { call: ${at}, ${if a.args.is_empty() { "" } else { "args: [${a.args.join(", ")}], " }}file: ${quoted(a.file)}, site: ${hands.site}, types: [${hands.types.map((t) -> "${places.types.get(t.literal)!}").join(", ")}], keys: [${hands.keys.join(", ")}], fns: [${hands.fns.map((g) -> "${places.fns.get(g)!}").join(", ")}], made: ${quoted(f.made)}, refused: ${quoted(f.refused)} }"
+    "Ask { call: ${call_number(a.call)}, ${if a.args.is_empty() { "" } else { "args: [${a.args.join(", ")}], " }}file: ${quoted(a.file)}, site: ${hands.site}, types: [${hands.types.map((t) -> "${places.types.get(t.literal)!}").join(", ")}], keys: [${hands.keys.join(", ")}], fns: [${hands.fns.map((g) -> "${places.fns.get(g)!}").join(", ")}], made: ${quoted(f.made)}, refused: ${quoted(f.refused)} }"
 }
 
 /// One way a tool calls a generator: the generator, how it is called and answers, what its first seat takes, and the
@@ -1685,7 +1685,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
         "",
         calls.map(it.as_fn()).join("\n\n"),
         "",
-        "fn made(ask: Asked, calls: List<fn(Asked) -> ${ANSWERED}>) -> ${ANSWERED} {",
+        "fn made(ask: Asked, calls: Map<int, fn(Asked) -> ${ANSWERED}>) -> ${ANSWERED} {",
         "    let call? = calls.get(ask.call) else {",
         "        avra_trap(\"this tool holds no call \${ask.call}\")",
         "        return .Err([])",
@@ -1695,7 +1695,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
         "",
         TOOL_ANSWERED,
         "",
-        "fn ${TOOL_ASKED}(at: string, calls: List<fn(Asked) -> ${ANSWERED}>, _codes: List<string?>) {",
+        "fn ${TOOL_ASKED}(at: string, calls: Map<int, fn(Asked) -> ${ANSWERED}>, _codes: List<string?>) {",
         "    let written = read_text(at) catch e -> {",
         "        avra_trap(e.describe().message)",
         "        \"\"",
@@ -1710,7 +1710,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
         "    }",
         "}",
         "",
-        "${TOOL_ASKED}(env(\"${TOOL_ASKS}\")!, [${named.join(", ")}], [${named.concat([TOOL_ASKED]).map((n) -> "code_hash(${n})").join(", ")}])",
+        "${TOOL_ASKED}(env(\"${TOOL_ASKS}\")!, {${calls.map((c) -> "${call_number(c.shown())}: ${c.local()}").join(", ")}}, [${named.concat([TOOL_ASKED]).map((n) -> "code_hash(${n})").join(", ")}])",
         "",
     ].join("\n")
 }
