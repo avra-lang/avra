@@ -18,13 +18,14 @@ use runs.second_copy.{copies_judged}
 use runs.switched.{SWITCHED_LEAST, SWITCHED_TURNS}
 use runs.workload.{WispPath}
 
-/// A stand-in for a compiler: it says beside its store what it was asked, how many of the files the edits are made in hold an edit, and
+/// A stand-in for a compiler: it says beside its store what it was asked and of what, how many of the files the edits are made in hold an edit, and
 /// how long each is. The graph of its store is just laid once it built an edit.
 const STAND_IN: string = """#!/bin/sh
 [ "$1" = --collect ] && exit 0
 case "$1" in */*) set -- built "$1"; l=4400; [ -f $AVRA_MACHINE_STORE_DIR.laid ] && l=4; echo "the graph begun from: ab, $l places learned since it was laid; kept now: cd" >&2 ;; esac
 t=$(echo $2 | sed "s,/packages/[^/]*$,,"); n=0; for f in $(cat $t/edited); do cmp -s $t/$f $t.stood/$f || n=$((n+1)); done; [ $n -gt 0 ] && touch $AVRA_MACHINE_STORE_DIR.laid
-cd $t && wc -c $(cat edited) >>$AVRA_MACHINE_STORE_DIR.long; echo $1 $n >>$AVRA_MACHINE_STORE_DIR.said; echo $n >$AVRA_MACHINE_STORE_DIR/left
+echo "$1 $2" >>$AVRA_MACHINE_STORE_DIR.asked
+cd $t && wc -c $(cat edited) </dev/null >>$AVRA_MACHINE_STORE_DIR.long; echo $1 $n >>$AVRA_MACHINE_STORE_DIR.said; echo $n >$AVRA_MACHINE_STORE_DIR/left
 """
 
 /// Every place the table edits.
@@ -367,13 +368,39 @@ spec "a small edit checked in the compiler's library" {
             "${all}\n${all}\nfalse",
         )
     }
+    then "reads its own commit's sources where the before makes it, and the tree here where the after does" {
+        let at = bench("library-own")
+        library_was(at)
+        let both = laid(at) with { change: WispChange { before: joined_path(at, "was"), after: joined_path(at, "after") } }
+        let why = if both.library_checks() is .Err(e) { e } else { "" }
+        let asked = (s: string) -> (text_at(joined_path(at, "${s}.store.library.asked")) ?? "nothing")
+            .trim()
+            .split("\n")
+            .distinct()
+            .join(", ")
+        same(
+            "${why}${asked("before")}; ${asked("after")}; ${text_at(joined_path(at, "was/${LIBRARY_FILE}")) == LIBRARY_WAS}",
+            "check ${at}/before.library/packages/std-avra; check ${at}/after/packages/std-avra; true",
+        )
+    }
 }
+
+/// The library before the change, as its commit has it in the bench at `at`.
+fn library_was(at: WispPath) {
+    write_file(joined_path(at, "was/${LIBRARY_FILE}"), LIBRARY_WAS)
+    write_file(joined_path(at, "was/runtime/held.c"), "")
+}
+
+/// The file the library's edits are made in, and what it held before the change.
+const LIBRARY_FILE: WispPath = LIBRARY_PLACES[0].file
+const LIBRARY_WAS: string = "${LIBRARY_PLACES[0].after}\n"
 
 /// What the checks of a small edit in the library come to where `side`'s compiler `says` what it refuses, `counted` of them, of a landing that
 /// wrote `src/new.av` of two packages and left `src/old.av` as it was: nothing, or the first line of why there are none.
 fn refusing(name: string, side: string, says: List<string>, counted: int?) -> string {
     let at = bench(name)
     for of in ["was", "now"] { write_file(joined_path(at, "${of}/packages/std-avra/src/old.av"), "fn old() {}\n") }
+    library_was(at)
     write_file(joined_path(at, "now/packages/std-avra/src/new.av"), "fn new() {}\n")
     for of in ["was", "now"] { write_file(joined_path(at, "${of}/packages/std-lints/src/old.av"), "lint old {}\n") }
     write_file(joined_path(at, "now/packages/std-lints/src/new.av"), "lint new {}\n")
