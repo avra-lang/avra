@@ -1,0 +1,288 @@
+//! @std.csv — read and write CSV, the table a spreadsheet exports: a row a line, its fields a comma apart.
+//!
+//! ```avra answers ada is 36
+//! use @std.csv.{parse_csv}
+//!
+//! for row in parse_csv("ada,36\n") catch _ -> [] { println("${row[0]} is ${row[1]}") }
+//! ```
+//!
+//! `open_csv` reads a file a row at a time, however large. A header is the first row. A field in quotes may hold a comma, a line break,
+//! or a quote, written twice. A blank line is no row, a byte order mark (BOM) at the start is no text, and every row is as long as
+//! the first.
+use @std.errors.{Error, ErrorInfo, info}
+use @std.io.{IoError, Opened, open_file}
+use @std.text.{admits, bytes_builder, from_codepoint}
+
+extern fn avra_trap(message: string)
+
+/// Why CSV was not read, and the line the row begins at, counted from 1.
+export enum CsvError {
+    File(cause: IoError)
+    Length(line: int, found: int, wanted: int)
+    Unclosed(line: int)
+    AfterQuote(line: int)
+    NotText(line: int)
+}
+
+impl Error for CsvError {
+    fn describe() -> ErrorInfo {
+        match self {
+            .File(cause) -> cause.describe(),
+            .Length(line, found, wanted) -> info(
+                "csv.length",
+                "line ${line}: a row of length ${found}, where the first is of length ${wanted}",
+            ),
+            .Unclosed(line) -> info("csv.unclosed", "line ${line}: a quote in this row is never closed"),
+            .AfterQuote(line) -> info(
+                "csv.after_quote",
+                "line ${line}: a closing quote ends its field, and more of the field follows it; a quote within quotes is written twice",
+            ),
+            .NotText(line) -> info("csv.not_text", "line ${line}: this is not UTF-8"),
+        }
+    }
+}
+
+const NEWLINE: int = 10
+const RETURN: int = 13
+const QUOTE: int = 34
+const TWICE: string = "\"\""
+const LINE_END: Bytes = "\n".bytes()
+
+/// How many octets of a file are asked for at a time.
+const PART: int = 262144
+
+/// The octets that stand before a line's end, and before a quote.
+const UNBROKEN: Bytes = admits((c) -> c != 10)
+const UNQUOTED: Bytes = admits((c) -> c != 34)
+
+/// Parse CSV text: its rows, each a list of its fields. TSV is read with `separator: "\t"`.
+export fn parse_csv(text: string, separator: string = ",") -> Result<List<List<string>>, CsvError> {
+    let reader = csv_reader(null, separator)
+    reader.laid(text)
+    mut rows: List<List<string>> = []
+    while true {
+        let row? = reader.next()? else { break }
+        rows.push(row)
+    }
+    .Ok(rows)
+}
+
+/// Read a large CSV file row by row, never whole in memory: `next` answers its rows. Close it with `close`.
+///
+/// ```avra
+/// use @std.csv.{CsvError, open_csv}
+///
+/// fn rows_in(path: string) -> Result<int, CsvError> {
+///     let file = open_csv(path)?
+///     defer file.close()
+///     mut rows = 0
+///     while file.next()? != null { rows = rows + 1 }
+///     .Ok(rows)
+/// }
+///
+/// println(match rows_in("big.csv") { .Ok(n) -> "${n}", .Err(e) -> e.describe().message })
+/// ```
+export fn open_csv(path: string, separator: string = ",") -> Result<CsvReader, CsvError> {
+    let file = open_file(path) catch e -> { fail CsvError.File(e) }
+    .Ok(csv_reader(file, separator))
+}
+
+/// Write CSV: the rows as text, a line each, a field in quotes where it has to be. `write_text` puts it in a file.
+export fn csv_text(rows: List<List<string>>, separator: string = ",") -> string {
+    let _ = separating(separator)
+    rows
+        .map(
+            (row) -> "${row.map((f) -> field_written(f, row.length == 1, separator)).join(separator)}\n",
+        )
+        .join("")
+}
+
+/// The field `f` as a row holds it. An empty one that is `alone` in its row stands in quotes, since a blank line is no row.
+fn field_written(f: string, alone: bool, separator: string) -> string {
+    let quoted = [separator, "\"", "\n", "\r"].any((mark) -> f.contains(mark)) ||
+        alone && f.is_empty()
+    if quoted { "\"${f.replace("\"", TWICE)}\"" } else { f }
+}
+
+/// The octet `separator` is; one that could not part two fields stops the program.
+fn separating(separator: string) -> int {
+    if separator.length != 1 || ["\"", "\n", "\r"].contains(separator) {
+        avra_trap("a CSV separator is one ASCII character, no quote and no line's end")
+    }
+    separator.char_code()
+}
+
+/// The rows not read yet, one by one with `next`. `octets` are whole lines, the same as `text`, read as far as `at`, where the line `line` begins;
+/// `rest` is what was read of the file after them.
+export type CsvReader = {
+    file: Opened?,
+    separator: int,
+    plain: Bytes,
+    octets: Cell<Bytes>,
+    text: Cell<string>,
+    rest: Cell<Bytes>,
+    at: Cell<int>,
+    line: Cell<int>,
+    length: Cell<int?>,
+    begun: Cell<bool>,
+    ended: Cell<bool>,
+}
+
+fn csv_reader(file: Opened?, separator: string) -> CsvReader {
+    let parting = separating(separator)
+    CsvReader {
+        file: file,
+        separator: parting,
+        plain: admits((c) -> c != parting && c != NEWLINE),
+        octets: Cell.new("".bytes()),
+        text: Cell.new(""),
+        rest: Cell.new("".bytes()),
+        at: Cell.new(0),
+        line: Cell.new(1),
+        length: Cell.new(null),
+        begun: Cell.new(false),
+        ended: Cell.new(file == null),
+    }
+}
+
+impl CsvReader {
+    /// The next row, its fields as text; null after the last. Asked again after a refusal, it refuses again.
+    fn next() -> Result<List<string>?, CsvError> {
+        while true {
+            let octets = self.octets.get()
+            let from = self.blanks_passed(octets)
+            if from < octets.length {
+                let row = self.row(octets, from)?
+                if row != null { return .Ok(row) }
+            }
+            if !self.filled()? {
+                if from < octets.length { fail CsvError.Unclosed(self.line.get()) }
+                break
+            }
+        }
+        .Ok(null)
+    }
+
+    /// Close the file.
+    fn close() { self.file?.close() }
+
+    /// Where the next line that is not blank begins.
+    fn blanks_passed(octets: Bytes) -> int {
+        mut at = self.at.get()
+        while at < octets.length {
+            let end = if octets.at(at) == RETURN { at + 1 } else { at }
+            if end < octets.length && octets.at(end) != NEWLINE { break }
+            at = if end < octets.length { end + 1 } else { end }
+            self.passed(at, 1)
+        }
+        at
+    }
+
+    /// All before `at` is read, `lines` more lines of it.
+    fn passed(at: int, lines: int) {
+        self.at.set(at)
+        self.line.set(self.line.get() + lines)
+    }
+
+    /// The row that begins at `from`, read; null where a field's closing quote is not among what is held.
+    fn row(octets: Bytes, from: int) -> Result<List<string>?, CsvError> {
+        let text = self.text.get()
+        mut fields: List<string> = []
+        mut at = from
+        mut lines = 1
+        mut more = true
+        while more {
+            mut end = 0
+            if at < octets.length && octets.at(at) == QUOTE {
+                let first = octets.run(at + 1, UNQUOTED)
+                let shut = quote_shut(octets, first)
+                if shut < 0 { return .Ok(null) }
+                let held = text.substring(at + 1, shut)
+                fields.push(if shut > first { held.replace(TWICE, "\"") } else { held })
+                lines = lines + breaks_in(octets, at + 1, shut)
+                end = self.after_quote(octets, shut + 1)
+                if end < 0 { fail CsvError.AfterQuote(self.line.get()) }
+            } else {
+                end = octets.run(at, self.plain)
+                fields.push(text.substring(at, unreturned(octets, at, end)))
+            }
+            more = end < octets.length && octets.at(end) == self.separator
+            at = end + 1
+        }
+        let wanted = self.length.get() ?? fields.length
+        if fields.length != wanted { fail CsvError.Length(self.line.get(), fields.length, wanted) }
+        self.length.set(wanted)
+        self.passed(if at < octets.length { at } else { octets.length }, lines)
+        .Ok(fields)
+    }
+
+    /// Where the separator or the line's end stands that follows a closing quote, looked for at `at`; -1 where neither does.
+    fn after_quote(octets: Bytes, at: int) -> int {
+        if at == octets.length || octets.at(at) == self.separator { return at }
+        let end = if octets.at(at) == RETURN { at + 1 } else { at }
+        if end == octets.length || octets.at(end) == NEWLINE { end } else { -1 }
+    }
+
+    /// More of the file is held, after what of it is not read yet; false where there is no more. As much again is read as was held in
+    /// vain, so a row of any length is gone over about twice.
+    fn filled() -> Result<bool, CsvError> {
+        let file? = self.file else { return .Ok(false) }
+        if self.ended.get() { return .Ok(false) }
+        let octets = self.octets.get()
+        let unread = octets.length - self.at.get() + self.rest.get().length
+        let held = bytes_builder(unread + PART)
+        held.run(octets.slice(self.at.get(), octets.length))
+        held.run(self.rest.get())
+        while true {
+            let part = file.next(PART) catch e -> { fail CsvError.File(e) }
+            held.run(part)
+            self.ended.set(part.is_empty())
+            if part.is_empty() || held.length() >= unread * 2 { break }
+        }
+        let whole = held.built(0)
+        let cut = if self.ended.get() { whole.length } else { whole.run_back(whole.length, UNBROKEN) }
+        self.laid("")
+        self.rest.set(whole)
+        let lines = whole.slice(0, cut)
+        let text? = lines.text() else {
+            self.ended.set(false)
+            fail CsvError.NotText(self.line.get() + breaks_in(lines, 0, lines.text_prefix().length))
+        }
+        self.laid(text)
+        self.rest.set(whole.slice(cut, whole.length))
+        .Ok(true)
+    }
+
+    /// `text` is held to be read next. A byte order mark at the file's start is none of it.
+    fn laid(text: string) {
+        let said = if self.begun.get() { text } else { text.strip_prefix(from_codepoint(65279)) ?? text }
+        if !text.is_empty() { self.begun.set(true) }
+        self.text.set(said)
+        self.octets.set(said.bytes())
+        self.at.set(0)
+    }
+}
+
+/// Where the quote stands that closes a field, its first quote being at `first`; -1 where none does.
+fn quote_shut(octets: Bytes, first: int) -> int {
+    mut at = first
+    while at + 1 < octets.length && octets.at(at + 1) == QUOTE { at = octets.run(at + 2, UNQUOTED) }
+    if at < octets.length { at } else { -1 }
+}
+
+/// How many lines end between `from` and `until`.
+fn breaks_in(octets: Bytes, from: int, until: int) -> int {
+    mut breaks = 0
+    mut at = octets.index_in(LINE_END, from, until)
+    while at >= 0 {
+        breaks = breaks + 1
+        at = octets.index_in(LINE_END, at + 1, until)
+    }
+    breaks
+}
+
+/// Where the text of the field from `at` to `end` ends: before the return its line may end with.
+fn unreturned(octets: Bytes, at: int, end: int) -> int {
+    let last = end == octets.length || octets.at(end) == NEWLINE
+    if last && end > at && octets.at(end - 1) == RETURN { end - 1 } else { end }
+}

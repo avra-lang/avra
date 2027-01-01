@@ -2,7 +2,7 @@
 //! record its type argument names, its cells the header's fields in the header's order. The list stands in the table's
 //! place, so a table is typed and lowered as the list and the records it spells, and nothing else — each record standing
 //! where its row stands, and each value where its cell does.
-use @std.syntax.{SyntaxFill, SyntaxKind, SyntaxTree}
+use @std.syntax.{SyntaxFill, SyntaxKind, SyntaxSpan, SyntaxTree}
 use avra.{
     AVRA,
     parse_avra_rule_id_primary,
@@ -17,6 +17,10 @@ export type AvraUnevenRow = { row: int, cells: int, fields: int }
 /// A run of the text a table is read as, and the entry of the table it stands for.
 type AvraStanding = { from: int, to: int, at: int }
 
+/// A row of the text a table is read as, and what each of its cells and the names before them stand for: the runs of a row
+/// apart and in order, as rows are.
+type AvraRowStanding = { row: AvraStanding, cells: List<AvraStanding> }
+
 /// The list the table `e` of `t` means — `rule` the rule a table is, `parse_avra_rule_id_table_` — parsed where the table
 /// stands, each entry of it standing for the row or the cell it was written from; none where `e` is no table, holds no
 /// row below its header — it stands as the empty list of what it names — or a row holds other than one cell for each
@@ -28,34 +32,54 @@ export fn tabled_at(t: SyntaxTree, e: int, rule: SyntaxKind) -> SyntaxFill? {
     let header = t.nodes_in(rows[0])
     let record = t.text_of(named)
     mut text = "(["
-    mut standing: List<AvraStanding> = []
+    mut standing: List<AvraRowStanding> = []
     for k, r in rows.drop(1) {
         if k > 0 { text = text + ", " }
         let from = text.length
         text = text + "${record} { "
+        mut cells: List<AvraStanding> = []
         for i, c in t.nodes_in(r) {
             if i > 0 { text = text + ", " }
-            text = text + standing_at(text.length, t.text_of(header[i]), header[i], standing) + ": "
-            text = text + standing_at(text.length, t.text_of(c), c, standing)
+            text = text + standing_at(text.length, t.text_of(header[i]), header[i], cells) + ": "
+            text = text + standing_at(text.length, t.text_of(c), c, cells)
         }
         text = text + " }"
-        standing.push(AvraStanding { from: from, to: text.length, at: r })
+        standing.push(
+            AvraRowStanding {
+                row: AvraStanding { from: from, to: text.length, at: r },
+                cells: cells,
+            },
+        )
     }
     let tree = AVRA.parsed_as(text + "])", parse_avra_rule_id_primary)
     SyntaxFill { tree: tree, stands_for: [stood_for(tree, i, standing) for i in 0..tree.count()] }
 }
 
-/// `text`, written at `from` of the text a table is read as, filed in `standing` as standing for the entry `at`.
-fn standing_at(from: int, text: string, at: int, mut standing: List<AvraStanding>) -> string {
-    standing.push(AvraStanding { from: from, to: from + text.length, at: at })
+/// `text`, written at `from` of the text a table is read as, filed in `cells` as standing for the entry `at`.
+fn standing_at(from: int, text: string, at: int, mut cells: List<AvraStanding>) -> string {
+    cells.push(AvraStanding { from: from, to: from + text.length, at: at })
     text
 }
 
-/// The entry of a table the entry `i` of `tree`, the text the table is read as, stands for: the innermost run of
-/// `standing` holding it; -1 for the table itself.
-fn stood_for(tree: SyntaxTree, i: int, standing: List<AvraStanding>) -> int {
+/// The entry of a table the entry `i` of `tree`, the text the table is read as, stands for: the cell of `standing` that
+/// holds it, else the row; -1 for the table itself.
+fn stood_for(tree: SyntaxTree, i: int, standing: List<AvraRowStanding>) -> int {
     let s? = tree.span_of(i) else { return -1 }
-    standing.filter((x) -> x.from <= s.from && s.to <= x.to).min_by((x) -> x.to - x.from)?.at ?? -1
+    let k? = holding(standing.length, (k) -> standing[k].row, s) else { return -1 }
+    let row = standing[k]
+    let c? = holding(row.cells.length, (c) -> row.cells[c], s) else { return row.row.at }
+    row.cells[c].at
+}
+
+/// Which of `n` runs, apart and in order, holds the span `s`, found by halving; none where none does.
+fn holding(n: int, run: fn(int) -> AvraStanding, s: SyntaxSpan) -> int? {
+    mut low = 0
+    mut high = n
+    while low < high {
+        let mid = low + high >> 1
+        if run(mid).to < s.to { low = mid + 1 } else { high = mid }
+    }
+    if low < n && run(low).from <= s.from { low } else { null }
 }
 
 /// Each row of a table of `t` that holds other than one cell for each field its header names.

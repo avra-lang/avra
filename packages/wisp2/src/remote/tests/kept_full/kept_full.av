@@ -1,0 +1,69 @@
+//! proves: two clients that work at once start every missing runner of the pool, each once, leave one whose run is in flight alone, and
+//! ask for a refused one no second time soon. The child is this program again, over a repository and with a gh of the case's own.
+use @std.io.{cleared, env, make_dirs, read_text}
+use @std.process.{cmd, inherited, this_program}
+use @std.time.{ms, now_ns, sleep}
+use commands.children.{bounded}
+use commands.steps.{printed, run_of}
+use remote.pool.{POOL}
+use remote.pool_grown.{pool_kept}
+
+/// Tells a child to work.
+const WORKS = "KEPT_FULL_WORKS"
+
+/// An origin with the start's branch, where p1 stands, that refuses p9 and writes down each name it is asked for; a tree of it; and a gh
+/// that has p7's run in progress.
+const LAID = "set -e; mkdir -p home bin; git init -q --bare origin.git; git init -q repo; git -C repo remote add origin \"\$PWD/origin.git\"; c=\$(git -C origin.git -c user.name=a -c user.email=a commit-tree \$(git -C origin.git hash-object -t tree -w /dev/null) -m x); git -C origin.git update-ref refs/heads/warm-runner \$c; git -C origin.git update-ref refs/heads/warm/p1 \$c; printf '%s\\n' '#!/bin/sh' \"echo \\\"\\\$1\\\" >> '\$PWD/asked'\" 'case \"\$1\" in */p9) exit 1;; esac' > origin.git/hooks/update; printf '%s\\n' '#!/bin/sh' 'case \"\$*\" in *status=in_progress*) printf \"7\\\\twarm/p7\\\\tin_progress\\\\t1000\\\\n\";; esac' > bin/gh; chmod +x bin/gh origin.git/hooks/update"
+
+/// This program run as a client that works in the case at `at`.
+fn worked(at: string) -> string {
+    let over = inherited()
+        .with_var(WORKS, "yes")
+        .with_var("HOME", "${at}/home")
+        .with_var("PWD", "${at}/repo")
+        .with_var("PATH", "${at}/bin:${env("PATH") ?? ""}")
+    let o = bounded(cmd(this_program(), []) with { env: over, cwd: "${at}/repo" }) catch e -> { return e.describe().message }
+    o.out.stdout.trim()
+}
+
+fn told() -> Result<string, string> {
+    let at = "${env("PWD") ?? "."}/build/kept_full_bench/${now_ns()}"
+    defer cleared(at)
+    let _ = make_dirs(at) catch e -> { fail e.describe().message }
+    let _ = printed(
+        run_of("sh", ["-c", LAID])? with { env: inherited().with_var("PWD", at), cwd: at },
+    )?
+    let two = [spawn worked(at) for _i in 0..2]
+    let did = [t.await for t in two].concat([worked(at)])
+    let asked = (read_text("${at}/asked") catch e -> { fail e.describe().message })
+        .trim()
+        .split("\n")
+    let stand = printed(
+        run_of(
+            "git",
+            ["-C", "${at}/origin.git", "for-each-ref", "--format=%(refname)", "refs/heads/warm"],
+        )?,
+    )?.trim()
+        .split("\n")
+    let lacks = [n.of for n in POOL if !stand.contains("refs/heads/warm/${n.of}")]
+    .Ok(
+        [
+            "the work: ${did.join(", ")}",
+            "asked for: ${asked.length}, ${asked.length - asked.distinct().length} of them twice",
+            "standing: ${stand.length} of ${POOL.length}, not ${lacks.join(" ")}",
+        ].join("\n"),
+    )
+}
+
+if env(WORKS) != null {
+    println(
+        pool_kept(
+            () -> {
+                sleep(ms(1500))
+                "done"
+            },
+        ),
+    )
+} else {
+    println(told() catch why -> why)
+}

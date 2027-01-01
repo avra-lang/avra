@@ -1,25 +1,33 @@
-//! THE CLOCKS OF ONE EDIT READ IN TURNS: the before first in one, the after first in the next, so what only one of them says is the machine's.
+//! WHAT MOVES BY ITSELF IS NEVER JUDGED BY ONE READING: a row of it past its limit is read again before it holds anything, and holds where
+//! that one says so too. The clocks of one edit are read in turns, the before first in one, the after first in the next, so what only one of
+//! them says is the machine's; what a build from nothing held is read by another such build.
 use measure.limit.{MeasureJudged}
 
-/// Whether another turn may say otherwise of `r`: of a clock, and of what was worked again to the answer it had, which a compiler
-/// whose code moved does the first time it is asked and never again.
-export fn by_turns(r: MeasureJudged) -> bool { !r.is_settled() || r.reading.seat.of == .SameAgain }
+/// Whether another turn may say otherwise of `r`: of a clock, of what was worked again to the answer it had, which a compiler
+/// whose code moved does the first time it is asked and never again, and of what a build held at one moment.
+export fn by_turns(r: MeasureJudged) -> bool { !r.is_settled() || r.reading.seat.of == .SameAgain || is_held_once(r) }
+
+/// Whether `r` is of what a build held alive at its most, and was read.
+fn is_held_once(r: MeasureJudged) -> bool {
+    r.unmatched == null &&
+        (r.reading.seat.of == .HeldCeiling || r.reading.seat.of == .HeldLineCeiling)
+}
 
 /// The row `r` of a test built the before first, beside those of `next`, another built the after first: a clock that is past its limit
-/// in the one and not in the other is the machine's, and the one within its limit stands. Past it in both, it says both. A count worked
-/// again in the first alone is told with both and held to nothing.
+/// in the one and not in the other is the machine's, and the one within its limit stands, which says the first. Past it in both, it says both. A
+/// count worked again in the first alone is told with both and held to nothing.
 export fn in_turns(r: MeasureJudged, next: List<MeasureJudged>) -> MeasureJudged {
     if !by_turns(r) || r.held() { return r }
     let second? = next.find((n) -> n.row() == r.row()) else { return r }
     when {
         !second.held() -> r.read_twice(second)
-        r.is_settled() -> r.read_twice(second) with { limit: .Shown }
-        _ -> second
+        r.reading.seat.of == .SameAgain -> r.read_twice(second) with { limit: .Shown }
+        _ -> second.passed_after(r)
     }
 }
 
 /// The rows of a first turn, each clock past its limit beside the same row of the `later` turns, one after another as `in_turns` does it, where
-/// both sides did the very work there that they did in the first.
+/// both sides did the very work there that they did in the first; what a build held says of no work.
 export fn by_later_turns(rows: List<MeasureJudged>, later: List<List<MeasureJudged>>) -> List<
     MeasureJudged,
 > {
@@ -27,7 +35,22 @@ export fn by_later_turns(rows: List<MeasureJudged>, later: List<List<MeasureJudg
         r,
         (at: MeasureJudged, next: List<MeasureJudged>) -> in_turns(
             at,
-            next.filter((n) -> n.reading.seat.what == r.reading.seat.what),
+            next.filter(
+                (n) -> n.reading.seat.what == r.reading.seat.what || r.reading.seat.of == .OwnMemory,
+            ),
         ),
     ) for r in rows]
+}
+
+/// The clock `r` of a first turn by the `later` turns, which decide: the middle of its own readings there, the nearest to their limits first, is
+/// past its limit or it is not. Each row has its own middle, since the build that took the middle time of all may hold an odd reading of one part.
+export fn by_middle_turn(r: MeasureJudged, later: List<List<MeasureJudged>>) -> MeasureJudged {
+    let read = [n for rows in later for n in rows.filter((n) -> n.row() == r.row()).take(1)]
+    if read.is_empty() { return r }
+    let middle = read.sorted_by_key((n) -> if n.held() { 0 } else { n.taken() + 1 })[read.length / 2]
+    when {
+        middle.held() -> if r.held() { r } else { middle.passed_after(r) }
+        r.held() -> middle.saying("read first", r)
+        _ -> r.read_twice(middle)
+    }
 }

@@ -1,0 +1,72 @@
+// The entry around an entry, found past whole blocks: the same one a look through every entry after it finds.
+use @std.test.{same}
+use pattern.{run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+use green.{SyntaxTree}
+use holders.{BLOCK_BITS}
+use numbers.{ERROR_KIND}
+use tokens.{cell}
+
+syntax Nested {
+    start: item
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("ab", "ab") }
+    rule item { shape: shape { word | group } }
+    rule group { shape: shape { "(" item* ")" } }
+}
+
+/// The entry around `e` by the look through every entry after it.
+fn looked(t: SyntaxTree, e: int) -> int? { (e + 1..t.count()).find((j) -> j - t.size(j) < e) }
+
+/// How many entries `text` makes, and how many of them have a holder other than the look finds.
+fn unlike(text: string) -> string {
+    let t = Nested.compiled().parsed(text)
+    "${t.broken()} ${t.count() > 5000} ${[e for e in 0..t.count() if t.around(e) != looked(t, e)].length}"
+}
+
+fn times(text: string, n: int) -> string { [text for _i in 0..n].join("") }
+
+/// `t`, each entry between the block of `e` and the block of what holds it spoiled: one read answers that it holds `e`.
+fn spoiled(t: SyntaxTree, e: int, holder: int) -> SyntaxTree {
+    let block = (at: int) -> at >> BLOCK_BITS
+    t with { cells: [if block(j) > block(e) && block(j) < block(holder) { cell(ERROR_KIND, t.count()) } else { c } for j, c in t.cells] }
+}
+
+/// What holds the first item of a group of `n` things, before what stands between is spoiled and after, and how many entries
+/// were.
+fn past_spoiled(n: int) -> string {
+    let t = Nested.compiled().parsed("(${times("a (b) ", n)})")
+    let e = looked(t, 1)!
+    let holder = looked(t, e)!
+    let s = spoiled(t, e, holder)
+    "${looked(s, e)! == holder} ${s.around(e)! == holder} ${[1 for j, c in s.cells if c != t.cells[j]].length > 6 * n}"
+}
+
+spec "holders — the entry around an entry" {
+    then "is found over a wide node, past many blocks" { same(unlike("(${times("a (b) ", 1500)})"), "false true 0") }
+    then "is found over a deep one" { same(unlike("${times("(a ", 60)}${times("(b a) ", 900)}${times(") ", 60)}"), "false true 0") }
+    then "is found without a read of the entries between, but in its own block and its holder's" {
+        same("${past_spoiled(1500)} / ${past_spoiled(8000)}", "false true true / false true true")
+    }
+    then "is found in a small tree, and none is around its root" {
+        let t = Nested.compiled().parsed("(a)")
+        same(
+            "${t.starts.length} ${t.around(t.root()) ?? -1} ${t.around(t.root() - 1) ?? -1}",
+            "0 -1 ${t.root()}",
+        )
+    }
+    then "is the one a node holds alone exactly where that node holds one" {
+        let t = Nested.compiled().parsed("((a) ((a b)) ((a) b) () (b (a)))")
+        let nodes = [e for e in 0..t.count() if t.rule_of(e) != null]
+        let unlike = nodes.filter(
+            (e) -> t.only_node(e) != (if t.nodes_in(e).length == 1 { t.nodes_in(e).first() } else { null }),
+        )
+        same("${nodes.length > 10} ${unlike.length}", "true 0")
+    }
+    then "is found in a tree reparsed" {
+        let p = Nested.compiled()
+        let t = p.parsed("(${times("a (b) ", 400)})")
+        same("${t.laid(t.cells).starts == t.starts} ${t.starts.length}", "true 1")
+    }
+}

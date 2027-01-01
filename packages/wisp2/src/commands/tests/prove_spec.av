@@ -6,6 +6,7 @@ use @std.path.{joined_path}
 use @std.test.{same, write_file, must}
 use commands.prove.{AGREEMENTS, ProveRow, asked_for, proven}
 use commands.steps.{printed, run_of}
+use runs.edit.{COMPARED}
 use runs.workload.{WispWorkload}
 
 /// Where the stand-ins are written.
@@ -119,6 +120,10 @@ const SLOW: string = "sleep 0.3"
 
 /// What it made with no generator run it takes for what it makes with one.
 const TAKEN_FROM_TOOL: string = "was=\$store/\$(cksum <\$made.next | tr ' ' -); [ -n \"\$AVRA_IN_TOOL\" ] && echo >\$was; [ -z \"\$AVRA_IN_TOOL\" ] && [ -f \$was ] && echo bare >>\$made.next"
+/// It refuses the program where no generator runs, as one that calls what a generator makes is refused.
+const REFUSED_IN_TOOL: string = "[ -n \"\$AVRA_IN_TOOL\" ] && { echo \"a member is absent\" >&2; exit 1; }"
+/// It comes to no verdict where no generator runs.
+const BROKEN_IN_TOOL: string = "[ -n \"\$AVRA_IN_TOOL\" ] && { echo \"it broke\" >&2; exit 2; }"
 /// It writes a line today's source does not.
 const OLDER: string = "echo \"# an older one\" >>\$made.next"
 /// What it makes turns on what it is itself, so no two in a row are the same.
@@ -173,6 +178,12 @@ spec "the agreements, each shown its fault" {
                     "1 of 2 are not the same program\n      generated, library changed, no generator run first",
                 ) &&
             generated_came_to(NO_FAULT) == ""
+    }
+    then "a program refused where no generator runs is held to what it is with one, and a build that breaks there is told with its edit" {
+        let said = generated_came_to(BROKEN_IN_TOOL)
+        generated_came_to(REFUSED_IN_TOOL) == "" &&
+            said.contains("generated, library changed, no generator run first: ") &&
+            said.contains("it broke")
     }
     then "a compiler that kept an answer its question gives no more is found, though what it makes is the same" { compiler_came_to(NO_FAULT, WRONGLY_KEPT).contains("a question answers otherwise") }
     then "a compiler that makes itself at once holds" { compiler_came_to(NO_FAULT, NO_FAULT) == "" }
@@ -260,6 +271,16 @@ spec "the agreements, each shown its fault" {
 /// The rows `names` ask for; none where they are refused.
 fn asked(names: List<string>, commits: int = 0) -> List<ProveRow> { match asked_for(names, commits) { .Ok(rows) -> rows, .Err(_) -> [] } }
 
+/// How the edits of `row` are picked, by as few turns one after the other as could pick each once, and the one after those.
+fn turns_told(row: ProveRow) -> string {
+    let changes = [e for e in row.programs.changes() if row.edits.contains(e)]
+    let turns = (changes.length + COMPARED - 1) / COMPARED
+    let picked = [row.picking(t).picked for t in 0..turns + 1]
+    let same_again = [i for i, now in picked if i > 0 && now.all((e) -> picked[i - 1].contains(e))]
+    let never = [e.word() for e in changes if !picked.take(turns).any(it.contains(e))]
+    "${if same_again.is_empty() { "others each turn" } else { "the same twice in a row" }}, ${if never.is_empty() { "every one in turn" } else { "never: ${never.join(", ")}" }}"
+}
+
 spec "what is asked for" {
     then "with no word, every check but the compiler's own" {
         let rows = asked([])
@@ -279,14 +300,17 @@ spec "what is asked for" {
     }
     then "an edit asks for what is built after it alone" {
         let rows = asked(["warm", "field added", "library changed"])
-        rows.map(it.picked!.word()) == ["field added", "field added", "library changed", "field added"] &&
+        [e.word() for r in rows for e in r.picked] == ["field added", "field added", "library changed", "field added"] &&
             rows.all((r) -> r.edits.length == 2)
     }
-    then "one commit after another picks every edit in turn, and one commit always the same" {
-        let seen = [r.picked!.word() for c in 0..7 for r in asked(["warm"], c) if r.programs is .Scaled]
-        seen.distinct().length == 7 && asked(["warm"], 5) == asked(["warm"], 5)
+    then "one turn after another picks other edits, for every kind of program, until each was picked" {
+        same(
+            [turns_told(r) for r in AGREEMENTS if r.name == "warm"].distinct().join("; "),
+            "others each turn, every one in turn",
+        )
     }
-    then "where they are large, none is picked" { asked(["large"], 3).all((r) -> r.picked == null) }
+    then "the words of a check ask for the same edits again" { same(asked(["warm"], 12)[0].word(), "warm --turn 12") }
+    then "where they are large, none is picked" { asked(["large"], 3).all((r) -> r.picked.is_empty()) }
     then "a word no check has is refused, with those there are" {
         match asked_for(["warmth"], 0) {
             .Ok(_) -> false,

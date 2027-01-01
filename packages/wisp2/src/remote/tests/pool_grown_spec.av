@@ -1,0 +1,133 @@
+// The pool is kept full by whoever works: every missing name that is due is asked for at once, each with a wait of its own.
+use @std.io.{env, make_dirs, removed_tree}
+use @std.path.{joined_path}
+use @std.test.{must, same}
+use @std.time.{ms, sleep, wall_secs}
+use remote.github.{RemoteName, starts_told}
+use remote.placing.{ended_since}
+use remote.pool.{POOL}
+use remote.pool_grown.{
+    StartNote,
+    missing_runners,
+    noted_again,
+    pool_kept,
+    standing_first,
+    starts_due,
+    starts_taken,
+}
+use remote.runner.{Runner}
+use remote.wire.{RemoteLaneId}
+
+/// A runners' home of this spec's own.
+fn home(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/pool-grown-spec/${name}")
+    must(removed_tree(at))
+    must(make_dirs(at))
+    at
+}
+
+fn names(all: List<RemoteName>) -> string { all.map(it.of).join(" ") }
+
+fn named(all: string) -> List<RemoteName> { all.split(" ").map(RemoteName(it)) }
+
+spec "the runners that are missing" {
+    then "are all asked for at once, however many, and never one the pool has not" {
+        let missing = missing_runners(named("main p1 b7"))
+        same(
+            "${starts_taken(home("all"), missing).length} ${missing.length - POOL.length}",
+            "56 -2",
+        )
+    }
+    then "are asked for by one client of this machine, and not by the next" {
+        let at = home("two")
+        same(
+            "${names(starts_taken(at, named("p1 p2")))}, ${names(starts_taken(at, named("p1 p2 p3")))}",
+            "p1 p2, p3",
+        )
+    }
+}
+
+spec "a name asked for and missing still" {
+    then "waits alone, longer each time, up to a quarter of an hour" {
+        mut note: StartNote? = null
+        mut waits: List<int> = []
+        for _t in 0..6 {
+            note = noted_again(note, (note?.at_s ?? 0) + (note?.wait_s() ?? 0))
+            waits.push(note!.wait_s())
+        }
+        same(waits.map("${it}").join(" "), "60 120 240 480 960 960")
+    }
+    then "keeps no other from being asked for" {
+        let noted = (n: RemoteName) -> if n.of == "p1" { StartNote { at_s: 1000, times: 2 } } else { null }
+        same(
+            "${names(starts_due(named("p1 p2"), noted, 1119))}, ${names(starts_due(named("p1 p2"), noted, 1120))}",
+            "p2, p1 p2",
+        )
+    }
+    then "begins anew once a runner of it lived" {
+        same(
+            "${noted_again(StartNote { at_s: 1000, times: 4 }, 2799).times} ${noted_again(StartNote { at_s: 1000, times: 4 }, 2800).times}",
+            "5 1",
+        )
+    }
+}
+
+spec "a runner that was asked for a moment ago" {
+    then "is dialled after those that stand" {
+        let at = home("boots")
+        let _ = starts_taken(at, named("p1 p3"))
+        same(
+            "${names(standing_first(named("p1 p2 p3 p4"), at))}, ${names(standing_first(named("p1 p2"), at, wall_secs() + 200))}",
+            "p2 p4 p1 p3, p1 p2",
+        )
+    }
+}
+
+spec "one push for many starts" {
+    then "says of each name whether it was started, stood already, or was refused" {
+        let said = "To x\n*\tw:refs/heads/warm/p1\t[new branch]\n=\tw:refs/heads/warm/p2\t[up to date]\n!\tw:refs/heads/warm/p3\t[rejected] (stale info)\n!\tw:refs/heads/warm/p44\t[remote rejected] (no)\nDone"
+        same(
+            [match s.came {
+                .Ok(.Pushed) -> "${s.name.of} pushed",
+                .Ok(.Taken) -> "${s.name.of} taken",
+                .Err(why) -> "${s.name.of} ${why}",
+            } for s in starts_told(named("p1 p2 p3 p4 p44"), said, "no word")].join(", "),
+            "p1 pushed, p2 taken, p3 taken, p4 no word, p44 [remote rejected] (no)",
+        )
+    }
+}
+
+spec "work the pool is kept full beside" {
+    then "answers for itself, and a start under way is not cut short as it ends" {
+        let did: Cell<string> = Cell.new("")
+        let answer = pool_kept(
+            () -> {
+                sleep(ms(50))
+                7
+            },
+            (starting) -> {
+                starting.set(true)
+                sleep(ms(300))
+                did.set("started")
+            },
+        )
+        same("${answer} ${did.get()}", "7 started")
+    }
+}
+
+spec "why a runner was ended" {
+    then "is told where that was since the lane was sent there, and not of an earlier runner of the name" {
+        same(
+            "${ended_since(20, 10)} ${ended_since(10, 20)} ${ended_since(null, 10)} ${ended_since(20, null)}",
+            "true false false true",
+        )
+    }
+    then "is read of the runner's own note" {
+        let at = home("ended")
+        let runner = Runner { name: RemoteName("p1"), home: at }
+        let lane = RemoteLaneId("l")
+        let before = runner.ended_told(lane) ?? "none"
+        runner.ended_for("too full")
+        same("${before}, ${runner.ended_told(lane) ?? "none"}", "none, too full")
+    }
+}

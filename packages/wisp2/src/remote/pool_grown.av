@@ -1,68 +1,99 @@
-//! HOW THE POOL IS GROWN: by what all that ask here want of it together, each runner asked for once.
-use @std.io.{cleared, env, exists, list_dir, text_at, this_process}
+//! HOW THE POOL IS KEPT FULL: while a client has a runner or looks for one, every runner that is missing is started, all of them at once.
+//! Each name is noted for every client of this machine as it is asked for, and has a wait of its own before it is asked for again.
+use @std.io.{env, text_at}
 use @std.path.{joined_path}
 use @std.text.{parse_int}
-use @std.time.{now_ms, now_ns}
+use @std.time.{ms, now_ms, sleep, wall_secs}
 use commands.steps.{printed, run_of}
-use remote.github.{RemoteCommit, RemoteName, RemoteStanding}
+use remote.github.{
+    RemoteCommit,
+    RemoteName,
+    RemoteStanding,
+    starts_pushed,
+    warm_may_start,
+    warm_runs_now,
+}
+use remote.locks.{lock_let_go, lock_taken}
 use remote.pool.{POOL}
 use remote.quiet.{hushed}
+use remote.runner.{Runner}
 use runs.unkept.{kept_or_told}
 
-/// How often one driver pushes a start, and how long a name this driver tried is left alone before trying it again.
-const GROW_AGAIN_MS = 60000
+/// How often a client looks for missing runners, in milliseconds, and how soon it hears that its work is over.
+const FILLS_EVERY_MS = 20000
+const FILLS_HEARD = ms(200)
 
-/// Warm runners a round keeps spare beyond its ask, so a trivial probe does not wait for a runner the round holds.
-const WANT_HEADROOM = 12
+/// How long a name is left alone after it was asked for, in seconds: doubled with each time it is missing again soon, up to the most.
+const ASKED_AGAIN_S = 60
+const ASKED_AGAIN_MOST_S = 960
 
-/// A runner this driver pushed a start for, and when, so a still-missing name is retried after the window, never
-/// starved forever and never pushed again inside it.
-export type RemoteTried = { name: RemoteName, at_ms: int }
+/// A name missing this long after it was asked for had a runner that lived, in seconds: its next start counts as the first.
+const LIVED_S = 1800
 
-once fn grown_at() -> Cell<int> { Cell.new(0) }
+/// How long one client may take to note what it asks for, in seconds.
+const NOTING_MOST_S = 30
 
-once fn started_when() -> Cell<List<RemoteTried>> { Cell.new([]) }
+/// How long a runner that was asked for may be laying its disk, in seconds: it is dialled after those that stand.
+const BOOTS_S = 100
 
-/// The one missing runner this driver starts now, or null while the backoff holds or every missing name was tried
-/// inside the window. One push per backoff per driver; a tried name becomes eligible again after GROW_AGAIN_MS.
-export fn start_choice(
-    missing: List<RemoteName>,
-    tried: List<RemoteTried>,
-    last_ms: int,
-    now: int,
-    salt: int,
-) -> RemoteName? {
-    if now - last_ms < GROW_AGAIN_MS { return null }
-    let left = missing.filter(
-        (n) -> !tried.any((t) -> t.name == n && now - t.at_ms < GROW_AGAIN_MS),
-    )
-    if left.is_empty() { return null }
-    let at = if salt < 0 { -salt % left.length } else { salt % left.length }
-    left[at]
+/// When a name was last asked for, in wall seconds, and how many times one soon after the other.
+export type StartNote = { at_s: int, times: int }
+
+impl StartNote {
+    /// How long its name is left alone, in seconds.
+    fn wait_s() -> int { [ASKED_AGAIN_S << [self.times - 1, 10].min()!, ASKED_AGAIN_MOST_S].min()! }
+
+    fn is_due(now_s: int) -> bool { now_s - self.at_s >= self.wait_s() }
 }
 
-/// Reserves this driver's one start for `name` at `now`, or false while the backoff holds or the name is in its window.
-/// Records the attempt before the push, so a failed or Taken push still backs off and cannot flood.
-export fn start_claim(name: RemoteName, now: int) -> bool {
-    if now - grown_at().get() < GROW_AGAIN_MS { return false }
-    let tried = started_when().get()
-    if tried.any((t) -> t.name == name && now - t.at_ms < GROW_AGAIN_MS) { return false }
-    grown_at().set(now)
-    started_when().push(RemoteTried { name: name, at_ms: now })
-    true
+/// What is noted of a name asked for at `now_s`, `before` being what was.
+export fn noted_again(before: StartNote?, now_s: int) -> StartNote {
+    let old? = before else { return StartNote { at_s: now_s, times: 1 } }
+    StartNote { at_s: now_s, times: if now_s - old.at_s < LIVED_S { old.times + 1 } else { 1 } }
 }
 
-/// One live driver's round ask: its pid and how many runners it wants started.
-export type Want = { pid: string, count: int }
-
-fn wanting_dir() -> string? {
-    let home? = env("HOME") else { return null }
-    joined_path(home, ".avra/warm/wanting")
+/// The `missing` names that may be asked for at `now_s`, by what is noted of each.
+export fn starts_due(missing: List<RemoteName>, noted: fn(RemoteName) -> StartNote?, now_s: int) -> List<
+    RemoteName,
+> {
+    missing.filter((n) -> noted(n)?.is_due(now_s) ?? true)
 }
 
-fn want_path(pid: string) -> string? {
-    let dir? = wanting_dir() else { return null }
-    joined_path(dir, pid)
+/// Where that is kept of `name`, beneath the runners' home.
+fn start_word(name: RemoteName) -> string { "starts/${name.of}" }
+
+/// What is noted of `name` in `home`; none where it was never asked for.
+export fn start_noted(home: string, name: RemoteName) -> StartNote? {
+    let at_s? = Runner.written_at(home, start_word(name)) else { return null }
+    StartNote { at_s: at_s, times: parse_int((text_at(joined_path(home, start_word(name))) ?? "").trim()) ?? 1 }
+}
+
+/// Those of `missing` this client is to ask for now, each noted in `home` before it is, by one client at a time, so another leaves it alone;
+/// none while another is at that.
+export fn starts_taken(home: string, missing: List<RemoteName>, now_s: int = wall_secs()) -> List<
+    RemoteName,
+> {
+    let noted = (n: RemoteName) -> start_noted(home, n)
+    if starts_due(missing, noted, now_s).is_empty() { return [] }
+    let lock = joined_path(home, "starts.lock")
+    if !(lock_taken(lock, NOTING_MOST_S) is .Taken) { return [] }
+    let due = starts_due(missing, noted, now_s)
+    for n in due {
+        let _ = kept_or_told(
+            joined_path(home, start_word(n)),
+            "${noted_again(noted(n), now_s).times}",
+        )
+    }
+    lock_let_go(lock)
+    due
+}
+
+/// `names`, those that stand before those asked for a moment ago, which answer nobody until their disk is laid.
+export fn standing_first(names: List<RemoteName>, home: string, now_s: int = wall_secs()) -> List<
+    RemoteName,
+> {
+    let boots = names.filter((n) -> now_s - (Runner.written_at(home, start_word(n)) ?? 0) < BOOTS_S)
+    names.filter((n) -> !boots.contains(n)).concat(boots)
 }
 
 /// Whether the process `pid` runs.
@@ -73,122 +104,53 @@ export fn is_alive(pid: string) -> bool {
     }
 }
 
-/// Records this driver's round ask for every live driver to sum; a dead pid's file is dropped on read.
-export fn want_enter(count: int) {
-    let path? = want_path("${this_process()}") else { return }
-    let _ = kept_or_told(path, "${count}")
-}
-
-/// Removes this driver's ask when its round ends.
-export fn want_leave() {
-    let path? = want_path("${this_process()}") else { return }
-    cleared(path)
-}
-
-fn live_wants() -> List<Want> {
-    let dir? = wanting_dir() else { return [] }
-    if !exists(dir) { return [] }
-    mut wants: List<Want> = []
-    for entry in list_dir(dir) catch { [] } {
-        let path = joined_path(dir, entry)
-        if !is_alive(entry) {
-            cleared(path)
-            continue
-        }
-        let count = parse_int((text_at(path) ?? "").trim()) ?? 0
-        if count > 0 { wants.push(Want { pid: entry, count: count }) }
-    }
-    wants
-}
-
-/// `wanted` missing runners started at once, those a round wants beyond the ones that stand free for it: one that is
-/// busy is no runner of its. Each live driver starts its own slice of the missing names, so rounds that ask together
-/// get what they ask, while the waiting path's grown() still starts at most one a minute.
-export fn grown_for(wanted: int) {
-    if wanted <= 0 || now_ms() - grown_at().get() < GROW_AGAIN_MS { return }
-    let now = match RemoteStanding.fresh() { .Ok(n) -> n, .Err(_) -> { return } }
-    let me = "${this_process()}"
-    mut wants = live_wants()
-    if !wants.any((w) -> w.pid == me) { wants.push(Want { pid: me, count: wanted }) }
-    grow_list(now, want_slice(wants, me, missing_runners(now.names)))
-}
-
-/// This driver's slice of the missing names: its own count, at the offset of the asks before it in pid order, and at the
-/// list's end where those before it had theirs already.
-export fn want_slice(wants: List<Want>, me: string, missing: List<RemoteName>) -> List<RemoteName> {
-    let total = wants.map(it.count).sum() ?? 0
-    if total <= 0 || missing.is_empty() { return [] }
-    // A round asking more than a probe's worth keeps HEADROOM warm runners spare, so a trivial job does not wait on
-    // runners a round holds; tiny asks add none, so ten waiting drivers still push at most ten starts a minute.
-    let extra = if total > 12 { WANT_HEADROOM } else { 0 }
-    let need = [missing.length, total + extra].min()!
-    let sorted = wants.sorted_by_key((w) -> parse_int(w.pid) ?? 0)
-    mut mine = 0
-    mut before = 0
-    for w in sorted {
-        if w.pid == me {
-            mine = w.count
-            break
-        }
-        before = before + w.count
-    }
-    let lo = need * before / total
-    let hi = need * (before + mine) / total
-    let cap = hi - lo
-    if cap <= 0 { return [] }
-    missing.drop(lo).take(cap)
-}
-
-/// Pushes the start ref of each name in `names` once, backoff once for the slice.
-fn grow_list(now: RemoteStanding, names: List<RemoteName>) {
-    let at = now_ms()
-    if at - grown_at().get() < GROW_AGAIN_MS { return }
-    let tried = started_when().get()
-    let due = names.filter((n) -> !tried.any((t) -> t.name == n && at - t.at_ms < GROW_AGAIN_MS))
-    if due.is_empty() { return }
-    grown_at().set(at)
-    for name in due {
-        started_when().push(RemoteTried { name: name, at_ms: at })
-        start_asked(name, now.starts)
-    }
-    RemoteStanding.moved()
-}
-
-/// `name` asked to start from `starts`; why it was not is said, since none waits on this one.
-fn start_asked(name: RemoteName, starts: RemoteCommit) {
-    let _ = name.started(starts) catch why -> {
-        if !hushed() { eprintln("remote: ${name.of} was not started: ${why.trim().split("\n")[0]}") }
-        return
-    }
-}
-
-/// Starts one missing runner of the pool when the backoff passed. Demand that outgrows what stands fills the pool over
-/// a minute a name per driver; starts never wait for one boot before beginning the next.
-export fn grown() {
-    if now_ms() - grown_at().get() < GROW_AGAIN_MS { return }
-    let now = match RemoteStanding.fresh() { .Ok(n) -> n, .Err(_) -> { return } }
-    grow_missing(now)
-}
-
 /// The pool's runners whose refs are not in `standing`.
-export fn missing_runners(standing: List<RemoteName>) -> List<RemoteName> {
-    POOL.filter((n) -> !standing.contains(n))
+export fn missing_runners(standing: List<RemoteName>) -> List<RemoteName> { POOL.filter((n) -> !standing.contains(n)) }
+
+/// When this process last looked for missing runners.
+once fn filled_at() -> Cell<int> { Cell.new(-FILLS_EVERY_MS) }
+
+/// What `work` answers, the pool kept full meanwhile. The work waits for nothing of it but, at its own end, a start under way.
+export fn pool_kept<T>(work: fn() -> T, fills: fn(Cell<bool>) = pool_filled) -> T {
+    let starting: Cell<bool> = Cell.new(false)
+    let over: Cell<bool> = Cell.new(false)
+    let beside = spawn keeps_full(starting, over, fills)
+    let done = work()
+    over.set(true)
+    if starting.get() { beside.await catch _c -> {} } else { beside.cancel() }
+    done
 }
 
-/// Pushes the start ref of one missing runner this driver never tried, once per backoff. A start another caller won is
-/// `.Taken` and stands in its own time; this driver does not ask for that name again.
-fn grow_missing(now: RemoteStanding) {
-    let at = now_ms()
-    let name? = start_choice(
-        missing_runners(now.names),
-        started_when().get(),
-        grown_at().get(),
-        at,
-        now_ns(),
-    ) else {
-        return
+/// The pool filled every `FILLS_EVERY_MS` of this process until it is `over`, `starting` while runners are being asked for.
+fn keeps_full(starting: Cell<bool>, over: Cell<bool>, fills: fn(Cell<bool>)) {
+    while !over.get() {
+        if now_ms() - filled_at().get() >= FILLS_EVERY_MS {
+            filled_at().set(now_ms())
+            fills(starting)
+            starting.set(false)
+        }
+        if !over.get() { sleep(FILLS_HEARD) }
     }
-    if !start_claim(name, at) { return }
-    start_asked(name, now.starts)
-    RemoteStanding.moved()
+}
+
+/// Every missing runner asked for that is due, in one push, `starting` meanwhile. One with a run in flight is ending, and is not missing yet.
+fn pool_filled(starting: Cell<bool>) {
+    let home = Runner.home_here() catch { return }
+    let now = RemoteStanding.now() catch { return }
+    let missing = missing_runners(now.names)
+    if starts_due(missing, (n) -> start_noted(home, n), wall_secs()).is_empty() { return }
+    starting.set(true)
+    let runs = warm_runs_now() catch { [] }
+    all_started(starts_taken(home, missing.filter((n) -> warm_may_start(runs, n))), now.starts)
+}
+
+/// `names` asked to start from `starts`; why one was not is said, since nobody waits for it.
+fn all_started(names: List<RemoteName>, starts: RemoteCommit) {
+    if names.is_empty() { return }
+    let whys = [why for s in starts_pushed(names, starts) for why in s.refused()]
+    if !whys.is_empty() && !hushed() {
+        eprintln(
+            "remote: ${whys.length} of ${names.length} runners were not started: ${whys[0].trim().split("\n")[0]}",
+        )
+    }
 }

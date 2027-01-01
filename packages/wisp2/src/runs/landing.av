@@ -55,9 +55,10 @@ use runs.graphs.{WispGraphs, wide_told}
 use runs.own_memory.{EDIT_LOOKED, held_told, held_watched, own_judged}
 use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
 use runs.same_pairs.{pairs_judged, pairs_owed}
-use runs.turns.{by_later_turns, by_turns, in_turns}
+use runs.turns.{by_later_turns, by_middle_turn, by_turns, in_turns}
 use runs.unkept.{gone, not_kept}
 use runs.unread.{is_test, unread_of}
+use runs.usual.{WispUsual, usual_told}
 use runs.way.{WispMadeProgram, program_at}
 use runs.workload.{WispPath}
 
@@ -108,7 +109,7 @@ export enum WispSide {
 /// names, never a sample; none where the build left no readable record. `refused` is what the compiler said first where it built
 /// nothing, which only the before may: what lands may mend what it could not read. `counted` is what it ran, where the machine counts;
 /// `own` the most one of its processes was seen to hold of its own, where the system says it; `learned` how many
-/// places its graph had learned since it was laid.
+/// places its graph had learned since it was laid; `lines` how many lines what it built is made of, where somebody counted them.
 export type WispLanded = {
     side: WispSide,
     edit: WispEdit,
@@ -119,6 +120,7 @@ export type WispLanded = {
     counted: WispCounted? = null,
     own: WispOctets? = null,
     learned: int? = null,
+    lines: int? = null,
 }
 
 /// The exact peak a build's work record names, none where it names none.
@@ -172,7 +174,7 @@ impl WispLanding {
 
     /// The builds, with the compilers and the tree copied under `at`.
     fn landed_in(tree: WispPath, at: WispPath) -> Result<WispLandingMade, string> {
-        let laid = (self.both_laid(tree, at)?) with { afresh: true, counts: counts_here(), change: change_from(tree, self.before) }
+        let laid = (self.both_laid(tree, at)?) with { afresh: true, counts: counts_here(), change: change_from(tree, self.before), usual: usual_told()? }
         let made_by = laid.made_by()?
         if made_by.is_one() && !self.checks_itself() { return .Ok(made_by) }
         let run = step("what the before reads of ${NEW_TEST_PACKAGE}", () -> laid.read_alike())?
@@ -254,6 +256,7 @@ fn disk_let_go() -> string {
 /// counts what each build runs. `afresh`, it lets go of what it holds of its disk before a build that is timed once, and an edit is
 /// aged before it is built. It `reads` a side's store and copy whole before a build in a new folder. `home` is the tree the stores were filled in, another than either
 /// side's; none where they began with nothing. `unread` are the sources of the tested package that both trees keep and the before cannot read, so its test is set beside nothing. `change` is what the landing is between, none where the sources before do not stand.
+/// `usual` is what the tables before read of each clock.
 type WispLandingRun = {
     before: WispLandingSide,
     after: WispLandingSide,
@@ -264,6 +267,7 @@ type WispLandingRun = {
     home: WispPath? = null,
     unread: List<WispPath> = [],
     change: WispChange? = null,
+    usual: WispUsual = WispUsual { rows: [] },
 }
 
 impl WispLandingSide {
@@ -330,6 +334,9 @@ impl WispLandingRun {
         )
     }
 
+    /// `built` judged, each clock by what the tables before read of it too.
+    fn judges(built: List<WispLanded>, again: bool = false) -> List<MeasureJudged> { self.usual.over(landing_judged(built, again)) }
+
     /// Whether one compiler stands on both sides.
     fn is_one() -> Result<bool, string> { .Ok(program_at(self.before.compiler)? == program_at(self.after.compiler)?) }
 
@@ -352,15 +359,22 @@ impl WispLandingRun {
     /// The builds after `edit` by both sides, and their rows judged at once: where no source changed, the best of a few; after a
     /// change, one of each. A count past its limit is refused as it is, one of what was worked again to the answer it had only where
     /// the next turn says so too. A clock past its own is no verdict of one sample, so
-    /// where no line of `costs` lets it past, both are read `READINGS` times, each the first as often as the other, and the middle
-    /// one of each side is judged by the clock.
+    /// where no line of `costs` lets it past, both are read `READINGS` times, each the first as often as the other: the middle build
+    /// of each side stands in the table, and each clock is judged by its own middle one of the turns after the first.
     fn edited(edit: WispEdit, costs: List<WispCost> = []) -> Result<WispRowsMade, string> {
         if edit == .Nothing {
+            let once = self.unchanged(false)?
+            let rows = self.judges(once)
+            let past = !refused_rows(rows.filter(!it.is_settled()).map(it.gated()), costs).is_empty()
+            let next = if past { self.judges(self.unchanged(true)?, again: true) } else { [] }
             return .Ok(
-                judged_at_once(
-                    best_of([b for n in 0..UNCHANGED_TURNS for b in self.both(edit, nth: n + 1)?]),
-                    costs,
-                ),
+                WispRowsMade {
+                    built: once,
+                    rows: refusals_said(
+                        rows.map((r) -> if r.is_settled() { r } else { in_turns(r, next) }),
+                        costs,
+                    ),
+                },
             )
         }
         if edit == .NewFolder { return self.new_folders(costs) }
@@ -371,7 +385,7 @@ impl WispLandingRun {
         if !stood.contains(place.after) { fail "${edit.word()}: ${place.file} holds no `${place.after}`" }
         if edit == .AfterWide { self.after_wide(place, stood)? }
         let first = [self.placed(place, stood, n + 1)? for n in 0..place.turns(1)]
-        let rows = landing_judged(first[0].made)
+        let rows = self.judges(first[0].made)
         let clocks = rows.filter(!it.is_settled())
         let once = refused_rows(rows.filter(it.is_settled() && by_turns(it)).map(it.gated()), costs)
             .is_empty()
@@ -379,7 +393,7 @@ impl WispLandingRun {
         let counts = refusals_said(
             rows
                 .filter(it.is_settled())
-                .map((r) -> if once { r } else { in_turns(r, landing_judged(turns[1].made)) }),
+                .map((r) -> if once { r } else { in_turns(r, self.judges(turns[1].made)) }),
             costs,
         )
         if refused_rows(clocks.map(it.gated()), costs).is_empty() {
@@ -395,14 +409,15 @@ impl WispLandingRun {
             )
         }
         println(
-            "  ${edit.word()}: a clock past its limit, so both are read ${READINGS} times, in turn the first; the middle one of each stands",
+            "  ${edit.word()}: a clock past its limit, so both are read ${READINGS} times, in turn the first; the middle one of each stands, and each clock is judged by its own middle one after the first",
         )
         let all = turns.concat([self.placed(place, stood, n + 1)? for n in turns.length..READINGS])
         let built = middle_of(all.flat_map(it.made))
+        let later = all.drop(1).map((t) -> self.judges(t.made, again: true))
         self.between_too(
             WispRowsMade {
                 built: built.concat(best_of(undone_held(all))),
-                rows: refusals_said(landing_judged(built).filter(!it.is_settled()), costs).concat(counts),
+                rows: refusals_said(clocks.map(by_middle_turn(it, later)), costs).concat(counts),
             },
             place,
             stood,
@@ -411,15 +426,28 @@ impl WispLandingRun {
         )
     }
 
+    /// The best of a few builds of each where nothing changed, the after first where `turned`.
+    fn unchanged(turned: bool) -> Result<List<WispLanded>, string> {
+        .Ok(best_of([b for _n in 0..UNCHANGED_TURNS for b in self.both(.Nothing, turned: turned)?]))
+    }
+
     /// The builds of both in folders where nothing was built, and their rows. A clock past its limit in the first turn, where the work is, is
     /// judged by the later ones too, each then begun as the first is.
     fn new_folders(costs: List<WispCost>) -> Result<WispRowsMade, string> {
         let alike = self with { reads: self.afresh }
         let first = alike.new_folder(1)?
-        let past = !profile_rows(first).all(it.held() || it.is_settled())
+        let past = !self.usual.over(profile_rows(first)).all(it.held() || it.is_settled())
         let later = [(if past { alike } else { self }).new_folder(n + 1)? for n in 1..UNCHANGED_TURNS]
         let built = first_worked(first.concat(later.flatten()))
-        let rows = if past { by_later_turns(landing_judged(built), later.map(profile_rows(it, again: true))) } else { landing_judged(built) }
+        // its time is the best of all three already, so no one turn answers for that
+        let rows = by_later_turns(
+            self.judges(built),
+            later.map(
+                (b) -> self.usual.over(
+                    own_judged(b).concat(if past { profile_rows(b, again: true) } else { [] }),
+                ),
+            ),
+        )
         .Ok(WispRowsMade { built: built, rows: refusals_said(rows, costs) })
     }
 
@@ -457,13 +485,13 @@ impl WispLandingRun {
         once: List<WispLanded>,
         again: fn() -> Result<List<WispLanded>, string>,
     ) -> Result<WispRowsMade, string> {
-        let rows = landing_judged(once)
+        let rows = self.judges(once)
         let clocks = rows.filter(by_turns(it))
         if refused_rows(clocks.map(it.gated()), costs).is_empty() { return .Ok(WispRowsMade { built: once, rows: refusals_said(rows, costs) }) }
         println(
             "  ${edit.word()}: past a limit another turn may answer for, so another is built, by the after first",
         )
-        let next = landing_judged(again()?, again: true)
+        let next = self.judges(again()?, again: true)
         .Ok(
             WispRowsMade {
                 built: once,
@@ -625,9 +653,6 @@ fn first_refusal(said: string) -> string {
     let lines = said.split("\n").map(it.trim()).filter(!it.is_empty())
     lines.find(it.contains(" error[")) ?? if lines.is_empty() { "it said nothing" } else { lines.take(2).join(": ") }
 }
-
-/// The builds `built`, each row of them judged and what is refused said.
-fn judged_at_once(built: List<WispLanded>, costs: List<WispCost>) -> WispRowsMade { WispRowsMade { built: built, rows: refusals_said(landing_judged(built), costs) } }
 
 /// What the step is called that builds all after `edit` and judges it: its seconds less those of its builds went to what stands between them.
 fn timed(edit: WispEdit) -> string { "${edit.word()}, built by both and judged" }

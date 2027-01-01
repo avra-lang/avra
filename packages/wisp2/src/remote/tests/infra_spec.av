@@ -55,7 +55,7 @@ use remote.pool.{
     stale_release,
     stale_told,
 }
-use remote.pool_grown.{start_choice, want_slice, Want, RemoteTried, missing_runners}
+use remote.pool_grown.{missing_runners}
 use remote.reaping.{
     GONE_AFTER,
     REAP_AGAIN_MS,
@@ -1032,61 +1032,6 @@ spec "an interruption says which signal stopped it" {
     }
 }
 
-spec "a waiting driver starts at most one runner a minute" {
-    then "ten drivers with no runner answering make at most ten start choices a minute, once per name" {
-        let missing = [RemoteName("p1"), RemoteName("p2"), RemoteName("p3")]
-        let ten = [start_choice(missing, [], 0, 60000, k) for k in 0..10].filter(it != null).length
-        let first = start_choice(missing, [], 0, 60000, 7)
-        let same_minute = start_choice(
-            missing,
-            [RemoteTried { name: first!, at_ms: 60000 }],
-            60000,
-            90000,
-            7,
-        )
-        let next_minute = start_choice(
-            missing,
-            [RemoteTried { name: first!, at_ms: 90000 }],
-            60000,
-            120000,
-            7,
-        )
-        ten == 10 &&
-            first != null &&
-            same_minute == null &&
-            next_minute != null &&
-            next_minute! != first!
-    }
-    then "a name tried and still missing is tried again after the window, never starved" {
-        let missing = [RemoteName("p1"), RemoteName("p2"), RemoteName("p3")]
-        let all = [
-            RemoteTried { name: RemoteName("p1"), at_ms: 60000 },
-            RemoteTried { name: RemoteName("p2"), at_ms: 60000 },
-            RemoteTried { name: RemoteName("p3"), at_ms: 60000 },
-        ]
-        let recovered = start_choice(missing, all, 60000, 120000, 1)
-        recovered != null && missing.contains(recovered!)
-    }
-}
-
-spec "a round's live drivers share its runner ask without overlap" {
-    then "one driver asking 48 fills the pool to 60 with headroom; twelve asking 4 each cover 60 disjoint; ten asking 1 each push 10" {
-        let pool = [RemoteName("p${i}") for i in 1..61]
-        let one = want_slice([Want { pid: "10", count: 48 }], "10", pool)
-        let many = [Want { pid: "${100 + i}", count: 4 } for i in 1..13]
-        let twelve = [want_slice(many, "${100 + i}", pool) for i in 1..13]
-        let covered = [n for part in twelve for n in part]
-        let ten = [Want { pid: "${200 + i}", count: 1 } for i in 1..11]
-        let tiny = [want_slice(ten, "${200 + i}", pool) for i in 1..11]
-        one.length == 60 &&
-            one.distinct().length == 60 &&
-            covered.length == 60 &&
-            covered.distinct().length == 60 &&
-            tiny.length == 10 &&
-            tiny.all(it.length == 1)
-    }
-}
-
 /// The disk under which the runners of these cases give no place, in MB.
 const FLOOR = 5120
 
@@ -1109,7 +1054,7 @@ spec "a runner's disk" {
         )
     }
     then "is given a landing's table only with the disk two compilers' stores fill, and is ended for none while a build of one has room" {
-        let at = (mb: int) -> "${not_placeable(with_mb(mb, []), RemoteRoom.Table).is_empty()} ${spent_disk(with_mb(mb, []), RemoteRoom.Table)}"
+        let at = (mb: int) -> "${not_placeable(with_mb(mb, []), RemoteRoom.Table).is_empty()} ${spent_disk(with_mb(mb, []))}"
         same(
             "${at(TABLE_POOLED_MB)}, ${at(TABLE_POOLED_MB - 1)}, ${at(WHOLE_DISK_MB)}, ${at(WHOLE_DISK_MB - 1)}; ${not_placeable(with_mb(WHOLE_DISK_MB, []), RemoteRoom.Table)}",
             "true false, false false, false false, false true; runner disk full (${WHOLE_DISK_MB} MB free, needs ${TABLE_POOLED_MB} MB)",
@@ -1153,12 +1098,12 @@ spec "a runner's disk" {
             "true true false, whole",
         )
     }
-    then "ends it where that is too little for what is asked of it, but never under a lane" {
+    then "ends it where that is too little for the build a landing asks of it, whoever looks, but never under a lane" {
         let lane = [RemoteHolds { lane: "l", room: "share", run: "r" }]
-        let ends = (mb: int, room: RemoteRoom) -> spent_disk(with_mb(mb, []), room)
+        let ends = (mb: int) -> spent_disk(with_mb(mb, []))
         same(
-            "${ends(FLOOR - 1, .Share)} ${ends(FLOOR, .Share)}, ${ends(HELPER_DISK_MB - 1, .Helper)} ${ends(HELPER_DISK_MB, .Helper)}, ${ends(WHOLE_DISK_MB - 1, .Whole)} ${ends(WHOLE_DISK_MB, .Whole)}, ${spent_disk(with_mb(0, lane), .Whole)} ${spent_disk(null, .Whole)}",
-            "true false, true false, true false, false false",
+            "${ends(FLOOR)} ${ends(WHOLE_DISK_MB - 1)} ${ends(WHOLE_DISK_MB)}, ${spent_disk(with_mb(0, lane))} ${spent_disk(null)}",
+            "true true false, false false",
         )
     }
     then "ends one at a time, since a run that looks at many wants one" {
@@ -1180,11 +1125,11 @@ spec "a runner's disk" {
             "clears waits waits ends clears",
         )
     }
-    then "never ends it within ten minutes of a lane's last run, nor where it does not say when that was" {
+    then "never ends it within ten minutes of a lane's last run, nor where it does not say when that was, nor where its next place is promised" {
         let spent = with_mb(0, [])
         same(
-            "${spent_disk(spent, .Whole)} ${spent_disk(spent with { idle_s: LANE_GONE_SECS - 1 }, .Whole)} ${spent_disk(spent with { idle_s: null }, .Whole)}",
-            "true false false",
+            "${spent_disk(spent)} ${spent_disk(spent with { idle_s: LANE_GONE_SECS - 1 })} ${spent_disk(spent with { idle_s: null })} ${spent_disk(spent with { promised: "l" })}",
+            "true false false false",
         )
     }
     then "is what stopped a run that says so by the C library's words, or the compiler's" {

@@ -1,7 +1,7 @@
 //! THE RUNNERS OF A COMPILER'S PROOF, asked for, handed what each other makes, and heard: one that builds over what is kept, one that builds
 //! over nothing, and a third, which judges a few specs by the first compiler made. Where the tree does not change the code a compiler makes,
 //! the first settles at once; where it does, it goes on building by the one it made, and a fourth has that one take up its maker's answers. As soon as the tree's first compiler stands it checks every
-//! package on two more. `land_proof.av` has the line of each.
+//! package on two more, and on one more it holds warm builds to ones from nothing. `land_proof.av` has the line of each.
 use @std.io.{text_at}
 use @std.time.{duration_text, ms, now_ms, secs, sleep}
 use commands.land_handed.{first_handed, handed_to, holder_of, owed_handed, stands_first}
@@ -11,6 +11,7 @@ use commands.land_proof.{
     LandNext,
     UNLINKED,
     CHECKS_HALF,
+    WARM_HALF,
     GREATEST,
     beside_line,
     checks_line,
@@ -29,6 +30,8 @@ use commands.land_proof.{
     taken_key_of,
     taken_refusal,
     taken_up_line,
+    warm_line,
+    warm_told,
 }
 use commands.land_said.{unsaid_told}
 use commands.land_table.{run_refused}
@@ -66,6 +69,27 @@ export type LandProofAt = {
     // the next places on those that build, kept for its table
     next: LandNext = LandNext {}
 }
+
+/// What the tree's first compiler judges beside the builds, on a runner of its own: what it is called and the line it runs. Where it `ends`,
+/// its first refusal ends the build over nothing and the suites; where not, all of them go on.
+export type LandShare = { called: string, line: string, ends: bool }
+
+impl LandShare {
+    /// Why it refuses, where it ended by `status` with `error` on its error stream and `said` on its output; empty where it holds.
+    fn refusal(status: int, error: string, said: string) -> string {
+        let told = refused_lines(said)
+        run_refused(
+            self.called,
+            status,
+            error,
+            if told.is_empty() { "${self.called} ended by ${status}, and names none" } else { "${self.called} refuses:\n    ${told.join("\n    ")}" },
+        )
+    }
+}
+
+/// All that refuses a proof: what the shares beside its builds do, `unheld`, and what the builds themselves do, `built`, which says
+/// nothing of its own where a share `ended` them.
+export fn proof_refusal(unheld: List<string>, built: string, ended: bool) -> string { every_refusal(unheld.concat([if ended { "" } else { built }])) }
 
 /// A half of a proof: what it is called, the runner it stood still on, and the one it ended on.
 export type LandHalf = { called: string, stilled: RemoteName?, on: RemoteName? }
@@ -106,9 +130,12 @@ impl LandProofAt {
     fn adds() -> RemoteName? { self.kept.get() }
 
     /// The compiler of the tree that lands as `tip` proven on its runners: why it does not hold, or what refuses it though it does hold over
-    /// nothing, empty where nothing does. `ceilings` begins the line of the build over nothing, which is held to them. `begins`
+    /// nothing, empty where nothing does. `ceilings` begins the line of the build over nothing, which is held to them, and `turn` picks the edits its warm builds are held after. `begins`
     /// is done as soon as it made itself over what is kept.
-    fn proven(tip: string, dry: bool, ceilings: string, begins: fn()) -> Result<string, string> {
+    fn proven(tip: string, dry: bool, ceilings: string, turn: int, begins: fn()) -> Result<
+        string,
+        string,
+    > {
         println(
             "    the compiler's proof: it builds itself, over the trunk's store and over nothing, on two runners at once; as its first stands a third judges a few specs by that${if dry { ", and what it answered is put in a pool that stands in for the real one" } else { "" }}",
         )
@@ -133,15 +160,7 @@ impl LandProofAt {
             self.ahead,
         )
         let taking = spawn taken_beside(takes, judges, over_kept, over_nothing, tip, refused)
-        let checks = [
-            spawn self.checked(
-                over_nothing,
-                tip,
-                self.packages.drop(GREATEST).reversed(),
-                self.changed,
-            ),
-            spawn self.checked(over_nothing, tip, self.packages.take(GREATEST), []),
-        ]
+        let shares = [spawn self.judged(over_nothing, tip, s) for s in self.shares(tip, turn)]
         let sooner = spawn first_handed(over_kept, over_nothing, made_key_of(tip))
         // the build over nothing asks for the seed while it waits, and the other hears of it
         let seeded = spawn first_handed(over_nothing, over_kept, seeded_key_of(tip))
@@ -152,7 +171,7 @@ impl LandProofAt {
         let first = refused.get()
         if status != 0 && !over_kept.done.get() { over_kept.stop() }
         if status != 0 && self.unchecked.get() == null { for c in self.checking.get() { c.stop() } }
-        let unchecked = [c.await catch _c -> unsaid_told([CHECKS_HALF]) for c in checks]
+        let unheld = [s.await catch _c -> unsaid_told([CHECKS_HALF, WARM_HALF]) for s in shares]
         let left = handing.await catch _c -> unsaid_told(["the build over what is kept"])
         let _ = judging.await catch _c -> false
         let _ = sooner.await catch _c -> ""
@@ -165,24 +184,41 @@ impl LandProofAt {
             over_nothing.error.get(),
             "the compiler does not hold over nothing (status ${status}): ${line}; the trunk is unchanged",
         )
-        let short = every_refusal(unchecked)
-        if !short.is_empty() { fail short }
-        if status != 0 && !first.is_empty() { fail first }
-        if !why.is_empty() { fail why }
+        let built = if status == 0 { left } else if first.is_empty() { why } else { first }
+        if status != 0 || unheld.any(!it.is_empty()) { fail proof_refusal(unheld, built, ended: self.unchecked.get() != null) }
         self.kinds.set(self.halves().map((h) -> half_told(h.called, h.on)).join(", "))
         .Ok(left)
     }
 
-    /// The sources `changed` held to their canonical text and `packages` checked by the first compiler of this tree once that stands, on a runner
-    /// of their own among those of the suites: every one it refuses, by its first errors; empty where it holds, or where `nothing` ended by
-    /// something else.
-    fn checked(nothing: RemoteAsked, tip: string, packages: List<string>, changed: List<string>) -> string {
+    /// What the first compiler of the tree of `tip` judges beside the builds: the sources changed held to their canonical text and every package
+    /// owed checked, on two runners, and warm builds held to ones from nothing after the edits the `turn` picks, on a third.
+    fn shares(tip: string, turn: int) -> List<LandShare> {
+        let others = LandShare {
+            called: CHECKS_HALF,
+            line: checks_line(tip, self.packages.drop(GREATEST).reversed(), self.changed),
+            ends: true,
+        }
+        let greatest = LandShare {
+            called: CHECKS_HALF,
+            line: checks_line(tip, self.packages.take(GREATEST)),
+            ends: true,
+        }
+        [
+            ..if self.packages.length > GREATEST { [others] } else { [] },
+            ..if self.packages.is_empty() { [] } else { [greatest] },
+            LandShare { called: warm_told(turn), line: warm_line(tip, turn), ends: false },
+        ]
+    }
+
+    /// `share` judged by the first compiler of this tree once that stands, on a runner of its own among those of the suites: every line it
+    /// refuses by; empty where it holds, or where `nothing` ended by something else.
+    fn judged(nothing: RemoteAsked, tip: string, share: LandShare) -> string {
         while !self.first.get() && !nothing.done.get() { sleep(ms(500)) }
-        if packages.is_empty() || !self.first.get() { return "" }
+        if !self.first.get() { return "" }
         let had: Cell<List<RemoteName>> = Cell.new([])
         let asked = proof_half(
-            checks_line(tip, packages, changed),
-            CHECKS_HALF,
+            share.line,
+            share.called,
             LandNext {},
             (runner, token) -> {
                 had.push(runner.name)
@@ -190,24 +226,20 @@ impl LandProofAt {
             },
         ) with { taken: self.taken }
         self.checking.push(asked)
-        let hearing = spawn self.ended_early(asked, nothing)
+        let hearing = spawn self.ended_early(asked, nothing, share)
         let status = asked.ran().of
         hearing.cancel()
         self.taken.set(self.taken.get().filter((n) -> !had.get().contains(n)))
         if asked.stopped.get() { return "" }
-        let told = refused_lines(text_at(asked.out.get()) ?? "")
-        let why = run_refused(
-            CHECKS_HALF,
-            status,
-            asked.error.get(),
-            if told.is_empty() { "${CHECKS_HALF} ended by ${status}, and names none" } else { "${CHECKS_HALF} refuses:\n    ${told.join("\n    ")}" },
-        )
-        if !why.is_empty() { self.ends(nothing) }
+        let why = share.refusal(status, asked.error.get(), text_at(asked.out.get()) ?? "")
+        if !why.is_empty() && share.ends { self.ends(nothing) }
         why
     }
 
-    /// The first package `asked` says is refused ends the build over `nothing` and the suites, while the check goes on to the others.
-    fn ended_early(asked: RemoteAsked, nothing: RemoteAsked) {
+    /// The first package `asked` says is refused ends the build over `nothing` and the suites, where `share` does, while the check goes on to
+    /// the others.
+    fn ended_early(asked: RemoteAsked, nothing: RemoteAsked, share: LandShare) {
+        if !share.ends { return }
         while refused_lines(text_at(asked.out.get()) ?? "").is_empty() { sleep(secs(1)) }
         self.ends(nothing)
     }

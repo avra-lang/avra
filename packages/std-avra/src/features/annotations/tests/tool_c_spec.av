@@ -1,0 +1,97 @@
+// What a generator makes rests on the C its tool links by what that C does: the runtime's, which ships, is told by its own files
+// and the machine, whatever release of the system is under it; a package's own by all it compiles to, a header's macro in it.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{case_files, same, write_file}
+use code_hash.{RUNTIME}
+use features.annotations.generated.{
+    AvraGenerated,
+    AvraPackage as GeneratedPackage,
+    AvraRunner,
+    AvraToolCode,
+    generating,
+    untold,
+}
+use package.{AvraPackage, AvraPart, AvraSources}
+
+/// Each package of a world by its name, one file of each: `app`'s type is marked by the generator of `@q.gen`, which reads `@q.c`.
+const WORLD: Map<string, string> = {
+    "@std.meta": "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n",
+    "@q.c": "export fn helper() -> int { 1 }\n",
+    "@q.gen": "use @std.meta.{Directive, Type}\nuse @q.c.{helper}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+    "app": "use @q.gen.{gen}\n\n@gen\nexport type T = { n: int }\n",
+}
+
+/// What GNU's C library 2.`minor` says of itself where a system keeps it.
+fn gnu(minor: int) -> string { "#define __GLIBC__ 2\n#define __GLIBC_MINOR__ ${minor}\n" }
+
+/// How often the generator runs over a system of GNU's 2.39, then again by the next process once the file `path` beside the folder of
+/// `@q.c` says `says`, on a system of its 2.`minor`; and how often that one asks which system it is on.
+fn run_again(minor: int = 39, path: string = "far/unread.h", says: string = "") -> string {
+    let dir = case_files(
+        {
+            "far/m.h": "#define M 1\n",
+            "c/avra.toml": "[package]\nname = \"@q/c\"\nversion = \"0.0.1\"\n\n[link]\ninclude = [\"../far\"]\n",
+            "c/src/c/a.c": "#include \"m.h\"\nint a(void) { return M; }\n",
+            "runtime/r.c": "#include <limits.h>\nint r(void) { return INT_MAX; }\n",
+        },
+    )
+    let store = memory_store()
+    let runs = Cell.new(0)
+    let run = (minor: int) -> {
+        ctx engine = Engine.opened(store, definitions())
+        ctx generating = AvraRunner {
+            told: "one way",
+            run: (asks, _known) -> {
+                runs.set(runs.get() + 1)
+                untold(asks.map((_a) -> AvraGenerated.Made([])))
+            },
+            codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+        }
+        ctx.engine.buffered(EnginePlace.Machine.at("/usr/include/features.h"), gnu(minor))
+        ctx.engine.place("@q.c", "${dir}/c")
+        ctx.engine.place(RUNTIME, "${dir}/runtime")
+        for package, text in WORLD {
+            ctx.engine.buffered(EnginePlace.Package(package).at("src/a.av"), text)
+            AvraPackage { name: package }.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        }
+        AvraPackage { name: "app" }.made_ahead([AvraPart.Package])
+        ctx.engine.worked().filter(it.ends_with(":own_system")).length
+    }
+    let _ = run(39)
+    let first = runs.get()
+    write_file("${dir}/${path}", says)
+    let asked = run(minor)
+    "${first} then ${runs.get() - first}, system asked ${asked}"
+}
+
+spec "annotations — what a generator makes, on another system" {
+    then "an older C library asks nothing again, nor which it is" { same(run_again(minor: 31), "1 then 0, system asked 0") }
+    then "nor does a newer one" { same(run_again(minor: 43), "1 then 0, system asked 0") }
+}
+
+spec "annotations — what a generator makes, once its own C moves" {
+    then "a line of the runtime's asks again" {
+        same(
+            run_again(path: "runtime/r.c", says: "int r(void) { return 2; }\n"),
+            "1 then 1, system asked 0",
+        )
+    }
+    then "a line of it asks again" {
+        same(
+            run_again(path: "c/src/c/a.c", says: "int a(void) { return 2; }\n"),
+            "1 then 1, system asked 0",
+        )
+    }
+    then "a macro it takes from a header that is none of its files does" {
+        same(run_again(path: "far/m.h", says: "#define M 2\n"), "1 then 1, system asked 0")
+    }
+    then "a word of that header that no code of it says does not" {
+        same(
+            run_again(path: "far/m.h", says: "/* one */\n#define M 1\n"),
+            "1 then 0, system asked 0",
+        )
+    }
+}

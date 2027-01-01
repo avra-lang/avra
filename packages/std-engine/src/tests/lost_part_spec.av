@@ -1,0 +1,144 @@
+// What an answer read by key is made of, lost or broken under it: a union names the answers of other questions, and holds
+// while none of them is looked for. Each read ends, answers what plain code does, and is found by the process after.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, engine, traces_key}
+use @std.engine.hash.{EngineHash}
+use @std.engine.marks.{by_key, definitions, input, least, question, whole}
+use @std.engine.short.{short_told}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists, EngineKeyedParts}
+use @std.test.{same}
+
+const TEXTS: List<string> = ["a b", "b c", "c a c"]
+
+@question
+fn lost_parts() -> List<int> { [i for i in 0..TEXTS.length] }
+
+@question
+fn lost_words(i: int) -> List<string> { TEXTS[i].split(" ") }
+
+@question
+@by_key
+fn lost_places(i: int) -> Map<string, List<int>> {
+    mut out: Map<string, List<int>> = {}
+    for at, w in lost_words(i) { out.set(w, (out.get(w) ?? []).concat([at])) }
+    out
+}
+
+/// The parts that say each word.
+@question
+@union_by_key(lost_words)
+fn lost_saying() -> EngineKeyedParts<string, int> { EngineKeyedParts { parts: lost_parts() } }
+
+/// Where each word stands, in every part.
+@question
+@union_by_key(lost_places)
+fn lost_placed() -> EngineKeyedLists<int, string, int> { EngineKeyedLists { parts: lost_parts() } }
+
+fn lost_said(w: string) -> string {
+    let said = (lost_saying_at(w) ?? []).map("${it}").join("")
+    "${said}/${(lost_placed_at(w) ?? []).map("${it}").join("")}"
+}
+
+/// What a process over `store`, begun from its last run, says of each word, and how many questions it works out.
+fn lost_run(store: EngineMemoryStore) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.resumed("run")
+    let says = ["a", "b", "c", "d"].map(lost_said).join(" ")
+    let worked = ctx.engine.worked().length
+    ctx.engine.kept_frontier("run")
+    "${says} ${worked}"
+}
+
+/// How a store comes to lack what an answer names: its octets gone, gone with every trace of who made them, in a store told
+/// it began without those traces, or lying there as others.
+enum LostHow {
+    Gone
+    Traceless
+    Short
+    Broken
+}
+
+/// The blobs `of` lists, lost by `store` as `how` says.
+fn lost_as(store: EngineMemoryStore, how: LostHow, of: fn() -> List<EngineHash>) {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.resumed("run")
+    let traces = [traces_key(h.key) for h in ctx.engine.every_held()]
+    let blobs = of()
+    for h in blobs { if how is .Broken { store.blobs.put(h, "broken".bytes()) } else { store.let_go(h) } }
+    if how is .Traceless || how is .Short { store.names.set(store.names.get().filter((n) -> !traces.contains(n.key))) }
+    if how is .Short { short_told(store, traces) }
+}
+
+/// What a run says once `of` is lost each way, and the run after it.
+fn lost_each(of: fn() -> List<EngineHash>) -> string {
+    [LostHow.Gone, LostHow.Traceless, LostHow.Short, LostHow.Broken]
+        .map(
+            (how) -> {
+                let store = memory_store()
+                let _ = lost_run(store)
+                lost_as(store, how, of)
+                "${lost_run(store)}, ${lost_run(store)}"
+            },
+        )
+        .join(" | ")
+}
+
+/// What each run says where `n` questions are worked again by the first and none by the second, whichever way it was lost.
+fn lost_healed(n: int) -> string {
+    let says = "02/01 01/10 12/102 /"
+    ["${says} ${n}, ${says} 0" for _how in 0..4].join(" | ")
+}
+
+fn lost_union_blobs() -> List<EngineHash> {
+    [h for q in [lost_saying_question(), lost_placed_question()] for h in ctx.engine.laid_united(ctx.engine.asked_hash(q))!.chunks().map(it.rows)]
+}
+
+spec "a union — what it names lost" {
+    then "the answer of one part, a list of keys, which no key read looks at" {
+        same(lost_each(() -> [ctx.engine.asked_hash(lost_words_question(1))]), lost_healed(0))
+    }
+    then "the answer of one part, a map" {
+        same(lost_each(() -> [ctx.engine.asked_hash(lost_places_question(1))]), lost_healed(2))
+    }
+    then "the answers of every part, and every chunk" {
+        same(
+            lost_each(
+                () -> lost_union_blobs().concat(
+                    [ctx.engine.asked_hash(q) for i in 0..TEXTS.length for q in [lost_words_question(i), lost_places_question(i)]],
+                ),
+            ),
+            lost_healed(8),
+        )
+    }
+    then "its chunks alone" { same(lost_each(lost_union_blobs), lost_healed(2)) }
+}
+
+/// Where a road leads, and whether the store loses what the far end answers while the cycle through it is open.
+once fn lost_roads() -> Cell<Map<string, string>> { Cell.new({"a": "b", "b": "a"}) }
+
+@input
+fn lost_road(from: string) -> string { lost_roads().get().get(from) ?? "" }
+
+@least
+@by_key
+@whole("what a cycle answers is told whole")
+fn lost_reached(from: string) -> Map<string, bool> {
+    let next = lost_road(from)
+    let _ = lost_reached_at(next, "a")
+    if from == "a" {
+        let engine = ctx.engine
+        engine.store.let_go(engine.answer_of(lost_reached_question(next)))
+    }
+    mut out: Map<string, bool> = {next: true}
+    for p in ["a", "b"] { if lost_reached_at(next, p) ?? false { out.set(p, true) } }
+    out
+}
+
+spec "a cycle — what a question on it answers lost while it is open" {
+    then "it is kept again, and the cycle closes" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(["a", "b"].map("${lost_reached_whole(it).length}").join(" "), "2 2")
+    }
+}

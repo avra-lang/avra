@@ -1,0 +1,67 @@
+// A file opened by its path alone, read on from where it stands, and when it was last modified.
+use @std.io.{IoError, Opened, Stream, dated, make_dirs, modified, open_file, write_text}
+use @std.test.{case_dir, must, same}
+
+extern fn pipe(ends: Bytes) -> i32
+extern fn close(fd: i32) -> i32
+extern fn symlink(to: string, at: string) -> i32
+
+/// The descriptor in the word `at` of `ends`.
+fn end_of(ends: Bytes, at: int) -> int { ends.at(at * 4) + ends.at(at * 4 + 1) * 256 }
+
+/// All `file` gives, asked for `n` octets at a time.
+fn drained(file: Opened, n: int) -> Result<string, IoError> {
+    mut parts: List<Bytes> = []
+    mut part = file.next(n)?
+    while !part.is_empty() {
+        parts.push(part)
+        part = file.next(n)?
+    }
+    .Ok(parts.bytes().text_lossy())
+}
+
+/// A file of this case that holds `text`.
+fn laid(text: string) -> string { must(write_text("${case_dir()}/t.txt", text, makes_dirs: true)) }
+
+spec "a file opened by its path" {
+    then "is read on to its end, some octets at a time, and nothing is there after" {
+        let file = must(open_file(laid("abcdefg")))
+        defer file.close()
+        same("${must(drained(file, 3))} ${file.size} ${must(file.next(3)).length}", "abcdefg 7 0")
+    }
+    then "is found through a link" {
+        let link = "${case_dir()}/link"
+        let _ = symlink(laid("linked"), link)
+        let file = must(open_file(link))
+        defer file.close()
+        same(must(file.text()), "linked")
+    }
+    then "may be a pipe, which has no size and no place to go to" {
+        let ends = [0 for _i in 0..8].bytes()!
+        let _ = pipe(ends)
+        let _ = must(Stream { name: "the pipe", fd: end_of(ends, 1) }.write("through".bytes()))
+        let _ = close(end_of(ends, 1))
+        let file = must(open_file("/dev/fd/${end_of(ends, 0)}"))
+        defer file.close()
+        same(must(drained(file, 100)), "through")
+    }
+    then "is refused where none stands" { open_file("${case_dir()}/none") is .Err(.NotFound(_)) }
+}
+
+spec "when a file was last modified" {
+    then "is the second it was dated, before 1970 too, and a link's is its file's" {
+        let path = laid("x")
+        let link = "${case_dir()}/link"
+        let _ = symlink(path, link)
+        let said = [0, 1700000000, -86400].map(
+            (at) -> "${must(dated(path, at)).length > 0} ${must(modified(path))} ${must(modified(link))}",
+        )
+        same(said.join(", "), "true 0 0, true 1700000000 1700000000, true -86400 -86400")
+    }
+    then "is told of a directory" {
+        let dir = must(make_dirs("${case_dir()}/d"))
+        let _ = must(dated(dir, 1700000000))
+        same("${must(modified(dir))}", "1700000000")
+    }
+    then "is refused where nothing stands" { modified("${case_dir()}/none") is .Err(.NotFound(_)) }
+}

@@ -12,6 +12,7 @@ use @std.avra.features.manifest.kinds.{whole_hole}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.shape.{AvraManifestRead, PROGRAM_ENTRY}
 use @std.avra.features.declarations.bringing.{STD_DIR}
+use @std.avra.features.declarations.docs_callee.{first_kind, told_once}
 use @std.avra.importing.{AvraPackage as ImportingPackage}
 use @std.avra.package.{AvraPackage, AvraPart, STD_PREFIX}
 use @std.avra.tests_library.{AvraPackage as TestsLibraryPackage, is_tests_library}
@@ -77,19 +78,22 @@ use unit_table.{UNIT_CHUNK, chunk_untold, chunks_object, chunks_parts}
 @Encoded
 export enum ImageRefusal {
     /// Its own source is refused, as a reader reads it.
-    Refused(said: string)
+    Refused(said: string, kind: string?)
     /// What it stands on refuses it: a manifest, a package's C, or a name that C asks the link for.
-    Unfit(said: string)
+    Unfit(said: string, kind: string?)
     /// The build stopped at something no source says.
     Stopped(why: string)
 }
 
 impl ImageRefusal {
     /// What is said of it.
-    fn told() -> string { match self { .Refused(said) or .Unfit(said) -> said, .Stopped(why) -> why } }
+    fn told() -> string { match self { .Refused(said, _) or .Unfit(said, _) -> said, .Stopped(why) -> why } }
 
     /// What its source is refused for; none where no source says it.
-    fn refused() -> string? { match self { .Refused(said) -> said, .Unfit(_) or .Stopped(_) -> null } }
+    fn refused() -> string? { match self { .Refused(said, _) -> said, .Unfit(_, _) or .Stopped(_) -> null } }
+
+    /// The kind of the first refusal it tells that has one.
+    fn kind() -> string? { match self { .Refused(_, kind) or .Unfit(_, kind) -> kind, .Stopped(_) -> null } }
 }
 
 /// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
@@ -231,11 +235,12 @@ fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
 
 fn parts_made(package: string, entry: string, on: AvraHost?) -> Result<ImageParts, ImageRefusal> {
     let me = AvraPackage { name: package }
-    let refused = me.program_refused(entry, on)
+    let refused = me.program_told(entry, on)
     let r = me.reached(entry, on)
     if !refused.is_empty() {
-        let said = refused.join("\n")
-        fail if me.manifests_unfit(r.packages()) { ImageRefusal.Unfit(said) } else { ImageRefusal.Refused(said) }
+        let said = told_once(refused).join("\n")
+        let kind = first_kind(refused)
+        fail if me.manifests_unfit(r.packages()) { ImageRefusal.Unfit(said, kind) } else { ImageRefusal.Refused(said, kind) }
     }
     if !r.stands {
         fail ImageRefusal.Stopped(
@@ -302,7 +307,7 @@ fn linked(package: string, entry: string, kind: LinkKind) -> Result<EngineLocati
     library_judged(package, entry, kind)?
     let _ = image_parts(package, entry, host_beside(kind))?
     let said = consts_stopped(package, entry, kind)?
-    if !said.is_empty() { fail ImageRefusal.Refused(said.join("\n")) }
+    if !said.is_empty() { fail ImageRefusal.Refused(told_once(said).join("\n"), first_kind(said)) }
     let packages = () -> .Ok((image_parts(package, entry, host_beside(kind))?).packages)
     let ask = linked_by(entry, kind, packages, () -> image_ask(package, entry, kind))?
     in_force().left(ask.at)
@@ -582,6 +587,7 @@ fn host_fn_taken(package: string, parts: ImageParts, way: CWay) -> ImageRefusal?
         let owner = "${if made.contains(taken) { "defined" } else { "wanted" }} by ${by}"
         return ImageRefusal.Unfit(
             AvraPackage { name: package }.host_fn_taken(parts.entry, taken, owner),
+            null,
         )
     }
     null
@@ -809,7 +815,10 @@ fn more_told(owed: List<CUnit>) -> string { if owed.length == 1 { "" } else { ",
 /// What is said where the C `what` names did not build the way `way` as `e` says: unfit where clang refused a file, else stopped.
 fn c_unbuilt(what: string, way: CWay, e: CRefusal) -> ImageRefusal {
     let said = "${what} ${if way.target.wasm() { "does not build for a page" } else { "did not build" }}: ${e.describe().message}"
-    match e { .Refused(_, _, _) -> ImageRefusal.Unfit(said), rest -> ImageRefusal.Stopped(said) }
+    match e {
+        .Refused(_, _, _) -> ImageRefusal.Unfit(said, null),
+        rest -> ImageRefusal.Stopped(said),
+    }
 }
 
 /// The package `p`'s own C, compiled as `way` says and as its manifest does.
@@ -844,7 +853,7 @@ fn pageless(root: string, entry: string, c: CPackage, e: CRefusal) -> ImageRefus
     if !page_lacks(c, e) { return null }
     let why = if e is .Uncompiled(_, _, _) { "" } else { ": ${e.describe().message}" }
     let at? = AvraPackage { name: root }.package_pageless(entry, c.name, why) else { return null }
-    ImageRefusal.Unfit(at.told())
+    ImageRefusal.Unfit(at.told(), at.voice.kind?.word)
 }
 
 /// What names the libraries the package `p`'s manifest links into every program that reaches it, each file one may be

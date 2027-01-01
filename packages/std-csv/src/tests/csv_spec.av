@@ -1,0 +1,112 @@
+// CSV as files hold it: quotes, line breaks within them, each way a line and a file may end, and what is refused, at its line.
+use @std.csv.{CsvError, csv_text, open_csv, parse_csv}
+use @std.io.{write_bytes, write_text}
+use @std.test.{case_dir, must, same}
+use @std.text.{repeat}
+
+/// The rows of `text`, each field between brackets and each row on a line, or why there are none.
+fn read(text: string, separator: string = ",") -> string { told(parse_csv(text, separator)) }
+
+fn told(read: Result<List<List<string>>, CsvError>) -> string {
+    match read { .Ok(rows) -> shown(rows), .Err(e) -> e.describe().message }
+}
+
+fn shown(rows: List<List<string>>) -> string { rows.map((row) -> row.map("[${it}]").join("")).join("|") }
+
+/// The rows of the file at `path`, read one at a time.
+fn rows_at(path: string) -> Result<List<List<string>>, CsvError> {
+    let file = open_csv(path)?
+    defer file.close()
+    mut rows: List<List<string>> = []
+    while true {
+        let row? = file.next()? else { break }
+        rows.push(row)
+    }
+    .Ok(rows)
+}
+
+/// The rows of a file that holds `octets`.
+fn filed(octets: Bytes) -> string {
+    let path = "${case_dir()}/t.csv"
+    let _ = must(write_bytes(path, octets, makes_dirs: true))
+    told(rows_at(path))
+}
+
+spec "csv, read" {
+    then "is rows of fields, an empty one a field too" { same(read("a,b\n1,\n,\n"), "[a][b]|[1][]|[][]") }
+    then "of nothing, or of blank lines, has no row" { same("${read("")}${read("\n\r\n\n")}", "") }
+    then "ends its last row without a line's end, a separator at the very end too" {
+        same("${read("a,b\n1,2")} ${read("a,")} ${read("a,\"b\"")}", "[a][b]|[1][2] [a][] [a][b]")
+    }
+    then "ends a line as Windows does, and passes over a blank one" { same(read("a,b\r\n\r\n1,\"2\"\r\n"), "[a][b]|[1][2]") }
+    then "holds a comma, a line break and a quote within quotes, a return kept there" {
+        same(
+            read("\"a,b\",\"c\nd\",\"say \"\"hi\"\"\"\n\"x\r\ny\",\"\",\"\"\"\"\n"),
+            "[a,b][c\nd][say \"hi\"]|[x\r\ny][][\"]",
+        )
+    }
+    then "takes a quote inside an unquoted field as it stands" { same(read("5\" pipe,1\n"), "[5\" pipe][1]") }
+    then "passes over a byte order mark at its start, before a quote too" { same(read("${mark()}\"a\",b\n"), "[a][b]") }
+    then "may be parted by another character" { same(read("a,b\t\"c\td\"\n", "\t"), "[a,b][c\td]") }
+}
+
+/// The byte order mark.
+fn mark() -> string { [239, 187, 191].bytes()!.text()! }
+
+spec "csv that is wrong" {
+    then "is told at the line of the row, the line breaks within quotes counted" {
+        same(
+            ["a,b\n1\n", "a\n\"x\ny\"\n\n1,2\n", "a\n\"b\nc\n", "a\n\"b\"c\n", "\"a\"\rb\n"]
+                .map(read(it))
+                .join("\n"),
+            [
+                "line 2: a row of length 1, where the first is of length 2",
+                "line 5: a row of length 2, where the first is of length 1",
+                "line 2: a quote in this row is never closed",
+                "line 2: a closing quote ends its field, and more of the field follows it; a quote within quotes is written twice",
+                "line 1: a closing quote ends its field, and more of the field follows it; a quote within quotes is written twice",
+            ].join("\n"),
+        )
+    }
+    then "is told in a file too, what is no text among it" {
+        same(filed("a\nb\n".bytes().concat([255, 10].bytes()!)), "line 3: this is not UTF-8")
+    }
+    then "is refused again when it is asked for again" {
+        let path = "${case_dir()}/again.csv"
+        let _ = must(write_bytes(path, "a\n".bytes().concat([255, 10].bytes()!), makes_dirs: true))
+        let file = must(open_csv(path))
+        defer file.close()
+        (0..3).all((_i) -> file.next() is .Err(_))
+    }
+    then "where there is no file, says which" { same(told(rows_at("/nowhere/t.csv")), "`/nowhere/t.csv` does not exist") }
+}
+
+spec "a csv file, a row at a time" {
+    then "is what its text is, wherever a part of it ends" {
+        // rows of growing length, so that the 256 KiB a part holds end in each place of a row, within quotes as without
+        let rows = [["${i}", "né, ${i}\n\"q\"", repeat("x", i % 97)] for i in 0..30000]
+        let path = "${case_dir()}/long.csv"
+        let _ = must(write_text(path, csv_text(rows), makes_dirs: true))
+        must(rows_at(path)) == rows
+    }
+    then "holds a field longer than many parts, and ends without a line's end" {
+        let long = repeat("one\n", 1500000)
+        same("${filed("\"${long}\",b".bytes()) == "[${long}][b]"}", "true")
+    }
+    then "passes over the mark and blank lines" { same(filed("${mark()}a,b\n\n1,2\n\n".bytes()), "[a][b]|[1][2]") }
+    then "of no octets has no row" { same(filed("".bytes()), "") }
+}
+
+spec "csv, written" {
+    then "puts in quotes what has to be, and no more" {
+        same(
+            csv_text([["a b", "c,d"], ["say \"hi\"", "x\ny"], ["", ""]]),
+            "a b,\"c,d\"\n\"say \"\"hi\"\"\",\"x\ny\"\n,\n",
+        )
+    }
+    then "reads back as it was, a row of one empty field too" {
+        let rows = [[""], ["a\r"], ["\""], [","], ["\n"]]
+        must(parse_csv(csv_text(rows))) == rows
+    }
+    then "is parted by what it is told" { same(csv_text([["a,b", "c\td"]], "\t"), "a,b\t\"c\td\"\n") }
+}

@@ -21,7 +21,11 @@ use @std.avra.features.declarations.documented.{
 use @std.avra.features.declarations.shown.{AvraShownOutcome, OPENS, outcome_of}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.read.{AvraManifestTool}
+use @std.avra.features.quotes.lint_findings.{AvraLint as SayingLint}
+use @std.avra.features.quotes.lints.{LINTS, AvraLint, AvraPackage as LintsPackage}
 use @std.avra.homes.{PRELUDE}
+use @std.avra.importing.{LINT}
+use @std.avra.items.{AvraSourceFile}
 use @std.avra.package.{AvraPackage}
 use @std.avra.package_names.{AvraPackageName}
 use @std.avra.spelling.{named_few, nearest_first, slips_of}
@@ -171,8 +175,8 @@ fn home_under(at: string, module: string) -> string {
     if module == "" { at } else { "${at}.${module}" }
 }
 
-/// What the file `f` shares.
-fn shared(f: AvraDocsFile) -> List<AvraDocumented> { f.docs.declared.filter(it.exported) }
+/// What the file `f` tells every package of.
+fn shared(f: AvraDocsFile) -> List<AvraDocumented> { f.docs.declared.filter(it.offered()) }
 
 /// The files `files`, told under `named`: a line each declaration where `lines`, else their names.
 fn group_told(named: string, files: List<AvraDocsFile>, lines: bool, opening: List<string>) -> List<
@@ -187,8 +191,11 @@ fn group_told(named: string, files: List<AvraDocsFile>, lines: bool, opening: Li
     )
 }
 
-/// The declaration `d` on one line: how it is written, a type and an enum by what it is called alone.
-fn written_short(d: AvraDocumented) -> string { if d.parts.is_empty() { d.signature.split("\n").map(it.trim()).join(" ") } else { "${d.kind.said()} ${d.name}" } }
+/// The declaration `d` on one line: how it is written, a type, an enum and a lint by what it is called alone.
+fn written_short(d: AvraDocumented) -> string { if d.parts.is_empty() && !d.lint { d.signature.split("\n").map(it.trim()).join(" ") } else { "${kind_said(d)} ${d.name}" } }
+
+/// What kind of thing `d` is, in a word.
+fn kind_said(d: AvraDocumented) -> string { if d.lint { LINT } else { d.kind.said() } }
 
 /// The declarations `ds`, a line each, and what its doc says first.
 fn lines_told(ds: List<AvraDocumented>) -> List<string> {
@@ -213,8 +220,21 @@ fn declaration_told(t: AvraDocsTold, own: AvraPackageName?) -> List<string> {
     ["# ${d.name}", ""]
         .concat(coded(brought.concat(d.marks).concat(body)))
         .concat(if d.doc.is_empty() { [] } else { held_told(d.doc).concat([""]) })
+        .concat(lint_told(t))
         .concat(case_told(case_shown(t.package, d)))
         .concat(t.impls.filter(!it.methods.is_empty()).flat_map(impl_told))
+}
+
+/// The lint `d` of the file `file` of `package` as a check reads it; none where it is no lint, or one no check can read.
+fn lint_read(package: AvraPackageName, file: AvraSourceFile, d: AvraDocumented) -> AvraLint? { if d.lint { AvraPackage { name: package }.lints_of(file).find(it.name == d.name) } else { null } }
+
+/// Which checks ask the lint `t`, the kind they say it by, and whether they write what it gives; nothing where it is no lint.
+fn lint_told(t: AvraDocsTold) -> List<string> {
+    if !t.declared.lint { return [] }
+    let l? = lint_read(t.package, t.file, t.declared) else { return ["No check can read this lint: `avra check` says why.", ""] }
+    let asks = if t.package == LINTS { "Every `avra check` asks it" } else { "`avra check` asks it of `${t.package}`" }
+    let writes = if l.writes == null { "it gives nothing to write instead" } else { "`avra check --fix` writes its `after` where that is the same program" }
+    ["${asks}, and says it as `${l.voice().kind?.word ?? ""}`; ${writes}.", ""]
 }
 
 /// The case `c` that shows a name used, in a file of specs as a reader writes one; nothing where none does.
@@ -365,25 +385,49 @@ fn worded_json(w: AvraDocsWorded) -> Json {
 /// What the files `files` of the package `package` share, each as JSON.
 fn files_json(package: AvraPackageName, files: List<AvraDocsFile>) -> List<Json> {
     files.flat_map(
-        (f) -> shared(f).map((d) -> declared_json(package, d, f.docs.impls.filter(it.of == d.name))),
+        (f) -> shared(f).map(
+            (d) -> declared_json(
+                package,
+                AvraSourceFile.Written(f.path),
+                d,
+                f.docs.impls.filter(it.of == d.name),
+            ),
+        ),
     )
 }
 
-fn told_json(t: AvraDocsTold) -> Json { declared_json(t.package, t.declared, t.impls) }
+fn told_json(t: AvraDocsTold) -> Json { declared_json(t.package, t.file, t.declared, t.impls) }
 
-/// The declaration `d` of the package `package` with what it holds and the fns the impls `impls` give it.
-fn declared_json(package: AvraPackageName, d: AvraDocumented, impls: List<AvraDocumentedImpl>) -> Json {
+/// The declaration `d` of the file `file` of the package `package` with what it holds and the fns the impls `impls` give it.
+fn declared_json(
+    package: AvraPackageName,
+    file: AvraSourceFile,
+    d: AvraDocumented,
+    impls: List<AvraDocumentedImpl>,
+) -> Json {
     Json.Obj(
         [
             field("address", Json.Str(d.address())),
-            field("kind", Json.Str(d.kind.said())),
+            field("kind", Json.Str(kind_said(d))),
             field("signature", Json.Str(d.signature)),
             field("prose_lines", prose_json(d.doc)),
             field("package", Json.Str(package)),
             field("members", Json.Arr(d.members.concat(d.parts).map(written_json))),
             field("fns", Json.Arr(impls.flat_map(it.methods).map(written_json))),
-        ].concat(case_json(case_shown(package, d))),
+        ]
+            .concat(lint_json(lint_read(package, file, d)))
+            .concat(case_json(case_shown(package, d))),
     )
+}
+
+/// The lint `l` as a field: the kind a check says it by, and whether one writes what it gives; none where there is none.
+fn lint_json(l: AvraLint?) -> List<Field> {
+    if l == null { return [] }
+    let fields = [
+        field("kind", Json.Str(l!.voice().kind?.word ?? "")),
+        field("fixes", Json.Bool(l!.writes != null)),
+    ]
+    [field("lint", Json.Obj(fields))]
 }
 
 /// The case `c` that shows a name used, as a field: the lines that bring in what it reads, and its own; none where none does.

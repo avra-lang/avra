@@ -1,0 +1,222 @@
+// A reading that moves by itself is never judged alone: its limit is made of what the last tables read as well, and past it, it is read again.
+// No limit is wider for that where a rise is real.
+use @std.engine.work.{EngineWork, EngineWorkDone}
+use @std.test.{facts, same}
+use measure.kept.{MeasureBook, MeasureKept}
+use measure.limit.{MeasureJudged}
+use runs.cost.{WispRow, landing_gate}
+use runs.first_built.{first_twice}
+use runs.ceiling.{ceilings_judged}
+use runs.landing.{WispLanded}
+use runs.profiled.{profile_judged}
+use runs.turns.{by_middle_turn}
+use runs.way.{WispWay}
+use runs.usual.{WispUsual, WispUsualRow, usual_of}
+
+/// What ten tables read of one clock, the newest first, in microseconds, from runners of two paces.
+const TEN: List<int> = [65684, 79184, 46716, 43974, 67281, 48766, 42648, 44852, 43881, 65375]
+
+const NONE: WispUsual = WispUsual { rows: [] }
+
+fn build(micros: int) -> EngineWorkDone {
+    EngineWorkDone {
+        work: [EngineWork { of: "o.av:typed", computed: 1, micros: micros }],
+        instructions: null,
+        peak_octets: 0,
+        micros: 2000000,
+        cpu: 4000000,
+    }
+}
+
+/// The clock of a family that took `after` beside `before`, where `usual` is known.
+fn clock(after: int, before: int, usual: WispUsual = NONE) -> MeasureJudged {
+    usual.over(
+        profile_judged(.Library, build(before), build(after), again: true).filter(
+            it.reading.seat.of == .FamilyCpu,
+        ),
+    )[0]
+}
+
+/// The tables of landings that read `reads` of that clock, the newest first.
+fn tables(reads: List<int>) -> List<List<WispRow>> { [[clock(read, read).gated()] for read in reads] }
+
+/// Ten readings, the newest first, that rose by a fiftieth at each landing from `from`.
+fn risen(from: int) -> List<int> {
+    [from * (100 + 2 * n) / 100 for n in 0..10].fold(
+        [],
+        (all: List<int>, n: int) -> [n].concat(all),
+    )
+}
+
+spec "the limit of a clock" {
+    then "is made from the least of the last ten tables where what it is set beside is less than any of them" {
+        let r = clock(63524, 22100, usual_of(tables(TEN)))
+        facts(
+            {
+                "by the reading beside it alone it is refused": !clock(63524, 22100).held(),
+                "it is held": r.held() && r.most() == 71177,
+                "the gate says so": (landing_gate([r.gated()], "") catch why -> why).contains(
+                    "less than any of the 10 tables",
+                ),
+                "and nothing where the first two hold it": clock(50000, 43000, usual_of(tables(TEN))).gated().noted == null,
+                "it says both": r
+                    .told()
+                    .contains(
+                        "beside 22.1 ms, less than any of the 10 tables before read, 42.6 ms at the least, at most 71.1 ms",
+                    ),
+            },
+        )
+    }
+    then "still refuses a true jump at the first landing that brings it, whatever was read beside it" {
+        let usual = usual_of(tables(TEN))
+        facts(
+            {
+                "beside a usual reading": !clock(110000, 65684, usual).held(),
+                "beside an odd one": !clock(110000, 22100, usual).held(),
+            },
+        )
+    }
+    then "is no wider after a slow rise over ten tables: what is set beside it holds it, and an odd low reading has it held to where the rise began" {
+        let rise = risen(100000)
+        let usual = usual_of(tables(rise))
+        let newest = rise[0]
+        facts(
+            {
+                "as it was beside the newest": clock(newest, newest, usual).most() == clock(newest, newest).most(),
+                "to where it began beside an odd one": clock(newest, 30000, usual).most() == 140000,
+                "another tenth on it is refused there": !clock(newest * 122 / 100, 30000, usual).held(),
+            },
+        )
+    }
+    then "is no wider once a landing mended the row: its own table read the low amount too" {
+        let usual = usual_of(tables([22000].concat(TEN)))
+        !clock(63524, 22100, usual).held()
+    }
+    then "rests on no fewer than five tables, on none past the tenth, and on none where the newest lacks the row" {
+        let known = (all: List<List<WispRow>>) -> usual_of(all)
+            .rows
+            .map("${it.least} of ${it.of}")
+            .join(", ")
+        same(
+            [
+                known(tables(TEN.take(4))),
+                known(tables(TEN.take(5))),
+                known(tables(TEN.concat([10]))),
+                known([[]].concat(tables(TEN))),
+            ].join("; "),
+            "; 43974 of 5; 42648 of 10; ",
+        )
+    }
+    then "is a clock's alone: a count is held as it was" {
+        let count = clock(9, 3) with { limit: .Beside(100, 0) }
+        let as_count = count with { reading: count.reading with { seat: count.reading.seat with { of: .Reads } } }
+        let known = WispUsual {
+            rows: [
+                WispUsualRow { row: as_count.row(), least: 100, of: 10 },
+                WispUsualRow { row: count.row(), least: 100, of: 10 },
+            ],
+        }
+        same(known.over([as_count, count]).map("${it.held()}").join(" "), "false true")
+    }
+}
+
+spec "a clock past its limit, by the turns after the first" {
+    let by = (first: int, later: List<int>) -> by_middle_turn(
+        clock(first, 50000),
+        later.map([clock(it, 50000)]),
+    )
+    then "is refused where the middle of its own readings is past it too, and says both" {
+        let r = by(120000, [60000, 110000, 115000])
+        !r.held() &&
+            r.told().contains("read again 110.0 ms beside 50.0 ms") &&
+            r.reading.amount == 120000
+    }
+    then "is held where that is within it, told as held only the second time, by the gate as well" {
+        let r = by(120000, [60000, 62000, 115000])
+        let row = r.gated()
+        facts(
+            {
+                "held": r.held() && row.noted == true,
+                "both told": r
+                    .told()
+                    .contains("WITHIN ITS LIMIT ONLY AS IT WAS READ AGAIN, first 120.0 ms beside 50.0 ms"),
+                "the gate says so": (landing_gate([row], "") catch why -> why).contains("ONLY AS IT WAS READ AGAIN"),
+                "nothing of one held at once": (landing_gate([clock(50000, 50000).gated()], "") catch why -> why).is_empty(),
+            },
+        )
+    }
+    then "one within it first is refused where the later ones are past it" { !by(60000, [120000, 110000, 60000]).held() && by(60000, [60000, 120000, 60000]).held() }
+}
+
+/// What a compiler held as it was built from nothing, by a book that keeps 1,400,000,000 octets.
+fn held(octets: int) -> List<MeasureJudged> {
+    let built = WispLanded {
+        side: .After,
+        edit: .First,
+        took: 1,
+        peak: null,
+        done: EngineWorkDone { work: [], instructions: null, peak_octets: 0, live_octets: octets },
+    }
+    let book = MeasureBook {
+        kept: [
+            MeasureKept {
+                measure: "held ceiling",
+                program: "the compiler",
+                after: "first build",
+                amount: 1400000000,
+            },
+        ],
+    }
+    ceilings_judged([built], book, .HeldCeiling)
+}
+
+spec "what a build from nothing held" {
+    // what is made of one that held `first` where another holds `second`, and how many others were built
+    let read = (first: int, second: int) -> {
+        let more = Cell.new(0)
+        let row = first_twice(
+            held(first),
+            () -> {
+                more.set(more.get() + 1)
+                .Ok(held(second))
+            },
+        )[0]
+        "${row.held()} ${row.reading.amount / 1000000} ${row.again} ${more.get()}"
+    }
+    then "past its ceiling is built once more, and refused where that is past it too" {
+        same(
+            "${read(1423481251, 1399722347)}; ${read(1430000000, 1428000000)}",
+            "true 1399 true 1; false 1430 false 1",
+        )
+    }
+    then "within it is built no more" { same(read(1399722347, 0), "true 1399 false 0") }
+    then "that rises by a fiftieth at a landing is refused at the first, and one that rises by less once it is past what the book keeps" {
+        let landed = (parts: int) -> [n for n in 1..11 if !read(1400000000 + n * parts * 1400000, 1400000000 + n * parts * 1400000).starts_with(
+            "false",
+        )]
+            .length
+        same("${landed(20)} ${landed(2)}", "0 5")
+    }
+    then "is read again of a build given the very words of the first, over a store of its own" {
+        let first = WispWay {
+            store: .Fresh,
+            keeps: "build/proved/first",
+            leaves: "build/left",
+            answers: true,
+            tree: "/t",
+        }
+        let next = first.once_more("build/proved/next")
+        let words = (w: WispWay) -> match w.building("p", "s") {
+            .Ok(c) -> c.args.join(" "),
+            .Err(why) -> why,
+        }
+        facts(
+            {
+                "its words": words(next) == words(first) && words(first).contains("--time"),
+                "its store": next.store == .Fresh && next.leaves == null,
+                "what the first made stays": next.keeps == "build/proved/next",
+            },
+        )
+    }
+    then "stands by its one reading where no other build could be made, and is refused" { !first_twice(held(1430000000), () -> .Err("no room"))[0].held() }
+}
