@@ -130,9 +130,9 @@ store_beside() { # <store> <dir> [<secs>]
 }
 # Whether the pool holds every part of the packs on stdin.
 packs_stand() { local l; l=$(pool_names | cut -d' ' -f2); awk 'NR == FNR { has[$1]; next } { for (i = 0; i < $2; i++) if (!(($1 "." i) in has)) exit 1 }' <(echo "$l") -; }
-# Whether <mb> more beside the packs on stdin come to over half the full one, or to more than a runner lays: one full pack then sends
-# less than the small ones and the full one after them.
-packs_due() { awk -v more="$1" -v most="$POOL_MOST" '{ mb += $3 } NR == 1 { full = $3 } END { exit !(mb - full + more > full / 2 || mb + more > most) }'; }
+# Whether <mb> more beside the packs on stdin come to over half the full one, or to more than the <most> MB a runner lays: one full pack
+# then sends less than the small ones and the full one after them.
+packs_due() { awk -v more="$1" -v most="${2:-$POOL_MOST}" '{ mb += $3 } NR == 1 { full = $3 } END { exit !(mb - full + more > full / 2 || mb + more > most) }'; }
 # The files stdin names of the root <root> in <dir>, and its `avra3`, packed, encrypted and cut into parts there.
 packed() { # <dir> <root>
   ( set -o pipefail; cd "$1" && { sed "s|^|engine3/$2/|"; echo avra3; } | tar cf - -T - | zstd -T0 -3 -q | penc | split -d -a 3 -b "$POOL_PART" - part. )
@@ -181,25 +181,38 @@ packs_swept() { # <commit> <chain>
 # The files of the root at <dir> that no pack holds which the asking run's store was begun with, and their MB.
 added_names() { ( cd "$1" && find blobs segments -type f | LC_ALL=C sort ) | awk 'NR == FNR { has[$1]; next } !($1 in has)' "$STORE/based.names" -; }
 added_mb() { echo $(( ($(added_names "$1" | (cd "$1" && tr '\n' '\0' | du -cb --files0-from=- 2>/dev/null) | tail -n 1 | cut -f1) + 1048575) / 1048576 )); }
+# As what <mb> more beside the packs the asking run's store was begun with are sent for <commit>: nothing is said where the trunk may be given
+# them. Where it may only be given a whole pack, since a runner lays no more, they go <apart> if the asker takes that: for a table alone, which
+# lays them once, and no name is ever given them. It fails where that is not taken, and where they come to over half a whole one.
+sent_as() { # <commit> <mb> [<apart>]
+  local chain; chain=$(sed 1d "$STORE/based")
+  packs_due "$2" <<< "$chain" || return 0
+  [ -z "${3:-}" ] || packs_due "$2" 1e9 <<< "$chain" || { echo ".$3"; return 0; }
+  echo "trunk-ready $1: $2 MB are new, too much for a pack beside the others: a whole one is to be put" >&2; return 1
+}
+# What tells of the packs sent last for <commit> that nobody has named, apart or not.
+packs_sent() { # <commit>
+  local n; n=$(pool_names | cut -d' ' -f2 | grep -E "^trunk-$1[.][0-9]+-[0-9]+([.]apart)?[.]told\$" | sort -t. -k2,2n | tail -n 1)
+  [ -z "$n" ] || packs_told "${n#trunk-}"
+}
 # <commit>'s compiler <dir>/avra3 and what its proof answered over the packs its store was begun with, sent as one pack more: what else a
 # root is to hold is built over it first, and nothing is compacted. It is looked at while it is sent.
-trunk_grown() { # <commit> <dir> <root>
-  local c=$1 w=$2 root=$3 mb check pack
-  mb=$(added_mb "$STORE/engine3/$root")
-  ! sed 1d "$STORE/based" | packs_due "$mb" || { echo "trunk-ready $c: $mb MB are new, too much for a pack beside the others: a whole one is to be put" >&2; return 1; }
+trunk_grown() { # <commit> <dir> <root> [<apart>]
+  local c=$1 w=$2 root=$3 mb check pack as
+  sent_as "$c" "$(added_mb "$STORE/engine3/$root")" "${4:-}" > /dev/null || return 1
   put_built "trunk-ready $c" "$w/avra3" "$STORE" "$root" "$w" || return 1
   stepped "what it is to hold built"
   SETTLED_S=ended settled "$root" "$w" || { echo "trunk-ready $c: its root could not be linked" >&2; return 1; }
   added_names "$w/engine3/$root" > "$w/new"
-  mb=$(added_mb "$w/engine3/$root")
-  ! sed 1d "$STORE/based" | packs_due "$mb" || { echo "trunk-ready $c: $mb MB are new, too much for a pack beside the others: a whole one is to be put" >&2; return 1; }
+  mb=$(added_mb "$w/engine3/$root"); as=$(sent_as "$c" "$mb" "${4:-}") || return 1
   # before anything is asked of it, since an answer may have it let go of a file
   packed "$w" "$root" < "$w/new" || { echo "trunk-ready $c: not packed" >&2; return 1; }; stepped "linked and packed"
   ( held_whole "$w/avra3" "$root" "$w" > "$w/held" || { cat "$w/held" >&2; echo "trunk-ready $c: what is packed of $STORE/engine3/$root does not hold what it is to" >&2; exit 1; }
     left_alone "AVRA_MACHINE_STORE_DIR=$w" && verified "$w/avra3" "$w" || { echo "trunk-ready $c: a kept build of its root reaches what lies nowhere in it" >&2; exit 1; } ) & check=$!
   pack_sent "$c" "$w" "$root" "$mb" "$(sed 1d "$STORE/based")" "$check" || return 1
-  pool_up "$w/told" "$pack.told" || { echo "trunk-ready $c: what tells of its pack did not go up" >&2; return 1; }
+  pool_up "$w/told" "$pack$as.told" || { echo "trunk-ready $c: what tells of its pack did not go up" >&2; return 1; }
   stepped "sent, asked again and verified"; cat "$w/held"; echo "$steps"
+  [ -z "$as" ] || echo "sent for a table alone: with it a runner would lay more than $POOL_MOST MB, so the trunk is to be given a whole one"
   echo "ready $mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s, the last of $(wc -l < "$w/chain") packs: $root"
 }
 # What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler and std-avra, each checked, and the compiler linked whole and as a development
@@ -317,7 +330,7 @@ graphs_laid() ( # <compiler> <store> <root> <dir>
 # What the asking run's store added to the packs it was begun with, sent as one pack more beside them that nobody names yet: `ready`. It
 # fails and leaves nothing where that is too much, where they are too many, or where the pool holds them no more: a store begun with them holds what every compiler before
 # this one answered too, so the whole one is put from another.
-trunk_ready() { # <commit> <avra3>
+trunk_ready() { # <commit> <avra3> [<apart>]
   if ! over_copy; then over_run trunk_ready "$@"; return; fi
   local c=$1 t=$TRUNKS/$1 root w s t0 chain
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
@@ -327,7 +340,7 @@ trunk_ready() { # <commit> <avra3>
   elif [ "$(head -n 1 "$STORE/based")" != "$root" ]; then echo "trunk-ready $c: its store was begun with the packs of $(head -n 1 "$STORE/based"), and its compiler opens $root, where they answer nothing" >&2; s=1
   elif [ "$(wc -l <<< "$chain")" -ge "$PACKS_MOST" ]; then echo "trunk-ready $c: it stands on $(wc -l <<< "$chain") packs already" >&2; s=1
   elif ! packs_stand <<< "$chain"; then echo "trunk-ready $c: a pack it stands on is gone from the pool" >&2; s=1
-  else trunk_grown "$c" "$w" "$root"; s=$?; fi
+  else trunk_grown "$c" "$w" "$root" "${3:-}"; s=$?; fi
   emptied "$w"; return $s
 }
 # What was last sent for <commit> and left without a name given it, or what was sent by <word>, however much was sent since, whose compiler

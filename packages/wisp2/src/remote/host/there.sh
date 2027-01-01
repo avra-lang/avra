@@ -60,8 +60,8 @@
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
 #   trunk-ready <commit> <avra3>        that of a store begun by `store-based` sent: what it added alone, as one pack more, which nobody is given
-#                                       before it has a name, `ready`; nothing, and refused,
-#                                       where that comes to over half a whole one
+#                                       before it has a name, `ready`: none is ever given one that is more than a runner lays, which
+#                                       a table asks for. Nothing, and refused, where that comes to over half a whole one
 #   trunk-name <commit>                 what was sent so given its name, by any runner: `named`; trunk-name-of <commit> <word> <sha256>: a put's by its <word>
 #   trunk-more <commit> <avra3>         both, one after the other
 #   trunk-named <commit> <as>           what stands on the pool as <as>'s told as <commit>'s too, and no octet of it sent again: `named`
@@ -592,11 +592,11 @@ own_is() { # <key> <sha256>
   mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX"); own_got "$n" "$2" "$w" && ok=0; find "$w" -delete; return $ok
 }
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
-# runner's own; nothing where what stands there was laid before. It fails where the pool has none, or it did not come whole.
-trunk_got() { # <commit> [unasked]
+# runner's own; nothing where what stands there was laid before; `sent` takes what nobody named too. It fails where the pool has none, or it did not come whole.
+trunk_got() { # <commit> [unasked | sent]
   local c=$1 t=$TRUNKS/$1 told root sum chain mb w t0 t1 only= p beside=; ! is_beside "$1" || beside=beside
   pool_there || return 1
-  told=$(packs_told "$c"); read -r _ root _ sum <<< "$told"
+  told=$(packs_told "$c"); [ "${2:-}" != sent ] || [ -n "$told" ] || told=$(packs_sent "$c"); read -r _ root _ sum <<< "$told"
   [ -n "$sum" ] || { [ -z "${2:-}" ] || if pool_names | cut -d" " -f2 | grep -qxF "trunk-$c"; then echo "trunk $c: the pool names it, and what tells of it did not come" >&2; else echo "trunk $c: the pool holds none of it" >&2; fi; return 1; }
   chain=$(sed 1d <<< "$told")
   # a client asks for the trunk's head alone, and the pool is told once that this was one
@@ -1211,8 +1211,8 @@ case $1 in
   trunk) asks_for "$2" "${3:-}"; trunk_state "$2" "${3:-}"; trunk_topped "$2" ;;
   trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ${4:+"$4"} ;;
   trunk_put) trunk_put "$2" "${3:-}" "${4:-}" ;;
-  trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
-  trunk_ready) trunk_ready "$2" "$3" ;;
+  trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" $([ "$1" = trunk-more ] || echo apart) && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
+  trunk_ready) trunk_ready "$2" "$3" "${4:-}" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
   trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;; release-tried) release_tried "$2" "${3:-}" ;; release-laid) release_laid "${2:-}" ;; release-made) release_made "$2" ;; llvm-laid) llvm_laid "${2:-}" ;;
   trunk-ahead) with_lock "$4/ahead.lock" "$SELF" trunk_ahead "$2" "$3" "$4" "$5" ;;
