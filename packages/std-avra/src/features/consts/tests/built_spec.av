@@ -1,0 +1,50 @@
+// What finding the consts a build works out reads: whether one is an `asset` is told once for its file, so a file that
+// declares more of them reads no more.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraPart}
+use settle.{AvraPackage as SettlingPackage}
+use tests.package_support.{P, listed_from}
+
+/// A kind that reads any file, and a const another reads.
+const KIND: string = "type K = { n: int }\n\nimpl K {\n    static fn provide(_p: string, o: Bytes, _d: string) -> K? { K { n: o.length } }\n}\n\nfn six() -> int { 6 }\n\nconst BASE: int = six()\n\n"
+
+/// What finding the consts a build works out came to: how many, and how many answers it read.
+type Found = { consts: int, reads: int }
+
+/// It, of a file of `assets` assets and `plain` consts that read another.
+fn found(assets: int, plain: int) -> Found {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package(P.name).at("src/x.txt"), "words")
+    let _ = listed_from(
+        [
+            "src/main.av",
+            KIND +
+                ["asset a${i}: K = \"src/x.txt\"\n" for i in 0..assets].join("") +
+                ["const c${i}: int = BASE + ${i}\n" for i in 0..plain].join(""),
+        ],
+    )
+    let built = P.consts_built(AvraPart.Package).length
+    let reads = [ctx.engine.traces_of(q.key)[0].reads().length for q in ctx.engine.done.get() if q.question.query.ends_with(".consts_built")][0]
+    Found { consts: built, reads: reads }
+}
+
+spec "finding the consts a build works out" {
+    given "a file of assets" {
+        then "ten more of them are found, and no more is read" {
+            let few = found(2, 0)
+            let many = found(12, 0)
+            same("${few.consts} ${many.consts} ${many.reads - few.reads}", "2 12 0")
+        }
+    }
+    given "consts that read another" {
+        then "each is asked one thing alone: whether it comes to a declaration" {
+            let few = found(1, 2)
+            let many = found(1, 12)
+            same("${many.consts} ${many.reads - few.reads}", "1 10")
+        }
+    }
+}
