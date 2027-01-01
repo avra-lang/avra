@@ -2,19 +2,18 @@
 //! writes in its place is offered only where that types as the code it replaces, holds the same parts, and reads each as
 //! often: so what it offers is the same program, and elsewhere its words are said alone.
 //!
-//! A lint is asked of a text that holds every word it writes, and filed under the kind of entry its shape ends at. An item
-//! that may hold one is walked as it is written, once for every lint, and a definition is read as it means, and typed, only
-//! where one of them holds a shape. What they find is one answer, over one a directory.
+//! A lint is asked of a text that holds every word it writes, and filed under the kind of entry its shape ends at. A
+//! definition whose text may hold one is read as it means, and walked once for every lint; it is typed only where it holds a
+//! shape. What they find is one answer, over one a directory.
 //!
-//! COST: nothing with no lint asked, and one kept answer read where nothing moved; else a search of a file's text for each word a lint writes, and of each item's for those
-//! the file holds; then one look-up an entry of an item that may hold one, and one match a lint standing there. What a lint would write is typed by itself, each part a value of the type it has
+//! COST: nothing with no lint asked, and one kept answer read where nothing moved; else a search of a file's text for each word a lint writes, and of each definition's, as typing cut them, for those
+//! the file holds; then one look-up an entry of a definition that may hold one, and one match a lint standing there. What a lint would write is typed by itself, each part a value of the type it has
 //! where it stands, once for the same types in a file; the item it lands in is read again and never typed. Tree patterns with holes, as Coccinelle's
 //! (Padioleau, Lawall, Hansen, Muller, "Documenting and automating collateral evolutions in Linux device drivers", EuroSys
 //! 2008), found by the kind each ends at.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question, whole}
-use @std.path.{dir_of}
-use @std.syntax.{SyntaxHead, SyntaxKind, SyntaxSpan, SyntaxTree, SyntaxType, head_named}
+use @std.syntax.{SyntaxHead, SyntaxSpan, SyntaxTree, SyntaxType, head_named}
 use @std.text.{line_starts}
 use avra.{AVRA}
 use features.quotes.code.{AvraCode, place_ending}
@@ -38,8 +37,8 @@ use features.quotes.lints.{
 }
 use features.quotes.lint_sites.{sited}
 use names.{AVRA_SCOPING}
-use package.{AvraPackage, AvraPlacedSaid, definition_of, definitions_of, moved_said}
-use types.{AvraDeclaredTypes, typed_under}
+use package.{AvraPackage, AvraPlacedSaid, moved_said}
+use types.{AvraDeclaredTypes, directory_of, typed_under}
 
 /// What a lint found, and what to write in its place, where something is.
 @Encoded
@@ -78,17 +77,13 @@ export impl AvraPackage {
     @question
     fn linted() -> List<AvraLintPlaced> {
         if self.lints_asked().is_empty() { return [] }
-        self
-            .listed()
-            .grouped_by(dir_of(it.path()))
-            .values()
-            .flat_map((files) -> self.linted_among(files))
+        self.listed().map(directory_of(it.path())).distinct().flat_map((d) -> self.linted_beside(d))
     }
 
-    /// What the lints find in the files `files`, which stand in one directory: an edit asks again of its own alone.
+    /// What the lints find in the files standing in the directory `dir`, which its name alone asks: an edit asks again of its own
+    /// file, and reads no list of the others.
     @question
-    @whole("a directory's files are one listing: what is found in each is a kept answer of its own")
-    fn linted_among(files: List<AvraSourceFile>) -> List<AvraLintPlaced> { files.flat_map((f) -> self.linted_of(f)) }
+    fn linted_beside(dir: string) -> List<AvraLintPlaced> { self.standing_in(dir).flat_map((f) -> self.linted_of(f)) }
 
     /// What the lints find in the file `file`, definition by definition, each drawn where it stands: an edit draws again
     /// its own file's alone.
@@ -97,13 +92,14 @@ export impl AvraPackage {
         let text = self.text(file)
         let asked = self.lints_asked().filter(it.may_stand(text))
         if asked.is_empty() { return [] }
-        let pieces = self.pieces(file)
-        let holds = pieces.map(
-            (p) -> !lints_met(p.tree, asked.filter(it.may_stand(p.tree.text))).is_empty(),
-        )
-        if !holds.any(it) { return [] }
-        let found = [x with { said: moved_said(x.said, d) } for g in definitions_of(pieces) if g.any((i) -> holds[i]) for d in [definition_of(text, g.map(pieces[it]))] for x in self.linted_in(file, d.texts)]
+        let held = self
+            .definitions(file)
+            .filter((d) -> d.texts.any((x) -> asked.any(it.may_stand(x))))
+        let found = [x with { said: moved_said(x.said, d) } for d in held for x in self.linted_in(file, d.texts)]
+            .distinct()
+        if found.is_empty() { return [] }
         let lines = line_starts(text)
+        let pieces = self.pieces(file)
         [lint_placed(self.placed_said(file, s!.said), s!.becomes, s!.owner) for x in found for s in [sited(x, text, lines, pieces)] if s != null]
     }
 
@@ -120,11 +116,22 @@ export impl AvraPackage {
         let code = (e: int) -> AvraCode {
             file: read,
             members: (h, n) -> self.file_layers(file).members_of(h, n),
+            reaches_out: (held) -> self.calls_out(file, texts, held),
             at: place_ending(t, e),
         }
         [f! for m in met for f in [
             if known { self.found(file, texts, m.lint, code(m.at)) } else { m.lint.unjudged(code(m.at)) },
         ] if f != null]
+    }
+
+    /// Whether a call at one of the nodes `held` of the definition of `texts` may reach past what it is handed: where its
+    /// calls are not known, one may.
+    fn calls_out(file: AvraSourceFile, texts: List<string>, held: List<int>) -> bool {
+        let calls = self.resolution(file, texts, null)
+        !calls.refused.is_empty() ||
+            calls.sites.any(
+                (s) -> held.contains(s.node) && self.callee_reaches_out(s.resolved.reaches()),
+            )
     }
 
     /// What `lint` finds of `code`, whose shape is its own: none where something it asks does not hold, and its words
@@ -235,7 +242,7 @@ export impl AvraPackage {
     @question
     fn lints_unasked() -> List<string> {
         self
-            .listed()
+            .lint_library()
             .flat_map(
                 (f) -> {
                     let wrote = self.faces(f).filter(it.instance != null).length
@@ -258,15 +265,12 @@ const AS_VALUE: string = "let _held = ("
 /// A lint, and the entry whose code is of its shape.
 type AvraLintMet = { lint: AvraLint, at: int }
 
-/// Each of `lints` under the kind of entry its shape ends at.
-fn lints_filed(lints: List<AvraLint>) -> Map<SyntaxKind, List<AvraLint>> { lints.grouped_by((l) -> AVRA.ends_at(l.finds.code)) }
-
 /// Each entry of `t` that is of the shape of one of `lints`, by one walk of it, each entry asking those alone whose shape
 /// ends at its kind: none in a template, whose code is judged where it lands.
 fn lints_met(t: SyntaxTree, lints: List<AvraLint>) -> List<AvraLintMet> {
     if lints.is_empty() { return [] }
-    let ending = lints_filed(lints)
-    let met = [AvraLintMet { lint: l, at: e } for e in 0..t.count() for l in ending.get(t.kind(e)) ?? [] if AVRA.taken(l.finds.code, t, e) != null]
+    let ends = lints.map(it.ends).distinct()
+    let met = [AvraLintMet { lint: l, at: e } for e in 0..t.count() if ends.contains(t.kind(e)) for l in lints if l.ends == t.kind(e) && AVRA.taken(l.finds.code, t, e) != null]
     if met.is_empty() || t.marked(AVRA_SCOPING.rules.opaque).is_empty() { return met }
     let quoted = t.quoted(AVRA_SCOPING)
     met.filter((m) -> !quoted[m.at])

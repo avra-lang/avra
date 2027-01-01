@@ -3,9 +3,14 @@
 //! under them is refused. So once a landing moved the compiler, `./conjure` makes one of the trunk from its seed on a runner, behind
 //! the files looked at again, over a store of its own that goes with it.
 //!
+//! AND WHETHER THE COMPILER IT MAKES IS SOUND. The seed compiles by the rules of its own day, so the trunk's source may lean on one it has
+//! not: a text of C's read after C let it go was whole on Linux and empty on a Mac, which clears what it frees. So that compiler then
+//! builds a small program and runs a small suite where C's `free` writes over what it is given. Where it fails, nothing lands but
+//! what says why. It sees no fault of a Mac's own linker, system or machine.
+//!
 //! WHAT IT CAME TO stands in the main checkout under the seed's own octets. A seed that was refused is not asked again, whatever lands,
 //! and is said of once: it refuses nothing, and the trunk builds by its own compiler as before.
-use @std.io.{text_at}
+use @std.io.{read_bytes, text_at}
 use @std.path.{joined_path}
 use @std.process.{Exit}
 use commands.land_apart.{ended_told, ran_apart}
@@ -28,12 +33,21 @@ export enum SeedWord {
     Refused
     /// Refused, and said by a landing.
     Told
+    /// It builds the trunk, and the compiler it makes fails.
+    Astray
 }
 
 const WORDS: List<SeedWord> = SeedWord.all()
 
 impl SeedWord {
-    fn told() -> string { match self { .Built -> "built", .Refused -> "refused", .Told -> "told" } }
+    fn told() -> string {
+        match self {
+            .Built -> "built",
+            .Refused -> "refused",
+            .Told -> "told",
+            .Astray -> "astray",
+        }
+    }
 }
 
 /// What the seed of the octets `seed` came to over the trunk as the landing at `tip` left it, whose words are in `log`.
@@ -50,21 +64,54 @@ export fn seed_in(line: string) -> SeedSaid? {
 /// Whether the seed of the octets `seed` is to build the trunk that the landing at `tip` moved the compiler of, by what was `said` last.
 export fn seed_due(said: SeedSaid?, seed: string, tip: WispCommit) -> bool {
     let last? = said else { return true }
-    last.seed != seed || last.word is .Built && last.tip != tip
+    let asked = match last.word { .Built or .Astray -> true, .Refused or .Told -> false }
+    last.seed != seed || asked && last.tip != tip
 }
 
-/// What a landing says of the seed of the octets `seed`, by what was `said` last: nothing but where that one was refused and nobody has said so.
+/// What a landing says of the seed of the octets `seed`, by what was `said` last: where that one was refused and nobody has said so, and
+/// where the compiler it makes fails, for as long as it does.
 export fn seed_words(said: SeedSaid?, seed: string) -> string {
     let last? = said else { return "" }
-    if last.seed != seed || !(last.word is .Refused) { return "" }
-    "!! THE SEED CANNOT BUILD THE TRUNK since ${last.tip.short()}, so a clone with no compiler makes none; `wisp2 seed` makes it anew: ${last.log}"
+    if last.seed != seed { return "" }
+    match last.word {
+        .Built or .Told -> "",
+        .Refused -> "!! THE SEED CANNOT BUILD THE TRUNK since ${last.tip.short()}, so a clone with no compiler makes none; `wisp2 seed` makes it anew: ${last.log}",
+        .Astray -> "!! THE COMPILER THE SEED MAKES OF THE TRUNK FAILS since ${last.tip.short()}, SO NOTHING LANDS ON IT: ${last.log}",
+    }
+}
+
+/// How a line of a commit's message begins that says why it lands over such a compiler.
+const SEED_PAID = "Seed:"
+
+/// Why nothing lands by `said` of the seed of the octets `seed` but what `messages` say why of, `log` what the step that said it was
+/// told; empty where that holds nothing.
+export fn seed_refusal(said: SeedSaid?, seed: string, messages: string, log: string) -> string {
+    if said?.word != SeedWord.Astray || seed_words(said, seed).is_empty() { return "" }
+    if messages
+        .split("\n")
+        .map(it.trim())
+        .any((l) -> l.starts_with(SEED_PAID) && l.length > SEED_PAID.length) { return "" }
+    "${seed_words(said, seed)}\n${fault_in(log).map("        ${it}\n").join("")}    the seed compiles by the rules of its own day, so look first for source that leans on a newer one: a text or an address of C's read after C let it go. C's `free` writes over what it is given there; a Mac's clears it, and only a Mac would show this else.\n    what mends it says so in a commit: ${SEED_PAID} <why>"
+}
+
+/// The words of that failure in `log`, the last of them.
+fn fault_in(log: string) -> List<string> {
+    let parts = log.split("${SEED_FAULT}\n")
+    if parts.length < 2 { [] } else { parts.last()!.split("\n").filter(!it.trim().is_empty()).take(FAULT_LINES) }
+}
+
+/// The same of the trunk of the main checkout `main`.
+export fn seed_holds(main: string, messages: string) -> string {
+    let said? = said_in(main) else { return "" }
+    let log = match read_bytes(said.log) { .Ok(b) -> b.text_lossy(), .Err(_) -> "" }
+    seed_refusal(said, seed_of(main) catch "", messages, log)
 }
 
 /// What this landing says of the trunk's seed, by what the main checkout `main` keeps of it, which is then said.
 export fn seed_told(main: string) -> string {
     let said = said_in(main)
     let words = seed_words(said, seed_of(main) catch "")
-    if !words.is_empty() { keeps(main, said! with { word: .Told }) }
+    if said?.word == SeedWord.Refused && !words.is_empty() { keeps(main, said! with { word: .Told }) }
     words
 }
 
@@ -80,6 +127,22 @@ const SEED_MOST_S = 3600
 
 /// How the line ends where the seed's compiler refused the trunk's source; by any other the runner may be what failed.
 const SEED_REFUSED = 45
+
+/// How it ends where the compiler the seed made fails.
+const SEED_ASTRAY = 46
+
+/// What is said before the words of that failure.
+const SEED_FAULT = "the compiler the seed made failed:"
+
+/// How many lines of them are kept.
+const FAULT_LINES = 8
+
+/// glibc has `free` write over what it is given, and no thread keep a freed block back from that.
+const FREED_OVER = "GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0"
+
+/// That compiler over a program of one line and a store of its own, so that it writes each unit and links them, then over a suite whose
+/// package has generators; where either fails, its first words: two units of one name where it came to link them, else how it crashed.
+const MADE_SOUND = "sound() { mkdir -p build/sound/src && printf '[package]\nname = \"sound\"\nversion = \"0.0.1\"\n' > build/sound/avra.toml && printf 'println(\"sound\")\n' > build/sound/src/main.av && export ${FREED_OVER} && AVRA_MACHINE_STORE_DIR=$PWD/build/sound.store build/avra3 build build/sound && build/avra3 test packages/std-json; }; (sound) > build/sound.said 2>&1 || { echo \"${SEED_FAULT}\"; grep -av \"questions worked\" build/sound.said | grep -a . | head -${FAULT_LINES}; false; }"
 
 /// The trunk's `tip` built by its own seed, where that is owed and nobody does it now, and what came of it kept.
 export fn seed_tried(main: string, tip: WispCommit) {
@@ -101,7 +164,7 @@ fn unknown_told(why: string) { println("    whether the seed builds the trunk is
 
 fn made_of_seed(main: string, tip: WispCommit, moved: WispCommit) {
     let seed = seed_of(main) catch { return }
-    let line = "export ${BUILD_CEILING} NO_COLOR=1; ./conjure || { grep -qsF \"error[\" build/conjure/compiler*.log && exit ${SEED_REFUSED}; exit 1; }"
+    let line = "export ${BUILD_CEILING} NO_COLOR=1; ./conjure || { grep -qsF \"error[\" build/conjure/compiler*.log && exit ${SEED_REFUSED}; exit 1; }; ${MADE_SOUND} || exit ${SEED_ASTRAY}"
     let ended = ran_apart(
         main,
         "seed",
@@ -111,6 +174,7 @@ fn made_of_seed(main: string, tip: WispCommit, moved: WispCommit) {
     let word = when {
         ended.is_empty() -> SeedWord.Built
         ended == ended_told(Exit.Code(SEED_REFUSED)) -> .Refused
+        ended == ended_told(Exit.Code(SEED_ASTRAY)) -> .Astray
         _ -> {
             unknown_told(ended)
             return

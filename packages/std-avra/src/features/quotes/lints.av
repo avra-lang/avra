@@ -24,7 +24,7 @@ use features.quotes.patterns.{WRITTEN_BY, AvraShape, code_shape, quote_read, wor
 use importing.{LINT, lint_items}
 use items.{META, AvraSourceFile, declared_instance, docs_led, statements}
 use layouts.{LANGUAGE_TYPES}
-use package.{AvraPackage}
+use package.{AvraPackage, AvraPart}
 use placement.{feature_rule}
 
 /// Marks a fn as what answers a word a lint asks of code, by the fn's name: of the code, given its arguments' code.
@@ -57,6 +57,8 @@ export type AvraLint = {
     module: string,
     shape: string,
     finds: AvraShape,
+    /// The kind of entry its shape ends at: no entry of another is asked for it.
+    ends: SyntaxKind,
     heads: Map<string, SyntaxHead>,
     where: AvraLintAsk,
     writes: string?,
@@ -77,16 +79,23 @@ export impl AvraPackage {
             .concat(if self.name == LINTS { [] } else { AvraPackage { name: LINTS }.lints_shared() })
     }
 
-    /// The lints this package shares with every other: its own, as one answer.
+    /// The lints this package shares with every other, as one answer: its library's, and none of its tests'.
     @question
-    fn lints_shared() -> List<AvraLint> { self.lints_declared() }
+    fn lints_shared() -> List<AvraLint> { self.lints_in(self.lint_library()) }
+
+    /// The files of this package whose lints are shared: its library's as written, so a check rests on no test of a package
+    /// beside it.
+    fn lint_library() -> List<AvraSourceFile> { self.written_in(AvraPart.Package) }
 
     /// The lints this package's own files declare, in order: none where it imports no `@std/meta`, nor of a file that
     /// writes no instance.
     fn lints_declared() -> List<AvraLint> {
         if !self.imported().contains(META) { return [] }
-        self.listed().filter((f) -> self.writes_lints(f)).flat_map((f) -> self.lints_of(f))
+        self.lints_in(self.listed())
     }
+
+    /// The lints the files `files` declare, in order.
+    fn lints_in(files: List<AvraSourceFile>) -> List<AvraLint> { files.filter(self.writes_lints).flat_map(self.lints_of) }
 
     /// Whether the file `file` may write a lint: it imports the word, as what it imports already tells.
     fn writes_lints(file: AvraSourceFile) -> bool { self.importing(file).watched.contains(LINT) }
@@ -172,6 +181,7 @@ fn lint_read(
         module: module,
         shape: shape,
         finds: finds,
+        ends: AVRA.ends_at(finds.code),
         heads: heads,
         where: asks,
         writes: if made == null { null } else { quote_read(t, made!).shape },
@@ -255,12 +265,11 @@ export impl AvraLint {
 
     /// Whether a check finds this lint in code written as `text` is, each hole of it a name: in a fn's body, or as an arm.
     fn meets_text(text: string) -> bool {
-        let ends = AVRA.ends_at(self.finds.code)
         [text, "match held {\n${text}\n}"]
             .map(named_code)
             .any(
                 (t) -> (0..t.count()).any(
-                    (e) -> t.kind(e) == ends && AVRA.taken(self.finds.code, t, e) != null,
+                    (e) -> t.kind(e) == self.ends && AVRA.taken(self.finds.code, t, e) != null,
                 ),
             )
     }

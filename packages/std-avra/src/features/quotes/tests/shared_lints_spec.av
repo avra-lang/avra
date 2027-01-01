@@ -1,0 +1,248 @@
+// What `@std/lints` ships: every lint of it can be read, each finds what it is written to find, and writes the same program
+// in its place; code that only looks like it is left alone.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{Same, all_of, same}
+use features.quotes.lint_findings.{AvraPackage as LintingPackage}
+use features.quotes.lints.{AvraPackage as LintsPackage}
+use package.{AvraPackage, AvraSources}
+use tests.package_files.{package_names, package_text}
+use tests.prelude_support.{real_prelude_listed}
+
+/// `@std/meta` as a package reads it.
+const META: string = "@std.meta"
+
+/// The lints every check asks, as this tree ships them.
+const SHIPPED: string = "../std-lints/src"
+
+/// The lints this tree ships, lying in the engine in force.
+fn shipped() -> AvraPackage {
+    real_prelude_listed()
+    let files = ["meta", "rule", "asks", "lint"].map("src/${it}.av")
+    for f in files { ctx.engine.buffered(EnginePlace.Package(META).at(f), package_text("../std-meta/${f}")) }
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: files })
+    let shared = AvraPackage { name: "@std.lints" }
+    let names = package_names(SHIPPED).filter(it.ends_with(".av"))
+    for n in names {
+        ctx.engine.buffered(
+            EnginePlace.Package(shared.name).at("src/${n}"),
+            package_text("${SHIPPED}/${n}"),
+        )
+    }
+    shared.list(AvraSources { root: "src", paths: names.map("src/${it}") })
+    shared
+}
+
+/// What the program below says beside the line a case judges.
+const BESIDE: string = "type Row = { n: int, runs: List<int> }\n\ntype Tally = { length: int, kept: List<int> }\n\nimpl Tally {\n    fn filter(f: fn(int) -> bool) -> List<int> { self.kept.filter((x) -> f(x)) }\n    fn map(f: fn(int) -> List<int>) -> List<List<int>> { self.kept.map((x) -> f(x)) }\n}\n\nfn made() -> List<int> { [1] }\n\nfn even(n: int) -> bool { n % 2 == 0 }\n\nfn told(n: int) -> bool {\n    println(\"\${n}\")\n    true\n}\n\nfn noted(seen: Cell<int>, n: int) -> bool {\n    seen.set(n)\n    true\n}\n\n"
+
+/// What the shipped lints find in `code`, the answer of a fn of type `answers` whose seats are of every type a case reads: each
+/// by its name, and what it writes there.
+fn found(code: string, answers: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = shipped()
+    let text = "${BESIDE}fn f(xs: List<int>, row: Row, tally: Tally, m: Map<int, int>, s: string, seen: Cell<int>, keeps: fn(int) -> bool) -> ${answers} {\n    ${code}\n}\n"
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), text)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let refused = p.checked().map("refused: ${it.voice.said}")
+    refused
+        .concat(p.linted().map("${it.said.voice.kind?.word ?? ""} -> ${it.becomes ?? "-"}"))
+        .join("; ")
+}
+
+/// Each of `codes`, which answers `answers`, is left alone.
+fn alone(codes: List<string>, answers: string) -> Same {
+    same(
+        codes.map((c) -> "${c}: ${found(c, answers)}").join("\n"),
+        codes.map((c) -> "${c}: ").join("\n"),
+    )
+}
+
+spec "the shared lints" {
+    then "each finds what it is written to find, and not what it writes" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let shared = shipped()
+        let lints = shared.lints_declared()
+        all_of(
+            [
+                same("${lints.is_empty()}", "false"),
+                same(shared.lints_unasked().join("; "), ""),
+                same(
+                    lints
+                        .filter((l) -> !l.meets_text(l.shape) || l.meets_text(l.writes ?? "0"))
+                        .map(it.name)
+                        .join(", "),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "the shared lints — last_index" {
+    then "the last element, by its place" {
+        all_of(
+            [
+                same(found("xs[xs.length - 1]", "int"), "lists.last_index -> xs.last()!"),
+                same(
+                    found("row.runs[row.runs.length - 1] + 1", "int"),
+                    "lists.last_index -> row.runs.last()!",
+                ),
+            ],
+        )
+    }
+    then "a list made twice, another list's count, another place, and a map's are left alone" {
+        all_of(
+            [
+                alone(
+                    ["made()[made().length - 1]", "xs[row.runs.length - 1]", "xs[xs.length - 2]"],
+                    "int",
+                ),
+                alone(["m.get(m.length - 1)"], "int?"),
+            ],
+        )
+    }
+    then "a place written is left alone" {
+        alone(["mut ys = xs\n    ys[ys.length - 1] = 2\n    ys"], "List<int>")
+    }
+}
+
+spec "the shared lints — counted_empty and counted_some" {
+    then "a count held against none" {
+        all_of(
+            [
+                same(found("xs.length == 0", "bool"), "lists.counted_empty -> xs.is_empty()"),
+                same(
+                    found("made().length == 0", "bool"),
+                    "lists.counted_empty -> made().is_empty()",
+                ),
+                same(found("xs.length > 0", "bool"), "lists.counted_some -> !xs.is_empty()"),
+                same(
+                    found("s == \"\" && row.runs.length > 0", "bool"),
+                    "lists.counted_some -> !row.runs.is_empty()",
+                ),
+            ],
+        )
+    }
+    then "another count, a map, a string and a type with a `length` of its own are left alone" {
+        alone(
+            [
+                "xs.length == 1",
+                "xs.length > 1",
+                "m.length == 0",
+                "m.length > 0",
+                "s.length == 0",
+                "s.length > 0",
+                "tally.length == 0",
+                "tally.length > 0",
+            ],
+            "bool",
+        )
+    }
+}
+
+spec "the shared lints — kept_first and kept_none" {
+    then "what is kept, asked for its first or for none, by either closure" {
+        all_of(
+            [
+                same(
+                    found("xs.filter(it > 3).first()", "int?"),
+                    "lists.kept_first -> xs.find(it > 3)",
+                ),
+                same(
+                    found("xs.filter((x) -> even(x)).first()", "int?"),
+                    "lists.kept_first -> xs.find((x) -> even(x))",
+                ),
+                same(
+                    found("xs.filter(it > row.n).is_empty()", "bool"),
+                    "lists.kept_none -> !xs.any(it > row.n)",
+                ),
+            ],
+        )
+    }
+    then "a test that prints, writes a cell, or is handed in is left alone: it would run on fewer" {
+        all_of(
+            [
+                alone(
+                    [
+                        "xs.filter(told(it)).first()",
+                        "xs.filter((x) -> noted(seen, x)).first()",
+                        "xs.filter(keeps(it)).first()",
+                        "xs.filter(keeps).first()",
+                    ],
+                    "int?",
+                ),
+                alone(
+                    [
+                        "xs.filter(told(it)).is_empty()",
+                        "xs.filter((x) -> noted(seen, x)).is_empty()",
+                    ],
+                    "bool",
+                ),
+            ],
+        )
+    }
+    then "a map, and a type with a `filter` of its own, are left alone" {
+        all_of(
+            [
+                alone(
+                    ["m.filter(it.value > 3).is_empty()", "tally.filter(it > 3).is_empty()"],
+                    "bool",
+                ),
+                alone(["tally.filter(it > 3).first()"], "int?"),
+            ],
+        )
+    }
+}
+
+spec "the shared lints — made_joined" {
+    then "lists made and then joined, whatever makes them does: it runs as often" {
+        all_of(
+            [
+                same(
+                    found("xs.map([it, it]).flatten()", "List<int>"),
+                    "lists.made_joined -> xs.flat_map([it, it])",
+                ),
+                same(
+                    found("xs.map((x) -> if told(x) { [x] } else { [] }).flatten()", "List<int>"),
+                    "lists.made_joined -> xs.flat_map((x) -> if told(x) { [x] } else { [] })",
+                ),
+            ],
+        )
+    }
+    then "a type with a `map` of its own, and lists joined that nothing made, are left alone" {
+        alone(["tally.map([it]).flatten()", "[xs, xs].flatten()"], "List<int>")
+    }
+}
+
+spec "the shared lints — placed_anywhere" {
+    then "a place held against none, whatever makes the value: it is made once either way" {
+        all_of(
+            [
+                same(
+                    found("xs.index_of(3) >= 0", "bool"),
+                    "lists.placed_anywhere -> xs.contains(3)",
+                ),
+                same(
+                    found("made().index_of(row.n + 1) >= 0", "bool"),
+                    "lists.placed_anywhere -> made().contains(row.n + 1)",
+                ),
+            ],
+        )
+    }
+    then "another place, one kept in a name, and a string's or an octets' are left alone" {
+        alone(
+            [
+                "xs.index_of(3) > 0",
+                "xs.index_of(3) == 0",
+                "let at = xs.index_of(3)\n    at >= 0",
+                "s.index_of(\"a\") >= 0",
+                "s.bytes().index_of(s.bytes(), 0) >= 0",
+            ],
+            "bool",
+        )
+    }
+}
