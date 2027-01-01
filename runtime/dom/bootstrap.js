@@ -80,6 +80,9 @@ function saidBy(el, says, reads) {
 // after a slash.
 const CHORD = "data-avra-chord";
 
+// The attribute a field names the option it marks by.
+const MARKS = "aria-activedescendant";
+
 // Whether a keydown is the chord `spec` says: exactly its modifiers (the meta
 // key is no chord's), and its key — by what the key is called when that is
 // ASCII, and by the place it sits at when the layout calls it something else
@@ -91,6 +94,10 @@ function meets(spec, ev) {
   return ev.ctrlKey === held.includes("c") && ev.altKey === held.includes("a") && ev.shiftKey === held.includes("s")
     && !ev.metaKey && (ascii ? ev.key.toLowerCase() === key.toLowerCase() : code !== "" && ev.code === code);
 }
+
+// Whether a keydown is an input method's: while a word is being composed every key is its own, an
+// Enter confirming the word and an arrow walking what it offers. Safari says the last by 229 alone.
+const composing = (ev) => ev.isComposing === true || ev.keyCode === 229;
 
 // A spec's first field, and the rest after its slash.
 const cut = (text) => { const at = text.indexOf("/"); return [text.slice(0, at), text.slice(at + 1)]; };
@@ -207,11 +214,10 @@ export function createApplier(doc, mount, send = () => {}, styleEl = null, repai
   // WHO HEARS WHAT IS DATA HERE, NEVER A LISTENER ON EACH ELEMENT: one
   // capturing listener per event word on the mount finds the hearers on the
   // way up from the target.
-  // A seat fired by one key (a field's submit, by Enter) hears that key alone, and never while a
-  // word is being composed: an input method's Enter confirms the word.
+  // A seat fired by one key (a field's submit, by Enter) hears that key alone.
   const fire = (el, ev, def) => {
     if (def.event !== ev.type) return;
-    if (def.key && (ev.key !== def.key || ev.isComposing || ev.keyCode === 229)) return;
+    if (def.key && (ev.key !== def.key || composing(ev))) return;
     if (def.prevents && ev.preventDefault) ev.preventDefault();
     send(el.__avra_id, def.kind, saidBy(el, def.says, def.reads));
   };
@@ -225,6 +231,7 @@ export function createApplier(doc, mount, send = () => {}, styleEl = null, repai
   // first whose chord it meets is pressed — and the browser's own answer to
   // that chord is stopped, the page having bound it.
   const pressed = (ev) => {
+    if (composing(ev)) return;
     for (let el = mount.contains(ev.target) ? ev.target : mount; el; el = el.parentNode) {
       for (const key of el.childNodes || []) {
         const spec = key.getAttribute ? key.getAttribute(CHORD) : null;
@@ -241,6 +248,21 @@ export function createApplier(doc, mount, send = () => {}, styleEl = null, repai
       hearing(el, ev);
       if (!ev.bubbles) break;
     }
+  };
+  // AN OPTION IS WALKED FROM THE FIELD THAT OFFERS IT, so a press on one takes no focus from there.
+  mount.addEventListener("mousedown", (ev) => {
+    for (let el = ev.target; el && el !== mount; el = el.parentNode) {
+      if (el.getAttribute && el.getAttribute("role") === "option") { ev.preventDefault(); return; }
+    }
+  }, true);
+  // The option a field marks is not focused, so no page brings it into view by itself: it is, once
+  // the frame that marks it stands, where the field has the focus.
+  let marks = null;
+  const marked = () => {
+    const by = marks;
+    marks = null;
+    if (by === null || by !== doc.activeElement) return;
+    doc.getElementById(by.getAttribute(MARKS) ?? "")?.scrollIntoView({ block: "nearest" });
   };
   let chording = false;
   const listed = (id) => { const mine = hears[id]; return mine === undefined ? [] : Array.isArray(mine) ? mine : [mine]; };
@@ -337,7 +359,11 @@ export function createApplier(doc, mount, send = () => {}, styleEl = null, repai
       if (el.parentNode) el.parentNode.removeChild(el);
       forget(el);
     },
-    [OP.set_attr]: (p) => need(p.id).setAttribute(p.name, p.value),
+    [OP.set_attr]: (p) => {
+      const el = need(p.id);
+      el.setAttribute(p.name, p.value);
+      if (p.name === MARKS) marks = el;
+    },
     [OP.drop_attr]: (p) => need(p.id).removeAttribute(p.name),
     // A CUSTOM PROPERTY IS WRITTEN THROUGH THE ELEMENT'S STYLE OBJECT, never as a
     // `style` attribute: a page that allows styles by nonce alone allows this.
@@ -391,6 +417,7 @@ export function createApplier(doc, mount, send = () => {}, styleEl = null, repai
     }
     if (broken) { broken = false; queueMicrotask(repair); return; }
     replay();
+    marked();
   };
   // What each element hears, for a reader of the page to inspect.
   applyFrame.ears = (id) => listed(id).map((def) => [def.kind, def]);

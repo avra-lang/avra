@@ -210,6 +210,27 @@ check("a layout whose key is another script meets a letter chord by the key's pl
 check("and a punctuation chord by its place too", [stroke(inside, { key: "ю", code: "Period", ctrlKey: true }), stroke(inside, { key: "/", code: "Slash", ctrlKey: true }), heard()], [true, true, [8, 7]]);
 check("a key of another script at another place is no chord of that key", [stroke(inside, { key: "ы", code: "KeyA", ctrlKey: true }), heard()], [false, []]);
 
+check("a key of an input method's is its own: no chord is met and nothing is stopped, however the page says it", [
+  stroke(inside, { key: "F5", isComposing: true }), stroke(inside, { key: "F5", keyCode: 229 }), stroke(inside, { key: "s", ctrlKey: true, isComposing: true }), heard()], [false, false, false, []]);
+check("and the same key once the word stands is ours again", [stroke(inside, { key: "F5", isComposing: false, keyCode: 116 }), heard()], [true, [6]]);
+
+// ── a field's options: walked from the field, which keeps the focus ──
+const op = page();
+const option = (id, name) => [create(id, "div"), setAttr(id, "role", "option"), setAttr(id, "id", name), createText(id + 10, name), placeAtEnd(id + 10, id)];
+op.apply(frame(create(0, "input"), place(0, NO_ID, NO_ID), ...option(1, "a"), placeAtEnd(1, NO_ID), ...option(2, "b"), placeAtEnd(2, NO_ID), setAttr(0, "aria-activedescendant", "a")));
+const [search, first, second] = op.mount.childNodes;
+const pressedOn = (target) => { let prevented = false; dispatch(op.mount, target, "mousedown", { preventDefault: () => { prevented = true; } }); return prevented; };
+check("a press on an option, or on its words, takes no focus from the field", [pressedOn(first), pressedOn(second.childNodes[0])], [true, true]);
+check("a press on the field is the page's own", pressedOn(search), false);
+check("an option marked while the field has no focus moves nothing", [first.shown, second.shown], [0, 0]);
+search.focus();
+op.apply(frame(setAttr(0, "aria-activedescendant", "b")));
+check("the option a focused field marks is brought into view", [first.shown, second.shown], [0, 1]);
+op.apply(frame(...option(3, "c"), setAttr(0, "aria-activedescendant", "c"), placeAtEnd(3, NO_ID)));
+check("even one that the same frame places after it is named", op.mount.childNodes[3].shown, 1);
+op.apply(frame(setAttr(0, "aria-activedescendant", "none")));
+check("a name no element wears moves nothing", [first.shown, second.shown], [0, 1]);
+
 // ── listen, unlisten, the echo ──
 const c = page();
 c.apply(frame(create(0, "button"), listen(0, 1, "click", SAYS.nothing, "", false), place(0, NO_ID, NO_ID)));

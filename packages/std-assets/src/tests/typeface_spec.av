@@ -101,6 +101,18 @@ const heavy = Part { tag: "OS/2", holds: [0, 4, 0, 0, 2, 188] }
 /// The head of a packed face: its signature and no table that can be read.
 fn packed() -> Bytes { [119, 79, 70, 50].concat(zeros(20)).bytes()! }
 
+/// `b` with `v` for its octet `at`.
+fn with_octet(b: Bytes, at: int, v: int) -> Bytes {
+    b.slice(0, at).concat([v].bytes()!).concat(b.slice(at + 1, b.length))
+}
+
+/// A plain face whose letter map says its runs take `across` octets.
+fn mapped(across: int) -> List<Part> {
+    plain_face(500).map(
+        (p) -> if p.tag == "cmap" { p with { holds: p.holds.take(18).concat(two(across)).concat(p.holds.drop(20)) } } else { p },
+    )
+}
+
 fn measured(parts: List<Part>) -> Measures { measures_of(font(parts))! }
 
 spec "std/assets typeface" {
@@ -143,9 +155,21 @@ spec "std/assets typeface" {
         }
     }
     given "a file cut short, or of another kind" {
-        then "no cut of a font traps, and one that lost a table has no measures" {
-            let whole = font(plain_face(500))
+        then "no cut of a font traps, in whichever of its tables, and none has measures" {
+            let whole = font(plain_face(500).concat([heavy, weight_axis]))
             [n for n in 0..whole.length if measures_of(whole.slice(0, n)) != null].is_empty()
+        }
+        then "no octet of a font traps, whatever number it says" {
+            let whole = font(plain_face(500).concat([heavy, weight_axis]))
+            [n for n in 4..whole.length for v in [0, 127, 255] for _m in [measures_of(with_octet(whole, n, v))]]
+                .length == (whole.length - 4) * 3
+        }
+        then "a letter map that counts more runs than it holds has no measures" {
+            [measures_of(font(mapped(across))) == null for across in [6, 400, 65534]] == [true, true, true]
+        }
+        then "a weight axis past the end of its table has no measures" {
+            let far = weight_axis with { holds: weight_axis.holds.take(20) }
+            measures_of(font(plain_face(500).concat([far]))) == null
         }
         then "a font without a letter map has no measures" { measures_of(font(plain_face(500).take(3))) == null }
         then "other octets are no typeface" {

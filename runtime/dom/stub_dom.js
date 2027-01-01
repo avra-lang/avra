@@ -37,6 +37,8 @@ function node(tagName, doc = null) {
     },
     addEventListener(name, fn) { this.listeners.set(name, fn); },
     removeEventListener(name) { this.listeners.delete(name); },
+    shown: 0,
+    scrollIntoView() { this.shown += 1; },
     focus() { if (this.ownerDocument && this.isConnected) this.ownerDocument.activeElement = this; },
     setSelectionRange(start, end, direction = "none") { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; },
   };
@@ -56,9 +58,14 @@ function taken(n) {
 // another place (`moveBefore`), dropping nothing.
 export function stubDocument({ carries = false } = {}) {
   const listeners = new Map();
-  const doc = { activeElement: null, listeners, addEventListener(name, fn) { listeners.set(name, fn); } };
+  const held = [];
+  const doc = {
+    activeElement: null, listeners, addEventListener(name, fn) { listeners.set(name, fn); },
+    getElementById: (id) => held.map((h) => h.deref()).find((n) => n?.isConnected && n.attrs.id === id) ?? null,
+  };
   const made = (tag) => {
     const n = node(tag, doc);
+    held.push(new WeakRef(n));
     if (carries) {
       n.moveBefore = function (c, at) {
         if (!c.isConnected || !this.isConnected) throw new Error("moveBefore: both must stand on the page");
