@@ -114,7 +114,7 @@ url=$(sed -n 's/^dev: .* at \(http[^ ]*\).*$/\1/p' "$work/dev.out" | head -1)
 # module runs. The module is built from a copy of its own.
 mkdir -p "$work/server/tools" "$work/served/tools"
 cp -R "$tree/tools/ui-board" "$work/server/tools/ui-board"
-cp "$tree/tools/ui-board/_hydrate/main.av" "$work/server/tools/ui-board/src/main.av"
+cp "$tree/tools/ui-board/_hydrate/main.av" "$work/server/tools/ui-board/main.av"
 "$avra" run "$work/server/tools/ui-board" 2>"$work/hydrate.err" | sed -n '4,$p' > "$work/document.html"
 grep -q "^<!doctype html>" "$work/document.html" || { cat "$work/hydrate.err"; echo "ui-browser: the server's page did not draw"; exit 1; }
 cp -R "$tree/tools/ui-board" "$work/served/tools/ui-board"
@@ -230,7 +230,7 @@ for engine in $engines; do
     device=${UI_BROWSER_DEVICE:-}
     run_engine=$engine
     if [ "$engine" = webkit-iphone ]; then run_engine=webkit; device="iPhone 15"; fi
-    out=$(UI_BROWSER_DEVICE=$device node "$here/ui-board/browser.mjs" "$url" --engine "$run_engine" --source "$work/tools/ui-board/src/board.av" --hydrated "$hydrated" --tampered "$torn" $shots 2>&1) || status=$?
+    out=$(UI_BROWSER_DEVICE=$device node "$here/ui-board/browser.mjs" "$url" --engine "$run_engine" --source "$work/tools/ui-board/board.av" --hydrated "$hydrated" --tampered "$torn" $shots 2>&1) || status=$?
     [ "$status" -ne 3 ] || skip "$(echo "$out" | tail -1) — WebKit's host libraries are .github/ci/packages-browser.txt; \`sh .github/ci/install_browser_libs.sh\` installs them"
     if [ "$status" -ne 0 ]; then
         echo "$out" | grep -v '^ok '; echo "ui-browser: the board failed in $engine"; exit 1

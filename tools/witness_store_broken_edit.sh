@@ -21,7 +21,7 @@ board() {
     mkdir -p "$work/$1/tools"
     cp -R "$here/ui-board" "$work/$1/tools/ui-board"
     find "$work/$1/tools/ui-board" -name '.avra-cache' -prune -exec rm -rf {} + 2> /dev/null
-    cp "$here/ui-board/_hydrate/main.av" "$work/$1/tools/ui-board/src/main.av"
+    cp "$here/ui-board/_hydrate/main.av" "$work/$1/tools/ui-board/main.av"
 }
 # built <name>: the copy built on the witness's own store
 built() {
@@ -30,13 +30,13 @@ built() {
 }
 board edited
 built edited || { echo "store-broken-edit: the board's server page did not build at first"; grep -v '^warning' "$work/edited.err" | tail -3; exit 1; }
-printf '\nfn half_typed( {\n' >> "$work/edited/tools/ui-board/src/board.av"
+printf '\nfn half_typed( {\n' >> "$work/edited/tools/ui-board/board.av"
 if built edited; then echo "store-broken-edit: the board built with an unterminated declaration, and must be refused"; exit 1; fi
 # page <name>: the copy's program drew a document
 page() {
-    (cd "$work" && "$work/$1/tools/ui-board/src/main") > "$work/$1.page" 2> /dev/null && grep -q '^<!doctype html>' "$work/$1.page"
+    (cd "$work" && "$work/$1/tools/ui-board/main") > "$work/$1.page" 2> /dev/null && grep -q '^<!doctype html>' "$work/$1.page"
 }
-sed -i 's/^fn half_typed( {$/fn half_typed() -> int { 1 }/' "$work/edited/tools/ui-board/src/board.av"
+sed -i 's/^fn half_typed( {$/fn half_typed() -> int { 1 }/' "$work/edited/tools/ui-board/board.av"
 if ! built edited || ! page edited; then
     echo "store-broken-edit: the edit fixed (its declaration closed) did not build and draw on the same store:"
     grep -h "untyped\|not lowered\|program layer\|^error" "$work/edited.err" "$work/edited.out" | head -3 | cut -c1-300

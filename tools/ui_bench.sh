@@ -38,7 +38,7 @@ browser() {
         || { echo "ui-bench: SKIPPED the browser half — no Firefox (FIREFOX names one)"; return 0; }
     for n in $sizes; do
         d="$work/web_$n"; mkdir -p "$d"; cp -R "$tree/tools/ui-bench" "$d/ui-bench"
-        sed "s/^fill([0-9]*)\$/fill($n)/" "$tree/tools/ui-bench/src/main.av" > "$d/ui-bench/src/main.av"
+        sed "s/^fill([0-9]*)\$/fill($n)/" "$tree/tools/ui-bench/main.av" > "$d/ui-bench/src/main.av"
         if [ "${MODE:-}" = windowed ]; then
             sed "s/^mount(view)\$/mount(view_windowed)/; s/^use @ui.bench.{\(.*\)}\$/use @ui.bench.{\1, view_windowed}/" "$d/ui-bench/src/main.av" > "$d/ui-bench/src/m.av" && mv "$d/ui-bench/src/m.av" "$d/ui-bench/src/main.av"
         fi
