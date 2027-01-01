@@ -21,7 +21,7 @@
     X(LLVMABISizeOfType) X(LLVMAddAttributeAtIndex) X(LLVMAddCase) X(LLVMAddFunction) X(LLVMAddGlobal) X(LLVMAddIncoming) \
     X(LLVMAppendBasicBlockInContext) X(LLVMArrayType2) X(LLVMBuildAdd) X(LLVMBuildAlloca) X(LLVMBuildAnd) X(LLVMBuildAShr) \
     X(LLVMBuildBitCast) X(LLVMBuildBr) X(LLVMBuildCall2) X(LLVMBuildCondBr) X(LLVMBuildExtractValue) X(LLVMBuildFAdd) \
-    X(LLVMBuildFCmp) X(LLVMBuildFDiv) X(LLVMBuildFMul) X(LLVMBuildFPToSI) X(LLVMBuildFSub) X(LLVMBuildICmp) X(LLVMBuildInBoundsGEP2) \
+    X(LLVMBuildFCmp) X(LLVMBuildFDiv) X(LLVMBuildFMul) X(LLVMBuildFPToSI) X(LLVMBuildFRem) X(LLVMBuildFSub) X(LLVMBuildICmp) X(LLVMBuildInBoundsGEP2) \
     X(LLVMBuildInsertValue) X(LLVMBuildIntToPtr) X(LLVMBuildInvoke2) X(LLVMBuildLandingPad) X(LLVMBuildLoad2) X(LLVMBuildLShr) \
     X(LLVMBuildMemSet) X(LLVMBuildMul) X(LLVMBuildNot) X(LLVMBuildOr) X(LLVMBuildPhi) X(LLVMBuildPtrToInt) \
     X(LLVMBuildResume) X(LLVMBuildRet) X(LLVMBuildRetVoid) X(LLVMBuildSDiv) X(LLVMBuildSelect) X(LLVMBuildSExt) \
