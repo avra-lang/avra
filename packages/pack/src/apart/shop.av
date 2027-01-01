@@ -1,0 +1,95 @@
+//! What a web app over records asks of std: models that name one another, forms read and judged, a layer, a signed session, JSON, a page of its own HTML.
+use @std.db.{Many, model}
+use @std.http.http.{Request, Response, text}
+use @std.http.route.{get, post}
+use @std.http.server.{layer, server}
+use @std.http_session.{Session, Signer}
+use @std.json.{Json, field}
+use @std.meta.{derive}
+use @std.sqlite.{Db}
+use @std.sqlite.error.{SqlError}
+use @std.text.{base64url}
+use @std.time.{wall_secs}
+use @std.tls.mac.{hmac_sha256}
+use @std.ui_http.{html_response}
+use @std.validate.{Decode, Issues, from_keyed, length, range}
+
+@model
+type Shelf = {
+    id: int = 0,
+    @length(min: 1, max: 80) name: string,
+    wares: Many<Ware> = Many {},
+}
+
+@model
+type Ware = {
+    id: int = 0,
+    @length(min: 1, max: 120) title: string,
+    @range(lo: 0, hi: 1000) amount: int,
+    shelf: Shelf,
+}
+
+/// What a form sends of a ware.
+@derive(Decode)
+type WareForm = { @length(min: 1, max: 120) title: string, @range(lo: 0, hi: 1000) amount: int, shelf: int }
+
+fn failed(e: SqlError) -> Response { text(500, e.message) }
+
+/// `db` with a table of each.
+fn stocked(db: Db) -> Result<Db, SqlError> {
+    Shelf.create_table(db)?
+    Ware.create_table(db)?
+    db
+}
+
+fn wares_said(db: Db) -> Response {
+    let all = Ware.all(db) catch e -> { return failed(e) }
+    Response.json(
+        .Arr([.Obj([field("id", .Int(w.id)), field("title", .Str(w.title))]) for w in all]),
+    )
+}
+
+fn changed<P>(db: Db, q: Request<P>) -> Response {
+    let raw = q.form_body() catch r -> { return r }
+    let read: Result<WareForm, Issues> = WareForm.decode(from_keyed(raw.keyed()), .Lax)
+    let f = read catch issues -> { return html_response(422, issues.report()) }
+    let found = Shelf.find(db, f.shelf) catch e -> { return failed(e) }
+    let shelf? = found else { return text(404, "no such shelf") }
+    let ware = Ware { title: f.title, amount: f.amount, shelf: shelf }
+    ware.insert(db) catch _e -> { return text(500, "not kept") }
+    ware.update(db) catch _e -> { return text(500, "not kept") }
+    ware.remove(db) catch _e -> { return text(500, "not kept") }
+    Response { status: 303 }
+}
+
+/// The shop over `db`, its cookie signed with `key`.
+fn shop(db: Db, key: string) -> server {
+    let session = Session { signer: Signer { key: key.bytes() }, name: "shop", max_age: 3600 }
+    server app {
+        port: 0
+        layer known { q, next -> if session.opened(q.cookie("shop"), wall_secs()) == null && q.under("/wares") { text(401, "sign in") } else { next(q) } }
+        get "/wares" { _q -> wares_said(db) }
+        get "/wares/{id: int}" { q -> text(200, "${q.params.id}") }
+        post "/wares" { q -> changed(db, q) }
+        post "/in" { q ->
+            let read: Result<WareForm, Response> = q.form()
+            match read {
+                .Ok(f) -> text(200, base64url(hmac_sha256(f.title.bytes(), key.bytes()))).with_cookie(
+                    session.issued(f.title, wall_secs()),
+                ) catch _e -> text(500, "cookie"),
+                .Err(r) -> r,
+            }
+        }
+        post "/out" { _q -> text(200, "bye").with_cookie(session.ended()) catch _e -> text(500, "cookie") }
+    }
+    app
+}
+
+/// How many the shop served: none, for it is stopped before it runs; -1 where it did not begin.
+export fn sold() -> int {
+    let db = Db.memory() catch _e -> { return -1 }
+    let kept = stocked(db) catch _e -> { return -1 }
+    let up = shop(kept, "a key").listening() catch _e -> { return -1 }
+    up.stop()
+    up.run() catch _e -> -1
+}

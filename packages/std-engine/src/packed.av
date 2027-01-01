@@ -22,6 +22,13 @@ export type EngineRecordKind = string
 /// A blob kept beside an answer, as long as this or longer, ships only where it is missed: an image, which a build of another program makes its own of.
 const LONG: int = 2000000
 
+/// How many octets that no program read are paid for by one record of their kind that some program did. What is read saves a stranger the work of a question; every octet
+/// is one each of them waits for. Counted, never timed, so one compiler makes one pack.
+export const PAID_FOR: int = 100000
+
+/// How many records of a kind some program read, and how many octets the others are.
+type EngineKindRead = { read: int = 0, unread: int = 0 }
+
 /// The kinds of record that are what a file holds.
 export const FILED: List<EngineRecordKind> = [
     EngineRecordKind("answers ${FILE_TEXT}"),
@@ -127,9 +134,36 @@ impl EngineShipping {
         [read_order(all, read), asked.get(), all].flatten()
     }
 
+    /// Of the kinds of record that ship whether read or not, those of which the programs read enough to pay for the rest (`PAID_FOR`), each program a set of `read`. A
+    /// little of a kind needs no reader; of every other kind only what was read ships.
+    fn kinds_worth(read: List<EngineHashes>) -> Map<EngineRecordKind, bool> {
+        let of: Cell<Map<EngineRecordKind, EngineKindRead>> = Cell.new({})
+        // one record may answer several questions, and weighs once
+        let weighed = hashes()
+        defer weighed.freed()
+        self.records_told(
+            (kind, h, always) -> {
+                if !always { return }
+                let was = of.get().get(kind) ?? EngineKindRead {}
+                if read.any((set) -> set.has(h)) {
+                    of.put(kind, was with { read: was.read + 1 })
+                } else if !weighed.has(h) {
+                    weighed.mark(h)
+                    of.put(
+                        kind,
+                        was with { unread: was.unread + (self.marked.engine.store.blob(h)?.length ?? 0) },
+                    )
+                }
+            },
+        )
+        mut worth: Map<EngineRecordKind, bool> = {}
+        for kind, n in of.get() { if n.unread <= (n.read + 1) * PAID_FOR { worth.set(kind, true) } }
+        worth
+    }
+
     /// What they reach kept in `pack` too, what programs read of it, each a set of `read`, before all else, and they listed there, but the records of
     /// questions whose kind is not among `kinds`: `pack` is told each left out. Where some questions are told `apart`, each record read ships besides but what a file holds, and
-    /// of those questions no other but what they answered. What is asked again on another system ships with how it was answered, read or not. No keeper is told: whoever begins from it first is the first to keep it.
+    /// of those questions no other but what they answered. Of the records that always ship, those nobody read ship where their kind is worth it (`kinds_worth`). What is asked again on another system ships with how it was answered, read or not. No keeper is told: whoever begins from it first is the first to keep it.
     fn packed_into(
         pack: EngineDiskStore,
         kinds: Map<EngineRecordKind, bool>,
@@ -140,13 +174,16 @@ impl EngineShipping {
         let ships = hashes()
         let was_read = (kind: EngineRecordKind, h: EngineHash) -> (apart?.reads(h) ?? false) &&
             !FILED.contains(kind)
+        // where nobody read yet, all that always ships does
+        let worth = if apart?.read == null { null } else { self.kinds_worth(apart!.read!) }
+        let stays = (kind: EngineRecordKind, always: bool) -> always && (worth?.has(kind) ?? true)
         self.records_told(
-            (kind, h, always) -> if always || kinds.has(kind) || was_read(kind, h) { ships.mark(h) } else { without.mark(h) },
+            (kind, h, always) -> if stays(kind, always) || kinds.has(kind) || was_read(kind, h) { ships.mark(h) } else { without.mark(h) },
             self.asked_beside(apart),
         )
         if apart != null {
             self.records_told(
-                (kind, h, always) -> if always || was_read(kind, h) { ships.mark(h) } else { without.mark(h) },
+                (kind, h, always) -> if stays(kind, always) || was_read(kind, h) { ships.mark(h) } else { without.mark(h) },
                 apart!.keys,
             )
         }

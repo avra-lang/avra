@@ -1,0 +1,95 @@
+//! A choir's web app: who sings what, over a database, behind a sign-in.
+use @std.db.{Many, model}
+use @std.http.http.{Request, Response, text}
+use @std.http.route.{get, post}
+use @std.http.server.{layer, server}
+use @std.http_session.{Session, Signer}
+use @std.json.{Json, field}
+use @std.meta.{derive}
+use @std.sqlite.{Db}
+use @std.sqlite.error.{SqlError}
+use @std.text.{base64url}
+use @std.time.{wall_secs}
+use @std.tls.mac.{hmac_sha256}
+use @std.ui_http.{html_response}
+use @std.validate.{Decode, Issues, from_keyed, length, range}
+
+@model
+type Voice = {
+    id: int = 0,
+    called: string,
+    singers: Many<Singer> = Many {},
+}
+
+@model
+type Singer = {
+    id: int = 0,
+    @length(min: 1, max: 60) name: string,
+    @range(lo: 1900, hi: 2100) since: int,
+    voice: Voice,
+}
+
+@derive(Decode)
+type SingerForm = { @length(min: 1, max: 60) name: string, @range(lo: 1900, hi: 2100) since: int }
+
+@derive(Decode)
+type SignIn = { word: string }
+
+fn made(db: Db) -> Result<Voice, string> {
+    Voice.create_table(db) catch e -> { return .Err(e.message) }
+    Singer.create_table(db) catch e -> { return .Err(e.message) }
+    Voice { called: "alto" }.insert(db) catch _e -> { return .Err("not kept") }
+}
+
+fn listed(db: Db) -> Response {
+    let all = Singer.all(db) catch e -> { return text(500, e.message) }
+    html_response(200, ["<li>${s.name}, ${s.voice.called}</li>" for s in all].join(""))
+}
+
+fn joined<P>(db: Db, voice: Voice, q: Request<P>) -> Response {
+    let raw = q.form_body() catch r -> { return r }
+    let read: Result<SingerForm, Issues> = SingerForm.decode(from_keyed(raw.keyed()), .Lax)
+    let f = read catch issues -> { return html_response(422, issues.report()) }
+    Singer { name: f.name, since: f.since, voice: voice }.insert(db) catch _e -> { return text(500, "not kept") }
+    Response { status: 303 }
+}
+
+fn left(db: Db, id: int) -> Response {
+    let found = Singer.find(db, id) catch e -> { return text(500, e.message) }
+    let singer? = found else { return text(404, "nobody") }
+    (singer with { since: singer.since + 1 }).update(db) catch _e -> { return text(500, "not kept") }
+    singer.remove(db) catch _e -> { return text(500, "not kept") }
+    Response.json(.Obj([field("id", .Int(id)), field("name", .Str(singer.name))]))
+}
+
+fn choir(db: Db, voice: Voice, key: string) -> server {
+    let session = Session { signer: Signer { key: key.bytes() }, name: "choir", max_age: 600 }
+    server app {
+        port: 0
+        layer signed { q, next -> if q.under("/singers") && session.opened(q.cookie("choir"), wall_secs()) == null { text(401, "sign in") } else { next(q) } }
+        get "/singers" { _q -> listed(db) }
+        post "/singers" { q -> joined(db, voice, q) }
+        post "/singers/{id: int}/left" { q -> left(db, q.params.id) }
+        post "/in" { q ->
+            let read: Result<SignIn, Response> = q.form()
+            match read {
+                .Ok(f) -> text(200, base64url(hmac_sha256(f.word.bytes(), key.bytes()))).with_cookie(
+                    session.issued(f.word, wall_secs()),
+                ) catch _e -> text(500, "cookie"),
+                .Err(r) -> r,
+            }
+        }
+        post "/out" { _q -> text(200, "bye").with_cookie(session.ended()) catch _e -> text(500, "cookie") }
+    }
+    app
+}
+
+/// Whether the choir was listened to, over a database in memory.
+fn heard() -> Result<int, string> {
+    let db = Db.memory() catch e -> { return .Err(e.message) }
+    let up = choir(db, made(db)?, "a key").listening() catch e -> { return .Err(e.describe().message) }
+    up.stop()
+    up.run() catch e -> { return .Err(e.describe().message) }
+}
+
+match heard() { .Ok(n) -> "${n} heard", .Err(why) -> "failed: ${why}" }

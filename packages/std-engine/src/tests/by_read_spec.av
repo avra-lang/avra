@@ -4,13 +4,14 @@ use @std.engine.by_read.{EngineApart}
 use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.files.{EnginePlace, file_text}
 use @std.engine.frontier_names.{frontier_key, frontier_of}
-use @std.engine.hash.{EngineHash, EngineHashes, hashes}
+use @std.engine.hash.{EngineHash, EngineHashes, hashes, hashes_of}
 use @std.engine.marks.{by_key, definitions, input, question}
-use @std.engine.packed.{EngineRecordKind, EngineShipping, FILED}
+use @std.engine.packed.{EngineRecordKind, EngineShipping, FILED, PAID_FOR}
 use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists}
 use @std.test.{case_dir, same, write_file}
+use @std.text.{repeat}
 
 /// The kind of record that says what a question of a file's text asks.
 const FILED_ASKED: EngineRecordKind = EngineRecordKind("question @std/engine file text")
@@ -18,6 +19,10 @@ const FILED_ASKED: EngineRecordKind = EngineRecordKind("question @std/engine fil
 /// A text of its own for each `n`.
 @question
 fn by_read_text(n: int) -> string { "<answer ${n}>" }
+
+/// A text half as long as what one that was read pays for.
+@question
+fn by_read_long(n: int) -> string { repeat("${n}", PAID_FOR / 2) }
 
 /// A program's run over the store `whole` of this case, which asks the first `count` such questions.
 fn by_read_run(count: int) { by_read_ran("first", 0, count) }
@@ -240,6 +245,32 @@ spec "a run told by what is read of it alone" {
         let holds = job.packed_into(pack, {}, apart: EngineApart { keys: [], read: [read_one] }).holds
         defer holds.freed()
         same(keys.map((k) -> "${holds.has(k)}").join(" "), "false true false")
+    }
+
+    then "ships what nobody read of a kind where what was read of it pays for that, and none of it where nothing was read" {
+        let store = disk_store(EnginePath("${case_dir()}/long"))
+        defer store.closed()
+        {
+            ctx engine = Engine.opened(store, definitions())
+            let _ = [by_read_long(n).length for n in 0..3]
+            in_force().kept_frontier("run", root: null, program: "first")
+        }
+        let job = Engine.opened(store, definitions()).undated()!
+        let e = job.marked.engine
+        let answers = [e.trace_at(h)!.answer for n in 0..3 for h in e.kept_traces(by_read_long_question(n).key) ?? []]
+        let ships = (into: string, of: List<EngineHash>) -> {
+            let read = hashes_of(of)
+            defer read.freed()
+            let pack = disk_store(EnginePath("${case_dir()}/${into}"), clock: () -> 0)
+            defer pack.closed()
+            let holds = job.packed_into(pack, {}, apart: EngineApart { keys: [], read: [read] }).holds
+            defer holds.freed()
+            "${answers.filter((h) -> holds.has(h)).length}"
+        }
+        same(
+            "${ships("unpaid", [])} ${ships("paid", answers.take(1))} of ${answers.length}",
+            "0 3 of 3",
+        )
     }
 
     then "ships no text of a file, though a program read it, and what else that program read" {
