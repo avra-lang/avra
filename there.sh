@@ -981,11 +981,13 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
       echo "== $1"; shift; local s=0; "$HELD_BY" "$@" --time > "$HELD_AT/judged-${2##*/}" 2>&1 || s=$?; cat "$HELD_AT/judged-${2##*/}"
       [ $s = 0 ] || { [ $s = 1 ] && grep -q "^[0-9]* packages, .* refused" "$HELD_AT/judged-${2##*/}"; } || exit 1
     }
-    specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
+    # where the sources of a package stand: its src where it has one, else the package
+    sources() { if [ -d "packages/$1/src" ]; then echo "packages/$1/src"; else echo "packages/$1"; fi; }
+    specs() { find "$(sources "$1")" \( -name build -o -name vendor -o -name "[._]*" \) -prune -o -name "$2" -print | LC_ALL=C sort; }
     built packages/avra3 packages/avra3 link=whole
     # the longest of them goes on beside the rest: it reads nothing of packages/avra3, where a fn is added, and the two hold 4 GB. Whatever
     # fails, it is waited for: it writes the store its caller empties
-    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( judged check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
+    trap wait EXIT; [ ! -d packages/std-avra ] || { ( judged check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
     if [ -f "$FN_IN" ]; then
       cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"; wait" EXIT
       printf "\nfn added_%s() -> int { called_%s() }\n\nfn called_%s() -> int { 0 }\n" "$HELD_WORD" "$HELD_WORD" "$HELD_WORD" >> "$FN_IN"
@@ -999,14 +1001,14 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     judged check-of-packages/avra3 check packages/avra3
     [ -z "${checks:-}" ] || { wait "$checks"; s=$?; cat "$HELD_AT/checked"; [ $s = 0 ] || exit 1; }
     for p in std-avra std-engine wisp2; do
-      [ -d "packages/$p/src" ] || continue
+      [ -d "packages/$p" ] || continue
       s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
       built "$s" "$1/$s"
     done
     # THE C OF EACH STD PACKAGE THAT HAS SOME: a build keeps only what it links, and a check asks for none, so the first of a runner to need it
     # would compile it, half a minute for SQLite. One whose manifest names no `avra3` is judged by another compiler
     for p in packages/std-*; do
-      [ -d "$p/src/c" ] || [ -d "$p/vendor" ] || continue
+      [ -d "$(sources "${p#packages/}")/c" ] || [ -d "$p/vendor" ] || continue
       ! grep -qE "^by *= *\"avra3\"" "$p/avra.toml" || "$HELD_BY" --c-beside "$AVRA_STD" "@std.${p#packages/std-}" "$1/$p" || exit 1
     done' pooled_built "$TREE"
 }
@@ -1464,9 +1466,9 @@ own_is() { # <key> <sha256>
   mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX"); own_got "$n" "$2" "$w" && ok=0; find "$w" -delete; return $ok
 }
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
-# runner's own; nothing where what stands there was laid before; `sent` takes what nobody named too. It fails where the pool has none, or it did not come whole.
-trunk_got() { # <commit> [unasked | sent]
-  local c=$1 t=$TRUNKS/$1 told root sum chain mb w t0 t1 only= p beside=; ! is_beside "$1" || beside=beside
+# runner's own; nothing where what stands there was laid before; `sent` takes what nobody named too, and the compiler is laid `alone` where that is asked. It fails where the pool has none, or it did not come whole.
+trunk_got() { # <commit> [unasked | sent [alone]]
+  local c=$1 t=$TRUNKS/$1 told root sum chain mb w t0 t1 only=${3:+avra3} p beside=; ! is_beside "$1" || beside=beside
   pool_there || return 1
   told=$(packs_told "$c"); [ "${2:-}" != sent ] || [ -n "$told" ] || told=$(packs_sent "$c"); read -r _ root _ sum <<< "$told"
   [ -n "$sum" ] || { [ -z "${2:-}" ] || if pool_names | cut -d" " -f2 | grep -qxF "trunk-$c"; then echo "trunk $c: the pool names it, and what tells of it did not come" >&2; else echo "trunk $c: the pool holds none of it" >&2; fi; return 1; }
@@ -1475,10 +1477,10 @@ trunk_got() { # <commit> [unasked | sent]
   [ -n "${2:-}$beside" ] || [ -f "$t.landed" ] || headed "$c" || :; [ -n "${2:-}$beside" ] || : > "$t.landed"
   [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$chain" ] || return 0
   # what this runner lacks is known before any of it is asked for, and all else of the root is links to what stands here
-  mb=$(lacked_mb "$told")
+  [ -z "$only" ] || [ ! -x "$t/avra3" ] || return 0; mb=$(lacked_mb "$told")
   # what a lane may still need stays free: roots no compiler opened within the half hour go for it, and where that is not
   # enough the compiler is laid alone
-  [ "$(free_mb)" -ge $((mb * 5 / 4 + FLOOR)) ] || ROOT_MINUTES=30 reclaimed
+  [ -n "$only" ] || [ "$(free_mb)" -ge $((mb * 5 / 4 + FLOOR)) ] || ROOT_MINUTES=30 reclaimed
   [ "$(free_mb)" -ge $((mb * 5 / 4 + FLOOR)) ] || only=avra3
   [ -z "$only" ] || [ ! -x "$t/avra3" ] || { echo "trunk $c: $(free_mb) MB free, too few to lay $mb MB and leave $FLOOR MB" >&2; return 1; }
   t0=$(date +%s); mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/laid.XXXXXX")
@@ -1489,7 +1491,7 @@ trunk_got() { # <commit> [unasked | sent]
   [ -n "$only" ] || { [ -z "$beside" ] && with_lock "$W/stores.lock" "$SELF" store_anew "$w" "$root" "$t.names"; } || root_met "$w" "$root" "$(head -n 1 "$t.names" | cut -d' ' -f1)" || { emptied "$w"; echo "trunk $c: its store root could not be laid" >&2; return 1; }
   if [ ! -x "$t/avra3" ]; then mkdir -p "$t.next"; mv "$w/avra3" "$t.next/avra3"; trunk_stood "$c" $beside || { emptied "$w"; echo "trunk $c: its compiler came, and could not be put in its place" >&2; return 1; }; fi
   emptied "$w"
-  [ -z "$only" ] || { echo "the compiler alone: $(free_mb) MB free, too few for its root, $mb MB" > "$t/laid.log"; return 0; }
+  [ -z "$only" ] || { echo "the compiler alone: $([ -n "${3:-}" ] && echo "as it was asked" || echo "$(free_mb) MB free, too few for its root, $mb MB")" > "$t/laid.log"; return 0; }
   # opened once here, which writes the index of what came, so a lane's first compiler finds it written
   t1=$(date +%s); [ -n "$beside" ] || AVRA_MACHINE_STORE_DIR=$MACHINE "$t/avra3" --collect --owed > /dev/null 2>&1
   echo "$mb MB laid in $((t1 - t0)) s, its index in $(($(date +%s) - t1)) s: $root" > "$t/laid.log"; [ -z "$beside" ] || touch -t 200001010000 "$t.names"; mv "$t.names" "$t/pooled.names"; echo "$chain" > "$t/pooled"
@@ -2041,8 +2043,8 @@ counted() { # <verb> <words...>
 0 1 roomy roomy_held stop llvm-laid release-laid
 1 1 answers-off cancel checked_own compiler compilers-shared ended files made own-down pack-up save store-have store-put took
 1 1 store-based store_based trunk-headed trunk-left trunk_left trunk_later trunk_locked trunk_built release-made llvm-brought ahead-at ahead-awaited store-filled
-1 2 answers-sent answers-up release-tried trunk trunk-make trunk-met trunk_got
-1 3 trunk_claimed trunk-put trunk_put trunk-name trunk-name-of
+1 2 answers-sent answers-up release-tried trunk trunk-make trunk-met
+1 3 trunk_got trunk_claimed trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
 2 2 linked_beside store-clean store-get store-warm-take store-warm-restore
 2 2 trunk-await trunk-more trunk-named trunk-ready trunk-soon
@@ -2130,7 +2132,7 @@ case $1 in
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
   trunk_later) trunk_held .build.lock "$SELF" trunk_got "$2" ;;
-  trunk_got) trunk_got "$2" "${3:-}" ;;
+  trunk_got) trunk_got "$2" "${3:-}" "${4:-}" ;;
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" "${3:-}" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk-met) trunk_held .claim.lock "$SELF" trunk_claimed "$2" met "${3:-}" ;;
   trunk_claimed) trunk_claimed "$2" "${3:-}" "${4:-}" ;;
