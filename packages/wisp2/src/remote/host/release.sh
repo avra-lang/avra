@@ -11,24 +11,35 @@
 #                         it, where the pool has none that comes whole: no other LLVM is laid in its place
 # IT IS GIVEN OUT TO NOBODY. The pool keeps it encrypted, and the key it is signed by is made for it and gone with the run that made it, so
 # no installer a user has knows it. To hand one out, whoever holds the real key signs it as it lies: install/sign.sh, which moves no
-# octet of what was tried. A name in the pool says that it is an `after-`, which came out green, a `red-` or an `llvm-`, and a key: the
-# pool's names are for all to read.
+# octet of what was tried. A name in the pool says that it is an `after-`, which came out green, a `red-` or an `llvm-`, the processor it
+# is for, and a key: the pool's names are for all to read.
+# A RELEASE IS ITS PROCESSOR'S: its key says its sources alone, so those of two processors have one, and a runner asks for, keeps and lays
+# its own processor's and no other. IT MAY BE GIVEN OUT ONLY WHERE EVERY PROCESSOR'S CAME OUT GREEN, which release-laid says last. The x86-64 one is
+# made once a day, so before a release is given out it is asked for by its key, from a tree of its commit:
+#   ./wisp2 remote run --whole --on x64-release <task> 'bash packages/wisp2/src/remote/host/there.sh release-tried <key> <commit>'
 RELEASES_KEPT=2; REDS_KEPT=1; RELEASES=${LANES%/*}/releases; INSTALL=packages/avra3/install
 # Where a release of the pool's own says it comes from: the machine that tries it.
 RELEASE_FROM=http://127.0.0.1:8099
+# The names of this processor's releases, or of <processor>'s, that are of <kind>, and of <key> where one is said, as a pattern. One that names no processor was
+# put before any did, and is arm64's.
+release_like() { # <kind> [<key> [<processor>]]
+  local of; of=${3:-$(uname -m)}-; [ "$of" != aarch64- ] || of="($of)?"; echo "$1-$of${2:-[^-]+}"
+}
+# Those of the pool's names that are like <pattern>, the newest first, without the number of its one part.
+release_names() { pool_names | cut -d' ' -f2 | sed 's/[.]0$//' | grep -xE "$1"; } # <pattern>
 # The newest name of the pool's that begins by <begin>, without the number of its one part.
 release_newest() { pool_names | cut -d' ' -f2 | grep -F "$1" | grep -m 1 "^$1" | sed 's/[.]0$//'; } # <begin>
 # What the pool holds as <name> unpacked in <dir>.
 release_down() ( set -o pipefail; pool_down "$1.0" | penc -d | tar xf - -C "$2" ) 2>/dev/null # <name> <dir>
-# <what...> of <dir> sent as <name>, and of those that begin by <begin> all but the <kept> newest let go of. What was not encrypted by the
+# <what...> of <dir> sent as <name>, and of those like <pattern> all but the <kept> newest let go of. What was not encrypted by the
 # pool's key is sent nowhere, whatever its making ended by: only `openssl enc` begins its work by that word and a salt.
-release_up() { # <name> <begin> <kept> <dir> <what...>
-  local name=$1 begin=$2 kept=$3 dir=$4; shift 4
+release_up() { # <name> <pattern> <kept> <dir> <what...>
+  local name=$1 like=$2 kept=$3 dir=$4; shift 4
   : > "$dir/part.000"
   ( set -o pipefail; [ -n "$(pool_key)" ] && tar cf - -C "$dir" "$@" | penc > "$dir/part.000" ) && [ "$(head -c 8 "$dir/part.000")" = Salted__ ] ||
     { echo "WRONG $name was not encrypted, so it is laid nowhere"; return 1; }
   part_up "$dir" "$name" 0 || { echo "WRONG $name did not go up"; return 1; }
-  pool_off $(pool_names | cut -d' ' -f2 | grep "^$begin" | tail -n +$((kept + 1)))
+  pool_off $(release_names "$like" | tail -n +$((kept + 1)) | sed 's/$/.0/')
 }
 # THE LLVM A COMPILER CARRIES, as the pool holds it and as it is laid: `llvm-<processor>-<by>-<of>`, <by> the first 16 of the sha256 of the
 # install/llvm.sh that made it, the trunk's here, and <of> what that script calls it, by its source, the C library, the clang and all else
@@ -54,7 +65,7 @@ llvm_up() { # <by> <dir> <file> [<bad>]
   local n of; of=${3%.tar*}; n=$(llvm_name "$1")-${of##*-}
   [ -z "${4:-}" ] || pool_off "$4.0"
   ! pool_names | cut -d' ' -f2 | grep -qxF "$n.0" || return 0
-  sha256sum < "$2/out/llvm/$3" | cut -d' ' -f1 > "$2/sha256" && release_up "$n" "llvm-$(uname -m)-" "$LLVMS_KEPT" "$2" key.pem sha256 "out/llvm/$3" "out/llvm/$3.sig" && echo "$n: put in the pool"
+  sha256sum < "$2/out/llvm/$3" | cut -d' ' -f1 > "$2/sha256" && release_up "$n" "llvm-$(uname -m)-.*" "$LLVMS_KEPT" "$2" key.pem sha256 "out/llvm/$3" "out/llvm/$3.sig" && echo "$n: put in the pool"
 }
 llvm_laid() { # [<by>]
   local d; d=$LLVMS/$(llvm_name "${1:-}"); mkdir -p "$LLVMS"
@@ -71,8 +82,8 @@ llvm_brought() ( # <name>
   ls -dt "$LLVMS"/llvm-* | tail -n +$((LLVMS_KEPT + 1)) | while read -r d; do emptied "$d"; done
   echo "$1: laid in $(since) ms, of which $came to bring and open it"
 )
-# The name <key>'s stands by in the pool, green or red; nothing where it holds none.
-release_named() { pool_names | cut -d' ' -f2 | grep -m 1 -xE "(after|red)-$1[.]0" | sed 's/[.]0$//'; } # <key>
+# The name this processor's of <key> stands by in the pool, green or red; nothing where it holds none.
+release_named() { release_names "$(release_like '(after|red)' "$1")" | head -n 1; } # <key>
 # What came of <key>'s, as whoever tried it said last, with each check that went wrong; it fails where the pool holds no word of it.
 release_known() { # <key> <dir>
   local n; n=$(release_named "$1"); [ -n "$n" ] && mkdir "$2/known" && release_down "$n" "$2/known" && [ -s "$2/known/out/verdict" ] || return 1
@@ -94,14 +105,21 @@ release_set() { # <key> <dir>
   echo "  (cd $at && exec python3 -m http.server -b ${h%:*} ${h#*:} > /dev/null 2>&1) &"
   echo "  AVRA_HOME=<folder> sh $at/install.sh"
 }
+# Whether <key>'s may be given out, by what the pool says of each processor's.
+release_stands() { # <key>
+  local m whys=; for m in aarch64 x86_64; do
+    case $(release_names "$(release_like '(after|red)' "$1" "$m")" | head -n 1) in after-*) ;; red-*) whys+=", $m's is red" ;; *) whys+=", $m's is not in the pool" ;; esac
+  done
+  echo "to be given out: ${whys:-yes, green on each processor}" | sed 's/: , /: no, /'
+}
 release_laid() { # [<key>]
   local n w names; pool_there || { echo "release-laid: this runner's boot holds no pool" >&2; return 1; }
   mkdir -p "$NAMED"; w=$(mktemp -d "$NAMED/release.XXXXXX"); trap "emptied '$w'" EXIT
-  if [ -n "${1:-}" ]; then names=$(release_named "$1"); else names=$(pool_names | cut -d' ' -f2 | grep '^after-' | sed 's/[.]0$//'); fi
+  if [ -n "${1:-}" ]; then names=$(release_named "$1"); else names=$(release_names "$(release_like after)"); fi
   for n in $names; do
     mkdir "$w/$n" && release_down "$n" "$w/$n" || { echo "$n: it did not come whole" >&2; continue; }
     [ -n "${1:-}" ] || grep -qs '^green: ' "$w/$n/out/verdict" || continue
-    release_set "${n#*-}" "$w/$n" && return 0
+    release_set "${1:-${n##*-}}" "$w/$n" && { release_stands "${n##*-}"; return 0; }
   done
   echo "release-laid: the pool holds no ${1:+release }${1:-green release} that comes whole" >&2; return 1
 }
@@ -143,14 +161,14 @@ release_made() { # <key>
   emptied "$w/out/llvm"; release_set "$1" "$w"
 }
 release_tried() { # <key> [<commit>]
-  local key=$1 w s t0 as=red- kept=$REDS_KEPT
+  local key=$1 w s t0 as=red kept=$REDS_KEPT
   release_begun release-tried "$key" || return 1
   if release_known "$key" "$w"; then grep -q '^green: ' "$w/known/out/verdict"; return; fi
   release_making "$key" "$w" || return 1
   sh "$w/tree/$INSTALL/bare.sh" "$w/out" 2>&1 | tee "$w/out/tried"; s=${PIPESTATUS[0]}
   release_word "$s" "$w" "$key" "${2:-}" > "$w/out/verdict"
-  [ "$s" != 0 ] || { as=after-; kept=$RELEASES_KEPT; }
-  release_up "$as$key" "$as" "$kept" "$w" $(cd "$w" && ls -d out/* | grep -vx out/llvm) || s=1
+  [ "$s" != 0 ] || { as=after; kept=$RELEASES_KEPT; }
+  release_up "$as-$(uname -m)-$key" "$(release_like "$as")" "$kept" "$w" $(cd "$w" && ls -d out/* | grep -vx out/llvm) || s=1
   release_word "$s" "$w" "$key" "${2:-}"
   return "$s"
 }

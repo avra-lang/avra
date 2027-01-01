@@ -1,13 +1,14 @@
 // What a landing does for its release: when one is made, what its end is taken for, and who is told.
-use @std.io.{env, removed_tree}
+use @std.io.{env, make_dirs, removed_tree, text_at}
 use @std.path.{joined_path}
-use @std.process.{Exit}
+use @std.process.{Exit, cmd, tool_at}
 use @std.test.{must, same}
 use commands.land_release.{
     Released,
     asked_until,
     release_key_of,
     release_line,
+    release_machines,
     released,
     released_by,
     spares_one,
@@ -120,7 +121,7 @@ spec "wisp2 land, the release of a landing" {
         then "until its time is over" {
             same(
                 asked_so([null, null, null], turns: 2),
-                "untried, fewer than 20 runners were free all the while, asked 3",
+                "untried, no runner was had all the while, where 20 must be free for one to be asked for, asked 3",
             )
         }
         then "is asked for again where nobody heard the end of one, three times in all, and one that is told is asked for no more" {
@@ -134,6 +135,20 @@ spec "wisp2 land, the release of a landing" {
         }
         then "or a newer landing stands, and one that began is not given up" {
             same(asked_so([null, null, null], passes: 1), "passed, asked 1")
+        }
+    }
+    given "a runner of another processor than was asked for" {
+        let at = joined_path(env("PWD") ?? ".", "build/land-release-spec/other")
+        must(make_dirs(at))
+        let asked = cmd(tool_at("bash", "/bin/bash"), ["-c", release_line("sparc", "k1", "c1")]) with { cwd: at }
+        let ended = match asked.outcome() { .Ok(o) -> o.exit, .Err(_) -> Exit.Clean }
+        let said = text_at(joined_path(at, "release.said")) ?? ""
+        then "makes none, and is taken neither for green nor for red" {
+            let came = told_as(released_by(ended, said))
+            same(
+                "${came.starts_with("untried, ")} ${came.contains("this runner is ")} ${came.ends_with(", and sparc was asked for")}",
+                "true true true",
+            )
         }
     }
     given "what came of one" {
@@ -163,9 +178,31 @@ spec "wisp2 land, the release of a landing" {
         }
         then "is told where it is red, and only there" { same(heard.get().join(" | "), "RED: x") }
     }
+    given "the processors one is made for" {
+        let machines = release_machines()
+        then "are asked for one after the other, the pool's first, on one of its runners that is free, and the other on one begun for it" {
+            same(
+                ["${m.called}: ${m.words("x").join(" ")}" for m in machines].join("\n"),
+                "arm64: remote run --whole --at-once --verbose avra-35ol.222.8 x\nx86-64: remote run --whole --on x64-release --verbose avra-35ol.222.8 x",
+            )
+        }
+        then "have one tried after every landing, and once a day" {
+            same(
+                [[m.is_due(t, 200000) for t in [null, 199999, 113601, 113600]].map("${it}").join(" ") for m in machines]
+                    .join(" | "),
+                "true true true true | true false false true",
+            )
+        }
+        then "are each named where theirs came out red, which holds up giving it out and no landing" {
+            same(
+                machines[1].red_told("0123456789abcdef", "RED: x"),
+                "THE x86-64 RELEASE OF 0123456789 DID NOT COME OUT GREEN, which holds up no landing, and holds up giving that release out: RED: x",
+            )
+        }
+    }
     then "a runner is asked for by one verb, its status that of the verb" {
-        release_line("k1", "c1").ends_with(
-            "set -o pipefail; bash packages/wisp2/src/remote/host/there.sh release-tried k1 c1 2>&1 | tee release.said",
+        release_line("aarch64", "k1", "c1").ends_with(
+            "then bash packages/wisp2/src/remote/host/there.sh release-tried k1 c1; else echo \"this runner is \$(uname -m), and aarch64 was asked for\"; false; fi; } 2>&1 | tee release.said",
         )
     }
 }

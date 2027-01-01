@@ -10,6 +10,13 @@ leaves_in() { echo $(( 15000 + $(printf %s "$1" | cksum | cut -d" " -f1) % 3000 
 BEGAN=$(date +%s); LEAVES_IN=$(leaves_in "$NAME"); END_IN=$(( LEAVES_IN + 2400 ))
 echo "$BEGAN" > "$W/began.next" && mv "$W/began.next" "$W/began"
 echo $(( BEGAN + LEAVES_IN )) > "$W/leaves_at.next" && mv "$W/leaves_at.next" "$W/leaves_at"
+# A RUNNER APART, warm/x64-<name>, is of another processor than the pool's (warm.yml), begun by a client that names it, for one run, and ends after
+# that: it takes nothing from the queue, and lays an empty disk, since the compilers of the pool and of the saved one cannot run on it,
+# and keeps no room there for a swap file, since none is built on it.
+is_apart() { case $NAME in warm/x64-*) ;; *) false ;; esac; }
+# How long it stands idle, in seconds: one set aside for whoever looks an hour, and one apart, once its run is over, as long as what that
+# made is brought home.
+idles_for() { if [ -e "$W/kept" ]; then echo 3600; elif is_apart && [ -e "$W/last" ]; then echo 120; else echo "$IDLE"; fi; }
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
 # Known to every bash this one starts, so several run at once and none is handed the token another way.
@@ -22,6 +29,7 @@ queue_up() { mkdir -p "$W/q.git"; [ -d "$W/q.git/objects" ] || git init -q --bar
 asked_in_line() { awk '$2 ~ /^refs\/heads\/warmq\// { sub(/^refs\/heads\/warmq\//, "", $2); print ($2 !~ /^wisp2-maker-/), $2 }' "$W/q.next" | sort -s -k1,1 | cut -d' ' -f2; }
 # A request under warmq/ is taken by the first runner that asks, which reserves the place and writes its name under warmc/.
 pull_work() {
+  ! is_apart || return 0
   [ ! -e "$W/leaving" ] && [ ! -e "$W/ending" ] && [ ! -e "$W/down" ] && [ ! -e "$W/save" ] || return 0
   queue_up
   qgit ls-remote --heads "$QURL" 'refs/heads/warmq/*' 'refs/heads/warmc/*' > "$W/q.next" 2>/dev/null || return 0
@@ -160,16 +168,20 @@ sshd_up() {
 }
 # THE WAY IN: a peer-to-peer pipe whose address is a key both sides work out from the pack's and this runner's name,
 # so nothing is registered, and none runs out. What passes is ssh's, sealed by the host's own key.
-PIPE=0.40.4; PIPE_SUM=71da64f13fec9f429626ea42df36d91fbed3b3b8e8dedd4038f41661d0eed9d7
+PIPE=0.40.4
+# The sha256 of its program for the processor <machine>; it fails for one it is not had for.
+pipe_sum() { case $1 in aarch64) echo 71da64f13fec9f429626ea42df36d91fbed3b3b8e8dedd4038f41661d0eed9d7 ;; x86_64) echo 579cca9f0a52fe5ffff4e5872afa70c5d7c35f9400e271d5fdfc2f2eb0799d46 ;; *) false ;; esac; }
 pipe_up() {
-  curl -fsSL --retry 3 "https://github.com/n0-computer/dumbpipe/releases/download/v$PIPE/dumbpipe-v$PIPE-linux-aarch64.tar.gz" -o "$W/pipe.tar.gz" &&
-    echo "$PIPE_SUM  $W/pipe.tar.gz" | sha256sum -c --quiet && tar xzf "$W/pipe.tar.gz" -C "$W" || { said "no pipe: its program did not come whole"; return 1; }
+  local m; m=$(uname -m)
+  curl -fsSL --retry 3 "https://github.com/n0-computer/dumbpipe/releases/download/v$PIPE/dumbpipe-v$PIPE-linux-$m.tar.gz" -o "$W/pipe.tar.gz" &&
+    echo "$(pipe_sum "$m")  $W/pipe.tar.gz" | sha256sum -c --quiet && tar xzf "$W/pipe.tar.gz" -C "$W" || { said "no pipe: its program did not come whole"; return 1; }
   IROH_SECRET=$(printf '%s\n%s' "$WARM_PACK_KEY" "$(echo "$NAME" | cut -d/ -f2)" | sha256sum | cut -d' ' -f1) "$W/dumbpipe" listen-tcp --host 127.0.0.1:2222 > "$W/pipe.log" 2>&1 & echo $! > "$W/pipe.pid"
   said pipe
 }
 # THE PACK: /w's own disk as a runner left it, in parts under the pack's key (disk.sh); a command waits for `ready`
 enc() { openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
 pack_laid() {
+  ! is_apart || { WARM_SWAP_MB=0 bash "$W/disk.sh" lay /dev/null && touch "$W/ready"; said "an empty disk laid, $(free_mb) MB free"; return; }
   bash "$W/disk.sh" lay "$W/PACK" || { said "the saved disk was not laid: an empty one"; sudo umount /w; sudo losetup -d /dev/loop7; find /pack -name disk.img -delete; bash "$W/disk.sh" lay /dev/null; }
   touch "$W/ready"
   ( bash "$W/there.sh" trunk-first > "$W/first.log" 2>&1; said "the pool's root: $(cat /w/trunk/current/laid.log "$W/first.log" 2>/dev/null | tail -n 1)"
@@ -376,9 +388,9 @@ heard &
 sshd_up & s=$!; pipe_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
-linking &
+is_apart || linking &
 # the LLVM a compiler carries, brought beside the runs: a line that wants it waits for it, and one that does not never does
-{ bash "$W/there.sh" llvm-laid > /dev/null 2> "$W/llvm.log"; said "$(tail -n 1 "$W/llvm.log")"; } &
+is_apart || { bash "$W/there.sh" llvm-laid > /dev/null 2> "$W/llvm.log"; said "$(tail -n 1 "$W/llvm.log")"; } &
 # a debugger for a trap's backtrace: lldb as the LLVM the system carries names it, and gdb, fetched beside the runs;
 # none waits for it
 debuggers() {
@@ -398,9 +410,9 @@ page_lacks() {
     ls /usr/lib/llvm-"$v"/lib/clang/*/lib/wasi/*builtins* >/dev/null 2>&1 || echo "WebAssembly's builtins"; } | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'
 }
 # one after the other, since apt lets in one at a time
-{ page_tools; debuggers; } &
+is_apart || { page_tools; debuggers; } &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
-bash "$W/disk.sh" swap > /dev/null 2>&1 &
+is_apart || bash "$W/disk.sh" swap > /dev/null 2>&1 &
 touch "$W/used"
 down_over &
 # held while a command runs or one ran within IDLE seconds
@@ -410,11 +422,10 @@ while :; do
   pull_work
   [ $(( $(date +%s) - $(cat "$W/host_checked" 2>/dev/null || echo 0) )) -ge 30 ] && { date +%s > "$W/host_checked"; host_refresh; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
-  if [ -n "$(ls "$W"/live 2>/dev/null)" ]; then touch "$W/used"; elif [ ! -e "$W/kept" ]; then roomier; fi
+  if [ -n "$(ls "$W"/live 2>/dev/null)" ]; then touch "$W/used"; elif [ ! -e "$W/kept" ] && ! is_apart; then roomier; fi
   # so does a job left running behind its command
   awk '$1 > 0.8 { exit 1 }' /proc/loadavg || touch "$W/used"
-  # one set aside for whoever looks stands idle for an hour
-  [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$([ -e "$W/kept" ] && echo 3600 || echo "$IDLE")" ] && { said "ended: idle"; break; }
+  [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$(idles_for)" ] && { said "ended: idle"; break; }
   # under GitHub's six hours, with the time a save takes: from LEAVES_IN no lane is given a place, so each goes to
   # another runner at its next run; what still runs has until END_IN
   a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt "$LEAVES_IN" ] && touch "$W/leaving"

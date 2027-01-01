@@ -47,8 +47,11 @@ fn laid_there(at: string, pool: string, words: string) -> string {
         .trim()
 }
 
-/// The names `pool` holds, the time taken out of none: a release's is its key. The processor an LLVM is for reads `here`.
-fn pool_of(pool: string) -> string { by_sh("ls ${pool} | sed \"s/^llvm-$(uname -m)-/llvm-here-/\" | paste -sd' ' -").trim() }
+/// The names `pool` holds, this machine's processor in each read as `here`.
+fn pool_of(pool: string) -> string { by_sh("ls ${pool} | sed \"s/-$(uname -m)-/-here-/\" | paste -sd' ' -").trim() }
+
+/// This machine's processor, as it names it.
+once fn processor() -> string { by_sh("uname -m").trim() }
 
 /// The name the pool gives the LLVM a compiler carries: by the bench's llvm.sh, and by what make.sh calls it.
 const CARRIED = "llvm-here-740d31f5e5f672fb-l1.0"
@@ -145,9 +148,9 @@ spec "wisp2/remote, the release of a landing" {
         }
         let stood = "${pool_of(pool)}; ${bash("grep -lE 'llvm|of k1' ${pool}/* | wc -l").trim()}"
         then "leaves both in the pool, neither of which says what it holds, in its name or in itself" {
-            same(stood, "after-k1.0 ${CARRIED}; 0")
+            same(stood, "after-here-k1.0 ${CARRIED}; 0")
         }
-        let keys = "${holds(pool, by_sh("ls ${pool} | grep ^llvm-").trim())}; ${holds(pool, "after-k1.0")}"
+        let keys = "${holds(pool, by_sh("ls ${pool} | grep ^llvm-").trim())}; ${holds(pool, "after-${processor()}-k1.0")}"
         then "the key that signs lies in the encrypted one of the LLVM alone" {
             same(
                 keys,
@@ -181,7 +184,7 @@ spec "wisp2/remote, the release of a landing" {
             )
         }
         let two = pool_of(pool)
-        then "and a red one puts out no green one" { same(two, "after-k1.0 after-k2.0 ${CARRIED} red-k3.0") }
+        then "and a red one puts out no green one" { same(two, "after-here-k1.0 after-here-k2.0 ${CARRIED} red-here-k3.0") }
         let keeper = laid_bench("release-keeper")
         let newest = laid_there(keeper, pool, "release-laid")
         then "any runner lays the newest green one, though a red one is newer, and says where, what it is and what came of it" {
@@ -208,7 +211,7 @@ spec "wisp2/remote, the release of a landing" {
         }
         let turned = pool_dir("release-turned")
         let _ = bash(
-            "set -o pipefail; export WARM_PACK_KEY=bench; c='-aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY'; mkdir -p ${turned}.in && openssl enc -d $c < ${pool}/after-k2.0 | tar xf - -C ${turned}.in && printf X >> ${turned}.in/out/k2/linux.tar.zst && tar cf - -C ${turned}.in out | openssl enc $c > ${turned}/after-k2.0",
+            "set -o pipefail; export WARM_PACK_KEY=bench; c='-aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY'; mkdir -p ${turned}.in && openssl enc -d $c < ${pool}/after-${processor()}-k2.0 | tar xf - -C ${turned}.in && printf X >> ${turned}.in/out/k2/linux.tar.zst && tar cf - -C ${turned}.in out | openssl enc $c > ${turned}/after-${processor()}-k2.0",
         )
         let bad = laid_there(keeper, turned, "release-laid")
         then "one whose octets were changed is laid nowhere" {
@@ -221,8 +224,8 @@ spec "wisp2/remote, the release of a landing" {
             let said = released_there(at, pool, "k5", without_cipher(at, how))
             then "and one that was not encrypted is laid nowhere, is red by that, and what stood stays" {
                 same(
-                    "${said.contains("WRONG after-k5 was not encrypted, so it is laid nowhere")} ${said.contains("RED: ")} ${said.ends_with("by 1")} ${pool_of(pool)}",
-                    "true true true after-k1.0 after-k2.0 ${CARRIED} red-k3.0",
+                    "${said.contains("WRONG after-${processor()}-k5 was not encrypted, so it is laid nowhere")} ${said.contains("RED: ")} ${said.ends_with("by 1")} ${pool_of(pool)}",
+                    "true true true after-here-k1.0 after-here-k2.0 ${CARRIED} red-here-k3.0",
                 )
             }
         }
@@ -230,7 +233,7 @@ spec "wisp2/remote, the release of a landing" {
         then "and where none was made that is said, and what stood stays" {
             same(
                 "${none.contains("RED: no release was made of k4")} ${none.ends_with("by 1")} ${pool_of(pool)}",
-                "true true after-k1.0 after-k2.0 ${CARRIED} red-k3.0",
+                "true true after-here-k1.0 after-here-k2.0 ${CARRIED} red-here-k3.0",
             )
         }
     }
@@ -250,10 +253,123 @@ spec "wisp2/remote, an LLVM two releases want at once" {
     then "is waited for while another makes it, and made here once that one took too long" {
         same(
             "${said.contains("${MAKER}: another runner makes it, which is waited for")} ${said.contains("an LLVM was made")} ${left}",
-            "true true after-k1.0 ${CARRIED}",
+            "true true after-here-k1.0 ${CARRIED}",
         )
     }
     let _ = bash("date +%s > ${claim}")
     let next = released_there(release_bench("release-waits-not"), pool, "k2")
     then "and one that stands is waited for by nobody" { same("${next.contains("waited for")} ${next.contains("the LLVM stood")}", "false true") }
+}
+
+/// What says that the bench `at` stands on a machine whose processor is `named`, to a script that asks.
+fn on_processor(at: string, named: string) -> string {
+    write_file("${at}/bin/uname", "#!/bin/sh\necho ${named}\n")
+    let _ = by_sh("chmod +x ${at}/bin/uname")
+    "PATH=${at}/bin:\$PATH"
+}
+
+/// What the runner at `at`, whose processor is `named`, says to `words` over `pool`, and how it ended.
+fn asked_on(at: string, named: string, pool: string, words: string, told: string = "") -> string {
+    there_all(
+        at,
+        "${words}; echo by \$?",
+        "${by_pool(pool)}export DOCKER=false ${on_processor(at, named)} ${told}; ",
+    )
+        .replace(at, "")
+        .trim()
+}
+
+/// The names of the releases `pool` holds.
+fn releases_in(pool: string) -> string { by_sh("ls ${pool} | grep -E '^(after|red)-' | paste -sd' ' -").trim() }
+
+spec "wisp2/remote, the releases of two processors" {
+    given "a pool that holds one processor's green release of a key, which more come to" {
+        let pool = pool_dir("release-two")
+        let arm = release_bench("release-arm")
+        let intel = release_bench("release-intel")
+        let _ = asked_on(arm, "aarch64", pool, "release-tried k1")
+        let none = asked_on(intel, "x86_64", pool, "release-laid k1")
+        then "the other's is not there" { same(none, "by 1\nrelease-laid: the pool holds no release k1 that comes whole") }
+        let _ = by_sh("sleep 1")
+        let made = asked_on(
+            intel,
+            "x86_64",
+            pool,
+            "release-tried k1",
+            "BARE=1 TRIED='6 systems of 7 tried whole, 1 checks went wrong'",
+        )
+        let both = releases_in(pool)
+        then "and is made and tried by itself, its verdict its own" {
+            same(
+                "${made.contains("tried before")} ${made.contains("RED: 6 systems of 7")} ${made.ends_with("by 1")} ${both}",
+                "false true true after-aarch64-k1.0 red-x86_64-k1.0",
+            )
+        }
+        let again = [
+            asked_on(arm, "aarch64", pool, "release-tried k1"),
+            asked_on(intel, "x86_64", pool, "release-tried k1"),
+        ]
+        then "and each is told its own again" {
+            same(
+                ["${s.contains("tried before")} ${s.contains("green: ")} ${s.contains("RED: ")}" for s in again]
+                    .join(" | "),
+                "true true false | true false true",
+            )
+        }
+        for key in ["k2", "k3"] {
+            let _ = by_sh("sleep 1")
+            let _ = asked_on(intel, "x86_64", pool, "release-tried ${key}")
+        }
+        let _ = by_sh("sleep 1")
+        let _ = asked_on(intel, "x86_64", pool, "release-tried k4")
+        let kept = releases_in(pool)
+        then "and its own oldest is let go of where more stand than are kept, and the other's stands" {
+            same(kept, "after-aarch64-k1.0 after-x86_64-k3.0 after-x86_64-k4.0 red-x86_64-k1.0")
+        }
+        let _ = by_sh("cp ${pool}/after-x86_64-k4.0 ${pool}/after-aarch64-k4.0")
+        let given = [asked_on(intel, "x86_64", pool, "release-laid ${k}")
+            .split("\n")
+            .find(it.starts_with("to be given out")) ?? "" for k in ["k1", "k3", "k4"]]
+        then "and one may be given out only where each processor's is green" {
+            same(
+                given.join("\n"),
+                "to be given out: no, x86_64's is red\nto be given out: no, aarch64's is not in the pool\nto be given out: yes, green on each processor",
+            )
+        }
+        let _ = by_sh("find ${pool}/after-aarch64-k4.0 -delete")
+        let newest = [
+            asked_on(arm, "aarch64", pool, "release-laid"),
+            asked_on(intel, "x86_64", pool, "release-laid"),
+        ]
+        then "and the newest laid is the runner's own" {
+            same(
+                ["${s.contains("/releases/k1\n")} ${s.contains("/releases/k4\n")}" for s in newest]
+                    .join(" | "),
+                "true false | false true",
+            )
+        }
+    }
+    given "one put before a name said its processor" {
+        let old = pool_dir("release-unnamed")
+        let arm = release_bench("release-unnamed-arm")
+        let intel = release_bench("release-unnamed-intel")
+        let _ = asked_on(arm, "aarch64", old, "release-tried k1")
+        let _ = by_sh("mv ${old}/after-aarch64-k1.0 ${old}/after-k1.0")
+        let told = [
+            asked_on(arm, "aarch64", old, "release-tried k1", "MADE=1"),
+            asked_on(intel, "x86_64", old, "release-tried k1", "MADE=1"),
+        ]
+        then "is arm64's alone" {
+            same(
+                ["${s.contains("tried before")} ${s.ends_with("by 0")}" for s in told].join(" | "),
+                "true true | false false",
+            )
+        }
+        for key in ["k2", "k3"] {
+            let _ = by_sh("sleep 1")
+            let _ = asked_on(arm, "aarch64", old, "release-tried ${key}")
+        }
+        let left = releases_in(old)
+        then "and is let go of as the oldest of them" { same(left, "after-aarch64-k2.0 after-aarch64-k3.0") }
+    }
 }
