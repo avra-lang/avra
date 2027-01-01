@@ -42,7 +42,6 @@ extern fn avra_proc_signal(h: int, sig: int, to_group: int) -> int
 extern fn avra_proc_pid(h: int) -> int
 extern fn avra_proc_close(h: int) -> int
 extern fn avra_proc_executable(path: string) -> int
-extern fn avra_proc_signal_pid(pid: int, which: int) -> int
 extern fn avra_proc_relay(h: int, kind: int) -> int
 extern fn avra_proc_reraised(sig: int) -> int
 
@@ -53,7 +52,6 @@ extern fn avra_fd_write(fd: int, bytes: Bytes, from: int) -> int
 extern fn avra_errno_text(err: int) -> string
 extern fn avra_host_env(name: string) -> string
 extern fn avra_process_exit(code: int)
-extern fn avra_puts(s: string)
 extern fn avra_self_dir() -> string
 extern fn avra_selfhost_get_arg_cstr(i: int) -> string
 
@@ -89,8 +87,11 @@ const probe_ms: int = 100
 const chunk: int = 1048576
 /// The status word's tag lives above the low 32 bits.
 const tag_base: int = 4294967296
+/// The error number of a file that is not there.
 export const enoent: int = 2
+/// The error number of a file this user may not open.
 export const eacces: int = 13
+/// The error number of a path that goes through what is no directory.
 export const enotdir: int = 20
 const sigterm: int = 15
 const sigkill: int = 9
@@ -101,6 +102,13 @@ const sigpipe: int = 13
 /// The right to run one binary: minted by `tool`, never typed. `path` is what the mint pinned — absolute when a NAME was looked
 /// up on the PATH, the spelling itself when it held a `/`, which every child re-reads against its own `cwd`; `terminator` is the
 /// word after which the tool reads no options, when it has one.
+///
+/// ```avra answers sh at /bin/sh
+/// use @std.process.{Tool, tool_at}
+///
+/// let shell: Tool = tool_at("sh", "/bin/sh")
+/// println("${shell.name} at ${shell.path}")
+/// ```
 export type Tool = { name: string, path: string, terminator: string? }
 
 /// Where a child's standard input comes from. `Open` is a pipe held
@@ -122,6 +130,17 @@ export enum Streams {
 }
 
 /// When a started child counts as up. No variant guesses: `Started` is the pid alone and says so.
+///
+/// ```avra
+/// use @std.process.{Ready, cmd, serving, tool_at}
+/// use @std.time.{secs}
+///
+/// let site = cmd(tool_at("python3", "/usr/bin/python3"), ["-um", "http.server", "8000"])
+/// match serving(site, Ready.Line("Serving"), secs(5), () -> println("http://localhost:8000 is up")) {
+///     .Ok(_) -> println("and down again")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
 export enum Ready {
     Started
     Exit
@@ -130,11 +149,24 @@ export enum Ready {
 }
 
 /// An environment variable a child is given: its name and its value.
+///
+/// ```avra answers LANG=C
+/// use @std.process.{Env, EnvPair}
+///
+/// println(Env.Only([EnvPair { name: "LANG", value: "C" }]).pairs().map("${it.name}=${it.value}").join(" "))
+/// ```
 export type EnvPair = { name: string, value: string }
 
 /// What a child sees in its environment: named pairs alone, or the
 /// invoker's whole world with pairs of ours laid over it — the hatch,
 /// spelled.
+///
+/// ```avra answers GREETING=hi
+/// use @std.process.{Env, EnvPair, cmd, tool_at}
+///
+/// let asked = cmd(tool_at("env", "/usr/bin/env"), []) with { env: Env.Only([EnvPair { name: "GREETING", value: "hi" }]) }
+/// println(match asked.run() { .Ok(out) -> out.stdout.trim(), .Err(why) -> why.describe().message })
+/// ```
 export enum Env {
     Only(pairs: List<EnvPair>)
     Inherit(overrides: List<EnvPair>)
@@ -149,6 +181,13 @@ export enum Env {
 /// process group, so a stop reaches its whole tree — false for a tool
 /// the terminal's Ctrl-C must reach; `streams` inherited means the child
 /// speaks straight to ours and the capture stays empty.
+///
+/// ```avra answers A-B, in /
+/// use @std.process.{Command, cmd, tool_at}
+///
+/// let pwd: Command = cmd(tool_at("sh", "/bin/sh"), ["-c", "echo A-B, in $PWD"]) with { cwd: "/" }
+/// println(match pwd.run() { .Ok(out) -> out.stdout.trim(), .Err(why) -> why.describe().message })
+/// ```
 export type Command = {
     tool: Tool,
     args: List<string>,
@@ -179,6 +218,16 @@ const hidden_mark: string = "<hidden>"
 
 /// A child's exit — a verdict, never a count. `.Code(0)` is never built:
 /// a zero is `.Clean`.
+///
+/// ```avra answers no match
+/// use @std.process.{Exit, cmd, tool_at}
+///
+/// let sought = cmd(tool_at("sh", "/bin/sh"), ["-c", "echo ada | grep -q bo"])
+/// println(match sought.outcome() {
+///     .Ok(ended) -> if ended.exit is .Code(1) { "no match" } else { "found, or stopped" },
+///     .Err(why) -> why.describe().message,
+/// })
+/// ```
 export enum Exit {
     Clean
     Code(n: int)
@@ -189,9 +238,28 @@ export enum Exit {
 /// open past `drain_grace` after the child exited — a grandchild held
 /// the pipe — and what was read so far is what there is. An octet that is
 /// no part of a character reads as U+FFFD: nothing said is dropped.
+///
+/// ```avra answers 2 lines, 0 of errors
+/// use @std.process.{Output, cmd, tool_at}
+///
+/// fn told(out: Output) -> string { "${out.stdout.trim().split("\n").length} lines, ${out.stderr.length} of errors" }
+///
+/// println(match cmd(tool_at("printf", "/usr/bin/printf"), ["a\nb\n"]).run() { .Ok(out) -> told(out), .Err(why) -> why.describe().message })
+/// ```
 export type Output = { stdout: string, stderr: string, truncated: bool }
 
 /// A finished child, unjudged.
+///
+/// ```avra answers it ended with code 3
+/// use @std.process.{cmd, exit_text, tool_at}
+///
+/// match cmd(tool_at("sh", "/bin/sh"), ["-c", "exit 3"]).outcome() {
+///     .Ok(ended) -> println("it ended ${exit_text(ended.exit)}")
+///     .Err(why) -> println(why.describe().message)
+/// }
+/// ```
+///
+/// `outcome` reads how it ended, whatever that is; `run` takes an end it was not told to expect for an error.
 export type Outcome = { exit: Exit, out: Output, took_ms: int }
 
 /// Which output of a child: its standard output, or its standard error.
@@ -201,6 +269,16 @@ export enum Stream {
 }
 
 /// Why a command did not run, or ended otherwise than it should.
+///
+/// ```avra answers no such program
+/// use @std.process.{tool}
+///
+/// println(match tool("no-such-program") {
+///     .Ok(found) -> found.path,
+///     .Err(.NotFound(_, _)) -> "no such program",
+///     .Err(why) -> why.describe().message,
+/// })
+/// ```
 export enum ProcessError {
     /// The program resolved to nothing — at mint, or at spawn when the
     /// file is gone by then. `searched` is the PATH at mint and the
@@ -298,62 +376,26 @@ fn stream_text(s: Stream) -> string {
 
 // ── Minting ─────────────────────────────────────────────────────
 
-/// A SIGNAL TO A PROCESS THIS ONE DID NOT START — NOT A GENERAL KILL.
-/// The signals are a closed set holding what a tool of this toolchain
-/// needs and nothing more: `Urgent` is SIGURG, which every program
-/// ignores unless it asked for it, so a mistaken number harms nothing.
-/// Widening the set is a decision, never a convenience.
-export enum Signal {
-    /// SIGURG: how `avra trace --pid` asks a running program for its tasks.
-    Urgent
-}
-
-/// What a signal to a process by its number came to.
-export enum Signalled {
-    Sent
-    /// No process stands at that number.
-    NoProcess
-    /// The number names no process this one may signal, in words.
-    Refused(why: string)
-}
-
-/// Send the signal `s` to the process numbered `pid`, to stop or kill it, say. A number of 0 or below names
-/// a GROUP, never a process; one past what a process number holds would
-/// arrive as such a group; and this process does not signal itself. All
-/// three are refused by name, before anything is sent.
-export fn signalled(pid: int, s: Signal) -> Signalled {
-    if pid <= 0 { return Signalled.Refused(no_group(pid)) }
-    if pid > most_pid { return Signalled.Refused(too_large(pid)) }
-    let which = match s { .Urgent -> 0 }
-    let sent = avra_proc_signal_pid(pid, which)
-    if sent == 0 { return Signalled.Sent }
-    if sent == 0 - esrch { return Signalled.NoProcess }
-    if sent == 0 - itself { return Signalled.Refused(not_self(pid)) }
-    Signalled.Refused(not_ours(pid))
-}
-
-const esrch: int = 3
-/// What the C answers for this process's own number.
-const itself: int = 1000
-/// The most a process number holds: `kill` takes 32 bits.
-const most_pid: int = 2147483647
-
-fn no_group(pid: int) -> string { "`${pid}` names a process group or every process, never one process" }
-
-fn too_large(pid: int) -> string { "`${pid}` is past any process number, and would reach a group if sent" }
-
-fn not_self(pid: int) -> string { "process ${pid} is this one, which does not signal itself" }
-
-fn not_ours(pid: int) -> string { "process ${pid} is not this user's to signal" }
-
 /// A tool the door has already found: `path` is what the read answered,
 /// and the word's own row names the terminator. No lookup, no PATH.
+///
+/// ```avra answers hi
+/// use @std.process.{cmd, tool_at}
+///
+/// println(match cmd(tool_at("echo", "/bin/echo"), ["hi"]).run() { .Ok(out) -> out.stdout.trim(), .Err(why) -> why.describe().message })
+/// ```
 export fn tool_at(name: string, path: string) -> Tool {
     Tool { name: name, path: path, terminator: terminator_of(name) }
 }
 
 /// This program's own binary as a tool: the directory it runs from and
 /// the name it was started under.
+///
+/// ```avra
+/// use @std.process.{this_program}
+///
+/// println("usage: ${this_program().name} <file>")
+/// ```
 export fn this_program() -> Tool {
     let name = avra_selfhost_get_arg_cstr(0).split("/").last() ?? ""
     tool_at(name, "${avra_self_dir()}/${name}")
@@ -362,6 +404,15 @@ export fn this_program() -> Tool {
 /// The one widening from a name to a tool: resolved on the invoker's
 /// PATH now — relative entries never searched — and pinned as an
 /// absolute path for good. A name spelled with a `/` is taken as written.
+///
+/// ```avra
+/// use @std.process.{tool}
+///
+/// match tool("git") {
+///     .Ok(git) -> println("git is ${git.path}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
 export fn tool(name: string) -> Result<Tool, ProcessError> {
     let holed_at = nul_at(name)
     if holed_at >= 0 { fail ProcessError.Holed(name, holed_at) }
@@ -373,6 +424,15 @@ export fn tool(name: string) -> Result<Tool, ProcessError> {
 /// A tool named by the environment (`CC`) with a fallback name: the
 /// variable's value is taken as written — a path or a name — and the
 /// fallback is looked up when it is unset or empty.
+///
+/// ```avra
+/// use @std.process.{tool_from_env}
+///
+/// match tool_from_env("EDITOR", "vi") {
+///     .Ok(editor) -> println("editing with ${editor.path}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
 export fn tool_from_env(var: string, default: string) -> Result<Tool, ProcessError> {
     let holed_at = nul_at(var)
     if holed_at >= 0 { fail ProcessError.Holed(var, holed_at) }
@@ -467,6 +527,15 @@ export fn developer() -> Env {
 }
 
 /// The invoker's whole environment, as it stands.
+///
+/// ```avra answers hi
+/// use @std.process.{cmd, inherited, tool_at}
+///
+/// let shown = cmd(tool_at("sh", "/bin/sh"), ["-c", "echo $GREETING"]) with { env: inherited().with_var("GREETING", "hi") }
+/// println(match shown.run() { .Ok(out) -> out.stdout.trim(), .Err(why) -> why.describe().message })
+/// ```
+///
+/// Unasked, a child is given a few names alone: `minimal`.
 export fn inherited() -> Env {
     Env.Inherit([])
 }
@@ -538,6 +607,16 @@ fn merged(earlier: List<EnvPair>, later: List<EnvPair>) -> List<EnvPair> {
 // ── The command ─────────────────────────────────────────────────
 
 /// The command to run: a tool and its arguments, the words the author wrote.
+///
+/// ```avra answers hello
+/// use @std.process.{ProcessError, cmd, tool}
+///
+/// fn said(words: List<string>) -> Result<string, ProcessError> { .Ok((cmd(tool("echo")?, words).run()?).stdout.trim()) }
+///
+/// println(said(["hello"]) catch why -> why.describe().message)
+/// ```
+///
+/// To stop one that takes too long, or run it elsewhere: `cmd(…) with { timeout: secs(5), cwd: "web" }`.
 export fn cmd(t: Tool, args: List<string>) -> Command {
     Command { tool: t, args: args }
 }
@@ -1554,6 +1633,16 @@ impl Pipeline {
 /// outcomes in the list's order, unjudged. One past its deadline or its
 /// cap stops every sibling and fails the whole. `idle` hears each end
 /// that leaves one fewer running, none being left to start.
+///
+/// ```avra answers 1 2 3
+/// use @std.process.{cmd, cores_here, parallel, tool_at}
+///
+/// let echo = tool_at("echo", "/bin/echo")
+/// match parallel([cmd(echo, ["${n}"]) for n in 1..4], cores_here()) {
+///     .Ok(all) -> println(all.map(it.out.stdout.trim()).join(" "))
+///     .Err(why) -> println(why.describe().message)
+/// }
+/// ```
 export fn parallel(cs: List<Command>, limit: int, idle: fn() = () -> {}) -> Result<
     List<Outcome>,
     ProcessError,
@@ -1654,120 +1743,22 @@ export fn race(cs: List<Command>, stagger: Duration) -> Result<Outcome, ProcessE
     fail ProcessError.Empty("the race")
 }
 
-// ── The seam: who actually runs a command ───────────────────────
-
-/// Who runs a command: the host, a table of answers, or a plan that only
-/// says what it would run. Every law above the syscall — the judging,
-/// the positions, the caps — runs in all three.
-export trait Runner {
-    fn outcome(c: Command) -> Result<Outcome, ProcessError>
-}
-
-/// `run` through a runner: judged by the command's `ok_exits`.
-export fn run_through(r: dyn Runner, c: Command) -> Result<Output, ProcessError> {
-    judged(c, r.outcome(c)?)
-}
-
-type HostRunner = {}
-
-impl Runner for HostRunner {
-    fn outcome(c: Command) -> Result<Outcome, ProcessError> {
-        c.outcome()
-    }
-}
-
-/// The host: children really run.
-export fn host() -> dyn Runner {
-    let r: dyn Runner = HostRunner {}
-    r
-}
-
-/// One scripted answer: the tool's name and its words as the command
-/// shows them — a hidden one in its mark — joined by a space, and what
-/// the child would have said.
-export type Script = { program: string, args: string, exit: Exit, stdout: string, stderr: string }
-
-type ScriptedRunner = { rows: List<Script> }
-
-fn answers(row: Script, program: string, spelled: string) -> bool {
-    row.program == program && row.args == spelled
-}
-
-impl Runner for ScriptedRunner {
-    fn outcome(c: Command) -> Result<Outcome, ProcessError> {
-        let spelled = c.shown_args().join(" ")
-        let hit? = self.rows.find(answers(it, c.tool.name, spelled)) else { fail ProcessError.Unscripted(c.tool.name, spelled) }
-        Outcome {
-            exit: hit.exit,
-            out: Output { stdout: hit.stdout, stderr: hit.stderr, truncated: false },
-            took_ms: 0,
-        }
-    }
-}
-
-/// A table of answers stands in for the host; a command without a row
-/// is `Unscripted`.
-export fn scripted(rows: List<Script>) -> dyn Runner {
-    let r: dyn Runner = ScriptedRunner { rows: rows }
-    r
-}
-
-type PlanRunner = {}
-
-impl Runner for PlanRunner {
-    fn outcome(c: Command) -> Result<Outcome, ProcessError> {
-        avra_puts("would run: ${c.tool.path} ${c.shown_args().join(" ")}")
-        Outcome {
-            exit: Exit.Clean,
-            out: Output { stdout: "", stderr: "", truncated: false },
-            took_ms: 0,
-        }
-    }
-}
-
-/// The dry run: every command is printed and answered clean.
-export fn plan() -> dyn Runner {
-    let r: dyn Runner = PlanRunner {}
-    r
-}
-
-// ── What a process spent ────────────────────────────────────────
-
-extern fn avra_proc_usage(who: int, what: int) -> int
-
-/// What a process spent: its user and system CPU in milliseconds, and its peak resident set in KB.
-/// Each is -1 where the kernel did not answer.
-export type Spent = { user_ms: int, system_ms: int, peak_kb: int }
-
-/// What this program has spent so far.
-export fn this_spent() -> Spent { spent_by(0) }
-
-/// What every child this program has reaped spent, all of them together: the peak is the largest
-/// one's. A child counts once it is reaped.
-export fn children_spent() -> Spent { spent_by(1) }
-
-/// The instructions this program ran so far, with those of each child it reaped; none where the system does not count
-/// them. Not those of a child's own children, unless it is a core of this program.
-export fn instructions_run() -> int? {
-    let n = avra_instructions_run()
-    if n < 0 { null } else { n }
-}
-
-extern fn avra_instructions_run() -> int
-
-fn spent_by(who: int) -> Spent {
-    Spent {
-        user_ms: avra_proc_usage(who, 0),
-        system_ms: avra_proc_usage(who, 1),
-        peak_kb: avra_proc_usage(who, 2),
-    }
-}
-
 // ── This program's own verdict ──────────────────────────────────
 
 /// Exit this program with a VERDICT, never a count: a tally of
 /// failures cannot be handed here by mistake. A `Signal` ends it by that
 /// signal, its default action restored, so a waiter sees that death.
+///
+/// ```avra
+/// use @std.io.{text_at}
+/// use @std.process.{Exit, exit}
+///
+/// if text_at("notes.txt") == null {
+///     eprintln("notes.txt is not here")
+///     exit(Exit.Code(1))
+/// }
+/// println("reading notes.txt")
+/// ```
 export fn exit(v: Exit) {
     match v {
         .Signal(s, _) -> avra_process_exit(avra_proc_reraised(s)),
@@ -1777,6 +1768,12 @@ export fn exit(v: Exit) {
 
 /// An exit as the process status a shell would see: the code, or
 /// 128 plus the signal.
+///
+/// ```avra answers 0 3 143
+/// use @std.process.{Exit, status_of}
+///
+/// println([Exit.Clean, Exit.Code(3), Exit.Signal(15, false)].map("${status_of(it)}").join(" "))
+/// ```
 export fn status_of(v: Exit) -> int {
     match v { .Clean -> 0, .Code(n) -> n, .Signal(s, _) -> 128 + s }
 }

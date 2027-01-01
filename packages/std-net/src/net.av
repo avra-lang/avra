@@ -17,9 +17,8 @@
 //! a signal. Their `try_` twins never wait: a read that finds nothing
 //! answers `.Pending`, and a write that takes nothing answers 0.
 use @std.errors.{Error, ErrorInfo, info}
-use @std.meta.{unbroken}
 use @std.task.{Source}
-use @std.time.{Duration, TimedOut, after, ms, now_ms, now_ns}
+use @std.time.{Duration, TimedOut, after, ms, now_ms}
 
 extern fn avra_net_listen(host: string, port: int, backlog: int) -> int
 extern fn avra_net_listen_all(port: int, backlog: int) -> int
@@ -58,12 +57,7 @@ extern fn avra_net_errno_closed() -> int
 extern fn avra_net_errno_interrupted() -> int
 extern fn avra_net_errno_denied() -> int
 extern fn avra_net_entropy32() -> int
-extern fn avra_gate_new() -> List<int>
-extern fn avra_gate_claim(g: List<int>) -> int
-extern fn avra_wait_gate(g: List<int>, arm: int, member: int)
-extern fn avra_wait_until(at_ns: int, arm: int, member: int)
 extern fn avra_wait_park() -> int
-extern fn avra_trap(message: string)
 
 /// 32 bits the kernel drew from its entropy, as a non-negative word — unpredictable to any peer, as a WebSocket client's
 /// masking key must be. Absent when the kernel has none to give.
@@ -76,6 +70,15 @@ export fn entropy32() -> int? {
 /// A verb that failed: which, on what, and the platform's word — and,
 /// for a name that resolved to nothing, why; for a connect whose every
 /// address its admission refused, the first of them.
+///
+/// ```avra answers nobody listens
+/// use @std.net.{NetError, connect}
+/// use @std.time.{secs}
+///
+/// fn told(why: NetError) -> string { if why.timed_out() { "too slow" } else { "nobody listens" } }
+///
+/// println(match connect("127.0.0.1", 1, secs(5)) { .Ok(_) -> "connected", .Err(why) -> told(why) })
+/// ```
 export type NetError = {
     verb: string,
     subject: string,
@@ -145,6 +148,24 @@ export type Listener = { fd: int, port: int, open: Cell<bool> = Cell.new(true), 
 /// whether it is still open — held in a cell every copy shares, since
 /// a closed descriptor's number is the next connection's. Every verb
 /// asks the cell before the number reaches the kernel.
+///
+/// ```avra answers hello back
+/// use @std.net.{Conn, NetError, connect, listen}
+/// use @std.time.{secs}
+///
+/// fn echoed(words: string) -> Result<string, NetError> {
+///     let door = listen("127.0.0.1", 0)?
+///     defer door.dropped()
+///     let line: Conn = connect("127.0.0.1", door.port, secs(5))?
+///     defer line.dropped()
+///     let heard = door.accept()?
+///     defer heard.dropped()
+///     line.write(words.bytes())?
+///     .Ok((heard.read(64)?)?.text_lossy() ?? "")
+/// }
+///
+/// println(match echoed("hello") { .Ok(words) -> "${words} back", .Err(why) -> why.describe().message })
+/// ```
 export type Conn = { fd: int, open: Cell<bool> = Cell.new(true) }
 
 /// What a read found.
@@ -202,6 +223,19 @@ fn backlog() -> int { 511 }
 /// budget spans both; it is never a sentinel — a negative one is
 /// refused rather than read as "forever", and a zero one looks once.
 /// Only the addresses `admission` admits are dialed.
+///
+/// ```avra
+/// use @std.net.{NetError, connect}
+/// use @std.time.{secs}
+///
+/// fn greeted(host: string) -> Result<string, NetError> {
+///     let line = connect(host, 25, secs(5))?
+///     defer line.dropped()
+///     .Ok((line.read(512)?)?.text_lossy() ?? "")
+/// }
+///
+/// println(greeted("mail.example.com") catch why -> why.describe().message)
+/// ```
 export fn connect(host: string, port: int, timeout: Duration, admission: Admission = .Anywhere) -> Result<
     Conn,
     NetError,
@@ -229,6 +263,13 @@ export fn outran<T>(verb: string, subject: string) -> Result<T, NetError> {
 
 /// A `within` over a verb of this package, as that verb's own answer: a
 /// deadline the block ran past is the timed-out failure.
+///
+/// ```avra
+/// use @std.net.{Conn, NetError, timely}
+/// use @std.time.{secs}
+///
+/// export fn first_words(line: Conn) -> Result<Bytes?, NetError> { timely(within secs(5) { line.read(512) }) }
+/// ```
 export fn timely<T>(r: Result<Result<T, NetError>, TimedOut>) -> Result<T, NetError> {
     match r { .Ok(inner) -> inner, .Err(_) -> outran("wait", "a deadline") }
 }
@@ -937,95 +978,4 @@ fn raced(addresses: List<Address>, port: int, deadline: int) -> int {
         if outcome != 0 - 1 { break }
     }
     answer
-}
-
-// ── A bell ──────────────────────────────────────────────────────
-
-/// A DOORBELL BETWEEN TASKS: one parks on it until another rings. A
-/// ring reaches every task parked at that moment and no other, so a
-/// task tests what it waits for, then parks — nothing runs between
-/// the test and the park — and tests again when it wakes. A task that
-/// may pause between its test and its park counts the rings first
-/// (`rings`) and parks only if none came since (`waited_since`); it
-/// wakes the others with `rouse`, which is no news to itself and is
-/// not counted.
-///
-/// It is a gate: no descriptor, nothing a fork inherits, and a ring
-/// with nobody parked costs a load and a test. Every copy is the same
-/// bell. A wait with no budget holds the scheduler to nothing: when
-/// every task of a process waits so and no time or descriptor is
-/// filed, nobody can ring, and the process traps as deadlocked.
-export type Bell = {
-    gate: Cell<List<int>> = Cell.new(avra_gate_new()),
-    waiting: Cell<int> = Cell.new(0),
-    count: Cell<int> = Cell.new(0),
-}
-
-/// A bell.
-export fn bell() -> Result<Bell, NetError> { .Ok(Bell {}) }
-
-impl Bell {
-    /// Every task parked on the bell woken, and the ring counted.
-    fn ring() {
-        self.count.set(self.count.get() + 1)
-        self.rouse()
-    }
-
-    /// Every task parked on the bell woken, the ring not counted. One
-    /// claim wakes one waiter, and none of them runs before the last
-    /// is claimed.
-    @unbroken
-    fn rouse() {
-        while avra_gate_claim(self.gate.get()) >= 0 {}
-    }
-
-    /// The calling task parked until the bell rings or `timeout` passes —
-    /// null is none of its own, a negative one is spent — which fails
-    /// the wait `timed_out()`. The deadline of a `within` around it
-    /// cuts the wait. A ring answers -1: a bell has no descriptor.
-    fn waited(timeout: Duration?) -> Result<int, NetError> {
-        let budget = timeout?.ms()
-        if spent(budget) { return outran("wait", "a bell") }
-        self.waiting.set(self.waiting.get() + 1)
-        defer self.waiting.set(self.waiting.get() - 1)
-        avra_wait_gate(self.gate.get(), rung_arm, 0)
-        if budget != null { avra_wait_until(wake_at(budget!), timed_arm, 0) }
-        let claim = avra_wait_park()
-        if claim == rung_arm { return .Ok(-1) }
-        if claim == cancelled_claim { avra_trap("a bell's wait has no answer for a cancel") }
-        outran("wait", "a bell")
-    }
-
-    /// How many times the bell has rung.
-    fn rings() -> int { self.count.get() }
-
-    /// `waited`, unless the bell has rung since it had rung `seen`
-    /// times — then at once.
-    fn waited_since(seen: int, timeout: Duration?) -> Result<int, NetError> {
-        if self.count.get() != seen { return .Ok(-1) }
-        self.waited(timeout)
-    }
-
-    /// Parked until the bell rings or `timeout` passes, whichever is first, and not at all where it rang since it had rung
-    /// `seen` times: for a loop that looks again either way. NOT where running out of time is an answer: ask `waited`.
-    fn rested(timeout: Duration?, seen: int? = null) {
-        let _ = self.waited_since(seen ?? self.rings(), timeout) catch _ -> -1
-    }
-
-    /// Every task parked on it wakes; the bell rings on as before.
-    fn close() { self.rouse() }
-}
-
-// A wait's claim is `arm << 32 | member`, every member here 0: the
-// ring's arm is the claim 0, and a cancel's is arm -1 with member 0.
-const rung_arm: int = 0
-const timed_arm: int = 1
-const cancelled_claim: int = -4294967296
-
-/// The monotonic instant `wait` ms from now, in nanoseconds — the last
-/// instant there is when that is past spelling, never one already due.
-fn wake_at(wait: int) -> int {
-    let now = now_ns()
-    if wait > (9223372036854775807 - now) / 1000000 { return 9223372036854775807 }
-    now + wait * 1000000
 }

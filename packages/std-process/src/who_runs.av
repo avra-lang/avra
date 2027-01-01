@@ -1,0 +1,78 @@
+//! WHO ACTUALLY RUNS A COMMAND: the host, a table of answers, or a plan.
+
+extern fn avra_puts(s: string)
+
+/// Who runs a command: the host, a table of answers, or a plan that only
+/// says what it would run. Every law above the syscall — the judging,
+/// the positions, the caps — runs in all three.
+export trait Runner {
+    fn outcome(c: Command) -> Result<Outcome, ProcessError>
+}
+
+/// `run` through a runner: judged by the command's `ok_exits`.
+export fn run_through(r: dyn Runner, c: Command) -> Result<Output, ProcessError> {
+    judged(c, r.outcome(c)?)
+}
+
+type HostRunner = {}
+
+impl Runner for HostRunner {
+    fn outcome(c: Command) -> Result<Outcome, ProcessError> {
+        c.outcome()
+    }
+}
+
+/// The host: children really run.
+export fn host() -> dyn Runner {
+    let r: dyn Runner = HostRunner {}
+    r
+}
+
+/// One scripted answer: the tool's name and its words as the command
+/// shows them — a hidden one in its mark — joined by a space, and what
+/// the child would have said.
+export type Script = { program: string, args: string, exit: Exit, stdout: string, stderr: string }
+
+type ScriptedRunner = { rows: List<Script> }
+
+fn answers(row: Script, program: string, spelled: string) -> bool {
+    row.program == program && row.args == spelled
+}
+
+impl Runner for ScriptedRunner {
+    fn outcome(c: Command) -> Result<Outcome, ProcessError> {
+        let spelled = c.shown_args().join(" ")
+        let hit? = self.rows.find(answers(it, c.tool.name, spelled)) else { fail ProcessError.Unscripted(c.tool.name, spelled) }
+        Outcome {
+            exit: hit.exit,
+            out: Output { stdout: hit.stdout, stderr: hit.stderr, truncated: false },
+            took_ms: 0,
+        }
+    }
+}
+
+/// A table of answers stands in for the host; a command without a row
+/// is `Unscripted`.
+export fn scripted(rows: List<Script>) -> dyn Runner {
+    let r: dyn Runner = ScriptedRunner { rows: rows }
+    r
+}
+
+type PlanRunner = {}
+
+impl Runner for PlanRunner {
+    fn outcome(c: Command) -> Result<Outcome, ProcessError> {
+        avra_puts("would run: ${c.tool.path} ${c.shown_args().join(" ")}")
+        Outcome {
+            exit: Exit.Clean,
+            out: Output { stdout: "", stderr: "", truncated: false },
+            took_ms: 0,
+        }
+    }
+}
+
+/// The dry run: every command is printed and answered clean.
+export fn plan() -> dyn Runner {
+    let r: dyn Runner = PlanRunner {}
+    r
+}

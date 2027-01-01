@@ -40,6 +40,23 @@ grammar Whole = "/{id: int}"
 grammar Restored = "/{id: int}/restore"
 
 /// One of a model's doors: what `without:` names.
+///
+/// ```avra
+/// use @std.crud.{crud}
+/// use @std.crud.routes.{Door}
+/// use @std.http.route.{group}
+/// use @std.http.server.{server}
+/// use @std.sqlite.{Db}
+/// use @std.test.{must}
+///
+/// @crud
+/// type Note = { id: int = 0, words: string }
+///
+/// export fn served(db: Db) {
+///     server app { group "/notes" { Note.routes(db, without: [Door.Update, Door.Remove]) } }
+///     let _ = must(app.run())
+/// }
+/// ```
 export enum Door {
     List
     Find
@@ -66,6 +83,25 @@ export enum Failure {
 export type Access = { column: string, op: Op, header: string, value: fn(string) -> SqlValue? }
 
 /// Rows whose `column` equals what `value` reads from the caller's `header`.
+///
+/// ```avra
+/// use @std.crud.{crud}
+/// use @std.crud.routes.{belongs_to}
+/// use @std.http.route.{group}
+/// use @std.http.server.{server}
+/// use @std.sqlite.{Db, SqlValue}
+/// use @std.test.{must}
+///
+/// @crud
+/// type Note = { id: int = 0, owner: string, words: string }
+///
+/// export fn served(db: Db) {
+///     server app { group "/notes" { Note.routes(db, access: belongs_to("owner", "x-user", (name) -> SqlValue.Text(name))) } }
+///     let _ = must(app.run())
+/// }
+/// ```
+///
+/// A caller sees the rows that are its own, and no other answers it.
 export fn belongs_to(column: string, header: string, value: fn(string) -> SqlValue?) -> Access {
     Access { column: column, op: .Eq, header: header, value: value }
 }
@@ -442,6 +478,29 @@ once fn learned() -> Cell<Map<string, List<string>>> { Cell.new({}) }
 /// between can only make the tag older than the data, never newer. An answer carries
 /// `ETag` and `avra-reads`; a count that cannot be read tags nothing, and the read is
 /// answered plainly. Hand-written routes call this too.
+///
+/// ```avra
+/// use @std.crud.{crud}
+/// use @std.crud.routes.{ledger, observed}
+/// use @std.http.http.{ok}
+/// use @std.http.route.{get}
+/// use @std.http.server.{server}
+/// use @std.sqlite.{Db}
+/// use @std.test.{must}
+///
+/// @crud
+/// type Note = { id: int = 0, words: string }
+///
+/// export fn served(db: Db) {
+///     let seen = ledger(db)
+///     server app {
+///         get "/count" { req -> observed(seen, req, () -> ok("${must(Note.all(db)).length}")) }
+///     }
+///     let _ = must(app.run())
+/// }
+/// ```
+///
+/// A caller that asks again is told 304 until a write moves what the answer read.
 export fn observed<P>(l: Ledger, q: Request<P>, answer: fn() -> Response, feed: string = "") -> Response {
     let now? = l.stand() else { return answer() }
     let target = q.target() ?? ""

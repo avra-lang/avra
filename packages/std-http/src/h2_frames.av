@@ -1,0 +1,175 @@
+//! THE FRAMES OF HTTP/2 ON THE WIRE (RFC 9113 §4, §6, §7): their codes, their flags, and their octets read and written.
+use frame.{no_bytes}
+
+// ── Codes ───────────────────────────────────────────────────────
+
+/// The error codes (§7) — each a law's name on the wire.
+export enum H2Error {
+    NoError
+    Protocol
+    Internal
+    FlowControl
+    SettingsTimeout
+    StreamClosed
+    FrameSize
+    RefusedStream
+    Cancel
+    Compression
+    Connect
+    EnhanceYourCalm
+    InadequateSecurity
+    Http11Required
+}
+
+/// An error's code on the wire.
+export fn error_code(e: H2Error) -> int {
+    match e {
+        .NoError -> 0,
+        .Protocol -> 1,
+        .Internal -> 2,
+        .FlowControl -> 3,
+        .SettingsTimeout -> 4,
+        .StreamClosed -> 5,
+        .FrameSize -> 6,
+        .RefusedStream -> 7,
+        .Cancel -> 8,
+        .Compression -> 9,
+        .Connect -> 10,
+        .EnhanceYourCalm -> 11,
+        .InadequateSecurity -> 12,
+        .Http11Required -> 13,
+    }
+}
+
+/// The frame types (§6), and `Unknown` for a type this end does not
+/// implement — which is ignored, never refused (§5.5).
+export enum FrameKind { Data, Headers, Priority, Reset, Settings, PushPromise, Ping, GoAway, WindowUpdate, Continuation, Unknown }
+
+/// A type octet's kind.
+export fn kind_of(n: int) -> FrameKind {
+    match n {
+        0 -> .Data,
+        1 -> .Headers,
+        2 -> .Priority,
+        3 -> .Reset,
+        4 -> .Settings,
+        5 -> .PushPromise,
+        6 -> .Ping,
+        7 -> .GoAway,
+        8 -> .WindowUpdate,
+        9 -> .Continuation,
+        _ -> .Unknown,
+    }
+}
+
+/// A kind's type octet — `Unknown` has none of its own and writes as
+/// the first unassigned type.
+export fn kind_code(k: FrameKind) -> int {
+    match k {
+        .Data -> 0,
+        .Headers -> 1,
+        .Priority -> 2,
+        .Reset -> 3,
+        .Settings -> 4,
+        .PushPromise -> 5,
+        .Ping -> 6,
+        .GoAway -> 7,
+        .WindowUpdate -> 8,
+        .Continuation -> 9,
+        .Unknown -> 10,
+    }
+}
+
+/// END_STREAM on DATA and HEADERS; ACK on SETTINGS and PING — one bit.
+export const end_stream: int = 1
+/// The flag of a SETTINGS or a PING frame that answers one.
+export const ack: int = 1
+/// The flag of a frame that ends its stream's field block.
+export const end_headers: int = 4
+/// The flag of a frame that carries padding.
+export const padded: int = 8
+/// The flag of a HEADERS frame that carries a priority.
+export const prioritised: int = 32
+
+fn flagged(flags: int, bit: int) -> bool { flags & bit != 0 }
+
+// ── Frames on the wire (§4) ─────────────────────────────────────
+
+/// What a client sends before its first frame (§3.4).
+export const preface: Bytes = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
+
+/// One frame: its kind, flags, stream, and payload.
+export type Frame = { kind: FrameKind, flags: int, stream: int, payload: Bytes }
+
+/// What a buffer holds at an offset: not yet a whole frame, one frame
+/// and the offset past it, or a frame longer than this end allows.
+export enum FrameAt {
+    Partial
+    Whole(frame: Frame, end: int)
+    Oversized
+}
+
+/// The frame at `at`, or why not. A length past `max` is refused from
+/// the nine-octet head alone, before a byte of its payload is held.
+export fn frame_at(buf: Bytes, at: int, max: int) -> FrameAt {
+    if buf.length - at < 9 { return .Partial }
+    let n = (buf.at(at) << 16) | (buf.at(at + 1) << 8) | buf.at(at + 2)
+    if n > max { return .Oversized }
+    if buf.length - at < 9 + n { return .Partial }
+    let f = Frame {
+        kind: kind_of(buf.at(at + 3)),
+        flags: buf.at(at + 4),
+        stream: u32_at(buf, at + 5) & int_bound,
+        payload: buf.slice(at + 9, at + 9 + n),
+    }
+    .Whole(f, at + 9 + n)
+}
+
+/// A frame on the wire.
+export fn frame_bytes(kind: FrameKind, flags: int, stream: int, payload: Bytes) -> Bytes { frame_onto(no_bytes, kind, flags, stream, payload) }
+
+/// A frame appended to `w`: the nine-octet head — the reserved bit of
+/// the stream id clear — then the payload.
+export fn frame_onto(w: Bytes, kind: FrameKind, flags: int, stream: int, payload: Bytes) -> Bytes {
+    let n = payload.length
+    let s = stream & int_bound
+    w
+        .concat(
+            [
+                (n >> 16) & 255,
+                (n >> 8) & 255,
+                n & 255,
+                kind_code(kind),
+                flags,
+                (s >> 24) & 255,
+                (s >> 16) & 255,
+                (s >> 8) & 255,
+                s & 255,
+            ].bytes()!,
+        )
+        .concat(payload)
+}
+
+/// Every whole frame in `b`, in order — a torn tail is left out, and no
+/// length bound is asked, since what reads this is the one that wrote
+/// the octets or a peer answering them.
+export fn frames_in(b: Bytes) -> List<Frame> {
+    mut out: List<Frame> = []
+    mut at = 0
+    while at < b.length {
+        match frame_at(b, at, 16777215) {
+            .Whole(f, end) -> {
+                out.push(f)
+                at = end
+            },
+            .Partial or .Oversized -> { return out },
+        }
+    }
+    out
+}
+
+/// The 32-bit word at `at`, most significant octet first.
+export fn u32_at(b: Bytes, at: int) -> int { (b.at(at) << 24) | (b.at(at + 1) << 16) | (b.at(at + 2) << 8) | b.at(at + 3) }
+
+/// `v` as a 32-bit word.
+export fn u32_bytes(v: int) -> Bytes { [(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255].bytes()! }

@@ -25,10 +25,25 @@ use http.{Request, Response, Stream, Pulled}
 
 /// One event: its data — any text, lines and all — and the optional
 /// event name, id and reconnection delay.
+///
+/// ```avra answers event: saved data: 7
+/// use @std.http.sse.{Event, encoded}
+///
+/// let told = encoded(Event { data: "7", event: "saved" })
+/// println((told?.text() ?? "").trim().replace("\n", " "))
+/// ```
 export type Event = { data: string, event: string? = null, id: string? = null, retry: Duration? = null }
 
 /// What a source answers when asked: an event, nothing within the wait
 /// it was given, its end, or a failure.
+///
+/// ```avra answers 1, 2, the end
+/// use @std.http.sse.{Event, Next}
+///
+/// fn said(next: Next) -> string { match next { .Event(e) -> e.data, .Quiet -> "nothing yet", .End -> "the end", .Failed -> "lost" } }
+///
+/// println([Next.Event(Event { data: "1" }), Next.Event(Event { data: "2" }), Next.End].map(said(it)).join(", "))
+/// ```
 export enum Next {
     Event(e: Event)
     Quiet
@@ -38,10 +53,28 @@ export enum Next {
 
 /// A source of events: asked for the next with the longest it may wait,
 /// and told once however the stream stops.
+///
+/// ```avra answers hello
+/// use @std.http.sse.{Event, Next, Source}
+/// use @std.time.{secs}
+///
+/// let once = Source { next: (_wait) -> Next.Event(Event { data: "hello" }) }
+/// println(match once.next(secs(1)) { .Event(e) -> e.data, .Quiet or .End or .Failed -> "nothing" })
+/// ```
 export type Source = { next: fn(Duration) -> Next, ended: fn() -> void = unheld }
 
 /// Where a stream resumes: from the observer's cursor, or — its cursor
 /// past what is kept — from now, the observer told so first.
+///
+/// ```avra answers told that 3 is gone
+/// use @std.http.sse.{Next, Resume, Source}
+///
+/// let quiet = Source { next: (_wait) -> Next.Quiet }
+/// let resumed = Resume.Expired("3", quiet)
+/// println(match resumed { .From(_) -> "goes on", .Expired(cursor, _) -> "told that ${cursor} is gone" })
+/// ```
+///
+/// `From` goes on after what the observer saw last; `Expired` tells it that what followed is no longer kept.
 export enum Resume {
     From(source: Source)
     Expired(cursor: string, source: Source)
@@ -64,6 +97,26 @@ export fn quiet_default() -> Duration { secs(15) }
 
 /// `q` answered as an event stream resumed where `resume` says from its
 /// `Last-Event-ID`, a keep-alive comment after every `quiet` of silence.
+///
+/// ```avra
+/// use @std.http.route.{get}
+/// use @std.http.server.{server}
+/// use @std.http.sse.{Event, Next, Resume, Source, events}
+/// use @std.time.{Duration, secs, sleep}
+///
+/// fn clock() -> Source {
+///     Source { next: (_wait: Duration) -> {
+///         sleep(secs(1))
+///         Next.Event(Event { data: "tick" })
+///     } }
+/// }
+///
+/// server app { get "/ticks" { req -> events(req, secs(15), (_cursor) -> Resume.From(clock())) } }
+///
+/// println(match app.run() { .Ok(_) -> "stopped", .Err(why) -> why.describe().message })
+/// ```
+///
+/// A page reads it by `new EventSource("/ticks")`.
 export fn events<P>(q: Request<P>, quiet: Duration, resume: fn(string?) -> Resume) -> Response {
     event_stream(resume(q.header("last-event-id")), quiet)
 }

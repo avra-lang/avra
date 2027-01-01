@@ -1,0 +1,108 @@
+//! A DOORBELL BETWEEN TASKS.
+use @std.meta.{unbroken}
+use @std.time.{Duration, now_ns}
+
+extern fn avra_gate_new() -> List<int>
+extern fn avra_gate_claim(g: List<int>) -> int
+extern fn avra_wait_gate(g: List<int>, arm: int, member: int)
+extern fn avra_wait_until(at_ns: int, arm: int, member: int)
+extern fn avra_trap(message: string)
+
+/// A DOORBELL BETWEEN TASKS: one parks on it until another rings. A
+/// ring reaches every task parked at that moment and no other, so a
+/// task tests what it waits for, then parks — nothing runs between
+/// the test and the park — and tests again when it wakes. A task that
+/// may pause between its test and its park counts the rings first
+/// (`rings`) and parks only if none came since (`waited_since`); it
+/// wakes the others with `rouse`, which is no news to itself and is
+/// not counted.
+///
+/// ```avra answers rung once
+/// use @std.net.{Bell}
+/// use @std.time.{secs}
+///
+/// let bell = Bell {}
+/// let seen = bell.rings()
+/// let _ = spawn { bell.ring() }
+/// println(match bell.waited_since(seen, secs(5)) { .Ok(_) -> "rung once", .Err(why) -> why.describe().message })
+/// ```
+///
+/// It is a gate: no descriptor, nothing a fork inherits, and a ring
+/// with nobody parked costs a load and a test. Every copy is the same
+/// bell. A wait with no budget holds the scheduler to nothing: when
+/// every task of a process waits so and no time or descriptor is
+/// filed, nobody can ring, and the process traps as deadlocked.
+export type Bell = {
+    gate: Cell<List<int>> = Cell.new(avra_gate_new()),
+    waiting: Cell<int> = Cell.new(0),
+    count: Cell<int> = Cell.new(0),
+}
+
+/// A bell.
+export fn bell() -> Result<Bell, NetError> { .Ok(Bell {}) }
+
+impl Bell {
+    /// Every task parked on the bell woken, and the ring counted.
+    fn ring() {
+        self.count.set(self.count.get() + 1)
+        self.rouse()
+    }
+
+    /// Every task parked on the bell woken, the ring not counted. One
+    /// claim wakes one waiter, and none of them runs before the last
+    /// is claimed.
+    @unbroken
+    fn rouse() {
+        while avra_gate_claim(self.gate.get()) >= 0 {}
+    }
+
+    /// The calling task parked until the bell rings or `timeout` passes —
+    /// null is none of its own, a negative one is spent — which fails
+    /// the wait `timed_out()`. The deadline of a `within` around it
+    /// cuts the wait. A ring answers -1: a bell has no descriptor.
+    fn waited(timeout: Duration?) -> Result<int, NetError> {
+        let budget = timeout?.ms()
+        if spent(budget) { return outran("wait", "a bell") }
+        self.waiting.set(self.waiting.get() + 1)
+        defer self.waiting.set(self.waiting.get() - 1)
+        avra_wait_gate(self.gate.get(), rung_arm, 0)
+        if budget != null { avra_wait_until(wake_at(budget!), timed_arm, 0) }
+        let claim = avra_wait_park()
+        if claim == rung_arm { return .Ok(-1) }
+        if claim == cancelled_claim { avra_trap("a bell's wait has no answer for a cancel") }
+        outran("wait", "a bell")
+    }
+
+    /// How many times the bell has rung.
+    fn rings() -> int { self.count.get() }
+
+    /// `waited`, unless the bell has rung since it had rung `seen`
+    /// times — then at once.
+    fn waited_since(seen: int, timeout: Duration?) -> Result<int, NetError> {
+        if self.count.get() != seen { return .Ok(-1) }
+        self.waited(timeout)
+    }
+
+    /// Parked until the bell rings or `timeout` passes, whichever is first, and not at all where it rang since it had rung
+    /// `seen` times: for a loop that looks again either way. NOT where running out of time is an answer: ask `waited`.
+    fn rested(timeout: Duration?, seen: int? = null) {
+        let _ = self.waited_since(seen ?? self.rings(), timeout) catch _ -> -1
+    }
+
+    /// Every task parked on it wakes; the bell rings on as before.
+    fn close() { self.rouse() }
+}
+
+// A wait's claim is `arm << 32 | member`, every member here 0: the
+// ring's arm is the claim 0, and a cancel's is arm -1 with member 0.
+const rung_arm: int = 0
+const timed_arm: int = 1
+const cancelled_claim: int = -4294967296
+
+/// The monotonic instant `wait` ms from now, in nanoseconds — the last
+/// instant there is when that is past spelling, never one already due.
+fn wake_at(wait: int) -> int {
+    let now = now_ns()
+    if wait > (9223372036854775807 - now) / 1000000 { return 9223372036854775807 }
+    now + wait * 1000000
+}

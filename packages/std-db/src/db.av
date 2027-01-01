@@ -108,6 +108,28 @@ use error.{ModelError, UniqueField, linked, or_attributed, or_invalid, modeled, 
 /// The phantom a one-to-many relation is held as. `cards: Many<Card>`
 /// stores nothing: the derive reads the rows through the child's own link
 /// (`board.cards(db)`), so the field only says which children a parent has.
+///
+/// ```avra answers milk, bread
+/// use @std.db.{Many, model}
+/// use @std.db.error.{ModelError, modeled}
+/// use @std.sqlite.{Db}
+///
+/// @model
+/// type Shop = { id: int = 0, name: string, items: Many<Item> = Many {} }
+///
+/// @model
+/// type Item = { id: int = 0, name: string, shop: Shop }
+///
+/// fn listed(db: Db) -> Result<string, ModelError> {
+///     let _ = modeled(Shop.create_table(db))?
+///     let _ = modeled(Item.create_table(db))?
+///     let shop = ShopDraft { name: "Corner" }.insert(db)?
+///     for name in ["milk", "bread"] { let _ = ItemDraft { name: name, shop_id: shop.id }.insert(db)? }
+///     .Ok(modeled(shop.items(db))?.map(it.name).join(", "))
+/// }
+///
+/// println(match Db.memory() { .Ok(db) -> listed(db) catch why -> why.describe().message, .Err(why) -> why.describe().message })
+/// ```
 export type Many<T> = {}
 
 /// What `@model` derives of a record: its table, and the reads and writes of its rows.
@@ -523,40 +545,6 @@ export fn written_fields(t: Type) -> List<Field> { [f for f in non_id_fields(t) 
 /// is bound from the program's clock rather than left to a SQL default.
 fn inserted_fields(t: Type) -> List<Field> { [f for f in non_id_fields(t) if !is_many(f)] }
 
-// ── Relations. A field of another model's type is a LINK: the column
-// `<field>_id` holds its key, and a read fetches the parent. `Many<T>` is
-// the other end: no column, an accessor over the child's link. ──
-
-/// The model a link field points at, null for any other field.
-export fn link_target(f: Field) -> string? {
-    match f.kind {
-        .Named(n, args) or .Opt(.Named(n, args)) -> if n != "Many" && args.is_empty() { link_target_name(n) } else { null },
-        rest -> null,
-    }
-}
-
-fn links(t: Type) -> List<Field> { [f for f in t.fields if link_target(f) != null] }
-
-/// Whether a model stands in a relation, at either end: a body is then its draft alone, never a whole row.
-export fn linking(t: Type) -> bool { t.fields.any(is_link(it) || is_many(it)) }
-
-/// Whether a field is a link to another model.
-export fn is_link(f: Field) -> bool { link_target(f) != null }
-
-/// Whether a field is the other end of a link, which no column holds.
-export fn is_many(f: Field) -> bool {
-    match f.kind { .Named(n, args) -> n == "Many" && args.length == 1, rest -> false }
-}
-
-/// The columns a model stores: its fields but the `Many`s.
-export fn stored(t: Type) -> List<Field> { [f for f in t.fields if !is_many(f)] }
-
-/// The column a field is stored in: a link's key, else the field's own name.
-export fn column_of(f: Field) -> string {
-    if link_target(f) != null { return "${f.name}_id" }
-    f.name
-}
-
 /// A link's per-call cache of parents already fetched.
 fn cache_name(f: Field) -> string { "parents_${f.name}" }
 
@@ -567,6 +555,7 @@ fn cache_stmt(f: Field) -> Stmts {
     }
 }
 
+/// Whether `f` wears the mark `@word`.
 export fn is_mark(f: Field, word: string) -> bool { f.marks.any(it.name == word) }
 
 fn soft_field(t: Type) -> Field? { t.fields.find(is_mark(it, "soft_delete")) }
@@ -628,6 +617,7 @@ fn param_default(f: Field) -> Code {
 /// The columns whose `where` seat is a generated filter enum.
 fn filtered_fields(t: Type) -> List<Field> { if shape_ok(t) { [f for f in t.fields if nullable(f.kind)] } else { [] } }
 
+/// Whether a value of this kind may be absent.
 export fn nullable(k: Kind) -> bool {
     match k { .Opt(_) -> true, rest -> false }
 }

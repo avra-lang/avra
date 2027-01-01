@@ -235,17 +235,38 @@ export fn identity(path: string) -> int? {
 
 /// Resolve a path to its real, absolute one: `real_path(".")` is the current working directory. Every link on it is followed,
 /// every `.` and `..` folded; null where nothing stands there.
+///
+/// ```avra
+/// use @std.io.{real_path}
+///
+/// println("in ${real_path(".") ?? "a directory that is gone"}")
+/// ```
 export fn real_path(path: string) -> string? {
     let at? = avra_io_real(one_path(path) catch "") else { return null }
     avra_bytes_adopted(at, avra_io_real_len(at)).text()
 }
 
 /// Check if a file or directory exists: whether anything stands at the path — one the host will not describe counts as absent.
+///
+/// ```avra answers no notes yet
+/// use @std.io.{exists}
+///
+/// println(if exists("notes.txt") { "notes" } else { "no notes yet" })
+/// ```
+///
+/// `is_file` and `is_dir` ask which of the two stands there.
 export fn exists(path: string) -> bool {
     !(standing(path) is .Missing)
 }
 
 /// Check if a file exists: whether a file stands at `path`, links followed.
+///
+/// ```avra
+/// use @std.io.{is_file, list_dir}
+/// use @std.path.{joined_path}
+///
+/// for name in list_dir("notes") catch _ -> [] { if is_file(joined_path("notes", name)) { println(name) } }
+/// ```
 export fn is_file(path: string) -> bool {
     standing(path) is .File
 }
@@ -263,6 +284,15 @@ fn standing(path: string) -> Entry {
 
 /// Read a file as text. All of it, or no answer; `/dev/stdin` is the standard input, to its end.
 ///
+/// ```avra
+/// use @std.io.{read_text}
+///
+/// match read_text("notes.txt") {
+///     .Ok(text) -> println("${text.split("\n").length} lines")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
 /// READING A FIFO OR A DEVICE WITH NO WRITER BLOCKS, and there is no
 /// timeout — ask `kind_of` what stands there first.
 export fn read_text(path: string) -> Result<string, IoError> {
@@ -270,9 +300,27 @@ export fn read_text(path: string) -> Result<string, IoError> {
 }
 
 /// The whole file as text; absent where none can be read.
+///
+/// ```avra answers port 8080
+/// use @std.io.{text_at}
+///
+/// println("port ${(text_at("port.txt") ?? "8080").trim()}")
+/// ```
+///
+/// Where a person is to be told why it cannot be read, `read_text` says.
 export fn text_at(path: string) -> string? { read_text(path) catch null }
 
 /// Read a file as octets, its bytes: the whole of it, or no answer. `read_text` is this and a check that it is UTF-8.
+///
+/// ```avra
+/// use @std.hash.{sha256_hex}
+/// use @std.io.{read_bytes}
+///
+/// match read_bytes("photo.jpg") {
+///     .Ok(octets) -> println("${octets.length} bytes, ${sha256_hex(octets)}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
 ///
 /// A pipe or a device with no writer blocks, and there is no timeout: ask `kind_of` what stands there first. A regular file that
 /// another reader moved or cut short while it was read stops the program, naming the path.
@@ -470,6 +518,20 @@ fn chunk() -> int { 1048576 }
 
 /// Write `text` to the file at `path`. Whole: a reader sees the old file or
 /// the new, never half. Answers the path. `makes_dirs` is `write_bytes`'s.
+///
+/// ```avra answers milk, eggs
+/// use @std.io.{IoError, read_text, write_text}
+///
+/// fn kept(path: string, items: List<string>) -> Result<string, IoError> {
+///     write_text(path, items.join("\n"), makes_dirs: true)?
+///     read_text(path)
+/// }
+///
+/// println(match kept("lists/food.txt", ["milk", "eggs"]) {
+///     .Ok(text) -> text.split("\n").join(", "),
+///     .Err(why) -> why.describe().message,
+/// })
+/// ```
 export fn write_text(path: string, text: string, makes_dirs: bool = false) -> Result<
     string,
     IoError,
@@ -570,6 +632,15 @@ fn poured(path: string, fd: int, bytes: Bytes) -> Result<int, IoError> {
 /// call that once for a whole batch of appends, never once per
 /// append. Answers the path, the same convention as `write_bytes`, and
 /// `makes_dirs` is its own.
+///
+/// ```avra
+/// use @std.io.{append_bytes}
+///
+/// match append_bytes("app.log", "started\n".bytes()) {
+///     .Ok(path) -> println("logged in ${path}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
 export fn append_bytes(path: string, bytes: Bytes, makes_dirs: bool = false) -> Result<
     string,
     IoError,
@@ -665,6 +736,12 @@ impl AppendFile {
 }
 
 /// This process's id: a forked process answers its own.
+///
+/// ```avra
+/// use @std.io.{this_process}
+///
+/// eprintln("serving as process ${this_process()}")
+/// ```
 export fn this_process() -> int { avra_io_pid() }
 
 /// The user this process runs as, by its id.
@@ -822,6 +899,17 @@ export fn truncate_to(path: string, len: int) -> Result<string, IoError> {
 
 /// List the files in a directory, a folder.
 /// The directory's entries in byte order, `.` and `..` left out.
+///
+/// ```avra
+/// use @std.io.{list_dir}
+///
+/// match list_dir("notes") {
+///     .Ok(names) -> println(names.join("\n"))
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
+/// They are names, not paths: `joined_path("notes", name)` of `@std/path` is one to read.
 export fn list_dir(path: string) -> Result<List<string>, IoError> {
     let token = done(path, avra_io_list(one_path(path)?))?
     names_of(text_of(path, avra_fd_taken(token))?)
@@ -838,12 +926,32 @@ fn names_of(joined: string) -> List<string> {
 /// Every directory along the path made; one already standing is
 /// fine. Answers the path. A temporary directory is one made under the machine's own, and taken away by `removed_tree`:
 /// `make_dirs("${env_or("TMPDIR", "/tmp")}/mine-${this_process()}")`.
+///
+/// ```avra
+/// use @std.io.{make_dirs}
+///
+/// match make_dirs("build/pages") {
+///     .Ok(path) -> println("made ${path}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
 export fn make_dirs(path: string) -> Result<string, IoError> {
     done(path, avra_io_mkdir(one_path(path)?))?
     path
 }
 
 /// Delete the file at `path`, or the directory there where it is empty. Answers the path.
+///
+/// ```avra
+/// use @std.io.{remove}
+///
+/// match remove("old.txt") {
+///     .Ok(path) -> println("${path} is gone")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
+/// A directory and all it holds goes by `removed_tree`.
 export fn remove(path: string) -> Result<string, IoError> {
     done(path, avra_io_remove(one_path(path)?))?
     path
@@ -863,6 +971,13 @@ export fn removed_tree(path: string) -> Result<string, IoError> {
 /// where a leftover harms nobody: a draft already taken, a scratch
 /// directory of this run's own name. Nothing standing there is fine, and
 /// what could not be removed is left standing, UNTOLD.
+///
+/// ```avra answers cleared
+/// use @std.io.{cleared, exists}
+///
+/// cleared("scratch")
+/// println(if exists("scratch") { "left standing" } else { "cleared" })
+/// ```
 ///
 /// NOT where a later step takes the thing for gone: a directory made anew,
 /// a lock, a socket's path, a file an earlier run left that this one will

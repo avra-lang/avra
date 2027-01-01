@@ -373,6 +373,22 @@ export type Spelled = {
 /// `says` makes the field an EVENT its component declares (`on
 /// input(text: string)`): the seats its handler is told, none for an
 /// event that says nothing — and absent on a field that is no event.
+///
+/// ```avra answers name=Ada, town=London
+/// use @std.meta.{Code, Declared, Field, Type, beside, literal}
+///
+/// fn said(f: Field) -> Code { quote { ${literal(f.name)} + "=" + self.${f} } }
+///
+/// /// Gives a type of text fields a fn that shows them.
+/// export fn shown(t: Type) -> Declared {
+///     Declared { made: [beside(t, quote { impl ${t} { fn shown() -> string { [..${t.fields.map(said(it))}].join(", ") } } })] }
+/// }
+///
+/// @shown
+/// type Person = { name: string, town: string }
+///
+/// println(Person { name: "Ada", town: "London" }.shown())
+/// ```
 export type Field = { name: string, ty: string, at: Loc?, kind: Kind = Kind.Unspelled(""), marks: List<Mark> = [], doc: string? = null, annotations: List<Annotation> = [], defaulted: bool = false, says: List<Param>? = null, state: bool = false, default: Code? = null, spelled: Spelled? = null, prop: bool = false }
 
 /// An enum's variant: its name, its payload's spellings, and the
@@ -397,6 +413,21 @@ export type Variant = { name: string, payload: List<string>, at: Loc?, fields: L
 /// splices where they mean something — absent for a declaration that
 /// holds none. `impls` is the traits an `impl … for` it can see names.
 /// `params` is a generic type's own type parameters, in declared order.
+///
+/// ```avra answers name, age
+/// use @std.meta.{Declared, Type, beside, literal}
+///
+/// /// Gives a type a fn that says its fields.
+/// export fn listed(t: Type) -> Declared {
+///     let fields = t.fields.map(it.name).join(", ")
+///     Declared { made: [beside(t, quote { impl ${t} { fn fields_read() -> string { ${literal(fields)} } } })] }
+/// }
+///
+/// @listed
+/// type Person = { name: string, age: int }
+///
+/// println(Person { name: "Ada", age: 36 }.fields_read())
+/// ```
 export type Type = { name: string, fields: List<Field>, variants: List<Variant>, at: Loc?, doc: string? = null, annotations: List<Annotation> = [], module: string = "", over: Kind = Kind.Unspelled(""), spreads: List<string> = [], body: Stmts? = null, impls: List<string> = [], exported: bool = false, params: List<string> = [] }
 
 impl Type {
@@ -428,6 +459,21 @@ export fn refuse_as(kind: string, message: string) -> Diagnostic {
 }
 
 /// A kinded refusal at a place, with its remedy.
+///
+/// ```avra answers Ada
+/// use @std.meta.{Diagnostic, Type, refuse_as_at}
+///
+/// /// Holds a type to a name of more than one letter.
+/// export fn well_named(t: Type) -> List<Diagnostic> {
+///     if t.name.length > 1 { return [] }
+///     [refuse_as_at("short_name", t.at, "`${t.name}` says nothing of what it holds", "name it after what it is")]
+/// }
+///
+/// @well_named
+/// type Person = { name: string }
+///
+/// println(Person { name: "Ada" }.name)
+/// ```
 export fn refuse_as_at(kind: string, at: Loc?, message: string, help: string?) -> Diagnostic {
     Diagnostic { message: message, help: help, at: at, kind: kind }
 }
@@ -805,59 +851,6 @@ export fn type_declared(module: string, name: string) -> Type? {
     type_asked("${module}.${name}")
 }
 
-/// What a declared payload type is made of, read off its declaration.
-export enum Held {
-    /// a record: its fields, in declaration order
-    Record(fields: List<Field>)
-    /// an enum: its variants, each with its own payload fields
-    Enum(variants: List<Variant>)
-}
-
-/// What a DECLARATION holds: a record's fields or an enum's variants.
-/// A NAMED type holds neither — `type Code = string` declares no
-/// fields, and its shape is `Type.over`'s, the door to read it.
-export fn held_of(t: Type) -> Held {
-    if t.variants.is_empty() { return Held.Record(t.fields) }
-    Held.Enum(t.variants)
-}
-
-/// What the type `name` holds, for a derive that reads a payload
-/// type's declaration instead of keeping a row for it. `owner` is the
-/// type being derived: the lookup is that type's MODULE's declaration of
-/// `name` (`type_declared`), exported or its own, so a type only a
-/// member's own file imported is not readable here — absence, which the
-/// derive answers by refusing the payload loudly. Absent for a name the
-/// module doesn't declare.
-export fn payload_of(owner: Type, name: string) -> Held? {
-    let t? = type_declared(owner.module, name) else { return null }
-    held_of(t)
-}
-
-/// Whether a payload kind's declaration graph holds a type `atom`
-/// names — a derive prunes a payload that cannot reach what it walks
-/// for (an arena id), so a type it has no row for contributes nothing
-/// without being listed. Cycles end: a declaration is entered once.
-export fn holds(owner: Type, k: Kind, atom: fn(string) -> bool) -> bool {
-    holds_under(owner, k, atom, [])
-}
-
-fn holds_under(owner: Type, k: Kind, atom: fn(string) -> bool, seen: List<string>) -> bool {
-    match k {
-        .List(inner) or .Opt(inner) -> holds_under(owner, inner, atom, seen),
-        .Named(name, _) -> {
-            if atom(name) { return true }
-            if seen.contains(name) { return false }
-            let held? = payload_of(owner, name) else { return false }
-            let entered = seen.concat([name])
-            match held {
-                .Record(fields) -> fields.any(holds_under(owner, it.kind, atom, entered)),
-                .Enum(variants) -> variants.any(it.fields.any(holds_under(owner, it.kind, atom, entered))),
-            }
-        },
-        .Int or .Float or .Bool or .Str or .Ptr or .Void or .Cell(_) or .Map(_, _) or .Result(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) or .Bytes -> false,
-    }
-}
-
 /// Generated code as a TREE. A `quote { … }` names its own template
 /// — the file that wrote it and where — and carries what fills its
 /// holes; the compiler splices the template's parsed body, so a
@@ -1005,6 +998,7 @@ export enum HoleSeat {
 /// one of `seats`. A marker the new front end reads.
 export fn fills(.._seats: List<HoleSeat>) {}
 
+/// A `quote` as the compiler hands it over: the text between its holes, what fills them, and where it is written.
 export fn template(file: string, at: int, parts: List<string>, fills: List<Node>) -> Node {
     Node.Template(file, at, parts, fills)
 }
@@ -1013,38 +1007,53 @@ export fn template(file: string, at: int, parts: List<string>, fills: List<Node>
 /// an identifier's name (`name_node`) and never a quoted literal
 /// (`Text`): this text IS a program already, not a word to escape.
 export fn text_node(text: string) -> Node { Node.Name(text) }
+/// A node as an expression.
 export fn as_code(n: Node) -> Code { Code { node: n } }
+/// A node as statements.
 export fn as_stmts(n: Node) -> Stmts { Stmts { node: n } }
+/// A node as a `match`'s arms.
 export fn as_arms(n: Node) -> Arms { Arms { node: n } }
+/// A node as declarations.
 export fn as_decls(n: Node) -> Decls { Decls { node: n } }
+/// A node as a rule's rewrite.
 export fn as_rewrite(n: Node) -> Rewrite { Rewrite { node: n } }
+/// A whole number, spliced where an expression stands.
 @fills(HoleSeat.Expression)
 export fn int_node(v: int) -> Node { Node.Int(v) }
 
+/// `true` or `false`, spliced where an expression stands.
 @fills(HoleSeat.Expression)
 export fn bool_node(b: bool) -> Node { Node.Bool(b) }
+/// A name, spliced where a name or a type stands.
 @fills(HoleSeat.Name, HoleSeat.Type)
 export fn name_node(text: string) -> Node { Node.Name(text) }
+/// A whole number as part of a name: `field_${i}`.
 @fills(HoleSeat.Name)
 export fn int_name(v: int) -> Node { Node.Name("${v}") }
+/// Several names, each its own node.
 export fn names_node(texts: List<string>) -> Node { Node.Many([Node.Name(t) for t in texts]) }
 /// Names, one after another where a list of them stands: a call's arguments, a pattern's payload.
 @fills(HoleSeat.Run, HoleSeat.Expression)
 export fn names_run(texts: List<string>) -> Node { Node.Name(texts.join(", ")) }
+/// Several expressions, spliced where statements stand.
 @fills(HoleSeat.Statement)
 export fn code_nodes(xs: List<Code>) -> Node { Node.Many([x.node for x in xs]) }
+/// Several runs of statements, spliced one after another.
 @fills(HoleSeat.Statement)
 export fn stmts_nodes(xs: List<Stmts>) -> Node { Node.Many([x.node for x in xs]) }
 /// Statements, spliced where a statement or a wrapper's members stand: a component body inside an instance block.
 @fills(HoleSeat.Statement, HoleSeat.Members)
 export fn stmts_node(s: Stmts) -> Node { s.node }
+/// Several arms, spliced where a `match`'s arms stand.
 @fills(HoleSeat.Arm)
 export fn arms_nodes(xs: List<Arms>) -> Node { Node.Many([n for x in xs for n in [x.node, Node.Name(",")]]) }
 /// Arms, spliced where an arm stands.
 @fills(HoleSeat.Arm)
 export fn arms_node(a: Arms) -> Node { a.node }
+/// Several declarations, spliced where statements stand.
 @fills(HoleSeat.Statement)
 export fn decls_nodes(xs: List<Decls>) -> Node { Node.Many([x.node for x in xs]) }
+/// Several rewrites, one after another.
 export fn rewrite_nodes(xs: List<Rewrite>) -> Node { Node.Many([x.node for x in xs]) }
 /// Declarations, spliced where a statement stands.
 @fills(HoleSeat.Statement)
@@ -1369,16 +1378,3 @@ fn paired(v: Variant, names: List<string>, call: Code, other: Code) -> Code {
     let inner = paired(v, names.drop(1), call, other)
     quote { match ${name(first)} { .${v} as ${first} -> ${inner}, rest -> ${other} } }
 }
-
-/// A made text standing where a file's items do: its first line begun at once, and the lines after moved left by the
-/// indent they share — a quote's body keeps the indent it was written at.
-export fn dedented(text: string) -> string { Woven { text: text }.dedented().text }
-
-/// The greater of `a` and `b`.
-fn wider(a: int, b: int) -> int { if a > b { a } else { b } }
-
-/// How many spaces and tabs begin the line `l`.
-fn lead(l: string) -> int { (0..l.length).find((i) -> !blank(l.char_code(i))) ?? l.length }
-
-/// Whether the octet `c` is a space or a tab.
-fn blank(c: int) -> bool { c == 32 || c == 9 }
