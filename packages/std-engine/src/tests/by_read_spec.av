@@ -2,14 +2,18 @@
 //! program read or made again.
 use @std.engine.by_read.{EngineApart}
 use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.files.{EnginePlace, file_text}
 use @std.engine.frontier_names.{frontier_key, frontier_of}
 use @std.engine.hash.{EngineHash, EngineHashes, hashes}
 use @std.engine.marks.{by_key, definitions, input, question}
-use @std.engine.packed.{EngineRecordKind, EngineShipping}
+use @std.engine.packed.{EngineRecordKind, EngineShipping, FILED}
 use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists}
-use @std.test.{case_dir, same}
+use @std.test.{case_dir, same, write_file}
+
+/// The kind of record that says what a question of a file's text asks.
+const FILED_ASKED: EngineRecordKind = EngineRecordKind("question @std/engine file text")
 
 /// A text of its own for each `n`.
 @question
@@ -130,6 +134,14 @@ fn by_read_between(n: int) -> string { "<${by_read_word(n)}>" }
 @question
 fn by_read_page(n: int) -> string { "page of ${by_read_between(n)}" }
 
+/// Whether the world says anything of `n`: the same whichever word it says.
+@question
+fn by_read_said(n: int) -> bool { !by_read_word(n).is_empty() }
+
+/// What is made where it does.
+@question
+fn by_read_made(n: int) -> string { if by_read_said(n) { "made ${n}" } else { "none" } }
+
 /// Each word by the number it says.
 @question
 @by_key
@@ -143,6 +155,24 @@ fn by_read_rows(n: int) -> Map<string, List<int>> {
 @union_by_key(by_read_rows)
 fn by_read_rows_all() -> EngineKeyedLists<int, string, int> { EngineKeyedLists { parts: [0, 1, 2] } }
 
+/// How many say the word numbered `n`, read by its key.
+@question
+fn by_read_found(n: int) -> int { (by_read_rows_all_at("word ${n}") ?? []).length }
+
+/// The store of this case once a program asked three pages in it, opened anew.
+fn by_read_paged() -> EngineDiskStore {
+    by_read_word_said().set(["word"])
+    let at = EnginePath("${case_dir()}/whole")
+    let first = disk_store(at)
+    {
+        ctx engine = Engine.opened(first, definitions())
+        let _ = [by_read_page(n).length for n in 0..3]
+        in_force().kept_frontier("run", root: null, program: "first")
+    }
+    first.closed()
+    disk_store(at)
+}
+
 /// Another program over the store `store`, begun from what the first asked: the page of 1, and what it works out.
 fn by_read_next(store: EngineDiskStore) -> string {
     ctx engine = Engine.opened(store, definitions())
@@ -154,16 +184,7 @@ fn by_read_next(store: EngineDiskStore) -> string {
 
 spec "a run told by what is read of it alone" {
     then "says of the questions between what is read and the world nothing, answers as before, and is worked again where the world moved" {
-        by_read_word_said().set(["word"])
-        let at = EnginePath("${case_dir()}/whole")
-        let first = disk_store(at)
-        {
-            ctx engine = Engine.opened(first, definitions())
-            let _ = [by_read_page(n).length for n in 0..3]
-            in_force().kept_frontier("run", root: null, program: "first")
-        }
-        first.closed()
-        let store = disk_store(at)
+        let store = by_read_paged()
         defer store.closed()
         let job = Engine.opened(store, definitions()).undated()!
         let read = hashes()
@@ -203,5 +224,99 @@ spec "a run told by what is read of it alone" {
         let asked = job.begun_from([read], whole: [])!.marked.asked
         let parts = [0, 1, 2].filter((n) -> asked.has(by_read_rows_question(n).key))
         same("${found.length} found, ${parts.length} parts", "1 found, 3 parts")
+    }
+
+    then "ships a record a program read, and no other of its kind" {
+        by_read_run(3)
+        let store = disk_store(EnginePath("${case_dir()}/whole"))
+        defer store.closed()
+        let job = Engine.opened(store, definitions()).undated()!
+        let read_one = hashes()
+        defer read_one.freed()
+        let keys = [0, 1, 2].map((n) -> by_read_text_question(n).key)
+        read_one.mark(keys[1])
+        let pack = disk_store(EnginePath("${case_dir()}/again"), clock: () -> 0)
+        defer pack.closed()
+        let holds = job.packed_into(pack, {}, apart: EngineApart { keys: [], read: [read_one] }).holds
+        defer holds.freed()
+        same(keys.map((k) -> "${holds.has(k)}").join(" "), "false true false")
+    }
+
+    then "ships no text of a file, though a program read it, and what else that program read" {
+        write_file("${case_dir()}/app/f.txt", "written")
+        let store = disk_store(EnginePath("${case_dir()}/filed"))
+        defer store.closed()
+        {
+            ctx engine = Engine.opened(store, definitions())
+            in_force().place("@w/app", "${case_dir()}/app")
+            let _ = file_text(EnginePlace.Package("@w/app").at("f.txt"))
+            in_force().kept_frontier("run", root: null, program: "first")
+        }
+        let job = Engine.opened(store, definitions()).undated()!
+        let all = hashes()
+        defer all.freed()
+        job.records_told((_kind, h, _always) -> all.mark(h))
+        let pack = disk_store(EnginePath("${case_dir()}/unfiled"), clock: () -> 0)
+        defer pack.closed()
+        let holds = job.packed_into(pack, {}, apart: EngineApart { keys: [], read: [all] }).holds
+        defer holds.freed()
+        let told: Cell<List<string>> = Cell.new([])
+        job.records_told(
+            (kind, h, _always) -> { if FILED.contains(kind) || kind == FILED_ASKED { told.push("${holds.has(h)}") } },
+        )
+        same(told.get().join(" "), "true false")
+    }
+
+    then "ships what rests on the world, so an answer stands where that moved and says the same, though no program read how it was found" {
+        by_read_word_said().set(["word"])
+        let whole = disk_store(EnginePath("${case_dir()}/system"))
+        defer whole.closed()
+        {
+            ctx engine = Engine.opened(whole, definitions())
+            let _ = [
+                by_read_made(1),
+                by_read_text(1),
+                "${by_read_rows_all_at("word 1")?.length ?? 0}",
+            ]
+            in_force().kept_frontier("run", root: null, program: "first")
+        }
+        let job = Engine.opened(whole, definitions()).undated()!
+        let begun = hashes()
+        defer begun.freed()
+        for n in job.names { begun.mark(whole.named(frontier_key(n))!) }
+        let pack = disk_store(EnginePath("${case_dir()}/elsewhere"))
+        defer pack.closed()
+        let holds = job.packed_into(pack, {}, apart: EngineApart { keys: [], read: [begun] }).holds
+        defer holds.freed()
+        by_read_word_said().set(["another"])
+        ctx engine = Engine.opened(pack, definitions())
+        let e = in_force()
+        e.resumed("run", program: "other", floor: frontier_of("run", "first"))
+        let made = by_read_made(1)
+        let asked = [
+            by_read_word_question(1),
+            by_read_said_question(1),
+            by_read_made_question(1),
+            by_read_rows_question(1),
+            by_read_text_question(1),
+        ]
+        same(
+            "${made}, ${if e.worked().any(it.contains("by_read_made")) { "worked again" } else { "standing" }}: ${asked.map((q) -> "${holds.has(q.key)}").join(" ")}",
+            "made 1, standing: true true true true false",
+        )
+    }
+
+    then "ships what read a part of an answer that rests on the world" {
+        by_read_word_said().set(["word"])
+        let whole = disk_store(EnginePath("${case_dir()}/parts"))
+        defer whole.closed()
+        {
+            ctx engine = Engine.opened(whole, definitions())
+            let _ = by_read_found(1)
+            in_force().kept_frontier("run", root: null, program: "first")
+        }
+        let set = Engine.opened(whole, definitions()).undated()!.asked_elsewhere()
+        defer set.freed()
+        same("${set.has(by_read_found_question(1).key)}", "true")
     }
 }

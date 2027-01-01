@@ -32,6 +32,8 @@ SERVED=${SERVED:-127.0.0.1:8099}
 # the ports the app is visited at, and the tool's server stands on
 VISITED=8311
 ASKED=8312
+# how many ms the first page of a new web app may take, where nothing was ever built
+FIRST_PAGE_MOST=5000
 
 rows() { printf '%s\n' "$1" | sed -e '/^$/d' -e 's/ *| */|/'; }
 
@@ -448,7 +450,10 @@ projects() {
     began=$(ms)
     (cd /tmp/shop && exec "$AVRA" dev --port 8123 .) >/tmp/dev 2>&1 &
     serving=$!
-    if page_holds "Edit src/site.av"; then ok "shop: dev serves it first after $(($(ms) - began)) ms"; else wrong "shop: dev does not serve it"; fi
+    if page_holds "Edit src/site.av"; then
+        took=$(($(ms) - began))
+        if [ $took -le $FIRST_PAGE_MOST ]; then ok "shop: dev serves it first after $took ms"; else wrong "shop: dev serves it first after $took ms, and $FIRST_PAGE_MOST are the most"; fi
+    else wrong "shop: dev does not serve it"; fi
     answers "a hole of a route" 200 /count/7
     answers "a hole filled by no number" 404 /count/x
     answers "a route that is none" 404 /nowhere
