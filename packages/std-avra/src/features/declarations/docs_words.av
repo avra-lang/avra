@@ -14,6 +14,7 @@ use @std.engine.marks.{by_key, question}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists}
 use @std.path.{stem_of}
+use @std.syntax.{SyntaxType}
 use @std.text.{ascii_lower}
 use features.declarations.docs_brought.{AvraDocsShelf as BroughtShelf, docs_brought, doubled}
 use features.declarations.docs_found.{
@@ -28,6 +29,7 @@ use features.declarations.docs_found.{
     docs_in,
     docs_names,
 }
+use features.declarations.docs_types.{docs_typed}
 use features.declarations.documented.{
     AvraDocumented,
     AvraDocumentedImpl,
@@ -50,7 +52,7 @@ export type AvraDocsPage = { at: AvraPackageFile, words: List<AvraDocsWord> }
 
 /// One entry of a file's docs: a declaration it offers, a fn its own `impl` gives the type `of`, or, of the guide, which declares
 /// nothing, a part of a page.
-enum AvraDocsEntry {
+export enum AvraDocsEntry {
     Declared(d: AvraDocumented)
     Given(of: string, m: AvraDocumentedMember)
     Part(words: List<string>)
@@ -60,7 +62,7 @@ enum AvraDocsEntry {
 type AvraDocsSaid = { words: List<string>, weight: int, usual: int }
 
 /// Each entry of the file `at`. What an `impl` of a trait gives is the trait's to tell.
-fn entries_of(at: AvraPackageFile) -> List<AvraDocsEntry> {
+export fn entries_of(at: AvraPackageFile) -> List<AvraDocsEntry> {
     let docs = docs_in(at)
     if at.package == GUIDE { return parts_of(docs.words).map((p) -> AvraDocsEntry.Part(p)) }
     [AvraDocsEntry.Declared(d) for d in docs.declared if d.offered()].concat(
@@ -69,6 +71,16 @@ fn entries_of(at: AvraPackageFile) -> List<AvraDocsEntry> {
 }
 
 impl AvraDocsEntry {
+    /// The type of the fn it is; none of anything else.
+    fn ty() -> SyntaxType? {
+        match self { .Declared(d) -> d.ty, .Given(_, m) -> m.ty, .Part(_) -> null }
+    }
+
+    /// The type that is given it; none of what is given to none.
+    fn owner() -> string? {
+        match self { .Given(of, _) -> of, .Declared(_) or .Part(_) -> null }
+    }
+
     /// How much of what it says, standing at `home`, each word of it is.
     fn worth(home: string) -> Map<string, int> {
         mut out: Map<string, int> = {}
@@ -223,16 +235,16 @@ fn small(c: int) -> int? {
 }
 
 /// Where an entry stands: in a file, by its place there, or among the parts of the pages a shelf holds.
-enum AvraDocsSpot {
+export enum AvraDocsSpot {
     Filed(at: AvraPackageFile, of: int)
     Laid(of: int)
 }
 
 /// How far an entry answers what was asked, and how far off its package is looked in.
-type AvraDocsWorth = { worth: int, off: int }
+export type AvraDocsWorth = { worth: int, off: int }
 
 /// How many entries are told of a search, and how many are read to choose them.
-const FOUND: int = 10
+export const FOUND: int = 10
 const READ: int = 40
 
 export impl AvraDocsLooked {
@@ -244,11 +256,12 @@ export impl AvraDocsLooked {
         let _ = docs_names_at(self, "")
         let _ = docs_exported(self)
         let _ = docs_words_at(self, "")
+        let _ = docs_typed_at(self, "")
         let _ = docs_brought_at(self, "")
     }
 }
 
-impl AvraDocsShelf {
+export impl AvraDocsShelf {
     /// The entries the words of `asked` stand in, what answers them best first.
     fn worded(asked: string) -> List<AvraDocsWorded> {
         let laid = [part for page in self.pages for part in page.placed()]
@@ -262,6 +275,13 @@ impl AvraDocsShelf {
                 worth.set(spot, s with { worth: was + rare * SCALE * s.worth / (s.worth + ENOUGH) })
             }
         }
+        self.told_best(worth, laid)
+    }
+
+    /// The entries of `worth`, each told, what counts for most first; `laid` each part of the pages it holds.
+    fn told_best(worth: Map<AvraDocsSpot, AvraDocsWorth>, laid: List<AvraDocsPart> = []) -> List<
+        AvraDocsWorded,
+    > {
         worth
             .entries()
             .sorted_by_key((e) -> e.value.off - e.value.worth * PACKAGES)

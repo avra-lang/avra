@@ -4,21 +4,23 @@
 //! COST: a file is read once a text, and as written alone, so nothing that makes declarations is built or run.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
-use @std.syntax.{SyntaxTree}
+use @std.syntax.{SyntaxTree, SyntaxType, FN, UNWRITTEN, made_type, param_type}
 use avra.{AvraCmember, AvraDecl, AvraImpl_, AvraStmt}
-use items.{AvraItemKind, AvraSourceFile, statements}
+use items.{AvraFace, AvraItemKind, AvraScheme, AvraSourceFile, statements}
 use importing.{lint_items}
 use marked.{doc_of}
 use homes.{PRELUDE}
+use types.{VARIANT_MARK}
 use package.{AvraPackage, AvraPart}
 use features.declarations.verbs_documented.{verbs_documented}
 
 /// What opens a line of a file's own words.
 const FILE_WORDS: string = "//!"
 
-/// A member as its file documents it: its name, how it is written less a fn's body, and the lines of its doc.
+/// A member as its file documents it: its name, how it is written less a fn's body, the lines of its doc, and, of a fn an `impl`
+/// gives, its type, its receiver the first seat where it is called on a value.
 @Encoded
-export type AvraDocumentedMember = { name: string, signature: string, doc: List<string> }
+export type AvraDocumentedMember = { name: string, signature: string, doc: List<string>, ty: SyntaxType? = null }
 
 /// What an `impl` gives the type `of`: the trait it is of, where one is, and each fn of it.
 @Encoded
@@ -40,6 +42,10 @@ export type AvraDocumented = {
     parts: List<AvraDocumentedMember>,
     /// Whether it is a lint, which a check reads where it stands and no `use` brings in.
     lint: bool = false,
+    /// A fn's type; none of any other declaration.
+    ty: SyntaxType? = null,
+    /// What an alias stands for; none of any other declaration.
+    stands: SyntaxType? = null,
 }
 
 impl AvraDocumented {
@@ -74,7 +80,8 @@ export impl AvraPackage {
         let module = self.module_home(file).join(".")
         let names = self.item_names(file).map(it.declared)
         let written = statements(self.tree(file))
-        let lints = lint_items(self.faces(file))
+        let faces = self.faces(file)
+        let lints = lint_items(faces)
         AvraFileDocs {
             words: words_opening(self.text(file)),
             declared: [AvraDocumented {
@@ -88,8 +95,10 @@ export impl AvraPackage {
                 members: (s.decl()?.component_()?.cmember() ?? []).flat_map(member_documented),
                 parts: parts_documented(s),
                 lint: lints.contains(i),
+                ty: fn_typed(faces[i]),
+                stands: faces[i].expands?.ty,
             } for i, s in written if names[i].name != null && !names[i].kind.follows()],
-            impls: [impl_documented(names[i].name!, d!) for i, s in written if names[i].name != null for d in [s.decl()?.impl_()] if d != null],
+            impls: [impl_documented(names[i].name!, d!, faces[i]) for i, s in written if names[i].name != null for d in [s.decl()?.impl_()] if d != null],
         }
     }
 }
@@ -172,14 +181,34 @@ export fn doc_written(s: AvraStmt, member: string?) -> List<string> {
     given.concat(held).concat(parts_documented(s)).find(it.name == member!)?.doc ?? []
 }
 
-/// What the `impl` `i`, of the type named `of`, is documented as.
-fn impl_documented(of: string, i: AvraImpl_) -> AvraDocumentedImpl {
+/// What the `impl` `i`, of the type named `of`, is documented as, `face` what its head says.
+fn impl_documented(of: string, i: AvraImpl_, face: AvraFace) -> AvraDocumentedImpl {
     let head = i.head()
+    let methods = [m for s in i.block()?.stmt() ?? [] for d in [s.decl()] if d != null for m in method_documented(d!, s.at)]
     AvraDocumentedImpl {
         of: of,
         contract: if i.target() == null || head == null { null } else { node_text(i.tree, head!.at) },
-        methods: [m for s in i.block()?.stmt() ?? [] for d in [s.decl()] if d != null for m in method_documented(d!, s.at)],
+        methods: [m with { ty: type_apart(f.scheme, if f.on_type { 1 } else { 0 }) } for i, m in methods for f in [face.members[i]]],
     }
+}
+
+/// The type of the fn `face` declares; none where it declares another thing, or stands for a variant.
+export fn fn_typed(face: AvraFace) -> SyntaxType? {
+    let s? = face.signature else { return null }
+    if face.declared.kind != AvraItemKind.Fn || face.marks.has(VARIANT_MARK) { null } else { type_apart(s) }
+}
+
+/// The type `s` writes, less its first `less` seats, each part it leaves unwritten (`_`) a parameter of its own.
+export fn type_apart(s: AvraScheme, less: int = 0) -> SyntaxType {
+    let next = Cell.new(s.names.length)
+    let whole = s.ty.mapped_params(
+        (at) -> {
+            if s.names.get(at) != UNWRITTEN { return null }
+            next.set(next.get() + 1)
+            param_type(next.get())
+        },
+    )
+    if less == 0 { whole } else { made_type(FN, whole.args().drop(less)) }
 }
 
 /// The statement `s` as it is written, up to its body: a fn's block, a const's value, what a component holds. A type, an

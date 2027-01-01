@@ -12,7 +12,7 @@
 // path the page takes.
 import fs from "node:fs";
 import { run, parseFrame } from "../../runtime/dom/bootstrap.js";
-import { OP } from "../../runtime/dom/wire.gen.js";
+import { HOST, OP } from "../../runtime/dom/wire.gen.js";
 import { wasiPreview1 } from "../../runtime/dom/wasi.js";
 import { dispatch, stubDocument, stubElement, textOf } from "../../runtime/dom/stub_dom.js";
 
@@ -532,6 +532,29 @@ const swapping = async () => {
   return { at, heard, sentFrames, swap: (path) => swap(new Uint8Array(fs.readFileSync(path))), timers, frames2 };
 };
 const nodesOf = (n) => [n, ...n.childNodes.flatMap(nodesOf)];
+// A module whose fns `cut` answer none, as one does that a cancel cut, and what the console hears of its swap for itself.
+const swappedCut = async (cut) => {
+  const { instantiate } = WebAssembly;
+  const { warn } = console;
+  const told = [];
+  WebAssembly.instantiate = async (...given) => {
+    const { exports } = await instantiate(...given);
+    return { exports: { ...exports, ...Object.fromEntries(cut.map((name) => [name, () => 0])) } };
+  };
+  const s = await swapping().finally(() => { WebAssembly.instantiate = instantiate; });
+  const before = s.at.childNodes.map(shape).join();
+  console.warn = (...words) => told.push(words.join(" "));
+  try { await s.swap(process.argv[2]); await settle(); } finally { console.warn = warn; }
+  return { told, kept: s.at.childNodes.map(shape).join() === before };
+};
+{
+  const whole = await swappedCut([]);
+  claim("a swap whose module says its page and its state tells the console nothing", whole.kept && whole.told.length === 0, whole.told.join(" / "));
+  const page = await swappedCut([HOST.said]);
+  claim("after a module cut before it said its page the next draws the same page from nothing, and the console is told", page.kept && page.told.length === 1 && page.told[0].includes("said no page"), page.told.join(" / "));
+  const state = await swappedCut([HOST.state_said]);
+  claim("one cut before it said its state leaves the page as it is, and the console is told", state.kept && state.told.length === 1 && state.told[0].includes("said no state"), state.told.join(" / "));
+}
 {
   const s = await swapping();
   const before = s.at.childNodes.flatMap(nodesOf);

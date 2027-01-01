@@ -2,7 +2,7 @@
 // and decides nothing: the frames below say what moved, what is a property
 // and what an event says. Op numbers come from the generated table, so a
 // wire the program changed is the wire this test speaks.
-import { compiled, stateOf, printOf, wordsOf, standingOf, createApplier, createFetches, createFeeds, createFrames, createTimers, guarded, parseFrame, parseRequest, sendAnswer, sendEvent, run, HOST, ROWS, WIRE_VERSION } from "./bootstrap.js";
+import { compiled, saidBefore, stateOf, printOf, wordsOf, standingOf, createApplier, createFetches, createFeeds, createFrames, createTimers, guarded, parseFrame, parseRequest, sendAnswer, sendEvent, run, HOST, ROWS, WIRE_VERSION } from "./bootstrap.js";
 import { AFTER, NO_ID, OP, SAYS, TAGS } from "./wire.gen.js";
 import v8 from "node:v8";
 import vm from "node:vm";
@@ -682,6 +682,13 @@ const requestFrame = ({ method = "GET", url, timeoutMs = -1, headers = [], kind 
   const block = { textContent: '{"a":{"shape":"int","value":1}}' };
   const withBlock = { getElementById: (id) => (id === "avra-state" ? block : null) };
   check("the state a server shipped is the page's block, as octets", new TextDecoder().decode(stateOf(withBlock)), block.textContent);
+  const standing = { memory: { buffer: new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 104, 105]).buffer }, avra_bytes_len: (at) => BigInt(at === 8 ? 2 : 0), full: () => 8, empty: () => 4, cut: () => 0 };
+  const { warn } = console;
+  const warned = [];
+  console.warn = (...words) => warned.push(words.join(" "));
+  const before = ["full", "empty", "cut"].map((name) => { const b = saidBefore(standing, name, "state"); return b && [...b]; });
+  console.warn = warn;
+  check("a module standing down says octets, or none of them; one a cancel cut says nothing, and the console is told once", [before, warned], [[[104, 105], [], null], ["avra: the module that stood down said no state"]]);
   check("a page with no block ships nothing", [stateOf({ getElementById: () => null }).length, stateOf({}).length, stateOf(null).length], [0, 0, 0]);
 }
 

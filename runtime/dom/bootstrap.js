@@ -394,6 +394,7 @@ export function createApplier(doc, mount, send = () => {}, styleEl = null, repai
   };
   // What each element hears, for a reader of the page to inspect.
   applyFrame.ears = (id) => listed(id).map((def) => [def.kind, def]);
+  applyFrame.emptied = emptied;
   // How many slots hold an element and a hearing: what the page still keeps.
   applyFrame.held = () => ({ nodes: nodes.filter((n) => n !== undefined).length, hears: hears.filter((h) => h !== undefined).length });
   return applyFrame;
@@ -733,6 +734,16 @@ export function stateOf(doc) {
   return block ? new TextEncoder().encode(block.textContent) : new Uint8Array(0);
 }
 
+// What the module `mod`, standing down, answers by its fn `name`, as octets of
+// the page's own. A fn a cancel cut answers NONE, which is not empty: there is
+// nothing to carry, and the console is told what is `lost`.
+export function saidBefore(mod, name, lost) {
+  const at = Number(mod[name]());
+  if (at !== 0) return frameOf(mod.memory, at, mod.avra_bytes_len).slice();
+  console.warn(`avra: the module that stood down said no ${lost}`);
+  return null;
+}
+
 // RUN AN APP ON A PAGE: load the module, apply each frame it sends to
 // `mount`, echo what the user does, then run the program's own statements
 // — its `mount(view)` paints the first frame. `document`, `mount` and
@@ -755,7 +766,8 @@ export async function run(source, { document, mount, style = null, wasi, sent = 
   const apply = createApplier(document, mount, into((who, what, said) => sendEvent(mod, who, what, said)), style, into(() => mod[HOST.repaired]()));
 
   // Start a module. Its rows reach IT, not the module running before it.
-  // `left` is the page that module said: none for a first start.
+  // `left` is the page that module said: none for a first start, and empty
+  // where it said no page, so the elements it drew make way.
   // `state` is the shipped state it takes: the document a server wrote into the
   // page, or the one the module that stood down said.
   const start = async (from, left, state) => {
@@ -782,6 +794,7 @@ export async function run(source, { document, mount, style = null, wasi, sent = 
     // A REACTOR: initialize the C runtime once, then the program's own
     // statements — never a `main` that exits.
     exports._initialize();
+    if (left && left.length === 0) apply.emptied();
     if (left && left.length > 0) {
       const at = Number(exports[HOST.seat](BigInt(left.length)));
       new Uint8Array(exports.memory.buffer, at, left.length).set(left);
@@ -798,13 +811,14 @@ export async function run(source, { document, mount, style = null, wasi, sent = 
     return exports;
   };
 
-  const first = await start(source, null, state ?? stateOf(document));
+  const served = state ?? stateOf(document);
+  const first = await start(source, null, served);
   // Said last: a reader of the page knows the module stands and has painted.
   if (document.documentElement) document.documentElement.setAttribute("data-avra", "ready");
   if (hot) {
     hot(async (next) => {
-      const said = frameOf(mod.memory, Number(mod[HOST.said]()), mod.avra_bytes_len).slice();
-      const shipped = frameOf(mod.memory, Number(mod[HOST.state_said]()), mod.avra_bytes_len).slice();
+      const said = saidBefore(mod, HOST.said, "page, so the next module draws its own from nothing") ?? new Uint8Array(0);
+      const shipped = saidBefore(mod, HOST.state_said, "state, so the next module starts from what the page was served with") ?? served;
       timers.clear();
       fetches.clear();
       feeds.clear();

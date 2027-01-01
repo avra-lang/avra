@@ -1,0 +1,422 @@
+//! THE TYPES OF THE DOCS: which fns take what is asked and answer what is asked, `string -> Result<Json, _>`. Each fn is filed by what its
+//! answer is made by and by what each of its seats is, so a type opens the page of its answer, or of a seat where its answer is a hole.
+//!
+//! WHAT FITS is the compiler's own unifying (`SyntaxType.meets`): the seats asked for, each put in a seat of its own in whatever order
+//! they fit, and the answer, met as one fn type. A seat with a default, and one that takes the rest, may be left empty.
+//!
+//! COST: a fn's type is read off its file's faces, so an edit of a body moves nothing here. A search reads the page of what is answered, those of
+//! what may answer none of it or fail, and that of a parameter; tries the
+//! seats of each fn there in order, letting go of an order at its first seat that does not fit, and reads the docs of those it tells.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_key, question}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists}
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxType, head_named, made_type, param_type, terms}
+use aliases.{unaliased_by}
+use avra.{parsed}
+use features.declarations.docs_found.{
+    LIKE,
+    AvraDocsFits,
+    AvraDocsFitted,
+    AvraDocsFound,
+    AvraDocsLooked,
+    AvraDocsShelf,
+    docs_exported,
+    docs_in,
+    docs_names,
+}
+use features.declarations.docs_words.{
+    FOUND,
+    AvraDocsSpot,
+    AvraDocsWorth,
+    AvraDocsShelf as WordsShelf,
+    entries_of,
+}
+use features.declarations.documented.{type_apart}
+use items.{SELF_TYPE, AvraPackageFile, expansion_of, statements}
+use layouts.{avra_defaulted, avra_unmarked, rest_listed}
+use names.{OWNED}
+use package.{AvraPackage}
+use package_names.{AvraPackageName}
+use spelling.{slips_of}
+
+/// A fn a file's docs tell of, by its place among the file's entries, and its type: each name as it is called where it is declared.
+@Encoded
+export type AvraDocsTyped = { of: int, ty: SyntaxType }
+
+/// The fns of the file `at` that are filed alike.
+@Encoded
+export type AvraDocsTypedPage = { at: AvraPackageFile, fns: List<AvraDocsTyped> }
+
+/// An alias a file tells of: what it is called, and what it stands for, its parameters by place.
+@Encoded
+export type AvraDocsAlias = { at: AvraPackageFile, name: string, stands: SyntaxType }
+
+/// What a fn or an alias of a file is filed as.
+@Encoded
+export enum AvraDocsFiled {
+    Fns(page: AvraDocsTypedPage)
+    Alias(named: AvraDocsAlias)
+}
+
+impl AvraDocsFiled {
+    fn fns() -> List<AvraDocsTypedPage> {
+        match self { .Fns(page) -> [page], .Alias(_) -> [] }
+    }
+
+    fn alias() -> List<AvraDocsAlias> {
+        match self { .Alias(a) -> [a], .Fns(_) -> [] }
+    }
+}
+
+/// What a page of answers is named by, before what the answer is made by: nothing after it where a parameter is all of it.
+const ANSWERS: string = "->"
+
+/// The page every alias is on.
+const ALIASES: string = "="
+
+/// The fns of the file `at`, by what each answers and by each seat it has; and its aliases.
+@question
+@by_key
+export fn docs_typed_in(at: AvraPackageFile) -> Map<string, List<AvraDocsFiled>> {
+    let named = names_brought(at)
+    let fns = [Entry { key: k, value: AvraDocsTyped { of: i, ty: plain } } for i, e in entries_of(at) for ty in [e.ty()] if ty != null for plain in [plainly(ty!, named, e.owner())] for k in pages_of(plain)]
+        .grouped_by(it.key)
+        .map_values((fns) -> [AvraDocsFiled.Fns(AvraDocsTypedPage { at: at, fns: fns.map(it.value) })])
+    let aliases = [AvraDocsFiled.Alias(AvraDocsAlias { at: at, name: d.name, stands: plainly(d.stands!, named) }) for d in docs_in(at).declared if d.stands != null && d.offered()]
+    if aliases.is_empty() { fns } else { {..fns, ALIASES: aliases} }
+}
+
+/// The fns and the aliases of the files of the packages `looked`: read by what a fn answers, or takes.
+@question
+@union_by_key(docs_typed_in)
+export fn docs_typed(looked: AvraDocsLooked) -> EngineKeyedLists<
+    AvraPackageFile,
+    string,
+    AvraDocsFiled,
+> { EngineKeyedLists { parts: looked.files() } }
+
+/// Each name the file `at` calls by another, and what it is called where it is declared.
+fn names_brought(at: AvraPackageFile) -> Map<string, SyntaxHead> {
+    mut named: Map<string, SyntaxHead> = {}
+    for i in AvraPackage { name: at.package }.head(at.file).filter_map(it.import) { for local, own in i.renamed { named.set(local, head_named(own)) } }
+    named
+}
+
+/// The type `t` a file writes, each name as it is called where it is declared, which `named` says, and no more; `Self` the type `owner`.
+fn plainly(t: SyntaxType, named: Map<string, SyntaxHead>, owner: string? = null) -> SyntaxType {
+    let whole = if owner == null { t } else { t.at_head(SELF_TYPE, made_type(head_named(owner!))) }
+    homeless(whole.respelled(named))
+}
+
+/// The place each of the parameters `names` takes past those of `t`.
+fn placed_from(t: SyntaxType, names: List<string>) -> Map<string, int> {
+    let first = (t.params().max() ?? -1) + 1
+    mut places: Map<string, int> = {}
+    for i, n in names { places.set(n, first + i) }
+    places
+}
+
+/// `t`, each name of it standing nowhere.
+fn homeless(t: SyntaxType) -> SyntaxType {
+    let head? = t.head() else { return t }
+    made_type(head_named(head.name()), t.args().map(homeless))
+}
+
+/// Each page the fn type `t` is filed on.
+fn pages_of(t: SyntaxType) -> List<string> { [answers_page(answer_of(t))].concat(seats_of(t).map((s) -> page_of(s.ty))).distinct() }
+
+/// The page of what is made as `t` is: the one of every type where `t` is a parameter.
+fn page_of(t: SyntaxType) -> string { t.head()?.name() ?? "" }
+
+fn answers_page(t: SyntaxType) -> string { "${ANSWERS}${page_of(t)}" }
+
+/// What the fn type `t` answers.
+fn answer_of(t: SyntaxType) -> SyntaxType { t.args().last()! }
+
+/// A seat as a caller fills it: the type it takes, and whether it may be left empty.
+type AvraDocsSeat = { ty: SyntaxType, left: bool }
+
+/// The seats of the fn type `t`.
+fn seats_of(t: SyntaxType) -> List<AvraDocsSeat> {
+    t
+        .args()
+        .take(t.args().length - 1)
+        .map(
+            (s) -> {
+                let given = avra_defaulted(s) ?? rest_listed(s)
+                AvraDocsSeat { ty: avra_unmarked(given), left: given != s }
+            },
+        )
+}
+
+/// How far a fn is from what was asked: how it fits, how many of its seats are left empty, and how much of what was asked only a
+/// parameter of it stands for.
+type AvraDocsFar = { fits: AvraDocsFits, left: int, open: int }
+
+impl AvraDocsFar {
+    /// Its place in the order things are told in.
+    fn place() -> int {
+        let tier = match self.fits {
+            .Whole -> 0,
+            .Open -> 1,
+            .May -> 2,
+            .More -> 3,
+            .Any -> 4,
+            .Answers -> 5,
+        }
+        (tier * TOLD + self.open) * TOLD + self.left
+    }
+}
+
+/// More than the seats of a fn, and than the parts of a type asked for.
+const TOLD: int = 1000
+
+/// How the fn of type `own` fits the fn type `asked`; none where it does not.
+export fn fits_type(own: SyntaxType, asked: SyntaxType) -> AvraDocsFits? { near_to(own, asked)?.fits }
+
+/// How far the fn of type `own` is from `asked`, as it is, or else by what it answers where it answers none of it or fails.
+fn near_to(own: SyntaxType, asked: SyntaxType) -> AvraDocsFar? { far_from(own, asked) ?? may_from(own, asked) }
+
+/// How far `own` is where it answers what `asked` does, or none, or a failure: none where `asked` says itself that it may, and where a seat
+/// is over.
+fn may_from(own: SyntaxType, asked: SyntaxType) -> AvraDocsFar? {
+    let sure? = sure_of(answer_of(own)) else { return null }
+    if answer_of(asked).is_param() || sure_of(answer_of(asked)) != null { return null }
+    let f? = near_to(made_type(FN, own.args().take(own.args().length - 1).concat([sure])), asked) else {
+        return null
+    }
+    match f.fits {
+        .Whole or .Open or .May -> f with { fits: AvraDocsFits.May },
+        .More or .Any or .Answers -> null,
+    }
+}
+
+/// What `t` holds where it holds something, `T?` and `Result<T, E>` a `T`; none of a type that always does.
+fn sure_of(t: SyntaxType) -> SyntaxType? { if t.head() == NULLABLE || t.head() == RESULT { t.args().first() } else { null } }
+
+/// What answers, or fails.
+const RESULT: SyntaxHead = head_named("Result")
+
+fn far_from(own: SyntaxType, asked: SyntaxType) -> AvraDocsFar? {
+    let seats = seats_of(own)
+    let wanted = asked.args().length - 1
+    let owed = seats.filter(!it.left).length
+    if seats.length < wanted || owed > wanted + 1 { return null }
+    let taken? = seated(seats, answer_of(own), asked, []) else { return null }
+    let met = made_type(FN, taken.map((i) -> seats[i].ty).concat([answer_of(own)]))
+    let empty = [s for i, s in seats if !taken.contains(i)]
+    let more = empty.filter(!it.left).length
+    if more > 1 { return null }
+    let fits = when {
+        loose(met, asked, empty.map(it.ty)) -> AvraDocsFits.Any
+        more == 1 -> AvraDocsFits.More
+        numbered(met) == numbered(asked) -> AvraDocsFits.Whole
+        _ -> AvraDocsFits.Open
+    }
+    AvraDocsFar { fits: fits, left: empty.length, open: covered(met, asked) }
+}
+
+/// The seat of `seats` each of those the fn type `asked` takes is put in, past those `taken`, where the whole of it and `answer` meet; none
+/// where no order does. One of its very type is tried first, and of two alike one.
+fn seated(seats: List<AvraDocsSeat>, answer: SyntaxType, asked: SyntaxType, taken: List<int>) -> List<
+    int,
+>? {
+    let n = taken.length
+    let so_far = made_type(FN, taken.map((i) -> seats[i].ty).concat([answer]))
+    if !so_far.meets(made_type(FN, asked.args().take(n).concat([answer_of(asked)]))) { return null }
+    if n == asked.args().length - 1 { return taken }
+    let want = asked.args()[n]
+    (0..seats.length)
+        .filter((i) -> !taken.contains(i))
+        .distinct_by((i) -> seats[i])
+        .sorted_by_key((i) -> if seats[i].ty == want { 0 } else if seats[i].left { 2 } else { 1 })
+        .find_map((i) -> seated(seats, answer, asked, taken.concat([i])))
+}
+
+/// Whether a parameter that stands nowhere but alone is what meets a part of `asked` in `met`, whose seats left empty are `empty`: what
+/// takes or answers anything says nothing of what was asked.
+fn loose(met: SyntaxType, asked: SyntaxType, empty: List<SyntaxType>) -> bool {
+    let told = met.args().concat(empty).filter(!it.is_param()).flat_map(it.params())
+    (0..met.args().length).any(
+        (i) -> {
+            let own = met.args()[i]
+            own.is_param() && !asked.args()[i].is_param() && !told.contains(own.params()[0])
+        },
+    )
+}
+
+/// How many constructors of `asked` a parameter of `own` stands for.
+fn covered(own: SyntaxType, asked: SyntaxType) -> int {
+    if own.is_param() { return asked.width() }
+    [covered(a, asked.args()[i]) for i, a in own.args() if i < asked.args().length].sum()
+}
+
+/// `t`, its parameters numbered as they come: two that say the same are one.
+fn numbered(t: SyntaxType) -> SyntaxType {
+    let slots = terms()
+    slots.grounded(slots.instance_of(t))
+}
+
+/// The fn type `asked` reads as, `string, int -> string?`: its seats, an arrow and its answer, in brackets or not. A hole is a parameter, and so
+/// is a name of one great letter. None where it reads as none.
+export fn type_asked(asked: string) -> SyntaxType? {
+    let parts = asked.split(ANSWERS)
+    (1..parts.length).find_map(
+        (i) -> {
+            let seats = parts.take(i).join(ANSWERS).trim()
+            let answer = parts.drop(i).join(ANSWERS)
+            let inside = (seats.strip_prefix("fn(") ?? seats.strip_prefix("("))?.strip_suffix(")")
+            (if inside == null { null } else { listed(inside!, answer) }) ?? listed(seats, answer)
+        },
+    )
+}
+
+/// The fn type over the seats `seats` writes, a comma between two, that answers what `answer` writes: read as a type's arguments, where a
+/// hole may stand for a whole one, what is answered first. None where they write none.
+fn listed(seats: string, answer: string) -> SyntaxType? {
+    let tree = parsed(
+        "alias Asked = Asked<Asked<${answer}>${if seats == "" { "" } else { ", " }}${seats}>\n",
+    )
+    let written = statements(tree)
+    if !tree.errors().is_empty() || written.length != 1 { return null }
+    let scheme? = expansion_of(written[0].decl()?.type_()) else { return null }
+    let apart = type_apart(scheme)
+    let letters = apart.heads().map(it.name()).filter(is_letter).distinct()
+    match homeless(apart.paramed(placed_from(apart, letters), [])).args() {
+        [first, ..taken] -> if first.args().length == 1 { made_type(FN, taken.concat(first.args())) } else { null },
+        _ -> null,
+    }
+}
+
+/// Whether `name` is one great letter, as a type parameter is written.
+fn is_letter(name: string) -> bool { name.length == 1 && name.char_code() >= 65 && name.char_code() <= 90 }
+
+/// A fn some page holds: where it stands, its type, and how far off its package is looked in.
+type AvraDocsMet = { spot: AvraDocsSpot, ty: SyntaxType, off: int }
+
+/// The aliases a shelf has, by name.
+type AvraDocsAliases = { by: Map<string, List<AvraDocsAlias>> }
+
+impl AvraDocsAliases {
+    /// What `name` stands for, read in the package `from`: its own alias before another's; none where it is no alias.
+    fn stands(name: string, from: AvraPackageName) -> SyntaxType? {
+        let called = self.by.get(name) ?? []
+        (called.find(it.at.package == from) ?? called.first())?.stands
+    }
+
+    /// `t`, a type of the package `from`, through each alias it writes.
+    fn through(t: SyntaxType, from: AvraPackageName) -> SyntaxType { unaliased_by(t, (h) -> self.stands(h.name(), from)) }
+
+    /// The page of each alias that stands for what is made as `t` is.
+    fn named_as(t: SyntaxType) -> List<string> {
+        self
+            .by
+            .entries()
+            .filter((e) -> e.value.any((a) -> self.through(a.stands, a.at.package).head() == t.head()))
+            .map(it.key)
+    }
+}
+
+export impl AvraDocsShelf {
+    /// What the fn type `asked` finds: what fits it, the nearest first; where nothing does, what answers as it does.
+    fn typed(written: SyntaxType) -> AvraDocsFound {
+        let aliases = self.aliases()
+        let asked = aliases.through(written, self.own ?? "")
+        let answer = answer_of(asked)
+        let seat = seats_of(asked).map(it.ty).find(!it.is_param())
+        let paged = if answer.is_param() { seat } else { answer }
+        if paged == null { return AvraDocsFound.Typed([], []) }
+        let of = if answer.is_param() { page_of } else { answers_page }
+        let may = if answer.is_param() || sure_of(answer) != null { [] } else { [NULLABLE, RESULT].map((h) -> made_type(h, [answer])) }
+        let pages = [of(param_type(0))].concat(
+            [paged!]
+                .concat(may)
+                .flat_map(
+                    (t) -> [of(t)].concat(
+                        aliases.named_as(t).map((n) -> of(made_type(head_named(n)))),
+                    ),
+                ),
+        )
+        let met = self.typed_on(pages, aliases)
+        let fitted = self.nearest_told(met, (ty) -> near_to(ty, asked))
+        let like = self.unnamed(asked)
+        if !fitted.is_empty() || answer.is_param() { return AvraDocsFound.Typed(fitted, like) }
+        let answers = self.nearest_told(
+            met,
+            (ty) -> {
+                let own = answer_of(ty)
+                if own.is_param() || !own.meets(answer) { return null }
+                AvraDocsFar { fits: AvraDocsFits.Answers, left: 0, open: covered(own, answer) }
+            },
+        )
+        AvraDocsFound.Typed(answers, like)
+    }
+
+    /// The aliases each package here offers.
+    fn aliases() -> AvraDocsAliases {
+        AvraDocsAliases {
+            by: [a for l in self.looked() for f in docs_typed_at(l, ALIASES) ?? [] for a in f.alias()]
+                .grouped_by(it.name)
+        }
+    }
+
+    /// The fns on the pages `pages`, once each, their types read through `aliases`.
+    fn typed_on(pages: List<string>, aliases: AvraDocsAliases) -> List<AvraDocsMet> {
+        [AvraDocsMet {
+            spot: AvraDocsSpot.Filed(p.at, f.of),
+            ty: aliases.through(f.ty, p.at.package),
+            off: off,
+        } for off, l in self.looked() for page in pages for filed in docs_typed_at(l, page) ?? [] for p in filed.fns() if self.offers(p.at.package) for f in p.fns]
+            .distinct_by(it.spot)
+    }
+
+    /// Those of `met` that `far` finds any way from what was asked, told: the nearest first, and of two as near, as words find them. Those
+    /// that may answer none, or fail, keep `HELD` places, however many fit whole.
+    fn nearest_told(met: List<AvraDocsMet>, far: fn(SyntaxType) -> AvraDocsFar?) -> List<
+        AvraDocsFitted,
+    > {
+        let near = [Entry { key: f!, value: m } for m in met for f in [far(m.ty)] if f != null]
+            .grouped_by(it.key)
+        let places = near.keys().sorted_by_key(it.place())
+        let held = [near.get(f)?.length ?? 0 for f in places if f.fits == AvraDocsFits.May].sum()
+        mut out: List<AvraDocsFitted> = []
+        for f in places {
+            let most = if f.place() < MAY { FOUND - [held, HELD].min()! } else { FOUND }
+            if out.length >= most { continue }
+            mut worth: Map<AvraDocsSpot, AvraDocsWorth> = {}
+            for e in near.get(f) ?? [] { worth.set(e.value.spot, AvraDocsWorth { worth: EACH, off: e.value.off }) }
+            out.extend(
+                self
+                    .told_best(worth)
+                    .take(most - out.length)
+                    .map((w) -> AvraDocsFitted { found: w, fits: f.fits }),
+            )
+        }
+        out
+    }
+
+    /// The names spelled like each that `asked` writes and nothing is called.
+    fn unnamed(asked: SyntaxType) -> List<string> {
+        let none = asked
+            .heads()
+            .filter_map(it.plain())
+            .distinct()
+            .filter(
+                (n) -> !OWNED.contains(n) &&
+                    !self.looked().any((l) -> !(docs_names_at(l, n) ?? []).is_empty()),
+            )
+        if none.is_empty() { return [] }
+        let names = self.looked().flat_map(docs_exported).concat(OWNED).distinct()
+        none.flat_map((n) -> slips_of(n, names)).distinct().take(LIKE)
+    }
+}
+
+/// How many of those told are kept for what may answer none, or fail.
+const HELD: int = 4
+
+/// The place of the nearest of those.
+const MAY: int = 2 * TOLD * TOLD
+
+/// What each thing a type finds counts for before its use is known: all alike.
+const EACH: int = 1000
