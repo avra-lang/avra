@@ -1,0 +1,316 @@
+//! THE PAGES, each made of the rows the compiler's docs answer, one question a page: an edit of a doc moves the pages that tell of it.
+use @std.avra.described.{AvraPackage as DescribedPackage}
+use @std.avra.features.declarations.docs_cases.{AvraDocsCase, case_shown}
+use @std.avra.features.declarations.docs_found.{
+    AvraDocsLooked,
+    AvraDocsShelf,
+    AvraDocsTold,
+    GUIDE,
+    docs_in,
+}
+use @std.avra.features.declarations.documented.{
+    AvraDocumented,
+    AvraDocumentedImpl,
+    AvraDocumentedMember,
+    first_said,
+}
+use @std.avra.homes.{PRELUDE}
+use @std.avra.importing.{LINT}
+use @std.avra.items.{AvraPackageFile, AvraSourceFile}
+use @std.avra.package.{AvraPackage}
+use @std.avra.package_names.{AvraPackageName, spelled_by_manifest}
+use @std.avra.voices.{AvraVoiceRow, avra_voices}
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.path.{stem_of}
+use @std.text.{text_before}
+use address.{DocsAddress, DocsKey, ERRORS, GUIDES, HOME, error_address, guide_address, std_address}
+use covered.{DocsCovered}
+use page.{
+    DocsBroken,
+    DocsEntry,
+    DocsError,
+    DocsExample,
+    DocsGiven,
+    DocsGroup,
+    DocsHeld,
+    DocsListing,
+    DocsMember,
+    DocsName,
+    DocsOrigin,
+    DocsPage,
+    DocsRow,
+    DocsRun,
+}
+use places.{
+    DocsPlace,
+    DocsPlaced,
+    DocsShelf,
+    file_address,
+    files_offering,
+    led_to,
+    module_at,
+    offered_in,
+    page_keys,
+    places_at,
+}
+use prose.{parts_of, runs}
+use written.{DocsReader}
+
+/// What a page is asked by: what it tells of.
+@Encoded
+export enum DocsAsked {
+    Home
+    Guides
+    Guide(file: AvraSourceFile)
+    Errors
+    Error(kind: string, broken: List<DocsBroken>)
+    Std(package: AvraPackageName, key: DocsKey)
+}
+
+/// Every page there is, `tried` what the programs of each refusal came to, by its kind.
+export fn pages_asked(tried: Map<string, List<DocsBroken>>) -> List<DocsAsked> {
+    [DocsAsked.Home, DocsAsked.Guides, DocsAsked.Errors]
+        .concat(guide_files().map((f) -> DocsAsked.Guide(f.file)))
+        .concat(avra_voices().map((v) -> DocsAsked.Error(v.kind.word, tried.get(v.kind.word) ?? [])))
+        .concat(std_asked(DocsShelf.standing().all()))
+}
+
+/// What the pages of `packages` cover.
+export fn covering(packages: List<AvraPackageName>) -> DocsCovered { DocsCovered.of(std_asked(packages).map(docs_page)) }
+
+/// Each case the pages of the package `package` show, beside the address that shows it.
+export fn cases_on(package: AvraPackageName) -> List<Entry<string, DocsExample>> {
+    [Entry { key: p.address.text(), value: x } for a in std_asked([package]) for p in [docs_page(a)] for e in p.entries for x in e.examples() if x.origin is .Case]
+}
+
+/// Each page of `packages`.
+fn std_asked(packages: List<AvraPackageName>) -> List<DocsAsked> { packages.flat_map((p) -> page_keys(p).map((k) -> DocsAsked.Std(p, k))) }
+
+/// The page `asked`.
+@question
+export fn docs_page(asked: DocsAsked) -> DocsPage {
+    match asked {
+        .Home -> listing_page(HOME, "Avra", home()),
+        .Guides -> listing_page(GUIDES, "Guide", guides()),
+        .Guide(file) -> guide_page(AvraPackageFile { package: GUIDE, file: file }),
+        .Errors -> listing_page(ERRORS, "Errors", errors()),
+        .Error(kind, broken) -> error_page(avra_voices().find(it.kind.word == kind)!, broken),
+        .Std(package, key) -> std_page(package, places_at(package, key)!),
+    }
+}
+
+fn listing_page(address: DocsAddress, title: string, listing: DocsListing) -> DocsPage { DocsPage { address: address, title: title, entries: [DocsEntry.Listing(listing)] } }
+
+// ── What leads to the others ──
+
+fn home() -> DocsListing {
+    let shelf = DocsShelf.standing()
+    DocsListing {
+        name: "Avra",
+        doc: [],
+        groups: [
+            DocsGroup { title: "Guide", to: GUIDES, says: [], rows: guide_files().map(guide_row) },
+            DocsGroup { title: "Packages", to: null, says: [], rows: shelf.std.map(package_row) },
+            DocsGroup {
+                title: "Errors",
+                to: ERRORS,
+                says: runs("Every kind of refusal, and how it is mended."),
+                rows: [],
+            },
+            DocsGroup {
+                title: "The compiler's own packages",
+                to: null,
+                says: [],
+                rows: shelf.compilers.map(package_row),
+            },
+        ],
+    }
+}
+
+fn package_row(p: AvraPackageName) -> DocsRow {
+    DocsRow {
+        name: spelled_by_manifest(p),
+        to: std_address(p, []),
+        says: runs(first_said(package_words(p))),
+    }
+}
+
+/// The files of the guide, each a page.
+fn guide_files() -> List<AvraPackageFile> { AvraPackage { name: GUIDE }.docs_files().map((f) -> AvraPackageFile { package: GUIDE, file: f }) }
+
+fn guides() -> DocsListing {
+    DocsListing {
+        name: "Guide",
+        doc: [],
+        groups: [DocsGroup { title: "Guide", to: null, says: [], rows: guide_files().map(guide_row) }],
+    }
+}
+
+fn guide_row(at: AvraPackageFile) -> DocsRow {
+    DocsRow {
+        name: stem_of(at.file.path()),
+        to: guide_address(stem_of(at.file.path())),
+        says: runs(first_said(docs_in(at).words)),
+    }
+}
+
+fn guide_page(at: AvraPackageFile) -> DocsPage {
+    let stem = stem_of(at.file.path())
+    listing_page(
+        guide_address(stem),
+        stem,
+        DocsListing { name: stem, doc: parts_of(docs_in(at).words), groups: [] },
+    )
+}
+
+// ── Kinds of refusal ──
+
+fn errors() -> DocsListing {
+    let families = avra_voices()
+        .sorted_by((a, b) -> text_before(a.kind.word, b.kind.word))
+        .grouped_by(it.family())
+    DocsListing {
+        name: "Errors",
+        doc: [],
+        groups: [DocsGroup { title: f, to: null, says: [], rows: rows.map(error_row) } for f, rows in families],
+    }
+}
+
+fn error_row(v: AvraVoiceRow) -> DocsRow { DocsRow { name: v.kind.word, to: error_address(v), says: runs(v.law) } }
+
+fn error_page(v: AvraVoiceRow, broken: List<DocsBroken>) -> DocsPage {
+    DocsPage {
+        address: error_address(v),
+        title: v.kind.word,
+        entries: [
+            DocsEntry.Error(
+                DocsError {
+                    kind: v.kind.word,
+                    law: runs(v.law),
+                    help: runs(v.help),
+                    broken: broken,
+                },
+            ),
+        ],
+    }
+}
+
+// ── A package, what holds its names, and each name ──
+
+fn std_page(package: AvraPackageName, places: List<DocsPlace>) -> DocsPage {
+    let entries = places.flat_map((p) -> entries_at(package, p.placed))
+    DocsPage { address: places[0].address, title: title_of(package, places[0].placed), entries: entries }
+}
+
+fn title_of(package: AvraPackageName, placed: DocsPlaced) -> string {
+    match placed {
+        .Package -> spelled_by_manifest(package),
+        .Module(path) -> "${package}.${path}",
+        .File(file) -> file_named(AvraPackageFile { package: package, file: file }),
+        .Name(_, name, _) -> name,
+    }
+}
+
+/// The file `at` as a `use` names it.
+fn file_named(at: AvraPackageFile) -> string { [at.package, module_at(at), stem_of(at.file.path())].filter(it != "").join(".") }
+
+fn entries_at(package: AvraPackageName, placed: DocsPlaced) -> List<DocsEntry> {
+    let title = title_of(package, placed)
+    match placed {
+        .Package -> [
+            DocsEntry.Listing(
+                DocsListing {
+                    name: title,
+                    doc: parts_of(package_words(package)),
+                    groups: files_offering(package).map(file_group),
+                },
+            ),
+        ],
+        .Module(path) -> [
+            DocsEntry.Listing(
+                DocsListing {
+                    name: title,
+                    doc: [],
+                    groups: files_offering(package).filter(module_at(it) == path).map(file_group),
+                },
+            ),
+        ],
+        .File(file) -> {
+            let at = AvraPackageFile { package: package, file: file }
+            let doc = parts_of(docs_in(at).words)
+            [
+                DocsEntry.Listing(
+                    DocsListing {
+                        name: title,
+                        doc: doc,
+                        groups: [file_group(at) with { to: null, says: [] }],
+                    },
+                ),
+            ]
+        },
+        .Name(file, name, _) -> told_at(package, file, name).map((t) -> DocsEntry.Name(name_told(t))),
+    }
+}
+
+/// What the package `p` says of itself: the words of the file its library begins at, else what its manifest says.
+fn package_words(p: AvraPackageName) -> List<string> { AvraPackage { name: p }.opening_words() }
+
+fn file_group(at: AvraPackageFile) -> DocsGroup {
+    DocsGroup {
+        title: file_named(at),
+        to: file_address(at),
+        says: runs(first_said(docs_in(at).words)),
+        rows: [DocsRow { name: d.name, to: to!, says: runs(first_said(d.doc)) } for d in offered_in(at) for to in [led_to(at.package, d.module, d.name, false)] if to != null],
+    }
+}
+
+/// The declarations named `name` of the file `file` of `package`, each with what its package gives it.
+export fn told_at(package: AvraPackageName, file: AvraSourceFile, name: string) -> List<
+    AvraDocsTold,
+> { AvraDocsShelf { own: null }.named(AvraDocsLooked.One(package), name).filter(it.file == file) }
+
+/// The declaration `t`, told.
+export fn name_told(t: AvraDocsTold) -> DocsName {
+    let d = t.declared
+    let reader = DocsReader.of(AvraPackageFile { package: t.package, file: t.file })
+    let seats = reader.seats(d.signature)
+    DocsName {
+        name: d.name,
+        kind: if d.lint { LINT } else { d.kind.said() },
+        brought: brought_by(t),
+        written: reader.runs(d.signature),
+        doc: parts_of(d.doc),
+        takes: seats.takes,
+        answers: seats.answers,
+        members: d.members.concat(d.parts).map((m) -> member_told(reader, m)),
+        given: t.impls.filter(!it.methods.is_empty()).map((i) -> given_told(reader, i)),
+        shown: if specs_judged(t.package) { example_of(case_shown(t.package, d)) } else { null },
+    }
+}
+
+/// The `use` that brings in `t`; none where every file has it, or nothing brings it in.
+fn brought_by(t: AvraDocsTold) -> string? {
+    let d = t.declared
+    if !d.exported || t.package == PRELUDE { return null }
+    "use ${[t.package, d.module].filter(it != "").join(".")}.{${d.name}}"
+}
+
+fn member_told(reader: DocsReader, m: AvraDocumentedMember) -> DocsMember { DocsMember { name: m.name, written: reader.runs(m.signature), doc: parts_of(m.doc) } }
+
+fn given_told(reader: DocsReader, i: AvraDocumentedImpl) -> DocsGiven { DocsGiven { contract: i.contract, fns: i.methods.map((m) -> member_told(reader, m)) } }
+
+/// Whether the specs of `package` are for this compiler to judge, as its manifest says: one that says nothing has specs another compiler reads, which
+/// show no reader of this one anything.
+fn specs_judged(package: AvraPackageName) -> bool { AvraPackage { name: package }.manifest().doc.get("test", "by") != null }
+
+/// The case `c` as a program a page shows.
+fn example_of(c: AvraDocsCase?) -> DocsExample? {
+    if c == null { return null }
+    DocsExample {
+        uses: c!.uses,
+        text: c!.lines.join("\n"),
+        held: DocsHeld.Builds,
+        origin: DocsOrigin.Case,
+    }
+}

@@ -1,0 +1,132 @@
+//! EVERY PROGRAM A PAGE SHOWS, TRIED by the compiler a reader has: each laid as a package of its own in one directory, and one
+//! `avra3 check` over them all. So a page shows what the compiler says now, and one it takes no longer is told before a page is written.
+//!
+//! COST: a run of the compiler, which takes up what it worked out before: a program that did not move is not read again.
+use @std.avra.features.declarations.shown.{AvraShown, AvraShownFile, AvraShownOutcome}
+use @std.avra.package.{AvraPackage, SOURCES}
+use @std.avra.package_names.{AvraPackageName}
+use @std.avra.shown_laid.{example_laid}
+use @std.engine.engine.{in_force}
+use @std.io.{list_dir, removed_tree}
+use @std.json.codec.{json}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, tool_from_env}
+use @std.time.{secs}
+use page.{DocsExample, DocsHeld}
+use prose.{held_to}
+
+/// A program to try: what shows it, for a person; the package it is, and the directory that lies in; and what it is held to.
+export type DocsTrial = { shown: string, name: AvraPackageName, dir: string, held: DocsHeld }
+
+/// What the compiler says of a package, by the directory it lies in.
+@json
+export type DocsJudged = { root: string, weight: string, kind: string?, text: string }
+
+/// What a check answers of all it judged.
+@json
+type Judged = { packages: int, files: int, said: List<DocsJudged> }
+
+/// What the compiler says of each program tried, by the directory it is laid in.
+export type DocsVerdicts = { by_dir: Map<string, List<DocsJudged>> }
+
+/// How a compiler is told, and the one looked for where none is.
+const TOLD_BY: string = "AVRA_COMPILER"
+const COMPILER: string = "avra3"
+
+/// The longest the compiler may take over them all.
+const WAIT_SECS: int = 900
+
+/// The most it may answer, in octets.
+const ANSWER_ROOM: int = 268435456
+
+/// The program of a package that is the cases of another, which are all in its specs.
+const CASES: string = "// The cases the pages show, each in a file of specs.\n"
+
+/// What a check answers as where it refuses something: no failure of the run.
+const WEIGHT_REFUSED: string = "refused"
+
+impl DocsVerdicts {
+    /// What is said of the program laid in `dir`.
+    fn of(dir: string) -> List<DocsJudged> { self.by_dir.get(dir) ?? [] }
+
+    /// What the compiler says of the program `t`, each place by the file it is in alone.
+    fn words(t: DocsTrial) -> string { self.of(t.dir).map(it.text.replace("${t.name}/", "")).join("\n") }
+
+    /// What is wrong with the program `t`, for a person; none where it is what it is held to.
+    fn fault(t: DocsTrial) -> string? {
+        let refused = self.of(t.dir).filter(it.weight == WEIGHT_REFUSED)
+        match t.held {
+            .Builds or .Answers(_) -> if refused.is_empty() { null } else { "${t.shown}: refused\n${refused.map(it.text).join("\n")}" },
+            .Refuses(kind) -> if self.of(t.dir).any(it.kind == kind) { null } else { "${t.shown}: says it is refused for `${kind}`, and is not\n${refused.map(it.text).join("\n")}" },
+            .Unsaid(words) -> "${t.shown}: says no outcome by `${words}`",
+        }
+    }
+}
+
+/// Each program the docs of `package` show, laid under `under`, its library lying under `std`.
+export fn docs_laid(package: AvraPackageName, std: string, under: string) -> List<DocsTrial> { AvraPackage { name: package }.shown().map((s) -> example_trial(package, s, std, under)) }
+
+/// The example `s` of `package` laid under `under`. One that cannot be laid is in no directory, so it is said to be wrong.
+export fn example_trial(package: AvraPackageName, s: AvraShown, std: string, under: string) -> DocsTrial {
+    let laid = example_laid(AvraPackage { name: package }, s, std, under)
+    let dir = if laid == null { null } else { in_force().on_disk(laid!.package.file("")) }
+    DocsTrial {
+        shown: "${package}/${s.address()}",
+        name: laid?.package?.name ?? "",
+        dir: dir ?? "",
+        held: if dir == null { DocsHeld.Unsaid("it could not be laid") } else { held_to(s.outcome) },
+    }
+}
+
+/// The cases `cases` of the specs of `package`, each beside the address of the page that shows it, laid under `under` as one package, each in a
+/// file of specs named for that page: what they read is read once for them all.
+export fn cases_trial(
+    package: AvraPackageName,
+    cases: List<Entry<string, DocsExample>>,
+    std: string,
+    under: string,
+) -> DocsTrial {
+    let files = [AvraShownFile {
+        path: "${SOURCES}/tests/${at.substring(1, at.length).replace("/", "_")}_spec.av",
+        text: case_program(shown.first()!.value),
+    } for at, shown in cases.grouped_by(it.key)]
+    example_trial(
+        package,
+        AvraShown {
+            path: "cases",
+            line: 1,
+            outcome: AvraShownOutcome.Builds,
+            text: CASES,
+            beside: files,
+        },
+        std,
+        under,
+    )
+}
+
+/// The case `e` as a file of specs that holds it alone.
+fn case_program(e: DocsExample) -> string {
+    let held = e.text.split("\n").map((l) -> if l == "" { l } else { "    ${l}" }).join("\n")
+    "${e.uses.map("${it}\n").join("")}\nspec \"shown\" {\n${held}\n}\n"
+}
+
+/// Each program laid under `under` tried, and what lies there of an earlier run that is none of `trials` taken away; the words of why
+/// where the compiler does not run.
+export fn tried(trials: List<DocsTrial>, under: string) -> Result<DocsVerdicts, string> {
+    let now = Set.of(
+        trials.map((t) -> t.dir.substring(under.length + 1, t.dir.length).split("/").first() ?? ""),
+    )
+    for d in list_dir(under) catch [] {
+        if !now.has(d) { let _ = removed_tree(joined_path(under, d)) catch "" }
+    }
+    let compiler = match tool_from_env(TOLD_BY, COMPILER) {
+        .Ok(c) -> c,
+        .Err(e) -> fail e.describe().message,
+    }
+    let asked = cmd(compiler, ["check", under, "--json"]) with { env: inherited(), timeout: secs(WAIT_SECS), max_capture: ANSWER_ROOM }
+    let told = match asked.outcome() { .Ok(o) -> o.out, .Err(e) -> fail e.describe().message }
+    match Judged.from_json_text(told.stdout) {
+        .Ok(j) -> if j.packages < now.values().length { .Err("the compiler judged ${j.packages} of ${now.values().length} programs") } else { .Ok(DocsVerdicts { by_dir: j.said.grouped_by(it.root) }) },
+        .Err(_) -> .Err("the compiler did not answer a check as JSON: ${told.stderr}"),
+    }
+}

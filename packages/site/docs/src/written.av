@@ -1,0 +1,77 @@
+//! HOW A THING IS WRITTEN, each type in it led to its page. A name is looked up as the file that writes it reads it, by the compiler's own
+//! answer, so two types of one name lead to two pages.
+use @std.avra.avra.{parsed}
+use @std.avra.homes.{PRELUDE}
+use @std.avra.items.{AvraPackageFile, AvraSurface, avra_home_of, statements}
+use @std.avra.features.declarations.documented.{node_text}
+use @std.avra.package.{AvraPackage}
+use @std.syntax.{SyntaxHead, SyntaxSpan, SyntaxTree}
+use address.{DocsAddress}
+use page.{DocsRun}
+use places.{led_to}
+
+/// What stands after a name that is a seat's or a field's, and no type's.
+const NAMES: string = ":"
+
+/// What a reader of the file `at` is led to by the names it writes.
+export type DocsReader = { at: AvraPackageFile, surface: AvraSurface }
+
+/// What a fn takes, a seat each, and what it answers.
+export type DocsSeats = { takes: List<List<DocsRun>>, answers: List<DocsRun>? }
+
+/// A word of a text: where it stands.
+type DocsWord = { span: SyntaxSpan, text: string }
+
+/// Each word of `tree`, in order.
+fn words_of(tree: SyntaxTree) -> List<DocsWord> {
+    [DocsWord { span: s!, text: tree.text.substring(s!.from, s!.to) } for e in 0..tree.count() if tree.rule_of(e) == null for s in [tree.span_of(e)] if s != null]
+}
+
+impl DocsReader {
+    static fn of(at: AvraPackageFile) -> DocsReader { DocsReader { at: at, surface: AvraPackage { name: at.package }.written_placed(at.file) } }
+
+    /// The page of the type the word `word` names here; none where it names none.
+    fn leads(word: string) -> DocsAddress? {
+        let head = self.surface.head(word)
+        let home = avra_home_of(head)
+        if home == null { return led_to(PRELUDE, "", word, true) }
+        led_to(home!.package, home!.dir.replace("/", "."), called(head, word), true)
+    }
+
+    /// `text` as this file writes it.
+    fn runs(text: string) -> List<DocsRun> {
+        let words = words_of(parsed(text))
+        let links = [DocsLink { span: w.span, to: to! } for i, w in words if words.get(i + 1)?.text != NAMES for to in [self.leads(w.text)] if to != null]
+        linked(text, links)
+    }
+
+    /// The seats and the answer of the fn written `signature`; neither where it is no fn.
+    fn seats(signature: string) -> DocsSeats {
+        let f = statements(parsed("${signature} {}")).first()?.decl()?.fn_()
+        if f == null { return DocsSeats { takes: [], answers: null } }
+        let answer = f!.ty()
+        DocsSeats {
+            takes: f!.param().map((p) -> self.runs(node_text(p.tree, p.at))),
+            answers: if answer == null { null } else { self.runs(node_text(answer!.tree, answer!.at)) },
+        }
+    }
+}
+
+/// A place of a text that leads to a page.
+type DocsLink = { span: SyntaxSpan, to: DocsAddress }
+
+/// `text`, each of `links` in it a run of its own.
+fn linked(text: string, links: List<DocsLink>) -> List<DocsRun> {
+    mut out: List<DocsRun> = []
+    mut at = 0
+    for l in links {
+        out.push(DocsRun { text: text.substring(at, l.span.from), code: true })
+        out.push(DocsRun { text: text.substring(l.span.from, l.span.to), code: true, to: l.to })
+        at = l.span.to
+    }
+    out.push(DocsRun { text: text.substring(at, text.length), code: true })
+    out.filter(it.text != "")
+}
+
+/// What the thing `head` names is called where it is declared, `word` where it is the language's own.
+fn called(head: SyntaxHead, word: string) -> string { match head { .Named(name, _) -> name, _ -> word } }

@@ -1,0 +1,225 @@
+// The pages a std makes: where each stands, where the types a signature writes lead, what two names of one address become, and what
+// an edit moves.
+use @std.avra.homes.{PRELUDE}
+use @std.avra.package.{AvraPackage, AvraSources}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineEntry, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use address.{std_address}
+use covered.{DocsCovered, parted}
+use filed.{page_file}
+use gathered.{DocsAsked, docs_page}
+use page.{DocsEntry, DocsExample, DocsName, DocsPage, DocsPart, DocsRun}
+use places.{DocsShelf, page_keys}
+use prose.{parts_of}
+
+const SHOP: string = "//! What a shop sells.\nuse two.k.{Kind}\n\n/// A thing for sale. It has a price.\nexport type Item = { price: int, kind: Kind }\n\nimpl Item {\n    /// Cheaper by `by`.\n    fn lowered(by: int) -> Item { self }\n}\n\n/// Sells it.\n///\n/// ```avra answers 1\n/// println(\"1\")\n/// ```\nexport fn sold(item: Item, others: List<Item>) -> Item? { item }\n\nexport fn item() {}\n\nexport fn shop() {}\n\nfn kept() {}\n"
+
+/// Each package there is, its files by their paths.
+const WORLD: Map<string, Map<string, string>> = {
+    PRELUDE: {
+        "avra.toml": "[package]\nname = \"@std/prelude\"\n",
+        "src/prelude.av": "/// Prints `s`.\nexport fn println(s: string) {}\n",
+        "verbs/List.av": "//! Many of one type, in order.\n\n/// Each `x` once.\nfn distinct<T>(xs: List<T>) -> List<T> { xs }\n",
+    },
+    "@std.shop": {
+        "avra.toml": "[package]\nname = \"@std/shop\"\ndescription = \"A shop\"\n",
+        "src/shop.av": SHOP,
+        "src/one/k.av": "export type Kind = { a: int }\n\nexport fn first(k: Kind) {}\n",
+        "src/two/k.av": "export type Kind = { b: int }\n",
+    },
+    "@std.ir": {
+        "avra.toml": "[package]\nname = \"@std/ir\"\n",
+        "src/rule.av": "export type Rule = { of: string }\n",
+    },
+    "@std.loose": {"avra.toml": "[package]\nname = \"loose\"\n", "src/l.av": "export fn l() {}\n"},
+}
+
+/// What `asked` answers of `WORLD`, in an engine of its own.
+fn over_world<T>(asked: fn() -> T) -> T {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.listed(
+        EnginePlace.Above(PRELUDE, 1).at(""),
+        ["std-prelude", "std-shop", "std-ir", "std-loose"].map(
+            (d) -> EngineEntry { name: d, dir: true },
+        ),
+    )
+    for name, files in WORLD {
+        for path, text in files { ctx.engine.buffered(EnginePlace.Package(name).at(path), text) }
+        AvraPackage { name: name }.list(
+            AvraSources {
+                root: "src",
+                paths: files.keys().filter(it.starts_with("src/")),
+                verbs: files.keys().filter(it.starts_with("verbs/")),
+            },
+        )
+    }
+    asked()
+}
+
+/// The page of `words` of the shop.
+fn shop_page(words: List<string>) -> DocsPage { docs_page(DocsAsked.Std("@std.shop", std_address("@std.shop", words).key())) }
+
+/// The names the page `p` tells of.
+fn names(p: DocsPage) -> List<DocsName> { p.entries.filter_map((e) -> match e { .Name(n) -> n, .Listing(_) or .Error(_) -> null }) }
+
+/// Where each run that leads somewhere leads.
+fn led(runs: List<DocsRun>) -> string { [("${r.text}=${r.to!.text()}") for r in runs if r.to != null].join(" ") }
+
+spec "a std's pages" {
+    then "stand for its packages, modules, files and names, and for no package that calls itself another" {
+        over_world(
+            () -> same(
+                "${DocsShelf.standing().std.join(" ")}; ${DocsShelf.standing().compilers.join(" ")}; ${page_keys("@std.shop").join(" ")}",
+                "@std.prelude @std.shop; @std.ir; /std/shop /std/shop/one /std/shop/two /std/shop/shop /std/shop/one/k /std/shop/two/k /std/shop/item /std/shop/sold /std/shop/one/kind /std/shop/one/first /std/shop/two/kind",
+            ),
+        )
+    }
+    then "hold at one address each name that differs by the size of a letter, and a file beside the name it is called by" {
+        over_world(
+            () -> all_of(
+                [
+                    same(names(shop_page(["item"])).map(it.name).join(" "), "Item item"),
+                    same(shop_page(["item"]).address.text(), "/std/shop/Item"),
+                    same("${shop_page(["shop"]).entries.length}", "2"),
+                ],
+            ),
+        )
+    }
+}
+
+spec "a signature" {
+    then "leads each type it writes to that type's page, by its part where the page holds another" {
+        over_world(
+            () -> same(
+                names(shop_page(["sold"]))
+                    .map((n) -> "${n.takes.map(led).join("; ")} -> ${led(n.answers!)}")
+                    .join(""),
+                "Item=/std/shop/Item#Item; List=/std/prelude/List Item=/std/shop/Item#Item -> Item=/std/shop/Item#Item",
+            ),
+        )
+    }
+    then "leads two types of one name each to its own" {
+        over_world(
+            () -> all_of(
+                [
+                    same(
+                        names(shop_page(["one", "first"])).map((n) -> led(n.written)).join(""),
+                        "Kind=/std/shop/one/Kind",
+                    ),
+                    same(
+                        names(shop_page(["Item"]))
+                            .flat_map(it.members)
+                            .map((m) -> led(m.written))
+                            .join("|"),
+                        "|Kind=/std/shop/two/Kind",
+                    ),
+                ],
+            ),
+        )
+    }
+    then "reads as it is written" {
+        over_world(
+            () -> same(
+                names(shop_page(["sold"])).map(it.written.map(it.text).join("")).join(""),
+                "fn sold(item: Item, others: List<Item>) -> Item?",
+            ),
+        )
+    }
+}
+
+spec "a doc" {
+    then "is read as its headings, words, points, lines and programs" {
+        same(
+            parts_of(
+                [
+                    "One `two`",
+                    "three.",
+                    "",
+                    "## Four",
+                    "- five",
+                    "  six",
+                    "- seven",
+                    "",
+                    "    eight",
+                    "",
+                    "```avra refuses names.x",
+                    "",
+                    "## nine",
+                    "```",
+                    "```",
+                    "ten",
+                    "```",
+                ],
+            )
+                .map(part_said)
+                .join("|"),
+            "One [two] three.|# Four|* five six* seven|    eight|refuses names.x:\n## nine|    ten",
+        )
+    }
+}
+
+fn said(runs: List<DocsRun>) -> string { runs.map((r) -> if r.code { "[${r.text}]" } else { r.text }).join("") }
+
+fn part_said(p: DocsPart) -> string {
+    match p {
+        .Heading(r) -> "# ${said(r)}",
+        .Words(r) -> said(r),
+        .Points(ps) -> ps.map("* ${said(it)}").join(""),
+        .Lines(ls) -> ls.map("    ${it}").join("\n"),
+        .Program(e) -> "${held_said(e)}:${e.text}",
+    }
+}
+
+fn held_said(e: DocsExample) -> string {
+    match e.held {
+        .Builds -> "builds",
+        .Answers(t) -> "answers ${t}",
+        .Refuses(k) -> "refuses ${k}",
+        .Unsaid(w) -> "unsaid ${w}",
+    }
+}
+
+spec "what the pages cover" {
+    then "names each that has no doc, and each no program shows" {
+        over_world(
+            () -> {
+                let c = DocsCovered.of([shop_page(["item"]), shop_page(["sold"])])
+                same(
+                    "${c.told()}: ${c.owed().join(", ")}",
+                    "3 names, 1 examples; 1 names with no doc, 2 with no example: /std/shop/Item no example, /std/shop/Item#item no doc, /std/shop/Item#item no example",
+                )
+            },
+        )
+    }
+    then "parts from a book by what it does not hold, and by what is paid" {
+        same(
+            parted(["a", "b"], ["b", "c"]).join("; "),
+            "owed anew: c; paid, so struck from the book: a",
+        )
+    }
+}
+
+spec "an edit" {
+    then "of one name's doc moves that name's file and the two that list it" {
+        over_world(
+            () -> {
+                let told = () -> page_keys("@std.shop").map(
+                    (k) -> page_file(DocsAsked.Std("@std.shop", k)),
+                )
+                let before = told()
+                ctx.engine.buffered(
+                    EnginePlace.Package("@std.shop").at("src/shop.av"),
+                    SHOP.replace("Sells it.", "Sells one."),
+                )
+                let after = told()
+                same(
+                    [p.path for i, p in after if p != before[i]].join(" "),
+                    "std/shop/index.html std/shop/shop/index.html std/shop/sold/index.html",
+                )
+            },
+        )
+    }
+}

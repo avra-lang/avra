@@ -1,0 +1,150 @@
+//! EACH PROGRAM A REFUSAL'S PAGE SHOWS, LAID AND TRIED: the one that breaks the law, in each shape it is met in, and the same mended. What the
+//! page says the compiler says is what it said here. A few witnesses stand only where a spec of the compiler makes up what the world
+//! answers, and a few the compiler takes otherwise than its page says: such a page shows the program and claims nothing of it, and the book
+//! owes it.
+use @std.avra.features.manifest.read.{manifest_read}
+use @std.avra.features.manifest.shape.{MANIFEST, PROGRAM_ENTRY}
+use @std.avra.package.{AvraPackage, SOURCES}
+use @std.avra.package_names.{AvraPackageName, spelled_by_manifest, spelled_by_use}
+use @std.avra.shown_laid.{text_stood}
+use @std.avra.voices.{AvraVoiceRow}
+use @std.io.{make_dirs}
+use @std.path.{dir_of, joined_path}
+use address.{error_address}
+use page.{DocsBroken, DocsHeld}
+use trials.{DocsTrial, DocsVerdicts}
+
+/// A shape a mistake is met in, to try: what its page shows, and where each program of it is laid; no trial where it cannot be.
+type DocsShape = { shows: DocsBroken, broken: DocsTrial?, mended: DocsTrial? }
+
+/// The programs of the page of `row`.
+export type DocsErrorLaid = { row: AvraVoiceRow, shapes: List<DocsShape> }
+
+/// What the programs of a page came to: what it shows of them, and what the book owes of it.
+export type DocsErrorTried = { shows: List<DocsBroken>, owed: List<string> }
+
+/// What the book says of a shape that is not what its page says.
+const UNTRIED: string = "a program nobody can try"
+const UNREFUSED: string = "a program refused otherwise"
+const UNMENDED: string = "a mended program that is refused"
+
+/// The package a witness is, where its row names no other.
+const WITNESS: string = "p"
+
+impl DocsErrorLaid {
+    /// Each program laid.
+    fn trials() -> List<DocsTrial> { self.shapes.flat_map((s) -> [t! for t in [s.broken, s.mended] if t != null]) }
+
+    /// What `said`, which holds what the compiler says of each, makes of the page.
+    fn tried(said: DocsVerdicts) -> DocsErrorTried {
+        let at = error_address(self.row).text()
+        DocsErrorTried {
+            shows: self.shapes.map(
+                (s) -> s.shows with { said: if s.broken != null && said.fault(s.broken!) == null { said.words(s.broken!) } else { null }, mended: if s.mended != null && said.fault(s.mended!) == null { s.shows.mended } else { null } },
+            ),
+            owed: self.shapes.flat_map((s) -> shape_owed(s, said)).distinct().map("${at} ${it}"),
+        }
+    }
+}
+
+/// What is owed of the shape `s`.
+fn shape_owed(s: DocsShape, said: DocsVerdicts) -> List<string> {
+    let broken = when {
+        s.broken == null -> [UNTRIED]
+        said.fault(s.broken!) != null -> [UNREFUSED]
+        _ -> []
+    }
+    broken.concat(if s.mended != null && said.fault(s.mended!) != null { [UNMENDED] } else { [] })
+}
+
+/// The programs of the page of `v` laid under `under`, in the order it shows them: its witness, then each other shape.
+export fn error_laid(v: AvraVoiceRow, under: string) -> DocsErrorLaid {
+    let own = DocsBroken {
+        says: "",
+        kind: v.kind.word,
+        broken: v.witness,
+        said: null,
+        mended: v.mending(),
+    }
+    let others = v.shapes.map(
+        (s) -> DocsBroken {
+            says: s.says,
+            kind: s.kind.word,
+            broken: s.broken,
+            said: null,
+            mended: s.mended,
+        },
+    )
+    DocsErrorLaid { row: v, shapes: [shape_laid(v, b, i, under) for i, b in [own, ..others]] }
+}
+
+/// The shape `b`, the `i`th of the page of `v`, laid.
+fn shape_laid(v: AvraVoiceRow, b: DocsBroken, i: int, under: string) -> DocsShape {
+    if !stands_alone(v) { return DocsShape { shows: b, broken: null, mended: null } }
+    DocsShape {
+        shows: b,
+        broken: trial(v, b.broken, "broken${i}", DocsHeld.Refuses(b.kind), under),
+        mended: if b.mended == null { null } else { trial(v, b.mended!, "mended${i}", DocsHeld.Builds, under) },
+    }
+}
+
+fn trial(v: AvraVoiceRow, text: string, which: string, held: DocsHeld, under: string) -> DocsTrial? {
+    let own = "${v.kind.word.replace(".", "_")}_${which}"
+    let dir? = witness_laid(v, text, own, under) else { return null }
+    DocsTrial { shown: "${error_address(v).text()} ${which}", name: named(v, own), dir: dir, held: held }
+}
+
+/// Whether the witness of `v` stands as it is written: no answer a spec of the compiler makes up stands in it.
+fn stands_alone(v: AvraVoiceRow) -> bool {
+    v.witness_states.is_empty() &&
+        v.witness_made == "" &&
+        v.witness_refused == "" &&
+        v.witness_unbuilt.is_empty() &&
+        v.witness_stopped.is_empty() &&
+        v.witness_overran == "" &&
+        v.witness_worldly.is_empty() &&
+        v.witness_unlinked.is_empty() &&
+        v.witness_untold == null &&
+        v.witness_on == null
+}
+
+/// What the package of a witness of `v` laid as `own` is called, as a `use` spells it.
+fn named(v: AvraVoiceRow, own: string) -> AvraPackageName { if v.witness_package == WITNESS { "@witness.${own}" } else { v.witness_package } }
+
+/// The program `text`, in the place of the witness of `v`, laid as the package `own` under `under`, and the packages beside it as its manifest
+/// says; the directory it lies in, none where it cannot be written.
+fn witness_laid(v: AvraVoiceRow, text: string, own: string, under: string) -> string? {
+    let root = joined_path(joined_path(under, own), WITNESS)
+    let beside = v.witness_beside.filter(!carried(it.key))
+    let rows = ["\"${spelled_by_manifest(n)}\" = { path = \"../${dir_named(n)}\" }\n" for n in beside.keys()]
+        .join("")
+    mut files: Map<string, string> = {}
+    files.set(
+        MANIFEST,
+        "${manifest_named(spelled_by_manifest(named(v, own)))}\n[dependencies]\n${rows}",
+    )
+    for path, t in v.witness_files { files.set(path, t) }
+    files.set(if v.witness_entry == "" { PROGRAM_ENTRY } else { v.witness_entry }, text)
+    for n, t in beside {
+        files.set("../${dir_named(n)}/${MANIFEST}", manifest_named(spelled_by_manifest(n)))
+        files.set("../${dir_named(n)}/${SOURCES}/lib.av", t)
+    }
+    for d in manifest_read(files.get(MANIFEST)!).dependencies() {
+        let t = v.witness_manifests.get(spelled_by_use(d.name))
+        if t != null && d.path != null { files.set("${d.path!}/${MANIFEST}", t!) }
+    }
+    for path, t in files {
+        let at = joined_path(root, path)
+        let _ = make_dirs(dir_of(at)) catch { return null }
+        if !text_stood(at, t) { return null }
+    }
+    root
+}
+
+fn manifest_named(name: string) -> string { "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n" }
+
+/// The directory a package beside a witness lies in.
+fn dir_named(package: AvraPackageName) -> string { package.split(".").last()! }
+
+/// Whether std carries the package `name`, so a program reads that one and no stand-in.
+fn carried(name: AvraPackageName) -> bool { !AvraPackage { name: name }.docs_files().is_empty() }

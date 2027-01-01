@@ -1,0 +1,115 @@
+//! WHAT STANDS AT EACH ADDRESS: of a package, itself, its modules, its files and the names it offers, each found by its page's key.
+//!
+//! COST: a package's places are read off the docs of its files, once; a link asks one key.
+use @std.avra.features.declarations.docs_found.{AvraDocsLooked, GUIDE, docs_in}
+use @std.avra.features.declarations.documented.{AvraDocumented}
+use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
+use @std.avra.features.manifest.shape.{AvraManifestRead}
+use @std.avra.items.{AvraPackageFile, AvraSourceFile}
+use @std.avra.package.{AvraPackage}
+use @std.avra.package_names.{AvraPackageName, spelled_by_use}
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_key, question, whole}
+use @std.path.{stem_of}
+use @std.text.{text_before}
+use address.{DocsAddress, DocsKey, std_address}
+
+/// What stands somewhere: a package, a directory of its files, a file, or a name a file declares and whether a type is written by it.
+@Encoded
+export enum DocsPlaced {
+    Package
+    Module(path: string)
+    File(file: AvraSourceFile)
+    Name(file: AvraSourceFile, name: string, typed: bool)
+}
+
+/// Something, and where it stands.
+@Encoded
+export type DocsPlace = { address: DocsAddress, placed: DocsPlaced }
+
+/// The packages a program is written with, and those the compilers are made of, in the order a reader is told of them.
+export type DocsShelf = { std: List<AvraPackageName>, compilers: List<AvraPackageName> }
+
+impl DocsShelf {
+    /// Each package std carries: one that lies there under another name is no package of std.
+    static fn standing() -> DocsShelf {
+        DocsShelf {
+            std: AvraDocsLooked
+                .Std
+                .packages()
+                .filter((p) -> p != GUIDE && named_so(p))
+                .sorted_by(text_before),
+            compilers: AvraDocsLooked.Compilers.packages().filter(named_so).sorted_by(text_before),
+        }
+    }
+
+    fn all() -> List<AvraPackageName> { self.std.concat(self.compilers) }
+}
+
+/// Whether the package placed as `p` calls itself so.
+fn named_so(p: AvraPackageName) -> bool {
+    let own? = AvraPackage { name: p }.manifest().text(AvraManifestRead.PackageName) else { return false }
+    spelled_by_use(own) == p
+}
+
+/// What the file `at` offers every package.
+export fn offered_in(at: AvraPackageFile) -> List<AvraDocumented> { docs_in(at).declared.filter(it.offered()) }
+
+/// The files of the package `package` that offer something.
+export fn files_offering(package: AvraPackageName) -> List<AvraPackageFile> {
+    AvraPackage { name: package }
+        .docs_files()
+        .map((f) -> AvraPackageFile { package: package, file: f })
+        .filter((at) -> !offered_in(at).is_empty())
+}
+
+/// The module the file `at` stands in, as a `use` spells it: nothing where that is its package's root.
+export fn module_at(at: AvraPackageFile) -> string { AvraPackage { name: at.package }.module_home(at.file).join(".") }
+
+/// Where the page of the file `at` stands.
+export fn file_address(at: AvraPackageFile) -> DocsAddress { std_address(at.package, [..module_at(at).split("."), stem_of(at.file.path())]) }
+
+/// Where the page of the name `name` of the module `module` of `package` stands, where nothing else has that page.
+fn name_address(package: AvraPackageName, module: string, name: string) -> DocsAddress { std_address(package, [..module.split("."), name]) }
+
+/// Each place of the package `package`, by the key of the page that tells of it: a page that tells of several stands where the first does.
+@question
+@by_key
+@whole("each page there is, is one of its keys")
+fn docs_placed(package: AvraPackageName) -> Map<DocsKey, List<DocsPlace>> {
+    let files = files_offering(package)
+    let modules = files.map(module_at).filter(it != "").distinct()
+    [DocsPlace { address: std_address(package, []), placed: DocsPlaced.Package }]
+        .concat(
+            [DocsPlace { address: std_address(package, m.split(".")), placed: DocsPlaced.Module(m) } for m in modules],
+        )
+        .concat([DocsPlace { address: file_address(f), placed: DocsPlaced.File(f.file) } for f in files])
+        .concat(
+            [DocsPlace {
+                address: name_address(package, d.module, d.name),
+                placed: DocsPlaced.Name(f.file, d.name, d.kind.names_type()),
+            } for f in files for d in offered_in(f)],
+        )
+        .distinct()
+        .grouped_by(it.address.key())
+}
+
+/// The key of each page of the package `package`.
+export fn page_keys(package: AvraPackageName) -> List<DocsKey> { docs_placed_whole(package).keys() }
+
+/// What the page of the key `key` of the package `package` tells of; none where there is no such page.
+export fn places_at(package: AvraPackageName, key: DocsKey) -> List<DocsPlace>? { docs_placed_at(package, key) }
+
+/// Where a link to the name `name` of the module `module` of `package` leads, a type's alone where `typed`: to the part of its page that
+/// tells of it where the page tells of more; none where no page does.
+export fn led_to(package: AvraPackageName, module: string, name: string, typed: bool) -> DocsAddress? {
+    let places? = places_at(package, name_address(package, module, name).key()) else { return null }
+    let told = places.any(
+        (p) -> match p.placed {
+            .Name(_, n, t) -> n == name && (t || !typed),
+            .Package or .Module(_) or .File(_) -> false,
+        },
+    )
+    if !told { return null }
+    if places.length == 1 { places[0].address } else { places[0].address.at_part(name) }
+}

@@ -1,0 +1,131 @@
+//! WHAT A DOC SAYS, READ INTO PARTS: a heading, words, a list, lines set apart, and the programs it shows, each by what its fence
+//! holds it to.
+use @std.avra.features.declarations.shown.{AvraShownOutcome, OPENS, outcome_of}
+use page.{DocsExample, DocsHeld, DocsOrigin, DocsPart, DocsRun}
+
+/// What begins and ends lines set apart.
+const FENCE: string = "```"
+
+/// What a heading begins with, and a point of a list.
+const HEADING: string = "## "
+const POINT: string = "- "
+
+/// What a line of code with no fence begins with.
+const INDENTED: string = "    "
+
+/// What stands on each side of a word of code.
+const CODE: string = "`"
+
+/// Lines of a doc that are read alike.
+enum DocsSaid {
+    None
+    Words(lines: List<string>)
+    Points(points: List<string>)
+    Fenced(opened: string, lines: List<string>)
+    Indented(lines: List<string>)
+}
+
+impl DocsSaid {
+    /// The part these lines are; none where there are none.
+    fn part() -> List<DocsPart> {
+        match self {
+            .None -> [],
+            .Words(lines) -> [DocsPart.Words(runs(lines.join(" ")))],
+            .Points(points) -> [DocsPart.Points(points.map(runs))],
+            .Indented(lines) -> [DocsPart.Lines(lines)],
+            .Fenced(opened, lines) -> {
+                let said = opened.strip_prefix(OPENS)
+                if said == null { return [DocsPart.Lines(lines)] }
+                [
+                    DocsPart.Program(
+                        DocsExample {
+                            text: lines.join("\n"),
+                            held: held_to(outcome_of(said!)),
+                            origin: DocsOrigin.Doc,
+                        },
+                    ),
+                ]
+            },
+        }
+    }
+
+    /// Whether `line` goes on with these lines, and they with it.
+    fn with_line(line: string) -> DocsSaid? {
+        match self {
+            .None -> null,
+            .Fenced(opened, lines) -> DocsSaid.Fenced(opened, lines.concat([line])),
+            .Indented(lines) -> if line.starts_with(INDENTED) { DocsSaid.Indented(lines.concat([line.substring(INDENTED.length, line.length)])) } else { null },
+            .Points(points) -> when {
+                line.starts_with(POINT) -> DocsSaid.Points(
+                    points.concat([line.substring(POINT.length, line.length)]),
+                )
+                line.starts_with(" ") -> DocsSaid.Points(
+                    [..points.take(points.length - 1), "${points.last()!} ${line.trim()}"],
+                )
+                _ -> null
+            },
+            .Words(lines) -> if line.starts_with(POINT) { null } else { DocsSaid.Words(lines.concat([line.trim()])) },
+        }
+    }
+
+    /// Whether the line `line` ends these, being the fence they opened with.
+    fn closed_by(line: string) -> bool {
+        match self {
+            .Fenced(_, _) -> line == FENCE,
+            .None or .Words(_) or .Points(_) or .Indented(_) -> false,
+        }
+    }
+
+    /// Whether these are lines a blank one, a heading or a fence stands among.
+    fn fenced() -> bool { self is .Fenced }
+}
+
+/// What `line` begins, where it goes on with nothing.
+fn begun_by(line: string) -> DocsSaid {
+    when {
+        line.starts_with(FENCE) -> DocsSaid.Fenced(line, [])
+        line.starts_with(POINT) -> DocsSaid.Points([line.substring(POINT.length, line.length)])
+        line.starts_with(INDENTED) -> DocsSaid.Indented(
+            [line.substring(INDENTED.length, line.length)],
+        )
+        _ -> DocsSaid.Words([line.trim()])
+    }
+}
+
+/// The parts of the doc `doc`.
+export fn parts_of(doc: List<string>) -> List<DocsPart> {
+    mut out: List<DocsPart> = []
+    mut open = DocsSaid.None
+    for line in doc {
+        if open.closed_by(line) || !open.fenced() && line.trim() == "" {
+            out = out.concat(open.part())
+            open = DocsSaid.None
+            continue
+        }
+        let heading = if open.fenced() { null } else { line.strip_prefix(HEADING) }
+        if heading != null {
+            out = out.concat(open.part()).concat([DocsPart.Heading(runs(heading!))])
+            open = DocsSaid.None
+            continue
+        }
+        let on = if line.starts_with(FENCE) && !open.fenced() { null } else { open.with_line(line) }
+        if on == null { out = out.concat(open.part()) }
+        open = on ?? begun_by(line)
+    }
+    out.concat(open.part())
+}
+
+/// The words of `text`, those between two marks of code as code.
+export fn runs(text: string) -> List<DocsRun> {
+    [DocsRun { text: t, code: i % 2 == 1 } for i, t in text.split(CODE) if t != ""]
+}
+
+/// What a program whose doc says `outcome` is held to.
+export fn held_to(outcome: AvraShownOutcome) -> DocsHeld {
+    match outcome {
+        .Builds -> DocsHeld.Builds,
+        .Answers(text) -> DocsHeld.Answers(text),
+        .Refuses(kind) -> DocsHeld.Refuses(kind),
+        .Unsaid(words) -> DocsHeld.Unsaid(words),
+    }
+}

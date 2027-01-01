@@ -14,7 +14,7 @@ use @std.avra.items.{AvraSpan}
 use @std.avra.features.quotes.lint_findings.{AvraLintPlaced, AvraPackage as LintingPackage}
 use @std.avra.features.quotes.lint_sites.{AvraPackage as SitedPackage}
 use @std.avra.features.quotes.lints.{LINTS}
-use @std.avra.package.{AvraPackage, SOURCES, VERBS}
+use @std.avra.package.{AvraPackage, AvraPlacedSaid, SOURCES, VERBS}
 use @std.engine.apart.{apart}
 use @std.engine.deal.{EngineDeal}
 use @std.engine.engine.{EngineDefinition, in_force}
@@ -25,6 +25,7 @@ use asked.{lone_placed, manifest_home, stands_nowhere, told_at}
 use runtime_fit.{runtime_fitting}
 use work.{BEAT_MS, BETWEEN_TWO, absolute, floor_placed, kept_then_laid, kept_wrong, std_floor}
 use @std.io.{exists, is_dir, is_file, list_dir, read_text, write_text}
+use @std.json.{Json, field, to_text}
 use @std.path.{dir_of, joined_path}
 use @std.process.spent.{spent_by_now}
 use @std.time.{now_ms}
@@ -37,6 +38,10 @@ use meant.{held_to_words}
 /// last of the package wherever it stands. A graph kept as `check` may be laid from questions no check asks, and none takes it up:
 /// nobody keeps it any more, so the store lets it go.
 export const CHECKED: string = "checked"
+
+/// What a check says of one thing, as a tool reads it: the package it is of, by the directory it lies in, or the lone file; whether
+/// it is `refused`, `warned` or `linted`; the word of its kind, where it has one; and what a person is told.
+export type CheckSaid = { root: string, weight: string, kind: string?, text: string }
 
 /// What a check found: each refusal as told, how many more were meant, each package's own `refuses` holding their words,
 /// each warning as told, which refuses nothing, how many packages and files it judged and how many of those read
@@ -59,9 +64,32 @@ export type CheckReport = {
     times: List<string> = [],
     /// The first kind it refused by, where a refusal has one.
     kind: string? = null,
+    /// All it says, as a tool reads it.
+    rows: List<CheckSaid> = [],
 }
 
 impl CheckReport {
+    /// All it says, as JSON: how many packages and files it judged, and a row for each thing said, a package at a time.
+    fn json() -> string {
+        let rows = [Json.Obj(
+            [
+                field("root", Json.Str(r.root)),
+                field("weight", Json.Str(r.weight)),
+                field("kind", if r.kind == null { Json.Null } else { Json.Str(r.kind!) }),
+                field("text", Json.Str(r.text)),
+            ],
+        ) for r in self.rows]
+        to_text(
+            Json.Obj(
+                [
+                    field("packages", Json.Int(self.packages)),
+                    field("files", Json.Int(self.files)),
+                    field("said", Json.Arr(rows)),
+                ],
+            ),
+        )
+    }
+
     /// This report as one line.
     fn summary() -> string {
         "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused${if self.meant == 0 { "" } else { ", ${self.meant} refused as meant" }}${if self.warned.is_empty() { "" } else { ", ${self.warned.length} warned" }}${if self.linted.is_empty() { "" } else { ", ${self.linted.length} linted" }} — ${self.ms} ms, ${self.worked} worked"
@@ -112,10 +140,11 @@ fn offered(root: string, found: List<AvraLintPlaced>) -> List<CheckOffer> {
 
 /// What one package came to.
 type CheckedPackage = {
+    root: string,
     said: List<AvraTold>,
     meant: int = 0,
-    warned: List<string>,
-    linted: List<string>,
+    warned: List<AvraTold>,
+    linted: List<AvraTold>,
     offered: List<CheckOffer>,
     /// Why some of the lints every check asks is asked of nothing.
     unasked: List<string>,
@@ -125,6 +154,21 @@ type CheckedPackage = {
     wrong: List<string>,
     /// What its parts took, where that is asked.
     times: string? = null,
+}
+
+impl CheckedPackage {
+    /// All that is said of it, whole by itself: what another package's said already is said again.
+    fn rows() -> List<CheckSaid> {
+        let lines = told_once(self.said)
+        self
+            .unasked
+            .map((t) -> self.row("refused", null, t))
+            .concat([self.row("refused", s.kind, lines[i]) for i, s in self.said])
+            .concat(self.warned.map((s) -> self.row("warned", s.kind, s.text)))
+            .concat(self.linted.map((s) -> self.row("linted", s.kind, s.text)))
+    }
+
+    fn row(weight: string, kind: string?, text: string) -> CheckSaid { CheckSaid { root: self.root, weight: weight, kind: kind, text: text } }
 }
 
 /// What `checked` answers of the package at `root`, and where `timed` what its parts took.
@@ -220,8 +264,8 @@ export fn checked_at(
     CheckReport {
         said: each.flat_map(it.unasked).distinct().concat(told_once(told)),
         meant: each.map(it.meant).sum(),
-        warned: each.flat_map(it.warned),
-        linted: each.flat_map(it.linted),
+        warned: each.flat_map(it.warned).map(it.text),
+        linted: each.flat_map(it.linted).map(it.text),
         offered: each.flat_map(it.offered),
         packages: roots.length,
         files: each.map(it.files).sum(),
@@ -231,6 +275,7 @@ export fn checked_at(
         wrong: each.flat_map(it.wrong),
         times: [e.times! for e in each if e.times != null],
         kind: first_kind(told),
+        rows: each.flat_map(it.rows()),
     }
 }
 
@@ -334,8 +379,8 @@ fn checked_lone(
     CheckReport {
         said: each.flat_map(it.unasked).distinct().concat(told_once(told)),
         meant: each.map(it.meant).sum(),
-        warned: each.flat_map(it.warned),
-        linted: each.flat_map(it.linted),
+        warned: each.flat_map(it.warned).map(it.text),
+        linted: each.flat_map(it.linted).map(it.text),
         offered: each.flat_map(it.offered),
         packages: 1,
         files: each.map(it.files).sum(),
@@ -344,6 +389,7 @@ fn checked_lone(
         worked: each.map(it.worked).sum(),
         wrong: each.flat_map(it.wrong),
         kind: first_kind(told),
+        rows: each.flat_map(it.rows()),
     }
 }
 
@@ -354,13 +400,14 @@ fn checked_lone_one(file: string, std: string) -> CheckedPackage {
     in_force().kept_places_left()
     let before = in_force().worked().length
     let said = p.checked().map((s) -> told_of(s, p))
-    let warned = p.warned_whole().concat(p.links_warned()).map(it.told())
+    let warned = p.warned_whole().concat(p.links_warned()).map(warning_told)
     let linted = p.linted()
     CheckedPackage {
+        root: file,
         unasked: AvraPackage { name: LINTS }.lints_unasked(),
         said: said,
         warned: warned,
-        linted: linted.map(it.told),
+        linted: linted.map(lint_told),
         offered: offered(dir_of(file), linted),
         files: p.listed().length,
         unbroken: p.unbroken(),
@@ -380,11 +427,12 @@ fn checked_one(root: string, std: string) -> CheckedPackage {
     in_force().kept_places_left()
     let before = in_force().worked().length
     let held = held_to_words(root, p, p.checked())
-    let warned = p.warned_whole().concat(p.links_warned()).map(it.told())
+    let warned = p.warned_whole().concat(p.links_warned()).map(warning_told)
     let found = p.linted()
     let standing = p.unowed(found)
     let refused = if p.lints_refuse() { standing.map((l) -> AvraTold { text: l.refusal().told, kind: l.kind() }) } else { [] }
     CheckedPackage {
+        root: root,
         unasked: AvraPackage { name: LINTS }.lints_unasked(),
         said: held
             .said
@@ -392,7 +440,7 @@ fn checked_one(root: string, std: string) -> CheckedPackage {
             .concat(p.manifest_placed(p.lints_paid(found)).map((s) -> told_of(s, p))),
         meant: held.meant,
         warned: warned,
-        linted: if refused.is_empty() { standing.map(it.told) } else { [] },
+        linted: if refused.is_empty() { standing.map(lint_told) } else { [] },
         offered: offered(root, standing),
         files: p.listed().length,
         unbroken: p.unbroken(),
@@ -400,6 +448,12 @@ fn checked_one(root: string, std: string) -> CheckedPackage {
         wrong: kept_answers_wrong(),
     }
 }
+
+/// The warning `s`, as it is told.
+fn warning_told(s: AvraPlacedSaid) -> AvraTold { AvraTold { text: s.told(), kind: s.voice.page() } }
+
+/// What the lint `l` found, as it is told.
+fn lint_told(l: AvraLintPlaced) -> AvraTold { AvraTold { text: l.told, kind: l.kind() } }
 
 /// Places the lints every check asks beside `p`, alone: a lint is read off its own file.
 fn lints_beside(p: AvraPackage, std: string) {

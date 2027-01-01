@@ -1,0 +1,64 @@
+// The search as a reader meets it: nothing fetched until a key, the nearest name first, and its own file read back as written.
+use @std.http_message.message.{Reply, Request}
+use @std.test.{all_of, same}
+use @std.time.{ms}
+use @std.ui.headless.{headless}
+use found.{Found, NAMES, meant, names_read, names_written}
+use search.{FIELD, search_page}
+
+const ALL: List<Found> = [
+    Found { name: "trimmed", at: "/std/text/trimmed", kind: "fn", says: "What trim leaves." },
+    Found { name: "string.trim", at: "/std/prelude/string", kind: "part", says: "Less its spaces." },
+    Found { name: "trim", at: "/std/other/trim", kind: "fn", says: "" },
+    Found {
+        name: "maps.key_type",
+        at: "/errors/maps.key_type",
+        kind: "error",
+        says: "A key is a type of key.",
+    },
+]
+
+/// The names `typed` means, in order.
+fn names(typed: string) -> string { meant(ALL, typed).map(it.name).join(" ") }
+
+spec "a search" {
+    then "finds the name itself first, then a part called so, then names that begin so" { same(names("Trim"), "trim string.trim trimmed") }
+    then "finds what holds every word, and nothing for none" { same("${names("key maps")}|${names("  ")}|${names("trim absent")}", "maps.key_type||") }
+    then "reads the file it writes, a line's own breaks made spaces" {
+        let odd = Found { name: "a", at: "/a", kind: "fn", says: "one\ntwo\tthree" }
+        same(
+            (names_read(names_written([odd, odd with { name: "b" }, ALL[2]])) ?? [])
+                .map("${it.name}${it.at}:${it.says}")
+                .join("|"),
+            "a/a:one two three|b/a:one two three|trim/std/other/trim:",
+        )
+    }
+}
+
+spec "the search page" {
+    then "fetches the names once, at the first key, and shows what they hold" {
+        let asked: Cell<List<string>> = Cell.new([])
+        let screen = headless(search_page)
+        screen.wired(
+            (r: Request) -> {
+                asked.set(asked.get().concat([r.url]))
+                .Ok(Reply { status: 200, body: names_written(ALL).bytes() })
+            },
+        )
+        let before = asked.get().length
+        screen.running(
+            () -> {
+                let _ = screen.fill(FIELD, "maps")
+                screen.advance(ms(5))
+                let _ = screen.fill(FIELD, "maps.key")
+                screen.advance(ms(5))
+            },
+        )
+        all_of(
+            [
+                same("${before} ${asked.get().join(" ")}", "0 ${NAMES}"),
+                same("${screen.text().contains("A key is a type of key.")}", "true"),
+            ],
+        )
+    }
+}

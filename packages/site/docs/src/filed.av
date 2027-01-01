@@ -1,0 +1,78 @@
+//! THE PAGES AS FILES: each in a directory of its address, so a plain host answers the address with no rule of its own. A file is written
+//! where its text moved and nowhere else, and one whose page is gone is taken away.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.io.{copy_file, read_bytes, remove, text_at, write_text}
+use @std.path.{joined_path}
+use address.{DocsAddress}
+use gathered.{DocsAsked, docs_page}
+use look.{document}
+
+/// The file that names each page written, beside them: what a later run takes away is read from it, never found by looking.
+const WRITTEN: string = "pages.txt"
+
+/// What a directory answers with.
+const INDEX: string = "index.html"
+
+/// A page as a file: where it stands under the directory of them all, and its text.
+@Encoded
+export type DocsFile = { path: string, text: string }
+
+/// A file that stands as another does: where it stands under the directory of them all, and the one it is as.
+export type DocsCopy = { path: string, from: string }
+
+/// What a run did: how many files there are, those written, those taken away, and those that could not be.
+export type DocsFiled = { files: int, written: List<string>, gone: List<string>, failed: List<string> }
+
+/// The file of the page `asked`.
+@question
+export fn page_file(asked: DocsAsked) -> DocsFile {
+    let p = docs_page(asked)
+    DocsFile { path: file_of(p.address), text: document(p) }
+}
+
+/// Where the file of the page at `address` stands.
+fn file_of(address: DocsAddress) -> string { [..address.path.split("/").filter(it != ""), INDEX].join("/") }
+
+/// `files` and `copies` standing in the directory `dir`, and no other an earlier run wrote there.
+export fn filed(files: List<DocsFile>, copies: List<DocsCopy>, dir: string) -> DocsFiled {
+    let all = files.map(it.path).concat(copies.map(it.path))
+    let moved = files.filter((f) -> text_at(joined_path(dir, f.path)) != f.text)
+    let apart = copies.filter((c) -> !alike(c.from, joined_path(dir, c.path)))
+    let failed = moved
+        .filter((f) -> !(write_text(joined_path(dir, f.path), f.text, makes_dirs: true) is .Ok))
+        .map(it.path)
+        .concat(
+            apart
+                .filter((c) -> !(copy_file(c.from, joined_path(dir, c.path), makes_dirs: true) is .Ok))
+                .map(it.path),
+        )
+    let gone = left_over(dir, all).filter((p) -> remove(joined_path(dir, p)) is .Ok)
+    let told = write_text(joined_path(dir, WRITTEN), all.map("${it}\n").join(""), makes_dirs: true) is .Ok
+    DocsFiled {
+        files: all.length,
+        written: moved.map(it.path).concat(apart.map(it.path)).filter((p) -> !failed.contains(p)),
+        gone: gone,
+        failed: failed.concat(if told { [] } else { [WRITTEN] }),
+    }
+}
+
+/// Whether the files at `a` and `b` hold the same octets; no where one is not there.
+fn alike(a: string, b: string) -> bool {
+    let first = read_bytes(a) catch { return false }
+    let second = read_bytes(b) catch { return false }
+    first == second
+}
+
+/// Each file an earlier run wrote in `dir` that is none of `written`, this one's. A line that leads out of `dir` names no file of it.
+fn left_over(dir: string, written: List<string>) -> List<string> {
+    let now = Set.of(written)
+    (text_at(joined_path(dir, WRITTEN)) ?? "")
+        .split("\n")
+        .filter(
+            (p) -> !p.is_empty() &&
+                !p.starts_with("/") &&
+                !p.split("/").contains("..") &&
+                !now.has(p),
+        )
+}

@@ -1,0 +1,188 @@
+//! WHAT A PAGE LOOKS LIKE, and all of it: a page's data drawn over `@std/ui`, as plainly as it goes, in the frame the search wears too.
+//! Another look is another file in the place of this one, and of that.
+use @site.search.frame.{framed, worn}
+use @std.ui.components.{code_block, column, heading, item, link, list, rich_text, text}
+use @std.ui.realize.html.{Page, page}
+use @std.ui.style.layout.{Layout}
+use @std.ui.style.style.{Style}
+use @std.ui.style.theme.{theme}
+use @std.ui.tree.url.{local}
+use @std.ui.tree.view.{View, tree_of}
+use address.{DocsAddress, HOME}
+use page.{
+    DocsBroken,
+    DocsEntry,
+    DocsError,
+    DocsExample,
+    DocsGiven,
+    DocsGroup,
+    DocsHeld,
+    DocsListing,
+    DocsMember,
+    DocsName,
+    DocsPage,
+    DocsPart,
+    DocsRow,
+    DocsRun,
+}
+
+/// The page `p` as a document any host serves: it runs nothing.
+export fn document(p: DocsPage) -> string {
+    ctx theme = worn()
+    page(
+        Page { title: if p.address == HOME { p.title } else { "${p.title} - Avra" } },
+        tree_of(screen(p)),
+    )
+}
+
+fn screen(p: DocsPage) -> dyn View { framed(p.entries.map(entry_drawn)) }
+
+fn entry_drawn(e: DocsEntry) -> dyn View {
+    match e {
+        .Listing(l) -> listing_drawn(l),
+        .Name(n) -> name_drawn(n),
+        .Error(r) -> error_drawn(r),
+    }
+}
+
+// ── Words, code and links ──
+
+fn to_page(name: string, to: DocsAddress) -> dyn View { link name { href: local(to.text()) } }
+
+fn run_drawn(r: DocsRun) -> dyn View {
+    if r.to != null { return to_page(r.text, r.to!) }
+    if r.code { text r.text { style: Style { face: .Mono } } } else { text r.text }
+}
+
+fn words(runs: List<DocsRun>) -> dyn View { rich_text { [run_drawn(r) for r in runs] } }
+
+/// The lines `lines` of code, under what they are.
+fn code(title: string, lines: List<List<DocsRun>>) -> dyn View { code_block title { [if l.is_empty() { text "" } else { words(l) } for l in lines] } }
+
+/// The lines of `text`, less a last that is empty, as code that leads nowhere.
+fn unled(text: string) -> List<List<DocsRun>> {
+    (text.strip_suffix("\n") ?? text)
+        .split("\n")
+        .map((l) -> if l == "" { [] } else { [DocsRun { text: l, code: true }] })
+}
+
+/// `runs` cut where a line ends.
+fn lines_of(runs: List<DocsRun>) -> List<List<DocsRun>> {
+    mut out: List<List<DocsRun>> = []
+    mut line: List<DocsRun> = []
+    for r in runs {
+        for i, t in r.text.split("\n") {
+            if i > 0 {
+                out.push(line)
+                line = []
+            }
+            if t != "" { line.push(r with { text: t }) }
+        }
+    }
+    out.push(line)
+    out
+}
+
+fn held_said(h: DocsHeld) -> string {
+    match h {
+        .Builds -> "Builds",
+        .Answers(t) -> "Prints ${t}",
+        .Refuses(kind) -> "Refused: ${kind}",
+        .Unsaid(said) -> said,
+    }
+}
+
+fn example_drawn(e: DocsExample) -> dyn View {
+    let uses = if e.uses.is_empty() { [] } else { unled(e.uses.join("\n")).concat([[]]) }
+    code(held_said(e.held), uses.concat(unled(e.text)))
+}
+
+fn part_drawn(p: DocsPart) -> dyn View {
+    match p {
+        .Heading(runs) -> heading runs.map(it.text).join("") { rank: 2 },
+        .Words(runs) -> words(runs),
+        .Points(points) -> list { [item { words(p) } for p in points] },
+        .Program(e) -> example_drawn(e),
+        .Lines(lines) -> code("Text", unled(lines.join("\n"))),
+    }
+}
+
+/// What a doc says, and nothing where it says nothing.
+fn said(doc: List<DocsPart>) -> List<dyn View> { doc.map(part_drawn) }
+
+/// The views `held` one under another.
+fn stacked(held: List<dyn View>) -> dyn View {
+    column {
+        layout: Layout { gap: .M }
+        [v for v in held]
+    }
+}
+
+/// `held` under the heading `title`; nothing where there is nothing.
+fn section(title: string, held: List<dyn View>) -> List<dyn View> {
+    if held.is_empty() { return [] }
+    let top: dyn View = heading title { rank: 2 }
+    [stacked([top].concat(held))]
+}
+
+// ── What a page tells of ──
+
+fn listing_drawn(l: DocsListing) -> dyn View {
+    let top: dyn View = heading l.name
+    stacked([top].concat(said(l.doc)).concat(l.groups.map(group_drawn)))
+}
+
+fn group_drawn(g: DocsGroup) -> dyn View {
+    column {
+        layout: Layout { gap: .S }
+        heading g.title { rank: 2 }
+        [to_page("All of ${g.title}", to!) for to in [g.to] if to != null]
+        [words(g.says) for _n in 0..1 if !g.says.is_empty()]
+        list { [item { row_drawn(r) } for r in g.rows] }
+    }
+}
+
+fn row_drawn(r: DocsRow) -> dyn View {
+    column {
+        to_page(r.name, r.to)
+        [words(r.says) for _n in 0..1 if !r.says.is_empty()]
+    }
+}
+
+fn name_drawn(n: DocsName) -> dyn View {
+    let top: List<dyn View> = [
+        heading n.name,
+        code(
+            n.kind,
+            [[DocsRun { text: b!, code: true }] for b in [n.brought] if b != null].concat(
+                lines_of(n.written),
+            ),
+        ),
+    ]
+    let shown = [example_drawn(e!) for e in [n.shown] if e != null]
+    let answers = [words(a!) for a in [n.answers] if a != null]
+    stacked(
+        top
+            .concat(said(n.doc))
+            .concat(section("Takes", n.takes.map(words)))
+            .concat(section("Answers", answers))
+            .concat(section("Example", shown))
+            .concat(section("Members", n.members.map(member_drawn)))
+            .concat(n.given.flat_map(given_drawn)),
+    )
+}
+
+fn member_drawn(m: DocsMember) -> dyn View { stacked([code(m.name, lines_of(m.written))].concat(said(m.doc))) }
+
+fn given_drawn(g: DocsGiven) -> List<dyn View> { section(g.contract ?? "Fns", g.fns.map(member_drawn)) }
+
+fn error_drawn(e: DocsError) -> dyn View {
+    let top: List<dyn View> = [heading e.kind, words(e.law), words(e.help)]
+    stacked(top.concat(e.broken.map(broken_drawn)))
+}
+
+fn broken_drawn(b: DocsBroken) -> dyn View {
+    let says = [words([DocsRun { text: b.says }]) for _n in 0..1 if b.says != ""]
+    let after = [code(title, unled(t!)) for title, t in {"The compiler says": b.said, "Mended": b.mended} if t != null]
+    stacked(says.concat([code("Refused: ${b.kind}", unled(b.broken))]).concat(after))
+}
