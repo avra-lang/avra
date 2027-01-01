@@ -1,0 +1,162 @@
+//! `components/combobox.av` — a field whose answers stand beneath it as what is looked for is typed, walked by the
+//! arrow keys while the keys stay in the field.
+//!
+//!     combobox "Search" {
+//!         value: query
+//!         choices: found(query)
+//!         on pick { id -> opened(id) }
+//!     }
+//!
+//! `choices` is what answers `value`: none at all (`null`) while the answers are not there yet, and an empty list
+//! where there are none. Both are said, to the eye and to a reader. The first choice is marked as the answers
+//! come; Up and Down move the mark, Enter takes what is marked, and Escape puts the answers away until Down, or
+//! more typed, brings them back.
+use @std.meta.{derive}
+use tree.node.{Offer}
+use tree.prim.{prim}
+use tree.view.{View}
+use tree.story.{story, case}
+use style.box.{Box}
+use style.layout.{Layout, around}
+use style.style.{Style}
+use components.{alert, column, key, text}
+
+/// An answer: what `pick` is told, what it is called, and a few words of it.
+export type Choice = { id: string, label: string, about: string = "" }
+
+/// A field and the answers to what is typed in it.
+export component combobox(label: string) {
+    initial: string = ""
+    state value: string = self.initial
+    choices: List<Choice>? = null
+    placeholder: string = ""
+    searching: string = "Searching"
+    nothing: string = "Nothing found"
+    state marked: int = 0
+    state away: bool = false
+    on pick(id: string)
+    on leave
+    let shown = if self.away || self.value == "" { [] } else { self.choices ?? [] }
+    let at = held(self.marked, shown.length)
+    column {
+        searched self.label {
+            value: self.value
+            placeholder: self.placeholder
+            offers: Offer { open: !shown.is_empty(), at: at }
+            on input { _t ->
+                self.marked = 0
+                self.away = false
+            }
+        }
+        if !shown.is_empty() {
+            choice_list self.label {
+                for i, c in shown {
+                    choice_line c.label {
+                        key: c.id
+                        selected: i == at
+                        layout: Layout { direction: .Column }
+                        style: Style { fill: if i == at { .SurfaceSunk } else { null } }
+                        on press { picked(self, c) }
+                        text c.label
+                        if c.about != "" { text c.about { style: Style { color: .Muted } } }
+                    }
+                }
+            }
+            key "down" { on press { self.marked = (at + 1) % shown.length } }
+            key "up" { on press { self.marked = (at + shown.length - 1) % shown.length } }
+            key "enter" { on press { picked(self, shown[at]) } }
+        }
+        if self.away { key "down" { on press { self.away = false } } }
+        if self.value != "" && !self.away {
+            key "escape" {
+                on press {
+                    self.away = true
+                    if let heard? = self.leave { heard() } else {}
+                }
+            }
+        }
+        alert said(self)
+    }
+}
+
+/// The mark kept among `count` answers.
+fn held(at: int, count: int) -> int { if at < count { at } else { 0 } }
+
+/// A choice taken puts the answers away.
+fn picked(c: combobox, choice: Choice) {
+    c.away = true
+    if let heard? = c.pick { heard(choice.id) } else {}
+}
+
+/// What is said in place of answers: none while nothing is looked for, or while answers stand.
+fn said(c: combobox) -> string {
+    if c.value == "" || c.away { return "" }
+    let found? = c.choices else { return c.searching }
+    if found.is_empty() { c.nothing } else { "" }
+}
+
+@derive(View)
+@prim(.Field)
+component searched(@attr(.Label) label: string) {
+    ..Box
+    @attr(.Value) state value: string = ""
+    @attr(.Placeholder) placeholder: string = ""
+    @attr(.Offers) offers: Offer
+    @sets(value) on input(typed: string)
+}
+
+@derive(View)
+@prim(.Choices)
+component choice_list(@attr(.Name) label: string) {
+    ..Box
+    @children lines: List<dyn View> = []
+}
+
+@derive(View)
+@prim(.Choice)
+component choice_line(@attr(.Name) label: string) {
+    ..Box
+    @attr(.Selected) selected: bool = false
+    on press
+    @children words: List<dyn View> = []
+}
+
+/// What is typed, and two answers to it.
+@story
+fn combobox_story() -> combobox {
+    combobox "Search" {
+        initial: "tri"
+        choices: [
+            Choice { id: "trim", label: "trim", about: "Text with no space at either end" },
+            Choice { id: "triple", label: "triple", about: "Three of one value" },
+        ]
+    }
+}
+
+/// Nothing typed yet.
+@case("empty")
+fn combobox_empty() -> combobox { combobox "Search" { placeholder: "A name, or a few words" } }
+
+/// The answers are not there yet.
+@case("searching")
+fn combobox_searching() -> combobox { combobox "Search" { initial: "tri" } }
+
+/// There is no answer.
+@case("nothing")
+fn combobox_nothing() -> combobox { combobox "Search" { initial: "trix", choices: [] } }
+
+/// The field of a combobox, its answers put away.
+@story
+fn searched_story() -> searched { searched "Search" { offers: Offer { open: false, at: 0 } } }
+
+/// The answers of a combobox.
+@story
+fn choice_list_story() -> choice_list { choice_list "Search" { choice_line "trim" { text "trim" } } }
+
+/// An answer.
+@story
+fn choice_line_story() -> choice_line { choice_line "trim" { text "trim" } }
+
+/// The answer Enter takes.
+@case("marked")
+fn choice_line_marked() -> choice_line { choice_line_story() with { selected: true } }

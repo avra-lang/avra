@@ -11,7 +11,7 @@
 //! part's (`tree/identity.av`). A page that keeps it gives it a number. A URL arrives as a `Url`, which has no unsafe
 //! value, and every other value is escaped by whoever writes it.
 use tree.identity.{NodeId, Step, Stepped, root as root_step, stepped, unplaced}
-use tree.node.{Node, Attribute, Prim, Action, SubmitLabel, submits_among, masked_among}
+use tree.node.{Node, Attribute, Prim, Action, SubmitLabel, Offer, submits_among, masked_among}
 use tree.seats.{row_at}
 use realize.html.delivery.{always_seat_of, web_event}
 use realize.html.tags.{HtmlTag, HtmlAttr, HtmlAttrName, carries, control_attrs, tag_of}
@@ -154,6 +154,12 @@ fn wrote(a: Attribute) -> List<Wrote> {
         .Loading(on) -> flag(.AriaBusy, on, "true"),
         .Urgency(u) -> [Wrote { name: .AriaLive, value: u.word() }],
         .Title(t) -> [Wrote { name: .Title, value: t }],
+        .Offers(o) -> [
+            Wrote { name: .Role, value: "combobox" },
+            Wrote { name: .Autocomplete, value: "off" },
+            Wrote { name: .AriaAutocomplete, value: "list" },
+            Wrote { name: .AriaExpanded, value: "${o.open}" },
+        ],
         .Heads(along) -> [Wrote { name: .Scope, value: match along { .Column -> "col", .Row -> "row" } }],
         .Name(t) or .Label(t) -> [Wrote { name: .AriaLabel, value: t }],
         .Skipped(path, rows, extent) -> [
@@ -309,7 +315,7 @@ const rightward_letters = table<Run> {
 fn types_words(p: Prim) -> bool {
     match p {
         .Field -> true,
-        .Checkbox or .Switch or .Slider or .Progress or .Text or .Heading or .Button or .Link or .Image or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .List or .Item or .Card or .Fieldset or .Alert or .Spinner or .Form or .Key or .Scroller or .DataTable or .DataRow or .DataCell or .RichText or .Code -> false,
+        .Checkbox or .Switch or .Slider or .Progress or .Text or .Heading or .Button or .Link or .Image or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .List or .Item or .Card or .Fieldset or .Alert or .Spinner or .Form or .Key or .Scroller or .DataTable or .DataRow or .DataCell or .RichText or .Code or .Choices or .Choice -> false,
     }
 }
 
@@ -358,7 +364,7 @@ fn headings(n: Node, laid: Direction) -> List<Element> {
         .Card -> titled(n, .H2, laid),
         .Fieldset -> titled(n, .Legend, laid),
         .DataTable -> titled(n, .Caption, laid),
-        .Text or .Heading or .Button or .Link or .Image or .Field or .Checkbox or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .List or .Item or .Progress or .Alert or .Spinner or .Form or .Switch or .Slider or .Key or .Scroller or .DataRow or .DataCell or .RichText or .Code -> [],
+        .Text or .Heading or .Button or .Link or .Image or .Field or .Checkbox or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .List or .Item or .Progress or .Alert or .Spinner or .Form or .Switch or .Slider or .Key or .Scroller or .DataRow or .DataCell or .RichText or .Code or .Choices or .Choice -> [],
     }
 }
 
@@ -381,7 +387,7 @@ fn titled(n: Node, tag: HtmlTag, laid: Direction) -> List<Element> {
 fn words_lead(p: Prim) -> bool {
     match p {
         .Field or .Slider or .Progress -> true,
-        .Checkbox or .Switch or .Text or .Heading or .Button or .Link or .Image or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .List or .Item or .Card or .Fieldset or .Alert or .Spinner or .Form or .Key or .Scroller or .DataTable or .DataRow or .DataCell or .RichText or .Code -> false,
+        .Checkbox or .Switch or .Text or .Heading or .Button or .Link or .Image or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .List or .Item or .Card or .Fieldset or .Alert or .Spinner or .Form or .Key or .Scroller or .DataTable or .DataRow or .DataCell or .RichText or .Code or .Choices or .Choice -> false,
     }
 }
 
@@ -456,10 +462,42 @@ fn refused_words(a: Attribute) -> List<string> { match a { .Error(w) -> [w], res
 /// The id a node's error words stand under, from its path in the tree, so no two share it.
 fn error_id(path: string) -> string { "avra-error-${path}" }
 
-/// A control whose refusal has words names them as what describes it.
+/// A control whose refusal has words names them as what describes it, and a field the choices beside it.
 fn described(n: Node, path: string) -> List<HtmlAttr> {
-    if error_words(n) == null { return [] }
-    [HtmlAttr { name: .AriaDescribedby, value: error_id(path) }]
+    if error_words(n) == null { [] } else { [HtmlAttr { name: .AriaDescribedby, value: error_id(path) }] }
+        .concat([a for o in n.attrs for a in offered(o, path)])
+}
+
+/// The choices a field at `path` offers, and the one of them that is marked.
+fn offered(a: Attribute, path: string) -> List<HtmlAttr> {
+    let o? = offer_in(a) else { return [] }
+    if !o.open { return [] }
+    let list = choices_id(above(path))
+    [
+        HtmlAttr { name: .AriaControls, value: list },
+        HtmlAttr { name: .AriaActivedescendant, value: "${list}.${o.at}" },
+    ]
+}
+
+fn offer_in(a: Attribute) -> Offer? { match a { .Offers(o) -> o, rest -> null } }
+
+/// The id of the choices that stand under the node at `path`; each choice's is its place after it.
+fn choices_id(path: string) -> string { "avra-choices-${path}" }
+
+/// The path of what holds the node at `path`.
+fn above(path: string) -> string {
+    let steps = path.split(".")
+    steps.slice(0, steps.length - 1).join(".")
+}
+
+/// The id a field finds its choices, and the marked one, by.
+fn found_by(n: Node, path: string) -> List<HtmlAttr> {
+    let id = when {
+        n.prim == .Choices -> choices_id(above(path))
+        n.prim == .Choice -> "${choices_id(above(above(path)))}.${path.split(".").last() ?? ""}"
+        _ -> return []
+    }
+    [HtmlAttr { name: .Id, value: id }]
 }
 
 /// A refused control's words, beside its label rather than in it, so they describe the control
@@ -517,12 +555,13 @@ fn element(
     scopes: List<string>,
     laid: Direction,
     worded: bool,
+    path: string,
 ) -> Element {
     Element.Tag(
         Tagged {
             seat: at.matched,
             tag: tag_of(n),
-            attrs: element_attrs(n).concat(own_attrs(n, scopes, laid, worded)),
+            attrs: element_attrs(n).concat(own_attrs(n, scopes, laid, worded)).concat(found_by(n, path)),
             vars: box_vars(drawn_box(n)),
             rests: rests_of(n.attrs),
             hears: heard(n),
@@ -554,9 +593,10 @@ fn lower(n: Node, at: Seat, scopes: List<string>, laid: Direction, path: string)
                 scopes,
                 laid,
                 n.bears_words(),
+                path,
             ),
         ],
-        .Never -> [element(n, at, [], scopes, laid, false)].concat(
+        .Never -> [element(n, at, [], scopes, laid, false, path)].concat(
             lower_each(n, stands, at, at.crowded, scopes, laid, path),
         ),
         .Beside -> [
