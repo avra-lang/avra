@@ -1,0 +1,189 @@
+// A refusal about a call carries the fn it calls, and is told with the first sentence of that fn's doc: once a callee, and with
+// nothing where it has none or where no call is refused.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use features.declarations.docs_callee.{AvraTold, first_kind, told_of, told_once}
+use package.{AvraPackage, AvraSources}
+use reached.{AvraPackage as ReachedPackage}
+
+prelude_laid()
+
+const FAR: string = "/// Halves a number. Rounds down.\nexport fn half(n: int) -> int { n / 2 }\n"
+
+const AREA: string = "/// The area of a rectangle, in square metres. Never less than 0.\nfn area(wide: int, high: int) -> int { wide * high }\n\n"
+
+/// The package `p` of the one file `main`, beside the package `@x.far`, in the engine here.
+fn laid(main: string) -> AvraPackage {
+    real_prelude_listed()
+    let far = AvraPackage { name: "@x.far" }
+    ctx.engine.buffered(EnginePlace.Package(far.name).at("src/lib.av"), FAR)
+    far.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), main)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    p
+}
+
+/// What a check of `main` tells.
+fn told(main: string) -> List<AvraTold> {
+    ctx engine = prelude_engine()
+    let p = laid(main)
+    p.checked().map((s) -> told_of(s, p))
+}
+
+/// Each refusal of `main`: its kind, and what its callee says.
+fn callees(main: string) -> string {
+    told(main)
+        .map(
+            (t) -> "${t.kind ?? "-"} ${if t.callee == null { "-" } else { "${t.callee!.name}: ${t.callee!.says}" }}",
+        )
+        .join(" / ")
+}
+
+/// How many of `main`'s refusals end in a note, of how many.
+fn notes(main: string) -> string {
+    let lines = told_once(told(main))
+    "${lines.filter(it.contains("\n  = note: ")).length} of ${lines.length}"
+}
+
+const SAYS: string = "area: The area of a rectangle, in square metres."
+
+spec "a refusal about a call" {
+    then "of too few or too many arguments carries the callee's first sentence" {
+        same(
+            callees("${AREA}let _a = area(1)\nlet _b = area(1, 2, 3)\n"),
+            "closures.unfilled_seat ${SAYS} / closures.past_seats ${SAYS}",
+        )
+    }
+    then "of an argument its seat cannot take does, a literal or a value" {
+        same(
+            callees("${AREA}let t = \"a\"\nlet _a = area(1, \"b\")\nlet _b = area(t, 2)\n"),
+            "closures.unfit_argument ${SAYS} / closures.unfit_argument ${SAYS}",
+        )
+    }
+    then "of a seat it names that is not there does" { same(callees("${AREA}let _a = area(wide: 1, deep: 2)\n"), "closures.unnamed_seat ${SAYS}") }
+    then "of a failure it drops does" {
+        same(
+            callees(
+                "/// Saves it. Or not.\nfn save() -> Result<int, string> { .Ok(1) }\n\nsave()\nlet _ = 1\n",
+            ),
+            "block.failure_dropped save: Saves it.",
+        )
+    }
+    then "of a member names it by its type" {
+        same(
+            callees(
+                "type Till = { n: int }\n\nimpl Till {\n    /// Adds to it. Twice.\n    fn add(n: int) -> int { self.n + n }\n}\n\nlet t = Till { n: 1 }\nlet _a = t.add(\"x\")\n",
+            ),
+            "closures.unfit_argument Till.add: Adds to it.",
+        )
+    }
+    then "of one of two fns of one name reads the one it calls" {
+        same(
+            callees(
+                "type A = { n: int }\n\ntype B = { n: int }\n\nimpl A {\n    /// Adds to A.\n    fn add(n: int) -> int { n }\n}\n\nimpl B {\n    /// Adds to B.\n    fn add(n: int) -> int { n }\n}\n\nlet _a = B { n: 1 }.add(\"x\")\n",
+            ),
+            "closures.unfit_argument B.add: Adds to B.",
+        )
+    }
+    then "of a fn a trait gives reads what the trait says of it" {
+        same(
+            callees(
+                "trait Sums {\n    /// Sums it up. Twice.\n    fn sum(n: int) -> int { n }\n}\n\ntype Till = { n: int }\n\nimpl Sums for Till {}\n\nlet _a = Till { n: 1 }.sum(\"x\")\n",
+            ),
+            "closures.unfit_argument Sums.sum: Sums it up.",
+        )
+    }
+    then "of a fn of one of the language's own types reads the prelude's doc" {
+        same(
+            callees("let _a = \"a\".substring(\"x\", 1)\n").split(": ")[0],
+            "closures.unfit_argument string.substring",
+        )
+    }
+    then "of another package's fn reads that package's doc" {
+        same(
+            callees("use @x.far.{half}\nlet _a = half(\"x\")\n"),
+            "closures.unfit_argument half: Halves a number.",
+        )
+    }
+    then "of a fn that says nothing of itself carries nothing" {
+        same(
+            callees("fn bare(n: int) -> int { n }\nlet _a = bare(\"x\")\n"),
+            "closures.unfit_argument -",
+        )
+    }
+}
+
+spec "a refusal about no call" {
+    then "carries no callee, though a call answers what does not fit" { same(callees("${AREA}let _a: string = area(1, 2)\n"), "- -") }
+    then "carries none for a name that is not there, though it is handed to a call" { same("${callees("${AREA}let _a = area(gone, 2)\n").ends_with(" -")}", "true") }
+}
+
+spec "a run's refusals" {
+    then "say a callee's sentence once, under the first refusal about it" {
+        let lines = told_once(told("${AREA}let _a = area(1)\nlet _b = area(2)\nlet _c = area(3)\n"))
+        same(
+            lines.map((l) -> l.split("\n  = note: ").get(1) ?? "-").join(" / "),
+            "`area`: The area of a rectangle, in square metres. / - / -",
+        )
+    }
+    then "say each callee's" { same(notes("use @x.far.{half}\n${AREA}let _a = area(1)\nlet _b = half(\"x\")\n"), "2 of 2") }
+    then "name the first kind any of them has" {
+        same(
+            first_kind(
+                [
+                    AvraTold { text: "a" },
+                    AvraTold { text: "b", kind: "k.one" },
+                    AvraTold { text: "c", kind: "k.two" },
+                ],
+            ) ?? "none",
+            "k.one",
+        )
+    }
+    then "name none where none has one" { same(first_kind([AvraTold { text: "a" }]) ?? "none", "none") }
+}
+
+/// What `main` is refused for, over `store`, as its last note says it, and how many definitions it types and sentences it reads to
+/// say so.
+fn built(main: string, store: EngineMemoryStore) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let said = laid(main).program_refused("src/main.av", null).join("")
+    let worked = (q: string) -> ctx.engine.worked().filter(it.ends_with(q)).length
+    "${worked(".typed_file")} ${worked(".first_sentence")} ${said.split("= note: ").last() ?? ""}"
+}
+
+spec "a doc sentence edited" {
+    then "is what the refusal says next, and types again the fn it stands over alone" {
+        same(
+            edited("${AREA}let _a = area(1)\n", "The area", "How large"),
+            "1 1 `area`: How large of a rectangle, in square metres.",
+        )
+    }
+    then "where a method's, types nothing again" {
+        same(
+            edited(
+                "type Till = { n: int }\n\nimpl Till {\n    /// Adds to it. Twice.\n    fn add(n: int) -> int { self.n + n }\n}\n\nlet _a = Till { n: 1 }.add(\"x\")\n",
+                "Adds",
+                "Sums",
+            ),
+            "0 1 `Till.add`: Sums to it.",
+        )
+    }
+    then "beside what the callee says reads no sentence again" {
+        same(
+            edited("${AREA}fn by() -> int { 1 }\n\nlet _a = area(1)\n", "{ 1 }", "{ 2 }"),
+            "1 0 `area`: The area of a rectangle, in square metres.",
+        )
+    }
+}
+
+/// What `built` says of `main` once it was built, `was` of it then written `now`.
+fn edited(main: string, was: string, now: string) -> string {
+    let store = memory_store()
+    store.held()
+    let _ = built(main, store)
+    built(main.replace(was, now), store)
+}
