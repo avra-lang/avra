@@ -27,7 +27,6 @@ use @std.c.page_library.{page_library}
 use @std.engine.vouched.{EngineVouch}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
-use @std.engine.live.{LAST_MOST}
 use @std.engine.files.{EngineLocation, EnginePlace, file_standing}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.marks.{question}
@@ -198,7 +197,7 @@ export fn objects_owed_ahead(
     }
     before()
     // each core that works ahead is a copy of this process and pays for what it holds as it begins: what the front end read is let go
-    in_force().eased(LAST_MOST)
+    in_force().eased_last()
     let looked = objects_ahead(package, parts.entry, parts.homes, parts.objects(kind))
     c_ended()
     tables_ahead(package, parts.entry, host_beside(kind), looked)
@@ -273,6 +272,7 @@ fn own_units(package: string, parts: ImageParts, kind: ObjectKind) -> Result<Lis
                 name: "trap places",
                 object: (places_object(package, parts.entry, parts.homes, kind)?).blob(),
                 fns: [PLACE_TABLE],
+                known: [PLACE_TABLE],
             },
             ..seconds_linked(package, parts.entry, parts.homes, kind)?,
             LinkUnit { name: entry.name(), object: (entry.object_told(kind)?).blob() },
@@ -289,7 +289,16 @@ fn chunks_linked(package: string, parts: ImageParts, kind: ObjectKind) -> Result
 > {
     if !kind.noted { return .Ok([]) }
     let chunks = if parts.asks { chunks_object(package, parts.entry, kind)? } else { chunk_untold(kind)? }
-    .Ok([LinkUnit { name: "unit chunks", object: chunks.blob(), fns: [UNIT_CHUNK] }])
+    .Ok(
+        [
+            LinkUnit {
+                name: "unit chunks",
+                object: chunks.blob(),
+                fns: [UNIT_CHUNK],
+                known: [UNIT_CHUNK],
+            },
+        ],
+    )
 }
 
 /// `r`, its failure a stop.
@@ -433,6 +442,7 @@ export fn image_apart(
             name: "trap places",
             object: (stopped(places_apart(package, entry, on, ats, made))?).blob(),
             fns: [PLACE_TABLE],
+            known: [PLACE_TABLE],
         }
         let words = link_words(package, "", [], made, [], CWay {})?
         .Ok(
@@ -508,7 +518,7 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
     let twin = kind.paged() && parts.waits
     if twin { let _ = stopped(module_optimizer())? }
     c_ended()
-    let taken = host_fn_taken(package, parts, way)
+    let taken = host_fn_taken(package, parts, kind, way)
     if taken != null { fail taken! }
     let build = made_in(package).at(BUILD)
     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
@@ -569,29 +579,38 @@ fn c_way(kind: LinkKind) -> Result<CWay, ImageRefusal> {
     }
 }
 
-/// Why `package`'s program may not be linked: a host fn of it wears a name the C of the runtime, or of a package it stands
-/// in, defines or asks the link for, and the linker would take the one for the other and say nothing. `package`'s own C calls
-/// its host fns by name: it is their host. None where no host fn is so named, or where nothing here reads an object.
-fn host_fn_taken(package: string, parts: ImageParts, way: CWay) -> ImageRefusal? {
-    if parts.hosted.is_empty() { return null }
+/// Why `package`'s program may not be linked: a host fn of it, or of a package it stands in whose own C names it, wears a name
+/// the C of the runtime, or of another package, defines or asks the link for, and the linker would take the one for the other
+/// and say nothing. A package's own C calls its host fns by name: it is their host. None where no host fn is so named, or
+/// where nothing here reads an object.
+fn host_fn_taken(package: string, parts: ImageParts, kind: LinkKind, way: CWay) -> ImageRefusal? {
+    let named = [NamedFn { of: package, name: n } for n in parts.hosted].concat(
+        [NamedFn { of: p, name: n } for p in parts.packages if p != package for n in named_by_own_c(p, kind)],
+    )
+    if named.is_empty() { return null }
     let runtime = runtime_c(!way.target.wasm(), way)
     for c in [runtime].concat(parts.packages.flat_map((p) -> c_held(p, way))) {
         let made = c.defines() ?? []
-        let wanted = if c.name == package { [] } else { c.wants() ?? [] }
-        let taken? = parts.hosted.find((n) -> made.contains(n) || wanted.contains(n)) else { continue }
+        let wanted = c.wants() ?? []
+        let taken? = named.find(
+            (n) -> made.contains(n.name) || n.of != c.name && wanted.contains(n.name),
+        ) else { continue }
         let by = when {
             c.name == runtime.name -> "the runtime's C"
-            c.name == package -> "`${c.defining(taken) ?? "a file"}`"
+            c.name == package -> "`${c.defining(taken.name) ?? "a file"}`"
             _ -> "the C of `${c.name}`"
         }
-        let owner = "${if made.contains(taken) { "defined" } else { "wanted" }} by ${by}"
+        let owner = "${if made.contains(taken.name) { "defined" } else { "wanted" }} by ${by}"
         return ImageRefusal.Unfit(
-            AvraPackage { name: package }.host_fn_taken(parts.entry, taken, owner),
+            AvraPackage { name: taken.of }.host_fn_taken(parts.entry, taken.name, owner),
             null,
         )
     }
     null
 }
+
+/// A fn a link knows by its bare name, and the package it is of.
+type NamedFn = { of: string, name: string }
 
 /// Why the program of `packages` that begins at `entry` does not link, where the linker `said` why: each name and each library
 /// it found nowhere, told where the program asks for it; the linker's own words where it says anything of another kind.
@@ -829,6 +848,15 @@ export fn c_of(p: string, way: CWay = CWay {}) -> Result<CPackage, string> {
             way: way with { include: filled(p, AvraManifestRead.LinkInclude)?, defines: filled(p, AvraManifestRead.LinkDefines)?, shipped: comes_with_compiler(p) },
         },
     )
+}
+
+/// The fns the package `p` gives a body for C to call that its own C asks for by name, in an image of `kind`.
+@question
+export fn named_by_own_c(p: string, kind: LinkKind) -> List<string> {
+    let given = AvraPackage { name: p }.hosts_given(AvraPart.Package).map(it.name)
+    if given.is_empty() { return [] }
+    let way? = (match c_way(kind) { .Ok(w) -> w, .Err(_) -> null }) else { return [] }
+    [n for c in c_held(p, way) for n in c.wants() ?? [] if given.contains(n)]
 }
 
 /// It in a list of one, or none where its manifest cannot be read: its own link says why.

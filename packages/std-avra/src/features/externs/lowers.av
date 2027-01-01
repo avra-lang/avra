@@ -2,11 +2,20 @@
 //! of a fn it calls. C's memory is C's to end, so a text of the program never stands in it; a binding that wants the memory
 //! itself says `ptr`. An absence stays one, and a text that is the program's already, handed back, is counted and not copied.
 //!
-//! COST: a walk to its end, a box and a copy each text; one test of an address where it is absent.
-use @std.ir.{BoxKind, Layout, Reg}
+//! A FN OF THE PROGRAM THAT C CALLS IS ITS OWN UNIT AS C CALLS IT, made beside each `extern fn` with a body: its seats and its
+//! answer as its row says, and the body called with them. A seat of C's is handed that unit's address, so the fn has one address
+//! for C, from whatever seat, file or package it comes.
+//!
+//! COST: a walk to its end, a box and a copy each text; one test of an address where it is absent. Of a fn C calls, one unit,
+//! linked where a seat names the fn or its host does; nothing where it is handed over but its address.
+use @std.ir.{BoxKind, Layout, Reg, rt_sig_of}
+use @std.syntax.{FN, NULLABLE, SyntaxType, head_named, made_type}
 use avra.{AvraFn_, AvraParam, parse_avra_rule_id_fn_}
+use crossed.{host_row_of}
 use fitted.mod.{AvraArgs, made_args}
+use items.{AvraSymbol}
 use kernel.{AvraLowering as KernelLowering}
+use calls.{AvraCallee}
 use lowers.{AvraLowering}
 use placed.mod.{AvraPlace}
 
@@ -25,6 +34,45 @@ export impl AvraLowering {
             (cx) -> cx.row_read("avra_bytes_of_str", [v], OWN_TEXT),
             (cx) -> cx.absent(OWN_TEXT),
         )
+    }
+
+    /// The fn filed as `named`, declared at `e`, as C calls it: a unit of its own where it is an `extern fn` with a body. It
+    /// answers no register here.
+    fn for_c_filed(e: int, named: AvraSymbol) -> Reg? {
+        let f = AvraFn_ { tree: self.file.meant.tree, at: e }
+        if f.external() == null || f.block() == null { return null }
+        let own? = self.units.get().last() else { return null }
+        let t? = self.signature(f.word()!.written())?.ty else { return null }
+        let row? = host_row_of(named.head!.name(), t, self.laying) else { return null }
+        let l = own.answer ?? Layout.Void
+        let seats = own.seats.map(as_c_lays)
+        let code = named with { for_c: true }
+        let body = self.fresh() with { definer: code, me: null, answer: null }
+        let xs = body.unit_opened(seats)
+        body.body_answers(body.call_made(e, named, made_args(xs), l, null))
+        self.units.push(body.unit(code, seats, l) with { crossed: row })
+        null
+    }
+
+    /// The seats `seats` of the fn `callee` is, each as what fills it is handed over: one of a fn that C takes is an address.
+    fn seats_crossed(callee: AvraCallee, seats: List<SyntaxType>) -> List<SyntaxType> {
+        match callee {
+            .Row(row) -> if rt_sig_of(row) == null { seats.map(addressed) } else { seats },
+            .Defined(_) or .Closure or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> seats,
+        }
+    }
+
+    /// Whether the argument `n` hands the seat `seat`, which takes an address, a fn.
+    fn given_to_c(n: int, seat: SyntaxType?) -> bool {
+        seat != null && present(seat!) == ADDRESS && self.type_of(n).head() == FN
+    }
+
+    /// The address C calls the fn that the argument `n` names by.
+    fn c_address(n: int) -> Reg {
+        let at = self.argument_value(n)
+        let f = self.named(self.text_of(at)) with { for_c: true }
+        self.asked_for(n, f)
+        self.code_of(f, Layout.Bare)
     }
 
     /// Each text among the seats `params` of the fn at `e` read as the program's own from here on, where C calls that fn.
@@ -73,5 +121,17 @@ export impl AvraLowering {
             }
         }
         v
+    }
+}
+
+/// The type of a bare address.
+const ADDRESS: SyntaxType = made_type(head_named("ptr"))
+
+/// The seat `s` of C's as what fills it crosses: an address where it takes a fn, or none where that may be absent.
+fn addressed(s: SyntaxType) -> SyntaxType {
+    when {
+        present(s).head() != FN -> s
+        s.head() == NULLABLE -> made_type(NULLABLE, [ADDRESS])
+        _ -> ADDRESS
     }
 }

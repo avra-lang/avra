@@ -1,59 +1,33 @@
-//! A HOST FN'S SYMBOL, by which C or a page calls an `extern fn` with a body: what crosses it is put in the form the body
-//! holds it in, and the answer in the form its row says.
-use @std.ir.{Layout, RtKind, RtSig}
+//! A FN AS C CALLS IT: what C hands it is put in the form its code holds it in, and its answer in the form its row says; and the
+//! name C knows it by, which is its own fn under a second name, so its address is one however it is come by.
+use @std.ir.{Layout, Reg, RtKind}
 
-/// The symbol the host calls the host fn `bd` by.
-fn host_name(bd: Body) -> string { bd.host ?? bd.name }
+/// LLVM's number of the one address space a fn stands in.
+const SPACE: int = 0
 
-/// The symbol of the host fn `bd`, defined beside its body: a fn of the bare name,
-/// under its extern row's shape, that hands its seats to the
-/// body and its answer back. It is what a host calls, what a
-/// bodiless `extern fn` of the name in another file links to, and — on
-/// a non-host target — the module's export under that name. A FILE THAT
-/// DECLARES A HOST FN EXPORTS IT wherever it is linked: the declaration
-/// says so, and nothing is inferred from who imports what. Answers
-/// whether the symbol verifies.
-fn host_symbol_defined(
-    lc: ptr,
-    m: ptr,
-    b: ptr,
-    externs: List<RtSig>,
-    refs: Refs,
-    bd: Body,
-    wasm: bool,
-) -> bool {
-    let name = host_name(bd)
-    let row? = externs.find(it.name == name) else { return false }
-    // the row's declaration stands already where this module also calls the name
-    if !carries(refs, refs.hosted, name) {
-        declare(m, name, ll_rt_kind(lc, row.ret), [ll_rt_kind(lc, k) for k in row.params], false)
-    }
-    let f = avra_llvm_get_named_function(m, name)
-    if wasm { avra_llvm_set_export(f, name) }
-    avra_llvm_position_at_end(b, avra_llvm_append_basic_block(lc, f, "entry"))
-    let body = avra_llvm_get_named_function(m, mangled(bd.name))
-    let seats = avra_llvm_value_array_new(bd.seats.length)
-    for j, l in bd.seats {
-        avra_llvm_value_array_set(
-            seats,
-            j,
-            seat_held(lc, b, avra_llvm_get_param(f, j), row.params[j], l),
-        )
-    }
-    let answer = avra_llvm_build_call(
-        b,
-        avra_llvm_fn_type_of(body),
-        body,
-        seats,
-        bd.seats.length,
-        if answers_nothing(row.ret) { "" } else { "answer" },
-    )
-    avra_llvm_value_array_free(seats)
-    let _ = if answers_nothing(row.ret) { avra_llvm_build_ret_void(b) } else { avra_llvm_build_ret(b, answer_told(lc, b, answer, row.ret, bd.answer!)) }
-    avra_llvm_verify_function(f) == 0
+/// `f`, defined in `m`, known to C as `host` says: what a bodiless `extern fn` of the name in another file links to, what a C
+/// file names, and a wasm module's export. What `m` calls by the name already calls it from here on.
+fn host_named(lc: ptr, m: ptr, f: ptr, host: HostName, wasm: bool) {
+    if wasm && !host.inside { avra_llvm_set_export(f, host.name) }
+    if avra_llvm_has_named_function(m, host.name) == 0 { declare(m, host.name, avra_llvm_void_type(lc), [], false) }
+    let called = avra_llvm_get_named_function(m, host.name)
+    mut length = 0
+    let spelled = LLVMGetValueName2(called, length)
+    let known = LLVMAddAlias2(m, avra_llvm_fn_type_of(f), SPACE, f, "")
+    LLVMReplaceAllUsesWith(called, known)
+    LLVMDeleteFunction(called)
+    LLVMSetValueName2(known, spelled, spelled.length)
+    if host.inside { LLVMSetVisibility(known, HIDDEN) }
 }
 
-/// `v`, which a host hands over as `kind`, as a body holds a value laid out `l`: a width with the sign it names, a truth by
+/// The seats of `bd` as its code holds them, `f` its fn, where the builder stands.
+fn seats_held(lc: ptr, b: ptr, bd: Body, f: ptr) -> List<ptr> {
+    let handed = [avra_llvm_get_param(f, j) for j in 0..bd.seats.length]
+    let row? = bd.crossed else { return handed }
+    [seat_held(lc, b, v, row.seats[j], bd.seats[j]) for j, v in handed]
+}
+
+/// `v`, which C hands over as `kind`, as a body holds a value laid out `l`: a width with the sign it names, a truth by
 /// its low bit, as one C answers is read.
 fn seat_held(lc: ptr, b: ptr, v: ptr, kind: RtKind, l: Layout) -> ptr {
     match kind {
@@ -63,7 +37,22 @@ fn seat_held(lc: ptr, b: ptr, v: ptr, kind: RtKind, l: Layout) -> ptr {
     }
 }
 
-/// `v`, which a body answers laid out `l`, as the host reads a `kind`.
+impl Emit {
+    /// The body's answer `r` handed to C as its `row` says.
+    fn ret_crossed(row: Crossed, r: Reg) {
+        self.frame_left()
+        let _ = if answers_nothing(row.answer) {
+            avra_llvm_build_ret_void(self.b)
+        } else {
+            avra_llvm_build_ret(
+                self.b,
+                answer_told(self.lc, self.b, self.vals[r.index], row.answer, self.layouts[r.index]),
+            )
+        }
+    }
+}
+
+/// `v`, which a body answers laid out `l`, as C reads a `kind`.
 fn answer_told(lc: ptr, b: ptr, v: ptr, kind: RtKind, l: Layout) -> ptr {
     match slot_form(l) {
         .Widened -> avra_llvm_build_zext(b, v, ll_rt_kind(lc, kind), "word"),

@@ -24,6 +24,7 @@ use features.externs.voices.{
     extern_answer,
     extern_callback,
     extern_cell,
+    extern_handed,
     extern_kept,
     extern_octets,
     extern_row,
@@ -33,11 +34,21 @@ use features.externs.voices.{
     extern_width,
 }
 use features.externs.reserved.{link_owner}
+use features.externs.hosted.{AvraHosted}
 use items.{AvraVoice, avra_shown, avra_spelled}
 use called.{AvraTypedFile as CalledFile}
-use laws.{AvraFault, in_mark, law, read_alone}
-use layouts.{WIDTHS, avra_layout, avra_seats, language_in_c}
-use crossed.{crossing_kind}
+use laws.{AvraFault, in_mark, law, null_written, read_alone}
+use layouts.{
+    WIDTHS,
+    avra_answer,
+    avra_layout,
+    avra_seat_writes,
+    avra_seats,
+    avra_unmarked,
+    language_in_c,
+    seat_word,
+}
+use crossed.{crossing_kind, host_row_of}
 use lowers.{enclosing}
 use types.{AvraTypedFile}
 
@@ -65,7 +76,7 @@ fn extern_valued(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let name? = AvraPrimary { tree: tree, at: e }.name() else { return [] }
     if t.defines(e) || !read_alone(tree, e) { return [] }
     let scheme? = t.seen.signature((t.head)(name)) else { return [] }
-    if !scheme.foreign || in_mark(tree, e) { return [] }
+    if scheme.hosted != AvraHosted.Left || in_mark(tree, e) || t.fills_c(e) { return [] }
     [AvraFault { at: e, voice: extern_value(name, avra_seats(scheme.ty).map(avra_shown)) }]
 }
 
@@ -74,7 +85,7 @@ fn extern_valued(t: AvraTypedFile, e: int) -> List<AvraFault> {
 fn extern_named(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let a? = AvraStep { tree: t.meant.tree, at: e }.argument().find(it.label() != null) else { return [] }
     let c? = t.called_at(e) else { return [] }
-    if !c.scheme.foreign { return [] }
+    if c.scheme.hosted != AvraHosted.Left { return [] }
     [
         AvraFault {
             at: a.at,
@@ -82,6 +93,15 @@ fn extern_named(t: AvraTypedFile, e: int) -> List<AvraFault> {
         },
     ]
 }
+
+/// Each argument of the call at `e` of `t` that a fn seat of C's is handed and C cannot call by its address.
+@law(parse_avra_rule_id_step)
+fn extern_handed_over(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    [AvraFault { at: g.at, voice: why! } for g in t.given_to_c(e) for why in [t.uncalled(g)] if why != null]
+}
+
+/// An argument a fn seat of C's is handed: the value, the fn of C's, the seat by its word, and the fn type it takes.
+type GivenToC = { at: int, name: string, seat: string, takes: SyntaxType, absent: bool }
 
 /// The type written at `e` of `t`, a width where C reads nothing.
 @law(parse_avra_rule_id_ty)
@@ -107,10 +127,16 @@ impl AvraTypedFile {
         let written? = p.ty() else { return null }
         let t = self.typed.type_at(written.at)
         let seat = p.bound()?.written() ?? ""
-        if self.seen_through(present(self.seen_through(t))).head() == FN {
+        let called = self.seen_through(present(self.seen_through(t)))
+        if called.head() == FN {
+            let why? = when {
+                hosted -> HANDED_BY_C
+                present(t).head() != FN -> NAMED_APART
+                _ -> self.uncarried(called)
+            } else { return null }
             return AvraFault {
                 at: written.at,
-                voice: extern_callback(seat, name, avra_shown(t), hosted),
+                voice: extern_callback(seat, name, avra_shown(t), why),
             }
         }
         if !self.crosses(t) {
@@ -123,6 +149,63 @@ impl AvraTypedFile {
         if hosted && p.writes() != null { return AvraFault { at: written.at, voice: extern_kept(seat, name) } }
         let sized = width_of(written) != null || self.addressed(present(t))
         if p.writes() == null || sized { null } else { AvraFault { at: written.at, voice: extern_cell(seat, name, avra_shown(t)) } }
+    }
+
+    /// Why C cannot call a fn of the type `f` by its address; none where it can.
+    fn uncarried(f: SyntaxType) -> string? {
+        let answer = avra_answer(f)!
+        let seats = avra_seats(f)
+        let writes = avra_seat_writes(f).index_of(true)
+        if writes >= 0 { return "no write to `${avra_shown(seats[writes])}` of its reaches C" }
+        let read = seats.map(avra_unmarked).find((s) -> !self.crosses(s) || self.in_c(s) is .Read)
+        when {
+            read != null -> "C hands no `${avra_shown(read!)}`"
+            !self.answers(answer, true) -> "C reads no `${avra_shown(answer)}`"
+            self.followed(answer) -> "one that is cancelled answers C no address, where C may follow a `${avra_shown(answer)}`: write `${avra_shown(answer)}?`, and C reads whether there is one"
+            _ -> null
+        }
+    }
+
+    /// Whether an answer of `t` is an address C may follow unasked: one that is never absent.
+    fn followed(t: SyntaxType) -> bool {
+        let seen = self.seen_through(t)
+        seen.head() != NULLABLE && crossing_kind(seen, self.seen.laying()) == RtKind.Ptr
+    }
+
+    /// What the step `e` hands each fn seat of a fn C defines, the runtime's own rows aside.
+    fn given_to_c(e: int) -> List<GivenToC> {
+        let c? = self.called_at(e) else { return [] }
+        if c.scheme.hosted != AvraHosted.Left || rt_index().has(c.name) { return [] }
+        let seats = avra_seats(c.scheme.ty)
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let given = step.argument().map((a) -> a.expr()?.at ?? a.at).concat(step.trail().map(it.at))
+        [GivenToC {
+            at: at,
+            name: c.name,
+            seat: seat_word(c.scheme.seats, i),
+            takes: takes,
+            absent: self.seen_through(seats[i]).head() == NULLABLE,
+        } for i, at in given if i < seats.length for takes in [self.seen_through(present(self.seen_through(seats[i])))] if takes.head() == FN]
+    }
+
+    /// Whether the value at `e` is what a fn seat of C's is handed.
+    fn fills_c(e: int) -> bool {
+        let tree = self.meant.tree
+        let step? = enclosing(tree, e).find((n) -> tree.rule_of(n) == parse_avra_rule_id_step) else { return false }
+        self.given_to_c(step).any((g) -> tree.span_of(g.at) == tree.span_of(e))
+    }
+
+    /// Why C cannot call what `g` hands it: no name of an `extern fn` with a body, or one that reads other words than C
+    /// hands the seat. None where it can, or where the seat is handed none and may be.
+    fn uncalled(g: GivenToC) -> AvraVoice? {
+        let tree = self.meant.tree
+        if g.absent && null_written(tree, g.at) { return null }
+        let word = tree.text_of(g.at)
+        let scheme = if self.defines(g.at) { null } else { self.seen.signature((self.head)(word)) }
+        if scheme?.hosted != AvraHosted.Called { return extern_handed(g.seat, g.name, g.takes, null) }
+        let laying = self.seen.laying()
+        let own = scheme!.ty
+        if host_row_of(word, own, laying) == host_row_of(word, g.takes, laying) { null } else { extern_handed(g.seat, g.name, g.takes, own) }
     }
 
     /// What `f`, declaring the runtime's own fn `row`, says of it that the runtime does not. Text it answers is octets too: one
@@ -232,6 +315,12 @@ impl AvraTypedFile {
             AvraFn_ { tree: tree, at: around[f] }.external() != null
     }
 }
+
+/// Why a seat of a fn C calls takes no fn.
+const HANDED_BY_C: string = "C hands an address, where Avra calls a fn with what it closes over"
+
+/// Why a seat of C's takes no fn type under a name of its own, which a bare name does not fill.
+const NAMED_APART: string = "that is a type of its own, which no fn's bare name fills: write the fn type, or an `alias` of it"
 
 /// `t` where it is present: what a nullable holds, else itself.
 fn present(t: SyntaxType) -> SyntaxType { if t.head() == NULLABLE { t.args()[0] } else { t } }

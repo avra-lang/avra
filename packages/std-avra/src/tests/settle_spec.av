@@ -6,7 +6,7 @@ use @std.engine.marks.{definitions}
 use @std.engine.moved.{moved_since}
 use @std.engine.store.{EngineStore, memory_store}
 use @std.meta.{literal_headed}
-use @std.test.{all_of, same}
+use @std.test.{all_of, facts, same}
 use features.annotations.generated.{
     AvraAnswered,
     AvraGenerated,
@@ -42,8 +42,9 @@ fn meta_listed() {
 const FAR_LIB: string = "export fn far() -> int { 7 }\n"
 
 /// A tool that answers each const `value`, telling where it `asks` for no declaration that none was asked for, how many
-/// consts each of its runs read and the programs it was; built by the compiler `maker`.
-type Told = { value: string, runs: Cell<List<int>>, programs: Cell<List<string>> = Cell.new([]), refuses: Cell<bool> = Cell.new(false), endless: bool = false, asks: bool = true, maker: string = "", way: string = "one way" }
+/// consts each of its runs read and the programs it was; built by the compiler `maker`. It answers a const named in `apart` what that says,
+/// and in as many runs as `strays` yet each const what another is, and in as many as `torn` yet what is no value.
+type Told = { value: string, runs: Cell<List<int>>, programs: Cell<List<string>> = Cell.new([]), refuses: Cell<bool> = Cell.new(false), endless: bool = false, asks: bool = true, maker: string = "", way: string = "one way", apart: Map<string, string> = {}, strays: Cell<int> = Cell.new(0), torn: Cell<int> = Cell.new(0) }
 
 fn told_tool(value: string = "7") -> Told { Told { value: value, runs: Cell.new([]) } }
 
@@ -59,9 +60,15 @@ impl Told {
                     self.runs.push(consts)
                     self.programs.push(calls_program(AvraToolCall.ordered(known.map(it.call))))
                 }
+                let astray = self.strays.get() > 0
+                self.strays.set(self.strays.get() - 1)
+                let unread = self.torn.get() > 0
+                self.torn.set(self.torn.get() - 1)
                 asks.map(
                     (a) -> AvraAnswered {
-                        made: self.makes(a),
+                        made: (if unread { self with { value: "seven of" } } else { self }).makes(
+                            if astray { other_than(a, asks) } else { a },
+                        ),
                         asked: if self.asks { null } else { [] },
                     },
                 )
@@ -74,8 +81,20 @@ impl Told {
     fn makes(a: AvraGeneratorAsk) -> AvraGenerated {
         if self.endless { return AvraGenerated.Overran(a.name) }
         if self.refuses.get() { return AvraGenerated.Failed("its source is refused") }
-        AvraGenerated.Made([AvraMade { text: literal_headed(a.lift?.print ?? "", self.value) }])
+        AvraGenerated.Made(
+            [
+                AvraMade {
+                    text: literal_headed(a.lift?.head() ?? "", self.apart.get(a.name) ?? self.value),
+                },
+            ],
+        )
     }
+}
+
+/// Another const of `asks` than `a` is of, or one of `a`'s own type where it is asked alone.
+fn other_than(a: AvraGeneratorAsk, asks: List<AvraGeneratorAsk>) -> AvraGeneratorAsk {
+    let l? = a.lift else { return a }
+    asks.find(it.lift != null && it.name != a.name) ?? (a with { name: "Z", lift: l with { of: l.of with { package: "elsewhere" } } })
 }
 
 /// How each const named in `names` settles in a program whose module `look` reads a declaration, whose file `src/c.av` is
@@ -736,6 +755,39 @@ spec "a const that reads a declaration of the program" {
         }
         then "a const whose code is refused is left to the program, which says why" {
             same(one(USE + "fn f() -> int { looked(missing) }\n\nconst C: int = f()\n"), "unrun")
+        }
+        then "two consts of one type a tool answers each as the other are neither believed: each is worked out anew, once, by itself" {
+            let two = USE + "const A: int = looked(1)\nconst B: int = looked(2)\n"
+            let swapped = (strays: int) -> {
+                let t = told_tool("1") with { apart: {"B": "2"}, strays: Cell.new(strays) }
+                let said = settled(memory_store(), t, ["A", "B"], two)
+                "${said} ${t.runs.get().map("${it}").join(",")}"
+            }
+            same("${swapped(0)} / ${swapped(1)}", "1 2 2 / 1 2 2,1,1")
+        }
+        then "a const its tool answers as another's, asked anew too, is refused" {
+            let said = settled(
+                memory_store(),
+                told_tool("1") with { strays: Cell.new(99) },
+                ["C"],
+                PLAIN,
+            )
+            facts({"refused": said.contains("does not read back"), "no value": said != "1"})
+        }
+        then "a value that does not read back is asked anew, once, and what reads back then is kept" {
+            let store = memory_store()
+            let t = told_tool("1") with { torn: Cell.new(1) }
+            let first = settled(store, t, ["C"], PLAIN)
+            let next = told_tool("1")
+            same(
+                "${first} ${t.runs.get().length} / ${settled(store, next, ["C"], PLAIN)} ${next.runs.get().length}",
+                "1 2 / 1 0",
+            )
+        }
+        then "an answer that is another const's is kept by no store, so a later run asks it again" {
+            let store = memory_store()
+            let _ = settled(store, told_tool("1") with { strays: Cell.new(99) }, ["C"], PLAIN)
+            same(settled(store, told_tool("1"), ["C"], PLAIN), "1")
         }
         then "a value that does not read back stops it, saying what it was" {
             same(

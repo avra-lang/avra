@@ -21,9 +21,10 @@ const SOUND: string = "println(\"\${n()}\")\n"
 const BARE: string = "println(NAMED)\n"
 const REFUSED: string = "let s: string = n()\n"
 
-/// One that takes a word of a std package that calls SQLite and reaches no call of it, and one that calls it through a std package.
+/// One that takes a word of a std package that calls SQLite and reaches no call of it, and one that reaches the least call of it
+/// that package has.
 const UNCALLED: string = "use @std.db.migrate.{report}\nprintln(\"\${report([]).length}\")\n"
-const LAYERED: string = "use @std.queue_store.queue_store.{open_logged}\nprintln(match open_logged(\"q.db\") { .Ok(_) -> \"open\", .Err(_) -> \"shut\" })\n"
+const LAYERED: string = "use @std.db.apply.{commits}\nprintln(\"\${[commits].length}\")\n"
 
 /// One whose two generators are of two packages, so two tools are built at once.
 const GENERATED: string = "use @std.derive.{Show}\nuse @std.meta.{derive}\nuse @std.validate.{Decode}\n\n@derive(Show)\ntype P = { x: int }\n\n@derive(Decode)\ntype D = { y: int }\n\nprintln(P { x: n() }.show())\n"
@@ -40,6 +41,10 @@ const UNTIL_TOLD: int = 12000
 /// How much text makes a file long to compile, as a build reckons it, and how much does not.
 const LONG: int = 1000000
 const SHORT: int = 100
+
+/// What that clang does first of a compile of SQLite's C: says whether a helper was begun for it, which stands until that C was
+/// asked for. It is who asks, or a child of who asks or of what began that: the two race for it, and the build may be first.
+const SQLITE_ASKED: string = "a=$PPID; by=another; while [ -n \"$a\" ] && [ \"$a\" -gt 1 ]; do ps -ww -e -o pid= -o ppid= -o args= | grep -Eq \"^ *($a +[0-9]+|[0-9]+ +$a) .*--c-beside .*@std[.]sqlite\" && by=helper; a=$(ps -o ppid= -p $a | tr -d ' '); done; echo $by"
 
 impl CProgram {
     /// It laid, its clang one that holds a compile for `looks` at most.
@@ -60,7 +65,7 @@ impl CProgram {
         let clang = tool_from_env("CC", "clang").ok()?.path ?? "clang"
         write_file(
             p.clang(),
-            "#!/bin/sh\ncase \"$*\" in *\"-c avra_runtime.c\"*) echo runtime >> ${p.root}/runtime;; *\"-c vendor/sqlite3.c\"*) ps -o args= -p $PPID >> ${p.root}/sqlite; exit 1;; *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt ${looks} ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *\"-c avra_runtime.c\"*) echo runtime >> ${p.root}/runtime;; *\"-c vendor/sqlite3.c\"*) { ${SQLITE_ASKED}; } >> ${p.root}/sqlite; exit 1;; *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt ${looks} ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
         )
         let _ = must(p.ran("chmod", ["755", p.clang()]))
         p
@@ -111,17 +116,18 @@ impl CProgram {
     /// How many compiles of the runtime's largest file were begun.
     fn runtimes() -> int { (read_text("${self.root}/runtime") catch "").split("\n").filter(it == "runtime").length }
 
-    /// Who began SQLite's C first, over the store `store`, once `main` was built there: none compiles, so a build that wants it is refused.
+    /// Whether SQLite's C was asked for, over the store `store`, as `main` was built there, and a helper begun for it: none
+    /// compiles, so a build that wants it is refused.
     fn sqlite_by(main: string, store: string) -> string {
         write_file("${self.root}/p/src/main.av", main)
         let made = self.ran(self.at.compiler, ["build", "${self.root}/p"], store)
         let first = (read_text("${self.root}/sqlite") catch "").split("\n").first() ?? ""
         let by = when {
-            first.is_empty() -> "nobody"
-            first.contains("--c-beside") -> "its helper"
-            _ -> "another: ${first}"
+            first.is_empty() -> "asked for by nobody"
+            first == "helper" -> "begun by a helper"
+            _ -> "begun by none"
         }
-        "${if made is .Ok { "built" } else { "refused" }}, by ${by}"
+        "${if made is .Ok { "built" } else { "refused" }}, ${by}"
     }
 
     /// The package's C asked for by a helper of its own over the store `store`: how many compiles it took by now.
@@ -246,7 +252,7 @@ spec "the C of a package, begun beside its build" {
         let p = CProgram.laid()
         same(
             "${p.sqlite_by(UNCALLED, "store")} | ${p.sqlite_by(LAYERED, "store")}",
-            "built, by nobody | refused, by its helper",
+            "built, asked for by nobody | refused, begun by a helper",
         )
     }
     then "a clean-up of the store keeps it though no program links it" {

@@ -2,12 +2,15 @@
 //! each name it asked for.
 use @std.io.{exists, read_bytes, read_text, remove}
 use @std.engine.marks.{question}
+use @std.engine.hash.{hash}
+use @std.engine.engine.{in_force, not_kept}
 use @std.meta.{Woven, refusals_read}
 use features.annotations.generated.{
     AvraAnswered,
     AvraGenerated,
     AvraGeneratorAsk,
     AvraMade,
+    generators_run,
     made_of,
 }
 use features.annotations.refused.{problem_of}
@@ -62,11 +65,49 @@ impl AvraToolAnswer {
     }
 }
 
+/// The number an ask tells its tool the call `shown` by, and the tool's program finds it by: the call's own, whatever else a tool holds, so a
+/// tool that holds another list of calls answers the right one or none.
+export fn call_number(shown: string) -> int { hash(shown.bytes()).low & MOST_NUMBER }
+
+const MOST_NUMBER: int = (1 << 62) - 1
+
+/// What `literal_headed` writes before a literal of `length`.
+fn literal_head(print: string, length: int) -> string { "${print} ${length}\n" }
+
 impl AvraGeneratorAsk {
+    /// Whether `made` may be what it is answered: of a const, what bears the const's own head over as much text as that says. Whether the text
+    /// reads back is told by who reads it, once (`read_anew`); whatever else a tool makes is judged as it is woven.
+    fn answered_by(made: AvraGenerated) -> bool {
+        let l? = self.lift else { return true }
+        if !made.ran() { return true }
+        let text? = made.woven_told()?.first()?.text else { return false }
+        text.starts_with(literal_head(l.head(), text.length - text.index_of("\n") - 1))
+    }
+
+    /// What `read` reads of its tool's text asked anew, once: for who read the one it was answered as nothing. What is read is the asker's to keep,
+    /// so a later run finds it there; where this one reads as nothing too, that is this run's alone.
+    fn read_anew<T>(read: fn(string) -> T?) -> T? {
+        let text = if generators_run() {
+            in_force()
+                .told_answer(() -> ctx.generating!.anew(self), (a) -> self.rests_on(a.asked))
+                .made
+                .woven()
+                .first()?.text
+        } else {
+            null
+        }
+        let value = if text == null { null } else { read(text!) }
+        if value == null { not_kept() }
+        value
+    }
+
     /// What its tool told of what it made, read back and woven; none where it does not read back, being outside data whatever
     /// wrote it. Asked apart from the answer, so octets told again as they were are neither read nor woven again.
     @question
-    fn told_woven() -> List<AvraMade>? { self.answered().made.woven_told()?.map(made_of) }
+    fn told_woven() -> List<AvraMade>? {
+        let made = self.answered().made
+        if self.answered_by(made) { made.woven_told()?.map(made_of) } else { null }
+    }
 
     /// The declarations made of its item, each beside the runs its templates spell: none where none were.
     fn woven() -> List<Woven> {
