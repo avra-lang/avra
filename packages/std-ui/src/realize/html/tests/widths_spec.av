@@ -1,0 +1,140 @@
+// A layout that changes with the page's width: the rules the sheet holds it by, what a page with none is
+// written, and what a target that knows its own width draws.
+use @std.ui.components.{button, column, surface, text}
+use @std.ui.env.{Env}
+use @std.ui.realize.html.css.{class_names, rules_of, distinct_rules, page_sheet, box_vars}
+use @std.ui.realize.html.html.{render}
+use @std.ui.realize.native.element.{lowered as native}
+use @std.ui.realize.native.fact.{What}
+use @std.ui.realize.tests.support.{boxed, text_node}
+use @std.ui.realize.tui.tui.{render as drawn}
+use @std.ui.headless.{headless}
+use @std.ui.style.layout.{Layout}
+use @std.ui.style.theme.{default_theme}
+use @std.ui.style.tokens.{Width}
+use @std.ui.tree.node.{Node}
+use @std.ui.tree.outline.{outline}
+
+/// A column that is a row from `Expanded` up.
+fn turning(own: Layout, kids: List<Node>) -> Node {
+    boxed(.Column, own.from(.Expanded, Layout { direction: .Row }), kids)
+}
+
+/// A box that changes at both steps.
+fn stepped_box() -> Node {
+    let layout = Layout { gap: .M, width: .Fixed(100) }
+        .from(.Medium, Layout { width: .Fixed(200) })
+        .from(.Expanded, Layout { width: .Fixed(300), gap: .L })
+    boxed(.Column, layout, [])
+}
+
+/// A part left out of a page narrower than `Medium`.
+fn aside() -> Node {
+    boxed(
+        .Surface,
+        Layout { hidden: true }.from(.Medium, Layout { hidden: false }),
+        [text_node("menu")],
+    )
+}
+
+fn names(n: Node) -> string { class_names(n).join(" ") }
+
+fn sheet(n: Node) -> string { page_sheet(distinct_rules(rules_of(n)), default_theme) }
+
+fn vars(n: Node) -> string { ["${v.name}=${v.value}" for v in box_vars(n.box)].join(" ") }
+
+fn pages() -> column {
+    column {
+        surface {
+            layout: aside().box.layout
+            button "Menu"
+        }
+        text "read"
+    }
+}
+
+spec "std/ui widths — the sheet" {
+    given "a column that is a row on a wide page" {
+        then "each axis is held to the widths that lay along it, and the gap a row keeps comes with it" {
+            names(turning(Layout {}, [])) == "under-expanded:dir-col expanded:gap-s expanded:dir-row"
+        }
+        then "the sheet asks the page's width where the theme begins the step" {
+            let css = sheet(turning(Layout {}, []))
+            css.contains(
+                    "@media (width>=1024px){.expanded\\:dir-row{display:flex;flex-direction:row}}",
+                ) &&
+                css.contains(
+                    "@media (width<1024px){.under-expanded\\:dir-col{display:flex;flex-direction:column}}",
+                )
+        }
+        then "a child that fills takes the room along the axis of each width" {
+            let css = sheet(turning(Layout {}, [boxed(.Surface, Layout { width: .Fill }, [])]))
+            css.contains(
+                    "@media (width>=1024px){.expanded\\:dir-row>.w-fill{flex:var(--grow) 1 0%;min-width:0}}",
+                ) &&
+                css.contains(
+                    "@media (width<1024px){.under-expanded\\:dir-col>.w-fill{align-self:stretch}}",
+                )
+        }
+    }
+    given "a box of three widths" {
+        then "each width rides a value of its own" { vars(stepped_box()) == "w-under-medium=100px w-medium-under-expanded=200px w-expanded=300px" }
+        then "a middle width ends where the next begins" {
+            names(stepped_box()) == ["${b}:w ${b}:dir-col ${b}:${gap} ${b}:w-fixed" for b, gap in {"under-medium": "gap-m", "medium-under-expanded": "gap-m", "expanded": "gap-l"}]
+                .join(" ")
+        }
+        then "a band hands its value to the property every fixed width reads" {
+            sheet(stepped_box()).contains(
+                "@media (width>=640px) and (width<1024px){.medium-under-expanded\\:w{--w:var(--w-medium-under-expanded)}}",
+            )
+        }
+    }
+    given "a part left out of a narrow page" {
+        then "it is not drawn there, whatever its axis" {
+            sheet(aside()).contains(
+                "@media (width<640px){.under-medium\\:hide{display:none!important}}",
+            )
+        }
+    }
+    given "a page that asks no width" {
+        then "its document holds nothing of one" {
+            let page = render(boxed(.Column, Layout { gap: .M }, [text_node("a")]), Env {})
+            !page.contains("width>=") &&
+                !page.contains("width<") &&
+                !page.contains("expanded") &&
+                !page.contains("hide")
+        }
+    }
+}
+
+spec "std/ui widths — targets that know their own" {
+    given "a layout at each step" {
+        then "a step keeps what a narrower one said and it does not" {
+            let l = stepped_box().box.layout
+            l.at(.Medium).gap == .M &&
+                l.at(.Medium).width is .Fixed(200) &&
+                l.at(.Expanded).gap == .L &&
+                l.at(null).width is .Fixed(100)
+        }
+    }
+    given "a terminal" {
+        then "a wide one shows the part, and a narrow one leaves it out" {
+            drawn(aside(), Env {}, 100) == "menu" && drawn(aside(), Env {}, 60) == ""
+        }
+        then "a wide one lays the two side by side" {
+            drawn(turning(Layout {}, [text_node("a"), text_node("b")]), Env {}, 130) == "a b"
+        }
+    }
+    given "a screen of no width" {
+        then "it is the narrowest page: a control left out there is not on it" {
+            let s = headless(pages)
+            outline(aside()) == "" && !s.press("Menu")
+        }
+    }
+    given "a native host" {
+        then "it is told each fact and the step it holds from" {
+            let facts = native(aside())[0].facts
+            [f.from for f in facts if f.what == What.Hidden] == [null, Width.Medium]
+        }
+    }
+}

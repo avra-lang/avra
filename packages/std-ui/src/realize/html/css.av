@@ -8,18 +8,37 @@
 //! value ever reaches a class name.
 use style.box.{Box}
 use style.style.{Style, StateStyle, Interaction}
-use style.layout.{Axis, Align, Distribute, Wrap, Sizing, Edge, Layout, around}
+use style.layout.{Axis, Align, Distribute, Wrap, Sizing, Edge, Layout, around, WidthLayout}
 use style.theme.{Theme, Mode, Contrast, Dial, Shades, plain}
 use style.look.{Ground, Measure, Wear, worn}
 use tree.node.{Node, Prim, Attribute, Stamp, own_axis, gap_between}
+use realize.html.widths.{band_rules, band_vars, asked_at, turned_lines}
 use style.tokens.{Size, Tone, Ink, Font, Level, TypeSize, LineHeight, Tracking}
 use realize.html.tags.{HtmlTag}
 
 /// One atomic rule: its class name (already state-prefixed), the state
-/// it applies in, the selector it applies under (the parent axis a size
-/// or a growth speaks for; nothing for a rule that needs no parent), and
-/// the declaration it carries.
-export type CssRule = { name: string, state: Interaction?, under: string, decl: string }
+/// it applies in, the declaration it carries, the parent axis a size
+/// or a growth speaks for (`along`; none for a rule that needs no parent),
+/// the axis it lays its own children along (`lays`), and the widths of the
+/// page it holds in.
+export type CssRule = {
+    name: string,
+    state: Interaction?,
+    decl: string,
+    along: Axis? = null,
+    lays: Axis? = null,
+    span: WidthLayout? = null,
+}
+
+impl CssRule {
+    /// The selector of the parent it applies under.
+    fn under() -> string {
+        match self.along {
+            a? -> ".${axis_word(a).name}>"
+            null -> ""
+        }
+    }
+}
 
 /// The pseudo-class a state maps to on the web — ONE match, so no
 /// per-row aggregate settles.
@@ -42,20 +61,13 @@ fn prefixed(name: string, state: Interaction?) -> string {
 /// One rule, or nothing when the field was not given.
 fn rule(name: string, state: Interaction?, decl: string) -> List<CssRule> {
     if name == "" { return [] }
-    [CssRule { name: prefixed(name, state), state: state, under: "", decl: decl }]
+    [CssRule { name: prefixed(name, state), state: state, decl: decl }]
 }
 
 /// A rule that applies to a child of a parent laid along `parent`: what a
 /// size or a growth means depends on the axis it sits on.
 fn scoped(parent: Axis, name: string, state: Interaction?, decl: string) -> List<CssRule> {
-    [
-        CssRule {
-            name: prefixed(name, state),
-            state: state,
-            under: ".${axis_word(parent).name}>",
-            decl: decl,
-        },
-    ]
+    [CssRule { name: prefixed(name, state), state: state, along: parent, decl: decl }]
 }
 
 fn across(a: Axis) -> Axis {
@@ -138,7 +150,7 @@ fn face_word(f: Font) -> CssWord {
 }
 
 /// The wrappers: a token, its state and its word.
-fn axis_rule(a: Axis?, state: Interaction?) -> List<CssRule> { opted(a, state, axis_word) }
+fn axis_rule(a: Axis?, state: Interaction?) -> List<CssRule> { [r with { lays: a } for r in opted(a, state, axis_word)] }
 
 fn gap_rule(z: Size?, state: Interaction?) -> List<CssRule> { opted(z, state, gap_word) }
 
@@ -278,6 +290,9 @@ fn order_rule(n: int, state: Interaction?) -> List<CssRule> {
     rule("order", state, "order:var(--order)")
 }
 
+/// A box left out, whatever its axis would draw it as.
+fn hidden_rule(on: bool) -> List<CssRule> { if on { rule("hide", null, "display:none!important") } else { [] } }
+
 fn wrap_word(w: Wrap) -> CssWord {
     match w {
         .NoWrap -> CssWord { name: "wrap-no", decl: "flex-wrap:nowrap" },
@@ -312,6 +327,7 @@ fn layout_rules(l: Layout, state: Interaction?) -> List<CssRule> {
         margin_rules(l.margin, state),
         grow_rule(l.grow, state),
         order_rule(l.order, state),
+        hidden_rule(l.left_out()),
     ].flatten()
 }
 
@@ -331,15 +347,16 @@ fn appearance_rules(s: Style, state: Interaction?) -> List<CssRule> {
 
 // ── the rules a box names ───────────────────────────────────────
 
-impl Box {
-    /// Every atomic rule this box names: its layout and appearance, then
-    /// one group per interaction state.
+impl Style {
+    /// Every atomic rule this look names: itself at rest, then one group per
+    /// interaction state.
     fn rules() -> List<CssRule> {
-        mut out = layout_rules(self.layout, null).concat(appearance_rules(self.style, null))
-        for ss in self.style.states { out = out.concat(appearance_rules(ss.style, ss.state)) }
+        mut out = appearance_rules(self, null)
+        for ss in self.states { out = out.concat(appearance_rules(ss.style, ss.state)) }
         out
     }
 }
+
 /// One custom property a node writes: a value a class reads, so no value
 /// ever reaches a class name.
 export type CssVar = { name: string, value: string }
@@ -361,13 +378,18 @@ fn size_var(name: string, s: Sizing?) -> List<CssVar> {
 
 /// The custom properties a box writes on its node: its fixed sizes, its growth
 /// and its order — the values its `w-fixed`, `h-fixed`, `grow` and `order`
-/// classes read.
+/// classes read, one of each a band where the page's width changes them.
 export fn box_vars(box: Box) -> List<CssVar> {
+    if box.layout.widths.is_empty() { layout_vars(box.layout) } else { band_vars(box.layout) }
+}
+
+/// The properties one layout's values ride.
+export fn layout_vars(l: Layout) -> List<CssVar> {
     [
-        size_var("w", box.layout.width),
-        size_var("h", box.layout.height),
-        if box.layout.grow > 0 { [CssVar { name: "grow", value: "${box.layout.grow}" }] } else { [] },
-        if box.layout.order != 0 { [CssVar { name: "order", value: "${box.layout.order}" }] } else { [] },
+        size_var("w", l.width),
+        size_var("h", l.height),
+        if l.grow > 0 { [CssVar { name: "grow", value: "${l.grow}" }] } else { [] },
+        if l.order != 0 { [CssVar { name: "order", value: "${l.order}" }] } else { [] },
     ].flatten()
 }
 
@@ -376,9 +398,15 @@ export fn box_vars(box: Box) -> List<CssVar> {
 /// its box. An item flows as its element does: a flex box draws no list
 /// marker.
 export fn node_rules(prim: Prim, box: Box) -> List<CssRule> {
+    let laid = if box.layout.widths.is_empty() { laid_rules(prim, box) } else { band_rules(prim, box) }
+    laid.concat(box.style.rules())
+}
+
+/// Every rule a node's layout names, for a page of one width.
+export fn laid_rules(prim: Prim, box: Box) -> List<CssRule> {
     let axis = if box.layout.direction == null { axis_rule(own_axis(prim), null) } else { [] }
     let gap = if box.layout.gap == null { gap_rule(gap_between(prim, box), null) } else { [] }
-    axis.concat(gap).concat(box.rules())
+    axis.concat(gap).concat(layout_rules(box.layout, null))
 }
 
 /// The height a window's spacer stands for, in pixels: its unbuilt rows at the
@@ -416,8 +444,9 @@ export fn distinct_rules(rules: List<CssRule>) -> List<CssRule> {
     mut seen: List<string> = []
     mut out: List<CssRule> = []
     for r in rules {
-        if !seen.contains("${r.under}${r.name}") {
-            seen = seen.concat(["${r.under}${r.name}"])
+        let told = "${r.under()}${r.name}"
+        if !seen.contains(told) {
+            seen = seen.concat([told])
             out = out.concat([r])
         }
     }
@@ -458,6 +487,7 @@ fn layout_vocabulary() -> List<CssRule> {
         sizing_rule(.Column, "h", "height", "min-height", Sizing.Percent(0.0), null),
         grow_rule(1, null),
         order_rule(1, null),
+        hidden_rule(true),
     ].flatten()
 }
 
@@ -477,8 +507,9 @@ fn appearance_vocabulary() -> List<CssRule> {
     ].flatten()
 }
 
-/// EVERY RULE THE VOCABULARY CAN NAME, once, in a fixed order: no value ever
-/// reaches a class name, so what a tree names is always a subset of this.
+/// EVERY RULE THE VOCABULARY CAN NAME on a page of any width, once, in a fixed order: no value ever
+/// reaches a class name, so what a tree names is always a subset of this, or one of these held to a
+/// step of the page's width.
 /// It is the same for every program on this version of the vocabulary.
 export fn all_rules() -> List<CssRule> { distinct_rules(layout_vocabulary().concat(appearance_vocabulary())) }
 
@@ -577,7 +608,7 @@ fn vars_under(selector: string, t: Theme) -> string {
 }
 
 /// A class name as a selector; `:` in a state prefix is escaped.
-fn selector(name: string) -> string { ".${name.replace(":", "\\:")}" }
+export fn selector(name: string) -> string { ".${name.replace(":", "\\:")}" }
 
 fn pseudo_of(s: Interaction?) -> string {
     match s {
@@ -586,13 +617,13 @@ fn pseudo_of(s: Interaction?) -> string {
     }
 }
 
-fn rule_source(r: CssRule) -> string { "${r.under}${selector(r.name)}${pseudo_of(r.state)}{${r.decl}}" }
+fn rule_source(r: CssRule) -> string { rule_under(r, r.under()) }
+
+/// A rule's text under the selector `under`.
+export fn rule_under(r: CssRule, under: string) -> string { "${under}${selector(r.name)}${pseudo_of(r.state)}{${r.decl}}" }
 
 /// These tags as one selector.
 fn tags(of: List<HtmlTag>) -> string { [t.word() for t in of].join(",") }
-
-/// The axis classes, as what an element that is no flex box does not wear.
-fn unflexed() -> string { [":not(.${axis_word(a).name})" for a in [Axis.Row, .Column]].join("") }
 
 /// What the page is under every node, read from the same variables: the
 /// web's plumbing, never a look a theme gives a primitive. The page wears
@@ -615,7 +646,7 @@ fn base_rules() -> List<string> {
         "${tags([.Fieldset])}{min-width:0}",
         "${tags([.H1, .H2, .H3, .H4, .H5, .H6, .Hr])}{margin:0}",
         "${tags([.Label])}{display:inline-flex;align-items:center;${gap_word(.Xs).decl}}",
-        "${tags([.Li])}${unflexed()}>*+*{margin-inline-start:var(--space-${Size.S.word()})}",
+        "${tags([.Li])}:not([class*=dir-])>*+*{margin-inline-start:var(--space-${Size.S.word()})}",
         "${tags([.Dialog])}{position:fixed;inset-block:0}",
         "${tags([.Dialog])}:not([open]){display:none}",
     ]
@@ -867,7 +898,9 @@ export fn page_sheet_of(rules: List<CssRule>, p: PageDrawn) -> string {
 }
 
 /// What a page wears of its themes: the page's own, and each a subtree of it is drawn in.
-export fn worn_by_page(p: PageDrawn) -> string { "${worn_by(p.theme)}${scoped_sheet(p.root, p.theme)}" }
+export fn worn_by_page(p: PageDrawn) -> string {
+    "${worn_by(p.theme)}${scoped_sheet(p.root, p.theme)}${p.theme.width.medium} ${p.theme.width.expanded}"
+}
 
 /// What a page wears of its theme: the variables every class reads and the
 /// look of every primitive. A page whose theme moves either is sent its
@@ -880,6 +913,7 @@ export fn page_sheet(rules: List<CssRule>, t: Theme) -> string {
     [root_vars(t)]
         .concat(base_rules())
         .concat(look_sheet(t))
-        .concat([rule_source(r) for r in rules])
+        .concat([asked_at(r.span, rule_source(r), t) for r in rules])
+        .concat(turned_lines(rules, t))
         .join("\n")
 }

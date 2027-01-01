@@ -2,7 +2,7 @@
 //! distribution, wrapping, sizing and the logical edges. Geometry is
 //! here and nowhere else; `Style` never carries a gap or a pad. Values
 //! are token steps, never pixels.
-use style.tokens.{Size}
+use style.tokens.{Size, Width}
 
 /// The main axis of a flex container.
 export enum Axis { Row, Column }
@@ -32,6 +32,10 @@ export type Edge = {
 /// Every edge the same step.
 export fn around(z: Size) -> Edge { Edge { start: z, end: z, top: z, bottom: z } }
 
+/// The whole layout a page has between two of its steps, none being the page's own end. `word` says
+/// which two.
+export type WidthLayout = { from: Width? = null, until: Width? = null, word: string, layout: Layout }
+
 /// The placement a container or component asks for.
 export type Layout = {
     direction: Axis? = null,
@@ -49,4 +53,68 @@ export type Layout = {
     /// the step stated on each edge and at least what the device keeps clear there.
     inset: Edge? = null,
     order: int = 0,
+    /// Whether the box is left out: drawn nowhere, and reached by nobody.
+    hidden: bool? = null,
+    /// What `from` left of each width of the page, the narrowest first: none where every page is laid
+    /// out alike.
+    widths: List<WidthLayout> = [],
+}
+
+impl Width {
+    /// Its place among the steps, the narrowest first.
+    fn order_in() -> int { Width.every().index_of(self) ?? 0 }
+}
+
+/// The widths from one step until another, and the layout a page has there.
+fn spanning(from: Width?, until: Width?, layout: Layout) -> WidthLayout {
+    let low = [w!.word() for w in [from] if w != null]
+    WidthLayout {
+        from: from,
+        until: until,
+        word: low.concat(["under-${w!.word()}" for w in [until] if w != null]).join("-"),
+        layout: layout,
+    }
+}
+
+impl Layout {
+    /// This layout, and from the step `w` up what `by` names in place of it: a field `by` leaves out
+    /// stays as it is, and an edge is stated whole. Steps are said narrowest first.
+    fn from(w: Width, by: Layout) -> Layout {
+        let starts = [s for s in Width.every() if s == w || self.widths.any(it.from == s)]
+        let wider = [spanning(
+            s,
+            starts.get(i + 1),
+            if s.order_in() < w.order_in() { self.at(s) } else { self.at(s).changed(by) },
+        ) for i, s in starts]
+        self with { widths: [spanning(null, starts.first(), self.at(null))].concat(wider) }
+    }
+
+    /// The layout of a page at the step `w`: none for one narrower than every step.
+    fn at(w: Width?) -> Layout {
+        let reached = [b.layout for b in self.widths if b.from == null || w != null && b.from!.order_in() <= w!.order_in()]
+        reached.last() ?? self with { widths: [] }
+    }
+
+    /// This layout with what `by` names in place of its own.
+    fn changed(by: Layout) -> Layout {
+        Layout {
+            direction: by.direction ?? self.direction,
+            wrap: by.wrap ?? self.wrap,
+            gap: by.gap ?? self.gap,
+            pad: by.pad ?? self.pad,
+            margin: by.margin ?? self.margin,
+            align: by.align ?? self.align,
+            distribute: by.distribute ?? self.distribute,
+            width: by.width ?? self.width,
+            height: by.height ?? self.height,
+            grow: if by.grow == 0 { self.grow } else { by.grow },
+            aspect: by.aspect ?? self.aspect,
+            inset: by.inset ?? self.inset,
+            order: if by.order == 0 { self.order } else { by.order },
+            hidden: by.hidden ?? self.hidden,
+        }
+    }
+
+    /// Whether the box is left out.
+    fn left_out() -> bool { self.hidden ?? false }
 }
