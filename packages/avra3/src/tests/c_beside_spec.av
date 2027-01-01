@@ -10,20 +10,23 @@ use @std.text.{repeat}
 use @std.time.{Clock, ms, now_ms, sleep}
 use std_root.{STD_ROOT}
 
-/// A program, the package of C it may call, and the clang its builds run.
-type CProgram = { root: string, at: TestStand }
+/// A program, the package of C it may call, and the clang its builds run. That package wears a name no other case's does: a file
+/// of C is known by its package and its path, so two of one name are compiled one at a time over a store, and a case would wait
+/// for the clang another holds.
+type CProgram = { root: string, at: TestStand, c: string }
 
-/// A source that says what the C answers, one that takes the package's text and none of its C, and one no build takes.
-const SOUND: string = "use @o.q.{n}\nprintln(\"\${n()}\")\n"
-const BARE: string = "use @o.q.{NAMED}\nprintln(NAMED)\n"
-const REFUSED: string = "use @o.q.{n}\nlet s: string = n()\n"
+/// What follows the first line of a source that says what the C answers, of one that takes the package's text and none of its C,
+/// and of one no build takes.
+const SOUND: string = "println(\"\${n()}\")\n"
+const BARE: string = "println(NAMED)\n"
+const REFUSED: string = "let s: string = n()\n"
 
 /// One that takes a word of a std package that calls SQLite and reaches no call of it, and one that calls it through a std package.
 const UNCALLED: string = "use @std.db.migrate.{report}\nprintln(\"\${report([]).length}\")\n"
 const LAYERED: string = "use @std.queue_store.queue_store.{open_logged}\nprintln(match open_logged(\"q.db\") { .Ok(_) -> \"open\", .Err(_) -> \"shut\" })\n"
 
 /// One whose two generators are of two packages, so two tools are built at once.
-const GENERATED: string = "use @o.q.{n}\nuse @std.derive.{Show}\nuse @std.meta.{derive}\nuse @std.validate.{Decode}\n\n@derive(Show)\ntype P = { x: int }\n\n@derive(Decode)\ntype D = { y: int }\n\nprintln(P { x: n() }.show())\n"
+const GENERATED: string = "use @std.derive.{Show}\nuse @std.meta.{derive}\nuse @std.validate.{Decode}\n\n@derive(Show)\ntype P = { x: int }\n\n@derive(Decode)\ntype D = { y: int }\n\nprintln(P { x: n() }.show())\n"
 
 /// How many looks, 50 ms apart, a compile is held for that is let go on: a minute at most. And for one nobody lets go on: 3 s, in
 /// which a second one of the same C would begin.
@@ -41,14 +44,14 @@ const SHORT: int = 100
 impl CProgram {
     /// It laid, its clang one that holds a compile for `looks` at most.
     static fn laid(looks: int = HELD) -> CProgram {
-        let p = CProgram { root: case_dir(), at: standing() }
+        let p = CProgram { root: case_dir(), at: standing(), c: "q${this_process()}" }
         write_file(
             "${p.root}/p/avra.toml",
-            "[package]\nname = \"@o/p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@o/q\" = { path = \"../q\" }\n",
+            "[package]\nname = \"@o/p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@o/${p.c}\" = { path = \"../q\" }\n",
         )
         write_file(
             "${p.root}/q/avra.toml",
-            "[package]\nname = \"@o/q\"\nversion = \"0.0.1\"\n\n[link]\ndefines = [\"Q=1\"]\n",
+            "[package]\nname = \"@o/${p.c}\"\nversion = \"0.0.1\"\n\n[link]\ndefines = [\"Q=1\"]\n",
         )
         write_file(
             "${p.root}/q/src/lib.av",
@@ -70,6 +73,9 @@ impl CProgram {
 
     /// The file that lets it go on, where it does before it has waited all it may.
     fn free() -> string { "${self.root}/free" }
+
+    /// A source that takes `word` of the package of C, then goes on as `rest`.
+    fn taking(word: string, rest: string) -> string { "use @o.${self.c}.{${word}}\n${rest}" }
 
     /// The source `main` written, and C that answers `n` in a file of `long` octets no build saw before.
     fn written(main: string, n: int, long: int) {
@@ -121,7 +127,11 @@ impl CProgram {
     /// The package's C asked for by a helper of its own over the store `store`: how many compiles it took by now.
     fn helped(store: string) -> string {
         let _ = must(
-            self.ran(self.at.compiler, ["--c-beside", self.at.std, "@o.q", "${self.root}/q"], store),
+            self.ran(
+                self.at.compiler,
+                ["--c-beside", self.at.std, "@o.${self.c}", "${self.root}/q"],
+                store,
+            ),
         )
         self.compiles()
     }
@@ -179,7 +189,7 @@ impl CProgram {
     }
 }
 
-/// A program no build takes, longer to read the greater `n` is; no two of two names share a fn.
+/// What follows the first line of a program no build takes, longer to read the greater `n` is; no two of two names share a fn.
 fn refusing(name: string, n: int) -> string {
     "${REFUSED}${["fn ${name}${n}_${i}(x: int) -> int { x + ${i} }\n" for i in 0..200 << n].join("")}"
 }
@@ -189,7 +199,7 @@ fn refusing(name: string, n: int) -> string {
 fn refused_at_work(p: CProgram) -> string {
     for n in 0..8 {
         if !p.lines().is_empty() { break }
-        p.written(refusing("f", n), 7, LONG)
+        p.written(p.taking("n", refusing("f", n)), 7, LONG)
         let said = p.built()
         if said != "refused" { return said }
     }
@@ -200,10 +210,10 @@ fn refused_at_work(p: CProgram) -> string {
 /// show: one half as long to read, with long C, began its own.
 fn short_left(p: CProgram) -> string {
     for n in 0..8 {
-        p.written(refusing("s", n + 1), 8, SHORT)
+        p.written(p.taking("n", refusing("s", n + 1)), 8, SHORT)
         let short = p.built()
         let left = p.compiles()
-        p.written(refusing("l", n), 8, LONG)
+        p.written(p.taking("n", refusing("l", n)), 8, LONG)
         let long = p.built()
         if "${short} ${long}" != "refused refused" { return "${short} ${long}" }
         if p.compiles() != left { return "refused ${left}" }
@@ -221,12 +231,12 @@ spec "the C of a package, begun beside its build" {
     }
     then "a program that takes none of it links while it is compiled, and it is kept for the one that does" {
         let p = CProgram.laid()
-        p.written(BARE, 7, LONG)
+        p.written(p.taking("NAMED", BARE), 7, LONG)
         let bare = p.built()
         let first = p.compiles_begun()
         write_file(p.free(), "")
         let rested = p.compiles_at_rest()
-        write_file("${p.root}/p/src/main.av", SOUND)
+        write_file("${p.root}/p/src/main.av", p.taking("n", SOUND))
         same(
             "${bare} ${first} | ${rested} | ${p.built()} ${p.compiles()}",
             "q begun 1, at work 1, ended 0 | begun 1, at work 0, ended 1 | 7 begun 1, at work 0, ended 1",
@@ -241,7 +251,7 @@ spec "the C of a package, begun beside its build" {
     }
     then "a clean-up of the store keeps it though no program links it" {
         let p = CProgram.laid(0)
-        p.written(SOUND, 7, LONG)
+        p.written(p.taking("n", SOUND), 7, LONG)
         let made = p.helped("store")
         let _ = must(p.ran(p.at.compiler, ["--collect", "--force"], "store"))
         same(
@@ -251,14 +261,18 @@ spec "the C of a package, begun beside its build" {
     }
     then "asked for by a helper alone, a short one is made and kept too, and one that does not compile is told" {
         let p = CProgram.laid(0)
-        p.written(SOUND, 7, SHORT)
+        p.written(p.taking("n", SOUND), 7, SHORT)
         let made = p.helped("store")
         let _ = must(p.ran(p.at.compiler, ["--collect", "--force"], "store"))
         let again = p.helped("store")
         write_file("${p.root}/q/src/c/broken.c", "int broken(void) { return\n")
-        let told = p.ran(p.at.compiler, ["--c-beside", p.at.std, "@o.q", "${p.root}/q"], "store")
+        let told = p.ran(
+            p.at.compiler,
+            ["--c-beside", p.at.std, "@o.${p.c}", "${p.root}/q"],
+            "store",
+        )
         same(
-            "${made} | ${again} | ${match told { .Ok(_) -> "nothing told", .Err(why) -> if why.contains("the C of `@o.q`") && why.contains("broken.c") { "told" } else { why } }}",
+            "${made} | ${again} | ${match told { .Ok(_) -> "nothing told", .Err(why) -> if why.contains("the C of `@o.${p.c}`") && why.contains("broken.c") { "told" } else { why } }}",
             "begun 1, at work 0, ended 1 | begun 1, at work 0, ended 1 | told",
         )
     }
@@ -267,7 +281,7 @@ spec "the C of a package, begun beside its build" {
         for f in ["a", "b", "c"] {
             write_file(
                 "${p.root}/p/src/${f}.av",
-                "use @o.q.{n}\n\nexport fn ${f}() -> int { n() }\n",
+                p.taking("n", "\nexport fn ${f}() -> int { n() }\n"),
             )
         }
         p.written("use a.{a}\nuse b.{b}\nuse c.{c}\nprintln(\"\${a() + b() + c()}\")\n", 7, LONG)
@@ -275,12 +289,12 @@ spec "the C of a package, begun beside its build" {
     }
     then "two builds at once compile a short one once: one is at it, and the other waits for what it makes" {
         let p = CProgram.laid(SLOW)
-        p.written(SOUND, 7, SHORT)
+        p.written(p.taking("n", SOUND), 7, SHORT)
         same("${p.two_built()} | ${p.compiles()}", "7 7 | begun 1, at work 0, ended 1")
     }
     then "a long one holds up no tool, and tools built at once over an empty store compile the runtime's C once between them" {
         let p = CProgram.laid(UNTIL_TOLD)
-        p.written(GENERATED, 7, LONG)
+        p.written(p.taking("n", GENERATED), 7, LONG)
         same(
             "${p.made_held(["build"], "store")} | ${p.runtimes()}",
             "made, 2 tools, begun 1, at work 1, ended 0 | 1",
@@ -289,7 +303,7 @@ spec "the C of a package, begun beside its build" {
     then "a check, which links nothing, has its tools find that C made too" {
         let p = CProgram.laid()
         write_file(p.free(), "")
-        p.written(GENERATED, 7, SHORT)
+        p.written(p.taking("n", GENERATED), 7, SHORT)
         let checked = p.ran(p.at.compiler, ["check", "${p.root}/p"], "store")
         same(
             "${if checked is .Ok { "checked" } else { "not checked" }}, ${p.tools()} tools | ${p.runtimes()}",
@@ -299,7 +313,7 @@ spec "the C of a package, begun beside its build" {
     then "a short one is compiled by the link alone" {
         let p = CProgram.laid()
         write_file(p.free(), "")
-        p.written(SOUND, 7, SHORT)
+        p.written(p.taking("n", SOUND), 7, SHORT)
         let first = p.built()
         let once = p.compiles()
         same(
