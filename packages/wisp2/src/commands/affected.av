@@ -2,7 +2,8 @@
 //! merge-base with its trunk where none is named; the working tree's own edits and new files besides) owe every
 //! package a run of which finds one of them: its own files, the sources of each package its files name, by an import or
 //! by a path, and of all those import in turn (`found_by`, the rule its kept verdicts are keyed by, so a verdict that is
-//! let go of is asked again), and what lies in a folder one of its files told it read past those (`read_past.av`). A
+//! let go of is asked again), and what lies in a folder one of its files told it read past those (`read_past.av`): one that
+//! no landing has heard yet may read anything, so any change owes its package. A
 //! change to any test owes the suite that holds every test to a law, and one to any source the suite that holds every source to one. A change inside THE NEW COMPILER — a package
 //! avra3's library is made of, or the runtime it links — owes every suite, since the new compiler builds every one. The OLD compiler's packages owe nothing: `cli`, what reaches it, and what outside the new compiler only
 //! they reach. Suites are ordered by how much of the new compiler each one's library reaches, most first. Each is run by
@@ -20,6 +21,7 @@ use remote.known.{main_checkout}
 use remote.lane.{RemoteLane}
 use remote.package_tests.{RemotePackage, specs_unjudged}
 use remote.read_past.{EVERYTHING, is_past, past_told}
+use remote.round.{RUNNERS_HOST}
 use remote.spec_key.{PAST, UNTRACED, VERDICTS, files_named, found_by, is_found, named_by, places_of}
 use remote.tree.{RemoteFile, RemoteTree}
 
@@ -195,7 +197,7 @@ fn tree_packages(files: List<RemoteFile>) -> Result<List<Package>, string> {
     let held = held_by(files)
     let dirs = in_order([d for d in held.keys() if exists(manifest_path(d))])
     .Ok(
-        [package_of(d, held.get(d)?.get() ?? [], [n for n in dirs if n != d], names) with { found: found_by(joined_path(PACKAGES, d), places, names), past: past_of(main, d, files) } for d in dirs],
+        [package_of(d, held.get(d)?.get() ?? [], [n for n in dirs if n != d], names) with { found: found_by(joined_path(PACKAGES, d), places, names), past: past_of(main, d, files, heard_of(d, held.get(d)?.get() ?? [])?) } for d in dirs],
     )
 }
 
@@ -213,15 +215,20 @@ fn held_by(files: List<RemoteFile>) -> Map<string, Cell<List<string>>> {
     held
 }
 
+/// The test files of the package at `dir`, which holds `files`, that a landing hears: those a runner judges before it lands.
+fn heard_of(dir: string, files: List<string>) -> Result<List<string>, string> {
+    .Ok(
+        [t.file.of for t in RemotePackage(dir).tests_of(files.map("${PACKAGES}/${dir}/${it}"), ".")? if !t.after_landing && (t.host ?? RUNNERS_HOST) == RUNNERS_HOST],
+    )
+}
+
 /// The folders the files of the package at `dir` told they read past its key, as the main checkout at `main` keeps them; everything
-/// where one of `files` there is judged with no trace.
-fn past_of(main: string, dir: string, files: List<RemoteFile>) -> List<string> {
+/// where one of `files` there is judged with no trace, or one of its `tests` was heard by no landing.
+fn past_of(main: string, dir: string, files: List<RemoteFile>, tests: List<string>) -> List<string> {
     let kept = joined_path(main, "${VERDICTS}/${dir}")
-    past_told(text_at(joined_path(kept, PAST)) ?? "")
-        .values()
-        .flatten()
-        .concat(if files_named(kept, UNTRACED, files).is_empty() { [] } else { [EVERYTHING] })
-        .distinct()
+    let told = past_told(text_at(joined_path(kept, PAST)) ?? "")
+    let unknown = tests.any((t) -> !told.has(t)) || !files_named(kept, UNTRACED, files).is_empty()
+    told.values().flatten().concat(if unknown { [EVERYTHING] } else { [] }).distinct()
 }
 
 /// The package at `dir` that holds `files` and names what `names` says, beside the packages `others`.
