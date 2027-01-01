@@ -1,0 +1,88 @@
+//! THE WITHHELD LAW, READ: each place a program names a fn marked `@withheld`, called or read as a value, and each `impl`
+//! that withholds a method its trait does not. A call through a trait's bound or a `dyn` names the trait's method, so that
+//! one's mark is read there, and no impl beneath it may say what its callers would not hear.
+//!
+//! COST: one probe of its declaration for each fn read by a name no scope of the file defines, and one look-up of the member for
+//! each method named; the fns around one are read only where it is withheld.
+use @std.syntax.{FN}
+use avra.{
+    AvraImpl_,
+    AvraStep,
+    AvraStmt,
+    parse_avra_rule_id_impl_,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_stmt,
+}
+use called.{AvraTypedFile as CalledFile}
+use features.withheld.marks.{WITHHELD}
+use features.withheld.voices.{withheld_beneath, withheld_named}
+use laws.{AvraFault, in_mark, law}
+use lowers.{enclosing}
+use marked.{fns_wearing}
+use package.{AvraPackage}
+use places_written.{AvraTypedFile as PlacesFile}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The name at `e` of `t`, a withheld fn's.
+@law(parse_avra_rule_id_primary)
+fn withheld_read(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if t.typed.type_at(e).head() != FN { return [] }
+    let name? = t.callee_name(e) else { return [] }
+    if t.defines(e) { return [] }
+    let d? = t.seen.first(t.head(name), (d) -> !d.type_marks.withheld.is_empty()) else { return [] }
+    t.withheld_at(e, name, d.type_marks.withheld)
+}
+
+/// The method the step `e` of `t` names, withheld of the value or the type before it.
+@law(parse_avra_rule_id_step)
+fn withheld_stepped(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let step = AvraStep { tree: t.meant.tree, at: e }
+    let asked = step.asked() != null
+    if !asked && t.typed.type_at(e).head() != FN { return [] }
+    let word? = step.named() else { return [] }
+    let before? = t.beside(e) else { return [] }
+    let head? = t.type_before(before) ?? t.stepped_type(before, asked).head() else { return [] }
+    let name = word.written()
+    let said? = t
+        .seen
+        .members_of(head, name)
+        .find_map(
+            (m) -> m.marks.get(WITHHELD) ?? if m.default_of == null { null } else { t.seen.members_of(m.default_of!, name).find_map(it.marks.get(WITHHELD)) },
+        ) else { return [] }
+    t.withheld_at(word.at, name, said.map(it.word()))
+}
+
+/// Each method the `impl` at `e` of `t` withholds, that the trait it fills does not.
+@law(parse_avra_rule_id_impl_)
+fn withheld_under(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let i = AvraImpl_ { tree: t.meant.tree, at: e }
+    if i.target() == null { return [] }
+    let of? = i.head()?.ident()?.written() else { return [] }
+    [AvraFault { at: w!.at, voice: withheld_beneath(w!.written(), of) } for f in fns_wearing(i.block()?.stmt() ?? [], WITHHELD) for w in [f.word()] if w != null &&
+        t.reads_withheld() &&
+        !t.seen.members_of(t.head(of), w!.written()).any(it.marks.has(WITHHELD))]
+}
+
+impl AvraTypedFile {
+    /// The withheld fn `name`, named at `e`, refused by the words `said` its mark gives: none in the body of another, whose
+    /// callers are told, nor in an argument of a mark, which calls nothing.
+    fn withheld_at(e: int, name: string, said: List<string>) -> List<AvraFault> { if self.in_withheld(e) || in_mark(self.meant.tree, e) { [] } else { [AvraFault { at: e, voice: withheld_named(name, said) }] } }
+
+    /// Whether the node `e` stands in a fn that is withheld itself.
+    fn in_withheld(e: int) -> bool {
+        let tree = self.meant.tree
+        let fns = enclosing(tree, e)
+            .filter((n) -> tree.rule_of(n) == parse_avra_rule_id_stmt)
+            .map((n) -> AvraStmt { tree: tree, at: n })
+        !fns_wearing(fns, WITHHELD).is_empty() && self.reads_withheld()
+    }
+
+    /// Whether the mark's word is `@std/meta`'s in this file.
+    fn reads_withheld() -> bool {
+        let home = self.home
+        let file? = home?.file else { return true }
+        AvraPackage { name: home!.package }.placed(file).reads_mark(WITHHELD)
+    }
+}

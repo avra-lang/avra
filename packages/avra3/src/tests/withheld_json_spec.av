@@ -1,0 +1,217 @@
+// A type that holds what nothing shows is written as JSON by nobody until its field says so: one program that writes such
+// types every way there is, each refused at its own line, and one that discloses, reads or writes by hand, accepted.
+use tested.{standing}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{in_folder, same, write_file}
+use @std.text.{parse_int}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+const USES: string = "use @std.crud.{crud}
+use @std.json.{Json, to_text}
+use @std.json.codec.{json}
+use @std.derive.{Show}
+use @std.meta.{Hidden, derive, disclosed, secret, withheld}
+use @std.password.{Password, PasswordHash, password_hash, password_of}
+use lib.{Kept}
+"
+
+/// A type of another module, that the program's hold.
+const LIB: string = "use @std.json.codec.{json}
+use @std.password.{PasswordHash}
+
+@json
+export type Kept = { hash: PasswordHash }
+"
+
+/// The types the program writes, and the trait it would send them through.
+const TYPES: string = "
+@json
+type Account = { name: string, kept: PasswordHash }
+@json
+type Team = { lead: Account }
+@json
+type Club = { members: List<Account> }
+@json
+type Seat = { taken: Account? }
+@json
+type Book = { by: Map<string, Account> }
+@json
+enum Login { Signed(key: Password), Out }
+@json
+type Marked = { id: int, @secret note: string }
+alias Key = Password
+alias Member = Account
+@json
+type Aliased = { k: Key }
+@json
+type AliasedDeep = { m: Member }
+@json
+type Afar = { kept: Kept }
+@json
+type Whole = { a: int }
+impl Hidden for Whole {}
+@json
+type Holds = { w: Whole }
+trait Writes { fn written() -> Json }
+fn send<T: Writes>(x: T) -> string { to_text(x.written()) }
+fn found(a: Account) -> Result<Account, string> { a }
+"
+
+/// Each way to write one, the word refused there, and the way to the field that its refusal names.
+const WRITES: List<List<string>> = [
+    ["fn alone(a: Account) -> Json { a.to_json() }", "to_json", "Account.kept"],
+    ["fn nested(t: Team) -> string { t.json_text() }", "json_text", "Team.lead.kept"],
+    ["fn listed(c: Club) -> string { c.json_text() }", "json_text", "Club.members.kept"],
+    [
+        "fn each(l: List<Account>) -> List<string> { l.map(it.json_text()) }",
+        "json_text",
+        "Account.kept",
+    ],
+    ["fn option(s: Seat) -> string { s.json_text() }", "json_text", "Seat.taken.kept"],
+    ["fn mapped(b: Book) -> Json { b.to_json() }", "to_json", "Book.by.kept"],
+    ["fn chosen(l: Login) -> string { l.json_text() }", "json_text", "Login.Signed.key"],
+    ["fn marked(m: Marked) -> string { m.json_text() }", "json_text", "Marked.note"],
+    [
+        "fn answered(a: Account) -> Result<string, string> { (found(a)?).json_text() }",
+        "json_text",
+        "Account.kept",
+    ],
+    ["fn asked(a: Account?) -> string? { a?.json_text() }", "json_text", "Account.kept"],
+    ["fn aliased(a: Aliased) -> string { a.json_text() }", "json_text", "Aliased.k"],
+    [
+        "fn aliased_deep(a: AliasedDeep) -> string { a.json_text() }",
+        "json_text",
+        "AliasedDeep.m.kept",
+    ],
+    ["fn afar(a: Afar) -> string { a.json_text() }", "json_text", "Afar.kept.hash"],
+    ["fn whole(w: Whole) -> string { w.json_text() }", "json_text", "Whole.a"],
+    ["fn holds(h: Holds) -> string { h.json_text() }", "json_text", "Holds.w"],
+    ["fn a_value(a: Account) -> fn() -> string { (a).json_text }", "json_text", "Account.kept"],
+    [
+        "impl Writes for Account { fn written() -> Json { self.to_json() } }",
+        "to_json",
+        "Account.kept",
+    ],
+    ["fn sent(a: Account) -> string { send(a) }", "", ""],
+]
+
+/// What is accepted, and what it prints.
+const ACCEPTED: string = "
+@json
+@derive(Show)
+type Made = { name: string, @disclosed key: Password, @disclosed @secret note: string }
+@json
+type Shelf = { made: List<Made> }
+@json
+enum Step { Given(@disclosed key: Password), Done }
+@json
+type Typed = { name: string, word: Password }
+type Hand = { p: Password }
+impl Hand { fn json_text() -> string { \"by hand\" } }
+let p = password_of(\"open\")!
+let m = Made { name: \"ada\", key: p, note: \"n\" }
+println(Shelf { made: [m] }.json_text())
+println(to_text(m.to_json()))
+println(Step.Given(p).json_text())
+println(\"\${m}\")
+println(Hand { p: p }.json_text())
+println(match Typed.from_json_text(\"{\\\"name\\\":\\\"bob\\\",\\\"word\\\":\\\"w\\\"}\") { .Ok(t) -> t.name, .Err(_) -> \"unread\" })
+"
+
+const PRINTED: string = "{\"made\":[{\"name\":\"ada\",\"key\":\"open\",\"note\":\"n\"}]}
+{\"name\":\"ada\",\"key\":\"open\",\"note\":\"n\"}
+{\"tag\":\"Given\",\"key\":\"open\"}
+Made { name: \"ada\", key: <hidden>, note: <hidden> }
+by hand
+bob"
+
+/// Marks that say nothing, and the rows `@crud` would answer whole.
+const MISMARKED: string = "
+@json
+type Plain = { @disclosed name: string }
+@json
+enum Plainly { A(@disclosed n: int) }
+@crud
+type Row = { id: int = 0, name: string, @secret kept: string }
+@crud
+type Open = { id: int = 0, @disclosed name: string, @disclosed @secret kept: string }
+"
+
+/// What the compiler says of `text` asked `verb`, and what the program then prints where it is run.
+fn told(verb: string, text: string) -> string {
+    in_folder(
+        (root) -> {
+            let at = standing()
+            write_file(
+                "${root}/avra.toml",
+                "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
+            )
+            write_file("${root}/src/lib.av", LIB)
+            write_file("${root}/src/main.av", "${USES}${text}")
+            let t = match tool(at.compiler) {
+                .Ok(t) -> t,
+                .Err(e) -> { return e.describe().message },
+            }
+            match (cmd(t, [verb, root]) with { env: inherited().with_var(STD_ROOT, at.std) })
+                .outcome() {
+                .Ok(o) -> "${o.out.stdout}${o.out.stderr}",
+                .Err(e) -> e.describe().message,
+            }
+        },
+    )
+}
+
+/// Each refusal among the lines `said`: the line of `text` it stands at, then what it says.
+fn refusals(text: string, said: string) -> List<string> {
+    let lines = "${USES}${text}".split("\n")
+    [refusal_read(lines, l) for l in said.split("\n") if l.contains(": error[")]
+}
+
+/// The refusal written as `l`: the line it stands at, and its words.
+fn refusal_read(lines: List<string>, l: string) -> string {
+    let parts = l.split(":")
+    if !l.contains("src/main.av:") { return l }
+    "${lines[(parse_int(parts[1]) ?? 1) - 1]} => ${l.substring(l.index_of("error["), l.length)}"
+}
+
+spec "a type that holds what nothing shows" {
+    then "is refused where it is written, each way, by the way to the field" {
+        let text = "${TYPES}${WRITES.map(it[0]).join("\n")}\n"
+        let owed = ["${w[0]} => error[withheld.named]: `${w[1]}` is withheld: `${w[2]}`" for w in WRITES if w[1] != ""]
+        let heard = refusals(text, told("check", text)).map(
+            (r) -> r.split(" is a `")[0].split(" is marked ")[0].split(" is of ")[0],
+        )
+        same(
+            heard
+                .filter((h) -> !owed.contains(h))
+                .concat(owed.filter((o) -> !heard.contains(o)))
+                .join("\n"),
+            "",
+        )
+    }
+    then "is told how to leave the field out, then how to mark it" {
+        let said = told("check", "${TYPES}${WRITES[1][0]}\n")
+        same(
+            said.split("\n").filter(it.contains("= help: ")).map(it.trim()).join(""),
+            "= help: write a type that leaves it out: `type AccountAnswer = { name: string }`. Where it is meant, mark the field: `@disclosed kept: PasswordHash`",
+        )
+    }
+    then "is written where its field is disclosed, which its report still hides; read; and written by hand" {
+        same(told("run", ACCEPTED).trim(), PRINTED)
+    }
+    then "is no row of `@crud`, and a mark that discloses nothing is refused" {
+        same(
+            refusals(MISMARKED, told("check", MISMARKED))
+                .map(it.split("error")[1].split(",")[0])
+                .join("\n"),
+            [
+                "[@std/json:nothing_hidden]: `@disclosed` says that a hidden field is written out on purpose",
+                "[@std/json:nothing_hidden]: `@disclosed` says that a hidden field is written out on purpose",
+                "[@std/crud:secret_served]: `@crud` answers every field of a row",
+                "[@std/crud:nothing_hidden]: `@disclosed` says that a hidden field is written out on purpose",
+            ].join("\n"),
+        )
+    }
+}

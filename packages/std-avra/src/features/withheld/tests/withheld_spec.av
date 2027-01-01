@@ -1,0 +1,127 @@
+// A fn marked `@withheld` is named by nobody who is not told: a call and a read as a value are refused in its mark's words,
+// but for the body of another that is withheld.
+use @std.test.{all_of, same}
+use tests.prelude_support.{checked_beside}
+
+/// The fns every case stands beside: one withheld, a method and a static of a type, and a trait's that is.
+const GIVEN: string = "use @std.meta.{withheld}
+
+@withheld(\"it tells\", \"ask `less`\")
+fn all(n: int) -> int { n }
+
+fn less(n: int) -> int { n }
+
+@withheld(\"it keeps\", \"do not\")
+fn same_as<T>(x: T) -> T { x }
+
+type Key = { n: int }
+
+impl Key {
+    @withheld(\"it writes the key\", \"write `id()`\")
+    fn text() -> string { \"k\" }
+
+    fn id() -> int { self.n }
+
+    @withheld(\"it makes one\", \"ask for one\")
+    static fn made() -> Key { Key { n: 1 } }
+}
+
+trait Writes {
+    @withheld(\"the trait\", \"do not\")
+    fn whole() -> string
+
+    fn part() -> string
+}
+
+"
+
+/// `@std/meta`, as far as the mark asks.
+const META: Map<string, string> = {
+    "@std.meta": "export type Fn = { name: string }\n\nexport fn withheld(_f: Fn, _why: string, _help: string) {}\n",
+}
+
+/// What `check` says of `body`, each at the text it stands at.
+fn said(body: string) -> string {
+    let text = "${GIVEN}${body}"
+    checked_beside(text, META)
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+        .join(" / ")
+}
+
+const ALL: string = "all: `all` is withheld: it tells"
+
+const TEXT: string = "text: `text` is withheld: it writes the key"
+
+spec "a withheld fn" {
+    then "is refused where it is called, and where it is read as a value" {
+        all_of(
+            [
+                same(said("fn f() -> int { all(1) }"), ALL),
+                same(said("fn f() -> int {\n    let g = all\n    g(1)\n}"), ALL),
+                same(
+                    said("fn f() -> int { same_as(1) }"),
+                    "same_as: `same_as` is withheld: it keeps",
+                ),
+                same(said("fn f(k: Key) -> string { k.text() }"), TEXT),
+                same(said("fn f(k: Key?) -> string { k?.text() ?? \"\" }"), TEXT),
+                same(said("fn f(k: Key) -> string {\n    let g = k.text\n    g()\n}"), TEXT),
+                same(said("fn f(ks: List<Key>) -> List<string> { ks.map(it.text()) }"), TEXT),
+                same(said("fn f() -> Key { Key.made() }"), "made: `made` is withheld: it makes one"),
+            ],
+        )
+    }
+    then "stands beside fns that are not, and a name of its own hides it" {
+        all_of(
+            [
+                same(said("fn f(k: Key) -> int { less(k.id()) }"), ""),
+                same(said("fn f(all: fn(int) -> int) -> int { all(1) }"), ""),
+            ],
+        )
+    }
+    then "may be named in the body of another, whose own callers are told" {
+        same(
+            said(
+                "@withheld(\"mine too\", \"do not\")\nfn mine(k: Key) -> string { [k].map(it.text()).join(\"\") }\nfn f(k: Key) -> string { mine(k) }",
+            ),
+            "mine: `mine` is withheld: mine too",
+        )
+    }
+    then "is a trait's where the trait says so, through a bound, a `dyn` and the type that fills it" {
+        let filled = "impl Writes for Key {\n    @withheld(\"the key's\", \"do not\")\n    fn whole() -> string { self.text() }\n    fn part() -> string { \"p\" }\n}\n"
+        all_of(
+            [
+                same(
+                    said("${filled}fn f<T: Writes>(x: T) -> string { x.whole() }"),
+                    "whole: `whole` is withheld: the trait",
+                ),
+                same(
+                    said("${filled}fn f(x: dyn Writes) -> string { x.whole() }"),
+                    "whole: `whole` is withheld: the trait",
+                ),
+                same(
+                    said("${filled}fn f(x: Key) -> string { x.whole() }"),
+                    "whole: `whole` is withheld: the key's",
+                ),
+                same(said("${filled}fn f<T: Writes>(x: T) -> string { x.part() }"), ""),
+            ],
+        )
+    }
+    then "is never one an impl withholds under a trait whose callers are told nothing" {
+        same(
+            said(
+                "impl Writes for Key {\n    fn whole() -> string { \"w\" }\n    @withheld(\"mine\", \"do not\")\n    fn part() -> string { self.text() }\n}",
+            ),
+            "part: `part` is withheld here and not in `Writes`, whose callers name the trait's and would never be told",
+        )
+    }
+    then "is withheld by `@std/meta`'s mark alone" {
+        let text = "fn withheld(_f: int, _why: string, _help: string) {}\n\n@withheld(\"a\", \"b\")\nfn all() -> int { 1 }\n\nfn f() -> int { all() }"
+        same(
+            checked_beside(text, META)
+                .filter((s) -> s.voice.said.contains("is withheld"))
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}

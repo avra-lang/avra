@@ -20,10 +20,15 @@
 //! and payload kinds, down through the types it reads -- so a state saved
 //! under one shape is told from one read back under another.
 //!
+//! JSON is read by whoever is sent it, so a type that holds what nothing shows — a `Hidden` type's value, a `@secret`
+//! field — reads itself and is written by nobody: a call of its `to_json()` or its `json_text()` is refused, naming the
+//! field, until the field wears `@disclosed` (`@std/meta`).
+//!
 //! Stands alone with `@std/meta` and the vocabulary it generates calls
 //! to, per the derive-isolation law.
 use @std.meta.{
     hygienic,
+    idly_disclosed,
     Type,
     Field,
     Kind,
@@ -102,10 +107,7 @@ fn codec(t: Type) -> Decls {
     quote {
         impl ${t} {
 
-            /// This record as a JSON object, its fields in declared order.
-            fn to_json() -> Json {
-                Json.Obj(${members})
-            }
+            ${writers(t, quote { Json.Obj(${members}) }, quote { object_of([${..text_parts}]) })}
 
             /// This record's JSON Schema: an object of its fields, each
             /// named record by reference into `json_schemas`.
@@ -118,13 +120,6 @@ fn codec(t: Type) -> Decls {
             /// into.
             static fn json_schemas() -> Json {
                 Json.Obj(${schemas})
-            }
-
-            /// This record as JSON text, written straight from its fields: no
-            /// value tree between.
-            fn json_text() -> string {
-                let parts: List<string> = [${..text_parts}]
-                object_of(parts)
             }
 
             /// This record read from the object at the cursor, straight into its fields.
@@ -177,10 +172,7 @@ fn enum_codec(t: Type) -> Decls {
     let variant_parts = [variant_shape(v) for v in t.variants]
     quote {
         impl ${t} {
-            /// This enum as a JSON object: its variant under `tag`.
-            fn to_json() -> Json {
-                match self { ${writes} }
-            }
+            ${writers(t, quote { match self { ${writes} } }, quote { match self { ${text_writes} } })}
 
             /// This enum's JSON Schema: an object whose `tag` is one of
             /// its variants.
@@ -195,11 +187,6 @@ fn enum_codec(t: Type) -> Decls {
             /// The schema of this enum and of every record it reads.
             static fn json_schemas() -> Json {
                 Json.Obj(${schemas})
-            }
-
-            /// This enum as JSON text, written straight from its variant.
-            fn json_text() -> string {
-                match self { ${text_writes} }
             }
 
             /// This enum read from the object at the cursor: its variant under
@@ -272,9 +259,11 @@ fn write_arm(v: Variant) -> Arms {
 }
 
 fn enum_problems(t: Type) -> List<Diagnostic> {
-    [unreadable_payload(t, v, f) for v in t.variants for f in v.fields if !readable(f.kind)].concat(
-        [unannotated_payload(t, v, f, n) for v in t.variants for f in v.fields for n in records_read(f.kind) if !coded(n)],
-    )
+    [unreadable_payload(t, v, f) for v in t.variants for f in v.fields if !readable(f.kind)]
+        .concat(
+            [unannotated_payload(t, v, f, n) for v in t.variants for f in v.fields for n in records_read(f.kind) if !coded(n)],
+        )
+        .concat(idly_disclosed(t))
 }
 
 // ── Writing ──────────────────────────────────────────────────────
@@ -564,9 +553,9 @@ fn read_closure(t: Type) -> List<string> {
 // ── The shape a codec reads ──────────────────────────────────────
 
 fn shape_problems(t: Type) -> List<Diagnostic> {
-    [unreadable_field(t, f) for f in t.fields if !readable(f.kind)].concat(
-        [unannotated(t, f, n) for f in t.fields for n in records_read(f.kind) if !coded(n)],
-    )
+    [unreadable_field(t, f) for f in t.fields if !readable(f.kind)]
+        .concat([unannotated(t, f, n) for f in t.fields for n in records_read(f.kind) if !coded(n)])
+        .concat(idly_disclosed(t))
 }
 
 /// Every field a type reads: a record's own, an enum's across its variants.

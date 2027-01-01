@@ -1,0 +1,105 @@
+//! A TYPE'S WRITERS, and the field that withholds them. JSON goes to a page, a file or a log, and no writer knows which, so
+//! a type that holds what nothing shows, at any depth, is written by nobody until that field says it is meant. Its readers
+//! stand as they are: reading tells no secret.
+//!
+//! COST: one read of each type a `@json` type reaches, as its schemas are made.
+use @std.meta.{
+    Code,
+    Decls,
+    Field,
+    Type,
+    hides,
+    kept_back,
+    literal,
+    marks,
+    secret,
+    type_named,
+    withheld,
+}
+use @std.json.{Json}
+
+/// A type reached from the one written, and the way to it.
+type Reached = { way: string, of: Type }
+
+/// A field of a type reached, and the way to it from the one written.
+type FieldReached = { way: string, field: Field }
+
+/// The writers of `t`: as a JSON tree, by `tree`, and as JSON text with no tree between, by `text`.
+fn writers(t: Type, tree: Code, text: Code) -> Decls {
+    let held? = hidden_within(t) else {
+        return quote {
+            /// This value as a JSON object, its fields in declared order, a variant under `tag` before them.
+            fn to_json() -> Json { ${tree} }
+
+            /// This value as JSON text, written straight from it: no value tree between.
+            fn json_text() -> string { ${text} }
+        }
+    }
+    let why = literal(held.why)
+    let help = literal(held.help)
+    quote {
+        @withheld(${why}, ${help})
+        fn to_json() -> Json { ${tree} }
+
+        @withheld(${why}, ${help})
+        fn json_text() -> string { ${text} }
+    }
+}
+
+/// Why a type's writers are withheld, and what to do instead.
+type Withholding = { why: string, help: string }
+
+/// What the nearest hidden field of `t` withholds its writers by, one of `t`'s own or of a type it reads; none where each is
+/// disclosed, or none is hidden.
+fn hidden_within(t: Type) -> Withholding? {
+    mut reached = [Reached { way: t.name, of: t }]
+    mut at = 0
+    while at < reached.length {
+        let here = reached[at]
+        for f in here.fields() {
+            if kept_back(here.of, f.field) { return f.withholding(here.of) }
+            for n in records_read(f.field.kind) {
+                let next? = type_named(n) else { continue }
+                if reached.any(it.of.name == next.name && it.of.module == next.module) { continue }
+                reached.push(Reached { way: f.way, of: next })
+            }
+        }
+        at = at + 1
+    }
+    null
+}
+
+impl Reached {
+    /// Each field it writes, a record's own or an enum's across its variants, by the way to it.
+    fn fields() -> List<FieldReached> {
+        let own = [FieldReached { way: "${self.way}.${f.name}", field: f } for f in self.of.fields]
+        own.concat(
+            [FieldReached { way: "${self.way}.${v.name}.${f.name}", field: f } for v in self.of.variants for f in v.fields],
+        )
+    }
+}
+
+impl FieldReached {
+    /// What it withholds its type's writers by, hidden and declared in `of`.
+    fn withholding(of: Type) -> Withholding {
+        let f = self.field
+        let marked = f.annotations.any(marks(it, secret))
+        let how = when {
+            marked -> "is marked `@secret`, and would be written whole"
+            hides(f) -> "is a `${f.ty}`, which would be written whole"
+            _ -> "is of `${of.name}`, which nothing shows, and would be written whole"
+        }
+        let meant = "`@disclosed ${if marked { "@secret " } else { "" }}${f.name}: ${f.ty}`"
+        Withholding {
+            why: "`${self.way}` ${how}",
+            help: "${left_out(of, f)}. Where it is meant, mark the field: ${meant}",
+        }
+    }
+}
+
+/// How what is written leaves the field `f` of `of` out: by a type of `of`'s other fields, where it is a record that has any.
+fn left_out(of: Type, f: Field) -> string {
+    let rest = [o for o in of.fields if !kept_back(of, o)]
+    if rest.is_empty() { return "leave `${f.name}` out of what is written" }
+    "write a type that leaves it out: `type ${of.name}Answer = { ${rest.map((o) -> "${o.name}: ${o.ty}").join(", ")} }`"
+}
