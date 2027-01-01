@@ -17,6 +17,7 @@ use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, Meas
 use runs.cost.{WispCost, costs_in}
 use runs.counted.{WispCounted, counted_at, counted_into, counts_here}
 use runs.edit.{WispEdit, WispSource}
+use runs.parted.{WispPart}
 use runs.unkept.{gone}
 use runs.user_app.{APP_EDITED, APP_SHARED, app_files, app_program}
 use runs.workload.{WispPath, WispProgram, WispSize}
@@ -37,6 +38,13 @@ export const APP_LIMIT: MeasureLimit = .Beside(110, 10000000)
 
 /// What its first build is held to, wide until what a first build costs has come down (avra-35ol.214.27): it is read once.
 export const APP_FIRST_LIMIT: MeasureLimit = .Beside(125, 0)
+
+/// The most each part's two stores are to hold, in MB: 891, 34 and 9,800 were read.
+const APP_MB: int = 1536
+
+const FIRST_MB: int = 256
+
+const DEVELOPED_MB: int = 12288
 
 /// Where an edit of it is made in a file that stands.
 const APP_PLACES: List<WispLandingPlace> = [
@@ -139,6 +147,9 @@ fn on_one_core(asked: Command) -> Command {
 }
 
 impl WispLandingSide {
+    /// It over the store `own` beside its own.
+    fn beside(own: string) -> WispLandingSide { self with { store: "${self.store}.${own}" } }
+
     /// Where it has the app of `parts` parts.
     fn app(parts: WispSize) -> WispPath { "${self.at}.app${parts}" }
 }
@@ -148,19 +159,23 @@ impl WispLanding {
     fn apps_landed() -> Result<WispLandingMade, string> {
         let costs = costs_in(self.because)?
         let tree = tree_root()?
-        // each of these rows begins with a store that holds nothing, so neither side's own is filled
-        let run = (self.both_laid(tree, emptied_at(tree)?, fills: false)?) with { counts: counts_here() }
+        // each of these rows begins with a store that holds nothing, so the two compilers are laid and no answer of theirs
+        let run = (self.both_laid(tree, emptied_at(tree)?, answers: false)?) with { counts: counts_here() }
         let made_by = run.made_by()?
         if made_by.is_one() && !self.checks_itself() { return .Ok(made_by) }
-        let apps = step("a user's app, built by both and judged", () -> run.apps_judged(costs))?
-        let firsts = step(
-            "a first check, by both over their own std packages",
-            () -> run.firsts_judged(sources_before(tree, self.before), costs),
-        )?
-        let developed = step(
-            "development builds of the compiler's own tree, by both and judged",
-            () -> run.developed_judged(costs),
-        )?
+        let apps = run
+            .part("a user's app, built by both and judged", "app", APP_MB)
+            .made(() -> run.apps_judged(costs))?
+        let firsts = run
+            .part("a first check, by both over their own std packages", "first", FIRST_MB)
+            .made(() -> run.firsts_judged(sources_before(tree, self.before), costs))?
+        let developed = run
+            .part(
+                "development builds of the compiler's own tree, by both and judged",
+                "developed",
+                DEVELOPED_MB,
+            )
+            .made(() -> run.developed_judged(costs))?
         .Ok(
             made_by with { rows: self.held_level(apps.concat(firsts).concat(developed), costs), pooled: run.pooled },
         )
@@ -168,11 +183,15 @@ impl WispLanding {
 }
 
 impl WispLandingRun {
+    /// The part called `name`, over the store `own` beside each side's.
+    fn part(name: string, own: string, needs_mb: int) -> WispPart {
+        WispPart { name: name, needs_mb: needs_mb, stores: [side.beside(own).store for side in [self.before, self.after]] }
+    }
+
     /// The rows of the app at each of its sizes, refused ones said but for those `costs` lets past. Each side begins with a store that
     /// holds nothing, and has the larger app over what the smaller left there: one that builds the libraries is a first build.
     fn apps_judged(costs: List<WispCost>) -> Result<List<MeasureJudged>, string> {
-        let apart = self with { before: self.before with { store: "${self.before.store}.app" }, after: self.after with { store: "${self.after.store}.app" } }
-        for s in [apart.before, apart.after] { let _ = make_dirs(s.store) catch { fail "${s.store} could not be made" } }
+        let apart = self with { before: self.before.beside("app"), after: self.after.beside("app") }
         if !self.counts { println("  this machine counts no instructions, so nothing of a user's app is held") }
         let first = apart.app_first(APP_SIZES[0])?
         if first.any(it.refused != null) { return .Ok(refusals_said(app_judged(first), costs)) }

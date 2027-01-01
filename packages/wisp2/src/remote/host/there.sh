@@ -592,9 +592,9 @@ own_is() { # <key> <sha256>
   mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX"); own_got "$n" "$2" "$w" && ok=0; find "$w" -delete; return $ok
 }
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
-# runner's own; nothing where what stands there was laid before; `sent` takes what nobody named too. It fails where the pool has none, or it did not come whole.
-trunk_got() { # <commit> [unasked | sent]
-  local c=$1 t=$TRUNKS/$1 told root sum chain mb w t0 t1 only= p beside=; ! is_beside "$1" || beside=beside
+# runner's own; nothing where what stands there was laid before; `sent` takes what nobody named too, and the compiler is laid `alone` where that is asked. It fails where the pool has none, or it did not come whole.
+trunk_got() { # <commit> [unasked | sent [alone]]
+  local c=$1 t=$TRUNKS/$1 told root sum chain mb w t0 t1 only=${3:+avra3} p beside=; ! is_beside "$1" || beside=beside
   pool_there || return 1
   told=$(packs_told "$c"); [ "${2:-}" != sent ] || [ -n "$told" ] || told=$(packs_sent "$c"); read -r _ root _ sum <<< "$told"
   [ -n "$sum" ] || { [ -z "${2:-}" ] || if pool_names | cut -d" " -f2 | grep -qxF "trunk-$c"; then echo "trunk $c: the pool names it, and what tells of it did not come" >&2; else echo "trunk $c: the pool holds none of it" >&2; fi; return 1; }
@@ -603,10 +603,10 @@ trunk_got() { # <commit> [unasked | sent]
   [ -n "${2:-}$beside" ] || [ -f "$t.landed" ] || headed "$c" || :; [ -n "${2:-}$beside" ] || : > "$t.landed"
   [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$chain" ] || return 0
   # what this runner lacks is known before any of it is asked for, and all else of the root is links to what stands here
-  mb=$(lacked_mb "$told")
+  [ -z "$only" ] || [ ! -x "$t/avra3" ] || return 0; mb=$(lacked_mb "$told")
   # what a lane may still need stays free: roots no compiler opened within the half hour go for it, and where that is not
   # enough the compiler is laid alone
-  [ "$(free_mb)" -ge $((mb * 5 / 4 + FLOOR)) ] || ROOT_MINUTES=30 reclaimed
+  [ -n "$only" ] || [ "$(free_mb)" -ge $((mb * 5 / 4 + FLOOR)) ] || ROOT_MINUTES=30 reclaimed
   [ "$(free_mb)" -ge $((mb * 5 / 4 + FLOOR)) ] || only=avra3
   [ -z "$only" ] || [ ! -x "$t/avra3" ] || { echo "trunk $c: $(free_mb) MB free, too few to lay $mb MB and leave $FLOOR MB" >&2; return 1; }
   t0=$(date +%s); mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/laid.XXXXXX")
@@ -617,7 +617,7 @@ trunk_got() { # <commit> [unasked | sent]
   [ -n "$only" ] || { [ -z "$beside" ] && with_lock "$W/stores.lock" "$SELF" store_anew "$w" "$root" "$t.names"; } || root_met "$w" "$root" "$(head -n 1 "$t.names" | cut -d' ' -f1)" || { emptied "$w"; echo "trunk $c: its store root could not be laid" >&2; return 1; }
   if [ ! -x "$t/avra3" ]; then mkdir -p "$t.next"; mv "$w/avra3" "$t.next/avra3"; trunk_stood "$c" $beside || { emptied "$w"; echo "trunk $c: its compiler came, and could not be put in its place" >&2; return 1; }; fi
   emptied "$w"
-  [ -z "$only" ] || { echo "the compiler alone: $(free_mb) MB free, too few for its root, $mb MB" > "$t/laid.log"; return 0; }
+  [ -z "$only" ] || { echo "the compiler alone: $([ -n "${3:-}" ] && echo "as it was asked" || echo "$(free_mb) MB free, too few for its root, $mb MB")" > "$t/laid.log"; return 0; }
   # opened once here, which writes the index of what came, so a lane's first compiler finds it written
   t1=$(date +%s); [ -n "$beside" ] || AVRA_MACHINE_STORE_DIR=$MACHINE "$t/avra3" --collect --owed > /dev/null 2>&1
   echo "$mb MB laid in $((t1 - t0)) s, its index in $(($(date +%s) - t1)) s: $root" > "$t/laid.log"; [ -z "$beside" ] || touch -t 200001010000 "$t.names"; mv "$t.names" "$t/pooled.names"; echo "$chain" > "$t/pooled"
@@ -1227,7 +1227,7 @@ case $1 in
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
   trunk_later) trunk_held .build.lock "$SELF" trunk_got "$2" ;;
-  trunk_got) trunk_got "$2" "${3:-}" ;;
+  trunk_got) trunk_got "$2" "${3:-}" "${4:-}" ;;
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" "${3:-}" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk-met) trunk_held .claim.lock "$SELF" trunk_claimed "$2" met "${3:-}" ;;
   trunk_claimed) trunk_claimed "$2" "${3:-}" "${4:-}" ;;
