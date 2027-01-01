@@ -3,7 +3,8 @@ use @std.syntax.{SyntaxType, SyntaxUnseated}
 use @std.text.{from_codepoint}
 use facts.{seat_type}
 use seats_filled.{AvraHand}
-use items.{AvraCause, AvraVoice, avra_shown, voice_kind}
+use items.{AvraVoice, avra_shown, voice_kind}
+use defects.{defect}
 use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
 
 /// A lambda writes no binding it caught: what it holds is its own copy, and a write there lands where no reader looks.
@@ -52,12 +53,7 @@ export const CLOSURES_NOT_FN: AvraVoiceRow = AvraVoiceRow {
 export fn no_fn(t: string) -> AvraVoice { CLOSURES_NOT_FN.said({"ty": t}) }
 
 /// A fn handed to a seat that promised its callee writes nothing, where it writes through a seat of its own.
-export fn unwritable_seat(left: string, right: string) -> AvraVoice {
-    AvraVoice {
-        said: "a fn that writes through a seat fills no seat that promised not to write — this is ${left}, and ${right} is wanted here",
-        help: "mark the wanted seat `mut` — `fn(mut T)` — or hand a fn whose seats write nothing",
-    }
-}
+export fn unwritable_seat(left: string, right: string) -> AvraVoice { CLOSURES_MUT_MISMATCH.said({"given": left, "wanted": right}) }
 
 /// A seat with no default is filled by every call: by the argument standing there, or by the one naming it.
 @voice
@@ -206,24 +202,24 @@ export fn unfit_argument(called: string, seat: string, u: SyntaxUnseated) -> Avr
 }
 
 /// A seat that writes through what it is handed is filled by a place a write may land.
-export fn unplaced_writing_seat(arg: string) -> AvraVoice {
-    AvraVoice {
-        said: "`${arg}` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one",
-        help: "copy it into a `mut` binding first — `mut b = ${arg}` — and hand that",
-    }
-}
+export fn unplaced_writing_seat(arg: string) -> AvraVoice { CLOSURES_MUT_ARGUMENT.said({"arg": arg}) }
 
 /// A program typing holds hands a seat that writes a place.
 export fn unplaced_handed(arg: string) -> AvraVoice {
-    AvraVoice { said: "defect: `${arg}` fills a seat that writes through it, and is no place", cause: AvraCause.Defect }
+    defect("`${arg}` fills a seat that writes through it, and is no place")
 }
 
 /// A place a seat writes through is handed to that seat alone, the help copying it for the other seat `o`.
 export fn shared_writing_seat(w: AvraHand, o: AvraHand) -> AvraVoice {
-    AvraVoice {
-        said: "the seat `${w.seat}` writes through `${w.text}`, and the seat `${o.seat}` of the same call reaches it through `${o.text}` — a place a seat writes through is handed to no other seat of its call",
-        help: "copy it first — `${if o.writes { "mut" } else { "let" }} snapshot = ${o.text}` — and hand `snapshot` to `${o.seat}`",
-    }
+    CLOSURES_MUT_ALIASED.said(
+        {
+            "writer": w.seat,
+            "wrote": w.text,
+            "other": o.seat,
+            "read": o.text,
+            "word": if o.writes { "mut" } else { "let" },
+        },
+    )
 }
 
 /// A lambda that changes what its caller hands says so where it names its input, as a fn does: its reader sees which.
@@ -277,6 +273,40 @@ export const ARROWLESS: AvraVoiceRow = AvraVoiceRow {
 }
 
 /// Why a closure is lowered over no seats but its own: its binders were read as `own`, and the fn it is called as has `met`.
+/// No program reaches it: typing reads a closure by the one seat it fills.
 export fn closure_misread(own: string, met: string) -> AvraVoice {
-    AvraVoice { said: "this closure is read as one of ${own}, and it is called as one of ${met}" }
+    defect("this closure is read as one of ${own}, and it is called as one of ${met}")
+}
+
+/// A fn that writes through a `mut` seat fills only a seat whose type says `mut` there.
+@voice
+export const CLOSURES_MUT_MISMATCH: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("closures.mut_mismatch"),
+    law: "a fn that writes through a seat fills no seat that promised not to write — this is \${given}, and \${wanted} is wanted here",
+    help: "mark the wanted seat `mut` — `fn(mut T)` — or hand a fn whose seats write nothing",
+    witness: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nfn each(f: fn(List<int>), xs: List<int>) { f(xs) }\n\neach(cleared, [1, 2])\n",
+    mended: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nfn each(f: fn(mut List<int>), mut xs: List<int>) { f(xs) }\n\nmut xs = [1, 2]\neach(cleared, xs)\n",
+    golden: "witness.av:5:6: error[closures.mut_mismatch]: a fn that writes through a seat fills no seat that promised not to write — this is `fn(mut List<int>)`, and `fn(List<int>)` is wanted here\n   |\n 5 | each(cleared, [1, 2])\n   |      ^^^^^^^\n  = help: mark the wanted seat `mut` — `fn(mut T)` — or hand a fn whose seats write nothing",
+}
+
+/// A `mut` seat writes what it is handed, so a place a write may land fills it.
+@voice
+export const CLOSURES_MUT_ARGUMENT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("closures.mut_argument"),
+    law: "`\${arg}` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one",
+    help: "copy it into a `mut` binding first — `mut b = \${arg}` — and hand that",
+    witness: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nlet xs = [1, 2]\ncleared(xs)\n",
+    mended: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nmut xs = [1, 2]\ncleared(xs)\n",
+    golden: "witness.av:4:9: error[closures.mut_argument]: `xs` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one\n   |\n 4 | cleared(xs)\n   |         ^^\n  = help: copy it into a `mut` binding first — `mut b = xs` — and hand that",
+}
+
+/// What one seat of a call writes, no other seat of it reads: each would see the other at work.
+@voice
+export const CLOSURES_MUT_ALIASED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("closures.mut_aliased"),
+    law: "the seat `\${writer}` writes through `\${wrote}`, and the seat `\${other}` of the same call reaches it through `\${read}` — a place a seat writes through is handed to no other seat of its call",
+    help: "copy it first — `\${word} snapshot = \${read}` — and hand `snapshot` to `\${other}`",
+    witness: "fn both(mut a: List<int>, b: List<int>) -> int {\n    a[0] = 9\n    b[0]\n}\n\nmut xs = [1, 2]\nlet _ = both(xs, xs)\n",
+    mended: "fn both(mut a: List<int>, b: List<int>) -> int {\n    a[0] = 9\n    b[0]\n}\n\nmut xs = [1, 2]\nlet snapshot = xs\nlet _ = both(xs, snapshot)\n",
+    golden: "witness.av:7:13: error[closures.mut_aliased]: the seat `a` writes through `xs`, and the seat `b` of the same call reaches it through `xs` — a place a seat writes through is handed to no other seat of its call\n   |\n 7 | let _ = both(xs, xs)\n   |             ^^^^^^^^\n  = help: copy it first — `let snapshot = xs` — and hand `snapshot` to `b`",
 }

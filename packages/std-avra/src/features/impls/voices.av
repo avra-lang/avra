@@ -1,18 +1,42 @@
 //! IMPLS' VOICES: why a method writes no receiver, and why one that does is no value.
-use items.{AvraVoice}
+use items.{AvraVoice, voice_kind}
+use voices.{AvraVoiceRow, voice}
 
 /// A method writes its receiver only where `mut fn` declares it.
-export fn unmarked_receiver(name: string) -> AvraVoice {
-    AvraVoice {
-        said: "`${name}` writes `self`, and only a `mut fn` writes its receiver",
-        help: "declare it `mut fn ${name}`",
-    }
+export fn unmarked_receiver(name: string) -> AvraVoice { IMPLS_NOT_MUT.said({"name": name}) }
+
+/// A method that writes its receiver is no value: the value holds a copy of the receiver, which its writes never reach back from.
+export fn writing_value(n: string) -> AvraVoice { IMPLS_MUT_METHOD_VALUE.said({"name": n}) }
+
+/// `self` is the value a method is called on.
+@voice
+export const IMPLS_SELF_OUTSIDE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("impls.self_outside"),
+    law: "`self` is read only inside a method — an `impl`'s fn",
+    help: "move the fn into an `impl`, or pass the value in as a parameter",
+    witness: "type User = { name: string }\n\nfn label() -> string { self.name }\n",
+    mended: "type User = { name: string }\n\nimpl User {\n    fn label() -> string { self.name }\n}\n",
+    golden: "witness.av:3:24: error[impls.self_outside]: `self` is read only inside a method — an `impl`'s fn\n   |\n 3 | fn label() -> string { self.name }\n   |                        ^^^^\n  = help: move the fn into an `impl`, or pass the value in as a parameter",
+}
+
+/// A method writes its receiver only where `mut fn` declares it.
+@voice
+export const IMPLS_NOT_MUT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("impls.not_mut"),
+    law: "`\${name}` writes `self`, and only a `mut fn` writes its receiver",
+    help: "declare it `mut fn \${name}`",
+    witness: "type Tally = { n: int }\n\nimpl Tally {\n    fn add() { self.n = self.n + 1 }\n}\n",
+    mended: "type Tally = { n: int }\n\nimpl Tally {\n    mut fn add() { self.n = self.n + 1 }\n}\n",
+    golden: "witness.av:4:16: error[impls.not_mut]: `add` writes `self`, and only a `mut fn` writes its receiver\n   |\n 4 |     fn add() { self.n = self.n + 1 }\n   |                ^^^^^^\n  = help: declare it `mut fn add`",
 }
 
 /// A method that writes its receiver is no value: the value holds a copy of the receiver, which its writes never reach back from.
-export fn writing_value(n: string) -> AvraVoice {
-    AvraVoice {
-        said: "a method that writes its receiver is not a value — `${n}` would write a copy nobody reads",
-        help: "call it where the receiver stands, or wrap the call in a lambda",
-    }
+@voice
+export const IMPLS_MUT_METHOD_VALUE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("impls.mut_method_value"),
+    law: "a method that writes its receiver is not a value — `\${name}` would write a copy nobody reads",
+    help: "call it where the receiver stands, or wrap the call in a lambda",
+    witness: "type Tally = { n: int }\n\nimpl Tally {\n    mut fn add() { self.n = self.n + 1 }\n}\n\nmut t = Tally { n: 0 }\nlet _ = t.add\n",
+    mended: "type Tally = { n: int }\n\nimpl Tally {\n    mut fn add() { self.n = self.n + 1 }\n}\n\nmut t = Tally { n: 0 }\nt.add()\n",
+    golden: "witness.av:8:10: error[impls.mut_method_value]: a method that writes its receiver is not a value — `add` would write a copy nobody reads\n   |\n 8 | let _ = t.add\n   |          ^^^^\n  = help: call it where the receiver stands, or wrap the call in a lambda",
 }
