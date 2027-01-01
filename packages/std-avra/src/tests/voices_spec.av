@@ -15,7 +15,7 @@ use features.annotations.generated.{AvraGenerated, AvraMade, AvraRunner, generat
 use features.annotations.refused.{AvraProblem}
 use features.absence.voices.{NULLABLE_COMPARED, NULLABLE_MEMBER}
 use features.manifest.shape.{MANIFEST}
-use voices.{AvraVoiceEdit, AvraVoiceRow, avra_voices, kinds_claimed_twice}
+use voices.{AvraVoiceRow, AvraVoiceShape, avra_voices, kinds_claimed_twice}
 
 prelude_laid()
 
@@ -154,16 +154,6 @@ fn golden_fault(r: AvraVoiceRow) -> string {
     "${r.kind.word}: drew [${got}] not [${r.golden}]"
 }
 
-/// The witness with its edits applied, each standing after the ones before it.
-fn spliced(text: string, edits: List<AvraVoiceEdit>) -> string {
-    mut out = text
-    for i in [edits.length - 1 - i for i in 0..edits.length] {
-        let e = edits[i]
-        out = out.substring(0, e.from) + e.text + out.substring(e.to, out.length)
-    }
-    out
-}
-
 /// Why a row's fix does not hold: an edit outside the witness, edits out of order or overlapping, no description, or a
 /// fixed witness that still draws a refusal.
 fn fix_fault(r: AvraVoiceRow) -> string {
@@ -178,10 +168,33 @@ fn fix_fault(r: AvraVoiceRow) -> string {
     if [i for i in 1..edits.length].any((i) -> edits[i].from < edits[i - 1].to) {
         return "${r.kind.word}: the fix's edits overlap or stand out of order"
     }
-    let left = witness_said(r, spliced(r.witness, edits))
+    let left = witness_said(r, fix!.applied(r.witness))
     if left.is_empty() { return "" }
     "${r.kind.word}: the fixed witness still draws ${left.map(it.kind).join(", ")}"
 }
+
+/// What a check says of `text`, which stands where the witness of `r` does.
+fn standing_said(r: AvraVoiceRow, text: string) -> List<AvraWitnessSaid> { if package_witness(r) { package_said(r, text) } else { beside_said(r, text) } }
+
+/// Why the mended witness of `r` does not hold: the witness again, or a program that is refused still; nothing where it holds, and
+/// where the row's fix makes it or it is owed.
+fn mended_fault(r: AvraVoiceRow) -> string {
+    let text? = r.mended else { return "" }
+    if text == r.witness { return "${r.kind.word}: the mended witness is the witness" }
+    let left = standing_said(r, text)
+    if left.is_empty() { "" } else { "${r.kind.word}: the mended witness draws ${left.map(it.told).join("; ")}" }
+}
+
+/// Why the shape `s` of `r` does not hold: it draws another kind than it says, or its mended form is refused still.
+fn shape_fault(r: AvraVoiceRow, s: AvraVoiceShape) -> string {
+    let met = standing_said(r, s.broken).map(it.kind).join(", ")
+    if met != s.kind.word { return "${r.kind.word}: the shape `${s.says}` draws ${met}" }
+    let left = standing_said(r, s.mended)
+    if left.is_empty() { "" } else { "${r.kind.word}: the mended shape `${s.says}` draws ${left.map(it.told).join("; ")}" }
+}
+
+/// How many rows owe the program that mends their witness. It only falls: a new row writes its own.
+const OWED_MENDED: int = 385
 
 /// Whether `r` names its kind and law and has a help, a witness and a golden.
 fn row_names(r: AvraVoiceRow) -> bool {
@@ -272,6 +285,21 @@ spec "voices — the registry" {
     }
     then "every fix applies to its witness and clears the refusal" {
         same(avra_voices().filter(fix_fault(it) != "").map(fix_fault(it)).join("; "), "")
+    }
+    then "every mended witness differs from the witness, and is taken" {
+        same(avra_voices().map(mended_fault(it)).filter(it != "").join("\n"), "")
+    }
+    then "every shape a law is met in draws the kind it says, and its mended form is taken" {
+        same(
+            avra_voices()
+                .flat_map((r) -> r.shapes.map((s) -> shape_fault(r, s)))
+                .filter(it != "")
+                .join("\n"),
+            "",
+        )
+    }
+    then "no more rows than before owe a mended witness" {
+        same("${avra_voices().filter(it.mending() == null).length}", "${OWED_MENDED}")
     }
     then "a row said at a site carries its kind and help" {
         same(avra_voices().filter((r) -> !said_carries(r)).map(it.kind.word).join(", "), "")
