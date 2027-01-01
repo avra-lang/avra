@@ -1,0 +1,136 @@
+// A compiler's print is worked out once for a binary, whoever may write where it lies, and told for no other binary.
+use @std.engine.print.{PrintRead, print_read}
+use @std.io.{list_dir, make_dirs, text_at}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same, write_file}
+
+/// `line` run by a shell; what it printed.
+fn by_sh(line: string) -> string { must(cmd(tool_at("sh", "/bin/sh"), ["-c", line]).run()).stdout.trim() }
+
+/// Past the two seconds in which a file's stamp is not trusted, by the file system's clock.
+fn stamp_settled() { let _ = by_sh("sleep 3") }
+
+/// A binary of `octets` at `name`/avra of the case, in a folder nobody may write: its path.
+fn shut_binary(name: string, octets: string) -> string {
+    let at = "${case_dir()}/${name}"
+    must(make_dirs(at))
+    write_file("${at}/avra", octets)
+    let _ = by_sh("chmod 555 '${at}'")
+    "${at}/avra"
+}
+
+/// The folder of the case opened again, so the case can be let go of.
+fn opened(binary: string) { let _ = by_sh("chmod 755 \"$(dirname '${binary}')\"") }
+
+/// How each of `reads` came by its digest, in order.
+fn ways(reads: List<PrintRead?>) -> string {
+    [if r == null { "none" } else { if r!.hashed { "bytes" } else { "record" } } for r in reads]
+        .join(" ")
+}
+
+/// The one record kept under the store's place `home`.
+fn record_at(home: string) -> string { "${home}/prints/${must(list_dir("${home}/prints"))[0]}" }
+
+spec "the print of a compiler in a folder its user may not write" {
+    then "is read of its bytes once, then told by a record this user alone may open, in the store's place" {
+        let at = shut_binary("bin", "one")
+        stamp_settled()
+        let home = "${case_dir()}/home/store"
+        let first = print_read(at, home)
+        let second = print_read(at, home)
+        let modes = by_sh("ls -ld '${home}/prints' '${record_at(home)}' | cut -c1-10").replace(
+            "\n",
+            " ",
+        )
+        let beside = text_at("${case_dir()}/bin/.avra.print")
+        opened(at)
+        same(
+            "${ways([first, second])} ${first?.digest == second?.digest} ${beside == null} ${modes}",
+            "bytes record true true drwx------ -rw-------",
+        )
+    }
+    then "is never another binary's: not of the one it replaced, by the same size and the same time, nor of one elsewhere" {
+        let at = shut_binary("bin", "one")
+        let other = shut_binary("other", "two")
+        stamp_settled()
+        let home = "${case_dir()}/home"
+        let one = print_read(at, home)
+        let two = print_read(other, home)
+        let _ = by_sh(
+            "chmod 755 '${case_dir()}/bin'; cd '${case_dir()}/bin'; touch -r avra ../then; printf two > avra; touch -r ../then avra; chmod 555 .",
+        )
+        stamp_settled()
+        let now = [print_read(at, home), print_read(at, home), print_read(other, home)]
+        opened(at)
+        opened(other)
+        same(
+            "${ways([one, two].concat(now))} ${one?.digest != two?.digest} ${now.all(it?.digest == two?.digest)}",
+            "bytes bytes bytes record record true true",
+        )
+    }
+    then "is each user's own record, told by no other's" {
+        let at = shut_binary("bin", "one")
+        stamp_settled()
+        let reads = [print_read(at, "${case_dir()}/${u}") for u in ["a", "b", "a", "b"]]
+        opened(at)
+        same(ways(reads), "bytes bytes record record")
+    }
+    then "is read of its bytes each time where no folder takes a record, and where no place is told" {
+        let at = shut_binary("bin", "one")
+        stamp_settled()
+        let _ = by_sh("mkdir '${case_dir()}/shut'; chmod 555 '${case_dir()}/shut'")
+        let reads = [print_read(at, p) for p in ["${case_dir()}/shut", "${case_dir()}/shut/home", null] for _n in 0..2]
+        let left = by_sh("ls -A '${case_dir()}/shut'; chmod 755 '${case_dir()}/shut'")
+        opened(at)
+        same("${ways(reads)} ${left}", "bytes bytes bytes bytes bytes bytes ")
+    }
+}
+
+/// A digest that is no binary's here.
+const FALSE: string = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// What is done to a record, by a shell where `$R` is the record and `$D` its folder, and how the print is to be read then.
+type RecordTouched = { what: string, line: string, want: string }
+
+const TOUCHED: List<RecordTouched> = table<RecordTouched> {
+    what                                | line                                      | want
+    "the record itself is what is read" | "true"                                    | "record false"
+    "one others may write"              | "chmod 666 $R"                            | "bytes true"
+    "one others may read"               | "chmod 644 $R"                            | "bytes true"
+    "a link to one"                     | "mv $R $D/../moved; ln -s $D/../moved $R" | "bytes true"
+    "one in a folder others may write"  | "chmod 777 $D"                            | "bytes true"
+    "one in a folder a link names"      | "mv $D $D.moved; ln -s $D.moved $D"       | "bytes true"
+    "one cut short"                     | "printf 1 > $R"                           | "bytes true"
+}
+
+/// How a print is read, and whether rightly, once its record says `FALSE` and `line` was done to it.
+fn read_touched(at: string, home: string, line: string) -> string {
+    let was = print_read(at, home)
+    let record = record_at(home)
+    let said = text_at(record)!
+    write_file(record, said.substring(0, said.length - FALSE.length) + FALSE)
+    let _ = by_sh("R='${record}' D='${home}/prints'; chmod 600 $R; ${line}")
+    let now = print_read(at, home)
+    "${ways([now])} ${now?.digest == was?.digest}"
+}
+
+spec "a record another user could have written" {
+    then "is believed only as this user's own file, in a folder that is this user's alone" {
+        let at = shut_binary("bin", "one")
+        stamp_settled()
+        let got = ["${t.what}: ${read_touched(at, "${case_dir()}/${i}", t.line)}" for i, t in TOUCHED]
+        opened(at)
+        same(got.join("\n"), ["${t.what}: ${t.want}" for t in TOUCHED].join("\n"))
+    }
+}
+
+spec "the print of a compiler in a folder its user may write" {
+    then "is recorded beside it, and nowhere else" {
+        let at = shut_binary("bin", "one")
+        opened(at)
+        stamp_settled()
+        let home = "${case_dir()}/home"
+        let reads = [print_read(at, home), print_read(at, home)]
+        same("${ways(reads)} ${(list_dir(home) catch []).length}", "bytes record 0")
+    }
+}

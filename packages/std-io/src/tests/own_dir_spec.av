@@ -1,0 +1,39 @@
+// What a file of a directory this user alone holds says, and which files it will not read.
+use @std.io.{IoError, OwnDir, own_dir}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same}
+
+/// A file read: its text, `none` where none stands, or that it was denied.
+fn told(read: Result<string?, IoError>) -> string {
+    match read {
+        .Ok(text) -> text ?? "none",
+        .Err(e) -> if e is .Denied { "denied" } else { e.describe().message },
+    }
+}
+
+/// `line` run by a shell in the folder of `dir`.
+fn by_sh(dir: OwnDir, line: string) { let _ = must(cmd(tool_at("sh", "/bin/sh"), ["-c", "cd '${dir.path}' && ${line}"]).run()) }
+
+spec "a file of a directory this user alone holds" {
+    then "is kept where it is read, and gone where it is taken" {
+        let dir = must(own_dir("${case_dir()}/own"))
+        defer dir.close()
+        must(dir.put("word", "hello"))
+        let reads = [
+            dir.kept("word"),
+            dir.kept("word"),
+            dir.taken("word"),
+            dir.kept("word"),
+            dir.taken("word"),
+        ]
+        same([told(r) for r in reads].join(" "), "hello hello hello none none")
+    }
+    then "is denied where others may open it, or a link stands for it" {
+        let dir = must(own_dir("${case_dir()}/own"))
+        defer dir.close()
+        for name in ["read", "written", "linked"] { must(dir.put(name, name)) }
+        by_sh(dir, "chmod 640 read; chmod 602 written; mv linked ../linked; ln -s ../linked linked")
+        let reads = [read for n in ["read", "written", "linked"] for read in [dir.kept(n), dir.taken(n)]]
+        same([told(r) for r in reads].join(" "), "denied denied denied denied denied denied")
+    }
+}

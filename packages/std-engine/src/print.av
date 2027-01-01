@@ -1,10 +1,25 @@
 //! THE RUNNING COMPILER'S PRINT: its own binary's bytes as one digest, settled once a process — a binary rebuilt under a
 //! running process is not the code that runs. It is the key of the machine store's root, so every compiler reads only the
-//! answers it wrote, and the record beside the binary names that digest for the binary's stamp (size, times, inode): the
+//! answers it wrote, and a record names that digest for the binary's path and stamp (size, times, inode): the
 //! bytes are read again when the stamp differs, the path differs, or the host cannot tell (a file written too recently
 //! to trust). The value is the bytes' digest either way.
+//!
+//! THE RECORD LIES BESIDE THE BINARY, or, where its folder takes no file of this user's, in `prints` where the user's store
+//! lies, in no root of it: a root is named by this digest. That folder is this user's alone, and so is each record in it.
+use @std.engine.placed.{STORE_PLACE, store_place}
 use @std.hash.{hasher}
-use @std.io.{env, stamp, text_at, this_process, write_text}
+use @std.io.{
+    IoError,
+    OwnDir,
+    env,
+    is_dir,
+    make_dirs,
+    own_dir,
+    stamp,
+    text_at,
+    this_process,
+    write_text,
+}
 use @std.path.{dir_of, file_name, joined_path}
 use @std.time.{now_ns}
 
@@ -25,20 +40,41 @@ export once fn own_print() -> string? {
     defer ran_again(was)
     let at = avra_self_path()
     if at.is_empty() { return null }
-    let mark? = stamp(at) else {
-        let read? = digest_of(at) else { return null }
-        printed_by("bytes", read)
-        return read
-    }
-    let head = "${wide(mark)}\t${at}\t"
-    let digest? = kept_print(at, head) else { return made_print(at, head) }
-    printed_by("stamp", digest)
-    digest
+    // LICENSED input.asked: where a record may lie, never what an answer holds
+    let read? = print_read(at, store_place(env(STORE_PLACE), env("HOME"))) else { return null }
+    printed_by(if read.hashed { "bytes" } else { "stamp" }, read.digest)
+    read.digest
 }
 
-/// The digest the record beside the binary at `at` keeps under `head`, where it keeps one.
-fn kept_print(at: string, head: string) -> string? {
-    let kept? = text_at(print_record(at)) else { return null }
+/// A binary's digest, and whether its bytes were read for it: a record told it otherwise.
+type PrintRead = { digest: string, hashed: bool }
+
+/// The digest of the binary at `at`, by its record where one stands, else by its bytes, and recorded then. `place` is where
+/// this user's store lies; where neither folder takes the record, the next process reads the bytes again.
+fn print_read(at: string, place: string?) -> PrintRead? {
+    let mark? = stamp(at) else { return hashed_print(at) }
+    let head = "${wide(mark)}\t${at}\t"
+    let kept = digest_under(head, text_at(print_record(at))) ?? digest_under(
+        head,
+        own_record(place, at),
+    )
+    if kept != null { return PrintRead { digest: kept!, hashed: false } }
+    let made? = hashed_print(at) else { return null }
+    let record = "${head}${made.digest}"
+    if write_text(print_record(at), record) is .Err(_) && place != null {
+        let _ = own_recorded(place!, at, record) catch _ -> at
+    }
+    made
+}
+
+fn hashed_print(at: string) -> PrintRead? {
+    let digest? = digest_of(at) else { return null }
+    PrintRead { digest: digest, hashed: true }
+}
+
+/// The digest `record` keeps under `head`, where it keeps one.
+fn digest_under(head: string, record: string?) -> string? {
+    let kept? = record else { return null }
     if !kept.starts_with(head) { return null }
     let digest = kept.substring(head.length, kept.length)
     if !is_print(digest) { return null }
@@ -73,17 +109,35 @@ fn next_serial() -> int {
     n
 }
 
-/// The binary's digest read from its bytes, recorded beside it under `head`: where it
-/// could not be, the next process reads the bytes again.
-fn made_print(at: string, head: string) -> string? {
-    let made? = digest_of(at) else { return null }
-    let _ = write_text(print_record(at), "${head}${made}") catch _ -> at
-    printed_by("bytes", made)
-    made
-}
-
 /// Where a binary's digest is remembered: beside it, named for it.
 fn print_record(at: string) -> string { joined_path(dir_of(at), ".${file_name(at)}.print") }
+
+/// Where this user's store lies, the folder of the records of binaries whose own folder takes none.
+const PRINTS: string = "prints"
+
+/// The record of the binary at `at` under `place`: none where none stands there that is this user's alone.
+fn own_record(place: string?, at: string) -> string? {
+    if place == null { return null }
+    let prints = joined_path(place!, PRINTS)
+    if !is_dir(prints) { return null }
+    within_own(prints, (dir) -> dir.kept(own_record_name(at))) catch _ -> null
+}
+
+/// `record` kept there for the binary at `at`.
+fn own_recorded(place: string, at: string, record: string) -> Result<string, IoError> {
+    make_dirs(place)?
+    within_own(joined_path(place, PRINTS), (dir) -> dir.put(own_record_name(at), record))
+}
+
+/// What `work` answers of the folder at `path`, held as this user's alone.
+fn within_own<A>(path: string, work: fn(OwnDir) -> Result<A, IoError>) -> Result<A, IoError> {
+    let dir = own_dir(path)?
+    defer dir.close()
+    work(dir)
+}
+
+/// A path is no file's name, and its digest is one.
+fn own_record_name(at: string) -> string { hasher().update(at.bytes()).digest_hex() }
 
 /// A digest read a window at a time through a mapping, so a compiler's own print never holds its binary whole.
 fn digest_of(at: string) -> string? {
