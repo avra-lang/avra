@@ -1,11 +1,12 @@
 // What every generator of a whole is asked is made before any of it is read: an edit looks at the files whose asks it
 // moved, one run makes them all, and the tool it runs holds every call of the whole, as it did.
 use @std.engine.engine.{Engine, engine}
-use @std.engine.files.{EnginePlace}
+use @std.engine.files.{EnginePlace, file_text}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{all_of, same}
 use features.annotations.generated.{
+    AvraCallHeld,
     AvraGenerated,
     AvraGeneratorAsk,
     AvraPackage as GeneratedPackage,
@@ -133,6 +134,52 @@ fn reached_alone(name: string) -> AvraToolReached {
     AvraToolReached { files: [AvraToolReachedFile { file: file, names: [name] }] }
 }
 
+/// How many calls a check of `app` lists before it judges, and how many runs of a tool it makes: from nothing, asked again over what
+/// stands, once the file it marks is edited, once its generator is, and once more.
+fn begun_ahead() -> string {
+    let runs = Cell.new(0)
+    let whole: Cell<List<AvraCallHeld>> = Cell.new([])
+    ctx generating = AvraRunner {
+        told: "one way",
+        run: (asks, _known) -> {
+            runs.set(runs.get() + 1)
+            untold(asks.map((_a) -> AvraGenerated.Made([])))
+        },
+        codes: (calls) -> calls.map(
+            (_c) -> AvraToolCode {
+                code: file_text(EnginePlace.Package("@q.gen").at("src/gen.av")) ?? "",
+            },
+        ),
+        whole: whole,
+    }
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    written(1, marked(1))
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/t1.av"] })
+    let checked_after = (edit: fn()) -> {
+        edit()
+        whole.set([])
+        runs.set(0)
+        let _ = app.checked()
+        "${whole.get().length} calls, ${runs.get()} runs"
+    }
+    let edited = () -> ctx.engine.buffered(
+        EnginePlace.Package("@q.gen").at("src/gen.av"),
+        GEN.replace("name: t.name", "name: t.name + \"s\""),
+    )
+    [
+        checked_after(() -> {}),
+        checked_after(() -> {}),
+        checked_after(() -> written(1, marked(1, "m"))),
+        checked_after(edited),
+        checked_after(() -> {}),
+    ].join(" | ")
+}
+
 spec "what every generator of a whole is asked" {
     then "is made by one run, and an edit looks at the file whose ask it moved, no run of files above it, its tool holding every call as before" {
         same(
@@ -207,6 +254,12 @@ spec "what every generator of a whole is asked" {
         same(
             after([() -> {}, outside], (_count, ran) -> ran.join("; "), either)[1],
             "1 asks, 3 calls",
+        )
+    }
+    then "is listed by a check whose answer may not stand, and by none whose does" {
+        same(
+            begun_ahead(),
+            "1 calls, 1 runs | 0 calls, 0 runs | 1 calls, 1 runs | 1 calls, 1 runs | 0 calls, 0 runs",
         )
     }
     then "is asked in one run from nothing" { same(after([() -> {}])[0], "${FILES + 2} files, some runs [${FILES} asks, 2 calls]") }
