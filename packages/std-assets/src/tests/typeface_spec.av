@@ -1,0 +1,157 @@
+// A typeface by its octets: its format from how it opens, its measures from a font's own tables, and
+// nothing said of a file whose tables are packed, missing or cut short.
+use @std.assets.{Measures, Typeface, measures_of, typeface_of}
+
+/// A digest the compiler would hand a provider: 64 hex characters.
+const digest: string = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn two(n: int) -> List<int> { [(n + 65536) / 256 % 256, (n + 65536) % 256] }
+
+fn four(n: int) -> List<int> { two(n / 65536).concat(two(n % 65536)) }
+
+fn zeros(n: int) -> List<int> { [0 for _i in 0..n] }
+
+/// One table of a font: its tag and its octets.
+type Part = { tag: string, holds: List<int> }
+
+/// A font of these tables, its directory first.
+fn font(parts: List<Part>) -> Bytes {
+    let first = 12 + parts.length * 16
+    let rows = [n for i, p in parts for n in [b for b in p.tag.bytes()]
+        .concat(four(0))
+        .concat(four(first + [q.holds.length for q in parts.take(i)].sum()))
+        .concat(four(p.holds.length))]
+    four(65536)
+        .concat(two(parts.length))
+        .concat(zeros(6))
+        .concat(rows)
+        .concat([n for p in parts for n in p.holds])
+        .bytes()!
+}
+
+/// A face of a thousand units whose every letter is `wide` across, each drawn by one glyph.
+fn plain_face(wide: int) -> List<Part> {
+    [
+        Part { tag: "head", holds: zeros(18).concat(two(1000)) },
+        Part {
+            tag: "hhea",
+            holds: zeros(4)
+                .concat(two(900))
+                .concat(two(-300))
+                .concat(two(100))
+                .concat(zeros(24))
+                .concat(two(1)),
+        },
+        Part { tag: "hmtx", holds: two(wide).concat(two(0)) },
+        Part {
+            tag: "cmap",
+            holds: [0, 1, 3, 10]
+                .flat_map(two(it))
+                .concat(four(12))
+                .concat([4, 32, 0, 4, 0, 0, 0, 126, 65535, 0, 32, 65535, 0, 1, 0, 0].flat_map(two(it))),
+        },
+    ]
+}
+
+/// A variable face's one axis: weight, from 100 to 900.
+const weight_axis = Part {
+    tag: "fvar",
+    holds: [
+        0,
+        1,
+        0,
+        0,
+        0,
+        16,
+        0,
+        2,
+        0,
+        1,
+        0,
+        20,
+        0,
+        0,
+        0,
+        0,
+        119,
+        103,
+        104,
+        116,
+        0,
+        100,
+        0,
+        0,
+        1,
+        144,
+        0,
+        0,
+        3,
+        132,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ],
+}
+
+const heavy = Part { tag: "OS/2", holds: [0, 4, 0, 0, 2, 188] }
+
+/// The head of a packed face: its signature and no table that can be read.
+fn packed() -> Bytes { [119, 79, 70, 50].concat(zeros(20)).bytes()! }
+
+fn measured(parts: List<Part>) -> Measures { measures_of(font(parts))! }
+
+spec "std/assets typeface" {
+    given "a font whose letters are all half their size across" {
+        then "its stand-in is drawn at the size that makes Arial's letters as wide" {
+            measured(plain_face(500)).size == 111.89
+        }
+        then "a face twice as wide is stood in for at twice the size, its lines as tall" {
+            let m = measured(plain_face(1000))
+            m.size == 223.77 && m.up == 40.22 && m.down == 13.41 && m.between == 4.47
+        }
+        then "a font that says no weight is a plain one" {
+            let m = measured(plain_face(500))
+            m.light == 400 && m.heavy == 400
+        }
+        then "the weight it says is its one weight" {
+            let m = measured(plain_face(500).concat([heavy]))
+            m.light == 700 && m.heavy == 700
+        }
+        then "a weight axis gives both its ends" {
+            let m = measured(plain_face(500).concat([heavy, weight_axis]))
+            m.light == 100 && m.heavy == 900
+        }
+    }
+    given "a file that is a typeface" {
+        then "it is named by its content, with its media type and its format" {
+            let f = typeface_of(font(plain_face(500)), digest)!
+            f.name == "0123456789abcdef0123456789abcdef.ttf" &&
+                f.media == "font/ttf" &&
+                f.format == "truetype"
+        }
+        then "a packed one is a typeface of no measures, and takes those of another file" {
+            let f = typeface_of(packed(), digest)!
+            f.format == "woff2" &&
+                f.measures == null &&
+                f.measured(measured(plain_face(500))).measures != null
+        }
+        then "text is drawn in it, then in its stand-in, then in the rest" {
+            typeface_of(packed(), digest)!.before("serif") == "face-0123456789ab,face-0123456789ab-near,serif"
+        }
+    }
+    given "a file cut short, or of another kind" {
+        then "no cut of a font traps, and one that lost a table has no measures" {
+            let whole = font(plain_face(500))
+            [n for n in 0..whole.length if measures_of(whole.slice(0, n)) != null].is_empty()
+        }
+        then "a font without a letter map has no measures" { measures_of(font(plain_face(500).take(3))) == null }
+        then "other octets are no typeface" {
+            typeface_of("hello, this is text".bytes(), digest) == null &&
+                Typeface.provide("a.ttf", [1, 2, 3].bytes()!, digest) == null &&
+                Measures.provide("a.woff2", packed(), digest) == null
+        }
+    }
+}

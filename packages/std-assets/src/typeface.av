@@ -1,0 +1,193 @@
+//! `typeface.av` — a typeface shipped as a file, and how its letters measure. The measures are read
+//! from a font's own tables, so text drawn in a stand-in before the file has come takes the room the
+//! file's letters will. A `woff2`'s tables are packed: its measures come from the same face beside it
+//! as `ttf` or `otf`.
+use @std.meta.{Provider, sealed}
+
+/// How a face's letters measure, each a percentage: the height over the line, under it and between two
+/// lines, of a letter's size; `size` the size at which Arial's letters are as wide. `light` to `heavy`
+/// are the weights the file holds.
+@sealed
+export type Measures = { up: float, down: float, between: float, size: float, light: int, heavy: int }
+
+/// A typeface's file: its public name, media type and the word a sheet names its format by. The file is
+/// fetched by the page that draws in it, so its `asset` is marked `@settled`: read as the program is
+/// built, and no octet of it is the program's.
+@sealed
+export type Typeface = { name: string, media: string, format: string, measures: Measures? = null }
+
+impl Typeface {
+    /// This face with the measures read from another file of it.
+    fn measured(by: Measures) -> Typeface { self with { measures: by } }
+
+    /// The family a sheet names it by: its content's, so no other face wears it.
+    fn family() -> string { "face-${self.name.substring(0, 12)}" }
+
+    /// The family of the stand-in cut to its measures.
+    fn stand_in() -> string { "${self.family()}-near" }
+
+    /// The families text in this face is drawn in, best first: itself, its stand-in, then `rest`.
+    fn before(rest: string) -> string { "${self.family()},${self.stand_in()},${rest}" }
+}
+
+/// A format a typeface's file stands in, by its first four octets.
+type FaceFormat = { opens: int, ext: string, word: string }
+
+const face_formats = table<FaceFormat> {
+    opens      | ext     | word
+    2001684018 | "woff2" | "woff2"
+    65536      | "ttf"   | "truetype"
+    1330926671 | "otf"   | "opentype"
+}
+
+fn format_of(octets: Bytes) -> FaceFormat? {
+    if octets.length < 12 { return null }
+    face_formats.find(it.opens == be32(octets, 0))
+}
+
+/// A typeface from a file's octets and their BLAKE3 digest in hex, measured where its tables can be
+/// read; null where they are no typeface.
+export fn typeface_of(octets: Bytes, digest: string) -> Typeface? {
+    let f? = format_of(octets) else { return null }
+    Typeface {
+        name: named(digest, f.ext),
+        media: "font/${f.ext}",
+        format: f.word,
+        measures: measures_of(octets),
+    }
+}
+
+/// How a font's letters measure; null where its tables are packed, missing or cut short.
+export fn measures_of(octets: Bytes) -> Measures? {
+    let f? = format_of(octets) else { return null }
+    if f.ext == "woff2" { return null }
+    let head? = table_at(octets, "head", 20) else { return null }
+    let lines? = table_at(octets, "hhea", 36) else { return null }
+    let em = be16(octets, head + 18)
+    let width? = sample_width(octets, be16(octets, lines + 34)) else { return null }
+    if em == 0 || width == 0 { return null }
+    let weights = weights_of(octets)
+    let arial = [a.arial for a in letters].sum() * em / 1000
+    // a stand-in is drawn at `size`, so its heights are given back what that takes
+    Measures {
+        up: percent(be16_signed(octets, lines + 4) * arial, em * width),
+        down: percent(-be16_signed(octets, lines + 6) * arial, em * width),
+        between: percent(be16_signed(octets, lines + 8) * arial, em * width),
+        size: percent(width, arial),
+        light: weights.light,
+        heavy: weights.heavy,
+    }
+}
+
+/// `n` in `d` as a percentage, to its hundredth.
+fn percent(n: int, d: int) -> float { ((n * 10000 + d / 2) / d).float() / 100.0 }
+
+/// A letter of a sample of running text, and Arial's advance for it in thousandths of its size.
+type Letter = { at: int, arial: int }
+
+/// The letters of English by how often they stand: the sample two faces' widths are compared over.
+const letters = table<Letter> {
+    at  | arial
+    32  | 278
+    32  | 278
+    32  | 278
+    32  | 278
+    101 | 556
+    101 | 556
+    101 | 556
+    116 | 278
+    116 | 278
+    97  | 556
+    97  | 556
+    111 | 556
+    111 | 556
+    105 | 222
+    105 | 222
+    110 | 556
+    110 | 556
+    115 | 500
+    114 | 333
+    104 | 556
+    108 | 222
+    100 | 556
+    99  | 500
+    117 | 556
+    109 | 833
+}
+
+/// The width of the sample in the font's own units, `wide` its count of advances; null where it lacks
+/// a letter of it.
+fn sample_width(b: Bytes, wide: int) -> int? {
+    let advances? = table_at(b, "hmtx", wide * 4) else { return null }
+    let map? = letter_map(b) else { return null }
+    if wide < 1 { return null }
+    let glyphs = [g for l in letters for g in glyph_at(b, map, l.at)]
+    if glyphs.length < letters.length { return null }
+    [be16(b, advances + (if g < wide { g } else { wide - 1 }) * 4) for g in glyphs].sum()
+}
+
+/// Where the map from a character to its glyph stands, in the form every font carries for its plain
+/// letters.
+fn letter_map(b: Bytes) -> int? {
+    let at? = table_at(b, "cmap", 4) else { return null }
+    let maps = [at + be32(b, at + 8 + i * 8) for i in 0..be16(b, at + 2) if at + 12 + i * 8 <= b.length]
+    maps.find((m) -> m + 14 <= b.length && be16(b, m) == 4 && m + be16(b, m + 2) <= b.length)
+}
+
+/// The glyph the map at `map` gives a character, as a run of none or one.
+fn glyph_at(b: Bytes, map: int, char: int) -> List<int> {
+    let across = be16(b, map + 6)
+    let ends = map + 14
+    let starts = ends + across + 2
+    let s? = (0..across / 2).find((i) -> be16(b, ends + i * 2) >= char) else { return [] }
+    let first = be16(b, starts + s * 2)
+    if first > char { return [] }
+    let moved = be16(b, starts + across + s * 2)
+    let far_at = starts + across * 2 + s * 2
+    let far = be16(b, far_at)
+    if far == 0 { return [(char + moved) % 65536] }
+    let seat = far_at + far + (char - first) * 2
+    if seat + 2 > b.length { [] } else { [(be16(b, seat) + moved) % 65536] }
+}
+
+/// The weights a file holds, from its lightest to its heaviest.
+type Weights = { light: int, heavy: int }
+
+/// The ends of a variable font's weight axis, else the one weight the font says it is.
+fn weights_of(b: Bytes) -> Weights {
+    let axis = [a for at in tables_named(b, "fvar", 16) for a in weight_axis(b, at)].first()
+    let one = [be16(b, at + 4) for at in tables_named(b, "OS/2", 6)].first() ?? 400
+    match axis {
+        a? -> Weights { light: be16(b, a + 4), heavy: be16(b, a + 12) }
+        null -> Weights { light: one, heavy: one }
+    }
+}
+
+/// Where the weight axis of the variations at `at` stands, as a run of none or one.
+fn weight_axis(b: Bytes, at: int) -> List<int> {
+    let axes = at + be16(b, at + 4)
+    [a for i in 0..be16(b, at + 8) for a in [axes + i * be16(b, at + 10)] if a + 20 <= b.length && tag_at(b, a) == "wght"]
+}
+
+/// Where the table `tag` begins; null where the font has none of `least` octets.
+fn table_at(b: Bytes, tag: string, least: int) -> int? { tables_named(b, tag, least).first() }
+
+fn tables_named(b: Bytes, tag: string, least: int) -> List<int> {
+    [be32(b, r + 8) for i in 0..be16(b, 4) for r in [12 + i * 16] if r + 16 <= b.length && tag_at(b, r) == tag && be32(b, r + 8) + least <= b.length]
+}
+
+fn tag_at(b: Bytes, at: int) -> string { b.slice(at, at + 4).text() ?? "" }
+
+/// Two octets as a signed number.
+fn be16_signed(b: Bytes, at: int) -> int {
+    let n = be16(b, at)
+    if n >= 32768 { n - 65536 } else { n }
+}
+
+impl Provider for Typeface {
+    static fn provide(_path: string, octets: Bytes, digest: string) -> Typeface? { typeface_of(octets, digest) }
+}
+
+impl Provider for Measures {
+    static fn provide(_path: string, octets: Bytes, _digest: string) -> Measures? { measures_of(octets) }
+}
