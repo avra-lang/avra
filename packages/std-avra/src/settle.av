@@ -20,6 +20,7 @@ use features.annotations.generated.{
 }
 use features.annotations.type_reach.{AvraTypeReach}
 use features.consts.beneath.{AvraPackage as BeneathPackage}
+use features.consts.built.{AvraPackage as BuiltPackage}
 use features.consts.folds.{AvraFold}
 use lifts.{AvraLift}
 use features.consts.lookups.{AvraPackage as LookupPackage}
@@ -45,9 +46,6 @@ use pieces.{AvraUnitPart}
 use values_gathered.{AvraPackage as GatheringPackage}
 use walks.{walked, way_to}
 use written.{AvraWriting, print_of}
-
-/// The mark of a const worked out while the program is built.
-const SETTLED: string = "settled"
 
 /// Set in a tool's own build, to what the tool is for.
 export const IN_TOOL: string = "AVRA_IN_TOOL"
@@ -138,15 +136,6 @@ export impl AvraPackage {
     fn symbol_in(file: AvraSourceFile, n: string) -> AvraSymbol {
         let h = self.head_in(file, n)
         AvraSymbol { head: h, package: avra_home_of(h)?.package }
-    }
-
-    /// Whether the build works the const `d` of this package out: it is marked so, or reads a declaration of the program.
-    fn built(d: AvraDefiner) -> bool { self.marked_settled(d) || self.looks_up(d) }
-
-    /// Whether the const `d` of this package is marked `@settled`: its writer asks for its value in the binary.
-    fn marked_settled(d: AvraDefiner) -> bool {
-        let s? = self.file_faces(d.file).marked(SETTLED) else { return false }
-        s.faces.any((f) -> f.declared == d.item.declared && s.wears(f.marks, SETTLED))
     }
 
     /// Whether the definition `d` of this package reads a declaration of the program, itself or through what it names: a row
@@ -254,7 +243,7 @@ export impl AvraPackage {
         self
             .settle_ask(d)
             .asked()
-            .concat(if self.marked_settled(d) { [] } else { [self.looking_ask(d)] })
+            .concat(if self.owes_value(d) { [] } else { [self.looking_ask(d)] })
     }
 
     /// Each const of this package an `impl` or a trait in its part `part` names, however far.
@@ -281,12 +270,15 @@ export impl AvraPackage {
     fn settled(d: AvraDefiner) -> AvraSettled {
         if !self.settles(d) { return self.kept_from(d) }
         let reach = self.beneath_const(d)
-        if !reach.looks && !self.marked_settled(d) { return AvraSettled.Unrun }
-        if !reach.world.is_empty() { return AvraSettled.Worldly(reach.world) }
+        if !reach.looks && !self.owes_value(d) { return AvraSettled.Unrun }
+        if !reach.world.is_empty() {
+            return if reach.looks || self.marked_settled(d) { AvraSettled.Worldly(reach.world) } else { AvraSettled.Unrun }
+        }
         let how = self.worked_out(d)
         match how {
             .To(_) or .Unrun or .Barred(_) or .Worldly(_) or .Unbuilt(_) -> how,
-            .Unlaid(_) or .Stopped(_) -> if self.marked_settled(d) || self.asks_declared(d) { how } else { AvraSettled.Unrun },
+            .Unlaid(_) -> if self.marked_settled(d) || reach.looks && self.asks_declared(d) { how } else { AvraSettled.Unrun },
+            .Stopped(_) -> if self.owes_value(d) || self.asks_declared(d) { how } else { AvraSettled.Unrun },
         }
     }
 
@@ -414,7 +406,7 @@ export impl AvraPackage {
     fn runs(d: AvraDefiner) -> bool {
         if !self.settles(d) { return false }
         let reach = self.beneath_const(d)
-        (reach.looks || self.marked_settled(d)) && reach.world.is_empty()
+        (reach.looks || self.owes_value(d)) && reach.world.is_empty()
     }
 
     /// The ask of each const of the wave `wave` of the part `part` of this package that settles, in the order they stand:
@@ -444,13 +436,6 @@ export impl AvraPackage {
     fn consts_of(file: AvraSourceFile) -> List<AvraDefiner> {
         let asked = self.values_asked(file).filter(it.item.declared.kind == AvraItemKind.Const)
         asked.concat(self.consts_marked(file).filter((d) -> !asked.contains(d)))
-    }
-
-    /// Each const the file `file` of this package marks `@settled`, as a definition: none of literals alone, which is data as
-    /// it is written.
-    fn consts_marked(file: AvraSourceFile) -> List<AvraDefiner> {
-        if !self.file_faces(file).wears(SETTLED) { return [] }
-        [d for n in self.item_names(file) if n.declared.kind == AvraItemKind.Const for d in [AvraDefiner { package: self.name, file: file, item: n }] if self.marked_settled(d) && self.values_of_at(file, n) != null]
     }
 
     /// The ask that reads the const `d` of this package; the part of its value that is no data, where one is not.
