@@ -41,7 +41,7 @@ fn pad_columns(z: Size) -> int {
 fn kept(p: Prim) -> int {
     match p {
         .List -> bullet_cells,
-        .Text or .Heading or .Button or .Link or .Image or .Field or .Checkbox or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .Item or .Card or .Fieldset or .Progress or .Alert or .Spinner or .Form or .Switch or .Slider or .Key or .Scroller or .DataTable or .DataRow or .DataCell -> 0,
+        .Text or .Heading or .Button or .Link or .Image or .Field or .Checkbox or .Row or .Column or .Dialog or .Divider or .Icon or .Surface or .Item or .Card or .Fieldset or .Progress or .Alert or .Spinner or .Form or .Switch or .Slider or .Key or .Scroller or .DataTable or .DataRow or .DataCell or .RichText or .Code -> 0,
     }
 }
 
@@ -60,8 +60,9 @@ export fn unbreakable_cells(n: Node, g: Glyphs) -> int {
     let said = said_of(n.attrs)
     match n.prim {
         .Text or .Alert or .Spinner or .Heading -> longest_word(n.words()),
+        .RichText -> longest_word(run_words(n, g)),
         .Card or .Fieldset or .Dialog -> longest_word(said.title),
-        .Button or .Link or .Image or .Field or .Checkbox or .Row or .Column or .Divider or .Icon or .Surface or .List or .Item or .Progress or .Form or .Switch or .Slider or .Key or .Scroller or .DataTable or .DataRow or .DataCell -> [cells(l) for l in own_lines(n, 1000000, g)].max() ?? 0,
+        .Button or .Link or .Image or .Field or .Checkbox or .Row or .Column or .Divider or .Icon or .Surface or .List or .Item or .Progress or .Form or .Switch or .Slider or .Key or .Scroller or .DataTable or .DataRow or .DataCell or .Code -> [cells(l) for l in own_lines(n, 1000000, g)].max() ?? 0,
     }
 }
 
@@ -79,8 +80,13 @@ export fn closed_node(n: Node) -> bool { n.box.layout.left_out() || n.prim is .D
 export fn holds_children(n: Node) -> bool {
     match n.prim {
         .Row or .Column or .Surface or .List or .Item or .Card or .Fieldset or .Dialog or .Form or .Scroller or .DataTable or .DataRow or .DataCell -> true,
-        .Text or .Heading or .Button or .Link or .Image or .Field or .Checkbox or .Divider or .Icon or .Progress or .Alert or .Spinner or .Switch or .Slider or .Key -> false,
+        .Text or .Heading or .Button or .Link or .Image or .Field or .Checkbox or .Divider or .Icon or .Progress or .Alert or .Spinner or .Switch or .Slider or .Key or .RichText or .Code -> false,
     }
+}
+
+/// Whether the node at `path` shows the keys' place, `focus`: its own, or that of a run it draws.
+export fn shows_focus(n: Node, path: string, focus: string) -> bool {
+    path == focus || !holds_children(n) && focus.starts_with("${path}.")
 }
 
 /// The cells a node keeps from its children before their lines.
@@ -107,11 +113,13 @@ fn body(n: Node, w: int, g: Glyphs) -> List<string> {
     let off = if said.disabled { " ${g.unavailable}" } else { "" }
     match n.prim {
         .Text or .Alert -> wrap(own, w),
+        .RichText -> wrap(run_words(n, g), w),
+        .Code -> [l for line in n.children for l in code_line(run_words(line, g), w)],
         .Spinner -> wrap(if own == "" { g.busy } else { "${g.busy} ${own}" }, w),
         .Heading -> titled(ascii_upper(own), if n.level() <= 1 { "=" } else { "-" }, w),
         .Image -> atom("[${n.prim.word()}: ${said.alt}]", w),
         .Icon -> atom("[${n.prim.word()}: ${said.name}]", w),
-        .Link -> atom("${own} (${said.href})${off}", w),
+        .Link -> atom(run_words(n, g), w),
         .Button -> atom("[ ${if said.loading { "${g.busy} " } else { "" }}${own} ]${off}", w),
         .Checkbox or .Switch -> atom("${if said.checked { g.ticked } else { g.unticked }} ${own}${off}", w),
         .Field -> atom(
@@ -127,6 +135,18 @@ fn body(n: Node, w: int, g: Glyphs) -> List<string> {
         .Dialog -> if said.open { titled(own, "-", w) } else { [] },
         .Key -> [],
     }
+}
+
+/// A line of code as drawn: cut at the width, and a line of its own where it is empty.
+fn code_line(words: string, w: int) -> List<string> { if words == "" { [""] } else { atom(words, w) } }
+
+/// What a run of text reads as: its words, a link's address after them, and what it holds on the same
+/// line.
+fn run_words(n: Node, g: Glyphs) -> string {
+    let said = said_of(n.attrs)
+    let gone = if n.prim is .Link { " (${said.href})" } else { "" }
+    let off = if said.disabled { " ${g.unavailable}" } else { "" }
+    shown(n.words()) + gone + off + [run_words(c, g) for c in n.children].join("")
 }
 
 /// A refused field's words, on the lines under it and indented under its label, always words.
