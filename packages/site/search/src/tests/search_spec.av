@@ -3,7 +3,7 @@ use @std.http_message.message.{Reply, Request}
 use @std.test.{all_of, same}
 use @std.time.{ms}
 use @std.ui.headless.{headless}
-use found.{Found, NAMES, meant, names_read, names_written}
+use found.{Found, LINES, NAMES, lines_read, lines_written, marked, meant, names_read, names_written}
 use search.{FIELD, search_page}
 
 const ALL: List<Found> = [
@@ -19,46 +19,63 @@ const ALL: List<Found> = [
 ]
 
 /// The names `typed` means, in order.
-fn names(typed: string) -> string { meant(ALL, typed).map(it.name).join(" ") }
+fn names(typed: string) -> string { meant(ALL, ALL.map(it.says), typed).map(it.name).join(" ") }
+
+/// What the site of the writing `lines` answers, whose names are of the writing `one`; each address asked for is kept in `asked`.
+fn answering(asked: Cell<List<string>>, lines: string) -> fn(Request) -> Result<Reply, string> {
+    (r) -> {
+        asked.set(asked.get().concat([r.url]))
+        let text = if r.url == NAMES { marked("one", names_written(ALL)) } else { marked(lines, lines_written(ALL)) }
+        .Ok(Reply { status: 200, body: text.bytes() })
+    }
+}
+
+/// What the page shows once `typed` was typed in it and answered by the site of the writing `lines`, and what it asked for.
+fn typed_in(typed: List<string>, lines: string) -> string {
+    let asked: Cell<List<string>> = Cell.new([])
+    let screen = headless(search_page)
+    screen.wired(answering(asked, lines))
+    let before = asked.get().length
+    screen.running(
+        () -> {
+            for t in typed {
+                let _ = screen.fill(FIELD, t)
+                screen.advance(ms(5))
+            }
+        },
+    )
+    let shows = (words: string) -> "${screen.text().contains(words)}"
+    "${before} ${asked.get().join(" ")}; ${shows("maps.key_type")} ${shows("A key is a type of key.")} ${shows("by name alone")}"
+}
 
 spec "a search" {
     then "finds the name itself first, then a part called so, then names that begin so" { same(names("Trim"), "trim string.trim trimmed") }
     then "finds what holds every word, and nothing for none" { same("${names("key maps")}|${names("  ")}|${names("trim absent")}", "maps.key_type||") }
-    then "reads the file it writes, a line's own breaks made spaces" {
-        let odd = Found { name: "a", at: "/a", kind: "fn", says: "one\ntwo\tthree" }
-        same(
-            (names_read(names_written([odd, odd with { name: "b" }, ALL[2]])) ?? [])
-                .map("${it.name}${it.at}:${it.says}")
-                .join("|"),
-            "a/a:one two three|b/a:one two three|trim/std/other/trim:",
+    then "finds by name alone where no line is here yet" { same(meant(ALL, [], "type").map("${it.name}:${it.says}").join(" "), "maps.key_type:") }
+    then "reads the files it writes: a row's own breaks are spaces, and what is called as its address ends, or is a part, is whole again" {
+        let all = [
+            Found { name: "Avra", at: "/", kind: "about", says: "one\ntwo\tthree" },
+            Found { name: "Bag", at: "/std/bag/Bag", kind: "type", says: "" },
+            Found { name: "Bag.add", at: "/std/bag/Bag", kind: "part", says: "Adds." },
+            Found { name: "bag", at: "/std/bag/Bag", kind: "fn", says: "" },
+            Found { name: "Bagged", at: "/std/bag/bagged", kind: "type", says: "Held." },
+        ]
+        let names = names_read(marked("m", names_written(all)))
+        let lines = lines_read(marked("m", lines_written(all)))
+        all_of(
+            [
+                same(
+                    (names?.rows ?? []).map("${it.name}@${it.at}").join(" "),
+                    all.map("${it.name}@${it.at}").join(" "),
+                ),
+                same(lines.rows.take(5).join("|"), "one two three||Adds.||Held."),
+                same("${names?.mark ?? ""}${lines.mark}", "mm"),
+            ],
         )
     }
 }
 
 spec "the search page" {
-    then "fetches the names once, at the first key, and shows what they hold" {
-        let asked: Cell<List<string>> = Cell.new([])
-        let screen = headless(search_page)
-        screen.wired(
-            (r: Request) -> {
-                asked.set(asked.get().concat([r.url]))
-                .Ok(Reply { status: 200, body: names_written(ALL).bytes() })
-            },
-        )
-        let before = asked.get().length
-        screen.running(
-            () -> {
-                let _ = screen.fill(FIELD, "maps")
-                screen.advance(ms(5))
-                let _ = screen.fill(FIELD, "maps.key")
-                screen.advance(ms(5))
-            },
-        )
-        all_of(
-            [
-                same("${before} ${asked.get().join(" ")}", "0 ${NAMES}"),
-                same("${screen.text().contains("A key is a type of key.")}", "true"),
-            ],
-        )
-    }
+    then "fetches the names once, at the first key, then the lines, and shows what they hold" { same(typed_in(["maps", "maps.key"], "one"), "0 ${NAMES} ${LINES}; true true false") }
+    then "says nothing of a name by the lines of another writing, and that it finds by name alone" { same(typed_in(["maps"], "two"), "0 ${NAMES} ${LINES}; true false true") }
 }

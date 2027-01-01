@@ -1,12 +1,19 @@
-//! WHAT A SEARCH FINDS: a line for each page's name, kept as one file the page fetches, and which of them some words mean. The writer of the
-//! file and its reader are here together, so neither can part from the other.
+//! WHAT A SEARCH FINDS: a line for each page's name, and which of them some words mean. Two files hold them: the names, which a page
+//! fetches first, and the lines of what each is for, four times as long, which it fetches after. The writer of each and its reader are here
+//! together, so neither can part from the other.
 use @std.text.{ascii_lower}
 
 /// Something a page tells of: its name, where its page stands, what it is, and a line of what it is for.
 export type Found = { name: string, at: string, kind: string, says: string }
 
-/// The address the file stands at on the site.
+/// What a file of the search holds: its rows, and the mark of the writing it is of.
+export type FoundFile<T> = { mark: string, rows: List<T> }
+
+/// The address the file of names stands at on the site.
 export const NAMES: string = "/search/names.txt"
+
+/// And that of the lines they say.
+export const LINES: string = "/search/lines.txt"
 
 /// The most a search shows.
 export const SHOWN: int = 50
@@ -14,42 +21,78 @@ export const SHOWN: int = 50
 /// What parts a line's pieces, which are on one line and hold none.
 const PART: string = "\t"
 
-/// `found` as the file holds it: a line that writes no address stands where the line before it does.
-export fn names_written(found: List<Found>) -> string { [line_of(f, i > 0 && found[i - 1].at == f.at) for i, f in found].join("") }
+/// What stands for the name a line is of: at the end of its address, and at the beginning of its part's name.
+const SAME: string = "="
 
-/// `f` as a line, its address written unless it stands `beside` the line before.
-fn line_of(f: Found, beside: bool) -> string { "${[f.name, if beside { "" } else { f.at }, f.kind, f.says].map(one_line).join(PART)}\n" }
+/// The names of `found` as rows: a row that writes no address stands where the one before it does.
+export fn names_written(found: List<Found>) -> string {
+    mut out: List<string> = []
+    mut whole = ""
+    for i, f in found {
+        let beside = i > 0 && found[i - 1].at == f.at
+        if !beside { whole = f.name }
+        let name = if beside && f.name.starts_with("${whole}.") { "${SAME}${f.name.substring(whole.length, f.name.length)}" } else { f.name }
+        let at = when {
+            beside -> ""
+            f.at.ends_with("/${f.name}") -> "${f.at.substring(0, f.at.length - f.name.length)}${SAME}"
+            _ -> f.at
+        }
+        out.push("${[name, at, f.kind].map(one_line).join(PART)}\n")
+    }
+    out.join("")
+}
+
+/// What each of `found` is for, as rows: one of each, in order.
+export fn lines_written(found: List<Found>) -> string { found.map("${one_line(it.says)}\n").join("") }
+
+/// The file that holds the rows `text`, of the writing `mark`.
+export fn marked(mark: string, text: string) -> string { "${mark}\n${text}" }
 
 fn one_line(text: string) -> string { text.replace(PART, " ").replace("\n", " ") }
 
-/// What a file of names holds; none where it is not one.
-export fn names_read(text: string) -> List<Found>? {
+/// What a file of names holds, which say nothing yet; none where it is not one.
+export fn names_read(text: string) -> FoundFile<Found>? {
+    let rows = text.split("\n")
     mut out: List<Found> = []
+    mut whole = ""
     mut at = ""
-    for l in text.split("\n") {
+    for l in rows.drop(1) {
         if l.is_empty() { continue }
         let parts = l.split(PART)
         if parts.length < 3 { return null }
-        if !parts[1].is_empty() { at = parts[1] }
-        out.push(Found { name: parts[0], at: at, kind: parts[2], says: parts.get(3) ?? "" })
+        if !parts[1].is_empty() {
+            whole = parts[0]
+            at = if parts[1].ends_with(SAME) { "${parts[1].substring(0, parts[1].length - SAME.length)}${whole}" } else { parts[1] }
+        }
+        let name = if parts[0].starts_with(SAME) { "${whole}${parts[0].substring(SAME.length, parts[0].length)}" } else { parts[0] }
+        out.push(Found { name: name, at: at, kind: parts[2], says: "" })
     }
-    out
+    FoundFile { mark: rows.first() ?? "", rows: out }
 }
 
-/// What of `all` the words `typed` mean, the nearest first and no more than `SHOWN`: each word stands in the name, the address or the line of
-/// what it is for, whatever the size of its letters.
-export fn meant(all: List<Found>, typed: string) -> List<Found> {
+/// What a file of lines holds.
+export fn lines_read(text: string) -> FoundFile<string> {
+    let rows = text.split("\n")
+    FoundFile { mark: rows.first() ?? "", rows: rows.drop(1) }
+}
+
+/// What of `all`, each of which says the one of `lines` in its place, the words `typed` mean, the nearest first and no more than `SHOWN`:
+/// each word stands in the name, the address or the line, whatever the size of its letters.
+export fn meant(all: List<Found>, lines: List<string>, typed: string) -> List<Found> {
     let words = ascii_lower(typed).split(" ").filter(!it.is_empty())
     if words.is_empty() { return [] }
-    let near = [Entry { key: d!, value: f } for f in all for d in [far(f, words)] if d != null]
-    [0, 1, 2, 3, 4].flat_map((d) -> near.filter(it.key == d)).take(SHOWN).map(it.value)
+    let near = [Entry { key: d!, value: i } for i, f in all for d in [far(f, lines.get(i) ?? "", words)] if d != null]
+    [0, 1, 2, 3, 4]
+        .flat_map((d) -> near.filter(it.key == d))
+        .take(SHOWN)
+        .map((e) -> all[e.value] with { says: lines.get(e.value) ?? "" })
 }
 
-/// How far `f` is from `words`: it is called so, it is a part called so, its name begins so, its name holds
+/// How far `f`, which says `says`, is from `words`: it is called so, it is a part called so, its name begins so, its name holds
 /// them, or something else of it does; none where one is not in it.
-fn far(f: Found, words: List<string>) -> int? {
+fn far(f: Found, says: string, words: List<string>) -> int? {
     let name = ascii_lower(f.name)
-    let whole = ascii_lower("${f.name} ${f.at} ${f.says}")
+    let whole = ascii_lower("${f.name} ${f.at} ${says}")
     when {
         !words.all((w) -> whole.contains(w)) -> null
         words.length == 1 && name == words[0] -> 0

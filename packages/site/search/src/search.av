@@ -1,5 +1,5 @@
-//! THE SEARCH: a field, and what it finds. Nothing is fetched until something is typed, and then one file, once; what it holds is looked
-//! through in the page.
+//! THE SEARCH: a field, and what it finds. Nothing is fetched until something is typed, and then the names, once, and the lines they say
+//! after them: a name is found before the lines are here. What the two hold is looked through in the page.
 use @std.http_message.message.{Reply, Request}
 use @std.ui.app.{Async, Fetch, fetch, fetched}
 use @std.ui.components.{alert, column, field, heading, item, link, list, text}
@@ -7,7 +7,7 @@ use @std.ui.style.layout.{Layout}
 use @std.ui.style.theme.{theme}
 use @std.ui.tree.url.{local}
 use @std.ui.tree.view.{View}
-use found.{Found, NAMES, meant, names_read}
+use found.{Found, FoundFile, LINES, NAMES, lines_read, meant, names_read}
 use frame.{framed, worn}
 
 /// What the field is called.
@@ -24,42 +24,81 @@ fn searched() -> dyn View { docs_search {} }
 /// The field and what it finds.
 export component docs_search {
     state typed: string = ""
-    state names: Fetch<List<Found>> = fetch()
+    state names: Fetch<FoundFile<Found>> = fetch()
+    state lines: Fetch<FoundFile<string>> = fetch()
 
     column {
         layout: Layout { gap: .M }
         heading "Search"
         field FIELD {
             value: self.typed
-            on input { _t -> asked(self.names) }
+            on input { _t -> asked(self.names, self.lines) }
         }
-        found_drawn(self.names.state(), self.typed)
+        found_drawn(self.names.state(), self.lines.state(), self.typed)
     }
 }
 
-/// Fetches the names, where they are neither here nor on their way.
-fn asked(names: Fetch<List<Found>>) {
+/// Fetches the names and then the lines they say, each where it is neither here nor on its way.
+fn asked(names: Fetch<FoundFile<Found>>, lines: Fetch<FoundFile<string>>) {
     match names.state() {
         .Idle or .Failed(_) -> {
-            let _ = fetched(names, Request.get(NAMES), names_told)
+            let _ = fetched(
+                names,
+                Request.get(NAMES),
+                names_told,
+                next: () -> lines_asked(names, lines),
+            )
         },
-        .Loading or .Ready(_) -> {},
+        .Loading -> {},
+        .Ready(_) -> {
+            let _ = lines_asked(names, lines)
+        },
+    }
+}
+
+/// Fetches the lines `names` say, where they are neither here nor on their way; whether it did.
+fn lines_asked(names: Fetch<FoundFile<Found>>, lines: Fetch<FoundFile<string>>) -> bool {
+    let of? = names.value() else { return false }
+    match lines.state() {
+        .Idle or .Failed(_) -> fetched(lines, Request.get(LINES), (r) -> lines_told(r, of.mark)),
+        .Loading or .Ready(_) -> false,
     }
 }
 
 /// The names a reply holds.
-fn names_told(r: Reply) -> Result<List<Found>, string> {
+fn names_told(r: Reply) -> Result<FoundFile<Found>, string> {
     if r.status != 200 { return .Err("the names answered ${r.status}") }
     let read? = names_read(r.body.text() ?? "") else { return .Err("the names do not read") }
     .Ok(read)
 }
 
-fn found_drawn(names: Async<List<Found>>, typed: string) -> dyn View {
+/// The lines a reply holds, where they are of the writing `mark`: those of another say them of other names.
+fn lines_told(r: Reply, mark: string) -> Result<FoundFile<string>, string> {
+    if r.status != 200 { return .Err("the lines answered ${r.status}") }
+    let read = lines_read(r.body.text() ?? "")
+    if read.mark != mark { return .Err("the site was written anew, so load the page again") }
+    .Ok(read)
+}
+
+fn found_drawn(names: Async<FoundFile<Found>>, lines: Async<FoundFile<string>>, typed: string) -> dyn View {
     match names {
         .Idle -> text "",
         .Loading -> text "Fetching the names",
         .Failed(why) -> alert "The search cannot run: ${why}. Type again to ask once more.",
-        .Ready(all) -> listed(meant(all, typed), typed),
+        .Ready(all) -> column {
+            layout: Layout { gap: .M }
+            lines_awaited(lines)
+            listed(meant(all.rows, lines.value()?.rows ?? [], typed), typed)
+        },
+    }
+}
+
+/// What a reader is told while only the names are looked through.
+fn lines_awaited(lines: Async<FoundFile<string>>) -> dyn View {
+    match lines {
+        .Idle or .Loading -> text "By name alone so far: what each is for is on its way",
+        .Failed(why) -> alert "Found by name alone: ${why}",
+        .Ready(_) -> text "",
     }
 }
 

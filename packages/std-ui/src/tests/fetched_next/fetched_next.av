@@ -1,0 +1,69 @@
+// proves: what `next` of a fetch names runs once its answer has come, or its refusal, and never where the fetch has gone on to read another.
+use @std.http_message.message.{Reply, Request}
+use @std.time.{ms}
+use @std.ui.app.{Fetch, fetch, fetched}
+use @std.ui.components.{button}
+use @std.ui.headless.{Screen, headless}
+
+state names: Fetch<string> = fetch()
+state lines: Fetch<string> = fetch()
+state heard: List<string> = []
+state first: string = "/names"
+
+fn told(r: Reply) -> Result<string, string> { if r.status == 200 { .Ok(r.body.text_lossy()) } else { .Err("it said ${r.status}") } }
+
+fn after(asked: string) -> bool {
+    heard.push("after ${asked}: ${names.failure() ?? names.value() ?? "nothing"}")
+    fetched(lines, Request.get("/lines"), told)
+}
+
+fn ask(url: string) { let _ = fetched(names, Request.get(url), told, next: () -> after(url)) }
+
+fn view() -> button { button "Ask" { on press { ask(first) } } }
+
+let screen = headless(view)
+screen.wired(
+    (r: Request) -> {
+        heard.push("sent ${r.url}")
+        .Ok(Reply { status: if r.url == "/gone" { 404 } else { 200 }, body: r.url.bytes() })
+    },
+)
+
+/// What was heard while `act` ran, and the time after it.
+fn said(screen: Screen, what: string, act: fn() -> void) {
+    heard = []
+    act()
+    screen.advance(ms(5))
+    println("${what}: ${heard.join(", ")}")
+}
+
+/// Presses the button, which asks for `url`.
+fn pressed(screen: Screen, url: string) {
+    let _ = screen.turn(
+        () -> {
+            first = url
+            true
+        },
+    )
+    let _ = screen.press("Ask")
+}
+
+screen.running(
+    () -> {
+        said(screen, "answered", () -> pressed(screen, "/names"))
+        said(screen, "refused", () -> pressed(screen, "/gone"))
+        said(
+            screen,
+            "gone on to another",
+            () -> {
+                let _ = screen.turn(
+                    () -> {
+                        ask("/one")
+                        ask("/two")
+                        true
+                    },
+                )
+            },
+        )
+    },
+)

@@ -31,6 +31,8 @@ export fn repeating(period: Duration, act: Act) -> bool {
 /// a write included. An observation whose server announces its changes on a stream (`avra-feed`) is
 /// FRESH while that stream is up and nothing has been announced about what it read: asking it again
 /// sends nothing then, and the moment the stream drops, is refused or says otherwise, the next ask sends.
+/// `next` runs as a turn of its own once the answer has come, or the refusal, while `held` still reads it:
+/// how one request waits for another.
 ///
 /// ```avra
 /// use @std.http_message.message.{Reply, Request}
@@ -56,11 +58,27 @@ export fn fetched<T>(
     request: Request,
     parse: fn(Reply) -> Result<T, string>,
     foresee: Overlay? = null,
+    next: Act? = null,
 ) -> bool {
     let on? = running() else { return false }
     let went = observed(on, held, request, parse, foresee)
+    if went && next != null { followed(on, held, next!) }
     on.observed.moved()
     went
+}
+
+/// `next` runs once what `held` reads is answered, and not where `held` has gone on to read another.
+fn followed<T>(on: App, held: Fetch<T>, next: Act) {
+    let entry? = held.at.get() else { return }
+    entry.afterwards.push(() -> if held.at.get()?.id == entry.id { next() } else { false })
+    if !entry.loading() { afterwards_run(on, entry) }
+}
+
+/// Each act that waits for the answer of `entry` is given a turn.
+fn afterwards_run(on: App, entry: Entry) {
+    let waiting = entry.afterwards.get()
+    entry.afterwards.set([])
+    for act in waiting { let _ = on.ask_observed(Want.After(0), act) }
 }
 
 fn observed<T>(
@@ -152,6 +170,7 @@ fn landed(on: App, entry: Entry, into: Cell<Result<Reply, string>?>) -> bool {
     reconciled(on)
     on.observed.settled()
     on.observed.moved()
+    if !entry.loading() { afterwards_run(on, entry) }
     changed && !entry.unread()
 }
 
