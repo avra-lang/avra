@@ -46,6 +46,8 @@ else
     ms() { echo $(($(date +%s%N) / 1000000)); }
 fi
 
+. "$(dirname "$0")/first_page.sh"
+
 # ---- on the machine that tries
 
 # The systems of the table, or those of them that `$@` names.
@@ -453,6 +455,8 @@ projects() {
     if page_holds "Edit src/site.av"; then
         took=$(($(ms) - began))
         if [ $took -le $FIRST_PAGE_MOST ]; then ok "shop: dev serves it first after $took ms"; else wrong "shop: dev serves it first after $took ms, and $FIRST_PAGE_MOST are the most"; fi
+        written_after /tmp/shop $began
+        machine_told
     else wrong "shop: dev does not serve it"; fi
     answers "a hole of a route" 200 /count/7
     answers "a hole filled by no number" 404 /count/x
@@ -521,6 +525,7 @@ inside() {
     if [ -x "$AVRA" ]; then
         again
         projects
+        ! mac || first_page_steps
         hello first
         hello edited
         hello whole link=whole
@@ -540,5 +545,6 @@ inside() {
 case ${1:-} in
     '') sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
     inside) inside "$2" ;;
+    asks) shift; ask_timed "$@" ;;
     *) tried "$@" ;;
 esac

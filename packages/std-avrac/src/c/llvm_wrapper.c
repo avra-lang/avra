@@ -28,7 +28,6 @@ void avra_trap(const char* msg);
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/utsname.h>
 #include "avra_box.h"
 
 // The runtime's hot leaves as bitcode (`hot_linked`), made by the LLVM this links; none where none stands.
@@ -549,9 +548,24 @@ static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
 
 enum { HOST_TRIPLE = 512 };
 
+// The machine `told` names, an Apple system's release by its first number alone: no code differs by the rest, and an
+// object made on one release of it stands on the next. In `into`, or as it was told.
+static const char* machine_named(const char* told, char into[HOST_TRIPLE]) {
+    const char* os = strstr(told, "-darwin");
+    if (!os) return told;
+    int major = (int)(os - told + 7 + (long)strspn(os + 7, "0123456789"));
+    snprintf(into, HOST_TRIPLE, "%.*s.0.0", major, told);
+    return into;
+}
+
+// The machine a module that names none is written for: that of the LLVM linked, never of the release running here.
+static const char host_triple[] = LLVM_DEFAULT_TARGET_TRIPLE;
+
 // WHAT EMITS AN OBJECT FOR `triple`, as one number, but how values lie: the C above, the hot leaves it inlines, the
 // LLVM linked, the machine it is written for, and the ways the environment chooses.
 int64_t avra_llvm_emitter_for(const char* triple) {
+    char named[HOST_TRIPLE];
+    triple = machine_named(triple, named);
     unsigned version[3];
     LLVMGetVersion(&version[0], &version[1], &version[2]);
     uint64_t h = folded(avra_llvm_emit_modes(), emitting_c, sizeof emitting_c);
@@ -560,22 +574,8 @@ int64_t avra_llvm_emitter_for(const char* triple) {
     return (int64_t)folded(h, (const unsigned char*)triple, strlen(triple));
 }
 
-// The machine a module that names none is written for, as LLVM names it, with no LLVM loaded: what its headers say, but
-// that an Apple's name ends in the release running here. In `into`, or the headers' own.
-static const char* host_triple(char into[HOST_TRIPLE]) {
-    static const char built[] = LLVM_DEFAULT_TARGET_TRIPLE;
-    const char* os = strstr(built, "-darwin");
-    struct utsname here;
-    if (!os || uname(&here) != 0) return built;
-    snprintf(into, HOST_TRIPLE, "%.*s-darwin%s", (int)(os - built), built, here.release);
-    return into;
-}
-
 // What emits an object here, for that machine.
-int64_t avra_llvm_emitter(void) {
-    char host[HOST_TRIPLE];
-    return avra_llvm_emitter_for(host_triple(host));
-}
+int64_t avra_llvm_emitter(void) { return avra_llvm_emitter_for(host_triple); }
 
 // THE CENSUS'S PER-SITE RECORDS (AvraCensusRow, avra_box.h). A counted site owns a record — what it
 // counted, the bytes it was charged, what it counts, its label and the fn it stands in — and bumps it
@@ -1865,9 +1865,9 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
     // THE CALLER'S TARGET WINS: it is what the module was built for, so the
     // code generator must agree with the layout those bodies were built
     // under. Only a caller that names none falls back to the host's.
-    char host[HOST_TRIPLE];
+    char named[HOST_TRIPLE];
     const char* triple = (wanted && *wanted) ? wanted : LLVMGetTarget(m);
-    if (!triple || !*triple) triple = host_triple(host);
+    triple = machine_named(triple && *triple ? triple : host_triple, named);
     if (target_is_wasm(triple)) wasm_target_ready();
     char* error = NULL;
     LLVMCodeGenOptLevel cg = level < 0 ? LLVMCodeGenLevelDefault : level == 0 ? LLVMCodeGenLevelNone
