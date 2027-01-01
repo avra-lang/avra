@@ -1,0 +1,63 @@
+// A refusal SQLite made is told in SQLite's own words, which name the table, the column or the word it stopped at.
+use @std.test.{must, same}
+use @std.sqlite.open.{Db}
+use @std.sqlite.error.{SqlError}
+
+/// What the last of `statements` is refused with, on a database that holds the ones before it.
+fn told(statements: List<string>) -> SqlError? {
+    let db = must(Db.memory())
+    defer { let _ = db.close() }
+    mut last: SqlError? = null
+    for s in statements { last = match db.exec(s) { .Ok(_) -> null, .Err(e) -> e } }
+    last
+}
+
+fn words(statements: List<string>) -> string { told(statements)?.message ?? "taken" }
+
+spec "std/sqlite words" {
+    given "a statement that does not prepare" {
+        then "a table that is not there is named" {
+            same(words(["select count(*) from person"]), "no such table: person")
+        }
+        then "a column that is not there is named" {
+            same(words(["create table t (a)", "select b from t"]), "no such column: b")
+        }
+        then "a slip of syntax names the word it stopped at" {
+            same(words(["selec 1"]), "near \"selec\": syntax error")
+        }
+        then "it says where, and in which text" {
+            let e = told(["select from"])
+            e?.at?.lo == 7 && e?.sql == "select from"
+        }
+    }
+    given "a statement that does not step" {
+        then "the column a constraint held is named" {
+            same(
+                words(
+                    [
+                        "create table t (a unique)",
+                        "insert into t values (1)",
+                        "insert into t values (1)",
+                    ],
+                ),
+                "UNIQUE constraint failed: t.a",
+            )
+        }
+    }
+    given "a refusal after another" {
+        then "has its own words, not the last one's" {
+            same(
+                words(["select count(*) from person", "select count(*) from pet"]),
+                "no such table: pet",
+            )
+        }
+    }
+    given "a file that does not open" {
+        then "is told in SQLite's words" {
+            same(
+                match Db.open("/nowhere/at/all.db") { .Ok(_) -> "opened", .Err(e) -> e.message },
+                "unable to open database file",
+            )
+        }
+    }
+}

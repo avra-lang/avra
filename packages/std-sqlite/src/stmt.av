@@ -14,7 +14,6 @@
 //! and an out-of-memory — so a read that tests the POINTER cannot tell
 //! them apart. `int_at` asks `column_type` before it reads, and a cell
 //! of the wrong class is a `Mismatch` rather than a coerced zero.
-use @std.errors.{Loc}
 use error.{Cause, Storage, SqlError, barred}
 use boundary.{transient, static_bytes}
 use open.{Db, current_process}
@@ -35,9 +34,6 @@ use c.{
     sqlite3_column_type,
     sqlite3_column_int64,
     sqlite3_column_double,
-    sqlite3_errstr,
-    sqlite3_errmsg,
-    sqlite3_error_offset,
     sqlite3_bind_int64,
     sqlite3_bind_null,
     sqlite3_bind_text,
@@ -55,9 +51,8 @@ use c.{
 /// the DONE mark — a lost handle traps, a lost mark silently re-runs
 /// the statement (`step`). `conn` is a borrowed copy of the owning
 /// connection's own handle — never closed or freed through it — kept
-/// so a failing `step` can read `sqlite3_errmsg`'s connection-specific
-/// text instead of `sqlite3_errstr`'s code-keyed one; `Stmt` has no
-/// other way back to the connection that made it.
+/// so a failure is worded by the connection it happened on; `Stmt` has
+/// no other way back to the one that made it.
 export type Stmt = {
     raw: Cell<ptr?>,
     done: Cell<bool> = Cell.new(false),
@@ -123,7 +118,7 @@ impl Db {
         mut tail: ptr? = null
         let conn: ptr? = self.live()
         let rc = sqlite3_prepare_v3(conn, sql.bytes(), sql.length, 0, handle, tail)
-        if rc != 0 { fail failed_at(self, rc, sql) }
+        if rc != 0 { fail SqlError.heard(rc, conn, sql) }
         // rc = SQLITE_OK WITH A NULL STATEMENT is SQLite's "nothing to run"
         // — the text was a comment, or blank (T37). The splitter does NOT
         // judge this and deliberately so: it divides text into segments and
@@ -196,7 +191,7 @@ impl Stmt {
             self.done.set(true)
             return false
         }
-        fail step_failed(if self.parked() { null } else { self.conn.get() }, rc)
+        fail self.heard(rc)
     }
 
     /// The statement rewound, its bindings kept — and the DONE mark
@@ -295,7 +290,7 @@ impl Stmt {
     /// An integer bound into the Nth hole, counting from 1.
     fn bind_int(index: int, value: int) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_int64(self.h(), i, value))
+        self.judged(sqlite3_bind_int64(self.h(), i, value))
     }
 
     /// A float into the Nth slot. A `double` on both sides of the wall, so
@@ -303,7 +298,7 @@ impl Stmt {
     /// happens crossing, and none is decided here.
     fn bind_real(index: int, value: float) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_double(self.h(), i, value))
+        self.judged(sqlite3_bind_double(self.h(), i, value))
     }
 
     /// SQL NULL bound into the Nth hole. NULL is a VALUE here — it is not
@@ -313,7 +308,7 @@ impl Stmt {
     /// there is, and it takes a non-null `ptr`.
     fn bind_null(index: int) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_null(self.h(), i))
+        self.judged(sqlite3_bind_null(self.h(), i))
     }
 
     /// A string's bytes bound into the Nth hole, COPIED. A zero-length
@@ -325,7 +320,7 @@ impl Stmt {
     /// holds, sparing them a `.bytes()` at every call site.
     fn bind_blob(index: int, value: string) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_blob(self.h(), i, value.bytes(), value.length, transient()))
+        self.judged(sqlite3_bind_blob(self.h(), i, value.bytes(), value.length, transient()))
     }
 
     /// Arbitrary octets bound into the Nth hole, COPIED — `bind_blob`'s
@@ -333,7 +328,7 @@ impl Stmt {
     /// valid UTF-8.
     fn bind_blob_bytes(index: int, value: Bytes) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_blob(self.h(), i, value, value.length, transient()))
+        self.judged(sqlite3_bind_blob(self.h(), i, value, value.length, transient()))
     }
 
     /// Text bound into the Nth hole, COPIED by SQLite.
@@ -344,7 +339,7 @@ impl Stmt {
     /// caller wrote, silently.
     fn bind_text(index: int, value: string) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_text(self.h(), i, value.bytes(), value.length, transient()))
+        self.judged(sqlite3_bind_text(self.h(), i, value.bytes(), value.length, transient()))
     }
 
     /// Text bound WITHOUT a copy — the named hatch (P8).
@@ -365,7 +360,7 @@ impl Stmt {
     /// the promise it is making can actually be kept.
     fn bind_text_unsafely_borrowed(index: int, value: Bytes) -> Result<int, SqlError> {
         let i = in_slots(self, index)?
-        judged(sqlite3_bind_text(self.h(), i, value, value.length, static_bytes()))
+        self.judged(sqlite3_bind_text(self.h(), i, value, value.length, static_bytes()))
     }
 
     // ── Reading the row that is standing ────────────────────────
@@ -488,8 +483,7 @@ impl Stmt {
         let _ = in_row(self, col)?
         let p: ptr? = sqlite3_column_name(self.h(), col)
         let held? = p else { fail SqlError.defect(no_name_words(col)) }
-        let bytes = avra_bytes_adopted(held, avra_sqlite_cstr_len(held))
-        let word? = bytes.text() else { fail SqlError.defect(not_utf8_name_words(col)) }
+        let word? = lent_text(held) else { fail SqlError.defect(not_utf8_name_words(col)) }
         word
     }
 
@@ -564,20 +558,6 @@ export fn ran_now(db: Db, sql: string) -> Result<int, SqlError> {
     n
 }
 
-/// `failed`, plus the span a PARSE failure carries — `sqlite3_error_offset`
-/// answers -1 for a code with no token to blame, and `at` is absent
-/// exactly then. Only a connection-holding failure can ask; `step`'s
-/// failures stay spanless, since `Stmt` carries no connection back to it.
-fn failed_at(db: Db, rc: int, sql: string?) -> SqlError {
-    failed(rc, sql) with { at: offset_of(db) }
-}
-
-fn offset_of(db: Db) -> Loc? {
-    let n = sqlite3_error_offset(db.live())
-    if n < 0 { return null }
-    Loc { file: null, lo: n, hi: n }
-}
-
 /// An index inside the statement's slots, or the refusal that names the
 /// off-by-one before SQLite answers a bare SQLITE_RANGE. `in_row`'s
 /// twin, and it asks the statement first for the same reason: a
@@ -594,16 +574,18 @@ fn slot_words(index: int, n: int) -> string {
     "parameter ${index} is outside the ${n} slot(s) this statement has — parameters count from 1, where columns count from 0"
 }
 
-fn judged(rc: int) -> Result<int, SqlError> {
-    if rc != 0 { fail failed(rc, null) }
-    rc
+impl Stmt {
+    /// A bind's code, or the failure it names.
+    fn judged(rc: int) -> Result<int, SqlError> {
+        if rc != 0 { fail self.heard(rc) }
+        rc
+    }
+
+    /// What its connection says of `rc`; a connection the fork closed says nothing.
+    fn heard(rc: int) -> SqlError { SqlError.heard(rc, if self.parked() { null } else { self.conn.get() }) }
 }
 
 extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
-
-/// A borrowed, NUL-terminated buffer's length in bytes — this package's
-/// own C, for the one wall answer with no paired length function.
-extern fn avra_sqlite_cstr_len(p: ptr) -> int
 
 /// A cell's octets, copied. The CLASS has already said a value is
 /// there; what remains is a pointer that may be absent because the
@@ -659,34 +641,6 @@ const statement_parked: SqlError = SqlError.refused(
 )
 
 // ── The voices ──────────────────────────────────────────────────
-
-fn failed(rc: int, sql: string?) -> SqlError {
-    SqlError {
-        cause: Cause.of(rc),
-        code: rc % 256,
-        extended: rc,
-        message: sqlite3_errstr(rc),
-        sql: sql,
-    }
-}
-
-/// `step`'s own failure, enriched with `sqlite3_errmsg`'s
-/// connection-specific text when the statement still names its
-/// connection — SQLite's own words for the row a constraint named,
-/// which `sqlite3_errstr`'s code-keyed text alone never carries.
-fn step_failed(conn: ptr?, rc: int) -> SqlError {
-    failed(rc, null) with { message: errmsg_or(conn, rc) }
-}
-
-/// `sqlite3_errmsg`'s text for `conn`, copied before the next call on
-/// it can overwrite the buffer SQLite still owns; `sqlite3_errstr`'s
-/// code-keyed text when there is no connection to ask, or the answer
-/// is absent or not UTF-8.
-fn errmsg_or(conn: ptr?, rc: int) -> string {
-    let c? = conn else { return sqlite3_errstr(rc) }
-    let p = sqlite3_errmsg(c)
-    avra_bytes_adopted(p, avra_sqlite_cstr_len(p)).text() ?? sqlite3_errstr(rc)
-}
 
 fn negative_length_words(col: int, n: int) -> string {
     "column ${col} answered a length of ${n} — a buffer cannot be shorter than nothing"

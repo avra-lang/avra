@@ -20,6 +20,7 @@ use @std.errors.{Error}
 use @std.http_message.message.{FEED, Header, Method, READS, STAND, Version, WROTE, named_field}
 use @std.http_message.route.{Nothing, Route as Described, Routes}
 use @std.http.http.{Request, Unrouted, Response, text, status, header_pair}
+use @std.http.contained.{server_failure}
 use @std.http.sse.{Event, Next, Resume, Source, events}
 use @std.http.validators.{tag_listed}
 use @std.net.{Bell}
@@ -352,7 +353,7 @@ fn opened(w: Wire, access: Access?, held: Hub) -> List<Opened> {
                 (q: Request<Unrouted>) -> scoped(
                     access,
                     q,
-                    (sc) -> observed(w.ledger, q, () -> answered(w.list(sc)), feed_of(q, 0)),
+                    (sc) -> observed(w.ledger, q, () -> answered(q, w.list(sc)), feed_of(q, 0)),
                 ),
             ),
         },
@@ -380,7 +381,7 @@ fn opened(w: Wire, access: Access?, held: Hub) -> List<Opened> {
                     (sc) -> observed(
                         w.ledger,
                         q,
-                        () -> answered(w.find(sc, q.params.id)),
+                        () -> answered(q, w.find(sc, q.params.id)),
                         feed_of(q, 1),
                     ),
                 ),
@@ -411,7 +412,7 @@ fn opened(w: Wire, access: Access?, held: Hub) -> List<Opened> {
                 (q: Request<Whole>) -> scoped(
                     access,
                     q,
-                    (sc) -> nudged(held, () -> removed_answer(w.remove(sc, q.params.id))),
+                    (sc) -> nudged(held, () -> removed_answer(q, w.remove(sc, q.params.id))),
                 ),
             ),
         },
@@ -440,7 +441,7 @@ fn soft_doors(w: Wire, access: Access?, held: Hub) -> List<Opened> {
                 (q: Request<Unrouted>) -> scoped(
                     access,
                     q,
-                    (sc) -> observed(w.ledger, q, () -> answered(w.trash(sc)), feed_of(q, 1)),
+                    (sc) -> observed(w.ledger, q, () -> answered(q, w.trash(sc)), feed_of(q, 1)),
                 ),
             ),
         },
@@ -453,7 +454,7 @@ fn soft_doors(w: Wire, access: Access?, held: Hub) -> List<Opened> {
                 (q: Request<Restored>) -> scoped(
                     access,
                     q,
-                    (sc) -> nudged(held, () -> answered(w.restore(sc, q.params.id))),
+                    (sc) -> nudged(held, () -> answered(q, w.restore(sc, q.params.id))),
                 ),
             ),
         },
@@ -462,8 +463,8 @@ fn soft_doors(w: Wire, access: Access?, held: Hub) -> List<Opened> {
 
 // ── Answers ─────────────────────────────────────────────────────
 
-fn answered(r: Result<Json, Failure>) -> Response {
-    match r { .Ok(j) -> Response.json(j), .Err(f) -> refused(f) }
+fn answered<P>(q: Request<P>, r: Result<Json, Failure>) -> Response {
+    match r { .Ok(j) -> Response.json(j), .Err(f) -> refused(q, f) }
 }
 
 /// The tables a request's last answer read, by its target, so a caller that holds a version
@@ -559,13 +560,13 @@ export fn committed(l: Ledger, act: fn() -> Response) -> Response {
     r with { headers: r.headers.concat(named).concat([header_pair(STAND, "${after}")]) }
 }
 
-fn removed_answer(r: Result<int, Failure>) -> Response {
-    match r { .Ok(_) -> status(204), .Err(f) -> refused(f) }
+fn removed_answer<P>(q: Request<P>, r: Result<int, Failure>) -> Response {
+    match r { .Ok(_) -> status(204), .Err(f) -> refused(q, f) }
 }
 
 /// A door that reads a JSON body: the body's text goes to the model's reader.
 fn bodied<P>(q: Request<P>, read: fn(string) -> Result<Json, Failure>) -> Response {
-    match q.json<Json>() { .Ok(doc) -> answered(read(to_text(doc))), .Err(refusal) -> refusal }
+    match q.json<Json>() { .Ok(doc) -> answered(q, read(to_text(doc))), .Err(refusal) -> refusal }
 }
 
 /// A door that makes a row: the body read as the row, answered 201 with the
@@ -575,7 +576,7 @@ fn made_from<P>(q: Request<P>, read: fn(string) -> Result<Json, Failure>) -> Res
 }
 
 fn located<P>(q: Request<P>, r: Result<Json, Failure>) -> Response {
-    match r { .Ok(row) -> placed(row, q.path()?.text() ?? "/"), .Err(f) -> refused(f) }
+    match r { .Ok(row) -> placed(row, q.path()?.text() ?? "/"), .Err(f) -> refused(q, f) }
 }
 
 fn placed(row: Json, path: string) -> Response {
@@ -589,12 +590,13 @@ fn keyed(id: Json?) -> string {
     match held { .Int(n) -> "${n}", rest -> "" }
 }
 
-fn refused(f: Failure) -> Response {
+/// What the asker of `q` is told of `f`: what it may mend itself, and of the server's own failure only that it was one.
+fn refused<P>(q: Request<P>, f: Failure) -> Response {
     match f {
         .Invalid(issues) -> problem(issues),
         .Missing -> status(404),
         .Conflict(why) -> text(409, why),
-        .Broken(why) -> text(500, why),
+        .Broken(why) -> server_failure(q, why),
     }
 }
 
@@ -706,10 +708,13 @@ fn restored<T>(row: T?, back: fn(T) -> Result<int, SqlError>, show: fn(T) -> Jso
 
 fn sql_failure(e: SqlError) -> Failure { .Broken(e.describe().message) }
 
+/// A write's failure: a conflict names the fields the asker sent, never the model or its table.
 fn model_failure(e: ModelError) -> Failure {
     match e {
         .Invalid(issues) -> .Invalid(issues),
-        .Unique(_, _, _) or .Ambiguous(_, _, _) or .Referenced(_, _) -> .Conflict(e.describe().message),
+        .Unique(f, _, _) -> .Conflict("`${f.name}` is already taken"),
+        .Ambiguous(fs, _, _) -> .Conflict("one of ${fs.map("`${it.name}`").join(", ")} is already taken"),
+        .Referenced(_, _) -> .Conflict("other rows still hold this one"),
         .Other(sql) -> .Broken(e.describe().message),
     }
 }

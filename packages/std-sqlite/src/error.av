@@ -3,17 +3,16 @@
 //! the connection, and a connection held inside an error would be a
 //! cycle that reference counting never frees.
 //!
-//! WHAT IS HERE IS EVERYTHING THAT NEEDS NO CONNECTION: the cause
-//! registry, the mapping from a result code to it, and the two
-//! projections a caller branches on. The error that READS a connection
-//! is built where the failure happened — `stmt.av`'s `failed(rc, sql)`
-//! — because `sqlite3_errmsg`'s buffer is gone by the next call.
+//! EVERY CODE SQLITE ANSWERS IS WORDED BY `SqlError.heard`, and by
+//! nothing else: a failing verb hands it the code and the connection at
+//! once, before another call can write over what the connection says.
 //!
 //! THE PRIMARY CODE IS THE LOW EIGHT BITS of the extended one. An enum
 //! matched on the extended value without the mask never matches its own
 //! primary arm: `SQLITE_CONSTRAINT_UNIQUE` is 2067, and `2067 == 19` is
 //! false.
 use @std.errors.{Error, ErrorInfo, Loc, info}
+use c.{sqlite3_errmsg, sqlite3_error_offset, sqlite3_errstr, sqlite3_extended_errcode}
 
 /// The five storage classes, where a human reads one. A cell's class is
 /// a machine word on the hot path; this is for a refusal's wording.
@@ -448,6 +447,19 @@ fn violation_word(v: Violation) -> string {
 }
 
 impl SqlError {
+    /// SQLite's own refusal: the code `rc`, in the words of the connection
+    /// it happened on. `sql` is the text that did not compile.
+    static fn heard(rc: int, conn: ptr?, sql: string? = null) -> SqlError {
+        SqlError {
+            cause: Cause.of(rc),
+            code: rc % 256,
+            extended: rc,
+            message: words_of(rc, conn),
+            sql: sql,
+            at: if sql == null { null } else { offset_in(conn) },
+        }
+    }
+
     /// A refusal the DRIVER made, before or instead of a call. It carries
     /// no result code because SQLite never saw it — a caller tells these
     /// apart by CAUSE, never by `code`, which is zero for every one.
@@ -478,4 +490,19 @@ export fn barred(fault: SqlError?) -> Result<int, SqlError> {
 
 impl Error for SqlError {
     fn describe() -> ErrorInfo { info(self.cause.kind(), self.message) }
+}
+
+/// What `conn` says of its last failure, where that failure is `rc`: "no such table: person". The code's own
+/// words otherwise, which name nothing: a connection that is gone, or one whose last failure is another.
+fn words_of(rc: int, conn: ptr?) -> string {
+    let c? = conn else { return sqlite3_errstr(rc) }
+    if sqlite3_extended_errcode(c) % 256 != rc % 256 { return sqlite3_errstr(rc) }
+    lent_text(sqlite3_errmsg(c)) ?? sqlite3_errstr(rc)
+}
+
+/// Where the parser stopped, absent when SQLite blames no token.
+fn offset_in(conn: ptr?) -> Loc? {
+    let n = sqlite3_error_offset(conn)
+    if n < 0 { return null }
+    Loc { file: null, lo: n, hi: n }
 }

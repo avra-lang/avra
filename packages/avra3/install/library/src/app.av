@@ -1,4 +1,5 @@
 //! The library's routes.
+use @std.http.contained.{server_failure}
 use @std.http.http.{Request, Response, Unrouted, Handler, text}
 use @std.http.route.{get, post, group, router}
 use @std.http.server.{server, layer}
@@ -9,7 +10,6 @@ use @std.meta.{derive}
 use @std.text.{parse_int}
 use @std.validate.{Decode, Issues, from_keyed, length, range}
 use @std.sqlite.{Db}
-use @std.sqlite.error.{SqlError}
 use store.{Author, Book}
 use auth.{known, member_of, started}
 use pages.{login_page, list_page, book_form, page}
@@ -25,11 +25,9 @@ type BookForm = { @length(min: 1, max: 120) title: string, @range(lo: 1450, hi: 
 
 fn to(place: string) -> Response { Response { status: 303, headers: [Header { name: "location", value: place }] } }
 
-fn broken(e: SqlError) -> Response { text(500, e.message) }
-
-fn listed(db: Db, member: string) -> Response {
-    let books = Book.all(db) catch e -> { return broken(e) }
-    let authors = Author.all(db) catch e -> { return broken(e) }
+fn listed<P>(q: Request<P>, db: Db, member: string) -> Response {
+    let books = Book.all(db) catch e -> { return server_failure(q, e.message) }
+    let authors = Author.all(db) catch e -> { return server_failure(q, e.message) }
     list_page(books, authors, member)
 }
 
@@ -45,25 +43,25 @@ fn book_json(b: Book) -> Json {
     )
 }
 
-fn books_json(db: Db) -> Response {
+fn books_json<P>(q: Request<P>, db: Db) -> Response {
     match Book.all(db) {
         .Ok(all) -> Response.json(.Arr([book_json(b) for b in all])),
-        .Err(e) -> broken(e),
+        .Err(e) -> server_failure(q, e.message),
     }
 }
 
 /// The page of a book being written: a new one, or the one of `id`.
-fn edited(db: Db, id: int?) -> Response {
-    let authors = Author.all(db) catch e -> { return broken(e) }
+fn edited<P>(q: Request<P>, db: Db, id: int?) -> Response {
+    let authors = Author.all(db) catch e -> { return server_failure(q, e.message) }
     let n? = id else { return book_form(authors, "/books/new", "", "", 0) }
-    let found = Book.find(db, n) catch e -> { return broken(e) }
+    let found = Book.find(db, n) catch e -> { return server_failure(q, e.message) }
     let b? = found else { return page("No such book", "", 404) }
     book_form(authors, "/books/${b.id}/edit", b.title, "${b.year}", b.author.id)
 }
 
 /// What the form sent, saved; the form again with what was wrong.
 fn saved<P>(db: Db, id: int, q: Request<P>) -> Response {
-    let authors = Author.all(db) catch e -> { return broken(e) }
+    let authors = Author.all(db) catch e -> { return server_failure(q, e.message) }
     let raw = q.form_body() catch r -> { return r }
     let at = if id == 0 { "/books/new" } else { "/books/${id}/edit" }
     let title = raw.value("title") ?? ""
@@ -77,8 +75,8 @@ fn saved<P>(db: Db, id: int, q: Request<P>) -> Response {
     to("/")
 }
 
-fn dropped(db: Db, id: int) -> Response {
-    let found = Book.find(db, id) catch e -> { return broken(e) }
+fn dropped<P>(q: Request<P>, db: Db, id: int) -> Response {
+    let found = Book.find(db, id) catch e -> { return server_failure(q, e.message) }
     let b? = found else { return page("No such book", "", 404) }
     b.remove(db) catch _e -> { return text(500, "not removed") }
     to("/")
@@ -100,7 +98,7 @@ export fn library(db: Db, session: Session, port: int) -> server {
             }
         }
         post "/logout" { _q -> to("/login").with_cookie(session.ended()) catch _e -> text(500, "cookie") }
-        get "/" { q -> listed(db, member_of(session, q) ?? "") }
+        get "/" { q -> listed(q, db, member_of(session, q) ?? "") }
         post "/authors" { q ->
             let read: Result<AuthorForm, Response> = q.form()
             match read {
@@ -111,12 +109,12 @@ export fn library(db: Db, session: Session, port: int) -> server {
                 .Err(r) -> r,
             }
         }
-        get "/books/new" { _q -> edited(db, null) }
+        get "/books/new" { q -> edited(q, db, null) }
         post "/books/new" { q -> saved(db, 0, q) }
-        get "/books/{id: int}/edit" { q -> edited(db, q.params.id) }
+        get "/books/{id: int}/edit" { q -> edited(q, db, q.params.id) }
         post "/books/{id: int}/edit" { q -> saved(db, q.params.id, q) }
-        post "/books/{id: int}/delete" { q -> dropped(db, q.params.id) }
-        get "/api/books" { _q -> books_json(db) }
+        post "/books/{id: int}/delete" { q -> dropped(q, db, q.params.id) }
+        get "/api/books" { q -> books_json(q, db) }
     }
     app
 }

@@ -15,6 +15,7 @@
 //!
 //! A queue's name is one segment, percent-encoded where it holds a `/`
 //! (`resize%2Fdead`).
+use @std.http.contained.{server_failure}
 use @std.http.http.{Request, Response, Unrouted, status, text}
 use @std.http.route.{Mounted, Route, delete, get, post}
 use @std.http.typed.{captured, found}
@@ -32,11 +33,11 @@ use operate.{Acted, Peeked, Stage, Standing, discard, peek, queue_named, queues,
 export fn queue_admin(db: Db, allowed: fn(Request<Unrouted>) -> bool, clock: fn() -> Time = now) -> Mounted {
     Mounted {
         found: [guarded(r, allowed) for r in [
-            get "/" { _req -> listed(db, clock) },
-            get "/{queue}" { req -> one(db, req.params.queue, clock) },
-            get "/{queue}/items" { req -> page(db, req.params.queue, req.query(), clock) },
-            post "/{queue}/items/{id}/retry" { req -> acted_on(db, req.params.queue, req.params.id, retry, clock) },
-            delete "/{queue}/items/{id}" { req -> acted_on(db, req.params.queue, req.params.id, discard, clock) },
+            get "/" { req -> listed(req, db, clock) },
+            get "/{queue}" { req -> one(req, db, req.params.queue, clock) },
+            get "/{queue}/items" { req -> page(req, db, req.params.queue, req.query(), clock) },
+            post "/{queue}/items/{id}/retry" { req -> acted_on(req, db, req.params.queue, req.params.id, retry, clock) },
+            delete "/{queue}/items/{id}" { req -> acted_on(req, db, req.params.queue, req.params.id, discard, clock) },
         ]],
     }
 }
@@ -53,26 +54,32 @@ type Paging = { @range(0, 1000) limit: int = 50, after: string? = null }
 
 // ── The answers ──
 
-fn listed(db: Db, clock: fn() -> Time) -> Result<Response, Response> {
-    Response.json(Json.Arr([standing_json(s) for s in served(queues(db, clock))?]))
+fn listed<P>(q: Request<P>, db: Db, clock: fn() -> Time) -> Result<Response, Response> {
+    Response.json(Json.Arr([standing_json(s) for s in served(q, queues(db, clock))?]))
 }
 
-fn one(db: Db, raw: string, clock: fn() -> Time) -> Result<Response, Response> {
+fn one<P>(q: Request<P>, db: Db, raw: string, clock: fn() -> Time) -> Result<Response, Response> {
     let name = captured(raw)?
-    found(served(queue_named(db, name, clock))?, standing_json, missing: text(404, no_queue(name)))
+    found(
+        served(q, queue_named(db, name, clock))?,
+        standing_json,
+        missing: text(404, no_queue(name)),
+    )
 }
 
-fn page(db: Db, raw: string, asked: Result<Paging, Response>, clock: fn() -> Time) -> Result<
+fn page<P>(q: Request<P>, db: Db, raw: string, asked: Result<Paging, Response>, clock: fn() -> Time) -> Result<
     Response,
     Response,
 > {
     let name = captured(raw)?
     let p = asked?
-    let items = served(peek(db, name, limit: p.limit, after: p.after, clock: clock))?
+    if served(q, page_start(db, p.after))? == null { fail text(400, not_ours(p.after ?? "")) }
+    let items = served(q, peek(db, name, limit: p.limit, after: p.after, clock: clock))?
     Response.json(Json.Arr([peeked_json(i) for i in items]))
 }
 
-fn acted_on(
+fn acted_on<P>(
+    q: Request<P>,
     db: Db,
     raw: string,
     raw_id: string,
@@ -81,7 +88,7 @@ fn acted_on(
 ) -> Result<Response, Response> {
     let name = captured(raw)?
     let id = captured(raw_id)?
-    match served(verb(db, name, id, clock))? {
+    match served(q, verb(db, name, id, clock))? {
         .Done(fresh) -> Response.json(Json.Obj([field("id", Json.Str(fresh))])),
         .Missing -> text(404, no_item(name, id)),
         .Held(until) -> Response { status: 409, body: held_words(until).bytes() },
@@ -89,15 +96,15 @@ fn acted_on(
     }
 }
 
-/// What a home answered, or the status its failure earns.
-fn served<T>(r: Result<T, HomeError>) -> Result<T, Response> {
-    match r { .Ok(v) -> v, .Err(why) -> { fail failed(why) } }
+/// What a home answered, or the status its failure earns: the home's own words are the log's.
+fn served<P, T>(q: Request<P>, r: Result<T, HomeError>) -> Result<T, Response> {
+    match r { .Ok(v) -> v, .Err(why) -> { fail unserved(q, why) } }
 }
 
-fn failed(why: HomeError) -> Response {
+fn unserved<P>(q: Request<P>, why: HomeError) -> Response {
     match why {
-        .Unreachable(_, w) -> text(503, w),
-        .Refused(w) -> text(400, w),
+        .Unreachable(_, w) -> server_failure(q, w, 503),
+        .Refused(w) -> server_failure(q, w),
         .TooBig(_, _) or .Shape(_) -> status(500),
         .Denied -> status(403),
     }
