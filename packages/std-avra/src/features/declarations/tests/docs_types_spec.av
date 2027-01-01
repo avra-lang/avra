@@ -1,0 +1,120 @@
+//! What is found by a type: how a fn fits it, which stand first, and what is told where none does.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.declarations.docs_found.{AvraDocsFits, AvraDocsShelf}
+use features.declarations.docs_types.{fits_type, type_asked}
+use package.{AvraPackage, AvraSources}
+
+/// The files of the package stood in.
+const FILES: Map<string, string> = {
+    "src/a.av": "use b.{Shape as Form}\n\nexport alias Read = Result<Doc, Fault>\n\nexport type Doc = { n: int }\n\nexport type Fault = { why: string }\n\nexport fn read(s: string) -> Read { read(s) }\n\nexport fn made(f: Form) -> Doc { made(f) }\n\nexport fn paced(d: Doc, n: int, by: int = 1) -> int { n + by }\n\nexport fn same_thing<T>(x: T) -> T { x }\n\nexport fn told_of(d: Doc, loud: bool) -> string { told_of(d, loud) }\n\nfn hidden(d: Doc) -> string { hidden(d) }\n\nimpl Doc {\n    /// Its text.\n    fn text() -> string { \"\" }\n\n    static fn of(f: Fault) -> Doc { of(f) }\n}\n",
+    "src/b.av": "export type Shape = { n: int }\n\nexport type Pile<T> = { xs: List<T> }\n\nimpl Pile<T> {\n    mut fn put(x: T, ..more: List<T>) -> int { 0 }\n}\n",
+}
+
+/// What `asked` finds from the package stood in, each by its address and how it fits; and the names it is taken for.
+fn found(asked: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for path, text in FILES { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    ctx.engine.buffered(EnginePlace.Package("app").at("avra.toml"), "[package]\nname = \"app\"\n")
+    AvraPackage { name: "app" }.list(AvraSources { root: "src", paths: FILES.keys() })
+    match AvraDocsShelf { own: "app" }.found(asked) {
+        .Typed(fitted, like) -> [..fitted.map("${it.found.address()} ${how(it.fits)}"), ..like.map("is it ${it}")].join(
+            ", ",
+        ),
+        _ -> "no type",
+    }
+}
+
+fn how(f: AvraDocsFits) -> string {
+    match f {
+        .Whole -> "whole",
+        .Open -> "open",
+        .May -> "may",
+        .More -> "more",
+        .Any -> "any",
+        .Answers -> "answers",
+    }
+}
+
+/// How a fn of the type `own` fits `asked`, each written as one asks for it.
+fn fit(own: string, asked: string) -> string {
+    let f? = fits_type(type_asked(own)!, type_asked(asked)!) else { return "no" }
+    how(f)
+}
+
+spec "avra docs, a type" {
+    then "finds a method by its receiver, whole, then what takes one seat more" {
+        same(found("Doc -> string"), "app.Doc.text whole, app.told_of more")
+    }
+    then "finds a fn through the alias it answers, a hole standing for what is not said" {
+        same(found("string -> Result<Doc, _>"), "app.read open")
+    }
+    then "finds a type by the name its own file gives it, and what is made on a type's name by its seats alone" {
+        same(
+            [found("Shape -> Doc"), found("Fault -> Doc")].join("; "),
+            "app.made whole; app.Doc.of whole",
+        )
+    }
+    then "takes its seats in any order, and leaves empty one with a default or that takes the rest" {
+        same(
+            [found("int, Doc -> int"), found("T, Pile<T> -> int")].join("; "),
+            "app.paced whole; app.Pile.put whole",
+        )
+    }
+    then "answering a hole is looked for by what it takes" {
+        same(found("Shape -> _"), "app.made open, app.Pile.put more, app.same_thing any")
+    }
+    then "that nothing fits is told what answers so, and what a name nothing has is spelled like" {
+        same(
+            [found("bool, bool, bool -> Doc"), found("bool, bool -> Dox")].join("; "),
+            "app.made answers, app.Doc.of answers; is it Doc",
+        )
+    }
+    then "is none where the words with an arrow in them read as none" {
+        same(
+            ["a ->", "-> ->", "x y -> z", "plain", "a ->b->c", "a, -> b", "a -> b, c"]
+                .map((a) -> "${type_asked(a)?.spelled() ?? "none"}")
+                .join(" "),
+            "none none none none none fn<a, b> none",
+        )
+    }
+}
+
+spec "how a fn fits a type" {
+    then "what may answer none, or fail, answers what is asked for plain, and not the other way round" {
+        same(
+            [
+                fit("string -> int?", "string -> int"),
+                fit("string -> Result<int, E>", "string -> int"),
+                fit("string -> Result<int?, E>", "string -> int"),
+                fit("string -> int", "string -> int?"),
+                fit("string -> Result<int, E>", "string -> int?"),
+                fit("string, string -> int?", "string -> int"),
+                fit("string -> Result<T, E>", "string -> int"),
+                fit("List<T> -> T?", "List<int> -> int"),
+            ].join(" "),
+            "may may may no no no no may",
+        )
+    }
+    then "each of its seats is used once, and a parameter is one type wherever it stands" {
+        same(
+            [
+                fit("string -> int", "string, string -> int"),
+                fit("string, string -> int", "string -> int"),
+                fit("string, string, string -> int", "string -> int"),
+                fit("List<T> -> T?", "List<int> -> string?"),
+                fit("List<T> -> T?", "List<int> -> int?"),
+                fit("List<A> -> A?", "List<B> -> B?"),
+                fit("List<T>, T -> bool", "int, List<int> -> bool"),
+                fit("T -> T", "int -> int"),
+                fit("T -> string", "int -> string"),
+                fit("fn(int) -> bool, List<int> -> int", "List<int>, fn(int) -> bool -> int"),
+                fit("(int) -> string", "fn(int) -> string"),
+            ].join(" "),
+            "no more no no open whole open any any whole whole",
+        )
+    }
+}
