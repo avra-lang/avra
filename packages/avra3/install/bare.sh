@@ -34,10 +34,16 @@ VISITED=8311
 ASKED=8312
 # how many ms the first page of a new web app may take, where nothing was ever built
 FIRST_PAGE_MOST=5000
+# how many ms the first check of a whole web app may take, where nothing was ever checked, and its first build, on $CORES_HELD cores or more; on
+# fewer both are only told
+FIRST_CHECK_MOST=2600 FIRST_CHECK_GOAL="goal 2,000, avra-35ol.214.10"
+FIRST_BUILD_MOST=5000
+CORES_HELD=4
 
 rows() { printf '%s\n' "$1" | sed -e '/^$/d' -e 's/ *| */|/'; }
 
 mac() { [ "$(uname -s)" = Darwin ]; }
+cores() { if mac; then sysctl -n hw.ncpu; else nproc; fi; }
 # What a Mac has not, by the perl it comes with.
 if mac; then
     timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
@@ -291,9 +297,25 @@ dev() {
     if [ $ended = 0 ] && ! curl -s -m 5 http://127.0.0.1:8123/ >/dev/null; then ok "dev ends when it is told to"; else wrong "dev, told to end, ended $ended"; fi
 }
 
+# The library asked to $1 by one who never asked anything here, over a store that holds nothing yet: in $2 ms at most, $3 said beside them.
+first_asked() {
+    cp -R "$TREE/packages/avra3/install/library" "/tmp/first_$1"
+    began=$(ms)
+    if ! AVRA_MACHINE_STORE_DIR=$(mktemp -d) "$AVRA" "$1" "/tmp/first_$1" >/tmp/said 2>&1; then
+        wrong "the library's first $1"
+        return
+    fi
+    took=$(($(ms) - began)) most="$2 are the most on $CORES_HELD cores${3:+, $3}"
+    if [ $took -le "$2" ]; then ok "the library's first $1 in $took ms: $most"
+    elif [ "$(cores)" -lt $CORES_HELD ]; then ok "the library's first $1 in $took ms, told and not held on $(cores) cores: $most"
+    else wrong "the library's first $1 in $took ms: $most"; fi
+}
+
 # A web app as a user writes one — a login, two linked records in SQLite, forms, a JSON API, tests of its own — tested, built as
 # one file, visited, and told to stop.
 library() {
+    first_asked check $FIRST_CHECK_MOST "$FIRST_CHECK_GOAL"
+    first_asked build $FIRST_BUILD_MOST
     cp -R "$TREE/packages/avra3/install/library" /tmp/library
     well "the library's own tests" "$AVRA" test /tmp/library
     if ! "$AVRA" build /tmp/library link=whole >/tmp/built 2>/tmp/said; then
