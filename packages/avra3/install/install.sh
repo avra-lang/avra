@@ -211,8 +211,9 @@ unpacked() {
     [ "$(openssl dgst -sha256 -r "$NEW/archive" | cut -d' ' -f1)" = "$(told sha256)" ] ||
         fail "the archive is not the one its list tells of: $(wc -c <"$NEW/archive" | tr -d ' ') octets of $(told size), or others" "run this again; say so to avra if it stays"
     mkdir "$NEW/laid"
+    # its files are the installing user's (`o`), never those of a user here whose number the archive's maker had.
     # held here and not in a file: the disk that is full takes no word of it
-    why=$({ if mac; then tar -xf "$NEW/archive" -C "$NEW/laid"; else zstd -dc --long=27 "$NEW/archive" | tar -xf - -C "$NEW/laid"; fi; } 2>&1) ||
+    why=$({ if mac; then tar -xof "$NEW/archive" -C "$NEW/laid"; else zstd -dc --long=27 "$NEW/archive" | tar -xof - -C "$NEW/laid"; fi; } 2>&1) ||
         fail "the archive did not unpack: $(printf '%s\n' "$why" | head -n 1)" "see that the disk of \`$HOME_AT\` has room, then run this again"
     [ -x "$NEW/laid/bin/avra" ] || fail "no program may be run from the disk of \`$HOME_AT\`" "name another disk by AVRA_HOME, or have that one mounted without \`noexec\`"
     cp "$NEW/list" "$NEW/laid/list" && printf '%s\n' "$KEY" >"$NEW/laid/key" && printf '%s\n' "$GIVEN" >"$NEW/laid/from" || fail "\`$HOME_AT\` cannot be written" "see that its disk has room, then run this again"

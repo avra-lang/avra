@@ -1,0 +1,41 @@
+//! A FILE NO OTHER USER OF THE MACHINE COULD HAVE WRITTEN, by who owns it and who may write it.
+use @std.io.{IoError, Opened, open_beneath, this_user}
+use @std.path.{dir_of, file_name}
+
+extern fn avra_io_fd_access(fd: int) -> int
+
+/// The text of the file at the whole path `path`, where root or this user alone could have written it; absent where another
+/// could, or none stands. Neither the file nor its directory is a link, each is root's or this user's, and nobody else may write
+/// it; a directory where nobody may replace another's file (the sticky bit, as `/tmp` has) leaves it to the file. What is judged
+/// is what is read.
+export fn trusted_text(path: string) -> string? { text_trusted(path) catch _ -> null }
+
+fn text_trusted(path: string) -> Result<string?, IoError> {
+    let folder = dir_of(path)
+    let above = dir_of(folder)
+    let dir = open_beneath(if above.is_empty() { "/" } else { above }, file_name(folder))?
+    defer dir.close()
+    let file = open_beneath(folder, file_name(path))?
+    defer file.close()
+    let ours = access_is_ours(avra_io_fd_access(dir.fd), this_user(), STICKY_BIT) &&
+        access_is_ours(avra_io_fd_access(file.fd), this_user(), NO_BIT)
+    .Ok(if ours { file.text()? } else { null })
+}
+
+/// Whether what the host tells of a file, its owner above its mode, leaves the writing of it to root and the user `me`: by its
+/// mode, or by a bit of `but`. Where the host told nothing, it does not.
+fn access_is_ours(access: int, me: int, but: int) -> bool {
+    let owner = access >> MODE_BITS
+    (owner == 0 || owner == me) && (access & WRITTEN_BY_OTHERS == 0 || access & but != 0)
+}
+
+/// How many bits of what the host tells of a file are its mode.
+const MODE_BITS: int = 16
+
+/// The bits by which a file's group, or anyone, may write it.
+const WRITTEN_BY_OTHERS: int = 18
+
+/// The bit of a directory by which nobody replaces a file of another's in it.
+const STICKY_BIT: int = 512
+
+const NO_BIT: int = 0

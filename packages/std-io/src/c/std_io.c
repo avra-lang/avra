@@ -456,8 +456,8 @@ int64_t avra_io_fd_kind(int64_t fd) {
     return 3;
 }
 
-/* A descriptor's mode as the host keeps it, or -errno. */
-int64_t avra_io_fd_mode(int64_t fd) { struct stat st; return fstat((int)fd, &st) == 0 ? (int64_t)st.st_mode : -errno; }
+/* Whose a descriptor's file is above its mode, which the host keeps in 16 bits: of one moment. Or -errno. */
+int64_t avra_io_fd_access(int64_t fd) { struct stat st; return fstat((int)fd, &st) == 0 ? (int64_t)st.st_uid << 16 | (int64_t)st.st_mode : -errno; }
 
 /* A descriptor's size in octets, or -errno. */
 int64_t avra_io_fd_size(int64_t fd) {

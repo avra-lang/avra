@@ -1,6 +1,7 @@
 // A compiler's print is worked out once for a binary, whoever may write where it lies, and told for no other binary.
 use @std.engine.print.{PrintRead, print_read}
 use @std.io.{list_dir, make_dirs, text_at}
+use @std.path.{dir_of}
 use @std.process.{cmd, tool_at}
 use @std.test.{case_dir, must, same, write_file}
 
@@ -132,5 +133,41 @@ spec "the print of a compiler in a folder its user may write" {
         let home = "${case_dir()}/home"
         let reads = [print_read(at, home), print_read(at, home)]
         same("${ways(reads)} ${(list_dir(home) catch []).length}", "bytes record 0")
+    }
+}
+
+/// How the print of the binary at `at` is read once the record beside it says `FALSE` and `line` was done, `$R` the record and
+/// `$D` its folder; then how the next process reads it, and whether both read rightly.
+fn read_beside(at: string, line: string) -> string {
+    let home = "${case_dir()}/home"
+    let dir = dir_of(at)
+    let was = print_read(at, home)
+    let record = "${dir}/.avra.print"
+    let said = text_at(record)!
+    write_file(record, said.substring(0, said.length - FALSE.length) + FALSE)
+    let _ = by_sh("R='${record}' D='${dir}'; ${line}")
+    let now = [print_read(at, home), print_read(at, home)]
+    "${ways(now)} ${now.all(it?.digest == was?.digest)}"
+}
+
+const BESIDE: List<RecordTouched> = table<RecordTouched> {
+    what                                          | line                                | want
+    "the record itself is what is read"           | "true"                              | "record record false"
+    "one others may write"                        | "chmod 666 $R"                      | "bytes record true"
+    "one its group may write"                     | "chmod 664 $R"                      | "bytes record true"
+    "one in a folder others may write"            | "chmod 777 $D"                      | "bytes record true"
+    "one others may write where files are marked" | "chmod 1777 $D; chmod 666 $R"       | "bytes record true"
+    "a link to one"                               | "mv $R $D/moved; ln -s $D/moved $R" | "bytes record true"
+}
+
+spec "a record beside a binary another user could have written" {
+    then "is not there: the bytes are read, and the next record is one to be believed" {
+        let bins = [shut_binary("${i}", "one") for i, _t in BESIDE]
+        for b in bins { opened(b) }
+        stamp_settled()
+        same(
+            ["${t.what}: ${read_beside(bins[i], t.line)}" for i, t in BESIDE].join("\n"),
+            ["${t.what}: ${t.want}" for t in BESIDE].join("\n"),
+        )
     }
 }

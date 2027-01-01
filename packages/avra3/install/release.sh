@@ -13,6 +13,8 @@ MOST_PACKED=58000000
 compiler=$1 tree=$2 release=$3 key=$4 from=$5 out=$6
 here=$(cd "$(dirname "$0")" && pwd)
 laid=$(mktemp -d)
+# the archive's own folder is this one, and a release root lays is for every user of the machine
+chmod 755 "$laid"
 trap 'rm -rf "$laid"' EXIT
 
 case $(uname -s) in Linux) system=linux ;; Darwin) system=macos ;; *) exit 2 ;; esac
