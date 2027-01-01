@@ -1,6 +1,8 @@
 //! EXTERNS' VOICES: the laws what crosses to C holds, each a row.
 use host.{AvraHost}
-use items.{AvraSourceFile, AvraVoice, voice_kind}
+use @std.syntax.{SyntaxType}
+use items.{AvraSourceFile, AvraVoice, avra_shown, voice_kind}
+use layouts.{avra_answer, avra_seats}
 use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
 
 /// A call hands C each argument as one word it reads by its own type, so a seat is what C can read.
@@ -13,14 +15,24 @@ export const EXTERNS_SEAT: AvraVoiceRow = AvraVoiceRow {
     golden: "witness.av:1:20: error[externs.seat]: seat `xs` of `take` is `List<int>`, which C cannot read\n   |\n 1 | extern fn take(xs: List<int>)\n   |                    ^^^^^^^^^\n  = help: C reads a word (`int`, `bool`, `float`, a width as `i32`), `string`, `Bytes`, `ptr`, or one of those or none (`ptr?`) — pass a record's or a list's parts one at a time",
 }
 
-/// An Avra fn is a box: its code beside what it closes over, called with that box. C calls an address and nothing beside it.
+/// C calls an address, and hands it words. What a fn of Avra's closes over, it calls it with.
 @voice
 export const EXTERNS_CALLBACK: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("externs.callback"),
-    law: "seat `\${seat}` of `\${name}` is `\${ty}`, and no fn crosses to C or from it: Avra calls one with what it closes over, C by its address alone",
-    help: "\${fix}",
-    witness: "extern fn each(n: int, step: fn(int) -> int)\n",
-    golden: "witness.av:1:30: error[externs.callback]: seat `step` of `each` is `fn(int) -> int`, and no fn crosses to C or from it: Avra calls one with what it closes over, C by its address alone\n   |\n 1 | extern fn each(n: int, step: fn(int) -> int)\n   |                              ^^^^^^^^^^^^^^\n  = help: give C a fn it knows by name: write `extern fn step(…) { … }`, with a body, in the program's own package, and have a C file under its `src/c/` hand `step` to `each`",
+    law: "seat `\${seat}` of `\${name}` is `\${ty}`, and \${why}",
+    help: "write each word of such a fn as C does, a length beside an address (`fn(ptr, int) -> i32`); a fn of C's own is a `ptr`, which a C file under the package's `src/c/` calls",
+    witness: "extern fn each(n: int, step: fn(List<int>) -> int)\n",
+    golden: "witness.av:1:30: error[externs.callback]: seat `step` of `each` is `fn(List<int>) -> int`, and C hands no `List<int>`\n   |\n 1 | extern fn each(n: int, step: fn(List<int>) -> int)\n   |                              ^^^^^^^^^^^^^^^^^^^^\n  = help: write each word of such a fn as C does, a length beside an address (`fn(ptr, int) -> i32`); a fn of C's own is a `ptr`, which a C file under the package's `src/c/` calls",
+}
+
+/// C calls a fn by its address and hands it words, so what it is handed is a fn with an address and the words it reads.
+@voice
+export const EXTERNS_HANDED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("externs.handed"),
+    law: "C calls what seat `\${seat}` of `\${name}` is handed by its address alone, and \${why}",
+    help: "declare `extern fn \${word}\${head}` with a body, and hand over its bare name; what it is to know comes through a `ptr` C hands back",
+    witness: "extern fn each(n: int, step: fn(i32) -> int)\neach(1, (n) -> n)\n",
+    golden: "witness.av:2:9: error[externs.handed]: C calls what seat `step` of `each` is handed by its address alone, and this is no `extern fn` with a body\n   |\n 2 | each(1, (n) -> n)\n   |         ^^^^^^^^\n  = help: declare `extern fn step(x0: i32) -> int` with a body, and hand over its bare name; what it is to know comes through a `ptr` C hands back",
 }
 
 /// A `Bytes` says its length before its first octet, where the program wrote it. C hands an address, and nothing stands before
@@ -325,13 +337,24 @@ export fn extern_octets(seat: string, name: string, ty: string) -> AvraVoice {
 }
 
 /// Why the seat `seat` of `name`, a fn type `ty`, crosses in no way, and what does the same: `hosted` where C calls `name`.
-export fn extern_callback(seat: string, name: string, ty: string, hosted: bool) -> AvraVoice {
-    let fix = if hosted {
-        "take C's fn as `ptr`, and have a C file under this package's `src/c/` call it"
-    } else {
-        "give C a fn it knows by name: write `extern fn ${seat}(…) { … }`, with a body, in the program's own package, and have a C file under its `src/c/` hand `${seat}` to `${name}`"
-    }
-    EXTERNS_CALLBACK.said({"seat": seat, "name": name, "ty": ty, "fix": fix})
+export fn extern_callback(seat: string, name: string, ty: string, why: string) -> AvraVoice { EXTERNS_CALLBACK.said({"seat": seat, "name": name, "ty": ty, "why": why}) }
+
+/// Why C cannot call what the seat `seat` of `name`, which takes a fn of the type `takes`, is handed: an `extern fn` with a body
+/// of the type `own`, or no such fn.
+export fn extern_handed(seat: string, name: string, takes: SyntaxType, own: SyntaxType?) -> AvraVoice {
+    let why = if own == null { "this is no `extern fn` with a body" } else { "this is a `${avra_shown(own!)}` where C's is a `${avra_shown(takes)}`" }
+    let seats = ["x${i}: ${avra_shown(t)}" for i, t in avra_seats(takes)].join(", ")
+    let answer = avra_shown(avra_answer(takes)!)
+    let head = if answer == "void" { "(${seats})" } else { "(${seats}) -> ${answer}" }
+    EXTERNS_HANDED.said(
+        {
+            "seat": seat,
+            "name": name,
+            "why": why,
+            "word": if seat.starts_with("#") { "step" } else { seat },
+            "head": head,
+        },
+    )
 }
 
 /// Why the seat `seat` of `name`, a fn C calls, is no `mut` one.

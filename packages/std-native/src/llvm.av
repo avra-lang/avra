@@ -49,6 +49,8 @@ type Emit = {
     /// name, and whether a crossing seat holds text as the evaluator judges it.
     layouts: List<Layout>,
     vals: List<ptr>,
+    /// What its seats and its answer cross to C as, where C calls it.
+    crossed: Crossed?,
     frames: List<Region>,
     loops: List<LoopFrame>,
     // THE BODY'S UNWIND COVER (a wasm module has none: `unwinds` is false there and
@@ -177,7 +179,7 @@ export fn emit_index(l: Lowered) -> EmitIndex {
         at.set(bd.name, (at.get(bd.name) ?? []).concat([i]))
         let home = home_of(bd)
         if home == null { homeless.push(i) } else { homed.set(home!, (homed.get(home!) ?? []).concat([i])) }
-        if bd.hosted { hosted.set(host_name(bd), true) }
+        if bd.host != null { hosted.set(bd.host!.name, true) }
     }
     mut static_at: Map<string, List<int>> = {}
     for i, st in l.statics { static_at.set(st.name, (static_at.get(st.name) ?? []).concat([i])) }
@@ -534,7 +536,6 @@ fn emit_mode(
             if bd.once { left_alone(lc, f) }
             // a wasm module runs no task, so it files no site
             if bd.site != null && !wasm { avra_llvm_set_site(f, bd.site!) }
-            if bd.hosted && !host_symbol_defined(lc, m, b, l.externs, refs, bd, wasm) { return miscompiled(host_name(bd), MALFORMED) }
         }
     }
     let carrying: string? = carried_written(
@@ -550,6 +551,8 @@ fn emit_mode(
         let failure: string? = emit_entry(lc, m, b, l, rt, target, verified)
         if failure != null { return failure }
     }
+    // said last: what this module calls by such a name is a fn it declares until then
+    for bd in own { if bd.host != null { host_named(lc, m, avra_llvm_get_named_function(m, mangled(bd.name)), bd.host!, wasm) } }
     if !carried_in.is_empty() { unread_dropped(m) }
     if l.in_line { once_in_image(m, carried, which, wasm) }
     avra_llvm_dispose_builder(b)
@@ -763,16 +766,15 @@ fn emit_body(
     in_line: bool,
     tables: Map<string, bool>,
 ) -> string? {
-    mut vals: List<ptr> = []
-    // LICENSED loops.push_loop: a RANGE walk — comprehensions iterate lists only
-    for j in 0..bd.seats.length { vals.push(avra_llvm_get_param(f, j)) }
+    avra_llvm_position_at_end(b, avra_llvm_append_basic_block(lc, f, "entry"))
     mut em = Emit {
         lc: lc,
         m: m,
         b: b,
         fn_val: f,
         layouts: bd.layouts,
-        vals: vals,
+        vals: seats_held(lc, b, bd, f),
+        crossed: bd.crossed,
         later: bd.later,
         frames: [],
         loops: [],
@@ -800,7 +802,6 @@ fn emit_body(
         own_cells: own_cells(bd.ins),
         fills: fills(bd.ins),
     }
-    avra_llvm_position_at_end(b, avra_llvm_append_basic_block(lc, f, "entry"))
     if bd.ins.any(opens_record(it, bd.layouts)) { em.opening = avra_llvm_build_alloca(b, avra_llvm_pointer_type(lc), "opening") }
     for at, i in bd.ins {
         let room? = framed_room(i) else { continue }
@@ -911,6 +912,16 @@ fn ll_rt_kind(lc: ptr, k: RtKind) -> ptr {
 
 /// One user fn's declaration, typed from its signature's shapes.
 fn declare_user(lc: ptr, m: ptr, bd: Body) {
+    let row = bd.crossed
+    if row != null {
+        return declare(
+            m,
+            mangled(bd.name),
+            ll_rt_kind(lc, row!.answer),
+            [ll_rt_kind(lc, k) for k in row!.seats],
+            false,
+        )
+    }
     declare(
         m,
         mangled(bd.name),

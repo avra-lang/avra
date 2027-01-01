@@ -5,7 +5,7 @@
 use @std.avra.ahead.{AvraPieceAhead}
 use @std.avra.code_hash.{c_beneath, hash_fn}
 use @std.avra.field_cells.{AvraUnit as CellsUnit}
-use @std.avra.lowers.{AvraUnit, hosted_rows, statics_of}
+use @std.avra.lowers.{AvraHostRow, AvraUnit, hosted_rows, statics_of}
 use @std.avra.features.consts.lowers.{AvraUnit as ConstsUnit}
 use @std.avra.features.consts.package.{AvraPackage as ConstsPackage}
 use @std.avra.features.unwraps.lowers.{AvraUnit as UnwrapsUnit}
@@ -28,6 +28,8 @@ use @std.link.{LinkKind}
 use @std.link.units.{LinkUnit, LinkedUnits}
 use @std.native.{
     Body,
+    Crossed,
+    HostName,
     Lowered,
     Owned,
     TakenSeats,
@@ -47,6 +49,7 @@ use carried.{CARRIED_SIZE, carried_by}
 use code_words.{NumbersPlaced, code_word}
 use cores_worth.{WEIGHED_MOST, cores_worth}
 use emits.{emission}
+use image.{named_by_own_c}
 use optimized.{level, run_most}
 use profiled.{profiled}
 use quiet.{NotingChange, noting_changed, repeats}
@@ -113,13 +116,15 @@ export type UnitMade = {
     lays: List<string>,
     /// It, where the data it lays is a map: each row of that is a unit too.
     rows_of: AvraSymbol? = null,
+    /// The name C knows it by.
+    known: string? = null,
     /// The fns whose second entry its module calls, said by the first of the units one object is of.
     gives: List<GivenFn> = [],
 }
 
 impl UnitMade {
     /// It as a link reads it.
-    fn linked() -> LinkUnit { LinkUnit { name: self.name, object: self.object.blob(), fns: if self.lays.is_empty() { null } else { [self.name].concat(self.lays) } } }
+    fn linked() -> LinkUnit { LinkUnit { name: self.name, object: self.object.blob(), fns: if self.lays.is_empty() { null } else { [self.name].concat(self.lays) }, known: if self.known == null { [] } else { [self.known!] } } }
 }
 
 /// Where a program begins: its package, its entry there, and the host beside it.
@@ -146,9 +151,10 @@ export fn unit_at(package: string, entry: string, at: AvraUnitAt, on: AvraHost? 
 fn unit_at_spot(spot: AvraUnitSpot, at: AvraUnitAt) -> ProgramUnit { ProgramUnit { entry: null, spot: spot, at: at } }
 
 /// A unit as its callers read it: its name, its layouts, whether it writes no cell, whether it is small enough to ride
-/// along where it is called, which none that lays data for others does, and what it leaves the noting as.
+/// along where it is called, which none that lays data for others does, nor one C calls, whose address is one; what it leaves
+/// the noting as, and the row C calls it by.
 @Encoded
-type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool, changes: NotingChange? }
+type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool, changes: NotingChange?, crossed: AvraHostRow? = null }
 
 /// A unit's code, each code hash it asks called by name; where each unit it names is; and the hashes it calls.
 export type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string> }
@@ -157,13 +163,15 @@ export type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes:
 export type CarriedUnit = { by: ProgramUnit, code: UnitCode }
 
 /// A unit as its module holds it: which it is, its code, each small body it carries, and the face of every other those name;
-/// and, where small bodies stand one call past those it carries, the unit as its print reads it, carrying them too.
+/// and, where small bodies stand one call past those it carries, the unit as its print reads it, carrying them too. The name C
+/// knows it by, if any.
 export type UnitWhole = {
     by: ProgramUnit,
     own: UnitCode,
     carried: List<CarriedUnit>,
     faces: List<UnitFace>,
     farther: UnitWhole? = null,
+    known: HostName? = null,
 }
 
 impl ProgramUnit {
@@ -263,7 +271,8 @@ impl ProgramUnit {
     fn whole(kind: ObjectKind) -> UnitWhole? {
         let own? = self.heard() else { return null }
         let by? = carried_by(self, own, kind) else { return null }
-        let whole? = self.holding(own, by.carried) else { return null }
+        let held? = self.holding(own, by.carried) else { return null }
+        let whole = held with { known: known_to_c(own.unit, kind.image) }
         if by.past.is_empty() { return whole }
         whole with { farther: self.holding(own, by.carried.concat(by.past)) }
     }
@@ -340,13 +349,14 @@ fn face_of(unit: AvraUnit) -> UnitFace {
         seats: unit.seats,
         answer: unit.answer,
         still: unit_still(unit),
-        rides: unit.ins.length <= CARRIED_SIZE && unit.lays().is_empty(),
+        rides: unit.crossed == null && unit.ins.length <= CARRIED_SIZE && unit.lays().is_empty(),
         changes: noting_changed(unit),
+        crossed: unit.crossed,
     }
 }
 
 /// Whether a call of `unit` is quiet, as its body and its face both say it: it writes no cell, and no host calls it.
-fn unit_still(unit: AvraUnit) -> bool { !unit.hosted_fn && writes_no_cell(unit.layouts, unit.ins) }
+fn unit_still(unit: AvraUnit) -> bool { unit.crossed == null && writes_no_cell(unit.layouts, unit.ins) }
 
 /// Each of the units `h` made for an image of `kind`: none where it hears what their spot does not name, so every program
 /// that reaches the same units of a file asks one question.
@@ -569,6 +579,7 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
                 reads: units[i].data_read(unit).concat(laid.flat_map(it.reads)).distinct_by(it.spelled()),
                 lays: unit.lays(),
                 rows_of: if unit.lays_table() { unit.symbol } else { null },
+                known: held[k].known?.name,
                 gives: if k == 0 { gives } else { [] },
             },
         )
@@ -693,7 +704,7 @@ fn module_of(
         .map(it.own)
         .concat(units.flat_map(it.carried).map(it.code))
         .distinct_by((c) -> c.unit.symbol.spelled())
-    let plain = codes.map((c) -> body_of(c.unit))
+    let plain = [body_of(c.unit) with { host: if i < units.length { units[i].known } else { null } } for i, c in codes]
     let bodies = if second { [taken_entry(plain[0], unit_takes(codes[0].unit))].concat(plain.drop(1)) } else { plain }
     mut stubs: Map<string, Body> = {}
     for b in bodies { stubs.set(b.name, b) }
@@ -742,6 +753,18 @@ fn module_of(
             [held + i for i in 0..seconds.laid.length],
         ),
     }
+}
+
+/// The words `row` crosses by, where C calls by one.
+fn crossed_as(row: AvraHostRow?) -> Crossed? { if row == null { null } else { Crossed { seats: row!.seats, answer: row!.answer } } }
+
+/// The name C knows `u` by in an image of `image`, beside its address: its bare name, where the program answers its host by it
+/// or the C of its own package asks for it. That C alone, where the image is one file: nothing else is to find it there.
+fn known_to_c(u: AvraUnit, image: LinkKind) -> HostName? {
+    let name? = u.crossed?.name else { return null }
+    if u.hosted_fn { return HostName { name: name } }
+    let p? = u.symbol.package else { return null }
+    if named_by_own_c(p, image).contains(name) { HostName { name: name, inside: image != LinkKind.Development } } else { null }
 }
 
 /// The module of `units` as an image of `kind` holds it, the copies `quiet` names noting nothing: an optimized one with each
@@ -826,9 +849,10 @@ fn laid_object(name: string, answer: Layout, read: Ins, statics: List<Static>, k
             layouts: [answer],
             answer: answer,
             writes_no_cell: true,
-            hosted: true,
+            crossed: Crossed { seats: [], answer: RtKind.Ptr },
+            host: HostName { name: name },
         },
-        [extern_row(name, RtKind.Ptr, [])],
+        [],
         statics,
         kind,
     )
@@ -926,8 +950,7 @@ export fn body_of(u: AvraUnit) -> Body {
         layouts: u.layouts,
         seats: u.seats,
         answer: u.answer,
-        hosted: u.hosted_fn,
-        host: if u.hosted_fn { u.symbol.head?.name() } else { null },
+        crossed: crossed_as(u.crossed),
         writes_no_cell: unit_still(u),
         once: u.once && !u.ins.any(repeats),
     }.marked(u.writes)
@@ -941,6 +964,7 @@ export fn stub_of(f: UnitFace) -> Body {
         ins: [],
         seats: f.seats,
         answer: f.answer,
+        crossed: crossed_as(f.crossed),
         weak: true,
         writes_no_cell: f.still,
     }

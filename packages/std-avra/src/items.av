@@ -312,8 +312,8 @@ export type AvraScheme = {
     /// What each of a fn's own type parameters written with a default takes where no call says it, by the name it stands
     /// under in `names`, each parameter it names by its own name.
     given: Map<string, SyntaxType> = {},
-    /// Whether it is an `extern fn`'s with no body: a symbol C defines.
-    foreign: bool = false,
+    /// Whose the code of an `extern fn` is; none for any other.
+    hosted: AvraHosted? = null,
     /// Whether it is a module `state`'s: a place every body that reads it writes.
     shared: bool = false,
     /// How many arguments a named instance writes after its component's name, each left off told as its default; none else.
@@ -830,7 +830,7 @@ fn signature_of(d: AvraDecl?, plain: AvraInstance? = null) -> AvraScheme? {
     if g != null { return written_scheme(owner_term(g!.ident()?.written(), null), []) }
     let f? = d?.fn_() else { return held_signature(d) }
     let params = params_of(f.tparams())
-    written_scheme(fn_term(f, [], params), params) with { seats: seat_names(f), given: params_given(f.tparams()), bounds: params_bounds(f.tparams()), foreign: f.external() != null && f.block() == null }
+    written_scheme(fn_term(f, [], params), params) with { seats: seat_names(f), given: params_given(f.tparams()), bounds: params_bounds(f.tparams()), hosted: if f.external() == null { null } else { hosted_of(d) } }
 }
 
 /// The type the instance `i` is a value of: its component, over the types it is written with.
@@ -1292,6 +1292,8 @@ export type AvraSymbol = {
     into: SyntaxType? = null,
     /// Whether it is the body a `once fn` runs the first time it is called.
     ran: bool = false,
+    /// Whether it is the fn as C calls it, its seats and its answer as C lays them: its one address there.
+    for_c: bool = false,
     /// The seat, by place, whose default it is: the code a call leaving that seat off runs for its value.
     defaulted: int? = null,
     /// The field, by name, whose default it is: the code a literal leaving that field off runs for its value.
@@ -1307,7 +1309,7 @@ export type AvraSymbol = {
 
 impl AvraSymbol {
     /// The symbol of the definition that declares it: a seat's default's is the fn whose seat it is.
-    fn declaring() -> AvraSymbol { self with { defaulted: null, field: null } }
+    fn declaring() -> AvraSymbol { self with { defaulted: null, field: null, for_c: false } }
 
     /// The fn a closure stands in, for a closure's symbol; any other itself.
     fn around() -> AvraSymbol { self with { lambdas: [] } }
@@ -1322,17 +1324,15 @@ impl AvraSymbol {
                 declared_apart(self.head, self.package) == declared_apart(o.head, o.package))
     }
 
-    /// It spelled for a link: the head, `::member`, `~in<package>` where an `impl` outside the head's own package (the prelude, for a language type) declares it, `#path`, `<args>`, `~lambda_<rule>_<n>` per closure, `~value`, `~as<seat>`, `~ran`, `~default<seat>`, `~default_<field>`, `~dyn<trait>`, `~on<instance>` — each part
+    /// It spelled for a link: the head, `::member`, `~in<package>` where an `impl` outside the head's own package (the prelude, for a language type) declares it, `#path`, `<args>`, `~lambda_<rule>_<n>` per closure, `~value`, `~as<seat>`, `~ran`, `~c`, `~default<seat>`, `~default_<field>`, `~dyn<trait>`, `~on<instance>` — each part
     /// behind a mark no head and no name carries, so no two symbols spell alike.
     fn spelled() -> string {
         let member = if self.member == null { "" } else { "::${self.member!}${declared_apart(self.head, self.package)}" }
-        let lambdas = self.lambdas.map("~lambda_${it}").join("")
-        let value = if self.value { "~value" } else { "" }
         let into = if self.into == null { "" } else { "~as<${self.into!.spelled((h) -> h.placed())}>" }
-        let ran = if self.ran { "~ran" } else { "" }
+        let ran = if self.ran { "~ran" } else if self.for_c { "~c" } else { "" }
         let defaulted = if self.defaulted != null { "~default${self.defaulted!}" } else if self.field != null { "~default_${self.field!}" } else { "" }
         let dispatched = if self.dispatched == null { "" } else { "~dyn<${self.dispatched!.placed()}>" }
-        "${self.head?.placed() ?? ""}${member}${placed_types("", self.args)}${lambdas}${value}${into}${ran}${defaulted}${dispatched}${placed_types("~on", self.on)}${placed_types("~filled", self.filled)}"
+        "${self.head?.placed() ?? ""}${member}${placed_types("", self.args)}${self.lambdas.map("~lambda_${it}").join("")}${if self.value { "~value" } else { "" }}${into}${ran}${defaulted}${dispatched}${placed_types("~on", self.on)}${placed_types("~filled", self.filled)}"
     }
 }
 

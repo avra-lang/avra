@@ -466,11 +466,10 @@ export type AvraLowering = {
 }
 
 /// One fn lowered: its name, each seat's layout (its first registers), its answer's, its instructions, each register's
-/// layout, whether the process runs it `once`, which seats it `writes` through, and the const `inside` a fn it works out.
+/// layout, the row C calls it by, whether the process runs it `once`, which seats it `writes` through, and the const `inside` a fn it works out.
 @Encoded
-export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], numbered: List<AvraNumbered> = [], forced: List<AvraForcedRead> = [], hosted_fn: bool = false, once: bool = false, writes: List<bool> = [], inside: AvraConstInside? = null }
+export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], numbered: List<AvraNumbered> = [], forced: List<AvraForcedRead> = [], hosted_fn: bool = false, crossed: AvraHostRow? = null, once: bool = false, writes: List<bool> = [], inside: AvraConstInside? = null }
 
-/// What `text` lowered to: its top-level instructions, each fn it declares, and what could not be lowered.
 /// The row the host answers one fn by: the kind each seat crosses to C as, and the answer's.
 @Encoded
 export type AvraHostRow = { name: string, seats: List<RtKind>, answer: RtKind }
@@ -1879,8 +1878,8 @@ impl AvraLowering {
 
     /// Argument `n` lowered for its seat `seat` and as that seat holds it; as its own type has it where no seat is known.
     fn seated_arg(n: int, seat: SyntaxType? = null) -> AvraValue? {
-        if self.refers(n, seat) {
-            let named? = self.named_ref(n, seat!) else { return null }
+        if self.refers(n, seat) || self.given_to_c(n, seat) {
+            let named? = if seat!.head() == REF_HEAD { self.named_ref(n, seat!) } else { self.c_address(n) } else { return null }
             return AvraValue { at: n, reg: named, own: seat! }
         }
         let value? = (self with { wanted: seat ?? self.wanted }).valued_node(n, seat) else { return null }
@@ -2717,7 +2716,7 @@ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if ran { let _ = cx.once_filed(e, filing, answer) }
     let named = filing with { ran: ran }
     cx.defaults_filed(named, cx.nodes(args[1]))
-    cx.filed(
+    let _ = cx.filed(
         e,
         named,
         cx.nodes(args[1]),
@@ -2727,6 +2726,7 @@ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         received: cx.nodes(args[4]).is_empty(),
         once: ran,
     )
+    cx.for_c_filed(e, named)
 }
 /// The name the box of the module `state` `s` is kept by, for the process.
 export fn state_kept(s: AvraSymbol) -> string { "state ${s.spelled()}" }
@@ -3437,7 +3437,7 @@ fn callee_called(
         .Closure or .Row(_) or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> null,
     }
     let names = scheme?.seats
-    let seats = avra_seats(cx.read_type(at.node))
+    let seats = cx.seats_crossed(callee, avra_seats(cx.read_type(at.node)))
     let placed? = cx.placed_at(e, given, names, seats) else { return null }
     let writes = match callee {
         .Defined(_) or .Closure -> avra_seat_writes(cx.read_type(at.node)),

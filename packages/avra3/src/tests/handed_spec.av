@@ -1,0 +1,199 @@
+// A fn of Avra's handed to C by its bare name, with no C file between: what C calls it with, from a program and from a library,
+// and that it has one address, by whatever seat, file or C of its own C comes by it.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use tests.support.rebuilt.{Rebuilt, rebuilt}
+use @std.link.{LinkKind}
+use @std.test.{all_of, same}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+
+/// The package `p`'s manifest, beside the library `@c/lib`.
+const BESIDE: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@c/lib\" = { path = \"lib\" }\n"
+
+const LIBRARY: string = "[package]\nname = \"@c/lib\"\nversion = \"0.0.1\"\n\n[lib]\nname = \"c-lib\"\npath = \"src/lib.av\"\n"
+
+/// C's own sort, over octets, by a fn of Avra's.
+const SORTS: string = "extern fn qsort(at: Bytes, n: int, size: int, by: fn(ptr, ptr) -> i32)\nextern fn memcmp(a: ptr, b: ptr, n: int) -> i32\nextern fn by_octet(a: ptr, b: ptr) -> i32 { memcmp(a, b, 1) }\nexport fn sorted_octets(xs: List<int>) -> string {\n    let b = xs.bytes()!\n    qsort(b, b.length, 1, by_octet)\n    [\"\${b.at(i)}\" for i in 0..b.length].join(\"\")\n}\n"
+
+/// SQLite's walk of a query's rows by a fn of Avra's, which writes the last column of each through the pointer SQLite hands back.
+const ROWS: string = "use @std.sqlite.{version}\n\nextern fn sqlite3_open(path: string, mut db: ptr) -> i32\nextern fn sqlite3_close(db: ptr) -> i32\nextern fn sqlite3_exec(db: ptr, sql: string, met: fn(ptr, i32, ptr, ptr) -> i32, state: Bytes, why: ptr?) -> i32\nextern fn memcpy(mut to: ptr, from: ptr, n: int) -> ptr\nextern fn strcat(to: ptr, more: ptr) -> ptr\nextern fn strcmp(a: ptr, b: string) -> i32\nextern fn row_met(state: ptr, _columns: i32, values: ptr, _names: ptr) -> i32 {\n    mut first = values\n    let _ = memcpy(first, values, 8)\n    let _ = strcat(state, first)\n    if strcmp(first, \"3\") == 0 { 1 } else { 0 }\n}\nexport fn walked(sql: string) -> string {\n    let _ = version()\n    let state = [0 for _i in 0..8].bytes()!\n    mut db = ptr.of(\"\")\n    if sqlite3_open(\":memory:\", db) != 0 { return \"not open\" }\n    let said = sqlite3_exec(db, sql, row_met, state, null)\n    let _ = sqlite3_close(db)\n    \"\${said} \${[\"\${state.at(i)}\" for i in 0..4].join(\",\")}\"\n}\n"
+
+const QUERY: string = "select '1' union all select '2' union all select '3' union all select '4'"
+
+/// What the program whose own file is `text` prints, in a development image and a whole one.
+fn both(files: Map<string, string>) -> string { [package_run(files), package_run(files, LinkKind.Release)].join(" | ") }
+
+/// The program `main` over the library whose files, by name, are `files`.
+fn beside(files: Map<string, string>, main: string) -> Map<string, string> {
+    mut out = {"avra.toml": BESIDE, "lib/avra.toml": LIBRARY, "src/main.av": main}
+    for name, text in files { out.set("lib/src/${name}", text) }
+    out
+}
+
+/// C that keeps the address it is handed, and says whether another is the same.
+const KEEPS_C: string = "static int (*held)(int);\nint keeps(int (*f)(int)) { held = f; return f(4); }\nint same_kept(int (*f)(int)) { return f == held; }\n"
+
+/// C that names the fn itself beside it.
+const NAMES_C: string = "${KEEPS_C}int stepped(int);\nint named_same(void) { return held == stepped ? stepped(20) : 0; }\n"
+
+const STEPPED: string = "extern fn keeps(f: fn(i32) -> i32) -> i32\nextern fn stepped(n: i32) -> i32 { n + 1 }\nexport fn first() -> int { keeps(stepped) }\n"
+
+const SECOND: string = "use first.{stepped}\nextern fn same_kept(f: fn(i32) -> i32) -> i32\nexport fn second() -> int { same_kept(stepped) }\n"
+
+/// A library two files of which hand C one fn, its C `c`, its own file saying `more` too.
+fn handing_twice(c: string, more: string = "") -> Map<string, string> {
+    {
+        "c/keeps.c": c,
+        "first.av": STEPPED.replace("extern fn stepped", "export extern fn stepped"),
+        "second.av": SECOND,
+        "lib.av": "use first.{first}\nuse second.{second}\n${more}export fn told() -> string { \"\${first()} \${second()}\" }\n",
+    }
+}
+
+/// C that follows the address a fn it is handed answers, where there is one, and tells how it went on: 1 by one, 2 by none.
+const FOLLOWS_C: string = "#include <stdint.h>\nstatic int on;\nint followed(const char* (*f)(int)) { const char* p = f(1); on = p ? 1 : 2; return p ? p[0] : 0; }\nint went_on(void) { return on; }\n"
+
+spec "a fn handed to C by its name" {
+    then "sorts C's octets, from a program and from a library, in a development image and a whole one" {
+        let shown = "println(sorted_octets([3, 1, 2]))\n"
+        all_of(
+            [
+                same(both({"avra.toml": MANIFEST, "src/main.av": "${SORTS}${shown}"}), "123 | 123"),
+                same(
+                    both(beside({"lib.av": SORTS}, "use @c.lib.{sorted_octets}\n${shown}")),
+                    "123 | 123",
+                ),
+            ],
+        )
+    }
+    then "is handed each row SQLite meets beside the pointer it was given, and ends the walk" {
+        let shown = "println(walked(\"${QUERY}\"))\n"
+        all_of(
+            [
+                same(
+                    both({"avra.toml": MANIFEST, "src/main.av": "${ROWS}${shown}"}),
+                    "4 49,50,51,0 | 4 49,50,51,0",
+                ),
+                same(
+                    both(beside({"lib.av": ROWS}, "use @c.lib.{walked}\n${shown}")),
+                    "4 49,50,51,0 | 4 49,50,51,0",
+                ),
+            ],
+        )
+    }
+    then "is none where the seat may be handed none" {
+        let c = "#include <stdint.h>\nint64_t maybe(int64_t (*f)(int64_t)) { return f ? f(4) : -1; }\n"
+        same(
+            both(
+                {
+                    "avra.toml": MANIFEST,
+                    "src/c/maybe.c": c,
+                    "src/main.av": "alias Step = fn(int) -> int\nextern fn maybe(f: Step?) -> int\nextern fn twice(n: int) -> int { n * 2 }\nprintln(\"\${maybe(twice)} \${maybe(null)}\")\n",
+                },
+            ),
+            "8 -1 | 8 -1",
+        )
+    }
+    then "has one address, from two files of a library, and by the name the library's own C knows it by" {
+        let shown = "use @c.lib.{told}\nprintln(told())\n"
+        all_of(
+            [
+                same(both(beside(handing_twice(KEEPS_C), shown)), "5 1 | 5 1"),
+                same(
+                    both(
+                        beside(
+                            handing_twice(
+                                NAMES_C,
+                                "extern fn named_same() -> i32\nexport fn named() -> int { named_same() }\n",
+                            ),
+                            "use @c.lib.{named, told}\nprintln(\"\${told()} \${named()}\")\n",
+                        ),
+                    ),
+                    "5 1 21 | 5 1 21",
+                ),
+            ],
+        )
+    }
+    then "has one address in a program whose own C names it" {
+        same(
+            both(
+                {
+                    "avra.toml": MANIFEST,
+                    "src/c/keeps.c": NAMES_C,
+                    "src/main.av": "${STEPPED}extern fn same_kept(f: fn(i32) -> i32) -> i32\nextern fn named_same() -> i32\nprintln(\"\${first()} \${same_kept(stepped)} \${named_same()}\")\n",
+                },
+            ),
+            "5 1 21 | 5 1 21",
+        )
+    }
+    then "is the body and the widths it was edited to, by its one address, for C that names it too, in an image edited where it stands" {
+        let edited = (width: string, body: string) -> Rebuilt {
+            main: "use @p.q.{told}\nuse @std.cli.{argv}\nuse @std.io.{write_text}\nlet _ = write_text(argv()[1], told()) catch \"\"\n",
+            q: "extern fn keeps(f: fn(W) -> W) -> W\nextern fn same_kept(f: fn(W) -> W) -> i32\nextern fn named_same() -> i32\nextern fn stepped(n: W) -> W { ${body} }\nexport fn told() -> string { \"\${keeps(stepped)} \${same_kept(stepped)} \${named_same()}\" }\n"
+                .replace("W", width),
+            q_c: {"keeps.c": NAMES_C},
+        }
+        same(
+            rebuilt(
+                [
+                    edited("i32", "n + 1"),
+                    edited("i32", "n + 2"),
+                    edited("i32", "n - 9"),
+                    edited("u32", "n - 9"),
+                ],
+            ).join(" | "),
+            "5 1 21 | 6 1 22 | -5 1 11 | 4294967291 1 11",
+        )
+    }
+    then "of a library is never what another's C defines
+, where its own C names it" {
+        mut files = beside(
+            handing_twice(NAMES_C),
+            "use @c.lib.{told}\nextern fn stepped_of_c() -> i32\nprintln(\"\${told()} \${stepped_of_c()}\")\n",
+        )
+        files.set(
+            "src/c/own.c",
+            "int stepped(int n) { return n; }\nint stepped_of_c(void) { return stepped(1); }\n",
+        )
+        same(
+            package_run(files),
+            "@c.lib/src/first.av:2:18: error[externs.taken]: `stepped` is defined by `src/c/own.c`, so a host fn of that name would answer every caller of it",
+        )
+    }
+    then "that answers an address answers C none where it is cancelled, and C goes no further where it traps" {
+        let ran = (body: string, rest: string) -> {
+            let files: Map<string, string> = {
+                "avra.toml": MANIFEST,
+                "src/c/follows.c": FOLLOWS_C,
+                "src/main.av": "use @std.meta.{contained}\nuse @std.time.{ms, sleep}\n\nextern fn followed(f: fn(i32) -> ptr?) -> i32\nextern fn went_on() -> i32\nextern fn letter(n: i32) -> ptr? {\n    ${body}\n    ptr.of(\"a\")\n}\n${rest}println(\"\${went_on()}\")\n",
+            }
+            [package_run(files), package_run(files, LinkKind.Release)].join(" ")
+        }
+        let cancelled = "let t = spawn { followed(letter) }\nsleep(ms(20))\nt.cancel()\nlet _ = t.await catch _ -> 0\n"
+        let guarded = "println(match contained(() -> followed(letter)) { .Ok(_) -> \"ran\", .Err(_) -> \"caught\" })\n"
+        same(
+            [
+                ran("let _ = n", "println(\"\${followed(letter)}\")\n"),
+                ran("sleep(ms(60000 * n))", cancelled),
+                ran("let none: List<int> = []\n    let _ = none[n]", guarded),
+            ].join(" | "),
+            "97\n1 97\n1 | 2 2 | caught\n0 caught\n0",
+        )
+    }
+    then "is none but the bare name of an `extern fn` with a body, whose words are the seat's" {
+        let refused = (arg: string) -> package_run(
+            {
+                "avra.toml": MANIFEST,
+                "src/main.av": "extern fn qsort(at: Bytes, n: int, size: int, by: fn(ptr, ptr) -> i32)\nextern fn close(n: i32) -> i32\nextern fn wide(_a: ptr, _b: ptr) -> int { 0 }\nextern fn fits(_a: ptr, _b: ptr) -> i32 { 0 }\nfn plain(_a: ptr, _b: ptr) -> int { 0 }\nlet held = plain\nlet _ = held(ptr.of(\"a\"), ptr.of(\"a\"))\nqsort([1].bytes()!, 1, 1, ${arg})\n",
+            },
+        )
+        same(
+            [refused(a).split("]:").first() ?? "" for a in ["fits", "wide", "plain", "held", "(_a, _b) -> 0", "(fits)"]]
+                .join(" / "),
+            " / p/src/main.av:8:27: error[externs.handed / p/src/main.av:8:27: error[externs.handed / p/src/main.av:8:27: error[externs.handed / p/src/main.av:8:27: error[externs.handed / p/src/main.av:8:27: error[externs.handed",
+        )
+    }
+}

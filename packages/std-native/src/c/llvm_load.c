@@ -18,7 +18,7 @@
 // so each way of naming one lets it be read first. One missing here is a name the link finds nowhere; `held_by`
 // refuses one LLVM does not hold.
 #define LLVM_CALLED(X) \
-    X(LLVMABISizeOfType) X(LLVMAddAttributeAtIndex) X(LLVMAddCase) X(LLVMAddFunction) X(LLVMAddGlobal) X(LLVMAddIncoming) \
+    X(LLVMABISizeOfType) X(LLVMAddAlias2) X(LLVMAddAttributeAtIndex) X(LLVMAddCase) X(LLVMAddFunction) X(LLVMAddGlobal) X(LLVMAddIncoming) \
     X(LLVMAppendBasicBlockInContext) X(LLVMArrayType2) X(LLVMBuildAdd) X(LLVMBuildAlloca) X(LLVMBuildAnd) X(LLVMBuildAShr) \
     X(LLVMBuildBitCast) X(LLVMBuildBr) X(LLVMBuildCall2) X(LLVMBuildCondBr) X(LLVMBuildExtractValue) X(LLVMBuildFAdd) \
     X(LLVMBuildFCmp) X(LLVMBuildFDiv) X(LLVMBuildFMul) X(LLVMBuildFPToSI) X(LLVMBuildFRem) X(LLVMBuildFSub) X(LLVMBuildICmp) X(LLVMBuildInBoundsGEP2) \
