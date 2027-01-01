@@ -35,16 +35,36 @@ compiler_sources_files() { # <path, relative to the root> ...
         -o -path runtime/kept -o -path runtime/build \) -prune -o \( -type f -o -type l \) -print | compiler_sources_left_in
 }
 
-compiler_sources_read_av() { # <src dir, relative to cwd> ...
-    find "$@" -name '*.av' -type f ! -path '*/tests/*' -exec cat {} + 2>/dev/null || :
+# The sources of each package, its tests left out: what its src holds where that holds a file, else what the package does, but for what is
+# of a package inside it, its own build and vendor, and a name that begins with a dot or an underscore.
+compiler_sources_read_av() { # <package dir, relative to cwd> ...
+    LC_ALL=C perl -MFile::Find -e '
+        for my $package (@ARGV) {
+            my $held = 0;
+            find({ wanted => sub { $held = 1 if -f $_ }, no_chdir => 1 }, "$package/src") if -d "$package/src";
+            my $root = $held ? "$package/src" : $package;
+            find({ no_chdir => 1, wanted => sub {
+                my ($at, $name) = ($_, m{([^/]*)\z});
+                if ($at ne $root && -d $at) {
+                    $File::Find::prune = 1 if $name eq "tests" || $name =~ /^[._]/ || -f "$at/avra.toml" || $at =~ m{^\Q$package\E/(?:build|vendor)\z};
+                    return;
+                }
+                return unless $name =~ /^[^._].*[.]av\z/ && -f $at && open my $file, "<", $at;
+                print while <$file>;
+                print "\n";
+            } }, $root);
+        }' "$@" || :
 }
+
+# Whether a package stands at a directory: it has a manifest, or the sources of one.
+compiler_sources_stands() { [ -f "$1/avra.toml" ] || [ -d "$1/src" ]; }
 
 # Every package the entries reach by a `use`, themselves among them, whether it stands or not: read a step at a time.
 compiler_sources_reached() { # <entry package ...>, from the root
     _cs_seen= _cs_pending=$*
     while [ -n "$_cs_pending" ]; do
         _cs_seen="$_cs_seen $_cs_pending" _cs_dirs=
-        for _cs_d in $_cs_pending; do [ ! -d "packages/$_cs_d/src" ] || _cs_dirs="$_cs_dirs packages/$_cs_d/src"; done
+        for _cs_d in $_cs_pending; do ! compiler_sources_stands "packages/$_cs_d" || _cs_dirs="$_cs_dirs packages/$_cs_d"; done
         _cs_pending=
         [ -n "$_cs_dirs" ] || break
         for _cs_dep in $(compiler_sources_read_av $_cs_dirs | grep -hoE '^[[:space:]]*(export +)?use +@std\.[A-Za-z0-9_]+' | sed -E 's/^[[:space:]]*(export +)?use +@std\.//' | sort -u); do
@@ -59,7 +79,7 @@ compiler_sources_roots() { # <root> [entry package ...]
     (
         cd "$_cs_root" || exit 1
         for _cs_d in $(compiler_sources_reached avra3 std-prelude "$@"); do
-            [ ! -d "$_cs_d/src" ] || printf '%s\n' "$_cs_d"
+            ! compiler_sources_stands "$_cs_d" || printf '%s\n' "$_cs_d"
         done
         [ -d runtime ] && printf '%s\n' runtime
         [ -f Makefile ] && printf '%s\n' Makefile

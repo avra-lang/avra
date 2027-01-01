@@ -8,7 +8,7 @@
 use @std.engine.marks.{question}
 use @std.engine.rows.{Relation}
 use @std.meta.{Named}
-use @std.path.{stem_of}
+use @std.path.{joined_path, stem_of}
 use avra.{AvraStmt}
 use declarations.{AvraRefusal}
 use features.declarations.voices.{PIECE_AWAY, PIECE_CROSSED, PIECE_HOME}
@@ -54,8 +54,8 @@ const OWED_WORD: string = "owed"
 /// What the name of an `owed` puts before its stage file's.
 const STAGED: string = "in_"
 
-/// Where the pieces not home yet are named.
-const OWED_FILE: AvraSourceFile = AvraSourceFile.Written("src/placement_owed.av")
+/// Where the pieces not home yet are named, in the directory the sources stand in.
+const OWED_FILE: string = "placement_owed.av"
 
 /// A piece of a language feature: what it is, its name, the item that holds it, and the feature it stands in — none where
 /// it stands in a stage file.
@@ -80,23 +80,32 @@ export type FeatureImport = {
 }
 
 /// The import of a feature's directory the item `face`, at `item` of the file `file` of `package`, makes from a feature's
-/// own: none of a package but the compiler's.
-export fn feature_import(package: string, file: AvraSourceFile, item: int, face: AvraFace) -> FeatureImport? {
+/// own, the sources standing in `root`: none of a package but the compiler's.
+export fn feature_import(
+    package: string,
+    root: string,
+    file: AvraSourceFile,
+    item: int,
+    face: AvraFace,
+) -> FeatureImport? {
     if package != COMPILER { return null }
     let i? = face.local_import() else { return null }
-    let from? = feature_of(file.path(), "src") else { return null }
+    let from? = feature_of(file.path(), root) else { return null }
     let to? = feature_named(i.path) else { return null }
     FeatureImport { package: package, from: from, to: to, file: file, item: item }
 }
 
-/// Each of the items `faces` of the file `file` of `package` that imports another feature's directory, said at the item.
-export fn misplaced(package: string, file: AvraSourceFile, faces: List<AvraFace>) -> List<
+/// Each of the items `faces` of the file `file` of `package`, its sources standing in `root`, that imports another feature's directory, said at the item.
+export fn misplaced(package: string, root: string, file: AvraSourceFile, faces: List<AvraFace>) -> List<
     AvraRefusal,
 > {
-    [refusal_at(ITSELF, at, PIECE_CROSSED.said({"home": i!.from!, "other": i!.to!})) for at, face in faces for i in [feature_import(package, file, at, face)] if i != null && i!.from != i!.to]
+    [refusal_at(ITSELF, at, PIECE_CROSSED.said({"home": i!.from!, "other": i!.to!})) for at, face in faces for i in [feature_import(package, root, file, at, face)] if i != null && i!.from != i!.to]
 }
 
 export impl AvraPackage {
+    /// The file the pieces not home yet are named in.
+    fn owed_file() -> AvraSourceFile { AvraSourceFile.Written(joined_path(self.source_root(), OWED_FILE)) }
+
     /// Each piece of a language feature the file `file` holds: none of a test, nor of a package but the compiler's own.
     @question
     fn feature_pieces(file: AvraSourceFile) -> List<FeaturePiece> {
@@ -148,12 +157,12 @@ export impl AvraPackage {
     /// The name of each piece the stage file whose stem is `stem` is still owed a home for.
     @question
     fn owed_of(stem: string) -> List<string> {
-        [p.name for f in self.surface(OWED_FILE).faces if f.instance == OWED_WORD && f.declared.name == "${STAGED}${stem}" for p in f.pieces]
+        [p.name for f in self.surface(self.owed_file()).faces if f.instance == OWED_WORD && f.declared.name == "${STAGED}${stem}" for p in f.pieces]
     }
 
     /// Each piece the file `file` names as owed that stands in its stage file no more.
     fn pieces_gone(file: AvraSourceFile) -> List<AvraRefusal> {
-        if self.name != COMPILER || file != OWED_FILE { return [] }
+        if self.name != COMPILER || file != self.owed_file() { return [] }
         [self.refused_piece(file, i, p.name, PIECE_HOME.said({"name": p.name, "stage": stage!})) for i, f in self.surface(file).faces if f.instance == OWED_WORD for stage in [f.declared.name?.strip_prefix(STAGED)] if stage != null for held in [self.waiting_in(stage!)] for p in f.pieces if !held.contains(p.name)]
     }
 

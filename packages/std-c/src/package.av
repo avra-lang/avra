@@ -4,6 +4,7 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{in_force}
 use @std.engine.files.{EnginePlace, dir_entries, file_octets}
 use @std.engine.marks.{question}
+use @std.engine.sources.{SOURCES, in_sources}
 use @std.graph.{components}
 use @std.hash.{blake3_hex}
 use @std.meta.{source}
@@ -17,9 +18,24 @@ use system.{own_machine}
 use unit.{CUnit, root_of}
 use way.{CWay}
 
-/// The directories a package's own C stands in, in the order they are compiled.
+/// The directories a package's own C stands in, in the order they are compiled: the first among its sources.
 @source
 export const C_DIRECTORIES: List<string> = ["src/c", "vendor"]
+
+/// The directory of a package's own C the file at `path` of it stands in, by either place its sources may have; none where
+/// it stands in none.
+///
+/// ```avra answers src/c vendor none
+/// use @std.c.{c_directory}
+///
+/// let at = (path: string) -> c_directory(path) ?? "none"
+/// println("${at("src/c/a.c")} ${at("vendor/b/b.c")} ${at("docs/a.c")}")
+/// ```
+export fn c_directory(path: string) -> string? {
+    [at for d in C_DIRECTORIES for at in [d, d.strip_prefix("${SOURCES}/") ?? d]].find(
+        (d) -> path.starts_with("${d}/"),
+    )
+}
 
 /// What a file that cannot be read is held as. A part of `held` is a digest or this word, which no digest spells.
 const UNREADABLE: string = "unreadable"
@@ -44,12 +60,22 @@ impl CPackage {
 
     /// The refusal a package holding no C file earns; absent where it holds one.
     fn unfilled() -> CRefusal? {
-        if self.units().is_empty() { CRefusal.Empty(self.name, self.root() ?? "", self.directories) } else { null }
+        if self.units().is_empty() { CRefusal.Empty(self.name, self.root() ?? "", self.standing()) } else { null }
+    }
+
+    /// Its directories, each where it stands: one among its sources wherever those are.
+    fn standing() -> List<string> {
+        self.directories.map(
+            (d) -> match d.strip_prefix("${SOURCES}/") {
+                rest? -> in_sources(self.place().at(""), rest),
+                null -> d,
+            },
+        )
     }
 
     /// Every file in its own directories, from where it stands.
     fn files() -> List<string> {
-        [joined_path(d, e.name) for d in self.directories for e in dir_entries(self.place().at(d)) ?? [] if !e.dir]
+        [joined_path(d, e.name) for d in self.standing() for e in dir_entries(self.place().at(d)) ?? [] if !e.dir]
     }
 
     /// Everything in its own directories, as one digest: each file's name and what it holds, an unreadable file

@@ -4,6 +4,7 @@
 //! none is named. That definition leaves out what tests them, so a spec is asked for as the source it would be: it may not grow either once
 //! it is too large, and is no stage.
 use @std.cli.{flag}
+use @std.engine.sources.{among_sources, beneath, sources_laid}
 use @std.text.{parse_int}
 use @std.time.{wall_secs}
 use commands.steps.{printed, run_of}
@@ -89,7 +90,10 @@ export fn growth_between(
     let kept = held([p for m in moves for p in m].distinct())?
     let had = lines_at(at, from, kept)?
     let has = lines_at(at, tip, kept)?
+    let stood = (asked(at, ["ls-tree", "-r", "--name-only", from])?).split("\n")
     let stands = (asked(at, ["ls-tree", "-r", "--name-only", tip])?).split("\n")
+    mut staged: Map<string, List<string>> = {}
+    for p in featured(stands) { staged.set(p, stages_in(stands, p).concat(stages_in(stood, p))) }
     let files = [MovedFile {
         path: m[1],
         was: m[0],
@@ -97,7 +101,7 @@ export fn growth_between(
         has: if kept.contains(m[1]) { has.get(m[1]) ?? 0 } else { 0 },
     } for m in moves]
     let causes = stage_causes(asked(at, ["log", "--format=%B", "${from}..${tip}"])?)?
-    .Ok(large_grown(files).concat(stages_grown(files, featured(stands), causes)))
+    .Ok(large_grown(files).concat(stages_grown(files, staged, causes)))
 }
 
 /// The moves `git diff --name-status` tells in `said`, each the path a file had and the one it has.
@@ -109,24 +113,35 @@ export fn large_grown(files: List<MovedFile>) -> List<string> {
 }
 
 /// The packages of `paths` that keep their features apart, each in a directory of its own.
-export fn featured(paths: List<string>) -> List<string> { [package_of(p) for p in paths if p.contains("/src/features/")].distinct() }
-
-/// The packages of `staged` whose stages, the files outside their features, grow by more lines together than `causes` say of them.
-export fn stages_grown(files: List<MovedFile>, staged: List<string>, causes: List<StageCause>) -> List<
-    string,
-> {
-    ["packages/${p}: its files outside features/ hold ${lines} more lines (${grown_most(moved)}). What is a feature's goes to its directory; for what is none's, a commit says `${STAGE_LINES} ${p} +${lines} | <why>`" for p in staged for moved in [files.filter(stage_lines(it, p) != 0)] for lines in [moved.map(stage_lines(it, p)).sum()] if lines > 0 && lines > causes.filter(it.package == p).map(it.lines).sum()]
+export fn featured(paths: List<string>) -> List<string> {
+    let held = paths.filter(it.starts_with("packages/"))
+    [p for p, own in held.grouped_by(package_of(it)) for files in [files_in(own, p)] if files.any(it.starts_with(features_of(files)))]
 }
 
-/// How many lines `f` adds to the stages of `package`; fewer than none where it takes some away.
-fn stage_lines(f: MovedFile, package: string) -> int { (if is_stage(f.path, package) { f.has } else { 0 }) - (if is_stage(f.was, package) { f.had } else { 0 }) }
+/// Where the features of the package of `files` stand, as it names them.
+fn features_of(files: List<string>) -> string { "${beneath(sources_laid(files), "features")}/" }
 
-/// Whether the file at `path` is one of the stages of `package`.
-fn is_stage(path: string, package: string) -> bool {
-    path.starts_with("packages/${package}/src/") &&
-        !path.contains("/src/features/") &&
-        !path.contains("/tests/")
+/// Those of `paths` in the directory of `package`, as it names them.
+fn files_in(paths: List<string>, package: string) -> List<string> { [f! for p in paths for f in [p.strip_prefix("packages/${package}/")] if f != null] }
+
+/// The stages of `package` among `paths`: its sources outside its features and its tests.
+export fn stages_in(paths: List<string>, package: string) -> List<string> {
+    let files = files_in(paths, package)
+    let features = features_of(files)
+    ["packages/${package}/${f}" for f in among_sources(files) if f.ends_with(".av") && !f.starts_with(features) && !"/${f}".contains("/tests/")]
 }
+
+/// The packages of `staged`, each with its stages, the files outside its features, whose stages grow by more lines together than `causes` say of them.
+export fn stages_grown(
+    files: List<MovedFile>,
+    staged: Map<string, List<string>>,
+    causes: List<StageCause>,
+) -> List<string> {
+    ["packages/${p}: its files outside features/ hold ${lines} more lines (${grown_most(moved)}). What is a feature's goes to its directory; for what is none's, a commit says `${STAGE_LINES} ${p} +${lines} | <why>`" for p, own in staged for moved in [files.filter(stage_lines(it, own) != 0)] for lines in [moved.map(stage_lines(it, own)).sum()] if lines > 0 && lines > causes.filter(it.package == p).map(it.lines).sum()]
+}
+
+/// How many lines `f` adds to the stages `own`; fewer than none where it takes some away.
+fn stage_lines(f: MovedFile, own: List<string>) -> int { (if own.contains(f.path) { f.has } else { 0 }) - (if own.contains(f.was) { f.had } else { 0 }) }
 
 /// The files of `moved` that grow, in words.
 fn grown_most(moved: List<MovedFile>) -> string { [f.path.split("/").last()! + " +${f.has - f.had}" for f in moved if f.has > f.had].join(", ") }

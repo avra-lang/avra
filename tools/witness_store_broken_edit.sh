@@ -21,7 +21,7 @@ board() {
     mkdir -p "$work/$1/tools"
     cp -R "$here/ui-board" "$work/$1/tools/ui-board"
     find "$work/$1/tools/ui-board" -name '.avra-cache' -prune -exec rm -rf {} + 2> /dev/null
-    cp "$here/ui-board/hydrate/main.av" "$work/$1/tools/ui-board/src/main.av"
+    cp "$here/ui-board/_hydrate/main.av" "$work/$1/tools/ui-board/src/main.av"
 }
 # built <name>: the copy built on the witness's own store
 built() {

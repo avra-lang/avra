@@ -1,0 +1,153 @@
+// A package with no `src` is read from where it lies: each `.av` file at any depth, but none of another package inside it, none
+// below a name beginning with `.` or `_`, and none below its own `build` or `vendor`.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs}
+use @std.test.{case_files, must, same}
+use homes.{PRELUDE}
+use package.{AvraPackage, AvraPart}
+
+const NAMED: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n"
+
+/// What `read` says of the package `p` laid as `files`, in an engine of its own.
+fn said_laid(files: Map<string, string>, read: fn(AvraPackage) -> string) -> string {
+    let root = case_files(files)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    read(AvraPackage.lying_at("p", root))
+}
+
+/// The library's listing of `p`: its root, then its paths.
+fn library(p: AvraPackage) -> string {
+    let s = p.listing(AvraPart.Package)
+    "${s.root}: ${s.paths.join(" ")}"
+}
+
+/// The program at `main.av` beside the files `files`, and everything a check of it refuses.
+fn refused_laid(files: Map<string, string>) -> string {
+    said_laid({..files, "avra.toml": NAMED}, (p) -> p.checked().map(it.voice.said).join(" / "))
+}
+
+spec "bare — a package with no `src`" {
+    then "its sources are every `.av` file where it lies, at any depth, in byte order" {
+        same(
+            said_laid(
+                {
+                    "avra.toml": NAMED,
+                    "b.av": "",
+                    "a.av": "",
+                    "notes.md": "",
+                    "inner/c.av": "",
+                    "inner/build/d.av": "",
+                    "tests/a_spec.av": "",
+                },
+                library,
+            ),
+            ": a.av b.av inner/build/d.av inner/c.av",
+        )
+    }
+    then "none is of a package inside it, below a name beginning with `.` or `_`, or below its own `build` or `vendor`" {
+        same(
+            said_laid(
+                {
+                    "avra.toml": NAMED,
+                    "a.av": "",
+                    "lib/avra.toml": NAMED,
+                    "lib/l.av": "",
+                    ".kept/k.av": "",
+                    "_tried/t.av": "",
+                    "_first.av": "",
+                    "inner/_x/x.av": "",
+                    "build/b.av": "",
+                    "vendor/v.av": "",
+                },
+                library,
+            ),
+            ": a.av",
+        )
+    }
+    then "one with a `src` is read from it alone, and a source loose beside it is none of its own" {
+        same(
+            said_laid({"avra.toml": NAMED, "src/a.av": "", "loose.av": ""}, library),
+            "src: src/a.av",
+        )
+    }
+    then "a `src` left empty, or holding empty directories alone, is none" {
+        let root = case_files({"avra.toml": NAMED, "a.av": ""})
+        must(make_dirs("${root}/src/tests"))
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(library(AvraPackage.lying_at("p", root)), ": a.av")
+    }
+    then "the prelude's verbs are no module of it" {
+        let root = case_files({"avra.toml": "", "prelude.av": "", "verbs/List.av": ""})
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let s = AvraPackage.lying_at(PRELUDE, root).listing(AvraPart.Package)
+        same("${s.paths.join(" ")} | ${s.verbs.join(" ")}", "prelude.av | verbs/List.av")
+    }
+    then "its program begins at `main.av`, and its modules are named from where it lies" {
+        same(
+            said_laid(
+                {
+                    "avra.toml": NAMED,
+                    "main.av": "use inner.c.{h}\nuse a.{f}\n\nlet _ = h() + f()\n",
+                    "a.av": "export fn f() -> int { 1 }\n",
+                    "inner/c.av": "export fn h() -> int { 2 }\n",
+                },
+                (p) -> "${p.entry_path() ?? "none"} [${p.checked().map(it.voice.said).join(" / ")}] ${p.program("main.av").refused.length}",
+            ),
+            "main.av [] 0",
+        )
+    }
+    then "a statement in a module file of it is refused, as in one with a `src`" {
+        let bare = refused_laid({"main.av": "let _ = 1\n", "a.av": "let _ = 2\n"})
+        let held = refused_laid({"src/main.av": "let _ = 1\n", "src/a.av": "let _ = 2\n"})
+        same("${bare.is_empty()} ${bare == held.replace("src/main.av", "main.av")}", "false true")
+    }
+    then "a `use` of a module in `build` or `vendor` is told why there is none" {
+        same(
+            refused_laid(
+                {
+                    "main.av": "use build.plan.{f}\nuse vendor.{g}\nuse gone.{h}\n\nlet _ = 1\n",
+                    "build/plan.av": "export fn f() -> int { 1 }\n",
+                    "vendor/g.av": "export fn g() -> int { 1 }\n",
+                },
+            ),
+            "no source below `build/plan` is read, so there is no module `build.plan` / no source below `vendor` is read, so there is no module `vendor` / no module `gone` in this package",
+        )
+    }
+    then "a test of it, and a file in any directory, calls what its own file and its module declare" {
+        let own = "type P = { n: int }\n\nimpl P {\n    fn twice() -> int { self.n * 2 }\n}\n\nfn made(n: int) -> P { P { n: n } }\n"
+        same(
+            said_laid(
+                {
+                    "avra.toml": NAMED,
+                    "main.av": "use inner.c.{h}\n\nlet _ = h()\n",
+                    "inner/c.av": "${own}\nexport fn h() -> int { made(2).twice() + beside(1) }\n",
+                    "inner/d.av": "fn beside(n: int) -> int { n }\n",
+                    "tests/run/run.av": "use inner.c.{h}\n\n${own}\nlet _ = made(2).twice() + h()\n",
+                },
+                (p) -> [r.voice.said for path in ["main.av", "tests/run/run.av"] for r in p.program(path).refused]
+                    .concat(p.checked().map(it.voice.said))
+                    .join(" / "),
+            ),
+            "",
+        )
+    }
+    then "a package inside it is a test's of its own" {
+        same(
+            said_laid(
+                {
+                    "avra.toml": NAMED,
+                    "tests/a_spec.av": "",
+                    "tests/inner/avra.toml": "[package]\nname = \"inner\"\n",
+                    "tests/inner/main.av": "",
+                    "tests/inner/main.expected": "2",
+                    "_kept/other/avra.toml": "[package]\nname = \"other\"\n",
+                    "_kept/other/tests/b_spec.av": "",
+                },
+                (p) -> p.tests().map((t) -> "${t.package.name}:${t.path}").join(" "),
+            ),
+            "p:tests/a_spec.av inner:main.av",
+        )
+    }
+}

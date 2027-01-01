@@ -14,7 +14,7 @@ set -u
 scratch_dir work
 mkdir -p "$work/tools" "$work/cache/home"
 cp -R "$here/ui-board" "$work/tools/ui-board"
-cp "$here/ui-board/hydrate/main.av" "$work/tools/ui-board/src/main.av"
+cp "$here/ui-board/_hydrate/main.av" "$work/tools/ui-board/src/main.av"
 find "$work/tools/ui-board" -name '.avra-cache' -prune -exec rm -rf {} + 2> /dev/null
 find "$work/tools/ui-board" -path '*/src/main' -type f -delete
 # cold <name> <command...>: the command with no store, no cache, and a task file of its own

@@ -1,5 +1,5 @@
 // Serves the board as a SERVER would: the document the server drew
-// (`hydrate/main.av`'s third line), the module, and the page glue. With
+// (`_hydrate/main.av`'s third line), the module, and the page glue. With
 // `--tampered` the document's first element is dropped before the module
 // loads, so the module meets a page that is not the one it would draw. With
 // `--backend <url>` every path the page does not own is the app's server's,

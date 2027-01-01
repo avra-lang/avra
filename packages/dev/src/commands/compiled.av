@@ -1,5 +1,6 @@
 //! WHAT `dev` ASKS OF THE COMPILER, each a run of its own: a build, with every file it read, and the modules a package's
 //! sources import. The compiler is the one that started the server, else `avra3` beside its own binary, or the one `PATH` finds.
+use @std.engine.sources.{beneath, left_out, sources_on_disk}
 use @std.io.{env, exists, is_dir, is_file, list_dir, make_dirs, removed_tree, text_at}
 use @std.io.trusted.{laid_by_a_stranger}
 use @std.json.codec.{json}
@@ -71,7 +72,7 @@ fn built_into(compiler: Tool, root: string, flags: List<string>, reads: string) 
 
 /// The modules the sources of the package at `root` import, as the compiler reads their `use` lines; why it could not say.
 export fn modules_imported(compiler: Tool, root: string) -> Result<List<string>, string> {
-    let asked = cmd(compiler, ["code", "imports"].concat(sources_under(joined_path(root, "src")))) with { env: inherited() }
+    let asked = cmd(compiler, ["code", "imports"].concat(package_sources(root))) with { env: inherited() }
     let o = match asked.outcome() { .Ok(o) -> o, .Err(e) -> { return .Err(e.describe().message) } }
     match Imports.from_json_text(o.out.stdout) {
         .Ok(told) -> told.imports.map(it.module),
@@ -81,19 +82,27 @@ export fn modules_imported(compiler: Tool, root: string) -> Result<List<string>,
 
 /// The package's own manifest and sources, as they stand.
 fn own_files(root: string) -> BuildReads {
-    BuildReads { sources: sources_under(joined_path(root, "src")), data: [], manifests: [joined_path(root, MANIFEST)] }
+    BuildReads { sources: package_sources(root), data: [], manifests: [joined_path(root, MANIFEST)] }
 }
 
-/// Every Avra source under `dir`, at any depth.
-fn sources_under(dir: string) -> List<string> {
+/// Every Avra source of the package at `root`.
+fn package_sources(root: string) -> List<string> { sources_under(root, sources_on_disk(root)) }
+
+/// Every Avra source of the package at `root` below its directory `dir`, at any depth, and none of a package inside it.
+fn sources_under(root: string, dir: string) -> List<string> {
     // LICENSED compiler.read_emptied: a folder that does not list holds no source the server can name; the build says why
-    let entries = list_dir(dir) catch []
-    [f for e in entries for f in sources_at(joined_path(dir, e))]
+    let entries = list_dir(beneath(root, dir)) catch []
+    [f for e in entries for f in sources_at(root, joined_path(dir, e))]
 }
 
-fn sources_at(path: string) -> List<string> {
-    if is_dir(path) { return sources_under(path) }
-    if path.ends_with(".av") { [path] } else { [] }
+fn sources_at(root: string, path: string) -> List<string> {
+    let at = joined_path(root, path)
+    when {
+        left_out(path) || is_package(at) -> []
+        is_dir(at) -> sources_under(root, path)
+        path.ends_with(".av") -> [at]
+        _ -> []
+    }
 }
 
 /// What a line of `lines` opening with `word` names.
@@ -105,7 +114,10 @@ fn named(lines: List<string>, word: string) -> List<string> { [l.substring(word.
 export fn is_package(path: string) -> bool { is_file(joined_path(path, MANIFEST)) }
 
 /// Whether the package at `root` has a program: an entry its manifest names, or the one a package has unless told.
-export fn has_program(root: string) -> bool { manifest_word(root, "bin", "path") != null || exists(joined_path(root, "src/main.av")) }
+export fn has_program(root: string) -> bool {
+    manifest_word(root, "bin", "path") != null ||
+        exists(joined_path(root, joined_path(sources_on_disk(root), "main.av")))
+}
 
 /// What the manifest at `root` says of `key` in `section`; none where it says nothing.
 export fn manifest_word(root: string, section: string, key: string) -> string? {

@@ -239,11 +239,13 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
       echo "== $1"; shift; local s=0; "$HELD_BY" "$@" --time > "$HELD_AT/judged-${2##*/}" 2>&1 || s=$?; cat "$HELD_AT/judged-${2##*/}"
       [ $s = 0 ] || { [ $s = 1 ] && grep -q "^[0-9]* packages, .* refused" "$HELD_AT/judged-${2##*/}"; } || exit 1
     }
-    specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
+    # where the sources of a package stand: its src where it has one, else the package
+    sources() { if [ -d "packages/$1/src" ]; then echo "packages/$1/src"; else echo "packages/$1"; fi; }
+    specs() { find "$(sources "$1")" \( -name build -o -name vendor -o -name "[._]*" \) -prune -o -name "$2" -print | LC_ALL=C sort; }
     built packages/avra3 packages/avra3 link=whole
     # the longest of them goes on beside the rest: it reads nothing of packages/avra3, where a fn is added, and the two hold 4 GB. Whatever
     # fails, it is waited for: it writes the store its caller empties
-    trap wait EXIT; [ ! -d packages/std-avra/src ] || { ( judged check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
+    trap wait EXIT; [ ! -d packages/std-avra ] || { ( judged check-of-packages/std-avra check packages/std-avra ) > "$HELD_AT/checked" 2>&1 & checks=$!; }
     if [ -f "$FN_IN" ]; then
       cp -p "$FN_IN" "$HELD_AT/stood"; trap "cp -p \"\$HELD_AT/stood\" \"\$FN_IN\"; wait" EXIT
       printf "\nfn added_%s() -> int { called_%s() }\n\nfn called_%s() -> int { 0 }\n" "$HELD_WORD" "$HELD_WORD" "$HELD_WORD" >> "$FN_IN"
@@ -257,14 +259,14 @@ pooled_built() { # <compiler> <dir> <scratch> <word>
     judged check-of-packages/avra3 check packages/avra3
     [ -z "${checks:-}" ] || { wait "$checks"; s=$?; cat "$HELD_AT/checked"; [ $s = 0 ] || exit 1; }
     for p in std-avra std-engine wisp2; do
-      [ -d "packages/$p/src" ] || continue
+      [ -d "packages/$p" ] || continue
       s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
       built "$s" "$1/$s"
     done
     # THE C OF EACH STD PACKAGE THAT HAS SOME: a build keeps only what it links, and a check asks for none, so the first of a runner to need it
     # would compile it, half a minute for SQLite. One whose manifest names no `avra3` is judged by another compiler
     for p in packages/std-*; do
-      [ -d "$p/src/c" ] || [ -d "$p/vendor" ] || continue
+      [ -d "$(sources "${p#packages/}")/c" ] || [ -d "$p/vendor" ] || continue
       ! grep -qE "^by *= *\"avra3\"" "$p/avra.toml" || "$HELD_BY" --c-beside "$AVRA_STD" "@std.${p#packages/std-}" "$1/$p" || exit 1
     done' pooled_built "$TREE"
 }
