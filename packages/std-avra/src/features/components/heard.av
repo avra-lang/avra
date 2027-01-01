@@ -3,7 +3,8 @@
 //! and lowering then see a handler of every seat its event says; nothing else is made for it. A handler of a word its
 //! component says no event by is refused.
 use @std.engine.marks.{question, whole}
-use @std.syntax.{FN, NULLABLE, SyntaxFill, SyntaxHead, SyntaxMeant, SyntaxTree}
+use @std.syntax.{FN, NULLABLE, SyntaxFill, SyntaxHead, SyntaxMeant, SyntaxTree, SyntaxType}
+use aliases.{unaliased, unaliased_by}
 use avra.{
     AVRA,
     AvraHandler,
@@ -18,7 +19,7 @@ use avra.{
 use declarations.{AvraRefusal}
 use features.components.children.{instance_word, owner_of}
 use holes.{AvraHoleWanted, holes_parsed, placeholder}
-use features.components.voices.{event_misheard, event_undeclared}
+use features.components.voices.{event_always_held, event_misheard, event_undeclared}
 use imports.{ITSELF, refusal_at}
 use items.{AvraSourceFile, AvraSpan, AvraTypeMember, avra_span}
 use laws.{AvraFault, AvraTelling, law}
@@ -50,6 +51,51 @@ impl AvraDeclaredTypes {
             .Enum(_p, _v, _n) -> {},
         }
     }
+
+    /// The type the field `name` of the record `h` is written with; none where it has none.
+    @whole("asked for an event whose type is written by a name alone, and what that is stands in the layout")
+    fn field_written(h: SyntaxHead, name: string) -> SyntaxType? {
+        match self.laid.get(h) {
+            .Record(_p, fields, names, _d, _) -> fields.get(names.index_of(name))?.args()?.last(),
+            _ -> null,
+        }
+    }
+}
+
+impl AvraPackage {
+    /// How many seats the event `name` of the component `h` the file `file` reads hears; none where that is no event. One whose
+    /// type is written by a name is read through it, which is asked of the handlers of such a one alone.
+    fn event_hears(file: AvraSourceFile, h: SyntaxHead, name: string) -> int? { self.component_read(file, h)?.heard?.get(name) ?? self.event_named(file, h, name) }
+
+    /// It, where the event's type is written by a name: an alias of a fn type or of an absent one, or a type over a fn type.
+    @question
+    fn event_named(file: AvraSourceFile, h: SyntaxHead, name: string) -> int? {
+        let written? = self.declared_first(file, h, (l) -> l.field_written(h, name)) else { return null }
+        let held = self.aliases_read(file, written)
+        if held.head() != NULLABLE { return null }
+        let says? = held.args().first() else { return null }
+        let head? = says.head() else { return null }
+        let heard = if head == FN {
+            says
+        } else {
+            self.aliases_read(
+                file,
+                self.declared_first(file, head, (l) -> l.shapes.get(head)?.ty) ?? says,
+            )
+        }
+        if heard.head() == FN { heard.args().length - 1 } else { null }
+    }
+
+    /// The type `t` read through each alias the file `file` sees.
+    @whole("asked for an event whose type is written by a name alone, whose answer is how many seats it hears")
+    fn aliases_read(file: AvraSourceFile, t: SyntaxType) -> SyntaxType { unaliased_by(t, (h) -> self.declared_first(file, h, (l) -> l.aliases.get(h)?.ty)) }
+
+    /// What `get` reads of the nearest declarations of `h` the file `file` sees that it reads anything of.
+    fn declared_first(
+        file: AvraSourceFile,
+        h: SyntaxHead,
+        get: fn(AvraDeclaredTypes) -> SyntaxType?,
+    ) -> SyntaxType? { self.standings(file, h).find_map((at) -> get(self.declared_there(at, h))) }
 }
 
 /// A handler of `t` and what its component's event of its name says: its trail node, its event's name, its instance's
@@ -183,15 +229,49 @@ fn event_unsaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
     ]
 }
 
+/// The handler at `e` of `t` whose block would fill a field that holds a fn whether one is heard or not: no event, but a field like
+/// any other.
+@law(parse_avra_rule_id_handler)
+fn event_always(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let view = AvraHandler { tree: tree, at: e }
+    let trail? = view.trail() else { return [] }
+    let word? = view.event()?.name()?.first() else { return [] }
+    let owner? = instance_around(tree, e) else { return [] }
+    let head? = t.typed.type_at(owner).head() else { return [] }
+    let event? = t.seen.members_of(head, word).find((m) -> t.seen.heard_by(m)) else { return [] }
+    let fills? = t.seen.field_holds(event) else { return [] }
+    let held? = fills.head() else { return [] }
+    if held == NULLABLE { return [] }
+    let always = if held == FN { fills } else { t.seen.answered(held, (s) -> s.shape)?.ty ?? fills }
+    if always.head() != FN { return [] }
+    let hears = always.args().length - 1
+    let named = tree.nodes_in(trail.at).filter((c) -> tree.rule_of(c) == parse_avra_rule_id_seat)
+    let seats = if named.length == hears { named.map((c) -> tree.text_of(c)) } else { (0..hears).map((i) -> "a${i + 1}") }
+    [
+        AvraFault {
+            at: e,
+            voice: event_always_held(head.name(), word, fills, seats),
+            told: AvraTelling.Instead,
+        },
+    ]
+}
+
 impl AvraLayers {
     /// Whether a handler may fill the member `m`: its field holds a fn, there always or perhaps absent, or a type of the
     /// program's own that may stand for one.
     fn heard_by(m: AvraTypeMember) -> bool {
-        if m.method() { return false }
-        let held? = avra_answer(m.held_type()) else { return false }
+        let held? = self.field_holds(m) else { return false }
         let heard = if held.head() == NULLABLE { held.args().first() ?? held } else { held }
         let head? = heard.head() else { return true }
         head == FN || self.answered(head, (s) -> s.shape) != null
+    }
+
+    /// What the field `m` holds, read through each alias; none where `m` is a method.
+    fn field_holds(m: AvraTypeMember) -> SyntaxType? {
+        if m.method() { return null }
+        let held? = avra_answer(m.held_type()) else { return null }
+        unaliased(held, self)
     }
 }
 
@@ -205,7 +285,7 @@ impl AvraPackage {
     @question
     fn handlers_refused(file: AvraSourceFile) -> List<AvraRefusal> {
         let heads = (w: string) -> self.head_in(file, w)
-        let heard = (h: SyntaxHead, w: string) -> self.component_read(file, h)?.heard?.get(w)
+        let heard = (h: SyntaxHead, w: string) -> self.event_hears(file, h, w)
         mut out: List<AvraRefusal> = []
         for piece in self.pieces(file) {
             let t = piece.tree

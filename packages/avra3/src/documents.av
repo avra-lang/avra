@@ -353,6 +353,20 @@ export fn voice_json(v: AvraVoiceRow) -> Json {
             field("law", Json.Str(v.law)),
             field("help", Json.Str(v.help)),
             field("witness", Json.Str(v.witness.trim())),
+            field("line", Json.Bool(v.witness_line)),
+            field(
+                "files",
+                Json.Arr(
+                    witness_files(v, v.witness).map(
+                        (f) -> Json.Obj(
+                            [
+                                field("path", Json.Str(f.path)),
+                                field("text", Json.Str(f.text.trim())),
+                            ],
+                        ),
+                    ),
+                ),
+            ),
             field("rendering", Json.Str(v.golden)),
             field(
                 "mended",
@@ -382,37 +396,67 @@ export fn voices_told() -> List<string> {
     avra_voices().sorted_by((a, b) -> text_before(a.kind.word, b.kind.word)).flat_map(voice_told)
 }
 
-/// A kind of refusal: its law, how to answer it, a program that breaks it, and what the compiler says of that program.
+/// A kind of refusal: its law, how to answer it, what draws it and what the compiler says of that; or, where nothing is known to
+/// draw it, that none is, and no word of an answer nobody saw.
 export fn voice_told(v: AvraVoiceRow) -> List<string> {
-    [
-        "### ${v.kind.word}",
-        "",
-        v.law,
-        "",
-        v.help,
-        "",
-        "```avra",
-        v.witness.trim(),
-        "```",
-        "",
-        "```",
-        v.golden,
-        "```",
-        "",
-    ]
-        .concat(mended_told(v.mending()))
+    let head = ["### ${v.kind.word}", "", v.law, "", v.help, ""]
+    if v.witness.is_empty() { return head.concat(["Nothing a program or a line says is known to draw it.", ""]) }
+    head
+        .concat(witness_told(v, v.witness))
+        .concat(["```", v.golden, "```", ""])
+        .concat(mended_told(v, v.mending()))
         .concat(
             v.shapes.flat_map(
-                (s) -> [s.says, ""].concat(fenced(s.broken)).concat(mended_told(s.mended)),
+                (s) -> [s.says, ""]
+                    .concat(fenced(s.broken, PROGRAM))
+                    .concat(["Mended:", ""])
+                    .concat(fenced(s.mended, PROGRAM)),
             ),
         )
 }
 
-/// The program `text` as a page shows one.
-fn fenced(text: string) -> List<string> { ["```avra", text.trim(), "```", ""] }
+/// How a page marks a program, a line for a shell, and any other text.
+const PROGRAM: string = "avra"
 
-/// A breaking program's mended form `text`, as its page shows it; nothing where there is none.
-fn mended_told(text: string?) -> List<string> { if text == null { [] } else { ["Mended:", ""].concat(fenced(text!)) } }
+const SHELL: string = "sh"
+
+const TEXT: string = "text"
+
+/// `text` as a page shows what is written in `language`.
+fn fenced(text: string, language: string) -> List<string> { ["```${language}", text.trim(), "```", ""] }
+
+/// A file of a witness of more than one, and what it holds.
+type WitnessFile = { path: string, text: string }
+
+/// The files the row `v` stands on, `text` in its entry, by their paths in the package; none where the witness is one text alone.
+fn witness_files(v: AvraVoiceRow, text: string) -> List<WitnessFile> {
+    if v.witness_files.is_empty() { return [] }
+    [WitnessFile { path: v.witness_entry, text: text }].concat(
+        [WitnessFile { path: path, text: other } for path, other in v.witness_files],
+    )
+}
+
+/// The witness of `v` as its page shows it, `text` in its entry: a line, a program, or each of its files below its path.
+fn witness_told(v: AvraVoiceRow, text: string) -> List<string> {
+    let files = witness_files(v, text)
+    if files.is_empty() { return fenced(text, if v.witness_line { SHELL } else { PROGRAM }) }
+    files.flat_map(file_told)
+}
+
+/// A file of a witness below its path, or that it holds nothing.
+fn file_told(f: WitnessFile) -> List<string> {
+    if f.text.trim().is_empty() { return ["`${f.path}`, which is empty", ""] }
+    ["`${f.path}`:", ""].concat(
+        fenced(f.text, if f.path.ends_with(".av") { PROGRAM } else { TEXT }),
+    )
+}
+
+/// What mends the witness of `v`, `text`, as its page shows it; nothing where there is none.
+fn mended_told(v: AvraVoiceRow, text: string?) -> List<string> {
+    if text == null { return [] }
+    let entry = witness_files(v, text!).first()
+    ["Mended:", ""].concat(if entry == null { witness_told(v, text!) } else { file_told(entry!) })
+}
 
 /// What an address names, as JSON: a list of declarations, empty where it names nothing.
 export fn found_json(found: AvraDocsFound) -> string {

@@ -1,13 +1,13 @@
 // avra3 fmt: the words of its line, and what it does to files — tells one that differs, writes it, and never touches one
 // that does not parse.
 use commands.fmt.{fmt, fmt_asked_of}
-use fmt_voices.{FMT_NO_SOURCE, FMT_ONE_OF_TWO, FMT_VOICES, fmt_told}
+use fmt_voices.{FMT_ONE_OF_TWO, FMT_VOICES, fmt_told}
 use formatted.{FmtMode, FmtReport, formatted_at}
 use @std.cli.{cli, parse}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.io.{read_text}
-use @std.process.{exit}
+use @std.process.{cmd, exit, tool_at}
 use @std.avra.voices.{AvraVoiceRow}
 use @std.test.{case_dir, case_files, same, write_file, must}
 
@@ -86,18 +86,24 @@ fn rounds(dir: string, path: string) -> int {
     opened.get()
 }
 
-/// What the witness of the row `r` draws: its line, over a directory holding `one.av` alone.
-fn drawn(r: AvraVoiceRow) -> string {
-    let p = parse(fmt_app(), ["fmt"].concat(r.witness.split(" "))) catch e -> { return e.describe().message }
+/// What a line of a row draws, run over a directory of its own where each source is ragged: what stands before `avra fmt` by a
+/// shell there, and the rest here.
+fn drawn(line: string) -> string {
+    let parts = line.split("avra fmt ")
+    let dir = case_files({"one.av": RAGGED, "shut.av": RAGGED, "src/one.av": RAGGED})
+    by_sh(dir, "${parts[0]} true")
+    let p = parse(fmt_app(), ["fmt"].concat(parts[1].split(" "))) catch e -> { return e.describe().message }
     let ask = fmt_asked_of(p) catch why -> { return why }
-    over(
-        RAGGED,
-        (dir) -> formatted_in(dir, "${dir}/${ask.paths[0].of()}", ask.mode)
-            .refused
-            .join("; ")
-            .replace("${dir}/", ""),
-    )
+    let refused = formatted_in(dir, "${dir}/${ask.paths[0].of()}", ask.mode).refused
+    by_sh(dir, "chmod u+w .")
+    refused.join("; ").replace("${dir}/", "")
 }
+
+/// `line` run by a shell in `dir`.
+fn by_sh(dir: string, line: string) { let _ = must(cmd(tool_at("sh", "/bin/sh"), ["-c", "cd '${dir}' && ${line}"]).run()) }
+
+/// The laws of a format line a line is known to draw.
+fn lines_known() -> List<AvraVoiceRow> { FMT_VOICES.filter(it.witness_line) }
 
 spec "avra3 fmt words" {
     then "paths, and one of what to do with them" {
@@ -109,6 +115,13 @@ spec "avra3 fmt words" {
     then "telling and writing at once is refused" {
         same(answer(["a", "--check", "--write"]), "refused ${fmt_told(FMT_ONE_OF_TWO, "")}")
     }
+}
+
+/// The path each row's golden tells of.
+const PATHS: Map<string, string> = {
+    "fmt.no_source": "nowhere",
+    "fmt.unwritten": "shut.av",
+    "fmt.unkept": "one.av",
 }
 
 spec "avra3 fmt over files" {
@@ -175,15 +188,18 @@ spec "avra3 fmt over files" {
     }
     then "each refusal of its own is a row, told as its golden says" {
         same(
-            [r.kind.word for r in FMT_VOICES if fmt_told(r, r.witness.split(" ")[0]) != r.golden]
+            [r.kind.word for r in FMT_VOICES if fmt_told(r, PATHS.get(r.kind.word) ?? "") != r.golden]
                 .join(", "),
             "",
         )
     }
-    then "the witness of a line's refusal draws it, and nothing else" {
+    then "the witness of one draws it and nothing else, and its mending draws nothing" {
         same(
-            [drawn(r) for r in [FMT_ONE_OF_TWO, FMT_NO_SOURCE]].join("\n"),
-            [FMT_ONE_OF_TWO.golden, FMT_NO_SOURCE.golden].join("\n"),
+            lines_known().map((r) -> "${drawn(r.witness)}|${drawn(r.mended!)}").join("\n"),
+            lines_known().map((r) -> "${r.golden}|").join("\n"),
         )
+    }
+    then "one alone is known by no line" {
+        same(FMT_VOICES.filter((r) -> !r.witness_line).map(it.kind.word).join(", "), "fmt.unkept")
     }
 }
