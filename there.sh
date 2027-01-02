@@ -1642,14 +1642,14 @@ COMPILER_SOURCES_OLD="packages/avra3/ packages/std-avra/ packages/std-c/ package
 # another source generation or another binary is another unit shape, so a package cache written by one is not the other's.
 # <lane>'s compiler identity.
 compiler_id() {
+  local src=; if [ ! -f "$LANES/$1/.warm-list" ]; then :
+  elif [ -f "$LANES/$1/tools/compiler-sources.sh" ]; then
+    src=$(cd "$LANES/$1" && sh tools/compiler-sources.sh filter-warm . < .warm-list) || return 2
+  else
+    src=$(awk -v pre="$COMPILER_SOURCES_OLD" 'BEGIN { n = split(pre, a, " "); for (i = 1; i <= n; i++) p[a[i]] = 1 } { q = $0; sub(/^[^ ]* /, "", q); for (k in p) if (index(q, k) == 1) { print; next } }' "$LANES/$1/.warm-list")
+  fi
   {
-    if [ -f "$LANES/$1/tools/compiler-sources.sh" ]; then
-      [ ! -f "$LANES/$1/.warm-list" ] ||
-        (cd "$LANES/$1" && sh tools/compiler-sources.sh filter-warm . < .warm-list | sed 's/^/src /')
-    else
-      [ ! -f "$LANES/$1/.warm-list" ] ||
-        awk -v pre="$COMPILER_SOURCES_OLD" 'BEGIN { n = split(pre, a, " "); for (i = 1; i <= n; i++) p[a[i]] = 1 } { q = $0; sub(/^[^ ]* /, "", q); for (k in p) if (index(q, k) == 1) { print "src " $0; next } }' "$LANES/$1/.warm-list"
-    fi
+    [ -z "$src" ] || sed 's/^/src /' <<< "$src"
     for d in "$LANES/$1/.warm-bin" "$TRUNKS"/*; do
       [ -d "$d" ] && [ ! -e "$d.base" ] || continue
       for c in avra avra3; do
@@ -2181,7 +2181,7 @@ case $1 in
     case ${8:-} in own:beside-*) begun_beside "$o" "$2" ;; own:line-*) begun_line "$o" "$2" ;; esac
     for k in "$W/own" "$W/caught"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
     stale_stores
-    caches_by "$2" "$(compiler_id "$2")" "$o"
+    id=$(compiler_id "$2" 2> "$r/err") || { cat "$r/err" >&2; echo 2 > "$r/status"; exit 2; }; caches_by "$2" "$id" "$o"
     if lays_tree; then at=$TREE; else at=$LANES/$2; fi
     cat > "$r/begin" <<B
 [ ! -f "$r/stopped" ] || exit 143; unset WARM_OVER
@@ -2208,7 +2208,7 @@ B
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
-    trunk_awaited "$4" "$(cut -d' ' -f4 "$W/live/$2")"; cmp -s "$(given "$4")" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
+    trunk_awaited "$4" "$(cut -d' ' -f4 "$W/live/$2")"; cmp -s "$(given "$4")" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; id=$(compiler_id "$4") && caches_by "$4" "$id" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
     given_said > "$r/err"; [ "$3" = share ] || jobs_ended all
     free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; jobs_ended; own_lacking "$2"; done & looks=$!
     OWN_TMP=$TEMP/$2; mkdir -p "$OWN_TMP/$SHARED_TMP"; chmod 1777 "$OWN_TMP"; mkdir -p -m 700 "/tmp/$SHARED_TMP"
