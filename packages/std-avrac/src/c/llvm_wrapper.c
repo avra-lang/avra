@@ -519,20 +519,16 @@ int64_t avra_llvm_emit_modes(void) {
         (avra_llvm_inlines_runtime() << 3);
 }
 
-// THE C AN OBJECT IS WRITTEN BY, as it stood when it was compiled: this file and its header, and, as text of its
-// own, how values lie. A dependency rule names an embedded file, so an edit of one compiles this again.
+// THE C AN OBJECT IS WRITTEN BY, as it stood when it was compiled: this file and its header. A dependency rule names an
+// embedded file, so an edit of one compiles this again.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
 static const unsigned char emitting_c[] = {
 #embed "llvm_wrapper.c"
     ,
 #embed "llvm_wrapper.h"
-}, layouts[] = {
-#embed "../../../../runtime/avra_box.h"
-    , 0
 };
 #pragma clang diagnostic pop
-const void* avra_llvm_layouts(void) { return layouts; }
 
 // `h` and the `len` octets at `p` as one number, eight octets a step.
 static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {

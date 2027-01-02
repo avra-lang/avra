@@ -7,7 +7,7 @@ deadline read around it stands still. Two doors reach C, and both are
 read:
 
   - C the runtime and the packages own (`runtime/*.c`,
-    `runtime/host/*.c`, `packages/*/src/c/*.c`): a call of a BLOCKING
+    `runtime/host/*.c`, `packages/*/c/*.c`, under its `src/` or not): a call of a BLOCKING
     name;
   - an `extern fn` an `.av` file declares with a BLOCKING name: Avra
     calls the library straight, so no C of ours stands between to hold.
@@ -190,7 +190,7 @@ def main():
         print(f"clock-holds: {n} of the keeper's own cases hold")
         return 0
     sources = sorted(glob.glob("runtime/*.c") + glob.glob("runtime/host/*.c")
-                      + glob.glob("packages/*/src/c/*.c"))
+                      + glob.glob("packages/*/src/c/*.c") + glob.glob("packages/*/c/*.c"))
     declaring = avsrc.av_files(["packages"])
     vendored = sorted(glob.glob("packages/*/vendor/**/*.c", recursive=True))
     found, calls, externs, holders = [], 0, 0, set()

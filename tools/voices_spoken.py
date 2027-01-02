@@ -18,7 +18,7 @@ if not registered:
     print("voices-spoken: docs/DIAGNOSTICS.md names no kind — nothing to compare against")
     sys.exit(1)
 spoken = {}
-files = avsrc.av_files(['packages/*/src'])
+files = avsrc.av_files(['packages'])
 for f in files:
     text = open(f).read()
     for m in CALL.finditer(text):

@@ -75,7 +75,7 @@ def by_id_calls(path, text):
 
 def by_id_writers():
     found, read = [], 0
-    for path in avsrc.av_files(["packages/*/src"], tests=True):
+    for path in avsrc.av_files(["packages"], tests=True):
         read += 1
         found.extend(f"{path}: {w}" for w in by_id_calls(path, open(path, encoding="utf-8").read()))
     return found, read
@@ -93,7 +93,7 @@ def climbs():
     for path in avsrc.av_files(["packages/std-relation/src"], tests=True):
         read += 1
         text = open(path, encoding="utf-8").read()
-        found.extend(f"{path}: {w}" for w in outside(text, "/src/engine/" in path, "/tests/" in path))
+        found.extend(f"{path}: {w}" for w in outside(text, "/engine/" in path, "/tests/" in path))
     return found, read
 
 

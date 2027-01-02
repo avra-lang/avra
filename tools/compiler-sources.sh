@@ -35,13 +35,13 @@ compiler_sources_files() { # <path, relative to the root> ...
         -o -path runtime/kept -o -path runtime/build \) -prune -o \( -type f -o -type l \) -print | compiler_sources_left_in
 }
 
-# The sources of each package, its tests left out: what its src holds where that holds a file, else what the package does, but for what is
+# The sources of each package, its tests left out: what its src holds where that holds code, else what the package does, but for what is
 # of a package inside it, its own build and vendor, and a name that begins with a dot or an underscore.
 compiler_sources_read_av() { # <package dir, relative to cwd> ...
     LC_ALL=C perl -MFile::Find -e '
         for my $package (@ARGV) {
             my $held = 0;
-            find({ wanted => sub { $held = 1 if -f $_ }, no_chdir => 1 }, "$package/src") if -d "$package/src";
+            find({ wanted => sub { -d $_ ? $File::Find::prune = m{/(?:build|[.][^/]*)\z} : ($held ||= m{[.](?:av|c)\z}) }, no_chdir => 1 }, "$package/src") if -d "$package/src";
             my $root = $held ? "$package/src" : $package;
             find({ no_chdir => 1, wanted => sub {
                 my ($at, $name) = ($_, m{([^/]*)\z});
