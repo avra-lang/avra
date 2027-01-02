@@ -3,7 +3,11 @@
 //! ten landings alone would let a rise too small to see pass for ever, one after another.
 //!
 //! A `Cost:` LINE BEGINS IT ANEW: what landed before the landing whose line let the row rise holds nobody after it.
+//!
+//! FEWER LINES ARE NO DEARER: a compiler that lost lines and holds as much as one that stood reads more for each line, so what that one
+//! read is said over the fewer lines first. One that has more lines is held to the reading as it is.
 use @std.io.{env}
+use @std.json.codec.{json}
 use measure.kept.{MeasureBook, MeasureKept}
 use measure.reading.{MeasureAmount, MeasureOf}
 use runs.ceiling.{ceiling_program, ceiling_row}
@@ -13,11 +17,20 @@ use runs.edit.{WispEdit}
 /// How many landings back a reading holds the next one.
 export const STOOD_LANDINGS: int = 10
 
-/// Where the run that builds the compiler from nothing is told the lowest that stood, in a book's own words.
+/// Where the run that builds the compiler from nothing is told what stood.
 export const STOOD_SAID: string = "WISP2_LOWEST"
 
-/// What one landing came to: what its row read, none where nobody kept that, and whether a line of its own let the row rise.
-export type WispStood = { read: MeasureAmount?, accepted: bool }
+/// What one landing came to: what its row read, none where nobody kept that, whether a line of its own let the row rise, and how many lines
+/// its compiler had, none where what it held in all was not kept.
+export type WispStood = { read: MeasureAmount?, accepted: bool, lines: int? = null }
+
+/// What a compiler of `lines` that stood read for each 1,000 of them.
+@json
+export type WispStoodAt = { read: MeasureAmount, lines: int? }
+
+/// What the landings read that hold the next one.
+@json
+export type WispStoodAll = { stood: List<WispStoodAt> }
 
 /// The row, as a line names it.
 export fn stood_row() -> string { ceiling_row(MeasureOf.HeldLineCeiling.word(), WispEdit.First.word()) }
@@ -25,31 +38,54 @@ export fn stood_row() -> string { ceiling_row(MeasureOf.HeldLineCeiling.word(), 
 impl WispStood {
     /// What a landing that kept `rows` and brought the lines `costs` came to.
     static fn of(rows: List<WispRow>, costs: List<WispCost>) -> WispStood {
+        let read = rows.find(it.row == stood_row())?.amount
+        let whole = rows.find(
+            it.row == ceiling_row(MeasureOf.HeldCeiling.word(), WispEdit.First.word()),
+        )?.amount
         WispStood {
-            read: rows.find(it.row == stood_row())?.amount,
+            read: read,
             accepted: costs.any(it.row == stood_row()),
+            lines: if whole == null || read ?? 0 <= 0 { null } else { whole! * 1000 / read! },
         }
     }
 }
 
-/// The least that the landings `before`, the newest first, read: of the last ten, and of none before the last whose line let it
-/// rise. It stands as a book says it; an empty one where none of them kept a reading.
-export fn lowest_stood(before: List<WispStood>) -> MeasureBook {
-    let last = before.take(STOOD_LANDINGS)
-    let begins = last.find_index((s) -> s.accepted)
-    let since = if begins == null { last } else { last.take(begins! + 1) }
-    let least? = [s.read! for s in since if s.read != null].min() else { return MeasureBook { kept: [] } }
-    MeasureBook {
-        kept: [
-            MeasureKept {
-                measure: MeasureOf.HeldLineCeiling.word(),
-                program: ceiling_program(.First),
-                after: WispEdit.First.word(),
-                amount: least,
-            },
-        ],
+impl WispStoodAt {
+    /// What one of `lines` would read that held as much, where it has fewer; else what this read.
+    fn over(lines: int?) -> MeasureAmount { if lines ?? 0 <= 0 || self.lines ?? 0 <= lines! { self.read } else { self.read * self.lines! / lines! } }
+}
+
+impl WispStoodAll {
+    /// The least a compiler of `lines` is held to by them, as a book says it; an empty one where there are none.
+    fn book(lines: int?) -> MeasureBook {
+        let least? = self.stood.map(it.over(lines)).min() else { return MeasureBook { kept: [] } }
+        MeasureBook {
+            kept: [
+                MeasureKept {
+                    measure: MeasureOf.HeldLineCeiling.word(),
+                    program: ceiling_program(.First),
+                    after: WispEdit.First.word(),
+                    amount: least,
+                },
+            ],
+        }
     }
 }
 
-/// What this run was told of it; an empty book where it was told nothing.
-export fn stood_told() -> Result<MeasureBook, string> { MeasureBook.told(env(STOOD_SAID) ?? "", STOOD_SAID) }
+/// What holds the next of what the landings `before`, the newest first, read: of the last ten, and of none before the last whose line let it
+/// rise.
+export fn stood_since(before: List<WispStood>) -> WispStoodAll {
+    let last = before.take(STOOD_LANDINGS)
+    let begins = last.find_index((s) -> s.accepted)
+    let since = if begins == null { last } else { last.take(begins! + 1) }
+    WispStoodAll { stood: [WispStoodAt { read: s.read!, lines: s.lines } for s in since if s.read != null] }
+}
+
+/// What this run was told of them; none where it was told nothing.
+export fn stood_told() -> Result<WispStoodAll, string> {
+    let said? = env(STOOD_SAID) else { return .Ok(WispStoodAll { stood: [] }) }
+    match WispStoodAll.from_json_text(said) {
+        .Ok(all) -> .Ok(all),
+        .Err(e) -> .Err("${STOOD_SAID} does not read: ${e.describe().message}"),
+    }
+}
