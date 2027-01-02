@@ -30,7 +30,7 @@ twice=$(cut -f1 "$root/tools/laws/ruled.tsv" | sort | uniq -d | tr "\n" " ")
 
 # how the refusals told in the files `$3` and `$4` say the law `$1`, owed at the place `$2` where that is not `-`
 owned() {
-    awk -F'\t' -v law="$1" -v place="${2#src/}" '
+    awk -F'\t' -v law="$1" -v place="$2" '
         FILENAME == ARGV[1] { if ($1 == law) says[$2] = 1; next }
         !match($0, /:[0-9]+:[0-9]+: /) { next }
         {
@@ -58,7 +58,7 @@ placed() {
 lacking() {
     case $2 in *bad_path*|*w_use_not*|*not_a_dependency*|*unscoped_dependency*) return ;; esac
     sed -n 's/.*path = "\([^"]*\)".*/\1/p' "$1/avra.toml" | while read -r p; do
-        case $p in src/*|*.av) continue ;; /*) d=$p ;; *) d=$1/$p ;; esac
+        case $p in *.av) continue ;; /*) d=$p ;; *) d=$1/$p ;; esac
         [ -d "$d" ] || { echo "$p"; break; }
     done
 }
@@ -82,7 +82,7 @@ judge() {
         grep -q '^trap names' "$from/refuses.expected" && owes=traps
         law=$(printf '%s\n' "$first" | sed -n 's/^[a-z]*\[\([^]]*\)\].*/\1/p')
         place=$(sed -n 's/.*\[<case>\/\(.*:[0-9]*\):[0-9]*\].*/\1/p' "$from/refuses.expected" | head -1)
-        [ -n "$place" ] && cat "$at/check" "$at/build" | grep -qF "${place#src/}:" && here=here
+        [ -n "$place" ] && cat "$at/check" "$at/build" | grep -qF "$place:" && here=here
     else
         owes=prints
     fi

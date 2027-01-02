@@ -1,88 +1,26 @@
-// Where a package's sources stand: `src` where that holds code, else the package's own directory, read the same by an engine
-// and off the disk; and which paths of it are no source.
-use @std.engine.engine.{Engine, engine}
-use @std.engine.files.{EnginePlace}
-use @std.engine.marks.{definitions, question}
-use @std.engine.sources.{in_sources, is_source, left_out, sources_dir, sources_on_disk}
-use @std.engine.store.{EngineMemoryStore, memory_store}
-use @std.io.{make_dirs, write_text}
-use @std.test.{case_files, must, same}
-use @std.text.{text_before}
-
-/// Where the sources of a package laid as `files`, and the empty directory `hollow` where one is named, stand: asked of an
-/// engine, then read off the disk.
-fn stand(files: Map<string, string>, hollow: string = "") -> string {
-    let root = case_files(files)
-    if hollow != "" { must(make_dirs("${root}/${hollow}")) }
-    ctx engine = Engine.opened(memory_store(), definitions())
-    ctx.engine.place("p", root)
-    let at = EnginePlace.Package("p").at("")
-    "`${sources_dir(at)}` `${sources_on_disk(root)}` ${in_sources(at, "c/a.c")}"
-}
-
-/// A question that asks where the sources of the package `name` stand, and how long the word is.
-@question
-fn asks_where(name: string) -> int { sources_dir(EnginePlace.Package(name).at("")).length }
-
-/// What `asks_where` answers of the package at `root`, asked by a new engine over `store`; then what was worked out for it.
-fn asked_anew(store: EngineMemoryStore, root: string) -> string {
-    ctx engine = Engine.opened(store, definitions())
-    ctx.engine.place("p", root)
-    let n = asks_where("p")
-    "${n}: ${ctx.engine.worked().map((q) -> q.split(":").last() ?? q).filter(it == "asks_where" || it == "sources_dir").sorted_by(text_before).join(" ")}"
-}
-
-spec "sources — where they stand" {
-    then "a `src` holding code at any depth is where they stand" {
-        let direct = stand({"avra.toml": "", "src/a.av": ""})
-        same(
-            "${direct} | ${stand({"avra.toml": "", "src/c/a.c": ""})}",
-            "`src` `src` src/c/a.c | `src` `src` src/c/a.c",
-        )
-    }
-    then "a `src` holding one file of C, and no other, is where they stand" {
-        same(stand({"avra.toml": "", "a.av": "", "src/a.c": ""}), "`src` `src` src/c/a.c")
-    }
-    then "with no `src` they stand where the package lies" { same(stand({"avra.toml": "", "a.av": ""}), "`` `` c/a.c") }
-    then "a `src` holding empty directories alone is none" { same(stand({"avra.toml": "", "a.av": ""}, "src/tests/inner"), "`` `` c/a.c") }
-    then "a `src` holding a README, or only what builds left there, is none" {
-        let left = {
-            "avra.toml": "",
-            "a.av": "",
-            "src/main": "",
-            "src/tests/hello/build/gen.av": "",
-            "src/.kept/a.c": "",
-        }
-        let told = {"avra.toml": "", "a.av": "", "src/README.md": ""}
-        same("${stand(left)} | ${stand(told)}", "`` `` c/a.c | `` `` c/a.c")
-    }
-    then "a package lying nowhere has them in `src`" {
-        ctx engine = Engine.opened(memory_store(), definitions())
-        same(sources_dir(EnginePlace.Package("gone").at("")), "src")
-    }
-    then "a file added works out again where they stand, and nothing that asked it" {
-        let root = case_files({"avra.toml": "", "src/a.av": ""})
-        let store = memory_store()
-        let was = asked_anew(store, root)
-        must(write_text("${root}/src/b.av", ""))
-        same("${was} | ${asked_anew(store, root)}", "3: asks_where sources_dir | 3: sources_dir")
-    }
-}
+// Which files of a package's directory are its sources, by their paths alone.
+use @std.engine.sources.{among_sources, is_source, left_out}
+use @std.test.{same}
 
 spec "sources — what is none" {
     then "a package's own `build` and `vendor`, and a name beginning with `.` or `_` anywhere" {
         let out = ["build/a.av", "vendor/x/a.av", ".kept/a.av", "a/_b/c.av", "_a.av"]
-        let held = ["build.av", "a/build/b.av", "a/vendor/b.av", "a_b/c_.av"]
+        let held = ["", "build.av", "a/build/b.av", "a/vendor/b.av", "a_b/c_.av"]
         same(
             "${out.filter((p) -> !left_out(p)).join(" ")} | ${held.filter(left_out).join(" ")}",
             " | ",
         )
     }
-    then "a source is an `.av` file in the directory they stand in" {
-        let paths = ["a.av", "src/a.av", "srcs/a.av", "src/a.md", "src/_a.av"]
+    then "a source is an `.av` file where the package lies or below, a directory `src` like any other" {
+        let paths = ["a.av", "src/a.av", "b/c/a.av", "src/a.md", "src/_a.av"]
+        same(paths.filter(is_source).join(" "), "a.av src/a.av b/c/a.av")
+    }
+    then "those among a package's files are none of a package inside it" {
         same(
-            "${paths.filter((p) -> is_source(p, "src")).join(" ")} | ${paths.filter((p) -> is_source(p, "")).join(" ")}",
-            "src/a.av | a.av src/a.av srcs/a.av",
+            among_sources(
+                ["avra.toml", "a.av", "src/b.av", "in/avra.toml", "in/c.av", "build/d.av"],
+            ).join(" "),
+            "avra.toml a.av src/b.av",
         )
     }
 }

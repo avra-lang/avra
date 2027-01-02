@@ -1,10 +1,9 @@
-// A package with no `src` is read from where it lies: each `.av` file at any depth, but none of another package inside it, none
+// A package is read from where it lies: each `.av` file at any depth, but none of another package inside it, none
 // below a name beginning with `.` or `_`, and none below its own `build` or `vendor`.
 use @std.engine.engine.{Engine, engine}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
-use @std.io.{make_dirs}
-use @std.test.{case_files, must, same}
+use @std.test.{case_files, same}
 use homes.{PRELUDE}
 use package.{AvraPackage, AvraPart}
 
@@ -17,18 +16,15 @@ fn said_laid(files: Map<string, string>, read: fn(AvraPackage) -> string) -> str
     read(AvraPackage.lying_at("p", root))
 }
 
-/// The library's listing of `p`: its root, then its paths.
-fn library(p: AvraPackage) -> string {
-    let s = p.listing(AvraPart.Package)
-    "${s.root}: ${s.paths.join(" ")}"
-}
+/// The library's listing of `p`.
+fn library(p: AvraPackage) -> string { p.listing(AvraPart.Package).paths.join(" ") }
 
 /// The program at `main.av` beside the files `files`, and everything a check of it refuses.
 fn refused_laid(files: Map<string, string>) -> string {
     said_laid({..files, "avra.toml": NAMED}, (p) -> p.checked().map(it.voice.said).join(" / "))
 }
 
-spec "bare — a package with no `src`" {
+spec "a package's sources" {
     then "its sources are every `.av` file where it lies, at any depth, in byte order" {
         same(
             said_laid(
@@ -43,7 +39,7 @@ spec "bare — a package with no `src`" {
                 },
                 library,
             ),
-            ": a.av b.av inner/build/d.av inner/c.av",
+            "a.av b.av inner/build/d.av inner/c.av",
         )
     }
     then "none is of a package inside it, below a name beginning with `.` or `_`, or below its own `build` or `vendor`" {
@@ -63,20 +59,11 @@ spec "bare — a package with no `src`" {
                 },
                 library,
             ),
-            ": a.av",
+            "a.av",
         )
     }
-    then "one with a `src` is read from it alone, and a source loose beside it is none of its own" {
-        same(
-            said_laid({"avra.toml": NAMED, "src/a.av": "", "loose.av": ""}, library),
-            "src: src/a.av",
-        )
-    }
-    then "a `src` left empty, or holding empty directories alone, is none" {
-        let root = case_files({"avra.toml": NAMED, "a.av": ""})
-        must(make_dirs("${root}/src/tests"))
-        ctx engine = Engine.opened(memory_store(), definitions())
-        same(library(AvraPackage.lying_at("p", root)), ": a.av")
+    then "a directory `src` is a module like any other" {
+        same(said_laid({"avra.toml": NAMED, "a.av": "", "src/b.av": ""}, library), "a.av src/b.av")
     }
     then "the prelude's verbs are no module of it" {
         let root = case_files({"avra.toml": "", "prelude.av": "", "verbs/List.av": ""})
@@ -98,10 +85,11 @@ spec "bare — a package with no `src`" {
             "main.av [] 0",
         )
     }
-    then "a statement in a module file of it is refused, as in one with a `src`" {
-        let bare = refused_laid({"main.av": "let _ = 1\n", "a.av": "let _ = 2\n"})
-        let held = refused_laid({"src/main.av": "let _ = 1\n", "src/a.av": "let _ = 2\n"})
-        same("${bare.is_empty()} ${bare == held.replace("src/main.av", "main.av")}", "false true")
+    then "a statement in a module file of it is refused" {
+        same(
+            "${refused_laid({"main.av": "let _ = 1\n", "a.av": "let _ = 2\n"}).is_empty()}",
+            "false",
+        )
     }
     then "a `use` of a module in `build` or `vendor` is told why there is none" {
         same(
@@ -148,6 +136,30 @@ spec "bare — a package with no `src`" {
                 (p) -> p.tests().map((t) -> "${t.package.name}:${t.path}").join(" "),
             ),
             "p:tests/a_spec.av inner:main.av",
+        )
+    }
+}
+
+spec "a package whose files lie in its `src`" {
+    then "is refused by that one law, whatever else of it that breaks, and none of it is read" {
+        let files = {
+            "src/main.av": "use lib.{two}\n\nlet n: int = two()\n",
+            "src/lib.av": "export fn two() -> string { 2 }\n",
+            "src/tests/a_spec.av": "",
+        }
+        same(
+            "${refused_laid(files)} | ${said_laid({..files, "avra.toml": NAMED}, library)}",
+            "a package's files go in the folder of its `avra.toml`, and this one's are in `src/` | ",
+        )
+    }
+    then "is not one that holds a file beside its manifest, nor one whose `src` holds directories alone" {
+        let with_one = said_laid(
+            {"avra.toml": NAMED, "a.av": "", "src/main.av": ""},
+            (p) -> "${p.in_src()}",
+        )
+        same(
+            "${with_one} ${said_laid({"avra.toml": NAMED, "src/deep/a.av": ""}, (p) -> "${p.in_src()}")}",
+            "false false",
         )
     }
 }

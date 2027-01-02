@@ -1,0 +1,179 @@
+// A package whose files lie in `src/`: the refusal says one command, and that command, run as it is said, mends the package.
+use tested.{standing}
+use std_root.{STD_ROOT}
+use @std.process.{Outcome, cmd, inherited, tool_at}
+use @std.io.{list_dir, read_text}
+use @std.path.{joined_path}
+use @std.test.{all_of, case_dir, must, same, write_file}
+
+let _ = standing()
+
+/// What the standing compiler ends with on `verb` in the package at `root`.
+fn asked(verb: string, root: string) -> Outcome {
+    let own = tool_at("avra3", standing().compiler)
+    must(
+        (cmd(own, [verb, root]) with { env: inherited().with_var(STD_ROOT, standing().std) })
+            .outcome(),
+    )
+}
+
+/// The command the refusal in `said` names, between its backquotes: empty where it names none.
+fn command_in(said: string) -> string { (said.split("in that folder: `").get(1) ?? "").split("`").first() ?? "" }
+
+/// What `verb` says of the package at `root`: each line that refuses, from its kind on, and how it ended.
+fn refused_by(verb: string, root: string) -> string {
+    let o = asked(verb, root)
+    let said = [l for l in "${o.out.stdout}\n${o.out.stderr}".split("\n") if l.contains("error[")]
+    "${said.map((l) -> "error[${l.split("error[").get(1) ?? ""}").join(" and ")}${if o.exit is .Clean { ", and ended well" } else { "" }}"
+}
+
+/// The one line that refuses a package in `src/`.
+const REFUSED: string = "error[manifest.in_src]: a package's files go in the folder of its `avra.toml`, and this one's are in `src/`"
+
+/// The package `files` laid in a directory of its own, `name`, of the case: where it lies.
+fn laid_as(name: string, files: Map<string, string>) -> string {
+    let root = "${case_dir()}/${name}"
+    for path, text in files { write_file("${root}/${path}", text) }
+    root
+}
+
+/// The command `line` run in the directory `root` by the shell.
+fn run_in(root: string, line: string) -> Outcome {
+    must(
+        (cmd(tool_at("sh", "/bin/sh"), ["-c", line]) with { cwd: root, env: inherited() }).outcome(),
+    )
+}
+
+/// What the compiler says of the package at `root`, checked.
+fn checked(root: string) -> string {
+    let o = asked("check", root)
+    "${o.out.stdout}${o.out.stderr}"
+}
+
+/// What the program at `root` prints, or why it does not.
+fn printed(root: string) -> string {
+    let o = asked("run", root)
+    "${o.out.stdout.trim()}${if o.exit is .Clean { "" } else { o.out.stderr }}"
+}
+
+/// What stands directly in the directory `dir` of `root`, but for what a build makes; none where no such directory stands.
+fn standing_in(root: string, dir: string = "") -> string {
+    (list_dir(joined_path(root, dir)) catch ["none"])
+        .filter((n) -> n != "build" && n != ".avra-cache")
+        .join(" ")
+}
+
+const NAMED: string = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n"
+
+/// One whose program is named by its path there.
+const PROGRAM_NAMED: string = "${NAMED}\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
+
+/// A package of one program over one module, all of it in `src/`, its manifest `manifest`.
+fn old(manifest: string) -> Map<string, string> {
+    {
+        "avra.toml": manifest,
+        "src/main.av": "use told.{word}\nprintln(word())\n",
+        "src/told.av": "export fn word() -> string { \"hello\" }\n",
+    }
+}
+
+spec "a package whose files lie in `src/`" {
+    then "is moved whole by the one command its refusal says, and the paths its manifest names with it" {
+        let moved = (name: string, manifest: string) -> {
+            let root = laid_as(name, old(manifest))
+            let ran = run_in(root, command_in(checked(root)))
+            "${printed(root)}: ${standing_in(root)}${ran.out.stderr}"
+        }
+        same(
+            "${moved("one", NAMED)}; ${moved("two", PROGRAM_NAMED)}",
+            "hello: avra.toml main.av told.av; hello: avra.toml main.av told.av",
+        )
+    }
+    then "has nothing moved or written over where a name stands in both, and is told which" {
+        let root = laid_as(
+            "one",
+            {..old(PROGRAM_NAMED), "notes.md": "the package's", "src/notes.md": "the sources'"},
+        )
+        let said = checked(root)
+        all_of(
+            [
+                same(command_in(said), ""),
+                same(
+                    "${said.contains("first rename one of each pair, because moving would overwrite the other: `notes.md` and `src/notes.md`")}",
+                    "true",
+                ),
+                same(standing_in(root, "src"), "main.av notes.md told.av"),
+            ],
+        )
+    }
+    then "keeps both of a name that comes to stand in both after its command was said" {
+        let root = laid_as("one", old(PROGRAM_NAMED))
+        let line = command_in(checked(root))
+        write_file("${root}/told.av", "mine\n")
+        let _ran = run_in(root, line)
+        same(
+            "${read_text("${root}/told.av") catch "none"}${read_text("${root}/src/told.av") catch "none"}",
+            "mine\nexport fn word() -> string { \"hello\" }\n",
+        )
+    }
+    then "is moved though a file that is no code, or a hidden one, stands among its own: the one goes along, the other stays" {
+        let root = laid_as(
+            "one",
+            {
+                ..old(PROGRAM_NAMED),
+                "src/notes.md": "n",
+                "src/data/a b.json": "{}",
+                "src/.DS_Store": "d",
+                ".DS_Store": "d",
+            },
+        )
+        let ran = run_in(root, command_in(checked(root)))
+        same(
+            "${printed(root)}: ${standing_in(root)}; ${standing_in(root, "data")}; ${standing_in(root, "src")}; ${ran.exit is .Clean}",
+            "hello: .DS_Store avra.toml data main.av notes.md src told.av; a b.json; .DS_Store; true",
+        )
+    }
+    then "is moved whole by the same command again, wherever the first run was cut short" {
+        let line = command_in(checked(laid_as("whole", old(PROGRAM_NAMED))))
+        let steps = [
+            "sed 's|\"src/|\"|g' avra.toml > avra.toml.new",
+            "sed 's|\"src/|\"|g' avra.toml > avra.toml.new && mv avra.toml.new avra.toml",
+            "sed 's|\"src/|\"|g' avra.toml > avra.toml.new && mv avra.toml.new avra.toml && mv -n src/main.av .",
+            "sed 's|\"src/|\"|g' avra.toml > avra.toml.new && mv avra.toml.new avra.toml && mv -n src/* .",
+        ]
+        let after = steps.map(
+            (cut) -> {
+                let root = laid_as("cut${cut.length}", old(PROGRAM_NAMED))
+                let _cut = run_in(root, cut)
+                let _again = run_in(root, line)
+                "${printed(root)}: ${standing_in(root)}"
+            },
+        )
+        same(after.distinct().join("; "), "hello: avra.toml main.av told.av")
+    }
+    then "is refused once and by nothing else, whatever is asked of it" {
+        let root = laid_as(
+            "one",
+            {
+                ..old(PROGRAM_NAMED),
+                "src/tests/told_spec.av": "use told.{word}\nuse @std.test.{same}\nspec \"told\" { then \"is a word\" { same(word(), \"hello\") } }\n",
+            },
+        )
+        same(
+            ["check", "run", "build", "test"].map((v) -> "${v}: ${refused_by(v, root)}").join("\n"),
+            ["check", "run", "build", "test"].map((v) -> "${v}: ${REFUSED}").join("\n"),
+        )
+    }
+    then "is refused alike where another package depends on it" {
+        let root = laid_as(
+            "one",
+            {
+                "avra.toml": "${NAMED}\n[dependencies]\n\"@c/lib\" = { path = \"lib\" }\n",
+                "main.av": "use @c.lib.{word}\nprintln(word())\n",
+                "lib/avra.toml": "[package]\nname = \"@c/lib\"\nversion = \"0.1.0\"\n",
+                "lib/src/lib.av": "export fn word() -> string { \"hello\" }\n",
+            },
+        )
+        same(refused_by("check", root), REFUSED)
+    }
+}

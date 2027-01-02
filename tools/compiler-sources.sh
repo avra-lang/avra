@@ -36,27 +36,24 @@ compiler_sources_files() { # <path, relative to the root> ...
         -o -path runtime/kept -o -path runtime/build \) -prune -o \( -type f -o -type l \) -print | compiler_sources_left_in
 }
 
-# The sources of each package, its tests left out: what its src holds where that holds code, else what the package does, but for what is
-# of a package inside it, its own build and vendor, and a name that begins with a dot or an underscore.
+# The sources of each package, its tests left out, and what is of a package inside it, its own build and vendor, and a name that begins with a dot or an underscore.
 # Says what they `use` of @std, a line each; where a package holds no source it says so and ends by 2, for a key or a build of nothing is
 # an older one's.
 compiler_sources_used() { # <package dir, relative to cwd> ...
     LC_ALL=C perl -MFile::Find -e '
         my %used;
         for my $package (@ARGV) {
-            my ($held, $read) = (0, 0);
-            find({ wanted => sub { -d $_ ? $File::Find::prune = m{/(?:build|[.][^/]*)\z} : ($held ||= m{[.](?:av|c)\z}) }, no_chdir => 1 }, "$package/src") if -d "$package/src";
-            my $root = $held ? "$package/src" : $package;
+            my $read = 0;
             find({ no_chdir => 1, wanted => sub {
                 my ($at, $name) = ($_, m{([^/]*)\z});
-                if ($at ne $root && -d $at) {
+                if ($at ne $package && -d $at) {
                     $File::Find::prune = 1 if $name eq "tests" || $name =~ /^[._]/ || -f "$at/avra.toml" || $at =~ m{^\Q$package\E/(?:build|vendor)\z};
                     return;
                 }
                 return unless $name =~ /^[^._].*[.]av\z/ && -f $at && open my $file, "<", $at;
                 $read = 1;
                 while (<$file>) { $used{$1} = 1 if /^\s*(?:export +)?use +\@std[.](\w+)/ }
-            } }, $root);
+            } }, $package);
             next if $read;
             print STDERR "No source found under $package\n";
             exit 2;
@@ -65,7 +62,7 @@ compiler_sources_used() { # <package dir, relative to cwd> ...
 }
 
 # Whether a package stands at a directory: it has a manifest, or the sources of one.
-compiler_sources_stands() { [ -f "$1/avra.toml" ] || [ -d "$1/src" ] || { set -- "$1"/*.av; [ -f "$1" ]; }; }
+compiler_sources_stands() { [ -f "$1/avra.toml" ] || { set -- "$1"/*.av; [ -f "$1" ]; }; }
 
 # Every package the entries reach by a `use`, themselves among them, whether it stands or not: read a step at a time.
 compiler_sources_reached() { # <entry package ...>, from the root
