@@ -1,0 +1,649 @@
+// The wisp2 shim builds one binary for one set of sources and one compiler in the machine's store: two worktrees with the same
+// build once and reuse that build, changed sources build anew, and the dylibs the build stands on go with it.
+use @std.test.{awaited, facts, must, same, write_file}
+use @std.io.{env, exists, make_dirs, read_text, removed_tree}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.time.{now_ns}
+
+const BENCH = "build/shim-spec"
+
+fn sh(line: string) -> string {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", line]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "not run",
+    }
+}
+
+fn exit_of(line: string) -> int {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", line]).outcome() {
+        .Ok(o) -> match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 255 },
+        .Err(_) -> -1,
+    }
+}
+
+/// A tree that holds the shim, the store setting and a compiler that records each build in `builds`, makes a wisp2
+/// that prints where it stands and copies one dylib beside it, and holds the wisp2 source `source`. A refusing
+/// compiler records its build and exits 3 without making a wisp2.
+fn tool_tree(at: string, source: string, with_git: bool, refuses: bool) {
+    must(removed_tree(at))
+    must(make_dirs("${at}/packages/avra3/build"))
+    must(make_dirs("${at}/tools/lib"))
+    write_file("${at}/packages/wisp2/main.av", source)
+    write_file("${at}/packages/wisp2/avra.toml", "[package]\nname = \"wisp2\"\n")
+    let compiler = if refuses {
+        "#!/bin/sh\necho build >> \"\$BUILDS\"\nexit 3\n"
+    } else {
+        "#!/bin/sh\necho build >> \"\$BUILDS\"\nmkdir -p packages/wisp2/build\ncat > packages/wisp2/build/wisp2 <<'EOS'\n#!/bin/sh\necho \"\$0\"\nEOS\nchmod +x packages/wisp2/build/wisp2\nprintf dylib > packages/wisp2/build/wisp2-abc.standing.dylib\n"
+    }
+    write_file("${at}/packages/avra3/build/avra3", compiler)
+    let _ = sh(
+        "cp ../../wisp2 ${at}/ && cp ../../tools/lib/store.sh ../../tools/lib/turn.sh ${at}/tools/lib/ && cp ../../tools/compiler-sources.sh ../../tools/wisp2-client.sh ${at}/tools/ && chmod +x ${at}/packages/avra3/build/avra3 ${at}/wisp2",
+    )
+    if with_git {
+        let _ = sh(
+            "cd ${at} && git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm t",
+        )
+    } else {
+        let _ = sh("touch ${at}/.git")
+    }
+}
+
+fn runs(at: string, store: string, builds: string) -> string {
+    sh("cd ${at} && BUILDS=${builds} AVRA_MACHINE_STORE_DIR=${store} ./wisp2")
+}
+
+/// A run of the shim at `at` as a Mac's own, by `setting`: what it says, then its status.
+fn runs_on_mac(at: string, setting: string = "") -> string {
+    sh(
+        "cd ${at}/one && PATH=${at}/bin:$PATH BUILDS=${at}/builds AVRA_MACHINE_STORE_DIR=${at}/store ${setting} ./wisp2 2>&1; echo status $?",
+    )
+}
+
+/// A runner as the list of them shows it.
+const ONE_UP = "echo '    p1   14 GB memory  63 GB disk  free'"
+
+/// A Mac at `at`: a tree of the tool, a store, and in it a client that lists the runners by `listing` and whose asking of one
+/// does `asking`, each kept in `asks`.
+fn mac(at: string, asking: string, listing: string = ONE_UP) {
+    must(removed_tree(at))
+    write_file("${at}/builds", "")
+    write_file("${at}/asks", "")
+    write_file("${at}/bin/uname", "#!/bin/sh\n[ \"$1\" = -m ] && echo arm64 || echo Darwin\n")
+    write_file("${at}/store/wisp2-build/old/used", "used\n")
+    write_file(
+        "${at}/store/wisp2-build/old/wisp2",
+        "#!/bin/sh\ncase \"$*\" in help) exit 0 ;; 'remote list') ${listing}; exit ;; esac\necho \"$PWD $*\" >> ${at}/asks\n${asking}\n",
+    )
+    let _ = sh("chmod +x ${at}/bin/uname ${at}/store/wisp2-build/old/wisp2")
+    tool_tree("${at}/one", "fn main() {}\n", true, false)
+}
+
+/// What a runner answers: parts whose linking lays a client that says where it stands, and asks as the one before it did.
+const ANSWERS = "mkdir parts\ncat > parts/link.sh <<'L'\ncat > \"$3\" <<'C'\n#!/bin/sh\ncase $1 in remote|help) exec \"\${0%/*}/../old/wisp2\" \"$@\" ;; esac\necho \"$0\"\nC\nchmod +x \"$3\"\nL\necho made > parts/made-by\ntar czf client-parts.tar.gz -C parts .\n(cd packages/wisp2 && ls *.av) > ../sent"
+
+/// A command that never ends by itself, as no other run of this spec on the machine writes it, so what is counted is this one's alone.
+fn unending() -> string { "sleep 86400.${now_ns()}" }
+
+/// How many run whose command is `line`.
+fn running(line: string) -> string { "ps -A -o args | grep -c '^${line}'" }
+
+/// What such a Mac at `at` says where it waits a second for a runner, then what its store holds and how much of what was begun
+/// still runs, `hangs` being the command that never ends by itself.
+fn runs_unheard(at: string, asking: string, listing: string, hangs: string) -> string {
+    mac(at, asking, listing)
+    let said = runs_on_mac(at, "WISP2_ANSWERS_S=1 WISP2_TAKEN_UP_S=1")
+    let left = sh("ls -A ${at}/store ${at}/store/wisp2-build | tr '\n' ' '; ${running(hangs)}")
+    if builds_in("${at}/builds") == 0 { said + left } else { "it built one" }
+}
+
+fn builds_in(builds: string) -> int {
+    (read_text(builds) catch "").split("\n").filter((l: string) -> l != "").length
+}
+
+spec "wisp2 shim" {
+    given "two runner trees of the same wisp2 source" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/plain")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let one = "${root}/one"
+        let two = "${root}/two"
+        tool_tree(one, "fn main() {}\n", false, false)
+        tool_tree(two, "fn main() {}\n", false, false)
+        then "build once in the one store, reuse it, and build changed source again with its dylibs" {
+            let first = runs(one, "${root}/store", builds)
+            let second = runs(two, "${root}/store", builds)
+            let shared = first.contains("/store/wisp2-build/") &&
+                second == first &&
+                builds_in(builds) == 1
+            write_file("${two}/packages/wisp2/main.av", "fn main() { 1 }\n")
+            let third = runs(two, "${root}/store", builds)
+            shared &&
+                third != runs(one, "${root}/store", builds) &&
+                third.contains("/store/wisp2-build/") &&
+                builds_in(builds) == 2 &&
+                sh("ls ${root}/store/wisp2-build/*/wisp2-abc.standing.dylib 2>/dev/null | wc -l")
+                    .trim() == "2"
+        }
+    }
+    given "a client begun by a tree's shim" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/begun")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        write_file("${root}/builds", "")
+        tool_tree("${root}/one", "fn main() {}\n", false, false)
+        let _ = runs("${root}/one", "${root}/store", "${root}/builds")
+        let _ = sh(
+            "for c in ${root}/store/wisp2-build/*/wisp2; do printf '#!/bin/sh\\necho \"$WISP2_BEGUN is $$\"\\n' > $c; done",
+        )
+        let told = sh(
+            "cd ${root}/one && WISP2_BEGUN='1 /another' AVRA_MACHINE_STORE_DIR=${root}/store ./wisp2",
+        ).trim()
+        let place = sh("cd ${root}/one && pwd -P").trim()
+        then "is told that tree beside its own number, whatever the one that called it was told" {
+            let number = told.split(" ").first() ?? ""
+            !number.is_empty() && told == "${number} ${place} is ${number}"
+        }
+    }
+    given "two git trees of the same wisp2 source" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/git")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let one = "${root}/one"
+        let two = "${root}/two"
+        tool_tree(one, "fn main() {}\n", true, false)
+        tool_tree(two, "fn main() {}\n", true, false)
+        then "key by content, not by commit, and an edit standing only in the worktree keys as committed" {
+            let first = runs(one, "${root}/store", builds)
+            let second = runs(two, "${root}/store", builds)
+            let shared = second == first && builds_in(builds) == 1
+            write_file("${two}/packages/wisp2/main.av", "fn main() { 1 }\n")
+            let dirty = runs(two, "${root}/store", builds)
+            let _ = sh(
+                "cd ${two} && git add packages/wisp2/main.av && git -c user.name=t -c user.email=t@t commit -qm edit",
+            )
+            let committed = runs(two, "${root}/store", builds)
+            shared && dirty == committed && builds_in(builds) == 2
+        }
+    }
+    given "two trees of the same source, and another compiler made in the second" {
+        for git in [true, false] {
+            let root = joined_path(env("PWD") ?? ".", "${BENCH}/compiler-${git}")
+            must(removed_tree(root))
+            must(make_dirs("${root}/store"))
+            let builds = "${root}/builds"
+            write_file(builds, "")
+            let one = "${root}/one"
+            let two = "${root}/two"
+            tool_tree(one, "fn main() {}\n", git, false)
+            tool_tree(two, "fn main() {}\n", git, false)
+            then "the second builds its own, once, and the first goes on with the one it had, ${if git { "in git" } else { "with no git" }}" {
+                let first = runs(one, "${root}/store", builds)
+                let same = runs(two, "${root}/store", builds)
+                let _ = sh("echo '# mended' >> ${two}/packages/avra3/build/avra3")
+                let mended = runs(two, "${root}/store", builds)
+                let again = runs(two, "${root}/store", builds)
+                same == first &&
+                    mended != first &&
+                    again == mended &&
+                    runs(one, "${root}/store", builds) == first &&
+                    builds_in(builds) == 2
+            }
+        }
+    }
+    given "a compiler whose digest is kept, and another of its size and its written time laid over it" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/digest")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let at = "${root}/one"
+        let by = "${at}/packages/avra3/build"
+        tool_tree(at, "fn main() {}\n", true, false)
+        let _ = sh("printf '# a\\n' >> ${by}/avra3")
+        let first = runs(at, "${root}/store", builds)
+        // what is kept is what is read: a digest nobody's octets have makes another key
+        let kept = sh("cat ${by}/.avra3.digest")
+        let _ = sh(
+            "awk '{ print $1, \"0\" $2 }' ${by}/.avra3.digest > ${by}/x && mv ${by}/x ${by}/.avra3.digest",
+        )
+        let read = runs(at, "${root}/store", builds)
+        let _ = sh(
+            "sed 's/^# a$/# b/' ${by}/avra3 > ${by}/next && chmod +x ${by}/next && touch -r ${by}/avra3 ${by}/next && mv ${by}/next ${by}/avra3",
+        )
+        let laid = runs(at, "${root}/store", builds)
+        then "the kept digest is taken while the stamp is the same, and the octets are read again once it is not" {
+            kept.trim().split(" ").length == 2 &&
+                read != first &&
+                laid != first &&
+                laid != read &&
+                builds_in(builds) == 3 &&
+                sh("cat ${by}/.avra3.digest") != kept
+        }
+    }
+    given "a tool that uses one std package, which uses another, beside one that nothing uses" {
+        for git in [true, false] {
+            let root = joined_path(env("PWD") ?? ".", "${BENCH}/reached-${git}")
+            must(removed_tree(root))
+            must(make_dirs("${root}/store"))
+            let builds = "${root}/builds"
+            write_file(builds, "")
+            let at = "${root}/one"
+            tool_tree(at, "use @std.near.{near}\nfn main() { near() }\n", git, false)
+            let holds = (package: string, text: string) -> {
+                write_file("${at}/packages/${package}/src/one.av", text)
+                runs(at, "${root}/store", builds)
+            }
+            let _ = holds("std-far", "export fn far() {}\n")
+            let _ = holds("std-apart", "export fn apart() {}\n")
+            let first = holds("std-near", "export use @std.far.{far}\nexport fn near() {}\n")
+            let apart = holds("std-apart", "export fn apart() { 1 }\n")
+            let far = holds("std-far", "export fn far() { 1 }\n")
+            let prelude = holds("std-prelude", "export fn told() {}\n")
+            then "a change of what it reaches, however far, makes a new one, and a change of what it does not makes none, ${if git { "in git" } else { "with no git" }}" {
+                apart == first && far != first && prelude != far
+            }
+        }
+    }
+    given "a key kept with the stamps of its sources" {
+        for git in [true, false] {
+            let root = joined_path(env("PWD") ?? ".", "${BENCH}/stamps-${git}")
+            must(removed_tree(root))
+            must(make_dirs("${root}/store"))
+            let builds = "${root}/builds"
+            write_file(builds, "")
+            let at = "${root}/one"
+            let started = () -> runs(at, "${root}/store", builds)
+            tool_tree(at, "fn main() {}\n", git, false)
+            let first = started()
+            // what is kept is what is read: a key no sources have makes another build
+            let _ = sh(
+                "cd ${at}/packages/wisp2/build && sed '1s/^/0/' .sources > x && mv x .sources",
+            )
+            let kept = started()
+            let _ = sh(
+                "cd ${at}/packages/wisp2 && sed 's/main/mine/' main.av > x && touch -r main.av x && mv x main.av",
+            )
+            let written = started()
+            write_file("${at}/packages/wisp2/more.av", "fn more() {}\n")
+            let more = started()
+            let _ = sh(
+                "cd ${at}/packages/wisp2 && mv more.av ../more && sed 's/mine/main/' main.av > x && mv x main.av",
+            )
+            then "is taken while no stamp moved, and worked out again where a file is another, is more or is gone, ${if git { "in git" } else { "with no git" }}" {
+                kept != first &&
+                    written != kept &&
+                    written != first &&
+                    more != written &&
+                    started() == first
+            }
+        }
+    }
+    given "a Mac with no client for its sources" {
+        let bench = joined_path(env("PWD") ?? ".", "${BENCH}/mac")
+        then "asks a runner for it once, by the client it has and from a folder of its own, and builds nothing" {
+            let at = "${bench}-asked"
+            mac(at, ANSWERS)
+            let first = runs_on_mac(at)
+            let second = runs_on_mac(at)
+            let asks = (read_text("${at}/asks") catch "").trim()
+            first.contains("asked of a runner") &&
+                second.contains("${at}/store/wisp2-build/") &&
+                second.contains("status 0") &&
+                asks.starts_with("${at}/store/wisp2-maker remote run avra-") &&
+                asks.ends_with(" sh tools/wisp2-client.sh parts arm64") &&
+                sh("cat ${at}/store/sent ${at}/store/wisp2-build/*/made-by") == "main.av\nmade\n" &&
+                builds_in("${at}/builds") == 0
+        }
+        then "goes on by the client it used last while the new one is made beside, once, and says so in one line" {
+            let at = "${bench}-beside"
+            mac(at, "${ANSWERS}\nsleep 2")
+            let old = runs_on_mac(at)
+            write_file("${at}/one/packages/wisp2/main.av", "fn main() { 1 }\n")
+            let first = runs_on_mac(at)
+            let second = runs_on_mac(at)
+            let _ = awaited(() -> !runs_on_mac(at).contains("used last"))
+            let new = runs_on_mac(at)
+            let asked = builds_in("${at}/asks")
+            let client = old.split("\n").find(it.starts_with("${at}/store/")) ?? "?"
+            facts(
+                {
+                    "the first goes on by the last: ${first}": first.contains("goes on by the client used last") &&
+                        first.contains(client) &&
+                        first.split("\n").length == 3,
+                    "so does the second: ${second}": second.contains(client),
+                    "then it has its own: ${new}": new.starts_with("${at}/store/") && !new.contains(client),
+                    "two were asked for in all: ${asked}": asked == 2,
+                },
+            )
+        }
+        then "waits for its own where it is a landing or a row, or is told to" {
+            let at = "${bench}-own"
+            let waited = (call: string) -> {
+                mac(at, ANSWERS)
+                let _ = runs_on_mac(at)
+                write_file("${at}/one/packages/wisp2/main.av", "fn main() { 1 }\n")
+                let said = sh(
+                    "cd ${at}/one && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store ${call} 2>&1",
+                )
+                said.contains("asked of a runner") && !said.contains("used last")
+            }
+            facts(
+                {
+                    "a landing": waited("./wisp2 land avra-1 --row"),
+                    "one told to": waited("WISP2_OWN=1 ./wisp2 remote list"),
+                },
+            )
+        }
+        then "begins a row by the main checkout's, and by its own where its tree says anew how a row goes" {
+            let at = "${bench}-row"
+            mac(at, ANSWERS)
+            let _ = runs_on_mac(at)
+            let _ = sh(
+                "cd ${at}/one && git worktree add -q -b lane ${at}/lane 2>&1; mkdir -p ${at}/lane/packages/wisp2/remote ${at}/lane/packages/wisp2/commands ${at}/lane/packages/std-test",
+            )
+            let had = builds_in("${at}/asks")
+            let asks = (call: string) -> {
+                let said = sh(
+                    "cd ${at}/lane && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store ${call} 2>&1",
+                )
+                said.contains("asked of a runner")
+            }
+            write_file("${at}/lane/packages/wisp2/remote/dealt.av", "fn dealt() {}\n")
+            let row = asks("./wisp2 land avra-1 --row")
+            let none = builds_in("${at}/asks") == had
+            let told = asks("WISP2_OWN=1 ./wisp2 land avra-1 --row")
+            write_file("${at}/lane/packages/wisp2/remote/dealt.av", "fn dealt() { 1 }\n")
+            let landing = asks("./wisp2 land avra-1 lane")
+            write_file("${at}/lane/packages/wisp2/judges.av", "fn judges() {}\n")
+            let rules = asks("./wisp2 land avra-1 --row")
+            write_file("${at}/lane/packages/std-test/host.av", "const WORD = 1\n")
+            let word = asks("./wisp2 land avra-1 --row")
+            must(removed_tree("${at}/lane/packages/std-test"))
+            write_file("${at}/lane/packages/wisp2/commands/land_said.av", "fn said() {}\n")
+            let goes = asks("./wisp2 land avra-1 --row")
+            facts(
+                {
+                    "a row of that waits for none": !row && none,
+                    "one told to waits for its own": told,
+                    "a landing of that waits for its own": landing,
+                    "a row of other rules waits for none": !rules,
+                    "a row of a new word for tests waits for its own": word,
+                    "a row of how one goes waits for its own": goes,
+                },
+            )
+        }
+        then "has one client made for rows whose tools are the same, whatever else their trees change, and a later row goes by it" {
+            let at = "${bench}-tool"
+            mac(at, "${ANSWERS}\nsleep 2")
+            let _ = runs_on_mac(at)
+            let had = builds_in("${at}/asks")
+            let laid = (tree: string) -> {
+                let _ = sh(
+                    "cd ${at}/one && git worktree add -q -b ${tree} ${at}/${tree} 2>&1; mkdir -p ${at}/${tree}/packages/avra3/build ${at}/${tree}/packages/wisp2/commands",
+                )
+                write_file("${at}/${tree}/packages/wisp2/commands/land_said.av", "fn said() {}\n")
+                // another compiler is another client's, though the tool is one
+                write_file("${at}/${tree}/packages/avra3/build/avra3", "#!/bin/sh\n# ${tree}\n")
+                let _ = sh("chmod +x ${at}/${tree}/packages/avra3/build/avra3")
+                "(cd ${at}/${tree} && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store ./wisp2 land avra-1 --row 2>/dev/null)"
+            }
+            let both = sh(
+                "${laid("a")} > ${at}/said-a & ${laid("b")} > ${at}/said-b; wait; cat ${at}/said-a ${at}/said-b",
+            )
+                .trim()
+                .split("\n")
+            let later = sh(laid("c")).trim()
+            // a tip that waits to land, and a row's tree over it that has another compiler
+            let _ = sh(
+                "cd ${at}/a && git add packages/wisp2 && git -c user.name=t -c user.email=t@t commit -qm tip && git worktree add -q -b over ${at}/over a 2>&1; mkdir -p ${at}/over/packages/avra3 && cp -R packages/avra3/build ${at}/over/packages/avra3/ && echo : >> ${at}/over/packages/avra3/build/avra3",
+            )
+            let over = sh(
+                "cd ${at}/over && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store ./wisp2 land avra-1 --row 2>/dev/null",
+            ).trim()
+            facts(
+                {
+                    "one is asked for": builds_in("${at}/asks") == had + 1,
+                    "both go by it: ${both.join(" ")}": both.length == 2 && both[0] == both[1] && both[0].contains("/store/"),
+                    "so does the later: ${later}": later == both[0],
+                    "so does one over a tip that has not landed: ${over}": over == both[0],
+                },
+            )
+        }
+        then "has one made for sources that are to land, of them and not of the main checkout's, and waits for nothing" {
+            let at = "${bench}-ahead"
+            mac(at, "sleep 2\n${ANSWERS}")
+            let _ = runs_on_mac(at)
+            let _ = sh(
+                "cd ${at}/one && git worktree add -q -b lane ${at}/lane 2>&1; mkdir ${at}/lane/runtime; echo 'int a;' > ${at}/lane/runtime/a.c",
+            )
+            let said = sh(
+                "cd ${at}/lane && PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store WISP2_OWN=beside ./wisp2 help 2>&1; ls -d ${at}/store/wisp2-build/*/made-by | wc -l",
+            ).trim()
+            let _ = awaited(
+                () -> sh("ls -d ${at}/store/wisp2-build/*/made-by | wc -l").trim() == "2",
+            )
+            let _ = sh("cp -R ${at}/lane/runtime ${at}/one/")
+            let landed = runs_on_mac(at)
+            facts(
+                {
+                    "it says nothing and waits for nothing: ${said}": said == "1",
+                    "the main checkout has it once they are its own: ${landed}": landed.starts_with("${at}/store/") &&
+                        !landed.contains("asked of a runner") &&
+                        !landed.contains("used last"),
+                    "two were asked for in all": builds_in("${at}/asks") == 2,
+                },
+            )
+        }
+        then "says so in one line where no runner made it, and leaves nothing half made" {
+            let at = "${bench}-refused"
+            mac(at, "echo no runner is up; exit 1")
+            let said = runs_on_mac(at)
+            said.contains("no runner made it (no runner is up)") &&
+                said.contains("WISP2_BUILD_HERE=1") &&
+                said.contains("status 75") &&
+                builds_in("${at}/builds") == 0 &&
+                sh("ls -A ${at}/store ${at}/store/wisp2-build | tr '\n' ' '") == "${at}/store: wisp2-build  ${at}/store/wisp2-build: old "
+        }
+        then "ends in seconds where no runner answers, says so in one line, and leaves nothing behind" {
+            let at = "${bench}-none-up"
+            let hangs = unending()
+            let nothing = "${at}/store: wisp2-build  ${at}/store/wisp2-build: old 0\n"
+            ["echo '    p1   does not answer yet'", "${hangs} & ${hangs}"]
+                .map((listing) -> runs_unheard(at, "exit 1", listing, hangs))
+                .all(
+                    it.contains("no runner answers.") &&
+                        it.ends_with("status 69\n${nothing}") &&
+                        it.split("\n").length == 4,
+                )
+        }
+        then "lets go of an asking no runner takes up, with all it began" {
+            let at = "${bench}-unheard"
+            let hangs = unending()
+            let nothing = "${at}/store: wisp2-build  ${at}/store/wisp2-build: old 0\n"
+            let said = runs_unheard(at, "${hangs} & ${hangs}", ONE_UP, hangs)
+            said.contains("none took it up in time") && said.ends_with("status 69\n${nothing}")
+        }
+        then "waits for a runner as long as it is told, and tells the client nothing of that" {
+            let at = "${bench}-full"
+            let late = "sleep 3\n${ANSWERS}"
+            mac(at, late)
+            let short = runs_on_mac(at, "WISP2_TAKEN_UP_S=1")
+            mac(at, late)
+            let long = runs_on_mac(at, "WISP2_TAKEN_UP_S=60")
+            let _ = sh(
+                "for c in ${at}/store/wisp2-build/*/wisp2; do printf '#!/bin/sh\\necho waits \"$WISP2_ANSWERS_S$WISP2_TAKEN_UP_S.\"\\n' > $c; done",
+            )
+            let told = runs_on_mac(at, "WISP2_ANSWERS_S=60 WISP2_TAKEN_UP_S=60")
+            facts(
+                {
+                    "one second is not enough": short.contains("none took it up in time"),
+                    "a minute is": long.contains("status 0"),
+                    "the client hears of neither: ${told}": told.contains("waits .\n"),
+                },
+            )
+        }
+        then "asks no more once who asked was killed" {
+            let at = "${bench}-killed"
+            let hangs = unending()
+            mac(at, "${hangs} & ${hangs}")
+            let left = sh(
+                "cd ${at}/one || exit; PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store WISP2_TAKEN_UP_S=600 perl -e 'setpgrp; exec @ARGV' ./wisp2 > /dev/null 2>&1 & p=$!; asks() { ${running(hangs)}; }; n=0; while [ $(asks) -lt 2 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; printf '%s ' $(asks); kill -9 -$p; n=0; while [ $(asks) -gt 0 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; asks",
+            )
+            same(left.trim(), "2 0")
+        }
+        then "says so where what came does not start" {
+            let at = "${bench}-broken"
+            mac(
+                at,
+                "mkdir parts && echo 'echo exit 1 > \"$3\"; chmod +x \"$3\"' > parts/link.sh && tar czf client-parts.tar.gz -C parts .",
+            )
+            let said = runs_on_mac(at)
+            said.contains("does not start") &&
+                said.contains("status 75") &&
+                builds_in("${at}/builds") == 0
+        }
+        then "builds it here only where that is asked for" {
+            let at = "${bench}-here"
+            mac(at, "exit 1")
+            runs_on_mac(at, "WISP2_BUILD_HERE=1").contains("status 0") &&
+                builds_in("${at}/builds") == 1 &&
+                (read_text("${at}/asks") catch "") == ""
+        }
+        then "says so where it has none to ask by" {
+            let at = "${bench}-none"
+            mac(at, "exit 1")
+            let _ = sh("mv ${at}/store/wisp2-build/old ${at}/")
+            let said = runs_on_mac(at)
+            said.contains("none is kept here to ask a runner by") &&
+                said.contains("status 75") &&
+                builds_in("${at}/builds") == 0
+        }
+    }
+    given "a launch that reuses a cached build" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/launch")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", true, false)
+        let first = runs(at, "${root}/store", builds)
+        // Which files stand under the paths it kept is still asked; what the sources reach is not.
+        let _ = sh(
+            "mkdir -p ${at}/tools/asked && cp ${at}/tools/compiler-sources.sh ${at}/tools/asked/",
+        )
+        write_file(
+            "${at}/tools/compiler-sources.sh",
+            "#!/bin/sh\ncase $1 in files|left-in) exec sh tools/asked/compiler-sources.sh \"$@\" ;; esac\necho walked > '${root}/walked'\nexit 1\n",
+        )
+        let second = runs(at, "${root}/store", builds)
+        then "does not walk the compiler's source set and reuses the build" {
+            second == first && builds_in(builds) == 1 && !exists("${root}/walked")
+        }
+    }
+    given "a kept copy, its mark a year old" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/mark")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", true, false)
+        then "is marked as used by each start, and is built again with the same files where it was taken away" {
+            let marks = "find ${root}/store/wisp2-build/*/used -mmin -5 2>/dev/null | wc -l"
+            let first = runs(at, "${root}/store", builds)
+            let built = sh(marks).trim()
+            let old = sh("touch -t 202401010000 ${root}/store/wisp2-build/*/used; ${marks}").trim()
+            let second = runs(at, "${root}/store", builds)
+            let started = "${built} ${old} ${sh(marks).trim()} ${builds_in(builds)}"
+            let _ = sh("mv ${root}/store/wisp2-build/* ${root}/")
+            let third = runs(at, "${root}/store", builds)
+            second == first &&
+                started == "1 0 1 1" &&
+                third == first &&
+                builds_in(builds) == 2 &&
+                sh("cat ${root}/store/wisp2-build/*/wisp2-abc.standing.dylib") == "dylib"
+        }
+    }
+    given "a worktree beside the main checkout" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/worktree")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let main = "${root}/main"
+        let lane = "${root}/lane"
+        tool_tree(main, "fn main() {}\n", true, false)
+        let _ = sh(
+            "cd ${main} && git worktree add -q -b lane ${lane} 2>&1 && cp -R packages/avra3/build ${lane}/packages/avra3/",
+        )
+        let kept = "ls -d ${root}/store/wisp2-build/*/wisp2 2>/dev/null | wc -l"
+        then "takes the main checkout's tool while only a std package differs, and its own once it changes wisp2" {
+            let first = runs(main, "${root}/store", builds)
+            write_file("${lane}/packages/std-x/src/x.av", "export fn x() -> int { 1 }\n")
+            write_file(
+                "${lane}/packages/wisp2/tests/a_spec.av",
+                "// a spec is no part of the tool\n",
+            )
+            let same_tool = runs(lane, "${root}/store", builds)
+            let before = "${builds_in(builds)} ${sh(kept).trim()}"
+            write_file("${lane}/packages/wisp2/main.av", "fn main() { 1 }\n")
+            let own = runs(lane, "${root}/store", builds)
+            first.contains("/store/wisp2-build/") &&
+                same_tool == first &&
+                before == "1 1" &&
+                own != first &&
+                builds_in(builds) == 2
+        }
+    }
+    given "a compiler and a store named for the tool alone, beside the store it works on" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/by-another")
+        must(removed_tree(root))
+        must(make_dirs("${root}/judged"))
+        must(make_dirs("${root}/kept"))
+        write_file("${root}/builds", "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", false, true)
+        // it answers into whatever store it is given, and what it makes says which store it works on
+        write_file(
+            "${root}/trunk/avra3",
+            "#!/bin/sh\necho build >> \"\$BUILDS\"\necho \"by \$0\" > \"\$AVRA_MACHINE_STORE_DIR/answers\"\nmkdir -p packages/wisp2/build\nprintf '#!/bin/sh\\necho works on \"\$AVRA_MACHINE_STORE_DIR\"\\n' > packages/wisp2/build/wisp2\nchmod +x packages/wisp2/build/wisp2\n",
+        )
+        let _ = sh("chmod +x ${root}/trunk/avra3")
+        let run = "cd ${at} && WISP2_BY=${root}/trunk/avra3 WISP2_STORE=${root}/kept BUILDS=${root}/builds AVRA_MACHINE_STORE_DIR=${root}/judged ./wisp2"
+        let said = "${sh(run)}${sh(run)}"
+        then "is made by that one, once, and works on the other store" {
+            same(
+                "${said}${builds_in("${root}/builds")}",
+                "works on ${root}/judged\nworks on ${root}/judged\n1",
+            )
+        }
+        then "leaves in the store it works on nothing that compiler answered, and nothing of its own" {
+            same(sh("ls -A ${root}/judged; cat ${root}/kept/answers"), "by ${root}/trunk/avra3\n")
+        }
+    }
+    given "a compiler that refuses the wisp2 build" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/refused")
+        must(removed_tree(root))
+        must(make_dirs("${root}/store"))
+        let builds = "${root}/builds"
+        write_file(builds, "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", false, true)
+        then "exits with the compiler's status and leaves no cached build or lock" {
+            let code = exit_of(
+                "cd ${at} && BUILDS=${builds} AVRA_MACHINE_STORE_DIR=${root}/store ./wisp2",
+            )
+            code == 3 &&
+                builds_in(builds) == 1 &&
+                sh(
+                    "ls -d ${root}/store/wisp2-build/*.lock ${root}/store/wisp2-build/*/wisp2 2>/dev/null | wc -l",
+                ).trim() == "0"
+        }
+    }
+}

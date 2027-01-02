@@ -122,7 +122,7 @@ its workload is measured.
 
 A field of a generic type, `author: Ref<Person>`, is read by that type's
 own `decoded` and `read_json`, at the field's type arguments
-(avra-8sb5.63.23). `src/tests/refs_spec.av` holds it over the graph's
+(avra-8sb5.63.23). `tests/refs_spec.av` holds it over the graph's
 models, from the text itself and from the tree of it;
 `tools/program-refusals/builds_generic_refs` holds the nested shapes.
 Broader generic derives (`avra-8sb5.63.15`) are not required by the

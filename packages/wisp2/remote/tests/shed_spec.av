@@ -1,0 +1,120 @@
+// What a runner whose disk is short lets go of by itself, and what it keeps for whoever is at work: over the benches of
+// `remote_spec.av`.
+use @std.io.{exists, make_dirs, text_at}
+use @std.test.{awaited, must, same, write_file}
+use @std.text.{base64}
+
+/// More room than any disk has, so a runner told to want it is short.
+const SHORT: string = "WARM_ROOMY=999999999 "
+
+/// The store `name` of the bench `at`, last used `minutes` ago.
+fn used_ago(at: string, name: string, minutes: int) {
+    must(make_dirs("${at}/own/${name}/store"))
+    let _ = by_sh("touch -d '${minutes} minutes ago' '${at}/own/${name}/store' '${at}/own/${name}'")
+}
+
+/// A bench of stores beside a run at work since 50 minutes: its own, those of runs that ended, a landing's, and two made by hand.
+fn stores_bench(name: string) -> string {
+    let at = laid_bench(name)
+    for s in ["beside-old", "beside-live", "line-1"] { used_ago(at, s, 40) }
+    used_ago(at, "leafs.before", 60)
+    used_ago(at, "beside-now", 20)
+    used_ago(at, "leafs.since", 40)
+    let _ = by_sh(
+        "mkdir -p '${at}/warm/live' && echo 'u share tok own:beside-live' > '${at}/warm/live/r1' && touch -d '50 minutes ago' '${at}/warm/live/r1'",
+    )
+    at
+}
+
+fn stores_of(at: string) -> string { by_sh("ls '${at}/own'").trim().split("\n").join(" ") }
+
+spec "wisp2/remote, a runner whose disk is short" {
+    given "stores of its own, some at work" {
+        let short = stores_bench("shed-short")
+        let _ = there(short, "roomy asked", SHORT)
+        let roomy = stores_bench("shed-roomy")
+        let _ = there(roomy, "roomy asked", "WARM_ROOMY=1 ")
+        let placed = laid_bench("shed-placed")
+        for s in ["beside-old", "line-1"] { used_ago(placed, s, 40) }
+        let _ = there(placed, "place t tok share", "", 999999999)
+        then "keeps the one a run names, the one just used, a landing's, and what a run at work may have made by hand" {
+            same(stores_of(short), "beside-live beside-now leafs.since line-1")
+        }
+        then "lets go of none while there is room" {
+            same(
+                stores_of(roomy),
+                "beside-live beside-now beside-old leafs.before leafs.since line-1",
+            )
+        }
+        then "makes the same room before it refuses a place" {
+            same(stores_of(placed), "line-1")
+        }
+    }
+    given "stores unused for four hours and for half an hour, where one gone is room enough" {
+        let at = laid_bench("shed-order")
+        used_ago(at, "beside-a", 40)
+        used_ago(at, "beside-b", 240)
+        let left = bash(
+            "eval \"\$(sed -n '/^emptied()/p' remote/host/there.sh)\"; . remote/host/packs.sh; lays_tree() { false; }; W=${at}/warm; NAMED=${at}/own; TEMP=${at}/tmp; LINE_MINUTES=60; free_mb() { ls \"\$NAMED\" | wc -l | awk '{ print 3 - \$1 }'; }; own_shed 2; ls \"\$NAMED\"; ls \"\$TEMP\"",
+        ).trim()
+        then "lets go of the longest unused alone, and leaves nothing of it" { same(left, "beside-a") }
+    }
+    given "a run that ends under a store of its own, on a disk that is short" {
+        let at = laid_bench("shed-ended")
+        used_ago(at, "beside-old", 40)
+        let line = base64("touch -d '9 hours ago' '${at}/own/held'".bytes())
+        let _ = there(at, "go t 8 . share ${line} - own:held", SHORT)
+        let gone = awaited(() -> !exists("${at}/own/beside-old"))
+        let ended = by_sh("find '${at}/own/held' -maxdepth 0 -mmin -5 | wc -l").trim()
+        then "makes room as it ends" { same("${gone}", "true") }
+        then "leaves its own used as of its end" { same(ended, "1") }
+    }
+    given "folders lanes made by hand in an older shared store, beside a run at work since 20 minutes" {
+        let at = laid_bench("shed-shared")
+        let old = "${at}/stores/1"
+        for k in ["line", "script", "written", "told", "nobody", "answers"] {
+            must(make_dirs("${old}/${k}/s"))
+            let _ = by_sh(
+                "echo x > '${old}/${k}/s/f'; find '${old}/${k}' -exec touch -d '40 minutes ago' {} +",
+            )
+        }
+        let _ = by_sh("touch -d '10 minutes ago' '${old}/written/s/f'")
+        must(make_dirs("${at}/stores/2/engine3"))
+        let _ = by_sh(
+            "for k in line nobody; do ln -s \"$(readlink -f '${old}')/$k\" '${at}/stores/2/'$k; done; ln -s '${at}/stores/2' '${at}/store'",
+        )
+        write_file("${at}/warm/runs/r1/line", "Z=/w/store/line; bash kept/a.sh")
+        write_file("${at}/lanes/u/kept/a.sh", "sh kept/b.sh")
+        write_file("${at}/lanes/u/kept/b.sh", "mkdir -p /w/store/script/t")
+        let _ = by_sh(
+            "mkdir -p '${at}/warm/live' && echo 'u share tok shared' > '${at}/warm/live/r1' && touch -d '20 minutes ago' '${at}/warm/live/r1'",
+        )
+        let _ = there(at, "roomy asked", "${SHORT}HOLDS='${old}/told/s' ")
+        let left = by_sh("ls '${old}'").trim().split("\n").join(" ")
+        let links = by_sh("find '${at}/stores/2' -type l | sed 's#.*/##'").trim()
+        then "keeps what a run names in its line or in a script that calls, what was just written, and what a process was told of" {
+            same(left, "answers line script told written")
+        }
+        then "leaves no link to what went" { same(links, "line") }
+    }
+    given "a run whose disk fills as it goes" {
+        let at = laid_bench("shed-meanwhile")
+        used_ago(at, "beside-old", 40)
+        // The word of what went is written once it is gone, by a process that ends with the run, so the run waits for the word.
+        let waits = "i=0; while ! grep -q 'let go of' '${at}/warm/runs/8/err' && [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.05; done; [ -e '${at}/own/beside-old' ] || echo gone; [ -d '${at}/own/held' ] && echo its own stands"
+        let _ = there(at, "go t 8 . share ${base64(waits.bytes())} - own:held", SHORT, 999999999)
+        let _ = awaited(() -> exists("${at}/warm/runs/8/status"))
+        let told = (text_at("${at}/warm/runs/8/err") ?? "")
+            .split("\n")
+            .filter(it.contains("let go of"))
+        then "makes room while it goes, and never of the run's own" {
+            same(text_at("${at}/warm/runs/8/out") ?? "", "gone\nits own stands\n")
+        }
+        then "tells the run what went and how much is free" {
+            same(
+                "${told.length} ${told.any(it.contains(" for a while: beside-old; ") && it.contains(" MB are free now"))}",
+                "1 true",
+            )
+        }
+    }
+}

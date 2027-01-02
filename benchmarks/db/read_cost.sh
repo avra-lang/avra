@@ -29,7 +29,7 @@ bench=benchmarks/db/readcost
 budget=benchmarks/db/read_cost.budget
 modes="kernel.last kernel.earlier kernel.new row.unheard row.repeat row.new ask.int ask.text write.unowned write.owned write.replaced write.over write.given write.heard"
 census=build/census
-scratch_also 'rm -f "$bench/src/main" "$bench/src/main.av.ll"'
+scratch_also 'rm -f "$bench/main" "$bench/main.av.ll"'
 mkdir -p "$census/build" "$census/obj"
 # what a compiler reads from the tree it stands in: its packages and its own sources
 for p in packages backend runtime Makefile; do
@@ -53,13 +53,13 @@ AVRA_FRAME_POINTERS=1 AVRA_INLINE_RUNTIME=0 "$census/build/avra" build "$bench" 
 }
 # The four counts of one run: retains, releases, list reads, list writes.
 counted() {
-    DBM_MODE=$1 DBM_N=$2 AVRA_MEM_STATS=1 "$bench/src/main" 2>&1 > /dev/null |
+    DBM_MODE=$1 DBM_N=$2 AVRA_MEM_STATS=1 "$bench/main" 2>&1 > /dev/null |
         awk '/^rc: .* retains/ { r = $2; l = $4 } /^rc: .* list reads/ { g = $2; w = $5 } END { print r + 0, l + 0, g + 0, w + 0 }'
 }
 instructions() {
     [ -x /usr/bin/time ] && /usr/bin/time -l true > /dev/null 2>&1 || { echo ""; return; }
-    a=$( (DBM_MODE=$1 DBM_N=$N /usr/bin/time -l "$bench/src/main" > /dev/null) 2>&1 | awk '/instructions retired/ { print $1 }')
-    b=$( (DBM_MODE=$1 DBM_N=$((2 * N)) /usr/bin/time -l "$bench/src/main" > /dev/null) 2>&1 | awk '/instructions retired/ { print $1 }')
+    a=$( (DBM_MODE=$1 DBM_N=$N /usr/bin/time -l "$bench/main" > /dev/null) 2>&1 | awk '/instructions retired/ { print $1 }')
+    b=$( (DBM_MODE=$1 DBM_N=$((2 * N)) /usr/bin/time -l "$bench/main" > /dev/null) 2>&1 | awk '/instructions retired/ { print $1 }')
     [ -n "$a" ] && [ -n "$b" ] && echo "$(((b - a) / N))" || echo ""
 }
 out=build/read-cost.out

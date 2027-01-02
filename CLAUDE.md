@@ -1831,7 +1831,7 @@ Runtime facts, ours to ratify:
   on the PATH there, this lane's where it built one, else the saved ones,
   and read this lane's `@std`. ONE RUN A LANE AT A TIME; a second waits.
   Never write another way to reach a machine: what this lacks is added to
-  it (packages/wisp2/src/remote; docs/2026_12_10_WISP2.md).
+  it (packages/wisp2/remote; docs/2026_12_10_WISP2.md).
 - A BRANCH IS REBASED ONTO `origin/program` ONLY, never onto another
   unlanded branch: that lands the other branch's work unverified. A
   branch built on a stale base moves with `git rebase --onto

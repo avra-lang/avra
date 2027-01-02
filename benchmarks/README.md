@@ -10,7 +10,7 @@ deliberately **not** `@std`.
 benchmarks/
   bench.toml            the registry: families, languages, toolchain pins, the gate
   run.sh                the one door (below): wisp's `bench` command
-                        (packages/wisp/src/commands/bench*.av) — runner, reporter, gate, self-test
+                        (packages/wisp/commands/bench*.av) — runner, reporter, gate, self-test
   README.md             this file
   results/runs.jsonl    the stored rows, one JSON object per line (checked in)
   baseline.json         the accepted gate baseline (checked in)
@@ -267,7 +267,7 @@ prints it, because two categories that look alike are not comparable:
 
 Avra is measured: `produce`/`yield`/`for x in Source`/`select`/`spawn`/
 `.await` and `@std/task`'s `open_channel` are its twins' vocabulary. The
-runner fills placeholders inside a token (`{dir}/src/main`), which the
+runner fills placeholders inside a token (`{dir}/main`), which the
 Avra twin's run command needs — an exact-token match never reached it.
 
 What is **not** measured here, deliberately: the memory-per-task row off

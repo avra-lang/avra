@@ -1792,7 +1792,7 @@ idiom bar named it. Two more live blind spots, both measured:
 
 - `tools/externs.py` walked `packages/**`, `corpus/**` and
   `tools/*.sh` — non-recursive for the last — so
-  `benchmarks/http/frame_head/src/main.av`'s `extern fn avra_now_ns() ->
+  `benchmarks/http/frame_head/main.av`'s `extern fn avra_now_ns() ->
   int` had never once been checked. It is CORRECT (`int64_t
   avra_now_ns(void)`), which is exactly why nobody found it. Fixed
   here; the keeper now reads 520 declaring sources and says so.

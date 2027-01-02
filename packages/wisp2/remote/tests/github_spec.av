@@ -1,0 +1,149 @@
+// What git says stands is read from its own ref lines, once for every lane here, and a refusal for GitHub's limit is
+// waited out in the API calls a save makes, never taken as an answer.
+use @std.io.{read_text}
+use @std.test.{same}
+use remote.github.{
+    asset_told,
+    cancel_taken,
+    RemoteName,
+    RemoteStanding,
+    limited,
+    pack_words,
+    start_taken,
+    warm_may_start,
+    warm_name_of,
+    warm_run_ids_from,
+    warm_runs_from,
+    writer_words,
+}
+
+const SAID = "111\trefs/heads/warm/main\n222\trefs/heads/warm/p3\n333\trefs/heads/warm-runner"
+
+const NONE = "111\trefs/heads/warm/main\n222\trefs/heads/warm/p3"
+
+const REFUSED = "gh: API rate limit already exceeded for user ID 1.\n{\"errors\":[{\"type\":\"RATE_LIMIT\",\"code\":\"graphql_rate_limit\",\"message\":\"API rate limit already exceeded for user ID 1.\"}]}"
+
+const RUNS = "50455800047\twarm/p7\tqueued\t1000\n50455402010\twarm/p48\tin_progress\t900\n5045\trefs/heads/warm/p27\tqueued\t1600\n999\trefs/heads/other\tqueued\t10"
+
+const IDS = "5045\n\n  5046  \n"
+
+/// The names that stand and the commit one starts with, as `said` says them.
+fn told(said: string) -> string {
+    match RemoteStanding.read(said) {
+        .Ok(s) -> "${s.names.map(it.of).join(" ")} @ ${s.starts.of}",
+        .Err(why) -> why,
+    }
+}
+
+spec "what GitHub says stands" {
+    then "of a file of a release what it says, nothing where it has none, and that it was not heard otherwise" {
+        let told = [asset_told(said) catch why -> "!! ${why}" for said in ["a b\nc\n200", "a\n\n200", "\n404", "Not Found\n404", "\n503", "\n000"]]
+        same(told.join("|"), "a b\nc|a\n|||!! GitHub answered 503|!! GitHub answered 000")
+    }
+    then "the runners and the commit one starts with" { told(SAID) == "main p3 @ 333" }
+    then "no host branch is no answer" { told(NONE).starts_with("no branch warm-runner") }
+    then "no other ref is a runner" {
+        told("111\trefs/heads/warmq/lane/share/1/2\n333\trefs/heads/warm-runner") == " @ 333"
+    }
+}
+
+spec "a refusal for GitHub's limit" {
+    then "is told by GraphQL's error and by the REST words" {
+        limited(REFUSED) && limited("gh: You have exceeded a secondary rate limit. (HTTP 403)")
+    }
+    then "and nothing else is" { !limited("gh: Not Found (HTTP 404)") && !limited(SAID) }
+}
+
+spec "a cancel GitHub answered" {
+    then "is taken where it ended well, or the run is over already, and no other way" {
+        cancel_taken(true, "") &&
+            cancel_taken(false, "gh: Cannot cancel a workflow run that is completed. (HTTP 409)") &&
+            !cancel_taken(
+                false,
+                "gh: Cannot cancel a workflow re-run that has not yet queued. (HTTP 409)",
+            ) &&
+            !cancel_taken(false, REFUSED) &&
+            !cancel_taken(false, "")
+    }
+}
+
+spec "a start another caller's push took first" {
+    then "is a lost lease or a locked ref, and no other refusal" {
+        start_taken(
+                " ! [rejected]        refs/warm/start -> warm/p22 (stale info)\nerror: failed to push some refs to 'https://github.com/avra-lang/avra.git'",
+            ) &&
+            start_taken(
+                "refused\n\n ! [remote rejected]       refs/warm/start -> warm/p56 (cannot lock ref 'refs/heads/warm/p56': reference already exists)",
+            ) &&
+            !start_taken(
+                "fatal: unable to access 'https://github.com/avra-lang/avra.git/': Failed to connect to github.com port 443 after 225 ms: Couldn't connect to server",
+            )
+    }
+}
+
+spec "the warm runs in flight" {
+    then "are read by their ids and runner names, short as GitHub answers and long as git names them" {
+        let runs = warm_runs_from(RUNS)
+        runs.length == 3 &&
+            runs[0].id == "50455800047" &&
+            runs[0].name == RemoteName("p7") &&
+            runs[1].id == "50455402010" &&
+            runs[1].name == RemoteName("p48") &&
+            runs[2].id == "5045" &&
+            runs[2].name == RemoteName("p27") &&
+            warm_name_of("warm/main") ?? RemoteName("") == RemoteName("main") &&
+            warm_name_of("refs/heads/warm/p3") ?? RemoteName("") == RemoteName("p3") &&
+            warm_name_of("refs/heads/other") == null
+    }
+    then "a name with a queued or in-progress run is never dispatched again" {
+        let runs = warm_runs_from(RUNS)
+        !warm_may_start(runs, RemoteName("p7")) &&
+            !warm_may_start(runs, RemoteName("p27")) &&
+            warm_may_start(runs, RemoteName("p3"))
+    }
+    then "the ids a cancel list names are trimmed, one a line, blanks skipped" {
+        warm_run_ids_from(IDS) == ["5045", "5046"]
+    }
+}
+
+spec "a cancelled warm job letting its ref go" {
+    then "leaves a restarted run's ref standing, since the caller that cancelled it clears the ref" {
+        let yml = read_text("remote/host/warm.yml") catch ""
+        yml.contains("name: its ref let go of") && yml.contains("if: always() && !cancelled()")
+    }
+}
+
+spec "a push to the runners' branches" {
+    then "goes by the one key that may write them, asking nobody and offering no other" {
+        same(
+            writer_words("/r", "/h/writer", ["--force-with-lease=x:"], ["a:refs/heads/warm/p1"])
+                .join("|"),
+            "-C|/r|-c|core.sshCommand=ssh -F /dev/null -i '/h/writer' -o IdentitiesOnly=yes -o BatchMode=yes|push|-q|--force-with-lease=x:|git@github.com:avra-lang/avra.git|a:refs/heads/warm/p1",
+        )
+    }
+    then "goes as any other push does where no key stands" { same(writer_words("/r", "", [], ["a:b"]).join(" "), "-C /r push -q origin a:b") }
+}
+
+spec "a warm job asking for the keys" {
+    then "has them of the environment that gives them to no other branch, and leaves no deployment behind" {
+        (read_text("remote/host/warm.yml") catch "").contains(
+            "\n    environment: { name: warm, deployment: false }\n",
+        )
+    }
+}
+
+spec "the trunk's last pack, as a landing says it" {
+    then "is told where it did not go up, with its commit and its run, and where nobody can tell" {
+        same(
+            [pack_words(a) for a in [
+                .Ok("failure\t1827936d66\thttps://a/1\n"),
+                .Ok("timed_out\t18\thttps://a/2\n"),
+                .Err("gh: HTTP 502\nmore"),
+            ]].join("\n"),
+            "!! THE LAST PACK DID NOT GO UP, so a clone begins from an older one: failure 1827936d66 https://a/1\n!! THE LAST PACK DID NOT GO UP, so a clone begins from an older one: timed_out 18 https://a/2\n!! WHETHER THE LAST PACK WENT UP IS NOT KNOWN: gh: HTTP 502",
+        )
+    }
+    then "is not spoken of where it went up, or where none ended" {
+        same("${pack_words(.Ok("success\t18\thttps://a/1\n"))}${pack_words(.Ok(""))}", "")
+    }
+}

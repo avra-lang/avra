@@ -1,7 +1,7 @@
 # Model-driven personal graph
 
 An embeddable Avra library and a small local application. All example
-ontology declarations live in `src/models.av`; storage, validation
+ontology declarations live in `models.av`; storage, validation
 integration, queries, CLI, and HTTP contain no domain model names.
 
 This is an executable first slice, not a completed inference platform.
@@ -57,14 +57,14 @@ From the worktree root, using its compiler:
 
 ```sh
 sh tools/watch.sh 3500 ./build/avra build graph
-graph/src/main request --db /tmp/personal-graph.db graph/examples/schema.json
-graph/src/main request --db /tmp/personal-graph.db graph/examples/observe.json
+graph/main request --db /tmp/personal-graph.db graph/examples/schema.json
+graph/main request --db /tmp/personal-graph.db graph/examples/observe.json
 ```
 
 For HTTP, provide a private token file containing at least 24 bytes:
 
 ```sh
-graph/src/main serve --db /tmp/personal-graph.db --port 7331 --token-file /path/to/private-token
+graph/main serve --db /tmp/personal-graph.db --port 7331 --token-file /path/to/private-token
 ```
 
 The only endpoint is authenticated `POST /graph` on `127.0.0.1`.
@@ -233,20 +233,20 @@ runtime upgrades require an explicit application/schema revision policy.
 ## Verify
 
 ```sh
-sh tools/watch.sh 3500 ./build/avra test graph/src/tests/evidence_spec.av
-sh tools/watch.sh 3500 ./build/avra test graph/src/tests/identity_spec.av
-sh tools/watch.sh 3500 ./build/avra test graph/src/tests/merge_spec.av
-sh tools/watch.sh 3500 ./build/avra test graph/src/tests/partial_spec.av
-sh tools/watch.sh 3500 ./build/avra test graph/src/tests/storage_spec.av
-sh tools/watch.sh 3500 ./build/avra test graph/src/tests/tombstone_spec.av
+sh tools/watch.sh 3500 ./build/avra test graph/tests/evidence_spec.av
+sh tools/watch.sh 3500 ./build/avra test graph/tests/identity_spec.av
+sh tools/watch.sh 3500 ./build/avra test graph/tests/merge_spec.av
+sh tools/watch.sh 3500 ./build/avra test graph/tests/partial_spec.av
+sh tools/watch.sh 3500 ./build/avra test graph/tests/storage_spec.av
+sh tools/watch.sh 3500 ./build/avra test graph/tests/tombstone_spec.av
 sh tools/watch.sh 3500 ./build/avra build graph
 sh tools/watch.sh 3500 ./build/avra build graph/tests/smoke
-graph/tests/smoke/src/main graph/src/main
-sh tools/watch.sh 3500 ./build/avra build graph/tests/unrelated/src/main.av
-graph/tests/unrelated/src/main
+graph/tests/smoke/main graph/main
+sh tools/watch.sh 3500 ./build/avra build graph/tests/unrelated/main.av
+graph/tests/unrelated/main
 ```
 
-The engine's rows are declared in `src/store/engine.av`; adding an engine
+The engine's rows are declared in `store/engine.av`; adding an engine
 need is a model plus its accessors, never hand SQL. User ontology types are
 declared in a models module and never become tables — their claims are
 rows in `ClaimRow`.

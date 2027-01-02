@@ -1,5 +1,5 @@
 //! ONE PART OF A BENCHMARK, IN A PROCESS OF ITS OWN: the runner names the part in `BENCH_PART` and each size in
-//! `BENCH_<SIZE>`, so what the system counts of the process is that part's alone. `avra/src/part.av` is the same.
+//! `BENCH_<SIZE>`, so what the system counts of the process is that part's alone. `avra/part.av` is the same.
 use std::time::Instant;
 
 /// The part the runner asks for.

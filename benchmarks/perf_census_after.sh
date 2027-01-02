@@ -6,7 +6,7 @@
 # changes. Run under the watchdog, one heavy process at a time.
 set -eu
 cd "$(dirname "$0")/.."
-prog=benchmarks/tasks/drain/avra/src/main
+prog=benchmarks/tasks/drain/avra/main
 pkg=benchmarks/tasks/drain/avra
 
 make -s libs

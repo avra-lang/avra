@@ -149,7 +149,7 @@ run_hook "$d"
     fail "16. staged Avra with no avra3 must be refused, gave $status: $err"
 
 avra3_at "$d/$built/avra3"
-for left in tools/laws/witnesses/x tools/program-refusals/x packages/avra2/src packages/cli/src packages/std-avrac/src packages/std-build packages/std-program; do
+for left in tools/laws/witnesses/x tools/program-refusals/x packages/avra2 packages/cli/src packages/std-avrac/src packages/std-build packages/std-program; do
     mkdir -p "$d/$left"
     staged "$d" "$left/b.av" 'BROKEN  BROKEN'
 done

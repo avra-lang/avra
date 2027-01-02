@@ -210,12 +210,12 @@ while [ "$r" -le "$rounds" ]; do
     FLOW_SUFFIX=""
     for p in $programs; do
         FLOW_ROW=$p
-        ran avra "$here/avra/$p/src/main"
+        ran avra "$here/avra/$p/main"
     done
     for t in $twins; do
         [ "$t" = parked ] && continue
         FLOW_ROW=$t
-        rowed avra "$tasks/$t/avra/src/main"
+        rowed avra "$tasks/$t/avra/main"
     done
     FLOW_ROW=spawn_bench
     ran c "$out/spawn_bench_today" c
@@ -250,7 +250,7 @@ for n in $sizes; do
         for e in avra go1 goN; do echo "$e parked_$n not run: $((free_kb / 1024)) MiB available, $((n * 8 / 1024)) MiB asked for" >> "$out/raw"; done
         continue
     fi
-    rowed avra env BENCH_N=$n BENCH_HOLD_MS=$hold "$tasks/parked/avra/src/main"
+    rowed avra env BENCH_N=$n BENCH_HOLD_MS=$hold "$tasks/parked/avra/main"
     rowed go1 env BENCH_N=$n GOMAXPROCS=1 "$out/go/parked"
     rowed goN env BENCH_N=$n "$out/go/parked"
 done

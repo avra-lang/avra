@@ -1,0 +1,223 @@
+use @std.json.{Json, field}
+use commands.{
+    contract_failures,
+    gate_fixture_failures,
+    peer_fixture_failures,
+    peer_fixture_refused,
+    part_beside,
+    part_recorded,
+    part_again,
+    counted_rows,
+    least_rows,
+    disagreements,
+    Measure,
+    Run,
+    Said,
+    flow_fixture_failures,
+    general,
+    thousands_grouped,
+    repr,
+    parse_rows,
+    dumped,
+    SPACED,
+    TIGHT,
+    Layout,
+    flow_table_rows,
+    FlowLine,
+    full_flow_table,
+    gate_flow_table,
+    collection_faults,
+    Timed,
+    package_kind,
+    BenchPackage,
+    build_tally,
+}
+
+spec "bench — the suite's rules on fixtures" {
+    then "the row contract holds" { contract_failures().is_empty() }
+    then "the baseline gate's rules hold" { gate_fixture_failures().is_empty() }
+    then "the target gate refuses both rows past their target" { peer_fixture_refused() == 2 }
+    then "the target gate's rules hold" { peer_fixture_failures().is_empty() }
+    then "the flow gate's rules hold" { flow_fixture_failures().is_empty() }
+}
+
+spec "bench — a part beside its peer's of the same run" {
+    then "a time at its target passes, and one past it by no more than a run's noise" {
+        part_beside(120.0, 2000.0, null).is_empty() && part_beside(179.0, 2000.0, null).is_empty()
+    }
+    then "a time past the noise it is given is refused" { part_beside(181.0, 2000.0, null) == ["FAIL: 1.81x of rust, past 1.80x"] }
+    then "memory is judged beside the peer's, with no slack where its unit is given none" { part_beside(100.0, 2500.0, null) == ["FAIL: 1.25x of rust, past 1.20x"] }
+    then "memory under the least judged passes at any ratio" { part_beside(100.0, 999.0, null).is_empty() }
+    then "an owed time stands at what it is owed" { part_beside(400.0, 2000.0, 4.0).is_empty() }
+    then "an owed time that got worse is refused" { part_beside(601.0, 2000.0, 4.0) == ["FAIL: 6.01x of rust, past 6.00x"] }
+    then "an owed time that reached its target asks for its line" { part_beside(120.0, 2000.0, 4.0)[0].starts_with("PAID: 1.20x") }
+    then "Avra's counts, memory and answer are recorded for the platform, its time and its misses nowhere" {
+        part_recorded("avra") == [
+            "",
+            "linux-x86_64|avra|values/one|p_instructions",
+            "",
+            "linux-x86_64|avra|values/one|p_kb",
+            "linux-x86_64|avra|values/one|p_sum",
+        ]
+    }
+    then "nothing of the peer's is recorded" { part_recorded("rust").all(it == "") }
+    then "memory inside its margin and what runs of one program differ by passes" { part_again(2299.0, 1000000.0).is_empty() }
+    then "memory past both is refused" { part_again(2301.0, 1000000.0) == ["FAIL: 1.15x past the 1.05x and 200 KB gate"] }
+    then "a count of instructions is given its margin alone" { part_again(2000.0, 1051000.0) == ["FAIL: 1.05x past the 1.05x gate"] }
+}
+
+fn read_once(name: string, value: float) -> Measure { Measure { name: name, unit: "ms", value: value, samples: 1 } }
+
+fn run_of_rows(language: string, rows: List<Measure>) -> Run {
+    Run { benchmark: "values/one", language: language, version: "", machine: "", at: "", rows: rows, notes: "" }
+}
+
+spec "bench — many runs of one part" {
+    then "a row keeps its least, the most beside it and how many runs it had" {
+        match least_rows(
+            [read_once("a", 3.0), read_once("b", 7.0), read_once("a", 2.0), read_once("a", 5.0)],
+            [],
+        ) {
+            .Ok(rows) -> rows.map(it.name) == ["a", "b"] &&
+                rows[0].value == 2.0 &&
+                (rows[0].most ?? 0.0) == 5.0 &&
+                rows[0].samples == 3 &&
+                rows[1].most == null,
+            .Err(_) -> false,
+        }
+    }
+    then "a witness that changed between runs is refused" {
+        match least_rows([read_once("a", 3.0), read_once("a", 2.0)], ["a"]) {
+            .Err(why) -> why == "row a: its answer changed from one run to the next",
+            .Ok(_) -> false,
+        }
+    }
+    then "a witness two languages answer differently is named with both" {
+        disagreements(
+            [run_of_rows("rust", [read_once("a", 3.0)]), run_of_rows("avra", [read_once("a", 2.0)])],
+            ["a"],
+        ) == ["row a: rust answers 3, avra answers 2"]
+    }
+    then "one they answer alike is not" {
+        disagreements(
+            [run_of_rows("rust", [read_once("a", 3.0)]), run_of_rows("avra", [read_once("a", 3.0)])],
+            ["a"],
+        ).is_empty()
+    }
+    then "a counter's line is a row of the part, and one it could not count is none" {
+        let rows = counted_rows(
+            "# started\n\n120,,instructions:u,99,100.00,,\n<not counted>,,cache-misses:u,0,,\n",
+            "p",
+            [
+                Said { key: "instructions:u", text: "instructions" },
+                Said { key: "cache-misses:u", text: "misses" },
+            ],
+        )
+        rows.map(it.name) == ["p_instructions"] && rows[0].value == 120.0
+    }
+}
+
+spec "bench — a float spelled as the report spells it" {
+    then "`%.4g` drops trailing zeros and takes the exponent past its digits" {
+        general(250.0, 4) == "250" &&
+            general(123.45, 4) == "123.5" &&
+            general(49995000.0, 4) == "5e+07" &&
+            general(0.00012345, 4) == "0.0001234" &&
+            general(0.15 / 1000000.0, 4) == "1.5e-07" &&
+            general(0.0, 4) == "0"
+    }
+    then "`%.3g` carries into the next power" { general(9.995, 3) == "9.99" && general(99950.0, 3) == "1e+05" }
+    then "`{:,.0f}` groups by thousands" {
+        thousands_grouped(1234567.5) == "1,234,568" &&
+            thousands_grouped(999.0) == "999" &&
+            thousands_grouped(0.4) == "0"
+    }
+    then "`repr` keeps a point and takes the exponent outside [-4, 16)" {
+        repr(52.0) == "52.0" &&
+            repr(333283335000.0) == "333283335000.0" &&
+            repr(10000000000000000.0) == "1e+16" &&
+            repr(0.00001) == "1e-05"
+    }
+    then "infinity is spelled as a word" { general(0.0 - 1.0 / 0.0, 4) == "-inf" }
+}
+
+spec "bench — the row contract" {
+    then "a row and a note parse, and a duplicate row keeps its first place" {
+        match parse_rows("a\t1\tns\t5\n#  note\nb\t2.5\tx\t1\na\t3\tns\t2\n") {
+            .Ok(p) -> p.rows.map(it.name).join(",") == "a,b" &&
+                p.rows[0].value == 3.0 &&
+                p.notes.join("|") == "note",
+            .Err(_) -> false,
+        }
+    }
+    then "a line that is not four tab-separated fields is refused" { parse_rows("a 1 ns 5\n") is .Err }
+    then "a value that is not a number names its row" {
+        match parse_rows("a\tx\tns\t5\n") {
+            .Err(why) -> why == "row a: could not convert string to float: 'x'",
+            .Ok(_) -> false,
+        }
+    }
+}
+
+spec "bench — JSON as the suite's files hold it" {
+    then "keys sort, and a printed row spaces its separators" {
+        dumped(Json.Obj([field("b", Json.Int(1)), field("a", Json.Float(2.0))]), SPACED) == "{\"a\": 2.0, \"b\": 1}"
+    }
+    then "a stored row is tight" {
+        dumped(Json.Obj([field("k", Json.Arr([Json.Str("x"), Json.Null]))]), TIGHT) == "{\"k\":[\"x\",null]}"
+    }
+    then "past ASCII is escaped, a pair past the basic plane" {
+        dumped(Json.Str("é—😀\n\""), TIGHT) == "\"\\u00e9\\u2014\\ud83d\\ude00\\n\\\"\""
+    }
+    then "an indented document keeps an empty object bare" {
+        dumped(
+            Json.Obj([field("rows", Json.Obj([])), field("schema", Json.Int(1))]),
+            Layout.Indented(2),
+        ) == "{\n  \"rows\": {},\n  \"schema\": 1\n}"
+    }
+}
+
+/// Two rounds of one row, Go's once, and a run that left words.
+fn flow_fixture() -> List<FlowLine> {
+    flow_table_rows(
+        "avra spawn_fiber 300 1\navra spawn_fiber 100 1\ngo1 spawn_fiber 50 1\ngoN spawn_fiber exit 1: gone\n",
+    )
+}
+
+spec "bench — the flow table" {
+    given "two rounds of one row, and a row that left words" {
+        then "a row reads least (median), words stand as written" {
+            full_flow_table(flow_fixture())[2] == "| spawn_fiber | 100 ns (200 ns) | 50.0 ns | exit 1: gone | — |"
+        }
+        then "the G1 view passes a row AT 2x Go's best" {
+            let t = gate_flow_table(flow_fixture())
+            t.fails == 0 &&
+                t.said[3] == "| spawn + join, one at a time | 50.0 ns | — | 100 ns | 2.00x | ≤ 2x | PASS |"
+        }
+    }
+}
+
+spec "bench — the collection table's faults" {
+    then "a checksum the engines disagree on is named" {
+        let timed = [
+            Timed { engine: "avra", row: "C1", sum: "1", ns: 1.0 },
+            Timed { engine: "rust", row: "C1", sum: "2", ns: 1.0 },
+        ]
+        collection_faults(timed)[0] == "checksum mismatch, C1: ['1', '2']"
+    }
+    then "a row the table does not know is named" {
+        collection_faults([Timed { engine: "avra", row: "C99", sum: "1", ns: 1.0 }]).contains(
+            "row C99 is not in the table",
+        )
+    }
+}
+
+spec "bench --build — which packages are programs" {
+    then "a manifest declaring a [bin] is a program" {
+        package_kind("d", "[package]\nname = \"x\"\n\n[bin]\npath = \"src/run.av\"\n", false) is .Program
+    }
+    then "a package holding main.av is a program" { package_kind("d", "[package]\n", true) is .Program }
+    then "a package with neither is a library, skipped" { package_kind("d", "[package]\n[dependencies]\n", false) is .Library }
+    then "a `[bin]` inside another word is no bin" { package_kind("d", "# not [bin] here\n", false) is .Library }
+    then "the tally names each count" { build_tally(3, 1, 2) == "bench-build: 3 built, 1 failed, 2 skipped (libraries)" }
+}

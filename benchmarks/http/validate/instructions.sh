@@ -23,7 +23,7 @@ count() {
 printf '| row | Avra | Rust | C |\n|---|---|---|---|\n'
 for row in parse valid refused; do
     printf '| %s | %s | %s | %s |\n' "$row" \
-        "$(count "$row" "$here/src/main" "")" \
+        "$(count "$row" "$here/main" "")" \
         "$(count "$row" "$here/rust/target/release/validate-bench-rust" "")" \
         "$(count "$row" build/validate-bench-c "$here/payloads")"
 done

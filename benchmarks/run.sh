@@ -22,7 +22,7 @@
 # A row Go never measures is a SKIP, a row Go measures elsewhere but not
 # here is a word, and `--require` turns that word into a refusal. The
 # target factors are data in bench.toml's [gate.target.<language>].
-# The runner is wisp's `bench` command (packages/wisp/src/commands/bench.av).
+# The runner is wisp's `bench` command (packages/wisp/commands/bench.av).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 exec "$root/wisp" bench "$@"
