@@ -2,10 +2,13 @@
 //! tree the store was filled in. Every lane and every runner works in such a copy, and no other row says what it pays for that:
 //! each of them stands in one copy alone.
 //!
+//! Where the store was filled for this row alone, it was in the after's own copy, and the other tree is the second.
+//!
 //! THE FIRST CHECK AFTER A CHANGE OF COPY IS TOLD AND HELD TO NOTHING. Each after it is held.
 use measure.limit.{MeasureJudged, MeasureLimit}
 use measure.reading.{MeasureAmount, MeasureReading, MeasureSeat, MeasureSubject}
 use runs.checked.{least_checked, store_linked}
+use runs.doubted.{WispDoubted, blamed, doubt_beside}
 use runs.unkept.{gone}
 
 /// How often the edit is made and taken back in each copy.
@@ -18,26 +21,34 @@ const COPIED_TIMES: int = 20
 const COPY_LIMIT: MeasureLimit = .Beside(105, 0)
 
 impl WispLandingRun {
-    /// The library edit checked in `own`'s copy and then in the tree its store was filled in, over one store begun as links to
-    /// `own`'s; nothing where no such tree stands.
-    fn copies_checked(own: WispLandingSide) -> Result<List<MeasureJudged>, string> {
-        let home? = self.home else { return .Ok([]) }
-        let place? = LANDING_PLACES.find(it.edit == .Library) else { return .Ok([]) }
+    /// The library edit checked in the copy `own`'s store was not filled in and then in the one it was, over one store begun as links to
+    /// `own`'s; nothing where no second copy stands.
+    fn copies_checked(own: WispLandingSide) -> Result<WispDoubted, string> {
+        let none = WispDoubted { rows: [] }
+        let home? = self.home else { return .Ok(none) }
+        let place? = LANDING_PLACES.find(it.edit == .Library) else { return .Ok(none) }
         let there = own with { store: "${own.store}.copies" }
-        let first = there with { at: home }
+        let tree = there with { at: home }
         store_linked(own.store, there.store)?
         // a check that fails leaves the edit in what may be a lane's own tree
-        let stood = first.text(place.file)?
+        let stood = tree.text(place.file)?
         defer {
-            let _ = first.writes(place.file, stood) catch why -> {
+            let _ = tree.writes(place.file, stood) catch why -> {
                 println("  !! ${why}")
                 false
             }
         }
-        let second = self.copy_turns(there, place, 0)?
-        let back = self.copy_turns(first, place, COPY_TURNS)?
+        let second = self.copy_turns(if self.emptied { tree } else { there }, place, 0)?
+        let back = self.copy_turns(if self.emptied { there } else { tree }, place, COPY_TURNS)?
         gone(there.store)?
-        .Ok(copies_judged(second, back))
+        let rows = copies_judged(second, back)
+        let least = (copy: List<WispLanded>) -> [least_checked(copy.drop(1))]
+        .Ok(
+            WispDoubted {
+                rows: rows,
+                dear: blamed(rows.all(it.held()), least(second), least(back)),
+            },
+        )
     }
 
     /// The checks in the copy `side` after `place` was edited, each by a text of its own, the first putting in `from` more than the least.
@@ -54,18 +65,19 @@ impl WispLandingRun {
 /// The checks `second` of an edit in the second copy held to those in the first, made after them; and what the first of each ran.
 export fn copies_judged(second: List<WispLanded>, first: List<WispLanded>) -> List<MeasureJudged> {
     let held = least_checked(second.drop(1))
-    let by = least_checked(first.drop(1)).counted?.own
-    let told = (b: WispLanded, name: MeasureSubject) -> MeasureJudged {
+    let beside = least_checked(first.drop(1))
+    let by = beside.counted?.own
+    let told = (b: WispLanded, name: MeasureSubject) -> (MeasureJudged {
         reading: copy_reading(b, name),
         limit: MeasureLimit.Shown,
-    }
+    }).with_words(doubt_beside(b.done))
     [
-        MeasureJudged {
+        (MeasureJudged {
             reading: copy_reading(held),
             limit: COPY_LIMIT,
             by: by,
             unmatched: if held.counted == null || by == null { "this machine counted no instructions" } else { null },
-        },
+        }).with_words(doubt_beside(held.done, beside.done, "in the first copy")),
         told(second[0], "first there"),
         told(first[0], "first back"),
     ]

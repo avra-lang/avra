@@ -12,6 +12,7 @@ use measure.kept.{MeasureBook}
 use measure.limit.{MeasureJudged}
 use runs.ceiling.{ceilings_judged}
 use runs.counted.{counted_at, counted_into}
+use runs.doubted.{WispDoubted, blamed}
 use runs.edit.{WispEdit}
 use runs.unkept.{gone}
 
@@ -44,17 +45,28 @@ export fn store_linked(from: WispPath, at: WispPath) -> Result<bool, string> {
 impl WispLandingRun {
     /// The after's checks held to `book`. The before checks too where one is past its ceiling, since what it is past as well is not
     /// of this change.
-    fn checks(book: MeasureBook) -> Result<List<MeasureJudged>, string> {
+    fn checks(book: MeasureBook) -> Result<List<MeasureJudged>, string> { self.undoubted((run) -> run.checks_read(book)) }
+
+    /// The same over the stores it has, whatever those cost; the before unasked where the after's own store is dear, for both are read again.
+    fn checks_read(book: MeasureBook) -> Result<WispDoubted, string> {
         let began = self.checks_begun(.After, self.after)?
         let copies = self.copies_checked(began.own)?
         let after = self.checks_by(.After, began)?
         let alone = ceilings_judged(after, book, .CheckCeiling)
-        if alone.all(it.held()) { return .Ok(alone.concat(copies)) }
+        let rows = alone.concat(copies.rows)
+        let stand = alone.all(it.held())
+        let dear = blamed(stand, after, []) ?? copies.dear
+        if stand || dear != null && !self.emptied { return .Ok(WispDoubted { rows: rows, dear: dear }) }
         let before = self.before_checked() catch why -> {
             println("  the before does not check it: ${first_refusal(why)}")
             []
         }
-        .Ok(ceilings_judged(after.concat(before), book, .CheckCeiling).concat(copies))
+        .Ok(
+            WispDoubted {
+                rows: ceilings_judged(after.concat(before), book, .CheckCeiling).concat(copies.rows),
+                dear: dear ?? blamed(stand, [], before),
+            },
+        )
     }
 
     fn before_checked() -> Result<List<WispLanded>, string> { self.checks_by(.Before, self.checks_begun(.Before, self.before)?) }
@@ -129,7 +141,9 @@ impl WispLandingRun {
 
     /// What `own` checks checked by it after `edit`, and its store left at rest.
     fn checked(side: WispSide, own: WispLandingSide, edit: WispEdit) -> Result<WispLanded, string> {
-        let asked = own.asked(["check", joined_path(own.at, own.checks)])
+        let record = "${own.store}.work"
+        if exists(record) { gone(record)? }
+        let asked = leaving_work(own.asked(["check", joined_path(own.at, own.checks)]), record)
         let paced = if edit == .First { asked } else { on_one_core(asked) }
         let counting = "${own.store}.count"
         let ran = self.checked_to_end(
@@ -147,7 +161,7 @@ impl WispLandingRun {
                 edit: edit,
                 took: ran.took_ms,
                 peak: null,
-                done: null,
+                done: work_at(record),
                 counted: counted,
             },
         )

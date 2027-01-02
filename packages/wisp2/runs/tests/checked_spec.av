@@ -1,7 +1,8 @@
 // The checks and the development builds of a landing's table: which are made, in which order, and what they leave behind.
 use @std.engine.hash.{EngineHash, hashes}
 use @std.engine.store.{EnginePath, disk_store}
-use @std.io.{env, exists, list_dir, make_dirs, removed_tree, text_at}
+use @std.engine.work.{EngineWorkDone}
+use @std.io.{env, exists, list_dir, make_dirs, removed_tree, text_at, write_bytes}
 use @std.path.{joined_path}
 use @std.test.{must, same, write_file}
 use commands.steps.{printed, run_of}
@@ -19,9 +20,10 @@ use runs.switched.{SWITCHED_LEAST, SWITCHED_TURNS}
 use runs.workload.{WispPath}
 
 /// A stand-in for a compiler: it says beside its store what it was asked and of what, how many of the files the edits are made in hold an edit, and
-/// how long each is. The graph of its store is just laid once it built an edit.
+/// how long each is. The graph of its store is just laid once it built an edit. It leaves for its work the record that stands beside its store.
 const STAND_IN: string = """#!/bin/sh
 [ "$1" = --collect ] && exit 0
+[ -f $AVRA_MACHINE_STORE_DIR.record ] && cp $AVRA_MACHINE_STORE_DIR.record $AVRA_WORK_FILE
 case "$1" in */*) set -- built "$1"; l=4400; [ -f $AVRA_MACHINE_STORE_DIR.laid ] && l=4; echo "the graph begun from: ab, $l places learned since it was laid; kept now: cd" >&2 ;; esac
 t=$(echo $2 | sed "s,/packages/[^/]*$,,"); n=0; for f in $(cat $t/edited); do cmp -s $t/$f $t.stood/$f || n=$((n+1)); done; [ $n -gt 0 ] && touch $AVRA_MACHINE_STORE_DIR.laid
 echo "$1 $2" >>$AVRA_MACHINE_STORE_DIR.asked
@@ -82,6 +84,36 @@ fn asked(name: string) -> List<string> {
     let at = bench(name)
     if laid(at).checks(MeasureBook { kept: [] }) is .Err(why) { return [why] }
     [(text_at(joined_path(at, "${s}.store.checks.said")) ?? "nothing").trim().split("\n").join(", ") for s in ["after", "before"]]
+}
+
+/// A check over the store `store` of the bench at `at` leaves word that it settled `settled` answers one by one.
+fn recorded(at: WispPath, store: WispPath, settled: int) {
+    let done = EngineWorkDone {
+        work: [],
+        instructions: null,
+        peak_octets: 0,
+        settled: settled,
+        in_doubt: 3,
+    }
+    let _ = must(write_bytes(joined_path(at, "${store}.record"), done.saved()))
+}
+
+/// The bench `name` where the store of `side` is dear and no store begun from nothing is: whether every row says it was read again, what
+/// that side settled first and then, and whether each side checked over the store it had first.
+fn read_again(name: string, side: string) -> string {
+    let at = bench(name)
+    recorded(at, "${side}.store.checks", 48895)
+    recorded(at, "${side}.store.emptied.checks", 14)
+    let rows = laid(at).checks(MeasureBook { kept: [] }) catch _ -> []
+    let again = !rows.is_empty() &&
+        rows.all(
+            it.reading.seat.what.contains(
+                "READ AGAIN, for the ${side}'s store settled 48895 one by one after ",
+            ),
+        )
+    let asked = (s: string) -> exists(joined_path(at, "${s}.said"))
+    let both = ["after", "before"].all(asked("${it}.store.emptied.checks"))
+    "${again && both} 48895 then ${if rows.all(it.reading.seat.what.contains("14 settled one by one")) { 14 } else { 0 }}; after ${asked("after.store.checks")}, before ${asked("before.store.checks")}"
 }
 
 /// What `script` prints, run in the folder `at`.
@@ -183,6 +215,23 @@ spec "the checks of a landing's table" {
     then "hold the signature edited between two methods as a row of its own" {
         let rows = laid(bench("between")).checks(MeasureBook { kept: [] }) catch _ -> []
         same("${rows.filter(it.reading.seat.edit == .Signature).length}", "1")
+    }
+
+    then "say of each how many answers it settled one by one and left in doubt" {
+        let at = bench("doubted")
+        recorded(at, "after.store.checks", 14)
+        let rows = laid(at).checks(MeasureBook { kept: [] }) catch _ -> []
+        same(
+            "${!rows.is_empty()} ${rows.all(it.reading.seat.what.contains(", 14 settled one by one and 3 left in doubt"))} ${exists(joined_path(at, "after.store.emptied.checks.said"))}",
+            "true true false",
+        )
+    }
+
+    then "are made again by both sides, each over a store that held nothing, where either settled many, and every row says so" {
+        same(
+            [read_again("dear-after", "after"), read_again("dear-before", "before")].join("\n"),
+            "true 48895 then 14; after true, before false\ntrue 48895 then 14; after true, before true",
+        )
     }
 
     then "leave the store they are read over as it stood" {
@@ -311,9 +360,22 @@ spec "a library edit in a second copy of the tree" {
             "${["check 1, check 0" for _n in 0..6].join(", ")} false",
         )
     }
+    then "is made first in the tree its store was not filled in, wherever that is" {
+        let first = (name: string, emptied: bool) -> {
+            let at = bench(name)
+            let run = laid(at) with { home: joined_path(at, "before"), emptied: emptied }
+            let _ = must(run.copies_checked(run.after))
+            (text_at(joined_path(at, "after.store.copies.asked")) ?? "nothing").split("\n")[0]
+                .replace(at, "")
+        }
+        same(
+            "${first("copies-pooled", false)}; ${first("copies-emptied", true)}",
+            "check /after/packages/avra3; check /before/packages/avra3",
+        )
+    }
     then "is asked nowhere where the stores began with nothing" {
         let run = laid(bench("copies-none"))
-        (run.copies_checked(run.after) catch why -> []).is_empty() &&
+        (must(run.copies_checked(run.after))).rows.is_empty() &&
             !exists(joined_path(run.after.at, "../after.store.copies.said"))
     }
 }
@@ -366,6 +428,16 @@ spec "a small edit checked in the compiler's library" {
         same(
             "${why}${said("before")}\n${said("after")}\n${exists(joined_path(at, "after.store.library"))}",
             "${all}\n${all}\nfalse",
+        )
+    }
+    then "is made again by both where the before alone settled many" {
+        let at = bench("library-dear")
+        recorded(at, "before.store.library", 48895)
+        let rows = must(laid(at).library_checks())
+        let asked = (s: string) -> exists(joined_path(at, "${s}.store.emptied.library.said"))
+        same(
+            "${rows.length} ${rows.all(it.reading.seat.what.contains("READ AGAIN"))} ${asked("before")} ${asked("after")} ${exists(joined_path(at, "after.store.emptied"))}",
+            "4 true true true false",
         )
     }
     then "finds a file where the commit before kept it, in its package's `src/`, and where it stands else" {
