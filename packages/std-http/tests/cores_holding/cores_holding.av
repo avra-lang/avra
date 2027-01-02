@@ -1,53 +1,76 @@
-// A core holds the descriptors it was given and none else of its parent's: the parent's lock file and the socket it listens
+// A core holds the descriptor it was given and none else of its parent's: the parent's lock file and the socket it listens
 // on beside the one served are closed in the core, and stand in the parent.
-use @std.io.{list_dir, make_dirs, opened_for_append, read_text, removed_tree}
+//
+// Each descriptor is told by what it is, never counted: a process's scheduler opens its own at its first wait, and whether
+// the parent waits for its core at all rests on which of the two is faster.
+use @std.io.{identity, list_dir, make_dirs, opened_for_append, read_text, removed_tree}
 use @std.net.{listen}
 use @std.test.{must, write_file}
 use @std.text.{parse_int}
 use @std.time.{stamp}
 
 extern fn avra_locks_held() -> i32
+extern fn avra_net_local_port(fd: int) -> int
 extern fn avra_cores_group(count: int) -> int
 extern fn avra_cores_fork(group: int, serving: int) -> int
 extern fn avra_cores_leave(group: int, core: int, accepted: int, err: int) -> int
 extern fn avra_cores_end_fd(group: int, core: int) -> int
 extern fn avra_cores_heard(group: int, core: int) -> int
 extern fn avra_cores_result(group: int) -> int
-extern fn avra_fiber_park_fd(fd: int, events: int, timeout_ms: int) -> int
+extern fn avra_fiber_park_fd(fd: int, writable: int, timeout_ms: int) -> int
 
-let dir = "/tmp/avra-http-cores-holding/${stamp()}"
-must(make_dirs(dir))
+/// What the parent opened: its lock file by its identity, its sockets by the ports they listen on.
+type Opened = { lock: int?, served: int, beside: int }
 
-/// How many descriptors this process has open, and how many locks it holds.
-fn open_here() -> List<int> { [must(list_dir("/dev/fd")).length, avra_locks_held()] }
+/// The identity of the file the descriptor `fd` holds, read through it each time: by its path one may wear another device.
+fn file_at(fd: int) -> int? { identity("/dev/fd/${fd}") }
 
-/// What a core of this process, given `serving`, has open.
-fn open_in_core(dir: string, serving: int) -> List<int> {
+/// What the descriptor `fd` is, among what the parent opened, `o`; none where it is no file and no socket.
+fn told(fd: int, o: Opened) -> string? {
+    let file = file_at(fd)
+    if file != null { return if file == o.lock { "lock" } else { "another file" } }
+    let port = avra_net_local_port(fd)
+    when {
+        port < 0 -> null
+        port == o.served -> "served"
+        port == o.beside -> "beside"
+        _ -> "another socket"
+    }
+}
+
+/// Each file and each socket this process has open past the standard three, as `told` names it.
+fn open_here(o: Opened) -> List<string> {
+    [name! for entry in must(list_dir("/dev/fd")) for fd in [parse_int(entry) ?? -1] if fd > 2 for name in [told(fd, o)] if name != null]
+}
+
+/// What a core of this process, given `serving`, has open of `o`, and how many locks it holds.
+fn core_says(dir: string, serving: int, o: Opened) -> string {
     let group = avra_cores_group(1)
     let core = avra_cores_fork(group, serving)
     if core == 0 {
-        write_file("${dir}/core", open_here().map((n) -> "${n}").join(" "))
+        write_file(
+            "${dir}/core",
+            "${open_here(o).join(", ")}; locks it holds: ${avra_locks_held()}",
+        )
         let _ = avra_cores_leave(group, core, 0, 0)
     }
     while avra_cores_heard(group, 0) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, 0), 0, 50) }
     let _ = avra_cores_result(group)
-    must(read_text("${dir}/core")).split(" ").map((n) -> parse_int(n) ?? -1)
+    must(read_text("${dir}/core"))
 }
 
-let bare = open_in_core(dir, -1)
+let dir = "/tmp/avra-http-cores-holding/${stamp()}"
+must(make_dirs(dir))
 let lock = must(opened_for_append("${dir}/lock"))
 must(lock.locked())
 let served = must(listen("127.0.0.1", 0))
 let beside = must(listen("127.0.0.1", 0))
-let before = open_here()
-let holding = open_in_core(dir, must(served.live("run")))
-let after = open_here()
+let opened = Opened { lock: file_at(lock.fd), served: served.port, beside: beside.port }
+println("open in the core: ${core_says(dir, must(served.live("run")), opened)}")
+let still = open_here(opened)
 let other = must(opened_for_append("${dir}/lock"))
 println(
-    "more open in the core than in a core of a parent that held nothing: ${holding[0] - bare[0]}; locks it holds: ${holding[1]}",
-)
-println(
-    "the parent keeps what it had open: ${before[0] == after[0]}; locks it holds: ${after[1]}; another may take its lock: ${must(other.locked())}",
+    "the parent keeps what it had open: ${["lock", "served", "beside"].all((name) -> still.contains(name))}; locks it holds: ${avra_locks_held()}; another may take its lock: ${must(other.locked())}",
 )
 let _ = must(beside.close())
 let _ = must(removed_tree(dir))
