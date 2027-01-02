@@ -8,7 +8,7 @@
 //! a representation technique declined in it, and why. It
 //! reads the store and keeps nothing, so a second asking answers what the
 //! first did. This file is wiring and text alone.
-use @std.cli.{CliResult, Runnable, command, arg, flag}
+use @std.cli.{CliResult, command, arg, flag}
 use @std.avrac.compiler.{ItemKind, avra_fact_definitions, cost_remarks, file_declares, lowered_fn}
 use @std.avrac.core.{CalledFn, CostRemark, distinct, flatten, hex_word}
 use @std.io.{read_text, env}
@@ -18,8 +18,6 @@ use @std.program.disk_store.{DiskStore, disk_store_at, pack_questions, packs_lis
 use @std.program.layered_store.{program_store_at}
 use @std.program.query_engine.{query_engine}
 use @std.text.{pad_left, pad_right, parse_int, text_before}
-
-type ExplainCmd = {}
 
 /// What `avra explain` was asked: about what, in which form, and the
 /// directory a relative target is read from.
@@ -40,21 +38,19 @@ enum Subject {
 /// A subject and the package it is asked of.
 type Aim = { root: string, subject: Subject }
 
-impl Runnable for ExplainCmd {
-    fn run(args: CliResult) -> int {
-        printed(
-            explain_answer(
-                Asked {
-                    target: args.arg("target"),
-                    from: here(),
-                    stats: args.has_flag("stats"),
-                    why: args.has_flag("why"),
-                    sites: args.has_flag("sites"),
-                    cost: args.has_flag("cost"),
-                },
-            ),
-        )
-    }
+fn run_explain(args: CliResult) -> int {
+    printed(
+        explain_answer(
+            Asked {
+                target: args.arg("target"),
+                from: here(),
+                stats: args.has_flag("stats"),
+                why: args.has_flag("why"),
+                sites: args.has_flag("sites"),
+                cost: args.has_flag("cost"),
+            },
+        ),
+    )
 }
 
 /// An answer's lines to stdout and 0, a refusal's to stderr and 1.
@@ -195,8 +191,7 @@ impl Kept {
         [
             "${spoken(q)}  ${if answer == null { "-" } else { digest(answer!) }}",
             "  reads ${reads.length}",
-        ]
-            .concat([self.read_line(r) for r in reads])
+        ].concat([self.read_line(r) for r in reads])
     }
 
     /// Each question whose newest answer read `question`.
@@ -291,8 +286,9 @@ fn query_answer(kept: Kept, root: string, from: string, label: string) -> Lines 
     let subject = label.substring(open + 1, label.length - 1)
     if !kept.questions.any(it.query_name == query) {
         return .Err(
-            [no_such_query(query)]
-                .concat(["  ${n}" for n in distinct([q.query_name for q in kept.questions])]),
+            [no_such_query(query)].concat(
+                ["  ${n}" for n in distinct([q.query_name for q in kept.questions])],
+            ),
         )
     }
     let path = normalized(joined_path(from, subject))
@@ -358,14 +354,16 @@ fn sites_answer(a: Asked, root: string, subject: Subject) -> Lines {
     let disk? = disk_at(root, "") else { return .Err([no_std()]) }
     let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
     let engine = query_engine(store, avra_fact_definitions(), disk.name)
-    let file? = [disk.file_at(p) for p in disk.held(engine)]
-        .find((f) -> file_declares(engine, f).names.any(it.kind is .Fn && it.name == name)) else { return .Err([no_such_fn(name)]) }
+    let file? = [disk.file_at(p) for p in disk.held(engine)].find(
+        (f) -> file_declares(engine, f).names.any(it.kind is .Fn && it.name == name),
+    ) else { return .Err([no_such_fn(name)]) }
     let lowered? = lowered_fn(engine, file, name) else { return .Err([no_sites(name)]) }
     store_kept(engine, store)
     if lowered.callees.is_empty() { return .Err([no_sites(name)]) }
     .Ok(
-        ["${name} calls ${lowered.callees.length}"]
-            .concat(["  ${c.symbol} — ${resolved_as(c)}" for c in lowered.callees]),
+        ["${name} calls ${lowered.callees.length}"].concat(
+            ["  ${c.symbol} — ${resolved_as(c)}" for c in lowered.callees],
+        ),
     )
 }
 
@@ -382,8 +380,9 @@ fn cost_answer(a: Asked, root: string, subject: Subject) -> Lines {
     let disk? = disk_at(root, "") else { return .Err([no_std()]) }
     let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
     let engine = query_engine(store, avra_fact_definitions(), disk.name)
-    let file? = [disk.file_at(p) for p in disk.held(engine)]
-        .find((f) -> file_declares(engine, f).names.any(it.kind is .Fn && it.name == name)) else { return .Err([no_such_fn_cost(name)]) }
+    let file? = [disk.file_at(p) for p in disk.held(engine)].find(
+        (f) -> file_declares(engine, f).names.any(it.kind is .Fn && it.name == name),
+    ) else { return .Err([no_such_fn_cost(name)]) }
     let remarks = cost_remarks(engine, file, name).remarks
     store_kept(engine, store)
     if remarks.is_empty() { return .Ok(["${name}: no technique declined in its body"]) }
@@ -394,15 +393,13 @@ fn cost_answer(a: Asked, root: string, subject: Subject) -> Lines {
     }
     let reasons = distinct([reason_line(r) for r in remarks])
     .Ok(
-        ["${name}: ${remarks.length} declined"]
-            .concat(
-                flatten(
-                    [["  ${why} (${[r for r in remarks if reason_line(r) == why].length})"]
-                        .concat(
-                            ["    ${file.path_in_package}:${line_col(text, r.lo)}" for r in remarks if reason_line(r) == why],
-                        ) for why in reasons],
-                ),
+        ["${name}: ${remarks.length} declined"].concat(
+            flatten(
+                [["  ${why} (${[r for r in remarks if reason_line(r) == why].length})"].concat(
+                    ["    ${file.path_in_package}:${line_col(text, r.lo)}" for r in remarks if reason_line(r) == why],
+                ) for why in reasons],
             ),
+        ),
     )
 }
 
@@ -437,7 +434,7 @@ export command explain {
     flag why { description: "why the last build of the package was worked out again: the way from the input that moved to the build" }
     flag sites { description: "for a fn `@name`, what each call of its body was resolved to: a declared fn, a method, a generic instance, an extern row; hosted, gathering" }
     flag cost { description: "for a fn `@name`, each site of its body where a representation technique declined, and why, grouped by reason and counted" }
-    run: ExplainCmd {}
+    run: run_explain
 }
 
 // ── voices ──

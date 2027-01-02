@@ -47,7 +47,9 @@ use @std.validate.{
     json_value,
 }
 use @std.json.typed.{Path}
-use http.{Request, Response, declined, body_json}
+use contained.{server_failure}
+use carried.{Carried}
+use http.{Request, Response, Unrouted, declined, body_json}
 use problem.{problem_of}
 use query.{Pair, Query}
 
@@ -100,10 +102,13 @@ impl Request {
     }
 }
 
-/// The capture `name` as an input's field, its text decoded once as
-/// `captured` reads it; a capture the route does not hold is the server's fault.
-export fn path_entry(at: dyn Captures, name: string) -> Result<Entry, Response> {
-    let raw? = at.at(name) else { fail declined(500, no_capture(name)) }
+/// The capture `name` as a field of the input `of`, its text decoded once as `captured` reads it. A capture the route does
+/// not hold is the server's fault: `q` is answered a bare 500, and the mark at fault is told on standard error.
+export fn path_entry(at: dyn Captures, name: string, of: string, q: Request<Unrouted>) -> Result<
+    Entry,
+    Response,
+> {
+    let raw? = at.at(name) else { fail server_failure(q, no_capture(name, of, q.carried)) }
     Entry { key: name, value: Value.Text(captured(raw)?), coercion: Coercion.Lax }
 }
 
@@ -264,4 +269,11 @@ fn unvalidated() -> string { "the request does not validate" }
 fn not_a_segment(raw: string) -> string { "the segment `${raw}` is not percent-encoded text" }
 fn not_a_name(raw: string) -> string { "the query name `${raw}` is not percent-encoded text" }
 fn not_a_value(key: string) -> string { "the query's `${key}` is not percent-encoded text" }
-fn no_capture(name: string) -> string { "the route captures no `${name}`" }
+
+/// The field `name` of the input `of` is read from the path, and the route `by` tells of has no such name.
+fn no_capture(name: string, of: string, by: Carried) -> string {
+    let reads = "`${of}` reads `${name}` from the path, but the route"
+    if by.route.is_empty() { return "${reads} has no `{${name}}`" }
+    let has = [h.name for h in by.shape?.holes ?? []].map("`{${it}}`").join(", ")
+    "${reads} `${by.route}` has no `{${name}}`; it has ${if has.is_empty() { "none" } else { has }}"
+}

@@ -1,0 +1,136 @@
+// `req.input()` in a route: the record a request's path, body and query make, and the one 422 where they do not.
+use @std.http.body.{whole}
+use @std.http.inputs.{Input, body, path, query}
+use @std.http.http.{with_field}
+use @std.http.route.{Route, compiled, dispatch, gathered, get, group, post, put}
+use @std.http.server.{server}
+use @std.test.{all_of, same}
+use @std.validate.{Decode, length, range}
+
+@Decode
+type Title = { @length(1, 20) title: string }
+
+@Decode
+type Paged = { @range(1, 100) limit: int = 20 }
+
+@Input
+type NewNote = { @path @range(1, 99) board: int, @body draft: Title, @query page: Paged }
+
+/// A hole read as text, beside a field named as the reader's own words.
+@Input
+type Named = { @path name: string, @query request: Paged }
+
+/// No part of the path.
+@Input
+type Listed = { @query page: Paged }
+
+fn note(i: NewNote) -> string { "${i.board} ${i.draft.title} ${i.page.limit}" }
+
+/// What the routes `all` answer a request of `target` carrying `body`.
+fn told(all: List<Route>, target: string, body: string) -> string {
+    let q = framed_from(
+        "POST ${target} HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n"
+            .bytes(),
+    )! with { body: whole(body.bytes()) }
+    let at = target.split("?")[0].bytes()
+    let r? = all.map((r) -> (r.serve)(q, at, r.carried)).find(it != null) else { return "no route" }
+    "${r!.status} ${r!.body.text() ?? ""}"
+}
+
+const DRAFT: string = "{\"title\":\"hi\"}"
+
+/// What a route with a typed hole, or a raw one, answers.
+fn typed_hole(target: string, body: string) -> string {
+    server app {
+        post "/b/{board: int}/notes" { req ->
+            let i: NewNote = req.input()?
+            note(i)
+        }
+    }
+    told(gathered(app.routes), target, body)
+}
+
+fn raw_hole(target: string, body: string) -> string {
+    server app {
+        post "/b/{board}/notes" { req -> note(req.input()?) }
+    }
+    told(gathered(app.routes), target, body)
+}
+
+fn by_name(target: string) -> string {
+    server app {
+        group "/api" {
+            get "/people/{name}" { req ->
+                let i: Named = req.input()?
+                "${i.name} ${i.request.limit}"
+            }
+            put "/people" { req ->
+                let i: Listed = req.input()?
+                "all ${i.page.limit}"
+            }
+        }
+    }
+    told(gathered(app.routes), target, "")
+}
+
+/// The pattern of the route answering `target`, of a request a layer set the field `x-from` on.
+fn pattern_held(target: string) -> string {
+    server app {
+        get "/ideas/{id}" { req -> "${req.route() ?? "none"} ${req.header("x-from") ?? "unset"}" }
+        group "/api" {
+            get "/" { req -> req.route() ?? "none" }
+            group "/v1" {
+                get "/people/{name}" { req ->
+                    let i: Named = req.input()?
+                    "${req.route() ?? "none"} ${i.name} ${i.request.limit}"
+                }
+            }
+        }
+    }
+    let q = framed_from("GET ${target} HTTP/1.1\r\nHost: h\r\n\r\n".bytes())!
+    let said = dispatch(
+        compiled(gathered(app.routes)),
+        with_field(q, "x-from", q.route() ?? "a layer"),
+    )
+    "${said.status} ${said.body.text() ?? ""}"
+}
+
+spec "a route's input by `req.input()`" {
+    then "each field is read from its own part, whether the hole is typed or not" {
+        all_of(
+            [
+                same(typed_hole("/b/7/notes?limit=5", DRAFT), "200 7 hi 5"),
+                same(raw_hole("/b/7/notes", DRAFT), "200 7 hi 20"),
+                same(by_name("/api/people/ada?limit=3"), "200 ada 3"),
+                same(by_name("/api/people"), "200 all 20"),
+            ],
+        )
+    }
+    then "a text hole is decoded once" {
+        all_of(
+            [
+                same(by_name("/api/people/a%2520b"), "200 a%20b 20"),
+                same(by_name("/api/people/%FF").split(" ")[0], "400"),
+            ],
+        )
+    }
+    then "a request wrong in each part is the one 422 `read` answers, naming each part" {
+        same(
+            raw_hole("/b/x/notes?limit=500", "{\"title\":\"\"}"),
+            "422 {\"title\":\"the request does not validate\",\"status\":422,\"issues\":[{\"in\":\"path\",\"path\":\"board\",\"rule\":\"type\",\"message\":\"must be an integer, not text\"},{\"in\":\"body\",\"path\":\"title\",\"rule\":\"length\",\"message\":\"must be between 1 and 20 characters\"},{\"in\":\"query\",\"path\":\"limit\",\"rule\":\"range\",\"message\":\"must be between 1 and 100\"}]}",
+        )
+    }
+    then "a rule on a typed hole's own field is judged" {
+        same(typed_hole("/b/700/notes", DRAFT).split(" ")[0], "422")
+    }
+    then "a body that is not JSON is its reader's 400" { same(raw_hole("/b/7/notes", "{").split(" ")[0], "400") }
+    then "a request knows the whole pattern of the route answering it, its groups' prefixes too, beside a field a layer set" {
+        all_of(
+            [
+                same(pattern_held("/ideas/7"), "200 /ideas/{id} a layer"),
+                same(pattern_held("/api"), "200 /api"),
+                same(pattern_held("/api/v1/people/ada?limit=3"), "200 /api/v1/people/{name} ada 3"),
+            ],
+        )
+    }
+}

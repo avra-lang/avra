@@ -1,21 +1,45 @@
 //! WHAT A STEP FINDS WHERE IT IS TAKEN: `x?` and `x?.…` read what `x` holds where it is there, and where it is not leave the fn with
 //! the failure a `Result` holds, or answer the absence a nullable is. Every feature that takes such a step asks here.
 use @std.ir.{Layout, Reg}
-use @std.syntax.{SyntaxType}
-use exits.{AvraFailure, AvraLowering as ExitsLowering}
+use @std.syntax.{SyntaxTree, SyntaxType}
+use avra.{AvraStep, parse_avra_rule_id_step}
+use calls.{AvraCallSite}
+use exits.{AvraFailure, AvraLastAct, AvraLowering as ExitsLowering}
+use features.str_lit.shows.{AvraLowering as ShownLowering}
 use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverPlace}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use features.failures.voices.{FAILURES_PROPAGATE_UNANSWERED}
 use items.{AvraVoice}
 use layouts.{RESULT_HEAD, avra_layout}
 use kernel.{AvraLowering as KernelLowering}
-use lowers.{AvraLowering, AvraPrefix}
+use lowers.{AvraLowering, AvraPrefix, AvraSiting, AvraStepTaken}
+use standing.{node_before}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
 /// What a value of the type `t` holds for a `?.` step: a `Result`'s ok value, else what a nullable holds, else `t`.
 export fn asked_held(t: SyntaxType) -> SyntaxType { if t.head() == RESULT_HEAD { t.args().first() ?? t } else { held_type(t) } }
 
-fn untried() -> AvraVoice { FAILURES_PROPAGATE_UNANSWERED.said({}) with { said: "`?` can only be used inside a function", help: "move it into a function that returns a `Result`, or `match` the value here" } }
+/// What a value of the type `t` fails with; none of one that never does.
+fn failure_held(t: SyntaxType) -> SyntaxType? { if t.head() == RESULT_HEAD { t.args().get(1) } else { null } }
+
+/// Where the step `e` of `t` calls for its failure's words: its `?`, or the name after the `?.` it is or calls; none of any
+/// other.
+export fn words_site(t: SyntaxTree, e: int) -> int? {
+    let s = AvraStep { tree: t, at: e }
+    if s.tried() != null { return s.tried()!.at }
+    if s.asked() != null { return s.named()?.at }
+    let before? = node_before(t, e, t.around(e) ?? -1) else { return null }
+    let b = AvraStep { tree: t, at: before }
+    if t.rule_of(before) != parse_avra_rule_id_step || b.asked() == null { null } else { b.named()?.at }
+}
+
+/// The status a program a failure ended ends with.
+const FAILED: int = 1
+
+/// The row that prints a line on the standard error.
+const ERROR_LINE: string = "avra_eputs"
+
+fn untried() -> AvraVoice { FAILURES_PROPAGATE_UNANSWERED.said({}) with { said: "`?` cannot be used here", help: "move it into a function that returns a `Result`, or `match` the value here" } }
 
 export impl AvraLowering {
     /// Whether the value of node `n` is a `Result`, which may hold a failure.
@@ -23,7 +47,7 @@ export impl AvraLowering {
 
     /// The fn left at `e` with what `v`, read as a `t`, lacks: the failure it holds, or its absence.
     fn handed_up(e: int, t: SyntaxType, v: Reg) -> Reg? {
-        let answered? = self.answer else { return self.refuse(e, untried()) }
+        let answered? = self.answer else { return self.program_ended(e, t, v) }
         let answering = self.shape_seen(answered)
         let answer? = avra_layout(answering, self.laying) else { return self.unlaid_at(e, self.type_of(e)) }
         let failing = t.head() == RESULT_HEAD
@@ -33,6 +57,40 @@ export impl AvraLowering {
             if failing { AvraFailure.Always } else { AvraFailure.Never },
         )
         null
+    }
+
+    /// The program ended at `e` by the failure `v`, read as a `t`, holds: what its frames deferred run first, then its words on
+    /// the standard error, and its status says it failed.
+    fn program_ended(e: int, t: SyntaxType, v: Reg) -> Reg? {
+        if self.definer != null { return self.refuse(e, untried()) }
+        let at? = words_site(self.file.meant.tree, e) else { return self.refuse(e, untried()) }
+        let why? = failure_held(t) else { return self.refuse(e, untried()) }
+        let l? = avra_layout(why, self.laying) else { return self.unlaid_at(e, why) }
+        let failed? = self.result_value(e, v, l) else { return null }
+        let words? = self.value_text(failed, why, at) else { return null }
+        let told = self with { last_act: AvraLastAct { does: (x) -> x.row_run(ERROR_LINE, [words]) } }
+        told.left_with(self.word(FAILED), AvraFailure.Always)
+        null
+    }
+
+    /// The sites under the member step the taken step `t` of `steps` stands for too: what a hole naming the member holds;
+    /// none where `t` stands alone.
+    fn member_sites(steps: List<int>, t: AvraStepTaken, at: AvraSiting) -> List<AvraCallSite> {
+        if steps[t.from] == t.node { return [] }
+        self.sites_within(steps[t.from], at)
+    }
+
+    /// The site of the call that says what the step `t` of a path fails with, where a failure of it ends the program; none of
+    /// any other. `path` holds the path's subject, then its steps.
+    fn ending_sites(path: List<int>, t: AvraStepTaken, at: AvraSiting) -> List<AvraCallSite> {
+        if at.definer != null || !at.closures.is_empty() { return [] }
+        let tree = self.file.meant.tree
+        let s = AvraStep { tree: tree, at: path[t.from + 1] }
+        if s.tried() == null && s.asked() == null { return [] }
+        let why? = failure_held(self.read_type(path[t.from])) else { return [] }
+        let closer? = words_site(tree, t.node) else { return [] }
+        let r? = self.show_reached(why) else { return [] }
+        self.site(closer, r, at)
     }
 
     /// The layout of the `i`th type the `Result` node `at` holds: its ok value's, then its failure's.

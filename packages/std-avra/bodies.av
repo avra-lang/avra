@@ -2,10 +2,11 @@
 //! holds the node at all, for the laws of what only a body does.
 //!
 //! COST: one climb from the node to its body, and one read of that body's type.
-use @std.syntax.{FN, SyntaxType, void_type}
+use @std.syntax.{FN, SyntaxTree, SyntaxType, void_type}
 use avra.{AvraFn_, parse_avra_rule_id_const_, parse_avra_rule_id_ctx_, parse_avra_rule_id_fn_}
 use answered.{nothing}
 use feature.{ANSWERS_ROLE, INITIALIZED_ROLE}
+use items.{AvraItemKind, declared_by, statements}
 use layouts.{RESULT_HEAD}
 use lowers.{played}
 use names.{AVRA_SCOPING}
@@ -15,16 +16,18 @@ use tasks_held.{TASK}
 use types.{AvraTypedFile}
 use readings.{AVRA_LOWERING}
 
-/// What a node's nearest answering body answers: a type, one typing cannot say, or nothing, where no body stands.
+/// What a node's nearest answering body answers: a type, one typing cannot say, the program's own end where it stands among the
+/// lines a file runs from its top, or nothing, where a declaration holds it.
 export enum AvraBodyAnswer {
     Of(ty: SyntaxType)
     Unknown
+    Program
     Nothing
 }
 
 export impl AvraBodyAnswer {
     /// The type this names; none where it names none.
-    fn known() -> SyntaxType? { match self { .Of(t) -> t, .Unknown or .Nothing -> null } }
+    fn known() -> SyntaxType? { match self { .Of(t) -> t, .Unknown or .Program or .Nothing -> null } }
 }
 
 export impl AvraTypedFile {
@@ -62,7 +65,7 @@ export impl AvraTypedFile {
                 if failure.is_param() { AvraBodyAnswer.Unknown } else { AvraBodyAnswer.Of(failure) }
             },
             .Unknown -> AvraBodyAnswer.Unknown,
-            .Nothing -> AvraBodyAnswer.Nothing,
+            .Program or .Nothing -> AvraBodyAnswer.Nothing,
         }
     }
 
@@ -70,7 +73,7 @@ export impl AvraTypedFile {
     /// settled, a task's by what the task answers.
     fn answering(e: int) -> AvraBodyAnswer {
         let tree = self.meant.tree
-        let body? = self.answerer(e) else { return AvraBodyAnswer.Nothing }
+        let body? = self.answerer(e) else { return if self.runs_at_top(e) { AvraBodyAnswer.Program } else { AvraBodyAnswer.Nothing } }
         let made = self.typed.type_at(body)
         if made.head() == FN { return if made.args().last()!.is_param() { AvraBodyAnswer.Unknown } else { AvraBodyAnswer.Of(made.args().last()!) } }
         if made.head() == TASK { return AvraBodyAnswer.Of(made.args()[0]) }
@@ -80,6 +83,10 @@ export impl AvraTypedFile {
             if written == null { void_type() } else { self.typed.type_at(written!.at) },
         )
     }
+
+    /// Whether the node `e`, in no body that answers, runs among the lines a file runs from its top: a statement holds it, and no
+    /// closure.
+    fn runs_at_top(e: int) -> bool { stated(self.meant.tree, e) && self.holder(e, self.makes_lambda) == null }
 
     /// Whether the node `e` stands in a body that runs apart from its module's own statements: a fn's, a lambda's — an
     /// argument its `it` makes one included — a const's value, a context's default or an instance's block.
@@ -98,6 +105,13 @@ export impl AvraTypedFile {
 
     /// Whether the node `e` is a value: of a type typing learned whole that says something.
     fn valued(e: int) -> bool { says_something(self.typed.type_at(e)) }
+}
+
+/// Whether a statement of the file's own holds the node `e` of `t`: one that declares no name to say it by.
+export fn stated(t: SyntaxTree, e: int) -> bool {
+    statements(t).any(
+        (s) -> s.at >= e && e > s.at - t.size(s.at) && declared_by(s).kind == AvraItemKind.Statement,
+    )
 }
 
 /// Whether a value of the type `t`, learned whole, says something: `t` is none of `void`, a type no value is of, and a

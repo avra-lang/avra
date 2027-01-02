@@ -66,6 +66,7 @@ use @std.http_message.message.{Method}
 use @std.meta.{Code, Format}
 use client.{method_word}
 use holes.{INT, holes_in}
+use carried.{Carried}
 use http.{Request, Unrouted, Response, Respond, declined, separates, falls_under}
 
 /// HOW FAR A ROUTE REACHES, and what its pattern's braces mean. A
@@ -104,14 +105,18 @@ export enum Reach {
 /// grammar takes a target, asked without answering it. It is what lets
 /// a table name the methods a path takes when the request's own is not
 /// among them. A route that states none reads nothing, and lends its
-/// method to no refusal.
+/// method to no refusal. `carried` is what each request it answers carries.
 export type Route = {
     method: Method,
     pattern: string,
     reach: Reach,
-    serve: fn(Request<Unrouted>, Bytes) -> Response?,
+    serve: Serves,
     reads: fn(Bytes) -> bool = reads_nothing,
+    carried: Carried = Carried {},
 }
+
+/// How a route answers a request of a path, given what one it answers carries: null where the path is not its own.
+alias Serves = fn(Request<Unrouted>, Bytes, Carried) -> Response?
 
 fn reads_nothing(_t: Bytes) -> bool { false }
 
@@ -142,7 +147,7 @@ export fn routed<R>(
         method: method,
         pattern: pattern,
         reach: .Width,
-        serve: (q: Request<Unrouted>, t: Bytes) -> responded(read(t), q, serve),
+        serve: (q: Request<Unrouted>, t: Bytes, c: Carried) -> responded(read(t), q, serve, c),
         reads: reading(read),
     }
 }
@@ -167,7 +172,7 @@ export fn fixed(method: Method, path: string, serve: Handler) -> Route {
         method: method,
         pattern: path,
         reach: .Literal,
-        serve: (q: Request<Unrouted>, t: Bytes) -> if t == want { serve(q) } else { null },
+        serve: (q: Request<Unrouted>, t: Bytes, _c: Carried) -> if t == want { serve(q) } else { null },
         reads: (t: Bytes) -> t == want,
     }
 }
@@ -194,7 +199,7 @@ export fn tailed<R>(
         method: method,
         pattern: pattern,
         reach: .Rest,
-        serve: (q: Request<Unrouted>, t: Bytes) -> responded(read(t), q, serve),
+        serve: (q: Request<Unrouted>, t: Bytes, c: Carried) -> responded(read(t), q, serve, c),
         reads: reading(read),
     }
 }
@@ -203,19 +208,21 @@ export fn tailed<R>(
 /// takes the rest, any other reaches its own width. The door a route
 /// written as a declaration (`get "/static/{path...}" { … }`) comes
 /// through, where the pattern is the whole declaration. Its handler may
-/// refuse: a `Response` it fails with is the reply.
+/// refuse: a `Response` it fails with is the reply. `shape` is what the pattern reads by, kept for `req.input()`.
 export fn declared<R, T: Respond>(
     method: Method,
     pattern: string,
     read: fn(Bytes) -> R?,
     serve: fn(Request<R>) -> Result<T, Response>,
+    shape: FormatShape? = null,
 ) -> Route {
     Route {
         method: method,
         pattern: pattern,
         reach: if marks_rest(pattern) { .Rest } else { .Width },
-        serve: (q: Request<Unrouted>, t: Bytes) -> responded(read(t), q, serve),
+        serve: (q: Request<Unrouted>, t: Bytes, c: Carried) -> responded(read(t), q, serve, c),
         reads: reading(read),
+        carried: Carried { route: pattern, shape: shape },
     }
 }
 
@@ -255,7 +262,7 @@ export fn declared<R, T: Respond>(
 export component get(path: Format) {
     body: Code
     fn expand() -> Code {
-        quote { declared(Method.Get, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}) }
+        quote { declared(Method.Get, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}, ${self.path}.parts()) }
     }
 }
 
@@ -277,7 +284,7 @@ export component get(path: Format) {
 export component post(path: Format) {
     body: Code
     fn expand() -> Code {
-        quote { declared(Method.Post, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}) }
+        quote { declared(Method.Post, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}, ${self.path}.parts()) }
     }
 }
 
@@ -285,7 +292,7 @@ export component post(path: Format) {
 export component put(path: Format) {
     body: Code
     fn expand() -> Code {
-        quote { declared(Method.Put, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}) }
+        quote { declared(Method.Put, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}, ${self.path}.parts()) }
     }
 }
 
@@ -302,7 +309,7 @@ export component put(path: Format) {
 export component patch(path: Format) {
     body: Code
     fn expand() -> Code {
-        quote { declared(Method.Patch, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}) }
+        quote { declared(Method.Patch, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}, ${self.path}.parts()) }
     }
 }
 
@@ -408,7 +415,7 @@ export fn gathered(items: List<dyn Routes>) -> List<Route> {
 export component delete(path: Format) {
     body: Code
     fn expand() -> Code {
-        quote { declared(Method.Delete, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}) }
+        quote { declared(Method.Delete, ${self.path}.pattern(), (t: Bytes) -> ${self.path}.parse_octets(t), ${self.body}, ${self.path}.parts()) }
     }
 }
 
@@ -431,20 +438,26 @@ export fn prefixed(prefix: string, routes: List<Route>) -> List<Route> { [placed
 fn placed(prefix: string, r: Route) -> Route {
     let under = prefix.bytes()
     if r.pattern == "/" && !prefix.is_empty() {
-        return r with { pattern: prefix, serve: exactly(under, r.serve), reads: (t: Bytes) -> t == under && r.reads("/".bytes()) }
+        return r with { pattern: prefix, carried: carried_under(prefix, r), serve: exactly(under, r.serve), reads: (t: Bytes) -> t == under && r.reads("/".bytes()) }
     }
-    r with { pattern: prefix + r.pattern, serve: beneath(under, r.serve), reads: (t: Bytes) -> falls_under(t, under) && r.reads(t.slice(under.length, t.length)) }
+    r with { pattern: prefix + r.pattern, carried: carried_under(prefix, r), serve: beneath(under, r.serve), reads: (t: Bytes) -> falls_under(t, under) && r.reads(t.slice(under.length, t.length)) }
+}
+
+/// What a request `r` answers under `prefix` carries: the whole pattern, and the shape reading a whole path by it.
+fn carried_under(prefix: string, r: Route) -> Carried {
+    let s? = r.carried.shape else { return r.carried }
+    Carried { route: if r.pattern == "/" { prefix } else { prefix + r.pattern }, shape: s with { head: prefix + s.head } }
 }
 
 /// `serve`, asked about the prefix alone as the root door it is.
-fn exactly(prefix: Bytes, serve: fn(Request<Unrouted>, Bytes) -> Response?) -> fn(Request<Unrouted>, Bytes) -> Response? {
-    (q: Request<Unrouted>, t: Bytes) -> if t == prefix { serve(q, "/".bytes()) } else { null }
+fn exactly(prefix: Bytes, serve: Serves) -> Serves {
+    (q: Request<Unrouted>, t: Bytes, c: Carried) -> if t == prefix { serve(q, "/".bytes(), c) } else { null }
 }
 
 /// A route's reader past a prefix — absent for a target that is not
 /// beneath it, segment by segment.
-fn beneath(prefix: Bytes, serve: fn(Request<Unrouted>, Bytes) -> Response?) -> fn(Request<Unrouted>, Bytes) -> Response? {
-    (q: Request<Unrouted>, t: Bytes) -> if falls_under(t, prefix) { serve(q, t.slice(prefix.length, t.length)) } else { null }
+fn beneath(prefix: Bytes, serve: Serves) -> Serves {
+    (q: Request<Unrouted>, t: Bytes, c: Carried) -> if falls_under(t, prefix) { serve(q, t.slice(prefix.length, t.length), c) } else { null }
 }
 
 /// The handler's answer as the reply it becomes, or absence when the
@@ -453,11 +466,10 @@ fn responded<R, T: Respond>(
     found: R?,
     q: Request<Unrouted>,
     serve: fn(Request<R>) -> Result<T, Response>,
+    carried: Carried,
 ) -> Response? {
     let params? = found else { return null }
-    let answer = serve(
-        Request { raw: q.raw, head: q.head, body: q.body, peer: q.peer, params: params, set: q.set },
-    )
+    let answer = serve(q.holding(params, carried))
     match answer { .Ok(made) -> made.response(), .Err(refusal) -> refusal }
 }
 
@@ -780,7 +792,7 @@ fn served_as(t: Table, node: int, q: Request<Unrouted>, target: Bytes, m: Method
     for i in t.nodes[node].rows {
         let r = t.routes[i]
         if r.method == m {
-            let answer: Response? = r.serve(q, target)
+            let answer: Response? = r.serve(q, target, r.carried)
             if answer != null { return answer }
         }
     }

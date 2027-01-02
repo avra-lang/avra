@@ -87,7 +87,15 @@ use wire.{Transport}
 ///     exit(Exit.Code(1))
 /// }
 /// ```
-export type Request<P> = { raw: Bytes, head: Head, body: Body, peer: string, params: P, set: List<Header> = [] }
+export type Request<P> = {
+    raw: Bytes,
+    head: Head,
+    body: Body,
+    peer: string,
+    params: P,
+    /// What it holds past what was sent: the route answering it, and the fields a layer set.
+    carried: Carried = NOTHING_CARRIED,
+}
 
 /// The params of a request no route has read.
 ///
@@ -111,6 +119,21 @@ export type Request<P> = { raw: Bytes, head: Head, body: Body, peer: string, par
 export type Unrouted = {}
 
 impl Request {
+    /// It with `params` in place of its own, carrying `by`, its route's, beside each field a layer gave it.
+    fn holding<R>(params: R, by: Carried) -> Request<R> {
+        Request {
+            raw: self.raw,
+            head: self.head,
+            body: self.body,
+            peer: self.peer,
+            params: params,
+            carried: if self.carried.set.is_empty() { by } else { by with { set: self.carried.set } },
+        }
+    }
+
+    /// The pattern of the route answering this request, as `/ideas/{id}`; null in a layer, which runs before one does.
+    fn route() -> string? { if self.carried.route.is_empty() { null } else { self.carried.route } }
+
     /// The request's method: `GET`, `POST` and the like.
     fn method() -> Method { self.head.method }
     /// The request target, whole — path and query as sent, ABSENT
@@ -242,7 +265,7 @@ impl Request {
     /// request carries none. Field values are ASCII by framing, so
     /// the text is total.
     fn header(name: string) -> string? {
-        if !self.set.is_empty() && self.set.any(it.named(name)) { return self.set.find(it.named(name))?.value }
+        if !self.carried.set.is_empty() && self.carried.set.any(it.named(name)) { return self.carried.set.find(it.named(name))?.value }
         let i = self.head.fields.named(self.raw, name.bytes())
         if i < 0 { return null }
         let v = self.head.fields.value_at(i)
@@ -253,7 +276,7 @@ impl Request {
     /// field a sender may split across lines (`cookie` over HTTP/2)
     /// is read whole only this way.
     fn headers(name: string) -> List<string> {
-        if !self.set.is_empty() && self.set.any(it.named(name)) { return [h.value for h in self.set if h.named(name)] }
+        if !self.carried.set.is_empty() && self.carried.set.any(it.named(name)) { return [h.value for h in self.carried.set if h.named(name)] }
         let fs = self.head.fields
         let wanted = name.bytes()
         [self.raw.slice(fs.value_at(i).lo, fs.value_at(i).hi).text() ?? "" for i in 0..fs.count() if self.raw.ieq_at(fs.name_at(i).lo, fs.name_at(i).hi, wanted)]
@@ -281,7 +304,8 @@ impl Request {
 /// set field first, so a layer hands its handler a request id or a
 /// trace context without copying a buffer.
 export fn with_field<P>(q: Request<P>, name: string, value: string) -> Request<P> {
-    q with { set: [h for h in q.set if !h.named(name)].concat([header_pair(name, value)]) }
+    let kept = [h for h in q.carried.set if !h.named(name)]
+    q with { carried: q.carried with { set: kept.concat([header_pair(name, value)]) } }
 }
 
 /// `q` without any field named `name`, ASCII-folded.

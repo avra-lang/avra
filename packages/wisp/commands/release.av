@@ -9,7 +9,7 @@
 //! The releases API takes the run's token (`GH_TOKEN`, `GITHUB_TOKEN`); `--repo` names the repository and
 //! `--api` another API. `--dry-run` asks the API what stands and prints what it would write, writing
 //! nothing. Exit 0 published or already there, 1 refused, 2 usage.
-use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.cli.{CliResult, arg, command, flag, option}
 use @std.io.{read_bytes, env}
 use @std.json.{Json, field, parse, to_text}
 use @std.process.{cmd, inherited, tool}
@@ -26,42 +26,38 @@ export type Heard = { status: int, body: string }
 /// Where a publish's requests go: the API itself, or a seam a test or a dry run answers.
 export alias Api = fn(Ask) -> Heard
 
-type ReleaseCmd = {}
-
-impl Runnable for ReleaseCmd {
-    fn run(args: CliResult) -> int {
-        if args.arg("verb") != "publish" {
-            eprintln(not_here(args.arg("verb")))
+fn run_release(args: CliResult) -> int {
+    if args.arg("verb") != "publish" {
+        eprintln(not_here(args.arg("verb")))
+        return 2
+    }
+    let repo = or_else(args.option("repo"), env("GITHUB_REPOSITORY") ?? "avra-lang/avra")
+    let base = or_else(args.option("api"), "https://api.github.com/repos/${repo}")
+    let size = match read_bytes(args.arg("file")) {
+        .Ok(b) -> b.length,
+        .Err(_) -> {
+            eprintln(no_file(args.arg("file")))
+            return 1
+        },
+    }
+    let api = if args.has_flag("dry_run") { dry(curled) } else { curled }
+    let asset_name = or_else(args.option("asset_name"), "avra")
+    let tag = match tag_of(args.arg("key"), asset_name) {
+        .Ok(t) -> t,
+        .Err(why) -> {
+            eprintln(why)
             return 2
-        }
-        let repo = or_else(args.option("repo"), env("GITHUB_REPOSITORY") ?? "avra-lang/avra")
-        let base = or_else(args.option("api"), "https://api.github.com/repos/${repo}")
-        let size = match read_bytes(args.arg("file")) {
-            .Ok(b) -> b.length,
-            .Err(_) -> {
-                eprintln(no_file(args.arg("file")))
-                return 1
-            },
-        }
-        let api = if args.has_flag("dry_run") { dry(curled) } else { curled }
-        let asset_name = or_else(args.option("asset_name"), "avra")
-        let tag = match tag_of(args.arg("key"), asset_name) {
-            .Ok(t) -> t,
-            .Err(why) -> {
-                eprintln(why)
-                return 2
-            },
-        }
-        match publish(api, base, tag, asset_name, args.arg("file"), size) {
-            .Ok(said) -> {
-                println(said)
-                0
-            },
-            .Err(why) -> {
-                eprintln("compiler-release: ${tag}: ${why}")
-                1
-            },
-        }
+        },
+    }
+    match publish(api, base, tag, asset_name, args.arg("file"), size) {
+        .Ok(said) -> {
+            println(said)
+            0
+        },
+        .Err(why) -> {
+            eprintln("compiler-release: ${tag}: ${why}")
+            1
+        },
     }
 }
 
@@ -83,7 +79,7 @@ export command release {
     option repo { description: "owner/repo (default \$GITHUB_REPOSITORY, else avra-lang/avra)" }
     option api { description: "the API's base URL" }
     flag dry_run { description: "ask what stands, print what would be written, write nothing" }
-    run: ReleaseCmd {}
+    run: run_release
 }
 
 fn or_else(text_in: string, fallback: string) -> string { if text_in == "" { fallback } else { text_in } }
