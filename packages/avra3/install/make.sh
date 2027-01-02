@@ -17,8 +17,13 @@ TOOLS='clang lld lld-devel llvm llvm-devel cmake ninja-build python3 git xz zstd
 # What a Mac makes one with, beside Apple's tools: LLVM of the version llvm.sh makes.
 BREWED='llvm@22 lld@22 cmake ninja zstd xz openssl@3'
 
-# What of the tree a release is made from.
-TREE='packages runtime bootstrap tools conjure avra.toml'
+# What of the tree a release is made from and tried by, and all that the making of one is given. A change in any of it is a release to make:
+# wisp2's landing (packages/wisp2/commands/land_release.av) and the runner that makes one (packages/wisp2/remote/host/release.sh) read it
+# here. The rest moves none, since none holds it or is made or tried by it: wisp2 and the other packages, docs/, and the rest of tools/.
+# One is made from nothing but these, so a folder forgotten here fails the release, and is never passed over in silence.
+TREE='packages/avra3 packages/std-* packages/new-tool packages/new-web packages/pack packages/dev tools/wasm-node.mjs runtime bootstrap conjure avra.toml'
+# Of those, whose tests move none: a release holds no test of them. What a project is begun from keeps its own there.
+TESTLESS='packages/avra3 packages/std-* packages/pack packages/dev'
 
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -46,7 +51,9 @@ prefix() {
 }
 
 tree() {
-    mkdir "$built_in" && for t in $TREE; do cp -R "$tree/$t" "$built_in/" || return 1; done
+    mkdir "$built_in" && for t in $(cd "$tree" && echo $TREE); do
+        mkdir -p "$(dirname "$built_in/$t")" && cp -R "$tree/$t" "$built_in/$t" || return 1
+    done
     find "$built_in" -name build -type d -prune -exec rm -rf {} +
     cd "$built_in" && git init -q .
 }

@@ -133,7 +133,7 @@ release_word() { echo "$([ "$1" = 0 ] && echo green || echo RED): $(tail -n 1 "$
 # The release <key> of the tree this stands in, made in <dir>/out by an LLVM of the pool's and signed by a key that is made for it.
 release_making() { # <key> <dir>
   local key=$1 w=$2 by had bad= made s
-  mkdir "$w/tree" "$w/out"; cp -R $(sed -n "s/^TREE='\(.*\)'\$/\1/p" $INSTALL/make.sh) "$w/tree/" || return 1
+  mkdir "$w/tree" "$w/out"; ( set -o pipefail; tar cf - $(sed -n "s/^TREE='\(.*\)'\$/\1/p" $INSTALL/make.sh) | tar xf - -C "$w/tree" ) || return 1
   by=$(sha256sum "$INSTALL/llvm.sh" | cut -c1-16); had=$(llvm_awaited "$by")
   [ -n "$had" ] || trap "pool_off 'making-$(llvm_name "$by")'; release_over '$w'" EXIT
   # one laid before an LLVM was named by its script is the trunk's

@@ -91,28 +91,57 @@ export enum Released {
 /// The key of the release of the commit `tip` of the repository at `tree`, by all that goes into one; none where a part of that holds no file.
 export fn release_key(tree: string, tip: WispCommit) -> Result<string, string> {
     let listed = (git_told_over(tree, ["ls-tree", "-r", tip.of])?).split("\n")
-    let bare = HELD.concat(BEGUN_FROM).find((p) -> !listed.any(it.contains("\t${p}")))
+    let made_from = release_parts(git_told_over(tree, ["show", "${tip.of}:${MAKER}"])?)?
+    let bare = made_from.tree.find((p) -> !listed.any(lies_in(listed_path(it), p)))
     if bare != null { fail "No source found under ${bare!}" }
-    .Ok(release_key_of(listed))
+    .Ok(made_from.key_of(listed))
 }
 
-/// That of the files `listed`, each as `git ls-tree` says it.
-export fn release_key_of(listed: List<string>) -> string {
-    blake3_hex(listed.filter((l) -> is_held(l.split("\t").last() ?? "")).join("\n").bytes())
-        .substring(0, 16)
+/// What makes a release, and says in `TREE` and `TESTLESS` what of the tree it is made from.
+const MAKER = "packages/avra3/install/make.sh"
+
+/// The parts of the tree a release is made from, each a path whose last name may end in `*`, and those of them whose tests go into none.
+export type ReleaseParts = { tree: List<string>, testless: List<string> }
+
+/// Those that `script`, the one that makes a release, says.
+export fn release_parts(script: string) -> Result<ReleaseParts, string> {
+    .Ok(ReleaseParts { tree: words_set(script, "TREE")?, testless: words_set(script, "TESTLESS")? })
 }
 
-/// Whether the file at `path` goes into a release: the compiler's and its libraries' sources, and what lays it and tries it; and what
-/// a project is begun from, its test too.
-fn is_held(path: string) -> bool {
-    BEGUN_FROM.any((p) -> path.starts_with(p)) ||
-        HELD.any((p) -> path.starts_with(p)) && !path.contains("/tests/")
+/// The words the shell script `script` sets `name` to.
+fn words_set(script: string, name: string) -> Result<List<string>, string> {
+    let begin = "${name}='"
+    let line? = script.split("\n").find(it.starts_with(begin) && it.ends_with("'")) else { fail "${MAKER} sets no ${name}" }
+    .Ok(line.substring(begin.length, line.length - 1).split(" "))
 }
 
-const HELD = ["runtime/", "packages/std-", "packages/avra3/", "packages/dev/", "packages/pack/"]
+impl ReleaseParts {
 
-/// The packages `avra new` copies.
-const BEGUN_FROM = ["packages/new-tool/", "packages/new-web/"]
+    /// The key of a release made from the files `listed`, each as `git ls-tree` says it.
+    fn key_of(listed: List<string>) -> string {
+        blake3_hex(listed.filter((l) -> self.is_held(listed_path(l))).join("\n").bytes()).substring(
+            0,
+            16,
+        )
+    }
+
+    /// Whether the file at `path` goes into one.
+    fn is_held(path: string) -> bool {
+        self.tree.any(lies_in(path, it)) &&
+            !(path.contains("/tests/") && self.testless.any(lies_in(path, it)))
+    }
+}
+
+/// The path in a line of `git ls-tree`.
+fn listed_path(line: string) -> string { line.split("\t").last() ?? "" }
+
+/// Whether the file at `path` is `part` of a tree, or lies in it.
+fn lies_in(path: string, part: string) -> bool {
+    match part.strip_suffix("*") {
+        null -> path == part || path.starts_with("${part}/"),
+        begin? -> path.starts_with(begin),
+    }
+}
 
 /// The release of the last landing on the trunk of the checkout at `tree` made and tried for each processor; what is red is told on `task`.
 export fn released_after(tree: string, task: string) { for m in release_machines() { m.released_after(tree, task) } }

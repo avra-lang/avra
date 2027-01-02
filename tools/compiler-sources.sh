@@ -1,9 +1,8 @@
 #!/bin/sh
 # THE COMPILER'S SOURCE SET, in one place: packages/avra3, every std package its
-# `use @std.x` graph reaches (prelude always among them), the runtime it links,
-# and any Makefile at the tree root or under those roots. A file there of another
-# ending than a source's is in it where a source names it, as an embed must: a
-# note or a licence is not.
+# `use @std.x` graph reaches (prelude always among them), and the runtime it
+# links. A file there of another ending than a source's is in it where a source
+# names it, as an embed must: a note or a licence is not.
 #
 # WHAT IS LEFT OUT IS SAID HERE ALONE: a tests/ folder wherever it stands, and the kept/ and build/ that stand at the root, in runtime/ or
 # right in a package. A folder of a package's sources is free to have any other name, those two among them.
@@ -88,7 +87,6 @@ compiler_sources_roots() { # <root> [entry package ...]
         {
             for _cs_d in $_cs_all; do ! compiler_sources_stands "$_cs_d" || printf '%s\n' "$_cs_d"; done
             [ ! -d runtime ] || printf '%s\n' runtime
-            [ ! -f Makefile ] || printf '%s\n' Makefile
         } | LC_ALL=C sort -u
     )
 }
@@ -98,9 +96,7 @@ compiler_sources_roots() { # <root> [entry package ...]
 compiler_sources_kept() { # <what stands before a path in its line, a regular expression>; uses $_cs_roots and $_cs_tree
     LC_ALL=C perl -MFile::Find -e '
         my ($before, $tree, $left_out, @roots) = @ARGV;
-        my ($own) = grep { $_ eq "Makefile" } @roots;
-        my @dirs = grep { $_ ne "Makefile" } @roots;
-        my $under = join "|", map { quotemeta } @dirs;
+        my $under = join "|", map { quotemeta } @roots;
         my $named;
         my $reads = sub {
             if (-d $_) { my $at = substr $_, 1 + length $tree; $File::Find::prune = 1 if "$at/" =~ m{$left_out}; return }
@@ -111,9 +107,9 @@ compiler_sources_kept() { # <what stands before a path in its line, a regular ex
             chomp(my $path = $_);
             $path =~ s/$before//; $path =~ s{^[.]/}{};
             next if $path =~ m{$left_out};
-            next unless $own && $path eq "Makefile" || $path =~ m{^(?:$under)/};
-            if ($path !~ m{(?:^|/)Makefile\z|[.](?:av|toml|c|h|cc|cpp|s)\z}) {
-                if (!$named) { $named = {}; find({ wanted => $reads, no_chdir => 1 }, grep { -d } map { "$tree/$_" } @dirs) }
+            next unless $path =~ m{^(?:$under)/};
+            if ($path !~ m{[.](?:av|toml|c|h|cc|cpp|s)\z}) {
+                if (!$named) { $named = {}; find({ wanted => $reads, no_chdir => 1 }, grep { -d } map { "$tree/$_" } @roots) }
                 next unless $named->{$path =~ s{^.*[/ ]}{}r};
             }
             print /\n\z/ ? $_ : "$_\n";
@@ -125,7 +121,7 @@ if [ "${0##*/}" = compiler-sources.sh ]; then
     case $_cs_mode in
         roots|filter|filter-git|filter-warm|list|reached|files|left-in) ;;
         *)
-            sed -n '3,17s/^# \{0,1\}//p' "$0" >&2
+            sed -n '2,26s/^# \{0,1\}//p' "$0" >&2
             exit 2 ;;
     esac
     shift
@@ -149,13 +145,7 @@ if [ "${0##*/}" = compiler-sources.sh ]; then
         list)
             (
                 cd "$_cs_tree" || exit 1
-                for _cs_r in $_cs_roots; do
-                    if [ "$_cs_r" = Makefile ]; then
-                        printf '%s\n' Makefile
-                    else
-                        find "$_cs_r" -type f
-                    fi
-                done
+                for _cs_r in $_cs_roots; do find "$_cs_r" -type f; done
             ) | compiler_sources_kept '^' | LC_ALL=C sort -u ;;
     esac
     exit 0

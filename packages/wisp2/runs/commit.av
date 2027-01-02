@@ -2,11 +2,10 @@
 //! compiler that happens to be at hand. They stand at `build/commits/<sha>`, one commit at a time, taken from git; a runner's
 //! lane has no git, so `wisp2 remote run --with-commit <commit>` sends them there.
 use @std.io.{exists, list_dir}
-use @std.meta.{source}
 use @std.path.{dir_of, joined_path}
 use @std.process.{cmd, inherited, tool_at}
 use commands.children.{ended_well}
-use commands.steps.{git_told, printed, run_of}
+use commands.steps.{git_told, git_told_over, printed, run_of}
 use remote.tree.{ASIDE_DIRS}
 use remote.unsent.{SEED}
 use runs.unkept.{not_kept}
@@ -18,11 +17,9 @@ export type WispCommit = string
 /// What a commit's files are, by git's own id of them: two commits that differ in their words alone are one tree.
 export type WispTree = string
 
-/// Where commits' sources stand in a tree, and what of a commit the compiler is made of.
+/// Where commits' sources stand in a tree.
 const COMMITS: WispPath = "build/commits"
 const KEPT: string = ".kept"
-@source
-export const MADE_OF: List<string> = ["packages", "runtime"]
 
 /// How many octets a commit's archive may be, as text.
 const ARCHIVE: int = 128000000
@@ -70,13 +67,20 @@ impl WispCommit {
     /// How its first letters name it to a person.
     fn short() -> string { self.of.substring(0, 10) }
 
-    /// What its compiler is made of as one archive, in text.
-    fn archived() -> Result<string, string> { self.archive_of(MADE_OF) }
+    /// What its compiler is made of as one archive, in text, git and the definition of that asked in the tree at `root`: a folder the
+    /// commit has not is none it is made of.
+    fn archived(root: WispPath) -> Result<string, string> {
+        let has = git_told_over(
+            root,
+            ["ls-tree", "--name-only", self.of, "--", ..source_folders(root)?],
+        )?
+        self.archive_of(has.split("\n"), root)
+    }
 
     /// All of it that a spec may read as one archive, in text: a spec reads past the packages, so one judged without the rest is red for that.
-    fn archived_whole() -> Result<string, string> { self.archive_of(whole_paths()) }
+    fn archived_whole() -> Result<string, string> { self.archive_of(whole_paths(), ".") }
 
-    fn archive_of(paths: List<string>) -> Result<string, string> { printed(run_of("sh", self.archiving(paths))? with { max_capture: ARCHIVE }) }
+    fn archive_of(paths: List<string>, root: WispPath) -> Result<string, string> { printed(run_of("sh", self.archiving(paths))? with { cwd: root, max_capture: ARCHIVE }) }
 
     /// The words of a shell that say its files under `paths` as one archive, in text.
     fn archiving(paths: List<string>) -> List<string> { ["-c", "git archive --format=tar.gz \"\$0\" \"\$@\" | base64", self.of].concat(paths) }
@@ -111,12 +115,25 @@ impl WispCommit {
         let at = joined_path(root, self.dir())
         if !exists(at) {
             let _ = printed(
-                run_of("sh", ["-c", self.laying()])? with { cwd: root, stdin: .Text(self.archived()?) },
+                run_of("sh", ["-c", self.laying()])? with { cwd: root, stdin: .Text(self.archived(root)?) },
             )?
         }
         .Ok(at)
     }
 }
+
+/// Where the sources of the compiler lie in the tree at `root`, by the tree's one definition of them.
+export fn compiler_roots(root: WispPath) -> Result<List<WispPath>, string> {
+    let said = printed(
+        run_of("sh", [joined_path(root, "tools/compiler-sources.sh"), "roots", root])?,
+    )?
+    let roots = said.split("\n").filter(!it.is_empty())
+    if roots.is_empty() { fail "the list of the compiler's sources names none in ${root}" }
+    .Ok(roots)
+}
+
+/// The folders right in the tree at `root` that those lie in: what a compiler is built from elsewhere.
+export fn source_folders(root: WispPath) -> Result<List<WispPath>, string> { .Ok((compiler_roots(root)?).map(it.split("/")[0]).distinct()) }
 
 /// The paths, as git is told them, of all of a commit a spec may read: a tree is sent without the same.
 export fn whole_paths() -> List<string> { [".", ..ASIDE_DIRS.concat([SEED]).map(":(exclude)${it}")] }
