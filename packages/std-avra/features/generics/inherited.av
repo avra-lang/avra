@@ -1,30 +1,34 @@
-//! WHAT A TRAIT'S OWN FN ASKS WHERE A VALUE OF A PARAMETER, OR OF `Self`, IS WHAT IT IS CALLED ON: only what fills that says
-//! whether the type takes the trait's body or writes its own, so what the body asks is asked there, and what each it calls so asks
-//! in turn.
+//! WHAT A TRAIT'S FN ASKS WHERE A VALUE OF A PARAMETER, OR OF `Self`, IS WHAT IT IS CALLED ON: only what fills that says
+//! whether the type takes the trait's body or writes its own, so what the body that runs asks is asked there, and what each it
+//! calls so asks in turn.
 //!
-//! COST: at a filling of such a parameter, one read of what the trait's body asks; nothing more where that is nothing, or the
-//! type writes its own.
-use @std.syntax.{SyntaxType}
+//! COST: at a filling of such a parameter, one lookup of the fn the type runs and one read of what its body asks; no lookup where
+//! the trait's body asks nothing and no parameter is left for the type's own to ask of.
+use @std.syntax.{FN, SyntaxType, made_type}
+use aliases.{AvraLayers as AliasedLayers}
+use called.{member_symbol}
 use features.generics.calls.{AvraPackage as GenericPackage}
 use features.generics.endless.{expansive}
 use features.generics.fillings.{AvraFilledCall, AvraFillingAsk, AvraPackage as AskingPackage}
 use features.generics.told_filled.{TOLD_REACHED, reached_itself}
-use filled_body.{AvraPackage as FilledPackage}
 use filling_asks.{AvraAskedOf}
-use items.{AvraSpan, AvraSymbol, AvraVoice}
-use layouts.{DYN_HEAD}
+use instance_homes.{home_layer}
+use items.{AvraSpan, AvraSymbol, AvraTypeMember, AvraVoice, avra_home_of}
+use layouts.{DYN_HEAD, avra_unmarked}
 use lowers.{AvraInstanceCall}
-use package.{AvraPackage, defining}
+use member_reach.{avra_reached}
+use package.{AvraPackage}
+use features.generics.receivers.{AvraTypeMember as ReceivedMember}
 use types.{AvraLayers}
 
 /// How many times a fn is met at an ever wider type before what is asked of it is held to have no end.
 const WIDENED: int = 6
 
-/// A trait's own fn on the way to one asked: what is asked of it, and the last call on that way that widens a type.
+/// A fn of a trait on the way to one asked: what is asked of it, and the last call on that way that widens a type.
 type AvraInheritedStep = { of: AvraAskedOf, widening: AvraInstanceCall? }
 
-/// Why the trait's own fn `a` asks of, taken as it is by the type it is called on, cannot do what its body asks, or a fn that
-/// calls so in turn; none where it can, or where the type writes its own.
+/// Why the trait's fn `a` asks of, as the type it is called on writes it or takes it, cannot do what its body asks, or a fn that
+/// calls so in turn; none where it can.
 export fn inherited_unfit(seen: AvraLayers, a: AvraAskedOf) -> AvraVoice? { beneath(seen, AvraInheritedStep { of: a, widening: null }, [], Cell.new([])) }
 
 /// `inherited_unfit` of the fn `at` asks of, met by way of `past`; those in `met` are asked already.
@@ -37,14 +41,17 @@ fn beneath(
     if met.get().contains(at.of) { return null }
     met.push(at.of)
     if at.widening != null && past.filter((p) -> grown(p, at.of)).length >= WIDENED { return expansive(at.widening!) }
-    let symbol = symbol_asked(at.of)
-    let home = AvraPackage { name: at.of.words[1] }
+    let plain = at.of.types[0].args().is_empty() &&
+        at.of.types[1].args().is_empty() &&
+        at.of.types.length == 2
+    if plain && AvraPackage { name: at.of.words[1] }.asks_of(symbol_asked(at.of)).is_empty() { return null }
+    let call? = run_by(seen, at.of) else { return null }
+    let symbol = call.callee
+    let home = AvraPackage { name: symbol.package! }
     let asks = home.asks_of(symbol)
-    if asks.is_empty() || !home.inherits(at.of.types[0], at.of.types[1], at.of.words[0]) { return null }
+    if asks.is_empty() { return null }
     let words = home.generic_noted(symbol)?.params?.words() ?? []
-    let fills = fills_asked(at.of)
-    if fills.length != words.length { return null }
-    let call = AvraFilledCall { at: 0, callee: symbol, fills: fills, of_trait: true }
+    if call.fills.length != words.length { return null }
     let way = past.concat([at.of])
     asks.find_map(
         (k) -> {
@@ -64,6 +71,49 @@ fn beneath(
     )
 }
 
+/// The fn that runs where the trait's fn `a` asks of is called on its type: the trait's own where the type takes it as it is, else
+/// the type's, over what fills each parameter of it. None where neither has a body a filling decides, or no impl gives one.
+fn run_by(seen: AvraLayers, a: AvraAskedOf) -> AvraFilledCall? {
+    let of = a.types[0]
+    let own = a.types[1]
+    let m? = member_run(seen, of, own, a.words[0]) else { return null }
+    run_filled(seen, m, a)
+}
+
+/// The fn `m`, which runs where the trait's fn `a` asks of is called on its type, over what fills each parameter of it; none where
+/// it has none.
+export fn run_filled(seen: AvraLayers, m: AvraTypeMember, a: AvraAskedOf) -> AvraFilledCall? {
+    if m.default_of != null { return default_run(a, m) }
+    if m.scheme.names.is_empty() { return null }
+    let fills? = own_filled(seen, m, a) else { return null }
+    let callee = member_symbol(a.types[1].head()!, m)
+    AvraFilledCall { at: 0, callee: callee with { package: callee.package ?? a.words[1] }, fills: fills }
+}
+
+/// The default `m` the trait's fn `a` asks of is, or of the one that answers for that trait.
+fn default_run(a: AvraAskedOf, m: AvraTypeMember) -> AvraFilledCall {
+    let of = m.default_of!
+    let asked = if of == a.types[0].head() { a } else { a with { types: [made_type(of), a.types[1]], words: [a.words[0], avra_home_of(of)?.package ?? a.words[1]] } }
+    AvraFilledCall { at: 0, callee: symbol_asked(asked), fills: fills_asked(asked), of_trait: true }
+}
+
+/// What fills each parameter of the fn `m` a type writes for the trait `a` asks of: its impl's as the type and the trait's
+/// arguments tell them, then its own, in the order the trait writes its own. None where one is not told.
+fn own_filled(seen: AvraLayers, m: AvraTypeMember, a: AvraAskedOf) -> Map<int, SyntaxType>? {
+    let receiver? = m.receiver_seat() else { return null }
+    let count = m.scheme.names.length
+    mut fills = seen.instance_fills(
+        made_type(FN, [avra_unmarked(receiver)].concat(m.filled)),
+        count,
+        made_type(FN, [a.types[1]].concat(a.types[0].args())),
+    )
+    let left = [i for i in 0..count if !fills.has(i)]
+    let theirs = a.types.drop(2)
+    if left.length != theirs.length { return null }
+    for j, i in left { fills.set(i, theirs[j]) }
+    fills
+}
+
 /// Whether `later` asks the fn `earlier` does of the same receiver, a type of its own wider than there.
 fn grown(earlier: AvraAskedOf, later: AvraAskedOf) -> bool {
     earlier.words == later.words &&
@@ -81,20 +131,16 @@ fn fills_asked(a: AvraAskedOf) -> Map<int, SyntaxType> {
     out
 }
 
-impl AvraPackage {
-    /// Whether the type `own` takes the fn `name` of the trait `of`, which this package declares, as the trait writes it.
-    fn inherits(of: SyntaxType, own: SyntaxType, name: string) -> bool {
-        let head? = own.head() else { return false }
-        if head == DYN_HEAD { return false }
-        let d? = defining(
-            AvraSymbol { head: of.head(), member: name, package: self.name },
-            self.name,
-        ).first() else { return false }
-        self
-            .seen_filled(d.file, self.definition_texts(d)[0], of, own)
-            .members_of(head, name)
-            .any(it.default_of == of.head())
-    }
+/// The fn `name` the type `own` runs for the trait `of`: one it writes, or the trait's own. Each is read where it is at home, beside what
+/// `seen` declares, since what fills a parameter need not be named where it is filled.
+fn member_run(seen: AvraLayers, of: SyntaxType, own: SyntaxType, name: string) -> AvraTypeMember? {
+    let head? = own.head() else { return null }
+    if head == DYN_HEAD { return null }
+    let homes = [at! for at in [avra_home_of(of.head()!), avra_home_of(head)] if at != null]
+        .distinct()
+    let layers = homes.fold(seen, (among, at) -> among.over(home_layer(at)))
+    let m? = avra_reached(layers.members_of(head, name), of).find(it.serves(own)) else { return null }
+    layers.member_on(head, m)
 }
 
 /// The call the ask `k` of the fn `symbol` over the parameters `words` stands for, where it fills one with a type wider than one

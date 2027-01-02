@@ -12,15 +12,13 @@ use @std.syntax.{FN, NULLABLE, SyntaxType}
 use calls.{called_name}
 use called.{AvraCalled, AvraTypedFile as CalledFile, call_span}
 use features.generics.calls.{
-    AvraGenericCalled,
     AvraPackage as GenericPackage,
     AvraTypedFile as GenericFile,
     trait_bound,
     unfilled_yet,
 }
-use features.generics.told_filled.{TOLD_REACHED}
+use features.generics.told_filled.{AvraTypedFile as ToldFile, TOLD_REACHED}
 use features.generics.widened.{AvraPackage as WidenedPackage}
-use filled_body.{AvraTypedFile as FilledFile}
 use homes.{PRELUDE}
 use packages_read.{AvraPackage as ReadPackage}
 use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraVoice, SELF_TYPE, voiced_at}
@@ -28,6 +26,7 @@ use layouts.{LANGUAGE_TYPES, LIST}
 use package.{AvraPackage}
 use filling_asks.{AvraAskedOf, AvraFillingLaw, filling_law}
 use types.{AvraFileRead, AvraLayers, AvraTypedFile}
+use uncalled.{AvraTypedFile as UncalledFile}
 
 /// What a generic's body asks at its node `at`: by which law, and of what.
 @Encoded
@@ -70,7 +69,18 @@ export impl AvraTypedFile {
         for e, callee in self.standing.callees {
             if callee < 0 { continue }
             let c = if self.plainly_called(e) { null } else { self.generic_called(e) }
-            let owed = if c == null { null } else { self.call_owed(e, c!.mapped(bound)) }
+            let owed = if c == null {
+                null
+            } else {
+                self.call_owed(
+                    AvraFilledCall {
+                        at: e,
+                        callee: c!.symbol,
+                        fills: c!.mapped(bound).fills,
+                        of_trait: c!.of_trait,
+                    },
+                )
+            }
             if owed != null { calls.push(owed!) }
             for left in self.defaults_left(e) {
                 calls.push(
@@ -78,21 +88,33 @@ export impl AvraTypedFile {
                 )
             }
         }
-        for b in self.boxed_with() {
-            let owed = self.call_owed(b.at, b.called.mapped(bound))
+        let run = self.run_uncalled()
+        for r in run {
+            let c = self.run_filled_at(r)
+            let owed = if c == null { null } else { self.call_owed(c! with { fills: c!.fills.map_values(bound) }) }
             if owed != null { calls.push(owed!) }
         }
-        let asks = if generic { [AvraFillingAsk { law: a.law, of: of, at: e } for e in nodes for a in self.asked_here(e) for of in [a.of.mapped(bound)] if of.types.any(unfilled_yet)] } else { [] }
+        let asks = if generic {
+            [AvraFillingAsk { law: a.law, of: of, at: e } for e in nodes for a in self.asked_here(e) for of in [a.of.mapped(bound)] if of.types.any(unfilled_yet)]
+                .concat(
+                    [AvraFillingAsk {
+                        law: TOLD_REACHED,
+                        of: self.fn_asked(r.of, r.own, r.name).mapped(bound),
+                        at: r.at,
+                    } for r in run if self.parameter(r.own)],
+                )
+        } else {
+            []
+        }
         if asks.is_empty() && calls.is_empty() { null } else { AvraFillings { asks: asks, calls: calls } }
     }
 
-    /// The call at `e` of the generic `c`; none where its filling can do all that is asked of it, as far as typing tells.
-    fn call_owed(e: int, c: AvraGenericCalled) -> AvraFilledCall? {
-        let asked = self.asked_elsewhere(c.symbol)
-        let call = AvraFilledCall { at: e, callee: c.symbol, fills: c.fills, of_trait: c.of_trait }
-        if c.of_trait &&
+    /// The call `call` of a generic; none where its filling can do all that is asked of it, as far as typing tells.
+    fn call_owed(call: AvraFilledCall) -> AvraFilledCall? {
+        let asked = self.asked_elsewhere(call.callee)
+        if call.of_trait &&
             asked != null &&
-            AvraPackage { name: c.symbol.package! }.runs_endlessly(c.symbol) != null { return call }
+            AvraPackage { name: call.callee.package! }.runs_endlessly(call.callee) != null { return call }
         if asked?.is_empty() ?? false { return null }
         let later = asked == null || call.fills.values().any(unfilled_yet)
         if later || call.owed(asked!).any((a) -> a.unmet(self.seen) != null) { call } else { null }
