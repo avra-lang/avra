@@ -38,15 +38,15 @@ set -e
 cd "$(dirname "$0")/.."
 
 # enum <TAB> file <TAB> dispatch fn <TAB> how <TAB> what it decides
-CONSUMERS="Ins	packages/std-ir/src/ins.av	dst_of	derived:Roles	the register it defines
-Ins	packages/std-ir/src/ins.av	reads_of	derived:Roles	the registers it reads
-Ins	packages/std-ir/src/ins.av	reads_reg	derived:Roles	whether a step reads one register
-Ins	packages/std-ir/src/ins.av	reads_some	derived:Roles	whether a step reads anything
-Ins	packages/std-ir/src/ins.av	seat_regs	derived:Roles	an Avra call's argument seats
-Ins	packages/std-ir/src/ins.av	owned_dst	derived:Roles	the register it defines that owns a reference
-Ins	packages/std-ir/src/ins.av	viewed_dst	derived:Roles	the register that is a view of another box
-Ins	packages/std-ir/src/ins.av	lent_args	derived:Roles	an Avra call's lent-in seats
-Ins	packages/std-ir/src/ins.av	call_symbol	derived:Roles	the body an Avra call enters
+CONSUMERS="Ins	packages/std-ir/ins.av	dst_of	derived:Roles	the register it defines
+Ins	packages/std-ir/ins.av	reads_of	derived:Roles	the registers it reads
+Ins	packages/std-ir/ins.av	reads_reg	derived:Roles	whether a step reads one register
+Ins	packages/std-ir/ins.av	reads_some	derived:Roles	whether a step reads anything
+Ins	packages/std-ir/ins.av	seat_regs	derived:Roles	an Avra call's argument seats
+Ins	packages/std-ir/ins.av	owned_dst	derived:Roles	the register it defines that owns a reference
+Ins	packages/std-ir/ins.av	viewed_dst	derived:Roles	the register that is a view of another box
+Ins	packages/std-ir/ins.av	lent_args	derived:Roles	an Avra call's lent-in seats
+Ins	packages/std-ir/ins.av	call_symbol	derived:Roles	the body an Avra call enters
 Ins	packages/std-avrac/src/compiler/backend/interp.av	step	spelled	its MEANING, interpreted
 Ins	packages/std-avrac/src/compiler/memory/memory.av	memory_ins	spelled	its ownership effect
 Ins	packages/std-avrac/src/compiler/memory/memory.av	managed_dst	spelled	whether its answer is the caller's to release
@@ -54,8 +54,8 @@ Ins	packages/std-avrac/src/compiler/memory/memory.av	view_of	spelled	which non-o
 Ins	packages/std-avrac/src/compiler/backend/ir_text.av	body_lines	spelled	its human projection
 Ins	packages/std-avrac/src/compiler/backend/llvm_emit.av	emit_ins	spelled	its machine projection
 Ins	packages/std-avrac/src/features/facts.av	give	spelled	whether the runtime registry validates it
-Ins	packages/std-ir/src/ins.av	body_symbol	derived:Roles	the program body it names
-Ins	packages/std-ir/src/ins.av	hosted_symbol	derived:Roles	the hosted fn it calls
+Ins	packages/std-ir/ins.av	body_symbol	derived:Roles	the program body it names
+Ins	packages/std-ir/ins.av	hosted_symbol	derived:Roles	the hosted fn it calls
 RtKind	packages/std-avrac/src/core/runtime_header.av	c_kind	spelled	the C type, probe and word it crosses as
 RtKind	packages/std-avrac/src/compiler/backend/llvm.av	ll_rt_kind	spelled	the LLVM type it becomes
 RtKind	packages/std-avrac/src/compiler/backend/llvm_emit.av	rt_arg	spelled	how an argument crosses the boundary
@@ -79,12 +79,12 @@ SlotForm	packages/std-avrac/src/compiler/backend/llvm_emit.av	worded	spelled	the
 SlotForm	packages/std-avrac/src/compiler/backend/llvm_emit.av	unworded	spelled	the cast back out of it
 SlotForm	packages/std-avrac/src/compiler/backend/llvm_emit.av	answer_form	spelled	which of them survives a non-word answer
 Kind	packages/std-avrac/src/features/crossing.av	meta_of_kind	spelled	how it crosses into the evaluator
-Kind	packages/std-meta/src/meta.av	spelled	spelled	the words it is written with
+Kind	packages/std-meta/meta.av	spelled	spelled	the words it is written with
 RtHost	packages/std-avrac/src/compiler/backend/interp.av	hosted	spelled	the arm that evaluates a row
-RtFlag	packages/std-ir/src/flags.av	flag_symbol	spelled	the runtime's name for a flag's cell
-RtFlag	packages/std-ir/src/flags.av	flag_word	spelled	the word a flag is written with in the IR's text
-RtFlag	packages/std-ir/src/flags.av	flag_layout	spelled	what a read of a flag answers
-RtFlag	packages/std-ir/src/flags.av	flag_scheduled	spelled	whether a program with no scheduler holds a read of it
+RtFlag	packages/std-ir/flags.av	flag_symbol	spelled	the runtime's name for a flag's cell
+RtFlag	packages/std-ir/flags.av	flag_word	spelled	the word a flag is written with in the IR's text
+RtFlag	packages/std-ir/flags.av	flag_layout	spelled	what a read of a flag answers
+RtFlag	packages/std-ir/flags.av	flag_scheduled	spelled	whether a program with no scheduler holds a read of it
 RtFlag	packages/std-avrac/src/compiler/backend/llvm_emit.av	flag_value	spelled	the load a read of a flag emits
 RtFlag	packages/std-avrac/src/compiler/backend/interp.av	flag_now	spelled	a read of a flag, evaluated
 Lack	packages/std-avrac/src/compiler/dev/coverage.av	word	spelled	the baseline word a gap is written with

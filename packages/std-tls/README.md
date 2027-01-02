@@ -21,7 +21,7 @@ fn online(host: string) -> Result<int, TlsError> {
 
 ## Surface
 
-All of it is in `src/tls.av`, imported as `@std.tls`.
+All of it is in `tls.av`, imported as `@std.tls`.
 
 | Export | What it is |
 |---|---|
@@ -119,5 +119,5 @@ first. A client names the host in `session`/`dial`: it is the SNI sent
 Each upstream unit compiles as its own object through a one-line
 wrapper (`vendor/mbedtls_<unit>.c`), and the objects are archived as
 `build/mbedtls.a`. The mechanisms compiled in are exactly the two
-config headers in `src/c/`. Why mbedTLS, with the numbers:
+config headers in `c/`. Why mbedTLS, with the numbers:
 `docs/2026_09_29_HTTP_ROADMAP.md`, "H2 decision: TLS library".

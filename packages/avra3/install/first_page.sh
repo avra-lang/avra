@@ -58,7 +58,7 @@ page_round() {
     books=$(($(ms) - from)) began=$(ms)
     (cd shop && AVRA_COMPILER=/tmp/asks exec "$beside/avra-dev" dev --port 8123 .) >/tmp/dev 2>&1 &
     serving=$!
-    if page_holds "Edit src/site.av"; then
+    if page_holds "Edit site.av"; then
         served=$(ms) asked=$(step_of code 2) told=$(step_of code 3) from=$(step_of build 2) built=$(step_of build 3)
         echo "step  round $1$2: $((served - began)) ms: dev begins $((asked - began)), asks what is imported $((told - asked)), makes ready $((from - told)), builds $((built - from)) (processor $(step_of build 4) own, $(step_of build 5) the system's), serves $((served - built)); before it, a store begun and books run $books; the yardstick $speed"
     else

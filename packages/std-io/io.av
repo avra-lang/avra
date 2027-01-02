@@ -1,0 +1,1090 @@
+//! @std.io — the host's streams, files and environment, as values.
+//!
+//! Printing is the prelude's (`println`/`eprintln`, no `use`); octets go
+//! to the standard output by `stdout.write(bytes)`. A file
+//! is read whole (`read_text`) or written whole (`write_text` — through a sibling
+//! temp file and a rename, so a reader never sees half of it). A
+//! directory is listed in byte order (`list_dir`), made along its
+//! whole path (`make_dirs`), and a path is asked what stands there
+//! (`kind_of`, `exists`, `is_file`, `is_dir`) or removed (`remove`).
+//! The environment answers absence honestly: `env` is a `string?`.
+//! Every refusal is an `IoError` naming the path; a writing verb
+//! answers the path it wrote, so one feeds the next —
+//! `remove(write_text(p, t)?)`. That answer is a `Result`, so reading
+//! it parenthesises the propagation: `(write_text(p, t)?).length`.
+use @std.errors.{Error, ErrorInfo, info}
+use @std.path.{dir_of, file_name}
+use @std.text.{from_codepoints, nul_at, parse_int, with_room}
+
+// THIS PACKAGE'S OWN C (c/std_io.c) — every one answers an int: a
+// status, a descriptor, a handle, a kind, or a negative errno — but a path
+// the host resolved, copied as it crosses.
+extern fn avra_io_kind(path: string) -> int
+extern fn avra_io_link_kind(path: string) -> int
+extern fn avra_io_open(path: string) -> int
+extern fn avra_io_regular_size(fd: int) -> int
+extern fn avra_io_offset(fd: int) -> int
+extern fn avra_trap(message: string)
+extern fn avra_io_stamp(path: string) -> int
+extern fn avra_io_identity(path: string) -> int
+extern fn avra_io_real(path: string) -> ptr?
+extern fn avra_io_real_len(at: ptr) -> int
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
+extern fn avra_io_close(fd: int) -> int
+extern fn avra_io_mkdir(path: string) -> int
+extern fn avra_io_remove(path: string) -> int
+extern fn avra_io_rename(from: string, to: string) -> int
+extern fn avra_io_link(from: string, to: string) -> int
+extern fn avra_file_touch(path: string) -> int
+extern fn avra_io_temp_fd(h: int) -> int
+extern fn avra_io_drop(h: int) -> int
+extern fn avra_io_draft(path: string) -> int
+extern fn avra_io_commit_to(h: int, path: string) -> int
+extern fn avra_io_pid() -> int
+extern fn avra_cpu_ns() -> int
+extern fn getrlimit(what: i32, limits: Bytes) -> i32
+extern fn setrlimit(what: i32, limits: Bytes) -> i32
+extern fn geteuid() -> u32
+extern fn fchmod(fd: i32, mode: u32) -> i32
+extern fn avra_io_serial() -> int
+extern fn avra_pid_alive(pid: int) -> int
+extern fn avra_io_env_set(name: string) -> int
+extern fn avra_io_open_append(path: string) -> int
+extern fn avra_fd_sync(fd: int) -> int
+/// The runtime's, which counts the locks a process holds: 0 taken, 1 another open file holds it, or a negative errno.
+extern fn avra_lock_taken(fd: i32, how: i32, again: i32) -> i32
+extern fn avra_lock_ended(fd: i32)
+extern fn avra_io_temps_leaving() -> int
+extern fn avra_io_temps_left(gone: int) -> int
+extern fn avra_io_heir_of() -> int
+extern fn avra_io_truncate(path: string, len: int) -> int
+extern fn avra_io_open_beneath(root: string, rel: string) -> int
+extern fn avra_io_fd_kind(fd: int) -> int
+extern fn avra_io_fd_access(fd: int) -> int
+extern fn avra_io_fd_size(fd: int) -> int
+extern fn avra_io_fd_mtime(fd: int) -> int
+extern fn avra_io_dated(path: string, secs: int) -> int
+extern fn avra_io_seek(fd: int, at: int) -> int
+extern fn avra_io_own_dir(path: string) -> int
+extern fn avra_io_user_dir() -> int
+extern fn avra_io_put_new(dir: int, name: string) -> int
+extern fn avra_io_open_own(dir: int, name: string) -> int
+extern fn avra_io_unlink_at(dir: int, name: string) -> int
+extern fn avra_io_compile_slot() -> int
+extern fn avra_io_compile_admitted(where: string) -> int
+
+// THE RUNTIME'S OWN, which mint text — the only
+// doors through which bytes become a value. `avra_io_list` is the one
+// io row core keeps, because a directory entry's name flows through no
+// descriptor; it leaves the day the adoption row lands.
+extern fn avra_io_list(path: string) -> int
+extern fn avra_fd_read(fd: int, max: int) -> int
+extern fn avra_fd_taken(token: int) -> Bytes
+extern fn avra_fd_write(fd: int, bytes: Bytes, from: int) -> int
+extern fn avra_utf8_bad_at(b: Bytes) -> int
+extern fn avra_host_env(name: string) -> string
+extern fn avra_errno_text(err: int) -> string
+extern fn avra_errno_again() -> int
+extern fn avra_fiber_park_fd(fd: int, writable: int, timeout_ms: int) -> int
+
+// ── Streams ─────────────────────────────────────────────────────
+
+/// A stream this process was handed by whoever started it, by its descriptor.
+export type Stream = { name: string, fd: int }
+
+/// Write bytes to stdout. `stdout.write(bytes)` hands the standard output octets as they are — an image, a tar, text with
+/// no line's end after it — in order with the lines `println` prints there.
+export const stdout: Stream = Stream { name: "the standard output", fd: 1 }
+
+/// The standard error, for octets, in order with the lines `eprintln` prints there.
+export const stderr: Stream = Stream { name: "the standard error", fd: 2 }
+
+impl Stream {
+    /// Write `bytes` to this stream, stdout or stderr, whole and as they are: `stdout.write(octets)` for binary,
+    /// `stdout.write("text".bytes())` to print text without a newline. Answers how many went, once the host has them all,
+    /// waiting while a slow reader leaves no room. Where the reader is gone the host ends the
+    /// program, as it does one that prints a line; a program that lets that signal pass is told so here.
+    ///
+    /// Nothing is held back by a printed line — each is with the host once `println` returns — so what is written after one
+    /// stands after it.
+    fn write(bytes: Bytes) -> Result<int, IoError> {
+        mut at = 0
+        while at < bytes.length {
+            let put = avra_fd_write(self.fd, bytes, at)
+            if put == 0 - avra_errno_again() {
+                let _ = avra_fiber_park_fd(self.fd, 1, -1)
+            } else {
+                at = at + done(self.name, put)?
+            }
+        }
+        at
+    }
+}
+
+// ── Refusals ────────────────────────────────────────────────────
+
+/// Why the host refused, with the path it refused.
+export enum IoError {
+    NotFound(path: string)
+    Denied(path: string)
+    IsDirectory(path: string)
+    NotDirectory(path: string)
+    NotText(path: string, at: int)
+    Holed(path: string, at: int)
+    Failed(path: string, errno: int)
+}
+
+impl Error for IoError {
+    fn describe() -> ErrorInfo {
+        match self {
+            .NotFound(p) -> info("io.not_found", "`${p}` does not exist"),
+            .Denied(p) -> info("io.denied", "`${p}` may not be accessed"),
+            .IsDirectory(p) -> info("io.is_directory", "`${p}` is a directory"),
+            .NotDirectory(p) -> info("io.not_directory", "`${p}` is not a directory"),
+            .NotText(p, at) -> info("io.not_text", "`${p}` is not UTF-8 — byte ${at}"),
+            .Holed(p, at) -> info(
+                "io.holed",
+                "a path holding a NUL is two paths — the host reads to byte ${at} and no further",
+            ),
+            .Failed(p, e) -> info("io.failed", "`${p}`: ${avra_errno_text(e)}"),
+        }
+    }
+}
+
+/// A path the host will read as one path, or a refusal: the host stops at a NUL, so a path that holds one names another file to it
+/// than to the caller who checked it. Judged by its octets, as the host reads it.
+export fn one_path(path: string) -> Result<string, IoError> {
+    let at = path.bytes().index_of([0].bytes()!, 0)
+    if at >= 0 { fail IoError.Holed(path, at) }
+    path
+}
+
+/// The host's status judged: a refusal raises, naming the path.
+fn done(path: string, status: int) -> Result<int, IoError> {
+    if status < 0 { fail refused(path, 0 - status) }
+    status
+}
+
+/// An errno as the refusal it means.
+export fn refused(path: string, errno: int) -> IoError {
+    if errno == enoent { return IoError.NotFound(path) }
+    if errno == eacces || errno == eperm { return IoError.Denied(path) }
+    if errno == eisdir { return IoError.IsDirectory(path) }
+    if errno == enotdir { return IoError.NotDirectory(path) }
+    IoError.Failed(path, errno)
+}
+
+const eperm: int = 1
+/// The system's error number for a file that does not exist.
+export const enoent: int = 2
+/// The system's error number for a permission that is denied.
+export const eacces: int = 13
+/// The system's error number for a path through something that is no directory.
+export const enotdir: int = 20
+const eisdir: int = 21
+
+// ── Paths ───────────────────────────────────────────────────────
+
+/// What stands at a path.
+export enum Entry {
+    Missing
+    File
+    Dir
+    Other
+}
+
+/// Whether a path is a file or a directory.
+/// What stands at `path`, links followed: a file, a directory or another thing; `Missing` where nothing does.
+export fn kind_of(path: string) -> Result<Entry, IoError> {
+    entry_of(done(path, avra_io_kind(one_path(path)?))?)
+}
+
+/// What stands at `path` itself: a link is `Other`, never what it names — what a walk that
+/// removes asks, so it never leaves the tree it was given.
+export fn link_kind(path: string) -> Result<Entry, IoError> {
+    entry_of(done(path, avra_io_link_kind(one_path(path)?))?)
+}
+
+fn entry_of(kind: int) -> Entry {
+    match kind { 0 -> Entry.Missing, 1 -> Entry.File, 2 -> Entry.Dir, _ -> Entry.Other }
+}
+
+/// A FILE'S OR A DIRECTORY'S STAMP — its kind, its size, its times and its
+/// inode as one number — or null when there is no telling: the path is
+/// neither, or it changed within the last two seconds, where two changes can
+/// wear one time. One path under one stamp is the same bytes, or a directory
+/// the same names, so a reader that kept what it made of them need not read
+/// them again.
+export fn stamp(path: string) -> int? {
+    let held = one_path(path) catch ""
+    if held.is_empty() { return null }
+    let s = avra_io_stamp(held)
+    if s <= 0 { null } else { s }
+}
+
+/// A FILE'S IDENTITY — its size, its times, its inode and its device as one
+/// number — or null where no file stands. It tells two files apart however
+/// young either is, and never two versions of one, so it says "the same
+/// bytes" only of a file that is replaced whole and never written in place.
+export fn identity(path: string) -> int? {
+    let held = one_path(path) catch ""
+    if held.is_empty() { return null }
+    let s = avra_io_identity(held)
+    if s <= 0 { null } else { s }
+}
+
+/// Resolve a path to its real, absolute one: `real_path(".")` is the current working directory. Every link on it is followed,
+/// every `.` and `..` folded; null where nothing stands there.
+///
+/// ```avra
+/// use @std.io.{real_path}
+///
+/// println("in ${real_path(".") ?? "a directory that is gone"}")
+/// ```
+export fn real_path(path: string) -> string? {
+    let at? = avra_io_real(one_path(path) catch "") else { return null }
+    avra_bytes_adopted(at, avra_io_real_len(at)).text()
+}
+
+/// Check if a file or directory exists: whether anything stands at the path — one the host will not describe counts as absent.
+///
+/// ```avra answers no notes yet
+/// use @std.io.{exists}
+///
+/// println(if exists("notes.txt") { "notes" } else { "no notes yet" })
+/// ```
+///
+/// `is_file` and `is_dir` ask which of the two stands there.
+export fn exists(path: string) -> bool {
+    !(standing(path) is .Missing)
+}
+
+/// Check if a file exists: whether a file stands at `path`, links followed.
+///
+/// ```avra
+/// use @std.io.{is_file, list_dir}
+/// use @std.path.{joined_path}
+///
+/// for name in list_dir("notes") catch _ -> [] { if is_file(joined_path("notes", name)) { println(name) } }
+/// ```
+export fn is_file(path: string) -> bool {
+    standing(path) is .File
+}
+
+/// Check if a directory exists: whether a directory, a folder, stands at `path`, links followed.
+export fn is_dir(path: string) -> bool {
+    standing(path) is .Dir
+}
+
+fn standing(path: string) -> Entry {
+    kind_of(path) catch Entry.Missing
+}
+
+// ── Files ───────────────────────────────────────────────────────
+
+/// Read a file as text. All of it, or no answer; `/dev/stdin` is the standard input, to its end.
+///
+/// ```avra
+/// use @std.io.{read_text}
+///
+/// match read_text("notes.txt") {
+///     .Ok(text) -> println("${text.split("\n").length} lines")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
+/// READING A FIFO OR A DEVICE WITH NO WRITER BLOCKS, and there is no
+/// timeout — ask `kind_of` what stands there first.
+export fn read_text(path: string) -> Result<string, IoError> {
+    text_of(path, read_bytes(path)?)
+}
+
+/// The whole file as text; absent where none can be read.
+///
+/// ```avra answers port 8080
+/// use @std.io.{text_at}
+///
+/// println("port ${(text_at("port.txt") ?? "8080").trim()}")
+/// ```
+///
+/// Where a person is to be told why it cannot be read, `read_text` says.
+export fn text_at(path: string) -> string? { read_text(path) catch null }
+
+/// Read a file as octets, its bytes: the whole of it, or no answer. `read_text` is this and a check that it is UTF-8.
+///
+/// ```avra
+/// use @std.hash.{sha256_hex}
+/// use @std.io.{read_bytes}
+///
+/// match read_bytes("photo.jpg") {
+///     .Ok(octets) -> println("${octets.length} bytes, ${sha256_hex(octets)}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
+/// A pipe or a device with no writer blocks, and there is no timeout: ask `kind_of` what stands there first. A regular file that
+/// another reader moved or cut short while it was read stops the program, naming the path.
+export fn read_bytes(path: string) -> Result<Bytes, IoError> {
+    let file = reading(path)?
+    defer avra_io_close(file.fd)
+    let read = drained(path, file.fd)?
+    file.ended(read.length)
+    read
+}
+
+/// A file being read whole, and the octets it held when opened, negative where it is no regular file.
+type Reading = { path: string, fd: int, size: int }
+
+/// The file at `path` opened to be read from its start.
+fn reading(path: string) -> Result<Reading, IoError> {
+    let fd = done(path, avra_io_open(one_path(path)?))?
+    let size = avra_io_regular_size(fd)
+    if size >= 0 && avra_io_offset(fd) != 0 { avra_trap(read_shared(path)) }
+    Reading { path: path, fd: fd, size: size }
+}
+
+impl Reading {
+    /// The file gave no more once it had given `read` octets: a trap where it held more when opened.
+    fn ended(read: int) { if read < self.size { avra_trap(read_short(self.path, read, self.size)) } }
+}
+
+/// Every byte the descriptor gives, to its end. A read answers a token, taken before the next read or never. The parts are gathered
+/// once, since joining each as it lands copies all before it again.
+fn drained(path: string, fd: int) -> Result<Bytes, IoError> {
+    mut parts: List<Bytes> = []
+    mut token = done(path, avra_fd_read(fd, chunk()))?
+    while token > 0 {
+        parts.push(avra_fd_taken(token))
+        token = done(path, avra_fd_read(fd, chunk()))?
+    }
+    parts.bytes()
+}
+
+// ── Beneath a root ──────────────────────────────────────────────
+
+/// A large file, opened by `open_file` to be read in parts by `span`. It says what stood there when it was
+/// opened: its kind, its size in octets and its modification time in
+/// seconds. Close it with `close`.
+///
+/// ```avra
+/// use @std.io.{IoError, open_file}
+///
+/// /// How many lines the file at `path` has, a megabyte of it held at a time.
+/// fn lines_in(path: string) -> Result<int, IoError> {
+///     let file = open_file(path)?
+///     defer file.close()
+///     mut from = 0
+///     mut lines = 0
+///     while from < file.size {
+///         let part = file.span(from, 1048576)?
+///         if part.is_empty() { break }
+///         for octet in part { if octet == 10 { lines = lines + 1 } }
+///         from = from + part.length
+///     }
+///     .Ok(lines)
+/// }
+///
+/// println(match lines_in("big.txt") { .Ok(n) -> "${n}", .Err(e) -> e.describe().message })
+/// ```
+export type Opened = { fd: int, kind: Entry, size: int, mtime: int }
+
+/// Open a file to read it in parts, with `span`, or on from where it stands, with `next`. Links are followed, as `read_text` does.
+export fn open_file(path: string) -> Result<Opened, IoError> { opened(path, avra_io_open(one_path(path)?)) }
+
+/// Open a file a caller names, to read it in parts: `rel` opened for reading BENEATH the directory `root`, never above
+/// it: `rel` is `/`-separated segments walked one at a time without
+/// following a symlink, so `..`, `.`, an empty segment, a leading `/`
+/// and a symlink anywhere below the root all refuse — a caller handing
+/// in a path from a request cannot name a file the root does not hold.
+/// A FIFO opens without blocking; ask `kind` what was opened.
+export fn open_beneath(root: string, rel: string) -> Result<Opened, IoError> {
+    opened(rel, avra_io_open_beneath(one_path(root)?, one_path(rel)?))
+}
+
+/// What the host answered `answer` for, opening `path`.
+fn opened(path: string, answer: int) -> Result<Opened, IoError> {
+    let fd = done(path, answer)?
+    let kind = entry_of(done(path, avra_io_fd_kind(fd)) catch 3)
+    Opened { fd: fd, kind: kind, size: avra_io_fd_size(fd), mtime: avra_io_fd_mtime(fd) }
+}
+
+impl Opened {
+    /// Read part of a file: at most `n` octets from offset `from` — fewer only at the file's
+    /// end. What one landing holds is answered as it landed; a longer
+    /// span fills one buffer with room for it.
+    fn span(from: int, n: int) -> Result<Bytes, IoError> {
+        done("", avra_io_seek(self.fd, from))?
+        let stands = min_of(n, self.size - from)
+        mut held = if stands > chunk() { with_room(stands) } else { "".bytes() }
+        while held.length < n {
+            let token = done("", avra_fd_read(self.fd, min_of(n - held.length, chunk())))?
+            if token == 0 { break }
+            held = held.concat(avra_fd_taken(token))
+        }
+        .Ok(held)
+    }
+
+    /// The octets that come next, at most `n` and seldom fewer: none at the end. It reads a pipe too, `/dev/stdin` say.
+    fn next(n: int) -> Result<Bytes, IoError> {
+        let token = done("", avra_fd_read(self.fd, min_of(n, chunk())))?
+        .Ok(if token == 0 { "".bytes() } else { avra_fd_taken(token) })
+    }
+
+    /// The whole file as text, from its start: a file that is not UTF-8
+    /// is `NotText`, at the first byte that is not.
+    fn text() -> Result<string, IoError> { text_of("", self.span(0, self.size)?) }
+
+    /// Close the file.
+    fn close() { let _ = avra_io_close(self.fd) }
+}
+
+fn min_of(a: int, b: int) -> int { if a < b { a } else { b } }
+
+// ── A directory this user alone holds ───────────────────────────
+
+/// A DIRECTORY THIS USER ALONE HOLDS, open: made 0700 when absent, opened
+/// with no link followed, and held to its owner and mode — a directory
+/// that stands and is another's, or that others may write, is `Denied`.
+/// Every file in it is named FROM the open directory, never by a path,
+/// so no name in it can be swapped for a link elsewhere. A name is one
+/// segment. Close it with `close`.
+export type OwnDir = { fd: int, path: string }
+
+/// `path` as a directory this user alone holds.
+export fn own_dir(path: string) -> Result<OwnDir, IoError> {
+    OwnDir { fd: done(path, avra_io_own_dir(one_path(path)?))?, path: path }
+}
+
+/// The user's own directory: `/run/user/<uid>` when it is the user's, else
+/// `/tmp/avra-<uid>` (runtime/avra_door.h, the one definition the
+/// scheduler's listing door shares).
+export fn user_dir() -> Result<OwnDir, IoError> {
+    OwnDir { fd: done(user_dir_named(), avra_io_user_dir())?, path: user_dir_named() }
+}
+
+fn user_dir_named() -> string { "the user's own directory" }
+
+impl OwnDir {
+    /// `text` as a FRESH file `name`, 0600: whatever stood there is
+    /// removed first. Answers the name.
+    fn put(name: string, text: string) -> Result<string, IoError> {
+        let fd = done(name, avra_io_put_new(self.fd, one_path(name)?))?
+        defer avra_io_close(fd)
+        poured(name, fd, text.bytes())?
+        name
+    }
+
+    /// `name`'s text, and the file removed — or null when nothing stands
+    /// there. Denied as `kept` is.
+    fn taken(name: string) -> Result<string?, IoError> {
+        let text? = self.kept(name)? else { return .Ok(null) }
+        self.drop(name)
+        .Ok(text)
+    }
+
+    /// `name`'s text, the file left standing — or null when nothing stands
+    /// there. A link, a file another owns, or one others may open, is `Denied`.
+    fn kept(name: string) -> Result<string?, IoError> {
+        let opened = avra_io_open_own(self.fd, one_path(name)?)
+        if opened == 0 - enoent { return .Ok(null) }
+        let fd = done(name, opened)?
+        defer avra_io_close(fd)
+        if done(name, avra_io_fd_access(fd))? & OTHERS_BITS != 0 { fail IoError.Denied(name) }
+        .Ok(text_of(name, drained(name, fd)?)?)
+    }
+
+    /// `name` removed, when it stands.
+    fn drop(name: string) {
+        let held = match one_path(name) { .Ok(n) -> n, .Err(_) -> { return } }
+        let _ = avra_io_unlink_at(self.fd, held)
+    }
+
+    /// Close the directory.
+    fn close() { let _ = avra_io_close(self.fd) }
+}
+
+/// A file's bytes as text, or a refusal that says which byte is no UTF-8. Judged whole: a character may lie across two parts of
+/// the read.
+fn text_of(path: string, raw: Bytes) -> Result<string, IoError> {
+    let at = avra_utf8_bad_at(raw)
+    if at >= 0 { fail IoError.NotText(path, at) }
+    raw.text()!
+}
+
+/// The read's bite. A megabyte is the descriptor scratch's own size,
+/// so a whole small file lands in one turn and a large one in as few
+/// as the scratch allows.
+fn chunk() -> int { 1048576 }
+
+/// Write `text` to the file at `path`. Whole: a reader sees the old file or
+/// the new, never half. Answers the path. `makes_dirs` is `write_bytes`'s.
+///
+/// ```avra answers milk, eggs
+/// use @std.io.{IoError, read_text, write_text}
+///
+/// fn kept(path: string, items: List<string>) -> Result<string, IoError> {
+///     write_text(path, items.join("\n"), makes_dirs: true)?
+///     read_text(path)
+/// }
+///
+/// println(match kept("lists/food.txt", ["milk", "eggs"]) {
+///     .Ok(text) -> text.split("\n").join(", "),
+///     .Err(why) -> why.describe().message,
+/// })
+/// ```
+export fn write_text(path: string, text: string, makes_dirs: bool = false) -> Result<
+    string,
+    IoError,
+> {
+    write_bytes(path, text.bytes(), makes_dirs)
+}
+
+/// Write `bytes` to the file at `path`, as `write_text` does text: whole,
+/// and lossless, so bytes that are not text still reach a file.
+/// Answers the path.
+///
+/// `makes_dirs` makes the directory it stands in first, and each above
+/// it, where none stands; a directory that could not be made is the
+/// write's failure. NOT the default: a mark left in a directory another
+/// process may remove would make that directory again, empty but for the
+/// mark.
+export fn write_bytes(path: string, bytes: Bytes, makes_dirs: bool = false) -> Result<
+    string,
+    IoError,
+> {
+    if makes_dirs { dir_made(one_path(path)?)? }
+    // a name of this write's own: two of one path at once share none, so neither takes away what the other is writing
+    let target = one_path(path)?
+    let h = done(path, avra_io_draft(draft_name(target, avra_io_pid(), avra_io_serial())))?
+    // DROPPING IS THE DEFAULT AND COMMITTING THE DELIBERATE ACT: a
+    // `?` below runs this before it leaves, and an uncommitted temp
+    // is REMOVED. A deferred commit here would publish a truncated
+    // file over the reader's data, in code that reads as careful.
+    defer avra_io_drop(h)
+    let fd = done(path, avra_io_temp_fd(h))?
+    poured(path, fd, bytes)?
+    done(path, avra_io_commit_to(h, target))?
+    path
+}
+
+/// Copy a file, the one at `from`, to `to`: its octets, and who may read, write and run it. A reader of `to` sees what stood
+/// there before or the whole copy, never half, and a copy that fails leaves nothing behind. Answers `to`.
+///
+/// ```avra
+/// use @std.io.{copy_file}
+///
+/// match copy_file("notes.txt", "backup/notes.txt", makes_dirs: true) {
+///     .Ok(at) -> println("copied to ${at}")
+///     .Err(why) -> println(why.describe().message)
+/// }
+/// ```
+///
+/// A file is copied, never a directory, and a megabyte of it is held at a time. A symlink at `from` is followed, and one
+/// at `to` is replaced. The copy is this user's own and dated now; that a program runs as its owner or its group (setuid,
+/// setgid) and the sticky bit are not copied. A refusal names the path it is about, and `makes_dirs` is `write_bytes`'s.
+export fn copy_file(from: string, to: string, makes_dirs: bool = false) -> Result<string, IoError> {
+    let file = reading(from)?
+    defer avra_io_close(file.fd)
+    let mode = done(from, avra_io_fd_access(file.fd))? & PERMISSION_BITS
+    if makes_dirs { dir_made(one_path(to)?)? }
+    let copy = drafted(to)?
+    defer copy.dropped()
+    // before the first octet lands, so what only its owner may read is never open to another
+    if fchmod(copy.fd, mode) != 0 { fail IoError.Denied(to) }
+    mut read = 0
+    mut token = done(from, avra_fd_read(file.fd, chunk()))?
+    while token > 0 {
+        read = read + poured(to, copy.fd, avra_fd_taken(token))?
+        token = done(from, avra_fd_read(file.fd, chunk()))?
+    }
+    file.ended(read)
+    copy.published(to)
+}
+
+/// Who may read, write and run a file: of its mode, what a copy takes.
+const PERMISSION_BITS: int = 511
+
+/// Those of them that are others' than its owner's.
+const OTHERS_BITS: int = 63
+
+/// The directory the file at `path` stands in, made with each above it
+/// where none stands. Answers it, "" where the path names none.
+fn dir_made(path: string) -> Result<string, IoError> {
+    let dir = dir_of(path)
+    if dir.is_empty() { dir } else { make_dirs(dir)? }
+}
+
+/// The bytes handed to the descriptor from the front, however many
+/// turns it takes — a short write is normal and not an error.
+fn poured(path: string, fd: int, bytes: Bytes) -> Result<int, IoError> {
+    mut at = 0
+    while at < bytes.length {
+        at = at + done(path, avra_fd_write(fd, bytes, at))?
+    }
+    at
+}
+
+/// Append `bytes` to the file at `path`. After its current end, created if absent —
+/// never a rewrite of what was already there, so a caller's own
+/// growing content is never copied to append a small addition. NOT
+/// durable on its own: the write reaches the OS's page cache, not
+/// necessarily the device, until a caller asks `synced` for it —
+/// call that once for a whole batch of appends, never once per
+/// append. Answers the path, the same convention as `write_bytes`, and
+/// `makes_dirs` is its own.
+///
+/// ```avra
+/// use @std.io.{append_bytes}
+///
+/// match append_bytes("app.log", "started\n".bytes()) {
+///     .Ok(path) -> println("logged in ${path}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+export fn append_bytes(path: string, bytes: Bytes, makes_dirs: bool = false) -> Result<
+    string,
+    IoError,
+> {
+    if makes_dirs { dir_made(one_path(path)?)? }
+    let fd = done(path, avra_io_open_append(one_path(path)?))?
+    defer avra_io_close(fd)
+    poured(path, fd, bytes)?
+    path
+}
+
+/// Every byte appended to `path` since the last `synced` (or ever)
+/// made durable on the device — a crash after this returns cannot
+/// lose them. The cost of durability paid ONCE for however many
+/// `append_bytes` calls came before it, not once per call.
+export fn synced(path: string) -> Result<string, IoError> {
+    let fd = done(path, avra_io_open_append(one_path(path)?))?
+    defer avra_io_close(fd)
+    done(path, avra_fd_sync(fd))?
+    path
+}
+
+/// A file held open to append to it, a log say: the cost
+/// of `open`/`close` paid once for a whole session of `append_bytes`
+/// calls, not once per call, the same shape `append_bytes` itself
+/// gives durability.
+///
+/// `holder` is the process that holds the file's lock by this descriptor, 0 while none does: a
+/// forked child holds none of its parent's, so its close lets go of none.
+export type AppendFile = { path: string, fd: int, holder: Cell<int> }
+
+/// How a file is locked, as every host's `flock` spells it: beside others that share it, by one
+/// alone, and, added to either, never waited for.
+const LOCK_SHARED: int = 1
+
+const LOCK_ALONE: int = 2
+
+const LOCK_AT_ONCE: int = 4
+
+/// Open a file to append to it, as often as wanted: `append_bytes` opens it anew each time.
+export fn opened_for_append(path: string) -> Result<AppendFile, IoError> {
+    let clean = one_path(path)?
+    let fd = done(clean, avra_io_open_append(clean))?
+    AppendFile { path: clean, fd: fd, holder: Cell.new(0) }
+}
+
+impl AppendFile {
+    /// OCTETS appended after the file's current end. NOT durable on
+    /// its own — the same convention `append_bytes` keeps.
+    fn write(bytes: Bytes) -> Result<int, IoError> { poured(self.path, self.fd, bytes) }
+
+    /// Flush the file to the disk: what was appended outlives a crash of the machine once this answers.
+    fn synced() -> Result<int, IoError> { done(self.path, avra_fd_sync(self.fd)) }
+
+    /// How many octets the open file holds, whatever stands at its path by now.
+    fn size() -> Result<int, IoError> { done(self.path, avra_io_fd_size(self.fd)) }
+
+    /// THE FILE'S ONE WRITER, if no other open file is: true when this
+    /// descriptor now holds the exclusive lock, false when another does.
+    /// Never waits. The lock ends at `closed`, or when the process dies.
+    fn locked() -> Result<bool, IoError> { self.taken(LOCK_ALONE + LOCK_AT_ONCE) }
+
+    /// The file's one writer, waited for: true once this descriptor holds the exclusive lock.
+    fn held() -> Result<bool, IoError> { self.taken(LOCK_ALONE) }
+
+    /// Whether no other open file is the file's one writer now: held against one until `closed`
+    /// where so. Never waits.
+    fn free() -> Result<bool, IoError> { self.taken(LOCK_SHARED + LOCK_AT_ONCE) }
+
+    /// Waits until no other open file is the file's one writer, and holds it against one until
+    /// `closed`.
+    fn awaited() -> Result<bool, IoError> { self.taken(LOCK_SHARED) }
+
+    /// The file locked `how`: whether this descriptor now holds it.
+    fn taken(how: int) -> Result<bool, IoError> {
+        let again = if self.holds() { 1 } else { 0 }
+        let took = done(self.path, avra_lock_taken(self.fd, how, again))? == 0
+        if took { self.holder.set(this_process()) }
+        took
+    }
+
+    /// Whether this process holds the file's lock by this descriptor.
+    fn holds() -> bool { self.holder.get() == this_process() }
+
+    /// Close the file, and let its lock go where this process holds it.
+    fn closed() -> Result<int, IoError> {
+        if self.holds() {
+            avra_lock_ended(self.fd)
+            self.holder.set(0)
+        }
+        done(self.path, avra_io_close(self.fd))
+    }
+}
+
+/// This process's id: a forked process answers its own.
+///
+/// ```avra
+/// use @std.io.{this_process}
+///
+/// eprintln("serving as process ${this_process()}")
+/// ```
+export fn this_process() -> int { avra_io_pid() }
+
+/// The user this process runs as, by its id.
+export fn this_user() -> int { geteuid() }
+
+/// This process stopped by its host (SIGXCPU) once it has spent `seconds` more of processor time than it has by now, or at
+/// the hard limit it was given where that comes first: what it waits for, and what runs beside it, is not counted. Asked
+/// again, the count begins again. False where the host bounds none.
+///
+/// The two calls are the C library's own, never C of this package: an edit of any C an image links moves all it kept.
+export fn processor_bounded(seconds: int) -> bool {
+    let limits = [0 for _i in 0..2 * WORD_OCTETS].bytes()!
+    if getrlimit(PROCESSOR_TIME, limits) != 0 { return false }
+    let hard = [limits.at(WORD_OCTETS + i) for i in 0..WORD_OCTETS]
+    mut most = 0
+    for i in 0..WORD_OCTETS { most = (most << 8) | hard[WORD_OCTETS - 1 - i] }
+    let until = (avra_cpu_ns() + 999999999) / 1000000000 + seconds
+    let soft = if most < 0 || until < most { until } else { most }
+    setrlimit(
+        PROCESSOR_TIME,
+        [(soft >> (8 * i)) & 255 for i in 0..WORD_OCTETS].concat(hard).bytes()!,
+    ) == 0
+}
+
+/// The limit a host keeps of a process's processor time (RLIMIT_CPU), one number on every host; a limit is two words of
+/// this many octets, least first: the one that stops the process, then the one the first may be raised to, negative as a
+/// whole number where it is none.
+const PROCESSOR_TIME: int = 0
+
+const WORD_OCTETS: int = 8
+
+/// A temporary file.
+/// A file being written beside `near`, under a name no other draft shares: grown by appends,
+/// readable by its `path` while it's open, and published whole under a name chosen at the end, by
+/// one rename. Dropped unpublished, it's removed. A draft is its process's: a forked child holds
+/// its parent's and must never write into it.
+export type Draft = { handle: int, fd: int, path: string, process: int }
+
+/// Make a temporary file beside `near`, to be published or dropped.
+export fn drafted(near: string) -> Result<Draft, IoError> {
+    let process = avra_io_pid()
+    let path = draft_name(one_path(near)?, process, avra_io_serial())
+    let handle = done(near, avra_io_draft(path))?
+    Draft { handle: handle, fd: done(path, avra_io_temp_fd(handle))?, path: path, process: process }
+}
+
+impl Draft {
+    /// Whether this process opened the draft, or was left it by the process that did.
+    fn is_mine() -> bool { self.process == avra_io_pid() || self.process == avra_io_heir_of() }
+
+    /// OCTETS appended after what's written so far.
+    fn write(bytes: Bytes) -> Result<int, IoError> { poured(self.path, self.fd, bytes) }
+
+    /// The draft published as `target`: whatever stood there is replaced, and a reader sees the
+    /// old file or the whole new one. Answers the target.
+    fn published(target: string) -> Result<string, IoError> {
+        done(target, avra_io_commit_to(self.handle, one_path(target)?))?
+        target
+    }
+
+    /// The draft removed, unpublished.
+    fn dropped() { let _ = avra_io_drop(self.handle) }
+}
+
+/// Every draft this process holds is left to the processes it forks from here on, each its heir,
+/// until `drafts_left`.
+export fn drafts_leaving() { let _ = avra_io_temps_leaving() }
+
+/// The leaving ended. Where an heir is `gone` with them, this process holds none of its drafts
+/// any more, and each file stays where it lies, the heir's to publish or drop.
+export fn drafts_left(gone: bool) { let _ = avra_io_temps_left(if gone { 1 } else { 0 }) }
+
+/// The drafts in `directory` whose process is gone, so nothing will publish them.
+export fn abandoned_drafts(directory: string) -> List<string> {
+    [name for name in list_dir(directory) catch [] if name.ends_with(DRAFT_SUFFIX) && !drafting(name)]
+}
+
+/// Whether the process a draft's name carries still runs. A name that carries none is nobody's.
+fn drafting(name: string) -> bool {
+    let parts = name.split(".")
+    if parts.length < 3 { return false }
+    let process? = parse_int(parts[parts.length - 2].split("-").first() ?? "") else { return false }
+    process > 0 && avra_pid_alive(process) == 1
+}
+
+/// What a draft's name ends in.
+const DRAFT_SUFFIX: string = ".draft"
+
+/// THE NAME OF A DRAFT beside `near`, the one every scratch name is spelled by: the process that
+/// holds it and a serial of its own, each at a fixed width, so the name's length is the same for
+/// every process and `abandoned_drafts` still reads the process back out of it.
+export fn draft_name(near: string, process: int, serial: int) -> string { "${near}.${fixed_width(process, PROCESS_DIGITS)}-${fixed_width(serial, SERIAL_DIGITS)}${DRAFT_SUFFIX}" }
+
+/// The digits a process id is written in: as many as the widest id.
+const PROCESS_DIGITS: int = 10
+
+/// The digits a draft's serial is written in.
+const SERIAL_DIGITS: int = 10
+
+/// `n` in at least `width` digits, zeros first: the same work for every `n` the width holds, so a
+/// name's cost never moves with how many digits its number has.
+fn fixed_width(n: int, width: int) -> string {
+    if n < 0 || n >= ten_to(width) { return "${n}" }
+    from_codepoints([48 + n / ten_to(width - 1 - i) % 10 for i in 0..width])
+}
+
+/// Ten to the power `k`.
+fn ten_to(k: int) -> int { [10 for _i in 0..k].fold(1, (a, b) -> a * b) }
+
+/// A count as a file name spells it: in `COUNT_DIGITS` digits, so its width never says how big it is.
+export fn count_name(n: int) -> string { fixed_width(n, COUNT_DIGITS) }
+
+/// The digits a count in a file name is written in.
+const COUNT_DIGITS: int = 10
+
+/// A 64-bit word as sixteen hex digits, its high digit first: the same width for every word.
+export fn word_hex(w: int) -> string { [OCTET_HEX[(w >> 56 - 8 * i) & 255] for i in 0..8].join("") }
+
+/// Each octet's two hex digits, by its value.
+const OCTET_HEX: List<string> = [hex_digit(o >> 4) + hex_digit(o & 15) for o in 0..256]
+
+/// The hex digit of a nibble.
+fn hex_digit(n: int) -> string { HEX.substring(n, n + 1) }
+
+/// A 64-bit word as a file name spells it: `x` and its sixteen hex digits, so the name's width never
+/// says which word it holds, and the mark tells it from the decimal an older store wrote.
+export fn word_name(w: int) -> string { "${WORD_MARK}${word_hex(w)}" }
+
+/// The word a file name spells: as `word_name` writes it, or in the decimal an older store wrote;
+/// absent where it spells neither.
+export fn named_word(s: string) -> int? {
+    if !s.starts_with(WORD_MARK) { return parse_int(s) }
+    let digits = s.substring(WORD_MARK.length, s.length)
+    if digits.length != 16 { return null }
+    let values = [HEX.index_of(digits.substring(i, i + 1)) for i in 0..16]
+    if values.any(it < 0) { return null }
+    values.fold(0, (w, d) -> w.wrapping_shl(4) + d)
+}
+
+/// What marks a word `word_name` spelled.
+const WORD_MARK: string = "x"
+
+/// The hex digits, by their value.
+const HEX: string = "0123456789abcdef"
+
+/// Truncate a file to a length.
+/// The file cut back to exactly `len` bytes — what a caller trims a
+/// TORN TAIL to (bytes an earlier crash left past the last frame it
+/// could verify) before appending past it, so a half-written frame
+/// never ends up between two valid ones. Answers the path.
+export fn truncate_to(path: string, len: int) -> Result<string, IoError> {
+    done(path, avra_io_truncate(one_path(path)?, len))?
+    path
+}
+
+/// List the files in a directory, a folder.
+/// The directory's entries in byte order, `.` and `..` left out.
+///
+/// ```avra
+/// use @std.io.{list_dir}
+///
+/// match list_dir("notes") {
+///     .Ok(names) -> println(names.join("\n"))
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
+/// They are names, not paths: `joined_path("notes", name)` of `@std/path` is one to read.
+export fn list_dir(path: string) -> Result<List<string>, IoError> {
+    let token = done(path, avra_io_list(one_path(path)?))?
+    names_of(text_of(path, avra_fd_taken(token))?)
+}
+
+/// The stash's names, joined on `/` — the one byte a name cannot
+/// hold; an empty directory is `[]`.
+fn names_of(joined: string) -> List<string> {
+    if joined.length == 0 { return [] }
+    joined.split("/")
+}
+
+/// Create a directory, and each above it.
+/// Every directory along the path made; one already standing is
+/// fine. Answers the path. A temporary directory is one made under the machine's own, and taken away by `removed_tree`:
+/// `make_dirs("${env_or("TMPDIR", "/tmp")}/mine-${this_process()}")`.
+///
+/// ```avra
+/// use @std.io.{make_dirs}
+///
+/// match make_dirs("build/pages") {
+///     .Ok(path) -> println("made ${path}")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+export fn make_dirs(path: string) -> Result<string, IoError> {
+    done(path, avra_io_mkdir(one_path(path)?))?
+    path
+}
+
+/// Delete the file at `path`, or the directory there where it is empty. Answers the path.
+///
+/// ```avra
+/// use @std.io.{remove}
+///
+/// match remove("old.txt") {
+///     .Ok(path) -> println("${path} is gone")
+///     .Err(why) -> eprintln(why.describe().message)
+/// }
+/// ```
+///
+/// A directory and all it holds goes by `removed_tree`.
+export fn remove(path: string) -> Result<string, IoError> {
+    done(path, avra_io_remove(one_path(path)?))?
+    path
+}
+
+/// Delete a directory, a folder, and everything in it. A link is removed, never what it names, so the walk never leaves the
+/// tree it was given. Answers `path`; nothing there is no refusal.
+export fn removed_tree(path: string) -> Result<string, IoError> {
+    match link_kind(path)? {
+        .Missing -> path,
+        .Dir -> remove(emptied(path)?),
+        .File or .Other -> remove(path),
+    }
+}
+
+/// What stands at `path`, a directory with all it holds, cleared away
+/// where a leftover harms nobody: a draft already taken, a scratch
+/// directory of this run's own name. Nothing standing there is fine, and
+/// what could not be removed is left standing, UNTOLD.
+///
+/// ```avra answers cleared
+/// use @std.io.{cleared, exists}
+///
+/// cleared("scratch")
+/// println(if exists("scratch") { "left standing" } else { "cleared" })
+/// ```
+///
+/// NOT where a later step takes the thing for gone: a directory made anew,
+/// a lock, a socket's path, a file an earlier run left that this one will
+/// read. There a leftover is a wrong answer, so ask `removed_tree` or
+/// `remove` and answer its failure.
+export fn cleared(path: string) {
+    let _ = removed_tree(path) catch _ -> path
+}
+
+/// The directory at `dir` with everything it holds removed.
+fn emptied(dir: string) -> Result<string, IoError> {
+    for name in list_dir(dir)? { removed_tree("${dir}/${name}")? }
+    dir
+}
+
+/// Rename or move a file or directory, from `from` to `to`, in one step: what stood at `to` is
+/// replaced where the system replaces it, and a `to` on another volume refuses, the refusal naming
+/// `from`. Answers `to`.
+export fn renamed(from: string, to: string) -> Result<string, IoError> {
+    done(from, avra_io_rename(one_path(from)?, one_path(to)?))?
+    to
+}
+
+/// Create a hard link to a file.
+/// The file at `from` known by a second name, `to`: one file, two names, never a copy. A name that
+/// stands at `to` already, or a `to` on another volume, refuses, and the caller copies instead.
+/// Answers `to`.
+export fn link(from: string, to: string) -> Result<string, IoError> {
+    done(to, avra_io_link(one_path(from)?, one_path(to)?))?
+    to
+}
+
+/// Set a file's modification time to now, so a cleanup that goes by age leaves it alone. Answers
+/// the path; a path that is not there names `NotFound`.
+export fn touch(path: string) -> Result<string, IoError> {
+    done(path, avra_file_touch(one_path(path)?))?
+    path
+}
+
+/// Get a file's modification time.
+/// When it, or a directory, was last modified, in seconds since 1970: `epoch().plus(secs(modified(path)?))` is that as a `Time`. A
+/// link is followed.
+export fn modified(path: string) -> Result<int, IoError> {
+    if kind_of(path)? == Entry.File {
+        let file = open_file(path)?
+        defer file.close()
+        return .Ok(file.mtime)
+    }
+    let whole? = real_path(path) else { fail IoError.NotFound(path) }
+    let held = open_beneath("${dir_of(whole)}/", file_name(whole))?
+    defer held.close()
+    .Ok(held.mtime)
+}
+
+/// Date a file: the one at `path` was last changed, and read, `secs` seconds since 1970.
+export fn dated(path: string, secs: int) -> Result<string, IoError> {
+    done(path, avra_io_dated(one_path(path)?, secs))?
+    path
+}
+
+// ── The environment ─────────────────────────────────────────────
+
+/// Read an environment variable.
+/// Null when it is not set; an empty value is set. A name holding `=` or a NUL names nothing: `getenv` reads
+/// only to the NUL and would answer about a DIFFERENT variable, so
+/// absence is the honest answer. `env` has no failure channel by
+/// design — absence IS its answer — which is why this refuses by
+/// answering null where the file verbs answer `io.holed`.
+export fn env(name: string) -> string? {
+    if nul_at(name) >= 0 || name.contains("=") || avra_io_env_set(name) < 0 { return null }
+    // THE PREDICATE CARRIES WHAT THE VALUE CANNOT. The host answers
+    // the empty string for a variable that is unset AND for one set
+    // to nothing, so the value alone cannot tell them apart.
+    //
+    // IT IS TWO READS OF THE ENVIRONMENT, atomic only while nothing
+    // writes it concurrently with a read — true today: the one write,
+    // `compile_slot`'s `AVRA_COMPILE_SLOT`, happens once as a command
+    // starts, before it reads anything. The day a `set_env` verb lands
+    // this becomes a check-then-use with a window between, and the
+    // answer is one C call returning both.
+    avra_host_env(name)
+}
+
+/// Read an environment variable, or answer `default` where it is not set.
+export fn env_or(name: string, default: string) -> string {
+    env(name) ?? default
+}
+
+/// One of `AVRA_MAX_COMPILES` machine-wide compile slots (default 3;
+/// 0 = off; under `AVRA_SLOT_DIR`), held until the process ends; waits in arrival
+/// order without polling while every slot is taken, saying so once to a terminal. A process whose
+/// parent holds one takes none. How many other slots were taken, or -1 when none is.
+export fn compile_slot() -> int {
+    avra_io_compile_slot()
+}
+
+/// The machine's memory pool held, once a process, for the compile this command's word and `where`
+/// name, before it starts, at the peak that compile was measured at, LLVM's memory and its forks'
+/// among it — the heaviest this machine has measured, or half the pool, where it never was —
+/// waiting in turn while the pool cannot give it. The bytes held, 0 where no pool stands.
+export fn compile_admitted(where: string) -> int {
+    if nul_at(where) >= 0 { return 0 }
+    avra_io_compile_admitted(where)
+}
+
+// ── The read's voices ──
+
+fn read_shared(path: string) -> string { "a file was opened at an offset past its start, so another reader shares its descriptor: ${path}" }
+
+fn read_short(path: string, read: int, size: int) -> string { "a file gave ${read} of the ${size} bytes it held when opened: ${path}" }

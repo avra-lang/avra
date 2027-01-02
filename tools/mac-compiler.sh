@@ -98,7 +98,7 @@ made() {
     if [ "$(cut -d' ' -f2 "$next/made-by" 2>/dev/null)" != "$sources" ]; then
         roomy
         at=$scratch/made; mkdir "$at"
-        asked compiler "$store" "$at" "$commit" $(sh tools/compiler-sources.sh roots .) packages/std-link/src/start tools/compiler-sources.sh || exit 1
+        asked compiler "$store" "$at" "$commit" $(sh tools/compiler-sources.sh roots .) packages/std-link/start tools/compiler-sources.sh || exit 1
         tried "$at/avra3" || stop "it does not build here what it is to"
         printf '%s %s %s %s\n' "$commit" "$sources" "$(sum_of "$at/avra3")" "$(cat "$at/made-by")" >"$at/line" && mv "$at/line" "$at/made-by"
         rm -rf "$next" && mkdir -p "${next%/*}" && copied "$at/avra3" "$scratch/avra3" && mkdir "$next" && mv "$scratch/avra3" "$next/avra3" && mv "$at/made-by" "$next/made-by" || stop "it could not be put beside the one that stands"

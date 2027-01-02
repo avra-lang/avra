@@ -100,7 +100,7 @@ static void ctx_restored(void* frame);
 
 #ifdef __wasm__
 // A PAGE'S CATCH POINT STANDS APART. What carries a waiting task's frames off a page's stack and back takes no `try` in
-// them, so the `try` has a fn to itself, left out of that by its name (packages/std-link/src/module.av): it keeps nothing
+// them, so the `try` has a fn to itself, left out of that by its name (packages/std-link/module.av): it keeps nothing
 // of its own over a wait, and is entered anew when the frames come back. It is called through a pointer, so the frames
 // above it are still known to wait.
 static int64_t avra_guard_apart(GuardCode code, void* on, Guard* g) {

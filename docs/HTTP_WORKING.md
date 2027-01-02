@@ -77,7 +77,7 @@ half; the socket half stays native-only. AND THE SECOND-BUILD RULE
 HELD, measured: a compiled program stopped leaking after one `make
 avra`, the EVALUATOR only after the second (3 MB then 0), because the
 product's own body was compiled by the pre-row binary. Everything
-socket-shaped is `packages/std-net/src/c/net.c`, built to
+socket-shaped is `packages/std-net/c/net.c`, built to
 `build/std_net.o` by the Makefile, linked by the manifest's `[link]`,
 declared by `extern fn` in `net.av`, answering ints only (a peer
 address comes back as words the package formats). SIGPIPE is ignored
@@ -98,7 +98,7 @@ never-waiting twins `try_accept() -> Conn?`, `try_read(max) -> Read`
 it would block); `shutdown_write`, `close`, `peer`,
 `Poller.watch(fd, readable, writable)`, `wait(timeout?) ->
 List<Event>`; every failure a `NetError { verb, subject, errno }`
-implementing `Error`. Loopback spec in `packages/std-net/src/tests`; the red team's survivors
+implementing `Error`. Loopback spec in `packages/std-net/tests`; the red team's survivors
 in `net_adversarial_test.av`. RED-TEAMED 2026-09-07 (13 programs, native):
 every wrong type in every slot refuses once in its own words (a text
 port, an int host, a bool interest, a string body, an int timeout); the
@@ -547,7 +547,7 @@ traps, 84 corpus programs, witness). THE HEADLINE: `corpus/io` KEPT BOTH
 ENGINES — the compiler's image links `@std/io`, so the extern host runs
 the package's own C under `avra run`; ordering the host first made the
 regression window zero. Ten int-answering entry points in
-`packages/std-io/src/c/std_io.c`; seven rows, seven `RtHost` variants and
+`packages/std-io/c/std_io.c`; seven rows, seven `RtHost` variants and
 seven arms left core; `avra_io_taken` died (no remnant, the mint keeper
 green). THE ENVIRONMENT split rather than moved: `fd_landed` is static,
 so the package answers the PREDICATE (set or unset) and the VALUE rides
@@ -593,7 +593,7 @@ lane A's and lane C's files, for their review before merge — both told.
 
 ## Slice 4 — the SERVER LOOP (de9d3f1 … e77fae3), the lead's own
 
-`packages/std-http/src/server.av`: the loop is a VALUE with a `turn`
+`packages/std-http/server.av`: the loop is a VALUE with a `turn`
 verb — one wait, every ready descriptor served, the count answered;
 `run` turns forever, a test turns by hand on one thread with a client
 on the same poller. A connection's whole state is a `Link` (the

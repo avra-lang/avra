@@ -15,7 +15,7 @@
 #include <unistd.h>
 #include <sys/resource.h>
 
-#include "../../packages/std-io/src/c/std_io_watch.c"
+#include "../../packages/std-io/c/std_io_watch.c"
 #include "awaited.h"
 
 static int g_checks = 0;

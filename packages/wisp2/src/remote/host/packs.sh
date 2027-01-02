@@ -223,7 +223,7 @@ trunk_grown() { # <commit> <dir> <root> [<apart>]
 # 5,000 questions, so one is put at the end of FN_IN, under a name of <word>'s, and taken back: whoever adds the first finds them, and a build that asks
 # after what is packed adds another, which would work them all again were they let go of. Each image leaves its library in the store, for a tree
 # that has none of its own; one that looks whether a root holds all (`held`) asks as a lane does. It fails at the first that does not build.
-FN_IN=packages/avra3/src/objects.av
+FN_IN=packages/avra3/objects.av
 pooled_built() { # <compiler> <dir> <scratch> <word>
   mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" FN_IN="$FN_IN" HELD_BY_ALL="$SETTINGS" bash -c '
     eval "$HELD_BY_ALL"

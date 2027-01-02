@@ -6,8 +6,8 @@
 # <compiler> is an image with everything inside, <tree> the checkout it was made of, <private key> an Ed25519 key's file,
 # <from> the address install.sh is to fetch from. In <out> it leaves install.sh, and <release>/ and newest/ with the list
 # and its signature, the archive beside the first. LLVM_PREFIX's `page` holds what a page's module is made with
-# (packages/std-link/src/module.av); on Linux it says too where LLVM's start files, builtins and unwinder stand, which a program is linked
-# with where the release is laid (packages/std-link/src/gnu.av). On a Mac MACOSX_DEPLOYMENT_TARGET is the oldest macOS it is for.
+# (packages/std-link/module.av); on Linux it says too where LLVM's start files, builtins and unwinder stand, which a program is linked
+# with where the release is laid (packages/std-link/gnu.av). On a Mac MACOSX_DEPLOYMENT_TARGET is the oldest macOS it is for.
 set -eu
 MOST_PACKED=58000000
 compiler=$1 tree=$2 release=$3 key=$4 from=$5 out=$6
@@ -24,7 +24,7 @@ mkdir -p "$laid/bin" "$laid/packages" "$out/$release" "$out/newest"
 cp "$compiler" "$laid/bin/avra"
 cp -R "$tree/runtime" "$laid/runtime"
 for p in "$tree"/packages/std-* "$tree"/packages/new-tool "$tree"/packages/new-web; do cp -R "$p" "$laid/packages/"; done
-# std goes without its tests; what a project is begun from (packages/avra3/src/shapes.av) keeps its own
+# std goes without its tests; what a project is begun from (packages/avra3/shapes.av) keeps its own
 find "$laid/packages" -type d \( -path "*/std-*/tests" -o -name build -o -name .avra-cache \) -prune -exec rm -rf {} +
 if [ $system = linux ]; then
     m=$(uname -m) near=$laid/packages/std-link/llvm

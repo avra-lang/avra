@@ -89,7 +89,7 @@ for f in "$(dirname "$avra")"/*.o "$(dirname "$avra")"/*.a "$(dirname "$avra")"/
 cp "$avra" "$t/build/avra"
 for p in "$root"/packages/std-*; do cp -r "$p" "$t/packages/"; done
 find "$t/packages" -path '*/.avra-cache*' -delete
-printf '\n/// One more fn, so this file reads otherwise.\nexport fn machine_store_witness() -> int { 7 }\n' >> "$t/packages/std-text/src/text.av"
+printf '\n/// One more fn, so this file reads otherwise.\nexport fn machine_store_witness() -> int { 7 }\n' >> "$t/packages/std-text/text.av"
 find "$w/small/.avra-cache" -delete
 built "$t/build/avra" "$w/small" "$m" on "$w/small-changed-on"
 find "$w/small/.avra-cache" -delete

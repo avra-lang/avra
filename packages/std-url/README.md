@@ -39,7 +39,7 @@ fn canonical(text: string) -> Result<string, UrlError> {
 
 ## Surface
 
-All of it is in `src/url.av`, imported as `@std.url`.
+All of it is in `url.av`, imported as `@std.url`.
 
 | Export | What it is |
 |---|---|

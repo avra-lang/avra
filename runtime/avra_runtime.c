@@ -7842,7 +7842,7 @@ int64_t avra_io_list(const char* path) {
 
 // ── The process's own life ──────────────────────────────────────
 // What was the PROCESS section is @std/process's own C now
-// (packages/std-process/src/c/std_process.c): the spawn table, the
+// (packages/std-process/c/std_process.c): the spawn table, the
 // pipes, the signals and the reaping are a package's, answering ints,
 // and a child's streams are DESCRIPTORS the language reads through
 // the rows above. What stays here is what only this process can say

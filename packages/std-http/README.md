@@ -209,7 +209,7 @@ The six the sections below detail are `frame`, `http`, `query`, `route`,
 build/avra test packages/std-http  # every test, evaluator and native
 ```
 
-Tests live in `src/tests/`: module tests (`*_spec.av`, with
+Tests live in `tests/`: module tests (`*_spec.av`, with
 `*_adversarial_spec.av` for hostile input) and program tests, one
 directory each.
 

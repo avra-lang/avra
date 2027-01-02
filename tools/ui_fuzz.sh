@@ -1,5 +1,5 @@
 #!/bin/sh
-# THE DIFF'S LAW, AT LENGTH: packages/std-ui/src/realize/dom/tests/repaint_law
+# THE DIFF'S LAW, AT LENGTH: packages/std-ui/realize/dom/tests/repaint_law
 # built native and run over UI_FUZZ_CASES (default 2000) cases under each of
 # UI_FUZZ_SEEDS (default 20) seeds from UI_FUZZ_SEED (default 1). The suite
 # runs the same program over a few cases in both engines; this is the long
@@ -8,7 +8,7 @@
 set -eu
 . "$(dirname "$0")/lib/avra3.sh"
 cd "$(dirname "$0")/.."
-law=$(made packages/std-ui/src/realize/dom/tests/repaint_law/repaint_law.av "${AVRA:-}") || exit 1
+law=$(made packages/std-ui/realize/dom/tests/repaint_law/repaint_law.av "${AVRA:-}") || exit 1
 out=$(UI_FUZZ_SEED=${UI_FUZZ_SEED:-1} UI_FUZZ_SEEDS=${UI_FUZZ_SEEDS:-20} UI_FUZZ_CASES=${UI_FUZZ_CASES:-2000} "$law") || { echo "$out"; echo "ui-fuzz: the program failed"; exit 1; }
 held=$(echo "$out" | grep -c ' cases hold the law' || true)
 if [ "$held" -ne "${UI_FUZZ_SEEDS:-20}" ]; then

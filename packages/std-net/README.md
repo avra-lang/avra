@@ -113,7 +113,7 @@ Methods:
   host that is empty or holds a NUL is refused before it crosses. Judge
   text bound for C over its bytes, never with `==`. See CLAUDE.md, "A GUARD
   IS A PROPERTY OF EVERY CROSSING".
-- **The C borrows, and answers ints only.** `src/c/std_net.c` answers a
+- **The C borrows, and answers ints only.** `c/std_net.c` answers a
   descriptor, a count or a negative errno, never a box. It borrows every
   argument and keeps none. Bytes cross only through the runtime's
   descriptor rows (`avra_fd_read`, `avra_fd_write`). See
@@ -127,7 +127,7 @@ Methods:
 build/avra test packages/std-net  # every test, evaluator and native
 ```
 
-Tests live in `src/tests/`: module tests (`net_spec.av`,
+Tests live in `tests/`: module tests (`net_spec.av`,
 `net_adversarial_spec.av`) and program tests, one directory each.
 
 ## Roadmap

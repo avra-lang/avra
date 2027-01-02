@@ -84,7 +84,7 @@ sleep 1
 row "the holder took slot 0" "$(cat "$D/held.out")" "0"
 
 b=$(joined)
-build/avra check packages/std-json/src/json.av > "$D/file.out" 2>&1
+build/avra check packages/std-json/json.av > "$D/file.out" 2>&1
 row "a single file never joins the queue" "$(joined)" "$b"
 
 AVRA_COMPILE_SLOT=0 build/avra check packages/std-json > "$D/inherited.out" 2>&1

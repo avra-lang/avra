@@ -121,7 +121,7 @@ def selftest():
 
 def sources():
     """The compiler's files and the engine's: where a fingerprint is folded."""
-    return avsrc.av_files(["packages/std-avrac/src", "packages/std-relation/src/engine"], tests=True)
+    return avsrc.av_files(["packages/std-avrac/src", "packages/std-relation/engine"], tests=True)
 
 
 def free_report():

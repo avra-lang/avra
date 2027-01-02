@@ -8,7 +8,7 @@ make --no-print-directory -o avra build/std_tls.a > /dev/null
 m=packages/std-tls/vendor/mbedtls
 out=build/tls-primitives
 cc -O2 -I$m/include -I$m/tf-psa-crypto/include -I$m/tf-psa-crypto/drivers/builtin/include \
-    -Ipackages/std-tls/src/c '-DTF_PSA_CRYPTO_CONFIG_FILE="std_tls_crypto_config.h"' \
+    -Ipackages/std-tls/c '-DTF_PSA_CRYPTO_CONFIG_FILE="std_tls_crypto_config.h"' \
     '-DMBEDTLS_CONFIG_FILE="std_tls_ssl_config.h"' \
     benchmarks/http/handshake/primitives.c build/std_tls.a -o "$out"
 "$out"

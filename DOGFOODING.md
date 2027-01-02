@@ -838,7 +838,7 @@ waiting — deadlock"; a task parked on `signals([...]).next()` can still
 be woken from outside, so its join waits for that signal, silently. A
 `let _ = spawn watch()` beside a `child.wait(null)` read as the child
 never waking, when the wait had returned and the scope's `}` was joining
-the watcher. `packages/std-ui/src/native/sources.av`
+the watcher. `packages/std-ui/native/sources.av`
 hit it: a worker's inner job outlived its loop until the worker cancelled
 the job itself (`run.cancel()` in the cut arm and the ended arm). The
 idiom: when a fn owns tasks, every exit path of the fn gives each one a
@@ -1247,7 +1247,7 @@ refusal, or a check in a test that proves the write committed.
 Smell: `let _ = <call that answers Result<…, SqlError | ModelError>>`. Licensed: a best-effort cleanup that
 says why at the site. A rule would need the callee's answer type, which a rule over the typed program has; none
 flags it today. Found when a test discarded a busy insert and the lost write surfaced as a missing notice
-(`std-crud/src/tests/crud_feed`, which now reads each insert it makes).
+(`std-crud/tests/crud_feed`, which now reads each insert it makes).
 
 ## Generics: what infers, what needs pins
 
@@ -1850,7 +1850,7 @@ Anything that rebuilds a Request from another carries `set` along
 - **Pipe `|>`** — first real pipeline, not two-arg call rewrites.
 
 - THE ROOTS GREW 2026-09-05: the ratchet reads every std package (`packages/std-time`, `std-process`, `std-io`, `std-cli`), not the compiler and the cli alone — the first sweep found 13 sites in packages written under the bar but outside the tool's eye, all paid; a new `packages/std-<name>/src` joins SRC in tools/idioms.py with its first slice.
-- style.refusal_uncounted_contains/style.wrong_payload_count_pattern GREW 2026-09-03: a counted refusal also spells `voices.length == n` (a Program's package voices are diagnostics); the ratchet's roots now include packages/std-toml/src, so a standalone package is held to the same bar; style.wrong_payload_count_pattern reads one variant per line (CLAUDE.md records the one-line-enum blind spot).
+- style.refusal_uncounted_contains/style.wrong_payload_count_pattern GREW 2026-09-03: a counted refusal also spells `voices.length == n` (a Program's package voices are diagnostics); the ratchet's roots now include packages/std-toml, so a standalone package is held to the same bar; style.wrong_payload_count_pattern reads one variant per line (CLAUDE.md records the one-line-enum blind spot).
 
 ## A spliced call reads its value by a binder no program spells
 
@@ -1920,13 +1920,13 @@ is the type that fits, a mark on a variant (`@word(press)`,
 type that does not fit and a thing said twice are each refused at the
 MEMBER, in the derive's own voice; a refusal that surfaces inside the
 derive's own `quote` is a check the derive forgot.
-packages/std-ui/src/tree/view.av is the exemplar. A derive that
+packages/std-ui/tree/view.av is the exemplar. A derive that
 cannot read its vocabulary says so as its own defect, never `?? []`.
 
 ## A code rides its variant, and both directions are generated
 
 A number a wire spells a variant with is a mark on the variant (`@code(3)
-SetText`); `@derive(Codes)` (packages/std-ui/src/tree/codes.av)
+SetText`); `@derive(Codes)` (packages/std-ui/tree/codes.av)
 answers `code()`, the reverse `coded_as(n)` and `coded()` — every
 variant with its word, which is what writes a host's table
 (`runtime/dom/wire.gen.js`, held by `make ui-host`). THE TRAP: a `${n}`
@@ -1959,7 +1959,7 @@ Matching two trees needs no table of ids kept between them: lower each to
 elements that know their SEAT among their siblings, and fold old against
 new — a kept element carries its number across, a new one takes the
 next. The fold answers the numbered page and the next number
-(packages/std-ui/src/realize/dom/patch.av), and SAYS its patches into
+(packages/std-ui/realize/dom/patch.av), and SAYS its patches into
 one `Cell` list as it goes: a level that returns its patches for the
 level above to concatenate copies its whole subtree's once per ancestor,
 which is quadratic in depth in both engines. A table written through a
@@ -1971,7 +1971,7 @@ while a `Cell`'s list grows in place in both engines.
 
 A suite links what its files reach, so one `extern fn` a native link
 cannot answer refuses every test that reaches its module. Keep the
-extern, the exports and nothing else in ONE module (packages/std-ui/src/
+extern, the exports and nothing else in ONE module (packages/std-ui/
 web/web.av: `avra_dom_frame`, `mount`, `event`, `seat`), and put the
 logic one module down behind a fn seat the host fills (realize/dom/
 page.av: `paged(view, theme, page, send)`), where a native test hands it
@@ -1981,7 +1981,7 @@ a list to collect into.
 
 A value kept in a record cannot stay generic, and a trait impl over a
 generic type is not landed. Take the type parameter at the constructor
-and store the one closure the record needs (packages/std-ui/src/app/
+and store the one closure the record needs (packages/std-ui/app/
 app.av: `app<V: View>(view: fn() -> V, …)` keeps `(at: Standing) ->
 rooted(view().describe(at))`), so every caller passes its own fn by
 name and the record holds one shape.
@@ -1998,7 +1998,7 @@ dispatch beside it.
 
 Pairing two runs and handing back positions makes every consumer re-read
 both sides and write an arm for the pair that cannot happen. Answer an
-enum of the cases that can — packages/std-ui/src/realize/dom/patch.av's
+enum of the cases that can — packages/std-ui/realize/dom/patch.av's
 `Stands { Made, KeptText, KeptTag }` — built in the ONE place both kinds
 are in hand, and the consumer is one exhaustive match with no fallback.
 
@@ -2014,27 +2014,27 @@ toolchain, so a machine without it is never read as green.
 ## A derive refuses by name
 
 A trait's `derive` may answer `Declared` instead of `List<Directive>`, and then a shape it can't
-generate for is spoken as a refusal naming the field. `packages/std-program/src/saved_derive.av` says
+generate for is spoken as a refusal naming the field. `packages/std-program/saved_derive.av` says
 "`T.act` holds a `fn(int) -> int`, which has no bytes to save", where generated code calling a method
 nobody has said "`SavedRecord` has no method …", which names nothing the writer wrote.
 
 ## A grammar in a test is a grammar literal
 
 `grammar { … }` works in any expression and answers a real `Grammar`, so a test states its grammar the
-way a feature does. `packages/std-grammar/src/tests/item_shape_test.av` writes rules a reader can check
+way a feature does. `packages/std-grammar/tests/item_shape_test.av` writes rules a reader can check
 at a glance, where it spelled `rule_def`, `seq` and `cap`. A test that needs a grammar's data shape,
 such as one with no rules, still builds the value.
 
 ## A value one fn fills is a `mut` value, not a `Cell`
 
 A writer used from one place holds plain lists and is passed in a `mut` seat
-(`packages/std-program/src/syntax_tape.av`'s `TapeWriter`): no identity to reason about, and the
+(`packages/std-program/syntax_tape.av`'s `TapeWriter`): no identity to reason about, and the
 language's own `pop` and index writes work on it. `Cell` is for what several holders must see.
 
 ## A type is read once, for every generator
 
 `Kind.Named` covers a record, an enum, an id and `type Label = string` alike, and only some have
-methods a derive can call. `packages/std-program/src/value_shapes.av`'s `Reading.shape_of` answers
+methods a derive can call. `packages/std-program/value_shapes.av`'s `Reading.shape_of` answers
 one `ValueShape` that a saved answer, a tape's writer and its schema all fold over, so none of them
 reads a `Kind` itself. Before it, three generators each matched `Kind` with their own rules:
 `@derive(Saved)` matched `.Named` alone and generated `written_into` calls on a `Label`, and saved
@@ -2049,7 +2049,7 @@ declarations, matched by spelling, and silently missed the next id.
 
 ## A set of bits is the sum of its powers
 
-`[1.wrapping_shl(bit) for bit, set in values if set].sum()` (`packages/std-program/src/syntax_tape.av`'s `flags`)
+`[1.wrapping_shl(bit) for bit, set in values if set].sum()` (`packages/std-program/syntax_tape.av`'s `flags`)
 packs a set into a number with no `mut` and no fold carrying an `if`: distinct powers of two add as
 they would `|`.
 
@@ -2125,4 +2125,4 @@ narrow is tried at every node for both.
 A `ContentHash` in a record's field is two words in place, but a `List<ContentHash>` holds a box for
 each — about sixty octets a hash: one cold run's reads were 84,434 of them, 5 MB. A list of hashes
 that lives long or runs long is held as its words, through `words_of`, `hashes_in` and `hash_in`
-(`packages/std-program/src/answer_record.av`), as `HeldEntry.reads` is (`frontier.av`).
+(`packages/std-program/answer_record.av`), as `HeldEntry.reads` is (`frontier.av`).

@@ -139,7 +139,7 @@ packages/std-avrac/src/
                header of compiler/mod.av)
   diagnostics/ structured errors and their rendering
   testing/     what every spec asks of a program: shown, refused_with
-packages/std-relation/src/engine/  the memo kernel: red-green cells, families,
+packages/std-relation/engine/  the memo kernel: red-green cells, families,
                revisions — the compiler's and a running program's alike
 packages/*/corpus/  a package's proof by example, both engines
 packages/cli/  the avra command; each subcommand one file

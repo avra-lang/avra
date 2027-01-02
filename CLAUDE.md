@@ -361,7 +361,7 @@ registry is the idiom engine's spec, written by dogfooding.
   only from a failed write keeps serving a departed peer, holding the
   connection, the stream and the count that names it. When the RST
   happens to land first the write does fail, which is what makes the
-  defect read as a flake: std-crud/src/tests/crud_feed's count answered
+  defect read as a flake: std-crud/tests/crud_feed's count answered
   3, 5 and 0 across schedules while the evaluator always answered 0, and the
   native leg's own reap could not clear the leftovers in twenty
   seconds of writes. The same shape hides in any socket loop whose
@@ -378,7 +378,7 @@ registry is the idiom engine's spec, written by dogfooding.
   every later view of the entry untold, with the answer's bookkeeping
   skipped. A callback the loop does not own runs under `contained`, and
   its trap is that view's own failure. Witnesses:
-  std-ui/src/tests/observed_layer_attacks, observed_trapped_parse.
+  std-ui/tests/observed_layer_attacks, observed_trapped_parse.
 - ONE DERIVATION IS ALIVE AT A TIME. A derivation that turns, owes
   its instantiations, or quarrels under a hold is asked AGAIN in a
   fresh workspace, and the one before must be LET GO first or the
@@ -1026,7 +1026,7 @@ registry is the idiom engine's spec, written by dogfooding.
   A helper a package's suites AND its program tests share is EXPORTED
   from `tests/support/` and read as `use tests.support.{…}` — a program
   test is a module like the rest, so it reaches the same file
-  (packages/std-http/src/tests/support).
+  (packages/std-http/tests/support).
   AND A TEST READS ITS MODULE'S PRIVATE NAMES: a file DIRECTLY in a
   module's own `tests/` may `use` a top-level name that module declares
   and does not export — by an explicit `use`, never bare. Nothing else

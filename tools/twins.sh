@@ -12,8 +12,8 @@ case "${1:-}" in
     *) echo "twins: unknown argument $1" >&2; exit 2 ;;
 esac
 # the pairs, one per line: the two paths that hold one file
-pairs="packages/std-avrac/src/c/llvm_wrapper.c packages/std-native/src/c/llvm_wrapper.c
-packages/std-avrac/src/c/llvm_wrapper.h packages/std-native/src/c/llvm_wrapper.h"
+pairs="packages/std-avrac/src/c/llvm_wrapper.c packages/std-native/c/llvm_wrapper.c
+packages/std-avrac/src/c/llvm_wrapper.h packages/std-native/c/llvm_wrapper.h"
 # the blob a path holds where it is read: the index's under --staged, the disk's otherwise; empty where none stands
 blob() {
     if [ "$staged" = 1 ]; then git rev-parse -q --verify ":$1" 2>/dev/null; else [ -f "$1" ] && git hash-object "$1"; fi

@@ -1,5 +1,5 @@
 // THE SOLVER AGAINST THE WEB TARGET. Random trees over the layout vocabulary
-// are placed twice: by `place` (std-ui/src/place) with a pixel measure over
+// are placed twice: by `place` (std-ui/place) with a pixel measure over
 // the theme's spacing, and by Firefox running the page the REAL html realizer
 // writes for the same tree. Every box must agree; a mismatch is shrunk to a
 // small tree and printed with both answers.

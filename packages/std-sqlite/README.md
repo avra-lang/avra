@@ -13,7 +13,7 @@ continuation rather than an escape.
 statement, column and binding families. The door to most of the rest is one
 declaration that cannot be written: `sqlite3_open_v2` answers its handle
 through a `sqlite3**`, an `extern fn` refuses a `mut` seat, and 59
-entry points wait behind it. `src/c/CENSUS.md` counts them exactly and says
+entry points wait behind it. `c/CENSUS.md` counts them exactly and says
 what each remaining class needs.
 
 ## What this package's boundary is (P9)
@@ -23,7 +23,7 @@ filesystem.** SQL can `ATTACH` a database file anywhere the process can
 write, creating it if absent, and no compile flag, pragma or bindable
 entry point turns that off — `SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE` and
 `_ATTACH_WRITE` are settable only through `sqlite3_db_config`, which is
-variadic and permanently unbindable (`src/c/CENSUS.md` §19).
+variadic and permanently unbindable (`c/CENSUS.md` §19).
 
 This is stated, not apologised for. The mechanism that will close it is
 `sqlite3_set_authorizer`, which refuses `SQLITE_ATTACH` semantically at

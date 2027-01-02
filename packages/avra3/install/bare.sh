@@ -23,9 +23,9 @@ almalinux:8  | or later, and this Linux has 2.28
 
 # a program of one file, what it should print beside it | where it stands
 PROGRAMS='
-cut_short  | packages/std-avra/src/features/tasks/tests/cut_short
-trap_lists | packages/std-avra/src/features/defers/tests/trap_lists
-crud_board | packages/std-crud/src/tests/crud_board
+cut_short  | packages/std-avra/features/tasks/tests/cut_short
+trap_lists | packages/std-avra/features/defers/tests/trap_lists
+crud_board | packages/std-crud/tests/crud_board
 '
 
 SERVED=${SERVED:-127.0.0.1:8099}
@@ -191,7 +191,7 @@ again() {
 # A package `$1` whose program is the file `$2`.
 package() {
     mkdir -p "/tmp/$1/src"
-    printf '[package]\nname = "%s"\nversion = "0.0.1"\n\n[bin]\nname = "%s"\npath = "src/main.av"\n' "$1" "$1" >"/tmp/$1/avra.toml"
+    printf '[package]\nname = "%s"\nversion = "0.0.1"\n\n[bin]\nname = "%s"\npath = "main.av"\n' "$1" "$1" >"/tmp/$1/avra.toml"
     cp "$2" "/tmp/$1/src/main.av"
 }
 
@@ -345,7 +345,7 @@ ledger() {
 
 # The fns of its own C that the std package `$1`, laid, calls by name.
 c_called() {
-    grep -rhoE '^(export )?extern fn [A-Za-z_0-9]+' "$1/src" | awk '{ print $NF }' | sort -u >/tmp/called
+    grep -rhoE '^(export )?extern fn [A-Za-z_0-9]+' "$1" | awk '{ print $NF }' | sort -u >/tmp/called
     # a fn C defines begins its line by a type, and the line does not end the declaration
     find "$1" -name '*.c' -exec cat {} + | sed -nE -e '/;[[:space:]]*$/d' -e 's/^[A-Za-z_][A-Za-z_0-9 *]*[ *]([A-Za-z_0-9]+)\(.*/\1/p' | sort -u | comm -12 /tmp/called -
 }
@@ -355,7 +355,7 @@ c_wants() {
 }
 # The program test of the std package `$1` that uses it: the one of the package's own name, else the longest.
 c_program() {
-    of=$TREE/packages/$1/src own=$TREE/packages/$1/src/tests/${1#std-}/${1#std-}
+    of=$TREE/packages/$1 own=$TREE/packages/$1/tests/${1#std-}/${1#std-}
     if [ -f "$own.expected" ]; then echo "$own"; return; fi
     find "$of" -path '*/tests/*' -name '*.expected' | sed 's/[.]expected$//' | sort | while read -r t; do
         ! grep -q "^use @std[.]${1#std-}[.]" "$t.av" || echo "$(($(wc -l <"$t.av"))) $t"
@@ -474,7 +474,7 @@ projects() {
     began=$(ms)
     (cd /tmp/shop && exec "$AVRA" dev --port 8123 .) >/tmp/dev 2>&1 &
     serving=$!
-    if page_holds "Edit src/site.av"; then
+    if page_holds "Edit site.av"; then
         took=$(($(ms) - began))
         if [ $took -le $FIRST_PAGE_MOST ]; then ok "shop: dev serves it first after $took ms"; else wrong "shop: dev serves it first after $took ms, and $FIRST_PAGE_MOST are the most"; fi
         written_after /tmp/shop $began

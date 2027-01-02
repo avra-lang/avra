@@ -5,7 +5,7 @@
 
 A file names its own layer and the ones below it, never one above. Below
 them all stands `@std/relation`, whose `engine/` is the kernel a running
-program asks too: nothing under packages/std-relation/src names the
+program asks too: nothing under packages/std-relation names the
 compiler, and `engine/` names `@std/meta` and itself alone — never a
 sibling module of its own package (`use db.{…}`), which stands above it.
 
@@ -90,7 +90,7 @@ def climbs():
         read += 1
         for named, target in climbing(own, open(path, encoding="utf-8").read()):
             found.append(f"{path}: `{own}` names `{named}` — `use {target}`")
-    for path in avsrc.av_files(["packages/std-relation/src"], tests=True):
+    for path in avsrc.av_files(["packages/std-relation"], tests=True):
         read += 1
         text = open(path, encoding="utf-8").read()
         found.extend(f"{path}: {w}" for w in outside(text, "/engine/" in path, "/tests/" in path))
@@ -112,11 +112,11 @@ def selftest():
     assert len(outside("use @std.relation.{relation}\n", True, False)) == 1
     assert outside("use db.{Db}\n", False, False) == []
     stray = "rs.put_owned(db, \"F\", 0, r, h, ks, db.owner_named(\"x\"))\nrs.kept_of(db, o, [])\n"
-    assert len(by_id_calls("packages/std-http/src/quota.av", stray)) == 3
+    assert len(by_id_calls("packages/std-http/quota.av", stray)) == 3
     assert len(by_id_calls("packages/std-avrac/src/compiler/failures.av", stray)) == 3
     assert by_id_calls("packages/std-avrac/src/features/decls.av", stray) == []
-    assert by_id_calls("packages/std-relation/src/tests/named_owner/named_owner.av", stray) == []
-    assert by_id_calls("packages/std-http/src/quota.av", "self.kept(buckets, k, b)\nFact.replaced(db, \"o\", rows)\n") == []
+    assert by_id_calls("packages/std-relation/tests/named_owner/named_owner.av", stray) == []
+    assert by_id_calls("packages/std-http/quota.av", "self.kept(buckets, k, b)\nFact.replaced(db, \"o\", rows)\n") == []
 
 
 def main():

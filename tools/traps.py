@@ -75,7 +75,7 @@ WORDS allowed let_go spare_at held free_bytes forked refused
 
 def declared_rows():
     """Each runtime row of std-ir rows.av: name -> whether it says `traps: true`."""
-    text = open(os.path.join(ROOT, "packages/std-ir/src/rows.av")).read()
+    text = open(os.path.join(ROOT, "packages/std-ir/rows.av")).read()
     out = {}
     for m in re.finditer(r'name:\s*"(avra_\w+)",(.*?)\n\s{8}\},', text, re.S):
         out.setdefault(m.group(1), bool(re.search(r"\btraps:\s*true\b", m.group(2))))

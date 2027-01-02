@@ -46,7 +46,7 @@ fixture() {
         git init -q -b pipeline-rebuild
         git config user.name t
         git config user.email t@t
-        mkdir -p tools/lib packages/std-avrac/src/c packages/std-native/src/c packages/new/src
+        mkdir -p tools/lib packages/std-avrac/src/c packages/std-native/c packages/new/src
         cp "$here/twins.sh" tools/twins.sh
         for l in avra3 avra3_fmt cases scratch; do cp "$here/lib/$l.sh" tools/lib/; done
         for p in std-avrac std-native; do for x in c h; do echo "$x" > "packages/$p/src/c/llvm_wrapper.$x"; done; done
@@ -99,12 +99,12 @@ run_hook "$d"
 
 (cd "$d" && git reset -q --hard)
 staged "$d" packages/new/src/a.av 'let x = 4'
-echo moved >> "$d/packages/std-native/src/c/llvm_wrapper.c"
+echo moved >> "$d/packages/std-native/c/llvm_wrapper.c"
 (cd "$d" && git add -A)
 run_hook "$d"
 [ "$status" = 1 ] || fail "8. a file apart from its twin must be refused, gave $status: $err"
 
-staged "$d" packages/std-native/src/c/llvm_wrapper.c c
+staged "$d" packages/std-native/c/llvm_wrapper.c c
 staged "$d" packages/new/src/a.av 'let y = BROKEN rest'
 run_hook "$d"
 { [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'a.av: avra3 does not read `let y = BROKEN`. At HEAD it read'; } ||
@@ -149,7 +149,7 @@ run_hook "$d"
     fail "16. staged Avra with no avra3 must be refused, gave $status: $err"
 
 avra3_at "$d/$built/avra3"
-for left in tools/laws/witnesses/x tools/program-refusals/x packages/avra2/src packages/cli/src packages/std-avrac/src packages/std-build/src packages/std-program/src; do
+for left in tools/laws/witnesses/x tools/program-refusals/x packages/avra2/src packages/cli/src packages/std-avrac/src packages/std-build packages/std-program; do
     mkdir -p "$d/$left"
     staged "$d" "$left/b.av" 'BROKEN  BROKEN'
 done

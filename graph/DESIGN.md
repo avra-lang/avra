@@ -28,7 +28,7 @@ as resolved; do not constrain the graph design around it.
   Metadata and validation behavior are constructed once by the catalog;
   a runtime function value is not a computed const.
   Generated descriptor collection already has a precedent in
-  `packages/std-ui/src/tree/seats.av`.
+  `packages/std-ui/tree/seats.av`.
 - Keep domain declarations in one models module. `Task` is currently a
   built-in language type; use `WorkItem` for that example domain model.
 

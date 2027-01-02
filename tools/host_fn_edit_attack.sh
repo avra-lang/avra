@@ -13,8 +13,8 @@
 set -u
 . "$(dirname "$0")/lib/attack.sh"
 . tools/lib/failed_tail.sh
-W=packages/std-ui/src/web/web.av
-T=packages/std-ui/src/tests/instance_page
+W=packages/std-ui/web/web.av
+T=packages/std-ui/tests/instance_page
 AVRA=${AVRA:-./avra}
 R=build/host-fn-edit-attack
 unwatched() { grep -v -e '^watch:' -e 'job control turned off'; }

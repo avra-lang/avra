@@ -147,7 +147,7 @@ if wanted pin; then
     mkdir -p "$tmp/pin/app/src" "$tmp/pin/other/src"
     cp -R "$root/packages/std-text" "$tmp/pin/text-copy"
     find "$tmp/pin/text-copy" \( -name .avra-cache -o -name build \) -prune -exec find {} -delete \;
-    sed '/^export fn repeat(/,/^}/s/while i < n {/while i <= n {/' "$root/packages/std-text/src/text.av" >"$tmp/pin/text-copy/src/text.av"
+    sed '/^export fn repeat(/,/^}/s/while i < n {/while i <= n {/' "$root/packages/std-text/text.av" >"$tmp/pin/text-copy/src/text.av"
     printf '[package]\nname = "app"\nversion = "0.0.1"\n\n[dependencies]\n"@std/text" = { path = "../text-copy" }\n' >"$tmp/pin/app/avra.toml"
     printf 'use @std.text.{repeat}\n\nrepeat("ab", 2)\n' >"$tmp/pin/app/src/main.av"
     out=$(cd "$tmp/pin/app" && "$avra" run . 2>&1)
