@@ -9,8 +9,9 @@ use features.generics.read_over.{AvraCalleeRead}
 use fitted.mod.{AvraValue}
 use items.{AvraCause, AvraVoice}
 use known_fns.{AvraKnownCall, known_fn}
-use layouts.{avra_seat_states, avra_seat_writes, avra_seats}
-use lowers.{AvraLowering, AvraMemberCall, AvraSubject, seated_at, unresolved, unstatic, unstepped}
+use layouts.{avra_seats}
+use lowers.{AvraLowering, AvraMemberCall, AvraSubject, unresolved, unstatic, unstepped}
+use promises.{UNPROMISED, avra_promises, seated_at}
 use names.{undefined, use_line}
 
 /// The call at `e` of what its subject reaches, with the arguments `argument` writes.
@@ -50,17 +51,13 @@ fn callee_called(
     let names = scheme?.seats
     let seats = cx.seats_crossed(callee, avra_seats(cx.read_type(at.node)))
     let placed? = cx.placed_at(e, given, names, seats) else { return null }
-    let writes = match callee {
-        .Defined(_) or .Closure -> avra_seat_writes(cx.read_type(at.node)),
-        .Row(row) -> if rt_sig_of(row) == null { avra_seat_writes(cx.read_type(at.node)) } else { [] },
-        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> [],
+    let promised = match callee {
+        .Defined(_) or .Closure -> avra_promises(cx.read_type(at.node)),
+        .Row(row) -> if rt_sig_of(row) == null { avra_promises(cx.read_type(at.node)) } else { UNPROMISED },
+        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> UNPROMISED,
     }
-    let states = match callee {
-        .Defined(_) or .Closure -> avra_seat_states(cx.read_type(at.node)),
-        .Row(row) -> if rt_sig_of(row) == null { avra_seat_states(cx.read_type(at.node)) } else { [] },
-        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> [],
-    }
-    if !cx.exclusive(e, given, seated_at(names ?? [], writes, states, placed)) { return null }
+    let writes = promised.writes
+    if !cx.exclusive(e, given, seated_at(names ?? [], promised, placed)) { return null }
     if callee is .Closure && at.held == null && at.late == null && !cx.root_primed(at.node) { return null }
     let framing = cx.framed_args(callee, given, placed, false, writes.any(it))
     let over = cx.callee_over(at.node, callee, seats, given, placed)
@@ -71,7 +68,7 @@ fn callee_called(
         given,
         placed,
         writes,
-        states,
+        promised.states,
     ) else { return null }
     let calling = cx with { lending: cx.states_lent(given, placed.map((j) -> writes.get(j) ?? false), null) }
     match callee {

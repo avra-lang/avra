@@ -1,0 +1,72 @@
+// An input of a route reads a hole its route does not have: refused as the program is built, by the compiler this test was made
+// by, where `req.input()` stands, naming the input, the field and the route.
+use tested.{standing}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{all_of, in_folder, same, write_file}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"main.av\"\n"
+
+/// The program of one route `/…` at `path`, whose handler reads an input with a `@path` field `board`.
+fn routed(path: string) -> string {
+    [
+        "use @std.http.inputs.{Input, path}",
+        "use @std.http.route.{get}",
+        "",
+        "@Input",
+        "type Note = { @path board: int }",
+        "",
+        "let r = get \"${path}\" { req ->",
+        "    let i: Note = req.input()?",
+        "    \"note \${i.board}\"",
+        "}",
+        "",
+        "println(r.pattern)",
+        "",
+    ].join("\n")
+}
+
+/// What the compiler says as it runs the program of the route at `path`: what the program prints, or each refusal's words,
+/// its place and its help.
+fn said_of(path: string) -> string {
+    in_folder(
+        (root) -> {
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/main.av", routed(path))
+            let t = match tool(standing().compiler) {
+                .Ok(t) -> t,
+                .Err(e) -> { return e.describe().message },
+            }
+            match (cmd(t, ["run", root]) with { env: inherited().with_var(STD_ROOT, standing().std) })
+                .outcome() {
+                .Ok(o) -> if o.out.stdout.trim().is_empty() { refused(o.out.stderr) } else { o.out.stdout.trim() },
+                .Err(e) -> e.describe().message,
+            }
+        },
+    )
+}
+
+/// The refusals of `words`: of each its first line, and its help.
+fn refused(words: string) -> string {
+    words
+        .split("\n")
+        .filter((l) -> l.contains("error[") || l.contains("= help:"))
+        .map(it.trim())
+        .join(" | ")
+}
+
+spec "a route's input names a hole the route has" {
+    then "or the program is refused where the input is read" {
+        all_of(
+            [
+                same(
+                    said_of("/notes/{id}/of/{who}"),
+                    "p/main.av:8:22: error[member.absent]: `Note.input` reads `board` here: `/notes/{id}/of/{who}` has no member `board` | = help: `/notes/{id}/of/{who}` has `id`, `who`",
+                ),
+                same(said_of("/boards/{board}"), "/boards/{board}"),
+            ],
+        )
+    }
+}

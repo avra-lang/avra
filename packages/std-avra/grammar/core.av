@@ -1,19 +1,166 @@
-//! THE LANGUAGE'S CORE RULES, in groups that stand apart: an edit of one rule moves its group alone. The order of the groups,
-//! and of the rules in each, is branch order; every feature's rules come before them.
-use feature.{language_feature}
-use grammar.chosen.{core_chosen}
-use grammar.declared.{core_declared}
-use grammar.literal.{core_literal}
-use grammar.seated.{core_seated}
-use grammar.stated.{core_stated}
-use grammar.valued.{core_valued}
+//! WHAT THE FEATURES' RULES ARE WRITTEN THROUGH, and no one feature's: a value, the steps taken from it, what a value begins with and a
+//! name read as one — each the choice between what the features write — and the words several features' rules say alike. Every
+//! feature's rules come before these.
+use @std.syntax.{
+    SyntaxLowers,
+    SyntaxReads,
+    SyntaxShape,
+    SyntaxSpells,
+    SyntaxWritten,
+    binding,
+    constraint,
+    lower,
+    rule,
+    say,
+    shape,
+}
+use feature.{FILLS_ROLE, UNHEARD_ROLE, VALUED_ROLE, language_feature}
 
-/// The core's groups, in the order that is the language.
-export const CORE: List<language_feature> = [
-    core_seated,
-    core_declared,
-    core_stated,
-    core_valued,
-    core_literal,
-    core_chosen,
-]
+/// A statement that leaves: it answers nothing where it stands, so it fills any seat its value would.
+export const EXITS: List<SyntaxWritten> = [constraint { it = X }]
+
+/// What is said of a `return` or a `fail` that stands in no body that answers.
+export const OWNED_EXIT: string = "block.return_outside"
+
+/// A declaration that lowers no code: what it declares is read where it is used.
+export const DECLARED: List<SyntaxLowers> = [lower { declared() }]
+
+/// What an instance or a literal is: the type its name names over the arguments written after it — `tray<int> { … }` is a
+/// `tray<int>`, and an argument left off is learned from what it holds before it is its default.
+export const TYPED_NAME: SyntaxSpells = SyntaxSpells {
+    name: "name",
+    args: "targs.targ",
+    learned: true,
+}
+
+/// What is said where a lambda in a call's parentheses has its one parameter bare: `f(q -> q)`.
+export const BARE_SEAT: say = say { met: "->", voice: "closures.bare_seat" }
+
+/// What is said where a case's `{` stands where its `->` is wanted.
+export const ARROWLESS: say = say { expected: "\"->\"", met: "{", voice: "arms.arrowless" }
+
+/// A value right before a block: nothing that itself opens with a `{` ends it, so the block is the one that follows.
+export const BEFORE_BLOCK: SyntaxShape = shape { expr - trail - led - led_headed - typed_headed - keyed - record.stmt - code_pattern }
+
+/// The arguments of a call, past the `(` each rule names as its own.
+export const ARGUMENTS: SyntaxShape = shape { argument % ","? ")" }
+
+/// What `?` asks of the body it leaves, whose answer is the part, the type or the variable `answer`: a failure is handed to that
+/// answer, and an absence is one it can hold.
+export fn left_by_asking(answer: string) -> List<SyntaxWritten> {
+    [constraint { step.tried <~ handed(${answer}) }, constraint { step.asked <~ taking(${answer}) }]
+}
+
+/// A value, its steps, and what each begins with: the choices the features' rules stand in.
+export language_feature core {
+    name: "core"
+    rule expr {
+        called: "a value"
+        exported: true
+        plays: ["HoleSeat.Expression", VALUED_ROLE, FILLS_ROLE]
+        shape: shape { arrow / typed_headed / binary catch_? / keyed / led_headed }
+        types: [constraint { it = binary unless catch_ }, constraint { catch_ = fn<binary, it> }]
+        lowers: [lower { recovered(binary, catch_) when catch_ }]
+    }
+    rule postfix { called: "a value", exported: true, leads: ["."], alone: true, plays: [VALUED_ROLE], shape: shape { primary step* }, place: SyntaxReads {}, types: [constraint { it = last when step }], lowers: [lower { apply(primary, step) when step }] }
+    rule step {
+        says: [BARE_SEAT with { expected: "\")\"" }]
+        called: "a `.` or a call"
+        exported: true
+        inline: ["{"]
+        plays: ["initialized"]
+        place: SyntaxReads { when: "dot", asks: ["asked", "forced", "tried"] }
+        binds_in: [binding { it in argument when called, before.named }]
+        pins: "params.targ"
+        denies: [UNHEARD_ROLE]
+        shape: shape { dot:"." (typed:"type" "(" ty ")" / awaited:"await" on_cancel:await_catch? / named:word params:targs?) | asked:"?." ("(" ..${ARGUMENTS} | named:word) | called:"(" ..${ARGUMENTS} (trail ("else" (trail / block))?)? | at:"[" expr "]" | forced:"!" | tried:try_ | trail ("else" (trail / block))? | withed:"with" "{" init % ("," | newline)? "}" }
+        lowers: [
+            lower { cancel_caught(on_cancel) when on_cancel },
+            lower { arguments(argument) when called unless before.named },
+            lower { method(before.named, argument) when called, before.named unless before.asked },
+            lower { asked_method(before.named, argument) when called, before.asked, before.named },
+            lower { property(named) when dot unless typed, awaited },
+            lower { asked_property(named) when asked, named },
+            lower { asked_applied(argument) when asked unless named },
+            lower { trail_call() when trail unless called },
+            lower { type_spelled(ty) when typed },
+            lower { property(awaited) when awaited unless on_cancel },
+            lower { indexed(expr) when at },
+            lower { forced() when forced },
+            lower { updated(init) when withed },
+            lower { tried() when tried },
+        ]
+        types: [
+            constraint { before <~ fn<argument..., trail..., it> when called unless before.asked },
+            constraint { before <~ fn<argument..., trail..., it> when called, before.asked unless before.named },
+            constraint { before <~ fn<trail..., it> when trail unless called },
+            constraint { stepping(before) = fn<N, W, it> when called, before.asked, before.named },
+            constraint { N <~ fn<argument..., trail..., M> when called, before.asked, before.named },
+            constraint { M <: W when called, before.asked, before.named },
+            constraint { before ~= A? when forced },
+            constraint { it = before when withed },
+            constraint { before <~ List<A> when at },
+            constraint { it = A when at },
+            constraint { expr <~ int when at },
+            constraint { it = A when forced },
+            constraint { it = carried(before) when tried },
+            constraint { tried = before when tried },
+            constraint { method(before, "interned") <~ fn<A, it> when typed },
+            constraint { it = member(before, named) when dot unless typed, awaited, after.called },
+            constraint { it = method(before, named) when dot, after.called },
+            constraint { it = member(before, "await") when awaited unless on_cancel },
+            constraint { member(before, "await") <: W when on_cancel },
+            constraint { it = W when on_cancel },
+            constraint { on_cancel <: W when on_cancel },
+            constraint { stepping(before) = fn<N, W, it> when asked unless after.called },
+            constraint { stepping_to(before) = fn<N, W, it> when asked, after.called },
+            constraint { asked = leaving(before) when asked },
+            constraint { member(N, named) <: W when asked, named unless after.called },
+            constraint { method(N, named) <: W when asked, named, after.called },
+            constraint { N <~ fn<argument..., M> when asked unless named },
+            constraint { M <: W when asked unless named },
+        ]
+    }
+    rule primary {
+        called: "a value"
+        exported: true
+        plays: ["HoleSeat.Operand", "HoleSeat.Expression"]
+        shape: shape { (worded / titled / made / record / generic / name) | (ctx_read / code_pattern / soft) | within_ | collected | spawn_ | produce_ | channel_ | return_ | jump | fail_ | number | fraction | scaled | str | yes:"true" | no:"false" | nil:"null" | self_ | pronoun:"it" | braced | grouped | list | quote_ | (named_hole call / hole) | dotted | if_ | match_ | when_ | table_ | select_ | lambda | grammar_ | octets_ }
+        absence: "nil"
+        refers: ["name", "soft", "pronoun"]
+        lowers: [
+            lower { const_int(number) when number },
+            lower { const_float(fraction) when fraction },
+            lower { const_float(scaled) when scaled },
+            lower { const_bool(yes) when yes },
+            lower { const_bool(no) when no },
+            lower { absence() when nil },
+            lower { read(name) when name },
+            lower { read(soft) when soft },
+            lower { read(pronoun) when pronoun },
+        ]
+        types: [
+            constraint { it = name },
+            constraint { it = pronoun },
+            constraint { it = soft },
+            constraint { it = number },
+            constraint { number ?= int },
+            constraint { it = fraction },
+            constraint { fraction ?= float },
+            constraint { it = scaled },
+            constraint { scaled ?= float },
+            constraint { str ?= string },
+            constraint { it = yes },
+            constraint { it = no },
+            constraint { yes ?= bool },
+            constraint { no ?= bool },
+            constraint { nil = A? },
+            constraint { it = nil },
+        ]
+    }
+    /// A name, of a template's in as many parts as its holes make.
+    rule word { called: "a name", exported: true, plays: ["HoleSeat.Name"], shape: shape { name (hole name?)* | name.keywords | hole name? (hole name?)* } }
+}
+
+/// The rules that are no feature's.
+export const CORE: List<language_feature> = [core]

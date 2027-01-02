@@ -1,0 +1,52 @@
+// proves: two inputs of one file are each read from the holes of the route they stand in — of text, of a number, and of a type
+// read by its own text — and a route of more holes than the input reads is no mistake
+use @std.http.body.{whole}
+use @std.http.frame.{framed, limits}
+use @std.http.http.{Request, Unrouted}
+use @std.http.inputs.{Input, body, path, query}
+use @std.http.route.{Route, get, post}
+use @std.time.{Time}
+use @std.validate.{Decode}
+
+@Decode
+type Draft = { title: string }
+
+@Decode
+type Paged = { limit: int = 20 }
+
+@Input
+type NewNote = { @body draft: Draft, @path board: int }
+
+@Input
+type Seen = { @path at: Time, @path who: string, @query page: Paged }
+
+fn sent(target: string) -> Request<Unrouted>? {
+    let body = "{\"title\":\"hi\"}"
+    let raw = "POST ${target} HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n"
+        .bytes()
+    match framed(raw, 0, 0, limits()) {
+        .Complete(head) -> Request { raw: raw, head: head, body: whole(body.bytes()), peer: "t", params: Unrouted {} },
+        .Partial or .Refused(_) -> null,
+    }
+}
+
+fn told(r: Route, target: string) -> string {
+    let said? = (r.serve)(sent(target)!, target.bytes(), r.carried) else { return "no route" }
+    "${said.status} ${said.body.text() ?? ""}"
+}
+
+fn noted(i: NewNote) -> string { "${i.board} ${i.draft.title}" }
+
+fn seen(i: Seen) -> string { "${i.who} at ${i.at.iso()}, ${i.page.limit}" }
+
+println(told(post "/b/{board: int}/of/{who}" { req -> noted(req.input()?) }, "/b/7/of/ada"))
+println(told(post "/b/{board}" { req -> noted(req.input()?) }, "/b/8"))
+println(
+    told(
+        get "/seen/{at: Time}/{who}" { req -> seen(req.input()?) },
+        "/seen/2027-01-01T10:00:00Z/a%20b",
+    ),
+)
+println(
+    told(get "/seen/{at}/{who}" { req -> seen(req.input()?) }, "/seen/2027-01-01T10:00:00Z/ada"),
+)

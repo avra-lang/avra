@@ -5,7 +5,7 @@
 //!     type NewIdea = { @path board: string, @body draft: IdeaDraft, @query page: Page }
 //!
 //! A ROUTE READS IT BY `req.input()?`, as it reads a body by `req.json()?`. A `@path` field is read from the `{name}` of its own
-//! name in the route's pattern; where the pattern has none, each request is answered a bare 500 and standard error says why.
+//! name in the route's pattern; where the pattern has none, the program does not build, and the refusal stands at `req.input()`.
 //!
 //! THE INPUT IS DECODED ONCE, WHOLE: each part read under its own rule
 //! (a JSON body strictly, a form, a query and a capture as keyed text), and
@@ -24,13 +24,12 @@ use @std.meta.{
     Named as Marked,
     marks,
     beside,
+    hygienic,
     literal,
-    name,
     refuse_as_at,
 }
-use http.{Request, Response, Unrouted}
-use @std.json.reading.{own, mine}
-use typed.{Captures, FieldPart, Origin, input_read, path_entry}
+use http.{Request, Response}
+use typed.{FieldPart, Origin, input_read, path_entry}
 use @std.validate.{decoder as decode_impl}
 
 /// A record read from a request, each field from the part its mark names: `@path`, `@body` or `@query`.
@@ -62,9 +61,8 @@ use @std.validate.{decoder as decode_impl}
 ///
 /// A request wrong in any part is one 422 naming every issue and the part it is in.
 export trait Input {
-    /// The record, or the one refusal naming every part that refused. A route calls it by `req.input()`; code that routes
-    /// by hand calls it with its own captures, `at`.
-    static fn read(at: dyn Captures, q: Request<Unrouted>) -> Result<Self, Response>
+    /// The record a request makes, or the one refusal naming every part that refused. A route calls it by `req.input()`.
+    static fn read<P>(req: Request<P>) -> Result<Self, Response>
 
     /// `@Input`: `read`, and the type's `Decode` — an input is decoded once,
     /// whole, so it wears no `@Decode` of its own. A field naming no part is
@@ -83,30 +81,7 @@ export trait Input {
 impl Request {
     /// The input record of this request, each field read from the part its mark names, or the response refusing it: one 422
     /// naming every issue, as `json` answers. `Input` shows one.
-    fn input<T: Input>() -> Result<T, Response> {
-        T.read(
-            RouteCaptures { shape: self.carried.shape, path: self.path() },
-            self.holding(Unrouted {}, self.carried),
-        )
-    }
-}
-
-/// What the pattern of a route captures of a request's path.
-type RouteCaptures = { shape: FormatShape?, path: Bytes? }
-
-impl Captures for RouteCaptures {
-    fn at(name: string) -> string? {
-        let shape? = self.shape else { return null }
-        let path? = self.path else { return null }
-        let k? = (0..shape.holes.length).find((i) -> shape.holes[i].name == name) else { return null }
-        let spans? = format_spans(
-            path,
-            shape.head.bytes(),
-            shape.holes.map(it.piece.bytes()),
-            shape.holes.map(it.greedy),
-        ) else { return null }
-        path.slice(spans[2 * k], spans[2 * k + 1]).text()
-    }
+    fn input<T: Input>() -> Result<T, Response> { T.read(self) }
 }
 
 /// `@path`: the field is the route's capture of its own name.
@@ -145,17 +120,21 @@ fn source_of(f: MetaField) -> InputSource? {
 }
 
 fn input_reader(t: Type) -> Decls {
-    // the captures first: a mark the route has no hole for is told whatever else the request got wrong
-    let first = [f for f in t.fields if source_of(f) is .Path].concat(
-        [f for f in t.fields if !(source_of(f) is .Path)],
-    )
-    let fields = [field_entry(f, t) for f in first]
+    let entries = [field_entry(f) for f in t.fields]
     let parts = [quote { FieldPart { name: ${literal(f.name)}, part: ${part_word(f)} } } for f in t.fields]
+    let asked = hygienic(t.name, "asked")
+    let routed = hygienic(t.name, "routed")
     quote {
+        type ${asked}<P> = { req: Request<P> }
+        trait ${routed}<P> {
+            fn asked() -> Request<P>
+            fn input() -> Result<${t}, Response> { input_read([..${entries}], [..${parts}]) }
+        }
+        impl ${routed}<P> for ${asked}<P> {
+            fn asked() -> Request<P> { self.req }
+        }
         impl Input for ${t} {
-            static fn read(${own("captures")}: dyn Captures, ${own("request")}: Request<Unrouted>) -> Result<${t}, Response> {
-                input_read([..${fields}], [..${parts}])
-            }
+            static fn read<P>(req: Request<P>) -> Result<${t}, Response> { ${asked} { req: req }.input() }
         }
     }
 }
@@ -169,12 +148,12 @@ fn part_word(f: MetaField) -> Code {
     }
 }
 
-/// One field's value, read from its part under its part's rule, for the input `t`.
-fn field_entry(f: MetaField, t: Type) -> Code {
+/// One field's value, read from its part under its part's rule.
+fn field_entry(f: MetaField) -> Code {
     match source_of(f)! {
-        .Path -> quote { path_entry(${mine("captures")}, ${literal(f.name)}, ${literal(t.name)}, ${mine("request")})? },
-        .Body -> quote { ${mine("request")}.body_entry(${literal(f.name)})? },
-        .Query -> quote { ${mine("request")}.query_entry(${literal(f.name)})? },
+        .Path -> quote { path_entry(${literal(f.name)}, self.asked().params.${f})? },
+        .Body -> quote { self.asked().body_entry(${literal(f.name)})? },
+        .Query -> quote { self.asked().query_entry(${literal(f.name)})? },
     }
 }
 

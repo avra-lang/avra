@@ -1,9 +1,8 @@
 // A handler's input as one record: every part read, every issue kept,
 // one 422 naming each with its `in`.
 use @std.http.body.{whole}
-use @std.http.http.{Request, Unrouted, Response}
+use @std.http.http.{Request, Response}
 use @std.http.inputs.{Input, path, body, query}
-use @std.http.typed.{Captures}
 use @std.validate.{Decode, length, range}
 
 @Decode
@@ -19,32 +18,21 @@ type NewIdea = { @path @range(1, 99) board: int, @body draft: Draft, @query page
 @Input
 type Clash = { @path at: string, @query q: Window, @body ended: Draft }
 
-/// Captures named by hand, as a route's record answers them.
-type Held = { board: string? }
-
-impl Captures for Held {
-    fn at(name: string) -> string? {
-        if name == "board" { return self.board }
-        null
-    }
-}
+/// What a route of one hole holds.
+type Held = { board: string }
 
 type Spot = { at: string }
 
-impl Captures for Spot {
-    fn at(name: string) -> string? { if name == "at" { self.at } else { null } }
-}
-
-fn sent(target: string, ct: string, body: string) -> Request<Unrouted> {
+fn sent<P>(at: P, target: string, ct: string, body: string) -> Request<P> {
     let q = framed_from(
         "POST ${target} HTTP/1.1\r\nHost: h\r\nContent-Type: ${ct}\r\nContent-Length: ${body.length}\r\n\r\n"
             .bytes(),
     )!
-    q with { body: whole(body.bytes()) }
+    Request { raw: q.raw, head: q.head, body: whole(body.bytes()), peer: q.peer, params: at }
 }
 
-fn read(board: string?, target: string, ct: string, body: string) -> string {
-    let got: Result<NewIdea, Response> = NewIdea.read(Held { board: board }, sent(target, ct, body))
+fn read(board: string, target: string, ct: string, body: string) -> string {
+    let got: Result<NewIdea, Response> = NewIdea.read(sent(Held { board: board }, target, ct, body))
     match got {
         .Ok(i) -> "${i.board} ${i.draft.title} ${i.page.limit}",
         .Err(r) -> "${r.status} ${r.body.text() ?? ""}",
@@ -87,8 +75,7 @@ spec "a handler's input as one record" {
     given "fields named as the reader's own locals" {
         then "each still reads its own part" {
             let got: Result<Clash, Response> = Clash.read(
-                Spot { at: "a" },
-                sent("/a?limit=3", "application/json", "{\"title\":\"t\"}"),
+                sent(Spot { at: "a" }, "/a?limit=3", "application/json", "{\"title\":\"t\"}"),
             )
             match got {
                 .Ok(c) -> "${c.at} ${c.q.limit} ${c.ended.title}" == "a 3 t",
@@ -99,9 +86,6 @@ spec "a handler's input as one record" {
     given "a part that ends the request" {
         then "a body that is not JSON answers alone, before any record is judged" {
             read("x", "/b/x/ideas?limit=500", "application/json", "{").split(" ")[0] == "400"
-        }
-        then "a capture the route does not hold is the server's fault" {
-            read(null, "/b/ideas", "application/json", "{\"title\":\"hi\"}").split(" ")[0] == "500"
         }
     }
 }

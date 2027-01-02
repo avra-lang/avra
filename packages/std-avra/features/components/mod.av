@@ -2,16 +2,9 @@
 //! rest. Its expression form: a head is a text, a path starting at a name with a step, or any expression that reads no
 //! block, and a block after any head is its settings; where a call, member, index or record reads the same tokens, that
 //! reading stands.
-use @std.syntax.{SyntaxReads, SyntaxSpells, constraint, lower, rule, shape}
-use feature.{ARMING_ROLE, FILLS_ROLE, UNHEARD_ROLE, language_feature}
-
-/// What an instance or a literal is: the type its name names over the arguments written after it — `tray<int> { … }` is a
-/// `tray<int>`, and an argument left off is learned from what it holds before it is its default.
-export const TYPED_NAME: SyntaxSpells = SyntaxSpells {
-    name: "name",
-    args: "targs.targ",
-    learned: true,
-}
+use @std.syntax.{SyntaxReads, SyntaxSpells, constraint, lower, rule, run, shape}
+use feature.{ARMING_ROLE, FILLS_ROLE, UNHEARD_ROLE, VALUELESS_ROLE, language_feature}
+use grammar.core.{TYPED_NAME}
 
 /// A component's instance: its head written after the word, its settings and child instances in the block after it, and the
 /// lists they fill — or, where its component answers a template, that template copied in its place.
@@ -143,5 +136,67 @@ export language_feature components_feature {
         spells: TYPED_NAME,
         types: [constraint { it = written }, constraint { head <: member(it, "=head") judged }]
         lowers: [lower { headed_written(head, settings, init) }]
+    }
+    rule instance {
+        exported: true
+        denies: [VALUELESS_ROLE]
+        shape: shape { name targs? (bound:ident call? settings? | settings) }
+        refers: ["name"]
+        defines: ["bound"]
+        after: true
+        plays: ["instanced"]
+        spells: TYPED_NAME
+        types: [constraint { it = written }, constraint { bound = it when bound }]
+        lowers: [lower { recorded(settings) unless bound }, lower { instanced(bound, settings) when bound }]
+    }
+    /// An instance whose head is a value written after its component's word — `checkbox f.name { … }`: tried only where no
+    /// other reading stands, so a call or an operation keeps its own.
+    rule led {
+        exported: true
+        shape: shape { name targs? (settings / seated:seated_head settings / head:(expr - trail) settings?) }
+        refers: ["name"]
+        after: true
+        plays: ["instanced"]
+        spells: TYPED_NAME,
+        types: [
+            constraint { it = written },
+            constraint { seated <: member(it, "=head") when seated judged },
+            constraint { head <: member(it, "=head") when head judged },
+        ]
+        lowers: [lower { headed(seated, head, settings) }]
+    }
+    /// A bare name written as an instance's head — `counter id { … }`: the name read, never a record literal.
+    rule seated_head {
+        exported: true
+        shape: shape { name }
+        refers: ["name"]
+        types: [constraint { it = name }]
+        lowers: [lower { read(name) }]
+    }
+    rule settings {
+        exported: true
+        plays: ["initialized"]
+        shape: shape { "{" (bound:ident % "," "->")? member % ("," | newline)? "}" }
+        scope: true
+        whole: true
+        written: true
+        defines: ["bound"]
+        types: [constraint { it = instanced }]
+        lowers: [lower { sequence(member) }]
+    }
+    rule member { called: "a setting", exported: true, alone: true, plays: ["HoleSeat.Members"], denies: [UNHEARD_ROLE], shape: shape { (word ":" expr | ".." spread:expr | arm | handler) / stmt }, distinct: ["word"], types: [constraint { expr <: member(settings, word) when word judged }], lowers: [lower { given(word, expr) when word }, lower { spread_given(spread) when spread }] }
+    rule event { shape: shape { "on" word ("(" param % ","? ")")? }, lowers: [lower { absence() }] }
+    rule cmember { called: "a component's member", exported: true, shape: shape { ((annotation newline?)* (decl | shared:"state"? word ":" ty ("=" expr)? | event))  / ".." name / headed / plain }, distinct: ["word"], types: [constraint { expr <: opened.ty judged }] }
+    rule component_ { exported: true, shape: shape { "component" word tparams? ("(" param % ","? ")")? "{" cmember % newline? "}" }, scope: true, spells: SyntaxSpells { name: "word", parameters: true }, types: [constraint { it = written }], lowers: [lower { component_body(word, cmember, tparams, param) }] }
+    rule headed { shape: shape { name list }, refers: ["name"] }
+    /// A named instance where a value stands: the record its settings make, its name what it calls itself and nothing else.
+    rule made {
+        exported: true
+        shape: shape { name targs? ident call? settings? }
+        refers: ["name"]
+        plays: ["instanced"]
+        spells: TYPED_NAME
+        types: [constraint { it = written }]
+        lowers: [lower { named_value(ident, settings) }]
     }
 }
