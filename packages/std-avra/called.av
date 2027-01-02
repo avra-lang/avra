@@ -3,9 +3,19 @@
 //!
 //! COST: one probe of the called name's signature, or of its receiver's member, a call, kept for each law that asks; one
 //! match of the scheme.
-use @std.syntax.{FN, SyntaxHead, SyntaxSpan, SyntaxTree, SyntaxType, gathered_at, made_type}
+use @std.syntax.{
+    FN,
+    SyntaxArgument,
+    SyntaxHead,
+    SyntaxSpan,
+    SyntaxTree,
+    SyntaxType,
+    made_type,
+    seats_given,
+}
 use aliases.{AvraLayers as AliasLayers}
 use avra.{AvraArgument, AvraPostfix, AvraPrimary, AvraStep, parse_avra_rule_id_argument}
+use features.spread.given.{AvraTypedFile as SpreadFile}
 use homes.{PRELUDE}
 use items.{AvraScheme, AvraSymbol, AvraTypeMember, AvraVoice, avra_home_of}
 use layouts.{
@@ -77,16 +87,32 @@ export impl AvraTypedFile {
         step.argument().map(it.at).concat(step.trail().map(it.at)).get(given!)
     }
 
-    /// The seat of what is called at `callee` the argument standing in the place `given` fills: its own, or the one taking
-    /// the rest.
-    fn seat_filled(callee: int, given: int) -> int {
-        gathered_at(given, rest_seat(avra_seats(self.typed.type_at(callee))))
+    /// The seat among `names`, of which `rest` takes the rest, each argument of the call `e` fills, then each block trailing it, as
+    /// `seats_given` says it of any call's.
+    fn seats_taken(e: int, names: List<string>, rest: int?) -> List<int> {
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let written = step
+            .argument()
+            .map((a) -> SyntaxArgument { name: a.label()?.written(), spreads: a.spread() != null })
+        seats_given(written.concat(step.trail().map((_b) -> SyntaxArgument {})), names, rest)
     }
 
-    /// The seat the argument `a`, in the place `given` of the call `e` of `callee`, fills: the one it names, else by its place.
-    fn seat_given(e: int, callee: int, a: AvraArgument, given: int) -> int {
-        let label? = a.label()?.written() else { return self.seat_filled(callee, given) }
-        self.seat_names(e).index_of(label)
+    /// The seat of what is called at `callee` each argument of the call `e` fills, then each block trailing it.
+    fn seats_at(e: int, callee: int) -> List<int> {
+        self.seats_taken(e, self.seat_names(e), rest_seat(avra_seats(self.callee_type(callee))))
+    }
+
+    /// Each value the call `e` of `callee` hands over, at the seat it fills: a record spread at each seat named as a field it
+    /// has that nothing written after it fills.
+    fn values_placed(e: int, callee: int) -> List<AvraPlacedValue> {
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let at = self.seats_at(e, callee)
+        let names = self.seat_names(e)
+        let given = step.argument()
+        let written = [AvraPlacedValue { at: a.expr()?.at ?? a.at, seat: j } for i, a in given for j in if at[i] < 0 { self.seats_won(a, names, at.drop(i + 1)) } else { [at[i]] }]
+        written.concat(
+            [AvraPlacedValue { at: b.at, seat: at[given.length + i] } for i, b in step.trail()],
+        )
     }
 
     /// What is called at `callee`, as a voice names it: `.m` by its name alone.
@@ -171,22 +197,18 @@ export impl AvraTypedFile {
         let asking = avra_seats_asking(self.typed.type_at(callee)).map((s) -> avra_asks(s, mark))
         if !asking.any(it) { return [] }
         let names = self.seat_names(e)
-        let step = AvraStep { tree: self.meant.tree, at: e }
-        let placed = [AvraPlacedValue {
-            at: a.expr()?.at ?? a.at,
-            seat: if a.label() == null { i } else { names.index_of(a.label()!.written()) },
-        } for i, a in step.argument()]
-        let trailing = [AvraPlacedValue { at: b.at, seat: placed.length + i } for i, b in step.trail()]
         [AvraMarkedValue {
             at: v.at,
             seat: seat_word(names, v.seat),
             callee: self.called_at(e)?.name ?? self.meant.tree.text_of(callee),
-        } for v in placed.concat(trailing) if asking.get(v.seat) ?? false]
+        } for v in self.values_placed(e, callee) if asking.get(v.seat) ?? false]
     }
 
-    /// The names of the seats the arguments of the call `e` fill, in order; none where no declared fn is called.
+    /// The names of the seats the arguments of the call `e` fill, in order, a trait's member called on a box of it among them;
+    /// none where no declared fn is called.
     fn seat_names(e: int) -> List<string> {
-        let c? = self.called_at(e) else { return [] }
+        let read = self.call_read(e)
+        let c? = read.called else { return read.member?.member?.scheme?.seats?.drop(1) ?? [] }
         c.scheme.seats.drop(c.from)
     }
 

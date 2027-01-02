@@ -1,0 +1,150 @@
+// A law that holds a call's argument to its seat reads the seat the call gives it, wherever a record is spread beside it.
+use @std.test.{Same, all_of, same}
+use @std.text.{parse_int}
+use tests.prelude_support.{prelude_laid, said_by_check}
+
+prelude_laid()
+
+/// Records a call spreads, fns with a seat of each law, and a trait one of whose seats is `const`.
+const HEAD: string = "type N = { n: int }\ntype M = { m: int }\ntype K = { k: int }\ntype F = { make: fn() -> int }\ncomponent tok { w: int = 0 }\ntrait Tr { fn m(n: int, const k: int) -> int }\nimpl Tr for N { fn m(n: int, const k: int) -> int { n + k } }\nfn fill(mut into: List<int?>, n: int, m: int = 0) { into.push(n + m) }\nfn take(const k: int, n: int, m: int = 0) -> int { k + n + m }\nfn run(isolated make: fn() -> int, n: int) -> int { make() + n }\nfn named(t: Ref<tok>, n: int) -> string { t.name }\nfn total(n: int, ..xs: List<int>) -> int { n + xs.length }\nfn made() -> int { 3 }\nfn put(c: Cell<int?>, n: int, m: int = 0) -> int { n + m }\nfn rest(n: int, ..cs: List<Cell<int?>>) -> int { cs.length }\ntok a {}\nlet n = N { n: 1 }\nlet m = M { m: 2 }\nlet d: dyn Tr = n\nlet o = K { k: made() }\nlet g = F { make: made }\n"
+
+/// What `check` says of `call` beneath the head, by its kind and the text it stands at; a binding it leaves unread is not said.
+fn said(call: string) -> string {
+    let found = said_by_check(
+        "${HEAD}mut xs: List<int> = [1]\nlet c = Cell.new(1)\n${BOUND}${call}\n",
+    )
+        .split(" / ")
+        .filter((s) -> !s.ends_with(" bindings.unread") && s != "none")
+        .map((s) -> worded(s, call))
+    if found.is_empty() { "none" } else { found.join(" / ") }
+}
+
+/// The refusal `s`, `line:column kind`, as its kind and what of `call`, the value its line binds, stands from there on.
+fn worded(s: string, call: string) -> string {
+    let from = s.index_of(" ")
+    let column = parse_int(s.substring(0, from).split(":")[1]) ?? 0
+    "${s.substring(from + 1, s.length)} ${call.substring(column - BOUND.length - 1, call.length)}"
+}
+
+/// What binds the call judged.
+const BOUND: string = "let _ = "
+
+/// Whether each of `calls` is refused `kind` where the text beside it starts, and for nothing else.
+fn refused(kind: string, calls: Map<string, string>) -> List<Same> { [same("${c}: ${said(c)}", "${c}: ${kind} ${at}") for c, at in calls] }
+
+/// Whether nothing is said of any of `calls`.
+fn right(calls: List<string>) -> List<Same> { calls.map((c) -> same("${c}: ${said(c)}", "${c}: none")) }
+
+spec "spread — a seat's law reads the seat an argument fills beside a record spread" {
+    then "a list written through a seat of other items, the record first, in the middle, last, and twice" {
+        all_of(
+            refused(
+                "generics.held",
+                {
+                    "fill(..n, xs)": "xs)",
+                    "fill(xs, ..n)": "xs, ..n)",
+                    "fill(..m, xs, 4)": "xs, 4)",
+                    "fill(..n, xs, ..m)": "xs, ..m)",
+                    "fill(..n, ..m, xs)": "xs)",
+                    "fill(..n, into: xs)": "xs)",
+                    "fill(m: 1, ..n, into: xs)": "xs)",
+                },
+            ),
+        )
+    }
+    then "a value worked out as the program runs, at a `const` seat" {
+        all_of(
+            refused(
+                "consts.seat_computed",
+                {
+                    "take(..n, made())": "made())",
+                    "take(..n, ..m, made())": "made())",
+                    "take(..n, k: made())": "made())",
+                    "take(made(), ..n, ..m)": "made(), ..n, ..m)",
+                },
+            ),
+        )
+    }
+    then "a record spread at a `const` seat named as a field it has" {
+        all_of(
+            refused(
+                "consts.seat_computed",
+                {"take(..o, n: 2)": "o, n: 2)", "take(n: 2, ..o)": "o)"},
+            ),
+        )
+    }
+    then "what the source spells at a `const` seat, and a field a later argument takes the seat of" {
+        all_of(
+            right(
+                [
+                    "take(..n, 3)",
+                    "take(3, ..n)",
+                    "take(..n, 3, ..m)",
+                    "take(..m, ..n, 3)",
+                    "take(..n, k: 3)",
+                    "take(..o, k: 3, n: 1)",
+                ],
+            ),
+        )
+    }
+    then "a fn that shares what its caller has, at an `isolated` seat" {
+        all_of(
+            refused(
+                "isolated.capture",
+                {
+                    "run(..n, () -> c.get())": "() -> c.get())",
+                    "run(() -> c.get(), ..n)": "() -> c.get(), ..n)",
+                },
+            )
+                .concat(refused("isolated.unknown", {"run(n: 1, ..g)": "g)"}))
+                .concat(right(["run(..n, () -> 4)", "run(..n, made)"])),
+        )
+    }
+    then "a value computed, at a `Ref` seat" {
+        all_of(
+            refused("refs.not_a_name", {"named(..n, a with { w: 2 })": "a with { w: 2 })"}).concat(
+                right(["named(..n, a)", "named(a, ..n)"]),
+            ),
+        )
+    }
+    then "a literal of another type is said by the seat it fills" {
+        all_of(
+            refused(
+                "closures.unfit_argument",
+                {"take(..n, \"a\")": "\"a\")", "take(..n, 1, \"a\")": "\"a\")"},
+            ),
+        )
+    }
+    then "a value made for the seat it fills holds what the seat writes there" {
+        all_of(
+            right(
+                [
+                    "put(Cell.new(made()), ..n)",
+                    "put(..n, Cell.new(made()))",
+                    "put(..n, Cell.new(made()), ..m)",
+                    "put(..n, ..m, Cell.new(made()))",
+                    "put(..n, c: Cell.new(made()))",
+                    "rest(1, Cell.new(made()), Cell.new(made()))",
+                ],
+            ),
+        )
+    }
+    then "a list spread where a seat takes the rest stands in its own place" {
+        all_of(right(["total(1, ..xs)", "total(1, ..xs, 2)", "total(1, 2, ..xs, ..xs)"]))
+    }
+}
+
+spec "spread — a call of a trait's member on a box of it names its seats as any call does" {
+    then "a value worked out as the program runs is refused at a `const` seat, named or beside a record" {
+        all_of(
+            refused(
+                "consts.seat_computed",
+                {
+                    "d.m(k: made(), n: 1)": "made(), n: 1)",
+                    "d.m(..n, k: made())": "made())",
+                    "d.m(1, ..o)": "o)",
+                },
+            ).concat(right(["d.m(k: 2, n: 1)", "d.m(..n, k: 2)", "d.m(1, k: 2)"])),
+        )
+    }
+}
