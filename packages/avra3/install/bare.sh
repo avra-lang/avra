@@ -34,7 +34,7 @@ VISITED=8311
 ASKED=8312
 # how many ms the first page of a new web app may take, where nothing was ever built
 FIRST_PAGE_MOST=5000
-# how many ms the first check of a whole web app may take, where nothing was ever checked, and its first build, on $CORES_HELD cores or more; on
+# how many ms the first check of a whole web app may take, where nothing was ever checked, and its first build after an update, on $CORES_HELD cores or more; on
 # fewer both are only told
 FIRST_CHECK_MOST=2400 FIRST_CHECK_GOAL="goal 2,000, avra-35ol.214.10"
 FIRST_BUILD_MOST=5000
@@ -297,11 +297,11 @@ dev() {
     if [ $ended = 0 ] && ! curl -s -m 5 http://127.0.0.1:8123/ >/dev/null; then ok "dev ends when it is told to"; else wrong "dev, told to end, ended $ended"; fi
 }
 
-# The library asked to $1 by one who never asked anything here, over a store that holds nothing yet: in $2 ms at most, $3 said beside them.
+# The library asked to $1 by one who never asked this release anything, its stores under $STORED: in $2 ms at most, $3 said beside them.
 first_asked() {
     cp -R "$TREE/packages/avra3/install/library" "/tmp/first_$1"
     began=$(ms)
-    if ! AVRA_MACHINE_STORE_DIR=$(mktemp -d) "$AVRA" "$1" "/tmp/first_$1" >/tmp/said 2>&1; then
+    if ! AVRA_MACHINE_STORE_DIR=$STORED "$AVRA" "$1" "/tmp/first_$1" >/tmp/said 2>&1; then
         wrong "the library's first $1"
         return
     fi
@@ -311,11 +311,23 @@ first_asked() {
     else wrong "the library's first $1 in $took ms: $most"; fi
 }
 
+# What this release left under $STORED, once no job of its own runs there, named as another release's would be, so what is asked next is
+# asked as after an update.
+updated() {
+    AVRA_MACHINE_STORE_DIR=$STORED "$AVRA" --collect >/tmp/said 2>&1 || wrong "its store comes to rest"
+    for root in "$STORED"/engine3/noted-*-*; do
+        mv "$root" "${root%-*}-another" && ok "a release keeps its answers in a store of its own" && return
+    done
+    wrong "a release keeps its answers in a store of its own"
+}
+
 # A web app as a user writes one — a login, two linked records in SQLite, forms, a JSON API, tests of its own — tested, built as
 # one file, visited, and told to stop.
 library() {
+    STORED=$(mktemp -d)
     first_asked check $FIRST_CHECK_MOST "$FIRST_CHECK_GOAL"
-    first_asked build $FIRST_BUILD_MOST
+    updated
+    first_asked build $FIRST_BUILD_MOST "over the store another release left"
     cp -R "$TREE/packages/avra3/install/library" /tmp/library
     well "the library's own tests" "$AVRA" test /tmp/library
     if ! "$AVRA" build /tmp/library link=whole >/tmp/built 2>/tmp/said; then
