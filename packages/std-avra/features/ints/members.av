@@ -1,0 +1,48 @@
+//! AN INT'S MEMBERS THE MACHINE DOES: an operator over the int and its argument that wraps, and the same operator answering
+//! only where the exact answer fits.
+use @std.ir.{Layout, Operation, Reg}
+use kernel.{AvraLowering as KernelLowering}
+use lowers.{AvraLowering, AvraMemberCall, AvraMemberRow, members}
+use nullables.{AvraLowering as NullablesLowering}
+
+/// A member of an int: its name, its operator, and, where it answers only what fits, the row saying whether the exact
+/// answer does not.
+type AvraIntWork = { member: string, op: Operation, overflows: string? }
+
+const INT_WORKS: List<AvraIntWork> = table<AvraIntWork> {
+    member         | op            | overflows
+    "wrapping_add" | Operation.Add | null
+    "wrapping_sub" | Operation.Sub | null
+    "wrapping_mul" | Operation.Mul | null
+    "wrapping_shl" | Operation.Shl | null
+    "checked_add"  | Operation.Add | "avra_int_add_overflows"
+    "checked_sub"  | Operation.Sub | "avra_int_sub_overflows"
+    "checked_mul"  | Operation.Mul | "avra_int_mul_overflows"
+    "checked_shl"  | Operation.Shl | "avra_int_shl_overflows"
+}
+
+/// An int's members the machine does.
+@members("ints")
+export fn int_members() -> List<AvraMemberRow> {
+    INT_WORKS.map(
+        (w) -> AvraMemberRow {
+            name: "int_${w.member}",
+            head: "int",
+            member: w.member,
+            lowered: (cx, c) -> int_worked(cx, c, w),
+        },
+    )
+}
+
+/// The call `c` of the member `w`.
+fn int_worked(cx: AvraLowering, c: AvraMemberCall, w: AvraIntWork) -> Reg? {
+    let row? = w.overflows else { return cx.operated(w.op, c.args.at(0), c.args.at(1)) }
+    let over = cx.row_read(row, [c.args.at(0), c.args.at(1)], Layout.Word)
+    let zero = cx.word(0)
+    cx.chosen(
+        c.l,
+        cx.operated(Operation.Ne, over, zero),
+        (x) -> x.absent(c.l),
+        (x) -> x.holding(c.e, x.operated(w.op, c.args.at(0), c.args.at(1)), c.l),
+    )
+}

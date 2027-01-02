@@ -1,0 +1,144 @@
+//! WHAT A `state` BINDING IS WHILE IT IS LENT: a call hands its place to a seat that writes through it, and until the call
+//! answers nothing else may read it or write it. Where code a lambda carries could, a truth beside the value says so, and the program
+//! stops there.
+use @std.ir.{Layout, Reg}
+use avra.{AvraPostfix, AvraStep}
+use feature.{CLOSES_ROLE}
+use layouts.{avra_seat_writes}
+use lowers.{AvraEnding, AvraLowering, lowering, played}
+use type_reads.{held_type}
+use stepped.{AvraStepTaken}
+
+impl AvraLowering {
+    /// What `call` answers, each `state` binding this call lends marked lent while it runs: until it answers, the fn is
+    /// left through it, or a trap inside it unwinds past it.
+    fn while_lent(call: fn() -> Reg?) -> Reg? {
+        if self.lending.is_empty() { return call() }
+        self.scoped(
+            () -> {
+                let _ = self.trap_cleanup(
+                    (cx) -> { for d in cx.lending { cx.lent_marked(d, false) } },
+                )
+                for d in self.lending { self.lent_marked(d, true) }
+                self.framed(
+                    false,
+                    () -> {
+                        for d in self.lending { self.ending(AvraEnding.Lent(d)) }
+                        call()
+                    },
+                )
+            },
+        )
+    }
+
+    /// The `state` binding `d` marked lent, or not, in its box.
+    fn lent_marked(d: int, lent: bool) {
+        let box? = self.box_held(d) else { return }
+        let _ = lent_mark(self, d, box, lent)
+    }
+
+    /// Where the `state` binding `d` is lent to a seat that writes through it, and whether a lambda carries it.
+    fn lent_at(d: int) -> AvraLent {
+        let had = self.lent.get().get(d)
+        if had != null { return had! }
+        let loans = self.loans_of()
+        let seen = [self.lent_by(n, d, loans.up) for n in loans.reads.get(d) ?? []]
+        let all = AvraLent {
+            carried: seen.any(it.carried),
+            within: seen.any(it.within),
+            outside: seen.any(it.outside),
+        }
+        self.lent.put(d, all)
+        all
+    }
+
+    /// The reads of each binding of the file, and the node holding each node: one walk, whatever asks and however often.
+    fn loans_of() -> AvraLoans {
+        let had = self.loans.get()
+        if had != null { return had! }
+        let made = AvraLoans {
+            reads: self.reads.keys().grouped_by((n) -> self.reads.get(n)!),
+            up: self.file.meant.tree.parents(),
+        }
+        self.loans.set(made)
+        made
+    }
+
+    /// Where the read `n` of the binding `d` lends it, `up` the node holding each: climbed to the node holding `d` too.
+    fn lent_by(n: int, d: int, up: List<int>) -> AvraLent {
+        let t = self.file.meant.tree
+        mut at = up[n]
+        mut lends = false
+        mut seen = AvraLent { carried: false, within: false, outside: false }
+        while at >= 0 && (self.state_of.has(d) || !(at - t.size(at) < d && d <= at)) {
+            if self.pronouns.has(at) || played(t, self.lowering, at, CLOSES_ROLE) {
+                seen = AvraLent { carried: true, within: seen.within || lends, outside: false }
+                lends = false
+            }
+            lends = lends || self.lends(at, d)
+            at = up[at]
+        }
+        seen with { outside: lends }
+    }
+
+    /// Whether the node `p` is a path one of whose calls runs a fn and hands the binding `d`, or a place inside it, to a
+    /// seat that writes through it.
+    fn lends(p: int, d: int) -> bool {
+        let written = AvraPostfix { tree: self.file.meant.tree, at: p }
+        let first? = written.primary()?.at else { return false }
+        let path = self.path_from(first, written.step().map(it.at))
+        let steps = path.nodes()
+        self.taken(steps).any((t) -> self.step_lends(path.root, steps.take(t.from), t, d))
+    }
+
+    /// Whether the taken step `t`, after the steps `before` from the root `first`, lends the binding `d`, as `lends` says.
+    fn step_lends(first: int, before: List<int>, t: AvraStepTaken, d: int) -> bool {
+        let callee? = self.resolution.get(t.node)?.reaches() else { return false }
+        if !callee.runs() { return false }
+        let at = before.last() ?? first
+        let given = AvraStep { tree: self.file.meant.tree, at: t.node }.argument().map(it.at)
+        let owner = if t.asked { self.asked_type(at) } else { held_type(self.read_type(at)) }
+        let writes = if t.member == null { avra_seat_writes(owner) } else { self.received_seated(t.node, owner, t.member!, given).writes }
+        // an argument passed by its name may fill any seat
+        let sent = if given.any((a) -> self.argument_name(a) != null) { given.map((_a) -> writes.contains(true)) } else { writes }
+        let args = [self.reach_of(self.argument_value(a)) for i, a in given if sent.get(i) ?? false]
+        let mine = if self.writes_through(at, t) { self.reach_along(first, before) } else { null }
+        args.concat([mine]).any((r) -> r?.binding() == d)
+    }
+}
+
+/// The truth after the value in `box`, the box of the `state` binding `d`, made `lent`.
+fn lent_mark(cx: AvraLowering, d: int, box: Reg, lent: bool) -> Reg? {
+    let l? = cx.laid(d) else { return null }
+    cx.laid_at(d, box, l.cells(), cx.truth(lent))
+    null
+}
+
+/// The program stopped, naming it, where the `state` binding `d` in `box`, about to be `met`, is lent.
+export fn lent_test(cx: AvraLowering, d: int, box: Reg, met: string) -> Reg? {
+    let l? = cx.laid(d) else { return null }
+    let lent? = cx.slot(d, box, l.cells(), Layout.Truth) else { return null }
+    cx.void_when(
+        lent,
+        (inner) -> inner.row_run(
+            "avra_trap",
+            [inner.spelled_const(lent_reached(inner.text_of(d), met))],
+        ),
+    )
+    null
+}
+
+/// What each `state` binding of a file is judged lent by: the nodes that read each binding, and the node around each node.
+export type AvraLoans = { reads: Map<int, List<int>>, up: List<int> }
+
+/// Where a `state` binding is lent to a seat that writes through it: in its own body, `within` a lambda; and whether a
+/// lambda carries it.
+export type AvraLent = { carried: bool, within: bool, outside: bool }
+
+impl AvraLent {
+    /// Whether code a lambda carries could reach the binding while it is lent.
+    fn watched() -> bool { self.carried && (self.within || self.outside) }
+}
+
+/// What a program says as it stops where a `state` is met while a call writes it.
+fn lent_reached(name: string, met: string) -> string { "`${name}` is ${met} while a call writes it" }

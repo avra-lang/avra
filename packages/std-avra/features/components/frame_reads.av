@@ -1,0 +1,231 @@
+//! WHAT A COMPONENT'S FRAME READS: every module `state` a field's closure or a child block reads as it is drawn, whether it
+//! reads what no cell of a page can hold, and the free fns it calls, whose own reads are folded into it.
+use @std.engine.encoding.{Encoded, shared}
+use @std.ir.{Reg}
+use @std.syntax.{SyntaxLowering, SyntaxTree, SyntaxType}
+use avra.{AvraStep}
+use calls.{AvraCallSite, AvraCallee, AvraResolved}
+use feature.{CLOSES_ROLE, RECEIVER_ROLE}
+use items.{AvraSymbol}
+use layouts.{SHARED}
+use lowers.{AvraLowering, enclosing, lowering, played, state_kept, verb}
+use readings.{AVRA_LOWERING}
+use types.{AvraTypedRead}
+use state_keys.{state_keys}
+
+/// What a frame reads at paint time: the module states it reads, and whether any read has no cell a page can hand it.
+@Encoded
+export type AvraFrameReads = { states: List<AvraSymbol>, unnamed: bool }
+
+/// What a frame reads before calls are folded through: its own states, whether a read has no cell, and the free fns it
+/// calls whose reads still need folding.
+@Encoded
+export type AvraFrameRead = { states: List<AvraSymbol>, unnamed: bool, callees: List<AvraSymbol> }
+
+/// Each binding a `state` statement binds, by its definition's node: the local states a frame's structural read can
+/// hand a page as a cell of its own.
+fn local_state_bindings(t: SyntaxTree, l: SyntaxLowering) -> Map<int, bool> {
+    mut out: Map<int, bool> = {}
+    for a in 0..t.count() {
+        let call? = t.lowering_at(a, l) else { continue }
+        if call.verb != "state_box" { continue }
+        let first? = call.args.get(0) else { continue }
+        match first {
+            .Nodes(ns) -> { for d in ns { out.set(d, true) } },
+            .Text(_) or .Const(_) -> {},
+        }
+    }
+    out
+}
+
+/// Whether the node `n` is a call step: called with parentheses, or applied through `?.(`.
+fn call_step(t: SyntaxTree, n: int) -> bool {
+    let s = AvraStep { tree: t, at: n }
+    s.called() != null || s.asked() != null && s.named() == null
+}
+
+/// Whether the callee `callee` is a free fn the read set can follow into another body: none for a method, dispatched
+/// value, row, closure or other code whose body this lowering cannot read.
+fn followed_callee(callee: AvraCallee) -> AvraSymbol? {
+    match callee {
+        .Defined(s) -> if s.member == null &&
+            s.lambdas.is_empty() &&
+            !s.value &&
+            s.into == null &&
+            s.dispatched == null &&
+            s.defaulted == null &&
+            s.field == null { s } else { null },
+        .Row(_) or .Closure or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> null,
+    }
+}
+
+/// What one read-set walk finds: the frame reads, the boxes already standing for its states, and the receiver nodes it
+/// meets when asked to keep them apart.
+export type AvraFrameScan = { states: List<AvraSymbol>, cells: List<Reg>, unnamed: bool, callees: List<AvraSymbol>, receivers: List<int> }
+
+/// What the roots `roots` read, walked once: `settled` asks for the cells-of-head reading, where non-state reads and
+/// closures are taken whole and receiver reads are handed back for the caller to place as state-field cells.
+export fn frame_scan(
+    t: SyntaxTree,
+    l: SyntaxLowering,
+    reads: Map<int, int>,
+    state_of: Map<int, AvraSymbol>,
+    calls: Map<int, AvraResolved>,
+    roots: List<int>,
+    shared: Map<int, Reg> = {},
+    settled: bool = false,
+) -> AvraFrameScan {
+    if roots.is_empty() { return AvraFrameScan { states: [], cells: [], unnamed: true, callees: [], receivers: [] } }
+    let locals = local_state_bindings(t, l)
+    let closes = t.enclosing(l.plays.having((p) -> p.contains(CLOSES_ROLE)))
+    mut states: List<AvraSymbol> = []
+    mut cells: List<Reg> = []
+    mut callees: List<AvraSymbol> = []
+    mut receivers: List<int> = []
+    mut unnamed = false
+    for root in roots {
+        for n in root - t.size(root) + 1..root + 1 {
+            let outer = closes.get(n) ?? -1
+            if outer >= root - t.size(root) + 1 && outer <= root { continue }
+            if played(t, l, n, CLOSES_ROLE) {
+                if settled { continue }
+                // A closure is a frame of its own: its body is not walked; the state it carries is read when it is made.
+                let from = n - t.size(n) + 1
+                for x in from..n + 1 {
+                    let d = reads.get(x)
+                    if d != null {
+                        if state_of.has(d!) {
+                            let s = state_of.get(d!)!
+                            if !states.any(it.same(s)) { states.push(s) }
+                        } else if locals.has(d!) && (d! < from || d! > n) {
+                            unnamed = true
+                        }
+                    }
+                }
+                for x in from..n + 1 { if played(t, l, x, RECEIVER_ROLE) { unnamed = true } }
+                continue
+            }
+            let d = reads.get(n)
+            if d != null {
+                if state_of.has(d!) {
+                    let s = state_of.get(d!)!
+                    if !states.any(it.same(s)) { states.push(s) }
+                } else if shared.has(d!) {
+                    let box = shared.get(d!)!
+                    if !cells.any((q) -> q.index == box.index) { cells.push(box) }
+                } else if locals.has(d!) || settled {
+                    unnamed = true
+                }
+            }
+            if played(t, l, n, RECEIVER_ROLE) {
+                if settled {
+                    if !receivers.contains(n) { receivers.push(n) }
+                } else {
+                    unnamed = true
+                }
+            }
+            let r = calls.get(n)
+            if r != null {
+                if !call_step(t, n) { continue }
+                if r!.on.valued() {
+                    unnamed = true
+                    continue
+                }
+                let reached = r!.reaches()
+                if reached == null {
+                    unnamed = true
+                    continue
+                }
+                let c = reached!
+                match c {
+                    .Verb(_, _) or .Context(_) or .Made(_) -> {},
+                    .Defined(s) -> {
+                        let followed = followed_callee(c)
+                        if followed == null {
+                            unnamed = true
+                            continue
+                        }
+                        if !callees.any(it.same(followed!)) { callees.push(followed!) }
+                    },
+                    .Row(_) or .Closure or .Dispatched(_, _) or .Chosen(_) -> { unnamed = true },
+                }
+            }
+        }
+    }
+    AvraFrameScan { states: states, cells: cells, unnamed: unnamed, callees: callees, receivers: receivers }
+}
+
+/// What the frame whose roots are `roots` reads at paint time, before folding its callees: every module state it reads,
+/// whether a read answers no cell a page can take, and the free fns it calls.
+export fn frame_direct(
+    t: SyntaxTree,
+    l: SyntaxLowering,
+    reads: Map<int, int>,
+    state_of: Map<int, AvraSymbol>,
+    calls: Map<int, AvraResolved>,
+    roots: List<int>,
+) -> AvraFrameRead {
+    let scan = frame_scan(t, l, reads, state_of, calls, roots)
+    AvraFrameRead { states: scan.states, unnamed: scan.unnamed, callees: scan.callees }
+}
+
+/// What the frame `roots` of the piece `typed` reads at paint time, before folding its callees, with `state` the module
+/// state its file sees as a name.
+export fn frame_piece_direct(
+    typed: AvraTypedRead,
+    state: fn(string) -> AvraSymbol?,
+    sites: List<AvraCallSite>,
+    roots: List<int>,
+) -> AvraFrameRead {
+    let t = typed.file.meant.tree
+    let l = AVRA_LOWERING
+    let keys = state_keys(t, typed.resolved, state)
+    mut calls: Map<int, AvraResolved> = {}
+    for site in sites { calls.set(site.node, site.resolved) }
+    frame_direct(t, l, keys.reads, keys.nodes, calls, roots)
+}
+
+impl AvraLowering {
+    /// What the frame being lowered reads at paint time, calls folded in through the package's read set.
+    fn frame_reads() -> AvraFrameReads {
+        let roots? = self.roots else { return AvraFrameReads { states: [], unnamed: true } }
+        let direct = frame_direct(
+            self.file.meant.tree,
+            self.lowering,
+            self.reads,
+            self.state_of,
+            self.resolution,
+            roots,
+        )
+        mut states = direct.states
+        mut unnamed = direct.unnamed
+        for c in direct.callees {
+            let reached = (self.structural)(c)
+            if reached.unnamed { unnamed = true }
+            for s in reached.states {
+                if !states.any(it.same(s)) { states.push(s) }
+            }
+        }
+        AvraFrameReads { states: states, unnamed: unnamed }
+    }
+
+    /// Whether the frame being lowered reads at paint time what no cell of a page answers for.
+    fn opaque_frame() -> bool { self.frame_reads().unnamed }
+
+    /// The cells of the module states this frame reads at paint time, empty where the frame is opaque.
+    fn structural_cells(e: int, t: SyntaxType) -> Reg? {
+        let read = self.frame_reads()
+        if read.unnamed { return self.own_listed(e, t, []) }
+        let boxes = [self.state_box_named(e, s) for s in read.states]
+        if boxes.any(it == null) { return self.own_listed(e, t, []) }
+        self.own_listed(e, t, boxes.map(it!))
+    }
+
+    /// The kept box of the module state `s`, reusing the one this piece already holds where it names it.
+    fn state_box_named(e: int, s: AvraSymbol) -> Reg? {
+        for d, named in self.state_of {
+            if named.same(s) { return self.state_shared(e, d) }
+        }
+        self.kept_answer(e, state_kept(s), s, SHARED)
+    }
+}

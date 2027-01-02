@@ -1,0 +1,227 @@
+//! A MEMBER READ AND A METHOD CALLED, EACH A STEP OF A PATH: a field, a method read uncalled, a variant where the subject names its
+//! enum, or the body a method call reaches.
+use @std.ir.{Reg}
+use @std.syntax.{FN, SyntaxHead, SyntaxLowered}
+use calls.{AvraCallSite, AvraCallee, AvraResolved}
+use features.members.voices.{MEMBER_STATIC_ON_VALUE}
+use items.{AvraCause, AvraVoice}
+use lowers.{
+    AvraLowering,
+    AvraSiting,
+    AvraStepAt,
+    lowering,
+    resolving,
+    unread_member,
+    unstatic,
+    unstepped,
+}
+use placing.{AvraReceived}
+use type_reads.{held_type}
+
+/// A method call: what the resolution says the member reaches — on the type its subject names, or on its subject's
+/// value, lowered first — or a variant where the subject names its enum.
+@lowering
+fn method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let nodes = cx.call_given(e, args[1])
+    if cx.names_variant(at.step(), e, cx.text(args[0])) {
+        let name = cx.text(args[0])
+        let payloads? = cx.variant_payloads(e, name, nodes) else { return null }
+        return cx.made_variant(e, name, payloads)
+    }
+    let name = cx.text(args[0])
+    if cx.absent_read(e, at.node, name) { return null }
+    let resolved? = cx.resolved_at(e) else { return null }
+    if !resolved.on.valued() {
+        let callee? = cx.reached(e) else { return null }
+        let owner = cx.static_type(at.node, cx.static_head(at.step()))
+        let seated = cx.member_seated(e, owner, name, nodes)
+        if !cx.exclusive(e, nodes, seated) { return null }
+        let over = cx.member_over(callee, () -> cx.static_member(owner, name, e), nodes)
+        let given? = (cx with { as_own: over.kept }).handed(nodes, seated.writes, seated.states) else { return null }
+        let lent = cx with { lending: cx.states_lent(nodes, seated.writes, null) }
+        return cx.answering(
+            e,
+            (l) -> lent.type_called(
+                e,
+                at.node,
+                cx.text_of(at.node),
+                name,
+                cx.static_reached(e, at.node, callee, nodes),
+                given,
+                l,
+                nodes,
+                owner,
+                over,
+            ),
+        )
+    }
+    if cx.head_of(at.node) == null { return cx.unlaid_at(e, cx.type_of(at.node)) }
+    let inner = cx with { writing_back: null }
+    if cx.heading?.call?.node == e { return inner.head_answered(cx.heading!, at, nodes) }
+    let keyed = inner.called_by_key(e, at, name, nodes)
+    if keyed != null { return keyed }
+    let seated = cx.received_seated(e, cx.type_of(at.node), name, nodes)
+    let declared = resolved.reaches()?.declared() ?? false
+    let mine = if cx.writing_back != null && declared { cx.receiver_hand(cx.writing_back!, cx.layout_of(at.node)) } else { null }
+    if !cx.exclusive(e, nodes, seated, mine) { return null }
+    let early = if at.late == null { inner.subject_value(at) } else { null }
+    if at.late == null && early == null { return null }
+    let framing = cx.framed_args(
+        resolved.reaches(),
+        nodes,
+        cx.places(nodes),
+        true,
+        cx.writing_back != null || seated.writes.any(it),
+    )
+    let received_as = cx.read_as(cx.type_of(at.node), name)
+    let asked = cx.bound_trait(cx.written_type(at.node).head(), name)
+    let over = cx.member_over(
+        resolved.reaches(),
+        () -> cx.member_on(received_as, name, e, asked),
+        nodes,
+    )
+    let ride = if over.symbol != null { null } else { cx.rides(resolved.reaches(), nodes) }
+    if ride != null {
+        return cx.member_ridden(
+            e,
+            ride!,
+            early ?? inner.subject_value(at),
+            at.node,
+            name,
+            nodes,
+            asked,
+            resolved.reaches()!,
+        )
+    }
+    let xs? = (inner with { in_frame: framing, as_own: over.kept }).handed(
+        nodes,
+        seated.writes,
+        seated.states,
+    ) else { return null }
+    let me? = early ?? inner.subject_value(at) else { return null }
+    let callee? = cx.reached(e) else { return null }
+    let seats = [cx.read_as(cx.written_type(at.node), name)]
+        .concat(nodes.map(cx.written_type))
+        .concat([cx.answer_written(e)])
+    let lent = cx with { lending: cx.states_lent(nodes, seated.writes, cx.writing_back) }
+    let received = AvraReceived {
+        me: me,
+        type: received_as,
+        seats: seats,
+        given: nodes,
+        writes: seated.writes,
+        asked: asked,
+        over: over,
+    }
+    cx.answering(e, (l) -> lent.method_on(e, received, callee, name, xs, l))
+}
+
+impl AvraLowering {
+    /// What the method `name` the node `e` calls on the subject `at` reaches where `at` names a type: a verb or a static of it, or
+    /// the law a value's member breaks there; none where it is called on a value.
+    fn type_callee(e: int, at: AvraStepAt, name: string) -> AvraResolved? {
+        let written = self.text_of(at.node)
+        let named = self.declared.stands_for(self.head_at(at.node, written))
+        if !at.held && self.member(named, name, true) != null {
+            return AvraResolved { on: .Type, callee: .Ok(.Verb(named, name)) }
+        }
+        let owner = self.static_owner(at, name)
+        if owner != null {
+            let of = self.static_type(at.node, owner!)
+            let m? = self.static_member(of, name, e, self.bound_trait(named, name)) else { return AvraResolved { on: .Type, callee: .Err(self.unserved(of, owner!, name)) } }
+            return AvraResolved {
+                on: .Type,
+                callee: .Ok(
+                    .Defined(
+                        self.member_symbol(owner!, name, m.package) with { on: m.instance(), filled: m.filled },
+                    ),
+                ),
+            }
+        }
+        if self.names_a_type(at) {
+            return AvraResolved {
+                on: .Type,
+                callee: .Err(unstatic(written, name) with { cause: AvraCause.Follows }),
+            }
+        }
+        null
+    }
+}
+
+/// A method call's site: what the member reaches on the type its subject names, or on its value — none where the
+/// subject names its enum and the call makes a variant.
+@resolving("method")
+fn method_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let step? = at.step else { return cx.sites_within(e, at) }
+    let given = cx.call_given(e, args[1])
+    if cx.names_variant(step, e, cx.text(args[0])) { return cx.sites_within(e, at) }
+    let name = cx.text(args[0])
+    cx.site(
+        e,
+        cx.type_callee(e, step, name) ?? cx.called_member(
+            cx.type_of(step.node),
+            name,
+            e,
+            given,
+            cx.bound_trait(cx.written_type(step.node).head(), name),
+        ),
+        at,
+    )
+}
+
+/// A property read: one runtime row of its subject's type, handed the subject — or, where it names a method, the method read
+/// uncalled, the closure calling it; off a type's name, a static of it as a value.
+@lowering
+fn property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let c = cx.collecting
+    if c != null && at.held == null && cx.read_in(at.node) == c!.binder { return cx.worn(e, c!.member, cx.text(args[0])) }
+    if cx.names_variant(at.step(), e, cx.text(args[0])) { return cx.made_variant(e, cx.text(args[0]), []) }
+    if cx.head_of(at.node) == null { return cx.unlaid_at(e, cx.type_of(at.node)) }
+    if cx.absent_read(e, at.node, cx.text(args[0])) { return null }
+    if cx.static_read(at.step(), cx.text(args[0])) { return cx.static_value(e, at.step(), cx.text(args[0])) }
+    if at.held == null && cx.names_type_alone(at.node) { return cx.refuse(e, unread_member(cx.head_of(at.node), cx.text(args[0]))) }
+    let me? = cx.subject_value(at) else { return null }
+    let name = cx.text(args[0])
+    if cx.method_read(e, at.step()) {
+        return cx.method_valued(e, me, cx.type_of(at.node), cx.type_of(e), name)
+    }
+    if cx.type_of(e).open() && cx.lacked(e, cx.type_of(at.node), name) { return null }
+    let l? = cx.step_laid(at.node, e) else { return null }
+    cx.member_read(e, me, cx.type_of(at.node), name, l)
+}
+
+/// What is said of a static called on a value.
+export fn off_value(head: SyntaxHead, name: string) -> AvraVoice { MEMBER_STATIC_ON_VALUE.said({"t": head.name(), "name": name}) }
+
+/// A method or a static read uncalled's site, as a call of it reaches it; a read of a variant, no fn, asks nothing of its enum.
+@resolving("property")
+fn property_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let step? = at.step else { return cx.sites_within(e, at) }
+    let name = cx.text(args[0])
+    if held_type(cx.type_of(e)).head() == FN && cx.static_read(step, name) { return cx.site(e, cx.type_callee(e, step, name), at) }
+    if !cx.method_read(e, step) { return cx.sites_within(e, at) }
+    cx.site(e, cx.member_callee(cx.type_of(step.node), name, e), at)
+}
+
+impl AvraLowering {
+    /// Whether the member read `e` off `at` is a method read uncalled, read off a value rather than a type's name.
+    fn method_read(e: int, at: AvraStepAt) -> bool { (at.held || !self.names_a_type(at)) && self.takes_method(e) }
+
+    /// Whether the member read `e`, uncalled, takes a method, as typing chose it.
+    fn takes_method(e: int) -> bool { !(self.file.types.chosen.get(e)?.property ?? true) }
+
+    /// What `callee`, reached by a call at `e` on a type's name given the nodes `given`, calls: a static the instance
+    /// its call fills its type's parameters with; any other callee itself.
+    fn static_reached(e: int, subject: int, callee: AvraCallee, given: List<int>) -> AvraCallee {
+        match callee {
+            .Defined(symbol) -> .Defined(self.static_instanced(e, subject, symbol, given)),
+            _ -> callee,
+        }
+    }
+}

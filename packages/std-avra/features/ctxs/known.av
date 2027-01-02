@@ -1,0 +1,51 @@
+//! THE FNS THE COMPILER KNOWS OVER A FRAME'S CONTEXTS: `ctx_entry`, the word that tells two sets of a context apart, and
+//! `rehomed`, a fn value made to run under the frame in force where it is called.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{FN, NULLABLE}
+use converted.{AvraLowering as ConvertedLowering}
+use features.ctxs.lowers.{context_key, context_named}
+use features.ctxs.mod.{CONTEXT_ROLE}
+use kernel.{AvraLowering as KernelLowering}
+use known_fns.{AvraKnownCall, known}
+use lowers.{AvraLowering, FRAME_SLOT, played}
+use type_reads.{AvraLowering as TypeReadsLowering}
+
+/// `ctx_entry(ctx.name)`: the frame's entry word for that context, else `0` where the argument is no direct read.
+@known
+fn ctx_entry(cx: AvraLowering, c: AvraKnownCall) -> Reg? {
+    let t = cx.file.meant.tree
+    let at? = c.given.first() else { return cx.word(0) }
+    mut found = at
+    while !played(t, cx.lowering, found, CONTEXT_ROLE) {
+        let kids = t.nodes_in(found)
+        if kids.length != 1 { return cx.word(0) }
+        found = kids[0]
+    }
+    cx.row_called(
+        "avra_ctx_entry",
+        [cx.word(context_key(cx.named(context_named(t, cx.lowering, found))))],
+        c.l,
+    )
+}
+
+/// `rehomed(f)`: the fn value `f` made to run under the frame in force here, a placed node's handler.
+@known
+fn rehomed(cx: AvraLowering, c: AvraKnownCall) -> Reg? {
+    let at? = c.given.first() else { return null }
+    let v? = cx.lowered(at) else { return null }
+    let t = cx.read_type(at)
+    if t.head() == FN { return reframed(cx, c.e, v, c.l) }
+    if t.head() != NULLABLE || t.args().length != 1 || t.args()[0].head() != FN { return cx.lying(c.e, v, c.l) }
+    cx.chosen(
+        c.l,
+        cx.present(v, true),
+        (cx) -> reframed(cx, c.e, v, c.l),
+        (cx) -> cx.lying(c.e, v, c.l),
+    )
+}
+
+/// The callable `v` reframed to the frame in force here, as a value of layout `l`.
+fn reframed(cx: AvraLowering, e: int, v: Reg, l: Layout) -> Reg? {
+    let moved? = cx.reframed_here(v, FRAME_SLOT, cx.held_layout(v)) else { return null }
+    cx.lying(e, moved, l)
+}

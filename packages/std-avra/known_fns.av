@@ -1,0 +1,53 @@
+//! THE FNS THE COMPILER KNOWS: a fn of `@std/meta` whose call the compiler answers itself, never by the body declared there.
+//! Each is one row, a fn of its name marked `@known`, standing in the feature it belongs to; a call is lowered by the row its
+//! callee's name finds.
+//!
+//! COST: one probe of the rows by the callee's name at each call of a declared fn.
+use @std.ir.{Layout, Reg}
+use @std.meta.{Named}
+use @std.syntax.{SyntaxHead}
+use calls.{AvraCallee}
+use items.{META, avra_head}
+use lowers.{AvraLowering}
+use placement.{feature_rule}
+
+/// A call of a fn the compiler knows: its node, the node its callee is, the arguments it is handed, and the layout it
+/// answers in.
+export type AvraKnownCall = { e: int, callee: int, given: List<int>, l: Layout }
+
+/// Marks a fn as the lowering of a call of `@std/meta`'s fn of its name.
+@feature_rule
+export fn known(_f: Named) {}
+
+/// Marks such a lowering whose fn asks after a declaration it is handed by name.
+export fn asks_after(_f: Named) {}
+
+/// A fn the compiler knows: its name, and how a call of it is lowered.
+export type AvraKnownFn = { name: string, lowered: fn(AvraLowering, AvraKnownCall) -> Reg? }
+
+export collect known_fns: List<AvraKnownFn> = @known in closure as AvraKnownFn { name: it.name, lowered: it } by it.name
+
+/// A lowering marked `@asks_after`, by its name.
+type AvraKnownAsker = { name: string }
+
+collect known_askers: List<AvraKnownAsker> = @asks_after in closure as AvraKnownAsker { name: it.name } by it.name
+
+/// Every fn the compiler knows, by its name.
+once fn known_rows() -> Map<string, AvraKnownFn> {
+    mut out: Map<string, AvraKnownFn> = {}
+    for k in known_fns { out.set(k.name, k) }
+    out
+}
+
+/// Whether `h` is the fn of `@std/meta` its name says, and no other package's of that name.
+fn of_meta(h: SyntaxHead) -> bool { h == avra_head(h.name(), META, "") }
+
+/// The fn the compiler knows that a call reaching `c` calls; none for any other.
+export fn known_fn(c: AvraCallee) -> AvraKnownFn? {
+    let head? = match c { .Defined(s) -> s.head, rest -> null } else { return null }
+    let row? = known_rows().get(head.name()) else { return null }
+    if of_meta(head) { row } else { null }
+}
+
+/// Whether the fn `h` asks after a declaration it is handed by name.
+export fn asks_declared(h: SyntaxHead) -> bool { known_askers.any(it.name == h.name()) && of_meta(h) }

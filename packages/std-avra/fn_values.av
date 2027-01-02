@@ -3,7 +3,7 @@
 //!
 //! COST: one unit a fn or a static's instance, however often it is read, and one a read of a verb the compiler lowers; at
 //! each read an address in a box of one slot.
-use fitted.mod.{made_args}
+use fitted.mod.{made_args, AvraValue}
 use @std.ir.{BoxKind, Layout, Reg}
 use @std.syntax.{SyntaxType}
 use features.generics.lowers.{AvraLowering as GenericsLowering}
@@ -15,6 +15,8 @@ use kernel.{AvraLowering as KernelLowering}
 use lowers.{AvraLowering, AvraMemberCall, AvraStepAt, generic_value, hands_back}
 use own_names.{AvraLayers as OwnNames}
 use placed.mod.{AvraLowering as PlacedLowering, AvraPlace}
+use calls.{AvraCallee}
+use placing.{AvraReceived}
 
 export impl AvraLowering {
     /// The fn the file declares as `name`, read as a value at `e`.
@@ -150,5 +152,66 @@ export impl AvraLowering {
         } else {
             null
         } for i, v in held]
+    }
+}
+
+impl AvraLowering {
+    /// The method `name` of `me`, a value of `receiver`, read uncalled at `e` as a value of the fn type `t`: the lambda
+    /// that calls it, `(a…) -> r.name(a…)`, its receiver `r` read once, here, and carried in the closure's box — a unit
+    /// filed once, whose call is the ordinary call of the method, whatever lowers it.
+    fn method_valued(e: int, me: Reg, receiver: SyntaxType, t: SyntaxType, name: string) -> Reg? {
+        let callee? = self.reached(e) else { return null }
+        let symbol = self.lambda_at(self.definer, e)
+        if self.first_filed(symbol) && !self.eta_filed(e, symbol, receiver, t, name, callee) { return null }
+        let addr = self.code_of(symbol)
+        self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr, me])
+    }
+
+    /// The unit `symbol` of the method `name` of a value of `receiver` read uncalled at `e`: the closure, then each seat
+    /// the fn type `t` names, and the call of the method reaching `callee` on the receiver its closure carries — each
+    /// seat `t` writes through that rides in registers handed back; its receiver written where the box holds it, where the
+    /// method `writes` it; whether it was filed — refused where a seat, the
+    /// answer or the receiver has no layout.
+    fn eta_filed(
+        e: int,
+        symbol: AvraSymbol,
+        receiver: SyntaxType,
+        t: SyntaxType,
+        name: string,
+        callee: AvraCallee,
+        asked: SyntaxType? = null,
+        writes: bool = false,
+    ) -> bool {
+        let seats = avra_seats(t)
+        let laid = seats.map((s) -> avra_layout(s, self.laying))
+        let answered = avra_answer(t)
+        let answer = if answered == null { null } else { avra_layout(answered!, self.laying) }
+        let held = avra_layout(receiver, self.laying)
+        if answer == null || laid.any(it == null) { return self.unfiled(e, t) }
+        if held == null { return self.unfiled(e, receiver) }
+        let body = self.fresh() with { definer: symbol, me: null, answer: answered }
+        let taken = [Layout.Boxed(BoxKind.Closure)].concat(laid.map(it!))
+        let handed = body.unit_opened(taken)
+        let closure = handed[0]
+        let xs = handed.drop(1)
+        let stands = body.boxed_place(e, closure, receiver, held!, asked?.head(), writes)
+        let me = (if writes && held!.pointer() { body.box_opened(stands, held!).box } else { body.place_value(e, stands, held!) }) ?? body
+            .nothing()
+        let places = body.seats_stood(xs, t)
+        let keeping = body with { seats_kept: [p!.cell! for p in places if p != null] }
+        let received = AvraReceived {
+            me: me,
+            type: receiver,
+            seats: [receiver].concat(seats).concat([answered!]),
+            given: null,
+            writes: avra_seat_writes(t),
+            kept: places,
+            asked: asked,
+            stands: if writes { stands } else { null },
+        }
+        let values = [AvraValue { at: e, reg: x, own: seats[i] } for i, x in xs]
+        let given = keeping.method_on(e, received, callee, name, values, answer!) ?? body.nothing()
+        body.unit_ended(symbol, taken, keeping.answered_back(given), self)
+        true
     }
 }

@@ -1,0 +1,48 @@
+//! A MODULE'S `state` AS A PIECE READS IT: each read of one stands under one node of the piece, its first outside every
+//! closure, so a body takes the state's box once.
+use @std.syntax.{SyntaxResolved, SyntaxTree, head_named}
+use feature.{CLOSES_ROLE}
+use items.{AvraSymbol, state_declarations}
+use lowers.{enclosing}
+use readings.{AVRA_LOWERING}
+
+/// Each name `t` reads, by its node: the node of the definition it reads — a name no definition answers left out.
+fn reads_in(resolved: List<SyntaxResolved>) -> Map<int, int> {
+    mut out: Map<int, int> = {}
+    for r in resolved {
+        if r.definition >= 0 { out.set(r.reference.at, r.definition) }
+    }
+    out
+}
+
+/// What each node of a piece mapping a module `state` read takes the state's box under, and the symbol it keeps.
+type AvraStateKeys = { reads: Map<int, int>, nodes: Map<int, AvraSymbol> }
+
+/// The read map and state keys of the piece `t`, `resolved` the references it made and `declared` the module state its
+/// file sees as a name: a reference of a module state maps to the piece's one node for it — a read outside every closure
+/// where one stands, else its first — and the state declarations the piece itself holds keep their name's node.
+export fn state_keys(
+    t: SyntaxTree,
+    resolved: List<SyntaxResolved>,
+    declared: fn(string) -> AvraSymbol?,
+) -> AvraStateKeys {
+    let l = AVRA_LOWERING
+    let closes = t.enclosing(l.plays.having((p) -> p.contains(CLOSES_ROLE)))
+    mut reads = reads_in(resolved)
+    mut nodes: Map<int, AvraSymbol> = {}
+    mut wanted: Map<string, List<int>> = {}
+    for r in resolved {
+        if r.definition >= 0 { continue }
+        wanted.set(r.reference.name, (wanted.get(r.reference.name) ?? []).concat([r.reference.at]))
+    }
+    for name, ats in wanted {
+        let sym? = declared(name) else { continue }
+        let canon = ats.find((n) -> closes.get(n) ?? -1 < 0) ?? ats.first()!
+        for at in ats { reads.set(at, canon) }
+        nodes.set(canon, sym)
+    }
+    for name, node in state_declarations(t) {
+        nodes.set(node, declared(name) ?? AvraSymbol { head: head_named(name) })
+    }
+    AvraStateKeys { reads: reads, nodes: nodes }
+}

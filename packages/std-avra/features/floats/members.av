@@ -1,0 +1,80 @@
+//! A FLOAT'S MEMBERS THE MACHINE DOES: the float an int is, and a float rounded into an int, refused where no int holds it.
+use @std.ir.{Operation, Reg, Rounding, UnOp}
+use @std.syntax.{SyntaxType}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use kernel.{AvraLowering as KernelLowering}
+use lowers.{AvraLowering, AvraMemberCall, AvraMemberRow, members}
+
+/// A rounding of a float into an int: the member that asks for it, and which way it goes.
+type AvraRounding = { member: string, mode: Rounding }
+
+const ROUNDINGS: List<AvraRounding> = table<AvraRounding> {
+    member  | mode
+    "floor" | Rounding.Floor
+    "ceil"  | Rounding.Ceil
+    "round" | Rounding.Nearest
+    "trunc" | Rounding.Trunc
+}
+
+/// The members of the language's own numbers that make a float or read one into an int.
+@members("floats")
+export fn float_members() -> List<AvraMemberRow> {
+    [
+        AvraMemberRow {
+            name: "int_float",
+            head: "int",
+            member: "float",
+            lowered: (cx, c) -> cx.unary(UnOp.ToFloat, c.args.at(0)),
+        },
+        ..ROUNDINGS.map(
+            (r) -> AvraMemberRow {
+                name: "float_${r.member}",
+                head: "float",
+                member: r.member,
+                lowered: (cx, c) -> cx.rounded(c, r.mode, INT_RANGE),
+            },
+        ),
+    ]
+}
+
+/// A bound a float rounds into an int within, asked in order: the comparison that falls outside it, against the float
+/// whose bits are `bound` — the float itself where none — and the `ToInt` refusal naming it, carrying the float where
+/// `carries`.
+type AvraIntBound = { op: Operation, bound: int?, refusal: string, carries: bool }
+
+/// The bounds an int holds a rounded float within: NaN, the one value unequal to itself; at or past 2^63; below -2^63.
+/// The bits are the exact edges: the float just below 2^63 is in range, and so is -2^63.
+const INT_RANGE: List<AvraIntBound> = table<AvraIntBound> {
+    op           | bound                | refusal      | carries
+    Operation.Ne | null                 | "NotANumber" | false
+    Operation.Ge | 4890909195324358656  | "TooLarge"   | true
+    Operation.Lt | -4332462841530417152 | "TooSmall"   | true
+}
+
+impl AvraLowering {
+    /// The float `c.args.at(0)` rounded by `mode` into an int, `Ok`, where it stands within each of `bounds` — else `Err`
+    /// with the refusal of the first it falls outside.
+    fn rounded(c: AvraMemberCall, mode: Rounding, bounds: List<AvraIntBound>) -> Reg? {
+        let x = c.args.at(0)
+        let whole = self.type_of(c.e)
+        let b? = bounds.first() else {
+            let made = self.unary(UnOp.ToInt(mode), x)
+            return self.fit(AvraValue { at: c.e, reg: made, own: whole.args()[0] }, whole)?.reg
+        }
+        let edge = if b.bound == null { x } else { self.real(b.bound!) }
+        self.chosen(
+            c.l,
+            self.operated(b.op, x, edge),
+            (i) -> i.int_refused(c.e, whole, b.refusal, if b.carries { [x] } else { [] }),
+            (i) -> i.rounded(c, mode, bounds.drop(1)),
+        )
+    }
+
+    /// The `Result` `whole`'s `Err`, holding its failure's variant `refusal` carrying `carried`, for node `e`.
+    fn int_refused(e: int, whole: SyntaxType, refusal: string, carried: List<Reg>) -> Reg? {
+        let failure? = whole.args().get(1) else { return self.unlaid_at(e, whole) }
+        let why? = self.own_variant(e, failure, refusal, carried) else { return null }
+        self.own_variant(e, whole, "Err", [why])
+    }
+}
+

@@ -1,18 +1,28 @@
-//! WHAT A STEP FINDS WHERE IT IS TAKEN: `x?` and `x?.…` read what `x` holds where it is there, and where it is not leave the fn with
-//! the failure a `Result` holds, or answer the absence a nullable is. Every feature that takes such a step asks here.
+//! A PATH'S STEPS, EACH TAKEN ON WHAT THE ONE BEFORE IT ANSWERS, and what a step finds there: `x?` and `x?.…` read what `x` holds where
+//! it is there, and where it is not leave the fn with the failure a `Result` holds, or answer the absence a nullable is. Every
+//! feature that takes such a step asks here.
 use @std.ir.{Layout, Reg}
-use @std.syntax.{SyntaxTree, SyntaxType}
+use @std.syntax.{SyntaxTree, SyntaxType, SyntaxLowered}
 use avra.{AvraStep, parse_avra_rule_id_step}
 use calls.{AvraCallSite}
 use exits.{AvraFailure, AvraLastAct, AvraLowering as ExitsLowering}
 use features.str_lit.shows.{AvraLowering as ShownLowering}
-use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverPlace}
+use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverPlace, AvraPathFrom}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use features.failures.voices.{FAILURES_PROPAGATE_UNANSWERED}
 use items.{AvraVoice}
 use layouts.{RESULT_HEAD, avra_layout}
 use kernel.{AvraLowering as KernelLowering}
-use lowers.{AvraLowering, AvraPrefix, AvraSiting, AvraStepTaken}
+use lowers.{
+    AvraLowering,
+    AvraPrefix,
+    AvraSiting,
+    AvraStepAt,
+    AvraSubject,
+    lowering,
+    not_one,
+    resolving,
+}
 use standing.{node_before}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
@@ -150,4 +160,89 @@ export impl AvraLowering {
         let around = self.part_along(v, parts.take(parts.length - 1))
         if self.held_layout(around) is .Tagged(_) && i == 1 { self.word_beside(around, l) } else { self.taken_in(self.part(around, i), l) }
     }
+}
+
+/// A subject and its steps: a call of a declared fn by name, its arguments lowered in order — a step on a place handed
+/// what stands there once they are, its box opened along the way where the method writes its receiver.
+@lowering
+export fn apply(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let head? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let none: Map<int, Reg> = {}
+    let walk = cx with { path_reads: Cell.new(none) }
+    let path = walk.path_run(head, walk.nodes(args[1]))
+    let first = path.root
+    let steps = path.nodes()
+    let taken = walk.taken(steps)
+    let start? = walk.path_start(first, taken) else { return null }
+    mut at = start.on
+    mut from = AvraPathFrom { root: first }
+    for t in taken.drop(start.along) {
+        let prefix = AvraPrefix {
+            root: from.root,
+            steps: steps.slice(from.along, t.from),
+            held: t.asked,
+        }
+        let writing = walk.writes_through(at.node, t)
+        if writing && !walk.root_primed(from.root) { return null }
+        let subject = if writing && !t.asked { at with { late: AvraReceiverPlace { path: prefix, writes: true } } } else { at }
+        let v? = (walk with { subject: subject, writing_back: if writing { prefix } else { null } })
+            .lowered(t.node) else { return null }
+        at = AvraSubject { node: t.node, held: v }
+        from = walk.path_past(from, t, v)
+    }
+    walk.path_found(e, first, steps, walk.subject_value(at))
+}
+
+/// A step taken: where the steps it stands for start among its path's, its node, and — where it calls the member the
+/// step before it names, standing for that step too — the member's name, and whether a `?.` `asked` for it.
+export type AvraStepTaken = { from: int, node: int, member: string? = null, asked: bool = false }
+
+impl AvraLowering {
+    /// The steps `steps` as they are taken: each alone, but a step whose lowering reads the step before it — a call of
+    /// the member that step names — standing for both.
+    fn taken(steps: List<int>) -> List<AvraStepTaken> {
+        [self.taken_at(steps, i) for i in 0..steps.length if !self.joins_before(steps, i + 1)]
+    }
+
+    /// Step `i` of `steps` taken: alone, or standing for the step before it too where its lowering reads that step.
+    fn taken_at(steps: List<int>, i: int) -> AvraStepTaken {
+        if !self.joins_before(steps, i) { return AvraStepTaken { from: i, node: steps[i] } }
+        let named = AvraStep { tree: self.file.meant.tree, at: steps[i - 1] }
+        AvraStepTaken {
+            from: i - 1,
+            node: steps[i],
+            member: named.named()?.written(),
+            asked: named.asked() != null,
+        }
+    }
+
+    /// Whether step `i` of `steps` stands for the one before it too: its lowering reads that step.
+    fn joins_before(steps: List<int>, i: int) -> bool {
+        i > 0 && i < steps.length && self.lowering_of(steps[i])?.reads_before ?? false
+    }
+}
+
+/// A subject and its steps: the subject's sites, then each step's, taken on the one before.
+@resolving("apply")
+export fn apply_sites(cx: AvraLowering, _e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let first? = cx.nodes(args[0]).first() else { return [] }
+    let steps = cx.nodes(args[1])
+    cx
+        .sites_under(first, at)
+        .concat(
+            [x for t in cx.taken(steps) for x in cx
+                .member_sites(steps, t, at)
+                .concat(cx.ending_sites([first, ..steps], t, at))
+                .concat(
+                    cx.sites_under(
+                        t.node,
+                        at with { step: AvraStepAt {
+                            node: if t.from == 0 { cx.referred(first) } else { steps[t.from - 1] },
+                            held: t.from > 0,
+                        } },
+                    ),
+                )],
+        )
 }

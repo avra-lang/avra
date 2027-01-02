@@ -1,116 +1,76 @@
-//! A RANGE'S MEMBERS, AS DATA: what each does with the range's start and its end.
-use @std.ir.{Operation}
-use lowers.{AvraBinding, AvraAnswering, AvraDoes, AvraDoesVerb, members}
-
-/// The range a member is called on.
-const RANGE: AvraDoes = AvraDoes.Seat(0)
-
-/// The value a member is asked about.
-const ASKED: AvraDoes = AvraDoes.Seat(1)
-
-/// The range's start, bound as `lo`, and its end, as `hi`.
-const ENDS: List<AvraBinding> = [
-    AvraBinding { name: "lo", value: AvraDoes.Part(RANGE, 0) },
-    AvraBinding { name: "hi", value: AvraDoes.Part(RANGE, 1) },
-]
-
-/// Whether the value asked about stands from the range's start up to its end.
-const WITHIN: AvraDoes = AvraDoes.Bound(
-    ENDS.concat(
-        [
-            AvraBinding {
-                name: "after",
-                value: AvraDoes.Bin(Operation.Le, AvraDoes.Named("lo"), ASKED),
-            },
-        ],
-    ),
-    AvraDoes.Chosen(
-        AvraAnswering.Truth,
-        AvraDoes.Named("after"),
-        AvraDoes.Bin(Operation.Lt, ASKED, AvraDoes.Named("hi")),
-        AvraDoes.Truth(false),
-    ),
-)
-
-/// The value bound as `end`, answered where the range holds an `int`, absent where it holds none.
-const ENDED: AvraDoes = AvraDoes.Bound(
-    ENDS.concat(
-        [
-            AvraBinding {
-                name: "some",
-                value: AvraDoes.Bin(Operation.Lt, AvraDoes.Named("lo"), AvraDoes.Named("hi")),
-            },
-        ],
-    ),
-    AvraDoes.Chosen(
-        AvraAnswering.Call,
-        AvraDoes.Named("some"),
-        AvraDoes.Answered(AvraDoes.Named("end")),
-        AvraDoes.Absent,
-    ),
-)
+//! A RANGE'S MEMBERS: what each makes of the range's start and its end.
+use @std.ir.{Layout, Operation, Reg}
+use kernel.{AvraLowering as KernelLowering}
+use lowers.{AvraLowering, AvraMemberCall, AvraMemberRow, members}
+use nullables.{AvraLowering as NullablesLowering}
 
 /// A range's members.
 @members("ranges")
-export fn range_members() -> List<AvraDoesVerb> {
-    [
-        AvraDoesVerb {
-            name: "range_count",
-            head: "Range",
-            member: "count",
-            does: AvraDoes.Bound(
-                ENDS.concat(
-                    [
-                        AvraBinding {
-                            name: "some",
-                            value: AvraDoes.Bin(Operation.Lt, AvraDoes.Named("lo"), AvraDoes.Named("hi")),
-                        },
-                    ],
-                ),
-                AvraDoes.Chosen(
-                    AvraAnswering.Word,
-                    AvraDoes.Named("some"),
-                    AvraDoes.Bin(Operation.Sub, AvraDoes.Named("hi"), AvraDoes.Named("lo")),
-                    AvraDoes.Word(0),
-                ),
-            ),
-        },
-        AvraDoesVerb { name: "range_contains", head: "Range", member: "contains", does: WITHIN },
-        AvraDoesVerb {
-            name: "range_index_of",
-            head: "Range",
-            member: "index_of",
-            does: AvraDoes.Bound(
-                [AvraBinding { name: "lo", value: AvraDoes.Part(RANGE, 0) }],
-                AvraDoes.Chosen(
-                    AvraAnswering.Word,
-                    WITHIN,
-                    AvraDoes.Bin(Operation.Sub, ASKED, AvraDoes.Named("lo")),
-                    AvraDoes.Word(-1),
-                ),
-            ),
-        },
-        AvraDoesVerb {
-            name: "range_min",
-            head: "Range",
-            member: "min",
-            does: AvraDoes.Bound([AvraBinding { name: "end", value: AvraDoes.Part(RANGE, 0) }], ENDED),
-        },
-        AvraDoesVerb {
-            name: "range_max",
-            head: "Range",
-            member: "max",
-            does: AvraDoes.Bound(
-                [
-                    AvraBinding { name: "one", value: AvraDoes.Word(1) },
-                    AvraBinding { name: "hi", value: AvraDoes.Part(RANGE, 1) },
-                    AvraBinding {
-                        name: "end",
-                        value: AvraDoes.Bin(Operation.Sub, AvraDoes.Named("hi"), AvraDoes.Named("one")),
-                    },
-                ],
-                ENDED,
-            ),
-        },
-    ]
+export fn range_members() -> List<AvraMemberRow> {
+    table<AvraMemberRow> {
+        name             | head    | member     | lowered
+        "range_count"    | "Range" | "count"    | range_count
+        "range_contains" | "Range" | "contains" | range_contains
+        "range_index_of" | "Range" | "index_of" | range_index_of
+        "range_min"      | "Range" | "min"      | range_min
+        "range_max"      | "Range" | "max"      | range_max
+    }
+}
+
+/// How many ints a range holds: none where its end is not past its start.
+fn range_count(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let lo = cx.part(c.args.at(0), 0)
+    let hi = cx.part(c.args.at(0), 1)
+    cx.chosen(
+        Layout.Word,
+        cx.operated(Operation.Lt, lo, hi),
+        (x) -> x.operated(Operation.Sub, hi, lo),
+        (x) -> x.word(0),
+    )
+}
+
+/// Whether the value asked about stands from a range's start up to its end.
+fn range_contains(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let asked = c.args.at(1)
+    let lo = cx.part(c.args.at(0), 0)
+    let hi = cx.part(c.args.at(0), 1)
+    cx.chosen(
+        Layout.Truth,
+        cx.operated(Operation.Le, lo, asked),
+        (x) -> x.operated(Operation.Lt, asked, hi),
+        (x) -> x.truth(false),
+    )
+}
+
+/// How far past a range's start the value asked about stands; -1 where the range does not hold it.
+fn range_index_of(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let lo = cx.part(c.args.at(0), 0)
+    let held? = range_contains(cx, c) else { return null }
+    cx.chosen(
+        Layout.Word,
+        held,
+        (x) -> x.operated(Operation.Sub, c.args.at(1), lo),
+        (x) -> x.word(-1),
+    )
+}
+
+/// A range's first int, absent where it holds none.
+fn range_min(cx: AvraLowering, c: AvraMemberCall) -> Reg? { end_held(cx, c, cx.part(c.args.at(0), 0)) }
+
+/// A range's last int, absent where it holds none.
+fn range_max(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let one = cx.word(1)
+    end_held(cx, c, cx.operated(Operation.Sub, cx.part(c.args.at(0), 1), one))
+}
+
+/// `end`, where the range `c` is called on holds an int; absent where it holds none.
+fn end_held(cx: AvraLowering, c: AvraMemberCall, end: Reg) -> Reg? {
+    let lo = cx.part(c.args.at(0), 0)
+    let hi = cx.part(c.args.at(0), 1)
+    cx.chosen(
+        c.l,
+        cx.operated(Operation.Lt, lo, hi),
+        (x) -> x.holding(c.e, end, c.l) ?? x.zero(c.l),
+        (x) -> x.absent(c.l),
+    )
 }

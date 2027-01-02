@@ -1,0 +1,180 @@
+//! A CALL MADE: what its subject reaches — a fn a file declares, a closure a value holds, a host's row, a verb, or a member of the
+//! type it names — handed its arguments, each where its seat stands. A call step and a block trailing a name both make one.
+use @std.ir.{Layout, Reg, rt_sig_of}
+use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType}
+use calls.{AvraCallee}
+use defects.{defect}
+use features.ctxs.voices.{context_called}
+use features.generics.read_over.{AvraCalleeRead}
+use fitted.mod.{AvraValue}
+use items.{AvraCause, AvraVoice}
+use known_fns.{AvraKnownCall, known_fn}
+use layouts.{avra_seat_states, avra_seat_writes, avra_seats}
+use lowers.{AvraLowering, AvraMemberCall, AvraSubject, seated_at, unresolved, unstatic, unstepped}
+use names.{undefined, use_line}
+
+/// The call at `e` of what its subject reaches, with the arguments `argument` writes.
+export fn step_called(cx: AvraLowering, e: int, argument: SyntaxLowered) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let given = cx.call_given(e, argument)
+    let callee? = cx.reached(e) else { return null }
+    if callee is .Made(_) { return cx.named_made(e, at.node, given) }
+    cx.answering(e, (l) -> callee_called(cx, e, at, callee, given, argument, l))
+}
+
+/// The call at `e` of `callee`, which its subject `at` reaches, with the arguments `given` that `argument` writes, answering in `l`.
+fn callee_called(
+    cx: AvraLowering,
+    e: int,
+    at: AvraSubject,
+    callee: AvraCallee,
+    given: List<int>,
+    argument: SyntaxLowered,
+    l: Layout,
+) -> Reg? {
+    let known = known_fn(callee)
+    if known != null { return (known!.lowered)(cx, AvraKnownCall { e: e, callee: at.node, given: given, l: l }) }
+    if cx.asks_symbol(callee) { return cx.fn_symbol_read(e, given, l) }
+    let scheme = match callee {
+        .Defined(_) -> {
+            let declared? = cx.signature(cx.text_of(at.node)) else {
+                return cx.refuse(
+                    e,
+                    if cx.torn(cx.text_of(at.node)) { unread_call(cx.text_of(at.node)) } else { unsigned(cx.text_of(at.node)) },
+                )
+            }
+            declared
+        },
+        .Closure or .Row(_) or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> null,
+    }
+    let names = scheme?.seats
+    let seats = cx.seats_crossed(callee, avra_seats(cx.read_type(at.node)))
+    let placed? = cx.placed_at(e, given, names, seats) else { return null }
+    let writes = match callee {
+        .Defined(_) or .Closure -> avra_seat_writes(cx.read_type(at.node)),
+        .Row(row) -> if rt_sig_of(row) == null { avra_seat_writes(cx.read_type(at.node)) } else { [] },
+        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> [],
+    }
+    let states = match callee {
+        .Defined(_) or .Closure -> avra_seat_states(cx.read_type(at.node)),
+        .Row(row) -> if rt_sig_of(row) == null { avra_seat_states(cx.read_type(at.node)) } else { [] },
+        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> [],
+    }
+    if !cx.exclusive(e, given, seated_at(names ?? [], writes, states, placed)) { return null }
+    if callee is .Closure && at.held == null && at.late == null && !cx.root_primed(at.node) { return null }
+    let framing = cx.framed_args(callee, given, placed, false, writes.any(it))
+    let over = cx.callee_over(at.node, callee, seats, given, placed)
+    let ride = if over.symbol != null || given.length != 2 || placed != [0, 1] { null } else { cx.rides(callee, given.drop(1)) }
+    if ride != null { return cx.fn_ridden(e, ride!, at.node, over.seats, given[0]) }
+    let xs? = (cx with { in_frame: framing, as_own: over.kept }).seated_args(
+        over.seats,
+        given,
+        placed,
+        writes,
+        states,
+    ) else { return null }
+    let calling = cx with { lending: cx.states_lent(given, placed.map((j) -> writes.get(j) ?? false), null) }
+    match callee {
+        .Closure -> {
+            let args? = cx.seated_in_turn(e, seats, xs, placed) else { return null }
+            calling.handing(
+                e,
+                args.xs,
+                writes,
+                l,
+                (w) -> cx.closure_called(e, at, args, w),
+                (j) -> cx.seat_place(given, placed, j),
+            )
+        },
+        .Context(_) -> cx.refuse(e, context_called()),
+        .Row(row) -> {
+            let args? = cx.seated_in_turn(e, seats, xs, placed) else { return null }
+            cx.row_through(e, row, args, writes, l, (j) -> cx.seat_place(given, placed, j))
+        },
+        .Defined(_) -> {
+            let named = cx.text_of(at.node)
+            let symbol = over.own ?? cx.instanced(at.node, named)
+            let filled? = cx.seats_filled(
+                e,
+                over.seats,
+                names!,
+                (j) -> symbol with { defaulted: j },
+                given,
+                xs,
+                placed,
+            ) else { return null }
+            calling.handing(
+                e,
+                filled.xs,
+                writes,
+                l,
+                (w) -> cx.called(e, over.symbol ?? symbol, filled, w, written: named),
+                (j) -> cx.seat_place(given, placed, j),
+            )
+        },
+        .Verb(owner, name) -> {
+            let args? = cx.seated_in_turn(e, seats, xs, placed) else { return null }
+            cx.verb_called(
+                owner,
+                name,
+                AvraMemberCall { e: e, args: args, l: l, receiver: cx.answer_type(e) },
+            )
+        },
+        .Dispatched(_, _) or .Chosen(_) or .Made(_) -> cx.refuse(e, unresolved()),
+    }
+}
+
+impl AvraLowering {
+    /// What a call of `name` on the type `written` names reaches, called with `given`, the arguments `nodes`: a verb, a static
+    /// fn, read `over` what they hold, or a row — a field holds no closure on a type's name.
+    fn type_called(
+        e: int,
+        subject: int,
+        written: string,
+        name: string,
+        callee: AvraCallee,
+        given: List<AvraValue>,
+        l: Layout,
+        nodes: List<int>,
+        owner: SyntaxType,
+        over: AvraCalleeRead,
+    ) -> Reg? {
+        match callee {
+            .Verb(head, n) -> {
+                let args? = self.static_handed(e, owner, name, nodes, given) else { return null }
+                self.verb_called(
+                    head,
+                    n,
+                    AvraMemberCall { e: e, args: args, l: l, receiver: self.answer_type(e) },
+                )
+            },
+            .Defined(symbol) -> self.called_static(e, subject, symbol, name, given, l, nodes, over),
+            .Row(row) -> {
+                let args? = self.static_handed(e, owner, name, nodes, given) else { return null }
+                self.row_verb(e, row, args, l)
+            },
+            .Closure or .Dispatched(_, _) or .Chosen(_) or .Made(_) -> self.refuse_typed(e, unstatic(written, name)),
+            .Context(_) -> self.refuse(e, context_called()),
+        }
+    }
+}
+
+/// A call of a name whose declaration could not be read: what stopped it is said where it stands, and this only where
+/// nothing is.
+fn unread_call(name: string) -> AvraVoice {
+    defect(
+        "`${name}` is called, and nothing this program reads declares it",
+        "`use` it from the module that exports it, or declare it",
+    ) with { cause: AvraCause.Follows }
+}
+
+/// A call the resolution reaches as a declared fn has that fn's signature. No program reaches it: both are read from one
+/// declaration.
+fn unsigned(name: string) -> AvraVoice {
+    defect("a call of `${name}` reaches a declared fn, and no definition declares its signature")
+}
+
+/// A type is read where a declaration of it stands: one no declaration read answers is brought from its home.
+export fn unseen_type(h: SyntaxHead) -> AvraVoice {
+    undefined(h.name(), if h.home().is_empty() { [] } else { [use_line(h.home(), h.name())] })
+}

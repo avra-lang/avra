@@ -1,0 +1,126 @@
+//! A FN LOWERED: a body of its own, its seats bound to what the caller passed, and the call that hands them over.
+use @std.engine.encoding.{shared}
+use @std.ir.{Reg, Slot, StaticBox}
+use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
+use avra.{AvraParam, AvraSeat}
+use calls.{AvraCallSite}
+use calls_made.{step_called}
+use layouts.{SHARED}
+use lowers.{AvraGenericFn, AvraLowering, AvraSiting, lowering, not_one, resolving, settling}
+
+impl AvraLowering {
+    /// Whether the method `name` of the impl or trait being lowered is generic — its type as a call reads it has a
+    /// variable, its impl's or its own, or a static's body reads one of its impl's parameters, or it is a trait's default
+    /// over the `Self` of each type that takes it: one fn per instance. The nearest member is the one it declares.
+    fn generic_member(name: string) -> bool {
+        let head? = self.impl_head else { return false }
+        let all = self.members_named(head, name)
+        let own = self.impl_filled()
+        let on = self.impl_instance()
+        let m? = all.find((it) -> it.filled == own && it.instance() == on) else { return false }
+        if m.on_type { self.static_generic(head, m) } else { m.scheme.ty.open() || self.declared.any(head, it.trait) }
+    }
+}
+
+/// An argument read by no pronoun: its value.
+@settling("pronounced")
+fn argument_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let n? = cx.nodes(args[0]).first() else { return null }
+    if cx.pronouns.has(e) { null } else { cx.data_slot(n, want, boxes) }
+}
+
+/// A fn: a body of its own — its seats bound first, its block lowered, its block's value its answer where it declares one. A declaration
+/// answers no register where it stands. A verb written with no body is its seats' defaults alone: what a call of its row
+/// leaves off.
+@lowering
+fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    if cx.lazy && cx.holds_nothing(args[2]) {
+        if cx.instance != null { cx.defaults_filed(cx.filing(cx.text(args[0])), cx.nodes(args[1])) }
+        if cx.instance != null || !cx.nodes(args[1]).any(cx.seat_defaulted) { return null }
+    }
+    if cx.instance == null &&
+        (cx.lazy || !cx.nodes(args[5]).is_empty() || cx.generic_member(cx.text(args[0]))) {
+        cx.on_call.generics.put(
+            cx.declared_at(e, cx.text(args[0])),
+            AvraGenericFn { at: e, impl_at: cx.impl_at, impl_head: cx.impl_head, home: cx.home },
+        )
+        return null
+    }
+    let written = cx.nodes(args[3]).first()
+    let answer = if written == null { void_type() } else { cx.type_of(written!) }
+    let filing = cx.filing(cx.text(args[0]))
+    let ran = !cx.nodes(args[6]).is_empty()
+    if ran { let _ = cx.once_filed(e, filing, answer) }
+    let named = filing with { ran: ran }
+    cx.defaults_filed(named, cx.nodes(args[1]))
+    let _ = cx.filed(
+        e,
+        named,
+        cx.nodes(args[1]),
+        args[2],
+        !cx.nodes(args[3]).is_empty(),
+        answer: answer,
+        received: cx.nodes(args[4]).is_empty(),
+        once: ran,
+    )
+    cx.for_c_filed(e, named)
+}
+
+impl AvraLowering {
+    /// Whether the seat `p` is written with a default.
+    fn seat_defaulted(p: int) -> bool { AvraParam { tree: self.file.meant.tree, at: p }.expr() != null }
+
+    /// Whether the block `at` holds no statement — a verb the compiler answers, written with no body.
+    fn holds_nothing(at: SyntaxLowered) -> bool {
+        let t = self.file.meant.tree
+        self.nodes(at).all((n) -> t.children(n).all((c) -> t.rule_of(c) == null))
+    }
+}
+
+/// A parameter: the next register, holding what the caller passed, bound to its name — it emits nothing.
+@lowering
+fn seat(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    cx.attempting(args[0])
+    let named = cx.nodes(args[0])
+    let d? = named.first() else { return cx.refuse(e, not_one(0)) }
+    let tree = cx.file.meant.tree
+    let param = AvraParam { tree: tree, at: e }
+    if param.shared() != null {
+        let r = cx.seated(SHARED)
+        cx.shared.put(d, r)
+        return r
+    }
+    let l? = cx.layout_of(d) else { return cx.unlaid_at(e, cx.type_of(d)) }
+    let r = cx.seated(l)
+    cx.bound.put(d, r)
+    if param.writes() != null || AvraSeat { tree: tree, at: e }.writes() != null { cx.written_seats.put(d, true) }
+    r
+}
+
+/// A call: what the resolution says its subject reaches — the closure a value holds, a host's row, or the fn declared
+/// under its name — called with the arguments, answering in the step's layout.
+@lowering
+fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { step_called(cx, e, args[0]) }
+
+/// A call's site: what its subject reaches.
+@resolving("arguments")
+fn arguments_site(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let step? = at.step else { return cx.sites_within(e, at) }
+    cx.site(e, cx.fn_callee(step), at)
+}
+
+/// A fn's sites, filed under it.
+@resolving("unit")
+fn unit_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.sites_of_body(e, cx.text(args[0]), at)
+}
