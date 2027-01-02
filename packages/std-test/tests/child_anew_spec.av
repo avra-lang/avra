@@ -1,0 +1,48 @@
+// A forked child that runs another program begins with none of the locks, answers and contexts of the one it was copied from.
+use @std.io.{opened_for_append}
+use @std.test.{case_dir, must, same}
+use @std.time.{ms, sleep}
+use child.{Child}
+
+extern fn avra_locks_held() -> i32
+extern fn avra_forked_anew()
+
+ctx said: string = "default"
+
+/// What stands answered under `name`, as a `once fn` of any program run here finds it: a program keeps beside it what it
+/// has read itself, so its own `once fn` does not show that this was let go.
+extern fn avra_once_get(name: string) -> List<int>?
+extern fn avra_once_set(name: string, answer: List<int>)
+
+const NAME: string = "std-test/child_anew"
+
+/// The locks held here, the context set, and the answer that stands under `NAME`.
+fn held() -> string { "${avra_locks_held()} ${ctx.said} ${avra_once_get(NAME)?.length ?? 0}" }
+
+/// What a child says it holds before it is made anew, after, and once a task of its own has slept.
+fn child_says() -> List<string> {
+    ctx said = "the parent's"
+    avra_once_set(NAME, [1, 2, 3])
+    Child
+        .forked(
+            () -> {
+                let f = must(opened_for_append("${case_dir()}/lock"))
+                must(f.locked())
+                println(held())
+                avra_forked_anew()
+                println(held())
+                let slept = spawn { sleep(ms(1)) }
+                slept.await
+                println("slept")
+            },
+        )
+        .ended()
+        .said
+        .split("\n")
+}
+
+spec "std/test/child — a child made anew" {
+    then "it holds no lock, context or answer from before, and its own tasks run" {
+        same(child_says().join(" / "), "1 the parent's 3 / 0 default 0 / slept")
+    }
+}

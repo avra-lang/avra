@@ -169,6 +169,9 @@ void avra_once_forked(void);
 void avra_mem_settle(void);
 void avra_descriptors_forgotten(void);
 void avra_pool_forked(void);
+// What a forked child calls first, one that goes on with this program or one that runs another (avra_forked.c).
+void avra_forked(void);
+void avra_forked_anew(void);
 // This process admitted, once, as the compile its command word and `where` name: the pool held for
 // the peak that compile was measured at, every process it forks counted among it; what it holds in
 // bytes, 0 with no pool.

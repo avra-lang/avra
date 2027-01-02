@@ -30,9 +30,8 @@ typedef struct Kid {
 // How a child ended, past a status: it left a process behind, or ran out of time.
 enum { LEAKED = 1000, SLOW = 1001 };
 
-// The scheduler of a copy made its own: the descriptors it watches and the poller it watches them by are the process it was
-// copied from's until it is told, and where they are shared a wake meant for one is another's.
-void avra_fiber_forked(void);
+// The runtime of a copy made its own: what it holds, counts and watches is the process's it was copied from until then.
+void avra_forked(void);
 
 // A CASE RUNS ON THE VIRTUAL CLOCK unless the setting says the wall's: a sleep in it takes no time, and a wait on the world
 // still takes the world's. A clock of its own begins with the case's process.
@@ -194,7 +193,7 @@ int64_t avra_test_forked(int64_t leaf, int64_t limit, int64_t apart) {
         return -1;
     }
     if (pid == 0) {
-        avra_fiber_forked();
+        avra_forked();
         if (leaf && limit) alarm((unsigned)(limit / 1000000) + 2);
         if (leaf) setpgid(0, 0);
         if (scratch) setenv("TMPDIR", scratch, 1);

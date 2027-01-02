@@ -3940,7 +3940,7 @@ static int64_t program_under(int64_t schedule, int64_t* choices) {
     pid_t pid = fork();
     if (pid < 0) avra_trap("a program test cannot fork its schedule");
     if (pid == 0) {
-        avra_pool_forked();
+        avra_forked();
         close(told[0]);
         int64_t made = 0;
         scheduled(schedule, &made, program_body_called);

@@ -166,18 +166,11 @@ static void close_all_but(const int* keep, int n) {
 
 // The child's half of a fork: its descriptors are the standard three, the
 // one it serves, the stop pipe's read end and its own pipe's write end, and
-// its scheduler keeps the calling task alone. DESCRIPTORS FIRST: what the
-// scheduler brings up in the child (the tick's wake pipe) opens its own, and
-// a close after it would free numbers the tick still reads while the
-// child's own files take them.
+// its scheduler keeps the calling task alone.
 static void became_core(Group* gr, int64_t i, int64_t serving) {
     int keep[] = { 0, 1, 2, (int)serving, gr->stop_read, gr->core[i].end_write, avra_fiber_trace_fd() };
-    avra_instructions_forked();
-    avra_pool_forked();
-    avra_mem_forked();
-    avra_descriptors_forgotten();
     close_all_but(keep, 7);
-    avra_fiber_forked();
+    avra_forked();
 }
 
 // THE FORK HOOKS: process-global state a package keeps (a database driver's connections and
@@ -393,10 +386,7 @@ int64_t avra_cores_heir(int64_t quiet) {
     setsid();
     pid_t heir = fork();
     if (heir != 0) _exit(heir < 0); // LICENSED traps.ended: the process between ends once the heir is forked
-    avra_pool_forked();
-    avra_mem_forked();
-    avra_descriptors_forgotten();
-    avra_fiber_forked();
+    avra_forked();
     int null = open("/dev/null", O_RDWR);
     if (null >= 0) {
         dup2(null, 0);

@@ -28,18 +28,8 @@ static int64_t refused(LLVMErrorRef e, const char* what) {
 }
 
 void avra_test_tells(int64_t fd);
-// The runtime's own, made fit for a child: its pool, its accounting and its poller, none of which a fork carries over.
-void avra_pool_forked(void);
-void avra_mem_forked(void);
-void avra_fiber_forked(void);
-void avra_once_forked(void);
-// The contexts set where the child was forked: a program run here is a program of its own, so it starts with none.
-extern void* avra_ctx_now;
-void avra_ctx_back(void);
-
-static void contexts_forgotten(void) {
-    while (avra_ctx_now) avra_ctx_back();
-}
+// The runtime made fit for a child that runs a program of its own.
+void avra_forked_anew(void);
 
 static int64_t ran_telling(const char* objects, const char* archives, const char* words, int64_t tells);
 
@@ -52,11 +42,7 @@ int64_t std_build_told(const char* objects, const char* archives, const char* wo
 }
 
 static int64_t ran_telling(const char* objects, const char* archives, const char* words, int64_t tells) {
-    avra_pool_forked();
-    avra_mem_forked();
-    avra_fiber_forked();
-    avra_once_forked();
-    contexts_forgotten();
+    avra_forked_anew();
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
     LLVMOrcLLJITRef jit;

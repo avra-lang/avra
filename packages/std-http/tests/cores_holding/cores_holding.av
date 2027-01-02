@@ -1,0 +1,53 @@
+// A core holds the descriptors it was given and none else of its parent's: the parent's lock file and the socket it listens
+// on beside the one served are closed in the core, and stand in the parent.
+use @std.io.{list_dir, make_dirs, opened_for_append, read_text, removed_tree}
+use @std.net.{listen}
+use @std.test.{must, write_file}
+use @std.text.{parse_int}
+use @std.time.{stamp}
+
+extern fn avra_locks_held() -> i32
+extern fn avra_cores_group(count: int) -> int
+extern fn avra_cores_fork(group: int, serving: int) -> int
+extern fn avra_cores_leave(group: int, core: int, accepted: int, err: int) -> int
+extern fn avra_cores_end_fd(group: int, core: int) -> int
+extern fn avra_cores_heard(group: int, core: int) -> int
+extern fn avra_cores_result(group: int) -> int
+extern fn avra_fiber_park_fd(fd: int, events: int, timeout_ms: int) -> int
+
+let dir = "/tmp/avra-http-cores-holding/${stamp()}"
+must(make_dirs(dir))
+
+/// How many descriptors this process has open, and how many locks it holds.
+fn open_here() -> List<int> { [must(list_dir("/dev/fd")).length, avra_locks_held()] }
+
+/// What a core of this process, given `serving`, has open.
+fn open_in_core(dir: string, serving: int) -> List<int> {
+    let group = avra_cores_group(1)
+    let core = avra_cores_fork(group, serving)
+    if core == 0 {
+        write_file("${dir}/core", open_here().map((n) -> "${n}").join(" "))
+        let _ = avra_cores_leave(group, core, 0, 0)
+    }
+    while avra_cores_heard(group, 0) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, 0), 0, 50) }
+    let _ = avra_cores_result(group)
+    must(read_text("${dir}/core")).split(" ").map((n) -> parse_int(n) ?? -1)
+}
+
+let bare = open_in_core(dir, -1)
+let lock = must(opened_for_append("${dir}/lock"))
+must(lock.locked())
+let served = must(listen("127.0.0.1", 0))
+let beside = must(listen("127.0.0.1", 0))
+let before = open_here()
+let holding = open_in_core(dir, must(served.live("run")))
+let after = open_here()
+let other = must(opened_for_append("${dir}/lock"))
+println(
+    "more open in the core than in a core of a parent that held nothing: ${holding[0] - bare[0]}; locks it holds: ${holding[1]}",
+)
+println(
+    "the parent keeps what it had open: ${before[0] == after[0]}; locks it holds: ${after[1]}; another may take its lock: ${must(other.locked())}",
+)
+let _ = must(beside.close())
+let _ = must(removed_tree(dir))
