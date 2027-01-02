@@ -588,7 +588,7 @@ SELF=${SELF:-$BASH_SOURCE}
 # A RELEASE IS ITS PROCESSOR'S: its key says its sources alone, so those of two processors have one, and a runner asks for, keeps and lays
 # its own processor's and no other. IT MAY BE GIVEN OUT ONLY WHERE EVERY PROCESSOR'S CAME OUT GREEN, which release-laid says last. The x86-64 one is
 # made once a day, so before a release is given out it is asked for by its key, from a tree of its commit:
-#   ./wisp2 remote run --whole --on x64-release <task> 'bash packages/wisp2/src/remote/host/there.sh release-tried <key> <commit>'
+#   ./wisp2 remote run --whole --on x64-release <task> 'bash packages/wisp2/remote/host/there.sh release-tried <key> <commit>'
 RELEASES_KEPT=2; REDS_KEPT=1; RELEASES=${LANES%/*}/releases; INSTALL=packages/avra3/install
 # Where a release of the pool's own says it comes from: the machine that tries it.
 RELEASE_FROM=http://127.0.0.1:8099
@@ -965,7 +965,7 @@ trunk_grown() { # <commit> <dir> <root> [<apart>]
 # 5,000 questions, so one is put at the end of FN_IN, under a name of <word>'s, and taken back: whoever adds the first finds them, and a build that asks
 # after what is packed adds another, which would work them all again were they let go of. Each image leaves its library in the store, for a tree
 # that has none of its own; one that looks whether a root holds all (`held`) asks as a lane does. It fails at the first that does not build.
-FN_IN=packages/avra3/src/objects.av
+FN_IN=packages/avra3/objects.av
 pooled_built() { # <compiler> <dir> <scratch> <word>
   mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" FN_IN="$FN_IN" HELD_BY_ALL="$SETTINGS" bash -c '
     eval "$HELD_BY_ALL"
