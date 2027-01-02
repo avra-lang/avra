@@ -1353,9 +1353,6 @@ fn marked_items(made: Woven, mark: string) -> List<AvraItem> {
     )
 }
 
-/// The program that runs the generator `ask` names over its site, alone, its answer written under `answers`.
-export fn tool_entry(ask: AvraGeneratorAsk, answers: string) -> string? { batch_entry([ask], answers) }
-
 /// The method of a component its instances' declarations are made by.
 const DECLARES: string = "declares"
 
@@ -1378,34 +1375,6 @@ const ANSWERED: string = "Result<Unwoven, List<Diagnostic>>"
 /// compiler does.
 @source
 const TOOL_ANSWERED: string = "fn answered(made: string, refused: string, answer: ${ANSWERED}) {\n    match answer {\n        .Ok(m) -> { let _ = write_text(made, unwoven_telling_once(m)) catch \"\" }\n        .Err(said) -> { let _ = write_text(refused, refusals_written(said)) catch \"\" }\n    }\n}"
-
-/// The program that runs each generator `asks` names over its site, in order: each site written as a `@std.meta`
-/// literal, its generator called on it, and what it made as source — or what it refused — written to its
-/// `tool_answer` under `answers`; the types each site reaches and the fns its annotations name handed to the runtime
-/// before its generator runs. None where an ask's site is no declaration a generator reads, or its generator answers
-/// nothing read as source.
-export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string? {
-    let gens = asks.map(generator_of).distinct_by(it.shown())
-    let local = (a: AvraGeneratorAsk) -> "g${gens.index_of(generator_of(a))}"
-    let made = [made_fn(i, a, local(a)) for i, a in asks]
-    if made.any(it == null) { return null }
-    [
-        "use @std.io.{write_text}",
-        "use @std.meta.{Annotation, Code, Diagnostic, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Trait, Type, Variant, Unwoven, Woven, refusals_written, refuse, unwoven_telling_once}",
-        "use @std.errors.{Loc}",
-        [import_of(a, local(a)) for a in asks].distinct().join("\n"),
-        "",
-        "extern fn avra_types_given(types: List<Type>)",
-        "extern fn avra_fns_given(keys: List<string>, fns: List<Fn>)",
-        "",
-        made.map(it!).join("\n\n"),
-        "",
-        TOOL_ANSWERED,
-        "",
-        (0..asks.length).map((i) -> answered_line(tool_answer(answers, i), i)).join("\n"),
-        "",
-    ].join("\n")
-}
 
 /// The variable naming the file a tool reads its asks from.
 export const TOOL_ASKS: string = "AVRA_TOOL_ASKS"
@@ -1746,40 +1715,12 @@ fn handed_read(ask: AvraGeneratorAsk) -> AvraHanded? {
 /// The site of an ask handed none: a const's name, which its tool reads nothing of, or what an instance is made of.
 fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null && ask.site != "" { null } else { "Named { name: ${quoted(ask.instance?.data ?? ask.name)}, at: null }" } }
 
-/// The line of a tool that writes what the ask at `at` answers to its files `f`.
-fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.made)}, ${quoted(f.refused)}, made_${at}())" }
-
 /// Whether a tool can print what the generator `ask` names makes: its site is a declaration a generator reads, its answer a
 /// `@std.meta` declaration read as source, and its arguments read nothing its tool may not.
 export fn printable(ask: AvraGeneratorAsk) -> bool { ask.unread == null && call_of(ask) != null && ask.handed() != null }
 
 /// Whether the site of `ask` is a declaration a generator reads: a record, an enum, a trait or a fn.
 export fn site_readable(ask: AvraGeneratorAsk) -> bool { ask.handed() != null }
-
-/// The fn `made_<i>` of a tool: the types its site reaches and the fns its annotations name handed to the runtime —
-/// this ask's alone, so two asks whose types share a name never read each other's — then the generator `ask` names,
-/// imported as `local`, called on its site's literal, each type name read through the aliases its reach declares: what it
-/// made as source, or what it refused.
-fn made_fn(i: int, ask: AvraGeneratorAsk, local: string) -> string? {
-    let hands? = ask.handed_whole() else { return null }
-    let c? = call_of(ask) else { return null }
-    let recipe? = c.recipe else {
-        return "fn made_${i}() -> ${ANSWERED} {\n    .Err([refuse(${quoted(recipe_missing(c.answer))})])\n}"
-    }
-    let given = [
-        "    avra_types_given([${hands.types.map(it.literal).join(", ")}])",
-        "    avra_fns_given([${hands.keys.join(", ")}], [${hands.fns.join(", ")}])",
-    ]
-    let call = "    let made = ${ask.call.spelled(local)}(${[hands.site].concat(ask.arguments).join(", ")})"
-    let body = given
-        .concat([call])
-        .concat(refusal_lines(c.many, recipe))
-        .concat(["    .Ok(${made_unwoven(c.many, recipe)})"])
-    "fn made_${i}() -> ${ANSWERED} {\n${body.join("\n")}\n}"
-}
-
-/// The `use` that brings the generator `ask` names into a tool as `local`: two generators of one name stand apart.
-fn import_of(ask: AvraGeneratorAsk, local: string) -> string { generator_import(generator_of(ask), local) }
 
 /// The `use` that brings the generator `g` into a tool as `local`.
 fn generator_import(g: AvraGeneratorNamed, local: string) -> string {

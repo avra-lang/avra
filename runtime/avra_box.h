@@ -28,6 +28,8 @@ enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MA
 // loses exactly that. So immortality is a REFLECTION of the kind and
 // never a replacement: negative for every shape, and it decodes back.
 #define KIND_IMMORTAL(k) (-((k) + 4))
+enum { IMMORTAL_PAST = 4 };
+_Static_assert(KIND_IMMORTAL(KIND_PLAIN) == -IMMORTAL_PAST, "the past is the reflection's");
 #define IS_IMMORTAL(k)   ((k) <= -4)
 #define KIND_SHAPE(k)    (IS_IMMORTAL(k) ? -(k) - 4 : (k))
 
@@ -120,14 +122,15 @@ static inline uint8_t avra_mark_at(const AvraArray* a, int64_t i) {
 // so a cell is one load at a place known when it is compiled. The header's length is nine octets a cell, and two more where
 // the storage is a frame's (a box of none holds one octet).
 enum { CELLS_FRAMED = 2 };
+enum { CELL_OCTETS = 9 };
 
 // A framed box's `site`: its storage is its maker's frame, so its death frees none. Never an address, so no ledger files it.
 #define FRAMED_SITE ((void*)1)
 
 // The box of cells at `p`, as a reader of a list walks it.
 static inline AvraArray avra_cells_seen(const void* p) {
-    int64_t len = ((const Header*)p - 1)->len, n = len / 9;
-    return (AvraArray){ n, n, (int64_t*)p, (uint8_t*)p + n * 8, len % 9 == CELLS_FRAMED ? FRAMED_SITE : 0 };
+    int64_t len = ((const Header*)p - 1)->len, n = len / CELL_OCTETS;
+    return (AvraArray){ n, n, (int64_t*)p, (uint8_t*)p + n * 8, len % CELL_OCTETS == CELLS_FRAMED ? FRAMED_SITE : 0 };
 }
 
 // The list or the box of cells at `p`, seen alike.
@@ -139,9 +142,8 @@ static inline AvraArray avra_cells_of(const void* p) {
 // An insertion-ordered map keyed by text, by machine words or by a composite
 // key type: keys and values as two arrays, and an index over key hashes. An index of ZERO capacity is
 // UNBUILT — static data arrives so, and the first lookup builds it.
-// The runtime alone reads a built index (runtime/avra_runtime.c, "The
-// index"): a SMALL map's tags at capacity -1, else a table's words and
-// control bytes, a head before either.
+// A built index is a SMALL map's tags at capacity -1, else a table's
+// chunks, a head before either (runtime/avra_runtime.c, "The index").
 typedef struct {
     AvraArray* keys;
     AvraArray* vals;  // the values in key order; absent for a set, which keeps none
@@ -149,6 +151,34 @@ typedef struct {
     int64_t icap;     // 0 unbuilt, -1 small, else the table's size
     int64_t key_class; // AVRA_KEYS_TEXT, AVRA_KEYS_WORDS, a key's cells past AVRA_KEYS_CELLS, or a descriptor's address
 } AvraMap;
+
+// A map's index, as the runtime builds it and the code a compiler lays in line reads it.
+enum { INDEX_SMALL = 8, CHUNK_SLOTS = 7, CHUNK_BYTES = 64 };
+
+typedef struct {
+    uint8_t tag[CHUNK_SLOTS];
+    uint8_t overflow;  // the probes that passed this chunk full; 255 is past counting, and never falls
+    int64_t word[CHUNK_SLOTS];
+} Chunk;
+_Static_assert(sizeof(Chunk) == CHUNK_BYTES, "a chunk is one cache line");
+
+typedef struct {
+    uint64_t meta;  // the generation << 1 | which hash filed it (set: the keyed fallback)
+    int64_t filed;  // the words a table holds
+    int64_t holes;  // entries a remove emptied, not yet closed up
+} IndexHead;
+
+// The head sits in its own cache line before a table's chunks, so the
+// chunks are aligned; a SMALL index is the head, its tags and its hash
+// bits, 64 bytes.
+enum { HEAD_BYTES = CHUNK_BYTES };
+_Static_assert(sizeof(IndexHead) <= HEAD_BYTES, "the index head fits its line");
+typedef struct { uint8_t tag[INDEX_SMALL]; uint32_t h32[INDEX_SMALL]; } SmallIndex;
+enum { SMALL_BYTES = sizeof(IndexHead) + sizeof(SmallIndex) };
+_Static_assert(SMALL_BYTES <= CHUNK_BYTES, "a small index fits one cache line");
+
+// Where in a key's hash its tag begins, in a chunk and in a small index, and the bit that says an entry stands there.
+enum { CHUNK_TAG_FROM = 25, SMALL_TAG_FROM = 57, TAG_STANDS = 128 };
 
 // A map's key class: how its keys hash and compare. Text and words are the
 // runtime's own; so is a key laid INLINE as `k` cells of the keys array — a

@@ -1,0 +1,82 @@
+// A const that holds a fn and may call it is worked out again when what the fn reads of the program moves, however the fn comes to be
+// called: from a field, from a list, handed to a fn that calls it, or to one of another package, or laid in a value a third fn calls it from.
+use tested.{standing}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{in_folder, same, write_file}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+/// Another package, whose fn calls the fn it is handed.
+const APART: string = "export fn applied_apart(f: fn() -> int) -> int { f() }\n"
+
+/// The program: `told` counts the fields of two types of it by their names, and each const holds `told` and comes to call it.
+const PROGRAM: string = [
+    "use @o.apart.{applied_apart}",
+    "use @std.meta.{type_named}",
+    "type Row = { run: fn() -> int }",
+    "fn fields(name: string) -> int { type_named(name)?.fields?.length ?? 0 }",
+    "fn told() -> int { fields(\"Here\") * 10 + fields(\"Late\") }",
+    "fn applied(f: fn() -> int) -> int { f() }",
+    "const ROW: Row = Row { run: told }",
+    "const BY_FIELD: int = (ROW.run)()",
+    "const BY_LIST: int = [told].map(it()).first() ?? -1",
+    "const HANDED: int = applied(told)",
+    "const HANDED_APART: int = applied_apart(told)",
+    "fn laid(f: fn() -> int) -> Row { Row { run: f } }",
+    "fn twice_laid(f: fn() -> int) -> List<Row> { [laid(f)] }",
+    "fn started(all: List<Row>) -> int {",
+    "    for r in all { return (r.run)() }",
+    "    0",
+    "}",
+    "const LAID: List<Row> = twice_laid(told)",
+    "const STARTED: int = started(LAID)",
+    "println(\"\${BY_FIELD} \${BY_LIST} \${HANDED} \${HANDED_APART} \${STARTED}\")",
+    "",
+].join("\n")
+
+/// What the program declares in turn, and what each const then is: one field, two, a type more, and as it began.
+const DECLARED: Map<string, int> = {
+    "type Here = { n: int }\n": 10,
+    "type Here = { n: int, m: int }\n": 20,
+    "type Here = { n: int, m: int }\ntype Late = { n: int }\n": 21,
+    "type Here = { o: int }\n": 10,
+}
+
+/// What the program at `path` prints over `args`; or how it failed.
+fn said_by(path: string, args: List<string>, std: string) -> string {
+    let t = match tool(path) { .Ok(t) -> t, .Err(e) -> { return e.describe().message } }
+    match (cmd(t, args) with { env: inherited().with_var(STD_ROOT, std) }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { o.out.stdout.trim() } else { "failed: ${o.out.stderr.trim()}" },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What the program, standing at `root`, prints after each of `DECLARED`, built in turn over what the build before kept.
+fn printed_at(root: string) -> List<string> {
+    let at = standing()
+    write_file("${root}/apart/avra.toml", "[package]\nname = \"@o/apart\"\nversion = \"0.0.1\"\n")
+    write_file("${root}/apart/apart.av", APART)
+    write_file(
+        "${root}/p/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"main.av\"\n\n[dependencies]\n\"@o/apart\" = { path = \"../apart\" }\n",
+    )
+    DECLARED
+        .keys()
+        .map(
+            (declared) -> {
+                write_file("${root}/p/main.av", PROGRAM + declared)
+                let built = said_by(at.compiler, ["build", "${root}/p"], at.std)
+                if built.starts_with("failed") { built } else { said_by("${root}/p/build/p", [], at.std) }
+            },
+        )
+}
+
+spec "a const that holds a fn which reads the program's declarations" {
+    then "moves with them where it calls the fn: from a field, from a list, handed to a fn here or in another package, and from a value two fns laid it in" {
+        same(
+            in_folder(printed_at).join(" | "),
+            DECLARED.values().map((n) -> "${n} ${n} ${n} ${n} ${n}").join(" | "),
+        )
+    }
+}

@@ -6,17 +6,18 @@ use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.io.{read_text}
 use @std.meta.{quoted}
-use @std.test.{same}
+use @std.test.{facts, same}
 use avra.{parsed}
 use features.annotations.generated.{
     AvraGeneratorAsk,
     AvraGivenFn,
     AvraSited,
-    batch_entry,
-    tool_entry,
+    printable,
+    tool_program,
 }
 use package.{AvraPackage, AvraSources}
 use features.annotations.recipes.{AvraAnswerRecipe, answer_recipe}
+use tests.tool_support.{tool_told}
 use features.annotations.bodies.{bodiless}
 use features.annotations.refused.{AvraVoicedAt}
 use items.{AvraGeneratorCall, AvraPackageFile, AvraSourceFile, AvraSpan, avra_head, statements}
@@ -232,9 +233,6 @@ spec "meta literal — a declaration as source" {
     }
 }
 
-/// Where a tool writes its answers, in these cases.
-const ANSWERS: string = "/answers"
-
 const DIRECTIVE_RECIPE: AvraAnswerRecipe = AvraAnswerRecipe { unwoven: "made.unwoven()" }
 const DERIVED_RECIPE: AvraAnswerRecipe = AvraAnswerRecipe {
     unwoven: "Unwoven.Joined(made.made.map(it.unwoven()), \"\\n\\n\")",
@@ -285,6 +283,40 @@ fn reached_typed(name: string, held: string) -> string {
         .replace("at: null, module", "${at(0, 19)}, module")
 }
 
+/// The generator `name` of `package`, asked of a record, answering a `@std.meta` `answer` by `recipe`.
+fn asked(
+    answer: string = "Directive",
+    recipe: AvraAnswerRecipe? = DIRECTIVE_RECIPE,
+    package: string = "@q.gen",
+    name: string = "gen",
+) -> AvraGeneratorAsk {
+    AvraGeneratorAsk {
+        package: package,
+        name: name,
+        site: "@gen\ntype T = { k: int }",
+        module: ["gen"],
+        answer: avra_head(answer, "@std.meta", ""),
+        recipe: recipe,
+        call: AvraGeneratorCall.Named,
+    }
+}
+
+/// What the tool of `ask` does to answer it: what its program brings in, calls, refuses and answers, the generator said `it`.
+fn answering(ask: AvraGeneratorAsk) -> string {
+    let lines = tool_program([ask])
+        .split("\n")
+        .filter(
+            (l) -> ["use @q", "    let made", "    let refused", "    if !refused", "    .Ok("].any(
+                (w) -> l.starts_with(w),
+            ),
+        )
+        .map(it.trim())
+    lines.join(" | ").replace(brought(lines[0]), "it")
+}
+
+/// The name the line `used` brings a generator in as.
+fn brought(used: string) -> string { used.split(" as ").last()!.replace("}", "") }
+
 spec "meta literal — a generator's tool" {
     then "the recipe is read from the real `@std.meta` declarations" {
         ctx engine = Engine.opened(memory_store(), definitions())
@@ -300,232 +332,105 @@ spec "meta literal — a generator's tool" {
             "made.unwoven() | none | Unwoven.Joined(made.made.map(it.unwoven()), \"\\n\\n\") | none | Unwoven.Joined(made.made.map(it.unwoven()), \"\\n\\n\") | made.problems | none",
         )
     }
-    then "its entry calls the generator on its site's literal, from the module the annotation's `use` names, and writes what it made to its answer's file" {
+    then "it calls the generator, from the module the annotation's `use` names, on the site it is told, and answers what that made" {
         same(
-            (tool_entry(
-                AvraGeneratorAsk {
-                    package: "@q.gen",
-                    name: "gen",
-                    site: "@gen\ntype T = { k: int }",
-                    module: ["gen"],
-                    answer: avra_head("Directive", "@std.meta", ""),
-                    recipe: DIRECTIVE_RECIPE,
-                    call: AvraGeneratorCall.Named,
-                },
-                ANSWERS,
-            ) ?? "-")
-                .split("\n")
-                .filter(
-                    (l) -> l.starts_with("use ") ||
-                        l.starts_with("fn made") ||
-                        l.starts_with("    let made") ||
-                        l.starts_with("    .Ok") ||
-                        l.starts_with("answered("),
-                )
-                .join(" | "),
-            "use @std.io.{write_text} | use @std.meta.{Annotation, Code, Diagnostic, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Trait, Type, Variant, Unwoven, Woven, refusals_written, refuse, unwoven_telling_once} | use @std.errors.{Loc} | use @q.gen.gen.{gen as g0} | fn made_0() -> Result<Unwoven, List<Diagnostic>> { |     let made = g0(${typed("T", [field("k", "Kind.Int")], [], [], [annotation("gen")])}) |     .Ok(made.unwoven()) | answered(\"/answers/0.made\", \"/answers/0.refused\", made_0())",
+            answering(asked()),
+            "use @q.gen.gen.{gen as it} | let made = it(site.as_type()) | .Ok(made.unwoven())",
         )
     }
-    then "two generators of one name from two modules stand apart in one tool" {
-        let one = AvraGeneratorAsk {
-            package: "@q.a",
-            name: "Columns",
-            site: "@Columns\ntype T = { k: int }",
-            answer: avra_head("Directive", "@std.meta", ""),
-            recipe: DIRECTIVE_RECIPE,
-            call: AvraGeneratorCall.Member("derive"),
-        }
-        let two = one with { package: "@q.b" }
-        same(
-            (batch_entry([one, two], ANSWERS) ?? "-")
-                .split("\n")
-                .filter((l) -> l.starts_with("use @q") || l.contains("let made"))
-                .map(it.trim())
-                .join(" | "),
-            "use @q.a.{Columns as g0} | use @q.b.{Columns as g1} | let made = g0.derive(${typed("T", [field("k", "Kind.Int")], [], [], [annotation("Columns")])}) | let made = g1.derive(${typed("T", [field("k", "Kind.Int")], [], [], [annotation("Columns")])})",
+    then "it is told the site as its literal, and the files it answers in" {
+        let told = tool_told([asked()])
+        facts(
+            {
+                "the site": told.contains(
+                    "site: ${typed("T", [field("k", "Kind.Int")], [], [], [annotation("gen")])},",
+                ),
+                "the files": told.contains("made: \"/answers/0.made\", refused: \"/answers/0.refused\""),
+            },
         )
     }
-    then "two generators of one module stand apart in one tool, each its own name" {
-        let one = AvraGeneratorAsk {
-            package: "@q.a",
-            name: "Encoded",
-            site: "@Encoded\ntype T = { k: int }",
-            answer: avra_head("Directive", "@std.meta", ""),
-            recipe: DIRECTIVE_RECIPE,
-            call: AvraGeneratorCall.Member("derive"),
+    then "two generators stand apart in one tool, of one name from two modules or of one module by two" {
+        let apart = (one: AvraGeneratorAsk, two: AvraGeneratorAsk) -> {
+            let program = tool_program([one, two])
+            let names = program.split("\n").filter(it.starts_with("use @q")).map(brought).distinct()
+            names.length == 2 && names.all((n) -> program.contains("let made = ${n}("))
         }
-        let two = one with { name: "Relation" }
-        same(
-            (batch_entry([one, two], ANSWERS) ?? "-")
-                .split("\n")
-                .filter((l) -> l.starts_with("use @q"))
-                .join(" | "),
-            "use @q.a.{Encoded as g0} | use @q.a.{Relation as g1}",
+        facts(
+            {
+                "two modules": apart(asked(package: "@q.a"), asked(package: "@q.b")),
+                "two names": apart(asked(name: "gen"), asked(name: "other")),
+            },
         )
     }
     then "a generator answering a list answers each item it made" {
         same(
-            tool_entry(
-                AvraGeneratorAsk {
-                    package: "@q.gen",
-                    name: "gen",
-                    site: "@gen\ntype T = { k: int }",
-                    module: ["gen"],
-                    answer: avra_head("Directive", "@std.meta", ""),
-                    recipe: DIRECTIVE_RECIPE,
-                    many: true,
-                    call: AvraGeneratorCall.Named,
-                },
-                ANSWERS,
-            )!
-                .split("\n")
-                .find((l) -> l.trim().starts_with(".Ok")) ?? "-",
-            "    .Ok(Unwoven.Joined(made.map((made) -> made.unwoven()), \"\\n\\n\"))",
+            answering(asked() with { many: true }).split(" | ").last() ?? "-",
+            ".Ok(Unwoven.Joined(made.map((made) -> made.unwoven()), \"\\n\\n\"))",
         )
     }
     then "a generator answering a `Derived` makes a tool, with no table to name it" {
-        let entry = tool_entry(
-            AvraGeneratorAsk {
-                package: "@q.gen",
-                name: "gen",
-                site: "@gen\ntype T = { k: int }",
-                module: ["gen"],
-                answer: avra_head("Derived", "@std.meta", ""),
-                recipe: DERIVED_RECIPE,
-                call: AvraGeneratorCall.Named,
-            },
-            ANSWERS,
-        )!
         same(
-            entry
-                .split("\n")
-                .map(it.trim())
-                .filter((l) -> l.starts_with("let refused") || l.starts_with(".Ok(Unwoven"))
-                .join(" | "),
+            answering(asked("Derived", DERIVED_RECIPE)).split(" | ").drop(2).join(" | "),
             ".Ok(Unwoven.Joined(made.made.map(it.unwoven()), \"\\n\\n\"))",
         )
     }
     then "an answer type with no recipe refuses, and is never dropped" {
-        let entry = tool_entry(
-            AvraGeneratorAsk {
-                package: "@q.gen",
-                name: "gen",
-                site: "@gen\ntype T = { k: int }",
-                module: ["gen"],
-                answer: avra_head("NoRecipe", "@std.meta", ""),
-                call: AvraGeneratorCall.Named,
-            },
-            ANSWERS,
-        ) ?? "-"
-        same("${entry.contains("cannot be used")} ${entry.contains("NoRecipe")}", "true true")
+        let program = tool_program([asked("NoRecipe", null)])
+        same("${program.contains("cannot be used")} ${program.contains("NoRecipe")}", "true true")
     }
     then "a generator answering a `Declared` that refuses answers the refusal, never what it made" {
-        let entry = tool_entry(
-            AvraGeneratorAsk {
-                package: "@q.gen",
-                name: "gen",
-                site: "@gen\ntype T = { k: int }",
-                module: ["gen"],
-                answer: avra_head("Declared", "@std.meta", ""),
-                recipe: DECLARED_RECIPE,
-                call: AvraGeneratorCall.Named,
-            },
-            ANSWERS,
-        )!
         same(
-            entry.split("\n").filter((l) -> l.contains("refused")).map(it.trim()).join(" | "),
-            "let refused = made.problems | if !refused.is_empty() { return .Err(refused) } | fn answered(made: string, refused: string, answer: Result<Unwoven, List<Diagnostic>>) { | .Err(said) -> { let _ = write_text(refused, refusals_written(said)) catch \"\" } | answered(\"/answers/0.made\", \"/answers/0.refused\", made_0())",
+            answering(asked("Declared", DECLARED_RECIPE)).split(" | ").drop(2).join(" | "),
+            "let refused = made.problems | if !refused.is_empty() { return .Err(refused) } | .Ok(Unwoven.Joined(made.made.map(it.unwoven()), \"\\n\\n\"))",
         )
     }
-    then "two asks of one batch whose types share a name are each handed their own, never each other's" {
+    then "it is told each type its site reaches, as `type_named` answers it" {
         ctx engine = Engine.opened(memory_store(), definitions())
-        let entry = batch_entry(
+        let told = tool_told(
             [
-                AvraGeneratorAsk {
-                    package: "@q.gen",
-                    name: "gen",
-                    site: "@gen\ntype A = { t: Tree }",
-                    module: ["gen"],
-                    answer: avra_head("Directive", "@std.meta", ""),
-                    recipe: DIRECTIVE_RECIPE,
-                    call: AvraGeneratorCall.Named,
-                    reach: reached("@q.a", "type Tree = { rec: int }\n", ["Tree"]),
-                },
-                AvraGeneratorAsk {
-                    package: "@q.gen",
-                    name: "gen",
-                    site: "@gen\ntype B = { t: Tree }",
-                    module: ["gen"],
-                    answer: avra_head("Directive", "@std.meta", ""),
-                    recipe: DIRECTIVE_RECIPE,
-                    call: AvraGeneratorCall.Named,
-                    reach: reached("@q.b", "enum Tree { Leaf(n: int) }\n", ["Tree"]),
-                },
+                asked() with { reach: reached("@q.a", "type T = { k: int }\n\ntype U = { n: int }\n", ["T", "U"]) },
             ],
-            ANSWERS,
-        )!
-        same(
-            entry
-                .split("\n")
-                .filter(it.trim().starts_with("avra_types_given"))
-                .map((l) -> "${l.contains("rec")} ${l.contains("Leaf")}")
-                .join(" | "),
-            "true false | false true",
+        )
+        let literal = (name: string, held: string) -> reached_typed(name, held).replace(
+            "module: \"\"",
+            "module: \"@q.a\"",
+        )
+        facts(
+            {
+                "the site's own": told.contains(literal("T", "k")),
+                "another": told.contains(literal("U", "n")),
+            },
         )
     }
-    then "its entry hands the runtime each type its site reaches, as `type_named` answers it" {
-        ctx engine = Engine.opened(memory_store(), definitions())
-        same(
-            tool_entry(
-                AvraGeneratorAsk {
-                    package: "@q.gen",
-                    name: "gen",
-                    site: "@gen\ntype T = { k: int }",
-                    module: ["gen"],
-                    answer: avra_head("Directive", "@std.meta", ""),
-                    recipe: DIRECTIVE_RECIPE,
-                    call: AvraGeneratorCall.Named,
-                    reach: reached("@q.a", "type T = { k: int }\n\ntype U = { n: int }\n", ["T", "U"]),
-                },
-                ANSWERS,
-            )!
-                .split("\n")
-                .find((l) -> l.trim().starts_with("avra_types_given")) ?? "-",
-            "    avra_types_given([${reached_typed("T", "k")}, ${reached_typed("U", "n")}])"
-                .replace("module: \"\"", "module: \"@q.a\""),
-        )
-    }
-    then "its entry hands the runtime each fn its site's annotations name, under its identity, as `decl` answers it" {
+    then "it is told each fn its site's annotations name, under its identity, as `decl` answers it" {
         let named = "Kind.Named(\"Named\", [])"
         let marker = "Kind.Named(\"Marker\", [])"
-        same(
-            tool_entry(
-                AvraGeneratorAsk {
-                    package: "@q.gen",
-                    name: "gen",
-                    site: "@gen\ntype T = { k: int }",
-                    module: ["gen"],
-                    answer: avra_head("Directive", "@std.meta", ""),
-                    recipe: DIRECTIVE_RECIPE,
-                    call: AvraGeneratorCall.Named,
-                    fns: [
-                        AvraGivenFn {
-                            key: hash("tag".bytes()),
-                            sited: AvraSited { text: "fn tag(d: Named) -> Marker { Marker {} }", home: "" },
-                        },
-                    ],
-                },
-                ANSWERS,
-            )!
-                .split("\n")
-                .find((l) -> l.trim().starts_with("avra_fns_given")) ?? "-",
-            "    avra_fns_given([\"${hash("tag".bytes()).spelled()}\"], [Fn { name: \"tag\", params: [Param { name: \"d\", ty: ${named}.spelled(), mutable: false, settled: false, at: null, kind: ${named} }], answer: ${marker}.spelled(), at: null, answers: ${marker} }])",
+        let told = tool_told(
+            [
+                asked() with { fns: [
+                    AvraGivenFn {
+                        key: hash("tag".bytes()),
+                        sited: AvraSited { text: "fn tag(d: Named) -> Marker { Marker {} }", home: "" },
+                    },
+                ] },
+            ],
+        )
+        facts(
+            {
+                "its identity": told.contains("keys: [\"${hash("tag".bytes()).spelled()}\"]"),
+                "its literal": told.contains(
+                    "Fn { name: \"tag\", params: [Param { name: \"d\", ty: ${named}.spelled(), mutable: false, settled: false, at: null, kind: ${named} }], answer: ${marker}.spelled(), at: null, answers: ${marker} }",
+                ),
+            },
         )
     }
     then "a site no generator reads, or an answer that is not `@std.meta`'s, has no tool" {
-        same(
-            "${tool_entry(AvraGeneratorAsk { package: "@q.gen", name: "gen", site: "let x = 1", answer: avra_head("Directive", "@std.meta", ""), recipe: DIRECTIVE_RECIPE, call: AvraGeneratorCall.Named }, ANSWERS) ?? "-"} ${tool_entry(AvraGeneratorAsk { package: "@q.gen", name: "gen", site: "type T = { k: int }", answer: avra_head("Directive", "@q.gen", ""), call: AvraGeneratorCall.Named }, ANSWERS) ?? "-"}",
-            "- -",
+        facts(
+            {
+                "a record": printable(asked()),
+                "a `let`": !printable(asked() with { site: "let x = 1" }),
+                "another's answer": !printable(asked() with { answer: avra_head("Directive", "@q.gen", "") }),
+            },
         )
     }
 }

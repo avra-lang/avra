@@ -3,25 +3,8 @@
 //! whose keys were filed again under a secret, a key to file, a map another holds — is the runtime's row, called.
 use @std.ir.{Ins, MapKeys, Reg, RtHost}
 
-/// The parts of a map, by their places (runtime/avra_box.h's `AvraMap`).
-const MAP_KEYS: int = 0
-const MAP_VALUES: int = 1
-const MAP_INDEX: int = 2
-const MAP_CHUNKS: int = 3
-
-/// A map's index (runtime/avra_runtime.c, "The index"): a chunk is a line of 64 octets, its tags in its first word and a
-/// word an entry after it, and the index's head is the line before the first chunk, whose lowest bit says its keys were
-/// filed again under a secret.
-const CHUNK_OCTETS: int = 64
-const CHUNK_WORDS: int = 8
-
 /// A one in each octet of a word; the high bit of each of a chunk's seven tags, and of a small index's eight.
 const EACH_OCTET: int = 72340172838076673
-const CHUNK_TAGS: int = 36170086419038336
-const SMALL_TAGS: int = -9187201950435737472
-
-/// The high bit of a tag, which says an entry stands there.
-const TAG_STANDS: int = 128
 
 /// The two words a word's hash is drawn from, the process's own.
 const HASH_SEED: string = "avra_text_key"
@@ -31,6 +14,9 @@ const TRAILING_ZEROS: string = "llvm.cttz.i64"
 
 /// What a key's hash gives each kind of index: all of it, and its low half.
 type HashedKey = { whole: ptr, low: ptr }
+
+/// The bit that says an entry stands there, in each of a word's `n` lowest octets.
+fn stood_lanes(n: int) -> int { (0..n).fold(0, (lanes, i) -> lanes | lies().map.stands.wrapping_shl(8 * i)) }
 
 /// The registers of `ins` that hold a probe a write files its key by.
 fn probes_written(ins: List<Ins>) -> Map<int, bool> {
@@ -68,7 +54,7 @@ impl Emit {
             .MapValueAt -> {
                 if callee != "avra_map_value_at" { return false }
                 let words = self.rt_args(callee, args)
-                let values = self.map_list(words[0], MAP_VALUES)
+                let values = self.map_list(words[0], lies().map.values)
                 self.define(self.answered_as(dst!, self.cell_word(self.cells_of(values), words[1])))
             },
             .MapSetAt -> {
@@ -119,9 +105,9 @@ impl Emit {
         let key = avra_llvm_get_param(f, 1)
         let _ = self.at_new(f, "entry")
         let hashed = self.key_hashed(key)
-        let chunks = self.loaded_word(self.map_part(map, MAP_CHUNKS))
-        let index = self.loaded_ptr(self.map_part(map, MAP_INDEX))
-        let keys = self.map_list(map, MAP_KEYS)
+        let chunks = self.loaded_word(self.map_part(map, lies().map.chunks))
+        let index = self.loaded_ptr(self.map_part(map, lies().map.index))
+        let keys = self.map_list(map, lies().map.keys)
         let cells = self.cells_of(keys)
         let large = self.block(f, "table")
         let less = self.block(f, "less")
@@ -132,7 +118,7 @@ impl Emit {
         avra_llvm_position_at_end(self.b, less)
         self.parted(self.compared(INT_SLT, chunks, self.word(0)), small, ask)
         avra_llvm_position_at_end(self.b, large)
-        let head = self.loaded_word(self.octet_at(index, self.word(-CHUNK_OCTETS)))
+        let head = self.loaded_word(self.octet_at(index, self.word(-lies().map.chunk_octets)))
         let walked = self.block(f, "walked")
         self.parted(self.compared(INT_EQ, self.masked(head, 1), self.word(0)), walked, ask)
         avra_llvm_position_at_end(self.b, walked)
@@ -183,16 +169,16 @@ impl Emit {
         let from = avra_llvm_get_insert_block(self.b)
         let mask = avra_llvm_build_sub(self.b, chunks, self.word(1), "mask")
         let home = avra_llvm_build_and(self.b, hashed.low, mask, "home")
-        let tags = self.each_octet(self.shifted(hashed.low, 25))
+        let tags = self.each_octet(self.shifted(hashed.low, lies().map.chunk_tag))
         let chunk = self.at_new(f, "chunk")
         let c = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "c")
         let steps = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "steps")
         let line = self.octet_at(
             index,
-            avra_llvm_build_mul(self.b, c, self.word(CHUNK_OCTETS), "octets"),
+            avra_llvm_build_mul(self.b, c, self.word(lies().map.chunk_octets), "octets"),
         )
         let held = self.loaded_word(line)
-        let first = self.lanes_alike(held, tags, CHUNK_TAGS)
+        let first = self.lanes_alike(held, tags, stood_lanes(lies().map.entries))
         let lane = self.block(f, "lane")
         let look = self.block(f, "look")
         let here = self.block(f, "here")
@@ -207,7 +193,10 @@ impl Emit {
         avra_llvm_position_at_end(self.b, look)
         let rest = self.one_less(left)
         let entry = self.loaded_word(
-            self.octet_at(self.octet_at(line, self.word(CHUNK_WORDS)), self.lane_octets(left)),
+            self.octet_at(
+                self.octet_at(line, self.word(lies().map.chunk_octets - lies().map.entries * 8)),
+                self.lane_octets(left),
+            ),
         )
         let slot = self.masked(entry, 4294967295)
         self.parted(
@@ -224,7 +213,11 @@ impl Emit {
         avra_llvm_position_at_end(self.b, found)
         let _ = avra_llvm_build_ret(self.b, at)
         avra_llvm_position_at_end(self.b, past)
-        self.parted(self.compared(INT_EQ, self.shifted(held, 56), self.word(0)), none, on)
+        self.parted(
+            self.compared(INT_EQ, self.shifted(held, lies().map.entries * 8), self.word(0)),
+            none,
+            on,
+        )
         avra_llvm_position_at_end(self.b, on)
         let next = avra_llvm_build_add(self.b, steps, self.word(1), "steps")
         let to = avra_llvm_build_and(self.b, avra_llvm_build_add(self.b, c, next, "to"), mask, "c")
@@ -247,10 +240,10 @@ impl Emit {
         let from = avra_llvm_get_insert_block(self.b)
         let first = self.lanes_alike(
             self.loaded_word(index),
-            self.each_octet(self.shifted(hashed.whole, 57)),
-            SMALL_TAGS,
+            self.each_octet(self.shifted(hashed.whole, lies().map.small_tag)),
+            stood_lanes(lies().map.small),
         )
-        let many = self.loaded_word(self.list_part(keys, LIST_LENGTH))
+        let many = self.loaded_word(self.list_part(keys, lies().list.length))
         let lane = self.block(f, "tag")
         let look = self.block(f, "tagged")
         let here = self.block(f, "filed")
@@ -289,10 +282,10 @@ impl Emit {
         let _ = self.at_new(f, "entry")
         let ask = self.block(f, "ask")
         self.unless(f, self.compared(INT_SGE, slot, self.word(0)), ask)
-        let keys = self.map_list(seats[0], MAP_KEYS)
+        let keys = self.map_list(seats[0], lies().map.keys)
         self.unless(
             f,
-            self.compared(INT_SLT, slot, self.loaded_word(self.list_part(keys, LIST_LENGTH))),
+            self.compared(INT_SLT, slot, self.loaded_word(self.list_part(keys, lies().list.length))),
             ask,
         )
         self.unless(
@@ -301,7 +294,7 @@ impl Emit {
             ask,
         )
         self.unmarked(f, keys, slot, ask)
-        let values = self.map_list(seats[0], MAP_VALUES)
+        let values = self.map_list(seats[0], lies().map.values)
         self.unless(f, self.owned_plain(values), ask)
         self.unmarked(f, values, slot, ask)
         let _ = avra_llvm_build_store(
@@ -321,8 +314,8 @@ impl Emit {
         let part = (at: ptr, name: string) -> avra_llvm_build_load(self.b, narrow, at, name)
         let kind = avra_llvm_build_and(
             self.b,
-            part(self.header_part(box, HEADER_KIND), "kind"),
-            self.narrow(KIND_AND_FLAGS),
+            part(self.header_part(box, lies().header.kind), "kind"),
+            self.narrow(lies().kinded),
             "kind",
         )
         self.both(
@@ -334,10 +327,10 @@ impl Emit {
             self.both(
                 self.compared(
                     INT_EQ,
-                    part(self.header_part(box, HEADER_COUNT), "count"),
+                    part(self.header_part(box, lies().header.count), "count"),
                     self.narrow(1),
                 ),
-                self.compared(INT_EQ, kind, self.narrow(PLAIN_LIST)),
+                self.compared(INT_EQ, kind, self.narrow(lies().listed)),
             ),
         )
     }
@@ -345,7 +338,7 @@ impl Emit {
     /// The builder led on where cell `at` of the list `box` keeps no mark, and to `ask` where it keeps one.
     fn unmarked(f: ptr, box: ptr, at: ptr, ask: ptr) {
         let octet = avra_llvm_int8_type(self.lc)
-        let marks = self.loaded_ptr(self.list_part(box, LIST_MARKS))
+        let marks = self.loaded_ptr(self.list_part(box, lies().list.marks))
         let kept = self.block(f, "kept")
         let on = self.block(f, "on")
         let nothing_kept = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
@@ -401,7 +394,7 @@ impl Emit {
     fn each_octet(bits: ptr) -> ptr {
         avra_llvm_build_mul(
             self.b,
-            avra_llvm_build_or(self.b, bits, self.word(TAG_STANDS), "tag"),
+            avra_llvm_build_or(self.b, bits, self.word(lies().map.stands), "tag"),
             self.word(EACH_OCTET),
             "tags",
         )
@@ -453,7 +446,7 @@ impl Emit {
     fn map_list(map: ptr, k: int) -> ptr { self.loaded_ptr(self.map_part(map, k)) }
 
     /// Where the cells of the list `box` lie.
-    fn cells_of(box: ptr) -> ptr { self.loaded_ptr(self.list_part(box, LIST_CELLS)) }
+    fn cells_of(box: ptr) -> ptr { self.loaded_ptr(self.list_part(box, lies().list.cells)) }
 
     fn cell_place(cells: ptr, at: ptr) -> ptr { self.stepped_to(avra_llvm_int64_type(self.lc), cells, [at]) }
 

@@ -1,36 +1,43 @@
-// How far each code hash the compiler asks reaches: an edit of any unit beneath one moves it, and all that rests on it is
-// worked out again.
+// How far a code hash a program asks reaches, as `avra3 ask` prints it: an edit of any unit beneath one moves it, and all that rests on it
+// is worked out again. How far the compiler's own reach is held where the compiler is built from nothing (wisp2's `runs/hash_width.av`).
 use std_root.{STD_ROOT}
 use tested.{standing}
-use @std.path.{joined_path}
 use @std.process.{cmd, inherited, tool_at}
-use @std.test.{same}
-use @std.text.{parse_int}
+use @std.test.{in_folder, same, write_file}
 
-/// The most units one may reach.
-const WIDEST: int = 3000
+let _ = standing()
 
-/// The rows of `AvraCodeWidth` avra3 has, asked of the compiler this test was made by; what it said instead, where it answered none.
-fn widths() -> List<string> {
-    let at = standing()
-    let ask = cmd(
-        tool_at("avra3", at.compiler),
-        ["ask", joined_path(at.std, "avra3"), "AvraCodeWidth"],
+/// A fn whose code hash a program asks, and beside it one that reaches ten more: a list of them, each calling the next.
+const BESIDE: string = "fn beside(n: int) -> int { step_0(n) }\n${(0..9).map((i) -> "fn step_${i}(n: int) -> int { step_${i + 1}(n) + ${i} }\n").join("")}fn step_9(n: int) -> int { n }\n"
+
+/// The rows of a program that asks the code hash of `made`, whose body is `does`.
+fn widths(does: string) -> string {
+    in_folder(
+        (root) -> {
+            write_file(
+                "${root}/avra.toml",
+                "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"main.av\"\n",
+            )
+            write_file(
+                "${root}/main.av",
+                "use @std.meta.{code_hash}\n\n${BESIDE}fn handed(n: int, by: fn(int) -> int) -> int { by(n) }\nfn made(n: int) -> int { ${does} }\nprintln(code_hash(made) ?? \"\")\nprintln(\"\${beside(1) + handed(1, made)}\")\n",
+            )
+            let at = standing()
+            let ask = cmd(tool_at("avra3", at.compiler), ["ask", root, "AvraCodeWidth"])
+            match (ask with { env: inherited().with_var(STD_ROOT, at.std) }).outcome() {
+                .Ok(o) -> if o.exit is .Clean { o.out.stdout.trim() } else { o.out.stderr },
+                .Err(e) -> e.describe().message,
+            }
+        },
     )
-    match (ask with { env: inherited().with_var(STD_ROOT, at.std) }).outcome() {
-        .Ok(o) -> if o.exit is .Clean { o.out.stdout.trim().split("\n") } else { [o.out.stderr] },
-        .Err(e) -> [e.describe().message],
-    }
 }
 
-/// The units the row `row` says its code hash reaches; none where it is no such row.
-fn units_of(row: string) -> int? {
-    let said? = row.split("  ").find_map(it.strip_prefix("units ")) else { return null }
-    parse_int(said)
-}
-
-spec "code hashes the compiler asks" {
-    then "none reaches so much of the compiler that an edit of the lowering moves it: hand it what the last fn of its `way` asks" {
-        same(widths().filter((units_of(it) ?? WIDEST + 1) > WIDEST).join("\n"), "")
+spec "the code hash of a fn" {
+    then "reaches what the fn does and no more" { same(widths("n + 1"), "package \"p\"  of \"made@p/\"  units 1  way [\"made@p/\"]") }
+    then "reaches all beneath a fn that one is handed, and its way ends at what widens it" {
+        same(
+            widths("handed(n, beside)"),
+            "package \"p\"  of \"made@p/\"  units 14  way [\"made@p/\", \"made@p/\", \"beside@p/\", \"step_0@p/\", \"step_1@p/\", \"step_2@p/\"]",
+        )
     }
 }

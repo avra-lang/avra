@@ -6,25 +6,14 @@
 //! stood there; one that holds a word is never marked. A nullable's cell and a value enum's word say which by their mark.
 use @std.ir.{BoxKind, Ins, Layout, Reg}
 
-/// A box of cells' kind, and what its header's length holds a cell: a word and its mark. A frame's own box holds two more.
-const KIND_CELLS: int = 6
-const CELL_OCTETS: int = 9
-const FRAMED: int = 2
-
 /// How many cells the list's struct is room for, which a frame's storage counts and a box of cells has none of.
 const STRUCT_CELLS: int = 3
 
 /// A header, read as two words: the runtime's tag, "AVRA", below the kind, then the count below the length.
-const HEADER_TAG: int = 1096176193
-const HEADER_OCTETS: int = 16
 const UPPER_HALF: int = 4294967296
 
 /// The mark of a cell that holds a word (runtime/avra_box.h).
 const MARK_WORD: int = 0
-
-/// The flags of a kind word, and where a header keeps its length.
-const KIND_FLAGS: int = 65280
-const HEADER_LENGTH: int = 3
 
 /// Whether `l` is a record's box.
 fn record_box(l: Layout) -> bool { l == Layout.Boxed(BoxKind.Record) }
@@ -89,7 +78,7 @@ impl Emit {
             callee == "avra_slot_set_maybe_owned" -> {
                 let word = self.held_word(seats[2], self.word_of(seats[3]))
                 let _ = self.call("avra_rc_retain", [self.address_of(word)])
-                self.marked_put(box, seats[1], word, self.absent_mark(seats[2], MARK_OWNED))
+                self.marked_put(box, seats[1], word, self.absent_mark(seats[2], lies().owned))
             },
             callee == "avra_slot_unique" -> {
                 self.written_first(box)
@@ -119,13 +108,17 @@ impl Emit {
             return
         }
         let i64t = avra_llvm_int64_type(self.lc)
-        let _ = avra_llvm_build_store(self.b, self.word(HEADER_TAG + KIND_CELLS * UPPER_HALF), mem)
         let _ = avra_llvm_build_store(
             self.b,
-            self.word(1 + (room * CELL_OCTETS + FRAMED) * UPPER_HALF),
+            self.word(lies().tag + lies().record * UPPER_HALF),
+            mem,
+        )
+        let _ = avra_llvm_build_store(
+            self.b,
+            self.word(1 + (room * lies().cell_octets + lies().framed) * UPPER_HALF),
             self.stepped_to(i64t, mem, [self.word(1)]),
         )
-        self.define(self.octet_at(mem, self.word(HEADER_OCTETS)))
+        self.define(self.octet_at(mem, self.word(lies().header.octets)))
     }
 
     /// The box `v`, whose count this place owns, written into the cell `i` of `box`, and what stood there let go.
@@ -149,7 +142,7 @@ impl Emit {
         let owned = avra_llvm_build_and(
             self.b,
             avra_llvm_build_zext(self.b, was, avra_llvm_int64_type(self.lc), "was"),
-            self.word(MARK_OWNED),
+            self.word(lies().owned),
             "owned",
         )
         let _ = self.call(tagged_release, [old, self.word(0), owned])
@@ -194,10 +187,15 @@ impl Emit {
     /// Whether a flag of `box` is set.
     fn flagged(box: ptr) -> ptr {
         let narrow = avra_llvm_int32_type(self.lc)
-        let word = avra_llvm_build_load(self.b, narrow, self.header_part(box, HEADER_KIND), "kind")
+        let word = avra_llvm_build_load(
+            self.b,
+            narrow,
+            self.header_part(box, lies().header.kind),
+            "kind",
+        )
         self.compared(
             INT_NE,
-            avra_llvm_build_and(self.b, word, self.narrow(KIND_FLAGS), "flags"),
+            avra_llvm_build_and(self.b, word, self.narrow(lies().flags), "flags"),
             self.narrow(0),
         )
     }
@@ -208,13 +206,13 @@ impl Emit {
         let octets = avra_llvm_build_load(
             self.b,
             avra_llvm_int32_type(self.lc),
-            self.header_part(box, HEADER_LENGTH),
+            self.header_part(box, lies().header.length),
             "octets",
         )
         let cells = LLVMBuildUDiv(
             self.b,
             avra_llvm_build_zext(self.b, octets, i64t, "octets"),
-            self.word(CELL_OCTETS),
+            self.word(lies().cell_octets),
             "cells",
         )
         self.octet_at(self.cell_place(box, cells), i)
@@ -231,13 +229,13 @@ impl Emit {
     }
 
     /// Whether the mark `mark` says something stands there, as a word.
-    fn absent_flipped(mark: ptr) -> ptr { self.widened(self.compared(INT_EQ, self.masked(mark, MARK_ABSENT), self.word(0))) }
+    fn absent_flipped(mark: ptr) -> ptr { self.widened(self.compared(INT_EQ, self.masked(mark, lies().absent), self.word(0))) }
 
     /// The mark of a nullable's cell: `held` where `present` says something is there, else that nothing is.
     fn absent_mark(present: ptr, held: int) -> ptr {
         let there = self.compared(INT_NE, present, self.word(0))
         self.low_octet(
-            LLVMBuildSelect(self.b, there, self.word(held), self.word(MARK_ABSENT), "mark"),
+            LLVMBuildSelect(self.b, there, self.word(held), self.word(lies().absent), "mark"),
         )
     }
 

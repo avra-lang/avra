@@ -3226,12 +3226,12 @@ static inline void* array_copied(const AvraArray* a, int64_t spare, void* ra) {
 }
 
 // A box of `n` cells, its maker's to write each with its mark. The account of memory files it by its kind alone.
-void* avra_cells_made(int64_t n) { return box_alloc((size_t)n * 9, KIND_CELLS); }
+void* avra_cells_made(int64_t n) { return box_alloc((size_t)n * CELL_OCTETS, KIND_CELLS); }
 
 // A copy of the box of cells `p`: each cell read once, and an owned one counted once more.
 static void* cells_clone(const void* p) {
     const AvraArray a = avra_cells_of(p);
-    void* c = memcpy(avra_cells_made(a.len), p, (size_t)a.len * 9);
+    void* c = memcpy(avra_cells_made(a.len), p, (size_t)a.len * CELL_OCTETS);
     for (int64_t i = next_owned(a.marks, 0, a.len); i < a.len; i = next_owned(a.marks, i + 1, a.len)) avra_retained((void*)(uintptr_t)a.data[i]);
     return c;
 }
@@ -3748,29 +3748,7 @@ void avra_word_keyed(int64_t k, uint64_t out[2]) {
 // — so a walk reads the entries in place and still walks the snapshot it
 // began on, and a clone shares them until its first write.
 
-enum { SMALL = 8, CHUNK_SLOTS = 7, CHUNK_FILL = 5, CHUNK_BYTES = 64, GROW_FOUR_BELOW = 64 };
-
-typedef struct {
-    uint8_t tag[CHUNK_SLOTS];
-    uint8_t overflow;  // the probes that passed this chunk full; 255 is past counting, and never falls
-    int64_t word[CHUNK_SLOTS];
-} Chunk;
-_Static_assert(sizeof(Chunk) == CHUNK_BYTES, "a chunk is one cache line");
-
-typedef struct {
-    uint64_t meta;  // the generation << 1 | which hash filed it (set: the keyed fallback)
-    int64_t filed;  // the words a table holds
-    int64_t holes;  // entries a remove emptied, not yet closed up
-} IndexHead;
-
-// The head sits in its own cache line before a table's chunks, so the
-// chunks are aligned; a SMALL index is the head, its tags and its hash
-// bits, 64 bytes.
-enum { HEAD_BYTES = CHUNK_BYTES };
-_Static_assert(sizeof(IndexHead) <= HEAD_BYTES, "the index head fits its line");
-typedef struct { uint8_t tag[SMALL]; uint32_t h32[SMALL]; } SmallIndex;
-enum { SMALL_BYTES = sizeof(IndexHead) + sizeof(SmallIndex) };
-_Static_assert(SMALL_BYTES <= CHUNK_BYTES, "a small index fits one cache line");
+enum { CHUNK_FILL = 5, GROW_FOUR_BELOW = 64 };
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the map's tags are read as little-endian words"
@@ -3843,9 +3821,9 @@ static void index_block_freed(void* block, int64_t icap) {
 static inline Chunk* index_chunks(AvraMap* m) { return (Chunk*)m->index; }
 static inline SmallIndex* index_small(AvraMap* m) { return (SmallIndex*)m->index; }
 
-static inline uint8_t chunk_tag(uint32_t h32) { return (uint8_t)(0x80 | ((h32 >> 25) & 0x7f)); }
+static inline uint8_t chunk_tag(uint32_t h32) { return (uint8_t)(TAG_STANDS | ((h32 >> CHUNK_TAG_FROM) & 0x7f)); }
 // a SMALL tag reads the hash's top bits, apart from the 32 its entry keeps
-static inline uint8_t small_tag(uint64_t h) { return (uint8_t)(0x80 | (h >> 57)); }
+static inline uint8_t small_tag(uint64_t h) { return (uint8_t)(TAG_STANDS | (h >> SMALL_TAG_FROM)); }
 
 // The generations: a number no other building of any index is given,
 // so a probe's word can say which index it walked. The last number is
@@ -4207,7 +4185,7 @@ static AvraMap* map_made(int64_t n, int64_t key_class, int valued) {
     m->vals = !valued ? NULL : (AvraArray*)(n > 0 ? avra_array_sized(n) : avra_array_new());
     m->index = NULL;
     m->icap = 0;
-    if (n > SMALL) index_made(m, table_for(n), 0);
+    if (n > INDEX_SMALL) index_made(m, table_for(n), 0);
     return m;
 }
 
@@ -4339,7 +4317,7 @@ static void map_reclaim(void* p) {
 __attribute__((noinline, cold))
 static void map_index_first(AvraMap* m, KeyPath kp) {
     int64_t n = map_slots(m, m->keys, kp);
-    index_rehashed(m, n <= SMALL ? -1 : table_for(n), 0, kp);
+    index_rehashed(m, n <= INDEX_SMALL ? -1 : table_for(n), 0, kp);
 }
 
 static inline void map_indexed(AvraMap* m, KeyPath kp) {
@@ -4511,7 +4489,7 @@ static inline int64_t map_filed(AvraMap* m, MapKey key, Probe p, KeyPath kp) {
         s = m->keys->len - 1;
     }
     if (m->icap < 0) {
-        if (s < SMALL) {
+        if (s < INDEX_SMALL) {
             index_small(m)->tag[s] = small_tag(p.hash);
             index_small(m)->h32[s] = (uint32_t)p.hash;
         } else {

@@ -1,9 +1,118 @@
 //! HOW VALUES LIE IN MEMORY, stated once in runtime/avra_box.h: the code a compiler writes reads each cell where that header
 //! put it when the compiler was built, and a program's runtime where its own copy does.
+use @std.text.{parse_int, unhex}
 use rounded_emit.{c_octets}
+
+/// A box's header: the octets it takes, and each part of it by its place.
+export type HeaderLaid = { octets: int, tag: int, kind: int, count: int, length: int }
+
+/// A list's struct: the octets it takes, and each part of it by its place.
+export type ListLaid = { octets: int, room: int, length: int, cells: int, marks: int, site: int }
+
+/// A map's struct by the place of each part, and its index: a small one's tags; a chunk's octets, its entries and the lowest
+/// bit of its tag in a hash, as of a small one's; and the bit of a tag that says an entry stands there.
+export type MapLaid = {
+    keys: int,
+    values: int,
+    index: int,
+    chunks: int,
+    small: int,
+    chunk_octets: int,
+    entries: int,
+    chunk_tag: int,
+    small_tag: int,
+    stands: int,
+}
+
+/// The numbers a header states that the code written here lays or asks: its shapes by their parts; the tag of a box; the kinds
+/// of a list, of one never counted and of a record; the bits of a kind word that hold its flags, and those with its kind; the
+/// marks of a cell; what a cell of a record takes, and a frame's box of them beside its cells; and the `site` of a list there.
+export type BoxesLaid = {
+    header: HeaderLaid,
+    list: ListLaid,
+    map: MapLaid,
+    tag: int,
+    listed: int,
+    uncounted: int,
+    record: int,
+    flags: int,
+    kinded: int,
+    owned: int,
+    absent: int,
+    frame: int,
+    cell_octets: int,
+    framed: int,
+    framed_site: int,
+}
 
 /// The header, as this compiler was built with it.
 export once fn layouts() -> Bytes { c_octets(avra_llvm_layouts()) }
+
+/// The numbers of the header this compiler was built with: the one place the code it writes has them from.
+once fn lies() -> BoxesLaid { boxes_told(layouts().text_lossy()) }
+
+/// The numbers the header `text` states.
+export fn boxes_told(text: string) -> BoxesLaid {
+    let said = layout_facts(text)
+    BoxesLaid {
+        header: HeaderLaid {
+            octets: octets_of(said, "Header"),
+            tag: placed(said, "Header", "tag"),
+            kind: placed(said, "Header", "kind_word"),
+            count: placed(said, "Header", "rc"),
+            length: placed(said, "Header", "len"),
+        },
+        list: ListLaid {
+            octets: octets_of(said, "AvraArray"),
+            room: placed(said, "AvraArray", "cap"),
+            length: placed(said, "AvraArray", "len"),
+            cells: placed(said, "AvraArray", "data"),
+            marks: placed(said, "AvraArray", "marks"),
+            site: placed(said, "AvraArray", "site"),
+        },
+        map: MapLaid {
+            keys: placed(said, "AvraMap", "keys"),
+            values: placed(said, "AvraMap", "vals"),
+            index: placed(said, "AvraMap", "index"),
+            chunks: placed(said, "AvraMap", "icap"),
+            small: number_said(said, "INDEX_SMALL"),
+            chunk_octets: number_said(said, "CHUNK_BYTES"),
+            entries: number_said(said, "CHUNK_SLOTS"),
+            chunk_tag: number_said(said, "CHUNK_TAG_FROM"),
+            small_tag: number_said(said, "SMALL_TAG_FROM"),
+            stands: number_said(said, "TAG_STANDS"),
+        },
+        tag: number_said(said, "AVRA_TAG"),
+        listed: number_said(said, "KIND_ARRAY"),
+        uncounted: 0 - number_said(said, "KIND_ARRAY") - number_said(said, "IMMORTAL_PAST"),
+        record: number_said(said, "KIND_CELLS"),
+        flags: number_said(said, "AVRA_FLAGS_MASK"),
+        kinded: number_said(said, "AVRA_FLAGS_MASK") + 255,
+        owned: number_said(said, "MARK_OWNED"),
+        absent: number_said(said, "MARK_ABSENT"),
+        frame: number_said(said, "MARK_FRAME"),
+        cell_octets: number_said(said, "CELL_OCTETS"),
+        framed: number_said(said, "CELLS_FRAMED"),
+        framed_site: number_said(said, "FRAMED_SITE"),
+    }
+}
+
+/// The parts of the struct `shape` among the facts `said`, each its type and its name.
+fn struct_parts(said: Map<string, string>, shape: string) -> List<string> { said.get(shape)!.split(";").map(it.trim()).filter(!it.is_empty()) }
+
+/// The place of the part `part` of the struct `shape`.
+fn placed(said: Map<string, string>, shape: string, part: string) -> int { struct_parts(said, shape).find_index((p) -> p.ends_with(" ${part}"))! }
+
+/// The octets the struct `shape` of words and half words takes.
+fn octets_of(said: Map<string, string>, shape: string) -> int { struct_parts(said, shape).map((p) -> if p.contains("32_t ") { 4 } else { 8 }).sum() }
+
+/// The number the name `word` stands for, as C writes one.
+fn number_said(said: Map<string, string>, word: string) -> int {
+    let digits = said.get(word)!.split(")").filter(!it.is_empty()).last()!.replace("u", "")
+    if !digits.starts_with("0x") { return parse_int(digits)! }
+    let octets = unhex(digits.substring(2, digits.length))!
+    (0..octets.length).fold(0, (n, i) -> n * 256 + octets.at(i))
+}
 
 /// The names of what `known` states of how values lie that `stated`, another copy of the header, says otherwise or not at
 /// all. What `stated` alone says is no fault: a runtime reads what older code lays.

@@ -36,7 +36,7 @@
 //! `--wait` starts the run apart itself and waits here for its verdict, under one ten-minute call; where it goes on past
 //! that, the line names the run id to wait on again with `remote wait`. Its log is named as it starts, on the error stream.
 //! A command that holds no runner for half an hour ends by 74 and says so; until then its log says each minute what it waits for.
-use @std.cli.{CliResult, Runnable, arg, argv, command, flag, option}
+use @std.cli.{CliResult, arg, argv, command, flag, option}
 use @std.io.{text_at}
 use @std.process.{this_program}
 use @std.text.{pad_right, parse_int}
@@ -83,90 +83,82 @@ use remote.wire.{RemoteStatus}
 use runs.commit.{WispCommit}
 use runs.verdict.{counted, red_told, test_status}
 
-type RemoteCmd = {}
-
-impl Runnable for RemoteCmd {
-    fn run(args: CliResult) -> int {
-        let asked = args.arg("verb")
-        let verb? = RemoteVerb.worded(asked) else {
-            return told(
-                "remote",
-                "where does it run?",
-                () -> .Err("`${asked}` is none of ${verbs_told()}"),
-            )
-        }
-        let unheard = unheeded(verb, args)
-        if !unheard.is_empty() {
-            eprintln("remote ${asked}: ${unheard}")
-            return REFUSED
-        }
-        let on = if args.option("on").is_empty() { null } else { RemoteName(args.option("on")) }
-        let words = args.args_of("line")
-        let verbose = args.has_flag("verbose")
-        match verb {
-            .Run -> ended_by_remote(
+fn run_remote(args: CliResult) -> int {
+    let asked = args.arg("verb")
+    let verb? = RemoteVerb.worded(asked) else {
+        return told(
+            "remote",
+            "where does it run?",
+            () -> .Err("`${asked}` is none of ${verbs_told()}"),
+        )
+    }
+    let unheard = unheeded(verb, args)
+    if !unheard.is_empty() {
+        eprintln("remote ${asked}: ${unheard}")
+        return REFUSED
+    }
+    let on = if args.option("on").is_empty() { null } else { RemoteName(args.option("on")) }
+    let words = args.args_of("line")
+    let verbose = args.has_flag("verbose")
+    match verb {
+        .Run -> ended_by_remote(
+            args,
+            (store, follow) -> ran(
+                words,
+                on,
+                if args.has_flag("whole") { RemoteRoom.Whole } else { RemoteRoom.Share },
+                args.has_flag("at_once"),
+                store,
+                args.has_flag("stdin"),
+                args.option("with_commit"),
+                verbose,
+                follow,
+            ),
+        ),
+        .Test -> {
+            // held to the tree before anything is begun, so a wrong word is heard where it was given
+            let asked = tests_asked(words) catch why -> {
+                eprintln("remote test: ${why}")
+                return REFUSED
+            }
+            ended_by_remote(
                 args,
-                (store, follow) -> ran(
-                    words,
-                    on,
-                    if args.has_flag("whole") { RemoteRoom.Whole } else { RemoteRoom.Share },
-                    args.has_flag("at_once"),
+                (store, follow) -> tested(
+                    asked,
                     store,
-                    args.has_flag("stdin"),
-                    args.option("with_commit"),
+                    if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
+                    args.option("beside"),
+                    args.has_flag("own_compiler"),
+                    args.has_flag("fixed_point"),
                     verbose,
                     follow,
                 ),
+            )
+        },
+        .Wait -> waited(words),
+        .Cancel -> told(
+            "remote cancel",
+            "what this lane runs, stopped",
+            () -> cancelled(words, args.has_flag("all")),
+        ),
+        .List -> if args.has_flag("copies") {
+            told(
+                "remote list",
+                "the copies of this tool nothing uses, none of them removed",
+                unused_copies,
+            )
+        } else {
+            told("remote list", "the runners that stand", listed)
+        },
+        .Save -> told(
+            "remote save",
+            "this tree, for every later start",
+            () -> saved(
+                TrunkFollow { behind: args.has_flag("behind"), saved: args.has_flag("behind") },
             ),
-            .Test -> {
-                // held to the tree before anything is begun, so a wrong word is heard where it was given
-                let asked = tests_asked(words) catch why -> {
-                    eprintln("remote test: ${why}")
-                    return REFUSED
-                }
-                ended_by_remote(
-                    args,
-                    (store, follow) -> tested(
-                        asked,
-                        store,
-                        if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
-                        args.option("beside"),
-                        args.has_flag("own_compiler"),
-                        args.has_flag("fixed_point"),
-                        verbose,
-                        follow,
-                    ),
-                )
-            },
-            .Wait -> waited(words),
-            .Cancel -> told(
-                "remote cancel",
-                "what this lane runs, stopped",
-                () -> cancelled(words, args.has_flag("all")),
-            ),
-            .List -> if args.has_flag("copies") {
-                told(
-                    "remote list",
-                    "the copies of this tool nothing uses, none of them removed",
-                    unused_copies,
-                )
-            } else {
-                told("remote list", "the runners that stand", listed)
-            },
-            .Save -> told(
-                "remote save",
-                "this tree, for every later start",
-                () -> saved(
-                    TrunkFollow { behind: args.has_flag("behind"), saved: args.has_flag("behind") },
-                ),
-            ),
-            .Stop -> told("remote stop", "a runner ended", () -> stopped(on)),
-            .Publish -> told(
-                "remote publish",
-                "what a runner starts with",
-                () -> published(args.has_flag("here")),
-            ),
-        }
+        ),
+        .Stop -> told("remote stop", "a runner ended", () -> stopped(on)),
+        .Publish -> told("remote publish", "what a runner starts with", () -> published(args.has_flag("here"))),
     }
 }
 
@@ -188,7 +180,7 @@ export command remote {
     ]
     options: [on, with_commit, runners, beside]
     args: [verb, line]
-    run: RemoteCmd {}
+    run: run_remote
 }
 
 export arg verb {

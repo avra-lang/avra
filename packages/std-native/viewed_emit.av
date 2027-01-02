@@ -5,17 +5,6 @@ use @std.ir.{BoxKind, Layout, Meets, Reg, ViewUse}
 /// An open list: how many cells it has, and where they lie.
 export type OpenList = { length: ptr, cells: ptr }
 
-/// A box's header and a list's, by the place of each part (runtime/avra_box.h).
-const HEADER_KIND: int = 1
-const HEADER_COUNT: int = 2
-const LIST_LENGTH: int = 1
-const LIST_CELLS: int = 2
-const LIST_MARKS: int = 3
-
-/// The kind word of a list with no flag, under the bits that hold its kind and its flags.
-const KIND_AND_FLAGS: int = 65535
-const PLAIN_LIST: int = 1
-
 /// The word that is not zero where the runtime checks each count: no list is opened then, so each check is made.
 const GUARD_ON: string = "avra_rc_guard_on"
 
@@ -84,7 +73,7 @@ impl Emit {
             avra_llvm_build_load(
                 self.b,
                 avra_llvm_int64_type(self.lc),
-                self.list_part(box, LIST_LENGTH),
+                self.list_part(box, lies().list.length),
                 "length",
             )
         }
@@ -94,7 +83,7 @@ impl Emit {
             avra_llvm_build_load(
                 self.b,
                 avra_llvm_pointer_type(self.lc),
-                self.list_part(box, LIST_CELLS),
+                self.list_part(box, lies().list.cells),
                 "cells",
             )
         }
@@ -139,7 +128,7 @@ impl Emit {
                 let count = avra_llvm_build_load(
                     self.b,
                     narrow,
-                    self.header_part(box, HEADER_COUNT),
+                    self.header_part(box, lies().header.count),
                     "count",
                 )
                 let alone = avra_llvm_build_icmp(
@@ -159,18 +148,23 @@ impl Emit {
     /// asked.
     fn untold(list: Reg) -> ptr {
         let box = self.vals[list.index]
-        if record_box(self.layouts[list.index]) { return self.plain(box, KIND_CELLS) }
-        self.both(self.plain(box, PLAIN_LIST), self.keeps_no_marks(box))
+        if record_box(self.layouts[list.index]) { return self.plain(box, lies().record) }
+        self.both(self.plain(box, lies().listed), self.keeps_no_marks(box))
     }
 
     /// Whether `box` is counted and of the kind `of`, with no flag set on it.
     fn plain(box: ptr, of: int) -> ptr {
         let narrow = avra_llvm_int32_type(self.lc)
-        let word = avra_llvm_build_load(self.b, narrow, self.header_part(box, HEADER_KIND), "kind")
+        let word = avra_llvm_build_load(
+            self.b,
+            narrow,
+            self.header_part(box, lies().header.kind),
+            "kind",
+        )
         let kind = avra_llvm_build_and(
             self.b,
             word,
-            avra_llvm_const_int(narrow, KIND_AND_FLAGS, 0),
+            avra_llvm_const_int(narrow, lies().kinded, 0),
             "kind",
         )
         avra_llvm_build_icmp(self.b, INT_EQ, kind, avra_llvm_const_int(narrow, of, 0), "plain")
@@ -179,7 +173,7 @@ impl Emit {
     /// Whether the list `box` keeps no marks.
     fn keeps_no_marks(box: ptr) -> ptr {
         let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
-        self.compared(INT_EQ, self.loaded_ptr(self.list_part(box, LIST_MARKS)), none)
+        self.compared(INT_EQ, self.loaded_ptr(self.list_part(box, lies().list.marks)), none)
     }
 
     fn both(a: ptr, b: ptr) -> ptr { avra_llvm_build_and(self.b, a, b, "both") }

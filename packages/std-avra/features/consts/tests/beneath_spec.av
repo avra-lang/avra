@@ -5,7 +5,9 @@ use @std.engine.marks.{definitions}
 use @std.engine.moved.{moved_since}
 use @std.engine.store.{memory_store}
 use @std.test.{same}
-use package.{AvraPackage, AvraPart, AvraSources}
+use features.consts.beneath.{AvraPackage as BeneathPackage}
+use items.{AvraItemKind, AvraSourceFile}
+use package.{AvraDefiner, AvraPackage, AvraPart, AvraSources}
 use settle.{AvraPackage as SettlingPackage}
 
 const P: AvraPackage = AvraPackage { name: "app" }
@@ -55,5 +57,38 @@ spec "what lies beneath a const" {
                 .map((m) -> "${named(m.of)} by ${named(m.by)}")
             same("${still}: ${worked.join(", ")}", "1 1: named_beneath by mentions")
         }
+    }
+}
+
+/// A const over the first of `n` fns, each of which lays the next in a record and calls it from there: how many names lie beneath it,
+/// and the microseconds the walk took of its own.
+type Walked = { names: int, micros: int }
+
+fn walked_of(n: int) -> Walked {
+    let e = Engine.opened(memory_store(), definitions())
+    e.timed_by_cpu()
+    ctx engine = e
+    let step = (i: int) -> "fn step${i}(n: int) -> int {\n    let next = Step { run: ${if i == n - 1 { "ended" } else { "step${i + 1}" }} }\n    (next.run)(n)\n}\n"
+    e.buffered(
+        EnginePlace.Package(P.name).at("a.av"),
+        "type Step = { run: fn(int) -> int }\n\nfn ended(n: int) -> int { n }\n\n${[step(i) for i in 0..n].join("\n")}\nconst C: int = step0(1)\n",
+    )
+    P.list(AvraSources { paths: ["a.av"] })
+    let file = AvraSourceFile.Written("a.av")
+    let c = P.item_names(file).find(it.declared.kind == AvraItemKind.Const)!
+    let names = P.named_beneath(AvraDefiner { package: P.name, file: file, item: c }).names
+    let own = e.work_here(0).work.find(it.family().ends_with("named_beneath"))
+    Walked { names: names.length, micros: own?.micros ?? 0 }
+}
+
+spec "the walk beneath a const whose every fn calls the next from a record" {
+    then "names them all, and takes a few times as long for four times as many: it goes on from what it found" {
+        let few = walked_of(40)
+        let many = walked_of(160)
+        let grown = many.micros / few.micros
+        same(
+            "${few.names} ${many.names} ${if grown < 12 { "few" } else { "${grown} times, ${few.micros} and ${many.micros}" }}",
+            "41 161 few",
+        )
     }
 }

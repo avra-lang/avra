@@ -1154,7 +1154,7 @@ LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValue
     free(words);
     free(marks);
     if (bare) {
-        LLVMValueRef parts[3] = { header_const(ctx, KIND_IMMORTAL(KIND_CELLS), (uint32_t)n * 9), laid, marked };
+        LLVMValueRef parts[3] = { header_const(ctx, KIND_IMMORTAL(KIND_CELLS), (uint32_t)n * CELL_OCTETS), laid, marked };
         return headered_global(m, LLVMConstStructInContext(ctx, parts, 3, 0), name, 0);
     }
     LLVMTypeRef cells_ty = LLVMArrayType2(cell_ty, (uint64_t)n);
@@ -1255,7 +1255,7 @@ LLVMValueRef avra_llvm_frame_storage(LLVMBuilderRef b, LLVMModuleRef m, int64_t 
     LLVMTargetDataRef td = LLVMGetModuleDataLayout(m);
     LLVMTypeRef box_ty = LLVMStructTypeInContext(ctx, (LLVMTypeRef[]){ i64, i64, ptr, ptr, ptr }, 5, 0);
     uint64_t box_bytes = td != NULL ? LLVMABISizeOfType(td, box_ty) : (uint64_t)sizeof(AvraArray);
-    uint64_t bytes = (16 + box_bytes + (uint64_t)n * 9 + 15) & ~(uint64_t)15;
+    uint64_t bytes = (16 + box_bytes + (uint64_t)n * CELL_OCTETS + 15) & ~(uint64_t)15;
     LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(b));
     LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(fn);
     LLVMValueRef first = LLVMGetFirstInstruction(entry);

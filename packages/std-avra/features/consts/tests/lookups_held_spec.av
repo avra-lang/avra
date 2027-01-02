@@ -1,0 +1,136 @@
+// A const that only holds a fn by its name asks nothing of what that fn reaches: no definition beneath it is resolved, and the process
+// that asks holds no more for a fn over much code than for one over none. One that may call the fn it holds is asked as ever.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.process.spent.{memory_live}
+use @std.test.{all_of, same}
+use features.consts.lookups.{AvraPackage as LookupPackage}
+use items.{AvraItemKind, AvraSourceFile}
+use package.{AvraDefiner, AvraPackage, AvraPart, AvraSources}
+use settle.{AvraPackage as SettlingPackage}
+
+/// A module that reads a declaration by a fn and by a method, so words alone tell of no const that it reads none.
+const LOOK: string = "extern fn avra_type_named(name: string) -> ptr\n\nexport type Looked = { n: int }\n\nexport impl Looked {\n    fn by() -> int { self.n }\n}\n\nexport fn looked(n: int) -> int {\n    let _ = avra_type_named(\"P\")\n    Looked { n: n }.by()\n}\n"
+
+/// The type of a command: its name, and what it does.
+const COMMAND: string = "export type Command = { name: string, run: fn(int) -> int }\n\n"
+
+/// What asking each const of a file whether it reads a declaration came to: those that do, how many definitions were resolved to
+/// learn it, and what that left alive.
+type Looking = { found: string, resolved: int, held: int }
+
+/// That of the consts `consts`, beside the module `look`, a module `steps` of `steps` and a module `runs` of the fns `runs`.
+fn looking(runs: string, consts: string, steps: string = "") -> Looking {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let written = (path: string, text: string) -> ctx.engine.buffered(
+        EnginePlace.Package("app").at(path),
+        text,
+    )
+    written("look/look.av", LOOK)
+    written("steps/steps.av", "use look.{looked}\n\n" + steps)
+    written("runs/runs.av", "use look.{looked}\n" + runs + COMMAND)
+    written("c.av", consts)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { paths: ["look/look.av", "steps/steps.av", "runs/runs.av", "c.av"] })
+    let file = AvraSourceFile.Written("c.av")
+    let all = [AvraDefiner { package: "app", file: file, item: n } for n in app.item_names(file) if n.declared.kind == AvraItemKind.Const]
+    let _ = app.lookup_words(AvraPart.Package)
+    let before = memory_live()
+    let found = all.filter((d) -> app.looks_up(d)).map(it.item.declared.name ?? "").join(" ")
+    let held = memory_live() - before
+    Looking {
+        found: found,
+        resolved: ctx.engine.worked().filter(it.ends_with("AvraPackage.mentions")).length,
+        held: held,
+    }
+}
+
+/// `n` commands that each hold a fn by its name, each fn calling `deep` more, one after the other, the last of which reads a
+/// declaration.
+fn commands(n: int, deep: int) -> Looking {
+    let step = (i: int, at: int) -> if at == deep {
+        "fn step_${i}_${at}(n: int) -> int { looked(n) }\n\n"
+    } else {
+        "fn step_${i}_${at}(n: int) -> int {\n    let next = n * 3 + ${at}\n    if next > 9 { step_${i}_${at + 1}(next) } else { next }\n}\n\n"
+    }
+    let exported = (i: int) -> "export fn first_${i}(n: int) -> int { step_${i}_0(n) }\n\n"
+    let run = (i: int) -> "export fn run_${i}(n: int) -> int { first_${i}(n) }\n\n"
+    let named = (0..n).map((i) -> "run_${i}").join(", ")
+    looking(
+        "use steps.{${(0..n).map((i) -> "first_${i}").join(", ")}}\n\n${(0..n).map(run).join("")}",
+        "use runs.{Command, ${named}}\n\n${(0..n).map((i) -> "const C${i}: Command = Command { name: \"c${i}\", run: run_${i} }\n\n").join("")}",
+        steps: (0..n)
+            .map((i) -> (0..deep + 1).map((at) -> step(i, at)).join("") + exported(i))
+            .join(""),
+    )
+}
+
+spec "a const that only holds a fn by its name" {
+    then "reads no declaration the fn reads, and resolves the const alone: 10 commands, and 40" {
+        all_of(
+            [same("${n}: ${c.found} | ${c.resolved}", "${n}:  | ${n}") for n in [10, 40] for c in [commands(n, 12)]],
+        )
+    }
+    then "leaves no more alive for a fn over much code than for one over little" {
+        all_of(
+            [same(
+                "${n}: ${much.held <= little.held + n * 1024}, ${much.held} over ${little.held}",
+                "${n}: true, ${much.held} over ${little.held}",
+            ) for n in [10, 40] for little in [commands(n, 0)] for much in [commands(n, 12)]],
+        )
+    }
+}
+
+spec "a const handed a fn by a call" {
+    then "calls it where that call's own body does, and not where the body lays it in a value" {
+        same(
+            looking(
+                "export fn laid(f: fn(int) -> int) -> Command { Command { name: \"a\", run: f } }\n\nexport fn ran(f: fn(int) -> int) -> int { f(1) }\n\nexport fn on(f: fn(int) -> int) -> int { ran(f) }\n\nexport fn any_of<T>(f: fn(T) -> T, v: T) -> T { f(v) }\n\nexport fn loose(f: fn(int) -> int?) -> int { f(1) ?? 0 }\n",
+                "use look.{looked}\nuse runs.{Command, any_of, laid, loose, on, ran}\n\nconst LAID: Command = laid(looked)\n\nconst RAN: int = ran(looked)\n\nconst ON: int = on(looked)\n\nconst LATER: int = (laid(looked).run)(1)\n\nconst ANY: int = any_of(looked, 1)\n\nconst LOOSE: int = loose(looked)\n",
+            )
+                .found,
+            "RAN ON LATER ANY LOOSE",
+        )
+    }
+}
+
+spec "a fn handed on and laid in a value" {
+    then "is called where a third fn calls it from that value, and not where two in turn only lay it there" {
+        same(
+            looking(
+                "export fn laid(f: fn(int) -> int) -> Command { Command { name: \"a\", run: f } }\n\nexport fn twice_laid(f: fn(int) -> int) -> List<Command> { [laid(f)] }\n\nexport fn started(all: List<Command>) -> int {\n    for c in all { return (c.run)(1) }\n    0\n}\n",
+                "use look.{looked}\nuse runs.{Command, started, twice_laid}\n\nconst TWICE: List<Command> = twice_laid(looked)\n\nconst BY_NAME: int = started(TWICE)\n\nconst AT_ONCE: int = started(twice_laid(looked))\n",
+            )
+                .found,
+            "BY_NAME AT_ONCE",
+        )
+    }
+}
+
+spec "a fn handed to a generic fn inside another value" {
+    then "is called there: from a record, a list, a list of records, a nullable, a method of its type" {
+        same(
+            looking(
+                "export type Row<T> = { run: fn(T) -> T }\n\nexport impl Row<T> {\n    fn fired(v: T) -> T { (self.run)(v) }\n}\n\nexport fn by_row<T>(r: Row<T>, v: T) -> T { (r.run)(v) }\n\nexport fn by_list<T>(all: List<fn(T) -> T>, v: T) -> T {\n    for f in all { return f(v) }\n    v\n}\n\nexport fn by_rows<T>(all: List<Row<T>>, v: T) -> T {\n    for r in all { return (r.run)(v) }\n    v\n}\n\nexport fn by_some<T>(f: (fn(T) -> T)?, v: T) -> T { if f == null { v } else { f!(v) } }\n",
+                "use look.{looked}\nuse runs.{Row, by_list, by_row, by_rows, by_some}\n\nconst ROW: Row<int> = Row { run: looked }\n\nconst BY_ROW: int = by_row(ROW, 1)\n\nconst BY_LIST: int = by_list([looked], 1)\n\nconst BY_ROWS: int = by_rows([ROW], 1)\n\nconst BY_SOME: int = by_some(looked, 1)\n\nconst BY_METHOD: int = ROW.fired(1)\n",
+            )
+                .found,
+            "BY_ROW BY_LIST BY_ROWS BY_SOME BY_METHOD",
+        )
+    }
+}
+
+spec "a const that holds a fn and may call it" {
+    then "reads what the fn reads: called from a record, handed to a fn that calls it, or held by a fn it calls" {
+        same(
+            looking(
+                "export fn applied(f: fn(int) -> int) -> int { f(1) }\n\nexport fn over() -> int { applied(looked) }\n\nexport fn plain(n: int) -> int { n }\n",
+                "use look.{looked}\nuse runs.{Command, applied, over, plain}\n\nconst HELD: Command = Command { name: \"a\", run: looked }\n\nconst RUN: int = (HELD.run)(1)\n\nconst HANDED: int = applied(looked)\n\nconst BENEATH: int = over()\n\nconst PLAIN: int = applied(plain)\n",
+            )
+                .found,
+            "RUN HANDED BENEATH",
+        )
+    }
+}
