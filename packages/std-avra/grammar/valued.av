@@ -1,105 +1,9 @@
-//! EXPRESSIONS BY TIER: operators, tests, unary forms, and the steps and calls after a value. Their order here is branch order.
-use @std.syntax.{
-    SyntaxLowers,
-    SyntaxReads,
-    SyntaxSpells,
-    SyntaxTier,
-    SyntaxTypedApart,
-    SyntaxWritten,
-    binding,
-    constraint,
-    fold,
-    left,
-    lower,
-    ref,
-    right,
-    rule,
-    shape,
-}
-use @std.meta.{source}
+//! EXPRESSIONS: a value and what a `catch` answers for it, the types written after a name, and the steps and calls after a value.
+use @std.syntax.{SyntaxReads, SyntaxSpells, binding, constraint, lower, rule, shape}
 use feature.{FILLS_ROLE, UNHEARD_ROLE, VALUED_ROLE, language_feature}
 use features.closures.mod.{BARE_SEAT}
 
-/// What a logical operation is typed as: its operands and itself `bool`.
-const LOGIC: List<SyntaxWritten> = [constraint { operand = bool }, constraint { it = bool }]
-
-/// What a bitwise operation is typed as: its operands and itself `int`.
-const BITS: List<SyntaxWritten> = [constraint { operand = int }, constraint { it = int }]
-
-/// What an ordering is typed as: its operands are one type, and itself `bool`.
-const ORDERED: List<SyntaxWritten> = [
-    constraint { left <: A },
-    constraint { right <: A },
-    constraint { it = bool },
-]
-
-/// Avra's loose operators, loosest first: logic, then comparison — whose operand may be asked `is` a pattern — each
-/// tier with what its operations are typed as. `==` and `!=` hold `T` against `T?`, and an ordering
-/// reads two values that are there.
-export const LOOSE: List<SyntaxTier> = [
-    left(["||"], types: LOGIC, lowers: LOGICAL, either: ["||"], wraps: ["||"]),
-    left(["&&"], types: LOGIC, lowers: LOGICAL, both: ["&&"], wraps: ["&&"]),
-    left(
-        ["==", "!=", "<", "<=", ">=", ">"],
-        types: [constraint { left <: A? }, constraint { right <: A? }, constraint { it = bool }],
-        lowers: OPERATION,
-        present: ["!="],
-        absent: ["=="],
-        apart: [SyntaxTypedApart { ops: ["<", "<=", ">=", ">"], types: ORDERED }],
-    ),
-]
-
-/// The arithmetic that adds.
-@source
-const SUMS: List<string> = ["+", "-"]
-
-/// The arithmetic that multiplies.
-@source
-const PRODUCTS: List<string> = ["*", "/", "%"]
-
-/// The operators between two values that work out a third of what they are.
-export const ARITHMETIC: List<string> = [..SUMS, ..PRODUCTS]
-
-/// Avra's tight operators, loosest first — a range loosest of all, so `0..n ?? 0` ends at `n ?? 0`. `a ?? b` is what either
-/// answers: what `a` holds, still nullable where `b` is.
-export const TIERS: List<SyntaxTier> = [
-    left(
-        [".."],
-        types: [constraint { operand = int }, constraint { it = Range }],
-        lowers: [lower { ranged(left, right) }],
-    ),
-    left(
-        ["??"],
-        types: [constraint { left <~ A? }, constraint { A <: it }, constraint { right <: it }],
-        lowers: [lower { coalesce(left, right) }],
-    ),
-    left(["|"], types: BITS, lowers: OPERATION),
-    left(["^"], types: BITS, lowers: OPERATION),
-    left(["&"], types: BITS, lowers: OPERATION),
-    left(["<<"], joins: [">>"], types: BITS, lowers: OPERATION),
-    left(["|>"], binds_right: ["it"], leads: ["|>"]),
-    left(SUMS, types: WORKED, lowers: OPERATION, wraps: ["+"]),
-    left(PRODUCTS, types: WORKED, lowers: OPERATION),
-]
-
-/// What arithmetic is typed as: its operands are one type, and it answers what is worked out of that type. Of literals alone
-/// it is what a seat makes it, as a literal is.
-const WORKED: List<SyntaxWritten> = [
-    constraint { operand = A },
-    constraint { it = worked(left) },
-    constraint { left ?= it },
-]
-
-/// `&&` and `||` lower to a region: the right side asked only where the left does not decide.
-const LOGICAL: List<SyntaxLowers> = [lower { logic(operator, left, right) }]
-
-/// An operation lowers to the machine's, its operator read as one.
-const OPERATION: List<SyntaxLowers> = [lower { bin(operator, left, right) }]
-
-/// An operation's node is its operand only where no operator stands in it.
-const OPERAND: List<SyntaxWritten> = [constraint { it = unary unless operator }]
-
-/// Expressions by tier: operators, tests, unary forms, and the steps and calls after a value.
+/// Expressions: a value and its `catch`, types written as arguments, and the steps and calls after a value.
 export language_feature core_valued {
     name: "valued"
     rule expr {
@@ -131,35 +35,6 @@ export language_feature core_valued {
     rule targs { exported: true, shape: shape { "<" targ % ","? ">" } }
     rule targ { called: "a type", exported: true, shape: shape { ty | blank:"_" }, spells: SyntaxSpells { of: "ty" } }
     rule fn_seat { called: "a type", shape: shape { asks:("mut" | "const" | "isolated")? ty }, spells: SyntaxSpells { of: "ty", mark: "asks" } }
-    rule binary { called: "a value", exported: true, alone: true, plays: [VALUED_ROLE], shape: fold(ref(test), LOOSE), types: [constraint { it = test unless operator }] }
-    rule test {
-        called: "a value"
-        exported: true
-        plays: [VALUED_ROLE]
-        shape: shape { coalesced (asks:"is" pattern)? }
-        types: [
-            constraint { it = coalesced unless asks },
-            constraint { it = bool when asks },
-            constraint { pattern = coalesced when asks },
-        ]
-        lowers: [lower { is_asked(coalesced, pattern) when asks }]
-    }
-    rule coalesced { called: "a value", exported: true, plays: [VALUED_ROLE, FILLS_ROLE], shape: fold(ref(unary), TIERS), types: OPERAND }
-    rule cell { called: "a value", denies: [VALUED_ROLE], shape: fold(ref(unary), TIERS.filter(!it.ops.contains("|"))), types: OPERAND }
-    rule unary {
-        called: "a value"
-        exported: true
-        denies: [VALUED_ROLE]
-        shape: shape { (not:"!" | neg:"-") unary | bit_not | postfix }
-        turns: ["!"]
-        types: [
-            constraint { it = bool when not },
-            constraint { unary = bool when not },
-            constraint { it = worked(unary) when neg },
-            constraint { unary ?= it when neg },
-        ]
-        lowers: [lower { not(unary) when not }, lower { negate(unary) when neg }]
-    }
     rule postfix { called: "a value", exported: true, leads: ["."], alone: true, plays: [VALUED_ROLE], shape: shape { primary step* }, place: SyntaxReads {}, types: [constraint { it = last when step }], lowers: [lower { apply(primary, step) when step }] }
     /// A `?` after a value: the value itself, handed on where it failed or is absent.
     rule try_ { shape: shape { "?" } }
